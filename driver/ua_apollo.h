@@ -1509,7 +1509,8 @@ struct ua_plugin_host;
 
 struct ua_device {
 	bool mkii_test; /* isolated strip test, PCM blocked by default */
-	bool mkii_capture_used, mkii_capture_open, mkii_prepared;
+	bool mkii_capture_used, mkii_prepared, mkii_pcm_failed;
+	unsigned int mkii_pcm_open; /* bit per ALSA stream, protected by ua->lock */
 	struct pci_dev *pdev;
 	void __iomem *regs;         /* BAR0 MMIO base */
 	resource_size_t regs_phys;  /* BAR0 physical address */
@@ -1889,6 +1890,7 @@ bool ua_notif_irq_enabled(void);
 void ua_audio_period_wd_cancel(struct ua_device *ua);
 void ua_audio_stop_period_timer(struct ua_device *ua);
 bool ua_audio_plugin_rate_ready(struct ua_device *ua);
+extern bool ua_mkii_duplex;
 bool ua_mkii_link_ready(struct ua_device *ua);
 int ua_audio_set_clock(struct ua_device *ua, unsigned int rate);
 int ua_audio_set_clock_source(struct ua_device *ua, unsigned int source);

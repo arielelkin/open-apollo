@@ -1846,7 +1846,7 @@ def test_mkii_capture_gate():
     audio = csrc.source('ua_audio.c')
     hdr = csrc.source('ua_apollo.h')
     prep = csrc.extract(audio, 'static int ua_audio_prepare_transport(')
-    assert prep.index('ua_io_map_prepare(ua)') < prep.index('!ua_mkii_capture_ready(ua)') < prep.index('ua_write(')
+    assert prep.index('ua_io_map_prepare(ua)') < prep.index('!ua_mkii_pcm_ready(ua)') < prep.index('ua_write(')
     assert 'dma_ctrl != 7' in prep and 'frame_ctr != 8' in prep
     macros = ''.join(line+'\n' for line in hdr.replace('\\\n','').splitlines()
                      if line.startswith(('#define UA_RB_PREAMP_GAINC(', '#define UA_RB_PREAMP_MICLINE(',
@@ -1858,7 +1858,17 @@ typedef unsigned int u32;
 #define UA_DIR_REC 0
 #define UA_DIR_PLAY 1
 #define lockdep_assert_held(x) ((void)0)
-static bool mkii_capture_once, live = true, link = true;
+static bool mkii_capture_once, ua_mkii_duplex, live = true, link = true;
+#define UA_REG_AX_CONTROL 0
+#define UA_REG_DMA_CTRL 1
+#define UA_AX_CTRL_START 15
+#define UA_AX_CTRL_EXT_MODE 512
+#define U32_MAX (~0u)
+#define BIT(i) (1u << (i))
+#define dev_info_ratelimited(...) ((void)0)
+#define dev_dbg(...) ((void)0)
+static u32 regs[] = {15, 7};
+#define ua_read(u, reg) regs[reg]
 #define ua_strips_live(x) live
 #define ua_mkii_link_ready(x) link
 struct ua_chan_map { int channels, slot[2], ch_id[2]; };
@@ -1868,22 +1878,22 @@ struct ua_audio {
     int ax_fault_latch, buf_frame_size, io_desc_bad[2], rec_channels, play_channels;
     struct { int valid, count; } io_desc[2];
 };
-struct ua_device { struct ua_audio audio; u32 mixer_rb_data[4]; bool mixer_rb_seen, aceface_done; };
+struct ua_device { struct ua_audio audio; u32 mixer_rb_data[4]; bool mixer_rb_seen, aceface_done, mkii_pcm_failed; };
 """ + macros + csrc.extract(hdr, 'static inline int ua_preamp_gain_db_from_code(') +
-                       csrc.extract(audio, 'static bool ua_mkii_capture_ready(') + r"""
+                       csrc.extract(audio, 'static bool ua_mkii_pcm_ready(') + r"""
 int main(void)
 {
     struct ua_device u = {
-        .audio = { .chan_map = {{16,{0,1},{1,2}}}, .io_ready = 1, .io_map_active = 1,
+        .audio = { .chan_map = {{16,{0,1},{1,2}}, {10,{0,1},{0x901,0x902}}}, .io_ready = 1, .io_map_active = 1,
                    .io_map_rate = 48000, .buf_frame_size = 8192, .rec_channels = 34,
                    .play_channels = 46, .io_desc = {{1,34},{1,46}} },
         .mixer_rb_data = {65,0,0,28 + (30 << 6)}, .mixer_rb_seen = true, .aceface_done = true
     };
-    assert(!ua_mkii_capture_ready(&u));
+    assert(!ua_mkii_pcm_ready(&u));
     mkii_capture_once = true;
-    assert(ua_mkii_capture_ready(&u));
+    assert(ua_mkii_pcm_ready(&u));
 #define REJECT(field,value) do { struct ua_device bad = u; bad.field = value; \
-    assert(!ua_mkii_capture_ready(&bad)); } while (0)
+    assert(!ua_mkii_pcm_ready(&bad)); } while (0)
     REJECT(mixer_rb_data[0],1);
     REJECT(mixer_rb_data[0],65 | (1 << 9));
     REJECT(mixer_rb_data[0],65 | (1 << 24));
@@ -1894,11 +1904,37 @@ int main(void)
     REJECT(audio.ax_fault_latch,1);
     REJECT(audio.transport_running,1);
     REJECT(audio.io_map_rate,44100);
+    ua_mkii_duplex = true;
+    assert(!ua_mkii_pcm_ready(&u)); /* conflicting modes */
+    mkii_capture_once = false;
+    assert(ua_mkii_pcm_ready(&u));
+    REJECT(audio.chan_map[1].slot[1],0);
+    REJECT(audio.chan_map[1].ch_id[0],0x902);
+    REJECT(mkii_pcm_failed,true);
+    u.audio.transport_running = true;
+    assert(ua_mkii_pcm_ready(&u));
+    REJECT(mixer_rb_data[0],65 | (1 << 3));
+    regs[0] = 15 | BIT(5);
+    assert(ua_mkii_pcm_ready(&u));
+    for (unsigned bit = 0; bit < 4; bit++) {
+        regs[0] = 15 ^ BIT(bit);
+        assert(!ua_mkii_pcm_ready(&u));
+    }
+    for (unsigned bit = 7; bit <= 9; bit++) {
+        regs[0] = 15 | BIT(bit);
+        assert(!ua_mkii_pcm_ready(&u));
+    }
+    regs[0] = ~0u;
+    assert(!ua_mkii_pcm_ready(&u));
+    regs[0] = 15;
+    regs[1] = 1;
+    assert(!ua_mkii_pcm_ready(&u));
+    regs[1] = 7;
     live = false;
-    assert(!ua_mkii_capture_ready(&u));
+    assert(!ua_mkii_pcm_ready(&u));
     live = true;
     link = false;
-    assert(!ua_mkii_capture_ready(&u));
+    assert(!ua_mkii_pcm_ready(&u));
     return 0;
 }
 """)

@@ -1,8 +1,11 @@
-# Twin MkII DUO input strip experiment
+# Twin MkII DUO playback and recording
 
-This follow-up extends the native Thunderbolt 2 bring-up patch. It is an
-isolated diagnostic path, disabled by default. It does not enable input
-strips for normal desktop applications.
+The opt-in `mkii_duplex=1` mode supports simultaneous 48 kHz ALSA
+playback and LINE recording over native Thunderbolt 2. It requires a
+cold start and a manual DSP setup. See [duplex mode](#duplex-mode)
+for channel counts and hardware results.
+
+## Single-capture test
 
 On a MacBookPro11,3 running Ubuntu 24.04.5, kernel 7.0.0-56-generic,
 firmware 0x090f8d84, the DUO accepted five locally supplied Mic Input
@@ -30,10 +33,10 @@ Both runs verified consumption of two stops and five releases before
 unloading. No proprietary modules, captures or machine-specific launcher
 are included. The test requires an explicit PCI address, a privileged
 manual gate with five matching digests and a separate stop request.
-The optional mkii_capture_once parameter allows one privileged recording
+The optional `mkii_capture_once` parameter allows one privileged recording
 in this mode. Playback clients, mixer controls and general device ioctls
-remain blocked. The test does not establish duplex operation with strips,
-other firmware revisions, other clock rates or Thunderbolt adapters.
+remain blocked. Testing covered one firmware revision and sample rate on a
+direct Thunderbolt 2 connection.
 
 ## Interface and limits
 
@@ -62,7 +65,7 @@ A successful write schedules one pass. Check both `plugin_host` and
 `dsp_state` for ownership, five successful replies, two live strips and
 no errors before opening capture.
 
-The capture gate checks LINE on both channels, 48V off, front Hi-Z
+The single-capture gate checks LINE on both channels, 48V off, front Hi-Z
 disconnected and a gain readback of 28–47 dB per channel. This range
 describes the test setup only. ALSA requires a privileged client, 16
 channels of S32_LE at 48 kHz, and an 8192-frame buffer. Only channels 0
@@ -70,9 +73,59 @@ and 1 are the unmixed LINE inputs. Keep speakers and headphones
 disconnected during the experiment. The shared transport enables both
 hardware directions even with only a capture client.
 
-After a healthy capture closes, the root-only `mkii_strips_stop`
+After all PCM handles close cleanly, the root-only `mkii_strips_stop`
 attribute takes the four bytes `stop` without a newline. Verify the DSP
 consumed two stops and five releases, the command and response rings
 drained and no transactions or memory allocations remain before unloading.
 A failed health check is a reason to stop the experiment. Do not retry
 automatically, force a driver unload or reset a stalled PCIe link.
+
+## Duplex mode
+
+The separate `mkii_duplex=1` option lets ALSA applications open both
+directions once the administrator has started the two input strips.
+Leave `mkii_capture_once` off. The options are mutually exclusive.
+The cold ownership, explicit device selection, firmware checks and
+manual strip lifecycle above still apply. Device-node permissions
+determine which clients can open the PCM. No general control ioctl or
+mixer write access is enabled by this option.
+
+| ALSA hw PCM | Format | Channels | First stereo pair |
+| --- | --- | ---: | --- |
+| Playback | 48000 Hz S32_LE | 10 | MON L/R |
+| Capture | 48000 Hz S32_LE | 16 | LINE 1/2 |
+
+Both use the same 8192-frame ring length. LINE selection, phantom off,
+and the front Hi-Z jack disconnected are required. The gain window
+used by the single-capture diagnostic does not constrain duplex clients.
+Only the first prepare starts the transport. Joining a running stream
+checks the clock, descriptors, DSPs, DMA enables and AX control state.
+Playback release clears the output ring. The last close stops the
+transport and both PCM handles must close before strip teardown.
+A prepare failure blocks subsequent prepares for this probe.
+
+### Native Thunderbolt 2 duplex results
+
+On the Twin MkII DUO, two 20-second ALSA runs shared one cold strip
+setup. Capture opened first in one run and playback opened first in
+the other. Each second stream ran for 16 seconds and closed before
+the first. Both runs completed with fatal xrun handling enabled.
+AX_CONTROL read 0x1f on join with DMA_CTRL at 7. The transport
+generation advanced once per run.
+
+The Mac headphone output fed 997 and 1499 Hz into the two LINE inputs.
+Separate 613 and 863 Hz playback tones returned on the internal MON
+pair at -36 dBFS. In seven one-second windows per run, each wanted
+tone exceeded the opposite tone by over 30 dB and varied by less than
+1 dB. The playback tones fell below -75 dBFS in the final capture
+second after playback closed. Physical outputs were disconnected.
+The DSP consumed two stops and five releases before driver removal.
+
+A second cold start repeated both orders with 120-second runs and
+116 seconds of overlap per run. Both ALSA clients completed with
+fatal xrun handling enabled. The two recordings contained 11,328,000
+frames total. Both period counters advanced at all 37 three-second
+checks per run, with zero timer fallbacks. Each run included 12 seconds
+of external LINE tones. The internal playback returns measured -36.0
+to -35.9 dBFS across 111 one-second windows per run. The same separation,
+clipping, playback tail and DSP teardown checks passed.

@@ -76,6 +76,9 @@ MODULE_PARM_DESC(identify_only,
 		 "Only read identity and IO descriptors at this PCI address (domain:bus:slot.func), leave all devices unbound");
 
 static atomic_t mkii_probe_used = ATOMIC_INIT(0);
+bool ua_mkii_duplex;
+module_param_named(mkii_duplex, ua_mkii_duplex, bool, 0444);
+MODULE_PARM_DESC(mkii_duplex, "Enable 48 kHz ALSA duplex after manual MkII DUO strip start");
 static char *mkii_test_bdf;
 module_param(mkii_test_bdf, charp, 0444);
 MODULE_PARM_DESC(mkii_test_bdf, "Restrict experimental Twin MkII DUO strip probe to this PCI address and tested firmware");
@@ -4877,7 +4880,7 @@ static ssize_t mkii_strips_stop_store(struct device *dev,
 		return -EINVAL;
 	mutex_lock(&ua->host->mutex);
 	mutex_lock(&ua->lock);
-	ret = !ua->mkii_capture_open && !ua->audio.transport_running &&
+	ret = !ua->mkii_pcm_open && !ua->audio.transport_running &&
 		(!ua->mkii_capture_used || (!ua->audio.ax_fault_latch &&
 		 !atomic_read(&ua->shutdown) && !ua_read(ua, UA_REG_AX_CONTROL))) &&
 		ua_mkii_link_ready(ua) ? ua_strips_stop_mkii(ua) : -EIO;
@@ -4898,6 +4901,8 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	bool intx;
 	int ret, devno;
 
+	if (ua_mkii_duplex && (!mkii_test_bdf || !ua_strips_wanted()))
+		return -EINVAL;
 	if (mkii_test_bdf && strcmp(mkii_test_bdf, pci_name(pdev)))
 		return -ENODEV;
 

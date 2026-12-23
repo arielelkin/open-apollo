@@ -151,6 +151,12 @@ See [Testing your Apollo](tools/TESTING.md) to report hardware results.
 
 ### Thunderbolt 2 devices (experimental)
 
+The [Twin MkII DUO duplex mode](driver/TWIN-MKII-EXPERIMENTAL.md)
+supports 48 kHz playback and simultaneous recording from both rear LINE
+inputs. It requires explicit setup after a cold start. Tests on native
+Thunderbolt 2 verified both PCM start orders using separate input and
+playback tones.
+
 An Apollo Twin MkII DUO connected directly to a MacBookPro11,3 over native
 Thunderbolt 2 enumerated on Ubuntu 24.04.5 LTS (kernel 7.0.0-31-generic),
 in both the live and installed systems. It appeared as PCI `1a00:0002`

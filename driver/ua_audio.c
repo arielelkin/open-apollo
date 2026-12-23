@@ -3703,7 +3703,7 @@ static void ua_pirq_trace_event(struct ua_device *ua, u32 sp)
 	spin_unlock_irqrestore(&audio->pirq_trace_lock, flags);
 }
 
-static bool ua_mkii_capture_ready(struct ua_device *ua);
+static bool ua_mkii_pcm_ready(struct ua_device *ua);
 
 static int ua_mkii_abort_arm(struct ua_device *ua)
 {
@@ -3743,7 +3743,7 @@ static int ua_audio_prepare_transport(struct ua_device *ua,
 	 * ua->lock, held from here to the transport start.
 	 */
 	ua_io_map_prepare(ua);
-	if (ua->mkii_test && (!ua->mkii_prepared || !ua_mkii_capture_ready(ua) ||
+	if (ua->mkii_test && (!ua->mkii_prepared || !ua_mkii_pcm_ready(ua) ||
 	    ua_read(ua, UA_REG_AX_CONTROL) != 0))
 		return -EIO;
 
@@ -3938,7 +3938,7 @@ static int ua_audio_prepare_transport(struct ua_device *ua,
 	}
 
 	if (ua->mkii_test && (frame_ctr != 8 || audio->frame_cfg_last != 8 ||
-	    !ua_mkii_capture_ready(ua)))
+	    !ua_mkii_pcm_ready(ua)))
 		return ua_mkii_abort_arm(ua);
 	if (frame_ctr == 0)
 		dev_warn_ratelimited(&ua->pdev->dev,
@@ -4747,33 +4747,63 @@ static bool mkii_capture_once;
 module_param(mkii_capture_once, bool, 0444);
 MODULE_PARM_DESC(mkii_capture_once, "Permit one privileged 48 kHz LINE capture in isolated MkII strip mode");
 
-static bool ua_mkii_capture_ready(struct ua_device *ua)
+static bool ua_mkii_pcm_ready(struct ua_device *ua)
 {
 	struct ua_audio *a = &ua->audio;
 	struct ua_chan_map *map = &a->chan_map[UA_DIR_REC];
+	struct ua_chan_map *play = &a->chan_map[UA_DIR_PLAY];
 	u32 *rb = ua->mixer_rb_data;
+	u32 ctrl, dma;
 	int i;
 
 	lockdep_assert_held(&ua->lock);
-	if (!mkii_capture_once || !ua->mixer_rb_seen || !ua->aceface_done ||
-	    !a->io_ready || a->io_layout_stale || a->transport_running ||
+	if (mkii_capture_once == ua_mkii_duplex || ua->mkii_pcm_failed ||
+	    !ua->mixer_rb_seen || !ua->aceface_done ||
+	    !a->io_ready || a->io_layout_stale ||
+	    (a->transport_running && !ua_mkii_duplex) ||
 	    !a->io_map_active || a->io_map_rate != 48000 || a->ax_fault_latch ||
 	    a->buf_frame_size != 8192 ||
 	    a->io_desc_bad[UA_DIR_REC] || a->io_desc_bad[UA_DIR_PLAY] ||
 	    !a->io_desc[UA_DIR_REC].valid || !a->io_desc[UA_DIR_PLAY].valid ||
 	    a->io_desc[UA_DIR_REC].count != 34 || a->io_desc[UA_DIR_PLAY].count != 46 ||
 	    a->rec_channels != 34 || a->play_channels != 46 ||
-	    map->channels != 16 || !ua_strips_live(ua))
+	    map->channels != 16 || play->channels != 10 || !ua_strips_live(ua)) {
+		dev_dbg(&ua->pdev->dev, "MkII PCM: layout or strip state not ready\n");
 		return false;
+	}
 	for (i = 0; i < 2; i++) {
 		int gain = ua_preamp_gain_db_from_code(UA_RB_PREAMP_GAINC(rb[3], i));
 
 		if (!UA_RB_PREAMP_MICLINE(rb[0], i) || UA_RB_PREAMP_48V(rb[0], i) ||
-		    UA_RB_HIZ_DETECT(rb[0], 0) || gain < 28 || gain > 47 ||
-		    map->slot[i] != i || map->ch_id[i] != i + 1)
+		    UA_RB_HIZ_DETECT(rb[0], 0) ||
+		    (mkii_capture_once && (gain < 28 || gain > 47)) ||
+		    play->slot[i] != i || play->ch_id[i] != 0x0901 + i ||
+		    map->slot[i] != i || map->ch_id[i] != i + 1) {
+			dev_dbg(&ua->pdev->dev, "MkII PCM: input or route %d not ready\n", i);
 			return false;
+		}
 	}
-	return ua_mkii_link_ready(ua);
+	if (!ua_mkii_link_ready(ua)) {
+		dev_dbg(&ua->pdev->dev, "MkII PCM: link not ready\n");
+		return false;
+	}
+	if (!a->transport_running)
+		return true;
+
+	/*
+	 * AX_CONTROL also reports live status. Joining an existing transport
+	 * requires all four local-clock enables, no peer clock or AX faults,
+	 * and both DSP engines. Do not write either register on this path.
+	 */
+	ctrl = ua_read(ua, UA_REG_AX_CONTROL);
+	if (ctrl == U32_MAX)
+		return false;
+	dma = ua_read(ua, UA_REG_DMA_CTRL);
+	dev_info_ratelimited(&ua->pdev->dev,
+			     "MkII PCM join: AX_CONTROL=0x%08x DMA_CTRL=0x%08x\n",
+			     ctrl, dma);
+	return (ctrl & (UA_AX_CTRL_START | UA_AX_CTRL_EXT_MODE |
+			BIT(7) | BIT(8))) == UA_AX_CTRL_START && dma == 7;
 }
 
 static int ua_pcm_open(struct snd_pcm_substream *sub)
@@ -4785,8 +4815,9 @@ static int ua_pcm_open(struct snd_pcm_substream *sub)
 	unsigned int ch, frames;
 	int err;
 
-	if (ua->mkii_test && (sub->stream != SNDRV_PCM_STREAM_CAPTURE ||
-			     !mkii_capture_once || !capable(CAP_SYS_ADMIN)))
+	if (ua->mkii_test && !ua_mkii_duplex &&
+	    (sub->stream != SNDRV_PCM_STREAM_CAPTURE ||
+	     !mkii_capture_once || !capable(CAP_SYS_ADMIN)))
 		return -EBUSY;
 	if (atomic_read(&ua->shutdown))
 		return -ENODEV;
@@ -4797,6 +4828,10 @@ static int ua_pcm_open(struct snd_pcm_substream *sub)
 		audio->connected, audio->transport_running);
 
 	runtime->hw = ua_pcm_hw;
+	if (ua->mkii_test) {
+		runtime->hw.rates = SNDRV_PCM_RATE_48000;
+		runtime->hw.rate_min = runtime->hw.rate_max = 48000;
+	}
 
 	/*
 	 * ALSA channels come from the channel map: the DMA channel count in
@@ -4845,13 +4880,20 @@ static int ua_pcm_open(struct snd_pcm_substream *sub)
 			    ua_pcm_rate_rule, sub, SNDRV_PCM_HW_PARAM_RATE, -1);
 	if (ua->mkii_test) {
 		mutex_lock(&ua->lock);
-		if (ua->mkii_capture_used || ch != 16 || frames != 8192 ||
-		    !ua_mkii_capture_ready(ua)) {
+		if ((ua->mkii_capture_used && !ua_mkii_duplex) ||
+		    (ua->mkii_pcm_open & BIT(sub->stream)) ||
+		    ch != (sub->stream == SNDRV_PCM_STREAM_PLAYBACK ? 10 : 16) ||
+		    frames != 8192 ||
+		    !ua_mkii_pcm_ready(ua)) {
+			dev_info_ratelimited(&ua->pdev->dev,
+					     "MkII PCM busy: dir=%d open=%x ch=%u frames=%u running=%d\n",
+					     sub->stream, ua->mkii_pcm_open, ch, frames,
+					     audio->transport_running);
 			mutex_unlock(&ua->lock);
 			return -EBUSY;
 		}
 		ua->mkii_capture_used = true;
-		ua->mkii_capture_open = true;
+		ua->mkii_pcm_open |= BIT(sub->stream);
 		mutex_unlock(&ua->lock);
 	}
 
@@ -4909,7 +4951,7 @@ static int ua_pcm_close(struct snd_pcm_substream *sub)
 
 	if (ua->mkii_test) {
 		mutex_lock(&ua->lock);
-		ua->mkii_capture_open = false;
+		ua->mkii_pcm_open &= ~BIT(sub->stream);
 		mutex_unlock(&ua->lock);
 	}
 	return 0;
@@ -4933,8 +4975,9 @@ static int ua_pcm_hw_params(struct snd_pcm_substream *sub,
 	 * Record the rate (the other direction may have set one since
 	 * the rate rule ran). */
 	mutex_lock(&ua->lock);
-	if (ua->mkii_test && (dir != UA_DIR_REC || rate != 48000 ||
-	    params_channels(hw) != 16 || params_buffer_size(hw) != 8192 ||
+	if (ua->mkii_test && ((!ua_mkii_duplex && dir != UA_DIR_REC) ||
+	    rate != 48000 || params_channels(hw) != (dir == UA_DIR_PLAY ? 10 : 16) ||
+	    params_buffer_size(hw) != 8192 ||
 	    params_format(hw) != SNDRV_PCM_FORMAT_S32_LE))
 		ret = -EINVAL;
 	else if (audio->stream_rate[other] && audio->stream_rate[other] != rate)
@@ -5714,9 +5757,10 @@ ua_pcm_prepare_locked(struct ua_device *ua, struct snd_pcm_substream *sub)
 	if (atomic_read(&ua->shutdown))
 		return -ENODEV;
 	if (ua->mkii_test) {
-		if (!ua->mkii_capture_open || ua->mkii_prepared ||
-		    sub != audio->rec_sub || sub->runtime->rate != 48000 ||
-		    !ua_mkii_capture_ready(ua))
+		if (!(ua->mkii_pcm_open & BIT(sub->stream)) ||
+		    (!ua_mkii_duplex && (ua->mkii_prepared || sub != audio->rec_sub)) ||
+		    sub->runtime->rate != 48000 ||
+		    !ua_mkii_pcm_ready(ua))
 			return -EIO;
 		ua->mkii_prepared = true;
 	}
@@ -6030,6 +6074,8 @@ static int ua_pcm_prepare(struct snd_pcm_substream *sub)
 	timer_was_running = audio->period_timer_running;
 
 	ret = ua_pcm_prepare_locked(ua, sub);
+	if (ret && ua->mkii_test)
+		ua->mkii_pcm_failed = true;
 	ua_pause_clear(ua, UA_PAUSE_RATE);
 
 	if (audio->connected && !audio->dsp_service_running &&
@@ -8642,7 +8688,7 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 	snd_iprintf(buf, "low_noise\t%u\n", UA_RB_LOW_NOISE(rb[2]));
 	snd_iprintf(buf, "temperature_raw\t%u\n", UA_RB_TEMPERATURE(rb[17]));
 	snd_iprintf(buf, "analog_board_id\t%u\n", UA_RB_BOARD_ID(rb[33]));
-	if (ua->mkii_test && mkii_capture_once) {
+	if (ua->mkii_test && (mkii_capture_once || ua_mkii_duplex)) {
 		int i;
 
 		snd_iprintf(buf, "readback generation %llu\n", generation);

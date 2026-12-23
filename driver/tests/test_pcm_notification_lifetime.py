@@ -18,17 +18,20 @@ PREFIX = r'''
 #include <stddef.h>
 #define SNDRV_PCM_STREAM_PLAYBACK 0
 #define SNDRV_PCM_STREAM_CAPTURE 1
+#define BIT(s) (1u << (s))
 #define dev_dbg(...) ((void)0)
+#define dev_info_ratelimited(...) ((void)0)
 static int audio_locked, ua_locked, stops, stop_under_lock;
 #define spin_lock_irqsave(l, f) do { (f) = 0; assert(!audio_locked); audio_locked = 1; } while (0)
 #define spin_unlock_irqrestore(l, f) do { (void)(f); audio_locked = 0; } while (0)
 struct snd_pcm_substream;
 struct ua_audio { int lock; struct snd_pcm_substream *play_sub, *rec_sub;
-		  bool transport_running; };
+		  bool transport_running; unsigned stream_rate[2]; };
 struct pci_dev { int dev; };
 struct ua_device { struct ua_audio audio; int lock; struct pci_dev *pdev;
-		   bool mkii_test, mkii_capture_open; };
-struct snd_pcm_substream { struct ua_device *ua; int stream; };
+		   bool mkii_test, mkii_capture_used; unsigned mkii_pcm_open; };
+struct snd_pcm_runtime;
+struct snd_pcm_substream { struct ua_device *ua; int stream; struct snd_pcm_runtime *runtime; };
 #define snd_pcm_substream_chip(s) ((s)->ua)
 static void mutex_lock(int *l) { assert(!*l); *l = 1; ua_locked = 1; }
 static void mutex_unlock(int *l) { assert(*l); *l = 0; ua_locked = 0; }
@@ -40,9 +43,11 @@ MAIN = r'''
 int main(void)
 {
 	struct ua_device ua = { 0 };
-	struct snd_pcm_substream play = { &ua, SNDRV_PCM_STREAM_PLAYBACK };
-	struct snd_pcm_substream rec = { &ua, SNDRV_PCM_STREAM_CAPTURE };
+	struct snd_pcm_substream play = { &ua, SNDRV_PCM_STREAM_PLAYBACK, NULL };
+	struct snd_pcm_substream rec = { &ua, SNDRV_PCM_STREAM_CAPTURE, NULL };
 
+	ua.mkii_test = true;
+	ua.mkii_pcm_open = 3;
 	ua.audio.play_sub = &play;
 	ua.audio.rec_sub = &rec;
 	ua.audio.transport_running = true;
@@ -53,10 +58,22 @@ int main(void)
 	assert(!stops && ua.audio.transport_running);
 
 	/* The last one closes: transport stopped, under ua->lock */
-	ua.mkii_test = ua.mkii_capture_open = true;
+	assert(ua.mkii_pcm_open == BIT(SNDRV_PCM_STREAM_CAPTURE));
 	assert(ua_pcm_close(&rec) == 0);
-	assert(!ua.mkii_capture_open);
+	assert(!ua.mkii_pcm_open);
 	assert(!ua.audio.rec_sub && stops == 1 && stop_under_lock);
+	for (int n = 0; n < 100; n++) {
+		ua.mkii_pcm_open = 3;
+		ua.audio.play_sub = &play;
+		ua.audio.rec_sub = &rec;
+		ua.audio.transport_running = true;
+		assert(!ua_pcm_close(&rec));
+		assert(ua.mkii_pcm_open == BIT(SNDRV_PCM_STREAM_PLAYBACK));
+		assert(ua.audio.transport_running && stops == n + 1);
+		assert(!ua_pcm_close(&play));
+		assert(!ua.mkii_pcm_open && !ua.audio.transport_running);
+		assert(stops == n + 2 && stop_under_lock);
+	}
 	assert(!audio_locked && !ua_locked);
 	return 0;
 }
@@ -112,3 +129,70 @@ def test_rate_change_reconnects_in_the_same_prepare():
     assert 'else if (!audio->connected)' not in body
     assert body.index('ret = ua_audio_connect(ua);', conn) > conn
     assert body.index('ua_dsp_service_start(ua);', conn) > conn
+
+
+def test_mkii_duplex_reopen():
+    audio = csrc.source('ua_audio.c')
+    driver = ''.join(csrc.extract(audio, 'static int ua_pcm_' + name + '(') + '\n'
+                     for name in ('open', 'hw_params', 'close'))
+    csrc.build_and_run(PREFIX + r"""
+#include <errno.h>
+#define atomic_read(...) 0
+#define capable(...) admin
+#define SNDRV_PCM_RATE_48000 128
+#define SNDRV_PCM_FORMAT_S32_LE 10
+#define UA_DIR_PLAY 1
+#define UA_DIR_REC 0
+#define snd_pcm_hw_constraint_minmax(...) ((void)0)
+#define snd_pcm_hw_constraint_msbits(...) 0
+#define snd_pcm_hw_rule_add(...) ((void)0)
+#define ua_io_map_open_channels(ua,dir,ptr) (*(ptr)=8192, (dir)==UA_DIR_PLAY ? 10U : 16U)
+#define ua_mkii_pcm_ready(ua) (ua_locked && ready)
+static bool ua_mkii_duplex, mkii_capture_once, ready, admin;
+struct hw { unsigned rates, rate_min, rate_max, channels_min, channels_max; };
+static struct hw ua_pcm_hw;
+struct snd_pcm_runtime { struct hw hw; };
+struct snd_pcm_hw_params { unsigned rate, channels, format, frames; };
+#define params_rate(hw) ((hw)->rate)
+#define params_channels(hw) ((hw)->channels)
+#define params_format(hw) ((hw)->format)
+#define params_buffer_size(hw) ((hw)->frames)
+""" + driver + r"""
+int main(void)
+{
+    struct ua_device ua = { .mkii_test = true };
+    struct snd_pcm_runtime r[2] = {0};
+    struct snd_pcm_substream sub[] = {{&ua, 0, r}, {&ua, 1, r+1}};
+    assert(ua_pcm_open(&sub[0]) == -EBUSY);
+    assert(ua_pcm_open(&sub[1]) == -EBUSY);
+    ua_mkii_duplex = true;
+    assert(ua_pcm_open(&sub[1]) == -EBUSY && !ua.mkii_pcm_open);
+    ready = true;
+    for (int n = 0; n < 100; n++) {
+        int first = n % 2, second = 1 - first;
+        for (int j = 0; j < 2; j++) {
+            int side = j ? second : first;
+            struct snd_pcm_hw_params p = {48000, side ? 16 : 10, 10, 8192};
+            assert(!ua_pcm_open(&sub[side]));
+            assert(ua_pcm_open(&sub[side]) == -EBUSY);
+            assert(r[side].hw.rate_min == 48000 && r[side].hw.rate_max == 48000);
+            assert(!ua_pcm_hw_params(&sub[side], &p));
+            p.rate = 44100;
+            assert(ua_pcm_hw_params(&sub[side], &p) == -EINVAL);
+            p.rate = 48000;
+            p.channels = 2;
+            assert(ua_pcm_hw_params(&sub[side], &p) == -EINVAL);
+            ua.audio.transport_running = true;
+        }
+        assert(ua.mkii_pcm_open == 3);
+        assert(!ua_pcm_close(&sub[second]));
+        assert(ua.audio.transport_running && ua.mkii_pcm_open == BIT(first));
+        assert(!ua_pcm_close(&sub[first]));
+        assert(!ua.audio.transport_running && !ua.mkii_pcm_open && stops == n + 1);
+    }
+    ua_mkii_duplex = false;
+    mkii_capture_once = admin = true;
+    assert(ua_pcm_open(&sub[1]) == -EBUSY);
+    return 0;
+}
+""")
