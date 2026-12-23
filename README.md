@@ -178,9 +178,16 @@ at the same PCI address. Both DSPs connected from cold (initial boot words
 cables removed and uploads disabled completed at 48 kHz with no xruns.
 A separate warm playback test sent one low tone and two higher pulses
 on the MON pair. The listener heard the pattern through the headphone
-output with the headphones off their ears. Physical left/right separation
-and rear monitor outputs remain unverified. Analog recording requires
-additional input-strip support beyond this warm path.
+output with the headphones off their ears. Two subsequent 30-second
+browser playback runs used a temporary PipeWire-to-ALSA bridge at 48 kHz.
+A Zoom H5 received audio from the rear MONITOR pair in the first run.
+The listener heard quiet music through headphones with MONITOR muted in
+the second. Both runs completed without xruns. The bridge attenuated the
+signal by 30 dB and is separate from the driver. A third 30-second
+run verified automatic Firefox routing to the temporary stereo output
+selected in Ubuntu Sound settings. A longer listening attempt stopped
+after about 12 seconds when the laptop hit the test harness temperature
+limit. Physical left/right separation and LINE OUT 3/4 remain unverified.
 The subsystem ID alone does not establish the model.
 
 Check for a PCI endpoint with `lspci -nnk -d 1a00:0002` before installing.
