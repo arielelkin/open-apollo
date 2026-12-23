@@ -75,6 +75,11 @@ module_param(identify_only, charp, 0444);
 MODULE_PARM_DESC(identify_only,
 		 "Only read identity and IO descriptors at this PCI address (domain:bus:slot.func), leave all devices unbound");
 
+static atomic_t mkii_probe_used = ATOMIC_INIT(0);
+static char *mkii_test_bdf;
+module_param(mkii_test_bdf, charp, 0444);
+MODULE_PARM_DESC(mkii_test_bdf, "Restrict experimental Twin MkII DUO strip probe to this PCI address and tested firmware");
+
 static bool full_shutdown;
 module_param(full_shutdown, bool, 0444);
 MODULE_PARM_DESC(full_shutdown,
@@ -4417,7 +4422,11 @@ static int ua_dsp_init_and_load(struct ua_device *ua, bool resume,
 			 * The DMA pulse deactivates the FPGA ring engine;
 			 * re-writing page addresses re-initializes it.
 			 */
-			ua_dsp_rings_reprogram(ua);
+			ret = ua_dsp_rings_reprogram(ua);
+			if (ret) {
+				ua_boot_transport_stop(ua);
+				return ret;
+			}
 		}
 
 		/*
@@ -4791,12 +4800,106 @@ out:
 	return ret ? ret : -ENODEV;
 }
 
+/* Test unit only. Check live registers before every payload publication. */
+bool ua_mkii_link_ready(struct ua_device *ua)
+{
+	static const u32 geometry[] = {
+		0x4000, 0xa9b9, 0x1fff, 0xff51b0, 0xe0000, 0x92800,
+		0xc5000, 0x8008e50, 0x80, 0x80, 0x8000,
+	};
+	unsigned int i, j;
+
+	lockdep_assert_held(&ua->lock);
+	if (atomic_read(&ua->shutdown) || !ua->dsps_connected ||
+	    !ua_audio_plugin_rate_ready(ua) || ua->audio.sample_rate != 48000 ||
+	    ua->audio.clock_source != 0x0c || ua->audio.rate_index != 2 ||
+	    ua_read(ua, UA_REG_NOTIF_RATE_INFO) != 0x201 ||
+	    ua_read(ua, UA_REG_FPGA_REV) != ua->fpga_rev)
+		return false;
+	for (i = 0; i < 2; i++) {
+		u32 win = ua_plugin_dsp_window(i);
+
+		if (!ua_plugin_dsp_admitted(ua, i) ||
+		    !ua->dsp[i].cmd.live || !ua->dsp[i].resp.live ||
+		    ua_read(ua, win) & UA_DSP_FAULT_MASK ||
+		    ua_read(ua, win + UA_DSP_WIN_BOOT) != (i ? 0x8000b : 0x81c0b))
+			return false;
+		for (j = 0; j < ARRAY_SIZE(geometry); j++) {
+			u32 off = j < 4 ? UA_DSP_WIN_SIZE + j * 4 :
+					  UA_DSP_WIN_BASE + (j - 4) * 4;
+
+			if (ua->host->dsp[i].regs[j] != geometry[j] ||
+			    ua_read(ua, win + off) != geometry[j])
+				return false;
+		}
+	}
+	return true;
+}
+
+static bool ua_mkii_payload_ready(struct ua_device *ua)
+{
+	return time_before(jiffies, ua->host->payload_until) && ua_mkii_link_ready(ua);
+}
+
+/* Root-only, device-specific, and removed before any driver teardown. */
+static ssize_t mkii_strips_start_store(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct ua_device *ua = dev_get_drvdata(dev);
+	int ret;
+
+	mutex_lock(&ua->lock);
+	if (!ua_mkii_link_ready(ua)) {
+		ret = -EIO;
+	} else {
+		ret = ua_strips_start_mkii(ua, buf, count);
+		if (!ret) {
+			ua->host->payload_until = jiffies + msecs_to_jiffies(2000);
+			ua->host->payload_ready = ua_mkii_payload_ready;
+		}
+	}
+	mutex_unlock(&ua->lock);
+	if (ret)
+		return ret;
+	return count;
+}
+static DEVICE_ATTR_WO(mkii_strips_start);
+
+static ssize_t mkii_strips_stop_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct ua_device *ua = dev_get_drvdata(dev);
+	int ret;
+
+	if (count != 4 || memcmp(buf, "stop", 4))
+		return -EINVAL;
+	mutex_lock(&ua->host->mutex);
+	mutex_lock(&ua->lock);
+	ret = !ua->mkii_capture_open && !ua->audio.transport_running &&
+		(!ua->mkii_capture_used || (!ua->audio.ax_fault_latch &&
+		 !atomic_read(&ua->shutdown) && !ua_read(ua, UA_REG_AX_CONTROL))) &&
+		ua_mkii_link_ready(ua) ? ua_strips_stop_mkii(ua) : -EIO;
+	mutex_unlock(&ua->lock);
+	if (!ret)
+		ret = ua_plugin_fence_wait(ua, 1);
+	mutex_unlock(&ua->host->mutex);
+	if (ret)
+		return ret;
+	return count;
+}
+static DEVICE_ATTR_WO(mkii_strips_stop);
+
 static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct ua_device *ua;
 	u64 irq_req_ns;
 	bool intx;
 	int ret, devno;
+
+	if (mkii_test_bdf && strcmp(mkii_test_bdf, pci_name(pdev)))
+		return -ENODEV;
 
 	if (identify_only)
 		return ua_identify_only(pdev);
@@ -4809,6 +4912,7 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (!ua)
 		return -ENOMEM;
 
+	ua->mkii_test = !!mkii_test_bdf;
 	ua->pdev = pci_dev_get(pdev);
 	ua->dev_id = -1;
 	device_initialize(&ua->chardev);
@@ -4887,6 +4991,27 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		goto err_put;
 
+	/* A test load must never auto-start strips on a different model. */
+	if ((mkii_test_bdf || (ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
+			       ua_strips_wanted())) &&
+	    (!mkii_test_bdf || ua->device_type != UA_DEV_APOLLO_TWIN_MKII ||
+	     ua->public_type != 0x12 || ua->num_dsps != 2 || !ua->fw_v2 ||
+	     ua->subsystem_id != 0x000d || ua->fpga_rev != 0x9c0c852b ||
+	     ua_read(ua, UA_REG_FW_RELEASE) != 0x090f8d84 ||
+	     ua_plugin_host_enabled() || ua_plugin_chain_enabled() ||
+	     mixer_fw_stage || full_shutdown || warm_dma_reset)) {
+		ret = -ENODEV;
+		goto err_put;
+	}
+
+	if (ua->mkii_test &&
+	    (atomic_xchg(&mkii_probe_used, 1) || dsp_status_check != 2 ||
+	     !ua_kext_connect || ua_read(ua, UA_DSP_WIN_BOOT) != 0x1c03 ||
+	     ua_read(ua, ua_plugin_dsp_window(1) + UA_DSP_WIN_BOOT) != 3)) {
+		ret = -ENODEV;
+		goto err_put;
+	}
+
 	/* tools/contribute/device-probe.sh parses this line; keep its shape */
 	dev_info(&pdev->dev,
 		 "%s: FPGA rev 0x%08x, subsys 0x%04x, %u DSPs, FW %s\n",
@@ -4964,7 +5089,9 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	 * warm path below still applies.
 	 */
 	ua_hw_stop_xport_irqs(ua);
-	ua_dsp_rings_neutralize(ua);
+	ret = ua_dsp_rings_neutralize(ua);
+	if (ret)
+		goto err_put;
 	pci_set_master(pdev);
 
 	/* A cold re-init after system resume needs the firmware files */
@@ -5066,6 +5193,10 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	dev_info(&pdev->dev, "registered as /dev/ua_apollo%d\n", devno);
 	ua_irq_selftest(ua, irq_req_ns);
+	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII && ua_strips_wanted() &&
+	    (device_create_file(&pdev->dev, &dev_attr_mkii_strips_stop) ||
+	     device_create_file(&pdev->dev, &dev_attr_mkii_strips_start)))
+		dev_warn(&pdev->dev, "cannot expose manual strip start, leaving strips idle\n");
 	return 0;
 
 err_ida:
@@ -5088,6 +5219,11 @@ static void ua_remove(struct pci_dev *pdev)
 {
 	struct ua_device *ua = pci_get_drvdata(pdev);
 	bool dead = !pci_device_is_present(pdev);
+
+	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII && ua_strips_wanted()) {
+		device_remove_file(&pdev->dev, &dev_attr_mkii_strips_start);
+		device_remove_file(&pdev->dev, &dev_attr_mkii_strips_stop);
+	}
 
 	dev_info(&pdev->dev, "ua_remove: surprise=%d\n", dead);
 
@@ -5240,7 +5376,7 @@ static pci_ers_result_t ua_error_detected(struct pci_dev *pdev,
 	/* Clear cached IRQ masks (register writes are no-ops by now) */
 	ua_irq_mask_all(ua, false);
 
-	if (state == pci_channel_io_perm_failure)
+	if (ua->mkii_test || state == pci_channel_io_perm_failure)
 		return PCI_ERS_RESULT_DISCONNECT;
 
 	return PCI_ERS_RESULT_NEED_RESET;
@@ -5264,6 +5400,8 @@ static pci_ers_result_t ua_slot_reset(struct pci_dev *pdev)
 	int ret;
 
 	dev_info(&pdev->dev, "slot reset\n");
+	if (ua->mkii_test)
+		return PCI_ERS_RESULT_DISCONNECT;
 
 	ret = pcim_enable_device(pdev);
 	if (ret) {
@@ -5417,6 +5555,8 @@ static int __maybe_unused ua_suspend(struct device *dev)
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct ua_device *ua = pci_get_drvdata(pdev);
 
+	if (ua->mkii_test)
+		return -EBUSY;
 	ua_pause_set(ua, UA_PAUSE_DEVICE);
 	ua_quiesce_device(ua, "suspend", true);
 

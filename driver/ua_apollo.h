@@ -1508,6 +1508,8 @@ struct ua_dsp_ext {
 struct ua_plugin_host;
 
 struct ua_device {
+	bool mkii_test; /* isolated strip test, PCM blocked by default */
+	bool mkii_capture_used, mkii_capture_open, mkii_prepared;
 	struct pci_dev *pdev;
 	void __iomem *regs;         /* BAR0 MMIO base */
 	resource_size_t regs_phys;  /* BAR0 physical address */
@@ -1887,6 +1889,7 @@ bool ua_notif_irq_enabled(void);
 void ua_audio_period_wd_cancel(struct ua_device *ua);
 void ua_audio_stop_period_timer(struct ua_device *ua);
 bool ua_audio_plugin_rate_ready(struct ua_device *ua);
+bool ua_mkii_link_ready(struct ua_device *ua);
 int ua_audio_set_clock(struct ua_device *ua, unsigned int rate);
 int ua_audio_set_clock_source(struct ua_device *ua, unsigned int source);
 bool ua_clock_source_valid(const struct ua_device *ua, unsigned int source);
@@ -1936,10 +1939,10 @@ u32 ua_device_mode_word(struct ua_device *ua, u32 value);	/* ua->lock */
 int ua_dsp_rings_init(struct ua_device *ua);	/* also re-arms on resume */
 void ua_dsp_rings_fini(struct ua_device *ua, bool dma_quiet);
 void ua_dsp_rings_quiesce(struct ua_device *ua);
-void ua_dsp_rings_neutralize(struct ua_device *ua);
+int ua_dsp_rings_neutralize(struct ua_device *ua);
 void ua_dsp_cache_firmware(struct ua_device *ua, bool mixer, bool chain);
 u32 ua_dsp_dma_ctrl_clean(struct ua_device *ua, u32 dma_ctrl);
-void ua_dsp_rings_reprogram(struct ua_device *ua);
+int ua_dsp_rings_reprogram(struct ua_device *ua);
 int ua_dsp_load_firmware(struct ua_device *ua, const void *fw_data,
 			 size_t fw_size);
 int ua_dsp_load_mixer_blocks(struct ua_device *ua);

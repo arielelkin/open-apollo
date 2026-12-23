@@ -134,6 +134,8 @@ int ua_event_open(struct inode *inode, struct file *filp)
 	struct ua_file *uf;
 	unsigned long flags;
 
+	if (ua->mkii_test)
+		return -EBUSY;
 	uf = kzalloc(sizeof(*uf), GFP_KERNEL);
 	if (!uf)
 		return -ENOMEM;

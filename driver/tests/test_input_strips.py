@@ -170,6 +170,7 @@ int ua_dsp_move_bus(struct ua_device *ua, u32 bus, u32 dsp)
 	return ua_dsp_set_bus_owner(ua, bus, dsp);
 }
 #define UA_DEV_APOLLO_X4 0x1F
+#define UA_DEV_APOLLO_TWIN_MKII 0x92
 #define UA_DEV_APOLLO_TWIN_X_GEN2 0x3B
 #define UA_DEV_APOLLO_TWIN_X_GEN2_B 0x3C
 #define UA_DEV_APOLLO_TWIN_X_GEN2_TB4 0x40
@@ -184,9 +185,11 @@ struct kernel_param_ops {
 static int sysfs_emit(char *b, const char *fmt, ...) { (void)b; (void)fmt; return 0; }
 struct ua_model_desc { unsigned int preamps; };
 static struct ua_model_desc x4_model = { 4 };
+static struct ua_model_desc mkii_model = { 2 };
 static const struct ua_model_desc *ua_model_lookup(u32 t, const char **n)
 {
 	(void)n;
+	if (t == UA_DEV_APOLLO_TWIN_MKII) return &mkii_model;
 	return t == 0x1F ? &x4_model : NULL;
 }
 static const char *ua_device_name(u32 t) { return t == 0x1F ? "Apollo x4" : "Other"; }
@@ -679,17 +682,22 @@ static int snd_card_ro_proc_new(struct snd_card *c, const char *n, void *p,
 /* The route defaults on DSPs 1-3 (inline, no wait) */
 static u32 raw[4096][5];
 static unsigned int nraw;
+static int raw_error;
+static bool route_pending;
 static int ua_dsp_ring_send_raw(struct ua_device *ua, unsigned int dsp, u32 w0,
 				u32 w1, u32 w2, u32 w3)
 {
-	assert(ua->lock.held && dsp >= 1 && dsp < 4);
+	assert(ua->lock.held && dsp < ua->num_dsps);
+	assert(ua->device_type == UA_DEV_APOLLO_TWIN_MKII ? dsp == 0 : dsp != 0);
 	raw[nraw][0] = dsp;
 	raw[nraw][1] = w0;
 	raw[nraw][2] = w1;
 	raw[nraw][3] = w2;
 	raw[nraw][4] = w3;
 	nraw++;
-	return 0;
+	if (route_pending)
+		ua->dsp[dsp].cmd.write_ptr++;
+	return raw_error;
 }
 '''
 
@@ -791,7 +799,8 @@ static void setup(u32 type)
 	input_strips_params = 0;
 	input_strips_dsp = 0;
 	chain_on = false;
-	nraw = queued = 0;
+	route_pending = false;
+	raw_error = nraw = queued = 0;
 	k_log_reset();
 }
 
@@ -1534,8 +1543,15 @@ def test_waits_are_off_lock():
         assert before.rfind('mutex_unlock(&ua->lock)') > before.rfind('mutex_lock(&ua->lock)')
     hooks = re.findall(r'ua_strips_\w+\(', csrc.source('ua_core.c') +
                        csrc.source('ua_audio.c') + csrc.source('ua_dsp.c'))
+    live = csrc.extract(src, 'bool ua_strips_live(')
+    assert 'return st && st->state == UA_STRIPS_LIVE;' in live
+    assert not re.search(r'\w+\s*\(', live.split('{', 1)[1])
+    stop = csrc.extract(csrc.source('ua_core.c'), 'static ssize_t mkii_strips_stop_store(')
+    assert stop.index('mutex_unlock(&ua->lock)') < stop.index('ua_plugin_fence_wait(')
     assert set(hooks) <= {'ua_strips_init(', 'ua_strips_proc(',
-                          'ua_strips_model_known('}, hooks
+                          'ua_strips_model_known(', 'ua_strips_wanted(',
+                          'ua_strips_live(',
+                          'ua_strips_start_mkii(', 'ua_strips_stop_mkii('}, hooks
 
 
 def test_strip_start_waits_for_confirmed_clock_without_acquiring_resources():
@@ -1562,3 +1578,327 @@ int main(void)
     return 0;
 }
 ''')
+
+
+def test_twin_mkii_duo_analog_only():
+    """Replay the native TB2 DUO cold boot words and pool geometry."""
+    build_host(r'''
+static void mkii(void)
+{
+	setup(UA_DEV_APOLLO_TWIN_MKII);
+	rings_all();
+	dev.num_dsps = 2;
+	input_strips_dsp = 1;
+	input_strips_form = 1;
+	input_strips_params = 1;
+	input_strips_virtual = 0xf;
+	regs[0][0x1a4 / 4] = 0x00001c03;
+	regs[1][0x1a4 / 4] = 0x00000003;
+	for (unsigned i = 0; i < 2; i++) {
+		regs[i][0x14 / 4] = 0xa9b9;
+		regs[i][0x18 / 4] = 0x1fff;
+		regs[i][0x1c / 4] = 0xff51b0;
+		regs[i][0x190 / 4] = 0x8008e50;
+	}
+}
+static bool payload_blocked(struct ua_device *ua)
+{
+	return false;
+}
+static int start_mkii(int bad)
+{
+	char hashes[321];
+	int ret;
+
+	for (int j = 0; j < 5; j++)
+		bin2hex(hashes + j * 64, host.strips->mod[j]->sha256, 32);
+	if (bad == 1)
+		hashes[319] ^= 1;
+	mutex_lock(&dev.lock);
+	ret = ua_strips_start_mkii(&dev, hashes, bad == 2 ? 319 : 320);
+	mutex_unlock(&dev.lock);
+	return ret;
+}
+int main(void)
+{
+	mkii();
+	dev.num_dsps = 1;
+	ua_strips_init(&dev);
+	assert(host.strips->state == UA_STRIPS_OFF);
+	mkii();
+	input_strips_params = 0;
+	ua_strips_init(&dev);
+	assert(host.strips->state == UA_STRIPS_OFF);
+	mkii();
+	input_strips_form = 0;
+	ua_strips_init(&dev);
+	assert(host.strips->state == UA_STRIPS_OFF);
+	mkii();
+	input_strips_steps = 1;
+	ua_strips_init(&dev);
+	assert(host.strips->state == UA_STRIPS_OFF);
+	mkii();
+	regs[0][0x1a4 / 4] = 0x00081c0b;
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(start_mkii(0) == -EBUSY);
+	assert(!host.dsp[0].owned && host.dsp[1].owned);
+	ua_strips_run(&dev);
+	assert(!nputs && !host.dsp[1].uploads && !nraw);
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	raw_error = -EBUSY;
+	ua_strips_run(&dev);
+	assert(host.strips->state == UA_STRIPS_FAILED);
+	assert(!host.strips->created && host.strips->failures == 1);
+	teardown("route failed");
+	assert(host.dsp[1].releases == 5 && !host.dsp[0].releases);
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	route_pending = true;
+	ua_strips_run(&dev);
+	assert(host.strips->state == UA_STRIPS_FAILED);
+	assert(!host.strips->created && host.strips->failures == 1);
+	assert(HAS("route consumption unproven") && !sleeps_locked);
+	teardown("route stalled");
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	dev.dsp[0].rings_allocated = false;
+	assert(start_mkii(0) == -EBUSY);
+	ua_strips_run(&dev);
+	assert(!nputs && !host.dsp[1].uploads);
+	mkii();
+	dev.audio.sample_rate = 44100;
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(start_mkii(0) == -EBUSY);
+	ua_strips_run(&dev);
+	assert(!nputs && !host.dsp[1].uploads);
+	mkii();
+	ua_strips_init(&dev);
+	assert(host.strips->n == 2 && host.strips->n_mic == 2);
+	assert(host.strips->strip[0].synch == 0 && host.strips->strip[1].synch == 1);
+	cold_connect();
+	assert(host.dsp[1].owned);
+	ua_strips_run(&dev);
+	assert(host.strips->state == UA_STRIPS_IDLE && !nputs && !nraw);
+	assert(start_mkii(1) == -EPERM);
+	assert(start_mkii(2) == -EINVAL);
+	assert(!start_mkii(0));
+	plugin_rate_ready = false;
+	ua_strips_run(&dev);
+	plugin_rate_ready = true;
+	assert(host.strips->state == UA_STRIPS_IDLE && !nputs);
+	assert(start_mkii(0) == -EPERM);
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	assert(start_mkii(0) == -EPERM);
+	ua_strips_run(&dev);
+	if (host.strips->state != UA_STRIPS_LIVE) fprintf(stderr, "%s", k_log);
+	assert(host.strips->state == UA_STRIPS_LIVE);
+	assert(!host.dsp[0].uploads && host.dsp[1].uploads == 5);
+	assert(bus_owner[0] == 1 && bus_owner[1] == 1);
+	assert(strstr(proc(), "DSP 1: owned by this driver"));
+	/* Simulate the off-lock window after preparation but before publication. */
+	struct ua_xact *late = ua_xact_alloc(1, 0);
+	late->epoch = host.epoch;
+	ua_xact_inline(late, 0x001f0004, 0, 0, 0);
+	assert(!ua_xact_map(&dev, late));
+	teardown("disconnect");
+	unsigned int before = nputs;
+	assert(ua_xact_publish(&dev, late) == -ESTALE && nputs == before);
+	mutex_lock(&dev.lock);
+	ua_xact_discard(&dev, late);
+	mutex_unlock(&dev.lock);
+	ua_plugin_host_quiesce(&dev, "remove", true);
+	assert(!host.fence[1] && !host.dsp[1].quarantined);
+	assert(HAS("DSP 1 teardown consumed: 2 stops, 5 releases"));
+	connect_again();
+	assert(start_mkii(0) == -EPERM);
+	assert(host.dsp[1].releases == 5 && host.dsp[1].stops == 2);
+	for (int j = 0; j < 5; j++)
+		assert(host.strips->mod[j]->res[1].state == UA_RES_NONE);
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	host.payload_ready = payload_blocked;
+	ua_strips_run(&dev);
+	assert(!host.dsp[1].uploads && host.strips->state != UA_STRIPS_LIVE);
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	ua_strips_run(&dev);
+	mutex_lock(&host.mutex);
+	mutex_lock(&dev.lock);
+	assert(!ua_strips_stop_mkii(&dev));
+	assert(ua_strips_stop_mkii(&dev) == -EPERM);
+	mutex_unlock(&dev.lock);
+	assert(!ua_plugin_fence_wait(&dev, 1));
+	mutex_unlock(&host.mutex);
+	assert(host.dsp[1].releases == 5 && host.dsp[1].stops == 2);
+	assert(!host.fence[1] && host.strips->state == UA_STRIPS_IDLE);
+	teardown_host();
+	return 0;
+}
+''')
+
+
+def test_mkii_invalid_position_cannot_prove_drain():
+    fn = csrc.extract(csrc.source('ua_dsp.c'), 'int ua_dsp_ring_update_pos(')
+    csrc.build_and_run(r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+typedef uint32_t u32;
+#define UA_RING_POSITION 4
+#define UA_DEV_APOLLO_TWIN_MKII 0x92
+struct ua_device { u32 device_type, pos; };
+struct ua_dsp_ring { u32 reg_base, capacity, hw_pos; };
+static u32 ua_read(struct ua_device *ua, u32 offset)
+{
+    assert(offset == 4);
+    return ua->pos;
+}
+""" + fn + r"""
+int main(void)
+{
+    struct ua_device ua = {0x92, 1024};
+    struct ua_dsp_ring ring = {0, 1024, 0};
+    assert(ua_dsp_ring_update_pos(&ua, &ring) == -EIO);
+    ua.pos = UINT32_MAX;
+    assert(ua_dsp_ring_update_pos(&ua, &ring) == -ENODEV);
+    ua.pos = 1023;
+    assert(!ua_dsp_ring_update_pos(&ua, &ring) && ring.hw_pos == 1023);
+    return 0;
+}
+""")
+
+
+def test_mkii_failed_connect_precedes_rate_ack():
+    audio = csrc.source('ua_audio.c')
+    connect = csrc.extract(audio, 'static int ua_audio_connect(')
+    tail = connect.split('ua_kext_ring_connect(ua);', 1)[1]
+    guard = tail.split('ua_audio_rate_ack_real(', 1)[0]
+    assert 'if (ua->mkii_test && !ua->dsps_connected)' in guard
+    assert 'audio->connected = false;' in guard and 'return -EIO;' in guard
+    init = csrc.extract(audio, 'int ua_audio_init(')
+    assert 'return ua->mkii_test ? ret : 0;' in init.split('ret = ua_audio_initial_connect(ua);')[1]
+
+
+def test_mkii_dma_readback():
+    dsp = csrc.source('ua_dsp.c')
+    block = dsp.split('u32 en = 0, dma;', 1)[1].split('DMA_CTRL after per-DSP enable:', 1)[0]
+    block = block.rsplit('dev_info(', 1)[0]
+    csrc.build_and_run(r"""
+#include <assert.h>
+#include <errno.h>
+typedef unsigned int u32;
+#define UA_REG_DMA_CTRL 0
+#define UA_DMA_RESET_V2_MASK 0x1ff00
+#define BIT(i) (1u << (i))
+#define dev_info(...) ((void)0)
+struct ua_device {
+    unsigned num_dsps, mkii_test, dma_ctrl_cache;
+    struct { unsigned rings_allocated; } dsp[2];
+};
+static unsigned reads[3], nr, nw;
+#define ua_read(u,r) reads[nr++]
+static void ua_write(struct ua_device *ua, unsigned reg, unsigned val)
+{
+    assert(ua && reg == UA_REG_DMA_CTRL);
+    assert(nw < 3 && val == (nw == 1 ? 0x607 : 7));
+    nw++;
+}
+static int enable(struct ua_device *ua)
+{
+    unsigned i;
+    u32 en = 0, dma;
+""" + block + r"""
+    return 0;
+}
+int main(void)
+{
+    struct ua_device dev = {2,1,0,{{1},{1}}};
+    for (unsigned fail = 0; fail <= 3; fail++) {
+        nr = nw = 0;
+        reads[0] = 1;
+        reads[1] = reads[2] = 7;
+        if (fail < 3)
+            reads[fail] = ~0u;
+        assert(enable(&dev) == (fail == 3 ? 0 : -EIO));
+        assert(nw == (fail < 2 ? fail : 3));
+    }
+    return 0;
+}
+""")
+
+
+def test_mkii_capture_gate():
+    audio = csrc.source('ua_audio.c')
+    hdr = csrc.source('ua_apollo.h')
+    prep = csrc.extract(audio, 'static int ua_audio_prepare_transport(')
+    assert prep.index('ua_io_map_prepare(ua)') < prep.index('!ua_mkii_capture_ready(ua)') < prep.index('ua_write(')
+    assert 'dma_ctrl != 7' in prep and 'frame_ctr != 8' in prep
+    macros = ''.join(line+'\n' for line in hdr.replace('\\\n','').splitlines()
+                     if line.startswith(('#define UA_RB_PREAMP_GAINC(', '#define UA_RB_PREAMP_MICLINE(',
+                                         '#define UA_RB_PREAMP_48V(', '#define UA_RB_HIZ_DETECT(')))
+    csrc.build_and_run(r"""
+#include <assert.h>
+#include <stdbool.h>
+typedef unsigned int u32;
+#define UA_DIR_REC 0
+#define UA_DIR_PLAY 1
+#define lockdep_assert_held(x) ((void)0)
+static bool mkii_capture_once, live = true, link = true;
+#define ua_strips_live(x) live
+#define ua_mkii_link_ready(x) link
+struct ua_chan_map { int channels, slot[2], ch_id[2]; };
+struct ua_audio {
+    struct ua_chan_map chan_map[2];
+    int io_ready, io_layout_stale, transport_running, io_map_active, io_map_rate;
+    int ax_fault_latch, buf_frame_size, io_desc_bad[2], rec_channels, play_channels;
+    struct { int valid, count; } io_desc[2];
+};
+struct ua_device { struct ua_audio audio; u32 mixer_rb_data[4]; bool mixer_rb_seen, aceface_done; };
+""" + macros + csrc.extract(hdr, 'static inline int ua_preamp_gain_db_from_code(') +
+                       csrc.extract(audio, 'static bool ua_mkii_capture_ready(') + r"""
+int main(void)
+{
+    struct ua_device u = {
+        .audio = { .chan_map = {{16,{0,1},{1,2}}}, .io_ready = 1, .io_map_active = 1,
+                   .io_map_rate = 48000, .buf_frame_size = 8192, .rec_channels = 34,
+                   .play_channels = 46, .io_desc = {{1,34},{1,46}} },
+        .mixer_rb_data = {65,0,0,28 + (30 << 6)}, .mixer_rb_seen = true, .aceface_done = true
+    };
+    assert(!ua_mkii_capture_ready(&u));
+    mkii_capture_once = true;
+    assert(ua_mkii_capture_ready(&u));
+#define REJECT(field,value) do { struct ua_device bad = u; bad.field = value; \
+    assert(!ua_mkii_capture_ready(&bad)); } while (0)
+    REJECT(mixer_rb_data[0],1);
+    REJECT(mixer_rb_data[0],65 | (1 << 9));
+    REJECT(mixer_rb_data[0],65 | (1 << 24));
+    REJECT(mixer_rb_data[3],28);
+    REJECT(audio.io_desc_bad[1],1);
+    REJECT(audio.io_desc[0].count,36);
+    REJECT(audio.chan_map[0].slot[1],2);
+    REJECT(audio.ax_fault_latch,1);
+    REJECT(audio.transport_running,1);
+    REJECT(audio.io_map_rate,44100);
+    live = false;
+    assert(!ua_mkii_capture_ready(&u));
+    live = true;
+    link = false;
+    assert(!ua_mkii_capture_ready(&u));
+    return 0;
+}
+""")

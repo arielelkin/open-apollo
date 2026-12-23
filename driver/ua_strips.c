@@ -75,12 +75,13 @@
 #include <sound/info.h>
 
 #include "ua_apollo.h"
+#include "ua_compat.h"
 #include "ua_plugin_host.h"
 
 static bool input_strips;
 module_param(input_strips, bool, 0444);
 MODULE_PARM_DESC(input_strips,
-		 "EXPERIMENTAL: create the Console's Mic Input Strip on DSP 0 for every analog preamp input after a connect (and rebuild them after each rate change), as the macOS driver does, so the analog inputs reach the record channels, the monitor mix and the meters after a Linux cold start. Needs the strip modules in /lib/firmware/universal-audio/dsp/ (oa-assets firmware, from your own UA install) and an Apollo power-cycled with this driver loaded; strips another OS left are never touched. Apollo x4 and Twin X Gen 2 (default: off)");
+		 "EXPERIMENTAL: create the Console's Mic Input Strip on the selected DSP for every analog preamp input after a connect (and rebuild them after each rate change), as the macOS driver does, so the analog inputs reach the record channels, the monitor mix and the meters after a Linux cold start. Needs the strip modules in /lib/firmware/universal-audio/dsp/ (oa-assets firmware, from your own UA install) and an Apollo power-cycled with this driver loaded; strips another OS left are never touched. Apollo x4, Twin X Gen 2 and experimental Twin MkII DUO (manual start only, 48 kHz analog, DSP 1, no phantom resync; default: off)");
 
 /*
  * Bring-up aid: send only the first N steps of each strip (1 code pages,
@@ -108,7 +109,7 @@ MODULE_PARM_DESC(input_strips_virtual,
 static unsigned int input_strips_form = 1;
 module_param(input_strips_form, uint, 0444);
 MODULE_PARM_DESC(input_strips_form,
-		 "With input_strips=1, bring-up only: how a code page's record is sent: 0 = the recipe run on titan (architecture byte in the id word, word 2 zero; default), 1 = as UAD2System sends a registered record (word 2's upper half cleared)");
+		 "With input_strips=1, bring-up only: how a code page's record is sent: 0 = the recipe run on titan (architecture byte in the id word, word 2 zero), 1 = as UAD2System sends a registered record (word 2's upper half cleared; default)");
 
 /*
  * input_strips_params=1 (bring-up): the Mic strip's parameters exactly as
@@ -129,7 +130,7 @@ MODULE_PARM_DESC(input_strips_route,
 static unsigned int input_strips_dsp = 1;
 module_param(input_strips_dsp, uint, 0444);
 MODULE_PARM_DESC(input_strips_dsp,
-		 "With input_strips=1, bring-up only: the DSP the strips are built on (default 0)");
+		 "With input_strips=1, bring-up only: the DSP the strips are built on (default 1)");
 /* input_strips_dsp, checked against the DSP count by ua_strips_init() */
 static unsigned int ua_strips_dsp;
 
@@ -141,7 +142,7 @@ MODULE_PARM_DESC(input_strips_phantom,
 static unsigned int input_strips_params = 1;
 module_param(input_strips_params, uint, 0444);
 MODULE_PARM_DESC(input_strips_params,
-		 "With input_strips=1, bring-up only: 1 writes the Mic strip's parameters as UA's captured Solo USB stream does (48 kHz only); 0 = the A1 recipe (default)");
+		 "With input_strips=1, bring-up only: 1 writes the Mic strip's parameters as UA's captured Solo USB stream does (48 kHz only, default); 0 = the A1 recipe");
 
 /*
  * input_strips_rebuild: writing it (root) takes every live strip down and
@@ -774,6 +775,13 @@ static const struct {
 } ua_strips_models[] = {
 	{ UA_DEV_APOLLO_X4, 0, 0x18 },
 	/*
+	 * Stretch: ANALOG 1/2 have synch_in 0/1. Native TB2 DUO,
+	 * firmware 9.15.36228: both DSPs report code base 0xe0000
+	 * and data tops 0x9d1b8, 0xc6ffe, 0x8ffe000. Recheck the
+	 * live geometry and cold-start ownership in ua_strips_begin.
+	 */
+	{ UA_DEV_APOLLO_TWIN_MKII, 0, 0x18 },
+	/*
 	 * Twin X Gen 2: devices/apollo-twin-x-gen-2.json has ANALOG 1/2 on
 	 * synch_in 0/1 and VIRTUAL 1-8 on 24-31, the x4's layout, and both
 	 * DSPs' pools read the recipe's geometry on a Duo (the strips go to
@@ -804,6 +812,7 @@ enum ua_strips_state {
 	UA_STRIPS_IDLE,		/* nothing of ours on DSP 0 */
 	UA_STRIPS_ARMED,	/* connected: the host's work starts a pass */
 	UA_STRIPS_CREATING,	/* strips going out one by one */
+	UA_STRIPS_FAILED,	/* partial pass requiring teardown */
 	UA_STRIPS_LIVE,		/* the pass is over: these strips exist */
 };
 
@@ -858,6 +867,7 @@ struct ua_strips {
 	u64 epoch;				/* of the pass */
 	unsigned long armed;			/* jiffies */
 	int rebuild_seen;
+	bool start_requested;
 	bool scratch_set;
 	bool delay_busy;		/* pins plain rows against manual rebuild */
 	unsigned int passes, created, teardowns, failures;
@@ -870,6 +880,7 @@ static const char *ua_strips_state_name(enum ua_strips_state s)
 	case UA_STRIPS_IDLE:		return "idle";
 	case UA_STRIPS_ARMED:		return "armed";
 	case UA_STRIPS_CREATING:	return "creating";
+	case UA_STRIPS_FAILED:		return "failed";
 	case UA_STRIPS_LIVE:		return "live";
 	}
 	return "?";
@@ -980,6 +991,20 @@ void ua_strips_init(struct ua_device *ua)
 		st->off_why = "no verified analog input map for this model";
 		return;
 	}
+	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
+	    (ua->num_dsps != 2 || ua_strips_dsp != 1 || input_strips_inputs > 2)) {
+		ua_strips_disable(ua, st,
+				  "Twin MkII requires a DUO, DSP 1 and at most two inputs");
+		return;
+	}
+	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
+	    (input_strips_form != 1 || input_strips_params != 1 ||
+	     input_strips_steps || (input_strips_mask & 3) != 3 ||
+	     input_strips_inputs == 1 || input_strips_route != 0x1ffff)) {
+		ua_strips_disable(ua, st,
+				  "Twin MkII needs two complete SDK strips with captured parameters and default routing");
+		return;
+	}
 	st->first_synch = ua_strips_models[i].first_synch;
 	i_model = i;
 
@@ -999,6 +1024,8 @@ void ua_strips_init(struct ua_device *ua)
 	st->n_mic = st->n;
 	/* Then the Virtual inputs' Input Strips, after every Mic strip */
 	vmask = input_strips_virtual & (BIT(UA_STRIP_MAX_VIRTUAL) - 1);
+	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII)
+		vmask = 0;
 	for (i = 0; i < UA_STRIP_MAX_VIRTUAL; i++) {
 		if (!(vmask & BIT(i)))
 			continue;
@@ -1308,12 +1335,55 @@ void ua_strips_connected(struct ua_device *ua)
 	if (!st)
 		return;
 	lockdep_assert_held(&ua->lock);
+	/* A reconnect must never trigger the experimental MkII upload. */
+	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII)
+		return;
 	if (st->state != UA_STRIPS_IDLE || !ua_plugin_dsp_admitted(ua, ua_strips_dsp))
 		return;
 	st->state = UA_STRIPS_ARMED;
 	st->armed = jiffies;
 	queue_delayed_work(system_wq, &h->work,
 			   msecs_to_jiffies(UA_STRIPS_SETTLE_MS));
+}
+
+/*
+ * One explicit pass per probe. Compare the administrator's five expected
+ * SHA-256 digests with the actual retained catalog entries, in recipe order.
+ * A request at the wrong rate or before ownership is never saved for later.
+ */
+int ua_strips_start_mkii(struct ua_device *ua, const char *hashes, size_t count)
+{
+	struct ua_plugin_host *h = ua->host;
+	struct ua_strips *st = h ? h->strips : NULL;
+	char hex[65];
+	unsigned int j;
+
+	lockdep_assert_held(&ua->lock);
+	if (ua->device_type != UA_DEV_APOLLO_TWIN_MKII || !st ||
+	    st->state != UA_STRIPS_IDLE || st->start_requested || st->n_mic != 2 ||
+	    ua_plugin_host_enabled() || ua_plugin_chain_enabled())
+		return -EPERM;
+	if (count != 64 * UA_STRIP_MODS)
+		return -EINVAL;
+	for (j = 0; j < UA_STRIP_MODS; j++) {
+		if (!st->mod[j])
+			return -EINVAL;
+		bin2hex(hex, st->mod[j]->sha256, 32);
+		if (memcmp(hashes + 64 * j, hex, 64))
+			return -EPERM;
+	}
+	if (!ua->dsps_connected || !ua_plugin_dsp_admitted(ua, 0) ||
+	    !ua_plugin_dsp_admitted(ua, 1) || !ua->dsp[0].rings_allocated ||
+	    !ua->dsp[1].rings_allocated || ua->audio.sample_rate != 48000 ||
+	    !ua_audio_plugin_rate_ready(ua))
+		return -EBUSY;
+	st->start_requested = true;
+	st->epoch = h->epoch;
+	st->state = UA_STRIPS_ARMED;
+	st->armed = jiffies;
+	queue_delayed_work(system_wq, &h->work,
+			   msecs_to_jiffies(UA_STRIPS_SETTLE_MS));
+	return 0;
 }
 
 /* Record the pools decision; log it when it differs from the last one */
@@ -1377,7 +1447,10 @@ static void ua_strips_fail(struct ua_device *ua, struct ua_strips *st,
 		any |= st->strip[k].state != UA_STRIP_NONE;
 	for (k = 0; k < UA_STRIP_MODS; k++)
 		any |= st->mod_state[k] != UA_MOD_NONE;
-	st->state = any ? UA_STRIPS_LIVE : UA_STRIPS_IDLE;
+	if (any && ua->device_type == UA_DEV_APOLLO_TWIN_MKII)
+		st->state = UA_STRIPS_FAILED;
+	else
+		st->state = any ? UA_STRIPS_LIVE : UA_STRIPS_IDLE;
 }
 
 /*
@@ -1395,6 +1468,22 @@ static int ua_strips_begin(struct ua_device *ua, struct ua_strips *st)
 	int ret;
 
 	st->state = UA_STRIPS_IDLE;
+	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
+	    ua->audio.sample_rate != 48000) {
+		ua_strips_decide(ua, UA_POOLS_UNCHECKED,
+				 "Twin MkII input strips require 48 kHz");
+		return -EINVAL;
+	}
+	/* The non-host DSP also receives a direct-output route. */
+	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
+	    (!ua->dsp[0].rings_allocated || !h->dsp[0].owned ||
+	     h->dsp[0].quarantined || !h->dsp[0].geom_read ||
+	     !h->dsp[0].pools || !ua_pool_owner_idle(h->dsp[0].pools) ||
+	     h->fence[0])) {
+		ua_strips_decide(ua, UA_POOLS_IN_USE,
+				 "Twin MkII needs an idle, cold-owned DSP 0 for routing");
+		return -EPERM;
+	}
 	if (!ua->dsps_connected || !ua->dsp[ua_strips_dsp].rings_allocated) {
 		ua_strips_decide(ua, UA_POOLS_UNCHECKED,
 				 "DSP 0 is not ring-connected (kext_connect=0, or its connect failed)");
@@ -1600,13 +1689,13 @@ static int ua_strips_upload(struct ua_device *ua, struct ua_strips *st,
 		if (st->gen != gen) {
 			/* torn down meanwhile: the release went after it */
 			if (st->mod_released[j])
-				st->mod[j]->res[0].state = UA_RES_NONE;
+				st->mod[j]->res[ua_strips_dsp].state = UA_RES_NONE;
 			mutex_unlock(&ua->lock);
 			return -ECANCELED;
 		}
 		/* a failed upload the DSP may have seen still needs its release */
 		st->mod_state[j] = !ret ? UA_MOD_RESIDENT :
-				   st->mod[j]->res[0].state != UA_RES_NONE ?
+				   st->mod[j]->res[ua_strips_dsp].state != UA_RES_NONE ?
 				   UA_MOD_UPLOADING : UA_MOD_NONE;
 		mutex_unlock(&ua->lock);
 		if (ret)
@@ -1649,7 +1738,17 @@ void ua_strips_run(struct ua_device *ua)
 	 * rather than building at the default before the first PCM clock write.
 	 * Each retry is deferred; no polling sleep or resource lease is held.
 	 */
+	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII && st->epoch != h->epoch) {
+		st->state = UA_STRIPS_IDLE;
+		mutex_unlock(&ua->lock);
+		goto out;
+	}
 	if (!ua_audio_plugin_rate_ready(ua)) {
+		if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII) {
+			st->state = UA_STRIPS_IDLE;
+			mutex_unlock(&ua->lock);
+			goto out;
+		}
 		queue_delayed_work(system_wq, &h->work,
 				   msecs_to_jiffies(UA_STRIPS_SETTLE_MS));
 		mutex_unlock(&ua->lock);
@@ -1667,12 +1766,12 @@ void ua_strips_run(struct ua_device *ua)
 	gen = st->gen;
 	if (st->n > st->n_mic)
 		dev_info(&ua->pdev->dev,
-			 "input strips: DSP0 pools empty, creating %u Mic Input Strip(s) and %u Virtual Input Strip(s) at %u Hz\n",
-			 st->n_mic, st->n - st->n_mic, st->rate.rate);
+			 "input strips: DSP%u pools empty, creating %u Mic Input Strip(s) and %u Virtual Input Strip(s) at %u Hz\n",
+			 ua_strips_dsp, st->n_mic, st->n - st->n_mic, st->rate.rate);
 	else
 		dev_info(&ua->pdev->dev,
-			 "input strips: DSP0 pools empty, creating %u Mic Input Strip(s) at %u Hz\n",
-			 st->n, st->rate.rate);
+			 "input strips: DSP%u pools empty, creating %u Mic Input Strip(s) at %u Hz\n",
+			 ua_strips_dsp, st->n, st->rate.rate);
 	mutex_unlock(&ua->lock);
 
 	ret = ua_strips_upload(ua, st, gen);
@@ -1726,6 +1825,11 @@ void ua_strips_run(struct ua_device *ua)
 			mutex_unlock(&ua->lock);
 			goto out;
 		}
+		if (h->payload_ready && !h->payload_ready(ua)) {
+			ua_strips_fail(ua, st, -EIO, "link lost before routing", &st->strip[k]);
+			mutex_unlock(&ua->lock);
+			goto out;
+		}
 		st->strip[k].state = UA_STRIP_LIVE;
 		st->strip[k].ack_ms = jiffies_to_msecs(jiffies - t0);
 		/*
@@ -1733,6 +1837,12 @@ void ua_strips_run(struct ua_device *ua)
 		 * solo must reach it (the x4's input bus is its DSP input).
 		 */
 		ret = ua_dsp_move_bus(ua, st->strip[k].synch, ua_strips_dsp);
+		if (ret && ua->device_type == UA_DEV_APOLLO_TWIN_MKII) {
+			ua_strips_fail(ua, st, ret, "mix coefficients incomplete",
+				       &st->strip[k]);
+			mutex_unlock(&ua->lock);
+			goto out;
+		}
 		if (ret)
 			dev_warn(&ua->pdev->dev,
 				 "input strips: input %u's mix coefficients not all sent to DSP %u (%d)\n",
@@ -1741,15 +1851,44 @@ void ua_strips_run(struct ua_device *ua)
 		for (dsp = 0; dsp < ua->num_dsps; dsp++) {
 			if (dsp == ua_strips_dsp || !ua->dsp[dsp].rings_allocated)
 				continue;
+			if (h->payload_ready && !h->payload_ready(ua)) {
+				ua_strips_fail(ua, st, -EIO, "link lost before route", &st->strip[k]);
+				mutex_unlock(&ua->lock);
+				goto out;
+			}
 			ret = ua_dsp_ring_send_raw(ua, dsp, UA_STRIP_CMD_INPUT,
 						   st->strip[k].synch,
 						   UA_STRIP_INPUT_ROUTE,
 						   UA_STRIP_ROUTE_NONE);
+			if (ret && ua->device_type == UA_DEV_APOLLO_TWIN_MKII) {
+				ua_strips_fail(ua, st, ret, "direct output route incomplete",
+					       &st->strip[k]);
+				mutex_unlock(&ua->lock);
+				goto out;
+			}
 			if (ret)
 				dev_warn(&ua->pdev->dev,
 					 "input strips: route default for %s on DSP %u not queued (%d)\n",
 					 ua_strip_label(&st->strip[k], lbl,
 							sizeof(lbl)), dsp, ret);
+		}
+		if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII) {
+			u32 ring_gen[2] = { ua->dsp[0].cmd.gen, ua->dsp[1].cmd.gen };
+			u64 epoch = st->epoch;
+
+			mutex_unlock(&ua->lock);
+			ret = ua_xact_wait_commands(ua, epoch, ring_gen);
+			mutex_lock(&ua->lock);
+			if (st->gen != gen) {
+				mutex_unlock(&ua->lock);
+				goto out;
+			}
+			if (ret || h->epoch != epoch || !ua_audio_plugin_rate_ready(ua)) {
+				ua_strips_fail(ua, st, ret ? ret : -ESTALE,
+					       "route consumption unproven", &st->strip[k]);
+				mutex_unlock(&ua->lock);
+				goto out;
+			}
 		}
 		mutex_unlock(&ua->lock);
 	}
@@ -1774,7 +1913,7 @@ void ua_strips_run(struct ua_device *ua)
 	if (live)
 		h->phantom_pending = false;
 	mutex_unlock(&ua->lock);
-	if (live && input_strips_phantom) {
+	if (live && input_strips_phantom && ua->device_type != UA_DEV_APOLLO_TWIN_MKII) {
 		unsigned int mask = 0;
 
 		for (k = 0; k < st->n_mic; k++)
@@ -1815,8 +1954,13 @@ void ua_strips_teardown(struct ua_device *ua, const char *why)
 		st->state = UA_STRIPS_IDLE;
 		return;
 	}
-	if (st->state != UA_STRIPS_CREATING && st->state != UA_STRIPS_LIVE)
+	if (st->state != UA_STRIPS_CREATING && st->state != UA_STRIPS_LIVE &&
+	    st->state != UA_STRIPS_FAILED)
 		return;
+	/* Invalidate even a prepared upload currently retrying publication.
+	 * The MkII test excludes other plug-in host clients. */
+	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII)
+		ua_plugin_epoch_bump(ua, "Twin MkII strip teardown");
 	st->gen++;
 	st->teardowns++;
 
@@ -1835,7 +1979,7 @@ void ua_strips_teardown(struct ua_device *ua, const char *why)
 		if (st->mod_state[j] != UA_MOD_NONE && released[j]) {
 			ua_release_build(x, &st->mod[j]->info);
 			st->mod_released[j] = true;
-			st->mod[j]->res[0].state = UA_RES_NONE;
+			st->mod[j]->res[ua_strips_dsp].state = UA_RES_NONE;
 			rels++;
 		}
 	}
@@ -1858,11 +2002,33 @@ void ua_strips_teardown(struct ua_device *ua, const char *why)
 		h->dsp[ua_strips_dsp].stops += stops;
 		h->dsp[ua_strips_dsp].releases += rels;
 		ua_plugin_fence_set(ua, ua_strips_dsp, x);
-		dev_info(&ua->pdev->dev,
-			 "input strips: %u strip(s) stopped%s (%s)\n", stops,
-			 rels ? ", modules released" : "", why);
+		if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII)
+			dev_info(&ua->pdev->dev, "input strips: queued %u stops and %u releases (%s)\n",
+				 stops, rels, why);
+		else
+			dev_info(&ua->pdev->dev,
+				 "input strips: %u strip(s) stopped%s (%s)\n", stops,
+				 rels ? ", modules released" : "", why);
 	}
 	ua_strips_forget(ua, st);
+}
+
+/* Must establish a new fence for exactly this pass before waiting. */
+int ua_strips_stop_mkii(struct ua_device *ua)
+{
+	struct ua_plugin_host *h = ua->host;
+	struct ua_strips *st = h->strips;
+
+	lockdep_assert_held(&h->mutex);
+	lockdep_assert_held(&ua->lock);
+	if (ua->device_type != UA_DEV_APOLLO_TWIN_MKII || !st ||
+	    st->state != UA_STRIPS_LIVE || st->created != 1 || st->failures ||
+	    h->fence[1] || h->dsp[1].stops || h->dsp[1].releases)
+		return -EPERM;
+	ua_strips_teardown(ua, "manual stop");
+	if (!h->fence[1] || h->dsp[1].stops != 2 || h->dsp[1].releases != 5)
+		return -EIO;
+	return 0;
 }
 
 /**
@@ -1898,6 +2064,8 @@ void ua_strips_service(struct ua_device *ua)
 	int want;
 
 	if (!st)
+		return;
+	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII)
 		return;
 	want = atomic_read(&ua_strips_rebuilds);
 	if (want == st->rebuild_seen)
@@ -1943,8 +2111,8 @@ void ua_strips_proc(struct ua_device *ua, struct snd_info_buffer *buf)
 	}
 	snd_iprintf(buf, "  pools: %s%s%s\n", ua_strips_pools_name(st->pools),
 		    st->why[0] ? ": " : "", st->why);
-	snd_iprintf(buf, "  DSP 0: %s%s, boot word 0x%08x at the last cold start\n",
-		    d->owned ? "owned by this driver" : "not this driver's",
+	snd_iprintf(buf, "  DSP %u: %s%s, boot word 0x%08x at the last cold start\n",
+		    ua_strips_dsp, d->owned ? "owned by this driver" : "not this driver's",
 		    d->quarantined ? ", quarantined" : "", d->boot_word);
 	if (st->fail_why[0])
 		snd_iprintf(buf, "  last failure: %s\n", st->fail_why);

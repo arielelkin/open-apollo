@@ -160,6 +160,14 @@ int ua_plugin_fence_wait(struct ua_device *ua, unsigned int dsp)
 	if (ret && ret != -ENODEV)
 		ua_plugin_quarantine(ua, dsp, "a teardown was not taken", ret);
 	if (h->fence[dsp] == x) {
+		if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII) {
+			if (ret)
+				dev_warn(&ua->pdev->dev, "DSP %u teardown unproven (%d)\n", dsp, ret);
+			else
+				dev_info(&ua->pdev->dev,
+					 "DSP %u teardown consumed: %u stops, %u releases since probe\n",
+					 dsp, h->dsp[dsp].stops, h->dsp[dsp].releases);
+		}
 		h->fence[dsp] = NULL;
 		ua_xact_done(ua, x);
 	}

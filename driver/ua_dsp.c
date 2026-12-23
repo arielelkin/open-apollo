@@ -141,6 +141,8 @@ int ua_dsp_ring_update_pos(struct ua_device *ua, struct ua_dsp_ring *ring)
 		return -ENODEV;
 	if (pos < ring->capacity)
 		ring->hw_pos = pos;
+	else if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII)
+		return -EIO; /* A stale consumer index cannot prove a drain. */
 	return 0;
 }
 
@@ -532,6 +534,8 @@ static int ua_dsp_ring_regs_resync(struct ua_device *ua, u32 ring_base)
 
 	if (pos == 0xFFFFFFFF)
 		return -ENODEV;
+	if (ua->mkii_test && pos >= UA_RING_MAX_SIZE)
+		return -EIO;
 	if (pos >= UA_RING_MAX_SIZE)
 		pos = 0;
 
@@ -542,13 +546,22 @@ static int ua_dsp_ring_regs_resync(struct ua_device *ua, u32 ring_base)
 		next = ua_read(ua, ring_base + UA_RING_POSITION);
 		if (next == 0xFFFFFFFF)
 			return -ENODEV;
+		if (ua->mkii_test && next >= UA_RING_MAX_SIZE)
+			return -EIO;
 		if (next >= UA_RING_MAX_SIZE)
 			next = 0;
-		if (next == pos)
+		if (next == pos) {
+			if (ua->mkii_test &&
+			    (ua_read(ua, ring_base + UA_RING_DOORBELL) != pos ||
+			     ua_read(ua, ring_base + UA_RING_WRITE_PTR) != pos))
+				return -EIO;
 			return pos;
+		}
 		pos = next;
 	}
 
+	if (ua->mkii_test)
+		return -EBUSY;
 	/* Still moving after three passes: settle on the latest index */
 	ua_write(ua, ring_base + UA_RING_DOORBELL, pos);
 	ua_write(ua, ring_base + UA_RING_WRITE_PTR, pos);
@@ -597,7 +610,7 @@ static int ua_dsp_ring_resync(struct ua_device *ua, struct ua_dsp_ring *ring)
  *   Write page addresses to PAGE0_LO..PAGE3_HI (0x00..0x1C) and verify
  *   Zero the ring pages
  */
-static void __ua_dsp_ring_program(struct ua_device *ua,
+static int __ua_dsp_ring_program(struct ua_device *ua,
 				  struct ua_dsp_ring *ring,
 				  u32 ring_base, bool drain)
 {
@@ -611,13 +624,18 @@ static void __ua_dsp_ring_program(struct ua_device *ua,
 	int pos;
 
 	if (drain && ring->live &&
-	    !ua_dsp_ring_wait_idle(ua, ring, UA_RING_DRAIN_MS))
+	    !ua_dsp_ring_wait_idle(ua, ring, UA_RING_DRAIN_MS)) {
+		if (ua->mkii_test)
+			return -ETIMEDOUT;
 		dev_warn_ratelimited(&ua->pdev->dev,
 				     "ring @0x%04x: %u entries not consumed in %u ms, abandoning them\n",
 				     ring_base, ua_dsp_ring_pending(ring),
 				     UA_RING_DRAIN_MS);
+	}
 
 	pos = ua_dsp_ring_resync(ua, ring);
+	if (ua->mkii_test && pos < 0)
+		return pos;
 
 	dev_dbg(&ua->pdev->dev,
 		"ring @0x%04x: program write_ptr=%d\n", ring_base, pos);
@@ -639,11 +657,14 @@ static void __ua_dsp_ring_program(struct ua_device *ua,
 		u32 wr_lo = lower_32_bits(ring->page_addrs[i]);
 		u32 wr_hi = upper_32_bits(ring->page_addrs[i]);
 
-		if (rd_lo != wr_lo || rd_hi != wr_hi)
+		if (rd_lo != wr_lo || rd_hi != wr_hi) {
 			dev_warn(&ua->pdev->dev,
 				 "ring @0x%04x page%u MISMATCH: "
 				 "wrote %08x:%08x read %08x:%08x\n",
 				 ring_base, i, wr_hi, wr_lo, rd_hi, rd_lo);
+			if (ua->mkii_test)
+				return -EIO;
+		}
 	}
 
 	/* Zero ring pages (abandoned slots must not hold descriptors) */
@@ -651,6 +672,7 @@ static void __ua_dsp_ring_program(struct ua_device *ua,
 		memset(ring->pages[i], 0, UA_PCIE_PAGE_SIZE);
 
 	ring->live = pos >= 0;
+	return 0;
 }
 
 /*
@@ -862,6 +884,8 @@ int ua_dsp_rings_init(struct ua_device *ua)
 				dev_warn(&ua->pdev->dev,
 					 "DSP %u: cmd ring alloc failed (%d)\n",
 					 i, ret);
+				if (ua->mkii_test)
+					return ret;
 				continue;
 			}
 
@@ -873,10 +897,13 @@ int ua_dsp_rings_init(struct ua_device *ua)
 					 "DSP %u: resp ring alloc failed (%d)\n",
 					 i, ret);
 				ua_dsp_ring_free(ua, &ds->cmd);
+				if (ua->mkii_test)
+					return ret;
 				continue;
 			}
 		}
 
+		ds->rings_allocated = true;
 		/* Program hardware registers */
 		dev_dbg(&ua->pdev->dev,
 			"DSP %u: programming rings at BAR0+0x%04x "
@@ -888,12 +915,15 @@ int ua_dsp_rings_init(struct ua_device *ua)
 			i, &ds->cmd.page_addrs[0], &ds->resp.page_addrs[0]);
 
 		/* Fresh, or quiesced and neutralized: nothing to drain */
-		__ua_dsp_ring_program(ua, &ds->cmd,
+		ret = __ua_dsp_ring_program(ua, &ds->cmd,
 				      bank_base + UA_RING_CMD_OFFSET, false);
-		__ua_dsp_ring_program(ua, &ds->resp,
+		if (ret)
+			return ret;
+		ret = __ua_dsp_ring_program(ua, &ds->resp,
 				      bank_base + UA_RING_RESP_OFFSET, false);
+		if (ret)
+			return ret;
 
-		ds->rings_allocated = true;
 
 		/* Verify ring position registers are accessible */
 		{
@@ -903,6 +933,9 @@ int ua_dsp_rings_init(struct ua_device *ua)
 			u32 resp_pos = ua_read(ua, bank_base +
 					       UA_RING_RESP_OFFSET +
 					       UA_RING_POSITION);
+			if (ua->mkii_test && (cmd_pos != ds->cmd.write_ptr ||
+					      resp_pos != ds->resp.write_ptr))
+				return -EIO;
 			dev_dbg(&ua->pdev->dev,
 				"DSP %u: rings ready (cmd=%u resp=%u entries) "
 				"pos: cmd=%u resp=%u\n",
@@ -935,23 +968,34 @@ int ua_dsp_rings_init(struct ua_device *ua)
 		dev_info(&ua->pdev->dev,
 			 "DMA_CTRL before per-DSP enable: 0x%08x (enables 0x%x)\n",
 			 dma, en);
+		/* Only the cold DUO baseline is eligible for the test. */
+		if (ua->mkii_test && (dma != 1 || en != 6))
+			return -EIO;
 		ua_write(ua, UA_REG_DMA_CTRL,
 			 (dma & ~UA_DMA_RESET_V2_MASK) | en);
-		ua->dma_ctrl_cache = ua_read(ua, UA_REG_DMA_CTRL) &
-				     ~UA_DMA_RESET_V2_MASK;
+		dma = ua_read(ua, UA_REG_DMA_CTRL);
+		if (ua->mkii_test && dma != (1 | en))
+			return -EIO;
+		ua->dma_ctrl_cache = dma & ~UA_DMA_RESET_V2_MASK;
 		ua_write(ua, UA_REG_DMA_CTRL,
 			 ua->dma_ctrl_cache | (en << 8));
 		ua_write(ua, UA_REG_DMA_CTRL, ua->dma_ctrl_cache);
-		(void)ua_read(ua, UA_REG_DMA_CTRL);	/* flush */
+		dma = ua_read(ua, UA_REG_DMA_CTRL);	/* flush */
+		if (ua->mkii_test && dma != (1 | en))
+			return -EIO;
 		dev_info(&ua->pdev->dev,
 			 "DMA_CTRL after per-DSP enable: 0x%08x\n",
-			 ua_read(ua, UA_REG_DMA_CTRL));
+			 dma);
 
 		for (i = 0; i < ua->num_dsps; i++) {
 			if (!ua->dsp[i].rings_allocated)
 				continue;
-			ua_dsp_ring_resync(ua, &ua->dsp[i].cmd);
-			ua_dsp_ring_resync(ua, &ua->dsp[i].resp);
+			ret = ua_dsp_ring_resync(ua, &ua->dsp[i].cmd);
+			if (ua->mkii_test && ret < 0)
+				return ret;
+			ret = ua_dsp_ring_resync(ua, &ua->dsp[i].resp);
+			if (ua->mkii_test && ret < 0)
+				return ret;
 		}
 	} else if (ua->fw_v2) {
 		u32 dma = ua_read(ua, UA_REG_DMA_CTRL);
@@ -991,8 +1035,12 @@ int ua_dsp_rings_init(struct ua_device *ua)
 		for (i = 0; i < ua->num_dsps; i++) {
 			if (!ua->dsp[i].rings_allocated)
 				continue;
-			ua_dsp_ring_resync(ua, &ua->dsp[i].cmd);
-			ua_dsp_ring_resync(ua, &ua->dsp[i].resp);
+			ret = ua_dsp_ring_resync(ua, &ua->dsp[i].cmd);
+			if (ua->mkii_test && ret < 0)
+				return ret;
+			ret = ua_dsp_ring_resync(ua, &ua->dsp[i].resp);
+			if (ua->mkii_test && ret < 0)
+				return ret;
 		}
 	}
 
@@ -1079,7 +1127,8 @@ void ua_dsp_rings_quiesce(struct ua_device *ua)
 	unsigned int i;
 
 	/* kext_connect: the disconnect is the date word alone (R83) */
-	(void)ua_dsp_disconnect_notify(ua);
+	if (ua_dsp_disconnect_notify(ua) && ua->mkii_test)
+		dev_warn(&ua->pdev->dev, "test disconnect failed\n");
 	/* dsp_msg_irq: stop counting and reading before the rings are emptied */
 	ua_dsp_irq_disarm(ua);
 
@@ -1092,8 +1141,8 @@ void ua_dsp_rings_quiesce(struct ua_device *ua)
 			continue;
 
 		for (r = 0; r < ARRAY_SIZE(rings); r++)
-			if (rings[r]->live)
-				ua_dsp_ring_wait_idle(ua, rings[r], 5);
+			if (rings[r]->live && !ua_dsp_ring_wait_idle(ua, rings[r], 5) && ua->mkii_test)
+				dev_warn(&ua->pdev->dev, "test drain failed\n");
 	}
 
 	/* Free what the rings are provably done with, while POSITION can
@@ -1106,8 +1155,10 @@ void ua_dsp_rings_quiesce(struct ua_device *ua)
 		if (!ds->rings_allocated)
 			continue;
 
-		ua_dsp_ring_resync(ua, &ds->cmd);
-		ua_dsp_ring_resync(ua, &ds->resp);
+		if (ua_dsp_ring_resync(ua, &ds->cmd) < 0 && ua->mkii_test)
+			dev_warn(&ua->pdev->dev, "test command resync failed\n");
+		if (ua_dsp_ring_resync(ua, &ds->resp) < 0 && ua->mkii_test)
+			dev_warn(&ua->pdev->dev, "test response resync failed\n");
 		ds->cmd.live = false;
 		ds->resp.live = false;
 	}
@@ -1126,20 +1177,27 @@ void ua_dsp_rings_quiesce(struct ua_device *ua)
  * mixer DSP left by macOS or by our own quiesce) DOORBELL = POSITION is
  * the value it already holds.
  */
-void ua_dsp_rings_neutralize(struct ua_device *ua)
+int ua_dsp_rings_neutralize(struct ua_device *ua)
 {
 	unsigned int i;
 
 	for (i = 0; i < ua->num_dsps; i++) {
 		u32 base = ua_dsp_base(i);
 		int cmd = ua_dsp_ring_regs_resync(ua, base + UA_RING_CMD_OFFSET);
-		int resp = ua_dsp_ring_regs_resync(ua,
+		int resp;
+
+		if (ua->mkii_test && cmd < 0)
+			return cmd;
+		resp = ua_dsp_ring_regs_resync(ua,
 						   base + UA_RING_RESP_OFFSET);
 
 		dev_dbg(&ua->pdev->dev,
 			"DSP %u: rings neutralized at cmd=%d resp=%d\n",
 			i, cmd, resp);
+		if (ua->mkii_test && resp < 0)
+			return resp;
 	}
+	return 0;
 }
 
 /**
@@ -1184,8 +1242,9 @@ void ua_dsp_cache_firmware(struct ua_device *ua, bool mixer, bool chain)
  * Must be called after ua_boot_transport_start() and before any
  * ua_dsp_send_block() calls.
  */
-void ua_dsp_rings_reprogram(struct ua_device *ua)
+int ua_dsp_rings_reprogram(struct ua_device *ua)
 {
+	int ret;
 	unsigned int i;
 
 	for (i = 0; i < ua->num_dsps; i++) {
@@ -1197,14 +1256,19 @@ void ua_dsp_rings_reprogram(struct ua_device *ua)
 
 		/* Right after a DMA reset pulse: nothing left to drain */
 		bank_base = ua_dsp_base(i);
-		__ua_dsp_ring_program(ua, &ds->cmd,
+		ret = __ua_dsp_ring_program(ua, &ds->cmd,
 				      bank_base + UA_RING_CMD_OFFSET, false);
-		__ua_dsp_ring_program(ua, &ds->resp,
+		if (ret)
+			return ret;
+		ret = __ua_dsp_ring_program(ua, &ds->resp,
 				      bank_base + UA_RING_RESP_OFFSET, false);
+		if (ret)
+			return ret;
 	}
 
 	dev_dbg(&ua->pdev->dev,
 		"DSP rings reprogrammed after transport start\n");
+	return 0;
 }
 
 /* ----------------------------------------------------------------
@@ -2984,8 +3048,10 @@ int ua_dsp_connect_all(struct ua_device *ua)
 			continue;
 
 		/* Resync the cmd ring to POSITION for a fresh command */
-		ua_dsp_ring_program(ua, &ds->cmd,
-				    bank_base + UA_RING_CMD_OFFSET);
+		ret = __ua_dsp_ring_program(ua, &ds->cmd,
+				    bank_base + UA_RING_CMD_OFFSET, true);
+		if (ret)
+			return ret;
 
 		entry = (struct ua_ring_entry){
 			.word0 = cpu_to_le32(UA_DSP_CMD_CONNECT),
@@ -3176,7 +3242,7 @@ int ua_dsp_connect_retry(struct ua_device *ua)
 {
 	int ret = ua_dsp_connect_all(ua);
 
-	if (!ret || atomic_read(&ua->shutdown) ||
+	if (!ret || ua->mkii_test || atomic_read(&ua->shutdown) ||
 	    !(dsp_ready_wait || ua_kext_connect))
 		return ret;
 

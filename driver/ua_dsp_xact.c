@@ -260,6 +260,9 @@ int ua_xact_submit(struct ua_device *ua, struct ua_xact *x)
 		return -ENODEV;
 	if (x->epoch != h->epoch)
 		return -ESTALE;
+	/* Revalidate on each retry. Stop/release commands have no payload. */
+	if (x->len && h->payload_ready && !h->payload_ready(ua))
+		return -EIO;
 	if (x->dsp >= ua->num_dsps || x->dsp >= UA_HOST_DSPS)
 		return -EINVAL;
 	ds = &ua->dsp[x->dsp];
@@ -465,6 +468,44 @@ int ua_xact_publish(struct ua_device *ua, struct ua_xact *x)
 		mutex_unlock(&ua->lock);
 		if (ret != -EAGAIN || time_after(jiffies, until))
 			return ret == -EAGAIN ? -EBUSY : ret;
+		usleep_range(1000, 1500);
+	}
+}
+
+/* Prove both DUO command rings passed the routing writes, off-lock. */
+int ua_xact_wait_commands(struct ua_device *ua, u64 epoch, const u32 gen[2])
+{
+	unsigned long until = jiffies + msecs_to_jiffies(UA_XACT_WAIT_MS);
+	unsigned int i;
+	int ret;
+
+	for (;;) {
+		mutex_lock(&ua->lock);
+		ret = 0;
+		for (i = 0; i < 2; i++) {
+			struct ua_dsp_ring *r = &ua->dsp[i].cmd;
+
+			if (atomic_read(&ua->shutdown) || i >= ua->num_dsps ||
+			    !ua->dsp[i].rings_allocated || !r->live || !r->capacity) {
+				ret = -ENODEV;
+				break;
+			}
+			if (ua->host->epoch != epoch || r->gen != gen[i]) {
+				ret = -ESTALE;
+				break;
+			}
+			if (ua_dsp_ring_update_pos(ua, r)) {
+				ret = -ENODEV;
+				break;
+			}
+			if (ua_dsp_ring_pending(r))
+				ret = -EAGAIN;
+		}
+		mutex_unlock(&ua->lock);
+		if (ret != -EAGAIN)
+			return ret;
+		if (time_after(jiffies, until))
+			return -ETIMEDOUT;
 		usleep_range(1000, 1500);
 	}
 }

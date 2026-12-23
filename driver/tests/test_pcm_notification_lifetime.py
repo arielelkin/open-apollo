@@ -26,7 +26,8 @@ struct snd_pcm_substream;
 struct ua_audio { int lock; struct snd_pcm_substream *play_sub, *rec_sub;
 		  bool transport_running; };
 struct pci_dev { int dev; };
-struct ua_device { struct ua_audio audio; int lock; struct pci_dev *pdev; };
+struct ua_device { struct ua_audio audio; int lock; struct pci_dev *pdev;
+		   bool mkii_test, mkii_capture_open; };
 struct snd_pcm_substream { struct ua_device *ua; int stream; };
 #define snd_pcm_substream_chip(s) ((s)->ua)
 static void mutex_lock(int *l) { assert(!*l); *l = 1; ua_locked = 1; }
@@ -52,7 +53,9 @@ int main(void)
 	assert(!stops && ua.audio.transport_running);
 
 	/* The last one closes: transport stopped, under ua->lock */
+	ua.mkii_test = ua.mkii_capture_open = true;
 	assert(ua_pcm_close(&rec) == 0);
+	assert(!ua.mkii_capture_open);
 	assert(!ua.audio.rec_sub && stops == 1 && stop_under_lock);
 	assert(!audio_locked && !ua_locked);
 	return 0;

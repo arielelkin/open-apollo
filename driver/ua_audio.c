@@ -3201,6 +3201,11 @@ post_handshake:
 				/* kext_connect: CPcieDevice::Connect's ring
 				 * connect follows the ACEFACE handshake */
 				ua_kext_ring_connect(ua);
+				/* Never post a rate ACK to a partially connected ring. */
+				if (ua->mkii_test && !ua->dsps_connected) {
+					audio->connected = false;
+					return -EIO;
+				}
 
 				/*
 				 * Activate plugin chain AFTER ACEFACE connect
@@ -3698,6 +3703,19 @@ static void ua_pirq_trace_event(struct ua_device *ua, u32 sp)
 	spin_unlock_irqrestore(&audio->pirq_trace_lock, flags);
 }
 
+static bool ua_mkii_capture_ready(struct ua_device *ua);
+
+static int ua_mkii_abort_arm(struct ua_device *ua)
+{
+	if (atomic_read(&ua->shutdown) ||
+	    ua_read(ua, UA_REG_FPGA_REV) != ua->fpga_rev)
+		return -ENODEV;
+	ua_write(ua, UA_REG_AX_CONTROL, 0);
+	if (ua_read(ua, UA_REG_AX_CONTROL))
+		dev_err(&ua->pdev->dev, "MkII transport disarm failed\n");
+	return -EIO;
+}
+
 /*
  * Prepare the transport engine.
  * Mirrors CPcieAudioExtension::PrepareTransport().
@@ -3725,6 +3743,9 @@ static int ua_audio_prepare_transport(struct ua_device *ua,
 	 * ua->lock, held from here to the transport start.
 	 */
 	ua_io_map_prepare(ua);
+	if (ua->mkii_test && (!ua->mkii_prepared || !ua_mkii_capture_ready(ua) ||
+	    ua_read(ua, UA_REG_AX_CONTROL) != 0))
+		return -EIO;
 
 	/* The kext clears its fault latches here (PrepareTransport) */
 	audio->ax_fault_latch = 0;
@@ -3750,6 +3771,8 @@ static int ua_audio_prepare_transport(struct ua_device *ua,
 		u32 dma_ctrl = ua_read(ua, UA_REG_DMA_CTRL);
 		u32 clean = ua_dsp_dma_ctrl_clean(ua, dma_ctrl);
 
+		if (ua->mkii_test && (dma_ctrl != 7 || clean != dma_ctrl))
+			return -EIO;
 		if (dma_ctrl != clean) {
 			ua_write(ua, UA_REG_DMA_CTRL, clean);
 			dev_info_ratelimited(&ua->pdev->dev,
@@ -3871,6 +3894,8 @@ static int ua_audio_prepare_transport(struct ua_device *ua,
 	 * value; frame_ctr_gate > 0 waits for the equality instead.
 	 */
 	ua_audio_check_ax_faults(ua, ctrl, "arm");
+	if (ua->mkii_test && (ctrl != UA_AX_CTRL_DMA_EN || readback == U32_MAX))
+		return ua_mkii_abort_arm(ua);
 	frame_ctr = 0;
 	first_ctr = 0;
 	gate_ms = 0;
@@ -3912,6 +3937,9 @@ static int ua_audio_prepare_transport(struct ua_device *ua,
 				     " = FRAME_CFG" : " != FRAME_CFG", gate_ms);
 	}
 
+	if (ua->mkii_test && (frame_ctr != 8 || audio->frame_cfg_last != 8 ||
+	    !ua_mkii_capture_ready(ua)))
+		return ua_mkii_abort_arm(ua);
 	if (frame_ctr == 0)
 		dev_warn_ratelimited(&ua->pdev->dev,
 				     "frame counter still zero!\n");
@@ -4103,10 +4131,14 @@ static int ua_audio_start_transport(struct ua_device *ua)
 		u32 stale_lo = ua_read(ua, UA_REG_IRQ_STATUS);
 		u32 stale_hi = 0;
 
+		if (ua->mkii_test && (stale_lo == U32_MAX || ctrl != UA_AX_CTRL_START))
+			return ua_mkii_abort_arm(ua);
 		if (stale_lo)
 			ua_write(ua, UA_REG_IRQ_STATUS, stale_lo);
 		if (ua_irq64(ua)) {
 			stale_hi = ua_read(ua, UA_REG_EXT_IRQ_STATUS);
+			if (ua->mkii_test && stale_hi == U32_MAX)
+				return ua_mkii_abort_arm(ua);
 			if (stale_hi)
 				ua_write(ua, UA_REG_EXT_IRQ_STATUS, stale_hi);
 		}
@@ -4143,6 +4175,9 @@ static int ua_audio_start_transport(struct ua_device *ua)
 	}
 
 	ua_audio_check_ax_faults(ua, readback, "start");
+	if (ua->mkii_test && (readback != ctrl || status == U32_MAX ||
+	    sample_pos == U32_MAX || frame_ctr == U32_MAX))
+		return ua_mkii_abort_arm(ua);
 
 	/*
 	 * A new transport session: streams the IRQ path served on the
@@ -4708,6 +4743,39 @@ static int ua_pcm_rate_rule(struct snd_pcm_hw_params *params,
 				   &fixed);
 }
 
+static bool mkii_capture_once;
+module_param(mkii_capture_once, bool, 0444);
+MODULE_PARM_DESC(mkii_capture_once, "Permit one privileged 48 kHz LINE capture in isolated MkII strip mode");
+
+static bool ua_mkii_capture_ready(struct ua_device *ua)
+{
+	struct ua_audio *a = &ua->audio;
+	struct ua_chan_map *map = &a->chan_map[UA_DIR_REC];
+	u32 *rb = ua->mixer_rb_data;
+	int i;
+
+	lockdep_assert_held(&ua->lock);
+	if (!mkii_capture_once || !ua->mixer_rb_seen || !ua->aceface_done ||
+	    !a->io_ready || a->io_layout_stale || a->transport_running ||
+	    !a->io_map_active || a->io_map_rate != 48000 || a->ax_fault_latch ||
+	    a->buf_frame_size != 8192 ||
+	    a->io_desc_bad[UA_DIR_REC] || a->io_desc_bad[UA_DIR_PLAY] ||
+	    !a->io_desc[UA_DIR_REC].valid || !a->io_desc[UA_DIR_PLAY].valid ||
+	    a->io_desc[UA_DIR_REC].count != 34 || a->io_desc[UA_DIR_PLAY].count != 46 ||
+	    a->rec_channels != 34 || a->play_channels != 46 ||
+	    map->channels != 16 || !ua_strips_live(ua))
+		return false;
+	for (i = 0; i < 2; i++) {
+		int gain = ua_preamp_gain_db_from_code(UA_RB_PREAMP_GAINC(rb[3], i));
+
+		if (!UA_RB_PREAMP_MICLINE(rb[0], i) || UA_RB_PREAMP_48V(rb[0], i) ||
+		    UA_RB_HIZ_DETECT(rb[0], 0) || gain < 28 || gain > 47 ||
+		    map->slot[i] != i || map->ch_id[i] != i + 1)
+			return false;
+	}
+	return ua_mkii_link_ready(ua);
+}
+
 static int ua_pcm_open(struct snd_pcm_substream *sub)
 {
 	struct ua_device *ua = snd_pcm_substream_chip(sub);
@@ -4717,6 +4785,9 @@ static int ua_pcm_open(struct snd_pcm_substream *sub)
 	unsigned int ch, frames;
 	int err;
 
+	if (ua->mkii_test && (sub->stream != SNDRV_PCM_STREAM_CAPTURE ||
+			     !mkii_capture_once || !capable(CAP_SYS_ADMIN)))
+		return -EBUSY;
 	if (atomic_read(&ua->shutdown))
 		return -ENODEV;
 
@@ -4772,6 +4843,17 @@ static int ua_pcm_open(struct snd_pcm_substream *sub)
 	 */
 	snd_pcm_hw_rule_add(runtime, 0, SNDRV_PCM_HW_PARAM_RATE,
 			    ua_pcm_rate_rule, sub, SNDRV_PCM_HW_PARAM_RATE, -1);
+	if (ua->mkii_test) {
+		mutex_lock(&ua->lock);
+		if (ua->mkii_capture_used || ch != 16 || frames != 8192 ||
+		    !ua_mkii_capture_ready(ua)) {
+			mutex_unlock(&ua->lock);
+			return -EBUSY;
+		}
+		ua->mkii_capture_used = true;
+		ua->mkii_capture_open = true;
+		mutex_unlock(&ua->lock);
+	}
 
 	spin_lock_irqsave(&audio->lock, flags);
 	if (sub->stream == SNDRV_PCM_STREAM_PLAYBACK)
@@ -4825,6 +4907,11 @@ static int ua_pcm_close(struct snd_pcm_substream *sub)
 		mutex_unlock(&ua->lock);
 	}
 
+	if (ua->mkii_test) {
+		mutex_lock(&ua->lock);
+		ua->mkii_capture_open = false;
+		mutex_unlock(&ua->lock);
+	}
 	return 0;
 }
 
@@ -4846,7 +4933,11 @@ static int ua_pcm_hw_params(struct snd_pcm_substream *sub,
 	 * Record the rate (the other direction may have set one since
 	 * the rate rule ran). */
 	mutex_lock(&ua->lock);
-	if (audio->stream_rate[other] && audio->stream_rate[other] != rate)
+	if (ua->mkii_test && (dir != UA_DIR_REC || rate != 48000 ||
+	    params_channels(hw) != 16 || params_buffer_size(hw) != 8192 ||
+	    params_format(hw) != SNDRV_PCM_FORMAT_S32_LE))
+		ret = -EINVAL;
+	else if (audio->stream_rate[other] && audio->stream_rate[other] != rate)
 		ret = -EBUSY;
 	else
 		audio->stream_rate[dir] = rate;
@@ -5622,6 +5713,13 @@ ua_pcm_prepare_locked(struct ua_device *ua, struct snd_pcm_substream *sub)
 
 	if (atomic_read(&ua->shutdown))
 		return -ENODEV;
+	if (ua->mkii_test) {
+		if (!ua->mkii_capture_open || ua->mkii_prepared ||
+		    sub != audio->rec_sub || sub->runtime->rate != 48000 ||
+		    !ua_mkii_capture_ready(ua))
+			return -EIO;
+		ua->mkii_prepared = true;
+	}
 
 	/*
 	 * Prepare-churn guard (issue #42).
@@ -8523,10 +8621,12 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 {
 	struct ua_device *ua = entry->private_data;
 	u32 rb[UA_MIXER_RB_WORDS];
+	u64 generation;
 	bool seen;
 
 	mutex_lock(&ua->lock);
 	memcpy(rb, ua->mixer_rb_data, sizeof(rb));
+	generation = ua->mixer_rb_generation;
 	seen = ua->mixer_rb_seen;
 	mutex_unlock(&ua->lock);
 
@@ -8542,6 +8642,17 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 	snd_iprintf(buf, "low_noise\t%u\n", UA_RB_LOW_NOISE(rb[2]));
 	snd_iprintf(buf, "temperature_raw\t%u\n", UA_RB_TEMPERATURE(rb[17]));
 	snd_iprintf(buf, "analog_board_id\t%u\n", UA_RB_BOARD_ID(rb[33]));
+	if (ua->mkii_test && mkii_capture_once) {
+		int i;
+
+		snd_iprintf(buf, "readback generation %llu\n", generation);
+		for (i = 0; i < 2; i++)
+			snd_iprintf(buf, "input %d line %u phantom %u gain %d hiz1 %u\n",
+				    i + 1, UA_RB_PREAMP_MICLINE(rb[0], i),
+				    UA_RB_PREAMP_48V(rb[0], i),
+				    ua_preamp_gain_db_from_code(UA_RB_PREAMP_GAINC(rb[3], i)),
+				    UA_RB_HIZ_DETECT(rb[0], 0));
+	}
 }
 
 /*
@@ -9343,6 +9454,8 @@ static int ua_audio_initial_connect(struct ua_device *ua)
 	} else {
 		ret = ua_audio_connect(ua);
 		if (ret) {
+			if (ua->mkii_test)
+				return ret;
 			dev_warn(&ua->pdev->dev,
 				 "early firmware connect failed (%d), will retry on stream open\n",
 				 ret);
@@ -9713,7 +9826,7 @@ int ua_audio_init(struct ua_device *ua)
 	}
 
 	/* Register ALSA mixer controls */
-	ret = ua_mixer_init(ua);
+	ret = ua->mkii_test ? 0 : ua_mixer_init(ua);
 	if (ret) {
 		dev_err(&ua->pdev->dev, "mixer init failed: %d\n", ret);
 		goto err_card;
@@ -9738,10 +9851,10 @@ int ua_audio_init(struct ua_device *ua)
 	 * io_map=1 layout.
 	 */
 	mutex_lock(&ua->lock);
-	ua_audio_initial_connect(ua);
+	ret = ua_audio_initial_connect(ua);
 	mutex_unlock(&ua->lock);
 
-	return 0;
+	return ua->mkii_test ? ret : 0;
 
 err_card:
 	snd_card_free(card);
