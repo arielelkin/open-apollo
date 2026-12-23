@@ -139,8 +139,7 @@ All Thunderbolt Apollo models share the same register map and protocol. The driv
 follows the macOS driver on every model: it reads each unit's channel layout from the
 firmware, connects its DSPs the same way, and takes preamp, headphone, talkback and
 clock-source details from per-model data (`devices/*.json`, from UA's own Mixer Engine).
-Only the x4 and the x8p have been checked on real hardware, so we need community
-testers for the rest: see [Testing your Apollo](tools/TESTING.md).
+See [Testing your Apollo](tools/TESTING.md) to report hardware results.
 
 ### USB Models
 
@@ -150,13 +149,41 @@ testers for the rest: see [Testing your Apollo](tools/TESTING.md).
 | Apollo Twin USB | Needs Testing |
 | Apollo Twin X USB | Needs Testing |
 
-### Thunderbolt 2 Devices (Not Supported)
+### Thunderbolt 2 devices (experimental)
 
-Older Apollo models with **Thunderbolt 2** connections (Apollo Twin, Apollo 8, Apollo 16, Apollo Duo, Apollo Quad) are **not expected to work**, even with an Apple Thunderbolt 2 → 3 adapter.
+An Apollo Twin MkII DUO connected directly to a MacBookPro11,3 over native
+Thunderbolt 2 enumerated on Ubuntu 24.04.5 LTS (kernel 7.0.0-31-generic),
+in both the live and installed systems. It appeared as PCI `1a00:0002`
+with subsystem `1a00:000d`. On the installed system the driver identified
+public type `0x12`, device type `0x92` and two DSPs. Firmware `0x090f8d84`
+reported 34 input and 46 output DMA slots before DSP startup.
+On kernel `7.0.0-56-generic` with the mixer DSP already running, a 48 kHz
+ALSA duplex test returned distinct left and right tones on the internal
+monitor channels. Capture continued after playback closed and the last
+second was silent. The [captured channel map](configs/pipewire/tests/twin-mkii-io_map-48k.txt)
+shows 10 ALSA playback channels and 16 capture channels in S/PDIF mode.
+With input strips disabled, both LINE channels returned exact zeros
+throughout a six-second recording, even at 37 and 39 dB of gain with
+activity on the CH2 input meter. The internal monitor reference was present.
+Only hardware recording slots 26 and 27 had any nonzero samples.
+After an Apollo power cycle with the driver unloaded, the device returned
+at the same PCI address. Both DSPs connected from cold (initial boot words
+`0x00001c03` and `0x00000003`). A three-second capture with all analog
+cables removed and uploads disabled completed at 48 kHz with no xruns.
+A separate warm playback test sent one low tone and two higher pulses
+on the MON pair. The listener heard the pattern through the headphone
+output with the headphones off their ears. Physical left/right separation
+and rear monitor outputs remain unverified. Analog recording requires
+additional input-strip support beyond this warm path.
+The subsystem ID alone does not establish the model.
 
-The issue is not the driver — it's that **Linux does not enumerate Thunderbolt 2 PCIe devices** in most configurations. The Apollo will not appear in `lspci` output, so the driver has nothing to bind to. This has been confirmed by a community member testing an Apollo Twin (TB2) with an Apple adapter on a Linux laptop with Thunderbolt 3 ports — the install completed successfully but the device was never detected.
+Check for a PCI endpoint with `lspci -nnk -d 1a00:0002` before installing.
+With no endpoint the driver has nothing to bind to. A community tester
+reported no enumeration with an Apollo Twin and an Apple adapter on a
+Thunderbolt 3 laptop. Adapter compatibility remains unverified for the MkII.
 
-If your Apollo uses a Thunderbolt 2 connector (Mini DisplayPort-shaped, not USB-C), you will likely hit this limitation. This project targets **Thunderbolt 3/4 Apollo models** (USB-C connector) on systems with native Thunderbolt 3 or 4 ports.
+Developers can use [identification mode](driver/BUILDING.md#identification-mode)
+to inspect an unbound device before attempting audio initialization.
 
 ## Install
 

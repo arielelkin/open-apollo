@@ -70,10 +70,20 @@ static DEFINE_IDA(ua_ida);
  * All default to the conservative behaviour; the "on" settings follow
  * UAD2System.kext 12.0.0 more closely but need hardware validation.
  */
+static char *identify_only;
+module_param(identify_only, charp, 0444);
+MODULE_PARM_DESC(identify_only,
+		 "Only read identity and IO descriptors at this PCI address (domain:bus:slot.func), leave all devices unbound");
+
 static bool full_shutdown;
 module_param(full_shutdown, bool, 0444);
 MODULE_PARM_DESC(full_shutdown,
 		 "On remove/shutdown/suspend also run ResetDMAEngines, clear the ACEFACE magic and ring the disconnect doorbell, as the macOS driver does; the next probe then cold-boots the DSP (default: off, keep a live mixer DSP)");
+
+static bool warm_only;
+module_param(warm_only, bool, 0444);
+MODULE_PARM_DESC(warm_only,
+		 "Refuse DSP initialization when the mixer is not already running (default: off)");
 
 static bool warm_dma_reset;
 module_param(warm_dma_reset, bool, 0444);
@@ -526,7 +536,7 @@ static u32 ua_serial_lookup(struct ua_device *ua, bool verbose)
 
 static void ua_read_serial_type(struct ua_device *ua)
 {
-	ua->device_type = ua_serial_lookup(ua, true);
+	ua->device_type = ua_serial_lookup(ua, !identify_only);
 	if (!ua->device_type)
 		dev_warn(&ua->pdev->dev,
 			 "unknown serial prefix, type unresolved\n");
@@ -4238,8 +4248,14 @@ static int ua_dsp_init_and_load(struct ua_device *ua, bool resume,
 				bool dsp_was_dead)
 {
 	struct pci_dev *pdev = ua->pdev;
+	bool mkii = ua->device_type == UA_DEV_APOLLO_TWIN_MKII;
 	u32 seq_wr, seq_rd;
 	int ret;
+
+	if (warm_only && dsp_was_dead) {
+		dev_err(&pdev->dev, "warm_only: refusing cold DSP initialization\n");
+		return -ENODEV;
+	}
 
 	if (!dsp_was_dead) {
 		dev_info(&pdev->dev,
@@ -4288,6 +4304,8 @@ static int ua_dsp_init_and_load(struct ua_device *ua, bool resume,
 		 * AudioExtension vs ring-connect DSP handshake. */
 		ret = resume ? ua_audio_reprogram_dma(ua) :
 			       ua_audio_preinit_dma(ua);
+		if (ret && mkii)
+			return ret;
 		if (ret)
 			dev_warn(&pdev->dev,
 				 "warm boot DMA preinit failed: %d\n",
@@ -4320,12 +4338,20 @@ static int ua_dsp_init_and_load(struct ua_device *ua, bool resume,
 	 */
 	/* Kext ProgramRegisters waits for the DSP boot word first (D14). */
 	if (dsp_was_dead) {
-		(void)ua_dsp_wait_ready(ua);
+		ret = ua_dsp_wait_ready(ua);
+		if (ret && mkii)
+			return ret;
+		if (mkii && ua->num_dsps == 2)
+			dev_info(&pdev->dev, "Twin MkII boot words before ring setup: 0x%08x 0x%08x\n",
+				 ua_read(ua, ua_plugin_dsp_window(0) + UA_DSP_WIN_BOOT),
+				 ua_read(ua, ua_plugin_dsp_window(1) + UA_DSP_WIN_BOOT));
 		/* plug-in host: which DSPs no host used since power-up */
 		ua_plugin_dsp_start(ua, true);
 	}
 
 	ret = ua_dsp_rings_init(ua);
+	if (ret && mkii)
+		return ret;
 	if (ret)
 		dev_warn(&pdev->dev, "DSP ring init failed (%d)\n", ret);
 
@@ -4380,7 +4406,11 @@ static int ua_dsp_init_and_load(struct ua_device *ua, bool resume,
 			 */
 			ua->audio.clock_source = 0xC;
 
-			ua_boot_transport_start(ua);
+			ret = ua_boot_transport_start(ua);
+			if (ret && mkii) {
+				ua_boot_transport_stop(ua);
+				return ret;
+			}
 
 			/*
 			 * Re-write ring page addresses after DMA reset.
@@ -4694,12 +4724,82 @@ static void ua_irq_selftest(struct ua_device *ua, u64 req_ns)
 			 "interrupt self-test: no interrupt in 50 ms (passive test, nothing was triggered)\n");
 }
 
+/*
+ * A first look at an untested Apollo. Never bind, even on success, so
+ * remove, suspend and shutdown cannot run the normal teardown on it.
+ * Do not enable DMA or write BAR0. pci_disable_device() can leave memory
+ * decoding on, so undo that change too if we enabled it.
+ */
+static int ua_identify_only(struct pci_dev *pdev)
+{
+	struct ua_device *ua;
+	u16 before, after;
+	int ret;
+
+	if (pdev->device != PCI_DEVICE_ID_UA_APOLLO ||
+	    strcmp(identify_only, pci_name(pdev)))
+		return -ENODEV;
+	if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM) ||
+	    pci_resource_len(pdev, 0) < UA_REG_OUT_NAMES_BASE + 4 * UA_IO_DESC_WORDS)
+		return -ENODEV;
+	if (pci_read_config_word(pdev, PCI_COMMAND, &before) ||
+	    (before & PCI_COMMAND_MASTER) || pci_is_enabled(pdev))
+		return -EBUSY;
+
+	ua = kvzalloc(sizeof(*ua), GFP_KERNEL);
+	if (!ua)
+		return -ENOMEM;
+	ua->pdev = pdev;
+	ua->subsystem_id = pdev->subsystem_device;
+	ret = pci_enable_device_mem(pdev);
+	if (ret)
+		goto out;
+	ret = pci_request_region(pdev, 0, DRIVER_NAME);
+	if (ret)
+		goto disable;
+	ua->regs = pci_iomap(pdev, 0, 0);
+	if (!ua->regs) {
+		ret = -ENOMEM;
+		goto release;
+	}
+
+	ua->fpga_rev = ua_read(ua, UA_REG_FPGA_REV);
+	ret = ua_detect_capabilities(ua);
+	if (!ret) {
+		dev_info(&pdev->dev,
+			 "identify: %s subsystem=%04x fpga=%08x caps=%08x type=%02x public=%02x dsps=%u firmware=%08x\n",
+			 ua_device_name(ua->device_type), ua->subsystem_id,
+			 ua->fpga_rev, ua->ext_caps, ua->device_type,
+			 ua->public_type, ua->num_dsps, ua_read(ua, UA_REG_FW_RELEASE));
+		if (ua->fw_v2)
+			ua_identify_io(ua);
+	}
+	pci_iounmap(pdev, ua->regs);
+release:
+	pci_release_region(pdev, 0);
+disable:
+	pci_disable_device(pdev);
+	if (pci_read_config_word(pdev, PCI_COMMAND, &after) ||
+	    (after != before &&
+	     (after != (before | PCI_COMMAND_MEMORY) ||
+	      pci_write_config_word(pdev, PCI_COMMAND, before)))) {
+		dev_warn(&pdev->dev, "identify: could not restore PCI command\n");
+		ret = -EIO;
+	}
+out:
+	kvfree(ua);
+	return ret ? ret : -ENODEV;
+}
+
 static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct ua_device *ua;
 	u64 irq_req_ns;
 	bool intx;
 	int ret, devno;
+
+	if (identify_only)
+		return ua_identify_only(pdev);
 
 	/*
 	 * Not devm: the struct has to outlive remove() while /dev/ua_apolloN

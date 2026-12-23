@@ -7,6 +7,44 @@ The module builds out of tree against installed kernel headers:
 make KDIR=/usr/src/linux-headers-$(uname -r)
 ```
 
+## Identification mode
+
+For a first hardware report, the optional `identify_only` module parameter
+takes one full PCI address from `lspci -Dnnk -d 1a00:0002`. Use a direct
+load of the newly built module with `identify_only=0000:0b:00.0` (replace
+the example address). Verify the parameter exists with
+`modinfo -F parm ./ua_apollo.ko` first. An older build may ignore unknown
+parameters and start normal initialization. Omission selects normal probe.
+
+Save work first, disconnect audio outputs and keep Thunderbolt connected.
+Loading experimental kernel code can hang the system. The target must be
+unbound, disabled and have bus mastering off. The diagnostic temporarily
+enables PCI memory access and reads BAR0. It skips DMA setup, interrupts,
+DSP startup and ALSA registration. No Apollo register is written. Probe
+deliberately declines binding even after a successful read. Unload the
+module after the check and verify PCI state before further testing.
+
+Look for `identify:` in the kernel log. Include the model, public and device
+types, FPGA revision, capabilities, DSP count, firmware release and both
+channel lists in the report. Descriptors may be unavailable before DSP
+startup. A successful module load alone does not confirm a successful read.
+
+## Warm recording diagnostics
+
+For an already running mixer, `warm_only=1` refuses the cold DSP setup
+path if the driver's live check fails. This is an active driver load.
+It enables PCI bus mastering and can start DMA. Leave audio outputs
+disconnected. Keep `input_strips=0`, `no_plugins=1` and `warm_dma_reset=0`
+when checking an existing session without uploading input strips.
+
+With `io_map=1 capture_slot_trace=1`, read `capture_slots_seen` from
+`/proc/asound/cardN/period_irq` before and after the first ALSA recording.
+Bit N indicates that at least one word in hardware recording slot N was
+nonzero in the frames copied since probe. Compare those bits with the
+record descriptor in `/proc/asound/cardN/io_map`. A bit may reflect noise
+or an earlier stream. Use a known tone to verify channel identity and
+keep a single layout for the whole measurement. Tracing defaults to off.
+
 ## Compile-check matrix (no hardware)
 
 Last verified clean (no errors) with `W=1`:

@@ -1226,6 +1226,7 @@ struct ua_dma_ring {
 struct pm_qos_request;
 
 struct ua_audio {
+	atomic64_t capture_slots_seen; /* nonzero DMA slots since probe, opt-in */
 	/* ALSA */
 	struct snd_card *card;
 	struct snd_pcm *pcm;
@@ -1866,6 +1867,7 @@ static inline void ua_disable_vector(struct ua_device *ua, unsigned int vector)
 /* Audio subsystem interface (ua_audio.c) */
 int ua_audio_preinit_dma(struct ua_device *ua);
 int ua_audio_reprogram_dma(struct ua_device *ua);
+void ua_identify_io(struct ua_device *ua);
 int ua_audio_init(struct ua_device *ua);
 void ua_audio_fini(struct ua_device *ua);
 void ua_audio_free_dma(struct ua_device *ua);

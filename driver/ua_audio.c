@@ -45,6 +45,11 @@ MODULE_PARM_DESC(play_ch, "Override playback channel count (legacy io_map=0 only
 module_param(rec_ch, int, 0444);
 MODULE_PARM_DESC(rec_ch, "Override record channel count (legacy io_map=0 only; applies to EVERY Apollo)");
 
+static bool capture_slot_trace;
+module_param(capture_slot_trace, bool, 0444);
+MODULE_PARM_DESC(capture_slot_trace,
+		 "Report nonzero hardware capture slots before descriptor mapping in period_irq (default: off)");
+
 static int io_map = -1;
 module_param(io_map, int, 0444);
 MODULE_PARM_DESC(io_map,
@@ -1033,6 +1038,25 @@ static void ua_io_desc_fetch(struct ua_device *ua, unsigned int dir,
 
 	d->count = count;
 	d->valid = true;
+}
+
+/* Before DSP startup the firmware may not yet publish either table. */
+void ua_identify_io(struct ua_device *ua)
+{
+	unsigned int dir;
+
+	for (dir = 0; dir < UA_DIRS; dir++) {
+		struct ua_io_desc d;
+		char ids[UA_MAX_CHANNELS * 5 + 1] = {};
+		unsigned int i, pos = 0;
+
+		ua_io_desc_fetch(ua, dir, &d);
+		for (i = 0; i < d.count; i++)
+			pos += scnprintf(ids + pos, sizeof(ids) - pos,
+					 " %04x", d.ids[i]);
+		dev_info(&ua->pdev->dev, "identify: %s %u slots%s%s\n",
+			 ua_dir_name(dir), d.count, d.valid ? ":" : " (unavailable)", ids);
+	}
 }
 
 static bool ua_io_desc_same(const struct ua_io_desc *a,
@@ -2917,7 +2941,7 @@ static int ua_audio_rate_ack_send(struct ua_device *ua, unsigned int rate,
 	int ret = ua_dsp_send_rate_ack(ua, rate);
 
 	audio->rate_ack_sent++;
-	audio->rate_acked = rate;
+	audio->rate_acked = ret ? 0 : rate;
 	dev_info(&ua->pdev->dev, "rate ack %u Hz to the DSPs (%s)%s\n", rate,
 		 why, ret ? ": a ring was full" : "");
 	return ret;
@@ -2995,6 +3019,22 @@ static void ua_audio_adopt_fw_rate(struct ua_device *ua)
 	audio->rate_index = idx;
 	ua_event_post(ua, UA_EVT_RATE_CHANGED, idx);
 	ua_ctl_notify_name(ua, "Sample Rate");
+}
+
+/*
+ * The generic capture batch writes 0x20 with a low-byte mask. On a
+ * Twin MkII, S3 holds the two gain fields. Leave the input control,
+ * Hi-Z, gain and knob registers alone.
+ * Writing S3 sets input 1 to 41 dB and overwrites two bits of input 2.
+ * Preserve front-panel settings across connect and reconnect.
+ */
+static bool ua_capture_batch_skip(u32 device_type, unsigned int setting)
+{
+	if (setting == 2) /* monitor level and mute */
+		return true;
+	return device_type == UA_DEV_APOLLO_TWIN_MKII &&
+	       (setting == 1 || setting == 3 || setting == 13 ||
+		(setting >= 16 && setting <= 23));
 }
 
 static int ua_audio_connect(struct ua_device *ua)
@@ -3297,8 +3337,8 @@ post_handshake:
 					if (!ua->dsp_inherited) {
 						int s;
 						for (s = 1; s < UA_MIXER_BATCH_COUNT; s++) {
-							if (s == 2)
-								continue; /* skip monitor */
+							if (ua_capture_batch_skip(ua->device_type, s))
+								continue;
 							ua->mixer_val[s] = 0x20;
 							ua->mixer_mask[s] = 0xFF;
 						}
@@ -4817,12 +4857,45 @@ static int ua_pcm_hw_params(struct snd_pcm_substream *sub,
 static int ua_pcm_hw_free(struct snd_pcm_substream *sub)
 {
 	struct ua_device *ua = snd_pcm_substream_chip(sub);
+	struct ua_audio *audio = &ua->audio;
+	bool playback = sub->stream == SNDRV_PCM_STREAM_PLAYBACK;
 
 	mutex_lock(&ua->lock);
-	ua->audio.stream_rate[sub->stream == SNDRV_PCM_STREAM_PLAYBACK ?
-			      UA_DIR_PLAY : UA_DIR_REC] = 0;
+	audio->stream_rate[playback ? UA_DIR_PLAY : UA_DIR_REC] = 0;
+
+	/*
+	 * Capture keeps the shared transport running after playback closes.
+	 * The FPGA will otherwise replay the last nonzero samples on every
+	 * wrap (observed every 8192 frames on a Twin MkII DUO). Clear the
+	 * hardware slots, including those hidden from ALSA, in process
+	 * context. Serialize with copy, layout changes and ring teardown.
+	 */
+	if (playback) {
+		down_write(&audio->dma_sem);
+		if (audio->play_buf && !atomic_read(&ua->shutdown)) {
+			size_t bytes = (size_t)audio->buf_frame_size *
+				       audio->play_channels * UA_SAMPLE_BYTES;
+
+			memset(audio->play_buf, 0, bytes);
+			ua_dma_ring_sync(&ua->pdev->dev, &audio->play_ring,
+					 0, bytes, true);
+		}
+		up_write(&audio->dma_sem);
+	}
 	mutex_unlock(&ua->lock);
 	return 0;
+}
+
+/* Inspect only the frames already synchronized for the ALSA read. */
+static u64 ua_capture_slot_bits(const u32 *frame, unsigned int slots)
+{
+	u64 bits = 0;
+	unsigned int i;
+
+	for (i = 0; i < slots && i < 64; i++)
+		if (frame[i])
+			bits |= BIT_ULL(i);
+	return bits;
 }
 
 /*
@@ -4845,6 +4918,7 @@ static int ua_pcm_copy_mapped(struct ua_audio *audio,
 	size_t user_frame_sz = (size_t)user_ch * UA_SAMPLE_BYTES;
 	unsigned int n = min(user_ch, map->channels);
 	u32 tmp[UA_MAX_CHANNELS];
+	u64 seen = 0;
 	unsigned long i;
 	unsigned int c;
 
@@ -4869,6 +4943,8 @@ static int ua_pcm_copy_mapped(struct ua_audio *audio,
 				if (map->slot[c] != UA_CHAN_NO_SLOT)
 					hw[map->slot[c]] = tmp[c];
 		} else {
+			if (capture_slot_trace)
+				seen |= ua_capture_slot_bits(hw, hw_ch);
 			for (c = 0; c < n; c++)
 				tmp[c] = map->slot[c] == UA_CHAN_NO_SLOT ?
 					 0 : hw[map->slot[c]];
@@ -4879,6 +4955,8 @@ static int ua_pcm_copy_mapped(struct ua_audio *audio,
 				return -EFAULT;
 		}
 	}
+	if (seen)
+		atomic64_or(seen, &audio->capture_slots_seen);
 	return 0;
 }
 
@@ -6538,6 +6616,9 @@ static void ua_period_proc_read(struct snd_info_entry *entry,
 	unsigned int dir;
 
 	snd_iprintf(buf, "period_irq %d\n", READ_ONCE(period_irq));
+	if (capture_slot_trace)
+		snd_iprintf(buf, "capture_slots_seen 0x%016llx\n",
+			    (u64)atomic64_read(&audio->capture_slots_seen));
 	snd_iprintf(buf, "fw_v2 %d\n", ua->fw_v2);
 	snd_iprintf(buf, "transport %d\n", audio->transport_running);
 	snd_iprintf(buf, "transport_gen %u\n", audio->transport_gen);
