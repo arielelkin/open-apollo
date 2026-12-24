@@ -1379,6 +1379,8 @@ struct ua_audio {
 	struct ua_pirq_trace *pirq_trace; /* [2], period_irq_trace=1, lazily */
 	unsigned int pirq_trace_cur;    /* session being recorded */
 	spinlock_t pirq_trace_lock;
+	struct work_struct mkii_silence_work;
+	bool mkii_play_stopped; /* reject late writes until playback prepare */
 	struct delayed_work period_wd;  /* IRQ-path watchdog */
 	struct ua_period_stats pstats;
 

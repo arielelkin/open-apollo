@@ -41,9 +41,18 @@ static unsigned long jiffies;
 static int *system_highpri_wq;
 static bool pcm_live_start = true;
 struct snd_pcm_status { snd_pcm_uframes_t hw_ptr; };
-struct snd_pcm_runtime { snd_pcm_uframes_t buffer_size;
+struct snd_pcm_runtime { unsigned int channels; snd_pcm_uframes_t buffer_size;
 			 struct snd_pcm_status *status; };
+struct work_struct { bool pending; };
+#define UA_DEV_APOLLO_TWIN_MKII 0x92
+static void queue_work(int *q, struct work_struct *work)
+{ assert(q == system_highpri_wq); work->pending = true; }
 struct ua_audio {
+	struct work_struct mkii_silence_work;
+	bool mkii_play_stopped;
+#ifdef PCM_FIXTURE
+	PCM_FIELDS
+#endif
 	pthread_mutex_t timer_lock;
 	bool period_timer_running;
 	int period_timer, period_wd;
@@ -51,7 +60,10 @@ struct ua_audio {
 	unsigned int transport_gen, irq_gen[2];
 	snd_pcm_uframes_t last_play_period_pos, last_rec_period_pos;
 };
-struct ua_device { struct ua_audio audio; atomic_int shutdown; };
+struct ua_device { struct ua_audio audio; atomic_int shutdown; int device_type;
+	struct pci_dev *pdev;
+	int lock;
+	bool mkii_test, mkii_pcm_failed, resume_pending; };
 struct snd_pcm_substream { struct ua_device *ua; int stream;
 			   struct snd_pcm_runtime *runtime; };
 #define snd_pcm_substream_chip(s) ((s)->ua)

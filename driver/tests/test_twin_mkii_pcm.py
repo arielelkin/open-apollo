@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Exercise the actual PCM callbacks against separate CPU and device ring images."""
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import csrc
+from test_period_timer_lifetime import PREFIX
+
+
+def program():
+    fixture = csrc.source('tests/twin_mkii_pcm.c')
+    header, fields, main = fixture.split('/* split */')
+    audio = csrc.source('ua_audio.c')
+    functions = ['void ua_dma_ring_sync_frames', 'void ua_clear_playback',
+                 'void ua_mkii_silence_work', 'int ua_pcm_hw_free',
+                 'u64 ua_capture_slot_bits', 'int ua_pcm_copy_mapped',
+                 'int ua_pcm_copy', 'int ua_pcm_silence', 'int ua_pcm_prepare',
+                 'int ua_pcm_trigger']
+    layout = csrc.source('../configs/pipewire/tests/twin-mkii-io_map-48k.txt')
+    slots = re.findall(r'^  ch +\d+ +slot +(\d+)', layout, re.M)
+    assert len(slots) == 26
+    definitions = '\n'.join(csrc.extract(audio, 'static ' + f + '(')
+                            for f in functions)
+    return (header + PREFIX.replace('PCM_FIELDS', fields)
+            + main.replace('/* callbacks */', definitions)
+            .replace('/* record */', ','.join(slots[:16]))
+            .replace('/* playback */', ','.join(slots[16:])))
+
+
+def test_twin_pcm():
+    csrc.build_and_run(program(), threads=True, extra=('-Wno-unused-parameter',))
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as temp:
+        src = Path(temp) / 'soak.c'
+        exe = Path(temp) / 'soak'
+        src.write_text(program())
+        subprocess.run([csrc.CC, '-std=gnu11', '-pthread', '-O2', str(src),
+                        '-o', str(exe)], check=True, timeout=60)
+        subprocess.run([exe, 'soak'], check=True, timeout=600)

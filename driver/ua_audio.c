@@ -4988,6 +4988,43 @@ static int ua_pcm_hw_params(struct snd_pcm_substream *sub,
 	return ret;
 }
 
+static void ua_clear_playback(struct ua_device *ua)
+{
+	struct ua_audio *audio = &ua->audio;
+
+	/*
+	 * Capture keeps the shared transport running after playback closes.
+	 * The FPGA will otherwise replay the last nonzero samples on every
+	 * wrap (observed every 8192 frames on a Twin MkII DUO). Clear the
+	 * hardware slots, including those hidden from ALSA, in process
+	 * context. Serialize with copy, layout changes and ring teardown.
+	 */
+	down_write(&audio->dma_sem);
+	if (audio->play_buf && !atomic_read(&ua->shutdown)) {
+		size_t bytes = (size_t)audio->buf_frame_size *
+			       audio->play_channels * UA_SAMPLE_BYTES;
+
+		memset(audio->play_buf, 0, bytes);
+		ua_dma_ring_sync(&ua->pdev->dev, &audio->play_ring,
+				 0, bytes, true);
+	}
+	up_write(&audio->dma_sem);
+}
+
+/*
+ * STOP can run from a period callback under the PCM spinlock. The Twin
+ * keeps fetching the ring even if userspace holds an XRUN stream open.
+ * Clear in process context and drain before accepting a new prefill.
+ * Only dma_sem is needed here, never take ua->lock from this work.
+ */
+static void ua_mkii_silence_work(struct work_struct *work)
+{
+	struct ua_audio *audio = container_of(work, struct ua_audio,
+					      mkii_silence_work);
+
+	ua_clear_playback(container_of(audio, struct ua_device, audio));
+}
+
 static int ua_pcm_hw_free(struct snd_pcm_substream *sub)
 {
 	struct ua_device *ua = snd_pcm_substream_chip(sub);
@@ -4997,24 +5034,10 @@ static int ua_pcm_hw_free(struct snd_pcm_substream *sub)
 	mutex_lock(&ua->lock);
 	audio->stream_rate[playback ? UA_DIR_PLAY : UA_DIR_REC] = 0;
 
-	/*
-	 * Capture keeps the shared transport running after playback closes.
-	 * The FPGA will otherwise replay the last nonzero samples on every
-	 * wrap (observed every 8192 frames on a Twin MkII DUO). Clear the
-	 * hardware slots, including those hidden from ALSA, in process
-	 * context. Serialize with copy, layout changes and ring teardown.
-	 */
 	if (playback) {
-		down_write(&audio->dma_sem);
-		if (audio->play_buf && !atomic_read(&ua->shutdown)) {
-			size_t bytes = (size_t)audio->buf_frame_size *
-				       audio->play_channels * UA_SAMPLE_BYTES;
-
-			memset(audio->play_buf, 0, bytes);
-			ua_dma_ring_sync(&ua->pdev->dev, &audio->play_ring,
-					 0, bytes, true);
-		}
-		up_write(&audio->dma_sem);
+		if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII)
+			cancel_work_sync(&audio->mkii_silence_work);
+		ua_clear_playback(ua);
 	}
 	mutex_unlock(&ua->lock);
 	return 0;
@@ -5131,6 +5154,12 @@ static int ua_pcm_copy(struct snd_pcm_substream *sub, int channel,
 	down_read(&audio->dma_sem);
 
 	if (playback) {
+		/* STOP may have won dma_sem before an in-flight write. */
+		if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
+		    READ_ONCE(audio->mkii_play_stopped)) {
+			ret = -EPIPE;
+			goto out;
+		}
 		hw_ch = audio->play_channels;
 		dma_buf = audio->play_buf;
 		ring = &audio->play_ring;
@@ -5163,8 +5192,6 @@ static int ua_pcm_copy(struct snd_pcm_substream *sub, int channel,
 			ret = ua_pcm_copy_mapped(audio, rt, true, dma_buf,
 						 hw_frame_sz, start_frame,
 						 frames, iter);
-			if (ret)
-				goto out;
 		} else {
 			for (i = 0; i < frames; i++) {
 				unsigned long f = (start_frame + i) %
@@ -5179,11 +5206,26 @@ static int ua_pcm_copy(struct snd_pcm_substream *sub, int channel,
 				if (copy_from_iter(dma_buf + dma_off,
 						   copy_sz, iter) != copy_sz) {
 					ret = -EFAULT;
-					goto out;
+					break;
 				}
 				if (user_frame_sz > copy_sz)
 					iov_iter_advance(iter,
 							 user_frame_sz - copy_sz);
+			}
+		}
+
+		if (ret) {
+			/* ALSA rejects the entire write, even on a short final
+			 * frame. Publish silence over that span, including slots
+			 * invisible to ALSA, before releasing the ring.
+			 */
+			if (ua->device_type != UA_DEV_APOLLO_TWIN_MKII)
+				goto out;
+			for (i = 0; i < frames; i++) {
+				unsigned long f = (start_frame + i) %
+						  audio->buf_frame_size;
+
+				memset(dma_buf + f * hw_frame_sz, 0, hw_frame_sz);
 			}
 		}
 
@@ -6044,6 +6086,8 @@ static int ua_pcm_prepare(struct snd_pcm_substream *sub)
 	struct ua_device *ua = snd_pcm_substream_chip(sub);
 	struct ua_audio *audio = &ua->audio;
 	bool timer_was_running;
+	bool mkii_play = sub->stream == SNDRV_PCM_STREAM_PLAYBACK &&
+			 ua->device_type == UA_DEV_APOLLO_TWIN_MKII;
 	int ret;
 
 	if (atomic_read(&ua->shutdown))
@@ -6073,7 +6117,16 @@ static int ua_pcm_prepare(struct snd_pcm_substream *sub)
 
 	timer_was_running = audio->period_timer_running;
 
+	if (mkii_play) {
+		/* Dropping a prefill before START need not trigger STOP. */
+		WRITE_ONCE(audio->mkii_play_stopped, true);
+		cancel_work_sync(&audio->mkii_silence_work);
+		ua_clear_playback(ua);
+	}
+
 	ret = ua_pcm_prepare_locked(ua, sub);
+	if (!ret && mkii_play)
+		WRITE_ONCE(audio->mkii_play_stopped, false);
 	if (ret && ua->mkii_test)
 		ua->mkii_pcm_failed = true;
 	ua_pause_clear(ua, UA_PAUSE_RATE);
@@ -6878,6 +6931,12 @@ static int ua_pcm_trigger(struct snd_pcm_substream *sub, int cmd)
 		 * the bits, or they outlive the stream.
 		 */
 		spin_lock_irqsave(&audio->timer_lock, flags);
+		if (dir == UA_DIR_PLAY &&
+		    ua->device_type == UA_DEV_APOLLO_TWIN_MKII) {
+			WRITE_ONCE(audio->mkii_play_stopped, true);
+			if (!atomic_read(&ua->shutdown))
+				queue_work(system_highpri_wq, &audio->mkii_silence_work);
+		}
 		__clear_bit(dir, &audio->running_subs);
 		__clear_bit(dir, &audio->irq_subs);
 		if (!(audio->running_subs & ~audio->irq_subs)) {
@@ -9704,6 +9763,7 @@ int ua_audio_init(struct ua_device *ua)
 	init_rwsem(&audio->dma_sem);
 	mutex_init(&audio->io_lock);
 	INIT_DELAYED_WORK(&audio->dsp_service_work, ua_dsp_service_handler);
+	INIT_WORK(&audio->mkii_silence_work, ua_mkii_silence_work);
 	INIT_DELAYED_WORK(&audio->period_wd, ua_period_wd_handler);
 	/* Soft hrtimer: callback in softirq, not hard IRQ (see callback) */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
@@ -9960,6 +10020,7 @@ void ua_audio_fini(struct ua_device *ua)
 	 */
 	ua_audio_period_wd_cancel(ua);
 	ua_audio_stop_period_timer(ua);
+	cancel_work_sync(&audio->mkii_silence_work);
 	kfree(audio->pirq_trace);
 	audio->pirq_trace = NULL;
 

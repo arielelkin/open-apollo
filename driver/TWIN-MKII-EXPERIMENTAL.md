@@ -129,3 +129,60 @@ checks per run, with zero timer fallbacks. Each run included 12 seconds
 of external LINE tones. The internal playback returns measured -36.0
 to -35.9 dBFS across 111 one-second windows per run. The same separation,
 clipping, playback tail and DSP teardown checks passed.
+
+## Software qualification
+
+Run these commands from the repository root with the Twin disconnected or
+off. The first two need a C compiler and Python 3, with pytest for the first.
+They compile the PCM callbacks in userspace and never load a module.
+
+```sh
+python3 -m pytest -q driver/tests
+python3 driver/tests/test_twin_mkii_pcm.py
+```
+
+The direct invocation runs 180 simulated ten-second duplex cycles with
+different start and stop orders. The fixture checks every slot of each
+playback frame and compares LINE and monitor returns against distinct
+known patterns across wraps. CPU and device ring images are separate.
+The test supplies the measured descriptor map and models the return
+signals. It uses the real copy, trigger, prepare wrapper, silence, DMA
+range split and release code. The inner hardware prepare, timers, work
+dispatch, ALSA and PCI access are stand-ins. Simulated time measures
+frames processed, not real-time scheduling or analog latency.
+
+For a real DAW round trip, use Ardour 8 with its Lua session executable,
+PipeWire, its JACK implementation and the PipeWire command-line tools.
+On Ubuntu with the PipeWire JACK libraries installed in the usual location,
+run as an ordinary user on a little-endian host.
+
+```sh
+python3 driver/tests/ardour_roundtrip.py /usr/lib/x86_64-linux-gnu/pipewire-0.3/jack
+```
+
+A temporary, private PipeWire server has a dummy clock and no hardware
+discovery. The test renders 20 seconds through the simulated driver,
+feeds its first two captured channels to a stereo track, verifies both
+recorded files, rewinds, and independently checks the track output on
+replay. Every sample must agree at the same stereo offset. The session
+and test audio are temporary. This exercises the application path without
+measuring physical DMA timing or clock drift between devices.
+
+### Playback lifecycle
+
+On the Twin MkII, STOP and SUSPEND block new playback writes and schedule
+ring clearing outside the PCM spinlock. Capture can keep running. A
+subsequent playback prepare waits for any running clear, cancels pending
+work and clears again, including an abandoned prefill before START.
+Only a successful prepare reopens writes. A failed copy clears its whole
+requested playback span, including hidden channels, and preserves the
+original error. Other models retain their previous trigger and copy
+semantics. The existing playback release clear still applies to all.
+
+The checks establish silence after cleanup. A live device may consume
+samples before a copy fault or while the worker waits for in-flight I/O.
+The test does not guarantee immediate hardware mute. Before using a new
+build, repeat the two open orders with independent recording of MON L/R
+through startup, playback, idle and shutdown. Keep speakers disconnected
+and inspect channel identity, peaks, dropouts, repeated tails and the
+teardown receipt. The hardware results above refer to the earlier build.

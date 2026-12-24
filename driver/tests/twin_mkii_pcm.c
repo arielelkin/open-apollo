@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Kernel stand-ins only. test_twin_mkii_pcm.py inserts production callbacks. */
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+#include <assert.h>
+#define PCM_FIXTURE
+#define UA_SAMPLE_BYTES 4
+#define UA_DMA_BUF_SIZE 0x400000
+#define UA_MAX_CHANNELS 64
+#define UA_CHAN_NO_SLOT 255
+#define BIT_ULL(n) (1ULL << (n))
+#define min(x,y) ((x) < (y) ? (x) : (y))
+#define frames_to_bytes(rt,n) ((rt)->channels * 4 * (n))
+#define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
+#define atomic64_or(v,p) (*(p) |= (v))
+#define dev_dbg(d,...) do { if (0) fprintf(stderr, __VA_ARGS__); } while (0)
+#define ua_read(u,r) 0
+#define mutex_lock(p) assert(++*(p) == 1)
+#define mutex_unlock(p) assert(--*(p) == 0)
+#include <pthread.h>
+#include <stdatomic.h>
+#include <sched.h>
+static pthread_rwlock_t ring_lock = PTHREAD_RWLOCK_INITIALIZER;
+static atomic_bool fault_wait, copying, clearing;
+#define down_read(p) do { assert(!pthread_rwlock_rdlock(&ring_lock)); ++*(p); } while (0)
+#define down_write(p) do { atomic_store(&clearing, true); \
+	assert(!pthread_rwlock_wrlock(&ring_lock)); ++*(p); } while (0)
+#define up_read(p) do { --*(p); assert(!pthread_rwlock_unlock(&ring_lock)); } while (0)
+#define up_write up_read
+#define down_read_trylock(p) (!pthread_rwlock_tryrdlock(&ring_lock) && ++*(p))
+#define cancel_work_sync(w) ((w)->pending = false)
+typedef uint32_t u32;
+typedef uint64_t u64;
+struct device { int id; };
+struct pci_dev { struct device dev; };
+struct ua_chan_map { unsigned int channels; unsigned char slot[64]; };
+struct ua_dma_ring { char *cpu, *device; size_t bytes; };
+struct iov_iter { char *p; size_t left; };
+static bool capture_slot_trace = true;
+/* split */
+	atomic_int dma_sem;
+	int stream_rate[2];
+	unsigned int play_channels, rec_channels, buf_frame_size;
+	char *play_buf, *rec_buf;
+	struct ua_dma_ring play_ring, rec_ring;
+	struct ua_chan_map chan_map[2];
+	bool io_map_active, rec_debug_done;
+	bool dma_test_active, connected, dsp_service_running, transport_running;
+	u64 capture_slots_seen;
+/* split */
+static struct ua_device ua;
+static struct ua_audio *a = &ua.audio;
+static void iov_iter_advance(struct iov_iter *it, size_t n)
+{
+	assert(it->left >= n);
+	it->left -= n;
+	it->p += n;
+}
+static size_t transfer(void *buf, size_t n, struct iov_iter *it, bool write)
+{
+	if (atomic_load(&fault_wait)) {
+		atomic_store(&copying, true);
+		while (atomic_load(&fault_wait))
+			sched_yield();
+	}
+	n = min(n, it->left);
+	if (write) memcpy(buf, it->p, n);
+	else if (buf) memcpy(it->p, buf, n);
+	else memset(it->p, 0, n);
+	iov_iter_advance(it, n);
+	return n;
+}
+#define copy_from_iter(b,n,it) transfer(b,n,it,true)
+#define copy_to_iter(b,n,it) transfer(b,n,it,false)
+#define iov_iter_zero(n,it) transfer(NULL,n,it,false)
+static void ua_dma_ring_sync(struct device *d, struct ua_dma_ring *r,
+			     size_t off, size_t len, bool out)
+{
+	assert(a->dma_sem && d == &ua.pdev->dev && off + len <= r->bytes);
+	assert(out == (r == &a->play_ring));
+	memcpy((out ? r->device : r->cpu) + off,
+	       (out ? r->cpu : r->device) + off, len);
+}
+#define dev_info_ratelimited(...) ((void)0)
+#define dev_err(...) ((void)0)
+#define ua_pause_clear(u,r) ((void)0)
+#define ua_dsp_service_start(u) ((void)0)
+static int prepare_result;
+static int ua_pcm_prepare_locked(struct ua_device *u, struct snd_pcm_substream *s)
+{
+	assert(u->lock && !a->dma_sem);
+	return prepare_result;
+}
+/* callbacks */
+enum { N = 8192, P = 46, R = 34, OUT = 10, IN = 16 };
+static u32 cpu[N][P], bus[N][P], input[N][R], adc[N][R];
+static u32 src[N][OUT], dst[N][IN];
+static struct snd_pcm_status pos;
+static struct snd_pcm_runtime pr = { OUT, N, &pos }, cr = { IN, N, &pos };
+static struct snd_pcm_substream play = { &ua, 0, &pr }, rec = { &ua, 1, &cr };
+static void drain(void)
+{
+	if (!a->mkii_silence_work.pending) return;
+	a->mkii_silence_work.pending = false;
+	ua_mkii_silence_work(&a->mkii_silence_work);
+}
+static int copy(struct snd_pcm_substream *s, int start, int count, int missing)
+{
+	int stride = s->runtime->channels * 4;
+	struct iov_iter it = { s == &play ? (char *)src : (char *)dst,
+			       count * stride - missing };
+	return ua_pcm_copy(s, -1, start * stride, &it, count * stride);
+}
+static void *blocked_write(void *unused)
+{
+	assert(!copy(&play, 0, 1, 0));
+	return NULL;
+}
+static void *worker(void *unused)
+{
+	drain();
+	return NULL;
+}
+/* STOP during a user page fault. The worker must clear even the late frame. */
+static void racing_stop(void)
+{
+	pthread_t writer, work;
+
+	atomic_store(&fault_wait, true);
+	atomic_store(&clearing, false);
+	assert(!pthread_create(&writer, NULL, blocked_write, NULL));
+	while (!atomic_load(&copying))
+		sched_yield();
+	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
+	assert(!pthread_create(&work, NULL, worker, NULL));
+	while (!atomic_load(&clearing))
+		sched_yield();
+	atomic_store(&fault_wait, false);
+	assert(!pthread_join(writer, NULL));
+	assert(!pthread_join(work, NULL));
+}
+static void faults(void)
+{
+	for (int mapped = 1; mapped >= 0; --mapped) {
+		a->io_map_active = mapped;
+		for (int cut = 1; cut <= 120; ++cut) {
+			memset(cpu, 77, sizeof(cpu));
+			memset(bus, 77, sizeof(bus));
+			memset(src, 55, 3 * sizeof(*src));
+			assert(copy(&play, N-1, 3, cut) == -EFAULT);
+			for (int f = -2; f <= 3; ++f)
+				for (int c = 0; c < P; ++c) {
+					u32 expected = f < 2 && f >= -1 ? 0 : 0x4d4d4d4d;
+					assert(cpu[(f+N)%N][c] == expected && bus[(f+N)%N][c] == expected);
+				}
+		}
+	}
+	a->io_map_active = true;
+	a->chan_map[1].slot[0] = P;
+	assert(copy(&play, 2, 1, 0) == -EINVAL && !bus[2][0]);
+	a->chan_map[1].slot[0] = 0;
+	assert(copy(&rec, N-1, 3, 1) == -EFAULT);
+	assert(!ua_pcm_silence(&play, -1, (N-2)*40, 4*40));
+	assert(!bus[N-2][P-1] && !bus[1][P-1] && bus[3][P-1]);
+}
+static void duplex(int frames, bool save)
+{
+	static unsigned int seed = 42;
+	for (int t = 0; t < frames; ) {
+		int n = min(frames - t, 1 + (int)(seed % 1920));
+		for (int i = 0; i < n; ++i)
+			for (int c = 0; c < OUT; ++c) {
+				seed = seed * 1664525u + 1013904223u;
+				src[i][c] = save ? (seed & 0x03ffff00u) - 0x02000000u : seed;
+				if (!save && !i && c < 2)
+					src[i][c] = c ? 0x7fffffffu : 0x80000000u;
+			}
+		assert(!copy(&play, t % N, n, 0));
+		for (int i = 0; i < n; ++i) {
+			int f = (t + i) % N;
+			u32 expected[P] = {};
+			for (int c = 0; c < OUT; ++c)
+				expected[a->chan_map[1].slot[c]] = src[i][c];
+			assert(!memcmp(bus[f], expected, sizeof(expected)));
+			adc[f][0] = bus[f][0];
+			adc[f][1] = bus[f][1];
+			adc[f][26] = bus[f][1];
+			adc[f][27] = bus[f][0];
+		}
+		assert(!copy(&rec, t % N, n, 0));
+		for (int i = 0; i < n; ++i) {
+			assert(dst[i][0] == src[i][0] && dst[i][1] == src[i][1]);
+			assert(dst[i][2] == src[i][1] && dst[i][3] == src[i][0]);
+			for (int c = 4; c < IN; ++c) assert(!dst[i][c]);
+		}
+		if (save) assert(fwrite(dst, sizeof(*dst), n, stdout) == (size_t)n);
+		t += n;
+	}
+	assert(a->capture_slots_seen == (3ULL | (3ULL << 26)));
+}
+/* Vary start order, survivor and when deferred work runs. */
+static void cycle(int round)
+{
+	struct snd_pcm_substream *first = round & 1 ? &rec : &play;
+	struct snd_pcm_substream *last = round & 1 ? &play : &rec;
+	struct snd_pcm_substream *leave = round & 2 ? &rec : &play;
+	struct snd_pcm_substream *stay = round & 2 ? &play : &rec;
+
+	assert(!ua_pcm_prepare(first));
+	assert(!ua_pcm_trigger(first, SNDRV_PCM_TRIGGER_START));
+	assert(!ua_pcm_prepare(last));
+	assert(!ua_pcm_trigger(last, SNDRV_PCM_TRIGGER_START));
+	duplex(48000 * 10, false);
+	assert(!ua_pcm_trigger(leave, SNDRV_PCM_TRIGGER_STOP));
+	if (round & 4)
+		drain();
+	assert(!ua_pcm_hw_free(leave));
+	assert(a->period_timer_running);
+	if (stay == &rec) {
+		assert(!copy(&rec, N-1, 2, 0));
+		assert(!bus[0][0] && !bus[N-1][1]);
+	} else {
+		assert(bus[0][0]);
+		assert(!copy(&play, N-1, 2, 0));
+	}
+	assert(!ua_pcm_trigger(stay, SNDRV_PCM_TRIGGER_STOP));
+	assert(!ua_pcm_hw_free(stay));
+	drain();
+	assert(!a->running_subs && !a->dma_sem && !a->period_timer_running);
+	for (int f = 0; f < N; ++f)
+		for (int c = 0; c < P; ++c)
+			assert(!bus[f][c] && !cpu[f][c]);
+}
+int main(int argc, char **argv)
+{
+	struct pci_dev pci = {};
+	ua.pdev = &pci;
+	ua.device_type = UA_DEV_APOLLO_TWIN_MKII;
+	atomic_store(&permit, 1);
+	pthread_mutex_init(&a->timer_lock, NULL);
+	a->buf_frame_size = N;
+	a->play_channels = P;
+	a->rec_channels = R;
+	a->play_buf = (char *)cpu;
+	a->rec_buf = (char *)input;
+	a->play_ring = (struct ua_dma_ring){ (char *)cpu, (char *)bus, sizeof(cpu) };
+	a->rec_ring = (struct ua_dma_ring){ (char *)input, (char *)adc, sizeof(input) };
+	a->io_map_active = a->rec_debug_done = true;
+	a->chan_map[0] = (struct ua_chan_map){ IN, { /* record */ } };
+	a->chan_map[1] = (struct ua_chan_map){ OUT, { /* playback */ } };
+	if (argc == 2 && !strcmp(argv[1], "soak")) {
+		for (int round = 0; round < 180; ++round)
+			cycle(round);
+		puts("180 duplex cycles, 86400000 frames per direction");
+		return 0;
+	}
+	if (argc == 2 && !strcmp(argv[1], "raw")) {
+		duplex(48000 * 20, true);
+		return 0;
+	}
+	assert(!ua_pcm_trigger(&rec, SNDRV_PCM_TRIGGER_START));
+	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+	duplex(48000 * 3, false);
+	racing_stop();
+	assert(a->running_subs == 1 && a->period_timer_running);
+	for (int f = 0; f < N; ++f)
+		for (int c = 0; c < P; ++c) assert(!bus[f][c] && !cpu[f][c]);
+	assert(copy(&play, 0, 1, 0) == -EPIPE);
+	prepare_result = -EIO;
+	assert(ua_pcm_prepare(&play) == -EIO);
+	assert(copy(&play, 0, 1, 0) == -EPIPE);
+	prepare_result = 0;
+	assert(!ua_pcm_prepare(&play));
+	assert(!copy(&play, 0, 1, 0) && bus[0][0]);
+	assert(!ua_pcm_prepare(&rec) && bus[0][0]);
+	assert(!ua_pcm_prepare(&play) && !bus[0][0]);
+	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_SUSPEND));
+	assert(a->mkii_silence_work.pending);
+	assert(!ua_pcm_prepare(&play));
+	assert(!copy(&play, 0, 1, 0));
+	drain();
+	assert(bus[0][0] && !a->mkii_silence_work.pending);
+	assert(!ua_pcm_trigger(&rec, SNDRV_PCM_TRIGGER_STOP));
+	assert(!a->mkii_silence_work.pending);
+	faults();
+	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
+	assert(copy(&play, 0, 1, 0) == -EPIPE);
+	assert(a->mkii_silence_work.pending && !ua_pcm_hw_free(&play));
+	assert(!a->mkii_silence_work.pending && !bus[3][P-1]);
+	assert(!ua_pcm_prepare(&play));
+	assert(!ua.lock && !a->dma_sem);
+	ua.device_type = 0x91;
+	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+	assert(!copy(&play, 0, 1, 0));
+	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
+	assert(!a->mkii_silence_work.pending && !a->mkii_play_stopped);
+	assert(!ua_pcm_prepare(&play) && bus[0][0]);
+	ua.device_type = UA_DEV_APOLLO_TWIN_MKII;
+	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+	atomic_store(&ua.shutdown, 1);
+	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
+	assert(!a->mkii_silence_work.pending);
+	assert(copy(&play, 0, 1, 0) == -ENODEV);
+	assert(copy(&rec, 0, 1, 0) == -ENODEV);
+	return 0;
+}

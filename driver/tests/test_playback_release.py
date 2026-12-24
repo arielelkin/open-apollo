@@ -8,6 +8,8 @@ def test_playback_release_silences_hardware_slots():
 #include <assert.h>
 #include <stdbool.h>
 #include <string.h>
+#define UA_DEV_APOLLO_TWIN_MKII 0x92
+#define cancel_work_sync(w) ((void)(w))
 #define UA_SAMPLE_BYTES 4
 #define UA_DIR_PLAY 1
 #define UA_DIR_REC 0
@@ -19,12 +21,12 @@ def test_playback_release_silences_hardware_slots():
 #define down_write mutex_lock
 #define up_write mutex_unlock
 struct ua_audio {
-	int dma_sem, play_ring, stream_rate[2];
+	int mkii_silence_work, dma_sem, play_ring, stream_rate[2];
 	unsigned int buf_frame_size, play_channels;
 	void *play_buf;
 };
 struct pci_dev { int dev; };
-struct ua_device { int lock, shutdown; struct ua_audio audio; struct pci_dev *pdev; };
+struct ua_device { int lock, shutdown, device_type; struct ua_audio audio; struct pci_dev *pdev; };
 struct snd_pcm_substream { struct ua_device *ua; int stream; };
 static struct ua_device ua;
 static unsigned char ring[8192 * 46 * 4 + 1];
@@ -62,5 +64,7 @@ int main(void)
 	return 0;
 }
 '''
-    body = csrc.extract(csrc.source('ua_audio.c'), 'static int ua_pcm_hw_free(')
+    audio = csrc.source('ua_audio.c')
+    body = (csrc.extract(audio, 'static void ua_clear_playback(') +
+            csrc.extract(audio, 'static int ua_pcm_hw_free('))
     csrc.build_and_run(prefix + body + main)
