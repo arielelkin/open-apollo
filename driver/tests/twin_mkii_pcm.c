@@ -32,6 +32,8 @@ static atomic_bool fault_wait, copying, clearing;
 #define up_read(p) do { --*(p); assert(!pthread_rwlock_unlock(&ring_lock)); } while (0)
 #define up_write up_read
 #define down_read_trylock(p) (!pthread_rwlock_tryrdlock(&ring_lock) && ++*(p))
+static bool fail_alloc;
+#define vzalloc(n) (fail_alloc ? NULL : calloc(1,n))
 #define cancel_work_sync(w) ((w)->pending = false)
 typedef uint32_t u32;
 typedef uint64_t u64;
@@ -42,6 +44,8 @@ struct ua_dma_ring { char *cpu, *device; size_t bytes; };
 struct iov_iter { char *p; size_t left; };
 static bool capture_slot_trace = true;
 /* split */
+	char *mkii_prefill;
+	bool mkii_staging;
 	atomic_int dma_sem;
 	int stream_rate[2];
 	unsigned int play_channels, rec_channels, buf_frame_size;
@@ -77,11 +81,14 @@ static size_t transfer(void *buf, size_t n, struct iov_iter *it, bool write)
 #define copy_from_iter(b,n,it) transfer(b,n,it,true)
 #define copy_to_iter(b,n,it) transfer(b,n,it,false)
 #define iov_iter_zero(n,it) transfer(NULL,n,it,false)
+static void (*on_sync)(void);
 static void ua_dma_ring_sync(struct device *d, struct ua_dma_ring *r,
 			     size_t off, size_t len, bool out)
 {
 	assert(a->dma_sem && d == &ua.pdev->dev && off + len <= r->bytes);
 	assert(out == (r == &a->play_ring));
+	if (on_sync)
+		on_sync();
 	memcpy((out ? r->device : r->cpu) + off,
 	       (out ? r->cpu : r->device) + off, len);
 }
@@ -102,6 +109,11 @@ static u32 src[N][OUT], dst[N][IN];
 static struct snd_pcm_status pos;
 static struct snd_pcm_runtime pr = { OUT, N, &pos }, cr = { IN, N, &pos };
 static struct snd_pcm_substream play = { &ua, 0, &pr }, rec = { &ua, 1, &cr };
+static void stop_in_sync(void)
+{
+	on_sync = NULL;
+	assert(a->dma_sem && !ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
+}
 static void drain(void)
 {
 	if (!a->mkii_silence_work.pending) return;
@@ -214,6 +226,7 @@ static void cycle(int round)
 	assert(!ua_pcm_trigger(first, SNDRV_PCM_TRIGGER_START));
 	assert(!ua_pcm_prepare(last));
 	assert(!ua_pcm_trigger(last, SNDRV_PCM_TRIGGER_START));
+	drain();
 	duplex(48000 * 10, false);
 	assert(!ua_pcm_trigger(leave, SNDRV_PCM_TRIGGER_STOP));
 	if (round & 4)
@@ -252,16 +265,97 @@ int main(int argc, char **argv)
 	a->io_map_active = a->rec_debug_done = true;
 	a->chan_map[0] = (struct ua_chan_map){ IN, { /* record */ } };
 	a->chan_map[1] = (struct ua_chan_map){ OUT, { /* playback */ } };
+	if (argc == 2 && !strcmp(argv[1], "prefill")) {
+		/* Shared transport is running for capture. Model three laps
+		 * before START and a caller that abandons its prefill.
+		 */
+		int exposed = 0;
+
+		ua.mkii_test = true;
+		fail_alloc = true;
+		assert(ua_pcm_prepare(&play) == -ENOMEM);
+		assert(ua.mkii_pcm_failed && !a->dma_sem && !ua.lock);
+		ua.mkii_pcm_failed = fail_alloc = false;
+		assert(!ua_pcm_prepare(&rec));
+		assert(!ua_pcm_trigger(&rec, SNDRV_PCM_TRIGGER_START));
+		assert(!ua_pcm_prepare(&play));
+		src[0][0] = 0x01000000;
+		assert(!copy(&play, 0, 1, 0));
+		for (int f = 0; f < 3 * N; ++f)
+			exposed += bus[f % N][0] != 0;
+		assert(!ua_pcm_hw_free(&play));
+		for (int f = 0; f < N; ++f)
+			for (int c = 0; c < P; ++c)
+				assert(!bus[f][c] && !cpu[f][c]);
+		assert(a->running_subs == 1);
+		assert(!ua_pcm_prepare(&play));
+		assert(!copy(&play, 1, 1, 0));
+		assert(!ua_pcm_prepare(&play));
+		assert(!copy(&play, 2, 1, 0));
+		assert(!copy(&play, 3, 1, 0));
+		assert(!ua_pcm_silence(&play, -1, 3 * OUT * 4, OUT * 4));
+		assert(!bus[2][0]);
+		assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+		assert(!copy(&play, 4, 1, 0) && !bus[4][0]);
+		assert(copy(&play, N-1, 2, 1) == -EFAULT);
+		drain();
+		assert(bus[4][0] == src[0][0] && !bus[N-1][0]);
+		assert(!bus[0][0] && !bus[1][0] && bus[2][0] == src[0][0] && !bus[3][0]);
+		assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
+		drain();
+		assert(!bus[2][0]);
+		assert(!ua_pcm_prepare(&play));
+		assert(!copy(&play, 0, 1, 0));
+		assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+		down_write(&a->dma_sem);
+		assert(!ua_pcm_silence(&play, -1, 0, OUT * 4));
+		up_write(&a->dma_sem);
+		drain();
+		assert(!bus[0][0] && copy(&play, 0, 1, 0) == -EPIPE);
+		assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
+		assert(!ua_pcm_prepare(&play));
+		assert(!copy(&play, 0, 1, 0) && !bus[0][0]);
+		assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+		assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
+		drain();
+		assert(!bus[0][0]);
+		assert(!ua_pcm_prepare(&play));
+		assert(!copy(&play, 0, 1, 0));
+		assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+		on_sync = stop_in_sync;
+		drain();
+		assert(!on_sync && !bus[0][0] && a->mkii_play_stopped);
+		drain();
+		assert(!ua_pcm_hw_free(&play));
+		assert(!ua_pcm_trigger(&rec, SNDRV_PCM_TRIGGER_STOP));
+		free(a->mkii_prefill);
+		a->mkii_prefill = NULL;
+		for (int round = 0; round < 4; ++round)
+			cycle(round);
+		free(a->mkii_prefill);
+		printf("%d\n", exposed);
+		return 0;
+	}
 	if (argc == 2 && !strcmp(argv[1], "soak")) {
+		ua.mkii_test = true;
 		for (int round = 0; round < 180; ++round)
 			cycle(round);
+		free(a->mkii_prefill);
 		puts("180 duplex cycles, 86400000 frames per direction");
 		return 0;
 	}
 	if (argc == 2 && !strcmp(argv[1], "raw")) {
+		ua.mkii_test = true;
+		assert(!ua_pcm_prepare(&play));
+		assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+		drain();
 		duplex(48000 * 20, true);
+		assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
+		assert(!ua_pcm_hw_free(&play));
+		free(a->mkii_prefill);
 		return 0;
 	}
+	/* Exercise the unchanged nonexperimental path separately. */
 	assert(!ua_pcm_trigger(&rec, SNDRV_PCM_TRIGGER_START));
 	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
 	duplex(48000 * 3, false);

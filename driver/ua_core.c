@@ -76,6 +76,10 @@ MODULE_PARM_DESC(identify_only,
 		 "Only read identity and IO descriptors at this PCI address (domain:bus:slot.func), leave all devices unbound");
 
 static atomic_t mkii_probe_used = ATOMIC_INIT(0);
+bool ua_mkii_panel_test;
+module_param_named(mkii_panel_test, ua_mkii_panel_test, bool, 0444);
+MODULE_PARM_DESC(mkii_panel_test, "Isolated Twin MkII DUO single monitor mute request without PCM");
+
 bool ua_mkii_duplex;
 module_param_named(mkii_duplex, ua_mkii_duplex, bool, 0444);
 MODULE_PARM_DESC(mkii_duplex, "Enable 48 kHz ALSA duplex after manual MkII DUO strip start");
@@ -1518,7 +1522,7 @@ void ua_mixer_flush_settings(struct ua_device *ua)
 		 * clear those defaults, breaking DSP module configuration
 		 * (e.g., monitor processing depends on preset defaults).
 		 */
-		if (mixer_mailbox && !ua->mixer_mask[i] &&
+		if ((ua_mkii_panel_test || mixer_mailbox) && !ua->mixer_mask[i] &&
 		    (ua->mixer_zero_pending & BIT_ULL(i))) {
 			/* mixer_mailbox: the one zero pass after a write */
 			reg = ua_mixer_setting_reg(i);
@@ -1535,7 +1539,7 @@ void ua_mixer_flush_settings(struct ua_device *ua)
 			 ((ua->mixer_val[i] >> 16) & 0xFFFF);
 		ua_write(ua, reg, word_a);
 		ua_write(ua, reg + 4, word_b);
-		if (mixer_mailbox) {
+		if (ua_mkii_panel_test || mixer_mailbox) {
 			ua->mixer_mask[i] = 0;
 			zero_next |= BIT_ULL(i);
 		}
@@ -3940,6 +3944,8 @@ static bool ua_ioctl_touches_dsp_pools(unsigned int cmd)
 static long ua_ioctl_dispatch(struct ua_device *ua, struct ua_file *uf,
 			      unsigned int cmd, unsigned long arg)
 {
+	if (ua_mkii_panel_test)
+		return -EPERM;
 	if (ua_ioctl_touches_dsp_pools(cmd))
 		ua_plugin_taint(ua, "a raw DSP ioctl");
 
@@ -4844,6 +4850,25 @@ static bool ua_mkii_payload_ready(struct ua_device *ua)
 	return time_before(jiffies, ua->host->payload_until) && ua_mkii_link_ready(ua);
 }
 
+#include "ua_mkii_panel.h"
+
+static ssize_t mkii_panel_mute_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (count != 4 || memcmp(buf, "mute", 4))
+		return -EINVAL;
+	ret = ua_mkii_panel_mute(dev_get_drvdata(dev));
+	if (ret)
+		return ret;
+	return count;
+}
+static DEVICE_ATTR_WO(mkii_panel_mute);
+
 /* Root-only, device-specific, and removed before any driver teardown. */
 static ssize_t mkii_strips_start_store(struct device *dev,
 				       struct device_attribute *attr,
@@ -4901,6 +4926,9 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	bool intx;
 	int ret, devno;
 
+	if (ua_mkii_panel_test && (!mkii_test_bdf || !ua_strips_wanted() ||
+				   ua_mkii_duplex || mkii_capture_once || !mixer_mailbox || identify_only))
+		return -EINVAL;
 	if (ua_mkii_duplex && (!mkii_test_bdf || !ua_strips_wanted()))
 		return -EINVAL;
 	if (mkii_test_bdf && strcmp(mkii_test_bdf, pci_name(pdev)))
@@ -5198,7 +5226,10 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	dev_info(&pdev->dev, "registered as /dev/ua_apollo%d\n", devno);
 	ua_irq_selftest(ua, irq_req_ns);
-	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII && ua_strips_wanted() &&
+	if (ua_mkii_panel_test) {
+		if (device_create_file(&pdev->dev, &dev_attr_mkii_panel_mute))
+			dev_warn(&pdev->dev, "cannot expose isolated monitor mute\n");
+	} else if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII && ua_strips_wanted() &&
 	    (device_create_file(&pdev->dev, &dev_attr_mkii_strips_stop) ||
 	     device_create_file(&pdev->dev, &dev_attr_mkii_strips_start)))
 		dev_warn(&pdev->dev, "cannot expose manual strip start, leaving strips idle\n");
@@ -5225,7 +5256,9 @@ static void ua_remove(struct pci_dev *pdev)
 	struct ua_device *ua = pci_get_drvdata(pdev);
 	bool dead = !pci_device_is_present(pdev);
 
-	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII && ua_strips_wanted()) {
+	if (ua_mkii_panel_test) {
+		device_remove_file(&pdev->dev, &dev_attr_mkii_panel_mute);
+	} else if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII && ua_strips_wanted()) {
 		device_remove_file(&pdev->dev, &dev_attr_mkii_strips_start);
 		device_remove_file(&pdev->dev, &dev_attr_mkii_strips_stop);
 	}

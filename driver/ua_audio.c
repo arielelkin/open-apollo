@@ -2516,7 +2516,7 @@ static void ua_dsp_service_handler(struct work_struct *work)
 	 * shorten.
 	 */
 	if (!irq_pass)
-		audio->dsp_service_count++;
+		WRITE_ONCE(audio->dsp_service_count, READ_ONCE(audio->dsp_service_count) + 1);
 
 	/* Re-schedule if still running */
 	if (READ_ONCE(audio->dsp_service_running))
@@ -4743,7 +4743,7 @@ static int ua_pcm_rate_rule(struct snd_pcm_hw_params *params,
 				   &fixed);
 }
 
-static bool mkii_capture_once;
+bool mkii_capture_once;
 module_param(mkii_capture_once, bool, 0444);
 MODULE_PARM_DESC(mkii_capture_once, "Permit one privileged 48 kHz LINE capture in isolated MkII strip mode");
 
@@ -5022,7 +5022,29 @@ static void ua_mkii_silence_work(struct work_struct *work)
 	struct ua_audio *audio = container_of(work, struct ua_audio,
 					      mkii_silence_work);
 
-	ua_clear_playback(container_of(audio, struct ua_device, audio));
+	struct ua_device *ua = container_of(audio, struct ua_device, audio);
+
+	/* START and STOP share one worker. A STOP that overtakes START
+	 * discards the pending prefill. Never copy a ring under timer_lock.
+	 */
+	if (ua->mkii_test && !READ_ONCE(audio->mkii_play_stopped)) {
+		down_write(&audio->dma_sem);
+		if (audio->mkii_staging && audio->play_buf &&
+		    audio->play_channels == 46 && audio->buf_frame_size == 8192 &&
+		    !atomic_read(&ua->shutdown) &&
+		    !READ_ONCE(audio->mkii_play_stopped)) {
+			size_t bytes = 8192 * 46 * UA_SAMPLE_BYTES;
+
+			memcpy(audio->play_buf, audio->mkii_prefill, bytes);
+			ua_dma_ring_sync(&ua->pdev->dev, &audio->play_ring,
+					 0, bytes, true);
+			audio->mkii_staging = false;
+		}
+		up_write(&audio->dma_sem);
+		if (!READ_ONCE(audio->mkii_play_stopped))
+			return;
+	}
+	ua_clear_playback(ua);
 }
 
 static int ua_pcm_hw_free(struct snd_pcm_substream *sub)
@@ -5035,8 +5057,11 @@ static int ua_pcm_hw_free(struct snd_pcm_substream *sub)
 	audio->stream_rate[playback ? UA_DIR_PLAY : UA_DIR_REC] = 0;
 
 	if (playback) {
-		if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII)
+		if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII) {
+			if (ua->mkii_test)
+				WRITE_ONCE(audio->mkii_play_stopped, true);
 			cancel_work_sync(&audio->mkii_silence_work);
+		}
 		ua_clear_playback(ua);
 	}
 	mutex_unlock(&ua->lock);
@@ -5162,6 +5187,13 @@ static int ua_pcm_copy(struct snd_pcm_substream *sub, int channel,
 		}
 		hw_ch = audio->play_channels;
 		dma_buf = audio->play_buf;
+		if (ua->mkii_test && audio->mkii_staging) {
+			if (!dma_buf || hw_ch != 46 || audio->buf_frame_size != 8192) {
+				ret = -EPIPE;
+				goto out;
+			}
+			dma_buf = audio->mkii_prefill;
+		}
 		ring = &audio->play_ring;
 	} else {
 		hw_ch = audio->rec_channels;
@@ -5229,6 +5261,8 @@ static int ua_pcm_copy(struct snd_pcm_substream *sub, int channel,
 			}
 		}
 
+		if (dma_buf != audio->play_buf)
+			goto out;
 		/* The CPU wrote these frames — hand them to the device */
 		ua_dma_ring_sync_frames(dev, ring, start_frame, frames,
 					hw_frame_sz, audio->buf_frame_size,
@@ -5373,10 +5407,27 @@ static int ua_pcm_silence(struct snd_pcm_substream *sub, int channel,
 	 */
 	if (atomic_read(&ua->shutdown))
 		return 0;
-	if (!down_read_trylock(&audio->dma_sem))
+	if (!down_read_trylock(&audio->dma_sem)) {
+		/* If START is publishing, a dropped silence fill could leave
+		 * stale samples on the next lap. Block later writes and clear
+		 * the entire ring in process context, as on STOP.
+		 */
+		if (playback && ua->mkii_test) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&audio->timer_lock, flags);
+			WRITE_ONCE(audio->mkii_play_stopped, true);
+			if (!atomic_read(&ua->shutdown))
+				queue_work(system_highpri_wq, &audio->mkii_silence_work);
+			spin_unlock_irqrestore(&audio->timer_lock, flags);
+		}
 		return 0;
+	}
 
 	dma_buf = playback ? audio->play_buf : audio->rec_buf;
+	if (playback && ua->mkii_test && audio->mkii_staging)
+		dma_buf = audio->play_channels == 46 && audio->buf_frame_size == 8192 ?
+			  audio->mkii_prefill : NULL;
 	if (!dma_buf) {
 		up_read(&audio->dma_sem);
 		return 0;
@@ -5396,8 +5447,9 @@ static int ua_pcm_silence(struct snd_pcm_substream *sub, int channel,
 		memset(dma_buf + dma_off, 0, hw_frame_sz);
 	}
 
-	ua_dma_ring_sync_frames(dev, ring, start_frame, frames, hw_frame_sz,
-				audio->buf_frame_size, true);
+	if (!playback || dma_buf == audio->play_buf)
+		ua_dma_ring_sync_frames(dev, ring, start_frame, frames, hw_frame_sz,
+					audio->buf_frame_size, true);
 
 	up_read(&audio->dma_sem);
 	return 0;
@@ -6122,9 +6174,30 @@ static int ua_pcm_prepare(struct snd_pcm_substream *sub)
 		WRITE_ONCE(audio->mkii_play_stopped, true);
 		cancel_work_sync(&audio->mkii_silence_work);
 		ua_clear_playback(ua);
+		if (ua->mkii_test) {
+			/* Capture may already be fetching the playback ring.
+			 * ALSA permits writes long before START, even forever.
+			 */
+			down_write(&audio->dma_sem);
+			if (atomic_read(&ua->shutdown) || !audio->play_buf) {
+				up_write(&audio->dma_sem);
+				ret = -ENODEV;
+				goto prepared;
+			}
+			if (!audio->mkii_prefill)
+				audio->mkii_prefill = vzalloc(8192 * 46 * UA_SAMPLE_BYTES);
+			else
+				memset(audio->mkii_prefill, 0, 8192 * 46 * UA_SAMPLE_BYTES);
+			audio->mkii_staging = !!audio->mkii_prefill;
+			ret = audio->mkii_staging ? 0 : -ENOMEM;
+			up_write(&audio->dma_sem);
+			if (ret)
+				goto prepared;
+		}
 	}
 
 	ret = ua_pcm_prepare_locked(ua, sub);
+prepared:
 	if (!ret && mkii_play)
 		WRITE_ONCE(audio->mkii_play_stopped, false);
 	if (ret && ua->mkii_test)
@@ -6886,6 +6959,13 @@ static int ua_pcm_trigger(struct snd_pcm_substream *sub, int cmd)
 		if (atomic_read(&ua->shutdown)) {
 			spin_unlock_irqrestore(&audio->timer_lock, flags);
 			return -ENODEV;
+		}
+		if (dir == UA_DIR_PLAY && ua->mkii_test) {
+			if (READ_ONCE(audio->mkii_play_stopped)) {
+				spin_unlock_irqrestore(&audio->timer_lock, flags);
+				return -EPIPE;
+			}
+			queue_work(system_highpri_wq, &audio->mkii_silence_work);
 		}
 		/* Only this direction's period tracking starts over */
 		if (dir == UA_DIR_PLAY)
@@ -8727,9 +8807,11 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 	struct ua_device *ua = entry->private_data;
 	u32 rb[UA_MIXER_RB_WORDS];
 	u64 generation;
-	bool seen;
+	bool seen, used, published;
 
 	mutex_lock(&ua->lock);
+	used = ua->mkii_panel_used;
+	published = ua->mkii_panel_published;
 	memcpy(rb, ua->mixer_rb_data, sizeof(rb));
 	generation = ua->mixer_rb_generation;
 	seen = ua->mixer_rb_seen;
@@ -8747,16 +8829,39 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 	snd_iprintf(buf, "low_noise\t%u\n", UA_RB_LOW_NOISE(rb[2]));
 	snd_iprintf(buf, "temperature_raw\t%u\n", UA_RB_TEMPERATURE(rb[17]));
 	snd_iprintf(buf, "analog_board_id\t%u\n", UA_RB_BOARD_ID(rb[33]));
-	if (ua->mkii_test && (mkii_capture_once || ua_mkii_duplex)) {
+	if (ua->mkii_test && (mkii_capture_once || ua_mkii_duplex || ua_mkii_panel_test)) {
 		int i;
 
+		if (rb[38] == U32_MAX || rb[39] == U32_MAX ||
+		    rb[0] == U32_MAX || rb[2] == U32_MAX ||
+		    rb[3] == U32_MAX || rb[6] == U32_MAX) {
+			snd_iprintf(buf, "invalid mixer readback\n");
+			return;
+		}
+		if (ua_mkii_panel_test)
+			snd_iprintf(buf, "panel attempted %u published %u\n", used, published);
 		snd_iprintf(buf, "readback generation %llu\n", generation);
-		for (i = 0; i < 2; i++)
+		snd_iprintf(buf, "monitor raw %u mute %u dim %u mono %u\n",
+			    UA_RB_MON_VOLUME(rb[2]), UA_RB_MON_MUTE(rb[2]),
+			    UA_RB_MON_DIM(rb[2]), UA_RB_MON_MONO(rb[2]));
+		snd_iprintf(buf, "headphone raw %u talk %u\n",
+			    UA_RB_HP1_VOLUME(rb[2]), UA_RB_TALKBACK(rb[6]));
+		/* Digital meter candidates from the model descriptor. No
+		 * extra register reads. Userspace verifies channel activity.
+		 */
+		snd_iprintf(buf, "meter words %08x %08x\n", rb[8], rb[18]);
+		for (i = 0; i < 2; i++) {
+			snd_iprintf(buf, "switches %d pad %u lowcut %u phase %u link %u\n",
+				    i + 1, UA_RB_PREAMP_PAD(rb[0], i),
+				    UA_RB_PREAMP_LOWCUT(rb[0], i),
+				    UA_RB_PREAMP_PHASE(rb[0], i),
+				    UA_RB_PREAMP_LINK(rb[0], i));
 			snd_iprintf(buf, "input %d line %u phantom %u gain %d hiz1 %u\n",
 				    i + 1, UA_RB_PREAMP_MICLINE(rb[0], i),
 				    UA_RB_PREAMP_48V(rb[0], i),
 				    ua_preamp_gain_db_from_code(UA_RB_PREAMP_GAINC(rb[3], i)),
 				    UA_RB_HIZ_DETECT(rb[0], 0));
+		}
 	}
 }
 
@@ -10031,6 +10136,9 @@ void ua_audio_fini(struct ua_device *ua)
 	 * anything that comes later sees NULL buffers and returns -ENODEV.
 	 */
 	down_write(&audio->dma_sem);
+	vfree(audio->mkii_prefill);
+	audio->mkii_prefill = NULL;
+	audio->mkii_staging = false;
 	ua_audio_free_dma(ua);
 	up_write(&audio->dma_sem);
 }

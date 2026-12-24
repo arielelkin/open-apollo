@@ -1380,6 +1380,9 @@ struct ua_audio {
 	unsigned int pirq_trace_cur;    /* session being recorded */
 	spinlock_t pirq_trace_lock;
 	struct work_struct mkii_silence_work;
+	/* Experimental DUO only. Protected by dma_sem. */
+	char *mkii_prefill;
+	bool mkii_staging;
 	bool mkii_play_stopped; /* reject late writes until playback prepare */
 	struct delayed_work period_wd;  /* IRQ-path watchdog */
 	struct ua_period_stats pstats;
@@ -1510,6 +1513,8 @@ struct ua_dsp_ext {
 struct ua_plugin_host;
 
 struct ua_device {
+	bool mkii_panel_published;
+	bool mkii_panel_used; /* single isolated monitor mute attempt */
 	bool mkii_test; /* isolated strip test, PCM blocked by default */
 	bool mkii_capture_used, mkii_prepared, mkii_pcm_failed;
 	unsigned int mkii_pcm_open; /* bit per ALSA stream, protected by ua->lock */
@@ -1892,6 +1897,8 @@ bool ua_notif_irq_enabled(void);
 void ua_audio_period_wd_cancel(struct ua_device *ua);
 void ua_audio_stop_period_timer(struct ua_device *ua);
 bool ua_audio_plugin_rate_ready(struct ua_device *ua);
+extern bool mkii_capture_once;
+extern bool ua_mkii_panel_test;
 extern bool ua_mkii_duplex;
 bool ua_mkii_link_ready(struct ua_device *ua);
 int ua_audio_set_clock(struct ua_device *ua, unsigned int rate);

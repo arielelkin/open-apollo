@@ -186,3 +186,74 @@ build, repeat the two open orders with independent recording of MON L/R
 through startup, playback, idle and shutdown. Keep speakers disconnected
 and inspect channel identity, peaks, dropouts, repeated tails and the
 teardown receipt. The hardware results above refer to the earlier build.
+
+### Inspecting the front panel from Linux
+
+For an already loaded experimental DUO in capture or duplex mode, replace
+4 with the ALSA card number. Run as the desktop user.
+
+```sh
+python3 tools/twin-status.py 4
+python3 tools/twin-status.py 4 --watch --json
+```
+
+The command checks the PCI binding and requires two advancing mixer
+snapshots per reading. It never opens PCM. The LINE/MIC field describes
+the rear input selector. Check the separate Hi-Z detector for input 1.
+The phantom flag is a stored MIC setting. A dark button in LINE mode
+does not establish that the stored flag is off. Neither flag measures
+voltage at a connector.
+
+The MON fields expose the existing driver's raw word 2 interpretation
+for comparison with the physical panel. They need validation on this
+model. An older build reports MON unavailable. These values cannot
+establish speaker level or provide a safety interlock. The experimental
+mode skips ALSA mixer registration. Input switching, phantom, mute and
+level changes still require the front panel.
+
+### Current limits on studio use
+
+A later run of the playback cleanup changes reached the end of the
+120-second capture-first round. Its LINE channels failed the pilot check.
+The host temperature guard stopped the playback-first round after the
+54-second checkpoint. Both streams closed. A separate guarded teardown
+confirmed two stops, five releases and normal removal. In sampled windows
+the internal monitor returns carried the expected signals at about
+−36 dBFS. An external recorder provided no usable corresponding pilots.
+Neither the source of the missing LINE signals nor the analog output
+level was established. Keep powered monitors disconnected.
+
+The host prefill test models an already running capture stream. In the
+earlier build a prefilled frame reached the simulated device on three
+successive laps before START. Experimental duplex now stages prefill in
+a separate host buffer. START schedules a worker to publish the buffer
+under the DMA write lock. Until then further writes update the staged
+copy. Reprepare discards old data. STOP cancels pending publication or
+queues cleanup if publication already began. An already running transport
+may advance during worker scheduling and the copy. Start latency, first
+samples and stop timing need physical verification before studio use.
+
+If a silence fill cannot acquire the DMA lock during experimental
+playback, the driver blocks new playback writes and schedules a full
+clear. A following write can return EPIPE while ALSA still reports
+RUNNING. End that session with drop or close and inspect the failure.
+Do not assume automatic XRUN recovery. The worker can finish a copy
+already in progress before it clears the ring.
+
+### Isolated one-shot monitor experiment
+
+The [control app](../tools/TWIN-STATUS.md) can request a MON mute on
+an isolated panel-only probe. The default driver never exposes this
+attribute. The read-only module option `mkii_panel_test` requires the
+existing cold DUO identity checks, `mkii_test_bdf`, mailbox mode and the
+strip catalog configuration. It rejects both capture and duplex options.
+In this mode there are no strip start/stop files and no general device
+ioctls. The normal cold probe still initializes the device.
+
+A single admin-only `mkii_panel_mute` request masks bit 16 of setting 2.
+The request preserves mono and level. The driver requires two stable
+snapshots, an idle mailbox and both inputs on LINE with phantom flags
+clear. It checks consumption of both the initial request and the clearing
+pass before comparing two newer readbacks. Hardware validation is pending.
+No level write, phantom command or unmute is provided. A failed
+verification after publication can leave mute engaged.

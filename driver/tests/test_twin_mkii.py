@@ -158,3 +158,58 @@ int main(void)
     return 0;
 }
 """)
+
+
+def test_mkii_mixer_readback():
+    """Run the actual proc formatter and parse its output with the status tool."""
+    import runpy
+    tool = runpy.run_path(str(csrc.DRIVER.parent / 'tools/twin-status.py'))
+    macros = csrc.between(csrc.source('ua_apollo.h'), '#define UA_RB_PREAMP_MICLINE',
+                          '#define UA_RB_HP2_VOLUME')
+    formatter = csrc.extract(csrc.source('ua_audio.c'), 'static void ua_mixer_state_proc_read(')
+    mocks = r'''
+#define U32_MAX UINT32_MAX
+typedef unsigned long long u64;
+#define UA_MIXER_RB_WORDS 34
+struct ua_device {
+    u32 mixer_rb_data[UA_MIXER_RB_WORDS];
+    u64 mixer_rb_generation;
+    bool mixer_rb_seen, mkii_test, mkii_panel_used, mkii_panel_published;
+};
+struct snd_info_entry { struct ua_device *private_data; };
+struct snd_info_buffer { int unused; };
+#define snd_iprintf(b, ...) ((void)(b), printf(__VA_ARGS__))
+#define mutex_lock(p) ((void)0)
+#define mutex_unlock(p) ((void)0)
+#define ua_preamp_gain_db_from_code(c) ((int)(c) + 9)
+static bool mkii_capture_once, ua_mkii_duplex, ua_mkii_panel_test;
+'''
+    main = r'''
+int main(void)
+{
+    struct ua_device dev = { .mixer_rb_seen = true, .mixer_rb_generation = 37,
+        .mixer_rb_data = { [0] = 1 | BIT(9), [2] = 43 | BIT(31) | BIT(16),
+                           [3] = 30 | (31 << 6) } };
+    struct snd_info_entry entry = { &dev };
+    ua_mkii_duplex = true;
+    ua_mixer_state_proc_read(&entry, NULL);
+    puts("---");
+    dev.mkii_test = true;
+    ua_mixer_state_proc_read(&entry, NULL);
+}
+'''
+    other, twin = csrc.build_and_run('\n'.join([PREFIX, macros, mocks, formatter, main])).split('---\n')
+    assert 'monitor raw' not in other and 'readback generation' not in other
+    state = tool['parse'](twin)
+    assert state['monitor'] == dict(raw=43, mute=1, dim=1, mono=0)
+    assert state['inputs'] == [
+        dict(channel=1, source='LINE', phantom_flag=False, gain_db=39),
+        dict(channel=2, source='MIC', phantom_flag=True, gain_db=40)]
+    legacy = re.sub(r'^monitor raw .*\n', '', twin, flags=re.MULTILINE)
+    assert tool['parse'](legacy)['monitor'] is None
+    import pytest
+    with pytest.raises(ValueError):
+        tool['fresh'](lambda: state)
+    for invalid in [twin + twin, twin.replace('mute 1', 'mute 9'), 'no mixer readback yet']:
+        with pytest.raises(ValueError):
+            tool['parse'](invalid)

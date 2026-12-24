@@ -32,6 +32,18 @@ def test_twin_pcm():
     csrc.build_and_run(program(), threads=True, extra=('-Wno-unused-parameter',))
 
 
+def test_abandoned_prefill():
+    """hw_free must clear the ring even if playback START never arrived."""
+    with tempfile.TemporaryDirectory() as temp:
+        src = Path(temp) / 'prefill.c'
+        exe = Path(temp) / 'prefill'
+        src.write_text(program())
+        subprocess.run([csrc.CC, '-std=gnu11', '-pthread', str(src),
+                        '-o', str(exe)], check=True, timeout=60)
+        result = subprocess.check_output([exe, 'prefill'], text=True, timeout=10)
+        assert result == '0\n'
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as temp:
         src = Path(temp) / 'soak.c'

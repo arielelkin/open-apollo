@@ -73,8 +73,11 @@ def stop(proc):
             proc.wait(timeout=4)
 
 
-def run(folder, jack, stack):
-    stereo = render(folder)
+def run(folder, jack, stack, stereo=None):
+    if stereo is None:
+        stereo = render(folder)
+    require(stereo.typecode == 'i' and stereo.itemsize == 4 and len(stereo) == 2*FRAMES,
+            'need a 20 second stereo S32 take')
     env = dict(PATH='/usr/bin:/bin', HOME=str(folder), XDG_RUNTIME_DIR=str(folder),
                PIPEWIRE_RUNTIME_DIR=str(folder), PIPEWIRE_REMOTE='pipewire-0',
                JACK_DEFAULT_SERVER='pipewire-0', JACK_NO_START_SERVER='1',

@@ -9,6 +9,7 @@ def test_playback_release_silences_hardware_slots():
 #include <stdbool.h>
 #include <string.h>
 #define UA_DEV_APOLLO_TWIN_MKII 0x92
+#define WRITE_ONCE(x,v) ((x) = (v))
 #define cancel_work_sync(w) ((void)(w))
 #define UA_SAMPLE_BYTES 4
 #define UA_DIR_PLAY 1
@@ -21,12 +22,13 @@ def test_playback_release_silences_hardware_slots():
 #define down_write mutex_lock
 #define up_write mutex_unlock
 struct ua_audio {
+	bool mkii_play_stopped;
 	int mkii_silence_work, dma_sem, play_ring, stream_rate[2];
 	unsigned int buf_frame_size, play_channels;
 	void *play_buf;
 };
 struct pci_dev { int dev; };
-struct ua_device { int lock, shutdown, device_type; struct ua_audio audio; struct pci_dev *pdev; };
+struct ua_device { bool mkii_test; int lock, shutdown, device_type; struct ua_audio audio; struct pci_dev *pdev; };
 struct snd_pcm_substream { struct ua_device *ua; int stream; };
 static struct ua_device ua;
 static unsigned char ring[8192 * 46 * 4 + 1];
