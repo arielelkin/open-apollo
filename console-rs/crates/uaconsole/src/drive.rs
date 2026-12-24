@@ -26,6 +26,7 @@
 //! key TEXT|enter|escape|backspace   text to the focused field
 //! command ID          a Console command id (`show_browser`, `undo`, …)
 //! wait MS             pump the model for MS milliseconds
+//! await text TEXT / await monitor MUTE MONO READOUT   pump until matched (≤ 5 s)
 //! settle              pump until nothing changes for 300 ms (≤ 5 s)
 //! shot PATH           render a PNG of the current frame
 //! hits [PREFIX [N]]   print the names and rects of the hits on screen (the top plug-in
@@ -422,6 +423,21 @@ impl Driver {
                 self.rebuild();
             }
             "wait" => self.pump(Duration::from_millis(num(0)? as u64)),
+            "await" => {
+                // Retry only observations. Never replay a click or an edit.
+                if !matches!(arg(0)?, "text" | "monitor") || args.len() < 2 {
+                    return Err("await requires a text or monitor assertion".into());
+                }
+                let check = args.join(" ");
+                let start = Instant::now();
+                loop {
+                    self.pump(Duration::from_millis(40));
+                    let result = self.run_line(&check);
+                    if result.is_ok() || start.elapsed() >= Duration::from_secs(5) {
+                        return result;
+                    }
+                }
+            }
             "settle" => self.settle(),
             "shot" => self.shot(Path::new(arg(0)?))?,
             "monitor" => {

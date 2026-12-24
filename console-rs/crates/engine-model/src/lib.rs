@@ -177,6 +177,7 @@ impl EngineMixer {
             // A wedged observer can leave its TCP connection open indefinitely.
             self.panel = if self.store.status() == &ua_engine::Status::Live
                 && self.bool_at("/devices/0/DeviceOnline") == Some(true)
+                && self.panel_monitor_ready()
                 && self.store.meters().last_panel_progress().is_some_and(|t| t.elapsed() < PANEL_TIMEOUT)
             {
                 PanelMode::Live
@@ -291,6 +292,18 @@ impl EngineMixer {
 
     fn panel_observer(&self) -> bool {
         self.bool_at("/devices/0/PanelReadOnly") == Some(true)
+    }
+
+    // Missing monitor values must never look like the knob is at minimum
+    // or the mute switch is clear. Only the isolated observer promises these.
+    fn panel_monitor_ready(&self) -> bool {
+        self.store.topology().monitor.as_ref().is_some_and(|m| {
+            self.f64_at(&m.level_db()).is_some_and(|db| (-96.0..=0.0).contains(&db))
+                && self.f64_at(&m.level()).is_some_and(|v| (0.0..=1.0).contains(&v))
+                && self.bool_at(&m.mute()).is_some()
+                && self.bool_at(&m.mono()).is_some()
+                && self.bool_at(&m.dim()).is_some()
+        })
     }
 
     fn bool_at(&self, path: &str) -> Option<bool> {

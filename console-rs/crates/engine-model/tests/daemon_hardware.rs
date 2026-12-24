@@ -696,6 +696,33 @@ fn twin_mkii_read_only_panel() {
 }
 
 #[test]
+fn twin_incomplete_monitor_is_offline_even_with_heartbeat() {
+    let Some(d) = FakeDaemon::start(&["--panel-fixture"]) else { return };
+    let mut m = d.console_with(true);
+    pump_until(&mut m, "complete monitor", |m| m.monitor().mute && m.monitor().mono);
+    for (field, invalid) in [
+        ("Mute", ua_engine::Value::Null),
+        ("MixToMono", ua_engine::Value::Null),
+        ("DimOn", ua_engine::Value::Null),
+        ("CRMonitorLevel", ua_engine::Value::Null),
+        ("CRMonitorLevel", 1.0.into()),
+        ("CRMonitorLevelTapered", (-0.1).into()),
+    ] {
+        let path = format!("/devices/0/outputs/4/{field}");
+        let saved = m.store().value(&path).unwrap().clone();
+        m.store_mut().apply([(path.clone(), invalid)]);
+        m.pump();
+        assert_eq!(m.monitor().readout, "OFFLINE", "{field}");
+        assert!(m.session_name().contains("Offline"));
+        assert!(!m.store().writer().writes_enabled);
+        m.store_mut().apply([(path, saved)]);
+        m.pump();
+        assert_eq!(m.monitor().readout, "-54.0 dB");
+        assert!(m.monitor().mute && m.monitor().mono);
+    }
+}
+
+#[test]
 fn twin_observer_does_not_authorize_a_replacement_engine() {
     let Some(panel) = FakeDaemon::start(&["--panel-fixture"]) else { return };
     let Some(normal) = FakeDaemon::start(&[]) else { return };

@@ -1,10 +1,9 @@
 #: --panel-fixture
 # Exercise real draw lists and hit regions without vendor artwork. The runner
 # requests writes deliberately. A read-only panel must still suppress them.
-wait 1100
+await monitor true true -54.0 dB
 text Read-only panel
 notext Offline
-monitor true true -54.0 dB
 view inputs=1,overview=0,large,first=0
 text 38 dB
 text 39 dB
