@@ -2056,6 +2056,9 @@ class MixerDaemon:
             # client SET on either leg.
             link = rb.get(f"{prefix}_link", False)
             pair = router._pair_of(inp)
+            if topology is not None and pair and pair[0] == inp:
+                self._push_if_present(f"{in_base}/Stereo", link, force=not last_rb)
+                continue
             if link != last_rb.get(f"{prefix}_link") and pair and \
                     pair[0] == inp and \
                     self.state.get_value(f"{in_base}/Stereo/value") \
@@ -4747,10 +4750,13 @@ class PanelObserver(MixerDaemon):
                     path.startswith("/devices/0/") and path.rsplit("/", 1)[-1] in (
                         "Mute", "DimOn", "MixToMono", "HiZ", "CRMonitorLevel",
                         "CRMonitorLevelTapered", "MeterLevel", "MeterPeakLevel",
-                        "MeterClip", "Clip", "Gain", "GainTapered", "48V", "LowCut", "Phase", "Pad")):
+                        "MeterClip", "Clip", "Gain", "GainTapered", "48V", "LowCut", "Phase", "Pad",
+                        "FaderLevel", "FaderLevelTapered", "Solo", "SoloSafe", "Pan", "Pan2",
+                        "MixInSource", "PostFaderOverride", "Bypass")):
                 prop["value"] = None
         self.source = source
         self.closing = False
+        self._panel_writers = set()
         self.last_panel = {}
         self.panel_meters = {}
         for path in state.all_paths():
@@ -4768,9 +4774,26 @@ class PanelObserver(MixerDaemon):
         if self.closing:
             writer.transport.abort()
             return
-        await super()._handle_text_client(reader, writer)
+        # The base handler drops the client before waiting for its pending
+        # writes to drain. Keep the transport reachable until that wait ends.
+        self._panel_writers.add(writer)
+        try:
+            await super()._handle_text_client(reader, writer)
+        finally:
+            self._panel_writers.discard(writer)
+            writer.transport.abort()
+
+    @staticmethod
+    def _panel_sleep_hint(cmd):
+        return cmd.verb == "set" and cmd.path == "/Sleep" and isinstance(cmd.value, bool)
 
     def _dispatch_cmd(self, client, cmd):
+        # Console opens even read-only connections with "set /Sleep false".
+        # This is a socket hint. The observer always sends its heartbeat.
+        if self._panel_sleep_hint(cmd):
+            if cmd.raw_params:
+                self._send_response(client, cmd.path, False, cmd.raw_params)
+            return
         if cmd.verb not in ("get", "subscribe", "unsubscribe", "json"):
             self._send_engine_error(client, cmd.path, "Panel is read-only", cmd.raw_params)
             return
@@ -4787,6 +4810,20 @@ class PanelObserver(MixerDaemon):
         if (path.removesuffix("/value") in self.panel_meters and
                 self.state.get_value(path) is None and not client.ubjson):
             self._send_response(client, path, None, raw_params)
+
+    def _sync_front_panel(self, rb, last_rb, preamps):
+        # The isolated driver exports the decoded selection, without the
+        # whole readback block. CUE 1 carries headphone focus in Console.
+        focus = rb["front_panel_focus"]
+        for index, inp in enumerate(preamps):
+            self._push_if_present(f"/devices/0/inputs/{inp}/SelectedOnFront",
+                                  focus == "unset" and rb["front_panel_input"] == index,
+                                  force=not last_rb)
+        for out, role in ((self.topology.monitor_output_index(), "monitor"),
+                          (self.topology.output_index("cue", 0), "headphone")):
+            if out is not None:
+                self._push_if_present(f"/devices/0/outputs/{out}/SelectedOnFront",
+                                      focus == role, force=not last_rb)
 
     def refresh_panel(self):
         sample = self.source.poll()
@@ -4830,7 +4867,7 @@ class PanelObserver(MixerDaemon):
             self._set_device_online(False)
             if self.server:
                 self.server.close()
-            writers = [client.writer for client in self.clients.values()]
+            writers = list(self._panel_writers)
             for writer in writers:
                 writer.close()
             # A paused CLI must never hold up observer shutdown.
@@ -4841,6 +4878,30 @@ class PanelObserver(MixerDaemon):
             await asyncio.gather(server_task, return_exceptions=True)
 
 
+async def _run_panel_observer(observer):
+    """Stop through observe's cleanup path on a service manager's SIGTERM."""
+    import signal
+
+    loop = asyncio.get_running_loop()
+    task = asyncio.create_task(observer.observe())
+
+    stopping = False
+
+    def stop():
+        nonlocal stopping
+        if not stopping and not observer.closing:
+            stopping = True
+            task.cancel()
+
+    loop.add_signal_handler(signal.SIGTERM, stop)
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+
+
 def observe_panel(card, port):
     import tempfile
     from panel_readback import Panel
@@ -4848,7 +4909,7 @@ def observe_panel(card, port):
     with tempfile.TemporaryDirectory(prefix="oa-observer-") as tmp:
         observer = PanelObserver(Panel(card), port, Path(tmp))
         log.warning("Read-only panel observer. Mixer defaults and DSP meters are unverified.")
-        asyncio.run(observer.observe())
+        asyncio.run(_run_panel_observer(observer))
 
 
 def main():

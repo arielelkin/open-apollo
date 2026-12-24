@@ -25,6 +25,12 @@ def decode(text):
     alt, = fields(r"altmon_select\s+([0-3])")
     result = dict(monitor_mute=bool(mute), monitor_dim=bool(dim), monitor_mono=bool(mono),
                   talkback_active=bool(talk), altmon_selection=alt)
+    focus = re.findall(r"^headphone_focus\s+(unset|monitor|headphone)$", text, re.M)
+    selected, = fields(r"selected_input\s+([0-7])")
+    if len(focus) != 1 or (focus[0] == "unset" and selected >= 2):
+        raise ValueError("unrecognized Twin panel selection")
+    result["front_panel_input"] = selected
+    result["front_panel_focus"] = focus[0]
     for name, value in (("monitor", mon), ("hp1", hp)):
         if value > 192:
             raise ValueError("unverified output level")

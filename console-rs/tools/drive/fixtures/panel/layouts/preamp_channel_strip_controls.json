@@ -1,0 +1,13 @@
+{
+  "children": [{"id":"input_source"}, {"id":"preamp_gain"}, {"id":"preamp_db_gain"}],
+  "layouts": {
+    "default": {
+      "class": "box_model",
+      "children": [
+        {"id":"input_source", "position":"fixed", "left":8, "top":4, "width":68, "height":16},
+        {"id":"preamp_gain", "position":"fixed", "left":24, "top":22, "width":36, "height":36},
+        {"id":"preamp_db_gain", "position":"fixed", "left":8, "top":60, "width":68, "height":16}
+      ]
+    }
+  }
+}

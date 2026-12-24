@@ -153,3 +153,59 @@ def test_panel_detects_early_eof(client, capsys):
 
     assert run(client, EndAfterSubscription(None), "panel", "--watch", "--for", "10") == 1
     assert "disconnected" in capsys.readouterr().err
+
+
+def test_observer_publishes_only_complete_generations(client, capsys, monkeypatch):
+    from types import SimpleNamespace
+    pulse = "/MeterPulse/value"
+    a, b = [f"/devices/0/inputs/{i}/SelectedOnFront/value" for i in range(2)]
+    now = [0.]
+    monkeypatch.setattr(client, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def prop():
+        return {"panel_readback": True}
+
+    def strip():
+        return {"properties": {"SelectedOnFront": prop()},
+                "children": {"preamps": {"children": {"0": {"properties": {"Gain": prop()}}}}}}
+
+    tree = {"properties": {"PanelReadOnly": {"value": True}},
+            "children": {"inputs": {"children": {"0": strip(), "1": strip()}}}}
+
+    class Live:
+        eof = False
+
+        def __init__(self, ticks):
+            self.events = [(0, "/devices/0", tree)]
+            self.ticks = ticks
+
+        def send(self, command):
+            if command.startswith("subscribe "):
+                path = command.split()[1]
+                data = 1 if path == pulse else (path == a or path.endswith("DeviceOnline/value"))
+                self.events.append((0, path, data))
+
+        def messages(self, timeout, total):
+            if not self.events and self.ticks:
+                self.events, self.ticks = self.ticks, []
+            if not self.events:
+                now[0] += timeout
+                return
+            t, path, data = self.events.pop(0)
+            now[0] = t
+            yield {"path": path, "data": data}
+
+    opts = SimpleNamespace(timeout=3, duration=1, watch=True, observer=True, json=True)
+    stream = Live([(.05, pulse, 2), (.3, a, False), (.31, b, True), (.32, pulse, 3),
+                   (.9, a, True)])  # partial sample just before the deadline
+    assert client.cmd_panel(stream, opts) == 0
+    updates = [json.loads(row) for row in capsys.readouterr().out.splitlines()]
+    assert [(row[a], row[b]) for row in updates] == [(True, False), (False, True)]
+    for watch in (False, True):
+        now[0] = 0.
+        opts.watch, opts.duration = watch, None
+        # Traffic, including a repeated counter, cannot keep a stalled panel alive.
+        stream = Live([(1., pulse, 1), (1.5, b, True)])
+        assert client.cmd_panel(stream, opts) == 1
+        output = capsys.readouterr()
+        assert not output.out and "heartbeat stopped" in output.err

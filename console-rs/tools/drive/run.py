@@ -63,11 +63,15 @@ def main():
                     help="give the daemon the synthetic plug-in catalogue (fixtures/catalogue)")
     ap.add_argument("--native-slots", action="store_true",
                     help="the daemon also publishes native slot lists for that catalogue")
+    ap.add_argument("--panel-fixture", action="store_true",
+                    help="use a read-only Twin daemon and minimal test layouts without UA artwork")
     ap.add_argument("--specs", action="store_true",
                     help="give uaconsole the synthetic panel specs (fixtures/specs), drawn as wireframes")
     ap.add_argument("--pipewire-fixture", action="store_true",
                     help="the daemon serves the synthetic pw-dump (mixer-engine/tests/fixtures) as PipeWire")
     a = ap.parse_args()
+    if a.panel_fixture:
+        a.daemon_arg.append("--panel-fixture")
     if a.catalogue or a.native_slots:
         a.daemon_arg += ["--catalogue", str(HERE / "fixtures" / "catalogue")]
     if a.native_slots:
@@ -81,6 +85,8 @@ def main():
     daemon, port = start_daemon(log, a.daemon_arg)
     # Plug-in window scales are saved under the config home: keep the user's out of it.
     env = {**os.environ, "XDG_CONFIG_HOME": str(tmp / "config")}
+    if a.panel_fixture:
+        env["CONSOLE_RESOURCES"] = str(HERE / "fixtures" / "panel")
     if a.specs:
         env.update(OA_PLUGIN_SPECS=str(HERE / "fixtures" / "specs"), OA_PLUGIN_WIREFRAME="1")
     try:

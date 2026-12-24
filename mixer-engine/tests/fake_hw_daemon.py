@@ -240,7 +240,7 @@ def plugin_loads(daemon, delay, refused, loading="Loading"):
     daemon._handle_set = set_
 
 
-async def serve_test_panel(port, scratch):
+async def serve_test_panel(port, scratch, log, readback):
     """Feed the observer two known input levels and independent monitor lanes."""
     import panel_readback
 
@@ -248,7 +248,13 @@ async def serve_test_panel(port, scratch):
         model = "apollo-twin-mkii"
 
         def poll(self):
-            _, values, meters = panel_readback.decode("""altmon_select 0
+            # Empty test input simulates a stuck probe with TCP still connected.
+            data = json.loads(readback.read_text()) if readback and readback.exists() else None
+            if data == []:
+                return None
+            _, values, meters = panel_readback.decode("""headphone_focus unset
+selected_input 0
+altmon_select 0
 readback generation 42
 monitor raw 84 mute 1 dim 0 mono 1
 headphone raw 44 talk 0
@@ -258,9 +264,19 @@ input 1 line 1 phantom 0 gain 38 hiz1 0
 switches 2 pad 0 lowcut 1 phase 1 link 0
 input 2 line 1 phantom 0 gain 39 hiz1 0
 """)
+            if data == [0]:
+                meters = (0xffffffff, meters[1])
             return values, meters
 
-    observer = ua_mixer_daemon.PanelObserver(TestPanel(), port, scratch)
+    class RecordingObserver(ua_mixer_daemon.PanelObserver):
+        def _dispatch_cmd(self, client, cmd):
+            if cmd.verb in ("set", "post"):
+                kind = "panel_socket_hint" if self._panel_sleep_hint(cmd) else "panel_write_attempt"
+                print(json.dumps({"hw": kind, "args": [cmd.verb, cmd.path]}),
+                      file=log, flush=True)
+            return super()._dispatch_cmd(client, cmd)
+
+    observer = RecordingObserver(TestPanel(), port, scratch)
     task = asyncio.create_task(observer.observe())
     while observer.server is None and not task.done():
         await asyncio.sleep(.01)
@@ -323,7 +339,8 @@ def main():
 
     if args.panel_fixture:
         with tempfile.TemporaryDirectory(prefix="fake-panel-") as tmp:
-            asyncio.run(serve_test_panel(args.port, Path(tmp)))
+            with args.log.open("a") as log_file:
+                asyncio.run(serve_test_panel(args.port, Path(tmp), log_file, args.readback))
         return
 
     out = args.log.open("a", buffering=1)

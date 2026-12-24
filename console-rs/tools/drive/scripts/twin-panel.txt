@@ -1,0 +1,19 @@
+#: --panel-fixture
+# Exercise real draw lists and hit regions without vendor artwork. The runner
+# requests writes deliberately. A read-only panel must still suppress them.
+wait 1100
+text Read-only panel
+notext Offline
+view inputs=1,overview=0,large,first=0
+text 38 dB
+text 39 dB
+hits /devices/0/inputs/0:Preamp("preamp_gain") 1
+hits /devices/0/inputs/1:Preamp("preamp_gain") 1
+hits /devices/0/inputs/2:Preamp 0
+drag /devices/0/inputs/0:Preamp("preamp_gain") 0 -45
+click monitor:MonitorMute
+wait 1100
+text 38 dB
+text 39 dB
+#! hw panel_socket_hint set /Sleep
+#! no hw panel_write_attempt

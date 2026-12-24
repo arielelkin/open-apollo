@@ -125,6 +125,12 @@ def panel_paths(tree):
     def reported(props, key):
         return key in props and (not observer or props[key].get("panel_readback") is True)
 
+    if observer:
+        paths = ["/TalkbackOn/value"]
+        if reported(tree.get("properties", {}), "AltMonSelection"):
+            paths.append("/devices/0/AltMonSelection/value")
+        yield "/devices/0", "Front panel", paths
+
     for kind in ("inputs", "outputs"):
         for index, row in groups.get(kind, {}).get("children", {}).items():
             if not index.isdecimal():
@@ -136,15 +142,18 @@ def panel_paths(tree):
                 pre = row.get("children", {}).get("preamps", {}).get("children", {}).get("0", {})
                 if not reported(pre.get("properties", {}), "Gain"):
                     continue
-                paths = [base + "/IOType/value"] if reported(props, "IOType") else []
+                paths = [f"{base}/{key}/value" for key in ("IOType", "Stereo")
+                         if reported(props, key)]
                 paths += [f"{base}/preamps/0/{key}/value" for key in
                           ("Gain", "48V", "Pad", "LowCut", "Phase", "HiZ")
                           if reported(pre["properties"], key)]
             else:
-                if not reported(props, "CRMonitorLevel"):
+                if not reported(props, "CRMonitorLevel") and not (observer and reported(props, "SelectedOnFront")):
                     continue
                 paths = [f"{base}/{key}/value" for key in
                          ("CRMonitorLevel", "Mute", "DimOn", "MixToMono") if reported(props, key)]
+            if reported(props, "SelectedOnFront"):
+                paths.append(base + "/SelectedOnFront/value")
             meters = row.get("children", {}).get("meters", {}).get("children", {})
             for lane, meter in meters.items():
                 # One physical meter per preamp. The map always provides a
@@ -158,7 +167,7 @@ def panel_paths(tree):
 
 def cmd_panel(conn: Conn, args) -> int:
     fields = ("PanelReadOnly,DeviceOnline,Name,IOType,Gain,48V,Pad,LowCut,Phase,HiZ,CRMonitorLevel,Mute,"
-              "DimOn,MixToMono,MeterLevel")
+              "DimOn,MixToMono,MeterLevel,Stereo,SelectedOnFront,AltMonSelection")
     conn.send("get /devices/0?recursive=1&propfilter=" + fields)
     for msg in conn.messages(args.timeout, total=args.timeout):
         if isinstance(msg, dict) and msg.get("path") == "/devices/0":
@@ -187,6 +196,8 @@ def cmd_panel(conn: Conn, args) -> int:
     for path in sorted(paths):
         conn.send(f"subscribe {path}")
     values = {}
+    pending = {}
+    last_pulse = None
 
     def display():
         if args.json:
@@ -236,15 +247,30 @@ def cmd_panel(conn: Conn, args) -> int:
             timeout = None if until is None else max(.001, until - now)
             for msg in conn.messages(timeout, total=timeout):
                 if observer and isinstance(msg, dict) and msg.get("path") == pulse and type(msg.get("data")) is int:
-                    freshness = time.monotonic() + 2
+                    # The first response is cached. Later pulses close a
+                    # complete generation, including paired focus changes.
+                    tick = msg["data"]
+                    if last_pulse is not None and tick > last_pulse:
+                        freshness = time.monotonic() + 2
+                        if pending:
+                            values.update(pending)
+                            pending.clear()
+                            dirty = True
+                    elif last_pulse is not None and tick < last_pulse:
+                        print("Panel heartbeat restarted", file=sys.stderr)
+                        return 1
+                    last_pulse = tick
                     break
                 if not isinstance(msg, dict) or msg.get("path") not in paths or "data" not in msg:
                     continue
                 if msg["path"] == online and msg["data"] is not True:
                     print("Device offline", file=sys.stderr)
                     return 1
-                values[msg["path"]] = msg["data"]
-                dirty = True
+                if observer:
+                    pending[msg["path"]] = msg["data"]
+                else:
+                    values[msg["path"]] = msg["data"]
+                    dirty = True
                 break
             if conn.eof:
                 print("Panel disconnected", file=sys.stderr)

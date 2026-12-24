@@ -674,6 +674,11 @@ class ReadbackMeter(AlsaMeter):
         with self._lock:
             for c, (word, shift, bits, _cid) in enumerate(self._table):
                 if word in unavailable:
+                    # Do not revive a held clip or peak across a gap in
+                    # this lane. Other words still have continuous samples.
+                    self._levels[c] = self._shown[c] = self._peaks[c] = SILENCE_DB
+                    self._shown_times[c] = self._peak_times[c] = self._clip_times[c] = 0.0
+                    self._clips[c] = False
                     continue
                 full = (1 << bits) - 1
                 v = (words[word] >> shift) & full

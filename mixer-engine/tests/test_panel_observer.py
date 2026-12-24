@@ -12,7 +12,9 @@ import ua_mixer_daemon as daemon
 from conftest import ENGINE_DIR
 
 CLI = ENGINE_DIR.parent / "tools/oa-daemon-client.py"
-TEXT = """altmon_select	0
+TEXT = """headphone_focus unset
+selected_input 0
+altmon_select	0
 readback generation 41
 monitor raw 84 mute 1 dim 0 mono 1
 headphone raw 44 talk 0
@@ -115,6 +117,15 @@ def test_panel_console_and_cli(source, tmp_path, monkeypatch):
     monkeypatch.setattr(daemon.HardwareRouter, "link_readback", lambda *a: pytest.fail("link write"))
     observer = daemon.PanelObserver(source, 0, tmp_path)
     assert observer.hw_router is None
+    from unittest.mock import Mock
+    client = Mock(sleep=False)
+    observer._dispatch_cmd(client, daemon.Command("set", "/Sleep", True))
+    assert client.sleep is False
+    client.send.assert_not_called()
+    for path in ("/Sleep/value", "/devices/0/Sleep", "/devices/0/outputs/4/Mute"):
+        assert not observer._panel_sleep_hint(daemon.Command("set", path, True))
+    assert not observer._panel_sleep_hint(daemon.Command("set", "/Sleep", 1))
+    assert not observer._panel_sleep_hint(daemon.Command("post", "/Sleep", False))
     assert not observer.refresh_panel()
     source.path.write_text(TEXT.replace("41", "42").replace("link 0", "link 1"))
     assert observer.refresh_panel()
@@ -126,11 +137,15 @@ def test_panel_console_and_cli(source, tmp_path, monkeypatch):
     mute = f"{base}/outputs/{mon}/Mute/value"
     state = observer.state
     assert state.get_value(analog + "/IOType/value") == "Line"
+    assert state.get_value(analog + "/SelectedOnFront/value") is True
     assert state.get_value(gain) == 38
     assert state.get_value(analog + "/preamps/0/48V/value") is True
     assert state.get_value(mute) is True
     assert state.get_value("/SampleRate/value") is None
     assert state.get_value("/ClockLocked/value") is None
+    for name in ("FaderLevel", "FaderLevelTapered", "Solo", "Pan"):
+        assert state.get_prop_dict(analog + "/" + name) is not None
+        assert state.get_value(analog + "/" + name + "/value") is None
     hp = observer.topology.output_index("hp", 0)
     assert state.get_value(f"{base}/outputs/{hp}/Mute/value") is None
     assert state.get_value(f"{base}/outputs/{mon}/CRMonitorLevel/value") == -54
@@ -159,10 +174,27 @@ def test_panel_console_and_cli(source, tmp_path, monkeypatch):
 
             read = await cli("get", gain)
             assert read.returncode == 0 and json.loads(read.stdout) == 38, read
-            result = await cli("panel", "--observer", "--json")
+            async def tick():
+                gen = 45
+                while True:
+                    source.path.write_text(TEXT.replace("41", str(gen)))
+                    observer.refresh_panel()
+                    gen += 1
+                    await asyncio.sleep(.05)
+
+            ticks = asyncio.create_task(tick())
+            try:
+                result = await cli("panel", "--observer", "--json")
+            finally:
+                ticks.cancel()
+                await asyncio.gather(ticks, return_exceptions=True)
             assert result.returncode == 0, result
             snapshot = json.loads(result.stdout)
             assert snapshot[gain] == 38 and snapshot[mute] is True
+            assert snapshot[analog + "/SelectedOnFront/value"] is True
+            assert snapshot[analog + "/Stereo/value"] is False
+            assert snapshot["/TalkbackOn/value"] is False
+            assert snapshot[base + "/AltMonSelection/value"] == 0
             assert snapshot[meter] == pytest.approx(-6.02, abs=.05)
             assert sum("/MeterLevel/" in key for key in snapshot) == 4
             assert f"{base}/outputs/{hp}/Mute/value" not in snapshot
@@ -200,7 +232,8 @@ def test_daemon_rejects_normal_start(monkeypatch):
     assert error.value.code == 2
 
 
-def test_observer_server_stops_on_loss(tmp_path, monkeypatch):
+@pytest.mark.parametrize("detached", [False, True])
+def test_observer_server_stops_on_loss(tmp_path, monkeypatch, detached):
     """Cover startup and teardown with a subscriber that never reads."""
     class Synthetic:
         model = "apollo-twin-mkii"
@@ -223,6 +256,7 @@ def test_observer_server_stops_on_loss(tmp_path, monkeypatch):
         while not observer.server and not task.done():
             await asyncio.sleep(.01)
         assert not task.done()
+        assert observer.state.get_value("/initialized/value") is True
         port = observer.server.sockets[0].getsockname()[1]
         _, writer = await asyncio.open_connection("127.0.0.1", port)
         try:
@@ -231,11 +265,36 @@ def test_observer_server_stops_on_loss(tmp_path, monkeypatch):
             while not observer.clients:
                 await asyncio.sleep(.01)
             client = next(iter(observer.clients.values()))
-            client.writer.write(b"x" * (4 * 1024 * 1024))
+            import socket
+            # Bound loopback buffers so the kernel cannot accept the whole
+            # pending reply and finish close before we exercise shutdown.
+            client.writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
+            writer.transport.pause_reading()
+            payload = b"x" * (4 * 1024 * 1024)
+            if detached:
+                # Queue the reply after removal from clients, just before
+                # close. An earlier write may stall the normal drain instead.
+                close = client.writer.close
+
+                def close_with_reply():
+                    if not client.writer.is_closing():
+                        client.writer.write(payload)
+                    close()
+
+                monkeypatch.setattr(client.writer, "close", close_with_reply)
+                writer.write_eof()
+                while observer.clients:
+                    await asyncio.sleep(.01)
+                assert client.writer in observer._panel_writers
+                assert client.writer.transport.get_write_buffer_size() > 0
+            else:
+                client.writer.write(payload)
             source.lost = True
             with pytest.raises(ValueError, match="device lost"):
                 await asyncio.wait_for(task, 3)
             assert not observer.server.is_serving()
+            await asyncio.wait_for(client.writer.wait_closed(), 2)
+            assert not observer._panel_writers
             # Simulate the first scheduler turn of a just-accepted client.
             from unittest.mock import Mock
             late = Mock()
@@ -247,3 +306,61 @@ def test_observer_server_stops_on_loss(tmp_path, monkeypatch):
             writer.transport.abort()
 
     asyncio.run(asyncio.wait_for(run(), 8))
+
+def test_panel_sigterm_cancels_and_joins(monkeypatch):
+    import signal
+
+    stopped = []
+
+    class Waiting:
+        closing = False
+
+        async def observe(self):
+            try:
+                await asyncio.Future()
+            finally:
+                await asyncio.sleep(0)
+                stopped.append(True)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        handlers = {}
+        monkeypatch.setattr(loop, "add_signal_handler", handlers.__setitem__)
+        monkeypatch.setattr(loop, "remove_signal_handler", handlers.pop)
+        task = asyncio.create_task(daemon._run_panel_observer(Waiting()))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        handlers[signal.SIGTERM]()
+        await asyncio.sleep(0)
+        handlers[signal.SIGTERM]()
+        await asyncio.wait_for(task, 1)
+        assert not handlers and stopped == [True]
+
+    asyncio.run(run())
+
+def test_panel_selection(source, tmp_path):
+    observer = daemon.PanelObserver(source, 0, tmp_path)
+    assert not observer.refresh_panel()
+    mon = observer.topology.monitor_output_index()
+    cue = observer.topology.output_index("cue", 0)
+    paths = ["inputs/0", "inputs/1", f"outputs/{mon}", f"outputs/{cue}"]
+    for i, (focus, selected) in enumerate((("unset", 0), ("unset", 1), ("monitor", 1), ("headphone", 1))):
+        row = TEXT.replace("unset", focus).replace("selected_input 0", f"selected_input {selected}")
+        source.path.write_text(row.replace("41", str(i+42)))
+        assert observer.refresh_panel()
+        flags = [observer.state.get_value(f"/devices/0/{p}/SelectedOnFront/value") for p in paths]
+        assert flags == [n == i for n in range(4)]
+    with pytest.raises(ValueError):
+        panel.decode(TEXT.replace("selected_input 0", "selected_input 7"))
+
+def test_meter_gap_clears_held_values_per_word():
+    from metering import ReadbackMeter, SILENCE_DB
+    m = ReadbackMeter([(8, 16, 16, 0), (18, 16, 16, 1)])
+    words = [0] * 40
+    words[8] = words[18] = 0xfffe0000
+    m.feed(words)
+    assert m.get_input_meter(0)[2]
+    m.feed(words, unavailable={8})
+    m.feed([0] * 40)
+    assert m.get_input_meter(0) == (SILENCE_DB, SILENCE_DB, False)
+    assert m.get_input_meter(1)[2]

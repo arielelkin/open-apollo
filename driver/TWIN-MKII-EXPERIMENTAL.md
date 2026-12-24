@@ -209,10 +209,28 @@ The observer requires two advancing snapshots for the same card and PCI
 binding. It exits if the binding changes or updates stall. It never opens a
 PCM stream or the driver control node, restores a mix or writes hardware.
 The console needs its usual [resources](../console-rs/README.md).
+
+Both clients wait for an advancing heartbeat. After two seconds without
+progress, Console marks the observer offline and clears the preamps and
+meters. The CLI watch exits with an error. If a normal engine replaces
+the observer, Console keeps writes disabled until explicitly enabled in
+Settings. Verify which device is connected before enabling writes.
+
 The panel view reports the two preamps, stored MIC phantom flags and raw
 readback converted using the model taper. The CLI exposes the supported
 paths with `--json`. A dark button in LINE mode does not establish that the
 stored flag is off. Neither flag measures voltage at a connector.
+
+An attended run on the MacBookPro11,3 tracked the physical CH1 encoder
+from 39 to 38 and back to 39 dB through the shared daemon and CLI. CH2
+stayed at 40 dB. The probe reported no control attempts or publications.
+The monitor level read −96 dB with mute off. Minimum and mute are
+separate states. No signal was played during this check.
+
+The CLI reports front-panel selection with `SelectedOnFront`. As in the
+engine map, headphone focus appears on CUE 1. The input pair's link is
+the first strip's `Stereo` property. The panel view also includes talkback
+and ALT selection. These mappings still need physical checks.
 
 The four candidate digital lanes cover the analog inputs and MON pair.
 The CLI marks missing data unavailable. A blank Console meter can also mean
@@ -226,6 +244,15 @@ model. An older build reports MON unavailable. These values cannot
 establish speaker level or provide a safety interlock. The experimental
 mode skips ALSA mixer registration. Input switching, phantom, mute and
 level changes still require the front panel.
+
+The binary can exercise both analog strips with a synthetic layout and
+a mock daemon on loopback. Run from `console-rs` after building the debug
+binary. This checks text, controls and write suppression without a GPU
+or the installed artwork. It does not check the finished window.
+
+```sh
+python3 tools/drive/run.py tools/drive/scripts/twin-panel.txt --panel-fixture --uaconsole "$PWD/target/debug/uaconsole"
+```
 
 ### Current limits on studio use
 

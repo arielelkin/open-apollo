@@ -596,13 +596,14 @@ fn twin_mkii_read_only_panel() {
     let mut m = d.console_with(true);
     let s = strip(&m, IN0);
     pump_until(&mut m, "Twin preamp and monitor readbacks", |m| {
-        let pre = m.preamp(&s).unwrap();
+        let Some(pre) = m.preamp(&s) else { return false };
         pre.pad && pre.source == "LINE" && pre.gain_text == "38 dB" && m.monitor().mute && m.monitor().mono
     });
     let second = strip(&m, "/devices/0/inputs/1");
     assert_eq!(m.preamp(&second).unwrap().gain_text, "39 dB");
     assert!(m.preamp(&second).unwrap().phase);
     assert!(m.session_name().contains("Read-only panel"));
+    assert!(!m.monitor_options().knob_focus, "the encoder is on the first input");
     assert!(!m.store().writer().writes_enabled);
     m.apply(&Action::Toggle(mon(Control::MonitorMute)));
     assert!(m.monitor().mute);
@@ -610,4 +611,79 @@ fn twin_mkii_read_only_panel() {
         let mon = m.monitor_meters();
         m.meters(&s).level() > m.meters(&second).level() && mon.left > mon.right && mon.right > 0.0
     });
+
+    let before = m.inputs()[0].clone();
+    m.set_text(&id(IN0, Control::Name), "ignored");
+    assert_eq!(m.inputs()[0], before);
+    m.apply_setting_writes(vec![settings::Write::Set(
+        "/devices/0/outputs/4/Mute".into(), settings::PropValue::Bool(false),
+    )]);
+    assert!(m.monitor().mute);
+    let connection = m.store().connection().unwrap();
+    assert!(!connection.allows_writes());
+    connection.set_allow_writes(true);
+    m.pump();
+    assert!(!m.store().connection().unwrap().allows_writes());
+    m.quit();
+    // A missing input word clears the bars and peaks while MON keeps moving.
+    d.set_readback(&[0]);
+    pump_until(&mut m, "unavailable input meters", |m| {
+        m.meters(&s) == rack::model::MeterFrame::default()
+            && m.meters(&second) == rack::model::MeterFrame::default()
+            && m.monitor_meters().left > 0.0
+    });
+    d.set_readback(&[1]);
+    pump_until(&mut m, "input meters recovered", |m| m.meters(&second).level() > 0.0);
+    // Pause just the synthetic source. The daemon stays online with the socket open.
+    let deadline = m.next_deadline().expect("wake to check for stale observer");
+    let expiry = m.store().meters().last_panel_progress().unwrap() + std::time::Duration::from_secs(2);
+    assert!(deadline <= expiry);
+    d.set_readback(&[]);
+    pump_until(&mut m, "silent observer", |m| m.session_name().contains("Offline"));
+    assert_eq!(*m.store().status(), ua_engine::Status::Live);
+    assert!(m.preamp(&s).is_none());
+    assert_eq!(m.monitor_meters().level(), 0.0);
+    d.set_readback(&[1]);
+    pump_until(&mut m, "heartbeat resumed", |m| m.preamp(&s).is_some());
+    assert!(m.monitor().mute);
+    m.store_mut().disconnect();
+    m.pump();
+    assert!(m.session_name().contains("Offline"));
+    assert!(m.devices().iter().all(|d| !d.online));
+    assert!(m.preamp(&s).is_none());
+    assert_eq!(m.monitor().readout, "OFFLINE");
+    assert_eq!(m.monitor_meters().level(), 0.0);
+    assert_eq!(m.meters(&s).level(), 0.0);
+    assert!(!d.hw_since(0).iter().any(|(name, _)| name == "panel_write_attempt"));
+}
+
+#[test]
+fn twin_observer_does_not_authorize_a_replacement_engine() {
+    let Some(panel) = FakeDaemon::start(&["--panel-fixture"]) else { return };
+    let Some(normal) = FakeDaemon::start(&[]) else { return };
+    for writes in [true, false] {
+        let mut m = panel.console_with(writes);
+        assert!(m.session_name().contains("Read-only panel"));
+        m.store_mut().disconnect();
+        m.pump();
+        let options = ua_engine::Options { allow_writes: writes, ..Default::default() };
+        m.store_mut().connect(ua_engine::Endpoint::new("127.0.0.1", normal.port), options);
+        pump_until(&mut m, "replacement tree", |m| {
+            *m.store().status() == ua_engine::Status::Live && m.session_name().contains("Engine changed")
+        });
+        assert!(!m.store().writer().writes_enabled);
+        assert!(!m.store().connection().unwrap().allows_writes());
+        let mark = normal.mark();
+        let before = m.monitor().mute;
+        m.apply(&Action::Toggle(mon(Control::MonitorMute)));
+        settle(&mut m, 350);
+        assert_eq!(m.monitor().mute, before);
+        assert!(normal.hw_since(mark).is_empty());
+        m.apply(&Action::Toggle(id("settings", Control::WritesEnabled)));
+        assert!(m.store().writer().writes_enabled && m.store().connection().unwrap().allows_writes());
+        m.apply(&Action::Toggle(mon(Control::MonitorMute)));
+        normal.wait_hw(&mut m, mark, "explicit mute", |name, args| {
+            mixer_param(name, args).is_some_and(|(t, _, p, _)| (t, p) == (MONITOR, 3))
+        });
+    }
 }
