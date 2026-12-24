@@ -36,6 +36,7 @@
 //! nolayer PREFIX      fail if a layer's id starts with PREFIX (a window that should have closed)
 //! text TEXT           fail unless TEXT is drawn (texts joined by spaces: wrapped lines match)
 //! notext TEXT         fail if TEXT is drawn
+//! monitor MUTE MONO READOUT   check the model's two flags (true/false) and level text
 //! echo TEXT
 //! ```
 //!
@@ -423,6 +424,14 @@ impl Driver {
             "wait" => self.pump(Duration::from_millis(num(0)? as u64)),
             "settle" => self.settle(),
             "shot" => self.shot(Path::new(arg(0)?))?,
+            "monitor" => {
+                let state = self.model.monitor();
+                let actual = format!("{} {} {}", state.mute, state.mono, state.readout);
+                let expected = args.join(" ");
+                if actual != expected || state.readout.is_empty() || state.readout == "OFFLINE" {
+                    return Err(format!("monitor: got {actual:?}, expected active {expected:?}"));
+                }
+            }
             "hits" => {
                 let prefix = args.first().copied().unwrap_or("");
                 let mut names = std::collections::BTreeSet::new();
