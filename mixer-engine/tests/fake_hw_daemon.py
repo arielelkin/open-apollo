@@ -1,7 +1,7 @@
 """The mixer daemon over a recording fake backend, for end-to-end tests of
 clients (console-rs: console-rs/crates/engine-model/tests/daemon_hardware.rs).
 
-It runs MixerDaemon with the Apollo x4 device map and a HardwareRouter whose
+It runs MixerDaemon with the selected device map (default Apollo x4) and a HardwareRouter whose
 backend only records what it is asked to write.  It never opens a device
 node, ALSA, PipeWire or /sys, saves no state, starts no helper, WebSocket or
 Bonjour service, and listens on 127.0.0.1 only: on an ephemeral port, or on
@@ -34,6 +34,7 @@ import asyncio
 import json
 import logging
 import re
+import runpy
 import sys
 import tempfile
 from pathlib import Path
@@ -55,7 +56,6 @@ from ua_mixer_daemon import (MixerDaemon, apply_runtime_properties,  # noqa: E40
                              descriptor_model, load_descriptor,
                              OUTPUTS_ATTENUATE_CLASSES)
 
-DEVICE_MAP = ENGINE_DIR / "device_maps" / "device_map_apollo_x4.json"
 MODEL = "apollo-x4"
 RATE_INDEX = {44100: 1, 48000: 2, 88200: 3, 96000: 4, 176400: 5, 192000: 6}
 
@@ -240,6 +240,35 @@ def plugin_loads(daemon, delay, refused, loading="Loading"):
     daemon._handle_set = set_
 
 
+async def serve_test_panel(port, scratch):
+    """Feed the observer two known input levels and independent monitor lanes."""
+    import panel_readback
+
+    class TestPanel:
+        model = "apollo-twin-mkii"
+
+        def poll(self):
+            _, values, meters = panel_readback.decode("""altmon_select 0
+readback generation 42
+monitor raw 84 mute 1 dim 0 mono 1
+headphone raw 44 talk 0
+meter words 80004000 04000200
+switches 1 pad 1 lowcut 0 phase 0 link 0
+input 1 line 1 phantom 0 gain 38 hiz1 0
+switches 2 pad 0 lowcut 1 phase 1 link 0
+input 2 line 1 phantom 0 gain 39 hiz1 0
+""")
+            return values, meters
+
+    observer = ua_mixer_daemon.PanelObserver(TestPanel(), port, scratch)
+    task = asyncio.create_task(observer.observe())
+    while observer.server is None and not task.done():
+        await asyncio.sleep(.01)
+    if observer.server:
+        print(f"LISTENING {observer.server.sockets[0].getsockname()[1]}", flush=True)
+    await task
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--port", type=int, default=0)
@@ -276,6 +305,11 @@ def main():
                         help="a plug-in whose name contains this is refused "
                              "(after --load-delay) with a reason")
     parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument("--model", default=MODEL, choices=sorted(
+        p.stem for p in (ENGINE_DIR.parent / "devices").glob("*.json")),
+        help="use a captured or generated map for this device")
+    parser.add_argument("--panel-fixture", action="store_true",
+                        help="read-only Twin panel with synthetic proc data")
     args = parser.parse_args()
     if args.port in FORBIDDEN_PORTS:
         parser.error(f"port {args.port} belongs to a real daemon")
@@ -287,13 +321,24 @@ def main():
     hardware.pipewire_force_rate = lambda rate, device=None: False
     ua_mixer_daemon.find_apollo_card = lambda device=None: None
 
+    if args.panel_fixture:
+        with tempfile.TemporaryDirectory(prefix="fake-panel-") as tmp:
+            asyncio.run(serve_test_panel(args.port, Path(tmp)))
+        return
+
     out = args.log.open("a", buffering=1)
 
     def log(entry):
         out.write(json.dumps(entry, separators=(",", ":")) + "\n")
 
+    scratch = tempfile.TemporaryDirectory(prefix="fake-hw-daemon-")
+    model = args.model
+    device_map = ua_mixer_daemon.device_map_path(model)
+    if not device_map.is_file():
+        generator = runpy.run_path(str(ENGINE_DIR.parent / "tools/gen-device-map.py"))
+        device_map = Path(generator["ensure_cached"](model, scratch.name))
     state = StateTree()
-    state.load_device_map(DEVICE_MAP)
+    state.load_device_map(device_map)
     apply_runtime_properties(state)
     catalogue = ua_catalogue.apply(state, None, args.catalogue) if args.catalogue else None
     if args.native_slots:
@@ -301,15 +346,14 @@ def main():
     backend = RecordingBackend(log, args.refuse_rate, args.refuse_clock,
                                args.readback)
     router = HardwareRouter(backend, state, stereo_sends=args.stereo_sends,
-                            input_buses=descriptor_input_buses(MODEL),
-                            model=descriptor_model(MODEL))
-    router.set_model_data(load_descriptor(MODEL))
+                            input_buses=descriptor_input_buses(model),
+                            model=descriptor_model(model))
+    router.set_model_data(load_descriptor(model))
     router.supports_outputs_attenuate = \
-        descriptor_mixer_class(MODEL) in OUTPUTS_ATTENUATE_CLASSES
+        descriptor_mixer_class(model) in OUTPUTS_ATTENUATE_CLASSES
     state.register_change_observer(
         "fake-hw-log", lambda path, value: log({"tree": path, "value": value}))
 
-    scratch = tempfile.TemporaryDirectory(prefix="fake-hw-daemon-")
     daemon = MixerDaemon(state, router, "127.0.0.1", args.port, helper_port=0,
                          sessions_dir=Path(scratch.name) / "sessions",
                          presets_dir=Path(scratch.name) / "presets",

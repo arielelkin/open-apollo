@@ -1376,6 +1376,18 @@ def uint32_to_float(u: int) -> float:
 
 # ── Hardware Backend ────────────────────────────────────────────────
 
+def isolated_panel_probe():
+    """The explicitly selected test BDF excludes ordinary hardware sessions."""
+    try:
+        with open("/sys/module/ua_apollo/parameters/mkii_test_bdf") as param:
+            value = param.read().strip()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return bool(re.fullmatch(r"[a-fA-F0-9]{4}:[a-fA-F0-9]{2}:[a-fA-F0-9]{2}\.[0-7]", value))
+
+
 class HardwareBackend:
     """Low-level register I/O via /dev/ua_apollo* ioctl.
 
@@ -1408,6 +1420,8 @@ class HardwareBackend:
 
     def open(self, device_path: str | None = None) -> bool:
         """Open the device node. Auto-discovers /dev/ua_apollo* if no path given."""
+        if isolated_panel_probe():
+            return False
         path = device_path or self.device_path
         if not path:
             path = self._find_device()
@@ -1417,6 +1431,9 @@ class HardwareBackend:
 
         try:
             self.fd = os.open(path, os.O_RDWR)
+            if isolated_panel_probe():
+                self.close()
+                return False
             self.device_path = path
             self.connected = True
             self.lost = False
@@ -1502,6 +1519,8 @@ class HardwareBackend:
         the log.  The same path is reused: after a replug udev recreates
         /dev/ua_apolloN with the same name.
         """
+        if isolated_panel_probe():
+            return False
         path = self.device_path or self._find_device()
         if not path or not os.path.exists(path):
             return False
@@ -1509,6 +1528,9 @@ class HardwareBackend:
             fd = os.open(path, os.O_RDWR)
         except OSError as e:
             log.debug("reopen %s: %s", path, e)
+            return False
+        if isolated_panel_probe():
+            os.close(fd)
             return False
         try:
             fcntl.ioctl(fd, UA_IOCTL_GET_DEVICE_INFO, bytes(_DEVICE_INFO_SIZE))

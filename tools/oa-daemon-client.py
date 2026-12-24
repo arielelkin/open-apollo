@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tiny client for the open-apollo mixer daemon (stdlib only), for titan tests.
 
+    oa-daemon-client.py panel [--watch] [--json]    list preamps and monitor levels (port 4710)
     oa-daemon-client.py set PATH VALUE     set a control, print the echo
     oa-daemon-client.py get PATH           print the value at PATH
     oa-daemon-client.py watch [--for SECONDS] PATH...   subscribe, print pushes
@@ -14,7 +15,7 @@ Examples:
 The daemon speaks NUL-terminated messages: commands are text
 ("set <path> <value>"), replies and pushes are JSON {"path":..., "data":...}.
 Host and port: --host/--port, or OA_DAEMON_HOST / OA_DAEMON_PORT; the
-default port is 4711 (the daemon itself defaults to 4710 for /dev/ua_apollo0;
+default port for get/set/watch is 4711 (the daemon itself defaults to 4710 for /dev/ua_apollo0;
 pass --port 4710 for a stock start).  A second Apollo is 100 higher per index.
 
 VALUE is sent as given: true/false, a number, or a string (quote a string
@@ -38,6 +39,7 @@ class Conn:
     def __init__(self, host: str, port: int, timeout: float):
         self.sock = socket.create_connection((host, port), timeout=timeout)
         self.buf = b""
+        self.eof = False
 
     def send(self, text: str) -> None:
         self.sock.sendall(text.encode("utf-8") + NUL)
@@ -70,6 +72,7 @@ class Conn:
             except socket.timeout:
                 return
             if not data:
+                self.eof = True
                 return
             self.buf += data
 
@@ -114,13 +117,148 @@ def cmd_watch(conn: Conn, args) -> int:
     return 0
 
 
+def panel_paths(tree):
+    """Discover preamps and monitor outputs from the selected device map."""
+    groups = tree["children"]
+    observer = tree.get("properties", {}).get("PanelReadOnly", {}).get("value") is True
+
+    def reported(props, key):
+        return key in props and (not observer or props[key].get("panel_readback") is True)
+
+    for kind in ("inputs", "outputs"):
+        for index, row in groups.get(kind, {}).get("children", {}).items():
+            if not index.isdecimal():
+                continue
+            props = row.get("properties", {})
+            name = props.get("Name", {}).get("value", "")
+            base = f"/devices/0/{kind}/{index}"
+            if kind == "inputs":
+                pre = row.get("children", {}).get("preamps", {}).get("children", {}).get("0", {})
+                if not reported(pre.get("properties", {}), "Gain"):
+                    continue
+                paths = [base + "/IOType/value"] if reported(props, "IOType") else []
+                paths += [f"{base}/preamps/0/{key}/value" for key in
+                          ("Gain", "48V", "Pad", "LowCut", "Phase", "HiZ")
+                          if reported(pre["properties"], key)]
+            else:
+                if not reported(props, "CRMonitorLevel"):
+                    continue
+                paths = [f"{base}/{key}/value" for key in
+                         ("CRMonitorLevel", "Mute", "DimOn", "MixToMono") if reported(props, key)]
+            meters = row.get("children", {}).get("meters", {}).get("children", {})
+            for lane, meter in meters.items():
+                # One physical meter per preamp. The map always provides a
+                # second lane for stereo pairs, duplicating mono signals.
+                if kind == "inputs" and lane != "0":
+                    continue
+                if lane.isdecimal() and reported(meter.get("properties", {}), "MeterLevel"):
+                    paths.append(f"{base}/meters/{lane}/MeterLevel/value")
+            yield base, name, paths
+
+
+def cmd_panel(conn: Conn, args) -> int:
+    fields = ("PanelReadOnly,DeviceOnline,Name,IOType,Gain,48V,Pad,LowCut,Phase,HiZ,CRMonitorLevel,Mute,"
+              "DimOn,MixToMono,MeterLevel")
+    conn.send("get /devices/0?recursive=1&propfilter=" + fields)
+    for msg in conn.messages(args.timeout, total=args.timeout):
+        if isinstance(msg, dict) and msg.get("path") == "/devices/0":
+            try:
+                rows = list(panel_paths(msg["data"]))
+            except (KeyError, AttributeError, TypeError):
+                print("Invalid panel map", file=sys.stderr)
+                return 1
+            if rows:
+                break
+            return 1
+    else:
+        print("No panel map received", file=sys.stderr)
+        return 1
+    observer = msg["data"].get("properties", {}).get("PanelReadOnly", {}).get("value") is True
+    if args.observer and not observer:
+        print("Expected a read-only panel observer", file=sys.stderr)
+        return 1
+    pulse = "/MeterPulse/value"
+    if observer:
+        conn.send(f"subscribe {pulse}")
+        print("Read-only probe. MON, HP and meters are unverified. "
+              "48V is the stored MIC flag. Null means unavailable.", file=sys.stderr)
+    online = "/devices/0/DeviceOnline/value"
+    paths = {path for _, _, group in rows for path in group} | {online}
+    for path in sorted(paths):
+        conn.send(f"subscribe {path}")
+    values = {}
+
+    def display():
+        if args.json:
+            print(json.dumps(values, sort_keys=True), flush=True)
+            return
+        lines = []
+        for base, name, group in rows:
+            fields = []
+            for path in group:
+                value = values[path]
+                if "/meters/" in path:
+                    level = "unavailable" if value is None else f"{value:.1f} dBFS"
+                    fields.append(f"meter{path.split('/')[-3]}={level}")
+                else:
+                    fields.append(f"{path.split('/')[-2]}={value}")
+            lines.append(f"{base} {name}  " + "  ".join(fields))
+        print("\n".join(lines), flush=True)
+
+    deadline = time.monotonic() + args.timeout
+    end = time.monotonic() + args.duration if args.duration is not None else None
+    dirty = False
+    next_print = 0
+    freshness = time.monotonic() + 2 if observer else None
+    try:
+        while True:
+            now = time.monotonic()
+            complete = len(values) == len(paths)
+            if freshness is not None and now >= freshness:
+                print("Panel heartbeat stopped", file=sys.stderr)
+                return 1
+            if not complete and now >= deadline:
+                print("Incomplete panel response", file=sys.stderr)
+                return 1
+            if complete and dirty and (now >= next_print or (end and now >= end)):
+                display()
+                if not args.watch:
+                    return 0
+                dirty = False
+                next_print = now + .1
+            if end is not None and now >= end:
+                return 0 if complete else 1
+            until = next_print if complete and dirty else end if complete else deadline
+            if end is not None:
+                until = min(end, until)
+            if freshness is not None:
+                until = freshness if until is None else min(freshness, until)
+            timeout = None if until is None else max(.001, until - now)
+            for msg in conn.messages(timeout, total=timeout):
+                if observer and isinstance(msg, dict) and msg.get("path") == pulse and type(msg.get("data")) is int:
+                    freshness = time.monotonic() + 2
+                    break
+                if not isinstance(msg, dict) or msg.get("path") not in paths or "data" not in msg:
+                    continue
+                if msg["path"] == online and msg["data"] is not True:
+                    print("Device offline", file=sys.stderr)
+                    return 1
+                values[msg["path"]] = msg["data"]
+                dirty = True
+                break
+            if conn.eof:
+                print("Panel disconnected", file=sys.stderr)
+                return 1
+    except KeyboardInterrupt:
+        return 0
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(
         description="open-apollo mixer daemon client (set / get / watch)")
     p.add_argument("--host", default=os.environ.get("OA_DAEMON_HOST",
                                                     "127.0.0.1"))
-    p.add_argument("--port", type=int, default=int(
-        os.environ.get("OA_DAEMON_PORT", DEFAULT_PORT)))
+    p.add_argument("--port", type=int, default=os.environ.get("OA_DAEMON_PORT"))
     p.add_argument("--timeout", type=float, default=1.0,
                    help="seconds to wait for a reply (default 1.0)")
     sub = p.add_subparsers(dest="verb", required=True)
@@ -133,7 +271,18 @@ def main(argv=None) -> int:
     w.add_argument("paths", nargs="+")
     w.add_argument("--for", dest="duration", type=float, default=None,
                    metavar="SECONDS", help="stop after this long")
+    panel = sub.add_parser("panel", help="discover preamps, outputs and meter levels")
+    panel.add_argument("--observer", action="store_true", help="require a read-only observer on loopback")
+    panel.add_argument("--json", action="store_true", help="show native control paths")
+    panel.add_argument("--watch", action="store_true", help="follow panel changes")
+    panel.add_argument("--for", dest="duration", type=float, metavar="SECONDS")
     args = p.parse_args(argv)
+    if args.verb == "panel" and args.observer and args.host != "127.0.0.1":
+        p.error("--observer expects --host 127.0.0.1")
+    if args.port is None:
+        args.port = 4710 if args.verb == "panel" else DEFAULT_PORT
+    if args.verb == "panel" and args.duration is not None and (not args.watch or args.duration <= 0):
+        p.error("panel --for requires --watch and a positive duration")
 
     try:
         conn = Conn(args.host, args.port, args.timeout)
@@ -142,8 +291,12 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return 2
     with conn.sock:
-        return {"set": cmd_set, "get": cmd_get,
-                "watch": cmd_watch}[args.verb](conn, args)
+        try:
+            return {"set": cmd_set, "get": cmd_get,
+                    "watch": cmd_watch, "panel": cmd_panel}[args.verb](conn, args)
+        except OSError as error:
+            print(f"Connection failed: {error}", file=sys.stderr)
+            return 1
 
 
 if __name__ == "__main__":

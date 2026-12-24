@@ -102,3 +102,54 @@ def test_connection_refused_exits_2(client, capsys):
     s.close()
     assert client.main(["--port", str(port), "get", "/a"]) == 2
     assert "cannot connect" in capsys.readouterr().err
+
+
+def panel_reply(cmd):
+    if cmd.startswith("get "):
+        monitor = {"properties": {"Name": {"value": "MONITOR"}, "Mute": {},
+                                  "CRMonitorLevel": {}}}
+        outputs = {"children": {"4": monitor}}
+        return [{"path": "/devices/0", "data": {"children": {"outputs": outputs}}}]
+    path = cmd.split()[1]
+    return [{"path": path, "data": path.endswith("DeviceOnline/value")}]
+
+
+def test_panel_last_change_is_sent_even_when_meters_stop(client, capsys):
+    def reply(cmd):
+        result = panel_reply(cmd)
+        if cmd.endswith("Mute/value"):
+            result.append(dict(result[0], data=True))
+        return result
+
+    srv = Server(reply)
+    assert run(client, srv, "panel", "--watch", "--json", "--for", ".5") == 0
+    updates = [json.loads(row) for row in capsys.readouterr().out.splitlines()]
+    assert updates[-1]["/devices/0/outputs/4/Mute/value"] is True
+
+
+def test_panel_detects_offline(client, capsys):
+    def reply(cmd):
+        result = panel_reply(cmd)
+        if cmd.endswith("Mute/value"):
+            result.insert(0, {"path": "/devices/0/DeviceOnline/value", "data": False})
+        return result
+
+    assert run(client, Server(reply), "panel") == 1
+    assert "offline" in capsys.readouterr().err
+
+
+def test_panel_detects_early_eof(client, capsys):
+    class EndAfterSubscription(Server):
+        def run(self):
+            conn, _ = self.sock.accept()
+            with conn, conn.makefile("rb") as stream:
+                for _ in range(4):
+                    cmd = bytearray()
+                    while (ch := stream.read(1)) not in (b"", b"\0"):
+                        cmd.extend(ch)
+                    for msg in panel_reply(cmd.decode()):
+                        conn.sendall(json.dumps(msg).encode() + b"\0")
+            self.sock.close()
+
+    assert run(client, EndAfterSubscription(None), "panel", "--watch", "--for", "10") == 1
+    assert "disconnected" in capsys.readouterr().err

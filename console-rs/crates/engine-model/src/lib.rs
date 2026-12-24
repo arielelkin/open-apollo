@@ -158,6 +158,9 @@ impl EngineMixer {
     pub fn pump(&mut self) -> bool {
         self.frame_time.set(Some(self.meter_epoch.elapsed().as_secs_f64()));
         let engine = self.store.drain();
+        if self.panel_observer() && self.store.writer().writes_enabled {
+            self.store.set_engine_writes(false);
+        }
         let helper = self.helper.as_mut().is_some_and(|h| h.drain());
         let midi = self.poll_midi();
         let correction = self.poll_correction();
@@ -238,6 +241,10 @@ impl EngineMixer {
 
     fn f64_at(&self, path: &str) -> Option<f64> {
         self.store.value(path).and_then(Value::as_f64)
+    }
+
+    fn panel_observer(&self) -> bool {
+        self.bool_at("/devices/0/PanelReadOnly") == Some(true)
     }
 
     fn bool_at(&self, path: &str) -> Option<bool> {
@@ -380,6 +387,9 @@ impl MixerModel for EngineMixer {
     }
 
     fn session_name(&self) -> String {
+        if self.panel_observer() {
+            return "Read-only panel · Unverified levels and meters".into();
+        }
         // Console's name for the `/Session` value (`- New Session -` when never saved).
         let name = match self.str_at("/Session") {
             Some(v) => ua_engine::session::display_name(v),
@@ -825,6 +835,11 @@ impl MixerModel for EngineMixer {
     }
 
     fn apply(&mut self, action: &Action) {
+        // A read-only probe has no mix to edit. Avoid a local echo of
+        // changes that would leave the panel showing a fictitious state.
+        if self.panel_observer() {
+            return;
+        }
         // A double-click reset: the same control → path mapping as a drag, written as Console's
         // `set <prop>/value "default"` (MAP.md: CMxNtwk_Server::setObjectValue).
         if let Action::Reset(id, v) = action {

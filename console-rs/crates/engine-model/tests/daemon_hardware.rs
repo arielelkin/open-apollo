@@ -566,3 +566,48 @@ fn writes_switch_opens_the_engine_connection() {
         mixer_param(n, a).is_some_and(|(t, _, p, _)| (t, p) == (MONITOR, 0x03))
     });
 }
+
+/// Exercise the generated map through the same controls as the Console.
+/// The first digital input on the Twin must not inherit the x4's third preamp.
+#[test]
+fn twin_mkii_panel_uses_its_own_topology() {
+    let Some(mut r) = Rig::start(&["--model", "apollo-twin-mkii"]) else { return };
+    for ch in 0..2 {
+        let input = format!("/devices/0/inputs/{ch}");
+        let s = strip(&r.m, &input);
+        assert!(r.m.preamp(&s).is_some());
+        let pad = id(&input, Control::Preamp("pad".into()));
+        r.mixer("PAD", |m| m.apply(&Action::Toggle(pad)), (PREAMP, ch, 0x01, 1));
+        assert!(r.m.preamp(&s).unwrap().pad);
+    }
+    // Digital strips can be inactive in the current optical mode.
+    let inputs = &r.m.store().topology().all_inputs;
+    assert_eq!(inputs.iter().filter(|s| s.preamp.is_some()).count(), 2);
+    assert!(inputs.iter().any(|s| s.index == 2 && s.preamp.is_none()));
+    assert_eq!(r.m.headphone_outputs().len(), 1);
+    r.mixer("MON mute", |m| m.apply(&Action::Toggle(mon(Control::MonitorMute))), (MONITOR, 0, 0x03, 2));
+}
+
+/// The existing Console must see the same cached panel state as the CLI,
+/// including a non-x4 monitor location, without enabling engine writes.
+#[test]
+fn twin_mkii_read_only_panel() {
+    let Some(d) = FakeDaemon::start(&["--panel-fixture"]) else { return };
+    let mut m = d.console_with(true);
+    let s = strip(&m, IN0);
+    pump_until(&mut m, "Twin preamp and monitor readbacks", |m| {
+        let pre = m.preamp(&s).unwrap();
+        pre.pad && pre.source == "LINE" && pre.gain_text == "38 dB" && m.monitor().mute && m.monitor().mono
+    });
+    let second = strip(&m, "/devices/0/inputs/1");
+    assert_eq!(m.preamp(&second).unwrap().gain_text, "39 dB");
+    assert!(m.preamp(&second).unwrap().phase);
+    assert!(m.session_name().contains("Read-only panel"));
+    assert!(!m.store().writer().writes_enabled);
+    m.apply(&Action::Toggle(mon(Control::MonitorMute)));
+    assert!(m.monitor().mute);
+    pump_until(&mut m, "Twin stereo meters", |m| {
+        let mon = m.monitor_meters();
+        m.meters(&s).level() > m.meters(&second).level() && mon.left > mon.right && mon.right > 0.0
+    });
+}

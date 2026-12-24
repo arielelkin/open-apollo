@@ -665,7 +665,7 @@ class ReadbackMeter(AlsaMeter):
     def stop(self):
         pass
 
-    def feed(self, words):
+    def feed(self, words, *, unavailable=()):
         """Take one readback snapshot (40 words)."""
         # The Mixer Engine skips a snapshot whose check words read all-ones
         if len(words) < 40 or 0xFFFFFFFF in (words[38], words[39]):
@@ -673,6 +673,8 @@ class ReadbackMeter(AlsaMeter):
         now = time.monotonic()
         with self._lock:
             for c, (word, shift, bits, _cid) in enumerate(self._table):
+                if word in unavailable:
+                    continue
                 full = (1 << bits) - 1
                 v = (words[word] >> shift) & full
                 if bits == 16:

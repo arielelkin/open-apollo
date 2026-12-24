@@ -189,20 +189,36 @@ teardown receipt. The hardware results above refer to the earlier build.
 
 ### Inspecting the front panel from Linux
 
-For an already loaded experimental DUO in capture or duplex mode, replace
-4 with the ALSA card number. Run as the desktop user.
+An already isolated DUO probe with the extended mixer readback can feed
+the standard daemon in **read-only** mode. Replace 4 with the card index.
+Keep the normal daemon stopped during an experimental probe. Choose a free
+loopback port, and run as a desktop user from the repository root.
 
 ```sh
-python3 tools/twin-status.py 4
-python3 tools/twin-status.py 4 --watch --json
+python3 mixer-engine/ua_mixer_daemon.py --observe-panel 4 --port 14710
 ```
 
-The command checks the PCI binding and requires two advancing mixer
-snapshots per reading. It never opens PCM. The LINE/MIC field describes
-the rear input selector. Check the separate Hi-Z detector for input 1.
-The phantom flag is a stored MIC setting. A dark button in LINE mode
-does not establish that the stored flag is off. Neither flag measures
-voltage at a connector.
+Connect from other terminals using the existing clients.
+
+```sh
+python3 tools/oa-daemon-client.py --port 14710 panel --observer --watch
+uaconsole --engine 127.0.0.1:14710 --live-meters
+```
+
+The observer requires two advancing snapshots for the same card and PCI
+binding. It exits if the binding changes or updates stall. It never opens a
+PCM stream or the driver control node, restores a mix or writes hardware.
+The console needs its usual [resources](../console-rs/README.md).
+The panel view reports the two preamps, stored MIC phantom flags and raw
+readback converted using the model taper. The CLI exposes the supported
+paths with `--json`. A dark button in LINE mode does not establish that the
+stored flag is off. Neither flag measures voltage at a connector.
+
+The four candidate digital lanes cover the analog inputs and MON pair.
+The CLI marks missing data unavailable. A blank Console meter can also mean
+no data. Other mixer controls may show template defaults. Meters and raw
+levels cannot qualify a physical output. Close clients and stop the observer
+before removal. A separate observer run does not qualify audio.
 
 The MON fields expose the existing driver's raw word 2 interpretation
 for comparison with the physical panel. They need validation on this
@@ -242,7 +258,7 @@ already in progress before it clears the ring.
 
 ### Isolated one-shot monitor experiment
 
-The [control app](../tools/TWIN-STATUS.md) can request a MON mute on
+A separate engineering test can request a MON mute on
 an isolated panel-only probe. The default driver never exposes this
 attribute. The read-only module option `mkii_panel_test` requires the
 existing cold DUO identity checks, `mkii_test_bdf`, mailbox mode and the

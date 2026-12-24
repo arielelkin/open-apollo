@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Read only cached ALSA panel telemetry. Never open a PCM or control device."""
+from pathlib import Path
+import re
+import time
+
+from hardware import monitor_hw_to_tapered
+
+SOUND = Path("/sys/class/sound")
+ASOUND = Path("/proc/asound")
+PARAMETER = Path("/sys/module/ua_apollo/parameters/mkii_test_bdf")
+
+
+def decode(text):
+    """The isolated Twin MkII DUO proc format, including stored MIC flags."""
+    def fields(pattern):
+        matches = re.findall("^" + pattern + "$", text, re.M)
+        if len(matches) != 1:
+            raise ValueError(f"missing or repeated panel field {pattern}")
+        return (int(matches[0]),) if isinstance(matches[0], str) else tuple(map(int, matches[0]))
+
+    generation, = fields(r"readback generation ([1-9][0-9]*)")
+    mon, mute, dim, mono = fields(r"monitor raw (\d+) mute ([01]) dim ([01]) mono ([01])")
+    hp, talk = fields(r"headphone raw (\d+) talk ([01])")
+    alt, = fields(r"altmon_select\s+([0-3])")
+    result = dict(monitor_mute=bool(mute), monitor_dim=bool(dim), monitor_mono=bool(mono),
+                  talkback_active=bool(talk), altmon_selection=alt)
+    for name, value in (("monitor", mon), ("hp1", hp)):
+        if value > 192:
+            raise ValueError("unverified output level")
+        result[name + "_level_raw"] = value
+        result[name + "_level_tapered"] = monitor_hw_to_tapered(value)
+    for i in range(2):
+        line, phantom, gain, hiz = fields(
+            rf"input {i+1} line ([01]) phantom ([01]) gain (\d+) hiz1 ([01])")
+        if gain != 0 and not 10 <= gain <= 65:
+            raise ValueError("invalid input gain")
+        if i and result["preamp_0_hiz"] != bool(hiz):
+            raise ValueError("inconsistent Hi-Z")
+        result["preamp_0_hiz"] = bool(hiz)
+        pad, lowcut, phase, link = fields(
+            rf"switches {i+1} pad ([01]) lowcut ([01]) phase ([01]) link ([01])")
+        prefix = f"preamp_{i}_"
+        result[prefix + "gain"] = gain
+        for key, value in (("micline", line), ("48v", phantom), ("pad", pad),
+                           ("lowcut", lowcut), ("phase", phase), ("link", link)):
+            result[prefix + key] = bool(value)
+    lanes = re.findall(r"^meter words ([0-9a-f]{8}) ([0-9a-f]{8})$", text, re.M)
+    if len(lanes) != 1:
+        raise ValueError("missing or repeated meter words")
+    return generation, result, tuple(int(word, 16) for word in lanes[0])
+
+
+class Panel:
+    model = "apollo-twin-mkii"
+
+    def __init__(self, card):
+        self.bdf = PARAMETER.read_text().strip()
+        if not re.fullmatch(r"[a-f0-9]{4}:[a-f0-9]{2}:[a-f0-9]{2}\.[0-7]", self.bdf):
+            raise ValueError("expected an isolated Twin MkII DUO probe")
+        self.device = SOUND / f"card{card}" / "device"
+        self.path = ASOUND / f"card{card}" / "mixer_state"
+        self.identity = self.binding()
+        self.generation = 0
+        self.last = time.monotonic()
+
+    def binding(self):
+        target = self.device.resolve(strict=True)
+        if (target.name != self.bdf or PARAMETER.read_text().strip() != self.bdf or
+                (target / "driver").resolve(strict=True).name != "ua_apollo"):
+            raise ValueError("panel device changed")
+        return target.stat().st_ino, self.path.stat().st_ino
+
+    def poll(self):
+        if self.binding() != self.identity:
+            raise ValueError("panel replaced")
+        generation, values, lanes = decode(self.path.read_text())
+        if self.binding() != self.identity or generation < self.generation:
+            raise ValueError("panel restarted")
+        now = time.monotonic()
+        if generation == self.generation:
+            if now - self.last > 1:
+                raise ValueError("panel readback stalled")
+            return None
+        first = not self.generation
+        self.last, self.generation = now, generation
+        return None if first else (values, lanes)
