@@ -4743,6 +4743,13 @@ class PanelObserver(MixerDaemon):
                          metering=ReadbackMeter(table), software_only=True,
                          sessions_dir=scratch / "sessions", presets_dir=scratch / "presets")
         state.add_runtime_property("/devices/0/PanelReadOnly", {"type": "bool", "value": True})
+        # The Twin map has a physical HP encoder but no software knob. Give
+        # _sync_level_readback a dB destination only on this read-only tree.
+        hp = self.topology.output_index("hp", 0)
+        level = f"/devices/0/outputs/{hp}/CRMonitorLevel"
+        if state.get_prop_dict(level) is None:
+            state.add_runtime_property(level, {"type": "float", "value": None,
+                                               "min": -96.0, "max": 0.0, "readonly": True})
         for path in state.all_paths():
             prop = state.get_prop_dict(path)
             if path in ("/AudioStreaming", "/ClockLocked", "/SampleRate", "/BufferSize",

@@ -2,6 +2,7 @@
 """Tiny client for the open-apollo mixer daemon (stdlib only), for titan tests.
 
     oa-daemon-client.py panel [--watch] [--json]    list preamps and monitor levels (port 4710)
+    oa-daemon-client.py panel --meters --watch       display input and output bars
     oa-daemon-client.py set PATH VALUE     set a control, print the echo
     oa-daemon-client.py get PATH           print the value at PATH
     oa-daemon-client.py watch [--for SECONDS] PATH...   subscribe, print pushes
@@ -26,7 +27,9 @@ rejected path shows up as an error instead of silence.  Exit status: 0 ok,
 
 import argparse
 import json
+import math
 import os
+import shutil
 import socket
 import sys
 import time
@@ -117,7 +120,7 @@ def cmd_watch(conn: Conn, args) -> int:
     return 0
 
 
-def panel_paths(tree):
+def panel_paths(tree, meters=False):
     """Discover preamps and monitor outputs from the selected device map."""
     groups = tree["children"]
     observer = tree.get("properties", {}).get("PanelReadOnly", {}).get("value") is True
@@ -154,25 +157,80 @@ def panel_paths(tree):
                          ("CRMonitorLevel", "Mute", "DimOn", "MixToMono") if reported(props, key)]
             if reported(props, "SelectedOnFront"):
                 paths.append(base + "/SelectedOnFront/value")
-            meters = row.get("children", {}).get("meters", {}).get("children", {})
-            for lane, meter in meters.items():
+            lanes = row.get("children", {}).get("meters", {}).get("children", {})
+            for lane, meter in lanes.items():
                 # One physical meter per preamp. The map always provides a
                 # second lane for stereo pairs, duplicating mono signals.
                 if kind == "inputs" and lane != "0":
                     continue
+                # The stereo panel mirrors Console. The monitor template
+                # also has slots for unused surround channels.
+                if meters and kind == "outputs" and lane not in ("0", "1"):
+                    continue
                 if lane.isdecimal() and reported(meter.get("properties", {}), "MeterLevel"):
-                    paths.append(f"{base}/meters/{lane}/MeterLevel/value")
+                    prefix = f"{base}/meters/{lane}/"
+                    paths.append(prefix + "MeterLevel/value")
+                    if meters:
+                        for key in ("MeterPeakLevel", "MeterClip", "Clip"):
+                            if reported(meter["properties"], key):
+                                paths.append(prefix + key + "/value")
             yield base, name, paths
 
 
+def meter_lines(rows, values):
+    """Render a complete sample. Missing readings never imply a quiet signal."""
+    def number(v):
+        return type(v) in (int, float) and math.isfinite(v)
+
+    def label(v):
+        return "".join(c if " " <= c <= "~" else "?" for c in str(v))[:16]
+
+    yield "  * selected                 -60       -40       -20        0 dBFS"
+    for base, name, group in rows:
+        controls = {p.split("/")[-2]: values[p] for p in group if "/meters/" not in p}
+        selected = "*" if controls.get("SelectedOnFront") else " "
+        title = selected + label(name or base.removeprefix("/devices/0/"))
+        detail = []
+        if "IOType" in controls:
+            detail.append(label(controls["IOType"]))
+        for key in ("Gain", "CRMonitorLevel"):
+            if key in controls:
+                v = controls[key]
+                detail.append(f"{v:g} dB" if number(v) else "unavailable")
+        for key in ("Mute", "DimOn", "MixToMono", "48V", "Pad", "LowCut", "Phase", "HiZ", "Stereo", "TalkbackOn"):
+            if controls.get(key) is True:
+                detail.append(key)
+        if "AltMonSelection" in controls:
+            detail.append("ALT=" + label(controls["AltMonSelection"]))
+        yield (f"{title:<18} " + " ".join(detail)).rstrip()
+        for path in group:
+            if not path.endswith("/MeterLevel/value"):
+                continue
+            prefix = path.removesuffix("MeterLevel/value")
+            lane = int(prefix.split("/")[-2]) + 1
+            value = values[path]
+            if not number(value):
+                yield f"  lane {lane}  unavailable"
+                continue
+            peak = values.get(prefix + "MeterPeakLevel/value")
+            clipped = any(values.get(prefix + k + "/value") is True for k in ("MeterClip", "Clip"))
+            width = round((max(-60., min(0., value)) + 60) / 2)
+            bar = "#" * width + "." * (30 - width)
+            hold = f"peak {peak:5.1f}" if number(peak) else "          "
+            yield f"  lane {lane}  {value:5.1f}  {hold}  [{bar}]" + (" CLIP" if clipped else "")
+
+
 def cmd_panel(conn: Conn, args) -> int:
+    meters = getattr(args, "meters", False)
     fields = ("PanelReadOnly,DeviceOnline,Name,IOType,Gain,48V,Pad,LowCut,Phase,HiZ,CRMonitorLevel,Mute,"
               "DimOn,MixToMono,MeterLevel,Stereo,SelectedOnFront,AltMonSelection")
+    if meters:
+        fields += ",MeterPeakLevel,MeterClip,Clip"
     conn.send("get /devices/0?recursive=1&propfilter=" + fields)
     for msg in conn.messages(args.timeout, total=args.timeout):
         if isinstance(msg, dict) and msg.get("path") == "/devices/0":
             try:
-                rows = list(panel_paths(msg["data"]))
+                rows = list(panel_paths(msg["data"], meters))
             except (KeyError, AttributeError, TypeError):
                 print("Invalid panel map", file=sys.stderr)
                 return 1
@@ -198,10 +256,23 @@ def cmd_panel(conn: Conn, args) -> int:
     values = {}
     pending = {}
     last_pulse = None
+    interactive = meters and args.watch and not args.json and sys.stdout.isatty() and os.getenv("TERM") != "dumb"
+    previous_lines = 0
 
     def display():
+        nonlocal previous_lines
         if args.json:
             print(json.dumps(values, sort_keys=True), flush=True)
+            return
+        if meters:
+            lines = list(meter_lines(rows, values))
+            if interactive:
+                cols, height = shutil.get_terminal_size()
+                if previous_lines and previous_lines < height:
+                    sys.stdout.write(f"\033[{previous_lines}F")
+                lines = ["\033[2K" + line[:max(1, cols - 1)] for line in lines]
+                previous_lines = len(lines)
+            print("\n".join(lines), flush=True)
             return
         lines = []
         for base, name, group in rows:
@@ -300,6 +371,7 @@ def main(argv=None) -> int:
     panel = sub.add_parser("panel", help="discover preamps, outputs and meter levels")
     panel.add_argument("--observer", action="store_true", help="require a read-only observer on loopback")
     panel.add_argument("--json", action="store_true", help="show native control paths")
+    panel.add_argument("--meters", action="store_true", help="show level bars and available peak and clip data")
     panel.add_argument("--watch", action="store_true", help="follow panel changes")
     panel.add_argument("--for", dest="duration", type=float, metavar="SECONDS")
     args = p.parse_args(argv)

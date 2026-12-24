@@ -201,7 +201,7 @@ python3 mixer-engine/ua_mixer_daemon.py --observe-panel 4 --port 14710
 Connect from other terminals using the existing clients.
 
 ```sh
-python3 tools/oa-daemon-client.py --port 14710 panel --observer --watch
+python3 tools/oa-daemon-client.py --port 14710 panel --observer --meters --watch
 uaconsole --engine 127.0.0.1:14710 --live-meters
 ```
 
@@ -209,6 +209,17 @@ The observer requires two advancing snapshots for the same card and PCI
 binding. It exits if the binding changes or updates stall. It never opens a
 PCM stream or the driver control node, restores a mix or writes hardware.
 The console needs its usual [resources](../console-rs/README.md).
+
+The CLI meter view shows one lane per analog input and two for MON.
+An asterisk marks the selected control. The bars span −60 to 0 dBFS.
+The numerical level and peak use the daemon's meter scale. A missing
+reading clears the bar, peak and clip display. Add `--json` to capture
+the meter properties by path. Omit `--meters` for the full control list.
+
+The observer publishes the headphone encoder position as a read-only
+`CRMonitorLevel` on the headphone output. Console displays its converted
+value beside the read-only notice. This is a knob setting, independent
+of the MON signal meters. The probe has no headphone signal meter.
 
 Both clients wait for an advancing heartbeat. After two seconds without
 progress, Console marks the observer offline and clears the preamps and

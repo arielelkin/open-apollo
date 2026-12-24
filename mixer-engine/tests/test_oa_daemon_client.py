@@ -209,3 +209,30 @@ def test_observer_publishes_only_complete_generations(client, capsys, monkeypatc
         assert client.cmd_panel(stream, opts) == 1
         output = capsys.readouterr()
         assert not output.out and "heartbeat stopped" in output.err
+
+
+def test_stereo_meter_view(client):
+    meter = {"properties": {"MeterLevel": {}, "MeterPeakLevel": {}, "MeterClip": {}}}
+    output = {"properties": {"Name": {"value": "MONITOR"}, "Mute": {}, "CRMonitorLevel": {},
+                             "SelectedOnFront": {}},
+              "children": {"meters": {"children": {str(i): meter for i in range(16)}}}}
+    tree = {"children": {"outputs": {"children": {"4": output}}}}
+    _, _, plain = next(client.panel_paths(tree))
+    assert sum(p.endswith("/MeterLevel/value") for p in plain) == 16
+    assert not any(p.endswith(("/MeterPeakLevel/value", "/MeterClip/value")) for p in plain)
+    rows = list(client.panel_paths(tree, meters=True))
+    base, _, paths = rows[0]
+    assert sum(p.endswith("/MeterLevel/value") for p in paths) == 2
+    values = {p: None for p in paths}
+    values.update({base + "/CRMonitorLevel/value": -54., base + "/Mute/value": True,
+                   base + "/SelectedOnFront/value": True,
+                   base + "/meters/0/MeterLevel/value": -6.,
+                   base + "/meters/0/MeterPeakLevel/value": 0.,
+                   base + "/meters/0/MeterClip/value": True})
+    text = "\n".join(client.meter_lines(rows, values))
+    assert "*MONITOR" in text and "-54 dB Mute" in text
+    assert "#" * 27 + "..." in text and "peak   0.0" in text and "CLIP" in text
+    assert "lane 2  unavailable" in text
+    values[base + "/meters/0/MeterLevel/value"] = None
+    gap = "\n".join(client.meter_lines(rows, values))
+    assert "CLIP" not in gap and "peak" not in gap and "#" not in gap

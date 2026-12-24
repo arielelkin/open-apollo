@@ -252,12 +252,13 @@ async def serve_test_panel(port, scratch, log, readback):
             data = json.loads(readback.read_text()) if readback and readback.exists() else None
             if data == []:
                 return None
-            _, values, meters = panel_readback.decode("""headphone_focus unset
+            hp = 48 if data == [2] else 44
+            _, values, meters = panel_readback.decode(f"""headphone_focus unset
 selected_input 0
 altmon_select 0
 readback generation 42
 monitor raw 84 mute 1 dim 0 mono 1
-headphone raw 44 talk 0
+headphone raw {hp} talk 0
 meter words 80004000 04000200
 switches 1 pad 1 lowcut 0 phase 0 link 0
 input 1 line 1 phantom 0 gain 38 hiz1 0

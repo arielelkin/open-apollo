@@ -147,6 +147,10 @@ def test_panel_console_and_cli(source, tmp_path, monkeypatch):
         assert state.get_prop_dict(analog + "/" + name) is not None
         assert state.get_value(analog + "/" + name + "/value") is None
     hp = observer.topology.output_index("hp", 0)
+    hp_level = f"{base}/outputs/{hp}/CRMonitorLevel"
+    assert state.is_readonly(hp_level)
+    assert state.get_value(hp_level + "/value") == -74.0
+    assert state.get_prop_dict(hp_level + "Tapered") is None
     assert state.get_value(f"{base}/outputs/{hp}/Mute/value") is None
     assert state.get_value(f"{base}/outputs/{mon}/CRMonitorLevel/value") == -54
     for name, lane, expected in (("inputs/0", 0, -6.02), (f"outputs/{mon}", 1, -18.06)):
@@ -184,18 +188,21 @@ def test_panel_console_and_cli(source, tmp_path, monkeypatch):
 
             ticks = asyncio.create_task(tick())
             try:
-                result = await cli("panel", "--observer", "--json")
+                result = await cli("panel", "--observer", "--meters", "--json")
             finally:
                 ticks.cancel()
                 await asyncio.gather(ticks, return_exceptions=True)
             assert result.returncode == 0, result
             snapshot = json.loads(result.stdout)
             assert snapshot[gain] == 38 and snapshot[mute] is True
+            assert snapshot[hp_level + "/value"] == -74.0
             assert snapshot[analog + "/SelectedOnFront/value"] is True
             assert snapshot[analog + "/Stereo/value"] is False
             assert snapshot["/TalkbackOn/value"] is False
             assert snapshot[base + "/AltMonSelection/value"] == 0
             assert snapshot[meter] == pytest.approx(-6.02, abs=.05)
+            assert snapshot[meter.replace("MeterLevel", "MeterPeakLevel")] == pytest.approx(-6.02, abs=.05)
+            assert snapshot[meter.replace("MeterLevel", "MeterClip")] is False
             assert sum("/MeterLevel/" in key for key in snapshot) == 4
             assert f"{base}/outputs/{hp}/Mute/value" not in snapshot
             write = await cli("set", mute, "false")
@@ -249,9 +256,11 @@ def test_observer_server_stops_on_loss(tmp_path, monkeypatch, detached):
     monkeypatch.setattr(daemon.MixerDaemon, "_push_defaults_to_hardware",
                         lambda *a: pytest.fail("hardware init"))
     source = Synthetic()
+    # Build the model before timing the asynchronous server lifecycle.
+    # Loading the full map is synchronous and unrelated to socket shutdown.
+    observer = daemon.PanelObserver(source, 0, tmp_path)
 
     async def run():
-        observer = daemon.PanelObserver(source, 0, tmp_path)
         task = asyncio.create_task(observer.observe())
         while not observer.server and not task.done():
             await asyncio.sleep(.01)

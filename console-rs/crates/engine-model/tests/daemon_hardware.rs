@@ -588,6 +588,38 @@ fn twin_mkii_panel_uses_its_own_topology() {
     r.mixer("MON mute", |m| m.apply(&Action::Toggle(mon(Control::MonitorMute))), (MONITOR, 0, 0x03, 2));
 }
 
+/// Use both shipping clients on the same simulated Twin. This exercises the
+/// normal writer path, which is intentionally unavailable on a panel probe.
+#[test]
+fn twin_cli_and_console_share_the_same_controls() {
+    let Some(mut r) = Rig::start(&["--model", "apollo-twin-mkii"]) else { return };
+    let port = r.d.port.to_string();
+    let cli = |args: &[&str]| {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tools/oa-daemon-client.py");
+        let output = std::process::Command::new(std::env::var("OA_TEST_PYTHON").unwrap_or_else(|_| "python3".into()))
+            .arg("-B").arg(script)
+            .args(["--host", "127.0.0.1", "--port", &port, "--timeout", "3"])
+            .args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Json>(&output.stdout).unwrap()
+    };
+    let s = strip(&r.m, IN0);
+    let gain = "/devices/0/inputs/0/preamps/0/Gain/value";
+    let mark = r.d.mark();
+    let echo = cli(&["set", gain, "38"]);
+    assert_eq!(echo["path"], gain);
+    r.d.wait_hw(&mut r.m, mark, "CLI gain", |n, a| mixer_param(n, a) == Some((PREAMP, 0, 0x06, 29)));
+    pump_until(&mut r.m, "CLI gain visible in Console", |m| m.preamp(&s).unwrap().gain_text == "38 dB");
+    let line = r.m.input_sources(&s).iter().position(|v| v == "LINE").unwrap() as u8;
+    r.mixer("LINE", |m| m.apply(&Action::Tap(id(IN0, Control::InputSource(line)))), (PREAMP, 0, 0x00, 1));
+    r.mixer("mute", |m| m.apply(&Action::Toggle(mon(Control::MonitorMute))), (MONITOR, 0, 0x03, 2));
+    r.mixer("mono", |m| m.apply(&Action::Toggle(mon(Control::MonitorMono))), (MONITOR, 0, 0x03, 3));
+    let state = cli(&["panel", "--json"]);
+    assert_eq!(state["/devices/0/inputs/0/IOType/value"], "Line");
+    assert_eq!(state["/devices/0/outputs/4/Mute/value"], true);
+    assert_eq!(state["/devices/0/outputs/4/MixToMono/value"], true);
+}
+
 /// The existing Console must see the same cached panel state as the CLI,
 /// including a non-x4 monitor location, without enabling engine writes.
 #[test]
@@ -603,6 +635,11 @@ fn twin_mkii_read_only_panel() {
     assert_eq!(m.preamp(&second).unwrap().gain_text, "39 dB");
     assert!(m.preamp(&second).unwrap().phase);
     assert!(m.session_name().contains("Read-only panel"));
+    assert!(m.session_name().contains("HP -74.0 dB"), "{}", m.session_name());
+    d.set_readback(&[2]);
+    pump_until(&mut m, "HP encoder moved", |m| m.session_name().contains("HP -72.0 dB"));
+    d.set_readback(&[1]);
+    pump_until(&mut m, "HP encoder restored", |m| m.session_name().contains("HP -74.0 dB"));
     assert!(!m.monitor_options().knob_focus, "the encoder is on the first input");
     assert!(!m.store().writer().writes_enabled);
     m.apply(&Action::Toggle(mon(Control::MonitorMute)));
@@ -652,6 +689,7 @@ fn twin_mkii_read_only_panel() {
     assert!(m.devices().iter().all(|d| !d.online));
     assert!(m.preamp(&s).is_none());
     assert_eq!(m.monitor().readout, "OFFLINE");
+    assert!(!m.session_name().contains("HP"));
     assert_eq!(m.monitor_meters().level(), 0.0);
     assert_eq!(m.meters(&s).level(), 0.0);
     assert!(!d.hw_since(0).iter().any(|(name, _)| name == "panel_write_attempt"));

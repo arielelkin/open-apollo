@@ -453,6 +453,11 @@ impl MixerModel for EngineMixer {
             if self.panel == PanelMode::Offline {
                 return "Read-only panel · Offline".into();
             }
+            if let Some(db) = self.store.topology().headphones.first()
+                .and_then(|hp| self.f64_at(&format!("{}/CRMonitorLevel", hp.base)))
+            {
+                return format!("Read-only panel · HP {} · Levels unverified · Mix unavailable", tapers::format_monitor_db(db));
+            }
             return "Read-only panel · Mix unavailable · Levels unverified".into();
         }
         // Console's name for the `/Session` value (`- New Session -` when never saved).
