@@ -1473,8 +1473,9 @@ int ua_mixer_write_setting_locked(struct ua_device *ua,
 }
 
 /**
- * ua_mixer_flush_settings - Write all 38 settings + single SEQ bump
+ * ua_mixer_flush_before - Write changed settings with a single SEQ bump
  * @ua: device (caller must hold ua->lock)
+ * @expires: CLOCK_BOOTTIME deadline in ns for the isolated probe, or zero
  *
  * Called from the DSP service loop at 10 Hz.  Matches the kext's
  * _flushCachedSettings which is called from GetReadback at ~33Hz.
@@ -1484,7 +1485,7 @@ int ua_mixer_write_setting_locked(struct ua_device *ua,
  * _writeSetting does; mixer_mailbox=0 keeps the old persistent val/mask
  * behaviour, which left the PAD/48V/Mic-Line relays dead.
  */
-void ua_mixer_flush_settings(struct ua_device *ua)
+static void ua_mixer_flush_before(struct ua_device *ua, u64 expires)
 {
 	u32 seq_rd, word_a, word_b, reg;
 	u64 zero_next = 0;
@@ -1497,6 +1498,11 @@ void ua_mixer_flush_settings(struct ua_device *ua)
 	seq_rd = ua_read(ua, UA_REG_MIXER_SEQ_RD);
 	if (seq_rd != ua->mixer_seq_wr)
 		return;  /* DSP still processing previous batch */
+	/* Only the isolated one-shot request supplies a deadline. The PCIe
+	 * read can stall. Bail out before any SRAM writes, never mid-batch.
+	 */
+	if (expires && ktime_get_boottime_ns() >= expires)
+		return;
 
 	/*
 	 * Write the changed settings to SRAM, then one SEQ_WR bump.
@@ -1554,6 +1560,11 @@ void ua_mixer_flush_settings(struct ua_device *ua)
 	dev_dbg(&ua->pdev->dev,
 		"mixer_flush: SEQ_WR=%u (SEQ_RD was %u)\n",
 		ua->mixer_seq_wr, seq_rd);
+}
+
+void ua_mixer_flush_settings(struct ua_device *ua)
+{
+	ua_mixer_flush_before(ua, 0);
 }
 
 static int ua_mixer_read_setting_locked(struct ua_device *ua,
@@ -4856,13 +4867,15 @@ static ssize_t mkii_panel_mute_store(struct device *dev,
 				     struct device_attribute *attr,
 				     const char *buf, size_t count)
 {
+	u64 expires;
 	int ret;
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
-	if (count != 4 || memcmp(buf, "mute", 4))
-		return -EINVAL;
-	ret = ua_mkii_panel_mute(dev_get_drvdata(dev));
+	ret = ua_mkii_mute_deadline(buf, count, &expires);
+	if (ret)
+		return ret;
+	ret = ua_mkii_panel_mute(dev_get_drvdata(dev), expires);
 	if (ret)
 		return ret;
 	return count;

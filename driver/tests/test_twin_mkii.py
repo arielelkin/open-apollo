@@ -160,17 +160,18 @@ int main(void)
 """)
 
 
-def test_mkii_mixer_readback():
-    """Run the actual proc formatter and parse its output with the status tool."""
-    import runpy
-    tool = runpy.run_path(str(csrc.DRIVER.parent / 'tools/twin-status.py'))
+def test_mkii_mixer_readback(monkeypatch, tmp_path):
+    """Feed the actual proc formatter into the shared daemon's observer."""
+    import pytest
+    monkeypatch.syspath_prepend(str(csrc.DRIVER.parent / 'mixer-engine'))
+    import panel_readback as panel
     macros = csrc.between(csrc.source('ua_apollo.h'), '#define UA_RB_PREAMP_MICLINE',
                           '#define UA_RB_HP2_VOLUME')
     formatter = csrc.extract(csrc.source('ua_audio.c'), 'static void ua_mixer_state_proc_read(')
     mocks = r'''
 #define U32_MAX UINT32_MAX
 typedef unsigned long long u64;
-#define UA_MIXER_RB_WORDS 34
+#define UA_MIXER_RB_WORDS 40
 struct ua_device {
     u32 mixer_rb_data[UA_MIXER_RB_WORDS];
     u64 mixer_rb_generation;
@@ -181,7 +182,7 @@ struct snd_info_buffer { int unused; };
 #define snd_iprintf(b, ...) ((void)(b), printf(__VA_ARGS__))
 #define mutex_lock(p) ((void)0)
 #define mutex_unlock(p) ((void)0)
-#define ua_preamp_gain_db_from_code(c) ((int)(c) + 9)
+
 static bool mkii_capture_once, ua_mkii_duplex, ua_mkii_panel_test;
 '''
     main = r'''
@@ -198,18 +199,29 @@ int main(void)
     ua_mixer_state_proc_read(&entry, NULL);
 }
 '''
-    other, twin = csrc.build_and_run('\n'.join([PREFIX, macros, mocks, formatter, main])).split('---\n')
+    gain = csrc.extract(csrc.source('ua_apollo.h'), 'static inline int ua_preamp_gain_db_from_code(')
+    other, twin = csrc.build_and_run('\n'.join([PREFIX, macros, mocks, gain, formatter, main])).split('---\n')
     assert 'monitor raw' not in other and 'readback generation' not in other
-    state = tool['parse'](twin)
-    assert state['monitor'] == dict(raw=43, mute=1, dim=1, mono=0)
-    assert state['inputs'] == [
-        dict(channel=1, source='LINE', phantom_flag=False, gain_db=39),
-        dict(channel=2, source='MIC', phantom_flag=True, gain_db=40)]
+    generation, state, lanes = panel.decode(twin)
+    assert generation == 37 and lanes == (0, 0)
+    assert state['monitor_level_raw'] == 43 and state['monitor_mute']
+    assert state['monitor_dim'] and not state['monitor_mono']
+    assert state['preamp_0_micline'] and not state['preamp_0_48v'] and state['preamp_0_gain'] == 39
+    assert not state['preamp_1_micline'] and state['preamp_1_48v'] and state['preamp_1_gain'] == 40
     legacy = re.sub(r'^monitor raw .*\n', '', twin, flags=re.MULTILINE)
-    assert tool['parse'](legacy)['monitor'] is None
-    import pytest
-    with pytest.raises(ValueError):
-        tool['fresh'](lambda: state)
-    for invalid in [twin + twin, twin.replace('mute 1', 'mute 9'), 'no mixer readback yet']:
+    for invalid in [legacy, twin + twin, twin.replace('mute 1', 'mute 9'), 'no mixer readback yet']:
         with pytest.raises(ValueError):
-            tool['parse'](invalid)
+            panel.decode(invalid)
+
+    # A repeated snapshot must never establish a live connection.
+    monkeypatch.setattr(panel, 'PARAMETER', tmp_path / 'bdf')
+    panel.PARAMETER.write_text('0000:01:00.0')
+    monkeypatch.setattr(panel, 'ASOUND', tmp_path)
+    monkeypatch.setattr(panel.Panel, 'binding', lambda self: (1, 2))
+    source = panel.Panel(0)
+    source.path.parent.mkdir()
+    source.path.write_text(twin)
+    assert source.poll() is None
+    source.last -= 2
+    with pytest.raises(ValueError, match='stalled'):
+        source.poll()

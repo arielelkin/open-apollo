@@ -305,9 +305,18 @@ In this mode there are no strip start/stop files and no general device
 ioctls. The normal cold probe still initializes the device.
 
 A single admin-only `mkii_panel_mute` request masks bit 16 of setting 2.
-The request preserves mono and level. The driver requires two stable
-snapshots, an idle mailbox and both inputs on LINE with phantom flags
-clear. It checks consumption of both the initial request and the clearing
-pass before comparing two newer readbacks. Hardware validation is pending.
+The experimental interface requires an absolute CLOCK_BOOTTIME deadline
+no more than 15 seconds ahead, in nanoseconds. The old bare request is
+rejected. The driver checks the deadline again under the mixer lock just
+before flushing the request. Expiry cannot undo a published command.
+
+The driver requires two advancing, stable snapshots with MON selected,
+level at minimum and mute clear. DIM, MONO, ALT and talkback must be off.
+Both inputs must be unlinked LINE at 28–47 dB with stored phantom flags
+clear and Hi-Z disconnected. The mailbox must be idle. After publication,
+the driver checks consumption of the request and its clearing pass before
+comparing two newer readbacks. Hardware validation is pending.
 No level write, phantom command or unmute is provided. A failed
-verification after publication can leave mute engaged.
+verification after publication can leave mute engaged. Keep speakers
+and headphones disconnected. A control readback at minimum cannot
+establish analog attenuation. The shared observer cannot issue requests.
