@@ -57,6 +57,43 @@ def test_lifetime(source):
         source.poll()
 
 
+def test_twin_monitor_minimum_and_mute_are_independent(source, tmp_path):
+    # Twin MkII DUO cold probe. Preserve the reported flag independently
+    # of the level. This does not establish analog mute behavior.
+    first = """headphone_focus	unset
+selected_input	0
+altmon_select	0
+low_noise	0
+temperature_raw	0
+analog_board_id	0
+panel attempted 0 published 0
+readback generation 37
+monitor raw 0 mute 0 dim 0 mono 0
+headphone raw 148 talk 0
+meter words 00000000 00000000
+switches 1 pad 0 lowcut 0 phase 0 link 0
+input 1 line 1 phantom 0 gain 39 hiz1 0
+switches 2 pad 0 lowcut 0 phase 0 link 0
+input 2 line 1 phantom 0 gain 40 hiz1 0
+"""
+    source.path.write_text(first)
+    observer = daemon.PanelObserver(source, 0, tmp_path)
+    assert not observer.refresh_panel()
+    monitor = f"/devices/0/outputs/{observer.topology.monitor_output_index()}"
+    value = observer.state.get_value
+    for generation, mute in [(57, False), (58, True), (59, False)]:
+        row = first.replace("generation 37", f"generation {generation}")
+        source.path.write_text(row.replace("mute 0", f"mute {int(mute)}"))
+        assert observer.refresh_panel()
+        assert value(monitor + "/CRMonitorLevel/value") == -96
+        assert value(monitor + "/Mute/value") is mute
+        for index in (0, 1):
+            channel = f"/devices/0/inputs/{index}"
+            assert value(channel + "/IOType/value") == "Line"
+            assert value(channel + "/preamps/0/48V/value") is False
+            assert value(channel + "/preamps/0/Gain/value") == 39 + index
+
+
 def test_replacement(source):
     source.poll()
     source.path.rename(source.path.with_name("old"))
