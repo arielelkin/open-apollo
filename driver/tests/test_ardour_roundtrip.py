@@ -37,7 +37,7 @@ def test_stereo_recording(tmp_path):
 
     write(0, 1, 2)
     write(1, 1, 2)
-    assert check_take(tmp_path, stereo) == 5
+    assert check_take(tmp_path, stereo) == (1, 5)
     for source in ([1, 1, 2, 2], [0, 1, 0, 2], [2, 0, 1, 0]):
         with pytest.raises(RuntimeError, match='distinct'):
             check_take(tmp_path, array('i', source))

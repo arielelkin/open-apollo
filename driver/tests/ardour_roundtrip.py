@@ -11,6 +11,7 @@ import tempfile
 import time
 
 import csrc
+import stereo_pcm as pcm
 from test_twin_mkii_pcm import program
 
 HERE = Path(__file__).resolve().parent / 'ardour'
@@ -77,7 +78,7 @@ def check_take(folder, stereo):
         timings.append(check_audio(wav[pos:pos+length], expected, 4))
     require(timings[0] == timings[1], f'stereo timing mismatch {timings}')
     print('Exact stereo take, start frame', timings[0][0], flush=True)
-    return timings[0][1]
+    return timings[0]
 
 
 def stop(proc):
@@ -90,11 +91,21 @@ def stop(proc):
             proc.wait(timeout=4)
 
 
-def run(folder, jack, stack, stereo=None):
-    if stereo is None:
-        stereo = render(folder)
-    require(stereo.typecode == 'i' and stereo.itemsize == 4 and len(stereo) == 2*FRAMES,
-            'need a 20 second stereo S32 take')
+def run(folder, jack, stack, stereo=None, *, capture=None, playback=None):
+    """Run a complete save, close, reopen and replay in a private graph.
+
+    An optional capture context yields a growing 16-channel file after record
+    has started. The optional playback consumer receives the sample-checked
+    stereo S32 blocks while Ardour rolls. No direct hardware discovery.
+    """
+    if capture is None:
+        if stereo is None:
+            stereo = render(folder)
+        require(stereo.typecode == 'i' and stereo.itemsize == 4 and len(stereo) == 2*FRAMES,
+                'need a 20 second stereo S32 take')
+        require(all(not (x & 255) for x in stereo), 'expected aligned S32 capture')
+    else:
+        require(stereo is None, 'choose one recording source')
     env = dict(PATH='/usr/bin:/bin', HOME=str(folder), XDG_RUNTIME_DIR=str(folder),
                PIPEWIRE_RUNTIME_DIR=str(folder), PIPEWIRE_REMOTE='pipewire-0',
                JACK_DEFAULT_SERVER='pipewire-0', JACK_NO_START_SERVER='1',
@@ -126,7 +137,10 @@ def run(folder, jack, stack, stereo=None):
     ardour = ['stdbuf', '-oL', 'ardour8-lua', '-X', HERE / 'roundtrip.lua', folder]
     daw = launch(*ardour, 'record')
     track = 'Ardour:Twin test/audio_'
-    wait(lambda: track + 'in 2' in read('pw-link', '-i'), 35)
+    # Avoid attaching a succession of transient PipeWire clients while
+    # Ardour is still registering its transport and track ports.
+    wait(lambda: 'TRACK_READY' in log.read_text(), 35)
+    wait(lambda: track + 'in 2' in read('pw-link', '-i'))
     opts = ['--target=0', '--rate=48000', '--channels=2', '--channel-map=FL,FR',
             '--properties={ node.name = TestIO node.autoconnect = false '
             'adapter.auto-port-config = { mode = dsp monitor = false position = preserve } }']
@@ -147,15 +161,15 @@ def run(folder, jack, stack, stereo=None):
     connect(False)
     (folder / 'start').touch()
     wait(lambda: 'TAKE_ACTIVE' in log.read_text())
-    player.communicate(bytes(48000*8) + stereo.tobytes() + bytes(48000*8), timeout=35)
-    require(player.returncode == 0, 'pw-play failed')
+    stereo = pcm.feed(player, FRAMES, stereo=stereo, capture=capture)
     procs.remove(player)
     (folder / 'stop').touch()
     require(daw.wait(timeout=15) == 0 and 'TAKE_SAVED' in log.read_text(),
             'failed to save and close recording')
     procs.remove(daw)
-    length = check_take(folder, stereo)
-    seconds = (length + 47999) // 48000 + 2
+    start, length = check_take(folder, stereo)
+    # A live consumer starts its measurement and output after alignment.
+    seconds = (length + 47999) // 48000 + (7 if playback is not None else 2)
     require(seconds <= 45, 'unexpected take length')
     daw = launch(*ardour, 'replay', str(seconds))
     wait(lambda: 'TAKE_REOPENED' in log.read_text(), 35)
@@ -166,6 +180,9 @@ def run(folder, jack, stack, stereo=None):
                       stderr=stack.enter_context(diagnostics.open('wb')))
     connect(True)
     (folder / 'play').touch()
+    expected = pcm.deliver(replay, stereo, start,
+                           lambda: daw.poll() is None and 'REPLAY_STOPPED' not in log.read_text(),
+                           playback)
     wait(lambda: 'REPLAY_STOPPED' in log.read_text(), seconds+10)
     require(recorder.poll() is None, 'pw-record failed')
     # pw-record on Ubuntu 24.04 exits with 1 on a requested SIGTERM.
@@ -178,7 +195,6 @@ def run(folder, jack, stack, stereo=None):
     (folder / 'disconnected').touch()
     require(daw.wait(timeout=10) == 0 and 'REPLAY_COMPLETE' in log.read_text(),
             'replay failed')
-    expected = array('f', (x / 2**31 for x in stereo)).tobytes()
     offset, _ = check_audio(replay.read_bytes(), expected, 8)
     print('Exact stereo replay from reopened session, start frame', offset)
 
@@ -189,8 +205,11 @@ if __name__ == '__main__':
     jack = Path(sys.argv[1]).resolve(strict=True)
     require((jack / 'libjack.so.0').is_file() and 'pipewire' in str(jack),
             'expected PipeWire JACK')
-    with tempfile.TemporaryDirectory() as tmp:
+    # Keep both the private JACK server and session in a fresh directory
+    # under the user's home. Keep the server path short enough for AF_UNIX.
+    with tempfile.TemporaryDirectory(prefix='oa-ardour-', dir=Path.home()) as tmp:
         folder = Path(tmp)
+        require(len(os.fsencode(folder / 'pipewire-0-manager')) < 108, 'runtime socket path too long')
         try:
             with ExitStack() as stack:
                 run(folder, jack, stack)

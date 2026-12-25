@@ -2,6 +2,8 @@
 assert(AudioEngine:set_backend("JACK", "Ardour", ""))
 assert(AudioEngine:set_sample_rate(48000) == 0)
 assert(AudioEngine:start() == 0)
+-- Give the new JACK client a cycle before registering the session ports.
+sleep(1)
 local function await(name)
     for i = 1, 50 do
         local f = io.open(arg[1] .. "/" .. name, "r")
@@ -38,6 +40,7 @@ local function arm(value)
     assert(track:rec_enable_control():get_value() == value)
 end
 arm(1)
+print("TRACK_READY")
 await("start")
 Session:maybe_enable_record()
 Session:request_roll(ARDOUR.TransportRequestSource.TRS_UI)
