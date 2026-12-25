@@ -99,7 +99,7 @@ fn centre(r: Rect) -> (f32, f32) {
 
 impl Driver {
     pub fn new(assets: Assets, model: Box<dyn MixerModel>, scale: f32) -> Self {
-        let mut overlays = OverlayStack::new(Box::new(crate::plugin::PluginUiHook::new(&assets.images)));
+        let mut overlays = crate::panel::overlays(&assets, &*model);
         let mixer = ViewState { window: Some((1920.0, 1050.0)), menu_bar: true, ..ViewState::default() };
         let frame = build_frame(&assets, &*model, &mixer, &mut overlays, Rect::new(0.0, 0.0, 1.0, 1.0), None);
         let mut d = Self {

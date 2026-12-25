@@ -79,6 +79,7 @@ pub struct EngineMixer {
     store: Store,
     live_meters: bool,
     panel: PanelMode,
+    panel_only: bool,
     taps: Vec<ControlId>,
     /// Plug-in name copied with the COPY modifier / insert menu, pasted into an empty slot.
     clipboard: Option<String>,
@@ -109,6 +110,7 @@ impl EngineMixer {
             store,
             live_meters: true,
             panel: PanelMode::Normal,
+            panel_only: false,
             taps: Vec::new(),
             clipboard: None,
             native_load_notice: None,
@@ -136,6 +138,50 @@ impl EngineMixer {
             },
             writes,
         )
+    }
+
+    /// Only accept a live panel observer. Never connect to a helper, load
+    /// user preferences or offer to enable engine writes on replacement.
+    pub fn connect_panel(endpoint: Endpoint) -> Self {
+        let mut store = Store::new();
+        store.connect(endpoint, Options {
+            allow_writes: false,
+            console_hello: false,
+            ..Options::default()
+        });
+        store.set_writes_enabled(false);
+        let mut mixer = Self::new(store);
+        mixer.panel_only = true;
+        mixer.panel = PanelMode::Offline;
+        mixer
+    }
+
+    pub fn panel_only(&self) -> bool {
+        self.panel_only
+    }
+
+    pub fn panel_live(&self) -> bool {
+        self.panel == PanelMode::Live
+            && self.store.status() == &ua_engine::Status::Live
+            && self.store.meters().last_panel_progress().is_some_and(|t| t.elapsed() < PANEL_TIMEOUT)
+    }
+
+    fn panel_offline(&self) -> bool {
+        // A heartbeat can expire between pumping the store and rendering.
+        self.panel == PanelMode::Offline || (self.panel_only && !self.panel_live())
+    }
+
+    /// Only fields explicitly reported by the observer in this tree.
+    /// A descriptor default is not evidence of a physical switch position.
+    pub fn panel_value(&self, path: &str) -> Option<&Value> {
+        if !self.panel_live() {
+            return None;
+        }
+        let property = self.store.property(path)?;
+        if property.extra.get("panel_readback")?.as_bool() != Some(true) {
+            return None;
+        }
+        property.value.as_ref().filter(|v| !matches!(v, Value::Null))
     }
 
     /// Like [`EngineMixer::connect`] with explicit connection options; `writes` opens the writer
@@ -184,6 +230,8 @@ impl EngineMixer {
             } else {
                 PanelMode::Offline
             };
+        } else if self.panel_only {
+            self.panel = PanelMode::Offline;
         } else if previous != PanelMode::Normal {
             self.panel = PanelMode::EngineChanged;
         }
@@ -359,7 +407,7 @@ impl EngineMixer {
     }
 
     fn frame(&self, meters: &[MeterPaths]) -> MeterFrame {
-        if !self.live_meters || meters.is_empty() || self.panel == PanelMode::Offline {
+        if !self.live_meters || meters.is_empty() || self.panel_offline() {
             return MeterFrame::default();
         }
         let keys: Vec<&str> = meters.iter().map(|m| m.base.as_str()).collect();
@@ -463,7 +511,7 @@ impl MixerModel for EngineMixer {
             return "Engine changed · Read-only · Settings → WRITES".into();
         }
         if self.panel_observer() {
-            if self.panel == PanelMode::Offline {
+            if self.panel_offline() {
                 return "Read-only panel · Offline".into();
             }
             if let Some(db) = self.store.topology().headphones.first()
@@ -612,7 +660,7 @@ impl MixerModel for EngineMixer {
     }
 
     fn preamp(&self, strip: &StripInfo) -> Option<PreampState> {
-        if self.panel == PanelMode::Offline {
+        if self.panel_offline() {
             return None;
         }
         let s = self.input(&strip.id)?;
@@ -729,7 +777,7 @@ impl MixerModel for EngineMixer {
     }
 
     fn monitor(&self) -> MonitorState {
-        if self.panel == PanelMode::Offline {
+        if self.panel_offline() {
             return MonitorState { level: 0.0, readout: "OFFLINE".into(), mono: false, mute: false };
         }
         let Some(m) = &self.store.topology().monitor else {
@@ -838,7 +886,7 @@ impl MixerModel for EngineMixer {
     }
 
     fn monitor_options(&self) -> MonitorOptions {
-        if self.panel == PanelMode::Offline { return MonitorOptions::default(); }
+        if self.panel_offline() { return MonitorOptions::default(); }
         self.surface_monitor_options()
     }
 
@@ -920,7 +968,9 @@ impl MixerModel for EngineMixer {
     }
 
     fn set_background(&mut self, background: bool) {
-        self.store.set_sleep(background);
+        if !self.panel_only {
+            self.store.set_sleep(background);
+        }
     }
 
     /// Console posts `SaveLastUsedSession` when it quits; through the session command path, so

@@ -1,0 +1,19 @@
+#: --front-panel
+# Use the built-in view with neither vendor resources nor test layouts.
+await monitor true true -54.0 dB
+await text READ ONLY
+text MUTED
+notext UNMUTED
+text -54.0 dB
+text LINE
+text 38 dB
+text 39 dB
+text -74.0 dB
+text -6.0
+text -12.0
+text -18.1
+notext Offline
+hits monitor:MonitorMute 0
+hits panel- 0
+#! no hw panel_socket_hint
+#! no hw panel_write_attempt

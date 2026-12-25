@@ -696,6 +696,58 @@ fn twin_mkii_read_only_panel() {
 }
 
 #[test]
+fn twin_panel_only_never_unlocks_or_inherits_defaults() {
+    let Some(panel) = FakeDaemon::start(&["--panel-fixture"]) else { return };
+    let endpoint = || ua_engine::Endpoint::new("127.0.0.1", panel.port);
+    let mut m = EngineMixer::connect_panel(endpoint());
+    assert!(m.panel_only() && !m.panel_live());
+    pump_until(&mut m, "dedicated panel", EngineMixer::panel_live);
+    let gain = "/devices/0/inputs/0/preamps/0/Gain";
+    let hp = "/devices/0/outputs/5/CRMonitorLevel";
+    assert_eq!(m.panel_value(gain).unwrap().as_f64(), Some(38.0));
+    assert_eq!(m.panel_value(hp).unwrap().as_f64(), Some(-74.0));
+    assert!(m.panel_value("/devices/0/inputs/0/Name").is_none());
+    for path in [gain, hp, "/devices/0/inputs/0/preamps/0/48V", "/devices/0/inputs/0/preamps/0/HiZ"] {
+        assert!(m.panel_value(path).is_some());
+        m.store_mut().apply([(path.to_owned(), ua_engine::Value::Null)]);
+        assert!(m.panel_value(path).is_none());
+    }
+    m.set_background(true);
+    m.set_background(false);
+    panel.set_readback(&[]);
+    pump_until(&mut m, "stalled panel", |m| !m.panel_live());
+    assert_eq!(m.monitor().readout, "OFFLINE");
+    assert!(m.panel_value(gain).is_none());
+    m.store_mut().disconnect();
+    m.pump();
+    panel.set_readback(&[2]);
+    let options = ua_engine::Options { console_hello: false, ..Default::default() };
+    m.store_mut().connect(endpoint(), options.clone());
+    pump_until(&mut m, "fresh panel", EngineMixer::panel_live);
+    assert_eq!(m.panel_value(gain).unwrap().as_f64(), Some(38.0));
+    assert_eq!(m.panel_value(hp).unwrap().as_f64(), Some(-72.0));
+    assert!(panel.hw_since(0).is_empty());
+
+    let Some(normal) = FakeDaemon::start(&[]) else { return };
+    // The full engine initializes its own DSP before announcing LISTENING.
+    // Count everything from before our client connects, including its hello.
+    let before_connect = normal.mark();
+    m.store_mut().connect(ua_engine::Endpoint::new("127.0.0.1", normal.port), options);
+    pump_until(&mut m, "normal replacement", |m| *m.store().status() == ua_engine::Status::Live);
+    assert!(!m.panel_live());
+    assert_eq!(m.monitor().readout, "OFFLINE");
+    assert!(m.panel_value(gain).is_none());
+    m.apply(&Action::Toggle(id("settings", Control::WritesEnabled)));
+    m.apply(&Action::Toggle(mon(Control::MonitorMute)));
+    m.quit();
+    settle(&mut m, 350);
+    assert!(!m.store().writer().writes_enabled);
+    assert!(!m.store().connection().unwrap().allows_writes());
+    let calls = normal.hw_since(before_connect);
+    assert!(calls.is_empty(), "{} unexpected calls including {:?}", calls.len(), calls.first());
+}
+
+#[test]
 fn twin_incomplete_monitor_is_offline_even_with_heartbeat() {
     let Some(d) = FakeDaemon::start(&["--panel-fixture"]) else { return };
     let mut m = d.console_with(true);

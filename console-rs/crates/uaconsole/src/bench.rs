@@ -37,7 +37,7 @@ pub fn render_png(
     window_pos: &[(String, (f32, f32))],
     out: &Path,
 ) -> Result<(), String> {
-    let mut overlays = OverlayStack::new(Box::new(crate::plugin::PluginUiHook::new(&assets.images)));
+    let mut overlays = crate::panel::overlays(assets, model);
     if let Some((strip, slot)) = open_plugin {
         overlays.on_open_plugin(strip, *slot, model);
     }

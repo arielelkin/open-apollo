@@ -8,8 +8,28 @@ protocol UA's own Mixer Engine speaks.
 > **Experimental.** The mixer window and engine connection are under active development.
 > Expect missing features and rough edges.
 
-The console uses UA's art, but **open-apollo does not ship it**. uaconsole reads the art at
-run time from your own UAD Console install. See [Where the art comes from](#where-the-art-comes-from).
+The full mixer uses artwork from your own UAD Console installation.
+See [Where the art comes from](#where-the-art-comes-from). The built-in front panel
+works without that installation.
+
+## Front panel without artwork
+
+For the [Twin MkII DUO observer](../driver/TWIN-MKII-EXPERIMENTAL.md#inspecting-the-front-panel-from-linux),
+start the observer on the same host and point the existing Console at its port.
+
+```sh
+uaconsole --panel --engine 127.0.0.1:14710
+```
+
+The window shows the two analog inputs, their stored phantom flags, input
+and monitor meters, headphone level, monitor level and mute. A dash means
+the field is unavailable or the meter is at its floor. Meter readings do
+not establish what reaches the analog jacks. Level and mute are independent.
+
+This view accepts only a local panel observer. It opens without the plug-in
+helper, leaves full mixer preferences alone and rejects `--writes`. A stale
+or disconnected observer hides the readings. The normal mixer and its
+artwork remain available without `--panel`.
 
 ## Install
 

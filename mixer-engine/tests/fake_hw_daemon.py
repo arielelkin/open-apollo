@@ -421,6 +421,9 @@ def main():
         # The hardware init (defaults to the device) before any client, not
         # 4 s later in the middle of a test; then a marker line
         daemon._fire_init_complete()
+        # The first meter tick also sends the startup ADC compensation
+        # (0x6a). Finish it before measuring client-initiated writes.
+        daemon._refresh_latency()
         log({"ready": True})
         port = daemon.server.sockets[0].getsockname()[1]
         print(f"LISTENING {port}", flush=True)
