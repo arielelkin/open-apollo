@@ -20,8 +20,9 @@ default port for get/set/watch is 4711 (the daemon itself defaults to 4710 for /
 pass --port 4710 for a stock start).  A second Apollo is 100 higher per index.
 
 VALUE is sent as given: true/false, a number, or a string (quote a string
-that contains spaces).  set asks the daemon for an echo (func_id) so a
-rejected path shows up as an error instead of silence.  Exit status: 0 ok,
+that contains spaces).  get and set wait for a tagged reply (func_id).
+The set echo confirms a daemon response, not physical hardware state.
+Exit status: 0 ok,
 1 the daemon answered with an error or nothing came back, 2 usage/connection.
 """
 
@@ -53,15 +54,9 @@ class Conn:
         or `total` seconds have passed since the call (None = no limit)."""
         end = None if total is None else time.monotonic() + total
         while True:
-            if end is not None:
-                left = end - time.monotonic()
-                if left <= 0:
-                    return
-                self.sock.settimeout(left if timeout is None
-                                     else min(timeout, left))
-            else:
-                self.sock.settimeout(timeout)
             while NUL in self.buf:
+                if end is not None and time.monotonic() >= end:
+                    return
                 raw, self.buf = self.buf.split(NUL, 1)
                 if not raw:
                     continue
@@ -70,6 +65,14 @@ class Conn:
                     yield json.loads(text)
                 except ValueError:
                     yield text
+            if end is not None:
+                left = end - time.monotonic()
+                if left <= 0:
+                    return
+                self.sock.settimeout(left if timeout is None
+                                     else min(timeout, left))
+            else:
+                self.sock.settimeout(timeout)
             try:
                 data = self.sock.recv(65536)
             except socket.timeout:
@@ -84,28 +87,31 @@ def show(msg) -> str:
     return msg if isinstance(msg, str) else json.dumps(msg, separators=(",", ":"))
 
 
-def cmd_get(conn: Conn, args) -> int:
-    conn.send(f"get {args.path}")
-    for msg in conn.messages(args.timeout):
-        if isinstance(msg, dict) and msg.get("path") == args.path:
-            if "error" in msg:
-                print(show(msg), file=sys.stderr)
-                return 1
-            print(json.dumps(msg.get("data")))
-            return 0
-    print(f"no reply for {args.path}", file=sys.stderr)
-    return 1
-
-
-def cmd_set(conn: Conn, args) -> int:
-    conn.send(f"set {args.path}?func_id=1 {args.value}")
-    status = 1
-    for msg in conn.messages(args.timeout):
-        # the daemon also pushes its init values on connect: show only ours
-        if isinstance(msg, dict) and msg.get("path") == args.path:
+def cmd_request(conn: Conn, args) -> int:
+    # One request per connection. The daemon can also send initial values
+    # and subscription pushes for the same path without the request tag.
+    setting = args.verb == "set"
+    suffix = f" {args.value}" if setting else ""
+    conn.send(f"{args.verb} {args.path}?func_id=1{suffix}")
+    for msg in conn.messages(None, args.timeout):
+        if not isinstance(msg, dict) or msg.get("path") != args.path:
+            continue
+        params = msg.get("parameters")
+        tag = params.get("func_id") if isinstance(params, dict) else None
+        if type(tag) is not int or tag != 1:
+            # Some daemon refusals omit the query parameters.
+            if tag is not None or "error" not in msg:
+                continue
+        if "error" in msg or "data" not in msg:
+            print(show(msg), file=sys.stdout if setting else sys.stderr)
+            return 1
+        if setting:
             print(show(msg))
-            status = 1 if "error" in msg else 0
-    return status
+        else:
+            print(json.dumps(msg["data"]))
+        return 0
+    print(f"no tagged reply for {args.path}", file=sys.stderr)
+    return 1
 
 
 def cmd_watch(conn: Conn, args) -> int:
@@ -375,6 +381,11 @@ def main(argv=None) -> int:
     panel.add_argument("--watch", action="store_true", help="follow panel changes")
     panel.add_argument("--for", dest="duration", type=float, metavar="SECONDS")
     args = p.parse_args(argv)
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        p.error("--timeout must be positive and finite")
+    if args.verb in ("get", "set") and (
+            not args.path or "?" in args.path or any(c.isspace() for c in args.path)):
+        p.error("expected a single control path without query parameters")
     if args.verb == "panel" and args.observer and args.host != "127.0.0.1":
         p.error("--observer expects --host 127.0.0.1")
     if args.port is None:
@@ -390,7 +401,7 @@ def main(argv=None) -> int:
         return 2
     with conn.sock:
         try:
-            return {"set": cmd_set, "get": cmd_get,
+            return {"set": cmd_request, "get": cmd_request,
                     "watch": cmd_watch, "panel": cmd_panel}[args.verb](conn, args)
         except OSError as error:
             print(f"Connection failed: {error}", file=sys.stderr)

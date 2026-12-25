@@ -4,6 +4,7 @@ import importlib.util
 import json
 import socket
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -58,10 +59,11 @@ def run(client, server, *argv):
 
 
 def test_get_prints_the_value(client, capsys):
-    srv = Server(lambda c: [{"path": "/a/b", "data": -6.5}])
+    srv = Server(lambda c: [{"path": "/a/b", "data": 0},
+                            {"path": "/a/b", "data": -6.5, "parameters": {"func_id": 1}}])
     assert run(client, srv, "get", "/a/b") == 0
     assert capsys.readouterr().out.strip() == "-6.5"
-    assert srv.commands == ["get /a/b"]
+    assert srv.commands == ["get /a/b?func_id=1"]
 
 
 def test_get_error_exits_1(client, capsys):
@@ -76,15 +78,72 @@ def test_get_without_reply_exits_1(client):
 
 
 def test_set_asks_for_an_echo(client, capsys):
-    srv = Server(lambda c: [{"path": "/a/b", "data": 1}])
+    srv = Server(lambda c: [{"path": "/a/b", "data": 0},
+                            {"path": "/a/b", "data": 1, "parameters": {"func_id": 1}}])
     assert run(client, srv, "set", "/a/b", "true") == 0
     assert srv.commands == ["set /a/b?func_id=1 true"]
-    assert '"data":1' in capsys.readouterr().out
+    assert json.loads(capsys.readouterr().out)["data"] == 1
 
 
 def test_set_error_exits_1(client):
     srv = Server(lambda c: [{"path": "/a/b", "error": "nope"}])
     assert run(client, srv, "set", "/a/b", "3") == 1
+
+
+@pytest.mark.parametrize("command", [("get", "/a/b"), ("set", "/a/b", "3")])
+def test_pushes_and_wrong_tags_cannot_confirm_requests(client, command):
+    srv = Server(lambda c: [{"path": "/a/b", "data": 3, "parameters": params}
+                            for params in [None, {}, {"func_id": 2}, {"func_id": True}]])
+    assert run(client, srv, *command) == 1
+
+
+@pytest.mark.parametrize("command", [("get", "/a/b"), ("set", "/a/b", "true")])
+@pytest.mark.parametrize("params", [{}, {"func_id": 1}])
+def test_rejection_wins_over_same_path_pushes(client, capsys, command, params):
+    srv = Server(lambda c: [{"path": "/a/b", "data": False},
+                            {"path": "/a/b", "parameters": params, "error": "refused"}])
+    assert run(client, srv, *command) == 1
+    result = capsys.readouterr()
+    assert json.loads(result.out or result.err)["error"] == "refused"
+
+
+@pytest.mark.parametrize("command", [("get", "/a/b"), ("set", "/a/b", "true")])
+def test_error_for_another_tag_is_ignored(client, command):
+    srv = Server(lambda c: [{"path": "/a/b", "parameters": {"func_id": 2}, "error": "other"},
+                            {"path": "/a/b", "parameters": {"func_id": 1}, "data": True}])
+    assert run(client, srv, *command) == 0
+
+
+@pytest.mark.parametrize("verb", ["get", "set"])
+def test_busy_connection_obeys_total_deadline(client, monkeypatch, verb):
+    class Busy:
+        received = 0
+
+        def sendall(self, data):
+            assert data.startswith(verb.encode() + b" ")
+
+        def settimeout(self, seconds):
+            assert 0 < seconds <= .3
+
+        def recv(self, size):
+            self.received += 1
+            assert self.received < 30
+            return b'{"path":"/a/b","data":1}\0'
+
+    conn = object.__new__(client.Conn)
+    conn.sock, conn.buf = Busy(), b""
+    ticks = iter(i / 100 for i in range(50))
+    monkeypatch.setattr(client, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    args = SimpleNamespace(verb=verb, path="/a/b", value="1", timeout=.3)
+    assert client.cmd_request(conn, args) == 1
+    assert conn.sock.received > 0
+
+
+@pytest.mark.parametrize("path", ["", "/a b", "/a?func_id=4"])
+def test_invalid_control_path_cannot_be_sent(client, path):
+    with pytest.raises(SystemExit) as exc:
+        client.main(["set", path, "false"])
+    assert exc.value.code == 2
 
 
 def test_watch_subscribes_to_every_path_and_prints_pushes(client, capsys):
