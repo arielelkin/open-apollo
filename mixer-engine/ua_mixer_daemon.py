@@ -4763,6 +4763,9 @@ class PanelObserver(MixerDaemon):
                 prop["value"] = None
         self.source = source
         self.closing = False
+        # Only an in-process supervisor can attach a local monitor session.
+        # No network request or ordinary --observe-panel run enables it.
+        self.monitor = None
         self._panel_writers = set()
         self.last_panel = {}
         self.panel_meters = {}
@@ -4808,7 +4811,7 @@ class PanelObserver(MixerDaemon):
 
     def _push_to_clients(self, path, value):
         prop = self.state.get_prop_dict(path.removesuffix("/value"))
-        if prop is not None:
+        if prop is not None and prop.get("panel_control") is not True:
             prop["panel_readback"] = True
         super()._push_to_clients(path, value)
 
@@ -4839,6 +4842,8 @@ class PanelObserver(MixerDaemon):
         values, (inputs, monitor) = sample
         self._sync_hw_readback(values, self.last_panel, topology=self.topology)
         self.last_panel = values
+        if self.monitor is not None:
+            self.monitor.sample(values)
         # Only the two packed words exported by this probe are available.
         # The existing meter table maps the four lanes to record channel IDs.
         words = [0] * 40
@@ -4871,6 +4876,8 @@ class PanelObserver(MixerDaemon):
             await server_task
         finally:
             self.closing = True
+            if self.monitor is not None:
+                self.monitor.close()
             self._set_device_online(False)
             if self.server:
                 self.server.close()

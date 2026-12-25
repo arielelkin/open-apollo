@@ -3,6 +3,8 @@
 
     oa-daemon-client.py panel [--watch] [--json]    list preamps and monitor levels (port 4710)
     oa-daemon-client.py panel --meters --watch       display input and output bars
+    oa-daemon-client.py monitor --socket PATH level DB   accept a supervised MON level
+    oa-daemon-client.py monitor --socket PATH mute on    accept a supervised MON mute
     oa-daemon-client.py set PATH VALUE     set a control, print the echo
     oa-daemon-client.py get PATH           print the value at PATH
     oa-daemon-client.py watch [--for SECONDS] PATH...   subscribe, print pushes
@@ -30,8 +32,10 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import socket
+import struct
 import sys
 import time
 
@@ -356,6 +360,62 @@ def cmd_panel(conn: Conn, args) -> int:
         return 0
 
 
+def cmd_monitor(conn: Conn, args) -> int:
+    """Only accept the exact transition the local supervisor advertised."""
+    fields = "PanelReadOnly,DeviceOnline,PanelMonitorOffer"
+    conn.send("get /devices/0?recursive=1&func_id=1&propfilter=" + fields)
+    offer = None
+    for msg in conn.messages(None, args.timeout):
+        if not isinstance(msg, dict) or msg.get("path") != "/devices/0":
+            continue
+        try:
+            tag = msg["parameters"]["func_id"]
+            if type(tag) is not int or tag != 1 or "error" in msg:
+                continue
+            props = msg["data"]["properties"]
+            if (props["PanelReadOnly"]["value"] is True and props["DeviceOnline"]["value"] is True
+                    and props["PanelMonitorOffer"]["panel_control"] is True):
+                offer = props["PanelMonitorOffer"]["value"]
+        except (KeyError, TypeError):
+            pass
+        break
+    if not isinstance(offer, str) or not re.fullmatch(r"[a-f0-9]{32} [0-9]{1,3} [01] [0-9]{1,3} [01]", offer):
+        print("No supervised monitor change available", file=sys.stderr)
+        return 1
+    old, muted, new, target = map(int, offer.split()[1:])
+    if (max(old, new) > 192 or
+            (args.operation == "level" and (old == new or muted != target or args.value != (new-192)/2)) or
+            (args.operation == "mute" and (old != new or muted == target or args.value != ("on" if target else "off")))):
+        print("Requested change does not match the offered MON transition", file=sys.stderr)
+        return 1
+    with socket.socket(socket.AF_UNIX) as channel:
+        channel.settimeout(args.timeout)
+        channel.connect(args.socket)
+        _, uid, _ = struct.unpack("3i", channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if uid != os.getuid() or uid == 0:
+            print("Wrong local monitor owner", file=sys.stderr)
+            return 1
+        expected = f"verified {offer}\n".encode()
+        deadline = time.monotonic() + 13
+        reply = b""
+        try:
+            channel.sendall((offer + "\n").encode())
+            channel.shutdown(socket.SHUT_WR)
+            while len(reply) <= len(expected) and time.monotonic() < deadline:
+                channel.settimeout(max(.001, deadline - time.monotonic()))
+                data = channel.recv(len(expected) + 1 - len(reply))
+                if not data:
+                    if reply == expected:
+                        print(f"Verified MON {(new-192)/2:.1f} dB, mute {'on' if target else 'off'}")
+                        return 0
+                    break
+                reply += data
+        except (OSError, KeyboardInterrupt):
+            pass
+    print("MON result unknown. Stop and check the hardware. Do not retry.", file=sys.stderr)
+    return 1
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(
         description="open-apollo mixer daemon client (set / get / watch)")
@@ -380,6 +440,10 @@ def main(argv=None) -> int:
     panel.add_argument("--meters", action="store_true", help="show level bars and available peak and clip data")
     panel.add_argument("--watch", action="store_true", help="follow panel changes")
     panel.add_argument("--for", dest="duration", type=float, metavar="SECONDS")
+    mon = sub.add_parser("monitor", help="accept one supervised MON change over a local socket")
+    mon.add_argument("--socket", required=True, help="private session socket")
+    mon.add_argument("operation", choices=("level", "mute"))
+    mon.add_argument("value", help="level in dB or mute on/off")
     args = p.parse_args(argv)
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         p.error("--timeout must be positive and finite")
@@ -388,8 +452,21 @@ def main(argv=None) -> int:
         p.error("expected a single control path without query parameters")
     if args.verb == "panel" and args.observer and args.host != "127.0.0.1":
         p.error("--observer expects --host 127.0.0.1")
+    if args.verb == "monitor":
+        if args.host != "127.0.0.1" or not os.path.isabs(args.socket):
+            p.error("monitor requires 127.0.0.1 and an absolute socket path")
+        if args.operation == "mute":
+            if args.value not in ("on", "off"):
+                p.error("mute expects on or off")
+        else:
+            try:
+                args.value = float(args.value)
+            except ValueError:
+                p.error("level expects dB")
+            if not -96 <= args.value <= 0 or not (args.value * 2).is_integer():
+                p.error("level expects -96 to 0 dB in half dB increments")
     if args.port is None:
-        args.port = 4710 if args.verb == "panel" else DEFAULT_PORT
+        args.port = 4710 if args.verb in ("panel", "monitor") else DEFAULT_PORT
     if args.verb == "panel" and args.duration is not None and (not args.watch or args.duration <= 0):
         p.error("panel --for requires --watch and a positive duration")
 
@@ -402,7 +479,7 @@ def main(argv=None) -> int:
     with conn.sock:
         try:
             return {"set": cmd_request, "get": cmd_request,
-                    "watch": cmd_watch, "panel": cmd_panel}[args.verb](conn, args)
+                    "watch": cmd_watch, "panel": cmd_panel, "monitor": cmd_monitor}[args.verb](conn, args)
         except OSError as error:
             print(f"Connection failed: {error}", file=sys.stderr)
             return 1
