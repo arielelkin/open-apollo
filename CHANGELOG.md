@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Native Thunderbolt 2 report and regression tests for Apollo Twin MkII DUO
+  identification and 48 kHz channel mapping on a MacBookPro11,3.
 - Plug-in mapper: the Oxford Envolution maps, on the VSTPluginMain route like the other Sonnox JUCE
   plug-ins (`vstmain_profiles.KNOWN`); its processor's latency, 22 samples, is checked at mapping
   time (#127).
