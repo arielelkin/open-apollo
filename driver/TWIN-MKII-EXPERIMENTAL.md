@@ -169,7 +169,32 @@ below −82 dBFS. On unmute the flag returned to 0. Both pilot levels returned
 within 0.01 dB of their original values on unmute. The H5 inputs had
 their 20 dB pads engaged. These are recorder measurements only. They
 establish neither absolute connector voltage nor protection against
-fault transients. Software mute and level writes remain unverified.
+fault transients.
+
+The [supervised monitor check](#attended-monitor-check-during-duplex)
+also passed on this Twin MkII DUO at 48 kHz. This check and the application
+test below used driver revision `9f46a50`, Ubuntu kernel `7.0.0-56-generic`
+and device firmware 9.15.36228. During a continuous stereo pilot, the
+existing CLI lowered MON by 6 dB and muted it. Console in `--panel` mode
+with its test driver (`--drive`) unmuted MON and restored the level. Both
+clients used the shared mixer daemon. The driver reported four attempts,
+four publications and four verified readbacks.
+
+The H5 input gains were set to 4 for input 1 and about 3.7 for input 2.
+Both 20 dB pads were engaged. The gain settings differ between channels.
+Pilot levels are median amplitudes at each channel's test frequency.
+The mute column gives the highest sample peak during the stable mute
+interval. All levels are in dBFS and changes in dB.
+
+| Padded H5 input | Initial | Change | Mute peak | After unmute | Restored |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1, MON L | −51.14 | −5.89 | −85.03 | −57.03 | −51.13 |
+| 2, MON R | −52.93 | −5.92 | −82.04 | −58.85 | −52.93 |
+
+This covers the four transitions between −22 dB, −28 dB and mute in
+the order tested. The temperature guard stopped the subsequent browser
+startup before its first PCM stream. The operator muted MON and turned it
+down, and the driver unloaded cleanly.
 
 An earlier warm test used a temporary PipeWire bridge with 30 dB of
 digital attenuation. A Zoom H5 received browser audio on MONITOR L/R.
@@ -183,8 +208,46 @@ A separate 20-second analog take sent music from the Mac headphone
 output to both rear LINE inputs. After driver removal, Ardour 8 recorded
 the captured pair via a private PipeWire graph. All 960,000 stereo frames
 matched at 24-bit precision on replay and again after reopening the saved
-session. Live recording into Ardour and DAW playback to MONITOR remain
-to be tested.
+session.
+
+### Firefox and Ardour on native Thunderbolt 2
+
+An attended test on the MacBookPro11,3 used the same Twin MkII DUO at
+48 kHz. A test relay connected each application's private PipeWire graph
+to ALSA. It sent audio only on MON L/R with a peak limit of 1/64 of full
+scale. The H5 recorded both analog outputs with the same 20 dB pads and
+gain settings as the software monitor check. Software control of MON was
+disabled for this run. The operator selected MON and set the level to
+−22 dB. The H5 recording restarted after the initial driver probe and
+covered DSP activation through normal driver removal. There was a gap
+before activation. The higher of the two H5 peaks was −68.93 dBFS in the
+new recording before browser startup and −82.42 dBFS from final mute
+at minimum through the end of the recording.
+
+* Headless Firefox played a generated stereo phrase with two pauses.
+  At the relay input before attenuation, both pauses were digitally silent
+  and all three playing intervals matched the original at 16-bit precision.
+  The browser repeated 128 frames on the first resume and skipped 128 on
+  the second, about 2.67 ms each.
+* Ardour 8, driven by its command-line Lua interface, recorded a stereo
+  track live from rear LINE 1/2. The Mac headphone output supplied a
+  musical phrase to both inputs. Ardour saved
+  the session and exited. A new process opened the saved session and
+  replayed the take through the Twin. All 960,000 stereo frames from the
+  20-second capture matched the saved channels and replay at 24-bit
+  precision before output attenuation.
+* For each application the internal MON left-minus-right signal matched
+  the attenuated send exactly over 24 seconds, including silence. This
+  comparison would miss an identical error on both channels. After
+  tracking clock drift, each H5 channel correlated with its own reference
+  in windows with sufficient signal. Quiet windows were excluded from
+  that correlation. The driver reported no transport fallbacks, dead
+  interrupts or XRUN stops.
+
+The private supervisor and relay for these hardware tests are outside
+this repository. These tests did not exercise the Ardour GUI, desktop
+device switching, interactive low-latency monitoring or suspend and
+resume. Keep speakers and headphones disconnected for these tests.
 
 ## Software qualification
 
@@ -337,11 +400,12 @@ levels cannot qualify a physical output. Close clients and stop the observer
 before removal. A separate observer run does not qualify audio.
 
 The MON fields expose the driver's raw word 2 interpretation. The physical
-test above corroborates the mute transition at one level. The complete
-level taper remains uncalibrated. An older build reports MON unavailable.
-These values cannot establish speaker level or provide a safety interlock. The experimental
-mode skips ALSA mixer registration. Input switching, phantom, mute and
-level changes still require the front panel.
+tests above corroborate mute at two levels and one 6 dB level change.
+The complete level taper remains uncalibrated. An older build reports MON
+unavailable. These values cannot establish speaker level or provide a
+safety interlock. The experimental mode skips ALSA mixer registration.
+Use the front panel for input switching and phantom, and for MON controls
+outside the separate [supervised sequence](#attended-monitor-check-during-duplex).
 
 The binary can exercise both analog strips with a synthetic layout and
 a mock daemon on loopback. Run from `console-rs` after building the debug
@@ -413,7 +477,8 @@ establish analog attenuation. The shared observer cannot issue requests.
 The separate `mkii_monitor_test` option defaults to off. It requires the
 isolated DUO duplex probe and mailbox mode. It rejects the panel-only
 and single-capture options. This mode blocks general device ioctls and
-leaves the normal ALSA mixer disabled. Hardware validation is pending.
+leaves the normal ALSA mixer disabled. See the [H5 results](#extended-playback-and-physical-outputs)
+and [daemon protocol](../mixer-engine/PANEL-MONITOR.md).
 Keep speakers and headphones disconnected. Use independent measurement
 on both MON outputs, with no route back into the Apollo.
 
