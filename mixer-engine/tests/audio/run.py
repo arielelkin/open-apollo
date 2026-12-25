@@ -23,7 +23,7 @@ import panel_audio as audio
 
 CLI = ENGINE.parent / "tools/oa-daemon-client.py"
 RATE = 48000
-STEPS = (38473, -57559)
+FREQUENCIES = (221, -331)
 # No hw, default, system ALSA configuration, udev monitor or network access.
 # The file plugin wraps a local clocked PCM matching the driver's constraints.
 PCM = """
@@ -45,13 +45,14 @@ pcm.oa_output {
 
 
 def waveform(rate, seed):
-    # Non-repeating asymmetric 24-bit values reveal dropouts, repeats, swaps
-    # and other changes that would go unnoticed with a constant signal.
-    return array("i", (((i * step + seed) % 8388608 - 4194304) * 256
-                       for i in range(rate) for step in STEPS))
+    # Whole cycles keep phase continuous across the one-second fixture loop.
+    # Both frequencies are coprime to each sample rate, so each 24-bit
+    # channel has a distinct value at every frame within the second.
+    return array("i", (((i * hz * 8388608 // rate + seed) % 8388608 - 4194304) * 256
+                       for i in range(rate) for hz in FREQUENCIES))
 
 
-def converted(samples, source_rate, rate, scale):
+def converted(samples, rate, scale):
     """Track both independent sawtooth fundamentals through rate conversion."""
     for channel in range(2):
         x = samples[channel::2]
@@ -59,8 +60,8 @@ def converted(samples, source_rate, rate, scale):
         size = int(rate * .8)
         first = (len(x) - size) // 2
         x = x[first:first + size]
-        for side, step in enumerate(STEPS):
-            w = math.tau * step * source_rate / (8388608 * rate)
+        for side, hz in enumerate(FREQUENCIES):
+            w = math.tau * hz / rate
             a = sum(v * math.sin(i*w) for i, v in enumerate(x))
             b = sum(v * math.cos(i*w) for i, v in enumerate(x))
             level = 2 * math.hypot(a, b) / (size * scale)
@@ -89,10 +90,19 @@ def client_env(folder):
                 PIPEWIRE_RUNTIME_DIR=str(client), ALSA_CONFIG_PATH=str(folder / "no-alsa.conf"))
 
 
+def client_command(folder, operation, rate):
+    # New pw-cat versions try to decode stdin and encode stdout by default.
+    # Older versions accept raw pipes directly and reject --raw.
+    help_text = sp.check_output([operation, "--help"], env=client_env(folder),
+                                stderr=sp.STDOUT, timeout=3)
+    raw = ["--raw"] if b"--raw" in help_text else []
+    return [sys.executable, "-B", CLI, "audio", folder, operation, *raw,
+            "--format=s32", "--rate=" + str(rate), "--channels=2", "--channel-map=FL,FR", "-"]
+
+
 async def run_client(folder, operation, rate, count):
     env = client_env(folder)
-    command = [sys.executable, "-B", CLI, "audio", folder, operation, "--format=s32",
-               "--rate=" + str(rate), "--channels=2", "--channel-map=FL,FR", "-"]
+    command = await asyncio.to_thread(client_command, folder, operation, rate)
     record = operation == "pw-record"
     with (folder / f"capture-{count}").open("wb") as out:
         p = await asyncio.create_subprocess_exec(*command, env=env, cwd=folder,
@@ -124,9 +134,9 @@ async def lose_client(folder, task, stall):
     with tempfile.TemporaryFile(dir=folder) as source:
         source.write(waveform(RATE, 137).tobytes() * 5)
         source.seek(0)
+        command = await asyncio.to_thread(client_command, folder, "pw-play", RATE)
         p = await asyncio.create_subprocess_exec(
-            sys.executable, "-B", CLI, "audio", folder, "pw-play", "--format=s32",
-            "--rate=48000", "--channels=2", "--channel-map=FL,FR", "-", stdin=source,
+            *command, stdin=source,
             cwd=folder, env=client_env(folder))
         try:
             with output.open("rb") as sink:
@@ -176,7 +186,7 @@ def samples(folder):
         assert 0 <= index < len(expected) and index % 8 == 0, "remixed LINE channels"
         want = (expected * (len(data)//len(expected) + 2))[index:index+len(data)]
         assert data == want, f"LINE discontinuity during recording {i}"
-    converted(array("i", (folder / "capture-1").read_bytes()), RATE, 44100, 2**30)
+    converted(array("i", (folder / "capture-1").read_bytes()), 44100, 2**30)
     output = array("i", (folder / "monitor.raw").read_bytes())
     # Termination can interrupt the last pipe write. Verify every full frame.
     assert len(output) >= RATE*10*10
@@ -199,7 +209,7 @@ def samples(folder):
     stereo = array("i", [0]) * (2*(end-start))
     for side in (0, 1):
         stereo[side::2] = middle[start*10+side:end*10:10]
-    converted(stereo, 44100, RATE, 2**24)
+    converted(stereo, RATE, 2**24)
 
 
 async def trial(folder, plugins, fault):
@@ -254,6 +264,14 @@ async def trial(folder, plugins, fault):
             assert ready.is_set()
         if fault is None:
             await steady(folder, task)
+            # Newer pw-play can exit while queued periods are still in flight.
+            # Observe a full playback buffer after exit before stopping the test.
+            output = folder / "monitor.raw"
+            end = output.stat().st_size + 8192*40
+            deadline = time.monotonic() + 2
+            while output.stat().st_size < end:
+                assert not task.done() and time.monotonic() < deadline, "playback drain"
+                await asyncio.sleep(.05)
         elif fault in ("client-kill", "client-stall"):
             await lose_client(folder, task, fault == "client-stall")
         else:
@@ -331,7 +349,7 @@ def build(root):
     # Exercise the checked-out sources even if a stale bridge is installed.
     audio.BRIDGE = root / "oa-pw-duplex"
     flags = shlex.split(sp.check_output(
-        ["pkg-config", "--cflags", "--libs", "libpipewire-0.3", "alsa"], text=True))
+        ["pkg-config", "--cflags", "--libs", "libpipewire-0.3 >= 0.3.68", "alsa"], text=True))
     sp.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-std=gnu11",
             ENGINE / "audio/duplex.c", ENGINE / "audio/pcm.c", *flags, "-o", audio.BRIDGE],
            check=True)

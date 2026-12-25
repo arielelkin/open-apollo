@@ -123,14 +123,16 @@ def test_panel_loss_ends_session(tmp_path, monkeypatch, reason):
     observer = daemon.PanelObserver(panel, 0, tmp_path)
     runtime = tmp_path / "user"
     runtime.mkdir(mode=0o700)
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    alias = tmp_path / "alias"
+    alias.symlink_to(runtime)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(alias))
     monkeypatch.setattr(os, "isatty", lambda fd: True)
     monkeypatch.setattr(os, "tcgetpgrp", lambda fd: os.getpgrp())
     events = []
     monkeypatch.setattr(audio, "device_config", lambda *a: "fixture")
 
     async def serve(folder, config, check, announce, *, card):
-        assert card == 3
+        assert card == 3 and folder.parent == runtime
         check()
         assert observer.server.is_serving()
         announce(folder)
@@ -200,7 +202,7 @@ def test_access_requires_desktop_exclusion(tmp_path):
     supervisor.command = AsyncMock(return_value="ACP_IGNORE=1\nPULSE_IGNORE=1\n")
     asyncio.run(supervisor.require_isolation(3))
     supervisor.command.assert_awaited_once_with(
-        "/usr/bin/udevadm", "info", "-q", "property", "-p", "/sys/class/sound/card3")
+        "udevadm", "info", "-q", "property", "-p", "/sys/class/sound/card3")
 
 
 def test_progress_rejects_stale_or_reversed_periods(tmp_path, monkeypatch):
@@ -373,18 +375,74 @@ def test_native_tb2_period_history(tmp_path, monkeypatch):
         assert all(x > y for x, y in zip(closed.periods, current.periods))
 
 
+@pytest.mark.parametrize("release", ["0.4.17", "0.5.6", "0.5.10"])
+def test_policy_only(tmp_path, monkeypatch, release):
+    vendor = tmp_path / "prefix/share/wireplumber"
+    vendor.mkdir(parents=True)
+    binary = tmp_path / "prefix/bin/wireplumber"
+    binary.parent.mkdir()
+    binary.touch(mode=0o700)
+    monkeypatch.setattr(audio, "SYSTEM_PATH", str(binary.parent))
+    monkeypatch.setenv("WIREPLUMBER_CONFIG_DIR", "/wrong")
+    monkeypatch.setenv("WIREPLUMBER_DATA_DIR", "/wrong")
+    s = audio.Supervisor(tmp_path, lambda: None)
+    s.launch = Mock()
+    s.wait = AsyncMock()
+    s.command = AsyncMock(return_value=(
+        f"wireplumber\nCompiled with libwireplumber {release}\nLinked with libwireplumber {release}\n"))
+    with pytest.raises(ValueError, match="missing WirePlumber"):
+        asyncio.run(s.prepare())
+    s.launch.assert_not_called()
+    for name in ("policy.conf", "wireplumber.conf"):
+        (vendor / name).touch()
+    asyncio.run(s.prepare())
+    assert s.env["WIREPLUMBER_DATA_DIR"] == str(vendor)
+    server = (tmp_path / "session.conf").read_text()
+    if release.startswith("0.4."):
+        s.launch.assert_called_with("wireplumber", "-c", "policy.conf")
+        assert "metadata.name = default" in server and s.command.await_count == 4
+        assert s.env["WIREPLUMBER_CONFIG_DIR"] == str(vendor)
+    else:
+        s.launch.assert_called_with("wireplumber", "--profile=oa-policy")
+        assert "metadata.name = default" not in server and s.command.await_count == 2
+        assert s.env["WIREPLUMBER_CONFIG_DIR"] == str(tmp_path)
+        assert (tmp_path / "wireplumber.conf").resolve() == vendor / "wireplumber.conf"
+        fragment = (tmp_path / "wireplumber.conf.d/policy.conf").read_text()
+        assert "inherits = [ policy ]" in fragment and "main" not in fragment
+        for group in ("audio", "video-capture", "bluetooth"):
+            assert f"hardware.{group} = disabled" in fragment
+
+
+@pytest.mark.parametrize("compiled,linked", [
+    ("0.5.5", "0.5.5"), ("0.5.5", "0.5.6"), ("0.5.10", "0.5.4"),
+    ("0.4.17", "0.5.10"), ("0.6.1", "0.6.1"), ("10.4.1", "10.4.1"), ("", ""),
+])
+def test_unsupported_policy(compiled, linked):
+    with pytest.raises(ValueError, match="WirePlumber"):
+        audio.policy_version(f"Compiled with libwireplumber {compiled}\n"
+                             f"Linked with libwireplumber {linked}\n")
+
+
 def test_clocked_audio_session():
-    """Run the full private graph when the Ubuntu audio dependencies are present."""
+    """Run the full private graph when the audio dependencies are present."""
     if sys.platform != "linux" or os.geteuid() == 0:
         pytest.skip("needs an unprivileged Linux user")
-    for tool in ("cc", "pkg-config", "pw-play", "pw-record", "pw-link", "pw-metadata",
+    for tool in ("cc", "pkg-config", "pw-play", "pw-record", "pw-link",
                  "pipewire", "wireplumber", "setpriv"):
-        if not shutil.which(tool):
+        path = None if tool in ("cc", "pkg-config") else audio.SYSTEM_PATH
+        if not shutil.which(tool, path=path):
             pytest.skip(f"private stereo integration needs {tool}")
-    if (not Path("/usr/share/wireplumber/policy.conf").is_file() or
-            "0.4." not in subprocess.check_output(["wireplumber", "--version"], text=True)):
-        pytest.skip("private stereo integration needs WirePlumber 0.4 with policy.conf")
-    if subprocess.run(["pkg-config", "--exists", "alsa", "libpipewire-0.3"]).returncode:
-        pytest.skip("private stereo integration needs ALSA and PipeWire development files")
+    try:
+        version = audio.policy_version(subprocess.check_output(
+            ["wireplumber", "--version"], env={"PATH": audio.SYSTEM_PATH}, text=True))
+    except ValueError as exc:
+        pytest.skip(str(exc))
+    if version == "0.4" and not shutil.which("pw-metadata", path=audio.SYSTEM_PATH):
+        pytest.skip("WirePlumber 0.4 integration needs pw-metadata")
+    config = "policy.conf" if version == "0.4" else "wireplumber.conf"
+    if not (audio.policy_dir(audio.SYSTEM_PATH) / config).is_file():
+        pytest.skip(f"private stereo integration needs WirePlumber {config}")
+    if subprocess.run(["pkg-config", "--exists", "alsa", "libpipewire-0.3 >= 0.3.68"]).returncode:
+        pytest.skip("private stereo integration needs ALSA and PipeWire >= 0.3.68 development files")
     runner = Path(__file__).with_name("audio") / "run.py"
     subprocess.run([sys.executable, "-B", runner], check=True, timeout=180)

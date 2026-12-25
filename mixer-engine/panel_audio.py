@@ -5,6 +5,7 @@ from contextlib import ExitStack
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import stat
 import struct
@@ -12,6 +13,7 @@ import subprocess
 import tempfile
 import time
 
+SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 BRIDGE = Path(__file__).resolve().parent / "audio" / "oa-pw-duplex"
 
 
@@ -53,7 +55,7 @@ context.modules = [
     { name = libpipewire-module-session-manager }
 ]
 context.objects = [
-    { factory = metadata args = { metadata.name = default } }
+    %s
     { factory = spa-node-factory args = {
         factory.name = support.node.driver
         node.name = Dummy-Driver
@@ -189,14 +191,45 @@ def boottime():
     return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
 
 
+# WirePlumber 0.5 normally restores volume and target state. A private graph
+# must start clean, and must never inherit the desktop device monitors.
+POLICY = """
+wireplumber.profiles = {
+    oa-policy = {
+        inherits = [ policy ]
+        hardware.audio = disabled
+        hardware.bluetooth = disabled
+        hardware.video-capture = disabled
+        hooks.stream.state = disabled
+    }
+}
+"""
+
+
+def policy_version(version):
+    match = re.search(r"^Compiled with libwireplumber (0\.[45])\.(\d+)\n"
+                      r"Linked with libwireplumber \1\.(\d+)$", version, re.M)
+    # 0.5.6 introduced both the policy profile and profile inheritance.
+    require(match and (match[1] == "0.4" or min(int(match[2]), int(match[3])) >= 6),
+            "need WirePlumber 0.4.x or 0.5.x from 0.5.6 with matching libraries")
+    return match.group(1)
+
+
+def policy_dir(search_path):
+    # Derive the packaged data directory from the supervised binary, never
+    # from the desktop's PATH or WirePlumber configuration overrides.
+    executable = shutil.which("wireplumber", path=search_path)
+    require(executable, "need WirePlumber")
+    return Path(executable).resolve().parents[1] / "share/wireplumber"
+
+
 class Supervisor:
     """Own only our private processes. Never reopen or recover the PCMs."""
 
     def __init__(self, folder, check):
         self.folder, self.check = folder, check
         bus = f"unix:path={folder}/bus"
-        self.env = dict(PATH="/usr/bin:/bin", HOME=str(folder), XDG_RUNTIME_DIR=str(folder),
-                        WIREPLUMBER_CONFIG_DIR="/usr/share/wireplumber",
+        self.env = dict(PATH=SYSTEM_PATH, HOME=str(folder), XDG_RUNTIME_DIR=str(folder),
                         PIPEWIRE_RUNTIME_DIR=str(folder), PIPEWIRE_REMOTE="pipewire-0",
                         DBUS_SYSTEM_BUS_ADDRESS=bus, DBUS_SESSION_BUS_ADDRESS=bus,
                         PULSE_CLIENTCONFIG=str(folder / "client.conf"),
@@ -296,21 +329,37 @@ class Supervisor:
 
     async def prepare(self):
         path = self.folder
-        (path / "session.conf").write_text(SERVER)
         (path / "client.conf").write_text("autospawn = no\n")
         (path / "no-alsa.conf").touch()
-        # The private server has no SPA ALSA or device discovery factories.
-        # WirePlumber 0.4 on Ubuntu 24.04 provides policy as a separate unit.
-        require(Path("/usr/share/wireplumber/policy.conf").is_file() and
-                "0.4." in await self.command("wireplumber", "--version"),
-                "WirePlumber 0.4 with policy.conf required")
+        vendor = policy_dir(self.env["PATH"])
+        version = policy_version(await self.command("wireplumber", "--version"))
+        self.env["WIREPLUMBER_DATA_DIR"] = str(vendor)
+        if version == "0.4":
+            require((vendor / "policy.conf").is_file(), "missing WirePlumber policy.conf")
+            self.env["WIREPLUMBER_CONFIG_DIR"] = str(vendor)
+            args = ("-c", "policy.conf")
+            metadata = "{ factory = metadata args = { metadata.name = default } }"
+        else:
+            # Load only the packaged base file and our own policy fragment.
+            # 0.5 creates and populates default metadata itself.
+            config = vendor / "wireplumber.conf"
+            require(config.is_file(), "missing WirePlumber wireplumber.conf")
+            (path / config.name).symlink_to(config)
+            extra = path / "wireplumber.conf.d"
+            extra.mkdir()
+            (extra / "policy.conf").write_text(POLICY)
+            self.env["WIREPLUMBER_CONFIG_DIR"] = str(path)
+            args = ("--profile=oa-policy",)
+            metadata = ""
+        (path / "session.conf").write_text(SERVER % metadata)
         self.server = self.launch("pipewire", "-c", path / "session.conf")
         await self.wait(lambda: (path / "pipewire-0").is_socket()
                         and (path / "pulse/native").is_socket(), "private PipeWire startup")
-        self.launch("wireplumber", "-c", "policy.conf")
-        for key, name in (("sink", "oa_monitor"), ("source", "oa_line")):
-            await self.command("pw-metadata", "-n", "default", "0", "default.audio." + key,
-                               '{"name":"' + name + '"}', "Spa:String:JSON")
+        self.launch("wireplumber", *args)
+        if version == "0.4":
+            for key, name in (("sink", "oa_monitor"), ("source", "oa_line")):
+                await self.command("pw-metadata", "-n", "default", "0", "default.audio." + key,
+                                   '{"name":"' + name + '"}', "Spa:String:JSON")
 
     async def connect(self, capture, playback):
         self.channel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -328,7 +377,7 @@ class Supervisor:
     async def require_isolation(self, card):
         # Use the normal supervised command loop. udevadm may take longer
         # than a heartbeat and must not suspend panel or bridge monitoring.
-        info = await self.command("/usr/bin/udevadm", "info", "-q", "property", "-p",
+        info = await self.command("udevadm", "info", "-q", "property", "-p",
                                   f"/sys/class/sound/card{card}")
         for key in ("ACP_IGNORE", "PULSE_IGNORE"):
             require([v for v in info.splitlines() if v.startswith(key + "=")] == [key + "=1"],
@@ -430,7 +479,7 @@ async def run(observer, card):
             await asyncio.sleep(.05)
         check()
         device_config(observer, card)
-        with tempfile.TemporaryDirectory(prefix="oa-stereo-", dir=runtime) as name:
+        with tempfile.TemporaryDirectory(prefix="oa-stereo-", dir=runtime.resolve(strict=True)) as name:
             await serve(Path(name), lambda: device_config(observer, card), check, announce,
                         card=card)
     finally:

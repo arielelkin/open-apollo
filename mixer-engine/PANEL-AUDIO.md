@@ -13,11 +13,21 @@ The Apollo can mix live inputs into MON independently of host playback.
 
 ## Prerequisites
 
-* The tested software environment is Ubuntu 24.04, PipeWire 1.0.5 and
-  WirePlumber 0.4 with its separate `policy.conf`. Building needs a C
-  compiler, make, pkg-config, libpipewire-0.3-dev and libasound2-dev.
-  Runtime tools include PipeWire and its Pulse module, WirePlumber, udev
-  and setpriv.
+* Build with a C compiler, make, pkg-config and development files for
+  `libpipewire-0.3` and `alsa`. PipeWire must provide the target rate and
+  period fields in `spa_io_clock` (0.3.68 or newer). On Ubuntu the packages
+  are `libpipewire-0.3-dev` and `libasound2-dev`. Use the system packages
+  for PipeWire, its Pulse module and CLI tools, WirePlumber, udev and
+  setpriv.
+* The private graph supports WirePlumber 0.4 with `policy.conf` and the
+  0.5 series starting at [0.5.6](https://pipewire.pages.freedesktop.org/wireplumber/resources/releases.html#wireplumber-0-5-6)
+  with the packaged [policy profile](https://pipewire.pages.freedesktop.org/wireplumber/daemon/multi_instance.html).
+  The supervisor looks for `share/wireplumber` under the installation
+  prefix of the system binary. On 0.5 it loads only the base file and
+  a private fragment that disables hardware discovery and stream state
+  restoration. A missing policy is a startup error. The private process
+  may report unavailable D-Bus or RTKit services because it has no
+  connection to the desktop or system bus.
 * For hardware use, first prepare the
   [isolated duplex driver](../driver/TWIN-MKII-EXPERIMENTAL.md#duplex-mode)
   with both input strips live, `pcm_live_start=1` and
@@ -48,6 +58,16 @@ the test can measure startup headroom in both join orders. It checks
 the exact 48 kHz stereo sequence before and after idle, 44.1 kHz conversion
 in both directions, silent unused outputs and shutdown on injected faults.
 The same test runs from pytest when these dependencies are present.
+The simulated tests have passed with the following userspace packages on
+an Ubuntu 24.04 host. Additional stacks were unpacked privately. These
+checks cover the private software graph only.
+
+| Packages | PipeWire | WirePlumber |
+|---|---|---|
+| Ubuntu 24.04 | 1.0.5 | 0.4.17 |
+| Ubuntu 24.10 | 1.2.4 | 0.5.6 |
+| Debian 13 | 1.4.2 | 0.5.8 |
+| Ubuntu 25.10 | 1.4.7 | 0.5.10 |
 
 ## Use the existing apps
 
