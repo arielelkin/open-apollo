@@ -38,8 +38,22 @@ def render(folder):
     return stereo
 
 
+def check_audio(actual, expected, stride):
+    """Match the entire take once, with only digital silence around it."""
+    offset = actual.find(expected)
+    require(len(actual) % stride == 0 and offset >= 0 and offset % stride == 0,
+            'sample mismatch or unaligned audio')
+    # Ardour can produce IEEE -0.0 on stop. Both signed zeros are silent.
+    audio = memoryview(actual)
+    require(not any(audio[:offset].cast('f')) and not any(audio[offset+len(expected):].cast('f')),
+            'unexpected audio outside take')
+    return offset // stride, len(actual) // stride
+
+
 def check_take(folder, stereo):
-    offsets = []
+    left, right = stereo[::2], stereo[1::2]
+    require(any(left) and any(right) and left != right, 'need distinct, non-silent channels')
+    timings = []
     for side, name in enumerate('LR'):
         path, = (folder / 'Twin').rglob('*%' + name + '.wav')
         wav = path.read_bytes()
@@ -49,18 +63,21 @@ def check_take(folder, stereo):
         while pos + 8 <= len(wav):
             kind, length = struct.unpack_from('<4sI', wav, pos)
             pos += 8
+            require(pos + length <= len(wav), 'truncated WAV chunk')
             if kind == b'fmt ':
-                fmt = struct.unpack_from('<HHI', wav, pos)
+                require(length >= 16, 'short WAV format')
+                fmt = struct.unpack_from('<HHIIHH', wav, pos)
             if kind == b'data':
                 break
             pos += length + length % 2
-        require(fmt == (3, 1, 48000) and kind == b'data' and pos + length <= len(wav),
-                'expected complete mono float WAV at 48 kHz')
+        else:
+            raise RuntimeError('missing WAV data')
+        require(fmt == (3, 1, 48000, 48000*4, 4, 32), 'expected mono float32 WAV at 48 kHz')
         expected = array('f', (x / 2**31 for x in stereo[side::2])).tobytes()
-        offsets.append(wav[pos:pos+length].find(expected))
-    require(offsets[0] == offsets[1] and offsets[0] >= 0 and offsets[0] % 4 == 0,
-            f'record mismatch at byte offsets {offsets}')
-    print('Exact stereo take, start frame', offsets[0] // 4, flush=True)
+        timings.append(check_audio(wav[pos:pos+length], expected, 4))
+    require(timings[0] == timings[1], f'stereo timing mismatch {timings}')
+    print('Exact stereo take, start frame', timings[0][0], flush=True)
+    return timings[0][1]
 
 
 def stop(proc):
@@ -86,8 +103,8 @@ def run(folder, jack, stack, stereo=None):
     output = stack.enter_context(log.open('wb'))
     procs = []
 
-    def launch(*args, stdin=sp.DEVNULL, stdout=output):
-        p = sp.Popen(args, cwd=folder, env=env, stdin=stdin, stdout=stdout, stderr=output)
+    def launch(*args, stdin=sp.DEVNULL, stdout=output, stderr=output):
+        p = sp.Popen(args, cwd=folder, env=env, stdin=stdin, stdout=stdout, stderr=stderr)
         stack.callback(stop, p)
         procs.append(p)
         return p
@@ -106,7 +123,8 @@ def run(folder, jack, stack, stereo=None):
     wait(lambda: (folder / 'pipewire-0').is_socket())
     nodes = read('pw-cli', 'ls', 'Node')
     require(nodes.count('node.name') == 1 and 'Dummy-Driver' in nodes, nodes)
-    daw = launch('stdbuf', '-oL', 'ardour8-lua', '-X', HERE / 'roundtrip.lua', folder)
+    ardour = ['stdbuf', '-oL', 'ardour8-lua', '-X', HERE / 'roundtrip.lua', folder]
+    daw = launch(*ardour, 'record')
     track = 'Ardour:Twin test/audio_'
     wait(lambda: track + 'in 2' in read('pw-link', '-i'), 35)
     opts = ['--target=0', '--rate=48000', '--channels=2', '--channel-map=FL,FR',
@@ -122,8 +140,8 @@ def run(folder, jack, stack, stereo=None):
             else:
                 read('pw-link', 'TestIO:output_' + label, track + 'in ' + str(i))
         links = read('pw-link', '-l')
-        require(links.count('TestIO:') == 4 and 'alsa.' not in read('pw-cli', 'ls', 'Node'),
-                links)
+        require(links.count('|->') == 2 and links.count('TestIO:') == 4 and
+                'alsa.' not in read('pw-cli', 'ls', 'Node'), links)
 
     player = launch('pw-play', *opts, '--format=s32', '-', stdin=sp.PIPE)
     connect(False)
@@ -133,21 +151,36 @@ def run(folder, jack, stack, stereo=None):
     require(player.returncode == 0, 'pw-play failed')
     procs.remove(player)
     (folder / 'stop').touch()
-    wait(lambda: 'TAKE_SAVED' in log.read_text())
-    check_take(folder, stereo)
+    require(daw.wait(timeout=15) == 0 and 'TAKE_SAVED' in log.read_text(),
+            'failed to save and close recording')
+    procs.remove(daw)
+    length = check_take(folder, stereo)
+    seconds = (length + 47999) // 48000 + 2
+    require(seconds <= 45, 'unexpected take length')
+    daw = launch(*ardour, 'replay', str(seconds))
+    wait(lambda: 'TAKE_REOPENED' in log.read_text(), 35)
     replay = folder / 'replay.f32'
+    diagnostics = folder / 'recorder.log'
     recorder = launch('pw-record', *opts, '--format=f32', '-',
-                      stdout=stack.enter_context(replay.open('wb')))
+                      stdout=stack.enter_context(replay.open('wb')),
+                      stderr=stack.enter_context(diagnostics.open('wb')))
     connect(True)
     (folder / 'play').touch()
-    require(daw.wait(timeout=45) == 0 and 'REPLAY_COMPLETE' in log.read_text(),
-            'replay failed')
+    wait(lambda: 'REPLAY_STOPPED' in log.read_text(), seconds+10)
     require(recorder.poll() is None, 'pw-record failed')
-    stop(recorder)
+    # pw-record on Ubuntu 24.04 exits with 1 on a requested SIGTERM.
+    # Only accept that after the complete transport, with no diagnostics.
+    recorder.terminate()
+    procs.remove(recorder)
+    require(recorder.wait(timeout=4) in (0, 1) and diagnostics.stat().st_size == 0,
+            'pw-record did not close cleanly: ' + diagnostics.read_text(errors='replace')[-500:])
+    wait(lambda: 'TestIO:' not in read('pw-link', '-l'))
+    (folder / 'disconnected').touch()
+    require(daw.wait(timeout=10) == 0 and 'REPLAY_COMPLETE' in log.read_text(),
+            'replay failed')
     expected = array('f', (x / 2**31 for x in stereo)).tobytes()
-    offset = replay.read_bytes().find(expected)
-    require(offset >= 0 and offset % 8 == 0, 'replay differs from source')
-    print('Exact stereo replay, start frame', offset // 8)
+    offset, _ = check_audio(replay.read_bytes(), expected, 8)
+    print('Exact stereo replay from reopened session, start frame', offset)
 
 
 if __name__ == '__main__':

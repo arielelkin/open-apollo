@@ -217,12 +217,14 @@ python3 driver/tests/ardour_roundtrip.py /usr/lib/x86_64-linux-gnu/pipewire-0.3/
 ```
 
 A temporary, private PipeWire server has a dummy clock and no hardware
-discovery. The test renders 20 seconds through the simulated driver,
-feeds its first two captured channels to a stereo track, verifies both
-recorded files, rewinds, and independently checks the track output on
-replay. Every sample must agree at the same stereo offset. The session
-and test audio are temporary. This exercises the application path without
-measuring physical DMA timing or clock drift between devices.
+discovery. The test renders 20 seconds through the simulated driver and
+feeds its first two captured channels to a stereo track. Ardour saves the
+session and exits. After checking both recorded files, the test starts
+a new Ardour process, reopens the session and captures the track output
+on replay. Every sample must agree at the same stereo offset. Unexpected
+audio before or after the take fails the test. The session and audio
+are temporary. This exercises the application path without measuring
+physical DMA timing or clock drift between devices.
 
 ### Playback lifecycle
 
