@@ -221,6 +221,7 @@ static void cycle(int round)
 	struct snd_pcm_substream *last = round & 1 ? &play : &rec;
 	struct snd_pcm_substream *leave = round & 2 ? &rec : &play;
 	struct snd_pcm_substream *stay = round & 2 ? &play : &rec;
+	unsigned int stops = a->mkii_stops;
 
 	assert(!ua_pcm_prepare(first));
 	assert(!ua_pcm_trigger(first, SNDRV_PCM_TRIGGER_START));
@@ -228,7 +229,9 @@ static void cycle(int round)
 	assert(!ua_pcm_trigger(last, SNDRV_PCM_TRIGGER_START));
 	drain();
 	duplex(48000 * 10, false);
-	assert(!ua_pcm_trigger(leave, SNDRV_PCM_TRIGGER_STOP));
+	assert(ua.mkii_test);
+	assert(!ua_pcm_trigger(leave, round & 1 ? SNDRV_PCM_TRIGGER_SUSPEND : SNDRV_PCM_TRIGGER_STOP));
+	assert(a->mkii_stops == stops + 1);
 	if (round & 4)
 		drain();
 	assert(!ua_pcm_hw_free(leave));
@@ -241,6 +244,7 @@ static void cycle(int round)
 		assert(!copy(&play, N-1, 2, 0));
 	}
 	assert(!ua_pcm_trigger(stay, SNDRV_PCM_TRIGGER_STOP));
+	assert(a->mkii_stops == stops + 2);
 	assert(!ua_pcm_hw_free(stay));
 	drain();
 	assert(!a->running_subs && !a->dma_sem && !a->period_timer_running);
@@ -374,6 +378,7 @@ int main(int argc, char **argv)
 	assert(!ua_pcm_prepare(&play) && !bus[0][0]);
 	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
 	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_SUSPEND));
+	assert(!a->mkii_stops);
 	assert(a->mkii_silence_work.pending);
 	assert(!ua_pcm_prepare(&play));
 	assert(!copy(&play, 0, 1, 0));

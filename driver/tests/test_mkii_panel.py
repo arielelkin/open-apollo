@@ -34,6 +34,10 @@ struct ua_device {
     struct { bool transport_running, ax_fault_latch, dsp_service_running; int dsp_service_count; } audio;
 };
 static bool ua_mkii_panel_test = true;
+static bool mkii_monitor_test;
+#define signal_pending(task) 0
+#define ua_mkii_hold_running(u,f) (assert(0), false)
+#define ua_mkii_release_running(u,f) ((void)(f), assert(0))
 static int scenario, writes, ticks, bus_writes, late, clock_reads;
 static bool mixer_mailbox;
 #define dev_dbg(...) ((void)0)
@@ -186,6 +190,6 @@ def test_panel_fences():
     assert 'ua_mkii_duplex || mkii_capture_once || !mixer_mailbox' in probe
     assert probe.index('dev_attr_mkii_panel_mute') < probe.index('dev_attr_mkii_strips_start')
     dispatch = csrc.extract(core, 'static long ua_ioctl_dispatch(')
-    assert dispatch.index('if (ua_mkii_panel_test)') < dispatch.index('switch (cmd)')
+    assert dispatch.index('if (ua_mkii_panel_test || mkii_monitor_test)') < dispatch.index('switch (cmd)')
     store = csrc.extract(core, 'static ssize_t mkii_panel_mute_store(')
     assert 'CAP_SYS_ADMIN' in store and 'ua_mkii_mute_deadline(buf, count, &expires)' in store

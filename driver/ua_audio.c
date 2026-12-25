@@ -2458,6 +2458,8 @@ static void ua_dsp_service_handler(struct work_struct *work)
 	rb_status = ua_read(ua, UA_REG_MIXER_RB_STATUS);
 
 	if (rb_status == 1) {
+		u64 sample_ns = ua->mkii_test ? ktime_get_boottime_ns() : 0;
+
 		/* Readback ready — drain 40 words into cache, then re-arm */
 		for (i = 0; i < UA_MIXER_RB_WORDS; i++) {
 			data[i] = ua_read(ua,
@@ -2466,6 +2468,8 @@ static void ua_dsp_service_handler(struct work_struct *work)
 		}
 		ua->mixer_rb_status = 1;
 		ua->mixer_rb_generation++;
+		if (ua->mkii_test)
+			ua_mkii_monitor_readback(ua, sample_ns);
 		ua_write(ua, UA_REG_MIXER_RB_STATUS, 0);
 
 		/* Front-panel changes → ALSA controls (no write back) */
@@ -4806,6 +4810,17 @@ static bool ua_mkii_pcm_ready(struct ua_device *ua)
 			BIT(7) | BIT(8))) == UA_AX_CTRL_START && dma == 7;
 }
 
+/* Reuse the same 48 kHz strip, layout, clock and live DMA checks as
+ * opening the other half of a duplex session. Caller holds ua->lock.
+ */
+bool ua_mkii_monitor_ready(struct ua_device *ua)
+{
+	return ua->mkii_test && ua_mkii_duplex && ua->mkii_prepared &&
+		ua->mkii_pcm_open == (BIT(SNDRV_PCM_STREAM_CAPTURE) |
+				      BIT(SNDRV_PCM_STREAM_PLAYBACK)) &&
+		ua->audio.transport_running && ua_mkii_pcm_ready(ua);
+}
+
 static int ua_pcm_open(struct snd_pcm_substream *sub)
 {
 	struct ua_device *ua = snd_pcm_substream_chip(sub);
@@ -7011,6 +7026,8 @@ static int ua_pcm_trigger(struct snd_pcm_substream *sub, int cmd)
 		 * the bits, or they outlive the stream.
 		 */
 		spin_lock_irqsave(&audio->timer_lock, flags);
+		if (ua->mkii_test)
+			audio->mkii_stops++;
 		if (dir == UA_DIR_PLAY &&
 		    ua->device_type == UA_DEV_APOLLO_TWIN_MKII) {
 			WRITE_ONCE(audio->mkii_play_stopped, true);

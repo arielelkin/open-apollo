@@ -1347,6 +1347,7 @@ struct ua_audio {
 	 * nothing is taken inside it.
 	 */
 	unsigned long running_subs;
+	unsigned int mkii_stops; /* either direction, protected by timer_lock */
 	spinlock_t timer_lock;
 	bool dma_test_active;       /* UA_IOCTL_DMA_TEST owns the transport */
 	snd_pcm_uframes_t last_play_period_pos;
@@ -1512,7 +1513,19 @@ struct ua_dsp_ext {
 
 struct ua_plugin_host;
 
+/* The attended monitor check belongs to one device and one transport.
+ * All fields are protected by ua->lock.
+ */
+struct ua_mkii_monitor_state {
+	u32 attempted, published, verified;
+	u32 transport, flags, gain, alt, other, seq;
+	u32 stops, clock_changes;
+	u64 generation, sample_ns;
+	bool busy, invalid, moved;
+};
+
 struct ua_device {
+	struct ua_mkii_monitor_state mkii_monitor;
 	bool mkii_panel_published;
 	bool mkii_panel_used; /* single isolated monitor mute attempt */
 	bool mkii_test; /* isolated strip test, PCM blocked by default */
@@ -1901,6 +1914,8 @@ extern bool mkii_capture_once;
 extern bool ua_mkii_panel_test;
 extern bool ua_mkii_duplex;
 bool ua_mkii_link_ready(struct ua_device *ua);
+bool ua_mkii_monitor_ready(struct ua_device *ua);
+void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns);
 int ua_audio_set_clock(struct ua_device *ua, unsigned int rate);
 int ua_audio_set_clock_source(struct ua_device *ua, unsigned int source);
 bool ua_clock_source_valid(const struct ua_device *ua, unsigned int source);

@@ -50,6 +50,7 @@ static void queue_work(int *q, struct work_struct *work)
 struct ua_audio {
 	struct work_struct mkii_silence_work;
 	bool mkii_play_stopped;
+	unsigned int mkii_stops;
 #ifdef PCM_FIXTURE
 	PCM_FIELDS
 #endif

@@ -378,3 +378,38 @@ No level write, phantom command or unmute is provided. A failed
 verification after publication can leave mute engaged. Keep speakers
 and headphones disconnected. A control readback at minimum cannot
 establish analog attenuation. The shared observer cannot issue requests.
+
+### Attended monitor check during duplex
+
+The separate `mkii_monitor_test` option defaults to off. It requires the
+isolated DUO duplex probe and mailbox mode. It rejects the panel-only
+and single-capture options. This mode blocks general device ioctls and
+leaves the normal ALSA mixer disabled. Hardware validation is pending.
+Keep speakers and headphones disconnected. Use independent measurement
+on both MON outputs, with no route back into the Apollo.
+
+The operator first establishes a working upper level with the physical
+knob. The admin-only `mkii_monitor_step` file accepts four transitions in
+order, once per probe. Its status counts attempts, publications and
+verified readbacks separately.
+
+| Action | Required MON state | Target MON state | Setting 2 mask |
+| --- | --- | --- | --- |
+| Lower level | 148, unmuted | 136, unmuted | 0xff |
+| Mute | 136, unmuted | 136, muted | bit 16 |
+| Unmute | 136, muted | 136, unmuted | bit 16 |
+| Restore level | 136, unmuted | 148, unmuted | 0xff |
+
+These are encoder positions. The panel displays −22 and −28 dB.
+Measure attenuation and mute on the external recorder after each step.
+The driver cannot see the analog outputs. It requires both PCM directions
+running on one transport at 48 kHz, the LINE and front-panel checks above,
+a fresh advancing readback and an idle mailbox. It checks for a stop or
+clock change even when streaming has resumed. Each request carries an
+absolute CLOCK_BOOTTIME deadline at most four seconds ahead. The driver
+checks it after the last PCI read before publishing.
+
+After publication, both the request and its clearing pass must drain.
+Two further readbacks must agree on the new state. An interrupted or
+failed transaction can leave the hardware changed. Stop the test on
+any uncertainty. Do not retry or automatically restore a previous level.

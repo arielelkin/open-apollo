@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Included only by ua_core.c. Isolated, one-way MON mute experiment. */
+/* Included only by ua_core.c. Isolated MON mailbox checks. */
 struct ua_mkii_observation {
 	u32 flags, monitor, gain, alt, seq;
 	u64 generation;
@@ -9,14 +9,14 @@ struct ua_mkii_observation {
  * confirmation. Accept exactly "mute " and 16 lowercase hex digits giving
  * an absolute CLOCK_BOOTTIME deadline in nanoseconds.
  */
-static int ua_mkii_mute_deadline(const char *buf, size_t count, u64 *expires)
+static int ua_mkii_parse_deadline(const char *buf, size_t count, u64 *expires)
 {
 	u64 value = 0;
 	unsigned int i;
 
-	if (count != 21 || memcmp(buf, "mute ", 5))
+	if (count != 16)
 		return -EINVAL;
-	for (i = 5; i < count; i++) {
+	for (i = 0; i < count; i++) {
 		char c = buf[i];
 
 		value <<= 4;
@@ -31,6 +31,13 @@ static int ua_mkii_mute_deadline(const char *buf, size_t count, u64 *expires)
 	return 0;
 }
 
+static int ua_mkii_mute_deadline(const char *buf, size_t count, u64 *expires)
+{
+	if (count != 21 || memcmp(buf, "mute ", 5))
+		return -EINVAL;
+	return ua_mkii_parse_deadline(buf + 5, count - 5, expires);
+}
+
 static bool ua_mkii_mute_current(u64 expires)
 {
 	u64 now = ktime_get_boottime_ns();
@@ -39,18 +46,18 @@ static bool ua_mkii_mute_current(u64 expires)
 }
 
 /* ua->lock held. Never infer acknowledgement from the write cache. */
-static int ua_mkii_observe(struct ua_device *ua, struct ua_mkii_observation *obs)
+static int ua_mkii_panel_snapshot(struct ua_device *ua, struct ua_mkii_observation *obs)
 {
 	u32 *rb = ua->mixer_rb_data;
 	unsigned int i;
 
-	if (!ua->mkii_test || !ua_mkii_panel_test || ua->mkii_pcm_open ||
-	    ua->mkii_capture_used || ua->audio.transport_running ||
+	if (!ua->mkii_test ||
 	    !READ_ONCE(ua->audio.dsp_service_running) ||
 	    READ_ONCE(ua->audio.dsp_service_count) < 5 ||
 	    ua->audio.ax_fault_latch || !ua->mixer_ready || !ua->mixer_rb_seen ||
-	    !ua->mixer_rb_generation || !ua->host || ua_strips_live(ua) ||
-	    !ua_mkii_link_ready(ua) || rb[0] == U32_MAX || rb[2] == U32_MAX ||
+	    !ua->mixer_rb_generation || !ua->host ||
+	    (ua_mkii_panel_test && (ua_strips_live(ua) || !ua_mkii_link_ready(ua))) ||
+	    rb[0] == U32_MAX || rb[2] == U32_MAX ||
 	    rb[3] == U32_MAX || rb[6] == U32_MAX || rb[38] == U32_MAX ||
 	    rb[39] == U32_MAX || UA_RB_HIZ_DETECT(rb[0], 0) ||
 	    UA_RB_ALTMON_SEL(rb[6]) || UA_RB_HP1_VOLUME(rb[2]) > 192)
@@ -59,7 +66,7 @@ static int ua_mkii_observe(struct ua_device *ua, struct ua_mkii_observation *obs
 	 * publication. Userspace checks can age while waiting for sudo.
 	 * The mute bit itself changes during the acknowledgement loop.
 	 */
-	if (UA_RB_MON_VOLUME(rb[2]) || UA_RB_MON_DIM(rb[2]) ||
+	if (UA_RB_MON_DIM(rb[2]) ||
 	    UA_RB_MON_MONO(rb[2]) || UA_RB_TALKBACK(rb[6]) ||
 	    !UA_RB_HP_FOCUS_VALID(rb[0]) || UA_RB_HP_FOCUS_HP(rb[0]))
 		return -EPERM;
@@ -82,6 +89,47 @@ static int ua_mkii_observe(struct ua_device *ua, struct ua_mkii_observation *obs
 		.seq = ua->mixer_seq_wr, .generation = ua->mixer_rb_generation,
 	};
 	return 0;
+}
+
+static int ua_mkii_observe(struct ua_device *ua, struct ua_mkii_observation *obs)
+{
+	if (!ua->mkii_test || !ua_mkii_panel_test || ua->mkii_pcm_open ||
+	    ua->mkii_capture_used || ua->audio.transport_running)
+		return -EIO;
+	if (UA_RB_MON_VOLUME(ua->mixer_rb_data[2]))
+		return -EPERM;
+	return ua_mkii_panel_snapshot(ua, obs);
+}
+
+/* The caller holds ua->lock and checked that the entire mailbox was idle.
+ * A changed host sequence is publication, not hardware acknowledgement.
+ * Roll back only when the change is still private to the write cache.
+ */
+static int ua_mkii_publish(struct ua_device *ua, u32 value, u32 mask,
+			   u64 expires, bool *published)
+{
+	u32 saved = ua->mixer_val[2], seq = ua->mixer_seq_wr;
+	int ret;
+
+	*published = false;
+	ret = ua_mixer_write_setting_locked(ua, 2, value, mask);
+	if (ret)
+		return ret;
+	if (!ua_mkii_mute_current(expires))
+		ret = -ETIMEDOUT;
+	else
+		ua_mixer_flush_before(ua, expires);
+	*published = ua->mixer_seq_wr != seq;
+	if (!*published && ua->mixer_mask[2] == mask) {
+		ua->mixer_val[2] = saved;
+		ua->mixer_mask[2] = 0;
+		ua->mixer_dirty = false;
+		return ret ? ret : -EAGAIN;
+	}
+	if (ua->mixer_seq_wr != seq + 1 || ua->mixer_mask[2] ||
+	    ua->mixer_zero_pending != BIT_ULL(2))
+		return -EIO;
+	return ret;
 }
 
 /* Publish immediately. The service loop owns the zero pass.
@@ -116,34 +164,9 @@ static int ua_mkii_panel_mute(struct ua_device *ua, u64 expires)
 		if (!ret && !ua_mkii_mute_current(expires))
 			ret = -ETIMEDOUT;
 		if (!ret && obs.generation > base.generation) {
-			u32 saved = ua->mixer_val[2];
-
 			ua->mkii_panel_used = true;
-			ret = ua_mixer_write_setting_locked(ua, 2, BIT(16), BIT(16));
-			if (!ret && !ua_mkii_mute_current(expires)) {
-				/* Still private under ua->lock, before the flush. */
-				ua->mixer_val[2] = saved;
-				ua->mixer_mask[2] = 0;
-				ua->mixer_dirty = false;
-				ret = -ETIMEDOUT;
-			}
-			if (!ret) {
-				ua_mixer_flush_before(ua, expires);
-				/* Host publication only. Device acceptance is fenced below. */
-				ua->mkii_panel_published = ua->mixer_seq_wr != base.seq;
-				if (ua->mixer_seq_wr == base.seq &&
-				    ua->mixer_mask[2] == BIT(16)) {
-					/* No publication. No other writer held the lock. */
-					ua->mixer_val[2] = saved;
-					ua->mixer_mask[2] = 0;
-					ua->mixer_dirty = false;
-					ret = -EAGAIN;
-				} else if (ua->mixer_seq_wr != base.seq + 1 ||
-					   ua->mixer_mask[2] ||
-					   ua->mixer_zero_pending != BIT_ULL(2)) {
-					ret = -EIO;
-				}
-			}
+			ret = ua_mkii_publish(ua, BIT(16), BIT(16), expires,
+					      &ua->mkii_panel_published);
 			mutex_unlock(&ua->lock);
 			break;
 		}

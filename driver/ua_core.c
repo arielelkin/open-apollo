@@ -22,6 +22,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/sched/signal.h>
 #include <linux/pci.h>
 #include <linux/interrupt.h>
 #include <linux/cdev.h>
@@ -79,6 +80,10 @@ static atomic_t mkii_probe_used = ATOMIC_INIT(0);
 bool ua_mkii_panel_test;
 module_param_named(mkii_panel_test, ua_mkii_panel_test, bool, 0444);
 MODULE_PARM_DESC(mkii_panel_test, "Isolated Twin MkII DUO single monitor mute request without PCM");
+
+static bool mkii_monitor_test;
+module_param(mkii_monitor_test, bool, 0444);
+MODULE_PARM_DESC(mkii_monitor_test, "Allow the bounded Twin MkII DUO monitor verification sequence during duplex");
 
 bool ua_mkii_duplex;
 module_param_named(mkii_duplex, ua_mkii_duplex, bool, 0444);
@@ -1472,6 +1477,47 @@ int ua_mixer_write_setting_locked(struct ua_device *ua,
 	return 0;
 }
 
+static bool ua_mkii_monitor_fresh(struct ua_device *ua)
+{
+	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
+
+	return !s->invalid && s->sample_ns &&
+		ktime_get_boottime_ns() - s->sample_ns < 200 * NSEC_PER_MSEC;
+}
+
+/* Only the attended duplex test uses this fence. Take it after the last
+ * PCI read. Keep STOP and prefill changes out of the three posted writes.
+ * No PCI reads, sleeping calls or waits for DSP acknowledgement inside.
+ */
+static void ua_mkii_release_running(struct ua_device *ua, unsigned long flags)
+{
+	spin_unlock_irqrestore(&ua->audio.timer_lock, flags);
+	up_read(&ua->audio.dma_sem);
+}
+
+static bool ua_mkii_hold_running(struct ua_device *ua, unsigned long *flags)
+{
+	struct ua_audio *a = &ua->audio;
+
+	lockdep_assert_held(&ua->lock);
+	if (!down_read_trylock(&a->dma_sem))
+		return false;
+	spin_lock_irqsave(&a->timer_lock, *flags);
+	if (atomic_read(&ua->shutdown) || !a->transport_running ||
+	    a->transport_gen != ua->mkii_monitor.transport ||
+	    a->mkii_stops != ua->mkii_monitor.stops || !ua_mkii_monitor_fresh(ua) ||
+	    a->running_subs != (BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC)) ||
+	    !READ_ONCE(a->dsp_service_running) || !READ_ONCE(a->period_timer_running) ||
+	    !a->clock_lock_valid || !READ_ONCE(a->clock_locked) ||
+	    a->clock_lock_changes != ua->mkii_monitor.clock_changes ||
+	    a->irq_subs || a->irq_dead ||
+	    a->mkii_staging || a->mkii_play_stopped || a->ax_fault_latch) {
+		ua_mkii_release_running(ua, *flags);
+		return false;
+	}
+	return true;
+}
+
 /**
  * ua_mixer_flush_before - Write changed settings with a single SEQ bump
  * @ua: device (caller must hold ua->lock)
@@ -1489,6 +1535,9 @@ static void ua_mixer_flush_before(struct ua_device *ua, u64 expires)
 {
 	u32 seq_rd, word_a, word_b, reg;
 	u64 zero_next = 0;
+	unsigned long flags = 0;
+	bool fence = expires && mkii_monitor_test;
+	bool mailbox = ua_mkii_panel_test || mkii_monitor_test || READ_ONCE(mixer_mailbox);
 	int i;
 
 	if (!ua->mixer_ready || !ua->mixer_dirty)
@@ -1498,11 +1547,17 @@ static void ua_mixer_flush_before(struct ua_device *ua, u64 expires)
 	seq_rd = ua_read(ua, UA_REG_MIXER_SEQ_RD);
 	if (seq_rd != ua->mixer_seq_wr)
 		return;  /* DSP still processing previous batch */
-	/* Only the isolated one-shot request supplies a deadline. The PCIe
-	 * read can stall. Bail out before any SRAM writes, never mid-batch.
+	/* Only isolated requests supply a deadline. The PCIe read can stall.
+	 * Bail out before any SRAM writes, never mid-batch.
 	 */
-	if (expires && ktime_get_boottime_ns() >= expires)
+	if (fence && !ua_mkii_hold_running(ua, &flags))
 		return;
+	if ((fence && signal_pending(current)) ||
+	    (expires && ktime_get_boottime_ns() >= expires)) {
+		if (fence)
+			ua_mkii_release_running(ua, flags);
+		return;
+	}
 
 	/*
 	 * Write the changed settings to SRAM, then one SEQ_WR bump.
@@ -1528,7 +1583,7 @@ static void ua_mixer_flush_before(struct ua_device *ua, u64 expires)
 		 * clear those defaults, breaking DSP module configuration
 		 * (e.g., monitor processing depends on preset defaults).
 		 */
-		if ((ua_mkii_panel_test || mixer_mailbox) && !ua->mixer_mask[i] &&
+		if (mailbox && !ua->mixer_mask[i] &&
 		    (ua->mixer_zero_pending & BIT_ULL(i))) {
 			/* mixer_mailbox: the one zero pass after a write */
 			reg = ua_mixer_setting_reg(i);
@@ -1545,7 +1600,7 @@ static void ua_mixer_flush_before(struct ua_device *ua, u64 expires)
 			 ((ua->mixer_val[i] >> 16) & 0xFFFF);
 		ua_write(ua, reg, word_a);
 		ua_write(ua, reg + 4, word_b);
-		if (ua_mkii_panel_test || mixer_mailbox) {
+		if (mailbox) {
 			ua->mixer_mask[i] = 0;
 			zero_next |= BIT_ULL(i);
 		}
@@ -1556,6 +1611,8 @@ static void ua_mixer_flush_before(struct ua_device *ua, u64 expires)
 	ua_write(ua, UA_REG_MIXER_SEQ_WR, ua->mixer_seq_wr);
 	ua->mixer_zero_pending = zero_next;
 	ua->mixer_dirty = zero_next != 0;
+	if (fence)
+		ua_mkii_release_running(ua, flags);
 
 	dev_dbg(&ua->pdev->dev,
 		"mixer_flush: SEQ_WR=%u (SEQ_RD was %u)\n",
@@ -3955,7 +4012,7 @@ static bool ua_ioctl_touches_dsp_pools(unsigned int cmd)
 static long ua_ioctl_dispatch(struct ua_device *ua, struct ua_file *uf,
 			      unsigned int cmd, unsigned long arg)
 {
-	if (ua_mkii_panel_test)
+	if (ua_mkii_panel_test || mkii_monitor_test)
 		return -EPERM;
 	if (ua_ioctl_touches_dsp_pools(cmd))
 		ua_plugin_taint(ua, "a raw DSP ioctl");
@@ -4862,6 +4919,40 @@ static bool ua_mkii_payload_ready(struct ua_device *ua)
 }
 
 #include "ua_mkii_panel.h"
+#include "ua_mkii_monitor.h"
+
+static ssize_t mkii_monitor_step_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct ua_device *ua = dev_get_drvdata(dev);
+	struct ua_mkii_monitor_state state;
+
+	mutex_lock(&ua->lock);
+	state = ua->mkii_monitor;
+	mutex_unlock(&ua->lock);
+	return sysfs_emit(buf, "attempted %u published %u verified %u busy %u invalid %u\n",
+			  state.attempted, state.published, state.verified, state.busy, state.invalid);
+}
+
+static ssize_t mkii_monitor_step_store(struct device *dev,
+					struct device_attribute *attr,
+					const char *buf, size_t count)
+{
+	unsigned int step;
+	u64 expires;
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	ret = ua_mkii_monitor_parse(buf, count, &step, &expires);
+	if (ret)
+		return ret;
+	ret = ua_mkii_monitor_request(dev_get_drvdata(dev), step, expires);
+	if (ret)
+		return ret;
+	return count;
+}
+static DEVICE_ATTR_ADMIN_RW(mkii_monitor_step);
 
 static ssize_t mkii_panel_mute_store(struct device *dev,
 				     struct device_attribute *attr,
@@ -4943,6 +5034,9 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 				   ua_mkii_duplex || mkii_capture_once || !mixer_mailbox || identify_only))
 		return -EINVAL;
 	if (ua_mkii_duplex && (!mkii_test_bdf || !ua_strips_wanted()))
+		return -EINVAL;
+	if (mkii_monitor_test && (!ua_mkii_duplex || ua_mkii_panel_test ||
+				  mkii_capture_once || !mixer_mailbox || identify_only))
 		return -EINVAL;
 	if (mkii_test_bdf && strcmp(mkii_test_bdf, pci_name(pdev)))
 		return -ENODEV;
@@ -5246,6 +5340,10 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	    (device_create_file(&pdev->dev, &dev_attr_mkii_strips_stop) ||
 	     device_create_file(&pdev->dev, &dev_attr_mkii_strips_start)))
 		dev_warn(&pdev->dev, "cannot expose manual strip start, leaving strips idle\n");
+	else if (mkii_monitor_test && ua->mkii_test &&
+		 ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
+		 device_create_file(&pdev->dev, &dev_attr_mkii_monitor_step))
+		dev_warn(&pdev->dev, "cannot expose duplex monitor check\n");
 	return 0;
 
 err_ida:
@@ -5272,6 +5370,8 @@ static void ua_remove(struct pci_dev *pdev)
 	if (ua_mkii_panel_test) {
 		device_remove_file(&pdev->dev, &dev_attr_mkii_panel_mute);
 	} else if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII && ua_strips_wanted()) {
+		if (mkii_monitor_test)
+			device_remove_file(&pdev->dev, &dev_attr_mkii_monitor_step);
 		device_remove_file(&pdev->dev, &dev_attr_mkii_strips_start);
 		device_remove_file(&pdev->dev, &dev_attr_mkii_strips_stop);
 	}
