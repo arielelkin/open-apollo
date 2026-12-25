@@ -91,12 +91,14 @@ def stop(proc):
             proc.wait(timeout=4)
 
 
-def run(folder, jack, stack, stereo=None, *, capture=None, playback=None):
+def run(folder, jack, stack, stereo=None, *, capture=None, playback=None, idle_check=None):
     """Run a complete save, close, reopen and replay in a private graph.
 
     An optional capture context yields a growing 16-channel file after record
     has started. The optional playback consumer receives the sample-checked
-    stereo S32 blocks while Ardour rolls. No direct hardware discovery.
+    stereo S32 blocks while Ardour rolls. A supervisor can check its idle
+    endpoints during DAW startup, save and reopen. Check active endpoints
+    in the capture and playback callbacks. No direct hardware discovery.
     """
     if capture is None:
         if stereo is None:
@@ -123,12 +125,19 @@ def run(folder, jack, stack, stereo=None, *, capture=None, playback=None):
     def read(*args):
         return sp.check_output(args, cwd=folder, env=env, timeout=4, text=True)
 
-    def wait(check, timeout=15):
+    def wait(check, timeout=15, exiting=None):
         deadline = time.monotonic() + timeout
         while not check():
-            require(all(p.poll() is None for p in procs), 'child exited')
+            require(all(p.poll() is None for p in procs if p is not exiting), 'child exited')
             require(time.monotonic() < deadline, 'timeout waiting for ' + str(check))
+            if idle_check is not None:
+                idle_check()
             time.sleep(.15)
+
+    def check_log():
+        messages = log.read_text()
+        require('[ERROR]' not in messages and 'Failed to register port' not in messages,
+                'Ardour reported a session or port registration error')
 
     launch('pipewire', '-c', HERE / 'solo.conf')
     wait(lambda: (folder / 'pipewire-0').is_socket())
@@ -161,10 +170,12 @@ def run(folder, jack, stack, stereo=None, *, capture=None, playback=None):
     connect(False)
     (folder / 'start').touch()
     wait(lambda: 'TAKE_ACTIVE' in log.read_text())
+    check_log()
     stereo = pcm.feed(player, FRAMES, stereo=stereo, capture=capture)
     procs.remove(player)
     (folder / 'stop').touch()
-    require(daw.wait(timeout=15) == 0 and 'TAKE_SAVED' in log.read_text(),
+    wait(lambda: daw.poll() is not None, exiting=daw)
+    require(daw.returncode == 0 and 'TAKE_SAVED' in log.read_text(),
             'failed to save and close recording')
     procs.remove(daw)
     start, length = check_take(folder, stereo)
@@ -175,14 +186,22 @@ def run(folder, jack, stack, stereo=None, *, capture=None, playback=None):
     wait(lambda: 'TAKE_REOPENED' in log.read_text(), 35)
     replay = folder / 'replay.f32'
     diagnostics = folder / 'recorder.log'
-    recorder = launch('pw-record', *opts, '--format=f32', '-',
-                      stdout=stack.enter_context(replay.open('wb')),
-                      stderr=stack.enter_context(diagnostics.open('wb')))
-    connect(True)
-    (folder / 'play').touch()
+    recorder = None
+
+    def begin_replay():
+        nonlocal recorder
+        # Reference conversion can take seconds on a constrained CPU.
+        # Start recording the replay only once that preparation is done.
+        recorder = launch('pw-record', *opts, '--format=f32', '-',
+                          stdout=stack.enter_context(replay.open('wb')),
+                          stderr=stack.enter_context(diagnostics.open('wb')))
+        connect(True)
+        check_log()
+        (folder / 'play').touch()
+
     expected = pcm.deliver(replay, stereo, start,
                            lambda: daw.poll() is None and 'REPLAY_STOPPED' not in log.read_text(),
-                           playback)
+                           playback, begin=begin_replay)
     wait(lambda: 'REPLAY_STOPPED' in log.read_text(), seconds+10)
     require(recorder.poll() is None, 'pw-record failed')
     # pw-record on Ubuntu 24.04 exits with 1 on a requested SIGTERM.
@@ -193,8 +212,10 @@ def run(folder, jack, stack, stereo=None, *, capture=None, playback=None):
             'pw-record did not close cleanly: ' + diagnostics.read_text(errors='replace')[-500:])
     wait(lambda: 'TestIO:' not in read('pw-link', '-l'))
     (folder / 'disconnected').touch()
-    require(daw.wait(timeout=10) == 0 and 'REPLAY_COMPLETE' in log.read_text(),
+    wait(lambda: daw.poll() is not None, timeout=10, exiting=daw)
+    require(daw.returncode == 0 and 'REPLAY_COMPLETE' in log.read_text(),
             'replay failed')
+    check_log()
     offset, _ = check_audio(replay.read_bytes(), expected, 8)
     print('Exact stereo replay from reopened session, start frame', offset)
 

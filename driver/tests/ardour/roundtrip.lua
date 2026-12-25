@@ -1,9 +1,8 @@
 -- SPDX-License-Identifier: GPL-2.0-only
+-- ardour8-lua prepares and starts the chosen backend itself in both
+-- create_session and load_session. Starting it here first forces an
+-- extra JACK disconnect and re-registration of the transport ports.
 assert(AudioEngine:set_backend("JACK", "Ardour", ""))
-assert(AudioEngine:set_sample_rate(48000) == 0)
-assert(AudioEngine:start() == 0)
--- Give the new JACK client a cycle before registering the session ports.
-sleep(1)
 local function await(name)
     for i = 1, 50 do
         local f = io.open(arg[1] .. "/" .. name, "r")
@@ -16,6 +15,8 @@ if arg[2] == "replay" then
     local duration = assert(tonumber(arg[3]))
     assert(duration > 0 and duration <= 45)
     assert(load_session(arg[1] .. "/Twin", "Twin"))
+    assert(Session:nominal_sample_rate() == 48000)
+    assert(Session:sample_rate() == 48000)
     Session:goto_start()
     sleep(1)
     print("TAKE_REOPENED")
@@ -32,6 +33,8 @@ if arg[2] == "replay" then
 end
 assert(arg[2] == "record")
 assert(create_session(arg[1] .. "/Twin", "Twin", 48000))
+assert(Session:nominal_sample_rate() == 48000)
+assert(Session:sample_rate() == 48000)
 local track = Session:new_audio_track(2, 2, nil, 1, "Twin test", -1,
                                       ARDOUR.TrackMode.Normal, true):front()
 local function arm(value)

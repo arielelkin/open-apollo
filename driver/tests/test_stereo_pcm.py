@@ -48,6 +48,25 @@ def test_replay_checks_each_block_before_release(tmp_path):
         next(pcm.matching_replay(path, stereo, timeout=.01))
 
 
+def test_leading_silence_and_marker_boundary(tmp_path):
+    replay = tmp_path / "replay"
+    pad = array("f", [-0., 0.] * 11).tobytes()
+    silent = bytes(pcm.RATE*8)
+    marker = silent[:-8] + array("f", [0., .125]).tobytes()
+    replay.write_bytes(pad + marker)
+    assert b"".join(pcm.matching_replay(replay, marker, max_start=11)) == marker
+    with pytest.raises(RuntimeError, match="unexpected"):
+        next(pcm.matching_replay(replay, marker, max_start=10))
+    with pytest.raises(RuntimeError, match="silent replay marker"):
+        next(pcm.matching_replay(replay, silent))
+    replay.write_bytes(silent)
+    with pytest.raises(RuntimeError, match="marker not found"):
+        next(pcm.matching_replay(replay, marker, max_start=0))
+    replay.write_bytes(pad + marker[:-4] + array("f", [.25]).tobytes())
+    with pytest.raises(RuntimeError, match="mismatch"):
+        next(pcm.matching_replay(replay, marker))
+
+
 def test_pipe_failure():
     with tempfile.TemporaryFile() as output:
         with pytest.raises(RuntimeError, match="nonblocking"):
@@ -161,6 +180,41 @@ def test_delayed_first_capture_and_partial_replay(tmp_path):
     stereo[-1] = 1
     with pytest.raises(RuntimeError, match="aligned"):
         pcm.deliver(replay, stereo, 0, lambda: True)
+
+
+def test_replay_to_s32_extremes_and_partial_tail(tmp_path):
+    # Signed, 24-bit aligned samples survive both conversions exactly.
+    frames = pcm.RATE + 3
+    pair = array("i", [-2**31, 2**31 - 256, -256, 0, 256, -512])
+    stereo = pair * (frames // 3)
+    replay = tmp_path / "saved-track"
+    replay.write_bytes(array("f", (sample / 2**31 for sample in stereo)))
+    output = []
+    pcm.deliver(replay, stereo, 0, lambda: True, output.extend)
+    assert len(output[-1]) == 3 * 8
+    assert b"".join(output) == stereo.tobytes()
+
+
+def test_output_comes_from_replay_reader(monkeypatch, tmp_path):
+    # Give the reader a distinct signal so a copy from capture cannot pass.
+    events = []
+
+    def replay(*args, **kwargs):
+        events.append("read")
+        yield array("f", [.25, -.5]).tobytes()
+
+    monkeypatch.setattr(pcm, "matching_replay", replay)
+    output = []
+    def deliver(stereo):
+        pcm.deliver(tmp_path / "replay", stereo, 0, lambda: True, output.extend,
+                    begin=lambda: events.append("play"))
+
+    with pytest.raises(RuntimeError, match="aligned"):
+        deliver(array("i", [0, 1]))
+    assert not events
+    deliver(array("i", [256, 512]))
+    assert events == ["play", "read"]
+    assert output == [array("i", [1 << 29, -(1 << 30)]).tobytes()]
 
 
 def test_stalls_after_prefill(tmp_path):

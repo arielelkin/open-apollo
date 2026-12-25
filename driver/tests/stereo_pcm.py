@@ -139,7 +139,13 @@ def matching_replay(path, expected, *, timeout=10, max_start=7*RATE, block_timeo
     """
     require(len(expected) >= RATE*8 and len(expected) % 8 == 0, "short reference")
     marker = expected[:RATE*8]
-    require(any(memoryview(marker).cast("f")), "silent replay marker")
+
+    def first_signal(data):
+        samples = memoryview(data).cast("f")
+        return next((i // 2 * 8 for i, sample in enumerate(samples) if sample), None)
+
+    lead = first_signal(marker)
+    require(lead is not None, "silent replay marker")
     deadline = time.monotonic() + timeout
     with path.open("rb", buffering=0) as f:
         def read(size, *, partial=False):
@@ -155,18 +161,24 @@ def matching_replay(path, expected, *, timeout=10, max_start=7*RATE, block_timeo
                     break
             return bytes(data)
 
-        prefix = bytearray()
+        # A match must be preceded by silence. Find the first audible
+        # frame once, including when a read splits a frame. Do not search
+        # for a one-second pattern again on every recorder write.
+        scanned = 0
+        pending = b""
         while True:
-            # The marker may end in a partial block at the end of the file.
-            prefix.extend(read(BLOCK*8, partial=True))
-            if len(prefix) < len(marker):
-                continue
-            start = prefix.find(marker, max(0, len(prefix) - len(marker) - BLOCK*8))
-            if start >= 0:
-                require(start <= max_start*8 and start % 8 == 0 and not any(memoryview(prefix)[:start].cast("f")),
-                        "unexpected audio before replay")
+            pending += read(BLOCK*8, partial=True)
+            size = len(pending) // 8 * 8
+            found = first_signal(pending[:size])
+            if found is not None:
+                start = scanned + found - lead
+                require(0 <= start <= max_start*8, "unexpected audio before replay")
                 break
-            require(len(prefix) < (max_start+RATE)*8, "replay marker not found")
+            scanned += size
+            pending = pending[size:]
+            require(scanned <= max_start*8 + lead, "replay marker not found")
+        f.seek(start)
+        require(read(len(marker)) == marker, "unexpected audio or mismatch in replay marker")
         f.seek(start)
         for offset in range(0, len(expected), BLOCK*8):
             deadline = time.monotonic() + block_timeout
@@ -176,29 +188,34 @@ def matching_replay(path, expected, *, timeout=10, max_start=7*RATE, block_timeo
             yield data
 
 
-def deliver(path, stereo, start, rolling, playback=None):
-    """Release S32 only after matching the corresponding float32 replay."""
+def deliver(path, stereo, start, rolling, playback=None, *, begin=None):
+    """Convert the verified blocks from the reopened Ardour track to S32."""
     require(stereo.itemsize == 4 and stereo.typecode == "i" and
             all(not (x & 255) for x in stereo), "expected aligned S32 capture")
     expected = array("f", (x / 2**31 for x in stereo)).tobytes()
-    data = stereo.tobytes()
     released = 0
+    # Finish building the full reference before the live clock starts.
+    if begin is not None:
+        begin()
 
     def stream():
         nonlocal released
         blocks = matching_replay(path, expected, timeout=start/RATE + 10,
                                  max_start=start + 5*RATE)
         for chunk in blocks:
-            offset = released
-            if released + len(chunk) == len(data):
+            # matching_replay checked the bytes against the original LINE
+            # take. Convert the actual DAW output for the downstream sink.
+            samples = memoryview(chunk).cast("f")
+            output = array("i", (int(x * 2**31) for x in samples)).tobytes()
+            if released + len(chunk) == len(expected):
                 require(rolling(), "replay stopped before final block")
             released += len(chunk)
-            yield data[offset:released]
+            yield output
 
     if playback is not None:
         playback(stream())
     else:
         for _ in stream():
             pass
-    require(released == len(data), "playback ended early")
+    require(released == len(expected), "playback ended early")
     return expected
