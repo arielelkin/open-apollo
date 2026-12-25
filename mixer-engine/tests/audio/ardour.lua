@@ -1,0 +1,57 @@
+-- SPDX-License-Identifier: GPL-2.0-only
+-- Run the same setup hook as Ardour's New Session dialog, then check
+-- that the saved routing also works in a different Ardour process.
+local dir, action, template = arg[1], arg[2], arg[3]
+assert (AudioEngine:set_backend("JACK", "Ardour", ""))
+if action == "record" then
+    assert (create_session(dir .. "/Twin", "Twin", 48000))
+    function ardour(meta) assert (meta.type == "SessionInit") end
+    dofile (template)
+    factory()()
+    assert (not pcall(factory()), "template accepted a populated session")
+else
+    assert (action == "replay")
+    assert (load_session(dir .. "/Twin", "Twin"))
+end
+
+assert (Session:sample_rate() == 48000 and Session:get_tracks():size() == 1)
+local track
+for t in Session:get_tracks():iter() do track = t end
+local arm = track:rec_enable_control()
+sleep(1)
+assert (arm:get_value() == 0)
+assert (track:monitoring_control():get_value() == ARDOUR.MonitorChoice.MonitorDisk)
+Session:goto_start()
+if action == "record" then
+    arm:set_value(1, PBD.GroupControlDisposition.NoGroup)
+    sleep(1)
+    assert (arm:get_value() == 1)
+    Session:maybe_enable_record()
+end
+Session:request_roll(ARDOUR.TransportRequestSource.TRS_UI)
+sleep(1)
+if action == "record" then
+    assert (Session:actively_recording())
+    print ("RECORDING")
+    sleep(4)
+else
+    sleep(6)
+end
+Session:request_stop(false, false, ARDOUR.TransportRequestSource.TRS_UI)
+sleep(1)
+if action == "record" then
+    arm:set_value(0, PBD.GroupControlDisposition.NoGroup)
+    sleep(1)
+    Session:disable_record(false, true)
+    assert (Session:save_state("") == 0)
+end
+-- The command-line host can unregister JACK ports before unlinking them.
+-- Leave the saved connections intact and release only the live links.
+for i = 0, 1 do
+    track:input():nth(i):disconnect_all()
+    track:output():nth(i):disconnect_all()
+    Session:master_out():output():nth(i):disconnect_all()
+end
+sleep(1)
+close_session()
+print ("DONE " .. action)

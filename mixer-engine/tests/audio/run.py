@@ -327,22 +327,26 @@ def reject_invalid_playback(root):
         print("PASS reject", label, flush=True)
 
 
+def build(root):
+    # Exercise the checked-out sources even if a stale bridge is installed.
+    audio.BRIDGE = root / "oa-pw-duplex"
+    flags = shlex.split(sp.check_output(
+        ["pkg-config", "--cflags", "--libs", "libpipewire-0.3", "alsa"], text=True))
+    sp.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-std=gnu11",
+            ENGINE / "audio/duplex.c", ENGINE / "audio/pcm.c", *flags, "-o", audio.BRIDGE],
+           check=True)
+    so = root / "libasound_module_pcm_oafixture.so"
+    flags = shlex.split(sp.check_output(["pkg-config", "--cflags", "--libs", "alsa"], text=True))
+    sp.run(["cc", "-Wall", "-Wextra", "-Werror", "-fPIC", "-DPIC", "-shared",
+            HERE / "clock.c", *flags, "-o", so], check=True)
+
+
 def main():
     if os.geteuid() == 0 or not __debug__:
         sys.exit("Run unprivileged with Python checks enabled")
     with tempfile.TemporaryDirectory(prefix="oa-test-", dir="/tmp") as work:
         root = Path(work)
-        # Exercise the checked-out sources even if a stale bridge is installed.
-        audio.BRIDGE = root / "oa-pw-duplex"
-        flags = shlex.split(sp.check_output(
-            ["pkg-config", "--cflags", "--libs", "libpipewire-0.3", "alsa"], text=True))
-        sp.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-std=gnu11",
-                ENGINE / "audio/duplex.c", ENGINE / "audio/pcm.c", *flags, "-o", audio.BRIDGE],
-               check=True)
-        so = root / "libasound_module_pcm_oafixture.so"
-        flags = shlex.split(sp.check_output(["pkg-config", "--cflags", "--libs", "alsa"], text=True))
-        sp.run(["cc", "-Wall", "-Wextra", "-Werror", "-fPIC", "-DPIC", "-shared",
-                HERE / "clock.c", *flags, "-o", so], check=True)
+        build(root)
         reject_invalid_playback(root)
         for fault in (None, "start", "stall", "xrun", "gone", "panel", "watchdog",
                       "playback", "capture", "wireplumber", "pipewire", "bridge",

@@ -76,18 +76,55 @@ This mode leaves hardware controls read-only.
 [Supervised monitor changes](PANEL-MONITOR.md) use a separate driver
 gate and independent analog verification.
 
-Launch the desired application with the same user account. For example,
-with PipeWire JACK installed, run
+### Ardour
+
+The optional **Open Apollo stereo** template creates one unarmed stereo
+track in a new 48 kHz Ardour session. It connects LINE 1/2 to the track,
+the track to the stereo master, and the master to MON L/R. It selects
+**Disk** monitoring to avoid playing a second copy of the live inputs.
+It leaves other sessions and global monitoring preferences alone.
+
+With Ardour 8 closed, copy the template into its scripts directory.
+Use the versioned directory for your installation.
 
 ```sh
-python3 tools/oa-daemon-client.py audio "$DIR" pw-jack ardour8
+scripts="${XDG_CONFIG_HOME:-$HOME/.config}/ardour8/scripts"
+mkdir -p "$scripts"
+cp -i mixer-engine/ardour/open_apollo_stereo.lua "$scripts/"
 ```
 
-Select JACK in Ardour. Connect `oa_line` FL/FR to the two track inputs
-and the master L/R to `oa_monitor` FL/FR. Disable software input
-monitoring. Save and close the take, reopen it and play it back. Use
-`python3 tools/oa-daemon-client.py audio "$DIR" pw-link -l` to check the
-actual links. An app that hands off to an existing desktop process or
+With PipeWire JACK installed, launch Ardour in the private session.
+Use the name of the Ardour executable installed on your distribution.
+
+```sh
+python3 tools/oa-daemon-client.py audio "$DIR" pw-jack ardour
+```
+
+Choose **New Session → Open Apollo stereo** and select JACK. Check
+that the LINE 1-2 strip shows **Disk** and that both channels are
+connected before arming. Without the template, connect `oa_line` FL/FR
+to the track inputs and the master L/R to `oa_monitor` FL/FR manually.
+Check the actual links with
+`python3 tools/oa-daemon-client.py audio "$DIR" pw-link -l`.
+
+Arm LINE 1-2 and enable global record. Start transport, record a take,
+then stop, disarm and save. Close Ardour and launch it again with the
+same command. Reopen the session, return to the start and press Play.
+Verify both MON outputs on the recorder.
+
+To exercise the template without hardware, use the directory containing
+PipeWire's `libjack.so.0` as `JACK_DIR`. The test needs Ardour 8 with
+its Lua command-line host (`ardour8-lua` or set `ARDOUR_LUA`). It records
+a known stereo signal on simulated PCMs, reopens the project in another
+process and matches the saved audio and the ten-channel playback stream.
+
+```sh
+python3 mixer-engine/tests/audio/ardour.py "$JACK_DIR"
+```
+
+### Firefox
+
+An app that hands off to an existing desktop process or
 runs in a sandbox can ignore the selected session. For a separate native
 Firefox instance, create an empty profile directory, set `PROFILE` to its
 absolute path and use
@@ -95,6 +132,8 @@ absolute path and use
 ```sh
 python3 tools/oa-daemon-client.py audio "$DIR" firefox --no-remote --profile "$PROFILE"
 ```
+
+### Buffering and shutdown
 
 The graph uses 2,048-frame blocks at 48 kHz. Three silent periods give
 playback a head start while capture supplies the fourth period and then
