@@ -120,6 +120,67 @@ int main(void)
     csrc.build_and_run('\n'.join([PREFIX, *defs, helper, main]))
 
 
+def test_mkii_probe_modes_before_pci():
+    """Only valid mode combinations may proceed to identify or set up PCI."""
+    probe = csrc.extract(csrc.source('ua_core.c'), 'static int ua_probe(')
+    # Replace the first allocation and everything beyond it with a sentinel.
+    guards = csrc.between(probe, 'if (', 'ua = kzalloc(')
+    csrc.build_and_run(PREFIX + r'''
+#include <errno.h>
+static const char *mkii_test_bdf, *identify_only;
+static bool strips, ua_mkii_panel_test, ua_mkii_duplex, mkii_capture_once;
+static bool mkii_monitor_test, mixer_mailbox;
+static int touched;
+#define ua_strips_wanted() strips
+#define pci_name(pdev) (pdev)
+#define ua_identify_only(pdev) (++touched, 1)
+static int probe(const char *pdev)
+{
+''' + guards + r'''
+	touched++;
+	return 2;
+}
+
+int main(void)
+{
+	enum { PANEL = 16, ONCE = 32, DUPLEX = 64, MONITOR = 128 };
+	for (int flags = 0; flags < 256; flags++) {
+		mkii_test_bdf = flags & 1 ? "twin" : NULL;
+		identify_only = flags & 2 ? "twin" : NULL;
+		strips = flags & 4;
+		mixer_mailbox = flags & 8;
+		ua_mkii_panel_test = flags & PANEL;
+		mkii_capture_once = flags & ONCE;
+		ua_mkii_duplex = flags & DUPLEX;
+		mkii_monitor_test = flags & MONITOR;
+		bool allowed = false;
+		switch (flags & (PANEL | ONCE | DUPLEX | MONITOR)) {
+		case 0: /* regular probe or identify */
+			allowed = true;
+			break;
+		case PANEL:
+		case DUPLEX | MONITOR:
+			if (!mixer_mailbox)
+				break;
+			/* fall through */
+		case ONCE:
+		case DUPLEX:
+			allowed = mkii_test_bdf && strips && !identify_only;
+			break;
+		}
+		touched = 0;
+		assert(probe("twin") == (allowed ? (identify_only ? 1 : 2) : -EINVAL));
+		assert(touched == allowed);
+		if (mkii_test_bdf) {
+			touched = 0;
+			assert(probe("other") < 0 && !touched);
+		}
+	}
+	return 0;
+}
+''')
+
+
 def test_twin_mkii_startup_errors_stop_before_connect():
     init = csrc.extract(csrc.source('ua_core.c'), 'static int ua_dsp_init_and_load(')
     guard = init.index('if (warm_only && dsp_was_dead)')

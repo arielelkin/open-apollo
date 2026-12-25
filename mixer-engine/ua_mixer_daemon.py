@@ -5089,7 +5089,8 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
         except KeyboardInterrupt:
             pass
         return
-    if not args.no_hardware and isolated_panel_probe():
+    # Only an explicit USB selection can bypass PCIe detection here.
+    if not args.no_hardware and not (args.usb and hardware_usb) and isolated_panel_probe():
         parser.error("isolated Twin probe active, use --observe-panel CARD")
     native_enabled = bool(args.native_plugin_provider or args.native_plugin_bundles)
     if args.emulator_workers < 0:

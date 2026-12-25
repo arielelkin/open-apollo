@@ -230,13 +230,31 @@ def test_isolated_guard(monkeypatch, tmp_path):
         opening.assert_not_called()
 
 
-def test_daemon_rejects_normal_start(monkeypatch):
+@pytest.mark.parametrize("option", ["--preserve-hardware", "--usb"])
+def test_daemon_rejects_pci_fallback(monkeypatch, option):
     monkeypatch.setattr(daemon, "isolated_panel_probe", lambda: True)
+    if option == "--usb":
+        monkeypatch.setattr(daemon, "hardware_usb", None)
     monkeypatch.setattr(daemon, "make_backend", lambda *a: pytest.fail("opened test probe"))
-    monkeypatch.setattr(sys, "argv", ["daemon", "--preserve-hardware"])
+    monkeypatch.setattr(sys, "argv", ["daemon", option])
     with pytest.raises(SystemExit) as error:
         daemon.main()
     assert error.value.code == 2
+
+
+def test_isolated_pci_probe_allows_explicit_usb(monkeypatch):
+    class SelectedUSB(Exception):
+        pass
+
+    def select_usb(**kwargs):
+        raise SelectedUSB
+
+    monkeypatch.setattr(daemon, "isolated_panel_probe", lambda: True)
+    monkeypatch.setattr(daemon.hardware_usb, "HardwareUSB", select_usb)
+    monkeypatch.setattr(daemon, "HardwareBackend", lambda *a, **k: pytest.fail("PCI backend"))
+    monkeypatch.setattr(sys, "argv", ["daemon", "--usb"])
+    with pytest.raises(SelectedUSB):
+        daemon.main()
 
 
 @pytest.mark.parametrize("detached", [False, True])

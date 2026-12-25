@@ -187,7 +187,6 @@ int main(void)
 def test_panel_fences():
     core = csrc.source('ua_core.c')
     probe = csrc.extract(core, 'static int ua_probe(')
-    assert 'ua_mkii_duplex || mkii_capture_once || !mixer_mailbox' in probe
     assert probe.index('dev_attr_mkii_panel_mute') < probe.index('dev_attr_mkii_strips_start')
     dispatch = csrc.extract(core, 'static long ua_ioctl_dispatch(')
     assert dispatch.index('if (ua_mkii_panel_test || mkii_monitor_test)') < dispatch.index('switch (cmd)')

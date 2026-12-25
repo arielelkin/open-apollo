@@ -32,8 +32,6 @@ def test_duplex_monitor_gate_lifetime():
     assert 'module_param(mkii_monitor_test, bool, 0444)' in core
     assert 'DEVICE_ATTR_ADMIN_RW(mkii_monitor_step)' in core
     probe = csrc.extract(core, 'static int ua_probe(')
-    assert 'mkii_monitor_test && (!ua_mkii_duplex || ua_mkii_panel_test' in probe
-    assert probe.index('mkii_monitor_test && (!ua_mkii_duplex') < probe.index('ua_identify_only(')
     assert probe.index('dev_attr_mkii_strips_start') < probe.index('dev_attr_mkii_monitor_step')
     remove = csrc.extract(core, 'static void ua_remove(')
     assert remove.index('dev_attr_mkii_monitor_step') < remove.index('dev_attr_mkii_strips_stop')

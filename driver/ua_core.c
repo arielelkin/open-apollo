@@ -5030,13 +5030,17 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	bool intx;
 	int ret, devno;
 
-	if (ua_mkii_panel_test && (!mkii_test_bdf || !ua_strips_wanted() ||
-				   ua_mkii_duplex || mkii_capture_once || !mixer_mailbox || identify_only))
+	/* Reject incompatible tests before even the identify-only PCI path.
+	 * One-shot capture, duplex and the panel-only test are exclusive.
+	 */
+	if ((mkii_capture_once || ua_mkii_duplex || ua_mkii_panel_test) &&
+	    (!mkii_test_bdf || !ua_strips_wanted() || identify_only))
 		return -EINVAL;
-	if (ua_mkii_duplex && (!mkii_test_bdf || !ua_strips_wanted()))
+	if (mkii_capture_once && ua_mkii_duplex)
 		return -EINVAL;
-	if (mkii_monitor_test && (!ua_mkii_duplex || ua_mkii_panel_test ||
-				  mkii_capture_once || !mixer_mailbox || identify_only))
+	if (ua_mkii_panel_test && (ua_mkii_duplex || mkii_capture_once || !mixer_mailbox))
+		return -EINVAL;
+	if (mkii_monitor_test && (!ua_mkii_duplex || !mixer_mailbox))
 		return -EINVAL;
 	if (mkii_test_bdf && strcmp(mkii_test_bdf, pci_name(pdev)))
 		return -ENODEV;
