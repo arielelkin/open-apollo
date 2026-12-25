@@ -31,6 +31,25 @@ helper, leaves full mixer preferences alone and rejects `--writes`. A stale
 or disconnected observer hides the readings. The normal mixer and its
 artwork remain available without `--panel`.
 
+During an attended Linux [monitor check](../mixer-engine/PANEL-MONITOR.md),
+use the local port and socket supplied by the supervisor.
+
+```sh
+uaconsole --panel --engine "127.0.0.1:$PORT" --monitor-socket "$SOCKET"
+```
+
+An action appears only when the supervisor offers a change from the
+displayed level and mute state. Click once and wait for confirmation.
+Console keeps showing measured values while the daemon checks the panel
+and external recorder. A verification applies to that change only.
+The CLI shares the same single-use action. Use one client at a time.
+Closing Console cannot cancel an operation the supervisor has accepted.
+Keep the observer running until the client has displayed the last result.
+If the connection drops before Console sees both the receipt and live
+target, it treats the outcome as unknown even if the device has moved.
+If confirmation fails, stop and check the physical controls. Do not retry.
+Keep speakers and headphones disconnected throughout this test.
+
 ## Install
 
 ### From source (any distribution)

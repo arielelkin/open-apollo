@@ -884,7 +884,7 @@ impl App {
     /// Persists zoom, view mode, compact, the mixer's view state and the engine when they changed.
     fn save_settings(&mut self) {
         self.save_at = None;
-        if matches!(self.source, ModelSource::Panel(_)) {
+        if matches!(self.source, ModelSource::Panel(..)) {
             return;
         }
         let mut next = self.current_settings();
@@ -1212,7 +1212,7 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // Changed view state is written once it has been still for SAVE_DELAY.
         let now = Instant::now();
-        if matches!(self.source, ModelSource::Panel(_)) || self.current_settings().mixer == self.settings.mixer {
+        if matches!(self.source, ModelSource::Panel(..)) || self.current_settings().mixer == self.settings.mixer {
             self.save_at = None;
         } else if self.save_at.is_some_and(|t| now >= t) {
             self.save_settings();
@@ -1386,7 +1386,7 @@ impl App {
                 is_synthetic: false,
                 ..
             } if event.state == ElementState::Pressed => {
-                if matches!(self.source, ModelSource::Panel(_)) {
+                if matches!(self.source, ModelSource::Panel(..)) {
                     if let Some(cmd) = shortcut(&event.logical_key, event.physical_key, self.mods)
                         .filter(|cmd| cmd.panel_shortcut())
                     {

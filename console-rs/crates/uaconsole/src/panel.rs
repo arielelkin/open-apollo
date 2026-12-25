@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use engine_model::EngineMixer;
 use houston::{Appearance, ImageCache, Rect, Resources, Rgba};
-use rack::{Align, Assets, MixerModel, Ui, ViewState, WindowLayout};
+use rack::{Align, Assets, HitKind, MixerModel, Ui, ViewState, WindowLayout};
 use ua_engine::{MeterPaths, MeterReading, Store, Value, tapers};
 
 use crate::overlay::{OverlayStack, PlaceholderHook};
@@ -122,16 +122,17 @@ pub fn draw(ui: &mut Ui, mixer: &EngineMixer) {
     // false mute bit as an actual unmuted output at heartbeat expiry.
     let mon = mixer.monitor();
     let live = mixer.panel_live() && !mon.readout.is_empty() && mon.readout != "OFFLINE";
+    let control = mixer.panel_monitor_status();
     let name = if live { store.topology().device_name.as_deref().unwrap_or("Apollo") } else { "Apollo" };
     label(ui, Rect::new(73.0, 28.0, 600.0, 40.0), name, 23.0, TEXT, Align::Left);
     label(ui, Rect::new(684.0, 31.0, 246.0, 34.0),
-          if live { "LIVE    /    READ ONLY" } else { "OFFLINE" },
+          if !live { "OFFLINE" } else if control.is_some() { "LIVE    /    SUPERVISED" } else { "LIVE    /    READ ONLY" },
           12.0, if live { GREEN } else { AMBER }, Align::Right);
     if !live {
         label(ui, Rect::new(28.0, 227.0, 904.0, 52.0), "Offline", 32.0, TEXT, Align::Center);
         label(ui, Rect::new(28.0, 285.0, 904.0, 32.0),
-              "Waiting for a fresh front-panel reading from the local daemon.",
-              16.0, DIM, Align::Center);
+              control.unwrap_or("Waiting for a fresh front-panel reading from the local daemon."),
+              16.0, if control.is_some() { AMBER } else { DIM }, Align::Center);
         return;
     }
 
@@ -158,7 +159,17 @@ pub fn draw(ui: &mut Ui, mixer: &EngineMixer) {
     readout(ui, 494.0, 390.0, 412.0, "Mono", if mon.mono { "On" } else { "Off" }, TEXT);
     let dim = match mixer.monitor_options().dim { Some(true) => "On", Some(false) => "Off", None => "—" };
     readout(ui, 494.0, 428.0, 412.0, "Dim", dim, TEXT);
-    label(ui, Rect::new(28.0, 508.0, 904.0, 32.0),
-          "Front-panel readback     /     Meters in dBFS     /     Verify analog output independently",
-          14.0, DIM, Align::Left);
+    if let Some(status) = control {
+        label(ui, Rect::new(28.0, 508.0, 548.0, 32.0), status, 15.0, TEXT, Align::Left);
+        if let Some((id, action)) = mixer.panel_monitor_action() {
+            let r = Rect::new(604.0, 501.0, 328.0, 46.0);
+            ui.fill(r, GREEN);
+            label(ui, r, &action, 16.0, BASE, Align::Center);
+            ui.hit(r, id, HitKind::Tap);
+        }
+    } else {
+        label(ui, Rect::new(28.0, 508.0, 904.0, 32.0),
+              "Front-panel readback     /     Meters in dBFS     /     Verify analog output independently",
+              14.0, DIM, Align::Left);
+    }
 }

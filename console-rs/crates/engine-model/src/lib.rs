@@ -34,6 +34,7 @@ mod slots;
 mod surfaces;
 mod midi;
 mod correction;
+mod panel_monitor;
 
 pub use slots::{SlotInfo, SlotSource};
 
@@ -80,6 +81,7 @@ pub struct EngineMixer {
     live_meters: bool,
     panel: PanelMode,
     panel_only: bool,
+    monitor_client: Option<panel_monitor::Client>,
     taps: Vec<ControlId>,
     /// Plug-in name copied with the COPY modifier / insert menu, pasted into an empty slot.
     clipboard: Option<String>,
@@ -111,6 +113,7 @@ impl EngineMixer {
             live_meters: true,
             panel: PanelMode::Normal,
             panel_only: false,
+            monitor_client: None,
             taps: Vec::new(),
             clipboard: None,
             native_load_notice: None,
@@ -244,7 +247,8 @@ impl EngineMixer {
             }
             // The Store and the socket have independently configurable gates.
             self.store.set_engine_writes(false);
-            return engine || helper || previous != self.panel;
+            let monitor = self.poll_monitor();
+            return engine || helper || monitor || previous != self.panel;
         }
         let midi = self.poll_midi();
         let correction = self.poll_correction();
@@ -982,6 +986,10 @@ impl MixerModel for EngineMixer {
     }
 
     fn apply(&mut self, action: &Action) {
+        if self.panel_only {
+            self.apply_monitor(action);
+            return;
+        }
         // A read-only probe has no mix to edit. Avoid a local echo of
         // changes that would leave the panel showing a fictitious state.
         if self.panel_locked() {
