@@ -1,0 +1,390 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Synthetic panel and local sockets. No access to a physical PCM."""
+import asyncio
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from conftest import ENGINE_DIR
+import panel_audio as audio
+from panel_fixture import CLI, Panel
+import panel_readback
+import ua_mixer_daemon as daemon
+
+MAP = ENGINE_DIR.parent / "configs/pipewire/tests/twin-mkii-io_map-48k.txt"
+
+
+def state():
+    panel = Panel()
+    panel.state = (0, True)
+    return panel.poll()[0]
+
+
+@pytest.mark.parametrize("key,value", [
+    ("monitor_mute", False), ("monitor_level_raw", 1), ("altmon_selection", 1),
+    ("monitor_mono", True), ("monitor_dim", True), ("talkback_active", True),
+    ("preamp_0_hiz", True), ("preamp_1_link", True), ("preamp_0_link", True),
+    ("preamp_0_micline", False), ("preamp_1_micline", False),
+    ("preamp_0_48v", True), ("preamp_1_48v", True),
+])
+def test_bad_initial_panel(key, value):
+    with pytest.raises(ValueError):
+        audio.validate_panel({**state(), key: value}, initial=True)
+
+
+def test_running_panel():
+    sample = dict(state(), monitor_mute=False, monitor_level_raw=148)
+    audio.validate_panel(sample)
+    with pytest.raises(ValueError):
+        audio.validate_panel(dict(sample, monitor_level_raw=149))
+
+
+def test_device_checks(tmp_path, monkeypatch):
+    proc = tmp_path / "card5"
+    proc.mkdir()
+    (tmp_path / "MkII").symlink_to(proc)
+    (proc / "id").write_text("MkII")
+    (proc / "io_map").write_text(MAP.read_text())
+    (tmp_path / "mkii_duplex").write_text("Y")
+    flag = tmp_path / "mkii_monitor_test"
+    flag.write_text("N")
+    monkeypatch.setattr(panel_readback, "PARAMETER", tmp_path / "mkii_test_bdf")
+    monkeypatch.setattr(panel_readback, "ASOUND", tmp_path)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    source = SimpleNamespace(binding=lambda: 1, identity=1, path=proc / "mixer_state",
+                             last=time.monotonic())
+    observer = SimpleNamespace(last_panel=state(), source=source)
+    (tmp_path / "pcm_live_start").write_text("Y")
+    calls = []
+    monkeypatch.setattr(audio, "require_access", lambda *args: calls.append(args))
+    config = audio.device_config(observer, 5)
+    assert config.count('card "MkII" device 0') == 2 and calls == [(5, proc)]
+    source.last -= 2
+    with pytest.raises(ValueError, match="stale panel"):
+        audio.device_config(observer, 5)
+    source.last = time.monotonic()
+    (tmp_path / "pcm_live_start").write_text("N")
+    with pytest.raises(ValueError, match="pcm_live_start"):
+        audio.device_config(observer, 5)
+    (tmp_path / "pcm_live_start").write_text("Y")
+    flag.write_text("Y")
+    with pytest.raises(ValueError, match="monitor_test"):
+        audio.device_config(observer, 5)
+    flag.write_text("N")
+    (proc / "io_map").write_text(MAP.read_text().replace("48000", "44100"))
+    with pytest.raises(ValueError, match="channel map"):
+        audio.device_config(observer, 5)
+    for original, wrong in (("0x0902  MON R", "0x0901  MON L"),
+                            ("MIC/LINE/HIZ 2", "MIC/LINE/HIZ 1"),
+                            ("  ch  0  slot  0", "  ch  0  slot  1")):
+        (proc / "io_map").write_text(MAP.read_text().replace(original, wrong))
+        with pytest.raises(ValueError, match="stereo channel"):
+            audio.device_config(observer, 5)
+    source.path = tmp_path / "card6/mixer_state"
+    with pytest.raises(ValueError, match="wrong panel"):
+        audio.device_config(observer, 5)
+    source.identity = 2
+    with pytest.raises(ValueError, match="changed"):
+        audio.device_config(observer, 5)
+
+
+@pytest.mark.parametrize("card_id", ["", "0", "Apollo\n", 'MkII" }', "hw:1", "../x"])
+def test_card_name(card_id):
+    with pytest.raises(ValueError):
+        audio.alsa_config(card_id)
+
+
+def test_audio_requires_own_mode(monkeypatch):
+    def unexpected(*args):
+        pytest.fail("launched a session for invalid arguments")
+    monkeypatch.setattr(daemon, "observe_panel", unexpected)
+    for extra in (["--observe-panel", "1"], ["--no-hardware"], ["--host", "192.0.2.1"]):
+        monkeypatch.setattr(sys, "argv", ["daemon", "--stereo-session", "3", *extra])
+        with pytest.raises(SystemExit) as exc:
+            daemon.main()
+        assert exc.value.code == 2
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="session requires a desktop user")
+@pytest.mark.parametrize("reason", ["checked range", "stale panel"])
+def test_panel_loss_ends_session(tmp_path, monkeypatch, reason):
+    panel = Panel()
+    panel.state = (0, True)
+    panel.last = time.monotonic()
+    observer = daemon.PanelObserver(panel, 0, tmp_path)
+    runtime = tmp_path / "user"
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(os, "isatty", lambda fd: True)
+    monkeypatch.setattr(os, "tcgetpgrp", lambda fd: os.getpgrp())
+    events = []
+    monkeypatch.setattr(audio, "device_config", lambda *a: "fixture")
+
+    async def serve(folder, config, check, announce, *, card):
+        assert card == 3
+        check()
+        assert observer.server.is_serving()
+        announce(folder)
+        events.append("started")
+        try:
+            if reason == "stale panel":
+                panel.last -= 2
+                panel.stalled = True
+            else:
+                panel.state = (149, False)
+            while True:
+                await asyncio.sleep(.02)
+                check()
+        finally:
+            events.append("stopped")
+
+    async def test():
+        monkeypatch.setattr(audio, "serve", serve)
+        with pytest.raises(ValueError, match=reason):
+            await asyncio.wait_for(daemon._run_panel_observer(observer, 3), 5)
+        assert not observer.server.is_serving()
+        assert events == ["started", "stopped"]
+
+    asyncio.run(test())
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="session requires a desktop user")
+def test_cli_checks_server_and_scopes_client():
+    import tempfile
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory, \
+            socket.socket(socket.AF_UNIX) as native, socket.socket(socket.AF_UNIX) as pulse:
+        folder = Path(directory)
+        (folder / "pulse").mkdir()
+        for addr, sock in [("pipewire-0", native), ("pulse/native", pulse)]:
+            sock.bind(str(folder / addr))
+            sock.listen(5)
+        cmd = [sys.executable, "-B", CLI, "audio", directory, sys.executable, "-c",
+               'import os, sys; print(os.environ["PULSE_SERVER"], '
+               'os.environ["PIPEWIRE_RUNTIME_DIR"], sys.argv[1])', "two words"]
+
+        def launch():
+            return subprocess.run(cmd, capture_output=True, timeout=5, text=True)
+
+        ready = folder / "ready"
+        assert launch().returncode == 2
+        ready.write_text(str(os.getpid() + 1))
+        assert launch().returncode == 2
+        ready.write_text(str(os.getpid()))
+        before = os.environ.get("PULSE_SERVER")
+        assert launch().stdout == f"unix:{directory}/pulse/native {directory} two words\n"
+        assert os.environ.get("PULSE_SERVER") == before
+        # A shell script that writes a broken pipe must receive SIGPIPE
+        # just as it would when started without the CLI wrapper.
+        signal_cmd = cmd[:5] + ["/bin/sh", "-c", "kill -PIPE $$; exit 42"]
+        assert subprocess.run(signal_cmd, timeout=5).returncode == -signal.SIGPIPE
+        folder.chmod(0o755)
+        assert launch().returncode == 2
+
+
+def test_access_requires_desktop_exclusion(tmp_path):
+    supervisor = audio.Supervisor(tmp_path, lambda: None)
+    for result in ("ACP_IGNORE=1", "PULSE_IGNORE=1", "ACP_IGNORE=0\nPULSE_IGNORE=1",
+                   "ACP_IGNORE=1\nPULSE_IGNORE=0\nPULSE_IGNORE=1"):
+        supervisor.command = AsyncMock(return_value=result)
+        with pytest.raises(ValueError, match="desktop discovery"):
+            asyncio.run(supervisor.require_isolation(3))
+    supervisor.command = AsyncMock(return_value="ACP_IGNORE=1\nPULSE_IGNORE=1\n")
+    asyncio.run(supervisor.require_isolation(3))
+    supervisor.command.assert_awaited_once_with(
+        "/usr/bin/udevadm", "info", "-q", "property", "-p", "/sys/class/sound/card3")
+
+
+def test_progress_rejects_stale_or_reversed_periods(tmp_path, monkeypatch):
+    import struct
+    s = audio.Supervisor(tmp_path, lambda: None)
+    t = 10 ** 10
+    monkeypatch.setattr(audio, "boottime", lambda: t)
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with left, right:
+        s.channel = left
+        left.setblocking(False)
+        # No heartbeat until the bridge has entered its startup loop.
+        s.heartbeat()
+        right.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            right.recv(8)
+        t += 2_000_000_000
+        right.send(b"OA01")
+        right.send(struct.pack("=QQ", t-4, 4))
+        s.heartbeat()
+        assert s.periods == 4 and right.recv(8) == struct.pack("=Q", t+700_000_000)
+        right.send(struct.pack("=QQ", t-2, 3))
+        with pytest.raises(ValueError, match="invalid bridge"):
+            s.heartbeat()
+        t += 650_000_000
+        with pytest.raises(ValueError, match="stale"):
+            s.heartbeat()
+        right.send(struct.pack("=QQ", t-1, 4))
+        with pytest.raises(ValueError, match="stalled"):
+            s.heartbeat()
+
+
+@pytest.mark.parametrize("invalid", [
+    "format: S16_LE", "access: MMAP_INTERLEAVED", "channels: 2", "rate: 44100 (44100/1)",
+    "period_size: 1024", "buffer_size: 4096", "owner_pid   : 400", "state: XRUN",
+])
+def test_negotiated_params_and_owner(tmp_path, monkeypatch, invalid):
+    monkeypatch.setattr(panel_readback, "ASOUND", tmp_path)
+    players = {}
+    for side, channels in (("c", 16), ("p", 10)):
+        sub = tmp_path / "card2" / ("pcm0" + side) / "sub0"
+        sub.mkdir(parents=True)
+        players[side] = SimpleNamespace(pid=100 + channels)
+        (sub / "status").write_text(f"state: RUNNING\nowner_pid   : {players[side].pid}\n")
+        (sub / "hw_params").write_text(
+            "access: RW_INTERLEAVED\nformat: S32_LE\nsubformat: STD\n"
+            f"channels: {channels}\nrate: 48000 (48000/1)\nperiod_size: 2048\nbuffer_size: 8192\n")
+    audio.require_running(2, players)
+    for side in "cp":
+        sub = tmp_path / "card2" / ("pcm0" + side) / "sub0"
+        file = sub / ("status" if invalid.startswith(("owner", "state")) else "hw_params")
+        good = file.read_text()
+        field = invalid.split(":")[0]
+        file.write_text("\n".join(invalid if line.startswith(field) else line
+                                  for line in good.splitlines()))
+        with pytest.raises(ValueError, match="unexpected"):
+            audio.require_running(2, players)
+        file.write_text(good)
+
+
+def test_bad_handshake(tmp_path):
+    s = audio.Supervisor(tmp_path, lambda: None)
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with left, right:
+        s.channel = left
+        right.send(b"OA01extra")
+        with pytest.raises(ValueError, match="handshake"):
+            s.heartbeat()
+        assert not s.connected
+
+
+@pytest.mark.parametrize("bad", [
+    "transport 0", "period_irq 1", "owner_rec idle", "owner_play irq",
+    "rate 44100", "buffer_frames 4096", "fallbacks 1", "irq_dead 1", "stops 1",
+    "transport_gen 6", "elapsed_hrtimer_rec 118", "elapsed_hrtimer_play 112",
+    "elapsed_hrtimer_play ?", "elapsed_hrtimer_rec 123\nelapsed_hrtimer_rec 124",
+    "transport_gen 5 again",
+])
+def test_one_live_transport(tmp_path, monkeypatch, bad):
+    monkeypatch.setattr(panel_readback, "ASOUND", tmp_path)
+    proc = tmp_path / "card6"
+    proc.mkdir()
+    path = proc / "period_irq"
+    values = dict(transport=0, period_irq=0, owner_rec="idle", owner_play="idle",
+                  rate=48000, buffer_frames=8192, fallbacks=0, irq_dead=0, stops=0,
+                  transport_gen=4, elapsed_hrtimer_rec=100, elapsed_hrtimer_play=89)
+
+    def write():
+        path.write_text("".join(f"{key} {value}\n" for key, value in values.items()))
+
+    for key in ("stops", "fallbacks", "irq_dead"):
+        values[key] = 1
+        write()
+        with pytest.raises(ValueError, match=key):
+            audio.Transport(6)
+        values[key] = 0
+    write()
+    transport = audio.Transport(6)
+    values.update(transport=1, transport_gen=5, owner_rec="hrtimer", owner_play="hrtimer",
+                  elapsed_hrtimer_rec=118, elapsed_hrtimer_play=112)
+    write()
+    with pytest.raises(ValueError):
+        audio.Transport(6)
+    transport.advance()
+    values.update(elapsed_hrtimer_rec=124, elapsed_hrtimer_play=118)
+    key, value = bad.split(" ", 1)
+    values[key] = value
+    write()
+    with pytest.raises(ValueError):
+        transport.advance()
+
+
+def test_plain_observer_does_not_activate_audio(tmp_path):
+    observer = daemon.PanelObserver(Panel(), 0, tmp_path)
+    assert observer.audio_guard is None
+
+
+def test_stuck_pcm_does_not_hold_other_children(tmp_path, monkeypatch):
+    elapsed = 0
+
+    def wait(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    supervisor = audio.Supervisor(tmp_path, lambda: None)
+    supervisor.channel = Mock()
+    normal, late, stuck = (Mock(pid=i) for i in [51, 52, 53])
+    normal.poll.return_value = 0
+    late.poll.side_effect = lambda: -9 if late.kill.called else None
+    stuck.poll.return_value = None
+    stuck.terminate.side_effect = PermissionError
+    supervisor.jobs = [normal, late, stuck]
+    monkeypatch.setattr(audio.time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(audio.time, "sleep", wait)
+    with pytest.raises(ValueError, match=r"\[53\].*Do not stop"):
+        supervisor.stop()
+    supervisor.channel.close.assert_called_once()
+    for child in supervisor.jobs:
+        child.terminate.assert_called_once()
+    late.kill.assert_called_once()
+    stuck.kill.assert_called_once()
+    normal.kill.assert_not_called()
+    assert 2 <= elapsed < 2.1
+
+
+def test_native_tb2_period_history(tmp_path, monkeypatch):
+    """Cached counters from the same probe across two duplex sessions.
+
+    The middle two idle samples bracket a separate capture. Elapsed
+    counts accumulate across closes. A normal close leaves stops at zero.
+    """
+    monkeypatch.setattr(panel_readback, "ASOUND", tmp_path)
+    proc = tmp_path / "card6"
+    proc.mkdir()
+    snapshots = Path(__file__).with_name("audio") / "periods.txt"
+    names, *values = zip(*(line.split() for line in snapshots.read_text().splitlines()))
+
+    def select(index):
+        (proc / "period_irq").write_text("".join(
+            f"{k} {v}\n" for k, v in zip(names, values[index])))
+
+    for first in (0, 3):
+        select(first)
+        current = audio.Transport(6)
+        select(first+1)
+        current.advance()
+        select(first+2)
+        closed = audio.Transport(6)
+        assert closed.generation == current.generation + 1
+        assert all(x > y for x, y in zip(closed.periods, current.periods))
+
+
+def test_clocked_audio_session():
+    """Run the full private graph when the Ubuntu audio dependencies are present."""
+    if sys.platform != "linux" or os.geteuid() == 0:
+        pytest.skip("needs an unprivileged Linux user")
+    for tool in ("cc", "pkg-config", "pw-play", "pw-record", "pw-link", "pw-metadata",
+                 "pipewire", "wireplumber", "setpriv"):
+        if not shutil.which(tool):
+            pytest.skip(f"private stereo integration needs {tool}")
+    if (not Path("/usr/share/wireplumber/policy.conf").is_file() or
+            "0.4." not in subprocess.check_output(["wireplumber", "--version"], text=True)):
+        pytest.skip("private stereo integration needs WirePlumber 0.4 with policy.conf")
+    if subprocess.run(["pkg-config", "--exists", "alsa", "libpipewire-0.3"]).returncode:
+        pytest.skip("private stereo integration needs ALSA and PipeWire development files")
+    runner = Path(__file__).with_name("audio") / "run.py"
+    subprocess.run([sys.executable, "-B", runner], check=True, timeout=180)

@@ -37,6 +37,7 @@ import shutil
 import sys
 import threading
 import time
+import subprocess
 from pathlib import Path
 
 from protocol import (Command, parse_command, encode_response_bytes,
@@ -4767,6 +4768,7 @@ class PanelObserver(MixerDaemon):
         # No network request or ordinary --observe-panel run enables it.
         self.monitor = None
         self._panel_writers = set()
+        self.audio_guard = None
         self.last_panel = {}
         self.panel_meters = {}
         for path in state.all_paths():
@@ -4840,6 +4842,8 @@ class PanelObserver(MixerDaemon):
         if sample is None:
             return False
         values, (inputs, monitor) = sample
+        if self.audio_guard is not None:
+            self.audio_guard(values)
         self._sync_hw_readback(values, self.last_panel, topology=self.topology)
         self.last_panel = values
         if self.monitor is not None:
@@ -4892,12 +4896,16 @@ class PanelObserver(MixerDaemon):
             await asyncio.gather(server_task, return_exceptions=True)
 
 
-async def _run_panel_observer(observer):
+async def _run_panel_observer(observer, audio_card=None):
     """Stop through observe's cleanup path on a service manager's SIGTERM."""
     import signal
 
     loop = asyncio.get_running_loop()
-    task = asyncio.create_task(observer.observe())
+    if audio_card is None:
+        task = asyncio.create_task(observer.observe())
+    else:
+        import panel_audio
+        task = asyncio.create_task(panel_audio.run(observer, audio_card))
 
     stopping = False
 
@@ -4907,23 +4915,28 @@ async def _run_panel_observer(observer):
             stopping = True
             task.cancel()
 
-    loop.add_signal_handler(signal.SIGTERM, stop)
+    signals = [signal.SIGTERM]
+    if audio_card is not None:
+        signals.extend((signal.SIGINT, signal.SIGHUP, signal.SIGTSTP))
+    for sig in signals:
+        loop.add_signal_handler(sig, stop)
     try:
         await task
     except asyncio.CancelledError:
         pass
     finally:
-        loop.remove_signal_handler(signal.SIGTERM)
+        for sig in signals:
+            loop.remove_signal_handler(sig)
 
 
-def observe_panel(card, port):
+def observe_panel(card, port, stereo=False):
     import tempfile
     from panel_readback import Panel
 
     with tempfile.TemporaryDirectory(prefix="oa-observer-") as tmp:
         observer = PanelObserver(Panel(card), port, Path(tmp))
         log.warning("Read-only panel observer. Mixer defaults and DSP meters are unverified.")
-        asyncio.run(_run_panel_observer(observer))
+        asyncio.run(_run_panel_observer(observer, card if stereo else None))
 
 
 def main():
@@ -4970,6 +4983,9 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     hardware_mode.add_argument("--observe-panel", type=int, metavar="CARD",
                                help="Read cached Twin MkII DUO panel data only, on loopback. "
                                     "No hardware initialization, control writes or audio streams")
+    hardware_mode.add_argument("--stereo-session", type=int, metavar="CARD",
+                               help="Serve the panel and private 48 kHz audio for a prepared "
+                                    "Twin MkII DUO. H5 only, no speakers or headphones")
     hardware_mode.add_argument("--no-hardware", action="store_true",
                                help="Software-only mode (no hardware writes)")
     hardware_mode.add_argument("--require-hardware", action="store_true",
@@ -5059,14 +5075,16 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     parser.add_argument("--factory-presets-dir", type=Path,
                         help="Read-only factory .fxp/.uadchannel directory")
     args = parser.parse_args()
-    if args.observe_panel is not None:
-        if args.observe_panel < 0 or args.host not in (DEFAULT_HOST, "127.0.0.1"):
-            parser.error("--observe-panel requires a nonnegative card and loopback")
+    stereo = args.stereo_session is not None
+    if args.observe_panel is not None or stereo:
+        card = args.stereo_session if stereo else args.observe_panel
+        if card < 0 or args.host not in (DEFAULT_HOST, "127.0.0.1"):
+            parser.error("panel sessions require a nonnegative card and loopback")
         if args.port is not None and not 1 <= args.port <= 65535:
             parser.error("invalid observer port")
         try:
-            observe_panel(args.observe_panel, args.port or DEFAULT_PORT)
-        except (OSError, ValueError) as error:
+            observe_panel(card, args.port or DEFAULT_PORT, stereo)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
             parser.exit(1, f"Panel unavailable ({error})\n")
         except KeyboardInterrupt:
             pass

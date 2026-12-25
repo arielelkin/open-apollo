@@ -1,0 +1,356 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Run the foreground audio path on simulated ALSA devices only."""
+from array import array
+import asyncio
+from collections import Counter
+import contextlib
+import fcntl
+import math
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess as sp
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+ENGINE = HERE.parents[1]
+sys.path.insert(0, str(ENGINE))
+import panel_audio as audio
+
+CLI = ENGINE.parent / "tools/oa-daemon-client.py"
+RATE = 48000
+STEPS = (38473, -57559)
+# No hw, default, system ALSA configuration, udev monitor or network access.
+# The file plugin wraps a local clocked PCM matching the driver's constraints.
+PCM = """
+pcm.fixture { type oafixture }
+pcm.oa_input {
+    type file
+    slave.pcm fixture
+    infile "line.raw"
+    file "/dev/null"
+    format raw
+}
+pcm.oa_output {
+    type file
+    slave.pcm fixture
+    file "monitor.raw"
+    format raw
+}
+"""
+
+
+def waveform(rate, seed):
+    # Non-repeating asymmetric 24-bit values reveal dropouts, repeats, swaps
+    # and other changes that would go unnoticed with a constant signal.
+    return array("i", (((i * step + seed) % 8388608 - 4194304) * 256
+                       for i in range(rate) for step in STEPS))
+
+
+def converted(samples, source_rate, rate, scale):
+    """Track both independent sawtooth fundamentals through rate conversion."""
+    for channel in range(2):
+        x = samples[channel::2]
+        assert len(x) >= rate * .9, "short converted audio"
+        size = int(rate * .8)
+        first = (len(x) - size) // 2
+        x = x[first:first + size]
+        for side, step in enumerate(STEPS):
+            w = math.tau * step * source_rate / (8388608 * rate)
+            a = sum(v * math.sin(i*w) for i, v in enumerate(x))
+            b = sum(v * math.cos(i*w) for i, v in enumerate(x))
+            level = 2 * math.hypot(a, b) / (size * scale)
+            assert (.59 < level < .68 if side == channel else level < .04), (side, level)
+
+
+def lifecycle(folder, ready):
+    log = (folder / "pcm.calls").read_text().splitlines()
+    calls = Counter(log)
+    for direction in ("P", "C"):
+        for event in ("open", "params", "prepare", "start"):
+            n = calls[f"{direction} {event}"]
+            assert n == 1 if ready else n <= 1, calls
+    if ready:
+        late = (folder / "late-playback").exists()
+        assert (log.index("C prepare") < log.index("P prepare")) == late, log
+        spent = int((folder / "prefill.frames").read_text())
+        assert 0 <= spent < 8192 - 2048, f"late playback START at {spent} frames"
+
+
+def client_env(folder):
+    # Start on a different, empty runtime. The CLI must actually route us.
+    client = folder / "client"
+    client.mkdir(mode=0o700, exist_ok=True)
+    return dict(PATH="/usr/bin:/bin", HOME=str(client), XDG_RUNTIME_DIR=str(client),
+                PIPEWIRE_RUNTIME_DIR=str(client), ALSA_CONFIG_PATH=str(folder / "no-alsa.conf"))
+
+
+async def run_client(folder, operation, rate, count):
+    env = client_env(folder)
+    command = [sys.executable, "-B", CLI, "audio", folder, operation, "--format=s32",
+               "--rate=" + str(rate), "--channels=2", "--channel-map=FL,FR", "-"]
+    record = operation == "pw-record"
+    with (folder / f"capture-{count}").open("wb") as out:
+        p = await asyncio.create_subprocess_exec(*command, env=env, cwd=folder,
+            stdin=sp.DEVNULL if record else sp.PIPE, stdout=out if record else sp.DEVNULL)
+        try:
+            if record:
+                await asyncio.sleep(.2)
+                await run_client(folder, "pw-play", rate, f"play-{count}")
+                assert p.returncode is None
+                p.terminate()
+                assert await asyncio.wait_for(p.wait(), 3) in (0, 1)
+            else:
+                test = waveform(rate, 137)
+                # Give pw-play a complete quiet graph period to drain after the
+                # last active frame, including a non-period-aligned final write.
+                await asyncio.wait_for(p.communicate(test.tobytes() + bytes(4096*8)), 6)
+                assert p.returncode == 0
+        finally:
+            if p.returncode is None:
+                p.kill()
+                await p.wait()
+
+
+async def lose_client(folder, task, stall):
+    # Kill only our test stream. A stalled graph may stop the session,
+    # while a clean client disconnect must leave it running on silence.
+    output = folder / "monitor.raw"
+    initial = output.stat().st_size
+    with tempfile.TemporaryFile(dir=folder) as source:
+        source.write(waveform(RATE, 137).tobytes() * 5)
+        source.seek(0)
+        p = await asyncio.create_subprocess_exec(
+            sys.executable, "-B", CLI, "audio", folder, "pw-play", "--format=s32",
+            "--rate=48000", "--channels=2", "--channel-map=FL,FR", "-", stdin=source,
+            cwd=folder, env=client_env(folder))
+        try:
+            with output.open("rb") as sink:
+                sink.seek(initial)
+                until = time.monotonic() + 3
+                while not any(sink.read()):
+                    assert not task.done() and p.returncode is None and time.monotonic() < until
+                    await asyncio.sleep(.075)
+            if stall:
+                p.send_signal(signal.SIGSTOP)
+                await asyncio.sleep(.85)
+        finally:
+            if p.returncode is None:
+                p.kill()
+            await p.wait()
+    await asyncio.sleep(.7)
+    if stall and task.done():
+        assert isinstance(task.exception(), (ValueError, BrokenPipeError, ConnectionResetError))
+        return
+    assert not task.done(), "losing one client ended the audio session"
+    with output.open("rb") as sink:
+        sink.seek(-81920 * 4, os.SEEK_END)
+        assert not any(sink.read()), "non-silent output after client loss"
+
+
+async def steady(folder, task):
+    for i, rate in enumerate((RATE, 44100, RATE)):
+        await run_client(folder, "pw-record", rate, i)
+        if i == 1:
+            # Exercise a gap longer than the usual desktop idle timeout.
+            before = (folder / "monitor.raw").stat().st_size
+            await asyncio.sleep(7)
+            assert (folder / "monitor.raw").stat().st_size > before + 6*RATE*40
+        if task.done():
+            task.result()
+            raise AssertionError("session ended during a client change")
+        lifecycle(folder, True)
+
+
+def samples(folder):
+    expected = waveform(RATE, 923).tobytes()
+    for i in (0, 2):
+        data = (folder / f"capture-{i}").read_bytes()
+        # Recording can begin at any point in the repeating one-second input.
+        assert len(data) >= len(expected) and len(data) % 8 == 0, "short stereo recording"
+        index = (expected * 2).find(data[:256])
+        assert 0 <= index < len(expected) and index % 8 == 0, "remixed LINE channels"
+        want = (expected * (len(data)//len(expected) + 2))[index:index+len(data)]
+        assert data == want, f"LINE discontinuity during recording {i}"
+    converted(array("i", (folder / "capture-1").read_bytes()), RATE, 44100, 2**30)
+    output = array("i", (folder / "monitor.raw").read_bytes())
+    # Termination can interrupt the last pipe write. Verify every full frame.
+    assert len(output) >= RATE*10*10
+    assert all(not any(output[i::10]) for i in range(2, 10)), "unexpected playback lane"
+    assert min(output) >= -(1 << 25) and max(output) <= 1 << 25
+    playback = waveform(RATE, 137)
+    frame = array("i", [0]) * (10 * RATE)
+    for side in (0, 1):
+        frame[side::10] = array("i", (sample // 64 for sample in playback[side::2]))
+    pattern = frame.tobytes()
+    data = output.tobytes()
+    first, last = data.find(pattern), data.rfind(pattern)
+    assert first >= 0 and last-first > 7*RATE*40, "missing or remixed MON L/R"
+    assert first % 40 == last % 40 == 0 and data.count(pattern) == 2, "MON timing"
+    assert not any(data[:first]) and not any(data[last+len(pattern):]), "unexpected MON tail"
+    middle = array("i", data[first+len(pattern):last])
+    start = next(i for i, value in enumerate(middle) if value) // 10
+    end = len(middle)//10 - next(i for i, value in enumerate(reversed(middle)) if value)//10
+    assert len(middle)//10 - end >= 6*RATE, "expected silence across idle"
+    stereo = array("i", [0]) * (2*(end-start))
+    for side in (0, 1):
+        stereo[side::2] = middle[start*10+side:end*10:10]
+    converted(stereo, 44100, RATE, 2**24)
+
+
+async def trial(folder, plugins, fault):
+    ready = asyncio.Event()
+    frame = array("i", [2**28]) * (16 * RATE)
+    source = waveform(RATE, 923)
+    frame[0::16], frame[1::16] = source[0::2], source[1::2]
+    block = frame.tobytes()
+    with (folder / "line.raw").open("wb") as line:
+        for _ in range(22 if fault is None else 10):
+            line.write(block)
+
+    def check():
+        if (folder / "fault-panel").exists():
+            raise ValueError("injected panel change")
+
+    if fault == "start":
+        (folder / "fault-start").touch()
+    if fault in (None, "playback", "bridge", "panel"):
+        (folder / "late-playback").touch()
+    jobs = []
+    launch = audio.Supervisor.launch
+
+    def role(name, args):
+        if name != audio.BRIDGE:
+            return name
+        return args[0][2:] if args[0].startswith("--") else "bridge"
+
+    def track(owner, name, *args, **kw):
+        if role(name, args) == "bridge":
+            # Exercise partial transfer of both 128 KiB and 80 KiB periods.
+            for f in (kw["stdin"], kw["stdout"]):
+                fcntl.fcntl(f, fcntl.F_SETPIPE_SZ, 4096)
+        process = launch(owner, name, *args, **kw)
+        process.role = role(name, args)
+        jobs.append(process)
+        return process
+
+    async def session():
+        with patch.object(audio.Supervisor, "launch", track):
+            await audio.serve(folder, lambda: PCM, check, lambda path: ready.set(), plugins=plugins)
+
+    task = asyncio.create_task(session())
+    try:
+        until = time.monotonic() + 10
+        while not ready.is_set() and not task.done():
+            assert time.monotonic() < until, "startup timeout"
+            await asyncio.sleep(.1)
+        if fault != "start":
+            if task.done():
+                task.result()
+            assert ready.is_set()
+        if fault is None:
+            await steady(folder, task)
+        elif fault in ("client-kill", "client-stall"):
+            await lose_client(folder, task, fault == "client-stall")
+        else:
+            if fault == "watchdog":
+                # Deliberately stall only this test process. Check progress
+                # stopped before returning control to the supervisor.
+                time.sleep(1.3)
+                f = folder / "monitor.raw"
+                end = f.stat().st_size
+                time.sleep(.25)
+                assert end == f.stat().st_size, "bridge ran beyond its deadline"
+                bridge, = [p for p in jobs if p.role == "bridge"]
+                assert bridge.poll() is not None, "supervisor was required to stop the bridge"
+            elif fault in ("playback", "capture", "pipewire", "wireplumber", "bridge"):
+                child, = [p for p in jobs if p.role == fault and p.poll() is None]
+                child.terminate()
+            elif fault != "start":
+                (folder / f"fault-{fault}").touch()
+            try:
+                await asyncio.wait_for(asyncio.shield(task), 4)
+            except (BrokenPipeError, ConnectionResetError, ValueError) as exc:
+                if not task.done():
+                    raise
+                if fault == "panel":
+                    assert str(exc) == "injected panel change", exc
+                elif isinstance(exc, ValueError):
+                    assert ("exited during the session" in str(exc)
+                            or str(exc) in ("lost stereo bridge", "stalled playback")), exc
+                if fault in ("start", "stall", "xrun", "gone"):
+                    assert "P injected-" + fault in (folder / "pcm.calls").read_text().splitlines()
+                if fault.startswith("suspend-"):
+                    expected = fault[-1].upper() + " injected-suspend"
+                    assert expected in (folder / "pcm.calls").read_text().splitlines()
+            else:
+                raise AssertionError("missing fault report")
+            assert ready.is_set() == (fault != "start")
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+    assert all(p.returncode is not None for p in jobs), "session child left behind"
+    assert not (folder / "ready").exists()
+    lifecycle(folder, ready.is_set())
+    if fault is None:
+        samples(folder)
+    print("PASS", fault or "duplex across idle and rate changes", flush=True)
+
+
+def reject_invalid_playback(root):
+    """Malformed pipe data must stop before even a partial PCM transfer."""
+    for label, lane, value in (("loud", 0, 2**25+1), ("negative", 1, -(2**31)),
+                               ("extra", 9, 1), ("partial", 0, 0)):
+        folder = root / label
+        folder.mkdir(mode=0o700)
+        config = folder / "alsa.conf"
+        config.write_text("pcm.oa_output { type oafixture }\n")
+        (folder / "no-transfer").touch()
+        block = array("i", [0]) * (2048*10)
+        block[-10+lane] = value
+        data = block.tobytes()
+        if label == "partial":
+            data = data[:-1]
+        result = sp.run([audio.BRIDGE, "--playback"], input=data, timeout=4, cwd=folder,
+                        env=dict(HOME=str(folder), ALSA_CONFIG_PATH=str(config),
+                                 ALSA_PLUGIN_DIR=str(root)), stderr=sp.PIPE)
+        assert result.returncode == 1, result
+        calls = (folder / "pcm.calls").read_text().splitlines()
+        assert "P prepare" in calls and "P unexpected-transfer" not in calls, calls
+        assert "P start" not in calls
+        print("PASS reject", label, flush=True)
+
+
+def main():
+    if os.geteuid() == 0 or not __debug__:
+        sys.exit("Run unprivileged with Python checks enabled")
+    with tempfile.TemporaryDirectory(prefix="oa-test-", dir="/tmp") as work:
+        root = Path(work)
+        # Exercise the checked-out sources even if a stale bridge is installed.
+        audio.BRIDGE = root / "oa-pw-duplex"
+        flags = shlex.split(sp.check_output(
+            ["pkg-config", "--cflags", "--libs", "libpipewire-0.3", "alsa"], text=True))
+        sp.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-std=gnu11",
+                ENGINE / "audio/duplex.c", ENGINE / "audio/pcm.c", *flags, "-o", audio.BRIDGE],
+               check=True)
+        so = root / "libasound_module_pcm_oafixture.so"
+        flags = shlex.split(sp.check_output(["pkg-config", "--cflags", "--libs", "alsa"], text=True))
+        sp.run(["cc", "-Wall", "-Wextra", "-Werror", "-fPIC", "-DPIC", "-shared",
+                HERE / "clock.c", *flags, "-o", so], check=True)
+        reject_invalid_playback(root)
+        for fault in (None, "start", "stall", "xrun", "gone", "panel", "watchdog",
+                      "playback", "capture", "wireplumber", "pipewire", "bridge",
+                      "suspend-p", "suspend-c", "client-kill", "client-stall"):
+            path = root / (fault or "steady")
+            path.mkdir(mode=0o700)
+            asyncio.run(trial(path, root, fault))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,439 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""A foreground, private stereo session for an already prepared MkII DUO."""
+import asyncio
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import struct
+import subprocess
+import tempfile
+import time
+
+BRIDGE = Path(__file__).resolve().parent / "audio" / "oa-pw-duplex"
+
+
+def alsa_config(card_id):
+    if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,14}", card_id):
+        raise ValueError("expected an ALSA card ID")
+    return "".join(f'pcm.oa_{side} {{ type hw card "{card_id}" device 0 }}\n'
+                   for side in ("input", "output"))
+
+
+SERVER = """
+context.properties = {
+    core.daemon = true
+    core.name = pipewire-0
+    default.clock.rate = 48000
+    default.clock.quantum = 2048
+    default.clock.min-quantum = 2048
+    default.clock.max-quantum = 2048
+}
+context.spa-libs = {
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.* = support/libspa-support
+}
+context.modules = [
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-protocol-pulse args = {
+        server.address = [ "unix:native" ]
+        server.dbus-name = ""
+        pulse.min.req = 2048/48000
+        pulse.default.req = 2048/48000
+        pulse.min.quantum = 2048/48000
+    } }
+    { name = libpipewire-module-metadata }
+    { name = libpipewire-module-spa-node-factory }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-access }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-link-factory }
+    { name = libpipewire-module-session-manager }
+]
+context.objects = [
+    { factory = metadata args = { metadata.name = default } }
+    { factory = spa-node-factory args = {
+        factory.name = support.node.driver
+        node.name = Dummy-Driver
+        priority.driver = 20000
+    } }
+]
+"""
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def validate_panel(state, initial=False):
+    for i in range(2):
+        k = f"preamp_{i}_"
+        require(state[k + "micline"] and not state[k + "48v"] and not state[k + "link"],
+                "select both rear LINE inputs with stored phantom and LINK off")
+    require(not any(state[k] for k in ("preamp_0_hiz", "altmon_selection", "monitor_dim",
+                                        "monitor_mono", "talkback_active")), "unexpected routing")
+    require(state["monitor_level_raw"] <= 148, "monitor exceeds the checked range")
+    if initial:
+        require(state["monitor_mute"] and state["monitor_level_raw"] == 0,
+                "start muted at minimum, H5 only on MON L/R")
+
+
+def require_fresh(source):
+    # A busy observer can miss the poll that would report a stalled panel.
+    # Refuse the next launch or heartbeat even if that poll has not run yet.
+    require(0 <= time.monotonic() - source.last <= 1, "stale panel readback")
+
+
+def device_config(observer, card):
+    from panel_readback import ASOUND, PARAMETER
+    require(os.geteuid() != 0, "run the stereo session as your desktop user")
+    require(observer.source.binding() == observer.source.identity, "panel device changed")
+    for option, expected in (("mkii_duplex", "Y"), ("mkii_monitor_test", "N"),
+                             ("pcm_live_start", "Y")):
+        require(PARAMETER.with_name(option).read_text().strip() == expected,
+                f"need {option}={expected} on a prepared MkII DUO")
+    proc = ASOUND / f"card{card}"
+    require(observer.source.path == proc / "mixer_state", "wrong panel card")
+    fields = (proc / "io_map").read_text().splitlines()
+    for line in ("model\t\tApollo Twin MkII (device type 0x92)", "rate\t\t48000 Hz",
+                 "record: 16 ALSA channels, DMA frame 34 slots, S/PDIF mode",
+                 "playback: 10 ALSA channels, DMA frame 46 slots, S/PDIF mode"):
+        require(fields.count(line) == 1, "unexpected MkII channel map")
+    for header, first, second in (
+        ("record:", "0x0001  MIC/LINE/HIZ 1", "0x0002  MIC/LINE/HIZ 2"),
+        ("playback:", "0x0901  MON L", "0x0902  MON R"),
+    ):
+        rows = [i for i, line in enumerate(fields) if line.startswith(header)]
+        require(len(rows) == 1 and fields[rows[0]+1:rows[0]+3] ==
+                ["  ch  0  slot  0  " + first, "  ch  1  slot  1  " + second],
+                "unexpected stereo channel mapping")
+    # PCM open checks both live input strips and every mapped slot in the
+    # driver. Do not query dsp_state here, which would read DSP registers.
+    card_id = (proc / "id").read_text().strip()
+    config = alsa_config(card_id)
+    require((ASOUND / card_id).resolve(strict=True) == proc, "changed ALSA card ID")
+    require_access(card, proc)
+    require_fresh(observer.source)
+    validate_panel(observer.last_panel, initial=True)
+    return config
+
+
+def require_access(card, proc):
+    from panel_readback import SOUND
+    for name in (f"controlC{card}", f"pcmC{card}D0p", f"pcmC{card}D0c"):
+        node = Path("/dev/snd") / name
+        info = node.lstat()
+        require(stat.S_ISCHR(info.st_mode) and os.major(info.st_rdev) == 116 and
+                os.access(node, os.R_OK | os.W_OK), "missing authorized access to " + name)
+        require((SOUND / f"card{card}" / name / "dev").read_text().strip() ==
+                f"116:{os.minor(info.st_rdev)}", "wrong ALSA device for " + name)
+    for side in "pc":
+        require((proc / f"pcm0{side}" / "sub0/status").read_text().strip() == "closed",
+                "a PCM is already open")
+
+
+def require_running(card, players):
+    """ALSA may negotiate a different format, period or buffer than requested."""
+    from panel_readback import ASOUND
+    for side, channels in (("p", 10), ("c", 16)):
+        sub = ASOUND / f"card{card}" / f"pcm0{side}" / "sub0"
+        status = (sub / "status").read_text()
+        require(re.search(r"^state:\s+RUNNING$", status, re.M) and
+                re.search(rf"^owner_pid\s*:\s*{players[side].pid}$", status, re.M),
+                "unexpected PCM owner or state")
+        params = (sub / "hw_params").read_text().splitlines()
+        for key, expected in (("access", "RW_INTERLEAVED"), ("format", "S32_LE"),
+                              ("channels", str(channels)), ("rate", "48000 (48000/1)"),
+                              ("period_size", "2048"), ("buffer_size", "8192")):
+            require([v for v in params if v.startswith(key + ":")] == [key + ": " + expected],
+                    f"unexpected {key} on pcm0{side}")
+
+
+class Transport:
+    """Track one duplex start using cached driver counters, without register reads."""
+
+    def __init__(self, card):
+        from panel_readback import ASOUND
+        self.path = ASOUND / f"card{card}" / "period_irq"
+        self.generation, self.periods = self.read(False)
+
+    def read(self, running):
+        rows = [line.split() for line in self.path.read_text().splitlines()]
+        require(all(len(row) == 2 for row in rows), "malformed transport counters")
+        counters = dict(rows)
+        require(len(counters) == len(rows), "duplicate transport counter")
+        owner = "hrtimer" if running else "idle"
+        for key, value in (("transport", str(int(running))), ("period_irq", "0"),
+                           ("owner_rec", owner), ("owner_play", owner), ("rate", "48000"),
+                           ("buffer_frames", "8192"), ("fallbacks", "0"), ("irq_dead", "0"),
+                           ("stops", "0")):
+            require(counters.get(key) == value, f"unexpected transport status for {key}")
+        values = []
+        for key in ("transport_gen", "elapsed_hrtimer_rec", "elapsed_hrtimer_play"):
+            field = counters.get(key, "")
+            require(field.isdecimal(), f"missing or invalid {key}")
+            values.append(int(field))
+        return values[0], values[1:]
+
+    def advance(self):
+        generation, periods = self.read(True)
+        require(generation == self.generation + 1, "duplex transport restarted")
+        require(all(x > y for x, y in zip(periods, self.periods)), "stalled PCM period counter")
+        self.periods = periods
+
+
+def boottime():
+    return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+
+
+class Supervisor:
+    """Own only our private processes. Never reopen or recover the PCMs."""
+
+    def __init__(self, folder, check):
+        self.folder, self.check = folder, check
+        bus = f"unix:path={folder}/bus"
+        self.env = dict(PATH="/usr/bin:/bin", HOME=str(folder), XDG_RUNTIME_DIR=str(folder),
+                        WIREPLUMBER_CONFIG_DIR="/usr/share/wireplumber",
+                        PIPEWIRE_RUNTIME_DIR=str(folder), PIPEWIRE_REMOTE="pipewire-0",
+                        DBUS_SYSTEM_BUS_ADDRESS=bus, DBUS_SESSION_BUS_ADDRESS=bus,
+                        PULSE_CLIENTCONFIG=str(folder / "client.conf"),
+                        PULSE_RUNTIME_PATH=str(folder / "pulse"),
+                        PULSE_SERVER=f"unix:{folder}/pulse/native",
+                        ALSA_CONFIG_PATH=str(folder / "no-alsa.conf"))
+        self.jobs = []
+        self.channel = None
+        self.progress = self.stamp = 0
+        self.periods = -1
+        self.connected = False
+
+    def launch(self, *args, env=None, stdin=subprocess.DEVNULL, stdout=None, pass_fds=()):
+        self.check()
+        p = subprocess.Popen(["setpriv", "--pdeathsig=TERM", "--no-new-privs", "--", *args],
+                             env=env or self.env, cwd=self.folder, stdin=stdin, stdout=stdout,
+                             start_new_session=True, pass_fds=pass_fds)
+        self.jobs.append(p)
+        return p
+
+    def stop(self):
+        # Revoke the bridge first. A blocked PCM must never prevent the
+        # other processes from receiving their own stop signals.
+        if self.channel is not None:
+            self.channel.close()
+        pending = list(reversed(self.jobs))
+        for action in ("terminate", "kill"):
+            for p in pending:
+                try:
+                    getattr(p, action)()
+                except OSError:
+                    pass  # Only an observed exit counts as successful cleanup.
+            until = time.monotonic() + 1
+            while True:
+                pending = [p for p in pending if p.poll() is None]
+                if not pending or time.monotonic() >= until:
+                    break
+                time.sleep(.01)
+            if not pending:
+                return
+        raise ValueError(f"children still present {[p.pid for p in pending]}. "
+                         "PCM may be open. Do not stop strips or unload the driver")
+
+    def heartbeat(self):
+        if not self.connected:
+            try:
+                hello = self.channel.recv(5)
+            except BlockingIOError:
+                return
+            require(hello == b"OA01", "missing bridge handshake")
+            self.connected = True
+        self.channel.sendall(struct.pack("=Q", boottime() + 700_000_000))
+        while True:
+            try:
+                reply = self.channel.recv(17)
+            except BlockingIOError:
+                break
+            require(len(reply) == 16, "lost stereo bridge")
+            stamp, periods = struct.unpack("=QQ", reply)
+            require(self.stamp < stamp <= boottime() and periods >= self.periods,
+                    "invalid bridge status")
+            if periods > self.periods:
+                self.progress = stamp
+            self.periods, self.stamp = periods, stamp
+        if self.stamp:
+            require(boottime() - self.stamp < 600_000_000, "stale bridge status")
+        if self.periods > 0:
+            require(boottime() - self.progress < 500_000_000, "stalled playback")
+
+    async def tick(self):
+        await asyncio.sleep(.075)
+        self.check()
+        for p in self.jobs:
+            role = p.args[5] if p.args[4] == BRIDGE and p.args[5].startswith("--") else p.args[4]
+            require(p.poll() is None, f"{role} exited during the session")
+        if self.channel is not None:
+            self.heartbeat()
+
+    async def wait(self, test, what, timeout=6):
+        end = time.monotonic() + timeout
+        while not test():
+            require(time.monotonic() < end, what + " timed out")
+            await self.tick()
+
+    async def command(self, *args):
+        with tempfile.TemporaryFile(dir=self.folder) as buf:
+            p = self.launch(*args, stdout=buf)
+            self.jobs.remove(p)
+            try:
+                await self.wait(lambda: p.poll() is not None, args[0], timeout=3)
+                require(p.returncode == 0, f"{args[0]} failed")
+                buf.seek(0)
+                return buf.read().decode()
+            finally:
+                if p.poll() is None:
+                    self.jobs.append(p)
+
+    async def prepare(self):
+        path = self.folder
+        (path / "session.conf").write_text(SERVER)
+        (path / "client.conf").write_text("autospawn = no\n")
+        (path / "no-alsa.conf").touch()
+        # The private server has no SPA ALSA or device discovery factories.
+        # WirePlumber 0.4 on Ubuntu 24.04 provides policy as a separate unit.
+        require(Path("/usr/share/wireplumber/policy.conf").is_file() and
+                "0.4." in await self.command("wireplumber", "--version"),
+                "WirePlumber 0.4 with policy.conf required")
+        self.server = self.launch("pipewire", "-c", path / "session.conf")
+        await self.wait(lambda: (path / "pipewire-0").is_socket()
+                        and (path / "pulse/native").is_socket(), "private PipeWire startup")
+        self.launch("wireplumber", "-c", "policy.conf")
+        for key, name in (("sink", "oa_monitor"), ("source", "oa_line")):
+            await self.command("pw-metadata", "-n", "default", "0", "default.audio." + key,
+                               '{"name":"' + name + '"}', "Spa:String:JSON")
+
+    async def connect(self, capture, playback):
+        self.channel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with peer:
+            self.channel.setblocking(False)
+            self.launch(BRIDGE, str(peer.fileno()), stdin=capture, stdout=playback,
+                        pass_fds=(peer.fileno(),))
+        await self.wait(lambda: self.periods == 0, "stereo graph")
+        expected = {f"{node}:{port}_{side}" for side in ("FL", "FR")
+                    for node, port in (("oa_monitor", "playback"), ("oa_line", "capture"))}
+        require(expected.issubset((await self.command("pw-link", "-io")).splitlines())
+                and not (await self.command("pw-link", "-l")).strip(),
+                "unexpected stereo graph")
+
+    async def require_isolation(self, card):
+        # Use the normal supervised command loop. udevadm may take longer
+        # than a heartbeat and must not suspend panel or bridge monitoring.
+        info = await self.command("/usr/bin/udevadm", "info", "-q", "property", "-p",
+                                  f"/sys/class/sound/card{card}")
+        for key in ("ACP_IGNORE", "PULSE_IGNORE"):
+            require([v for v in info.splitlines() if v.startswith(key + "=")] == [key + "=1"],
+                    "isolate the raw card from desktop discovery first")
+
+    def start_pcm(self, config, writer, reader, plugins=None):
+        path = self.folder / "alsa.conf"
+        path.write_text(config)
+        env = dict(self.env, ALSA_CONFIG_PATH=str(path))
+        if plugins is not None:
+            env["ALSA_PLUGIN_DIR"] = str(plugins)
+        self.players = {}
+        self.players["p"] = self.launch(BRIDGE, "--playback",
+                                        env=env, stdin=reader, stdout=subprocess.DEVNULL)
+        self.players["c"] = self.launch(BRIDGE, "--capture", env=env, stdout=writer)
+
+
+async def serve(folder, config, check, announce, *, card=None, plugins=None):
+    """Expose the session only after both PCM data streams are flowing."""
+    require((card is None) != (plugins is None), "choose a prepared card or test plugins")
+    supervisor = Supervisor(folder, check)
+    with ExitStack() as cleanup:
+        cleanup.callback(supervisor.stop)
+        await supervisor.prepare()
+        with ExitStack() as pipes:
+            def pipe():
+                read, write = os.pipe()
+                return (pipes.enter_context(os.fdopen(read, "rb", buffering=0)),
+                        pipes.enter_context(os.fdopen(write, "wb", buffering=0)))
+
+            capture, writer = pipe()
+            reader, playback = pipe()
+            await supervisor.connect(capture, playback)
+            if card is not None:
+                await supervisor.require_isolation(card)
+                transport = Transport(card)
+            # Read the binding, panel and closed PCM state again immediately
+            # before launch. No asynchronous work between checks and open.
+            supervisor.start_pcm(config(), writer, reader, plugins)
+        await supervisor.wait(lambda: supervisor.periods >= 24, "duplex startup", timeout=4)
+        if card is not None:
+            require_running(card, supervisor.players)
+            transport.advance()
+            last_read = boottime()
+        check()
+        ready = folder / "ready"
+        cleanup.callback(ready.unlink, missing_ok=True)
+        ready.write_text(str(supervisor.server.pid))
+        announce(folder)
+        while True:
+            await supervisor.tick()
+            if card is not None and boottime() - last_read >= 250_000_000:
+                transport.advance()
+                last_read = boottime()
+
+
+async def run(observer, card):
+    """The panel owns the lifetime of the two ephemeral audio endpoints."""
+    announced = False
+    failure = None
+
+    def guard(state):
+        nonlocal failure
+        try:
+            validate_panel(state, initial=not announced)
+        except ValueError as exc:
+            failure = exc
+            raise
+
+    def check():
+        if failure is not None:
+            raise failure
+        if task.done():
+            task.result()
+            raise ValueError("panel observer stopped")
+        require(not observer.closing, "panel unavailable")
+        require(os.isatty(0) and os.tcgetpgrp(0) == os.getpgrp(), "need a foreground terminal")
+        require_fresh(observer.source)
+        guard(observer.last_panel)
+
+    def announce(folder):
+        nonlocal announced
+        check()
+        announced = True
+        print(f"Stereo session ready. H5 only. Run "
+              f"python3 tools/oa-daemon-client.py audio {folder} PROGRAM [ARGS ...]", flush=True)
+
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
+    require(runtime.is_absolute() and runtime.stat().st_uid == os.geteuid()
+            and stat.S_IMODE(runtime.stat().st_mode) == 0o700 and os.geteuid(),
+            "need your private desktop runtime directory")
+    observer.audio_guard = guard
+    task = asyncio.create_task(observer.observe())
+    try:
+        while not (observer.server and observer.server.is_serving() and observer.last_panel):
+            if task.done():
+                task.result()
+                raise ValueError("panel observer stopped")
+            await asyncio.sleep(.05)
+        check()
+        device_config(observer, card)
+        with tempfile.TemporaryDirectory(prefix="oa-stereo-", dir=runtime) as name:
+            await serve(Path(name), lambda: device_config(observer, card), check, announce,
+                        card=card)
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

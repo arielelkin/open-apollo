@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* One unprivileged ALSA process per direction. The only PCM names used here
+ * are in the daemon's private ALSA configuration. Never resume or reprepare
+ * after a transfer error, including ESTRPIPE. */
+#include "pcm.h"
+#include <alsa/asoundlib.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+static int configure(snd_pcm_t *pcm, bool capture)
+{
+    snd_pcm_hw_params_t *hw;
+    snd_pcm_sw_params_t *sw;
+    const unsigned channels = capture ? INPUTS : OUTPUTS;
+    int err;
+    snd_pcm_hw_params_alloca(&hw);
+    snd_pcm_sw_params_alloca(&sw);
+    /* hw_params prepares the stream once. Pin every negotiated dimension
+     * instead of rounding to the nearest values offered by a PCM. */
+    if ((err = snd_pcm_hw_params_any(pcm, hw)) < 0 ||
+        (err = snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED)) < 0 ||
+        (err = snd_pcm_hw_params_set_format(pcm, hw, SND_PCM_FORMAT_S32_LE)) < 0 ||
+        (err = snd_pcm_hw_params_set_channels(pcm, hw, channels)) < 0 ||
+        (err = snd_pcm_hw_params_set_rate(pcm, hw, RATE, 0)) < 0 ||
+        (err = snd_pcm_hw_params_set_period_size(pcm, hw, FRAMES, 0)) < 0 ||
+        (err = snd_pcm_hw_params_set_buffer_size(pcm, hw, RING)) < 0 ||
+        (err = snd_pcm_hw_params(pcm, hw)) < 0 || (err = snd_pcm_sw_params_current(pcm, sw)) < 0 ||
+        (err = snd_pcm_sw_params_set_avail_min(pcm, sw, FRAMES)) < 0 ||
+        (err = snd_pcm_sw_params_set_start_threshold(pcm, sw, capture ? 1 : RING)) < 0 ||
+        (err = snd_pcm_sw_params_set_stop_threshold(pcm, sw, RING)) < 0 ||
+        (err = snd_pcm_sw_params(pcm, sw)) < 0)
+        return err;
+    return 0;
+}
+
+static int pipe_block(bool capture, int32_t *data)
+{
+    size_t size = FRAMES * (capture ? INPUTS : OUTPUTS) * sizeof(*data);
+    char *ptr = (char *)data;
+    while (size) {
+        ssize_t n = capture ? write(STDOUT_FILENO, ptr, size) : read(STDIN_FILENO, ptr, size);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return n < 0 ? -errno : -EPIPE;
+        ptr += n;
+        size -= (size_t)n;
+    }
+    if (!capture) {
+        /* Recheck the whole period at the final handoff, before sending
+         * even one frame. All other output lanes must stay silent. */
+        const int32_t cap = (INT64_C(1) << 31) / CLIP_DIVISOR;
+        for (size_t i = 0; i < FRAMES * OUTPUTS; i++) {
+            if (i % OUTPUTS < 2 ? data[i] > cap || data[i] < -cap : data[i] != 0)
+                return -ERANGE;
+        }
+    }
+    return 0;
+}
+
+static int pcm_block(snd_pcm_t *pcm, bool capture, int32_t *data)
+{
+    snd_pcm_uframes_t count = FRAMES;
+    while (count) {
+        snd_pcm_sframes_t n =
+            capture ? snd_pcm_readi(pcm, data, count) : snd_pcm_writei(pcm, data, count);
+        if (n == -EAGAIN) {
+            int ready = snd_pcm_wait(pcm, 500);
+            if (ready <= 0)
+                return ready ? ready : -ETIMEDOUT;
+            continue;
+        }
+        if (n < 0)
+            return (int)n;
+        if (!n || (snd_pcm_uframes_t)n > count)
+            return -EIO;
+        data += n * (capture ? INPUTS : OUTPUTS);
+        count -= (snd_pcm_uframes_t)n;
+    }
+    return 0;
+}
+
+int run_pcm(bool capture)
+{
+    const char *name = capture ? "oa_input" : "oa_output";
+    static int32_t block[FRAMES * INPUTS];
+    snd_pcm_t *pcm = NULL;
+    int err = snd_pcm_open(&pcm, name, capture ? SND_PCM_STREAM_CAPTURE : SND_PCM_STREAM_PLAYBACK,
+                           SND_PCM_NONBLOCK | SND_PCM_NO_AUTO_RESAMPLE | SND_PCM_NO_AUTO_CHANNELS |
+                               SND_PCM_NO_AUTO_FORMAT | SND_PCM_NO_SOFTVOL);
+    if (err >= 0) {
+        err = configure(pcm, capture);
+        while (err >= 0) {
+            err = capture ? pcm_block(pcm, true, block) : pipe_block(false, block);
+            if (err >= 0)
+                err = capture ? pipe_block(true, block) : pcm_block(pcm, false, block);
+        }
+        snd_pcm_drop(pcm);
+        snd_pcm_close(pcm);
+    }
+    fprintf(stderr, "%s stopped (%s)\n", name, snd_strerror(err));
+    return EXIT_FAILURE;
+}

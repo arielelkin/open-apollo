@@ -5,6 +5,7 @@
     oa-daemon-client.py panel --meters --watch       display input and output bars
     oa-daemon-client.py monitor --socket PATH level DB   accept a supervised MON level
     oa-daemon-client.py monitor --socket PATH mute on    accept a supervised MON mute
+    oa-daemon-client.py audio DIR PROGRAM [ARGS ...]   run an app on private stereo I/O
     oa-daemon-client.py set PATH VALUE     set a control, print the echo
     oa-daemon-client.py get PATH           print the value at PATH
     oa-daemon-client.py watch [--for SECONDS] PATH...   subscribe, print pushes
@@ -34,6 +35,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import socket
 import struct
 import sys
@@ -416,6 +418,42 @@ def cmd_monitor(conn: Conn, args) -> int:
     return 1
 
 
+def launch_audio(folder, program):
+    """Select a running local session only for this process and its children."""
+    from pathlib import Path
+    from stat import S_IMODE
+
+    path = Path(folder)
+    uid = os.geteuid()
+    if (uid == 0 or not path.is_absolute() or path.resolve(strict=True) != path
+            or path.stat().st_uid != uid or S_IMODE(path.stat().st_mode) != 0o700):
+        raise ValueError("use the private directory printed by --stereo-session")
+    ready = path / "ready"
+    pid = int(ready.read_text())
+    for address in ("pipewire-0", "pulse/native"):
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.settimeout(1)
+            peer.connect(str(path / address))
+            creds = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            if struct.unpack("3i", creds)[:2] != (pid, uid):
+                raise ValueError("audio server changed")
+    if int(ready.read_text()) != pid:
+        raise ValueError("stereo session ended")
+    env = dict(os.environ, PIPEWIRE_RUNTIME_DIR=folder, PIPEWIRE_REMOTE="pipewire-0",
+               PULSE_RUNTIME_PATH=str(path / "pulse"), PULSE_SERVER=f"unix:{path}/pulse/native",
+               PULSE_CLIENTCONFIG=str(path / "client.conf"), PULSE_SINK="oa_monitor",
+               PULSE_SOURCE="oa_line", ALSA_CONFIG_PATH=str(path / "no-alsa.conf"),
+               JACK_DEFAULT_SERVER="pipewire-0", JACK_NO_START_SERVER="1",
+               PIPEWIRE_LATENCY="2048/48000")
+    # Python ignores SIGPIPE. A program started from a shell normally
+    # receives the default disposition, including in its own pipelines.
+    saved = signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    try:
+        os.execvpe(program[0], program, env)
+    finally:
+        signal.signal(signal.SIGPIPE, saved)
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(
         description="open-apollo mixer daemon client (set / get / watch)")
@@ -444,7 +482,20 @@ def main(argv=None) -> int:
     mon.add_argument("--socket", required=True, help="private session socket")
     mon.add_argument("operation", choices=("level", "mute"))
     mon.add_argument("value", help="level in dB or mute on/off")
+    audio = sub.add_parser("audio", help="run an app on a local --stereo-session",
+                           description="Start a new app instance. For Firefox, use "
+                                       "--no-remote --profile DIR with a dedicated profile.")
+    audio.add_argument("directory")
+    audio.add_argument("program", nargs=argparse.REMAINDER)
     args = p.parse_args(argv)
+    if args.verb == "audio":
+        if not args.program:
+            p.error("audio needs a program to run")
+        try:
+            launch_audio(args.directory, args.program)
+        except (ValueError, OSError) as exc:
+            p.exit(2, f"Cannot launch on the local stereo session ({exc})\n")
+        return 0
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         p.error("--timeout must be positive and finite")
     if args.verb in ("get", "set") and (

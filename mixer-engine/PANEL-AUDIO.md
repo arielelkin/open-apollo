@@ -1,0 +1,117 @@
+# A private 48 kHz session for the Twin MkII DUO
+
+This opt-in path gives selected applications two LINE inputs and MON L/R.
+It keeps one duplex transport running across app starts, pauses, idle
+periods and client sample rate changes. The existing daemon serves panel
+readback to Console and the CLI at the same time. It leaves the desktop
+PipeWire service, sound defaults and other Apollo models alone.
+
+The software tests use clocked simulated PCMs. **Keep powered speakers
+and headphones disconnected.** For a physical check, use only a padded
+recorder on MON L/R, with monitoring and phantom off and no return cable.
+The Apollo can mix live inputs into MON independently of host playback.
+
+## Prerequisites
+
+* The tested software environment is Ubuntu 24.04, PipeWire 1.0.5 and
+  WirePlumber 0.4 with its separate `policy.conf`. Building needs a C
+  compiler, make, pkg-config, libpipewire-0.3-dev and libasound2-dev.
+  Runtime tools include PipeWire and its Pulse module, WirePlumber, udev
+  and setpriv.
+* For hardware use, first prepare the
+  [isolated duplex driver](../driver/TWIN-MKII-EXPERIMENTAL.md#duplex-mode)
+  with both input strips live, `pcm_live_start=1` and
+  `mkii_monitor_test=0`. Use the default hrtimer path (`period_irq=0`).
+  Keep the raw card out of desktop discovery using
+  `ACP_IGNORE=1` and `PULSE_IGNORE=1`. The desktop user needs authorized
+  access to the prepared card's control and both PCM nodes. The session
+  does not grant access, load modules, upload DSP code or change routing
+  on the Apollo.
+* Use rear LINE 1/2 with both stored MIC phantom settings off, LINK,
+  ALT, DIM and MONO off and the Hi-Z jack empty. Start muted at minimum.
+  Stay at the terminal and keep the wiring and power unchanged. Keep a
+  sleep inhibitor active from driver preparation through driver removal.
+  Do not suspend, hibernate or disconnect Thunderbolt.
+
+## Build and test without hardware
+
+From the checkout root, as a normal user, run
+
+```sh
+make -C mixer-engine/audio oa-pw-duplex
+python3 mixer-engine/tests/audio/run.py
+```
+
+The test builds a fresh bridge and a temporary ALSA plugin. It supplies
+only file-backed devices. The simulated clock advances from prepare so
+the test can measure startup headroom in both join orders. It checks
+the exact 48 kHz stereo sequence before and after idle, 44.1 kHz conversion
+in both directions, silent unused outputs and shutdown on injected faults.
+The same test runs from pytest when these dependencies are present.
+
+## Use the existing apps
+
+For an attended test on an already prepared card, replace `N` with its
+ALSA card number and leave the daemon in the foreground.
+
+```sh
+python3 mixer-engine/ua_mixer_daemon.py --stereo-session N
+```
+
+In another terminal, set `DIR` to the private directory printed when
+both streams are running. Check the two inputs and MON with either client.
+
+```sh
+python3 tools/oa-daemon-client.py panel --observer --meters --watch
+uaconsole --panel
+```
+
+After the ready message, with only the padded H5 connected to MON L/R,
+select MONITOR and check mute separately. Raise the level slowly
+while muted. Stay at or below −22 dB (raw 148) and check the readback
+before unmuting. Watch both H5 inputs. Mute and stop if a level or a
+route is unexpected. The daemon stops on a reading above this ceiling.
+It cannot limit a physical knob movement or mute the device on failure.
+This mode leaves hardware controls read-only.
+[Supervised monitor changes](PANEL-MONITOR.md) use a separate driver
+gate and independent analog verification.
+
+Launch the desired application with the same user account. For example,
+with PipeWire JACK installed, run
+
+```sh
+python3 tools/oa-daemon-client.py audio "$DIR" pw-jack ardour8
+```
+
+Select JACK in Ardour. Connect `oa_line` FL/FR to the two track inputs
+and the master L/R to `oa_monitor` FL/FR. Disable software input
+monitoring. Save and close the take, reopen it and play it back. Use
+`python3 tools/oa-daemon-client.py audio "$DIR" pw-link -l` to check the
+actual links. An app that hands off to an existing desktop process or
+runs in a sandbox can ignore the selected session. For a separate native
+Firefox instance, create an empty profile directory, set `PROFILE` to its
+absolute path and use
+
+```sh
+python3 tools/oa-daemon-client.py audio "$DIR" firefox --no-remote --profile "$PROFILE"
+```
+
+The graph uses 2,048-frame blocks at 48 kHz. Three silent periods give
+playback a head start while capture supplies the fourth period and then
+clocks the graph. This buffering adds latency. A full-scale app signal is
+attenuated by a factor of 64 before MON playback. All eight other playback
+lanes remain zero. This limit applies only to samples sent from the host.
+Audio capture runs continuously while the session is open. The daemon
+stores no recording.
+
+Close the apps, mute MON, turn it down and stop the daemon with Ctrl+C.
+The session ends on a failed endpoint, a stalled audio clock, a transport
+restart or stale panel data. A blocked application can stall the entire
+graph and interrupt a take. The ALSA workers stop on transfer errors,
+including an XRUN or suspend, without recovery or a second prepare.
+On failure, mute MON, inspect the driver and confirm both PCMs are
+closed before any separate strip teardown. The driver counts stops and
+fallbacks since module load. A nonzero count or a dead IRQ blocks a new
+session until the fault has been investigated and the driver reloaded.
+If the device state is uncertain, leave cabling and power unchanged and
+avoid forced removal.

@@ -104,6 +104,11 @@ Playback release clears the output ring. The last close stops the
 transport and both PCM handles must close before strip teardown.
 A prepare failure blocks subsequent prepares for this probe.
 
+On a prepared DUO, the [private stereo session](../mixer-engine/PANEL-AUDIO.md)
+lets the existing daemon and CLI share one duplex transport across
+selected PipeWire, PulseAudio and JACK clients. Its software tests run
+without an Apollo. The hardware results below used separate test tools.
+
 ### Native Thunderbolt 2 duplex results
 
 On the Twin MkII DUO, two 20-second ALSA runs shared one cold strip
