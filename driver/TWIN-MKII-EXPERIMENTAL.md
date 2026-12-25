@@ -226,6 +226,35 @@ audio before or after the take fails the test. The session and audio
 are temporary. This exercises the application path without measuring
 physical DMA timing or clock drift between devices.
 
+### Firefox pause and resume
+
+This Linux test needs a standalone Firefox executable, a C compiler,
+Python 3, PipeWire with its Pulse protocol module, and the PipeWire CLI
+tools. Use an ordinary user account. Replace the last argument with the
+absolute path to Firefox.
+
+```sh
+systemd-run --user --pipe --collect --wait --working-directory="$PWD" \
+  -p 'RestrictAddressFamilies=AF_UNIX AF_NETLINK' -p NoNewPrivileges=yes \
+  -p SystemCallArchitectures=native \
+  python3 -B driver/tests/firefox_roundtrip.py /opt/firefox/firefox
+```
+
+Firefox runs headless with a new profile and a generated stereo WAV.
+The test refuses to start with internet sockets available. A private
+PipeWire server links both browser channels to a virtual sink. The
+page pauses the media element twice for two seconds and checks that
+playback time stays still while the output clock keeps running.
+
+The test checks every playing interval at the original 16-bit precision.
+It requires digital silence in both pauses and reports any skipped or
+repeated source frames at resume. The maximum accepted change is 128
+frames at each resume, about 2.7 ms at 48 kHz. A mismatch within a
+playing interval fails the test. The complete browser recording,
+including silence, is attenuated and mapped to channels 1 and 2 of
+the ten-channel PCM stream. The host fixture checks all 46 device slots
+and verifies that STOP clears the ring. This test opens no Apollo device.
+
 ### Playback lifecycle
 
 On the Twin MkII, STOP and SUSPEND block new playback writes and schedule

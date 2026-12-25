@@ -252,6 +252,58 @@ static void cycle(int round)
 		for (int c = 0; c < P; ++c)
 			assert(!bus[f][c] && !cpu[f][c]);
 }
+/* Feed the actual ten-channel PCM copy path from an isolated desktop
+ * application. Check the device image after every transfer, including
+ * ring wrap and a final partial block, and verify STOP silences both.
+ */
+static int desktop(const char *count)
+{
+	char *end;
+	unsigned long frames = strtoul(count, &end, 10);
+	if (!frames || frames > 48000 * 3600UL || *end ||
+	    strspn(count, "0123456789") != strlen(count))
+		return 2;
+	ua.mkii_test = true;
+	assert(!ua_pcm_prepare(&play));
+	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+	drain();
+	int status = 0;
+	for (unsigned long t = 0; t < frames; ) {
+		int n = min(frames - t, 1920UL);
+		size_t bytes = n * sizeof(*src);
+		if (fread(src, 1, bytes, stdin) != bytes) {
+			status = 3;
+			break;
+		}
+		for (int i = 0; i < n; ++i) {
+			for (int c = 0; c < OUT; ++c) {
+				int32_t v = src[i][c];
+				if ((v & 255) || v > (1 << 25) || v < -(1 << 25) ||
+				    (c >= 2 && v))
+					status = 4;
+			}
+		}
+		if (status)
+			break;
+		assert(!copy(&play, t % N, n, 0));
+		for (int i = 0; i < n; ++i) {
+			u32 expected[P] = { src[i][0], src[i][1] };
+			assert(!memcmp(bus[(t+i) % N], expected, sizeof(expected)));
+		}
+		t += n;
+	}
+	if (!status && (getchar() != EOF || ferror(stdin)))
+		status = 5;
+	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
+	drain();
+	assert(!ua_pcm_hw_free(&play));
+	for (int f = 0; f < N; ++f)
+		for (int c = 0; c < P; ++c)
+			assert(!cpu[f][c] && !bus[f][c]);
+	free(a->mkii_prefill);
+	return status;
+}
+
 int main(int argc, char **argv)
 {
 	struct pci_dev pci = {};
@@ -269,6 +321,8 @@ int main(int argc, char **argv)
 	a->io_map_active = a->rec_debug_done = true;
 	a->chan_map[0] = (struct ua_chan_map){ IN, { /* record */ } };
 	a->chan_map[1] = (struct ua_chan_map){ OUT, { /* playback */ } };
+	if (argc == 3 && !strcmp(argv[1], "desktop"))
+		return desktop(argv[2]);
 	if (argc == 2 && !strcmp(argv[1], "prefill")) {
 		/* Shared transport is running for capture. Model three laps
 		 * before START and a caller that abandons its prefill.

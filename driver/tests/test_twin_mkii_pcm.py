@@ -2,6 +2,7 @@
 """Exercise the actual PCM callbacks against separate CPU and device ring images."""
 from pathlib import Path
 import re
+import struct
 import subprocess
 import tempfile
 import csrc
@@ -30,6 +31,35 @@ def program():
 
 def test_twin_pcm():
     csrc.build_and_run(program(), threads=True, extra=('-Wno-unused-parameter',))
+
+
+def build_desktop(folder):
+    src, exe = folder / 'desktop.c', folder / 'desktop'
+    src.write_text(program())
+    subprocess.run([csrc.CC, '-std=gnu11', '-pthread', '-O2', str(src),
+                    '-o', str(exe)], check=True, timeout=60)
+    return exe
+
+
+def test_desktop(tmp_path):
+    exe = build_desktop(tmp_path)
+
+    def send(frames, data):
+        return subprocess.run([exe, 'desktop', str(frames)], input=data, timeout=10).returncode
+
+    def frame(l, r, other=0):
+        return struct.pack('<iii28x', l, r, other)
+
+    limit = 1 << 25
+    pair = frame(limit, -limit)
+    sequence = b''.join(frame((i+1)*256, -(i+2)*256) for i in range(12007))
+    assert send(12008, pair + sequence) == 0
+    assert send(0, b'') == send(-1, b'') == send('2x', b'') == 2
+    assert send(1, pair[:-1]) == 3
+    assert send(1, pair + b'0') == 5
+    for bad in (frame(limit+256, 0), frame(0, -limit-256),
+                frame(0, 0, 256), frame(1, 0)):
+        assert send(1, bad) == 4
 
 
 def test_abandoned_prefill():

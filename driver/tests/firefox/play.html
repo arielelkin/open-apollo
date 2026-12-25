@@ -1,0 +1,68 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Apollo stereo transport check</title>
+<script src="audio.js"></script>
+<script>
+"use strict";
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+function gate() {
+  // The host creates linked.js only after checking both sink links.
+  if (window.linked) return Promise.resolve();
+  return new Promise(resolve => {
+    const script = document.createElement('script');
+    script.src = "linked.js?" + Date.now();
+    script.onload = script.onerror = resolve;
+    document.head.appendChild(script);
+  }).then(() => sleep(150)).then(gate);
+}
+async function run() {
+  window.dump("OA page\n");
+  const ctx = new AudioContext({sampleRate: 48000});
+  if (ctx.sampleRate !== 48000) throw Error("wrong context rate");
+  const audio = new Audio(URL.createObjectURL(new Blob([pcm], {type: "audio/wav"})));
+  const node = ctx.createMediaElementSource(audio);
+  node.connect(ctx.destination);
+  // Keep the output clock running while the media element is paused.
+  const silence = ctx.createConstantSource();
+  silence.offset.value = 0;
+  silence.connect(ctx.destination);
+  silence.start();
+  await ctx.resume();
+  // Wait for startup work to subside before testing the media clock.
+  let stable = 0;
+  while (stable < 3) {
+    const now = performance.now(), clock = ctx.currentTime;
+    await sleep(3000);
+    const elapsed = (performance.now() - now) / 1000;
+    stable = Math.abs(ctx.currentTime - clock - elapsed) < .06 ? stable + 1 : 0;
+  }
+  window.dump("OA ready\n");
+  await gate();
+  const events = [];
+  for (const name of ["playing", "pause", "ended", "error"])
+    audio.addEventListener(name, () => {
+      events.push(name);
+      window.dump("OA event " + name + " " + audio.currentTime + " at " + ctx.currentTime + "\n");
+    });
+  await audio.play();
+  for (const at of [3, 7]) {
+    while (audio.currentTime < at && !audio.error && !audio.ended) await sleep(20);
+    audio.pause();
+    const pos = audio.currentTime, wall = performance.now(), clock = ctx.currentTime;
+    await sleep(2000);
+    const drift = ctx.currentTime - clock - (performance.now() - wall) / 1000;
+    if (ctx.state !== "running" || Math.abs(drift) > .1)
+      throw Error("output clock stalled during pause " + drift);
+    if (!audio.paused || audio.currentTime !== pos || pos < at || pos > at + .5)
+      throw Error("unexpected pause at " + pos);
+    window.dump("OA paused " + pos + "\n");
+    await audio.play();
+  }
+  while (!audio.ended && !audio.error) await sleep(30);
+  await sleep(400);
+  if (audio.error || events.join(" ") !== "playing pause playing pause playing pause ended")
+    throw Error(events.join(" "));
+  window.dump("OA complete " + events.join(" ") + "\n");
+}
+run().catch(e => window.dump("OA failure " + e + "\n"));
+</script>
