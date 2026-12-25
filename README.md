@@ -157,38 +157,24 @@ inputs. It requires explicit setup after a cold start. Tests on native
 Thunderbolt 2 verified both PCM start orders using separate input and
 playback tones.
 
-An Apollo Twin MkII DUO connected directly to a MacBookPro11,3 over native
-Thunderbolt 2 enumerated on Ubuntu 24.04.5 LTS (kernel 7.0.0-31-generic),
-in both the live and installed systems. It appeared as PCI `1a00:0002`
-with subsystem `1a00:000d`. On the installed system the driver identified
-public type `0x12`, device type `0x92` and two DSPs. Firmware `0x090f8d84`
-reported 34 input and 46 output DMA slots before DSP startup.
-On kernel `7.0.0-56-generic` with the mixer DSP already running, a 48 kHz
-ALSA duplex test returned distinct left and right tones on the internal
-monitor channels. Capture continued after playback closed and the last
-second was silent. The [captured channel map](configs/pipewire/tests/twin-mkii-io_map-48k.txt)
-shows 10 ALSA playback channels and 16 capture channels in S/PDIF mode.
-With input strips disabled, both LINE channels returned exact zeros
-throughout a six-second recording, even at 37 and 39 dB of gain with
-activity on the CH2 input meter. The internal monitor reference was present.
-Only hardware recording slots 26 and 27 had any nonzero samples.
-After an Apollo power cycle with the driver unloaded, the device returned
-at the same PCI address. Both DSPs connected from cold (initial boot words
-`0x00001c03` and `0x00000003`). A three-second capture with all analog
-cables removed and uploads disabled completed at 48 kHz with no xruns.
-A separate warm playback test sent one low tone and two higher pulses
-on the MON pair. The listener heard the pattern through the headphone
-output with the headphones off their ears. Two subsequent 30-second
-browser playback runs used a temporary PipeWire-to-ALSA bridge at 48 kHz.
-A Zoom H5 received audio from the rear MONITOR pair in the first run.
-The listener heard quiet music through headphones with MONITOR muted in
-the second. Both runs completed without xruns. The bridge attenuated the
-signal by 30 dB and is separate from the driver. A third 30-second
-run verified automatic Firefox routing to the temporary stereo output
-selected in Ubuntu Sound settings. A longer listening attempt stopped
-after about 12 seconds when the laptop hit the test harness temperature
-limit. Physical left/right separation and LINE OUT 3/4 remain unverified.
-The subsystem ID alone does not establish the model.
+A later [20-minute test](driver/TWIN-MKII-EXPERIMENTAL.md#extended-playback-and-physical-outputs)
+on a MacBookPro11,3 started capture first and checked the internal MON
+return during playback. An external recorder on MONITOR L/R detected
+all 300 repetitions of the stereo phrase. The long run did not check
+LINE content. In a separate test at one knob setting, pressing MUTE
+reduced peaks below −82 dBFS at the padded recorder inputs. Keep powered
+speakers and headphones disconnected during experiments. Analog timing,
+fault transients, headphone separation and LINE OUT 3/4 remain unverified.
+
+The tested unit enumerated on Ubuntu 24.04.5 LTS as PCI `1a00:0002` with
+subsystem `1a00:000d`, public type `0x12`, device type `0x92` and two DSPs.
+The subsystem ID alone does not establish the model. Firmware `0x090f8d84`
+reported 34 input and 46 output DMA slots. The [captured channel map](configs/pipewire/tests/twin-mkii-io_map-48k.txt)
+shows 16 ALSA capture and 10 playback channels in S/PDIF mode. In a warm
+run without input strips, both LINE channels recorded exact zeros despite
+front-panel meter activity. LINE capture worked after a cold start with
+DSP setup. Several settings differed between runs. The experimental
+driver does not install a desktop route automatically.
 
 Check for a PCI endpoint with `lspci -nnk -d 1a00:0002` before installing.
 With no endpoint the driver has nothing to bind to. A community tester

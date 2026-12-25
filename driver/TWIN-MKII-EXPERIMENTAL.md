@@ -130,6 +130,62 @@ of external LINE tones. The internal playback returns measured -36.0
 to -35.9 dBFS across 111 one-second windows per run. The same separation,
 clipping, playback tail and DSP teardown checks passed.
 
+### Extended playback and physical outputs
+
+A later build with staged playback (driver revision `dbfec68`) ran on the
+same DUO and MacBookPro11,3, Ubuntu 24.04.5, kernel `7.0.0-56-generic`,
+firmware `0x090f8d84`. The two strips used locally extracted UAD 12.0.0
+modules. Capture opened first and ran for 1,210 seconds. Playback sent
+a four-second stereo phrase 300 times between two one-second pads of
+silence. Both ALSA clients completed with fatal xrun handling enabled.
+The transport generation stayed at one, with 28,360 capture and 28,173
+playback timer callbacks and no fallbacks. DSP stop, release and normal
+driver removal completed. The long run checked the monitor return.
+LINE content was checked separately in shorter recordings.
+
+| Measurement | Result |
+| --- | --- |
+| Internal MON return, ALSA capture channels 2 and 3 | L minus R matched the source difference exactly over 57,600,000 frames at one fixed offset. An identical error on both channels would cancel. |
+| Physical MONITOR L/R into a Zoom H5 | Both channels matched all 300 stereo envelopes. The highest recorded sample was −51.66 dBFS. |
+| H5 timing against the source | All 9,600 selected 100 ms windows matched the designated reference channel. The check excluded 2,400 quiet windows. Relative drift was about 50 ppm. |
+| H5 idle peaks | Below −68 dBFS on both channels during the measured startup and shutdown windows. |
+
+The H5 recorded before driver insertion through three seconds after
+removal. The idle windows ran from the beginning of that recording to
+just before playback opened, and from after playback closed to the end.
+The H5 pads and gain settings were the same for the long run and mute
+test. These checks exclude power cycling and injected faults.
+
+A shorter attempt ended when the H5 timing estimate shifted by about 32
+samples over 0.4 seconds. The internal difference still matched through
+the event. The cause remains unknown. In the complete run, 65 successive
+timing estimates differed by more than four samples, with a maximum
+change of six. The H5 and interface ran on separate clocks.
+
+Separate physical tests measured about 11 dB of attenuation on both
+outputs when turning down MON. With the knob held at raw 148, pressing
+MUTE changed the decoded mute flag from 0 to 1 and reduced H5 peaks
+below −82 dBFS. On unmute the flag returned to 0. Both pilot levels returned
+within 0.01 dB of their original values on unmute. The H5 inputs had
+their 20 dB pads engaged. These are recorder measurements only. They
+establish neither absolute connector voltage nor protection against
+fault transients. Software mute and level writes remain unverified.
+
+An earlier warm test used a temporary PipeWire bridge with 30 dB of
+digital attenuation. A Zoom H5 received browser audio on MONITOR L/R.
+A listener heard quiet audio through headphones on a separate pass with
+MON muted. Firefox followed the temporary stereo sink selected in Ubuntu
+Sound settings. These were 30-second trials. A longer desktop attempt
+stopped at the laptop's temperature limit. Headphone channel separation
+and LINE OUT 3/4 remain unverified.
+
+A separate 20-second analog take sent music from the Mac headphone
+output to both rear LINE inputs. After driver removal, Ardour 8 recorded
+the captured pair via a private PipeWire graph. All 960,000 stereo frames
+matched at 24-bit precision on replay and again after reopening the saved
+session. Live recording into Ardour and DAW playback to MONITOR remain
+to be tested.
+
 ## Software qualification
 
 Run these commands from the repository root with the Twin disconnected or
@@ -185,7 +241,7 @@ The test does not guarantee immediate hardware mute. Before using a new
 build, repeat the two open orders with independent recording of MON L/R
 through startup, playback, idle and shutdown. Keep speakers disconnected
 and inspect channel identity, peaks, dropouts, repeated tails and the
-teardown receipt. The hardware results above refer to the earlier build.
+teardown receipt. The 20- and 120-second duplex results predate these changes.
 
 ### Inspecting the front panel from Linux
 
@@ -249,10 +305,10 @@ no data. Other mixer controls may show template defaults. Meters and raw
 levels cannot qualify a physical output. Close clients and stop the observer
 before removal. A separate observer run does not qualify audio.
 
-The MON fields expose the existing driver's raw word 2 interpretation
-for comparison with the physical panel. They need validation on this
-model. An older build reports MON unavailable. These values cannot
-establish speaker level or provide a safety interlock. The experimental
+The MON fields expose the driver's raw word 2 interpretation. The physical
+test above corroborates the mute transition at one level. The complete
+level taper remains uncalibrated. An older build reports MON unavailable.
+These values cannot establish speaker level or provide a safety interlock. The experimental
 mode skips ALSA mixer registration. Input switching, phantom, mute and
 level changes still require the front panel.
 
@@ -267,15 +323,14 @@ python3 tools/drive/run.py tools/drive/scripts/twin-panel.txt --panel-fixture --
 
 ### Current limits on studio use
 
-A later run of the playback cleanup changes reached the end of the
-120-second capture-first round. Its LINE channels failed the pilot check.
-The host temperature guard stopped the playback-first round after the
-54-second checkpoint. Both streams closed. A separate guarded teardown
-confirmed two stops, five releases and normal removal. In sampled windows
-the internal monitor returns carried the expected signals at about
-−36 dBFS. An external recorder provided no usable corresponding pilots.
-Neither the source of the missing LINE signals nor the analog output
-level was established. Keep powered monitors disconnected.
+An early validation missed the LINE pilots. The temperature guard also
+interrupted a playback-first round after the 54-second check. After
+correcting the input wiring, both orders on the staged build (`dbfec68`)
+passed 24-second runs with 20 seconds of overlap. One-second windows
+confirmed the distinct 997 and 1499 Hz LINE inputs, internal MON pilots
+and the external H5 signals in both orders. Only capture-first ran for
+20 minutes. The [earlier timing shift](#extended-playback-and-physical-outputs)
+remains unexplained. Keep powered monitors disconnected.
 
 The host prefill test models an already running capture stream. In the
 earlier build a prefilled frame reached the simulated device on three
@@ -284,8 +339,9 @@ a separate host buffer. START schedules a worker to publish the buffer
 under the DMA write lock. Until then further writes update the staged
 copy. Reprepare discards old data. STOP cancels pending publication or
 queues cleanup if publication already began. An already running transport
-may advance during worker scheduling and the copy. Start latency, first
-samples and stop timing need physical verification before studio use.
+may advance during worker scheduling and the copy. The long run used
+silent padding. Start latency, first-sample behavior without padding
+and stop timing still need physical verification.
 
 If a silence fill cannot acquire the DMA lock during experimental
 playback, the driver blocks new playback writes and schedules a full
