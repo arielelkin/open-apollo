@@ -427,7 +427,7 @@ def test_clocked_audio_session():
     """Run the full private graph when the audio dependencies are present."""
     if sys.platform != "linux" or os.geteuid() == 0:
         pytest.skip("needs an unprivileged Linux user")
-    for tool in ("cc", "pkg-config", "pw-play", "pw-record", "pw-link",
+    for tool in ("cc", "pkg-config", "pw-play", "pw-record", "pw-link", "pw-dump",
                  "pipewire", "wireplumber", "setpriv"):
         path = None if tool in ("cc", "pkg-config") else audio.SYSTEM_PATH
         if not shutil.which(tool, path=path):

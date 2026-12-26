@@ -63,31 +63,113 @@ def check_audio(actual, expected, stride):
     return offset // stride, len(actual) // stride
 
 
+def mono_data(folder, name):
+    path, = (folder / 'Twin').rglob('*%' + name + '.wav')
+    wav = path.read_bytes()
+    require(wav[:4] == b'RIFF' and wav[8:12] == b'WAVE', 'not WAV')
+    pos = 12
+    fmt = None
+    while pos + 8 <= len(wav):
+        kind, length = struct.unpack_from('<4sI', wav, pos)
+        pos += 8
+        require(pos + length <= len(wav), 'truncated WAV chunk')
+        if kind == b'fmt ':
+            require(length >= 16, 'short WAV format')
+            fmt = struct.unpack_from('<HHIIHH', wav, pos)
+        if kind == b'data':
+            break
+        pos += length + length % 2
+    else:
+        raise RuntimeError('missing WAV data')
+    require(fmt == (3, 1, 48000, 48000*4, 4, 32), 'expected mono float32 WAV at 48 kHz')
+    require(length and length % 4 == 0, 'unaligned or empty WAV data')
+    return wav[pos:pos+length]
+
+
+def read_take(folder):
+    """Read an entire S32-aligned stereo recording, including the quiet edges."""
+    channels = [memoryview(mono_data(folder, name)).cast('f') for name in 'LR']
+    require(len(channels[0]) == len(channels[1]), 'stereo timing mismatch')
+    take = array('i')
+    for pair in zip(*channels):
+        for value in pair:
+            scaled = value * 2**31
+            require(-2**31 <= scaled < 2**31 and scaled.is_integer(), 'invalid S32 sample')
+            take.append(int(scaled))
+    require(any(take[::2]) and any(take[1::2]) and take[::2] != take[1::2],
+            'need distinct, non-silent channels')
+    return take
+
+
+def match_take(take, tap):
+    """Compare every stereo frame with an independent, longer S32 recording."""
+    require(all(x.typecode == 'i' and x.itemsize == 4 and len(x) and len(x) % 2 == 0
+                for x in (take, tap)), 'expected interleaved S32 stereo')
+    index = tap.tobytes().find(take.tobytes())
+    require(index >= 0 and index % 8 == 0, 'saved take differs from the independent stereo tap')
+    return index // 8
+
+
+def replay_check(output, take, gain=1, divisor=1):
+    """Match continuous audio through Ardour's normal start and end fades."""
+    # The transport's startup ramp lasts about
+    # 60 ms and the region's end fade lasts 64 frames. Check each edge.
+    require(len(output) % 2 == 0, 'unaligned output')
+    require(gain in (1, 2, 4, 8, 16) and divisor in (1, 64), 'unexpected gain')
+    ref = array('i', (int(i * gain / divisor) for i in take))
+    margin = 4800
+    require(len(ref) > 4 * margin and len(ref) % 2 == 0, 'short or unaligned reference')
+    body = ref[margin * 2 : -margin * 2]
+    off = output.tobytes().find(body.tobytes(), margin * 8)
+    require(off >= 0 and off % 8 == 0, 'replay differs from saved take')
+    start = off // 8 - margin
+    end = start + len(take) // 2
+    require(0 <= start < end <= len(output) // 2, 'incomplete replay')
+    require(not any(output[: start * 2]) and not any(output[end * 2 :]), 'extra playback')
+    got = output[start * 2 : end * 2]
+
+    def distance(x, y):
+        return max([i // 2 + 1 for i, (a, b) in enumerate(zip(x, y)) if a != b], default=0)
+
+    n = 2 * margin
+    lead = distance(got[:n], ref[:n])
+    tail = distance(got[: -n - 1 : -1], ref[: -n - 1 : -1])
+    require(tail <= 128 and lead < margin, 'unusually long gain ramp')
+    require(
+        all(
+            abs(a) <= abs(b) + 1 and a * b >= 0
+            for x, y in ((got[:n], ref[:n]), (got[-n:], ref[-n:]))
+            for a, b in zip(x, y)
+        ),
+        'unexpected region edge',
+    )
+    # The leading edge must rise to unity. Reject inserted gaps even in
+    # the low-level background before the active passage.
+    last = 0.0
+    for i in range(0, n, 480):
+        a, b = ref[i : i + 480], got[i : i + 480]
+        ratio = sum(x * y for x, y in zip(a, b)) / max(1, sum(x * x for x in a))
+        require(ratio >= max(0.08, last - 0.01), 'interrupted start of take')
+        last = ratio
+    require(last > 0.99, 'start of take never reaches unity')
+    result = dict(
+        first=start,
+        last=end,
+        leading_fade=lead,
+        trailing_fade=tail,
+        exact_frames=len(take) // 2 - lead - tail,
+    )
+    print('Replay compared to original', result, flush=True)
+    return result
+
+
 def check_take(folder, stereo):
     left, right = stereo[::2], stereo[1::2]
     require(any(left) and any(right) and left != right, 'need distinct, non-silent channels')
     timings = []
     for side, name in enumerate('LR'):
-        path, = (folder / 'Twin').rglob('*%' + name + '.wav')
-        wav = path.read_bytes()
-        require(wav[:4] == b'RIFF' and wav[8:12] == b'WAVE', 'not WAV')
-        pos = 12
-        fmt = None
-        while pos + 8 <= len(wav):
-            kind, length = struct.unpack_from('<4sI', wav, pos)
-            pos += 8
-            require(pos + length <= len(wav), 'truncated WAV chunk')
-            if kind == b'fmt ':
-                require(length >= 16, 'short WAV format')
-                fmt = struct.unpack_from('<HHIIHH', wav, pos)
-            if kind == b'data':
-                break
-            pos += length + length % 2
-        else:
-            raise RuntimeError('missing WAV data')
-        require(fmt == (3, 1, 48000, 48000*4, 4, 32), 'expected mono float32 WAV at 48 kHz')
         expected = array('f', (x / 2**31 for x in stereo[side::2])).tobytes()
-        timings.append(check_audio(wav[pos:pos+length], expected, 4))
+        timings.append(check_audio(mono_data(folder, name), expected, 4))
     require(timings[0] == timings[1], f'stereo timing mismatch {timings}')
     print('Exact stereo take, start frame', timings[0][0], flush=True)
     return timings[0]

@@ -11,6 +11,17 @@
 #include <time.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
+/* With the callback backend both PCMs use their own driver image.
+ * The file-backed tests keep a lightweight clock for fault injection. */
+#ifdef PCM_CLOCK_PLUGIN
+void qa_open(int, uint64_t);
+void qa_begin(uint64_t);
+void qa_move(uint64_t, void *, unsigned);
+unsigned qa_pointer(uint64_t);
+void qa_drop(uint64_t);
+void qa_close(void);
+#endif
+
 struct tick {
     snd_pcm_ioplug_t io;
     uint64_t origin;
@@ -53,6 +64,9 @@ static int begin(snd_pcm_ioplug_t *io)
         fprintf(f, "%llu\n", (unsigned long long)(frame() - s->origin));
         fclose(f);
     }
+#ifdef PCM_CLOCK_PLUGIN
+    qa_begin(frame() - s->origin);
+#endif
     s->running = 1;
     return timerfd_settime(io->poll_fd, 0, &ts, NULL);
 }
@@ -60,6 +74,9 @@ static int end(snd_pcm_ioplug_t *io)
 {
     mark(io, "stop");
     struct tick *s = io->private_data;
+#ifdef PCM_CLOCK_PLUGIN
+    qa_drop(frame() - s->origin);
+#endif
     const struct itimerspec ts = {{0, 0}, {0, 0}};
     s->running = 0;
     return timerfd_settime(io->poll_fd, 0, &ts, NULL);
@@ -74,6 +91,9 @@ static int prepare(snd_pcm_ioplug_t *io)
     s->running = 0;
     s->batch = io->stream == SND_PCM_STREAM_CAPTURE && access("batch-capture", F_OK) == 0;
     s->origin = frame();
+#ifdef PCM_CLOCK_PLUGIN
+    qa_open(io->stream == SND_PCM_STREAM_CAPTURE, s->origin);
+#endif
     mark(io, "prepare");
     return 0;
 }
@@ -93,7 +113,11 @@ static snd_pcm_sframes_t pos(snd_pcm_ioplug_t *io)
     uint64_t elapsed = frame() - s->origin;
     if (s->batch && elapsed >= 16 * io->period_size)
         elapsed -= elapsed % (2 * io->period_size);
+#ifdef PCM_CLOCK_PLUGIN
+    return qa_pointer(elapsed);
+#else
     return elapsed % io->buffer_size;
+#endif
 }
 static snd_pcm_sframes_t move(snd_pcm_ioplug_t *io, const snd_pcm_channel_area_t *a,
                               snd_pcm_uframes_t offset, snd_pcm_uframes_t size)
@@ -117,16 +141,24 @@ static snd_pcm_sframes_t move(snd_pcm_ioplug_t *io, const snd_pcm_channel_area_t
         mark(io, "injected-gone");
         return -ENODEV;
     }
-    if (io->stream == SND_PCM_STREAM_CAPTURE) {
-        if (a[0].step != 32 * io->channels || a[0].first != 0)
-            return -EINVAL;
-        memset((char *)a[0].addr + offset * 4 * io->channels, 0, size * 4 * io->channels);
-    }
+    if (a[0].step != 32 * io->channels || a[0].first != 0)
+        return -EINVAL;
+    char *buf = (char *)a[0].addr + offset * 4 * io->channels;
+#ifdef PCM_CLOCK_PLUGIN
+    struct tick *s = io->private_data;
+    qa_move(frame() - s->origin, buf, size);
+#else
+    if (io->stream == SND_PCM_STREAM_CAPTURE)
+        memset(buf, 0, size * 4 * io->channels);
+#endif
     return size;
 }
 static int finish(snd_pcm_ioplug_t *io)
 {
     mark(io, "close");
+#ifdef PCM_CLOCK_PLUGIN
+    qa_close();
+#endif
     close(io->poll_fd);
     free(io->private_data);
     return 0;

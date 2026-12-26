@@ -127,12 +127,18 @@ static int ua_pcm_prepare_locked(struct ua_device *u, struct snd_pcm_substream *
 	assert(u->lock && !a->dma_sem);
 	return prepare_result;
 }
+/* ALSA's RESET immediately after PREPARE sees an idle substream. */
+#define SNDRV_PCM_IOCTL1_RESET 4
+#define snd_pcm_lib_ioctl(a,b,c) (-EINVAL)
+#define snd_pcm_running(s) false
+#define snd_pcm_stream_lock_irqsave(s,f) ((f) = 0)
+#define snd_pcm_stream_unlock_irqrestore(s,f) ((void)(f))
 /* callbacks */
 enum { N = 8192, P = 46, R = 34, OUT = 10, IN = 16 };
 static u32 cpu[N + 1][P], bus[N][P], input[N][R], adc[N][R];
 static u32 src[N][OUT], dst[N][IN];
 static struct snd_pcm_status pos;
-static struct snd_pcm_runtime pr = { OUT, N, &pos }, cr = { IN, N, &pos };
+static struct snd_pcm_runtime pr = { OUT, N, &pos, 1, 0 }, cr = { IN, N, &pos, 1, 0 };
 static struct snd_pcm_substream play = { &ua, 0, &pr }, rec = { &ua, 1, &cr };
 static void stop_in_sync(void)
 {
@@ -429,9 +435,9 @@ static void prepare_failures(void)
 	prepare_result = 0;
 }
 
-int main(int argc, char **argv)
+static void init_image(void)
 {
-	struct pci_dev pci = {};
+	static struct pci_dev pci;
 	ua.pdev = &pci;
 	ua.device_type = UA_DEV_APOLLO_TWIN_MKII;
 	atomic_store(&permit, 1);
@@ -446,6 +452,13 @@ int main(int argc, char **argv)
 	a->io_map_active = a->rec_debug_done = true;
 	a->chan_map[0] = (struct ua_chan_map){ IN, { /* record */ } };
 	a->chan_map[1] = (struct ua_chan_map){ OUT, { /* playback */ } };
+}
+
+#ifndef PCM_CLOCK_PLUGIN
+int main(int argc, char **argv)
+{
+	init_image();
+	assert(ua_pcm_ioctl(&rec, SNDRV_PCM_IOCTL1_RESET, NULL) == -EINVAL);
 	if (argc == 3 && !strcmp(argv[1], "desktop"))
 		return desktop(argv[2]);
 	if (argc == 2 && !strcmp(argv[1], "prefill")) {
@@ -620,3 +633,4 @@ int main(int argc, char **argv)
 	assert(copy(&rec, 0, 1, 0) == -ENODEV);
 	return 0;
 }
+#endif /* PCM_CLOCK_PLUGIN */

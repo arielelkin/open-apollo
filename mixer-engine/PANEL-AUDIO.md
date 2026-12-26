@@ -61,6 +61,15 @@ One case makes two capture periods available at a time. The bridge spaces
 successive graph cycles by at least half a period (21.3 ms at 48 kHz) so
 recording clients have time to consume each block. Normal capture still
 sets the pace. The test checks delivery timing and every recorded frame.
+The unlink case plays a marker, waits for three seconds of silence and
+removes both playback links individually while a recorder stays connected.
+It requires continuous LINE data and silent output for two more ring lengths.
+This case and the Ardour test below run the driver's extracted PCM callbacks
+against simulated CPU and device buffers. Each helper has a separate image.
+These tests can catch an empty playback ring even if the pointer has wrapped.
+The driver host tests cover shared locking separately. Neither fixture runs
+a kernel interrupt or accesses hardware. The unlink case needs `pw-dump`.
+
 The same test runs from pytest when these dependencies are present.
 The simulated tests have passed with the following userspace packages on
 an Ubuntu 24.04 host. Additional stacks were unpacked privately. These

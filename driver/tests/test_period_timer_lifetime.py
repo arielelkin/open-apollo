@@ -42,7 +42,7 @@ static int *system_highpri_wq;
 static bool pcm_live_start = true;
 struct snd_pcm_status { snd_pcm_uframes_t hw_ptr; };
 struct snd_pcm_runtime { unsigned int channels; snd_pcm_uframes_t buffer_size;
-			 struct snd_pcm_status *status; };
+			 struct snd_pcm_status *status; snd_pcm_uframes_t min_align, hw_ptr_wrap; };
 struct work_struct { bool pending; };
 #define UA_DEV_APOLLO_TWIN_MKII 0x92
 static void queue_work(int *q, struct work_struct *work)

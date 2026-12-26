@@ -13,21 +13,12 @@ import run
 from run import CLI, ENGINE, HERE, RATE, audio
 
 sys.path.insert(0, str(ENGINE.parent / "driver/tests"))
-from ardour_roundtrip import check_take, pipewire_jack
+from ardour_roundtrip import match_take, read_take, replay_check, pipewire_jack
 
 
-async def record_or_replay(app, action, root, source):
-    output = root / "monitor.raw"
+async def record_or_replay(app, action):
     async for line in app.stdout:
-        if line.strip() == b"RECORDING":
-            # Supply a single stereo marker well inside the take.
-            # Only the test ALSA plugin reads this private file.
-            frame = array("i", [0]) * (RATE*16)
-            frame[::16], frame[1::16] = source[::2], source[1::2]
-            with (root / "line.raw").open("r+b") as f:
-                f.seek((output.stat().st_size//40 + RATE)*64)
-                frame.tofile(f)
-        elif line.strip() == ("DONE " + action).encode():
+        if line.strip() == ("DONE " + action).encode():
             break
         else:
             print(line.decode(errors="replace").strip())
@@ -37,16 +28,25 @@ async def record_or_replay(app, action, root, source):
 
 
 async def exercise(root, jack):
-    run.build(root)
+    # Exercise RESET, staged START and the mapped bus image under late
+    # capture wakeups. No system devices or kernel module are involved.
+    run.build(root, worker_lag=512)
+    (root / "batch-capture").touch()
+    (root / "late-playback").touch()
     ready = asyncio.Event()
+    # Exercise every recorded frame, including the edges. A silent
+    # period outside a single short marker would otherwise go undetected.
+    source = run.waveform(RATE, 923)
+    frame = array("i", [0]) * (RATE*16)
+    frame[::16], frame[1::16] = source[::2], source[1::2]
     with (root / "line.raw").open("xb") as f:
-        f.truncate(55*RATE*64)
-    task = asyncio.create_task(audio.serve(root, lambda: run.PCM, lambda: None,
+        for _ in range(55):
+            frame.tofile(f)
+    task = asyncio.create_task(audio.serve(root, lambda: run.DRIVER_PCM, lambda: None,
                                           lambda path: ready.set(), plugins=root))
     try:
         await asyncio.wait_for(ready.wait(), 10)
         env = dict(run.client_env(root), LD_LIBRARY_PATH=str(jack), LANG="C")
-        source = run.waveform(RATE, 923)
         output = root / "monitor.raw"
         for action in ("record", "replay"):
             cmd = [sys.executable, "-B", CLI, "audio", root, "stdbuf", "-oL",
@@ -55,7 +55,7 @@ async def exercise(root, jack):
             app = await asyncio.create_subprocess_exec(*cmd, env=env, cwd=root,
                                                        stdin=sp.DEVNULL, stdout=sp.PIPE)
             try:
-                await asyncio.wait_for(record_or_replay(app, action, root, source), 22)
+                await asyncio.wait_for(record_or_replay(app, action), 22)
             finally:
                 if app.returncode is None:
                     app.kill()
@@ -64,22 +64,25 @@ async def exercise(root, jack):
             if action == "record":
                 data = await asyncio.to_thread(output.read_bytes)
                 assert data.count(0) == len(data), "unexpected software monitoring"
-                offset, length = await asyncio.to_thread(check_take, root, source)
-                assert RATE < offset < length - RATE and 4*RATE < length < 6*RATE
+                take = await asyncio.to_thread(read_take, root)
+                assert 4*RATE < len(take)//2 < 6*RATE
+                await asyncio.to_thread(match_take, take, source * 7)
         run.lifecycle(root, True)
-        stereo = array("i", [0]) * (RATE*10)
-        for side in range(2):
-            stereo[side::10] = array("i", (v//64 for v in source[side::2]))
-        data = await asyncio.to_thread(output.read_bytes)
-        start = data.find(stereo.tobytes())
-        assert start >= 0 and start % 40 == 0, "missing or altered replay"
-        assert data.count(0, 0, start) == start, "unexpected output before replay"
-        end = start + RATE*40
-        assert data.count(0, end) == len(data) - end, "unexpected output after replay"
+        assert take == await asyncio.to_thread(read_take, root)
     finally:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+    # Read after reaping the writer. A final interrupted idle write
+    # can end mid-frame, but even those trailing bytes must be zero.
+    raw = output.read_bytes()
+    end = len(raw) // 40 * 40
+    assert not any(raw[end:])
+    data = array("i", raw[:end])
+    assert not any(any(data[i::10]) for i in range(2, 10))
+    stereo = array("i", [0]) * (len(data)//5)
+    stereo[::2], stereo[1::2] = data[::10], data[1::10]
+    replay_check(stereo, take, divisor=64)
     print("PASS Ardour stereo template, saved take and replay")
 
 

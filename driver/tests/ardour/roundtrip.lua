@@ -17,6 +17,17 @@ if arg[2] == "replay" then
     assert(load_session(arg[1] .. "/Twin", "Twin"))
     assert(Session:nominal_sample_rate() == 48000)
     assert(Session:sample_rate() == 48000)
+    -- An optional replay-only region gain makes low-level LINE takes
+    -- measurable without changing the saved samples or session.
+    if arg[4] then
+        local scale = assert(tonumber(arg[4]))
+        assert(scale >= 1 and scale <= 16)
+        for t in Session:get_tracks():iter() do
+            for r in t:to_track():playlist():region_list():iter() do
+                r:to_audioregion():set_scale_amplitude(scale)
+            end
+        end
+    end
     Session:goto_start()
     sleep(1)
     print("TAKE_REOPENED")
@@ -56,5 +67,9 @@ sleep(1)
 arm(0)
 Session:disable_record(false, true)
 assert(Session:save_state("") == 0)
+if arg[3] == "disconnect" then
+    print("SAVED_ON_DISK")
+    await("unplugged")
+end
 close_session()
 print("TAKE_SAVED")

@@ -5,6 +5,7 @@ import asyncio
 from collections import Counter
 import contextlib
 import fcntl
+import json
 import math
 import os
 from pathlib import Path
@@ -202,27 +203,97 @@ async def steady(folder, task):
         lifecycle(folder, True)
 
 
-def samples(folder):
+def check_recording(data):
+    # Recording can begin at any point in the repeating one-second input.
     expected = waveform(RATE, 923).tobytes()
+    assert len(data) >= len(expected) and len(data) % 8 == 0, "short stereo recording"
+    index = (expected * 2).find(data[:256])
+    assert 0 <= index < len(expected) and index % 8 == 0, "remixed LINE channels"
+    want = (expected * (len(data)//len(expected) + 2))[index:index+len(data)]
+    assert data == want, "LINE discontinuity during recording"
+
+
+def marker():
+    playback = waveform(RATE, 137)
+    frame = array("i", [0]) * (10 * RATE)
+    for side in (0, 1):
+        frame[side::10] = array("i", (sample // 64 for sample in playback[side::2]))
+    return frame.tobytes()
+
+
+async def unlink_playback(folder, task):
+    """Disconnect both playback links during silence while LINE is rolling."""
+    output = folder / "monitor.raw"
+    recorded = folder / "capture-unlink"
+    env = client_env(folder)
+
+    def cli(*args):
+        return sp.check_output([sys.executable, "-B", CLI, "audio", folder, *args], env=env,
+                               cwd=folder, stdin=sp.DEVNULL, timeout=3)
+
+    def disconnect():
+        graph = json.loads(cli("pw-dump"))
+        sink, = [o["id"] for o in graph if o["type"].endswith(":Node")
+                 and o["info"]["props"].get("node.name") == "oa_monitor"]
+        links = [o["id"] for o in graph if o["type"].endswith(":Link")
+                 and o["info"]["input-node-id"] == sink]
+        assert len(links) == 2, "expected a stereo playback client"
+        for link in links:
+            cli("pw-link", "-d", str(link))
+
+    with tempfile.TemporaryFile(dir=folder) as source, recorded.open("xb") as dest:
+        source.write(waveform(RATE, 137).tobytes() + bytes(8 * RATE * 9))
+        source.seek(0)
+        clients = []
+
+        async def advance(path, size):
+            until = time.monotonic() + 6
+            while path.stat().st_size < size:
+                assert not task.done() and time.monotonic() < until, "stream stalled during unlink"
+                assert all(p.returncode is None for p in clients)
+                await asyncio.sleep(.04)
+
+        try:
+            for name, stdin, stdout in (("pw-record", sp.DEVNULL, dest),
+                                        ("pw-play", source, sp.DEVNULL)):
+                cmd = await asyncio.to_thread(client_command, folder, name, RATE)
+                clients.append(await asyncio.create_subprocess_exec(*cmd, env=env, cwd=folder,
+                                                                    stdin=stdin, stdout=stdout))
+                if name == "pw-record":
+                    await advance(recorded, RATE * 8 // 2)
+            pattern = marker()
+            until = time.monotonic() + 6
+            while (begin := (await asyncio.to_thread(output.read_bytes)).find(pattern)) < 0:
+                assert time.monotonic() < until and not task.done(), "missing MON marker"
+                await asyncio.sleep(.1)
+            assert begin % 40 == 0
+            end = begin + len(pattern)
+            await advance(output, end + 40 * RATE * 3)
+            await asyncio.to_thread(disconnect)
+            await advance(output, output.stat().st_size + 40 * 16384)
+            await advance(recorded, recorded.stat().st_size + 8 * 16384)
+            assert all(p.returncode is None for p in clients)
+            assert not task.done() and (folder / "ready").exists()
+        finally:
+            for child in clients:
+                if child.returncode is None:
+                    child.kill()
+                await child.wait()
+    check_recording(await asyncio.to_thread(recorded.read_bytes))
+    data = await asyncio.to_thread(output.read_bytes)
+    assert data.count(0, 0, begin) == begin and data.count(0, end) == len(data) - end
+
+
+def samples(folder):
     for i in (0, 2):
-        data = (folder / f"capture-{i}").read_bytes()
-        # Recording can begin at any point in the repeating one-second input.
-        assert len(data) >= len(expected) and len(data) % 8 == 0, "short stereo recording"
-        index = (expected * 2).find(data[:256])
-        assert 0 <= index < len(expected) and index % 8 == 0, "remixed LINE channels"
-        want = (expected * (len(data)//len(expected) + 2))[index:index+len(data)]
-        assert data == want, f"LINE discontinuity during recording {i}"
+        check_recording((folder / f"capture-{i}").read_bytes())
     converted(array("i", (folder / "capture-1").read_bytes()), 44100, 2**30)
     output = array("i", (folder / "monitor.raw").read_bytes())
     # Termination can interrupt the last pipe write. Verify every full frame.
     assert len(output) >= RATE*10*10
     assert all(not any(output[i::10]) for i in range(2, 10)), "unexpected playback lane"
     assert min(output) >= -(1 << 25) and max(output) <= 1 << 25
-    playback = waveform(RATE, 137)
-    frame = array("i", [0]) * (10 * RATE)
-    for side in (0, 1):
-        frame[side::10] = array("i", (sample // 64 for sample in playback[side::2]))
-    pattern = frame.tobytes()
+    pattern = marker()
     data = output.tobytes()
     first, last = data.find(pattern), data.rfind(pattern)
     assert first >= 0 and last-first > 7*RATE*40, "missing or remixed MON L/R"
@@ -245,8 +316,14 @@ async def trial(folder, plugins, fault):
     frame[0::16], frame[1::16] = source[0::2], source[1::2]
     block = frame.tobytes()
     with (folder / "line.raw").open("wb") as line:
-        for _ in range(22 if fault is None else 10):
+        for _ in range(30 if fault in (None, "unlink") else 10):
             line.write(block)
+
+    pcm = PCM
+    if fault == "unlink":
+        plugins = folder
+        build_clock(folder, worker_lag=512)
+        pcm = DRIVER_PCM
 
     def check():
         if (folder / "fault-panel").exists():
@@ -254,7 +331,7 @@ async def trial(folder, plugins, fault):
 
     if fault == "start":
         (folder / "fault-start").touch()
-    if fault == "batched":
+    if fault in ("batched", "unlink"):
         (folder / "batch-capture").touch()
     if fault in (None, "batched", "playback", "bridge", "panel"):
         (folder / "late-playback").touch()
@@ -278,7 +355,7 @@ async def trial(folder, plugins, fault):
 
     async def session():
         with patch.object(audio.Supervisor, "launch", track):
-            await audio.serve(folder, lambda: PCM, check, lambda path: ready.set(), plugins=plugins)
+            await audio.serve(folder, lambda: pcm, check, lambda path: ready.set(), plugins=plugins)
 
     task = asyncio.create_task(session())
     try:
@@ -300,6 +377,9 @@ async def trial(folder, plugins, fault):
             while output.stat().st_size < end:
                 assert not task.done() and time.monotonic() < deadline, "playback drain"
                 await asyncio.sleep(.05)
+        elif fault == "unlink":
+            await unlink_playback(folder, task)
+            assert not task.done()
         elif fault == "batched":
             await batched_capture(folder)
             assert not task.done()
@@ -376,7 +456,31 @@ def reject_invalid_playback(root):
         print("PASS reject", label, flush=True)
 
 
-def build(root):
+DRIVER_PCM = """
+pcm.oa_input { type oafixture }
+pcm.oa_output { type oafixture }
+"""
+
+
+def build_clock(root, *, worker_lag=None):
+    """Optionally exercise the actual driver callbacks in the ALSA test plugin."""
+    extra = []
+    if worker_lag is not None:
+        assert 0 <= worker_lag < 8192
+        sys.path.insert(0, str(ENGINE.parent / "driver/tests"))
+        from test_twin_mkii_pcm import program
+        callbacks = root / "callbacks.c"
+        callbacks.write_text(program() + "\n" + (HERE / "driver_pcm.c").read_text())
+        extra = ["-DPCM_CLOCK_PLUGIN", f"-DWORKER_LAG={worker_lag}",
+                 "-pthread", "-Wno-unused-parameter", "-Wno-unused-function", callbacks]
+    so = root / "libasound_module_pcm_oafixture.so"
+    flags = shlex.split(sp.check_output(["pkg-config", "--cflags", "--libs", "alsa"], text=True))
+    sp.run(["cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-DPIC",
+            "-shared", *extra, HERE / "clock.c", *flags, "-o", so], check=True)
+    return so
+
+
+def build(root, *, worker_lag=None):
     # Exercise the checked-out sources even if a stale bridge is installed.
     audio.BRIDGE = root / "oa-pw-duplex"
     flags = shlex.split(sp.check_output(
@@ -384,10 +488,7 @@ def build(root):
     sp.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-std=gnu11",
             ENGINE / "audio/duplex.c", ENGINE / "audio/pcm.c", *flags, "-o", audio.BRIDGE],
            check=True)
-    so = root / "libasound_module_pcm_oafixture.so"
-    flags = shlex.split(sp.check_output(["pkg-config", "--cflags", "--libs", "alsa"], text=True))
-    sp.run(["cc", "-Wall", "-Wextra", "-Werror", "-fPIC", "-DPIC", "-shared",
-            HERE / "clock.c", *flags, "-o", so], check=True)
+    build_clock(root, worker_lag=worker_lag)
 
 
 def main():
@@ -397,7 +498,7 @@ def main():
         root = Path(work)
         build(root)
         reject_invalid_playback(root)
-        for fault in (None, "batched", "start", "stall", "xrun", "gone", "panel", "watchdog",
+        for fault in (None, "batched", "unlink", "start", "stall", "xrun", "gone", "panel", "watchdog",
                       "playback", "capture", "wireplumber", "pipewire", "bridge",
                       "suspend-p", "suspend-c", "client-kill", "client-stall"):
             path = root / (fault or "steady")
