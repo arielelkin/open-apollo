@@ -277,6 +277,15 @@ within each direction and no existing Apollo tunnels. Publication repeats
 the check on a fresh snapshot. The current system defaults can be any
 local devices.
 
+The CLI restores the previous configured devices on exit. A desktop
+supervisor can set `Desktop.keep_defaults = True` after confirming both
+selections. A clean disconnect then leaves the user's choices in
+WirePlumber. If those names remain preferred, they can be selected again
+when the nodes return. Apps using the default input can then follow LINE
+without another visit to Sound Settings. This never forces a default, moves a pinned stream
+or changes the fallback mute checks. A failed startup or an unclean
+session still attempts to restore the previous preferences.
+
 1. Prepare the private session as above with a padded recorder on
    MON L/R. Keep speakers and headphones disconnected. Pause playback
    and stop recording on the desktop.

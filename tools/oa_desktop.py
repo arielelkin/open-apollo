@@ -69,6 +69,9 @@ class Desktop:
         self.original = {}
         self.changed = []
         self.left_muted = False
+        # A normal desktop session may leave the user's choices to
+        # WirePlumber after both selections have been confirmed.
+        self.keep_defaults = False
         self.published = {}
 
     def pact(self, *args):
@@ -242,7 +245,7 @@ class Desktop:
                          and all(p.poll() is None for p in self.children[:len(present)]))
                 if self.mute_fallbacks(nodes):
                     clean = False
-                if self.published:
+                if self.published and (starting or not clean or not self.keep_defaults):
                     self.restore_defaults(present)
         finally:
             for child in self.children:

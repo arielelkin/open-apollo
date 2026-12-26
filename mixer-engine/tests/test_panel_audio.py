@@ -156,10 +156,11 @@ def test_desktop_restore_defaults(tmp_path, monkeypatch, selection):
     assert commands == expected
 
 
+@pytest.mark.parametrize("remember", [False, True])
 @pytest.mark.parametrize("case", ["paused", "active", "orphan", "volume-key", "port",
                                   "muted-port", "hotplug", "replaced", "level", "late-loss",
                                   "late-playback", "unlinked", "missing"])
-def test_desktop_fallback_mute(tmp_path, monkeypatch, case):
+def test_desktop_fallback_mute(tmp_path, monkeypatch, case, remember):
     """A stream waiting for a replacement target can appear corked."""
     monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
     import oa_desktop as desktop
@@ -185,6 +186,7 @@ def test_desktop_fallback_mute(tmp_path, monkeypatch, case):
         fallback["volume"] = {"front-left": {"value": 48000}}
     sink, source = [node(name, i, False) for i, name in enumerate(desktop.NAMES.values(), 8)]
     session.published = {"sink": desktop.identity(sink), "source": desktop.identity(source)}
+    session.keep_defaults = remember
     stream = dict(index=12, sink=4294967295 if case == "orphan" else 8, corked=case != "active")
     target = 4294967295 if case in ("orphan", "unlinked") else 7
     state = dict(sinks=[fallback], sources=[], sink_inputs=[dict(stream, sink=target)], source_outputs=[])
@@ -205,7 +207,12 @@ def test_desktop_fallback_mute(tmp_path, monkeypatch, case):
             session.pact.assert_called_once_with("set-sink-mute", 17 if case == "hotplug" else 7, 1)
         session.children[0].terminate.side_effect = verify_muted
     monkeypatch.setattr(desktop, "defaults", lambda env: {})
+    session.restore_defaults = Mock(wraps=session.restore_defaults)
     session.close(clean=case != "volume-key")
+    if not remember or case in ("orphan", "missing", "volume-key", "port", "hotplug"):
+        session.restore_defaults.assert_called_once()
+    else:
+        session.restore_defaults.assert_not_called()
     if case == "paused":
         session.pact.assert_called_once_with("set-sink-mute", 7, 0)
     elif case in ("volume-key", "port", "hotplug"):
@@ -900,7 +907,8 @@ def test_clocked_audio_session(tmp_path):
     subprocess.run([sys.executable, "-B", runner], check=True, timeout=180)
 
 
-def test_desktop_tunnels_follow_paused_playback(monkeypatch):
+@pytest.mark.parametrize("remember", [False, True], ids=["temporary", "remember"])
+def test_desktop_tunnels_follow_paused_playback(monkeypatch, remember):
     """Only the unpinned Pulse stream should follow the new default."""
     from array import array
     from contextlib import suppress
@@ -954,13 +962,6 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch):
             with session:
                 for kind, name in desktop.NAMES.items():
                     session.pact("set-default-" + kind, name)
-                    if policy == "0.4":
-                        # Like Supervisor.prepare, supply the effective default.
-                        # The 0.4 policy profile omits the default-nodes module.
-                        subprocess.run(
-                            ["pw-metadata", "-n", "default", "0", "default.audio." + kind,
-                             json.dumps({"name": name}), "Spa:String:JSON"],
-                            check=True, env=user.env, timeout=3, stdout=subprocess.DEVNULL)
                 status = wait(session.check, lambda s: all(v["selected"] for v in s.values()))
                 assert not any(v["active"] or v["elsewhere"] or v["muted"] for v in status.values())
                 player.stdin.write(b"1")
@@ -979,14 +980,50 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch):
                     child.terminate()
                     child.wait(3)
                 wait(session.snapshot, lambda s: not s["sink_inputs"] and not s["source_outputs"])
+                session.keep_defaults = remember
             assert all(p.poll() is not None for p in session.children)
-            assert desktop.defaults(session.env) == session.previous
             assert not session.left_muted
             assert {k: v["mute"] for k, v in desktop.devices(session.snapshot())} == {
                 k: v["mute"] for k, v in session.original.items()}
+            if not remember:
+                assert desktop.defaults(session.env) == session.previous
+                return
+            expected = {"default.configured.audio." + k: v for k, v in desktop.NAMES.items()}
+            assert desktop.defaults(session.env) == expected
+            # WirePlumber should choose both returning devices itself.
+            with desktop.Desktop(backend, env=user.env, pactl=session.pactl) as again:
+                wait(again.check, lambda s: all(v["selected"] for v in s.values()))
+                assert again.previous == expected
+                again.keep_defaults = True
+                paused = user.launch("gst-launch-1.0", "-q", "audiotestsrc", "!", "pulsesink",
+                                     "fdsrc", "!", "fakesink", stdin=subprocess.PIPE)
+                pending = wait(lambda: routes(again.snapshot(), True),
+                               lambda r: r.keys() == {desktop.NAMES["sink"]})
+            # Leave a paused default stream open across the disconnect.
+            with paused.stdin:
+                wait(lambda: routes(again.snapshot(), True),
+                     lambda r: None not in r and list(r.values()) == list(pending.values()))
+                paused.terminate()
+                paused.wait(3)
+            assert not again.left_muted
+            assert desktop.defaults(session.env) == expected
 
     async def exercise():
         await user.prepare()
+        if policy == "0.4":
+            # The private policy omits the desktop's default-nodes module.
+            # Add only this module to the simulated desktop. No monitors.
+            (user.folder / "defaults.conf").write_text("""
+                context.modules = [
+                    { name = libpipewire-module-protocol-native }
+                    { name = libpipewire-module-metadata }
+                ]
+                wireplumber.components = [
+                    { name = libwireplumber-module-default-nodes, type = module }
+                ]
+            """)
+            user.launch("wireplumber", "-c", "defaults.conf",
+                        env=dict(user.env, WIREPLUMBER_CONFIG_DIR=str(user.folder)))
         session.pact("load-module", "module-null-sink", "sink_name=oa_monitor")
         session.pact("load-module", "module-null-sink", "sink_name=headset")
         await user.command("pw-cli", "create-node", "adapter",
