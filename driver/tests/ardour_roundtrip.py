@@ -23,6 +23,18 @@ def require(condition, detail):
         raise RuntimeError(detail)
 
 
+def pipewire_jack(directory):
+    """Some distributions install PipeWire JACK directly in the system libdir."""
+    jack = Path(directory).resolve(strict=True)
+    lib = jack / 'libjack.so.0'
+    require(lib.is_file(), f'missing {lib}')
+    deps = sp.check_output(['readelf', '-d', lib], timeout=5,
+                           env=dict(os.environ, LC_ALL='C'))
+    require(any(b'(NEEDED)' in row and b'[libpipewire-0.3.so.' in row
+                for row in deps.splitlines()), 'expected PipeWire JACK')
+    return jack
+
+
 def render(folder):
     src = folder / 'ring.c'
     exe = folder / 'ring'
@@ -143,7 +155,8 @@ def run(folder, jack, stack, stereo=None, *, capture=None, playback=None, idle_c
     wait(lambda: (folder / 'pipewire-0').is_socket())
     nodes = read('pw-cli', 'ls', 'Node')
     require(nodes.count('node.name') == 1 and 'Dummy-Driver' in nodes, nodes)
-    ardour = ['stdbuf', '-oL', 'ardour8-lua', '-X', HERE / 'roundtrip.lua', folder]
+    ardour = ['stdbuf', '-oL', os.environ.get('ARDOUR_LUA', 'ardour8-lua'),
+              '-X', HERE / 'roundtrip.lua', folder]
     daw = launch(*ardour, 'record')
     track = 'Ardour:Twin test/audio_'
     # Avoid attaching a succession of transient PipeWire clients while
@@ -223,9 +236,7 @@ def run(folder, jack, stack, stereo=None, *, capture=None, playback=None, idle_c
 if __name__ == '__main__':
     require(len(sys.argv) == 2 and sys.byteorder == 'little' and os.getuid() != 0,
             'run unprivileged with the PipeWire JACK library directory')
-    jack = Path(sys.argv[1]).resolve(strict=True)
-    require((jack / 'libjack.so.0').is_file() and 'pipewire' in str(jack),
-            'expected PipeWire JACK')
+    jack = pipewire_jack(sys.argv[1])
     # Keep both the private JACK server and session in a fresh directory
     # under the user's home. Keep the server path short enough for AF_UNIX.
     with tempfile.TemporaryDirectory(prefix='oa-ardour-', dir=Path.home()) as tmp:

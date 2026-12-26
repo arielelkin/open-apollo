@@ -13,7 +13,7 @@ import run
 from run import CLI, ENGINE, HERE, RATE, audio
 
 sys.path.insert(0, str(ENGINE.parent / "driver/tests"))
-from ardour_roundtrip import check_take
+from ardour_roundtrip import check_take, pipewire_jack
 
 
 async def record_or_replay(app, action, root, source):
@@ -86,7 +86,6 @@ async def exercise(root, jack):
 if __name__ == "__main__":
     if not os.geteuid() or not __debug__ or len(sys.argv) != 2:
         sys.exit("Run unprivileged with the PipeWire JACK library directory")
-    jack = Path(sys.argv[1]).resolve(strict=True)
-    assert (jack / "libjack.so.0").is_file()
+    jack = pipewire_jack(sys.argv[1])
     with tempfile.TemporaryDirectory(prefix="oa-ardour-", dir="/tmp") as work:
         asyncio.run(exercise(Path(work), jack))

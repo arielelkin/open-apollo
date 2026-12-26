@@ -15,10 +15,10 @@ The Apollo can mix live inputs into MON independently of host playback.
 
 * Build with a C compiler, make, pkg-config and development files for
   `libpipewire-0.3` and `alsa`. PipeWire must provide the target rate and
-  period fields in `spa_io_clock` (0.3.68 or newer). On Ubuntu the packages
-  are `libpipewire-0.3-dev` and `libasound2-dev`. Use the system packages
-  for PipeWire, its Pulse module and CLI tools, WirePlumber, udev and
-  setpriv.
+  period fields in `spa_io_clock` (0.3.68 or newer). Check the development
+  files with `pkg-config --print-errors --exists 'libpipewire-0.3 >= 0.3.68' alsa`.
+  Use the system packages for PipeWire, its Pulse module and CLI tools,
+  WirePlumber, udev and setpriv.
 * The private graph supports WirePlumber 0.4 with `policy.conf` and the
   0.5 series starting at [0.5.6](https://pipewire.pages.freedesktop.org/wireplumber/resources/releases.html#wireplumber-0-5-6)
   with the packaged [policy profile](https://pipewire.pages.freedesktop.org/wireplumber/daemon/multi_instance.html).
@@ -68,6 +68,8 @@ checks cover the private software graph only.
 | Ubuntu 24.10 | 1.2.4 | 0.5.6 |
 | Debian 13 | 1.4.2 | 0.5.8 |
 | Ubuntu 25.10 | 1.4.7 | 0.5.10 |
+| Arch Linux (2025-02-01 archive) | 1.2.7 | 0.5.7 |
+| Arch Linux (2026-01-01 archive) | 1.4.9 | 0.5.13 |
 
 ## Use the existing apps
 
@@ -115,6 +117,7 @@ cp -i mixer-engine/ardour/open_apollo_stereo.lua "$scripts/"
 
 With PipeWire JACK installed, launch Ardour in the private session.
 Use the name of the Ardour executable installed on your distribution.
+If PipeWire already supplies the system JACK library, omit `pw-jack`.
 
 ```sh
 python3 tools/oa-daemon-client.py audio "$DIR" pw-jack ardour
@@ -133,7 +136,8 @@ same command. Reopen the session, return to the start and press Play.
 Verify both MON outputs on the recorder.
 
 To exercise the template without hardware, use the directory containing
-PipeWire's `libjack.so.0` as `JACK_DIR`. The test needs Ardour 8 with
+PipeWire's `libjack.so.0` as `JACK_DIR`. The test uses `readelf` from
+binutils to check the library's dependencies. It needs Ardour 8 with
 its Lua command-line host (`ardour8-lua` or set `ARDOUR_LUA`). It records
 a known stereo signal on simulated PCMs, reopens the project in another
 process and matches the saved audio and the ten-channel playback stream.

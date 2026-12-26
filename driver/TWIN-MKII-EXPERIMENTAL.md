@@ -279,12 +279,15 @@ dispatch, ALSA and PCI access are stand-ins. Simulated time measures
 frames processed, not real-time scheduling or analog latency.
 
 For a real DAW round trip, use Ardour 8 with its Lua session executable,
-PipeWire, its JACK implementation and the PipeWire command-line tools.
-On Ubuntu with the PipeWire JACK libraries installed in the usual location,
-run as an ordinary user on a little-endian host.
+PipeWire, its JACK implementation, the PipeWire command-line tools and
+`readelf` from binutils to check the JACK library's dependencies.
+Set `JACK_DIR` to the directory containing PipeWire's `libjack.so.0`.
+The default Lua executable is `ardour8-lua`. Set `ARDOUR_LUA` to the
+absolute path if your installation uses a different name or directory.
+Run as an ordinary user on a little-endian host.
 
 ```sh
-python3 driver/tests/ardour_roundtrip.py /usr/lib/x86_64-linux-gnu/pipewire-0.3/jack
+python3 driver/tests/ardour_roundtrip.py "$JACK_DIR"
 ```
 
 A temporary, private PipeWire server has a dummy clock and no hardware
