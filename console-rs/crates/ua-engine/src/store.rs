@@ -277,7 +277,8 @@ pub struct Store {
     sink: Option<Box<dyn CommandSink + Send>>,
     subscribed: HashSet<String>,
     refresh_due: HashMap<String, Instant>,
-    refresh_inflight: Vec<(String, PendingReply)>,
+    /// Node, model revision at dispatch and pending recursive reply.
+    refresh_inflight: Vec<(String, u64, PendingReply)>,
     /// `get <property>/values` in flight (session lists).
     values_inflight: Vec<(String, PendingReply)>,
     /// `get <property>/value` in flight: re-reads after the engine refused a write, with the
@@ -521,7 +522,7 @@ impl Store {
     /// metadata refresh). A UI that sleeps between events should wake by then.
     pub fn next_deadline(&self) -> Option<Instant> {
         let holds = self.model.holds.values().map(|h| h.until);
-        let refresh = self.refresh_due.values().copied();
+        let refresh = self.refresh_due.iter().filter(|(node, _)| !self.refresh_busy(node)).map(|(_, t)| *t);
         let inflight = (!self.refresh_inflight.is_empty()).then(|| Instant::now() + Duration::from_millis(50));
         holds
             .chain(refresh)
@@ -842,7 +843,10 @@ impl Store {
         m.log.clear();
         m.log_floor = m.revision;
         m.path_revs.clear();
+        m.holds.clear();
         m.refresh_wanted.clear();
+        self.refresh_due.clear();
+        self.refresh_inflight.clear();
         self.tree_revision += 1;
         self.recompute_topology();
     }
@@ -946,33 +950,34 @@ impl Store {
         true
     }
 
+    // An input GET also replaces its insert slots. Do not let a delayed
+    // parent replace a newer child (or vice versa). Other inputs can run
+    // concurrently, including e.g. inputs/1 and inputs/10.
+    fn refresh_busy(&self, node: &str) -> bool {
+        fn contains(parent: &str, path: &str) -> bool {
+            parent == "/" || path.strip_prefix(parent).is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+        }
+        self.refresh_inflight.iter().any(|(other, _, _)| contains(other, node) || contains(node, other))
+    }
+
     /// Schedules and completes read-only metadata refreshes (`get <node>?recursive=1` after an
     /// `IOType` or `Stereo` change refreshes `48V/enabled` and the like).
     fn poll_refresh(&mut self, now: Instant) {
         for node in self.model.refresh_wanted.drain(..) {
-            if !self.refresh_inflight.iter().any(|(n, _)| *n == node) {
-                self.refresh_due.entry(node).or_insert(now + REFRESH_DELAY);
-            }
+            // Coalesce a change during an earlier GET into one follow-up.
+            self.refresh_due.entry(node).or_insert(now + REFRESH_DELAY);
         }
-        let Some(handle) = &self.handle else {
-            self.refresh_due.clear();
-            return;
-        };
         if self.status != Status::Live {
+            self.refresh_due.clear();
+            self.refresh_inflight.clear();
             return;
-        }
-        let due: Vec<String> = self.refresh_due.iter().filter(|(_, t)| **t <= now).map(|(k, _)| k.clone()).collect();
-        for node in due {
-            self.refresh_due.remove(&node);
-            let reply = handle.request(&node, true);
-            self.refresh_inflight.push((node, reply));
         }
         let mut done = Vec::new();
-        self.refresh_inflight.retain(|(node, reply)| match reply.try_take() {
+        self.refresh_inflight.retain(|(node, sent, reply)| match reply.try_take() {
             None => true,
             Some(Ok(msg)) => {
                 if let Some(data) = msg.data {
-                    done.push((node.clone(), data));
+                    done.push((node.clone(), *sent, data));
                 }
                 false
             }
@@ -981,13 +986,26 @@ impl Store {
                 false
             }
         });
-        for (node, data) in done {
-            self.apply_subtree(&node, &data);
+        for (node, sent, data) in done {
+            self.apply_subtree(&node, sent, &data);
+        }
+        let Some(handle) = &self.handle else {
+            self.refresh_due.clear();
+            return;
+        };
+        let due: Vec<String> = self.refresh_due.iter().filter(|(_, t)| **t <= now).map(|(k, _)| k.clone()).collect();
+        for node in due {
+            if self.refresh_busy(&node) {
+                continue;
+            }
+            self.refresh_due.remove(&node);
+            let reply = handle.request(&node, true);
+            self.refresh_inflight.push((node, self.model.revision, reply));
         }
     }
 
-    fn apply_subtree(&mut self, node: &str, data: &crate::value::Json) {
-        let prefix = format!("{node}/");
+    fn apply_subtree(&mut self, node: &str, sent: u64, data: &crate::value::Json) {
+        let prefix = path::join(node, "");
         let before: HashMap<String, Property> = self
             .model
             .tree
@@ -995,7 +1013,36 @@ impl Store {
             .filter(|(p, _)| p.starts_with(&prefix))
             .map(|(p, v)| (p.to_owned(), v.clone()))
             .collect();
+        // A Link click after an IOType GET would otherwise be undone by
+        // its old Stereo value. A changed input mode or effect invalidates
+        // the metadata as well as the value, so fetch a coherent subtree.
+        if before.keys().any(|p| {
+            let (parent, name) = path::split(p);
+            self.path_revision(p) > sent
+                && (METADATA_TRIGGERS.contains(&name)
+                    || (name == "Status" && before.contains_key(&path::join(parent, "EffectName"))))
+        }) {
+            self.refresh_due.entry(node.to_owned()).or_insert_with(Instant::now);
+            return;
+        }
         self.model.tree.insert_node(data, node);
+        // Keep newer pushes and writes, including values pushed for paths
+        // absent from the reply. Still take the refreshed ranges and flags.
+        for (p, prop) in &before {
+            // A hidden gain on a retained input may be held but absent
+            // from the reply. Never recreate a removed plug-in parameter
+            // node solely because it still has a hold.
+            if self.path_revision(p) <= sent && !self.model.holds.contains_key(p) {
+                continue;
+            }
+            if !self.model.tree.has_property(p) {
+                if self.model.tree.node(path::split(p).0).is_some() {
+                    self.model.tree.set_property(p, prop.clone());
+                }
+            } else if let Some(value) = &prop.value {
+                self.model.tree.set_value(p, value.clone());
+            }
+        }
         // A slot the daemon reports as still loading (`Status` "Loading" / "Preparing…") keeps the
         // plug-in name this client set: the daemon's name there is the previous state until the
         // load commits.
@@ -1298,6 +1345,120 @@ impl Store {
             })
             .ok();
         self.simulation = Some(Simulation { stop, thread });
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    const INPUT: &str = "/devices/0/inputs/1";
+
+    #[test]
+    fn late_input_metadata_cannot_undo_link_after_its_echo_hold() {
+        let mut store = Store::new();
+        let stereo = format!("{INPUT}/Stereo");
+        store.model.set_value(&stereo, false.into());
+        let sent = store.revision();
+        let stale = store.tree().node_json(INPUT);
+        store.commit(&stereo, true);
+        store.apply([(stereo.clone(), true.into())]);
+        store.release_holds(Instant::now() + Duration::from_secs(1));
+        assert!(store.model.holds.is_empty());
+        let linked = store.revision();
+        store.apply_subtree(INPUT, sent, &stale);
+        assert_eq!(store.value(&stereo), Some(&Value::Bool(true)));
+        assert_eq!(store.revision(), linked);
+        assert_eq!(store.node_revision(), 0);
+        assert!(store.refresh_due.contains_key(INPUT));
+        let mut fresh = store.tree().node_json(INPUT);
+        fresh["properties"]["Stereo"]["enabled"] = true.into();
+        store.apply_subtree(INPUT, linked, &fresh);
+        assert_eq!(store.meta(&stereo).unwrap().enabled, Some(true));
+        assert_eq!(store.node_revision(), 1);
+    }
+
+    #[test]
+    fn merge_metadata_without_losing_new_pushes_or_local_values() {
+        let mut store = Store::new();
+        let gain = format!("{INPUT}/Gain");
+        let hidden = format!("{INPUT}/Hidden");
+        let held = format!("{INPUT}/HeldGain");
+        let obsolete = format!("{INPUT}/effects/0/parameters/3/StepValue");
+        let removed = format!("{INPUT}/effects/0/parameters/4/StepValue");
+        let mute = format!("{INPUT}/Mute");
+        let name = format!("{INPUT}/Name");
+        store.commit(&mute, true);
+        store.commit(&held, 22.0);
+        store.commit(&obsolete, 10.0);
+        let sent = store.revision();
+        store.commit(&removed, 11.0);
+        store.apply([(gain.clone(), 32.0.into()), (hidden.clone(), true.into())]);
+        let reply = serde_json::json!({"properties": {
+            "Gain": {"value": 21.0, "enabled": false}, "Mute": {"value": false}, "Name": {"value": "Line"}
+        }});
+        store.apply_subtree(INPUT, sent, &reply);
+        assert_eq!(store.value(&mute), Some(&Value::Bool(true)));
+        assert_eq!(store.value(&gain), Some(&Value::Number(32.0)));
+        assert_eq!(store.meta(&gain).unwrap().enabled, Some(false));
+        assert_eq!(store.value(&hidden), Some(&Value::Bool(true)));
+        assert_eq!(store.value(&held), Some(&Value::Number(22.0)));
+        assert!(!store.tree().has_property(&obsolete));
+        assert!(!store.tree().has_property(&removed));
+        assert_eq!(store.value(&name).and_then(Value::as_str), Some("Line"));
+    }
+
+    #[test]
+    fn completing_a_slot_load_invalidates_the_loading_reply() {
+        let mut store = Store::new();
+        let slot = format!("{INPUT}/effects/0");
+        let name = format!("{slot}/EffectName");
+        let status = format!("{slot}/Status");
+        store.apply([(name.clone(), "Current".into()), (status.clone(), "Loading".into())]);
+        let sent = store.revision();
+        let mut stale = store.tree().node_json(INPUT);
+        stale["children"]["effects"]["children"]["0"]["properties"]["EffectName"]["value"] = "Old".into();
+        store.apply([(status.clone(), "".into())]);
+        store.apply_subtree(INPUT, sent, &stale);
+        assert_eq!(store.value(&name).and_then(Value::as_str), Some("Current"));
+        assert_eq!(store.value(&status).and_then(Value::as_str), Some(""));
+        assert!(store.refresh_due.contains_key(INPUT));
+    }
+
+    #[test]
+    fn overlapping_gets_wait_without_blocking_disjoint_inputs() {
+        let mut tree = Tree::new();
+        tree.set_value(&format!("{INPUT}/Stereo"), false.into());
+        let server = crate::MockEngine::start(tree, crate::MockOptions::default()).unwrap();
+        let mut store = Store::new();
+        store.connect(server.endpoint(), crate::Options::default());
+        let end = Instant::now() + Duration::from_secs(5);
+        while store.status != Status::Live {
+            assert!(Instant::now() < end);
+            store.drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(store.refresh(INPUT));
+        store.poll_refresh(Instant::now());
+        assert!(store.refresh_busy("/devices/0/inputs"));
+        assert!(store.refresh_busy(INPUT));
+        assert!(store.refresh_busy(&format!("{INPUT}/effects/0")));
+        assert!(!store.refresh_busy("/devices/0/inputs/10"));
+        assert!(store.refresh(INPUT));
+        assert!(store.refresh(INPUT));
+        assert_eq!(store.refresh_due.len(), 1);
+        assert!(store.next_deadline().unwrap() > store.refresh_due[INPUT]);
+        while !store.refresh_inflight.is_empty() || !store.refresh_due.is_empty() {
+            assert!(Instant::now() < end);
+            store.drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(store.node_revision(), 2);
+        assert!(server.write_commands().is_empty());
+        assert!(store.refresh(INPUT));
+        store.poll_refresh(Instant::now());
+        store.install(Tree::new(), SnapshotInfo::default());
+        assert!(store.refresh_inflight.is_empty() && store.refresh_due.is_empty());
     }
 }
 
