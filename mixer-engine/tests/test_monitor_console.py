@@ -162,11 +162,21 @@ async def desktop(record, *, interrupted=False):
             "notext Beta", "hits desktop- 0", "echo observing",
             "await text No Apollo connected", "notext Twin", "notext MUTED", "echo unplugged",
             "await text System input unassigned", "notext Sound Settings", "echo selecting",
+            "await text System output above 100%", "echo above",
+            *(["await text System input muted", "echo input-muted",
+               "await text requires system input at 100%", "echo input-level",
+               "await text System output muted", "echo output-muted",
+               "await text requires system output at 100%", "echo output-level"] if record else []),
             "await text Connected", "notext Direct monitoring", "text Monitor OFF", "text 48 kHz",
             "notext Sound Settings", "notext Beta",
             *(["notext Desktop 70%"] if record else [
                 "echo ready", "await text App on muted output", "text Desktop 70%", "echo other-sink",
                 "await text App on muted input", "echo other-source",
+                "await text OS input muted", "echo muted-source",
+                "await text OS input at 0%", "echo zero-source",
+                "await text One OS input at 0%", "echo partial-source",
+                "await text One OS output at 0%", "echo partial-sink",
+                "await text OS input unassigned", "echo unassigned-source",
                 "await text Connected", "click @295,524", "await text Unmute",
                 "click @220,524", "await text Desktop 75%",
             ]),
@@ -228,7 +238,13 @@ async def desktop(record, *, interrupted=False):
             await expect("unplugged")
             await send("select", input_selected=False, output_selected=True)
             await expect("selecting")
+            await send("select", input_selected=True, output_selected=True, detail="sink_above")
+            await expect("above")
             if record:
+                for detail, step in (("source_muted", "input-muted"), ("source_level", "input-level"),
+                                     ("sink_muted", "output-muted"), ("sink_level", "output-level")):
+                    await send("select", input_selected=True, output_selected=True, detail=detail)
+                    await expect(step)
                 await send("ready", "stop")
             else:
                 await send("ready", volume=70, muted=False)
@@ -237,6 +253,11 @@ async def desktop(record, *, interrupted=False):
                 await expect("other-sink")
                 await send("ready", volume=70, muted=False, detail="other_source")
                 await expect("other-source")
+                for detail, step in (("source_muted", "muted-source"), ("source_zero", "zero-source"),
+                                     ("source_partial", "partial-source"), ("sink_partial", "partial-sink"),
+                                     ("source_unassigned", "unassigned-source")):
+                    await send("ready", volume=70, muted=False, detail=detail)
+                    await expect(step)
                 await send("ready", "mute", volume=70, muted=False)
                 await send("ready", "up", volume=70, muted=True)
                 await send("ready", None if interrupted else "stop", volume=75, muted=True)

@@ -25,6 +25,11 @@ pub fn status(s: &Desktop, live: bool) -> &'static str {
         "ready" if live => match s.detail() {
             Some("other_sink") => "App on muted output",
             Some("other_source") => "App on muted input",
+            Some("source_unassigned") => "OS input unassigned",
+            Some("source_muted") => "OS input muted",
+            Some("source_zero") => "OS input at 0%",
+            Some("source_partial") => "One OS input at 0%",
+            Some("sink_partial") => "One OS output at 0%",
             _ => "Connected",
         },
         "observer" if live => "Connected",
@@ -84,7 +89,14 @@ pub fn transport(ui: &mut Ui, s: &Desktop, live: bool) {
             (false, false) => "System input and output unassigned",
             (false, true) => "System input unassigned",
             (true, false) => "System output unassigned",
-            (true, true) => "System audio levels",
+            (true, true) => match s.detail() {
+                Some("sink_above") => "System output above 100%",
+                Some("sink_muted") => "System output muted",
+                Some("source_muted") => "System input muted",
+                Some("sink_level") => "Recording mode requires system output at 100%",
+                Some("source_level") => "Recording mode requires system input at 100%",
+                _ => "System audio levels",
+            },
         };
         label(ui, r(28.0, 520.0), routing, 15.0, DIM, Align::Left);
     } else if s.recording() && s.phase() == "ready" {

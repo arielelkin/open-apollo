@@ -94,6 +94,10 @@ An owner can report **Waiting for Apollo power cycle** when an attachment
 has already been used for a cold start. **App on muted output** or
 **App on muted input** means an active stream is still routed to another
 muted device. Console does not move that stream or unmute the device.
+The owner can also report a muted, unassigned or silent OS input,
+including a single channel at zero. This describes the OS audio route.
+The hardware input meters can still move. In recording mode the status
+identifies which system level needs adjustment before recording.
 The launcher sends device availability, routing and level data over stdin
 and receives desktop button requests over stdout. **Desktop** level and
 **Mute desktop** act on the virtual playback device. The owner can supply
