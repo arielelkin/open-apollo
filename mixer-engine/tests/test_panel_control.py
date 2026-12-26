@@ -50,6 +50,96 @@ def test_desktop_controls_and_readback():
 
 
 @unprivileged
+@pytest.mark.parametrize("bench", [True, False])
+def test_live_monitor_effects(bench):
+    async def run():
+        async with running(runtime=True, bench=bench) as (session, source, port):
+            async def change(key, target, *, ok=True):
+                await wait(lambda: session.nonce)
+                previous = source.applied
+                result = await cli(session, port, key, target)
+                assert result[0] == (0 if ok else 1), result
+                if not ok:
+                    assert source.applied is previous
+                panel_audio.validate_panel(source.current, h5=bench, controls=session)
+
+            await change("mute", "off")
+            await change("level", "-90")
+            for key, other in (("dim", "mono"), ("mono", "dim")):
+                await change(key, "on")
+                assert source.current[control.FIELDS[key]]
+                assert set(session.options) == {"level", "mute", key}
+                await change(other, "on", ok=False)
+                await change("level", "-89.5", ok=False)
+                await change(key, "off")
+                assert not source.current[control.FIELDS[key]]
+            await change("dim", "on")
+            # A change made under DIM cannot authorize a louder restore.
+            source.applied.update(monitor_level_raw=13)
+            await wait(lambda: "dim" not in session.options)
+            await change("dim", "off", ok=False)
+            await change("mute", "on")
+            await change("mute", "off", ok=False)
+            await change("level", "-96")
+            await change("dim", "off")
+            assert source.state == (0, True) and not session.invalid
+    asyncio.run(run())
+
+
+def test_physical_effects_and_restore_ceiling():
+    source = Panel()
+    state = source.poll()[0]
+    for level in (1, 136):
+        state.update(monitor_level_raw=level, monitor_mute=False)
+        assert control.capabilities(state, False, level) == ("level", "mute", "dim", "mono")
+        for change in (dict(monitor_level_raw=137), dict(monitor_mute=True),
+                       dict(direct_monitor="input2"), dict(monitor_level_raw=0)):
+            assert "dim" not in control.capabilities(dict(state, **change), False, 148)
+        dim = dict(state, monitor_dim=True)
+        assert "dim" not in control.capabilities(dim, False, level - 1)
+        both = dict(dim, monitor_mono=True)
+        assert control.capabilities(both, False, level) == ("level", "mute")
+        assert control.capabilities(dict(both, monitor_level_raw=0, monitor_mute=True),
+                                    False, 0) == ("dim", "mono")
+
+
+@unprivileged
+def test_unrequested_effect_stops_bench_but_preserves_desktop_route():
+    async def run():
+        async with running(runtime=True, bench=True) as (session, source, port):
+            source.applied = dict(source.current, monitor_dim=True)
+            # Sampling (e.g. before the audio guard was attached) must
+            # never turn a front-panel change into a confirmed write.
+            session.sample(source.applied)
+            assert session.previous["monitor_dim"]
+            session.observer.audio_guard = lambda state: panel_audio.validate_panel(
+                state, h5=True, controls=session)
+            with pytest.raises(ValueError, match="effect"):
+                session.observer.refresh_panel()
+        async with running(runtime=True) as (session, source, port):
+            session.observer.audio_guard = lambda state: panel_audio.validate_panel(
+                state, controls=session)
+            source.applied = dict(source.current, monitor_dim=True)
+            assert session.observer.refresh_panel()
+            assert "direct1" not in session.options
+            source.applied = None
+            assert session.observer.refresh_panel()
+            assert (await cli(session, port, "--socket", session.path, "1", "direct", "on",
+                              verb="input"))[0] == 0
+            source.applied.update(monitor_dim=True, monitor_mono=True)
+            assert session.observer.refresh_panel()
+            assert session.route == "input1" and not session.options
+            source.applied.update(monitor_level_raw=64, monitor_mute=False)
+            assert session.observer.refresh_panel()
+            assert set(session.options) == {"level", "mute"}
+            assert not session.accepts_effects(dict(source.current, direct_monitor="changing"))
+            assert not session.invalid
+            with pytest.raises(ValueError, match="DIM"):
+                panel_audio.validate_panel(dict(source.current, direct_monitor="off"))
+    asyncio.run(run())
+
+
+@unprivileged
 def test_parked_bench_controls():
     async def run():
         async with running(runtime=True, bench=True) as (session, source, port):

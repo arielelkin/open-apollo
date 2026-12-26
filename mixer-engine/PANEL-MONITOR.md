@@ -80,7 +80,7 @@ starting. The usual `--observe-panel` command always stays read-only.
 | Driver parameter | Stereo session owner | Available operations |
 |---|---|---|
 | `mkii_controls=0` (default) | Any existing owner, no runtime socket | No ALSA panel writes. The separate attended test requires its original gate. |
-| `mkii_controls=1` | Foreground terminal or desktop supervisor | MON level, mute and both input monitor sends |
+| `mkii_controls=1` | Foreground terminal or desktop supervisor | MON level, mute, DIM, MONO and both input monitor sends |
 | `mkii_controls=2` | H5 supervisor with lifetime pipe | The same controls plus the parked bench checks below |
 
 Use a private directory owned by the desktop user, mode 0700. The socket
@@ -103,6 +103,10 @@ for a daemon on the former alternate client port.
 python3 tools/oa-daemon-client.py panel --observer --meters
 python3 tools/oa-daemon-client.py monitor mute off
 python3 tools/oa-daemon-client.py monitor level -90
+python3 tools/oa-daemon-client.py monitor dim on
+python3 tools/oa-daemon-client.py monitor dim off
+python3 tools/oa-daemon-client.py monitor mono on
+python3 tools/oa-daemon-client.py monitor mono off
 python3 tools/oa-daemon-client.py monitor mute on
 python3 tools/oa-daemon-client.py monitor level -96
 python3 tools/oa-daemon-client.py input 1 direct on
@@ -119,16 +123,26 @@ software ceiling and stop audio. Do not rely on the app to limit it.
   it by at most 6 dB. Mode 1 requires the first unmute at minimum, prevents
   raising MON while muted and allows restoring a previously observed
   unmuted level or a quieter setting.
+- Engage DIM or MONO individually after unmuting at minimum and raising
+  MON to at most −28 dB, with both sends off. While either is active,
+  mute and attenuation remain available. Clearing the effect can restore
+  full stereo output. The driver requires a level at or below both
+  −28 dB and the last observed unaltered stereo level. Lowering MON
+  lowers the allowed restore level too. With both sends off, muted
+  minimum also allows clearing either effect. In mode 1 a physical switch
+  change updates both clients. With a send active, clear effects on the
+  panel before changing that send. Clear both effects before closing.
 - Change one input monitor at a time with MON muted at minimum. Both
   sends start off. They leave the LINE capture route intact. Return
   both to off before shutdown.
-- Mode 2 requires MON muted at minimum and both sends off for every
-  extra control. Examples are `monitor hp -80`, `monitor dim on`,
-  `monitor mono off`, `input 1 gain 38`, `input 1 pad on`, `input 2 hpf on`
+- Mode 2 adds checks at muted minimum with both sends off. These include
+  DIM and MONO at zero, `monitor hp -80`, `input 1 gain 38`,
+  `input 1 pad on`, `input 2 hpf on`
   and `input 2 phase off`. HP can only go down, with the same absolute
   target range as MON. Gain moves by 1 dB per change within 10–47 dB.
   Input controls affect the recorded signal. Make these checks away
-  from a take. Clear DIM and MONO before operating MON or either send.
+  from a take. The recorder sequence restores DIM and MONO before
+  adjusting HP or preamps. An unrequested effect change stops the run.
 - Physical focus, MIC/LINE, stored 48V, LINK, ALT and talkback have
   readback only. A routing change can end the stereo session. The
   input and MON meters report digital lanes. There is no HP meter.

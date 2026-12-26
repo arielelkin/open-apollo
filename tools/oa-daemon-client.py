@@ -704,7 +704,7 @@ def main(argv=None) -> int:
     direct.add_argument("--input", type=int, help="physical input number, starting at 1")
     direct.add_argument("--socket", help="accept a supervised Twin change over a local socket")
     direct.add_argument("value", choices=("status", "on", "off"), nargs="?", default="status")
-    mon = sub.add_parser("monitor", help="local MON level, mute or bench HP, DIM and MONO")
+    mon = sub.add_parser("monitor", help="local MON level, mute, DIM and MONO, or bench HP")
     inp = sub.add_parser("input", help="local input monitoring or bench preamp controls")
     inp.add_argument("input", type=int, choices=(1, 2))
     for control, options in ((mon, OUTPUTS), (inp, INPUTS)):

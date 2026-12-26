@@ -17,6 +17,21 @@ OPERATIONS = ("level", "mute", "direct1", "direct2", "hp", "dim", "mono", "gain1
 ROUTES = ("off", "input1", "input2", "on")
 FIELDS = {"level": "monitor_level_raw", "mute": "monitor_mute", "hp": "hp1_level_raw",
           "dim": "monitor_dim", "mono": "monitor_mono"}
+EFFECT_LIMIT = 136  # -28 dB on MON
+
+
+def effects(values):
+    return tuple(key for key in ("dim", "mono") if values[FIELDS[key]])
+
+
+def restore_limit(values, heard_zero, ceiling):
+    """Track only levels observed with an unmuted, unaltered stereo mix."""
+    raw = values["monitor_level_raw"]
+    stereo = not values["monitor_mute"] and not effects(values)
+    heard_zero |= stereo and raw == 0
+    if not heard_zero or raw > 148:
+        return heard_zero, 0
+    return heard_zero, raw if stereo else min(ceiling, raw)
 
 
 def capabilities(values, bench, resume=0):
@@ -34,13 +49,21 @@ def capabilities(values, bench, resume=0):
             return ()
     parked = raw == 0 and muted
     options = []
-    if not values["monitor_dim"] and not values["monitor_mono"]:
+    active = effects(values)
+    if not active:
         if bench or not parked:
             options.append("level")
         if bench or not muted or raw <= resume:
             options.append("mute")
         if parked:
             options += ["direct1", "direct2"]
+    else:
+        # A physical switch must never hide mute or attenuation. Never
+        # grant a louder restore based on a level heard under DIM/MONO.
+        if raw:
+            options.append("level")
+        if not muted:
+            options.append("mute")
     if bench and parked and direct == "off":
         if values["hp1_level_raw"]:
             options.append("hp")
@@ -49,6 +72,12 @@ def capabilities(values, bench, resume=0):
             if values[f"preamp_{i}_gain"] >= 10:
                 options.append(f"gain{i+1}")
         options += ["pad1", "pad2", "hpf1", "hpf2", "phase1", "phase2"]
+    elif direct == "off":
+        live = 0 < raw <= min(resume, EFFECT_LIMIT)
+        if active and (parked or (live and len(active) == 1)):
+            options.extend(active)
+        elif not active and live and not muted:
+            options += ["dim", "mono"]
     return tuple(options)
 
 
@@ -66,6 +95,8 @@ class Change:
         if key in ("level", "hp"):
             field = FIELDS[key]
             if value > 148 or value > values[field] + 12 or (key == "hp" and value >= values[field]):
+                return None
+            if key == "level" and effects(values) and value > values[field]:
                 return None
             result[field] = value
             result[field.removesuffix("raw") + "tapered"] = monitor_hw_to_tapered(value)
@@ -103,6 +134,7 @@ class PanelControls(LocalMonitor):
         self.previous = self.target = None
         self.moved = self.mismatch = False
         self.route = "off"
+        self.confirmed_effects = ()
         self.unmuted_at_zero = False
         self.resume = self.generation = 0
 
@@ -110,6 +142,20 @@ class PanelControls(LocalMonitor):
         if self.busy and self.target["direct_monitor"] != self.route:
             return parked and direct in (self.route, "changing", self.target["direct_monitor"])
         return direct == self.route
+
+    def accepts_effects(self, values):
+        # Desktop users also operate physical switches. A recorder run
+        # admits only the confirmed or currently dispatched combination.
+        active = effects(values)
+        if active and (values["direct_monitor"] == "changing" or
+                       (self.busy and self.target["direct_monitor"] != self.route)):
+            return False
+        if not self.bench:
+            return True
+        if active and values["direct_monitor"] != "off":
+            return False
+        return (active == self.confirmed_effects or
+                (self.busy and active == effects(self.target)))
 
     def activate(self, write):
         """Called only after both streams are running and their owners checked."""
@@ -125,13 +171,8 @@ class PanelControls(LocalMonitor):
     def sample(self, values):
         now = _now()
         self.count += 1
-        raw = values["monitor_level_raw"]
-        if self.write and not values["monitor_mute"]:
-            self.unmuted_at_zero |= raw == 0
-            if self.unmuted_at_zero:
-                self.resume = raw
-        else:
-            self.resume = min(self.resume, raw)
+        if self.write:
+            self.unmuted_at_zero, self.resume = restore_limit(values, self.unmuted_at_zero, self.resume)
         if self.busy:
             if now - self.stamp >= .5:
                 self.mismatch = True
@@ -221,6 +262,7 @@ class PanelControls(LocalMonitor):
                     self.observer.last_panel != target or _now() >= limit):
                 return
             self.route = target["direct_monitor"]
+            self.confirmed_effects = effects(target)
             writer.write(b"applied " + line)
             await asyncio.wait_for(writer.drain(), .5)
             confirmed = True

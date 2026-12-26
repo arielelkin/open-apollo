@@ -176,7 +176,9 @@ async def desktop(record, *, interrupted=False):
                 "click @801,524", "await text Disconnect pending", "hits desktop- 0",
                 "text MON unmuted", "echo live", "await text Waiting for MON",
                 "hits desktop- 0", "echo focus", "await text MON above minimum",
-                "click @455,524", "echo pending", "await text Confirmation pending", "click @801,524",
+                "click @455,524", "echo pending", "await text DIM or MONO on",
+                "hits desktop- 0", "click @455,524", "echo effects",
+                "await text Confirmation pending", "click @801,524",
                 "text MONITOR", "notext Test instruction", "click @180,524", "click @455,524",
             ]),
             "await text Disconnected", "notext INPUT", "notext MONITOR", "notext UNKNOWN",
@@ -242,6 +244,8 @@ async def desktop(record, *, interrupted=False):
                 await expect("focus")
                 await send("finish", parked=False, detail="monitor_level")
                 await expect("pending")
+                await send("finish", parked=False, detail="monitor_effects")
+                await expect("effects")
                 await send("finish", "off", parked=True)
             await send("closed", detail="muted" if interrupted else None)
             assert await asyncio.wait_for(gui.wait(), 8) == 0
@@ -298,9 +302,29 @@ async def runtime_console(*, desktop, bench):
                 "await monitor true false -INF", "await text Blue outlines",
                 "click @560,375", "await monitor false false -INF",
                 "await text Blue outlines", "wheel @585,190 1 alt",
-                "await monitor false false -95.5 dB", "await text Blue outlines",
+                "await monitor false false -95.5 dB", "await text Blue outlines", "hits panel- 2",
                 "wheel @585,190 -1 alt", "await monitor false false -INF",
-                "await text Blue outlines", "notext Verified on the panel",
+                # Disable the last direct send before enabling either effect.
+                "await text Blue outlines", "click @560,375", "await text Blue outlines",
+                "click @350,442", "await text Blue outlines", "notext Monitor ON",
+                "click @560,375", "await text Blue outlines", "hits panel- 2",
+                "wheel @585,190 1 alt", "await text Blue outlines",
+                "monitor false false -95.5 dB", "hits panel- 4",
+                # One effect at a time. Neither gesture can increase the level.
+                "click @705,376", "await text Blue outlines", "text Dim ON", "hits panel- 3",
+                "click @840,376", "notext Checking", "text Mono OFF",
+                "drag @585,190 0 -45", "notext Checking",
+                "wheel @585,190 1 alt", "notext Checking", "monitor false false -95.5 dB",
+                "click @705,376", "await text Blue outlines", "text Dim OFF", "hits panel- 4",
+                "click @840,376", "await text Blue outlines", "text Mono ON",
+                "monitor false true -95.5 dB", "hits panel- 3",
+                # Mute, attenuate to minimum, then clear MONO to recover controls.
+                "click @560,375", "await text Blue outlines", "monitor true true -95.5 dB",
+                "hits panel- 2", "click @560,375", "notext Checking",
+                "wheel @585,190 -1 alt", "await text Blue outlines", "monitor true true -INF",
+                "hits panel- 1", "click @130,442", "notext Checking",
+                "click @840,376", "await text Blue outlines", "text Mono OFF",
+                "monitor true false -INF", "hits panel- 3", "notext Verified on the panel",
             ]
         else:
             lines += [
@@ -343,7 +367,8 @@ async def runtime_console(*, desktop, bench):
             if desktop and bench:
                 assert source.applied is None
             elif desktop:
-                assert source.direct == "input2" and source.state == (0, False)
+                assert source.direct == "off" and source.state == (0, True)
+                assert not source.current["monitor_dim"] and not source.current["monitor_mono"]
                 assert source.current["hp1_level_raw"] == 44
                 assert source.current["preamp_0_gain"] == 38
                 assert not source.current["preamp_0_pad"]

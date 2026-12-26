@@ -79,6 +79,7 @@ def validate_panel(state, initial=False, *, h5=False, controls=None):
     if controls and not initial:
         require(not controls.invalid, "unconfirmed panel change, check hardware before disconnecting")
         require(controls.accepts_route(direct, parked), "unexpected direct monitoring change")
+        require(controls.accepts_effects(state), "unexpected monitor effect change")
     else:
         require(direct == "off" or (h5 and not initial and
                 (direct in ("on", "input1", "input2") or (direct == "changing" and parked))),
@@ -89,8 +90,8 @@ def validate_panel(state, initial=False, *, h5=False, controls=None):
                 "select both rear LINE inputs with stored phantom and LINK off")
     require(not any(state[k] for k in ("preamp_0_hiz", "altmon_selection", "talkback_active")),
             "unexpected routing")
-    if state["monitor_dim"] or state["monitor_mono"]:
-        require(not initial and controls and controls.bench and parked and direct == "off",
+    if initial or not controls:
+        require(not state["monitor_dim"] and not state["monitor_mono"],
                 "unexpected DIM or MONO")
     require(state["monitor_level_raw"] <= 148, "monitor exceeds the checked range")
     if initial:

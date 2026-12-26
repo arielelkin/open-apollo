@@ -37,7 +37,7 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<(&str, 
     for name in names.split(' ') {
         let i = KEYS.iter().position(|(key, _)| *key == name)?;
         let (key, kind) = KEYS[i];
-        if seen & (1 << i) != 0 || (desktop && !matches!(kind, Level | Mute | Direct(_))) {
+        if seen & (1 << i) != 0 || (desktop && !matches!(kind, Level | Mute | Direct(_) | Dim | Mono)) {
             return None;
         }
         seen |= 1 << i;
@@ -51,6 +51,22 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<(&str, 
 pub(super) fn raw(db: f64) -> Option<u8> {
     let raw = 192.0 + 2.0 * db;
     (raw.fract() == 0.0 && (0.0..=192.0).contains(&raw)).then_some(raw as u8)
+}
+
+// The owner also checks the last level heard with both effects off.
+fn live_effect_allowed((raw, muted): (u8, bool), active: u8, current: u8) -> bool {
+    let live = (1..=136).contains(&raw);
+    if current == 0 {
+        active == 0 && !muted && live
+    } else {
+        (raw == 0 && muted) || (active == 1 && live)
+    }
+}
+
+struct RuntimeControl {
+    id: ControlId,
+    current: u8,
+    attenuate_only: bool,
 }
 
 impl PanelControl {
@@ -123,14 +139,7 @@ impl EngineMixer {
         property.value.as_ref()?.as_str()
     }
 
-    // A standalone client may also be pointed at a desktop socket. Only
-    // an explicit bench grant permits raising the level while muted.
-    fn attenuate_only(&self, muted: bool) -> bool {
-        muted && (self.desktop.is_some()
-            || !self.runtime_property().is_some_and(|text| text.split(' ').any(|name| name == "dim")))
-    }
-
-    fn runtime_control(&self, kind: PanelControl) -> Option<(ControlId, u8)> {
+    fn runtime_control(&self, kind: PanelControl) -> Option<RuntimeControl> {
         let client = self.monitor_client.as_ref()?;
         if client.pending.is_some() || client.failed || client.ended
             || self.desktop.as_ref().is_some_and(|s| {
@@ -141,26 +150,31 @@ impl EngineMixer {
         {
             return None;
         }
-        let (token, key) = capability(self.runtime_property()?, kind, self.desktop.is_some())?;
+        let grants = self.runtime_property()?;
+        let (token, key) = capability(grants, kind, self.desktop.is_some())?;
         if client.declined_token.as_deref() == Some(token) { return None; }
-        let mon = self.panel_mon()?;
-        if mon.0 > 148 { return None; }
-        match kind {
-            Level | Mute | Direct(_) => {
-                if kind == Level && mon.0 == 0 && self.attenuate_only(mon.1) { return None; }
-                if Dim.value(self)? != 0 || Mono.value(self)? != 0 { return None; }
-                if matches!(kind, Direct(_)) && mon != (0, true) { return None; }
-            }
-            _ if mon != (0, true) || Direct(0).value(self)? != 0 || Direct(1).value(self)? != 0 => return None,
-            _ => (),
-        }
+        // A standalone client can use a desktop socket. Pad is specific
+        // to the parked bench, while DIM and MONO are shared.
+        let bench = self.desktop.is_none() && grants.split(' ').any(|name| name == "pad1");
+        let (raw, muted) = self.panel_mon()?;
+        if raw > 148 { return None; }
+        let parked = raw == 0 && muted;
+        let active = Dim.value(self)? + Mono.value(self)?;
         let current = kind.value(self)?;
-        if kind == Headphones && current == 0 { return None; }
-        Some((kind.id(token, key, current), current))
+        let attenuate_only = kind == Level && (active != 0 || (muted && !bench));
+        let allowed = match kind {
+            Level => raw != 0 || !attenuate_only,
+            Mute => active == 0 || !muted,
+            Direct(_) => parked && active == 0,
+            _ if Direct(0).value(self)? != 0 || Direct(1).value(self)? != 0 => false,
+            Dim | Mono if !bench => live_effect_allowed((raw, muted), active, current),
+            _ => parked && (kind != Headphones || current != 0),
+        };
+        allowed.then(|| RuntimeControl { id: kind.id(token, key, current), current, attenuate_only })
     }
 
     pub fn panel_control(&self, kind: PanelControl) -> Option<ControlId> {
-        self.runtime_control(kind).map(|(id, _)| id)
+        self.runtime_control(kind).map(|control| control.id)
     }
 
     pub(super) fn has_runtime_control(&self) -> bool {
@@ -190,12 +204,11 @@ impl EngineMixer {
         let id = action.id();
         let (_, name) = id.strip.rsplit_once('-')?;
         let (_, kind) = *KEYS.iter().find(|(key, _)| *key == name)?;
-        let (current_id, current) = self.runtime_control(kind)?;
+        let RuntimeControl { id: current_id, current, attenuate_only } = self.runtime_control(kind)?;
         if current_id != *id { return None; }
         let (token, key) = capability(self.runtime_property()?, kind, self.desktop.is_some())?;
         let command = format!("{token} {key}");
         let mut target = self.panel_mon()?;
-        let attenuate_only = kind == Level && self.attenuate_only(target.1);
         let client = self.monitor_client.as_mut()?;
         let knob = matches!(kind, Level | Headphones | Gain(_));
         let value = match action {
@@ -213,7 +226,7 @@ impl EngineMixer {
             Action::Tap(_) if !knob && client.drag.is_none() => 1 - current,
             _ => return None,
         };
-        if value == current { return None; }
+        if value == current || (attenuate_only && value > current) { return None; }
         match kind {
             Level => target.0 = value,
             Mute => target.1 = value != 0,
@@ -245,6 +258,29 @@ mod tests {
         assert!(capability(&grants[1..], Level, false).is_none());
         assert!(capability(&format!("{grants} hp"), Level, true).is_none());
         assert!(capability(&format!("{grants} hp"), Headphones, false).is_some());
+        let effects = format!("{nonce} level mute dim mono");
+        assert_eq!(capability(&effects, Dim, true), Some((nonce, "dim")));
+        assert_eq!(capability(&effects, Mono, true), Some((nonce, "mono")));
+        assert!(capability(&format!("{effects} pad1"), Dim, true).is_none());
+        assert!(capability(&format!("{effects} hp"), Mono, true).is_none());
+    }
+
+    #[test]
+    fn live_effects_are_exclusive_and_bounded() {
+        for raw in [1, 136] {
+            assert!(live_effect_allowed((raw, false), 0, 0));
+            assert!(!live_effect_allowed((raw, true), 0, 0));
+            assert!(!live_effect_allowed((raw, false), 1, 0));
+            assert!(live_effect_allowed((raw, false), 1, 1));
+            assert!(live_effect_allowed((raw, true), 1, 1));
+            assert!(!live_effect_allowed((raw, true), 2, 1));
+        }
+        assert!(!live_effect_allowed((0, false), 0, 0));
+        assert!(!live_effect_allowed((0, false), 1, 1));
+        assert!(!live_effect_allowed((137, false), 0, 0));
+        assert!(!live_effect_allowed((137, false), 1, 1));
+        assert!(!live_effect_allowed((0, false), 2, 1));
+        assert!(live_effect_allowed((0, true), 2, 1));
     }
 
     #[test]

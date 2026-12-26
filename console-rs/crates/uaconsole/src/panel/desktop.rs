@@ -66,6 +66,7 @@ pub fn transport(ui: &mut Ui, s: &Desktop, live: bool) {
                 Some("monitor_focus") => "Waiting for MON",
                 Some("monitor_live") => "MON unmuted",
                 Some("monitor_level") => "MON above minimum",
+                Some("monitor_effects") => "DIM or MONO on",
                 _ => return,
             };
             label(ui, r(28.0, 318.0), reason, 14.0, DIM, Align::Left);

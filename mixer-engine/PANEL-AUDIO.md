@@ -32,8 +32,10 @@ the streams close. Direct sends use the same flags and their separate
 route readback.
 The same snapshot reports the oldest panel generation still usable for
 a request while both flags are zero. This bound can be one ahead of the
-current readback while a new sample is pending. On the desktop driver, `monitor unmuted_at_zero 1` means the
-driver observed an unmuted MON at minimum during this transport.
+current readback while a new sample is pending. On the desktop driver,
+`monitor unmuted_at_zero 1` means the driver observed an unmuted MON
+at minimum with DIM and MONO off during this transport. It records
+panel state even when playback is silent.
 
 Only `--stereo-owner h5` accepts a prepared attended session with the
 original `mkii_monitor_test` gate enabled. It requires a supervisor lifetime pipe, direct monitoring
@@ -101,8 +103,9 @@ measured a 6 dB level change, mute, unmute and restore.
   Keep the raw card out of desktop discovery using
   `ACP_IGNORE=1` and `PULSE_IGNORE=1`. The desktop user needs authorized
   access to the prepared card's control and both PCM nodes. The session
-  does not grant access, load modules, upload DSP code or change routing
-  on the Apollo.
+  does not grant access, load modules or upload DSP code. Only an
+  explicit [local control request](PANEL-MONITOR.md#local-panel-controls)
+  can change the input monitor sends in an active session.
 * Use rear LINE 1/2 with both stored MIC phantom settings off, LINK,
   ALT, DIM and MONO off and the Hi-Z jack empty. Start muted at minimum.
   Stay at the terminal and keep the wiring and power unchanged. Keep a
