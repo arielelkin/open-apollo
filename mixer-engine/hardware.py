@@ -2700,6 +2700,7 @@ class HardwareRouter:
         # Direct-output signals in use: input tree index -> signal index
         # (CMxMixer::AllocateDirectOutputSignal)
         self._direct_out_signals: dict[int, int] = {}
+        self.on_monitor_link = None
         self.reset_direct_monitor()
         self._sync_driver_state()
 
@@ -2720,7 +2721,19 @@ class HardwareRouter:
         self._direct_monitor_buses = ()
         self._direct_monitor_admitted = False
         self.direct_monitor_supported = False
-        self.direct_monitor_enabled = False
+        self._monitored_buses = set()
+
+    @property
+    def direct_monitor_enabled(self) -> bool:
+        return bool(self._monitored_buses)
+
+    @property
+    def direct_monitor_inputs(self) -> tuple[bool, ...]:
+        """One session-only switch for each input in a recognized analog layout."""
+        profile = _DIRECT_MONITOR_MODELS.get(self.model.slug)
+        if not profile:
+            return ()
+        return tuple(bus in self._monitored_buses for bus in profile[3])
 
     def configure_direct_monitor(self) -> bool:
         """Start a new session with the direct mix off, regardless of saved state."""
@@ -2764,45 +2777,65 @@ class HardwareRouter:
         if not self._direct_monitor_ready():
             if self.direct_monitor_enabled:
                 self._silence_direct_monitor()
-            self.direct_monitor_supported = self.direct_monitor_enabled = False
+            self.direct_monitor_supported = False
         elif not self.direct_monitor_supported:
             self._direct_monitor_admitted = True
             self.direct_monitor_supported = self._silence_direct_monitor()
         return self.direct_monitor_supported
 
-    def _silence_direct_monitor(self) -> bool:
-        self.direct_monitor_enabled = False
+    def _silence_direct_monitor(self, buses=None) -> bool:
+        if buses is None:
+            buses = self._direct_monitor_buses
+        self._monitored_buses.difference_update(buses)
         if not self._direct_monitor_admitted or self.paused or not self.backend.connected:
             return False
         ok = True
-        for bus in self._direct_monitor_buses:
+        for bus in buses:
             # Even after a failure, try every remaining input and side.
             ok = self.backend.set_bus_fader(bus, 0.0, 0.0, 0.0) and ok
         return ok
 
-    def set_direct_monitor(self, enabled: bool) -> bool:
+    def set_direct_monitor(self, enabled: bool, channel: int | None = None) -> bool:
         """Change only the analog control-room sends for this device session."""
         if type(enabled) is not bool:
             return False
+        buses = self._direct_monitor_buses
+        if channel is not None:
+            if type(channel) is not int or not 0 <= channel < len(buses):
+                return False
+            # Console folds a linked pair into one strip. Addressing either
+            # member from the CLI must drive the same two sends.
+            pair = self._pair_of(channel)
+            if pair and self._linked(pair[0]):
+                if any(i < 0 or i >= len(buses) for i in pair):
+                    return False
+                buses = tuple(buses[i] for i in pair)
+            else:
+                buses = (buses[channel],)
         if enabled:
             if not self.direct_monitor_supported or not self.refresh_direct_monitor():
                 return False
-            self.direct_monitor_enabled = True
+            self._monitored_buses.update(buses)
             try:
-                if self._handle_solo_recalc(direct_only=True):
+                if self._handle_solo_recalc(direct_buses=buses):
                     return True
             except (TypeError, ValueError, OverflowError):
                 log.warning("Invalid strip value while enabling direct monitoring")
         # Roll a partial enable back to silence. A failed off write means
         # the hardware state is unknown, so withdraw the capability.
-        self.direct_monitor_supported = self._silence_direct_monitor() and self.direct_monitor_supported
+        if not self._silence_direct_monitor(buses):
+            self.direct_monitor_supported = False
+            # A failed write withdraws all controls until a new confirmed
+            # all-zero baseline. Silence any other previously live sends.
+            if self._monitored_buses:
+                self._silence_direct_monitor(tuple(self._monitored_buses))
         return not enabled and self.direct_monitor_supported
 
     def _write_input_mix(self, bus: int, linear: float | None, left: float,
                          right: float, solo_mute: bool = False) -> bool:
         """Gate sub 0 only, including pan, linked partners and solo replays."""
         if bus in self._direct_monitor_buses:
-            if not self.direct_monitor_enabled or not self.direct_monitor_supported:
+            if bus not in self._monitored_buses or not self.direct_monitor_supported:
                 if not self._direct_monitor_admitted or self.paused or not self.backend.connected:
                     return False
                 return self.backend.set_bus_fader(bus, 0.0, 0.0, 0.0)
@@ -3392,7 +3425,7 @@ class HardwareRouter:
             f"/devices/0/inputs/{i}/Solo/value"))
             for i in range(len(self._input_buses())))
 
-    def _handle_solo_recalc(self, *, direct_only: bool = False) -> bool:
+    def _handle_solo_recalc(self, *, direct_buses=None) -> bool:
         """Recalculate all bus gains based on solo state.
 
         When any channel is soloed, only soloed channels are audible —
@@ -3438,9 +3471,10 @@ class HardwareRouter:
         if self._truthy(self.state_tree.get_value("/RemoteSolo/value")):
             any_solo = True
 
+        direct_only = direct_buses is not None
         solo_flag = any_solo and self._has_feature(UA_FEAT_BUS_SOLO_FLAG)
         for i, bus, soloed, fader_db, muted in channels:
-            if direct_only and bus not in self._direct_monitor_buses:
+            if direct_only and bus not in direct_buses:
                 continue
             if self._pair_follower(i):
                 # A linked pair's right half: the leader writes its bus
@@ -3467,6 +3501,8 @@ class HardwareRouter:
                     encode_mix_coeff_r(fader_db, pan), solo_mute=flagged)
             if direct_only and not ok:
                 return False
+            if direct_only and not any(b in direct_buses for b in self._second_bus(i)):
+                continue
             ok = self._write_partner_bus(i, fader_db, zero, solo_mute=flagged)
             if direct_only and not ok:
                 return False
@@ -4069,6 +4105,15 @@ class HardwareRouter:
         if pair is None or pair[0] != leader:
             return
         right = pair[1]
+        # A link must neither expose a previously silent input nor hide
+        # a live send behind the left channel's OFF indicator.
+        buses = self._direct_monitor_buses
+        if (on and self.direct_monitor_supported and max(pair) < len(buses)
+                and (buses[leader] in self._monitored_buses) !=
+                    (buses[right] in self._monitored_buses)):
+            self.set_direct_monitor(False, leader)
+            if self.on_monitor_link:
+                self.on_monitor_link()
         rbase, lbase = f"{IN_BASE}/{right}", f"{IN_BASE}/{leader}"
         pan, pan2 = (-1.0, 1.0) if on else (0.0, 0.0)
         values = [(f"{rbase}/Stereo/value", on),

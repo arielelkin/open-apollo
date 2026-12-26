@@ -71,6 +71,17 @@ def test_direct(client, capsys, operation, reply, success):
     assert srv.commands == [expected]
 
 
+@pytest.mark.parametrize("operation", ["status", "on", "off"])
+def test_monitor_by_input(client, capsys, operation):
+    path = "/devices/0/inputs/1/DirectMonitor/value"
+    value = "off" if operation == "status" else operation
+    server = Server(lambda cmd: [{"path": path, "data": value, "parameters": {"func_id": 1}}])
+    assert run(client, server, "direct", "--input", "2", operation) == 0
+    assert f"Input 2 monitor {value.upper()}" in capsys.readouterr().out
+    expected = f"get {path}?func_id=1" if operation == "status" else f"set {path}?func_id=1 {value}"
+    assert server.commands == [expected]
+
+
 def test_direct_row_requires_capability(client):
     tree = {"children": {}, "properties": {"DirectMonitor": {"value": "unknown"},
                                           "AltMonSelection": {"value": 0}}}

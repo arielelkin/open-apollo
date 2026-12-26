@@ -53,16 +53,21 @@ def test_direct_switch():
                 source.direct = mon.DIRECT[index + 1][2]
                 return True
 
-            for setting in ("on", "off"):
+            for channel, setting, target in mon.DIRECT_STEPS:
                 step = asyncio.create_task(session.step(accept))
                 await wait(lambda: session.offer)
                 token = session.offer.encode() + b"\n"
                 assert (await cli(session, port, "mute", "off"))[0] == 1
-                assert (await cli(session, port, "--socket", session.path, source.direct, verb="direct"))[0] == 1
-                result, out, err = await cli(session, port, "--socket", session.path, setting, verb="direct")
+                args = ("--socket", session.path, "--input")
+                assert (await cli(session, port, *args, str(3-channel), setting, verb="direct"))[0] == 1
+                wrong = "off" if setting == "on" else "on"
+                assert (await cli(session, port, *args, str(channel), wrong, verb="direct"))[0] == 1
+                result, out, err = await cli(session, port, *args, str(channel), setting, verb="direct")
                 assert not result and setting.upper() in out, (result, out, err)
                 await step
-                assert source.state == (0, True) and source.direct == setting
+                assert source.state == (0, True) and source.direct == target
+                result, out, err = await cli(session, port, "--input", str(channel), "status", verb="direct")
+                assert not result and f"Input {channel} monitor {setting.upper()}" in out
                 assert not await request(session.path, token)
     asyncio.run(run())
 
@@ -85,7 +90,8 @@ def test_direct_refuses_unmuted_or_unconfirmed():
 
             step = asyncio.create_task(session.step(no_change))
             await wait(lambda: session.offer)
-            assert (await cli(session, port, "--socket", session.path, "on", verb="direct"))[0] == 1
+            assert (await cli(session, port, "--socket", session.path, "--input", "1",
+                              "on", verb="direct"))[0] == 1
             with pytest.raises(RuntimeError, match="target"):
                 await step
     asyncio.run(run())

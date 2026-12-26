@@ -54,6 +54,19 @@ def test_direct_monitor_runtime(tree, preserve):
 
     assert tree.get_value(path) == "off"
     assert tree.get_value(DIRECT_AVAILABLE + "/value") is True
+    per_input = [f"/devices/0/inputs/{i}/DirectMonitor/value" for i in range(4)]
+    assert all(tree.get_value(p) == "off" for p in per_input)
+    d._dispatch_cmd(c, Command("set", per_input[1], "on", raw_params={"func_id": "2"}))
+    assert c.messages()[-1]["data"] == "on"
+    assert [tree.get_value(p) for p in per_input] == ["off", "on", "off", "off"]
+    assert tree.get_value(path) == "mixed" and per_input[1] not in tree._dirty
+    tree.set("/devices/0/inputs/0/Stereo/value", True)
+    assert tree.get_value(path) == "off"
+    assert all(tree.get_value(p) == "off" for p in per_input)
+    d._dispatch_cmd(c, Command("set", per_input[1], "on", raw_params={"func_id": "3"}))
+    assert [tree.get_value(p) for p in per_input] == ["on", "on", "off", "off"]
+    tree.set("/devices/0/inputs/0/Stereo/value", False)
+    assert [tree.get_value(p) for p in per_input] == ["on", "on", "off", "off"]
     assert "error" in request(1)
     assert request("on")["data"] == tree.get_value(path) == "on"
     assert path not in tree._dirty
@@ -63,6 +76,7 @@ def test_direct_monitor_runtime(tree, preserve):
     assert "error" in request("on") and not backend.bus_params
     d._on_device_resumed()
     assert tree.get_value(path) == "off"
+    assert all(tree.get_value(p) == "off" for p in per_input)
     assert request("on")["data"] == "on"
     backend.input_strips_live = lambda count: False
     d._poll_driver_rate(force=True)

@@ -452,6 +452,35 @@ def test_direct_monitor_only_gates_analog_cr(tree):
     assert tree.get_value(f"{IN}/1/Mute/value") is True
 
 
+@pytest.mark.parametrize("linked", [False, True])
+def test_input_monitor_changes_only_the_requested_send(tree, linked):
+    r, be = monitor_router(tree)
+    tree.on_set = r.on_set
+    assert r.configure_direct_monitor()
+    tree.set(f"{IN}/0/Stereo/value", linked)
+    be.clear()
+    for invalid in (-1, 4, True, "2"):
+        assert not r.set_direct_monitor(True, invalid)
+    assert not be.bus_params
+    expected = [False] * 4
+    for channel, enabled in ((1, True), (0, True), (1, False), (0, False)):
+        be.clear()
+        assert r.set_direct_monitor(enabled, channel)
+        affected = (0, 1) if linked else (channel,)
+        for i in affected:
+            expected[i] = enabled
+        assert r.direct_monitor_inputs == tuple(expected)
+        assert not be.mixer_params and not be.driver_params
+        for writes in (be.bus_params, be.bus_params_r):
+            assert [(b, sub) for b, sub, gain in writes] == [(i, 0) for i in affected]
+            if not enabled:
+                assert all(gain == 0 for b, sub, gain in writes)
+        be.clear()
+        r._handle_solo_recalc()
+        for writes in (be.bus_params, be.bus_params_r):
+            assert all(not gain for b, sub, gain in writes if b < 4 and not expected[b] and not sub)
+
+
 def test_direct_monitor_solo_and_device_session(tree):
     r, be = monitor_router(tree)
     tree.set(f"{IN}/1/Solo/value", True)

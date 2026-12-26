@@ -1042,7 +1042,13 @@ impl App {
             surface.format(),
             self.assets.images.clone(),
         );
-        self.meter_period = meter_period(window.current_monitor().and_then(|m| m.refresh_rate_millihertz()));
+        // The panel reads the device every 50 ms. Drawing duplicate samples
+        // at the display refresh rate needlessly loads software renderers.
+        self.meter_period = if matches!(self.source, ModelSource::Panel(..)) {
+            Duration::from_millis(50)
+        } else {
+            meter_period(window.current_monitor().and_then(|m| m.refresh_rate_millihertz()))
+        };
         self.gpu = Some(Gpu {
             window,
             surface,
@@ -1192,6 +1198,14 @@ impl ApplicationHandler for App {
         } = cause
         {
             self.next_tick = Some(requested_resume + self.meter_period);
+            if let Some(panel) = crate::panel::observer(&*self.model) {
+                let generation = panel.meter_generation();
+                if !self.model.pump() && crate::panel::observer(&*self.model)
+                    .is_some_and(|p| p.meter_generation() == generation)
+                {
+                    return;
+                }
+            }
             self.changed();
         }
     }

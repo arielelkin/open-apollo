@@ -908,8 +908,18 @@ fn main_strip(ui: &mut Ui, model: &dyn MixerModel, s: &StripInfo, pos: GroupPos)
         let (bw, bh) = ui.skin("views", "Switch-Small").and_then(|k| k.size()).unwrap_or((32.0, 19.0));
         let y = r.y + ((r.h - bh) / 2.0).floor();
         let mid = (r.w / 2.0).floor();
-        ui.toggle("Switch-Small", Some("S"), st.solo, true, Rect::new(mid - bw - 3.0, y, bw, bh), cid(s, Control::Solo), None);
-        ui.toggle("Switch-Small-Red", Some("M"), st.mute, true, Rect::new(mid + 3.0, y, bw, bh), cid(s, Control::Mute), None);
+        let (bw, gap) = if let Some((on, writable)) = model.direct_monitor(&s.id) {
+            let rect = Rect::new(mid - 17.0, y, 34.0, bh);
+            ui.toggle("Switch-Small", Some("MON"), on, writable, rect, None, None);
+            if writable {
+                ui.hit(rect, ControlId { strip: s.id.clone(), control: Control::DirectMonitor(!on) }, HitKind::Tap);
+            }
+            (24.0, 20.0)
+        } else {
+            (bw, 3.0)
+        };
+        ui.toggle("Switch-Small", Some("S"), st.solo, true, Rect::new(mid - bw - gap, y, bw, bh), cid(s, Control::Solo), None);
+        ui.toggle("Switch-Small-Red", Some("M"), st.mute, true, Rect::new(mid + gap, y, bw, bh), cid(s, Control::Mute), None);
     }
     if let Some(r) = g.pre_post {
         ui.toggle("Switch", Some("PRE"), st.pre, true, Rect::new(8.0, r.y, 40.0, r.h), cid(s, Control::PrePost), None);

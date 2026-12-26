@@ -77,7 +77,7 @@ def validate_panel(state, initial=False, *, h5=False):
     direct = state.get("direct_monitor")
     parked = state["monitor_mute"] and state["monitor_level_raw"] == 0
     require(direct == "off" or (h5 and not initial and
-            (direct == "on" or (direct == "changing" and parked))),
+            (direct in ("on", "input1", "input2") or (direct == "changing" and parked))),
             "unexpected direct monitoring state")
     for i in range(2):
         k = f"preamp_{i}_"

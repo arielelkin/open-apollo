@@ -13,7 +13,8 @@ The [direct monitor setting](../driver/TWIN-MKII.md#direct-monitoring)
 controls the analog mix into MON independently of recording and host
 playback. It defaults to off when setup succeeds. The stereo session
 requires a driver that reports this setting. Both Console and the CLI
-show the driver state. Physical isolation is still awaiting measurement.
+show each send separately. The earlier H5 run recorded a quiet output
+during stereo recording. Physical checks of the individual switches are pending.
 
 The default owner is a foreground terminal. A desktop supervisor may
 use `--stereo-owner desktop` and hold the write end of an empty pipe to
@@ -25,9 +26,12 @@ Only `--stereo-owner h5` accepts a prepared attended session with the
 MON gate enabled. It requires a supervisor lifetime pipe, direct monitoring
 off at startup and a padded recorder as the only load. It gives the
 audio server no device write privileges. The local supervisor uses
-`panel_monitor.MonitorSession(..., direct=True)` to offer a switch to
-Console or the CLI. A change requires MON muted at minimum, a one-use
+`panel_monitor.MonitorSession(..., direct=True)` to offer one switch on
+one input to Console or the CLI. A change requires MON muted at minimum, a one-use
 local confirmation and fresh driver readback.
+The sequence enables 1, enables 2, disables 1, then disables 2.
+Read `/devices/0/inputs/N/DirectMonitor/value` (zero-based N) for each send
+or use `oa-daemon-client.py direct --input 2 status` (one-based input).
 
 Restore **OFF** before stopping either stream. If the switch fails,
 assume monitoring may be on. Keep MON muted at minimum, leave only the

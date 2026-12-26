@@ -8,6 +8,7 @@ import sys
 import unittest
 
 from panel_fixture import cli, running
+from panel_monitor import DIRECT_STEPS
 
 CONSOLE = os.environ.get("OA_TEST_UACONSOLE")
 CONTROLS = [
@@ -23,21 +24,30 @@ def exercise(refuse, disconnect=False, idle=False, direct=False):
         async with running(direct=direct) as (session, source, port):
             folder = session.path.parent
             script = folder / "test.drive"
-            lines = ["await text SUPERVISED", "await text Direct monitoring", "await text OFF"]
+            lines = ["await text SUPERVISED", "await text Monitor OFF",
+                     "notext Direct monitoring", "notext Enable direct"]
             if not direct:
                 lines.append("await monitor false false -22.0 dB")
             lines += ["hits panel- 0", "echo connected"]
-            controls = ([("Enable direct monitoring", True, -96), ("Disable direct monitoring", True, -96)]
+            controls = ([(f"Input {ch} monitor", True, -96) for ch, _, _ in DIRECT_STEPS]
                         if direct else CONTROLS)
             count = 0 if idle else 1 if refuse else len(controls)
-            for label, mute, level in controls[:count]:
-                lines += ["await text " + label, "click @750,524", "text Checking",
-                          "click @750,524"]
+            for index, (label, mute, level) in enumerate(controls[:count]):
+                lines += ["await text " + label]
+                click = "click @750,524"
+                if direct:
+                    # The other strip and the old global hit area are inert.
+                    left = DIRECT_STEPS[index][0] == 1
+                    click = "click @130,442" if left else "click @350,442"
+                    lines += ["hits panel- 1", "click @750,524",
+                              "click @350,442" if left else "click @130,442", "text " + label]
+                lines += [click, "text Checking", click]
                 if refuse:
-                    lines += ["await text Do not retry", "notext Verified on the panel",
+                    lines += ["await text Change unconfirmed", "notext Verified on the panel",
                               "hits panel- 0"]
                 elif direct:
-                    lines += ["await text Driver confirmed", "notext Verified on the panel"]
+                    lines += ["await text Driver confirmed", "notext Verified on the panel",
+                              f"echo confirmed-{index}"]
                 else:
                     lines += ["await text Verified on the panel",
                               f"await monitor {str(mute).lower()} false {level:.1f} dB"]
@@ -65,7 +75,7 @@ def exercise(refuse, disconnect=False, idle=False, direct=False):
                 calls.append(index)
                 _, mute, level = controls[index]
                 if direct:
-                    source.direct = ("on", "off")[index]
+                    source.direct = DIRECT_STEPS[index][2]
                 source.state = (192 + 2 * level, mute)
                 await asyncio.sleep(.2)
                 if disconnect:
@@ -100,7 +110,13 @@ def exercise(refuse, disconnect=False, idle=False, direct=False):
                         base = "/devices/0/outputs/4/"
                         _, muted, level = controls[index]
                         if direct:
+                            # The next offer replaces this transient status.
+                            await wait_for(f"confirmed-{index}".encode())
                             assert values["/devices/0/DirectMonitor/value"] == source.direct
+                            for i in (0, 1):
+                                armed = source.direct in ("on", f"input{i + 1}")
+                                path = f"/devices/0/inputs/{i}/DirectMonitor/value"
+                                assert values[path] == ("on" if armed else "off")
                         assert values[base + "Mute/value"] is muted
                         assert values[base + "CRMonitorLevel/value"] == level
                     assert calls == list(range(index + 1))
@@ -136,11 +152,11 @@ async def desktop(record, *, interrupted=False):
             "notext Sound Settings", "notext Connect", "hits desktop- 0", "echo absent",
             "await text Apollo detected", "notext INPUT", "notext MONITOR", "notext Twin",
             "notext Sound Settings", "notext Connect", "hits desktop- 0", "echo detected",
-            "await text Connected", "text INPUT", "text MONITOR", "text Direct monitoring",
+            "await text Connected", "text INPUT", "text MONITOR", "text Monitor OFF",
             "notext Beta", "hits desktop- 0", "echo observing",
             "await text No Apollo connected", "notext Twin", "notext MUTED", "echo unplugged",
             "await text System input unassigned", "notext Sound Settings", "echo selecting",
-            "await text Connected", "text Direct monitoring", "text OFF", "text 48 kHz",
+            "await text Connected", "notext Direct monitoring", "text Monitor OFF", "text 48 kHz",
             "notext Sound Settings", "notext Beta",
             *(["notext Desktop 70%"] if record else [
                 "await text Desktop 70%", "click @295,524", "await text Unmute",

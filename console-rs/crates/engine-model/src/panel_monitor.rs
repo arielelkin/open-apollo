@@ -16,7 +16,8 @@ struct Offer {
     message: String,
     id: ControlId,
     target: (u8, bool),
-    label: String,
+    label: &'static str,
+    input: Option<usize>,
 }
 
 fn parse(message: &str, current: (u8, bool)) -> Option<Offer> {
@@ -26,20 +27,24 @@ fn parse(message: &str, current: (u8, bool)) -> Option<Offer> {
     }
     // The local supervisor offers one exact change. Switching direct
     // monitoring never changes MON and requires mute at minimum.
-    let (old, target, control, label) = match values {
-        "direct on" => ((0, true), (0, true), Control::DirectMonitor(true), "Enable direct monitoring"),
-        "direct off" => ((0, true), (0, true), Control::DirectMonitor(false), "Disable direct monitoring"),
-        "148 0 136 0" => ((148, false), (136, false), Control::MonitorLevel, "Set MON to −28 dB"),
-        "136 0 136 1" => ((136, false), (136, true), Control::MonitorMute, "Mute MON"),
-        "136 1 136 0" => ((136, true), (136, false), Control::MonitorMute, "Unmute MON"),
-        "136 0 148 0" => ((136, false), (148, false), Control::MonitorLevel, "Restore MON to −22 dB"),
+    let parked = (0, true);
+    let (old, target, control, label, input) = match values {
+        "direct 1 on" => (parked, parked, Control::DirectMonitor(true), "Input 1 monitor", Some(0)),
+        "direct 2 on" => (parked, parked, Control::DirectMonitor(true), "Input 2 monitor", Some(1)),
+        "direct 1 off" => (parked, parked, Control::DirectMonitor(false), "Input 1 monitor", Some(0)),
+        "direct 2 off" => (parked, parked, Control::DirectMonitor(false), "Input 2 monitor", Some(1)),
+        "148 0 136 0" => ((148, false), (136, false), Control::MonitorLevel, "Set MON to −28 dB", None),
+        "136 0 136 1" => ((136, false), (136, true), Control::MonitorMute, "Mute MON", None),
+        "136 1 136 0" => ((136, true), (136, false), Control::MonitorMute, "Unmute MON", None),
+        "136 0 148 0" => ((136, false), (148, false), Control::MonitorLevel, "Restore MON to −22 dB", None),
         _ => return None,
     };
     (current == old).then(|| Offer {
         message: message.to_owned(),
         id: ControlId { strip: format!("panel-{nonce}").into(), control },
         target,
-        label: label.to_owned(),
+        label,
+        input,
     })
 }
 
@@ -145,7 +150,7 @@ impl EngineMixer {
         }
         let offer = parse(text, self.panel_mon()?)?;
         if let Control::DirectMonitor(on) = offer.id.control {
-            let current = self.panel_value("/devices/0/DirectMonitor")?.as_str()?;
+            let current = self.panel_input_monitor(offer.input?)?;
             if current != if on { "off" } else { "on" } {
                 return None;
             }
@@ -153,8 +158,16 @@ impl EngineMixer {
         Some(offer)
     }
 
-    pub fn panel_monitor_action(&self) -> Option<(ControlId, String)> {
-        self.current_offer().map(|o| (o.id, o.label))
+    pub fn panel_input_monitor(&self, index: usize) -> Option<&str> {
+        self.panel_value(&format!("/devices/0/inputs/{index}/DirectMonitor"))?.as_str()
+    }
+
+    pub fn panel_input_action(&self, index: usize) -> Option<ControlId> {
+        self.current_offer().filter(|o| o.input == Some(index)).map(|o| o.id)
+    }
+
+    pub fn panel_monitor_action(&self) -> Option<(ControlId, &'static str)> {
+        self.current_offer().filter(|o| o.input.is_none()).map(|o| (o.id, o.label))
     }
 
     fn monitor_capable(&self) -> bool {
@@ -169,19 +182,21 @@ impl EngineMixer {
             return None;
         }
         Some(if client.failed {
-            "Direct mix may be on. Mute MON at minimum. Do not retry."
+            "Change unconfirmed"
         } else if client.ended {
             "Supervised session ended"
         } else if client.pending.as_ref().is_some_and(|p| matches!(p.offer.id.control, Control::DirectMonitor(_))) {
-            "Checking direct monitoring…"
+            "Checking input monitor…"
         } else if client.pending.is_some() {
             "Checking readback and external audio…"
-        } else if let Some(Control::DirectMonitor(on)) = client.verified.as_ref().map(|o| &o.id.control) {
-            if self.panel_value("/devices/0/DirectMonitor").and_then(|v| v.as_str())
-                == Some(if *on { "on" } else { "off" }) {
-                "Driver confirmed the direct mix. MON is muted."
+        } else if let Some(offer) = self.current_offer().filter(|o| o.input.is_some()) {
+            offer.label
+        } else if let Some((index, Control::DirectMonitor(on))) = client.verified.as_ref()
+            .and_then(|o| Some((o.input?, &o.id.control))) {
+            if self.panel_input_monitor(index) == Some(if *on { "on" } else { "off" }) {
+                "Driver confirmed input monitor"
             } else {
-                "Waiting for direct monitor readback"
+                "Checking input monitor…"
             }
         } else if client.verified.as_ref().is_some_and(|o| Some(o.target) == self.panel_mon()) {
             "Verified on the panel and external recorder"
@@ -270,6 +285,13 @@ mod tests {
     fn only_a_current_finite_offer_can_be_pressed() {
         let id = "0123456789abcdef0123456789abcdef";
         let down = format!("{id} 148 0 136 0");
+        for value in ["direct on", "direct 0 on", "direct 3 off", "direct 1 yes"] {
+            assert!(parse(&format!("{id} {value}"), (0, true)).is_none());
+        }
+        let enable = format!("{id} direct 2 on");
+        assert_eq!(parse(&enable, (0, true)).unwrap().input, Some(1));
+        assert!(parse(&enable, (0, false)).is_none());
+        assert!(parse(&enable, (1, true)).is_none());
         assert!(parse(&down, (148, false)).is_some());
         assert!(parse(&down, (136, false)).is_none());
         assert!(parse(&down, (148, true)).is_none());

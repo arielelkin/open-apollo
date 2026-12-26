@@ -179,14 +179,7 @@ pub fn draw_monitor_column(ui: &mut Ui, model: &dyn MixerModel, view: &ViewState
     let opts = model.monitor_options();
     // View > Section > Show Monitor Correction (`Rack_ShowSection` 0xf) hides the correction rows.
     let correction = view.show_monitor_correction;
-    let mut st = MonitorStack::new(r.h, opts.alt_count, opts.controller, correction && opts.hp_correction.is_some(), correction && opts.speaker_correction.is_some());
-    let direct = model.direct_monitor();
-    if direct.is_some() {
-        st.silk -= 40.0;
-        st.show_label -= 40.0;
-        st.show_buttons -= 40.0;
-        st.cue_outputs -= 40.0;
-    }
+    let st = MonitorStack::new(r.h, opts.alt_count, opts.controller, correction && opts.hp_correction.is_some(), correction && opts.speaker_correction.is_some());
     ui.at(r.x, r.y, |ui| {
         ui.fill(Rect::new(0.0, 0.0, STRIP_W, r.h), SECTION_BG);
         monitor_meters(ui, model.monitor_meters(), st.silk - 4.0);
@@ -199,14 +192,6 @@ pub fn draw_monitor_column(ui: &mut Ui, model: &dyn MixerModel, view: &ViewState
         button(ui, "Switch-Tight-Kerning", "CTRL\nROOM", view.show_ctrl_room, Rect::new(48.0, st.show_buttons, 40.0, 40.0), Control::MonitorPage(MonitorPage::ControlRoom), HitKind::Tap);
         let cue_open = view.sheet == Some(Sheet::Panel(Panel::CueOutputs));
         popover_button(ui, "Switch-Popover-Left", "CUE\nOUTPUTS", cue_open, Rect::new(8.0, st.cue_outputs, 80.0, 40.0), Control::CueOutputs);
-        if let Some((on, writable)) = direct {
-            let rect = Rect::new(8.0, st.cue_outputs + 40.0, 80.0, 40.0);
-            let label = if on { "DIRECT\nMON ON" } else { "DIRECT\nMON OFF" };
-            ui.toggle("Switch-Large-Tight-Kerning", Some(label), on, writable, rect, None, None);
-            if writable {
-                ui.hit(rect, mid(Control::DirectMonitor(!on)), HitKind::Tap);
-            }
-        }
         if let Some(y) = st.controller {
             let open = view.sheet == Some(Sheet::Panel(Panel::MonitorController));
             let r = Rect::new(8.0, y, 80.0, 40.0);

@@ -690,6 +690,7 @@ class MixerDaemon:
                  presets_dir=None, factory_presets=None,
                  catalogue=None):
         self.state = state
+        self._direct_inputs = {}
         # Plugin hosting is inert unless a backend is injected: without one,
         # effect-slot SETs and GETs go through the tree exactly as before
         self.plugins_enabled = (plugin_hosting or plugin_backend is not None
@@ -886,6 +887,9 @@ class MixerDaemon:
         state.add_runtime_property(DIRECT_AVAILABLE,
                                    {"type": "bool", "value": False, "readonly": True})
         self._direct_router = hw_router if isinstance(hw_router, HardwareRouter) and not software_only else None
+        if self._direct_router is not None:
+            self._add_direct_inputs(len(self._direct_router.direct_monitor_inputs))
+            self._direct_router.on_monitor_link = self._publish_direct_monitor
         if self._hw_online:
             self._sync_direct_monitor(attach=True)
         self._preserve_session = False
@@ -2153,6 +2157,13 @@ class MixerDaemon:
                 self._push_if_present(
                     f"/devices/0/inputs/{inp}/SelectedOnFront", ch == sel, force)
 
+    def _add_direct_inputs(self, count):
+        for i in range(count):
+            path = f"/devices/0/inputs/{i}/DirectMonitor"
+            self.state.add_runtime_property(path, {"type": "string", "value": "unknown",
+                                                   "readonly": True})
+            self._direct_inputs[path] = i
+
     def _sync_direct_monitor(self, *, attach=False, reset=False):
         router = self._direct_router
         if router is None:
@@ -2168,7 +2179,11 @@ class MixerDaemon:
     def _publish_direct_monitor(self):
         router = self._direct_router
         supported = router.direct_monitor_supported
-        setting = "on" if router.direct_monitor_enabled else "off"
+        inputs = router.direct_monitor_inputs
+        for path, i in self._direct_inputs.items():
+            value = "on" if i < len(inputs) and inputs[i] else "off"
+            self._push_if_present(path, value if supported and i < len(inputs) else "unknown")
+        setting = "off" if not any(inputs) else "on" if all(inputs) else "mixed"
         self._push_if_present(DIRECT_MONITOR, setting if supported else "unknown")
         self._push_if_present(DIRECT_AVAILABLE, supported)
 
@@ -2856,7 +2871,8 @@ class MixerDaemon:
             old = resolved.get("value")
             resolved["value"] = value
             if old != value:
-                if path.removesuffix("/value") not in (DIRECT_MONITOR, DIRECT_AVAILABLE):
+                ctrl = path.removesuffix("/value")
+                if ctrl not in (DIRECT_MONITOR, DIRECT_AVAILABLE) and ctrl not in self._direct_inputs:
                     self.state._dirty[val_path] = value
                     self.state._schedule_save()
                 self.state._notify_subscribers(val_path, value, exclude=None)
@@ -3767,13 +3783,15 @@ class MixerDaemon:
             return
 
         resp_params = dict(cmd.raw_params) if cmd.raw_params else {}
-        if path.removesuffix("/value") == DIRECT_MONITOR:
+        control = path.removesuffix("/value")
+        if control == DIRECT_MONITOR or control in self._direct_inputs:
             # Never enqueue an enable for a later device or transport.
             if (self._direct_router is None or self._native_busy or self.hw_paused
                     or not self._hw_online or cmd.value not in ("on", "off")):
                 self._send_engine_error(client, path, "Direct monitoring unavailable", resp_params)
                 return
-            ok = self._direct_router.set_direct_monitor(cmd.value == "on")
+            ok = self._direct_router.set_direct_monitor(cmd.value == "on",
+                                                        self._direct_inputs.get(control))
             self._publish_direct_monitor()
             if not ok:
                 self._send_engine_error(client, path, "Direct monitoring change failed", resp_params)
@@ -4796,6 +4814,7 @@ class PanelObserver(MixerDaemon):
                          metering=ReadbackMeter(table), software_only=True,
                          sessions_dir=scratch / "sessions", presets_dir=scratch / "presets")
         state.add_runtime_property("/devices/0/PanelReadOnly", {"type": "bool", "value": True})
+        self._add_direct_inputs(2)
         # The Twin map has a physical HP encoder but no software knob. Give
         # _sync_level_readback a dB destination only on this read-only tree.
         hp = self.topology.output_index("hp", 0)
@@ -4878,8 +4897,13 @@ class PanelObserver(MixerDaemon):
     def _sync_front_panel(self, rb, last_rb, preamps):
         # The isolated driver exports the decoded selection, without the
         # whole readback block. CUE 1 carries headphone focus in Console.
-        self._push_if_present(DIRECT_MONITOR, rb.get("direct_monitor", "unknown"),
-                              force=not last_rb)
+        route = rb.get("direct_monitor", "unknown")
+        self._push_if_present(DIRECT_MONITOR, route, force=not last_rb)
+        for path, i in self._direct_inputs.items():
+            value = route
+            if route in ("input1", "input2"):
+                value = "on" if route == f"input{i + 1}" else "off"
+            self._push_if_present(path, value, force=not last_rb)
         focus = rb["front_panel_focus"]
         for index, inp in enumerate(preamps):
             self._push_if_present(f"/devices/0/inputs/{inp}/SelectedOnFront",

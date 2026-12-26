@@ -118,7 +118,7 @@ def test_bad_initial_panel(key, value):
 
 
 def test_direct_only_during_h5():
-    for value in ("on", "changing"):
+    for value in ("on", "input1", "input2", "changing"):
         sample = dict(state(), direct_monitor=value)
         with pytest.raises(ValueError):
             audio.validate_panel(sample)

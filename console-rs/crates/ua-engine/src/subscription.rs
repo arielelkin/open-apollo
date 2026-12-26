@@ -19,7 +19,7 @@ pub struct SubscriptionPlan {
     pub batches: Vec<Batch>,
 }
 
-const INPUT_PROPS: [&str; 33] = [
+const INPUT_PROPS: [&str; 34] = [
     "Stereo",
     "Active",
     "IOType",
@@ -27,6 +27,7 @@ const INPUT_PROPS: [&str; 33] = [
     "Solo",
     "SoloSafe",
     "Mute",
+    "DirectMonitor",
     "RecordPreEffects",
     "SelectedOnFront",
     "SRConvert",

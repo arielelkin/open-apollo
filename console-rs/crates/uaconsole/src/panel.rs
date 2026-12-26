@@ -101,7 +101,7 @@ fn input(ui: &mut Ui, mixer: &EngineMixer, index: usize, x: f32) {
         .map_or_else(|| "—".into(), |g| format!("{g:.0} dB"));
     readout(ui, x, 203.0, w, "Gain", &gain, TEXT);
     meter(ui, x, 242.0, w, store, strip.meters.first());
-    ui.fill(Rect::new(x, 292.0, w, 1.0), LINE);
+    ui.fill(Rect::new(x, 281.0, w, 1.0), LINE);
     for (i, (name, path)) in [("48V", p.phantom()), ("Pad", p.pad()),
                               ("Low cut", p.low_cut()), ("Phase", p.phase())].iter().enumerate() {
         let (state, color) = match mixer.panel_value(path).and_then(Value::as_bool) {
@@ -109,7 +109,27 @@ fn input(ui: &mut Ui, mixer: &EngineMixer, index: usize, x: f32) {
             Some(false) => ("Off", DIM),
             None => ("—", DIM),
         };
-        readout(ui, x, 314.0 + i as f32 * 38.0, w, name, state, color);
+        readout(ui, x, 293.0 + i as f32 * 29.0, w, name, state, color);
+    }
+
+    // The label follows this strip's reported send, never the clicked target.
+    let action = mixer.panel_input_action(index);
+    let send = mixer.panel_input_monitor(index);
+    let (state, color) = match send {
+        Some("on") => ("ON", GREEN),
+        Some("off") => ("OFF", if action.is_some() { TEXT } else { DIM }),
+        Some("changing") => ("…", AMBER),
+        _ => ("—", DIM),
+    };
+    let button = Rect::new(x, 422.0, w, 42.0);
+    ui.fill(button, if action.is_some() { GREEN } else { LINE });
+    ui.fill(Rect::new(x + 1.0, 423.0, w - 2.0, 40.0),
+            if send == Some("on") { Rgba::rgb8(23, 51, 48) } else { BASE });
+    label(ui, Rect::new(x + 12.0, 422.0, w - 60.0, 42.0), "Monitor", 15.0,
+          if action.is_some() { TEXT } else { DIM }, Align::Left);
+    label(ui, Rect::new(x + w - 58.0, 422.0, 46.0, 42.0), state, 12.0, color, Align::Right);
+    if let Some(id) = action {
+        ui.hit(button, id, HitKind::Tap);
     }
 }
 
@@ -171,18 +191,10 @@ pub fn draw(ui: &mut Ui, mixer: &EngineMixer) {
     let hp = store.topology().headphones.first()
         .and_then(|h| mixer.panel_value(&format!("{}/CRMonitorLevel", h.base)))
         .and_then(Value::as_f64).map_or_else(|| "—".into(), tapers::format_monitor_db);
-    let direct = mixer.panel_value("/devices/0/DirectMonitor").and_then(Value::as_str);
-    let (setting, tint) = match direct {
-        Some("off") => ("OFF", GREEN),
-        Some("on") => ("ON", AMBER),
-        Some("changing") => ("CHANGING", AMBER),
-        _ => ("UNKNOWN", DIM),
-    };
-    readout(ui, 494.0, 343.0, 412.0, "Direct monitoring", setting, tint);
-    readout(ui, 494.0, 376.0, 412.0, "Headphones", &hp, TEXT);
-    readout(ui, 494.0, 409.0, 412.0, "Mono", if mon.mono { "On" } else { "Off" }, TEXT);
+    readout(ui, 494.0, 350.0, 412.0, "Headphones", &hp, TEXT);
+    readout(ui, 494.0, 395.0, 412.0, "Mono", if mon.mono { "On" } else { "Off" }, TEXT);
     let dim = match mixer.monitor_options().dim { Some(true) => "On", Some(false) => "Off", None => "—" };
-    readout(ui, 494.0, 442.0, 412.0, "Dim", dim, TEXT);
+    readout(ui, 494.0, 440.0, 412.0, "Dim", dim, TEXT);
     if let Some(session) = mixer.desktop() {
         desktop::transport(ui, session, true);
     } else if let Some(status) = control {
@@ -190,7 +202,7 @@ pub fn draw(ui: &mut Ui, mixer: &EngineMixer) {
         if let Some((id, action)) = mixer.panel_monitor_action() {
             let r = Rect::new(604.0, 501.0, 328.0, 46.0);
             ui.fill(r, GREEN);
-            label(ui, r, &action, 16.0, BASE, Align::Center);
+            label(ui, r, action, 16.0, BASE, Align::Center);
             ui.hit(r, id, HitKind::Tap);
         }
     } else {

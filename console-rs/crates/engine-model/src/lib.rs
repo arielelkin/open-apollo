@@ -899,11 +899,13 @@ impl MixerModel for EngineMixer {
         self.surface_monitor_options()
     }
 
-    fn direct_monitor(&self) -> Option<(bool, bool)> {
-        if self.store.status() != &ua_engine::Status::Live || self.panel_offline() {
+    fn direct_monitor(&self, strip: &str) -> Option<(bool, bool)> {
+        if self.store.status() != &ua_engine::Status::Live || self.panel_offline()
+            || !self.store.topology().all_inputs.iter().any(|s| s.base.as_str() == strip)
+        {
             return None;
         }
-        let enabled = match self.str_at("/devices/0/DirectMonitor")? {
+        let enabled = match self.str_at(&format!("{strip}/DirectMonitor"))? {
             "on" => true,
             "off" => false,
             _ => return None,
@@ -1029,9 +1031,9 @@ impl MixerModel for EngineMixer {
             }
             return;
         }
-        if let Action::Tap(ControlId { control: Control::DirectMonitor(on), .. }) = action {
-            if self.direct_monitor() == Some((!*on, true)) {
-                self.store.request_setting("/devices/0/DirectMonitor", if *on { "on" } else { "off" });
+        if let Action::Tap(ControlId { control: Control::DirectMonitor(on), strip }) = action {
+            if self.direct_monitor(strip) == Some((!*on, true)) {
+                self.store.request_setting(&format!("{strip}/DirectMonitor"), if *on { "on" } else { "off" });
             }
             return;
         }

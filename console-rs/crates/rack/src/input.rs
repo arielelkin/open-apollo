@@ -35,7 +35,7 @@ pub enum Control {
     MonitorLevel,
     MonitorMono,
     MonitorMute,
-    /// Requested analog input mix to MON for this device session.
+    /// Requested state of this strip’s monitor send for the device session.
     DirectMonitor(bool),
     /// A local desktop session action. It never becomes an engine SET.
     Desktop(Arc<str>),

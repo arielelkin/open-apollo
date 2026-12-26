@@ -20,7 +20,11 @@ OFFER = "/devices/0/PanelMonitorOffer"
 PROOF_TIME = 10
 # (encoder position, mute). A run may stop at any point.
 STATES = ((148, False), (136, False), (136, True), (136, False), (148, False))
-DIRECT = ((0, True, "off"), (0, True, "on"), (0, True, "off"))
+# Exercise each independent send through the same one-use offer as MON.
+# Each tuple identifies the physical input, requested state and resulting mix.
+DIRECT_STEPS = ((1, "on", "input1"), (2, "on", "on"),
+                (1, "off", "input2"), (2, "off", "off"))
+DIRECT = ((0, True, "off"),) + tuple((0, True, state) for _, _, state in DIRECT_STEPS)
 
 
 def _now():
@@ -248,7 +252,8 @@ class MonitorSession:
             await self._settle(before)
             nonce = secrets.token_hex(16)
             if self.states is DIRECT:
-                self.offer = f"{nonce} direct {after[2]}"
+                channel, setting, _ = DIRECT_STEPS[self.index]
+                self.offer = f"{nonce} direct {channel} {setting}"
             else:
                 self.offer = f"{nonce} {before[0]} {int(before[1])} {after[0]} {int(after[1])}"
             deadline = _now() + timeout

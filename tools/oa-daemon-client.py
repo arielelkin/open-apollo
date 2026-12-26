@@ -3,7 +3,7 @@
 
     oa-daemon-client.py panel [--watch] [--json]    list preamps and monitor levels (port 4710)
     oa-daemon-client.py panel --meters --watch       display input and output bars
-    oa-daemon-client.py direct [status|on|off]       direct monitoring for this session
+    oa-daemon-client.py direct [--input N] [status|on|off]   input monitoring for this session
     oa-daemon-client.py monitor --socket PATH level DB   accept a supervised MON level
     oa-daemon-client.py monitor --socket PATH mute on    accept a supervised MON mute
     oa-daemon-client.py audio [--jack-libdir LIB] DIR PROGRAM [ARGS ...]   private stereo I/O
@@ -117,8 +117,9 @@ def cmd_request(conn: Conn, args) -> int:
             return 1
         if direct:
             value = msg["data"]
-            print(direct_label(value))
-            return int(value not in ("on", "off") or (setting and value != args.value))
+            print(direct_label(value, args.input))
+            known = ("on", "off") if args.input else ("on", "off", "input1", "input2", "mixed")
+            return int(value not in known or (setting and value != args.value))
         if setting:
             print(show(msg))
         else:
@@ -169,7 +170,7 @@ def panel_paths(tree, meters=False):
                 pre = row.get("children", {}).get("preamps", {}).get("children", {}).get("0", {})
                 if not reported(pre.get("properties", {}), "Gain"):
                     continue
-                paths = [f"{base}/{key}/value" for key in ("IOType", "Stereo")
+                paths = [f"{base}/{key}/value" for key in ("IOType", "Stereo", "DirectMonitor")
                          if reported(props, key)]
                 paths += [f"{base}/preamps/0/{key}/value" for key in
                           ("Gain", "48V", "Pad", "LowCut", "Phase", "HiZ")
@@ -201,8 +202,14 @@ def panel_paths(tree, meters=False):
             yield base, name, paths
 
 
-def direct_label(value):
+def direct_label(value, channel=None):
+    if not channel and value in ("input1", "input2"):
+        return f"Direct monitoring ON for input {value[-1]} only"
+    if not channel and value == "mixed":
+        return "Direct monitoring MIXED (see panel for individual inputs)"
     setting = value.upper() if value in ("on", "off", "changing") else "UNKNOWN"
+    if channel:
+        return f"Input {channel} monitor {setting}"
     return f"Direct monitoring {setting} (analog inputs to MON)"
 
 
@@ -222,6 +229,8 @@ def meter_lines(rows, values):
         detail = []
         if base == "/devices/0":
             yield "  " + direct_label(controls.get("DirectMonitor"))
+        elif "DirectMonitor" in controls:
+            detail.append("Monitor " + label(controls["DirectMonitor"]).upper())
         if "IOType" in controls:
             detail.append(label(controls["IOType"]))
         for key in ("Gain", "CRMonitorLevel"):
@@ -406,10 +415,11 @@ def cmd_monitor(conn: Conn, args) -> int:
             pass
         break
     if args.verb == "direct":
-        if not isinstance(offer, str) or not re.fullmatch(r"[a-f0-9]{32} direct " + args.value, offer):
+        requested = f"direct {args.input} {args.value}"
+        if not isinstance(offer, str) or not re.fullmatch(r"[a-f0-9]{32} " + requested, offer):
             print("No matching direct monitor change offered", file=sys.stderr)
             return 1
-        return accept_offer(args, offer, direct_label(args.value))
+        return accept_offer(args, offer, direct_label(args.value, args.input))
     if not isinstance(offer, str) or not re.fullmatch(r"[a-f0-9]{32} [0-9]{1,3} [01] [0-9]{1,3} [01]", offer):
         print("No supervised monitor change available", file=sys.stderr)
         return 1
@@ -539,6 +549,7 @@ def main(argv=None) -> int:
     panel.add_argument("--for", dest="duration", type=float, metavar="SECONDS")
     direct = sub.add_parser("direct", help="analog inputs to MON for this mixer session")
     direct.set_defaults(path="/devices/0/DirectMonitor/value")
+    direct.add_argument("--input", type=int, help="physical input number, starting at 1")
     direct.add_argument("--socket", help="accept a supervised Twin change over a local socket")
     direct.add_argument("value", choices=("status", "on", "off"), nargs="?", default="status")
     mon = sub.add_parser("monitor", help="accept one supervised MON change over a local socket")
@@ -580,9 +591,14 @@ def main(argv=None) -> int:
         p.error("expected a single control path without query parameters")
     if args.verb == "panel" and args.observer and args.host != "127.0.0.1":
         p.error("--observer expects --host 127.0.0.1")
+    if args.verb == "direct" and args.input is not None:
+        if args.input < 1:
+            p.error("input numbers start at 1")
+        args.path = f"/devices/0/inputs/{args.input - 1}/DirectMonitor/value"
     if args.verb == "direct" and args.socket is not None:
-        if args.host != "127.0.0.1" or not os.path.isabs(args.socket) or args.value == "status":
-            p.error("supervised direct needs on or off, 127.0.0.1 and an absolute socket path")
+        if (args.host != "127.0.0.1" or not os.path.isabs(args.socket)
+                or args.value == "status" or args.input not in (1, 2)):
+            p.error("supervised direct needs --input 1 or 2, on or off, 127.0.0.1 and an absolute socket path")
     if args.verb == "monitor":
         if args.host != "127.0.0.1" or not os.path.isabs(args.socket):
             p.error("monitor requires 127.0.0.1 and an absolute socket path")

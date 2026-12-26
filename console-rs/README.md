@@ -15,15 +15,16 @@ works without that installation.
 ## Direct monitoring · Beta
 
 The shared mixer starts each supported device session with direct monitoring
-off. **DIRECT MON** in Console's monitor column controls the analog inputs
-to MON. Turning it off leaves recording, DAW playback and your channel mix
+off. **MON** on an analog input strip controls just that input's send
+to MON L/R. Turning it off leaves recording, DAW playback and the channel mix
 intact. It stays off on a new connection, including `--preserve-hardware`.
 DAW software monitoring is separate.
 
 ```sh
 python3 tools/oa-daemon-client.py direct
-python3 tools/oa-daemon-client.py direct on
-python3 tools/oa-daemon-client.py direct off
+python3 tools/oa-daemon-client.py direct --input 1 status
+python3 tools/oa-daemon-client.py direct --input 1 on
+python3 tools/oa-daemon-client.py direct --input 1 off
 ```
 
 The x4 and Twin X Gen 2 Duo use the existing strip faders at 48 kHz when
@@ -37,17 +38,16 @@ Other models retain their existing routing when capability is unknown.
 For the [Twin MkII DUO observer](../driver/TWIN-MKII.md#inspecting-the-front-panel-from-linux),
 start the observer on the same host and point the existing Console at its port.
 
-The front panel shows direct monitoring independently of MON mute. **OFF**
-means the driver configured zero sends from analog inputs 1 and 2 to MON.
-**ON** means it accepted the operator's request to centre both inputs.
-**UNKNOWN** means no current setting is available. The readout excludes
+Each input strip has a **Monitor** button. **OFF** means that input's
+send to MON L/R is zero. **ON** means it is centered. A dash means the
+driver cannot confirm the state. MON mute is separate. The readout excludes
 headphones and software monitoring in recording applications.
 
 On the MkII the ordinary desktop session keeps direct monitoring off.
-Only a [supervised H5 session](../mixer-engine/PANEL-AUDIO.md) can offer
-**Enable direct monitoring** or **Disable direct monitoring**. The CLI
-accepts the same request with `direct on --socket PATH` or
-`direct off --socket PATH`. The console reports driver confirmation
+Only a [supervised H5 session](../mixer-engine/PANEL-AUDIO.md) enables
+the requested strip's button. The CLI accepts the same addressed change
+with `direct --input 1 on --socket PATH` or `direct --input 2 off --socket PATH`,
+for example. The console reports driver confirmation
 separately from external audio verification.
 
 ```sh

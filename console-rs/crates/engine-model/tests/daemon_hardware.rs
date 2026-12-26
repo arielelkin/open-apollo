@@ -570,24 +570,26 @@ fn writes_switch_opens_the_engine_connection() {
 #[test]
 fn direct_monitor_shared_by_console_and_cli() {
     let Some(mut r) = Rig::start(&["--live-strips"]) else { return };
-    assert_eq!(r.m.direct_monitor(), Some((false, true)));
-    let action = Action::Tap(mon(Control::DirectMonitor(true)));
+    assert_eq!(r.m.direct_monitor(IN0), Some((false, true)));
+    let action = Action::Tap(id(IN0, Control::DirectMonitor(true)));
     r.m.apply(&action);
     // The local client must wait for the mixer, even with WRITES on.
-    assert_eq!(r.m.direct_monitor(), Some((false, true)));
-    pump_until(&mut r.m, "Console enabled direct mix", |m| m.direct_monitor() == Some((true, true)));
+    assert_eq!(r.m.direct_monitor(IN0), Some((false, true)));
+    pump_until(&mut r.m, "Console enabled direct mix", |m| m.direct_monitor(IN0) == Some((true, true)));
+    assert_eq!(r.m.direct_monitor("/devices/0/inputs/1"), Some((false, true)));
+    assert_eq!(r.m.direct_monitor("/devices/0"), None);
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tools/oa-daemon-client.py");
     for (command, result) in [("status", "ON"), ("off", "OFF")] {
         let output = std::process::Command::new(std::env::var("OA_TEST_PYTHON").unwrap_or_else(|_| "python3".into()))
             .arg("-B").arg(&script)
-            .args(["--host", "127.0.0.1", "--port", &r.d.port.to_string(), "direct", command])
+            .args(["--host", "127.0.0.1", "--port", &r.d.port.to_string(), "direct", "--input", "1", command])
             .output().unwrap();
         assert!(output.status.success(), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("monitoring {result}")));
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("Input 1 monitor {result}")));
     }
-    pump_until(&mut r.m, "CLI disabled direct mix", |m| m.direct_monitor() == Some((false, true)));
+    pump_until(&mut r.m, "CLI disabled direct mix", |m| m.direct_monitor(IN0) == Some((false, true)));
     let mut read_only = r.d.console_with(false);
-    assert_eq!(read_only.direct_monitor(), Some((false, false)));
+    assert_eq!(read_only.direct_monitor(IN0), Some((false, false)));
     let mark = r.d.mark();
     read_only.apply(&action);
     settle(&mut read_only, 250);
