@@ -12,6 +12,7 @@ import time
 
 NAMES = {"sink": "open_apollo_twin_mkii_mon", "source": "open_apollo_twin_mkii_line"}
 TARGETS = {"sink": "oa_monitor", "source": "oa_line"}
+STREAMS = {"sink": "sink_inputs", "source": "source_outputs"}
 # Match the private stereo endpoints. PipeWire JACK suffixes duplicate
 # descriptions with a transient node id, breaking saved Ardour patches.
 LABELS = {"sink": "Apollo Twin MkII MON L/R", "source": "Apollo Twin MkII LINE 1/2"}
@@ -79,8 +80,7 @@ class Desktop:
 
     @staticmethod
     def streams(state, kind):
-        key = "sink_inputs" if kind == "sink" else "source_outputs"
-        return [s for s in state[key] if not s["corked"]]
+        return [s for s in state[STREAMS[kind]] if not s["corked"]]
 
     @classmethod
     def require_idle(cls, state):
@@ -102,13 +102,16 @@ class Desktop:
                 print(f"Could not mute {name}: {exc}", file=sys.stderr)
         return changed
 
-    def check_fallbacks(self, current):
-        if self.mute_fallbacks(current):
+    def check_fallbacks(self, current, expected=()):
+        # Before publication there is no route to lose. Abort discovery
+        # without touching a device that arrived after the initial snapshot.
+        if self.children and self.mute_fallbacks(current):
             raise RuntimeError("an alternate desktop audio device was unmuted")
         for key, node in self.original.items():
-            if key not in current or identity(current[key]) != identity(node):
+            if (key not in current or identity(current[key]) != identity(node)
+                    or not current[key]["mute"]):
                 raise RuntimeError(f"desktop device changed: {key[1]}")
-        if current.keys() - self.original.keys() - set(NAMES.items()):
+        if current.keys() - self.original.keys() - set(expected):
             raise RuntimeError("an unexpected audio device appeared")
 
     def check(self, starting=False):
@@ -116,15 +119,17 @@ class Desktop:
             raise RuntimeError("lost desktop or backend audio process")
         state = self.snapshot()
         current = dict(devices(state))
-        self.check_fallbacks(current)
+        expected = list(NAMES.items())[:len(self.children)]
+        self.check_fallbacks(current, expected)
         result = {}
-        for kind, name in list(NAMES.items())[:len(self.children)]:
+        for kind, name in expected:
             node = current.get((kind, name))
             if node is None and starting:
                 return None
-            if (node is None or self.published.setdefault(kind, identity(node)) != identity(node)
-                    or node["description"] != LABELS[kind] or node["channel_map"] != "front-left,front-right"
-                    or node["sample_specification"] != "s32le 2ch 48000Hz"):
+            if (node is None or node["description"] != LABELS[kind]
+                    or node["channel_map"] != "front-left,front-right"
+                    or node["sample_specification"] != "s32le 2ch 48000Hz"
+                    or self.published.setdefault(kind, identity(node)) != identity(node)):
                 raise RuntimeError(f"missing or changed Apollo {kind}")
             result[kind] = dict(selected=self.pact("get-default-" + kind) == name,
                                 muted=node["mute"], state=node["state"],
@@ -135,8 +140,8 @@ class Desktop:
     def __enter__(self):
         # Refuse alternate Pulse servers. Muting the wrong desktop would
         # leave the real fallback audible if a tunnel or bridge disappeared.
-        runtime = Path(self.env["XDG_RUNTIME_DIR"])
-        if (os.geteuid() == 0 or not runtime.is_absolute() or runtime == self.folder
+        runtime = Path(self.env.get("XDG_RUNTIME_DIR", ""))
+        if (os.geteuid() == 0 or not runtime.is_absolute() or runtime.samefile(self.folder)
                 or not (runtime / "pulse/native").is_socket()
                 or not (runtime / "pipewire-0").is_socket()):
             raise ValueError("need a local PipeWire desktop separate from the stereo session")
@@ -144,16 +149,19 @@ class Desktop:
                         PULSE_SERVER="unix:" + str(runtime / "pulse/native"), LC_ALL="C")
         state = self.snapshot()
         self.original = dict(devices(state))
-        if set(NAMES.items()) & self.original.keys():
+        if NAMES.items() & self.original.keys():
             raise RuntimeError("an Apollo desktop session is already published")
         self.require_idle(state)
         self.previous = defaults(self.env)
         try:
             for (kind, name), node in self.original.items():
                 if not node["mute"]:
+                    # The server may apply the mute before pactl times out.
                     self.changed.append((kind, name))
                     self.pact(f"set-{kind}-mute", node["index"], 1)
-            self.check_fallbacks(dict(devices(self.snapshot())))
+            state = self.snapshot()
+            self.require_idle(state)
+            self.check_fallbacks(dict(devices(state)))
             for kind in NAMES:
                 self.children.append(sp.Popen(tunnel(self.folder, kind), env=self.env,
                                               stdin=sp.DEVNULL, stdout=sp.DEVNULL,
@@ -167,34 +175,57 @@ class Desktop:
                     time.sleep(.1)
             return self
         except BaseException:
-            self.close(clean=not self.children)
+            self.close(starting=True)
             raise
 
-    def close(self, *, clean=True):
+    def restore_defaults(self, present):
+        """Only undo a selection of one of this session's own devices."""
+        current = defaults(self.env)
+        for kind, published in self.published.items():
+            key = "default.configured.audio." + kind
+            # A vanished tunnel can leave a stale preference. A replacement
+            # with the same name belongs to another session.
+            if current.get(key) != NAMES[kind] or present.get(kind, published) != published:
+                continue
+            args = (["0", key, json.dumps({"name": self.previous[key]}), "Spa:String:JSON"]
+                    if key in self.previous else ["-d", "0", key])
+            sp.run(["pw-metadata", "-n", "default", *args], env=self.env, timeout=2,
+                   stdout=sp.DEVNULL, check=True, start_new_session=True)
+
+    def close(self, *, clean=True, starting=False):
         # Even if the server vanished, signal both clients. Never unload
         # modules by number in a restarted or unrelated desktop daemon.
         active = set()
-        try:
+        failed_launch = starting and bool(self.children)
+
+        def inspect():
             state = self.snapshot()
-            active = {kind for kind in NAMES if self.streams(state, kind)}
-            nodes = dict(devices(state))
+            for kind, key in STREAMS.items():
+                # During a failed launch we cannot tell whether even a
+                # paused stream briefly attached to a disappearing tunnel.
+                targets = {node["index"] for node in state[kind + "s"]}
+                if any(failed_launch or not s["corked"] or s.get(kind) not in targets
+                       for s in state[key]):
+                    active.add(kind)
+            return dict(devices(state))
+
+        try:
+            nodes = inspect()
             # An orphaned stream can appear corked between unlink and
             # rerouting. Never unmute a fallback after a lost backend.
             if self.children:
+                # A failed second launch may leave only the first endpoint.
+                # Every endpoint we actually saw must still be intact.
+                present = {kind: identity(nodes[kind, name]) for kind, name in NAMES.items()
+                           if (kind, name) in nodes}
                 clean = (clean and (self.folder / "ready").is_file()
-                         and all(p.poll() is None for p in self.children)
-                         and all(key in nodes and identity(nodes[key]) == self.published.get(key[0])
-                                 for key in NAMES.items()))
+                         and present == self.published
+                         and (starting or len(present) == len(NAMES))
+                         and all(p.poll() is None for p in self.children[:len(present)]))
                 if self.mute_fallbacks(nodes):
                     clean = False
-            current = defaults(self.env)
-            for kind, name in NAMES.items():
-                key = "default.configured.audio." + kind
-                if current.get(key) == name:
-                    args = (["0", key, json.dumps({"name": self.previous[key]}), "Spa:String:JSON"]
-                            if key in self.previous else ["-d", "0", key])
-                    sp.run(["pw-metadata", "-n", "default", *args], env=self.env, timeout=2,
-                           stdout=sp.DEVNULL, check=True, start_new_session=True)
+                if self.published:
+                    self.restore_defaults(present)
         finally:
             for child in self.children:
                 child.terminate()
@@ -208,18 +239,20 @@ class Desktop:
         # asynchronous, so wait for the removal before restoring mutes.
         deadline = time.monotonic() + 2
         while True:
-            state = self.snapshot()
-            current = dict(devices(state))
-            if not current.keys() & set(NAMES.items()):
+            current = inspect()
+            if not current.keys() & NAMES.items():
                 break
             if time.monotonic() >= deadline:
                 raise RuntimeError("Apollo desktop devices still present, leaving fallbacks muted")
             time.sleep(.05)
-        for key in self.changed:
+        for i, key in enumerate(self.changed):
+            if i:
+                current = inspect()
             kind, name = key
             old, now = self.original[key], current.get(key)
-            if (not clean or not now or identity(old) != identity(now) or old["volume"] != now["volume"]
-                    or kind in active or self.streams(state, kind)):
+            if (not clean or current.keys() & NAMES.items() or not now
+                    or identity(old) != identity(now) or old["volume"] != now["volume"]
+                    or kind in active or (self.children and not (self.folder / "ready").is_file())):
                 self.left_muted = True
                 print(f"Check {name} in Sound Settings before unmuting.", file=sys.stderr)
             elif now["mute"]:

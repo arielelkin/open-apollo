@@ -51,8 +51,38 @@ def test_desktop_start_requires_idle_streams(key, monkeypatch):
         Desktop.require_idle(state)
 
 
+@pytest.mark.parametrize("selection", ["ours", "user", "replacement", "missing", "missing-user"])
+def test_desktop_restore_defaults(tmp_path, monkeypatch, selection):
+    monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
+    import oa_desktop as desktop
+
+    session = desktop.Desktop(tmp_path)
+    session.published = {"sink": (4, "11", None), "source": (5, "12", None)}
+    present = session.published.copy()
+    sink, source = ("default.configured.audio." + k for k in ("sink", "source"))
+    session.previous = {sink: "usb"}
+    current = {sink: desktop.NAMES["sink"], source: desktop.NAMES["source"]}
+    if selection in ("user", "missing-user"):
+        current[sink] = "headphones"
+    if selection == "replacement":
+        present["sink"] = (4, "21", None)
+    if selection in ("missing", "missing-user"):
+        del present["sink"]
+    monkeypatch.setattr(desktop, "defaults", lambda env: current)
+    write = Mock()
+    monkeypatch.setattr(desktop.sp, "run", write)
+    session.restore_defaults(present)
+    commands = [c.args[0] for c in write.call_args_list]
+    prefix = ["pw-metadata", "-n", "default"]
+    expected = [prefix + ["-d", "0", source]]
+    if selection in ("ours", "missing"):
+        expected.insert(0, prefix + ["0", sink, json.dumps({"name": "usb"}), "Spa:String:JSON"])
+    assert commands == expected
+
+
 @pytest.mark.parametrize("case", ["paused", "active", "orphan", "volume-key", "port",
-                                  "muted-port", "hotplug"])
+                                  "muted-port", "hotplug", "replaced", "level", "late-loss",
+                                  "late-playback", "unlinked", "missing"])
 def test_desktop_fallback_mute(tmp_path, monkeypatch, case):
     """A stream waiting for a replacement target can appear corked."""
     monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
@@ -73,15 +103,27 @@ def test_desktop_fallback_mute(tmp_path, monkeypatch, case):
     fallback = node("builtin", 7, case not in ("volume-key", "port"))
     if case in ("port", "muted-port"):
         fallback["active_port"] = "speakers"
+    if case == "replaced":
+        fallback["properties"]["object.serial"] = "34"
+    if case == "level":
+        fallback["volume"] = {"front-left": {"value": 48000}}
     sink, source = [node(name, i, False) for i, name in enumerate(desktop.NAMES.values(), 8)]
     session.published = {"sink": desktop.identity(sink), "source": desktop.identity(source)}
     stream = dict(index=12, sink=4294967295 if case == "orphan" else 8, corked=case != "active")
-    state = dict(sinks=[fallback], sources=[], sink_inputs=[stream], source_outputs=[])
-    before = dict(state, sinks=[fallback, sink], sources=[source]) if case != "orphan" else state
+    target = 4294967295 if case in ("orphan", "unlinked") else 7
+    state = dict(sinks=[fallback], sources=[], sink_inputs=[dict(stream, sink=target)], source_outputs=[])
+    before = dict(state, sinks=[fallback, sink], sources=[source], sink_inputs=[stream])
+    if case == "orphan":
+        before = state
+    if case == "missing":
+        before = dict(state, sources=[source])
     if case == "hotplug":
         before["sinks"].append(node("new", 17, False))
-    session.snapshot = Mock(side_effect=[before, before, state])
+    during = dict(before, sink_inputs=[dict(stream, corked=False)]) if case == "late-playback" else before
+    session.snapshot = Mock(side_effect=[before, during, state])
     session.pact = Mock()
+    if case == "late-loss":
+        session.children[0].terminate.side_effect = (tmp_path / "ready").unlink
     if case in ("volume-key", "port", "hotplug"):
         def verify_muted():
             session.pact.assert_called_once_with("set-sink-mute", 17 if case == "hotplug" else 7, 1)
@@ -96,6 +138,61 @@ def test_desktop_fallback_mute(tmp_path, monkeypatch, case):
         session.pact.assert_not_called()
     for child in session.children:
         child.terminate.assert_called_once()
+    assert session.left_muted == (case != "paused")
+
+
+@pytest.mark.parametrize("case", ["idle", "paused", "hotplug", "recording", "timeout"])
+def test_desktop_start_rollback(tmp_path, monkeypatch, case):
+    """The first tunnel can succeed before the second fails to launch."""
+    monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
+    import oa_desktop as desktop
+
+    folder = tmp_path / "private"
+    folder.mkdir()
+    (folder / "ready").touch()
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(Path, "is_socket", lambda path: True)
+    monkeypatch.setattr(desktop, "defaults", lambda env: {})
+    session = desktop.Desktop(folder, env={"XDG_RUNTIME_DIR": str(tmp_path)})
+    builtin = dict(name="builtin", index=2, mute=False, volume={}, properties={"object.serial": "8"})
+    mic = dict(builtin, name="mic", index=3, mute=True, properties={"object.serial": "9"})
+    initial = dict(sinks=[builtin], sources=[mic], sink_inputs=[], source_outputs=[])
+    muted = dict(initial, sinks=[dict(builtin, mute=True)])
+    sink = dict(builtin, name=desktop.NAMES["sink"], index=4, properties={"object.serial": "10"},
+                description=desktop.LABELS["sink"], channel_map="front-left,front-right",
+                sample_specification="s32le 2ch 48000Hz", state="IDLE")
+    published = dict(muted, sinks=muted["sinks"] + [sink])
+    if case == "paused":
+        published["sink_inputs"] = [dict(sink=4, corked=True)]
+    if case == "hotplug":
+        muted["sinks"].append(dict(builtin, name="usb", index=5, properties={"object.serial": "11"}))
+    if case == "recording":
+        muted["source_outputs"] = [dict(source=3, corked=False)]
+    session.snapshot = Mock(side_effect=[initial, muted, published, published, muted])
+    session.pact = Mock()
+    child = Mock(poll=lambda: None)
+    launch = Mock(side_effect=[child, OSError("second tunnel")])
+    monkeypatch.setattr(desktop.sp, "Popen", launch)
+    if case == "timeout":
+        session.pact.side_effect = [subprocess.TimeoutExpired("pactl", 2), None]
+        session.snapshot.side_effect = [initial, muted, muted]
+        with pytest.raises(subprocess.TimeoutExpired):
+            session.__enter__()
+        launch.assert_not_called()
+    elif case in ("hotplug", "recording"):
+        session.snapshot.side_effect = [initial, muted, muted, muted]
+        with pytest.raises(RuntimeError, match="unexpected audio device|stop recording"):
+            session.__enter__()
+        launch.assert_not_called()
+    else:
+        with pytest.raises(OSError, match="second tunnel"):
+            session.__enter__()
+        child.terminate.assert_called_once()
+    writes = [c.args for c in session.pact.call_args_list if c.args[0].startswith("set-")]
+    expected = [("set-sink-mute", 2, 1)]
+    if case != "paused":
+        expected.append(("set-sink-mute", 2, 0))
+    assert writes == expected
 
 
 def state():
