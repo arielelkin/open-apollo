@@ -5062,6 +5062,16 @@ static void ua_mkii_silence_work(struct work_struct *work)
 	ua_clear_playback(ua);
 }
 
+/* Called under ua->lock, outside the stream lock. Drain the worker before
+ * taking dma_sem. A prefill abandoned before START need not trigger STOP.
+ */
+static void ua_mkii_reset_playback(struct ua_device *ua)
+{
+	WRITE_ONCE(ua->audio.mkii_play_stopped, true);
+	cancel_work_sync(&ua->audio.mkii_silence_work);
+	ua_clear_playback(ua);
+}
+
 static int ua_pcm_hw_free(struct snd_pcm_substream *sub)
 {
 	struct ua_device *ua = snd_pcm_substream_chip(sub);
@@ -5071,14 +5081,8 @@ static int ua_pcm_hw_free(struct snd_pcm_substream *sub)
 	mutex_lock(&ua->lock);
 	audio->stream_rate[playback ? UA_DIR_PLAY : UA_DIR_REC] = 0;
 
-	if (playback) {
-		if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII) {
-			if (ua->mkii_test)
-				WRITE_ONCE(audio->mkii_play_stopped, true);
-			cancel_work_sync(&audio->mkii_silence_work);
-		}
-		ua_clear_playback(ua);
-	}
+	if (playback && ua->device_type == UA_DEV_APOLLO_TWIN_MKII)
+		ua_mkii_reset_playback(ua);
 	mutex_unlock(&ua->lock);
 	return 0;
 }
@@ -6185,10 +6189,7 @@ static int ua_pcm_prepare(struct snd_pcm_substream *sub)
 	timer_was_running = audio->period_timer_running;
 
 	if (mkii_play) {
-		/* Dropping a prefill before START need not trigger STOP. */
-		WRITE_ONCE(audio->mkii_play_stopped, true);
-		cancel_work_sync(&audio->mkii_silence_work);
-		ua_clear_playback(ua);
+		ua_mkii_reset_playback(ua);
 		if (ua->mkii_test) {
 			/* Capture may already be fetching the playback ring.
 			 * ALSA permits writes long before START, even forever.

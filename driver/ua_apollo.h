@@ -1381,10 +1381,10 @@ struct ua_audio {
 	unsigned int pirq_trace_cur;    /* session being recorded */
 	spinlock_t pirq_trace_lock;
 	struct work_struct mkii_silence_work;
+	bool mkii_play_stopped; /* READ/WRITE_ONCE across STOP, the worker and copy */
 	/* Experimental DUO only. Protected by dma_sem. */
 	char *mkii_prefill;
 	bool mkii_staging;
-	bool mkii_play_stopped; /* reject late writes until playback prepare */
 	struct delayed_work period_wd;  /* IRQ-path watchdog */
 	struct ua_period_stats pstats;
 

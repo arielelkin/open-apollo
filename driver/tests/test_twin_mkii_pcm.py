@@ -14,7 +14,8 @@ def program():
     header, fields, main = fixture.split('/* split */')
     audio = csrc.source('ua_audio.c')
     functions = ['void ua_dma_ring_sync_frames', 'void ua_clear_playback',
-                 'void ua_mkii_silence_work', 'int ua_pcm_hw_free',
+                 'void ua_mkii_silence_work', 'void ua_mkii_reset_playback',
+                 'int ua_pcm_hw_free',
                  'u64 ua_capture_slot_bits', 'int ua_pcm_copy_mapped',
                  'int ua_pcm_copy', 'int ua_pcm_silence', 'int ua_pcm_prepare',
                  'int ua_pcm_trigger']

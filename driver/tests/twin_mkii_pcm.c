@@ -34,7 +34,6 @@ static atomic_bool fault_wait, copying, clearing;
 #define down_read_trylock(p) (!pthread_rwlock_tryrdlock(&ring_lock) && ++*(p))
 static bool fail_alloc;
 #define vzalloc(n) (fail_alloc ? NULL : calloc(1,n))
-#define cancel_work_sync(w) ((w)->pending = false)
 typedef uint32_t u32;
 typedef uint64_t u64;
 struct device { int id; };
@@ -58,6 +57,19 @@ static bool capture_slot_trace = true;
 /* split */
 static struct ua_device ua;
 static struct ua_audio *a = &ua.audio;
+static pthread_t running_work;
+static bool join_worker;
+static atomic_bool in_sync, cancelling;
+static void cancel_work_sync(struct work_struct *work)
+{
+	assert(ua.lock && work == &a->mkii_silence_work);
+	if (join_worker) {
+		atomic_store(&cancelling, true);
+		assert(!pthread_join(running_work, NULL));
+		join_worker = false;
+	}
+	work->pending = false;
+}
 static void iov_iter_advance(struct iov_iter *it, size_t n)
 {
 	assert(it->left >= n);
@@ -104,7 +116,7 @@ static int ua_pcm_prepare_locked(struct ua_device *u, struct snd_pcm_substream *
 }
 /* callbacks */
 enum { N = 8192, P = 46, R = 34, OUT = 10, IN = 16 };
-static u32 cpu[N][P], bus[N][P], input[N][R], adc[N][R];
+static u32 cpu[N + 1][P], bus[N][P], input[N][R], adc[N][R];
 static u32 src[N][OUT], dst[N][IN];
 static struct snd_pcm_status pos;
 static struct snd_pcm_runtime pr = { OUT, N, &pos }, cr = { IN, N, &pos };
@@ -136,6 +148,36 @@ static void *worker(void *unused)
 {
 	drain();
 	return NULL;
+}
+static void wait_for_cancel(void)
+{
+	on_sync = NULL;
+	atomic_store(&in_sync, true);
+	while (!atomic_load(&cancelling))
+		sched_yield();
+}
+/* Hold the STOP worker inside the DMA sync. Cancellation has to wait for
+ * that worker without holding dma_sem, before the next write is allowed.
+ */
+static void running_clear(bool release)
+{
+	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
+	atomic_store(&in_sync, false);
+	atomic_store(&cancelling, false);
+	on_sync = wait_for_cancel;
+	join_worker = true;
+	assert(!pthread_create(&running_work, NULL, worker, NULL));
+	while (!atomic_load(&in_sync))
+		sched_yield();
+	if (release) {
+		assert(!ua_pcm_hw_free(&play) && !join_worker);
+		assert(copy(&play, 0, 1, 0) == -EPIPE);
+	}
+	assert(!ua_pcm_prepare(&play) && !join_worker && !bus[0][0]);
+	assert(!copy(&play, 0, 1, 0) && bus[0][0]);
+	drain();
+	assert(bus[0][0] && !a->dma_sem && !ua.lock);
 }
 /* STOP during a user page fault. The worker must clear even the late frame. */
 static void racing_stop(void)
@@ -316,7 +358,7 @@ int main(int argc, char **argv)
 	a->rec_channels = R;
 	a->play_buf = (char *)cpu;
 	a->rec_buf = (char *)input;
-	a->play_ring = (struct ua_dma_ring){ (char *)cpu, (char *)bus, sizeof(cpu) };
+	a->play_ring = (struct ua_dma_ring){ (char *)cpu, (char *)bus, sizeof(bus) };
 	a->rec_ring = (struct ua_dma_ring){ (char *)input, (char *)adc, sizeof(input) };
 	a->io_map_active = a->rec_debug_done = true;
 	a->chan_map[0] = (struct ua_chan_map){ IN, { /* record */ } };
@@ -341,7 +383,9 @@ int main(int argc, char **argv)
 		assert(!copy(&play, 0, 1, 0));
 		for (int f = 0; f < 3 * N; ++f)
 			exposed += bus[f % N][0] != 0;
+		cpu[N][0] = 42; /* first word beyond the hardware ring */
 		assert(!ua_pcm_hw_free(&play));
+		assert(cpu[N][0] == 42 && copy(&play, 0, 1, 0) == -EPIPE);
 		for (int f = 0; f < N; ++f)
 			for (int c = 0; c < P; ++c)
 				assert(!bus[f][c] && !cpu[f][c]);
@@ -430,6 +474,8 @@ int main(int argc, char **argv)
 	assert(!copy(&play, 0, 1, 0) && bus[0][0]);
 	assert(!ua_pcm_prepare(&rec) && bus[0][0]);
 	assert(!ua_pcm_prepare(&play) && !bus[0][0]);
+	running_clear(false);
+	running_clear(true);
 	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
 	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_SUSPEND));
 	assert(!a->mkii_stops);
@@ -454,10 +500,24 @@ int main(int argc, char **argv)
 	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
 	assert(!a->mkii_silence_work.pending && !a->mkii_play_stopped);
 	assert(!ua_pcm_prepare(&play) && bus[0][0]);
+	/* A different Apollo only releases the requested rate. */
+	a->stream_rate[UA_DIR_PLAY] = a->stream_rate[UA_DIR_REC] = 48000;
+	assert(!ua_pcm_hw_free(&rec));
+	assert(!a->stream_rate[UA_DIR_REC] && a->stream_rate[UA_DIR_PLAY] && bus[0][0]);
+	a->stream_rate[UA_DIR_REC] = 48000;
+	assert(!ua_pcm_hw_free(&play));
+	assert(!a->stream_rate[UA_DIR_PLAY] && a->stream_rate[UA_DIR_REC] && bus[0][0]);
+	assert(!a->mkii_play_stopped && !a->dma_sem && !ua.lock);
 	ua.device_type = UA_DEV_APOLLO_TWIN_MKII;
+	a->play_buf = NULL;
+	assert(!ua_pcm_hw_free(&play) && bus[0][0]);
+	a->play_buf = (char *)cpu;
+	assert(!ua_pcm_prepare(&play) && !bus[0][0]);
 	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+	assert(!copy(&play, 0, 1, 0) && bus[0][0]);
 	atomic_store(&ua.shutdown, 1);
 	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
+	assert(!ua_pcm_hw_free(&play) && bus[0][0] && !a->dma_sem && !ua.lock);
 	assert(!a->mkii_silence_work.pending);
 	assert(copy(&play, 0, 1, 0) == -ENODEV);
 	assert(copy(&rec, 0, 1, 0) == -ENODEV);

@@ -331,8 +331,14 @@ subsequent playback prepare waits for any running clear, cancels pending
 work and clears again, including an abandoned prefill before START.
 Only a successful prepare reopens writes. A failed copy clears its whole
 requested playback span, including hidden channels, and preserves the
-original error. Other models retain their previous trigger and copy
-semantics. The existing playback release clear still applies to all.
+original error. Both prepare and playback release drain the worker before
+clearing the ring.
+
+The additional DMA clear on release is limited to the MkII. Other models
+keep the upstream behavior of releasing the rate constraint without writing
+to the ring. An earlier experimental build also cleared their rings. No
+other model was available to verify that change or to rule out repeating
+audio there when capture continues after playback closes.
 
 The checks establish silence after cleanup. A live device may consume
 samples before a copy fault or while the worker waits for in-flight I/O.
