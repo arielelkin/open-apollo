@@ -209,12 +209,16 @@ def panel_paths(tree, meters=False):
             yield base, name, paths
 
 
+def direct_state(value):
+    return value.upper() if value in ("on", "off", "changing") else "UNKNOWN"
+
+
 def direct_label(value, channel=None):
     if not channel and value in ("input1", "input2"):
         return f"Direct monitoring ON for input {value[-1]} only"
     if not channel and value == "mixed":
         return "Direct monitoring MIXED (see panel for individual inputs)"
-    setting = value.upper() if value in ("on", "off", "changing") else "UNKNOWN"
+    setting = direct_state(value)
     if channel:
         return f"Input {channel} monitor {setting}"
     return f"Direct monitoring {setting} (analog inputs to MON)"
@@ -228,10 +232,17 @@ def meter_lines(rows, values):
     def label(v):
         return "".join(c if " " <= c <= "~" else "?" for c in str(v))[:16]
 
-    yield "  * selected                 -60       -40       -20        0 dBFS"
+    def switches(controls, names):
+        for key, name in names:
+            if key in controls:
+                v = controls[key]
+                state = "ON" if v is True else "OFF" if v is False else "?"
+                yield f"{name} {state}"
+
+    yield "  * selected      dBFS      -60       -40       -20        0"
     for base, name, group in rows:
         controls = {p.split("/")[-2]: values[p] for p in group if "/meters/" not in p}
-        selected = "*" if controls.get("SelectedOnFront") else " "
+        selected = "*" if controls.get("SelectedOnFront") is True else " "
         title = selected + label(name or base.removeprefix("/devices/0/"))
         detail = []
         if base == "/devices/0":
@@ -241,36 +252,38 @@ def meter_lines(rows, values):
             if "FrontPanelFocus" in controls:
                 detail.append("Focus " + label(controls["FrontPanelFocus"]).upper())
         elif "DirectMonitor" in controls:
-            detail.append("Monitor " + label(controls["DirectMonitor"]).upper())
+            detail.append("Monitor " + direct_state(controls["DirectMonitor"]))
         if "IOType" in controls:
             detail.append(label(controls["IOType"]))
         for key in ("Gain", "CRMonitorLevel"):
             if key in controls:
                 v = controls[key]
                 detail.append(f"{v:g} dB" if number(v) else "unavailable")
-        for key in ("Mute", "DimOn", "MixToMono", "48V", "Pad", "LowCut", "Phase", "HiZ", "Stereo", "TalkbackOn"):
-            if controls.get(key) is True:
-                detail.append({"DimOn": "Dim", "MixToMono": "Mono", "LowCut": "HPF",
-                               "Phase": "Polarity inverted", "Stereo": "Linked",
-                               "TalkbackOn": "Talkback"}.get(key, key))
+        detail.extend(switches(controls, (("Mute", "Mute"), ("DimOn", "Dim"),
+                                         ("MixToMono", "Mono"), ("TalkbackOn", "Talkback"))))
         if "AltMonSelection" in controls:
             detail.append("ALT=" + label(controls["AltMonSelection"]))
         yield (f"{title:<18} " + " ".join(detail)).rstrip()
+        inputs = list(switches(controls, (("48V", "48V"), ("Pad", "Pad"), ("LowCut", "HPF"),
+                                          ("Phase", "Invert"), ("HiZ", "Hi-Z"), ("Stereo", "Link"))))
+        if inputs:
+            yield "  " + "  ".join(inputs)
         for path in group:
             if not path.endswith("/MeterLevel/value"):
                 continue
             prefix = path.removesuffix("MeterLevel/value")
-            lane = int(prefix.split("/")[-2]) + 1
+            lane = prefix.split("/")[-2]
+            side = {"0": "Left", "1": "Right"}.get(lane, lane) if "/outputs/" in base else "Input"
             value = values[path]
             if not number(value):
-                yield f"  lane {lane}  unavailable"
+                yield f"  {side:<5}  unavailable"
                 continue
             peak = values.get(prefix + "MeterPeakLevel/value")
             clipped = any(values.get(prefix + k + "/value") is True for k in ("MeterClip", "Clip"))
             width = round((max(-60., min(0., value)) + 60) / 2)
             bar = "#" * width + "." * (30 - width)
             hold = f"peak {peak:5.1f}" if number(peak) else "          "
-            yield f"  lane {lane}  {value:5.1f}  {hold}  [{bar}]" + (" CLIP" if clipped else "")
+            yield f"  {side:<5}  {value:5.1f}  {hold}  [{bar}]" + (" CLIP" if clipped else "")
 
 
 def cmd_panel(conn: Conn, args) -> int:
@@ -301,7 +314,7 @@ def cmd_panel(conn: Conn, args) -> int:
     pulse = "/MeterPulse/value"
     if observer:
         conn.send(f"subscribe {pulse}")
-        print("Twin MkII Beta. Read-only TCP panel. "
+        print("Read-only TCP panel. "
               "48V is the stored MIC flag. Null means unavailable.", file=sys.stderr)
     online = "/devices/0/DeviceOnline/value"
     paths = {path for _, _, group in rows for path in group} | {online}
@@ -351,6 +364,8 @@ def cmd_panel(conn: Conn, args) -> int:
     end = time.monotonic() + args.duration if args.duration is not None else None
     dirty = False
     next_print = 0
+    initial_only = getattr(args, "initial_only", False)
+    displayed = False
     freshness = time.monotonic() + 2 if observer else None
     try:
         while True:
@@ -362,8 +377,13 @@ def cmd_panel(conn: Conn, args) -> int:
             if not complete and now >= deadline:
                 print("Incomplete panel response", file=sys.stderr)
                 return 1
+            if displayed and initial_only:
+                # Keep checking the entire subscription, including heartbeats
+                # and disconnects, without logging every meter transition.
+                dirty = False
             if complete and dirty and (now >= next_print or (end and now >= end)):
                 display()
+                displayed = True
                 if not args.watch:
                     return 0
                 dirty = False
@@ -395,7 +415,7 @@ def cmd_panel(conn: Conn, args) -> int:
                 if not isinstance(msg, dict) or msg.get("path") not in paths or "data" not in msg:
                     continue
                 if msg["path"] == online and msg["data"] is not True:
-                    print("Device offline", file=sys.stderr)
+                    print("Device disconnected", file=sys.stderr)
                     return 1
                 if observer:
                     pending[msg["path"]] = msg["data"]
@@ -676,6 +696,8 @@ def main(argv=None) -> int:
     panel.add_argument("--json", action="store_true", help="show native control paths")
     panel.add_argument("--meters", action="store_true", help="show level bars and available peak and clip data")
     panel.add_argument("--watch", action="store_true", help="follow panel changes")
+    panel.add_argument("--initial-only", action="store_true",
+                       help="keep watching after printing just the first complete snapshot")
     panel.add_argument("--for", dest="duration", type=float, metavar="SECONDS")
     direct = sub.add_parser("direct", help="analog inputs to MON for this mixer session")
     direct.set_defaults(path="/devices/0/DirectMonitor/value")
@@ -751,8 +773,12 @@ def main(argv=None) -> int:
             p.error(f"{args.operation} expects on or off")
     if args.port is None:
         args.port = DEFAULT_PORT
-    if args.verb == "panel" and args.duration is not None and (not args.watch or args.duration <= 0):
-        p.error("panel --for requires --watch and a positive duration")
+    if args.verb == "panel":
+        if args.initial_only and not args.watch:
+            p.error("panel --initial-only requires --watch")
+        if args.duration is not None and (not args.watch or not math.isfinite(args.duration)
+                                          or args.duration <= 0):
+            p.error("panel --for requires --watch and a finite positive duration")
 
     try:
         conn = Conn(args.host, args.port, args.timeout)

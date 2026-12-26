@@ -236,7 +236,7 @@ def test_panel_last_change_is_sent_even_when_meters_stop(client, capsys):
     assert updates[-1]["/devices/0/outputs/4/Mute/value"] is True
 
 
-def test_panel_detects_offline(client, capsys):
+def test_panel_detects_disconnect(client, capsys):
     def reply(cmd):
         result = panel_reply(cmd)
         if cmd.endswith("Mute/value"):
@@ -244,7 +244,15 @@ def test_panel_detects_offline(client, capsys):
         return result
 
     assert run(client, Server(reply), "panel") == 1
-    assert "offline" in capsys.readouterr().err
+    assert "disconnected" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("args", [("--initial-only",), ("--watch", "--for", "nan"),
+                                  ("--watch", "--for", "inf")])
+def test_bad_panel_watch_options(client, args):
+    with pytest.raises(SystemExit) as exc:
+        client.main(["panel", *args])
+    assert exc.value.code == 2
 
 
 def test_panel_detects_early_eof(client, capsys):
@@ -310,6 +318,18 @@ def test_observer_publishes_only_complete_generations(client, capsys, monkeypatc
     assert client.cmd_panel(stream, opts) == 0
     updates = [json.loads(row) for row in capsys.readouterr().out.splitlines()]
     assert [(row[a], row[b]) for row in updates] == [(True, False), (False, True)]
+    # A supervisor needs one complete snapshot and continuous fault detection.
+    opts.initial_only = True
+    for event, error in (([], "heartbeat stopped"), ([(.6, pulse, 1)], "heartbeat restarted"),
+                         ([(.7, "/devices/0/DeviceOnline/value", False)], "disconnected")):
+        now[0] = 0.
+        opts.duration = 4.
+        stream = Live([(.05, pulse, 2), (.3, a, False), (.31, b, True), (.32, pulse, 3)] + event)
+        assert client.cmd_panel(stream, opts) == 1
+        output = capsys.readouterr()
+        assert [json.loads(row) for row in output.out.splitlines()] == updates[:1]
+        assert error in output.err
+    opts.initial_only = False
     for watch in (False, True):
         now[0] = 0.
         opts.watch, opts.duration = watch, None
@@ -323,7 +343,7 @@ def test_observer_publishes_only_complete_generations(client, capsys, monkeypatc
 def test_stereo_meter_view(client):
     meter = {"properties": {"MeterLevel": {}, "MeterPeakLevel": {}, "MeterClip": {}}}
     output = {"properties": {"Name": {"value": "MONITOR"}, "Mute": {}, "CRMonitorLevel": {},
-                             "SelectedOnFront": {}},
+                             "SelectedOnFront": {}, "DimOn": {}, "MixToMono": {}},
               "children": {"meters": {"children": {str(i): meter for i in range(16)}}}}
     tree = {"children": {"outputs": {"children": {"4": output}}}}
     _, _, plain = next(client.panel_paths(tree))
@@ -334,14 +354,27 @@ def test_stereo_meter_view(client):
     assert sum(p.endswith("/MeterLevel/value") for p in paths) == 2
     values = {p: None for p in paths}
     values.update({base + "/CRMonitorLevel/value": -54., base + "/Mute/value": True,
+                   base + "/DimOn/value": False,
                    base + "/SelectedOnFront/value": True,
                    base + "/meters/0/MeterLevel/value": -6.,
                    base + "/meters/0/MeterPeakLevel/value": 0.,
                    base + "/meters/0/MeterClip/value": True})
     text = "\n".join(client.meter_lines(rows, values))
-    assert "*MONITOR" in text and "-54 dB Mute" in text
+    assert "*MONITOR" in text and "-54 dB Mute ON Dim OFF Mono ?" in text
     assert "#" * 27 + "..." in text and "peak   0.0" in text and "CLIP" in text
-    assert "lane 2  unavailable" in text
+    assert "Left    -6.0" in text and "Right  unavailable" in text
     values[base + "/meters/0/MeterLevel/value"] = None
     gap = "\n".join(client.meter_lines(rows, values))
     assert "CLIP" not in gap and "peak" not in gap and "#" not in gap
+
+
+def test_meter_view_shows_one_mono_channel_and_actual_switch_states(client):
+    base = "/devices/0/inputs/0"
+    values = {base + "/DirectMonitor/value": None, base + "/IOType/value": "Line",
+              base + "/preamps/0/48V/value": False, base + "/preamps/0/Phase/value": True,
+              base + "/preamps/0/LowCut/value": False, base + "/Stereo/value": None,
+              base + "/meters/0/MeterLevel/value": -9.}
+    text = "\n".join(client.meter_lines([(base, "Analog 1", list(values))], values))
+    assert "Monitor UNKNOWN Line" in text and "Input   -9.0" in text
+    assert "48V OFF  HPF OFF  Invert ON  Link ?" in text
+    assert "Left" not in text and "Right" not in text

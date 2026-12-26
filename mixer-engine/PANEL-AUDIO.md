@@ -295,6 +295,16 @@ python3 tools/oa-daemon-client.py panel --observer --meters --watch
 uaconsole --panel
 ```
 
+The CLI labels MON left and right separately. Each input has one meter
+and its own monitor state. A question mark means the switch state is
+unknown. The HP row reports its hardware level. The panel has no HP
+signal meter.
+
+For a long session, add `--json --initial-only` to the watch command
+to log one complete snapshot. The client continues checking for a
+stopped heartbeat, a restart or a disconnection and exits with an
+error if any of these occur.
+
 After the ready message, with only the padded H5 connected to MON L/R,
 select MONITOR and check mute separately. Raise the level slowly
 while muted. Stay at or below −22 dB (raw 148) and check the readback
