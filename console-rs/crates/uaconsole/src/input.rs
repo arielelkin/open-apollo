@@ -36,10 +36,15 @@ impl ClickTracker {
 /// no drag control is under the pointer (the wheel then scrolls or pans).
 pub fn wheel_actions(hits: &[Hit], x: f32, y: f32, lines: f64, fine: bool) -> Option<Vec<Action>> {
     let hit = hits.iter().rev().find(|h| h.rect.contains(x, y))?;
-    let (HitKind::Drag { value, .. } | HitKind::Knob { value, .. }) = &hit.kind else {
-        return None;
+    let (value, step) = match &hit.kind {
+        HitKind::Drag { value, .. } | HitKind::Knob { value, .. } => {
+            (*value, if fine { WHEEL_STEP_FINE } else { WHEEL_STEP })
+        }
+        HitKind::Encoder { value, steps, .. } if *steps > 0 && lines.is_finite() && lines != 0.0 => {
+            (*value, 1.0 / f64::from(*steps))
+        }
+        _ => return None,
     };
-    let step = if fine { WHEEL_STEP_FINE } else { WHEEL_STEP };
     let v = (value + lines * step).clamp(0.0, 1.0);
     let id = hit.id.clone();
     Some(vec![
@@ -153,6 +158,31 @@ mod tests {
             !c.press(t + Duration::from_millis(1000), (40.0, 11.0), 4.0),
             "moved"
         );
+    }
+
+    #[test]
+    fn encoder_wheel_uses_one_hardware_tick_per_notch() {
+        let id = ControlId { strip: "mon".into(), control: Control::MonitorLevel };
+        for steps in [55, 192] {
+            let hits = [Hit {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                id: id.clone(),
+                kind: HitKind::Encoder { value: 0.5, steps, span: 300.0 },
+            }];
+            for fine in [true, false] {
+                for lines in [-1.0, 1.0] {
+                    let actions = wheel_actions(&hits, 1.0, 1.0, lines, fine).unwrap();
+                    assert_eq!(actions, vec![
+                        Action::GestureBegin(id.clone()),
+                        Action::Set(id.clone(), 0.5 + lines / f64::from(steps)),
+                        Action::GestureEnd(id.clone()),
+                    ]);
+                }
+            }
+            for lines in [0.0, f64::NAN, f64::INFINITY] {
+                assert!(wheel_actions(&hits, 1.0, 1.0, lines, false).is_none());
+            }
+        }
     }
 
     #[test]

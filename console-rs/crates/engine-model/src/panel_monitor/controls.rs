@@ -114,13 +114,24 @@ impl PanelControl {
         ControlId { strip: format!("panel-{token}-{key}").into(), control }
     }
 
+    /// Normalized encoder position and number of intervals between its
+    /// endpoints. The sampled mixer taper cannot round-trip every MON code.
+    pub fn encoder(self, db: f64) -> (f64, u16) {
+        if matches!(self, Gain(_)) {
+            let steps = tapers::preamp::MAX_DB - tapers::preamp::MIN_DB;
+            (tapers::preamp::tapered_from_db(db), steps as u16)
+        } else {
+            (((192.0 + 2.0 * db) / 192.0).clamp(0.0, 1.0), 192)
+        }
+    }
+
     fn drag(self, current: u8, value: f64) -> Option<u8> {
         if !(0.0..=1.0).contains(&value) { return None; }
+        let level = (value * 192.0).round() as u8;
         match self {
-            Level if current <= 148 => Some(tapers::monitor::hw_from_tapered(value).min(148).min(current + 12)),
+            Level if current <= 148 => Some(level.min(148).min(current + 12)),
             Headphones => {
-                let target = tapers::monitor::hw_from_tapered(value);
-                Some(if target < current { target.min(148) } else { current })
+                Some(if level < current { level.min(148) } else { current })
             }
             Gain(_) if (10..=47).contains(&current) => Some((tapers::preamp::db_from_tapered(value) as u8)
                 .clamp((current - 1).max(10), (current + 1).min(47))),
@@ -289,6 +300,33 @@ mod tests {
         assert!(!live_effect_allowed((137, false), 1, 1));
         assert!(!live_effect_allowed((0, false), 2, 1));
         assert!(live_effect_allowed((0, true), 2, 1));
+    }
+
+    #[test]
+    fn panel_drag_never_inverts_direction_or_changes_a_stationary_level() {
+        for kind in [Level, Headphones, Gain(0), Gain(1)] {
+            let range = match kind { Level => 0..=148, Headphones => 0..=192, _ => 10..=47 };
+            for current in range {
+                let db = if matches!(kind, Gain(_)) { current as f64 } else { (current as f64 - 192.0) / 2.0 };
+                let (position, steps) = kind.encoder(db);
+                assert_eq!(kind.drag(current, position), Some(current));
+                if matches!(kind, Gain(_)) {
+                    let step = 1.0 / f64::from(steps);
+                    assert_eq!(kind.drag(current, (position - step).max(0.0)), Some((current - 1).max(10)));
+                    assert_eq!(kind.drag(current, position + step), Some((current + 1).min(47)));
+                }
+                for delta in [1.0 / 3000.0, 1.0 / 300.0, 1.0 / f64::from(steps), 0.1, 1.0] {
+                    let down = kind.drag(current, (position - delta).max(0.0)).unwrap();
+                    let up = kind.drag(current, (position + delta).min(1.0)).unwrap();
+                    assert!(down <= current && current <= up, "{kind:?} at {current}");
+                    if kind == Headphones { assert_eq!(up, current); }
+                }
+            }
+        }
+        let (position, _) = Level.encoder(-80.0);
+        assert_eq!(Level.drag(32, position - 1.0 / 300.0), Some(31));
+        assert_eq!(Level.drag(32, position - 1.0 / 3000.0), Some(32));
+        assert_eq!(Headphones.drag(192, 191.0 / 192.0), Some(148));
     }
 
     #[test]

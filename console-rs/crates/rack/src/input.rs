@@ -331,6 +331,9 @@ pub enum HitKind {
     /// A rotary knob: a [`HitKind::Drag`] that follows Settings › CONTROLS MODE
     /// ([`Interaction::controls_mode`]); the hit rect is centred on the knob.
     Knob { value: f64, span: f32, reset: Option<f64> },
+    /// Hardware encoder. A vertical drag spans `span` points and a wheel
+    /// notch moves one of `steps` intervals. No reset, jump or grouping.
+    Encoder { value: f64, steps: u16, span: f32 },
 }
 
 /// Settings › OPTIONS › CONTROLS MODE (`/ControlsMode`): how a knob follows a drag. Faders
@@ -465,7 +468,8 @@ struct Active {
     id: ControlId,
     start_y: f32,
     start_x: f32,
-    start_value: f64,
+    /// Fractional motion accumulated using the Shift state of each event.
+    encoder_delta: Option<f64>,
     span: f32,
     /// A knob under a circular CONTROLS MODE.
     circular: Option<KnobTurn>,
@@ -568,6 +572,15 @@ impl Interaction {
                 }
                 vec![Action::Tap(id)]
             }
+            HitKind::Encoder { value, span, .. } => {
+                if mods.alt || !y.is_finite() { return vec![]; }
+                self.active = Some(Active {
+                    id: hit.id.clone(), start_x: x, start_y: y, span: *span,
+                    encoder_delta: Some(0.0), circular: None, origin: *value,
+                    group: vec![(hit.id.clone(), *value)],
+                });
+                vec![Action::GestureBegin(hit.id.clone())]
+            }
             HitKind::Drag { value, span, reset } | HitKind::Knob { value, span, reset } => {
                 if mods.alt || (self.set_default && hit.id.control != Control::MonitorLevel) {
                     // Back to the default (the engine resolves `"default"`; a control without a
@@ -604,7 +617,7 @@ impl Interaction {
                         _ => None,
                     })
                     .collect();
-                let a = Active { id: hit.id.clone(), start_y: y, start_x: x, start_value: *value, span: *span, circular, origin: *value, group };
+                let a = Active { id: hit.id.clone(), start_y: y, start_x: x, encoder_delta: None, span: *span, circular, origin: *value, group };
                 let mut out = vec![Action::GestureBegin(hit.id.clone())];
                 // Circular: the press itself moves the knob to the pointer.
                 if let Some(v) = circular.and_then(|t| t.press_value()) {
@@ -623,8 +636,15 @@ impl Interaction {
         if let Some(v) = a.circular.as_mut().map(|t| t.move_to(x, y, fine)) {
             return a.sets(v);
         }
-        let delta = ((a.start_y - y) as f64 + (x - a.start_x) as f64 * 0.25) / (a.span.max(1.0) as f64 * scale);
-        a.sets((a.start_value + delta).clamp(0.0, 1.0))
+        let delta = if let Some(distance) = &mut a.encoder_delta {
+            if !y.is_finite() { return vec![]; }
+            *distance += (f64::from(a.start_y) - f64::from(y)) / scale;
+            a.start_y = y;
+            *distance / f64::from(a.span.max(1.0))
+        } else {
+            ((a.start_y - y) as f64 + (x - a.start_x) as f64 * 0.25) / (a.span.max(1.0) as f64 * scale)
+        };
+        a.sets((a.origin + delta).clamp(0.0, 1.0))
     }
 
     pub fn pointer_up(&mut self) -> Vec<Action> {
@@ -657,6 +677,34 @@ mod tests {
 
     fn id() -> ControlId {
         ControlId { strip: "in0".into(), control: Control::Fader }
+    }
+
+    #[test]
+    fn encoder_motion_is_vertical_incremental_and_independent() {
+        let hits = [0.0, 60.0].map(|x| Hit {
+            rect: Rect::new(x, 0.0, 50.0, 300.0),
+            id: cid(if x == 0.0 { "in0" } else { "in1" }, Control::Fader),
+            kind: HitKind::Encoder { value: 0.5, steps: 192, span: 200.0 },
+        });
+        let mut i = with(false, true);
+        i.controls_mode = ControlsMode::Circular;
+        assert_eq!(i.pointer_down(&hits, 10.0, 100.0, true), vec![Action::GestureBegin(id())]);
+        let target = |actions: Vec<Action>| match actions.as_slice() {
+            [Action::Set(name, value)] if name == &id() => *value,
+            _ => panic!("{actions:?}"),
+        };
+        assert_eq!(target(i.pointer_move(10.0, 140.0, false)), 0.3);
+        assert_eq!(target(i.pointer_move(90.0, 140.0, true)), 0.3);
+        assert!(i.pointer_move(0.0, f32::NAN, false).is_empty());
+        for y in 141..=150 {
+            let value = target(i.pointer_move(10.0, y as f32, true));
+            assert!((value - (0.3 - (y - 140) as f64 / 2000.0)).abs() < 1e-10);
+        }
+        assert!((target(i.pointer_move(10.0, 150.0, false)) - 0.295).abs() < 1e-10);
+        assert_eq!(i.pointer_up(), vec![Action::GestureEnd(id())]);
+        i.mods.alt = true;
+        assert!(i.pointer_down(&hits, 10.0, 100.0, false).is_empty());
+        assert!(!i.is_dragging());
     }
 
     #[test]

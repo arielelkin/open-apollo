@@ -54,9 +54,8 @@ fn readout(kind: PanelControl, db: f64) -> String {
 pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect, db: Option<f64>, focus: bool) {
     let input = matches!(kind, PanelControl::Gain(_));
     let action = mixer.panel_control(kind);
-    let taper = |db| if input { tapers::preamp::tapered_from_db(db) } else { tapers::monitor::tapered_from_db(db) };
     let preview = mixer.panel_preview(kind);
-    let position = preview.or(db).map(taper);
+    let position = preview.or(db).map(|db| kind.encoder(db).0);
     let fingerprint = position.map_or(0, |v| (v * 10000.0).round() as u64 + 1) * 4
         + u64::from(focus) * 2 + u64::from(action.is_some());
     if let Some(key) = ui.assets.images.put_raster(&format!("panel/{kind:?}"), fingerprint, || {
@@ -81,7 +80,8 @@ pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect
         label(ui, Rect::new(r.x, y + 3.0, r.w, 19.0), &caption, 10.0, tint, Align::Center);
     }
     if let (Some(id), Some(db)) = (action, db) {
-        ui.hit(r, id, HitKind::Knob { value: taper(db), span: 300.0, reset: None });
+        let (value, steps) = kind.encoder(db);
+        ui.hit(r, id, HitKind::Encoder { value, steps, span: 300.0 });
     }
 }
 

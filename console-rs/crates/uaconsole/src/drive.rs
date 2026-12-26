@@ -397,7 +397,8 @@ impl Driver {
                 let p = self.find(arg(0)?)?;
                 let lines = num(1)?;
                 self.move_to(p, 1);
-                if !self.route(PointerEvent::Wheel { x: p.0, y: p.1, lines, fine: shift }) {
+                if !self.route(PointerEvent::Wheel { x: p.0, y: p.1, lines, fine: shift })
+                    && lines != 0.0 && !self.interaction.is_dragging() {
                     // As App::wheel: Option/Alt adjusts the control, a plain wheel scrolls.
                     let adjust = keys.alt.then(|| crate::input::wheel_actions(&self.frame.hits, p.0, p.1, lines as f64, shift)).flatten();
                     if let Some(actions) = adjust {

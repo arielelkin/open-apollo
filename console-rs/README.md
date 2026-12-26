@@ -58,7 +58,9 @@ Blue outlines identify hardware controls available through the current
 Drag a knob up or down, holding **Shift** for smaller steps. The amber
 target previews a change. Releasing the pointer submits it once. Press
 **Esc** during a drag to cancel. The readout follows the device while
-the change is pending. **Alt+wheel** adjusts a knob under the pointer.
+the change is pending.
+One **Alt+wheel** notch moves one hardware step. MON and headphone levels
+use 0.5 dB steps and LINE gain uses 1 dB steps.
 
 The desktop session can offer monitor level, mute, DIM, MONO and
 the two direct sends.
@@ -73,7 +75,8 @@ Return to muted minimum to clear both separately if needed.
 
 A separate bench session can also offer headphone attenuation,
 LINE gain, low cut and polarity. Headphone adjustments can only lower the
-level. Gain changes by at most 1 dB per release within the 10–47 dB range.
+level. The first reduction from above −22 dB goes to −22 dB or lower.
+Gain changes by at most 1 dB per release within the 10–47 dB range.
 Source, phantom power, pad, link, front-panel selection, talkback and ALT are
 readouts. Available controls can change when a physical setting changes.
 

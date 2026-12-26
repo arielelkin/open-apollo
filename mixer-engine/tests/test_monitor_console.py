@@ -312,7 +312,26 @@ async def runtime_console(*, desktop, bench):
                 "await text Blue outlines", "hits panel- 3", "text Read only",
                 "drag @585,190 0 -45", "notext Checking",
                 "click @560,375", "await monitor false false -INF", "await text Blue outlines",
-                "text MON UNMUTED",
+                "text MON UNMUTED", "echo low",
+                # At hardware step 32, the general mixer taper mapped
+                # one point down to *more* volume. Start from physical
+                # readback, change fine mode and drift sideways too.
+                "await monitor false false -80.0 dB", "await text Blue outlines",
+                "press @585,190", "move @585,191", "text Target -80.5 dB",
+                "move @610,191 shift", "text Target -80.5 dB",
+                "move @585,192 shift", "text Target -80.5 dB",
+                "wheel @585,192 1 alt", "text Target -80.5 dB", "monitor false false -80.0 dB",
+                "release", "await monitor false false -80.5 dB", "await text Blue outlines",
+                "wheel @585,190 1 alt shift", "await monitor false false -80.0 dB",
+                # A quieter physical setting during attenuation cancels
+                # the old target, which would now be an increase.
+                "await text Blue outlines", "press @585,190", "move @585,191",
+                "text Target -80.5 dB", "echo changing",
+                "await monitor false false -86.0 dB", "await text Blue outlines",
+                "release", "notext Target", "notext Checking",
+                "monitor false false -86.0 dB",
+                "await text Blue outlines", "drag @585,190 0 75",
+                "await monitor false false -INF", "await text Blue outlines",
                 # Resizing or escaping cancels the gesture, including any
                 # further motion before the mouse button is released.
                 "press @585,190", "move @585,140", "text Target -90.0 dB",
@@ -380,7 +399,7 @@ async def runtime_console(*, desktop, bench):
                 "release", "await text Blue outlines", "text 40 dB",
                 "drag @350,170 0 45", "await text Blue outlines", "text 38 dB",
                 "drag @815,190 0 -45", "text -74.0 dB", "notext Checking",
-                "drag @815,190 0 45", "await text Blue outlines", "notext -74.0 dB",
+                "drag @815,190 0 75", "await text Blue outlines", "text MIN",
                 "click @180,295", "notext Checking", "text Mic pad OFF", "notext Mic pad ON",
                 "click @88,295", "notext Checking", "text Mic 48 V OFF", "notext Mic 48 V ON",
                 "click @310,340", "await text Blue outlines", "notext Low cut ON",
@@ -410,6 +429,14 @@ async def runtime_console(*, desktop, bench):
                     await asyncio.wait_for(gui.stdout.readuntil(b"linked\n"), 10)
                     source.applied["preamp_1_link"] = False
                 else:
+                    await asyncio.wait_for(gui.stdout.readuntil(b"low\n"), 10)
+                    assert source.state == (0, False)
+                    source.applied = None
+                    source.state = (32, False)
+                    await asyncio.wait_for(gui.stdout.readuntil(b"changing\n"), 10)
+                    assert source.state == (32, False)
+                    source.applied = None
+                    source.state = (20, False)
                     await asyncio.wait_for(gui.stdout.readuntil(b"moving\n"), 10)
                     assert source.state == (0, False)
                     source.applied = None
