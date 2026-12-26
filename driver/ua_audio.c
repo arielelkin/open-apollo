@@ -3026,21 +3026,30 @@ static void ua_audio_adopt_fw_rate(struct ua_device *ua)
 	ua_ctl_notify_name(ua, "Sample Rate");
 }
 
-/*
- * The cold capture batch replaces the low byte. On a Twin MkII that
- * would set input 1 GainC to 41 dB and overwrite two bits of input 2
- * (S3), Hi-Z impedance (S13), input 1's custom preamp bytes including
- * GainB and GainA (S16-22), and both knob step fields (S23). See
- * ua_preamp_setting(). Keep S1 as on the tested DUO too. Its low byte
- * is unidentified, below the known mic impedance fields.
- */
-static bool ua_capture_batch_skip(u32 device_type, unsigned int setting)
+static void ua_seed_capture_routing(struct ua_device *ua)
 {
-	if (setting == 2) /* monitor level and mute */
-		return true;
-	return device_type == UA_DEV_APOLLO_TWIN_MKII &&
-	       (setting == 1 || setting == 3 || setting == 13 ||
-		(setting >= 16 && setting <= 23));
+	u64 keep = BIT_ULL(2) | BIT_ULL(3) | BIT_ULL(13) |
+		   BIT_ULL(16) | BIT_ULL(17) | BIT_ULL(23);
+	int s;
+
+	if (ua->dsp_inherited)
+		return;
+
+	/* The tested Twin MkII DUO also preserves S1's unidentified low
+	 * byte and the remaining input 1 custom preamp bytes (S18-22).
+	 * See ua_preamp_setting().
+	 */
+	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII)
+		keep |= BIT_ULL(1) | GENMASK_ULL(22, 18);
+	for (s = 1; s < UA_MIXER_BATCH_COUNT; s++) {
+		if (keep & BIT_ULL(s))
+			continue; /* monitor, preamps */
+		ua->mixer_val[s] = 0x20;
+		ua->mixer_mask[s] = 0xFF;
+	}
+	ua->mixer_val[35] = 0x05;
+	ua->mixer_mask[35] = 0x1F;
+	ua->mixer_dirty = true;
 }
 
 static int ua_audio_connect(struct ua_device *ua)
@@ -3329,8 +3338,6 @@ post_handshake:
 					 * Capture routing seeds 1-37 with
 					 * 0x20/0xFF (Windows BAR0 capture) and
 					 * S35 with 0x05/0x1F (channel count).
-					 * ua_capture_batch_skip() also leaves
-					 * the Twin MkII preamp settings alone.
 					 *
 					 * SKIP setting[2] — monitor core (volume,
 					 * mute, source, dim).  Writing 0x20 to it
@@ -3338,26 +3345,17 @@ post_handshake:
 					 * The daemon's 57-param monitor init sets
 					 * setting[2] correctly via ioctl later.
 					 *
-					 * Not on an inherited DSP: it kept the
-					 * last session's routing, and the low
+					 * SKIP the preamp settings too: the low
 					 * byte of S3 / S13 / S16-17 / S23 is
-					 * preamp 1-2 gain, HiZ impedance and
-					 * knob steps (a driver reload read
-					 * input 1 at 41 dB, Hi-Z input 2 at
-					 * GainC 0, omarchy 2026-10-20).
+					 * preamp 1-2 GainC, HiZ impedance,
+					 * GainB/GainA and knob steps (a connect
+					 * read input 1 at 41 dB and Hi-Z input 2
+					 * at GainC 0, omarchy 2026-10-20).
+					 *
+					 * Nothing at all on an inherited DSP:
+					 * it kept the last session's routing.
 					 */
-					if (!ua->dsp_inherited) {
-						int s;
-						for (s = 1; s < UA_MIXER_BATCH_COUNT; s++) {
-							if (ua_capture_batch_skip(ua->device_type, s))
-								continue;
-							ua->mixer_val[s] = 0x20;
-							ua->mixer_mask[s] = 0xFF;
-						}
-						ua->mixer_val[35] = 0x05;
-						ua->mixer_mask[35] = 0x1F;
-						ua->mixer_dirty = true;
-					}
+					ua_seed_capture_routing(ua);
 
 					/*
 					 * Kext CPcieDevice::Connect ends with
