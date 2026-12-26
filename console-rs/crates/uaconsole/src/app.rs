@@ -20,7 +20,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use crate::cli::WindowsMode;
 use crate::frame::{Frame, FrameTimes, Hud, build_frame, layout_for};
 use crate::popups::Popups;
-use crate::input::{ClickTracker, Command, PIXELS_PER_LINE, shortcut, wheel_actions};
+use crate::input::{ClickTracker, Command, PIXELS_PER_LINE, close_window, shortcut, wheel_actions};
 use crate::overlay::{OverlayStack, PointerEvent, Routed};
 use crate::settings::{MixerPrefs, Settings};
 use crate::source::{ModelSource, OpenedModel};
@@ -968,8 +968,13 @@ impl App {
     }
 
     fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        if matches!(self.source, ModelSource::Panel(_, _, true)) {
+            self.model.pump();
+        }
         if crate::panel::observer(&*self.model).and_then(|m| m.desktop())
             .is_some_and(|s| !s.request_close()) {
+            // The pump above may have consumed the confirmation prompt.
+            self.changed();
             return;
         }
         self.save_settings();
@@ -1214,6 +1219,15 @@ impl ApplicationHandler for App {
         if std::env::var_os("UACONSOLE_DEBUG_EVENTS").is_some() && !matches!(event, WindowEvent::RedrawRequested) {
             eprintln!("event {} {:?}", if self.popups.index_of(id).is_some() { "popup" } else { "mixer" }, event);
         }
+        let event = match event {
+            WindowEvent::KeyboardInput { ref event, is_synthetic: false, .. }
+                if event.state == ElementState::Pressed && !event.repeat
+                    && close_window(&event.logical_key, event.physical_key, self.mods) =>
+            {
+                WindowEvent::CloseRequested
+            }
+            other => other,
+        };
         if let Some(i) = self.popups.index_of(id) {
             self.popup_event(event_loop, i, event);
         } else {
@@ -1254,9 +1268,16 @@ impl ApplicationHandler for App {
             .into_iter()
             .flatten()
             .min();
+        // A pending handoff needs its own wakeups, even with no meters or a minimized window.
+        let closing = crate::panel::observer(&*self.model).and_then(|m| m.desktop())
+            .filter(|s| s.close_pending());
+        if closing.is_some_and(|s| s.phase() == "closed") {
+            self.quit(event_loop);
+            return;
+        }
         let live =
             (self.live_meters || self.overlays.live()) && self.gpu.is_some() && !self.occluded;
-        if !live {
+        if !live && closing.is_none() {
             self.next_tick = None;
             event_loop.set_control_flow(match modifier_deadline {
                 Some(t) => ControlFlow::WaitUntil(t),

@@ -1,5 +1,6 @@
 //! A graphical front end for a local session owner. Status comes from
 //! the parent on stdin. The mixer connection remains strictly read-only.
+use std::cell::Cell;
 use std::io::{BufRead, Write};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -9,6 +10,7 @@ use super::EngineMixer;
 pub struct Desktop {
     rx: Receiver<Value>,
     status: Value,
+    close_pending: Cell<bool>,
 }
 
 impl Desktop {
@@ -22,7 +24,7 @@ impl Desktop {
                 }
             }
         });
-        Self { rx, status: Value::Null }
+        Self { rx, status: Value::Null, close_pending: Cell::new(false) }
     }
 
     pub(crate) fn poll(&mut self) -> bool {
@@ -33,13 +35,24 @@ impl Desktop {
                     self.status = status;
                     changed = true;
                 }
-                Err(TryRecvError::Disconnected) if self.phase() != "lost" => {
+                Err(TryRecvError::Disconnected) if !matches!(self.phase(), "lost" | "closed") => {
                     self.status = serde_json::json!({"phase": "lost"});
-                    return true;
+                    changed = true;
+                    break;
                 }
-                _ => return changed,
+                _ => break,
             }
         }
+        // The owner ignores stale requests. A routing or volume update can
+        // supersede our stop, so request it again for the latest revision.
+        if changed && self.close_pending.get() {
+            if self.phase() != "closed" && self.idle() {
+                self.close_pending.set(false);
+            } else {
+                self.stop_if_active();
+            }
+        }
+        changed
     }
 
     pub fn phase(&self) -> &str {
@@ -76,13 +89,29 @@ impl Desktop {
         }
     }
 
-    /// The window close button requests the regular handoff. Only a
-    /// confirmed idle window can exit without losing its session owner.
+    fn stop_if_active(&self) {
+        if matches!(self.phase(), "starting" | "select" | "ready") {
+            self.request("stop");
+        }
+    }
+
+    pub fn close_pending(&self) -> bool {
+        self.close_pending.get()
+    }
+
+    fn idle(&self) -> bool {
+        matches!(self.phase(), "waiting" | "absent" | "detected" | "observer" | "closed" | "error" | "lost" | "hold")
+    }
+
+    /// Only a window close, not the Disconnect button, asks to exit.
+    /// The separate on-screen confirmation is the only source of "off".
     pub fn request_close(&self) -> bool {
-        if matches!(self.phase(), "waiting" | "absent" | "detected" | "observer" | "closed" | "error" | "lost" | "hold") {
+        if self.idle() {
             return true;
         }
-        self.request("stop");
+        if !self.close_pending.replace(true) {
+            self.stop_if_active();
+        }
         false
     }
 }
@@ -97,5 +126,42 @@ impl EngineMixer {
 
     pub fn desktop(&self) -> Option<&Desktop> {
         self.desktop.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn close_waits_for_the_owner_even_when_parked() {
+        let (tx, rx) = mpsc::channel();
+        let mut desktop = Desktop { rx, status: Value::Null, close_pending: Cell::new(false) };
+        for phase in ["finish", "interrupt", "stopping"] {
+            tx.send(json!({"phase": phase, "parked": true})).unwrap();
+            assert!(desktop.poll());
+            assert!(!desktop.request_close());
+            assert!(!desktop.request_close());
+            assert!(desktop.close_pending());
+        }
+        tx.send(json!({"phase": "closed"})).unwrap();
+        drop(tx);
+        assert!(desktop.poll());
+        assert_eq!(desktop.phase(), "closed");
+        assert!(desktop.close_pending());
+        assert!(desktop.request_close());
+    }
+
+    #[test]
+    fn idle_or_disconnected_window_does_not_start_a_handoff() {
+        let (tx, rx) = mpsc::channel();
+        let mut desktop = Desktop { rx, status: Value::Null, close_pending: Cell::new(false) };
+        for phase in ["absent", "detected", "observer", "closed", "error", "lost", "hold"] {
+            tx.send(json!({"phase": phase})).unwrap();
+            assert!(desktop.poll());
+            assert!(desktop.request_close());
+            assert!(!desktop.close_pending());
+        }
     }
 }

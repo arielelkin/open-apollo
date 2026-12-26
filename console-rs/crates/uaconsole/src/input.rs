@@ -77,6 +77,21 @@ fn panel_shortcuts_leave_mixer_layout_alone() {
     assert!(!Command::Escape.panel_shortcut());
 }
 
+/// Route close to the window that received the key, before popup keys are forwarded
+/// to the mixer. Some window managers intercept Alt+F4 and send CloseRequested directly.
+pub fn close_window(key: &Key, physical: PhysicalKey, mods: ModifiersState) -> bool {
+    if mods == ModifiersState::ALT {
+        return *key == Key::Named(NamedKey::F4);
+    }
+    if mods != ModifiersState::CONTROL && mods != ModifiersState::SUPER {
+        return false;
+    }
+    match key {
+        Key::Character(s) if s.is_ascii() => s.eq_ignore_ascii_case("w"),
+        _ => physical == PhysicalKey::Code(KeyCode::KeyW),
+    }
+}
+
 /// Keyboard shortcuts. Characters are matched on the logical key (layout aware); the physical
 /// key is the fallback for layouts whose keys produce non-ASCII characters.
 pub fn shortcut(key: &Key, physical: PhysicalKey, mods: ModifiersState) -> Option<Command> {
@@ -105,7 +120,7 @@ pub fn shortcut(key: &Key, physical: PhysicalKey, mods: ModifiersState) -> Optio
         },
     };
     match ch.as_str() {
-        "q" => Some(Command::Quit),
+        "q" if mods == ModifiersState::CONTROL || mods == ModifiersState::SUPER => Some(Command::Quit),
         "0" | ")" => Some(Command::ZoomReset),
         "1" | "!" => Some(Command::ToggleViewMode),
         "=" | "+" => Some(Command::ZoomIn),
@@ -180,6 +195,23 @@ mod tests {
             "toggle on top"
         );
         assert!(wheel_actions(&hits, 100.0, 10.0, 1.0, false).is_none());
+    }
+
+    #[test]
+    fn close_shortcuts() {
+        let ctrl = ModifiersState::CONTROL;
+        let alt = ModifiersState::ALT;
+        let w = PhysicalKey::Code(KeyCode::KeyW);
+        let ch = |s: &str| Key::Character(s.into());
+        assert!(close_window(&ch("w"), w, ctrl));
+        assert!(close_window(&ch("W"), w, ModifiersState::SUPER));
+        assert!(close_window(&ch("ц"), w, ctrl));
+        assert!(!close_window(&ch("z"), w, ctrl));
+        assert!(close_window(&Key::Named(NamedKey::F4), PhysicalKey::Code(KeyCode::F4), alt));
+        for mods in [ModifiersState::empty(), ctrl | ModifiersState::SHIFT, ctrl | alt] {
+            assert!(!close_window(&ch("w"), w, mods));
+            assert_eq!(shortcut(&ch("q"), PhysicalKey::Code(KeyCode::KeyQ), mods), None);
+        }
     }
 
     #[test]

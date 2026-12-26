@@ -36,7 +36,8 @@ usage:
   insert:STRIP:SLOT, label:STRIP, solo:STRIP, meter:STRIP, preamp:STRIP, browser:N, then >I
   to open submenu entry I; --menu-bar draws Windows Console's in-window menu bar.
 
-window keys: Ctrl+Q quit · F11 fullscreen · Ctrl+0/=/- zoom · Ctrl+1 fit/1:1 · Tab compact ·
+window keys: Ctrl+Q quit · Ctrl+W or Alt+F4 close window · F11 fullscreen ·
+             Ctrl+0/=/- zoom · Ctrl+1 fit/1:1 · Tab compact ·
              F1 stats overlay · Esc close panel · wheel pans (or steps a knob/fader under it)
              right click / long press: Console's context menus; Console's own shortcuts
              (Ctrl+Z, Ctrl+, settings, Ctrl+A auxes, Ctrl+R control room, ←/→ scroll, …)

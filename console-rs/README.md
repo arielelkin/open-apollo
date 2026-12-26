@@ -75,6 +75,14 @@ controls. **Disconnect** keeps the session open until the launcher receives
 a separate confirmation. Additional windows can follow an existing session
 in read-only mode. Starting the panel by itself grants no driver access.
 
+On Linux, **Ctrl+Q** quits Console. **Ctrl+W** and **Alt+F4** close
+the focused window. During playback, quitting Console or closing
+the main window starts the same process as **Disconnect**. Turn off your
+speakers, then click **Speakers off** when the button becomes available.
+If you asked to quit or close the main window, Console exits when the
+launcher reports that audio has disconnected. **Disconnect** alone leaves
+the window open.
+
 During an attended Linux [monitor check](../mixer-engine/PANEL-MONITOR.md),
 use the local port and socket supplied by the supervisor.
 
