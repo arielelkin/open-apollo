@@ -14,6 +14,7 @@
 #include <linux/interrupt.h>
 #include <linux/mutex.h>
 #include <linux/rwsem.h>
+#include <linux/bitmap.h>
 #include <linux/cdev.h>
 #include <linux/completion.h>
 #include <linux/workqueue.h>
@@ -1242,8 +1243,11 @@ struct ua_audio {
 	struct ua_dma_ring rec_ring;
 	void *play_buf;             /* vmap()ed flat view of play_ring */
 	void *rec_buf;              /* vmap()ed flat view of rec_ring */
-	struct rw_semaphore dma_sem; /* read: PCM copy/silence, dma_test;
-				      * write: ua_audio_fini() teardown */
+	/*
+	 * Readers pin DMA for transfers and tests. Writers change the
+	 * layout or tear down the rings.
+	 */
+	struct rw_semaphore dma_sem;
 
 	/* Audio state */
 	bool connected;             /* DSP firmware connection established */
@@ -1378,6 +1382,17 @@ struct ua_audio {
 	struct ua_pirq_trace *pirq_trace; /* [2], period_irq_trace=1, lazily */
 	unsigned int pirq_trace_cur;    /* session being recorded */
 	spinlock_t pirq_trace_lock;
+	struct work_struct mkii_play_work;
+	/* Lock order: dma_sem, mkii_writer, mkii_play_sem.
+	 * A live copy drops mkii_play_sem while faulting into its shadow.
+	 */
+	struct mutex mkii_writer;
+	struct rw_semaphore mkii_play_sem;
+	spinlock_t mkii_silence_lock;
+	DECLARE_BITMAP(mkii_silence, UA_MAX_BUF_FRAMES);
+	bool mkii_play_stopped; /* READ/WRITE_ONCE across STOP, the worker and copy */
+	bool mkii_staging;      /* also sampled by a contended silence fill */
+	char *mkii_shadow;      /* private playback ring under dma_sem */
 	struct delayed_work period_wd;  /* IRQ-path watchdog */
 	struct ua_period_stats pstats;
 

@@ -204,6 +204,8 @@ MODULE_PARM_DESC(pcm_live_start,
 /* Forward declarations */
 static void ua_pcie_setup(struct ua_device *ua);
 static void ua_ctl_notify_info_name(struct ua_device *ua, const char *name);
+static bool ua_mkii_duo(struct ua_device *ua);
+static void ua_mkii_reset_playback(struct ua_device *ua);
 
 /* ----------------------------------------------------------------
  * Per-model data
@@ -857,6 +859,11 @@ int ua_audio_reprogram_dma(struct ua_device *ua)
 	if (!ua->audio.play_buf)
 		return ua_audio_preinit_dma(ua);
 
+	/* A PCI error blocks STOP work while shutdown is set. The same
+	 * pages can come back in a capture-only session or a boot transport.
+	 */
+	if (ua_mkii_duo(ua))
+		ua_mkii_reset_playback(ua);
 	ua_audio_program_sg(ua);
 	return 0;
 }
@@ -1410,6 +1417,9 @@ static void ua_io_map_commit(struct ua_device *ua,
 			 l->rec_hw != audio->rec_channels;
 
 	down_write(&audio->dma_sem);
+	/* A pending prefill belongs to the old slot map. */
+	if (audio->mkii_shadow)
+		WRITE_ONCE(audio->mkii_play_stopped, true);
 	memcpy(audio->chan_map, l->map, sizeof(audio->chan_map));
 	ua_audio_set_hw_layout(audio, l->play_hw, l->rec_hw);
 	audio->io_map_active = l->active;
@@ -4814,13 +4824,193 @@ static int ua_pcm_hw_params(struct snd_pcm_substream *sub,
 	return ret;
 }
 
+static bool ua_mkii_duo(struct ua_device *ua)
+{
+	return ua->device_type == UA_DEV_APOLLO_TWIN_MKII && ua->num_dsps == 2;
+}
+
+/*
+ * A pointer update can ask for silence while a live write is syncing.
+ * Even adjacent frames can share a DMA page. Apply pending fills after
+ * the write and before the next owner can publish any data.
+ * Pair the last bitmap check and unlock with silence's trylock under
+ * the same spinlock. Neither memset nor DMA sync needs that spinlock.
+ */
+static void ua_mkii_play_unlock(struct ua_device *ua, unsigned long start,
+				unsigned long written)
+{
+	struct ua_audio *audio = &ua->audio;
+	unsigned long frames = audio->buf_frame_size;
+	unsigned int stride = audio->play_channels * UA_SAMPLE_BYTES;
+	unsigned long flags, first, end;
+
+	spin_lock_irqsave(&audio->mkii_silence_lock, flags);
+	for (;;) {
+		/*
+		 * A successful live write takes precedence over overlapping
+		 * silence queued before we release mkii_play_sem, including
+		 * fills queued during this drain. ALSA advances appl_ptr only
+		 * after copy returns, so later fills can still use the old pointer.
+		 */
+		if (written) {
+			unsigned long f = start % frames;
+			unsigned long n = min(written, frames - f);
+
+			bitmap_clear(audio->mkii_silence, f, n);
+			if (written > n)
+				bitmap_clear(audio->mkii_silence, 0, min(written - n, frames));
+		}
+		first = find_first_bit(audio->mkii_silence, frames);
+		if (first == frames)
+			break;
+		end = find_next_zero_bit(audio->mkii_silence, frames, first);
+		bitmap_clear(audio->mkii_silence, first, end - first);
+		spin_unlock_irqrestore(&audio->mkii_silence_lock, flags);
+
+		if (!atomic_read(&ua->shutdown) && !READ_ONCE(audio->mkii_play_stopped)) {
+			memset(audio->play_buf + first * stride, 0, (end - first) * stride);
+			ua_dma_ring_sync(&ua->pdev->dev, &audio->play_ring,
+					 first * stride, (end - first) * stride, true);
+		}
+		spin_lock_irqsave(&audio->mkii_silence_lock, flags);
+	}
+	up_write(&audio->mkii_play_sem);
+	spin_unlock_irqrestore(&audio->mkii_silence_lock, flags);
+}
+
+/*
+ * The transport starts at prepare and keeps fetching both rings while
+ * either direction is open. On the Twin MkII DUO this repeated the last
+ * playback buffer every 8192 frames. Keep prefills off the bus until
+ * START and silence all hardware slots at STOP, even on an XRUN.
+ *
+ * START and STOP share one worker. A STOP overtaking a queued START
+ * discards the prefill. Recheck after sync in case STOP raced the copy.
+ */
+static void ua_mkii_update_playback(struct ua_device *ua, bool reset)
+{
+	struct ua_audio *audio = &ua->audio;
+	size_t bytes;
+
+	/* Pin the layout without waiting for a faulting capture read.
+	 * Only playback publication, silence and clear need exclusion.
+	 */
+	down_read(&audio->dma_sem);
+	down_write(&audio->mkii_play_sem);
+	if (!audio->play_buf || atomic_read(&ua->shutdown))
+		goto out;
+
+	bytes = (size_t)audio->buf_frame_size * audio->play_channels * UA_SAMPLE_BYTES;
+	if (audio->mkii_staging && test_bit(UA_DIR_PLAY, &audio->running_subs) &&
+	    !READ_ONCE(audio->mkii_play_stopped)) {
+		/* No staged writer can fault now. Queue any contended
+		 * silence behind the full-ring publish, as for a live write.
+		 */
+		WRITE_ONCE(audio->mkii_staging, false);
+		memcpy(audio->play_buf, audio->mkii_shadow, bytes);
+		ua_dma_ring_sync(&ua->pdev->dev, &audio->play_ring,
+				 0, bytes, true);
+	}
+	if (READ_ONCE(audio->mkii_play_stopped)) {
+		WRITE_ONCE(audio->mkii_staging, false);
+		memset(audio->play_buf, 0, bytes);
+		ua_dma_ring_sync(&ua->pdev->dev, &audio->play_ring,
+				 0, bytes, true);
+	}
+out:
+	if (reset)
+		WRITE_ONCE(audio->mkii_staging, false);
+	ua_mkii_play_unlock(ua, 0, 0);
+
+	/*
+	 * Retire the shadow before rearming DMA or preparing a new stream.
+	 * A live writer can still be faulting into it. Silence DMA first,
+	 * then let that writer observe STOP and drop its unpublished data.
+	 * ua->lock excludes prepare and staging is off, so neither the
+	 * worker nor a silence fill can touch the shadow here.
+	 */
+	if (reset && audio->mkii_shadow) {
+		mutex_lock(&audio->mkii_writer);
+		memset(audio->mkii_shadow, 0,
+		       UA_MAX_BUF_FRAMES * UA_MAX_CHANNELS * UA_SAMPLE_BYTES);
+		mutex_unlock(&audio->mkii_writer);
+	}
+	up_read(&audio->dma_sem);
+}
+
+/* STOP can run from a period callback under the PCM spinlock. Keep
+ * the playback lock and full-ring clear in process context. This work
+ * must never take ua->lock, which prepare and hw_free hold while draining.
+ */
+static void ua_mkii_play_work(struct work_struct *work)
+{
+	struct ua_audio *audio = container_of(work, struct ua_audio,
+					      mkii_play_work);
+	struct ua_device *ua = container_of(audio, struct ua_device, audio);
+
+	ua_mkii_update_playback(ua, false);
+}
+
+static void ua_mkii_stop_playback(struct ua_device *ua)
+{
+	WRITE_ONCE(ua->audio.mkii_play_stopped, true);
+	if (!atomic_read(&ua->shutdown))
+		queue_work(system_highpri_wq, &ua->audio.mkii_play_work);
+}
+
+/* Called under ua->lock, outside the stream lock. Drain the worker before
+ * taking dma_sem. A prefill abandoned before START need not trigger STOP.
+ */
+static void ua_mkii_reset_playback(struct ua_device *ua)
+{
+	WRITE_ONCE(ua->audio.mkii_play_stopped, true);
+	cancel_work_sync(&ua->audio.mkii_play_work);
+	ua_mkii_update_playback(ua, true);
+}
+
+/* Prepare can change the hardware stride. Cover every layout allowed by
+ * ua_io_map_open_channels() with one allocation per playback device.
+ */
+static int ua_mkii_prepare_playback(struct ua_device *ua)
+{
+	struct ua_audio *audio = &ua->audio;
+	char *shadow = NULL;
+	int ret = 0;
+
+	/* ua->lock serializes prepares. Reset already cleared any old shadow. */
+	if (!audio->mkii_shadow) {
+		shadow = vzalloc(UA_MAX_BUF_FRAMES * UA_MAX_CHANNELS * UA_SAMPLE_BYTES);
+		if (!shadow)
+			return -ENOMEM;
+	}
+	down_read(&audio->dma_sem);
+	down_write(&audio->mkii_play_sem);
+	if (atomic_read(&ua->shutdown) || !audio->play_buf) {
+		vfree(shadow);
+		ret = -ENODEV;
+		goto out;
+	}
+	if (shadow)
+		audio->mkii_shadow = shadow;
+	WRITE_ONCE(audio->mkii_staging, true);
+	WRITE_ONCE(audio->mkii_play_stopped, false);
+out:
+	ua_mkii_play_unlock(ua, 0, 0);
+	up_read(&audio->dma_sem);
+	return ret;
+}
+
 static int ua_pcm_hw_free(struct snd_pcm_substream *sub)
 {
 	struct ua_device *ua = snd_pcm_substream_chip(sub);
+	struct ua_audio *audio = &ua->audio;
+	bool playback = sub->stream == SNDRV_PCM_STREAM_PLAYBACK;
 
 	mutex_lock(&ua->lock);
-	ua->audio.stream_rate[sub->stream == SNDRV_PCM_STREAM_PLAYBACK ?
-			      UA_DIR_PLAY : UA_DIR_REC] = 0;
+	audio->stream_rate[playback ? UA_DIR_PLAY : UA_DIR_REC] = 0;
+
+	if (playback && ua_mkii_duo(ua))
+		ua_mkii_reset_playback(ua);
 	mutex_unlock(&ua->lock);
 	return 0;
 }
@@ -4901,6 +5091,8 @@ static int ua_pcm_copy(struct snd_pcm_substream *sub, int channel,
 	struct snd_pcm_runtime *rt = sub->runtime;
 	unsigned int user_frame_sz = frames_to_bytes(rt, 1);
 	bool playback = sub->stream == SNDRV_PCM_STREAM_PLAYBACK;
+	bool mkii_play = playback && ua_mkii_duo(ua);
+	bool play_locked = false;
 	struct ua_dma_ring *ring;
 	unsigned int hw_ch, hw_frame_sz, copy_sz;
 	char *dma_buf;
@@ -4918,9 +5110,33 @@ static int ua_pcm_copy(struct snd_pcm_substream *sub, int channel,
 	 */
 	down_read(&audio->dma_sem);
 
+	/* ALSA drops the stream lock around copy. Another writer can have
+	 * the same application offset and must not mix two partial frames.
+	 */
+	if (mkii_play && !mutex_trylock(&audio->mkii_writer)) {
+		up_read(&audio->dma_sem);
+		return -EBUSY;
+	}
+
 	if (playback) {
+		/* START can publish a staged write only when it is complete.
+		 * Once live, the shadow is scratch space. Let STOP clear DMA
+		 * even while copy_from_iter() waits for a user page.
+		 */
+		if (mkii_play) {
+			down_write(&audio->mkii_play_sem);
+			play_locked = true;
+			if (READ_ONCE(audio->mkii_play_stopped)) {
+				ret = -EPIPE;
+				goto out;
+			}
+			if (!audio->mkii_staging) {
+				ua_mkii_play_unlock(ua, 0, 0);
+				play_locked = false;
+			}
+		}
 		hw_ch = audio->play_channels;
-		dma_buf = audio->play_buf;
+		dma_buf = mkii_play ? audio->mkii_shadow : audio->play_buf;
 		ring = &audio->play_ring;
 	} else {
 		hw_ch = audio->rec_channels;
@@ -4951,8 +5167,6 @@ static int ua_pcm_copy(struct snd_pcm_substream *sub, int channel,
 			ret = ua_pcm_copy_mapped(audio, rt, true, dma_buf,
 						 hw_frame_sz, start_frame,
 						 frames, iter);
-			if (ret)
-				goto out;
 		} else {
 			for (i = 0; i < frames; i++) {
 				unsigned long f = (start_frame + i) %
@@ -4967,7 +5181,7 @@ static int ua_pcm_copy(struct snd_pcm_substream *sub, int channel,
 				if (copy_from_iter(dma_buf + dma_off,
 						   copy_sz, iter) != copy_sz) {
 					ret = -EFAULT;
-					goto out;
+					break;
 				}
 				if (user_frame_sz > copy_sz)
 					iov_iter_advance(iter,
@@ -4975,10 +5189,49 @@ static int ua_pcm_copy(struct snd_pcm_substream *sub, int channel,
 			}
 		}
 
+		/* Even a partial copy is visible on coherent DMA. Finish the
+		 * whole write privately, replacing a rejected span with silence.
+		 */
+		if (mkii_play) {
+			unsigned long left = frames;
+			unsigned long f = start_frame % audio->buf_frame_size;
+
+			if (!play_locked) {
+				down_write(&audio->mkii_play_sem);
+				play_locked = true;
+			}
+			if (READ_ONCE(audio->mkii_play_stopped) ||
+			    atomic_read(&ua->shutdown)) {
+				if (!ret)
+					ret = -EPIPE;
+				goto out;
+			}
+			while (left) {
+				unsigned long n = min(left, audio->buf_frame_size - f);
+				size_t off = f * hw_frame_sz;
+
+				if (ret)
+					memset(dma_buf + off, 0, n * hw_frame_sz);
+				if (!audio->mkii_staging)
+					memcpy(audio->play_buf + off, dma_buf + off,
+					       n * hw_frame_sz);
+				left -= n;
+				f = 0;
+			}
+			if (audio->mkii_staging)
+				goto out;
+		} else if (ret) {
+			goto out;
+		}
+
 		/* The CPU wrote these frames — hand them to the device */
 		ua_dma_ring_sync_frames(dev, ring, start_frame, frames,
 					hw_frame_sz, audio->buf_frame_size,
 					true);
+		if (mkii_play) {
+			ua_mkii_play_unlock(ua, start_frame, ret ? 0 : frames);
+			play_locked = false;
+		}
 	} else {
 		/* The device wrote these frames — take them back first */
 		ua_dma_ring_sync_frames(dev, ring, start_frame, frames,
@@ -5054,6 +5307,10 @@ static int ua_pcm_copy(struct snd_pcm_substream *sub, int channel,
 	}
 
 out:
+	if (play_locked)
+		ua_mkii_play_unlock(ua, 0, 0);
+	if (mkii_play)
+		mutex_unlock(&audio->mkii_writer);
 	up_read(&audio->dma_sem);
 	return ret;
 }
@@ -5094,6 +5351,37 @@ static int ua_pcm_copy_kernel(struct snd_pcm_substream *sub, int channel,
 #endif
 
 /*
+ * Called under dma_sem. A staged writer can fault indefinitely, so keep
+ * the XRUN fallback there. A live publisher has finished its user copy
+ * and will flush the recorded ranges at ua_mkii_play_unlock().
+ */
+static bool ua_mkii_silence_trylock(struct ua_device *ua, unsigned long start,
+				    unsigned long frames)
+{
+	struct ua_audio *audio = &ua->audio;
+	unsigned long size = audio->buf_frame_size;
+	unsigned long flags, first, n;
+	bool locked, staged = false;
+
+	spin_lock_irqsave(&audio->mkii_silence_lock, flags);
+	locked = down_write_trylock(&audio->mkii_play_sem);
+	if (!locked && !READ_ONCE(audio->mkii_play_stopped)) {
+		staged = READ_ONCE(audio->mkii_staging);
+		if (!staged) {
+			first = start % size;
+			n = min(frames, size - first);
+			bitmap_set(audio->mkii_silence, first, n);
+			if (frames > n)
+				bitmap_set(audio->mkii_silence, 0, min(frames - n, size));
+		}
+	}
+	spin_unlock_irqrestore(&audio->mkii_silence_lock, flags);
+	if (staged)
+		ua_mkii_stop_playback(ua);
+	return locked;
+}
+
+/*
  * Fill silence — zero out the user channel slots in the DMA buffer.
  */
 static int ua_pcm_silence(struct snd_pcm_substream *sub, int channel,
@@ -5105,6 +5393,7 @@ static int ua_pcm_silence(struct snd_pcm_substream *sub, int channel,
 	struct snd_pcm_runtime *rt = sub->runtime;
 	unsigned int user_frame_sz = frames_to_bytes(rt, 1);
 	bool playback = sub->stream == SNDRV_PCM_STREAM_PLAYBACK;
+	bool mkii_play = playback && ua_mkii_duo(ua);
 	struct ua_dma_ring *ring = playback ? &audio->play_ring :
 					     &audio->rec_ring;
 	unsigned int hw_ch, hw_frame_sz;
@@ -5119,21 +5408,28 @@ static int ua_pcm_silence(struct snd_pcm_substream *sub, int channel,
 	 */
 	if (atomic_read(&ua->shutdown))
 		return 0;
-	if (!down_read_trylock(&audio->dma_sem))
+	if (!down_read_trylock(&audio->dma_sem)) {
+		if (mkii_play)
+			ua_mkii_stop_playback(ua);
 		return 0;
+	}
 
-	dma_buf = playback ? audio->play_buf : audio->rec_buf;
-	if (!dma_buf) {
+	frames = bytes / user_frame_sz;
+	start_frame = hwoff / user_frame_sz;
+	if (mkii_play && !ua_mkii_silence_trylock(ua, start_frame, frames)) {
 		up_read(&audio->dma_sem);
 		return 0;
 	}
 
+	dma_buf = playback ? audio->play_buf : audio->rec_buf;
+	if (mkii_play && audio->mkii_staging)
+		dma_buf = audio->mkii_shadow;
+	if (!dma_buf)
+		goto out;
+
 	/* io_map=1 may change the frame width; read it under dma_sem */
 	hw_ch = playback ? audio->play_channels : audio->rec_channels;
 	hw_frame_sz = hw_ch * UA_SAMPLE_BYTES;
-
-	frames = bytes / user_frame_sz;
-	start_frame = hwoff / user_frame_sz;
 
 	for (i = 0; i < frames; i++) {
 		unsigned long f = (start_frame + i) % audio->buf_frame_size;
@@ -5142,9 +5438,13 @@ static int ua_pcm_silence(struct snd_pcm_substream *sub, int channel,
 		memset(dma_buf + dma_off, 0, hw_frame_sz);
 	}
 
-	ua_dma_ring_sync_frames(dev, ring, start_frame, frames, hw_frame_sz,
-				audio->buf_frame_size, true);
+	if (!mkii_play || !audio->mkii_staging)
+		ua_dma_ring_sync_frames(dev, ring, start_frame, frames,
+					hw_frame_sz, audio->buf_frame_size, true);
 
+out:
+	if (mkii_play)
+		ua_mkii_play_unlock(ua, 0, 0);
 	up_read(&audio->dma_sem);
 	return 0;
 }
@@ -5823,9 +6123,12 @@ static int ua_pcm_prepare(struct snd_pcm_substream *sub)
 {
 	struct ua_device *ua = snd_pcm_substream_chip(sub);
 	struct ua_audio *audio = &ua->audio;
+	bool mkii_play = sub->stream == SNDRV_PCM_STREAM_PLAYBACK && ua_mkii_duo(ua);
 	bool timer_was_running;
 	int ret;
 
+	if (mkii_play)
+		WRITE_ONCE(audio->mkii_play_stopped, true);
 	if (atomic_read(&ua->shutdown))
 		return -ENODEV;
 
@@ -5853,7 +6156,11 @@ static int ua_pcm_prepare(struct snd_pcm_substream *sub)
 
 	timer_was_running = audio->period_timer_running;
 
+	if (mkii_play)
+		ua_mkii_reset_playback(ua);
 	ret = ua_pcm_prepare_locked(ua, sub);
+	if (!ret && mkii_play)
+		ret = ua_mkii_prepare_playback(ua);
 	ua_pause_clear(ua, UA_PAUSE_RATE);
 
 	if (audio->connected && !audio->dsp_service_running &&
@@ -6609,12 +6916,19 @@ static int ua_pcm_trigger(struct snd_pcm_substream *sub, int cmd)
 			spin_unlock_irqrestore(&audio->timer_lock, flags);
 			return -ENODEV;
 		}
+		if (dir == UA_DIR_PLAY && ua_mkii_duo(ua) &&
+		    READ_ONCE(audio->mkii_play_stopped)) {
+			spin_unlock_irqrestore(&audio->timer_lock, flags);
+			return -EPIPE;
+		}
 		/* Only this direction's period tracking starts over */
 		if (dir == UA_DIR_PLAY)
 			audio->last_play_period_pos = start_pos;
 		else
 			audio->last_rec_period_pos = start_pos;
 		__set_bit(dir, &audio->running_subs);
+		if (dir == UA_DIR_PLAY && ua_mkii_duo(ua))
+			queue_work(system_highpri_wq, &audio->mkii_play_work);
 		if (ua_period_irq_usable(ua, sub)) {
 			/* Period-timer interrupt ("Period tracking") */
 			__set_bit(dir, &audio->irq_subs);
@@ -6653,6 +6967,8 @@ static int ua_pcm_trigger(struct snd_pcm_substream *sub, int cmd)
 		 * the bits, or they outlive the stream.
 		 */
 		spin_lock_irqsave(&audio->timer_lock, flags);
+		if (dir == UA_DIR_PLAY && ua_mkii_duo(ua))
+			ua_mkii_stop_playback(ua);
 		__clear_bit(dir, &audio->running_subs);
 		__clear_bit(dir, &audio->irq_subs);
 		if (!(audio->running_subs & ~audio->irq_subs)) {
@@ -6677,6 +6993,12 @@ static snd_pcm_uframes_t ua_pcm_pointer(struct snd_pcm_substream *sub)
 
 	if (atomic_read(&ua->shutdown))
 		return SNDRV_PCM_POS_XRUN;
+
+	if (dir == UA_DIR_PLAY && ua_mkii_duo(ua) &&
+	    test_bit(dir, &audio->running_subs) && READ_ONCE(audio->mkii_play_stopped)) {
+		ua_err_count(ua, UA_ERR_XRUN_STOP);
+		return SNDRV_PCM_POS_XRUN;
+	}
 
 	/*
 	 * Read hardware sample position.
@@ -9462,8 +9784,13 @@ int ua_audio_init(struct ua_device *ua)
 	spin_lock_init(&audio->pirq_trace_lock);
 	audio->running_subs = 0;
 	init_rwsem(&audio->dma_sem);
+	init_rwsem(&audio->mkii_play_sem);
+	spin_lock_init(&audio->mkii_silence_lock);
+	mutex_init(&audio->mkii_writer);
 	mutex_init(&audio->io_lock);
 	INIT_DELAYED_WORK(&audio->dsp_service_work, ua_dsp_service_handler);
+	INIT_WORK(&audio->mkii_play_work, ua_mkii_play_work);
+	audio->mkii_play_stopped = true;
 	INIT_DELAYED_WORK(&audio->period_wd, ua_period_wd_handler);
 	/* Soft hrtimer: callback in softirq, not hard IRQ (see callback) */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
@@ -9720,6 +10047,7 @@ void ua_audio_fini(struct ua_device *ua)
 	 */
 	ua_audio_period_wd_cancel(ua);
 	ua_audio_stop_period_timer(ua);
+	cancel_work_sync(&audio->mkii_play_work);
 	kfree(audio->pirq_trace);
 	audio->pirq_trace = NULL;
 
@@ -9730,6 +10058,9 @@ void ua_audio_fini(struct ua_device *ua)
 	 * anything that comes later sees NULL buffers and returns -ENODEV.
 	 */
 	down_write(&audio->dma_sem);
+	vfree(audio->mkii_shadow);
+	audio->mkii_shadow = NULL;
+	WRITE_ONCE(audio->mkii_staging, false);
 	ua_audio_free_dma(ua);
 	up_write(&audio->dma_sem);
 }

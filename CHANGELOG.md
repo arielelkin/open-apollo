@@ -69,6 +69,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   unlinked. The daemon refused every link but Analog 1-2 / 3-4, though plug-in chains only
   ever sit on inputs 1-4 and a link elsewhere only rewrites the mix. Verified on an x4: linked
   Virtual 1/2 plays L and R hard left and right, one fader and mute drive both.
+- Twin MkII DUO playback keeps queued samples private until START and
+  clears the last buffer after STOP while recording continues.
 - Apollo Twin X (and every model without a verified input strip map): a warm move from another
   OS no longer skips the DSP ring connect, which kept no input strips there and left playback
   silent. Only models whose strips the driver builds (Apollo x4) keep the inherited DSP state (#91).
