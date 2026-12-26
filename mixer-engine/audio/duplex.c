@@ -83,7 +83,12 @@ static void heartbeat(void *data, int fd, uint32_t mask)
     uint64_t deadline;
     ssize_t n = recv(fd, &deadline, sizeof(deadline), MSG_TRUNC | MSG_DONTWAIT);
     uint64_t t = now(CLOCK_BOOTTIME);
-    if ((mask & (SPA_IO_ERR | SPA_IO_HUP)) || n != sizeof(deadline) ||
+    /* The supervisor closes this socket first on an orderly shutdown. */
+    if (mask & SPA_IO_HUP) {
+        fail(g, "supervisor channel closed");
+        return;
+    }
+    if ((mask & SPA_IO_ERR) || n != sizeof(deadline) ||
         (g->deadline && t >= g->deadline) || deadline <= t || deadline <= g->deadline ||
         deadline - t > SECOND) {
         fail(g, "invalid or expired supervisor heartbeat");
