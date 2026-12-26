@@ -164,6 +164,144 @@ int main(void)
 ''')
 
 
+def test_mkii_warm_refusal_during_registration():
+    """Run the real admission guards and module init with synchronous PCI stubs."""
+    core = csrc.source('ua_core.c')
+    state = csrc.between(core, 'enum ua_mkii_probe_state {', 'bool ua_mkii_panel_test;')
+    claim = csrc.extract(core, 'static bool ua_mkii_claim_cold_probe(')
+    probe = csrc.extract(core, 'static int ua_probe(')
+    guards = csrc.between(probe, '/* A test load', '/* tools/contribute/')
+    assert probe.index('ua_detect_capabilities(ua)') < probe.index(guards) < probe.index(
+        'ua_hw_stop_xport_irqs(ua);')
+    init = csrc.extract(core, 'static int __init ua_init(')
+    window = csrc.extract(csrc.source('ua_plugin_place.c'), 'u32 ua_plugin_dsp_window(')
+    csrc.build_and_run(PREFIX + r'''
+#include <errno.h>
+#include <stdatomic.h>
+typedef atomic_int atomic_t;
+#define ATOMIC_INIT(v) (v)
+#define atomic_read(p) atomic_load(p)
+static int atomic_cmpxchg(atomic_t *p, int old, int next)
+{
+	atomic_compare_exchange_strong(p, &old, next);
+	return old;
+}
+static const char *mkii_test_bdf = "twin", *identify_only;
+static int dsp_status_check = 2;
+static bool ua_kext_connect = true, mixer_fw_stage, full_shutdown, warm_dma_reset;
+#define ua_strips_wanted() false
+#define ua_plugin_host_enabled() false
+#define ua_plugin_chain_enabled() false
+#define UA_DEV_APOLLO_TWIN_MKII 0x92
+#define UA_REG_FW_RELEASE 8
+#define UA_DSP_WIN_BOOT 0x1a4
+static struct ua_device {
+	u32 device_type, public_type, num_dsps, subsystem_id, fpga_rev;
+	bool fw_v2, mkii_test;
+} dev = { UA_DEV_APOLLO_TWIN_MKII, 0x12, 2, 0xd, 0x9c0c852b, true, true };
+static u32 boot[2], firmware = 0x090f8d84;
+static int reads, admitted;
+static u32 ua_read(struct ua_device *ua, u32 reg)
+{
+	assert(ua == &dev);
+	if (reg == UA_REG_FW_RELEASE)
+		return firmware;
+	assert(reg == UA_DSP_WIN_BOOT || reg == 0x800 + UA_DSP_WIN_BOOT);
+	reads++;
+	return boot[reg / 0x800];
+}
+''' + state + window + claim + r'''
+static int probe(struct ua_device *ua)
+{
+	int ret;
+	ua->mkii_test = !!mkii_test_bdf;
+''' + guards + r'''
+	admitted++;
+	return -EIO; /* A failure later in probe must not trigger unregistration. */
+err_put:
+	return ret;
+}
+
+#define __init
+#define PROBE_FORCE_SYNCHRONOUS 2
+static struct pci_driver { struct { int probe_type; } driver; } ua_pci_driver;
+static int ua_class, probes, register_error;
+static char cleanup[16];
+#define alloc_chrdev_region(...) 0
+#define ua_class_create(...) 1
+#define IS_ERR(v) ((v) < 0)
+#define PTR_ERR(v) (v)
+#define pr_info(...) ((void)0)
+#define pci_unregister_driver(...) strcat(cleanup, "pci ")
+#define class_destroy(...) strcat(cleanup, "class ")
+#define unregister_chrdev_region(...) strcat(cleanup, "dev")
+static int pci_register_driver(struct pci_driver *driver)
+{
+	assert(driver->driver.probe_type ==
+	       (mkii_test_bdf && !identify_only ? PROBE_FORCE_SYNCHRONOUS : 0));
+	if (register_error)
+		return register_error;
+	if (probes) {
+		int ret = probe(&dev);
+		assert(ret == (admitted ? -EIO : -ENODEV));
+	}
+	if (probes > 1) {
+		int before = reads;
+		boot[0] = 0x81c0b;
+		boot[1] = 0x8000b;
+		assert(probe(&dev) == -ENODEV);
+		boot[0] = 0x1c03;
+		boot[1] = 3;
+		assert(probe(&dev) == -ENODEV && reads == before);
+	}
+	return 0; /* PCI registration does not propagate individual probe failures. */
+}
+''' + init + r'''
+static void check(int count, u32 a, u32 b, int expected, int nreads, int allowed)
+{
+	atomic_store(&mkii_probe_state, MKII_PROBE_UNUSED);
+	ua_pci_driver.driver.probe_type = 0;
+	reads = admitted = 0;
+	cleanup[0] = 0;
+	probes = count;
+	boot[0] = a;
+	boot[1] = b;
+	assert(ua_init() == expected);
+	assert(reads == nreads && admitted == allowed);
+	assert(!strcmp(cleanup, register_error ? "class dev" :
+		       expected ? "pci class dev" : ""));
+}
+int main(void)
+{
+	check(0, 0, 0, 0, 0, 0);
+	check(1, 0x81c0b, 0x8000b, -ENODEV, 2, 0);
+	check(3, 0x81c0b, 0x8000b, -ENODEV, 2, 0);
+	check(3, 0x1c03, 3, 0, 2, 1);
+	check(3, 0x1c03, 0x8000b, 0, 2, 0);
+	check(3, 0x81c0b, 3, 0, 2, 0);
+	check(3, 0x81c0b, 0x8000a, 0, 2, 0);
+	check(3, 0x81c0a, 0x8000b, 0, 1, 0);
+	check(3, UINT32_MAX, UINT32_MAX, 0, 1, 0);
+	dsp_status_check = 1;
+	check(3, 0x81c0b, 0x8000b, 0, 0, 0);
+	dsp_status_check = 2;
+	ua_kext_connect = false;
+	check(3, 0x81c0b, 0x8000b, 0, 0, 0);
+	ua_kext_connect = true;
+	firmware++;
+	check(1, 0x81c0b, 0x8000b, 0, 0, 0);
+	firmware--;
+	register_error = -EBUSY;
+	check(0, 0, 0, -EBUSY, 0, 0);
+	register_error = 0;
+	identify_only = "twin";
+	check(0, 0, 0, 0, 0, 0);
+	identify_only = mkii_test_bdf = NULL;
+	check(1, 0x81c0b, 0x8000b, 0, 0, 1);
+}
+''')
+
+
 def test_twin_mkii_startup_errors_stop_before_connect():
     init = csrc.extract(csrc.source('ua_core.c'), 'static int ua_dsp_init_and_load(')
     guard = init.index('if (warm_only && dsp_was_dead)')

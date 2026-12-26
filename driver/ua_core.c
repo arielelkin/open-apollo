@@ -76,7 +76,13 @@ module_param(identify_only, charp, 0444);
 MODULE_PARM_DESC(identify_only,
 		 "Only read identity and IO descriptors at this PCI address (domain:bus:slot.func), leave all devices unbound");
 
-static atomic_t mkii_probe_used = ATOMIC_INIT(0);
+enum ua_mkii_probe_state {
+	MKII_PROBE_UNUSED,
+	MKII_PROBE_CLAIMED,
+	MKII_PROBE_WARM_REFUSED,
+};
+static atomic_t mkii_probe_state = ATOMIC_INIT(MKII_PROBE_UNUSED);
+
 bool ua_mkii_panel_test;
 module_param_named(mkii_panel_test, ua_mkii_panel_test, bool, 0444);
 MODULE_PARM_DESC(mkii_panel_test, "Isolated Twin MkII DUO single monitor mute request without PCM");
@@ -5078,6 +5084,28 @@ static ssize_t mkii_strips_stop_store(struct device *dev,
 }
 static DEVICE_ATTR_WO(mkii_strips_stop);
 
+/* Only the first probe past the BDF and identity checks can classify the
+ * boot words. A later probe must neither retry nor overwrite its result.
+ */
+static bool ua_mkii_claim_cold_probe(struct ua_device *ua)
+{
+	u32 boot0, boot1;
+
+	if (atomic_cmpxchg(&mkii_probe_state, MKII_PROBE_UNUSED,
+			   MKII_PROBE_CLAIMED) != MKII_PROBE_UNUSED ||
+	    dsp_status_check != 2 || !ua_kext_connect)
+		return false;
+
+	boot0 = ua_read(ua, UA_DSP_WIN_BOOT);
+	if (boot0 != 0x1c03 && boot0 != 0x81c0b)
+		return false;
+	boot1 = ua_read(ua, ua_plugin_dsp_window(1) + UA_DSP_WIN_BOOT);
+	if (boot0 == 0x81c0b && boot1 == 0x8000b)
+		atomic_cmpxchg(&mkii_probe_state, MKII_PROBE_CLAIMED,
+			       MKII_PROBE_WARM_REFUSED);
+	return boot0 == 0x1c03 && boot1 == 3;
+}
+
 static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct ua_device *ua;
@@ -5206,10 +5234,7 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		goto err_put;
 	}
 
-	if (ua->mkii_test &&
-	    (atomic_xchg(&mkii_probe_used, 1) || dsp_status_check != 2 ||
-	     !ua_kext_connect || ua_read(ua, UA_DSP_WIN_BOOT) != 0x1c03 ||
-	     ua_read(ua, ua_plugin_dsp_window(1) + UA_DSP_WIN_BOOT) != 3)) {
+	if (ua->mkii_test && !ua_mkii_claim_cold_probe(ua)) {
 		ret = -ENODEV;
 		goto err_put;
 	}
@@ -5957,9 +5982,21 @@ static int __init ua_init(void)
 		goto err_chrdev;
 	}
 
+	/* PCI registration can succeed even when probe refused the only
+	 * eligible device. Wait for that probe before checking its result.
+	 */
+	if (mkii_test_bdf && !identify_only)
+		ua_pci_driver.driver.probe_type = PROBE_FORCE_SYNCHRONOUS;
 	ret = pci_register_driver(&ua_pci_driver);
 	if (ret)
 		goto err_class;
+	if (mkii_test_bdf && atomic_read(&mkii_probe_state) == MKII_PROBE_WARM_REFUSED) {
+		pr_info(DRIVER_NAME ": Twin MkII DUO already warm, refusing cold probe at %s\n",
+			mkii_test_bdf);
+		pci_unregister_driver(&ua_pci_driver);
+		ret = -ENODEV;
+		goto err_class;
+	}
 
 	pr_info(DRIVER_NAME ": " DRIVER_DESC " v" DRIVER_VERSION "\n");
 	return 0;
