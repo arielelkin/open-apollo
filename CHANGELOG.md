@@ -58,6 +58,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `docs/status/PLUGINS.md` and the plug-in UI README.
 
 ### Fixed
+- Preserve Twin MkII input gains and preamp settings when seeding capture
+  routing after a cold start.
 - A failed DSP sample-rate acknowledgement now keeps the input strip
   clock check closed until a successful send.
 - Plug-in mapper: a plug-in that `vstmain_profiles.KNOWN` describes is mapped by that generator

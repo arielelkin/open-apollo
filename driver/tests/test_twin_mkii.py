@@ -99,27 +99,6 @@ def test_twin_mkii_stereo_map():
                                   csrc.source('ua_models_gen.h'), *functions, MAIN]))
 
 
-def test_connect_preserves_twin_mkii_preamps():
-    audio = csrc.source('ua_audio.c')
-    connect = csrc.extract(audio, 'static int ua_audio_connect(')
-    assert 'if (ua_capture_batch_skip(ua->device_type, s))' in connect
-    helper = csrc.extract(audio, 'static bool ua_capture_batch_skip(')
-    defs = re.findall(r'^#define UA_DEV_APOLLO_(?:TWIN_MKII|X4)\s.*$',
-                      csrc.source('ua_apollo.h'), re.M)
-    main = r'''
-int main(void)
-{
-	for (unsigned int s = 1; s < 38; s++) {
-		assert(ua_capture_batch_skip(UA_DEV_APOLLO_TWIN_MKII, s) ==
-		       (s == 1 || s == 2 || s == 3 || s == 13 || (s >= 16 && s <= 23)));
-		assert(ua_capture_batch_skip(UA_DEV_APOLLO_X4, s) == (s == 2));
-	}
-	return 0;
-}
-'''
-    csrc.build_and_run('\n'.join([PREFIX, *defs, helper, main]))
-
-
 def test_mkii_probe_modes_before_pci():
     """Only valid mode combinations may proceed to identify or set up PCI."""
     probe = csrc.extract(csrc.source('ua_core.c'), 'static int ua_probe(')

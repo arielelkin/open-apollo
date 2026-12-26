@@ -3027,11 +3027,12 @@ static void ua_audio_adopt_fw_rate(struct ua_device *ua)
 }
 
 /*
- * The generic capture batch writes 0x20 with a low-byte mask. On a
- * Twin MkII, S3 holds the two gain fields. Leave the input control,
- * Hi-Z, gain and knob registers alone.
- * Writing S3 sets input 1 to 41 dB and overwrites two bits of input 2.
- * Preserve front-panel settings across connect and reconnect.
+ * The cold capture batch replaces the low byte. On a Twin MkII that
+ * would set input 1 GainC to 41 dB and overwrite two bits of input 2
+ * (S3), Hi-Z impedance (S13), input 1's custom preamp bytes including
+ * GainB and GainA (S16-22), and both knob step fields (S23). See
+ * ua_preamp_setting(). Keep S1 as on the tested DUO too. Its low byte
+ * is unidentified, below the known mic impedance fields.
  */
 static bool ua_capture_batch_skip(u32 device_type, unsigned int setting)
 {
@@ -3325,10 +3326,11 @@ post_handshake:
 					 * The daemon's 50-param monitor init
 					 * writes correct values via ioctl later.
 					 *
-					 * Exception: capture routing requires
-					 * settings 1-37 = 0x20/0xFF (Windows
-					 * BAR0 capture) plus setting[35] = 0x05
-					 * (channel config count).
+					 * Capture routing seeds 1-37 with
+					 * 0x20/0xFF (Windows BAR0 capture) and
+					 * S35 with 0x05/0x1F (channel count).
+					 * ua_capture_batch_skip() also leaves
+					 * the Twin MkII preamp settings alone.
 					 *
 					 * SKIP setting[2] — monitor core (volume,
 					 * mute, source, dim).  Writing 0x20 to it
