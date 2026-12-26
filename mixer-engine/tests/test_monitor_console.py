@@ -157,9 +157,11 @@ async def desktop(record, *, interrupted=False):
             "await text System audio in use", "notext INPUT", "echo busy",
             "await text Driver installation cancelled", "notext Twin", "echo declined",
             "await text Driver service unavailable", "notext INPUT", "echo service",
+            "await text Driver update required", "notext INPUT", "echo update",
+            "await text Mixer already in use", "notext INPUT", "echo mixer",
             "await text Audio unavailable", "notext Test instruction", "echo unknown",
-            "await text Connected", "text INPUT", "text MONITOR", "text Monitor OFF",
-            "notext Beta", "hits desktop- 0", "echo observing",
+            "await text Connected · Read only", "text INPUT", "text MONITOR", "text Monitor OFF",
+            "notext Beta", "hits desktop- 0", "hits panel- 0", "echo observing",
             "await text No Apollo connected", "notext Twin", "notext MUTED", "echo unplugged",
             "await text System input unassigned", "notext Sound Settings", "echo selecting",
             "await text System output above 100%", "echo above",
@@ -229,6 +231,7 @@ async def desktop(record, *, interrupted=False):
             for phase, detail in [("absent", None), ("detected", None), ("detected", "inactive"),
                                   ("detected", "power"),
                                   ("error", "busy"), ("error", "declined"), ("error", "service"),
+                                  ("error", "update"), ("error", "mixer"),
                                   ("error", "unknown")]:
                 await send(phase, detail=("Test instruction" if detail == "unknown" else detail))
                 await expect(detail or phase)

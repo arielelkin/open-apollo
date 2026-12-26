@@ -104,8 +104,11 @@ and receives desktop button requests over stdout. **Desktop** level and
 **Mute desktop** act on the virtual playback device. The owner can supply
 `--monitor-socket PATH` separately for the hardware controls. **Disconnect**
 keeps the session open until the launcher receives a separate confirmation.
-Additional windows can follow an existing session
-in read-only mode. Starting the panel by itself grants no driver access.
+Additional windows show **Connected · Read only** and follow an existing
+session. Starting the panel by itself grants no driver access.
+**Driver update required** means the installed package is out of date or
+the module does not match the running kernel. **Mixer already in use**
+means the owner cannot claim the local mixer endpoint.
 
 Use **Ctrl+1** to switch between fit and actual size, **Ctrl++** or
 **Ctrl+−** to zoom, **Ctrl+0** to reset zoom, **F11** for full screen
