@@ -583,7 +583,11 @@ struct ua_dsp_ring {
 struct ua_dsp_state { struct ua_dsp_ring cmd, resp; bool rings_allocated; };
 struct ua_plugin_host;
 struct ua_audio { unsigned int sample_rate; bool connected; };
+struct ua_mkii_monitor_state { bool direct_on, direct_busy, direct_failed; };
+#define UA_BUS_COEF_BUSES 32
 struct ua_device {
+	struct ua_mkii_monitor_state mkii_monitor;
+	struct { u32 bus_coef[UA_BUS_COEF_BUSES][1][2]; } dspx;
 	struct pci_dev *pdev;
 	unsigned int num_dsps;
 	struct ua_dsp_state dsp[UA_MAX_DSPS];
@@ -684,17 +688,20 @@ static u32 raw[4096][5];
 static unsigned int nraw;
 static int raw_error;
 static unsigned int direct_calls, fail_direct;
-static bool ua_dsp_cr_zero_cached(struct ua_device *ua, u32 bus)
+static bool ua_dsp_cr_matches(struct ua_device *ua, u32 bus, u32 gain)
 {
 	assert(ua->lock.held && bus < 2);
-	return direct_calls >= 2 * (bus + 1);
+	return direct_calls >= 2 * (bus + 1) && bus_owner[bus] == 1 &&
+		ua->dspx.bus_coef[bus][0][0] == gain && ua->dspx.bus_coef[bus][0][1] == gain;
 }
 static int ua_dsp_set_bus_param(struct ua_device *ua, u32 bus, u32 param,
 				u32 side, u32 value)
 {
 	assert(ua->lock.held && ua->device_type == UA_DEV_APOLLO_TWIN_MKII);
-	assert(bus < 2 && bus_owner[bus] == 1 && param == 0 && value == 0);
-	assert(bus == direct_calls / 2 && side == direct_calls % 2);
+	assert(bus < 2 && bus_owner[bus] == 1 && param == 0);
+	assert(value == (direct_calls >= 4 && direct_calls < 8 ? 0x3f3504f3U : 0));
+	assert(bus == (direct_calls / 2) % 2 && side == direct_calls % 2);
+	ua->dspx.bus_coef[bus][0][side] = value;
 	return ++direct_calls == fail_direct ? -EIO : 0;
 }
 static bool route_pending;
@@ -1687,7 +1694,6 @@ int main(void)
 	assert(HAS("route consumption unproven") && !sleeps_locked);
 	check_direct("unknown");
 	teardown("route stalled");
-	assert(!mkii_direct_monitor);
 	for (int fail = 1; fail <= 4; fail++) {
 		mkii();
 		ua_strips_init(&dev);
@@ -1701,17 +1707,35 @@ int main(void)
 		teardown("monitor coefficients incomplete");
 	}
 	mkii();
-	mkii_direct_monitor = true;
 	ua_strips_init(&dev);
 	cold_connect();
 	assert(!start_mkii(0));
 	check_direct("unknown");
 	ua_strips_run(&dev);
-	assert(ua_strips_live(&dev) && !direct_calls);
-	check_direct("on");
-	teardown("direct enabled");
+	assert(ua_strips_live(&dev) && direct_calls == 4);
+	check_direct("off");
+	host.payload_ready = payload_blocked; /* cold payload window expired */
+	mutex_lock(&dev.lock);
+	assert(!ua_strips_mkii_set_direct(&dev, true) && direct_calls == 8);
+	mutex_unlock(&dev.lock);
 	check_direct("unknown");
-	mkii_direct_monitor = false;
+	dev.mkii_monitor.direct_busy = true;
+	check_direct("changing");
+	dev.mkii_monitor.direct_busy = false;
+	dev.mkii_monitor.direct_on = true;
+	check_direct("on");
+	mutex_lock(&dev.lock);
+	assert(!ua_strips_mkii_set_direct(&dev, false) && direct_calls == 12);
+	mutex_unlock(&dev.lock);
+	dev.mkii_monitor.direct_on = false;
+	check_direct("off");
+	dev.mkii_monitor.direct_failed = true;
+	check_direct("unknown");
+	dev.dspx.bus_coef[1][0][0] = 0x3f3504f3U;
+	dev.mkii_monitor.direct_on = true;
+	teardown("direct restored");
+	assert(!dev.mkii_monitor.direct_on && !dev.dspx.bus_coef[1][0][0]);
+	check_direct("unknown");
 	mkii();
 	ua_strips_init(&dev);
 	cold_connect();

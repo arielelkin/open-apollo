@@ -17,6 +17,7 @@ typedef uint64_t u64;
 #define READ_ONCE(v) (v)
 #define atomic_read(p) (*(p))
 #define mutex_lock(p) assert(++*(p) == 1)
+#define mutex_trylock(p) (!*(p) && ++*(p) == 1)
 #define mutex_unlock(p) assert(--*(p) == 0)
 #define lockdep_assert_held(p) assert(*(p))
 #define spin_lock_irqsave(p, f) do { assert(++*(p) == 1); (f) = 42; } while (0)
@@ -45,13 +46,17 @@ struct ua_audio {
 	int timer_lock, dma_sem;
 };
 
+struct ua_dsp_ring { bool live; u32 capacity, gen, pending; };
+static struct { int mutex; u64 epoch; } host;
 struct ua_device {
+	typeof(host) *host;
+	struct { struct ua_dsp_ring cmd; bool rings_allocated; } dsp[2];
 	struct ua_mkii_monitor_state mkii_monitor;
 	struct ua_audio audio;
 	u32 mixer_rb_data[40], mixer_seq_wr, mixer_mask[38], mixer_val[38];
 	u64 mixer_zero_pending, mixer_rb_generation;
 	bool mkii_test, mkii_prepared, mkii_capture_used, mixer_ready;
-	bool mixer_rb_seen, host, mixer_dirty, mkii_panel_used, mkii_panel_published;
+	bool mixer_rb_seen, mixer_dirty, mkii_panel_used, mkii_panel_published;
 	unsigned int mkii_pcm_open;
 	int lock, shutdown;
 };
@@ -140,7 +145,47 @@ static void ua_write(struct ua_device *u, u32 reg, u32 value)
 	}
 }
 static void msleep(int ms);
+static int sends;
+static int ua_dsp_ring_update_pos(struct ua_device *u, struct ua_dsp_ring *r)
+{ assert(u->lock && !u->audio.timer_lock && r->live); return 0; }
+static unsigned int ua_dsp_ring_pending(struct ua_dsp_ring *r) { return r->pending; }
+static unsigned int ua_dsp_ring_free_slots(struct ua_dsp_ring *r) { return r->capacity - 1; }
+static const char *ua_strips_mkii_monitor(struct ua_device *u)
+{
+	if (sends && u->mkii_monitor.direct_on == (sends == 1))
+		assert(u->audio.timer_lock || !u->mkii_monitor.transport);
+	return u->mkii_monitor.direct_on ? "on" : "off";
+}
+static int ua_strips_mkii_set_direct(struct ua_device *u, bool on)
+{
+	assert(on != u->mkii_monitor.direct_on && u->mkii_monitor.direct_busy);
+	assert(u->lock && host.mutex && u->audio.timer_lock && u->audio.dma_sem);
+	sends++;
+	return fault == DROP_WRITE ? -EIO : 0;
+}
+static int ua_xact_wait_commands(struct ua_device *u, u64 epoch, u32 gen[2]);
 /* implementation */
+
+static int ua_xact_wait_commands(struct ua_device *u, u64 epoch, u32 gen[2])
+{
+	assert(!u->lock && host.mutex && !u->audio.timer_lock && !u->audio.dma_sem);
+	assert(u->mkii_monitor.direct_busy && host.epoch == epoch && gen[0] == 5 && gen[1] == 6);
+	assert(ua_mkii_monitor_request(u, 0, now + NSEC_PER_SEC));
+	if (fault == BLIP) {
+		mutex_lock(&u->lock);
+		u->mixer_rb_data[2]++;
+		ua_mkii_monitor_readback(u, now);
+		u->mixer_rb_data[2]--;
+		mutex_unlock(&u->lock);
+	}
+	if (fault == XRUN)
+		u->audio.mkii_stops++;
+	if (fault == REOPEN)
+		u->dsp[1].cmd.gen++;
+	if (fault == EXPIRED_ACK)
+		now += 2*NSEC_PER_SEC;
+	return fault == NO_ACK ? -ETIMEDOUT : 0;
+}
 
 static void msleep(int ms)
 {
@@ -210,7 +255,8 @@ static void msleep(int ms)
 static void init(void)
 {
 	unit = (struct ua_device) {
-		.mkii_test = true, .host = true, .mixer_rb_seen = true, .mixer_ready = true,
+		.mkii_test = true, .host = &host, .mixer_rb_seen = true, .mixer_ready = true,
+		.dsp = { { {true, 16, 5, 0}, true }, { {true, 16, 6, 0}, true } },
 		.mkii_prepared = true, .mkii_pcm_open = 3,
 		.audio = { .dsp_service_count = 6, .dsp_service_running = true,
 			.transport_running = true, .running_subs = 3, .transport_gen = 7,
@@ -222,7 +268,7 @@ static void init(void)
 	mkii_monitor_test = ua_mkii_duplex = ready = true;
 	ua_mkii_panel_test = mkii_capture_once = collision = blocked = false;
 	mixer_mailbox = false; /* Cannot turn the clearing pass off in QA. */
-	ticks = writes = 0;
+	ticks = writes = sends = 0;
 	now = 1;
 	cancelled = false;
 	wr = rd = 10;
@@ -255,6 +301,32 @@ int main(void)
 	assert(ua_mkii_monitor_parse("mute 1 0000000000abc123\n", 24, &i, &deadline));
 	assert(ua_mkii_monitor_parse("mute 1 0000000000abc12A", 23, &i, &deadline));
 	assert(ua_mkii_monitor_parse("mute 1", 6, &i, &deadline));
+
+	init();
+	assert(ua_mkii_direct_request(&unit, true, now + NSEC_PER_SEC));
+	unit.mixer_rb_data[2] = BIT(16);
+	assert(ua_mkii_direct_request(&unit, true, now));
+	unit.dsp[0].cmd.pending = 1;
+	assert(ua_mkii_direct_request(&unit, true, now + NSEC_PER_SEC));
+	unit.dsp[0].cmd.pending = 0;
+	unit.dsp[1].cmd.capacity = 4;
+	assert(ua_mkii_direct_request(&unit, true, now + NSEC_PER_SEC) && !sends);
+	unit.dsp[1].cmd.capacity = 16;
+	assert(!ua_mkii_direct_request(&unit, true, now + NSEC_PER_SEC));
+	assert(s->direct_on && sends == 1 && request(0));
+	assert(ua_mkii_direct_request(&unit, true, now + NSEC_PER_SEC));
+	assert(!ua_mkii_direct_request(&unit, false, now + NSEC_PER_SEC));
+	assert(sends == 2 && !s->direct_on && !s->direct_busy && !s->invalid && !writes);
+	const int failures[] = { DROP_WRITE, NO_ACK, BLIP, XRUN, REOPEN, EXPIRED_ACK };
+	for (i = 0; i < ARRAY_SIZE(failures); i++) {
+		init();
+		unit.mixer_rb_data[2] = BIT(16);
+		fault = failures[i];
+		assert(ua_mkii_direct_request(&unit, true, now + NSEC_PER_SEC));
+		assert(s->direct_failed && s->invalid && !s->direct_busy);
+		assert(ua_mkii_direct_request(&unit, true, now + NSEC_PER_SEC));
+		assert(sends == 1 && !writes && !host.mutex && !unit.lock);
+	}
 
 	init();
 	fault = REENTRANT;
@@ -320,7 +392,7 @@ int main(void)
 	DENY(collision = true);
 	DENY(blocked = true);
 	DENY(unit.shutdown = 1);
-	DENY(unit.host = false);
+	DENY(unit.host = NULL);
 	DENY(unit.mkii_pcm_open = 2);
 	DENY(unit.mkii_prepared = false);
 	DENY(unit.audio.clock_locked = false);

@@ -10,9 +10,12 @@ for channel counts and hardware results.
 After successful strip setup, the Twin MkII DUO defaults to **direct
 monitoring off**. The driver sends zero control-room weights for both sides
 of each analog input. It leaves the host recording channels and DAW
-playback route in place. To retain the original hardware mix, explicitly
-set the load-time parameter `mkii_direct_monitor=1`. There is no live
-switch. Keep the analog outputs muted and speakers off during startup and
+playback route in place. An attended session can switch the two sends
+together during duplex using the existing `mkii_monitor_test` gate before
+any MON level step. MON must be muted at minimum, with both outputs
+connected only to a padded recorder. Enabling the mix centres both
+inputs. Switch it off again before stopping either stream.
+Keep the analog outputs muted and speakers off during startup and
 teardown. A strip may start passing audio before both weights are set.
 
 Console and `oa-daemon-client.py panel` show the driver setting for

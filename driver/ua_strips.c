@@ -134,14 +134,6 @@ MODULE_PARM_DESC(input_strips_dsp,
 /* input_strips_dsp, checked against the DSP count by ua_strips_init() */
 static unsigned int ua_strips_dsp;
 
-/* The Twin's two Mic strips mix into MON even when host playback is silent.
- * Opt in at load time to retain that mix. Never change a live route here.
- */
-static bool mkii_direct_monitor;
-module_param(mkii_direct_monitor, bool, 0444);
-MODULE_PARM_DESC(mkii_direct_monitor,
-		 "Apollo Twin MkII DUO: retain the analog input strips' direct mix to MON (default: off)");
-
 static bool input_strips_phantom = true;
 module_param(input_strips_phantom, bool, 0444);
 MODULE_PARM_DESC(input_strips_phantom,
@@ -1085,25 +1077,31 @@ bool ua_strips_live(struct ua_device *ua)
 	return st && st->state == UA_STRIPS_LIVE;
 }
 
-/* Command state, not an analog measurement. The coefficient cache records
- * requests even on failure. Only LIVE proves consumption on both rings.
+/* The mixer's centre pan at unity, IEEE-754 sqrt(1/2) for each side. */
+#define UA_MKII_CENTER_GAIN 0x3f3504f3U
+
+/* Command state, not an analog measurement. Only report a setting after
+ * the initial pass or a live update has drained both command rings.
  */
 const char *ua_strips_mkii_monitor(struct ua_device *ua)
 {
 	struct ua_plugin_host *h = ua->host;
 	struct ua_strips *st = h ? h->strips : NULL;
+	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
+	u32 gain = s->direct_on ? UA_MKII_CENTER_GAIN : 0;
 
 	lockdep_assert_held(&ua->lock);
 	if (ua->device_type != UA_DEV_APOLLO_TWIN_MKII || !st ||
 	    !ua->dsps_connected || st->state != UA_STRIPS_LIVE ||
 	    st->epoch != h->epoch || st->n_mic != 2 ||
-	    h->dsp[0].quarantined || h->dsp[1].quarantined)
+	    h->dsp[0].quarantined || h->dsp[1].quarantined || s->direct_failed)
 		return "unknown";
-	if (!mkii_direct_monitor &&
-	    (!ua_dsp_cr_zero_cached(ua, st->strip[0].synch) ||
-	     !ua_dsp_cr_zero_cached(ua, st->strip[1].synch)))
+	if (s->direct_busy)
+		return "changing";
+	if (!ua_dsp_cr_matches(ua, st->strip[0].synch, gain) ||
+	    !ua_dsp_cr_matches(ua, st->strip[1].synch, gain))
 		return "unknown";
-	return mkii_direct_monitor ? "on" : "off";
+	return s->direct_on ? "on" : "off";
 }
 
 /*
@@ -1626,6 +1624,17 @@ static void ua_strips_forget(struct ua_device *ua, struct ua_strips *st)
 
 	ua_strips_unhold(ua, st, NULL);
 	for (k = 0; k < st->n; k++) {
+		/* A live direct mix is never a saved preference. Do not
+		 * replay its gain into a new DSP session after strip loss.
+		 */
+		if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
+		    st->strip[k].kind == UA_STRIP_KIND_MIC &&
+		    st->strip[k].synch < UA_BUS_COEF_BUSES) {
+			u32 *cr = ua->dspx.bus_coef[st->strip[k].synch][0];
+
+			cr[0] = cr[1] = 0;
+			ua->mkii_monitor.direct_on = false;
+		}
 		if (st->strip[k].state == UA_STRIP_LIVE)
 			ua_dsp_set_bus_owner(ua, st->strip[k].synch, 0);
 		st->strip[k].state = UA_STRIP_NONE;
@@ -1737,20 +1746,32 @@ static int ua_strips_upload(struct ua_device *ua, struct ua_strips *st,
  * route and all other sends alone. The common sender addresses both the
  * strip owner (DSP 1) and DSP 0 and keeps replay state consistent.
  */
-static int ua_mkii_disable_direct(struct ua_device *ua, u32 bus)
+static int ua_mkii_direct_gain(struct ua_device *ua, u32 bus, u32 gain, bool cold)
 {
 	unsigned int side;
 	int ret;
 
 	for (side = 0; side < 2; side++) {
 		if (!ua->dsp[1].rings_allocated ||
-		    (ua->host->payload_ready && !ua->host->payload_ready(ua)))
+		    (cold && ua->host->payload_ready && !ua->host->payload_ready(ua)))
 			return -EIO;
-		ret = ua_dsp_set_bus_param(ua, bus, 0, side, 0);
+		ret = ua_dsp_set_bus_param(ua, bus, 0, side, gain);
 		if (ret)
 			return ret;
 	}
 	return 0;
+}
+
+/* The caller checked the two live strips and reserved space under ua->lock. */
+int ua_strips_mkii_set_direct(struct ua_device *ua, bool on)
+{
+	struct ua_strips *st = ua->host->strips;
+	u32 gain = on ? UA_MKII_CENTER_GAIN : 0;
+	int ret;
+
+	lockdep_assert_held(&ua->lock);
+	ret = ua_mkii_direct_gain(ua, st->strip[0].synch, gain, false);
+	return ret ? ret : ua_mkii_direct_gain(ua, st->strip[1].synch, gain, false);
 }
 
 /**
@@ -1887,8 +1908,8 @@ void ua_strips_run(struct ua_device *ua)
 		 */
 		ret = ua_dsp_move_bus(ua, st->strip[k].synch, ua_strips_dsp);
 		if (!ret && ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
-		    !mkii_direct_monitor && st->strip[k].kind == UA_STRIP_KIND_MIC)
-			ret = ua_mkii_disable_direct(ua, st->strip[k].synch);
+		    st->strip[k].kind == UA_STRIP_KIND_MIC)
+			ret = ua_mkii_direct_gain(ua, st->strip[k].synch, 0, true);
 		if (ret && ua->device_type == UA_DEV_APOLLO_TWIN_MKII) {
 			ua_strips_fail(ua, st, ret, "mix coefficients incomplete",
 				       &st->strip[k]);

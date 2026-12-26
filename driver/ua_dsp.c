@@ -3781,17 +3781,17 @@ static unsigned int ua_bus_coef_cell(u32 bus, u32 param, u32 side)
 }
 
 /* A consistency check, never proof that the requests reached the DSP. */
-bool ua_dsp_cr_zero_cached(struct ua_device *ua, u32 bus_id)
+bool ua_dsp_cr_matches(struct ua_device *ua, u32 bus_id, u32 gain)
 {
 	unsigned int side;
 
 	lockdep_assert_held(&ua->lock);
-	if (bus_id >= UA_BUS_COEF_BUSES)
+	if (bus_id >= UA_BUS_COEF_BUSES || ua->dspx.bus_owner[bus_id] != 1)
 		return false;
 	for (side = 0; side < UA_BUS_COEF_SIDES; side++)
 		if (!test_bit(ua_bus_coef_cell(bus_id, 0, side),
 			      ua->dspx.bus_coef_valid) ||
-		    ua->dspx.bus_coef[bus_id][0][side])
+		    ua->dspx.bus_coef[bus_id][0][side] != gain)
 			return false;
 	return true;
 }

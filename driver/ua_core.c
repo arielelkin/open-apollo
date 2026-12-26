@@ -1486,7 +1486,7 @@ static bool ua_mkii_monitor_fresh(struct ua_device *ua)
 }
 
 /* Only the attended duplex test uses this fence. Take it after the last
- * PCI read. Keep STOP and prefill changes out of the three posted writes.
+ * PCI read. Keep STOP and prefill changes out of the posted mixer writes.
  * No PCI reads, sleeping calls or waits for DSP acknowledgement inside.
  */
 static void ua_mkii_release_running(struct ua_device *ua, unsigned long flags)
@@ -4944,6 +4944,15 @@ static ssize_t mkii_monitor_step_store(struct device *dev,
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
+	if (count == 25 && !memcmp(buf, "direct ", 7) &&
+	    (buf[7] == '0' || buf[7] == '1') && buf[8] == ' ') {
+		ret = ua_mkii_parse_deadline(buf + 9, 16, &expires);
+		if (!ret)
+			ret = ua_mkii_direct_request(dev_get_drvdata(dev), buf[7] == '1', expires);
+		if (ret)
+			return ret;
+		return count;
+	}
 	ret = ua_mkii_monitor_parse(buf, count, &step, &expires);
 	if (ret)
 		return ret;
