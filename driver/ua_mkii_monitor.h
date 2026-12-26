@@ -41,6 +41,24 @@ void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns)
 	lockdep_assert_held(&ua->lock);
 	if (!mkii_monitor_test && !mkii_controls)
 		return;
+	if (mkii_controls && !s->runtime_started && ua->audio.transport_running) {
+		/* Pin the clock at the first serviced sample, not the
+		 * first click. Never re-arm after a clock loss.
+		 */
+		s->runtime_started = true;
+		s->clock_changes = ua->audio.clock_lock_changes;
+		s->changed = ua->mixer_rb_generation;
+	}
+	/* A bad sample can disappear between two userspace polls. Expire
+	 * earlier offers without learning a new unmute or restore level.
+	 */
+	if (mkii_controls && !ua_mkii_panel_words_valid(rb)) {
+		s->changed = ua->mixer_rb_generation + 1;
+		s->sample_ns = 0;
+		if (s->transport)
+			s->invalid = true;
+		return;
+	}
 	if (mkii_controls && ua->audio.transport_running) {
 		u32 raw = UA_RB_MON_VOLUME(rb[2]);
 		bool full = !UA_RB_MON_MUTE(rb[2]) && !UA_RB_MON_DIM(rb[2]) &&
@@ -57,14 +75,6 @@ void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns)
 			s->resume_level = raw;
 	}
 	if (!s->transport) {
-		if (mkii_controls && !s->runtime_started && ua->audio.transport_running) {
-			/* Pin the clock at the first serviced sample, not the
-			 * first click. Never re-arm after a clock loss.
-			 */
-			s->runtime_started = true;
-			s->clock_changes = ua->audio.clock_lock_changes;
-			s->changed = ua->mixer_rb_generation;
-		}
 		/* Invalidate even a delayed click after a knob moves away and
 		 * back. Meter activity alone never expires the panel state.
 		 */

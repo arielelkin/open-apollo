@@ -81,7 +81,7 @@ static int ticks, writes;
 static enum fault {
 	OK, FROZEN, KNOB, HP, EARLY_STOP, REOPEN, EXPIRED_READ,
 	XRUN, CANCEL, CANCEL_AT_FLUSH, STALE_AT_FLUSH, BLIP, SERVICE_STOP,
-	CLOCK_RELOCK, TIMER_STOP, NO_ACK,
+	CLOCK_RELOCK, TIMER_STOP, BAD_BEFORE, NO_ACK, BAD_AFTER,
 	DROP_WRITE, WRONG_GAIN, WRONG_MUTE, COLLATERAL, NO_ZERO, LATE_STOP,
 	EXPIRED_ACK, FROZEN_ACK, UNEXPECTED_SEQ, STOP_AT_FINAL_READ, REENTRANT,
 } fault;
@@ -232,6 +232,15 @@ static void msleep(int ms)
 			cancelled = true;
 	}
 	mutex_lock(&u->lock);
+	if ((fault == BAD_BEFORE && ticks == 1) || (fault == BAD_AFTER && writes)) {
+		u32 good = u->mixer_rb_data[38];
+
+		u->mixer_rb_data[38] = U32_MAX;
+		ua_mkii_monitor_readback(u, now);
+		u->mixer_rb_data[38] = good;
+		u->mixer_rb_generation++;
+		fault = OK;
+	}
 	if (fault == BLIP && ticks == 1) {
 		u->mixer_rb_data[6] ^= BIT(4);
 		ua_mkii_monitor_readback(u, now);
@@ -436,12 +445,60 @@ static void effect_faults(unsigned int mode)
 	}
 }
 
+static void invalid_readback(void)
+{
+	static const unsigned int fields[] = { 0, 2, 3, 6, 38, 39 };
+	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
+	u32 *rb = unit.mixer_rb_data;
+
+	/* A bad sample can disappear between two command polls. */
+	runtime(1);
+	fault = BAD_BEFORE;
+	assert(change(UA_MKII_MUTE, 0) == -ESTALE && !s->invalid && !writes);
+	readback();
+	assert(!change(UA_MKII_MUTE, 0));
+	runtime(1);
+	fault = BAD_AFTER;
+	assert(change(UA_MKII_MUTE, 0) == -EIO && s->invalid && writes);
+	assert(change(UA_MKII_MUTE, 0) && !s->verified && s->invalid);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(fields); i++) {
+		s64 stale[] = { UA_MKII_MUTE, 0, 0, NSEC_PER_SEC };
+		u32 field = fields[i], good;
+
+		runtime(1);
+		stale[2] = unit.mixer_rb_generation;
+		good = rb[field];
+		rb[2] &= ~BIT(16);
+		rb[field] = field == 2 ? 193 << 8 : U32_MAX;
+		readback();
+		assert(!s->unmuted_at_zero && !s->resume_level && !s->sample_ns);
+		assert(change(UA_MKII_MUTE, 0) == -ESTALE && !writes);
+		rb[field] = good;
+		panel_monitor(BIT(16));
+		assert(ua_mkii_control_request(&unit, stale) == -ESTALE && !writes);
+		assert(!change(UA_MKII_MUTE, 0) && s->unmuted_at_zero);
+
+		panel_monitor(24);
+		assert(s->resume_level == 24);
+		rb[field] = U32_MAX;
+		if (field != 2)
+			rb[2] = 128;
+		readback();
+		assert(s->resume_level == 24);
+		rb[field] = good;
+		panel_monitor(BIT(16) | 128);
+		assert(change(UA_MKII_MUTE, 0) == -EPERM);
+	}
+}
+
 static void controls(void)
 {
 	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
 	u32 *rb = unit.mixer_rb_data;
 	s64 stale[] = { UA_MKII_MUTE, 0, 2, NSEC_PER_SEC };
 
+	invalid_readback();
 	runtime(0);
 	assert(change(UA_MKII_LEVEL, 12));
 	runtime(1);

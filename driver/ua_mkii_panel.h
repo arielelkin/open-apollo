@@ -45,6 +45,13 @@ static bool ua_mkii_mute_current(u64 expires)
 	return expires > now && expires - now <= 15ULL * NSEC_PER_SEC;
 }
 
+static bool ua_mkii_panel_words_valid(const u32 *rb)
+{
+	return rb[0] != U32_MAX && rb[2] != U32_MAX && rb[3] != U32_MAX &&
+		rb[6] != U32_MAX && rb[38] != U32_MAX && rb[39] != U32_MAX &&
+		UA_RB_HP1_VOLUME(rb[2]) <= 192;
+}
+
 /* ua->lock held. Never infer acknowledgement from the write cache. */
 static int ua_mkii_panel_snapshot(struct ua_device *ua, struct ua_mkii_observation *obs)
 {
@@ -57,10 +64,8 @@ static int ua_mkii_panel_snapshot(struct ua_device *ua, struct ua_mkii_observati
 	    ua->audio.ax_fault_latch || !ua->mixer_ready || !ua->mixer_rb_seen ||
 	    !ua->mixer_rb_generation || !ua->host ||
 	    (ua_mkii_panel_test && (ua_strips_live(ua) || !ua_mkii_link_ready(ua))) ||
-	    rb[0] == U32_MAX || rb[2] == U32_MAX ||
-	    rb[3] == U32_MAX || rb[6] == U32_MAX || rb[38] == U32_MAX ||
-	    rb[39] == U32_MAX || UA_RB_HIZ_DETECT(rb[0], 0) ||
-	    UA_RB_ALTMON_SEL(rb[6]) || UA_RB_HP1_VOLUME(rb[2]) > 192)
+	    !ua_mkii_panel_words_valid(rb) || UA_RB_HIZ_DETECT(rb[0], 0) ||
+	    UA_RB_ALTMON_SEL(rb[6]))
 		return -EIO;
 	/* Recheck the attended test conditions under the same lock as
 	 * publication. Userspace checks can age while waiting for sudo.
