@@ -51,6 +51,51 @@ def test_desktop_start_requires_idle_streams(key, monkeypatch):
         Desktop.require_idle(state)
 
 
+@pytest.mark.parametrize("kind", ["sink", "source"])
+def test_desktop_stream_resumes_elsewhere(tmp_path, monkeypatch, kind):
+    """A paused stream can keep its old target even after Apollo becomes the default."""
+    monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
+    import oa_desktop as desktop
+
+    (tmp_path / "ready").touch()
+    session = desktop.Desktop(tmp_path)
+    session.children = [Mock(poll=lambda: None) for _ in desktop.NAMES]
+    fallback = dict(name="builtin", index=2, mute=True, properties={"object.serial": "8"})
+    session.original = {(kind, "builtin"): dict(fallback, mute=False)}
+    state = dict(sink_inputs=[], source_outputs=[])
+    for index, (direction, name) in enumerate(desktop.NAMES.items(), 4):
+        state[direction + "s"] = [dict(
+            name=name, index=index, properties={"object.serial": str(index)}, mute=False,
+            description=desktop.LABELS[direction], channel_map="front-left,front-right",
+            sample_specification="s32le 2ch 48000Hz", state="RUNNING", volume={})]
+    apollo = state[kind + "s"][0]["index"]
+    state[kind + "s"].append(fallback)
+    stream = {kind: fallback["index"], "corked": True}
+    streams = state[desktop.STREAMS[kind]]
+    streams.append(stream)
+    if kind == "source":
+        state["sources"].append(dict(name="monitor", index=9, properties={"media.class": "Audio/Sink"}))
+        streams.append(dict(source=9, corked=False))
+    session.snapshot = Mock(return_value=state)
+    defaults = {"get-default-" + k: v for k, v in desktop.NAMES.items()}
+    session.pact = defaults.__getitem__
+
+    def counts():
+        status = session.check()
+        assert status[kind]["selected"] and fallback["mute"]
+        return status[kind]["active"], status[kind]["elsewhere"]
+
+    assert counts() == (0, 0)
+    stream["corked"] = False
+    assert counts() == (0, 1)
+    streams.append({kind: apollo, "corked": False})
+    assert counts() == (1, 1)
+    stream[kind] = 4294967295  # Unlinked while changing targets.
+    assert counts() == (1, 0)
+    stream[kind] = apollo
+    assert counts() == (2, 0)
+
+
 @pytest.mark.parametrize("selection", ["ours", "user", "replacement", "missing", "missing-user"])
 def test_desktop_restore_defaults(tmp_path, monkeypatch, selection):
     monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))

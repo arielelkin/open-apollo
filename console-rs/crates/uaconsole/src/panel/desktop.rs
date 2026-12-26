@@ -18,10 +18,16 @@ fn disabled(ui: &mut Ui, r: Rect, text: &str) {
 pub fn status(s: &Desktop, live: bool) -> &'static str {
     match s.phase() {
         "detected" if s.detail() == Some("inactive") => "Apollo detected · Audio inactive",
+        "detected" if s.detail() == Some("power") => "Waiting for Apollo power cycle",
         "detected" => "Apollo detected",
         "starting" => "Starting audio…",
         "select" => "Audio routing",
-        "ready" | "observer" if live => "Connected",
+        "ready" if live => match s.detail() {
+            Some("other_sink") => "App on muted output",
+            Some("other_source") => "App on muted input",
+            _ => "Connected",
+        },
+        "observer" if live => "Connected",
         "ready" | "observer" => "Waiting for audio data",
         "finish" if !s.can_disconnect() => "Disconnect pending",
         "finish" => "Confirmation pending",

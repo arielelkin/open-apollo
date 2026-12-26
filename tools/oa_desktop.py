@@ -131,9 +131,14 @@ class Desktop:
                     or node["sample_specification"] != "s32le 2ch 48000Hz"
                     or self.published.setdefault(kind, identity(node)) != identity(node)):
                 raise RuntimeError(f"missing or changed Apollo {kind}")
+            streams = self.streams(state, kind)
+            # A resumed stream may still target a muted device despite the default.
+            # Count only verified alternatives, excluding monitors and unlinked streams.
+            alternates = {n["index"] for (k, _), n in self.original.items() if k == kind}
             result[kind] = dict(selected=self.pact("get-default-" + kind) == name,
                                 muted=node["mute"], state=node["state"],
-                                active=sum(s[kind] == node["index"] for s in self.streams(state, kind)),
+                                active=sum(s[kind] == node["index"] for s in streams),
+                                elsewhere=sum(s[kind] in alternates for s in streams),
                                 volume=[v["value"] for v in node["volume"].values()])
         return result
 

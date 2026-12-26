@@ -59,14 +59,18 @@ target previews a change. Releasing the pointer submits it once. Press
 **Esc** during a drag to cancel. The readout follows the device while
 the change is pending. **Alt+wheel** adjusts a knob under the pointer.
 
-The desktop session can offer monitor level, mute and the two direct sends.
+The desktop session can offer monitor level, mute, DIM, MONO and
+the two direct sends.
 Direct sends are adjustable only with monitor level at minimum and mute
 engaged. Unmute starts at minimum. Later in the same session, the owner
 can also offer unmute at or below the last unmuted level. Each gesture
 can raise the level by up to 6 dB with a ceiling of −22 dB. While muted,
-the level can only decrease.
+the level can only decrease. With both sends off, the owner can offer
+DIM or MONO individually through −28 dB. While either effect is active
+only attenuation and mute remain available alongside a bounded clear.
+Return to muted minimum to clear both separately if needed.
 
-A separate bench session can also offer headphone attenuation, dim, mono,
+A separate bench session can also offer headphone attenuation,
 gain, pad, low cut and polarity. Headphone adjustments can only lower the
 level. Gain changes by at most 1 dB per release within the 10–47 dB range.
 Source, phantom power, link, front-panel selection, talkback and ALT are
@@ -86,6 +90,10 @@ The Linux desktop launcher can supply `--panel --desktop-session` when it owns
 the audio session. The window shows **No Apollo connected** until the launcher
 detects a device. The mixer appears automatically when the local observer
 supplies fresh readings. The device name comes from the live observer.
+An owner can report **Waiting for Apollo power cycle** when an attachment
+has already been used for a cold start. **App on muted output** or
+**App on muted input** means an active stream is still routed to another
+muted device. Console does not move that stream or unmute the device.
 The launcher sends device availability, routing and level data over stdin
 and receives desktop button requests over stdout. **Desktop** level and
 **Mute desktop** act on the virtual playback device. The owner can supply

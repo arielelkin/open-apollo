@@ -153,6 +153,7 @@ async def desktop(record, *, interrupted=False):
             "await text Apollo detected", "notext INPUT", "notext MONITOR", "notext Twin",
             "notext Sound Settings", "notext Connect", "hits desktop- 0", "echo detected",
             "await text Audio inactive", "notext Twin", "hits desktop- 0", "echo inactive",
+            "await text Waiting for Apollo power cycle", "notext INPUT", "echo power",
             "await text System audio in use", "notext INPUT", "echo busy",
             "await text Driver installation cancelled", "notext Twin", "echo declined",
             "await text Driver service unavailable", "notext INPUT", "echo service",
@@ -164,7 +165,9 @@ async def desktop(record, *, interrupted=False):
             "await text Connected", "notext Direct monitoring", "text Monitor OFF", "text 48 kHz",
             "notext Sound Settings", "notext Beta",
             *(["notext Desktop 70%"] if record else [
-                "await text Desktop 70%", "click @295,524", "await text Unmute",
+                "echo ready", "await text App on muted output", "text Desktop 70%", "echo other-sink",
+                "await text App on muted input", "echo other-source",
+                "await text Connected", "click @295,524", "await text Unmute",
                 "click @220,524", "await text Desktop 75%",
             ]),
             *([
@@ -214,6 +217,7 @@ async def desktop(record, *, interrupted=False):
 
         try:
             for phase, detail in [("absent", None), ("detected", None), ("detected", "inactive"),
+                                  ("detected", "power"),
                                   ("error", "busy"), ("error", "declined"), ("error", "service"),
                                   ("error", "unknown")]:
                 await send(phase, detail=("Test instruction" if detail == "unknown" else detail))
@@ -227,6 +231,12 @@ async def desktop(record, *, interrupted=False):
             if record:
                 await send("ready", "stop")
             else:
+                await send("ready", volume=70, muted=False)
+                await expect("ready")
+                await send("ready", volume=70, muted=False, detail="other_sink")
+                await expect("other-sink")
+                await send("ready", volume=70, muted=False, detail="other_source")
+                await expect("other-source")
                 await send("ready", "mute", volume=70, muted=False)
                 await send("ready", "up", volume=70, muted=True)
                 await send("ready", None if interrupted else "stop", volume=75, muted=True)
