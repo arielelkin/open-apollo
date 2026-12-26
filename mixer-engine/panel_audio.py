@@ -2,9 +2,11 @@
 """A foreground, private stereo session for an already prepared MkII DUO."""
 import asyncio
 from contextlib import ExitStack
+import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import socket
 import stat
@@ -223,6 +225,43 @@ def policy_dir(search_path):
     return Path(executable).resolve().parents[1] / "share/wireplumber"
 
 
+def require_async_endpoints(snapshot):
+    """An old runtime can accept the config but silently use synchronous nodes."""
+    graph = json.loads(snapshot)
+    versions = [obj["info"].get("version", "") for obj in graph
+                if obj["type"].endswith(":Core")]
+    version = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", versions[0]) if len(versions) == 1 else None
+    require(version and tuple(map(int, version.groups())) >= (1, 4, 9),
+            "the private runtime needs PipeWire 1.4.9 or newer")
+    nodes = [obj["info"]["props"] for obj in graph
+             if obj["type"].endswith(":Node")]
+    for name in ("oa_monitor", "oa_line"):
+        require([node.get("node.async") for node in nodes if node.get("node.name") == name]
+                == [True], f"expected asynchronous {name} in the private graph")
+
+
+def graph_environment(prefix, env):
+    """Keep a private PipeWire runtime local to the server and graph client."""
+    if prefix is None:
+        return "pipewire", env
+    require(prefix.is_absolute(), "use an absolute PipeWire prefix")
+    root = prefix.resolve(strict=True)
+    binary = root / "bin/pipewire"
+    require(binary.is_file() and os.access(binary, os.X_OK), "missing PipeWire executable")
+    # Accept both a local Meson install and distro lib64 or multiarch layouts.
+    libs = {p.parent.resolve() for glob in ("lib*/libpipewire-0.3.so.0",
+                                           "lib/*/libpipewire-0.3.so.0")
+            for p in root.glob(glob) if p.is_file()}
+    require(len(libs) == 1, "need one matching libpipewire in the private prefix")
+    lib, = libs
+    require(not any(c in str(lib) for c in ":;$"), "invalid PipeWire library path")
+    modules, spa = lib / "pipewire-0.3", lib / "spa-0.2"
+    require((modules / "libpipewire-module-protocol-native.so").is_file()
+            and (spa / "support/libspa-support.so").is_file(), "missing PipeWire modules or SPA")
+    return binary, dict(env, LD_LIBRARY_PATH=str(lib), PIPEWIRE_MODULE_DIR=str(modules),
+                        SPA_PLUGIN_DIR=str(spa))
+
+
 class Supervisor:
     """Own only our private processes. Never reopen or recover the PCMs."""
 
@@ -237,6 +276,7 @@ class Supervisor:
                         PULSE_SERVER=f"unix:{folder}/pulse/native",
                         ALSA_CONFIG_PATH=str(folder / "no-alsa.conf"))
         self.jobs = []
+        self.graph_env = self.env
         self.channel = None
         self.progress = self.stamp = 0
         self.periods = -1
@@ -327,8 +367,11 @@ class Supervisor:
                 if p.poll() is None:
                     self.jobs.append(p)
 
-    async def prepare(self):
+    async def prepare(self, pipewire_prefix=None):
+        executable, self.graph_env = graph_environment(pipewire_prefix, self.env)
         path = self.folder
+        if pipewire_prefix is not None:
+            (path / "graph-libdir").write_text(self.graph_env["LD_LIBRARY_PATH"])
         (path / "client.conf").write_text("autospawn = no\n")
         (path / "no-alsa.conf").touch()
         vendor = policy_dir(self.env["PATH"])
@@ -351,8 +394,13 @@ class Supervisor:
             self.env["WIREPLUMBER_CONFIG_DIR"] = str(path)
             args = ("--profile=oa-policy",)
             metadata = ""
-        (path / "session.conf").write_text(SERVER % metadata)
-        self.server = self.launch("pipewire", "-c", path / "session.conf")
+        config = SERVER % metadata
+        if pipewire_prefix is not None:
+            # Pulse clients are streams of the server itself. Keep them out
+            # of the MON dependency chain when a browser exits mid-cycle.
+            config += "\nstream.properties = { node.async = true }\n"
+        (path / "session.conf").write_text(config)
+        self.server = self.launch(executable, "-c", path / "session.conf", env=self.graph_env)
         await self.wait(lambda: (path / "pipewire-0").is_socket()
                         and (path / "pulse/native").is_socket(), "private PipeWire startup")
         self.launch("wireplumber", *args)
@@ -366,13 +414,15 @@ class Supervisor:
         with peer:
             self.channel.setblocking(False)
             self.launch(BRIDGE, str(peer.fileno()), stdin=capture, stdout=playback,
-                        pass_fds=(peer.fileno(),))
+                        pass_fds=(peer.fileno(),), env=self.graph_env)
         await self.wait(lambda: self.periods == 0, "stereo graph")
         expected = {f"{node}:{port}_{side}" for side in ("FL", "FR")
                     for node, port in (("oa_monitor", "playback"), ("oa_line", "capture"))}
         require(expected.issubset((await self.command("pw-link", "-io")).splitlines())
                 and not (await self.command("pw-link", "-l")).strip(),
                 "unexpected stereo graph")
+        if self.graph_env is not self.env:
+            require_async_endpoints(await self.command("pw-dump"))
 
     async def require_isolation(self, card):
         # Use the normal supervised command loop. udevadm may take longer
@@ -395,13 +445,13 @@ class Supervisor:
         self.players["c"] = self.launch(BRIDGE, "--capture", env=env, stdout=writer)
 
 
-async def serve(folder, config, check, announce, *, card=None, plugins=None):
+async def serve(folder, config, check, announce, *, card=None, plugins=None, pipewire_prefix=None):
     """Expose the session only after both PCM data streams are flowing."""
     require((card is None) != (plugins is None), "choose a prepared card or test plugins")
     supervisor = Supervisor(folder, check)
     with ExitStack() as cleanup:
         cleanup.callback(supervisor.stop)
-        await supervisor.prepare()
+        await supervisor.prepare(pipewire_prefix)
         with ExitStack() as pipes:
             def pipe():
                 read, write = os.pipe()
@@ -434,7 +484,7 @@ async def serve(folder, config, check, announce, *, card=None, plugins=None):
                 last_read = boottime()
 
 
-async def run(observer, card):
+async def run(observer, card, pipewire_prefix=None):
     """The panel owns the lifetime of the two ephemeral audio endpoints."""
     announced = False
     failure = None
@@ -462,8 +512,19 @@ async def run(observer, card):
         nonlocal announced
         check()
         announced = True
-        print(f"Stereo session ready. H5 only. Run "
-              f"python3 tools/oa-daemon-client.py audio {folder} PROGRAM [ARGS ...]", flush=True)
+        command = "python3 tools/oa-daemon-client.py audio"
+        directory = shlex.quote(str(folder))
+        print("Stereo session ready. H5 only.", flush=True)
+        if pipewire_prefix is not None:
+            lib = shlex.quote((folder / "graph-libdir").read_text())
+            print("JACK clients need --jack-libdir for asynchronous playback.", flush=True)
+            print("For Ardour 8 set up the fixed-rate profile in PANEL-AUDIO.md first.",
+                  flush=True)
+            print('XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}/open-apollo" '
+                  f"{command} --jack-libdir {lib} {directory} ardour", flush=True)
+            print(f"Pulse: {command} {directory} PROGRAM [ARGS ...]", flush=True)
+        else:
+            print(f"Run {command} {directory} PROGRAM [ARGS ...]", flush=True)
 
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
     require(runtime.is_absolute() and runtime.stat().st_uid == os.geteuid()
@@ -481,7 +542,7 @@ async def run(observer, card):
         device_config(observer, card)
         with tempfile.TemporaryDirectory(prefix="oa-stereo-", dir=runtime.resolve(strict=True)) as name:
             await serve(Path(name), lambda: device_config(observer, card), check, announce,
-                        card=card)
+                        card=card, pipewire_prefix=pipewire_prefix)
     finally:
         if not task.done():
             task.cancel()

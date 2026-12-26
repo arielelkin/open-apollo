@@ -4896,7 +4896,7 @@ class PanelObserver(MixerDaemon):
             await asyncio.gather(server_task, return_exceptions=True)
 
 
-async def _run_panel_observer(observer, audio_card=None):
+async def _run_panel_observer(observer, audio_card=None, pipewire_prefix=None):
     """Stop through observe's cleanup path on a service manager's SIGTERM."""
     import signal
 
@@ -4905,7 +4905,7 @@ async def _run_panel_observer(observer, audio_card=None):
         task = asyncio.create_task(observer.observe())
     else:
         import panel_audio
-        task = asyncio.create_task(panel_audio.run(observer, audio_card))
+        task = asyncio.create_task(panel_audio.run(observer, audio_card, pipewire_prefix))
 
     stopping = False
 
@@ -4929,14 +4929,14 @@ async def _run_panel_observer(observer, audio_card=None):
             loop.remove_signal_handler(sig)
 
 
-def observe_panel(card, port, stereo=False):
+def observe_panel(card, port, stereo=False, pipewire_prefix=None):
     import tempfile
     from panel_readback import Panel
 
     with tempfile.TemporaryDirectory(prefix="oa-observer-") as tmp:
         observer = PanelObserver(Panel(card), port, Path(tmp))
         log.warning("Read-only panel observer. Mixer defaults and DSP meters are unverified.")
-        asyncio.run(_run_panel_observer(observer, card if stereo else None))
+        asyncio.run(_run_panel_observer(observer, card if stereo else None, pipewire_prefix))
 
 
 def main():
@@ -4986,6 +4986,8 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     hardware_mode.add_argument("--stereo-session", type=int, metavar="CARD",
                                help="Serve the panel and private 48 kHz audio for a prepared "
                                     "Twin MkII DUO. H5 only, no speakers or headphones")
+    parser.add_argument("--stereo-pipewire-prefix", type=Path, metavar="DIR",
+                        help="Use a trusted local PipeWire install for the private stereo server")
     hardware_mode.add_argument("--no-hardware", action="store_true",
                                help="Software-only mode (no hardware writes)")
     hardware_mode.add_argument("--require-hardware", action="store_true",
@@ -5076,6 +5078,8 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
                         help="Read-only factory .fxp/.uadchannel directory")
     args = parser.parse_args()
     stereo = args.stereo_session is not None
+    if args.stereo_pipewire_prefix is not None and not stereo:
+        parser.error("--stereo-pipewire-prefix requires --stereo-session")
     if args.observe_panel is not None or stereo:
         card = args.stereo_session if stereo else args.observe_panel
         if card < 0 or args.host not in (DEFAULT_HOST, "127.0.0.1"):
@@ -5083,7 +5087,7 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
         if args.port is not None and not 1 <= args.port <= 65535:
             parser.error("invalid observer port")
         try:
-            observe_panel(card, args.port or DEFAULT_PORT, stereo)
+            observe_panel(card, args.port or DEFAULT_PORT, stereo, args.stereo_pipewire_prefix)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             parser.exit(1, f"Panel unavailable ({error})\n")
         except KeyboardInterrupt:

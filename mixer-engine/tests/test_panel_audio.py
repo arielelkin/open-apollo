@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Synthetic panel and local sockets. No access to a physical PCM."""
 import asyncio
+import json
 import os
 from pathlib import Path
 import shutil
@@ -114,9 +115,123 @@ def test_audio_requires_own_mode(monkeypatch):
         assert exc.value.code == 2
 
 
+def graph_snapshot(names, version="1.4.9"):
+    core = {"type": "PipeWire:Interface:Core", "info": {"version": version}}
+    return json.dumps([core] + [{"type": "PipeWire:Interface:Node",
+                                "info": {"props": {"node.name": name, "node.async": flag}}}
+                               for name, flag in names])
+
+
+@pytest.mark.parametrize("version", ["1.0.5", "1.4.8", "", "1.4"])
+def test_private_runtime_checks_core_version(version):
+    with pytest.raises(ValueError, match="PipeWire 1.4.9"):
+        audio.require_async_endpoints(graph_snapshot([("oa_monitor", True), ("oa_line", True)],
+                                                    version))
+
+
+@pytest.mark.parametrize("names", [
+    [("oa_monitor", True)], [("oa_monitor", True), ("oa_line", False)],
+    [("oa_monitor", False), ("oa_line", True)],
+    [("oa_monitor", True), ("oa_monitor", True), ("oa_line", True)],
+])
+def test_synchronous_or_missing_endpoint_rejected(names):
+    with pytest.raises(ValueError, match="asynchronous"):
+        audio.require_async_endpoints(graph_snapshot(names))
+
+
+def test_private_pipewire_requires_stereo_session(tmp_path, monkeypatch):
+    observe = Mock()
+    monkeypatch.setattr(daemon, "observe_panel", observe)
+    argv = ["daemon", "--stereo-pipewire-prefix", str(tmp_path)]
+    for mode in ([], ["--no-hardware"], ["--observe-panel", "3"]):
+        monkeypatch.setattr(sys, "argv", argv + mode)
+        with pytest.raises(SystemExit) as exc:
+            daemon.main()
+        assert exc.value.code == 2
+    observe.assert_not_called()
+    monkeypatch.setattr(sys, "argv", argv + ["--stereo-session", "3", "--port", "4820"])
+    daemon.main()
+    observe.assert_called_once_with(3, 4820, True, tmp_path)
+
+
+def pipewire_install(root, libdir):
+    binary = root / "bin/pipewire"
+    binary.parent.mkdir(exist_ok=True, parents=True)
+    binary.touch(mode=0o700)
+    lib = root / libdir
+    for part in ("libpipewire-0.3.so.0", "pipewire-0.3/libpipewire-module-protocol-native.so",
+                 "spa-0.2/support/libspa-support.so"):
+        (lib / part).parent.mkdir(exist_ok=True, parents=True)
+        (lib / part).touch()
+    return binary, lib
+
+
+def test_private_pipewire_refuses_incomplete_or_ambiguous_install(tmp_path):
+    with pytest.raises(ValueError, match="absolute"):
+        audio.graph_environment(Path("."), {})
+    with pytest.raises(ValueError, match="executable"):
+        audio.graph_environment(tmp_path, {})
+    _, lib = pipewire_install(tmp_path, "lib")
+    (lib / "spa-0.2/support/libspa-support.so").unlink()
+    with pytest.raises(ValueError, match="modules or SPA"):
+        audio.graph_environment(tmp_path, {})
+    pipewire_install(tmp_path, "lib64")
+    with pytest.raises(ValueError, match="one matching"):
+        audio.graph_environment(tmp_path, {})
+
+
+@pytest.mark.parametrize("libdir", [None, "lib", "lib64", "lib/test-linux-gnu"])
+def test_private_graph_scope(tmp_path, monkeypatch, libdir):
+    policy = tmp_path / "policy.conf"
+    policy.touch()
+    monkeypatch.setattr(audio, "policy_dir", lambda path: tmp_path)
+    session = audio.Supervisor(tmp_path, lambda: None)
+    session.launch = Mock()
+    session.wait = AsyncMock()
+    session.command = AsyncMock(return_value=(
+        "Compiled with libwireplumber 0.4.17\nLinked with libwireplumber 0.4.17\n"))
+    prefix = tmp_path / "private" if libdir else None
+    if prefix:
+        binary, lib = pipewire_install(prefix, libdir)
+    asyncio.run(session.prepare(prefix))
+    server, policy = session.launch.call_args_list
+    env = server.kwargs["env"]
+    assert env is session.graph_env
+    config = (tmp_path / "session.conf").read_text()
+    assert ("stream.properties = { node.async = true }" in config) == bool(prefix)
+    assert env["PIPEWIRE_RUNTIME_DIR"] == str(tmp_path)
+    assert policy.args[0] == "wireplumber" and not policy.kwargs
+    assert not {"LD_LIBRARY_PATH", "PIPEWIRE_MODULE_DIR", "SPA_PLUGIN_DIR"} & session.env.keys()
+    if prefix:
+        assert (tmp_path / "graph-libdir").read_text() == str(lib)
+        assert server.args[0] == binary
+        assert env["LD_LIBRARY_PATH"] == str(lib)
+        assert env["PIPEWIRE_MODULE_DIR"] == str(lib / "pipewire-0.3")
+        assert env["SPA_PLUGIN_DIR"] == str(lib / "spa-0.2")
+    else:
+        assert server.args[0] == "pipewire" and env == session.env
+        assert not (tmp_path / "graph-libdir").exists()
+    session.command = AsyncMock(side_effect=[
+        "oa_monitor:playback_FL\noa_monitor:playback_FR\noa_line:capture_FL\noa_line:capture_FR",
+        "",
+        graph_snapshot([("oa_monitor", True), ("oa_line", True)]),
+    ])
+    try:
+        asyncio.run(session.connect(0, 1))
+        assert session.command.await_count == (3 if prefix else 2)
+        assert session.launch.call_args.kwargs["env"] is env
+        session.start_pcm("test", 0, 1)
+        for call in session.launch.call_args_list[-2:]:
+            assert "LD_LIBRARY_PATH" not in call.kwargs["env"]
+            assert "ALSA_CONFIG_PATH" in call.kwargs["env"]
+    finally:
+        session.channel.close()
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="session requires a desktop user")
 @pytest.mark.parametrize("reason", ["checked range", "stale panel"])
-def test_panel_loss_ends_session(tmp_path, monkeypatch, reason):
+@pytest.mark.parametrize("private", [False, True])
+def test_panel_loss_ends_session(tmp_path, monkeypatch, reason, private, capsys):
     panel = Panel()
     panel.state = (0, True)
     panel.last = time.monotonic()
@@ -129,10 +244,14 @@ def test_panel_loss_ends_session(tmp_path, monkeypatch, reason):
     monkeypatch.setattr(os, "isatty", lambda fd: True)
     monkeypatch.setattr(os, "tcgetpgrp", lambda fd: os.getpgrp())
     events = []
+    prefix = tmp_path / "test prefix" if private else None
     monkeypatch.setattr(audio, "device_config", lambda *a: "fixture")
 
-    async def serve(folder, config, check, announce, *, card):
+    async def serve(folder, config, check, announce, *, card, pipewire_prefix):
         assert card == 3 and folder.parent == runtime
+        assert pipewire_prefix == prefix
+        if private:
+            (folder / "graph-libdir").write_text(str(prefix / "lib"))
         check()
         assert observer.server.is_serving()
         announce(folder)
@@ -152,11 +271,17 @@ def test_panel_loss_ends_session(tmp_path, monkeypatch, reason):
     async def test():
         monkeypatch.setattr(audio, "serve", serve)
         with pytest.raises(ValueError, match=reason):
-            await asyncio.wait_for(daemon._run_panel_observer(observer, 3), 5)
+            await asyncio.wait_for(daemon._run_panel_observer(observer, 3, prefix), 5)
         assert not observer.server.is_serving()
         assert events == ["started", "stopped"]
 
     asyncio.run(test())
+    output = capsys.readouterr().out
+    assert ("Pulse:" in output) == private
+    assert ("--jack-libdir" in output) == private
+    if private:
+        assert f"--jack-libdir '{prefix / 'lib'}'" in output
+        assert "XDG_CONFIG_HOME" in output
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="session requires a desktop user")
@@ -190,6 +315,38 @@ def test_cli_checks_server_and_scopes_client():
         assert subprocess.run(signal_cmd, timeout=5).returncode == -signal.SIGPIPE
         folder.chmod(0o755)
         assert launch().returncode == 2
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="session requires a desktop user")
+def test_jack_runtime_requires_explicit_matching_directory(tmp_path):
+    import tempfile
+    _, lib = pipewire_install(tmp_path, "lib")
+    with tempfile.TemporaryDirectory(dir="/tmp") as name, \
+            socket.socket(socket.AF_UNIX) as native, socket.socket(socket.AF_UNIX) as pulse:
+        folder = Path(name)
+        (folder / "pulse").mkdir()
+        (folder / "ready").write_text(str(os.getpid()))
+        for addr, sock in [("pipewire-0", native), ("pulse/native", pulse)]:
+            sock.bind(str(folder / addr))
+            sock.listen(10)
+
+        def launch(*options):
+            cmd = [sys.executable, "-B", CLI, "audio", *options, name, sys.executable, "-c",
+                   'import os; print(os.environ.get("LD_LIBRARY_PATH"), '
+                   'os.environ.get("PIPEWIRE_PROPS"))']
+            return subprocess.run(cmd, capture_output=True, timeout=5, text=True, env={})
+
+        args = ["--jack-libdir", lib]
+        assert launch(*args).returncode == 2
+        marker = folder / "graph-libdir"
+        marker.write_text(str(lib))
+        assert launch(*args).returncode == 2
+        (lib / "libjack.so.0").touch()
+        assert launch(*args).stdout == f"{lib} {{ node.async = true }}\n"
+        assert launch().stdout == "None None\n"
+        marker.write_text(str(tmp_path))
+        assert launch(*args).returncode == 2
+        assert launch("--jack-libdir", "relative").returncode == 2
 
 
 def test_access_requires_desktop_exclusion(tmp_path):

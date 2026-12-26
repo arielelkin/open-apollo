@@ -84,6 +84,98 @@ checks cover the private software graph only.
 | Arch Linux (2025-02-01 archive) | 1.2.7 | 0.5.7 |
 | Arch Linux (2026-01-01 archive) | 1.4.9 | 0.5.13 |
 
+## Keep an older desktop and use a private audio runtime
+
+The basic tests above do not cover a client disappearing in the middle
+of a graph cycle. With PipeWire 1.0.5 a dummy driver test lost a whole
+block on that event even with zero reported xruns. The stereo bridge
+waits for MON to complete each cycle, so an unfinished cycle can also
+stop both streams. Reconnecting clients automatically would discard audio.
+
+On systems with an older desktop, the optional private runtime uses a
+matching PipeWire server, graph client and JACK library. The private Pulse
+server and explicitly selected JACK clients use [asynchronous scheduling](https://pipewire.pages.freedesktop.org/pipewire/page_scheduling.html).
+Native PipeWire clients choose their own settings. Budget an extra 2,048
+frames (42.7 ms at 48 kHz) on playback and potentially another block on
+capture. The tests verify audio content. Capture latency and overdub
+alignment remain unmeasured. Use hardware monitoring for live input.
+WirePlumber, the ALSA processes and the desktop keep their system libraries.
+Omitting the options keeps the original system runtime.
+
+Use an absolute, trusted install prefix. The tested layout puts
+`bin/pipewire`, `lib/libpipewire-0.3.so.0`, `lib/libjack.so.0`,
+`lib/pipewire-0.3/` and `lib/spa-0.2/` in one tree. The server also
+accepts a single lib64 or multiarch library directory. Use that directory
+in place of `$PREFIX/lib` below. The private library directory is used
+for loading executable code. Keep unrelated libraries out of it.
+
+For example, from a clean [PipeWire 1.4.9 source tree](https://gitlab.freedesktop.org/pipewire/pipewire/-/tree/1.4.9),
+build into a fresh user directory with Meson and Ninja. No service changes
+or root access are needed. This minimal build disables D-Bus, so the
+private JACK library cannot request realtime priority through RTKit.
+
+```sh
+PREFIX="$HOME/.local/opt/pipewire-1.4.9"
+meson setup build-stereo --prefix="$PREFIX" --libdir=lib --buildtype=release \
+  --wrap-mode=nodownload -Dauto_features=disabled -Dsession-managers=[] \
+  -Dtests=disabled -Dexamples=disabled -Ddbus=disabled -Dflatpak=disabled \
+  -Dpipewire-jack=enabled -Dlibjack-path=lib -Djack-devel=true \
+  -Dpipewire-v4l2=disabled -Dvideoconvert=disabled -Dvideotestsrc=disabled \
+  -Daudiotestsrc=disabled -Dcontrol=disabled
+meson compile -C build-stereo
+meson install -C build-stereo
+```
+
+Back in open-apollo, exercise the configuration without a device first.
+The host still needs the build and test dependencies above, `pw-dump`
+and the Ardour tools described below. Keep the JACK headers installed.
+The test interrupts a disposable JACK client inside a callback and checks
+every stereo frame from a second client. It then records and replays
+through the Ardour master, including a muted pass. Separate qualification
+on simulated devices exercised Firefox over Pulse and 600 JACK link
+changes under normal and paired capture wakeups.
+
+```sh
+python3 mixer-engine/tests/audio/ardour.py "$PREFIX/lib" --pipewire-prefix "$PREFIX"
+```
+
+For an attended H5 check with a prepared card, use
+`--stereo-session N --stereo-pipewire-prefix "$PREFIX"` on the daemon.
+It checks asynchronous endpoints before opening either PCM. Use the
+normal Firefox command. For Ardour 8 (tested with 8.4), use a separate
+fixed-rate profile.
+With the default vari-speed resampler and an asynchronous JACK connection
+from track to master we measured 12 unwanted frames before playback.
+Turning off the I/O resampler keeps the master bus and removes those
+frames. This profile does not support vari-speed. Keep both engine and
+session at 48 kHz.
+
+Set up the profile once with Ardour closed. Run from the repository root.
+Use a new directory so that your normal preferences stay unchanged.
+
+```sh
+profile="${XDG_CONFIG_HOME:-$HOME/.config}/open-apollo"
+mkdir -p "$profile" &&
+  mkdir "$profile/ardour8" &&
+  mkdir "$profile/ardour8/scripts" &&
+  cp mixer-engine/ardour/fixed-rate.xml "$profile/ardour8/config" &&
+  cp mixer-engine/ardour/open_apollo_stereo.lua "$profile/ardour8/scripts/"
+```
+
+For each launch, use the same profile and JACK library. Omit `pw-jack`.
+**Always pass `--jack-libdir` for JACK clients on this profile.** Without
+it a client can use the system JACK library, run synchronously and stall
+audio on exit.
+
+```sh
+XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}/open-apollo" \
+  python3 tools/oa-daemon-client.py audio --jack-libdir "$PREFIX/lib" "$DIR" ardour
+```
+
+In **Preferences → Signal Flow**, verify **I/O Resampler (vari-speed)
+quality → Off (no vari-speed)**. Restart the audio engine if you
+changed it. Follow the New Session steps below.
+
 ## Use the existing apps
 
 For an attended test on an already prepared card, replace `N` with its
@@ -119,7 +211,9 @@ the track to the stereo master, and the master to MON L/R. It selects
 **Disk** monitoring to avoid playing a second copy of the live inputs.
 It leaves other sessions and global monitoring preferences alone.
 
-With Ardour 8 closed, copy the template into its scripts directory.
+For the private runtime use the profile and launch command above and
+skip to **New Session**. For the system runtime, with Ardour 8 closed,
+copy the template into its scripts directory.
 Use the versioned directory for your installation.
 
 ```sh

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Opt-in real Ardour 8 record, save, reopen and replay on clocked test PCMs."""
 from array import array
+import argparse
 import asyncio
 import contextlib
 import os
 from pathlib import Path
+import shutil
 import subprocess as sp
 import sys
 import tempfile
@@ -27,7 +29,7 @@ async def record_or_replay(app, action):
     assert await app.wait() == 0
 
 
-async def exercise(root, jack):
+async def exercise(root, jack, prefix=None):
     # Exercise RESET, staged START and the mapped bus image under late
     # capture wakeups. No system devices or kernel module are involved.
     run.build(root, worker_lag=512)
@@ -43,13 +45,26 @@ async def exercise(root, jack):
         for _ in range(55):
             frame.tofile(f)
     task = asyncio.create_task(audio.serve(root, lambda: run.DRIVER_PCM, lambda: None,
-                                          lambda path: ready.set(), plugins=root))
+                                          lambda path: ready.set(), plugins=root,
+                                          pipewire_prefix=prefix))
     try:
         await asyncio.wait_for(ready.wait(), 10)
-        env = dict(run.client_env(root), LD_LIBRARY_PATH=str(jack), LANG="C")
+        env = dict(run.client_env(root), LANG="C")
+        options = []
+        if prefix is None:
+            env["LD_LIBRARY_PATH"] = str(jack)
+        else:
+            options = ["--jack-libdir", jack]
+            # Use the same isolated fixed-rate profile as the GUI. A JACK
+            # self-link to the master can otherwise leak audio before play.
+            profile = root / "config"
+            env["XDG_CONFIG_HOME"] = str(profile)
+            settings = profile / "ardour8"
+            settings.mkdir(parents=True)
+            shutil.copyfile(ENGINE / "ardour/fixed-rate.xml", settings / "config")
         output = root / "monitor.raw"
         for action in ("record", "replay"):
-            cmd = [sys.executable, "-B", CLI, "audio", root, "stdbuf", "-oL",
+            cmd = [sys.executable, "-B", CLI, "audio", *options, root, "stdbuf", "-oL",
                    os.environ.get("ARDOUR_LUA", "ardour8-lua"), "-X", HERE / "ardour.lua",
                    root, action, ENGINE / "ardour/open_apollo_stereo.lua"]
             app = await asyncio.create_subprocess_exec(*cmd, env=env, cwd=root,
@@ -87,8 +102,16 @@ async def exercise(root, jack):
 
 
 if __name__ == "__main__":
-    if not os.geteuid() or not __debug__ or len(sys.argv) != 2:
+    if not os.geteuid() or not __debug__:
         sys.exit("Run unprivileged with the PipeWire JACK library directory")
-    jack = pipewire_jack(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("jack_dir", type=Path)
+    parser.add_argument("--pipewire-prefix", type=Path)
+    args = parser.parse_args()
+    jack = pipewire_jack(args.jack_dir)
+    if args.pipewire_prefix:
+        import jack_graph
+        with tempfile.TemporaryDirectory(prefix="oa-stereo-", dir="/tmp") as work:
+            asyncio.run(jack_graph.exercise(Path(work), jack, args.pipewire_prefix))
     with tempfile.TemporaryDirectory(prefix="oa-ardour-", dir="/tmp") as work:
-        asyncio.run(exercise(Path(work), jack))
+        asyncio.run(exercise(Path(work), jack, args.pipewire_prefix))

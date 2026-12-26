@@ -21,6 +21,24 @@ local arm = track:rec_enable_control()
 sleep(1)
 assert (arm:get_value() == 0)
 assert (track:monitoring_control():get_value() == ARDOUR.MonitorChoice.MonitorDisk)
+if action == "replay" then
+    -- Prove that the saved routing respects the master mute. Any output
+    -- during this pass fails the sample comparison outside the real take.
+    local mute = Session:master_out():mute_control()
+    assert (mute:get_value() == 0)
+    mute:set_value(1, PBD.GroupControlDisposition.NoGroup)
+    sleep(1)
+    assert (mute:get_value() == 1)
+    Session:goto_start()
+    Session:request_roll(ARDOUR.TransportRequestSource.TRS_UI)
+    sleep(2)
+    assert (Session:transport_sample() > 48000)
+    Session:request_stop(false, false, ARDOUR.TransportRequestSource.TRS_UI)
+    sleep(1)
+    mute:set_value(0, PBD.GroupControlDisposition.NoGroup)
+    sleep(1)
+    assert (mute:get_value() == 0)
+end
 Session:goto_start()
 if action == "record" then
     arm:set_value(1, PBD.GroupControlDisposition.NoGroup)

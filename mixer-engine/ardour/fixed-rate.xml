@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- Seed for a separate Ardour 8 profile. Never replace a user's config. -->
+<Ardour>
+  <Config>
+    <Option name="port-resampler-quality" value="0"/>
+  </Config>
+</Ardour>

@@ -5,7 +5,7 @@
     oa-daemon-client.py panel --meters --watch       display input and output bars
     oa-daemon-client.py monitor --socket PATH level DB   accept a supervised MON level
     oa-daemon-client.py monitor --socket PATH mute on    accept a supervised MON mute
-    oa-daemon-client.py audio DIR PROGRAM [ARGS ...]   run an app on private stereo I/O
+    oa-daemon-client.py audio [--jack-libdir LIB] DIR PROGRAM [ARGS ...]   private stereo I/O
     oa-daemon-client.py set PATH VALUE     set a control, print the echo
     oa-daemon-client.py get PATH           print the value at PATH
     oa-daemon-client.py watch [--for SECONDS] PATH...   subscribe, print pushes
@@ -418,7 +418,7 @@ def cmd_monitor(conn: Conn, args) -> int:
     return 1
 
 
-def launch_audio(folder, program):
+def launch_audio(folder, program, jack_libdir=None):
     """Select a running local session only for this process and its children."""
     from pathlib import Path
     from stat import S_IMODE
@@ -445,6 +445,20 @@ def launch_audio(folder, program):
                PULSE_SOURCE="oa_line", ALSA_CONFIG_PATH=str(path / "no-alsa.conf"),
                JACK_DEFAULT_SERVER="pipewire-0", JACK_NO_START_SERVER="1",
                PIPEWIRE_LATENCY="2048/48000")
+    if jack_libdir is not None:
+        # Never take an executable search path from the session or select a
+        # private JACK runtime for arbitrary clients without an explicit opt-in.
+        lib = Path(jack_libdir)
+        if not lib.is_absolute():
+            raise ValueError("use an absolute JACK library directory")
+        lib = lib.resolve(strict=True)
+        if (any(c in str(lib) for c in ":;$")
+                or (path / "graph-libdir").read_text() != str(lib)
+                or not all((lib / name).is_file()
+                           for name in ("libpipewire-0.3.so.0", "libjack.so.0"))):
+            raise ValueError("use the trusted JACK directory matching the stereo session")
+        env.update(LD_LIBRARY_PATH=str(lib), PIPEWIRE_MODULE_DIR=str(lib / "pipewire-0.3"),
+                   SPA_PLUGIN_DIR=str(lib / "spa-0.2"), PIPEWIRE_PROPS="{ node.async = true }")
     # Python ignores SIGPIPE. A program started from a shell normally
     # receives the default disposition, including in its own pipelines.
     saved = signal.signal(signal.SIGPIPE, signal.SIG_DFL)
@@ -485,6 +499,8 @@ def main(argv=None) -> int:
     audio = sub.add_parser("audio", help="run an app on a local --stereo-session",
                            description="Start a new app instance. For Firefox, use "
                                        "--no-remote --profile DIR with a dedicated profile.")
+    audio.add_argument("--jack-libdir", metavar="LIB",
+                       help="select the matching private PipeWire JACK runtime and async scheduling")
     audio.add_argument("directory")
     audio.add_argument("program", nargs=argparse.REMAINDER)
     args = p.parse_args(argv)
@@ -492,7 +508,7 @@ def main(argv=None) -> int:
         if not args.program:
             p.error("audio needs a program to run")
         try:
-            launch_audio(args.directory, args.program)
+            launch_audio(args.directory, args.program, args.jack_libdir)
         except (ValueError, OSError) as exc:
             p.exit(2, f"Cannot launch on the local stereo session ({exc})\n")
         return 0
