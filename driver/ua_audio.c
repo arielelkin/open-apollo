@@ -6172,19 +6172,29 @@ static int ua_pcm_prepare(struct snd_pcm_substream *sub)
 		return -EBUSY;
 	}
 
-	/* Verify device is reachable before attempting any hardware access */
+	mutex_lock(&ua->lock);
+	if (ua->resume_pending) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
+	/* Don't touch the device or reset the ring on a failed probe. */
+	if (ua->mkii_test && ua->mkii_pcm_failed) {
+		ret = -EIO;
+		goto result;
+	}
+
 	if (ua_read(ua, UA_REG_FPGA_REV) == 0xFFFFFFFF) {
 		dev_err(&ua->pdev->dev,
 			"pcm_prepare: device unreachable\n");
-		return -ENODEV;
+		ret = -ENODEV;
+		goto result;
 	}
-
-	mutex_lock(&ua->lock);
 
 	/* UA_IOCTL_DMA_TEST owns the transport (it drops the lock to wait) */
 	if (audio->dma_test_active) {
-		mutex_unlock(&ua->lock);
-		return -EBUSY;
+		ret = -EBUSY;
+		goto unlock;
 	}
 
 	timer_was_running = audio->period_timer_running;
@@ -6217,8 +6227,6 @@ static int ua_pcm_prepare(struct snd_pcm_substream *sub)
 prepared:
 	if (!ret && mkii_play)
 		WRITE_ONCE(audio->mkii_play_stopped, false);
-	if (ret && ua->mkii_test)
-		ua->mkii_pcm_failed = true;
 	ua_pause_clear(ua, UA_PAUSE_RATE);
 
 	if (audio->connected && !audio->dsp_service_running &&
@@ -6235,6 +6243,16 @@ prepared:
 		hrtimer_start(&audio->period_timer, ms_to_ktime(1),
 			      HRTIMER_MODE_REL_SOFT);
 	}
+result:
+	if (ret && ua->mkii_test) {
+		/* Fail future STARTs, including an already prepared peer.
+		 * Leave a running peer alone.
+		 */
+		WRITE_ONCE(ua->mkii_pcm_failed, true);
+		if (mkii_play)
+			WRITE_ONCE(audio->mkii_play_stopped, true);
+	}
+unlock:
 	mutex_unlock(&ua->lock);
 
 	return ret;
@@ -6977,12 +6995,14 @@ static int ua_pcm_trigger(struct snd_pcm_substream *sub, int cmd)
 			spin_unlock_irqrestore(&audio->timer_lock, flags);
 			return -ENODEV;
 		}
-		if (dir == UA_DIR_PLAY && ua->mkii_test) {
-			if (READ_ONCE(audio->mkii_play_stopped)) {
+		if (ua->mkii_test) {
+			if (READ_ONCE(ua->mkii_pcm_failed) ||
+			    (dir == UA_DIR_PLAY && READ_ONCE(audio->mkii_play_stopped))) {
 				spin_unlock_irqrestore(&audio->timer_lock, flags);
 				return -EPIPE;
 			}
-			queue_work(system_highpri_wq, &audio->mkii_silence_work);
+			if (dir == UA_DIR_PLAY)
+				queue_work(system_highpri_wq, &audio->mkii_silence_work);
 		}
 		/* Only this direction's period tracking starts over */
 		if (dir == UA_DIR_PLAY)
@@ -7060,6 +7080,16 @@ static snd_pcm_uframes_t ua_pcm_pointer(struct snd_pcm_substream *sub)
 
 	if (atomic_read(&ua->shutdown))
 		return SNDRV_PCM_POS_XRUN;
+
+	/* A contended silence fill can block playback without a STOP.
+	 * Let ALSA stop the affected stream on its next pointer update.
+	 */
+	if (ua->mkii_test && dir == UA_DIR_PLAY &&
+	    test_bit(dir, &audio->running_subs) &&
+	    READ_ONCE(audio->mkii_play_stopped)) {
+		ua_err_count(ua, UA_ERR_XRUN_STOP);
+		return SNDRV_PCM_POS_XRUN;
+	}
 
 	/*
 	 * Read hardware sample position.

@@ -102,7 +102,10 @@ Only the first prepare starts the transport. Joining a running stream
 checks the clock, descriptors, DSPs, DMA enables and AX control state.
 Playback release clears the output ring. The last close stops the
 transport and both PCM handles must close before strip teardown.
-A prepare failure blocks subsequent prepares for this probe.
+A failed prepare, including an unreadable FPGA revision, blocks both
+directions from preparing or starting again on this probe. This keeps
+staged audio from a previous prepare off the device. A busy return
+during resume or an exclusive DMA test is transient.
 
 On a prepared DUO, the [private stereo session](../mixer-engine/PANEL-AUDIO.md)
 lets the existing daemon and CLI share one duplex transport across
@@ -451,10 +454,11 @@ and stop timing still need physical verification.
 
 If a silence fill cannot acquire the DMA lock during experimental
 playback, the driver blocks new playback writes and schedules a full
-clear. A following write can return EPIPE while ALSA still reports
-RUNNING. End that session with drop or close and inspect the failure.
-Do not assume automatic XRUN recovery. The worker can finish a copy
-already in progress before it clears the ring.
+clear. While playback is running the next playback pointer update
+reports an XRUN to ALSA. A write can return EPIPE before that update.
+An independent capture stream retains its normal pointer. ALSA can stop
+linked streams as a group. End the test and inspect the failure.
+The worker can finish a copy already in progress before clearing the ring.
 
 ### Isolated one-shot monitor experiment
 

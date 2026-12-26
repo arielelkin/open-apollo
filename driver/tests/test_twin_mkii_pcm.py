@@ -18,7 +18,7 @@ def program():
                  'int ua_pcm_hw_free',
                  'u64 ua_capture_slot_bits', 'int ua_pcm_copy_mapped',
                  'int ua_pcm_copy', 'int ua_pcm_silence', 'int ua_pcm_prepare',
-                 'int ua_pcm_trigger']
+                 'int ua_pcm_trigger', 'snd_pcm_uframes_t ua_pcm_pointer']
     layout = csrc.source('../configs/pipewire/tests/twin-mkii-io_map-48k.txt')
     slots = re.findall(r'^  ch +\d+ +slot +(\d+)', layout, re.M)
     assert len(slots) == 26

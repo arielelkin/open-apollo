@@ -18,7 +18,11 @@
 #define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
 #define atomic64_or(v,p) (*(p) |= (v))
 #define dev_dbg(d,...) do { if (0) fprintf(stderr, __VA_ARGS__); } while (0)
-#define ua_read(u,r) 0
+#define SNDRV_PCM_POS_XRUN ((snd_pcm_uframes_t)-1)
+#define test_bit(n,p) (*(p) & (1UL << (n)))
+#define ua_period_irq_stale(a,d) false
+static unsigned int xrun_stops;
+#define ua_err_count(u,e) (++xrun_stops)
 #define mutex_lock(p) assert(++*(p) == 1)
 #define mutex_unlock(p) assert(--*(p) == 0)
 #include <pthread.h>
@@ -57,6 +61,15 @@ static bool capture_slot_trace = true;
 /* split */
 static struct ua_device ua;
 static struct ua_audio *a = &ua.audio;
+enum { UA_REG_FPGA_REV, UA_REG_AX_SAMPLE_POS };
+static u32 revision, sample_pos;
+static unsigned int reg_reads;
+static u32 ua_read(struct ua_device *u, unsigned int reg)
+{
+	assert(u == &ua && reg <= UA_REG_AX_SAMPLE_POS);
+	reg_reads++;
+	return reg == UA_REG_FPGA_REV ? revision : sample_pos;
+}
 static pthread_t running_work;
 static bool join_worker;
 static atomic_bool in_sync, cancelling;
@@ -346,6 +359,76 @@ static int desktop(const char *count)
 	return status;
 }
 
+static void prepare_failures(void)
+{
+	unsigned int before;
+
+	/* A transient busy return allows a later prepare. A lost
+	 * device poisons both directions for the rest of the probe.
+	 */
+	ua.resume_pending = true;
+	ua.lock = 1; /* Held by the resume worker. */
+	assert(ua_pcm_prepare(&play) == -EBUSY && ua.lock && !reg_reads);
+	ua.lock = 0;
+	ua.resume_pending = false;
+	a->dma_test_active = true;
+	assert(ua_pcm_prepare(&rec) == -EBUSY && !ua.mkii_pcm_failed);
+	a->dma_test_active = false;
+	revision = UINT32_MAX;
+	assert(ua_pcm_prepare(&rec) == -ENODEV && !ua.lock);
+	before = reg_reads;
+	revision = 1;
+	assert(ua.mkii_pcm_failed && ua_pcm_prepare(&play) == -EIO);
+	assert(!a->mkii_prefill && reg_reads == before && !ua.lock);
+	ua.mkii_pcm_failed = false; /* new probe */
+	fail_alloc = true;
+	assert(ua_pcm_prepare(&play) == -ENOMEM);
+	assert(ua.mkii_pcm_failed && !a->dma_sem && !ua.lock);
+	before = reg_reads;
+	assert(ua_pcm_prepare(&rec) == -EIO && reg_reads == before);
+	ua.mkii_pcm_failed = fail_alloc = false;
+	/* A client can ignore a failed prepare and try START again.
+	 * No existing prefill may be published after either direction
+	 * loses the device, with or without a playback retry.
+	 */
+	for (int capture = 0; capture <= 1; ++capture) {
+		assert(!ua_pcm_prepare(&play));
+		src[0][0] = 0x01000000;
+		assert(!copy(&play, 0, 1, 0) && !bus[0][0]);
+		revision = UINT32_MAX;
+		assert(ua_pcm_prepare(capture ? &rec : &play) == -ENODEV);
+		assert(ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START) == -EPIPE);
+		revision = 1;
+		assert(ua_pcm_prepare(&play) == -EIO);
+		assert(copy(&play, 0, 1, 0) == -EPIPE);
+		assert(ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START) == -EPIPE);
+		assert(!a->running_subs && !a->mkii_silence_work.pending && !bus[0][0]);
+		assert(!ua_pcm_hw_free(&play));
+		ua.mkii_pcm_failed = false;
+	}
+
+	/* Capture prepared first must respect the same failed probe. */
+	assert(!ua_pcm_prepare(&rec));
+	revision = UINT32_MAX;
+	assert(ua_pcm_prepare(&play) == -ENODEV);
+	revision = 1;
+	assert(ua_pcm_trigger(&rec, SNDRV_PCM_TRIGGER_START) == -EPIPE);
+	assert(!a->running_subs && !a->period_timer_running);
+	ua.mkii_pcm_failed = false;
+
+	/* An independent playback already running survives a capture error. */
+	assert(!ua_pcm_prepare(&play));
+	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+	drain();
+	prepare_result = -EIO;
+	assert(ua_pcm_prepare(&rec) == -EIO && ua.mkii_pcm_failed);
+	assert(!a->mkii_play_stopped && !copy(&play, 0, 1, 0) && bus[0][0]);
+	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
+	assert(!ua_pcm_hw_free(&play) && !bus[0][0]);
+	ua.mkii_pcm_failed = false;
+	prepare_result = 0;
+}
+
 int main(int argc, char **argv)
 {
 	struct pci_dev pci = {};
@@ -370,12 +453,10 @@ int main(int argc, char **argv)
 		 * before START and a caller that abandons its prefill.
 		 */
 		int exposed = 0;
+		unsigned int before;
 
 		ua.mkii_test = true;
-		fail_alloc = true;
-		assert(ua_pcm_prepare(&play) == -ENOMEM);
-		assert(ua.mkii_pcm_failed && !a->dma_sem && !ua.lock);
-		ua.mkii_pcm_failed = fail_alloc = false;
+		prepare_failures();
 		assert(!ua_pcm_prepare(&rec));
 		assert(!ua_pcm_trigger(&rec, SNDRV_PCM_TRIGGER_START));
 		assert(!ua_pcm_prepare(&play));
@@ -409,15 +490,24 @@ int main(int argc, char **argv)
 		assert(!ua_pcm_prepare(&play));
 		assert(!copy(&play, 0, 1, 0));
 		assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+		sample_pos = N + 17;
+		assert(ua_pcm_pointer(&play) == 17);
 		down_write(&a->dma_sem);
 		assert(!ua_pcm_silence(&play, -1, 0, OUT * 4));
 		up_write(&a->dma_sem);
 		drain();
 		assert(!bus[0][0] && copy(&play, 0, 1, 0) == -EPIPE);
+		before = reg_reads;
+		assert(ua_pcm_pointer(&play) == SNDRV_PCM_POS_XRUN);
+		assert(xrun_stops == 1 && reg_reads == before);
+		assert(ua_pcm_pointer(&rec) == 17);
 		assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
+		assert(a->running_subs == (1UL << UA_DIR_REC) && a->period_timer_running);
+		assert(ua_pcm_pointer(&play) == 17 && xrun_stops == 1);
 		assert(!ua_pcm_prepare(&play));
 		assert(!copy(&play, 0, 1, 0) && !bus[0][0]);
 		assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+		assert(ua_pcm_pointer(&play) == 17);
 		assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
 		drain();
 		assert(!bus[0][0]);
@@ -458,6 +548,9 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	/* Exercise the unchanged nonexperimental path separately. */
+	revision = UINT32_MAX;
+	assert(ua_pcm_prepare(&play) == -ENODEV && !ua.mkii_pcm_failed && !ua.lock);
+	revision = 1;
 	assert(!ua_pcm_trigger(&rec, SNDRV_PCM_TRIGGER_START));
 	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
 	duplex(48000 * 3, false);
@@ -496,6 +589,10 @@ int main(int argc, char **argv)
 	assert(!ua.lock && !a->dma_sem);
 	ua.device_type = 0x91;
 	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+	a->mkii_play_stopped = true;
+	sample_pos = 2 * N + 3;
+	assert(ua_pcm_pointer(&play) == 3 && !xrun_stops);
+	a->mkii_play_stopped = false;
 	assert(!copy(&play, 0, 1, 0));
 	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
 	assert(!a->mkii_silence_work.pending && !a->mkii_play_stopped);
