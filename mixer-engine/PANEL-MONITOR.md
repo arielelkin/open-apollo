@@ -73,8 +73,9 @@ MON mute does not guarantee silence at the headphone jack.
 
 The daemon checks the driver mode before opening audio. Both active modes
 require the isolated Twin MkII DUO, `mkii_duplex=1`, `mixer_mailbox=1`,
-`mkii_monitor_test=0` and an explicit `--monitor-socket PATH`. The usual
-`--observe-panel` command always stays read-only.
+`mkii_monitor_test=0` and an explicit `--monitor-socket PATH` for writes.
+Omitting the socket keeps mode 1 read-only and prevents mode 2 from
+starting. The usual `--observe-panel` command always stays read-only.
 
 | Driver parameter | Stereo session owner | Available operations |
 |---|---|---|

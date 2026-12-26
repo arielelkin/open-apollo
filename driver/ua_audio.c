@@ -8856,6 +8856,7 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 				     struct snd_info_buffer *buf)
 {
 	struct ua_device *ua = entry->private_data;
+	struct ua_mkii_monitor_state controls;
 	u32 rb[UA_MIXER_RB_WORDS];
 	u64 generation;
 	bool seen, used, published;
@@ -8864,6 +8865,7 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 
 	mutex_lock(&ua->lock);
 	direct = ua->mkii_test ? ua_strips_mkii_monitor(ua) : -ENODATA;
+	controls = ua->mkii_monitor;
 	used = ua->mkii_panel_used;
 	published = ua->mkii_panel_published;
 	memcpy(rb, ua->mixer_rb_data, sizeof(rb));
@@ -8895,6 +8897,14 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 		if (ua_mkii_panel_test)
 			snd_iprintf(buf, "panel attempted %u published %u\n", used, published);
 		snd_iprintf(buf, "readback generation %llu\n", generation);
+		/* Preserve the last transaction result even after the PCM owner
+		 * exits. Direct sends share busy/invalid with mailbox writes,
+		 * but have their own route readback instead of mailbox counts.
+		 */
+		if (controls.runtime_started)
+			snd_iprintf(buf, "controls attempted %u published %u verified %u busy %u invalid %u\n",
+				    controls.attempted, controls.published, controls.verified,
+				    controls.busy, controls.invalid);
 		snd_iprintf(buf, "direct monitor %s\n",
 			    (unsigned int)direct < ARRAY_SIZE(direct_names) ? direct_names[direct] :
 			    direct == -EINPROGRESS ? "changing" : "unknown");

@@ -282,12 +282,15 @@ def test_device_checks(tmp_path, monkeypatch):
     flag.write_text("N")
     modes = tmp_path / "mkii_controls"
     modes.write_text("1")
-    with pytest.raises(ValueError, match="mkii_controls"):
-        audio.device_config(observer, 5)
+    assert audio.device_config(observer, 5) == config
     assert audio.device_config(observer, 5, controls=object()) == config
+    with pytest.raises(ValueError, match="mkii_controls"):
+        audio.device_config(observer, 5, True)
     with pytest.raises(ValueError, match="mkii_controls"):
         audio.device_config(observer, 5, True, object())
     modes.write_text("2")
+    with pytest.raises(ValueError, match="mkii_controls"):
+        audio.device_config(observer, 5)
     with pytest.raises(ValueError, match="mkii_controls"):
         audio.device_config(observer, 5, controls=object())
     assert audio.device_config(observer, 5, True, object()) == config

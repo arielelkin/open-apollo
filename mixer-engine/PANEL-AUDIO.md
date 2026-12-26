@@ -23,6 +23,13 @@ With the default `mkii_controls=0`, both modes require the driver’s MON
 command gate disabled and direct monitoring off throughout. The separate
 [local controls](PANEL-MONITOR.md#local-panel-controls) require an
 explicit driver mode and a private socket. They have software tests only.
+Without a socket, a session on the desktop driver (`mkii_controls=1`)
+also leaves controls read-only and requires both direct sends off.
+The bench driver (`mkii_controls=2`) requires the H5 owner and socket.
+Once a stream has run with `mkii_controls` enabled, even read-only,
+`mixer_state` reports the mailbox counts and busy and invalid flags after
+the streams close. Direct sends use the same flags and their separate
+route readback.
 
 Only `--stereo-owner h5` accepts a prepared attended session with the
 original `mkii_monitor_test` gate enabled. It requires a supervisor lifetime pipe, direct monitoring

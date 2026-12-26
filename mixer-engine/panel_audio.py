@@ -108,12 +108,17 @@ def device_config(observer, card, h5=False, controls=None):
     require(os.geteuid() != 0, "run the stereo session as your desktop user")
     require(observer.source.binding() == observer.source.identity, "panel device changed")
     # Earlier read-only drivers have no mkii_controls parameter.
-    expected_mode = "0" if controls is None else "2" if h5 else "1"
+    if controls is None:
+        modes = ("0",) if h5 else ("0", "1")
+    else:
+        modes = ("2",) if h5 else ("1",)
     try:
         mode = PARAMETER.with_name("mkii_controls").read_text().strip()
     except FileNotFoundError:
         mode = "0"
-    require(mode == expected_mode, f"need mkii_controls={expected_mode} for this session")
+    # A recording client can keep the panel read-only on a desktop driver.
+    # Never infer permission to open a control handle from the module mode.
+    require(mode in modes, f"need mkii_controls={' or '.join(modes)} for this session")
     supervised = h5 and controls is None
     for option, expected in (("mkii_duplex", "Y"), ("mkii_monitor_test", "Y" if supervised else "N"),
                              ("pcm_live_start", "Y")):

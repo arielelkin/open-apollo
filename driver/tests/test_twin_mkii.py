@@ -216,7 +216,9 @@ def test_mkii_mixer_readback(monkeypatch, tmp_path):
 #define U32_MAX UINT32_MAX
 typedef unsigned long long u64;
 #define UA_MIXER_RB_WORDS 40
+''' + csrc.extract(csrc.source('ua_apollo.h'), 'struct ua_mkii_monitor_state {') + r''';
 struct ua_device {
+    struct ua_mkii_monitor_state mkii_monitor;
     u32 mixer_rb_data[UA_MIXER_RB_WORDS];
     u64 mixer_rb_generation;
     bool mixer_rb_seen, mkii_test, mkii_panel_used, mkii_panel_published;
@@ -245,6 +247,10 @@ int main(void)
     int cases[] = {0, 1, 2, 3, -EINPROGRESS, -ENODATA, 4};
     for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
         puts("---");
+        dev.mkii_monitor = (struct ua_mkii_monitor_state) {
+            .runtime_started = i > 0, .attempted = 4, .published = 4, .verified = 3,
+            .busy = i == 1, .invalid = i > 1,
+        };
         mask = cases[i];
         ua_mixer_state_proc_read(&entry, NULL);
     }
@@ -253,6 +259,9 @@ int main(void)
     gain = csrc.extract(csrc.source('ua_apollo.h'), 'static inline int ua_preamp_gain_db_from_code(')
     other, twin, *changes = csrc.build_and_run('\n'.join([PREFIX, macros, mocks, gain, formatter, main])).split('---\n')
     assert 'monitor raw' not in other and 'readback generation' not in other
+    assert 'controls attempted' not in other + twin
+    assert 'controls attempted 4 published 4 verified 3 busy 1 invalid 0\n' in changes[0]
+    assert 'controls attempted 4 published 4 verified 3 busy 0 invalid 1\n' in changes[1]
     assert [panel.decode(x)[1]['direct_monitor'] for x in changes] == [
         'input1', 'input2', 'on', 'changing', 'unknown', 'unknown']
     generation, state, lanes = panel.decode(twin)
