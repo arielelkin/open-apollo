@@ -30,6 +30,10 @@ Once a stream has run with `mkii_controls` enabled, even read-only,
 `mixer_state` reports the mailbox counts and busy and invalid flags after
 the streams close. Direct sends use the same flags and their separate
 route readback.
+The same snapshot reports the oldest panel generation still usable for
+a request while both flags are zero. This bound can be one ahead of the
+current readback while a new sample is pending. On the desktop driver, `monitor unmuted_at_zero 1` means the
+driver observed an unmuted MON at minimum during this transport.
 
 Only `--stereo-owner h5` accepts a prepared attended session with the
 original `mkii_monitor_test` gate enabled. It requires a supervisor lifetime pipe, direct monitoring

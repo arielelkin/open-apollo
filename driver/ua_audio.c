@@ -8901,10 +8901,17 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 		 * exits. Direct sends share busy/invalid with mailbox writes,
 		 * but have their own route readback instead of mailbox counts.
 		 */
-		if (controls.runtime_started)
+		if (controls.runtime_started) {
 			snd_iprintf(buf, "controls attempted %u published %u verified %u busy %u invalid %u\n",
 				    controls.attempted, controls.published, controls.verified,
 				    controls.busy, controls.invalid);
+			/* The owner may poll less frequently than the observer.
+			 * Report the same lower generation bound and initial
+			 * unmute evidence that the kernel applies to requests.
+			 */
+			snd_iprintf(buf, "panel changed generation %llu\n", controls.changed);
+			snd_iprintf(buf, "monitor unmuted_at_zero %u\n", controls.unmuted_at_zero);
+		}
 		snd_iprintf(buf, "direct monitor %s\n",
 			    (unsigned int)direct < ARRAY_SIZE(direct_names) ? direct_names[direct] :
 			    direct == -EINPROGRESS ? "changing" : "unknown");

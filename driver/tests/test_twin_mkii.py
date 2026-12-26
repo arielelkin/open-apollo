@@ -250,6 +250,7 @@ int main(void)
         dev.mkii_monitor = (struct ua_mkii_monitor_state) {
             .runtime_started = i > 0, .attempted = 4, .published = 4, .verified = 3,
             .busy = i == 1, .invalid = i > 1,
+            .changed = 35, .unmuted_at_zero = i == 1,
         };
         mask = cases[i];
         ua_mixer_state_proc_read(&entry, NULL);
@@ -260,6 +261,10 @@ int main(void)
     other, twin, *changes = csrc.build_and_run('\n'.join([PREFIX, macros, mocks, gain, formatter, main])).split('---\n')
     assert 'monitor raw' not in other and 'readback generation' not in other
     assert 'controls attempted' not in other + twin
+    assert 'panel changed generation' not in other + twin
+    assert 'monitor unmuted_at_zero' not in other + twin
+    assert 'panel changed generation 35\nmonitor unmuted_at_zero 1\n' in changes[0]
+    assert 'panel changed generation 35\nmonitor unmuted_at_zero 0\n' in changes[1]
     assert 'controls attempted 4 published 4 verified 3 busy 1 invalid 0\n' in changes[0]
     assert 'controls attempted 4 published 4 verified 3 busy 0 invalid 1\n' in changes[1]
     assert [panel.decode(x)[1]['direct_monitor'] for x in changes] == [
