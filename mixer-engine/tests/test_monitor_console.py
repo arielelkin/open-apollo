@@ -299,7 +299,14 @@ async def runtime_console(*, desktop, bench):
         if desktop and bench:
             # Even an explicitly supplied bench socket must not grant the
             # desktop session access to the extra operations.
-            lines += ["hits panel- 0", "click @130,442", "drag @585,190 0 -45"]
+            lines += [
+                "hits panel- 0", "click @130,442", "drag @585,190 0 -45", "echo linking",
+                "await text 41 dB", "text Input 2", "notext Unavailable", "hits panel- 0",
+                "text Stereo link ON Monitor OFF", "text Stereo link ON Monitor ON",
+                "text 41 dB GAIN -12.0", "echo linked",
+                "await text Stereo link OFF Monitor ON", "text Stereo link ON Monitor OFF",
+                "text 41 dB", "notext Unavailable", "hits panel- 0",
+            ]
         elif desktop:
             lines += [
                 "await text Blue outlines", "hits panel- 3", "text Read only",
@@ -393,14 +400,24 @@ async def runtime_console(*, desktop, bench):
             if desktop:
                 gui.stdin.write(b'{"phase":"ready","id":1}\n')
                 await gui.stdin.drain()
-                if not bench:
+                if bench:
+                    await asyncio.wait_for(gui.stdout.readuntil(b"linking\n"), 10)
+                    assert source.applied is None
+                    linked = dict(preamp_0_link=True, preamp_1_link=True, preamp_1_gain=41,
+                                  front_panel_focus="unset", front_panel_input=1,
+                                  direct_monitor="input2")
+                    source.applied = linked
+                    await asyncio.wait_for(gui.stdout.readuntil(b"linked\n"), 10)
+                    source.applied["preamp_1_link"] = False
+                else:
                     await asyncio.wait_for(gui.stdout.readuntil(b"moving\n"), 10)
                     assert source.state == (0, False)
                     source.applied = None
                     source.gain = 38
             assert await asyncio.wait_for(gui.wait(), 30) == 0
             if desktop and bench:
-                assert source.applied is None
+                assert source.applied is linked
+                assert source.state == (0, True) and source.direct == "off"
             elif desktop:
                 assert source.direct == "off" and source.state == (0, True)
                 assert not source.current["monitor_dim"] and not source.current["monitor_mono"]

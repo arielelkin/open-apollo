@@ -671,7 +671,8 @@ pub struct Topology {
     pub device_name: Option<String>,
     pub device_online: bool,
     pub cascade_order: i64,
-    /// Every input strip (pairs folded), visible or not, excluding the talkback mic.
+    /// Every input strip, visible or not, excluding the talkback mic.
+    /// Stereo pairs fold together except for the panel observer's physical preamps.
     pub all_inputs: Vec<InputStrip>,
     /// The input strips Console shows, in order (the visible subset of `all_inputs`).
     pub inputs: Vec<InputStrip>,
@@ -711,23 +712,26 @@ impl Topology {
             cue_bus_count: cue_count,
         };
 
-        // Inputs, folding stereo pairs into the left (even) input.
+        // The panel observer reports each preamp's own link bit, meter and
+        // direct send, even while linked or while the two bits disagree.
+        let panel = b(tree, &format!("{dev}/PanelReadOnly")) == Some(true);
+        let fold_pair = |left: usize| {
+            let base = format!("{dev}/inputs/{left}");
+            b(tree, &format!("{base}/Stereo")) == Some(true)
+                && !(panel && tree.has_node(&format!("{base}/preamps/0")))
+        };
         let mut inputs = Vec::new();
         let mut talkback_strip = None;
         let indices = tree.indices(&format!("{dev}/inputs"));
         let has = |n: usize| indices.contains(&n);
         for &n in &indices {
             let base = format!("{dev}/inputs/{n}");
-            let stereo = b(tree, &format!("{base}/Stereo")).unwrap_or(false);
             // The right leg of a pair: its left input is linked, whatever its own `Stereo` says
             // (UA links both; a daemon may push the leader's flag first or alone).
-            if n % 2 == 1
-                && has(n - 1)
-                && b(tree, &format!("{dev}/inputs/{}/Stereo", n - 1)).unwrap_or(false)
-            {
+            if n % 2 == 1 && has(n - 1) && fold_pair(n - 1) {
                 continue;
             }
-            let right = (stereo && n % 2 == 0 && has(n + 1)).then_some(n + 1);
+            let right = (n % 2 == 0 && has(n + 1) && fold_pair(n)).then_some(n + 1);
             let strip = bld.input(device, n, base, right);
             if strip.kind == InputKind::Talkback {
                 talkback_strip = Some(strip);

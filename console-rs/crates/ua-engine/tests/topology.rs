@@ -341,6 +341,45 @@ fn stereo_link_folds_pairs() {
     assert!(!t.inputs.iter().any(|s| s.index == 1));
 }
 
+#[test]
+fn panel_observer_keeps_both_physical_inputs_when_linked() {
+    let mut tree = ua_engine::Tree::new();
+    for i in 0..2 {
+        let base = format!("/devices/0/inputs/{i}");
+        tree.set_value(&format!("{base}/IOType"), Value::String("Line".into()));
+        tree.set_value(&format!("{base}/SelectedOnFront"), Value::Bool(i == 1));
+        let direct = if i == 1 { "on" } else { "off" };
+        tree.set_value(&format!("{base}/DirectMonitor"), Value::String(direct.into()));
+        tree.set_value(&format!("{base}/preamps/0/Gain"), Value::Number(39.0 + i as f64));
+        tree.set_value(&format!("{base}/meters/0/MeterLevel"), Value::Null);
+    }
+    for (left_link, right_link) in [(true, true), (true, false), (false, true)] {
+        tree.set_value("/devices/0/inputs/0/Stereo", Value::Bool(left_link));
+        tree.set_value("/devices/0/inputs/1/Stereo", Value::Bool(right_link));
+        tree.set_value("/devices/0/PanelReadOnly", Value::Bool(true));
+        let panel = Topology::from_tree(&tree);
+        let left = panel.input(0).unwrap();
+        let right = panel.input(1).unwrap();
+        assert!(!left.is_stereo() && !right.is_stereo());
+        assert_eq!(tree.value(&format!("{}/SelectedOnFront", right.base)), Some(&Value::Bool(true)));
+        assert_eq!(tree.value(&left.stereo()), Some(&Value::Bool(left_link)));
+        assert_eq!(tree.value(&right.stereo()), Some(&Value::Bool(right_link)));
+        assert_eq!(tree.value(&right.preamp.as_ref().unwrap().gain_db()), Some(&Value::Number(40.0)));
+        assert_eq!(left.meters[0].base, "/devices/0/inputs/0/meters/0");
+        assert_eq!(right.meters[0].base, "/devices/0/inputs/1/meters/0");
+        let plan = SubscriptionPlan::new(&panel, &tree);
+        let second = plan.batches.iter().find(|b| b.label == "input 1").unwrap();
+        for field in ["SelectedOnFront", "preamps/0/Gain", "Stereo", "meters/0/MeterLevel", "DirectMonitor"] {
+            assert!(second.paths.contains(&format!("/devices/0/inputs/1/{field}/value")));
+        }
+
+        tree.set_value("/devices/0/PanelReadOnly", Value::Bool(false));
+        let mixer = Topology::from_tree(&tree);
+        assert_eq!(mixer.input(0).unwrap().right_index, left_link.then_some(1));
+        assert_eq!(mixer.input(1).is_none(), left_link);
+    }
+}
+
 /// The leader's `Stereo` alone folds the pair (no one-frame duplicate of the right leg while
 /// the daemon has not pushed its flag yet); the title is the pair's `StereoName/default`.
 #[test]
