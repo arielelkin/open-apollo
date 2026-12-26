@@ -668,6 +668,10 @@ class MixerClient:
         return f"<MixerClient {self.id} :{self.server_port} {proto} {self.peer}>"
 
 
+DIRECT_MONITOR = "/devices/0/DirectMonitor"
+DIRECT_AVAILABLE = "/devices/0/DirectMonitorAvailable"
+
+
 class MixerDaemon:
     """TCP server for UA Mixer Engine (:4710) and UA Mixer Helper (:4720)."""
 
@@ -867,14 +871,23 @@ class MixerDaemon:
         if hw_router and not self._hw_online:
             self._hw_init_done = True
             self._set_device_online(False)
-        # --preserve-hardware: attach to a running Apollo without writing
-        # to it.  This device session publishes what the readback shows
+        # --preserve-hardware: skip init except for the input mix (below).
+        # This device session publishes what the readback shows
         # and sends no init sequence (and no ADC delay comp); a later
         # connection (hot-plug, resume) re-inits as always, since the
         # device lost its state then.  Only without saved state: with it, the
         # saved mix is what the Console shows, so it is pushed as usual (a
         # reboot or power cycle while the daemon was down left the DSP
         # running something else).
+        # Direct monitoring, like the rest of the input mix, is applied
+        # even on a preserved attach. It never follows saved mixes or undo.
+        state.add_runtime_property(DIRECT_MONITOR,
+                                   {"type": "string", "value": "unknown", "readonly": True})
+        state.add_runtime_property(DIRECT_AVAILABLE,
+                                   {"type": "bool", "value": False, "readonly": True})
+        self._direct_router = hw_router if isinstance(hw_router, HardwareRouter) and not software_only else None
+        if self._hw_online:
+            self._sync_direct_monitor(attach=True)
         self._preserve_session = False
         if preserve_hardware and self._hw_online and not getattr(state, "restored", 0):
             self._preserve_session = True
@@ -1386,6 +1399,7 @@ class MixerDaemon:
         self._cancel_settle()
         self._set_hw_paused(False)   # the next connection starts clean
         self._hw_online = False
+        self._sync_direct_monitor(reset=True)
         self._ready_at = None
         # The watchdog owns the init push for the next connection
         self._hw_init_done = True
@@ -1413,6 +1427,7 @@ class MixerDaemon:
                     return False
         log.info("Device ready: re-running the init sequence")
         self._preserve_session = False
+        self._sync_direct_monitor(attach=True)
         self._push_defaults_to_hardware()
         self._hw_init_done = True
         self._readback_start_time = time.monotonic()
@@ -2138,6 +2153,25 @@ class MixerDaemon:
                 self._push_if_present(
                     f"/devices/0/inputs/{inp}/SelectedOnFront", ch == sel, force)
 
+    def _sync_direct_monitor(self, *, attach=False, reset=False):
+        router = self._direct_router
+        if router is None:
+            return
+        if reset:
+            router.reset_direct_monitor()
+        elif attach:
+            router.configure_direct_monitor()
+        else:
+            router.refresh_direct_monitor()
+        self._publish_direct_monitor()
+
+    def _publish_direct_monitor(self):
+        router = self._direct_router
+        supported = router.direct_monitor_supported
+        setting = "on" if router.direct_monitor_enabled else "off"
+        self._push_if_present(DIRECT_MONITOR, setting if supported else "unknown")
+        self._push_if_present(DIRECT_AVAILABLE, supported)
+
     def _poll_driver_rate(self, force: bool = False):
         """Report the driver's sample rate when it changes under the daemon.
 
@@ -2156,6 +2190,8 @@ class MixerDaemon:
                 and now - self._last_rate_poll < EVENT_SAFETY_POLL):
             return
         self._last_rate_poll = now
+        if self._hw_online and not self.hw_paused and not self._native_busy:
+            self._sync_direct_monitor()
         if self._readback_suppressed("/SampleRate/value"):
             return
         rate = self.hw_router.backend.get_driver_param(
@@ -2736,6 +2772,7 @@ class MixerDaemon:
         self._cancel_settle()
         self.commands.on_pause()
         self._set_hw_paused(True)
+        self._sync_direct_monitor(reset=True)
 
     def _on_device_resumed(self):
         """SystemWake: push the whole tree again, as after a connect: the
@@ -2751,6 +2788,7 @@ class MixerDaemon:
         log.info("Device resumed%s: re-pushing the tree",
                  "" if was_paused else " (no pause was seen)")
         self._preserve_session = False
+        self._sync_direct_monitor(attach=True)
         self._push_defaults_to_hardware()
         self._hw_init_done = True
         self._readback_start_time = time.monotonic()
@@ -2818,8 +2856,9 @@ class MixerDaemon:
             old = resolved.get("value")
             resolved["value"] = value
             if old != value:
-                self.state._dirty[val_path] = value
-                self.state._schedule_save()
+                if path.removesuffix("/value") not in (DIRECT_MONITOR, DIRECT_AVAILABLE):
+                    self.state._dirty[val_path] = value
+                    self.state._schedule_save()
                 self.state._notify_subscribers(val_path, value, exclude=None)
 
     async def _handle_client(self, reader: asyncio.StreamReader,
@@ -3728,6 +3767,19 @@ class MixerDaemon:
             return
 
         resp_params = dict(cmd.raw_params) if cmd.raw_params else {}
+        if path.removesuffix("/value") == DIRECT_MONITOR:
+            # Never enqueue an enable for a later device or transport.
+            if (self._direct_router is None or self._native_busy or self.hw_paused
+                    or not self._hw_online or cmd.value not in ("on", "off")):
+                self._send_engine_error(client, path, "Direct monitoring unavailable", resp_params)
+                return
+            ok = self._direct_router.set_direct_monitor(cmd.value == "on")
+            self._publish_direct_monitor()
+            if not ok:
+                self._send_engine_error(client, path, "Direct monitoring change failed", resp_params)
+            elif resp_params:
+                self._send_response(client, path, cmd.value, resp_params)
+            return
         # /Sleep is a per-connection meter-consumer hint (Console), never
         # mixer state: it does not dirty the session or reach the tree,
         # so it is handled before the native-mode guards refuse console state
@@ -4744,8 +4796,6 @@ class PanelObserver(MixerDaemon):
                          metering=ReadbackMeter(table), software_only=True,
                          sessions_dir=scratch / "sessions", presets_dir=scratch / "presets")
         state.add_runtime_property("/devices/0/PanelReadOnly", {"type": "bool", "value": True})
-        state.add_runtime_property("/devices/0/DirectMonitor",
-                                   {"type": "string", "value": "unknown", "readonly": True})
         # The Twin map has a physical HP encoder but no software knob. Give
         # _sync_level_readback a dB destination only on this read-only tree.
         hp = self.topology.output_index("hp", 0)
@@ -4828,7 +4878,7 @@ class PanelObserver(MixerDaemon):
     def _sync_front_panel(self, rb, last_rb, preamps):
         # The isolated driver exports the decoded selection, without the
         # whole readback block. CUE 1 carries headphone focus in Console.
-        self._push_if_present("/devices/0/DirectMonitor", rb.get("direct_monitor", "unknown"),
+        self._push_if_present(DIRECT_MONITOR, rb.get("direct_monitor", "unknown"),
                               force=not last_rb)
         focus = rb["front_panel_focus"]
         for index, inp in enumerate(preamps):
@@ -5020,10 +5070,9 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
                         help="With --native-plugin-bundles: offer every built bundle, not "
                              "only the plug-ins on device_maps/native_known_good.json")
     parser.add_argument("--preserve-hardware", action="store_true",
-                        help="Attach to a running Apollo without the init "
-                             "sequence: publish what the hardware reports "
-                             "and write nothing until a client changes "
-                             "something (a reconnect re-inits as usual)")
+                        help="On initial attach without saved state skip the "
+                             "init sequence. The input mix is still applied, "
+                             "with direct monitoring off on supported models.")
     parser.add_argument("--no-metering", action="store_true",
                         help="Do not open a meter source (PipeWire/ALSA "
                              "capture or readback); meters read silence")

@@ -1124,6 +1124,13 @@ impl Store {
         self.writer.send_now(&self.model, sink_of(&self.sink, &self.handle), command);
     }
 
+    /// Ask for a device setting without local echo, undo or replay. Its
+    /// displayed value changes only with an update from the mixer.
+    pub fn request_setting(&mut self, property: &str, value: impl Into<Value>) {
+        let command = Command::set(property, &value.into(), false);
+        self.writer.send_now(&self.model, sink_of(&self.sink, &self.handle), command);
+    }
+
     /// Runs a session command (load, save, new, …) through the writer gate. Loads move the
     /// local `/Session` value at once, like any `commit`.
     pub fn session(&mut self, command: &SessionCommand) {

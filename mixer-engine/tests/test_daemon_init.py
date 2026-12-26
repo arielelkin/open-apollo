@@ -38,6 +38,42 @@ def daemon(router, tree):
     return MixerDaemon(tree, router)
 
 
+@pytest.mark.parametrize("preserve", (True, False))
+def test_direct_monitor_runtime(tree, preserve):
+    from test_router_models import monitor_router
+    from ua_mixer_daemon import DIRECT_AVAILABLE, DIRECT_MONITOR, Command
+
+    router, backend = monitor_router(tree)
+    d = MixerDaemon(tree, router, preserve_hardware=preserve)
+    c = FakeClient()
+    path = DIRECT_MONITOR + "/value"
+
+    def request(value):
+        d._dispatch_cmd(c, Command("set", path, value, raw_params={"func_id": "1"}))
+        return c.messages()[-1]
+
+    assert tree.get_value(path) == "off"
+    assert tree.get_value(DIRECT_AVAILABLE + "/value") is True
+    assert "error" in request(1)
+    assert request("on")["data"] == tree.get_value(path) == "on"
+    assert path not in tree._dirty
+    d._on_device_paused()
+    backend.clear()
+    assert tree.get_value(path) == "unknown"
+    assert "error" in request("on") and not backend.bus_params
+    d._on_device_resumed()
+    assert tree.get_value(path) == "off"
+    assert request("on")["data"] == "on"
+    backend.input_strips_live = lambda count: False
+    d._poll_driver_rate(force=True)
+    assert tree.get_value(path) == "unknown" and "error" in request("on")
+    backend.input_strips_live = lambda count: True
+    d._poll_driver_rate(force=True)
+    assert tree.get_value(path) == "off"
+    d._device_lost(1.0)
+    assert tree.get_value(path) == "unknown" and "error" in request("on")
+
+
 def mon_level_calls(backend):
     return [c for c in backend.mixer_params if c[:3] == (2, 1, 0x01)]
 

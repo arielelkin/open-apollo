@@ -197,6 +197,12 @@ UA_FEAT_BUS_SOLO_FLAG = 1 << 11
 # ABI 1.2: the first four reserved words of struct ua_system_info carry
 # pcie_link_speed, pcie_link_width, clock_src_mask and fw_rate_mask
 UA_FEAT_SYSINFO_EXT = 1 << 12
+UA_FEAT_PLUGIN_CAPS = 1 << 13
+_PLUGIN_CAPS = struct.Struct("<IIQ6I24x")  # struct ua_plugin_caps
+UA_IOCTL_GET_PLUGIN_CAPS = _IOR(UA_IOCTL_MAGIC, 0x07, _PLUGIN_CAPS.size)
+UA_PLUGIN_STATE_DSPS_CONNECTED = 1 << 1
+UA_PLUGIN_STATE_AUDIO_CONNECTED = 1 << 3
+UA_PLUGIN_STATE_STRIPS = 1 << 5
 
 # struct ua_system_info (ABI 1.x, 148 bytes): the first 12 u32, the 16-byte
 # serial, 13 more u32 and reserved[8].  Field names in order.
@@ -2403,6 +2409,25 @@ class HardwareBackend:
             'ascii', 'replace').strip()
         return info
 
+    def input_strips_live(self, num_dsps: int) -> bool:
+        """Read the driver's live-strip flag without requiring plug-in hosting."""
+        if self.fd < 0 or not self.has_feature(UA_FEAT_PLUGIN_CAPS):
+            return False
+        try:
+            raw = fcntl.ioctl(self.fd, UA_IOCTL_GET_PLUGIN_CAPS,
+                              bytes(_PLUGIN_CAPS.size))
+            size, state, _, count, rings, _, owned, quarantined, _ = \
+                _PLUGIN_CAPS.unpack(raw)
+        except (OSError, struct.error):
+            return False
+        required = (UA_PLUGIN_STATE_DSPS_CONNECTED |
+                    UA_PLUGIN_STATE_AUDIO_CONNECTED | UA_PLUGIN_STATE_STRIPS)
+        # The validated layout uses DSP 1 for the input strips and DSP 0
+        # for the mix. These flags describe driver state, not audio readback.
+        return (size == _PLUGIN_CAPS.size and count == num_dsps and
+                state & required == required and rings & 3 == 3 and
+                owned & 2 == 2 and not quarantined)
+
     def get_clock_sources(self) -> list | None:
         """The device's clock-source menu (UA_IOCTL_GET_CLOCK_SOURCES) as
         [(value, name, named_by_device), ...], Internal first.  None
@@ -2598,6 +2623,15 @@ _RE_GLOBAL = re.compile(
     r'^/(SampleRate|ClockSource|PostFaderMetering)/value$')
 
 
+# Ordinary PCIe sessions with a verified 48 kHz analog strip layout
+# (driver/ua_strips.c). Device type, public type, DSP count, analog buses.
+# The Twin MkII's isolated session has its own driver contract.
+_DIRECT_MONITOR_MODELS = {
+    "apollo-x4": (0x1F, 0x1A, 4, (0, 1, 2, 3)),
+    "apollo-twin-x-gen-2": (0x3B, 0x25, 2, (0, 1)),
+}
+
+
 class HardwareRouter:
     """Routes control path changes to appropriate hardware writes.
 
@@ -2666,6 +2700,7 @@ class HardwareRouter:
         # Direct-output signals in use: input tree index -> signal index
         # (CMxMixer::AllocateDirectOutputSignal)
         self._direct_out_signals: dict[int, int] = {}
+        self.reset_direct_monitor()
         self._sync_driver_state()
 
     def set_model_data(self, desc: dict | None):
@@ -2679,6 +2714,104 @@ class HardwareRouter:
 
     def _model_flag(self, key, default=None):
         return self.model_data.get(key, default) if self.model_data else default
+
+    def reset_direct_monitor(self):
+        """Forget the device session without writing to a lost or paused unit."""
+        self._direct_monitor_buses = ()
+        self._direct_monitor_admitted = False
+        self.direct_monitor_supported = False
+        self.direct_monitor_enabled = False
+
+    def configure_direct_monitor(self) -> bool:
+        """Start a new session with the direct mix off, regardless of saved state."""
+        self.reset_direct_monitor()
+        return self.refresh_direct_monitor()
+
+    def _direct_monitor_ready(self) -> bool:
+        profile = _DIRECT_MONITOR_MODELS.get(self.model.slug)
+        if (not profile or not self.model_data or self.paused or
+                not self.backend.connected or self.gate_unknown_kind() or
+                not self._has_feature(UA_FEAT_BUS_PARAM_SIDE) or
+                not self._has_feature(UA_FEAT_SYSTEM_INFO) or
+                not self._has_feature(UA_FEAT_PLUGIN_CAPS)):
+            return False
+        device, public, dsps, buses = profile
+        info = self.backend.get_system_info()
+        if isinstance(info, dict) and (info.get("device_type") != device or
+                info.get("public_type") != public or info.get("num_dsps") != dsps):
+            return False
+        # Neither the router's x4 fallback nor a mismatched --device-map
+        # authorizes writes. Check both the descriptor and the actual tree.
+        if (not self.model_data.get("model") or
+                self._tree_value("/devices/0/DeviceName/value") != self.model_data["model"]):
+            return False
+        table = self._input_buses()
+        for ch, bus in enumerate(buses):
+            name = f"ANALOG {ch + 1}"
+            if (self._tree_value(f"{IN_BASE}/{ch}/Name/value") != name or
+                    self._input_bus_overrides.get(name) != bus or
+                    self._input_bus(ch) != bus or table.count(bus) != 1):
+                return False
+        # Gate saved faders even if the first system-info read is too
+        # early. Never enable the mix until the device and strips agree.
+        self._direct_monitor_buses = buses
+        live = getattr(self.backend, "input_strips_live", None)
+        return (isinstance(info, dict) and bool(info.get("connected")) and
+                info.get("sample_rate") == 48000 and callable(live) and live(dsps) is True)
+
+    def refresh_direct_monitor(self) -> bool:
+        """Pick up strips that came online after attach or a rate change."""
+        if not self._direct_monitor_ready():
+            if self.direct_monitor_enabled:
+                self._silence_direct_monitor()
+            self.direct_monitor_supported = self.direct_monitor_enabled = False
+        elif not self.direct_monitor_supported:
+            self._direct_monitor_admitted = True
+            self.direct_monitor_supported = self._silence_direct_monitor()
+        return self.direct_monitor_supported
+
+    def _silence_direct_monitor(self) -> bool:
+        self.direct_monitor_enabled = False
+        if not self._direct_monitor_admitted or self.paused or not self.backend.connected:
+            return False
+        ok = True
+        for bus in self._direct_monitor_buses:
+            # Even after a failure, try every remaining input and side.
+            ok = self.backend.set_bus_fader(bus, 0.0, 0.0, 0.0) and ok
+        return ok
+
+    def set_direct_monitor(self, enabled: bool) -> bool:
+        """Change only the analog control-room sends for this device session."""
+        if type(enabled) is not bool:
+            return False
+        if enabled:
+            if not self.direct_monitor_supported or not self.refresh_direct_monitor():
+                return False
+            self.direct_monitor_enabled = True
+            try:
+                if self._handle_solo_recalc(direct_only=True):
+                    return True
+            except (TypeError, ValueError, OverflowError):
+                log.warning("Invalid strip value while enabling direct monitoring")
+        # Roll a partial enable back to silence. A failed off write means
+        # the hardware state is unknown, so withdraw the capability.
+        self.direct_monitor_supported = self._silence_direct_monitor() and self.direct_monitor_supported
+        return not enabled and self.direct_monitor_supported
+
+    def _write_input_mix(self, bus: int, linear: float | None, left: float,
+                         right: float, solo_mute: bool = False) -> bool:
+        """Gate sub 0 only, including pan, linked partners and solo replays."""
+        if bus in self._direct_monitor_buses:
+            if not self.direct_monitor_enabled or not self.direct_monitor_supported:
+                if not self._direct_monitor_admitted or self.paused or not self.backend.connected:
+                    return False
+                return self.backend.set_bus_fader(bus, 0.0, 0.0, 0.0)
+            if not (math.isfinite(left) and math.isfinite(right)):
+                return False
+        if linear is None:
+            return self.backend.set_bus_pan(bus, left, right)
+        kw = {"solo_mute": True} if solo_mute else {}
+        return self.backend.set_bus_fader(bus, linear, left, right, **kw)
 
     def _sync_driver_state(self):
         """Read current rate/clock from driver and update state tree.
@@ -3259,7 +3392,7 @@ class HardwareRouter:
             f"/devices/0/inputs/{i}/Solo/value"))
             for i in range(len(self._input_buses())))
 
-    def _handle_solo_recalc(self):
+    def _handle_solo_recalc(self, *, direct_only: bool = False) -> bool:
         """Recalculate all bus gains based on solo state.
 
         When any channel is soloed, only soloed channels are audible —
@@ -3275,9 +3408,12 @@ class HardwareRouter:
         solo, and /RemoteSolo (a remote surface holding the solo) engages
         the solo rule like a soloed channel does, without exempting any
         channel itself.  Mute still wins over every exemption.
+
+        A direct monitor toggle observes every solo, but only writes the
+        analog inputs' sub 0 coefficients and checks both sides for errors.
         """
         if not self.state_tree:
-            return
+            return False
 
         any_solo = False
         channels = []
@@ -3304,6 +3440,8 @@ class HardwareRouter:
 
         solo_flag = any_solo and self._has_feature(UA_FEAT_BUS_SOLO_FLAG)
         for i, bus, soloed, fader_db, muted in channels:
+            if direct_only and bus not in self._direct_monitor_buses:
+                continue
             if self._pair_follower(i):
                 # A linked pair's right half: the leader writes its bus
                 # (main mix with Pan2, and the leader's sends)
@@ -3313,34 +3451,30 @@ class HardwareRouter:
                 db = -144.0 if (muted or (any_solo and not soloed)) \
                     else fader_db
                 self._write_talkback(bus, self._talkback_coeff(db))
-            elif not muted and any_solo and not soloed and solo_flag:
-                # Muted by a solo (not by its own Mute): the driver applies
-                # the kext's negated pair rule to the live coefficients, so
-                # these are the unmuted values plus the flag.
+                continue
+            silenced = muted or (any_solo and not soloed)
+            # With the driver's solo flag send the live values. An explicit
+            # mute or a closed direct-monitor gate must always use zeros.
+            flagged = not muted and not soloed and solo_flag
+            zero = silenced and not flagged
+            if zero:
+                ok = self._write_input_mix(bus, 0.0, 0.0, 0.0)
+            else:
                 pan = self._get_input_pan(i)
-                self.backend.set_bus_fader(
+                ok = self._write_input_mix(
                     bus, encode_input_fader(fader_db),
                     encode_mix_coeff(fader_db, pan),
-                    encode_mix_coeff_r(fader_db, pan), solo_mute=True)
-                self._write_partner_bus(i, fader_db, False, solo_mute=True)
-                self._write_post_fader_sends(i, bus, fader_db, True)
-            elif muted or (any_solo and not soloed):
-                self.backend.set_bus_fader(bus, 0.0, 0.0, 0.0)
-                self._write_partner_bus(i, fader_db, True)
-                self._write_post_fader_sends(i, bus, fader_db, True)
-            else:
-                # sub 0 is fader x pan; it must carry the pan too, or the
-                # recalculation would drop a panned channel to centre.
-                pan = self._get_input_pan(i)
-                mix = encode_mix_coeff(fader_db, pan)
-                mix_r = encode_mix_coeff_r(fader_db, pan)
-                self.backend.set_bus_fader(bus, encode_input_fader(fader_db),
-                                           mix, mix_r)
-                self._write_partner_bus(i, fader_db, False)
-                self._write_post_fader_sends(i, bus, fader_db, False)
+                    encode_mix_coeff_r(fader_db, pan), solo_mute=flagged)
+            if direct_only and not ok:
+                return False
+            ok = self._write_partner_bus(i, fader_db, zero, solo_mute=flagged)
+            if direct_only and not ok:
+                return False
+            if not direct_only:
+                self._write_post_fader_sends(i, bus, fader_db, silenced)
 
-        log.info("Solo recalc: any_solo=%s, %d channels updated",
-                 any_solo, len(channels))
+        log.info("Solo recalc: any_solo=%s, direct_only=%s", any_solo, direct_only)
+        return True
 
     # ── Preamp controls (ARM path) ────────────────────────────────
 
@@ -3530,15 +3664,14 @@ class HardwareRouter:
                 log.info("HW BUS: input[%d].Fader = %.1f dB held (%s)", ch,
                          db, "muted" if muted else "silenced by a solo")
                 if solo_muted and self._has_feature(UA_FEAT_BUS_SOLO_FLAG):
-                    self.backend.set_bus_fader(bus, linear, mix, mix_r,
-                                               solo_mute=True)
+                    self._write_input_mix(bus, linear, mix, mix_r, solo_mute=True)
                     self._write_partner_bus(ch, db, False, solo_mute=True)
                 self._write_post_fader_sends(ch, bus, db, True)
                 return
             log.info("HW BUS: input[%d].Fader = %.1f dB → linear=%.6f "
                      "mix=%.6f/%.6f (L/R) pan=%.2f (bus=0x%04x)",
                      ch, db, linear, mix, mix_r, pan, bus)
-            self.backend.set_bus_fader(bus, linear, mix, mix_r)
+            self._write_input_mix(bus, linear, mix, mix_r)
             self._write_partner_bus(ch, db, False)
             self._write_post_fader_sends(ch, bus, db, muted)
             return
@@ -3551,7 +3684,7 @@ class HardwareRouter:
             if value and value != "0" and value != "false":
                 log.info("HW BUS: input[%d].Mute ON (fader→0.0, bus=0x%04x)",
                          ch, bus)
-                self.backend.set_bus_fader(bus, 0.0, 0.0, 0.0)
+                self._write_input_mix(bus, 0.0, 0.0, 0.0)
                 self._write_partner_bus(ch, 0.0, True)
                 self._write_post_fader_sends(
                     ch, bus, self._get_input_fader_db(ch), True)
@@ -3589,13 +3722,12 @@ class HardwareRouter:
                 log.info("HW BUS: input[%d].%s = %.3f held (%s)", ch, control,
                          pan_f, "muted" if muted else "silenced by a solo")
                 if not muted and self._has_feature(UA_FEAT_BUS_SOLO_FLAG):
-                    self.backend.set_bus_fader(bus, 0.0, mix, mix_r,
-                                               solo_mute=True)
+                    self._write_input_mix(bus, 0.0, mix, mix_r, solo_mute=True)
                 return
             log.info("HW BUS: input[%d].%s = %.3f → mix=%.6f/%.6f (L/R) "
                      "fader=%.1fdB (bus=0x%04x)",
                      ch, control, pan_f, mix, mix_r, fader_db, bus)
-            self.backend.set_bus_pan(bus, mix, mix_r)
+            self._write_input_mix(bus, None, mix, mix_r)
             return
 
         if control == "Solo":
@@ -3984,22 +4116,20 @@ class HardwareRouter:
                              preamp_tapered_to_db(float(value)))
 
     def _write_partner_bus(self, ch: int, fader_db: float, silent: bool,
-                           solo_mute: bool = False):
+                           solo_mute: bool = False) -> bool:
         """Main-mix coefficients of a linked pair's second bus from the
         leader `ch`: the leader's level with its Pan2 position."""
         partner = self._pair_partner(ch)
         if partner is None:
-            return
+            return True
         pbus = self._input_bus(partner)
         pan2 = self._float(self._tree_value(f"{IN_BASE}/{ch}/Pan2/value"),
                            0.0)
         if silent:
-            self.backend.set_bus_fader(pbus, 0.0, 0.0, 0.0)
-            return
-        kw = {"solo_mute": True} if solo_mute else {}
-        self.backend.set_bus_fader(pbus, encode_input_fader(fader_db),
-                                   encode_mix_coeff(fader_db, pan2),
-                                   encode_mix_coeff_r(fader_db, pan2), **kw)
+            return self._write_input_mix(pbus, 0.0, 0.0, 0.0)
+        return self._write_input_mix(
+            pbus, encode_input_fader(fader_db), encode_mix_coeff(fader_db, pan2),
+            encode_mix_coeff_r(fader_db, pan2), solo_mute=solo_mute)
 
     # ── Bus send controls (SEL130 bus param path) ──────────────────
 

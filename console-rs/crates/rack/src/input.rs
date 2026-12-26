@@ -35,6 +35,8 @@ pub enum Control {
     MonitorLevel,
     MonitorMono,
     MonitorMute,
+    /// Requested analog input mix to MON for this device session.
+    DirectMonitor(bool),
     /// Control-room SOURCE: 0 = MONITOR, n = CUE n (`outputs/MON/MixInSource`).
     CrSource(u8),
 

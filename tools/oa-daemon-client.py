@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Tiny client for the open-apollo mixer daemon (stdlib only), for titan tests.
+"""Command-line client for the open-apollo mixer daemon (stdlib only).
 
     oa-daemon-client.py panel [--watch] [--json]    list preamps and monitor levels (port 4710)
     oa-daemon-client.py panel --meters --watch       display input and output bars
+    oa-daemon-client.py direct [status|on|off]       direct monitoring for this session
     oa-daemon-client.py monitor --socket PATH level DB   accept a supervised MON level
     oa-daemon-client.py monitor --socket PATH mute on    accept a supervised MON mute
     oa-daemon-client.py audio [--jack-libdir LIB] DIR PROGRAM [ARGS ...]   private stereo I/O
@@ -97,9 +98,11 @@ def show(msg) -> str:
 def cmd_request(conn: Conn, args) -> int:
     # One request per connection. The daemon can also send initial values
     # and subscription pushes for the same path without the request tag.
-    setting = args.verb == "set"
+    direct = args.verb == "direct"
+    setting = args.value != "status" if direct else args.verb == "set"
+    verb = "set" if setting else "get"
     suffix = f" {args.value}" if setting else ""
-    conn.send(f"{args.verb} {args.path}?func_id=1{suffix}")
+    conn.send(f"{verb} {args.path}?func_id=1{suffix}")
     for msg in conn.messages(None, args.timeout):
         if not isinstance(msg, dict) or msg.get("path") != args.path:
             continue
@@ -112,6 +115,10 @@ def cmd_request(conn: Conn, args) -> int:
         if "error" in msg or "data" not in msg:
             print(show(msg), file=sys.stdout if setting else sys.stderr)
             return 1
+        if direct:
+            value = msg["data"]
+            print(direct_label(value))
+            return int(value not in ("on", "off") or (setting and value != args.value))
         if setting:
             print(show(msg))
         else:
@@ -148,6 +155,8 @@ def panel_paths(tree, meters=False):
         if reported(tree.get("properties", {}), "AltMonSelection"):
             paths.append("/devices/0/AltMonSelection/value")
         yield "/devices/0", "Front panel", paths
+    elif tree.get("properties", {}).get("DirectMonitorAvailable", {}).get("value") is True:
+        yield "/devices/0", "Mixer", ["/devices/0/DirectMonitor/value"]
 
     for kind in ("inputs", "outputs"):
         for index, row in groups.get(kind, {}).get("children", {}).items():
@@ -193,8 +202,8 @@ def panel_paths(tree, meters=False):
 
 
 def direct_label(value):
-    setting = value.upper() if value in ("on", "off") else "UNKNOWN"
-    return f"Direct monitoring {setting} (analog 1/2 to MON, driver)"
+    setting = value.upper() if value in ("on", "off", "changing") else "UNKNOWN"
+    return f"Direct monitoring {setting} (analog inputs to MON)"
 
 
 def meter_lines(rows, values):
@@ -245,7 +254,8 @@ def meter_lines(rows, values):
 def cmd_panel(conn: Conn, args) -> int:
     meters = getattr(args, "meters", False)
     fields = ("PanelReadOnly,DeviceOnline,Name,IOType,Gain,48V,Pad,LowCut,Phase,HiZ,CRMonitorLevel,Mute,"
-              "DimOn,MixToMono,MeterLevel,Stereo,SelectedOnFront,AltMonSelection,DirectMonitor")
+              "DimOn,MixToMono,MeterLevel,Stereo,SelectedOnFront,AltMonSelection,DirectMonitor,"
+              "DirectMonitorAvailable")
     if meters:
         fields += ",MeterPeakLevel,MeterClip,Clip"
     conn.send("get /devices/0?recursive=1&propfilter=" + fields)
@@ -513,6 +523,9 @@ def main(argv=None) -> int:
     panel.add_argument("--meters", action="store_true", help="show level bars and available peak and clip data")
     panel.add_argument("--watch", action="store_true", help="follow panel changes")
     panel.add_argument("--for", dest="duration", type=float, metavar="SECONDS")
+    direct = sub.add_parser("direct", help="analog inputs to MON for this mixer session")
+    direct.set_defaults(path="/devices/0/DirectMonitor/value")
+    direct.add_argument("value", choices=("status", "on", "off"), nargs="?", default="status")
     mon = sub.add_parser("monitor", help="accept one supervised MON change over a local socket")
     mon.add_argument("--socket", required=True, help="private session socket")
     mon.add_argument("operation", choices=("level", "mute"))
@@ -566,7 +579,7 @@ def main(argv=None) -> int:
             if not -96 <= args.value <= 0 or not (args.value * 2).is_integer():
                 p.error("level expects -96 to 0 dB in half dB increments")
     if args.port is None:
-        args.port = 4710 if args.verb in ("panel", "monitor") else DEFAULT_PORT
+        args.port = 4710 if args.verb in ("panel", "monitor", "direct") else DEFAULT_PORT
     if args.verb == "panel" and args.duration is not None and (not args.watch or args.duration <= 0):
         p.error("panel --for requires --watch and a positive duration")
 
@@ -578,7 +591,7 @@ def main(argv=None) -> int:
         return 2
     with conn.sock:
         try:
-            return {"set": cmd_request, "get": cmd_request,
+            return {"set": cmd_request, "get": cmd_request, "direct": cmd_request,
                     "watch": cmd_watch, "panel": cmd_panel, "monitor": cmd_monitor}[args.verb](conn, args)
         except OSError as error:
             print(f"Connection failed: {error}", file=sys.stderr)

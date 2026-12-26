@@ -7,13 +7,16 @@ and on the map generated for every model.
 """
 
 import json
+import struct
 
 import pytest
 
+import hardware
 from conftest import ENGINE_DIR, FakeBackend
 from hardware import (APOLLO_PREAMP_HW_IDS, MAX_PREAMP_CHANNELS,
                       MONITOR_CHANNEL_TYPE, MONITOR_PARAM,
                       PREAMP_CHANNEL_TYPE, HardwareRouter)
+from model_info import ModelInfo
 from state_tree import StateTree
 from test_generated_device_maps import DEVICES, ROOT, load_generator
 
@@ -358,3 +361,185 @@ def test_single_unit_defaults_keep_the_old_values():
     r.on_set("/devices/0/TOSLinkOutput/value", "S/PDIF")
     r.on_set("/devices/0/TOSLinkOutput/value", "ADAT")
     assert [p[3] for p in be.mixer_params] == [0, 8]
+
+
+# Direct monitoring is a runtime gate on the analog sub-0 coefficients.
+def monitor_router(tree, slug="apollo-x4", device=0x1F, public=0x1A, dsps=4):
+    desc = json.loads((ROOT / "devices" / f"{slug}.json").read_text())
+    be = FakeBackend()
+    be.features = (hardware.UA_FEAT_BUS_PARAM_SIDE | hardware.UA_FEAT_SYSTEM_INFO |
+                   hardware.UA_FEAT_PLUGIN_CAPS)
+    be.system_info = dict(device_type=device, public_type=public, num_dsps=dsps,
+                          sample_rate=48000, connected=1)
+    be.input_strips_live = lambda count: count == dsps
+    r = HardwareRouter(be, tree, model=ModelInfo.from_descriptor(slug, desc))
+    r.set_model_data(desc)
+    return r, be
+
+
+@pytest.mark.parametrize("slug,device,public,dsps,count", [
+    ("apollo-x4", 0x1F, 0x1A, 4, 4),
+    ("apollo-twin-x-gen-2", 0x3B, 0x25, 2, 2),
+    ("apollo-twin-mkii", 0x92, 0x12, 2, 0),
+    ("apollo-x8p", 0x22, 0x16, 6, 0),
+])
+def test_direct_monitor_model_defaults(generated, slug, device, public, dsps, count):
+    r, be = monitor_router(generated[slug][0].state_tree, slug, device, public, dsps)
+    assert r.configure_direct_monitor() is bool(count)
+    assert not r.direct_monitor_enabled
+    assert be.bus_params == be.bus_params_r == [(i, 0, 0.0) for i in range(count)]
+    assert not be.mixer_params and not be.driver_params
+    if not count:
+        assert not r.set_direct_monitor(True)
+        assert not be.bus_params and not be.bus_params_r
+
+
+def test_direct_monitor_requires_positive_capability(tree):
+    r, be = monitor_router(tree)
+    for key, bad in (("public_type", 0), ("device_type", 0x36), ("connected", 0),
+                     ("sample_rate", 96000), ("num_dsps", 2)):
+        saved = be.system_info[key]
+        be.system_info[key] = bad
+        assert not r.configure_direct_monitor()
+        be.system_info[key] = saved
+    be.features ^= hardware.UA_FEAT_BUS_PARAM_SIDE
+    assert not r.configure_direct_monitor()
+    be.features |= hardware.UA_FEAT_BUS_PARAM_SIDE
+    be.input_strips_live = lambda count: False
+    assert not r.configure_direct_monitor()
+    be.input_strips_live = lambda count: True
+    tree.set(f"{IN}/1/Name/value", "VIRTUAL 1")
+    assert not r.configure_direct_monitor()
+    assert not be.bus_params and not be.bus_params_r
+    r.on_set(f"{IN}/0/FaderLevel/value", 0.0)
+    assert be.bus_params[0][2] > 0  # legacy mixer behavior
+
+
+def test_direct_monitor_only_gates_analog_cr(tree):
+    r, be = monitor_router(tree)
+    tree.on_set = r.on_set
+    assert r.configure_direct_monitor()
+    be.features |= hardware.UA_FEAT_BUS_SOLO_FLAG
+    tree.set(f"{IN}/1/Mute/value", True)
+    tree.set(f"{IN}/0/Stereo/value", True)
+    tree.set(f"{IN}/0/sends/0/Gain/value", 0.0)
+    tree.set(f"{IN}/0/FaderLevel/value", -6.0)
+    tree.set(f"{IN}/0/Pan/value", -0.5)
+    tree.set(f"{IN}/0/Pan2/value", 0.75)
+    tree.set(f"{IN}/2/Solo/value", True)
+    tree.set(f"{IN}/2/Solo/value", False)
+    tree.set(f"{IN}/3/Mute/value", True)
+    tree.set(f"{IN}/14/FaderLevel/value", -3.0)
+    for writes in (be.bus_params, be.bus_params_r):
+        assert all(v == 0 for b, s, v in writes if b < 4 and s == 0)
+    assert not any(flag for b, s, _, flag in be.bus_flags if b < 4 and s == 0)
+    assert (0, 3, pytest.approx(hardware.encode_input_fader(-6))) in be.bus_params
+    assert any(v > 0 for b, s, v in be.bus_params if b == 24 and s == 0)
+    be.clear()
+    assert r.set_direct_monitor(True) and r.direct_monitor_enabled
+    for writes, coeff in ((be.bus_params, hardware.encode_mix_coeff),
+                          (be.bus_params_r, hardware.encode_mix_coeff_r)):
+        assert writes == [(0, 0, pytest.approx(coeff(-6, -0.5))),
+                          (1, 0, pytest.approx(coeff(-6, 0.75))),
+                          (2, 0, pytest.approx(coeff(0, 0))), (3, 0, 0)]
+    assert not be.mixer_params and not be.driver_params
+    be.clear()
+    assert r.refresh_direct_monitor() and r.direct_monitor_enabled
+    assert not be.bus_params
+    assert r.set_direct_monitor(False)
+    assert be.bus_params == be.bus_params_r == [(i, 0, 0.0) for i in range(4)]
+    assert tree.get_value(f"{IN}/0/FaderLevel/value") == -6.0
+    assert tree.get_value(f"{IN}/1/Mute/value") is True
+
+
+def test_direct_monitor_solo_and_device_session(tree):
+    r, be = monitor_router(tree)
+    tree.set(f"{IN}/1/Solo/value", True)
+    assert r.configure_direct_monitor()
+    be.clear()
+    assert r.set_direct_monitor(True)
+    assert [v > 0 for _, _, v in be.bus_params] == [False, True, False, False]
+    be.clear()
+    be.system_info["connected"] = 0
+    assert not r.refresh_direct_monitor() and not r.direct_monitor_enabled
+    assert not r.set_direct_monitor(True)
+    assert be.bus_params == be.bus_params_r == [(i, 0, 0.0) for i in range(4)]
+    be.clear()
+    be.system_info["connected"] = 1
+    assert r.refresh_direct_monitor() and not r.direct_monitor_enabled
+    assert be.bus_params == be.bus_params_r == [(i, 0, 0.0) for i in range(4)]
+
+
+@pytest.mark.parametrize("early", ("strips", "disconnected", "no-info"))
+def test_direct_monitor_late_strips_and_rate_change(tree, early):
+    r, be = monitor_router(tree)
+    info = be.system_info.copy()
+    if early == "strips":
+        be.input_strips_live = lambda count: False
+    elif early == "disconnected":
+        be.system_info["connected"] = 0
+    else:
+        be.system_info = None
+    assert not r.configure_direct_monitor()
+    r._handle_solo_recalc()
+    assert not r.set_direct_monitor(True) and not r.set_direct_monitor(False)
+    assert not any(b < 4 and s == 0 for b, s, v in be.bus_params)
+    be.input_strips_live = lambda count: True
+    be.system_info = info
+    assert r.refresh_direct_monitor() and r.set_direct_monitor(True)
+    be.clear()
+    be.system_info["sample_rate"] = 96000
+    assert not r.refresh_direct_monitor() and not r.set_direct_monitor(True)
+    assert be.bus_params == be.bus_params_r == [(i, 0, 0.0) for i in range(4)]
+    be.clear()
+    assert not r.set_direct_monitor(False)  # best effort, no claim of success
+    assert be.bus_params == be.bus_params_r == [(i, 0, 0.0) for i in range(4)]
+    be.system_info["sample_rate"] = 48000
+    assert r.refresh_direct_monitor() and not r.direct_monitor_enabled
+    be.connected = False
+    be.clear()
+    assert not r.set_direct_monitor(False) and not be.bus_params
+
+
+def test_direct_monitor_partial_write_refused(tree):
+    r, be = monitor_router(tree)
+    assert r.configure_direct_monitor()
+    write = be.set_mixer_bus_param
+
+    def reject_right(bus, sub, value, side=0):
+        write(bus, sub, value, side)
+        return not (bus == 1 and side == 1)
+
+    be.set_mixer_bus_param = reject_right
+    assert not r.set_direct_monitor(True)
+    assert not r.direct_monitor_enabled and not r.direct_monitor_supported
+    assert be.bus_params[-4:] == be.bus_params_r[-4:] == [
+        (i, 0, 0.0) for i in range(4)]
+
+
+@pytest.mark.parametrize("pan", [float("nan"), "invalid"])
+def test_direct_monitor_invalid_mix_rolls_back(tree, pan):
+    r, be = monitor_router(tree)
+    assert r.configure_direct_monitor()
+    tree.set(f"{IN}/1/Pan/value", pan)
+    be.clear()
+    assert not r.set_direct_monitor(True)
+    assert not r.direct_monitor_enabled
+    assert be.bus_params[-4:] == be.bus_params_r[-4:] == [
+        (i, 0, 0.0) for i in range(4)]
+
+
+def test_direct_monitor_driver_caps(monkeypatch):
+    be = hardware.HardwareBackend()
+    be.fd = 3
+    be._features = hardware.UA_FEAT_PLUGIN_CAPS
+
+    def caps(fd, request, buf):
+        assert request == hardware.UA_IOCTL_GET_PLUGIN_CAPS and len(buf) == 64
+        return struct.pack("<IIQ6I24x", 64, state, 0, 4, rings, 0, 3, quarantine, 0)
+
+    monkeypatch.setattr(hardware.fcntl, "ioctl", caps)
+    for state, rings, quarantine, live in (
+            (0x2a, 3, 0, True), (0x0a, 3, 0, False),
+            (0x2a, 1, 0, False), (0x2a, 3, 2, False)):
+        assert be.input_strips_live(4) is live

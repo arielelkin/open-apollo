@@ -567,6 +567,33 @@ fn writes_switch_opens_the_engine_connection() {
     });
 }
 
+#[test]
+fn direct_monitor_shared_by_console_and_cli() {
+    let Some(mut r) = Rig::start(&["--live-strips"]) else { return };
+    assert_eq!(r.m.direct_monitor(), Some((false, true)));
+    let action = Action::Tap(mon(Control::DirectMonitor(true)));
+    r.m.apply(&action);
+    // The local client must wait for the mixer, even with WRITES on.
+    assert_eq!(r.m.direct_monitor(), Some((false, true)));
+    pump_until(&mut r.m, "Console enabled direct mix", |m| m.direct_monitor() == Some((true, true)));
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tools/oa-daemon-client.py");
+    for (command, result) in [("status", "ON"), ("off", "OFF")] {
+        let output = std::process::Command::new(std::env::var("OA_TEST_PYTHON").unwrap_or_else(|_| "python3".into()))
+            .arg("-B").arg(&script)
+            .args(["--host", "127.0.0.1", "--port", &r.d.port.to_string(), "direct", command])
+            .output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("monitoring {result}")));
+    }
+    pump_until(&mut r.m, "CLI disabled direct mix", |m| m.direct_monitor() == Some((false, true)));
+    let mut read_only = r.d.console_with(false);
+    assert_eq!(read_only.direct_monitor(), Some((false, false)));
+    let mark = r.d.mark();
+    read_only.apply(&action);
+    settle(&mut read_only, 250);
+    assert!(r.d.hw_since(mark).is_empty());
+}
+
 /// Exercise the generated map through the same controls as the Console.
 /// The first digital input on the Twin must not inherit the x4's third preamp.
 #[test]

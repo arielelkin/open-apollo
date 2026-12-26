@@ -690,6 +690,10 @@ pub trait MixerModel {
     fn monitor_options(&self) -> MonitorOptions {
         MonitorOptions::default()
     }
+    /// (enabled, writable) when the mixer reports an analog direct mix.
+    fn direct_monitor(&self) -> Option<(bool, bool)> {
+        None
+    }
     fn cue_outputs(&self) -> Vec<CueOutput> {
         Vec::new()
     }

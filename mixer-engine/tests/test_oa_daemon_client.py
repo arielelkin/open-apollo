@@ -58,6 +58,28 @@ def run(client, server, *argv):
                         *argv])
 
 
+@pytest.mark.parametrize("operation,reply,success", [
+    ("status", "off", True), ("off", "off", True), ("on", "on", True),
+    ("status", "unknown", False), ("on", "off", False), ("off", "changing", False)])
+def test_direct(client, capsys, operation, reply, success):
+    path = "/devices/0/DirectMonitor/value"
+    srv = Server(lambda c: [{"path": path, "data": "on"},
+                            {"path": path, "data": reply, "parameters": {"func_id": 1}}])
+    assert run(client, srv, "direct", operation) == (0 if success else 1)
+    assert f"Direct monitoring {reply.upper()}" in capsys.readouterr().out
+    expected = f"get {path}?func_id=1" if operation == "status" else f"set {path}?func_id=1 {operation}"
+    assert srv.commands == [expected]
+
+
+def test_direct_row_requires_capability(client):
+    tree = {"children": {}, "properties": {"DirectMonitor": {"value": "unknown"},
+                                          "AltMonSelection": {"value": 0}}}
+    assert not list(client.panel_paths(tree))
+    tree["properties"]["DirectMonitorAvailable"] = {"value": True}
+    assert list(client.panel_paths(tree)) == [
+        ("/devices/0", "Mixer", ["/devices/0/DirectMonitor/value"])]
+
+
 def test_get_prints_the_value(client, capsys):
     srv = Server(lambda c: [{"path": "/a/b", "data": 0},
                             {"path": "/a/b", "data": -6.5, "parameters": {"func_id": 1}}])

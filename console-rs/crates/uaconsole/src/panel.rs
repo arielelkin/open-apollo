@@ -159,6 +159,7 @@ pub fn draw(ui: &mut Ui, mixer: &EngineMixer) {
     let (setting, tint) = match direct {
         Some("off") => ("OFF", GREEN),
         Some("on") => ("ON", AMBER),
+        Some("changing") => ("CHANGING", AMBER),
         _ => ("UNKNOWN", DIM),
     };
     readout(ui, 494.0, 343.0, 412.0, "Direct monitoring · 1/2 to MON (driver)", setting, tint);

@@ -295,6 +295,8 @@ def main():
     parser.add_argument("--refuse-clock", action="append", default=[])
     parser.add_argument("--external-locks", action="store_true")
     parser.add_argument("--stereo-sends", action="store_true")
+    parser.add_argument("--live-strips", action="store_true",
+                        help="report a 48 kHz x4 with live input strips")
     parser.add_argument("--catalogue", type=Path,
                         help="overlay this ua-catalogue folder (a synthetic "
                              "one for browser tests; see ua_catalogue.py)")
@@ -363,6 +365,12 @@ def main():
         publish_native_slots(state)
     backend = RecordingBackend(log, args.refuse_rate, args.refuse_clock,
                                args.readback)
+    if args.live_strips:
+        backend.has_feature = lambda bit: bit in (hardware.UA_FEAT_PLUGIN_CAPS,
+            hardware.UA_FEAT_SYSTEM_INFO, hardware.UA_FEAT_BUS_PARAM_SIDE)
+        backend.input_strips_live = lambda count: count == 4
+        backend.get_system_info = lambda: dict(device_type=0x1F, public_type=0x1A,
+            num_dsps=4, sample_rate=backend.driver_values[DRIVER_PARAM_SAMPLE_RATE], connected=1)
     router = HardwareRouter(backend, state, stereo_sends=args.stereo_sends,
                             input_buses=descriptor_input_buses(model),
                             model=descriptor_model(model))

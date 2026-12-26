@@ -894,6 +894,20 @@ impl MixerModel for EngineMixer {
         self.surface_monitor_options()
     }
 
+    fn direct_monitor(&self) -> Option<(bool, bool)> {
+        if self.store.status() != &ua_engine::Status::Live || self.panel_offline() {
+            return None;
+        }
+        let enabled = match self.str_at("/devices/0/DirectMonitor")? {
+            "on" => true,
+            "off" => false,
+            _ => return None,
+        };
+        let writable = !self.panel_locked() && self.store.writer().writes_enabled
+            && self.bool_at("/devices/0/DirectMonitorAvailable") == Some(true);
+        Some((enabled, writable))
+    }
+
     fn cue_outputs(&self) -> Vec<CueOutput> {
         self.surface_cues()
     }
@@ -1000,6 +1014,12 @@ impl MixerModel for EngineMixer {
             {
                 self.store.set_engine_writes(true);
                 self.panel = PanelMode::Normal;
+            }
+            return;
+        }
+        if let Action::Tap(ControlId { control: Control::DirectMonitor(on), .. }) = action {
+            if self.direct_monitor() == Some((!*on, true)) {
+                self.store.request_setting("/devices/0/DirectMonitor", if *on { "on" } else { "off" });
             }
             return;
         }

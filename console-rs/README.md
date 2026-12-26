@@ -12,6 +12,26 @@ The full mixer uses artwork from your own UAD Console installation.
 See [Where the art comes from](#where-the-art-comes-from). The built-in front panel
 works without that installation.
 
+## Direct monitoring · Beta
+
+The shared mixer starts each supported device session with direct monitoring
+off. **DIRECT MON** in Console's monitor column controls the analog inputs
+to MON. Turning it off leaves recording, DAW playback and your channel mix
+intact. It stays off on a new connection, including `--preserve-hardware`.
+DAW software monitoring is separate.
+
+```sh
+python3 tools/oa-daemon-client.py direct
+python3 tools/oa-daemon-client.py direct on
+python3 tools/oa-daemon-client.py direct off
+```
+
+The x4 and Twin X Gen 2 Duo use the existing strip faders at 48 kHz when
+the device map and driver report compatible live strips. The switch
+requires Console writes enabled. The mixer reports its configuration.
+These paths have software coverage and await physical verification.
+Other models retain their existing routing when capability is unknown.
+
 ## Twin MkII DUO front panel · Beta
 
 For the [Twin MkII DUO observer](../driver/TWIN-MKII.md#inspecting-the-front-panel-from-linux),
@@ -19,7 +39,7 @@ start the observer on the same host and point the existing Console at its port.
 
 The front panel shows direct monitoring independently of MON mute. **OFF**
 means the driver configured zero sends from analog inputs 1 and 2 to MON.
-**ON** means it retained the original direct mix at the operator's request.
+**ON** means it accepted the operator's request to centre both inputs.
 **UNKNOWN** means no current setting is available. The readout excludes
 headphones and software monitoring in recording applications.
 
