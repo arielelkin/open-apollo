@@ -1,0 +1,142 @@
+use super::*;
+
+const INPUT: &str = "/devices/0/inputs/1";
+
+#[test]
+fn late_input_metadata_cannot_undo_link_after_its_echo_hold() {
+    let mut store = Store::new();
+    let stereo = format!("{INPUT}/Stereo");
+    store.model.set_value(&stereo, false.into());
+    let sent = store.revision();
+    let stale = store.tree().node_json(INPUT);
+    store.commit(&stereo, true);
+    store.apply([(stereo.clone(), true.into())]);
+    store.release_holds(Instant::now() + Duration::from_secs(1));
+    assert!(store.model.holds.is_empty());
+    let linked = store.revision();
+    store.apply_subtree(INPUT, sent, &stale);
+    assert_eq!(store.value(&stereo), Some(&Value::Bool(true)));
+    assert_eq!(store.revision(), linked);
+    assert_eq!(store.node_revision(), 0);
+    assert!(store.refresh_due.contains_key(INPUT));
+    let mut fresh = store.tree().node_json(INPUT);
+    fresh["properties"]["Stereo"]["enabled"] = true.into();
+    store.apply_subtree(INPUT, linked, &fresh);
+    assert_eq!(store.meta(&stereo).unwrap().enabled, Some(true));
+    assert_eq!(store.node_revision(), 1);
+}
+
+#[test]
+fn merge_metadata_without_losing_new_pushes_or_local_values() {
+    let mut store = Store::new();
+    let gain = format!("{INPUT}/Gain");
+    let hidden = format!("{INPUT}/Hidden");
+    let held = format!("{INPUT}/HeldGain");
+    let obsolete = format!("{INPUT}/effects/0/parameters/3/StepValue");
+    let removed = format!("{INPUT}/effects/0/parameters/4/StepValue");
+    let mute = format!("{INPUT}/Mute");
+    let name = format!("{INPUT}/Name");
+    store.commit(&mute, true);
+    store.commit(&held, 22.0);
+    store.commit(&obsolete, 10.0);
+    let sent = store.revision();
+    store.commit(&removed, 11.0);
+    store.apply([(obsolete.clone(), 8.0.into()), (removed.clone(), 7.0.into())]);
+    store.apply([(gain.clone(), 32.0.into()), (hidden.clone(), true.into())]);
+    let reply = serde_json::json!({"properties": {
+        "Gain": {"value": 21.0, "enabled": false}, "Mute": {"value": false}, "Name": {"value": "Line"}
+    }});
+    store.apply_subtree(INPUT, sent, &reply);
+    assert_eq!(store.value(&mute), Some(&Value::Bool(true)));
+    assert_eq!(store.value(&gain), Some(&Value::Number(32.0)));
+    assert_eq!(store.meta(&gain).unwrap().enabled, Some(false));
+    assert_eq!(store.value(&hidden), Some(&Value::Bool(true)));
+    assert_eq!(store.value(&held), Some(&Value::Number(22.0)));
+    assert!(!store.tree().has_property(&obsolete));
+    assert!(!store.tree().has_property(&removed));
+    store.release_holds(Instant::now() + SLOW_ECHO_CAP);
+    assert!(!store.tree().has_property(&obsolete));
+    assert!(!store.tree().has_property(&removed));
+    assert_eq!(store.value(&name).and_then(Value::as_str), Some("Line"));
+}
+
+#[test]
+fn a_replacement_slot_does_not_inherit_the_previous_parameter_drag() {
+    let slot = format!("{INPUT}/effects/0");
+    let id = format!("{slot}/EffectInstance");
+    let param = format!("{slot}/parameters/3/StepValue");
+    for (pushed, replaced) in [(true, true), (false, true), (false, false)] {
+        let mut store = Store::new();
+        store.apply([(id.clone(), 1.0.into()), (param.clone(), 4.0.into())]);
+        let mut fresh = store.tree().node_json(&slot);
+        store.commit(&param, 10.0);
+        store.apply([(param.clone(), 8.0.into())]); // queued echo from the old drag
+        if replaced {
+            fresh["properties"]["EffectInstance"]["value"] = 2.into();
+        }
+        if pushed {
+            store.apply([(id.clone(), 2.0.into())]);
+        }
+        store.apply_subtree(&slot, store.revision(), &fresh);
+        if replaced {
+            assert_eq!(store.value(&param), Some(&Value::Number(4.0)));
+            store.release_holds(Instant::now() + SLOW_ECHO_CAP);
+            assert_eq!(store.value(&param), Some(&Value::Number(4.0)));
+        } else {
+            assert_eq!(store.value(&param), Some(&Value::Number(10.0)));
+        }
+    }
+}
+
+#[test]
+fn completing_a_slot_load_invalidates_the_loading_reply() {
+    let mut store = Store::new();
+    let slot = format!("{INPUT}/effects/0");
+    let name = format!("{slot}/EffectName");
+    let status = format!("{slot}/Status");
+    store.apply([(name.clone(), "Current".into()), (status.clone(), "Loading".into())]);
+    let sent = store.revision();
+    let mut stale = store.tree().node_json(INPUT);
+    stale["children"]["effects"]["children"]["0"]["properties"]["EffectName"]["value"] = "Old".into();
+    store.apply([(status.clone(), "".into())]);
+    store.apply_subtree(INPUT, sent, &stale);
+    assert_eq!(store.value(&name).and_then(Value::as_str), Some("Current"));
+    assert_eq!(store.value(&status).and_then(Value::as_str), Some(""));
+    assert!(store.refresh_due.contains_key(INPUT));
+}
+
+#[test]
+fn overlapping_gets_wait_without_blocking_disjoint_inputs() {
+    let mut tree = Tree::new();
+    tree.set_value(&format!("{INPUT}/Stereo"), false.into());
+    let server = crate::MockEngine::start(tree, crate::MockOptions::default()).unwrap();
+    let mut store = Store::new();
+    store.connect(server.endpoint(), crate::Options::default());
+    let end = Instant::now() + Duration::from_secs(5);
+    while store.status != Status::Live {
+        assert!(Instant::now() < end);
+        store.drain();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(store.refresh(INPUT));
+    store.poll_refresh(Instant::now());
+    assert!(store.refresh_busy("/devices/0/inputs"));
+    assert!(store.refresh_busy(INPUT));
+    assert!(store.refresh_busy(&format!("{INPUT}/effects/0")));
+    assert!(!store.refresh_busy("/devices/0/inputs/10"));
+    assert!(store.refresh(INPUT));
+    assert!(store.refresh(INPUT));
+    assert_eq!(store.refresh_due.len(), 1);
+    assert!(store.next_deadline().unwrap() > store.refresh_due[INPUT]);
+    while !store.refresh_inflight.is_empty() || !store.refresh_due.is_empty() {
+        assert!(Instant::now() < end);
+        store.drain();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(store.node_revision(), 2);
+    assert!(server.write_commands().is_empty());
+    assert!(store.refresh(INPUT));
+    store.poll_refresh(Instant::now());
+    store.install(Tree::new(), SnapshotInfo::default());
+    assert!(store.refresh_inflight.is_empty() && store.refresh_due.is_empty());
+}

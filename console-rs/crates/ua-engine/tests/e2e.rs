@@ -239,6 +239,11 @@ fn reconnects_and_reloads() {
     let multi = || server.received_commands().iter().filter(|c| *c == "subscribe mode=multi").count();
     wait_until("initial multi subscription", T, || multi() >= 1);
     assert_eq!(multi(), 1);
+    // Keep an old edit under echo hold through the reconnect. It must
+    // not hide a push belonging to the newly installed tree.
+    let name = "/devices/0/inputs/0/Name";
+    store.set_echo_hold(T * 4);
+    store.commit(name, "Old edit");
     server.drop_clients();
     drain_until(&mut store, "drop noticed", T, |s| *s.status() != Status::Live);
     assert!(
@@ -252,6 +257,19 @@ fn reconnects_and_reloads() {
     assert_eq!(store.connection().unwrap().counters().connects, 2);
     assert_eq!(store.tree_revision(), tree_rev + 1);
     assert!(store.subscribed_paths().len() > 3000);
+    let value_path = format!("{name}/value");
+    wait_until("name subscribed on the new connection", T, || {
+        server
+            .received_commands()
+            .iter()
+            .rev()
+            .take_while(|c| *c != "subscribe mode=multi")
+            .any(|c| c.starts_with("subscribe {") && c.contains(&value_path))
+    });
+    server.push(name, "New push");
+    drain_until(&mut store, "new tree accepts pushes immediately", T, |s| {
+        s.value(name).and_then(Value::as_str) == Some("New push")
+    });
 }
 
 #[test]
