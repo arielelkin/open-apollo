@@ -93,7 +93,7 @@ def state():
 
 @pytest.mark.parametrize("key,value", [
     ("monitor_mute", False), ("monitor_level_raw", 1), ("altmon_selection", 1),
-    ("direct_monitor", "unknown"),
+    ("direct_monitor", "unknown"), ("direct_monitor", "on"), ("direct_monitor", "changing"),
     ("monitor_mono", True), ("monitor_dim", True), ("talkback_active", True),
     ("preamp_0_hiz", True), ("preamp_1_link", True), ("preamp_0_link", True),
     ("preamp_0_micline", False), ("preamp_1_micline", False),
@@ -102,6 +102,32 @@ def state():
 def test_bad_initial_panel(key, value):
     with pytest.raises(ValueError):
         audio.validate_panel({**state(), key: value}, initial=True)
+
+
+def test_direct_only_during_h5():
+    for value in ("on", "changing"):
+        sample = dict(state(), direct_monitor=value)
+        with pytest.raises(ValueError):
+            audio.validate_panel(sample)
+        with pytest.raises(ValueError):
+            audio.validate_panel(sample, initial=True, h5=True)
+        audio.validate_panel(sample, h5=True)
+    with pytest.raises(ValueError):
+        audio.validate_panel(dict(sample, monitor_mute=False), h5=True)
+
+
+@pytest.mark.parametrize("owner", ["desktop", "h5"])
+def test_desktop_pipe_lifetime(owner):
+    r, w = os.pipe()
+    with os.fdopen(r) as reader:
+        with os.fdopen(w, "wb", buffering=0) as writer:
+            audio.check_owner(owner, reader.fileno())
+            writer.write(b"x")
+            with pytest.raises(ValueError):
+                audio.check_owner(owner, reader.fileno())
+            assert os.read(r, 1) == b"x"
+        with pytest.raises(ValueError):
+            audio.check_owner(owner, reader.fileno())
 
 
 def test_running_panel():
@@ -140,6 +166,7 @@ def test_device_checks(tmp_path, monkeypatch):
         audio.device_config(observer, 5)
     (tmp_path / "pcm_live_start").write_text("Y")
     flag.write_text("Y")
+    assert audio.device_config(observer, 5, True) == config
     with pytest.raises(ValueError, match="monitor_test"):
         audio.device_config(observer, 5)
     flag.write_text("N")
@@ -213,7 +240,7 @@ def test_private_pipewire_requires_stereo_session(tmp_path, monkeypatch):
     observe.assert_not_called()
     monkeypatch.setattr(sys, "argv", argv + ["--stereo-session", "3", "--port", "4820"])
     daemon.main()
-    observe.assert_called_once_with(3, 4820, True, tmp_path)
+    observe.assert_called_once_with(3, 4820, True, tmp_path, "terminal")
 
 
 def pipewire_install(root, libdir):

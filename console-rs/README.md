@@ -43,6 +43,13 @@ means the driver configured zero sends from analog inputs 1 and 2 to MON.
 **UNKNOWN** means no current setting is available. The readout excludes
 headphones and software monitoring in recording applications.
 
+On the MkII the ordinary desktop session keeps direct monitoring off.
+Only a [supervised H5 session](../mixer-engine/PANEL-AUDIO.md) can offer
+**Enable direct monitoring** or **Disable direct monitoring**. The CLI
+accepts the same request with `direct on --socket PATH` or
+`direct off --socket PATH`. The console reports driver confirmation
+separately from external audio verification.
+
 ```sh
 uaconsole --panel --engine 127.0.0.1:14710
 ```

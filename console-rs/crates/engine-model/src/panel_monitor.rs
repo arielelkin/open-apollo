@@ -24,9 +24,11 @@ fn parse(message: &str, current: (u8, bool)) -> Option<Offer> {
     if nonce.len() != 32 || !nonce.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
         return None;
     }
-    // A monitor check can only reduce the level, mute or unmute at
-    // the lower level, or restore the original physical setting.
+    // The local supervisor offers one exact change. Switching direct
+    // monitoring never changes MON and requires mute at minimum.
     let (old, target, control, label) = match values {
+        "direct on" => ((0, true), (0, true), Control::DirectMonitor(true), "Enable direct monitoring"),
+        "direct off" => ((0, true), (0, true), Control::DirectMonitor(false), "Disable direct monitoring"),
         "148 0 136 0" => ((148, false), (136, false), Control::MonitorLevel, "Set MON to −28 dB"),
         "136 0 136 1" => ((136, false), (136, true), Control::MonitorMute, "Mute MON"),
         "136 1 136 0" => ((136, true), (136, false), Control::MonitorMute, "Unmute MON"),
@@ -141,7 +143,14 @@ impl EngineMixer {
         if client.verified.as_ref().is_some_and(|o| o.message == text) {
             return None;
         }
-        parse(text, self.panel_mon()?)
+        let offer = parse(text, self.panel_mon()?)?;
+        if let Control::DirectMonitor(on) = offer.id.control {
+            let current = self.panel_value("/devices/0/DirectMonitor")?.as_str()?;
+            if current != if on { "off" } else { "on" } {
+                return None;
+            }
+        }
+        Some(offer)
     }
 
     pub fn panel_monitor_action(&self) -> Option<(ControlId, String)> {
@@ -160,11 +169,20 @@ impl EngineMixer {
             return None;
         }
         Some(if client.failed {
-            "Check MON on the device. Do not retry."
+            "Direct mix may be on. Mute MON at minimum. Do not retry."
         } else if client.ended {
             "Supervised session ended"
+        } else if client.pending.as_ref().is_some_and(|p| matches!(p.offer.id.control, Control::DirectMonitor(_))) {
+            "Checking direct monitoring…"
         } else if client.pending.is_some() {
             "Checking readback and external audio…"
+        } else if let Some(Control::DirectMonitor(on)) = client.verified.as_ref().map(|o| &o.id.control) {
+            if self.panel_value("/devices/0/DirectMonitor").and_then(|v| v.as_str())
+                == Some(if *on { "on" } else { "off" }) {
+                "Driver confirmed the direct mix. MON is muted."
+            } else {
+                "Waiting for direct monitor readback"
+            }
         } else if client.verified.as_ref().is_some_and(|o| Some(o.target) == self.panel_mon()) {
             "Verified on the panel and external recorder"
         } else {

@@ -20,6 +20,7 @@ OFFER = "/devices/0/PanelMonitorOffer"
 PROOF_TIME = 10
 # (encoder position, mute). A run may stop at any point.
 STATES = ((148, False), (136, False), (136, True), (136, False), (148, False))
+DIRECT = ((0, True, "off"), (0, True, "on"), (0, True, "off"))
 
 
 def _now():
@@ -80,9 +81,10 @@ class MonitorSession:
     result cannot authorize success even if cleanup outlasts the timeout.
     """
 
-    def __init__(self, observer, path):
+    def __init__(self, observer, path, *, direct=False):
         self.observer = observer
         self.path = path
+        self.states = DIRECT if direct else STATES
         self.index = 0
         self.server = None
         self.armed = None
@@ -171,12 +173,18 @@ class MonitorSession:
         now = _now()
         self.count += 1
         self.actual = (values["monitor_level_raw"], values["monitor_mute"])
-        if self.reference is not None and self.index < len(STATES) - 1:
-            if now - self.stamp > .5 or self.reference != _other(values):
+        if self.states is DIRECT:
+            self.actual += (values["direct_monitor"],)
+        if self.reference is not None and self.index < len(self.states) - 1:
+            sample = _other(values)
+            if self.states is DIRECT:
+                sample.pop("direct_monitor")
+            if now - self.stamp > .5 or self.reference != sample:
                 self.invalid = True
-            if self.dispatched and self.actual == STATES[self.index + 1]:
+            if self.dispatched and self.actual == self.states[self.index + 1]:
                 self.moved = True
-            elif self.moved or self.actual != STATES[self.index]:
+            elif self.moved or (self.actual != self.states[self.index] and not (
+                    self.dispatched and self.actual == (0, True, "changing"))):
                 self.invalid = True
         self.stamp = now
 
@@ -215,17 +223,19 @@ class MonitorSession:
                 sent.set_result(acknowledged)
 
     async def step(self, verify, *, timeout=15):
-        _require(not self.busy and not self.invalid and self.index < len(STATES)-1
+        _require(not self.busy and not self.invalid and self.index < len(self.states)-1
                  and 0 < timeout <= 30, "monitor session unavailable")
         self.busy = True
         self.idle.clear()
         success = False
         self.armed = asyncio.get_running_loop().create_future()
         try:
-            before, after = STATES[self.index:self.index+2]
+            before, after = self.states[self.index:self.index+2]
             self._check()
             if self.reference is None:
                 self.reference = _other(self.observer.last_panel)
+                if self.states is DIRECT:
+                    self.reference.pop("direct_monitor")
             r = self.reference
             _require(self.actual == before and r["front_panel_focus"] == "monitor"
                      and not any(r[k] for k in ("monitor_dim", "monitor_mono", "altmon_selection",
@@ -237,7 +247,10 @@ class MonitorSession:
                          28 <= r[p+"gain"] <= 47, "unexpected LINE state")
             await self._settle(before)
             nonce = secrets.token_hex(16)
-            self.offer = f"{nonce} {before[0]} {int(before[1])} {after[0]} {int(after[1])}"
+            if self.states is DIRECT:
+                self.offer = f"{nonce} direct {after[2]}"
+            else:
+                self.offer = f"{nonce} {before[0]} {int(before[1])} {after[0]} {int(after[1])}"
             deadline = _now() + timeout
             self.observer._push_to_clients(OFFER, self.offer)
             while not self.armed.done():
@@ -259,6 +272,10 @@ class MonitorSession:
             await self._settle(after)
             self.index += 1
             self.moved = self.dispatched = False
+            if self.states is DIRECT:
+                # The recorder check between switches uses the physical
+                # knob. Each new switch must start muted at minimum.
+                self.reference = None
             receipt.set_result(True)
             _require(await asyncio.wait_for(sent, 1), "monitor reply failed")
             success = True

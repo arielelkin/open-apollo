@@ -53,13 +53,15 @@ async def wait(fn):
 
 
 @asynccontextmanager
-async def running():
+async def running(*, direct=False):
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp).resolve()
         source = Panel()
+        if direct:
+            source.state = (0, True)
         observer = PanelObserver(source, 0, folder)
         path = folder / "mon.sock"
-        async with mon.MonitorSession(observer, path) as session:
+        async with mon.MonitorSession(observer, path, direct=direct) as session:
             assert stat.S_IMODE(path.stat().st_mode) == 0o600
             task = asyncio.create_task(observer.observe())
             source.observer_task = task

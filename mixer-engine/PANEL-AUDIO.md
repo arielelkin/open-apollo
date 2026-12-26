@@ -15,6 +15,26 @@ playback. It defaults to off when setup succeeds. The stereo session
 requires a driver that reports this setting. Both Console and the CLI
 show the driver state. Physical isolation is still awaiting measurement.
 
+The default owner is a foreground terminal. A desktop supervisor may
+use `--stereo-owner desktop` and hold the write end of an empty pipe to
+the daemon's standard input. Disconnecting the parent ends the session.
+Both modes require the driver's MON command gate disabled and direct
+monitoring off throughout.
+
+Only `--stereo-owner h5` accepts a prepared attended session with the
+MON gate enabled. It requires a supervisor lifetime pipe, direct monitoring
+off at startup and a padded recorder as the only load. It gives the
+audio server no device write privileges. The local supervisor uses
+`panel_monitor.MonitorSession(..., direct=True)` to offer a switch to
+Console or the CLI. A change requires MON muted at minimum, a one-use
+local confirmation and fresh driver readback.
+
+Restore **OFF** before stopping either stream. If the switch fails,
+assume monitoring may be on. Keep MON muted at minimum, leave only the
+recorder connected, and stop through the supervisor. Never retry a failed
+write. After verified removal a cold start clears the live mix. Confirm
+**OFF** with the recorder before reconnecting speakers.
+
 ## What ran on hardware
 
 One Twin MkII DUO on native Thunderbolt 2 ran the private PipeWire

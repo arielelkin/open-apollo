@@ -405,6 +405,11 @@ def cmd_monitor(conn: Conn, args) -> int:
         except (KeyError, TypeError):
             pass
         break
+    if args.verb == "direct":
+        if not isinstance(offer, str) or not re.fullmatch(r"[a-f0-9]{32} direct " + args.value, offer):
+            print("No matching direct monitor change offered", file=sys.stderr)
+            return 1
+        return accept_offer(args, offer, direct_label(args.value))
     if not isinstance(offer, str) or not re.fullmatch(r"[a-f0-9]{32} [0-9]{1,3} [01] [0-9]{1,3} [01]", offer):
         print("No supervised monitor change available", file=sys.stderr)
         return 1
@@ -414,6 +419,10 @@ def cmd_monitor(conn: Conn, args) -> int:
             (args.operation == "mute" and (old != new or muted == target or args.value != ("on" if target else "off")))):
         print("Requested change does not match the offered MON transition", file=sys.stderr)
         return 1
+    return accept_offer(args, offer, f"Verified MON {(new-192)/2:.1f} dB, mute {'on' if target else 'off'}")
+
+
+def accept_offer(args, offer, confirmation):
     with socket.socket(socket.AF_UNIX) as channel:
         channel.settimeout(args.timeout)
         channel.connect(args.socket)
@@ -422,6 +431,8 @@ def cmd_monitor(conn: Conn, args) -> int:
             print("Wrong local monitor owner", file=sys.stderr)
             return 1
         expected = f"verified {offer}\n".encode()
+        # The connect timeout is independent of the supervised proof.
+        # Allow ten seconds and settling time, as Console does.
         deadline = time.monotonic() + 13
         reply = b""
         try:
@@ -432,13 +443,16 @@ def cmd_monitor(conn: Conn, args) -> int:
                 data = channel.recv(len(expected) + 1 - len(reply))
                 if not data:
                     if reply == expected:
-                        print(f"Verified MON {(new-192)/2:.1f} dB, mute {'on' if target else 'off'}")
+                        print(confirmation)
                         return 0
                     break
                 reply += data
         except (OSError, KeyboardInterrupt):
             pass
-    print("MON result unknown. Stop and check the hardware. Do not retry.", file=sys.stderr)
+    if args.verb == "direct":
+        print("Direct monitoring may still be on. Keep MON muted at minimum. Do not retry.", file=sys.stderr)
+    else:
+        print("MON result unknown. Stop and check the hardware. Do not retry.", file=sys.stderr)
     return 1
 
 
@@ -525,6 +539,7 @@ def main(argv=None) -> int:
     panel.add_argument("--for", dest="duration", type=float, metavar="SECONDS")
     direct = sub.add_parser("direct", help="analog inputs to MON for this mixer session")
     direct.set_defaults(path="/devices/0/DirectMonitor/value")
+    direct.add_argument("--socket", help="accept a supervised Twin change over a local socket")
     direct.add_argument("value", choices=("status", "on", "off"), nargs="?", default="status")
     mon = sub.add_parser("monitor", help="accept one supervised MON change over a local socket")
     mon.add_argument("--socket", required=True, help="private session socket")
@@ -565,6 +580,9 @@ def main(argv=None) -> int:
         p.error("expected a single control path without query parameters")
     if args.verb == "panel" and args.observer and args.host != "127.0.0.1":
         p.error("--observer expects --host 127.0.0.1")
+    if args.verb == "direct" and args.socket is not None:
+        if args.host != "127.0.0.1" or not os.path.isabs(args.socket) or args.value == "status":
+            p.error("supervised direct needs on or off, 127.0.0.1 and an absolute socket path")
     if args.verb == "monitor":
         if args.host != "127.0.0.1" or not os.path.isabs(args.socket):
             p.error("monitor requires 127.0.0.1 and an absolute socket path")
@@ -591,6 +609,8 @@ def main(argv=None) -> int:
         return 2
     with conn.sock:
         try:
+            if args.verb == "direct" and args.socket is not None:
+                return cmd_monitor(conn, args)
             return {"set": cmd_request, "get": cmd_request, "direct": cmd_request,
                     "watch": cmd_watch, "panel": cmd_panel, "monitor": cmd_monitor}[args.verb](conn, args)
         except OSError as error:

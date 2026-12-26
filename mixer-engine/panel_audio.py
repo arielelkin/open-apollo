@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import shutil
 import socket
@@ -72,8 +73,12 @@ def require(condition, reason):
         raise ValueError(reason)
 
 
-def validate_panel(state, initial=False):
-    require(state.get("direct_monitor") in ("on", "off"), "direct monitoring state unavailable")
+def validate_panel(state, initial=False, *, h5=False):
+    direct = state.get("direct_monitor")
+    parked = state["monitor_mute"] and state["monitor_level_raw"] == 0
+    require(direct == "off" or (h5 and not initial and
+            (direct == "on" or (direct == "changing" and parked))),
+            "unexpected direct monitoring state")
     for i in range(2):
         k = f"preamp_{i}_"
         require(state[k + "micline"] and not state[k + "48v"] and not state[k + "link"],
@@ -82,8 +87,7 @@ def validate_panel(state, initial=False):
                                         "monitor_mono", "talkback_active")), "unexpected routing")
     require(state["monitor_level_raw"] <= 148, "monitor exceeds the checked range")
     if initial:
-        require(state["monitor_mute"] and state["monitor_level_raw"] == 0,
-                "start muted at minimum, H5 only on MON L/R")
+        require(parked, "start muted at minimum")
 
 
 def require_fresh(source):
@@ -92,11 +96,11 @@ def require_fresh(source):
     require(0 <= time.monotonic() - source.last <= 1, "stale panel readback")
 
 
-def device_config(observer, card):
+def device_config(observer, card, h5=False):
     from panel_readback import ASOUND, PARAMETER
     require(os.geteuid() != 0, "run the stereo session as your desktop user")
     require(observer.source.binding() == observer.source.identity, "panel device changed")
-    for option, expected in (("mkii_duplex", "Y"), ("mkii_monitor_test", "N"),
+    for option, expected in (("mkii_duplex", "Y"), ("mkii_monitor_test", "Y" if h5 else "N"),
                              ("pcm_live_start", "Y")):
         require(PARAMETER.with_name(option).read_text().strip() == expected,
                 f"need {option}={expected} on a prepared MkII DUO")
@@ -485,15 +489,26 @@ async def serve(folder, config, check, announce, *, card=None, plugins=None, pip
                 last_read = boottime()
 
 
-async def run(observer, card, pipewire_prefix=None):
+def check_owner(owner, fd=0):
+    if owner in ("desktop", "h5"):
+        # A supervisor owns the write end for the entire session.
+        # EOF, data, or a terminal substituted for the pipe ends the lease.
+        require(stat.S_ISFIFO(os.fstat(fd).st_mode) and not select.select([fd], [], [], 0)[0],
+                "audio supervisor disconnected")
+    else:
+        require(os.isatty(fd) and os.tcgetpgrp(fd) == os.getpgrp(), "need a foreground terminal")
+
+
+async def run(observer, card, pipewire_prefix=None, owner="terminal"):
     """The panel owns the lifetime of the two ephemeral audio endpoints."""
     announced = False
     failure = None
+    h5 = owner == "h5"
 
     def guard(state):
         nonlocal failure
         try:
-            validate_panel(state, initial=not announced)
+            validate_panel(state, initial=not announced, h5=h5)
         except ValueError as exc:
             failure = exc
             raise
@@ -505,7 +520,7 @@ async def run(observer, card, pipewire_prefix=None):
             task.result()
             raise ValueError("panel observer stopped")
         require(not observer.closing, "panel unavailable")
-        require(os.isatty(0) and os.tcgetpgrp(0) == os.getpgrp(), "need a foreground terminal")
+        check_owner(owner)
         require_fresh(observer.source)
         guard(observer.last_panel)
 
@@ -513,6 +528,9 @@ async def run(observer, card, pipewire_prefix=None):
         nonlocal announced
         check()
         announced = True
+        if owner == "desktop":
+            print("Stereo session ready for desktop audio.", flush=True)
+            return
         command = "python3 tools/oa-daemon-client.py audio"
         directory = shlex.quote(str(folder))
         print("Stereo session ready. H5 only.", flush=True)
@@ -540,9 +558,9 @@ async def run(observer, card, pipewire_prefix=None):
                 raise ValueError("panel observer stopped")
             await asyncio.sleep(.05)
         check()
-        device_config(observer, card)
+        device_config(observer, card, h5)
         with tempfile.TemporaryDirectory(prefix="oa-stereo-", dir=runtime.resolve(strict=True)) as name:
-            await serve(Path(name), lambda: device_config(observer, card), check, announce,
+            await serve(Path(name), lambda: device_config(observer, card, h5), check, announce,
                         card=card, pipewire_prefix=pipewire_prefix)
     finally:
         if not task.done():

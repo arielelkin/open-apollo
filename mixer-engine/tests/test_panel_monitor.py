@@ -43,6 +43,55 @@ unprivileged = pytest.mark.skipif(os.getuid() == 0, reason="only unprivileged se
 
 
 @unprivileged
+def test_direct_switch():
+    async def run():
+        async with running(direct=True) as (session, source, port):
+            async def accept(index, authorize):
+                authorize()
+                source.direct = "changing"
+                await asyncio.sleep(.1)
+                source.direct = mon.DIRECT[index + 1][2]
+                return True
+
+            for setting in ("on", "off"):
+                step = asyncio.create_task(session.step(accept))
+                await wait(lambda: session.offer)
+                token = session.offer.encode() + b"\n"
+                assert (await cli(session, port, "mute", "off"))[0] == 1
+                assert (await cli(session, port, "--socket", session.path, source.direct, verb="direct"))[0] == 1
+                result, out, err = await cli(session, port, "--socket", session.path, setting, verb="direct")
+                assert not result and setting.upper() in out, (result, out, err)
+                await step
+                assert source.state == (0, True) and source.direct == setting
+                assert not await request(session.path, token)
+    asyncio.run(run())
+
+
+@unprivileged
+def test_direct_refuses_unmuted_or_unconfirmed():
+    async def run():
+        async with running(direct=True) as (session, source, port):
+            async def unexpected(index, authorize):
+                pytest.fail("unsafe direct request")
+
+            source.state = (0, False)
+            await wait(lambda: session.actual == (0, False, "off"))
+            with pytest.raises(RuntimeError, match="initial MON"):
+                await session.step(unexpected)
+        async with running(direct=True) as (session, source, port):
+            async def no_change(index, authorize):
+                authorize()
+                return True
+
+            step = asyncio.create_task(session.step(no_change))
+            await wait(lambda: session.offer)
+            assert (await cli(session, port, "--socket", session.path, "on", verb="direct"))[0] == 1
+            with pytest.raises(RuntimeError, match="target"):
+                await step
+    asyncio.run(run())
+
+
+@unprivileged
 def test_observer_cli(monkeypatch):
     async def run():
         async with running() as (session, source, port):

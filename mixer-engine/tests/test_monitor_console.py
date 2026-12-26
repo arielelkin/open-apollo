@@ -18,28 +18,33 @@ CONTROLS = [
 ]
 
 
-def exercise(refuse, disconnect=False, idle=False):
+def exercise(refuse, disconnect=False, idle=False, direct=False):
     async def run():
-        async with running() as (session, source, port):
+        async with running(direct=direct) as (session, source, port):
             folder = session.path.parent
             script = folder / "test.drive"
-            lines = ["await text SUPERVISED", "await text Direct monitoring", "await text OFF",
-                     "await monitor false false -22.0 dB",
-                     "hits panel- 0", "echo connected"]
-            count = 0 if idle else 1 if refuse else len(CONTROLS)
-            for label, mute, level in CONTROLS[:count]:
-                lines += ["await text " + label, "click @750,524", "text Checking readback",
+            lines = ["await text SUPERVISED", "await text Direct monitoring", "await text OFF"]
+            if not direct:
+                lines.append("await monitor false false -22.0 dB")
+            lines += ["hits panel- 0", "echo connected"]
+            controls = ([("Enable direct monitoring", True, -96), ("Disable direct monitoring", True, -96)]
+                        if direct else CONTROLS)
+            count = 0 if idle else 1 if refuse else len(controls)
+            for label, mute, level in controls[:count]:
+                lines += ["await text " + label, "click @750,524", "text Checking",
                           "click @750,524"]
                 if refuse:
                     lines += ["await text Do not retry", "notext Verified on the panel",
                               "hits panel- 0"]
+                elif direct:
+                    lines += ["await text Driver confirmed", "notext Verified on the panel"]
                 else:
                     lines += ["await text Verified on the panel",
                               f"await monitor {str(mute).lower()} false {level:.1f} dB"]
             if idle:
                 lines += ["await text Supervised session ended", "notext Do not retry",
                           "hits panel- 0"]
-            elif not refuse:
+            elif not refuse and not direct:
                 lines += ["echo finished", "await monitor true false -22.0 dB",
                           "echo muted", "await monitor false false -22.0 dB",
                           "notext Verified on the panel", "hits panel- 0", "echo restored",
@@ -58,7 +63,9 @@ def exercise(refuse, disconnect=False, idle=False):
             async def accept(index, authorize):
                 authorize()
                 calls.append(index)
-                _, mute, level = CONTROLS[index]
+                _, mute, level = controls[index]
+                if direct:
+                    source.direct = ("on", "off")[index]
                 source.state = (192 + 2 * level, mute)
                 await asyncio.sleep(.2)
                 if disconnect:
@@ -91,13 +98,15 @@ def exercise(refuse, disconnect=False, idle=False):
                         assert code == 0, (out, err)
                         values = json.loads(out)
                         base = "/devices/0/outputs/4/"
-                        _, muted, level = CONTROLS[index]
+                        _, muted, level = controls[index]
+                        if direct:
+                            assert values["/devices/0/DirectMonitor/value"] == source.direct
                         assert values[base + "Mute/value"] is muted
                         assert values[base + "CRMonitorLevel/value"] == level
                     assert calls == list(range(index + 1))
                 if idle:
                     source.observer_task.cancel()
-                elif not refuse:
+                elif not refuse and not direct:
                     await wait_for(b"finished")
                     source.state = (148, True)
                     await wait_for(b"muted")
@@ -115,6 +124,9 @@ def exercise(refuse, disconnect=False, idle=False):
 @unittest.skipUnless(sys.platform.startswith("linux") and CONSOLE and os.getuid() != 0,
                      "set OA_TEST_UACONSOLE to the built Linux Console as a desktop user")
 class MonitorConsole(unittest.TestCase):
+    def test_direct_on_then_off(self):
+        exercise(False, direct=True)
+
     def test_success_and_session_end(self):
         exercise(False)
 
