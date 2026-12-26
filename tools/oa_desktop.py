@@ -99,6 +99,8 @@ class Desktop:
             if name == NAMES[kind] or node["mute"]:
                 continue
             changed = True
+            # A new device or port does not have a safe restore target.
+            self.left_muted = True
             try:
                 self.pact(f"set-{kind}-mute", node["index"], 1)
             except (OSError, sp.SubprocessError) as exc:
@@ -214,6 +216,15 @@ class Desktop:
                    stdout=sp.DEVNULL, check=True, start_new_session=True)
 
     def close(self, *, clean=True, starting=False):
+        try:
+            self._close(clean, starting)
+        except BaseException:
+            # A snapshot, child wait or unmute can fail before the loop
+            # below has established which routes were safely restored.
+            self.left_muted |= bool(self.changed)
+            raise
+
+    def _close(self, clean, starting):
         # Even if the server vanished, signal both clients. Never unload
         # modules by number in a restarted or unrelated desktop daemon.
         active = set()

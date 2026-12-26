@@ -224,6 +224,24 @@ def test_desktop_fallback_mute(tmp_path, monkeypatch, case, remember):
     assert session.left_muted == (case != "paused")
 
 
+@pytest.mark.parametrize("changed", [True, False])
+def test_desktop_failed_close_tracks_unconfirmed_mutes(tmp_path, monkeypatch, changed):
+    monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
+    import oa_desktop as desktop
+
+    session = desktop.Desktop(tmp_path)
+    if changed:
+        session.changed.append(("sink", "builtin"))
+    child = Mock()
+    session.children = [child]
+    session.snapshot = Mock(side_effect=subprocess.TimeoutExpired("pactl", 2))
+    with pytest.raises(subprocess.TimeoutExpired):
+        session.close()
+    assert session.left_muted == changed
+    child.terminate.assert_called_once()
+    child.wait.assert_called_once_with(3)
+
+
 @pytest.mark.parametrize("case", ["idle", "paused", "hotplug", "recording", "timeout"])
 def test_desktop_start_rollback(tmp_path, monkeypatch, case):
     """The first tunnel can succeed before the second fails to launch."""
@@ -272,6 +290,7 @@ def test_desktop_start_rollback(tmp_path, monkeypatch, case):
             session.__enter__()
         child.terminate.assert_called_once()
     writes = [c.args for c in session.pact.call_args_list if c.args[0].startswith("set-")]
+    assert session.left_muted == (case == "paused")
     expected = [("set-sink-mute", 2, 1)]
     if case != "paused":
         expected.append(("set-sink-mute", 2, 0))
