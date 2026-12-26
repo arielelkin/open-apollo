@@ -11,7 +11,7 @@ uaconsole — a native UAD Console for open-apollo
 
 usage:
   uaconsole --panel [--engine 127.0.0.1:PORT]           live front panel without Console artwork
-             [--monitor-socket PATH]                  accept supervised local MON changes (Linux)
+             [--monitor-socket PATH]                  use controls offered by a local owner (Linux)
   uaconsole --panel --desktop-session                  panel managed by a local session owner
   uaconsole [--compact] [--fit|--1to1] [--engine host[:port]] [--mock snapshot.json]
             [--preview] [--writes] [--live-meters] [--stats] [--open-plugin STRIP:SLOT]
@@ -38,7 +38,7 @@ usage:
 
 window keys: Ctrl+Q quit · Ctrl+W or Alt+F4 close window · F11 fullscreen ·
              Ctrl+0/=/- zoom · Ctrl+1 fit/1:1 · Tab compact ·
-             F1 stats overlay · Esc close panel · wheel pans (or steps a knob/fader under it)
+             F1 stats overlay · Esc close panel · wheel pans · Alt+wheel adjusts a knob/fader
              right click / long press: Console's context menus; Console's own shortcuts
              (Ctrl+Z, Ctrl+, settings, Ctrl+A auxes, Ctrl+R control room, ←/→ scroll, …)
 
@@ -230,8 +230,8 @@ impl Args {
         if out.engine.is_some() && out.mock.is_some() {
             return Err("--engine and --mock are exclusive".into());
         }
-        if out.desktop_session && (!out.panel || out.monitor_socket.is_some()) {
-            return Err("--desktop-session requires --panel without --monitor-socket".into());
+        if out.desktop_session && !out.panel {
+            return Err("--desktop-session requires --panel".into());
         }
         if out.monitor_socket.as_ref().is_some_and(|s| !cfg!(target_os = "linux") || !out.panel || !s.is_absolute()) {
             return Err("--monitor-socket needs --panel and an absolute Linux socket path".into());
@@ -330,6 +330,9 @@ mod tests {
     fn panel() {
         assert!(parse("--panel --engine 127.0.0.1:14710 --drive test").unwrap().panel);
         assert!(parse("--monitor-socket /run/session").is_err());
+        assert!(parse("--desktop-session").is_err());
+        assert!(parse("--panel --desktop-session --monitor-socket relative").is_err());
+        assert_eq!(parse("--panel --desktop-session --monitor-socket /run/session").is_ok(), cfg!(target_os = "linux"));
         assert!(parse("--panel --monitor-socket relative").is_err());
         assert_eq!(parse("--panel --monitor-socket /run/session").is_ok(), cfg!(target_os = "linux"));
         for conflict in ["--writes", "--preview", "--mock file", "--engine studio:4710",

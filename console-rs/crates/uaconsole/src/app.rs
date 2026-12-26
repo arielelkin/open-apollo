@@ -15,7 +15,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::cli::WindowsMode;
 use crate::frame::{Frame, FrameTimes, Hud, build_frame, layout_for};
@@ -108,6 +108,7 @@ pub struct App {
     interaction: Interaction,
     clicks: ClickTracker,
     cursor: (f64, f64),
+    panel_cursor: CursorIcon,
     /// Middle-button drag pans.
     panning: bool,
     mods: ModifiersState,
@@ -238,6 +239,7 @@ impl App {
             deferred_tap: None,
             hidden_floating: None,
             cursor: (0.0, 0.0),
+            panel_cursor: CursorIcon::Default,
             panning: false,
             mods: ModifiersState::empty(),
             overlays,
@@ -394,6 +396,7 @@ impl App {
         } else {
             Vec::new()
         };
+        self.update_panel_cursor();
         self.times.built(t.elapsed());
         self.dirty = false;
         let title = if crate::panel::observer(&*self.model).is_some() {
@@ -666,6 +669,34 @@ impl App {
         self.changed();
     }
 
+    fn update_panel_cursor(&mut self) {
+        if !matches!(self.source, ModelSource::Panel(..)) { return; }
+        let Some(gpu) = &self.gpu else { return };
+        let (x, y) = self.cursor_pt();
+        let hit = self.frame.hits.iter().rev().find(|h| h.rect.contains(x, y));
+        let icon = if self.interaction.is_dragging() || hit.is_some_and(|h| matches!(h.kind, rack::HitKind::Knob { .. })) {
+            CursorIcon::NsResize
+        } else if hit.is_some() {
+            CursorIcon::Pointer
+        } else {
+            CursorIcon::Default
+        };
+        if self.panel_cursor != icon {
+            gpu.window.set_cursor(icon);
+            self.panel_cursor = icon;
+        }
+    }
+
+    fn cancel_panel_drag(&mut self) {
+        if self.interaction.is_dragging() && matches!(self.source, ModelSource::Panel(..)) {
+            self.interaction.pointer_up();
+            if let Some(panel) = self.model.as_any_mut().and_then(|m| m.downcast_mut::<engine_model::EngineMixer>()) {
+                panel.cancel_panel_drag();
+            }
+            self.changed();
+        }
+    }
+
     fn pointer_moved(&mut self, pos: (f64, f64)) {
         if let Some(w) = self.active.and_then(|i| self.popups.wins.get_mut(i)) {
             w.cursor = pos;
@@ -678,6 +709,7 @@ impl App {
             return;
         }
         self.pointer_motion();
+        self.update_panel_cursor();
     }
 
     /// The pointer moved in the active window: overlays, drags, menu hover.
@@ -1425,6 +1457,9 @@ impl App {
                 // initial unfocused state, which is not a change.
                 self.focus_check |= self.main_focused && self.mixer.menu.is_some();
                 self.main_focused = false;
+                // Losing focus cancels a preview. Only an actual release
+                // should submit a physical control change.
+                self.cancel_panel_drag();
                 let actions = self.interaction.pointer_up();
                 self.apply(actions);
                 self.panning = false;
@@ -1436,6 +1471,9 @@ impl App {
                 ..
             } if event.state == ElementState::Pressed => {
                 if matches!(self.source, ModelSource::Panel(..)) {
+                    if event.logical_key == Key::Named(NamedKey::Escape) {
+                        self.cancel_panel_drag();
+                    }
                     if let Some(cmd) = shortcut(&event.logical_key, event.physical_key, self.mods)
                         .filter(|cmd| cmd.panel_shortcut())
                     {

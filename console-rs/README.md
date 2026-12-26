@@ -5,14 +5,11 @@ open-apollo users no longer need to run the Windows Console under Wine. It talks
 open-apollo mixer daemon (`mixer-engine/ua_mixer_daemon.py`) on TCP 4710, the same
 protocol UA's own Mixer Engine speaks.
 
-> **Beta.** The mixer window and engine connection are under active development.
-> Expect missing features and rough edges.
-
 The full mixer uses artwork from your own UAD Console installation.
 See [Where the art comes from](#where-the-art-comes-from). The built-in front panel
 works without that installation.
 
-## Direct monitoring · Beta
+## Direct monitoring
 
 The shared mixer starts each supported device session with direct monitoring
 off. **MON** on an analog input strip controls just that input's send
@@ -33,31 +30,52 @@ requires Console writes enabled. The mixer reports its configuration.
 These paths have software coverage and await physical verification.
 Other models retain their existing routing when capability is unknown.
 
-## Twin MkII DUO front panel · Beta
+## Front panel
 
-For the [Twin MkII DUO observer](../driver/TWIN-MKII.md#inspecting-the-front-panel-from-linux),
-start the observer on the same host and point the existing Console at its port.
-
-Each input strip has a **Monitor** button. **OFF** means that input's
-send to MON L/R is zero. **ON** means it is centered. A dash means the
-driver cannot confirm the state. MON mute is separate. The readout excludes
-headphones and software monitoring in recording applications.
-
-On the MkII the ordinary desktop session keeps direct monitoring off.
-Only a [supervised H5 session](../mixer-engine/PANEL-AUDIO.md) enables
-the requested strip's button. The CLI accepts the same addressed change
-with `direct --input 1 on --socket PATH` or `direct --input 2 off --socket PATH`,
-for example. The console reports driver confirmation
-separately from external audio verification.
+The [local observer](../driver/TWIN-MKII.md#inspecting-the-front-panel-from-linux)
+supplies live readings to the built-in panel. To view an existing observer,
+use its loopback port.
 
 ```sh
 uaconsole --panel --engine 127.0.0.1:14710
 ```
 
-The window shows the two analog inputs, their stored phantom flags, input
-and monitor meters, headphone level, monitor level and mute. A dash means
-the field is unavailable or the meter is at its floor. Meter readings do
-not establish what reaches the analog jacks. Level and mute are independent.
+The green highlight follows the physical encoder. Each input shows its
+source, gain, meter, stored 48 V flag, pad, low cut, polarity (**Ø Inv**)
+and stereo link. The output section shows monitor and headphone level,
+monitor mute, dim, mono, talkback and speaker selection. The L/R meters
+measure the monitor path in dBFS. A dash means a reading is unavailable
+or a meter is at its floor.
+
+Each input's **Monitor** button shows its direct send to MON L/R. **OFF**
+means that send is at zero. **ON** means it is centered. Direct monitoring
+starts off. Monitor mute, headphone level and software monitoring in a
+recording application are independent.
+
+Blue outlines identify hardware controls available through the current
+[local session](../mixer-engine/PANEL-MONITOR.md#local-panel-controls).
+Drag a knob up or down, holding **Shift** for smaller steps. The amber
+target previews a change. Releasing the pointer submits it once. Press
+**Esc** during a drag to cancel. The readout follows the device while
+the change is pending. **Alt+wheel** adjusts a knob under the pointer.
+
+The desktop session can offer monitor level, mute and the two direct sends.
+Direct sends are adjustable only with monitor level at minimum and mute
+engaged. Unmute starts at minimum. Later in the same session, the owner
+can also offer unmute at or below the last unmuted level. Each gesture
+can raise the level by up to 6 dB with a ceiling of −22 dB. While muted,
+the level can only decrease.
+
+A separate bench session can also offer headphone attenuation, dim, mono,
+gain, pad, low cut and polarity. Headphone adjustments can only lower the
+level. Gain changes by at most 1 dB per release within the 10–47 dB range.
+Source, phantom power, link, front-panel selection, talkback and ALT are
+readouts. Available controls can change when a physical setting changes.
+
+**Change declined** means the owner did not send the command to the
+device. **Change unconfirmed** means Console could not establish the
+outcome and has disabled hardware controls. Console never retries a
+hardware request automatically.
 
 This view accepts only a local panel observer. It opens without the plug-in
 helper, leaves full mixer preferences alone and rejects `--writes`. A stale
@@ -69,11 +87,16 @@ the audio session. The window shows **No Apollo connected** until the launcher
 detects a device. The mixer appears automatically when the local observer
 supplies fresh readings. The device name comes from the live observer.
 The launcher sends device availability, routing and level data over stdin
-and receives button requests over stdout. **Desktop** level and mute act
-on the virtual playback device. **MON** displays the separate hardware
-controls. **Disconnect** keeps the session open until the launcher receives
-a separate confirmation. Additional windows can follow an existing session
+and receives desktop button requests over stdout. **Desktop** level and
+**Mute desktop** act on the virtual playback device. The owner can supply
+`--monitor-socket PATH` separately for the hardware controls. **Disconnect**
+keeps the session open until the launcher receives a separate confirmation.
+Additional windows can follow an existing session
 in read-only mode. Starting the panel by itself grants no driver access.
+
+Use **Ctrl+1** to switch between fit and actual size, **Ctrl++** or
+**Ctrl+−** to zoom, **Ctrl+0** to reset zoom, **F11** for full screen
+and **F1** for performance statistics.
 
 On Linux, **Ctrl+Q** quits Console. **Ctrl+W** and **Alt+F4** close
 the focused window. During playback, quitting Console or closing

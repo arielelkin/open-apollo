@@ -11,6 +11,10 @@ pub struct Desktop {
     rx: Receiver<Value>,
     status: Value,
     close_pending: Cell<bool>,
+    // Desktop status revisions can change on every volume update. Only a
+    // completed teardown followed by a new start identifies another session.
+    session: u64,
+    awaiting_start: bool,
 }
 
 impl Desktop {
@@ -24,7 +28,7 @@ impl Desktop {
                 }
             }
         });
-        Self { rx, status: Value::Null, close_pending: Cell::new(false) }
+        Self { rx, status: Value::Null, close_pending: Cell::new(false), session: 0, awaiting_start: false }
     }
 
     pub(crate) fn poll(&mut self) -> bool {
@@ -33,6 +37,14 @@ impl Desktop {
             match self.rx.try_recv() {
                 Ok(status) => {
                     self.status = status;
+                    match self.phase() {
+                        "closed" | "absent" => self.awaiting_start = true,
+                        "starting" if self.awaiting_start => {
+                            self.session += 1;
+                            self.awaiting_start = false;
+                        }
+                        _ => (),
+                    }
                     changed = true;
                 }
                 Err(TryRecvError::Disconnected) if !matches!(self.phase(), "lost" | "closed") => {
@@ -53,6 +65,11 @@ impl Desktop {
             }
         }
         changed
+    }
+
+    pub(crate) fn control_session(&self) -> Option<u64> {
+        (self.phase() == "ready" && !self.awaiting_start && !self.close_pending() && !self.recording())
+            .then_some(self.session)
     }
 
     pub fn phase(&self) -> &str {
@@ -118,7 +135,7 @@ impl Desktop {
 
 impl EngineMixer {
     pub fn with_desktop(mut self, enabled: bool) -> Self {
-        if enabled && self.panel_only && self.monitor_client.is_none() {
+        if enabled && self.panel_only {
             self.desktop = Some(Desktop::open());
         }
         self
@@ -135,9 +152,30 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn only_a_completed_teardown_and_new_start_advance_the_control_session() {
+        let (tx, rx) = mpsc::channel();
+        let mut desktop = Desktop {
+            rx, status: Value::Null, close_pending: Cell::new(false), session: 0, awaiting_start: false,
+        };
+        for (phases, expected) in [
+            (&["ready"][..], Some(0)),
+            (&["error", "starting", "ready"], Some(0)),
+            (&["closed", "ready"], None),
+            (&["starting", "ready"], Some(1)),
+            (&["absent", "detected", "starting", "select"], None),
+            (&["ready"], Some(2)),
+            (&["interrupt"], None),
+        ] {
+            for phase in phases { tx.send(json!({"phase": phase})).unwrap(); }
+            assert!(desktop.poll());
+            assert_eq!(desktop.control_session(), expected);
+        }
+    }
+
+    #[test]
     fn close_waits_for_the_owner_even_when_parked() {
         let (tx, rx) = mpsc::channel();
-        let mut desktop = Desktop { rx, status: Value::Null, close_pending: Cell::new(false) };
+        let mut desktop = Desktop { rx, status: Value::Null, close_pending: Cell::new(false), session: 0, awaiting_start: false };
         for phase in ["finish", "interrupt", "stopping"] {
             tx.send(json!({"phase": phase, "parked": true})).unwrap();
             assert!(desktop.poll());
@@ -156,7 +194,7 @@ mod tests {
     #[test]
     fn idle_or_disconnected_window_does_not_start_a_handoff() {
         let (tx, rx) = mpsc::channel();
-        let mut desktop = Desktop { rx, status: Value::Null, close_pending: Cell::new(false) };
+        let mut desktop = Desktop { rx, status: Value::Null, close_pending: Cell::new(false), session: 0, awaiting_start: false };
         for phase in ["absent", "detected", "observer", "closed", "error", "lost", "hold"] {
             tx.send(json!({"phase": phase})).unwrap();
             assert!(desktop.poll());

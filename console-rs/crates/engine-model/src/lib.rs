@@ -35,6 +35,7 @@ mod surfaces;
 mod midi;
 mod correction;
 mod panel_monitor;
+pub use panel_monitor::PanelControl;
 mod desktop;
 pub use desktop::Desktop;
 
@@ -251,8 +252,8 @@ impl EngineMixer {
             }
             // The Store and the socket have independently configurable gates.
             self.store.set_engine_writes(false);
-            let monitor = self.poll_monitor();
             let desktop = self.desktop.as_mut().is_some_and(Desktop::poll);
+            let monitor = self.poll_monitor();
             return engine || helper || monitor || desktop || previous != self.panel;
         }
         let midi = self.poll_midi();
@@ -1008,12 +1009,16 @@ impl MixerModel for EngineMixer {
 
     fn apply(&mut self, action: &Action) {
         if self.panel_only {
-            if let Some(session) = self.desktop.as_ref() {
-                if let Action::Tap(ControlId { control: Control::Desktop(name), strip }) = action
-                    && **strip == session.id() {
+            if let Action::Tap(ControlId { control: Control::Desktop(name), strip }) = action {
+                if let Some(session) = &self.desktop && **strip == session.id() {
                     session.request(name);
                 }
             } else {
+                // Invalidate stale tokens and desktop phases before accepting
+                // a tap or committing the final value of a drag.
+                if matches!(action, Action::Tap(_) | Action::GestureEnd(_)) {
+                    self.pump();
+                }
                 self.apply_monitor(action);
             }
             return;

@@ -6,7 +6,7 @@ use rack::{Control, ControlId};
 
 fn button(ui: &mut Ui, s: &Desktop, r: Rect, action: &str, text: &str, main: bool) {
     ui.fill(r, if main { GREEN } else { LINE });
-    label(ui, r, text, 15.0, if main { BASE } else { TEXT }, Align::Center);
+    label(ui, r, text, if action == "mute" || action == "unmute" { 12.0 } else { 15.0 }, if main { BASE } else { TEXT }, Align::Center);
     ui.hit(r, ControlId { strip: s.id().into(), control: Control::Desktop(action.into()) }, HitKind::Tap);
 }
 
@@ -38,10 +38,10 @@ pub fn status(s: &Desktop, live: bool) -> &'static str {
 pub fn header(ui: &mut Ui, s: &Desktop) {
     let tint = if matches!(s.phase(), "ready" | "observer") { GREEN } else { DIM };
     if let Some(rate) = s.sample_rate() {
-        label(ui, Rect::new(609.0, 31.0, 119.0, 34.0),
+        label(ui, Rect::new(609.0, 22.0, 119.0, 34.0),
               &format!("{} kHz", rate as f64 / 1000.0), 14.0, DIM, Align::Right);
     }
-    label(ui, Rect::new(735.0, 31.0, 197.0, 34.0), status(s, true), 16.0, tint, Align::Right);
+    label(ui, Rect::new(735.0, 22.0, 197.0, 34.0), status(s, true), 16.0, tint, Align::Right);
 }
 
 pub fn transport(ui: &mut Ui, s: &Desktop, live: bool) {
@@ -73,12 +73,12 @@ pub fn transport(ui: &mut Ui, s: &Desktop, live: bool) {
         // Desktop mute is independent of panel telemetry. Allow silencing
         // during a gap without offering a level increase or unmute.
         if live {
-            button(ui, s, r(154.0, 41.0), "down", "−", false);
-            button(ui, s, r(200.0, 41.0), "up", "+", false);
+            button(ui, s, r(140.0, 41.0), "down", "−", false);
+            button(ui, s, r(186.0, 41.0), "up", "+", false);
         }
         if live || !muted {
-            button(ui, s, r(246.0, 102.0), if muted { "unmute" } else { "mute" },
-                   if muted { "Unmute" } else { "Mute" }, muted);
+            button(ui, s, r(232.0, 116.0), if muted { "unmute" } else { "mute" },
+                   if muted { "Unmute desktop" } else { "Mute desktop" }, muted);
         }
     }
 

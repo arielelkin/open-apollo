@@ -234,9 +234,117 @@ async def desktop(record, *, interrupted=False):
                 await gui.wait()
 
 
+async def runtime_console(*, desktop, bench):
+    """Use the same panel and local socket as a session owner, without hardware."""
+    async with running(runtime=True, bench=bench) as (session, source, port):
+        folder = session.path.parent
+        script = folder / "controls.drive"
+        lines = ["await text Monitor OFF", "text Hardware knob",
+                 "text Stereo link OFF", "text Speakers / ALT Main"]
+        if desktop and bench:
+            # Even an explicitly supplied bench socket must not grant the
+            # desktop session access to the extra operations.
+            lines += ["hits panel- 0", "click @130,442", "drag @585,190 0 -45"]
+        elif desktop:
+            lines += [
+                "await text Blue outlines", "hits panel- 3",
+                "drag @585,190 0 -45", "notext Checking",
+                "click @560,375", "await monitor false false -INF", "await text Blue outlines",
+                # A physical change rotates the token while dragging.
+                "press @585,190", "move @585,140", "text Target -90.0 dB",
+                "monitor false false -INF", "echo moving", "await text 38 dB",
+                "release", "notext Target", "monitor false false -INF",
+                "click @560,375", "await monitor true false -INF", "await text Blue outlines",
+                # HP and preamp controls remain read-only in a desktop session.
+                "drag @815,190 0 30", "drag @130,170 0 -30", "click @180,295",
+                "click @130,442", "text Checking readback", "hits panel- 0",
+                "await text Blue outlines", "text Monitor ON", "text Monitor OFF",
+                "click @350,442", "await text Blue outlines", "notext Monitor OFF",
+                "click @130,442", "await text Blue outlines", "text Monitor OFF",
+                "click @560,375", "await monitor false false -INF", "await text Blue outlines",
+                # A healthy drag survives the former ten-second idle token refresh.
+                "press @585,190", "move @585,145", "wait 10100", "text Target -90.0 dB",
+                "monitor false false -INF", "release", "await monitor false false -90.0 dB",
+                "await text Blue outlines",
+                "click @560,375", "await monitor true false -90.0 dB", "await text Blue outlines",
+                "drag @585,190 0 -45", "notext Checking", "monitor true false -90.0 dB",
+                "drag @585,190 0 45",
+                "await monitor true false -INF", "await text Blue outlines",
+                "click @560,375", "await monitor false false -INF",
+                "await text Blue outlines", "wheel @585,190 1 alt",
+                "await monitor false false -95.5 dB", "await text Blue outlines",
+                "wheel @585,190 -1 alt", "await monitor false false -INF",
+                "await text Blue outlines", "notext Verified on the panel",
+            ]
+        else:
+            lines += [
+                "await text Blue outlines", "hits panel- 15",
+                # A direct send removes the bench grants. A knob that can
+                # only attenuate must be inactive at the minimum level.
+                "click @130,442", "await text Blue outlines", "hits panel- 3",
+                "drag @585,190 0 -45", "notext Checking", "monitor true false -INF",
+                "click @130,442", "await text Blue outlines", "hits panel- 15",
+                # Gain changes only once on release. No local echo while dragging.
+                "press @130,170", "move @130,107", "text Target 40 dB", "text 39 dB",
+                "release", "await text Blue outlines", "text 40 dB",
+                "drag @350,170 0 45", "await text Blue outlines", "text 38 dB",
+                "drag @815,190 0 -45", "text -74.0 dB", "notext Checking",
+                "drag @815,190 0 45", "await text Blue outlines", "notext -74.0 dB",
+                "click @180,295", "await text Blue outlines", "text Pad ON",
+                "click @310,340", "await text Blue outlines", "notext Low cut ON",
+                "click @400,340", "await text Blue outlines", "notext Ø Inv ON",
+                "click @705,376", "await text Blue outlines", "text Dim ON",
+                "click @840,376", "await text Blue outlines", "text Mono ON",
+                "notext Verified on the panel",
+            ]
+        script.write_text("\n".join(lines) + "\n")
+        gui = await asyncio.create_subprocess_exec(
+            Path(CONSOLE).resolve(strict=True), "--panel", "--engine", f"127.0.0.1:{port}",
+            "--monitor-socket", session.path, "--drive", script,
+            *(["--desktop-session"] if desktop else []),
+            env=dict(PATH="/usr/bin:/bin", HOME=str(folder), XDG_RUNTIME_DIR=str(folder)),
+            cwd=folder, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+        try:
+            if desktop:
+                gui.stdin.write(b'{"phase":"ready","id":1}\n')
+                await gui.stdin.drain()
+                if not bench:
+                    await asyncio.wait_for(gui.stdout.readuntil(b"moving\n"), 10)
+                    assert source.state == (0, False)
+                    source.applied = None
+                    source.gain = 38
+            assert await asyncio.wait_for(gui.wait(), 30) == 0
+            if desktop and bench:
+                assert source.applied is None
+            elif desktop:
+                assert source.direct == "input2" and source.state == (0, False)
+                assert source.current["hp1_level_raw"] == 44
+                assert source.current["preamp_0_gain"] == 38
+                assert not source.current["preamp_0_pad"]
+            else:
+                assert source.state == (0, True) and source.direct == "off"
+                assert source.current["hp1_level_raw"] == 0
+                assert source.current["preamp_0_gain"] == 40
+                assert source.current["preamp_1_gain"] == 38
+                assert source.current["monitor_dim"] and source.current["monitor_mono"]
+        finally:
+            if gui.returncode is None:
+                gui.terminate()
+                await gui.wait()
+
+
 @unittest.skipUnless(sys.platform.startswith("linux") and CONSOLE and os.getuid() != 0,
                      "set OA_TEST_UACONSOLE to the built Linux Console as a desktop user")
 class MonitorConsole(unittest.TestCase):
+    def test_runtime_desktop_controls(self):
+        asyncio.run(runtime_console(desktop=True, bench=False))
+
+    def test_runtime_desktop_rejects_bench(self):
+        asyncio.run(runtime_console(desktop=True, bench=True))
+
+    def test_runtime_bench_controls(self):
+        asyncio.run(runtime_console(desktop=False, bench=True))
+
     def test_desktop_playback(self):
         asyncio.run(desktop(False))
 
