@@ -11,6 +11,29 @@ and headphones disconnected.** For a physical check, use only a padded
 recorder on MON L/R, with monitoring and phantom off and no return cable.
 The Apollo can mix live inputs into MON independently of host playback.
 
+## What ran on hardware
+
+One Twin MkII DUO on native Thunderbolt 2 ran the private PipeWire
+1.4.9 profile below at 48 kHz with the 8,192-frame playback buffer
+primed. Firefox ran first, then Ardour, on one continuous transport.
+An independent JACK observer counted 2,384 consecutive 2,048-frame
+periods without a reported fault or xrun. A padded H5 recorded both MON outputs from
+before driver load through removal.
+
+| Check | Result |
+|---|---|
+| Firefox over Pulse | Each of three stereo passages matched the source at 16-bit precision in the digital capture. The two resumes differed from the pause positions by −64 and +64 frames. |
+| Ardour 8.4 via JACK | All 1,103,872 saved stereo frames matched the LINE tap. A second Ardour process reopened the session. After accounting for replay gain, 1,100,809 frames matched exactly between the edge fades. |
+| Analog MON L/R | Both channels carried the expected signals. Peak levels in the quiet windows stayed below −70 dBFS at the padded recorder inputs. |
+
+The physical test used Ardour's Lua host, disconnected playback while
+recording, then routed the unarmed track directly to MON for replay.
+The stereo template and its master bus have separate simulated-device
+coverage. The recorder measurements apply only to the tested gain
+setting and run. They do not establish protection against fault
+transients. The [monitor control test](PANEL-MONITOR.md) exercised the
+CLI and Console separately.
+
 ## Prerequisites
 
 * Build with a C compiler, make, pkg-config and development files for

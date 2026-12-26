@@ -155,15 +155,22 @@ The [Twin MkII DUO duplex mode](driver/TWIN-MKII-EXPERIMENTAL.md)
 supports 48 kHz playback and simultaneous recording from both rear LINE
 inputs. It requires explicit setup after a cold start. Tests on native
 Thunderbolt 2 verified both PCM start orders using separate input and
-playback tones.
+playback tones. Keep speakers and headphones disconnected during experiments.
 
-A later [20-minute test](driver/TWIN-MKII-EXPERIMENTAL.md#extended-playback-and-physical-outputs)
+For supervised Firefox and Ardour 8 tests, use the
+[private 48 kHz session](mixer-engine/PANEL-AUDIO.md) with only a padded
+recorder on MON L/R. With isolated PipeWire 1.4.9, Firefox completed two
+pause/resume cycles. Ardour's Lua host then recorded both LINE inputs,
+saved the take and replayed it directly to MON L/R after reopening.
+The stereo template's master bus was tested on simulated devices.
+The private session leaves desktop audio routing unchanged.
+
+An earlier [20-minute test](driver/TWIN-MKII-EXPERIMENTAL.md#extended-playback-and-physical-outputs)
 on a MacBookPro11,3 started capture first and checked the internal MON
 return during playback. An external recorder on MONITOR L/R detected
 all 300 repetitions of the stereo phrase. The long run did not check
 LINE content. In a separate test at one knob setting, pressing MUTE
-reduced peaks below −82 dBFS at the padded recorder inputs. Keep powered
-speakers and headphones disconnected during experiments. Analog timing,
+reduced peaks below −82 dBFS at the padded recorder inputs. Analog timing,
 fault transients, headphone separation and LINE OUT 3/4 remain unverified.
 
 The tested unit enumerated on Ubuntu 24.04.5 LTS as PCI `1a00:0002` with
