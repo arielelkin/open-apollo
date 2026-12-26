@@ -152,6 +152,11 @@ async def desktop(record, *, interrupted=False):
             "notext Sound Settings", "notext Connect", "hits desktop- 0", "echo absent",
             "await text Apollo detected", "notext INPUT", "notext MONITOR", "notext Twin",
             "notext Sound Settings", "notext Connect", "hits desktop- 0", "echo detected",
+            "await text Audio inactive", "notext Twin", "hits desktop- 0", "echo inactive",
+            "await text System audio in use", "notext INPUT", "echo busy",
+            "await text Driver installation cancelled", "notext Twin", "echo declined",
+            "await text Driver service unavailable", "notext INPUT", "echo service",
+            "await text Audio unavailable", "notext Test instruction", "echo unknown",
             "await text Connected", "text INPUT", "text MONITOR", "text Monitor OFF",
             "notext Beta", "hits desktop- 0", "echo observing",
             "await text No Apollo connected", "notext Twin", "notext MUTED", "echo unplugged",
@@ -169,10 +174,13 @@ async def desktop(record, *, interrupted=False):
                 "await text Closing audio", "notext MUTED", "notext kHz", "echo expired",
             ] if interrupted else [
                 "click @801,524", "await text Disconnect pending", "hits desktop- 0",
+                "text MON unmuted", "echo live", "await text Waiting for MON",
+                "hits desktop- 0", "echo focus", "await text MON above minimum",
                 "click @455,524", "echo pending", "await text Confirmation pending", "click @801,524",
                 "text MONITOR", "notext Test instruction", "click @180,524", "click @455,524",
             ]),
             "await text Disconnected", "notext INPUT", "notext MONITOR", "notext UNKNOWN",
+            *(["text Other devices left muted"] if interrupted else ["notext Other devices left muted"]),
             "notext MUTED", "notext Twin", "notext Test instruction", "hits desktop- 0",
         ]) + "\n")
         env = dict(PATH="/usr/bin:/bin", HOME=str(folder), XDG_RUNTIME_DIR=str(folder),
@@ -203,10 +211,15 @@ async def desktop(record, *, interrupted=False):
                 await expect(f"desktop-{revision} {response}")
 
         try:
-            for phase, reply in [("absent", "absent"), ("detected", "detected"),
-                                 ("observer", "observing"), ("absent", "unplugged")]:
-                await send(phase)
-                await expect(reply)
+            for phase, detail in [("absent", None), ("detected", None), ("detected", "inactive"),
+                                  ("error", "busy"), ("error", "declined"), ("error", "service"),
+                                  ("error", "unknown")]:
+                await send(phase, detail=("Test instruction" if detail == "unknown" else detail))
+                await expect(detail or phase)
+            await send("observer")
+            await expect("observing")
+            await send("absent")
+            await expect("unplugged")
             await send("select", input_selected=False, output_selected=True)
             await expect("selecting")
             if record:
@@ -223,10 +236,14 @@ async def desktop(record, *, interrupted=False):
                 source.stalled = True
                 await expect("expired")
             else:
-                await send("finish", parked=False)
+                await send("finish", parked=False, detail="monitor_live")
+                await expect("live")
+                await send("finish", parked=False, detail="monitor_focus")
+                await expect("focus")
+                await send("finish", parked=False, detail="monitor_level")
                 await expect("pending")
                 await send("finish", "off", parked=True)
-            await send("closed")
+            await send("closed", detail="muted" if interrupted else None)
             assert await asyncio.wait_for(gui.wait(), 8) == 0
         finally:
             if gui.returncode is None:

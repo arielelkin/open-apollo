@@ -1,5 +1,5 @@
 //! A graphical front end for a local session owner. Status comes from
-//! the parent on stdin. The mixer connection remains strictly read-only.
+//! the parent on stdin. Mixer writes require the separate local control socket.
 use std::cell::Cell;
 use std::io::{BufRead, Write};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -74,6 +74,10 @@ impl Desktop {
 
     pub fn phase(&self) -> &str {
         self.status["phase"].as_str().unwrap_or("waiting")
+    }
+
+    pub fn detail(&self) -> Option<&str> {
+        self.status["detail"].as_str()
     }
 
     pub fn id(&self) -> String {

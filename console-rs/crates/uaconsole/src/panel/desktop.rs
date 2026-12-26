@@ -17,6 +17,7 @@ fn disabled(ui: &mut Ui, r: Rect, text: &str) {
 
 pub fn status(s: &Desktop, live: bool) -> &'static str {
     match s.phase() {
+        "detected" if s.detail() == Some("inactive") => "Apollo detected · Audio inactive",
         "detected" => "Apollo detected",
         "starting" => "Starting audio…",
         "select" => "Audio routing",
@@ -26,8 +27,14 @@ pub fn status(s: &Desktop, live: bool) -> &'static str {
         "finish" => "Confirmation pending",
         "stopping" if live => "Disconnecting…",
         "stopping" => "Closing audio…",
+        "closed" if s.detail() == Some("muted") => "Disconnected · Other devices left muted",
         "closed" => "Disconnected",
-        "error" => "Audio unavailable",
+        "error" => match s.detail() {
+            Some("busy") => "System audio in use",
+            Some("declined") => "Driver installation cancelled",
+            Some("service") => "Driver service unavailable",
+            _ => "Audio unavailable",
+        },
         "hold" => "Driver active",
         "interrupt" => "Audio interrupted",
         "lost" => "Connection lost",
@@ -55,6 +62,13 @@ pub fn transport(ui: &mut Ui, s: &Desktop, live: bool) {
             button(ui, s, confirm, "off", text, false);
         } else {
             disabled(ui, confirm, text);
+            let reason = match s.detail() {
+                Some("monitor_focus") => "Waiting for MON",
+                Some("monitor_live") => "MON unmuted",
+                Some("monitor_level") => "MON above minimum",
+                _ => return,
+            };
+            label(ui, r(28.0, 318.0), reason, 14.0, DIM, Align::Left);
         }
         return;
     }
