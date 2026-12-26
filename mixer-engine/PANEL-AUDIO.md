@@ -142,6 +142,15 @@ The driver host tests cover shared locking separately. Neither fixture runs
 a kernel interrupt or accesses hardware. The unlink case needs `pw-dump`.
 
 The same test runs from pytest when these dependencies are present.
+`python3 -m pytest mixer-engine/tests/test_panel_audio.py -k desktop_tunnels`
+also runs the desktop and backend on two isolated graphs. It resumes a
+paused player after the default output changes, checks that a second
+stream pinned to another output stays muted, records stereo LINE and
+verifies the original routes and mutes after shutdown. It needs the
+PipeWire Pulse tunnel module, `pacat`, `pactl`, `pw-cli`, `pw-metadata`,
+`gst-launch-1.0`, `gst-inspect-1.0` and the GStreamer `audiotestsrc` and
+`pulsesink` elements.
+
 The simulated tests have passed with the following userspace packages on
 an Ubuntu 24.04 host. Additional stacks were unpacked privately. These
 checks cover the private software graph only.

@@ -839,18 +839,17 @@ def test_unsupported_policy(compiled, linked):
                              f"Linked with libwireplumber {linked}\n")
 
 
-def test_clocked_audio_session():
-    """Run the full private graph when the audio dependencies are present."""
+def require_clocked_audio(env, *clients):
     if sys.platform != "linux" or os.geteuid() == 0:
         pytest.skip("needs an unprivileged Linux user")
-    for tool in ("cc", "pkg-config", "pw-play", "pw-record", "pw-link", "pw-dump",
-                 "pipewire", "wireplumber", "setpriv"):
-        path = None if tool in ("cc", "pkg-config") else audio.SYSTEM_PATH
+    for tool in ("cc", "pkg-config", "pw-link", "pw-dump", "pipewire", "wireplumber",
+                 "setpriv", *clients):
+        path = None if tool in ("cc", "pkg-config", "pactl", "pacat") else audio.SYSTEM_PATH
         if not shutil.which(tool, path=path):
             pytest.skip(f"private stereo integration needs {tool}")
     try:
         version = audio.policy_version(subprocess.check_output(
-            ["wireplumber", "--version"], env={"PATH": audio.SYSTEM_PATH}, text=True))
+            ["wireplumber", "--version"], env=env, text=True, timeout=3))
     except ValueError as exc:
         pytest.skip(str(exc))
     if version == "0.4" and not shutil.which("pw-metadata", path=audio.SYSTEM_PATH):
@@ -860,5 +859,148 @@ def test_clocked_audio_session():
         pytest.skip(f"private stereo integration needs WirePlumber {config}")
     if subprocess.run(["pkg-config", "--exists", "alsa", "libpipewire-0.3 >= 0.3.68"]).returncode:
         pytest.skip("private stereo integration needs ALSA and PipeWire >= 0.3.68 development files")
+    return version
+
+
+def test_clocked_audio_session(tmp_path):
+    """Run the full private graph when the audio dependencies are present."""
+    require_clocked_audio(audio.Supervisor(tmp_path, lambda: None).env, "pw-play", "pw-record")
     runner = Path(__file__).with_name("audio") / "run.py"
     subprocess.run([sys.executable, "-B", runner], check=True, timeout=180)
+
+
+def test_desktop_tunnels_follow_paused_playback(monkeypatch):
+    """Only the unpinned Pulse stream should follow the new default."""
+    from array import array
+    from contextlib import suppress
+    import tempfile
+
+    monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
+    import oa_desktop as desktop
+    from audio import run as fixture
+
+    def drive():
+        # fdsrc waits for its first byte, holding both playback branches
+        # in PAUSED with their Pulse streams already linked to old sinks.
+        player = user.launch("gst-launch-1.0", "-q", "audiotestsrc", "!", "pulsesink",
+                             "audiotestsrc", "!", "pulsesink", "device=headset",
+                             "fdsrc", "!", "fakesink", stdin=subprocess.PIPE)
+
+        def wait(read, matches):
+            deadline = time.monotonic() + 5
+            while not matches(value := read()):
+                assert time.monotonic() < deadline, value
+                time.sleep(.05)
+            return value
+
+        def routes(state, paused):
+            names = {n["index"]: n["name"] for n in state["sinks"]}
+            return {names.get(s["sink"]): s["index"] for s in state["sink_inputs"]
+                    if s["corked"] == paused}
+
+        def stereo(path, channels):
+            # The tunnels resample. Check both channels over a block of
+            # complete frames without assuming a fixed latency or phase.
+            frame = 4 * channels
+            start = path.stat().st_size // frame - 1024
+            if start < 0:
+                return False
+            with path.open("rb") as f:
+                f.seek(start * frame)
+                data = array("i", f.read(frame * 1024))
+            left, right = data[::channels], data[1::channels]
+            if channels == 2:
+                return min(left) > 0 and max(right) < 0
+            return all(min(side) < -65536 and max(side) > 65536 for side in (left, right))
+
+        capture = user.folder / "capture.raw"
+        with player.stdin, capture.open("wb") as out:
+            before = wait(lambda: routes(session.snapshot(), True),
+                          lambda r: r.keys() == {"oa_monitor", "headset"})
+            with session:
+                for kind, name in desktop.NAMES.items():
+                    session.pact("set-default-" + kind, name)
+                    if policy == "0.4":
+                        # Like Supervisor.prepare, supply the effective default.
+                        # The 0.4 policy profile omits the default-nodes module.
+                        subprocess.run(
+                            ["pw-metadata", "-n", "default", "0", "default.audio." + kind,
+                             json.dumps({"name": name}), "Spa:String:JSON"],
+                            check=True, env=user.env, timeout=3, stdout=subprocess.DEVNULL)
+                status = wait(session.check, lambda s: all(v["selected"] for v in s.values()))
+                assert not any(v["active"] or v["elsewhere"] or v["muted"] for v in status.values())
+                player.stdin.write(b"1")
+                player.stdin.flush()
+                recorder = user.launch(shutil.which("pacat"), "--record", "--raw",
+                                       "--latency-msec=100", "--channels=2", "--rate=48000",
+                                       "--format=s32le", stdout=out)
+                status = wait(session.check, lambda s: all(v["active"] == 1 for v in s.values())
+                              and s["sink"]["elsewhere"] == 1)
+                assert not status["source"]["elsewhere"]
+                assert routes(session.snapshot(), False) == {
+                    desktop.NAMES["sink"]: before["oa_monitor"], "headset": before["headset"]}
+                wait(lambda: stereo(backend / "monitor.raw", 10), bool)
+                wait(lambda: stereo(capture, 2), bool)
+                for child in (player, recorder):
+                    child.terminate()
+                    child.wait(3)
+                wait(session.snapshot, lambda s: not s["sink_inputs"] and not s["source_outputs"])
+            assert all(p.poll() is not None for p in session.children)
+            assert desktop.defaults(session.env) == session.previous
+            assert not session.left_muted
+            assert {k: v["mute"] for k, v in desktop.devices(session.snapshot())} == {
+                k: v["mute"] for k, v in session.original.items()}
+
+    async def exercise():
+        await user.prepare()
+        session.pact("load-module", "module-null-sink", "sink_name=oa_monitor")
+        session.pact("load-module", "module-null-sink", "sink_name=headset")
+        await user.command("pw-cli", "create-node", "adapter",
+                           "{ factory.name=support.null-audio-sink node.name=oa_line "
+                           "media.class=Audio/Source/Virtual audio.position=[FL FR] "
+                           "object.linger=true }")
+        for kind, name in desktop.TARGETS.items():
+            session.pact("set-default-" + kind, name)
+        ready = asyncio.Event()
+        task = asyncio.create_task(audio.serve(backend, lambda: fixture.PCM, lambda: None,
+                                               lambda _: ready.set(), plugins=backend))
+        try:
+            await user.wait(lambda: ready.is_set() or task.done(), "fake duplex", timeout=10)
+            if task.done():
+                task.result()
+            await asyncio.to_thread(drive)
+            assert not task.done()
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        assert not (backend / "ready").exists()
+        fixture.lifecycle(backend, True)
+
+    with tempfile.TemporaryDirectory(prefix="oa-test-", dir="/tmp") as name:
+        backend = Path(name) / "engine"
+        backend.mkdir(mode=0o700)
+        user = audio.Supervisor(Path(name) / "desktop", lambda: None)
+        user.folder.mkdir(mode=0o700)
+        policy = require_clocked_audio(user.env, "pacat", "pactl", "gst-launch-1.0",
+                                       "gst-inspect-1.0", "pw-cli", "pw-metadata")
+        prefix = Path(shutil.which("pw-cli", path=audio.SYSTEM_PATH)).resolve().parents[1]
+        module = "pipewire-0.3/libpipewire-module-pulse-tunnel.so"
+        if not any(prefix.glob("lib*/" + module)) and not any(prefix.glob("lib/*/" + module)):
+            pytest.skip("desktop tunnel integration needs the PipeWire Pulse tunnel module")
+        session = desktop.Desktop(backend, env=user.env, pactl=shutil.which("pactl"))
+        for element in ("audiotestsrc", "pulsesink"):
+            if subprocess.run(["gst-inspect-1.0", element], env=user.env, timeout=30,
+                              stdout=subprocess.DEVNULL).returncode:
+                pytest.skip(f"desktop tunnel integration needs GStreamer {element}")
+        # build() assigns audio.BRIDGE. Restore it after this test.
+        monkeypatch.setattr(audio, "BRIDGE", backend / "oa-pw-duplex")
+        fixture.build(backend)
+        with (backend / "line.raw").open("wb") as source:
+            block = array("i", [2**24, -2**24] + [0] * 14) * fixture.RATE
+            for _ in range(20):
+                block.tofile(source)
+        try:
+            asyncio.run(exercise())
+        finally:
+            user.stop()
