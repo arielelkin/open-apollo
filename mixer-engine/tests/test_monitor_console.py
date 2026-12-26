@@ -256,7 +256,7 @@ async def runtime_console(*, desktop, bench):
     async with running(runtime=True, bench=bench) as (session, source, port):
         folder = session.path.parent
         script = folder / "controls.drive"
-        lines = ["await text Monitor OFF", "text Hardware knob",
+        lines = ["await text Monitor OFF", "text Hardware knob", "text MON MUTED",
                  "text Stereo link OFF", "text Speakers / ALT Main"]
         if desktop and bench:
             # Even an explicitly supplied bench socket must not grant the
@@ -264,9 +264,10 @@ async def runtime_console(*, desktop, bench):
             lines += ["hits panel- 0", "click @130,442", "drag @585,190 0 -45"]
         elif desktop:
             lines += [
-                "await text Blue outlines", "hits panel- 3",
+                "await text Blue outlines", "hits panel- 3", "text Read only",
                 "drag @585,190 0 -45", "notext Checking",
                 "click @560,375", "await monitor false false -INF", "await text Blue outlines",
+                "text MON UNMUTED",
                 # Resizing or escaping cancels the gesture, including any
                 # further motion before the mouse button is released.
                 "press @585,190", "move @585,140", "text Target -90.0 dB",
@@ -303,7 +304,7 @@ async def runtime_console(*, desktop, bench):
             ]
         else:
             lines += [
-                "await text Blue outlines", "hits panel- 15",
+                "await text Blue outlines", "hits panel- 15", "text Lower only",
                 # A direct send removes the bench grants. A knob that can
                 # only attenuate must be inactive at the minimum level.
                 "click @130,442", "await text Blue outlines", "hits panel- 3",

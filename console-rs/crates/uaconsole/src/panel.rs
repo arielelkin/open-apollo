@@ -236,7 +236,7 @@ pub fn draw(ui: &mut Ui, mixer: &EngineMixer) {
         label(ui, Rect::new(490.0, y, 25.0, 24.0), side, 12.0, DIM, Align::Left);
         meter(ui, 516.0, y, 394.0, store, output.meters.get(i));
     }
-    let muted = if mon.mute { "MUTED" } else { "UNMUTED" };
+    let muted = if mon.mute { "MON MUTED" } else { "MON UNMUTED" };
     let mute = Rect::new(490.0, 350.0, 137.0, 49.0);
     let action = mixer.panel_control(PanelControl::Mute);
     let tint = if mon.mute { RED } else { GREEN };

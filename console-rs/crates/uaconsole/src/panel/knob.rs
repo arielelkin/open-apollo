@@ -42,11 +42,19 @@ fn face(size: u32, position: Option<f64>, focus: bool, enabled: bool) -> ImageDa
     ImageData { width: n, height: n, rgba }
 }
 
+fn readout(kind: PanelControl, db: f64) -> String {
+    match kind {
+        PanelControl::Gain(_) => format!("{db:.0} dB"),
+        // The headphone encoder reports its minimum, not a mute state.
+        PanelControl::Headphones if db <= -96.0 => "MIN".into(),
+        _ => tapers::format_monitor_db(db),
+    }
+}
+
 pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect, db: Option<f64>, focus: bool) {
     let input = matches!(kind, PanelControl::Gain(_));
     let action = mixer.panel_control(kind);
     let taper = |db| if input { tapers::preamp::tapered_from_db(db) } else { tapers::monitor::tapered_from_db(db) };
-    let display = |db| if input { format!("{db:.0} dB") } else { tapers::format_monitor_db(db) };
     let preview = mixer.panel_preview(kind);
     let position = preview.or(db).map(taper);
     let fingerprint = position.map_or(0, |v| (v * 10000.0).round() as u64 + 1) * 4
@@ -56,11 +64,13 @@ pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect
     }) {
         ui.image(&key, r, None, None, 1.0);
     }
-    let value = db.map_or_else(|| "—".into(), display);
+    let value = db.map_or_else(|| "—".into(), |db| readout(kind, db));
     let secondary = if let Some(target) = preview {
-        Some((format!("Target {}", display(target)), AMBER))
+        Some((format!("Target {}", readout(kind, target)), AMBER))
     } else if input {
         Some(("GAIN".to_owned(), DIM))
+    } else if kind == PanelControl::Headphones && db.is_some() {
+        Some(if action.is_some() { ("Lower only".into(), BLUE) } else { ("Read only".into(), DIM) })
     } else {
         None
     };
@@ -72,5 +82,17 @@ pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect
     }
     if let (Some(id), Some(db)) = (action, db) {
         ui.hit(r, id, HitKind::Knob { value: taper(db), span: 300.0, reset: None });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimum_headphone_level_is_not_a_mute_receipt() {
+        assert_eq!(readout(PanelControl::Headphones, -96.0), "MIN");
+        assert_eq!(readout(PanelControl::Headphones, -95.5), "-95.5 dB");
+        assert_eq!(readout(PanelControl::Level, -96.0), "-INF");
     }
 }
