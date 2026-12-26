@@ -176,6 +176,9 @@ async def batched_capture(folder):
         for _ in range(48):
             blocks.append(await asyncio.wait_for(child.stdout.readexactly(2048 * 8), 3))
             stamps.append(time.monotonic())
+            if len(blocks) == 1 and (folder / "late-pair").exists():
+                assert "C late-pair" not in (folder / "pcm.calls").read_text().splitlines(), (
+                    "recording started after the delayed pair")
     finally:
         if child.returncode is None:
             child.terminate()
@@ -322,7 +325,7 @@ async def trial(folder, plugins, fault):
             line.write(block)
 
     pcm = PCM
-    if fault == "unlink":
+    if fault in ("unlink", "late-pair"):
         plugins = folder
         build_clock(folder, worker_lag=512)
         pcm = DRIVER_PCM
@@ -333,7 +336,9 @@ async def trial(folder, plugins, fault):
 
     if fault == "start":
         (folder / "fault-start").touch()
-    if fault in ("batched", "unlink"):
+    if fault == "late-pair":
+        (folder / "late-pair").touch()
+    if fault in ("batched", "unlink", "late-pair"):
         (folder / "batch-capture").touch()
     if fault in (None, "batched", "playback", "bridge", "panel"):
         (folder / "late-playback").touch()
@@ -382,8 +387,10 @@ async def trial(folder, plugins, fault):
         elif fault == "unlink":
             await unlink_playback(folder, task)
             assert not task.done()
-        elif fault == "batched":
+        elif fault in ("batched", "late-pair"):
             await batched_capture(folder)
+            if fault == "late-pair":
+                assert (folder / "pcm.calls").read_text().splitlines().count("C late-pair") == 1
             assert not task.done()
         elif fault in ("client-kill", "client-stall"):
             await lose_client(folder, task, fault == "client-stall")
@@ -578,7 +585,7 @@ def main():
         build(root)
         reject_invalid_playback(root)
         adapter_stops(root)
-        for fault in (None, "batched", "unlink", "start", "stall", "xrun", "gone", "panel", "watchdog",
+        for fault in (None, "batched", "late-pair", "unlink", "start", "stall", "xrun", "gone", "panel", "watchdog",
                       "playback", "capture", "wireplumber", "pipewire", "bridge",
                       "suspend-p", "suspend-c", "client-kill", "client-stall"):
             path = root / (fault or "steady")

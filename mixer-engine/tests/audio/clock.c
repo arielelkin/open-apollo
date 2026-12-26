@@ -26,6 +26,7 @@ struct tick {
     snd_pcm_ioplug_t io;
     uint64_t origin;
     int batch;
+    int late_pair;
     int running;
 };
 static uint64_t frame(void)
@@ -92,6 +93,7 @@ static int prepare(snd_pcm_ioplug_t *io)
         usleep(20000);
     s->running = 0;
     s->batch = io->stream == SND_PCM_STREAM_CAPTURE && access("batch-capture", F_OK) == 0;
+    s->late_pair = s->batch && access("late-pair", F_OK) == 0;
     s->origin = frame();
 #ifdef PCM_CLOCK_PLUGIN
     qa_open(io->stream == SND_PCM_STREAM_CAPTURE, s->origin);
@@ -113,6 +115,17 @@ static snd_pcm_sframes_t pos(snd_pcm_ioplug_t *io)
     /* A late capture wakeup can expose two complete periods at once.
      * Start at a pair boundary, after normal playback prefill. */
     uint64_t elapsed = frame() - s->origin;
+    /* Playback has a 20 ms head start in this case. Report the pair
+     * ending at period 70 three quarters of a period late. The device
+     * keeps running and both periods must subsequently be delivered. */
+    if (s->late_pair && elapsed >= 70 * io->period_size &&
+        elapsed < 70 * io->period_size + 3 * io->period_size / 4) {
+        if (s->late_pair == 1) {
+            mark(io, "late-pair");
+            s->late_pair = 2;
+        }
+        elapsed = 68 * io->period_size;
+    }
     if (s->batch && elapsed >= 16 * io->period_size)
         elapsed -= elapsed % (2 * io->period_size);
 #ifdef PCM_CLOCK_PLUGIN

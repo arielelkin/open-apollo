@@ -28,7 +28,7 @@
 #error "The stereo bridge requires little-endian PCM"
 #endif
 
-enum { BACKLOG = 3, PREFILL = RING / FRAMES - 1 };
+enum { BACKLOG = 3, PREFILL = RING / FRAMES };
 #define SECOND 1000000000ULL
 #define PERIOD (FRAMES * SECOND / RATE)
 
@@ -175,11 +175,11 @@ static void on_monitor(void *data)
             g->priming = false;
             g->ready = true;
             g->last = now(CLOCK_BOOTTIME);
-            /* SAMPLE_POS advances from PREPARE, before playback has collected
-             * the four periods it needs for START. Waiting for all four
-             * from capture would spend a full ring before the first trigger.
-             * Supply three silent periods up front. The fourth and every
-             * subsequent period follow capture. Never count pad as progress. */
+            /* SAMPLE_POS runs from PREPARE. Fill the entire ALSA ring
+             * with silence so START never waits for the capture clock.
+             * A late pair of capture periods then has two periods of
+             * headroom less the offset between the two PREPAREs.
+             * No padding after startup and no credit for pad as progress. */
             g->silence = PREFILL;
             flush(g);
         } else {

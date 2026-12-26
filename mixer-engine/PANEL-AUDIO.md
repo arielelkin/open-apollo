@@ -61,6 +61,8 @@ One case makes two capture periods available at a time. The bridge spaces
 successive graph cycles by at least half a period (21.3 ms at 48 kHz) so
 recording clients have time to consume each block. Normal capture still
 sets the pace. The test checks delivery timing and every recorded frame.
+A second case starts playback first and delays one pair by another
+32 ms. It checks that playback stays live and both LINE blocks arrive.
 The unlink case plays a marker, waits for three seconds of silence and
 removes both playback links individually while a recorder stays connected.
 It requires continuous LINE data and silent output for two more ring lengths.
@@ -266,9 +268,11 @@ python3 tools/oa-daemon-client.py audio "$DIR" firefox --no-remote --profile "$P
 
 ### Buffering and shutdown
 
-The graph uses 2,048-frame blocks at 48 kHz. Three silent periods give
-playback a head start while capture supplies the fourth period and then
-clocks the graph. This buffering adds latency. A full-scale app signal is
+The graph uses 2,048-frame blocks at 48 kHz. The bridge fills the four
+playback periods with silence at startup so playback can start without
+waiting for capture. This adds one period (42.7 ms) compared with
+prefilling three. Each capture period then drives one graph cycle.
+A full-scale app signal is
 attenuated by a factor of 64 before MON playback. All eight other playback
 lanes remain zero. This limit applies only to samples sent from the host.
 Audio capture runs continuously while the session is open. The daemon
