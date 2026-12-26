@@ -234,6 +234,11 @@ fn reconnects_and_reloads() {
     let server = mock(MockOptions::default());
     let mut store = live_store(&server, Options { min_backoff: Duration::from_millis(100), ..Options::default() });
     let tree_rev = store.tree_revision();
+    // Live means the tree is installed. The mock may still be reading
+    // subscription frames when we drop the connection or count them.
+    let multi = || server.received_commands().iter().filter(|c| *c == "subscribe mode=multi").count();
+    wait_until("initial multi subscription", T, || multi() >= 1);
+    assert_eq!(multi(), 1);
     server.drop_clients();
     drain_until(&mut store, "drop noticed", T, |s| *s.status() != Status::Live);
     assert!(
@@ -242,7 +247,8 @@ fn reconnects_and_reloads() {
         store.status()
     );
     drain_until(&mut store, "live again", T, |s| *s.status() == Status::Live);
-    assert_eq!(server.received_commands().iter().filter(|c| *c == "subscribe mode=multi").count(), 2);
+    wait_until("reconnected multi subscription", T, || multi() >= 2);
+    assert_eq!(multi(), 2);
     assert_eq!(store.connection().unwrap().counters().connects, 2);
     assert_eq!(store.tree_revision(), tree_rev + 1);
     assert!(store.subscribed_paths().len() > 3000);
