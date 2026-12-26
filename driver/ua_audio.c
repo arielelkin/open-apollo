@@ -2997,6 +2997,23 @@ static void ua_audio_adopt_fw_rate(struct ua_device *ua)
 	ua_ctl_notify_name(ua, "Sample Rate");
 }
 
+/*
+ * The cold capture batch replaces the low byte. On a Twin MkII that
+ * would set input 1 GainC to 41 dB and overwrite two bits of input 2
+ * (S3), Hi-Z impedance (S13), input 1's custom preamp bytes including
+ * GainB and GainA (S16-22), and both knob step fields (S23). See
+ * ua_preamp_setting(). Keep S1 as on the tested DUO too. Its low byte
+ * is unidentified, below the known mic impedance fields.
+ */
+static bool ua_capture_batch_skip(u32 device_type, unsigned int setting)
+{
+	if (setting == 2) /* monitor level and mute */
+		return true;
+	return device_type == UA_DEV_APOLLO_TWIN_MKII &&
+	       (setting == 1 || setting == 3 || setting == 13 ||
+		(setting >= 16 && setting <= 23));
+}
+
 static int ua_audio_connect(struct ua_device *ua)
 {
 	struct ua_audio *audio = &ua->audio;
@@ -3275,10 +3292,11 @@ post_handshake:
 					 * The daemon's 50-param monitor init
 					 * writes correct values via ioctl later.
 					 *
-					 * Exception: capture routing requires
-					 * settings 1-37 = 0x20/0xFF (Windows
-					 * BAR0 capture) plus setting[35] = 0x05
-					 * (channel config count).
+					 * Capture routing seeds 1-37 with
+					 * 0x20/0xFF (Windows BAR0 capture) and
+					 * S35 with 0x05/0x1F (channel count).
+					 * ua_capture_batch_skip() also leaves
+					 * the Twin MkII preamp settings alone.
 					 *
 					 * SKIP setting[2] — monitor core (volume,
 					 * mute, source, dim).  Writing 0x20 to it
@@ -3297,8 +3315,8 @@ post_handshake:
 					if (!ua->dsp_inherited) {
 						int s;
 						for (s = 1; s < UA_MIXER_BATCH_COUNT; s++) {
-							if (s == 2)
-								continue; /* skip monitor */
+							if (ua_capture_batch_skip(ua->device_type, s))
+								continue;
 							ua->mixer_val[s] = 0x20;
 							ua->mixer_mask[s] = 0xFF;
 						}

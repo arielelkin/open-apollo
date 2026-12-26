@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Exercise the cached capture settings before the first mixer flush."""
+import re
+
+import csrc
+
+
+def test_capture_batch_preserves_preamp_and_monitor():
+    audio = csrc.source('ua_audio.c')
+    connect = csrc.extract(audio, 'static int ua_audio_connect(')
+    seed = csrc.extract(connect, 'if (!ua->dsp_inherited) {')
+    defs = re.findall(r'^#define UA_(?:DEV_APOLLO_(?:TWIN_MKII|TWIN_X|X4)|MIXER_BATCH_COUNT)\s+.*$',
+                      csrc.source('ua_apollo.h'), re.M)
+    helper = csrc.extract(audio, 'static bool ua_capture_batch_skip(')
+    prefix = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef uint32_t u32;
+struct ua_device {
+	u32 device_type;
+	u32 mixer_val[UA_MIXER_BATCH_COUNT], mixer_mask[UA_MIXER_BATCH_COUNT];
+	bool mixer_dirty, dsp_inherited;
+};
+'''
+    main = r'''
+static void check(u32 type, bool inherited)
+{
+	struct ua_device ua = { .device_type = type, .dsp_inherited = inherited };
+
+	for (int s = 0; s < UA_MIXER_BATCH_COUNT; s++) {
+		ua.mixer_val[s] = 0xab00 + s;
+		ua.mixer_mask[s] = 0xcd00 + s;
+	}
+	seed(&ua);
+	assert(ua.mixer_dirty == !inherited);
+	for (u32 s = 0; s < UA_MIXER_BATCH_COUNT; s++) {
+		bool twin = type == UA_DEV_APOLLO_TWIN_MKII;
+		bool keep = inherited || s == 0 || s == 2 ||
+			(twin && (s == 1 || s == 3 || s == 13 || (s >= 16 && s <= 23)));
+
+		assert(ua.mixer_val[s] == (keep ? 0xab00 + s : s == 35 ? 5 : 0x20));
+		assert(ua.mixer_mask[s] == (keep ? 0xcd00 + s : s == 35 ? 0x1f : 0xff));
+	}
+}
+int main(void)
+{
+	for (int inherited = 0; inherited < 2; inherited++) {
+		check(UA_DEV_APOLLO_X4, inherited);
+		check(UA_DEV_APOLLO_TWIN_X, inherited);
+		check(UA_DEV_APOLLO_TWIN_MKII, inherited);
+	}
+	return 0;
+}
+'''
+    csrc.build_and_run('\n'.join([*defs, prefix, helper,
+                                  'static void seed(struct ua_device *ua) {', seed, '}', main]))
