@@ -1,4 +1,4 @@
-//! The mixer stays on screen for the lifetime of the desktop window.
+//! Only a live, identified session displays the mixer.
 //! Render device and routing state, never free-form instructions from the owner.
 use super::*;
 use engine_model::Desktop;
@@ -15,28 +15,33 @@ fn disabled(ui: &mut Ui, r: Rect, text: &str) {
     label(ui, r, text, 15.0, DIM, Align::Center);
 }
 
-pub fn status(ui: &mut Ui, s: &Desktop, live: bool) {
-    let state = match s.phase() {
-        "idle" => "Available",
-        "starting" => "Connecting…",
+pub fn status(s: &Desktop, live: bool) -> &'static str {
+    match s.phase() {
+        "detected" => "Apollo detected",
+        "starting" => "Starting audio…",
         "select" => "Audio routing",
-        "ready" if live => "Connected",
-        "ready" => "Waiting for data",
+        "ready" | "observer" if live => "Connected",
+        "ready" | "observer" => "Waiting for audio data",
         "finish" if !s.can_disconnect() => "Disconnect pending",
-        "finish" | "stopping" => "Disconnecting…",
+        "finish" => "Confirmation pending",
+        "stopping" if live => "Disconnecting…",
+        "stopping" => "Closing audio…",
         "closed" => "Disconnected",
-        "error" => "Connection failed",
+        "error" => "Audio unavailable",
         "hold" => "Driver active",
         "interrupt" => "Audio interrupted",
         "lost" => "Connection lost",
-        _ => "Offline",
-    };
-    let tint = if live && s.phase() == "ready" { GREEN } else { DIM };
-    if let Some(rate) = s.sample_rate().filter(|_| live) {
-        label(ui, Rect::new(609.0, 31.0, 140.0, 34.0),
+        _ => "No Apollo connected",
+    }
+}
+
+pub fn header(ui: &mut Ui, s: &Desktop) {
+    let tint = if matches!(s.phase(), "ready" | "observer") { GREEN } else { DIM };
+    if let Some(rate) = s.sample_rate() {
+        label(ui, Rect::new(609.0, 31.0, 119.0, 34.0),
               &format!("{} kHz", rate as f64 / 1000.0), 14.0, DIM, Align::Right);
     }
-    label(ui, Rect::new(755.0, 31.0, 177.0, 34.0), state, 16.0, tint, Align::Right);
+    label(ui, Rect::new(735.0, 31.0, 197.0, 34.0), status(s, true), 16.0, tint, Align::Right);
 }
 
 pub fn transport(ui: &mut Ui, s: &Desktop, live: bool) {
@@ -53,10 +58,7 @@ pub fn transport(ui: &mut Ui, s: &Desktop, live: bool) {
         }
         return;
     }
-    if s.phase() == "idle" && s.monitor_available() {
-        let mode = if s.recording() { "☑  Recording mode" } else { "☐  Recording mode" };
-        button(ui, s, r(28.0, 198.0), "record", mode, false);
-    } else if s.phase() == "select" {
+    if s.phase() == "select" {
         let routing = match s.routes() {
             (false, false) => "System input and output unassigned",
             (false, true) => "System input unassigned",
@@ -64,7 +66,7 @@ pub fn transport(ui: &mut Ui, s: &Desktop, live: bool) {
             (true, true) => "System audio levels",
         };
         label(ui, r(28.0, 520.0), routing, 15.0, DIM, Align::Left);
-    } else if s.recording() && matches!(s.phase(), "ready" | "idle") {
+    } else if s.recording() && s.phase() == "ready" {
         label(ui, r(28.0, 520.0), "Recording mode", 15.0, DIM, Align::Left);
     } else if let Some((level, muted)) = s.volume().filter(|_| s.phase() == "ready") {
         label(ui, r(28.0, 124.0), &format!("Desktop {level}%"), 14.0, TEXT, Align::Left);
@@ -80,14 +82,7 @@ pub fn transport(ui: &mut Ui, s: &Desktop, live: bool) {
         }
     }
 
-    if matches!(s.phase(), "idle" | "absent" | "select" | "ready") {
-        button(ui, s, r(556.0, 192.0), "sound", "Sound Settings", false);
-    }
-    let connection = r(761.0, 171.0);
-    match s.phase() {
-        "absent" | "waiting" => disabled(ui, connection, "Connect"),
-        "idle" => button(ui, s, connection, "connect", "Connect", true),
-        "ready" | "select" => button(ui, s, connection, "stop", "Disconnect", false),
-        _ => {}
+    if matches!(s.phase(), "ready" | "select") {
+        button(ui, s, r(761.0, 171.0), "stop", "Disconnect", false);
     }
 }

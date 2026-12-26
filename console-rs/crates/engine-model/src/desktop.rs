@@ -62,10 +62,6 @@ impl Desktop {
         self.status["record"].as_bool().unwrap_or(false)
     }
 
-    pub fn monitor_available(&self) -> bool {
-        self.status["monitor_available"].as_bool().unwrap_or(false)
-    }
-
     pub fn can_disconnect(&self) -> bool {
         self.phase() == "interrupt" || self.status["parked"] == true
     }
@@ -75,8 +71,7 @@ impl Desktop {
     }
 
     pub fn request(&self, action: &str) {
-        if matches!(action, "record" | "connect" | "sound" | "stop"
-                    | "off" | "down" | "up" | "mute" | "unmute") {
+        if matches!(action, "stop" | "off" | "down" | "up" | "mute" | "unmute") {
             let _ = writeln!(std::io::stdout().lock(), "{} {action}", self.id());
         }
     }
@@ -84,7 +79,7 @@ impl Desktop {
     /// The window close button requests the regular handoff. Only a
     /// confirmed idle window can exit without losing its session owner.
     pub fn request_close(&self) -> bool {
-        if matches!(self.phase(), "waiting" | "absent" | "idle" | "closed" | "error" | "lost" | "hold") {
+        if matches!(self.phase(), "waiting" | "absent" | "detected" | "observer" | "closed" | "error" | "lost" | "hold") {
             return true;
         }
         self.request("stop");

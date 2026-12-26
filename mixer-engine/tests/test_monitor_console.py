@@ -130,30 +130,33 @@ async def desktop(record, *, interrupted=False):
         script.write_text("\n".join([
             # The observer is already running. A local connection alone must
             # never expose a device, live meters or switch states while idle.
-            "await text Sound Settings", "text Open Apollo Console", "text Offline",
-            "text INPUT", "text MONITOR", "text Direct monitoring", "text UNKNOWN",
-            "notext Twin", "notext kHz", "notext Set up", "notext Test instruction",
-            "notext UNMUTED", "notext MUTED", "hits desktop- 1", "click @650,524",
-            "await text Available", "text Open Apollo Console", "text UNKNOWN",
-            "notext Test instruction", "notext Twin",
-            *(["click @80,524", "await text ☑"] if record else []),
-            "click @830,524", "await text System input unassigned", "click @650,524",
+            "await text No Apollo connected", "notext Offline", "notext Beta",
+            "notext INPUT", "notext MONITOR", "notext Direct monitoring",
+            "notext Twin", "notext kHz", "notext Test instruction",
+            "notext Sound Settings", "notext Connect", "hits desktop- 0", "echo absent",
+            "await text Apollo detected", "notext INPUT", "notext MONITOR", "notext Twin",
+            "notext Sound Settings", "notext Connect", "hits desktop- 0", "echo detected",
+            "await text Connected", "text INPUT", "text MONITOR", "text Direct monitoring",
+            "notext Beta", "hits desktop- 0", "echo observing",
+            "await text No Apollo connected", "notext Twin", "notext MUTED", "echo unplugged",
+            "await text System input unassigned", "notext Sound Settings", "echo selecting",
             "await text Connected", "text Direct monitoring", "text OFF", "text 48 kHz",
+            "notext Sound Settings", "notext Beta",
             *(["notext Desktop 70%"] if record else [
                 "await text Desktop 70%", "click @295,524", "await text Unmute",
                 "click @220,524", "await text Desktop 75%",
             ]),
             *([
-                "click @650,524", "await text Audio interrupted", "text MUTED",
+                "echo active", "await text Audio interrupted", "text MUTED",
                 "click @180,524", "click @650,524", "click @455,524",
                 "await text Disconnecting", "text MUTED", "echo stopping",
-                "await text UNKNOWN", "notext MUTED", "notext kHz", "echo expired",
+                "await text Closing audio", "notext MUTED", "notext kHz", "echo expired",
             ] if interrupted else [
                 "click @801,524", "await text Disconnect pending", "hits desktop- 0",
-                "click @455,524", "echo pending", "await text Disconnecting", "click @801,524",
+                "click @455,524", "echo pending", "await text Confirmation pending", "click @801,524",
                 "text MONITOR", "notext Test instruction", "click @180,524", "click @455,524",
             ]),
-            "await text Disconnected", "text INPUT", "text MONITOR", "text UNKNOWN",
+            "await text Disconnected", "notext INPUT", "notext MONITOR", "notext UNKNOWN",
             "notext MUTED", "notext Twin", "notext Test instruction", "hits desktop- 0",
         ]) + "\n")
         env = dict(PATH="/usr/bin:/bin", HOME=str(folder), XDG_RUNTIME_DIR=str(folder),
@@ -176,7 +179,7 @@ async def desktop(record, *, interrupted=False):
         async def send(phase, response=None, **fields):
             nonlocal revision
             revision += 1
-            status = dict(id=revision, phase=phase, rate=48000, record=fields.pop("record", record),
+            status = dict(id=revision, phase=phase, rate=48000, record=record,
                           message="Test instruction", **fields)
             gui.stdin.write((json.dumps(status) + "\n").encode())
             await gui.stdin.drain()
@@ -184,18 +187,20 @@ async def desktop(record, *, interrupted=False):
                 await expect(f"desktop-{revision} {response}")
 
         try:
-            await send("absent", "sound")
-            if record:
-                await send("idle", "record", monitor_available=True, record=False)
-            await send("idle", "connect", monitor_available=True)
-            await send("select", "sound", input_selected=False, output_selected=True)
+            for phase, reply in [("absent", "absent"), ("detected", "detected"),
+                                 ("observer", "observing"), ("absent", "unplugged")]:
+                await send(phase)
+                await expect(reply)
+            await send("select", input_selected=False, output_selected=True)
+            await expect("selecting")
             if record:
                 await send("ready", "stop")
             else:
                 await send("ready", "mute", volume=70, muted=False)
                 await send("ready", "up", volume=70, muted=True)
-                await send("ready", "sound" if interrupted else "stop", volume=75, muted=True)
+                await send("ready", None if interrupted else "stop", volume=75, muted=True)
             if interrupted:
+                await expect("active")
                 await send("interrupt", "off")
                 await send("stopping")
                 await expect("stopping")

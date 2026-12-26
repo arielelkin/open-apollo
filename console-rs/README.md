@@ -65,14 +65,15 @@ or disconnected observer hides the readings. The normal mixer and its
 artwork remain available without `--panel`.
 
 The Linux desktop launcher can supply `--panel --desktop-session` when it owns
-the audio session. The mixer opens directly. Offline, the title is **Open
-Apollo Console** and the strips have no live readings. The device name comes
-from the live observer. The launcher sends device availability, routing and
-level data over stdin and receives button requests over stdout. Only
-**Connect** requests a session. **Desktop** level and mute act on the virtual
-playback device. **MON** displays the separate hardware controls. **Disconnect**
-keeps the session open until the launcher receives a separate confirmation.
-Starting the panel by itself grants no driver access.
+the audio session. The window shows **No Apollo connected** until the launcher
+detects a device. The mixer appears automatically when the local observer
+supplies fresh readings. The device name comes from the live observer.
+The launcher sends device availability, routing and level data over stdin
+and receives button requests over stdout. **Desktop** level and mute act
+on the virtual playback device. **MON** displays the separate hardware
+controls. **Disconnect** keeps the session open until the launcher receives
+a separate confirmation. Additional windows can follow an existing session
+in read-only mode. Starting the panel by itself grants no driver access.
 
 During an attended Linux [monitor check](../mixer-engine/PANEL-MONITOR.md),
 use the local port and socket supplied by the supervisor.

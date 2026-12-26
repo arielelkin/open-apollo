@@ -77,9 +77,16 @@ class Desktop:
     def snapshot(self):
         return json.loads(self.pact("-f", "json", "list"))
 
-    def streams(self, state, kind):
+    @staticmethod
+    def streams(state, kind):
         key = "sink_inputs" if kind == "sink" else "source_outputs"
         return [s for s in state[key] if not s["corked"]]
+
+    @classmethod
+    def require_idle(cls, state):
+        """Check before starting hardware, and again before changing desktop routes."""
+        if any(cls.streams(state, kind) for kind in NAMES):
+            raise RuntimeError("pause playback and stop recording before connecting the desktop")
 
     def mute_fallbacks(self, current):
         # A newly plugged device or a new port on an existing device
@@ -139,8 +146,7 @@ class Desktop:
         self.original = dict(devices(state))
         if set(NAMES.items()) & self.original.keys():
             raise RuntimeError("an Apollo desktop session is already published")
-        if any(self.streams(state, kind) for kind in NAMES):
-            raise RuntimeError("pause playback and stop recording before connecting the desktop")
+        self.require_idle(state)
         self.previous = defaults(self.env)
         try:
             for (kind, name), node in self.original.items():

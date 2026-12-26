@@ -38,6 +38,19 @@ def test_desktop_jack_labels_match_ardour(tmp_path, monkeypatch):
         assert f'"{name}:{prefix}_"' in template
 
 
+@pytest.mark.parametrize("key", ["sink_inputs", "source_outputs"])
+def test_desktop_start_requires_idle_streams(key, monkeypatch):
+    monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
+    from oa_desktop import Desktop
+
+    state = {"sink_inputs": [], "source_outputs": []}
+    state[key].append({"corked": True})
+    Desktop.require_idle(state)
+    state[key].append({"corked": False, "mute": True})
+    with pytest.raises(RuntimeError, match="pause playback"):
+        Desktop.require_idle(state)
+
+
 @pytest.mark.parametrize("case", ["paused", "active", "orphan", "volume-key", "port",
                                   "muted-port", "hotplug"])
 def test_desktop_fallback_mute(tmp_path, monkeypatch, case):
