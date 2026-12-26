@@ -201,6 +201,38 @@ In **Preferences → Signal Flow**, verify **I/O Resampler (vari-speed)
 quality → Off (no vari-speed)**. Restart the audio engine if you
 changed it. Follow the New Session steps below.
 
+## Make both channels available in Sound Settings
+
+The optional desktop command publishes the running private session as
+**Apollo Twin MkII** in both the output and input lists. Desktop apps
+use their existing profiles. Leave the raw ALSA card isolated.
+This uses two local PipeWire [Pulse tunnels](https://pipewire.pages.freedesktop.org/pipewire/page_module_pulse_tunnel.html)
+over the session's Unix socket. It requires `pw-cli`, `pw-dump`,
+`pw-metadata`, `pactl` with JSON support, and
+`libpipewire-module-pulse-tunnel` on the desktop. It installs no service
+or configuration files. The extra clock conversion and buffering favor
+music playback over latency-sensitive tracking.
+
+1. Prepare the private session as above with a padded recorder on
+   MON L/R. Keep speakers and headphones disconnected. Pause playback
+   and stop recording on the desktop.
+2. Set `DIR` to the private directory printed by the daemon. In a second
+   terminal run `python3 tools/oa-daemon-client.py desktop "$DIR"`.
+3. In Sound Settings choose **Apollo Twin MkII** under both Output and
+   Input. Use applications normally. The volume keys change the desktop
+   level. They do not operate the physical MON knob. Selecting the input
+   makes both LINE channels available to desktop recording apps.
+4. To finish, pause media, stop recording, close Sound Settings and mute
+   MON at minimum. Stop the desktop command with Ctrl+C before stopping
+   the daemon. Check the original devices in Settings.
+
+The command temporarily mutes existing alternative outputs and inputs
+before publishing either node. Keep device connections and profiles
+unchanged. If a stream is still active, the backend is lost, or an old
+device changed, a fallback can remain muted. Pause media and check
+the route and volume before unmuting it. A desktop restart or a new
+device can bypass these software mutes.
+
 ## Use the existing apps
 
 For an attended test on an already prepared card, replace `N` with its

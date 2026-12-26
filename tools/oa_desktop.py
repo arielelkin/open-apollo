@@ -1,0 +1,241 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Publish a running Twin stereo session to the user's existing PipeWire graph."""
+
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess as sp
+import sys
+import time
+
+
+NAMES = {"sink": "open_apollo_twin_mkii_mon", "source": "open_apollo_twin_mkii_line"}
+TARGETS = {"sink": "oa_monitor", "source": "oa_line"}
+LABEL = "Apollo Twin MkII"
+
+
+def tunnel(folder, kind):
+    """Load in a disposable client, never in the desktop daemon."""
+    address = json.dumps("unix:" + str(folder / "pulse/native"))
+    props = f"""{{
+        tunnel.mode = {kind}
+        pulse.server.address = {address}
+        target.object = {TARGETS[kind]}
+        audio.format = S32 audio.rate = 48000 audio.channels = 2 audio.position = [ FL FR ]
+        node.name = {NAMES[kind]} node.description = "{LABEL}" node.network = false
+        stream.props = {{
+            node.nick = "{LABEL}" device.icon-name = audio-card priority.session = 1
+            node.dont-fallback = true node.dont-reconnect = true node.always-process = true
+        }}
+    }}"""
+    return ["setpriv", "--pdeathsig=TERM", "--no-new-privs", "--", "pw-cli", "-m",
+            "load-module", "libpipewire-module-pulse-tunnel", " ".join(props.splitlines())]
+
+
+def devices(state):
+    for kind in NAMES:
+        for node in state[kind + "s"]:
+            if kind == "source" and node["properties"].get("media.class") == "Audio/Sink":
+                continue  # PipeWire also lists every sink's monitor as a source.
+            yield (kind, node["name"]), node
+
+
+def identity(node):
+    return node["index"], node["properties"]["object.serial"], node.get("active_port")
+
+
+def defaults(env):
+    data = sp.check_output(["pw-dump"], env=env, timeout=3, start_new_session=True)
+    meta, = [o["metadata"] for o in json.loads(data)
+             if o["type"].endswith(":Metadata") and o["props"]["metadata.name"] == "default"]
+    return {entry["key"]: entry["value"]["name"] for entry in meta
+            if entry["subject"] == 0 and entry["key"] in (
+                "default.configured.audio.sink", "default.configured.audio.source")}
+
+
+class Desktop:
+    """Publish both devices together and silence alternate destinations before discovery."""
+
+    def __init__(self, folder, *, pactl="pactl", env=None, keepalive=None, log=None):
+        self.folder = Path(folder)
+        self.pactl = pactl
+        self.env = dict(os.environ if env is None else env)
+        self.keepalive = keepalive
+        self.log = log
+        self.children = []
+        self.original = {}
+        self.changed = []
+        self.published = {}
+
+    def pact(self, *args):
+        return sp.check_output([self.pactl, *map(str, args)], text=True,
+                               env=self.env, timeout=2, start_new_session=True).strip()
+
+    def snapshot(self):
+        return json.loads(self.pact("-f", "json", "list"))
+
+    def streams(self, state, kind):
+        key = "sink_inputs" if kind == "sink" else "source_outputs"
+        return [s for s in state[key] if not s["corked"] and
+                (kind != "sink" or (s["index"], s["sink"]) != self.keepalive)]
+
+    def mute_fallbacks(self, current):
+        # A newly plugged device or a new port on an existing device
+        # can have an independent, initially unmuted volume control.
+        changed = False
+        for (kind, name), node in current.items():
+            if name == NAMES[kind] or node["mute"]:
+                continue
+            changed = True
+            try:
+                self.pact(f"set-{kind}-mute", node["index"], 1)
+            except (OSError, sp.SubprocessError) as exc:
+                print(f"Could not mute {name}: {exc}", file=sys.stderr)
+        return changed
+
+    def check_fallbacks(self, current):
+        if self.mute_fallbacks(current):
+            raise RuntimeError("an alternate desktop audio device was unmuted")
+        for key, node in self.original.items():
+            if key not in current or identity(current[key]) != identity(node):
+                raise RuntimeError(f"desktop device changed: {key[1]}")
+        if current.keys() - self.original.keys() - set(NAMES.items()):
+            raise RuntimeError("an unexpected audio device appeared")
+
+    def check(self, starting=False):
+        if not (self.folder / "ready").is_file() or any(p.poll() is not None for p in self.children):
+            raise RuntimeError("lost desktop or backend audio process")
+        state = self.snapshot()
+        current = dict(devices(state))
+        self.check_fallbacks(current)
+        if self.keepalive is not None and not any(
+                (s["index"], s["sink"]) == self.keepalive and not s["corked"]
+                for s in state["sink_inputs"]):
+            raise RuntimeError("the explicitly targeted keepalive stream moved or stopped")
+        result = {}
+        for kind, name in list(NAMES.items())[:len(self.children)]:
+            node = current.get((kind, name))
+            if node is None and starting:
+                return None
+            if (node is None or self.published.setdefault(kind, identity(node)) != identity(node)
+                    or node["description"] != LABEL or node["channel_map"] != "front-left,front-right"
+                    or node["sample_specification"] != "s32le 2ch 48000Hz"):
+                raise RuntimeError(f"missing or changed Apollo {kind}")
+            result[kind] = dict(selected=self.pact("get-default-" + kind) == name,
+                                muted=node["mute"], state=node["state"],
+                                active=sum(s[kind] == node["index"] for s in self.streams(state, kind)),
+                                volume=[v["value"] for v in node["volume"].values()])
+        return result
+
+    def __enter__(self):
+        # Refuse alternate Pulse servers. Muting the wrong desktop would
+        # leave the real fallback audible if a tunnel or bridge disappeared.
+        runtime = Path(self.env["XDG_RUNTIME_DIR"])
+        if (os.geteuid() == 0 or not runtime.is_absolute() or runtime == self.folder
+                or not (runtime / "pulse/native").is_socket()
+                or not (runtime / "pipewire-0").is_socket()):
+            raise ValueError("need a local PipeWire desktop separate from the stereo session")
+        self.env.update(PIPEWIRE_REMOTE="pipewire-0", PIPEWIRE_RUNTIME_DIR=str(runtime),
+                        PULSE_SERVER="unix:" + str(runtime / "pulse/native"), LC_ALL="C")
+        state = self.snapshot()
+        self.original = dict(devices(state))
+        if set(NAMES.items()) & self.original.keys():
+            raise RuntimeError("an Apollo desktop session is already published")
+        if any(self.streams(state, kind) for kind in NAMES):
+            raise RuntimeError("pause playback and stop recording before connecting the desktop")
+        self.previous = defaults(self.env)
+        try:
+            for (kind, name), node in self.original.items():
+                if not node["mute"]:
+                    self.changed.append((kind, name))
+                    self.pact(f"set-{kind}-mute", node["index"], 1)
+            self.check_fallbacks(dict(devices(self.snapshot())))
+            for kind in NAMES:
+                self.children.append(sp.Popen(tunnel(self.folder, kind), env=self.env,
+                                              stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+                                              stderr=self.log, start_new_session=True))
+                # Negotiate one tunnel at a time. The 1.0.x module performs
+                # a synchronous Pulse handshake before publishing its node.
+                deadline = time.monotonic() + 8
+                while not self.check(starting=True):
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"PipeWire desktop {kind} did not appear")
+                    time.sleep(.1)
+            return self
+        except BaseException:
+            self.close(clean=not self.children)
+            raise
+
+    def close(self, *, clean=True):
+        # Even if the server vanished, signal both clients. Never unload
+        # modules by number in a restarted or unrelated desktop daemon.
+        active = set()
+        try:
+            state = self.snapshot()
+            active = {kind for kind in NAMES if self.streams(state, kind)}
+            nodes = dict(devices(state))
+            # An orphaned stream can appear corked between unlink and
+            # rerouting. Never unmute a fallback after a lost backend.
+            if self.children:
+                clean = (clean and (self.folder / "ready").is_file()
+                         and all(p.poll() is None for p in self.children)
+                         and all(key in nodes and identity(nodes[key]) == self.published.get(key[0])
+                                 for key in NAMES.items()))
+                if self.mute_fallbacks(nodes):
+                    clean = False
+            current = defaults(self.env)
+            for kind, name in NAMES.items():
+                key = "default.configured.audio." + kind
+                if current.get(key) == name:
+                    args = (["0", key, json.dumps({"name": self.previous[key]}), "Spa:String:JSON"]
+                            if key in self.previous else ["-d", "0", key])
+                    sp.run(["pw-metadata", "-n", "default", *args], env=self.env, timeout=2,
+                           stdout=sp.DEVNULL, check=True, start_new_session=True)
+        finally:
+            for child in self.children:
+                child.terminate()
+            for child in self.children:
+                try:
+                    child.wait(3)
+                except sp.TimeoutExpired:
+                    child.kill()
+                    child.wait(2)
+        # Exiting pw-cli closes its socket. Desktop graph removal is
+        # asynchronous, so wait for the removal before restoring mutes.
+        deadline = time.monotonic() + 2
+        while True:
+            state = self.snapshot()
+            current = dict(devices(state))
+            if not current.keys() & set(NAMES.items()):
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Apollo desktop devices still present, leaving fallbacks muted")
+            time.sleep(.05)
+        for key in self.changed:
+            kind, name = key
+            old, now = self.original[key], current.get(key)
+            if (not clean or not now or identity(old) != identity(now) or old["volume"] != now["volume"]
+                    or kind in active or self.streams(state, kind)):
+                print(f"Check {name} in Sound Settings before unmuting.", file=sys.stderr)
+            elif now["mute"]:
+                self.pact(f"set-{kind}-mute", now["index"], 0)
+
+    def __exit__(self, typ, value, tb):
+        self.close(clean=typ is None)
+
+
+def serve(folder):
+    pending = []
+
+    def stop(signum, frame):
+        pending.append(signum)
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
+    with Desktop(folder) as desktop:
+        print(f"Select {LABEL} for output and input in Sound Settings. Other devices are muted.")
+        print("Pause playback and stop recording before pressing Ctrl+C.", flush=True)
+        while not pending:
+            desktop.check()
+            time.sleep(1)

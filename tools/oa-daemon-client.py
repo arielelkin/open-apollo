@@ -6,6 +6,7 @@
     oa-daemon-client.py monitor --socket PATH level DB   accept a supervised MON level
     oa-daemon-client.py monitor --socket PATH mute on    accept a supervised MON mute
     oa-daemon-client.py audio [--jack-libdir LIB] DIR PROGRAM [ARGS ...]   private stereo I/O
+    oa-daemon-client.py desktop DIR        publish stereo input and output in Sound Settings
     oa-daemon-client.py set PATH VALUE     set a control, print the echo
     oa-daemon-client.py get PATH           print the value at PATH
     oa-daemon-client.py watch [--for SECONDS] PATH...   subscribe, print pushes
@@ -418,8 +419,8 @@ def cmd_monitor(conn: Conn, args) -> int:
     return 1
 
 
-def launch_audio(folder, program, jack_libdir=None):
-    """Select a running local session only for this process and its children."""
+def audio_session(folder):
+    """Verify that both private sockets still belong to the ready server."""
     from pathlib import Path
     from stat import S_IMODE
 
@@ -439,6 +440,13 @@ def launch_audio(folder, program, jack_libdir=None):
                 raise ValueError("audio server changed")
     if int(ready.read_text()) != pid:
         raise ValueError("stereo session ended")
+    return path
+
+
+def launch_audio(folder, program, jack_libdir=None):
+    """Select a running local session only for this process and its children."""
+    from pathlib import Path
+    path = audio_session(folder)
     env = dict(os.environ, PIPEWIRE_RUNTIME_DIR=folder, PIPEWIRE_REMOTE="pipewire-0",
                PULSE_RUNTIME_PATH=str(path / "pulse"), PULSE_SERVER=f"unix:{path}/pulse/native",
                PULSE_CLIENTCONFIG=str(path / "client.conf"), PULSE_SINK="oa_monitor",
@@ -503,7 +511,19 @@ def main(argv=None) -> int:
                        help="select the matching private PipeWire JACK runtime and async scheduling")
     audio.add_argument("directory")
     audio.add_argument("program", nargs=argparse.REMAINDER)
+    desktop = sub.add_parser("desktop", help="publish a stereo session to the local PipeWire desktop",
+                             description="Expose MON and LINE in Sound Settings. Other local "
+                                         "outputs and inputs are muted while this command runs.")
+    desktop.add_argument("directory")
     args = p.parse_args(argv)
+    if args.verb == "desktop":
+        from oa_desktop import serve
+        import subprocess
+        try:
+            serve(audio_session(args.directory))
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            p.exit(2, f"Desktop audio stopped ({exc})\n")
+        return 0
     if args.verb == "audio":
         if not args.program:
             p.error("audio needs a program to run")

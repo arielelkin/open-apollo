@@ -24,6 +24,53 @@ import ua_mixer_daemon as daemon
 MAP = ENGINE_DIR.parent / "configs/pipewire/tests/twin-mkii-io_map-48k.txt"
 
 
+@pytest.mark.parametrize("case", ["paused", "active", "orphan", "volume-key", "port",
+                                  "muted-port", "hotplug"])
+def test_desktop_fallback_mute(tmp_path, monkeypatch, case):
+    """A stream waiting for a replacement target can appear corked."""
+    monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
+    import oa_desktop as desktop
+
+    def node(name, serial, muted):
+        return dict(index=serial, properties={"object.serial": str(serial)}, name=name,
+                    volume={}, mute=muted)
+
+    session = desktop.Desktop(tmp_path)
+    if case != "orphan":
+        (tmp_path / "ready").touch()
+    session.children = [Mock(poll=lambda: None), Mock(poll=lambda: None)]
+    key = ("sink", "builtin")
+    session.original = {key: node("builtin", 7, False)}
+    session.changed = [key]
+    session.previous = {}
+    fallback = node("builtin", 7, case not in ("volume-key", "port"))
+    if case in ("port", "muted-port"):
+        fallback["active_port"] = "speakers"
+    sink, source = [node(name, i, False) for i, name in enumerate(desktop.NAMES.values(), 8)]
+    session.published = {"sink": desktop.identity(sink), "source": desktop.identity(source)}
+    stream = dict(index=12, sink=4294967295 if case == "orphan" else 8, corked=case != "active")
+    state = dict(sinks=[fallback], sources=[], sink_inputs=[stream], source_outputs=[])
+    before = dict(state, sinks=[fallback, sink], sources=[source]) if case != "orphan" else state
+    if case == "hotplug":
+        before["sinks"].append(node("new", 17, False))
+    session.snapshot = Mock(side_effect=[before, before, state])
+    session.pact = Mock()
+    if case in ("volume-key", "port", "hotplug"):
+        def verify_muted():
+            session.pact.assert_called_once_with("set-sink-mute", 17 if case == "hotplug" else 7, 1)
+        session.children[0].terminate.side_effect = verify_muted
+    monkeypatch.setattr(desktop, "defaults", lambda env: {})
+    session.close(clean=case != "volume-key")
+    if case == "paused":
+        session.pact.assert_called_once_with("set-sink-mute", 7, 0)
+    elif case in ("volume-key", "port", "hotplug"):
+        verify_muted()
+    else:
+        session.pact.assert_not_called()
+    for child in session.children:
+        child.terminate.assert_called_once()
+
+
 def state():
     panel = Panel()
     panel.state = (0, True)
