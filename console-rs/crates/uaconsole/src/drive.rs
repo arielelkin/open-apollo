@@ -326,6 +326,7 @@ impl Driver {
             "#" => {}
             "size" => {
                 self.mixer.window = Some((num(0)?, num(1)?));
+                crate::panel::cancel_drag(&mut *self.model, &mut self.interaction);
                 self.rebuild();
             }
             "view" => {
@@ -410,6 +411,7 @@ impl Driver {
             "key" => {
                 match arg(0)? {
                     "enter" => self.mixer.key_enter(&mut *self.model),
+                    "escape" if crate::panel::cancel_drag(&mut *self.model, &mut self.interaction) => (),
                     "escape" => self.mixer.key_escape(),
                     "backspace" => self.mixer.key_backspace(),
                     _ => self.mixer.key_text(&args.join(" ")),

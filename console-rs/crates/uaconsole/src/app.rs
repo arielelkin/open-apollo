@@ -344,6 +344,19 @@ impl App {
         self.request_redraw();
     }
 
+    // Meter pushes bypass pump() on the network thread. Rebuild hit regions
+    // even for a status revision, but only present visible changes. This also
+    // covers knob motion between steps or beyond the allowed target.
+    fn refresh_panel(&mut self) {
+        self.model.pump();
+        let dirty = self.dirty;
+        let previous = std::mem::take(&mut self.frame.list.items);
+        self.rebuild();
+        if dirty || self.frame.list.items != previous {
+            self.request_redraw();
+        }
+    }
+
     fn rebuild(&mut self) {
         let t = Instant::now();
         let surface = self.surface_size();
@@ -557,7 +570,11 @@ impl App {
                 }
             }
         }
-        self.changed();
+        if self.interaction.is_dragging() && matches!(self.source, ModelSource::Panel(..)) {
+            self.refresh_panel();
+        } else {
+            self.changed();
+        }
     }
 
     /// Right click / long press: insert context menu, browser assign mode.
@@ -688,13 +705,16 @@ impl App {
     }
 
     fn cancel_panel_drag(&mut self) {
-        if self.interaction.is_dragging() && matches!(self.source, ModelSource::Panel(..)) {
-            self.interaction.pointer_up();
-            if let Some(panel) = self.model.as_any_mut().and_then(|m| m.downcast_mut::<engine_model::EngineMixer>()) {
-                panel.cancel_panel_drag();
-            }
+        if crate::panel::cancel_drag(&mut *self.model, &mut self.interaction) {
             self.changed();
         }
+    }
+
+    // Knob deltas use the logical coordinates at press time. After zooming,
+    // panning or resizing, even a stationary pointer could change the level.
+    fn view_changed(&mut self) {
+        crate::panel::cancel_drag(&mut *self.model, &mut self.interaction);
+        self.changed();
     }
 
     fn pointer_moved(&mut self, pos: (f64, f64)) {
@@ -821,7 +841,7 @@ impl App {
             self.ui_factor(),
         );
         if self.transform() != before {
-            self.changed();
+            self.view_changed();
         }
     }
 
@@ -830,7 +850,7 @@ impl App {
         let anchor = (w as f64 / 2.0, h as f64 / 2.0);
         self.view
             .set_zoom(zoom, anchor, self.logical_size(), (w, h), self.ui_factor());
-        self.changed();
+        self.view_changed();
     }
 
     fn command(&mut self, cmd: Command, repeat: bool, event_loop: &ActiveEventLoop) {
@@ -870,7 +890,7 @@ impl App {
                 } else {
                     ViewMode::Fit
                 });
-                self.changed();
+                self.view_changed();
             }
             Command::ToggleCompact => {
                 self.mixer.compact = !self.mixer.compact;
@@ -1240,17 +1260,7 @@ impl ApplicationHandler for App {
         {
             self.next_tick = Some(requested_resume + self.meter_period);
             if matches!(self.source, ModelSource::Panel(..)) {
-                // Meter pushes bypass pump() on the network thread. Comparing
-                // generations *across* a pump misses changes between ticks.
-                // Rebuild hit regions even when only a session revision changed,
-                // but present only changes visible at the panel's resolution.
-                self.model.pump();
-                let dirty = self.dirty;
-                let previous = std::mem::take(&mut self.frame.list.items);
-                self.rebuild();
-                if dirty || self.frame.list.items != previous {
-                    self.request_redraw();
-                }
+                self.refresh_panel();
             } else {
                 self.changed();
             }
@@ -1431,11 +1441,11 @@ impl App {
                 if let Some(g) = &mut self.gpu {
                     g.surface.resize(size.width, size.height);
                 }
-                self.changed();
+                self.view_changed();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.scale_factor = scale_factor;
-                self.changed();
+                self.view_changed();
             }
             WindowEvent::Occluded(occluded) => {
                 if self.occluded != occluded {

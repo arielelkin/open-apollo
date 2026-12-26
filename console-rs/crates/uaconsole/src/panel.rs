@@ -34,6 +34,17 @@ pub fn observer(model: &dyn MixerModel) -> Option<&EngineMixer> {
     model.as_any()?.downcast_ref::<EngineMixer>().filter(|m| m.panel_only())
 }
 
+/// Drop both the gesture and its proposed target. Forwarding GestureEnd
+/// here would submit the preview as if the user had released the knob.
+pub fn cancel_drag(model: &mut dyn MixerModel, interaction: &mut rack::Interaction) -> bool {
+    if !interaction.is_dragging() { return false; }
+    let panel = model.as_any_mut().and_then(|m| m.downcast_mut::<EngineMixer>());
+    let Some(panel) = panel.filter(|m| m.panel_only()) else { return false };
+    interaction.pointer_up();
+    panel.cancel_panel_drag();
+    true
+}
+
 pub fn overlays(assets: &Assets, model: &dyn MixerModel) -> OverlayStack {
     if observer(model).is_some() {
         OverlayStack::new(Box::new(PlaceholderHook))
@@ -76,6 +87,16 @@ fn meter(ui: &mut Ui, x: f32, y: f32, w: f32, store: &Store, path: Option<&Meter
           if r.clip { RED } else { TEXT }, Align::Right);
 }
 
+// The renderer rounds each edge to a pixel. At half scale a one-point
+// outline can disappear, taking the only cue that a control is enabled.
+fn control_face(ui: &mut Ui, r: Rect, enabled: bool, fill: Rgba) -> Rect {
+    let edge = if enabled { 2.0 } else { 1.0 };
+    let inner = r.inset(edge, edge, edge, edge);
+    ui.fill(r, if enabled { BLUE } else { LINE });
+    ui.fill(inner, fill);
+    inner
+}
+
 // Only controls carrying an owner-issued action get a blue outline and a hit.
 // State always follows live readback, including while a request is pending.
 fn switch(ui: &mut Ui, r: Rect, name: &str, state: Option<bool>, on: Rgba, id: Option<rack::ControlId>) {
@@ -84,10 +105,9 @@ fn switch(ui: &mut Ui, r: Rect, name: &str, state: Option<bool>, on: Rgba, id: O
         Some(false) => ("OFF", DIM),
         None => ("—", DIM),
     };
-    ui.fill(r, if id.is_some() { BLUE } else { LINE });
-    ui.fill(r.inset(1.0, 1.0, 1.0, 1.0), BASE);
+    let inner = control_face(ui, r, id.is_some(), BASE);
     if state == Some(true) {
-        ui.fill(r.inset(1.0, 1.0, 1.0, 1.0), on.with_alpha(0.13));
+        ui.fill(inner, on.with_alpha(0.13));
     }
     label(ui, Rect::new(r.x + 7.0, r.y, r.w - 14.0, r.h), name, 13.0, TEXT, Align::Left);
     label(ui, Rect::new(r.x, r.y, r.w - 7.0, r.h), value, 11.0, tint, Align::Right);
@@ -134,9 +154,8 @@ fn input(ui: &mut Ui, mixer: &EngineMixer, index: usize, x: f32, focus: bool) {
         _ => ("—", DIM),
     };
     let button = Rect::new(x, 422.0, w, 42.0);
-    ui.fill(button, if action.is_some() { BLUE } else { LINE });
-    ui.fill(Rect::new(x + 1.0, 423.0, w - 2.0, 40.0),
-            if send == Some("on") { Rgba::rgb8(23, 51, 48) } else { BASE });
+    control_face(ui, button, action.is_some(),
+                 if send == Some("on") { Rgba::rgb8(23, 51, 48) } else { BASE });
     label(ui, Rect::new(x + 12.0, 422.0, w - 60.0, 42.0), "Monitor", 15.0,
           if action.is_some() { TEXT } else { DIM }, Align::Left);
     label(ui, Rect::new(x + w - 58.0, 422.0, 46.0, 42.0), state, 12.0, color, Align::Right);
@@ -221,9 +240,8 @@ pub fn draw(ui: &mut Ui, mixer: &EngineMixer) {
     let mute = Rect::new(490.0, 350.0, 137.0, 49.0);
     let action = mixer.panel_control(PanelControl::Mute);
     let tint = if mon.mute { RED } else { GREEN };
-    ui.fill(mute, if action.is_some() { BLUE } else { LINE });
-    ui.fill(mute.inset(1.0, 1.0, 1.0, 1.0), BASE);
-    ui.fill(mute.inset(1.0, 1.0, 1.0, 1.0), tint.with_alpha(0.15));
+    let inner = control_face(ui, mute, action.is_some(), BASE);
+    ui.fill(inner, tint.with_alpha(0.15));
     label(ui, mute, muted, 12.0, tint, Align::Center);
     if let Some(id) = action { ui.hit(mute, id, HitKind::Tap); }
     let state = |path: &str| mixer.panel_value(path).and_then(Value::as_bool);

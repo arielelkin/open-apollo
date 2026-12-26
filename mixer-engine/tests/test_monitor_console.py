@@ -250,6 +250,14 @@ async def runtime_console(*, desktop, bench):
                 "await text Blue outlines", "hits panel- 3",
                 "drag @585,190 0 -45", "notext Checking",
                 "click @560,375", "await monitor false false -INF", "await text Blue outlines",
+                # Resizing or escaping cancels the gesture, including any
+                # further motion before the mouse button is released.
+                "press @585,190", "move @585,140", "text Target -90.0 dB",
+                "size 640 400", "notext Target", "move @585,115", "release",
+                "notext Checking", "monitor false false -INF",
+                "press @585,190", "move @585,140", "text Target -90.0 dB",
+                "key escape", "notext Target", "move @585,115", "release",
+                "notext Checking", "monitor false false -INF",
                 # A physical change rotates the token while dragging.
                 "press @585,190", "move @585,140", "text Target -90.0 dB",
                 "monitor false false -INF", "echo moving", "await text 38 dB",
