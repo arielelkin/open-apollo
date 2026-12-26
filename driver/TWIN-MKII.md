@@ -28,9 +28,12 @@ drain and the complete strip pass goes live. Older drivers and stale
 or incomplete sessions cannot confirm it. This status does not measure
 the analog outputs or include software monitoring in a DAW.
 
-An H5 recording on the previous build found quiet MON outputs during a
-live stereo LINE take, followed by both channels on replay. The individual
-send changes have software coverage and still need physical verification.
+In an [attended 48 kHz test](../mixer-engine/PANEL-AUDIO.md#what-ran-on-hardware),
+Console enabled inputs 1 then 2 and the CLI disabled them in the same
+order. Driver readback confirmed `off` → `input1` → `on` → `input2` → `off`.
+A Zoom H5 measured quiet MON outputs during LINE recording with both
+sends off and the combined mix with both on. MON stayed muted in the
+two single-input states, so audible isolation remains unverified.
 
 ## Single-capture test
 
@@ -247,8 +250,9 @@ session.
 
 ### Firefox and Ardour on native Thunderbolt 2
 
-An attended test on the MacBookPro11,3 used the same Twin MkII DUO at
-48 kHz. A test relay connected each application's private PipeWire graph
+This earlier relay test on the MacBookPro11,3 predates the
+[shared mixer and direct monitoring run](../mixer-engine/PANEL-AUDIO.md#what-ran-on-hardware).
+It used the same Twin MkII DUO at 48 kHz. A test relay connected each application's private PipeWire graph
 to ALSA. It sent audio only on MON L/R with a peak limit of 1/64 of full
 scale. The H5 recorded both analog outputs with the same 20 dB pads and
 gain settings as the software monitor check. Software control of MON was

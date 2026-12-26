@@ -13,8 +13,8 @@ The [direct monitor setting](../driver/TWIN-MKII.md#direct-monitoring)
 controls the analog mix into MON independently of recording and host
 playback. It defaults to off when setup succeeds. The stereo session
 requires a driver that reports this setting. Both Console and the CLI
-show each send separately. The earlier H5 run recorded a quiet output
-during stereo recording. Physical checks of the individual switches are pending.
+show each send separately. See [hardware results](#what-ran-on-hardware)
+for the driver readback and independent recorder checks.
 
 The default owner is a foreground terminal. A desktop supervisor may
 use `--stereo-owner desktop` and hold the write end of an empty pipe to
@@ -44,23 +44,25 @@ write. After verified removal a cold start clears the live mix. Confirm
 One Twin MkII DUO on native Thunderbolt 2 ran the private PipeWire
 1.4.9 profile below at 48 kHz with the 8,192-frame playback buffer
 primed. Firefox ran first, then Ardour, on one continuous transport.
-An independent JACK observer counted 2,384 consecutive 2,048-frame
-periods without a reported fault or xrun. A padded H5 recorded both MON outputs from
-before driver load through removal.
+An independent JACK observer counted 2,421 consecutive 2,048-frame
+periods without a reported fault or xrun. A padded Zoom H5 recorded
+both MON outputs from before driver load through removal. The driver
+unloaded and PCI bus mastering was off at the end of the run.
 
 | Check | Result |
 |---|---|
-| Firefox over Pulse | Each of three stereo passages matched the source at 16-bit precision in the digital capture. The two resumes differed from the pause positions by −64 and +64 frames. |
-| Ardour 8.4 via JACK | All 1,103,872 saved stereo frames matched the LINE tap. A second Ardour process reopened the session. After accounting for replay gain, 1,100,809 frames matched exactly between the edge fades. |
-| Analog MON L/R | Both channels carried the expected signals. Peak levels in the quiet windows stayed below −70 dBFS at the padded recorder inputs. |
+| Firefox over Pulse | All three stereo passages matched the source at 16-bit precision in the digital capture. The first resume matched the pause position. The second repeated 128 frames. |
+| Ardour 8.4 via JACK | All 1,103,872 saved stereo frames matched the LINE tap. A second Ardour process reopened the session. After accounting for replay gain, 1,100,986 frames matched exactly between the edge fades. |
+| Analog MON L/R | Both H5 channels matched Firefox playback and Ardour replay. MON stayed quiet during LINE recording with both sends off. Peaks in all six quiet windows stayed below −71 dBFS at the padded recorder inputs. |
+| Direct monitoring | Console enabled input 1 then input 2. The CLI disabled them in the same order. Driver readback confirmed each change. The H5 matched the combined mix with both sends on. MON was muted in both single-input states, so audible isolation remains unverified. |
 
 The physical test used Ardour's Lua host, disconnected playback while
 recording, then routed the unarmed track directly to MON for replay.
 The stereo template and its master bus have separate simulated-device
 coverage. The recorder measurements apply only to the tested gain
 setting and run. They do not establish protection against fault
-transients. The [monitor control test](PANEL-MONITOR.md) exercised the
-CLI and Console separately.
+transients. An earlier [monitor control test](../driver/TWIN-MKII.md#extended-playback-and-physical-outputs)
+measured a 6 dB level change, mute, unmute and restore.
 
 ## Prerequisites
 
