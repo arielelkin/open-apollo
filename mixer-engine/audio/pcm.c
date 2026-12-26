@@ -5,9 +5,12 @@
 #include "pcm.h"
 #include <alsa/asoundlib.h>
 #include <errno.h>
+#include <inttypes.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 
 static int configure(snd_pcm_t *pcm, bool capture)
@@ -36,6 +39,7 @@ static int configure(snd_pcm_t *pcm, bool capture)
     return 0;
 }
 
+/* One complete period, zero for stdin EOF, or a negative error. */
 static int pipe_block(bool capture, int32_t *data)
 {
     size_t size = FRAMES * (capture ? INPUTS : OUTPUTS) * sizeof(*data);
@@ -44,8 +48,13 @@ static int pipe_block(bool capture, int32_t *data)
         ssize_t n = capture ? write(STDOUT_FILENO, ptr, size) : read(STDIN_FILENO, ptr, size);
         if (n < 0 && errno == EINTR)
             continue;
-        if (n <= 0)
-            return n < 0 ? -errno : -EPIPE;
+        if (n < 0)
+            return -errno;
+        if (!n) {
+            if (capture)
+                return -EIO;
+            return ptr == (char *)data ? 0 : -EPROTO;
+        }
         ptr += n;
         size -= (size_t)n;
     }
@@ -58,10 +67,10 @@ static int pipe_block(bool capture, int32_t *data)
                 return -ERANGE;
         }
     }
-    return 0;
+    return 1;
 }
 
-static int pcm_block(snd_pcm_t *pcm, bool capture, int32_t *data)
+static int pcm_block(snd_pcm_t *pcm, bool capture, int32_t *data, const char **stage)
 {
     snd_pcm_uframes_t count = FRAMES;
     while (count) {
@@ -69,8 +78,10 @@ static int pcm_block(snd_pcm_t *pcm, bool capture, int32_t *data)
             capture ? snd_pcm_readi(pcm, data, count) : snd_pcm_writei(pcm, data, count);
         if (n == -EAGAIN) {
             int ready = snd_pcm_wait(pcm, 500);
-            if (ready <= 0)
+            if (ready <= 0) {
+                *stage = "alsa-wait";
                 return ready ? ready : -ETIMEDOUT;
+            }
             continue;
         }
         if (n < 0)
@@ -86,21 +97,56 @@ static int pcm_block(snd_pcm_t *pcm, bool capture, int32_t *data)
 int run_pcm(bool capture)
 {
     const char *name = capture ? "oa_input" : "oa_output";
+    const char *stage = "alsa-open";
+    const char *reason = NULL;
+    uint64_t completed = 0;
     static int32_t block[FRAMES * INPUTS];
     snd_pcm_t *pcm = NULL;
+    /* A lost reader must reach the stdout error path. */
+    if (capture)
+        signal(SIGPIPE, SIG_IGN);
     int err = snd_pcm_open(&pcm, name, capture ? SND_PCM_STREAM_CAPTURE : SND_PCM_STREAM_PLAYBACK,
                            SND_PCM_NONBLOCK | SND_PCM_NO_AUTO_RESAMPLE | SND_PCM_NO_AUTO_CHANNELS |
                                SND_PCM_NO_AUTO_FORMAT | SND_PCM_NO_SOFTVOL);
-    if (err >= 0) {
+    bool opened = err >= 0;
+    if (opened) {
+        stage = "alsa-configure";
         err = configure(pcm, capture);
         while (err >= 0) {
-            err = capture ? pcm_block(pcm, true, block) : pipe_block(false, block);
-            if (err >= 0)
-                err = capture ? pipe_block(true, block) : pcm_block(pcm, false, block);
+            if (!capture && (err = pipe_block(false, block)) <= 0) {
+                stage = err == -ERANGE ? "validate" : "stdin";
+                if (!err)
+                    reason = "EOF";
+                break;
+            }
+            stage = capture ? "alsa-read" : "alsa-write";
+            err = pcm_block(pcm, capture, block, &stage);
+            if (err < 0) {
+                if (err == -EPIPE)
+                    reason = "XRUN";
+                break;
+            }
+            if (capture && (err = pipe_block(true, block)) <= 0) {
+                stage = "stdout";
+                break;
+            }
+            completed++;
         }
+    }
+    /* Record when we first observed the failure. EOF can follow an earlier
+     * underrun while blocked on stdin. Sample state before drop changes it. */
+    struct timespec t;
+    uint64_t mono_ns = 0;
+    if (!clock_gettime(CLOCK_MONOTONIC, &t))
+        mono_ns = (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+    const char *state = opened ? snd_pcm_state_name(snd_pcm_state(pcm)) : "unopened";
+    if (opened) {
         snd_pcm_drop(pcm);
         snd_pcm_close(pcm);
     }
-    fprintf(stderr, "%s stopped (%s)\n", name, snd_strerror(err));
+    fprintf(stderr, "%s stopped (%s) stage=%s err=%d pcm_state=%s completed_periods=%" PRIu64
+                    " mono_ns=%" PRIu64 "\n",
+            name, reason ? reason : snd_strerror(err), stage, err, state ? state : "unknown",
+            completed, mono_ns);
     return EXIT_FAILURE;
 }

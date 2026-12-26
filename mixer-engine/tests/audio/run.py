@@ -4,11 +4,13 @@ from array import array
 import asyncio
 from collections import Counter
 import contextlib
+import errno
 import fcntl
 import json
 import math
 import os
 from pathlib import Path
+import select
 import shlex
 import signal
 import subprocess as sp
@@ -450,6 +452,9 @@ def reject_invalid_playback(root):
                         env=dict(HOME=str(folder), ALSA_CONFIG_PATH=str(config),
                                  ALSA_PLUGIN_DIR=str(root)), stderr=sp.PIPE)
         assert result.returncode == 1, result
+        expected = (f"stage=stdin err={-errno.EPROTO}".encode() if label == "partial"
+                    else b"stage=validate")
+        assert expected in result.stderr, result.stderr
         calls = (folder / "pcm.calls").read_text().splitlines()
         assert "P prepare" in calls and "P unexpected-transfer" not in calls, calls
         assert "P start" not in calls
@@ -460,6 +465,80 @@ DRIVER_PCM = """
 pcm.oa_input { type oafixture }
 pcm.oa_output { type oafixture }
 """
+
+
+def adapter_stops(root):
+    """Distinguish a lost pipe from an ALSA failure without starting a graph."""
+    def fixture(label):
+        folder = root / f"adapter-{label}"
+        folder.mkdir(mode=0o700)
+        config = folder / "alsa.conf"
+        config.write_text("" if label == "open" else DRIVER_PCM)
+        return dict(cwd=folder, stderr=sp.PIPE,
+                    env=dict(HOME=str(folder), ALSA_CONFIG_PATH=str(config),
+                             ALSA_PLUGIN_DIR=str(root)))
+
+    before = time.monotonic_ns()
+
+    def stopped(result, stage, err, completed=0):
+        assert result.returncode == 1, result
+        assert result.stderr, result
+        line = result.stderr.decode().splitlines()[-1]
+        fields, stamp = line.rsplit(" mono_ns=", 1)
+        assert before <= int(stamp) <= time.monotonic_ns(), line
+        prefix, state, periods = fields.rsplit(" ", 2)
+        assert prefix.endswith(f"stage={stage} err={err}"), line
+        assert state.startswith("pcm_state=") and periods == f"completed_periods={completed}", line
+        assert (state == "pcm_state=unopened") == (stage == "alsa-open"), line
+        if stage == "stdin":
+            assert state == "pcm_state=PREPARED", line
+
+    for label, stage, err in (("open", "alsa-open", -errno.ENOENT),
+                              ("params", "alsa-configure", -errno.EINVAL),
+                              ("eof", "stdin", 0), ("xrun", "alsa-write", -errno.EPIPE)):
+        options = fixture(label)
+        folder = options["cwd"]
+        if label in ("params", "xrun"):
+            (folder / f"fault-{label}").touch()
+        result = sp.run([audio.BRIDGE, "--playback"], input=bytes(2048 * 40), timeout=4,
+                        **options)
+        stopped(result, stage, err, int(label == "eof"))
+        if label == "open":
+            continue
+        calls = Counter((folder / "pcm.calls").read_text().splitlines())
+        assert calls["P open"] == calls["P params"] == calls["P close"] == 1, calls
+        assert calls["P prepare"] == (label != "params") and not calls["P start"], calls
+        if label == "xrun":
+            assert calls["P injected-xrun"] == 1 and b"(XRUN)" in result.stderr, result
+        elif label == "eof":
+            assert b"(EOF)" in result.stderr, result
+
+    options = fixture("suspend-c")
+    (options["cwd"] / "fault-suspend-c").touch()
+    result = sp.run([audio.BRIDGE, "--capture"], stdout=sp.PIPE, timeout=4, **options)
+    stopped(result, "alsa-read", -errno.ESTRPIPE)
+    calls = (options["cwd"] / "pcm.calls").read_text().splitlines()
+    assert calls.count("C injected-suspend") == calls.count("C prepare") == 1, calls
+
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as stream:
+        result = sp.run([audio.BRIDGE, "--capture"], stdout=stream, timeout=4,
+                        **fixture("stdout"))
+    stopped(result, "stdout", -errno.EPIPE)
+    assert b"XRUN" not in result.stderr, result
+
+    # The supervisor's ordinary SIGTERM must still end a healthy worker quietly.
+    with sp.Popen([audio.BRIDGE, "--capture"], stdout=sp.PIPE, **fixture("stop")) as p:
+        try:
+            assert select.select([p.stdout], [], [], 4)[0] and p.stdout.read(1) == b"\0"
+            p.terminate()
+            _, errors = p.communicate(timeout=4)
+            assert p.returncode == -signal.SIGTERM and not errors, (p.returncode, errors)
+        finally:
+            if p.poll() is None:
+                p.kill()
+    print("PASS adapter stops", flush=True)
 
 
 def build_clock(root, *, worker_lag=None):
@@ -498,6 +577,7 @@ def main():
         root = Path(work)
         build(root)
         reject_invalid_playback(root)
+        adapter_stops(root)
         for fault in (None, "batched", "unlink", "start", "stall", "xrun", "gone", "panel", "watchdog",
                       "playback", "capture", "wireplumber", "pipewire", "bridge",
                       "suspend-p", "suspend-c", "client-kill", "client-stall"):

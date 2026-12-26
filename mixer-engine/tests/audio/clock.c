@@ -46,6 +46,8 @@ static int params(snd_pcm_ioplug_t *io, snd_pcm_hw_params_t *hw)
 {
     (void)hw;
     mark(io, "params");
+    if (access("fault-params", F_OK) == 0)
+        return -EINVAL;
     return 0;
 }
 static int begin(snd_pcm_ioplug_t *io)
