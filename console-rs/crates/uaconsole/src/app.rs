@@ -443,7 +443,7 @@ impl App {
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         // Engine pushes land here once per frame; live meters rebuild every tick (≈0.2 ms).
-        if self.model.pump() || self.live_meters {
+        if self.model.pump() || (self.live_meters && !matches!(self.source, ModelSource::Panel(..))) {
             self.dirty = true;
         }
         // Console blinks an outline round CLOCK while the clock is not locked.
@@ -489,6 +489,8 @@ impl App {
         let Some(g) = self.gpu.as_mut() else { return };
         let size = g.surface.size();
         let Some(frame) = g.surface.acquire() else {
+            // Retry on the next tick even if the panel contents stay unchanged.
+            self.dirty = true;
             return;
         };
         let t = Instant::now();
@@ -1061,7 +1063,9 @@ impl App {
         });
         // Console's menus and panels are windows of their own. Native Wayland cannot place
         // them: there only the free windows are (`popups::toplevel`; --x11 places them all).
-        self.separate = self.windows == WindowsMode::Separate;
+        // The built-in front panel never creates secondary windows. Skip the
+        // per-frame screen queries and layer splitting for it.
+        self.separate = self.windows == WindowsMode::Separate && !matches!(self.source, ModelSource::Panel(..));
         self.popups.placed = can_place_windows(event_loop);
         self.title.clear();
         self.changed();
@@ -1203,15 +1207,21 @@ impl ApplicationHandler for App {
         } = cause
         {
             self.next_tick = Some(requested_resume + self.meter_period);
-            if let Some(panel) = crate::panel::observer(&*self.model) {
-                let generation = panel.meter_generation();
-                if !self.model.pump() && crate::panel::observer(&*self.model)
-                    .is_some_and(|p| p.meter_generation() == generation)
-                {
-                    return;
+            if matches!(self.source, ModelSource::Panel(..)) {
+                // Meter pushes bypass pump() on the network thread. Comparing
+                // generations *across* a pump misses changes between ticks.
+                // Rebuild hit regions even when only a session revision changed,
+                // but present only changes visible at the panel's resolution.
+                self.model.pump();
+                let dirty = self.dirty;
+                let previous = std::mem::take(&mut self.frame.list.items);
+                self.rebuild();
+                if dirty || self.frame.list.items != previous {
+                    self.request_redraw();
                 }
+            } else {
+                self.changed();
             }
-            self.changed();
         }
     }
 
