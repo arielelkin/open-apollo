@@ -181,6 +181,8 @@ SECURE_BOOT="" IOMMU="" PW_VER="" WP_VER="" PA_RUNNING=""
 EXISTING_CARDS="" SND_MODULES="" TB_CONTROLLER=""
 APOLLO_PCIE="" APOLLO_DEV_TYPE="" APOLLO_DEV_NAME=""
 NEEDS_REBOOT=0
+MIXER_INSTANCES=()
+MIXER_PRIMARY=ua-mixer-daemon.service
 DMESG_APOLLO="" DMESG_TB="" DMESG_IOMMU=""
 DEPS_INSTALLED=""
 BUILD_WARNINGS=0
@@ -823,22 +825,29 @@ setup_mixer_daemon() {
     # desktop user, so that directory must belong to them.
     run_sudo install -d -o "$u" -g "$(id -gn "$u")" "$PROJECT_DIR/mixer-engine/state"
 
-    # Replace any hand-started daemon from older installers
-    pkill -f "ua_mixer_daemon" 2>/dev/null || true
-
+    # Restart only this user's managed daemon. Other sessions can run the
+    # same script with their own device, ports and lifetime.
     as_desktop_user systemctl --user daemon-reload 2>/dev/null || true
-    if as_desktop_user systemctl --user enable --now ua-mixer-daemon.service 2>&1; then
+    # An explicitly running @0 already serves the default ports. Keep it
+    # without enabling a second daemon for that device.
+    if as_desktop_user systemctl --user is-active --quiet ua-mixer-daemon@0.service; then
+        MIXER_PRIMARY=ua-mixer-daemon@0.service
+    fi
+    if { [ "$MIXER_PRIMARY" = ua-mixer-daemon@0.service ] ||
+         as_desktop_user systemctl --user enable "$MIXER_PRIMARY" 2>&1; } &&
+       as_desktop_user systemctl --user restart "$MIXER_PRIMARY" 2>&1; then
         sleep 2
-        if as_desktop_user systemctl --user is-active --quiet ua-mixer-daemon.service; then
-            ok "Mixer daemon running as $u (TCP:4710, WS:4720), enabled at login"
+        if as_desktop_user systemctl --user is-active --quiet "$MIXER_PRIMARY"; then
+            ok "$MIXER_PRIMARY running as $u (TCP:4710, WS:4720)"
             STEP_STATUS[daemon]="ok"
         else
-            warn "Mixer daemon not active — journalctl --user -u ua-mixer-daemon"
+            warn "Mixer daemon not active — another session may be using ports 4710/4720"
+            info "Check: journalctl --user -u $MIXER_PRIMARY"
             STEP_STATUS[daemon]="fail"
         fi
     else
-        warn "Could not enable ua-mixer-daemon.service for $u (no user systemd session?)"
-        info "  After logging in: systemctl --user enable --now ua-mixer-daemon.service"
+        warn "Could not start $MIXER_PRIMARY for $u (check the user session and port availability)"
+        info "  After logging in: systemctl --user start $MIXER_PRIMARY"
         STEP_STATUS[daemon]="fail"
     fi
 }
@@ -924,12 +933,36 @@ run_init() {
         new_sv=$(modinfo -F srcversion ua_apollo 2>/dev/null || echo "")
         if [ -n "$new_sv" ] && [ "$loaded_sv" != "$new_sv" ]; then
             info "Loaded driver is out of date — reloading..."
-            pkill -f "ua_mixer_daemon" 2>/dev/null || true
-            if run_sudo rmmod ua_apollo 2>/dev/null && run_sudo modprobe ua_apollo 2>/dev/null; then
+            # Stopped instances may disappear from systemd's unit list.
+            # Remember only active, numbered instances owned by this user.
+            local unit
+            local -a active=()
+            while read -r unit _; do
+                if [[ $unit =~ ^ua-mixer-daemon@[1-9][0-9]*\.service$ ]]; then
+                    MIXER_INSTANCES+=("$unit")
+                elif [ "$unit" = ua-mixer-daemon@0.service ]; then
+                    MIXER_PRIMARY="$unit"
+                else
+                    continue
+                fi
+                active+=("$unit")
+            done < <(as_desktop_user systemctl --user list-units --state=active --plain \
+                --no-legend 'ua-mixer-daemon@*.service' 2>/dev/null)
+            as_desktop_user systemctl --user stop ua-mixer-daemon.service \
+                "${active[@]}" 2>/dev/null || true
+            if ! run_sudo rmmod ua_apollo 2>/dev/null; then
+                warn "Could not unload the driver — reboot to use the new build"
+                NEEDS_REBOOT=1
+            elif run_sudo modprobe ua_apollo 2>/dev/null; then
+                # The device 0 udev rule starts the standard service.
+                MIXER_PRIMARY=ua-mixer-daemon.service
                 ok "Driver reloaded"
             else
-                warn "Could not reload the driver — reboot to use the new build"
+                fail "Could not load the new driver — reboot to use the new build"
                 NEEDS_REBOOT=1
+                STEP_STATUS[init]="fail"
+                STEP_DETAIL[init]="driver reload failed"
+                return 1
             fi
         else
             ok "Driver already loaded"
@@ -1080,6 +1113,19 @@ run_init() {
     STEP_STATUS[init]="ok"
     echo ""
     info "Apollo will auto-configure on future boots and reconnects"
+}
+
+setup_audio() {
+    # The mixer units pull in PipeWire. Only restore them after run_init
+    # has verified the new driver (or the existing one if unloading failed).
+    run_init || return 1
+    setup_mixer_daemon || true
+    if [ "${#MIXER_INSTANCES[@]}" -gt 0 ] &&
+       ! as_desktop_user systemctl --user start "${MIXER_INSTANCES[@]}"; then
+        warn "Could not restore mixer instances: ${MIXER_INSTANCES[*]}"
+        STEP_STATUS[daemon]="fail"
+    fi
+    setup_plugin_hosting || true
 }
 
 # ================================================================
@@ -1480,13 +1526,7 @@ main() {
         fi
     fi
 
-    run_init           || true
-
-    # ── Mixer daemon (systemd user unit) ──
-    if [ "${STEP_STATUS[init]:-}" = "ok" ] || [ "${STEP_STATUS[init]:-}" = "skipped" ]; then
-        setup_mixer_daemon || true
-        setup_plugin_hosting || true
-    fi
+    setup_audio || true
 
     # ── Audio test ──
     AUDIO_VERIFIED=""
@@ -1541,7 +1581,7 @@ main() {
 
     echo ""
     if [ "$NEEDS_REBOOT" = "1" ]; then
-        echo -e "${YELLOW}${BOLD}Installation complete — REBOOT REQUIRED (iommu=pt added).${NC}"
+        echo -e "${YELLOW}${BOLD}REBOOT REQUIRED to finish installation.${NC}"
     elif [ "$ALL_OK" = true ]; then
         echo -e "${GREEN}${BOLD}Installation complete.${NC}"
     else

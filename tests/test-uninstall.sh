@@ -79,8 +79,8 @@ stub dkms "case \"\$1\" in
     remove) v=\${2#ua_apollo/}; sed -i \"/^\$v\\\$/d\" '$state/dkms' ;;
 esac"
 stub lsmod "echo 'Module                  Size  Used by'; [ -e '$state/loaded' ] && echo 'ua_apollo 135168  0'; exit 0"
-stub rmmod "rm -f '$state/loaded'"
-stub modprobe
+stub rmmod "[ ! -e '$state/busy' ] && rm -f '$state/loaded'"
+stub modprobe "[ ! -e '$state/busy' ]"
 stub systemctl
 stub udevadm
 stub depmod
@@ -265,7 +265,9 @@ check "PipeWire is stopped before rmmod" test -n "$stop_pw" -a -n "$rmmod_at" -a
 check "the daemon unit is disabled as the desktop user" \
     has "$log" "runuser -u tester -- env HOME=$H XDG_RUNTIME_DIR=/run/user/1000"
 check "the daemon is disabled" has "$log" "systemctl --user disable --now ua-mixer-daemon.service"
-check "the hand-started daemon is stopped" has "$log" "pkill -f ua_mixer_daemon"
+check "the user's managed instances are stopped" has "$log" "systemctl --user stop ua-mixer-daemon@*.service"
+check "an independent mixer session survives uninstall" test -e "$state/running"
+check "a matching process name does not authorize cleanup" hasnt "$log" "pkill -f ua_mixer_daemon"
 check "depmod runs for the running kernel" has "$log" "depmod -a 6.9.0-test"
 check "depmod runs for the other kernel too" has "$log" "depmod -a 6.8.0-old"
 check "the modules-load.d entry triggers an initramfs regen" has "$log" "mkinitcpio -P"
@@ -321,6 +323,17 @@ populate
 run SUDO_USER= PKEXEC_UID=1000 -- --yes
 check "under pkexec the desktop user is found" has "$log" "runuser -u tester --"
 check "under pkexec the user's drop-in is removed" missing "$H/.config/systemd/user/ua-mixer-daemon.service.d"
+
+# ---- independent session still holds the driver ----
+
+populate
+touch "$state/busy"
+run -- --yes
+check "a busy driver stays loaded" test -e "$state/loaded"
+check "its independent holder survives" test -e "$state/running"
+check "busy driver is reported" has "$tmp_dir/out" "Could not unload the driver"
+check "the final check reports the running module" has "$tmp_dir/out" "Still running: the ua_apollo driver is loaded"
+check "the final check does not claim everything is gone" hasnt "$tmp_dir/out" "Nothing from open-apollo is left"
 
 # ---- --keep-dkms ----
 

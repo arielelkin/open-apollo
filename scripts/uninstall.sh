@@ -233,7 +233,6 @@ take_inventory() {
         [ -n "$v" ] && inv_add dkms "ua_apollo $v (DKMS)"
     done < <(dkms_versions)
     module_loaded && inv_add module "the ua_apollo driver is loaded"
-    pgrep -f ua_mixer_daemon >/dev/null 2>&1 && inv_add process "the mixer daemon is running"
     pgrep -f open-apollo-tray >/dev/null 2>&1 && inv_add process "the old tray indicator is running"
     for k in $FILE_KINDS; do
         paths_of "$k"
@@ -284,17 +283,13 @@ remove_paths() {
 
 stop_daemon() {
     header "Mixer daemon"
+    # Only the managed units belong to this install. A separate live
+    # session may use the same Python script.
     if [ -n "$DESKTOP_USER" ]; then
         user_systemctl disable --now ua-mixer-daemon.service
         user_systemctl stop 'ua-mixer-daemon@*.service'
         user_systemctl disable --now apollo-setup-io.service
         user_systemctl stop open-apollo-plugin-maps.service
-    fi
-    # A daemon started by hand (older installers)
-    if pgrep -f ua_mixer_daemon >/dev/null 2>&1; then
-        pkill -f ua_mixer_daemon 2>/dev/null || true
-        sleep 1
-        ok "Stopped the mixer daemon"
     fi
     remove_paths daemon || info "No mixer daemon units"
     [ -n "$DESKTOP_USER" ] && user_systemctl daemon-reload
@@ -502,7 +497,7 @@ remove_firmware_and_data() {
 verify() {
     header "Check"
     take_inventory
-    local i kind item left=0
+    local i kind item left=0 running=0
     for i in "${!INV_KIND[@]}"; do
         kind="${INV_KIND[$i]}"
         item="${INV_ITEM[$i]}"
@@ -529,6 +524,7 @@ verify() {
                     left=$((left + 1))
                 fi ;;
             module|process)
+                running=1
                 warn "Still running: $item; restart the computer to finish" ;;
             *)
                 fail "Still here: $item"
@@ -536,7 +532,9 @@ verify() {
         esac
     done
     if [ "$left" -eq 0 ]; then
-        ok "Nothing from open-apollo is left"
+        if [ "$running" = 0 ]; then
+            ok "Nothing from open-apollo is left"
+        fi
         return 0
     fi
     fail "$left item(s) could not be removed"
