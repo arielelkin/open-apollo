@@ -81,7 +81,7 @@
 static bool input_strips;
 module_param(input_strips, bool, 0444);
 MODULE_PARM_DESC(input_strips,
-		 "EXPERIMENTAL: create the Console's Mic Input Strip on the selected DSP for every analog preamp input after a connect (and rebuild them after each rate change), as the macOS driver does, so the analog inputs reach the record channels, the monitor mix and the meters after a Linux cold start. Needs the strip modules in /lib/firmware/universal-audio/dsp/ (oa-assets firmware, from your own UA install) and an Apollo power-cycled with this driver loaded; strips another OS left are never touched. Apollo x4, Twin X Gen 2 and experimental Twin MkII DUO (manual start only, 48 kHz analog, DSP 1, no phantom resync; default: off)");
+		 "Create the Console's Mic Input Strip on the selected DSP for every analog preamp input after a connect (and rebuild them after each rate change), as the macOS driver does, so the analog inputs reach the record channels, the monitor mix and the meters after a Linux cold start. Needs the strip modules in /lib/firmware/universal-audio/dsp/ (oa-assets firmware, from your own UA install) and an Apollo power-cycled with this driver loaded; strips another OS left are never touched. Apollo x4, Twin X Gen 2 and Twin MkII DUO Beta (manual start only, 48 kHz analog, DSP 1, no phantom resync; default: off)");
 
 /*
  * Bring-up aid: send only the first N steps of each strip (1 code pages,
@@ -133,6 +133,14 @@ MODULE_PARM_DESC(input_strips_dsp,
 		 "With input_strips=1, bring-up only: the DSP the strips are built on (default 1)");
 /* input_strips_dsp, checked against the DSP count by ua_strips_init() */
 static unsigned int ua_strips_dsp;
+
+/* The Twin's two Mic strips mix into MON even when host playback is silent.
+ * Opt in at load time to retain that mix. Never change a live route here.
+ */
+static bool mkii_direct_monitor;
+module_param(mkii_direct_monitor, bool, 0444);
+MODULE_PARM_DESC(mkii_direct_monitor,
+		 "Apollo Twin MkII DUO: retain the analog input strips' direct mix to MON (default: off)");
 
 static bool input_strips_phantom = true;
 module_param(input_strips_phantom, bool, 0444);
@@ -1077,6 +1085,27 @@ bool ua_strips_live(struct ua_device *ua)
 	return st && st->state == UA_STRIPS_LIVE;
 }
 
+/* Command state, not an analog measurement. The coefficient cache records
+ * requests even on failure. Only LIVE proves consumption on both rings.
+ */
+const char *ua_strips_mkii_monitor(struct ua_device *ua)
+{
+	struct ua_plugin_host *h = ua->host;
+	struct ua_strips *st = h ? h->strips : NULL;
+
+	lockdep_assert_held(&ua->lock);
+	if (ua->device_type != UA_DEV_APOLLO_TWIN_MKII || !st ||
+	    !ua->dsps_connected || st->state != UA_STRIPS_LIVE ||
+	    st->epoch != h->epoch || st->n_mic != 2 ||
+	    h->dsp[0].quarantined || h->dsp[1].quarantined)
+		return "unknown";
+	if (!mkii_direct_monitor &&
+	    (!ua_dsp_cr_zero_cached(ua, st->strip[0].synch) ||
+	     !ua_dsp_cr_zero_cached(ua, st->strip[1].synch)))
+		return "unknown";
+	return mkii_direct_monitor ? "on" : "off";
+}
+
 /*
  * Every actual input must have a complete retained mono strip on this DSP.
  * A Mic strip (analog input) or an Input Strip (Virtual input) can be
@@ -1335,7 +1364,7 @@ void ua_strips_connected(struct ua_device *ua)
 	if (!st)
 		return;
 	lockdep_assert_held(&ua->lock);
-	/* A reconnect must never trigger the experimental MkII upload. */
+	/* A reconnect must never trigger the MkII strip upload. */
 	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII)
 		return;
 	if (st->state != UA_STRIPS_IDLE || !ua_plugin_dsp_admitted(ua, ua_strips_dsp))
@@ -1704,6 +1733,26 @@ static int ua_strips_upload(struct ua_device *ua, struct ua_strips *st,
 	return 0;
 }
 
+/* Bus parameter zero is the control-room send. Leave the input's record
+ * route and all other sends alone. The common sender addresses both the
+ * strip owner (DSP 1) and DSP 0 and keeps replay state consistent.
+ */
+static int ua_mkii_disable_direct(struct ua_device *ua, u32 bus)
+{
+	unsigned int side;
+	int ret;
+
+	for (side = 0; side < 2; side++) {
+		if (!ua->dsp[1].rings_allocated ||
+		    (ua->host->payload_ready && !ua->host->payload_ready(ua)))
+			return -EIO;
+		ret = ua_dsp_set_bus_param(ua, bus, 0, side, 0);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 /**
  * ua_strips_run - one strip pass (the host's work)
  * @ua: device (no lock held)
@@ -1837,6 +1886,9 @@ void ua_strips_run(struct ua_device *ua)
 		 * solo must reach it (the x4's input bus is its DSP input).
 		 */
 		ret = ua_dsp_move_bus(ua, st->strip[k].synch, ua_strips_dsp);
+		if (!ret && ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
+		    !mkii_direct_monitor && st->strip[k].kind == UA_STRIP_KIND_MIC)
+			ret = ua_mkii_disable_direct(ua, st->strip[k].synch);
 		if (ret && ua->device_type == UA_DEV_APOLLO_TWIN_MKII) {
 			ua_strips_fail(ua, st, ret, "mix coefficients incomplete",
 				       &st->strip[k]);

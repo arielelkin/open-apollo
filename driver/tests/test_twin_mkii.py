@@ -223,6 +223,7 @@ struct snd_info_buffer { int unused; };
 #define mutex_lock(p) ((void)0)
 #define mutex_unlock(p) ((void)0)
 
+static const char *ua_strips_mkii_monitor(struct ua_device *ua) { (void)ua; return "off"; }
 static bool mkii_capture_once, ua_mkii_duplex, ua_mkii_panel_test;
 '''
     main = r'''
@@ -243,6 +244,10 @@ int main(void)
     other, twin = csrc.build_and_run('\n'.join([PREFIX, macros, mocks, gain, formatter, main])).split('---\n')
     assert 'monitor raw' not in other and 'readback generation' not in other
     generation, state, lanes = panel.decode(twin)
+    assert state['direct_monitor'] == 'off' and 'direct monitor' not in other
+    for replacement, expected in [('direct monitor on', 'on'), ('', 'unknown'),
+                                  ('direct monitor off\ndirect monitor on', 'unknown')]:
+        assert panel.decode(twin.replace('direct monitor off', replacement))[1]['direct_monitor'] == expected
     assert generation == 37 and lanes == (0, 0)
     assert state['monitor_level_raw'] == 43 and state['monitor_mute']
     assert state['monitor_dim'] and not state['monitor_mono']

@@ -16,6 +16,7 @@ TEXT = """headphone_focus unset
 selected_input 0
 altmon_select	0
 readback generation 41
+direct monitor off
 monitor raw 84 mute 1 dim 0 mono 1
 headphone raw 44 talk 0
 meter words 80004000 04000200
@@ -53,6 +54,7 @@ def test_lifetime(source):
     source.path.write_text(TEXT.replace("41", "42"))
     rb, lanes = source.poll()
     assert rb["preamp_0_48v"] and rb["preamp_0_micline"]
+    assert rb["direct_monitor"] == "off"
     assert lanes == (0x80004000, 0x04000200)
     source.last = time.monotonic() - 2
     with pytest.raises(ValueError, match="stalled"):
@@ -89,6 +91,7 @@ input 2 line 1 phantom 0 gain 40 hiz1 0
         assert observer.refresh_panel()
         assert value(monitor + "/CRMonitorLevel/value") == -96
         assert value(monitor + "/Mute/value") is mute
+        assert value("/devices/0/DirectMonitor/value") == "unknown"
         for index in (0, 1):
             channel = f"/devices/0/inputs/{index}"
             assert value(channel + "/IOType/value") == "Line"
@@ -189,11 +192,15 @@ def test_panel_console_and_cli(source, tmp_path, monkeypatch):
             ticks = asyncio.create_task(tick())
             try:
                 result = await cli("panel", "--observer", "--meters", "--json")
+                assert result.returncode == 0, result
+                snapshot = json.loads(result.stdout)
+                assert snapshot[base + "/DirectMonitor/value"] == "off"
+                for args in ([], ["--meters"]):
+                    report = await cli("panel", "--observer", *args)
+                    assert report.returncode == 0 and b"Direct monitoring OFF" in report.stdout
             finally:
                 ticks.cancel()
                 await asyncio.gather(ticks, return_exceptions=True)
-            assert result.returncode == 0, result
-            snapshot = json.loads(result.stdout)
             assert snapshot[gain] == 38 and snapshot[mute] is True
             assert snapshot[hp_level + "/value"] == -74.0
             assert snapshot[analog + "/SelectedOnFront/value"] is True
@@ -373,8 +380,11 @@ def test_panel_selection(source, tmp_path):
     paths = ["inputs/0", "inputs/1", f"outputs/{mon}", f"outputs/{cue}"]
     for i, (focus, selected) in enumerate((("unset", 0), ("unset", 1), ("monitor", 1), ("headphone", 1))):
         row = TEXT.replace("unset", focus).replace("selected_input 0", f"selected_input {selected}")
+        route = ("off", "unknown", "on", "off")[i]
+        row = row.replace("direct monitor off", "direct monitor " + route)
         source.path.write_text(row.replace("41", str(i+42)))
         assert observer.refresh_panel()
+        assert observer.state.get_value("/devices/0/DirectMonitor/value") == route
         flags = [observer.state.get_value(f"/devices/0/{p}/SelectedOnFront/value") for p in paths]
         assert flags == [n == i for n in range(4)]
     with pytest.raises(ValueError):

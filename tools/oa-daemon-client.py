@@ -143,6 +143,8 @@ def panel_paths(tree, meters=False):
 
     if observer:
         paths = ["/TalkbackOn/value"]
+        if reported(tree.get("properties", {}), "DirectMonitor"):
+            paths.append("/devices/0/DirectMonitor/value")
         if reported(tree.get("properties", {}), "AltMonSelection"):
             paths.append("/devices/0/AltMonSelection/value")
         yield "/devices/0", "Front panel", paths
@@ -190,6 +192,11 @@ def panel_paths(tree, meters=False):
             yield base, name, paths
 
 
+def direct_label(value):
+    setting = value.upper() if value in ("on", "off") else "UNKNOWN"
+    return f"Direct monitoring {setting} (analog 1/2 to MON, driver)"
+
+
 def meter_lines(rows, values):
     """Render a complete sample. Missing readings never imply a quiet signal."""
     def number(v):
@@ -204,6 +211,8 @@ def meter_lines(rows, values):
         selected = "*" if controls.get("SelectedOnFront") else " "
         title = selected + label(name or base.removeprefix("/devices/0/"))
         detail = []
+        if base == "/devices/0":
+            yield "  " + direct_label(controls.get("DirectMonitor"))
         if "IOType" in controls:
             detail.append(label(controls["IOType"]))
         for key in ("Gain", "CRMonitorLevel"):
@@ -236,7 +245,7 @@ def meter_lines(rows, values):
 def cmd_panel(conn: Conn, args) -> int:
     meters = getattr(args, "meters", False)
     fields = ("PanelReadOnly,DeviceOnline,Name,IOType,Gain,48V,Pad,LowCut,Phase,HiZ,CRMonitorLevel,Mute,"
-              "DimOn,MixToMono,MeterLevel,Stereo,SelectedOnFront,AltMonSelection")
+              "DimOn,MixToMono,MeterLevel,Stereo,SelectedOnFront,AltMonSelection,DirectMonitor")
     if meters:
         fields += ",MeterPeakLevel,MeterClip,Clip"
     conn.send("get /devices/0?recursive=1&propfilter=" + fields)
@@ -260,7 +269,7 @@ def cmd_panel(conn: Conn, args) -> int:
     pulse = "/MeterPulse/value"
     if observer:
         conn.send(f"subscribe {pulse}")
-        print("Read-only probe. MON, HP and meters are unverified. "
+        print("Twin MkII Beta. Read-only hardware panel. "
               "48V is the stored MIC flag. Null means unavailable.", file=sys.stderr)
     online = "/devices/0/DeviceOnline/value"
     paths = {path for _, _, group in rows for path in group} | {online}
@@ -290,8 +299,12 @@ def cmd_panel(conn: Conn, args) -> int:
         lines = []
         for base, name, group in rows:
             fields = []
+            if base == "/devices/0":
+                fields.append(direct_label(values.get("/devices/0/DirectMonitor/value")))
             for path in group:
                 value = values[path]
+                if path == "/devices/0/DirectMonitor/value":
+                    continue
                 if "/meters/" in path:
                     level = "unavailable" if value is None else f"{value:.1f} dBFS"
                     fields.append(f"meter{path.split('/')[-3]}={level}")
@@ -495,7 +508,7 @@ def main(argv=None) -> int:
     w.add_argument("--for", dest="duration", type=float, default=None,
                    metavar="SECONDS", help="stop after this long")
     panel = sub.add_parser("panel", help="discover preamps, outputs and meter levels")
-    panel.add_argument("--observer", action="store_true", help="require a read-only observer on loopback")
+    panel.add_argument("--observer", action="store_true", help="require a read-only panel observer on loopback")
     panel.add_argument("--json", action="store_true", help="show native control paths")
     panel.add_argument("--meters", action="store_true", help="show level bars and available peak and clip data")
     panel.add_argument("--watch", action="store_true", help="follow panel changes")

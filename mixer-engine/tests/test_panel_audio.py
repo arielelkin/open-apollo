@@ -93,6 +93,7 @@ def state():
 
 @pytest.mark.parametrize("key,value", [
     ("monitor_mute", False), ("monitor_level_raw", 1), ("altmon_selection", 1),
+    ("direct_monitor", "unknown"),
     ("monitor_mono", True), ("monitor_dim", True), ("talkback_active", True),
     ("preamp_0_hiz", True), ("preamp_1_link", True), ("preamp_0_link", True),
     ("preamp_0_micline", False), ("preamp_1_micline", False),

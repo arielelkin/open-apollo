@@ -60,4 +60,4 @@ prevents an old click or delayed client from accepting a different
 transition. Access control comes from the socket permissions and peer UID.
 
 The in-process interface supplies no hardware callback by default.
-The driver independently restricts [which transitions are possible](../driver/TWIN-MKII-EXPERIMENTAL.md#attended-monitor-check-during-duplex).
+The driver independently restricts [which transitions are possible](../driver/TWIN-MKII.md#attended-monitor-check-during-duplex).

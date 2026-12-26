@@ -90,7 +90,7 @@ module_param_named(mkii_duplex, ua_mkii_duplex, bool, 0444);
 MODULE_PARM_DESC(mkii_duplex, "Enable 48 kHz ALSA duplex after manual MkII DUO strip start");
 static char *mkii_test_bdf;
 module_param(mkii_test_bdf, charp, 0444);
-MODULE_PARM_DESC(mkii_test_bdf, "Restrict experimental Twin MkII DUO strip probe to this PCI address and tested firmware");
+MODULE_PARM_DESC(mkii_test_bdf, "Restrict Twin MkII DUO Beta strip probe to this PCI address and tested firmware");
 
 static bool full_shutdown;
 module_param(full_shutdown, bool, 0444);

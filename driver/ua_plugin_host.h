@@ -421,6 +421,7 @@ int ua_strips_override_target(struct ua_device *ua, unsigned int dsp,
 int ua_strips_restore(struct ua_device *ua, struct ua_xact *x,
 		      u32 synch, u32 generation); /* ua->lock */
 bool ua_strips_live(struct ua_device *ua);		/* ua->lock */
+const char *ua_strips_mkii_monitor(struct ua_device *ua); /* ua->lock */
 void ua_strips_proc(struct ua_device *ua, struct snd_info_buffer *buf);
 
 /* ---- epoch and quarantine (ua_plugin_host.c) ---- */

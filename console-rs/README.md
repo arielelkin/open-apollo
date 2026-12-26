@@ -5,17 +5,23 @@ open-apollo users no longer need to run the Windows Console under Wine. It talks
 open-apollo mixer daemon (`mixer-engine/ua_mixer_daemon.py`) on TCP 4710, the same
 protocol UA's own Mixer Engine speaks.
 
-> **Experimental.** The mixer window and engine connection are under active development.
+> **Beta.** The mixer window and engine connection are under active development.
 > Expect missing features and rough edges.
 
 The full mixer uses artwork from your own UAD Console installation.
 See [Where the art comes from](#where-the-art-comes-from). The built-in front panel
 works without that installation.
 
-## Front panel without artwork
+## Twin MkII DUO front panel · Beta
 
-For the [Twin MkII DUO observer](../driver/TWIN-MKII-EXPERIMENTAL.md#inspecting-the-front-panel-from-linux),
+For the [Twin MkII DUO observer](../driver/TWIN-MKII.md#inspecting-the-front-panel-from-linux),
 start the observer on the same host and point the existing Console at its port.
+
+The front panel shows direct monitoring independently of MON mute. **OFF**
+means the driver configured zero sends from analog inputs 1 and 2 to MON.
+**ON** means it retained the original direct mix at the operator's request.
+**UNKNOWN** means no current setting is available. The readout excludes
+headphones and software monitoring in recording applications.
 
 ```sh
 uaconsole --panel --engine 127.0.0.1:14710

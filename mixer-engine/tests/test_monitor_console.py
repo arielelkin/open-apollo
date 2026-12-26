@@ -23,7 +23,8 @@ def exercise(refuse, disconnect=False, idle=False):
         async with running() as (session, source, port):
             folder = session.path.parent
             script = folder / "test.drive"
-            lines = ["await text SUPERVISED", "await monitor false false -22.0 dB",
+            lines = ["await text SUPERVISED", "await text Direct monitoring", "await text OFF",
+                     "await monitor false false -22.0 dB",
                      "hits panel- 0", "echo connected"]
             count = 0 if idle else 1 if refuse else len(CONTROLS)
             for label, mute, level in CONTROLS[:count]:

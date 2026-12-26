@@ -1,9 +1,28 @@
-# Twin MkII DUO playback and recording
+# Twin MkII DUO playback and recording · Beta
 
 The opt-in `mkii_duplex=1` mode supports simultaneous 48 kHz ALSA
 playback and LINE recording over native Thunderbolt 2. It requires a
 cold start and a manual DSP setup. See [duplex mode](#duplex-mode)
 for channel counts and hardware results.
+
+## Direct monitoring
+
+After successful strip setup, the Twin MkII DUO defaults to **direct
+monitoring off**. The driver sends zero control-room weights for both sides
+of each analog input. It leaves the host recording channels and DAW
+playback route in place. To retain the original hardware mix, explicitly
+set the load-time parameter `mkii_direct_monitor=1`. There is no live
+switch. Keep the analog outputs muted and speakers off during startup and
+teardown. A strip may start passing audio before both weights are set.
+
+Console and `oa-daemon-client.py panel` show the driver setting for
+LINE 1/2 to MON. It becomes known only after both DSP command rings
+drain and the complete strip pass goes live. Older drivers and stale
+or incomplete sessions cannot confirm it. This status does not measure
+the analog outputs or include software monitoring in a DAW.
+
+The hardware results below predate this change and used the original
+direct mix. Physical isolation of the new default still needs checking.
 
 ## Single-capture test
 
@@ -342,7 +361,7 @@ clearing the ring.
 
 The additional DMA clear on release is limited to the MkII. Other models
 keep the upstream behavior of releasing the rate constraint without writing
-to the ring. An earlier experimental build also cleared their rings. No
+to the ring. An earlier build also cleared their rings. No
 other model was available to verify that change or to rule out repeating
 audio there when capture continues after playback closes.
 
@@ -358,7 +377,7 @@ teardown receipt. The 20- and 120-second duplex results predate these changes.
 
 An already isolated DUO probe with the extended mixer readback can feed
 the standard daemon in **read-only** mode. Replace 4 with the card index.
-Keep the normal daemon stopped during an experimental probe. Choose a free
+Keep the normal daemon stopped during a Twin MkII probe. Choose a free
 loopback port, and run as a desktop user from the repository root.
 
 ```sh
@@ -420,7 +439,7 @@ The MON fields expose the driver's raw word 2 interpretation. The physical
 tests above corroborate mute at two levels and one 6 dB level change.
 The complete level taper remains uncalibrated. An older build reports MON
 unavailable. These values cannot establish speaker level or provide a
-safety interlock. The experimental mode skips ALSA mixer registration.
+safety interlock. The Twin MkII mode skips ALSA mixer registration.
 Use the front panel for input switching and phantom, and for MON controls
 outside the separate [supervised sequence](#attended-monitor-check-during-duplex).
 
@@ -446,7 +465,7 @@ remains unexplained. Keep powered monitors disconnected.
 
 The host prefill test models an already running capture stream. In the
 earlier build a prefilled frame reached the simulated device on three
-successive laps before START. Experimental duplex now stages prefill in
+successive laps before START. The duplex driver now stages prefill in
 a separate host buffer. START schedules a worker to publish the buffer
 under the DMA write lock. Until then further writes update the staged
 copy. Reprepare discards old data. STOP cancels pending publication or
@@ -455,7 +474,7 @@ may advance during worker scheduling and the copy. The long run used
 silent padding. Start latency, first-sample behavior without padding
 and stop timing still need physical verification.
 
-If a silence fill cannot acquire the DMA lock during experimental
+If a silence fill cannot acquire the DMA lock during Twin MkII
 playback, the driver blocks new playback writes and schedules a full
 clear. While playback is running the next playback pointer update
 reports an XRUN to ALSA. A write can return EPIPE before that update.
@@ -474,7 +493,7 @@ In this mode there are no strip start/stop files and no general device
 ioctls. The normal cold probe still initializes the device.
 
 A single admin-only `mkii_panel_mute` request masks bit 16 of setting 2.
-The experimental interface requires an absolute CLOCK_BOOTTIME deadline
+The supervised interface requires an absolute CLOCK_BOOTTIME deadline
 no more than 15 seconds ahead, in nanoseconds. The old bare request is
 rejected. The driver checks the deadline again under the mixer lock just
 before flushing the request. Expiry cannot undo a published command.

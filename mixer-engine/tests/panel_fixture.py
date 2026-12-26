@@ -23,6 +23,7 @@ class Panel:
     state = mon.STATES[0]
     stalled = False
     gain = 39
+    direct = "off"
 
     def poll(self):
         if self.stalled:
@@ -32,6 +33,7 @@ class Panel:
 selected_input 0
 altmon_select 0
 readback generation 41
+direct monitor {self.direct}
 monitor raw {raw} mute {int(mute)} dim 0 mono 0
 headphone raw 44 talk 0
 meter words 80004000 04000200

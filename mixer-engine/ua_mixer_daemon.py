@@ -4744,6 +4744,8 @@ class PanelObserver(MixerDaemon):
                          metering=ReadbackMeter(table), software_only=True,
                          sessions_dir=scratch / "sessions", presets_dir=scratch / "presets")
         state.add_runtime_property("/devices/0/PanelReadOnly", {"type": "bool", "value": True})
+        state.add_runtime_property("/devices/0/DirectMonitor",
+                                   {"type": "string", "value": "unknown", "readonly": True})
         # The Twin map has a physical HP encoder but no software knob. Give
         # _sync_level_readback a dB destination only on this read-only tree.
         hp = self.topology.output_index("hp", 0)
@@ -4826,6 +4828,8 @@ class PanelObserver(MixerDaemon):
     def _sync_front_panel(self, rb, last_rb, preamps):
         # The isolated driver exports the decoded selection, without the
         # whole readback block. CUE 1 carries headphone focus in Console.
+        self._push_if_present("/devices/0/DirectMonitor", rb.get("direct_monitor", "unknown"),
+                              force=not last_rb)
         focus = rb["front_panel_focus"]
         for index, inp in enumerate(preamps):
             self._push_if_present(f"/devices/0/inputs/{inp}/SelectedOnFront",

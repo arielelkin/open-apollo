@@ -73,6 +73,7 @@ def require(condition, reason):
 
 
 def validate_panel(state, initial=False):
+    require(state.get("direct_monitor") in ("on", "off"), "direct monitoring state unavailable")
     for i in range(2):
         k = f"preamp_{i}_"
         require(state[k + "micline"] and not state[k + "48v"] and not state[k + "link"],

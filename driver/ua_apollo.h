@@ -1382,7 +1382,7 @@ struct ua_audio {
 	spinlock_t pirq_trace_lock;
 	struct work_struct mkii_silence_work;
 	bool mkii_play_stopped; /* READ/WRITE_ONCE across STOP, the worker and copy */
-	/* Experimental DUO only. Protected by dma_sem. */
+	/* Twin MkII DUO Beta only. Protected by dma_sem. */
 	char *mkii_prefill;
 	bool mkii_staging;
 	struct delayed_work period_wd;  /* IRQ-path watchdog */
@@ -1998,6 +1998,7 @@ int ua_dsp_replay_bus_params(struct ua_device *ua);	/* ua->lock */
 int ua_dsp_replay_if_pending(struct ua_device *ua, const char *why); /* ua->lock */
 int ua_dsp_set_bus_owner(struct ua_device *ua, u32 bus_id, u32 dsp_idx);
 int ua_dsp_move_bus(struct ua_device *ua, u32 bus_id, u32 dsp_idx); /* ua->lock */
+bool ua_dsp_cr_zero_cached(struct ua_device *ua, u32 bus_id); /* ua->lock */
 int ua_dsp_set_bus_enable(struct ua_device *ua, u32 bus_idx, int enable);
 u32 ua_dsp_get_bus_enable_mask(struct ua_device *ua);
 int ua_dsp_set_input_param(struct ua_device *ua, u32 input, u32 sub,

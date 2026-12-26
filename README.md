@@ -149,13 +149,13 @@ See [Testing your Apollo](tools/TESTING.md) to report hardware results.
 | Apollo Twin USB | Needs Testing |
 | Apollo Twin X USB | Needs Testing |
 
-### Thunderbolt 2 devices (experimental)
+### Thunderbolt 2 devices · Twin MkII DUO Beta
 
-The [Twin MkII DUO duplex mode](driver/TWIN-MKII-EXPERIMENTAL.md)
+The [Twin MkII DUO duplex mode](driver/TWIN-MKII.md)
 supports 48 kHz playback and simultaneous recording from both rear LINE
 inputs. It requires explicit setup after a cold start. Tests on native
 Thunderbolt 2 verified both PCM start orders using separate input and
-playback tones. Keep speakers and headphones disconnected during experiments.
+playback tones. Keep speakers and headphones disconnected during setup.
 
 For supervised Firefox and Ardour 8 tests, use the
 [private 48 kHz session](mixer-engine/PANEL-AUDIO.md) with only a padded
@@ -165,7 +165,7 @@ saved the take and replayed it directly to MON L/R after reopening.
 The stereo template's master bus was tested on simulated devices.
 The private session leaves desktop audio routing unchanged.
 
-An earlier [20-minute test](driver/TWIN-MKII-EXPERIMENTAL.md#extended-playback-and-physical-outputs)
+An earlier [20-minute test](driver/TWIN-MKII.md#extended-playback-and-physical-outputs)
 on a MacBookPro11,3 started capture first and checked the internal MON
 return during playback. An external recorder on MONITOR L/R detected
 all 300 repetitions of the stereo phrase. The long run did not check
@@ -180,7 +180,7 @@ reported 34 input and 46 output DMA slots. The [captured channel map](configs/pi
 shows 16 ALSA capture and 10 playback channels in S/PDIF mode. In a warm
 run without input strips, both LINE channels recorded exact zeros despite
 front-panel meter activity. LINE capture worked after a cold start with
-DSP setup. Several settings differed between runs. The experimental
+DSP setup. Several settings differed between runs. The Beta
 driver does not install a desktop route automatically.
 
 Check for a PCI endpoint with `lspci -nnk -d 1a00:0002` before installing.

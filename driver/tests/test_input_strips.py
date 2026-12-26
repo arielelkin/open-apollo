@@ -683,6 +683,20 @@ static int snd_card_ro_proc_new(struct snd_card *c, const char *n, void *p,
 static u32 raw[4096][5];
 static unsigned int nraw;
 static int raw_error;
+static unsigned int direct_calls, fail_direct;
+static bool ua_dsp_cr_zero_cached(struct ua_device *ua, u32 bus)
+{
+	assert(ua->lock.held && bus < 2);
+	return direct_calls >= 2 * (bus + 1);
+}
+static int ua_dsp_set_bus_param(struct ua_device *ua, u32 bus, u32 param,
+				u32 side, u32 value)
+{
+	assert(ua->lock.held && ua->device_type == UA_DEV_APOLLO_TWIN_MKII);
+	assert(bus < 2 && bus_owner[bus] == 1 && param == 0 && value == 0);
+	assert(bus == direct_calls / 2 && side == direct_calls % 2);
+	return ++direct_calls == fail_direct ? -EIO : 0;
+}
 static bool route_pending;
 static int ua_dsp_ring_send_raw(struct ua_device *ua, unsigned int dsp, u32 w0,
 				u32 w1, u32 w2, u32 w3)
@@ -801,6 +815,7 @@ static void setup(u32 type)
 	chain_on = false;
 	route_pending = false;
 	raw_error = nraw = queued = 0;
+	direct_calls = fail_direct = 0;
 	k_log_reset();
 }
 
@@ -1550,7 +1565,7 @@ def test_waits_are_off_lock():
     assert stop.index('mutex_unlock(&ua->lock)') < stop.index('ua_plugin_fence_wait(')
     assert set(hooks) <= {'ua_strips_init(', 'ua_strips_proc(',
                           'ua_strips_model_known(', 'ua_strips_wanted(',
-                          'ua_strips_live(',
+                          'ua_strips_live(', 'ua_strips_mkii_monitor(',
                           'ua_strips_start_mkii(', 'ua_strips_stop_mkii('}, hooks
 
 
@@ -1604,6 +1619,12 @@ static void mkii(void)
 static bool payload_blocked(struct ua_device *ua)
 {
 	return false;
+}
+static void check_direct(const char *state)
+{
+	mutex_lock(&dev.lock);
+	assert(!strcmp(ua_strips_mkii_monitor(&dev), state));
+	mutex_unlock(&dev.lock);
 }
 static int start_mkii(int bad)
 {
@@ -1664,7 +1685,33 @@ int main(void)
 	assert(host.strips->state == UA_STRIPS_FAILED);
 	assert(!host.strips->created && host.strips->failures == 1);
 	assert(HAS("route consumption unproven") && !sleeps_locked);
+	check_direct("unknown");
 	teardown("route stalled");
+	assert(!mkii_direct_monitor);
+	for (int fail = 1; fail <= 4; fail++) {
+		mkii();
+		ua_strips_init(&dev);
+		cold_connect();
+		assert(!start_mkii(0));
+		fail_direct = fail;
+		ua_strips_run(&dev);
+		assert(host.strips->state == UA_STRIPS_FAILED && !host.strips->created);
+		assert(direct_calls == (unsigned int)fail && !ua_strips_live(&dev));
+		check_direct("unknown");
+		teardown("monitor coefficients incomplete");
+	}
+	mkii();
+	mkii_direct_monitor = true;
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	check_direct("unknown");
+	ua_strips_run(&dev);
+	assert(ua_strips_live(&dev) && !direct_calls);
+	check_direct("on");
+	teardown("direct enabled");
+	check_direct("unknown");
+	mkii_direct_monitor = false;
 	mkii();
 	ua_strips_init(&dev);
 	cold_connect();
@@ -1705,6 +1752,14 @@ int main(void)
 	assert(host.strips->state == UA_STRIPS_LIVE);
 	assert(!host.dsp[0].uploads && host.dsp[1].uploads == 5);
 	assert(bus_owner[0] == 1 && bus_owner[1] == 1);
+	assert(direct_calls == 4);
+	check_direct("off");
+	direct_calls--;
+	check_direct("unknown");
+	direct_calls++;
+	host.epoch++;
+	check_direct("unknown");
+	host.epoch--;
 	assert(strstr(proc(), "DSP 1: owned by this driver"));
 	/* Simulate the off-lock window after preparation but before publication. */
 	struct ua_xact *late = ua_xact_alloc(1, 0);

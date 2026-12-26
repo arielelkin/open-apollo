@@ -25,6 +25,10 @@ def decode(text):
     alt, = fields(r"altmon_select\s+([0-3])")
     result = dict(monitor_mute=bool(mute), monitor_dim=bool(dim), monitor_mono=bool(mono),
                   talkback_active=bool(talk), altmon_selection=alt)
+    # Older drivers have no route telemetry. MON mute is independent.
+    routes = re.findall(r"^direct monitor (.*)$", text, re.M)
+    result["direct_monitor"] = (routes[0] if len(routes) == 1 and
+                                routes[0] in ("on", "off") else "unknown")
     focus = re.findall(r"^headphone_focus\s+(unset|monitor|headphone)$", text, re.M)
     selected, = fields(r"selected_input\s+([0-7])")
     if len(focus) != 1 or (focus[0] == "unset" and selected >= 2):

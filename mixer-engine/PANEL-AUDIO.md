@@ -1,4 +1,4 @@
-# A private 48 kHz session for the Twin MkII DUO
+# A private 48 kHz session for the Twin MkII DUO · Beta
 
 This opt-in path gives selected applications two LINE inputs and MON L/R.
 It keeps one duplex transport running across app starts, pauses, idle
@@ -9,7 +9,11 @@ PipeWire service, sound defaults and other Apollo models alone.
 The software tests use clocked simulated PCMs. **Keep powered speakers
 and headphones disconnected.** For a physical check, use only a padded
 recorder on MON L/R, with monitoring and phantom off and no return cable.
-The Apollo can mix live inputs into MON independently of host playback.
+The [direct monitor setting](../driver/TWIN-MKII.md#direct-monitoring)
+controls the analog mix into MON independently of recording and host
+playback. It defaults to off when setup succeeds. The stereo session
+requires a driver that reports this setting. Both Console and the CLI
+show the driver state. Physical isolation is still awaiting measurement.
 
 ## What ran on hardware
 
@@ -52,7 +56,7 @@ CLI and Console separately.
   may report unavailable D-Bus or RTKit services because it has no
   connection to the desktop or system bus.
 * For hardware use, first prepare the
-  [isolated duplex driver](../driver/TWIN-MKII-EXPERIMENTAL.md#duplex-mode)
+  [isolated duplex driver](../driver/TWIN-MKII.md#duplex-mode)
   with both input strips live, `pcm_live_start=1` and
   `mkii_monitor_test=0`. Use the default hrtimer path (`period_irq=0`).
   Keep the raw card out of desktop discovery using
