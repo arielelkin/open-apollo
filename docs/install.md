@@ -68,8 +68,9 @@ The wizard's pages:
      daemon (`install.sh --yes`).
 
    If your UAD install can't be used, it stops before anything is changed.
-5. **Console.** Builds and installs the mixer console (`uaconsole`) as you, with no password,
-   and restarts the mixer daemon.
+5. **Console.** Installs the mixer console (`uaconsole`) and, with Python 3.9 or newer available,
+   the command-line client (`oa-daemon-client`) as you, with no password. Setup then
+   restarts the mixer daemon.
 6. **Done.** Start the Console from here or from your app menu. Restart first if the driver
    step asked you to (for `iommu=pt`, or a module Secure Boot must accept). This page, and any
    page where a step failed, shows the run's setup log to attach to a bug report.
@@ -99,7 +100,7 @@ $OA import --from /path/to/windows             # UAD Console's art, plug-in icon
 sudo bash scripts/install-panels.sh            # plug-in panel specs -> /usr/share/open-apollo/plugin-specs
 $OA plugins --from /path/to/windows            # plug-in panels' art -> ~/.local/share/open-apollo/generated
 sudo bash scripts/install.sh                   # driver, DKMS, audio settings, mixer daemon
-bash scripts/install-uaconsole.sh              # the mixer console, for you
+bash scripts/install-uaconsole.sh              # the mixer console and CLI, for you
 ```
 
 `install.sh` walks you through power-cycling the Apollo for a clean Thunderbolt start, checks
@@ -226,7 +227,7 @@ It ends with a check that lists anything still there. `--yes` asks nothing.
 | Plug-in hosting: its Python and scratch | `~/.local/share/open-apollo/plugin-venv/`, `~/.cache/open-apollo/plugin-mapper/` | `uninstall.sh --purge` |
 | Plug-in hosting: mapping service | systemd user unit `open-apollo-plugin-maps` | `uninstall.sh` |
 | Mixer daemon | systemd user unit `ua-mixer-daemon` | `uninstall.sh` |
-| Console | `~/.local/bin/uaconsole`, menu entry **Open Apollo Console** | `uninstall.sh` |
+| Console and CLI | `~/.local/bin/uaconsole`, `~/.local/bin/oa-daemon-client`, menu entry **Open Apollo Console** | `install-uaconsole.sh --uninstall` or `uninstall.sh` |
 | Audio settings | `/etc/pipewire`, `/etc/wireplumber`, `/usr/share/alsa/ucm2`, `/etc/udev/rules.d` | `uninstall.sh` |
 | Install logs | `~/.local/state/open-apollo/*.log` (`/var/log/open-apollo/` for a root run with no desktop user) | kept; delete them when you like |
 

@@ -158,6 +158,7 @@ populate() {
         mkdir -p "$(dirname "$H/$f")"
         echo x > "$H/$f"
     done
+    printf '%s' "$OA_CLI_HEADER" > "$H/.local/bin/oa-daemon-client"
     mkdir -p "$H/.config/systemd/user/default.target.wants"
     # Dangling once the unit is gone: must still be found and removed
     ln -s /etc/systemd/user/ua-mixer-daemon.service \
@@ -204,6 +205,7 @@ removed_all_but_data() {
              "$R"/etc/udev/rules.d/60-thunderbolt-no-rtd3.rules "$R"/usr/local/bin/apollo-setup-io \
              "$R"/usr/local/bin/open-apollo-profile-setup "$R"/usr/local/bin/open-apollo-setup-worker \
              "$H"/.local/bin/uaconsole "$H"/.local/bin/open-apollo-console \
+             "$H"/.local/bin/oa-daemon-client \
              "$H"/.local/share/applications/uaconsole.desktop \
              "$H"/.local/share/icons/hicolor/scalable/apps/uaconsole.svg \
              "$H"/.config/autostart/open-apollo-tray.desktop "$R"/usr/share/applications/open-apollo.desktop \
@@ -233,6 +235,7 @@ check "--list shows the user's daemon drop-in" \
 check "--list shows extracted firmware" has "$tmp_dir/out" "$(printf 'firmware\t/lib/firmware/universal-audio')"
 check "--list shows imported art" has "$tmp_dir/out" "$(printf 'data\t/home/tester/.local/share/open-apollo')"
 check "--list shows uaconsole" has "$tmp_dir/out" "$(printf 'console\t/home/tester/.local/bin/uaconsole')"
+check "--list shows the bundled CLI" has "$tmp_dir/out" "$(printf 'console\t/home/tester/.local/bin/oa-daemon-client')"
 check "--list shows the plug-in panel specs" has "$tmp_dir/out" "$(printf 'panels\t/usr/share/open-apollo/plugin-specs')"
 check "--list changes nothing" test -e "$R/etc/udev/rules.d/91-ua-apollo.rules" -a -e "$state/loaded"
 check "--list calls no privileged command" test ! -e "$log" -o -z "$(grep -E '^(rmmod|systemctl|runuser|udevadm)' "$log" 2>/dev/null)"
@@ -323,6 +326,14 @@ populate
 run SUDO_USER= PKEXEC_UID=1000 -- --yes
 check "under pkexec the desktop user is found" has "$log" "runuser -u tester --"
 check "under pkexec the user's drop-in is removed" missing "$H/.config/systemd/user/ua-mixer-daemon.service.d"
+
+# A user may already have a different command under the same name.
+populate
+printf 'personal\n' > "$H/.local/bin/oa-daemon-client"
+run -- --list
+check "inventory ignores a personal CLI" hasnt "$tmp_dir/out" "bin/oa-daemon-client"
+run -- --yes
+check "a personal CLI survives uninstall" has "$H/.local/bin/oa-daemon-client" "personal"
 
 # ---- independent session still holds the driver ----
 

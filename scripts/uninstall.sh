@@ -37,6 +37,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Prefixed to every system path. Always empty, except in tests/test-uninstall.sh.
 ROOT=""
 UACONSOLE_SH="$SCRIPT_DIR/install-uaconsole.sh"
+# shellcheck source=scripts/oa-cli.sh
+. "$SCRIPT_DIR/oa-cli.sh"
 USB_UNINSTALL_SH="$SCRIPT_DIR/uninstall-usb.sh"
 
 # --- Flags (only main() parses them, so sourcing this file has no side effects) ---
@@ -165,7 +167,10 @@ paths_of() {
         console)
             [ -n "$h" ] && PATHS=("$h"/.local/bin/uaconsole "$h"/.local/bin/open-apollo-console
                                   "$h"/.local/share/applications/uaconsole.desktop
-                                  "$h"/.local/share/icons/hicolor/scalable/apps/uaconsole.svg) ;;
+                                  "$h"/.local/share/icons/hicolor/scalable/apps/uaconsole.svg)
+            if [ -n "$h" ] && oa_managed_cli "$h/.local/bin/oa-daemon-client"; then
+                PATHS+=("$h/.local/bin/oa-daemon-client")
+            fi ;;
         panels)
             # install-panels.sh (setup's import step)
             PATHS=("$ROOT"/usr/share/open-apollo/plugin-specs) ;;

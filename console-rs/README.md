@@ -139,10 +139,17 @@ bash scripts/install-uaconsole.sh
 The script:
 
 1. builds `uaconsole` with `cargo build --release`
-2. installs it to `~/.local/bin/uaconsole`
+2. installs it to `~/.local/bin/uaconsole` and, with Python 3.9 or newer available, installs
+   `~/.local/bin/oa-daemon-client`. It keeps any existing personal command or symlink.
+   The installed CLI includes its desktop helper and runs without the checkout.
 3. adds an **Open Apollo Console** menu entry (`~/.local/share/applications/uaconsole.desktop`)
    with a generic mixer icon
 4. checks for the Console art, the fonts and a Vulkan driver, and tells you what is missing
+
+Run `oa-daemon-client --help` from any directory. The command includes its Python
+helper and replaces `python3 tools/oa-daemon-client.py` in the examples. It uses
+the same running mixer as Console. Available controls depend on the device and
+session. The installer leaves an existing personal command or symlink in place.
 
 | Option | Effect |
 |---|---|
@@ -151,7 +158,7 @@ The script:
 | `--resources DIR` | copy a Console `Resources` folder to `~/.local/share/open-apollo/console-resources` |
 | `--check` | only look for the art, fonts and GPU driver; install nothing |
 | `--smoke-test` | after installing, render one frame offscreen to check the GPU and art |
-| `--uninstall` | remove the binary, launcher, menu entry and icon (a copied `Resources` folder is kept) |
+| `--uninstall` | remove the console, installed CLI, menu entry and icon (a copied `Resources` folder is kept) |
 
 ### With the setup wizard
 
@@ -164,7 +171,7 @@ imported art included (`uninstall.sh --yes --purge`), then imports the art, extr
 and installs a freshly built driver; uaconsole is then built as you and the mixer daemon
 restarted so it sees the imported art. To remove everything by hand:
 `sudo bash scripts/uninstall.sh --purge` (`install-uaconsole.sh --uninstall` removes only
-uaconsole).
+the console and its CLI).
 
 ```bash
 bash scripts/setup.sh          # from the repository root; --demo: simulated install, nothing changes

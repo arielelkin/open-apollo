@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build and install the native mixer console (uaconsole, from console-rs/) for
-# the current user. No root needed.
+# Build and install the native mixer console (uaconsole) and its command-line
+# client (oa-daemon-client, needs Python 3.9 or newer) for the current user. No root needed.
 #
 # Nothing from Universal Audio is downloaded or installed. uaconsole reads the
 # Console art at run time from your own UAD Console install; see console-rs/README.md.
@@ -78,6 +78,9 @@ else
 fi
 APPS_DIR="$DATADIR/applications"
 ICON_DIR="$DATADIR/icons/hicolor/scalable/apps"
+CLI="$BINDIR/oa-daemon-client"
+# shellcheck source=scripts/oa-cli.sh
+. "$REPO/scripts/oa-cli.sh"
 
 # ── Console resources ─────────────────────────────────────────────────────────
 
@@ -244,6 +247,10 @@ report_gpu() {
 
 do_uninstall() {
     header "Removing uaconsole"
+    if oa_managed_cli "$CLI"; then
+        rm -f -- "$CLI"
+        ok "Removed $CLI"
+    fi
     local f
     for f in "$BINDIR/uaconsole" "$BINDIR/open-apollo-console" \
              "$APPS_DIR/uaconsole.desktop" "$ICON_DIR/uaconsole.svg"; do
@@ -324,6 +331,7 @@ install_files() {
         strip --strip-debug -- "$BINDIR/uaconsole" 2>/dev/null || true
     fi
     ok "$BINDIR/uaconsole"
+    oa_install_cli "$CLI" "$REPO"
     # open-apollo-console (the tray's launcher with a Wine fallback) is gone;
     # remove a copy an older install left behind.
     rm -f -- "$BINDIR/open-apollo-console"
