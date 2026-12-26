@@ -24,6 +24,20 @@ import ua_mixer_daemon as daemon
 MAP = ENGINE_DIR.parent / "configs/pipewire/tests/twin-mkii-io_map-48k.txt"
 
 
+def test_desktop_jack_labels_match_ardour(tmp_path, monkeypatch):
+    """Identical labels make PipeWire JACK append an unstable node number."""
+    monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
+    import oa_desktop as desktop
+
+    template = (ENGINE_DIR / "ardour/open_apollo_stereo.lua").read_text()
+    assert len(set(desktop.LABELS.values())) == 2
+    for kind, prefix in (("source", "capture"), ("sink", "playback")):
+        props = desktop.tunnel(tmp_path, kind)[-1]
+        name = desktop.LABELS[kind]
+        assert f'node.description = "{name}"' in props and f'node.nick = "{name}"' in props
+        assert f'"{name}:{prefix}_"' in template
+
+
 @pytest.mark.parametrize("case", ["paused", "active", "orphan", "volume-key", "port",
                                   "muted-port", "hotplug"])
 def test_desktop_fallback_mute(tmp_path, monkeypatch, case):

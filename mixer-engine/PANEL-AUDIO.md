@@ -204,7 +204,9 @@ changed it. Follow the New Session steps below.
 ## Make both channels available in Sound Settings
 
 The optional desktop command publishes the running private session as
-**Apollo Twin MkII** in both the output and input lists. Desktop apps
+**Apollo Twin MkII MON L/R** for output and **Apollo Twin MkII LINE 1/2**
+for input. The distinct names allow JACK applications to save and reopen
+routes without a transient PipeWire node number. Desktop apps
 use their existing profiles. Leave the raw ALSA card isolated.
 This uses two local PipeWire [Pulse tunnels](https://pipewire.pages.freedesktop.org/pipewire/page_module_pulse_tunnel.html)
 over the session's Unix socket. It requires `pw-cli`, `pw-dump`,
@@ -218,12 +220,12 @@ music playback over latency-sensitive tracking.
    and stop recording on the desktop.
 2. Set `DIR` to the private directory printed by the daemon. In a second
    terminal run `python3 tools/oa-daemon-client.py desktop "$DIR"`.
-3. In Sound Settings choose **Apollo Twin MkII** under both Output and
-   Input. Use applications normally. The volume keys change the desktop
+3. In Sound Settings select the Apollo **MON L/R** output and **LINE 1/2**
+   input. Use applications normally. The volume keys change the desktop
    level. They do not operate the physical MON knob. Selecting the input
    makes both LINE channels available to desktop recording apps.
-4. To finish, pause media, stop recording, close Sound Settings and mute
-   MON at minimum. Stop the desktop command with Ctrl+C before stopping
+4. To finish, pause media, stop recording, save and quit Ardour, close
+   Sound Settings and mute MON at minimum. Stop the desktop command with Ctrl+C before stopping
    the daemon. Check the original devices in Settings.
 
 The command temporarily mutes existing alternative outputs and inputs
@@ -266,7 +268,21 @@ The optional **Open Apollo stereo** template creates one unarmed stereo
 track in a new 48 kHz Ardour session. It connects LINE 1/2 to the track,
 the track to the stereo master, and the master to MON L/R. It selects
 **Disk** monitoring to avoid playing a second copy of the live inputs.
-It leaves other sessions and global monitoring preferences alone.
+It requires a stereo master without Ardour's optional monitor section,
+so the template cannot bypass that section's mute and dim controls.
+It replaces the new track and master output auto-connections. It leaves
+other sessions and global monitoring preferences alone. Disk monitoring
+does not control the Apollo's internal input mix.
+
+With the desktop devices selected and PipeWire providing the system JACK
+library, use the normal Ardour icon. Close Ardour first and install
+`mixer-engine/ardour/open_apollo_stereo.lua` in the normal Ardour 8
+scripts directory (`~/.config/ardour8/scripts` by default). Choose **New
+Session → Open Apollo stereo** and **JACK** at 48 kHz. For fixed-rate
+work use **I/O Resampler (vari-speed) quality → Off** in Preferences.
+Check the LINE 1-2 strip and master destinations before arming.
+The desktop tunnels convert between clocks. Use the private graph
+for sample-exact checks.
 
 For the private runtime use the profile and launch command above and
 skip to **New Session**. For the system runtime, with Ardour 8 closed,

@@ -12,7 +12,9 @@ import time
 
 NAMES = {"sink": "open_apollo_twin_mkii_mon", "source": "open_apollo_twin_mkii_line"}
 TARGETS = {"sink": "oa_monitor", "source": "oa_line"}
-LABEL = "Apollo Twin MkII"
+# Match the private stereo endpoints. PipeWire JACK suffixes duplicate
+# descriptions with a transient node id, breaking saved Ardour patches.
+LABELS = {"sink": "Apollo Twin MkII MON L/R", "source": "Apollo Twin MkII LINE 1/2"}
 
 
 def tunnel(folder, kind):
@@ -23,9 +25,9 @@ def tunnel(folder, kind):
         pulse.server.address = {address}
         target.object = {TARGETS[kind]}
         audio.format = S32 audio.rate = 48000 audio.channels = 2 audio.position = [ FL FR ]
-        node.name = {NAMES[kind]} node.description = "{LABEL}" node.network = false
+        node.name = {NAMES[kind]} node.description = "{LABELS[kind]}" node.network = false
         stream.props = {{
-            node.nick = "{LABEL}" device.icon-name = audio-card priority.session = 1
+            node.nick = "{LABELS[kind]}" device.icon-name = audio-card priority.session = 1
             node.dont-fallback = true node.dont-reconnect = true node.always-process = true
         }}
     }}"""
@@ -119,7 +121,7 @@ class Desktop:
             if node is None and starting:
                 return None
             if (node is None or self.published.setdefault(kind, identity(node)) != identity(node)
-                    or node["description"] != LABEL or node["channel_map"] != "front-left,front-right"
+                    or node["description"] != LABELS[kind] or node["channel_map"] != "front-left,front-right"
                     or node["sample_specification"] != "s32le 2ch 48000Hz"):
                 raise RuntimeError(f"missing or changed Apollo {kind}")
             result[kind] = dict(selected=self.pact("get-default-" + kind) == name,
@@ -234,7 +236,8 @@ def serve(folder):
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, stop)
     with Desktop(folder) as desktop:
-        print(f"Select {LABEL} for output and input in Sound Settings. Other devices are muted.")
+        print(f"Select {LABELS['sink']} for output and {LABELS['source']} for input "
+              "in Sound Settings. Other devices are muted.")
         print("Pause playback and stop recording before pressing Ctrl+C.", flush=True)
         while not pending:
             desktop.check()

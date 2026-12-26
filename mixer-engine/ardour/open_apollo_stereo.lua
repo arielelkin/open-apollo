@@ -2,7 +2,7 @@
 ardour {
     ["type"] = "SessionInit",
     name = "Open Apollo stereo",
-    description = [[Route a new 48 kHz JACK session from LINE 1/2 through a stereo track to the master and MON L/R. Requires open-apollo's private stereo session.]]
+    description = [[Route a new 48 kHz JACK session from LINE 1/2 through a stereo track to the master and MON L/R. Works with the desktop or private stereo devices.]]
 }
 
 function factory () return function ()
@@ -23,8 +23,9 @@ function factory () return function ()
         or Session:nominal_sample_rate() ~= 48000
         or not available(source, ARDOUR.PortFlags.IsOutput)
         or not available(sink, ARDOUR.PortFlags.IsInput) then
-        error ("Open this template with JACK via open-apollo's 48 kHz stereo session")
+        error ("Start the Apollo desktop or private stereo session, then use JACK at 48 kHz")
     end
+    assert (Session:monitor_out():isnil(), "This template requires a stereo master without a monitor section")
     assert (Session:get_tracks():size() == 0 and not master:isnil()
         and master:input():n_ports():n_audio() == 2 and master:output():n_ports():n_audio() == 2,
         "Expected an empty session with a stereo master")
@@ -44,7 +45,11 @@ function factory () return function ()
     assert (monitor:get_value() == disk, "Could not select disk monitoring")
 
     local function patch (port, target)
-        if not port:connected() then port:connect(target) end
+        -- New sessions may already have hardware auto-connections to
+        -- another device. Do not retain those beside the Apollo route.
+        if port:connected() then port:disconnect_all() end
+        assert (not port:connected(), "Could not clear auto-connections for " .. port:name())
+        port:connect(target)
         assert (port:connected_to(target), "Check routing for " .. port:name())
     end
     for i, side in ipairs(sides) do
