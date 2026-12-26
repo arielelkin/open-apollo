@@ -42,20 +42,31 @@ async function run() {
   for (const name of ["playing", "pause", "ended", "error"])
     audio.addEventListener(name, () => {
       events.push(name);
-      window.dump("OA event " + name + " " + audio.currentTime + " at " + ctx.currentTime + "\n");
+      window.dump("OA event " + name + " " + audio.currentTime + " at " + ctx.currentTime +
+                  " wall_ms " + performance.now() + "\n");
     });
   await audio.play();
   for (const at of [3, 7]) {
     while (audio.currentTime < at && !audio.error && !audio.ended) await sleep(20);
     audio.pause();
     const pos = audio.currentTime, wall = performance.now(), clock = ctx.currentTime;
-    await sleep(2000);
+    // Schedule the pause on the playback clock, independent of setTimeout.
+    // Log the request time to separate late wakeup from slow media resume.
+    const timer = ctx.createConstantSource();
+    timer.offset.value = 0;
+    timer.connect(ctx.destination);
+    const elapsed = new Promise(resolve => { timer.onended = resolve; });
+    timer.start();
+    timer.stop(clock + 2);
+    await elapsed;
+    timer.disconnect();
     const drift = ctx.currentTime - clock - (performance.now() - wall) / 1000;
     if (ctx.state !== "running" || Math.abs(drift) > .1)
       throw Error("output clock stalled during pause " + drift);
     if (!audio.paused || audio.currentTime !== pos || pos < at || pos > at + .5)
       throw Error("unexpected pause at " + pos);
-    window.dump("OA paused " + pos + "\n");
+    window.dump("OA paused " + pos + " at " + clock + " wall_ms " + wall +
+                " resume_request " + ctx.currentTime + " wall_ms " + performance.now() + "\n");
     await audio.play();
   }
   while (!audio.ended && !audio.error) await sleep(30);

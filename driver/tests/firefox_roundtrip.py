@@ -220,7 +220,8 @@ def verify(data, stereo):
         require(end-beg >= 2*RATE, 'truncated playback interval')
         if i:
             gap = beg - spans[i-1][1]
-            require(1.75*RATE <= gap <= 2.25*RATE, 'wrong pause duration')
+            require(1.75*RATE <= gap <= 2.25*RATE,
+                    f'wrong pause duration at resume {i}: {gap} frames at {RATE} Hz')
         # Locate a central quarter-second, then compare the entire interval.
         # The source repeats every four seconds, so restrict the search to
         # the neighborhood of the previous stop in the original recording.

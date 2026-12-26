@@ -47,6 +47,9 @@ def test_match_whole_intervals_and_silent_pauses(monkeypatch):
     assert len(spans) == 3 and offsets == [0, 0]
     resumed = pad + source[:a] + gap + source[a+8*128:b] + gap + source[b-8*64:] + pad
     assert ff.verify(resumed, phrase)[1] == [128, -64]
+    with pytest.raises(RuntimeError, match='wrong pause duration at resume 1'):
+        ff.verify(pad + source[:a] + gap + bytes(8*(rate//4+1)) +
+                  source[a:b] + gap + source[b:] + pad, phrase)
     for bad in (
         take[:-1],
         take[:8*rate] + take[8*rate+8:],
