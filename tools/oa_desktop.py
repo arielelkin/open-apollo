@@ -59,11 +59,10 @@ def defaults(env):
 class Desktop:
     """Publish both devices together and silence alternate destinations before discovery."""
 
-    def __init__(self, folder, *, pactl="pactl", env=None, keepalive=None, log=None):
+    def __init__(self, folder, *, pactl="pactl", env=None, log=None):
         self.folder = Path(folder)
         self.pactl = pactl
         self.env = dict(os.environ if env is None else env)
-        self.keepalive = keepalive
         self.log = log
         self.children = []
         self.original = {}
@@ -80,8 +79,7 @@ class Desktop:
 
     def streams(self, state, kind):
         key = "sink_inputs" if kind == "sink" else "source_outputs"
-        return [s for s in state[key] if not s["corked"] and
-                (kind != "sink" or (s["index"], s["sink"]) != self.keepalive)]
+        return [s for s in state[key] if not s["corked"]]
 
     def mute_fallbacks(self, current):
         # A newly plugged device or a new port on an existing device
@@ -112,10 +110,6 @@ class Desktop:
         state = self.snapshot()
         current = dict(devices(state))
         self.check_fallbacks(current)
-        if self.keepalive is not None and not any(
-                (s["index"], s["sink"]) == self.keepalive and not s["corked"]
-                for s in state["sink_inputs"]):
-            raise RuntimeError("the explicitly targeted keepalive stream moved or stopped")
         result = {}
         for kind, name in list(NAMES.items())[:len(self.children)]:
             node = current.get((kind, name))

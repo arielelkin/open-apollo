@@ -1,4 +1,5 @@
-//! Session controls share the existing front panel and its hit testing.
+//! The mixer stays on screen for the lifetime of the desktop window.
+//! Render device and routing state, never free-form instructions from the owner.
 use super::*;
 use engine_model::Desktop;
 use rack::{Control, ControlId};
@@ -9,105 +10,84 @@ fn button(ui: &mut Ui, s: &Desktop, r: Rect, action: &str, text: &str, main: boo
     ui.hit(r, ControlId { strip: s.id().into(), control: Control::Desktop(action.into()) }, HitKind::Tap);
 }
 
-pub fn show_panel(s: &Desktop, live: bool) -> bool {
-    live && matches!(s.phase(), "ready" | "select" | "finish")
+fn disabled(ui: &mut Ui, r: Rect, text: &str) {
+    ui.fill(r, CARD);
+    label(ui, r, text, 15.0, DIM, Align::Center);
 }
 
-pub fn setup(ui: &mut Ui, s: &Desktop) {
-    label(ui, Rect::new(73.0, 28.0, 620.0, 40.0), "Apollo Twin MkII  ·  Beta", 23.0, TEXT, Align::Left);
-    label(ui, Rect::new(666.0, 31.0, 266.0, 34.0), "48 kHz    /    STEREO", 12.0, GREEN, Align::Right);
-    ui.fill(Rect::new(28.0, 86.0, 904.0, 1.0), LINE);
-    if s.phase() == "idle" {
-        label(ui, Rect::new(28.0, 109.0, 900.0, 48.0), "Start a desktop session", 29.0, TEXT, Align::Left);
-        for (x, title, route, description, action, cta) in [
-            (28.0, "Playback", "DESKTOP   →   MON L / R", "Use your usual music and browser apps.", "play", "Set up playback"),
-            (490.0, "Recording", "LINE 1 / 2   →   DESKTOP", "Record both inputs in Ardour or another DAW.", "record", "Set up recording"),
-        ] {
-            ui.fill(Rect::new(x, 183.0, 442.0, 267.0), CARD);
-            label(ui, Rect::new(x + 24.0, 208.0, 394.0, 24.0), route, 12.0, GREEN, Align::Left);
-            label(ui, Rect::new(x + 24.0, 250.0, 394.0, 35.0), title, 25.0, TEXT, Align::Left);
-            label(ui, Rect::new(x + 24.0, 296.0, 394.0, 30.0), description, 15.0, DIM, Align::Left);
-            button(ui, s, Rect::new(x + 24.0, 376.0, 394.0, 48.0), action, cta, true);
-        }
-        label(ui, Rect::new(28.0, 477.0, 904.0, 31.0), "Direct monitoring starts off. Both LINE inputs remain available.", 16.0, TEXT, Align::Left);
-        label(ui, Rect::new(28.0, 511.0, 904.0, 25.0), s.message(), 14.0, DIM, Align::Left);
-        return;
-    }
-    if s.phase() == "setup" {
-        let title = if s.recording() { "Check your LINE inputs" } else { "Check your monitor outputs" };
-        label(ui, Rect::new(28.0, 110.0, 904.0, 44.0), title, 29.0, TEXT, Align::Left);
-        ui.fill(Rect::new(28.0, 177.0, 904.0, 234.0), CARD);
-        let leads = if s.recording() {
-            "Rear LINE 1/2 only. Stop the source. Disconnect all outputs, headphones, XLR and Hi-Z."
-        } else {
-            "Use MON L/R only. Leave inputs and headphones empty. Keep both power switches in reach."
-        };
-        for (i, line) in [
-            "Save your work, pause media and power both speakers off.",
-            leads,
-            "Start with a freshly powered Apollo. Select LINE, low gains, 48V and LINK off.",
-            "Select MON, mute it red and turn it down to minimum. ALT, DIM and MONO must be off.",
-            "Other sound devices will be muted. Keep this window open until disconnection finishes.",
-        ].iter().enumerate() {
-            let y = 195.0 + 41.0 * i as f32;
-            ui.fill(Rect::new(55.0, y + 14.0, 6.0, 6.0), GREEN);
-            label(ui, Rect::new(79.0, y, 834.0, 34.0), line, 16.0, TEXT, Align::Left);
-        }
-        label(ui, Rect::new(28.0, 427.0, 904.0, 30.0), s.message(), 15.0, AMBER, Align::Left);
-        button(ui, s, Rect::new(28.0, 486.0, 168.0, 50.0), "cancel", "Back", false);
-        button(ui, s, Rect::new(580.0, 486.0, 352.0, 50.0), "connect", "Speakers off, connect Apollo", true);
-        return;
-    }
-    let (title, tint) = match s.phase() {
-        "closed" => ("Apollo disconnected", GREEN),
-        "error" => ("Session stopped", AMBER),
-        "hold" => ("Keep the Apollo connected", RED),
-        "interrupt" => ("Audio interrupted", RED),
-        "lost" => ("Session manager disconnected", RED),
-        "finish" => ("Stop audio and turn off both speakers", AMBER),
-        "stopping" => ("Disconnecting Apollo", TEXT),
-        "ready" => ("Waiting for live panel data", AMBER),
-        "select" => ("Select Apollo in Sound Settings", TEXT),
-        "waiting" => ("Waiting for the desktop session", DIM),
-        _ => ("Connecting Apollo", TEXT),
+pub fn status(ui: &mut Ui, s: &Desktop, live: bool) {
+    let state = match s.phase() {
+        "idle" => "Available",
+        "starting" => "Connecting…",
+        "select" => "Audio routing",
+        "ready" if live => "Connected",
+        "ready" => "Waiting for data",
+        "finish" if !s.can_disconnect() => "Disconnect pending",
+        "finish" | "stopping" => "Disconnecting…",
+        "closed" => "Disconnected",
+        "error" => "Connection failed",
+        "hold" => "Driver active",
+        "interrupt" => "Audio interrupted",
+        "lost" => "Connection lost",
+        _ => "Offline",
     };
-    label(ui, Rect::new(28.0, 191.0, 904.0, 56.0), title, 29.0, tint, Align::Center);
-    let msg = match s.phase() {
-        "lost" => "Switch speakers off and mute MON at minimum. Leave Apollo connected.",
-        "ready" => "Keep speakers off until the live readings appear.",
-        "finish" => "Wait for disconnection before touching cables or switching off the Apollo.",
-        "select" => "Choose the Apollo for output and input.",
-        _ => s.message(),
-    };
-    label(ui, Rect::new(28.0, 263.0, 904.0, 46.0), msg, 16.0, TEXT, Align::Center);
-    if s.phase() == "ready" {
-        button(ui, s, Rect::new(761.0, 502.0, 171.0, 44.0), "stop", "Disconnect", false);
-    } else if matches!(s.phase(), "select" | "finish" | "interrupt") {
-        transport(ui, s);
+    let tint = if live && s.phase() == "ready" { GREEN } else { DIM };
+    if let Some(rate) = s.sample_rate().filter(|_| live) {
+        label(ui, Rect::new(609.0, 31.0, 140.0, 34.0),
+              &format!("{} kHz", rate as f64 / 1000.0), 14.0, DIM, Align::Right);
     }
+    label(ui, Rect::new(755.0, 31.0, 177.0, 34.0), state, 16.0, tint, Align::Right);
 }
 
-pub fn transport(ui: &mut Ui, s: &Desktop) {
+pub fn transport(ui: &mut Ui, s: &Desktop, live: bool) {
     let r = |x, w| Rect::new(x, 502.0, w, 44.0);
     if matches!(s.phase(), "finish" | "interrupt") {
-        // A double-click on Disconnect must never confirm physical power-off.
-        if s.phase() == "finish" {
-            label(ui, r(324.0, 608.0), s.message(), 15.0, AMBER, Align::Left);
+        // This space is never used by volume, routing or connection buttons.
+        // An interruption may arrive between two clicks on those controls.
+        let text = if s.recording() { "Recording stopped" } else { "Speakers off" };
+        let confirm = r(358.0, 188.0);
+        if s.can_disconnect() {
+            button(ui, s, confirm, "off", text, false);
+        } else {
+            disabled(ui, confirm, text);
         }
-        let text = if s.recording() { "Saved and stopped" } else { "Both speakers are off" };
-        button(ui, s, r(28.0, 272.0), "off", text, true);
         return;
     }
-    if let Some((level, muted)) = s.volume().filter(|_| s.phase() == "ready" && !s.recording()) {
+    if s.phase() == "idle" && s.monitor_available() {
+        let mode = if s.recording() { "☑  Recording mode" } else { "☐  Recording mode" };
+        button(ui, s, r(28.0, 198.0), "record", mode, false);
+    } else if s.phase() == "select" {
+        let routing = match s.routes() {
+            (false, false) => "System input and output unassigned",
+            (false, true) => "System input unassigned",
+            (true, false) => "System output unassigned",
+            (true, true) => "System audio levels",
+        };
+        label(ui, r(28.0, 520.0), routing, 15.0, DIM, Align::Left);
+    } else if s.recording() && matches!(s.phase(), "ready" | "idle") {
+        label(ui, r(28.0, 520.0), "Recording mode", 15.0, DIM, Align::Left);
+    } else if let Some((level, muted)) = s.volume().filter(|_| s.phase() == "ready") {
         label(ui, r(28.0, 124.0), &format!("Desktop {level}%"), 14.0, TEXT, Align::Left);
-        button(ui, s, r(154.0, 41.0), "down", "−", false);
-        button(ui, s, r(200.0, 41.0), "up", "+", false);
-        button(ui, s, r(246.0, 102.0), if muted { "unmute" } else { "mute" },
-               if muted { "Unmute" } else { "Mute" }, muted);
-        label(ui, r(360.0, 390.0), s.message(), 14.0, DIM, Align::Left);
-    } else {
-        label(ui, r(28.0, 520.0), s.message(), 15.0, TEXT, Align::Left);
-        button(ui, s, r(556.0, 192.0), "sound", "Sound Settings", true);
+        // Desktop mute is independent of panel telemetry. Allow silencing
+        // during a gap without offering a level increase or unmute.
+        if live {
+            button(ui, s, r(154.0, 41.0), "down", "−", false);
+            button(ui, s, r(200.0, 41.0), "up", "+", false);
+        }
+        if live || !muted {
+            button(ui, s, r(246.0, 102.0), if muted { "unmute" } else { "mute" },
+                   if muted { "Unmute" } else { "Mute" }, muted);
+        }
     }
-    button(ui, s, r(761.0, 171.0), "stop", "Disconnect", false);
+
+    if matches!(s.phase(), "idle" | "absent" | "select" | "ready") {
+        button(ui, s, r(556.0, 192.0), "sound", "Sound Settings", false);
+    }
+    let connection = r(761.0, 171.0);
+    match s.phase() {
+        "absent" | "waiting" => disabled(ui, connection, "Connect"),
+        "idle" => button(ui, s, connection, "connect", "Connect", true),
+        "ready" | "select" => button(ui, s, connection, "stop", "Disconnect", false),
+        _ => {}
+    }
 }

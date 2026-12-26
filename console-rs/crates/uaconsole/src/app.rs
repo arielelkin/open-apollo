@@ -396,11 +396,11 @@ impl App {
         };
         self.times.built(t.elapsed());
         self.dirty = false;
-        let title = format!(
-            "UAD Console — {} — {}",
-            self.label,
-            self.model.session_name()
-        );
+        let title = if crate::panel::observer(&*self.model).is_some() {
+            "Open Apollo Console".to_owned()
+        } else {
+            format!("UAD Console — {} — {}", self.label, self.model.session_name())
+        };
         if title != self.title {
             if let Some(g) = &self.gpu {
                 g.window.set_title(&title);
@@ -999,7 +999,7 @@ impl App {
         }
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
-            .with_title("UAD Console")
+            .with_title(if crate::panel::observer(&*self.model).is_some() { "Open Apollo Console" } else { "UAD Console" })
             .with_inner_size(LogicalSize::new(w.round(), h.round()))
             .with_min_inner_size(LogicalSize::new(320.0, 200.0));
         // Wayland app_id and X11 WM_CLASS, for desktop entries, docks and window rules.

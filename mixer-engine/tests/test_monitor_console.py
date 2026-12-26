@@ -121,24 +121,40 @@ def exercise(refuse, disconnect=False, idle=False, direct=False):
             assert not list(folder.rglob("uaconsole.toml"))
     asyncio.run(run())
 
-async def desktop(record):
+async def desktop(record, *, interrupted=False):
     """Drive the existing panel while a fake local owner reads its commands."""
     async with running() as (session, source, port):
         source.state = (0, True)
         folder = session.path.parent
         script = folder / "desktop.drive"
         script.write_text("\n".join([
-            "await text Set up recording", f"click @{700 if record else 170},400",
-            "await text Check your", "click @700,512",
-            "await text Select input", "click @650,524",
-            "await text Direct monitoring", "await text OFF", "await text Audio ready",
+            # The observer is already running. A local connection alone must
+            # never expose a device, live meters or switch states while idle.
+            "await text Sound Settings", "text Open Apollo Console", "text Offline",
+            "text INPUT", "text MONITOR", "text Direct monitoring", "text UNKNOWN",
+            "notext Twin", "notext kHz", "notext Set up", "notext Test instruction",
+            "notext UNMUTED", "notext MUTED", "hits desktop- 1", "click @650,524",
+            "await text Available", "text Open Apollo Console", "text UNKNOWN",
+            "notext Test instruction", "notext Twin",
+            *(["click @80,524", "await text ☑"] if record else []),
+            "click @830,524", "await text System input unassigned", "click @650,524",
+            "await text Connected", "text Direct monitoring", "text OFF", "text 48 kHz",
             *(["notext Desktop 70%"] if record else [
                 "await text Desktop 70%", "click @295,524", "await text Unmute",
                 "click @220,524", "await text Desktop 75%",
             ]),
-            "click @801,524", "await text Finish now", "click @801,524",
-            "text Finish now", "click @160,524",
-            "await text Apollo disconnected", "hits desktop- 0",
+            *([
+                "click @650,524", "await text Audio interrupted", "text MUTED",
+                "click @180,524", "click @650,524", "click @455,524",
+                "await text Disconnecting", "text MUTED", "echo stopping",
+                "await text UNKNOWN", "notext MUTED", "notext kHz", "echo expired",
+            ] if interrupted else [
+                "click @801,524", "await text Disconnect pending", "hits desktop- 0",
+                "click @455,524", "echo pending", "await text Disconnecting", "click @801,524",
+                "text MONITOR", "notext Test instruction", "click @180,524", "click @455,524",
+            ]),
+            "await text Disconnected", "text INPUT", "text MONITOR", "text UNKNOWN",
+            "notext MUTED", "notext Twin", "notext Test instruction", "hits desktop- 0",
         ]) + "\n")
         env = dict(PATH="/usr/bin:/bin", HOME=str(folder), XDG_RUNTIME_DIR=str(folder),
                    XDG_CONFIG_HOME=str(folder), XDG_CACHE_HOME=str(folder),
@@ -149,31 +165,46 @@ async def desktop(record):
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
         revision = 0
 
-        async def send(phase, response=None, message="", **fields):
+        async def expect(event):
+            while True:
+                line = await asyncio.wait_for(gui.stdout.readline(), 10)
+                assert line, f"Console exited before {event}"
+                if not line.startswith(b"hit "):
+                    assert line == f"{event}\n".encode(), line
+                    return
+
+        async def send(phase, response=None, **fields):
             nonlocal revision
             revision += 1
-            status = dict(id=revision, phase=phase, record=record, message=message, **fields)
+            status = dict(id=revision, phase=phase, rate=48000, record=fields.pop("record", record),
+                          message="Test instruction", **fields)
             gui.stdin.write((json.dumps(status) + "\n").encode())
             await gui.stdin.drain()
             if response:
-                while True:
-                    line = await asyncio.wait_for(gui.stdout.readline(), 10)
-                    assert line, f"Console exited before {response}"
-                    if line.startswith(b"desktop-"):
-                        assert line == f"desktop-{revision} {response}\n".encode(), line
-                        break
+                await expect(f"desktop-{revision} {response}")
 
         try:
-            await send("idle", "record" if record else "play")
-            await send("setup", "connect")
-            await send("select", "sound", "Select input")
+            await send("absent", "sound")
             if record:
-                await send("ready", "stop", "Audio ready")
+                await send("idle", "record", monitor_available=True, record=False)
+            await send("idle", "connect", monitor_available=True)
+            await send("select", "sound", input_selected=False, output_selected=True)
+            if record:
+                await send("ready", "stop")
             else:
-                await send("ready", "mute", "Audio ready", volume=70, muted=False)
-                await send("ready", "up", "Audio ready", volume=70, muted=True)
-                await send("ready", "stop", "Audio ready", volume=75, muted=True)
-            await send("finish", "off", "Finish now")
+                await send("ready", "mute", volume=70, muted=False)
+                await send("ready", "up", volume=70, muted=True)
+                await send("ready", "sound" if interrupted else "stop", volume=75, muted=True)
+            if interrupted:
+                await send("interrupt", "off")
+                await send("stopping")
+                await expect("stopping")
+                source.stalled = True
+                await expect("expired")
+            else:
+                await send("finish", parked=False)
+                await expect("pending")
+                await send("finish", "off", parked=True)
             await send("closed")
             assert await asyncio.wait_for(gui.wait(), 8) == 0
         finally:
@@ -190,6 +221,9 @@ class MonitorConsole(unittest.TestCase):
 
     def test_desktop_recording(self):
         asyncio.run(desktop(True))
+
+    def test_desktop_interruption_and_stalled_observer(self):
+        asyncio.run(desktop(False, interrupted=True))
 
     def test_direct_on_then_off(self):
         exercise(False, direct=True)

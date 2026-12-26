@@ -50,12 +50,24 @@ impl Desktop {
         format!("desktop-{}", self.status["id"].as_u64().unwrap_or_default())
     }
 
-    pub fn message(&self) -> &str {
-        self.status["message"].as_str().unwrap_or("")
+    pub fn sample_rate(&self) -> Option<u64> {
+        self.status["rate"].as_u64().filter(|v| *v > 0)
+    }
+
+    pub fn routes(&self) -> (bool, bool) {
+        (self.status["input_selected"] == true, self.status["output_selected"] == true)
     }
 
     pub fn recording(&self) -> bool {
         self.status["record"].as_bool().unwrap_or(false)
+    }
+
+    pub fn monitor_available(&self) -> bool {
+        self.status["monitor_available"].as_bool().unwrap_or(false)
+    }
+
+    pub fn can_disconnect(&self) -> bool {
+        self.phase() == "interrupt" || self.status["parked"] == true
     }
 
     pub fn volume(&self) -> Option<(u64, bool)> {
@@ -63,7 +75,7 @@ impl Desktop {
     }
 
     pub fn request(&self, action: &str) {
-        if matches!(action, "play" | "record" | "cancel" | "connect" | "sound" | "stop"
+        if matches!(action, "record" | "connect" | "sound" | "stop"
                     | "off" | "down" | "up" | "mute" | "unmute") {
             let _ = writeln!(std::io::stdout().lock(), "{} {action}", self.id());
         }
@@ -72,7 +84,7 @@ impl Desktop {
     /// The window close button requests the regular handoff. Only a
     /// confirmed idle window can exit without losing its session owner.
     pub fn request_close(&self) -> bool {
-        if matches!(self.phase(), "waiting" | "idle" | "setup" | "closed" | "error" | "lost" | "hold") {
+        if matches!(self.phase(), "waiting" | "absent" | "idle" | "closed" | "error" | "lost" | "hold") {
             return true;
         }
         self.request("stop");
