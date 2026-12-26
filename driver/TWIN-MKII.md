@@ -10,22 +10,27 @@ for channel counts and hardware results.
 After successful strip setup, the Twin MkII DUO defaults to **direct
 monitoring off**. The driver sends zero control-room weights for both sides
 of each analog input. It leaves the host recording channels and DAW
-playback route in place. An attended session can switch the two sends
-together during duplex using the existing `mkii_monitor_test` gate before
-any MON level step. MON must be muted at minimum, with both outputs
-connected only to a padded recorder. Enabling the mix centres both
-inputs. Switch it off again before stopping either stream.
+playback route in place. During duplex the existing `mkii_monitor_test`
+gate accepts one analog input at a time before any MON level step.
+Each input has its own centered send. Changes require MON muted at
+minimum and a padded recorder as the only load. Disable both sends
+before stopping either stream during a normal session.
+If a change fails, a send may still be active. Keep MON muted, close
+both streams, and check driver state before teardown. Never retry
+an unconfirmed command or force removal.
 Keep the analog outputs muted and speakers off during startup and
 teardown. A strip may start passing audio before both weights are set.
 
-Console and `oa-daemon-client.py panel` show the driver setting for
-LINE 1/2 to MON. It becomes known only after both DSP command rings
+The driver's `direct monitor` field identifies the complete setting in one
+snapshot. `off` means neither input, `input1` or `input2` means only that
+input, and `on` means both. It becomes known only after both DSP command rings
 drain and the complete strip pass goes live. Older drivers and stale
 or incomplete sessions cannot confirm it. This status does not measure
 the analog outputs or include software monitoring in a DAW.
 
-The hardware results below predate this change and used the original
-direct mix. Physical isolation of the new default still needs checking.
+An H5 recording on the previous build found quiet MON outputs during a
+live stereo LINE take, followed by both channels on replay. The individual
+send changes have software coverage and still need physical verification.
 
 ## Single-capture test
 

@@ -223,7 +223,9 @@ struct snd_info_buffer { int unused; };
 #define mutex_lock(p) ((void)0)
 #define mutex_unlock(p) ((void)0)
 
-static const char *ua_strips_mkii_monitor(struct ua_device *ua) { (void)ua; return "off"; }
+#include <errno.h>
+static int mask;
+static int ua_strips_mkii_monitor(struct ua_device *ua) { (void)ua; return mask; }
 static bool mkii_capture_once, ua_mkii_duplex, ua_mkii_panel_test;
 '''
     main = r'''
@@ -235,14 +237,20 @@ int main(void)
     struct snd_info_entry entry = { &dev };
     ua_mkii_duplex = true;
     ua_mixer_state_proc_read(&entry, NULL);
-    puts("---");
     dev.mkii_test = true;
-    ua_mixer_state_proc_read(&entry, NULL);
+    int cases[] = {0, 1, 2, 3, -EINPROGRESS, -ENODATA, 4};
+    for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+        puts("---");
+        mask = cases[i];
+        ua_mixer_state_proc_read(&entry, NULL);
+    }
 }
 '''
     gain = csrc.extract(csrc.source('ua_apollo.h'), 'static inline int ua_preamp_gain_db_from_code(')
-    other, twin = csrc.build_and_run('\n'.join([PREFIX, macros, mocks, gain, formatter, main])).split('---\n')
+    other, twin, *changes = csrc.build_and_run('\n'.join([PREFIX, macros, mocks, gain, formatter, main])).split('---\n')
     assert 'monitor raw' not in other and 'readback generation' not in other
+    assert [panel.decode(x)[1]['direct_monitor'] for x in changes] == [
+        'input1', 'input2', 'on', 'changing', 'unknown', 'unknown']
     generation, state, lanes = panel.decode(twin)
     assert state['direct_monitor'] == 'off' and 'direct monitor' not in other
     for replacement, expected in [('direct monitor on', 'on'), ('', 'unknown'),

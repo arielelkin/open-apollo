@@ -4938,17 +4938,17 @@ static ssize_t mkii_monitor_step_store(struct device *dev,
 					struct device_attribute *attr,
 					const char *buf, size_t count)
 {
-	unsigned int step;
+	unsigned int step, input;
+	bool on;
 	u64 expires;
 	int ret;
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
-	if (count == 25 && !memcmp(buf, "direct ", 7) &&
-	    (buf[7] == '0' || buf[7] == '1') && buf[8] == ' ') {
-		ret = ua_mkii_parse_deadline(buf + 9, 16, &expires);
+	if (count >= 7 && !memcmp(buf, "direct ", 7)) {
+		ret = ua_mkii_direct_parse(buf, count, &input, &on, &expires);
 		if (!ret)
-			ret = ua_mkii_direct_request(dev_get_drvdata(dev), buf[7] == '1', expires);
+			ret = ua_mkii_direct_request(dev_get_drvdata(dev), input, on, expires);
 		if (ret)
 			return ret;
 		return count;

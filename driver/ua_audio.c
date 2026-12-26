@@ -8859,10 +8859,11 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 	u32 rb[UA_MIXER_RB_WORDS];
 	u64 generation;
 	bool seen, used, published;
-	const char *direct;
+	static const char * const direct_names[] = { "off", "input1", "input2", "on" };
+	int direct;
 
 	mutex_lock(&ua->lock);
-	direct = ua->mkii_test ? ua_strips_mkii_monitor(ua) : "unknown";
+	direct = ua->mkii_test ? ua_strips_mkii_monitor(ua) : -ENODATA;
 	used = ua->mkii_panel_used;
 	published = ua->mkii_panel_published;
 	memcpy(rb, ua->mixer_rb_data, sizeof(rb));
@@ -8894,7 +8895,9 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 		if (ua_mkii_panel_test)
 			snd_iprintf(buf, "panel attempted %u published %u\n", used, published);
 		snd_iprintf(buf, "readback generation %llu\n", generation);
-		snd_iprintf(buf, "direct monitor %s\n", direct);
+		snd_iprintf(buf, "direct monitor %s\n",
+			    (unsigned int)direct < ARRAY_SIZE(direct_names) ? direct_names[direct] :
+			    direct == -EINPROGRESS ? "changing" : "unknown");
 		snd_iprintf(buf, "monitor raw %u mute %u dim %u mono %u\n",
 			    UA_RB_MON_VOLUME(rb[2]), UA_RB_MON_MUTE(rb[2]),
 			    UA_RB_MON_DIM(rb[2]), UA_RB_MON_MONO(rb[2]));

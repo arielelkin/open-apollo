@@ -1083,25 +1083,31 @@ bool ua_strips_live(struct ua_device *ua)
 /* Command state, not an analog measurement. Only report a setting after
  * the initial pass or a live update has drained both command rings.
  */
-const char *ua_strips_mkii_monitor(struct ua_device *ua)
+int ua_strips_mkii_monitor(struct ua_device *ua)
 {
 	struct ua_plugin_host *h = ua->host;
 	struct ua_strips *st = h ? h->strips : NULL;
 	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
-	u32 gain = s->direct_on ? UA_MKII_CENTER_GAIN : 0;
+	unsigned int i;
 
 	lockdep_assert_held(&ua->lock);
 	if (ua->device_type != UA_DEV_APOLLO_TWIN_MKII || !st ||
 	    !ua->dsps_connected || st->state != UA_STRIPS_LIVE ||
-	    st->epoch != h->epoch || st->n_mic != 2 ||
+	    st->epoch != h->epoch || st->n_mic != 2 || s->direct_mask > 3 ||
 	    h->dsp[0].quarantined || h->dsp[1].quarantined || s->direct_failed)
-		return "unknown";
+		return -ENODATA;
 	if (s->direct_busy)
-		return "changing";
-	if (!ua_dsp_cr_matches(ua, st->strip[0].synch, gain) ||
-	    !ua_dsp_cr_matches(ua, st->strip[1].synch, gain))
-		return "unknown";
-	return s->direct_on ? "on" : "off";
+		return -EINPROGRESS;
+	for (i = 0; i < 2; i++) {
+		const struct ua_strip *strip = &st->strip[i];
+		u32 gain = s->direct_mask & BIT(i) ? UA_MKII_CENTER_GAIN : 0;
+
+		if (strip->kind != UA_STRIP_KIND_MIC || strip->input != i ||
+		    strip->synch != i || strip->state != UA_STRIP_LIVE ||
+		    !ua_dsp_cr_matches(ua, strip->synch, gain))
+			return -ENODATA;
+	}
+	return s->direct_mask;
 }
 
 /*
@@ -1633,7 +1639,7 @@ static void ua_strips_forget(struct ua_device *ua, struct ua_strips *st)
 			u32 *cr = ua->dspx.bus_coef[st->strip[k].synch][0];
 
 			cr[0] = cr[1] = 0;
-			ua->mkii_monitor.direct_on = false;
+			ua->mkii_monitor.direct_mask = 0;
 		}
 		if (st->strip[k].state == UA_STRIP_LIVE)
 			ua_dsp_set_bus_owner(ua, st->strip[k].synch, 0);
@@ -1763,15 +1769,15 @@ static int ua_mkii_direct_gain(struct ua_device *ua, u32 bus, u32 gain, bool col
 }
 
 /* The caller checked the two live strips and reserved space under ua->lock. */
-int ua_strips_mkii_set_direct(struct ua_device *ua, bool on)
+int ua_strips_mkii_set_direct(struct ua_device *ua, unsigned int input, bool on)
 {
 	struct ua_strips *st = ua->host->strips;
 	u32 gain = on ? UA_MKII_CENTER_GAIN : 0;
-	int ret;
 
 	lockdep_assert_held(&ua->lock);
-	ret = ua_mkii_direct_gain(ua, st->strip[0].synch, gain, false);
-	return ret ? ret : ua_mkii_direct_gain(ua, st->strip[1].synch, gain, false);
+	if (input >= 2)
+		return -EINVAL;
+	return ua_mkii_direct_gain(ua, st->strip[input].synch, gain, false);
 }
 
 /**

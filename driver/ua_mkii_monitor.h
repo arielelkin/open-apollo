@@ -132,11 +132,27 @@ static void ua_mkii_monitor_baseline(struct ua_mkii_monitor_state *s,
 	s->seq = obs->seq;
 }
 
+/* One input (1 or 2), one explicit state and a short-lived deadline.
+ * The old unaddressed command must never select an input implicitly.
+ */
+static int ua_mkii_direct_parse(const char *buf, size_t count,
+				 unsigned int *input, bool *on, u64 *expires)
+{
+	if (count != 27 || memcmp(buf, "direct ", 7) ||
+	    (buf[7] != '1' && buf[7] != '2') || buf[8] != ' ' ||
+	    (buf[9] != '0' && buf[9] != '1') || buf[10] != ' ')
+		return -EINVAL;
+	*input = buf[7] - '1';
+	*on = buf[9] == '1';
+	return ua_mkii_parse_deadline(buf + 11, 16, expires);
+}
+
 /* The Twin has no general mixer ioctl. Reuse its attended MON gate for
- * the two analog faders only, with MON muted at minimum. Never re-open
+ * one analog fader at a time, with MON muted at minimum. Never re-open
  * PCM, change the record route or write a preamp/monitor register.
  */
-static int ua_mkii_direct_request(struct ua_device *ua, bool on, u64 expires)
+static int ua_mkii_direct_request(struct ua_device *ua, unsigned int input,
+				  bool on, u64 expires)
 {
 	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
 	struct ua_mkii_observation obs;
@@ -144,18 +160,22 @@ static int ua_mkii_direct_request(struct ua_device *ua, bool on, u64 expires)
 	unsigned int i;
 	u32 gen[2];
 	u64 epoch;
-	int ret = -EAGAIN;
+	int before, target, ret = -EAGAIN;
 
+	if (input >= 2)
+		return -EINVAL;
 	if (!mkii_monitor_test || !ua->mkii_test || !ua_mkii_duplex ||
 	    !ua->host || ua_mkii_panel_test || mkii_capture_once)
 		return -EPERM;
 	if (!mutex_trylock(&ua->host->mutex))
 		return -EBUSY;
 	mutex_lock(&ua->lock);
-	if (s->busy || s->attempted || s->invalid || s->direct_on == on ||
-	    strcmp(ua_strips_mkii_monitor(ua), on ? "off" : "on") ||
+	before = ua_strips_mkii_monitor(ua);
+	if (s->busy || s->attempted || s->invalid || before < 0 ||
+	    !!(before & BIT(input)) == on ||
 	    !ua_mkii_monitor_current(expires))
 		goto out;
+	target = before ^ BIT(input);
 	ua_mkii_monitor_begin(ua);
 	if (!s->transport)
 		goto done;
@@ -167,8 +187,8 @@ static int ua_mkii_direct_request(struct ua_device *ua, bool on, u64 expires)
 		goto done;
 	ua_mkii_monitor_baseline(s, &obs);
 	epoch = ua->host->epoch;
-	/* No position reads inside the PCM STOP fence: each DSP needs
-	 * two slots per input. ua->lock excludes other producers.
+	/* No position reads inside the PCM STOP fence. Keep the existing
+	 * ring headroom on both DSPs. ua->lock excludes other producers.
 	 */
 	for (i = 0; i < 2; i++) {
 		struct ua_dsp_ring *r = &ua->dsp[i].cmd;
@@ -186,7 +206,7 @@ static int ua_mkii_direct_request(struct ua_device *ua, bool on, u64 expires)
 		goto done;
 	}
 	s->busy = s->direct_busy = true;
-	ret = ua_strips_mkii_set_direct(ua, on);
+	ret = ua_strips_mkii_set_direct(ua, input, on);
 	ua_mkii_release_running(ua, flags);
 	mutex_unlock(&ua->lock);
 	if (!ret)
@@ -201,8 +221,8 @@ static int ua_mkii_direct_request(struct ua_device *ua, bool on, u64 expires)
 		if (!ua_mkii_monitor_current(expires)) {
 			ret = -ETIMEDOUT;
 		} else {
-			s->direct_on = on;
-			if (strcmp(ua_strips_mkii_monitor(ua), on ? "on" : "off"))
+			s->direct_mask = target;
+			if (ua_strips_mkii_monitor(ua) != target)
 				ret = -EIO;
 		}
 		ua_mkii_release_running(ua, flags);
@@ -332,7 +352,7 @@ static int ua_mkii_monitor_request(struct ua_device *ua, unsigned int step,
 	    ua_mkii_panel_test || mkii_capture_once || step >= ARRAY_SIZE(ua_mkii_steps))
 		return -EPERM;
 	mutex_lock(&ua->lock);
-	if (s->busy || s->invalid || s->direct_on ||
+	if (s->busy || s->invalid || s->direct_mask ||
 	    s->attempted != s->verified || step != s->verified) {
 		mutex_unlock(&ua->lock);
 		return -EALREADY;

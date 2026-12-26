@@ -150,15 +150,18 @@ static int ua_dsp_ring_update_pos(struct ua_device *u, struct ua_dsp_ring *r)
 { assert(u->lock && !u->audio.timer_lock && r->live); return 0; }
 static unsigned int ua_dsp_ring_pending(struct ua_dsp_ring *r) { return r->pending; }
 static unsigned int ua_dsp_ring_free_slots(struct ua_dsp_ring *r) { return r->capacity - 1; }
-static const char *ua_strips_mkii_monitor(struct ua_device *u)
+static u32 routed;
+static int ua_strips_mkii_monitor(struct ua_device *u)
 {
-	if (sends && u->mkii_monitor.direct_on == (sends == 1))
-		assert(u->audio.timer_lock || !u->mkii_monitor.transport);
-	return u->mkii_monitor.direct_on ? "on" : "off";
+	assert(u->lock);
+	if (u->mkii_monitor.transport)
+		assert(u->audio.timer_lock);
+	return u->mkii_monitor.direct_mask == routed ? (int)routed : -ENODATA;
 }
-static int ua_strips_mkii_set_direct(struct ua_device *u, bool on)
+static int ua_strips_mkii_set_direct(struct ua_device *u, unsigned int input, bool on)
 {
-	assert(on != u->mkii_monitor.direct_on && u->mkii_monitor.direct_busy);
+	assert(input < 2 && on != !!(routed & BIT(input)) && u->mkii_monitor.direct_busy);
+	routed ^= BIT(input);
 	assert(u->lock && host.mutex && u->audio.timer_lock && u->audio.dma_sem);
 	sends++;
 	return fault == DROP_WRITE ? -EIO : 0;
@@ -269,6 +272,7 @@ static void init(void)
 	ua_mkii_panel_test = mkii_capture_once = collision = blocked = false;
 	mixer_mailbox = false; /* Cannot turn the clearing pass off in QA. */
 	ticks = writes = sends = 0;
+	routed = 0;
 	now = 1;
 	cancelled = false;
 	wr = rd = 10;
@@ -302,29 +306,55 @@ int main(void)
 	assert(ua_mkii_monitor_parse("mute 1 0000000000abc12A", 23, &i, &deadline));
 	assert(ua_mkii_monitor_parse("mute 1", 6, &i, &deadline));
 
+	bool on;
+	unsigned int parsed;
+	assert(!ua_mkii_direct_parse("direct 1 1 0000000000abc123", 27, &i, &on, &deadline));
+	assert(i == 0 && on && deadline == 0xabc123);
+	assert(!ua_mkii_direct_parse("direct 2 0 0000000000abc123", 27, &i, &on, &deadline));
+	assert(i == 1 && !on && deadline == 0xabc123);
+	const char *bad[] = {
+		"direct 1 0000000000abc123", "direct 0 1 0000000000abc123",
+		"direct 3 0 0000000000abc123", "direct 1 2 0000000000abc123",
+		"direct 2 1 0000000000abc12A", "direct 2 1 0000000000abc123\n",
+	};
+	for (i = 0; i < ARRAY_SIZE(bad); i++)
+		assert(ua_mkii_direct_parse(bad[i], strlen(bad[i]), &parsed, &on, &deadline));
 	init();
-	assert(ua_mkii_direct_request(&unit, true, now + NSEC_PER_SEC));
+	assert(ua_mkii_direct_request(&unit, 0, true, now + NSEC_PER_SEC));
 	unit.mixer_rb_data[2] = BIT(16);
-	assert(ua_mkii_direct_request(&unit, true, now));
+	assert(ua_mkii_direct_request(&unit, 2, true, now + NSEC_PER_SEC));
+	assert(ua_mkii_direct_request(&unit, 0, true, now));
 	unit.dsp[0].cmd.pending = 1;
-	assert(ua_mkii_direct_request(&unit, true, now + NSEC_PER_SEC));
+	assert(ua_mkii_direct_request(&unit, 0, true, now + NSEC_PER_SEC));
 	unit.dsp[0].cmd.pending = 0;
 	unit.dsp[1].cmd.capacity = 4;
-	assert(ua_mkii_direct_request(&unit, true, now + NSEC_PER_SEC) && !sends);
+	assert(ua_mkii_direct_request(&unit, 0, true, now + NSEC_PER_SEC) && !sends);
 	unit.dsp[1].cmd.capacity = 16;
-	assert(!ua_mkii_direct_request(&unit, true, now + NSEC_PER_SEC));
-	assert(s->direct_on && sends == 1 && request(0));
-	assert(ua_mkii_direct_request(&unit, true, now + NSEC_PER_SEC));
-	assert(!ua_mkii_direct_request(&unit, false, now + NSEC_PER_SEC));
-	assert(sends == 2 && !s->direct_on && !s->direct_busy && !s->invalid && !writes);
+	assert(!ua_mkii_direct_request(&unit, 0, true, now + NSEC_PER_SEC));
+	assert(s->direct_mask == 1 && routed == 1 && sends == 1 && request(0));
+	assert(ua_mkii_direct_request(&unit, 0, true, now + NSEC_PER_SEC));
+	assert(!ua_mkii_direct_request(&unit, 1, true, now + NSEC_PER_SEC));
+	assert(s->direct_mask == 3 && routed == 3 && sends == 2 && request(0));
+	assert(!ua_mkii_direct_request(&unit, 0, false, now + NSEC_PER_SEC));
+	assert(s->direct_mask == 2 && routed == 2 && sends == 3 && request(0));
+	assert(!ua_mkii_direct_request(&unit, 1, false, now + NSEC_PER_SEC));
+	assert(sends == 4 && !s->direct_mask && !routed && !s->direct_busy && !s->invalid && !writes);
+	init();
+	unit.mixer_rb_data[2] = BIT(16);
+	assert(!ua_mkii_direct_request(&unit, 1, true, now + NSEC_PER_SEC));
+	assert(routed == 2 && s->direct_mask == 2);
+	fault = NO_ACK;
+	assert(ua_mkii_direct_request(&unit, 1, false, now + NSEC_PER_SEC));
+	assert(s->invalid && s->direct_failed && sends == 2);
+	assert(ua_mkii_direct_request(&unit, 0, true, now + NSEC_PER_SEC) && sends == 2);
 	const int failures[] = { DROP_WRITE, NO_ACK, BLIP, XRUN, REOPEN, EXPIRED_ACK };
 	for (i = 0; i < ARRAY_SIZE(failures); i++) {
 		init();
 		unit.mixer_rb_data[2] = BIT(16);
 		fault = failures[i];
-		assert(ua_mkii_direct_request(&unit, true, now + NSEC_PER_SEC));
+		assert(ua_mkii_direct_request(&unit, 0, true, now + NSEC_PER_SEC));
 		assert(s->direct_failed && s->invalid && !s->direct_busy);
-		assert(ua_mkii_direct_request(&unit, true, now + NSEC_PER_SEC));
+		assert(ua_mkii_direct_request(&unit, 0, true, now + NSEC_PER_SEC));
 		assert(sends == 1 && !writes && !host.mutex && !unit.lock);
 	}
 

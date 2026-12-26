@@ -1522,7 +1522,8 @@ struct ua_mkii_monitor_state {
 	u32 stops, clock_changes;
 	u64 generation, sample_ns;
 	bool busy, invalid, moved;
-	bool direct_on, direct_busy, direct_failed;
+	u32 direct_mask; /* one bit per analog strip, cleared on teardown */
+	bool direct_busy, direct_failed;
 };
 
 struct ua_device {
