@@ -375,13 +375,16 @@ def test_meter_view_shows_one_mono_channel_and_actual_switch_states(client):
               base + "/preamps/0/Pad/value": True,
               base + "/preamps/0/LowCut/value": False, base + "/Stereo/value": None,
               base + "/meters/0/MeterLevel/value": -9.}
-    text = "\n".join(client.meter_lines([(base, "Analog 1", list(values))], values))
+    rows = [(base, "Analog 1", list(values))]
+    text = "\n".join(client.meter_lines(rows, values))
+    assert "48V OFF  Pad ON" in text and "Mic Pad" not in text
+    text = "\n".join(client.meter_lines(rows, values, observer=True))
     assert "Monitor UNKNOWN Line" in text and "Input   -9.0" in text
     assert "Mic 48V OFF  Mic Pad ON  HPF OFF  Invert ON  Link ?" in text
     assert "Left" not in text and "Right" not in text
     for mode in ("Mic", "Hi-Z"):
         values[base + "/IOType/value"] = mode
-        text = "\n".join(client.meter_lines([(base, "Analog 1", list(values))], values))
+        text = "\n".join(client.meter_lines(rows, values, observer=True))
         if mode == "Mic":
             assert "48V OFF  Pad ON" in text and "Mic 48V" not in text
         else:

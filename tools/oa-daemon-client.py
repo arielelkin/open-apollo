@@ -224,7 +224,7 @@ def direct_label(value, channel=None):
     return f"Direct monitoring {setting} (analog inputs to MON)"
 
 
-def meter_lines(rows, values):
+def meter_lines(rows, values, *, observer=False):
     """Render a complete sample. Missing readings never imply a quiet signal."""
     def number(v):
         return type(v) in (int, float) and math.isfinite(v)
@@ -264,7 +264,10 @@ def meter_lines(rows, values):
         if "AltMonSelection" in controls:
             detail.append("ALT=" + label(controls["AltMonSelection"]))
         yield (f"{title:<18} " + " ".join(detail)).rstrip()
-        mic = "Mic " if controls.get("IOType") in ("Line", "Hi-Z") or controls.get("HiZ") else ""
+        # The Twin observer reports stored MIC flags. On the full mixer
+        # a LINE Pad property can instead represent a reference level.
+        other = controls.get("IOType") in ("Line", "Hi-Z") or controls.get("HiZ") is True
+        mic = "Mic " if observer and other else ""
         inputs = list(switches(controls, (("48V", mic + "48V"), ("Pad", mic + "Pad"), ("LowCut", "HPF"),
                                           ("Phase", "Invert"), ("HiZ", "Hi-Z"), ("Stereo", "Link"))))
         if inputs:
@@ -333,7 +336,7 @@ def cmd_panel(conn: Conn, args) -> int:
             print(json.dumps(values, sort_keys=True), flush=True)
             return
         if meters:
-            lines = list(meter_lines(rows, values))
+            lines = list(meter_lines(rows, values, observer=observer))
             if interactive:
                 cols, height = shutil.get_terminal_size()
                 if previous_lines and previous_lines < height:
