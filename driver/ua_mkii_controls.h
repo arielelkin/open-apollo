@@ -1,0 +1,201 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Included by ua_core.c. Private ALSA CARD element for the isolated
+ * 48 kHz duplex session. The client can select a control and an absolute
+ * target, never a setting index, channel mask, address or DSP command.
+ */
+enum ua_mkii_control {
+	UA_MKII_LEVEL = 1, UA_MKII_MUTE,
+	UA_MKII_DIRECT1, UA_MKII_DIRECT2,
+	UA_MKII_HP, UA_MKII_DIM, UA_MKII_MONO,
+	UA_MKII_GAIN1, UA_MKII_GAIN2,
+	UA_MKII_PAD1, UA_MKII_PAD2,
+	UA_MKII_HPF1, UA_MKII_HPF2,
+	UA_MKII_PHASE1, UA_MKII_PHASE2,
+};
+
+static int ua_mkii_preamp_field(struct ua_device *ua, struct ua_mkii_setting *field,
+				unsigned int ch, u32 param, u32 value)
+{
+	return ua_preamp_setting(ua, ch, param, value, &field->index,
+				 &field->mask, &field->value);
+}
+
+/* No recording route, source relay, phantom supply or stereo link.
+ * Reuse the normal preamp encoder, including GainA/B/C in a single
+ * mailbox sequence. Only GainC is reported back by the device.
+ */
+static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value,
+				struct ua_mkii_setting *batch)
+{
+	unsigned int ch = (id - UA_MKII_GAIN1) % 2;
+	u32 param;
+	int gain;
+
+	if (ua->audio.preamp[ch].custom || ua->audio.preamp[ch].unison_owned)
+		return -EBUSY;
+	switch (id) {
+	case UA_MKII_GAIN1:
+	case UA_MKII_GAIN2:
+		gain = ua_preamp_gain_db_from_code(UA_RB_PREAMP_GAINC(ua->mixer_rb_data[3], ch));
+		if (gain < UA_PREAMP_GAIN_MIN_DB || gain > 47 ||
+		    value < UA_PREAMP_GAIN_MIN_DB || value > 47 ||
+		    abs((int)value - gain) != 1)
+			return -ERANGE;
+		if (ua_mkii_preamp_field(ua, batch, ch, UA_PREAMP_PARAM_GAIN_C, value - 9) ||
+		    ua_mkii_preamp_field(ua, batch + 1, ch, UA_PREAMP_PARAM_GAIN_A, value - 10) ||
+		    ua_mkii_preamp_field(ua, batch + 2, ch, UA_PREAMP_PARAM_GAIN_B, value - 10))
+			return -EINVAL;
+		return 3;
+	case UA_MKII_PAD1:
+	case UA_MKII_PAD2:
+		param = UA_PREAMP_PARAM_PAD;
+		break;
+	case UA_MKII_HPF1:
+	case UA_MKII_HPF2:
+		param = UA_PREAMP_PARAM_LOWCUT;
+		break;
+	case UA_MKII_PHASE1:
+	case UA_MKII_PHASE2:
+		param = UA_PREAMP_PARAM_PHASE;
+		break;
+	default:
+		return -EINVAL;
+	}
+	if (value > 1 || ua_mkii_preamp_field(ua, batch, ch, param, value))
+		return -EINVAL;
+	return 1;
+}
+
+/* Return the number of fields to stage, or an error. The first is
+ * always the one readback field permitted to move during the request.
+ */
+static int ua_mkii_control_batch(struct ua_device *ua, unsigned int id, u32 value,
+				 struct ua_mkii_setting *batch)
+{
+	u32 mon = ua->mixer_rb_data[2];
+	int direct = ua_strips_mkii_monitor(ua);
+
+	/* A physical turn past the software ceiling must never prevent
+	 * attenuation to the permitted range or an explicit mute.
+	 */
+	if (direct < 0 || UA_RB_MON_VOLUME(mon) > 192 ||
+	    (UA_RB_MON_VOLUME(mon) > 148 &&
+	     !(id == UA_MKII_MUTE && value == 1) && id != UA_MKII_LEVEL))
+		return -EPERM;
+	if (id >= UA_MKII_HP) {
+		/* Additional unqualified fields are strictly bench-only. */
+		if (mkii_controls != 2 || direct || (mon & UA_MKII_MON_FIELDS) != BIT(16))
+			return -EPERM;
+	} else if (UA_RB_MON_DIM(mon) || UA_RB_MON_MONO(mon)) {
+		return -EPERM;
+	}
+	if (mkii_controls == 1 && UA_RB_MON_MUTE(mon) &&
+	    ((id == UA_MKII_LEVEL && value > UA_RB_MON_VOLUME(mon)) ||
+	     (id == UA_MKII_MUTE && !value &&
+	      UA_RB_MON_VOLUME(mon) > ua->mkii_monitor.resume_level)))
+		return -EPERM;
+
+	/* Same setting 2 fields as ua_monitor_set_param(). Touch only one
+	 * bit of the combined mute/mono pair, preserving the other bit.
+	 */
+	batch->index = 2;
+	switch (id) {
+	case UA_MKII_LEVEL:
+		if (value > 148 || value > UA_RB_MON_VOLUME(mon) + 12)
+			return -ERANGE;
+		batch->mask = 0xff;
+		batch->value = value;
+		break;
+	case UA_MKII_HP:
+		if (value > 148 || value >= UA_RB_HP1_VOLUME(mon))
+			return -ERANGE;
+		batch->mask = 0xff00;
+		batch->value = value << 8;
+		break;
+	case UA_MKII_MUTE:
+	case UA_MKII_DIM:
+	case UA_MKII_MONO:
+		if (value > 1)
+			return -EINVAL;
+		batch->mask = id == UA_MKII_MUTE ? BIT(16) :
+			      id == UA_MKII_DIM ? BIT(31) : BIT(17);
+		batch->value = value ? batch->mask : 0;
+		break;
+	default:
+		return ua_mkii_preamp_batch(ua, id, value, batch);
+	}
+	return 1;
+}
+
+/* ALSA integer64 tuple: operation, target, observed generation, absolute
+ * CLOCK_BOOTTIME deadline (ns). Reject before narrowing any field.
+ */
+static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
+{
+	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
+	struct ua_mkii_setting batch[3];
+	unsigned int id, value;
+	u64 generation, expires;
+	int ret;
+
+	if (!mkii_controls || mkii_controls > 2 || mkii_monitor_test || ua_mkii_panel_test ||
+	    !ua->mkii_test || !ua_mkii_duplex || mkii_capture_once || atomic_read(&ua->shutdown))
+		return -EPERM;
+	if (request[0] < UA_MKII_LEVEL || request[0] > UA_MKII_PHASE2 ||
+	    request[1] < 0 || request[1] > 148 || request[2] <= 0 || request[3] <= 0)
+		return -EINVAL;
+	id = request[0];
+	value = request[1];
+	generation = request[2];
+	expires = request[3];
+	if (id == UA_MKII_DIRECT1 || id == UA_MKII_DIRECT2) {
+		if (value > 1)
+			return -EINVAL;
+		return ua_mkii_direct_change(ua, id - UA_MKII_DIRECT1, value, expires, generation);
+	}
+
+	mutex_lock(&ua->lock);
+	ret = -ESTALE;
+	if (s->busy || s->invalid || s->attempted != s->verified || s->attempted == U32_MAX) {
+		ret = -EIO;
+		goto out;
+	}
+	if (!ua_mkii_current_panel(ua, generation) || !ua_mkii_monitor_current(expires))
+		goto out;
+	ret = ua_mkii_control_batch(ua, id, value, batch);
+	if (ret < 0)
+		goto out;
+	if ((ua->mixer_rb_data[batch->index] & batch->mask) == batch->value) {
+		ret = -EALREADY;
+		goto out;
+	}
+	s->busy = true;
+	s->attempted++;
+	ret = ua_mkii_monitor_change(ua, batch, ret, expires);
+	s->busy = false;
+	s->transport = 0;
+	if (ret && s->published == s->attempted) {
+		s->invalid = true;
+		ret = -EIO;
+	} else if (ret) {
+		/* No publication. ua_mkii_publish undoes any private staging.
+		 * Only the in-flight comparison may have invalidated this
+		 * request. Require a later observation before another click.
+		 * Do not re-arm across a stop, clock change or shutdown.
+		 */
+		unsigned long flags;
+
+		spin_lock_irqsave(&ua->audio.timer_lock, flags);
+		s->invalid = atomic_read(&ua->shutdown) || !ua->audio.transport_running ||
+			ua->audio.transport_gen != 1 || ua->audio.mkii_stops ||
+			ua->audio.clock_lock_changes != s->clock_changes;
+		spin_unlock_irqrestore(&ua->audio.timer_lock, flags);
+		s->attempted = s->verified;
+		s->moved = false;
+		s->changed = ua->mixer_rb_generation + 1;
+		ret = s->invalid ? -EIO : -ESTALE;
+	}
+out:
+	mutex_unlock(&ua->lock);
+	return ret;
+}

@@ -85,6 +85,10 @@ static bool mkii_monitor_test;
 module_param(mkii_monitor_test, bool, 0444);
 MODULE_PARM_DESC(mkii_monitor_test, "Allow the bounded Twin MkII DUO monitor verification sequence during duplex");
 
+static unsigned int mkii_controls;
+module_param(mkii_controls, uint, 0444);
+MODULE_PARM_DESC(mkii_controls, "Isolated Twin MkII DUO ALSA control: 0 off, 1 bounded MON and direct, 2 also parked bench checks");
+
 bool ua_mkii_duplex;
 module_param_named(mkii_duplex, ua_mkii_duplex, bool, 0444);
 MODULE_PARM_DESC(mkii_duplex, "Enable 48 kHz ALSA duplex after manual MkII DUO strip start");
@@ -1536,8 +1540,8 @@ static void ua_mixer_flush_before(struct ua_device *ua, u64 expires)
 	u32 seq_rd, word_a, word_b, reg;
 	u64 zero_next = 0;
 	unsigned long flags = 0;
-	bool fence = expires && mkii_monitor_test;
-	bool mailbox = ua_mkii_panel_test || mkii_monitor_test || READ_ONCE(mixer_mailbox);
+	bool fence = expires && (mkii_monitor_test || mkii_controls);
+	bool mailbox = ua_mkii_panel_test || mkii_monitor_test || mkii_controls || READ_ONCE(mixer_mailbox);
 	int i;
 
 	if (!ua->mixer_ready || !ua->mixer_dirty)
@@ -4012,7 +4016,7 @@ static bool ua_ioctl_touches_dsp_pools(unsigned int cmd)
 static long ua_ioctl_dispatch(struct ua_device *ua, struct ua_file *uf,
 			      unsigned int cmd, unsigned long arg)
 {
-	if (ua_mkii_panel_test || mkii_monitor_test)
+	if (ua_mkii_panel_test || mkii_monitor_test || mkii_controls)
 		return -EPERM;
 	if (ua_ioctl_touches_dsp_pools(cmd))
 		ua_plugin_taint(ua, "a raw DSP ioctl");
@@ -4921,6 +4925,48 @@ static bool ua_mkii_payload_ready(struct ua_device *ua)
 #include "ua_mkii_panel.h"
 #include "ua_mkii_monitor.h"
 
+#include "ua_mkii_controls.h"
+
+static int ua_mkii_control_info(struct snd_kcontrol *control, struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_INTEGER64;
+	info->count = 4;
+	info->value.integer64.min = 0;
+	info->value.integer64.max = S64_MAX;
+	info->value.integer64.step = 1;
+	return 0;
+}
+
+static int ua_mkii_control_put(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	struct ua_device *ua = snd_kcontrol_chip(control);
+	int ret;
+
+	/* Share the chardev removal barrier. Removal must wait out both
+	 * DSP ring acknowledgement and the consecutive readback checks.
+	 */
+	if (!down_read_trylock(&ua->ioctl_sem))
+		return -EBUSY;
+	ret = ua->removed ? -ENODEV : ua_mkii_control_request(ua, value->value.integer64.value);
+	up_read(&ua->ioctl_sem);
+	return ret ? ret : 1;
+}
+
+int ua_mkii_controls_init(struct ua_device *ua)
+{
+	static const struct snd_kcontrol_new control = {
+		.iface = SNDRV_CTL_ELEM_IFACE_CARD,
+		.name = "Twin MkII Panel Request",
+		.access = SNDRV_CTL_ELEM_ACCESS_WRITE | SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+		.info = ua_mkii_control_info,
+		.put = ua_mkii_control_put,
+	};
+
+	if (!mkii_controls)
+		return 0;
+	return snd_ctl_add(ua->audio.card, snd_ctl_new1(&control, ua));
+}
+
 static ssize_t mkii_monitor_step_show(struct device *dev,
 				       struct device_attribute *attr, char *buf)
 {
@@ -5050,6 +5096,9 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ua_mkii_panel_test && (ua_mkii_duplex || mkii_capture_once || !mixer_mailbox))
 		return -EINVAL;
 	if (mkii_monitor_test && (!ua_mkii_duplex || !mixer_mailbox))
+		return -EINVAL;
+	if (mkii_controls && (mkii_controls > 2 || mkii_monitor_test ||
+			      !ua_mkii_duplex || !mixer_mailbox))
 		return -EINVAL;
 	if (mkii_test_bdf && strcmp(mkii_test_bdf, pci_name(pdev)))
 		return -ENODEV;

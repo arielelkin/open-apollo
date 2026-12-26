@@ -10094,7 +10094,7 @@ int ua_audio_init(struct ua_device *ua)
 	}
 
 	/* Register ALSA mixer controls */
-	ret = ua->mkii_test ? 0 : ua_mixer_init(ua);
+	ret = ua->mkii_test ? ua_mkii_controls_init(ua) : ua_mixer_init(ua);
 	if (ret) {
 		dev_err(&ua->pdev->dev, "mixer init failed: %d\n", ret);
 		goto err_card;

@@ -108,6 +108,7 @@ def test_mkii_probe_modes_before_pci():
 #include <errno.h>
 static const char *mkii_test_bdf, *identify_only;
 static bool strips, ua_mkii_panel_test, ua_mkii_duplex, mkii_capture_once;
+static unsigned int mkii_controls;
 static bool mkii_monitor_test, mixer_mailbox;
 static int touched;
 #define ua_strips_wanted() strips
@@ -123,7 +124,7 @@ static int probe(const char *pdev)
 int main(void)
 {
 	enum { PANEL = 16, ONCE = 32, DUPLEX = 64, MONITOR = 128 };
-	for (int flags = 0; flags < 256; flags++) {
+	for (int flags = 0; flags < 1024; flags++) {
 		mkii_test_bdf = flags & 1 ? "twin" : NULL;
 		identify_only = flags & 2 ? "twin" : NULL;
 		strips = flags & 4;
@@ -132,6 +133,7 @@ int main(void)
 		mkii_capture_once = flags & ONCE;
 		ua_mkii_duplex = flags & DUPLEX;
 		mkii_monitor_test = flags & MONITOR;
+		mkii_controls = flags >> 8;
 		bool allowed = false;
 		switch (flags & (PANEL | ONCE | DUPLEX | MONITOR)) {
 		case 0: /* regular probe or identify */
@@ -147,6 +149,8 @@ int main(void)
 			allowed = mkii_test_bdf && strips && !identify_only;
 			break;
 		}
+		if (mkii_controls)
+			allowed &= mkii_controls <= 2 && !mkii_monitor_test && ua_mkii_duplex && mixer_mailbox;
 		touched = 0;
 		assert(probe("twin") == (allowed ? (identify_only ? 1 : 2) : -EINVAL));
 		assert(touched == allowed);

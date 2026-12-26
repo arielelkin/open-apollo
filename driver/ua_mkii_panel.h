@@ -66,15 +66,15 @@ static int ua_mkii_panel_snapshot(struct ua_device *ua, struct ua_mkii_observati
 	 * publication. Userspace checks can age while waiting for sudo.
 	 * The mute bit itself changes during the acknowledgement loop.
 	 */
-	if (UA_RB_MON_DIM(rb[2]) ||
-	    UA_RB_MON_MONO(rb[2]) || UA_RB_TALKBACK(rb[6]) ||
+	if ((mkii_controls != 2 && (UA_RB_MON_DIM(rb[2]) || UA_RB_MON_MONO(rb[2]))) ||
+	    UA_RB_TALKBACK(rb[6]) ||
 	    !UA_RB_HP_FOCUS_VALID(rb[0]) || UA_RB_HP_FOCUS_HP(rb[0]))
 		return -EPERM;
 	for (i = 0; i < 2; i++) {
 		int gain = ua_preamp_gain_db_from_code(UA_RB_PREAMP_GAINC(rb[3], i));
 
 		if (!UA_RB_PREAMP_MICLINE(rb[0], i) || UA_RB_PREAMP_48V(rb[0], i) ||
-		    UA_RB_PREAMP_LINK(rb[0], i) || gain < 28 || gain > 47)
+		    UA_RB_PREAMP_LINK(rb[0], i) || (!mkii_controls && gain < 28) || gain > 47)
 			return -EPERM;
 	}
 	if (ua->mixer_dirty || ua->mixer_zero_pending ||
@@ -101,35 +101,64 @@ static int ua_mkii_observe(struct ua_device *ua, struct ua_mkii_observation *obs
 	return ua_mkii_panel_snapshot(ua, obs);
 }
 
+/* Only the driver's typed control encoders construct these. A preamp
+ * gain change uses one atomic batch for its three settings.
+ */
+struct ua_mkii_setting {
+	u32 index, mask, value;
+};
+
 /* The caller holds ua->lock and checked that the entire mailbox was idle.
  * A changed host sequence is publication, not hardware acknowledgement.
- * Roll back only when the change is still private to the write cache.
+ * Roll back only when every change is still private to the write cache.
  */
-static int ua_mkii_publish(struct ua_device *ua, u32 value, u32 mask,
-			   u64 expires, bool *published)
+static int ua_mkii_publish(struct ua_device *ua, const struct ua_mkii_setting *batch,
+			   unsigned int count, u64 expires, bool *published)
 {
-	u32 saved = ua->mixer_val[2], seq = ua->mixer_seq_wr;
-	int ret;
+	u32 saved[3], seq = ua->mixer_seq_wr;
+	unsigned int i;
+	u64 pending = 0;
+	int ret = 0;
 
 	*published = false;
-	ret = ua_mixer_write_setting_locked(ua, 2, value, mask);
-	if (ret)
-		return ret;
+	if (count < 1 || count > 3)
+		return -EINVAL;
+	for (i = 0; i < count; i++) {
+		u32 index = batch[i].index;
+
+		if (index >= UA_MIXER_BATCH_COUNT || !batch[i].mask ||
+		    (pending & BIT_ULL(index)))
+			return -EINVAL;
+		pending |= BIT_ULL(index);
+		saved[i] = ua->mixer_val[index];
+	}
+	for (i = 0; i < count; i++) {
+		ret = ua_mixer_write_setting_locked(ua, batch[i].index,
+						    batch[i].value, batch[i].mask);
+		if (ret)
+			goto undo;
+	}
 	if (!ua_mkii_mute_current(expires))
 		ret = -ETIMEDOUT;
 	else
 		ua_mixer_flush_before(ua, expires);
 	*published = ua->mixer_seq_wr != seq;
-	if (!*published && ua->mixer_mask[2] == mask) {
-		ua->mixer_val[2] = saved;
-		ua->mixer_mask[2] = 0;
-		ua->mixer_dirty = false;
-		return ret ? ret : -EAGAIN;
-	}
-	if (ua->mixer_seq_wr != seq + 1 || ua->mixer_mask[2] ||
-	    ua->mixer_zero_pending != BIT_ULL(2))
+	if (!*published)
+		goto undo;
+	if (ua->mixer_seq_wr != seq + 1 || ua->mixer_zero_pending != pending)
 		return -EIO;
+	for (i = 0; i < count; i++)
+		if (ua->mixer_mask[batch[i].index])
+			return -EIO;
 	return ret;
+
+undo:
+	for (i = 0; i < count; i++) {
+		ua->mixer_val[batch[i].index] = saved[i];
+		ua->mixer_mask[batch[i].index] = 0;
+	}
+	ua->mixer_dirty = false;
+	return ret ? ret : -EAGAIN;
 }
 
 /* Publish immediately. The service loop owns the zero pass.
@@ -138,6 +167,7 @@ static int ua_mkii_publish(struct ua_device *ua, u32 value, u32 mask,
  */
 static int ua_mkii_panel_mute(struct ua_device *ua, u64 expires)
 {
+	const struct ua_mkii_setting mute = { 2, BIT(16), BIT(16) };
 	struct ua_mkii_observation base, obs;
 	unsigned int n, confirmed = 0;
 	unsigned long deadline = jiffies + msecs_to_jiffies(1200);
@@ -165,7 +195,7 @@ static int ua_mkii_panel_mute(struct ua_device *ua, u64 expires)
 			ret = -ETIMEDOUT;
 		if (!ret && obs.generation > base.generation) {
 			ua->mkii_panel_used = true;
-			ret = ua_mkii_publish(ua, BIT(16), BIT(16), expires,
+			ret = ua_mkii_publish(ua, &mute, 1, expires,
 					      &ua->mkii_panel_published);
 			mutex_unlock(&ua->lock);
 			break;

@@ -1513,15 +1513,17 @@ struct ua_dsp_ext {
 
 struct ua_plugin_host;
 
-/* The attended monitor check belongs to one device and one transport.
+/* The monitor transaction belongs to one device and one transport.
  * All fields are protected by ua->lock.
  */
 struct ua_mkii_monitor_state {
 	u32 attempted, published, verified;
-	u32 transport, flags, gain, alt, other, seq;
+	u32 transport, flags, gain, alt, monitor, seq;
+	u32 target_flags, target_gain, target_monitor;
+	u32 resume_level;
 	u32 stops, clock_changes;
-	u64 generation, sample_ns;
-	bool busy, invalid, moved;
+	u64 generation, sample_ns, changed;
+	bool busy, invalid, moved, runtime_started, unmuted_at_zero;
 	u32 direct_mask; /* one bit per analog strip, cleared on teardown */
 	bool direct_busy, direct_failed;
 };
@@ -1917,6 +1919,7 @@ extern bool ua_mkii_panel_test;
 extern bool ua_mkii_duplex;
 bool ua_mkii_link_ready(struct ua_device *ua);
 bool ua_mkii_monitor_ready(struct ua_device *ua);
+int ua_mkii_controls_init(struct ua_device *ua);
 void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns);
 int ua_audio_set_clock(struct ua_device *ua, unsigned int rate);
 int ua_audio_set_clock_source(struct ua_device *ua, unsigned int source);

@@ -9,6 +9,7 @@ def test_monitor_sequence():
     body = csrc.source('tests/mkii_monitor.c')
     pieces = [
         csrc.extract(header, 'struct ua_mkii_monitor_state {') + ';',
+        csrc.between(header, '#define UA_PREAMP_PARAM_MIC_LINE', '/* Legacy aliases'),
         csrc.between(header, '#define UA_RB_PREAMP_MICLINE', '#define UA_RB_HP2_VOLUME'),
         csrc.extract(header, 'static inline int ua_preamp_gain_db_from_code('),
     ]
@@ -20,8 +21,10 @@ def test_monitor_sequence():
         csrc.extract(core, 'static bool ua_mkii_hold_running('),
         csrc.extract(core, 'static void ua_mixer_flush_before('),
         csrc.extract(core, 'void ua_mixer_flush_settings('),
+        csrc.extract(core, 'static int ua_preamp_setting('),
         csrc.source('ua_mkii_panel.h'),
         csrc.source('ua_mkii_monitor.h'),
+        csrc.source('ua_mkii_controls.h'),
     ]
     csrc.build_and_run(body.replace('/* definitions */', '\n'.join(pieces))
                        .replace('/* implementation */', '\n'.join(functions)))
@@ -30,6 +33,14 @@ def test_monitor_sequence():
 def test_duplex_monitor_gate_lifetime():
     core = csrc.source('ua_core.c')
     assert 'module_param(mkii_monitor_test, bool, 0444)' in core
+    assert 'module_param(mkii_controls, uint, 0444)' in core
+    put = csrc.extract(core, 'static int ua_mkii_control_put(')
+    assert put.index('down_read_trylock') < put.index('ua->removed') < put.index(
+        'ua_mkii_control_request') < put.index('up_read')
+    init = csrc.extract(core, 'int ua_mkii_controls_init(')
+    assert 'SNDRV_CTL_ELEM_ACCESS_WRITE | SNDRV_CTL_ELEM_ACCESS_VOLATILE' in init
+    assert 'if (!mkii_controls)' in init
+    assert 'ua->mkii_test ? ua_mkii_controls_init(ua) : ua_mixer_init(ua)' in csrc.source('ua_audio.c')
     assert 'DEVICE_ATTR_ADMIN_RW(mkii_monitor_step)' in core
     probe = csrc.extract(core, 'static int ua_probe(')
     assert probe.index('dev_attr_mkii_strips_start') < probe.index('dev_attr_mkii_monitor_step')
