@@ -162,6 +162,32 @@ async def lose_client(folder, task, stall):
         assert not any(sink.read()), "non-silent output after client loss"
 
 
+async def batched_capture(folder):
+    """A second LINE client must get both periods after each late wakeup."""
+    command = await asyncio.to_thread(client_command, folder, "pw-record", RATE)
+    await asyncio.sleep(.8)
+    child = await asyncio.create_subprocess_exec(*command, env=client_env(folder), cwd=folder,
+        stdin=sp.DEVNULL, stdout=sp.PIPE)
+    try:
+        blocks, stamps = [], []
+        for _ in range(48):
+            blocks.append(await asyncio.wait_for(child.stdout.readexactly(2048 * 8), 3))
+            stamps.append(time.monotonic())
+    finally:
+        if child.returncode is None:
+            child.terminate()
+        await asyncio.wait_for(child.communicate(), 3)
+    # Expect ~21 ms within a pair and ~64 ms between pairs. Allow for
+    # scheduler jitter at the observer. An ordinary 43 ms stream must
+    # fail too, otherwise a broken fixture could hide the regression.
+    gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+    assert sum(g < .008 for g in gaps) < 12, "unpaced capture bursts"
+    assert sum(g > .053 for g in gaps) >= 12, "capture did not arrive in pairs"
+    expected = waveform(RATE, 923).tobytes() * 4
+    offset = expected.find(b"".join(blocks))
+    assert offset >= 0 and offset % 8 == 0, "lost batched LINE data"
+
+
 async def steady(folder, task):
     for i, rate in enumerate((RATE, 44100, RATE)):
         await run_client(folder, "pw-record", rate, i)
@@ -228,7 +254,9 @@ async def trial(folder, plugins, fault):
 
     if fault == "start":
         (folder / "fault-start").touch()
-    if fault in (None, "playback", "bridge", "panel"):
+    if fault == "batched":
+        (folder / "batch-capture").touch()
+    if fault in (None, "batched", "playback", "bridge", "panel"):
         (folder / "late-playback").touch()
     jobs = []
     launch = audio.Supervisor.launch
@@ -272,6 +300,9 @@ async def trial(folder, plugins, fault):
             while output.stat().st_size < end:
                 assert not task.done() and time.monotonic() < deadline, "playback drain"
                 await asyncio.sleep(.05)
+        elif fault == "batched":
+            await batched_capture(folder)
+            assert not task.done()
         elif fault in ("client-kill", "client-stall"):
             await lose_client(folder, task, fault == "client-stall")
         else:
@@ -366,7 +397,7 @@ def main():
         root = Path(work)
         build(root)
         reject_invalid_playback(root)
-        for fault in (None, "start", "stall", "xrun", "gone", "panel", "watchdog",
+        for fault in (None, "batched", "start", "stall", "xrun", "gone", "panel", "watchdog",
                       "playback", "capture", "wireplumber", "pipewire", "bridge",
                       "suspend-p", "suspend-c", "client-kill", "client-stall"):
             path = root / (fault or "steady")

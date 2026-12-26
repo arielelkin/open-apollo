@@ -14,6 +14,7 @@
 struct tick {
     snd_pcm_ioplug_t io;
     uint64_t origin;
+    int batch;
     int running;
 };
 static uint64_t frame(void)
@@ -71,6 +72,7 @@ static int prepare(snd_pcm_ioplug_t *io)
     if ((io->stream == SND_PCM_STREAM_PLAYBACK) == (access("late-playback", F_OK) == 0))
         usleep(20000);
     s->running = 0;
+    s->batch = io->stream == SND_PCM_STREAM_CAPTURE && access("batch-capture", F_OK) == 0;
     s->origin = frame();
     mark(io, "prepare");
     return 0;
@@ -86,7 +88,12 @@ static snd_pcm_sframes_t pos(snd_pcm_ioplug_t *io)
         mark(io, "injected-stall");
         return 0;
     }
-    return (frame() - s->origin) % io->buffer_size;
+    /* A late capture wakeup can expose two complete periods at once.
+     * Start at a pair boundary, after normal playback prefill. */
+    uint64_t elapsed = frame() - s->origin;
+    if (s->batch && elapsed >= 16 * io->period_size)
+        elapsed -= elapsed % (2 * io->period_size);
+    return elapsed % io->buffer_size;
 }
 static snd_pcm_sframes_t move(snd_pcm_ioplug_t *io, const snd_pcm_channel_area_t *a,
                               snd_pcm_uframes_t offset, snd_pcm_uframes_t size)

@@ -58,6 +58,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `docs/status/PLUGINS.md` and the plug-in UI README.
 
 ### Fixed
+- Space out delayed capture periods in the Twin MkII stereo session.
+  Consecutive graph cycles could leave 2,048 silent frames in an Ardour take.
 - Preserve Twin MkII input gains and preamp settings when seeding capture
   routing after a cold start.
 - A failed DSP sample-rate acknowledgement now keeps the input strip

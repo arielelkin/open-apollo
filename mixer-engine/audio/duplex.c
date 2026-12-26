@@ -36,10 +36,10 @@ struct graph {
     struct pw_main_loop *main;
     struct pw_loop *loop;
     struct pw_stream *line, *monitor;
-    struct spa_source *input, *output;
+    struct spa_source *input, *output, *pace;
     struct spa_io_position *position;
     int supervisor;
-    uint64_t deadline, last;
+    uint64_t deadline, last, earliest;
     uint64_t cycles, captured, queued, written;
     unsigned silence;
     size_t read_offset, write_offset;
@@ -239,8 +239,10 @@ static void io_changed(void *data, uint32_t id, void *area, uint32_t size)
         g->position = size >= sizeof(struct spa_io_position) ? area : NULL;
 }
 
-static void drive(struct graph *g)
+static void drive(void *data, uint64_t expirations)
 {
+    struct graph *g = data;
+    (void)expirations;
     struct spa_io_position *pos = g->position;
     if (!supervised(g))
         return;
@@ -249,7 +251,19 @@ static void drive(struct graph *g)
         fail(g, "graph clock, rate or block size changed");
         return;
     }
-    pos->clock.nsec = now(CLOCK_MONOTONIC);
+    /* Capture can wake up with two periods already available. Completing
+     * the MON callback does not mean every LINE client has read its input.
+     * Space catch-up cycles at least half a quantum apart. Normal periods
+     * still follow capture directly and the graph can catch up at 2x. */
+    uint64_t t = now(CLOCK_MONOTONIC);
+    if (t < g->earliest) {
+        struct timespec due = {g->earliest / SECOND, g->earliest % SECOND};
+        if (pw_loop_update_timer(g->loop, g->pace, &due, NULL, true) < 0)
+            fail(g, "cannot schedule capture period");
+        return;
+    }
+    g->earliest = t + PERIOD / 2;
+    pos->clock.nsec = t;
     pos->clock.rate = pos->clock.target_rate;
     pos->clock.position += pos->clock.duration;
     pos->clock.duration = FRAMES;
@@ -289,7 +303,7 @@ static void input_ready(void *data, int fd, uint32_t mask)
     g->last = now(CLOCK_BOOTTIME);
     g->cycles++;
     g->read_offset = 0;
-    drive(g);
+    drive(g, 0);
 }
 
 static void tick(void *data, uint64_t expirations)
@@ -309,7 +323,7 @@ static void tick(void *data, uint64_t expirations)
          * a single capture period. Some versions skip the first LINE callback. */
         if (streaming && !g->priming) {
             g->priming = true;
-            drive(g);
+            drive(g, 0);
         } else if (t - g->last > 8 * SECOND)
             fail(g, "graph startup timeout");
         return;
@@ -415,9 +429,10 @@ int main(int argc, char **argv)
     g.monitor = endpoint(&g, false);
     g.input = pw_loop_add_io(g.loop, STDIN_FILENO, 0, false, input_ready, &g);
     g.output = pw_loop_add_io(g.loop, STDOUT_FILENO, 0, false, output_ready, &g);
+    g.pace = pw_loop_add_timer(g.loop, drive, &g);
     struct spa_source *timer = pw_loop_add_timer(g.loop, tick, &g);
     struct timespec interval = {0, 100000000};
-    if (!g.line || !g.monitor || !g.input || !g.output || !timer ||
+    if (!g.line || !g.monitor || !g.input || !g.output || !g.pace || !timer ||
         !pw_loop_add_io(g.loop, g.supervisor, SPA_IO_IN, false, heartbeat, &g) ||
         pw_loop_update_timer(g.loop, timer, &interval, &interval, false) < 0)
         return EXIT_FAILURE;

@@ -57,6 +57,10 @@ only file-backed devices. The simulated clock advances from prepare so
 the test can measure startup headroom in both join orders. It checks
 the exact 48 kHz stereo sequence before and after idle, 44.1 kHz conversion
 in both directions, silent unused outputs and shutdown on injected faults.
+One case makes two capture periods available at a time. The bridge spaces
+successive graph cycles by at least half a period (21.3 ms at 48 kHz) so
+recording clients have time to consume each block. Normal capture still
+sets the pace. The test checks delivery timing and every recorded frame.
 The same test runs from pytest when these dependencies are present.
 The simulated tests have passed with the following userspace packages on
 an Ubuntu 24.04 host. Additional stacks were unpacked privately. These
