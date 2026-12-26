@@ -141,6 +141,9 @@ def test_panel_console_and_cli(source, tmp_path, monkeypatch):
     state = observer.state
     assert state.get_value(analog + "/IOType/value") == "Line"
     assert state.get_value(analog + "/SelectedOnFront/value") is True
+    assert state.get_value(base + "/FrontPanelFocus/value") == "input1"
+    assert state.is_readonly(gain.removesuffix("/value"))
+    assert state.get_value(base + "/inputs/1/Stereo/value") is True
     assert state.get_value(gain) == 38
     assert state.get_value(analog + "/preamps/0/48V/value") is True
     assert state.get_value(mute) is True
@@ -205,6 +208,9 @@ def test_panel_console_and_cli(source, tmp_path, monkeypatch):
             assert snapshot[hp_level + "/value"] == -74.0
             assert snapshot[analog + "/SelectedOnFront/value"] is True
             assert snapshot[analog + "/Stereo/value"] is False
+            assert snapshot[base + "/inputs/1/Stereo/value"] is False
+            assert snapshot[base + "/FrontPanelFocus/value"] == "input1"
+            assert snapshot[f"{base}/outputs/{hp}/SelectedOnFront/value"] is False
             assert snapshot["/TalkbackOn/value"] is False
             assert snapshot[base + "/AltMonSelection/value"] == 0
             assert snapshot[meter] == pytest.approx(-6.02, abs=.05)
@@ -377,6 +383,7 @@ def test_panel_selection(source, tmp_path):
     assert not observer.refresh_panel()
     mon = observer.topology.monitor_output_index()
     cue = observer.topology.output_index("cue", 0)
+    hp = observer.topology.output_index("hp", 0)
     paths = ["inputs/0", "inputs/1", f"outputs/{mon}", f"outputs/{cue}"]
     for i, (focus, selected) in enumerate((("unset", 0), ("unset", 1), ("monitor", 1), ("headphone", 1))):
         row = TEXT.replace("unset", focus).replace("selected_input 0", f"selected_input {selected}")
@@ -387,6 +394,9 @@ def test_panel_selection(source, tmp_path):
         assert observer.state.get_value("/devices/0/DirectMonitor/value") == route
         flags = [observer.state.get_value(f"/devices/0/{p}/SelectedOnFront/value") for p in paths]
         assert flags == [n == i for n in range(4)]
+        assert observer.state.get_value(f"/devices/0/outputs/{hp}/SelectedOnFront/value") == (i == 3)
+        assert observer.state.get_value("/devices/0/FrontPanelFocus/value") == (
+            "input1", "input2", "monitor", "headphone")[i]
     with pytest.raises(ValueError):
         panel.decode(TEXT.replace("selected_input 0", "selected_input 7"))
 

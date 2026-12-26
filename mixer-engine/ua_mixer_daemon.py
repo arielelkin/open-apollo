@@ -2076,7 +2076,9 @@ class MixerDaemon:
             # client SET on either leg.
             link = rb.get(f"{prefix}_link", False)
             pair = router._pair_of(inp)
-            if topology is not None and pair and pair[0] == inp:
+            if topology is not None:
+                # The isolated observer reports each leg's actual bit. A
+                # disagreeing pair must not look like a confirmed link.
                 self._push_if_present(f"{in_base}/Stereo", link, force=not last_rb)
                 continue
             if link != last_rb.get(f"{prefix}_link") and pair and \
@@ -4814,10 +4816,15 @@ class PanelObserver(MixerDaemon):
                          metering=ReadbackMeter(table), software_only=True,
                          sessions_dir=scratch / "sessions", presets_dir=scratch / "presets")
         state.add_runtime_property("/devices/0/PanelReadOnly", {"type": "bool", "value": True})
+        state.add_runtime_property("/devices/0/FrontPanelFocus",
+                                   {"type": "string", "value": "", "readonly": True})
         self._add_direct_inputs(2)
         # The Twin map has a physical HP encoder but no software knob. Give
         # _sync_level_readback a dB destination only on this read-only tree.
         hp = self.topology.output_index("hp", 0)
+        focus = f"/devices/0/outputs/{hp}/SelectedOnFront"
+        if state.get_prop_dict(focus) is None:
+            state.add_runtime_property(focus, {"type": "bool", "value": False, "readonly": True})
         level = f"/devices/0/outputs/{hp}/CRMonitorLevel"
         if state.get_prop_dict(level) is None:
             state.add_runtime_property(level, {"type": "float", "value": None,
@@ -4886,6 +4893,7 @@ class PanelObserver(MixerDaemon):
         prop = self.state.get_prop_dict(path.removesuffix("/value"))
         if prop is not None and prop.get("panel_control") is not True:
             prop["panel_readback"] = True
+            prop["readonly"] = True
         super()._push_to_clients(path, value)
 
     def _subscribe_single(self, client, path, raw_params=None):
@@ -4896,7 +4904,7 @@ class PanelObserver(MixerDaemon):
 
     def _sync_front_panel(self, rb, last_rb, preamps):
         # The isolated driver exports the decoded selection, without the
-        # whole readback block. CUE 1 carries headphone focus in Console.
+        # whole readback block. Keep the existing CUE 1 alias for Console.
         route = rb.get("direct_monitor", "unknown")
         self._push_if_present(DIRECT_MONITOR, route, force=not last_rb)
         for path, i in self._direct_inputs.items():
@@ -4905,11 +4913,14 @@ class PanelObserver(MixerDaemon):
                 value = "on" if route == f"input{i + 1}" else "off"
             self._push_if_present(path, value, force=not last_rb)
         focus = rb["front_panel_focus"]
+        selected = f"input{rb['front_panel_input'] + 1}" if focus == "unset" else focus
+        self._push_if_present("/devices/0/FrontPanelFocus", selected, force=not last_rb)
         for index, inp in enumerate(preamps):
             self._push_if_present(f"/devices/0/inputs/{inp}/SelectedOnFront",
                                   focus == "unset" and rb["front_panel_input"] == index,
                                   force=not last_rb)
         for out, role in ((self.topology.monitor_output_index(), "monitor"),
+                          (self.topology.output_index("hp", 0), "headphone"),
                           (self.topology.output_index("cue", 0), "headphone")):
             if out is not None:
                 self._push_if_present(f"/devices/0/outputs/{out}/SelectedOnFront",

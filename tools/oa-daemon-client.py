@@ -151,10 +151,9 @@ def panel_paths(tree, meters=False):
 
     if observer:
         paths = ["/TalkbackOn/value"]
-        if reported(tree.get("properties", {}), "DirectMonitor"):
-            paths.append("/devices/0/DirectMonitor/value")
-        if reported(tree.get("properties", {}), "AltMonSelection"):
-            paths.append("/devices/0/AltMonSelection/value")
+        for key in ("FrontPanelFocus", "DirectMonitor", "AltMonSelection"):
+            if reported(tree["properties"], key):
+                paths.append(f"/devices/0/{key}/value")
         yield "/devices/0", "Front panel", paths
     elif tree.get("properties", {}).get("DirectMonitorAvailable", {}).get("value") is True:
         yield "/devices/0", "Mixer", ["/devices/0/DirectMonitor/value"]
@@ -176,7 +175,11 @@ def panel_paths(tree, meters=False):
                           ("Gain", "48V", "Pad", "LowCut", "Phase", "HiZ")
                           if reported(pre["properties"], key)]
             else:
-                if not reported(props, "CRMonitorLevel") and not (observer and reported(props, "SelectedOnFront")):
+                # Older observers carry headphone focus on CUE 1 only.
+                # With physical focus available, don't mark two outputs.
+                if not reported(props, "CRMonitorLevel") and not (
+                        observer and not reported(tree["properties"], "FrontPanelFocus")
+                        and reported(props, "SelectedOnFront")):
                     continue
                 paths = [f"{base}/{key}/value" for key in
                          ("CRMonitorLevel", "Mute", "DimOn", "MixToMono") if reported(props, key)]
@@ -229,6 +232,8 @@ def meter_lines(rows, values):
         detail = []
         if base == "/devices/0":
             yield "  " + direct_label(controls.get("DirectMonitor"))
+            if "FrontPanelFocus" in controls:
+                detail.append("Focus " + label(controls["FrontPanelFocus"]).upper())
         elif "DirectMonitor" in controls:
             detail.append("Monitor " + label(controls["DirectMonitor"]).upper())
         if "IOType" in controls:
@@ -239,7 +244,9 @@ def meter_lines(rows, values):
                 detail.append(f"{v:g} dB" if number(v) else "unavailable")
         for key in ("Mute", "DimOn", "MixToMono", "48V", "Pad", "LowCut", "Phase", "HiZ", "Stereo", "TalkbackOn"):
             if controls.get(key) is True:
-                detail.append(key)
+                detail.append({"DimOn": "Dim", "MixToMono": "Mono", "LowCut": "HPF",
+                               "Phase": "Polarity inverted", "Stereo": "Linked",
+                               "TalkbackOn": "Talkback"}.get(key, key))
         if "AltMonSelection" in controls:
             detail.append("ALT=" + label(controls["AltMonSelection"]))
         yield (f"{title:<18} " + " ".join(detail)).rstrip()
@@ -264,7 +271,7 @@ def cmd_panel(conn: Conn, args) -> int:
     meters = getattr(args, "meters", False)
     fields = ("PanelReadOnly,DeviceOnline,Name,IOType,Gain,48V,Pad,LowCut,Phase,HiZ,CRMonitorLevel,Mute,"
               "DimOn,MixToMono,MeterLevel,Stereo,SelectedOnFront,AltMonSelection,DirectMonitor,"
-              "DirectMonitorAvailable")
+              "DirectMonitorAvailable,FrontPanelFocus")
     if meters:
         fields += ",MeterPeakLevel,MeterClip,Clip"
     conn.send("get /devices/0?recursive=1&propfilter=" + fields)
