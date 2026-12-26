@@ -66,6 +66,25 @@ static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value
 	return 1;
 }
 
+/* At muted minimum the bench can still exercise both bits together.
+ * The desktop can clear either bit there to recover from panel changes.
+ * Elsewhere, removing an effect can restore the full monitor level.
+ */
+static bool ua_mkii_effect_allowed(const struct ua_mkii_monitor_state *s,
+				   u32 mon, unsigned int id, bool on)
+{
+	u32 raw = UA_RB_MON_VOLUME(mon);
+	bool dim = UA_RB_MON_DIM(mon), mono = UA_RB_MON_MONO(mon);
+
+	if (!raw)
+		return UA_RB_MON_MUTE(mon) && (mkii_controls == 2 || !on);
+	if (!s->unmuted_at_zero || raw > 136 || raw > s->resume_level)
+		return false;
+	if (on)
+		return !UA_RB_MON_MUTE(mon) && !dim && !mono;
+	return id == UA_MKII_DIM ? dim && !mono : mono && !dim;
+}
+
 /* Return the number of fields to stage, or an error. The first is
  * always the one readback field permitted to move during the request.
  */
@@ -73,26 +92,29 @@ static int ua_mkii_control_batch(struct ua_device *ua, unsigned int id, u32 valu
 				 struct ua_mkii_setting *batch)
 {
 	u32 mon = ua->mixer_rb_data[2];
+	u32 raw = UA_RB_MON_VOLUME(mon);
+	bool attenuate = (id == UA_MKII_MUTE && value == 1) ||
+			 (id == UA_MKII_LEVEL && value < raw);
 	int direct = ua_strips_mkii_monitor(ua);
 
 	/* A physical turn past the software ceiling must never prevent
 	 * attenuation to the permitted range or an explicit mute.
 	 */
-	if (direct < 0 || UA_RB_MON_VOLUME(mon) > 192 ||
-	    (UA_RB_MON_VOLUME(mon) > 148 &&
-	     !(id == UA_MKII_MUTE && value == 1) && id != UA_MKII_LEVEL))
+	if (direct < 0 || raw > 192 || (raw > 148 && !attenuate))
 		return -EPERM;
-	if (id >= UA_MKII_HP) {
-		/* Additional unqualified fields are strictly bench-only. */
+	if (id == UA_MKII_DIM || id == UA_MKII_MONO) {
+		if (direct || !ua_mkii_effect_allowed(&ua->mkii_monitor, mon, id, value))
+			return -EPERM;
+	} else if (id >= UA_MKII_HP) {
+		/* Headphones and preamps remain parked bench checks. */
 		if (mkii_controls != 2 || direct || (mon & UA_MKII_MON_FIELDS) != BIT(16))
 			return -EPERM;
-	} else if (UA_RB_MON_DIM(mon) || UA_RB_MON_MONO(mon)) {
+	} else if (!attenuate && (UA_RB_MON_DIM(mon) || UA_RB_MON_MONO(mon))) {
 		return -EPERM;
 	}
 	if (mkii_controls == 1 && UA_RB_MON_MUTE(mon) &&
-	    ((id == UA_MKII_LEVEL && value > UA_RB_MON_VOLUME(mon)) ||
-	     (id == UA_MKII_MUTE && !value &&
-	      UA_RB_MON_VOLUME(mon) > ua->mkii_monitor.resume_level)))
+	    ((id == UA_MKII_LEVEL && value > raw) ||
+	     (id == UA_MKII_MUTE && !value && raw > ua->mkii_monitor.resume_level)))
 		return -EPERM;
 
 	/* Same setting 2 fields as ua_monitor_set_param(). Touch only one
@@ -101,7 +123,7 @@ static int ua_mkii_control_batch(struct ua_device *ua, unsigned int id, u32 valu
 	batch->index = 2;
 	switch (id) {
 	case UA_MKII_LEVEL:
-		if (value > 148 || value > UA_RB_MON_VOLUME(mon) + 12)
+		if (value > 148 || value > raw + 12)
 			return -ERANGE;
 		batch->mask = 0xff;
 		batch->value = value;

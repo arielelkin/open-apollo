@@ -255,6 +255,8 @@ static void msleep(int ms)
 			assert(mask == ((s->verified == 0 || s->verified == 3) ? 0xff : BIT(16)));
 			assert((*rb & UA_MKII_MON_FIELDS) == c->before);
 		}
+		if (i == 2 && (mask & (BIT(31) | BIT(17))))
+			assert(mask == BIT(31) || mask == BIT(17));
 		if (fault != DROP_WRITE) {
 			u32 *p = i == 16 || i == 17 ? &accepted[i] : &u->mixer_rb_data[i];
 
@@ -346,6 +348,92 @@ static void runtime(unsigned int mode)
 	unit.audio.transport_gen = 1;
 	unit.mixer_rb_data[2] = BIT(16) | (155 << 8);
 	readback();
+}
+
+static void panel_monitor(u32 monitor)
+{
+	unit.mixer_rb_data[2] = (155 << 8) | monitor;
+	readback();
+}
+
+static void live_effect(unsigned int mode, int id)
+{
+	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
+	int other = id == UA_MKII_DIM ? UA_MKII_MONO : UA_MKII_DIM;
+	u32 bit = id == UA_MKII_DIM ? BIT(31) : BIT(17);
+	const u32 mute = BIT(16), hp = 155 << 8;
+	s64 stale[] = { id, 1, 0, NSEC_PER_SEC };
+
+	runtime(mode);
+	panel_monitor(bit);
+	assert(!s->unmuted_at_zero && change(id, 0));
+	panel_monitor(1);
+	assert(!s->resume_level && change(id, 1));
+	panel_monitor(0);
+	assert(s->unmuted_at_zero && change(id, 1));
+	panel_monitor(137);
+	assert(s->resume_level == 137 && change(id, 1));
+	panel_monitor(136);
+	stale[2] = unit.mixer_rb_generation;
+	panel_monitor(136 | mute);
+	assert(change(id, 1));
+	panel_monitor(136);
+	assert(ua_mkii_control_request(&unit, stale) == -ESTALE);
+	assert(change(id, 2) && !writes);
+	assert(!change(id, 1) && unit.mixer_rb_data[2] == (hp | bit | 136));
+	assert(change(other, 1) && change(other, 0) && change(UA_MKII_LEVEL, 137));
+	assert(change(UA_MKII_HP, 12) && change(UA_MKII_PAD1, 1));
+	assert(!change(id, 0) && unit.mixer_rb_data[2] == (hp | 136));
+	assert(writes == 12 && !sends);
+
+	assert(!change(UA_MKII_LEVEL, 1) && !change(id, 1));
+	panel_monitor(bit | 12);
+	assert(s->resume_level == 1 && change(id, 0));
+	assert(!change(UA_MKII_MUTE, 1) && change(UA_MKII_MUTE, 0));
+	assert(change(id, 0) && change(UA_MKII_LEVEL, 13));
+	assert(!change(UA_MKII_LEVEL, 1) && !change(id, 0));
+	assert(unit.mixer_rb_data[2] == (hp | mute | 1));
+	assert(!change(UA_MKII_MUTE, 0));
+
+	panel_monitor(136);
+	assert(!change(id, 1) && !change(UA_MKII_LEVEL, 120));
+	panel_monitor(bit | 121);
+	assert(s->resume_level == 120 && change(id, 0));
+	assert(!change(UA_MKII_LEVEL, 119) && !change(id, 0));
+	panel_monitor(bit | 192);
+	assert(!change(UA_MKII_MUTE, 1) && !change(UA_MKII_LEVEL, 148));
+	assert(!s->resume_level && change(id, 0));
+
+	/* A physical combination can be cleared one bit at a time at park. */
+	panel_monitor(BIT(31) | BIT(17) | 1);
+	assert(change(id, 0) && !change(UA_MKII_LEVEL, 0) && change(id, 0));
+	assert(!change(UA_MKII_MUTE, 1) && change(UA_MKII_DIRECT1, 1));
+	assert(!change(id, 0) && !change(other, 0));
+	assert(unit.mixer_rb_data[2] == (hp | mute) && !sends);
+	assert(!change(UA_MKII_DIRECT1, 1));
+	panel_monitor(1);
+	assert(change(id, 1));
+	panel_monitor(1 | bit);
+	assert(change(id, 0));
+	panel_monitor(mute | bit);
+	assert(change(id, 0));
+}
+
+static void effect_faults(unsigned int mode)
+{
+	const enum fault failures[] = { KNOB, CLOCK_RELOCK, XRUN, DROP_WRITE,
+		WRONG_MUTE, COLLATERAL, STOP_AT_FINAL_READ };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(failures); i++) {
+		runtime(mode);
+		panel_monitor(0);
+		panel_monitor(136);
+		fault = failures[i];
+		assert(change(UA_MKII_DIM, 1) == (fault == KNOB ? -ESTALE : -EIO));
+		assert(!!writes == (fault >= NO_ACK));
+		assert(unit.mkii_monitor.invalid == (fault != KNOB));
+		assert(!unit.mkii_monitor.verified && !unit.mixer_mask[2]);
+	}
 }
 
 static void controls(void)
@@ -662,5 +750,10 @@ int main(void)
 	DENY(unit.mixer_zero_pending = 1);
 	DENY(wr = rd = unit.mixer_seq_wr = U32_MAX - 2);
 	controls();
+	for (i = 1; i <= 2; i++) {
+		live_effect(i, UA_MKII_DIM);
+		live_effect(i, UA_MKII_MONO);
+		effect_faults(i);
+	}
 	return 0;
 }

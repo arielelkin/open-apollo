@@ -41,17 +41,19 @@ void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns)
 	lockdep_assert_held(&ua->lock);
 	if (!mkii_monitor_test && !mkii_controls)
 		return;
-	if (mkii_controls == 1 && ua->audio.transport_running) {
+	if (mkii_controls && ua->audio.transport_running) {
 		u32 raw = UA_RB_MON_VOLUME(rb[2]);
+		bool full = !UA_RB_MON_MUTE(rb[2]) && !UA_RB_MON_DIM(rb[2]) &&
+			    !UA_RB_MON_MONO(rb[2]);
 
-		/* First software unmute is at minimum. Afterwards only
-		 * restore an observed unmuted position or a lower one.
+		/* Only an unmuted, effects-off observation can establish
+		 * or raise the restore limit. Attenuation always lowers it.
 		 */
-		if (!UA_RB_MON_MUTE(rb[2]) && !raw)
+		if (full && !raw)
 			s->unmuted_at_zero = true;
 		if (!s->unmuted_at_zero || raw > 148)
 			s->resume_level = 0;
-		else if (!UA_RB_MON_MUTE(rb[2]) || raw < s->resume_level)
+		else if (full || raw < s->resume_level)
 			s->resume_level = raw;
 	}
 	if (!s->transport) {

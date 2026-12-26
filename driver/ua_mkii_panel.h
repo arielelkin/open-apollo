@@ -64,9 +64,10 @@ static int ua_mkii_panel_snapshot(struct ua_device *ua, struct ua_mkii_observati
 		return -EIO;
 	/* Recheck the attended test conditions under the same lock as
 	 * publication. Userspace checks can age while waiting for sudo.
-	 * The mute bit itself changes during the acknowledgement loop.
+	 * Runtime effect transitions are checked by the typed request
+	 * and exact readback checks. Legacy tests require both bits off.
 	 */
-	if ((mkii_controls != 2 && (UA_RB_MON_DIM(rb[2]) || UA_RB_MON_MONO(rb[2]))) ||
+	if ((!mkii_controls && (UA_RB_MON_DIM(rb[2]) || UA_RB_MON_MONO(rb[2]))) ||
 	    UA_RB_TALKBACK(rb[6]) ||
 	    !UA_RB_HP_FOCUS_VALID(rb[0]) || UA_RB_HP_FOCUS_HP(rb[0]))
 		return -EPERM;

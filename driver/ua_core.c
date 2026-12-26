@@ -87,7 +87,7 @@ MODULE_PARM_DESC(mkii_monitor_test, "Allow the bounded Twin MkII DUO monitor ver
 
 static unsigned int mkii_controls;
 module_param(mkii_controls, uint, 0444);
-MODULE_PARM_DESC(mkii_controls, "Isolated Twin MkII DUO ALSA control: 0 off, 1 bounded MON and direct, 2 also parked bench checks");
+MODULE_PARM_DESC(mkii_controls, "Twin MkII DUO: 0 off, 1 MON/DIM/MONO/direct, 2 add bench controls");
 
 bool ua_mkii_duplex;
 module_param_named(mkii_duplex, ua_mkii_duplex, bool, 0444);

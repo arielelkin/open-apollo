@@ -12,6 +12,8 @@ monitoring off**. The driver sends zero control-room weights for both sides
 of each analog input. It leaves the host recording channels and DAW
 playback route in place. During duplex the existing `mkii_monitor_test`
 gate accepts one analog input at a time before any MON level step.
+The separate [runtime controls](#runtime-controls) interface can change
+the same two sends throughout a session.
 Each input has its own centered send. Changes require MON muted at
 minimum and a padded recorder as the only load. Disable both sends
 before stopping either stream during a normal session.
@@ -451,9 +453,10 @@ The MON fields expose the driver's raw word 2 interpretation. The physical
 tests above corroborate mute at two levels and one 6 dB level change.
 The complete level taper remains uncalibrated. An older build reports MON
 unavailable. These values cannot establish speaker level or provide a
-safety interlock. The Twin MkII mode skips ALSA mixer registration.
-Use the front panel for input switching and phantom, and for MON controls
-outside the separate [supervised sequence](#attended-monitor-check-during-duplex).
+safety interlock. Twin MkII mode skips the general ALSA mixer. Input
+selection and phantom are read-only. The [runtime controls](#runtime-controls)
+and [attended sequence](#attended-monitor-check-during-duplex) are separate,
+mutually exclusive options.
 
 The binary can exercise both analog strips with a synthetic layout and
 a mock daemon on loopback. Run from `console-rs` after building the debug
@@ -493,6 +496,35 @@ reports an XRUN to ALSA. A write can return EPIPE before that update.
 An independent capture stream retains its normal pointer. ALSA can stop
 linked streams as a group. End the test and inspect the failure.
 The worker can finish a copy already in progress before clearing the ring.
+
+### Runtime controls
+
+The `mkii_controls` parameter defaults to zero. On an isolated DUO duplex
+probe, mode 1 registers one volatile ALSA CARD element named
+`Twin MkII Panel Request`. The [daemon](../mixer-engine/PANEL-MONITOR.md#local-panel-controls)
+locks it and submits one absolute target at a time. The driver validates
+the operation, target, panel generation and deadline. It requires the
+original 48 kHz transport and checks the panel again before publication.
+An uncertain result after publication invalidates further writes.
+
+- MON level and mute start at muted minimum. Mode 1 allows unmuting at
+  zero, then raising by up to 12 encoder steps per request through 148.
+  While muted it can only restore a previously observed level or lower.
+- DIM and MONO each use one masked bit. With both sends off and a
+  stereo unmute observed at zero, either effect can be engaged alone at
+  an unmuted level of 1–136. Clearing it requires a level at or below
+  the last observed unaltered stereo level and at most 136. Lowering MON
+  lowers this limit. At muted zero either bit can be cleared separately.
+  Mute and attenuation remain available with either bit set.
+- Turning either input send on or off requires muted minimum with DIM
+  and MONO clear. Both sends default off. Neither changes LINE capture.
+- Mode 2 adds recorder-only checks with MON at muted minimum and both
+  sends off. It permits both effect bits, headphone attenuation and
+  single-channel LINE gain, pad, low cut and polarity operations. It
+  also permits the recorder owner to prepare a level while muted.
+
+The runtime interface has software coverage. Hardware results above
+cover the earlier attended controls, with a different command path.
 
 ### Isolated one-shot monitor experiment
 
