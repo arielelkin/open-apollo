@@ -968,6 +968,10 @@ impl App {
     }
 
     fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        if crate::panel::observer(&*self.model).and_then(|m| m.desktop())
+            .is_some_and(|s| !s.request_close()) {
+            return;
+        }
         self.save_settings();
         self.model.quit();
         event_loop.exit();

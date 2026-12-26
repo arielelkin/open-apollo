@@ -37,6 +37,8 @@ pub enum Control {
     MonitorMute,
     /// Requested analog input mix to MON for this device session.
     DirectMonitor(bool),
+    /// A local desktop session action. It never becomes an engine SET.
+    Desktop(Arc<str>),
     /// Control-room SOURCE: 0 = MONITOR, n = CUE n (`outputs/MON/MixInSource`).
     CrSource(u8),
 

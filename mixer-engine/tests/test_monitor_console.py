@@ -121,9 +121,76 @@ def exercise(refuse, disconnect=False, idle=False, direct=False):
             assert not list(folder.rglob("uaconsole.toml"))
     asyncio.run(run())
 
+async def desktop(record):
+    """Drive the existing panel while a fake local owner reads its commands."""
+    async with running() as (session, source, port):
+        source.state = (0, True)
+        folder = session.path.parent
+        script = folder / "desktop.drive"
+        script.write_text("\n".join([
+            "await text Set up recording", f"click @{700 if record else 170},400",
+            "await text Check your", "click @700,512",
+            "await text Select input", "click @650,524",
+            "await text Direct monitoring", "await text OFF", "await text Audio ready",
+            *(["notext Desktop 70%"] if record else [
+                "await text Desktop 70%", "click @295,524", "await text Unmute",
+                "click @220,524", "await text Desktop 75%",
+            ]),
+            "click @801,524", "await text Finish now", "click @801,524",
+            "text Finish now", "click @160,524",
+            "await text Apollo disconnected", "hits desktop- 0",
+        ]) + "\n")
+        env = dict(PATH="/usr/bin:/bin", HOME=str(folder), XDG_RUNTIME_DIR=str(folder),
+                   XDG_CONFIG_HOME=str(folder), XDG_CACHE_HOME=str(folder),
+                   CONSOLE_RESOURCES=str(folder / "absent"))
+        gui = await asyncio.create_subprocess_exec(
+            Path(CONSOLE).resolve(strict=True), "--panel", "--desktop-session",
+            "--engine", f"127.0.0.1:{port}", "--drive", script, env=env, cwd=folder,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+        revision = 0
+
+        async def send(phase, response=None, message="", **fields):
+            nonlocal revision
+            revision += 1
+            status = dict(id=revision, phase=phase, record=record, message=message, **fields)
+            gui.stdin.write((json.dumps(status) + "\n").encode())
+            await gui.stdin.drain()
+            if response:
+                while True:
+                    line = await asyncio.wait_for(gui.stdout.readline(), 10)
+                    assert line, f"Console exited before {response}"
+                    if line.startswith(b"desktop-"):
+                        assert line == f"desktop-{revision} {response}\n".encode(), line
+                        break
+
+        try:
+            await send("idle", "record" if record else "play")
+            await send("setup", "connect")
+            await send("select", "sound", "Select input")
+            if record:
+                await send("ready", "stop", "Audio ready")
+            else:
+                await send("ready", "mute", "Audio ready", volume=70, muted=False)
+                await send("ready", "up", "Audio ready", volume=70, muted=True)
+                await send("ready", "stop", "Audio ready", volume=75, muted=True)
+            await send("finish", "off", "Finish now")
+            await send("closed")
+            assert await asyncio.wait_for(gui.wait(), 8) == 0
+        finally:
+            if gui.returncode is None:
+                gui.terminate()
+                await gui.wait()
+
+
 @unittest.skipUnless(sys.platform.startswith("linux") and CONSOLE and os.getuid() != 0,
                      "set OA_TEST_UACONSOLE to the built Linux Console as a desktop user")
 class MonitorConsole(unittest.TestCase):
+    def test_desktop_playback(self):
+        asyncio.run(desktop(False))
+
+    def test_desktop_recording(self):
+        asyncio.run(desktop(True))
+
     def test_direct_on_then_off(self):
         exercise(False, direct=True)
 

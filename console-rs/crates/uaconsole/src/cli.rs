@@ -12,6 +12,7 @@ uaconsole — a native UAD Console for open-apollo
 usage:
   uaconsole --panel [--engine 127.0.0.1:PORT]           live front panel without Console artwork
              [--monitor-socket PATH]                  accept supervised local MON changes (Linux)
+  uaconsole --panel --desktop-session                  panel managed by a local session owner
   uaconsole [--compact] [--fit|--1to1] [--engine host[:port]] [--mock snapshot.json]
             [--preview] [--writes] [--live-meters] [--stats] [--open-plugin STRIP:SLOT]
             [--open SHEET] [--view SPEC]
@@ -112,6 +113,7 @@ pub struct Args {
     pub compact: bool,
     pub panel: bool,
     pub monitor_socket: Option<PathBuf>,
+    pub desktop_session: bool,
     pub view: Option<ViewMode>,
     pub engine: Option<EngineAddr>,
     pub mock: Option<PathBuf>,
@@ -161,6 +163,7 @@ impl Args {
             let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
             match a.as_str() {
                 "--panel" => out.panel = true,
+                "--desktop-session" => out.desktop_session = true,
                 "--monitor-socket" => out.monitor_socket = Some(value("--monitor-socket")?.into()),
                 "--render" => out.render = Some(value("--render")?.into()),
                 "--drive" => out.drive = Some(PathBuf::from(value("--drive")?)),
@@ -225,6 +228,9 @@ impl Args {
         }
         if out.engine.is_some() && out.mock.is_some() {
             return Err("--engine and --mock are exclusive".into());
+        }
+        if out.desktop_session && (!out.panel || out.monitor_socket.is_some()) {
+            return Err("--desktop-session requires --panel without --monitor-socket".into());
         }
         if out.monitor_socket.as_ref().is_some_and(|s| !cfg!(target_os = "linux") || !out.panel || !s.is_absolute()) {
             return Err("--monitor-socket needs --panel and an absolute Linux socket path".into());

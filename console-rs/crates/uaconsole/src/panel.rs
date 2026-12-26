@@ -8,6 +8,7 @@ use rack::{Align, Assets, HitKind, MixerModel, Ui, ViewState, WindowLayout};
 use ua_engine::{MeterPaths, MeterReading, Store, Value, tapers};
 
 use crate::overlay::{OverlayStack, PlaceholderHook};
+mod desktop;
 
 const WIDTH: f32 = 960.0;
 const HEIGHT: f32 = 570.0;
@@ -123,10 +124,16 @@ pub fn draw(ui: &mut Ui, mixer: &EngineMixer) {
     let mon = mixer.monitor();
     let live = mixer.panel_live() && !mon.readout.is_empty() && mon.readout != "OFFLINE";
     let control = mixer.panel_monitor_status();
+    if let Some(session) = mixer.desktop()
+        && !desktop::show_panel(session, live) {
+        desktop::setup(ui, session);
+        return;
+    }
     let name = if live { store.topology().device_name.as_deref().unwrap_or("Apollo") } else { "Apollo" };
     label(ui, Rect::new(73.0, 28.0, 600.0, 40.0), &format!("{name}  ·  Beta"), 23.0, TEXT, Align::Left);
     label(ui, Rect::new(684.0, 31.0, 246.0, 34.0),
-          if !live { "OFFLINE" } else if control.is_some() { "LIVE    /    SUPERVISED" } else { "LIVE    /    READ ONLY" },
+          if !live { "OFFLINE" } else if mixer.desktop().is_some() { "48 kHz    /    DESKTOP" }
+          else if control.is_some() { "LIVE    /    SUPERVISED" } else { "LIVE    /    READ ONLY" },
           12.0, if live { GREEN } else { AMBER }, Align::Right);
     if !live {
         label(ui, Rect::new(28.0, 227.0, 904.0, 52.0), "Offline", 32.0, TEXT, Align::Center);
@@ -167,7 +174,9 @@ pub fn draw(ui: &mut Ui, mixer: &EngineMixer) {
     readout(ui, 494.0, 409.0, 412.0, "Mono", if mon.mono { "On" } else { "Off" }, TEXT);
     let dim = match mixer.monitor_options().dim { Some(true) => "On", Some(false) => "Off", None => "—" };
     readout(ui, 494.0, 442.0, 412.0, "Dim", dim, TEXT);
-    if let Some(status) = control {
+    if let Some(session) = mixer.desktop() {
+        desktop::transport(ui, session);
+    } else if let Some(status) = control {
         label(ui, Rect::new(28.0, 508.0, 548.0, 32.0), status, 15.0, TEXT, Align::Left);
         if let Some((id, action)) = mixer.panel_monitor_action() {
             let r = Rect::new(604.0, 501.0, 328.0, 46.0);

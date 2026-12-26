@@ -68,6 +68,7 @@ class Desktop:
         self.children = []
         self.original = {}
         self.changed = []
+        self.left_muted = False
         self.published = {}
 
     def pact(self, *args):
@@ -219,6 +220,7 @@ class Desktop:
             old, now = self.original[key], current.get(key)
             if (not clean or not now or identity(old) != identity(now) or old["volume"] != now["volume"]
                     or kind in active or self.streams(state, kind)):
+                self.left_muted = True
                 print(f"Check {name} in Sound Settings before unmuting.", file=sys.stderr)
             elif now["mute"]:
                 self.pact(f"set-{kind}-mute", now["index"], 0)

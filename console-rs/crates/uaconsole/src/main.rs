@@ -56,7 +56,7 @@ fn main() -> ExitCode {
         .or_else(|| (!headless).then(cli::EngineAddr::local));
     let source = match (&args.mock, engine) {
         (_, addr) if args.panel => ModelSource::Panel(
-            addr.unwrap_or_else(cli::EngineAddr::local), args.monitor_socket.clone(),
+            addr.unwrap_or_else(cli::EngineAddr::local), args.monitor_socket.clone(), args.desktop_session,
         ),
         _ if args.preview => ModelSource::Preview,
         (Some(path), _) => ModelSource::Mock(path.clone()),
@@ -75,7 +75,7 @@ fn main() -> ExitCode {
             eprintln!("uaconsole: {e}; showing preview data");
             source::preview("preview")
         });
-        if matches!(source, ModelSource::Engine { .. } | ModelSource::Panel(..)) {
+        if !args.desktop_session && matches!(source, ModelSource::Engine { .. } | ModelSource::Panel(..)) {
             // Headless frames from a live engine: wait (≤10 s) for the tree and first pushes.
             let deadline = Instant::now() + std::time::Duration::from_secs(10);
             while Instant::now() < deadline {

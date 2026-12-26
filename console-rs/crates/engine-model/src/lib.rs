@@ -35,6 +35,8 @@ mod surfaces;
 mod midi;
 mod correction;
 mod panel_monitor;
+mod desktop;
+pub use desktop::Desktop;
 
 pub use slots::{SlotInfo, SlotSource};
 
@@ -82,6 +84,7 @@ pub struct EngineMixer {
     panel: PanelMode,
     panel_only: bool,
     monitor_client: Option<panel_monitor::Client>,
+    desktop: Option<Desktop>,
     taps: Vec<ControlId>,
     /// Plug-in name copied with the COPY modifier / insert menu, pasted into an empty slot.
     clipboard: Option<String>,
@@ -114,6 +117,7 @@ impl EngineMixer {
             panel: PanelMode::Normal,
             panel_only: false,
             monitor_client: None,
+            desktop: None,
             taps: Vec::new(),
             clipboard: None,
             native_load_notice: None,
@@ -248,7 +252,8 @@ impl EngineMixer {
             // The Store and the socket have independently configurable gates.
             self.store.set_engine_writes(false);
             let monitor = self.poll_monitor();
-            return engine || helper || monitor || previous != self.panel;
+            let desktop = self.desktop.as_mut().is_some_and(Desktop::poll);
+            return engine || helper || monitor || desktop || previous != self.panel;
         }
         let midi = self.poll_midi();
         let correction = self.poll_correction();
@@ -1001,7 +1006,14 @@ impl MixerModel for EngineMixer {
 
     fn apply(&mut self, action: &Action) {
         if self.panel_only {
-            self.apply_monitor(action);
+            if let Some(session) = self.desktop.as_ref() {
+                if let Action::Tap(ControlId { control: Control::Desktop(name), strip }) = action
+                    && **strip == session.id() {
+                    session.request(name);
+                }
+            } else {
+                self.apply_monitor(action);
+            }
             return;
         }
         // A read-only probe has no mix to edit. Avoid a local echo of

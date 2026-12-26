@@ -64,6 +64,13 @@ helper, leaves full mixer preferences alone and rejects `--writes`. A stale
 or disconnected observer hides the readings. The normal mixer and its
 artwork remain available without `--panel`.
 
+The Linux desktop launcher can supply `--panel --desktop-session` when it owns
+the audio session. It supplies live session status over stdin and receives
+button requests over stdout. **Desktop** level and mute act on the virtual
+playback device. **MON** displays the separate hardware controls. The launcher
+keeps the session open until you disconnect and confirm that the speakers
+are off. Starting the panel by itself grants no driver access.
+
 During an attended Linux [monitor check](../mixer-engine/PANEL-MONITOR.md),
 use the local port and socket supplied by the supervisor.
 
