@@ -264,7 +264,8 @@ def meter_lines(rows, values):
         if "AltMonSelection" in controls:
             detail.append("ALT=" + label(controls["AltMonSelection"]))
         yield (f"{title:<18} " + " ".join(detail)).rstrip()
-        inputs = list(switches(controls, (("48V", "48V"), ("Pad", "Pad"), ("LowCut", "HPF"),
+        mic = "Mic " if controls.get("IOType") in ("Line", "Hi-Z") or controls.get("HiZ") else ""
+        inputs = list(switches(controls, (("48V", mic + "48V"), ("Pad", mic + "Pad"), ("LowCut", "HPF"),
                                           ("Phase", "Invert"), ("HiZ", "Hi-Z"), ("Stereo", "Link"))))
         if inputs:
             yield "  " + "  ".join(inputs)
@@ -315,7 +316,7 @@ def cmd_panel(conn: Conn, args) -> int:
     if observer:
         conn.send(f"subscribe {pulse}")
         print("Read-only TCP panel. "
-              "48V is the stored MIC flag. Null means unavailable.", file=sys.stderr)
+              "48V and Pad are MIC settings. Null means unavailable.", file=sys.stderr)
     online = "/devices/0/DeviceOnline/value"
     paths = {path for _, _, group in rows for path in group} | {online}
     for path in sorted(paths):
@@ -432,7 +433,7 @@ def cmd_panel(conn: Conn, args) -> int:
 
 OUTPUTS = {"level": "CRMonitorLevel", "hp": "CRMonitorLevel", "mute": "Mute",
            "dim": "DimOn", "mono": "MixToMono"}
-INPUTS = {"direct": "DirectMonitor", "gain": "Gain", "pad": "Pad", "hpf": "LowCut", "phase": "Phase"}
+INPUTS = {"direct": "DirectMonitor", "gain": "Gain", "hpf": "LowCut", "phase": "Phase"}
 KEYS = set(OUTPUTS) | {f"{key}{n}" for key in INPUTS for n in (1, 2)}
 
 
@@ -534,7 +535,7 @@ def runtime_request(conn, tree, args):
 def cmd_monitor(conn: Conn, args) -> int:
     """Discover the live session before sending anything on its private socket."""
     fields = ("PanelReadOnly,DeviceOnline,PanelMonitorOffer,PanelControls,FrontPanelFocus,"
-              "CRMonitorLevel,Mute,DimOn,MixToMono,Gain,Pad,LowCut,Phase,DirectMonitor")
+              "CRMonitorLevel,Mute,DimOn,MixToMono,Gain,LowCut,Phase,DirectMonitor")
     conn.send("get /devices/0?recursive=1&func_id=1&propfilter=" + fields)
     offer = None
     for msg in conn.messages(None, args.timeout):

@@ -520,8 +520,13 @@ An uncertain result after publication invalidates further writes.
   and MONO clear. Both sends default off. Neither changes LINE capture.
 - Mode 2 adds recorder-only checks with MON at muted minimum and both
   sends off. It permits both effect bits, headphone attenuation and
-  single-channel LINE gain, pad, low cut and polarity operations. It
+  single-channel LINE gain, low cut and polarity operations. It
   also permits the recorder owner to prepare a level while muted.
+
+The [Twin MkII hardware manual, page 23](https://media.uaudio.com/support/manuals/hardware/Apollo%20Twin%20MkII%20Hardware%20Manual.pdf#page=23)
+limits PAD to microphone inputs. The panel reports stored MIC settings
+even on LINE. The driver rejects retired PAD operation numbers 10 and 11
+and keeps subsequent operation numbers unchanged.
 
 The runtime interface has software coverage. Hardware results above
 cover the earlier attended controls, with a different command path.

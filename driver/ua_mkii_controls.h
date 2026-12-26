@@ -8,8 +8,8 @@ enum ua_mkii_control {
 	UA_MKII_DIRECT1, UA_MKII_DIRECT2,
 	UA_MKII_HP, UA_MKII_DIM, UA_MKII_MONO,
 	UA_MKII_GAIN1, UA_MKII_GAIN2,
-	UA_MKII_PAD1, UA_MKII_PAD2,
-	UA_MKII_HPF1, UA_MKII_HPF2,
+	/* 10 and 11 are retired. PAD is unavailable on LINE. */
+	UA_MKII_HPF1 = 12, UA_MKII_HPF2,
 	UA_MKII_PHASE1, UA_MKII_PHASE2,
 };
 
@@ -46,10 +46,6 @@ static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value
 		    ua_mkii_preamp_field(ua, batch + 2, ch, UA_PREAMP_PARAM_GAIN_B, value - 10))
 			return -EINVAL;
 		return 3;
-	case UA_MKII_PAD1:
-	case UA_MKII_PAD2:
-		param = UA_PREAMP_PARAM_PAD;
-		break;
 	case UA_MKII_HPF1:
 	case UA_MKII_HPF2:
 		param = UA_PREAMP_PARAM_LOWCUT;
@@ -164,6 +160,7 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 	    !ua->mkii_test || !ua_mkii_duplex || mkii_capture_once || atomic_read(&ua->shutdown))
 		return -EPERM;
 	if (request[0] < UA_MKII_LEVEL || request[0] > UA_MKII_PHASE2 ||
+	    (request[0] > UA_MKII_GAIN2 && request[0] < UA_MKII_HPF1) ||
 	    request[1] < 0 || request[1] > 148 || request[2] <= 0 || request[3] <= 0)
 		return -EINVAL;
 	id = request[0];

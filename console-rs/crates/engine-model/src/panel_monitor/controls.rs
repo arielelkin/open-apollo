@@ -13,7 +13,6 @@ pub enum PanelControl {
     Dim,
     Mono,
     Gain(usize),
-    Pad(usize),
     LowCut(usize),
     Phase(usize),
 }
@@ -23,7 +22,7 @@ use PanelControl::*;
 const KEYS: &[(&str, PanelControl)] = &[
     ("level", Level), ("mute", Mute), ("direct1", Direct(0)), ("direct2", Direct(1)),
     ("hp", Headphones), ("dim", Dim), ("mono", Mono),
-    ("gain1", Gain(0)), ("gain2", Gain(1)), ("pad1", Pad(0)), ("pad2", Pad(1)),
+    ("gain1", Gain(0)), ("gain2", Gain(1)),
     ("hpf1", LowCut(0)), ("hpf2", LowCut(1)), ("phase1", Phase(0)), ("phase2", Phase(1)),
 ];
 
@@ -96,7 +95,6 @@ impl PanelControl {
                 let Value::Number(db) = mixer.panel_value(&preamp(i)?.gain_db())? else { return None };
                 (db.fract() == 0.0 && (10.0..=47.0).contains(db)).then_some(*db as u8)
             }
-            Pad(i) => boolean(preamp(i)?.pad()),
             LowCut(i) => boolean(preamp(i)?.low_cut()),
             Phase(i) => boolean(preamp(i)?.phase()),
         }
@@ -110,7 +108,6 @@ impl PanelControl {
             Dim => Control::MonitorDim,
             Mono => Control::MonitorMono,
             Gain(_) => Control::Preamp("preamp_gain".into()),
-            Pad(_) => Control::Preamp("pad".into()),
             LowCut(_) => Control::Preamp("low_cut".into()),
             Phase(_) => Control::Preamp("phase".into()),
         };
@@ -153,9 +150,9 @@ impl EngineMixer {
         let grants = self.runtime_property()?;
         let (token, key) = capability(grants, kind, self.desktop.is_some())?;
         if client.declined_token.as_deref() == Some(token) { return None; }
-        // A standalone client can use a desktop socket. Pad is specific
+        // A standalone client can use a desktop socket. Low cut is specific
         // to the parked bench, while DIM and MONO are shared.
-        let bench = self.desktop.is_none() && grants.split(' ').any(|name| name == "pad1");
+        let bench = self.desktop.is_none() && grants.split(' ').any(|name| name == "hpf1");
         let (raw, muted) = self.panel_mon()?;
         if raw > 148 { return None; }
         let parked = raw == 0 && muted;
@@ -261,8 +258,19 @@ mod tests {
         let effects = format!("{nonce} level mute dim mono");
         assert_eq!(capability(&effects, Dim, true), Some((nonce, "dim")));
         assert_eq!(capability(&effects, Mono, true), Some((nonce, "mono")));
-        assert!(capability(&format!("{effects} pad1"), Dim, true).is_none());
+        assert!(capability(&format!("{effects} hpf1"), Dim, true).is_none());
         assert!(capability(&format!("{effects} hp"), Mono, true).is_none());
+    }
+
+    #[test]
+    fn stale_pad_grants_invalidate_the_entire_panel_offer() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let bench = format!("{nonce} level mute dim mono hpf1 hpf2 phase1 phase2");
+        assert_eq!(capability(&bench, LowCut(0), false), Some((nonce, "hpf1")));
+        for pad in ["pad1", "pad2"] {
+            assert!(capability(&format!("{bench} {pad}"), LowCut(0), false).is_none());
+            assert!(capability(&format!("{nonce} level {pad}"), Level, true).is_none());
+        }
     }
 
     #[test]

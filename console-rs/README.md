@@ -41,8 +41,9 @@ uaconsole --panel --engine 127.0.0.1:14710
 ```
 
 The green highlight follows the physical encoder. Each input shows its
-source, gain, meter, stored 48 V flag, pad, low cut, polarity (**Ø Inv**)
-and stereo link. The output section shows monitor and headphone level,
+source, gain, meter, 48 V, pad, low cut, polarity (**Ø Inv**) and stereo
+link. On LINE and Hi-Z, **Mic 48 V** and **Mic pad** display the stored
+microphone settings. The output section shows monitor and headphone level,
 monitor mute, dim, mono, talkback and speaker selection. The L/R meters
 measure the monitor path in dBFS. A dash means a reading is unavailable
 or a meter is at its floor.
@@ -71,9 +72,9 @@ only attenuation and mute remain available alongside a bounded clear.
 Return to muted minimum to clear both separately if needed.
 
 A separate bench session can also offer headphone attenuation,
-gain, pad, low cut and polarity. Headphone adjustments can only lower the
+LINE gain, low cut and polarity. Headphone adjustments can only lower the
 level. Gain changes by at most 1 dB per release within the 10–47 dB range.
-Source, phantom power, link, front-panel selection, talkback and ALT are
+Source, phantom power, pad, link, front-panel selection, talkback and ALT are
 readouts. Available controls can change when a physical setting changes.
 
 **Change declined** means the owner did not send the command to the

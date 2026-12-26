@@ -391,7 +391,7 @@ static void live_effect(unsigned int mode, int id)
 	assert(change(id, 2) && !writes);
 	assert(!change(id, 1) && unit.mixer_rb_data[2] == (hp | bit | 136));
 	assert(change(other, 1) && change(other, 0) && change(UA_MKII_LEVEL, 137));
-	assert(change(UA_MKII_HP, 12) && change(UA_MKII_PAD1, 1));
+	assert(change(UA_MKII_HP, 12) && change(UA_MKII_HPF1, 1));
 	assert(!change(id, 0) && unit.mixer_rb_data[2] == (hp | 136));
 	assert(writes == 12 && !sends);
 
@@ -576,7 +576,7 @@ static void controls(void)
 	runtime(2);
 	assert(!change(UA_MKII_DIRECT1, 1));
 	readback();
-	assert(change(UA_MKII_HP, 22) && change(UA_MKII_PAD2, 1));
+	assert(change(UA_MKII_HP, 22) && change(UA_MKII_HPF2, 1));
 	assert(!change(UA_MKII_DIRECT1, 0));
 	readback();
 	assert(!change(UA_MKII_MUTE, 0));
@@ -598,11 +598,15 @@ static void controls(void)
 	assert(accepted[16] == accepted[17]);
 	for (int i = 0; i < 2; i++) {
 		u32 old = rb[0];
+		int before = writes;
 
-		assert(!change(UA_MKII_PAD1 + i, 1) && UA_RB_PREAMP_PAD(rb[0], i));
+		/* Old clients must not turn a PAD command into a different write. */
+		assert(change(10 + i, 1) == -EINVAL && change(10 + i, 0) == -EINVAL);
+		assert(writes == before && rb[0] == old);
+		assert(UA_MKII_HPF1 == 12 && UA_MKII_PHASE1 == 14);
 		assert(!change(UA_MKII_HPF1 + i, 1) && UA_RB_PREAMP_LOWCUT(rb[0], i));
 		assert(!change(UA_MKII_PHASE1 + i, 1) && UA_RB_PREAMP_PHASE(rb[0], i));
-		assert(!change(UA_MKII_PHASE1 + i, 0) && !change(UA_MKII_PAD1 + i, 0));
+		assert(!change(UA_MKII_PHASE1 + i, 0));
 		assert(!change(UA_MKII_HPF1 + i, 0) && rb[0] == old);
 	}
 	runtime(2);
@@ -635,8 +639,8 @@ static void controls(void)
 	assert(!change(UA_MKII_LEVEL, 148));
 	runtime(2);
 	fault = COLLATERAL;
-	assert(change(UA_MKII_PAD2, 1) == -EIO && s->invalid && !s->verified);
-	assert(change(UA_MKII_PAD2, 0));
+	assert(change(UA_MKII_HPF2, 1) == -EIO && s->invalid && !s->verified);
+	assert(change(UA_MKII_HPF2, 0));
 	runtime(1);
 	fault = DROP_WRITE;
 	assert(change(UA_MKII_MUTE, 0) && s->invalid && !s->verified);

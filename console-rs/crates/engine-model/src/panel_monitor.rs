@@ -460,7 +460,7 @@ mod tests {
     #[test]
     fn runtime_needs_matching_readback_and_never_grants_external_verification() {
         let (mut client, sender) = pending();
-        client.pending.as_mut().unwrap().offer.runtime = Some((PanelControl::Pad(0), 1));
+        client.pending.as_mut().unwrap().offer.runtime = Some((PanelControl::LowCut(0), 1));
         assert!(!client.poll(Some((136, false)), Some(5), true));
         sender.send(Receipt::Confirmed).unwrap();
         assert!(!client.poll(Some((136, false)), Some(5), false));

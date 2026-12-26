@@ -359,19 +359,20 @@ async def runtime_console(*, desktop, bench):
             ]
         else:
             lines += [
-                "await text Blue outlines", "hits panel- 15", "text Lower only",
+                "await text Blue outlines", "hits panel- 13", "text Lower only",
                 # A direct send removes the bench grants. A knob that can
                 # only attenuate must be inactive at the minimum level.
                 "click @130,442", "await text Blue outlines", "hits panel- 3",
                 "drag @585,190 0 -45", "notext Checking", "monitor true false -INF",
-                "click @130,442", "await text Blue outlines", "hits panel- 15",
+                "click @130,442", "await text Blue outlines", "hits panel- 13",
                 # Gain changes only once on release. No local echo while dragging.
                 "press @130,170", "move @130,107", "text Target 40 dB", "text 39 dB",
                 "release", "await text Blue outlines", "text 40 dB",
                 "drag @350,170 0 45", "await text Blue outlines", "text 38 dB",
                 "drag @815,190 0 -45", "text -74.0 dB", "notext Checking",
                 "drag @815,190 0 45", "await text Blue outlines", "notext -74.0 dB",
-                "click @180,295", "await text Blue outlines", "text Pad ON",
+                "click @180,295", "notext Checking", "text Mic pad OFF", "notext Mic pad ON",
+                "click @88,295", "notext Checking", "text Mic 48 V OFF", "notext Mic 48 V ON",
                 "click @310,340", "await text Blue outlines", "notext Low cut ON",
                 "click @400,340", "await text Blue outlines", "notext Ø Inv ON",
                 "click @705,376", "await text Blue outlines", "text Dim ON",

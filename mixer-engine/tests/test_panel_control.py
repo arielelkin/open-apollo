@@ -143,7 +143,13 @@ def test_unrequested_effect_stops_bench_but_preserves_desktop_route():
 def test_parked_bench_controls():
     async def run():
         async with running(runtime=True, bench=True) as (session, source, port):
-            assert session.options == control.OPERATIONS
+            assert session.options == tuple(control.OPERATIONS)
+            for ch in ("1", "2"):
+                assert "pad" + ch not in session.options
+                assert control.Change("pad" + ch, 1, 0, 0).expected(source.current) is None
+                bad = await cli(session, port, "--socket", session.path, ch,
+                                "pad", "on", verb="input")
+                assert bad[0] == 2, bad
             for action, target in (("hp", "-80"), ("dim", "on"), ("mono", "on")):
                 await wait(lambda: session.nonce)
                 result = await cli(session, port, action, target)
@@ -152,7 +158,7 @@ def test_parked_bench_controls():
             assert "level" not in session.options and "mute" not in session.options
             assert (await cli(session, port, "hp", "-79"))[0] == 1
             for ch in ("1", "2"):
-                for action, target in (("gain", "38"), ("pad", "on"), ("hpf", "on" if ch == "1" else "off"),
+                for action, target in (("gain", "38"), ("hpf", "on" if ch == "1" else "off"),
                                        ("phase", "on" if ch == "1" else "off")):
                     await wait(lambda: session.nonce)
                     result = await cli(session, port, "--socket", session.path, ch,
@@ -264,13 +270,14 @@ def test_alsa_lease(monkeypatch):
     lib.snd_ctl_elem_value_get_integer64.restype = c.c_longlong
     lib.snd_ctl_elem_value_get_name.restype = c.c_char_p
     with panel_alsa.control(3, source) as write:
-        for index, key in enumerate(control.OPERATIONS):
+        codes = [*range(1, 10), 12, 13, 14, 15]
+        for code, key in zip(codes, control.OPERATIONS, strict=True):
             change = control.Change(key, 1, 2**45, 2**60)
             write(change)
             arg = lib.snd_ctl_elem_write.call_args.args[1]
             assert lib.snd_ctl_elem_value_get_name(arg) == panel_alsa.NAME
             assert [lib.snd_ctl_elem_value_get_integer64(arg, i) for i in range(4)] == [
-                index + 1, 1, 2**45, 2**60]
+                code, 1, 2**45, 2**60]
         source.identity = 2
         with pytest.raises(OSError, match="changed"):
             write(change)

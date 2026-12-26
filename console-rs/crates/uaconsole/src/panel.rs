@@ -99,19 +99,32 @@ fn control_face(ui: &mut Ui, r: Rect, enabled: bool, fill: Rgba) -> Rect {
 
 // Only controls carrying an owner-issued action get a blue outline and a hit.
 // State always follows live readback, including while a request is pending.
-fn switch(ui: &mut Ui, r: Rect, name: &str, state: Option<bool>, on: Rgba, id: Option<rack::ControlId>) {
+fn switch_face(ui: &mut Ui, r: Rect, state: Option<bool>, on: Rgba, enabled: bool) -> (&'static str, Rgba) {
     let (value, tint) = match state {
         Some(true) => ("ON", on),
         Some(false) => ("OFF", DIM),
         None => ("—", DIM),
     };
-    let inner = control_face(ui, r, id.is_some(), BASE);
+    let inner = control_face(ui, r, enabled, BASE);
     if state == Some(true) {
         ui.fill(inner, on.with_alpha(0.13));
     }
+    (value, tint)
+}
+
+fn switch(ui: &mut Ui, r: Rect, name: &str, state: Option<bool>, on: Rgba, id: Option<rack::ControlId>) {
+    let (value, tint) = switch_face(ui, r, state, on, id.is_some());
     label(ui, Rect::new(r.x + 7.0, r.y, r.w - 14.0, r.h), name, 13.0, TEXT, Align::Left);
     label(ui, Rect::new(r.x, r.y, r.w - 7.0, r.h), value, 11.0, tint, Align::Right);
     if let Some(id) = id { ui.hit(r, id, HitKind::Tap); }
+}
+
+// LINE and HI-Z can still report the stored microphone settings.
+fn mic_flag(ui: &mut Ui, r: Rect, name: &str, state: Option<bool>, on: Rgba) {
+    let (value, tint) = switch_face(ui, r, state, on, false);
+    let text = r.inset(4.0, 0.0, 4.0, 0.0);
+    ui.text(name, Ui::plain_style("DejaVu Sans", 11.0, false, TEXT), text, Align::Left);
+    label(ui, text, value, 11.0, tint, Align::Right);
 }
 
 fn input(ui: &mut Ui, mixer: &EngineMixer, index: usize, x: f32, focus: bool) {
@@ -139,8 +152,13 @@ fn input(ui: &mut Ui, mixer: &EngineMixer, index: usize, x: f32, focus: bool) {
     let state = |path: String| mixer.panel_value(&path).and_then(Value::as_bool);
     let cell = |i, j| Rect::new(x + 98.0 * i as f32, 277.0 + 43.0 * j as f32,
                                  if i == 0 { 92.0 } else { 80.0 }, 36.0);
-    switch(ui, cell(0, 0), "48 V", state(p.phantom()), AMBER, None);
-    switch(ui, cell(1, 0), "Pad", state(p.pad()), GREEN, mixer.panel_control(PanelControl::Pad(index)));
+    if source == "MIC" {
+        switch(ui, cell(0, 0), "48 V", state(p.phantom()), AMBER, None);
+        switch(ui, cell(1, 0), "Pad", state(p.pad()), GREEN, None);
+    } else {
+        mic_flag(ui, cell(0, 0), "Mic 48 V", state(p.phantom()), AMBER);
+        mic_flag(ui, cell(1, 0), "Mic pad", state(p.pad()), GREEN);
+    }
     switch(ui, cell(0, 1), "Low cut", state(p.low_cut()), GREEN, mixer.panel_control(PanelControl::LowCut(index)));
     switch(ui, cell(1, 1), "Ø Inv", state(p.phase()), GREEN, mixer.panel_control(PanelControl::Phase(index)));
     switch(ui, Rect::new(x, 363.0, w, 36.0), "Stereo link", state(strip.stereo()), GREEN, None);

@@ -137,13 +137,13 @@ software ceiling and stop audio. Do not rely on the app to limit it.
   both to off before shutdown.
 - Mode 2 adds checks at muted minimum with both sends off. These include
   DIM and MONO at zero, `monitor hp -80`, `input 1 gain 38`,
-  `input 1 pad on`, `input 2 hpf on`
-  and `input 2 phase off`. HP can only go down, with the same absolute
+  `input 2 hpf on` and `input 2 phase off`.
+  HP can only go down, with the same absolute
   target range as MON. Gain moves by 1 dB per change within 10–47 dB.
   Input controls affect the recorded signal. Make these checks away
   from a take. The recorder sequence restores DIM and MONO before
   adjusting HP or preamps. An unrequested effect change stops the run.
-- Physical focus, MIC/LINE, stored 48V, LINK, ALT and talkback have
+- Physical focus, MIC/LINE, stored MIC 48V and PAD, LINK, ALT and talkback have
   readback only. A routing change can end the stereo session. The
   input and MON meters report digital lanes. There is no HP meter.
 

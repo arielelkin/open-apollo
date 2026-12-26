@@ -47,7 +47,7 @@ def control(card, source):
         verify()
         if time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= change.deadline:
             raise OSError("panel change expired")
-        fields = (OPERATIONS.index(change.operation) + 1, change.target,
+        fields = (OPERATIONS[change.operation], change.target,
                   change.generation, change.deadline)
         for index, field in enumerate(fields):
             lib.snd_ctl_elem_value_set_integer64(value, index, c.c_longlong(field))

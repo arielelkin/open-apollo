@@ -11,9 +11,13 @@ import time
 from hardware import monitor_hw_to_tapered
 from panel_monitor import LocalMonitor, _now, _peer_uid, _require
 
-# The order is the private ALSA ABI in driver/ua_mkii_controls.h.
-OPERATIONS = ("level", "mute", "direct1", "direct2", "hp", "dim", "mono", "gain1",
-              "gain2", "pad1", "pad2", "hpf1", "hpf2", "phase1", "phase2")
+# ALSA operation numbers in driver/ua_mkii_controls.h. Retired PAD
+# requests (10 and 11) must never be interpreted as another control.
+OPERATIONS = {
+    "level": 1, "mute": 2, "direct1": 3, "direct2": 4,
+    "hp": 5, "dim": 6, "mono": 7, "gain1": 8, "gain2": 9,
+    "hpf1": 12, "hpf2": 13, "phase1": 14, "phase2": 15,
+}
 ROUTES = ("off", "input1", "input2", "on")
 FIELDS = {"level": "monitor_level_raw", "mute": "monitor_mute", "hp": "hp1_level_raw",
           "dim": "monitor_dim", "mono": "monitor_mono"}
@@ -71,7 +75,7 @@ def capabilities(values, bench, resume=0):
         for i in range(2):
             if values[f"preamp_{i}_gain"] >= 10:
                 options.append(f"gain{i+1}")
-        options += ["pad1", "pad2", "hpf1", "hpf2", "phase1", "phase2"]
+        options += ["hpf1", "hpf2", "phase1", "phase2"]
     elif direct == "off":
         live = 0 < raw <= min(resume, EFFECT_LIMIT)
         if active and (parked or (live and len(active) == 1)):
@@ -91,6 +95,8 @@ class Change:
     def expected(self, values):
         """Return the complete target panel, or None for a no-op/invalid step."""
         key, value = self.operation, self.target
+        if key not in OPERATIONS:
+            return None
         result = values.copy()
         if key in ("level", "hp"):
             field = FIELDS[key]
