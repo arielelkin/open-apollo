@@ -52,6 +52,37 @@ def test_desktop_start_requires_idle_streams(key, monkeypatch):
 
 
 @pytest.mark.parametrize("kind", ["sink", "source"])
+def test_desktop_preflight_uses_local_server_without_changing_devices(tmp_path, monkeypatch, kind):
+    monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
+    import oa_desktop as desktop
+
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(Path, "is_socket", lambda path: path in
+                        (tmp_path / "pulse/native", tmp_path / "pipewire-0"))
+    env = {"XDG_RUNTIME_DIR": str(tmp_path), "PULSE_SERVER": "other", "PIPEWIRE_REMOTE": "other"}
+    session = desktop.Desktop(env=env)
+    headset = dict(name="headset", index=2, mute=False, properties={"object.serial": "8"})
+    state = dict(sinks=[], sources=[], sink_inputs=[], source_outputs=[])
+    state[kind + "s"].append(headset)
+    session.pact = Mock(side_effect=lambda *args: json.dumps(state))
+    assert session.preflight() == {(kind, "headset"): headset}
+    session.pact.assert_called_once_with("-f", "json", "list")
+    assert session.env["PULSE_SERVER"] == "unix:" + str(tmp_path / "pulse/native")
+    assert session.env["PIPEWIRE_REMOTE"] == "pipewire-0"
+    assert session.env["PIPEWIRE_RUNTIME_DIR"] == str(tmp_path)
+    assert env["PULSE_SERVER"] == env["PIPEWIRE_REMOTE"] == "other"
+    with pytest.raises(ValueError, match="stereo session"):
+        session.__enter__()
+    state[kind + "s"].append(dict(headset, index=3))
+    with pytest.raises(RuntimeError, match="ambiguous"):
+        session.preflight()
+    state[kind + "s"][-1]["name"] = desktop.NAMES[kind]
+    with pytest.raises(RuntimeError, match="already published"):
+        session.preflight()
+    assert not session.changed and not session.children
+
+
+@pytest.mark.parametrize("kind", ["sink", "source"])
 def test_desktop_stream_resumes_elsewhere(tmp_path, monkeypatch, kind):
     """A paused stream can keep its old target even after Apollo becomes the default."""
     monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
@@ -917,6 +948,9 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch):
         with player.stdin, capture.open("wb") as out:
             before = wait(lambda: routes(session.snapshot(), True),
                           lambda r: r.keys() == {"oa_monitor", "headset"})
+            early = desktop.Desktop(env=user.env, pactl=session.pactl).preflight()
+            assert ("sink", "headset") in early
+            assert routes(session.snapshot(), True) == before
             with session:
                 for kind, name in desktop.NAMES.items():
                     session.pact("set-default-" + kind, name)

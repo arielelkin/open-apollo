@@ -60,8 +60,8 @@ def defaults(env):
 class Desktop:
     """Publish both devices together and silence alternate destinations before discovery."""
 
-    def __init__(self, folder, *, pactl="pactl", env=None, log=None):
-        self.folder = Path(folder)
+    def __init__(self, folder=None, *, pactl="pactl", env=None, log=None):
+        self.folder = Path(folder) if folder is not None else None
         self.pactl = pactl
         self.env = dict(os.environ if env is None else env)
         self.log = log
@@ -142,21 +142,34 @@ class Desktop:
                                 volume=[v["value"] for v in node["volume"].values()])
         return result
 
-    def __enter__(self):
+    def preflight(self):
+        """Check the local desktop read-only, before the hardware or tunnels start."""
         # Refuse alternate Pulse servers. Muting the wrong desktop would
         # leave the real fallback audible if a tunnel or bridge disappeared.
         runtime = Path(self.env.get("XDG_RUNTIME_DIR", ""))
-        if (os.geteuid() == 0 or not runtime.is_absolute() or runtime.samefile(self.folder)
+        if (os.geteuid() == 0 or not runtime.is_absolute()
+                or (self.folder is not None and runtime.samefile(self.folder))
                 or not (runtime / "pulse/native").is_socket()
                 or not (runtime / "pipewire-0").is_socket()):
             raise ValueError("need a local PipeWire desktop separate from the stereo session")
         self.env.update(PIPEWIRE_REMOTE="pipewire-0", PIPEWIRE_RUNTIME_DIR=str(runtime),
                         PULSE_SERVER="unix:" + str(runtime / "pulse/native"), LC_ALL="C")
         state = self.snapshot()
-        self.original = dict(devices(state))
-        if NAMES.items() & self.original.keys():
-            raise RuntimeError("an Apollo desktop session is already published")
         self.require_idle(state)
+        original = {}
+        for key, node in devices(state):
+            if key in original:
+                raise RuntimeError("ambiguous desktop audio device name")
+            if key in NAMES.items():
+                raise RuntimeError("an Apollo desktop session is already published")
+            original[key] = node
+        return original
+
+    def __enter__(self):
+        if self.folder is None:
+            raise ValueError("publication requires a stereo session")
+        # A check done before driver load cannot authorize a later graph.
+        self.original = self.preflight()
         self.previous = defaults(self.env)
         try:
             for (kind, name), node in self.original.items():

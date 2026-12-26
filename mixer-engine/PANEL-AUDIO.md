@@ -270,6 +270,13 @@ over the session's Unix socket. It requires `pw-cli`, `pw-dump`,
 or configuration files. The extra clock conversion and buffering favor
 music playback over latency-sensitive tracking.
 
+Desktop launchers can call `oa_desktop.Desktop().preflight()` before
+starting the driver. This reads the local server without moving streams
+or changing any default. It requires idle audio, unique device names
+within each direction and no existing Apollo tunnels. Publication repeats
+the check on a fresh snapshot. The current system defaults can be any
+local devices.
+
 1. Prepare the private session as above with a padded recorder on
    MON L/R. Keep speakers and headphones disconnected. Pause playback
    and stop recording on the desktop.
