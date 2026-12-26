@@ -58,6 +58,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `docs/status/PLUGINS.md` and the plug-in UI README.
 
 ### Fixed
+- A failed DSP sample-rate acknowledgement now keeps the input strip
+  clock check closed until a successful send.
 - Plug-in mapper: a plug-in that `vstmain_profiles.KNOWN` describes is mapped by that generator
   when it has no known-good entry; its JUCE structure sent it to the `dspaudioprocessor` one,
   so `--all` could not map Ocean Way Studios.
