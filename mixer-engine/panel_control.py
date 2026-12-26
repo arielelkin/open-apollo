@@ -1,0 +1,235 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Typed local Twin operations. Never route general-purpose mixer SETs here."""
+import asyncio
+from dataclasses import dataclass
+import errno
+import os
+import re
+import secrets
+import time
+
+from hardware import monitor_hw_to_tapered
+from panel_monitor import LocalMonitor, _now, _peer_uid, _require
+
+# The order is the private ALSA ABI in driver/ua_mkii_controls.h.
+OPERATIONS = ("level", "mute", "direct1", "direct2", "hp", "dim", "mono", "gain1",
+              "gain2", "pad1", "pad2", "hpf1", "hpf2", "phase1", "phase2")
+ROUTES = ("off", "input1", "input2", "on")
+FIELDS = {"level": "monitor_level_raw", "mute": "monitor_mute", "hp": "hp1_level_raw",
+          "dim": "monitor_dim", "mono": "monitor_mono"}
+
+
+def capabilities(values, bench, resume=0):
+    """Offer only transitions possible in this sample. The driver rechecks."""
+    raw, muted = values["monitor_level_raw"], values["monitor_mute"]
+    direct = values["direct_monitor"]
+    if (values["front_panel_focus"] != "monitor" or direct not in ROUTES or
+            raw > 148 or values["talkback_active"] or values["altmon_selection"]
+            or values["preamp_0_hiz"]):
+        return ()
+    for i in range(2):
+        p = f"preamp_{i}_"
+        if (not values[p + "micline"] or values[p + "48v"] or values[p + "link"]
+                or values[p + "gain"] > 47):
+            return ()
+    parked = raw == 0 and muted
+    options = []
+    if not values["monitor_dim"] and not values["monitor_mono"]:
+        if bench or not parked:
+            options.append("level")
+        if bench or not muted or raw <= resume:
+            options.append("mute")
+        if parked:
+            options += ["direct1", "direct2"]
+    if bench and parked and direct == "off":
+        if values["hp1_level_raw"]:
+            options.append("hp")
+        options += ["dim", "mono"]
+        for i in range(2):
+            if values[f"preamp_{i}_gain"] >= 10:
+                options.append(f"gain{i+1}")
+        options += ["pad1", "pad2", "hpf1", "hpf2", "phase1", "phase2"]
+    return tuple(options)
+
+
+@dataclass(frozen=True)
+class Change:
+    operation: str
+    target: int
+    generation: int
+    deadline: int
+
+    def expected(self, values):
+        """Return the complete target panel, or None for a no-op/invalid step."""
+        key, value = self.operation, self.target
+        result = values.copy()
+        if key in ("level", "hp"):
+            field = FIELDS[key]
+            if value > 148 or value > values[field] + 12 or (key == "hp" and value >= values[field]):
+                return None
+            result[field] = value
+            result[field.removesuffix("raw") + "tapered"] = monitor_hw_to_tapered(value)
+        elif key.startswith("gain"):
+            field = f"preamp_{int(key[-1])-1}_gain"
+            if not 10 <= value <= 47 or abs(values[field] - value) != 1:
+                return None
+            result[field] = value
+        elif value not in (0, 1):
+            return None
+        elif key.startswith("direct"):
+            mask = ROUTES.index(values["direct_monitor"])
+            bit = 1 << (int(key[-1]) - 1)
+            result["direct_monitor"] = ROUTES[mask | bit if value else mask & ~bit]
+        elif key in FIELDS:
+            result[FIELDS[key]] = bool(value)
+        else:
+            switch = "lowcut" if key.startswith("hpf") else key[:-1]
+            result[f"preamp_{int(key[-1])-1}_{switch}"] = bool(value)
+        return result if result != values else None
+
+
+class PanelControls(LocalMonitor):
+    """One command in flight. Any ambiguous write revokes the whole session."""
+
+    property_path = "/devices/0/PanelControls"
+
+    def __init__(self, observer, path, *, bench=False):
+        super().__init__(observer, path)
+        self.bench = bench
+        self.write = None
+        self.stamp = self.count = 0
+        self.options = ()
+        self.nonce = ""
+        self.previous = self.target = None
+        self.moved = self.mismatch = False
+        self.route = "off"
+        self.unmuted_at_zero = False
+        self.resume = self.generation = 0
+
+    def accepts_route(self, direct, parked):
+        if self.busy and self.target["direct_monitor"] != self.route:
+            return parked and direct in (self.route, "changing", self.target["direct_monitor"])
+        return direct == self.route
+
+    def activate(self, write):
+        """Called only after both streams are running and their owners checked."""
+        _require(not self.invalid and self.write is None, "control session unavailable")
+        self.write = write
+
+    def _advertise(self, options):
+        self.generation = self.observer.source.generation
+        self.options = options
+        self.nonce = secrets.token_hex(16) if options else ""
+        self.observer._push_to_clients(self.property_path, " ".join((self.nonce, *options)))
+
+    def sample(self, values):
+        now = _now()
+        self.count += 1
+        raw = values["monitor_level_raw"]
+        if self.write and not values["monitor_mute"]:
+            self.unmuted_at_zero |= raw == 0
+            if self.unmuted_at_zero:
+                self.resume = raw
+        else:
+            self.resume = min(self.resume, raw)
+        if self.busy:
+            if now - self.stamp >= .5:
+                self.mismatch = True
+            if values == self.target:
+                self.moved = True
+            elif self.moved or (values != self.previous and not (
+                    self.target["direct_monitor"] != self.previous["direct_monitor"]
+                    and values == dict(self.previous, direct_monitor="changing"))):
+                self.mismatch = True
+        elif self.write and not self.invalid:
+            options = capabilities(values, self.bench, self.resume)
+            if (self.options != options or self.previous != values or
+                    now - self.stamp >= .5):
+                self.previous = values.copy()
+                self._advertise(options)
+        self.stamp = now
+
+    def _live(self):
+        return (not self.invalid and not self.observer.closing and
+                self.server.is_serving() and 0 <= _now() - self.stamp < .5)
+
+    async def _accept(self, reader, writer):
+        self.peers.add(writer)
+        try:
+            if _peer_uid(writer) != os.getuid() or len(self.peers) > 4:
+                return
+            nonce = self.nonce
+            line = await asyncio.wait_for(reader.readuntil(b"\n"), .5)
+            if await asyncio.wait_for(reader.read(1), .5):
+                return
+            match = re.fullmatch(rb"([0-9a-f]{32}) ([a-z0-9]+) (0|[1-9][0-9]{0,2})\n", line)
+            if not match:
+                return
+            key, value = match[2].decode(), int(match[3])
+            if (match[1].decode() != nonce or nonce != self.nonce or self.busy or
+                    not self._live() or key not in self.options):
+                await self._decline(writer, line)
+                return
+            deadline = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 3_000_000_000
+            change = Change(key, value, self.generation, deadline)
+            target = change.expected(self.previous)
+            if target is None or (not self.bench and key == "level" and
+                                  self.previous["monitor_mute"] and value > self.previous["monitor_level_raw"]):
+                self._advertise(self.options)
+                await self._decline(writer, line)
+                return
+            await self._apply(change, target, writer, line)
+        except (OSError, EOFError, asyncio.LimitOverrunError, asyncio.TimeoutError):
+            pass
+        finally:
+            self.peers.discard(writer)
+            writer.close()
+
+    @staticmethod
+    async def _decline(writer, line):
+        writer.write(b"declined " + line)
+        await asyncio.wait_for(writer.drain(), .5)
+
+    async def _apply(self, change, target, writer, line):
+        self.busy = True
+        self.idle.clear()
+        self.target = target
+        self.moved = self.mismatch = False
+        confirmed = False
+        try:
+            # Withdraw immediately, before yielding to a competing client.
+            self._advertise(())
+            # The hardware call may sleep through several DSP service ticks.
+            # The observer and both audio heartbeat loops must keep running.
+            try:
+                await asyncio.to_thread(self.write, change)
+            except OSError as error:
+                # The driver reserves ESTALE for refusal before publication.
+                # A stale snapshot never authorizes a retry.
+                if error.errno != errno.ESTALE:
+                    raise
+                confirmed = True
+                await self._decline(writer, line)
+                return
+            limit = _now() + .6
+            while not self.moved and self._live() and _now() < limit:
+                await asyncio.sleep(.01)
+            end = self.count + 2
+            while self.count < end and self._live() and _now() < limit:
+                await asyncio.sleep(.01)
+            if (not self._live() or self.mismatch or self.count < end or not self.moved or
+                    self.observer.last_panel != target or _now() >= limit):
+                return
+            self.route = target["direct_monitor"]
+            writer.write(b"applied " + line)
+            await asyncio.wait_for(writer.drain(), .5)
+            confirmed = True
+            # A stateless CLI can issue its next command as soon as it
+            # receives EOF. Publish the confirmed state before closing.
+            if self._live() and self.observer.last_panel == target and not self.mismatch:
+                self.previous = target
+                self._advertise(capabilities(target, self.bench, self.resume))
+        finally:
+            self.invalid |= not confirmed
+            self.busy = False
+            self.idle.set()

@@ -73,18 +73,25 @@ def require(condition, reason):
         raise ValueError(reason)
 
 
-def validate_panel(state, initial=False, *, h5=False):
+def validate_panel(state, initial=False, *, h5=False, controls=None):
     direct = state.get("direct_monitor")
     parked = state["monitor_mute"] and state["monitor_level_raw"] == 0
-    require(direct == "off" or (h5 and not initial and
-            (direct in ("on", "input1", "input2") or (direct == "changing" and parked))),
-            "unexpected direct monitoring state")
+    if controls and not initial:
+        require(not controls.invalid, "unconfirmed panel change, check hardware before disconnecting")
+        require(controls.accepts_route(direct, parked), "unexpected direct monitoring change")
+    else:
+        require(direct == "off" or (h5 and not initial and
+                (direct in ("on", "input1", "input2") or (direct == "changing" and parked))),
+                "unexpected direct monitoring state")
     for i in range(2):
         k = f"preamp_{i}_"
         require(state[k + "micline"] and not state[k + "48v"] and not state[k + "link"],
                 "select both rear LINE inputs with stored phantom and LINK off")
-    require(not any(state[k] for k in ("preamp_0_hiz", "altmon_selection", "monitor_dim",
-                                        "monitor_mono", "talkback_active")), "unexpected routing")
+    require(not any(state[k] for k in ("preamp_0_hiz", "altmon_selection", "talkback_active")),
+            "unexpected routing")
+    if state["monitor_dim"] or state["monitor_mono"]:
+        require(not initial and controls and controls.bench and parked and direct == "off",
+                "unexpected DIM or MONO")
     require(state["monitor_level_raw"] <= 148, "monitor exceeds the checked range")
     if initial:
         require(parked, "start muted at minimum")
@@ -96,11 +103,19 @@ def require_fresh(source):
     require(0 <= time.monotonic() - source.last <= 1, "stale panel readback")
 
 
-def device_config(observer, card, h5=False):
+def device_config(observer, card, h5=False, controls=None):
     from panel_readback import ASOUND, PARAMETER
     require(os.geteuid() != 0, "run the stereo session as your desktop user")
     require(observer.source.binding() == observer.source.identity, "panel device changed")
-    for option, expected in (("mkii_duplex", "Y"), ("mkii_monitor_test", "Y" if h5 else "N"),
+    # Earlier read-only drivers have no mkii_controls parameter.
+    expected_mode = "0" if controls is None else "2" if h5 else "1"
+    try:
+        mode = PARAMETER.with_name("mkii_controls").read_text().strip()
+    except FileNotFoundError:
+        mode = "0"
+    require(mode == expected_mode, f"need mkii_controls={expected_mode} for this session")
+    supervised = h5 and controls is None
+    for option, expected in (("mkii_duplex", "Y"), ("mkii_monitor_test", "Y" if supervised else "N"),
                              ("pcm_live_start", "Y")):
         require(PARAMETER.with_name(option).read_text().strip() == expected,
                 f"need {option}={expected} on a prepared MkII DUO")
@@ -499,7 +514,26 @@ def check_owner(owner, fd=0):
         require(os.isatty(fd) and os.tcgetpgrp(fd) == os.getpgrp(), "need a foreground terminal")
 
 
-async def run(observer, card, pipewire_prefix=None, owner="terminal"):
+async def run(observer, card, pipewire_prefix=None, owner="terminal", monitor_socket=None):
+    if monitor_socket is None:
+        return await _run(observer, card, pipewire_prefix, owner)
+    from panel_control import PanelControls
+
+    # As in the attended test, create the private listener before exposing
+    # the observer. Hold the ALSA handle until every in-flight call drains.
+    if not monitor_socket.parent.exists():
+        root = monitor_socket.parent.parent
+        require(root.is_absolute() and root.resolve(strict=True) == root
+                and root.stat().st_uid == os.geteuid()
+                and stat.S_IMODE(root.stat().st_mode) == 0o700 and os.geteuid(),
+                "create the socket directory inside your private runtime directory")
+        monitor_socket.parent.mkdir(mode=0o700)
+    with ExitStack() as lease:
+        async with PanelControls(observer, monitor_socket, bench=owner == "h5") as controls:
+            await _run(observer, card, pipewire_prefix, owner, controls, lease)
+
+
+async def _run(observer, card, pipewire_prefix, owner, controls=None, lease=None):
     """The panel owns the lifetime of the two ephemeral audio endpoints."""
     announced = False
     failure = None
@@ -508,7 +542,7 @@ async def run(observer, card, pipewire_prefix=None, owner="terminal"):
     def guard(state):
         nonlocal failure
         try:
-            validate_panel(state, initial=not announced, h5=h5)
+            validate_panel(state, initial=not announced, h5=h5, controls=controls)
         except ValueError as exc:
             failure = exc
             raise
@@ -528,6 +562,8 @@ async def run(observer, card, pipewire_prefix=None, owner="terminal"):
         nonlocal announced
         check()
         announced = True
+        if controls is not None:
+            controls.activate(dispatch)
         if owner == "desktop":
             print("Stereo session ready for desktop audio.", flush=True)
             return
@@ -545,6 +581,16 @@ async def run(observer, card, pipewire_prefix=None, owner="terminal"):
         else:
             print(f"Run {command} {directory} PROGRAM [ARGS ...]", flush=True)
 
+    def dispatch(change):
+        # A queued worker can wake after the supervisor exited. Recheck
+        # ownership before entering the bounded ALSA transaction.
+        try:
+            check_owner(owner)
+            require(not controls.invalid and not observer.closing, "panel unavailable")
+        except (OSError, ValueError) as error:
+            raise OSError("panel owner disconnected") from error
+        write(change)
+
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
     require(runtime.is_absolute() and runtime.stat().st_uid == os.geteuid()
             and stat.S_IMODE(runtime.stat().st_mode) == 0o700 and os.geteuid(),
@@ -558,11 +604,17 @@ async def run(observer, card, pipewire_prefix=None, owner="terminal"):
                 raise ValueError("panel observer stopped")
             await asyncio.sleep(.05)
         check()
-        device_config(observer, card, h5)
+        device_config(observer, card, h5, controls)
+        if controls is not None:
+            import panel_alsa
+            write = lease.enter_context(panel_alsa.control(card, observer.source))
         with tempfile.TemporaryDirectory(prefix="oa-stereo-", dir=runtime.resolve(strict=True)) as name:
-            await serve(Path(name), lambda: device_config(observer, card, h5), check, announce,
+            await serve(Path(name), lambda: device_config(observer, card, h5, controls),
+                        check, announce,
                         card=card, pipewire_prefix=pipewire_prefix)
     finally:
+        if controls is not None:
+            controls.close()
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)

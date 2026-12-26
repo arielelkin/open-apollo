@@ -12,6 +12,7 @@ if str(ENGINE_DIR) not in sys.path:
     sys.path.insert(0, str(ENGINE_DIR))
 
 import panel_monitor as mon
+from panel_control import PanelControls
 from panel_readback import decode
 from ua_mixer_daemon import PanelObserver
 
@@ -24,10 +25,19 @@ class Panel:
     stalled = False
     gain = 39
     direct = "off"
+    generation = 0
+    applied = None
+
+    def write(self, change):
+        self.applied = change.expected(self.current)
+        assert self.applied is not None
+        self.direct = self.applied["direct_monitor"]
+        self.state = self.applied["monitor_level_raw"], self.applied["monitor_mute"]
 
     def poll(self):
         if self.stalled:
             return None
+        self.generation += 1
         raw, mute = self.state
         _, sample, meters = decode(f"""headphone_focus monitor
 selected_input 0
@@ -42,6 +52,9 @@ input 1 line 1 phantom 0 gain {self.gain} hiz1 0
 switches 2 pad 0 lowcut 1 phase 1 link 0
 input 2 line 1 phantom 0 gain 39 hiz1 0
 """)
+        if self.applied:
+            sample.update(self.applied)
+        self.current = sample
         return sample, meters
 
 
@@ -53,15 +66,19 @@ async def wait(fn):
 
 
 @asynccontextmanager
-async def running(*, direct=False):
+async def running(*, direct=False, runtime=False, bench=False):
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp).resolve()
         source = Panel()
-        if direct:
+        if direct or runtime:
             source.state = (0, True)
         observer = PanelObserver(source, 0, folder)
         path = folder / "mon.sock"
-        async with mon.MonitorSession(observer, path, direct=direct) as session:
+        control = (PanelControls(observer, path, bench=bench) if runtime else
+                   mon.MonitorSession(observer, path, direct=direct))
+        async with control as session:
+            if runtime:
+                session.activate(source.write)
             assert stat.S_IMODE(path.stat().st_mode) == 0o600
             task = asyncio.create_task(observer.observe())
             source.observer_task = task

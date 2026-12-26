@@ -61,3 +61,100 @@ transition. Access control comes from the socket permissions and peer UID.
 
 The in-process interface supplies no hardware callback by default.
 The driver independently restricts [which transitions are possible](../driver/TWIN-MKII.md#attended-monitor-check-during-duplex).
+
+## Local panel controls
+
+The separate opt-in ALSA path supports repeated, absolute changes in a
+[prepared stereo session](PANEL-AUDIO.md). **This path has software tests
+only.** The earlier [hardware results](PANEL-AUDIO.md#what-ran-on-hardware)
+cover the attended test above. Until independently checked, use only a
+padded recorder on MON L/R. Keep speakers and headphones disconnected.
+MON mute does not guarantee silence at the headphone jack.
+
+The daemon checks the driver mode before opening audio. Both active modes
+require the isolated Twin MkII DUO, `mkii_duplex=1`, `mixer_mailbox=1`,
+`mkii_monitor_test=0` and an explicit `--monitor-socket PATH`. The usual
+`--observe-panel` command always stays read-only.
+
+| Driver parameter | Stereo session owner | Available operations |
+|---|---|---|
+| `mkii_controls=0` (default) | Any existing owner, no runtime socket | No ALSA panel writes. The separate attended test requires its original gate. |
+| `mkii_controls=1` | Foreground terminal or desktop supervisor | MON level, mute and both input monitor sends |
+| `mkii_controls=2` | H5 supervisor with lifetime pipe | The same controls plus the parked bench checks below |
+
+Use a private directory owned by the desktop user, mode 0700. The socket
+is mode 0600. A pre-existing socket blocks startup. After preparing the
+card for mode 1, an attended foreground session can use
+
+```sh
+SOCKET="$XDG_RUNTIME_DIR/open-apollo/monitor.sock"
+python3 mixer-engine/ua_mixer_daemon.py --stereo-session "$CARD" --monitor-socket "$SOCKET"
+```
+
+Open Console with `uaconsole --panel --monitor-socket "$SOCKET"` or use
+the CLI. Both clients read the same live control list. The CLI defaults
+to the socket shown above for `monitor` and `input`. Pass `--socket PATH`
+after either command if the supervisor selected a different path.
+The default TCP port for all CLI commands is 4710. Specify `--port 4711`
+for a daemon on the former alternate client port.
+
+```sh
+python3 tools/oa-daemon-client.py panel --observer --meters
+python3 tools/oa-daemon-client.py monitor mute off
+python3 tools/oa-daemon-client.py monitor level -90
+python3 tools/oa-daemon-client.py monitor mute on
+python3 tools/oa-daemon-client.py monitor level -96
+python3 tools/oa-daemon-client.py input 1 direct on
+python3 tools/oa-daemon-client.py direct --input 1 status
+python3 tools/oa-daemon-client.py input 1 direct off
+```
+
+Select MON on the hardware. Start muted at minimum, both inputs on LINE
+with gains at or below 47 dB, both stored phantom flags off and no Hi-Z,
+LINK, ALT, DIM, MONO or talkback. The physical knob can exceed the
+software ceiling and stop audio. Do not rely on the app to limit it.
+
+- MON accepts half-dB steps from −96 to −22 dB. A single change can raise
+  it by at most 6 dB. Mode 1 requires the first unmute at minimum, prevents
+  raising MON while muted and allows restoring a previously observed
+  unmuted level or a quieter setting.
+- Change one input monitor at a time with MON muted at minimum. Both
+  sends start off. They leave the LINE capture route intact. Return
+  both to off before shutdown.
+- Mode 2 requires MON muted at minimum and both sends off for every
+  extra control. Examples are `monitor hp -80`, `monitor dim on`,
+  `monitor mono off`, `input 1 gain 38`, `input 1 pad on`, `input 2 hpf on`
+  and `input 2 phase off`. HP can only go down, with the same absolute
+  target range as MON. Gain moves by 1 dB per change within 10–47 dB.
+  Input controls affect the recorded signal. Make these checks away
+  from a take. Clear DIM and MONO before operating MON or either send.
+- Physical focus, MIC/LINE, stored 48V, LINK, ALT and talkback have
+  readback only. A routing change can end the stereo session. The
+  input and MON meters report digital lanes. There is no HP meter.
+
+### Confirmation and failure
+
+The daemon locks one volatile ALSA CARD element, `Twin MkII Panel Request`,
+during the temporary device grant. It holds that handle until all work
+drains. Each request supplies four signed 64-bit integers in order,
+the operation from `driver/ua_mkii_controls.h`, absolute target, observed
+panel generation and a short CLOCK_BOOTTIME deadline in nanoseconds.
+The kernel compares the observed generation with the last panel change
+and fences each publication against PCM stop and clock changes. Gain
+uses the existing A/B/C batch. The device reports only GainC.
+
+TCP stays read-only. The `PanelControls` property contains a single-use
+identifier followed by the available operations. Its identifier stays
+stable during an unchanged live sample stream. A change, gap or competing
+request invalidates the old identifier. The same-UID socket accepts
+one line containing the identifier, operation and integer target separated
+by spaces, then a write half-close. Levels use `192 + 2 × dB`, gain uses
+whole dB and switches use 0 or 1.
+
+An exact `applied` reply followed by the original line and EOF confirms
+driver acknowledgement and matching readbacks. The CLI also checks the
+native value. This does not measure the analog output. An exact
+`declined` reply means no command was dispatched. Check the current
+state before issuing a new request. An ambiguous write ends control
+access. Stop, keep speakers and headphones disconnected and inspect the
+panel and driver before teardown. Do not retry an unconfirmed change.

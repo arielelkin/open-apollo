@@ -7,6 +7,7 @@ device, path, value or command to the supervisor. The TCP tree stays
 read-only. A nonce binds each local request to the exact offer it saw.
 """
 import asyncio
+import errno
 import os
 import secrets
 import signal
@@ -72,38 +73,19 @@ async def run_supervised(main):
         signal.signal(signal.SIGINT, previous)
 
 
-class MonitorSession:
-    """One local session. Call step() from the observer's event loop.
+class LocalMonitor:
+    """One same-UID listener, installed before the read-only observer starts."""
 
-    Each invocation waits for a CLI or Console request. The supervisor's
-    async callback verify(index, authorize) rechecks the rig, calls
-    authorize() once immediately before dispatch, supplies its own short
-    device deadline, and returns True only after independent proof.
-    A failed or cancelled step ends the session even if no reply arrived.
-    Cancellation is requested after ten seconds. The callback must drain
-    work outside the event loop before propagating cancellation. A late
-    result cannot authorize success even if cleanup outlasts the timeout.
-    """
-
-    def __init__(self, observer, path, *, direct=False):
+    def __init__(self, observer, path):
         self.observer = observer
         self.path = path
-        self.states = DIRECT if direct else STATES
-        self.index = 0
         self.server = None
         self.armed = None
-        self.offer = ""
         self.peers = set()
-        self.stamp = 0
-        self.count = 0
-        self.reference = None
-        self.actual = None
         self.invalid = False
         self.busy = False
         self.idle = asyncio.Event()
         self.idle.set()
-        self.dispatched = False
-        self.moved = False
 
     async def __aenter__(self):
         st = self.path.parent.lstat()
@@ -119,7 +101,13 @@ class MonitorSession:
         sock = socket.socket(socket.AF_UNIX)
         self.inode = None
         try:
-            sock.bind(str(self.path))
+            try:
+                sock.bind(str(self.path))
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE:
+                    raise
+                raise OSError(error.errno, "Panel path in use. Remove a stale socket only "
+                              "after confirming no session is running", str(self.path)) from error
             self.inode = self.path.lstat().st_ino
             os.chmod(self.path, 0o600)
             # We own cleanup even on 3.13+, after any active proof drains.
@@ -127,8 +115,8 @@ class MonitorSession:
             self.server = await asyncio.start_unix_server(
                 self._accept, sock=sock, limit=96, backlog=4, start_serving=False, **cleanup)
             await self.server.start_serving()
-            o.state.add_runtime_property(OFFER, {"type": "string", "value": "", "readonly": True})
-            o.state.get_prop_dict(OFFER)["panel_control"] = True
+            o.state.add_runtime_property(self.property_path, {"type": "string", "value": "", "readonly": True})
+            o.state.get_prop_dict(self.property_path)["panel_control"] = True
             o.monitor = self
         except BaseException:
             self.close()
@@ -171,6 +159,34 @@ class MonitorSession:
                 self.path.unlink()
         except FileNotFoundError:
             pass
+
+
+class MonitorSession(LocalMonitor):
+    """One local session. Call step() from the observer's event loop.
+
+    Each invocation waits for a CLI or Console request. The supervisor's
+    async callback verify(index, authorize) rechecks the rig, calls
+    authorize() once immediately before dispatch, supplies its own short
+    device deadline, and returns True only after independent proof.
+    A failed or cancelled step ends the session even if no reply arrived.
+    Cancellation is requested after ten seconds. The callback must drain
+    work outside the event loop before propagating cancellation. A late
+    result cannot authorize success even if cleanup outlasts the timeout.
+    """
+
+    property_path = OFFER
+
+    def __init__(self, observer, path, *, direct=False):
+        super().__init__(observer, path)
+        self.states = DIRECT if direct else STATES
+        self.index = 0
+        self.offer = ""
+        self.stamp = 0
+        self.count = 0
+        self.reference = None
+        self.actual = None
+        self.dispatched = False
+        self.moved = False
 
     def sample(self, values):
         """One advancing driver readback. Latch even transient changes."""

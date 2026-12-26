@@ -19,11 +19,13 @@ for the driver readback and independent recorder checks.
 The default owner is a foreground terminal. A desktop supervisor may
 use `--stereo-owner desktop` and hold the write end of an empty pipe to
 the daemon's standard input. Disconnecting the parent ends the session.
-Both modes require the driver's MON command gate disabled and direct
-monitoring off throughout.
+With the default `mkii_controls=0`, both modes require the driver’s MON
+command gate disabled and direct monitoring off throughout. The separate
+[local controls](PANEL-MONITOR.md#local-panel-controls) require an
+explicit driver mode and a private socket. They have software tests only.
 
 Only `--stereo-owner h5` accepts a prepared attended session with the
-MON gate enabled. It requires a supervisor lifetime pipe, direct monitoring
+original `mkii_monitor_test` gate enabled. It requires a supervisor lifetime pipe, direct monitoring
 off at startup and a padded recorder as the only load. It gives the
 audio server no device write privileges. The local supervisor uses
 `panel_monitor.MonitorSession(..., direct=True)` to offer one switch on

@@ -280,6 +280,18 @@ def test_device_checks(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="monitor_test"):
         audio.device_config(observer, 5)
     flag.write_text("N")
+    modes = tmp_path / "mkii_controls"
+    modes.write_text("1")
+    with pytest.raises(ValueError, match="mkii_controls"):
+        audio.device_config(observer, 5)
+    assert audio.device_config(observer, 5, controls=object()) == config
+    with pytest.raises(ValueError, match="mkii_controls"):
+        audio.device_config(observer, 5, True, object())
+    modes.write_text("2")
+    with pytest.raises(ValueError, match="mkii_controls"):
+        audio.device_config(observer, 5, controls=object())
+    assert audio.device_config(observer, 5, True, object()) == config
+    modes.write_text("0")
     (proc / "io_map").write_text(MAP.read_text().replace("48000", "44100"))
     with pytest.raises(ValueError, match="channel map"):
         audio.device_config(observer, 5)
@@ -350,7 +362,7 @@ def test_private_pipewire_requires_stereo_session(tmp_path, monkeypatch):
     observe.assert_not_called()
     monkeypatch.setattr(sys, "argv", argv + ["--stereo-session", "3", "--port", "4820"])
     daemon.main()
-    observe.assert_called_once_with(3, 4820, True, tmp_path, "terminal")
+    observe.assert_called_once_with(3, 4820, True, tmp_path, "terminal", None)
 
 
 def pipewire_install(root, libdir):

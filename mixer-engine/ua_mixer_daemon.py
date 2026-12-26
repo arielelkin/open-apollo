@@ -4985,7 +4985,8 @@ class PanelObserver(MixerDaemon):
             await asyncio.gather(server_task, return_exceptions=True)
 
 
-async def _run_panel_observer(observer, audio_card=None, pipewire_prefix=None, owner="terminal"):
+async def _run_panel_observer(observer, audio_card=None, pipewire_prefix=None, owner="terminal",
+                              monitor_socket=None):
     """Stop through observe's cleanup path on a service manager's SIGTERM."""
     import signal
 
@@ -4994,7 +4995,8 @@ async def _run_panel_observer(observer, audio_card=None, pipewire_prefix=None, o
         task = asyncio.create_task(observer.observe())
     else:
         import panel_audio
-        task = asyncio.create_task(panel_audio.run(observer, audio_card, pipewire_prefix, owner))
+        task = asyncio.create_task(panel_audio.run(
+            observer, audio_card, pipewire_prefix, owner, monitor_socket))
 
     stopping = False
 
@@ -5018,14 +5020,16 @@ async def _run_panel_observer(observer, audio_card=None, pipewire_prefix=None, o
             loop.remove_signal_handler(sig)
 
 
-def observe_panel(card, port, stereo=False, pipewire_prefix=None, owner="terminal"):
+def observe_panel(card, port, stereo=False, pipewire_prefix=None, owner="terminal",
+                  monitor_socket=None):
     import tempfile
     from panel_readback import Panel
 
     with tempfile.TemporaryDirectory(prefix="oa-observer-") as tmp:
         observer = PanelObserver(Panel(card), port, Path(tmp))
-        log.warning("Read-only panel observer. Mixer defaults and DSP meters are unverified.")
-        asyncio.run(_run_panel_observer(observer, card if stereo else None, pipewire_prefix, owner))
+        log.warning("Read-only TCP panel. Mixer defaults and DSP meters are unverified.")
+        asyncio.run(_run_panel_observer(observer, card if stereo else None, pipewire_prefix,
+                                        owner, monitor_socket))
 
 
 def main():
@@ -5077,6 +5081,8 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
                                     "Twin MkII DUO. H5 only, no speakers or headphones")
     parser.add_argument("--stereo-pipewire-prefix", type=Path, metavar="DIR",
                         help="Use a trusted local PipeWire install for the private stereo server")
+    parser.add_argument("--monitor-socket", type=Path, metavar="PATH",
+                        help="Enable typed local controls for an opted-in stereo driver")
     parser.add_argument("--stereo-owner", choices=("terminal", "desktop", "h5"),
                         help="Foreground terminal (default), or a supervisor with a lifetime pipe "
                              "for desktop audio or the attended H5 monitor gate")
@@ -5169,6 +5175,8 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
                         help="Read-only factory .fxp/.uadchannel directory")
     args = parser.parse_args()
     stereo = args.stereo_session is not None
+    if args.monitor_socket and (not stereo or not args.monitor_socket.is_absolute()):
+        parser.error("--monitor-socket requires --stereo-session and an absolute socket path")
     if args.stereo_owner and not stereo:
         parser.error("--stereo-owner requires --stereo-session")
     if args.stereo_pipewire_prefix is not None and not stereo:
@@ -5181,8 +5189,8 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
             parser.error("invalid observer port")
         try:
             observe_panel(card, args.port or DEFAULT_PORT, stereo, args.stereo_pipewire_prefix,
-                          args.stereo_owner or "terminal")
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
+                          args.stereo_owner or "terminal", args.monitor_socket)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             parser.exit(1, f"Panel unavailable ({error})\n")
         except KeyboardInterrupt:
             pass

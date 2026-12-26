@@ -58,6 +58,23 @@ def run(client, server, *argv):
                         *argv])
 
 
+@pytest.mark.parametrize("command", [("get", "/a"), ("set", "/a", "1"), ("watch", "/a")])
+def test_default_and_alternate_ports(client, monkeypatch, command):
+    seen = []
+
+    def connect(host, port, timeout):
+        seen.append(port)
+        raise OSError("offline")
+
+    monkeypatch.setattr(client, "Conn", connect)
+    monkeypatch.delenv("OA_DAEMON_PORT", raising=False)
+    assert client.main(command) == 2
+    monkeypatch.setenv("OA_DAEMON_PORT", "4711")
+    assert client.main(command) == 2
+    assert client.main(("--port", "4810", *command)) == 2
+    assert seen == [4710, 4711, 4810]
+
+
 @pytest.mark.parametrize("operation,reply,success", [
     ("status", "off", True), ("off", "off", True), ("on", "on", True),
     ("status", "unknown", False), ("on", "off", False), ("off", "changing", False)])

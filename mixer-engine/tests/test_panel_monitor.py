@@ -314,7 +314,7 @@ def test_socket_startup_cleanup(tmp_path, monkeypatch):
         path = folder / "mon.sock"
         observer = PanelObserver(Panel(), 0, folder)
         path.write_text("already exists")
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="confirming no session is running"):
             async with mon.MonitorSession(observer, path):
                 pytest.fail("overwrote a file")
         assert path.read_text() == "already exists"

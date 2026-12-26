@@ -4,6 +4,9 @@
     oa-daemon-client.py panel [--watch] [--json]    list preamps and monitor levels (port 4710)
     oa-daemon-client.py panel --meters --watch       display input and output bars
     oa-daemon-client.py direct [--input N] [status|on|off]   input monitoring for this session
+    oa-daemon-client.py monitor level -28          local MON level in dB
+    oa-daemon-client.py monitor mute on            local MON mute
+    oa-daemon-client.py input 1 direct off         local input 1 monitoring
     oa-daemon-client.py monitor --socket PATH level DB   accept a supervised MON level
     oa-daemon-client.py monitor --socket PATH mute on    accept a supervised MON mute
     oa-daemon-client.py audio [--jack-libdir LIB] DIR PROGRAM [ARGS ...]   private stereo I/O
@@ -21,8 +24,7 @@ Examples:
 The daemon speaks NUL-terminated messages: commands are text
 ("set <path> <value>"), replies and pushes are JSON {"path":..., "data":...}.
 Host and port: --host/--port, or OA_DAEMON_HOST / OA_DAEMON_PORT; the
-default port for get/set/watch is 4711 (the daemon itself defaults to 4710 for /dev/ua_apollo0;
-pass --port 4710 for a stock start).  A second Apollo is 100 higher per index.
+default is 4710 for /dev/ua_apollo0. A second Apollo is 100 higher per index.
 
 VALUE is sent as given: true/false, a number, or a string (quote a string
 that contains spaces).  get and set wait for a tagged reply (func_id).
@@ -44,7 +46,7 @@ import sys
 import time
 
 NUL = b"\x00"
-DEFAULT_PORT = 4711
+DEFAULT_PORT = 4710
 
 
 class Conn:
@@ -154,6 +156,8 @@ def panel_paths(tree, meters=False):
         for key in ("FrontPanelFocus", "DirectMonitor", "AltMonSelection"):
             if reported(tree["properties"], key):
                 paths.append(f"/devices/0/{key}/value")
+        if tree["properties"].get("PanelControls", {}).get("panel_control") is True:
+            paths.append("/devices/0/PanelControls/value")
         yield "/devices/0", "Front panel", paths
     elif tree.get("properties", {}).get("DirectMonitorAvailable", {}).get("value") is True:
         yield "/devices/0", "Mixer", ["/devices/0/DirectMonitor/value"]
@@ -232,6 +236,8 @@ def meter_lines(rows, values):
         detail = []
         if base == "/devices/0":
             yield "  " + direct_label(controls.get("DirectMonitor"))
+            if "PanelControls" in controls:
+                yield "  " + local_controls(controls["PanelControls"])
             if "FrontPanelFocus" in controls:
                 detail.append("Focus " + label(controls["FrontPanelFocus"]).upper())
         elif "DirectMonitor" in controls:
@@ -271,7 +277,7 @@ def cmd_panel(conn: Conn, args) -> int:
     meters = getattr(args, "meters", False)
     fields = ("PanelReadOnly,DeviceOnline,Name,IOType,Gain,48V,Pad,LowCut,Phase,HiZ,CRMonitorLevel,Mute,"
               "DimOn,MixToMono,MeterLevel,Stereo,SelectedOnFront,AltMonSelection,DirectMonitor,"
-              "DirectMonitorAvailable,FrontPanelFocus")
+              "DirectMonitorAvailable,FrontPanelFocus,PanelControls")
     if meters:
         fields += ",MeterPeakLevel,MeterClip,Clip"
     conn.send("get /devices/0?recursive=1&propfilter=" + fields)
@@ -295,7 +301,7 @@ def cmd_panel(conn: Conn, args) -> int:
     pulse = "/MeterPulse/value"
     if observer:
         conn.send(f"subscribe {pulse}")
-        print("Twin MkII Beta. Read-only hardware panel. "
+        print("Twin MkII Beta. Read-only TCP panel. "
               "48V is the stored MIC flag. Null means unavailable.", file=sys.stderr)
     online = "/devices/0/DeviceOnline/value"
     paths = {path for _, _, group in rows for path in group} | {online}
@@ -331,7 +337,9 @@ def cmd_panel(conn: Conn, args) -> int:
                 value = values[path]
                 if path == "/devices/0/DirectMonitor/value":
                     continue
-                if "/meters/" in path:
+                if path == "/devices/0/PanelControls/value":
+                    fields.append(local_controls(value))
+                elif "/meters/" in path:
                     level = "unavailable" if value is None else f"{value:.1f} dBFS"
                     fields.append(f"meter{path.split('/')[-3]}={level}")
                 else:
@@ -402,9 +410,111 @@ def cmd_panel(conn: Conn, args) -> int:
         return 0
 
 
+OUTPUTS = {"level": "CRMonitorLevel", "hp": "CRMonitorLevel", "mute": "Mute",
+           "dim": "DimOn", "mono": "MixToMono"}
+INPUTS = {"direct": "DirectMonitor", "gain": "Gain", "pad": "Pad", "hpf": "LowCut", "phase": "Phase"}
+KEYS = set(OUTPUTS) | {f"{key}{n}" for key in INPUTS for n in (1, 2)}
+
+
+def grants(value):
+    parts = value.split(" ") if isinstance(value, str) else []
+    if (len(parts) < 2 or not re.fullmatch("[0-9a-f]{32}", parts[0])
+            or not set(parts[1:]) <= KEYS or len(set(parts)) != len(parts)):
+        return "", []
+    return parts[0], parts[1:]
+
+
+def local_controls(value):
+    _, names = grants(value)
+    return "Local controls " + (", ".join(names) if names else "unavailable")
+
+
+def panel_target(tree, args):
+    """Match one actual readback path, never a default slot in the map."""
+    op = "direct" if args.verb == "direct" else args.operation
+    if op in INPUTS:
+        key = op + str(args.input)
+        group = f"/devices/0/inputs/{args.input - 1}"
+        path = group + ("" if op == "direct" else "/preamps/0") + "/" + INPUTS[op]
+    else:
+        key = op
+        # The physical MON reports mute and a level. The dedicated HP
+        # encoder reports its own level only. CUE and analog outs lack it.
+        outputs = [base for base, _, paths in panel_paths(tree)
+                   if "/outputs/" in base and base + "/CRMonitorLevel/value" in paths
+                   and (base + "/Mute/value" in paths) == (op != "hp")]
+        if len(outputs) != 1:
+            raise ValueError("ambiguous panel output")
+        path = outputs[0] + "/" + OUTPUTS[op]
+
+    node = tree
+    parts = path.removeprefix("/devices/0/").split("/")
+    for part in parts[:-1]:
+        node = node["children"][part]
+    prop = node["properties"][parts[-1]]
+    old = prop["value"]
+    if prop.get("panel_readback") is not True:
+        raise ValueError("control has no hardware readback")
+    if op in ("level", "hp", "gain"):
+        if type(old) not in (int, float) or not math.isfinite(old):
+            raise ValueError("missing level readback")
+        expected = args.value
+        if op == "gain":
+            if abs(old - expected) != 1:
+                raise ValueError("change input gain by exactly 1 dB")
+            target = int(expected)
+        else:
+            if expected > -22 or expected > old + 6 or (op == "hp" and expected >= old):
+                raise ValueError("maximum -22 dB, MON increase up to 6 dB, HP attenuation only")
+            target = int(192 + 2 * expected)
+    else:
+        expected = args.value if op == "direct" else args.value == "on"
+        if (op == "direct" and old not in ("on", "off")) or (op != "direct" and type(old) is not bool):
+            raise ValueError("missing switch readback")
+        target = int(args.value == "on")
+    if expected == old:
+        raise ValueError("panel already at requested value")
+    return key, target, path + "/value", expected
+
+
+def runtime_request(conn, tree, args):
+    try:
+        key, target, path, expected = panel_target(tree, args)
+        prop = tree["properties"]["PanelControls"]
+        nonce, names = grants(prop["value"])
+        if prop.get("panel_control") is not True or key not in names:
+            raise ValueError(f"{key} unavailable in this panel state")
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        print(f"No change sent ({error})", file=sys.stderr)
+        return 1
+    if accept_offer(args, f"{nonce} {key} {target}", None):
+        return 1
+    # The receipt is bound to the exact local operation. Also require a
+    # tagged native readback from the same observer connection.
+    conn.send(f"get {path}?func_id=2")
+    for msg in conn.messages(None, args.timeout):
+        if not isinstance(msg, dict) or msg.get("path") != path:
+            continue
+        params = msg.get("parameters")
+        if not isinstance(params, dict) or params.get("func_id") != 2:
+            continue
+        value = msg.get("data")
+        if ("error" not in msg and value == expected and
+                isinstance(value, bool) == isinstance(expected, bool)):
+            if key.startswith("direct"):
+                print(direct_label(value, args.input))
+            else:
+                print(f"Panel confirmed {key} {args.value}")
+            return 0
+        break
+    print("Panel readback changed or missing. Check the hardware. Do not retry.", file=sys.stderr)
+    return 1
+
+
 def cmd_monitor(conn: Conn, args) -> int:
-    """Only accept the exact transition the local supervisor advertised."""
-    fields = "PanelReadOnly,DeviceOnline,PanelMonitorOffer"
+    """Discover the live session before sending anything on its private socket."""
+    fields = ("PanelReadOnly,DeviceOnline,PanelMonitorOffer,PanelControls,FrontPanelFocus,"
+              "CRMonitorLevel,Mute,DimOn,MixToMono,Gain,Pad,LowCut,Phase,DirectMonitor")
     conn.send("get /devices/0?recursive=1&func_id=1&propfilter=" + fields)
     offer = None
     for msg in conn.messages(None, args.timeout):
@@ -415,12 +525,19 @@ def cmd_monitor(conn: Conn, args) -> int:
             if type(tag) is not int or tag != 1 or "error" in msg:
                 continue
             props = msg["data"]["properties"]
-            if (props["PanelReadOnly"]["value"] is True and props["DeviceOnline"]["value"] is True
-                    and props["PanelMonitorOffer"]["panel_control"] is True):
-                offer = props["PanelMonitorOffer"]["value"]
+            if props["PanelReadOnly"]["value"] is True and props["DeviceOnline"]["value"] is True:
+                if "PanelControls" in props:
+                    if "PanelMonitorOffer" in props:
+                        break
+                    return runtime_request(conn, msg["data"], args)
+                if props["PanelMonitorOffer"]["panel_control"] is True:
+                    offer = props["PanelMonitorOffer"]["value"]
         except (KeyError, TypeError):
             pass
         break
+    if args.verb == "input" or (args.verb == "monitor" and args.operation not in ("level", "mute")):
+        print("No local panel control available", file=sys.stderr)
+        return 1
     if args.verb == "direct":
         requested = f"direct {args.input} {args.value}"
         if not isinstance(offer, str) or not re.fullmatch(r"[a-f0-9]{32} " + requested, offer):
@@ -447,7 +564,9 @@ def accept_offer(args, offer, confirmation):
         if uid != os.getuid() or uid == 0:
             print("Wrong local monitor owner", file=sys.stderr)
             return 1
-        expected = f"verified {offer}\n".encode()
+        runtime = confirmation is None
+        expected = f"{'applied' if runtime else 'verified'} {offer}\n".encode()
+        declined = f"declined {offer}\n".encode()
         # The connect timeout is independent of the supervised proof.
         # Allow ten seconds and settling time, as Console does.
         deadline = time.monotonic() + 13
@@ -455,21 +574,25 @@ def accept_offer(args, offer, confirmation):
         try:
             channel.sendall((offer + "\n").encode())
             channel.shutdown(socket.SHUT_WR)
-            while len(reply) <= len(expected) and time.monotonic() < deadline:
+            while len(reply) <= len(declined) and time.monotonic() < deadline:
                 channel.settimeout(max(.001, deadline - time.monotonic()))
-                data = channel.recv(len(expected) + 1 - len(reply))
+                data = channel.recv(len(declined) + 1 - len(reply))
                 if not data:
+                    if runtime and reply == declined:
+                        print("Panel change declined before dispatch", file=sys.stderr)
+                        return 1
                     if reply == expected:
-                        print(confirmation)
+                        if confirmation:
+                            print(confirmation)
                         return 0
                     break
                 reply += data
         except (OSError, KeyboardInterrupt):
             pass
-    if args.verb == "direct":
+    if args.verb == "direct" or getattr(args, "operation", None) == "direct":
         print("Direct monitoring may still be on. Keep MON muted at minimum. Do not retry.", file=sys.stderr)
     else:
-        print("MON result unknown. Stop and check the hardware. Do not retry.", file=sys.stderr)
+        print("Panel result unknown. Stop and check the hardware. Do not retry.", file=sys.stderr)
     return 1
 
 
@@ -559,10 +682,13 @@ def main(argv=None) -> int:
     direct.add_argument("--input", type=int, help="physical input number, starting at 1")
     direct.add_argument("--socket", help="accept a supervised Twin change over a local socket")
     direct.add_argument("value", choices=("status", "on", "off"), nargs="?", default="status")
-    mon = sub.add_parser("monitor", help="accept one supervised MON change over a local socket")
-    mon.add_argument("--socket", required=True, help="private session socket")
-    mon.add_argument("operation", choices=("level", "mute"))
-    mon.add_argument("value", help="level in dB or mute on/off")
+    mon = sub.add_parser("monitor", help="local MON level, mute or bench HP, DIM and MONO")
+    inp = sub.add_parser("input", help="local input monitoring or bench preamp controls")
+    inp.add_argument("input", type=int, choices=(1, 2))
+    for control, options in ((mon, OUTPUTS), (inp, INPUTS)):
+        control.add_argument("--socket", help="private session socket (default $XDG_RUNTIME_DIR/open-apollo/monitor.sock)")
+        control.add_argument("operation", choices=tuple(options))
+        control.add_argument("value", help="absolute dB for level, hp or gain, otherwise on or off")
     audio = sub.add_parser("audio", help="run an app on a local --stereo-session",
                            description="Start a new app instance. For Firefox, use "
                                        "--no-remote --profile DIR with a dedicated profile.")
@@ -606,21 +732,25 @@ def main(argv=None) -> int:
         if (args.host != "127.0.0.1" or not os.path.isabs(args.socket)
                 or args.value == "status" or args.input not in (1, 2)):
             p.error("supervised direct needs --input 1 or 2, on or off, 127.0.0.1 and an absolute socket path")
-    if args.verb == "monitor":
+    if args.verb in ("monitor", "input"):
+        if args.socket is None:
+            args.socket = os.path.join(os.getenv("XDG_RUNTIME_DIR", ""), "open-apollo", "monitor.sock")
         if args.host != "127.0.0.1" or not os.path.isabs(args.socket):
-            p.error("monitor requires 127.0.0.1 and an absolute socket path")
-        if args.operation == "mute":
-            if args.value not in ("on", "off"):
-                p.error("mute expects on or off")
-        else:
+            p.error("panel controls require 127.0.0.1 and an absolute socket path")
+        if args.operation in ("level", "hp", "gain"):
             try:
                 args.value = float(args.value)
             except ValueError:
-                p.error("level expects dB")
-            if not -96 <= args.value <= 0 or not (args.value * 2).is_integer():
+                p.error("expected a level in dB")
+            if args.operation == "gain":
+                if not 10 <= args.value <= 47 or not args.value.is_integer():
+                    p.error("gain expects 10 to 47 dB in whole dB increments")
+            elif not -96 <= args.value <= 0 or not (args.value * 2).is_integer():
                 p.error("level expects -96 to 0 dB in half dB increments")
+        elif args.value not in ("on", "off"):
+            p.error(f"{args.operation} expects on or off")
     if args.port is None:
-        args.port = 4710 if args.verb in ("panel", "monitor", "direct") else DEFAULT_PORT
+        args.port = DEFAULT_PORT
     if args.verb == "panel" and args.duration is not None and (not args.watch or args.duration <= 0):
         p.error("panel --for requires --watch and a positive duration")
 
@@ -632,7 +762,7 @@ def main(argv=None) -> int:
         return 2
     with conn.sock:
         try:
-            if args.verb == "direct" and args.socket is not None:
+            if args.verb == "input" or (args.verb == "direct" and args.socket is not None):
                 return cmd_monitor(conn, args)
             return {"set": cmd_request, "get": cmd_request, "direct": cmd_request,
                     "watch": cmd_watch, "panel": cmd_panel, "monitor": cmd_monitor}[args.verb](conn, args)
