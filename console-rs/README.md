@@ -213,7 +213,12 @@ util-linux, a PipeWire desktop with the Pulse tunnel module, `pw-link` and JSON-
 `pactl`, and WirePlumber 0.4.x or 0.5.6+ in the 0.5 series. The private
 asynchronous graph needs PipeWire 1.4.9 or newer. The desktop server can
 stay at its distribution version. To use a separate runtime, pass
-`--pipewire-prefix /absolute/prefix` to both commands. Use
+`--pipewire-prefix /absolute/prefix` to both commands. Include `bin/pw-cli`
+and `libpipewire-module-pulse-tunnel.so` in that prefix to use its client
+for both tunnels. In isolated tests the 1.0.5 client crashed intermittently
+during startup. A matching 1.4.9 client completed 100 starts without a
+crash. Server-only prefixes still use the desktop's client and module
+together. The system audio server and apps are unchanged. Use
 `--pactl /absolute/path/to/pactl` if needed.
 
 ```sh

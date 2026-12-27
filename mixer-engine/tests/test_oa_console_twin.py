@@ -5,6 +5,7 @@ from contextlib import nullcontext
 import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import shutil
 import stat
 import struct
@@ -15,6 +16,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import oa_console_twin as twin
+import oa_console as console
 
 
 def panel(generation, route="off", mute=1, count=0):
@@ -289,6 +291,28 @@ elapsed_hrtimer_play {self.generation}
             path.write_text(previous)
             audio.check()
         self.assertNotIn("stop", self.commands)
+
+    def test_missing_private_ports_shuts_down_only_a_healthy_bridge(self):
+        def timeout():
+            self.advance(11)
+            raise console.DesktopPortsUnavailable("missing private port")
+
+        device = MagicMock(adapters={})
+        device.__enter__.side_effect = timeout
+        window = Mock()
+        window.stopping.return_value = False
+        options = SimpleNamespace(pipewire_prefix=None, pactl="unused", monitor=self.root / "monitor.sock")
+        with patch.object(console, "Desktop", return_value=device), \
+                patch.object(console, "inhibit_sleep", nullcontext), \
+                patch.object(self.backend, "available", return_value=True):
+            console.connect(window, self.backend, self.root, options)
+        self.assertEqual(self.commands[-3:], ["ping", "stop", "remove"])
+        self.assertEqual(self.commands.count("load"), 1)
+        self.child.terminate.assert_called_once()
+        self.child.stdin.close.assert_called_once()
+        self.assertFalse(self.folder.exists())
+        self.assertTrue(self.backend.used(self.root))
+        window.show.assert_called_with("detected", detail="power")
 
     def test_unexpected_duplex_restart_keeps_lease(self):
         with self.assertRaisesRegex(ValueError, "transport restarted"), self.session() as audio:

@@ -30,7 +30,11 @@ class DesktopOffline(ValueError):
     """The local desktop audio sockets have not appeared yet."""
 
 
-def tunnel(folder, kind, endpoints=DESKTOP_ENDPOINTS, *, internal=None):
+class DesktopPortsUnavailable(RuntimeError):
+    """A desktop tunnel exited or failed to expose the requested ports."""
+
+
+def tunnel(folder, kind, endpoints=DESKTOP_ENDPOINTS, *, internal=None, client="pw-cli"):
     """Load in a disposable client, never in the desktop daemon."""
     name, target, label = endpoints[kind]
     stream = ""
@@ -55,7 +59,7 @@ def tunnel(folder, kind, endpoints=DESKTOP_ENDPOINTS, *, internal=None):
             node.dont-fallback = true node.dont-reconnect = true node.always-process = true
         }}
     }}"""
-    return ["setpriv", "--pdeathsig=TERM", "--no-new-privs", "--", "pw-cli", "-m",
+    return ["setpriv", "--pdeathsig=TERM", "--no-new-privs", "--", client, "-m",
             "load-module", "libpipewire-module-pulse-tunnel", " ".join(props.splitlines())]
 
 
@@ -112,7 +116,7 @@ class Desktop:
     """Publish normal desktop devices, or guard alternate routes in the attended test."""
 
     def __init__(self, folder=None, *, endpoints=DESKTOP_ENDPOINTS, pactl="pactl", env=None, log=None,
-                 normal=False):
+                 normal=False, pipewire_prefix=None):
         # Names must match the private graph. PipeWire JACK suffixes duplicate
         # descriptions with transient IDs, breaking saved Ardour patches.
         if not isinstance(endpoints, dict) or endpoints.keys() != STREAMS.keys():
@@ -133,6 +137,16 @@ class Desktop:
         self.folder = Path(folder) if folder is not None else None
         self.pactl = pactl
         self.env = dict(os.environ if env is None else env)
+        self.client, self.client_env = "pw-cli", {}
+        if pipewire_prefix is not None:
+            # Console can supply a complete companion runtime. Keep older
+            # server-only prefixes on the system client and module as a pair.
+            from panel_audio import graph_environment
+            server, env = graph_environment(pipewire_prefix, {})
+            client = server.with_name("pw-cli")
+            module = Path(env["PIPEWIRE_MODULE_DIR"]) / "libpipewire-module-pulse-tunnel.so"
+            if client.is_file() and os.access(client, os.X_OK) and module.is_file():
+                self.client, self.client_env = client, env
         self.normal = normal
         self.adapters = {}
         self.links = set()
@@ -353,13 +367,14 @@ class Desktop:
             for kind, child in zip(self.names, self.children):
                 status = child.poll()
                 if status is not None:
-                    raise RuntimeError(f"Apollo desktop {kind} tunnel exited ({status})")
+                    raise DesktopPortsUnavailable(f"Apollo desktop {kind} tunnel exited ({status})")
             if not (self.folder / "ready").is_file():
                 raise RuntimeError("lost backend audio process")
             if ports.issubset(current):
                 return
             if time.monotonic() >= deadline:
-                raise RuntimeError("missing Apollo desktop ports")
+                missing = ", ".join(sorted(ports.difference(current)))
+                raise DesktopPortsUnavailable(f"missing Apollo desktop ports: {missing}")
             time.sleep(.05)
 
     def link_adapter(self, kind, name, internal, deadline):
@@ -428,8 +443,8 @@ class Desktop:
             ports = set()
             for kind, name in self.names.items():
                 internal = name + "_bridge_" + secrets.token_hex(6) if self.normal else None
-                args = tunnel(self.folder, kind, self.endpoints, internal=internal)
-                self.children.append(sp.Popen(args, env=self.env,
+                args = tunnel(self.folder, kind, self.endpoints, internal=internal, client=self.client)
+                self.children.append(sp.Popen(args, env=self.env | self.client_env,
                                               stdin=sp.DEVNULL, stdout=sp.DEVNULL,
                                               stderr=self.log, start_new_session=True))
                 # Negotiate one tunnel at a time. The 1.0.x module performs
@@ -575,6 +590,7 @@ class Desktop:
             except sp.TimeoutExpired:
                 child.kill()
                 child.wait(2)
+                print("Apollo desktop tunnel did not stop on SIGTERM", file=sys.stderr)
 
     def __exit__(self, typ, value, tb):
         self.close(clean=typ is None)

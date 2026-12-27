@@ -19,7 +19,7 @@ import subprocess as sp
 import time
 import traceback
 
-from oa_desktop import Desktop, DesktopBusy, DesktopOffline
+from oa_desktop import Desktop, DesktopBusy, DesktopOffline, DesktopPortsUnavailable
 
 PORT = 4710
 
@@ -193,7 +193,8 @@ def connect(window, backend, runtime, options):
         if backend.used(runtime):
             window.show("detected", detail="power")
             return
-        device = Desktop(endpoints=backend.endpoints, pactl=options.pactl, normal=True)
+        device = Desktop(endpoints=backend.endpoints, pactl=options.pactl, normal=True,
+                         pipewire_prefix=options.pipewire_prefix)
         try:
             device.preflight()
         except DesktopBusy:
@@ -203,7 +204,7 @@ def connect(window, backend, runtime, options):
             window.show("error")
             return True
         window.show("starting", rate=backend.rate)
-        busy = False
+        cancelled = False
         with inhibit_sleep():
             if not window.stopping():
                 with backend.open(runtime, options.pipewire_prefix, PORT, window.stopping, options.monitor) as audio:
@@ -211,18 +212,23 @@ def connect(window, backend, runtime, options):
                         device.folder = audio.folder
                         try:
                             run_session(window, device, audio)
-                        except DesktopBusy:
-                            # A stream started during probe. No route was
-                            # published. Use the same checked close as a
-                            # cancelled start, without another load.
-                            if device.children:
+                        except (DesktopBusy, DesktopPortsUnavailable) as error:
+                            # Desktop.__enter__ has reaped its children. Only
+                            # before publication can a failed handshake use the
+                            # backend's ordinary, fully checked shutdown.
+                            if device.adapters:
                                 raise
-                            busy = True
+                            if isinstance(error, DesktopPortsUnavailable):
+                                traceback.print_exc()
+                                audio.check(starting=True)
+                            elif device.children:
+                                raise
+                            cancelled = True
                             with suppress(BrokenPipeError):
                                 window.show("stopping")
         if backend.detached:
             window.show("absent")
-        elif busy:
+        elif cancelled:
             window.show("detected", detail="power")
         else:
             window.show("closed", detail="muted" if device.left_muted else None)

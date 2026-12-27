@@ -132,12 +132,56 @@ def test_desktop_failed_second_tunnel_never_publishes(tmp_path, monkeypatch):
     monkeypatch.setattr(desktop.secrets, "token_hex", lambda _: "test")
     ports = [session.names["sink"] + "_bridge_test:input_" + side for side in ("FL", "FR")]
     session.pipewire = Mock(return_value="\n".join(ports))
-    with pytest.raises(RuntimeError, match="source tunnel exited"):
+    with pytest.raises(desktop.DesktopPortsUnavailable, match="source tunnel exited"):
         session.__enter__()
     session.publish_adapter.assert_not_called()
     assert session.children == [sink, source]
     for child in session.children:
         child.terminate.assert_called_once()
+        child.wait.assert_called_once()
+
+
+@pytest.mark.parametrize("matched", [False, True])
+def test_desktop_unresponsive_tunnel_is_reaped_before_return(tmp_path, monkeypatch, matched):
+    monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
+    import oa_desktop as desktop
+
+    (tmp_path / "ready").touch()
+    prefix = tmp_path / "runtime"
+    server, lib = pipewire_install(prefix, "lib64")
+    client = server.with_name("pw-cli")
+    client.touch(mode=0o700)
+    if matched:
+        (lib / "pipewire-0.3/libpipewire-module-pulse-tunnel.so").touch()
+    session = desktop.Desktop(tmp_path, env={"PIPEWIRE_REMOTE": "pipewire-0"}, normal=True,
+                              pipewire_prefix=prefix)
+    session.preflight = Mock(return_value={})
+    session.publish_adapter = Mock()
+    child = Mock(poll=lambda: None)
+    child.wait.side_effect = [desktop.sp.TimeoutExpired("pw-cli", 3), -9]
+    launch = Mock(return_value=child)
+    monkeypatch.setattr(desktop.sp, "Popen", launch)
+    monkeypatch.setattr(desktop.secrets, "token_hex", lambda _: "test")
+    monkeypatch.setattr(desktop.time, "monotonic", Mock(side_effect=[0, 9]))
+    name = session.names["sink"] + "_bridge_test:input_"
+    session.pipewire = Mock(return_value=name + "FL")
+    with pytest.raises(desktop.DesktopPortsUnavailable, match=name + "FR") as failure:
+        session.__enter__()
+    assert name + "FL" not in str(failure.value)
+    session.publish_adapter.assert_not_called()
+    child.terminate.assert_called_once()
+    child.kill.assert_called_once()
+    assert child.wait.call_count == 2
+    (argv,), kwargs = launch.call_args
+    assert session.env == {"PIPEWIRE_REMOTE": "pipewire-0"}
+    assert kwargs["env"]["PIPEWIRE_REMOTE"] == "pipewire-0"
+    if matched:
+        assert client in argv
+        assert kwargs["env"]["PIPEWIRE_MODULE_DIR"] == str(lib / "pipewire-0.3")
+        assert kwargs["env"]["LD_LIBRARY_PATH"] == str(lib)
+        assert kwargs["env"]["SPA_PLUGIN_DIR"] == str(lib / "spa-0.2")
+    else:
+        assert "pw-cli" in argv and kwargs["env"] == session.env
 
 
 def desktop_stream(tmp_path, monkeypatch, kind, endpoints=None):

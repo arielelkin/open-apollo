@@ -606,7 +606,8 @@ async def desktop_latency(root, mode, prefix):
     user = audio.Supervisor(backend if direct else backend / "desktop", lambda: None)
 
     def measure():
-        session = desktop.Desktop(backend, env=user.env, pactl=shutil.which("pactl"), normal=True)
+        session = desktop.Desktop(backend, env=user.env, pactl=shutil.which("pactl"), normal=True,
+                                  pipewire_prefix=prefix)
         with contextlib.nullcontext() if direct else session:
             names = desktop.TARGETS if direct else desktop.NAMES
             for side in ("FL", "FR"):

@@ -32,7 +32,7 @@ class TestOwner(unittest.TestCase):
         self.backend = Mock(rate=48000, detached=False)
         self.backend.in_use.return_value = self.backend.used.return_value = False
         self.backend.open.return_value = nullcontext(None)
-        self.device = MagicMock(left_muted=False)
+        self.device = MagicMock(left_muted=False, adapters={})
         self.device.check.return_value = routes()
         self.backend.controls.return_value = nullcontext()
 
@@ -80,6 +80,36 @@ class TestOwner(unittest.TestCase):
         self.window.show.side_effect = [None, BrokenPipeError(), BrokenPipeError()]
         self.watch(3)
         manager.__exit__.assert_called_once_with(None, None, None)
+
+    def test_unpublished_tunnel_failure_uses_checked_close_once(self):
+        manager = MagicMock()
+        manager.__enter__.return_value = self.backend
+        self.backend.open.return_value = manager
+        self.device.adapters = {}
+        self.device.children = [Mock()]
+        self.device.__enter__.side_effect = console.DesktopPortsUnavailable("missing port")
+        self.watch(3)
+        self.backend.open.assert_called_once()
+        self.backend.check.assert_called_once_with(starting=True)
+        self.backend.controls.assert_not_called()
+        self.backend.clear_sends.assert_not_called()
+        manager.__exit__.assert_called_once_with(None, None, None)
+        self.window.show.assert_called_with("detected", detail="power")
+
+    def test_published_or_unhealthy_tunnel_never_authorizes_checked_close(self):
+        for published in (True, False):
+            with self.subTest(published=published):
+                manager = MagicMock()
+                manager.__enter__.return_value = self.backend
+                self.backend.open.return_value = manager
+                self.device.adapters = {"sink": "adapter"} if published else {}
+                self.device.__enter__.side_effect = console.DesktopPortsUnavailable("missing port")
+                self.backend.check.side_effect = RuntimeError("lost backend")
+                with patch.object(console, "Desktop", return_value=self.device), \
+                        patch.object(console, "inhibit_sleep", nullcontext), \
+                        self.assertRaisesRegex(RuntimeError, "missing port" if published else "lost backend"):
+                    console.connect(self.window, self.backend, self.runtime, self.options)
+                self.assertIsNotNone(manager.__exit__.call_args.args[0])
 
     def test_observer_does_not_retry_after_owner_leaves(self):
         with patch.object(console.fcntl, "flock", side_effect=[BlockingIOError, None]) as lock:
