@@ -371,6 +371,12 @@ struct snd_info_buffer { int unused; };
 static int mask;
 static int ua_strips_mkii_monitor(struct ua_device *ua) { (void)ua; return mask; }
 static u32 ua_mkii_hp_ceiling(struct ua_device *ua) { return ua->mkii_monitor.hp_ceiling; }
+static bool ua_mkii_line_ceilings(struct ua_device *ua, u32 limits[2])
+{
+    assert(ua->mkii_test);
+    limits[0] = limits[1] = 0;
+    return mask != 2;
+}
 static bool mkii_capture_once, ua_mkii_duplex, ua_mkii_panel_test;
 '''
     main = r'''
@@ -406,6 +412,8 @@ int main(void)
     assert 'panel changed generation 35\nmonitor unmuted_at_zero 0\n' in changes[1]
     assert 'monitor hp_ceiling 12\n' in changes[0]
     assert 'monitor hp_ceiling 0\n' in changes[1]
+    assert 'monitor line_ceiling 0 0\n' in changes[0]
+    assert 'monitor line_ceiling' not in other + twin + changes[1]
     assert 'controls attempted 4 published 4 verified 3 busy 1 invalid 0\n' in changes[0]
     assert 'controls attempted 4 published 4 verified 3 busy 0 invalid 1\n' in changes[1]
     assert [panel.decode(x)[1]['direct_monitor'] for x in changes] == [

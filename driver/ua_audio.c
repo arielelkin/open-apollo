@@ -4754,13 +4754,13 @@ bool mkii_capture_once;
 module_param(mkii_capture_once, bool, 0444);
 MODULE_PARM_DESC(mkii_capture_once, "Permit one privileged 48 kHz LINE capture in isolated MkII strip mode");
 
-static bool ua_mkii_io_ready(struct ua_device *ua, bool bench_input)
+/* Cached portion of the duplex gate, also usable on the readback path. */
+bool ua_mkii_layout_ready(struct ua_device *ua, bool bench_input)
 {
 	struct ua_audio *a = &ua->audio;
 	struct ua_chan_map *map = &a->chan_map[UA_DIR_REC];
 	struct ua_chan_map *play = &a->chan_map[UA_DIR_PLAY];
 	u32 *rb = ua->mixer_rb_data;
-	u32 ctrl, dma;
 	int i;
 
 	lockdep_assert_held(&ua->lock);
@@ -4792,6 +4792,16 @@ static bool ua_mkii_io_ready(struct ua_device *ua, bool bench_input)
 			return false;
 		}
 	}
+	return true;
+}
+
+static bool ua_mkii_io_ready(struct ua_device *ua, bool bench_input)
+{
+	struct ua_audio *a = &ua->audio;
+	u32 ctrl, dma;
+
+	if (!ua_mkii_layout_ready(ua, bench_input))
+		return false;
 	if (!ua_mkii_link_ready(ua)) {
 		dev_dbg(&ua->pdev->dev, "MkII PCM: link not ready\n");
 		return false;
@@ -8868,7 +8878,7 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 	struct ua_mkii_monitor_state controls;
 	u32 rb[UA_MIXER_RB_WORDS];
 	u64 generation;
-	bool seen, used, published;
+	bool seen, used, published, line;
 	static const char * const direct_names[] = { "off", "input1", "input2", "on" };
 	int direct;
 
@@ -8877,6 +8887,7 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 	controls = ua->mkii_monitor;
 	if (controls.hp_ceiling)
 		controls.hp_ceiling = ua_mkii_hp_ceiling(ua);
+	line = ua->mkii_test && ua_mkii_line_ceilings(ua, controls.line_ceiling);
 	used = ua->mkii_panel_used;
 	published = ua->mkii_panel_published;
 	memcpy(rb, ua->mixer_rb_data, sizeof(rb));
@@ -8923,6 +8934,9 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 			snd_iprintf(buf, "panel changed generation %llu\n", controls.changed);
 			snd_iprintf(buf, "monitor unmuted_at_zero %u\n", controls.unmuted_at_zero);
 			snd_iprintf(buf, "monitor hp_ceiling %u\n", controls.hp_ceiling);
+			if (line)
+				snd_iprintf(buf, "monitor line_ceiling %u %u\n",
+					    controls.line_ceiling[0], controls.line_ceiling[1]);
 		}
 		snd_iprintf(buf, "direct monitor %s\n",
 			    (unsigned int)direct < ARRAY_SIZE(direct_names) ? direct_names[direct] :

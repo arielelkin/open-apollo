@@ -524,6 +524,12 @@ An uncertain result after publication invalidates further writes.
   Software can attenuate or restore up to that bound. The maximum is 148,
   with at most 12 steps up per request. Losing eligibility or fresh
   readback clears the bound. The driver never changes focus or HP routing.
+- Mode 1 also permits LINE gain, low cut and polarity with MON selected,
+  muted at zero, HP at zero, both sends and effects off, and two unlinked
+  LINE inputs at 10–47 dB without plug-in ownership. Each gain moves by
+  1 dB at a time up to its observed physical setting. The two limits
+  appear in `monitor line_ceiling`. Both expire when eligibility or
+  readback is lost. A software reduction preserves the associated limit.
 - Mode 2 adds recorder-only checks with MON focus. At muted minimum with
   both sends off it permits both effect bits, LINE gain, low cut and
   polarity. The recorder can prepare a level while muted. HP changes

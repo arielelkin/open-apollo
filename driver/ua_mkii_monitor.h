@@ -34,7 +34,7 @@ static void ua_mkii_hp_reset(struct ua_mkii_monitor_state *s)
 	s->hp_ceiling = 0;
 }
 
-static bool ua_mkii_hp_eligible(struct ua_device *ua)
+static bool ua_mkii_desktop_eligible(struct ua_device *ua, enum ua_mkii_panel_scope scope)
 {
 	unsigned long flags;
 	bool running;
@@ -42,7 +42,12 @@ static bool ua_mkii_hp_eligible(struct ua_device *ua)
 	if (mkii_controls != 1 || ua->mkii_monitor.invalid || !ua->mkii_prepared ||
 	    !ua->mixer_ready || !ua->mixer_rb_seen || READ_ONCE(ua->audio.dsp_service_count) < 5 ||
 	    ua->mkii_pcm_open != (BIT(SNDRV_PCM_STREAM_CAPTURE) | BIT(SNDRV_PCM_STREAM_PLAYBACK)) ||
-	    !ua_mkii_panel_allowed(ua, UA_MKII_HEADPHONES))
+	    !ua_mkii_panel_allowed(ua, scope))
+		return false;
+	if (scope == UA_MKII_LINE &&
+	    (!ua->mkii_test || !ua_mkii_duplex || !ua_mkii_layout_ready(ua, false) ||
+	     !ua->audio.connected || ua->audio.sample_rate != 48000 || ua->audio.rate_acked != 48000 ||
+	     ua->audio.clock_source != 0x0c || ua->audio.rate_index != 2))
 		return false;
 	spin_lock_irqsave(&ua->audio.timer_lock, flags);
 	running = ua_mkii_running_locked(ua, 1, 0);
@@ -56,7 +61,7 @@ static bool ua_mkii_hp_eligible(struct ua_device *ua)
 u32 ua_mkii_hp_ceiling(struct ua_device *ua)
 {
 	lockdep_assert_held(&ua->lock);
-	if (!ua_mkii_monitor_fresh(ua) || !ua_mkii_hp_eligible(ua))
+	if (!ua_mkii_monitor_fresh(ua) || !ua_mkii_desktop_eligible(ua, UA_MKII_HEADPHONES))
 		return 0;
 	return ua->mkii_monitor.hp_ceiling;
 }
@@ -70,7 +75,7 @@ static void ua_mkii_hp_observe(struct ua_device *ua)
 	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
 	u32 hp = UA_RB_HP1_VOLUME(ua->mixer_rb_data[2]);
 
-	if (!ua_mkii_hp_eligible(ua)) {
+	if (!ua_mkii_desktop_eligible(ua, UA_MKII_HEADPHONES)) {
 		if (s->busy && UA_RB_HP_FOCUS_HP(s->flags))
 			s->invalid = true;
 		ua_mkii_hp_reset(s);
@@ -83,6 +88,65 @@ static void ua_mkii_hp_observe(struct ua_device *ua)
 	if (!hp)
 		s->hp_zero = true;
 	s->hp_last = hp;
+}
+
+static void ua_mkii_line_reset(struct ua_mkii_monitor_state *s)
+{
+	s->line_ceiling[0] = s->line_ceiling[1] = 0;
+}
+
+/* The first eligible readback establishes both bounds. Only a physical
+ * change to that channel replaces its bound. Verification commits s->gain
+ * before clearing busy, so a software step never looks like a knob turn.
+ */
+static void ua_mkii_line_observe(struct ua_device *ua)
+{
+	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
+	unsigned int i;
+
+	if (!ua_mkii_desktop_eligible(ua, UA_MKII_LINE)) {
+		ua_mkii_line_reset(s);
+		return;
+	}
+	if (!ua_mkii_monitor_fresh(ua))
+		ua_mkii_line_reset(s);
+	if (s->busy)
+		return;
+	if (!s->line_ceiling[0])
+		s->changed = ua->mixer_rb_generation;
+	for (i = 0; i < 2; i++) {
+		u32 code = UA_RB_PREAMP_GAINC(ua->mixer_rb_data[3], i);
+
+		if (!s->line_ceiling[i] || code != UA_RB_PREAMP_GAINC(s->gain, i))
+			s->line_ceiling[i] = ua_preamp_gain_db_from_code(code);
+	}
+}
+
+/* A lost qualification between polls revokes both bounds. Only the
+ * observer can establish them again, and never during a transaction.
+ */
+static bool ua_mkii_line_ready(struct ua_device *ua)
+{
+	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
+
+	if (!ua_mkii_monitor_fresh(ua) || !ua_mkii_desktop_eligible(ua, UA_MKII_LINE))
+		ua_mkii_line_reset(s);
+	return s->line_ceiling[0] && s->line_ceiling[1];
+}
+
+/* Desktop-only proc row. Keep the attended bench format unchanged. */
+bool ua_mkii_line_ceilings(struct ua_device *ua, u32 limits[2])
+{
+	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
+
+	lockdep_assert_held(&ua->lock);
+	if (mkii_controls != 1)
+		return false;
+	if (s->busy || !ua_mkii_line_ready(ua))
+		limits[0] = limits[1] = 0;
+	else
+		memcpy(limits, s->line_ceiling, sizeof(s->line_ceiling));
+	return true;
 }
 
 /* Called under ua->lock on every serviced snapshot, even while the DSP
@@ -111,14 +175,17 @@ void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns)
 	 */
 	if (!sample_ns || (mkii_controls && !ua_mkii_panel_words_valid(rb))) {
 		ua_mkii_hp_reset(s);
+		ua_mkii_line_reset(s);
 		s->changed = ua->mixer_rb_generation + 1;
 		s->sample_ns = 0;
 		if (s->transport)
 			s->invalid = true;
 		return;
 	}
-	if (mkii_controls == 1)
+	if (mkii_controls == 1) {
 		ua_mkii_hp_observe(ua);
+		ua_mkii_line_observe(ua);
+	}
 	if (mkii_controls && ua->audio.transport_running) {
 		u32 raw = UA_RB_MON_VOLUME(rb[2]);
 		bool full = !UA_RB_MON_MUTE(rb[2]) && !UA_RB_MON_DIM(rb[2]) &&
@@ -205,6 +272,7 @@ static int ua_mkii_monitor_sample(struct ua_device *ua,
 
 	if (!ua->host || !READ_ONCE(ua->audio.dsp_service_running) ||
 	    !ua_mkii_monitor_fresh(ua) ||
+	    (scope == UA_MKII_LINE && !ua_mkii_line_ready(ua)) ||
 	    !ua_mkii_monitor_ready(ua, scope == UA_MKII_BENCH_INPUT && mkii_controls == 2))
 		return -EIO;
 	ret = ua_mkii_panel_snapshot(ua, obs, scope);
@@ -334,6 +402,7 @@ static int ua_mkii_direct_change(struct ua_device *ua, unsigned int input,
 		goto done;
 	}
 	s->busy = s->direct_busy = true;
+	ua_mkii_line_reset(s);
 	ret = ua_strips_mkii_set_direct(ua, input, on);
 	ua_mkii_release_running(ua, flags);
 	mutex_unlock(&ua->lock);

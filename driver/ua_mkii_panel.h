@@ -53,7 +53,7 @@ static bool ua_mkii_panel_words_valid(const u32 *rb)
 }
 
 enum ua_mkii_panel_scope {
-	UA_MKII_MONITOR, UA_MKII_HEADPHONES, UA_MKII_BENCH_INPUT,
+	UA_MKII_MONITOR, UA_MKII_HEADPHONES, UA_MKII_LINE, UA_MKII_BENCH_INPUT,
 };
 
 static bool ua_mkii_parked(u32 mon)
@@ -79,7 +79,8 @@ static bool ua_mkii_link_matched(const u32 *rb)
 static bool ua_mkii_panel_allowed(struct ua_device *ua, enum ua_mkii_panel_scope scope)
 {
 	const u32 *rb = ua->mixer_rb_data;
-	bool input = scope == UA_MKII_BENCH_INPUT;
+	bool bench = scope == UA_MKII_BENCH_INPUT;
+	bool input = bench || scope == UA_MKII_LINE;
 	bool hp = scope == UA_MKII_HEADPHONES;
 	unsigned int i;
 
@@ -94,7 +95,8 @@ static bool ua_mkii_panel_allowed(struct ua_device *ua, enum ua_mkii_panel_scope
 		bool live = hp && mkii_controls == 2 && UA_RB_MON_VOLUME(rb[2]) == 136 &&
 			    !UA_RB_MON_MUTE(rb[2]) && !UA_RB_MON_DIM(rb[2]) && !UA_RB_MON_MONO(rb[2]);
 
-		if (!mkii_controls || (input && (mkii_controls != 2 || UA_RB_HP1_VOLUME(rb[2]))) ||
+		if (!mkii_controls || (input && (mkii_controls != (bench ? 2 : 1) ||
+						UA_RB_HP1_VOLUME(rb[2]))) ||
 		    (!ua_mkii_parked(rb[2]) && !live) || ua_strips_mkii_monitor(ua))
 			return false;
 	}
@@ -107,14 +109,14 @@ static bool ua_mkii_panel_allowed(struct ua_device *ua, enum ua_mkii_panel_scope
 			if (gain < UA_PREAMP_GAIN_MIN_DB || ua->audio.preamp[i].custom ||
 			    ua->audio.preamp[i].unison_owned)
 				return false;
-		} else if (!UA_RB_PREAMP_MICLINE(rb[0], i) || UA_RB_PREAMP_LINK(rb[0], i)) {
-			return false;
 		}
+		if (!bench && (!UA_RB_PREAMP_MICLINE(rb[0], i) || UA_RB_PREAMP_LINK(rb[0], i)))
+			return false;
 	}
 	/* The only bench states are unlinked with at most one MIC,
 	 * or a matched LINE pair with both link bits set.
 	 */
-	if (!input)
+	if (!bench)
 		return true;
 	if (UA_RB_PREAMP_LINK(rb[0], 0) != UA_RB_PREAMP_LINK(rb[0], 1))
 		return false;

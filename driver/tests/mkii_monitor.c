@@ -47,6 +47,8 @@ typedef uint64_t u64;
 struct ua_audio {
 	struct { bool custom, unison_owned; } preamp[2];
 	unsigned int model, num_hiz;
+	bool connected;
+	u32 sample_rate, rate_acked, clock_source, rate_index;
 	bool transport_running, ax_fault_latch, dsp_service_running;
 	bool mkii_staging, mkii_play_stopped, irq_dead, period_timer_running;
 	unsigned int dsp_service_count, transport_gen, running_subs, irq_subs;
@@ -104,6 +106,11 @@ static bool ua_mkii_io_ready(struct ua_device *u, bool bench_input)
 	assert(!bench_input || (u->audio.transport_running && mkii_controls == 2));
 	return ready && u->host;
 }
+static bool ua_mkii_layout_ready(struct ua_device *u, bool bench_input)
+{
+	assert(!bench_input && u->lock && !u->audio.timer_lock);
+	return ready && u->host;
+}
 static bool ua_strips_live(struct ua_device *u) { return ready && u->host; }
 static bool ua_mkii_link_ready(struct ua_device *u) { return u->host; }
 static bool ua_instances_analog_conflict(struct ua_device *u, unsigned int i, u32 mask)
@@ -124,7 +131,7 @@ static u32 ua_read(struct ua_device *u, u32 reg)
 		u->audio.mkii_stops++;
 	if (fault == EXPIRED_ACK && writes == 6 && ticks == 5)
 		now += 15 * NSEC_PER_MSEC;
-	if (u->mixer_mask[2]) {
+	if (u->mixer_mask[2] || u->mixer_mask[3] || u->mixer_mask[0]) {
 		if (fault == EXPIRED_READ)
 			now += 15 * NSEC_PER_MSEC;
 		if (fault == EARLY_STOP)
@@ -159,7 +166,8 @@ static void ua_write(struct ua_device *u, u32 reg, u32 value)
 	/* HP and input mailbox writes check the route in the current
 	 * snapshot, before taking the timer lock to publish.
 	 */
-	if ((u->mixer_mask[2] & 0xff00) || (u->mixer_mask[0] & (7u | (7u << 6))))
+	if ((u->mixer_mask[2] & 0xff00) || (u->mixer_mask[0] & (7u | (7u << 6))) ||
+	    (mkii_controls == 1 && (u->mixer_mask[3] || u->mixer_mask[0])))
 		assert(route_generation == u->mixer_rb_generation);
 	if (!mkii_controls)
 		assert(reg == (writes % 3 == 0 ? 116u : writes % 3 == 1 ? 120u : UA_REG_MIXER_SEQ_WR));
@@ -248,6 +256,11 @@ static void msleep(int ms)
 			cancelled = true;
 	}
 	mutex_lock(&u->lock);
+	if (mkii_controls == 1) {
+		u32 limits[2];
+
+		assert(ua_mkii_line_ceilings(u, limits) && !limits[0] && !limits[1]);
+	}
 	if (fault == DIRECT_BLIP && ticks == 1) {
 		routed = 1; /* A route mismatch between two command polls. */
 		ua_mkii_monitor_readback(u, now);
@@ -326,6 +339,8 @@ static void init(void)
 		.dsp = { { {true, 16, 5, 0}, true }, { {true, 16, 6, 0}, true } },
 		.mkii_prepared = true, .mkii_pcm_open = 3,
 		.audio = { .dsp_service_count = 6, .dsp_service_running = true,
+			.connected = true, .sample_rate = 48000, .rate_acked = 48000,
+			.clock_source = 0x0c, .rate_index = 2,
 			.transport_running = true, .running_subs = 3, .transport_gen = 7,
 			.period_timer_running = true, .clock_locked = true, .clock_lock_valid = true },
 		.mixer_rb_generation = 1, .mixer_seq_wr = 10,
@@ -400,6 +415,151 @@ static void bench_hp(u32 hp)
 {
 	unit.mixer_rb_data[2] = BIT(16) | (hp << 8);
 	readback();
+}
+
+static void check_line(unsigned int first, unsigned int second)
+{
+	u32 limits[2] = { 99, 99 };
+
+	mutex_lock(&unit.lock);
+	assert(ua_mkii_line_ceilings(&unit, limits));
+	assert(limits[0] == first && limits[1] == second);
+	mutex_unlock(&unit.lock);
+}
+
+static void desktop_line(void)
+{
+	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
+	u32 *rb = unit.mixer_rb_data;
+	s64 stale[] = { UA_MKII_GAIN1, 39, 0, NSEC_PER_SEC };
+
+	runtime(1);
+	check_line(0, 0);
+	bench_hp(0);
+	check_line(39, 40);
+	for (int op = UA_MKII_MICLINE1; op <= UA_MKII_LINK; op++)
+		assert(change(op, 0) && change(op, 1));
+	for (int ch = 0; ch < 2; ch++) {
+		assert(change(10 + ch, 1) == -EINVAL && change(10 + ch, 0) == -EINVAL);
+		assert(change(UA_MKII_GAIN1 + ch, 40 + ch) == -ERANGE);
+		assert(change(UA_MKII_GAIN1 + ch, 37 + ch) == -ERANGE);
+		assert(change(UA_MKII_HPF1 + ch, 2) && change(UA_MKII_PHASE1 + ch, 2));
+	}
+	assert(!writes && !s->attempted);
+	assert(!change(UA_MKII_GAIN1, 38) && !change(UA_MKII_GAIN1, 37));
+	assert(!change(UA_MKII_GAIN2, 39));
+	assert(rb[3] == (28 | (30 << 6)) && accepted[16] == (27 | (29 << 8)));
+	assert(accepted[16] == accepted[17]);
+	for (int ch = 0; ch < 2; ch++) {
+		u32 flags = rb[0];
+
+		assert(!change(UA_MKII_HPF1 + ch, 1) && UA_RB_PREAMP_LOWCUT(rb[0], ch));
+		assert(!change(UA_MKII_PHASE1 + ch, 1) && UA_RB_PREAMP_PHASE(rb[0], ch));
+		assert(!change(UA_MKII_HPF1 + ch, 0));
+		assert(!change(UA_MKII_PHASE1 + ch, 0) && rb[0] == flags);
+	}
+	readback();
+	check_line(39, 40);
+	assert(!change(UA_MKII_GAIN1, 38));
+	stale[2] = unit.mixer_rb_generation;
+	rb[3] -= 1 << 6; /* Lowering input 2 leaves input 1's limit alone. */
+	readback();
+	check_line(39, 38);
+	assert(ua_mkii_control_request(&unit, stale) == -ESTALE);
+	assert(!change(UA_MKII_GAIN1, 39) && change(UA_MKII_GAIN2, 39));
+	rb[3] = 1 | (38 << 6);
+	readback();
+	check_line(10, 47);
+	assert(change(UA_MKII_GAIN1, 9) && change(UA_MKII_GAIN1, 11));
+	assert(change(UA_MKII_GAIN2, 48) && !change(UA_MKII_GAIN2, 46));
+	assert(!change(UA_MKII_GAIN2, 47));
+	assert(!sends && s->verified == s->attempted && s->verified == s->published);
+
+#define REVOKE_LINE(expr) do { runtime(1); bench_hp(0); check_line(39, 40); \
+	expr; readback(); check_line(0, 0); \
+	assert(change(UA_MKII_GAIN1, 38) && change(UA_MKII_HPF1, 1) && \
+	       change(UA_MKII_PHASE2, 1) && !writes && !sends); } while (0)
+	REVOKE_LINE(rb[0] &= ~BIT(27));
+	REVOKE_LINE(rb[0] |= BIT(26));
+	REVOKE_LINE(rb[0] &= ~BIT(6));
+	REVOKE_LINE(rb[0] |= BIT(2));
+	REVOKE_LINE(rb[0] |= BIT(8));
+	REVOKE_LINE(rb[0] |= BIT(9));
+	REVOKE_LINE(rb[0] |= BIT(24));
+	REVOKE_LINE(rb[2] |= BIT(8));
+	REVOKE_LINE(rb[2] |= BIT(17));
+	REVOKE_LINE(rb[2] |= BIT(31));
+	REVOKE_LINE(rb[2] &= ~BIT(16));
+	REVOKE_LINE(rb[2] |= 1);
+	REVOKE_LINE(rb[3] = 30);
+	REVOKE_LINE(rb[3] = 30 | (39 << 6));
+	REVOKE_LINE(rb[6] |= BIT(28));
+	REVOKE_LINE(rb[6] |= BIT(8));
+	REVOKE_LINE(rb[38] = U32_MAX);
+	REVOKE_LINE(unit.audio.preamp[1].custom = true);
+	REVOKE_LINE(unit.audio.preamp[0].unison_owned = true);
+	REVOKE_LINE(routed = s->direct_mask = 2);
+	REVOKE_LINE(unit.audio.clock_lock_changes++);
+	REVOKE_LINE(unit.audio.sample_rate = 44100);
+	REVOKE_LINE(unit.audio.running_subs = 1);
+	REVOKE_LINE(unit.audio.mkii_stops++);
+	REVOKE_LINE(ready = false);
+#undef REVOKE_LINE
+
+	runtime(1);
+	bench_hp(0);
+	assert(!change(UA_MKII_GAIN1, 38));
+	stale[2] = unit.mixer_rb_generation;
+	now += 200 * NSEC_PER_MSEC;
+	check_line(0, 0);
+	readback();
+	check_line(38, 40);
+	stale[3] = now + NSEC_PER_SEC;
+	assert(ua_mkii_control_request(&unit, stale) == -ESTALE && change(UA_MKII_GAIN1, 39));
+	assert(!change(UA_MKII_GAIN1, 37));
+	rb[0] |= BIT(26);
+	readback();
+	rb[0] &= ~BIT(26);
+	readback();
+	check_line(37, 40);
+	assert(!change(UA_MKII_GAIN1, 36) && !change(UA_MKII_DIRECT1, 1));
+	readback();
+	check_line(0, 0);
+	assert(!change(UA_MKII_DIRECT1, 0));
+	readback();
+	check_line(36, 40);
+	assert(!change(UA_MKII_GAIN1, 35));
+	mutex_lock(&unit.lock);
+	ua_mkii_monitor_readback(&unit, 0);
+	mutex_unlock(&unit.lock);
+	check_line(0, 0);
+	readback();
+	check_line(35, 40);
+	/* A request can see ownership change before the next serviced sample. */
+	assert(!change(UA_MKII_GAIN1, 34));
+	unit.audio.preamp[1].unison_owned = true;
+	assert(change(UA_MKII_GAIN1, 35) == -ESTALE);
+	unit.audio.preamp[1].unison_owned = false;
+	check_line(0, 0);
+	readback();
+	check_line(34, 40);
+	assert(change(UA_MKII_GAIN1, 35) == -ERANGE);
+
+	runtime(1);
+	bench_hp(0);
+	fault = DIRECT_BLIP;
+	assert(change(UA_MKII_GAIN1, 38) == -ESTALE && !writes && !s->invalid);
+	check_line(0, 0);
+	runtime(1);
+	bench_hp(0);
+	fault = XRUN;
+	assert(change(UA_MKII_GAIN1, 38) == -EIO && !writes && s->invalid);
+	check_line(0, 0);
+	runtime(1);
+	bench_hp(0);
+	fault = HP_AFTER;
+	assert(change(UA_MKII_PHASE2, 1) == -EIO && s->invalid && !s->verified && writes == 6);
+	check_line(0, 0);
 }
 
 static void bench_inputs(void)
@@ -1039,6 +1199,7 @@ int main(void)
 	DENY(unit.mixer_zero_pending = 1);
 	DENY(wr = rd = unit.mixer_seq_wr = U32_MAX - 2);
 	controls();
+	desktop_line();
 	bench_inputs();
 	headphones();
 	for (i = 1; i <= 2; i++) {

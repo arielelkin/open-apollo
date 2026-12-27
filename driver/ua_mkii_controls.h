@@ -52,6 +52,7 @@ static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value
 		gain = ua_preamp_gain_db_from_code(UA_RB_PREAMP_GAINC(ua->mixer_rb_data[3], ch));
 		if (gain < UA_PREAMP_GAIN_MIN_DB || gain > 47 ||
 		    value < UA_PREAMP_GAIN_MIN_DB || value > 47 ||
+		    (mkii_controls == 1 && value > ua->mkii_monitor.line_ceiling[ch]) ||
 		    abs((int)value - gain) != 1)
 			return -ERANGE;
 		if (ua_mkii_preamp_field(ua, batch, ch, UA_PREAMP_PARAM_GAIN_C, value - 9) ||
@@ -128,7 +129,8 @@ static int ua_mkii_control_batch(struct ua_device *ua, unsigned int id, u32 valu
 		if (direct || !ua_mkii_effect_allowed(&ua->mkii_monitor, mon, id, value))
 			return -EPERM;
 	} else if (id >= UA_MKII_GAIN1) {
-		if (mkii_controls != 2 || direct || (mon & UA_MKII_MON_FIELDS) != BIT(16))
+		if ((mkii_controls != 2 && id > UA_MKII_PHASE2) ||
+		    direct || (mon & UA_MKII_MON_FIELDS) != BIT(16))
 			return -EPERM;
 	} else if (!attenuate && (UA_RB_MON_DIM(mon) || UA_RB_MON_MONO(mon))) {
 		return -EPERM;
@@ -207,6 +209,8 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 		scope = UA_MKII_HEADPHONES;
 	else if (id >= UA_MKII_MICLINE1)
 		scope = UA_MKII_BENCH_INPUT;
+	else if (id >= UA_MKII_GAIN1 && mkii_controls == 1)
+		scope = UA_MKII_LINE;
 
 	mutex_lock(&ua->lock);
 	ret = -ESTALE;
@@ -214,8 +218,9 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 		ret = -EIO;
 		goto out;
 	}
-	if (!ua_mkii_current_panel(ua, generation) || !ua_mkii_monitor_current(expires) ||
-	    !ua_mkii_panel_allowed(ua, scope))
+	if (!ua_mkii_current_panel(ua, generation) || !ua_mkii_monitor_current(expires))
+		goto out;
+	if (scope == UA_MKII_LINE ? !ua_mkii_line_ready(ua) : !ua_mkii_panel_allowed(ua, scope))
 		goto out;
 	ret = ua_mkii_control_batch(ua, id, value, batch);
 	if (ret < 0)
@@ -229,8 +234,10 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 	ret = ua_mkii_monitor_change(ua, batch, ret, expires, scope);
 	s->busy = false;
 	s->transport = 0;
-	if (ret)
+	if (ret) {
 		ua_mkii_hp_reset(s);
+		ua_mkii_line_reset(s);
+	}
 	if (ret && s->published == s->attempted) {
 		s->invalid = true;
 		ret = -EIO;

@@ -1971,6 +1971,7 @@ struct ua_audio {
 };
 struct ua_device { struct ua_audio audio; u32 mixer_rb_data[4]; bool mixer_rb_seen, aceface_done, mkii_pcm_failed; };
 """ + macros + csrc.extract(hdr, 'static inline int ua_preamp_gain_db_from_code(') +
+                       csrc.extract(audio, 'bool ua_mkii_layout_ready(') +
                        csrc.extract(audio, 'static bool ua_mkii_io_ready(') +
                        csrc.extract(audio, 'static bool ua_mkii_pcm_ready(') + r"""
 int main(void)
