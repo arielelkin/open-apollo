@@ -67,8 +67,9 @@ u32 ua_mkii_hp_ceiling(struct ua_device *ua)
 }
 
 /* A change outside a transaction can be learned only after zero in this
- * same uninterrupted HP focus period. Track our own writes too, so that
- * the first idle sample cannot mistake a software move for a knob turn.
+ * same uninterrupted HP focus period at a fixed MON position. Track our
+ * own writes too, so the first idle sample cannot mistake a software move
+ * for a knob turn.
  */
 static void ua_mkii_hp_observe(struct ua_device *ua)
 {
@@ -81,7 +82,8 @@ static void ua_mkii_hp_observe(struct ua_device *ua)
 		ua_mkii_hp_reset(s);
 		return;
 	}
-	if (!ua_mkii_monitor_fresh(ua))
+	if (!ua_mkii_monitor_fresh(ua) ||
+	    ((s->monitor ^ ua->mixer_rb_data[2]) & UA_MKII_MON_FIELDS))
 		ua_mkii_hp_reset(s);
 	if (!s->busy && s->hp_zero && hp != s->hp_last)
 		s->hp_ceiling = min_t(u32, hp, 148);

@@ -753,6 +753,85 @@ static void headphones(void)
 	assert(change(UA_MKII_HP, 12) == -EIO && !s->hp_ceiling && s->invalid);
 }
 
+static void live_headphones(void)
+{
+	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
+	u32 *rb = unit.mixer_rb_data;
+
+	runtime(1);
+	panel_monitor(136); /* No unmute at zero yet. */
+	rb[0] |= BIT(26);
+	readback();
+	assert(change(UA_MKII_HP, 12) && !writes);
+
+	for (u32 mon = 0; mon <= 148; mon++) {
+		runtime(1);
+		panel_monitor(0);
+		panel_monitor(mon);
+		rb[0] |= BIT(26);
+		readback();
+		if (!mon || mon > 136) {
+			assert(change(UA_MKII_HP, 0) && !writes);
+			continue;
+		}
+		/* Attenuation needs no calibration. Restore requires a new
+		 * physical HP turn after zero, without moving MON.
+		 */
+		assert(!change(UA_MKII_HP, 0) && rb[2] == mon && last_mask == 0xff00);
+		assert(change(UA_MKII_HP, 1));
+		rb[2] |= 24 << 8;
+		readback();
+		assert(s->hp_ceiling == 24);
+		assert(!change(UA_MKII_HP, 12) && rb[2] == (mon | (12 << 8)));
+		assert(change(UA_MKII_HP, 25) && !change(UA_MKII_HP, 24));
+		assert(rb[2] == (mon | (24 << 8)) && last_mask == 0xff00);
+		assert(change(UA_MKII_LEVEL, 0) && change(UA_MKII_MUTE, 1));
+	}
+
+	/* Both endpoints are legal but changing MON revokes the ceiling,
+	 * even between polls, including parked <-> playing transitions.
+	 */
+	runtime(1);
+	panel_monitor(0);
+	panel_monitor(136);
+	rb[0] |= BIT(26);
+	rb[2] = 136;
+	readback();
+	rb[2] |= 24 << 8;
+	readback();
+	assert(s->hp_ceiling == 24 && !change(UA_MKII_HP, 12));
+	rb[2]--;
+	readback();
+	assert(!s->hp_ceiling && !s->hp_zero && change(UA_MKII_HP, 13));
+	rb[2] = 135;
+	readback();
+	rb[2] |= 24 << 8;
+	readback();
+	assert(s->hp_ceiling == 24);
+	panel_hp(24);
+	assert(!s->hp_ceiling && !s->hp_zero);
+	panel_hp(0);
+	panel_hp(24);
+	assert(s->hp_ceiling == 24);
+	rb[2] = (24 << 8) | 135;
+	readback();
+	readback();
+	assert(!s->hp_ceiling && !s->hp_zero);
+	assert(!change(UA_MKII_HP, 12) && change(UA_MKII_HP, 13));
+	for (u32 bit = 16; bit <= 17; bit++) {
+		rb[2] = BIT(bit) | (12 << 8) | 135;
+		readback();
+		assert(change(UA_MKII_HP, 0));
+	}
+	rb[2] = BIT(31) | (12 << 8) | 135;
+	readback();
+	assert(change(UA_MKII_HP, 0));
+	rb[2] = (12 << 8) | 135;
+	routed = s->direct_mask = 1;
+	readback();
+	assert(change(UA_MKII_HP, 0));
+}
+
 static void live_effect(unsigned int mode, int id)
 {
 	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
@@ -1202,6 +1281,7 @@ int main(void)
 	desktop_line();
 	bench_inputs();
 	headphones();
+	live_headphones();
 	for (i = 1; i <= 2; i++) {
 		live_effect(i, UA_MKII_DIM);
 		live_effect(i, UA_MKII_MONO);

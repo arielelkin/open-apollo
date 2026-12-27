@@ -31,6 +31,7 @@ struct ua_device {
     bool mkii_test, mkii_pcm_open, mkii_capture_used, mixer_ready;
     bool mixer_rb_seen, host, mixer_dirty, mkii_panel_used, mkii_panel_published;
     u32 mixer_val[38], mixer_zero_pending;
+    struct { bool unmuted_at_zero; u32 resume_level; } mkii_monitor;
     int lock;
     struct { bool transport_running, ax_fault_latch, dsp_service_running; int dsp_service_count;
         struct { bool custom, unison_owned; } preamp[2]; } audio;

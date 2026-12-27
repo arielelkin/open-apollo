@@ -518,12 +518,18 @@ An uncertain result after publication invalidates further writes.
   Mute and attenuation remain available with either bit set.
 - Turning either input send on or off requires muted minimum with DIM
   and MONO clear. Both sends default off. Neither changes LINE capture.
-- Mode 1 can adjust HP1 with physical HP focus, MON muted at zero and
-  sends, DIM and MONO off. After observing the minimum, the driver learns
-  an upper bound from physical HP changes during the same focus period.
-  Software can attenuate or restore up to that bound. The maximum is 148,
-  with at most 12 steps up per request. Losing eligibility or fresh
-  readback clears the bound. The driver never changes focus or HP routing.
+- Mode 1 can adjust HP1 with physical HP focus and sends, DIM and MONO
+  off. MON can be muted at zero, or playing at 1–136 within its restore
+  limit after an observed stereo unmute at zero. Software can lower HP
+  immediately. After observing HP at zero, the driver learns an upper
+  bound from physical HP changes during the same focus period. Software
+  can restore up to that bound, at most 148 and 12 steps up per request.
+  Changing MON level or mute, losing eligibility or losing fresh readback
+  clears the bound. The driver never changes focus or HP routing.
+  Independent adjustment during playback has software coverage. First
+  run the matching bench check with an independent recorder on MON.
+  Then check both analog outputs with speakers disconnected and headphones
+  off your ears before relying on the control.
 - Mode 1 also permits LINE gain, low cut and polarity with MON selected,
   muted at zero, HP at zero, both sends and effects off, and two unlinked
   LINE inputs at 10–47 dB without plug-in ownership. Each gain moves by

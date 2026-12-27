@@ -62,6 +62,22 @@ static bool ua_mkii_parked(u32 mon)
 		!UA_RB_MON_DIM(mon) && !UA_RB_MON_MONO(mon);
 }
 
+/* During playback the bench has one fixed MON checkpoint. The desktop
+ * also requires an observed unmute at zero and the current restore limit.
+ */
+static bool ua_mkii_hp_live(struct ua_device *ua, u32 mon)
+{
+	u32 raw = UA_RB_MON_VOLUME(mon);
+
+	if (!raw || raw > 136 || UA_RB_MON_MUTE(mon) || UA_RB_MON_DIM(mon) ||
+	    UA_RB_MON_MONO(mon))
+		return false;
+	if (mkii_controls == 2)
+		return raw == 136;
+	return mkii_controls == 1 && ua->mkii_monitor.unmuted_at_zero &&
+		raw <= ua->mkii_monitor.resume_level;
+}
+
 static bool ua_mkii_link_matched(const u32 *rb)
 {
 	u32 f = rb[0];
@@ -92,12 +108,10 @@ static bool ua_mkii_panel_allowed(struct ua_device *ua, enum ua_mkii_panel_scope
 	if (!mkii_controls && (UA_RB_MON_DIM(rb[2]) || UA_RB_MON_MONO(rb[2])))
 		return false;
 	if (input || hp) {
-		bool live = hp && mkii_controls == 2 && UA_RB_MON_VOLUME(rb[2]) == 136 &&
-			    !UA_RB_MON_MUTE(rb[2]) && !UA_RB_MON_DIM(rb[2]) && !UA_RB_MON_MONO(rb[2]);
-
 		if (!mkii_controls || (input && (mkii_controls != (bench ? 2 : 1) ||
 						UA_RB_HP1_VOLUME(rb[2]))) ||
-		    (!ua_mkii_parked(rb[2]) && !live) || ua_strips_mkii_monitor(ua))
+		    (!ua_mkii_parked(rb[2]) && !(hp && ua_mkii_hp_live(ua, rb[2]))) ||
+		    ua_strips_mkii_monitor(ua))
 			return false;
 	}
 	for (i = 0; i < 2; i++) {
