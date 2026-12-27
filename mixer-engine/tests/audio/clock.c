@@ -59,7 +59,15 @@ static int begin(snd_pcm_ioplug_t *io)
         return -EIO;
     }
     struct tick *s = io->private_data;
-    const struct itimerspec ts = {{0, 10000000}, {0, 10000000}};
+    struct itimerspec ts = {{0, 10000000}, {0, 10000000}};
+    if (io->period_size != 2048) {
+        /* Desktop workers can wake on absolute SAMPLE_POS crossings,
+         * not on whole periods relative to PREPARE. Approximate the
+         * driver's 1 ms polling with a half-tick observation delay. */
+        ts.it_interval.tv_nsec = io->period_size * 1000000000ULL / 48000;
+        ts.it_value.tv_nsec =
+            (io->period_size - frame() % io->period_size) * 1000000000ULL / 48000 + 500000;
+    }
     if (io->stream == SND_PCM_STREAM_PLAYBACK) {
         FILE *f = fopen("prefill.frames", "w");
         if (!f)
@@ -119,10 +127,20 @@ static snd_pcm_sframes_t pos(snd_pcm_ioplug_t *io)
     /* A late capture wakeup can expose two complete periods at once.
      * Start at a pair boundary, after normal playback prefill. */
     uint64_t elapsed = frame() - s->origin;
+    /* A desktop PREPARE can land anywhere in a hardware period. Delay
+     * the actual read notification rather than requiring a poll inside
+     * a particular fraction of the period. Exercise the live path too. */
+    if (s->late_pair && io->period_size != 2048 &&
+        ((s->late_pair == 1 && elapsed >= 70 * io->period_size) ||
+         (s->late_pair == 2 && !unlink("delay-active")))) {
+        usleep(3 * io->period_size * 1000000ULL / (4 * 48000));
+        mark(io, s->late_pair++ == 1 ? "late-pair" : "late-active");
+        elapsed = frame() - s->origin;
+    }
     /* Playback has a 20 ms head start in this case. Report the pair
      * ending at period 70 three quarters of a period late. The device
      * keeps running and both periods must subsequently be delivered. */
-    if (s->late_pair && elapsed >= 70 * io->period_size &&
+    if (s->late_pair && io->period_size == 2048 && elapsed >= 70 * io->period_size &&
         elapsed < 70 * io->period_size + 3 * io->period_size / 4) {
         if (s->late_pair == 1) {
             mark(io, "late-pair");
@@ -216,9 +234,10 @@ SND_PCM_PLUGIN_DEFINE_FUNC(oafixture)
         finish(&s->io);
         return err;
     }
+    const unsigned period = access("desktop-pcm", F_OK) == 0 ? 256 : 2048;
     const unsigned params[] = {
         SND_PCM_ACCESS_RW_INTERLEAVED, SND_PCM_FORMAT_S32_LE, channels, 48000,
-        2048 * 4 * channels,           8192 * 4 * channels,   4};
+        period * 4 * channels,         8192 * 4 * channels,   8192 / period};
     for (unsigned i = 0; i < sizeof(params) / sizeof(params[0]); i++) {
         err = snd_pcm_ioplug_set_param_list(&s->io, i, 1, &params[i]);
         if (err < 0) {

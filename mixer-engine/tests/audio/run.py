@@ -15,6 +15,7 @@ import select
 import shlex
 import shutil
 import signal
+import socket
 import subprocess as sp
 import sys
 import tempfile
@@ -588,13 +589,20 @@ def build(root, *, worker_lag=None):
     flags = shlex.split(sp.check_output(
         ["pkg-config", "--cflags", "--libs", "libpipewire-0.3 >= 0.3.68", "alsa"], text=True))
     sp.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-std=gnu11",
-            ENGINE / "audio/duplex.c", ENGINE / "audio/pcm.c", *flags, "-o", audio.BRIDGE],
+            ENGINE / "audio/duplex.c", ENGINE / "audio/pcm.c", ENGINE / "audio/desktop.c",
+            *flags, "-lm", "-o", audio.BRIDGE],
            check=True)
     build_clock(root, worker_lag=worker_lag)
 
 
-async def desktop_latency(root, mode, prefix):
-    """Measure LINE to MON with a direct PipeWire link in place of a DAW."""
+def desktop_server():
+    """Let the desktop choose a quantum as clients arrive."""
+    server = audio.SERVER.replace("clock.quantum = 2048", "clock.quantum = 1024")
+    return server.replace("clock.min-quantum = 2048", "clock.min-quantum = 32")
+
+
+async def desktop_latency(root, mode, prefix, jack=None):
+    """Measure LINE to MON through two PipeWire links or a JACK client."""
     import oa_desktop as desktop
 
     backend = root / mode
@@ -604,68 +612,135 @@ async def desktop_latency(root, mode, prefix):
         f.truncate(40 * RATE * 64)
     direct = mode == "direct"
     user = audio.Supervisor(backend if direct else backend / "desktop", lambda: None)
+    owner, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    resize = mode == "native-resize"
+    native = mode in ("native", "native-late", "native-resize")
+    if native:
+        (backend / "desktop-pcm").touch()
+        if mode == "native-late":
+            (backend / "late-playback").touch()
+            (backend / "batch-capture").touch()
+            (backend / "late-pair").touch()
+        if jack:
+            import jack_graph
+            jack_graph.build(backend, jack, prefix / "include")
 
     def measure():
         session = desktop.Desktop(backend, env=user.env, pactl=shutil.which("pactl"), normal=True,
-                                  pipewire_prefix=prefix)
-        with contextlib.nullcontext() if direct else session:
-            names = desktop.TARGETS if direct else desktop.NAMES
-            for side in ("FL", "FR"):
-                session.pipewire("pw-link", f"{names['source']}:capture_{side}",
-                                 f"{names['sink']}:playback_{side}")
+                                  pipewire_prefix=prefix, native=owner if native else None)
+        with contextlib.ExitStack() as cleanup:
+            if not direct:
+                cleanup.enter_context(session)
+            if native:
+                session.activate()
+            if native and jack:
+                env = dict(user.env, LD_LIBRARY_PATH=str(jack), JACK_NO_START_SERVER="1")
+                if resize:
+                    # Let one client observe ordinary negotiation like a
+                    # native app. JACK normally locks the current quantum.
+                    env["PIPEWIRE_PROPS"] = "{ node.lock-quantum = false }"
+                client = cleanup.enter_context(sp.Popen([backend / "links", "roundtrip"], env=env,
+                                                       cwd=backend, stdin=sp.PIPE, stdout=sp.PIPE))
+                cleanup.callback(client.kill)
+                assert select.select([client.stdout], [], [], 5)[0]
+                assert client.stdout.readline().strip() == b"ready"
+            else:
+                names = desktop.TARGETS if direct else desktop.NAMES
+                for side in ("FL", "FR"):
+                    session.pipewire("pw-link", f"{names['source']}:capture_{side}",
+                                     f"{names['sink']}:playback_{side}")
 
-            # Schedule three short stereo pulses after startup. Measure sample
+            # Schedule short stereo pulses after startup. Measure sample
             # indices on the common mock clock, independent of file buffering.
             log = (backend / "pcm.calls").read_text().splitlines()
             origin = {row[0]: int(row.split()[2]) for row in log if " origin " in row}
             assert origin.keys() == {"C", "P"}, "missing PREPARE clock"
+            if mode == "native-late":
+                assert log.count("C late-pair") == 1, "late wakeup not exercised"
             start = time.monotonic_ns() * RATE // 10**9 - origin["C"] + RATE
-            sent = [start + n * RATE for n in range(3)]
+            sent = [start + n * RATE for n in range(12 if resize else 3)]
             # Keep both channels active between markers to catch silent gaps.
             # A smooth pulse avoids threshold crossings from resampler ringing.
-            pulse = array("i", [2**25, -2**25] + [0] * 14) * RATE
+            # Keep even the peak below the driver fixture's 1/64 limit.
+            base = 2**23 if native else 2**25
+            pulse = array("i", [base, -base] + [0] * 14) * RATE
             for i in range(128):
-                peak = 2**25 + round(2**26 * math.sin(math.pi * i / 128)**2)
+                peak = base + round(2 * base * math.sin(math.pi * i / 128)**2)
                 pulse[i * 16], pulse[i * 16 + 1] = peak, -peak
             with line.open("r+b") as f:
                 for frame in sent:
                     f.seek(frame * 64)
                     pulse.tofile(f)
             output = backend / "monitor.raw"
-            deadline = time.monotonic() + 7
+            deadline = time.monotonic() + len(sent) + 4
+            if resize or mode == "native-late":
+                # Inject the event well inside the continuous stereo signal.
+                while output.stat().st_size < (sent[0] + RATE // 2) * 40:
+                    assert (backend / "ready").exists() and time.monotonic() < deadline
+                    time.sleep(.025)
+                if resize:
+                    # A second app plays silence and exits. Forcing the
+                    # server quantum would instead restart the whole graph.
+                    sp.run(["pw-play", "--latency", "512", "--target", desktop.NAMES["sink"],
+                            "--format", "s16", "--rate", str(RATE), "--channels", "2", "-"],
+                           input=bytes(4 * RATE * 7), cwd=backend, env=user.env,
+                           timeout=10, check=True)
+                else:
+                    (backend / "delay-active").touch()
             while output.stat().st_size < (sent[-1] + 2 * RATE) * 40:
                 assert (backend / "ready").exists() and time.monotonic() < deadline
                 time.sleep(.05)
             if not direct:
                 session.check()
+            if mode == "native-late":
+                assert (backend / "pcm.calls").read_text().splitlines().count("C late-active") == 1
+            if native and jack:
+                response, _ = client.communicate(b"q", timeout=5)
+                assert client.returncode == 0
+                quantum, *ranges, smallest, largest = map(int, response.split())
+                print("JACK", quantum, ranges, "block sizes", smallest, largest)
+                if resize:
+                    assert (smallest, largest, quantum) == (512, 1024, 1024)
+                else:
+                    assert smallest == largest == quantum
+                assert len(ranges) == 8 and ranges[:4] == ranges[4:] and min(ranges) > 0
             with output.open("rb") as f:
                 data = array("i", f.read((sent[-1] + 2 * RATE) * 40))
+            assert not any(data[:8192 * 10]), "audible startup ring"
             assert all(not any(data[lane::10]) for lane in range(2, 10)), "unexpected output"
             received = []
             for i, sample in enumerate(data[::10]):
-                if sample > 2**26 and (not received or i - received[-1] > 2048):
-                    assert data[i * 10 + 1] < -(2**26), "missing right channel"
+                if sample > 2 * base and (not received or i - received[-1] > 2048):
+                    assert data[i * 10 + 1] < -2 * base, "missing right channel"
                     received.append(i)
             assert len(received) == len(sent), (mode, sent, received)
-            rising = next(i for i, sample in enumerate(pulse[::16]) if sample > 2**26)
+            rising = next(i for i, sample in enumerate(pulse[::16]) if sample > 2 * base)
             delay = [b + origin["P"] - a - rising - origin["C"] for a, b in zip(sent, received)]
             assert min(delay) > 0
             gaps = [i for i in range(received[0] * 10, received[-1] * 10, 10)
-                    if data[i] < 2**22 or data[i + 1] > -(2**22)]
+                    if data[i] < base // 8 or data[i + 1] > -(base // 8)]
             silent = sum(data[i] == data[i + 1] == 0 for i in gaps)
             print(mode, delay, "frames", [round(n * 1000 / RATE, 1) for n in delay], "ms",
                   len(gaps), "low-level frames,", silent, "silent", flush=True)
             assert not gaps, (mode, "stereo gaps", len(gaps))
+            if native and jack:
+                # Both the graph request and the ALSA wake can straddle
+                # startup. Compare to the actual ports Ardour would use.
+                tolerance = quantum + audio.DESKTOP_FRAMES
+                lo, hi = ranges[0] + ranges[2], ranges[1] + ranges[3]
+                assert lo - tolerance <= min(delay) <= max(delay) <= hi + tolerance, (
+                    "JACK latency disagrees with marker positions", delay, ranges)
 
     try:
         if not direct:
             user.folder.mkdir(mode=0o700)
-            # Only the simulated desktop runs at 1024. The engine stays at 2048.
-            with patch.object(audio, "SERVER", audio.SERVER.replace("2048", "1024")):
+            server = desktop_server() if native else audio.SERVER.replace("2048", "1024")
+            with patch.object(audio, "SERVER", server):
                 await user.prepare()
         ready = asyncio.Event()
-        task = asyncio.create_task(audio.serve(backend, lambda: PCM, lambda: None,
+        task = asyncio.create_task(audio.serve(backend, lambda: DRIVER_PCM if native else PCM, lambda: None,
                                                lambda _: ready.set(), plugins=root,
+                                               desktop=(user.folder, peer) if native else None,
                                                pipewire_prefix=prefix, unity=True))
         try:
             await user.wait(lambda: ready.is_set() or task.done(), "fake duplex", timeout=10)
@@ -680,6 +755,8 @@ async def desktop_latency(root, mode, prefix):
                 await task
     finally:
         user.stop()
+        owner.close()
+        peer.close()
 
 
 def main():
@@ -689,19 +766,31 @@ def main():
     parser.add_argument("--desktop-latency", action="store_true",
                         help="measure the direct and desktop LINE to MON delay with mock PCMs")
     parser.add_argument("--pipewire-prefix", type=Path)
+    parser.add_argument("--desktop-jack", type=Path,
+                        help="exercise the Console route through this PipeWire JACK library")
     args = parser.parse_args()
     if args.pipewire_prefix and not args.desktop_latency:
         parser.error("--pipewire-prefix requires --desktop-latency")
     if args.desktop_latency and not shutil.which("pactl"):
         parser.error("--desktop-latency requires pactl")
-    with tempfile.TemporaryDirectory(prefix="oa-test-", dir="/tmp") as work:
+    if args.desktop_jack and not args.desktop_latency:
+        parser.error("--desktop-jack requires --desktop-latency")
+    with tempfile.TemporaryDirectory(prefix="oa-stereo-" if args.desktop_jack else "oa-test-",
+                                     dir="/tmp") as work:
         root = Path(work)
-        build(root)
+        build(root, worker_lag=512 if args.desktop_jack else None)
         if args.desktop_latency:
             sys.path.insert(0, str(CLI.parent))
-            print("48 kHz LINE to MON, 2048 engine / 1024 desktop", flush=True)
-            for mode in ("direct", "desktop"):
-                asyncio.run(desktop_latency(root, mode, args.pipewire_prefix))
+            if args.desktop_jack:
+                sys.path.insert(0, str(ENGINE.parent / "driver/tests"))
+                from ardour_roundtrip import pipewire_jack
+                args.desktop_jack = pipewire_jack(args.desktop_jack)
+                modes = ("native", "native-late", "native-resize")
+                args.pipewire_prefix = args.pipewire_prefix or Path("/usr")
+            else:
+                modes = ("direct", "desktop")
+            for mode in modes:
+                asyncio.run(desktop_latency(root, mode, args.pipewire_prefix, args.desktop_jack))
             return
         reject_invalid_playback(root)
         adapter_stops(root)

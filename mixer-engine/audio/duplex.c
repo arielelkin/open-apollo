@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * PipeWire client for the daemon's private stereo session. There are no
- * ALSA devices in this graph. The capture pipe supplies the sample clock
- * and the playback pipe takes the result. Losing either ends this session.
+ * The daemon owns the two PCM workers. Losing either ends this session.
  *
- * All callbacks run on the main loop. One 2048-frame capture period drives
- * one graph cycle. Keep the hardware ring size and rate independent of the
- * applications in the graph. Only MON L/R may ever receive playback data.
+ * One capture period drives each cycle of the private graph. In the
+ * desktop graph, desktop.c handles the independent PipeWire clock.
+ * Only MON L/R may ever receive playback data.
  */
 #include "pcm.h"
+#include "desktop.h"
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
 #include <errno.h>
@@ -34,6 +33,7 @@ enum { BACKLOG = 3, PREFILL = RING / FRAMES };
 
 struct graph {
     struct pw_main_loop *main;
+    struct desktop *desktop;
     struct pw_loop *loop;
     struct pw_stream *line, *monitor;
     struct spa_source *input, *output, *pace;
@@ -43,7 +43,7 @@ struct graph {
     uint64_t cycles, captured, queued, written;
     unsigned silence;
     size_t read_offset, write_offset;
-    bool unity, priming, ready, failed;
+    bool unity, priming, ready, failed, requested;
     int32_t capture[FRAMES][INPUTS];
     int32_t playback[BACKLOG][FRAMES][OUTPUTS];
 };
@@ -138,6 +138,50 @@ static void output_ready(void *data, int fd, uint32_t mask)
         fail(g, "lost playback pipe");
     else
         flush(g);
+}
+
+/* ALSA's watermark indicates room for more data, not an underrun. A
+ * graph callback and a request can arrive in either order. While the
+ * queued audio plays, keep one outstanding request for the next block. */
+static void playback_ready(void *data, uint64_t count)
+{
+    struct graph *g = data;
+    (void)count;
+    if (!g->requested || !supervised(g))
+        return;
+    int result = desktop_playback(g->desktop, g->playback[0]);
+    if (result == -EAGAIN)
+        return;
+    size_t size = DESKTOP_FRAMES * sizeof(g->playback[0][0]);
+    if (result < 0) {
+        bool streaming;
+        const char *why = desktop_check(g->desktop, &streaming);
+        fail(g, why ? why : "invalid desktop MON queue");
+        return;
+    }
+    if (send(STDOUT_FILENO, g->playback[0], size, MSG_DONTWAIT | MSG_NOSIGNAL) != (ssize_t)size) {
+        fail(g, "desktop playback handoff");
+        return;
+    }
+    g->requested = false;
+    g->queued++;
+}
+
+static void playback_request(void *data, int fd, uint32_t mask)
+{
+    struct graph *g = data;
+    uint64_t completed;
+    if (!supervised(g))
+        return;
+    if (mask & (SPA_IO_ERR | SPA_IO_HUP) || !g->ready || g->requested ||
+        recv(fd, &completed, sizeof(completed), MSG_TRUNC | MSG_DONTWAIT) != sizeof(completed) ||
+        completed != g->queued) {
+        fail(g, "lost desktop playback");
+        return;
+    }
+    g->written = completed;
+    g->requested = true;
+    playback_ready(g, 0);
 }
 
 static struct spa_data *stereo_buffer(struct pw_buffer *b)
@@ -279,14 +323,15 @@ static void input_ready(void *data, int fd, uint32_t mask)
     struct graph *g = data;
     if (!supervised(g))
         return;
-    if (mask & (SPA_IO_ERR | SPA_IO_HUP) || !g->ready || g->cycles != g->queued ||
+    if (mask & (SPA_IO_ERR | SPA_IO_HUP) || !g->ready || (!g->desktop && g->cycles != g->queued) ||
         g->cycles != g->captured) {
         fail(g, "lost capture or graph period");
         return;
     }
-    while (g->read_offset < sizeof(g->capture)) {
+    size_t block = g->desktop ? DESKTOP_FRAMES * 2 * sizeof(int32_t) : sizeof(g->capture);
+    while (g->read_offset < block) {
         ssize_t n =
-            read(fd, (char *)g->capture + g->read_offset, sizeof(g->capture) - g->read_offset);
+            read(fd, (char *)g->capture + g->read_offset, block - g->read_offset);
         if (n < 0 && errno == EINTR)
             continue;
         if (n < 0 && errno == EAGAIN)
@@ -297,13 +342,22 @@ static void input_ready(void *data, int fd, uint32_t mask)
         }
         g->read_offset += n;
     }
+    g->last = now(CLOCK_BOOTTIME);
+    g->cycles++;
+    g->read_offset = 0;
+    if (g->desktop) {
+        const char *why = desktop_capture(g->desktop, &g->capture[0][0]);
+        if (why) {
+            fail(g, why);
+            return;
+        }
+        g->captured++;
+        return;
+    }
     if (pw_loop_update_io(g->loop, g->input, 0) < 0) {
         fail(g, "cannot pause capture polling");
         return;
     }
-    g->last = now(CLOCK_BOOTTIME);
-    g->cycles++;
-    g->read_offset = 0;
     drive(g, 0);
 }
 
@@ -316,9 +370,24 @@ static void tick(void *data, uint64_t expirations)
         return;
     if (!supervised(g))
         return;
-    bool streaming = pw_stream_get_state(g->line, NULL) == PW_STREAM_STATE_STREAMING &&
-                     pw_stream_get_state(g->monitor, NULL) == PW_STREAM_STATE_STREAMING &&
-                     pw_stream_is_driving(g->line);
+    bool streaming;
+    if (g->desktop) {
+        const char *why = desktop_check(g->desktop, &streaming);
+        if (why) {
+            fail(g, why);
+            return;
+        }
+        if (streaming && !g->ready) {
+            g->ready = true;
+            g->last = t;
+            if (pw_loop_update_io(g->loop, g->input, SPA_IO_IN) < 0)
+                fail(g, "desktop capture startup");
+        }
+    } else {
+        streaming = pw_stream_get_state(g->line, NULL) == PW_STREAM_STATE_STREAMING &&
+                    pw_stream_get_state(g->monitor, NULL) == PW_STREAM_STATE_STREAMING &&
+                    pw_stream_is_driving(g->line);
+    }
     if (!g->ready) {
         /* Let PipeWire negotiate the first cycle on silence before reading
          * a single capture period. Some versions skip the first LINE callback. */
@@ -399,28 +468,44 @@ static bool nonblocking_pipe(int fd)
     return flags >= 0 && is_pipe(fd) && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
+static bool packet_socket(int fd)
+{
+    int type;
+    socklen_t len = sizeof(type);
+    return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0 && type == SOCK_SEQPACKET;
+}
+
 int main(int argc, char **argv)
 {
     static struct graph g;
     char *end;
+    if (argc < 2 || !geteuid())
+        return EXIT_FAILURE;
+    if (argc == 2 && (!strcmp(argv[1], "--desktop-capture") ||
+                      !strcmp(argv[1], "--desktop-playback"))) {
+        bool capture = !strcmp(argv[1], "--desktop-capture");
+        if (!getenv("ALSA_CONFIG_PATH") ||
+            !(capture ? is_pipe(STDOUT_FILENO) : packet_socket(STDIN_FILENO)))
+            return EXIT_FAILURE;
+        return run_pcm(capture, !capture, true);
+    }
     /* Only the desktop owner opts in, at startup, for both playback stages. */
-    g.unity = argc == 3 && !strcmp(argv[2], "--unity");
-    if ((argc != 2 && !g.unity) || !geteuid())
+    bool desktop = argc == 5 && !strcmp(argv[3], "--desktop");
+    g.unity = (argc == 3 || desktop) && !strcmp(argv[2], "--unity");
+    if (argc != 2 && !g.unity)
         return EXIT_FAILURE;
     if (!strcmp(argv[1], "--capture") || !strcmp(argv[1], "--playback")) {
         bool capture = !strcmp(argv[1], "--capture");
-        if ((capture && g.unity) || !getenv("ALSA_CONFIG_PATH") ||
+        if (desktop || (capture && g.unity) || !getenv("ALSA_CONFIG_PATH") ||
             !is_pipe(capture ? STDOUT_FILENO : STDIN_FILENO))
             return EXIT_FAILURE;
-        return run_pcm(capture, g.unity);
+        return run_pcm(capture, g.unity, false);
     }
-    if (!nonblocking_pipe(STDIN_FILENO) || !nonblocking_pipe(STDOUT_FILENO))
+    if (!nonblocking_pipe(STDIN_FILENO) ||
+        !(desktop ? packet_socket(STDOUT_FILENO) : nonblocking_pipe(STDOUT_FILENO)))
         return EXIT_FAILURE;
     long fd = strtol(argv[1], &end, 10);
-    int type;
-    socklen_t len = sizeof(type);
-    if (*end || fd < 3 || fd > INT_MAX || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) < 0 ||
-        type != SOCK_SEQPACKET)
+    if (*end || fd < 3 || fd > INT_MAX || !packet_socket(fd))
         return EXIT_FAILURE;
     g.supervisor = fd;
     signal(SIGPIPE, SIG_IGN);
@@ -429,14 +514,24 @@ int main(int argc, char **argv)
     if (!g.main)
         return EXIT_FAILURE;
     g.loop = pw_main_loop_get_loop(g.main);
-    g.line = endpoint(&g, true);
-    g.monitor = endpoint(&g, false);
+    if (desktop) {
+        long gate = strtol(argv[4], &end, 10);
+        if (*end || gate < 3 || gate > INT_MAX || gate == fd || !packet_socket(gate))
+            return EXIT_FAILURE;
+        struct spa_source *event = pw_loop_add_event(g.loop, playback_ready, &g);
+        if (!event || !(g.desktop = desktop_open(g.loop, gate, event)))
+            return EXIT_FAILURE;
+    } else {
+        g.line = endpoint(&g, true);
+        g.monitor = endpoint(&g, false);
+    }
     g.input = pw_loop_add_io(g.loop, STDIN_FILENO, 0, false, input_ready, &g);
-    g.output = pw_loop_add_io(g.loop, STDOUT_FILENO, 0, false, output_ready, &g);
+    g.output = pw_loop_add_io(g.loop, STDOUT_FILENO, desktop ? SPA_IO_IN : 0, false,
+                              desktop ? playback_request : output_ready, &g);
     g.pace = pw_loop_add_timer(g.loop, drive, &g);
     struct spa_source *timer = pw_loop_add_timer(g.loop, tick, &g);
     struct timespec interval = {0, 100000000};
-    if (!g.line || !g.monitor || !g.input || !g.output || !g.pace || !timer ||
+    if ((!desktop && (!g.line || !g.monitor)) || !g.input || !g.output || !g.pace || !timer ||
         !pw_loop_add_io(g.loop, g.supervisor, SPA_IO_IN, false, heartbeat, &g) ||
         pw_loop_update_timer(g.loop, timer, &interval, &interval, false) < 0)
         return EXIT_FAILURE;

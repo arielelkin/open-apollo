@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import socket
 import subprocess as sp
 import sys
 import time
@@ -116,7 +117,7 @@ class Desktop:
     """Publish normal desktop devices, or guard alternate routes in the attended test."""
 
     def __init__(self, folder=None, *, endpoints=DESKTOP_ENDPOINTS, pactl="pactl", env=None, log=None,
-                 normal=False, pipewire_prefix=None):
+                 normal=False, pipewire_prefix=None, native=None):
         # Names must match the private graph. PipeWire JACK suffixes duplicate
         # descriptions with transient IDs, breaking saved Ardour patches.
         if not isinstance(endpoints, dict) or endpoints.keys() != STREAMS.keys():
@@ -148,6 +149,9 @@ class Desktop:
             if client.is_file() and os.access(client, os.X_OK) and module.is_file():
                 self.client, self.client_env = client, env
         self.normal = normal
+        self.native = native
+        self._activation_pending = False
+        self._serials = {}
         self.adapters = {}
         self.links = set()
         if normal:
@@ -205,7 +209,7 @@ class Desktop:
         """Stop the desktop feed on a fault, retaining the bench mute guard."""
         if self.normal:
             # Cut both feeds without changing a retained device's mute.
-            self.stop_tunnels()
+            self.stop_feeds()
             return
         _, nodes, _ = self._graph(guard=True)
         sink = nodes.get(("sink", self.names["sink"]))
@@ -259,11 +263,12 @@ class Desktop:
         return state, current, writes
 
     def check(self, starting=False):
-        expected = list(self.names.items())[:len(self.children)]
+        expected = list(self.names.items())
+        if not self.normal:
+            expected = expected[:len(self.children)]
         if self.links and not starting:
             # pw-cli can outlive a failed module. Check the real links too.
-            if not self.links.issubset(self.desktop_links()):
-                raise RuntimeError("lost desktop audio link")
+            self.require_links()
         deadline = time.monotonic() + MUTE_TIMEOUT
         unmuted = False
         while True:
@@ -303,7 +308,7 @@ class Desktop:
         return result
 
     def preflight(self):
-        """Check the local desktop read-only, before the hardware or tunnels start."""
+        """Check the local desktop before starting the hardware or streams."""
         # Refuse alternate Pulse servers. Muting the wrong desktop would
         # leave the real fallback audible if a tunnel or bridge disappeared.
         runtime = Path(self.env.get("XDG_RUNTIME_DIR", ""))
@@ -341,7 +346,7 @@ class Desktop:
         return path
 
     def publish_adapter(self, kind, name):
-        # A disappearing Pulse tunnel would let policy move live recordings
+        # A disappearing endpoint would let policy move live recordings
         # to another microphone. Keep the public ports in the desktop server,
         # independent of the private graph, the hardware and the Console.
         existing = self.original.get((kind, name))
@@ -388,19 +393,65 @@ class Desktop:
             self.pipewire("pw-link", source, dest)
         self.links.update(pairs)
 
+    def _check_native_nodes(self, graph, props):
+        """Only public adapters may have arbitrary desktop clients."""
+        native = {f"{row[1]}_{self.bridge_pid}" for row in self.endpoints.values()}
+        public = {self.names[kind]: path for kind, path in self.adapters.items()}
+        seen = {}
+        for obj in graph:
+            if not obj["type"].endswith(":Node"):
+                continue
+            node = props[obj["id"]]
+            name = node.get("node.name")
+            if name in native:
+                client = props.get(node.get("client.id"), {})
+                if client.get("pipewire.sec.pid") != self.bridge_pid:
+                    raise RuntimeError("unexpected desktop bridge owner")
+            elif name in public:
+                if node.get("object.path") != public[name]:
+                    raise RuntimeError("unexpected desktop adapter")
+            else:
+                continue
+            if name in seen or "object.serial" not in node:
+                raise RuntimeError("ambiguous desktop endpoint")
+            seen[name] = node["object.serial"]
+        if seen.keys() != native | public.keys() or (self._serials and seen != self._serials):
+            raise RuntimeError("missing or replaced desktop endpoint")
+        self._serials = seen
+        return native
+
     def desktop_links(self):
         graph = graph_objects(self.pipewire("pw-dump"))
         # A short-lived unrelated client can vanish during the dump.
         props = {o["id"]: (o.get("info") or {}).get("props") or {} for o in graph}
+        native = self._check_native_nodes(graph, props) if self.native is not None else set()
 
         def endpoint(link, side):
             node = props.get(link.get(side + "-node-id"), {}).get("node.name")
             port = props.get(link.get(side + "-port-id"), {}).get("port.name")
             return f"{node}:{port}"
 
+        seen = set()
         for obj in graph:
             if obj["type"].endswith(":Link") and obj.get("info"):
-                yield endpoint(obj["info"], "output"), endpoint(obj["info"], "input")
+                pair = endpoint(obj["info"], "output"), endpoint(obj["info"], "input")
+                if native and any(port.partition(":")[0] in native for port in pair):
+                    if pair not in self.links or pair in seen:
+                        raise RuntimeError("unexpected desktop bridge link")
+                    seen.add(pair)
+                    if obj["info"].get("state") != "active":
+                        continue
+                yield pair
+
+    def require_links(self, deadline=None):
+        if self.native is not None and len(self.links) != 4:
+            raise RuntimeError("incomplete desktop stereo pair")
+        # A newly created link can still be negotiating. Once published
+        # all four must be active in the same graph snapshot.
+        while not self.links.issubset(set(self.desktop_links())):
+            if deadline is None or time.monotonic() >= deadline:
+                raise RuntimeError("lost desktop audio link")
+            time.sleep(.05)
 
     def retire_adapters(self):
         # Keep even paused and native/JACK clients attached to silence until
@@ -441,14 +492,22 @@ class Desktop:
                 self.check_fallbacks(current)
             internals = {}
             ports = set()
+            if self.native is not None:
+                suffix = (self.folder / "ready").read_text()
+                if not self.normal or not re.fullmatch(r"[1-9][0-9]+", suffix):
+                    raise RuntimeError("invalid desktop bridge")
+                self.bridge_pid = int(suffix)
             for kind, name in self.names.items():
-                internal = name + "_bridge_" + secrets.token_hex(6) if self.normal else None
-                args = tunnel(self.folder, kind, self.endpoints, internal=internal, client=self.client)
-                self.children.append(sp.Popen(args, env=self.env | self.client_env,
-                                              stdin=sp.DEVNULL, stdout=sp.DEVNULL,
-                                              stderr=self.log, start_new_session=True))
-                # Negotiate one tunnel at a time. The 1.0.x module performs
-                # a synchronous Pulse handshake before publishing its node.
+                if self.native is not None:
+                    internal = self.endpoints[kind][1] + "_" + suffix
+                else:
+                    internal = name + "_bridge_" + secrets.token_hex(6) if self.normal else None
+                    args = tunnel(self.folder, kind, self.endpoints, internal=internal, client=self.client)
+                    self.children.append(sp.Popen(args, env=self.env | self.client_env,
+                                                  stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+                                                  stderr=self.log, start_new_session=True))
+                # The legacy Pulse tunnel negotiates one side at a time.
+                # Native streams publish these ports before activation.
                 deadline = time.monotonic() + 8
                 if self.normal:
                     internals[kind] = internal
@@ -466,11 +525,28 @@ class Desktop:
                 self.wait_published(deadline)
                 for kind, name in self.names.items():
                     self.link_adapter(kind, name, internals[kind], deadline)
-                self.check()
+                if self.native is not None:
+                    self.require_links(deadline)
+                else:
+                    self.check()
             return self
         except BaseException:
             self.close(starting=True)
             raise
+
+    def activate(self):
+        """Only enable data after both routing and initial hardware checks."""
+        self.require_links()
+        self.native.settimeout(3)
+        try:
+            self.native.sendall(b"A")
+            self._activation_pending = True
+            ack = self.native.recv(2)
+            self._activation_pending = False
+        except OSError as exc:
+            raise RuntimeError("lost desktop bridge during activation") from exc
+        if ack != b"A":
+            raise RuntimeError("desktop bridge did not acknowledge activation")
 
     def restore_defaults(self, present):
         """Only undo a selection of one of this session's own devices."""
@@ -497,8 +573,9 @@ class Desktop:
 
     def _close(self, clean, starting):
         if self.normal:
-            self.stop_tunnels()
-            self.retire_adapters()
+            self.stop_feeds()
+            if self.native is None:
+                self.retire_adapters()
             return
         # Even if the server vanished, signal both clients. Never unload
         # modules by number in a restarted or unrelated desktop daemon.
@@ -552,7 +629,7 @@ class Desktop:
             # Even a failed inspection must not skip the removal guard.
             failure = failure or exc
         finally:
-            self.stop_tunnels()
+            self.stop_feeds()
         # Exiting pw-cli closes its socket. Desktop graph removal is
         # asynchronous, so wait for the removal before restoring mutes.
         try:
@@ -581,7 +658,23 @@ class Desktop:
             elif now["mute"]:
                 self.pact(f"set-{kind}-mute", now["index"], 0)
 
-    def stop_tunnels(self):
+    def stop_feeds(self):
+        if self.native is not None and self.native.fileno() >= 0:
+            with self.native:
+                self.native.settimeout(3)
+                try:
+                    self.native.shutdown(socket.SHUT_WR)
+                    # A timed-out activation can leave its reply queued.
+                    # That single reply cannot stand in for the final EOF.
+                    reply = self.native.recv(2)
+                    if self._activation_pending and reply == b"A":
+                        reply = self.native.recv(2)
+                    if reply:
+                        raise RuntimeError("invalid desktop shutdown")
+                except (ConnectionResetError, BrokenPipeError):
+                    # The backend already exited. The owner still verifies
+                    # PCM closure or confirms a physical removal.
+                    pass
         for child in self.children:
             child.terminate()
         for child in self.children:

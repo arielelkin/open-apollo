@@ -132,6 +132,8 @@ def run_session(window, device, audio):
         try:
             device.check()
             audio.check_links()
+            if device.native is not None:
+                device.activate()
             device.keep_defaults = True
             interact(window, device, audio)
             with suppress(BrokenPipeError):
@@ -205,11 +207,16 @@ def connect(window, backend, runtime, options):
             return True
         window.show("starting", rate=backend.rate)
         cancelled = False
-        with inhibit_sleep():
+        with inhibit_sleep(), ExitStack() as cleanup:
             if not window.stopping():
                 with backend.open(runtime, options.pipewire_prefix, PORT, window.stopping, options.monitor) as audio:
                     if audio is not None:
                         device.folder = audio.folder
+                        device.native = getattr(audio, "native", None)
+                        if device.native is not None:
+                            # The bridge keeps both streams on silence until
+                            # its PCM workers exit. Retire only unused routes.
+                            cleanup.callback(device.retire_adapters)
                         try:
                             run_session(window, device, audio)
                         except (DesktopBusy, DesktopPortsUnavailable) as error:
@@ -265,7 +272,7 @@ def watch(window, discover, runtime, options):
 def main(argv=None):
     p = argparse.ArgumentParser(description="Open Apollo Console on a supported local desktop backend")
     p.add_argument("--console", type=Path, default=Path("uaconsole"))
-    p.add_argument("--pipewire-prefix", type=Path, help="asynchronous private graph runtime")
+    p.add_argument("--pipewire-prefix", type=Path, help="PipeWire runtime for the audio bridge")
     p.add_argument("--pactl", default="pactl")
     p.add_argument("--check", action="store_true", help="check desktop tools without starting audio")
     options = p.parse_args(argv)

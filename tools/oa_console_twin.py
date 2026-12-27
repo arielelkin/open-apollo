@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Desktop owner for one cold Twin MkII DUO connection."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import json
 import os
 from pathlib import Path
@@ -15,7 +15,6 @@ import sys
 import tempfile
 import time
 
-from oa_desktop import graph_objects
 from oa_twin_mkii import DESKTOP_ENDPOINTS, grants
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,7 +24,8 @@ sys.path[:0] = [str(ROOT / "driver/twin-service"), str(ENGINE)]
 from twin_service import profile, validation
 from twin_service.profile import absent, arrival, need
 from twin_service.trusted import trusted
-from panel_audio import BRIDGE, SYSTEM_PATH, Transport, graph_environment, policy_version, require_async_runtime
+from panel_audio import (BRIDGE, SYSTEM_PATH, Transport, graph_environment, require_runtime,
+                         require_desktop_runtime)
 from panel_control import LINE_PERMISSION, ROUTES
 from panel_readback import ASOUND, SOUND, decode
 
@@ -41,16 +41,16 @@ def output(*args, env=None):
 
 
 def check_runtime(prefix):
-    # Fail before consuming a cold start. The daemon checks the actual
-    # private server and the asynchronous endpoints again after launch.
+    # Check the library used by the bridge before consuming a cold start.
+    # The user's existing PipeWire server may have a different version.
     server, env = graph_environment(prefix, {"PATH": SYSTEM_PATH, "LANG": "C"})
     version = output(server, "--version", env=env)
-    require_async_runtime(re.findall(r"^Linked with libpipewire (.*)$", version, re.M))
-    policy_version(output("wireplumber", "--version"))
+    linked = re.findall(r"^Linked with libpipewire (.*)$", version, re.M)
+    require_runtime(linked, (1, 0, 5))
 
 
 def check_tools():
-    for name in ("pw-dump", "pw-cli", "pw-link", "pw-metadata", "wireplumber", "setpriv", "udevadm"):
+    for name in ("pw-dump", "pw-cli", "pw-link", "setpriv", "udevadm"):
         need(shutil.which(name, path=SYSTEM_PATH), f"missing {name}")
 
 
@@ -128,6 +128,7 @@ class Twin:
         self.identity = identity(dev)
         self.detached = self.revoked = False
         self.daemon = None
+        self.native = None
         self.generation = 0
         self.changing = None
         self.checked = None
@@ -213,6 +214,7 @@ class Twin:
         prefix = prefix or Path("/usr")
         check_tools()
         check_runtime(prefix)
+        require_desktop_runtime(runtime.parent)
         self.monitor = monitor
         self.cli = [sys.executable, "-BEs", CLI, "--host", "127.0.0.1", "--port", str(port)]
         need(not os.path.lexists(self.monitor), "monitor socket in use")
@@ -264,7 +266,7 @@ class Twin:
 
     @contextmanager
     def bridge(self, runtime, prefix, port):
-        with tempfile.TemporaryDirectory(dir=runtime, prefix="pw-") as home:
+        with tempfile.TemporaryDirectory(dir=runtime, prefix="pw-") as home, ExitStack() as lease:
             env = dict(PATH=SYSTEM_PATH, HOME=home, XDG_RUNTIME_DIR=home, LANG="C.UTF-8")
             # The daemon and owner use the same counter parser. The owner
             # also requires this to be the first PCM start of this probe.
@@ -273,12 +275,16 @@ class Twin:
             self.request("grant")
             try:
                 try:
-                    self.daemon = sp.Popen([
-                        "setpriv", "--pdeathsig=TERM", "--no-new-privs", "--", sys.executable, "-Bu", DAEMON,
-                        "--stereo-session", self.card, "--stereo-owner", "desktop", "--desktop-controls",
-                        "--desktop-unity", "--port", str(port), "--monitor-socket", self.monitor,
-                        "--stereo-pipewire-prefix", prefix,
-                    ], cwd=home, env=env, stdin=sp.PIPE, start_new_session=True)
+                    self.native, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                    lease.enter_context(self.native)
+                    with peer:
+                        env.update(OA_DESKTOP_FD=str(peer.fileno()), OA_DESKTOP_RUNTIME=str(runtime.parent))
+                        self.daemon = sp.Popen([
+                            "setpriv", "--pdeathsig=TERM", "--no-new-privs", "--", sys.executable, "-Bu", DAEMON,
+                            "--stereo-session", self.card, "--stereo-owner", "desktop", "--desktop-controls",
+                            "--desktop-unity", "--port", str(port), "--monitor-socket", self.monitor,
+                            "--stereo-pipewire-prefix", prefix,
+                        ], cwd=home, env=env, stdin=sp.PIPE, start_new_session=True, pass_fds=(peer.fileno(),))
                     end = time.monotonic() + 8
                     while True:
                         need(self.daemon.poll() is None and time.monotonic() < end, "stereo startup failed")
@@ -307,17 +313,28 @@ class Twin:
             need(code == 0 and not self.folder.exists(), "unclean stereo shutdown")
 
     def pcm_owners(self):
+        def worker(pid):
+            process = Path("/proc") / pid
+            need((process / "exe").resolve(strict=True) == BRIDGE
+                 and re.search(rf"^PPid:\s+{self.daemon.pid}$", (process / "status").read_text(), re.M),
+                 "unexpected audio worker")
+            return process, (process / "cmdline").read_bytes().split(b"\0")[1:]
+
         owners = []
-        for side, args in (("c", [b"--capture", b""]), ("p", [b"--playback", b"--unity", b""])):
+        for side, arg in (("c", b"--desktop-capture"), ("p", b"--desktop-playback")):
             text = (self.proc / f"pcm0{side}/sub0/status").read_text()
             pid, = re.findall(r"^owner_pid\s*:\s*([1-9][0-9]*)$", text, re.M)
-            process = Path("/proc") / pid
-            need(re.search(r"^state:\s+RUNNING$", text, re.M)
-                 and (process / "exe").resolve(strict=True) == BRIDGE
-                 and re.search(rf"^PPid:\s+{self.daemon.pid}$", (process / "status").read_text(), re.M)
-                 and (process / "cmdline").read_bytes().split(b"\0")[1:] == args,
-                 "unexpected PCM worker")
+            process, args = worker(pid)
+            need(re.search(r"^state:\s+RUNNING$", text, re.M) and args == [arg, b""], "unexpected PCM worker")
             owners.append(process)
+        # The public links target internal nodes named after this PID.
+        pid = (self.folder / "ready").read_text()
+        need(re.fullmatch(r"[1-9][0-9]*", pid), "invalid desktop bridge PID")
+        process, args = worker(pid)
+        need(len(args) == 5 and args[1:3] == [b"--unity", b"--desktop"] and args[-1] == b""
+             and args[0] != args[3] and all(fd.isdigit() and int(fd) >= 3 for fd in (args[0], args[3])),
+             "unexpected desktop bridge")
+        owners.append(process)
         return owners
 
     def closed(self):
@@ -371,29 +388,10 @@ class Twin:
         return panel, text
 
     def check_links(self):
-        env = dict(PATH=SYSTEM_PATH, HOME=str(self.folder), XDG_RUNTIME_DIR=str(self.folder),
-                   PIPEWIRE_RUNTIME_DIR=str(self.folder), PIPEWIRE_REMOTE="pipewire-0")
-        graph = graph_objects(output("pw-dump", env=env))
-        props = {o["id"]: o["info"]["props"] for o in graph if o["type"].endswith((":Node", ":Port"))}
-        pairs = []
-        for obj in graph:
-            if obj["type"].endswith(":Link"):
-                pair = []
-                for side in ("output", "input"):
-                    node = props[obj["info"][side + "-node-id"]]
-                    port = props[obj["info"][side + "-port-id"]]
-                    need(node.get("node.async") is True, "synchronous desktop endpoint")
-                    pair.append((node["node.name"], port["port.name"]))
-                pairs.append(tuple(pair))
-        expected = []
-        for channel in ("FL", "FR"):
-            expected.append(((self.endpoints["source"][1], "capture_" + channel), ("PipeWire", "input_" + channel)))
-            expected.append((("PipeWire", "output_" + channel), (self.endpoints["sink"][1], "playback_" + channel)))
-        need(sorted(pairs) == sorted(expected), "unexpected desktop route")
-        # The bridge verified the initial sends before publication. A
-        # subsequent physical adjustment does not invalidate these links.
-        panel, _ = self.check()
-        need(panel["direct_monitor"] == "off", "unexpected startup send")
+        # Desktop.check verifies the native links in the user's graph.
+        # The Twin must still have idle sends before opening the audio gate.
+        need(self.pcm_owners() == self.owners, "audio worker changed before activation")
+        self.check(starting=True)
 
     @contextmanager
     def controls(self):

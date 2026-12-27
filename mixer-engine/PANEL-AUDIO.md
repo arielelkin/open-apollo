@@ -191,7 +191,35 @@ software routing delay and cannot establish the latency of a hardware send.
 Each run samples one startup per route. Compare separate runs to see the
 variation in tunnel buffering.
 
-The same test runs from pytest when these dependencies are present.
+To check the Console path, add the PipeWire JACK library directory.
+The test inserts a stereo JACK client between the public desktop ports,
+uses the driver's PCM callbacks at both ends and exercises both startup
+orders. The second pass delays playback preparation and batches capture.
+It delays one capture notification during the signal. A third pass
+allows the JACK client to follow ordinary block size changes. A second
+app plays silence at a smaller quantum and exits. Check that the graph
+runs at both sizes, the initial ring is silent, both channels are
+continuous between markers and the other eight lanes stay silent.
+Compare the measured delays with the latency published to JACK.
+
+```sh
+python3 mixer-engine/tests/audio/run.py --desktop-latency --desktop-jack "$JACK_DIR"
+python3 mixer-engine/tests/audio/ardour.py --desktop "$JACK_DIR"
+```
+
+These commands use a temporary desktop and simulated PCMs. No application
+needs to be running. Use the system JACK headers and PipeWire JACK library,
+and install `pw-play` and `pactl`. An explicit `--pipewire-prefix` selects the bridge
+client libraries. The desktop server still uses the system installation.
+The Ardour test checks a fresh profile and a separate software-monitoring
+profile. It records on Auto, requires silence at MON through Stop and
+verifies both signals after reopening and replaying through Master.
+Independent clocks require resampling, so this test checks the signals,
+channel assignment, duration, level and gaps. The private test retains
+its sample-exact check.
+
+The clocked PCM regression suite runs from pytest when its dependencies
+are present. Run the JACK latency and Ardour commands separately.
 `python3 -m pytest mixer-engine/tests/test_panel_audio.py -k desktop_tunnels`
 also runs the desktop and backend on two isolated graphs. It resumes a
 paused player after the default output changes, checks that a second
@@ -223,7 +251,9 @@ waits for MON to complete each cycle, so an unfinished cycle can also
 stop both streams. Reconnecting clients automatically would discard audio.
 
 On systems with an older desktop, the optional private runtime uses a
-matching PipeWire server, graph client and JACK library. The private Pulse
+matching PipeWire server, graph client and JACK library. The
+`--pipewire-prefix` option on a private session requires PipeWire
+1.4.9 or newer and verifies both asynchronous endpoints. The private Pulse
 server and explicitly selected JACK clients use [asynchronous scheduling](https://pipewire.pages.freedesktop.org/pipewire/page_scheduling.html).
 Native PipeWire clients choose their own settings. Budget an extra 2,048
 frames (42.7 ms at 48 kHz) on playback and potentially another block on
@@ -309,11 +339,27 @@ changed it. Follow the New Session steps below.
 ## Make both channels available in Sound Settings
 
 For everyday use the [installed Console](../console-rs/README.md#desktop-audio-on-linux)
-publishes the two endpoints after its internal playback and recording
-tunnels are ready. It links them using `pw-link`. If the tunnels vanish,
-connected streams stay on silent virtual devices until explicitly moved
-or reconnected. This prevents a live recording moving to another microphone.
-Other devices retain their own mute and volume settings.
+connects the bridge to the desktop server. The public source and sink
+provide independent OS routing, mute and volume. Two internal streams
+start on silence with automatic routing disabled. The owner checks the
+hardware, the stream identities and four active stereo links before
+opening the audio gate. On shutdown it closes the gate first, then stops
+the bridge and removes unused endpoints. Clients still attached to an
+endpoint keep a silent route. This protects a recording from switching
+to another microphone. Other devices keep their own mute and volume.
+
+The hardware results above used the earlier desktop tunnels. The new
+native path has been tested with simulated PCMs and real PipeWire and
+Ardour processes. At 48 kHz on PipeWire 1.0.5, the two startup orders
+took about 107–111 ms from LINE to MON through a JACK echo client.
+This is still audible when monitoring vocals. The estimates JACK
+reported were 40 ms on capture and 67 ms on playback. The tests omit
+converter, DSP and plug-in delay. See [the latency tests](#build-and-test-without-hardware).
+
+Leave Ardour at the negotiated buffer size. A forced buffer change
+can suspend the entire graph and interrupt an active take. PipeWire
+1.0.5 can also miss cycles at small buffer sizes under ordinary scheduling
+without reporting an xrun. Use the recorded signal to check continuity.
 
 The separate attended desktop command below publishes the running private session as
 **Apollo Twin MkII MON L/R** for output and **Apollo Twin MkII LINE 1/2**
@@ -438,7 +484,7 @@ scripts directory (`~/.config/ardour8/scripts` by default). Choose **New
 Session → Open Apollo stereo** and **JACK** at 48 kHz. For fixed-rate
 work use **I/O Resampler (vari-speed) quality → Off** in Preferences.
 Check the LINE 1-2 strip and master destinations before arming.
-The desktop tunnels convert between clocks. Use the private graph
+The desktop bridge converts between clocks. Use the private graph
 for sample-exact checks.
 
 For the private runtime use the profile and launch command above and
@@ -499,7 +545,19 @@ python3 tools/oa-daemon-client.py audio "$DIR" firefox --no-remote --profile "$P
 
 ### Buffering and shutdown
 
-The graph uses 2,048-frame blocks at 48 kHz. The bridge fills the four
+The desktop bridge keeps the 8,192-frame hardware ring and starts playback
+only after filling it with silence. It then drains the initial silence to
+a running lead of 1,280 frames. Capture and playback transfer 256 frames
+at a time using independent workers on the same hardware clock. The
+bridge requests 1,024 frames from PipeWire. Two stereo queues absorb
+scheduling variation and hold a reserve for the next full request when
+a smaller-block client exits. The bridge asks PipeWire's
+resampler to track the difference between the desktop and hardware clocks.
+It publishes separate capture and playback delays to JACK. These estimates
+exclude the analog converters and DSP. The full round trip is still
+audible when monitoring a microphone through software.
+
+The private graph uses 2,048-frame blocks at 48 kHz. The bridge fills the four
 playback periods with silence at startup so playback can start without
 waiting for capture. This adds one period (42.7 ms) compared with
 prefilling three. Each capture period then drives one graph cycle.

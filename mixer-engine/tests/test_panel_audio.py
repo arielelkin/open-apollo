@@ -119,6 +119,113 @@ def test_desktop_dump_handles_client_removal_without_ignoring_a_lost_link(tmp_pa
         desktop.graph_objects(json.dumps(graph) * 2)
 
 
+def test_native_links_pin_the_bridge_and_the_published_adapters(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
+    import oa_desktop as desktop
+
+    session = desktop.Desktop(tmp_path, normal=True, native=Mock())
+    session.bridge_pid = 45
+    session.adapters = {"sink": "speaker", "source": "mic"}
+    graph = [{"id": 0, "type": ":Client", "info": {"props": {"pipewire.sec.pid": 45}}}]
+    for kind, name in session.names.items():
+        for props in ({"node.name": name, "object.path": session.adapters[kind]},
+                      {"node.name": desktop.TARGETS[kind] + "_45", "client.id": 0}):
+            props["object.serial"] = len(graph) + 10
+            graph.append({"id": len(graph), "type": ":Node", "info": {"props": props}})
+    session.pipewire = lambda *args: json.dumps(graph)
+    assert list(session.desktop_links()) == []
+    for index, key, value in ((0, "pipewire.sec.pid", 44), (1, "object.path", "other"),
+                              (2, "object.serial", 500), (4, "node.name", "oa_monitor_45")):
+        with monkeypatch.context() as edit:
+            edit.setitem(graph[index]["info"]["props"], key, value)
+            with pytest.raises(RuntimeError):
+                list(session.desktop_links())
+
+    # A link can still have both ports after it fails. Require all four
+    # live connections again immediately before opening the audio gate.
+    for kind in session.names:
+        src, dst = (1, 2) if kind == "sink" else (4, 3)
+        for side in ("FL", "FR"):
+            out = len(graph)
+            for name in ("out", "in"):
+                graph.append({"id": len(graph), "type": ":Port",
+                              "info": {"props": {"port.name": name + side}}})
+            link = {"state": "active", "output-node-id": src, "output-port-id": out,
+                    "input-node-id": dst, "input-port-id": out + 1}
+            graph.append({"id": len(graph), "type": ":Link", "info": link})
+            session.links.add((graph[src]["info"]["props"]["node.name"] + ":out" + side,
+                               graph[dst]["info"]["props"]["node.name"] + ":in" + side))
+    session.require_links()
+    for state in ("paused", "error", "negotiating"):
+        link["state"] = state
+        with pytest.raises(RuntimeError, match="lost desktop audio link"):
+            session.activate()
+        session.native.sendall.assert_not_called()
+    link["state"] = "active"
+    session.native.recv.return_value = b"A"
+    session.activate()
+    session.native.sendall.assert_called_once_with(b"A")
+
+
+@pytest.mark.parametrize("reply", [b"", b"B", b"AA", TimeoutError(), BrokenPipeError()])
+def test_native_activation_needs_an_acknowledgement(tmp_path, monkeypatch, reply):
+    monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
+    import oa_desktop as desktop
+
+    gate = Mock()
+    gate.recv.side_effect = [reply]
+    session = desktop.Desktop(tmp_path, normal=True, native=gate)
+    session.require_links = Mock()
+    with pytest.raises(RuntimeError):
+        session.activate()
+    session.require_links.assert_called_once_with()
+    gate.sendall.assert_called_once_with(b"A")
+
+
+@pytest.mark.parametrize("reply", [b"", ConnectionResetError(), TimeoutError(), b"A"])
+def test_native_shutdown_waits_for_eof(tmp_path, monkeypatch, reply):
+    from unittest.mock import MagicMock
+    monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
+    import oa_desktop as desktop
+
+    gate = MagicMock()
+    gate.fileno.return_value = 5
+    gate.recv.side_effect = [reply]
+    session = desktop.Desktop(tmp_path, normal=True, native=gate)
+    session.retire_adapters = Mock()
+    if isinstance(reply, TimeoutError) or reply == b"A":
+        with pytest.raises((TimeoutError, RuntimeError)):
+            session.close()
+    else:
+        session.close()
+    # Native route retirement belongs to the owner after the bridge exits.
+    session.retire_adapters.assert_not_called()
+    gate.shutdown.assert_called_once_with(socket.SHUT_WR)
+    gate.__exit__.assert_called_once()
+
+
+@pytest.mark.parametrize("final", [b"", b"A", b"?"])
+def test_native_interrupted_activation_still_needs_shutdown_eof(tmp_path, monkeypatch, final):
+    from unittest.mock import MagicMock
+    monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
+    import oa_desktop as desktop
+
+    gate = MagicMock()
+    gate.fileno.return_value = 5
+    gate.recv.side_effect = [TimeoutError(), b"A", final]
+    session = desktop.Desktop(tmp_path, normal=True, native=gate)
+    session.require_links = Mock()
+    with pytest.raises(RuntimeError, match="during activation"):
+        session.activate()
+    if final:
+        with pytest.raises(RuntimeError, match="shutdown"):
+            session.close()
+    else:
+        session.close()
+    assert gate.recv.call_count == 3
+    gate.shutdown.assert_called_once_with(socket.SHUT_WR)
+
+
 def test_desktop_failed_second_tunnel_never_publishes(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
     import oa_desktop as desktop
@@ -1029,7 +1136,8 @@ def test_panel_loss_ends_session(tmp_path, monkeypatch, reason, private, capsys)
     prefix = tmp_path / "test prefix" if private else None
     monkeypatch.setattr(audio, "device_config", lambda *a: "fixture")
 
-    async def serve(folder, config, check, announce, *, card, pipewire_prefix, unity):
+    async def serve(folder, config, check, announce, *, card, pipewire_prefix, unity, desktop):
+        assert desktop is None
         assert not unity
         assert card == 3 and folder.parent == runtime
         assert pipewire_prefix == prefix
@@ -1179,7 +1287,8 @@ def test_progress_rejects_stale_or_reversed_periods(tmp_path, monkeypatch):
     "format: S16_LE", "access: MMAP_INTERLEAVED", "channels: 2", "rate: 44100 (44100/1)",
     "period_size: 1024", "buffer_size: 4096", "owner_pid   : 400", "state: XRUN",
 ])
-def test_negotiated_params_and_owner(tmp_path, monkeypatch, invalid):
+@pytest.mark.parametrize("period", [2048, audio.DESKTOP_FRAMES])
+def test_negotiated_params_and_owner(tmp_path, monkeypatch, invalid, period):
     monkeypatch.setattr(panel_readback, "ASOUND", tmp_path)
     players = {}
     for side, channels in (("c", 16), ("p", 10)):
@@ -1189,8 +1298,8 @@ def test_negotiated_params_and_owner(tmp_path, monkeypatch, invalid):
         (sub / "status").write_text(f"state: RUNNING\nowner_pid   : {players[side].pid}\n")
         (sub / "hw_params").write_text(
             "access: RW_INTERLEAVED\nformat: S32_LE\nsubformat: STD\n"
-            f"channels: {channels}\nrate: 48000 (48000/1)\nperiod_size: 2048\nbuffer_size: 8192\n")
-    audio.require_running(2, players)
+            f"channels: {channels}\nrate: 48000 (48000/1)\nperiod_size: {period}\nbuffer_size: 8192\n")
+    audio.require_running(2, players, period)
     for side in "cp":
         sub = tmp_path / "card2" / ("pcm0" + side) / "sub0"
         file = sub / ("status" if invalid.startswith(("owner", "state")) else "hw_params")
@@ -1199,7 +1308,7 @@ def test_negotiated_params_and_owner(tmp_path, monkeypatch, invalid):
         file.write_text("\n".join(invalid if line.startswith(field) else line
                                   for line in good.splitlines()))
         with pytest.raises(ValueError, match="unexpected"):
-            audio.require_running(2, players)
+            audio.require_running(2, players, period)
         file.write_text(good)
 
 
@@ -1394,7 +1503,8 @@ def test_clocked_audio_session(tmp_path):
     subprocess.run([sys.executable, "-B", runner], check=True, timeout=180)
 
 
-@pytest.mark.parametrize("outcome", ["temporary", "remember", "detached", "unity", "normal", "crash"])
+@pytest.mark.parametrize("outcome", ["temporary", "remember", "detached", "unity", "normal", "crash",
+                                     "native", "native-disconnect"])
 def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
     """Only the unpinned Pulse stream should follow the new default."""
     from array import array
@@ -1407,7 +1517,8 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
 
     remember = outcome != "temporary"
     detached = outcome == "detached"
-    normal = outcome in ("normal", "crash")
+    native = outcome.startswith("native")
+    normal = native or outcome in ("normal", "crash")
     unity = outcome == "unity" or normal
 
     def drive():
@@ -1484,6 +1595,18 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
                 assert not status["source"]["elsewhere"]
                 assert routes(session.snapshot(), False) == {
                     desktop.NAMES["sink"]: before["oa_monitor"], "headset": before["headset"]}
+                if native:
+                    # The adapters can attract live streams immediately.
+                    # Both directions must remain silent until activation.
+                    silence()
+                    if outcome == "native-disconnect":
+                        extra = ("oa_line:capture_FL", f"oa_monitor_{session.bridge_pid}:input_FL")
+                        session.pipewire("pw-link", *extra)
+                        with pytest.raises(RuntimeError, match="unexpected desktop bridge link"):
+                            session.check()
+                        session.pipewire("pw-link", "-d", *extra)
+                        session.check()
+                    session.activate()
                 wait(lambda: stereo(backend / "monitor.raw", 10), bool)
                 wait(lambda: stereo(capture, 2), bool)
                 if normal:
@@ -1508,7 +1631,17 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
                     session.check()
                     session.pact("set-sink-mute", "headset", 0)
                     assert session.check()["sink"]["elsewhere"] == 1
-                    if outcome == "crash":
+                    if outcome == "native-disconnect":
+                        # The Console process disappeared while both apps
+                        # were active. The server must retain silent routes.
+                        session.native.close()
+                        silence()
+                        session.retire_adapters()
+                        assert routes(session.snapshot(), False) == {
+                            desktop.NAMES["sink"]: before["oa_monitor"], "headset": before["headset"]}
+                        assert session.snapshot()["source_outputs"][0]["source"] == session.published["source"][0]
+                        assert set(dict(desktop.devices(session.snapshot()))) == early.keys() | desktop.NAMES.items()
+                    elif outcome == "crash":
                         for child in session.children:
                             child.kill()
                             child.wait(3)
@@ -1539,6 +1672,14 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
                 session.detached = detached
             assert all(p.poll() is not None for p in session.children)
             assert session.left_muted == detached
+            if native:
+                # Delay service teardown well past the playback lead. An
+                # unarmed bridge must keep writing new silence throughout.
+                output = backend / "monitor.raw"
+                start = output.stat().st_size
+                wait(lambda: output.stat().st_size >= start + 8192 * 40, bool)
+                assert not any(block(output, 10))
+                return
             fallbacks = {k: detached or v["mute"] for k, v in session.original.items()}
             assert {k: v["mute"] for k, v in desktop.devices(session.snapshot())} == fallbacks
             if normal:
@@ -1597,7 +1738,9 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
             session.pact("set-default-" + kind, name)
         ready = asyncio.Event()
         task = asyncio.create_task(audio.serve(backend, lambda: fixture.PCM, lambda: None,
-                                               lambda _: ready.set(), plugins=backend, unity=unity))
+                                               lambda _: ready.set(), plugins=backend, unity=unity,
+                                               pipewire_prefix=client_prefix,
+                                               desktop=(user.folder, peer) if native else None))
         try:
             await user.wait(lambda: ready.is_set() or task.done(), "fake duplex", timeout=10)
             if task.done():
@@ -1610,6 +1753,14 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
                 await task
         assert not (backend / "ready").exists()
         fixture.lifecycle(backend, True)
+        if native:
+            session.retire_adapters()
+            state = session.snapshot()
+            present = {key: value["mute"] for key, value in desktop.devices(state)}
+            assert present == {k: v["mute"] for k, v in session.original.items()}
+            if outcome == "native":
+                assert desktop.defaults(session.env) == {
+                    "default.configured.audio." + k: v for k, v in desktop.TARGETS.items()}
 
     with tempfile.TemporaryDirectory(prefix="oa-test-", dir="/tmp") as name:
         backend = Path(name) / "engine"
@@ -1620,8 +1771,9 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
                                        "gst-inspect-1.0", "pw-cli", "pw-metadata")
         prefix = Path(shutil.which("pw-cli", path=audio.SYSTEM_PATH)).resolve().parents[1]
         module = "pipewire-0.3/libpipewire-module-pulse-tunnel.so"
-        if not any(prefix.glob("lib*/" + module)) and not any(prefix.glob("lib/*/" + module)):
+        if not native and not any(prefix.glob("lib*/" + module)) and not any(prefix.glob("lib/*/" + module)):
             pytest.skip("desktop tunnel integration needs the PipeWire Pulse tunnel module")
+        client_prefix = None
         session = desktop.Desktop(backend, env=user.env, pactl=shutil.which("pactl"), normal=normal)
         for element in ("audiotestsrc", "pulsesink"):
             if subprocess.run(["gst-inspect-1.0", element], env=user.env, timeout=30,
@@ -1634,7 +1786,17 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
             block = array("i", [2**24, -2**24] + [0] * 14) * fixture.RATE
             for _ in range(20):
                 block.tofile(source)
+        if native:
+            if not os.getenv("OA_TEST_PIPEWIRE_PREFIX") and subprocess.run(
+                    ["pkg-config", "--exists", "libpipewire-0.3 >= 1.0.5"]).returncode:
+                pytest.skip("set OA_TEST_PIPEWIRE_PREFIX for a PipeWire 1.0.5+ client")
+            client_prefix = Path(os.environ.get("OA_TEST_PIPEWIRE_PREFIX", prefix))
+            (backend / "desktop-pcm").touch()
+            session.native, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         try:
             asyncio.run(exercise())
         finally:
+            if native:
+                session.native.close()
+                peer.close()
             user.stop()

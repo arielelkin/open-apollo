@@ -10,10 +10,12 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
-static int configure(snd_pcm_t *pcm, bool capture)
+static int configure(snd_pcm_t *pcm, bool capture, unsigned period, unsigned avail)
 {
     snd_pcm_hw_params_t *hw;
     snd_pcm_sw_params_t *sw;
@@ -28,10 +30,10 @@ static int configure(snd_pcm_t *pcm, bool capture)
         (err = snd_pcm_hw_params_set_format(pcm, hw, SND_PCM_FORMAT_S32_LE)) < 0 ||
         (err = snd_pcm_hw_params_set_channels(pcm, hw, channels)) < 0 ||
         (err = snd_pcm_hw_params_set_rate(pcm, hw, RATE, 0)) < 0 ||
-        (err = snd_pcm_hw_params_set_period_size(pcm, hw, FRAMES, 0)) < 0 ||
+        (err = snd_pcm_hw_params_set_period_size(pcm, hw, period, 0)) < 0 ||
         (err = snd_pcm_hw_params_set_buffer_size(pcm, hw, RING)) < 0 ||
         (err = snd_pcm_hw_params(pcm, hw)) < 0 || (err = snd_pcm_sw_params_current(pcm, sw)) < 0 ||
-        (err = snd_pcm_sw_params_set_avail_min(pcm, sw, FRAMES)) < 0 ||
+        (err = snd_pcm_sw_params_set_avail_min(pcm, sw, avail)) < 0 ||
         (err = snd_pcm_sw_params_set_start_threshold(pcm, sw, capture ? 1 : RING)) < 0 ||
         (err = snd_pcm_sw_params_set_stop_threshold(pcm, sw, RING)) < 0 ||
         (err = snd_pcm_sw_params(pcm, sw)) < 0)
@@ -40,9 +42,8 @@ static int configure(snd_pcm_t *pcm, bool capture)
 }
 
 /* One complete period, zero for stdin EOF, or a negative error. */
-static int pipe_block(bool capture, bool unity, int32_t *data)
+static int pipe_block(bool capture, int32_t *data, size_t size)
 {
-    size_t size = FRAMES * (capture ? INPUTS : OUTPUTS) * sizeof(*data);
     char *ptr = (char *)data;
     while (size) {
         ssize_t n = capture ? write(STDOUT_FILENO, ptr, size) : read(STDIN_FILENO, ptr, size);
@@ -58,22 +59,56 @@ static int pipe_block(bool capture, bool unity, int32_t *data)
         ptr += n;
         size -= (size_t)n;
     }
-    if (!capture) {
-        /* Recheck the whole period at the final handoff, before sending
-         * even one frame. All other output lanes must stay silent. */
-        const int32_t cap = (INT64_C(1) << 31) / TEST_DIVISOR;
-        for (size_t i = 0; i < FRAMES * OUTPUTS; i++) {
-            /* Unity accepts the entire signed 32-bit range on MON L/R. */
-            if (i % OUTPUTS < 2 ? !unity && (data[i] > cap || data[i] < -cap) : data[i] != 0)
-                return -ERANGE;
-        }
+    return 1;
+}
+
+static int validate(const int32_t *data, unsigned period, bool unity)
+{
+    /* Recheck the whole period at the final handoff, before sending
+     * even one frame. All other output lanes must stay silent. */
+    const int32_t cap = (INT64_C(1) << 31) / TEST_DIVISOR;
+    for (size_t i = 0; i < period * OUTPUTS; i++) {
+        /* Unity accepts the entire signed 32-bit range on MON L/R. */
+        if (i % OUTPUTS < 2 ? !unity && (data[i] > cap || data[i] < -cap) : data[i] != 0)
+            return -ERANGE;
     }
     return 1;
 }
 
-static int pcm_block(snd_pcm_t *pcm, bool capture, int32_t *data, const char **stage)
+/* Nonblocking readi() can return every few samples even with avail_min
+ * set. Wait for a complete period before each desktop transfer. */
+static int wait_pcm(snd_pcm_t *pcm, unsigned watermark)
 {
-    snd_pcm_uframes_t count = FRAMES;
+    for (;;) {
+        snd_pcm_sframes_t avail = snd_pcm_avail_update(pcm);
+        if (avail < 0)
+            return (int)avail;
+        if (avail >= RING)
+            return -EPIPE;
+        if (avail >= watermark)
+            return 0;
+        int ready = snd_pcm_wait(pcm, 500);
+        if (ready <= 0)
+            return ready ? ready : -ETIMEDOUT;
+    }
+}
+
+/* Preserve the entire silent START ring. Let that silence drain once,
+ * then pull one period at a time at playback's own watermark. */
+static int desktop_block(uint64_t completed, int32_t *data)
+{
+    const size_t size = DESKTOP_FRAMES * OUTPUTS * sizeof(*data);
+    if (send(STDIN_FILENO, &completed, sizeof(completed), MSG_NOSIGNAL) != sizeof(completed))
+        return -EPIPE;
+    ssize_t n = recv(STDIN_FILENO, data, size, MSG_TRUNC);
+    if (n < 0)
+        return -errno;
+    return n == (ssize_t)size ? 1 : !n ? 0 : -EPROTO;
+}
+
+static int pcm_block(snd_pcm_t *pcm, bool capture, int32_t *data, snd_pcm_uframes_t count,
+                     const char **stage)
+{
     while (count) {
         snd_pcm_sframes_t n =
             capture ? snd_pcm_readi(pcm, data, count) : snd_pcm_writei(pcm, data, count);
@@ -95,12 +130,14 @@ static int pcm_block(snd_pcm_t *pcm, bool capture, int32_t *data, const char **s
     return 0;
 }
 
-int run_pcm(bool capture, bool unity)
+int run_pcm(bool capture, bool unity, bool desktop)
 {
     const char *name = capture ? "oa_input" : "oa_output";
     const char *stage = "alsa-open";
     const char *reason = NULL;
     uint64_t completed = 0;
+    const unsigned period = desktop ? DESKTOP_FRAMES : FRAMES;
+    const unsigned avail = desktop && !capture ? RING - PLAYBACK_LEAD : period;
     static int32_t block[FRAMES * INPUTS];
     snd_pcm_t *pcm = NULL;
     /* A lost reader must reach the stdout error path. */
@@ -112,24 +149,57 @@ int run_pcm(bool capture, bool unity)
     bool opened = err >= 0;
     if (opened) {
         stage = "alsa-configure";
-        err = configure(pcm, capture);
+        err = configure(pcm, capture, period, avail);
+        if (err >= 0 && desktop && !capture) {
+            stage = "silent-prefill";
+            for (unsigned i = 0; err >= 0 && i < RING; i += period)
+                err = pcm_block(pcm, false, block, period, &stage);
+        }
         while (err >= 0) {
-            if (!capture && (err = pipe_block(false, unity, block)) <= 0) {
-                stage = err == -ERANGE ? "validate" : "stdin";
-                if (!err)
-                    reason = "EOF";
-                break;
+            /* The first capture read starts the PCM. */
+            if (desktop && (!capture || completed)) {
+                stage = "alsa-watermark";
+                err = wait_pcm(pcm, avail);
+                if (err < 0) {
+                    if (err == -EPIPE)
+                        reason = "XRUN";
+                    break;
+                }
+            }
+            if (!capture) {
+                stage = desktop ? "playback-handoff" : "stdin";
+                err = desktop ? desktop_block(completed, block)
+                              : pipe_block(false, block, period * OUTPUTS * sizeof(*block));
+                if (err > 0) {
+                    stage = "validate";
+                    err = validate(block, period, unity);
+                }
+                if (err <= 0) {
+                    if (!err)
+                        reason = "EOF";
+                    break;
+                }
             }
             stage = capture ? "alsa-read" : "alsa-write";
-            err = pcm_block(pcm, capture, block, &stage);
+            err = pcm_block(pcm, capture, block, period, &stage);
             if (err < 0) {
                 if (err == -EPIPE)
                     reason = "XRUN";
                 break;
             }
-            if (capture && (err = pipe_block(true, unity, block)) <= 0) {
-                stage = "stdout";
-                break;
+            if (capture) {
+                /* Read the complete hardware frame, but only pass LINE
+                 * 1/2 to the desktop, in one small pipe transfer. */
+                if (desktop)
+                    for (unsigned i = 0; i < period; i++) {
+                        block[2 * i] = block[INPUTS * i];
+                        block[2 * i + 1] = block[INPUTS * i + 1];
+                    }
+                err = pipe_block(true, block, period * (desktop ? 2 : INPUTS) * sizeof(*block));
+                if (err <= 0) {
+                    stage = "stdout";
+                    break;
+                }
             }
             completed++;
         }

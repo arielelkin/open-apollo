@@ -32,7 +32,7 @@ class TestOwner(unittest.TestCase):
         self.backend = Mock(rate=48000, detached=False)
         self.backend.in_use.return_value = self.backend.used.return_value = False
         self.backend.open.return_value = nullcontext(None)
-        self.device = MagicMock(left_muted=False, adapters={})
+        self.device = MagicMock(left_muted=False, adapters={}, native=None)
         self.device.check.return_value = routes()
         self.backend.controls.return_value = nullcontext()
 
@@ -132,6 +132,43 @@ class TestOwner(unittest.TestCase):
         self.window.show.assert_called_with("stopping")
         self.backend.clear_sends.assert_called_once()
         self.assertTrue(self.device.keep_defaults)
+
+    def test_native_activation_after_both_checks_before_controls(self):
+        order = Mock()
+        context = self.backend.open.return_value = MagicMock()
+        context.__enter__.return_value = self.backend
+        order.stopped.return_value = False
+        context.__exit__.side_effect = lambda *args: order.stopped()
+        self.backend.native = object()
+        self.window.read.return_value = "stop"
+        order.attach_mock(self.device.check, "desktop")
+        order.attach_mock(self.backend.check_links, "links")
+        order.attach_mock(self.device.activate, "activate")
+        order.attach_mock(self.backend.controls, "controls")
+        order.attach_mock(self.device.retire_adapters, "retire")
+        self.watch(1)
+        self.assertIs(self.device.native, self.backend.native)
+        self.assertEqual(order.mock_calls, [call.desktop(), call.links(), call.activate(),
+                                           call.controls(), call.desktop(), call.stopped(), call.retire()])
+        self.backend.clear_sends.assert_called_once()
+
+    def test_failed_checks_never_open_native_gate(self):
+        self.device.native = object()
+        self.backend.check_links.side_effect = RuntimeError("unexpected startup send")
+        with self.assertRaisesRegex(RuntimeError, "startup send"):
+            console.run_session(self.window, self.device, self.backend)
+        self.device.activate.assert_not_called()
+        self.device.silence.assert_called_once()
+        self.backend.controls.assert_not_called()
+
+    def test_backend_without_native_socket_does_not_activate(self):
+        del self.backend.native
+        self.backend.open.return_value = nullcontext(self.backend)
+        self.window.read.return_value = "stop"
+        self.watch(1)
+        self.assertIsNone(self.device.native)
+        self.device.activate.assert_not_called()
+        self.backend.clear_sends.assert_called_once()
 
     def test_lost_window_still_drains_controls_and_clears_sends(self):
         self.window.read.side_effect = EOFError()

@@ -19,6 +19,7 @@ import time
 
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 BRIDGE = Path(__file__).resolve().parent / "audio" / "oa-pw-duplex"
+DESKTOP_FRAMES = 256  # pcm.h, verified against the negotiated ALSA parameters
 
 
 def alsa_config(card_id):
@@ -189,7 +190,7 @@ def require_access(card, proc):
                 "a PCM is already open")
 
 
-def require_running(card, players):
+def require_running(card, players, period=2048):
     """ALSA may negotiate a different format, period or buffer than requested."""
     from panel_readback import ASOUND
     for side, channels in (("p", 10), ("c", 16)):
@@ -201,7 +202,7 @@ def require_running(card, players):
         params = (sub / "hw_params").read_text().splitlines()
         for key, expected in (("access", "RW_INTERLEAVED"), ("format", "S32_LE"),
                               ("channels", str(channels)), ("rate", "48000 (48000/1)"),
-                              ("period_size", "2048"), ("buffer_size", "8192")):
+                              ("period_size", str(period)), ("buffer_size", "8192")):
             require([v for v in params if v.startswith(key + ":")] == [key + ": " + expected],
                     f"unexpected {key} on pcm0{side}")
 
@@ -275,18 +276,17 @@ def policy_dir(search_path):
     return Path(executable).resolve().parents[1] / "share/wireplumber"
 
 
-def require_async_runtime(versions):
-    """Apply the same minimum before startup and to the running graph."""
+def require_runtime(versions, minimum):
     version = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", versions[0]) if len(versions) == 1 else None
-    require(version and tuple(map(int, version.groups())) >= (1, 4, 9),
-            "the private runtime needs PipeWire 1.4.9 or newer")
+    require(version and tuple(map(int, version.groups())) >= minimum,
+            "need PipeWire " + ".".join(map(str, minimum)) + " or newer")
 
 
 def require_async_endpoints(snapshot):
     """An old runtime can accept the config but silently use synchronous nodes."""
     graph = json.loads(snapshot)
-    require_async_runtime([obj["info"].get("version", "") for obj in graph
-                           if obj["type"].endswith(":Core")])
+    require_runtime([obj["info"].get("version", "") for obj in graph
+                     if obj["type"].endswith(":Core")], (1, 4, 9))
     nodes = [obj["info"]["props"] for obj in graph
              if obj["type"].endswith(":Node")]
     for name in ("oa_monitor", "oa_line"):
@@ -319,8 +319,9 @@ def graph_environment(prefix, env):
 class Supervisor:
     """Own only our private processes. Never reopen or recover the PCMs."""
 
-    def __init__(self, folder, check, *, unity=False):
+    def __init__(self, folder, check, *, unity=False, desktop=None):
         self.folder, self.check = folder, check
+        self.desktop = desktop
         # The graph and the final PCM validator must use the same gain.
         self.playback_args = ("--unity",) if unity else ()
         bus = f"unix:path={folder}/bus"
@@ -426,6 +427,16 @@ class Supervisor:
     async def prepare(self, pipewire_prefix=None):
         executable, self.graph_env = graph_environment(pipewire_prefix, self.env)
         path = self.folder
+        if self.desktop is not None:
+            runtime, _ = self.desktop
+            require(self.playback_args and pipewire_prefix is not None and runtime.is_absolute()
+                    and (runtime / "pipewire-0").is_socket(), "need the local desktop runtime")
+            self.graph_env["PIPEWIRE_RUNTIME_DIR"] = str(runtime)
+            # PipeWire 1.0 uses a separate real-time client profile. Later
+            # versions request this for ordinary clients as well.
+            if (pipewire_prefix / "share/pipewire/client-rt.conf").is_file():
+                self.graph_env["PIPEWIRE_CONFIG_NAME"] = "client-rt.conf"
+            return
         if pipewire_prefix is not None:
             (path / "graph-libdir").write_text(self.graph_env["LD_LIBRARY_PATH"])
         (path / "client.conf").write_text("autospawn = no\n")
@@ -469,9 +480,18 @@ class Supervisor:
         self.channel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         with peer:
             self.channel.setblocking(False)
-            self.launch(BRIDGE, str(peer.fileno()), *self.playback_args, stdin=capture, stdout=playback,
-                        pass_fds=(peer.fileno(),), env=self.graph_env)
+            extra, fds = [], [peer.fileno()]
+            if self.desktop is not None:
+                fds.append(self.desktop[1].fileno())
+                extra = ["--desktop", str(fds[-1])]
+            bridge = self.launch(BRIDGE, str(peer.fileno()), *self.playback_args, *extra,
+                                 stdin=capture, stdout=playback, pass_fds=tuple(fds), env=self.graph_env)
+        if self.desktop is not None:
+            self.server = bridge
+            self.desktop[1].close()
         await self.wait(lambda: self.periods == 0, "stereo graph")
+        if self.desktop is not None:
+            return
         expected = {f"{node}:{port}_{side}" for side in ("FL", "FR")
                     for node, port in (("oa_monitor", "playback"), ("oa_line", "capture"))}
         require(expected.issubset((await self.command("pw-link", "-io")).splitlines())
@@ -496,19 +516,24 @@ class Supervisor:
         if plugins is not None:
             env["ALSA_PLUGIN_DIR"] = str(plugins)
         self.players = {}
-        self.players["p"] = self.launch(BRIDGE, "--playback", *self.playback_args,
-                                        env=env, stdin=reader, stdout=subprocess.DEVNULL)
-        self.players["c"] = self.launch(BRIDGE, "--capture", env=env, stdout=writer)
+        p = ("--desktop-playback",) if self.desktop else ("--playback", *self.playback_args)
+        c = "--desktop-capture" if self.desktop else "--capture"
+        self.players["p"] = self.launch(BRIDGE, *p, env=env, stdin=reader, stdout=subprocess.DEVNULL)
+        self.players["c"] = self.launch(BRIDGE, c, env=env, stdout=writer)
 
 
 async def serve(folder, config, check, announce, *, card=None, plugins=None, pipewire_prefix=None,
-                unity=False):
+                unity=False, desktop=None):
     """Expose the session only after both PCM data streams are flowing."""
     require((card is None) != (plugins is None), "choose a prepared card or test plugins")
-    supervisor = Supervisor(folder, check, unity=unity)
+    supervisor = Supervisor(folder, check, unity=unity, desktop=desktop)
     with ExitStack() as cleanup:
         cleanup.callback(supervisor.stop)
         await supervisor.prepare(pipewire_prefix)
+        if card is not None and desktop is not None:
+            # Let the normal desktop client ask RTKit for scheduling as
+            # other audio apps do. Keep test graphs and PCM workers isolated.
+            supervisor.graph_env.pop("DBUS_SYSTEM_BUS_ADDRESS", None)
         with ExitStack() as pipes:
             def pipe():
                 read, write = os.pipe()
@@ -516,7 +541,11 @@ async def serve(folder, config, check, announce, *, card=None, plugins=None, pip
                         pipes.enter_context(os.fdopen(write, "wb", buffering=0)))
 
             capture, writer = pipe()
-            reader, playback = pipe()
+            if desktop is None:
+                reader, playback = pipe()
+            else:
+                reader, playback = map(pipes.enter_context,
+                                       socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET))
             await supervisor.connect(capture, playback)
             if card is not None:
                 await supervisor.require_isolation(card)
@@ -524,15 +553,18 @@ async def serve(folder, config, check, announce, *, card=None, plugins=None, pip
             # Read the binding, panel and closed PCM state again immediately
             # before launch. No asynchronous work between checks and open.
             supervisor.start_pcm(config(), writer, reader, plugins)
-        await supervisor.wait(lambda: supervisor.periods >= 24, "duplex startup", timeout=4)
+        period = DESKTOP_FRAMES if desktop else 2048
+        await supervisor.wait(lambda: supervisor.periods * period >= 24 * 2048, "duplex startup", timeout=4)
         if card is not None:
-            require_running(card, supervisor.players)
+            require_running(card, supervisor.players, period)
             transport.advance()
             last_read = boottime()
         check()
         ready = folder / "ready"
         cleanup.callback(ready.unlink, missing_ok=True)
-        ready.write_text(str(supervisor.server.pid))
+        pending = folder / "ready.tmp"
+        pending.write_text(str(supervisor.server.pid))
+        pending.replace(ready)
         announce(folder)
         while True:
             await supervisor.tick()
@@ -549,6 +581,28 @@ def check_owner(owner, fd=0):
                 "audio supervisor disconnected")
     else:
         require(os.isatty(fd) and os.tcgetpgrp(fd) == os.getpgrp(), "need a foreground terminal")
+
+
+def require_desktop_runtime(path):
+    st = path.lstat()
+    require(path.is_absolute() and path.resolve(strict=True) == path
+            and stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() > 0 and stat.S_IMODE(st.st_mode) == 0o700
+            and (path / "pipewire-0").is_socket(), "need the local desktop runtime")
+
+
+def desktop_connection(runtime, lease):
+    """Take the Console's inherited socket only for the managed desktop."""
+    fd = int(os.environ.get("OA_DESKTOP_FD", "-1"))
+    require(fd >= 3, "missing desktop socket")
+    peer = lease.enter_context(socket.socket(fileno=fd))
+    require(peer.family == socket.AF_UNIX and peer.type == socket.SOCK_SEQPACKET,
+            "invalid desktop socket")
+    pid, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    require(pid == os.getppid() and uid == os.geteuid(), "unexpected desktop owner")
+    desktop = Path(os.environ.get("OA_DESKTOP_RUNTIME", ""))
+    require(desktop == runtime.parent.parent, "unexpected desktop runtime")
+    require_desktop_runtime(desktop)
+    return desktop, peer
 
 
 async def run(observer, card, pipewire_prefix=None, owner="terminal", monitor_socket=None,
@@ -648,6 +702,11 @@ async def _run(observer, card, pipewire_prefix, owner, controls=None, lease=None
     require(runtime.is_absolute() and runtime.stat().st_uid == os.geteuid()
             and stat.S_IMODE(runtime.stat().st_mode) == 0o700 and os.geteuid(),
             "need your private desktop runtime directory")
+    unity = controls is not None and controls.desktop3
+    desktop = None
+    if "OA_DESKTOP_FD" in os.environ or "OA_DESKTOP_RUNTIME" in os.environ:
+        require(owner == "desktop" and unity, "native audio needs the managed desktop session")
+        desktop = desktop_connection(runtime, lease)
     observer.audio_guard = guard
     task = asyncio.create_task(observer.observe())
     try:
@@ -665,7 +724,7 @@ async def _run(observer, card, pipewire_prefix, owner, controls=None, lease=None
             await serve(Path(name), lambda: device_config(observer, card, h5, controls),
                         check, announce,
                         card=card, pipewire_prefix=pipewire_prefix,
-                        unity=controls is not None and controls.desktop3)
+                        unity=unity, desktop=desktop)
     finally:
         if controls is not None:
             controls.close()

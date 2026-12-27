@@ -10,7 +10,7 @@
 #   --prefix DIR      install into DIR/bin, DIR/share and DIR/lib (default: ~/.local)
 #   --desktop-audio   open the local audio session from the same Console menu entry
 #                     (Python 3.10+, separate driver service for live audio)
-#   --pipewire-prefix DIR  private PipeWire runtime for --desktop-audio (default: /usr)
+#   --pipewire-prefix DIR  PipeWire client runtime for --desktop-audio (default: /usr)
 #   --pactl FILE      pactl for --desktop-audio (default: pactl on PATH)
 #   --no-build        use the existing release binary and, for desktop audio,
 #                     mixer-engine/audio/oa-pw-duplex
@@ -556,7 +556,7 @@ main() {
     header "Done"
     if [[ "$DESKTOP_AUDIO" == 1 ]]; then
         echo "  Open 'Open Apollo Console' in your menu. Without a supported device it opens disconnected."
-        echo "  Live audio requires the driver service, PyGObject, PipeWire, WirePlumber and pactl."
+        echo "  Live audio requires the driver service, PyGObject, a PipeWire desktop and pactl."
     else
         echo "  Start the mixer daemon:  python3 $REPO/mixer-engine/ua_mixer_daemon.py"
         echo "  Open the console:        uaconsole   (or 'Open Apollo Console' in your menu)"
