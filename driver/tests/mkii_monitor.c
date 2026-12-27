@@ -75,11 +75,12 @@ struct ua_device {
 static struct ua_device unit;
 static unsigned int mkii_controls;
 static bool mkii_source_switch;
+static bool mkii_mic_controls;
 static bool mkii_monitor_test, ua_mkii_panel_test, mkii_capture_once, ua_mkii_duplex;
 static bool mixer_mailbox, ready, collision, blocked, cancelled;
 static u64 now;
 static u32 posted[38][2], accepted[38], wr, rd;
-static u32 last_mask;
+static u32 last_mask, masks[38], flags_blip;
 static u64 route_generation;
 static bool route_fenced;
 static int deny_index;
@@ -93,6 +94,7 @@ static enum fault {
 	DIRECT_BLIP, HP_AFTER, BUSY_AGAIN, REVERSE_FLAGS, LATE_GAIN,
 	FOCUS_BLIP, SELECT_AFTER, SOURCE_AFTER, HP_BLIP,
 	CLAIM_CUSTOM1, CLAIM_UNISON2, CLAIM_AFTER, CLAIM_BLIP,
+	SOURCE_BEFORE, GAIN_BLIP, CLAIM_WAIT, CLAIM_ACK_WAIT,
 } fault;
 
 static u64 ktime_get_boottime_ns(void) { return now; }
@@ -260,8 +262,16 @@ static void msleep(int ms)
 		assert(ua_mkii_monitor_request(u, 1, now + NSEC_PER_SEC) == -EALREADY);
 	if (fault == FROZEN || (fault == FROZEN_ACK && writes))
 		return;
+	if (fault == CLAIM_WAIT || fault == CLAIM_ACK_WAIT) {
+		/* A claim lasts just one wake, between two serviced samples. */
+		u->audio.preamp[1].custom = ticks == (fault == CLAIM_WAIT ? 1 : 2);
+		if (u->audio.preamp[1].custom)
+			return;
+	}
 	u->mixer_rb_generation++;
 	if (ticks == 1) {
+		if (fault == SOURCE_BEFORE)
+			u->mixer_rb_data[0] ^= BIT(0);
 		if (fault == KNOB)
 			(*rb)--;
 		if (fault == HP)
@@ -324,6 +334,19 @@ static void msleep(int ms)
 		u->mixer_rb_generation++;
 		fault = OK;
 	}
+	if (writes && (flags_blip || fault == GAIN_BLIP)) {
+		u32 gain = u->mixer_rb_data[3];
+
+		u->mixer_rb_data[0] ^= flags_blip;
+		if (fault == GAIN_BLIP)
+			u->mixer_rb_data[3] |= 63;
+		ua_mkii_monitor_readback(u, now);
+		u->mixer_rb_data[0] ^= flags_blip;
+		u->mixer_rb_data[3] = gain;
+		u->mixer_rb_generation++;
+		flags_blip = 0;
+		fault = OK;
+	}
 	ua_mkii_monitor_readback(u, now);
 	/* Ownership can change after the last serviced snapshot while
 	 * the requesting thread sleeps. No physical input bits change.
@@ -354,7 +377,7 @@ static void msleep(int ms)
 			assert(mask == BIT(31) || mask == BIT(17));
 		if (!i)
 			assert(!(mask & (BIT(3) | BIT(9))));
-		last_mask = mask;
+		last_mask = masks[i] = mask;
 		if (fault != DROP_WRITE) {
 			u32 *p = i == 16 || i == 17 ? &accepted[i] : &u->mixer_rb_data[i];
 
@@ -408,6 +431,9 @@ static void init(void)
 	};
 	mkii_controls = 0;
 	mkii_source_switch = false;
+	mkii_mic_controls = false;
+	flags_blip = 0;
+	memset(masks, 0, sizeof(masks));
 	deny_index = -1;
 	memset(posted, 0, sizeof(posted));
 	memset(accepted, 0, sizeof(accepted));
@@ -452,7 +478,7 @@ static int change(s64 operation, s64 target)
 	if (!ret && (operation == UA_MKII_DIRECT1 || operation == UA_MKII_DIRECT2))
 		assert(route_fenced);
 	assert(!unit.mkii_monitor.busy && !unit.mkii_monitor.hp_busy &&
-	       !unit.mkii_monitor.source_busy && !unit.mkii_monitor.line_input &&
+	       !unit.mkii_monitor.source_busy && !unit.mkii_monitor.edit_input &&
 	       !unit.lock && !unit.audio.dma_sem && !unit.audio.timer_lock);
 	return ret;
 }
@@ -1714,7 +1740,7 @@ static void desktop_races(void)
 			runtime(3);
 			fault = ch ? CLAIM_UNISON2 : CLAIM_CUSTOM1;
 			assert(change(ops[i] + ch, targets[i]) == -ESTALE);
-			assert(!writes && !s->attempted && !s->invalid && !s->line_input);
+			assert(!writes && !s->attempted && !s->invalid && !s->edit_input);
 			readback();
 			assert(!change(ops[i] + 1 - ch, targets[i]));
 		}
@@ -1819,6 +1845,165 @@ static void desktop_input_edits(void)
 		unit.audio.preamp[ch].custom = false;
 		unit.audio.preamp[ch].unison_owned = true;
 		assert(change(UA_MKII_PHASE1 + ch, 0) == -EBUSY);
+	}
+}
+
+static void desktop_mic_edits(void)
+{
+	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
+	u32 *rb = unit.mixer_rb_data;
+	const u32 focus[] = { BIT(27), BIT(27) | BIT(26), 0, 0 };
+	const int ops[] = { UA_MKII_HPF1, UA_MKII_PHASE1, UA_MKII_MICPAD1 };
+	const u32 bits[] = { BIT(4), BIT(5), BIT(1) };
+	const u32 live = 192 | (170 << 8) | BIT(17) | BIT(31);
+
+	for (int ch = 0; ch < 2; ch++) {
+		int gain = UA_MKII_GAIN1 + ch;
+		unsigned int shift = 6 * ch, other = 6 * (1 - ch);
+
+		for (unsigned int i = 0; i < ARRAY_SIZE(focus); i++) {
+			for (u32 line = 0; line <= 1; line++) {
+				u32 flags = focus[i] | ((line | BIT(3) | BIT(5)) << other);
+				u32 rest = (i == 3 ? BIT(28) : 0) | (32u << other);
+
+				runtime(3);
+				mkii_mic_controls = true;
+				mkii_source_switch = i == 1;
+				routed = s->direct_mask = 3;
+				unit.audio.preamp[1 - ch].custom = true;
+				rb[0] = flags;
+				rb[2] = live;
+				rb[3] = rest | (1u << shift);
+				readback();
+				assert(change(gain, 9) == -ERANGE && change(gain, 66) == -ERANGE);
+				assert(change(gain, 10) == -EALREADY && !writes);
+				for (int db = 65; db >= 10; db--) {
+					assert(!change(gain, db));
+					assert(masks[3] == (63u << shift));
+					assert(masks[16] == (255u << (8 * ch)) && masks[16] == masks[17]);
+					assert(accepted[16] == (u32)(db - 10) << (8 * ch));
+					assert(accepted[17] == accepted[16]);
+					assert(rb[3] == (rest | (u32)(db - 9) << shift) && rb[0] == flags);
+				}
+				for (unsigned int j = 0; j < ARRAY_SIZE(ops); j++) {
+					int op = ops[j] + ch;
+					u32 bit = bits[j] << shift;
+
+					assert(change(op, 2) == -EINVAL);
+					assert(!change(op, 1) && rb[0] == (flags | bit) && last_mask == bit);
+					assert(!change(op, 0) && rb[0] == flags && last_mask == bit);
+				}
+				assert(writes == 56 * 14 + 6 * 6 && !sends && routed == 3);
+				assert(rb[2] == live && rb[3] == (rest | (1u << shift)));
+				assert(s->verified == 62 && s->verified == s->published && !s->invalid);
+			}
+		}
+
+		/* Even a parked, eligible pair needs its own relay opt-in. */
+		runtime(3);
+		mkii_mic_controls = true;
+		rb[3] = 30 | (30 << 6);
+		bench_hp(0);
+		assert(change(UA_MKII_LINK, 1) == -EPERM && change(UA_MKII_MICLINE1 + ch, 0));
+		assert(change(UA_MKII_MICPAD1 + ch, 1) == -EPERM && change(10 + ch, 1));
+		rb[0] &= ~BIT(shift);
+		readback();
+		assert(change(UA_MKII_MICLINE1 + ch, 1) == -EPERM && !writes);
+		for (u32 code = 0; code <= 63; code++) {
+			if (code >= 1 && code <= 56)
+				continue;
+			rb[3] = (code << shift) | (30u << other);
+			readback();
+			assert(change(gain, 24) == -EPERM);
+			for (unsigned int j = 0; j < ARRAY_SIZE(ops); j++)
+				assert(change(ops[j] + ch, 1) == -EPERM);
+		}
+		assert(!writes && !s->attempted);
+
+		/* Switching a source does not bypass either strip policy. */
+		source_runtime(3);
+		mkii_mic_controls = true;
+		assert(!change(UA_MKII_MICLINE1 + ch, 0));
+		assert(!change(UA_MKII_MICPAD1 + ch, 1));
+		assert(!change(UA_MKII_MICLINE1 + ch, 1));
+		assert(change(UA_MKII_MICPAD1 + ch, 0) == -EPERM);
+		assert(!change(gain, 65) && s->verified == 4);
+	}
+}
+
+static void mic_runtime(void)
+{
+	runtime(3);
+	mkii_mic_controls = true;
+	unit.mixer_rb_data[0] = BIT(27);
+	readback();
+}
+
+static void desktop_mic_guards(void)
+{
+	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
+	u32 *rb = unit.mixer_rb_data;
+	const u32 unsafe[] = { BIT(0), BIT(2), BIT(3), BIT(8), BIT(24) };
+	const enum fault after[] = { SOURCE_AFTER, GAIN_BLIP, DROP_WRITE, NO_ACK,
+		NO_ZERO, STOP_AT_FINAL_READ, BAD_AFTER };
+	s64 stale[] = { UA_MKII_GAIN1, 25, 0, NSEC_PER_SEC };
+
+	for (unsigned int mode = 0; mode <= 3; mode++) {
+		runtime(mode);
+		mkii_mic_controls = mode != 3;
+		rb[0] &= ~BIT(0);
+		readback();
+		assert(change(UA_MKII_GAIN1, 38) && change(UA_MKII_HPF1, 1));
+		assert(change(UA_MKII_PHASE1, 1) && change(UA_MKII_MICPAD1, 1) && !writes);
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(unsafe); i++) {
+		mic_runtime();
+		rb[0] |= unsafe[i];
+		readback();
+		assert(change(UA_MKII_MICPAD1, 1) == -EPERM && !writes);
+		mic_runtime();
+		flags_blip = unsafe[i];
+		assert(change(UA_MKII_HPF1, 1) == -EIO && s->invalid && !s->verified);
+	}
+	mic_runtime();
+	rb[0] |= BIT(24);
+	readback();
+	assert(!change(UA_MKII_MICPAD2, 1));
+	mic_runtime();
+	stale[2] = unit.mixer_rb_generation;
+	rb[0] |= BIT(0);
+	readback();
+	assert(ua_mkii_control_request(&unit, stale) == -ESTALE && !writes);
+	/* Both sources are editable, but neither can replace the other. */
+	fault = SOURCE_AFTER;
+	assert(change(UA_MKII_GAIN1, 25) == -EIO && s->invalid && !s->verified);
+	mic_runtime();
+	fault = SOURCE_BEFORE;
+	assert(change(UA_MKII_GAIN1, 25) == -ESTALE && !writes && !s->attempted);
+	mic_runtime();
+	fault = CLAIM_UNISON2;
+	assert(change(UA_MKII_GAIN2, 25) == -ESTALE && !writes && !s->invalid);
+	mic_runtime();
+	fault = CLAIM_WAIT;
+	assert(change(UA_MKII_GAIN2, 25) == -ESTALE && !writes && !s->invalid);
+	mic_runtime();
+	fault = CLAIM_ACK_WAIT;
+	assert(change(UA_MKII_PHASE2, 1) == -EIO && s->invalid && !s->verified);
+	mic_runtime();
+	fault = CLAIM_BLIP;
+	assert(change(UA_MKII_MICPAD2, 1) == -EIO && s->invalid && !s->verified);
+	mic_runtime();
+	fault = CLAIM_AFTER;
+	assert(change(UA_MKII_PHASE2, 1) == -EIO && s->invalid && !s->verified);
+	mic_runtime();
+	deny_index = 16;
+	assert(change(UA_MKII_GAIN1, 25) == -ESTALE && !writes && !s->attempted);
+	assert(!unit.mixer_dirty && !unit.mixer_mask[3] && !unit.mixer_mask[17]);
+	for (unsigned int i = 0; i < ARRAY_SIZE(after); i++) {
+		mic_runtime();
+		fault = after[i];
+		assert(change(UA_MKII_PHASE1, 1) == -EIO && s->invalid);
+		assert(s->published == 1 && !s->verified && change(UA_MKII_GAIN1, 25) == -EIO);
 	}
 }
 
@@ -1983,6 +2168,8 @@ int main(void)
 	desktop_mixer();
 	desktop_races();
 	desktop_input_edits();
+	desktop_mic_edits();
+	desktop_mic_guards();
 	desktop_line();
 	desktop_line_after_playback();
 	desktop_selection();

@@ -1521,7 +1521,7 @@ struct ua_mkii_monitor_state {
 	u32 transport, flags, gain, alt, monitor, seq;
 	u32 target_flags, target_gain, target_monitor;
 	u32 field_index, field_mask; /* exact command field on the readback page */
-	unsigned int line_input; /* desktop LINE edit: 1 or 2, otherwise zero */
+	unsigned int edit_input; /* desktop strip edit: 1 or 2, otherwise zero */
 	u32 resume_level;
 	u32 hp_last, hp_ceiling;
 	u32 line_ceiling[2]; /* dB, both zero until an eligible LINE observation */

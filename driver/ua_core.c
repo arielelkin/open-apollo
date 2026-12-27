@@ -100,6 +100,11 @@ module_param(mkii_source_switch, bool, 0444);
 MODULE_PARM_DESC(mkii_source_switch,
 		 "Twin MkII DUO: guarded desktop MIC/LINE verification (default off)");
 
+static bool mkii_mic_controls;
+module_param(mkii_mic_controls, bool, 0444);
+MODULE_PARM_DESC(mkii_mic_controls,
+		 "Twin MkII DUO: desktop MIC gain, low cut, phase and PAD (default off)");
+
 bool ua_mkii_desktop(void)
 {
 	return mkii_controls == 3;

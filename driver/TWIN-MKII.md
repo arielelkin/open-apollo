@@ -524,8 +524,7 @@ the two direct sends operate independently, including while MON is muted.
 The panel selector determines which control the physical encoder changes.
 For an unlinked LINE input the software can set gain from 10 to 65 dB,
 low cut and polarity, unless a plug-in owns the preamp. Desktop controls
-leave MIC gain, phantom, pad, linking, talkback, ALT and headphone
-routing to the hardware.
+leave phantom, linking, talkback, ALT and headphone routing to the hardware.
 
 Stale requests rejected before publication require a new gesture.
 After publication, verification follows the commanded field. Turning
@@ -533,6 +532,22 @@ an unrelated knob does not invalidate a matching write. Direct monitoring
 still starts disabled and must be cleared before normal shutdown.
 The desktop playback path uses unity gain. The attended levels below
 describe earlier profiles and do not establish acoustic levels in mode 3.
+
+#### MIC preamp controls
+
+The read-only module option `mkii_mic_controls` defaults to false. It
+extends gain, low cut and polarity to MIC and enables MIC PAD in mode 3.
+It cannot change the source or switch phantom power. The addressed input
+must remain on MIC at 10–65 dB with phantom off and no plug-in ownership.
+Both link bits must be clear. A front jack overrides input 1 only.
+Neither the encoder selector nor the other input's source affects these
+edits. Lower gain to 47 dB or below on both inputs for a source change.
+
+These MIC edits have software coverage only. Raising gain or releasing
+PAD can increase the level reaching headphones even when MON is muted.
+For first validation isolate the outputs, disable input monitoring and
+check each change against a recorded signal. An unconfirmed write can
+block further software controls, including mute.
 
 #### MIC/LINE selection
 

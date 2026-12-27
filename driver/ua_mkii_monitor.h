@@ -44,17 +44,24 @@ static bool ua_mkii_fields_match(const struct ua_mkii_monitor_state *s,
 	return !flags && !monitor && !gain && alt == s->alt;
 }
 
-/* A front jack overrides the stored source of channel 1 only. Keep the
- * addressed input on unlinked LINE for the entire transaction, including
- * the unlocked waits before publication and during acknowledgement.
+/* The addressed source must match the initial observation even after
+ * publication, when fields_match checks only the requested field.
+ * A front jack overrides the stored source of channel 1 only.
  */
-static bool ua_mkii_line_edit_ready(struct ua_device *ua, unsigned int ch)
+static bool ua_mkii_edit_ready(struct ua_device *ua, unsigned int ch)
 {
 	u32 flags = ua->mixer_rb_data[0];
+	bool line = UA_RB_PREAMP_MICLINE(flags, ch);
+	u32 gain = UA_RB_PREAMP_GAIN_DB(ua->mixer_rb_data[3], ch);
 
-	return !ua->audio.preamp[ch].custom && !ua->audio.preamp[ch].unison_owned &&
-		UA_RB_PREAMP_MICLINE(flags, ch) && !UA_RB_PREAMP_LINK(flags, 0) &&
-		!UA_RB_PREAMP_LINK(flags, 1) && (ch || !UA_RB_HIZ_DETECT(flags, 0));
+	if (line != UA_RB_PREAMP_MICLINE(ua->mkii_monitor.flags, ch) ||
+	    ua->audio.preamp[ch].custom || ua->audio.preamp[ch].unison_owned ||
+	    UA_RB_PREAMP_LINK(flags, 0) || UA_RB_PREAMP_LINK(flags, 1) ||
+	    (!ch && UA_RB_HIZ_DETECT(flags, 0)))
+		return false;
+	/* Check the unclamped gain so only MIC codes 1..56 qualify. */
+	return line || (mkii_mic_controls && !UA_RB_PREAMP_48V(flags, ch) &&
+			gain >= UA_PREAMP_GAIN_MIN_DB && gain <= UA_PREAMP_GAIN_MAX_DB);
 }
 
 static void ua_mkii_hp_reset(struct ua_mkii_monitor_state *s)
@@ -215,7 +222,7 @@ void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns)
 	 */
 	if (!sample_ns || (mkii_controls && !ua_mkii_panel_words_valid(rb)) ||
 	    (ua_mkii_desktop() && UA_RB_MON_VOLUME(rb[2]) > 192) ||
-	    (s->line_input && !ua_mkii_line_edit_ready(ua, s->line_input - 1)) ||
+	    (s->edit_input && !ua_mkii_edit_ready(ua, s->edit_input - 1)) ||
 	    (s->source_busy && !ua_mkii_panel_eligible(ua, UA_MKII_BENCH_INPUT)) ||
 	    (ua_mkii_desktop() && ua->audio.transport_running && !s->direct_busy && !s->source_busy &&
 	     ua_strips_mkii_monitor(ua) < 0)) {
@@ -318,7 +325,6 @@ static int ua_mkii_monitor_sample(struct ua_device *ua,
 
 	if (!ua->host || !READ_ONCE(ua->audio.dsp_service_running) ||
 	    !ua_mkii_monitor_fresh(ua) ||
-	    (s->line_input && !ua_mkii_line_edit_ready(ua, s->line_input - 1)) ||
 	    (ua_mkii_desktop() && s->busy && !s->direct_busy && !s->source_busy &&
 	     ua_strips_mkii_monitor(ua) < 0) ||
 	    (scope == UA_MKII_LINE && !ua_mkii_line_ready(ua)) ||
@@ -551,11 +557,13 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 			return -EINTR;
 		if (!ua_mkii_monitor_current(expires) || !ua_mkii_monitor_fresh(ua))
 			return -ETIMEDOUT;
+		/* Ownership can change without a new panel generation. The
+		 * lock stays held from this check through publication.
+		 */
+		if (s->edit_input && !ua_mkii_edit_ready(ua, s->edit_input - 1))
+			return -EIO;
 		if (ua->mixer_rb_generation == s->generation)
 			continue;
-		/* Recheck LINE ownership after sleeping. The lock stays held
-		 * from this snapshot through publication.
-		 */
 		ret = ua_mkii_monitor_sample(ua, &obs, scope);
 		if (ret)
 			return ret;
@@ -590,6 +598,8 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 		mutex_lock(&ua->lock);
 		if (!ua_mkii_monitor_current(expires) || !ua_mkii_monitor_fresh(ua))
 			return -ETIMEDOUT;
+		if (s->edit_input && !ua_mkii_edit_ready(ua, s->edit_input - 1))
+			return -EIO;
 		if (ua->mixer_rb_generation == s->generation)
 			continue;
 		ret = ua_mkii_monitor_sample(ua, &obs, scope);

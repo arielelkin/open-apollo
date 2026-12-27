@@ -46,10 +46,11 @@ static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value
 
 	if (ua->audio.preamp[ch].custom || ua->audio.preamp[ch].unison_owned)
 		return -EBUSY;
-	if (ua_mkii_desktop() && !ua_mkii_desktop_source(id) &&
-	    (id > UA_MKII_PHASE2 || !ua_mkii_line_edit_ready(ua, ch)))
-		return -EPERM;
-	if (id >= UA_MKII_MICLINE1) {
+	if (ua_mkii_desktop() && !ua_mkii_desktop_source(id)) {
+		if ((id > UA_MKII_PHASE2 && id != UA_MKII_MICPAD1 && id != UA_MKII_MICPAD2) ||
+		    !ua_mkii_edit_ready(ua, ch))
+			return -EPERM;
+	} else if (id >= UA_MKII_MICLINE1) {
 		/* From linked LINE only unlink. From MIC only its own PAD
 		 * or its return to LINE. Never switch the other input.
 		 */
@@ -247,7 +248,7 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 	if (!ua_mkii_current_panel(ua, generation) || !ua_mkii_monitor_current(expires))
 		goto out;
 	/* Only the two opted-in desktop source operations may enter the
-	 * bench input path. Other desktop preamp edits stay LINE-only.
+	 * bench input path. Strip edits check the addressed input separately.
 	 */
 	if (ua_mkii_desktop())
 		scope = ua_mkii_desktop_source(id) ? UA_MKII_BENCH_INPUT : UA_MKII_MONITOR;
@@ -277,10 +278,10 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 	s->hp_busy = scope == UA_MKII_HEADPHONES;
 	s->source_busy = ua_mkii_desktop() && scope == UA_MKII_BENCH_INPUT;
 	if (ua_mkii_desktop() && !s->source_busy && id >= UA_MKII_GAIN1)
-		s->line_input = 1 + ua_mkii_input_channel(id);
+		s->edit_input = 1 + ua_mkii_input_channel(id);
 	s->attempted++;
 	ret = ua_mkii_monitor_change(ua, batch, ret, expires, scope);
-	s->line_input = 0;
+	s->edit_input = 0;
 	s->busy = s->hp_busy = s->source_busy = false;
 	s->transport = 0;
 	if (ret) {
