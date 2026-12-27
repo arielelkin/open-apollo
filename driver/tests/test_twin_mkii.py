@@ -391,13 +391,15 @@ static bool ua_mkii_line_ceilings(struct ua_device *ua, u32 limits[2])
     return mask != 2;
 }
 static bool mkii_capture_once, ua_mkii_duplex, ua_mkii_panel_test;
+static bool desktop;
+static bool ua_mkii_desktop(void) { return desktop; }
 '''
     main = r'''
 int main(void)
 {
     struct ua_device dev = { .mixer_rb_seen = true, .mixer_rb_generation = 37,
         .mixer_rb_data = { [0] = 1 | BIT(9), [2] = 43 | BIT(31) | BIT(16),
-                           [3] = 30 | (31 << 6) } };
+                           [3] = 30 | (31 << 6), [6] = 0xc0000040, [9] = 0x03451234 } };
     struct snd_info_entry entry = { &dev };
     ua_mkii_duplex = true;
     ua_mixer_state_proc_read(&entry, NULL);
@@ -409,8 +411,10 @@ int main(void)
             .runtime_started = i > 0, .attempted = 4, .published = 4, .verified = 3,
             .busy = i == 1, .invalid = i > 1,
             .changed = 35, .unmuted_at_zero = i == 1, .hp_ceiling = i == 1 ? 12 : 0,
+            .sample_ns = 47000000000ULL,
         };
         mask = cases[i];
+        desktop = i == 2;
         ua_mixer_state_proc_read(&entry, NULL);
     }
 }
@@ -423,6 +427,10 @@ int main(void)
     assert 'monitor unmuted_at_zero' not in other + twin
     assert 'panel changed generation 35\nmonitor unmuted_at_zero 1\n' in changes[0]
     assert 'panel changed generation 35\nmonitor unmuted_at_zero 0\n' in changes[1]
+    assert 'panel sample_ns' not in other + twin + changes[0]
+    assert 'panel sample_ns 47000000000 words 00000201 8001002b 000007de c0000040\n' in changes[1]
+    assert 'synch_in 2' not in other + twin + changes[0]
+    assert 'synch_in 2 meter 0345\n' in changes[1]
     assert 'monitor hp_ceiling 12\n' in changes[0]
     assert 'monitor hp_ceiling 0\n' in changes[1]
     assert 'monitor line_ceiling 0 0\n' in changes[0]

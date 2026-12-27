@@ -592,6 +592,17 @@ outside those words, including preamp ownership and the direct sends.
 A nonzero `error` is the waiter's errno before the driver reports EIO.
 The diagnostic uses cached data only.
 
+For a physical switch, mode 3 also reports `panel sample_ns` in
+`mixer_state` after streaming starts. The timestamp uses CLOCK_BOOTTIME
+in nanoseconds. Zero means the sample cannot authorize an edit. The
+four hexadecimal words are the cached panel fields at indices 0, 2, 3
+and 6 from that readback generation. Compare consecutive generations
+to see which bits change with the source. Gaps can hide transient
+states. Reading this row does not access the device or enable writes.
+The separate `synch_in 2 meter` row reports the high half of cached
+word 9. The Twin descriptor assigns this input to talkback. An active
+meter alone cannot verify talkback routing or release.
+
 #### Bounded and attended sessions
 
 Mode 1 addresses controls directly with MON, HP or either preamp selected

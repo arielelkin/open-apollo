@@ -8947,6 +8947,16 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 			if (line)
 				snd_iprintf(buf, "monitor line_ceiling %u %u\n",
 					    controls.line_ceiling[0], controls.line_ceiling[1]);
+			/* The four words used for source confirmation, including
+			 * bits not decoded as controls. Use the same cached page
+			 * to compare a manual switch without issuing a command.
+			 */
+			if (ua_mkii_desktop()) {
+				snd_iprintf(buf, "panel sample_ns %llu words %08x %08x %08x %08x\n",
+					    controls.sample_ns, rb[0], rb[2], rb[3], rb[6]);
+				/* Synch-in 2 is the candidate talkback meter. */
+				snd_iprintf(buf, "synch_in 2 meter %04x\n", rb[9] >> 16);
+			}
 		}
 		snd_iprintf(buf, "direct monitor %s\n",
 			    (unsigned int)direct < ARRAY_SIZE(direct_names) ? direct_names[direct] :
