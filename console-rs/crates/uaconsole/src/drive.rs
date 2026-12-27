@@ -185,6 +185,7 @@ impl Driver {
     // MARK: pointer (as App does it)
 
     fn apply(&mut self, actions: Vec<Action>) {
+        self.panel_keyboard.follow_gesture(&actions);
         for a in actions {
             for effect in self.mixer.route(a, &*self.model) {
                 match effect {
@@ -415,7 +416,6 @@ impl Driver {
                     && !crate::panel::observer(&*self.model).is_some_and(|m| m.panel_change_pending()) {
                     let adjust = crate::input::wheel_actions(&self.frame.hits, p.0, p.1, lines as f64, shift, keys.alt);
                     if let Some(actions) = adjust {
-                        self.panel_keyboard.clear();
                         self.apply(actions);
                     } else if self.mixer.wheel(&self.frame.scrolls, p.0, p.1, -lines * crate::app::SCROLL_PER_LINE) {
                         self.rebuild();

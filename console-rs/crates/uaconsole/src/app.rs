@@ -558,6 +558,7 @@ impl App {
         if actions.is_empty() {
             return;
         }
+        self.panel_keyboard.follow_gesture(&actions);
         for a in actions {
             for effect in self.mixer.route(a, &*self.model) {
                 match effect {
@@ -828,7 +829,6 @@ impl App {
             }
             let hits = active_hits!(self);
             if let Some(actions) = self.encoder_wheel.scroll(hits, (x, y), lines.1, fine, self.mods.alt_key()) {
-                self.panel_keyboard.clear();
                 self.apply(actions);
                 return;
             }
@@ -1524,11 +1524,7 @@ impl App {
                     } else if !event.repeat && !self.interaction.is_dragging()
                         && (self.mods.is_empty() || self.mods == ModifiersState::SHIFT)
                     {
-                        if let Key::Named(key @ (NamedKey::Tab | NamedKey::Enter | NamedKey::Space |
-                            NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::ArrowLeft | NamedKey::ArrowRight))
-                            = event.logical_key
-                        {
-                            if self.encoder_wheel.deadline().is_some() { self.cancel_panel_drag(); }
+                        if let Some(key) = crate::input::panel_key(&event.logical_key, &self.encoder_wheel) {
                             // Dispatch only with the token the user saw. If a
                             // newer sample is pending, the owner rejects the old id.
                             let actions = self.panel_keyboard.key(&self.frame.hits, key, self.mods.shift_key());

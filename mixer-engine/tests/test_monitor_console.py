@@ -387,6 +387,13 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 "wheel @350,170 -1", "hits panel- 15", "text 0 dB",
                 "drag @350,170 20 0", "hits panel- 15", "text 0 dB",
                 "wheel @350,170 1", "await text Mixer ready", "text 10 dB",
+                # The last knob gets arrow keys even after its grant rotates.
+                # A click alone only selects it. Hardware focus stays on MON.
+                "key up", "await text Mixer ready", "text 11 dB",
+                "key escape", "key down", "hits panel- 15", "text 11 dB",
+                "click @350,170", "hits panel- 15", "text 11 dB",
+                "key down", "await text Mixer ready", "text 10 dB",
+                "monitor true false -37.0 dB",
                 # A fresh software move no longer snaps either output to -22 dB.
                 "wheel @815,190 -1", "text -11.5 dB", "notext Target", "hits panel- 0",
                 "wheel @815,190 -1", "text -11.5 dB",
@@ -559,8 +566,10 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 "notext Up to", "drag @815,190 0 -45", "await text Mixer ready",
                 "notext Lower only", "notext Up to", "text -90.0 dB", "hits panel- 13",
                 "drag @815,190 0 75", "await text Mixer ready", "text MIN", "hits panel- 15",
+                # Clear HP knob focus so Tab starts on input 1's MIC selector.
                 # Only this MIC's source, pad and gain remain available.
-                "key tab", "key enter", "await text Mixer ready", "hits panel- 3", "fill @140,104 97,227,181",
+                "key escape", "key tab", "key enter", "await text Mixer ready", "hits panel- 3",
+                "fill @140,104 97,227,181",
                 "drag @130,170 0 45", "await text Mixer ready", "text 38 dB",
                 "drag @130,170 0 -45", "await text Mixer ready", "notext 38 dB",
                 "click @130,381", "notext Checking", "text 48V",

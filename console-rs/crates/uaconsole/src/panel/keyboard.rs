@@ -15,6 +15,14 @@ impl Keyboard {
         self.focus.take().is_some()
     }
 
+    /// Clicks, drags and wheel bursts all start with a fresh encoder ID.
+    /// This selects a local arrow-key target, never the physical selector.
+    pub fn follow_gesture(&mut self, actions: &[Action]) {
+        if let Some(Action::GestureBegin(id)) = actions.first() {
+            self.focus = PanelControl::from_id(id);
+        }
+    }
+
     pub fn key(&mut self, hits: &[Hit], key: NamedKey, shift: bool) -> Vec<Action> {
         use NamedKey::*;
         if key == Tab {
@@ -70,6 +78,24 @@ mod tests {
             id: ControlId { strip: name.into(), control: Control::MonitorLevel },
             rect: Rect::new(1.0, 1.0, 30.0, 30.0), kind,
         }
+    }
+
+    #[test]
+    fn knob_focus_follows_the_gesture_but_never_carries_forward_a_grant() {
+        let mut keyboard = Keyboard::default();
+        let gain = HitKind::Encoder { value: 0.5, steps: 55, span: 300.0 };
+        let first = hit("panel-old-gain2", gain.clone());
+        let other = hit("panel-new-gain1", gain.clone());
+        let next = hit("panel-new-gain2", gain);
+        keyboard.follow_gesture(&[Action::GestureBegin(first.id.clone())]);
+        keyboard.follow_gesture(&[Action::Set(first.id.clone(), 0.5)]);
+        keyboard.follow_gesture(&[Action::GestureEnd(first.id)]);
+        assert_eq!(keyboard.focus, Some(PanelControl::Gain(1)));
+        assert!(keyboard.key(&[other], ArrowUp, false).is_empty());
+        let actions = keyboard.key(std::slice::from_ref(&next), ArrowUp, false);
+        assert_eq!(actions.first(), Some(&Action::GestureBegin(next.id.clone())));
+        assert!(keyboard.clear());
+        assert!(keyboard.key(&[next], ArrowUp, false).is_empty());
     }
 
     #[test]

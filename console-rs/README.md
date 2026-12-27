@@ -74,14 +74,18 @@ The [local session](../mixer-engine/PANEL-MONITOR.md#local-panel-controls)
 supplies the available actions.
 Drag a knob up or down, holding **Shift** for smaller steps, or scroll
 over a knob. Each wheel notch changes MON or headphone level by 0.5 dB
-and input gain by 1 dB. The ring and number follow the same value.
+and input gain by 1 dB. If a Twin MkII reads 0 dB on LINE, the first
+upward step reaches 10 dB, its lowest writable gain. Scrolling down
+from zero leaves the gain alone.
 Amber marks a preview. Releasing the pointer or finishing a scroll
 submits one change. The device reading takes over as soon as it moves.
 Press **Esc** to cancel a gesture. A dimmed number is read-only.
 The green strip header always follows the physical selector.
 
-Press **Tab** or **Shift+Tab** to move the amber outline between available
-hardware controls. Arrow keys move a knob one step. **Space** or **Enter**
+Clicking, dragging or scrolling a knob selects it for the arrow keys
+without moving the physical selector. Wait for a scroll to finish before
+using the keys. **Tab** or **Shift+Tab** moves the amber outline between
+available controls. Arrow keys move a knob one step. **Space** or **Enter**
 toggles a switch. Each press sends at most one change. **Esc** clears
 keyboard focus.
 

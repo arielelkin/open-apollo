@@ -106,6 +106,17 @@ pub fn wheel_actions(hits: &[Hit], x: f32, y: f32, lines: f64, fine: bool, alt: 
     Some(actions)
 }
 
+/// Cancelling a downward wheel preview on Up would step from the old,
+/// louder reading. Leave the gesture intact until it finishes or Esc.
+pub fn panel_key(key: &Key, wheel: &Wheel) -> Option<NamedKey> {
+    use NamedKey::*;
+    match key {
+        Key::Named(k @ (Tab | Enter | Space | ArrowUp | ArrowDown | ArrowLeft | ArrowRight))
+            if wheel.deadline().is_none() => Some(*k),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Quit,
@@ -263,6 +274,12 @@ mod tests {
         let cancelled = wheel.deadline().unwrap();
         wheel.finish(); // On focus loss the application discards the end.
         assert!(wheel.finish_if_due(cancelled).is_none());
+        wheel.scroll(&hits, pos, -3.0, false, false);
+        let end = wheel.deadline().unwrap();
+        let up = Key::Named(NamedKey::ArrowUp);
+        assert_eq!(panel_key(&up, &wheel), None);
+        assert_eq!(wheel.finish_if_due(end), Some(Action::GestureEnd(hits[0].id.clone())));
+        assert_eq!(panel_key(&up, &wheel), Some(NamedKey::ArrowUp));
         hits.push(Hit { rect: hits[0].rect, id, kind: HitKind::Tap });
         assert!(wheel.scroll(&hits, pos, 1.0, false, false).is_none());
         assert!(wheel.scroll(&hits, pos, 1.0, false, true).is_none());
