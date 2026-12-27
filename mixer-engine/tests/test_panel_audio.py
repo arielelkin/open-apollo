@@ -948,8 +948,8 @@ def test_clocked_audio_session(tmp_path):
     subprocess.run([sys.executable, "-B", runner], check=True, timeout=180)
 
 
-@pytest.mark.parametrize("remember", [False, True], ids=["temporary", "remember"])
-def test_desktop_tunnels_follow_paused_playback(monkeypatch, remember):
+@pytest.mark.parametrize("outcome", ["temporary", "remember", "detached"])
+def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
     """Only the unpinned Pulse stream should follow the new default."""
     from array import array
     from contextlib import suppress
@@ -958,6 +958,9 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, remember):
     monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
     import oa_desktop as desktop
     from audio import run as fixture
+
+    remember = outcome != "temporary"
+    detached = outcome == "detached"
 
     def drive():
         # fdsrc waits for its first byte, holding both playback branches
@@ -1022,10 +1025,13 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, remember):
                     child.wait(3)
                 wait(session.snapshot, lambda s: not s["sink_inputs"] and not s["source_outputs"])
                 session.keep_defaults = remember
+                # Simulate the owner's confirmed power-off signal. Even
+                # after both clients exit the fallbacks must stay muted.
+                session.detached = detached
             assert all(p.poll() is not None for p in session.children)
-            assert not session.left_muted
-            assert {k: v["mute"] for k, v in desktop.devices(session.snapshot())} == {
-                k: v["mute"] for k, v in session.original.items()}
+            assert session.left_muted == detached
+            fallbacks = {k: detached or v["mute"] for k, v in session.original.items()}
+            assert {k: v["mute"] for k, v in desktop.devices(session.snapshot())} == fallbacks
             if not remember:
                 assert desktop.defaults(session.env) == session.previous
                 return
@@ -1033,7 +1039,8 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, remember):
             assert desktop.defaults(session.env) == expected
             # WirePlumber should choose both returning devices itself.
             with desktop.Desktop(backend, env=user.env, pactl=session.pactl) as again:
-                wait(again.check, lambda s: all(v["selected"] for v in s.values()))
+                returned = wait(again.check, lambda s: all(v["selected"] for v in s.values()))
+                assert not any(v["muted"] for v in returned.values())
                 assert again.previous == expected
                 again.keep_defaults = True
                 paused = user.launch("gst-launch-1.0", "-q", "audiotestsrc", "!", "pulsesink",
@@ -1047,6 +1054,7 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, remember):
                 paused.terminate()
                 paused.wait(3)
             assert not again.left_muted
+            assert {k: v["mute"] for k, v in desktop.devices(again.snapshot())} == fallbacks
             assert desktop.defaults(session.env) == expected
 
     async def exercise():
