@@ -346,7 +346,7 @@ static void input_ready(void *data, int fd, uint32_t mask)
     g->cycles++;
     g->read_offset = 0;
     if (g->desktop) {
-        const char *why = desktop_capture(g->desktop, &g->capture[0][0]);
+        const char *why = desktop_capture(g->desktop, &g->capture[0][0], g->last);
         if (why) {
             fail(g, why);
             return;

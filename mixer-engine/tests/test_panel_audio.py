@@ -1504,7 +1504,7 @@ def test_clocked_audio_session(tmp_path):
 
 
 @pytest.mark.parametrize("outcome", ["temporary", "remember", "detached", "unity", "normal", "crash",
-                                     "native", "native-disconnect"])
+                                     "native", "native-disconnect", "native-loss", "native-loss-ungrouped"])
 def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
     """Only the unpinned Pulse stream should follow the new default."""
     from array import array
@@ -1518,10 +1518,11 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
     remember = outcome != "temporary"
     detached = outcome == "detached"
     native = outcome.startswith("native")
+    lose_bridge = outcome.startswith("native-loss")
     normal = native or outcome in ("normal", "crash")
     unity = outcome == "unity" or normal
 
-    def drive():
+    def drive(stop_bridge):
         # fdsrc waits for its first byte, holding both playback branches
         # in PAUSED with their Pulse streams already linked to old sinks.
         player = user.launch("gst-launch-1.0", "-q", "audiotestsrc", "!", "pulsesink",
@@ -1561,11 +1562,14 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
             threshold = 2**25 if unity else 65536
             return all(min(side) < -threshold and max(side) > threshold for side in (left, right))
 
+        def new_silence(path, channels):
+            # Require new, all-zero frames, not a stalled or empty file.
+            beyond = path.stat().st_size + 4096 * channels * 4
+            wait(lambda: path.stat().st_size > beyond and not any(block(path, channels)), bool)
+
         def silence():
-            for path, channels in ((capture, 2), (backend / "monitor.raw", 10)):
-                # Require new, all-zero frames, not a stalled or empty file.
-                beyond = path.stat().st_size + 4096 * channels * 4
-                wait(lambda: path.stat().st_size > beyond and not any(block(path, channels)), bool)
+            new_silence(capture, 2)
+            new_silence(backend / "monitor.raw", 10)
 
         capture = user.folder / "capture.raw"
         with player.stdin, capture.open("wb") as out:
@@ -1631,12 +1635,19 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
                     session.check()
                     session.pact("set-sink-mute", "headset", 0)
                     assert session.check()["sink"]["elsewhere"] == 1
-                    if outcome == "native-disconnect":
-                        # The Console process disappeared while both apps
-                        # were active. The server must retain silent routes.
-                        session.native.close()
-                        silence()
+                    if outcome == "native-disconnect" or lose_bridge:
+                        if lose_bridge:
+                            # Remove both live streams and their scheduling
+                            # group while both desktop apps are active.
+                            stop_bridge()
+                            new_silence(capture, 2)
+                        else:
+                            # Only Console vanished. Check that the bridge
+                            # continues to service both PCMs with silence.
+                            session.native.close()
+                            silence()
                         session.retire_adapters()
+                        assert player.poll() is None and recorder.poll() is None
                         assert routes(session.snapshot(), False) == {
                             desktop.NAMES["sink"]: before["oa_monitor"], "headset": before["headset"]}
                         assert session.snapshot()["source_outputs"][0]["source"] == session.published["source"][0]
@@ -1673,6 +1684,8 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
             assert all(p.poll() is not None for p in session.children)
             assert session.left_muted == detached
             if native:
+                if lose_bridge:
+                    return
                 # Delay service teardown well past the playback lead. An
                 # unarmed bridge must keep writing new silence throughout.
                 output = backend / "monitor.raw"
@@ -1713,6 +1726,8 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
             assert desktop.defaults(session.env) == expected
 
     async def exercise():
+        if native and outcome != "native-loss-ungrouped":
+            monkeypatch.setattr(audio, "SERVER", fixture.desktop_server())
         await user.prepare()
         if policy == "0.4":
             # The private policy omits the desktop's default-nodes module.
@@ -1741,16 +1756,24 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
                                                lambda _: ready.set(), plugins=backend, unity=unity,
                                                pipewire_prefix=client_prefix,
                                                desktop=(user.folder, peer) if native else None))
+        loop = asyncio.get_running_loop()
+
+        async def shutdown():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+        def stop_bridge():
+            asyncio.run_coroutine_threadsafe(shutdown(), loop).result(timeout=10)
+
         try:
             await user.wait(lambda: ready.is_set() or task.done(), "fake duplex", timeout=10)
             if task.done():
                 task.result()
-            await asyncio.to_thread(drive)
-            assert not task.done()
+            await asyncio.to_thread(drive, stop_bridge)
+            assert task.cancelled() if lose_bridge else not task.done()
         finally:
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
+            await shutdown()
         assert not (backend / "ready").exists()
         fixture.lifecycle(backend, True)
         if native:

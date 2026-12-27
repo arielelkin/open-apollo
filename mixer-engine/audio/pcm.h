@@ -5,9 +5,13 @@
 #include <stdbool.h>
 
 enum { FRAMES = 2048, RATE = 48000, RING = 8192, OUTPUTS = 10, INPUTS = 16 };
-/* The hardware ring stays fixed. Desktop PCM handoffs run independently
- * of the negotiated PipeWire graph quantum. */
-enum { DESKTOP_FRAMES = 256, PLAYBACK_LEAD = 5 * DESKTOP_FRAMES };
+/* The hardware ring stays fixed. Leave a full graph request in ALSA
+ * plus a period for watermark phase and one for the PCM handoff. */
+enum {
+    DESKTOP_FRAMES = 256,
+    DESKTOP_QUANTUM = 1024,
+    PLAYBACK_LEAD = DESKTOP_QUANTUM + 2 * DESKTOP_FRAMES,
+};
 #define TEST_DIVISOR 64 /* Historical test sessions peak at -36.1 dBFS. */
 
 int run_pcm(bool capture, bool unity, bool desktop);

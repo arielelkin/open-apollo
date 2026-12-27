@@ -596,9 +596,13 @@ def build(root, *, worker_lag=None):
 
 
 def desktop_server():
-    """Let the desktop choose a quantum as clients arrive."""
+    """Use the stock timer group and let clients negotiate the quantum."""
     server = audio.SERVER.replace("clock.quantum = 2048", "clock.quantum = 1024")
-    return server.replace("clock.min-quantum = 2048", "clock.min-quantum = 32")
+    server = server.replace("clock.min-quantum = 2048", "clock.min-quantum = 32")
+    server = server.replace("node.name = Dummy-Driver",
+                            "node.name = Dummy-Driver node.group = pipewire.dummy")
+    assert server.count("node.group = pipewire.dummy") == 1
+    return server
 
 
 async def desktop_latency(root, mode, prefix, jack=None):
@@ -673,7 +677,7 @@ async def desktop_latency(root, mode, prefix, jack=None):
                     pulse.tofile(f)
             output = backend / "monitor.raw"
             deadline = time.monotonic() + len(sent) + 4
-            if resize or mode == "native-late":
+            if native and jack:
                 # Inject the event well inside the continuous stereo signal.
                 while output.stat().st_size < (sent[0] + RATE // 2) * 40:
                     assert (backend / "ready").exists() and time.monotonic() < deadline
@@ -686,14 +690,15 @@ async def desktop_latency(root, mode, prefix, jack=None):
                            input=bytes(4 * RATE * 7), cwd=backend, env=user.env,
                            timeout=10, check=True)
                 else:
-                    (backend / "delay-active").touch()
+                    (backend / ("delay-active" if mode == "native-late" else "delay-output")).touch()
             while output.stat().st_size < (sent[-1] + 2 * RATE) * 40:
                 assert (backend / "ready").exists() and time.monotonic() < deadline
                 time.sleep(.05)
             if not direct:
                 session.check()
-            if mode == "native-late":
-                assert (backend / "pcm.calls").read_text().splitlines().count("C late-active") == 1
+            if native and jack and not resize:
+                marker = "C late-active" if mode == "native-late" else "P late-output"
+                assert (backend / "pcm.calls").read_text().splitlines().count(marker) == 1
             if native and jack:
                 response, _ = client.communicate(b"q", timeout=5)
                 assert client.returncode == 0
@@ -724,9 +729,10 @@ async def desktop_latency(root, mode, prefix, jack=None):
                   len(gaps), "low-level frames,", silent, "silent", flush=True)
             assert not gaps, (mode, "stereo gaps", len(gaps))
             if native and jack:
-                # Both the graph request and the ALSA wake can straddle
-                # startup. Compare to the actual ports Ardour would use.
-                tolerance = quantum + audio.DESKTOP_FRAMES
+                # The fixture can batch two capture periods and wake
+                # playback on either side of a period boundary. A whole
+                # extra 1,024-frame graph cycle must not go unnoticed.
+                tolerance = 3 * audio.DESKTOP_FRAMES
                 lo, hi = ranges[0] + ranges[2], ranges[1] + ranges[3]
                 assert lo - tolerance <= min(delay) <= max(delay) <= hi + tolerance, (
                     "JACK latency disagrees with marker positions", delay, ranges)

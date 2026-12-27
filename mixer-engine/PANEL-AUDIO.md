@@ -194,8 +194,9 @@ variation in tunnel buffering.
 To check the Console path, add the PipeWire JACK library directory.
 The test inserts a stereo JACK client between the public desktop ports,
 uses the driver's PCM callbacks at both ends and exercises both startup
-orders. The second pass delays playback preparation and batches capture.
-It delays one capture notification during the signal. A third pass
+orders. The first pass delays a playback wake by one 1,024-frame graph
+cycle during the signal. The second starts playback later, batches capture
+and delays one capture notification by the same amount. A third pass
 allows the JACK client to follow ordinary block size changes. A second
 app plays silence at a smaller quantum and exits. Check that the graph
 runs at both sizes, the initial ring is silent, both channels are
@@ -350,11 +351,22 @@ to another microphone. Other devices keep their own mute and volume.
 
 The hardware results above used the earlier desktop tunnels. The new
 native path has been tested with simulated PCMs and real PipeWire and
-Ardour processes. At 48 kHz on PipeWire 1.0.5, the two startup orders
-took about 107–111 ms from LINE to MON through a JACK echo client.
-This is still audible when monitoring vocals. The estimates JACK
-reported were 40 ms on capture and 67 ms on playback. The tests omit
-converter, DSP and plug-in delay. See [the latency tests](#build-and-test-without-hardware).
+Ardour processes. At 48 kHz on PipeWire 1.0.5, a JACK echo test took
+about 100 ms from LINE to MON. This is still audible when monitoring
+vocals. JACK reported 56 ms on capture and 45 ms on playback.
+The tests omit converter, DSP and plug-in delay. See
+[the latency tests](#build-and-test-without-hardware).
+
+Both internal streams join the stock `pipewire.dummy` clock group.
+This lets the virtual sink forward MON in the same graph cycle. It
+adds no routes and leaves the server's clock settings alone. The
+devices share scheduling when an app connects both Apollo and another
+sound card. That card may follow the timer and resample its audio.
+The playback latency estimate assumes this scheduling. With a custom
+server lacking that timer group a virtual adapter can drive the
+graph itself, adding a block to playback. A jump to a larger block
+can then exhaust the MON reserve. Keep the stock timer group for
+this path.
 
 Leave Ardour at the negotiated buffer size. A forced buffer change
 can suspend the entire graph and interrupt an active take. PipeWire
@@ -547,15 +559,20 @@ python3 tools/oa-daemon-client.py audio "$DIR" firefox --no-remote --profile "$P
 
 The desktop bridge keeps the 8,192-frame hardware ring and starts playback
 only after filling it with silence. It then drains the initial silence to
-a running lead of 1,280 frames. Capture and playback transfer 256 frames
+a running lead of 1,536 frames. Capture and playback transfer 256 frames
 at a time using independent workers on the same hardware clock. The
-bridge requests 1,024 frames from PipeWire. Two stereo queues absorb
-scheduling variation and hold a reserve for the next full request when
-a smaller-block client exits. The bridge asks PipeWire's
+bridge requests 1,024 frames from PipeWire. LINE keeps a full request
+ready plus 1,536 frames for a delayed capture wake and paired periods.
+MON can wait for new samples while the ALSA lead plays, so it keeps
+only 512 frames in reserve. The bridge asks PipeWire's
 resampler to track the difference between the desktop and hardware clocks.
 It publishes separate capture and playback delays to JACK. These estimates
 exclude the analog converters and DSP. The full round trip is still
 audible when monitoring a microphone through software.
+
+On a LINE underrun the bridge logs the requested and available frame
+counts, plus the failed read and last capture handoff times in nanoseconds
+on the boot clock. It stops without filling the missing samples.
 
 The private graph uses 2,048-frame blocks at 48 kHz. The bridge fills the four
 playback periods with silence at startup so playback can start without

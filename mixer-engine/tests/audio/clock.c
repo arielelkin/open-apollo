@@ -124,6 +124,13 @@ static snd_pcm_sframes_t pos(snd_pcm_ioplug_t *io)
         mark(io, "injected-stall");
         return 0;
     }
+    /* A delayed playback worker spends the lead already in ALSA.
+     * Exercise this separately from a delayed capture notification. */
+    if (io->stream == SND_PCM_STREAM_PLAYBACK && io->period_size != 2048 &&
+        !unlink("delay-output")) {
+        usleep(1024 * 1000000ULL / 48000);
+        mark(io, "late-output");
+    }
     /* A late capture wakeup can expose two complete periods at once.
      * Start at a pair boundary, after normal playback prefill. */
     uint64_t elapsed = frame() - s->origin;
@@ -133,7 +140,11 @@ static snd_pcm_sframes_t pos(snd_pcm_ioplug_t *io)
     if (s->late_pair && io->period_size != 2048 &&
         ((s->late_pair == 1 && elapsed >= 70 * io->period_size) ||
          (s->late_pair == 2 && !unlink("delay-active")))) {
-        usleep(3 * io->period_size * 1000000ULL / (4 * 48000));
+        /* Three quarters of a period at startup. During the continuous
+         * stereo signal, delay a paired wake by a full desktop quantum.
+         * The hardware clock advances throughout both stalls. */
+        unsigned delay = s->late_pair == 1 ? 3 * io->period_size / 4 : 1024;
+        usleep(delay * 1000000ULL / 48000);
         mark(io, s->late_pair++ == 1 ? "late-pair" : "late-active");
         elapsed = frame() - s->origin;
     }

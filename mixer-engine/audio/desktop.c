@@ -16,17 +16,27 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
-enum { CAPACITY = RING, STRIDE = 2 * sizeof(int32_t), PAD = 3 * DESKTOP_FRAMES, QUANTUM = 1024 };
+enum {
+    CAPACITY = RING,
+    STRIDE = 2 * sizeof(int32_t),
+    /* MON can wait for data while the ALSA lead plays. LINE has to
+     * deliver immediately, even after a capture wake arrives one
+     * graph cycle late and the PCM reports periods in pairs. */
+    MON_PAD = 2 * DESKTOP_FRAMES,
+    LINE_PAD = DESKTOP_QUANTUM + 2 * DESKTOP_FRAMES,
+};
 
 /* A client can request smaller blocks while it plays. On exit, the
- * very next request can be a whole quantum. Keep the queue target
- * stable across that change, measured before LINE or after MON. */
-static int reserve(unsigned n)
+ * very next request can be a whole quantum. Keep the pre-read LINE
+ * queue target stable across that change. */
+static int line_reserve(unsigned n)
 {
-    return PAD + (n < QUANTUM ? QUANTUM - n : 0);
+    return LINE_PAD + (n < DESKTOP_QUANTUM ? DESKTOP_QUANTUM - n : 0);
 }
+
 /* One writer and one reader per ring. PipeWire runs each stream on a
  * data thread. The main loop services the hardware pipes and owner.
  * Publish whole blocks and never lock or wait in the RT callbacks. */
@@ -45,9 +55,14 @@ struct desktop {
     struct fifo line, monitor;
     _Atomic(const char *) error;
     atomic_bool enabled;
+    uint64_t last_capture, missed_at;
+    unsigned requested, available;
+    char detail[160];
     unsigned preroll;
     bool closed;
 };
+
+static const char line_underrun[] = "desktop LINE underrun";
 
 /* SPA exposes this area for the node to request adaptive resampling,
  * including on PipeWire versions predating pw_stream_set_rate(). */
@@ -97,7 +112,7 @@ static int pop(struct fifo *f, int32_t *frame, unsigned n, unsigned stride)
     /* Only LINE waits here for its initial reserve. After startup, never
      * replace a missing block with silence. */
     if (!f->primed) {
-        unsigned pad = reserve(n);
+        unsigned pad = line_reserve(n);
         unsigned ready = avail > pad ? avail - pad : 0;
         unsigned silence = n > ready ? n - ready : 0;
         memset(frame, 0, silence * stride * sizeof(*frame));
@@ -107,8 +122,19 @@ static int pop(struct fifo *f, int32_t *frame, unsigned n, unsigned stride)
         n -= silence;
         f->primed = true;
     }
-    if (avail < n)
+    if (avail < n) {
+        /* MON can wait. For LINE preserve the failed read's own
+         * snapshot before publishing the error to the main loop. */
+        struct desktop *d = f->owner;
+        if (f == &d->line) {
+            struct timespec t;
+            if (!clock_gettime(CLOCK_BOOTTIME, &t))
+                d->missed_at = t.tv_sec * 1000000000ULL + t.tv_nsec;
+            d->requested = n;
+            d->available = avail;
+        }
         return -EAGAIN;
+    }
     for (unsigned i = 0; i < n; i++) {
         const int32_t *p = f->samples[(pos + i) % CAPACITY];
         frame[i * stride] = p[0];
@@ -144,10 +170,6 @@ static void on_monitor(void *data)
             f->running = true;
         if (n && d->enabled) {
             const int32_t *in = SPA_MEMBER(s->data, s->chunk->offset, const int32_t);
-            /* The ring starts zeroed. No PCM pull can consume this
-             * reserve until the first complete block is published. */
-            if (!f->primed)
-                spa_ringbuffer_write_update(&f->ring, reserve(n));
             int fill = push(f, s->chunk->flags & SPA_CHUNK_FLAG_EMPTY ? NULL : in, n, 2);
             if (fill < 0) {
                 d->error = "desktop MON overflow";
@@ -155,7 +177,7 @@ static void on_monitor(void *data)
             }
             if (!f->primed)
                 f->primed = true;
-            if (!match(f, reserve(n) - fill)) {
+            if (!match(f, MON_PAD - fill)) {
                 d->error = "cannot synchronize desktop MON";
                 return;
             }
@@ -186,10 +208,10 @@ static void on_line(void *data)
     else {
         int fill = pop(f, s->data, n, 2);
         if (fill < 0) {
-            d->error = "desktop LINE underrun";
+            d->error = fill == -EAGAIN ? line_underrun : "invalid desktop LINE queue";
             return;
         }
-        if (f->primed && !match(f, reserve(n) - fill)) {
+        if (f->primed && !match(f, line_reserve(n) - fill)) {
             d->error = "cannot synchronize desktop LINE";
             return;
         }
@@ -224,13 +246,17 @@ static struct pw_stream *endpoint(struct desktop *d, struct pw_loop *loop, bool 
     struct fifo *f = source ? &d->line : &d->monitor;
     char name[64], latency[32];
     f->owner = d;
-    spa_dll_set_bw(&f->dll, SPA_DLL_BW_MIN, QUANTUM, RATE);
+    spa_dll_set_bw(&f->dll, SPA_DLL_BW_MIN, DESKTOP_QUANTUM, RATE);
     snprintf(name, sizeof(name), "oa_%s_%ld", source ? "line" : "monitor", (long)getpid());
-    snprintf(latency, sizeof(latency), "%d/%d", QUANTUM, RATE);
+    snprintf(latency, sizeof(latency), "%d/%d", DESKTOP_QUANTUM, RATE);
+    /* Share the desktop timer so the virtual sink can forward MON in
+     * the same cycle. A sink driving the graph costs another quantum.
+     * Group membership schedules nodes, it creates no audio links. */
     struct pw_properties *props = pw_properties_new(
         PW_KEY_NODE_NAME, name, PW_KEY_MEDIA_CLASS,
         source ? "Stream/Output/Audio/Internal" : "Stream/Input/Audio/Internal",
-        PW_KEY_NODE_AUTOCONNECT, "false", PW_KEY_NODE_ALWAYS_PROCESS, "true",
+        PW_KEY_NODE_GROUP, "pipewire.dummy", PW_KEY_NODE_AUTOCONNECT, "false",
+        PW_KEY_NODE_ALWAYS_PROCESS, "true",
         PW_KEY_NODE_LATENCY, latency, PW_KEY_NODE_RATE, "1/48000",
         "state.restore-props", "false", "state.restore-target", "false",
         "node.dont-fallback", "true", "node.dont-reconnect", "true",
@@ -265,10 +291,10 @@ static bool advertise(struct pw_stream *s, bool source)
 {
     uint8_t space[512];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(space, sizeof(space));
-    /* Each path targets a full request and a reserve, plus on average
-     * half a PCM period of clock skew. Report frames independent of
-     * a client's current (possibly smaller) graph quantum. */
-    unsigned frames = QUANTUM + PAD + DESKTOP_FRAMES / 2 + (source ? 0 : PLAYBACK_LEAD);
+    /* LINE needs a full request in hand. MON includes the ALSA lead.
+     * Both keep a reserve plus, on average, half a PCM period of skew. */
+    unsigned frames = DESKTOP_FRAMES / 2 +
+                      (source ? LINE_PAD + DESKTOP_QUANTUM : MON_PAD + PLAYBACK_LEAD);
     uint64_t ns = (frames * 1000000000ULL + RATE - 1) / RATE;
     struct spa_latency_info latency = SPA_LATENCY_INFO(
         source ? SPA_DIRECTION_OUTPUT : SPA_DIRECTION_INPUT,
@@ -317,6 +343,9 @@ struct desktop *desktop_open(struct pw_loop *loop, int owner, struct spa_source 
     static struct desktop d;
     d.loop = loop;
     d.data_ready = data_ready;
+    /* The ring starts zeroed. No PCM pull can consume this reserve
+     * until the first complete MON block has been published. */
+    spa_ringbuffer_write_update(&d.monitor.ring, MON_PAD);
     d.line.stream = endpoint(&d, loop, true);
     d.monitor.stream = endpoint(&d, loop, false);
     d.owner = pw_loop_add_io(loop, owner, SPA_IO_IN, false, owner_ready, &d);
@@ -325,18 +354,35 @@ struct desktop *desktop_open(struct pw_loop *loop, int owner, struct spa_source 
     return &d;
 }
 
+/* Only the main loop formats failures. Leave logging to fail() after
+ * the playback socket closes. The last handoff can race the missed
+ * read, so report both times on the same clock. */
+static const char *status(struct desktop *d)
+{
+    const char *error = d->error;
+    if (error != line_underrun)
+        return error;
+    snprintf(d->detail, sizeof(d->detail),
+             "%s requested=%u available=%u missed_boot_ns=%llu last_capture_boot_ns=%llu",
+             error, d->requested, d->available, (unsigned long long)d->missed_at,
+             (unsigned long long)d->last_capture);
+    return d->detail;
+}
+
 const char *desktop_check(struct desktop *d, bool *ready)
 {
     *ready = d->line.running && d->monitor.running;
-    return d->error;
+    return status(d);
 }
 
-const char *desktop_capture(struct desktop *d, const int32_t *capture)
+const char *desktop_capture(struct desktop *d, const int32_t *capture, uint64_t boot_ns)
 {
     if (!d->enabled || d->error)
-        return d->error;
-    return push(&d->line, capture, DESKTOP_FRAMES, 2) >= 0
-               ? NULL : "desktop LINE overflow";
+        return status(d);
+    if (push(&d->line, capture, DESKTOP_FRAMES, 2) < 0)
+        return "desktop LINE overflow";
+    d->last_capture = boot_ns;
+    return NULL;
 }
 
 int desktop_playback(struct desktop *d, int32_t playback[][OUTPUTS])
