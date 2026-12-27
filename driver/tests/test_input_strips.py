@@ -2003,6 +2003,7 @@ def test_mkii_capture_gate():
     csrc.build_and_run(r"""
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 typedef unsigned int u32;
 #define UA_DIR_REC 0
 #define UA_DIR_PLAY 1
@@ -2020,7 +2021,7 @@ static unsigned int mkii_controls;
 static u32 regs[] = {15, 7};
 #define ua_read(u, reg) regs[reg]
 #define ua_strips_live(x) live
-#define ua_mkii_link_ready(x) link
+#define ua_mkii_link_failure(x) (link ? NULL : "link")
 struct ua_chan_map { int channels, slot[2], ch_id[2]; };
 struct ua_audio {
     struct ua_chan_map chan_map[2];
@@ -2032,7 +2033,7 @@ struct ua_device { struct ua_audio audio; u32 mixer_rb_data[4]; bool mixer_rb_se
 """ + macros + csrc.extract(hdr, 'static inline int ua_preamp_gain_db_from_code(') +
                        csrc.extract(csrc.source('ua_core.c'), 'bool ua_mkii_desktop(') +
                        csrc.extract(audio, 'bool ua_mkii_layout_ready(') +
-                       csrc.extract(audio, 'static bool ua_mkii_io_ready(') +
+                       csrc.extract(audio, 'static const char *ua_mkii_io_failure(') +
                        csrc.extract(audio, 'static bool ua_mkii_pcm_ready(') + r"""
 int main(void)
 {
@@ -2071,16 +2072,16 @@ int main(void)
     REJECT(mixer_rb_data[0],65 | 0x104);
     REJECT(mixer_rb_data[0],65 | 0x100);
     u.mixer_rb_data[0] = 1;
-    assert(ua_mkii_io_ready(&u, true));
+    assert(!ua_mkii_io_failure(&u, true));
     u.mixer_rb_data[0] = 65 | 0x104;
-    assert(ua_mkii_io_ready(&u, true));
+    assert(!ua_mkii_io_failure(&u, true));
     u.mixer_rb_data[0] |= BIT(3);
-    assert(!ua_mkii_io_ready(&u, true));
+    assert(ua_mkii_io_failure(&u, true));
     mkii_controls = 3;
     /* A desktop MIC/LINE change keeps the normal running PCM gate. */
     for (unsigned ch = 0; ch < 2; ch++) {
         u.mixer_rb_data[0] = BIT(27) | (65 ^ BIT(6 * ch));
-        assert(ua_mkii_io_ready(&u, false));
+        assert(!ua_mkii_io_failure(&u, false));
     }
     for (int running = 0; running <= 1; running++) {
         u.audio.transport_running = running;

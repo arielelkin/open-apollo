@@ -590,7 +590,14 @@ pre-write panel words. A bad status has no new sample, so the row
 describes the last cached page. `eligibility` also covers conditions
 outside those words, including preamp ownership and the direct sends.
 A nonzero `error` is the waiter's errno before the driver reports EIO.
-The diagnostic uses cached data only.
+The reason identifies the first observed rejection. For example,
+`rate_ready` means the shared rate gate failed. `rate_info` means the
+subsequent MkII comparison against `0x201` failed. `ax_unreadable`
+denotes an all-ones AX read and `ax_control` a rejected AX state.
+`fence` means the final post-snapshot check failed. It covers both
+transport changes and stale samples. `waiter` can still cover other
+failures, including a mailbox timeout. Recording the reason uses the
+existing checks and cached panel words without another device read.
 
 For a physical switch, mode 3 also reports `panel sample_ns` in
 `mixer_state` after streaming starts. The timestamp uses CLOCK_BOOTTIME

@@ -4910,8 +4910,10 @@ out:
 	return ret ? ret : -ENODEV;
 }
 
-/* Test unit only. Check live registers before every payload publication. */
-bool ua_mkii_link_ready(struct ua_device *ua)
+/* Test unit only. Return the first failed check without re-reading the link.
+ * The shared rate gate and the exact MkII rate check take separate samples.
+ */
+const char *ua_mkii_link_failure(struct ua_device *ua)
 {
 	static const u32 geometry[] = {
 		0x4000, 0xa9b9, 0x1fff, 0xff51b0, 0xe0000, 0x92800,
@@ -4920,30 +4922,49 @@ bool ua_mkii_link_ready(struct ua_device *ua)
 	unsigned int i, j;
 
 	lockdep_assert_held(&ua->lock);
-	if (atomic_read(&ua->shutdown) || !ua->dsps_connected ||
-	    !ua_audio_plugin_rate_ready(ua) || ua->audio.sample_rate != 48000 ||
-	    ua->audio.clock_source != 0x0c || ua->audio.rate_index != 2 ||
-	    ua_read(ua, UA_REG_NOTIF_RATE_INFO) != 0x201 ||
-	    ua_read(ua, UA_REG_FPGA_REV) != ua->fpga_rev)
-		return false;
+	if (atomic_read(&ua->shutdown))
+		return "shutdown";
+	if (!ua->dsps_connected)
+		return "dsps_disconnected";
+	if (!ua_audio_plugin_rate_ready(ua))
+		return "rate_ready";
+	if (ua->audio.sample_rate != 48000)
+		return "sample_rate";
+	if (ua->audio.clock_source != 0x0c)
+		return "clock_source";
+	if (ua->audio.rate_index != 2)
+		return "rate_index";
+	if (ua_read(ua, UA_REG_NOTIF_RATE_INFO) != 0x201)
+		return "rate_info";
+	if (ua_read(ua, UA_REG_FPGA_REV) != ua->fpga_rev)
+		return "fpga_rev";
 	for (i = 0; i < 2; i++) {
 		u32 win = ua_plugin_dsp_window(i);
 
-		if (!ua_plugin_dsp_admitted(ua, i) ||
-		    !ua->dsp[i].cmd.live || !ua->dsp[i].resp.live ||
-		    ua_read(ua, win) & UA_DSP_FAULT_MASK ||
-		    ua_read(ua, win + UA_DSP_WIN_BOOT) != (i ? 0x8000b : 0x81c0b))
-			return false;
+		if (!ua_plugin_dsp_admitted(ua, i))
+			return "dsp_admission";
+		if (!ua->dsp[i].cmd.live || !ua->dsp[i].resp.live)
+			return "dsp_rings";
+		if (ua_read(ua, win) & UA_DSP_FAULT_MASK)
+			return "dsp_fault";
+		if (ua_read(ua, win + UA_DSP_WIN_BOOT) != (i ? 0x8000b : 0x81c0b))
+			return "dsp_boot";
 		for (j = 0; j < ARRAY_SIZE(geometry); j++) {
 			u32 off = j < 4 ? UA_DSP_WIN_SIZE + j * 4 :
 					  UA_DSP_WIN_BASE + (j - 4) * 4;
 
-			if (ua->host->dsp[i].regs[j] != geometry[j] ||
-			    ua_read(ua, win + off) != geometry[j])
-				return false;
+			if (ua->host->dsp[i].regs[j] != geometry[j])
+				return "dsp_cached_geometry";
+			if (ua_read(ua, win + off) != geometry[j])
+				return "dsp_geometry";
 		}
 	}
-	return true;
+	return NULL;
+}
+
+static bool ua_mkii_link_ready(struct ua_device *ua)
+{
+	return !ua_mkii_link_failure(ua);
 }
 
 static bool ua_mkii_payload_ready(struct ua_device *ua)

@@ -5,6 +5,7 @@ import csrc
 
 def test_monitor_sequence():
     core = csrc.source('ua_core.c')
+    audio = csrc.source('ua_audio.c')
     header = csrc.source('ua_apollo.h')
     body = csrc.source('tests/mkii_monitor.c')
     pieces = [
@@ -15,7 +16,11 @@ def test_monitor_sequence():
     ]
     functions = [
         csrc.extract(core, 'bool ua_mkii_desktop('),
-        csrc.extract(csrc.source('ua_audio.c'), 'bool ua_mkii_monitor_ready('),
+        csrc.extract(audio, 'bool ua_audio_plugin_rate_ready('),
+        csrc.extract(core, 'const char *ua_mkii_link_failure('),
+        csrc.extract(core, 'static bool ua_mkii_link_ready('),
+        csrc.extract(audio, 'static const char *ua_mkii_io_failure('),
+        csrc.extract(audio, 'const char *ua_mkii_monitor_failure('),
         csrc.extract(core, 'int ua_mixer_write_setting_locked('),
         csrc.extract(core, 'static bool ua_mkii_monitor_fresh('),
         csrc.extract(core, 'static void ua_mkii_release_running('),
@@ -27,7 +32,7 @@ def test_monitor_sequence():
         csrc.source('ua_mkii_panel.h'),
         csrc.source('ua_mkii_monitor.h'),
         csrc.source('ua_mkii_controls.h'),
-        csrc.extract(csrc.source('ua_audio.c'), 'static void ua_mixer_state_proc_read('),
+        csrc.extract(audio, 'static void ua_mixer_state_proc_read('),
     ]
     output = csrc.build_and_run(body.replace('/* definitions */', '\n'.join(pieces))
                                 .replace('/* implementation */', '\n'.join(functions)))

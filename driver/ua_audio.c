@@ -4799,19 +4799,21 @@ bool ua_mkii_layout_ready(struct ua_device *ua, bool bench_input)
 	return true;
 }
 
-static bool ua_mkii_io_ready(struct ua_device *ua, bool bench_input)
+static const char *ua_mkii_io_failure(struct ua_device *ua, bool bench_input)
 {
 	struct ua_audio *a = &ua->audio;
+	const char *reason;
 	u32 ctrl, dma;
 
 	if (!ua_mkii_layout_ready(ua, bench_input))
-		return false;
-	if (!ua_mkii_link_ready(ua)) {
+		return "layout";
+	reason = ua_mkii_link_failure(ua);
+	if (reason) {
 		dev_dbg(&ua->pdev->dev, "MkII PCM: link not ready\n");
-		return false;
+		return reason;
 	}
 	if (!a->transport_running)
-		return true;
+		return NULL;
 
 	/*
 	 * AX_CONTROL also reports live status. Joining an existing transport
@@ -4820,31 +4822,37 @@ static bool ua_mkii_io_ready(struct ua_device *ua, bool bench_input)
 	 */
 	ctrl = ua_read(ua, UA_REG_AX_CONTROL);
 	if (ctrl == U32_MAX)
-		return false;
+		return "ax_unreadable";
 	dma = ua_read(ua, UA_REG_DMA_CTRL);
 	dev_info_ratelimited(&ua->pdev->dev,
 			     "MkII PCM join: AX_CONTROL=0x%08x DMA_CTRL=0x%08x\n",
 			     ctrl, dma);
-	return (ctrl & (UA_AX_CTRL_START | UA_AX_CTRL_EXT_MODE |
-			BIT(7) | BIT(8))) == UA_AX_CTRL_START && dma == 7;
+	if ((ctrl & (UA_AX_CTRL_START | UA_AX_CTRL_EXT_MODE |
+		     BIT(7) | BIT(8))) != UA_AX_CTRL_START)
+		return "ax_control";
+	return dma == 7 ? NULL : "dma_ctrl";
 }
 
 /* Bench input edits never relax the conditions for opening a PCM. */
 static bool ua_mkii_pcm_ready(struct ua_device *ua)
 {
-	return ua_mkii_io_ready(ua, false);
+	return !ua_mkii_io_failure(ua, false);
 }
 
 /* Reuse the same 48 kHz strip, layout, clock and live DMA checks as
  * opening the other half of a duplex session. Caller holds ua->lock.
  * Only a running bench input transaction checks MIC/LINK in its snapshot.
  */
-bool ua_mkii_monitor_ready(struct ua_device *ua, bool bench_input)
+const char *ua_mkii_monitor_failure(struct ua_device *ua, bool bench_input)
 {
-	return ua->mkii_test && ua_mkii_duplex && ua->mkii_prepared &&
-		ua->mkii_pcm_open == (BIT(SNDRV_PCM_STREAM_CAPTURE) |
-				      BIT(SNDRV_PCM_STREAM_PLAYBACK)) &&
-		ua->audio.transport_running && ua_mkii_io_ready(ua, bench_input);
+	if (!ua->mkii_test || !ua_mkii_duplex || !ua->mkii_prepared)
+		return "duplex";
+	if (ua->mkii_pcm_open != (BIT(SNDRV_PCM_STREAM_CAPTURE) |
+				  BIT(SNDRV_PCM_STREAM_PLAYBACK)))
+		return "pcm_open";
+	if (!ua->audio.transport_running)
+		return "transport";
+	return ua_mkii_io_failure(ua, bench_input);
 }
 
 static int ua_pcm_open(struct snd_pcm_substream *sub)

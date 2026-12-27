@@ -32,6 +32,7 @@ typedef unsigned long long u64;
 #define spin_unlock_irqrestore(p, f) assert((f) == 42 && --*(p) == 0)
 #define up_read(p) assert(--*(p) == 0)
 #define dev_dbg(...) ((void)0)
+#define dev_info_ratelimited(...) ((void)0)
 #define dev_warn(...) ((void)0)
 #define jiffies 0ul
 #define msecs_to_jiffies(n) (n)
@@ -40,6 +41,18 @@ typedef unsigned long long u64;
 #define UA_MIXER_RB_WORDS 40
 #define UA_REG_MIXER_SEQ_WR 0
 #define UA_REG_MIXER_SEQ_RD 1
+#define UA_REG_NOTIF_RATE_INFO 2
+#define UA_REG_FPGA_REV 3
+#define UA_REG_AX_CONTROL 4
+#define UA_REG_DMA_CTRL 5
+#define UA_AX_CTRL_START 15
+#define UA_AX_CTRL_EXT_MODE BIT(9)
+#define UA_DSP_FAULT_MASK 0x0080007f
+#define UA_DSP_WIN_BOOT 0x1a4
+#define UA_DSP_WIN_SIZE 0x010
+#define UA_DSP_WIN_BASE 0x184
+#define ua_plugin_dsp_window(i) (0x800u * ((i) + 1))
+#define ua_plugin_dsp_admitted(u, i) ((u)->dsp[i].rings_allocated)
 #define UA_DIR_PLAY 1
 #define UA_DIR_REC 0
 #define SNDRV_PCM_STREAM_CAPTURE 1
@@ -60,10 +73,12 @@ struct ua_audio {
 };
 
 struct ua_dsp_ring { bool live; u32 capacity, gen, pending; };
-static struct { int mutex; u64 epoch; } host;
+static struct { int mutex; u64 epoch; struct { u32 regs[11]; } dsp[2]; } host;
 struct ua_device {
 	typeof(host) *host;
-	struct { struct ua_dsp_ring cmd; bool rings_allocated; } dsp[2];
+	struct { struct ua_dsp_ring cmd; bool rings_allocated; struct ua_dsp_ring resp; } dsp[2];
+	bool dsps_connected;
+	u32 fpga_rev;
 	struct ua_mkii_monitor_state mkii_monitor;
 	struct ua_audio audio;
 	u32 mixer_rb_data[40], mixer_seq_wr, mixer_mask[38], mixer_val[38];
@@ -100,7 +115,7 @@ static enum fault {
 	FOCUS_BLIP, SELECT_AFTER, SOURCE_AFTER, HP_BLIP,
 	CLAIM_CUSTOM1, CLAIM_UNISON2, CLAIM_AFTER, CLAIM_BLIP,
 	SOURCE_BEFORE, GAIN_BLIP, CLAIM_WAIT, CLAIM_ACK_WAIT,
-	BAD_STATUS, STALE_SAMPLE, PANEL_BLIP,
+	BAD_STATUS, STALE_SAMPLE, PANEL_BLIP, CACHED_GEOMETRY,
 } fault;
 
 static u64 ktime_get_boottime_ns(void) { return now; }
@@ -112,20 +127,15 @@ static bool down_read_trylock(int *lock)
 	return true;
 }
 
-static bool ua_mkii_io_ready(struct ua_device *u, bool bench_input)
+static bool ua_mkii_layout_ready(struct ua_device *u, bool bench_input)
 {
+	assert(u->lock && !u->audio.timer_lock);
 	assert(!bench_input || (u->audio.transport_running && mkii_controls == 2));
 	if (mkii_controls != 3 && !bench_input && (u->mixer_rb_data[0] & 65) != 65)
 		return false;
 	return ready && u->host;
 }
-static bool ua_mkii_layout_ready(struct ua_device *u, bool bench_input)
-{
-	assert(!bench_input && u->lock && !u->audio.timer_lock);
-	return ready && u->host;
-}
 static bool ua_strips_live(struct ua_device *u) { return ready && u->host; }
-static bool ua_mkii_link_ready(struct ua_device *u) { return u->host; }
 static bool ua_instances_analog_conflict(struct ua_device *u, unsigned int i, u32 mask)
 {
 	assert(u->lock && mask && i < 38);
@@ -134,9 +144,42 @@ static bool ua_instances_analog_conflict(struct ua_device *u, unsigned int i, u3
 	return collision || (int)i == deny_index;
 }
 
+/* One running readiness check. Keep both rate reads and both DSP windows
+ * in order, even when the injected value stops the check partway through.
+ */
+static const struct {
+	u32 reg, value;
+	const char *reason;
+} readiness[] = {
+	{ UA_REG_NOTIF_RATE_INFO, 0x201, "rate_ready" },
+	{ UA_REG_NOTIF_RATE_INFO, 0x201, "rate_info" },
+	{ UA_REG_FPGA_REV, 1, "fpga_rev" },
+#define DSP_READS(win, boot) \
+	{ win, 0, "dsp_fault" }, { win + 0x1a4, boot, "dsp_boot" }, \
+	{ win + 0x010, 0x4000, "dsp_geometry" }, { win + 0x014, 0xa9b9, "dsp_geometry" }, \
+	{ win + 0x018, 0x1fff, "dsp_geometry" }, { win + 0x01c, 0xff51b0, "dsp_geometry" }, \
+	{ win + 0x184, 0xe0000, "dsp_geometry" }, { win + 0x188, 0x92800, "dsp_geometry" }, \
+	{ win + 0x18c, 0xc5000, "dsp_geometry" }, { win + 0x190, 0x8008e50, "dsp_geometry" }, \
+	{ win + 0x194, 0x80, "dsp_geometry" }, { win + 0x198, 0x80, "dsp_geometry" }, \
+	{ win + 0x19c, 0x8000, "dsp_geometry" }
+	DSP_READS(0x800, 0x81c0b),
+	DSP_READS(0x1000, 0x8000b),
+#undef DSP_READS
+	{ UA_REG_AX_CONTROL, 15, "ax_unreadable" },
+	{ UA_REG_DMA_CTRL, 7, "dma_ctrl" },
+};
+static unsigned int reads, fail_read;
+static u32 fail_value;
+
 static u32 ua_read(struct ua_device *u, u32 reg)
 {
 	assert(u->lock && !u->audio.timer_lock);
+	if (reg > UA_REG_MIXER_SEQ_RD) {
+		unsigned int step = reads++ % ARRAY_SIZE(readiness);
+
+		assert(reg == readiness[step].reg);
+		return reads == fail_read ? fail_value : readiness[step].value;
+	}
 	if (reg == UA_REG_MIXER_SEQ_WR)
 		return wr;
 	assert(reg == UA_REG_MIXER_SEQ_RD);
@@ -297,6 +340,8 @@ static void msleep(int ms)
 			cancelled = true;
 	}
 	mutex_lock(&u->lock);
+	if (fault == CACHED_GEOMETRY && writes)
+		host.dsp[0].regs[0]++;
 	if (ticks == flags_at)
 		u->mixer_rb_data[0] = accepted[0];
 	if (fault == REVERSE_FLAGS && ticks == flags_at + 1)
@@ -450,7 +495,9 @@ static void init(void)
 {
 	unit = (struct ua_device) {
 		.mkii_test = true, .host = &host, .mixer_rb_seen = true, .mixer_ready = true,
-		.dsp = { { {true, 16, 5, 0}, true }, { {true, 16, 6, 0}, true } },
+		.dsps_connected = true, .fpga_rev = 1,
+		.dsp = { { {true, 16, 5, 0}, true, { .live = true } },
+			 { {true, 16, 6, 0}, true, { .live = true } } },
 		.mkii_prepared = true, .mkii_pcm_open = 3,
 		.audio = { .dsp_service_count = 6, .dsp_service_running = true,
 			.connected = true, .sample_rate = 48000, .rate_acked = 48000,
@@ -461,6 +508,10 @@ static void init(void)
 		.mkii_monitor = { .sample_ns = 1 },
 		.mixer_rb_data = { 65 | BIT(27), 0, (118 << 8) | 148, 30 | (31 << 6) },
 	};
+	for (int i = 0; i < 2; i++)
+		for (unsigned int j = 0; j < ARRAY_SIZE(host.dsp[i].regs); j++)
+			host.dsp[i].regs[j] = readiness[5 + j].value;
+	reads = fail_read = fail_value = 0;
 	mkii_controls = 0;
 	mkii_source_switch = false;
 	mkii_mic_controls = false;
@@ -1071,6 +1122,50 @@ static void desktop_source(void)
 	}
 }
 
+static void source_readiness(void)
+{
+	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
+	const struct ua_mkii_source_failure *f = &s->source_failure;
+	const unsigned int count = ARRAY_SIZE(readiness);
+
+	/* The first two checks precede publication. A preflight failure
+	 * cannot leave a diagnostic for a command that was never posted.
+	 */
+	for (unsigned int i = 0; i < 2; i++) {
+		source_runtime(3);
+		fail_read = i * count + 2;
+		fail_value = 0x205;
+		assert(change(UA_MKII_MICLINE1, 0) == -ESTALE && !writes && !f->reason);
+		assert(reads == fail_read && !s->attempted && !s->invalid);
+	}
+	for (unsigned int i = 0; i < count; i++) {
+		source_runtime(3);
+		flags_at = 5; /* Source still unchanged at first waiter sample. */
+		fail_read = 2 * count + i + 1;
+		fail_value = i == 1 ? 0x205 : U32_MAX;
+		assert(change(UA_MKII_MICLINE1, 0) == -EIO && s->invalid);
+		assert(s->published == 1 && !s->verified && ticks == 2);
+		assert(f->generation == 5 && f->seq_wr == 12 && f->error == -EIO);
+		assert(!(f->moved || f->xor0 || f->xor2 || f->xor3 || f->xor6));
+		unit.mixer_rb_data[0] ^= BIT(0);
+		readback();
+		assert(change(UA_MKII_MICLINE1, 1) == -EIO);
+		assert(f->reason && !strcmp(f->reason, readiness[i].reason));
+		assert(reads == fail_read && writes == 6 && !sends);
+	}
+	/* A cached mismatch stops before reading the first geometry word. */
+	source_runtime(3);
+	fault = CACHED_GEOMETRY;
+	assert(change(UA_MKII_MICLINE1, 0) == -EIO && reads == 2 * count + 5);
+	assert(f->reason && !strcmp(f->reason, "dsp_cached_geometry"));
+	/* A readable AX status still requires the existing DMA read. */
+	source_runtime(3);
+	fail_read = 3 * count - 1;
+	fail_value = 15 | BIT(7);
+	assert(change(UA_MKII_MICLINE1, 0) == -EIO && reads == 3 * count);
+	assert(f->reason && !strcmp(f->reason, "ax_control"));
+}
+
 static void source_failure(void)
 {
 	const struct ua_mkii_source_failure *f = &unit.mkii_monitor.source_failure;
@@ -1084,6 +1179,7 @@ static void source_failure(void)
 		{ HP_BLIP, "eligibility", 0 }, { STALE_SAMPLE, "stale", 0 },
 		{ FROZEN_ACK, "stale", -ETIMEDOUT }, { DROP_WRITE, "waiter", -ETIMEDOUT },
 		{ BUSY_AGAIN, "waiter", -EAGAIN }, { UNEXPECTED_SEQ, "waiter", -ESTALE },
+		{ STOP_AT_FINAL_READ, "fence", -EIO },
 	};
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
@@ -1096,6 +1192,8 @@ static void source_failure(void)
 			assert(f->generation == 4 && f->seq_wr == 11);
 		if (cases[i].fault == HP_BLIP)
 			assert(f->generation == 5 && f->xor2 == BIT(8));
+		if (cases[i].fault == STOP_AT_FINAL_READ)
+			assert(f->generation == 8 && f->moved && ticks == 5 && writes == 6);
 	}
 
 	source_runtime(3);
@@ -2260,6 +2358,7 @@ int main(void)
 	source_ack(2);
 	source_ack(3);
 	desktop_source();
+	source_readiness();
 	source_failure();
 	headphones();
 	live_headphones();

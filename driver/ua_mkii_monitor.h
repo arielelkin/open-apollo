@@ -354,6 +354,7 @@ static int ua_mkii_monitor_sample(struct ua_device *ua,
 				   enum ua_mkii_panel_scope scope)
 {
 	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
+	const char *reason;
 	unsigned long flags;
 	int ret;
 
@@ -361,15 +362,21 @@ static int ua_mkii_monitor_sample(struct ua_device *ua,
 	    !ua_mkii_monitor_fresh(ua) ||
 	    (ua_mkii_desktop() && s->busy && !s->direct_busy && !s->source_busy &&
 	     ua_strips_mkii_monitor(ua) < 0) ||
-	    (scope == UA_MKII_LINE && !ua_mkii_line_ready(ua)) ||
-	    !ua_mkii_monitor_ready(ua, scope == UA_MKII_BENCH_INPUT && mkii_controls == 2))
+	    (scope == UA_MKII_LINE && !ua_mkii_line_ready(ua)))
 		return -EIO;
+	reason = ua_mkii_monitor_failure(ua, scope == UA_MKII_BENCH_INPUT && mkii_controls == 2);
+	if (reason) {
+		ua_mkii_source_failed(ua, reason, -EIO);
+		return -EIO;
+	}
 	ret = ua_mkii_panel_snapshot(ua, obs, scope);
 	/* A stop or stale sample during either SEQ read invalidates even
 	 * the last acknowledgement. No PCI access inside the fence.
 	 */
-	if (!ua_mkii_hold_running(ua, &flags))
+	if (!ua_mkii_hold_running(ua, &flags)) {
+		ua_mkii_source_failed(ua, "fence", -EIO);
 		return -EIO;
+	}
 	ua_mkii_release_running(ua, flags);
 	return ret;
 }
