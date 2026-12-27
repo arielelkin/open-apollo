@@ -7,6 +7,7 @@ use PanelControl::*;
 
 pub(super) const CONTROLS: &str = "/devices/0/PanelControls";
 const HP: PanelControl = Headphones(1);
+const GAIN_STEPS: u16 = (tapers::preamp::MAX_DB - tapers::preamp::MIN_DB) as u16;
 
 pub(super) fn parse(message: &str, current: (u8, bool)) -> Option<Offer> {
     let (nonce, values) = message.split_once(' ')?;
@@ -75,6 +76,12 @@ impl Grant<'_> {
         if !(0.0..=1.0).contains(&position) { return None; }
         match kind {
             Level | HP if current <= 192 => Some((position * 192.0).round() as u8),
+            // GainC 0 is a possible LINE reading below the first writable
+            // gain. Keep it as a no-op until the gesture moves up one step.
+            Gain(_) if current == 0 => {
+                let step = (position * f64::from(GAIN_STEPS + 1)).round() as u8;
+                Some(if step == 0 { 0 } else { tapers::preamp::MIN_DB as u8 + step - 1 })
+            }
             Gain(_) => Some(tapers::preamp::db_from_tapered(position) as u8),
             _ => None,
         }
@@ -356,8 +363,7 @@ impl PanelControl {
     /// endpoints. The sampled mixer taper cannot round-trip every MON code.
     pub fn encoder(self, db: f64) -> (f64, u16) {
         if matches!(self, Gain(_)) {
-            let steps = tapers::preamp::MAX_DB - tapers::preamp::MIN_DB;
-            (tapers::preamp::tapered_from_db(db), steps as u16)
+            (tapers::preamp::tapered_from_db(db), GAIN_STEPS + u16::from(db == 0.0))
         } else {
             (((192.0 + 2.0 * db) / 192.0).clamp(0.0, 1.0), 192)
         }
@@ -1035,6 +1041,24 @@ mod tests {
         assert_eq!(Level.drag(32, position - 1.0 / 300.0, None), Some(31));
         assert_eq!(Level.drag(32, position - 1.0 / 3000.0, None), Some(32));
         assert_eq!(HP.drag(192, 191.0 / 192.0, None), Some(148));
+    }
+
+    #[test]
+    fn line_gain_at_zero_only_moves_up_on_a_positive_gesture() {
+        let text = "0123456789abcdef0123456789abcdef desktop3 gain1 gain2";
+        for kind in [Gain(0), Gain(1)] {
+            let grant = capability(text, kind, true).unwrap();
+            let (start, steps) = kind.encoder(0.0);
+            assert_eq!(start, 0.0);
+            assert_eq!(steps, 56);
+            assert_eq!(grant.target(kind, 0, start), Some(0));
+            assert_eq!(grant.target(kind, 0, 1.0 / 300.0), Some(0));
+            for step in 1..=steps {
+                let pos = f64::from(step) / f64::from(steps);
+                assert_eq!(grant.target(kind, 0, pos), Some(9 + step as u8));
+            }
+            assert_eq!(grant.target(kind, 10, start), Some(10));
+        }
     }
 
     #[test]

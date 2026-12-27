@@ -376,11 +376,17 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
             # Reproduce the two reported lockouts. MON is muted at -37 dB
             # and HP is already above the old ceiling with the knob on MON.
             source.state = (118, True)
-            source.applied = dict(hp1_level_raw=170, hp1_level_tapered=monitor_hw_to_tapered(170))
+            source.applied = dict(hp1_level_raw=170, hp1_level_tapered=monitor_hw_to_tapered(170),
+                                  preamp_1_gain=0)
             session.observer.refresh_panel()
             lines += [
                 "await text Mixer ready", "await monitor true false -37.0 dB", "text -11.0 dB",
                 "notext Max", "notext Up to", "notext Device limit", "hits panel- 15",
+                # GainC zero is a readback below the first writable gain.
+                # Neither downward motion nor a horizontal drag may raise it.
+                "wheel @350,170 -1", "hits panel- 15", "text 0 dB",
+                "drag @350,170 20 0", "hits panel- 15", "text 0 dB",
+                "wheel @350,170 1", "await text Mixer ready", "text 10 dB",
                 # A fresh software move no longer snaps either output to -22 dB.
                 "wheel @815,190 -1", "text -11.5 dB", "notext Target", "hits panel- 0",
                 "wheel @815,190 -1", "text -11.5 dB",
@@ -662,6 +668,7 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 assert source.state == (166, True) and source.direct == "input2" and not session.invalid
                 assert not source.current["monitor_dim"] and source.current["monitor_mono"]
                 assert source.current["hp1_level_raw"] == 192 and source.current["preamp_0_gain"] == 65
+                assert source.current["preamp_1_gain"] == 10
                 assert not source.current["preamp_1_lowcut"] and not source.current["preamp_1_phase"]
                 assert [session._mix_state(b) for b in session.observer.profile.inputs] == [
                     (True, True), (True, False)]
