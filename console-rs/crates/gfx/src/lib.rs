@@ -344,7 +344,16 @@ impl Renderer {
         clear: Rgba,
     ) {
         let scaled = |r: Rect, s: f32| Rect::new(r.x * s + offset.0, r.y * s + offset.1, r.w * s, r.h * s);
-        let mut verts: Vec<Vertex> = Vec::with_capacity(list.len() * 6);
+        // An opaque background that exactly replaces the clear can be
+        // the clear itself. Compare the same snapped edges used below,
+        // including offsets, so letterboxing and clipping stay intact.
+        let viewport = Rect::new(0.0, 0.0, size_px.0 as f32, size_px.1 as f32);
+        let (clear, items) = match list.items.as_slice() {
+            [Draw::Fill { rect, color }, rest @ ..]
+                if color.a == 1.0 && snap_edges(scaled(*rect, scale)) == viewport => (*color, rest),
+            items => (clear, items),
+        };
+        let mut verts: Vec<Vertex> = Vec::with_capacity(items.len() * 6);
         let mut batches: Vec<Batch> = Vec::new();
         let mut scissor: Option<[u32; 4]> = None;
         let mut quads = 0usize;
@@ -372,7 +381,7 @@ impl Renderer {
             batches.push(Batch { tex, scissor, range: start..end });
         };
 
-        for item in &list.items {
+        for item in items {
             match item {
                 Draw::Clip(r) => {
                     scissor = r.map(|r| {
@@ -631,6 +640,48 @@ pub struct Headless {
 #[cfg(test)]
 mod correction_gpu_tests {
     use super::*;
+
+    #[test]
+    fn opaque_background_matches_the_drawn_quad() {
+        let Some(gpu) = Headless::new() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let images = Arc::new(ImageCache::new(houston::Resources {
+            root: "/nonexistent".into(), console_version: None,
+        }));
+        let mut renderer = Renderer::new(&gpu.device, &gpu.queue, TextureFormat::Rgba8Unorm, images);
+        let dir = std::env::temp_dir().join(format!("apollo-background-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("frame.png");
+        let mut render = |list: &DrawList| {
+            gpu.render_png(&mut renderer, list, (32.0, 40.0), 1.25, &path).unwrap();
+            (houston::ImageData::decode_png(&path).unwrap().rgba, renderer.stats.quads)
+        };
+        let full = Rect::new(0.0, 0.0, 32.0, 40.0);
+        let base = Rgba::rgb8(17, 22, 28);
+        let mut list = DrawList::default();
+        list.push(Draw::Fill { rect: full, color: base });
+        let (pixels, quads) = render(&list);
+        assert_eq!(quads, 0);
+        assert!(pixels.chunks_exact(4).all(|p| p == [17, 22, 28, 255]));
+        list.push(Draw::Fill { rect: Rect::new(2.0, 8.0, 12.0, 10.0), color: Rgba::WHITE.with_alpha(0.4) });
+        let (fast, quads) = render(&list);
+        assert_eq!(quads, 1);
+        // A clip before the fill forces the regular rendering path.
+        list.items.insert(0, Draw::Clip(Some(full)));
+        assert_eq!(render(&list), (fast, 2));
+        for (rect, color) in [
+            (full, base.with_alpha(0.5)),
+            (Rect::new(0.0, 0.0, 31.2, 40.0), base),
+            (Rect::new(1.0, 0.0, 32.0, 40.0), base),
+        ] {
+            list.items.clear();
+            list.push(Draw::Fill { rect, color });
+            assert_eq!(render(&list).1, 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn mixed_batch_keeps_fill_image_and_glyph_samples_separate() {
