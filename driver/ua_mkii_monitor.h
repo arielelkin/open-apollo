@@ -457,6 +457,8 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 				   unsigned int count, u64 expires, enum ua_mkii_panel_scope scope)
 {
 	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
+	bool mic_line = scope == UA_MKII_BENCH_INPUT && count == 1 && batch->index == 0 &&
+			(batch->mask == BIT(0) || batch->mask == BIT(6));
 	struct ua_mkii_observation obs;
 	unsigned int i, confirm = 0;
 	unsigned long flags;
@@ -522,7 +524,9 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 
 	/* Wait for the DSP to consume both the write and the zero pass.
 	 * The first idle sample starts the fence. Two newer samples must
-	 * then match exactly, with no change in any other field.
+	 * then match exactly, with no change in any other field. MIC/LINE
+	 * readback can lag consumption. While still at the original state,
+	 * keep the fence armed without counting another confirmation.
 	 */
 	for (i = 0; i < 100; i++) {
 		mutex_unlock(&ua->lock);
@@ -539,11 +543,14 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 			return ret;
 		if (obs.generation <= s->generation || obs.seq != s->seq)
 			return -ESTALE;
-		if (!ua_mkii_matches(s, &obs, true) &&
-		    (confirm || !ua_mkii_matches(s, &obs, false)))
+		if (ua_mkii_matches(s, &obs, true))
+			confirm++;
+		else if (!s->moved && (!confirm || mic_line) && ua_mkii_matches(s, &obs, false))
+			confirm = 1;
+		else
 			return -EIO;
 		s->generation = obs.generation;
-		if (++confirm == 3) {
+		if (confirm == 3) {
 			/* Commit verification in the same critical section as the
 			 * final STOP check. A later STOP blocks the next step.
 			 */

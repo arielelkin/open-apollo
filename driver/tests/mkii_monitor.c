@@ -82,14 +82,14 @@ static u32 last_mask;
 static u64 route_generation;
 static bool route_fenced;
 static int deny_index;
-static int ticks, writes;
+static int ticks, writes, flags_at;
 static enum fault {
 	OK, FROZEN, KNOB, HP, EARLY_STOP, REOPEN, EXPIRED_READ,
 	XRUN, CANCEL, CANCEL_AT_FLUSH, STALE_AT_FLUSH, BLIP, SERVICE_STOP,
 	CLOCK_RELOCK, TIMER_STOP, BAD_BEFORE, NO_ACK, BAD_AFTER,
 	DROP_WRITE, WRONG_GAIN, WRONG_MUTE, COLLATERAL, NO_ZERO, LATE_STOP,
 	EXPIRED_ACK, FROZEN_ACK, UNEXPECTED_SEQ, STOP_AT_FINAL_READ, REENTRANT,
-	DIRECT_BLIP, HP_AFTER,
+	DIRECT_BLIP, HP_AFTER, BUSY_AGAIN, REVERSE_FLAGS, LATE_GAIN,
 } fault;
 
 static u64 ktime_get_boottime_ns(void) { return now; }
@@ -127,6 +127,8 @@ static u32 ua_read(struct ua_device *u, u32 reg)
 	if (reg == UA_REG_MIXER_SEQ_WR)
 		return wr;
 	assert(reg == UA_REG_MIXER_SEQ_RD);
+	if (fault == BUSY_AGAIN && ticks == 5)
+		return rd - 1;
 	if (fault == STOP_AT_FINAL_READ && writes == 6 && ticks == 5)
 		u->audio.mkii_stops++;
 	if (fault == EXPIRED_ACK && writes == 6 && ticks == 5)
@@ -256,6 +258,12 @@ static void msleep(int ms)
 			cancelled = true;
 	}
 	mutex_lock(&u->lock);
+	if (ticks == flags_at)
+		u->mixer_rb_data[0] = accepted[0];
+	if (fault == REVERSE_FLAGS && ticks == flags_at + 1)
+		u->mixer_rb_data[0] = s->flags;
+	if (fault == LATE_GAIN && ticks == 5)
+		u->mixer_rb_data[3]++;
 	if (mkii_controls == 1) {
 		u32 limits[2];
 
@@ -307,6 +315,10 @@ static void msleep(int ms)
 		if (fault != DROP_WRITE) {
 			u32 *p = i == 16 || i == 17 ? &accepted[i] : &u->mixer_rb_data[i];
 
+			if (!i && flags_at) {
+				accepted[0] = *p;
+				p = &accepted[0];
+			}
 			*p = (*p & ~mask) | (value & mask);
 		}
 	}
@@ -354,7 +366,7 @@ static void init(void)
 	mkii_monitor_test = ua_mkii_duplex = ready = true;
 	ua_mkii_panel_test = mkii_capture_once = collision = blocked = false;
 	mixer_mailbox = false; /* Cannot turn the clearing pass off in QA. */
-	ticks = writes = sends = 0;
+	ticks = writes = sends = flags_at = 0;
 	routed = 0;
 	route_generation = 0;
 	route_fenced = false;
@@ -649,6 +661,65 @@ static void bench_inputs(void)
 	fault = COLLATERAL; /* A MIC-specific gain recall is not an acknowledgement. */
 	assert(change(UA_MKII_MICLINE1, 0) == -EIO && unit.mkii_monitor.invalid);
 	assert(change(UA_MKII_MICLINE1, 1) && writes == 6);
+}
+
+static void bench_source_ack(void)
+{
+	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
+	u32 *rb = unit.mixer_rb_data;
+	const struct {
+		enum fault fault;
+		int visible, rejected;
+	} failures[] = {
+		{ BUSY_AGAIN, 6, 5 },
+		{ REVERSE_FLAGS, 6, 7 },
+		{ LATE_GAIN, 6, 5 },
+		{ DROP_WRITE, 0, 50 },
+		{ OK, 49, 50 }, /* Only one target before the one-second deadline. */
+	};
+
+	/* Tick 3 is the first idle snapshot. Even an immediate target needs
+	 * two newer observations. A late target must appear twice.
+	 */
+	for (int ch = 0; ch < 2; ch++) {
+		for (int line = 0; line < 2; line++) {
+			runtime(2);
+			if (line)
+				rb[0] &= ~BIT(6 * ch);
+			rb[3] = 28 | (28 << 6);
+			bench_hp(0);
+			flags_at = line ? 7 : 5;
+			assert(!change(UA_MKII_MICLINE1 + ch, line));
+			assert(ticks == flags_at + 1 && writes == 6 && !sends);
+			assert(s->published == 1 && s->verified == 1 && !s->invalid);
+			assert(UA_RB_PREAMP_MICLINE(rb[0], ch) == (u32)line);
+		}
+	}
+	runtime(2);
+	bench_hp(0);
+	assert(!change(UA_MKII_MICLINE1, 0) && ticks == 5);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(failures); i++) {
+		runtime(2);
+		bench_hp(0);
+		flags_at = failures[i].visible;
+		fault = failures[i].fault;
+		assert(change(UA_MKII_MICLINE1, 0) == -EIO && s->invalid);
+		assert(s->published == 1 && !s->verified && change(UA_MKII_MICLINE1, 0));
+		assert(ticks == failures[i].rejected && writes == 6 && !sends);
+	}
+
+	/* Other setting-0 writes still fail on the second idle original. */
+	runtime(2);
+	rb[3] = 28 | (28 << 6);
+	bench_hp(0);
+	flags_at = 5;
+	assert(change(UA_MKII_LINK, 1) == -EIO && ticks == 4 && s->invalid);
+	runtime(2);
+	rb[0] &= ~BIT(0);
+	bench_hp(0);
+	flags_at = 5;
+	assert(change(UA_MKII_MICPAD1, 1) == -EIO && ticks == 4 && s->invalid);
 }
 
 static void panel_hp(u32 hp)
@@ -1280,6 +1351,7 @@ int main(void)
 	controls();
 	desktop_line();
 	bench_inputs();
+	bench_source_ack();
 	headphones();
 	live_headphones();
 	for (i = 1; i <= 2; i++) {
