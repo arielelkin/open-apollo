@@ -118,13 +118,13 @@ static bool ua_mkii_panel_eligible(struct ua_device *ua, enum ua_mkii_panel_scop
 
 	if (!ua_mkii_panel_words_valid(rb))
 		return false;
-	if (ua_mkii_desktop())
+	if (ua_mkii_desktop() && !bench)
 		return scope == UA_MKII_MONITOR && UA_RB_MON_VOLUME(rb[2]) <= 192;
 	if (UA_RB_HIZ_DETECT(rb[0], 0) ||
 	    UA_RB_ALTMON_SEL(rb[6]) || UA_RB_TALKBACK(rb[6]))
 		return false;
-	/* Only desktop commands are independent of the encoder selection.
-	 * The full words still participate in every snapshot comparison.
+	/* Desktop MIC/LINE uses the bench input checks, including MON focus.
+	 * Only the limited profile ignores focus on this path.
 	 */
 	if (mkii_controls != 1 && (!UA_RB_HP_FOCUS_VALID(rb[0]) || UA_RB_HP_FOCUS_HP(rb[0])))
 		return false;
@@ -133,7 +133,9 @@ static bool ua_mkii_panel_eligible(struct ua_device *ua, enum ua_mkii_panel_scop
 	if (input || hp) {
 		if (!mkii_controls || ua_strips_mkii_monitor(ua))
 			return false;
-		if (bench && (mkii_controls != 2 || !ua_mkii_line_parked(rb[2])))
+		if (bench && mkii_controls != 2 && !(ua_mkii_desktop() && mkii_source_switch))
+			return false;
+		if (bench && !ua_mkii_line_parked(rb[2]))
 			return false;
 		if (hp && (UA_RB_MON_VOLUME(rb[2]) > 136 ||
 			   UA_RB_MON_DIM(rb[2]) || UA_RB_MON_MONO(rb[2])))
@@ -164,7 +166,7 @@ static bool ua_mkii_panel_eligible(struct ua_device *ua, enum ua_mkii_panel_scop
 	if (UA_RB_PREAMP_LINK(rb[0], 0) != UA_RB_PREAMP_LINK(rb[0], 1))
 		return false;
 	if (UA_RB_PREAMP_LINK(rb[0], 0))
-		return ua_mkii_link_matched(rb);
+		return mkii_controls == 2 && ua_mkii_link_matched(rb);
 	return UA_RB_PREAMP_MICLINE(rb[0], 0) || UA_RB_PREAMP_MICLINE(rb[0], 1);
 }
 

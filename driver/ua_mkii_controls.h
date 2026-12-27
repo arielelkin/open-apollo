@@ -20,6 +20,12 @@ static unsigned int ua_mkii_input_channel(unsigned int id)
 	return (id - UA_MKII_GAIN1) % 2;
 }
 
+static bool ua_mkii_desktop_source(unsigned int id)
+{
+	return ua_mkii_desktop() && mkii_source_switch &&
+		(id == UA_MKII_MICLINE1 || id == UA_MKII_MICLINE2);
+}
+
 static int ua_mkii_preamp_field(struct ua_device *ua, struct ua_mkii_setting *field,
 				unsigned int ch, u32 param, u32 value)
 {
@@ -40,7 +46,8 @@ static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value
 
 	if (ua->audio.preamp[ch].custom || ua->audio.preamp[ch].unison_owned)
 		return -EBUSY;
-	if (ua_mkii_desktop() && (id > UA_MKII_PHASE2 || !ua_mkii_line_edit_ready(ua, ch)))
+	if (ua_mkii_desktop() && !ua_mkii_desktop_source(id) &&
+	    (id > UA_MKII_PHASE2 || !ua_mkii_line_edit_ready(ua, ch)))
 		return -EPERM;
 	if (id >= UA_MKII_MICLINE1) {
 		/* From linked LINE only unlink. From MIC only its own PAD
@@ -239,11 +246,11 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 	}
 	if (!ua_mkii_current_panel(ua, generation) || !ua_mkii_monitor_current(expires))
 		goto out;
-	/* Desktop operations use the same snapshot. Carry the addressed
-	 * LINE input through all later ownership and source checks.
+	/* Only the two opted-in desktop source operations may enter the
+	 * bench input path. Other desktop preamp edits stay LINE-only.
 	 */
 	if (ua_mkii_desktop())
-		scope = UA_MKII_MONITOR;
+		scope = ua_mkii_desktop_source(id) ? UA_MKII_BENCH_INPUT : UA_MKII_MONITOR;
 	else if (id == UA_MKII_HP)
 		scope = UA_MKII_HEADPHONES;
 	else if (id >= UA_MKII_MICLINE1)
@@ -268,12 +275,13 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 	}
 	s->busy = true;
 	s->hp_busy = scope == UA_MKII_HEADPHONES;
-	if (ua_mkii_desktop() && id >= UA_MKII_GAIN1)
+	s->source_busy = ua_mkii_desktop() && scope == UA_MKII_BENCH_INPUT;
+	if (ua_mkii_desktop() && !s->source_busy && id >= UA_MKII_GAIN1)
 		s->line_input = 1 + ua_mkii_input_channel(id);
 	s->attempted++;
 	ret = ua_mkii_monitor_change(ua, batch, ret, expires, scope);
 	s->line_input = 0;
-	s->busy = s->hp_busy = false;
+	s->busy = s->hp_busy = s->source_busy = false;
 	s->transport = 0;
 	if (ret) {
 		ua_mkii_hp_reset(s);

@@ -523,9 +523,9 @@ levels each accept 0–192 in half-dB steps. Volume, mute, DIM, MONO and
 the two direct sends operate independently, including while MON is muted.
 The panel selector determines which control the physical encoder changes.
 For an unlinked LINE input the software can set gain from 10 to 65 dB,
-low cut and polarity, unless a plug-in owns the preamp. The desktop
-command set excludes input switching, MIC gain, phantom, pad, linking,
-talkback, ALT and headphone routing. It preserves those physical settings.
+low cut and polarity, unless a plug-in owns the preamp. Desktop controls
+leave MIC gain, phantom, pad, linking, talkback, ALT and headphone
+routing to the hardware.
 
 Stale requests rejected before publication require a new gesture.
 After publication, verification follows the commanded field. Turning
@@ -533,6 +533,23 @@ an unrelated knob does not invalidate a matching write. Direct monitoring
 still starts disabled and must be cleared before normal shutdown.
 The desktop playback path uses unity gain. The attended levels below
 describe earlier profiles and do not establish acoustic levels in mode 3.
+
+#### MIC/LINE selection
+
+The read-only module option `mkii_source_switch` defaults to false.
+It adds only operations 16 and 17 to mode 3, using the same single-bit
+source change as mode 2. Source changes have software coverage on both
+channels. The earlier hardware attempt on channel 1 changed the source
+without a confirmed receipt. The revised sequence awaits physical validation.
+
+Select MON and mute it at minimum. HP must be at minimum. Both sends,
+DIM, MONO, ALT, talkback, Hi-Z, link and both stored 48V flags must be
+off. Both preamps must be unowned, with gains from 10 to 47 dB and the
+other input on LINE. The driver checks all these conditions again during
+the change. An unchanged original sample may lag DSP consumption. Two
+newer samples must show the requested source with all other panel fields
+unchanged. A missing confirmation after publication blocks further writes,
+including an attempted return to the original source.
 
 #### Bounded and attended sessions
 

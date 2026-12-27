@@ -36,6 +36,8 @@ def test_duplex_monitor_gate_lifetime():
     core = csrc.source('ua_core.c')
     assert 'module_param(mkii_monitor_test, bool, 0444)' in core
     assert 'module_param(mkii_controls, uint, 0444)' in core
+    assert 'static bool mkii_source_switch;' in core
+    assert 'module_param(mkii_source_switch, bool, 0444)' in core
     put = csrc.extract(core, 'static int ua_mkii_control_put(')
     assert put.index('down_read_trylock') < put.index('ua->removed') < put.index(
         'ua_mkii_control_request') < put.index('up_read')

@@ -74,6 +74,7 @@ struct ua_device {
 
 static struct ua_device unit;
 static unsigned int mkii_controls;
+static bool mkii_source_switch;
 static bool mkii_monitor_test, ua_mkii_panel_test, mkii_capture_once, ua_mkii_duplex;
 static bool mixer_mailbox, ready, collision, blocked, cancelled;
 static u64 now;
@@ -91,7 +92,7 @@ static enum fault {
 	EXPIRED_ACK, FROZEN_ACK, UNEXPECTED_SEQ, STOP_AT_FINAL_READ, REENTRANT,
 	DIRECT_BLIP, HP_AFTER, BUSY_AGAIN, REVERSE_FLAGS, LATE_GAIN,
 	FOCUS_BLIP, SELECT_AFTER, SOURCE_AFTER, HP_BLIP,
-	CLAIM_CUSTOM1, CLAIM_UNISON2, CLAIM_AFTER,
+	CLAIM_CUSTOM1, CLAIM_UNISON2, CLAIM_AFTER, CLAIM_BLIP,
 } fault;
 
 static u64 ktime_get_boottime_ns(void) { return now; }
@@ -316,6 +317,13 @@ static void msleep(int ms)
 		u->mixer_rb_generation++;
 		fault = OK;
 	}
+	if (fault == CLAIM_BLIP && writes) {
+		u->audio.preamp[1].unison_owned = true;
+		ua_mkii_monitor_readback(u, now);
+		u->audio.preamp[1].unison_owned = false;
+		u->mixer_rb_generation++;
+		fault = OK;
+	}
 	ua_mkii_monitor_readback(u, now);
 	/* Ownership can change after the last serviced snapshot while
 	 * the requesting thread sleeps. No physical input bits change.
@@ -399,6 +407,7 @@ static void init(void)
 		.mixer_rb_data = { 65 | BIT(27), 0, (118 << 8) | 148, 30 | (31 << 6) },
 	};
 	mkii_controls = 0;
+	mkii_source_switch = false;
 	deny_index = -1;
 	memset(posted, 0, sizeof(posted));
 	memset(accepted, 0, sizeof(accepted));
@@ -443,6 +452,7 @@ static int change(s64 operation, s64 target)
 	if (!ret && (operation == UA_MKII_DIRECT1 || operation == UA_MKII_DIRECT2))
 		assert(route_fenced);
 	assert(!unit.mkii_monitor.busy && !unit.mkii_monitor.hp_busy &&
+	       !unit.mkii_monitor.source_busy && !unit.mkii_monitor.line_input &&
 	       !unit.lock && !unit.audio.dma_sem && !unit.audio.timer_lock);
 	return ret;
 }
@@ -836,7 +846,14 @@ static void bench_mic_gain(void)
 	assert(!unit.mkii_monitor.verified && writes == 14 && change(UA_MKII_GAIN1, 39));
 }
 
-static void bench_source_ack(void)
+static void source_runtime(unsigned int mode)
+{
+	runtime(mode);
+	mkii_source_switch = mode == 3;
+	bench_hp(0);
+}
+
+static void source_ack(unsigned int mode)
 {
 	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
 	u32 *rb = unit.mixer_rb_data;
@@ -856,25 +873,24 @@ static void bench_source_ack(void)
 	 */
 	for (int ch = 0; ch < 2; ch++) {
 		for (int line = 0; line < 2; line++) {
-			runtime(2);
+			source_runtime(mode);
 			if (line)
 				rb[0] &= ~BIT(6 * ch);
 			rb[3] = 28 | (28 << 6);
-			bench_hp(0);
+			readback();
 			flags_at = line ? 7 : 5;
 			assert(!change(UA_MKII_MICLINE1 + ch, line));
 			assert(ticks == flags_at + 1 && writes == 6 && !sends);
+			assert(last_mask == BIT(6 * ch));
 			assert(s->published == 1 && s->verified == 1 && !s->invalid);
 			assert(UA_RB_PREAMP_MICLINE(rb[0], ch) == (u32)line);
 		}
 	}
-	runtime(2);
-	bench_hp(0);
+	source_runtime(mode);
 	assert(!change(UA_MKII_MICLINE1, 0) && ticks == 5);
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(failures); i++) {
-		runtime(2);
-		bench_hp(0);
+		source_runtime(mode);
 		flags_at = failures[i].visible;
 		fault = failures[i].fault;
 		assert(change(UA_MKII_MICLINE1, 0) == -EIO && s->invalid);
@@ -882,6 +898,8 @@ static void bench_source_ack(void)
 		assert(ticks == failures[i].rejected && writes == 6 && !sends);
 	}
 
+	if (mode != 2)
+		return;
 	/* Other setting-0 writes still fail on the second idle original. */
 	runtime(2);
 	rb[3] = 28 | (28 << 6);
@@ -893,6 +911,99 @@ static void bench_source_ack(void)
 	bench_hp(0);
 	flags_at = 5;
 	assert(change(UA_MKII_MICPAD1, 1) == -EIO && ticks == 4 && s->invalid);
+}
+
+static void desktop_source(void)
+{
+	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
+	u32 *rb = unit.mixer_rb_data;
+	enum fault before[] = { HP, BLIP, DIRECT_BLIP, FOCUS_BLIP, CLAIM_CUSTOM1, CLAIM_UNISON2 };
+	enum fault after[] = { HP_BLIP, WRONG_MUTE, COLLATERAL, SELECT_AFTER, CLAIM_AFTER, CLAIM_BLIP };
+
+	for (int ch = 0; ch < 2; ch++) {
+		int op = UA_MKII_MICLINE1 + ch;
+		u32 line = 65 | BIT(27) | BIT(1) | BIT(10);
+
+		/* Both directions are off by default, even with parked outputs. */
+		runtime(3);
+		bench_hp(0);
+		assert(change(op, 0) == -EPERM);
+		rb[0] &= ~BIT(6 * ch);
+		readback();
+		assert(change(op, 1) == -EPERM && !writes && !s->attempted);
+
+		source_runtime(3);
+		rb[0] = line;
+		rb[3] = 1 | (38 << 6); /* Both endpoints, 10 and 47 dB. */
+		readback();
+		assert(change(op, 2) == -EINVAL && change(op, 1) == -EALREADY && !writes);
+		assert(!change(op, 0) && rb[0] == (line ^ BIT(6 * ch)));
+		assert(change(op ^ 1, 0) && change(UA_MKII_GAIN1 + ch, 25));
+		assert(change(UA_MKII_PHASE1 + ch, 1) == -EPERM);
+		assert(change(UA_MKII_HPF1 + ch, !ch) == -EPERM);
+		assert(change(UA_MKII_MICPAD1 + ch, ch) && change(UA_MKII_LINK, 1));
+		assert(writes == 6 && !change(op, 1) && rb[0] == line);
+		assert(writes == 12 && !sends && s->verified == 2 && !s->invalid);
+	}
+
+	/* A matched pair qualifies for a bench LINK, never a desktop LINK.
+	 * Normal desktop operations retain their wider ranges with opt-in.
+	 */
+	source_runtime(3);
+	rb[3] = 30 | (30 << 6);
+	readback();
+	assert(change(UA_MKII_LINK, 1) == -EPERM && !writes);
+	assert(!change(UA_MKII_HP, 192) && !change(UA_MKII_GAIN2, 65));
+
+	/* The desktop flag does not change mode 2 source or LINK access. */
+	source_runtime(2);
+	mkii_source_switch = true;
+	rb[3] = 30 | (30 << 6);
+	readback();
+	assert(!change(UA_MKII_MICLINE1, 0) && !change(UA_MKII_MICLINE1, 1));
+	assert(!change(UA_MKII_LINK, 1) && !change(UA_MKII_LINK, 0));
+	assert(s->verified == 4 && !s->invalid);
+
+#define REJECT_SOURCE(expr) do { source_runtime(3); expr; readback(); \
+	assert(change(UA_MKII_MICLINE1, 0) && !writes && !sends && !s->attempted); } while (0)
+	REJECT_SOURCE(mkii_controls = 1);
+	REJECT_SOURCE(rb[0] &= ~BIT(6));
+	REJECT_SOURCE(rb[0] |= BIT(2));
+	REJECT_SOURCE(rb[0] |= BIT(8));
+	REJECT_SOURCE(rb[0] |= BIT(2) | BIT(8); rb[3] = 30 | (30 << 6));
+	REJECT_SOURCE(rb[0] |= BIT(3));
+	REJECT_SOURCE(rb[0] |= BIT(9));
+	REJECT_SOURCE(rb[0] |= BIT(24));
+	REJECT_SOURCE(rb[0] |= BIT(26));
+	REJECT_SOURCE(rb[0] &= ~BIT(27));
+	REJECT_SOURCE(rb[2] &= ~BIT(16));
+	REJECT_SOURCE(rb[2] |= 1);
+	REJECT_SOURCE(rb[2] |= BIT(8));
+	REJECT_SOURCE(rb[2] |= BIT(17));
+	REJECT_SOURCE(rb[2] |= BIT(31));
+	REJECT_SOURCE(rb[3] = 30);
+	REJECT_SOURCE(rb[3] = 39 | (30 << 6));
+	REJECT_SOURCE(rb[6] |= BIT(8));
+	REJECT_SOURCE(rb[6] |= BIT(28));
+	REJECT_SOURCE(unit.audio.preamp[1].custom = true);
+	REJECT_SOURCE(unit.audio.preamp[0].unison_owned = true);
+	REJECT_SOURCE(routed = s->direct_mask = 1);
+	REJECT_SOURCE(routed = s->direct_mask = 2);
+#undef REJECT_SOURCE
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(before); i++) {
+		source_runtime(3);
+		fault = before[i];
+		assert(change(UA_MKII_MICLINE1, 0) == -ESTALE);
+		assert(!writes && !sends && !s->attempted && !s->invalid);
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(after); i++) {
+		source_runtime(3);
+		fault = after[i];
+		assert(change(UA_MKII_MICLINE1, 0) == -EIO && s->invalid);
+		assert(s->published == 1 && !s->verified && change(UA_MKII_MICLINE1, 1) == -EIO);
+		assert(writes == 6 && !sends);
+	}
 }
 
 static void panel_hp(u32 hp)
@@ -1877,7 +1988,9 @@ int main(void)
 	desktop_selection();
 	bench_inputs();
 	bench_mic_gain();
-	bench_source_ack();
+	source_ack(2);
+	source_ack(3);
+	desktop_source();
 	headphones();
 	live_headphones();
 	for (i = 1; i <= 2; i++) {

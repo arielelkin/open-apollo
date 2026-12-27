@@ -95,6 +95,11 @@ static unsigned int mkii_controls;
 module_param(mkii_controls, uint, 0444);
 MODULE_PARM_DESC(mkii_controls, "Twin MkII DUO: 0 off, 1 limited controls, 2 attended bench, 3 desktop mixer");
 
+static bool mkii_source_switch;
+module_param(mkii_source_switch, bool, 0444);
+MODULE_PARM_DESC(mkii_source_switch,
+		 "Twin MkII DUO: guarded desktop MIC/LINE verification (default off)");
+
 bool ua_mkii_desktop(void)
 {
 	return mkii_controls == 3;

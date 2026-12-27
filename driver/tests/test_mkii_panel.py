@@ -38,6 +38,7 @@ struct ua_device {
 };
 static bool ua_mkii_panel_test = true;
 static unsigned int mkii_controls;
+static bool mkii_source_switch;
 static bool mkii_monitor_test;
 #define signal_pending(task) 0
 #define ua_mkii_hold_running(u,f) (assert(0), false)

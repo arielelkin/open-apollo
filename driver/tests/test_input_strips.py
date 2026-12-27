@@ -2077,6 +2077,11 @@ int main(void)
     u.mixer_rb_data[0] |= BIT(3);
     assert(!ua_mkii_io_ready(&u, true));
     mkii_controls = 3;
+    /* A desktop MIC/LINE change keeps the normal running PCM gate. */
+    for (unsigned ch = 0; ch < 2; ch++) {
+        u.mixer_rb_data[0] = BIT(27) | (65 ^ BIT(6 * ch));
+        assert(ua_mkii_io_ready(&u, false));
+    }
     for (int running = 0; running <= 1; running++) {
         u.audio.transport_running = running;
         u.mixer_rb_data[0] = BIT(3) | BIT(9) | 0x104; /* MIC pair, phantom and link */

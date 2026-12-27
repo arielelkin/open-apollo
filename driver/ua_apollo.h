@@ -1525,7 +1525,7 @@ struct ua_mkii_monitor_state {
 	u32 resume_level;
 	u32 hp_last, hp_ceiling;
 	u32 line_ceiling[2]; /* dB, both zero until an eligible LINE observation */
-	bool hp_zero, hp_busy;
+	bool hp_zero, hp_busy, source_busy;
 	u32 stops, clock_changes;
 	u64 generation, sample_ns, changed;
 	bool busy, invalid, moved, runtime_started, unmuted_at_zero;

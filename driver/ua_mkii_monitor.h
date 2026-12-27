@@ -25,15 +25,15 @@ static bool ua_mkii_fields_match(const struct ua_mkii_monitor_state *s,
 {
 	/* A desktop send is verified by both DSP rings and the route mask.
 	 * For a mailbox command, compare the complete panel until publication.
-	 * Then require the entire addressed field, even bits shared by old and
-	 * new values. A physical edit to a different control is independent.
+	 * MIC/LINE keeps the full comparison through acknowledgement.
+	 * Other desktop edits then require the entire addressed field.
 	 */
 	if (ua_mkii_desktop() && s->direct_busy)
 		return true;
 	flags ^= target ? s->target_flags : s->flags;
 	monitor ^= target ? s->target_monitor : s->monitor;
 	gain ^= target ? s->target_gain : s->gain;
-	if (ua_mkii_desktop() && s->busy && s->published > s->verified) {
+	if (ua_mkii_desktop() && s->busy && !s->source_busy && s->published > s->verified) {
 		switch (s->field_index) {
 		case 0: return !(flags & s->field_mask);
 		case 2: return !(monitor & s->field_mask);
@@ -216,7 +216,8 @@ void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns)
 	if (!sample_ns || (mkii_controls && !ua_mkii_panel_words_valid(rb)) ||
 	    (ua_mkii_desktop() && UA_RB_MON_VOLUME(rb[2]) > 192) ||
 	    (s->line_input && !ua_mkii_line_edit_ready(ua, s->line_input - 1)) ||
-	    (ua_mkii_desktop() && ua->audio.transport_running && !s->direct_busy &&
+	    (s->source_busy && !ua_mkii_panel_eligible(ua, UA_MKII_BENCH_INPUT)) ||
+	    (ua_mkii_desktop() && ua->audio.transport_running && !s->direct_busy && !s->source_busy &&
 	     ua_strips_mkii_monitor(ua) < 0)) {
 		ua_mkii_hp_reset(s);
 		ua_mkii_line_reset(s);
@@ -318,7 +319,7 @@ static int ua_mkii_monitor_sample(struct ua_device *ua,
 	if (!ua->host || !READ_ONCE(ua->audio.dsp_service_running) ||
 	    !ua_mkii_monitor_fresh(ua) ||
 	    (s->line_input && !ua_mkii_line_edit_ready(ua, s->line_input - 1)) ||
-	    (ua_mkii_desktop() && s->busy && !s->direct_busy &&
+	    (ua_mkii_desktop() && s->busy && !s->direct_busy && !s->source_busy &&
 	     ua_strips_mkii_monitor(ua) < 0) ||
 	    (scope == UA_MKII_LINE && !ua_mkii_line_ready(ua)) ||
 	    !ua_mkii_monitor_ready(ua, scope == UA_MKII_BENCH_INPUT && mkii_controls == 2))
@@ -579,8 +580,8 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 
 	/* Wait for the DSP to consume both the write and the zero pass.
 	 * The first idle sample starts the fence. Two newer samples must
-	 * then confirm the target. Older modes require the full panel. MIC/LINE
-	 * readback can lag consumption. While still at the original state,
+	 * then confirm the target. MIC/LINE readback can lag consumption.
+	 * While the full panel still shows the original state,
 	 * keep the fence armed without counting another confirmation.
 	 */
 	for (i = 0; i < 100; i++) {
