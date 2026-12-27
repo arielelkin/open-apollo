@@ -73,6 +73,7 @@ class Panel:
         self.path = ASOUND / f"card{card}" / "mixer_state"
         self.identity = self.binding()
         self.generation = 0
+        self.unmuted_at_zero = False
         self.hp_ceiling = 0
         self.line_ceiling = None
         self.last = time.monotonic()
@@ -97,12 +98,15 @@ class Panel:
                 raise ValueError("panel readback stalled")
             return None
         first = not self.generation
-        # Older drivers only permit attenuation. Keep this per-generation
-        # limit separate from panel values compared during a transaction.
-        rows = [s for s in text.splitlines() if s.startswith("monitor hp_ceiling")]
+        # Keep driver observations separate from panel values compared
+        # during a transaction. Missing or ambiguous rows add no authority.
+        lines = text.splitlines()
+        rows = [s for s in lines if s.startswith("monitor unmuted_at_zero")]
+        self.unmuted_at_zero = rows == ["monitor unmuted_at_zero 1"]
+        rows = [s for s in lines if s.startswith("monitor hp_ceiling")]
         match = re.fullmatch(r"monitor hp_ceiling ([1-9][0-9]{0,2})", rows[0]) if len(rows) == 1 else None
         self.hp_ceiling = int(match[1]) if match and int(match[1]) <= 148 else 0
-        rows = [s for s in text.splitlines() if s.startswith("monitor line_ceiling")]
+        rows = [s for s in lines if s.startswith("monitor line_ceiling")]
         match = re.fullmatch(r"monitor line_ceiling (\d\d) (\d\d)", rows[0], re.ASCII) if len(rows) == 1 else None
         pair = tuple(map(int, match.groups())) if match else ()
         self.line_ceiling = pair if pair and 10 <= min(pair) <= max(pair) <= 47 else None

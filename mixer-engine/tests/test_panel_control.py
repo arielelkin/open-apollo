@@ -396,6 +396,53 @@ def test_changed_and_replayed_clicks():
     asyncio.run(run())
 
 
+def test_physical_unmute_between_desktop_polls():
+    source = Panel()
+    observer = SimpleNamespace(source=source, _push_to_clients=Mock())
+    session = control.PanelControls(observer, None)
+    source.unmuted_at_zero = True
+    source.state = (136, False)
+    session.sample(source.poll()[0])
+    assert not session.unmuted_at_zero  # No control owner yet.
+    bench = control.PanelControls(observer, None, bench=True)
+    bench.activate(Mock())
+    bench.sample(source.poll()[0])
+    assert not bench.unmuted_at_zero and bench.resume == 0
+    session.activate(Mock())
+    source.unmuted_at_zero = False
+    session.sample(source.poll()[0])
+    assert session.options == ("level", "mute")
+    old = session.nonce
+
+    # The knob turned down to zero, unmuted and returned to the
+    # original level entirely between two observations.
+    source.unmuted_at_zero = True
+    session.sample(source.poll()[0])
+    assert session.resume == 136 and session.nonce != old
+    assert session.options == ("level", "mute", "dim", "mono")
+    session.sample(dict(source.poll()[0], front_panel_focus="headphone"))
+    assert session.options == ("hp",)  # No independent HP raise granted.
+    source.state = (136, True)
+    session.sample(source.poll()[0])
+    assert "mute" in session.options
+    session.write.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["monitor_mute", "monitor_dim", "monitor_mono"])
+def test_driver_unmute_latch_does_not_supply_a_level(field):
+    source = Panel()
+    source.unmuted_at_zero = True
+    source.state = (136, False)
+    observer = SimpleNamespace(source=source, _push_to_clients=Mock())
+    session = control.PanelControls(observer, None)
+    session.activate(Mock())
+    session.sample(dict(source.poll()[0], **{field: True}))
+    assert session.resume == 0
+    assert not {"dim", "mono"}.intersection(session.options)
+    if field == "monitor_mute":
+        assert "mute" not in session.options
+
+
 def test_idle_nonce_pins_generation_but_expires_on_gap(monkeypatch):
     stamp = [1.]
     monkeypatch.setattr(control, "_now", lambda: stamp[0])

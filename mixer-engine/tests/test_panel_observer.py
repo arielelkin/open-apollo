@@ -61,6 +61,19 @@ def test_lifetime(source):
         source.poll()
 
 
+@pytest.mark.parametrize("flags", [(), ("0",), ("1",), ("01",), ("2",), ("1", "1"), ("1", "bad")])
+def test_unmute_latch_requires_one_current_record(source, flags):
+    source.path.write_text(TEXT + "monitor unmuted_at_zero 1\n")
+    assert source.poll() is None and source.unmuted_at_zero
+    rows = "".join(f"monitor unmuted_at_zero {v}\n" for v in flags)
+    source.path.write_text(TEXT + rows)
+    assert source.poll() is None and source.unmuted_at_zero
+    source.path.write_text(TEXT.replace("41", "42") + rows)
+    sample = source.poll()[0]
+    assert source.unmuted_at_zero is (flags == ("1",))
+    assert "unmuted_at_zero" not in sample
+
+
 @pytest.mark.parametrize("record, expected", [
     ("", 0), ("monitor hp_ceiling 88\n", 88), ("monitor hp_ceiling 148\n", 148),
     ("monitor hp_ceiling 149\n", 0), ("monitor hp_ceiling 01\n", 0),

@@ -278,7 +278,12 @@ class PanelControls(LocalMonitor):
         now = _now()
         self.count += 1
         if self.write:
-            self.unmuted_at_zero, self.resume = restore_limit(values, self.unmuted_at_zero, self.resume)
+            # A physical unmute at zero can fall between observer polls.
+            # The driver records it for this transport. Only a sampled
+            # unmuted stereo level can establish the actual restore limit.
+            latched = not self.bench and getattr(self.observer.source, "unmuted_at_zero", False) is True
+            self.unmuted_at_zero, self.resume = restore_limit(
+                values, self.unmuted_at_zero or latched, self.resume)
         if self.busy:
             if now - self.stamp >= .5:
                 self.mismatch = True
