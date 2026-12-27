@@ -78,6 +78,7 @@ class Panel:
         self.path = ASOUND / f"card{card}" / "mixer_state"
         self.identity = self.binding()
         self.generation = 0
+        self.generation_floor = 0
         self.unmuted_at_zero = False
         self.hp_ceiling = 0
         self.line_ceiling = None
@@ -97,6 +98,17 @@ class Panel:
         generation, values, lanes = decode(text)
         if self.binding() != self.identity or generation < self.generation:
             raise ValueError("panel restarted")
+        # A refusal can advance the driver's lower bound without a new
+        # sample. Never let this metadata refresh the audio heartbeat.
+        lines = text.splitlines()
+        rows = [s for s in lines if s.startswith("panel changed generation")]
+        if rows or self.generation_floor:
+            # Older drivers omit this row. Once present, a missing or
+            # ambiguous bound withholds controls until a fresh sample.
+            match = (re.fullmatch(r"panel changed generation ([1-9][0-9]{0,19})", rows[0])
+                     if len(rows) == 1 else None)
+            floor = int(match[1]) if match else generation + 1
+            self.generation_floor = max(self.generation_floor, min(floor, generation + 1))
         now = time.monotonic()
         if generation == self.generation:
             if now - self.last > 1:
@@ -105,7 +117,6 @@ class Panel:
         first = not self.generation
         # Keep driver observations separate from panel values compared
         # during a transaction. Missing or ambiguous rows add no authority.
-        lines = text.splitlines()
         rows = [s for s in lines if s.startswith("monitor unmuted_at_zero")]
         self.unmuted_at_zero = rows == ["monitor unmuted_at_zero 1"]
         rows = [s for s in lines if s.startswith("monitor hp_ceiling")]

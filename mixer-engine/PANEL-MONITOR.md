@@ -91,7 +91,7 @@ Phantom, link, ALT and talkback remain hardware operations.
 
 The [MIC preamp option](../driver/TWIN-MKII.md#mic-preamp-controls) extends
 these edits to MIC and adds `input 1 pad on` and `input 2 pad on`. It defaults
-off pending physical verification. On MIC the owner offers `micpadN` together
+off pending further hardware checks. On MIC the owner offers `micpadN` together
 with `gainN`, `hpfN` and `phaseN` for that input. Without the PAD key these
 three are LINE controls. A source change expires the previous offer.
 
@@ -249,7 +249,11 @@ uses the existing A/B/C batch. The device reports only GainC.
 TCP stays read-only. The `PanelControls` property contains a single-use
 identifier followed by the available operations. Its identifier stays
 stable during an unchanged live sample stream. A change, gap or competing
-request invalidates the old identifier. The same-UID socket accepts
+request invalidates the old identifier. The daemon also checks the driver's
+last panel change generation. This catches a physical setting that changes
+and returns between polls, even when the displayed values stay the same.
+A request tied to the old identifier never transfers to its replacement.
+The same-UID socket accepts
 one line containing the identifier, operation and integer target separated
 by spaces, then a write half-close. Levels use `192 + 2 × dB`, gain uses
 whole dB and switches use 0 or 1.
@@ -258,7 +262,8 @@ An exact `applied` reply followed by the original line and EOF confirms
 driver acknowledgement and matching readbacks. The CLI also checks the
 native value. This does not measure the analog output. An exact
 `declined` reply means no command was dispatched. Check the current
-state before issuing a new request. Mode 3 can also return `changed` if
+state before issuing a new request. The daemon logs the refusal stage and
+readback generations without logging the identifier. Mode 3 can also return `changed` if
 the target was observed and then moved again. The new physical position
 takes precedence. An ambiguous write ends control
 access. Stop, keep speakers and headphones disconnected and inspect the

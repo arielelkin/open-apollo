@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import dataclass
 import errno
+import logging
 import os
 import re
 import secrets
@@ -328,6 +329,10 @@ class PanelControls(LocalMonitor):
             return True
         return self.bench and bool(self._options(values))
 
+    @property
+    def _generation_floor(self):
+        return getattr(self.observer.source, "generation_floor", 0)
+
     def _options(self, values):
         if self.desktop3:
             options = desktop_options(values, source_switch=self.source_switch, mic_controls=self.mic_controls)
@@ -391,7 +396,7 @@ class PanelControls(LocalMonitor):
 
     def permitted(self, change):
         """Check again immediately before dispatch, including queued work."""
-        if change.desktop3 != self.desktop3:
+        if change.desktop3 != self.desktop3 or change.generation < self._generation_floor:
             return False
         if self.desktop and (self.closing or not self.line_permission.is_file()):
             return (self.closing and change.operation in ("direct1", "direct2") and change.target == 0
@@ -442,6 +447,10 @@ class PanelControls(LocalMonitor):
 
     def _advertise(self, options):
         self.generation = self.observer.source.generation
+        # A pending sample blocks offers only. The audio guard still
+        # needs _options() to validate the confirmed bench input state.
+        if self.generation < self._generation_floor:
+            options = ()
         self.options = options
         self.nonce = secrets.token_hex(16) if options else ""
         # The policy tag belongs to the offer, never the command vocabulary.
@@ -512,8 +521,10 @@ class PanelControls(LocalMonitor):
             if ending:
                 self.closing = True
             options = self._options(values)
+            # The driver sees raw fields and transitions between polls.
+            # Renew the entire offer, never rebase an outstanding token.
             if (ending or self.options != options or self.previous != values or
-                    now - self.stamp >= .5):
+                    self.generation < self._generation_floor or now - self.stamp >= .5):
                 self.previous = values.copy()
                 self._advertise(options)
             if ending:
@@ -529,7 +540,7 @@ class PanelControls(LocalMonitor):
         try:
             if _peer_uid(writer) != os.getuid() or len(self.peers) > 4:
                 return
-            nonce = self.nonce
+            nonce, offered = self.nonce, self.generation
             line = await asyncio.wait_for(reader.readuntil(b"\n"), .5)
             if await asyncio.wait_for(reader.read(1), .5):
                 return
@@ -537,16 +548,21 @@ class PanelControls(LocalMonitor):
             if not match:
                 return
             key, value = match[2].decode(), int(match[3])
-            if (match[1].decode() != nonce or nonce != self.nonce or self.busy or
-                    not self._live() or key not in self.options):
-                await self._decline(writer, line)
+            if self.nonce and self.generation < self._generation_floor:
+                # The bound can advance without triggering sample().
+                self._advertise(())
+            current = match[1].decode() == nonce == self.nonce
+            live, available = self._live(), key in self.options
+            if not current or self.busy or not live or not available:
+                reason = f"offer {offered} current={current} busy={self.busy} live={live} available={available}"
+                await self._decline(writer, line, reason)
                 return
             mix = None
             if self.desktop and key[:-1] in (*MIX_FLAGS, "direct"):
                 mix, send = self._mix_edit(key, value)
                 if (value not in (0, 1) or self.observer.state.get_value(mix[0]) == mix[1]
                         or key not in self._options(self.previous)):
-                    await self._decline(writer, line)
+                    await self._decline(writer, line, "mix state")
                     return
                 if send == (self.route in ("on", "input" + key[-1])):
                     self.observer._push_to_clients(*mix)
@@ -567,7 +583,7 @@ class PanelControls(LocalMonitor):
                            self.previous["monitor_mute"] and value > self.previous["monitor_level_raw"])
             if target is None or not self.permitted(change) or muted_raise:
                 self._advertise(self._options(self.previous))
-                await self._decline(writer, line)
+                await self._decline(writer, line, "target or permission", change)
                 return
             await self._apply(change, target, writer, line, mix)
         except (OSError, EOFError, asyncio.LimitOverrunError, asyncio.TimeoutError):
@@ -576,8 +592,12 @@ class PanelControls(LocalMonitor):
             self.peers.discard(writer)
             writer.close()
 
-    @staticmethod
-    async def _decline(writer, line):
+    async def _decline(self, writer, line, reason, change=None):
+        # Never log the wire request or untrusted operation names.
+        logging.getLogger(__name__).warning(
+            "Panel declined (%s) operation=%s generation=%d readback=%d floor=%d",
+            reason, change.operation if change else "-", change.generation if change else self.generation,
+            self.observer.source.generation, self._generation_floor)
         writer.write(b"declined " + line)
         await asyncio.wait_for(writer.drain(), .5)
 
@@ -604,7 +624,7 @@ class PanelControls(LocalMonitor):
                 if error.errno != errno.ESTALE:
                     raise
                 confirmed = True
-                await self._decline(writer, line)
+                await self._decline(writer, line, "dispatch ESTALE", change)
                 return
             limit = _now() + .6
             while not self.moved and self._live() and _now() < limit:

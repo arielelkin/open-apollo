@@ -3,7 +3,7 @@
 import asyncio
 import errno
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -1146,6 +1146,109 @@ def test_idle_nonce_pins_generation_but_expires_on_gap(monkeypatch):
     stamp[0] += .6
     session.sample(source.poll()[0])
     assert session.nonce != second and session.generation == 153
+
+
+def test_hidden_panel_change_revokes_mic_pad_offer(tmp_path, monkeypatch, caplog):
+    source = Panel()
+    source.generation_floor = 1
+    observer = SimpleNamespace(source=source, _push_to_clients=Mock(), closing=False,
+                               profile=SimpleNamespace(inputs=()))
+    session = control.PanelControls(observer, tmp_path / "monitor.sock", desktop=True, desktop3=True)
+    session.mic_controls = True
+    session.server = Mock()
+    permission = tmp_path / "line-controls"
+    permission.touch()
+    session.activate(Mock(side_effect=OSError(errno.ESTALE, "stale")), line_permission=permission)
+    monkeypatch.setattr(control, "_peer_uid", lambda writer: control.os.getuid())
+
+    def sample():
+        observer.last_panel = dict(source.poll()[0], preamp_0_micline=False,
+                                   preamp_0_gain=21, preamp_0_pad=True)
+        session.sample(observer.last_panel)
+
+    async def declined(nonce):
+        line = f"{nonce} micpad1 0\n".encode()
+        reader = asyncio.StreamReader()
+        reader.feed_data(line)
+        reader.feed_eof()
+        writer = Mock(drain=AsyncMock())
+        await session._accept(reader, writer)
+        writer.write.assert_called_once_with(b"declined " + line)
+        assert nonce not in caplog.text
+
+    sample()
+    first = session.nonce
+    assert first and "micpad1" in session.options
+    sample()
+    assert session.nonce == first and session.generation == 1
+    # A change and reversal between polls leaves every decoded value intact.
+    source.generation_floor = 2
+    sample()
+    second = session.nonce
+    assert second and second != first and session.generation == 3
+    asyncio.run(declined(first))
+    session.write.assert_not_called()
+    assert "offer 3 current=False busy=False live=True available=True" in caplog.text
+
+    queued = control.Change("micpad1", 0, 3, 1, desktop3=True, mic=True)
+    assert session.permitted(queued)
+    # A new floor may also arrive without a fresh readback. Even a worker
+    # that already has the command must recheck before entering ALSA.
+    source.generation_floor = 4
+    assert not session.permitted(queued)
+    asyncio.run(declined(second))
+    assert "available=False" in caplog.text and "readback=3 floor=4" in caplog.text
+    assert not session.nonce
+    session.write.assert_not_called()
+    source.generation_floor = 5
+    sample()
+    assert not session.nonce and not session.options
+    sample()
+    assert session.nonce and session.nonce != second and session.generation == 5
+    asyncio.run(declined(session.nonce))
+    assert "dispatch ESTALE" in caplog.text and "operation=micpad1" in caplog.text
+    assert not session.invalid
+    session.write.assert_called_once()
+
+
+def test_pending_generation_preserves_confirmed_bench_input():
+    source = Panel()
+    source.generation_floor = 2
+    observer = SimpleNamespace(source=source, _push_to_clients=Mock())
+    session = control.PanelControls(observer, None, bench=True, bench_inputs=True)
+    session.activate(Mock())
+    values = dict(source.poll()[0], monitor_level_raw=0, monitor_mute=True,
+                  hp1_level_raw=0, preamp_0_micline=False)
+    session.confirmed_inputs = control.connections(values)
+    session.sample(values)
+    assert not session.nonce
+    panel_audio.validate_panel(values, h5=True, controls=session)
+    with pytest.raises(ValueError, match="input source"):
+        panel_audio.validate_panel(dict(values, preamp_0_micline=True), h5=True, controls=session)
+
+
+def test_shutdown_withholds_send_clear_until_current_generation(tmp_path):
+    source = Panel()
+    observer = SimpleNamespace(source=source, _push_to_clients=Mock(), profile=SimpleNamespace(inputs=()))
+    session = control.PanelControls(observer, tmp_path / "monitor.sock", desktop=True, desktop3=True)
+    permission = tmp_path / "line-controls"
+    permission.touch()
+    session.activate(Mock(), line_permission=permission)
+    session.route = source.direct = "on"
+    session.sample(source.poll()[0])
+    assert session.nonce and "gain1" in session.options
+    permission.rename(tmp_path / "controls-closing")
+    source.generation_floor = 3
+    session.sample(source.poll()[0])
+    # Idle acknowledges withdrawal. The owner separately waits for a
+    # fresh direct-off grant before attempting to clear either send.
+    assert (tmp_path / "controls-idle").is_file() and not session.nonce
+    observer._push_to_clients.assert_called_with(session.property_path, "")
+    session.sample(source.poll()[0])
+    assert session.generation == 3 and session.nonce and session.options == ("direct1", "direct2")
+    assert session.permitted(control.Change("direct1", 0, 3, 1, desktop3=True))
+    assert not session.permitted(control.Change("direct1", 0, 2, 1, desktop3=True))
+    session.write.assert_not_called()
 
 
 @unprivileged

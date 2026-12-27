@@ -62,6 +62,33 @@ def test_lifetime(source):
         source.poll()
 
 
+def test_panel_generation_floor_is_separate_from_fresh_readback(source):
+    assert source.poll() is None and source.generation_floor == 0  # Older driver.
+    row = TEXT.replace("41", "42") + "panel changed generation 39\n"
+    source.path.write_text(row)
+    sample = source.poll()
+    assert source.generation_floor == 39 and sample == panel.decode(TEXT)[1:]
+    # A refused command can require a newer sample even before it arrives.
+    row = row.replace("generation 39", "generation 43")
+    source.path.write_text(row)
+    assert source.poll() is None and source.generation_floor == 43
+    assert source.generation == 42
+    source.path.write_text(row.replace("42", "43"))
+    assert source.poll() == sample and source.generation_floor == 43
+
+
+@pytest.mark.parametrize("records", [
+    (), ("0",), ("01",), ("bad",), ("1", "2"), pytest.param(("1" * 5000,), id="oversized")
+])
+def test_bad_generation_floor_withholds_controls_only(source, records):
+    source.path.write_text(TEXT + "panel changed generation 40\n")
+    assert source.poll() is None
+    rows = "".join(f"panel changed generation {n}\n" for n in records)
+    source.path.write_text(TEXT.replace("41", "42") + rows)
+    assert source.poll() == panel.decode(TEXT)[1:]
+    assert source.generation_floor > source.generation
+
+
 @pytest.mark.parametrize("flags", [(), ("0",), ("1",), ("01",), ("2",), ("1", "1"), ("1", "bad")])
 def test_unmute_latch_requires_one_current_record(source, flags):
     source.path.write_text(TEXT + "monitor unmuted_at_zero 1\n")

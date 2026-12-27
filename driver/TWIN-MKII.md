@@ -548,11 +548,16 @@ Both link bits must be clear. A front jack overrides input 1 only.
 Neither the encoder selector nor the other input's source affects these
 edits. Lower gain to 47 dB or below on both inputs for a source change.
 
-These MIC edits have software coverage only. Raising gain or releasing
-PAD can increase the level reaching headphones even when MON is muted.
-For first validation isolate the outputs, disable input monitoring and
-check each change against a recorded signal. An unconfirmed write can
-block further software controls, including mute.
+In one mode 3 test with all audio jacks empty, the user selected MIC 1
+on the device. The CLI confirmed gain changes from 21 to 20 dB and back,
+low cut and polarity on and off, and PAD on. The owner declined PAD off
+before publication. The user restored PAD and LINE on the device. MIC 2,
+PAD release and the effect on recorded audio still need verification.
+
+Raising gain or releasing PAD can increase the level reaching headphones
+even when MON is muted. Isolate the outputs and disable input monitoring
+during validation. An unconfirmed write can block further software
+controls, including mute.
 
 #### MIC/LINE selection
 
