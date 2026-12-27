@@ -68,6 +68,17 @@ class TestService(unittest.TestCase):
                 self.assertEqual(peer.sendall.call_count, int(case == "retired"))
                 clock.sleep.assert_called_with(2)
 
+    def test_service_pipe_loss_is_not_a_gui_quit(self):
+        with patch.object(twin.socket, "socket") as sock:
+            peer = sock.return_value.__enter__.return_value
+            peer.getsockopt.return_value = struct.pack("3i", 1, 0, 0)
+            peer.makefile.return_value = io.BytesIO(twin.profile.GREETING)
+            peer.sendall.side_effect = BrokenPipeError()
+            with self.assertRaisesRegex(RuntimeError, "service lost at ping"), twin.connection(lambda: False) as request:
+                request("ping")
+            peer.sendall.assert_called_once_with(b"ping\n")
+            sock.assert_called_once()
+
     def test_reject_mismatched_response_without_retry(self):
         with patch.object(twin.socket, "socket") as sock:
             peer = sock.return_value.__enter__.return_value
@@ -177,6 +188,7 @@ elapsed_hrtimer_play {self.generation}
         self.assertEqual(env["HOME"], env["XDG_RUNTIME_DIR"])
         self.assertIn("--no-new-privs", args)
         self.assertIn("--desktop-controls", args)
+        self.assertIn("--desktop-unity", args)
         self.assertEqual(args[args.index("--stereo-session") + 1], "7")
         self.folder = Path(cwd) / "oa-stereo-test"
         self.folder.mkdir()
@@ -200,13 +212,43 @@ elapsed_hrtimer_play {self.generation}
     def session(self, stopping=lambda: False):
         return self.backend.open(self.root, None, 4710, stopping, self.root / "m-123456789abc.sock")
 
-    def test_physical_line_gain_above_write_limit_still_allows_audio(self):
+    def test_exact_unity_pcm_owners(self):
+        processes = self.root / "processes"
+        bridge = self.root / "bridge"
+        bridge.touch()
+        self.replace(twin, "BRIDGE", bridge)
+        self.replace(twin, "Path", lambda path: processes if path == "/proc" else Path(path))
         self.backend.proc = self.proc
-        self.mixer.write_text(panel(2, "off").replace("gain 39", "gain 65"))
-        self.backend.parked(True)
-        _, state, _ = twin.decode(self.mixer.read_text())
-        self.assertIsNone(twin.shutdown_issue(state))
-        self.assertEqual(twin.shutdown_issue(dict(state, direct_monitor="input1")), "monitor_inputs")
+        self.backend.daemon = Mock(pid=42)
+        del self.backend.pcm_owners  # exercise the actual owner checks against synthetic files
+        for side, pid, args in (("c", "43", b"--capture\0"), ("p", "44", b"--playback\0--unity\0")):
+            sub = self.proc / f"pcm0{side}/sub0"
+            sub.mkdir(parents=True)
+            (sub / "status").write_text(f"state: RUNNING\nowner_pid: {pid}\n")
+            process = processes / pid
+            process.mkdir(parents=True)
+            (process / "status").write_text("PPid: 42\n")
+            (process / "exe").symlink_to(bridge)
+            (process / "cmdline").write_bytes(b"bridge\0" + args)
+        self.assertEqual(self.backend.pcm_owners(), [processes / "43", processes / "44"])
+        for pid, args in (("43", b"--capture\0--unity\0"), ("44", b"--playback\0"),
+                          ("44", b"--playback\0--unity\0--other\0")):
+            cmd = processes / pid / "cmdline"
+            original = cmd.read_bytes()
+            cmd.write_bytes(b"bridge\0" + args)
+            with self.assertRaisesRegex(RuntimeError, "unexpected PCM worker"):
+                self.backend.pcm_owners()
+            cmd.write_bytes(original)
+
+    def test_idle_validation_follows_real_panel_without_forcing_knob_levels(self):
+        self.backend.proc = self.proc
+        self.mixer.write_text(panel(2, "off", mute=0).replace("gain 39", "gain 65")
+                              .replace("monitor raw 0", "monitor raw 159").replace("dim 0", "dim 1")
+                              .replace("line 1 phantom 0", "line 0 phantom 1"))
+        self.backend.idle_panel(True)
+        self.mixer.write_text(panel(3, "input1", mute=0))
+        with self.assertRaises(RuntimeError):
+            self.backend.idle_panel(True)
 
     def test_old_monitor_socket_does_not_block_new_window(self):
         old = self.root / "monitor.sock"
@@ -233,7 +275,6 @@ elapsed_hrtimer_play {self.generation}
             with patch.object(twin.time, "sleep", drain), audio.controls():
                 self.assertTrue(permission.is_file())
             self.assertFalse(permission.exists())
-            self.assertIsNone(audio.shutdown_issue())
             audio.clear_sends()
         twin.sp.run.assert_not_called()
         self.assertEqual(self.commands[-2:], ["stop", "remove"])
@@ -368,7 +409,7 @@ elapsed_hrtimer_play {self.generation}
         with self.session() as audio:
             self.route = "on"
             self.advance(.1)
-            twin.output.return_value = json.dumps("a" * 32 + " direct1 direct2")
+            twin.output.return_value = json.dumps("a" * 32 + " desktop3 direct1 direct2")
             calls = []
 
             def clear(args, **kwargs):
@@ -386,7 +427,7 @@ elapsed_hrtimer_play {self.generation}
         with self.assertRaisesRegex(OSError, "lost receipt"), self.session() as audio:
             self.route = "on"
             self.advance(.1)
-            twin.output.return_value = json.dumps("a" * 32 + " direct1 direct2")
+            twin.output.return_value = json.dumps("a" * 32 + " desktop3 direct1 direct2")
             twin.sp.run.side_effect = OSError("lost receipt")
             audio.clear_sends()
         twin.sp.run.assert_called_once()
@@ -396,7 +437,7 @@ elapsed_hrtimer_play {self.generation}
         with self.session() as audio:
             self.route = "input1"
             self.advance(.1)
-            twin.output.return_value = json.dumps("a" * 32 + " direct1")
+            twin.output.return_value = json.dumps("a" * 32 + " desktop3 direct1")
 
             def clear(*args, **kwargs):
                 self.route = "off"
@@ -407,18 +448,24 @@ elapsed_hrtimer_play {self.generation}
             audio.clear_sends()
         twin.sp.run.assert_called_once()
 
-    def test_shutdown_mute_change_still_prevents_dispatch(self):
-        with self.assertRaisesRegex(RuntimeError, "panel changed"), self.session() as audio:
+    def test_physical_mute_change_does_not_prevent_silencing_a_send(self):
+        with self.session() as audio:
             self.route = "input1"
             self.advance(.1)
 
             def offer(*args):
                 self.mixer.write_text(panel(self.generation, self.route, mute=0))
-                return json.dumps("a" * 32 + " direct1")
+                return json.dumps("a" * 32 + " desktop3 direct1")
+
+            def clear(*args, **kwargs):
+                self.route = "off"
+                self.advance(.1)
 
             twin.output.side_effect = offer
+            twin.sp.run.side_effect = clear
             audio.clear_sends()
-        twin.sp.run.assert_not_called()
+        twin.sp.run.assert_called_once()
+        self.assertEqual(self.commands[-2:], ["stop", "remove"])
 
     def test_control_change_during_clear_prevents_dispatch(self):
         with self.assertRaisesRegex(RuntimeError, "panel changed"), self.session() as audio:
@@ -427,7 +474,7 @@ elapsed_hrtimer_play {self.generation}
 
             def offer(*args):
                 self.mixer.write_text(panel(self.generation, self.route, count=1))
-                return json.dumps("a" * 32 + " direct1")
+                return json.dumps("a" * 32 + " desktop3 direct1")
 
             twin.output.side_effect = offer
             audio.clear_sends()

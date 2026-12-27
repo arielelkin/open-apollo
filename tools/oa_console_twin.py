@@ -25,7 +25,7 @@ from twin_service import profile, validation
 from twin_service.profile import absent, arrival, need
 from twin_service.trusted import trusted
 from panel_audio import BRIDGE, SYSTEM_PATH, Transport, graph_environment, policy_version, require_async_runtime
-from panel_control import LINE_PERMISSION, LINE_PAIR, ROUTES, connections, effects
+from panel_control import LINE_PERMISSION, ROUTES
 from panel_readback import ASOUND, SOUND, decode
 
 DAEMON = ENGINE / "ua_mixer_daemon.py"
@@ -87,8 +87,14 @@ def connection(cancelled):
 
                 def request(op):
                     line = op.encode("ascii") + b"\n"
-                    peer.sendall(line)
-                    need(stream.readline(24) == b"ok " + line, "Twin service failed at " + op)
+                    try:
+                        peer.sendall(line)
+                        reply = stream.readline(24)
+                    except (BrokenPipeError, EOFError) as error:
+                        # The Console pipe closing means quit. A lost
+                        # service connection must take the fault path.
+                        raise RuntimeError("Twin service lost at " + op) from error
+                    need(reply == b"ok " + line, "Twin service failed at " + op)
 
                 yield request
                 return
@@ -110,31 +116,6 @@ def initialized(dev):
     stamp = arrival(output("udevadm", "info", "--wait-for-initialization", "-q", "property", "-p", dev))
     need(stamp, "missing PCI arrival time")
     return stamp
-
-
-def line_pair(panel):
-    return (connections(panel) == LINE_PAIR and not panel["altmon_selection"]
-            and not panel["preamp_0_hiz"] and not any(panel[f"preamp_{n}_48v"] for n in (0, 1)))
-
-
-def shutdown_issue(panel):
-    if panel["direct_monitor"] == "changing":
-        return "monitor_focus"
-    if not panel["monitor_mute"]:
-        return "monitor_live"
-    if panel["talkback_active"]:
-        return "monitor_talkback"
-    # Clearing a send is the only shutdown operation requiring parked controls.
-    if panel["direct_monitor"] == "off":
-        return None
-    # A physical gain above the command ceiling is valid for audio.
-    if not line_pair(panel) or any(panel[f"preamp_{n}_gain"] > 47 for n in (0, 1)):
-        return "monitor_inputs"
-    if panel["monitor_level_raw"]:
-        return "monitor_level"
-    if effects(panel):
-        return "monitor_effects"
-    return None
 
 
 class Twin:
@@ -207,21 +188,22 @@ class Twin:
         validation.desktop_layout((self.proc / "io_map").read_text())
         self.generation = decode((self.proc / "mixer_state").read_text())[0]
         time.sleep(.25)
-        self.parked(False)
+        self.idle_panel(False)
 
-    def parked(self, live):
+    def idle_panel(self, live, *, closing=False):
+        """Check advancing readback and idle sends at both ends of a session."""
         text = (self.proc / "mixer_state").read_text()
-        validation.parked(text, live)
-        generation, panel, _ = decode(text)
-        need(generation > self.generation and line_pair(panel), "stale or unsafe Twin panel")
+        if closing:
+            validation.control_count(text, started=self.revoked)
+        validation.idle_panel(text, live)
+        generation, _, _ = decode(text)
+        need(generation > self.generation, "stale Twin panel")
         self.generation = generation
         self.changed = time.monotonic()
 
     @contextmanager
     def open(self, runtime, prefix, port, stopping, monitor):
         def cancelled():
-            # A lost window before publication is also a cancellation. Once
-            # published it cannot stand in for a power-off confirmation.
             try:
                 return stopping()
             except (BrokenPipeError, EOFError):
@@ -252,11 +234,11 @@ class Twin:
             # snapshot, counters, isolation and journal before any write.
             self.request("start")
             time.sleep(3)
-            self.parked(True)
+            self.idle_panel(True)
             if cancelled():
                 yield None
                 time.sleep(.25)
-                self.quiet(True)
+                self.idle_panel(True, closing=True)
             else:
                 entered = False
                 try:
@@ -276,7 +258,7 @@ class Twin:
                     return
             self.request("stop")
             time.sleep(.5)
-            self.quiet(False)
+            self.idle_panel(False, closing=True)
             self.request("remove")
 
     @contextmanager
@@ -293,7 +275,7 @@ class Twin:
                     self.daemon = sp.Popen([
                         "setpriv", "--pdeathsig=TERM", "--no-new-privs", "--", sys.executable, "-Bu", DAEMON,
                         "--stereo-session", self.card, "--stereo-owner", "desktop", "--desktop-controls",
-                        "--port", str(port), "--monitor-socket", self.monitor,
+                        "--desktop-unity", "--port", str(port), "--monitor-socket", self.monitor,
                         "--stereo-pipewire-prefix", prefix,
                     ], cwd=home, env=env, stdin=sp.PIPE, start_new_session=True)
                     end = time.monotonic() + 8
@@ -325,14 +307,14 @@ class Twin:
 
     def pcm_owners(self):
         owners = []
-        for side, role in (("c", b"--capture"), ("p", b"--playback")):
+        for side, args in (("c", [b"--capture", b""]), ("p", [b"--playback", b"--unity", b""])):
             text = (self.proc / f"pcm0{side}/sub0/status").read_text()
             pid, = re.findall(r"^owner_pid\s*:\s*([1-9][0-9]*)$", text, re.M)
             process = Path("/proc") / pid
             need(re.search(r"^state:\s+RUNNING$", text, re.M)
                  and (process / "exe").resolve(strict=True) == BRIDGE
                  and re.search(rf"^PPid:\s+{self.daemon.pid}$", (process / "status").read_text(), re.M)
-                 and (process / "cmdline").read_bytes().split(b"\0")[1:] == [role, b""],
+                 and (process / "cmdline").read_bytes().split(b"\0")[1:] == args,
                  "unexpected PCM worker")
             owners.append(process)
         return owners
@@ -344,16 +326,7 @@ class Twin:
         for side in "cp":
             need((self.proc / f"pcm0{side}/sub0/status").read_text().strip() == "closed", "PCM busy")
         need(validation.idle_periods((self.proc / "period_irq").read_text()), "no completed transport")
-        self.quiet(True)
-
-    def quiet(self, live):
-        """Check advancing cached readback before either shutdown request."""
-        text = (self.proc / "mixer_state").read_text()
-        validation.control_count(text, started=self.revoked)
-        validation.quiet_for_shutdown(text, live)
-        generation, _, _ = decode(text)
-        need(generation > self.generation, "stale Twin at shutdown")
-        self.generation = generation
+        self.idle_panel(True, closing=True)
 
     def removed(self, wait=False):
         # No register reads here. Only the worker can confirm surprise removal.
@@ -392,12 +365,8 @@ class Twin:
             need(now - self.changing < 3, "direct monitor change stalled")
         else:
             self.changing = None
-        if starting or self.changing is not None:
-            need(panel["monitor_mute"] and not panel["monitor_level_raw"] and not effects(panel),
-                 "mute MON at minimum with DIM and MONO off")
         if starting:
-            need(route == "off" and line_pair(panel) and not panel["talkback_active"],
-                 "unexpected startup settings")
+            need(route == "off", "unexpected startup send")
         return panel, text
 
     def check_links(self):
@@ -420,7 +389,7 @@ class Twin:
             expected.append(((self.endpoints["source"][1], "capture_" + channel), ("PipeWire", "input_" + channel)))
             expected.append((("PipeWire", "output_" + channel), (self.endpoints["sink"][1], "playback_" + channel)))
         need(sorted(pairs) == sorted(expected), "unexpected desktop route")
-        # The bridge verified the parked panel before publication. A
+        # The bridge verified the initial sends before publication. A
         # subsequent physical adjustment does not invalidate these links.
         panel, _ = self.check()
         need(panel["direct_monitor"] == "off", "unexpected startup send")
@@ -447,21 +416,18 @@ class Twin:
             time.sleep(.05)
         validation.control_count(self.check()[1])
 
-    def shutdown_issue(self):
-        return shutdown_issue(self.check()[0])
-
     def clear_sends(self):
-        """After power confirmation clear each confirmed send once, through the local owner."""
+        """After withdrawing edits, clear each confirmed send exactly once."""
         panel, text = self.check()
-        need(shutdown_issue(panel) is None, "unsafe shutdown")
         route = panel["direct_monitor"]
+        need(route in ROUTES, "send change still in progress")
         count = validation.control_count(text)
 
         def confirm():
             old = self.generation
             while True:
                 current, snapshot = self.check()
-                need(current["direct_monitor"] == route and shutdown_issue(current) is None
+                need(current["direct_monitor"] == route
                      and validation.control_count(snapshot) == count, "panel changed during shutdown")
                 if self.generation > old:
                     return

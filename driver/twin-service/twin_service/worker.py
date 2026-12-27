@@ -334,10 +334,9 @@ class Device:
         validation.desktop_layout((self.proc / "io_map").read_text())
         if shutdown:
             need(live != stopped, "invalid shutdown phase")
-            validation.quiet_for_shutdown(mixer, live)
         else:
             self.active_seat()
-            validation.parked(mixer, live)
+        validation.idle_panel(mixer, live)
         validation.state(
             *((self.proc / name).read_text() for name in ("clock", "dsp_state", "plugin_host")),
             live,
@@ -354,8 +353,6 @@ class Device:
             need((MOD / "parameters" / key).read_text().strip() == str(value), "driver profile")
 
     def gate(self, command):
-        # This worker serves installed desktop sessions only. Grant and start
-        # remain strict, even when the previous operation left MON muted.
         self.check(live=command == "stop", shutdown=command == "stop")
         payload = b"stop" if command == "stop" else "".join(PINS.values()).encode()
         with (self.dev / ("mkii_strips_" + command)).open("wb", buffering=0) as out:

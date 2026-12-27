@@ -16,7 +16,7 @@ DRIVER = Path("/sys/bus/pci/drivers/ua_apollo")
 FW = Path("/lib/firmware/ua_apollo")
 MODULE = ROOT / "ua_apollo.ko"
 RATE = 48000
-PROTOCOL = "1"
+PROTOCOL = "2"
 GREETING = f"ready {PROTOCOL}\n".encode("ascii")
 BDF = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
 
@@ -130,7 +130,7 @@ FIXED = MappingProxyType(
         "period_irq": "N",
         "mkii_panel_test": "N",
         "mkii_monitor_test": "N",
-        "mkii_controls": 1,
+        "mkii_controls": 3,
         "mixer_mailbox": "Y",
         "pcm_live_start": "Y",
     }

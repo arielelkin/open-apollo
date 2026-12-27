@@ -42,7 +42,7 @@ uaconsole --panel --engine 127.0.0.1:14710
 
 The green highlight follows the physical encoder. Each input shows its
 source, gain, meter, 48 V, pad, low cut, polarity (**Ø Inv**) and stereo
-link. On LINE and Hi-Z, **Mic 48 V** and **Mic pad** display the stored
+link. On LINE and Hi-Z, **48V** and **Mic pad** display the stored
 microphone settings. The output section shows monitor and headphone level,
 monitor mute, dim, mono, talkback and speaker selection. The L/R meters
 measure the monitor path in dBFS. A dash means a reading is unavailable
@@ -59,8 +59,9 @@ The [CLI and Console](../mixer-engine/PANEL-MONITOR.md#input-monitoring-and-mute
 share these settings. Earlier observers report just the actual send.
 Software monitoring in a recording application is separate.
 
-Blue outlines identify hardware controls available through the current
-[local session](../mixer-engine/PANEL-MONITOR.md#local-panel-controls).
+Filled switches show active settings. A dash indicates missing readback.
+The [local session](../mixer-engine/PANEL-MONITOR.md#local-panel-controls)
+supplies the available actions.
 Drag a knob up or down, holding **Shift** for smaller steps. The amber
 target previews a change. Releasing the pointer submits it once. Press
 **Esc** during a drag to cancel. The readout follows the device while
@@ -73,52 +74,17 @@ hardware controls. Arrow keys move a knob one step. **Space** or **Enter**
 toggles a switch. Each press sends at most one change. **Esc** clears
 keyboard focus.
 
-The desktop session can offer separate monitor and headphone levels,
-monitor mute, DIM, MONO, the two direct sends and LINE controls.
-Use any blue control regardless of which input or output the hardware
-knob selects. Changing the hardware selection cancels a drag in progress.
-Dim captions on inactive knobs show a current constraint when known.
-For example, **HP > MIN** means the headphone level is above minimum,
-and **Send 1 on** means input 1 is feeding the monitor mix.
-To change the effective direct send, including through strip mute,
-mute MON at minimum and turn off DIM and MONO.
-Enabling a send also requires HP at minimum. You can turn off an active
-send at any HP level. Use the physical MON mute to silence a live mix.
+In the desktop session, MON and headphone levels are independent.
+Both accept −96 to 0 dB. The hardware knob selects what you turn by hand.
+Console can adjust either output, including while MON is muted, and
+switch DIM, MONO and each input send independently. The stored level
+takes effect on unmute. The output controls do not set a maximum listening
+level. **MUTE** on MON leaves the headphone output active.
 
-Unmute starts at minimum. Later in the same session, the owner
-can also offer unmute at or below the last unmuted level. Each gesture
-can raise the level by up to 6 dB with a ceiling of −22 dB. While muted,
-Console can only lower the level. You can still turn the physical MON
-knob in either direction. With both sends off, the owner can offer
-DIM or MONO individually through −28 dB. While either effect is active
-only attenuation and mute remain available alongside a bounded clear.
-Return to muted minimum to clear both separately if needed.
-
-For headphones, turn off both direct sends, DIM and MONO. Keep MON muted
-at minimum or playing at −28 dB or below after unmuting at minimum.
-**Lower only** means
-the owner allows attenuation. **Up to** shows the highest level available
-on the next gesture, up to 6 dB higher and at most −22 dB. At **MIN**,
-**Device limit** means no higher HP level is available yet. To establish
-the limit, bring HP to minimum, then select HP and use the physical knob
-to raise it to the desired maximum. Switching the knob to another target,
-lowering HP in Console or adjusting MON up to −28 dB preserves this limit.
-Turning HP down physically lowers it. Raising MON above −28 dB, enabling
-DIM or MONO, or activating a send clears it. The first
-reduction from above −22 dB goes to −22 dB or lower. **MIN** is the
-headphone encoder's lowest reading. A headphone change leaves MON alone.
-
-For LINE controls mute MON at minimum, set HP to minimum
-and turn off both sends, DIM and MONO. On two unlinked LINE inputs
-with gains between 10 and 47 dB, a desktop owner can offer low cut,
-polarity and 1 dB gain steps. Each **Max** caption shows the upper
-limit established on the physical panel for that channel. At **Max 10 dB**
-the limit equals the minimum, so the knob stays inactive. Lowering a
-gain in Console, adjusting MON or HP and then parking both outputs again
-preserves the limit. Turning a gain on the Twin sets a new limit for that
-input. Sends, effects, raising MON above −22 dB or a loss of input
-eligibility or fresh readings reset both limits. A failed operation
-also clears them once the driver has begun the change.
+Each eligible unlinked LINE input has separate gain (10–65 dB), low cut
+and polarity controls. Source selection, 48V, pad, stereo link, talkback
+and speaker selection follow the device. Changing a setting during a drag
+can cancel the pending edit. Console never repeats a stale command.
 
 In the bench session keep the physical knob on MON. The owner can offer
 headphone adjustment with MON muted at minimum or playing stereo at
@@ -156,9 +122,8 @@ supplies fresh readings. The observer supplies the name, channel layout,
 meter paths and available controls. The title bar shows whether the OS
 uses the Apollo for input and output independently.
 An owner can report **Waiting for Apollo power cycle** when an attachment
-has already been used for a cold start. **App on muted output** or
-**App on muted input** means an active stream is still routed to another
-muted device. Console does not move that stream or unmute the device.
+has already been used for a cold start. A stream can continue on a different
+device even when the OS default changes. Check its route in the OS mixer.
 The owner can also report a muted, unassigned or silent OS input,
 including a single channel at zero. This describes the OS audio route.
 The hardware input meters can still move.
@@ -167,11 +132,15 @@ and receives desktop button requests over stdout. **MUTE** becomes a red
 **UNMUTE** when muted. On input strips these buttons affect monitoring
 only, leaving recording intact. **MON** controls the hardware monitor
 outputs. **OS output volume** and its mute control act on the virtual
-playback device, before the hardware volume controls. The monitor
+playback device, before both hardware volume controls. At 100% the
+desktop bridge passes playback at unity gain. Earlier bounded sessions
+attenuated playback by about 36 dB. Start at a low hardware level when
+switching profiles. Desktop processing and individual app volumes can
+also affect levels. The monitor
 and headphone rings follow the mixer taper while the dB values show the
 device readback. The owner can supply
 `--monitor-socket PATH` separately for the hardware controls. **Disconnect**
-keeps the session open until the launcher receives a separate confirmation.
+stops accepting edits, clears active input sends and closes the audio path.
 Additional windows show **Connected · Read only** and follow an existing
 session. Starting the panel by itself grants no driver access.
 **Driver update required** means the installed package is out of date or
@@ -184,11 +153,9 @@ and **F1** for performance statistics.
 
 On Linux, **Ctrl+Q** quits Console. **Ctrl+W** and **Alt+F4** close
 the focused window. During playback, quitting Console or closing
-the main window starts the same process as **Disconnect**. Turn off your
-speakers, then click **Speakers off** when the button becomes available.
-If you asked to quit or close the main window, Console exits when the
-launcher reports that audio has disconnected. **Disconnect** alone leaves
-the window open.
+the main window starts the same process as **Disconnect**. Console exits
+when the launcher reports that audio has disconnected. **Disconnect**
+alone leaves the window open.
 
 During an attended Linux [monitor check](../mixer-engine/PANEL-MONITOR.md),
 use the local port and socket supplied by the supervisor.
@@ -221,7 +188,7 @@ not establish hardware support.
 
 Use the Rust prerequisites below, a C compiler, ALSA and PipeWire
 development files, Python 3.10+ with PyGObject, systemd/logind, udev,
-util-linux, a PipeWire desktop with the Pulse tunnel module and JSON-capable
+util-linux, a PipeWire desktop with the Pulse tunnel module, `pw-link` and JSON-capable
 `pactl`, and WirePlumber 0.4.x or 0.5.6+ in the 0.5 series. The private
 asynchronous graph needs PipeWire 1.4.9 or newer. The desktop server can
 stay at its distribution version. To use a separate runtime, pass
@@ -239,21 +206,21 @@ needs no Console artwork. Follow the [one-time driver service setup](../driver/t
 separately. The service owns module loading and private firmware.
 The app and CLI run as the desktop user.
 
-1. Follow the [driver startup conditions](../driver/twin-service/README.md)
-   and pause other audio. Open **Open Apollo Console**. It watches for
+1. Check the [driver requirements](../driver/twin-service/README.md).
+   Open **Open Apollo Console**. It watches for
    the device, including while disconnected.
 2. Select **Apollo Twin MkII MON L/R** and **Apollo Twin MkII LINE 1/2**
    in the OS sound settings as needed. Playback and recording are
    available together. Applications using system defaults need no special
    launcher. Reopen a stream if it retained the previous device.
-3. Keep Console open while using the interface. The launcher mutes other
-   local devices to limit fallback and can leave them muted if audio is
-   still active or devices changed. Check OS sound settings after disconnect.
-4. Pause playback and finish recording before **Disconnect**. Switch
-   speakers off, unplug headphones and mute MON before confirming. For
-   active input sends, return MON to minimum and clear DIM and MONO.
-   The next cold start requires a new power cycle. Close Console before
-   reinstalling. The user uninstall option leaves the system service installed.
+3. Keep Console open while using the interface. Other devices keep their
+   OS mute and volume settings. If a stream is still connected at shutdown,
+   its Apollo endpoint can remain visible and silent until reconnection or
+   logout. Select a different device in OS settings to move the stream.
+4. Save recordings before **Disconnect**. After a successful cold start
+   the next attachment needs a power cycle of the Apollo. Close Console
+   before reinstalling. The user uninstall option leaves the system
+   service installed.
 
 ### From source (any distribution)
 

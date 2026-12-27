@@ -41,7 +41,7 @@ class Profile(Offline):
         self.assertEqual(len(params), 37)
         self.assertEqual(params["mkii_test_bdf"], a)
         self.assertEqual(dict(params, mkii_test_bdf=b), profile.parameters(b))
-        self.assertEqual(params["mkii_controls"], 1)
+        self.assertEqual(params["mkii_controls"], 3)
         for key in ("mkii_panel_test", "mkii_monitor_test", "input_strips_phantom", "plugin_host",
                     "capture_slot_trace"):
             self.assertEqual(params[key], "N")
@@ -134,7 +134,7 @@ class Checks(Offline):
             with self.assertRaises(RuntimeError):
                 validation.log_check(bad, bdf, True, True)
 
-    def test_start_requires_parked_panel_stop_allows_muted_level(self):
+    def test_idle_endpoints_accept_physical_controls_but_require_inactive_sends(self):
         mixer = """readback generation 1
 headphone_focus unset
 selected_input 0
@@ -148,20 +148,23 @@ input 1 line 1 phantom 0 gain 20 hiz1 0
 switches 2 pad 0 lowcut 0 phase 0 link 0
 input 2 line 1 phantom 0 gain 20 hiz1 0
 """
-        validation.parked(mixer, True)
-        muted = mixer.replace("monitor raw 0", "monitor raw 45")
-        validation.quiet_for_shutdown(muted, True)
-        with self.assertRaises(RuntimeError):
-            validation.parked(muted, True)
+        validation.idle_panel(mixer, True)
+        playing = (mixer.replace("monitor raw 0 mute 1 dim 0 mono 0", "monitor raw 192 mute 0 dim 1 mono 1")
+                   .replace("headphone raw 0 talk 0", "headphone raw 192 talk 1")
+                   .replace("line 1 phantom 0 gain 20 hiz1 0", "line 0 phantom 1 gain 65 hiz1 1")
+                   .replace("link 0", "link 1").replace("altmon_select 0", "altmon_select 1"))
+        validation.idle_panel(playing, True)
+        validation.idle_panel(playing.replace("monitor off", "monitor unknown"), False)
         for bad in (
-            muted.replace("mute 1", "mute 0"), muted.replace("talk 0", "talk 1"),
-            muted.replace("off", "input1"), muted + "selected_input 1\n",
-            muted.replace("generation 1", "generation 0"),
+            playing.replace("mute 0", "mute 2"), playing.replace("talk 1", "talk 2"),
+            playing.replace("monitor raw 192", "monitor raw 193"),
+            playing.replace("headphone raw 192", "headphone raw 193"),
+            playing.replace("off", "input1"), playing + "selected_input 1\n",
+            playing.replace("generation 1", "generation 0"),
+            playing.replace("phantom 1", "phantom 2"), playing.replace("gain 65", "gain 66"),
         ):
             with self.assertRaises(RuntimeError):
-                validation.quiet_for_shutdown(bad, True)
-        with self.assertRaises(RuntimeError):
-            validation.parked(mixer.replace("phantom 0", "phantom 1"), True)
+                validation.idle_panel(bad, True)
 
     def test_controls_and_duplex_periods_must_be_confirmed(self):
         ack = "controls attempted 3 published 3 verified 3 busy 0 invalid 0"

@@ -30,11 +30,12 @@ def require(ok, reason):
 
 
 class Window:
-    """Only accept actions for the revision that is still on screen."""
+    """Bind edits to the displayed revision, and Stop to this connection."""
 
     def __init__(self, process):
         self.process = process
         self.revision = 0
+        self.start_revision = 0
         self.last = {}
         self.buffer = b""
         self.quitting = False
@@ -44,6 +45,8 @@ class Window:
         if self.last == state:
             return
         self.revision += 1
+        if phase == "starting":
+            self.start_revision = self.revision
         self.process.stdin.write((json.dumps(dict(id=self.revision, **state)) + "\n").encode())
         self.process.stdin.flush()
         self.last = state
@@ -63,6 +66,11 @@ class Window:
         key, _, action = line.partition(b" ")
         if key == f"desktop-{self.revision}".encode():
             return action.decode("ascii")
+        if action == b"stop" and self.last.get("phase") in ("starting", "ready"):
+            revision = key.removeprefix(b"desktop-")
+            if (key.startswith(b"desktop-") and revision.isdigit() and len(revision) <= 16
+                    and self.start_revision <= int(revision) < self.revision):
+                return "stop"
 
     def stopping(self):
         return self.quitting or self.read() == "stop"
@@ -86,97 +94,70 @@ def route_detail(state):
     return None
 
 
-def safe_routes(device):
-    """Mute a boosted output, leaving both level and eventual unmute to the user."""
-    state = device.check()
-    sink = state["sink"]
-    if max(sink["volume"]) > 65536 and not sink["muted"]:
-        device.pact("set-sink-mute", device.published["sink"][0], 1)
-        state = device.check()
-        require(state["sink"]["muted"], "could not mute amplified desktop output")
-    return state
-
-
 def ready(window, device, rate, action=None):
     """Each check verifies the published name, object serial, port and index."""
-    state = safe_routes(device)
+    state = device.check()
     sink = state["sink"]
-    if (sink["selected"] and max(sink["volume"]) <= 65536
-            and action in ("mute", "unmute", "up", "down")):
+    if sink["selected"] and action in ("mute", "unmute", "up", "down"):
         index = device.published["sink"][0]
         if action in ("mute", "unmute"):
             device.pact("set-sink-mute", index, int(action == "mute"))
         else:
-            step = 3277 if action == "up" else -3277
-            device.pact("set-sink-volume", index, *[min(65536, max(0, v + step)) for v in sink["volume"]])
-        state = safe_routes(device)
+            # The desktop owns software amplification. Do not mute a user's
+            # boost, or turn a request to increase it into a reduction.
+            def adjust(v):
+                return max(0, v - 3277) if action == "down" else max(v, min(65536, v + 3277))
+
+            device.pact("set-sink-volume", index, *map(adjust, sink["volume"]))
+        state = device.check()
         sink = state["sink"]
     source = state["source"]
-    high = max(sink["volume"]) > 65536
-    # The mixer remains usable with either OS default unassigned. Hide
-    # desktop output controls when they would not affect the selected device.
-    window.show("ready", rate=rate, detail="sink_above" if high else route_detail(state), muted=sink["muted"],
-                volume=round(100 * max(sink["volume"]) / 65536) if sink["selected"] and not high else None,
+    output = [round(100 * v / 65536) for v in sink["volume"]]
+    window.show("ready", rate=rate, detail=route_detail(state), muted=sink["muted"],
+                volume=max(output) if sink["selected"] else None,
                 output_selected=sink["selected"], input_selected=source["selected"], input_muted=source["muted"],
-                input_volume=[round(100 * v / 65536) for v in source["volume"]])
+                output_volume=output, input_volume=[round(100 * v / 65536) for v in source["volume"]])
 
 
 def interact(window, device, audio):
-    """An ordinary stop needs a separate power confirmation at the current revision."""
+    """Drain pending control edits before withdrawing the desktop routes."""
     with audio.controls():
-        ready(window, device, audio.rate)
-        checked = time.monotonic()
-        while True:
-            action = window.read(.08)
-            audio.check()
-            if window.quitting or action == "stop":
-                break
-            if action is not None or time.monotonic() - checked >= 1:
-                ready(window, device, audio.rate, action)
-                checked = time.monotonic()
-    # The tunnels remain published until the speakers are off. Keep
-    # guarding alternate devices throughout the confirmation wait.
-    checked = None
-    while True:
-        if checked is None or time.monotonic() - checked >= 1:
-            safe_routes(device)
+        try:
+            ready(window, device, audio.rate)
             checked = time.monotonic()
-        issue = audio.shutdown_issue()
-        window.show("finish", parked=issue is None, detail=issue)
-        action = window.read(.1)
-        current = audio.shutdown_issue()
-        if action == "off" and issue is None and current is None:
-            return
-
-
-def interrupted(window, device, audio):
-    """Silence the published route. No exception counts as speaker confirmation."""
-    while True:
-        with suppress(OSError, sp.SubprocessError, RuntimeError, ValueError, KeyError):
-            device.silence()
-        if audio.removed():
-            device.detached = True
-            return
-        window.show("interrupt")
-        if window.read(.5) == "off":
-            return
+            while True:
+                action = window.read(.08)
+                audio.check()
+                if window.quitting or action == "stop":
+                    return
+                if action is not None or time.monotonic() - checked >= 1:
+                    ready(window, device, audio.rate, action)
+                    checked = time.monotonic()
+        except (BrokenPipeError, EOFError):
+            # A closed GUI is an ordinary request to stop. Audio and driver
+            # checks still have to complete before the worker can remove it.
+            window.quitting = True
 
 
 def run_session(window, device, audio):
     """Release the desktop routes before closing the bridge or its PCM devices."""
     with device:
         try:
-            # Validate the private links before permitting edits. GNOME
-            # defaults are independent user choices, including neither.
-            safe_routes(device)
+            device.check()
             audio.check_links()
             device.keep_defaults = True
             interact(window, device, audio)
+            with suppress(BrokenPipeError):
+                window.show("stopping")
+            audio.clear_sends()
         except Exception:
-            interrupted(window, device, audio)
+            # A failed device or lost receipt cannot authorize a hardware
+            # command. The worker distinguishes a confirmed unplug.
+            with suppress(OSError, sp.SubprocessError, RuntimeError, ValueError, KeyError):
+                device.silence()
+            if audio.removed(wait=True):
+                device.detached = True
             raise
-        window.show("stopping")
-        audio.clear_sends()
 
 
 @contextmanager
@@ -188,7 +169,7 @@ def inhibit_sleep():
     _, fds = bus.call_with_unix_fd_list_sync(
         "org.freedesktop.login1", "/org/freedesktop/login1",
         "org.freedesktop.login1.Manager", "Inhibit",
-        GLib.Variant("(ssss)", ("sleep:idle", "Open Apollo Console", "Audio active", "block")),
+        GLib.Variant("(ssss)", ("sleep", "Open Apollo Console", "Audio active", "block")),
         GLib.VariantType.new("(h)"), Gio.DBusCallFlags.NONE, 3000, None, None,
     )
     require(fds.get_length() == 1, "sleep inhibitor unavailable")
@@ -225,8 +206,7 @@ def connect(window, backend, runtime, options):
         if backend.used(runtime):
             window.show("detected", detail="power")
             return
-        device = Desktop(endpoints=backend.endpoints, pactl=options.pactl)
-        device.allow_fallback_changes = True
+        device = Desktop(endpoints=backend.endpoints, pactl=options.pactl, normal=True)
         try:
             device.preflight()
         except DesktopBusy:

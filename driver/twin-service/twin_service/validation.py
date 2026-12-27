@@ -315,18 +315,8 @@ def idle_periods(text):
     return generation == "1"
 
 
-def parked(text, live):
-    # MON level and mute remain visible while the knob controls HP or a preamp.
-    quiet_for_shutdown(text, live)
-    require(r"^monitor raw 0 mute 1 dim 0 mono 0$", text)
-    require(r"^altmon_select\s+0$", text)
-    for n in (1, 2):
-        require(rf"^input {n} line 1 phantom 0 gain [0-9]+ hiz1 0$", text)
-        require(rf"^switches {n} .* link 0$", text)
-
-
-def quiet_for_shutdown(text, live):
-    """After PCM closure, verify mute and routing without resetting physical controls."""
+def idle_panel(text, live):
+    """Validate cached panel readings and idle sends, preserving physical settings."""
 
     def fields(name, pattern, count=1):
         # Count all rows for the field, including malformed duplicates.
@@ -341,8 +331,8 @@ def quiet_for_shutdown(text, live):
     fields("selected_input", "[01]")
     fields("altmon_select", "[0-3]")
     fields("direct", "monitor off" if live else "monitor unknown")
-    (mon,) = fields(r"monitor[ \t]+raw", r"([0-9]{1,3}) mute 1 dim [01] mono [01]")
-    (hp,) = fields("headphone", r"raw ([0-9]{1,3}) talk 0")
+    (mon,) = fields(r"monitor[ \t]+raw", r"([0-9]{1,3}) mute [01] dim [01] mono [01]")
+    (hp,) = fields("headphone", r"raw ([0-9]{1,3}) talk [01]")
     need(max(int(mon[1]), int(hp[1])) <= 192, "invalid output level")
     fields("meter words", r"[0-9a-f]{8} [0-9a-f]{8}")
     switches = fields("switches", r"([12]) pad [01] lowcut [01] phase [01] link [01]", 2)

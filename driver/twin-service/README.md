@@ -8,10 +8,12 @@ For the per-user launcher and audio tools, see
 
 The [driver limits](../TWIN-MKII.md#duplex-mode) apply. This profile needs a
 single Twin MkII DUO on PCI, a translated IOMMU domain, the supported firmware
-revision, 48 kHz internal clock and the S/PDIF layout. Keep speakers off and
-headphones disconnected during startup and teardown. Start with MON muted at
-minimum, DIM, MONO, talkback and alternate monitoring off, both inputs set to
-unlinked LINE, 48 V off and the Hi-Z jack empty.
+revision, 48 kHz internal clock and the S/PDIF layout. The [desktop
+profile](../TWIN-MKII.md#desktop-session) preserves physical settings.
+The worker checks the panel format, transport and monitoring routes.
+It does not set levels, mute, change sources or enable phantom power.
+Keep sources quiet during cold startup. An analog strip can pass audio
+briefly before the DSP receives its zero monitor weights.
 
 ## One-time setup
 
@@ -72,11 +74,11 @@ conflict checks and never contacts systemd.
 The worker discovers the single UA PCI function from its kernel events. It
 requires vendor and device `1A00:0002`, subsystem `1A00:000D` and a matching
 full PCI slot. It rechecks these before loading the module with the selected
-slot and fixed desktop options, including `mkii_controls=1`. The kernel
+slot and fixed desktop options, including `mkii_controls=3`. The kernel
 checks the precise model, DSP ownership, firmware and cold boot words.
 
 One authenticated connection to `/run/open-apollo-twin.sock` receives
-`ready 1` and keeps the lease until teardown. Each line contains a single
+`ready 2` and keeps the lease until teardown. Each line contains a single
 verb and receives `ok` followed by a space and that verb. No operation
 accepts arguments. A rejected request closes the connection.
 
@@ -87,14 +89,14 @@ accepts arguments. A rejected request closes the connection.
 2. Send `isolate` to check the ALSA control, capture and playback nodes.
    It clears the desktop user's exact ACL wherever present, leaves private
    nodes alone and rejects unfamiliar permissions. `start` requires private
-   nodes, idle ALSA and a parked panel. It sends the ordered digests to
+   nodes, idle ALSA and a valid panel snapshot. It sends the ordered digests to
    the kernel gate.
 3. After the strips settle, `grant` checks the live DSPs and temporarily
    shares all three nodes with the entire desktop UID. The owner opens
    its handles and sends `revoke` within 15 seconds. Existing descriptors
    stay open, but the ACLs return to private. The raw device
    remains private. `ping` is valid after revocation.
-4. For normal shutdown, disable both direct sends, mute MON and close
+4. For normal shutdown, disable both direct sends and close
    **all ALSA handles, including control**, before `stop`. Send `remove`
    after the DSPs settle. The worker requires idle streams, confirmed
    controls, healthy transport

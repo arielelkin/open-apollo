@@ -35,7 +35,6 @@ class TestOwner(unittest.TestCase):
         self.device = MagicMock(left_muted=False)
         self.device.check.return_value = routes()
         self.backend.controls.return_value = nullcontext()
-        self.backend.shutdown_issue.return_value = None
 
     def watch(self, times):
         def discover():
@@ -88,11 +87,10 @@ class TestOwner(unittest.TestCase):
         lock.assert_called_once()
         self.backend.open.assert_not_called()
 
-    def test_both_defaults_optional_and_fallback_checks_continue_until_confirmation(self):
+    def test_both_defaults_optional_and_no_confirmation_on_stop(self):
         self.device.check.return_value = routes(False, False)
-        self.window.read.side_effect = ["up", "stop", None, "off"]
-        with patch.object(console, "time", Mock(monotonic=Mock(side_effect=[0, 0, 1, 3, 3]))):
-            console.run_session(self.window, self.device, self.backend)
+        self.window.read.side_effect = ["up", "stop"]
+        console.run_session(self.window, self.device, self.backend)
         self.backend.check_links.assert_called_once()
         self.device.pact.assert_not_called()
         first = self.window.show.call_args_list[0]
@@ -100,19 +98,18 @@ class TestOwner(unittest.TestCase):
         self.assertFalse(first.kwargs["output_selected"])
         self.assertFalse(first.kwargs["input_selected"])
         self.assertIsNone(first.kwargs["volume"])
-        self.assertEqual(self.device.check.call_count, 5)
+        self.assertEqual(self.window.read.call_count, 2)
+        self.window.show.assert_called_with("stopping")
         self.backend.clear_sends.assert_called_once()
         self.assertTrue(self.device.keep_defaults)
 
-    def test_unmute_during_confirmation_requires_a_new_confirmation(self):
-        self.window.read.side_effect = ["stop", "off", None, "off"]
-        self.backend.shutdown_issue.side_effect = [
-            None, "monitor_live", "monitor_live", None, None, None]
+    def test_lost_window_still_drains_controls_and_clears_sends(self):
+        self.window.read.side_effect = EOFError()
+        self.window.show.side_effect = [None, BrokenPipeError()]
         console.run_session(self.window, self.device, self.backend)
-        self.assertIn(call("finish", parked=False, detail="monitor_live"),
-                      self.window.show.call_args_list)
-        self.assertEqual(self.window.read.call_count, 4)
+        self.assertTrue(self.window.quitting)
         self.backend.clear_sends.assert_called_once()
+        self.device.silence.assert_not_called()
 
     def test_changed_defaults_do_not_move_streams_or_target_another_device(self):
         self.device.check.side_effect = [routes(), routes(False), routes(True, False)]
@@ -123,46 +120,64 @@ class TestOwner(unittest.TestCase):
         self.assertEqual(self.window.show.call_args.kwargs["volume"], 50)
         self.assertFalse(self.window.show.call_args.kwargs["input_selected"])
 
-    def test_amplified_sink_mutes_by_verified_index_and_recovers_without_auto_unmute(self):
+    def test_amplification_and_balance_follow_the_os_without_forcing_a_mute(self):
         self.device.published = {"sink": (4, "11", None)}
-        muted, lowered = routes(level=65537), routes()
-        muted["sink"]["muted"] = lowered["sink"]["muted"] = True
-        self.device.check.side_effect = [routes(level=65537), muted, lowered, lowered, routes()]
-        console.ready(self.window, self.device, 48000, "unmute")
-        status = self.window.show.call_args.kwargs
-        self.assertEqual(status["detail"], "sink_above")
-        self.assertIsNone(status["volume"])
+        state = routes()
+        state["sink"]["volume"] = [65536, 78643]
+        self.device.check.return_value = state
         console.ready(self.window, self.device, 48000)
-        self.assertTrue(self.window.show.call_args.kwargs["muted"])
-        self.device.pact.assert_called_once_with("set-sink-mute", 4, 1)
-        console.ready(self.window, self.device, 48000, "unmute")
-        self.device.pact.assert_called_with("set-sink-mute", 4, 0)
+        status = self.window.show.call_args.kwargs
+        self.assertEqual(status["volume"], 120)
+        self.assertEqual(status["output_volume"], [100, 120])
+        self.assertFalse(status["muted"])
+        self.device.pact.assert_not_called()
+        console.ready(self.window, self.device, 48000, "up")
+        self.device.pact.assert_called_once_with("set-sink-volume", 4, 65536, 78643)
+        console.ready(self.window, self.device, 48000, "down")
+        self.device.pact.assert_called_with("set-sink-volume", 4, 62259, 75366)
+        console.ready(self.window, self.device, 48000, "mute")
+        self.device.pact.assert_called_with("set-sink-mute", 4, 1)
 
-    def test_unconfirmed_amplified_sink_mute_is_fatal(self):
-        self.device.check.return_value = routes(level=70000)
-        with self.assertRaisesRegex(RuntimeError, "could not mute"):
-            console.ready(self.window, self.device, 48000)
+    def test_lost_route_silences_the_session_without_issuing_hardware_commands(self):
+        for removed in (True, False):
+            with self.subTest(removed=removed):
+                self.backend.removed.return_value = removed
+                self.device.check.side_effect = RuntimeError("lost desktop")
+                with self.assertRaisesRegex(RuntimeError, "lost desktop"):
+                    console.run_session(self.window, self.device, self.backend)
+                self.device.silence.assert_called_once()
+                self.device.silence.reset_mock()
+                if removed:
+                    self.assertTrue(self.device.detached)
+                self.device.detached = False
+                self.backend.clear_sends.assert_not_called()
+                self.window.read.assert_not_called()
 
-    def test_interrupt_guards_new_devices_and_does_not_mute_reused_apollo_name(self):
-        device = Desktop()
-        device.children = [Mock(), Mock()]
-        device.published["sink"] = (4, "11", None)
-        sink = dict(name=device.names["sink"], index=4, properties={"object.serial": "11"}, mute=False)
-        other = dict(name="usb", index=2, properties={"object.serial": "9"}, mute=False)
-        device.snapshot = Mock(side_effect=[
-            dict(sinks=[sink], sources=[]),
-            dict(sinks=[dict(sink, properties={"object.serial": "12"}), other], sources=[other])])
-        device.pact = Mock()
-        self.backend.removed.return_value = False
-        self.window.read.side_effect = [None, "off"]
-        console.interrupted(self.window, device, self.backend)
-        self.assertEqual(device.pact.call_args_list, [
-            call("set-sink-mute", 4, 1), call("set-sink-mute", 2, 1), call("set-source-mute", 2, 1)])
+    def test_unplug_while_clearing_sends_silences_routes_without_repeating_the_write(self):
+        self.window.read.return_value = "stop"
+        self.backend.clear_sends.side_effect = RuntimeError("lost readback")
+        self.backend.removed.return_value = True
+        with self.assertRaisesRegex(RuntimeError, "lost readback"):
+            console.run_session(self.window, self.device, self.backend)
+        self.backend.clear_sends.assert_called_once()
+        self.device.silence.assert_called_once()
+        self.backend.removed.assert_called_once_with(wait=True)
+        self.assertTrue(self.device.detached)
 
-    def test_stale_confirmation_does_not_apply_to_a_different_revision(self):
+    def test_stop_survives_volume_updates_but_not_reconnection(self):
         window = console.Window(Mock(stdin=io.BytesIO()))
-        window.show("finish", parked=False)
-        window.show("finish", parked=True)
-        window.buffer = b"desktop-1 off\ndesktop-2 off\n"
+        window.show("starting")
+        window.show("ready", volume=75)
+        window.show("ready", volume=80)
+        window.buffer = b"desktop-1 stop\ndesktop-2 stop\n"
+        self.assertEqual(window.read(), "stop")
+        window.show("starting")
         self.assertIsNone(window.read())
-        self.assertEqual(window.read(), "off")
+
+    def test_stale_desktop_request_does_not_apply_to_a_different_revision(self):
+        window = console.Window(Mock(stdin=io.BytesIO()))
+        window.show("ready", volume=75)
+        window.show("ready", volume=80)
+        window.buffer = b"desktop-1 up\ndesktop-2 stop\n"
+        self.assertIsNone(window.read())
+        self.assertEqual(window.read(), "stop")

@@ -35,7 +35,7 @@ class Protocol(Offline):
         commands = b"prepare\nload\nisolate\nstart\ngrant\nrevoke\nping\nping\nstop\nremove\n"
         sock = Stream(commands)
         self.device.serve(sock)
-        self.assertEqual(sock.replies, [b"ready 1\n", *[b"ok " + op for op in commands.splitlines(True)]])
+        self.assertEqual(sock.replies, [b"ready 2\n", *[b"ok " + op for op in commands.splitlines(True)]])
         self.assertEqual(sock.timeouts.count(15), 1)
         self.calls.gate.assert_has_calls([call("start"), call("stop")])
         self.calls.remove.assert_called_once_with()
