@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise the real Console, local supervisor and CLI on a synthetic panel."""
 import asyncio
+import errno
 import json
 import os
 from pathlib import Path
@@ -375,6 +376,15 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 "click @140,104", "controls idle", "fill @140,104 17,22,28",
             ]
         elif desktop3:
+            # The owner declines one stale edit and immediately grants
+            # another. The result and the new controls must coexist.
+            write = session.write
+
+            def refuse_once(change):
+                session.write = write
+                raise OSError(errno.ESTALE, "stale snapshot")
+
+            session.write = refuse_once
             # Reproduce the two reported lockouts. MON is muted at -37 dB
             # and HP is already above the old ceiling with the knob on MON.
             source.state = (118, True)
@@ -384,11 +394,14 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
             lines += [
                 "await controls ready", "await monitor true false -37.0 dB", "text -11.0 dB",
                 "notext Max", "notext Up to", "notext Device limit", "hits panel- 15",
+                "wheel @700,190 -1", "await controls ready", "text Change declined",
+                "monitor true false -37.0 dB", "hits panel- 15",
                 # GainC zero is a readback below the first writable gain.
                 # Neither downward motion nor a horizontal drag may raise it.
                 "wheel @350,170 -1", "hits panel- 15", "text 0 dB",
                 "drag @350,170 20 0", "hits panel- 15", "text 0 dB",
                 "wheel @350,170 1", "await controls ready", "text 10 dB",
+                "notext Change declined",
                 # The last knob gets arrow keys even after its grant rotates.
                 # A click alone only selects it. Hardware focus stays on MON.
                 "key up", "await controls ready", "text 11 dB",

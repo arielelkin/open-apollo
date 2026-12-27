@@ -492,7 +492,7 @@ impl Driver {
             "controls" => {
                 let panel = crate::panel::observer(&*self.model).ok_or("expected a mixer panel")?;
                 let ok = match arg(0)? {
-                    "ready" => panel.panel_monitor_status() == Some("Mixer ready"),
+                    "ready" => panel.panel_controls_ready(),
                     "pending" => panel.panel_change_pending(),
                     "idle" => !panel.panel_change_pending(),
                     _ => return Err("expected controls ready, idle or pending".into()),

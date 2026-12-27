@@ -150,6 +150,9 @@ pub(crate) struct Client {
     ended: bool,
     drag: Option<(ControlId, u8)>,
     consumed: Option<(String, Receipt)>,
+    // The observer can deliver the next grant before the socket receipt.
+    // Keep the result visible independently of control availability.
+    notice: Option<(Instant, &'static str)>,
     // For paint only. No tokens or command targets survive in this list.
     recent: Option<(Instant, Vec<PanelControl>)>,
 }
@@ -159,7 +162,7 @@ impl EngineMixer {
         if cfg!(target_os = "linux") && self.panel_only {
             self.monitor_client = socket.filter(|p| p.is_absolute()).map(|socket| Client {
                 socket, generation: None, desktop_session: None, pending: None, verified: None,
-                failed: false, ended: false, drag: None, consumed: None, recent: None,
+                failed: false, ended: false, drag: None, consumed: None, notice: None, recent: None,
             });
         }
         self
@@ -230,6 +233,10 @@ impl EngineMixer {
         self.monitor_client.as_ref().is_some_and(|client| client.pending.is_some())
     }
 
+    pub fn panel_controls_ready(&self) -> bool {
+        self.panel_live() && !self.panel_change_pending() && self.has_runtime_control()
+    }
+
     /// Keep a normal control's colour while the owner withdraws the whole
     /// panel for a single edit. Only panel_control() returns an actionable id.
     pub fn panel_was_enabled(&self, kind: PanelControl) -> bool {
@@ -249,12 +256,10 @@ impl EngineMixer {
                 "Controls unavailable"
             } else if client.pending.is_some() {
                 "Checking readback…"
+            } else if let Some((_, message)) = client.notice {
+                message
             } else if self.has_runtime_control() {
                 "Mixer ready"
-            } else if matches!(client.consumed, Some((_, Receipt::Changed))) {
-                "Setting changed again"
-            } else if matches!(client.consumed, Some((_, Receipt::Declined))) {
-                "Change declined"
             } else {
                 "Hardware read only"
             });
@@ -307,6 +312,7 @@ impl EngineMixer {
             return;
         }
         client.consumed = None;
+        client.notice = None;
         client.recent = painted.map(|keys| (start, keys));
         client.generation = self.store.connection().map(|c| c.generation());
         client.pending = Some(Pending { offer, start, result, received: false, preview_grant });
@@ -365,6 +371,7 @@ impl Client {
         self.ended = false;
         self.verified = None;
         self.consumed = None;
+        self.notice = None;
         self.recent = None;
         self.drag = None;
         true
@@ -375,7 +382,8 @@ impl Client {
         // No pending gesture may survive a receipt, including a held
         // pointer or a wheel burst whose end timer has not yet fired.
         if changed { self.drag = None; }
-        changed
+        let expired = self.notice.take_if(|(at, _)| at.elapsed() >= Duration::from_secs(2));
+        changed || expired.is_some()
     }
 
     fn poll_receipt(&mut self, live: Option<(u8, bool)>, generation: Option<u64>, confirmed: bool) -> bool {
@@ -406,6 +414,11 @@ impl Client {
                     // A fresh user gesture with a new token is required. Never retry.
                     self.consumed = p.offer.message.split_once(' ')
                         .map(|(token, _)| (token.to_owned(), receipt));
+                    self.notice = Some((Instant::now(), if receipt == Receipt::Changed {
+                        "Setting changed again"
+                    } else {
+                        "Change declined"
+                    }));
                     self.pending = None;
                     return true;
                 }
@@ -468,7 +481,8 @@ mod tests {
         let offer = parse("0123456789abcdef0123456789abcdef 148 0 136 0", (148, false)).unwrap();
         let request = Pending { offer, start: Instant::now(), result, received: false, preview_grant: None };
         (Client { socket: PathBuf::new(), generation: Some(5), desktop_session: None, pending: Some(request),
-                  verified: None, failed: false, ended: false, drag: None, consumed: None, recent: None }, sender)
+                  verified: None, failed: false, ended: false, drag: None, consumed: None,
+                  notice: None, recent: None }, sender)
     }
 
     #[test]
@@ -596,6 +610,13 @@ mod tests {
         assert!(client.poll(Some((148, false)), Some(5), false));
         assert!(!client.failed && !client.ended && client.pending.is_none());
         assert_eq!(client.consumed, Some((message[..32].to_owned(), Receipt::Declined)));
+        let (at, message) = client.notice.as_mut().unwrap();
+        assert_eq!(*message, "Change declined");
+        *at -= Duration::from_secs(3);
+        client.drag = Some((ControlId { strip: "panel-hp".into(), control: Control::MonitorLevel }, 90));
+        assert!(client.poll(Some((148, false)), Some(5), false));
+        assert!(client.notice.is_none() && client.consumed.is_some() && client.drag.is_some());
+        assert!(!client.poll(Some((148, false)), Some(5), false));
     }
 
     #[test]
@@ -609,6 +630,7 @@ mod tests {
             assert!(client.poll(Some((120, false)), Some(5), false));
             assert!(client.pending.is_none() && client.verified.is_none());
             assert_eq!(client.failed, !desktop3);
+            assert_eq!(client.notice.map(|(_, msg)| msg), desktop3.then_some("Setting changed again"));
             assert_eq!(client.consumed.map(|(_, reply)| reply), desktop3.then_some(Receipt::Changed));
         }
         let (mut client, sender) = pending();
