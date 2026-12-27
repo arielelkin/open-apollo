@@ -309,16 +309,32 @@ async def desktop(record, *, interrupted=False):
                 await gui.wait()
 
 
-async def runtime_console(*, desktop, bench, managed=False, desktop3=False):
+async def runtime_console(*, desktop, bench, managed=False, desktop3=False, source_switch=False):
     """Use the same panel and local socket as a session owner, without hardware."""
     async with running(runtime=True, bench=bench, bench_inputs=bench, managed=managed,
-                       desktop3=desktop3) as (session, source, port):
+                       desktop3=desktop3, source_switch=source_switch) as (session, source, port):
         folder = session.path.parent
         script = folder / "controls.drive"
         lines = ["await text Input monitoring", "notext Hardware knob", "notext OFF", "notext MON >", "text MON UNMUTE",
                  "text Stereo link", "text 48V", "notext Mic 48", "notext Lower only",
                  "text Speakers / ALT Main"]
-        if desktop3:
+        if source_switch:
+            source.applied = dict(hp1_level_raw=0, hp1_level_tapered=0.)
+            session.observer.refresh_panel()
+            lines += [
+                "await text Mixer ready", "await hits panel- 17", "notext MIC",
+                # Only one source can switch to MIC. The opposite channel
+                # stays on LINE, with its normal controls available.
+                "click @180,104", "await text MIC", "await text Mixer ready", "hits panel- 13",
+                "click @400,104", "notext Checking", "text LINE",
+                "click @180,104", "await hits panel- 17", "notext MIC",
+                "click @400,104", "await text MIC", "await text Mixer ready", "hits panel- 13",
+                "click @400,104", "await hits panel- 17", "notext MIC",
+                # A nonzero HP level withdraws only the two source grants.
+                "wheel @815,190 1", "await hits panel- 15", "text -95.5 dB",
+                "click @180,104", "notext Checking", "notext MIC",
+            ]
+        elif desktop3:
             # Reproduce the two reported lockouts. MON is muted at -37 dB
             # and HP is already above the old ceiling with the knob on MON.
             source.state = (118, True)
@@ -591,7 +607,11 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False):
                     source.line_ceiling = (38, 10)
                     source.applied = dict(source.current, preamp_1_gain=10)
             assert await asyncio.wait_for(gui.wait(), 30) == 0
-            if desktop3:
+            if source_switch:
+                assert source.state == (0, True) and source.direct == "off" and not session.invalid
+                assert source.current["hp1_level_raw"] == 1
+                assert all(source.current[f"preamp_{i}_micline"] for i in range(2))
+            elif desktop3:
                 assert source.state == (166, True) and source.direct == "input2" and not session.invalid
                 assert not source.current["monitor_dim"] and source.current["monitor_mono"]
                 assert source.current["hp1_level_raw"] == 192 and source.current["preamp_0_gain"] == 65
@@ -627,6 +647,9 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False):
 @unittest.skipUnless(sys.platform.startswith("linux") and CONSOLE and os.getuid() != 0,
                      "set OA_TEST_UACONSOLE to the built Linux Console as a desktop user")
 class MonitorConsole(unittest.TestCase):
+    def test_desktop_source_selection_on_each_channel(self):
+        asyncio.run(runtime_console(desktop=True, bench=False, managed=True, desktop3=True, source_switch=True))
+
     def test_normal_desktop_controls_at_actual_listening_levels(self):
         asyncio.run(runtime_console(desktop=True, bench=False, managed=True, desktop3=True))
 

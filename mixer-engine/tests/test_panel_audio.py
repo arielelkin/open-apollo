@@ -698,6 +698,8 @@ def test_device_checks(tmp_path, monkeypatch):
     modes = tmp_path / "mkii_controls"
     legacy = SimpleNamespace(desktop3=False)
     normal = SimpleNamespace(desktop3=True, bench=False)
+    switch = tmp_path / "mkii_source_switch"
+    switch.write_text("Y\n")
     modes.write_text("1")
     assert audio.device_config(observer, 5) == config
     assert audio.device_config(observer, 5, controls=legacy) == config
@@ -713,11 +715,18 @@ def test_device_checks(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="mkii_controls"):
         audio.device_config(observer, 5, controls=legacy)
     assert audio.device_config(observer, 5, True, legacy) == config
+    assert not hasattr(legacy, "source_switch")
     with pytest.raises(ValueError, match="mkii_controls"):
         audio.device_config(observer, 5, controls=normal)
     modes.write_text("3")
     observer.last_panel.update(monitor_level_raw=192, monitor_mute=False, monitor_dim=True)
+    for flag in (b"Y\n", b"N\n", b"y", b"1", b"Y Y", b" Y", b"Y\nN", b"\xff", b"Y"):
+        switch.write_bytes(flag)
+        assert audio.device_config(observer, 5, controls=normal) == config
+        assert normal.source_switch is (flag in (b"Y", b"Y\n"))
+    switch.unlink()
     assert audio.device_config(observer, 5, controls=normal) == config
+    assert not normal.source_switch
     for controls in (None, legacy):
         with pytest.raises(ValueError, match="mkii_controls"):
             audio.device_config(observer, 5, controls=controls)

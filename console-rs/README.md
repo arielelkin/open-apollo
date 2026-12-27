@@ -83,9 +83,12 @@ takes effect on unmute. The output controls do not set a maximum listening
 level. **MUTE** on MON leaves the headphone output active.
 
 Each eligible unlinked LINE input has separate gain (10–65 dB), low cut
-and polarity controls. Source selection, 48V, pad, stereo link, talkback
-and speaker selection follow the device. Changing a setting during a drag
-can cancel the pending edit. Console never repeats a stale command.
+and polarity controls. The source name follows the device. It becomes a
+button only when the owner grants a [MIC/LINE change](../driver/TWIN-MKII.md#micline-selection).
+This option is off by default and awaits hardware verification. 48V, pad,
+stereo link, talkback and speaker selection follow the device. Changing a
+setting during a drag can cancel the edit. Console never repeats a stale
+command.
 
 In the bench session keep the physical knob on MON. The owner can offer
 headphone adjustment with MON muted at minimum or playing stereo at

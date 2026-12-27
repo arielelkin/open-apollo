@@ -67,7 +67,7 @@ async def wait(fn):
 
 @asynccontextmanager
 async def running(*, direct=False, runtime=False, bench=False, bench_inputs=False, managed=False,
-                  desktop3=False):
+                  desktop3=False, source_switch=False):
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp).resolve()
         source = Panel()
@@ -80,6 +80,7 @@ async def running(*, direct=False, runtime=False, bench=False, bench_inputs=Fals
                    mon.MonitorSession(observer, path, direct=direct))
         async with control as session:
             if runtime:
+                session.source_switch = desktop3 and source_switch
                 permission = None
                 if managed:
                     source.line_ceiling = (39, 39)

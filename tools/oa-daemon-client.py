@@ -11,7 +11,7 @@
     oa-daemon-client.py input 1 gain 38            LINE or attended MIC gain in whole dB
     oa-daemon-client.py input 1 hpf on             LINE low cut
     oa-daemon-client.py input 2 phase on           invert LINE polarity
-    oa-daemon-client.py input 1 source mic         attended bench MIC/LINE switch
+    oa-daemon-client.py input 1 source mic         MIC/LINE switch when granted
     oa-daemon-client.py input 1 pad on             attended bench MIC pad
     oa-daemon-client.py input 1 link on            attended bench physical input pair
     oa-daemon-client.py monitor --socket PATH level DB   accept a supervised MON level

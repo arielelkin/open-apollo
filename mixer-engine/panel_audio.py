@@ -164,6 +164,13 @@ def device_config(observer, card, h5=False, controls=None):
     require_access(card, proc)
     require_fresh(observer.source)
     validate_panel(observer.last_panel, initial=True, desktop=desktop3, controls=controls if desktop3 else None)
+    if desktop3:
+        # Optional, read-only driver opt-in. Older mode 3 drivers have
+        # no such parameter and must keep their existing controls.
+        try:
+            controls.source_switch = PARAMETER.with_name("mkii_source_switch").read_bytes() in (b"Y", b"Y\n")
+        except OSError:
+            controls.source_switch = False
     return config
 
 

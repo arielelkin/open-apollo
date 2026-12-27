@@ -165,7 +165,7 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
     if hp_max.is_some() && !hp { return None; }
     let bench_inputs = link || mic_line.is_some() || mic_pad.is_some();
     if normal {
-        if bench_inputs || hp_max.is_some() || limits != [None; 2] { return None; }
+        if link || mic_pad.is_some() || hp_max.is_some() || limits != [None; 2] { return None; }
         return Some(Grant { token, key: matched?, policy: Policy::Desktop, mic_gain: false, hp_max, line_max: None });
     }
     // Both ceilings identify a desktop LINE grant, even for a standalone
@@ -450,12 +450,15 @@ impl EngineMixer {
         let grant = capability(text, kind, self.desktop.is_some())?;
         if client.consumed.as_ref().is_some_and(|(token, _)| token == grant.token) { return None; }
         let focus = self.panel_value("/devices/0/FrontPanelFocus")?.as_str()?;
+        // A desktop source change shares the parked preamp checks with
+        // the attended path. All other desktop controls remain independent.
         let bench = grant.policy == Policy::Bench;
-        if !valid_focus(focus, bench) { return None; }
+        let relay = matches!(kind, MicLine(_));
+        if !valid_focus(focus, bench || relay) { return None; }
         let current = kind.value(self)?;
         // The normal owner offers only controls available on the current
         // source. In particular a LINE edit does not depend on either output.
-        if grant.policy == Policy::Desktop || matches!(kind, InputMonitoring(_) | InputMute(_)) {
+        if (grant.policy == Policy::Desktop && !relay) || matches!(kind, InputMonitoring(_) | InputMute(_)) {
             return (!bench).then(|| RuntimeControl {
                 id: kind.id(&grant, focus, current), current, attenuate_only: false, grant,
             });
@@ -487,7 +490,7 @@ impl EngineMixer {
                 active == 0 && grant.line_position(inputs, kind, (raw, muted), HP.value(self)?)
             }
             Gain(_) if grant.mic_gain => parked && active == 0 && HP.value(self)? == 0,
-            MicLine(_) | MicPad(_) | Link => parked && active == 0 && bench
+            MicLine(_) | MicPad(_) | Link => parked && active == 0 && (bench || relay)
                 && HP.value(self)? == 0,
             _ => parked,
         };
@@ -602,7 +605,7 @@ impl EngineMixer {
 mod tests {
     use super::*;
     #[test]
-    fn normal_panel_has_full_travel_without_bench_source_writes() {
+    fn normal_panel_uses_only_explicit_desktop_grants() {
         let nonce = "0123456789abcdef0123456789abcdef";
         let names = "level mute hp dim mono direct2 gain1 hpf1 phase1 monitor1 imute1";
         let text = format!("{nonce} desktop3 {names}");
@@ -611,7 +614,12 @@ mod tests {
                 let allowed = names.split(' ').any(|name| name == key);
                 assert_eq!(capability(&text, kind, desktop).is_some(), allowed, "{kind:?}");
             }
-            for bad in ["hpmax148", "line1max47 line2max47", "level", "micline2", "link", "micpad1", "desktop3"] {
+            let sources = format!("{text} micline2 micline1");
+            for i in [0, 1] {
+                assert_eq!(capability(&sources, MicLine(i), desktop).unwrap().policy, Policy::Desktop);
+            }
+            assert!(capability(&format!("{sources} micline1"), MicLine(0), desktop).is_none());
+            for bad in ["hpmax148", "line1max47 line2max47", "level", "link", "micpad1", "desktop3"] {
                 assert!(capability(&format!("{text} {bad}"), Level, desktop).is_none());
             }
             for kind in [Level, HP] {

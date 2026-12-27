@@ -87,8 +87,16 @@ The offer carries a `desktop3` tag after the identifier. The levels are
 independent from −96 to 0 dB. The desktop can set MON while muted.
 Each eligible LINE input accepts gain from 10 to 65 dB, low cut and
 polarity, independent of the other input or the physical knob selection.
-Source selection, MIC gain, phantom, pad, link, ALT and talkback remain
-hardware operations. Do not mix software versions across this boundary.
+MIC gain, phantom, pad, link, ALT and talkback remain hardware operations.
+
+The [source selector](../driver/TWIN-MKII.md#micline-selection) is disabled
+by default. With the driver option enabled, a parked panel can offer
+`micline1` or `micline2` in the same `desktop3` grant. The Console source
+button and CLI commands such as `input 1 source mic` and
+`input 1 source line` use the same operation. The owner checks the whole
+panel, including both stored phantom flags. Only an exact confirmation
+counts. Never repeat an unconfirmed change. Switching and its effect on
+the recorded signal still require physical validation.
 
 Use a private directory owned by the desktop user, mode 0700. The socket
 is mode 0600. A pre-existing socket blocks startup. After preparing the

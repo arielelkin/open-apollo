@@ -11,7 +11,7 @@ DESKTOP_ENDPOINTS = {
 }
 
 BACKEND = "twin-mkii-v1"
-CONTROL_FIELDS = ("DeviceTypeID,PanelMonitorOffer,PanelControls,FrontPanelFocus,"
+CONTROL_FIELDS = ("DeviceTypeID,PanelMonitorOffer,PanelControls,FrontPanelFocus,AltMonSelection,"
                   "CRMonitorLevel,Mute,DimOn,MixToMono,Gain,LowCut,Phase,DirectMonitor,"
                   "InputMonitoring,MonitorMute,IOType,Stereo,48V,Pad,HiZ")
 
@@ -46,7 +46,8 @@ def input_key(op, channel):
 MIX_KEYS = {input_key(op, n) for op in MIX for n in (1, 2)}
 KEYS = set(OUTPUTS) | MIX_KEYS | {input_key(op, n) for op in INPUTS for n in (1, 2)}
 LINE_KEYS = {input_key(op, n) for op in ("gain", "hpf", "phase") for n in (1, 2)}
-DESKTOP_KEYS = set(OUTPUTS) | MIX_KEYS | LINE_KEYS | {"direct1", "direct2"}
+SOURCE_KEYS = {input_key("source", n) for n in (1, 2)}
+DESKTOP_KEYS = set(OUTPUTS) | MIX_KEYS | LINE_KEYS | SOURCE_KEYS | {"direct1", "direct2"}
 
 
 def grants(value):
@@ -192,6 +193,40 @@ def check_panel_route(tree, op, channel, line_max, focus, names):
             raise ValueError("link requires two matching LINE inputs")
     elif links[0]:
         raise ValueError("input pair must be unlinked")
+    return settings
+
+
+def desktop_source_state(tree, channel):
+    """Validate all fixed relay conditions and retain the other input settings."""
+    focus = readback(tree, "/devices/0/FrontPanelFocus")
+    alt = readback(tree, "/devices/0/AltMonSelection")
+    if focus != "monitor" or type(alt) is not int or alt != 0:
+        raise ValueError("select MON with ALT off for a source change")
+    settings = check_panel_route(tree, "source", channel, {}, focus, ())
+    return readback(tree, PAIR[channel - 1] + "/IOType"), settings
+
+
+def source_snapshot(conn, args, tag):
+    # Talkback is a root property. Fetch it in the same generation as
+    # both inputs and outputs, before and after the local transaction.
+    fields = "TalkbackOn,PanelReadOnly,DeviceOnline," + CONTROL_FIELDS
+    conn.send(f"get /?recursive=1&func_id={tag}&propfilter=" + fields)
+    for msg in conn.messages(None, args.timeout):
+        if not isinstance(msg, dict) or msg.get("path") != "/":
+            continue
+        params = msg.get("parameters")
+        if not isinstance(params, dict) or type(params.get("func_id")) is not int or params["func_id"] != tag:
+            continue
+        root = msg["data"]
+        if "error" in msg or readback(root, "TalkbackOn") is not False:
+            raise ValueError("source change requires talkback off")
+        tree = root["children"]["devices"]["children"]["0"]
+        props = tree["properties"]
+        if (supports(props, "PanelControls") and props["PanelReadOnly"]["value"] is True
+                and props["DeviceOnline"]["value"] is True):
+            return tree
+        break
+    raise ValueError("missing source readback")
 
 
 def monitor_mix(tree, channel):
@@ -250,6 +285,8 @@ def panel_target(tree, args, hp_max=0, line_max=None, names=(), desktop3=False):
         raise ValueError("unknown physical focus")
     if desktop3 and key in LINE_KEYS:
         check_desktop_line(tree, args.input)
+    if desktop3 and key in SOURCE_KEYS:
+        desktop_source_state(tree, args.input)
     if not desktop3 and op == "direct":
         if (level != -96 or readback(tree, mon + "/Mute") is not True
                 or readback(tree, mon + "/DimOn") is not False or readback(tree, mon + "/MixToMono") is not False):
@@ -311,6 +348,12 @@ def runtime_request(conn, tree, args, accept_offer, direct_label):
         if key not in names:
             raise ValueError(f"{key} unavailable in this panel state")
         args.allow_changed = desktop3 and (key in OUTPUTS or key in LINE_KEYS)
+        source = desktop3 and key in SOURCE_KEYS
+        if source:
+            before = source_snapshot(conn, args, 2)
+            if before != tree:
+                raise ValueError("panel or source grant changed")
+            _, settings = desktop_source_state(before, args.input)
     except (ValueError, KeyError, TypeError, AttributeError) as error:
         print(f"No change sent ({error})", file=sys.stderr)
         return 1
@@ -318,6 +361,20 @@ def runtime_request(conn, tree, args, accept_offer, direct_label):
         return 1
     # The receipt is bound to the exact local operation. Also require a
     # tagged native readback from the same observer connection.
+    if source:
+        try:
+            after = source_snapshot(conn, args, 3)
+            updated = after["properties"]["PanelControls"]
+            fresh, keys, _, _, mode3 = _parse_grant(updated["value"])
+            if (mode3 and fresh != nonce and key in keys
+                    and updated.get("panel_socket") == prop.get("panel_socket") and
+                    desktop_source_state(after, args.input) == (expected, settings)):
+                print(f"Panel confirmed {key} {args.value}")
+                return 0
+        except (KeyError, ValueError, TypeError, AttributeError):
+            pass
+        print("Panel readback changed or missing. Check the hardware. Do not retry.", file=sys.stderr)
+        return 1
     if key in MIX_KEYS:
         conn.send(f"get {path}?recursive=1&func_id=2&propfilter=InputMonitoring,MonitorMute,DirectMonitor")
     elif key == "link":
@@ -388,13 +445,17 @@ def add_controls(sub):
                          description="Desktop MON and HP each accept −96 to 0 dB in half dB increments. "
                                      "Legacy and bench sessions have additional limits. "
                                      "MON mute does not silence HP.")
-    inp = sub.add_parser("input", help="local input monitoring, LINE and bench preamp controls",
+    inp = sub.add_parser("input", help="local input monitoring, source and preamp controls",
                          description="Monitor sends this input to the mix. Mute silences that send "
                                      "without changing monitoring or recording. "
                                      "On an unlinked LINE input, set gain (10 to 65 dB in whole dB), "
                                      "switch low cut (hpf) or invert polarity (phase). "
                                      "Legacy and bench sessions have additional limits. "
-                                     "Source, MIC gain, MIC pad and physical pair link require an attended "
+                                     "MIC/LINE switching is off by default on desktop. It requires a source "
+                                     "grant, MON selected and muted at minimum, HP at minimum, sends, DIM, "
+                                     "MONO, ALT, talkback, Hi-Z, link and both stored 48V settings off, "
+                                     "both gains at 10 to 47 dB and the other input on LINE. "
+                                     "MIC gain, MIC pad and physical pair link require an attended "
                                      "bench grant with MON selected. Either input number controls the same link.")
     inp.add_argument("input", type=int, choices=(1, 2))
     for control, options, value_help in (

@@ -14,6 +14,119 @@ from panel_fixture import Panel, cli, running, wait
 from test_panel_monitor import request, unprivileged
 
 
+def test_desktop3_source_only_when_parked_and_opted_in():
+    state = dict(Panel().poll()[0], monitor_level_raw=0, monitor_mute=True,
+                 hp1_level_raw=0, preamp_0_gain=10, preamp_1_gain=47, preamp_0_pad=True)
+    original = control.desktop_options(state)
+    assert not set(original).intersection(control.SOURCE_KEYS)
+    assert control.desktop_options(state, source_switch="N") == original
+    assert control.desktop_options(state, source_switch=True) == original + control.SOURCE_KEYS
+    for n in (1, 2):
+        key = f"micline{n}"
+        change = control.Change(key, 0, 1, 1, desktop3=True, source_switch=True)
+        assert control.Change(key, 0, 1, 1, desktop3=True).expected(state) is None
+        mic = dict(state, **{f"preamp_{n-1}_micline": False})
+        assert change.expected(state) == mic and change.expected(mic) is None
+        assert control.desktop_options(mic, source_switch=True) == control.desktop_options(mic) + (key,)
+        assert control.Change(key, 1, 1, 1, desktop3=True, source_switch=True).expected(mic) == state
+        for bad in (dict(monitor_mute=False), dict(monitor_level_raw=1), dict(hp1_level_raw=1),
+                    dict(monitor_dim=True), dict(monitor_mono=True), dict(altmon_selection=1),
+                    dict(talkback_active=True), dict(preamp_0_hiz=True), dict(direct_monitor="input2"),
+                    dict(front_panel_focus="headphone"), dict(front_panel_focus="unset"),
+                    dict(preamp_0_48v=True), dict(preamp_1_48v=True), dict(preamp_0_link=True),
+                    dict(preamp_1_link=True), dict(preamp_0_gain=0), dict(preamp_1_gain=48),
+                    dict(preamp_0_gain=10.5), dict(preamp_0_micline=False, preamp_1_micline=False)):
+            panel = dict(state, **bad)
+            assert control.desktop_options(panel, source_switch=True) == control.desktop_options(panel)
+            assert change.expected(panel) is None
+
+
+@unprivileged
+def test_desktop3_independent_source_roundtrip():
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=True, source_switch=True) as (
+                session, source, port):
+            assert "micline1" not in session.options
+            assert (await cli(session, port, "hp", "-96"))[0] == 0
+            for op in ("mute", "monitor"):
+                assert (await cli(session, port, "--socket", session.path, "1",
+                                  op, "on", verb="input"))[0] == 0
+            # A muted mixer choice is silent. The measured send is authoritative.
+            assert source.direct == "off"
+            parked = source.current.copy()
+            session.write = Mock(wraps=source.write)
+
+            async def select(channel, value, *, ok=True):
+                result = await cli(session, port, "--socket", session.path, str(channel),
+                                   "source", value, verb="input")
+                assert result[0] == (0 if ok else 1), result
+
+            for n in (1, 2):
+                assert set(control.SOURCE_KEYS) <= set(session.options)
+                stale = f"{session.nonce} micline{n} 0\n".encode()
+                await select(n, "mic")
+                assert source.current == dict(parked, **{f"preamp_{n-1}_micline": False})
+                assert f"micline{n}" in session.options and f"micline{3-n}" not in session.options
+                assert f"gain{3-n}" in session.options
+                assert not {f"gain{n}", f"hpf{n}", f"phase{n}", "micpad1", "micpad2", "link"} & set(session.options)
+                await select(n, "mic", ok=False)
+                await select(3-n, "mic", ok=False)
+                await select(n, "line")
+                assert await request(session.path, stale) == b"declined " + stale
+                assert source.current == parked and not session.invalid
+                assert not session.permitted(session.write.call_args_list[-2].args[0])
+            assert session.write.call_count == 4
+    asyncio.run(run())
+
+
+@unprivileged
+@pytest.mark.parametrize("case", ["queued", "before", "after", "reverted"])
+def test_desktop3_source_requires_exact_panel_through_confirmation(case):
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=True, source_switch=True) as (
+                session, source, port):
+            source.applied = dict(source.current, hp1_level_raw=0, hp1_level_tapered=0.)
+            session.observer.refresh_panel()
+            loop = asyncio.get_running_loop()
+            writes = []
+
+            def write(change):
+                async def simulate():
+                    assert session.permitted(change)
+                    if case in ("queued", "before"):
+                        source.applied["preamp_1_gain"] = 38
+                        session.observer.refresh_panel()
+                        source.applied["preamp_1_gain"] = 39
+                        session.observer.refresh_panel()
+                        assert not session.permitted(change)
+                    if case == "queued":
+                        return
+                    writes.append(change)
+                    source.write(change)
+                    session.observer.refresh_panel()
+                    if case in ("after", "reverted"):
+                        source.applied["preamp_0_micline" if case == "reverted" else "preamp_1_pad"] = True
+                        session.observer.refresh_panel()
+                        source.applied.update(session.target)
+                        session.observer.refresh_panel()
+
+                asyncio.run_coroutine_threadsafe(simulate(), loop).result(timeout=2)
+                if case == "queued":
+                    raise OSError(errno.ESTALE, "panel moved")
+
+            session.write = write
+            line = f"{session.nonce} micline1 0\n".encode()
+            response = await request(session.path, line)
+            if case == "queued":
+                assert response == b"declined " + line and not session.invalid and not writes
+                await wait(lambda: session.nonce)
+                assert await request(session.path, line) == b"declined " + line
+            else:
+                assert len(writes) == 1 and not response and session.invalid and not session.nonce
+                assert not session.superseded
+    asyncio.run(run())
+
+
 def test_desktop3_native_ranges_and_independent_line_inputs():
     state = dict(Panel().poll()[0], monitor_dim=True, monitor_mono=True, monitor_mute=True,
                  monitor_level_raw=192, monitor_level_tapered=1., direct_monitor="on",

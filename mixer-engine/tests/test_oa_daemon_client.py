@@ -5,6 +5,7 @@ import json
 import socket
 import threading
 from contextlib import nullcontext
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -417,7 +418,8 @@ def control_map(grant, *, focus="monitor", hp=-96, mon=-96, mute=True, sources=(
         }
     outputs = {"4": {"properties": fields(CRMonitorLevel=mon, Mute=mute, DimOn=False, MixToMono=False)},
                "8": {"properties": fields(CRMonitorLevel=hp)}}
-    props = fields(FrontPanelFocus=focus, DirectMonitor="off", PanelReadOnly=True, DeviceOnline=True)
+    props = fields(FrontPanelFocus=focus, DirectMonitor="off", AltMonSelection=0,
+                   PanelReadOnly=True, DeviceOnline=True)
     props["DeviceTypeID"] = {"value": "Apollo Twin MkII"}
     props["PanelControls"] = {"panel_control": True, "value": f"{TOKEN} {grant}"}
     return {"properties": props, "children": {"inputs": {"children": inputs},
@@ -471,7 +473,8 @@ def first_input_and_monitor_fields(tree):
 
 @pytest.mark.parametrize("names", [
     "desktop3", "mute desktop3", "desktop3 desktop3 mute", "desktop3 hp hpmax148",
-    "desktop3 gain1 line1max39 line2max39", "desktop3 hp hp", "desktop3 micline1",
+    "desktop3 gain1 line1max39 line2max39", "desktop3 hp hp", "desktop3 micline1 micline1",
+    "desktop3 micline3", "desktop3 micline2 hpmax12", "desktop3 micline1 line1max39 line2max39",
     "desktop3 micpad2", "desktop3 link", "desktop3 level ", "desktop3 mono unknown",
     "hp hp", "hp link link", "hp micpad1 micpad1", "hp pad1", "hp micline3", "hp unknown",
     "hpmax1", "mute hpmax1", "hp hpmax", "hp hpmax0", "hp hpmax01", "hp hpmax149", "hp hpmax1.0",
@@ -521,6 +524,100 @@ def test_desktop3_gain_never_expands_bench_grants(client, monkeypatch):
     tree = control_map("desktop3 gain1", gains=(47, 39))
     first_input_and_monitor_fields(tree)["HiZ"]["value"] = True
     assert control_command(client, monkeypatch, tree, "input 1 gain 48")[:2] == (1, [])
+
+
+@pytest.mark.parametrize("changes", [
+    dict(focus="input1"), dict(hp=-95.5), dict(mon=-95.5), dict(mute=False),
+    dict(linked=(True, True)), dict(linked=(True, False)), dict(sources=("Line", "Mic")),
+    dict(sources=("Mic", "Line")), dict(gains=(0, 39)), dict(gains=(39, 48)),
+])
+def test_desktop3_source_checks_parked_pair(client, monkeypatch, changes):
+    tree = control_map("desktop3 micline1 micline2", **changes)
+    for cmd in ("input 1 source mic", "input 2 source mic"):
+        status, writes, reads = control_command(client, monkeypatch, tree, cmd)
+        # Reject the first sample, before even requesting a second snapshot.
+        assert (status, writes, len(reads)) == (1, [], 1)
+
+
+@pytest.mark.parametrize("field", ["48V", "HiZ", "DimOn", "MixToMono", "DirectMonitor"])
+def test_desktop3_source_refuses_active_panel_fields(client, monkeypatch, field):
+    tree = control_map("desktop3 micline1 micline2")
+    second = tree["children"]["inputs"]["children"]["1"]
+    if field == "48V":
+        second["children"]["preamps"]["children"]["0"]["properties"][field]["value"] = True
+    elif field == "DirectMonitor":
+        second["properties"][field]["value"] = "on"
+    else:
+        first_input_and_monitor_fields(tree)[field]["value"] = True
+    for cmd in ("input 1 source mic", "input 2 source mic"):
+        status, writes, reads = control_command(client, monkeypatch, tree, cmd)
+        assert (status, writes, len(reads)) == (1, [], 1)
+
+
+@pytest.mark.parametrize("case", [
+    "valid", "stale", "talk", "alt", "phantom", "missing", "collateral",
+    "stale_after", "talk_after", "wrong_after", "wrong_tag", "missing_after", "wrong_socket", "wrong_key",
+])
+def test_desktop3_cli_source_checks_both_snapshots(client, monkeypatch, case):
+    tree = control_map("desktop3 micline1", pad=True, gains=(10, 47))
+    grant = tree["properties"]["PanelControls"]["value"]
+    assert client.twin.grants(grant) == (TOKEN, ["micline1"], 0, {})
+    assert "input 1 source" in client.twin.local_controls(grant)
+
+    def root(device, talk):
+        return {"properties": {"TalkbackOn": {"panel_readback": True, "value": talk}},
+                "children": {"devices": {"children": {"0": device}}}}
+
+    before = deepcopy(tree)
+    after = deepcopy(tree)
+    after["properties"]["PanelControls"]["value"] = "b" * 32 + " desktop3 micline1"
+    first_input_and_monitor_fields(after)["IOType"]["value"] = "Mic"
+    if case == "stale":
+        before["properties"]["PanelControls"]["value"] = "b" * 32 + " desktop3 micline1"
+    elif case == "alt":
+        tree["properties"]["AltMonSelection"]["value"] = 1
+    elif case == "phantom":
+        first_input_and_monitor_fields(tree)["48V"]["value"] = True
+    elif case == "missing":
+        del first_input_and_monitor_fields(tree)["HiZ"]["panel_readback"]
+    elif case == "collateral":
+        first_input_and_monitor_fields(after)["Pad"]["value"] = False
+    elif case == "stale_after":
+        after["properties"]["PanelControls"]["value"] = grant
+    elif case == "wrong_after":
+        first_input_and_monitor_fields(after)["IOType"]["value"] = "Line"
+    elif case == "missing_after":
+        del first_input_and_monitor_fields(after)["Gain"]["panel_readback"]
+    elif case == "wrong_socket":
+        after["properties"]["PanelControls"]["panel_socket"] = "m-123456789abc.sock"
+    elif case == "wrong_key":
+        after["properties"]["PanelControls"]["value"] = "b" * 32 + " desktop3 micline2"
+    requests, writes = [], []
+
+    def replies(*_):
+        tag = len(requests)
+        if tag == 1:
+            yield {"path": "/devices/0", "parameters": {"func_id": 1}, "data": tree}
+        else:
+            assert "TalkbackOn" in requests[-1] and "AltMonSelection" in requests[-1]
+            data = root(before, case == "talk") if tag == 2 else root(after, case == "talk_after")
+            yield {"path": "/", "parameters": {"func_id": 2 if case == "wrong_tag" else tag}, "data": data}
+
+    def accept(args, line, confirmation):
+        assert not args.allow_changed and confirmation is None
+        writes.append(line)
+        return 0
+
+    conn = SimpleNamespace(sock=nullcontext(), send=requests.append, messages=replies)
+    monkeypatch.setattr(client, "Conn", lambda *_: conn)
+    monkeypatch.setattr(client, "accept_offer", accept)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/unused")
+    status = client.main(["--host", "127.0.0.1", "input", "1", "source", "mic"])
+    assert status == (0 if case == "valid" else 1)
+    if case in ("stale", "talk", "alt", "phantom", "missing"):
+        assert not writes
+    else:
+        assert writes == [f"{TOKEN} micline1 0"]
 
 
 @pytest.mark.parametrize("extra", [

@@ -25,6 +25,7 @@ FIELDS = {"level": "monitor_level_raw", "mute": "monitor_mute", "hp": "hp1_level
           "dim": "monitor_dim", "mono": "monitor_mono"}
 EFFECT_LIMIT = 136  # -28 dB on MON
 LINE_CONTROLS = ("gain1", "gain2", "hpf1", "hpf2", "phase1", "phase2")
+SOURCE_KEYS = ("micline1", "micline2")
 LINE_PERMISSION = "line-controls"
 MIX_FLAGS = {"monitor": "InputMonitoring", "imute": "MonitorMute"}
 
@@ -83,8 +84,27 @@ def valid_focus(values):
         focus == "unset" and type(selected) is int and selected in (0, 1))
 
 
-def desktop_options(values):
-    """Mode 3 uses the hardware ranges and only the addressed LINE input."""
+def _desktop_sources(values):
+    """A relay can only move with both outputs parked and the other input on LINE."""
+    if (values["front_panel_focus"] != "monitor" or values["monitor_mute"] is not True
+            or values["monitor_level_raw"] != 0 or values["hp1_level_raw"] != 0
+            or values["monitor_dim"] is not False or values["monitor_mono"] is not False
+            or type(values["altmon_selection"]) is not int or values["altmon_selection"] != 0
+            or values["talkback_active"] is not False
+            or values["direct_monitor"] != "off" or values["preamp_0_hiz"] is not False):
+        return ()
+    for i in range(2):
+        p = f"preamp_{i}_"
+        gain = values[p + "gain"]
+        if (values[p + "link"] is not False or values[p + "48v"] is not False
+                or type(values[p + "micline"]) is not bool
+                or type(gain) is not int or not 10 <= gain <= 47):
+            return ()
+    return tuple(key for i, key in enumerate(SOURCE_KEYS) if values[f"preamp_{1-i}_micline"])
+
+
+def desktop_options(values, *, source_switch=False):
+    """Mode 3 permits independent LINE edits and separately guarded relays."""
     if not valid_focus(values) or values["direct_monitor"] not in ROUTES:
         return ()
     for level in (values["monitor_level_raw"], values["hp1_level_raw"]):
@@ -97,6 +117,8 @@ def desktop_options(values):
         for i in range(2):
             if values[f"preamp_{i}_micline"] is True and (i == 1 or values["preamp_0_hiz"] is False):
                 options.extend((f"gain{i+1}", f"hpf{i+1}", f"phase{i+1}"))
+    if source_switch is True:
+        options.extend(_desktop_sources(values))
     return tuple(options)
 
 
@@ -191,13 +213,14 @@ class Change:
     deadline: int
     hp_max: int = 0  # userspace constraint only, never sent to ALSA
     desktop3: bool = False
+    source_switch: bool = False
 
     def expected(self, values):
         """Return the complete target panel, or None for a no-op/invalid step."""
         key, value = self.operation, self.target
         if key not in OPERATIONS or type(value) is not int:
             return None
-        if self.desktop3 and key not in desktop_options(values):
+        if self.desktop3 and key not in desktop_options(values, source_switch=self.source_switch):
             return None
         result = values.copy()
         if key in ("level", "hp"):
@@ -248,6 +271,8 @@ class PanelControls(LocalMonitor):
         _require(not (bench and desktop), "conflicting control owners")
         self.desktop = desktop
         self.desktop3 = desktop and desktop3
+        self.source_switch = False
+        self.source_change = None
         self.closing = False
         self.bench = bench
         self.bench_inputs = bench_inputs
@@ -289,7 +314,7 @@ class PanelControls(LocalMonitor):
 
     def _options(self, values):
         if self.desktop3:
-            options = desktop_options(values)
+            options = desktop_options(values, source_switch=self.source_switch)
             if not options or values["direct_monitor"] != self.route:
                 return ()
         else:
@@ -356,6 +381,17 @@ class PanelControls(LocalMonitor):
             return (self.closing and change.operation in ("direct1", "direct2") and change.target == 0
                     and self.route in ("on", "input" + change.operation[-1]))
         if self.desktop3:
+            if change.operation in SOURCE_KEYS:
+                # The worker may have waited while the panel moved. Even
+                # a transient difference disqualifies this relay request.
+                if (self.source_switch is not True or self.observer.last_panel != self.previous
+                        or not self._live()):
+                    return False
+                if self.busy:
+                    if self.source_change != change or self.moved or self.mismatch:
+                        return False
+                elif change.generation != self.generation or change.operation not in self.options:
+                    return False
             # A physical source change while queued can withdraw an input.
             return change.expected(self.observer.last_panel) is not None
         return self.line_allowed(change)
@@ -395,6 +431,8 @@ class PanelControls(LocalMonitor):
         self.observer._push_to_clients(self.property_path, " ".join((self.nonce, *tag, *options)))
 
     def _matches_target(self, values):
+        if self.source_change is not None:
+            return values == self.target
         # A desktop send changes only the route. The driver reports the
         # target mask only after both DSPs consume it and the panel fence
         # succeeds. A later knob turn is independent of that receipt.
@@ -410,6 +448,8 @@ class PanelControls(LocalMonitor):
         return all(values[k] == sample[k] for k in self.target if self.target[k] != self.previous[k])
 
     def _before_target(self, values):
+        if self.source_change is not None:
+            return values == self.previous
         if (self.target["direct_monitor"] != self.previous["direct_monitor"]
                 and values["direct_monitor"] == "changing"):
             return self.desktop or values == dict(self.previous, direct_monitor="changing")
@@ -430,7 +470,7 @@ class PanelControls(LocalMonitor):
                 self.mismatch = True
             if self._matches_target(values):
                 self.moved = True
-            elif (self.desktop3 and self.moved and
+            elif (self.desktop3 and self.source_change is None and self.moved and
                   self.target["direct_monitor"] == self.route == values["direct_monitor"]):
                 # Each sample is a newer decoded generation. A knob can
                 # move again after the kernel's confirmation. Remember
@@ -493,7 +533,8 @@ class PanelControls(LocalMonitor):
             limit = 0
             if key == "hp" and not self.desktop3:
                 limit = hp_limit(self.previous, self.bench, getattr(self.observer.source, "hp_ceiling", 0))
-            change = Change(key, value, self.generation, deadline, limit, self.desktop3)
+            change = Change(key, value, self.generation, deadline, limit, self.desktop3,
+                            self.source_switch)
             target = change.expected(self.previous)
             muted_raise = (not self.bench and not self.desktop3 and key == "level" and
                            self.previous["monitor_mute"] and value > self.previous["monitor_level_raw"])
@@ -517,6 +558,7 @@ class PanelControls(LocalMonitor):
         self.busy = True
         self.idle.clear()
         self.target = target
+        self.source_change = change if self.desktop3 and change.operation in SOURCE_KEYS else None
         self.moved = self.mismatch = self.superseded = False
         confirmed = False
         try:
@@ -571,5 +613,6 @@ class PanelControls(LocalMonitor):
                 self._advertise(self._options(target))
         finally:
             self.invalid |= not confirmed
+            self.source_change = None
             self.busy = False
             self.idle.set()
