@@ -156,12 +156,23 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
             .unwrap_or("—").to_uppercase(),
     };
     if hiz.as_ref().is_some_and(|path| mixer.panel_reports(path)) || mixer.panel_reports(&strip.io_type_path()) {
-        let selector = Rect::new(x + 92.0, 88.0, w - 92.0, 32.0);
-        if let Some(id) = mixer.panel_control(PanelControl::MicLine(index)) {
-            ui.fill(selector, LINE);
-            ui.hit(selector, id, HitKind::Tap);
+        let selector = Rect::new(x + 74.0, 88.0, w - 74.0, 32.0);
+        let mic_line = strip.preamp.is_some() && ["Mic", "Line"].into_iter()
+            .all(|kind| strip.io_type_choices.iter().any(|choice| choice == kind));
+        if mic_line && matches!(source.as_str(), "MIC" | "LINE") {
+            // A MicLine grant changes the current source. Only its opposite
+            // segment may consume it, including via keyboard navigation.
+            let target = mixer.panel_control(PanelControl::MicLine(index));
+            let half = (selector.w - 2.0) * 0.5;
+            for (dx, name) in [(0.0, "MIC"), (half + 2.0, "LINE")] {
+                let r = Rect::new(selector.x + dx, selector.y, half, selector.h);
+                let active = source == name;
+                let id = if active { None } else { target.clone() };
+                switch(ui, r, name, Some(active), GREEN, id);
+            }
+        } else {
+            label(ui, selector, &source, 16.0, TEXT, Align::Center);
         }
-        label(ui, selector, &source, 16.0, TEXT, Align::Center);
     }
     if let Some(p) = strip.preamp.as_ref().filter(|p| mixer.panel_reports(&p.gain_db())) {
         let gain = mixer.panel_value(&p.gain_db()).and_then(Value::as_f64);
@@ -181,16 +192,16 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
                strip.preamp.as_ref().and_then(|_| mixer.panel_control(PanelControl::Link)));
     }
     if let Some(p) = &strip.preamp {
-        if mixer.panel_reports(&p.pad()) {
-            let mic = source == "MIC";
-            let pad = mic.then(|| mixer.panel_control(PanelControl::MicPad(index))).flatten();
-            switch(ui, cell(1, 0), if mic { "Pad" } else { "Mic pad" }, flag(&p.pad()), GREEN, pad);
+        if mixer.panel_reports(&p.phase()) {
+            switch(ui, cell(1, 0), "Ø Inv", flag(&p.phase()), GREEN, mixer.panel_control(PanelControl::Phase(index)));
         }
         if mixer.panel_reports(&p.low_cut()) {
             switch(ui, cell(0, 1), "Low cut", flag(&p.low_cut()), GREEN, mixer.panel_control(PanelControl::LowCut(index)));
         }
-        if mixer.panel_reports(&p.phase()) {
-            switch(ui, cell(1, 1), "Ø Inv", flag(&p.phase()), GREEN, mixer.panel_control(PanelControl::Phase(index)));
+        if mixer.panel_reports(&p.pad()) {
+            let mic = source == "MIC";
+            let pad = mic.then(|| mixer.panel_control(PanelControl::MicPad(index))).flatten();
+            switch(ui, cell(1, 1), if mic { "Pad" } else { "Mic pad" }, flag(&p.pad()), GREEN, pad);
         }
         // Stored phantom state remains visible when the source is LINE or HI-Z.
         if mixer.panel_reports(&p.phantom()) {
@@ -266,8 +277,8 @@ pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         mark(ui, width * 0.5 - 27.0, 241.0, 2.0, GREEN);
         label(ui, Rect::new(28.0, 299.0, width - 56.0, 45.0), state, 23.0, TEXT, Align::Center);
         if let Some(s) = session {
-            // Keep mute and orderly shutdown available during a session interruption.
-            desktop::system_audio(ui, s, width, false);
+            // Keep route status and orderly shutdown available if telemetry stops.
+            desktop::system_audio(ui, s, width);
             desktop::transport(ui, s);
         }
         return;
@@ -280,7 +291,7 @@ pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     label(ui, name_rect, name, 23.0, TEXT, Align::Left);
     if let Some(s) = session {
         desktop::header(ui, s);
-        desktop::system_audio(ui, s, width, true);
+        desktop::system_audio(ui, s, width);
     } else {
         label(ui, Rect::new(width - 276.0, 22.0, 246.0, 34.0),
               if mixer.panel_runtime() { "LIVE    /    LOCAL" }

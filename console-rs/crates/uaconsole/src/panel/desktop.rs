@@ -101,53 +101,43 @@ fn routing_issue(s: &Desktop) -> Option<&'static str> {
     }
 }
 
-/// Keep the OS routes and their software levels in one panel. Only the
-/// published default output accepts requests. MON and HP are independent.
-pub fn system_audio(ui: &mut Ui, s: &Desktop, width: f32, live: bool) {
+/// System levels are read-only here. MON and HP control the hardware.
+pub fn system_audio(ui: &mut Ui, s: &Desktop, width: f32) {
     if !matches!(s.phase(), "select" | "ready") { return; }
-    let x = width - 614.0;
+    let x = width - 492.0;
     let issue = routing_issue(s);
     let (top, second) = if issue.is_some() { (6.0, 27.0) } else { (14.0, 39.0) };
-    ui.fill(Rect::new(x, 6.0, 586.0, 65.0), CARD);
+    ui.fill(Rect::new(x, 6.0, 464.0, 65.0), CARD);
     let r = |dx, y, w| Rect::new(x + dx, y, w, 22.0);
     let (input, output) = s.default_routes();
-    ui.fill(Rect::new(x + 195.0, top + 2.0, 1.0, second - top + 18.0), LINE);
-    route(ui, r(14.0, top, 167.0), "OS input", input);
-    route(ui, r(210.0, top, 182.0), "OS output", output);
+    ui.fill(Rect::new(x + 224.0, top + 2.0, 1.0, second - top + 18.0), LINE);
+    route(ui, r(18.0, top, 188.0), "OS input", input);
+    route(ui, r(242.0, top, 204.0), "OS output", output);
 
     let input_text = match s.input() {
         Some(DesktopInput::Levels { left, right }) => format!("L {left}%     R {right}%"),
         Some(DesktopInput::Muted) => "Muted".to_owned(),
         _ => String::new(),
     };
-    label(ui, r(14.0, second, 167.0), &input_text, 14.0, TEXT, Align::Left);
+    label(ui, r(18.0, second, 188.0), &input_text, 14.0, TEXT, Align::Left);
     if let Some(reason) = issue {
-        label(ui, r(14.0, 48.0, 380.0), reason, 13.0, AMBER, Align::Left);
+        label(ui, r(18.0, 48.0, 428.0), reason, 13.0, AMBER, Align::Left);
     }
     if s.phase() != "ready" || s.recording() || output != Some(true) { return; }
     let Some((_, muted)) = s.volume() else { return };
     if let Some((left, right)) = s.output_levels() {
         let level = if left == right { format!("{left}%") } else { format!("L {left}% R {right}%") };
-        let level_row = r(210.0, second, 182.0);
-        label(ui, level_row, "Volume", 12.0, DIM, Align::Left);
+        let level_row = r(242.0, second, 204.0);
+        label(ui, level_row, if muted { "Muted" } else { "Volume" }, 12.0, DIM, Align::Left);
         label(ui, level_row, &level, 14.0, if muted { DIM } else { TEXT }, Align::Right);
     }
-    // Mute stays available through a gap in panel telemetry. Unmuting
-    // and changing levels require live readback.
-    let key = |dx, w| Rect::new(x + dx, 20.0, w, 38.0);
-    if live && s.output_levels().is_some() {
-        button(ui, s, key(408.0, 37.0), "down", "−");
-        button(ui, s, key(450.0, 37.0), "up", "+");
-    }
-    let id = (live || !muted).then(|| desktop_action(s, if muted { "unmute" } else { "mute" }));
-    mute_button(ui, key(492.0, 80.0), 0.0, Some(muted), id);
 }
 
 pub fn transport(ui: &mut Ui, s: &Desktop) {
     let r = |x, w| Rect::new(x, 502.0, w, 44.0);
     if matches!(s.phase(), "finish" | "interrupt") {
-        // This space is never used by volume, routing or connection buttons.
-        // An interruption may arrive between two clicks on those controls.
+        // An interruption can arrive between clicks. Keep confirmation
+        // separate from the Disconnect button.
         let text = if s.recording() { "Recording stopped" } else { "Speakers off" };
         let confirm = r(358.0, 188.0);
         if s.can_disconnect() {

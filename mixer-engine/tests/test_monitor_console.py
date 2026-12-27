@@ -143,6 +143,12 @@ async def desktop(record, *, interrupted=False):
     async with running() as (session, source, port):
         source.state = (0, True)
         folder = session.path.parent
+        if record:
+            # Front jack overrides the first preamp. The second fixture
+            # has a fixed LINE source and must not invent a MIC option.
+            source.applied = dict(preamp_0_hiz=True)
+            session.observer.state.get_prop_dict("/devices/0/inputs/1/IOType")["values"] = ["Line"]
+            session.observer.refresh_panel()
         script = folder / "desktop.drive"
         script.write_text("\n".join([
             # The observer is already running. A local connection alone must
@@ -162,6 +168,7 @@ async def desktop(record, *, interrupted=False):
             "await text Mixer already in use", "notext INPUT", "echo mixer",
             "await text Audio unavailable", "notext Test instruction", "echo unknown",
             "await text Connected · Read only", "text INPUT", "text MONITOR", "text Input monitoring",
+            *(["text HI-Z", "text LINE", "notext MIC"] if record else ["text MIC LINE"]),
             "notext Beta", "hits desktop- 0", "hits panel- 0", "echo observing",
             "await text No Apollo connected", "notext Twin", "notext MUTE", "echo unplugged",
             "await text System input unassigned", "text OS input Not selected OS output Apollo", "notext Sound Settings", "echo selecting",
@@ -171,11 +178,11 @@ async def desktop(record, *, interrupted=False):
                "await text System output muted", "echo output-muted",
                "await text requires system output at 100%", "echo output-level"] if record else []),
             "await text Connected", "notext Direct monitoring", "text Input monitoring", "text 48 kHz",
-            "notext Sound Settings", "notext Beta",
+            "notext Sound Settings", "notext Beta", "hits desktop- 1",
             *(["notext Volume 70%"] if record else [
                 "text Control room", "echo ready", "await text App on another output", "text Volume 70%", "echo other-sink",
                 "await text App on another input", "echo other-source",
-                "await text OS input muted", "text Volume 70% − + UNMUTE", "echo muted-source",
+                "await text OS input muted", "text Muted 70%", "echo muted-source",
                 "await text OS input at 0%", "echo zero-source",
                 "await text One OS input at 0%", "echo partial-source",
                 "await text One OS output at 0%", "echo partial-sink",
@@ -185,10 +192,12 @@ async def desktop(record, *, interrupted=False):
                 "await text OS input Not selected", "notext L 100%", "text Connected", "echo input-absent",
                 "await text Volume L 72% R 55%", "text OS output Apollo", "echo balance",
                 "await text OS output Not selected", "notext Volume", "hits desktop- 1", "echo inactive-output",
-                "await text L 90%", "text R 90%", "text Connected", "text Volume 70% − + MUTE",
-                "click @878,39", "await text Volume 70% − + UNMUTE", "fill @878,39 194,45,62",
-                "click @814,39", "await text Volume 75% − + UNMUTE",
-                "click @878,39", "await text Volume 75% − + MUTE",
+                "await text L 90%", "text R 90%", "text Connected", "text Volume 70%",
+                # All former OS level buttons are now readouts. Disconnect is
+                # the only desktop action. MON and input mutes remain separate.
+                "hits desktop- 1", "notext − +", "click @771,39", "click @814,39", "click @878,39",
+                "echo read-only", "await text Muted 75%", "hits desktop- 1", "echo os-muted",
+                "await text Volume 75%", "hits desktop- 1",
             ]),
             *([
                 "echo active", "await text Audio interrupted", "text MON UNMUTE",
@@ -279,10 +288,11 @@ async def desktop(record, *, interrupted=False):
                 await expect("balance")
                 await send("ready", volume=72, output_volume=[72, 55], muted=True, output_selected=False)
                 await expect("inactive-output")
-                await send("ready", "mute", volume=70, muted=False, input_selected=True,
+                await send("ready", volume=70, muted=False, input_selected=True,
                            input_muted=False, input_volume=[90, 90])
-                await send("ready", "up", volume=70, muted=True)
-                await send("ready", "unmute", volume=75, muted=True)
+                await expect("read-only")
+                await send("ready", volume=75, muted=True)
+                await expect("os-muted")
                 await send("ready", None if interrupted else "stop", volume=75, muted=False)
             if interrupted:
                 await expect("active")
@@ -330,32 +340,37 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
             session.observer.refresh_panel()
             lines += [
                 "await text Mixer ready", "await hits panel- 17", "text MIC", "text 58 dB", "text -15.0 dB",
-                "click @180,104", "notext Checking", "click @130,381", "notext Checking",
+                "fill @140,104 97,227,181", "fill @195,104 17,22,28",
+                "click @195,104", "notext Checking", "click @130,381", "notext Checking",
                 "wheel @130,170 -1", "await text 57 dB", "await text Mixer ready",
                 "drag @130,170 0 -150", "await text Mixer ready", "text 65 dB",
-                "click @180,295", "await text Mixer ready", "fill @180,295 97,227,181",
-                "click @85,340", "await text Mixer ready", "fill @85,340 97,227,181",
                 "click @180,340", "await text Mixer ready", "fill @180,340 97,227,181",
-                "click @400,295", "await text Mixer ready", "fill @400,295 97,227,181",
+                "click @85,340", "await text Mixer ready", "fill @85,340 97,227,181",
+                "click @180,295", "await text Mixer ready", "fill @180,295 97,227,181",
+                "click @400,340", "await text Mixer ready", "fill @400,340 97,227,181",
                 "click @310,340", "await text Mixer ready", "fill @310,340 54,65,77",
-                "click @400,340", "await text Mixer ready", "fill @400,340 54,65,77",
+                "click @400,295", "await text Mixer ready", "fill @400,295 54,65,77",
                 "wheel @350,170 1", "await text 40 dB", "await text Mixer ready",
             ]
         elif source_switch:
             source.applied = dict(hp1_level_raw=0, hp1_level_tapered=0.)
             session.observer.refresh_panel()
             lines += [
-                "await text Mixer ready", "await hits panel- 17", "notext MIC",
+                "await text Mixer ready", "await hits panel- 17", "text MIC LINE",
+                "fill @195,104 97,227,181", "fill @140,104 54,65,77",
+                # The selected segment never toggles the source.
+                "click @195,104", "notext Checking", "hits panel- 17",
+                "click @140,104", "await hits panel- 13", "fill @140,104 97,227,181",
+                "click @140,104", "notext Checking", "hits panel- 13",
                 # Only one source can switch to MIC. The opposite channel
                 # stays on LINE, with its normal controls available.
-                "click @180,104", "await text MIC", "await text Mixer ready", "hits panel- 13",
-                "click @400,104", "notext Checking", "text LINE",
-                "click @180,104", "await hits panel- 17", "notext MIC",
-                "click @400,104", "await text MIC", "await text Mixer ready", "hits panel- 13",
-                "click @400,104", "await hits panel- 17", "notext MIC",
+                "click @360,104", "notext Checking", "fill @415,104 97,227,181",
+                "click @195,104", "await hits panel- 17", "fill @195,104 97,227,181",
+                "click @360,104", "await hits panel- 13", "fill @360,104 97,227,181",
+                "click @415,104", "await hits panel- 17", "fill @415,104 97,227,181",
                 # A nonzero HP level withdraws only the two source grants.
                 "wheel @815,190 1", "await hits panel- 15", "text -95.5 dB",
-                "click @180,104", "notext Checking", "notext MIC",
+                "click @140,104", "notext Checking", "fill @140,104 17,22,28",
             ]
         elif desktop3:
             # Reproduce the two reported lockouts. MON is muted at -37 dB
@@ -380,7 +395,7 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 "click @350,422", "await text Mixer ready", "fill @350,422 97,227,181",
                 "drag @130,170 0 -150", "await text Mixer ready", "text 65 dB",
                 "click @310,340", "await text Mixer ready", "fill @310,340 54,65,77",
-                "click @400,340", "await text Mixer ready", "fill @400,340 54,65,77",
+                "click @400,295", "await text Mixer ready", "fill @400,295 54,65,77",
                 "click @130,460", "await text Mixer ready", "fill @130,460 194,45,62",
                 "fill @130,422 97,227,181", "monitor false true -13.0 dB",
                 "drag @815,190 0 -75", "await text Mixer ready", "text 0.0 dB",
@@ -459,7 +474,7 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 "release", "notext -90.0 dB", "monitor false false -INF",
                 "click @560,375", "await monitor true false -INF", "await text Mixer ready",
                 # HP is at minimum without a restore grant. No LINE permission yet.
-                "drag @815,190 0 30", "drag @130,170 0 -30", "click @180,295",
+                "drag @815,190 0 30", "drag @130,170 0 -30", "click @180,340",
                 "click @130,442", "text Checking readback", "hits panel- 0", "notext Device limit",
                 "await text Mixer ready", "fill @130,442 97,227,181", "fill @350,442 54,65,77",
                 "text 38 dB", "text MIN",
@@ -520,7 +535,7 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 "drag @130,170 0 45", "await text Mixer ready", "text 37 dB",
                 "drag @130,170 0 -45", "await text Mixer ready", "text 38 dB",
                 "click @310,340", "await text Mixer ready", "fill @310,340 54,65,77",
-                "click @400,340", "await text Mixer ready", "fill @400,340 54,65,77",
+                "click @400,295", "await text Mixer ready", "fill @400,295 54,65,77",
                 # The owner's 10 dB ceiling has no corresponding gain key.
                 "echo line-min", "await text 10 dB", "text 38 dB", "await hits panel- 9",
                 "drag @350,170 0 -45", "notext Checking", "notext Target",
@@ -539,19 +554,19 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 "notext Lower only", "notext Up to", "text -90.0 dB", "hits panel- 13",
                 "drag @815,190 0 75", "await text Mixer ready", "text MIN", "hits panel- 15",
                 # Only this MIC's source, pad and gain remain available.
-                "key tab", "key enter", "await text Mixer ready", "hits panel- 3", "text MIC",
+                "key tab", "key enter", "await text Mixer ready", "hits panel- 3", "fill @140,104 97,227,181",
                 "drag @130,170 0 45", "await text Mixer ready", "text 38 dB",
                 "drag @130,170 0 -45", "await text Mixer ready", "notext 38 dB",
                 "click @130,381", "notext Checking", "text 48V",
-                "click @180,295", "await text Mixer ready", "fill @180,295 97,227,181",
-                "click @180,295", "await text Mixer ready", "fill @180,295 54,65,77",
-                "click @180,104", "await text Mixer ready", "hits panel- 15",
-                "click @400,104", "await text Mixer ready", "hits panel- 3", "text MIC",
-                "click @400,104", "await text Mixer ready", "hits panel- 15",
+                "click @180,340", "await text Mixer ready", "fill @180,340 97,227,181",
+                "click @180,340", "await text Mixer ready", "fill @180,340 54,65,77",
+                "click @195,104", "await text Mixer ready", "hits panel- 15",
+                "click @360,104", "await text Mixer ready", "hits panel- 3", "fill @360,104 97,227,181",
+                "click @415,104", "await text Mixer ready", "hits panel- 15",
                 # Link only matched inputs. Both strips refer to a single
                 # pair operation and either side can release it.
                 "click @310,340", "await text Mixer ready", "fill @310,340 54,65,77",
-                "click @400,340", "await text Mixer ready", "fill @400,340 54,65,77",
+                "click @400,295", "await text Mixer ready", "fill @400,295 54,65,77",
                 "click @88,295", "await text Mixer ready", "fill @88,295 97,227,181",
                 "fill @308,295 97,227,181", "hits panel- 1",
                 "click @308,295", "await text Mixer ready", "fill @308,295 54,65,77",
@@ -559,7 +574,7 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 "press @130,170", "move @130,107", "text 40 dB", "notext Target",
                 "release", "text 40 dB", "hits panel- 0", "await text Mixer ready", "text 40 dB",
                 "drag @350,170 0 45", "await text Mixer ready", "text 38 dB",
-                "click @180,295", "notext Checking", "text Mic pad", "fill @180,295 17,22,28",
+                "click @180,340", "notext Checking", "text Mic pad", "fill @180,340 17,22,28",
                 "click @130,381", "notext Checking", "text 48V", "fill @130,381 17,22,28",
                 "click @552,446", "await text Mixer ready", "fill @552,446 255,202,109",
                 "click @842,446", "await text Mixer ready", "fill @842,446 97,227,181",

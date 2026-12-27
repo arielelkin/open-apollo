@@ -93,14 +93,14 @@ takes effect on unmute. The output controls do not set a maximum listening
 level. **MUTE** on MON leaves the headphone output active.
 
 Each eligible unlinked LINE input has separate gain (10–65 dB), low cut
-and polarity controls. The source name follows the device. It becomes a
-button only when the owner grants a [MIC/LINE change](../driver/TWIN-MKII.md#micline-selection).
+and polarity controls. On preamps with both sources, the filled **MIC**
+or **LINE** segment follows the device. Only the other segment accepts a
+click, and only with a [source change grant](../driver/TWIN-MKII.md#micline-selection).
 The separate [MIC option](../driver/TWIN-MKII.md#mic-preamp-controls) enables
 the same three controls on MIC, plus **Pad**. Both options are off by default
-and await hardware verification. 48V, stereo link, talkback and speaker
-selection follow the device. Changing a
-setting during a drag can cancel the edit. Console never repeats a stale
-command.
+pending completion of hardware verification. 48V, stereo link, talkback
+and speaker selection follow the device. Changing a setting during a drag
+can cancel the edit. Console never repeats a stale command.
 
 In the bench session keep the physical knob on MON. The owner can offer
 headphone adjustment with MON muted at minimum or playing stereo at
@@ -108,12 +108,12 @@ headphone adjustment with MON muted at minimum or playing stereo at
 the owner can also offer LINE gain, low cut and polarity. Gain changes
 by at most 1 dB per release within the 10–47 dB range.
 
-Only a bench owner started with `--bench-inputs` can offer input
-switching. Leave headphones disconnected at minimum and XLR empty.
+In bench mode, input switching requires `--bench-inputs`. Leave headphones
+disconnected at minimum and XLR empty.
 With both sends, DIM, MONO and phantom power off, no Hi-Z jack inserted
-and both gains in range, click **LINE** on either unlinked input to
-select **MIC**. While on MIC, only that input's gain, **Pad** and return
-to **LINE** are available. MIC gain also moves by 1 dB per release
+and both gains in range, click **MIC** on either unlinked LINE input.
+While on MIC, only that input's gain, **Pad** and return to **LINE**
+are available. MIC gain also moves by 1 dB per release
 within 10–47 dB. With two LINE inputs at matching gains, pad,
 low cut and polarity, either **Stereo link** button controls the pair.
 While linked, only unlinking is available. Each button shows its own
@@ -147,8 +147,9 @@ The launcher sends device availability, routing and level data over stdin
 and receives desktop button requests over stdout. **MUTE** becomes a red
 **UNMUTE** when muted. On input strips these buttons affect monitoring
 only, leaving recording intact. **MON** controls the hardware monitor
-outputs. **OS output volume** and its mute control act on the virtual
-playback device, before both hardware volume controls. At 100% the
+outputs. The top bar shows OS routes, levels and mute status. Adjust
+them in system sound settings. OS output volume acts on the virtual
+playback device before both hardware volume controls. At 100% the
 desktop bridge passes playback at unity gain. Earlier bounded sessions
 attenuated playback by about 36 dB. Start at a low hardware level when
 switching profiles. Desktop processing and individual app volumes can

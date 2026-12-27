@@ -114,7 +114,7 @@ class TestOwner(unittest.TestCase):
     def test_changed_defaults_do_not_move_streams_or_target_another_device(self):
         self.device.check.side_effect = [routes(), routes(False), routes(True, False)]
         console.ready(self.window, self.device, 48000)
-        console.ready(self.window, self.device, 48000, "unmute")
+        console.ready(self.window, self.device, 48000)
         console.ready(self.window, self.device, 48000)
         self.device.pact.assert_not_called()
         self.assertEqual(self.window.show.call_args.kwargs["volume"], 50)
@@ -131,12 +131,12 @@ class TestOwner(unittest.TestCase):
         self.assertEqual(status["output_volume"], [100, 120])
         self.assertFalse(status["muted"])
         self.device.pact.assert_not_called()
-        console.ready(self.window, self.device, 48000, "up")
-        self.device.pact.assert_called_once_with("set-sink-volume", 4, 65536, 78643)
-        console.ready(self.window, self.device, 48000, "down")
-        self.device.pact.assert_called_with("set-sink-volume", 4, 62259, 75366)
-        console.ready(self.window, self.device, 48000, "mute")
-        self.device.pact.assert_called_with("set-sink-mute", 4, 1)
+
+    def test_legacy_volume_actions_do_not_change_the_os_mixer(self):
+        self.device.check.return_value = routes()
+        self.window.read.side_effect = ["up", "down", "mute", "unmute", "stop"]
+        console.interact(self.window, self.device, self.backend)
+        self.device.pact.assert_not_called()
 
     def test_lost_route_silences_the_session_without_issuing_hardware_commands(self):
         for removed in (True, False):

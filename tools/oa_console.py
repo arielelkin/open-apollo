@@ -94,23 +94,10 @@ def route_detail(state):
     return None
 
 
-def ready(window, device, rate, action=None):
+def ready(window, device, rate):
     """Each check verifies the published name, object serial, port and index."""
     state = device.check()
     sink = state["sink"]
-    if sink["selected"] and action in ("mute", "unmute", "up", "down"):
-        index = device.published["sink"][0]
-        if action in ("mute", "unmute"):
-            device.pact("set-sink-mute", index, int(action == "mute"))
-        else:
-            # The desktop owns software amplification. Do not mute a user's
-            # boost, or turn a request to increase it into a reduction.
-            def adjust(v):
-                return max(0, v - 3277) if action == "down" else max(v, min(65536, v + 3277))
-
-            device.pact("set-sink-volume", index, *map(adjust, sink["volume"]))
-        state = device.check()
-        sink = state["sink"]
     source = state["source"]
     output = [round(100 * v / 65536) for v in sink["volume"]]
     window.show("ready", rate=rate, detail=route_detail(state), muted=sink["muted"],
@@ -130,8 +117,8 @@ def interact(window, device, audio):
                 audio.check()
                 if window.quitting or action == "stop":
                     return
-                if action is not None or time.monotonic() - checked >= 1:
-                    ready(window, device, audio.rate, action)
+                if time.monotonic() - checked >= 1:
+                    ready(window, device, audio.rate)
                     checked = time.monotonic()
         except (BrokenPipeError, EOFError):
             # A closed GUI is an ordinary request to stop. Audio and driver
