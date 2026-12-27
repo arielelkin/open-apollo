@@ -464,6 +464,20 @@ def test_invalid_line_grant_blocks_other_controls(client, monkeypatch, extra):
     assert control_command(client, monkeypatch, tree, "monitor mute off")[:2] == (1, [])
 
 
+@pytest.mark.parametrize("mon", [-21.5, -18, 0])
+def test_high_monitor_rejects_stale_grants(client, monkeypatch, mon):
+    tree = control_map("level mute dim mono hp", mon=mon, hp=-74)
+    for command in ("mute off", "level -21.5", "level 0", "dim on", "mono on", "hp -80"):
+        assert control_command(client, monkeypatch, tree, f"monitor {command}")[:2] == (1, [])
+
+
+@pytest.mark.parametrize("mon", [-96.5, -18.25, 0.5, False, None])
+def test_invalid_monitor_readback_rejects_writes(client, monkeypatch, mon):
+    tree = control_map("level mute", mon=mon, mute=False)
+    for command in ("monitor mute on", "monitor level -96"):
+        assert control_command(client, monkeypatch, tree, command)[:2] == (1, [])
+
+
 def test_line_controls_show_commands_and_limits(client):
     text = client.local_controls(f"{TOKEN} gain1 phase2 hpf1 line2max47 gain2 line1max10")
     assert text == ("Local controls input 1 gain (up to 10 dB), input 2 phase, "

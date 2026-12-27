@@ -74,13 +74,19 @@ def require(condition, reason):
         raise ValueError(reason)
 
 
-def validate_panel(state, initial=False, *, h5=False, controls=None):
+def validate_panel(state, initial=False, *, h5=False, desktop=False, controls=None):
     direct = state.get("direct_monitor")
     parked = state["monitor_mute"] and state["monitor_level_raw"] == 0
     if controls and not initial:
         require(not controls.invalid, "unconfirmed panel change, check hardware before disconnecting")
         require(controls.accepts_route(direct, parked), "unexpected direct monitoring change")
         require(controls.accepts_effects(state), "unexpected monitor effect change")
+        if desktop and not h5 and not controls.bench:
+            # A decoded physical setting can be valid even when we cannot
+            # write it. The daemon and kernel gate commands independently.
+            # Keep the startup, read-only and attended profiles below.
+            require(0 <= state["monitor_level_raw"] <= 192, "invalid monitor level")
+            return
     else:
         require(direct == "off" or (h5 and not initial and
                 (direct in ("on", "input1", "input2") or (direct == "changing" and parked))),
@@ -558,7 +564,8 @@ async def _run(observer, card, pipewire_prefix, owner, controls=None, lease=None
     def guard(state):
         nonlocal failure
         try:
-            validate_panel(state, initial=not announced, h5=h5, controls=controls)
+            validate_panel(state, initial=not announced, h5=h5, desktop=owner == "desktop",
+                           controls=controls)
         except ValueError as exc:
             failure = exc
             raise

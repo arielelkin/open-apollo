@@ -92,6 +92,37 @@ def test_live_monitor_effects(bench):
     asyncio.run(run())
 
 
+def test_physical_monitor_above_write_ceiling():
+    state = Panel().poll()[0]
+    for raw in range(149, 193):
+        for active in (False, True):
+            live = dict(state, monitor_level_raw=raw, monitor_mute=False,
+                        monitor_dim=active, monitor_mono=active)
+            assert control.capabilities(live, False, 148) == ("level", "mute")
+            assert control.capabilities(dict(live, monitor_mute=True), False, 148) == ("level",)
+            assert not control.capabilities(live, True)
+            assert not control.capabilities(dict(live, talkback_active=True), False)
+    for bad in (-1, 193, 156.5, True):
+        assert not control.capabilities(dict(state, monitor_level_raw=bad), False)
+
+
+@unprivileged
+def test_desktop_mute_and_lower_after_physical_turn():
+    async def run():
+        async with running(runtime=True) as (session, source, port):
+            source.state = (156, False)  # -18 dB
+            await wait(lambda: session.options == ("level", "mute"))
+            assert (await cli(session, port, "mute", "on"))[0] == 0
+            assert source.state == (156, True) and session.options == ("level",)
+            for command in ("mute 0", "level 149", "level 157", "dim 1", "mono 1", "hp 0"):
+                line = f"{session.nonce} {command}\n".encode()
+                assert await request(session.path, line) == b"declined " + line
+            assert (await cli(session, port, "level", "-22"))[0] == 0
+            assert source.state == (148, True) and not session.invalid
+            assert "mute" not in session.options
+    asyncio.run(run())
+
+
 def test_physical_effects_and_restore_ceiling():
     source = Panel()
     state = source.poll()[0]
@@ -142,6 +173,51 @@ def test_unrequested_effect_stops_bench_but_preserves_desktop_route():
             assert not session.invalid
             with pytest.raises(ValueError, match="DIM"):
                 panel_audio.validate_panel(dict(source.current, direct_monitor="off"))
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("bench", [True, False])
+def test_settled_vs_in_flight_send_during_physical_changes(bench):
+    source = Panel()
+    session = control.PanelControls(SimpleNamespace(source=source), None, bench=bench)
+    session.previous = dict(source.poll()[0], direct_monitor="off")
+    session.target = dict(session.previous, direct_monitor="input1")
+    session.busy = True
+    for route in ("off", "input1"):
+        assert session.accepts_route(route, parked=False) is (not bench)
+        actual = dict(session.previous, direct_monitor=route, monitor_dim=True)
+        assert session.accepts_effects(actual) is (not bench)
+        assert session._matches_target(actual) is (route == "input1" and not bench)
+    assert not session.accepts_route("changing", parked=False)
+    assert not session.accepts_effects(dict(actual, direct_monitor="changing"))
+    assert session.accepts_route("changing", parked=True)
+    assert not session.accepts_route("input2", parked=True)
+    assert not session.accepts_route("unknown", parked=True)
+
+
+@unprivileged
+def test_settled_desktop_send_and_physical_turn_in_one_sample():
+    async def run():
+        async with running(runtime=True) as (session, source, port):
+            source.applied = dict(source.current, hp1_level_raw=0, hp1_level_tapered=0.)
+            assert session.observer.refresh_panel()
+            session.observer.audio_guard = lambda state: panel_audio.validate_panel(
+                state, desktop=True, controls=session)
+            calls = []
+
+            def write(change):
+                calls.append(change.operation)
+                source.write(change)
+                source.applied.update(monitor_level_raw=156, monitor_mute=False,
+                                      monitor_level_tapered=control.monitor_hw_to_tapered(156))
+
+            session.write = write
+            line = f"{session.nonce} direct1 1\n".encode()
+            assert await request(session.path, line) == b"applied " + line
+            await wait(lambda: session.options == ("level", "mute"))
+            assert session.route == "input1" and not session.invalid
+            assert session.previous["monitor_level_raw"] == 156
+            assert calls == ["direct1"]
     asyncio.run(run())
 
 

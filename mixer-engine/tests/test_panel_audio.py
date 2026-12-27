@@ -82,9 +82,7 @@ def test_desktop_preflight_uses_local_server_without_changing_devices(tmp_path, 
     assert not session.changed and not session.children
 
 
-@pytest.mark.parametrize("kind", ["sink", "source"])
-def test_desktop_stream_resumes_elsewhere(tmp_path, monkeypatch, kind):
-    """A paused stream can keep its old target even after Apollo becomes the default."""
+def desktop_stream(tmp_path, monkeypatch, kind):
     monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
     import oa_desktop as desktop
 
@@ -100,7 +98,6 @@ def test_desktop_stream_resumes_elsewhere(tmp_path, monkeypatch, kind):
             description=desktop.LABELS[direction], channel_map="front-left,front-right",
             sample_specification="s32le 2ch 48000Hz", state="RUNNING",
             volume={"front-right": {"value": 41000}, "front-left": {"value": 32000}})]
-    apollo = state[kind + "s"][0]["index"]
     state[kind + "s"].append(fallback)
     stream = {kind: fallback["index"], "corked": True}
     streams = state[desktop.STREAMS[kind]]
@@ -111,6 +108,17 @@ def test_desktop_stream_resumes_elsewhere(tmp_path, monkeypatch, kind):
     session.snapshot = Mock(return_value=state)
     defaults = {"get-default-" + k: v for k, v in desktop.NAMES.items()}
     session.pact = defaults.__getitem__
+    return session, state, stream, fallback
+
+
+@pytest.mark.parametrize("kind", ["sink", "source"])
+def test_desktop_stream_resumes_elsewhere(tmp_path, monkeypatch, kind):
+    """A paused stream can keep its old target even after Apollo becomes the default."""
+    session, state, stream, fallback = desktop_stream(tmp_path, monkeypatch, kind)
+    import oa_desktop as desktop
+
+    apollo = state[kind + "s"][0]["index"]
+    streams = state[desktop.STREAMS[kind]]
 
     def counts():
         status = session.check()
@@ -127,6 +135,97 @@ def test_desktop_stream_resumes_elsewhere(tmp_path, monkeypatch, kind):
     assert counts() == (1, 0)
     stream[kind] = apollo
     assert counts() == (2, 0)
+
+
+@pytest.mark.parametrize("kind", ["sink", "source"])
+@pytest.mark.parametrize("case", ["port", "hotplug", "gone", "unmute", "ignored", "lost",
+                                  "replacement", "lost-first", "replacement-first", "strict",
+                                  "starting"])
+def test_desktop_fallback_changes(tmp_path, monkeypatch, kind, case):
+    session, state, stream, fallback = desktop_stream(tmp_path, monkeypatch, kind)
+    import oa_desktop as desktop
+
+    session.allow_fallback_changes = case != "strict"
+    session.changed = [(kind, "builtin")]
+    session.check()
+    nodes = state[kind + "s"]
+    stream["corked"] = False
+    if case == "gone":
+        nodes.remove(fallback)
+        assert session.check()[kind]["elsewhere"] == 0
+        return
+    if case == "hotplug":
+        fallback = dict(fallback, index=12, name="usb", properties={"object.serial": "12"})
+        nodes.append(fallback)
+    elif case != "unmute":
+        fallback["active_port"] = "speakers"
+    fallback["mute"] = False
+    if case == "lost-first":
+        nodes.pop(0)
+    if case == "replacement-first":
+        nodes[0]["properties"]["object.serial"] = "92"
+    if case == "ignored":
+        monkeypatch.setattr(desktop, "time", SimpleNamespace(
+            monotonic=Mock(side_effect=[0, .1, .3]), sleep=Mock()))
+    writes = []
+
+    def pact(command, *args):
+        if command.startswith("get-default-"):
+            return desktop.NAMES[command.removeprefix("get-default-")]
+        writes.append((command, *args))
+        if case == "lost":
+            nodes.pop(0)
+        if case == "replacement":
+            nodes[0]["properties"]["object.serial"] = "92"
+        stream[kind] = fallback["index"]
+        if case != "ignored":
+            fallback["mute"] = True
+
+    session.pact = pact
+    if case in ("port", "hotplug"):
+        assert session.check()[kind]["elsewhere"] == 1
+        assert session.check()[kind]["elsewhere"] == 1
+    else:
+        message = {"lost": "Apollo", "replacement": "Apollo", "ignored": "confirm"}
+        with pytest.raises(RuntimeError, match=message.get(case.removesuffix("-first"), "unmuted")):
+            session.check(starting=case == "starting")
+    assert writes == [(f"set-{kind}-mute", fallback["index"], 1)] * (2 if case == "ignored" else 1)
+
+
+@pytest.mark.parametrize("phase", ["active", "known", "close", "removal"])
+def test_desktop_fallback_usb_pair(tmp_path, monkeypatch, phase):
+    """The USB input can appear while confirming the output mute."""
+    session, state, _, fallback = desktop_stream(tmp_path, monkeypatch, "source")
+    session.allow_fallback_changes = True
+    session.check()
+    sink = dict(fallback, index=12, name="usb", mute=False, properties={"object.serial": "12"})
+    source = dict(sink, index=13, properties={"object.serial": "13"})
+    removed = dict(state, sinks=[], sources=[fallback])
+    first = removed if phase == "removal" else state
+    output = dict(first, sinks=first["sinks"] + [sink])
+    input_node = fallback if phase == "known" else source
+    others = [n for n in first["sources"] if n is not input_node]
+    pair = dict(first, sinks=first["sinks"] + [dict(sink, mute=True)],
+                sources=others + [dict(input_node, mute=False)])
+    confirmed = dict(pair, sources=others + [dict(input_node, mute=True)])
+    snapshots = [output, pair, confirmed]
+    if phase == "removal":
+        snapshots.insert(0, state)
+    if phase == "close":
+        snapshots.append(removed)
+    session.snapshot = Mock(side_effect=snapshots)
+    session.pact = Mock()
+    session.restore_defaults = Mock()
+    if phase == "known":
+        with pytest.raises(RuntimeError, match="unmuted"):
+            session.check()
+    elif phase == "active":
+        session.check()
+    else:
+        session.close()
+    assert [c.args for c in session.pact.call_args_list if c.args[0].startswith("set-")] == [
+        ("set-sink-mute", 12, 1), ("set-source-mute", input_node["index"], 1)]
+    assert session.snapshot.call_count == len(snapshots)
 
 
 @pytest.mark.parametrize("selection", ["ours", "user", "replacement", "missing", "missing-user"])
@@ -162,7 +261,7 @@ def test_desktop_restore_defaults(tmp_path, monkeypatch, selection):
 @pytest.mark.parametrize("case", ["paused", "active", "orphan", "volume-key", "port",
                                   "muted-port", "hotplug", "replaced", "level", "late-loss",
                                   "late-playback", "unlinked", "missing", "detached",
-                                  "detached-pending"])
+                                  "detached-pending", "late-port", "late-ignored", "port-back"])
 def test_desktop_fallback_mute(tmp_path, monkeypatch, case, remember):
     """A stream waiting for a replacement target can appear corked."""
     monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
@@ -202,8 +301,26 @@ def test_desktop_fallback_mute(tmp_path, monkeypatch, case, remember):
     if case == "hotplug":
         before["sinks"].append(node("new", 17, False))
     during = dict(before, sink_inputs=[dict(stream, corked=False)]) if case == "late-playback" else before
-    session.snapshot = Mock(side_effect=[before, during, state])
-    session.pact = Mock()
+    if case == "port-back":
+        during = dict(before, sinks=[dict(fallback, active_port="speakers"), sink])
+    snapshots = [before, during, state]
+    if case in ("volume-key", "port", "hotplug"):
+        snapshots.insert(1, before)
+    if case in ("late-port", "late-ignored"):
+        state["sinks"] = [dict(fallback, active_port="speakers", mute=False)]
+        snapshots.append(state)
+    if case == "late-ignored":
+        monkeypatch.setattr(desktop, "time", SimpleNamespace(
+            monotonic=Mock(side_effect=[0, 0, 0, .1, 2.1]), sleep=Mock()))
+    session.snapshot = Mock(side_effect=snapshots)
+
+    def pact(command, index, mute):
+        if case != "late-ignored":
+            for entry in before["sinks"] + state["sinks"]:
+                if entry["index"] == index:
+                    entry["mute"] = bool(mute)
+
+    session.pact = Mock(side_effect=pact)
     if case == "late-loss":
         session.children[0].terminate.side_effect = (tmp_path / "ready").unlink
     if case in ("volume-key", "port", "hotplug"):
@@ -212,13 +329,21 @@ def test_desktop_fallback_mute(tmp_path, monkeypatch, case, remember):
         session.children[0].terminate.side_effect = verify_muted
     monkeypatch.setattr(desktop, "defaults", lambda env: {})
     session.restore_defaults = Mock(wraps=session.restore_defaults)
-    session.close(clean=case != "volume-key")
+    if case == "late-ignored":
+        with pytest.raises(RuntimeError, match="confirm"):
+            session.close()
+    else:
+        session.close(clean=case != "volume-key")
     if not remember or case in ("orphan", "missing", "volume-key", "port", "hotplug"):
         session.restore_defaults.assert_called_once()
     else:
         session.restore_defaults.assert_not_called()
     if case == "paused":
         session.pact.assert_called_once_with("set-sink-mute", 7, 0)
+    elif case in ("late-port", "late-ignored"):
+        assert [c.args for c in session.pact.call_args_list] == [
+            ("set-sink-mute", 7, 1)] * (2 if case == "late-ignored" else 1)
+        assert session.snapshot.call_count == 4
     elif case in ("volume-key", "port", "hotplug"):
         verify_muted()
     else:
@@ -226,6 +351,48 @@ def test_desktop_fallback_mute(tmp_path, monkeypatch, case, remember):
     for child in session.children:
         child.terminate.assert_called_once()
     assert session.left_muted == (case != "paused")
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "timeout"])
+def test_desktop_fallback_fault_still_guards_removal(tmp_path, monkeypatch, fault):
+    session, state, _, fallback = desktop_stream(tmp_path, monkeypatch, "source")
+    import oa_desktop as desktop
+
+    session.allow_fallback_changes = True
+    session.check()
+    session.restore_defaults = Mock()
+    session.pact = Mock()
+    before = dict(state, sources=state["sources"] + [
+        dict(fallback, index=12, mute=False, name="builtin" if fault == "duplicate" else "usb",
+             properties={"object.serial": "12"})])
+    late = dict(fallback, index=13, mute=False, properties={"object.serial": "13"})
+    after = dict(state, sources=[], sinks=[late])
+    confirmed = dict(after, sinks=[dict(late, mute=True)])
+    if fault == "duplicate":
+        fallback["mute"] = False
+        session.snapshot = Mock(return_value=before)
+        with pytest.raises(RuntimeError, match="ambiguous"):
+            session.check()
+        assert [c.args for c in session.pact.call_args_list] == [
+            ("set-source-mute", 2, 1), ("set-source-mute", 12, 1)]
+        session.pact.reset_mock()
+        session.snapshot = Mock(side_effect=[before, after, confirmed])
+    else:
+        monkeypatch.setattr(desktop, "time", SimpleNamespace(
+            monotonic=Mock(side_effect=[0, .1, .3, 1, 1.1]), sleep=Mock()))
+        session.snapshot = Mock(side_effect=[before, before, after, confirmed])
+
+    def before_termination():
+        assert [c.args for c in session.pact.call_args_list] == [
+            ("set-source-mute", 2 if fault == "duplicate" else 12, 1), ("set-source-mute", 12, 1)]
+
+    session.children[0].terminate.side_effect = before_termination
+    with pytest.raises(RuntimeError, match="ambiguous" if fault == "duplicate" else "confirm"):
+        session.close()
+    session.pact.assert_called_with("set-sink-mute", 13, 1)
+    assert session.snapshot.call_count == (3 if fault == "duplicate" else 4)
+    if fault == "timeout":
+        session.restore_defaults.assert_called_once_with(session.published)
 
 
 @pytest.mark.parametrize("changed", [True, False])
@@ -352,6 +519,35 @@ def test_running_panel():
     audio.validate_panel(sample)
     with pytest.raises(ValueError):
         audio.validate_panel(dict(sample, monitor_level_raw=149))
+
+
+def test_desktop_follows_the_panel_without_granting_extra_writes(tmp_path):
+    from panel_control import PanelControls, capabilities
+
+    controls = PanelControls(Mock(), tmp_path / "observer")
+    base = state()
+    # A user can turn MON while muted, unmute there and use the whole knob.
+    for level, mute in ((1, True), (42, True), (42, False), (149, False), (192, True)):
+        live = dict(base, monitor_level_raw=level, monitor_mute=mute)
+        audio.validate_panel(live, controls=controls, desktop=True)
+        with pytest.raises(ValueError):
+            audio.validate_panel(live, initial=True, controls=controls, desktop=True)
+    for key, value in (("preamp_0_micline", False), ("preamp_1_48v", True),
+                       ("preamp_0_hiz", True), ("altmon_selection", 1),
+                       ("talkback_active", True), ("preamp_1_link", True)):
+        changed = dict(base, **{key: value})
+        audio.validate_panel(changed, controls=controls, desktop=True)
+        assert not capabilities(changed, False)
+        for kwargs in ({"initial": True, "desktop": True}, {"h5": True}, {}):
+            with pytest.raises(ValueError):
+                audio.validate_panel(changed, controls=controls, **kwargs)
+    for change in ({"direct_monitor": "unknown"}, {"direct_monitor": "input2"},
+                   {"monitor_level_raw": 193}, {"monitor_level_raw": -1}):
+        with pytest.raises(ValueError):
+            audio.validate_panel(dict(base, **change), controls=controls, desktop=True)
+    controls.invalid = True
+    with pytest.raises(ValueError, match="unconfirmed"):
+        audio.validate_panel(base, controls=controls, desktop=True)
 
 
 def test_device_checks(tmp_path, monkeypatch):

@@ -16,6 +16,8 @@ STREAMS = {"sink": "sink_inputs", "source": "source_outputs"}
 # Match the private stereo endpoints. PipeWire JACK suffixes duplicate
 # descriptions with a transient node id, breaking saved Ardour patches.
 LABELS = {"sink": "Apollo Twin MkII MON L/R", "source": "Apollo Twin MkII LINE 1/2"}
+MUTE_TIMEOUT = .25
+MUTE_ERROR = "could not confirm alternate desktop audio devices are muted"
 
 
 def tunnel(folder, kind):
@@ -69,6 +71,9 @@ class Desktop:
         self.original = {}
         self.changed = []
         self.left_muted = False
+        self.allow_fallback_changes = False
+        self._fallbacks = None
+        self._no_restore = set()
         # A normal desktop session may leave the user's choices to
         # WirePlumber after both selections have been confirmed.
         self.keep_defaults = False
@@ -84,6 +89,21 @@ class Desktop:
     def snapshot(self):
         return json.loads(self.pact("-f", "json", "list"))
 
+    def _graph(self, *, guard=False):
+        state = self.snapshot()
+        # Mute by index before validating names or Apollo endpoints. A
+        # duplicate name must not hide a destination during a routing fault.
+        entries = list(devices(state))
+        writes = self.mute_fallbacks(entries) if guard and self.children else set()
+        nodes = dict(entries)
+        if len(nodes) != len(entries):
+            raise RuntimeError("ambiguous desktop audio device name")
+        # A port can switch back before teardown. Its old mute no longer
+        # authorizes an unmute, even if the two final snapshots match.
+        self._no_restore.update(key for key in self.changed if key not in nodes
+                                or identity(nodes[key]) != identity(self.original[key]))
+        return state, nodes, writes
+
     @staticmethod
     def streams(state, kind):
         return [s for s in state[STREAMS[kind]] if not s["corked"]]
@@ -97,11 +117,11 @@ class Desktop:
     def mute_fallbacks(self, current):
         # A newly plugged device or a new port on an existing device
         # can have an independent, initially unmuted volume control.
-        changed = False
-        for (kind, name), node in current.items():
+        changed = set()
+        for (kind, name), node in current:
             if name == NAMES[kind] or node["mute"]:
                 continue
-            changed = True
+            changed.add((kind, name))
             # A new device or port does not have a safe restore target.
             self.left_muted = True
             try:
@@ -113,8 +133,6 @@ class Desktop:
     def check_fallbacks(self, current, expected=()):
         # Before publication there is no route to lose. Abort discovery
         # without touching a device that arrived after the initial snapshot.
-        if self.children and self.mute_fallbacks(current):
-            raise RuntimeError("an alternate desktop audio device was unmuted")
         for key, node in self.original.items():
             if (key not in current or identity(current[key]) != identity(node)
                     or not current[key]["mute"]):
@@ -122,14 +140,14 @@ class Desktop:
         if current.keys() - self.original.keys() - set(expected):
             raise RuntimeError("an unexpected audio device appeared")
 
-    def check(self, starting=False):
+    def _read_published(self, expected, starting):
         if not (self.folder / "ready").is_file() or any(p.poll() is not None for p in self.children):
             raise RuntimeError("lost desktop or backend audio process")
-        state = self.snapshot()
-        current = dict(devices(state))
-        expected = list(NAMES.items())[:len(self.children)]
-        self.check_fallbacks(current, expected)
-        result = {}
+        state, current, writes = self._graph(guard=True)
+        if starting or not self.allow_fallback_changes:
+            if writes:
+                raise RuntimeError("an alternate desktop audio device was unmuted")
+            self.check_fallbacks(current, expected)
         for kind, name in expected:
             node = current.get((kind, name))
             if node is None and starting:
@@ -139,10 +157,40 @@ class Desktop:
                     or node["sample_specification"] != "s32le 2ch 48000Hz"
                     or self.published.setdefault(kind, identity(node)) != identity(node)):
                 raise RuntimeError(f"missing or changed Apollo {kind}")
+        return state, current, writes
+
+    def check(self, starting=False):
+        expected = list(NAMES.items())[:len(self.children)]
+        deadline = time.monotonic() + MUTE_TIMEOUT
+        unmuted = False
+        while True:
+            graph = self._read_published(expected, starting)
+            if graph is None:
+                return None
+            state, current, writes = graph
+            if not writes:
+                break
+            # A USB sink and source can arrive in separate snapshots. Recheck
+            # Apollo and every stream, retaining any unmute of a known route.
+            if self._fallbacks is None:
+                self._fallbacks = {key: identity(node) for key, node in self.original.items()}
+            unmuted |= any(identity(current[key]) == self._fallbacks.get(key) for key in writes)
+            if time.monotonic() >= deadline:
+                raise RuntimeError(MUTE_ERROR)
+            time.sleep(.05)
+        if unmuted:
+            raise RuntimeError("an alternate desktop audio device was unmuted")
+        if self.allow_fallback_changes and not starting:
+            self._fallbacks = {key: identity(node) for key, node in current.items()
+                               if key not in expected}
+        result = {}
+        for kind, name in expected:
+            node = current[kind, name]
             streams = self.streams(state, kind)
             # A resumed stream may still target a muted device despite the default.
             # Count only verified alternatives, excluding monitors and unlinked streams.
-            alternates = {n["index"] for (k, _), n in self.original.items() if k == kind}
+            alternates = {n["index"] for (k, other), n in current.items()
+                          if k == kind and other != name}
             result[kind] = dict(selected=self.pact("get-default-" + kind) == name,
                                 muted=node["mute"], state=node["state"],
                                 active=sum(s[kind] == node["index"] for s in streams),
@@ -163,15 +211,10 @@ class Desktop:
             raise ValueError("need a local PipeWire desktop separate from the stereo session")
         self.env.update(PIPEWIRE_REMOTE="pipewire-0", PIPEWIRE_RUNTIME_DIR=str(runtime),
                         PULSE_SERVER="unix:" + str(runtime / "pulse/native"), LC_ALL="C")
-        state = self.snapshot()
+        state, original, _ = self._graph()
         self.require_idle(state)
-        original = {}
-        for key, node in devices(state):
-            if key in original:
-                raise RuntimeError("ambiguous desktop audio device name")
-            if key in NAMES.items():
-                raise RuntimeError("an Apollo desktop session is already published")
-            original[key] = node
+        if original.keys() & NAMES.items():
+            raise RuntimeError("an Apollo desktop session is already published")
         return original
 
     def __enter__(self):
@@ -186,9 +229,9 @@ class Desktop:
                     # The server may apply the mute before pactl times out.
                     self.changed.append((kind, name))
                     self.pact(f"set-{kind}-mute", node["index"], 1)
-            state = self.snapshot()
+            state, current, _ = self._graph()
             self.require_idle(state)
-            self.check_fallbacks(dict(devices(state)))
+            self.check_fallbacks(current)
             for kind in NAMES:
                 self.children.append(sp.Popen(tunnel(self.folder, kind), env=self.env,
                                               stdin=sp.DEVNULL, stdout=sp.DEVNULL,
@@ -234,9 +277,10 @@ class Desktop:
         active = set()
         clean = clean and not self.detached
         failed_launch = starting and bool(self.children)
+        failure = None
 
-        def inspect():
-            state = self.snapshot()
+        def inspect(*, guard=False):
+            state, nodes, writes = self._graph(guard=guard)
             for kind, key in STREAMS.items():
                 # During a failed launch we cannot tell whether even a
                 # paused stream briefly attached to a disappearing tunnel.
@@ -244,10 +288,24 @@ class Desktop:
                 if any(failed_launch or not s["corked"] or s.get(kind) not in targets
                        for s in state[key]):
                     active.add(kind)
-            return dict(devices(state))
+            return nodes, writes
+
+        def guarded(deadline):
+            nonlocal clean, failure
+            while True:
+                nodes, writes = inspect(guard=True)
+                if not writes:
+                    return nodes
+                clean = False
+                if time.monotonic() >= deadline:
+                    # Preserve the last unambiguous endpoints for default
+                    # rollback, but never restore mutes after a timeout.
+                    failure = failure or RuntimeError(MUTE_ERROR)
+                    return nodes
+                time.sleep(.05)
 
         try:
-            nodes = inspect()
+            nodes = guarded(time.monotonic() + MUTE_TIMEOUT)
             # An orphaned stream can appear corked between unlink and
             # rerouting. Never unmute a fallback after a lost backend.
             if self.children:
@@ -259,11 +317,12 @@ class Desktop:
                          and present == self.published
                          and (starting or len(present) == len(NAMES))
                          and all(p.poll() is None for p in self.children[:len(present)]))
-                if self.mute_fallbacks(nodes):
-                    clean = False
                 remember = self.keep_defaults and not starting and (clean or self.detached)
                 if self.published and not remember:
                     self.restore_defaults(present)
+        except BaseException as exc:
+            # Even a failed inspection must not skip the removal guard.
+            failure = failure or exc
         finally:
             for child in self.children:
                 child.terminate()
@@ -275,20 +334,25 @@ class Desktop:
                     child.wait(2)
         # Exiting pw-cli closes its socket. Desktop graph removal is
         # asynchronous, so wait for the removal before restoring mutes.
-        deadline = time.monotonic() + 2
-        while True:
-            current = inspect()
-            if not current.keys() & NAMES.items():
-                break
-            if time.monotonic() >= deadline:
-                raise RuntimeError("Apollo desktop devices still present, leaving fallbacks muted")
-            time.sleep(.05)
+        try:
+            deadline = time.monotonic() + 2
+            while True:
+                current = guarded(deadline)
+                if not current.keys() & NAMES.items():
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Apollo desktop devices still present, leaving fallbacks muted")
+                time.sleep(.05)
+        except BaseException as exc:
+            failure = failure or exc
+        if failure is not None:
+            raise failure
         for i, key in enumerate(self.changed):
             if i:
-                current = inspect()
+                current, _ = inspect()
             kind, name = key
             old, now = self.original[key], current.get(key)
-            if (not clean or current.keys() & NAMES.items() or not now
+            if (not clean or current.keys() & NAMES.items() or not now or key in self._no_restore
                     or identity(old) != identity(now) or old["volume"] != now["volume"]
                     or kind in active or (self.children and not (self.folder / "ready").is_file())):
                 self.left_muted = True

@@ -597,20 +597,25 @@ def check_panel_route(tree, op, channel, line_max, focus, names):
 def panel_target(tree, args, hp_max=0, line_max=None, names=()):
     """Match one actual readback path, never a default slot in the map."""
     op = "direct" if args.verb == "direct" else args.operation
+    mon = panel_output(tree)
+    level = readback(tree, mon + "/CRMonitorLevel")
+    if type(level) not in (int, float) or not -96 <= level <= 0 or not (2 * float(level)).is_integer():
+        raise ValueError("invalid MON level readback")
+    if level > -22 and op != "level" and not (op == "mute" and args.value == "on"):
+        raise ValueError("above -22 dB, only lowering MON or muting is available")
     if op in INPUTS:
         key = input_key(op, args.input)
         path = PAIR[args.input - 1] + "/" + INPUTS[op]
     else:
         key = op
-        path = panel_output(tree, hp=op == "hp") + "/" + OUTPUTS[op]
+        path = (panel_output(tree, True) if op == "hp" else mon) + "/" + OUTPUTS[op]
 
     old = readback(tree, path)
     focus = readback(tree, "/devices/0/FrontPanelFocus")
     if focus not in ("monitor", "headphone", "input1", "input2"):
         raise ValueError("unknown physical focus")
     if op == "direct":
-        mon = panel_output(tree)
-        if (readback(tree, mon + "/CRMonitorLevel") != -96 or readback(tree, mon + "/Mute") is not True
+        if (level != -96 or readback(tree, mon + "/Mute") is not True
                 or readback(tree, mon + "/DimOn") is not False or readback(tree, mon + "/MixToMono") is not False):
             raise ValueError("direct monitoring requires MON muted at minimum with DIM and MONO off")
         # Only the bench offers a level edit with MON muted at minimum.

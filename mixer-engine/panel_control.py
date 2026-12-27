@@ -83,8 +83,8 @@ def capabilities(values, bench, resume=0, hp_ceiling=0, *, bench_inputs=False, l
     preamp = focus == "unset" and type(selected) is int and selected in (0, 1)
     if (bench and focus != "monitor") or (focus not in ("monitor", "headphone") and not preamp):
         return ()
-    if (direct not in ROUTES or
-            raw > 148 or values["talkback_active"] or values["altmon_selection"]
+    if (direct not in ROUTES or type(raw) is not int or not 0 <= raw <= 192
+            or values["talkback_active"] or values["altmon_selection"]
             or values["preamp_0_hiz"]):
         return ()
     for i in range(2):
@@ -99,6 +99,12 @@ def capabilities(values, bench, resume=0, hp_ceiling=0, *, bench_inputs=False, l
               and not values["hp1_level_raw"])
     if connections(values) != LINE_PAIR:
         return _input_options(values) if inputs else ()
+    if raw > 148:
+        # A physical turn above the write ceiling permits only attenuation
+        # back into range or an explicit mute, even under DIM or MONO.
+        if bench:
+            return ()
+        return ("level",) if muted else ("level", "mute")
     hp = ()
     playing = not muted and (raw == EFFECT_LIMIT if bench else live)
     if clean and (parked or playing):
@@ -223,7 +229,9 @@ class PanelControls(LocalMonitor):
 
     def accepts_route(self, direct, parked):
         if self.busy and self.target["direct_monitor"] != self.route:
-            return parked and direct in (self.route, "changing", self.target["direct_monitor"])
+            if direct == "changing":
+                return parked
+            return (parked or not self.bench) and direct in (self.route, self.target["direct_monitor"])
         return direct == self.route
 
     def accepts_inputs(self, values):
@@ -258,11 +266,12 @@ class PanelControls(LocalMonitor):
         # Desktop users also operate physical switches. A recorder run
         # admits only the confirmed or currently dispatched combination.
         active = effects(values)
-        if active and (values["direct_monitor"] == "changing" or
-                       (self.busy and self.target["direct_monitor"] != self.route)):
+        if active and values["direct_monitor"] == "changing":
             return False
         if not self.bench:
             return True
+        if active and self.busy and self.target["direct_monitor"] != self.route:
+            return False
         if active and values["direct_monitor"] != "off":
             return False
         return (active == self.confirmed_effects or
@@ -280,6 +289,14 @@ class PanelControls(LocalMonitor):
         self.nonce = secrets.token_hex(16) if options else ""
         self.observer._push_to_clients(self.property_path, " ".join((self.nonce, *options)))
 
+    def _matches_target(self, values):
+        # A desktop send changes only the route. The driver reports the
+        # target mask only after both DSPs consume it and the panel fence
+        # succeeds. A later knob turn is independent of that receipt.
+        if not self.bench and self.target["direct_monitor"] != self.previous["direct_monitor"]:
+            return values["direct_monitor"] == self.target["direct_monitor"]
+        return values == self.target
+
     def sample(self, values):
         now = _now()
         self.count += 1
@@ -293,7 +310,7 @@ class PanelControls(LocalMonitor):
         if self.busy:
             if now - self.stamp >= .5:
                 self.mismatch = True
-            if values == self.target:
+            if self._matches_target(values):
                 self.moved = True
             elif self.moved or (values != self.previous and not (
                     self.target["direct_monitor"] != self.previous["direct_monitor"]
@@ -377,7 +394,7 @@ class PanelControls(LocalMonitor):
             while self.count < end and self._live() and _now() < limit:
                 await asyncio.sleep(.01)
             if (not self._live() or self.mismatch or self.count < end or not self.moved or
-                    self.observer.last_panel != target or _now() >= limit):
+                    not self._matches_target(self.observer.last_panel) or _now() >= limit):
                 return
             self.route = target["direct_monitor"]
             self.confirmed_effects = effects(target)
