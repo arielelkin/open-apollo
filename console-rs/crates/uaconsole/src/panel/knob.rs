@@ -4,13 +4,13 @@ use super::*;
 use houston::ImageData;
 use std::f32::consts::PI;
 
-fn face(size: u32, position: Option<f64>, focus: bool, enabled: bool) -> ImageData {
+fn face(size: u32, position: Option<f64>, focus: bool, enabled: bool, muted: bool) -> ImageData {
     let n = size * 2;
     let r = size as f32;
     let sweep = 0.75 * PI;
     let stop = (2.0 * position.unwrap_or(0.0) as f32 - 1.0) * sweep;
     let (sin, cos) = stop.sin_cos();
-    let accent = if focus { GREEN } else if enabled { BLUE } else { DIM };
+    let accent = if muted { RED } else if focus { GREEN } else if enabled { BLUE } else { DIM };
     let mut rgba = Vec::with_capacity((n * n * 4) as usize);
     for row in 0..n {
         let y = (row as f32 + 0.5) / r - 1.0;
@@ -55,11 +55,14 @@ pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect
     let input = matches!(kind, PanelControl::Gain(_));
     let action = mixer.panel_control(kind);
     let preview = mixer.panel_preview(kind);
-    let position = preview.or(db).map(|db| kind.encoder(db).0);
-    let fingerprint = position.map_or(0, |v| (v * 10000.0).round() as u64 + 1) * 4
+    let position = preview.or(db).map(|db| kind.ring_position(db));
+    let muted = kind == PanelControl::Level && mixer.store().topology().monitor.as_ref()
+        .and_then(|output| mixer.panel_value(&output.mute())).and_then(Value::as_bool) == Some(true);
+    let fingerprint = position.map_or(0, |v| (v * 10000.0).round() as u64 + 1) * 8
+        + u64::from(muted) * 4
         + u64::from(focus) * 2 + u64::from(action.is_some());
     if let Some(key) = ui.assets.images.put_raster(&format!("panel/{kind:?}"), fingerprint, || {
-        Some(face(r.w as u32, position, focus, action.is_some()))
+        Some(face(r.w as u32, position, focus, action.is_some(), muted))
     }) {
         ui.image(&key, r, None, None, 1.0);
     }
@@ -102,6 +105,24 @@ pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_rings_track_the_taper_without_rescaling_gestures() {
+        for kind in [PanelControl::Level, PanelControl::Headphones] {
+            for (raw, step) in [(0, 0), (1, 1), (42, 2), (72, 3), (131, 13),
+                                (140, 15), (148, 17), (156, 19), (192, 54)] {
+                let db = (raw as f64 - 192.0) / 2.0;
+                assert!((kind.ring_position(db) - step as f64 / 54.0).abs() < 0.002);
+            }
+            for raw in 0..=192 {
+                let db = (raw as f64 - 192.0) / 2.0;
+                assert!(kind.ring_position(db) <= kind.ring_position(db + 0.5));
+                assert_eq!(kind.encoder(db), (raw as f64 / 192.0, 192));
+            }
+        }
+        let gain = PanelControl::Gain(0);
+        assert_eq!(gain.ring_position(37.0), gain.encoder(37.0).0);
+    }
 
     #[test]
     fn minimum_headphone_level_is_not_a_mute_receipt() {

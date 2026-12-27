@@ -4,10 +4,14 @@ use super::*;
 use engine_model::{Desktop, DesktopInput};
 use rack::{Control, ControlId};
 
-fn button(ui: &mut Ui, s: &Desktop, r: Rect, action: &str, text: &str, main: bool) {
-    ui.fill(r, if main { GREEN } else { LINE });
-    label(ui, r, text, if action == "mute" || action == "unmute" { 12.0 } else { 15.0 }, if main { BASE } else { TEXT }, Align::Center);
-    ui.hit(r, ControlId { strip: s.id().into(), control: Control::Desktop(action.into()) }, HitKind::Tap);
+fn desktop_action(s: &Desktop, action: &str) -> ControlId {
+    ControlId { strip: s.id().into(), control: Control::Desktop(action.into()) }
+}
+
+fn button(ui: &mut Ui, s: &Desktop, r: Rect, action: &str, text: &str) {
+    ui.fill(r, LINE);
+    label(ui, r, text, 15.0, TEXT, Align::Center);
+    ui.hit(r, desktop_action(s, action), HitKind::Tap);
 }
 
 fn disabled(ui: &mut Ui, r: Rect, text: &str) {
@@ -89,7 +93,7 @@ pub fn transport(ui: &mut Ui, s: &Desktop, live: bool) {
         let text = if s.recording() { "Recording stopped" } else { "Speakers off" };
         let confirm = r(358.0, 188.0);
         if s.can_disconnect() {
-            button(ui, s, confirm, "off", text, false);
+            button(ui, s, confirm, "off", text);
         } else {
             disabled(ui, confirm, text);
             let reason = match s.detail() {
@@ -97,6 +101,8 @@ pub fn transport(ui: &mut Ui, s: &Desktop, live: bool) {
                 Some("monitor_live") => "MON unmuted",
                 Some("monitor_level") => "MON above minimum",
                 Some("monitor_effects") => "DIM or MONO on",
+                Some("monitor_talkback") => "Talkback on",
+                Some("monitor_inputs") => "Input routing changed",
                 _ => return,
             };
             label(ui, r(28.0, 318.0), reason, 14.0, DIM, Align::Left);
@@ -125,16 +131,14 @@ pub fn transport(ui: &mut Ui, s: &Desktop, live: bool) {
         // Desktop mute is independent of panel telemetry. Allow silencing
         // during a gap without offering a level increase or unmute.
         if live {
-            button(ui, s, r(140.0, 41.0), "down", "−", false);
-            button(ui, s, r(186.0, 41.0), "up", "+", false);
+            button(ui, s, r(140.0, 41.0), "down", "−");
+            button(ui, s, r(186.0, 41.0), "up", "+");
         }
-        if live || !muted {
-            button(ui, s, r(232.0, 116.0), if muted { "unmute" } else { "mute" },
-                   if muted { "Unmute desktop" } else { "Mute desktop" }, muted);
-        }
+        let id = (live || !muted).then(|| desktop_action(s, if muted { "unmute" } else { "mute" }));
+        mute_button(ui, r(232.0, 116.0), 0.0, Some(muted), id);
     }
 
     if matches!(s.phase(), "ready" | "select") {
-        button(ui, s, r(761.0, 171.0), "stop", "Disconnect", false);
+        button(ui, s, r(761.0, 171.0), "stop", "Disconnect");
     }
 }

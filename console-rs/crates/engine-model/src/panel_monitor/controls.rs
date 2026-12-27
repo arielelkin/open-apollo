@@ -281,7 +281,16 @@ impl PanelControl {
         ControlId { strip: strip.into(), control }
     }
 
-    /// Normalized encoder position and number of intervals between its
+    /// Physical ring travel uses the mixer taper, independently of the
+    /// exact half-dB ticks used for relative gestures and command targets.
+    pub fn ring_position(self, db: f64) -> f64 {
+        match self {
+            Gain(_) => tapers::preamp::tapered_from_db(db),
+            _ => tapers::monitor::tapered_from_db(db),
+        }
+    }
+
+    /// Normalized gesture position and number of intervals between its
     /// endpoints. The sampled mixer taper cannot round-trip every MON code.
     pub fn encoder(self, db: f64) -> (f64, u16) {
         if matches!(self, Gain(_)) {
@@ -297,6 +306,7 @@ impl PanelControl {
         let level = (value * 192.0).round() as u8;
         match self {
             Level if current <= 148 => Some(level.min(148).min(current + 12)),
+            Level if current <= 192 => Some(if level < current { level.min(148) } else { current }),
             Headphones => {
                 // A gesture at or above the current position may never
                 // reduce an existing level above the grant ceiling.
@@ -354,12 +364,12 @@ impl EngineMixer {
         let inputs = [Input::read(self, 0)?, Input::read(self, 1)?];
         if !grant.allows_inputs(inputs, kind) { return None; }
         let (raw, muted) = self.panel_mon()?;
-        if raw > 148 { return None; }
         let parked = raw == 0 && muted;
         let active = Dim.value(self)? + Mono.value(self)?;
         let current = kind.value(self)?;
-        let attenuate_only = kind == Level && (active != 0 || (muted && !grant.bench));
+        let attenuate_only = kind == Level && (raw > 148 || active != 0 || (muted && !grant.bench));
         let allowed = match kind {
+            _ if raw > 148 => !grant.bench && (kind == Level || (kind == Mute && !muted)),
             Level => raw != 0 || !attenuate_only,
             Mute => active == 0 || !muted,
             Direct(_) => parked && active == 0
@@ -797,7 +807,7 @@ mod tests {
     #[test]
     fn panel_drag_never_inverts_direction_or_changes_a_stationary_level() {
         for kind in [Level, Headphones, Gain(0), Gain(1)] {
-            let range = match kind { Level => 0..=148, Headphones => 0..=192, _ => 10..=47 };
+            let range = match kind { Level | Headphones => 0..=192, _ => 10..=47 };
             for current in range {
                 let db = if matches!(kind, Gain(_)) { current as f64 } else { (current as f64 - 192.0) / 2.0 };
                 let (position, steps) = kind.encoder(db);
@@ -811,7 +821,8 @@ mod tests {
                     let down = kind.drag(current, (position - delta).max(0.0), None).unwrap();
                     let up = kind.drag(current, (position + delta).min(1.0), None).unwrap();
                     assert!(down <= current && current <= up, "{kind:?} at {current}");
-                    if kind == Headphones { assert_eq!(up, current); }
+                    if kind == Headphones || current > 148 { assert_eq!(up, current); }
+                    if kind == Level && down != current { assert!(down <= 148); }
                 }
             }
         }
@@ -845,7 +856,9 @@ mod tests {
         assert_eq!(Level.drag(0, 1.0, None), Some(12));
         assert_eq!(Level.drag(140, 1.0, None), Some(148));
         assert_eq!(Level.drag(148, 0.0, None), Some(0));
-        assert_eq!(Level.drag(149, 0.0, None), None);
+        assert_eq!(Level.drag(156, 155.0 / 192.0, None), Some(148));
+        assert_eq!(Level.drag(192, 0.0, None), Some(0));
+        assert_eq!(Level.drag(193, 0.0, None), None);
         assert_eq!(Level.drag(148, f64::NAN, None), None);
         assert_eq!(Headphones.drag(130, 1.0, None), Some(130));
         assert_eq!(Headphones.drag(130, 0.0, None), Some(0));

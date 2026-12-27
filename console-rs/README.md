@@ -156,8 +156,12 @@ including a single channel at zero. This describes the OS audio route.
 The hardware input meters can still move. In recording mode the status
 identifies which system level needs adjustment before recording.
 The launcher sends device availability, routing and level data over stdin
-and receives desktop button requests over stdout. **Desktop** level and
-**Mute desktop** act on the virtual playback device. The owner can supply
+and receives desktop button requests over stdout. **MUTE** becomes a red
+**UNMUTE** when muted. On input strips these buttons affect monitoring
+only, leaving recording intact. **MON** controls the hardware monitor
+outputs. **Desktop** level and mute act on virtual playback. The monitor
+and headphone rings follow the mixer taper while the dB values show the
+device readback. The owner can supply
 `--monitor-socket PATH` separately for the hardware controls. **Disconnect**
 keeps the session open until the launcher receives a separate confirmation.
 Additional windows show **Connected · Read only** and follow an existing

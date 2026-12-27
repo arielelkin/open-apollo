@@ -28,6 +28,7 @@ const BLUE: Rgba = Rgba::rgb8(118, 195, 255);
 const GREEN: Rgba = Rgba::rgb8(97, 227, 181);
 const AMBER: Rgba = Rgba::rgb8(255, 202, 109);
 const RED: Rgba = Rgba::rgb8(255, 123, 123);
+const MUTE_FILL: Rgba = Rgba::rgb8(194, 45, 62);
 
 pub fn assets() -> Assets {
     // No installation is probed, even for headless frames.
@@ -100,6 +101,24 @@ fn control_face(ui: &mut Ui, r: Rect, enabled: bool, fill: Rgba) -> Rect {
     ui.fill(r, if enabled { BLUE } else { LINE });
     ui.fill(inner, fill);
     inner
+}
+
+// Keep the full row as the pointer and keyboard target, including any
+// caption to the left. Only a confirmed state can name the next action.
+fn mute_button(ui: &mut Ui, row: Rect, caption_width: f32, muted: Option<bool>, id: Option<rack::ControlId>) {
+    let button = row.inset(caption_width, 0.0, 0.0, 0.0);
+    let Some(muted) = muted else {
+        label(ui, button, "—", 12.0, DIM, Align::Center);
+        return;
+    };
+    let (title, fill, text) = if muted {
+        ("UNMUTE", MUTE_FILL, Rgba::WHITE)
+    } else {
+        ("MUTE", BASE, if id.is_some() { TEXT } else { DIM })
+    };
+    control_face(ui, button, id.is_some(), fill);
+    label(ui, button, title, 12.0, text, Align::Center);
+    if let Some(id) = id { ui.hit(row, id, HitKind::Tap); }
 }
 
 // Only controls carrying an owner-issued action get a blue outline and a hit.
@@ -175,24 +194,16 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     switch(ui, cell(1, 1), "Ø Inv", state(p.phase()), GREEN, mixer.panel_control(PanelControl::Phase(index)));
     switch(ui, Rect::new(x, 363.0, w, 36.0), "Stereo link", state(strip.stereo()), GREEN,
            mixer.panel_control(PanelControl::Link));
-    // The label follows this strip's reported send, never the clicked target.
-    let action = mixer.panel_input_action(index);
-    let send = mixer.panel_input_monitor(index);
-    let (state, color) = match send {
-        Some("on") => ("ON", GREEN),
-        Some("off") => ("OFF", if action.is_some() { TEXT } else { DIM }),
-        Some("changing") => ("…", AMBER),
-        _ => ("—", DIM),
+    // Muting this send leaves the recording path alone.
+    let (state, color, muted) = match mixer.panel_input_monitor(index) {
+        Some("on") => ("ON", GREEN, Some(false)),
+        Some("off") => ("OFF", DIM, Some(true)),
+        Some("changing") => ("…", AMBER, None),
+        _ => ("—", DIM, None),
     };
-    let button = Rect::new(x, 422.0, w, 42.0);
-    control_face(ui, button, action.is_some(),
-                 if send == Some("on") { Rgba::rgb8(23, 51, 48) } else { BASE });
-    label(ui, Rect::new(x + 12.0, 422.0, w - 60.0, 42.0), "Monitor", 15.0,
-          if action.is_some() { TEXT } else { DIM }, Align::Left);
-    label(ui, Rect::new(x + w - 58.0, 422.0, 46.0, 42.0), state, 12.0, color, Align::Right);
-    if let Some(id) = action {
-        ui.hit(button, id, HitKind::Tap);
-    }
+    label(ui, Rect::new(x, 422.0, 70.0, 22.0), "Monitor", 14.0, TEXT, Align::Left);
+    label(ui, Rect::new(x, 444.0, 70.0, 20.0), state, 12.0, color, Align::Left);
+    mute_button(ui, Rect::new(x, 422.0, w, 42.0), 78.0, muted, mixer.panel_input_action(index));
 }
 
 fn mark(ui: &mut Ui, x: f32, y: f32, scale: f32, color: Rgba) {
@@ -274,14 +285,13 @@ pub fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &EngineMi
         label(ui, Rect::new(490.0, y, 25.0, 24.0), side, 12.0, DIM, Align::Left);
         meter(bars.as_deref_mut().unwrap_or(ui), 516.0, y, 394.0, meters.read(i + 2, store, output.meters.get(i)));
     }
-    let muted = if mon.mute { "MON MUTED" } else { "MON UNMUTED" };
-    let mute = Rect::new(490.0, 350.0, 137.0, 49.0);
-    let action = mixer.panel_control(PanelControl::Mute);
-    let tint = if mon.mute { RED } else { GREEN };
-    let inner = control_face(ui, mute, action.is_some(), BASE);
-    ui.fill(inner, tint.with_alpha(0.15));
-    label(ui, mute, muted, 12.0, tint, Align::Center);
-    if let Some(id) = action { ui.hit(mute, id, HitKind::Tap); }
+    let muted = match mixer.panel_value(&output.mute()) {
+        Some(Value::Bool(value)) => Some(*value),
+        _ => None,
+    };
+    label(ui, Rect::new(490.0, 350.0, 36.0, 49.0), "MON", 12.0, TEXT, Align::Left);
+    mute_button(ui, Rect::new(490.0, 350.0, 137.0, 49.0), 40.0, muted,
+                mixer.panel_control(PanelControl::Mute));
     let state = |path: &str| mixer.panel_value(path).and_then(Value::as_bool);
     switch(ui, Rect::new(635.0, 350.0, 133.0, 49.0), "Dim", state(&output.dim()), AMBER,
            mixer.panel_control(PanelControl::Dim));
@@ -316,5 +326,29 @@ pub fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &EngineMi
         label(ui, Rect::new(28.0, 508.0, 904.0, 32.0),
               "Meters in dBFS",
               14.0, DIM, Align::Left);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rack::{Control, ControlId, Draw};
+
+    #[test]
+    fn mute_title_and_red_fill_follow_readback_even_when_read_only() {
+        let assets = assets();
+        let row = Rect::new(42.0, 422.0, 178.0, 42.0);
+        let id = ControlId { strip: "panel".into(), control: Control::MonitorMute };
+        for enabled in [false, true] {
+            for (muted, title) in [(None, "—"), (Some(false), "MUTE"), (Some(true), "UNMUTE")] {
+                let mut ui = Ui::new(&assets);
+                mute_button(&mut ui, row, 78.0, muted, enabled.then(|| id.clone()));
+                assert_eq!(ui.list.text_in(row).as_deref(), Some(title));
+                assert_eq!(ui.hit_rect(&id), (enabled && muted.is_some()).then_some(row));
+                let red = ui.list.items.iter().any(|d| matches!(d, Draw::Fill { color, .. }
+                    if color.a == 1.0 && color.r > 0.7 && color.g < 0.3 && color.b < 0.3));
+                assert_eq!(red, muted == Some(true));
+            }
+        }
     }
 }

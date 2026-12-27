@@ -25,7 +25,7 @@ def exercise(refuse, disconnect=False, idle=False, direct=False):
         async with running(direct=direct) as (session, source, port):
             folder = session.path.parent
             script = folder / "test.drive"
-            lines = ["await text SUPERVISED", "await text Monitor OFF",
+            lines = ["await text SUPERVISED", "await text Monitor OFF UNMUTE",
                      "notext Direct monitoring", "notext Enable direct"]
             if not direct:
                 lines.append("await monitor false false -22.0 dB")
@@ -161,9 +161,9 @@ async def desktop(record, *, interrupted=False):
             "await text Driver update required", "notext INPUT", "echo update",
             "await text Mixer already in use", "notext INPUT", "echo mixer",
             "await text Audio unavailable", "notext Test instruction", "echo unknown",
-            "await text Connected · Read only", "text INPUT", "text MONITOR", "text Monitor OFF",
+            "await text Connected · Read only", "text INPUT", "text MONITOR", "text Monitor OFF UNMUTE",
             "notext Beta", "hits desktop- 0", "hits panel- 0", "echo observing",
-            "await text No Apollo connected", "notext Twin", "notext MUTED", "echo unplugged",
+            "await text No Apollo connected", "notext Twin", "notext MUTE", "echo unplugged",
             "await text System input unassigned", "notext Sound Settings", "echo selecting",
             "await text System output above 100%", "echo above",
             *(["await text System input muted", "echo input-muted",
@@ -183,14 +183,16 @@ async def desktop(record, *, interrupted=False):
                 "await text L 100%", "text OS input", "text R 65%", "text App on muted output", "echo input-levels",
                 "await text OS input muted", "text Connected", "echo input-muted",
                 "await text OS input unassigned", "notext L 100%", "text Connected", "echo input-absent",
-                "await text L 90%", "text R 90%", "text Connected", "click @295,524", "await text Unmute",
-                "click @220,524", "await text Desktop 75%",
+                "await text L 90%", "text R 90%", "text Connected", "text Desktop 70% − + MUTE",
+                "click @295,524", "await text Desktop 70% − + UNMUTE",
+                "click @220,524", "await text Desktop 75% − + UNMUTE",
+                "click @295,524", "await text Desktop 75% − + MUTE",
             ]),
             *([
-                "echo active", "await text Audio interrupted", "text MUTED",
+                "echo active", "await text Audio interrupted", "text MON UNMUTE",
                 "click @180,524", "click @650,524", "click @455,524",
-                "await text Disconnecting", "text MUTED", "echo stopping",
-                "await text Closing audio", "notext MUTED", "notext kHz", "echo expired",
+                "await text Disconnecting", "text MON UNMUTE", "echo stopping",
+                "await text Closing audio", "notext MUTE", "notext kHz", "echo expired",
             ] if interrupted else [
                 "click @801,524", "await text Disconnect pending", "hits desktop- 0",
                 "text MON unmuted", "echo live", "await text Waiting for MON",
@@ -202,7 +204,7 @@ async def desktop(record, *, interrupted=False):
             ]),
             "await text Disconnected", "notext INPUT", "notext MONITOR", "notext UNKNOWN",
             *(["text Other devices left muted"] if interrupted else ["notext Other devices left muted"]),
-            "notext MUTED", "notext Twin", "notext Test instruction", "hits desktop- 0",
+            "notext MUTE", "notext Twin", "notext Test instruction", "hits desktop- 0",
         ]) + "\n")
         env = dict(PATH="/usr/bin:/bin", HOME=str(folder), XDG_RUNTIME_DIR=str(folder),
                    XDG_CONFIG_HOME=str(folder), XDG_CACHE_HOME=str(folder),
@@ -274,7 +276,8 @@ async def desktop(record, *, interrupted=False):
                 await send("ready", "mute", volume=70, muted=False, input_selected=True,
                            input_muted=False, input_volume=[90, 90])
                 await send("ready", "up", volume=70, muted=True)
-                await send("ready", None if interrupted else "stop", volume=75, muted=True)
+                await send("ready", "unmute", volume=75, muted=True)
+                await send("ready", None if interrupted else "stop", volume=75, muted=False)
             if interrupted:
                 await expect("active")
                 await send("interrupt", "off")
@@ -305,7 +308,7 @@ async def runtime_console(*, desktop, bench):
     async with running(runtime=True, bench=bench, bench_inputs=bench) as (session, source, port):
         folder = session.path.parent
         script = folder / "controls.drive"
-        lines = ["await text Monitor OFF", "text Hardware knob", "text MON MUTED",
+        lines = ["await text Monitor OFF UNMUTE", "text Hardware knob", "text MON UNMUTE",
                  "text Stereo link OFF", "text Speakers / ALT Main"]
         if desktop and bench:
             # Even an explicitly supplied bench socket must not grant the
@@ -330,7 +333,7 @@ async def runtime_console(*, desktop, bench):
                 "text -INF Muted", "text 39 dB GAIN",
                 "drag @585,190 0 -45", "notext Checking",
                 "click @560,375", "await monitor false false -INF", "await text Blue outlines",
-                "text MON UNMUTED", "text MIN MON at MIN", "echo low",
+                "text MON MUTE", "text MIN MON at MIN", "echo low",
                 # At hardware step 32, the general mixer taper mapped
                 # one point down to *more* volume. Start from physical
                 # readback, change fine mode and drift sideways too.
@@ -366,7 +369,7 @@ async def runtime_console(*, desktop, bench):
                 # HP is at minimum without a restore grant. No LINE permission yet.
                 "drag @815,190 0 30", "drag @130,170 0 -30", "click @180,295",
                 "click @130,442", "text Checking readback", "hits panel- 0", "notext Device limit",
-                "await text Blue outlines", "text Monitor ON", "text Monitor OFF",
+                "await text Blue outlines", "text Monitor ON MUTE", "text Monitor OFF UNMUTE",
                 "text 38 dB Send 1 on", "text MIN Send 1 on",
                 "click @350,442", "await text Blue outlines", "notext Monitor OFF",
                 "text MIN Sends on", "click @130,442", "await text Blue outlines", "text Monitor OFF",

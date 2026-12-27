@@ -2,8 +2,8 @@
 # Use the built-in view with neither vendor resources nor test layouts.
 await monitor true true -54.0 dB
 await text READ ONLY
-text MON MUTED
-notext UNMUTED
+text MON UNMUTE
+notext MON MUTE
 text -54.0 dB
 text LINE
 text 38 dB
