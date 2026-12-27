@@ -534,8 +534,13 @@ An idle selection change alone preserves learned limits.
   knob with HP selected to set an upper bound. Software can restore up
   to that bound, at most 148 and 12 steps up per request. A physical
   reduction lowers the bound even if a different control is now selected.
-  Changing MON level or mute, losing eligibility or losing fresh readback
-  clears the bound. The driver never changes focus or HP routing.
+  Software attenuation to zero preserves the bound. MON level and mute
+  changes through 136 also preserve it while HP stays fixed. At muted
+  nonzero MON and unmuted zero the driver withholds the limit and
+  refuses HP changes. Moving HP and MON in the same sample, setting
+  MON above 136, enabling a send or effect, or losing eligibility or
+  fresh readback clears the bound. The driver never changes focus or
+  HP routing.
   Independent adjustment during playback has software coverage. First
   run the matching bench check with an independent recorder on MON.
   Then check both analog outputs with speakers disconnected and headphones

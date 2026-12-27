@@ -61,34 +61,38 @@ static bool ua_mkii_desktop_eligible(struct ua_device *ua, enum ua_mkii_panel_sc
 u32 ua_mkii_hp_ceiling(struct ua_device *ua)
 {
 	lockdep_assert_held(&ua->lock);
-	if (!ua_mkii_monitor_fresh(ua) || !ua_mkii_desktop_eligible(ua, UA_MKII_HEADPHONES))
+	if (!ua_mkii_monitor_fresh(ua) || !ua_mkii_desktop_eligible(ua, UA_MKII_HEADPHONES) ||
+	    !ua_mkii_hp_position(ua))
 		return 0;
 	return ua->mkii_monitor.hp_ceiling;
 }
 
-/* At fixed MON, observe zero before learning a physical HP limit.
- * Only an HP-focused turn can raise it. Preserve it across selection
- * changes and track our writes so they never look like knob turns.
+/* Learn a physical HP limit at fixed MON. Keep it through ordinary MON
+ * changes, including muted nonzero and unmuted zero. No HP command or
+ * calibration in those intermediate positions. Moving both controls
+ * together cannot establish or retain a limit.
  */
 static void ua_mkii_hp_observe(struct ua_device *ua)
 {
 	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
 	const u32 *rb = ua->mixer_rb_data;
 	u32 hp = UA_RB_HP1_VOLUME(rb[2]);
+	bool position = ua_mkii_hp_position(ua);
+	bool moved = hp != s->hp_last;
 
-	if (!ua_mkii_desktop_eligible(ua, UA_MKII_HEADPHONES)) {
+	if (!ua_mkii_desktop_eligible(ua, UA_MKII_HEADPHONES) || (s->hp_busy && !position)) {
 		if (s->hp_busy)
 			s->invalid = true;
 		ua_mkii_hp_reset(s);
 		return;
 	}
 	if (!ua_mkii_monitor_fresh(ua) ||
-	    ((s->monitor ^ rb[2]) & UA_MKII_MON_FIELDS))
+	    (moved && (!position || ((s->monitor ^ rb[2]) & UA_MKII_MON_FIELDS))))
 		ua_mkii_hp_reset(s);
-	if (!s->busy && s->hp_zero && hp != s->hp_last &&
+	if (!s->busy && s->hp_zero && moved &&
 	    (hp < s->hp_ceiling || (UA_RB_HP_FOCUS_VALID(rb[0]) && UA_RB_HP_FOCUS_HP(rb[0]))))
 		s->hp_ceiling = min_t(u32, hp, 148);
-	if (!hp)
+	if (position && !hp)
 		s->hp_zero = true;
 	s->hp_last = hp;
 }
@@ -410,6 +414,7 @@ static int ua_mkii_direct_change(struct ua_device *ua, unsigned int input,
 		goto done;
 	}
 	s->busy = s->direct_busy = true;
+	ua_mkii_hp_reset(s);
 	ua_mkii_line_reset(s);
 	ret = ua_strips_mkii_set_direct(ua, input, on);
 	ua_mkii_release_running(ua, flags);

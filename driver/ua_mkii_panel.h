@@ -87,6 +87,13 @@ static bool ua_mkii_hp_live(struct ua_device *ua, u32 mon)
 		raw <= ua->mkii_monitor.resume_level;
 }
 
+static bool ua_mkii_hp_position(struct ua_device *ua)
+{
+	u32 mon = ua->mixer_rb_data[2];
+
+	return ua_mkii_parked(mon) || ua_mkii_hp_live(ua, mon);
+}
+
 static bool ua_mkii_link_matched(const u32 *rb)
 {
 	u32 f = rb[0];
@@ -98,8 +105,8 @@ static bool ua_mkii_link_matched(const u32 *rb)
 		UA_RB_PREAMP_PHASE(f, 0) == UA_RB_PREAMP_PHASE(f, 1);
 }
 
-/* Cached observations only. LINE limits may survive a change of output
- * volume. Commands still require both outputs parked, checked below.
+/* Cached observations only. Learned limits may survive a change of MON
+ * volume. Commands still require the appropriate output position below.
  */
 static bool ua_mkii_panel_eligible(struct ua_device *ua, enum ua_mkii_panel_scope scope)
 {
@@ -124,7 +131,8 @@ static bool ua_mkii_panel_eligible(struct ua_device *ua, enum ua_mkii_panel_scop
 			return false;
 		if (bench && (mkii_controls != 2 || !ua_mkii_line_parked(rb[2])))
 			return false;
-		if (hp && !ua_mkii_parked(rb[2]) && !ua_mkii_hp_live(ua, rb[2]))
+		if (hp && (UA_RB_MON_VOLUME(rb[2]) > 136 ||
+			   UA_RB_MON_DIM(rb[2]) || UA_RB_MON_MONO(rb[2])))
 			return false;
 		if (scope == UA_MKII_LINE &&
 		    (mkii_controls != 1 || UA_RB_MON_VOLUME(rb[2]) > 148 ||
@@ -159,6 +167,7 @@ static bool ua_mkii_panel_eligible(struct ua_device *ua, enum ua_mkii_panel_scop
 static bool ua_mkii_panel_allowed(struct ua_device *ua, enum ua_mkii_panel_scope scope)
 {
 	return (scope != UA_MKII_LINE || ua_mkii_line_parked(ua->mixer_rb_data[2])) &&
+		(scope != UA_MKII_HEADPHONES || ua_mkii_hp_position(ua)) &&
 		ua_mkii_panel_eligible(ua, scope);
 }
 

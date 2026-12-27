@@ -96,9 +96,10 @@ the owner allows attenuation. **Up to** shows the highest level available
 on the next gesture, up to 6 dB higher and at most −22 dB. At **MIN**,
 **Device limit** means no higher HP level is available yet. To establish
 the limit, bring HP to minimum, then select HP and use the physical knob
-to raise it to the desired maximum. Switching the knob to another target
-preserves this limit. Turning HP down physically lowers it. Changing MON
-level or mute, enabling DIM or MONO, or activating a send clears it. The first
+to raise it to the desired maximum. Switching the knob to another target,
+lowering HP in Console or adjusting MON up to −28 dB preserves this limit.
+Turning HP down physically lowers it. Raising MON above −28 dB, enabling
+DIM or MONO, or activating a send clears it. The first
 reduction from above −22 dB goes to −22 dB or lower. **MIN** is the
 headphone encoder's lowest reading. A headphone change leaves MON alone.
 

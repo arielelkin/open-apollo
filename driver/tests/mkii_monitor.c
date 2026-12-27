@@ -90,7 +90,7 @@ static enum fault {
 	DROP_WRITE, WRONG_GAIN, WRONG_MUTE, COLLATERAL, NO_ZERO, LATE_STOP,
 	EXPIRED_ACK, FROZEN_ACK, UNEXPECTED_SEQ, STOP_AT_FINAL_READ, REENTRANT,
 	DIRECT_BLIP, HP_AFTER, BUSY_AGAIN, REVERSE_FLAGS, LATE_GAIN,
-	FOCUS_BLIP, SELECT_AFTER, SOURCE_AFTER,
+	FOCUS_BLIP, SELECT_AFTER, SOURCE_AFTER, HP_BLIP,
 } fault;
 
 static u64 ktime_get_boottime_ns(void) { return now; }
@@ -299,6 +299,13 @@ static void msleep(int ms)
 		ua_mkii_monitor_readback(u, now);
 		u->mixer_rb_data[0] ^= BIT(26);
 		u->mixer_rb_generation++;
+	}
+	if (fault == HP_BLIP && writes) {
+		*rb ^= BIT(8);
+		ua_mkii_monitor_readback(u, now);
+		*rb ^= BIT(8);
+		u->mixer_rb_generation++;
+		fault = OK;
 	}
 	ua_mkii_monitor_readback(u, now);
 	mutex_unlock(&u->lock);
@@ -916,6 +923,7 @@ static void desktop_selection(void)
 		assert(change(UA_MKII_DIRECT1, 1) == -ESTALE && !sends);
 		assert(!change(UA_MKII_HP, 0));
 		assert(!change(UA_MKII_DIRECT1, 1));
+		assert(!s->hp_ceiling && !s->hp_zero);
 		bench_hp(12);
 		assert(!change(UA_MKII_DIRECT1, 0) && sends == 2);
 		readback();
@@ -1018,8 +1026,8 @@ static void headphones(void)
 	REVOKE(rb[0] &= ~BIT(27); rb[3] |= BIT(29));
 	REVOKE(rb[2] |= BIT(17));
 	REVOKE(rb[2] |= BIT(31));
-	REVOKE(rb[2] |= 1);
-	REVOKE(rb[2] &= ~BIT(16));
+	REVOKE(rb[2] |= 137);
+	REVOKE(rb[2] = 135 | (20 << 8)); /* both moved on one sample */
 	REVOKE(rb[38] = U32_MAX);
 	REVOKE(rb[2] |= 255 << 8);
 	REVOKE(routed = s->direct_mask = 2);
@@ -1063,6 +1071,7 @@ static void live_headphones(void)
 {
 	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
 	u32 *rb = unit.mixer_rb_data;
+	s64 stale[] = { UA_MKII_HP, 24, 0, 0 };
 
 	runtime(1);
 	panel_monitor(136); /* No unmute at zero yet. */
@@ -1092,36 +1101,87 @@ static void live_headphones(void)
 		assert(change(UA_MKII_HP, 25) && !change(UA_MKII_HP, 24));
 		assert(rb[2] == (mon | (24 << 8)) && last_mask == 0xff00);
 		assert(!change(UA_MKII_LEVEL, 0) && !change(UA_MKII_MUTE, 1));
-		assert(!s->hp_ceiling && UA_RB_HP1_VOLUME(rb[2]) == 24);
+		assert(s->hp_ceiling == 24 && UA_RB_HP1_VOLUME(rb[2]) == 24);
 	}
 
-	/* Both endpoints are legal but changing MON revokes the ceiling,
-	 * even between polls, including parked <-> playing transitions.
+	/* Calibrate once. Switching the hardware knob and changing MON do
+	 * not touch HP. A stale offer cannot survive any of those moves.
 	 */
 	runtime(1);
-	panel_monitor(0);
-	panel_monitor(136);
-	rb[0] |= BIT(26);
+	panel_hp(0);
+	panel_hp(24);
+	assert(!change(UA_MKII_HP, 12));
+	rb[0] &= ~BIT(27); /* select input 2 */
+	rb[3] |= BIT(28);
+	readback();
+	assert(!change(UA_MKII_MUTE, 0));
+	assert(!change(UA_MKII_LEVEL, 12));
+	stale[2] = unit.mixer_rb_generation;
+	assert(!change(UA_MKII_LEVEL, 24));
+	assert(!change(UA_MKII_MUTE, 1));
+	assert(s->hp_ceiling == 24 && change(UA_MKII_HP, 24));
+	mutex_lock(&unit.lock);
+	assert(!ua_mkii_hp_ceiling(&unit)); /* hidden at muted nonzero MON */
+	mutex_unlock(&unit.lock);
+	assert(!change(UA_MKII_MUTE, 0));
+	rb[2] = (12 << 8) | 12;
+	readback();
+	stale[3] = now + NSEC_PER_SEC;
+	assert(ua_mkii_control_request(&unit, stale) == -ESTALE);
+	assert(s->hp_ceiling == 24 && !change(UA_MKII_HP, 24));
+	assert(rb[2] == ((24 << 8) | 12) && change(UA_MKII_HP, 25));
+	assert(!change(UA_MKII_HP, 12));
+	assert(!change(UA_MKII_LEVEL, 0) && change(UA_MKII_HP, 24));
+	assert(!change(UA_MKII_MUTE, 1) && !change(UA_MKII_HP, 24));
+	assert(rb[2] == (BIT(16) | (24 << 8)));
+
+	/* A software reduction to zero preserves a learned maximum.
+	 * A physical turn to zero removes it, even across a MON change.
+	 */
+	assert(!change(UA_MKII_HP, 0));
+	assert(!change(UA_MKII_MUTE, 0) && !change(UA_MKII_LEVEL, 12));
+	assert(!change(UA_MKII_HP, 12));
+	rb[0] |= BIT(26) | BIT(27);
+	rb[2] = 12;
+	readback();
+	assert(!change(UA_MKII_LEVEL, 24));
+	assert(!s->hp_ceiling && change(UA_MKII_HP, 1));
+
+	/* Both endpoints are valid for HP on their own. A simultaneous
+	 * change cannot authorize a larger limit or keep the old one.
+	 */
 	rb[2] = 136;
 	readback();
 	rb[2] |= 24 << 8;
 	readback();
-	assert(s->hp_ceiling == 24 && !change(UA_MKII_HP, 12));
-	rb[2]--;
+	assert(s->hp_ceiling == 24 && s->resume_level == 136);
+	rb[2] = 135 | (30 << 8);
 	readback();
-	assert(!s->hp_ceiling && !s->hp_zero && change(UA_MKII_HP, 13));
-	rb[2] = 135;
-	readback();
-	rb[2] |= 24 << 8;
-	readback();
-	assert(s->hp_ceiling == 24);
-	panel_hp(24);
-	assert(!s->hp_ceiling && !s->hp_zero);
+	assert(!s->hp_ceiling && !s->hp_zero && change(UA_MKII_HP, 31));
+
+	/* A physical turn away and back between command polls still
+	 * invalidates a MON transaction that's already been published.
+	 */
+	runtime(1);
 	panel_hp(0);
 	panel_hp(24);
-	assert(s->hp_ceiling == 24);
-	rb[2] = (24 << 8) | 135;
+	fault = HP_BLIP;
+	assert(change(UA_MKII_MUTE, 0) == -EIO);
+	assert(s->invalid && s->published == 1 && !s->verified);
+	assert(!s->hp_ceiling && !s->hp_zero);
+
+	/* Moving HP while hidden invalidates the previous user limit.
+	 * A return to a legal MON position cannot resurrect it.
+	 */
+	runtime(1);
+	panel_hp(0);
+	panel_hp(24);
+	rb[2] = 24 << 8;
 	readback();
+	assert(s->hp_ceiling == 24 && change(UA_MKII_HP, 12));
+	rb[2] = 23 << 8;
+	readback();
+	rb[2] |= 135;
 	readback();
 	assert(!s->hp_ceiling && !s->hp_zero);
 	assert(!change(UA_MKII_HP, 12) && change(UA_MKII_HP, 13));

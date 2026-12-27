@@ -148,7 +148,9 @@ software ceiling and stop audio. Do not rely on the app to limit it.
   and turn the knob to minimum and then to the desired upper limit.
   You may then select a different control. Use `monitor hp -80`
   for an absolute target. Restores are limited to that physical setting,
-  6 dB per move and −22 dB overall. Changing MON level or mute,
+  6 dB per move and −22 dB overall. Software attenuation to minimum
+  and ordinary MON volume or mute changes through −28 dB preserve the
+  limit. Turning HP down physically lowers it. Raising MON above −28 dB,
   enabling a send or effect, or losing fresh readback clears the limit.
   The optional `hpmaxN` tag alongside `hp` gives the highest permitted
   upward raw target for one move. Without that tag only decreases are

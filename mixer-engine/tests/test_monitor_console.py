@@ -510,8 +510,10 @@ async def runtime_console(*, desktop, bench):
                     assert source.current["hp1_level_raw"] == 43
                     source.hp_ceiling = 44
                     await asyncio.wait_for(gui.stdout.readuntil(b"hp-live\n"), 10)
-                    # A second physical calibration with MON now playing.
-                    source.applied = dict(source.current, monitor_level_raw=136,
+                    # Preserve the physical HP limit while playing on MON
+                    # with the front panel now selecting a preamp.
+                    source.applied = dict(source.current, front_panel_focus="unset", front_panel_input=0,
+                                          monitor_level_raw=136,
                                           monitor_level_tapered=monitor_hw_to_tapered(136),
                                           monitor_mute=False)
                     await asyncio.wait_for(gui.stdout.readuntil(b"line-permission\n"), 10)

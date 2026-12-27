@@ -346,6 +346,17 @@ def test_headphone_cli_during_stereo_playback():
             assert session.options == ("level", "mute", "hp", "hpmax44", "dim", "mono")
             assert source.current == dict(before, hp1_level_raw=32,
                                           hp1_level_tapered=control.monitor_hw_to_tapered(32))
+            # MON mute hides the HP grant at nonzero MON. Reopening MON
+            # permits a fresh bounded restore, never the older offer.
+            stale = f"{session.nonce} hp 44\n".encode()
+            assert (await cli(session, port, "mute", "on"))[0] == 0
+            assert "hp" not in session.options
+            assert (await cli(session, port, "hp", "-74"))[0] == 1
+            assert source.current["hp1_level_raw"] == 32
+            assert (await cli(session, port, "mute", "off"))[0] == 0
+            assert "hpmax44" in session.options
+            assert await request(session.path, stale) == b"declined " + stale
+            assert (await cli(session, port, "hp", "-73.5"))[0] == 1
             assert (await cli(session, port, "hp", "-74"))[0] == 0
             assert source.current == before and not session.invalid
     asyncio.run(run())
