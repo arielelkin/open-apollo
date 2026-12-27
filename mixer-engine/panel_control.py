@@ -337,6 +337,10 @@ class PanelControls(LocalMonitor):
         """Called only after both streams are running and their owners checked."""
         _require(not self.invalid and self.write is None, "control session unavailable")
         _require(not self.desktop or line_permission is not None, "desktop permission missing")
+        if self.desktop and self.path.name != "monitor.sock":
+            # Only advertise an override. The CLI already knows the default
+            # and resolves per-launch names inside its own private directory.
+            self.observer.state.get_prop_dict(self.property_path)["panel_socket"] = self.path.name
         self.line_permission = line_permission
         self.write = write
 

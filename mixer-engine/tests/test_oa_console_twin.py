@@ -1,0 +1,470 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Cold desktop sessions using temporary files, a fake worker and fake audio."""
+
+from contextlib import nullcontext
+import io
+import json
+from pathlib import Path
+import shutil
+import stat
+import struct
+import sys
+import tempfile
+import unittest
+from unittest.mock import MagicMock, Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import oa_console_twin as twin
+
+
+def panel(generation, route="off", mute=1, count=0):
+    return f"""headphone_focus monitor
+selected_input 0
+altmon_select 0
+readback generation {generation}
+direct monitor {route}
+monitor raw 0 mute {mute} dim 0 mono 0
+headphone raw 44 talk 0
+meter words 80004000 04000200
+switches 1 pad 0 lowcut 0 phase 0 link 0
+input 1 line 1 phantom 0 gain 39 hiz1 0
+switches 2 pad 0 lowcut 1 phase 1 link 0
+input 2 line 1 phantom 0 gain 39 hiz1 0
+controls attempted {count} published {count} verified {count} busy 0 invalid 0
+"""
+
+
+class TestService(unittest.TestCase):
+    def test_require_root_peer_and_version_before_any_request(self):
+        for uid, greeting in ((1234, twin.profile.GREETING), (0, b"ready\n")):
+            with self.subTest(uid=uid, greeting=greeting), patch.object(twin.socket, "socket") as sock:
+                peer = sock.return_value.__enter__.return_value
+                peer.getsockopt.return_value = struct.pack("3i", 1, uid, 0)
+                peer.makefile.return_value = io.BytesIO(greeting)
+                with self.assertRaises(RuntimeError), twin.connection(lambda: False) as request:
+                    request("prepare")
+                peer.sendall.assert_not_called()
+                sock.assert_called_once()
+
+    def test_only_empty_greeting_retries_and_cancellation_stops_before_prepare(self):
+        for case in ("retired", "cancelled", "timeout"):
+            with self.subTest(case=case), patch.object(twin.socket, "socket") as sock, \
+                    patch.object(twin, "time") as clock:
+                peer = sock.return_value.__enter__.return_value
+                peer.getsockopt.return_value = struct.pack("3i", 1, 0, 0)
+                ready = twin.profile.GREETING + b"ok prepare\n"
+                peer.makefile.side_effect = [io.BytesIO(), io.BytesIO(), io.BytesIO(
+                    ready if case == "retired" else b"")]
+                if case == "timeout":
+                    with self.assertRaisesRegex(RuntimeError, "unavailable"), twin.connection(lambda: False):
+                        self.fail("unexpected request")
+                else:
+                    with twin.connection(lambda: case == "cancelled") as request:
+                        if case == "cancelled":
+                            self.assertIsNone(request)
+                        else:
+                            request("prepare")
+                self.assertEqual(sock.call_count, 1 if case == "cancelled" else 3)
+                self.assertEqual(peer.sendall.call_count, int(case == "retired"))
+                clock.sleep.assert_called_with(2)
+
+    def test_reject_mismatched_response_without_retry(self):
+        with patch.object(twin.socket, "socket") as sock:
+            peer = sock.return_value.__enter__.return_value
+            peer.getsockopt.return_value = struct.pack("3i", 1, 0, 0)
+            peer.makefile.return_value = io.BytesIO(twin.profile.GREETING + b"ok load\n")
+            with self.assertRaises(RuntimeError), twin.connection(lambda: False) as request:
+                request("prepare")
+            peer.sendall.assert_called_once_with(b"prepare\n")
+            sock.assert_called_once()
+
+
+class TestTwin(unittest.TestCase):
+    def replace(self, module, name, value):
+        replacement = patch.object(module, name, value)
+        self.addCleanup(replacement.stop)
+        return replacement.start()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = root = Path(tmp.name)
+        for key in ("MOD", "HOLD", "DRIVER"):
+            self.replace(twin.profile, key, root / key)
+        for key in ("BOOT", "SND", "SOUND", "ASOUND"):
+            self.replace(twin, key, root / key)
+        import panel_readback
+        self.replace(panel_readback, "ASOUND", twin.ASOUND)
+        twin.BOOT.write_text("test-boot\n")
+        twin.SND.mkdir()
+        twin.SOUND.mkdir()
+        self.dev = root / "pci"
+        self.dev.mkdir()
+        (self.dev / "uevent").touch()
+        self.backend = twin.Twin(self.dev)
+        self.replace(twin.socket, "socket", MagicMock())
+        self.replace(twin, "graph_environment", Mock(return_value=("pipewire", {"PATH": twin.SYSTEM_PATH})))
+        self.replace(twin.shutil, "which", Mock(return_value="tool"))
+        self.replace(twin, "initialized", Mock(return_value=100))
+        self.replace(twin, "output", Mock(wraps=self.output))
+        self.replace(twin.validation, "desktop_layout", Mock())
+        self.replace(twin, "connection", lambda cancelled: nullcontext(self.command))
+        self.clock = 0
+        self.replace(twin, "time", Mock(monotonic=lambda: self.clock, sleep=self.advance))
+        self.replace(twin.sp, "Popen", Mock(side_effect=self.spawn))
+        self.replace(twin.sp, "run", Mock())
+        self.child = Mock()
+        self.child.poll.return_value = None
+        self.child.wait.side_effect = self.reap
+        self.backend.pcm_owners = Mock(return_value=[root / "capture", root / "playback"])
+        self.commands = []
+        self.route = "unknown"
+        self.generation = 1
+        self.proc = twin.ASOUND / "card7"
+        self.proc.mkdir(parents=True)
+        self.mixer = self.proc / "mixer_state"
+        (self.proc / "io_map").touch()
+        self.assertFalse(self.backend.used(root))
+
+    @staticmethod
+    def output(program, *args, **kwargs):
+        return {
+            "pipewire": "Compiled with libpipewire 1.4.9\nLinked with libpipewire 1.4.9\n",
+            "wireplumber": "Compiled with libwireplumber 0.5.6\nLinked with libwireplumber 0.5.6\n",
+            "udevadm": "ACP_IGNORE=1\nPULSE_IGNORE=1\n",
+        }[program]
+
+    def advance(self, seconds):
+        self.clock += seconds
+        self.generation += 1
+        if self.proc.exists():
+            text = panel(self.generation, self.route)
+            self.mixer.write_text(text if "grant" in self.commands else text.partition("controls ")[0])
+            if "grant" in self.commands and self.child.poll.return_value is None:
+                self.periods(True)
+
+    def command(self, name):
+        self.commands.append(name)
+        if name == "load":
+            twin.profile.DRIVER.mkdir()
+            (self.dev / "driver").symlink_to(twin.profile.DRIVER)
+            (self.dev / "sound/card7").mkdir(parents=True)
+            (self.root / "ua_apollo0").touch()
+        if name == "start":
+            self.route = "off"
+            self.periods(False, number=0)
+        if name == "stop":
+            self.route = "unknown"
+
+    def periods(self, running, number=1):
+        owner = "hrtimer" if running else "idle"
+        (self.proc / "period_irq").write_text(f"""transport {int(running)}
+transport_gen {number}
+period_irq 0
+rate 48000
+buffer_frames 8192
+fallbacks 0
+irq_dead 0
+stops 0
+owner_rec {owner}
+owner_play {owner}
+elapsed_hrtimer_rec {self.generation}
+elapsed_hrtimer_play {self.generation}
+""")
+
+    def spawn(self, args, *, cwd, env, stdin, start_new_session):
+        self.assertEqual(self.commands[-1], "grant")
+        self.assertEqual(env["HOME"], env["XDG_RUNTIME_DIR"])
+        self.assertIn("--no-new-privs", args)
+        self.assertIn("--desktop-controls", args)
+        self.assertEqual(args[args.index("--stereo-session") + 1], "7")
+        self.folder = Path(cwd) / "oa-stereo-test"
+        self.folder.mkdir()
+        (self.folder / "ready").touch()
+        self.periods(True)
+        return self.child
+
+    def reap(self, timeout):
+        self.child.poll.return_value = 0
+        shutil.rmtree(self.folder)
+        if self.proc.exists():
+            self.periods(False)
+            twin.profile.MOD.mkdir()
+            (twin.profile.MOD / "refcnt").write_text("0")
+            for side in "cp":
+                path = self.proc / f"pcm0{side}/sub0"
+                path.mkdir(parents=True)
+                (path / "status").write_text("closed")
+        return 0
+
+    def session(self, stopping=lambda: False):
+        return self.backend.open(self.root, None, 4710, stopping, self.root / "m-123456789abc.sock")
+
+    def test_physical_line_gain_above_write_limit_still_allows_audio(self):
+        self.backend.proc = self.proc
+        self.mixer.write_text(panel(2, "off").replace("gain 39", "gain 65"))
+        self.backend.parked(True)
+        _, state, _ = twin.decode(self.mixer.read_text())
+        self.assertIsNone(twin.shutdown_issue(state))
+        self.assertEqual(twin.shutdown_issue(dict(state, direct_monitor="input1")), "monitor_inputs")
+
+    def test_old_monitor_socket_does_not_block_new_window(self):
+        old = self.root / "monitor.sock"
+        old.touch()
+        with self.session() as audio:
+            args = twin.sp.Popen.call_args.args[0]
+            self.assertEqual(args[args.index("--monitor-socket") + 1], audio.monitor)
+            self.assertNotEqual(audio.monitor, old)
+        self.assertTrue(old.exists())
+
+    def test_session_orders_access_and_stop(self):
+        with self.session() as audio:
+            self.assertIs(audio, self.backend)
+            self.assertEqual(self.commands, ["prepare", "load", "isolate", "start", "grant", "revoke", "ping"])
+            permission = self.folder / twin.LINE_PERMISSION
+            self.assertFalse(permission.exists())
+
+            def drain(seconds):
+                self.assertFalse(permission.exists())
+                self.assertTrue((self.folder / "controls-closing").exists())
+                (self.folder / "controls-idle").touch()
+                self.advance(seconds)
+
+            with patch.object(twin.time, "sleep", drain), audio.controls():
+                self.assertTrue(permission.is_file())
+            self.assertFalse(permission.exists())
+            self.assertIsNone(audio.shutdown_issue())
+            audio.clear_sends()
+        twin.sp.run.assert_not_called()
+        self.assertEqual(self.commands[-2:], ["stop", "remove"])
+        self.child.stdin.close.assert_called_once()
+        self.assertTrue(self.backend.used(self.root))
+
+    def test_period_stall_with_ready_file_keeps_lease(self):
+        with self.assertRaisesRegex(ValueError, "stalled PCM"), self.session() as audio:
+            path = self.proc / "period_irq"
+            previous = path.read_text()
+            self.advance(4)
+            path.write_text(previous)
+            audio.check()
+        self.assertNotIn("stop", self.commands)
+
+    def test_unexpected_duplex_restart_keeps_lease(self):
+        with self.assertRaisesRegex(ValueError, "transport restarted"), self.session() as audio:
+            self.advance(4)
+            self.periods(True, number=2)
+            audio.check()
+        self.assertNotIn("stop", self.commands)
+
+    def test_cancel_before_load_does_not_consume_appearance(self):
+        with self.session(lambda: True) as audio:
+            self.assertIsNone(audio)
+        self.assertEqual(self.commands, ["prepare"])
+        self.assertFalse(self.backend.used(self.root))
+
+    def test_unsupported_runtime_rejected_before_driver_access(self):
+        twin.output.return_value = "Linked with libpipewire 1.4.8\n"
+        with self.assertRaisesRegex(ValueError, "PipeWire"), self.session():
+            self.fail("unexpected launch")
+        self.assertEqual(self.commands, [])
+        self.assertFalse(self.backend.used(self.root))
+
+    def test_missing_tool_rejected_before_driver_access(self):
+        twin.shutil.which.return_value = None
+        with self.assertRaisesRegex(RuntimeError, "missing pw-dump"), self.session():
+            self.fail("unexpected worker access")
+        self.assertEqual(self.commands, [])
+
+    def test_require_matching_installed_protocol(self):
+        self.replace(twin.profile, "ROOT", self.root)
+        self.replace(twin, "trusted", Mock())
+        self.replace(twin, "BRIDGE", Mock())
+        self.replace(twin.os, "access", Mock(return_value=True))
+        self.replace(twin.os, "getuid", Mock(return_value=1234))
+        self.replace(twin.os, "geteuid", Mock(return_value=1234))
+        sock = self.replace(twin.profile, "SOCKET", Mock())
+        sock.lstat.return_value = Mock(st_uid=1234, st_mode=stat.S_IFSOCK | 0o600)
+        (self.root / "uid").write_text("1234")
+        protocol = self.root / "protocol"
+        self.assertFalse(self.backend.available())
+        protocol.write_text("obsolete")
+        self.assertFalse(self.backend.available())
+        protocol.write_text(twin.profile.PROTOCOL)
+        self.assertTrue(self.backend.available())
+
+    def test_lost_window_after_start_never_opens_pcms(self):
+        with self.session(Mock(side_effect=[False, EOFError])) as audio:
+            self.assertIsNone(audio)
+        self.assertEqual(self.commands, ["prepare", "load", "isolate", "start", "stop", "remove"])
+        twin.sp.Popen.assert_not_called()
+
+    def test_appearance_changed_during_prepare(self):
+        twin.initialized.return_value += 1
+        with self.assertRaisesRegex(RuntimeError, "connection changed"), self.session():
+            self.fail("unexpected launch")
+        self.assertEqual(self.commands, ["prepare"])
+
+    def test_launch_failure_still_revokes_without_unsafe_stop(self):
+        twin.sp.Popen.side_effect = OSError("no daemon")
+        with self.assertRaisesRegex(OSError, "no daemon"), self.session():
+            self.fail("unexpected launch")
+        self.assertEqual(self.commands[-2:], ["grant", "revoke"])
+
+    def test_unknown_fault_withdraws_permission_and_holds(self):
+        with self.assertRaisesRegex(RuntimeError, "lost route"), self.session() as audio, audio.controls():
+            raise RuntimeError("lost route")
+        self.assertFalse(self.folder.exists())
+        self.assertEqual(self.commands[-1], "ping")
+        self.assertFalse(self.backend.detached)
+
+    def test_changed_pcm_owner_blocks_stop_even_on_normal_exit(self):
+        with self.assertRaisesRegex(RuntimeError, "PCM owner changed"), self.session() as audio:
+            audio.pcm_owners.return_value = [self.root / "other", self.root / "playback"]
+        self.assertEqual(self.commands[-1], "ping")
+        self.child.wait.assert_called_once()
+
+    def unplug(self):
+        shutil.rmtree(self.dev)
+        shutil.rmtree(self.proc)
+        self.backend.raw.unlink()
+
+    def test_detach_only_after_nodes_disappear_and_daemon_exits(self):
+        with self.session() as audio:
+            self.unplug()
+            audio.nodes[0].touch()
+            self.assertFalse(audio.removed())
+            audio.nodes[0].unlink()
+            self.assertTrue(audio.removed())
+            raise RuntimeError("lost PCM")
+        self.assertEqual(self.commands[-2:], ["ping", "detach"])
+        self.assertTrue(self.backend.detached)
+        self.child.wait.assert_called_once()
+
+    def test_removal_during_startup_yields_no_audio(self):
+        self.backend.pcm_owners.side_effect = self.unplug
+        with self.session() as audio:
+            self.assertIsNone(audio)
+        self.assertEqual(self.commands[-2:], ["revoke", "detach"])
+        self.assertTrue(self.backend.detached)
+
+    def test_missing_idle_confirmation_prevents_shutdown(self):
+        with self.assertRaisesRegex(RuntimeError, "still in progress"), self.session() as audio, audio.controls():
+            pass
+        self.assertNotIn("stop", self.commands)
+
+    def test_stalled_panel_after_stop_prevents_remove(self):
+        def stalled(seconds):
+            if self.commands[-1] == "stop":
+                self.mixer.write_text(panel(self.generation, "unknown"))
+            else:
+                self.advance(seconds)
+
+        with patch.object(twin.time, "sleep", stalled), self.assertRaisesRegex(RuntimeError, "stale Twin"):
+            with self.session():
+                pass
+        self.assertEqual(self.commands[-1], "stop")
+
+    def test_clear_each_confirmed_send_once(self):
+        with self.session() as audio:
+            self.route = "on"
+            self.advance(.1)
+            twin.output.return_value = json.dumps("a" * 32 + " direct1 direct2")
+            calls = []
+
+            def clear(args, **kwargs):
+                channel = args[args.index("input") + 1]
+                self.assertEqual(args[-4:], ["direct", "off", "--socket", audio.monitor])
+                calls.append(channel)
+                self.route = "input2" if channel == "1" else "off"
+                self.advance(.1)
+
+            twin.sp.run.side_effect = clear
+            audio.clear_sends()
+            self.assertEqual(calls, ["1", "2"])
+
+    def test_uncertain_clear_never_retries(self):
+        with self.assertRaisesRegex(OSError, "lost receipt"), self.session() as audio:
+            self.route = "on"
+            self.advance(.1)
+            twin.output.return_value = json.dumps("a" * 32 + " direct1 direct2")
+            twin.sp.run.side_effect = OSError("lost receipt")
+            audio.clear_sends()
+        twin.sp.run.assert_called_once()
+        self.assertNotIn("stop", self.commands)
+
+    def test_headphone_change_during_clear_does_not_invalidate_send_receipt(self):
+        with self.session() as audio:
+            self.route = "input1"
+            self.advance(.1)
+            twin.output.return_value = json.dumps("a" * 32 + " direct1")
+
+            def clear(*args, **kwargs):
+                self.route = "off"
+                self.advance(.1)
+                self.mixer.write_text(self.mixer.read_text().replace("headphone raw 44", "headphone raw 45"))
+
+            twin.sp.run.side_effect = clear
+            audio.clear_sends()
+        twin.sp.run.assert_called_once()
+
+    def test_shutdown_mute_change_still_prevents_dispatch(self):
+        with self.assertRaisesRegex(RuntimeError, "panel changed"), self.session() as audio:
+            self.route = "input1"
+            self.advance(.1)
+
+            def offer(*args):
+                self.mixer.write_text(panel(self.generation, self.route, mute=0))
+                return json.dumps("a" * 32 + " direct1")
+
+            twin.output.side_effect = offer
+            audio.clear_sends()
+        twin.sp.run.assert_not_called()
+
+    def test_control_change_during_clear_prevents_dispatch(self):
+        with self.assertRaisesRegex(RuntimeError, "panel changed"), self.session() as audio:
+            self.route = "input1"
+            self.advance(.1)
+
+            def offer(*args):
+                self.mixer.write_text(panel(self.generation, self.route, count=1))
+                return json.dumps("a" * 32 + " direct1")
+
+            twin.output.side_effect = offer
+            audio.clear_sends()
+        twin.sp.run.assert_not_called()
+        self.assertNotIn("stop", self.commands)
+
+    def test_private_graph_requires_stereo_line_recording_and_monitor_playback(self):
+        graph = []
+
+        def add(kind, **info):
+            number = len(graph)
+            graph.append(dict(id=number, type="PipeWire:Interface:" + kind, info=info))
+            return number
+
+        def link(source, out_port, sink, in_port):
+            add("Link", **{
+                "output-node-id": source, "input-node-id": sink,
+                "output-port-id": add("Port", props={"port.name": out_port}),
+                "input-port-id": add("Port", props={"port.name": in_port}),
+            })
+
+        line, monitor, pulse = [add("Node", props={"node.name": name, "node.async": True})
+                               for name in ("oa_line", "oa_monitor", "PipeWire")]
+        for side in ("FL", "FR"):
+            link(line, "capture_" + side, pulse, "input_" + side)
+            link(pulse, "output_" + side, monitor, "playback_" + side)
+        with self.session() as audio:
+            twin.output.return_value = json.dumps(graph)
+            self.mixer.write_text(panel(self.generation, self.route, mute=0))
+            audio.check_links()
+            self.assertEqual(twin.output.call_args.kwargs["env"]["PIPEWIRE_RUNTIME_DIR"], str(self.folder))
+            graph[line]["info"]["props"]["node.async"] = False
+            twin.output.return_value = json.dumps(graph)
+            with self.assertRaisesRegex(RuntimeError, "synchronous"):
+                audio.check_links()
+            graph[line]["info"]["props"]["node.async"] = True
+            graph[3]["info"]["props"]["port.name"] = "capture_FR"
+            twin.output.return_value = json.dumps(graph)
+            with self.assertRaisesRegex(RuntimeError, "route"):
+                audio.check_links()

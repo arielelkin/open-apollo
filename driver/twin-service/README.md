@@ -3,6 +3,8 @@
 This optional systemd socket handles one desktop user's cold Twin session.
 The socket listens at boot. Only an explicit client request can load the
 module. Installation leaves PCI, audio devices and the running kernel alone.
+For the per-user launcher and audio tools, see
+[Console desktop audio](../../console-rs/README.md#desktop-audio-on-linux).
 
 The [driver limits](../TWIN-MKII.md#duplex-mode) apply. This profile needs a
 single Twin MkII DUO on PCI, a translated IOMMU domain, the supported firmware

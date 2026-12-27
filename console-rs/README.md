@@ -51,10 +51,13 @@ or a meter is at its floor. Console groups small fluctuations below
 and missing readings still appear on the next panel refresh. This only
 affects the display. Meter acquisition and recording run continuously.
 
-Each input's **Monitor** button shows its direct send to MON L/R. **OFF**
-means that send is at zero. **ON** means it is centered. Direct monitoring
-starts off. Monitor mute, headphone level and software monitoring in a
-recording application are independent.
+**Input monitoring** selects a centered send to MON L/R for that input.
+In a desktop session **MUTE** silences its contribution while preserving
+the selection. Red **UNMUTE** restores the selected mix. Both choices
+start off and neither silences the input to recording applications.
+The [CLI and Console](../mixer-engine/PANEL-MONITOR.md#input-monitoring-and-mute)
+share these settings. Earlier observers report just the actual send.
+Software monitoring in a recording application is separate.
 
 Blue outlines identify hardware controls available through the current
 [local session](../mixer-engine/PANEL-MONITOR.md#local-panel-controls).
@@ -77,14 +80,16 @@ knob selects. Changing the hardware selection cancels a drag in progress.
 Dim captions on inactive knobs show a current constraint when known.
 For example, **HP > MIN** means the headphone level is above minimum,
 and **Send 1 on** means input 1 is feeding the monitor mix.
-To adjust a direct send, mute MON at minimum and turn off DIM and MONO.
+To change the effective direct send, including through strip mute,
+mute MON at minimum and turn off DIM and MONO.
 Enabling a send also requires HP at minimum. You can turn off an active
-send at any HP level.
+send at any HP level. Use the physical MON mute to silence a live mix.
 
 Unmute starts at minimum. Later in the same session, the owner
 can also offer unmute at or below the last unmuted level. Each gesture
 can raise the level by up to 6 dB with a ceiling of −22 dB. While muted,
-the level can only decrease. With both sends off, the owner can offer
+Console can only lower the level. You can still turn the physical MON
+knob in either direction. With both sends off, the owner can offer
 DIM or MONO individually through −28 dB. While either effect is active
 only attenuation and mute remain available alongside a bounded clear.
 Return to muted minimum to clear both separately if needed.
@@ -143,23 +148,26 @@ helper, leaves full mixer preferences alone and rejects `--writes`. A stale
 or disconnected observer hides the readings. The normal mixer and its
 artwork remain available without `--panel`.
 
-The Linux desktop launcher can supply `--panel --desktop-session` when it owns
-the audio session. The window shows **No Apollo connected** until the launcher
+The [desktop launcher](#desktop-audio-on-linux) supplies
+`--panel --desktop-session` when it owns the audio session.
+The window shows **No Apollo connected** until the launcher
 detects a device. The mixer appears automatically when the local observer
-supplies fresh readings. The device name comes from the live observer.
+supplies fresh readings. The observer supplies the name, channel layout,
+meter paths and available controls. The title bar shows whether the OS
+uses the Apollo for input and output independently.
 An owner can report **Waiting for Apollo power cycle** when an attachment
 has already been used for a cold start. **App on muted output** or
 **App on muted input** means an active stream is still routed to another
 muted device. Console does not move that stream or unmute the device.
 The owner can also report a muted, unassigned or silent OS input,
 including a single channel at zero. This describes the OS audio route.
-The hardware input meters can still move. In recording mode the status
-identifies which system level needs adjustment before recording.
+The hardware input meters can still move.
 The launcher sends device availability, routing and level data over stdin
 and receives desktop button requests over stdout. **MUTE** becomes a red
 **UNMUTE** when muted. On input strips these buttons affect monitoring
 only, leaving recording intact. **MON** controls the hardware monitor
-outputs. **Desktop** level and mute act on virtual playback. The monitor
+outputs. **OS output volume** and its mute control act on the virtual
+playback device, before the hardware volume controls. The monitor
 and headphone rings follow the mixer taper while the dB values show the
 device readback. The owner can supply
 `--monitor-socket PATH` separately for the hardware controls. **Disconnect**
@@ -203,6 +211,50 @@ Keep speakers and headphones disconnected throughout this test.
 
 ## Install
 
+### Desktop audio on Linux
+
+The optional desktop launcher runs the existing Console, mixer and CLI
+with a single duplex audio session. This release has a live desktop
+backend for one **Apollo Twin MkII DUO at 48 kHz**. Other models can use the
+ordinary mixer installation below. A layout visible in a simulation does
+not establish hardware support.
+
+Use the Rust prerequisites below, a C compiler, ALSA and PipeWire
+development files, Python 3.10+ with PyGObject, systemd/logind, udev,
+util-linux, a PipeWire desktop with the Pulse tunnel module and JSON-capable
+`pactl`, and WirePlumber 0.4.x or 0.5.6+ in the 0.5 series. The private
+asynchronous graph needs PipeWire 1.4.9 or newer. The desktop server can
+stay at its distribution version. To use a separate runtime, pass
+`--pipewire-prefix /absolute/prefix` to both commands. Use
+`--pactl /absolute/path/to/pactl` if needed.
+
+```sh
+bash scripts/install-uaconsole.sh --desktop-audio --check
+bash scripts/install-uaconsole.sh --desktop-audio
+```
+
+The check inspects tools without opening a device. The second command
+installs the per-user files and one menu entry. The built-in front panel
+needs no Console artwork. Follow the [one-time driver service setup](../driver/twin-service/README.md#one-time-setup)
+separately. The service owns module loading and private firmware.
+The app and CLI run as the desktop user.
+
+1. Follow the [driver startup conditions](../driver/twin-service/README.md)
+   and pause other audio. Open **Open Apollo Console**. It watches for
+   the device, including while disconnected.
+2. Select **Apollo Twin MkII MON L/R** and **Apollo Twin MkII LINE 1/2**
+   in the OS sound settings as needed. Playback and recording are
+   available together. Applications using system defaults need no special
+   launcher. Reopen a stream if it retained the previous device.
+3. Keep Console open while using the interface. The launcher mutes other
+   local devices to limit fallback and can leave them muted if audio is
+   still active or devices changed. Check OS sound settings after disconnect.
+4. Pause playback and finish recording before **Disconnect**. Switch
+   speakers off, unplug headphones and mute MON before confirming. For
+   active input sends, return MON to minimum and clear DIM and MONO.
+   The next cold start requires a new power cycle. Close Console before
+   reinstalling. The user uninstall option leaves the system service installed.
+
 ### From source (any distribution)
 
 You need Rust 1.89 or newer from [rustup](https://rustup.rs); distribution Rust packages are
@@ -229,10 +281,11 @@ session. The installer leaves an existing personal command or symlink in place.
 
 | Option | Effect |
 |---|---|
-| `--prefix DIR` | install into `DIR/bin` and `DIR/share` instead of `~/.local` |
+| `--prefix DIR` | install in `DIR/bin` and `DIR/share`, plus `DIR/lib` for desktop audio |
+| `--desktop-audio` | install the desktop launcher, mixer and stereo bridge with the built-in panel |
 | `--no-build` | install the binary already built in `console-rs/target/release` |
 | `--resources DIR` | copy a Console `Resources` folder to `~/.local/share/open-apollo/console-resources` |
-| `--check` | only look for the art, fonts and GPU driver; install nothing |
+| `--check` | check fonts, graphics and either the artwork or the desktop audio tools without installing |
 | `--smoke-test` | after installing, render one frame offscreen to check the GPU and art |
 | `--uninstall` | remove the console, installed CLI, menu entry and icon (a copied `Resources` folder is kept) |
 

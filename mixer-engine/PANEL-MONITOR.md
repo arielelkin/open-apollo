@@ -93,9 +93,10 @@ python3 mixer-engine/ua_mixer_daemon.py --stereo-session "$CARD" --monitor-socke
 ```
 
 Open Console with `uaconsole --panel --monitor-socket "$SOCKET"` or use
-the CLI. Both clients read the same live control list. The CLI defaults
-to the socket shown above for `monitor` and `input`. Pass `--socket PATH`
-after either command if the supervisor selected a different path.
+the CLI. Both clients read the same live control list. The CLI uses the
+desktop session's advertised socket name inside the private directory,
+or `monitor.sock` with the foreground supervisor above. An explicit
+`--socket PATH` after `monitor` or `input` takes precedence.
 The default TCP port for all CLI commands is 4710. Specify `--port 4711`
 for a daemon on the former alternate client port.
 

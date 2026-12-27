@@ -839,8 +839,11 @@ def test_alsa_lease(monkeypatch):
 
 
 @unprivileged
-@pytest.mark.parametrize("owner,managed", [("desktop", False), ("h5", False), ("desktop", True)])
-def test_stereo_lifetime(tmp_path, monkeypatch, owner, managed):
+@pytest.mark.parametrize("owner,managed,name", [
+    ("desktop", False, "monitor.sock"), ("h5", False, "monitor.sock"),
+    ("desktop", True, "monitor.sock"), ("desktop", True, "m-123456789abc.sock"),
+])
+def test_stereo_lifetime(tmp_path, monkeypatch, owner, managed, name):
     from contextlib import contextmanager
     import time
     from ua_mixer_daemon import PanelObserver
@@ -851,7 +854,7 @@ def test_stereo_lifetime(tmp_path, monkeypatch, owner, managed):
     observer = PanelObserver(source, 0, tmp_path)
     runtime = tmp_path / "user"
     runtime.mkdir(mode=0o700)
-    path = runtime / "open-apollo/monitor.sock"
+    path = runtime / "open-apollo" / name
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
     monkeypatch.setattr(panel_audio, "device_config", lambda *args: "simulated")
     checks = Mock()
@@ -879,6 +882,11 @@ def test_stereo_lifetime(tmp_path, monkeypatch, owner, managed):
             (folder / control.LINE_PERMISSION).touch()
         await wait(lambda: observer.monitor.nonce)
         assert "hp" in observer.monitor.options
+        meta = observer.state.get_prop_dict(observer.monitor.property_path)
+        if managed and name != "monitor.sock":
+            assert meta["panel_socket"] == name
+        else:
+            assert "panel_socket" not in meta
         marker = folder / control.LINE_PERMISSION if owner == "desktop" else None
         assert observer.monitor.line_permission == marker
         if marker:

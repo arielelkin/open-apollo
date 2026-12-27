@@ -263,14 +263,18 @@ def policy_dir(search_path):
     return Path(executable).resolve().parents[1] / "share/wireplumber"
 
 
-def require_async_endpoints(snapshot):
-    """An old runtime can accept the config but silently use synchronous nodes."""
-    graph = json.loads(snapshot)
-    versions = [obj["info"].get("version", "") for obj in graph
-                if obj["type"].endswith(":Core")]
+def require_async_runtime(versions):
+    """Apply the same minimum before startup and to the running graph."""
     version = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", versions[0]) if len(versions) == 1 else None
     require(version and tuple(map(int, version.groups())) >= (1, 4, 9),
             "the private runtime needs PipeWire 1.4.9 or newer")
+
+
+def require_async_endpoints(snapshot):
+    """An old runtime can accept the config but silently use synchronous nodes."""
+    graph = json.loads(snapshot)
+    require_async_runtime([obj["info"].get("version", "") for obj in graph
+                           if obj["type"].endswith(":Core")])
     nodes = [obj["info"]["props"] for obj in graph
              if obj["type"].endswith(":Node")]
     for name in ("oa_monitor", "oa_line"):

@@ -274,6 +274,11 @@ def runtime_request(conn, tree, args, accept_offer, direct_label):
         nonce, names, hp_max, line_max = grants(prop["value"])
         if not supports(tree["properties"], "PanelControls") or not nonce:
             raise ValueError("local panel controls unavailable")
+        if getattr(args, "discover_socket", False) and "panel_socket" in prop:
+            name = prop["panel_socket"]
+            if not isinstance(name, str) or not re.fullmatch(r"m-[a-f0-9]{12}\.sock", name):
+                raise ValueError("invalid desktop control socket")
+            args.socket = os.path.join(os.path.dirname(args.socket), name)
         key, target, path, expected = panel_target(tree, args, hp_max, line_max, names)
         if key not in names:
             raise ValueError(f"{key} unavailable in this panel state")
@@ -368,7 +373,7 @@ def add_controls(sub):
     for control, options, value_help in (
             (mon, OUTPUTS, "absolute dB for level or hp, otherwise on or off"),
             (inp, INPUTS | MIX, "mic or line for source, whole dB for gain, otherwise on or off")):
-        control.add_argument("--socket", help="private session socket (default $XDG_RUNTIME_DIR/open-apollo/monitor.sock)")
+        control.add_argument("--socket", help="private session socket (default current desktop session or monitor.sock)")
         control.add_argument("operation", choices=tuple(options))
         control.add_argument("value", help=value_help)
 
@@ -379,6 +384,7 @@ def validate_control(p, args):
                 or args.value == "status" or args.input not in (1, 2)):
             p.error("supervised direct needs --input 1 or 2, on or off, 127.0.0.1 and an absolute socket path")
     if args.verb in ("monitor", "input"):
+        args.discover_socket = args.socket is None
         if args.socket is None:
             args.socket = os.path.join(os.getenv("XDG_RUNTIME_DIR", ""), "open-apollo", "monitor.sock")
         if args.host != "127.0.0.1" or not os.path.isabs(args.socket):

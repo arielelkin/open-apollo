@@ -2,16 +2,21 @@
 # Build and install the native mixer console (uaconsole) and its command-line
 # client (oa-daemon-client, needs Python 3.9 or newer) for the current user. No root needed.
 #
-# Nothing from Universal Audio is downloaded or installed. uaconsole reads the
-# Console art at run time from your own UAD Console install; see console-rs/README.md.
+# Nothing from Universal Audio is downloaded. The default mixer reads your
+# UAD Console art at run time. The desktop panel uses built-in graphics.
 #
 # Usage: bash scripts/install-uaconsole.sh [options]
 #
-#   --prefix DIR      install into DIR/bin and DIR/share (default: ~/.local)
-#   --no-build        install the binary already built in console-rs/target/release
+#   --prefix DIR      install into DIR/bin, DIR/share and DIR/lib (default: ~/.local)
+#   --desktop-audio   open the local audio session from the same Console menu entry
+#                     (Python 3.10+, separate driver service for live audio)
+#   --pipewire-prefix DIR  private PipeWire runtime for --desktop-audio (default: /usr)
+#   --pactl FILE      pactl for --desktop-audio (default: pactl on PATH)
+#   --no-build        use the existing release binary and, for desktop audio,
+#                     mixer-engine/audio/oa-pw-duplex
 #   --resources DIR   copy a UAD Console "Resources" folder to
 #                     ~/.local/share/open-apollo/console-resources, then continue
-#   --check           only look for Console resources, fonts and a GPU driver
+#   --check           check desktop tools or Console resources, fonts and graphics
 #   --smoke-test      after installing, render one frame offscreen (needs a GPU)
 #   --uninstall       remove what this script installed (keeps copied resources)
 #   -h, --help        show this help
@@ -42,6 +47,8 @@ header() { echo -e "\n${BOLD}── $* ──${NC}"; }
 usage()  { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p;}' "${BASH_SOURCE[0]}"; }
 
 PREFIX=""
+DESKTOP_AUDIO=0
+AUDIO_ARGS=()
 BUILD=1
 CHECK_ONLY=0
 SMOKE=0
@@ -55,6 +62,17 @@ while [[ $# -gt 0 ]]; do
             [[ $# -ge 2 && -n "$2" ]] || { fail "--prefix needs a directory"; exit 2; }
             PREFIX="$2"; shift 2 ;;
         --prefix=*) PREFIX="${1#--prefix=}"; shift ;;
+        --desktop-audio) DESKTOP_AUDIO=1; shift ;;
+        --pipewire-prefix|--pipewire-prefix=*|--pactl|--pactl=*)
+            option="${1%%=*}"
+            if [[ "$1" == *=* ]]; then
+                path="${1#*=}"
+            else
+                shift; path="${1:-}"
+            fi
+            [[ -n "$path" && "$path" != --* ]] || { fail "$option needs a path"; exit 2; }
+            [[ "$path" == /* ]] || path="$PWD/$path"
+            AUDIO_ARGS+=("$option" "$path"); shift ;;
         --no-build) BUILD=0; shift ;;
         --resources)
             [[ $# -ge 2 && -n "$2" ]] || { fail "--resources needs a directory"; exit 2; }
@@ -67,6 +85,10 @@ while [[ $# -gt 0 ]]; do
         *) fail "unknown option: $1 (see --help)"; exit 2 ;;
     esac
 done
+if [[ "$DESKTOP_AUDIO" == 0 && ${#AUDIO_ARGS[@]} -gt 0 ]]; then
+    fail "--pipewire-prefix and --pactl require --desktop-audio"
+    exit 2
+fi
 
 if [[ -n "$PREFIX" ]]; then
     [[ "$PREFIX" == /* ]] || PREFIX="$PWD/$PREFIX"
@@ -79,6 +101,8 @@ fi
 APPS_DIR="$DATADIR/applications"
 ICON_DIR="$DATADIR/icons/hicolor/scalable/apps"
 CLI="$BINDIR/oa-daemon-client"
+AUDIO_ROOT="${PREFIX:-$HOME/.local}/lib/open-apollo/console"
+BRIDGE="$REPO/mixer-engine/audio/oa-pw-duplex"
 # shellcheck source=scripts/oa-cli.sh
 . "$REPO/scripts/oa-cli.sh"
 
@@ -115,8 +139,8 @@ other_resources() {
         "$HOME/.wine/drive_c/$CONSOLE_SUBDIR/Resources"
         "$HOME"/.local/share/wineprefixes/*/"drive_c/$CONSOLE_SUBDIR/Resources"
         /mnt/*/"$CONSOLE_SUBDIR/Resources"
-        /media/"$USER"/*/"$CONSOLE_SUBDIR/Resources"
-        /run/media/"$USER"/*/"$CONSOLE_SUBDIR/Resources"
+        /media/"${USER:-}"/*/"$CONSOLE_SUBDIR/Resources"
+        /run/media/"${USER:-}"/*/"$CONSOLE_SUBDIR/Resources"
     )
     for c in "${globs[@]}"; do
         if is_resources "$c"; then
@@ -181,8 +205,7 @@ report_resources() {
       uaconsole draws the mixer with the art from UA's own UAD Console.
       open-apollo does not include or download it. Get it from your own install:
 
-      1. Run the setup wizard (open-apollo-setup), or import it yourself from the
-         folder that holds Windows' C:\ (a Windows partition, a VM disk) or a Wine prefix:
+      1. Import it from a Windows partition, a VM disk or a Wine prefix:
            oa-assets import --from /path/to/that/folder
          which copies it to $RESOURCES_COPY
 
@@ -245,8 +268,35 @@ report_gpu() {
 
 # ── Install / uninstall ───────────────────────────────────────────────────────
 
+managed_audio() {
+    local marker="$AUDIO_ROOT/.installed-by-uaconsole"
+    [[ ! -L "$AUDIO_ROOT" && -f "$marker" && ! -L "$marker" ]]
+}
+
+# Replacing the bridge invalidates the live owner's PCM identity check.
+# Take the same per-user lock as Console before touching any installed file.
+lock_audio() {
+    managed_audio || return 0
+    local dir="${XDG_RUNTIME_DIR:-/run/user/$EUID}/open-apollo"
+    [[ -d "$dir" ]] || return 0
+    exec 9>>"$dir/desktop.lock"
+    if ! flock -n 9; then
+        fail "Finish disconnecting in Open Apollo Console before changing this installation."
+        exit 1
+    fi
+}
+
+remove_audio() {
+    if managed_audio; then
+        rm -rf -- "$AUDIO_ROOT"
+        ok "Removed $AUDIO_ROOT"
+    fi
+}
+
 do_uninstall() {
     header "Removing uaconsole"
+    lock_audio
+    remove_audio
     if oa_managed_cli "$CLI"; then
         rm -f -- "$CLI"
         ok "Removed $CLI"
@@ -302,22 +352,76 @@ build() {
     fi
     rm -f -- "$err"
     "$CARGO" build --release "${locked[@]}" --package uaconsole --manifest-path "$CRATES/Cargo.toml"
+    if [[ "$DESKTOP_AUDIO" == 1 ]]; then
+        make -C "$REPO/mixer-engine/audio" oa-pw-duplex
+    fi
 }
 
-# A path as a desktop-entry Exec program: bare, double-quoted, or unusable.
+# A single desktop-entry Exec argument. Avoid field codes and nested escapes.
 desktop_exec() {
     if [[ "$1" =~ ^[A-Za-z0-9._/@+,=-]+$ ]]; then
         printf '%s' "$1"
-    elif [[ "$1" =~ ^[A-Za-z0-9._/@+,=\ -]+$ ]]; then
+    elif [[ ! "$1" =~ [[:cntrl:]] && "$1" != *['%"$`\']* ]]; then
         printf '"%s"' "$1"
     else
         return 1
     fi
 }
 
+audio_exec() {
+    local arg
+    printf 'python3 -BEs'
+    for arg in "$AUDIO_ROOT/tools/oa_console.py" --console "$BINDIR/uaconsole" "${AUDIO_ARGS[@]}"; do
+        printf ' '
+        desktop_exec "$arg" || return 1
+    done
+}
+
+# Keep relative imports and model lookup independent of the source checkout.
+# Stage only runtime files, never the system worker, firmware, or test data.
+install_audio() (
+    if [[ ! -f "$BRIDGE" || ! -x "$BRIDGE" ]]; then
+        fail "No built bridge at $BRIDGE. Run without --no-build."
+        exit 1
+    fi
+    if [[ -e "$AUDIO_ROOT" || -L "$AUDIO_ROOT" ]] && ! managed_audio; then
+        fail "Keeping existing $AUDIO_ROOT. Move it aside to install desktop audio."
+        exit 1
+    fi
+    local stage
+    mkdir -p -- "${AUDIO_ROOT%/*}"
+    stage="$(mktemp -d "${AUDIO_ROOT%/*}/.console.XXXXXX")"
+    trap 'rm -rf -- "$stage"' EXIT
+    cd -- "$REPO"
+    install -Dm644 -t "$stage/tools" \
+        tools/{oa_console,oa_console_twin,oa_desktop,oa_twin_mkii,oa-daemon-client}.py \
+        tools/{gen-device-map,gen-driver-models}.py
+    install -Dm644 -t "$stage/driver/twin-service/twin_service" \
+        driver/twin-service/twin_service/{__init__,profile,validation,trusted}.py
+    install -Dm644 -t "$stage/devices" devices/apollo-twin-mkii.json
+    install -Dm644 -t "$stage/mixer-engine/device_maps" \
+        mixer-engine/device_maps/{device_map_apollo_x4,readonly_properties,unison_plugin_ids}.json
+    install -Dm644 -t "$stage/mixer-engine" \
+        mixer-engine/{autogain,bonjour,commands,enabled_meta,events,hardware,helper_tree}.py \
+        mixer-engine/console_{commands,history,inserts,network,presets,sessions}.py \
+        mixer-engine/{json_frame_codec,metering,model_features,model_info,native_carrier}.py \
+        mixer-engine/panel_{alsa,audio,control,readback,socket,twin_mkii}.py \
+        mixer-engine/plugin_{license,lifecycle,publication,remote,remote_codec,transactions}.py \
+        mixer-engine/{pipewire_state,protocol,session_dirty,session_xml,state_tree}.py \
+        mixer-engine/{ua_catalogue,ua_mixer_daemon,ubjson_codec,wire_command_framer}.py
+    install -Dm755 -- "$BRIDGE" "$stage/mixer-engine/audio/oa-pw-duplex"
+    if command -v strip >/dev/null 2>&1; then
+        strip --strip-debug -- "$stage/mixer-engine/audio/oa-pw-duplex" 2>/dev/null || true
+    fi
+    : > "$stage/.installed-by-uaconsole"
+    remove_audio
+    mv -T -- "$stage" "$AUDIO_ROOT"
+    ok "$AUDIO_ROOT"
+)
+
 install_files() {
     local tdir bin
-    tdir="$(target_dir)"
+    tdir="$(target_dir || true)"
     bin="${tdir:-$CRATES/target}/release/uaconsole"
     if [[ ! -x "$bin" ]]; then
         fail "No built binary at $bin. Run without --no-build."
@@ -325,6 +429,20 @@ install_files() {
     fi
 
     header "Installing"
+    lock_audio
+    local exec_value icon_value line
+    if [[ "$DESKTOP_AUDIO" == 1 ]]; then
+        if ! exec_value="$(audio_exec)"; then
+            fail "Cannot quote a desktop audio path in the Console menu entry."
+            exit 1
+        fi
+        install_audio
+    elif exec_value="$(desktop_exec "$BINDIR/uaconsole")"; then
+        exec_value+=" --writes"
+    else
+        warn "Install path has characters a desktop entry cannot quote; the menu entry runs 'uaconsole' from PATH."
+        exec_value="uaconsole --writes"
+    fi
     install -Dm755 -- "$bin" "$BINDIR/uaconsole"
     # The release profile keeps line tables for profiling; the installed copy needs none.
     if command -v strip >/dev/null 2>&1; then
@@ -337,11 +455,6 @@ install_files() {
     rm -f -- "$BINDIR/open-apollo-console"
 
     install -Dm644 -- "$CRATES/packaging/uaconsole.svg" "$ICON_DIR/uaconsole.svg"
-    local exec_value icon_value line
-    if ! exec_value="$(desktop_exec "$BINDIR/uaconsole")"; then
-        warn "Install path has characters a desktop entry cannot quote; the menu entry runs 'uaconsole' from PATH."
-        exec_value=uaconsole
-    fi
     # Menus find the icon by name under ~/.local/share; a custom prefix may not be searched.
     if [[ -z "$PREFIX" ]]; then icon_value=uaconsole; else icon_value="$ICON_DIR/uaconsole.svg"; fi
     mkdir -p -- "$APPS_DIR"
@@ -349,13 +462,14 @@ install_files() {
         case "$line" in
             # The menu entry is the user's mixer: it controls the Apollo.  Plain
             # uaconsole (scripts, tests) stays read-only.
-            Exec=*) printf 'Exec=%s --writes\n' "$exec_value" ;;
+            Exec=*) printf 'Exec=%s\n' "$exec_value" ;;
             Icon=*) printf 'Icon=%s\n' "$icon_value" ;;
             *) printf '%s\n' "$line" ;;
         esac
     done < "$CRATES/packaging/uaconsole.desktop" > "$APPS_DIR/uaconsole.desktop.tmp"
     chmod 644 -- "$APPS_DIR/uaconsole.desktop.tmp"
     mv -- "$APPS_DIR/uaconsole.desktop.tmp" "$APPS_DIR/uaconsole.desktop"
+    if [[ "$DESKTOP_AUDIO" == 0 ]]; then remove_audio; fi
     ok "$APPS_DIR/uaconsole.desktop"
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q "$APPS_DIR" 2>/dev/null || true
@@ -372,10 +486,12 @@ smoke_test() {
     header "Smoke test"
     local out="${XDG_CACHE_HOME:-$HOME/.cache}/open-apollo/uaconsole-smoke.png"
     mkdir -p -- "$(dirname -- "$out")"
-    if timeout 120 "$BINDIR/uaconsole" --render "$out" --scale 1; then
+    local -a view=()
+    if [[ "$DESKTOP_AUDIO" == 1 ]]; then view=(--panel --desktop-session); fi
+    if timeout 120 "$BINDIR/uaconsole" "${view[@]}" --render "$out" --scale 1 </dev/null; then
         ok "Rendered a frame offscreen: $out"
     else
-        warn "Offscreen render failed (exit $?). Needs Console resources and a GPU; see console-rs/README.md, Troubleshooting."
+        warn "Offscreen render failed (exit $?). See console-rs/README.md, Troubleshooting."
         return 1
     fi
 }
@@ -395,12 +511,20 @@ main() {
         fail "Run this as your desktop user, not root: it installs into ~/.local."
         exit 1
     fi
+    if [[ "$DESKTOP_AUDIO" == 1 ]] && ! python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 10))'; then
+        fail "Desktop audio requires Python 3.10 or newer."
+        exit 1
+    fi
     if [[ -n "$COPY_FROM" ]]; then
         copy_resources "$COPY_FROM"
     fi
     if [[ "$CHECK_ONLY" == 1 ]]; then
         local rc=0
-        report_resources || rc=1
+        if [[ "$DESKTOP_AUDIO" == 1 ]]; then
+            python3 -BEs "$REPO/tools/oa_console.py" --check "${AUDIO_ARGS[@]}" || rc=1
+        else
+            report_resources || rc=1
+        fi
         report_fonts || true
         report_gpu || true
         exit "$rc"
@@ -412,7 +536,7 @@ main() {
     install_files
 
     local have_resources=1
-    report_resources || have_resources=0
+    if [[ "$DESKTOP_AUDIO" == 0 ]]; then report_resources || have_resources=0; fi
     report_fonts || true
     report_gpu || true
     if [[ "$SMOKE" == 1 ]]; then
@@ -423,16 +547,24 @@ main() {
         fi
     fi
 
-    if [[ ! -d "${XDG_DATA_HOME:-$HOME/.local/share}/open-apollo/plugin-specs" && ! -d /usr/share/open-apollo/plugin-specs ]]; then
+    if [[ "$DESKTOP_AUDIO" == 0 && ! -d "${XDG_DATA_HOME:-$HOME/.local/share}/open-apollo/plugin-specs" \
+            && ! -d /usr/share/open-apollo/plugin-specs ]]; then
         info "No plug-in panel specs: plug-in windows show a parameter list. Setup installs them;"
         info "  without it: bash $REPO/scripts/install-panels.sh, then oa-assets plugins for their art"
     fi
 
     header "Done"
-    echo "  Start the mixer daemon:  python3 $REPO/mixer-engine/ua_mixer_daemon.py"
-    echo "  Open the console:        uaconsole   (or 'Open Apollo Console' in your menu)"
-    echo "  It connects to the daemon on 127.0.0.1:4710; another engine: uaconsole --engine HOST[:PORT]"
-    echo "  Remove it:               bash $REPO/scripts/install-uaconsole.sh --uninstall"
+    if [[ "$DESKTOP_AUDIO" == 1 ]]; then
+        echo "  Open 'Open Apollo Console' in your menu. Without a supported device it opens disconnected."
+        echo "  Live audio requires the driver service, PyGObject, PipeWire, WirePlumber and pactl."
+    else
+        echo "  Start the mixer daemon:  python3 $REPO/mixer-engine/ua_mixer_daemon.py"
+        echo "  Open the console:        uaconsole   (or 'Open Apollo Console' in your menu)"
+        echo "  It connects to the daemon on 127.0.0.1:4710; another engine: uaconsole --engine HOST[:PORT]"
+    fi
+    printf '  Remove it:               bash %q --uninstall' "$REPO/scripts/install-uaconsole.sh"
+    if [[ -n "$PREFIX" ]]; then printf ' --prefix %q' "$PREFIX"; fi
+    printf '\n'
 }
 
 main

@@ -21,6 +21,14 @@ MUTE_TIMEOUT = .25
 MUTE_ERROR = "could not confirm alternate desktop audio devices are muted"
 
 
+class DesktopBusy(RuntimeError):
+    """Wait for active desktop streams to stop before starting a session."""
+
+
+class DesktopOffline(ValueError):
+    """The local desktop audio sockets have not appeared yet."""
+
+
 def tunnel(folder, kind, endpoints=DESKTOP_ENDPOINTS):
     """Load in a disposable client, never in the desktop daemon."""
     name, target, label = endpoints[kind]
@@ -94,8 +102,8 @@ class Desktop:
         self.allow_fallback_changes = False
         self._fallbacks = None
         self._no_restore = set()
-        # A normal desktop session may leave the user's choices to
-        # WirePlumber after both selections have been confirmed.
+        # A normal desktop session may leave the user's individual
+        # choices to WirePlumber once the private links are verified.
         self.keep_defaults = False
         # A confirmed hardware disconnect ends audio immediately, but the
         # user's device preferences still apply on the next attachment.
@@ -132,7 +140,14 @@ class Desktop:
     def require_idle(cls, state):
         """Check before starting hardware, and again before changing desktop routes."""
         if any(cls.streams(state, kind) for kind in STREAMS):
-            raise RuntimeError("pause playback and stop recording before connecting the desktop")
+            raise DesktopBusy("pause playback and stop recording before connecting the desktop")
+
+    def silence(self):
+        """Guard alternate routes even if the bridge or a tunnel has died."""
+        _, nodes, _ = self._graph(guard=True)
+        sink = nodes.get(("sink", self.names["sink"]))
+        if sink and not sink["mute"] and identity(sink) == self.published.get("sink"):
+            self.pact("set-sink-mute", sink["index"], 1)
 
     def mute_fallbacks(self, current):
         # A newly plugged device or a new port on an existing device
@@ -225,10 +240,10 @@ class Desktop:
         # leave the real fallback audible if a tunnel or bridge disappeared.
         runtime = Path(self.env.get("XDG_RUNTIME_DIR", ""))
         if (os.geteuid() == 0 or not runtime.is_absolute()
-                or (self.folder is not None and runtime.samefile(self.folder))
-                or not (runtime / "pulse/native").is_socket()
-                or not (runtime / "pipewire-0").is_socket()):
+                or (self.folder is not None and runtime.samefile(self.folder))):
             raise ValueError("need a local PipeWire desktop separate from the stereo session")
+        if not (runtime / "pulse/native").is_socket() or not (runtime / "pipewire-0").is_socket():
+            raise DesktopOffline("waiting for local desktop audio")
         self.env.update(PIPEWIRE_REMOTE="pipewire-0", PIPEWIRE_RUNTIME_DIR=str(runtime),
                         PULSE_SERVER="unix:" + str(runtime / "pulse/native"), LC_ALL="C")
         state, original, _ = self._graph()

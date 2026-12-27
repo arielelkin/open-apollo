@@ -441,6 +441,27 @@ def control_command(client, monkeypatch, tree, command, result=None):
     return status, writes, requests
 
 
+def test_cli_discovers_only_desktop_socket_basenames(client, monkeypatch):
+    tree = control_map("mute")
+    prop = tree["properties"]["PanelControls"]
+    for bad in ("/tmp/m-123456789abc.sock", "../m-123456789abc.sock", "monitor.sock", None, True):
+        prop["panel_socket"] = bad
+        assert control_command(client, monkeypatch, tree, "monitor mute off", False)[:2] == (1, [])
+    prop["panel_socket"] = "m-123456789abc.sock"
+    conn = SimpleNamespace(sock=nullcontext(), send=lambda req: None)
+    monkeypatch.setattr(client, "Conn", lambda *_: conn)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/test")
+    paths = []
+    monkeypatch.setattr(client, "accept_offer", lambda args, *rest: paths.append(args.socket) or 1)
+    conn.messages = lambda *_: iter([dict(path="/devices/0", parameters=dict(func_id=1), data=tree)])
+    for flags in ([], ["--socket", "/other/monitor.sock"]):
+        assert client.main(["monitor", *flags, "mute", "off"]) == 1
+    del prop["panel_socket"]
+    assert client.main(["monitor", "mute", "off"]) == 1
+    assert paths == ["/run/user/test/open-apollo/m-123456789abc.sock", "/other/monitor.sock",
+                     "/run/user/test/open-apollo/monitor.sock"]
+
+
 def first_input_and_monitor_fields(tree):
     first = tree["children"]["inputs"]["children"]["0"]
     preamp = first["children"]["preamps"]["children"]["0"]["properties"]
