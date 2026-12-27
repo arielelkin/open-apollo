@@ -232,7 +232,7 @@ void ua_plugin_host_quiesce(struct ua_device *ua, const char *why,
 }
 
 /**
- * ua_plugin_device_lost - the device's state is gone (a PCIe error)
+ * ua_plugin_device_lost - state lost to a PCIe error or surprise removal
  * @ua: device (no lock held; the shutdown flag is already set)
  * @why: for the log
  *

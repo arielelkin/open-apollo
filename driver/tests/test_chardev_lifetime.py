@@ -126,7 +126,13 @@ def test_remove_order():
         'cdev_device_del(',
         'put_device(&ua->chardev);',
     ]
-    at = [rm.index(s) for s in steps]
+    # A powered-off MkII blocks BAR access immediately. The common path
+    # still raises the flag under the lock after a live hardware stop.
+    assert 'bool mkii_lost = dead && ua->mkii_test;' in rm
+    assert rm.index('if (mkii_lost)') < rm.index('atomic_set(&ua->shutdown, 1);') < \
+        rm.index('device_remove_file(')
+    common = rm[rm.index(steps[0]):]
+    at = [common.index(s) for s in steps]
     assert at == sorted(at), [s for s, i in zip(steps, at)]
 
 

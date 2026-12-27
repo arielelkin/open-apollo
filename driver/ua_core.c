@@ -5461,6 +5461,11 @@ static void ua_remove(struct pci_dev *pdev)
 {
 	struct ua_device *ua = pci_get_drvdata(pdev);
 	bool dead = !pci_device_is_present(pdev);
+	bool mkii_lost = dead && ua->mkii_test;
+
+	/* Block BAR access before waiting for any in-flight panel request. */
+	if (mkii_lost)
+		atomic_set(&ua->shutdown, 1);
 
 	if (ua_mkii_panel_test) {
 		device_remove_file(&pdev->dev, &dev_attr_mkii_panel_mute);
@@ -5500,10 +5505,13 @@ static void ua_remove(struct pci_dev *pdev)
 	ua_audio_stop_period_timer(ua);
 
 	/*
-	 * 1b. The plug-in host's strips and instances come down first, each
-	 *     DSP's teardown waited for with ua->lock released
+	 * 1b. Forget a lost Twin's strips and fences without waiting on
+	 *     dead DSPs. A live device acknowledges teardown off-lock.
 	 */
-	ua_plugin_host_quiesce(ua, "remove", !dead && !atomic_read(&ua->shutdown));
+	if (mkii_lost)
+		ua_plugin_device_lost(ua, "Twin MkII removed");
+	else
+		ua_plugin_host_quiesce(ua, "remove", !dead && !atomic_read(&ua->shutdown));
 
 	/*
 	 * 2. If the device is still present (unbind / rmmod), run the
@@ -5522,6 +5530,12 @@ static void ua_remove(struct pci_dev *pdev)
 	if (!dead) {
 		ua_hw_quiesce_locked(ua);
 		ua_write(ua, UA_REG_TRANSPORT, 0);
+	} else if (mkii_lost) {
+		/* As in PCI error recovery, leave no live connection for
+		 * ua_audio_fini() to disconnect after the DSPs are gone.
+		 */
+		ua->audio.connected = false;
+		ua->audio.transport_running = false;
 	}
 	atomic_set(&ua->shutdown, 1);
 	mutex_unlock(&ua->lock);

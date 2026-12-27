@@ -582,7 +582,7 @@ struct ua_dsp_ring {
 };
 struct ua_dsp_state { struct ua_dsp_ring cmd, resp; bool rings_allocated; };
 struct ua_plugin_host;
-struct ua_audio { unsigned int sample_rate; bool connected; };
+struct ua_audio { unsigned int sample_rate; bool connected, transport_running; };
 struct ua_mkii_monitor_state { u32 direct_mask; bool direct_busy, direct_failed; };
 #define UA_BUS_COEF_BUSES 32
 struct ua_device {
@@ -594,7 +594,7 @@ struct ua_device {
 	struct mutex lock;
 	atomic_t shutdown;
 	struct ua_plugin_host *host;
-	bool dsps_connected;
+	bool dsps_connected, mkii_test;
 	struct ua_audio audio;
 	u32 device_type;
 };
@@ -1604,10 +1604,24 @@ int main(void)
 
 def test_twin_mkii_duo_analog_only():
     """Replay the native TB2 DUO cold boot words and pool geometry."""
+    remove = csrc.extract(csrc.source('ua_core.c'), 'static void ua_remove(')
+    unplug = (csrc.between(remove, 'bool dead =', 'if (ua_mkii_panel_test)') +
+              csrc.between(remove, '/*\n\t * 1b.', '/*\n\t * 3.'))
     build_host(r'''
+static void surprise_remove(struct ua_device *ua)
+{
+#define pci_device_is_present(pdev) false
+#define ua_hw_quiesce_locked(ua) assert(false)
+#define ua_write(ua, reg, value) assert(false)
+''' + unplug + r'''
+#undef ua_write
+#undef ua_hw_quiesce_locked
+#undef pci_device_is_present
+}
 static void mkii(void)
 {
 	setup(UA_DEV_APOLLO_TWIN_MKII);
+	dev.mkii_test = true;
 	rings_all();
 	dev.num_dsps = 2;
 	input_strips_dsp = 1;
@@ -1836,7 +1850,51 @@ int main(void)
 	mutex_unlock(&host.mutex);
 	assert(host.dsp[1].releases == 5 && host.dsp[1].stops == 2);
 	assert(!host.fence[1] && host.strips->state == UA_STRIPS_IDLE);
+
+	/* Switch off during duplex with a live direct send. Audio cleanup
+	 * must not try to stop the vanished strips or await a DSP fence. */
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	ua_strips_run(&dev);
+	assert(ua_strips_live(&dev));
+	mutex_lock(&dev.lock);
+	assert(!ua_strips_mkii_set_direct(&dev, 0, true));
+	mutex_unlock(&dev.lock);
+	dev.mkii_monitor.direct_mask = 1;
+	check_direct(1);
+	dev.audio.connected = dev.audio.transport_running = true;
+	unsigned int reads = reg_reads, routes = nraw, puts = nputs;
+	surprise_remove(&dev);
+	assert(host.strips->state == UA_STRIPS_IDLE && !host.strips->teardowns);
+	assert(!dev.mkii_monitor.direct_mask && !dev.dspx.bus_coef[0][0][0]);
+	assert(atomic_read(&dev.shutdown) && !dev.audio.connected && !dev.audio.transport_running);
+	for (int i = 0; i < 2; i++)
+		assert(!host.dsp[i].owned && !host.dsp[i].pools && !host.fence[i]);
+	assert(reg_reads == reads && nraw == routes && nputs == puts && direct_calls == 6);
+	assert(!HAS("teardown not sent") && !HAS("teardown unproven"));
+
+	/* A stop was already published, but its DSP acknowledgement
+	 * never arrived. Drop the fence without a second teardown. */
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	ua_strips_run(&dev);
+	mutex_lock(&host.mutex);
+	mutex_lock(&dev.lock);
+	assert(!ua_strips_stop_mkii(&dev));
+	mutex_unlock(&dev.lock);
+	mutex_unlock(&host.mutex);
+	assert(host.fence[1] && host.strips->teardowns == 1);
+	reads = reg_reads;
+	puts = nputs;
+	surprise_remove(&dev);
+	assert(!host.fence[1] && host.strips->teardowns == 1);
+	assert(reg_reads == reads && nputs == puts && !host.dsp[1].owned);
 	teardown_host();
+	assert(!k_objects && !dma_live);
 	return 0;
 }
 ''')
