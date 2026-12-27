@@ -470,6 +470,9 @@ def first_input_and_monitor_fields(tree):
 
 
 @pytest.mark.parametrize("names", [
+    "desktop3", "mute desktop3", "desktop3 desktop3 mute", "desktop3 hp hpmax148",
+    "desktop3 gain1 line1max39 line2max39", "desktop3 hp hp", "desktop3 micline1",
+    "desktop3 micpad2", "desktop3 link", "desktop3 level ", "desktop3 mono unknown",
     "hp hp", "hp link link", "hp micpad1 micpad1", "hp pad1", "hp micline3", "hp unknown",
     "hpmax1", "mute hpmax1", "hp hpmax", "hp hpmax0", "hp hpmax01", "hp hpmax149", "hp hpmax1.0",
     "hp hpmax-1", "hp hpmax+1", "hp hpmax１", "hp hpmax1 hpmax2", "hp hpmax1 hpmax1", "hp  hpmax1",
@@ -479,6 +482,45 @@ def first_input_and_monitor_fields(tree):
 ])
 def test_invalid_grants_reject_every_operation(client, names):
     assert client.twin.grants(f"{TOKEN} {names}") == ("", [], 0, {})
+
+
+def test_desktop3_uses_only_advertised_operations(client, monkeypatch):
+    grant = "desktop3 level hp mute dim mono direct2 gain2 hpf2 phase2"
+    tree = control_map(grant, focus="input1", hp=-1, mon=-2.5, sources=("Mic", "Line"),
+                       gains=(65, 0))
+    fields = first_input_and_monitor_fields(tree)
+    for field in ("48V", "HiZ", "DimOn", "MixToMono"):
+        fields[field]["value"] = True
+    labels = client.twin.local_controls(f"{TOKEN} {grant}")
+    assert "desktop3" not in labels and "lower only" not in labels and "up to" not in labels
+    assert "input 2 gain" in labels
+    for command, reply, wire in (
+            ("monitor level 0", 0., "level 192"), ("monitor hp 0", 0., "hp 192"),
+            ("monitor mute off", False, "mute 0"), ("monitor dim off", False, "dim 0"),
+            ("monitor mono off", False, "mono 0"), ("input 2 direct on", "on", "direct2 1"),
+            ("input 2 gain 65", 65., "gain2 65"), ("input 2 hpf on", True, "hpf2 1"),
+            ("input 2 phase on", True, "phase2 1")):
+        assert control_command(client, monkeypatch, tree, command, reply)[:2] == (0, [f"{TOKEN} {wire}"])
+    assert control_command(client, monkeypatch, tree, "input 1 direct on")[:2] == (1, [])
+    assert control_command(client, monkeypatch, tree, "input 2 gain 65", 64.)[0] == 1
+
+
+@pytest.mark.parametrize("changes", [
+    dict(sources=("Mic", "Line")), dict(linked=(True, False)), dict(linked=(False, True)),
+    dict(gains=(66, 39)), dict(gains=(10.5, 65)), dict(gains=(True, 39)),
+])
+def test_desktop3_rejects_incompatible_line_readback(client, monkeypatch, changes):
+    tree = control_map("desktop3 gain1 hpf1", **changes)
+    for command in ("input 1 gain 65", "input 1 hpf on"):
+        assert control_command(client, monkeypatch, tree, command)[:2] == (1, [])
+
+
+def test_desktop3_gain_never_expands_bench_grants(client, monkeypatch):
+    tree = control_map("gain1", gains=(47, 39))
+    assert control_command(client, monkeypatch, tree, "input 1 gain 48")[:2] == (1, [])
+    tree = control_map("desktop3 gain1", gains=(47, 39))
+    first_input_and_monitor_fields(tree)["HiZ"]["value"] = True
+    assert control_command(client, monkeypatch, tree, "input 1 gain 48")[:2] == (1, [])
 
 
 @pytest.mark.parametrize("extra", [
@@ -590,7 +632,7 @@ def test_panel_displays_cli_controls_and_physical_link(client):
 
 @pytest.mark.parametrize("op,value", [
     ("source", "on"), ("source", "hiz"), ("pad", "mic"), ("link", "both"), ("48v", "on"),
-    ("gain", "9"), ("gain", "48"), ("gain", "38.5"), ("phase", "1"), ("hpf", "true"),
+    ("gain", "9"), ("gain", "66"), ("gain", "38.5"), ("phase", "1"), ("hpf", "true"),
 ])
 def test_invalid_input_rejected_before_connection(client, monkeypatch, op, value):
     monkeypatch.setattr(client, "Conn", lambda *_: pytest.fail("unexpected connection"))

@@ -75,15 +75,36 @@ def hp_limit(values, bench, ceiling=0):
     return min(raw + 12, ceiling) if raw < ceiling <= 148 else 0
 
 
+def valid_focus(values):
+    # "unset" means an input owns the encoder. The MkII has two.
+    focus = values["front_panel_focus"]
+    selected = values.get("front_panel_input")
+    return focus in ("monitor", "headphone") or (
+        focus == "unset" and type(selected) is int and selected in (0, 1))
+
+
+def desktop_options(values):
+    """Mode 3 uses the hardware ranges and only the addressed LINE input."""
+    if not valid_focus(values) or values["direct_monitor"] not in ROUTES:
+        return ()
+    for level in (values["monitor_level_raw"], values["hp1_level_raw"]):
+        if type(level) is not int or not 0 <= level <= 192:
+            return ()
+    options = ["level", "mute", "hp", "dim", "mono", "direct1", "direct2"]
+    # Either link bit prevents an independent edit. The front Hi-Z
+    # jack overrides only the first input. Stored MIC flags are inert.
+    if all(values[f"preamp_{i}_link"] is False for i in range(2)):
+        for i in range(2):
+            if values[f"preamp_{i}_micline"] is True and (i == 1 or values["preamp_0_hiz"] is False):
+                options.extend((f"gain{i+1}", f"hpf{i+1}", f"phase{i+1}"))
+    return tuple(options)
+
+
 def capabilities(values, bench, resume=0, hp_ceiling=0, *, bench_inputs=False, line_ceiling=None):
     """Offer only transitions possible in this sample. The driver rechecks."""
     raw, muted = values["monitor_level_raw"], values["monitor_mute"]
     direct = values["direct_monitor"]
-    focus = values["front_panel_focus"]
-    # "unset" means an input owns the encoder. The MkII has two.
-    selected = values.get("front_panel_input")
-    preamp = focus == "unset" and type(selected) is int and selected in (0, 1)
-    if (bench and focus != "monitor") or (focus not in ("monitor", "headphone") and not preamp):
+    if (bench and values["front_panel_focus"] != "monitor") or not valid_focus(values):
         return ()
     if (direct not in ROUTES or type(raw) is not int or not 0 <= raw <= 192
             or values["talkback_active"] or values["altmon_selection"]
@@ -169,26 +190,34 @@ class Change:
     generation: int
     deadline: int
     hp_max: int = 0  # userspace constraint only, never sent to ALSA
+    desktop3: bool = False
 
     def expected(self, values):
         """Return the complete target panel, or None for a no-op/invalid step."""
         key, value = self.operation, self.target
-        if key not in OPERATIONS:
+        if key not in OPERATIONS or type(value) is not int:
+            return None
+        if self.desktop3 and key not in desktop_options(values):
             return None
         result = values.copy()
         if key in ("level", "hp"):
             field = FIELDS[key]
-            if not 0 <= value <= min(148, values[field] + 12):
+            if not 0 <= value <= 192 or value == values[field]:
                 return None
-            if key == "hp" and value > values[field] and value > self.hp_max:
-                return None
-            if key == "level" and effects(values) and value > values[field]:
-                return None
+            if not self.desktop3:
+                if value > min(148, values[field] + 12):
+                    return None
+                if key == "hp" and value > values[field] and value > self.hp_max:
+                    return None
+                if key == "level" and effects(values) and value > values[field]:
+                    return None
             result[field] = value
             result[field.removesuffix("raw") + "tapered"] = monitor_hw_to_tapered(value)
         elif key.startswith("gain"):
             field = f"preamp_{int(key[-1])-1}_gain"
-            if not 10 <= value <= 47 or abs(values[field] - value) != 1:
+            if not 10 <= value <= 65:
+                return None
+            if not self.desktop3 and (value > 47 or abs(values[field] - value) != 1):
                 return None
             result[field] = value
         elif value not in (0, 1):
@@ -213,10 +242,12 @@ class PanelControls(LocalMonitor):
     profile_type = TwinMkII
     property_path = "/devices/0/PanelControls"
 
-    def __init__(self, observer, path, *, bench=False, bench_inputs=False, desktop=False):
+    def __init__(self, observer, path, *, bench=False, bench_inputs=False, desktop=False,
+                 desktop3=False):
         super().__init__(observer, path)
         _require(not (bench and desktop), "conflicting control owners")
         self.desktop = desktop
+        self.desktop3 = desktop and desktop3
         self.closing = False
         self.bench = bench
         self.bench_inputs = bench_inputs
@@ -226,7 +257,7 @@ class PanelControls(LocalMonitor):
         self.options = ()
         self.nonce = ""
         self.previous = self.target = None
-        self.moved = self.mismatch = False
+        self.moved = self.mismatch = self.superseded = False
         self.route = "off"
         self.confirmed_effects = ()
         self.confirmed_inputs = LINE_PAIR
@@ -244,7 +275,7 @@ class PanelControls(LocalMonitor):
     def accepts_route(self, direct, parked):
         if self.busy and self.target["direct_monitor"] != self.route:
             if direct == "changing":
-                return parked
+                return self.desktop3 or parked
             return (parked or not self.bench) and direct in (self.route, self.target["direct_monitor"])
         return direct == self.route
 
@@ -257,9 +288,14 @@ class PanelControls(LocalMonitor):
         return self.bench and bool(self._options(values))
 
     def _options(self, values):
-        options = capabilities(values, self.bench, self.resume,
-                               getattr(self.observer.source, "hp_ceiling", 0),
-                               bench_inputs=self.bench_inputs, line_ceiling=self._line_limits())
+        if self.desktop3:
+            options = desktop_options(values)
+            if not options or values["direct_monitor"] != self.route:
+                return ()
+        else:
+            options = capabilities(values, self.bench, self.resume,
+                                   getattr(self.observer.source, "hp_ceiling", 0),
+                                   bench_inputs=self.bench_inputs, line_ceiling=self._line_limits())
         if self.desktop and (self.closing or not self.line_permission.is_file()):
             if not self.closing:
                 return ()
@@ -305,7 +341,7 @@ class PanelControls(LocalMonitor):
         return None
 
     def line_allowed(self, change):
-        """Stop accepting LINE edits as soon as the desktop owner leaves Ready."""
+        """Check the legacy LINE restore limits and independent permission."""
         key = change.operation
         if self.bench or key not in LINE_CONTROLS:
             return True
@@ -314,15 +350,21 @@ class PanelControls(LocalMonitor):
 
     def permitted(self, change):
         """Check again immediately before dispatch, including queued work."""
+        if change.desktop3 != self.desktop3:
+            return False
         if self.desktop and (self.closing or not self.line_permission.is_file()):
-            return self.closing and change.operation in ("direct1", "direct2") and change.target == 0
+            return (self.closing and change.operation in ("direct1", "direct2") and change.target == 0
+                    and self.route in ("on", "input" + change.operation[-1]))
+        if self.desktop3:
+            # A physical source change while queued can withdraw an input.
+            return change.expected(self.observer.last_panel) is not None
         return self.line_allowed(change)
 
     def accepts_effects(self, values):
         # Desktop users also operate physical switches. A recorder run
         # admits only the confirmed or currently dispatched combination.
         active = effects(values)
-        if active and values["direct_monitor"] == "changing":
+        if not self.desktop3 and active and values["direct_monitor"] == "changing":
             return False
         if not self.bench:
             return True
@@ -348,7 +390,9 @@ class PanelControls(LocalMonitor):
         self.generation = self.observer.source.generation
         self.options = options
         self.nonce = secrets.token_hex(16) if options else ""
-        self.observer._push_to_clients(self.property_path, " ".join((self.nonce, *options)))
+        # The policy tag belongs to the offer, never the command vocabulary.
+        tag = ("desktop3",) if self.desktop3 and options else ()
+        self.observer._push_to_clients(self.property_path, " ".join((self.nonce, *tag, *options)))
 
     def _matches_target(self, values):
         # A desktop send changes only the route. The driver reports the
@@ -374,7 +418,7 @@ class PanelControls(LocalMonitor):
     def sample(self, values):
         now = _now()
         self.count += 1
-        if self.write:
+        if self.write and not self.desktop3:
             # A physical unmute at zero can fall between observer polls.
             # The driver records it for this transport. Only a sampled
             # unmuted stereo level can establish the actual restore limit.
@@ -386,6 +430,12 @@ class PanelControls(LocalMonitor):
                 self.mismatch = True
             if self._matches_target(values):
                 self.moved = True
+            elif (self.desktop3 and self.moved and
+                  self.target["direct_monitor"] == self.route == values["direct_monitor"]):
+                # Each sample is a newer decoded generation. A knob can
+                # move again after the kernel's confirmation. Remember
+                # even a transient change back to the original setting.
+                self.superseded = True
             elif self.moved or not self._before_target(values):
                 self.mismatch = True
         elif self.write and not self.invalid:
@@ -440,11 +490,14 @@ class PanelControls(LocalMonitor):
                     return
                 key, value = "direct" + key[-1], send
             deadline = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 3_000_000_000
-            limit = hp_limit(self.previous, self.bench, getattr(self.observer.source, "hp_ceiling", 0))
-            change = Change(key, value, self.generation, deadline, limit if key == "hp" else 0)
+            limit = 0
+            if key == "hp" and not self.desktop3:
+                limit = hp_limit(self.previous, self.bench, getattr(self.observer.source, "hp_ceiling", 0))
+            change = Change(key, value, self.generation, deadline, limit, self.desktop3)
             target = change.expected(self.previous)
-            if target is None or not self.permitted(change) or (not self.bench and key == "level" and
-                                  self.previous["monitor_mute"] and value > self.previous["monitor_level_raw"]):
+            muted_raise = (not self.bench and not self.desktop3 and key == "level" and
+                           self.previous["monitor_mute"] and value > self.previous["monitor_level_raw"])
+            if target is None or not self.permitted(change) or muted_raise:
                 self._advertise(self._options(self.previous))
                 await self._decline(writer, line)
                 return
@@ -464,7 +517,7 @@ class PanelControls(LocalMonitor):
         self.busy = True
         self.idle.clear()
         self.target = target
-        self.moved = self.mismatch = False
+        self.moved = self.mismatch = self.superseded = False
         confirmed = False
         try:
             # Withdraw immediately, before yielding to a competing client.
@@ -488,7 +541,20 @@ class PanelControls(LocalMonitor):
             while self.count < end and self._live() and _now() < limit:
                 await asyncio.sleep(.01)
             if (not self._live() or self.mismatch or self.count < end or not self.moved or
-                    not self._matches_target(self.observer.last_panel) or _now() >= limit):
+                    _now() >= limit):
+                return
+            if self.superseded:
+                # The driver verified this write and we saw its target.
+                # It is no longer authoritative. Publish only the latest
+                # observed state under a fresh token, never retry.
+                writer.write(b"changed " + line)
+                await asyncio.wait_for(writer.drain(), .5)
+                confirmed = True
+                if self._live() and not self.mismatch:
+                    self.previous = self.observer.last_panel.copy()
+                    self._advertise(self._options(self.previous))
+                return
+            if not self._matches_target(self.observer.last_panel):
                 return
             self.route = target["direct_monitor"]
             self.confirmed_effects = effects(target)

@@ -5,8 +5,8 @@
 #include <stdbool.h>
 
 enum { FRAMES = 2048, RATE = 48000, RING = 8192, OUTPUTS = 10, INPUTS = 16 };
-#define CLIP_DIVISOR 64 /* Full scale at the client becomes -36.1 dBFS. */
+#define TEST_DIVISOR 64 /* Historical test sessions peak at -36.1 dBFS. */
 
-int run_pcm(bool capture);
+int run_pcm(bool capture, bool unity);
 
 #endif

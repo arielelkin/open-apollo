@@ -40,7 +40,7 @@ static int configure(snd_pcm_t *pcm, bool capture)
 }
 
 /* One complete period, zero for stdin EOF, or a negative error. */
-static int pipe_block(bool capture, int32_t *data)
+static int pipe_block(bool capture, bool unity, int32_t *data)
 {
     size_t size = FRAMES * (capture ? INPUTS : OUTPUTS) * sizeof(*data);
     char *ptr = (char *)data;
@@ -61,9 +61,10 @@ static int pipe_block(bool capture, int32_t *data)
     if (!capture) {
         /* Recheck the whole period at the final handoff, before sending
          * even one frame. All other output lanes must stay silent. */
-        const int32_t cap = (INT64_C(1) << 31) / CLIP_DIVISOR;
+        const int32_t cap = (INT64_C(1) << 31) / TEST_DIVISOR;
         for (size_t i = 0; i < FRAMES * OUTPUTS; i++) {
-            if (i % OUTPUTS < 2 ? data[i] > cap || data[i] < -cap : data[i] != 0)
+            /* Unity accepts the entire signed 32-bit range on MON L/R. */
+            if (i % OUTPUTS < 2 ? !unity && (data[i] > cap || data[i] < -cap) : data[i] != 0)
                 return -ERANGE;
         }
     }
@@ -94,7 +95,7 @@ static int pcm_block(snd_pcm_t *pcm, bool capture, int32_t *data, const char **s
     return 0;
 }
 
-int run_pcm(bool capture)
+int run_pcm(bool capture, bool unity)
 {
     const char *name = capture ? "oa_input" : "oa_output";
     const char *stage = "alsa-open";
@@ -113,7 +114,7 @@ int run_pcm(bool capture)
         stage = "alsa-configure";
         err = configure(pcm, capture);
         while (err >= 0) {
-            if (!capture && (err = pipe_block(false, block)) <= 0) {
+            if (!capture && (err = pipe_block(false, unity, block)) <= 0) {
                 stage = err == -ERANGE ? "validate" : "stdin";
                 if (!err)
                     reason = "EOF";
@@ -126,7 +127,7 @@ int run_pcm(bool capture)
                     reason = "XRUN";
                 break;
             }
-            if (capture && (err = pipe_block(true, block)) <= 0) {
+            if (capture && (err = pipe_block(true, unity, block)) <= 0) {
                 stage = "stdout";
                 break;
             }

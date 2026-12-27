@@ -22,8 +22,8 @@ the daemon's standard input. Disconnecting the parent ends the session.
 With the default `mkii_controls=0`, both modes require the driver’s MON
 command gate disabled and direct monitoring off throughout. The separate
 [local controls](PANEL-MONITOR.md#local-panel-controls) require an
-explicit driver mode and a private socket. They have software tests only.
-Without a socket, a session on the desktop driver (`mkii_controls=1`)
+explicit driver mode and a private socket.
+Without a socket, a session on the bounded driver (`mkii_controls=1`)
 also leaves controls read-only and requires both direct sends off.
 The bench driver (`mkii_controls=2`) requires the H5 owner and socket.
 Once a stream has run with `mkii_controls` enabled, even read-only,
@@ -32,7 +32,7 @@ the streams close. Direct sends use the same flags and their separate
 route readback.
 The same snapshot reports the oldest panel generation still usable for
 a request while both flags are zero. This bound can be one ahead of the
-current readback while a new sample is pending. On the desktop driver,
+current readback while a new sample is pending. In mode 1,
 `monitor unmuted_at_zero 1` means the driver observed an unmuted MON
 at minimum with DIM and MONO off during this transport. It records
 panel state even when playback is silent.
@@ -258,7 +258,14 @@ changed it. Follow the New Session steps below.
 
 ## Make both channels available in Sound Settings
 
-The optional desktop command publishes the running private session as
+For everyday use the [installed Console](../console-rs/README.md#desktop-audio-on-linux)
+publishes the two endpoints after its internal playback and recording
+tunnels are ready. It links them using `pw-link`. If the tunnels vanish,
+connected streams stay on silent virtual devices until explicitly moved
+or reconnected. This prevents a live recording moving to another microphone.
+Other devices retain their own mute and volume settings.
+
+The separate attended desktop command below publishes the running private session as
 **Apollo Twin MkII MON L/R** for output and **Apollo Twin MkII LINE 1/2**
 for input. The distinct names allow JACK applications to save and reopen
 routes without a transient PipeWire node number. Desktop apps
@@ -424,9 +431,11 @@ The graph uses 2,048-frame blocks at 48 kHz. The bridge fills the four
 playback periods with silence at startup so playback can start without
 waiting for capture. This adds one period (42.7 ms) compared with
 prefilling three. Each capture period then drives one graph cycle.
-A full-scale app signal is
-attenuated by a factor of 64 before MON playback. All eight other playback
-lanes remain zero. This limit applies only to samples sent from the host.
+The installed desktop owner uses mode 3 and `--desktop-unity`. The two
+bridge workers check the same gain profile before exchanging samples.
+Host playback passes at unity. The bounded and attended commands retain
+their factor of 1/64 (about −36 dB). In both profiles all eight other
+playback lanes remain zero. The gain applies only to host playback.
 Audio capture runs continuously while the session is open. The daemon
 stores no recording.
 

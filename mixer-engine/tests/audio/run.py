@@ -218,11 +218,11 @@ def check_recording(data):
     assert data == want, "LINE discontinuity during recording"
 
 
-def marker():
+def marker(divisor=64):
     playback = waveform(RATE, 137)
     frame = array("i", [0]) * (10 * RATE)
     for side in (0, 1):
-        frame[side::10] = array("i", (sample // 64 for sample in playback[side::2]))
+        frame[side::10] = array("i", (sample // divisor for sample in playback[side::2]))
     return frame.tobytes()
 
 
@@ -289,7 +289,7 @@ async def unlink_playback(folder, task):
     assert data.count(0, 0, begin) == begin and data.count(0, end) == len(data) - end
 
 
-def samples(folder):
+def samples(folder, *, unity=False):
     for i in (0, 2):
         check_recording((folder / f"capture-{i}").read_bytes())
     converted(array("i", (folder / "capture-1").read_bytes()), 44100, 2**30)
@@ -297,8 +297,9 @@ def samples(folder):
     # Termination can interrupt the last pipe write. Verify every full frame.
     assert len(output) >= RATE*10*10
     assert all(not any(output[i::10]) for i in range(2, 10)), "unexpected playback lane"
-    assert min(output) >= -(1 << 25) and max(output) <= 1 << 25
-    pattern = marker()
+    if not unity:
+        assert min(output) >= -(1 << 25) and max(output) <= 1 << 25
+    pattern = marker(1 if unity else 64)
     data = output.tobytes()
     first, last = data.find(pattern), data.rfind(pattern)
     assert first >= 0 and last-first > 7*RATE*40, "missing or remixed MON L/R"
@@ -311,10 +312,10 @@ def samples(folder):
     stereo = array("i", [0]) * (2*(end-start))
     for side in (0, 1):
         stereo[side::2] = middle[start*10+side:end*10:10]
-    converted(stereo, RATE, 2**24)
+    converted(stereo, RATE, 2**30 if unity else 2**24)
 
 
-async def trial(folder, plugins, fault):
+async def trial(folder, plugins, fault, *, unity=False):
     ready = asyncio.Event()
     frame = array("i", [2**28]) * (16 * RATE)
     source = waveform(RATE, 923)
@@ -362,7 +363,8 @@ async def trial(folder, plugins, fault):
 
     async def session():
         with patch.object(audio.Supervisor, "launch", track):
-            await audio.serve(folder, lambda: pcm, check, lambda path: ready.set(), plugins=plugins)
+            await audio.serve(folder, lambda: pcm, check, lambda path: ready.set(), plugins=plugins,
+                              unity=unity)
 
     task = asyncio.create_task(session())
     try:
@@ -437,14 +439,17 @@ async def trial(folder, plugins, fault):
     assert not (folder / "ready").exists()
     lifecycle(folder, ready.is_set())
     if fault is None:
-        samples(folder)
-    print("PASS", fault or "duplex across idle and rate changes", flush=True)
+        samples(folder, unity=unity)
+    print("PASS", fault or "duplex across idle and rate changes", "unity" if unity else "/64", flush=True)
 
 
 def reject_invalid_playback(root):
     """Malformed pipe data must stop before even a partial PCM transfer."""
-    for label, lane, value in (("loud", 0, 2**25+1), ("negative", 1, -(2**31)),
-                               ("extra", 9, 1), ("partial", 0, 0)):
+    for label, lane, value, args in (
+        ("loud", 0, 2**25+1, ()), ("negative", 1, -(2**31), ()),
+        ("extra", 9, 1, ()), ("partial", 0, 0, ()),
+        ("unity-extra", 2, -1, ("--unity",)), ("unity-partial", 0, 0, ("--unity",)),
+    ):
         folder = root / label
         folder.mkdir(mode=0o700)
         config = folder / "alsa.conf"
@@ -453,13 +458,13 @@ def reject_invalid_playback(root):
         block = array("i", [0]) * (2048*10)
         block[-10+lane] = value
         data = block.tobytes()
-        if label == "partial":
+        if label.endswith("partial"):
             data = data[:-1]
-        result = sp.run([audio.BRIDGE, "--playback"], input=data, timeout=4, cwd=folder,
+        result = sp.run([audio.BRIDGE, "--playback", *args], input=data, timeout=4, cwd=folder,
                         env=dict(HOME=str(folder), ALSA_CONFIG_PATH=str(config),
                                  ALSA_PLUGIN_DIR=str(root)), stderr=sp.PIPE)
         assert result.returncode == 1, result
-        expected = (f"stage=stdin err={-errno.EPROTO}".encode() if label == "partial"
+        expected = (f"stage=stdin err={-errno.EPROTO}".encode() if label.endswith("partial")
                     else b"stage=validate")
         assert expected in result.stderr, result.stderr
         calls = (folder / "pcm.calls").read_text().splitlines()
@@ -519,6 +524,15 @@ def adapter_stops(root):
             assert calls["P injected-xrun"] == 1 and b"(XRUN)" in result.stderr, result
         elif label == "eof":
             assert b"(EOF)" in result.stderr, result
+
+    block = array("i", [-(2**31), 2**31 - 1] + [0] * 8) * 2048
+    result = sp.run([audio.BRIDGE, "--playback", "--unity"], input=block.tobytes(), timeout=4,
+                    **fixture("unity"))
+    stopped(result, "stdin", 0, completed=1)
+    for role, flag in (("--capture", "--unity"), ("--playback", "--unknown")):
+        options = fixture(role)
+        result = sp.run([audio.BRIDGE, role, flag], input=b"", stdout=sp.PIPE, timeout=4, **options)
+        assert result.returncode == 1 and not (options["cwd"] / "pcm.calls").exists()
 
     options = fixture("suspend-c")
     (options["cwd"] / "fault-suspend-c").touch()
@@ -585,6 +599,8 @@ def main():
         build(root)
         reject_invalid_playback(root)
         adapter_stops(root)
+        (root / "unity").mkdir(mode=0o700)
+        asyncio.run(trial(root / "unity", root, None, unity=True))
         for fault in (None, "batched", "late-pair", "unlink", "start", "stall", "xrun", "gone", "panel", "watchdog",
                       "playback", "capture", "wireplumber", "pipewire", "bridge",
                       "suspend-p", "suspend-c", "client-kill", "client-stall"):

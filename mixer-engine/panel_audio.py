@@ -81,16 +81,16 @@ def validate_panel(state, initial=False, *, h5=False, desktop=False, controls=No
         require(not controls.invalid, "unconfirmed panel change, check hardware before disconnecting")
         require(controls.accepts_route(direct, parked), "unexpected direct monitoring change")
         require(controls.accepts_effects(state), "unexpected monitor effect change")
-        if desktop and not h5 and not controls.bench:
-            # A decoded physical setting can be valid even when we cannot
-            # write it. The daemon and kernel gate commands independently.
-            # Keep the startup, read-only and attended profiles below.
-            require(0 <= state["monitor_level_raw"] <= 192, "invalid monitor level")
-            return
     else:
         require(direct == "off" or (h5 and not initial and
                 (direct in ("on", "input1", "input2") or (direct == "changing" and parked))),
                 "unexpected direct monitoring state")
+    if desktop and not h5 and controls and not controls.bench and (not initial or controls.desktop3):
+        # Mode 3 preserves the decoded panel settings even at startup.
+        # The daemon and kernel validate writes independently.
+        require(0 <= state["monitor_level_raw"] <= 192 and 0 <= state["hp1_level_raw"] <= 192,
+                "invalid output level")
+        return
     for i in range(2):
         k = f"preamp_{i}_"
         require(not state[k + "48v"], "select both rear LINE inputs with stored phantom and LINK off")
@@ -121,7 +121,11 @@ def device_config(observer, card, h5=False, controls=None):
     require(os.geteuid() != 0, "run the stereo session as your desktop user")
     require(observer.source.binding() == observer.source.identity, "panel device changed")
     # Earlier read-only drivers have no mkii_controls parameter.
-    if controls is None:
+    desktop3 = controls is not None and controls.desktop3
+    if desktop3:
+        require(not h5, "unexpected desktop controls on the bench")
+        modes = ("3",)
+    elif controls is None:
         modes = ("0",) if h5 else ("0", "1")
     else:
         modes = ("2",) if h5 else ("1",)
@@ -159,7 +163,7 @@ def device_config(observer, card, h5=False, controls=None):
     require((ASOUND / card_id).resolve(strict=True) == proc, "changed ALSA card ID")
     require_access(card, proc)
     require_fresh(observer.source)
-    validate_panel(observer.last_panel, initial=True)
+    validate_panel(observer.last_panel, initial=True, desktop=desktop3, controls=controls if desktop3 else None)
     return config
 
 
@@ -307,8 +311,10 @@ def graph_environment(prefix, env):
 class Supervisor:
     """Own only our private processes. Never reopen or recover the PCMs."""
 
-    def __init__(self, folder, check):
+    def __init__(self, folder, check, *, unity=False):
         self.folder, self.check = folder, check
+        # The graph and the final PCM validator must use the same gain.
+        self.playback_args = ("--unity",) if unity else ()
         bus = f"unix:path={folder}/bus"
         self.env = dict(PATH=SYSTEM_PATH, HOME=str(folder), XDG_RUNTIME_DIR=str(folder),
                         PIPEWIRE_RUNTIME_DIR=str(folder), PIPEWIRE_REMOTE="pipewire-0",
@@ -361,7 +367,7 @@ class Supervisor:
                 hello = self.channel.recv(5)
             except BlockingIOError:
                 return
-            require(hello == b"OA01", "missing bridge handshake")
+            require(hello == (b"OAU1" if self.playback_args else b"OA01"), "wrong bridge handshake")
             self.connected = True
         self.channel.sendall(struct.pack("=Q", boottime() + 700_000_000))
         while True:
@@ -455,7 +461,7 @@ class Supervisor:
         self.channel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         with peer:
             self.channel.setblocking(False)
-            self.launch(BRIDGE, str(peer.fileno()), stdin=capture, stdout=playback,
+            self.launch(BRIDGE, str(peer.fileno()), *self.playback_args, stdin=capture, stdout=playback,
                         pass_fds=(peer.fileno(),), env=self.graph_env)
         await self.wait(lambda: self.periods == 0, "stereo graph")
         expected = {f"{node}:{port}_{side}" for side in ("FL", "FR")
@@ -482,15 +488,16 @@ class Supervisor:
         if plugins is not None:
             env["ALSA_PLUGIN_DIR"] = str(plugins)
         self.players = {}
-        self.players["p"] = self.launch(BRIDGE, "--playback",
+        self.players["p"] = self.launch(BRIDGE, "--playback", *self.playback_args,
                                         env=env, stdin=reader, stdout=subprocess.DEVNULL)
         self.players["c"] = self.launch(BRIDGE, "--capture", env=env, stdout=writer)
 
 
-async def serve(folder, config, check, announce, *, card=None, plugins=None, pipewire_prefix=None):
+async def serve(folder, config, check, announce, *, card=None, plugins=None, pipewire_prefix=None,
+                unity=False):
     """Expose the session only after both PCM data streams are flowing."""
     require((card is None) != (plugins is None), "choose a prepared card or test plugins")
-    supervisor = Supervisor(folder, check)
+    supervisor = Supervisor(folder, check, unity=unity)
     with ExitStack() as cleanup:
         cleanup.callback(supervisor.stop)
         await supervisor.prepare(pipewire_prefix)
@@ -537,7 +544,9 @@ def check_owner(owner, fd=0):
 
 
 async def run(observer, card, pipewire_prefix=None, owner="terminal", monitor_socket=None,
-              *, bench_inputs=False, desktop_controls=False):
+              *, bench_inputs=False, desktop_controls=False, desktop_unity=False):
+    if desktop_unity:
+        require(desktop_controls, "unity playback needs the managed desktop session")
     if desktop_controls:
         require(owner == "desktop" and monitor_socket is not None, "missing desktop control owner")
     if bench_inputs:
@@ -557,7 +566,8 @@ async def run(observer, card, pipewire_prefix=None, owner="terminal", monitor_so
         monitor_socket.parent.mkdir(mode=0o700)
     with ExitStack() as lease:
         async with PanelControls(observer, monitor_socket, bench=owner == "h5",
-                                 bench_inputs=bench_inputs, desktop=desktop_controls) as controls:
+                                 bench_inputs=bench_inputs, desktop=desktop_controls,
+                                 desktop3=desktop_unity) as controls:
             await _run(observer, card, pipewire_prefix, owner, controls, lease)
 
 
@@ -646,7 +656,8 @@ async def _run(observer, card, pipewire_prefix, owner, controls=None, lease=None
         with tempfile.TemporaryDirectory(prefix="oa-stereo-", dir=runtime.resolve(strict=True)) as name:
             await serve(Path(name), lambda: device_config(observer, card, h5, controls),
                         check, announce,
-                        card=card, pipewire_prefix=pipewire_prefix)
+                        card=card, pipewire_prefix=pipewire_prefix,
+                        unity=controls is not None and controls.desktop3)
     finally:
         if controls is not None:
             controls.close()

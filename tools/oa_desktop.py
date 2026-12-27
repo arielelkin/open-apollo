@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import signal
 import subprocess as sp
 import sys
@@ -29,9 +30,17 @@ class DesktopOffline(ValueError):
     """The local desktop audio sockets have not appeared yet."""
 
 
-def tunnel(folder, kind, endpoints=DESKTOP_ENDPOINTS):
+def tunnel(folder, kind, endpoints=DESKTOP_ENDPOINTS, *, internal=None):
     """Load in a disposable client, never in the desktop daemon."""
     name, target, label = endpoints[kind]
+    stream = ""
+    if internal:
+        # A local monitor tap for MON, a feed into the virtual LINE source.
+        # Never let policy choose another endpoint for either private stream.
+        name = label = internal
+        direction = "Input" if kind == "sink" else "Output"
+        stream = (f"media.class = Stream/{direction}/Audio/Internal node.autoconnect = false "
+                  "state.restore-props = false state.restore-target = false")
     label = json.dumps(label, ensure_ascii=False)
     address = json.dumps("unix:" + str(folder / "pulse/native"))
     props = f"""{{
@@ -41,6 +50,7 @@ def tunnel(folder, kind, endpoints=DESKTOP_ENDPOINTS):
         audio.format = S32 audio.rate = 48000 audio.channels = 2 audio.position = [ FL FR ]
         node.name = {name} node.description = {label} node.network = false
         stream.props = {{
+            {stream}
             node.nick = {label} device.icon-name = audio-card priority.session = 1
             node.dont-fallback = true node.dont-reconnect = true node.always-process = true
         }}
@@ -71,9 +81,10 @@ def defaults(env):
 
 
 class Desktop:
-    """Publish both devices together and silence alternate destinations before discovery."""
+    """Publish normal desktop devices, or guard alternate routes in the attended test."""
 
-    def __init__(self, folder=None, *, endpoints=DESKTOP_ENDPOINTS, pactl="pactl", env=None, log=None):
+    def __init__(self, folder=None, *, endpoints=DESKTOP_ENDPOINTS, pactl="pactl", env=None, log=None,
+                 normal=False):
         # Names must match the private graph. PipeWire JACK suffixes duplicate
         # descriptions with transient IDs, breaking saved Ardour patches.
         if not isinstance(endpoints, dict) or endpoints.keys() != STREAMS.keys():
@@ -94,6 +105,12 @@ class Desktop:
         self.folder = Path(folder) if folder is not None else None
         self.pactl = pactl
         self.env = dict(os.environ if env is None else env)
+        self.normal = normal
+        self.adapters = {}
+        self.links = set()
+        if normal:
+            for key in ("PIPEWIRE_AUTOCONNECT", "PIPEWIRE_NODE", "PIPEWIRE_PROPS"):
+                self.env.pop(key, None)
         self.log = log
         self.children = []
         self.original = {}
@@ -122,7 +139,7 @@ class Desktop:
         # Mute by index before validating names or Apollo endpoints. A
         # duplicate name must not hide a destination during a routing fault.
         entries = list(devices(state))
-        writes = self.mute_fallbacks(entries) if guard and self.children else set()
+        writes = self.mute_fallbacks(entries) if guard and self.children and not self.normal else set()
         nodes = dict(entries)
         if len(nodes) != len(entries):
             raise RuntimeError("ambiguous desktop audio device name")
@@ -143,7 +160,11 @@ class Desktop:
             raise DesktopBusy("pause playback and stop recording before connecting the desktop")
 
     def silence(self):
-        """Guard alternate routes even if the bridge or a tunnel has died."""
+        """Stop the desktop feed on a fault, retaining the bench mute guard."""
+        if self.normal:
+            # Cut both feeds without changing a retained device's mute.
+            self.stop_tunnels()
+            return
         _, nodes, _ = self._graph(guard=True)
         sink = nodes.get(("sink", self.names["sink"]))
         if sink and not sink["mute"] and identity(sink) == self.published.get("sink"):
@@ -179,7 +200,7 @@ class Desktop:
         if not (self.folder / "ready").is_file() or any(p.poll() is not None for p in self.children):
             raise RuntimeError("lost desktop or backend audio process")
         state, current, writes = self._graph(guard=True)
-        if starting or not self.allow_fallback_changes:
+        if not self.normal and (starting or not self.allow_fallback_changes):
             if writes:
                 raise RuntimeError("an alternate desktop audio device was unmuted")
             self.check_fallbacks(current, expected)
@@ -190,12 +211,17 @@ class Desktop:
             if (node is None or node["description"] != self.endpoints[kind][2]
                     or node["channel_map"] != "front-left,front-right"
                     or node["sample_specification"] != "s32le 2ch 48000Hz"
+                    or (self.normal and self.adapter_path(kind, node["properties"]) != self.adapters[kind])
                     or self.published.setdefault(kind, identity(node)) != identity(node)):
                 raise RuntimeError(f"missing or changed Apollo {kind}")
         return state, current, writes
 
     def check(self, starting=False):
         expected = list(self.names.items())[:len(self.children)]
+        if self.links and not starting:
+            # pw-cli can outlive a failed module. Check the real links too.
+            if not self.links.issubset(self.desktop_links()):
+                raise RuntimeError("lost desktop audio link")
         deadline = time.monotonic() + MUTE_TIMEOUT
         unmuted = False
         while True:
@@ -247,37 +273,157 @@ class Desktop:
         self.env.update(PIPEWIRE_REMOTE="pipewire-0", PIPEWIRE_RUNTIME_DIR=str(runtime),
                         PULSE_SERVER="unix:" + str(runtime / "pulse/native"), LC_ALL="C")
         state, original, _ = self._graph()
+        if self.normal:
+            for kind, name in self.names.items():
+                existing = original.get((kind, name))
+                if existing:
+                    self.adapter_path(kind, existing["properties"])
+            return original
         self.require_idle(state)
         if original.keys() & self.names.items():
             raise RuntimeError("an Apollo desktop session is already published")
         return original
+
+    def pipewire(self, *args):
+        return sp.check_output(args, env=self.env, text=True, timeout=3,
+                               stdin=sp.DEVNULL, start_new_session=True)
+
+    @staticmethod
+    def adapter_path(kind, props):
+        path = props.get("object.path", "")
+        if (not re.fullmatch(f"open-apollo-{kind}-[a-f0-9]{{24}}", path)
+                or props.get("factory.name") != "support.null-audio-sink"
+                or props.get("object.linger") != "true"
+                or props.get("monitor.channel-volumes") != "true"):
+            raise RuntimeError(f"unrecognized Apollo desktop {kind}")
+        return path
+
+    def publish_adapter(self, kind, name):
+        # A disappearing Pulse tunnel would let policy move live recordings
+        # to another microphone. Keep the public ports in the desktop server,
+        # independent of the private graph, the hardware and the Console.
+        existing = self.original.get((kind, name))
+        if existing:
+            self.adapters[kind] = self.adapter_path(kind, existing["properties"])
+            return
+        path = self.adapters[kind] = f"open-apollo-{kind}-" + secrets.token_hex(12)
+        label = json.dumps(self.endpoints[kind][2], ensure_ascii=False)
+        media = "Audio/Sink" if kind == "sink" else "Audio/Source/Virtual"
+        props = f"""{{
+            factory.name = support.null-audio-sink media.class = {media}
+            object.linger = true object.path = {path} node.virtual = true
+            node.name = {name} node.description = {label} node.nick = {label}
+            device.icon-name = audio-card priority.session = 1
+            monitor.passthrough = true monitor.channel-volumes = true
+            audio.format = S32 audio.rate = 48000 audio.channels = 2 audio.position = [ FL FR ]
+        }}"""
+        self.pipewire("pw-cli", "create-node", "adapter", " ".join(props.splitlines()))
+
+    def wait_ports(self, ports, deadline):
+        while True:
+            current = self.pipewire("pw-link", "-io").splitlines()
+            for kind, child in zip(self.names, self.children):
+                status = child.poll()
+                if status is not None:
+                    raise RuntimeError(f"Apollo desktop {kind} tunnel exited ({status})")
+            if not (self.folder / "ready").is_file():
+                raise RuntimeError("lost backend audio process")
+            if ports.issubset(current):
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError("missing Apollo desktop ports")
+            time.sleep(.05)
+
+    def link_adapter(self, kind, name, internal, deadline):
+        if kind == "sink":
+            output, target = name + ":monitor_", internal + ":input_"
+        else:
+            output, target = internal + ":output_", name + ":input_"
+        pairs = [(output + side, target + side) for side in ("FL", "FR")]
+        self.wait_ports({port for pair in pairs for port in pair}, deadline)
+        for source, dest in pairs:
+            self.pipewire("pw-link", source, dest)
+        self.links.update(pairs)
+
+    def desktop_links(self):
+        graph = json.loads(self.pipewire("pw-dump"))
+        # A short-lived unrelated client can vanish during the dump.
+        props = {o["id"]: (o.get("info") or {}).get("props") or {} for o in graph}
+
+        def endpoint(link, side):
+            node = props.get(link.get(side + "-node-id"), {}).get("node.name")
+            port = props.get(link.get(side + "-port-id"), {}).get("port.name")
+            return f"{node}:{port}"
+
+        for obj in graph:
+            if obj["type"].endswith(":Link") and obj.get("info"):
+                yield endpoint(obj["info"], "output"), endpoint(obj["info"], "input")
+
+    def retire_adapters(self):
+        # Keep even paused and native/JACK clients attached to silence until
+        # the next session. Never destroy by numeric ID (the server reuses it).
+        for kind, path in self.adapters.items():
+            graph = json.loads(self.pipewire("pw-dump"))
+            links = [o.get("info") for o in graph if o["type"].endswith(":Link")]
+            if not all(links):
+                return  # Keep silence if we cannot establish who is connected.
+            linked = {link[side + "-node-id"] for link in links for side in ("input", "output")}
+            for obj in graph:
+                if obj["type"].endswith(":Node") and obj["id"] not in linked:
+                    props = (obj.get("info") or {}).get("props") or {}
+                    if props.get("object.path") == path and props.get("node.name") == self.names[kind]:
+                        self.pipewire("pw-cli", "destroy", path)
+
+    def wait_published(self, deadline):
+        while not self.check(starting=True):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("PipeWire desktop endpoint did not appear")
+            time.sleep(.1)
 
     def __enter__(self):
         if self.folder is None:
             raise ValueError("publication requires a stereo session")
         # A check done before driver load cannot authorize a later graph.
         self.original = self.preflight()
-        self.previous = defaults(self.env)
         try:
-            for (kind, name), node in self.original.items():
-                if not node["mute"]:
-                    # The server may apply the mute before pactl times out.
-                    self.changed.append((kind, name))
-                    self.pact(f"set-{kind}-mute", node["index"], 1)
-            state, current, _ = self._graph()
-            self.require_idle(state)
-            self.check_fallbacks(current)
-            for kind in self.names:
-                self.children.append(sp.Popen(tunnel(self.folder, kind, self.endpoints), env=self.env,
+            if not self.normal:
+                self.previous = defaults(self.env)
+                for (kind, name), node in self.original.items():
+                    if not node["mute"]:
+                        # The server may apply the mute before pactl times out.
+                        self.changed.append((kind, name))
+                        self.pact(f"set-{kind}-mute", node["index"], 1)
+                state, current, _ = self._graph()
+                self.require_idle(state)
+                self.check_fallbacks(current)
+            internals = {}
+            ports = set()
+            for kind, name in self.names.items():
+                internal = name + "_bridge_" + secrets.token_hex(6) if self.normal else None
+                args = tunnel(self.folder, kind, self.endpoints, internal=internal)
+                self.children.append(sp.Popen(args, env=self.env,
                                               stdin=sp.DEVNULL, stdout=sp.DEVNULL,
                                               stderr=self.log, start_new_session=True))
                 # Negotiate one tunnel at a time. The 1.0.x module performs
                 # a synchronous Pulse handshake before publishing its node.
                 deadline = time.monotonic() + 8
-                while not self.check(starting=True):
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError(f"PipeWire desktop {kind} did not appear")
-                    time.sleep(.1)
+                if self.normal:
+                    internals[kind] = internal
+                    prefix = ":input_" if kind == "sink" else ":output_"
+                    ports.update(internal + prefix + side for side in ("FL", "FR"))
+                    self.wait_ports(ports, deadline)
+                else:
+                    self.wait_published(deadline)
+            if self.normal:
+                # A saved default can attract running streams immediately.
+                # Wait for both private feeds before exposing any new ports.
+                deadline = time.monotonic() + 8
+                for kind, name in self.names.items():
+                    self.publish_adapter(kind, name)
+                self.wait_published(deadline)
+                for kind, name in self.names.items():
+                    self.link_adapter(kind, name, internals[kind], deadline)
+                self.check()
             return self
         except BaseException:
             self.close(starting=True)
@@ -307,6 +453,10 @@ class Desktop:
             raise
 
     def _close(self, clean, starting):
+        if self.normal:
+            self.stop_tunnels()
+            self.retire_adapters()
+            return
         # Even if the server vanished, signal both clients. Never unload
         # modules by number in a restarted or unrelated desktop daemon.
         active = set()
@@ -359,14 +509,7 @@ class Desktop:
             # Even a failed inspection must not skip the removal guard.
             failure = failure or exc
         finally:
-            for child in self.children:
-                child.terminate()
-            for child in self.children:
-                try:
-                    child.wait(3)
-                except sp.TimeoutExpired:
-                    child.kill()
-                    child.wait(2)
+            self.stop_tunnels()
         # Exiting pw-cli closes its socket. Desktop graph removal is
         # asynchronous, so wait for the removal before restoring mutes.
         try:
@@ -394,6 +537,16 @@ class Desktop:
                 print(f"Check {name} in Sound Settings before unmuting.", file=sys.stderr)
             elif now["mute"]:
                 self.pact(f"set-{kind}-mute", now["index"], 0)
+
+    def stop_tunnels(self):
+        for child in self.children:
+            child.terminate()
+        for child in self.children:
+            try:
+                child.wait(3)
+            except sp.TimeoutExpired:
+                child.kill()
+                child.wait(2)
 
     def __exit__(self, typ, value, tb):
         self.close(clean=typ is None)

@@ -8,7 +8,7 @@
     oa-daemon-client.py monitor mute on            local MON mute
     oa-daemon-client.py monitor hp -80             independent headphone level in dB
     oa-daemon-client.py input 1 direct off         local input 1 monitoring
-    oa-daemon-client.py input 1 gain 38            LINE or attended MIC gain in 1 dB steps
+    oa-daemon-client.py input 1 gain 38            LINE or attended MIC gain in whole dB
     oa-daemon-client.py input 1 hpf on             LINE low cut
     oa-daemon-client.py input 2 phase on           invert LINE polarity
     oa-daemon-client.py input 1 source mic         attended bench MIC/LINE switch
@@ -505,6 +505,7 @@ def accept_offer(args, offer, confirmation):
         runtime = confirmation is None
         expected = f"{'applied' if runtime else 'verified'} {offer}\n".encode()
         declined = f"declined {offer}\n".encode()
+        changed = f"changed {offer}\n".encode()
         # The connect timeout is independent of the supervised proof.
         # Allow ten seconds and settling time, as Console does.
         deadline = time.monotonic() + 13
@@ -518,6 +519,10 @@ def accept_offer(args, offer, confirmation):
                 if not data:
                     if runtime and reply == declined:
                         print("Panel change declined before dispatch", file=sys.stderr)
+                        return 1
+                    if runtime and getattr(args, "allow_changed", False) and reply == changed:
+                        print("Panel changed again after the write. Check the current setting. Do not retry.",
+                              file=sys.stderr)
                         return 1
                     if reply == expected:
                         if confirmation:

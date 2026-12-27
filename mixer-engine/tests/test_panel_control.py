@@ -14,6 +14,89 @@ from panel_fixture import Panel, cli, running, wait
 from test_panel_monitor import request, unprivileged
 
 
+def test_desktop3_native_ranges_and_independent_line_inputs():
+    state = dict(Panel().poll()[0], monitor_dim=True, monitor_mono=True, monitor_mute=True,
+                 monitor_level_raw=192, monitor_level_tapered=1., direct_monitor="on",
+                 hp1_level_raw=191, hp1_level_tapered=control.monitor_hw_to_tapered(191),
+                 talkback_active=True, altmon_selection=2, preamp_0_micline=False,
+                 preamp_0_hiz=True, preamp_0_gain=65, preamp_1_gain=0,
+                 preamp_0_48v=True, preamp_1_48v=True)
+    common = {"level", "mute", "hp", "dim", "mono", "direct1", "direct2"}
+    for focus, selected in (("monitor", 0), ("headphone", 1), ("unset", 0), ("unset", 1)):
+        state.update(front_panel_focus=focus, front_panel_input=selected)
+        assert set(control.desktop_options(state)) == common | {"gain2", "hpf2", "phase2"}
+    for link in ("preamp_0_link", "preamp_1_link"):
+        assert set(control.desktop_options(dict(state, **{link: True}))) == common
+    for bad in (dict(front_panel_input=2), dict(direct_monitor="changing"),
+                dict(monitor_level_raw=193), dict(hp1_level_raw=-1)):
+        assert not control.desktop_options(dict(state, **bad))
+
+    def expected(op, target):
+        return control.Change(op, target, 1, 1, desktop3=True).expected(state)
+
+    for op, target in (("gain2", 10), ("gain2", 65), ("level", 0), ("hp", 192), ("mono", 0)):
+        assert expected(op, target)
+    for op, target in (("gain2", 9), ("gain2", 66), ("gain2", 10.5), ("level", 193), ("hp", -1),
+                       ("mute", 2), ("gain1", 10), ("hpf1", 1), ("micline1", 1), ("micpad1", 1),
+                       ("link", 1), ("desktop3", 1), ("level", 192)):
+        assert expected(op, target) is None
+
+
+@unprivileged
+def test_desktop3_live_session_and_withdrawal():
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=True) as (session, source, port):
+            observer = session.observer
+            observer.audio_guard = lambda state: panel_audio.validate_panel(
+                state, controls=session, desktop=True)
+            session.line_permission.unlink()
+            assert observer.refresh_panel() and not session.nonce
+            session.line_permission.touch()
+            source.applied = dict(source.current, front_panel_focus="unset", front_panel_input=1,
+                                  monitor_dim=True, monitor_mono=True, preamp_0_gain=60)
+            assert observer.refresh_panel()
+            offer = observer.state.get_value(session.property_path).split()
+            assert offer == [session.nonce, "desktop3", *session.options]
+            assert all("max" not in name and name != "desktop3" for name in session.options)
+            queued = control.Change("gain1", 65, source.generation, 1, desktop3=True)
+            assert session.permitted(queued)
+            source.applied["preamp_0_micline"] = False
+            assert observer.refresh_panel() and not session.permitted(queued)
+            assert "gain1" not in session.options and "gain2" in session.options
+            stale = f"{offer[0]} gain1 65\n".encode()
+            assert await request(session.path, stale) == b"declined " + stale
+            for command in ("desktop3 1", "level 193", "gain1 66", "micline2 0"):
+                line = f"{session.nonce} {command}\n".encode()
+                assert await request(session.path, line) == b"declined " + line
+
+            async def edit(*args, verb="monitor"):
+                if verb == "input":
+                    args = ("--socket", session.path, *args)
+                result = await cli(session, port, *args, verb=verb)
+                assert result[0] == 0, result
+
+            await edit("level", "0")
+            await edit("hp", "0")
+            await edit("mute", "off")
+            await edit("1", "monitor", "on", verb="input")
+            await edit("2", "gain", "65", verb="input")
+            await edit("2", "monitor", "on", verb="input")
+            await edit("1", "mute", "on", verb="input")
+            assert source.direct == "input2" and source.current["preamp_1_gain"] == 65
+            assert source.state == (192, False) and source.current["hp1_level_raw"] == 192
+            assert session._mix_state(observer.profile.inputs[0]) == (True, True)
+            old = session.nonce
+            session.line_permission.rename(session.line_permission.with_name("controls-closing"))
+            assert not session.permitted(control.Change("hp", 0, source.generation, 1, desktop3=True))
+            await wait(session.line_permission.with_name("controls-idle").is_file)
+            assert session.nonce != old and session.options == ("direct2",)
+            assert observer.state.get_value(session.property_path) == f"{session.nonce} desktop3 direct2"
+            await edit("2", "direct", "off", verb="input")
+            assert source.direct == "off" and not session.invalid
+            assert not session.nonce and not observer.state.get_value(session.property_path)
+    asyncio.run(run())
+
+
 @unprivileged
 def test_desktop_controls_and_readback():
     async def run():
@@ -328,9 +411,10 @@ def test_desktop_edits_confirm_only_the_commanded_fields(command):
 
 
 @unprivileged
-def test_desktop_rejects_conflicting_gain_while_confirming():
+@pytest.mark.parametrize("desktop3", [False, True])
+def test_desktop_rejects_conflicting_gain_while_confirming(desktop3):
     async def run():
-        async with running(runtime=True, managed=True) as (session, source, port):
+        async with running(runtime=True, managed=True, desktop3=desktop3) as (session, source, port):
             source.applied = dict(source.current, hp1_level_raw=0, hp1_level_tapered=0.)
             session.observer.refresh_panel()
 
@@ -342,6 +426,73 @@ def test_desktop_rejects_conflicting_gain_while_confirming():
             line = f"{session.nonce} gain1 38\n".encode()
             assert not await request(session.path, line)
             assert session.invalid
+    asyncio.run(run())
+
+
+@unprivileged
+@pytest.mark.parametrize("case", ["gain", "return", "stale", "route", "legacy"])
+def test_physical_change_after_target_sample(case):
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=case != "legacy") as (session, source, port):
+            source.applied = dict(source.current, hp1_level_raw=0, hp1_level_tapered=0.)
+            session.observer.refresh_panel()
+            poll = source.poll
+            edits = []
+
+            def physical_turn():
+                if session.moved and not edits:
+                    edits.append(source.generation)
+                    if case == "stale":
+                        session.stamp -= .6
+                    if case == "route":
+                        source.applied["direct_monitor"] = "off"
+                    else:
+                        source.applied["preamp_0_gain"] = 37
+                elif case == "return" and edits:
+                    source.applied["preamp_0_gain"] = 38
+                return poll()
+
+            source.poll = physical_turn
+            session.write = Mock(wraps=source.write)
+            operation = "monitor1 1" if case == "route" else "gain1 38"
+            original = session.nonce
+            line = f"{original} {operation}\n".encode()
+            response = await request(session.path, line)
+            assert edits
+            if case in ("gain", "return"):
+                assert response == b"changed " + line and not session.invalid
+                assert session.previous == source.current
+                assert session.previous["preamp_0_gain"] == (37 if case == "gain" else 38)
+                assert session.nonce and session.nonce != original
+                assert await request(session.path, line) == b"declined " + line
+            else:
+                assert not response and session.invalid and not session.nonce
+            session.write.assert_called_once()
+    asyncio.run(run())
+
+
+@unprivileged
+def test_desktop3_cli_reports_physical_turn_without_retry():
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=True) as (session, source, port):
+            poll = source.poll
+
+            def physical_turn():
+                if session.moved:
+                    source.applied.update(hp1_level_raw=158, hp1_level_tapered=control.monitor_hw_to_tapered(158))
+                return poll()
+
+            session.observer.audio_guard = lambda state: panel_audio.validate_panel(
+                state, controls=session, desktop=True)
+            source.poll = physical_turn
+            session.write = Mock(wraps=source.write)
+            status, out, err = await cli(session, port, "hp", "0")
+            assert status == 1 and not out and "changed again" in err and "Do not retry" in err
+            assert not session.invalid and session.previous["hp1_level_raw"] == 158
+            session.write.assert_called_once()
+            source.poll = poll
+            assert (await cli(session, port, "hp", "-20"))[0] == 0
+            assert source.current["hp1_level_raw"] == 152
     asyncio.run(run())
 
 

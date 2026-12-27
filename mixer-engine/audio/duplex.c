@@ -43,7 +43,7 @@ struct graph {
     uint64_t cycles, captured, queued, written;
     unsigned silence;
     size_t read_offset, write_offset;
-    bool priming, ready, failed;
+    bool unity, priming, ready, failed;
     int32_t capture[FRAMES][INPUTS];
     int32_t playback[BACKLOG][FRAMES][OUTPUTS];
 };
@@ -189,9 +189,10 @@ static void on_monitor(void *data)
                 return;
             }
             int32_t(*dst)[OUTPUTS] = g->playback[g->queued % BACKLOG];
+            const int divisor = g->unity ? 1 : TEST_DIVISOR;
             for (size_t i = 0; i < FRAMES; i++) {
-                dst[i][0] = empty ? 0 : src[2 * i] / CLIP_DIVISOR;
-                dst[i][1] = empty ? 0 : src[2 * i + 1] / CLIP_DIVISOR;
+                dst[i][0] = empty ? 0 : src[2 * i] / divisor;
+                dst[i][1] = empty ? 0 : src[2 * i + 1] / divisor;
             }
             g->queued++;
             flush(g);
@@ -402,13 +403,16 @@ int main(int argc, char **argv)
 {
     static struct graph g;
     char *end;
-    if (argc != 2 || !geteuid())
+    /* Only the desktop owner opts in, at startup, for both playback stages. */
+    g.unity = argc == 3 && !strcmp(argv[2], "--unity");
+    if ((argc != 2 && !g.unity) || !geteuid())
         return EXIT_FAILURE;
     if (!strcmp(argv[1], "--capture") || !strcmp(argv[1], "--playback")) {
         bool capture = !strcmp(argv[1], "--capture");
-        if (!getenv("ALSA_CONFIG_PATH") || !is_pipe(capture ? STDOUT_FILENO : STDIN_FILENO))
+        if ((capture && g.unity) || !getenv("ALSA_CONFIG_PATH") ||
+            !is_pipe(capture ? STDOUT_FILENO : STDIN_FILENO))
             return EXIT_FAILURE;
-        return run_pcm(capture);
+        return run_pcm(capture, g.unity);
     }
     if (!nonblocking_pipe(STDIN_FILENO) || !nonblocking_pipe(STDOUT_FILENO))
         return EXIT_FAILURE;
@@ -439,7 +443,7 @@ int main(int argc, char **argv)
     /* Begin the one-second startup grace only when the loop can accept
      * replies. No deadlines are queued while the process loads or starts. */
     g.last = now(CLOCK_BOOTTIME);
-    if (send(g.supervisor, "OA01", 4, MSG_DONTWAIT | MSG_NOSIGNAL) != 4)
+    if (send(g.supervisor, g.unity ? "OAU1" : "OA01", 4, MSG_DONTWAIT | MSG_NOSIGNAL) != 4)
         return EXIT_FAILURE;
     pw_main_loop_run(g.main);
     return EXIT_FAILURE;

@@ -65,16 +65,14 @@ The driver independently restricts [which transitions are possible](../driver/TW
 ## Local panel controls
 
 The separate opt-in ALSA path supports repeated, absolute changes in a
-[prepared stereo session](PANEL-AUDIO.md). **This path has software tests
-only.** The earlier [hardware results](PANEL-AUDIO.md#what-ran-on-hardware)
-cover the attended test above. Until independently checked, use only a
-padded recorder on MON L/R. Keep speakers and headphones disconnected.
-MON mute does not guarantee silence at the headphone jack.
+[prepared stereo session](PANEL-AUDIO.md). The [hardware results](PANEL-AUDIO.md#what-ran-on-hardware)
+cover specific builds and settings. The desktop profile passes playback at
+unity. MON mute leaves the headphone output active.
 
-The daemon checks the driver mode before opening audio. Both active modes
+The daemon checks the driver mode before opening audio. All active modes
 require the isolated Twin MkII DUO, `mkii_duplex=1`, `mixer_mailbox=1`,
 `mkii_monitor_test=0` and an explicit `--monitor-socket PATH` for writes.
-Omitting the socket keeps mode 1 read-only and prevents mode 2 from
+Omitting the socket keeps mode 1 read-only and prevents modes 2 and 3 from
 starting. The usual `--observe-panel` command always stays read-only.
 
 | Driver parameter | Stereo session owner | Available operations |
@@ -82,6 +80,15 @@ starting. The usual `--observe-panel` command always stays read-only.
 | `mkii_controls=0` (default) | Any existing owner, no runtime socket | No ALSA panel writes. The separate attended test requires its original gate. |
 | `mkii_controls=1` | Foreground terminal or desktop supervisor | MON level, mute, DIM, MONO, HP level and both input monitor sends. The desktop supervisor can also grant LINE gain, low cut and polarity. |
 | `mkii_controls=2` | H5 supervisor with lifetime pipe | The same controls plus the parked bench checks below |
+| `mkii_controls=3` | Installed desktop owner with `--desktop-controls --desktop-unity` | Independent MON and HP levels, mute, DIM, MONO, both input sends and unlinked LINE controls |
+
+Mode 3 uses the same socket, operation codes and readback as mode 1.
+The offer carries a `desktop3` tag after the identifier. The levels are
+independent from −96 to 0 dB. The desktop can set MON while muted.
+Each eligible LINE input accepts gain from 10 to 65 dB, low cut and
+polarity, independent of the other input or the physical knob selection.
+Source selection, MIC gain, phantom, pad, link, ALT and talkback remain
+hardware operations. Do not mix software versions across this boundary.
 
 Use a private directory owned by the desktop user, mode 0700. The socket
 is mode 0600. A pre-existing socket blocks startup. After preparing the
@@ -130,17 +137,16 @@ oa-daemon-client input 1 monitor on
 oa-daemon-client panel --meters
 ```
 
-`input 1 mute off` would now enable the actual send. Any change to that
-send needs the same device conditions as `input 1 direct`, including MON
-muted at minimum and both effects off. HP must be at minimum to enable it.
-Console disables unavailable actions. Neither client queues a change for later.
+`input 1 mute off` now enables the send. In mode 3 the same switch works
+at any output level. In mode 1 the bounded conditions below apply.
+Neither client queues a change for later.
 
 The daemon reports `InputMonitoring` and `MonitorMute` as session choices.
 `DirectMonitor` reports the effective hardware send. A direct command cannot
 bypass a strip mute. The ordinary observer and the supervised bench keep
 their original controls.
 
-### Device limits
+### Bounded and attended profiles (modes 1 and 2)
 
 In mode 1 you can use any available control with MON, HP or either
 preamp selected on the hardware. Changing that selection invalidates
@@ -238,6 +244,8 @@ An exact `applied` reply followed by the original line and EOF confirms
 driver acknowledgement and matching readbacks. The CLI also checks the
 native value. This does not measure the analog output. An exact
 `declined` reply means no command was dispatched. Check the current
-state before issuing a new request. An ambiguous write ends control
+state before issuing a new request. Mode 3 can also return `changed` if
+the target was observed and then moved again. The new physical position
+takes precedence. An ambiguous write ends control
 access. Stop, keep speakers and headphones disconnected and inspect the
 panel and driver before teardown. Do not retry an unconfirmed change.

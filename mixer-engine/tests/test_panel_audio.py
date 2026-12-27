@@ -82,6 +82,27 @@ def test_desktop_preflight_uses_local_server_without_changing_devices(tmp_path, 
     assert not session.changed and not session.children
 
 
+def test_desktop_failed_second_tunnel_never_publishes(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
+    import oa_desktop as desktop
+
+    (tmp_path / "ready").touch()
+    session = desktop.Desktop(tmp_path, normal=True)
+    session.preflight = Mock(return_value={})
+    session.publish_adapter = Mock()
+    sink, source = Mock(poll=lambda: None), Mock(poll=lambda: 1)
+    monkeypatch.setattr(desktop.sp, "Popen", Mock(side_effect=[sink, source]))
+    monkeypatch.setattr(desktop.secrets, "token_hex", lambda _: "test")
+    ports = [session.names["sink"] + "_bridge_test:input_" + side for side in ("FL", "FR")]
+    session.pipewire = Mock(return_value="\n".join(ports))
+    with pytest.raises(RuntimeError, match="source tunnel exited"):
+        session.__enter__()
+    session.publish_adapter.assert_not_called()
+    assert session.children == [sink, source]
+    for child in session.children:
+        child.terminate.assert_called_once()
+
+
 def desktop_stream(tmp_path, monkeypatch, kind, endpoints=None):
     monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
     import oa_desktop as desktop
@@ -577,6 +598,33 @@ def test_desktop_follows_the_panel_without_granting_extra_writes(tmp_path):
         audio.validate_panel(base, controls=controls, desktop=True)
 
 
+def test_unity_desktop_preserves_physical_panel_at_startup(tmp_path):
+    from panel_control import PanelControls
+
+    observer = daemon.PanelObserver(Panel(), 0, tmp_path)
+    controls = PanelControls(observer, tmp_path / "observer", desktop=True, desktop3=True)
+    settings = dict(state(), monitor_level_raw=192, hp1_level_raw=192, monitor_mute=False,
+                    monitor_dim=True, monitor_mono=True, front_panel_focus="headphone",
+                    altmon_selection=1, talkback_active=True, preamp_0_micline=False,
+                    preamp_0_48v=True, preamp_0_hiz=True, preamp_1_link=True)
+    params = dict(controls=controls, desktop=True)
+    audio.validate_panel(settings, initial=True, **params)
+    audio.validate_panel(settings, initial=False, **params)
+    for change in ({"direct_monitor": "unknown"}, {"direct_monitor": "input2"},
+                   {"direct_monitor": "changing"}, {"monitor_level_raw": 193}, {"hp1_level_raw": -1}):
+        with pytest.raises(ValueError):
+            audio.validate_panel(dict(settings, **change), initial=True, **params)
+    changing = dict(settings, direct_monitor="changing")
+    with pytest.raises(ValueError, match="direct monitoring"):
+        audio.validate_panel(changing, **params)
+    controls.busy = True
+    controls.target = dict(settings, direct_monitor="input2")
+    audio.validate_panel(changing, **params)
+    controls.invalid = True
+    with pytest.raises(ValueError, match="unconfirmed"):
+        audio.validate_panel(changing, **params)
+
+
 def test_device_checks(tmp_path, monkeypatch):
     proc = tmp_path / "card5"
     proc.mkdir()
@@ -611,19 +659,32 @@ def test_device_checks(tmp_path, monkeypatch):
         audio.device_config(observer, 5)
     flag.write_text("N")
     modes = tmp_path / "mkii_controls"
+    legacy = SimpleNamespace(desktop3=False)
+    normal = SimpleNamespace(desktop3=True, bench=False)
     modes.write_text("1")
     assert audio.device_config(observer, 5) == config
-    assert audio.device_config(observer, 5, controls=object()) == config
+    assert audio.device_config(observer, 5, controls=legacy) == config
+    with pytest.raises(ValueError, match="mkii_controls"):
+        audio.device_config(observer, 5, controls=normal)
     with pytest.raises(ValueError, match="mkii_controls"):
         audio.device_config(observer, 5, True)
     with pytest.raises(ValueError, match="mkii_controls"):
-        audio.device_config(observer, 5, True, object())
+        audio.device_config(observer, 5, True, legacy)
     modes.write_text("2")
     with pytest.raises(ValueError, match="mkii_controls"):
         audio.device_config(observer, 5)
     with pytest.raises(ValueError, match="mkii_controls"):
-        audio.device_config(observer, 5, controls=object())
-    assert audio.device_config(observer, 5, True, object()) == config
+        audio.device_config(observer, 5, controls=legacy)
+    assert audio.device_config(observer, 5, True, legacy) == config
+    with pytest.raises(ValueError, match="mkii_controls"):
+        audio.device_config(observer, 5, controls=normal)
+    modes.write_text("3")
+    observer.last_panel.update(monitor_level_raw=192, monitor_mute=False, monitor_dim=True)
+    assert audio.device_config(observer, 5, controls=normal) == config
+    for controls in (None, legacy):
+        with pytest.raises(ValueError, match="mkii_controls"):
+            audio.device_config(observer, 5, controls=controls)
+    observer.last_panel = state()
     modes.write_text("0")
     (proc / "io_map").write_text(MAP.read_text().replace("48000", "44100"))
     with pytest.raises(ValueError, match="channel map"):
@@ -696,7 +757,7 @@ def test_private_pipewire_requires_stereo_session(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", argv + ["--stereo-session", "3", "--port", "4820"])
     daemon.main()
     observe.assert_called_once_with(3, 4820, True, tmp_path, "terminal", None,
-                                    bench_inputs=False, desktop_controls=False)
+                                    bench_inputs=False, desktop_controls=False, desktop_unity=False)
 
 
 def test_relay_owner_requires_explicit_h5_selection(tmp_path, monkeypatch):
@@ -713,7 +774,7 @@ def test_relay_owner_requires_explicit_h5_selection(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", argv + control + ["--stereo-owner", "h5"])
     daemon.main()
     observe.assert_called_once_with(3, 4820, True, None, "h5", tmp_path / "panel.sock",
-                                    bench_inputs=True, desktop_controls=False)
+                                    bench_inputs=True, desktop_controls=False, desktop_unity=False)
 
 
 def test_desktop_controls_require_desktop_owner_and_socket(tmp_path, monkeypatch):
@@ -730,7 +791,49 @@ def test_desktop_controls_require_desktop_owner_and_socket(tmp_path, monkeypatch
     monkeypatch.setattr(sys, "argv", argv + control + ["--stereo-owner", "desktop"])
     daemon.main()
     observe.assert_called_once_with(3, 4820, True, None, "desktop", tmp_path / "panel.sock",
-                                    bench_inputs=False, desktop_controls=True)
+                                    bench_inputs=False, desktop_controls=True, desktop_unity=False)
+
+
+def test_unity_requires_managed_desktop(tmp_path, monkeypatch):
+    observe = Mock()
+    monkeypatch.setattr(daemon, "observe_panel", observe)
+    argv = ["daemon", "--stereo-session", "3", "--port", "4820", "--desktop-unity",
+            "--monitor-socket", str(tmp_path / "panel.sock")]
+    for mode in ([], ["--stereo-owner", "desktop"], ["--stereo-owner", "h5", "--desktop-controls"]):
+        monkeypatch.setattr(sys, "argv", argv + mode)
+        with pytest.raises(SystemExit) as exc:
+            daemon.main()
+        assert exc.value.code == 2
+    observe.assert_not_called()
+    monkeypatch.setattr(sys, "argv", argv + ["--stereo-owner", "desktop", "--desktop-controls"])
+    daemon.main()
+    observe.assert_called_once_with(3, 4820, True, None, "desktop", tmp_path / "panel.sock",
+                                    bench_inputs=False, desktop_controls=True, desktop_unity=True)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="session requires a desktop user")
+@pytest.mark.parametrize("unity", [False, True])
+def test_managed_playback_follows_requested_profile(tmp_path, monkeypatch, unity):
+    from contextlib import nullcontext
+    import panel_alsa
+
+    source = Panel()
+    source.state = (192, False) if unity else (0, True)
+    source.last = time.monotonic()
+    observer = daemon.PanelObserver(source, 0, tmp_path)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(audio, "check_owner", Mock())
+    monkeypatch.setattr(audio, "device_config", lambda *args: "simulated")
+    monkeypatch.setattr(panel_alsa, "control", lambda *args: nullcontext(source.write))
+    serve = AsyncMock()
+    monkeypatch.setattr(audio, "serve", serve)
+    asyncio.run(daemon._run_panel_observer(observer, 3, owner="desktop",
+                                          monitor_socket=runtime / "monitor.sock",
+                                          desktop_controls=True, desktop_unity=unity))
+    serve.assert_awaited_once()
+    assert serve.await_args.kwargs["unity"] is unity
 
 
 def pipewire_install(root, libdir):
@@ -826,7 +929,8 @@ def test_panel_loss_ends_session(tmp_path, monkeypatch, reason, private, capsys)
     prefix = tmp_path / "test prefix" if private else None
     monkeypatch.setattr(audio, "device_config", lambda *a: "fixture")
 
-    async def serve(folder, config, check, announce, *, card, pipewire_prefix):
+    async def serve(folder, config, check, announce, *, card, pipewire_prefix, unity):
+        assert not unity
         assert card == 3 and folder.parent == runtime
         assert pipewire_prefix == prefix
         if private:
@@ -999,12 +1103,13 @@ def test_negotiated_params_and_owner(tmp_path, monkeypatch, invalid):
         file.write_text(good)
 
 
-def test_bad_handshake(tmp_path):
-    s = audio.Supervisor(tmp_path, lambda: None)
+@pytest.mark.parametrize("unity,hello", [(False, b"OA01extra"), (False, b"OAU1"), (True, b"OA01")])
+def test_bad_handshake(tmp_path, unity, hello):
+    s = audio.Supervisor(tmp_path, lambda: None, unity=unity)
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     with left, right:
         s.channel = left
-        right.send(b"OA01extra")
+        right.send(hello)
         with pytest.raises(ValueError, match="handshake"):
             s.heartbeat()
         assert not s.connected
@@ -1189,11 +1294,11 @@ def test_clocked_audio_session(tmp_path):
     subprocess.run([sys.executable, "-B", runner], check=True, timeout=180)
 
 
-@pytest.mark.parametrize("outcome", ["temporary", "remember", "detached"])
+@pytest.mark.parametrize("outcome", ["temporary", "remember", "detached", "unity", "normal", "crash"])
 def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
     """Only the unpinned Pulse stream should follow the new default."""
     from array import array
-    from contextlib import suppress
+    from contextlib import ExitStack, suppress
     import tempfile
 
     monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
@@ -1202,6 +1307,8 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
 
     remember = outcome != "temporary"
     detached = outcome == "detached"
+    normal = outcome in ("normal", "crash")
+    unity = outcome == "unity" or normal
 
     def drive():
         # fdsrc waits for its first byte, holding both playback branches
@@ -1222,35 +1329,53 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
             return {names.get(s["sink"]): s["index"] for s in state["sink_inputs"]
                     if s["corked"] == paused}
 
-        def stereo(path, channels):
+        def block(path, channels):
             # The tunnels resample. Check both channels over a block of
             # complete frames without assuming a fixed latency or phase.
             frame = 4 * channels
             start = path.stat().st_size // frame - 1024
             if start < 0:
-                return False
+                return array("i")
             with path.open("rb") as f:
                 f.seek(start * frame)
-                data = array("i", f.read(frame * 1024))
+                return array("i", f.read(frame * 1024))
+
+        def stereo(path, channels):
+            data = block(path, channels)
+            if not data:
+                return False
             left, right = data[::channels], data[1::channels]
             if channels == 2:
                 return min(left) > 0 and max(right) < 0
-            return all(min(side) < -65536 and max(side) > 65536 for side in (left, right))
+            threshold = 2**25 if unity else 65536
+            return all(min(side) < -threshold and max(side) > threshold for side in (left, right))
+
+        def silence():
+            for path, channels in ((capture, 2), (backend / "monitor.raw", 10)):
+                # Require new, all-zero frames, not a stalled or empty file.
+                beyond = path.stat().st_size + 4096 * channels * 4
+                wait(lambda: path.stat().st_size > beyond and not any(block(path, channels)), bool)
 
         capture = user.folder / "capture.raw"
         with player.stdin, capture.open("wb") as out:
             before = wait(lambda: routes(session.snapshot(), True),
                           lambda r: r.keys() == {"oa_monitor", "headset"})
-            early = desktop.Desktop(env=user.env, pactl=session.pactl).preflight()
+            if normal:
+                player.stdin.write(b"1")
+                player.stdin.flush()
+                wait(lambda: routes(session.snapshot(), False), lambda r: r == before)
+            early = desktop.Desktop(env=user.env, pactl=session.pactl, normal=normal).preflight()
             assert ("sink", "headset") in early
-            assert routes(session.snapshot(), True) == before
-            with session:
+            assert routes(session.snapshot(), not normal) == before
+            with ExitStack() as owner:
+                owner.enter_context(session)
                 for kind, name in desktop.NAMES.items():
                     session.pact("set-default-" + kind, name)
                 status = wait(session.check, lambda s: all(v["selected"] for v in s.values()))
-                assert not any(v["active"] or v["elsewhere"] or v["muted"] for v in status.values())
-                player.stdin.write(b"1")
-                player.stdin.flush()
+                if not normal:
+                    assert not any(v["active"] or v["elsewhere"] or v["muted"] for v in status.values())
+                    player.stdin.write(b"1")
+                    player.stdin.flush()
                 recorder = user.launch(shutil.which("pacat"), "--record", "--raw",
                                        "--latency-msec=100", "--channels=2", "--rate=48000",
                                        "--format=s32le", stdout=out)
@@ -1261,6 +1386,49 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
                     desktop.NAMES["sink"]: before["oa_monitor"], "headset": before["headset"]}
                 wait(lambda: stereo(backend / "monitor.raw", 10), bool)
                 wait(lambda: stereo(capture, 2), bool)
+                if normal:
+                    sink = session.published["sink"][0]
+                    source = session.published["source"][0]
+                    # Check real monitor-link gain. Pulse's 50% is a
+                    # factor of 1/8 in the linear samples.
+                    session.pact("set-sink-volume", sink, "50%")
+                    wait(lambda: max(block(backend / "monitor.raw", 10)),
+                         lambda peak: .09 < peak / 2**31 < .11)
+                    session.pact("set-sink-mute", sink, 1)
+                    session.pact("set-source-mute", source, 1)
+                    silence()
+                    session.pact("set-sink-mute", sink, 0)
+                    session.pact("set-source-mute", source, 0)
+                    session.pact("set-sink-volume", sink, "120%")
+                    assert min(session.check()["sink"]["volume"]) > 65536
+                    assert not session.check()["sink"]["muted"]
+                    wait(lambda: stereo(capture, 2), bool)
+                    wait(lambda: stereo(backend / "monitor.raw", 10), bool)
+                    session.pact("set-sink-mute", "headset", 1)
+                    session.check()
+                    session.pact("set-sink-mute", "headset", 0)
+                    assert session.check()["sink"]["elsewhere"] == 1
+                    if outcome == "crash":
+                        for child in session.children:
+                            child.kill()
+                            child.wait(3)
+                        silence()
+                        assert routes(session.snapshot(), False) == {
+                            desktop.NAMES["sink"]: before["oa_monitor"], "headset": before["headset"]}
+                        assert session.snapshot()["source_outputs"][0]["source"] == session.published["source"][0]
+                        owner.close()
+                        assert set(dict(desktop.devices(session.snapshot()))) == early.keys() | desktop.NAMES.items()
+                        again = owner.enter_context(desktop.Desktop(
+                            backend, env=user.env, pactl=session.pactl, normal=True))
+                        assert again.published == session.published
+                        assert min(again.check()["sink"]["volume"]) > 65536
+                        wait(lambda: stereo(capture, 2), bool)
+                        wait(lambda: stereo(backend / "monitor.raw", 10), bool)
+                    else:
+                        for kind, name in desktop.TARGETS.items():
+                            session.pact("set-default-" + kind, name)
+                        wait(session.check, lambda s: all(not v["selected"] and v["elsewhere"]
+                                                         for v in s.values()))
                 for child in (player, recorder):
                     child.terminate()
                     child.wait(3)
@@ -1273,6 +1441,11 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
             assert session.left_muted == detached
             fallbacks = {k: detached or v["mute"] for k, v in session.original.items()}
             assert {k: v["mute"] for k, v in desktop.devices(session.snapshot())} == fallbacks
+            if normal:
+                if outcome == "normal":
+                    assert desktop.defaults(session.env) == {
+                        "default.configured.audio." + k: v for k, v in desktop.TARGETS.items()}
+                return
             if not remember:
                 assert desktop.defaults(session.env) == session.previous
                 return
@@ -1324,7 +1497,7 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
             session.pact("set-default-" + kind, name)
         ready = asyncio.Event()
         task = asyncio.create_task(audio.serve(backend, lambda: fixture.PCM, lambda: None,
-                                               lambda _: ready.set(), plugins=backend))
+                                               lambda _: ready.set(), plugins=backend, unity=unity))
         try:
             await user.wait(lambda: ready.is_set() or task.done(), "fake duplex", timeout=10)
             if task.done():
@@ -1349,7 +1522,7 @@ def test_desktop_tunnels_follow_paused_playback(monkeypatch, outcome):
         module = "pipewire-0.3/libpipewire-module-pulse-tunnel.so"
         if not any(prefix.glob("lib*/" + module)) and not any(prefix.glob("lib/*/" + module)):
             pytest.skip("desktop tunnel integration needs the PipeWire Pulse tunnel module")
-        session = desktop.Desktop(backend, env=user.env, pactl=shutil.which("pactl"))
+        session = desktop.Desktop(backend, env=user.env, pactl=shutil.which("pactl"), normal=normal)
         for element in ("audiotestsrc", "pulsesink"):
             if subprocess.run(["gst-inspect-1.0", element], env=user.env, timeout=30,
                               stdout=subprocess.DEVNULL).returncode:
