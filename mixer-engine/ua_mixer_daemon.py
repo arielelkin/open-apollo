@@ -1960,7 +1960,7 @@ class MixerDaemon:
         if cur is not None and (force or cur != value):
             self._push_to_clients(path, value)
 
-    def _sync_hw_readback(self, rb: dict, last_rb: dict, *, topology=None):
+    def _sync_hw_readback(self, rb: dict, last_rb: dict):
         """Push hardware readback changes to helper tree + subscribers.
 
         Compares current readback with previous values. When a field
@@ -1975,9 +1975,7 @@ class MixerDaemon:
         x8p 22, HP outputs, the preamp inputs); readback preamp N is the
         N-th preamp input.
         """
-        # Observers borrow the model's path mapping only. They never own
-        # a hardware backend or apply link changes to mixer buses.
-        router = self.hw_router if topology is None else topology
+        router = self.hw_router
         mon_out = router.monitor_output_index()
         if mon_out is not None:
             mon_base = f"/devices/0/outputs/{mon_out}"
@@ -2076,11 +2074,6 @@ class MixerDaemon:
             # client SET on either leg.
             link = rb.get(f"{prefix}_link", False)
             pair = router._pair_of(inp)
-            if topology is not None:
-                # The isolated observer reports each leg's actual bit. A
-                # disagreeing pair must not look like a confirmed link.
-                self._push_if_present(f"{in_base}/Stereo", link, force=not last_rb)
-                continue
             if link != last_rb.get(f"{prefix}_link") and pair and \
                     pair[0] == inp and \
                     self.state.get_value(f"{in_base}/Stereo/value") \
@@ -2090,8 +2083,7 @@ class MixerDaemon:
                             for p in (f"/devices/0/inputs/{leg}/Stereo",
                                       f"/devices/0/inputs/{leg}/Stereo/value")):
                 self._push_to_clients(f"{in_base}/Stereo", link)
-                if topology is None:
-                    router.link_readback(inp, link)
+                router.link_readback(inp, link)
 
         self._sync_front_panel(rb, last_rb, preamps)
 
@@ -4789,12 +4781,20 @@ def make_backend(args):
 
 
 class PanelObserver(MixerDaemon):
-    """Loopback Console protocol over an already running probe's cached state."""
+    """Loopback Console protocol over an already running probe's cached state.
+
+    A profile maps each sample to {property path: observed value}. Its
+    meters map binds physical meter paths to ReadbackMeter table rows.
+    Profiles without meters need only supply an empty map.
+    """
 
     def __init__(self, source, port, scratch):
-        from metering import readback_meter_table
+        from panel_readback import PROFILES
         from types import SimpleNamespace
 
+        profile = PROFILES.get(source.model)
+        if profile is None:
+            raise ValueError(f"unsupported panel source: {source.model}")
         device_map = generate_device_map(source.model, cache_dir=scratch)
         if device_map is None:
             raise ValueError(f"cannot generate {source.model} map")
@@ -4805,41 +4805,30 @@ class PanelObserver(MixerDaemon):
         self.topology = HardwareRouter(SimpleNamespace(connected=False), state,
                                        model=descriptor_model(source.model))
         self.topology.set_model_data(desc)
-        table = [lane for lane in readback_meter_table(desc) if lane[0] in (8, 18)]
-        # Discover roles before clearing defaults. The router uses the
-        # presence of a monitor level to disambiguate surround outputs.
-        if (len(table) != 4 or self.topology.preamp_inputs() != {0, 1}
-                or self.topology.monitor_output_index() is None
-                or self.topology.output_index("hp", 0) is None):
-            raise ValueError("unexpected panel map")
+        self.profile = profile(self.topology, state, desc)
+        table = tuple(self.profile.meters.values())
         super().__init__(state, None, "127.0.0.1", port, helper_port=0,
                          metering=ReadbackMeter(table), software_only=True,
                          sessions_dir=scratch / "sessions", presets_dir=scratch / "presets")
-        state.add_runtime_property("/devices/0/PanelReadOnly", {"type": "bool", "value": True})
-        state.add_runtime_property("/devices/0/FrontPanelFocus",
-                                   {"type": "string", "value": "", "readonly": True})
-        self._add_direct_inputs(2)
-        # The Twin map has a physical HP encoder but no software knob. Give
-        # _sync_level_readback a dB destination only on this read-only tree.
-        hp = self.topology.output_index("hp", 0)
-        focus = f"/devices/0/outputs/{hp}/SelectedOnFront"
-        if state.get_prop_dict(focus) is None:
-            state.add_runtime_property(focus, {"type": "bool", "value": False, "readonly": True})
-        level = f"/devices/0/outputs/{hp}/CRMonitorLevel"
-        if state.get_prop_dict(level) is None:
-            state.add_runtime_property(level, {"type": "float", "value": None,
-                                               "min": -96.0, "max": 0.0, "readonly": True})
+        # Keep structural labels, including fixed input and output types.
+        # An editable source, switch or level needs an actual observation.
         for path in state.all_paths():
             prop = state.get_prop_dict(path)
-            if path in ("/AudioStreaming", "/ClockLocked", "/SampleRate", "/BufferSize",
-                        "/TotalDSPLoad", "/TotalPGMLoad", "/TotalMEMLoad") or (
-                    path.startswith("/devices/0/") and path.rsplit("/", 1)[-1] in (
-                        "Mute", "DimOn", "MixToMono", "HiZ", "CRMonitorLevel",
-                        "CRMonitorLevelTapered", "MeterLevel", "MeterPeakLevel",
-                        "MeterClip", "Clip", "Gain", "GainTapered", "48V", "LowCut", "Phase", "Pad",
-                        "FaderLevel", "FaderLevelTapered", "Solo", "SoloSafe", "Pan", "Pan2",
-                        "MixInSource", "PostFaderOverride", "Bypass")):
+            prop["readonly"] = True
+            prop.pop("default", None)
+            if path.startswith("/devices/0/"):
+                name = path.rsplit("/", 1)[-1]
+                if name in ("Type", "Name", "DeviceName", "DeviceTypeID"):
+                    continue
+                if name == "IOType" and not prop.get("values"):
+                    continue
                 prop["value"] = None
+            elif path in ("/AudioStreaming", "/ClockSource", "/ClockLocked", "/SampleRate",
+                          "/BufferSize", "/TalkbackOn", "/TotalDSPLoad", "/TotalPGMLoad",
+                          "/TotalMEMLoad"):
+                prop["value"] = None
+        state.add_runtime_property("/devices/0/PanelReadOnly",
+                                   {"type": "bool", "value": True, "readonly": True})
         self.source = source
         self.closing = False
         # Only an in-process supervisor can attach a local monitor session.
@@ -4849,12 +4838,12 @@ class PanelObserver(MixerDaemon):
         self.audio_guard = None
         self.last_panel = {}
         self.panel_meters = {}
-        for path in state.all_paths():
-            entry = self._parse_meter_path(path + "/value")
-            if entry and entry["send"] is None:
-                cap, _ = self._meter_config(entry)
-                if cap is not None:
-                    self.panel_meters[path] = entry
+        for channel, (base, lane) in enumerate(self.profile.meters.items()):
+            for name, field in (("MeterLevel", 0), ("MeterPeakLevel", 1), ("MeterClip", 2), ("Clip", 2)):
+                path = f"{base}/{name}"
+                if state.get_prop_dict(path) is not None:
+                    self.panel_meters[path] = (channel, lane[0], field)
+        self._reported = set()
         self._hw_init_done = True
         self._set_device_online(False)
 
@@ -4889,68 +4878,43 @@ class PanelObserver(MixerDaemon):
             return
         super()._dispatch_cmd(client, cmd)
 
-    def _push_to_clients(self, path, value):
-        prop = self.state.get_prop_dict(path.removesuffix("/value"))
-        if prop is not None and prop.get("panel_control") is not True:
-            prop["panel_readback"] = True
-            prop["readonly"] = True
-        super()._push_to_clients(path, value)
-
     def _subscribe_single(self, client, path, raw_params=None):
         super()._subscribe_single(client, path, raw_params)
-        if (path.removesuffix("/value") in self.panel_meters and
+        if (path.removesuffix("/value") in self._reported and
                 self.state.get_value(path) is None and not client.ubjson):
             self._send_response(client, path, None, raw_params)
-
-    def _sync_front_panel(self, rb, last_rb, preamps):
-        # The isolated driver exports the decoded selection, without the
-        # whole readback block. Keep the existing CUE 1 alias for Console.
-        route = rb.get("direct_monitor", "unknown")
-        self._push_if_present(DIRECT_MONITOR, route, force=not last_rb)
-        for path, i in self._direct_inputs.items():
-            value = route
-            if route in ("input1", "input2"):
-                value = "on" if route == f"input{i + 1}" else "off"
-            self._push_if_present(path, value, force=not last_rb)
-        focus = rb["front_panel_focus"]
-        selected = f"input{rb['front_panel_input'] + 1}" if focus == "unset" else focus
-        self._push_if_present("/devices/0/FrontPanelFocus", selected, force=not last_rb)
-        for index, inp in enumerate(preamps):
-            self._push_if_present(f"/devices/0/inputs/{inp}/SelectedOnFront",
-                                  focus == "unset" and rb["front_panel_input"] == index,
-                                  force=not last_rb)
-        for out, role in ((self.topology.monitor_output_index(), "monitor"),
-                          (self.topology.output_index("hp", 0), "headphone"),
-                          (self.topology.output_index("cue", 0), "headphone")):
-            if out is not None:
-                self._push_if_present(f"/devices/0/outputs/{out}/SelectedOnFront",
-                                      focus == role, force=not last_rb)
 
     def refresh_panel(self):
         sample = self.source.poll()
         if sample is None:
             return False
-        values, (inputs, monitor) = sample
+        values, packed = sample
         if self.audio_guard is not None:
             self.audio_guard(values)
-        self._sync_hw_readback(values, self.last_panel, topology=self.topology)
+        readings = self.profile.readbacks(values)
+        if self.panel_meters:
+            words, unavailable = self.profile.meter_frame(packed)
+            self._metering.feed(words, unavailable=unavailable)
+            for path, (channel, word, field) in self.panel_meters.items():
+                readings[path] = (None if word in unavailable else
+                                  self._metering.get_channel_meter(channel)[field])
+
+        # Only the profile can attest a panel reading. The ordinary daemon
+        # also publishes initialization and derived mixer state.
+        for path in self._reported - readings.keys():
+            self.state.get_prop_dict(path).pop("panel_readback", None)
+            self._push_to_clients(path, None)
+        for path, value in readings.items():
+            prop = self.state.get_prop_dict(path)
+            if prop is None:
+                raise ValueError(f"panel path missing from device map: {path}")
+            prop["panel_readback"] = True
+            if prop.get("value") != value:
+                self._push_to_clients(path, value)
+        self._reported = set(readings)
         self.last_panel = values
         if self.monitor is not None:
             self.monitor.sample(values)
-        # Only the two packed words exported by this probe are available.
-        # The existing meter table maps the four lanes to record channel IDs.
-        words = [0] * 40
-        words[8], words[18] = inputs, monitor
-        invalid = {w for w in (8, 18) if words[w] in (0xf0000000, 0xffffffff)}
-        self._metering.feed(words, unavailable=invalid)
-        # Seed GETs and initial subscriptions too. Never advertise missing
-        # channels as measured silence, including unsupported HP meters.
-        for path, entry in self.panel_meters.items():
-            cap, _ = self._meter_config(entry)
-            value = None
-            if cap is not None and self._metering._table[cap][0] not in invalid:
-                value = self._read_meter_values(entry)[_METER_PROP_INDEX[entry["prop"]]]
-            self._push_to_clients(path, value)
         self._meter_pulse_counter += 1
         self._push_to_clients("/MeterPulse", self._meter_pulse_counter)
         self._set_device_online(True)

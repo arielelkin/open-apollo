@@ -9,7 +9,8 @@ import secrets
 import time
 
 from hardware import monitor_hw_to_tapered
-from panel_monitor import LocalMonitor, _now, _peer_uid, _require
+from panel_socket import LocalMonitor, _now, _peer_uid, _require
+from panel_twin_mkii import TwinMkII
 
 # ALSA operation numbers in driver/ua_mkii_controls.h. Retired PAD
 # requests (10 and 11) must never be interpreted as another control.
@@ -208,6 +209,7 @@ class Change:
 class PanelControls(LocalMonitor):
     """One command in flight. Any ambiguous write revokes the whole session."""
 
+    profile_type = TwinMkII
     property_path = "/devices/0/PanelControls"
 
     def __init__(self, observer, path, *, bench=False, bench_inputs=False):

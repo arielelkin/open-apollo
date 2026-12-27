@@ -82,20 +82,20 @@ def test_desktop_preflight_uses_local_server_without_changing_devices(tmp_path, 
     assert not session.changed and not session.children
 
 
-def desktop_stream(tmp_path, monkeypatch, kind):
+def desktop_stream(tmp_path, monkeypatch, kind, endpoints=None):
     monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
     import oa_desktop as desktop
 
     (tmp_path / "ready").touch()
-    session = desktop.Desktop(tmp_path)
-    session.children = [Mock(poll=lambda: None) for _ in desktop.NAMES]
+    session = desktop.Desktop(tmp_path, endpoints=endpoints or desktop.DESKTOP_ENDPOINTS)
+    session.children = [Mock(poll=lambda: None) for _ in session.names]
     fallback = dict(name="builtin", index=2, mute=True, properties={"object.serial": "8"})
     session.original = {(kind, "builtin"): dict(fallback, mute=False)}
     state = dict(sink_inputs=[], source_outputs=[])
-    for index, (direction, name) in enumerate(desktop.NAMES.items(), 4):
+    for index, (direction, name) in enumerate(session.names.items(), 4):
         state[direction + "s"] = [dict(
             name=name, index=index, properties={"object.serial": str(index)}, mute=False,
-            description=desktop.LABELS[direction], channel_map="front-left,front-right",
+            description=session.endpoints[direction][2], channel_map="front-left,front-right",
             sample_specification="s32le 2ch 48000Hz", state="RUNNING",
             volume={"front-right": {"value": 41000}, "front-left": {"value": 32000}})]
     state[kind + "s"].append(fallback)
@@ -106,9 +106,36 @@ def desktop_stream(tmp_path, monkeypatch, kind):
         state["sources"].append(dict(name="monitor", index=9, properties={"media.class": "Audio/Sink"}))
         streams.append(dict(source=9, corked=False))
     session.snapshot = Mock(return_value=state)
-    defaults = {"get-default-" + k: v for k, v in desktop.NAMES.items()}
+    defaults = {"get-default-" + k: v for k, v in session.names.items()}
     session.pact = defaults.__getitem__
     return session, state, stream, fallback
+
+
+def test_desktop_uses_the_backend_endpoint_names(tmp_path, monkeypatch):
+    endpoints = {"source": ("unit_line", "capture", "Studio Line"),
+                 "sink": ("unit_mon", "playback", "Studio Monitors")}
+    session, state, _, _ = desktop_stream(tmp_path, monkeypatch, "sink", endpoints)
+    import oa_desktop as desktop
+
+    assert all(node["selected"] for node in session.check().values())
+    for kind, (name, target, label) in endpoints.items():
+        props = desktop.tunnel(tmp_path, kind, session.endpoints)[-1]
+        assert f"target.object = {target}" in props and f"node.name = {name}" in props
+        assert f'node.description = "{label}"' in props
+    state["sources"][0]["description"] = desktop.LABELS["source"]
+    with pytest.raises(RuntimeError, match="missing or changed"):
+        session.check()
+
+
+@pytest.mark.parametrize("row", [None, "abc", ("node", "target"), (None, "target", "Label"),
+                                ("bad }", "target", "Label"), ("ok", "target", " "),
+                                ("ok", "target", "Duplicate")])
+def test_stereo_endpoint_validation(monkeypatch, row):
+    monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
+    from oa_desktop import Desktop
+
+    with pytest.raises(ValueError):
+        Desktop(endpoints={"sink": ("play", "output", "Duplicate"), "source": row})
 
 
 @pytest.mark.parametrize("kind", ["sink", "source"])

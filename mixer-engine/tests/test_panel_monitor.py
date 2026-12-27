@@ -43,6 +43,18 @@ unprivileged = pytest.mark.skipif(os.getuid() == 0, reason="only unprivileged se
 
 
 @unprivileged
+@pytest.mark.parametrize("runtime", [False, True])
+def test_local_endpoint_identifies_its_protocol(runtime):
+    async def run():
+        async with running(runtime=runtime) as (session, source, port):
+            prop = session.observer.state.get_prop_dict(session.property_path)
+            assert prop["panel_control"] is True
+            assert prop["panel_backend"] == "twin-mkii-v1"
+            assert prop["readonly"] and "panel_readback" not in prop
+    asyncio.run(run())
+
+
+@unprivileged
 def test_direct_switch():
     async def run():
         async with running(direct=True) as (session, source, port):

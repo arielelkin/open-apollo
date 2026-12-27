@@ -1,6 +1,7 @@
 """Loopback tests of the existing Console protocol. No real device paths."""
 import asyncio
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -453,3 +454,77 @@ def test_meter_gap_clears_held_values_per_word():
     m.feed([0] * 40)
     assert m.get_input_meter(0) == (SILENCE_DB, SILENCE_DB, False)
     assert m.get_input_meter(1)[2]
+
+
+def test_sparse_profile_only_reports_its_own_channels(tmp_path, monkeypatch):
+    """Use a real four-preamp map with a test-only source, no x4 probe or grants."""
+    from types import SimpleNamespace
+    from panel_control import PanelControls
+
+    class SparseProfile:
+        meters = {}
+
+        def __init__(self, topology, state, descriptor):
+            assert topology.preamp_inputs() == {0, 1, 2, 3}
+            self.mute = f"/devices/0/outputs/{topology.monitor_output_index()}/Mute"
+            self.phase = "/devices/0/inputs/3/preamps/0/Phase"
+
+        def readbacks(self, sample):
+            result = {self.mute: sample["mute"]}
+            if "phase" in sample:
+                result[self.phase] = sample["phase"]
+            return result
+
+    sample = dict(mute=True, phase=False)
+    source = SimpleNamespace(model="apollo-x4", poll=lambda: (sample.copy(), ()))
+    with pytest.raises(ValueError, match="unsupported panel source"):
+        daemon.PanelObserver(source, 0, tmp_path)
+    monkeypatch.setitem(panel.PROFILES, source.model, SparseProfile)
+    observer = daemon.PanelObserver(source, 0, tmp_path)
+    state, profile = observer.state, observer.profile
+    assert observer.refresh_panel()
+    assert state.get_value(profile.phase + "/value") is False
+    assert state.get_value(profile.mute + "/value") is True
+    assert {p for p in state.all_paths() if state.get_prop_dict(p).get("panel_readback")} == {
+        profile.phase, profile.mute}
+    for path in ("/TalkbackOn", "/devices/0/inputs/3/preamps/0/Gain",
+                 "/devices/0/inputs/3/IOType", "/devices/0/inputs/3/Stereo",
+                 profile.mute.replace("/Mute", "/CRMonitorLevel")):
+        assert state.get_value(path + "/value") is None
+    assert state.get_prop_dict("/devices/0/inputs/0/DirectMonitor") is None
+    assert state.get_prop_dict("/devices/0/FrontPanelFocus") is None
+    # A supported control with temporarily unavailable telemetry should
+    # still respond immediately to a new text subscriber.
+    sample["phase"] = None
+    assert observer.refresh_panel()
+    received = []
+    client = SimpleNamespace(helper=False, ubjson=False, id="subscriber", send=received.append)
+    observer._subscribe_single(client, profile.phase + "/value")
+    assert len(received) == 1
+    assert json.loads(received[0].strip(b"\0\n"))["data"] is None
+    del sample["phase"]
+    assert observer.refresh_panel()
+    assert state.get_value(profile.phase + "/value") is None
+    assert not state.get_prop_dict(profile.phase).get("panel_readback")
+
+    async def attach():
+        with pytest.raises(RuntimeError, match="matching panel observer"):
+            async with PanelControls(observer, tmp_path / "unsupported.sock"):
+                pytest.fail("attached a Twin controller to a different profile")
+
+    if os.getuid() != 0:
+        asyncio.run(attach())
+        assert state.get_prop_dict(PanelControls.property_path) is None
+
+
+def test_twin_reports_only_physical_meter_lanes(source, tmp_path):
+    observer = daemon.PanelObserver(source, 0, tmp_path)
+    assert not observer.refresh_panel()
+    source.path.write_text(TEXT.replace("41", "42"))
+    assert observer.refresh_panel()
+    state = observer.state
+    for p in ("/devices/0/inputs/0/meters/1/MeterLevel", "/devices/0/inputs/14/Active",
+              "/devices/0/outputs/5/Mute", "/devices/0/outputs/5/meters/0/MeterLevel"):
+        prop = state.get_prop_dict(p)
+        assert prop is None or (not prop.get("panel_readback") and prop["value"] is None)
+    assert len([p for p in observer.panel_meters if p.endswith("/MeterLevel")]) == 4

@@ -5,6 +5,11 @@ import re
 import time
 
 from hardware import monitor_hw_to_tapered
+from panel_twin_mkii import TwinMkII
+
+# A device map alone does not establish support. Each probe needs an
+# explicit profile binding its sample to Console paths and meter lanes.
+PROFILES = {TwinMkII.model: TwinMkII}
 
 SOUND = Path("/sys/class/sound")
 ASOUND = Path("/proc/asound")
@@ -63,7 +68,7 @@ def decode(text):
 
 
 class Panel:
-    model = "apollo-twin-mkii"
+    model = TwinMkII.model
 
     def __init__(self, card):
         self.bdf = PARAMETER.read_text().strip()

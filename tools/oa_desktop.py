@@ -1,36 +1,39 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Publish a running Twin stereo session to the user's existing PipeWire graph."""
+"""Publish a running stereo session to the user's existing PipeWire graph."""
 
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess as sp
 import sys
 import time
 
+from oa_twin_mkii import DESKTOP_ENDPOINTS
 
-NAMES = {"sink": "open_apollo_twin_mkii_mon", "source": "open_apollo_twin_mkii_line"}
-TARGETS = {"sink": "oa_monitor", "source": "oa_line"}
 STREAMS = {"sink": "sink_inputs", "source": "source_outputs"}
-# Match the private stereo endpoints. PipeWire JACK suffixes duplicate
-# descriptions with a transient node id, breaking saved Ardour patches.
-LABELS = {"sink": "Apollo Twin MkII MON L/R", "source": "Apollo Twin MkII LINE 1/2"}
+# Compatibility for clients of the original Twin desktop command.
+NAMES = {k: v[0] for k, v in DESKTOP_ENDPOINTS.items()}
+TARGETS = {k: v[1] for k, v in DESKTOP_ENDPOINTS.items()}
+LABELS = {k: v[2] for k, v in DESKTOP_ENDPOINTS.items()}
 MUTE_TIMEOUT = .25
 MUTE_ERROR = "could not confirm alternate desktop audio devices are muted"
 
 
-def tunnel(folder, kind):
+def tunnel(folder, kind, endpoints=DESKTOP_ENDPOINTS):
     """Load in a disposable client, never in the desktop daemon."""
+    name, target, label = endpoints[kind]
+    label = json.dumps(label, ensure_ascii=False)
     address = json.dumps("unix:" + str(folder / "pulse/native"))
     props = f"""{{
         tunnel.mode = {kind}
         pulse.server.address = {address}
-        target.object = {TARGETS[kind]}
+        target.object = {target}
         audio.format = S32 audio.rate = 48000 audio.channels = 2 audio.position = [ FL FR ]
-        node.name = {NAMES[kind]} node.description = "{LABELS[kind]}" node.network = false
+        node.name = {name} node.description = {label} node.network = false
         stream.props = {{
-            node.nick = "{LABELS[kind]}" device.icon-name = audio-card priority.session = 1
+            node.nick = {label} device.icon-name = audio-card priority.session = 1
             node.dont-fallback = true node.dont-reconnect = true node.always-process = true
         }}
     }}"""
@@ -39,7 +42,7 @@ def tunnel(folder, kind):
 
 
 def devices(state):
-    for kind in NAMES:
+    for kind in STREAMS:
         for node in state[kind + "s"]:
             if kind == "source" and node["properties"].get("media.class") == "Audio/Sink":
                 continue  # PipeWire also lists every sink's monitor as a source.
@@ -62,7 +65,24 @@ def defaults(env):
 class Desktop:
     """Publish both devices together and silence alternate destinations before discovery."""
 
-    def __init__(self, folder=None, *, pactl="pactl", env=None, log=None):
+    def __init__(self, folder=None, *, endpoints=DESKTOP_ENDPOINTS, pactl="pactl", env=None, log=None):
+        # Names must match the private graph. PipeWire JACK suffixes duplicate
+        # descriptions with transient IDs, breaking saved Ardour patches.
+        if not isinstance(endpoints, dict) or endpoints.keys() != STREAMS.keys():
+            raise ValueError("the stereo bridge needs one sink and one source")
+        self.endpoints = {}
+        for kind in STREAMS:
+            row = endpoints[kind]
+            if not isinstance(row, (tuple, list)) or len(row) != 3:
+                raise ValueError("invalid stereo endpoint")
+            name, target, label = row
+            if (not all(isinstance(k, str) and re.fullmatch(r"[a-zA-Z0-9._-]+", k) for k in (name, target))
+                    or not isinstance(label, str) or not label.strip()):
+                raise ValueError("invalid stereo endpoint")
+            self.endpoints[kind] = tuple(row)
+        if self.endpoints["sink"][2] == self.endpoints["source"][2]:
+            raise ValueError("the stereo endpoints need distinct labels")
+        self.names = {k: v[0] for k, v in self.endpoints.items()}
         self.folder = Path(folder) if folder is not None else None
         self.pactl = pactl
         self.env = dict(os.environ if env is None else env)
@@ -111,7 +131,7 @@ class Desktop:
     @classmethod
     def require_idle(cls, state):
         """Check before starting hardware, and again before changing desktop routes."""
-        if any(cls.streams(state, kind) for kind in NAMES):
+        if any(cls.streams(state, kind) for kind in STREAMS):
             raise RuntimeError("pause playback and stop recording before connecting the desktop")
 
     def mute_fallbacks(self, current):
@@ -119,7 +139,7 @@ class Desktop:
         # can have an independent, initially unmuted volume control.
         changed = set()
         for (kind, name), node in current:
-            if name == NAMES[kind] or node["mute"]:
+            if name == self.names[kind] or node["mute"]:
                 continue
             changed.add((kind, name))
             # A new device or port does not have a safe restore target.
@@ -152,7 +172,7 @@ class Desktop:
             node = current.get((kind, name))
             if node is None and starting:
                 return None
-            if (node is None or node["description"] != LABELS[kind]
+            if (node is None or node["description"] != self.endpoints[kind][2]
                     or node["channel_map"] != "front-left,front-right"
                     or node["sample_specification"] != "s32le 2ch 48000Hz"
                     or self.published.setdefault(kind, identity(node)) != identity(node)):
@@ -160,7 +180,7 @@ class Desktop:
         return state, current, writes
 
     def check(self, starting=False):
-        expected = list(NAMES.items())[:len(self.children)]
+        expected = list(self.names.items())[:len(self.children)]
         deadline = time.monotonic() + MUTE_TIMEOUT
         unmuted = False
         while True:
@@ -213,7 +233,7 @@ class Desktop:
                         PULSE_SERVER="unix:" + str(runtime / "pulse/native"), LC_ALL="C")
         state, original, _ = self._graph()
         self.require_idle(state)
-        if original.keys() & NAMES.items():
+        if original.keys() & self.names.items():
             raise RuntimeError("an Apollo desktop session is already published")
         return original
 
@@ -232,8 +252,8 @@ class Desktop:
             state, current, _ = self._graph()
             self.require_idle(state)
             self.check_fallbacks(current)
-            for kind in NAMES:
-                self.children.append(sp.Popen(tunnel(self.folder, kind), env=self.env,
+            for kind in self.names:
+                self.children.append(sp.Popen(tunnel(self.folder, kind, self.endpoints), env=self.env,
                                               stdin=sp.DEVNULL, stdout=sp.DEVNULL,
                                               stderr=self.log, start_new_session=True))
                 # Negotiate one tunnel at a time. The 1.0.x module performs
@@ -255,7 +275,7 @@ class Desktop:
             key = "default.configured.audio." + kind
             # A vanished tunnel can leave a stale preference. A replacement
             # with the same name belongs to another session.
-            if current.get(key) != NAMES[kind] or present.get(kind, published) != published:
+            if current.get(key) != self.names[kind] or present.get(kind, published) != published:
                 continue
             args = (["0", key, json.dumps({"name": self.previous[key]}), "Spa:String:JSON"]
                     if key in self.previous else ["-d", "0", key])
@@ -311,11 +331,11 @@ class Desktop:
             if self.children:
                 # A failed second launch may leave only the first endpoint.
                 # Every endpoint we actually saw must still be intact.
-                present = {kind: identity(nodes[kind, name]) for kind, name in NAMES.items()
+                present = {kind: identity(nodes[kind, name]) for kind, name in self.names.items()
                            if (kind, name) in nodes}
                 clean = (clean and (self.folder / "ready").is_file()
                          and present == self.published
-                         and (starting or len(present) == len(NAMES))
+                         and (starting or len(present) == len(self.names))
                          and all(p.poll() is None for p in self.children[:len(present)]))
                 remember = self.keep_defaults and not starting and (clean or self.detached)
                 if self.published and not remember:
@@ -338,7 +358,7 @@ class Desktop:
             deadline = time.monotonic() + 2
             while True:
                 current = guarded(deadline)
-                if not current.keys() & NAMES.items():
+                if not current.keys() & self.names.items():
                     break
                 if time.monotonic() >= deadline:
                     raise RuntimeError("Apollo desktop devices still present, leaving fallbacks muted")
@@ -352,7 +372,7 @@ class Desktop:
                 current, _ = inspect()
             kind, name = key
             old, now = self.original[key], current.get(key)
-            if (not clean or current.keys() & NAMES.items() or not now or key in self._no_restore
+            if (not clean or current.keys() & self.names.items() or not now or key in self._no_restore
                     or identity(old) != identity(now) or old["volume"] != now["volume"]
                     or kind in active or (self.children and not (self.folder / "ready").is_file())):
                 self.left_muted = True

@@ -18,7 +18,9 @@ TOOL = ENGINE_DIR.parent / "tools" / "oa-daemon-client.py"
 def client():
     spec = importlib.util.spec_from_file_location("oa_daemon_client", TOOL)
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(TOOL.parent))
+        spec.loader.exec_module(mod)
     return mod
 
 
@@ -214,12 +216,16 @@ def test_connection_refused_exits_2(client, capsys):
     assert "cannot connect" in capsys.readouterr().err
 
 
+def panel_root(tree):
+    return {"children": {"devices": {"children": {"0": tree}}}}
+
+
 def panel_reply(cmd):
     if cmd.startswith("get "):
         monitor = {"properties": {"Name": {"value": "MONITOR"}, "Mute": {},
                                   "CRMonitorLevel": {}}}
         outputs = {"children": {"4": monitor}}
-        return [{"path": "/devices/0", "data": {"children": {"outputs": outputs}}}]
+        return [{"path": "/", "data": panel_root({"children": {"outputs": outputs}})}]
     path = cmd.split()[1]
     return [{"path": path, "data": path.endswith("DeviceOnline/value")}]
 
@@ -294,7 +300,7 @@ def test_observer_publishes_only_complete_generations(client, capsys, monkeypatc
         eof = False
 
         def __init__(self, ticks):
-            self.events = [(0, "/devices/0", tree)]
+            self.events = [(0, "/", panel_root(tree))]
             self.ticks = ticks
 
         def send(self, command):
@@ -379,13 +385,13 @@ def test_meter_view_shows_one_mono_channel_and_actual_switch_states(client):
     rows = [(base, "Analog 1", list(values))]
     text = "\n".join(client.meter_lines(rows, values))
     assert "48V OFF  Pad ON" in text and "Mic Pad" not in text
-    text = "\n".join(client.meter_lines(rows, values, observer=True))
+    text = "\n".join(client.meter_lines(rows, values, stored_mic=True))
     assert "Monitor UNKNOWN Line" in text and "Input   -9.0" in text
     assert "Mic 48V OFF  Mic Pad ON  HPF OFF  Invert ON  Link ?" in text
     assert "Left" not in text and "Right" not in text
     for mode in ("Mic", "Hi-Z"):
         values[base + "/IOType/value"] = mode
-        text = "\n".join(client.meter_lines(rows, values, observer=True))
+        text = "\n".join(client.meter_lines(rows, values, stored_mic=True))
         if mode == "Mic":
             assert "48V OFF  Pad ON" in text and "Mic 48V" not in text
         else:
@@ -412,6 +418,7 @@ def control_map(grant, *, focus="monitor", hp=-96, mon=-96, mute=True, sources=(
     outputs = {"4": {"properties": fields(CRMonitorLevel=mon, Mute=mute, DimOn=False, MixToMono=False)},
                "8": {"properties": fields(CRMonitorLevel=hp)}}
     props = fields(FrontPanelFocus=focus, DirectMonitor="off", PanelReadOnly=True, DeviceOnline=True)
+    props["DeviceTypeID"] = {"value": "Apollo Twin MkII"}
     props["PanelControls"] = {"panel_control": True, "value": f"{TOKEN} {grant}"}
     return {"properties": props, "children": {"inputs": {"children": inputs},
                                               "outputs": {"children": outputs}}}
@@ -428,7 +435,7 @@ def control_command(client, monkeypatch, tree, command, result=None):
 
     conn = SimpleNamespace(sock=nullcontext(), send=requests.append, messages=replies)
     monkeypatch.setattr(client, "Conn", lambda *_: conn)
-    monkeypatch.setattr(client, "accept_offer", lambda args, line, confirmation: writes.append(line))
+    monkeypatch.setattr(client, "accept_offer", lambda args, line, confirmation: writes.append(line) or 0)
     monkeypatch.setenv("XDG_RUNTIME_DIR", "/unused")
     status = client.main(["--host", "127.0.0.1", *command.split()])
     return status, writes, requests
@@ -450,7 +457,7 @@ def first_input_and_monitor_fields(tree):
     "gain2 line1max39 line2max39 line2max40", "gain2 gain2 line1max39 line2max39",
 ])
 def test_invalid_grants_reject_every_operation(client, names):
-    assert client.grants(f"{TOKEN} {names}") == ("", [], 0, {})
+    assert client.twin.grants(f"{TOKEN} {names}") == ("", [], 0, {})
 
 
 @pytest.mark.parametrize("extra", [
@@ -479,7 +486,7 @@ def test_invalid_monitor_readback_rejects_writes(client, monkeypatch, mon):
 
 
 def test_line_controls_show_commands_and_limits(client):
-    text = client.local_controls(f"{TOKEN} gain1 phase2 hpf1 line2max47 gain2 line1max10")
+    text = client.twin.local_controls(f"{TOKEN} gain1 phase2 hpf1 line2max47 gain2 line1max10")
     assert text == ("Local controls input 1 gain (up to 10 dB), input 2 phase, "
                     "input 1 hpf, input 2 gain (up to 47 dB)")
 
@@ -548,14 +555,14 @@ def test_panel_displays_cli_controls_and_physical_link(client):
             if path.endswith("/PanelControls/value"):
                 values[path] = tree["properties"]["PanelControls"]["value"]
             elif path.startswith("/devices/0/"):
-                values[path] = client.readback(tree, path.removesuffix("/value"))
+                values[path] = client.twin.readback(tree, path.removesuffix("/value"))
             else:
                 values[path] = False
-    text = "\n".join(client.meter_lines(rows, values, observer=True))
+    text = "\n".join(client.meter_lines(rows, values, stored_mic=True))
     assert "hp (up to -22 dB), input 1 source, input 2 pad, input 1 link" in text
     assert "Link ON" in text and "Link OFF" in text and "Mic Pad OFF" in text
     assert "hpmax" not in text and TOKEN not in text
-    narrow = list(client.meter_lines(rows[:1], values, observer=True, width=40))
+    narrow = list(client.meter_lines(rows[:1], values, stored_mic=True, width=40))
     assert "input 1 link" in " ".join(" ".join(narrow).split())
     assert all(len(line) <= 40 for line in narrow if line.startswith("  Local") or line.startswith("    "))
 
@@ -703,3 +710,68 @@ def test_link_rejects_mismatched_or_unsafe_inputs(client, monkeypatch, key, valu
     first_input_and_monitor_fields(tree)[key]["value"] = value
     command = "input 2 link off" if linked else "input 2 link on"
     assert control_command(client, monkeypatch, tree, command)[:2] == (1, [])
+
+
+def test_sparse_panel_discovery_uses_reported_fields_and_lanes(client):
+    def reported(*names):
+        return {key: {"panel_readback": True} for key in names}
+
+    def row(properties, lane):
+        meter = {"properties": reported("MeterLevel", "MeterClip")}
+        return {"properties": properties, "children": {"meters": {"children": {lane: meter}}}}
+
+    inp = row({"Stereo": {"value": True}}, "1")
+    inp["children"]["preamps"] = {"children": {"0": {"properties": {
+        **reported("Phase"), "Gain": {"value": 10}}}}}
+    out = row(reported("Mute"), "3")
+    tree = {"properties": {"PanelReadOnly": {"value": True}, "DeviceTypeID": {"value": "Fixture"}},
+            "children": {"inputs": {"children": {"7": inp}}, "outputs": {"children": {"21": out}}}}
+    rows = list(client.panel_paths(tree, meters=True, root={"TalkbackOn": {"value": False}}))
+    a, b = "/devices/0/inputs/7", "/devices/0/outputs/21"
+    assert rows == [
+        (a, "", [a + "/preamps/0/Phase/value", a + "/meters/1/MeterLevel/value",
+                 a + "/meters/1/MeterClip/value"]),
+        (b, "", [b + "/Mute/value", b + "/meters/3/MeterLevel/value", b + "/meters/3/MeterClip/value"]),
+    ]
+
+
+@pytest.mark.parametrize("supervised", [False, True])
+@pytest.mark.parametrize("model,backend,valid", [
+    ("Apollo Twin MkII", {}, True),
+    ("Apollo Twin MkII", {"panel_backend": "twin-mkii-v1"}, True),
+    ("Apollo Twin MkII", {"panel_backend": None}, False),
+    ("Apollo Twin MkII", {"panel_backend": "twin-mkii-v2"}, False),
+    ("Apollo x4", {}, False),
+    ("Apollo x4", {"panel_backend": "twin-mkii-v1"}, False),
+    (None, {}, False),
+    (None, {"panel_backend": "twin-mkii-v1"}, False),
+])
+def test_local_protocol_requires_matching_model_and_backend(
+        client, monkeypatch, supervised, model, backend, valid):
+    tree = control_map("mute")
+    props = tree["properties"]
+    props["DeviceName"] = {"value": "Apollo Twin MkII"}  # user-editable
+    if model is None:
+        del props["DeviceTypeID"]
+    else:
+        props["DeviceTypeID"]["value"] = model
+    props["PanelControls"].update(backend)
+    if supervised:
+        props["PanelMonitorOffer"] = props.pop("PanelControls")
+        props["PanelMonitorOffer"]["value"] = f"{TOKEN} 136 1 136 0"
+    status, writes, requests = control_command(client, monkeypatch, tree, "monitor mute off", False)
+    assert "DeviceTypeID" in requests[0]
+    assert status == (0 if valid else 1)
+    assert len(writes) == int(valid)
+    paths = [p for _, _, group in client.panel_paths(tree) for p in group]
+    assert ("/devices/0/PanelControls/value" in paths) is (valid and not supervised)
+
+
+def test_twin_output_requires_an_unambiguous_matching_role(client, monkeypatch):
+    tree = control_map("mute")
+    outputs = tree["children"]["outputs"]["children"]
+    outputs["4"]["properties"]["IOType"] = {"value": "Headphone"}
+    assert control_command(client, monkeypatch, tree, "monitor mute off", False)[:2] == (1, [])
+    outputs["4"]["properties"]["IOType"] = {"value": "Monitor"}
+    outputs["23"] = outputs["4"]
+    assert control_command(client, monkeypatch, tree, "monitor mute off", False)[:2] == (1, [])

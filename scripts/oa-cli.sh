@@ -35,6 +35,7 @@ with open(sys.argv[2], "wb") as out:
     with ZipFile(out, "w") as app:
         app.write(tools / "oa-daemon-client.py", "__main__.py")
         app.write(tools / "oa_desktop.py", "oa_desktop.py")
+        app.write(tools / "oa_twin_mkii.py", "oa_twin_mkii.py")
 PY
     chmod 755 -- "$tmp"
     mv -T -- "$tmp" "$CLI"
