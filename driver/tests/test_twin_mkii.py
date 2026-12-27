@@ -101,11 +101,17 @@ def test_twin_mkii_stereo_map():
 
 def test_mkii_probe_modes_before_pci():
     """Only valid mode combinations may proceed to identify or set up PCI."""
-    probe = csrc.extract(csrc.source('ua_core.c'), 'static int ua_probe(')
+    core = csrc.source('ua_core.c')
+    probe = csrc.extract(core, 'static int ua_probe(')
+    state = csrc.between(core, 'enum ua_mkii_probe_state {', 'bool ua_mkii_panel_test;')
     # Replace the first allocation and everything beyond it with a sentinel.
     guards = csrc.between(probe, 'if (', 'ua = kzalloc(')
     csrc.build_and_run(PREFIX + r'''
 #include <errno.h>
+typedef int atomic_t;
+#define ATOMIC_INIT(v) (v)
+#define atomic_read(p) (*(p))
+''' + state + r'''
 static const char *mkii_test_bdf, *identify_only;
 static bool strips, ua_mkii_panel_test, ua_mkii_duplex, mkii_capture_once;
 static unsigned int mkii_controls;
@@ -157,6 +163,13 @@ int main(void)
 		if (mkii_test_bdf) {
 			touched = 0;
 			assert(probe("other") < 0 && !touched);
+			/* A replacement may arrive during the previous session's
+			 * cleanup. The old module must leave it untouched. */
+			mkii_probe_state = MKII_PROBE_CLAIMED;
+			assert(probe("twin") == (allowed ? -ENODEV : -EINVAL) && !touched);
+			mkii_probe_state = MKII_PROBE_WARM_REFUSED;
+			assert(probe("twin") == (allowed ? -ENODEV : -EINVAL) && !touched);
+			mkii_probe_state = MKII_PROBE_UNUSED;
 		}
 	}
 	return 0;

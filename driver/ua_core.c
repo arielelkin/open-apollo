@@ -5138,6 +5138,12 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return -EINVAL;
 	if (mkii_test_bdf && strcmp(mkii_test_bdf, pci_name(pdev)))
 		return -ENODEV;
+	/* A replacement Twin can arrive before user space retires the old
+	 * module. Leave it disabled. The atomic claim after identification
+	 * remains authoritative for the first probe.
+	 */
+	if (mkii_test_bdf && atomic_read(&mkii_probe_state) != MKII_PROBE_UNUSED)
+		return -ENODEV;
 
 	if (identify_only)
 		return ua_identify_only(pdev);

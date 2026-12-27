@@ -115,9 +115,10 @@ automatically, force a driver unload or reset a stalled PCIe link.
 If the Twin loses power while connected, PCI removal blocks register
 access and discards the live strips, direct sends and pending teardown
 acknowledgments. The session ends without a clean stop receipt. Open
-ALSA clients must release their handles before removal completes. The
-same module load cannot claim a second Twin connection. A fresh load
-still checks both cold boot words. This path has simulated coverage.
+ALSA clients must release their handles before removal completes. A
+targeted module that already claimed a probe rejects a returning
+device before enabling PCI or reading registers. A fresh load still
+checks both cold boot words. This path has simulated coverage.
 
 ## Duplex mode
 
