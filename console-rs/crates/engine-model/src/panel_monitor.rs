@@ -43,6 +43,8 @@ struct Offer {
     label: &'static str,
     input: Option<usize>,
     runtime: Option<(PanelControl, u8)>,
+    // Stop painting the preview if the hardware moves to a third value.
+    preview_from: Option<u8>,
     desktop3: bool,
 }
 
@@ -216,6 +218,10 @@ impl EngineMixer {
 
     pub fn panel_runtime(&self) -> bool {
         self.monitor_client.is_some() && self.runtime_property().is_some()
+    }
+
+    pub fn panel_change_pending(&self) -> bool {
+        self.monitor_client.as_ref().is_some_and(|client| client.pending.is_some())
     }
 
     pub fn panel_monitor_status(&self) -> Option<&'static str> {

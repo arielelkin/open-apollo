@@ -328,9 +328,12 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False):
                 "await text Mixer ready", "await monitor true false -37.0 dB", "text -11.0 dB",
                 "notext Max", "notext Up to", "notext Device limit", "hits panel- 15",
                 # A fresh software move no longer snaps either output to -22 dB.
-                "wheel @815,190 -1 alt", "await text -11.5 dB", "await text Mixer ready",
+                "wheel @815,190 -1", "text -11.5 dB", "notext Target", "hits panel- 0",
+                "wheel @815,190 -1", "text -11.5 dB",
+                "await text Mixer ready", "text -11.5 dB",
                 "wheel @815,190 1 alt", "await text -11.0 dB", "await text Mixer ready",
-                "drag @585,190 0 -75", "await monitor true false -13.0 dB", "await text Mixer ready",
+                "drag @585,190 0 -75", "text -13.0 dB", "notext Target", "hits panel- 0",
+                "monitor true false -37.0 dB", "await monitor true false -13.0 dB", "await text Mixer ready",
                 "click @552,446", "await text Mixer ready", "fill @552,446 255,202,109",
                 "click @842,446", "await text Mixer ready", "monitor true true -13.0 dB",
                 "click @560,375", "await text Mixer ready", "monitor false true -13.0 dB",
@@ -387,33 +390,34 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False):
                 # one point down to *more* volume. Start from physical
                 # readback, change fine mode and drift sideways too.
                 "await monitor false false -80.0 dB", "await text Mixer ready", "text 39 dB",
-                "press @585,190", "move @585,191", "text Target -80.5 dB",
-                "move @610,191 shift", "text Target -80.5 dB",
-                "move @585,192 shift", "text Target -80.5 dB",
-                "wheel @585,192 1 alt", "text Target -80.5 dB", "monitor false false -80.0 dB",
-                "release", "await monitor false false -80.5 dB", "await text Mixer ready",
+                "press @585,190", "move @585,191", "text -80.5 dB", "notext Target",
+                "move @610,191 shift", "text -80.5 dB",
+                "move @585,192 shift", "text -80.5 dB",
+                "wheel @585,192 1 alt", "text -80.5 dB", "monitor false false -80.0 dB",
+                "release", "text -80.5 dB", "notext Target", "hits panel- 0",
+                "monitor false false -80.0 dB", "await monitor false false -80.5 dB", "await text Mixer ready",
                 "wheel @585,190 1 alt shift", "await monitor false false -80.0 dB",
                 # A quieter physical setting during attenuation cancels
                 # the old target, which would now be an increase.
                 "await text Mixer ready", "press @585,190", "move @585,191",
-                "text Target -80.5 dB", "echo changing",
+                "text -80.5 dB", "echo changing",
                 "await monitor false false -86.0 dB", "await text Mixer ready",
-                "release", "notext Target", "notext Checking",
+                "release", "notext -80.5 dB", "notext Checking",
                 "monitor false false -86.0 dB",
                 "await text Mixer ready", "drag @585,190 0 75",
                 "await monitor false false -INF", "await text Mixer ready",
                 # Resizing or escaping cancels the gesture, including any
                 # further motion before the mouse button is released.
-                "press @585,190", "move @585,140", "text Target -90.0 dB",
-                "size 640 400", "notext Target", "move @585,115", "release",
+                "press @585,190", "move @585,140", "text -90.0 dB",
+                "size 640 400", "notext -90.0 dB", "move @585,115", "release",
                 "notext Checking", "monitor false false -INF",
-                "press @585,190", "move @585,140", "text Target -90.0 dB",
-                "key escape", "notext Target", "move @585,115", "release",
+                "press @585,190", "move @585,140", "text -90.0 dB",
+                "key escape", "notext -90.0 dB", "move @585,115", "release",
                 "notext Checking", "monitor false false -INF",
                 # A physical change rotates the token while dragging.
-                "press @585,190", "move @585,140", "text Target -90.0 dB",
+                "press @585,190", "move @585,140", "text -90.0 dB",
                 "monitor false false -INF", "echo moving", "await text 38 dB",
-                "release", "notext Target", "monitor false false -INF",
+                "release", "notext -90.0 dB", "monitor false false -INF",
                 "click @560,375", "await monitor true false -INF", "await text Mixer ready",
                 # HP is at minimum without a restore grant. No LINE permission yet.
                 "drag @815,190 0 30", "drag @130,170 0 -30", "click @180,295",
@@ -425,7 +429,7 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False):
                 "fill @350,442 97,227,181",
                 "click @560,375", "await monitor false false -INF", "await text Mixer ready",
                 # A healthy drag survives the former ten-second idle token refresh.
-                "press @585,190", "move @585,145", "wait 10100", "text Target -90.0 dB",
+                "press @585,190", "move @585,145", "wait 10100", "text -90.0 dB",
                 "monitor false false -INF", "release", "await monitor false false -90.0 dB",
                 "await text Mixer ready",
                 "click @560,375", "await monitor true false -90.0 dB", "await text Mixer ready",
@@ -433,7 +437,7 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False):
                 "drag @585,190 0 45",
                 "await monitor true false -INF", "await text Mixer ready",
                 "click @560,375", "await monitor false false -INF",
-                "await text Mixer ready", "wheel @585,190 1 alt",
+                "await text Mixer ready", "wheel @585,190 1",
                 "await monitor false false -95.5 dB", "await text Mixer ready", "hits panel- 2",
                 "wheel @585,190 -1 alt", "await monitor false false -INF",
                 # Disable the last direct send before enabling either effect.
@@ -512,9 +516,9 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False):
                 "click @88,295", "await text Mixer ready", "fill @88,295 97,227,181",
                 "fill @308,295 97,227,181", "hits panel- 1",
                 "click @308,295", "await text Mixer ready", "fill @308,295 54,65,77",
-                # Gain changes only once on release. No local echo while dragging.
-                "press @130,170", "move @130,107", "text Target 40 dB", "text 39 dB",
-                "release", "await text Mixer ready", "text 40 dB",
+                # Use one readout through drag, release and hardware confirmation.
+                "press @130,170", "move @130,107", "text 40 dB", "notext Target",
+                "release", "text 40 dB", "hits panel- 0", "await text Mixer ready", "text 40 dB",
                 "drag @350,170 0 45", "await text Mixer ready", "text 38 dB",
                 "click @180,295", "notext Checking", "text Mic pad", "fill @180,295 17,22,28",
                 "click @130,381", "notext Checking", "text 48V", "fill @130,381 17,22,28",

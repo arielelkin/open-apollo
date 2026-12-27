@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use rack::{Action, Hit, HitKind};
+use rack::{Action, ControlId, Hit, HitKind};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
 pub const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -32,26 +32,78 @@ impl ClickTracker {
     }
 }
 
-/// Option/Alt + wheel over a `Drag` hit at (`x`, `y`) (points): a one-step gesture. None when
-/// no drag control is under the pointer (the wheel then scrolls or pans).
-pub fn wheel_actions(hits: &[Hit], x: f32, y: f32, lines: f64, fine: bool) -> Option<Vec<Action>> {
-    let hit = hits.iter().rev().find(|h| h.rect.contains(x, y))?;
-    let (value, step) = match &hit.kind {
-        HitKind::Drag { value, .. } | HitKind::Knob { value, .. } => {
-            (*value, if fine { WHEEL_STEP_FINE } else { WHEEL_STEP })
+/// Group a short burst of wheel events into one encoder gesture. Many
+/// touchpads deliver fractions of a line. Keep those within the same
+/// control and owner token, never across a change of physical selection.
+#[derive(Default)]
+pub struct Wheel {
+    turn: Option<Turn>,
+}
+
+struct Turn {
+    id: ControlId,
+    position: f64,
+    residual: f64,
+    end: Instant,
+}
+
+impl Wheel {
+    pub fn deadline(&self) -> Option<Instant> {
+        self.turn.as_ref().map(|t| t.end)
+    }
+
+    pub fn finish(&mut self) -> Option<Action> {
+        self.turn.take().map(|t| Action::GestureEnd(t.id))
+    }
+
+    pub fn finish_if_due(&mut self, now: Instant) -> Option<Action> {
+        if self.deadline()? > now { return None; }
+        self.finish()
+    }
+
+    /// The front-panel encoders accept plain wheel. Preserve the mixer's
+    /// existing Alt gesture for faders and other controls over scroll areas.
+    pub fn scroll(&mut self, hits: &[Hit], pos: (f32, f32), lines: f64, fine: bool, alt: bool) -> Option<Vec<Action>> {
+        if !lines.is_finite() || lines == 0.0 { return None; }
+        let hit = hits.iter().rev().find(|h| h.rect.contains(pos.0, pos.1))?;
+        let id = &hit.id;
+        match &hit.kind {
+            HitKind::Encoder { value, steps, .. } if *steps > 0 => {
+                let mut actions = Vec::new();
+                let end = Instant::now() + Duration::from_millis(120);
+                if self.turn.as_ref().is_none_or(|t| t.id != *id) {
+                    self.turn = Some(Turn { id: id.clone(), position: *value, residual: 0.0, end });
+                    actions.push(Action::GestureBegin(id.clone()));
+                }
+                let turn = self.turn.as_mut().unwrap();
+                turn.end = end;
+                let distance = turn.residual + lines;
+                turn.residual = distance.fract();
+                if distance.abs() >= 1.0 {
+                    turn.position = (turn.position + distance.trunc() / f64::from(*steps)).clamp(0.0, 1.0);
+                    actions.push(Action::Set(id.clone(), turn.position));
+                }
+                Some(actions)
+            }
+            HitKind::Drag { value, .. } | HitKind::Knob { value, .. } if alt => {
+                let step = if fine { WHEEL_STEP_FINE } else { WHEEL_STEP };
+                Some(vec![
+                    Action::GestureBegin(id.clone()),
+                    Action::Set(id.clone(), (value + lines * step).clamp(0.0, 1.0)),
+                    Action::GestureEnd(id.clone()),
+                ])
+            }
+            _ => None,
         }
-        HitKind::Encoder { value, steps, .. } if *steps > 0 && lines.is_finite() && lines != 0.0 => {
-            (*value, 1.0 / f64::from(*steps))
-        }
-        _ => return None,
-    };
-    let v = (value + lines * step).clamp(0.0, 1.0);
-    let id = hit.id.clone();
-    Some(vec![
-        Action::GestureBegin(id.clone()),
-        Action::Set(id.clone(), v),
-        Action::GestureEnd(id),
-    ])
+    }
+}
+
+/// A key press or one scripted wheel command is a complete gesture.
+pub fn wheel_actions(hits: &[Hit], x: f32, y: f32, lines: f64, fine: bool, alt: bool) -> Option<Vec<Action>> {
+    let mut wheel = Wheel::default();
+    let mut actions = wheel.scroll(hits, (x, y), lines, fine, alt)?;
+    actions.extend(wheel.finish());
+    Some(actions)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,7 +190,7 @@ pub fn shortcut(key: &Key, physical: PhysicalKey, mods: ModifiersState) -> Optio
 mod tests {
     use super::*;
     use houston::Rect;
-    use rack::{Control, ControlId};
+    use rack::Control;
 
     #[test]
     fn double_click() {
@@ -171,7 +223,7 @@ mod tests {
             }];
             for fine in [true, false] {
                 for lines in [-1.0, 1.0] {
-                    let actions = wheel_actions(&hits, 1.0, 1.0, lines, fine).unwrap();
+                    let actions = wheel_actions(&hits, 1.0, 1.0, lines, fine, true).unwrap();
                     assert_eq!(actions, vec![
                         Action::GestureBegin(id.clone()),
                         Action::Set(id.clone(), 0.5 + lines / f64::from(steps)),
@@ -180,9 +232,40 @@ mod tests {
                 }
             }
             for lines in [0.0, f64::NAN, f64::INFINITY] {
-                assert!(wheel_actions(&hits, 1.0, 1.0, lines, false).is_none());
+                assert!(wheel_actions(&hits, 1.0, 1.0, lines, false, true).is_none());
             }
         }
+    }
+
+    #[test]
+    fn plain_wheel_accumulates_only_on_the_visible_encoder_and_commits_once() {
+        let id = ControlId { strip: "panel-first-hp".into(), control: Control::MonitorLevel };
+        let mut hits = vec![Hit {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0), id: id.clone(),
+            kind: HitKind::Encoder { value: 0.5, steps: 192, span: 300.0 },
+        }];
+        let mut wheel = Wheel::default();
+        let pos = (5.0, 5.0);
+        assert_eq!(wheel.scroll(&hits, pos, 0.25, false, false).unwrap(), [Action::GestureBegin(id.clone())]);
+        assert!(wheel.scroll(&hits, pos, 0.5, false, false).unwrap().is_empty());
+        assert_eq!(wheel.scroll(&hits, pos, 2.25, false, false).unwrap(), [Action::Set(id.clone(), 0.5 + 3.0/192.0)]);
+        assert_eq!(wheel.scroll(&hits, pos, -1.0, false, false).unwrap(), [Action::Set(id.clone(), 0.5 + 2.0/192.0)]);
+        let end = wheel.deadline().unwrap();
+        // Wayland can finish a touchpad gesture with a zero-delta event.
+        assert!(wheel.scroll(&hits, pos, 0.0, false, false).is_none());
+        assert!(wheel.finish_if_due(end - Duration::from_millis(1)).is_none());
+        assert_eq!(wheel.finish_if_due(end), Some(Action::GestureEnd(id.clone())));
+        assert!(wheel.finish_if_due(end).is_none() && wheel.deadline().is_none());
+        wheel.scroll(&hits, pos, 0.75, false, false);
+        hits[0].id.strip = "panel-second-hp".into();
+        assert_eq!(wheel.scroll(&hits, pos, 0.5, false, false).unwrap(),
+                   [Action::GestureBegin(hits[0].id.clone())]);
+        let cancelled = wheel.deadline().unwrap();
+        wheel.finish(); // On focus loss the application discards the end.
+        assert!(wheel.finish_if_due(cancelled).is_none());
+        hits.push(Hit { rect: hits[0].rect, id, kind: HitKind::Tap });
+        assert!(wheel.scroll(&hits, pos, 1.0, false, false).is_none());
+        assert!(wheel.scroll(&hits, pos, 1.0, false, true).is_none());
     }
 
     #[test]
@@ -218,13 +301,14 @@ mod tests {
             ] if *i == id => *v,
             other => panic!("{other:?}"),
         };
-        assert!((set(wheel_actions(&hits, 10.0, 100.0, 2.0, false).unwrap()) - 0.52).abs() < 1e-9);
-        assert!((set(wheel_actions(&hits, 10.0, 100.0, -1.0, true).unwrap()) - 0.499).abs() < 1e-9);
+        assert!(wheel_actions(&hits, 10.0, 100.0, 1.0, false, false).is_none());
+        assert!((set(wheel_actions(&hits, 10.0, 100.0, 2.0, false, true).unwrap()) - 0.52).abs() < 1e-9);
+        assert!((set(wheel_actions(&hits, 10.0, 100.0, -1.0, true, true).unwrap()) - 0.499).abs() < 1e-9);
         assert!(
-            wheel_actions(&hits, 10.0, 10.0, 1.0, false).is_none(),
+            wheel_actions(&hits, 10.0, 10.0, 1.0, false, true).is_none(),
             "toggle on top"
         );
-        assert!(wheel_actions(&hits, 100.0, 10.0, 1.0, false).is_none());
+        assert!(wheel_actions(&hits, 100.0, 10.0, 1.0, false, true).is_none());
     }
 
     #[test]

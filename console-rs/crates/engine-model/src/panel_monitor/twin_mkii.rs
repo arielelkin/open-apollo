@@ -34,6 +34,7 @@ pub(super) fn parse(message: &str, current: (u8, bool)) -> Option<Offer> {
         label,
         input,
         runtime: None,
+        preview_from: None,
         desktop3: false,
     })
 }
@@ -507,15 +508,26 @@ impl EngineMixer {
         [Level, HP, Gain(0), Gain(1)].into_iter().any(|kind| self.panel_control(kind).as_ref() == Some(id))
     }
 
-    pub fn cancel_panel_drag(&mut self) {
-        if let Some(client) = &mut self.monitor_client { client.drag = None; }
+    pub fn cancel_panel_drag(&mut self) -> bool {
+        self.monitor_client.as_mut().is_some_and(|client| client.drag.take().is_some())
     }
 
-    /// The proposed target in dB. Never substitute this for the live reading.
+    /// Paint a gesture through release until hardware moves. The preview
+    /// never becomes the source for hit testing, new commands or receipts.
     pub fn panel_preview(&self, kind: PanelControl) -> Option<f64> {
-        let (id, value) = self.monitor_client.as_ref()?.drag.as_ref()?;
-        if self.panel_control(kind)? != *id { return None; }
-        Some(if matches!(kind, Gain(_)) { *value as f64 } else { (*value as f64 - 192.0) / 2.0 })
+        let client = self.monitor_client.as_ref()?;
+        let value = if let Some((id, value)) = &client.drag {
+            if self.panel_control(kind)? != *id { return None; }
+            *value
+        } else {
+            let offer = &client.pending.as_ref()?.offer;
+            let (edited, target) = offer.runtime?;
+            if edited != kind { return None; }
+            let live = kind.value(self)?;
+            if live != offer.preview_from? && live != target { return None; }
+            target
+        };
+        Some(if matches!(kind, Gain(_)) { value as f64 } else { (value as f64 - 192.0) / 2.0 })
     }
 
     pub(super) fn runtime_confirmed(&self, offer: &Offer) -> bool {
@@ -580,6 +592,7 @@ impl EngineMixer {
             label: "",
             input: None,
             runtime: Some((kind, value)),
+            preview_from: knob.then_some(current),
             desktop3: policy == Policy::Desktop,
         })
     }

@@ -37,7 +37,7 @@ impl Keyboard {
             (HitKind::Encoder { .. }, ArrowUp | ArrowRight | ArrowDown | ArrowLeft) => {
                 let lines = if matches!(key, ArrowUp | ArrowRight) { 1.0 } else { -1.0 };
                 crate::input::wheel_actions(std::slice::from_ref(hit), hit.rect.x + 1.0, hit.rect.y + 1.0,
-                                            lines, false).unwrap_or_default()
+                                            lines, false, false).unwrap_or_default()
             }
             _ => vec![],
         }

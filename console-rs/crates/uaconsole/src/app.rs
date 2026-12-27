@@ -20,7 +20,7 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 use crate::cli::WindowsMode;
 use crate::frame::{Frame, FrameTimes, Hud, build_frame, layout_for};
 use crate::popups::Popups;
-use crate::input::{ClickTracker, Command, PIXELS_PER_LINE, close_window, shortcut, wheel_actions};
+use crate::input::{ClickTracker, Command, PIXELS_PER_LINE, Wheel, close_window, shortcut};
 use crate::overlay::{OverlayStack, PointerEvent, Routed};
 use crate::settings::{MixerPrefs, Settings};
 use crate::source::{ModelSource, OpenedModel};
@@ -111,6 +111,7 @@ pub struct App {
     cursor: (f64, f64),
     panel_cursor: CursorIcon,
     panel_keyboard: crate::panel::Keyboard,
+    encoder_wheel: Wheel,
     panel_meters: crate::panel::Meters,
     /// Middle-button drag pans.
     panning: bool,
@@ -245,6 +246,7 @@ impl App {
             cursor: (0.0, 0.0),
             panel_cursor: CursorIcon::Default,
             panel_keyboard: Default::default(),
+            encoder_wheel: Default::default(),
             panel_meters,
             panning: false,
             mods: ModifiersState::empty(),
@@ -646,6 +648,7 @@ impl App {
     }
 
     fn pointer_down(&mut self) {
+        if self.encoder_wheel.deadline().is_some() { self.cancel_panel_drag(); }
         if self.panel_keyboard.clear() { self.changed(); }
         let double = self
             .clicks
@@ -717,6 +720,7 @@ impl App {
     }
 
     fn cancel_panel_drag(&mut self) {
+        self.encoder_wheel.finish();
         if crate::panel::cancel_drag(&mut *self.model, &mut self.interaction) {
             self.changed();
         }
@@ -725,7 +729,7 @@ impl App {
     // Knob deltas use the logical coordinates at press time. After zooming,
     // panning or resizing, even a stationary pointer could change the level.
     fn view_changed(&mut self) {
-        crate::panel::cancel_drag(&mut *self.model, &mut self.interaction);
+        self.cancel_panel_drag();
         self.changed();
     }
 
@@ -814,16 +818,19 @@ impl App {
             return;
         }
         if lines.1 != 0.0 && !self.interaction.is_dragging() {
+            // While an edit is pending the knob has no hit region. Ignore
+            // further notches instead of panning a different knob into view.
+            if crate::panel::observer(&*self.model).is_some_and(|m| m.panel_change_pending()) {
+                return;
+            }
             if self.dirty {
                 self.rebuild();
             }
-            // Option / Alt + wheel adjusts the control under the pointer; a plain wheel scrolls.
-            if self.mods.alt_key() {
-                if let Some(actions) = wheel_actions(active_hits!(self), x, y, lines.1, fine) {
-                    self.panel_keyboard.clear();
-                    self.apply(actions);
-                    return;
-                }
+            let hits = active_hits!(self);
+            if let Some(actions) = self.encoder_wheel.scroll(hits, (x, y), lines.1, fine, self.mods.alt_key()) {
+                self.panel_keyboard.clear();
+                self.apply(actions);
+                return;
             }
             if self.mixer.wheel(
                 active_scrolls!(self),
@@ -1035,6 +1042,7 @@ impl App {
     }
 
     fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        self.cancel_panel_drag();
         if matches!(self.source, ModelSource::Panel(_, _, true)) {
             self.model.pump();
         }
@@ -1268,6 +1276,10 @@ impl ApplicationHandler for App {
         }
     }
 
+    fn suspended(&mut self, _: &ActiveEventLoop) {
+        self.cancel_panel_drag();
+    }
+
     fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
         if let StartCause::ResumeTimeReached {
             requested_resume, ..
@@ -1331,7 +1343,14 @@ impl ApplicationHandler for App {
         if self.mixer.expire_modifier(self.model.as_ref(), Instant::now()) {
             self.changed();
         }
-        let modifier_deadline = [self.mixer.modifier_deadline(self.model.as_ref()), self.save_at]
+        // A wheel has no button release. Submit once when the burst ends,
+        // rechecking the original control id against pending panel updates.
+        if let Some(end) = self.encoder_wheel.finish_if_due(now) {
+            self.model.pump();
+            self.apply(vec![end]);
+        }
+        let wheel_deadline = self.encoder_wheel.deadline();
+        let modifier_deadline = [self.mixer.modifier_deadline(self.model.as_ref()), self.save_at, wheel_deadline]
             .into_iter()
             .flatten()
             .min();
@@ -1358,7 +1377,7 @@ impl ApplicationHandler for App {
             _ => now + self.meter_period,
         };
         self.next_tick = Some(next);
-        event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wheel_deadline.map_or(next, |t| t.min(next))));
     }
 }
 
@@ -1467,7 +1486,9 @@ impl App {
                     self.model.set_background(occluded);
                 }
                 self.occluded = occluded;
-                if !occluded {
+                if occluded {
+                    self.cancel_panel_drag();
+                } else {
                     self.changed();
                 }
             }
@@ -1507,6 +1528,7 @@ impl App {
                             NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::ArrowLeft | NamedKey::ArrowRight))
                             = event.logical_key
                         {
+                            if self.encoder_wheel.deadline().is_some() { self.cancel_panel_drag(); }
                             // Dispatch only with the token the user saw. If a
                             // newer sample is pending, the owner rejects the old id.
                             let actions = self.panel_keyboard.key(&self.frame.hits, key, self.mods.shift_key());
@@ -1544,6 +1566,8 @@ impl App {
                 (MouseButton::Middle, ElementState::Released) => self.panning = false,
                 _ => {}
             },
+            WindowEvent::MouseWheel { phase: winit::event::TouchPhase::Cancelled, .. }
+                if self.encoder_wheel.deadline().is_some() => self.cancel_panel_drag(),
             WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             // Separate windows are placed relative to the mixer: follow it.

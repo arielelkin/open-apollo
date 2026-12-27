@@ -62,12 +62,13 @@ Software monitoring in a recording application is separate.
 Filled switches show active settings. A dash indicates missing readback.
 The [local session](../mixer-engine/PANEL-MONITOR.md#local-panel-controls)
 supplies the available actions.
-Drag a knob up or down, holding **Shift** for smaller steps. The amber
-target previews a change. Releasing the pointer submits it once. Press
-**Esc** during a drag to cancel. The readout follows the device while
-the change is pending.
-One **Alt+wheel** notch moves one hardware step. MON and headphone levels
-use 0.5 dB steps and input gain uses 1 dB steps.
+Drag a knob up or down, holding **Shift** for smaller steps, or scroll
+over a knob. Each wheel notch changes MON or headphone level by 0.5 dB
+and input gain by 1 dB. The ring and number follow the same value.
+Amber marks a preview. Releasing the pointer or finishing a scroll
+submits one change. The device reading takes over as soon as it moves.
+Press **Esc** to cancel a gesture. A dimmed number is read-only.
+The green strip header always follows the physical selector.
 
 Press **Tab** or **Shift+Tab** to move the amber outline between available
 hardware controls. Arrow keys move a knob one step. **Space** or **Enter**

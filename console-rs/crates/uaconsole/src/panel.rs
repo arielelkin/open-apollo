@@ -44,12 +44,11 @@ pub fn observer(model: &dyn MixerModel) -> Option<&EngineMixer> {
 /// Drop both the gesture and its proposed target. Forwarding GestureEnd
 /// here would submit the preview as if the user had released the knob.
 pub fn cancel_drag(model: &mut dyn MixerModel, interaction: &mut rack::Interaction) -> bool {
-    if !interaction.is_dragging() { return false; }
     let panel = model.as_any_mut().and_then(|m| m.downcast_mut::<EngineMixer>());
     let Some(panel) = panel.filter(|m| m.panel_only()) else { return false };
-    interaction.pointer_up();
-    panel.cancel_panel_drag();
-    true
+    let dragging = interaction.is_dragging();
+    if dragging { interaction.pointer_up(); }
+    panel.cancel_panel_drag() || dragging
 }
 
 pub fn overlays(assets: &Assets, model: &dyn MixerModel) -> OverlayStack {

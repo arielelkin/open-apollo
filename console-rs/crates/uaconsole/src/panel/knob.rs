@@ -55,25 +55,23 @@ pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect
     let input = matches!(kind, PanelControl::Gain(_));
     let action = mixer.panel_control(kind);
     let preview = mixer.panel_preview(kind);
-    let position = preview.or(db).map(|db| kind.ring_position(db));
+    let shown = preview.or(db);
+    let enabled = action.is_some() || preview.is_some();
+    let position = shown.map(|db| kind.ring_position(db));
     let muted = kind == PanelControl::Level && mixer.store().topology().monitor.as_ref()
         .and_then(|output| mixer.panel_value(&output.mute())).and_then(Value::as_bool) == Some(true);
     let fingerprint = position.map_or(0, |v| (v * 10000.0).round() as u64 + 1) * 8
         + u64::from(muted) * 4
-        + u64::from(focus) * 2 + u64::from(action.is_some());
+        + u64::from(focus) * 2 + u64::from(enabled);
     if let Some(key) = ui.assets.images.put_raster(&format!("panel/{kind:?}"), fingerprint, || {
-        Some(face(r.w as u32, position, focus, action.is_some(), muted))
+        Some(face(r.w as u32, position, focus, enabled, muted))
     }) {
         ui.image(&key, r, None, None, 1.0);
     }
-    let value = db.map_or_else(|| "—".into(), |db| readout(kind, db));
-    let secondary = preview.map(|target| format!("Target {}", readout(kind, target)));
-    let y = r.y + r.h * 0.5;
-    let text = Rect::new(r.x, y - if secondary.is_some() { 22.0 } else { 13.0 }, r.w, 26.0);
-    label(ui, text, &value, if input { 15.0 } else { 16.0 }, TEXT, Align::Center);
-    if let Some(caption) = secondary {
-        label(ui, Rect::new(r.x, y + 3.0, r.w, 19.0), &caption, 10.0, AMBER, Align::Center);
-    }
+    let value = shown.map_or_else(|| "—".into(), |db| readout(kind, db));
+    let text = Rect::new(r.x, r.y + r.h * 0.5 - 13.0, r.w, 26.0);
+    let color = if preview.is_some() { AMBER } else if enabled { TEXT } else { DIM };
+    label(ui, text, &value, if input { 15.0 } else { 16.0 }, color, Align::Center);
     if let (Some(id), Some(db)) = (action, db) {
         let (value, steps) = kind.encoder(db);
         ui.hit(r, id, HitKind::Encoder { value, steps, span: 300.0 });
