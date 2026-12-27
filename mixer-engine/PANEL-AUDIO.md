@@ -69,7 +69,11 @@ unloaded and PCI bus mastering was off at the end of the run.
 | Firefox over Pulse | All three stereo passages matched the source at 16-bit precision in the digital capture. The first resume matched the pause position. The second repeated 128 frames. |
 | Ardour 8.4 via JACK | All 1,103,872 saved stereo frames matched the LINE tap. A second Ardour process reopened the session. After accounting for replay gain, 1,100,986 frames matched exactly between the edge fades. |
 | Analog MON L/R | Both H5 channels matched Firefox playback and Ardour replay. MON stayed quiet during LINE recording with both sends off. Peaks in all six quiet windows stayed below −71 dBFS at the padded recorder inputs. |
-| Direct monitoring | Console enabled input 1 then input 2. The CLI disabled them in the same order. Driver readback confirmed each change. The H5 matched the combined mix with both sends on. MON was muted in both single-input states, so audible isolation remains unverified. |
+| Direct monitoring | Console enabled input 1 then input 2. The CLI disabled them in the same order. Driver readback confirmed each change. The H5 matched the combined mix with both sends on. MON was muted in both single-input states during this run. |
+
+A later H5 recording matched the expected mix on MON L/R for input 1
+alone, both inputs and input 2 alone. Each comparison used the recorded
+LINE tracks as its reference.
 
 The physical test used Ardour's Lua host, disconnected playback while
 recording, then routed the unarmed track directly to MON for replay.
@@ -78,6 +82,36 @@ coverage. The recorder measurements apply only to the tested gain
 setting and run. They do not establish protection against fault
 transients. An earlier [monitor control test](../driver/TWIN-MKII.md#extended-playback-and-physical-outputs)
 measured a 6 dB level change, mute, unmute and restore.
+
+### Installed desktop
+
+The [optional Console desktop setup](../console-rs/README.md#desktop-audio-on-linux)
+ran on one Twin MkII DUO at 48 kHz over native Thunderbolt 2. Ubuntu's
+PipeWire 1.0.5 served regular desktop applications. The private engine
+used PipeWire 1.4.9. These observations cover separate sessions.
+
+- Ardour 8's Lua host recorded both LINE inputs via JACK, saved, closed
+  and reopened the session. All six stereo links through the track and
+  master bus were present for replay. A padded H5 on MON L/R recorded
+  both channels. The whole-file comparison failed on playback onset
+  (about 496 ms) and the quiet lead-in. The separate 16-second check
+  of the active phrases matched both channels without a detected gap.
+- With the source set physically to MIC 1, the user recorded a mono
+  dynamic microphone in the Ardour GUI and heard the saved take through
+  powered monitors. The user also heard clean Spotify playback.
+- A listener identified left and right in headphones and heard simultaneous
+  playback while a recorder on MON showed stereo. Headphones remained
+  audible with MON muted.
+- The user heard the live mic through headphones using Ardour's software
+  monitoring with substantial delay. With software monitoring disabled,
+  the driver reported the input 1 send as active, but the
+  listener heard no mic in headphones. MON was muted at minimum level.
+  The cause remains unknown.
+
+For playback and overdub planning, a [simulated LINE-to-MON link](#build-and-test-without-hardware)
+using those PipeWire versions took about 150 ms in the private engine and
+590–610 ms through both desktop tunnels. The simulation omitted the DAW
+and hardware. Changing Ardour's buffer alone cannot remove that delay.
 
 ## Prerequisites
 

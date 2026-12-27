@@ -36,7 +36,8 @@ Console enabled inputs 1 then 2 and the CLI disabled them in the same
 order. Driver readback confirmed `off` → `input1` → `on` → `input2` → `off`.
 A Zoom H5 measured quiet MON outputs during LINE recording with both
 sends off and the combined mix with both on. MON stayed muted in the
-two single-input states, so audible isolation remains unverified.
+two single-input states during that test. A later H5 recording matched
+each LINE input alone and the combined mix on MON L/R.
 
 ## Single-capture test
 
@@ -250,8 +251,10 @@ digital attenuation. A Zoom H5 received browser audio on MONITOR L/R.
 A listener heard quiet audio through headphones on a separate pass with
 MON muted. Firefox followed the temporary stereo sink selected in Ubuntu
 Sound settings. These were 30-second trials. A longer desktop attempt
-stopped at the laptop's temperature limit. Headphone channel separation
-and LINE OUT 3/4 remain unverified.
+stopped at the laptop's temperature limit. In a later desktop session
+a listener identified left, right and both on headphones and heard
+simultaneous playback while a recorder showed the stereo pattern on MON.
+Headphone crosstalk and LINE OUT 3/4 were not measured.
 
 A separate 20-second analog take sent music from the Mac headphone
 output to both rear LINE inputs. After driver removal, Ardour 8 recorded
@@ -298,6 +301,8 @@ The private supervisor and relay for these hardware tests are outside
 this repository. These tests did not exercise the Ardour GUI, desktop
 device switching, interactive low-latency monitoring or suspend and
 resume. Keep speakers and headphones disconnected for these tests.
+The [installed desktop results](../mixer-engine/PANEL-AUDIO.md#installed-desktop)
+cover a later build with the ordinary Ardour GUI and OS audio devices.
 
 ## Software qualification
 

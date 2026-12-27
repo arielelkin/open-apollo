@@ -51,13 +51,23 @@ or a meter is at its floor. Console groups small fluctuations below
 and missing readings still appear on the next panel refresh. This only
 affects the display. Meter acquisition and recording run continuously.
 
+On the Twin MkII a single maximum reading on a 12-bit MON meter can
+light **CLIP** in red for two seconds by default. The 16-bit input
+meters also trigger one step below maximum. The meters cannot tell
+whether samples were truncated or measure peaks between samples. Use
+MON to set listening level. For more digital headroom during playback,
+lower the application or OS output volume.
+
 **Input monitoring** selects a centered send to MON L/R for that input.
 In a desktop session **MUTE** silences its contribution while preserving
 the selection. Red **UNMUTE** restores the selected mix. Both choices
 start off and neither silences the input to recording applications.
 The [CLI and Console](../mixer-engine/PANEL-MONITOR.md#input-monitoring-and-mute)
 share these settings. Earlier observers report just the actual send.
-Software monitoring in a recording application is separate.
+Software monitoring in a recording application is separate. In one
+[headphone monitoring test](../mixer-engine/PANEL-AUDIO.md#installed-desktop)
+with software monitoring disabled and MON muted at minimum, the live
+mic was inaudible in headphones even with its send to MON enabled.
 
 Filled switches show active settings. A dash indicates missing readback.
 The [local session](../mixer-engine/PANEL-MONITOR.md#local-panel-controls)
