@@ -100,6 +100,16 @@ impl Desktop {
         (self.status["input_selected"] == true, self.status["output_selected"] == true)
     }
 
+    /// Omitted routes are unknown. Older owners only sent a system volume
+    /// while the Apollo was the selected output and the session was ready.
+    pub fn default_routes(&self) -> (Option<bool>, Option<bool>) {
+        let output = self.status.get("output_selected").map_or_else(
+            || (self.phase() == "ready" && self.volume().is_some()).then_some(true),
+            Value::as_bool,
+        );
+        (self.status["input_selected"].as_bool(), output)
+    }
+
     pub fn recording(&self) -> bool {
         self.status["record"].as_bool().unwrap_or(false)
     }
@@ -178,6 +188,25 @@ impl EngineMixer {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn desktop_reports_each_default_even_if_muted_or_unselected() {
+        let (tx, rx) = mpsc::channel();
+        let mut desktop = Desktop {
+            rx, status: Value::Null, close_pending: Cell::new(false), session: 0, awaiting_start: false,
+        };
+        for (msg, routes) in [
+            (json!({"phase":"ready","input_selected":true,"output_selected":false,"volume":0,"muted":true}),
+             (Some(true), Some(false))),
+            (json!({"phase":"select","input_selected":false,"output_selected":true}), (Some(false), Some(true))),
+            (json!({"phase":"ready","volume":42,"muted":true}), (None, Some(true))),
+            (json!({"phase":"closed"}), (None, None)),
+        ] {
+            tx.send(msg).unwrap();
+            assert!(desktop.poll());
+            assert_eq!(desktop.default_routes(), routes);
+        }
+    }
 
     #[test]
     fn desktop_input_follows_each_ready_message_independently_of_detail() {

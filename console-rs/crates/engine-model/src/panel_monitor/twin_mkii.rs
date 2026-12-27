@@ -1,30 +1,45 @@
-//! Typed capabilities of the local monitor owner. The observer remains
-//! read-only. Recheck the token, readback and mode on release, and send
-//! at most one explicit target per gesture.
-use super::{Action, Control, ControlId, EngineMixer, Offer};
+//! Twin MkII local control protocol. The same guard protects the live
+//! session and the older single-operation supervisor. No other observer
+//! inherits these operation names, encoder limits or physical interlocks.
+use super::{Action, Control, ControlId, EngineMixer, OFFER, Offer, PanelControl};
 use ua_engine::{Value, tapers};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PanelControl {
-    Level,
-    Mute,
-    Direct(usize),
-    Headphones,
-    Dim,
-    Mono,
-    Gain(usize),
-    LowCut(usize),
-    Phase(usize),
-    MicLine(usize),
-    MicPad(usize),
-    Link,
-}
-
 use PanelControl::*;
+
+pub(super) const CONTROLS: &str = "/devices/0/PanelControls";
+const HP: PanelControl = Headphones(1);
+
+pub(super) fn parse(message: &str, current: (u8, bool)) -> Option<Offer> {
+    let (nonce, values) = message.split_once(' ')?;
+    if nonce.len() != 32 || !nonce.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+        return None;
+    }
+    // The local supervisor offers one exact change. Switching direct
+    // monitoring never changes MON and requires mute at minimum.
+    let parked = (0, true);
+    let (old, target, control, label, input) = match values {
+        "direct 1 on" => (parked, parked, Control::DirectMonitor(true), "Input 1 monitor", Some(0)),
+        "direct 2 on" => (parked, parked, Control::DirectMonitor(true), "Input 2 monitor", Some(1)),
+        "direct 1 off" => (parked, parked, Control::DirectMonitor(false), "Input 1 monitor", Some(0)),
+        "direct 2 off" => (parked, parked, Control::DirectMonitor(false), "Input 2 monitor", Some(1)),
+        "148 0 136 0" => ((148, false), (136, false), Control::MonitorLevel, "Set MON to −28 dB", None),
+        "136 0 136 1" => ((136, false), (136, true), Control::MonitorMute, "Mute MON", None),
+        "136 1 136 0" => ((136, true), (136, false), Control::MonitorMute, "Unmute MON", None),
+        "136 0 148 0" => ((136, false), (148, false), Control::MonitorLevel, "Restore MON to −22 dB", None),
+        _ => return None,
+    };
+    (current == old).then(|| Offer {
+        message: message.to_owned(),
+        id: ControlId { strip: format!("panel-{nonce}").into(), control },
+        target,
+        label,
+        input,
+        runtime: None,
+    })
+}
 
 const KEYS: &[(&str, PanelControl)] = &[
     ("level", Level), ("mute", Mute), ("direct1", Direct(0)), ("direct2", Direct(1)),
-    ("hp", Headphones), ("dim", Dim), ("mono", Mono),
+    ("hp", HP), ("dim", Dim), ("mono", Mono),
     ("gain1", Gain(0)), ("gain2", Gain(1)),
     ("hpf1", LowCut(0)), ("hpf2", LowCut(1)), ("phase1", Phase(0)), ("phase2", Phase(1)),
     ("micline1", MicLine(0)), ("micline2", MicLine(1)),
@@ -45,7 +60,7 @@ impl Grant<'_> {
     fn ceiling(&self, kind: PanelControl) -> Option<u8> {
         match kind {
             Gain(i) => self.line_max?.get(i).copied(),
-            Headphones => self.hp_max,
+            Headphones(_) => self.hp_max,
             _ => None,
         }
     }
@@ -108,7 +123,7 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
         let (key, kind) = KEYS[i];
         match kind {
             Level | Mute | Direct(_) => (),
-            Headphones => hp = true,
+            Headphones(_) => hp = true,
             Dim | Mono => effects = true,
             Gain(_) | LowCut(_) | Phase(_) => line_inputs = true,
             MicLine(i) => mic_line = Some(i),
@@ -234,8 +249,8 @@ impl PanelControl {
                 "on" => Some(1),
                 _ => None,
             },
-            Headphones => {
-                let hp = topology.headphones.first()?;
+            Headphones(number) => {
+                let hp = topology.headphones.iter().find(|h| h.number == number)?;
                 let Value::Number(db) = mixer.panel_value(&format!("{}/CRMonitorLevel", hp.base))? else { return None };
                 raw(*db)
             }
@@ -262,7 +277,7 @@ impl PanelControl {
 
     fn id(self, grant: &Grant<'_>, focus: &str, current: u8) -> ControlId {
         let control = match self {
-            Level | Headphones => Control::MonitorLevel,
+            Level | Headphones(_) => Control::MonitorLevel,
             Mute => Control::MonitorMute,
             Direct(_) => Control::DirectMonitor(current == 0),
             Dim => Control::MonitorDim,
@@ -307,7 +322,7 @@ impl PanelControl {
         match self {
             Level if current <= 148 => Some(level.min(148).min(current + 12)),
             Level if current <= 192 => Some(if level < current { level.min(148) } else { current }),
-            Headphones => {
+            HP => {
                 // A gesture at or above the current position may never
                 // reduce an existing level above the grant ceiling.
                 Some(if level < current { level.min(148) }
@@ -338,10 +353,50 @@ fn hp_position(bench: bool, mon: (u8, bool)) -> bool {
 }
 
 impl EngineMixer {
-    pub(super) fn runtime_property(&self) -> Option<&str> {
-        let property = self.store.property("/devices/0/PanelControls")?;
+    // Missing monitor values must never look like the knob is at minimum
+    // or the mute switch is clear. Only the isolated observer promises these.
+    pub(crate) fn twin_monitor_ready(&self) -> bool {
+        self.store.topology_for_device(0).and_then(|t| t.monitor.as_ref()).is_some_and(|m| {
+            [m.level_db(), m.level(), m.mute(), m.mono(), m.dim()].iter().all(|p| self.panel_reports(p))
+                && self.f64_at(&m.level_db()).is_some_and(|db| (-96.0..=0.0).contains(&db))
+                && self.f64_at(&m.level()).is_some_and(|v| (0.0..=1.0).contains(&v))
+                && self.bool_at(&m.mute()).is_some()
+                && self.bool_at(&m.mono()).is_some()
+                && self.bool_at(&m.dim()).is_some()
+        })
+    }
+
+    pub(crate) fn is_twin(&self) -> bool {
+        self.str_at("/devices/0/DeviceTypeID") == Some("Apollo Twin MkII")
+    }
+
+    pub(super) fn twin_grant(&self, path: &str) -> Option<&str> {
+        let property = self.store.property(path)?;
         if property.extra.get("panel_control")?.as_bool() != Some(true) { return None; }
+        // A session has exactly one owner, either runtime or supervised.
+        if self.store.property(CONTROLS).is_some() && self.store.property(OFFER).is_some() {
+            return None;
+        }
+        // Older owners do not tag the protocol. Require the exact device
+        // type and physical topology even for a tagged grant. An unknown
+        // tag must never fall back to the legacy protocol.
+        if property.extra.get("panel_backend").is_some_and(|id| id != "twin-mkii-v1")
+            || !matches!(self.store.value("/devices/0/PanelReadOnly"), Some(Value::Bool(true)))
+            || !self.is_twin() || self.store.topologies().len() != 1
+        {
+            return None;
+        }
+        let t = self.store.topology_for_device(0)?;
+        if t.monitor.is_none() || t.headphones.len() != 1
+            || !t.all_inputs.iter().filter(|s| s.preamp.is_some()).map(|s| s.index).eq([0, 1])
+        {
+            return None;
+        }
         property.value.as_ref()?.as_str()
+    }
+
+    pub(super) fn runtime_property(&self) -> Option<&str> {
+        self.twin_grant(CONTROLS)
     }
 
     fn runtime_control(&self, kind: PanelControl) -> Option<RuntimeControl<'_>> {
@@ -373,18 +428,18 @@ impl EngineMixer {
             Level => raw != 0 || !attenuate_only,
             Mute => active == 0 || !muted,
             Direct(_) => parked && active == 0
-                && grant.direct_allowed(text, self.desktop.is_some(), focus, current, Headphones.value(self)),
+                && grant.direct_allowed(text, self.desktop.is_some(), focus, current, HP.value(self)),
             _ if Direct(0).value(self)? != 0 || Direct(1).value(self)? != 0 => false,
             Dim | Mono if !grant.bench => live_effect_allowed((raw, muted), active, current),
-            Headphones => active == 0 && hp_limit(current, grant.hp_max) != 0
+            HP => active == 0 && hp_limit(current, grant.hp_max) != 0
                 && hp_position(grant.bench, (raw, muted))
                 && (grant.line_max.is_none() || grant.line_position(inputs, kind, (raw, muted), current)),
             Gain(_) | LowCut(_) | Phase(_) if !grant.bench => {
-                active == 0 && grant.line_position(inputs, kind, (raw, muted), Headphones.value(self)?)
+                active == 0 && grant.line_position(inputs, kind, (raw, muted), HP.value(self)?)
             }
-            Gain(_) if grant.mic_gain => parked && active == 0 && Headphones.value(self)? == 0,
+            Gain(_) if grant.mic_gain => parked && active == 0 && HP.value(self)? == 0,
             MicLine(_) | MicPad(_) | Link => parked && active == 0 && grant.bench
-                && Headphones.value(self)? == 0,
+                && HP.value(self)? == 0,
             _ => parked,
         };
         allowed.then(|| RuntimeControl {
@@ -401,7 +456,7 @@ impl EngineMixer {
     /// Highest attainable level for the next adjustment, including the
     /// 6 dB step limit. The physical limit may be higher.
     pub fn panel_hp_raise_limit_db(&self) -> Option<f64> {
-        let c = self.runtime_control(Headphones)?;
+        let c = self.runtime_control(HP)?;
         let limit = hp_limit(c.current, c.grant.hp_max);
         (limit > c.current).then_some((f64::from(limit) - 192.0) / 2.0)
     }
@@ -427,7 +482,7 @@ impl EngineMixer {
         }
         if Dim.value(self)? == 1 { return Some("DIM on"); }
         if Mono.value(self)? == 1 { return Some("MONO on"); }
-        let hp = Headphones.value(self)?;
+        let hp = HP.value(self)?;
         match kind {
             Gain(_) if mon.0 > 0 => Some("MON > MIN"),
             Gain(_) if !mon.1 => Some("MON open"),
@@ -438,12 +493,12 @@ impl EngineMixer {
                 let line = self.runtime_control(LowCut(i))?;
                 (line.grant.ceiling(kind) == Some(10)).then_some("Max 10 dB")
             }
-            Headphones if mon == (0, false) => Some("MON at MIN"),
-            Headphones if mon.0 > 0 && mon.1 => Some("MON muted"),
-            Headphones if mon.0 > 136 => Some("MON > −28 dB"),
+            HP if mon == (0, false) => Some("MON at MIN"),
+            HP if mon.0 > 0 && mon.1 => Some("MON muted"),
+            HP if mon.0 > 136 => Some("MON > −28 dB"),
             // While playing, a DIM grant confirms the owner has observed
             // an eligible MON level. A low readback alone cannot prove it.
-            Headphones if hp == 0 => {
+            HP if hp == 0 => {
                 let owner = self.runtime_control(if mon.1 { Mute } else { Dim })?;
                 owner.grant.hp_max.is_none().then_some("Device limit")
             }
@@ -460,7 +515,7 @@ impl EngineMixer {
     }
 
     pub(super) fn current_drag(&self, id: &ControlId) -> bool {
-        [Level, Headphones, Gain(0), Gain(1)].into_iter().any(|kind| self.panel_control(kind).as_ref() == Some(id))
+        [Level, HP, Gain(0), Gain(1)].into_iter().any(|kind| self.panel_control(kind).as_ref() == Some(id))
     }
 
     pub fn cancel_panel_drag(&mut self) {
@@ -487,7 +542,7 @@ impl EngineMixer {
         let ceiling = grant.ceiling(kind);
         let mut target = self.panel_mon()?;
         let client = self.monitor_client.as_mut()?;
-        let knob = matches!(kind, Level | Headphones | Gain(_));
+        let knob = matches!(kind, Level | HP | Gain(_));
         let value = match action {
             Action::GestureBegin(_) if knob => {
                 client.drag = Some((id.clone(), current));
@@ -504,7 +559,7 @@ impl EngineMixer {
             _ => return None,
         };
         if value == current || (attenuate_only && value > current) { return None; }
-        if kind == Headphones && (value > 148 || value > hp_limit(current, ceiling)) { return None; }
+        if kind == HP && (value > 148 || value > hp_limit(current, ceiling)) { return None; }
         if let Gain(_) = kind {
             if value.abs_diff(current) != 1 || !(10..=ceiling.unwrap_or(47)).contains(&value) { return None; }
         }
@@ -528,6 +583,50 @@ impl EngineMixer {
 mod tests {
     use super::*;
     #[test]
+    fn backend_tag_or_legacy_grant_requires_the_exact_device_and_wiring() {
+        use ua_engine::{Json, Property, Snapshot, Store, Tree};
+        let granted = |tag: Option<Json>, model: &str, extra: Option<&str>| {
+            let mut tree = Tree::new();
+            tree.set_value("/devices/0/PanelReadOnly", true.into());
+            tree.set_value("/devices/0/DeviceTypeID", model.into());
+            tree.set_value("/devices/0/DeviceName", "Apollo Twin MkII".into());
+            for n in 0..2 {
+                tree.set_value(&format!("/devices/0/inputs/{n}/preamps/0/Gain"), 12.0.into());
+            }
+            for (name, value) in [("CRMonitorLevel", Value::from(-96.0)), ("Mute", true.into())] {
+                let mut reading = Property::with_value(value);
+                reading.extra.insert("panel_readback".into(), true.into());
+                tree.set_property(&format!("/devices/0/outputs/4/{name}"), reading);
+            }
+            tree.set_value("/devices/0/outputs/5/IOType", "Headphone".into());
+            let mut p = Property::with_value("0123456789abcdef0123456789abcdef hp".into());
+            p.extra.insert("panel_control".into(), true.into());
+            if let Some(tag) = tag { p.extra.insert("panel_backend".into(), tag); }
+            match extra {
+                Some(OFFER) => tree.set_property(OFFER, p.clone()),
+                Some(path) => { tree.set_value(path, "Headphone".into()); }
+                None => (),
+            }
+            tree.set_property(CONTROLS, p);
+            let mixer = EngineMixer::new(Store::from_snapshot(Snapshot::new(tree, Default::default())));
+            mixer.runtime_property().is_some() || mixer.twin_grant(OFFER).is_some()
+        };
+        let twin = "Apollo Twin MkII";
+        for tag in [None, Some(Json::from("twin-mkii-v1"))] {
+            assert!(granted(tag.clone(), twin, None));
+            assert!(!granted(tag.clone(), "Apollo Twin X", None));
+            for extra in ["/devices/0/outputs/8/IOType", "/devices/0/inputs/2/preamps/0/Gain",
+                          "/devices/1/outputs/0/IOType", OFFER] {
+                assert!(!granted(tag.clone(), twin, Some(extra)));
+            }
+        }
+        for tag in [Json::Null, Json::from("another-backend"), Json::from(true)] {
+            assert!(!granted(Some(tag), twin, None));
+        }
+        assert!(capability("0123456789abcdef0123456789abcdef hp", Headphones(2), true).is_none());
+    }
+
+    #[test]
     fn only_explicit_controls_in_the_right_mode() {
         let nonce = "0123456789abcdef0123456789abcdef";
         let grants = format!("{nonce} level mute direct1");
@@ -538,7 +637,7 @@ mod tests {
         }
         assert!(capability(&grants[1..], Level, false).is_none());
         assert!(capability(&format!("{grants} hp"), Level, true).is_some());
-        assert!(capability(&format!("{grants} hp"), Headphones, false).is_some());
+        assert!(capability(&format!("{grants} hp"), HP, false).is_some());
         let effects = format!("{nonce} level mute dim mono");
         assert_eq!(capability(&effects, Dim, true).unwrap().key, "dim");
         assert_eq!(capability(&effects, Mono, true).unwrap().key, "mono");
@@ -552,7 +651,7 @@ mod tests {
         for desktop in [false, true] {
             for n in 1..=148 {
                 let text = format!("{token} hp hpmax{n}");
-                assert_eq!(capability(&text, Headphones, desktop),
+                assert_eq!(capability(&text, HP, desktop),
                     Some(Grant { token, key: "hp", bench: false, mic_gain: false, hp_max: Some(n), line_max: None }));
             }
             for bad in ["hpmax1", "hp hpmax", "hp hpmax0", "hp hpmax01", "hp hpmax+2",
@@ -607,7 +706,7 @@ mod tests {
         for desktop in [false, true] {
             for n in 1..=12 {
                 let text = format!("{token} mute direct1 direct2 hp hpmax{n} gain1 line1max39 gain2 line2max41 hpf1 hpf2 phase1 phase2");
-                for (kind, max) in [(Gain(0), 39), (Gain(1), 41), (Headphones, n)] {
+                for (kind, max) in [(Gain(0), 39), (Gain(1), 41), (HP, n)] {
                     let grant = capability(&text, kind, desktop).unwrap();
                     assert_eq!(grant.ceiling(kind), Some(max));
                     assert!(!grant.bench && !grant.mic_gain);
@@ -617,7 +716,7 @@ mod tests {
                     assert!(!grant.line_position([line; 2], kind, (136, false), 0));
                     assert!(!grant.line_position([Input { gain: 40, ..line }, line], kind, (0, true), 0));
                     for focus in ["monitor", "headphone", "input1", "input2"] {
-                        let current = if kind == Headphones { 0 } else { 38 };
+                        let current = if kind == HP { 0 } else { 38 };
                         let id = kind.id(&grant, focus, current);
                         assert_eq!(PanelControl::from_id(&id), Some(kind));
                         assert_ne!(id, kind.id(&grant, focus, current + 1));
@@ -766,13 +865,13 @@ mod tests {
     fn headphone_raises_are_bounded_by_both_limits() {
         for current in 0..=192 {
             for max in 1..=148 {
-                let top = Headphones.drag(current, 1.0, Some(max)).unwrap();
+                let top = HP.drag(current, 1.0, Some(max)).unwrap();
                 assert_eq!(top, current.max(max.min(current + 12)));
-                assert_eq!(Headphones.drag(current, current as f64 / 192.0, Some(max)), Some(current));
-                assert_eq!(Headphones.drag(current, 0.0, Some(max)), Some(0));
+                assert_eq!(HP.drag(current, current as f64 / 192.0, Some(max)), Some(current));
+                assert_eq!(HP.drag(current, 0.0, Some(max)), Some(0));
             }
         }
-        assert_eq!(Headphones.drag(142, 1.0, Some(192)), Some(148));
+        assert_eq!(HP.drag(142, 1.0, Some(192)), Some(148));
     }
 
     #[test]
@@ -806,8 +905,8 @@ mod tests {
 
     #[test]
     fn panel_drag_never_inverts_direction_or_changes_a_stationary_level() {
-        for kind in [Level, Headphones, Gain(0), Gain(1)] {
-            let range = match kind { Level | Headphones => 0..=192, _ => 10..=47 };
+        for kind in [Level, HP, Gain(0), Gain(1)] {
+            let range = match kind { Level | HP => 0..=192, _ => 10..=47 };
             for current in range {
                 let db = if matches!(kind, Gain(_)) { current as f64 } else { (current as f64 - 192.0) / 2.0 };
                 let (position, steps) = kind.encoder(db);
@@ -821,7 +920,7 @@ mod tests {
                     let down = kind.drag(current, (position - delta).max(0.0), None).unwrap();
                     let up = kind.drag(current, (position + delta).min(1.0), None).unwrap();
                     assert!(down <= current && current <= up, "{kind:?} at {current}");
-                    if kind == Headphones || current > 148 { assert_eq!(up, current); }
+                    if kind == HP || current > 148 { assert_eq!(up, current); }
                     if kind == Level && down != current { assert!(down <= 148); }
                 }
             }
@@ -829,7 +928,7 @@ mod tests {
         let (position, _) = Level.encoder(-80.0);
         assert_eq!(Level.drag(32, position - 1.0 / 300.0, None), Some(31));
         assert_eq!(Level.drag(32, position - 1.0 / 3000.0, None), Some(32));
-        assert_eq!(Headphones.drag(192, 191.0 / 192.0, None), Some(148));
+        assert_eq!(HP.drag(192, 191.0 / 192.0, None), Some(148));
     }
 
     #[test]
@@ -860,8 +959,8 @@ mod tests {
         assert_eq!(Level.drag(192, 0.0, None), Some(0));
         assert_eq!(Level.drag(193, 0.0, None), None);
         assert_eq!(Level.drag(148, f64::NAN, None), None);
-        assert_eq!(Headphones.drag(130, 1.0, None), Some(130));
-        assert_eq!(Headphones.drag(130, 0.0, None), Some(0));
+        assert_eq!(HP.drag(130, 1.0, None), Some(130));
+        assert_eq!(HP.drag(130, 0.0, None), Some(0));
         // The shared preamp taper already rounds to the nearest dB.
         for db in [38.99, 39.01] {
             assert_eq!(Gain(0).drag(39, tapers::preamp::tapered_from_db(db), None), Some(39));

@@ -707,14 +707,15 @@ impl Topology {
             })
             .unwrap_or(4)
             .max(0) as usize;
+        let panel = b(tree, &format!("{dev}/PanelReadOnly")) == Some(true);
         let bld = Builder {
             tree,
             cue_bus_count: cue_count,
+            panel,
         };
 
         // The panel observer reports each preamp's own link bit, meter and
         // direct send, even while linked or while the two bits disagree.
-        let panel = b(tree, &format!("{dev}/PanelReadOnly")) == Some(true);
         let fold_pair = |left: usize| {
             let base = format!("{dev}/inputs/{left}");
             b(tree, &format!("{base}/Stereo")) == Some(true)
@@ -768,6 +769,14 @@ impl Topology {
             let name = s(tree, &format!("{base}/Name")).unwrap_or_else(|| format!("OUT {}", n + 1));
             let level_path = format!("{base}/CRMonitorLevelTapered");
             let has_level = tree.has_property(&level_path);
+            // A panel map may contain unused tapered controls. Identify
+            // MON by the level and mute the observer actually reports.
+            let is_monitor = if panel {
+                tree.panel_reports(&format!("{base}/CRMonitorLevel"))
+                    && tree.panel_reports(&format!("{base}/Mute"))
+            } else {
+                has_level
+            };
             if io == "Headphone" || (io.is_empty() && name.starts_with("HP")) {
                 hps.push(HeadphoneOutput {
                     index: n,
@@ -777,7 +786,7 @@ impl Topology {
                     meters: bld.meters(&base, true),
                     base,
                 });
-            } else if has_level && monitor.is_none() && io != "Monitor R for Surround" {
+            } else if is_monitor && monitor.is_none() && io != "Monitor R for Surround" {
                 monitor = Some(MonitorOutput {
                     device,
                     index: n,
@@ -856,6 +865,7 @@ impl Topology {
 struct Builder<'a> {
     tree: &'a Tree,
     cue_bus_count: usize,
+    panel: bool,
 }
 
 impl Builder<'_> {
@@ -867,7 +877,11 @@ impl Builder<'_> {
         let io_meta = tree.meta(&format!("{base}/IOType"));
         let preamp_base = format!("{base}/preamps/0");
         let preamp = tree.has_node(&preamp_base).then(|| PreampPaths {
-            has_hi_z: tree.has_property(&format!("{preamp_base}/HiZ")),
+            has_hi_z: if self.panel {
+                tree.panel_reports(&format!("{preamp_base}/HiZ"))
+            } else {
+                tree.has_property(&format!("{preamp_base}/HiZ"))
+            },
             phantom_enabled: tree
                 .meta(&format!("{preamp_base}/48V"))
                 .and_then(|m| m.enabled)

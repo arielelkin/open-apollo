@@ -139,11 +139,13 @@ impl SubscriptionPlan {
         let mut batches = Vec::new();
         let dev = format!("/devices/{}", topology.device);
 
+        let panel = tree.value(&format!("{dev}/PanelReadOnly")).and_then(Value::as_bool) == Some(true);
+
         // Every input node (right legs and inactive inputs too: pairing and activity change live).
         for n in tree.indices(&format!("{dev}/inputs")) {
             let base = format!("{dev}/inputs/{n}");
             // N/A inputs have a null IOType.
-            if tree
+            if !panel && tree
                 .value(&format!("{base}/IOType"))
                 .and_then(Value::as_str)
                 .is_none()
@@ -222,7 +224,14 @@ impl SubscriptionPlan {
                         .collect()
                 })
                 .unwrap_or_default();
-            if let Some(m) = topology.monitor.as_ref().filter(|m| m.index == n) {
+            if panel {
+                for lane in tree.children(&format!("{base}/meters")).iter().take(2) {
+                    let meter = MeterPaths::new(format!("{base}/meters/{lane}"));
+                    if tree.panel_reports(&meter.level()) {
+                        p.extend(meter.all().iter().filter(|x| tree.panel_reports(x)).filter_map(|x| value(x)));
+                    }
+                }
+            } else if let Some(m) = topology.monitor.as_ref().filter(|m| m.index == n) {
                 for meter in &m.meters {
                     p.extend(meter.all().iter().filter_map(|x| value(x)));
                 }

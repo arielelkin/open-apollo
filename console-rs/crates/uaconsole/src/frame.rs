@@ -24,8 +24,8 @@ pub struct Frame {
 
 /// The window layout `build_window_with` will produce for `view`, without building it.
 pub fn layout_for(model: &dyn MixerModel, view: &ViewState) -> WindowLayout {
-    if crate::panel::observer(model).is_some() {
-        return crate::panel::layout();
+    if let Some(observer) = crate::panel::observer(model) {
+        return crate::panel::layout(observer.panel_surface());
     }
     WindowLayout::for_model(model, view)
 }
@@ -54,9 +54,10 @@ pub fn build_frame(
         // Only a cached window can paint meter rows last. Headless scripts
         // read the text in order, one channel including its meter at a time.
         let mut meters = panel_meters.separate_layer.then(|| Ui::new(assets));
-        crate::panel::draw(&mut ui, meters.as_mut(), observer, panel_meters);
+        let panel = observer.panel_surface();
+        crate::panel::draw(&mut ui, meters.as_mut(), observer, panel, panel_meters);
         panel_base = crate::panel::PanelBase::finish(&mut ui, meters);
-        crate::panel::layout()
+        crate::panel::layout(panel)
     } else {
         let layout = build_window_with(&mut ui, model, view);
         overlays.build(&mut ui, area);

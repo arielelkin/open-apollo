@@ -46,7 +46,7 @@ fn readout(kind: PanelControl, db: f64) -> String {
     match kind {
         PanelControl::Gain(_) => format!("{db:.0} dB"),
         // The headphone encoder reports its minimum, not a mute state.
-        PanelControl::Headphones if db <= -96.0 => "MIN".into(),
+        PanelControl::Headphones(_) if db <= tapers::monitor::MIN_DB => "MIN".into(),
         _ => tapers::format_monitor_db(db),
     }
 }
@@ -79,7 +79,7 @@ pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect
         })
     } else if kind == PanelControl::Level && mixer.panel_monitor_lower_only() {
         Some(("Lower only".into(), BLUE))
-    } else if kind == PanelControl::Headphones && db.is_some() {
+    } else if matches!(kind, PanelControl::Headphones(_)) && db.is_some() {
         Some(if action.is_none() {
             ("Read only".into(), DIM)
         } else if let Some(limit) = mixer.panel_hp_raise_limit_db() {
@@ -108,7 +108,7 @@ mod tests {
 
     #[test]
     fn output_rings_track_the_taper_without_rescaling_gestures() {
-        for kind in [PanelControl::Level, PanelControl::Headphones] {
+        for kind in [PanelControl::Level, PanelControl::Headphones(1)] {
             for (raw, step) in [(0, 0), (1, 1), (42, 2), (72, 3), (131, 13),
                                 (140, 15), (148, 17), (156, 19), (192, 54)] {
                 let db = (raw as f64 - 192.0) / 2.0;
@@ -126,8 +126,8 @@ mod tests {
 
     #[test]
     fn minimum_headphone_level_is_not_a_mute_receipt() {
-        assert_eq!(readout(PanelControl::Headphones, -96.0), "MIN");
-        assert_eq!(readout(PanelControl::Headphones, -95.5), "-95.5 dB");
+        assert_eq!(readout(PanelControl::Headphones(1), -96.0), "MIN");
+        assert_eq!(readout(PanelControl::Headphones(1), -95.5), "-95.5 dB");
         assert_eq!(readout(PanelControl::Level, -96.0), "-INF");
     }
 }

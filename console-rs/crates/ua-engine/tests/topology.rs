@@ -501,3 +501,56 @@ fn plugin_parameters() {
         3
     );
 }
+
+#[test]
+fn panel_uses_reported_hi_z_and_monitor_instead_of_template_properties() {
+    use ua_engine::{Property, Tree};
+    let mut tree = Tree::new();
+    let mut reported = Property::with_value(Value::Null);
+    reported.extra.insert("panel_readback".into(), true.into());
+    let hi_z = "/devices/0/inputs/0/preamps/0/HiZ";
+    tree.set_value(hi_z, Value::Null);
+    let mut line = reported.clone();
+    line.value = Some("Line".into());
+    tree.set_property("/devices/0/inputs/0/IOType", line);
+    tree.set_value("/devices/0/outputs/1/CRMonitorLevelTapered", 0.3.into());
+    tree.set_property("/devices/0/outputs/4/CRMonitorLevel", reported.clone());
+    tree.set_property("/devices/0/outputs/4/Mute", reported.clone());
+
+    let has_hi_z = |t: &Topology| t.input(0).unwrap().preamp.as_ref().unwrap().has_hi_z;
+    let mixer = Topology::from_tree(&tree);
+    assert!(has_hi_z(&mixer));
+    assert_eq!(mixer.monitor.unwrap().index, 1);
+
+    tree.set_value("/devices/0/PanelReadOnly", true.into());
+    let panel = Topology::from_tree(&tree);
+    assert!(!has_hi_z(&panel));
+    assert_eq!(panel.input(0).unwrap().io_type.as_deref(), Some("Line"));
+    assert_eq!(panel.monitor.unwrap().index, 4);
+
+    // A reported but temporarily unavailable Hi-Z still affects the source.
+    tree.set_property(hi_z, reported);
+    assert!(has_hi_z(&Topology::from_tree(&tree)));
+}
+
+#[test]
+fn observer_subscriptions_include_other_reported_outputs_without_map_defaults() {
+    use ua_engine::{Tree, Property};
+    let mut tree = Tree::new();
+    tree.set_value("/devices/0/PanelReadOnly", true.into());
+    let mut report = Property::with_value(Value::Null);
+    report.extra.insert("panel_readback".into(), true.into());
+    tree.set_property("/devices/0/inputs/6/meters/0/MeterLevel", report.clone());
+    tree.set_value("/devices/0/outputs/9/IOType", "Headphone".into());
+    let level = "/devices/0/outputs/9/meters/0/MeterLevel";
+    let clip = "/devices/0/outputs/9/meters/0/MeterClip";
+    tree.set_property(level, report.clone());
+    tree.set_property(clip, report);
+    tree.set_value("/devices/0/outputs/9/meters/0/MeterPeakLevel", 0.0.into());
+    let plan = SubscriptionPlan::new(&Topology::from_tree(&tree), &tree);
+    let paths = plan.all_paths().collect::<Vec<_>>();
+    for p in [level, clip, "/devices/0/inputs/6/meters/0/MeterLevel"] {
+        assert!(paths.contains(&format!("{p}/value").as_str()));
+    }
+    assert!(!paths.contains(&"/devices/0/outputs/9/meters/0/MeterPeakLevel/value"));
+}

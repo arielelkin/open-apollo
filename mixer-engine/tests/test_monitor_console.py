@@ -25,7 +25,7 @@ def exercise(refuse, disconnect=False, idle=False, direct=False):
         async with running(direct=direct) as (session, source, port):
             folder = session.path.parent
             script = folder / "test.drive"
-            lines = ["await text SUPERVISED", "await text Monitor OFF UNMUTE",
+            lines = ["await text SUPERVISED", "await text Input monitoring OFF",
                      "notext Direct monitoring", "notext Enable direct"]
             if not direct:
                 lines.append("await monitor false false -22.0 dB")
@@ -161,21 +161,21 @@ async def desktop(record, *, interrupted=False):
             "await text Driver update required", "notext INPUT", "echo update",
             "await text Mixer already in use", "notext INPUT", "echo mixer",
             "await text Audio unavailable", "notext Test instruction", "echo unknown",
-            "await text Connected · Read only", "text INPUT", "text MONITOR", "text Monitor OFF UNMUTE",
+            "await text Connected · Read only", "text INPUT", "text MONITOR", "text Input monitoring OFF",
             "notext Beta", "hits desktop- 0", "hits panel- 0", "echo observing",
             "await text No Apollo connected", "notext Twin", "notext MUTE", "echo unplugged",
-            "await text System input unassigned", "notext Sound Settings", "echo selecting",
+            "await text System input unassigned", "text OS input Not selected OS output Apollo", "notext Sound Settings", "echo selecting",
             "await text System output above 100%", "echo above",
             *(["await text System input muted", "echo input-muted",
                "await text requires system input at 100%", "echo input-level",
                "await text System output muted", "echo output-muted",
                "await text requires system output at 100%", "echo output-level"] if record else []),
-            "await text Connected", "notext Direct monitoring", "text Monitor OFF", "text 48 kHz",
+            "await text Connected", "notext Direct monitoring", "text Input monitoring OFF", "text 48 kHz",
             "notext Sound Settings", "notext Beta",
-            *(["notext Desktop 70%"] if record else [
-                "echo ready", "await text App on muted output", "text Desktop 70%", "echo other-sink",
+            *(["notext OS output volume 70%"] if record else [
+                "text Control room", "echo ready", "await text App on muted output", "text OS output volume 70%", "echo other-sink",
                 "await text App on muted input", "echo other-source",
-                "await text OS input muted", "echo muted-source",
+                "await text OS input muted", "text OS output volume 70% − + UNMUTE", "echo muted-source",
                 "await text OS input at 0%", "echo zero-source",
                 "await text One OS input at 0%", "echo partial-source",
                 "await text One OS output at 0%", "echo partial-sink",
@@ -183,10 +183,10 @@ async def desktop(record, *, interrupted=False):
                 "await text L 100%", "text OS input", "text R 65%", "text App on muted output", "echo input-levels",
                 "await text OS input muted", "text Connected", "echo input-muted",
                 "await text OS input unassigned", "notext L 100%", "text Connected", "echo input-absent",
-                "await text L 90%", "text R 90%", "text Connected", "text Desktop 70% − + MUTE",
-                "click @295,524", "await text Desktop 70% − + UNMUTE",
-                "click @220,524", "await text Desktop 75% − + UNMUTE",
-                "click @295,524", "await text Desktop 75% − + MUTE",
+                "await text L 90%", "text R 90%", "text Connected", "text OS output volume 70% − + MUTE",
+                "click @295,524", "await text OS output volume 70% − + UNMUTE", "text OS output muted",
+                "click @220,524", "await text OS output volume 75% − + UNMUTE",
+                "click @295,524", "await text OS output volume 75% − + MUTE",
             ]),
             *([
                 "echo active", "await text Audio interrupted", "text MON UNMUTE",
@@ -265,7 +265,7 @@ async def desktop(record, *, interrupted=False):
                 for detail, step in (("source_muted", "muted-source"), ("source_zero", "zero-source"),
                                      ("source_partial", "partial-source"), ("sink_partial", "partial-sink"),
                                      ("source_unassigned", "unassigned-source")):
-                    await send("ready", volume=70, muted=False, detail=detail)
+                    await send("ready", volume=70, muted=step == "muted-source", detail=detail)
                     await expect(step)
                 for step, detail in [("input-levels", "other_sink"), ("input-muted", "source_muted"),
                                      ("input-absent", "source_unassigned")]:
@@ -308,7 +308,7 @@ async def runtime_console(*, desktop, bench):
     async with running(runtime=True, bench=bench, bench_inputs=bench) as (session, source, port):
         folder = session.path.parent
         script = folder / "controls.drive"
-        lines = ["await text Monitor OFF UNMUTE", "text Hardware knob", "text MON UNMUTE",
+        lines = ["await text Input monitoring OFF", "text Hardware knob", "text MON UNMUTE",
                  "text Stereo link OFF", "text Speakers / ALT Main"]
         if desktop and bench:
             # Even an explicitly supplied bench socket must not grant the
@@ -316,11 +316,11 @@ async def runtime_console(*, desktop, bench):
             lines += [
                 "hits panel- 0", "click @130,442", "drag @585,190 0 -45", "echo linking",
                 # Gain, focus and send status arrive on separate subscriptions.
-                "await text 41 dB", "await text Input 2", "await text Stereo link ON Monitor ON",
+                "await text 41 dB", "await text Input 2", "await text Stereo link ON Input monitoring ON",
                 "text Input 2", "notext Unavailable", "hits panel- 0",
-                "text Stereo link ON Monitor OFF", "text Stereo link ON Monitor ON",
+                "text Stereo link ON Input monitoring OFF", "text Stereo link ON Input monitoring ON",
                 "text 41 dB GAIN -12.0", "echo linked",
-                "await text Stereo link OFF Monitor ON", "text Stereo link ON Monitor OFF",
+                "await text Stereo link OFF Input monitoring ON", "text Stereo link ON Input monitoring OFF",
                 "text 41 dB", "notext Unavailable", "hits panel- 0",
             ]
         elif desktop:
@@ -369,10 +369,10 @@ async def runtime_console(*, desktop, bench):
                 # HP is at minimum without a restore grant. No LINE permission yet.
                 "drag @815,190 0 30", "drag @130,170 0 -30", "click @180,295",
                 "click @130,442", "text Checking readback", "hits panel- 0", "notext Device limit",
-                "await text Blue outlines", "text Monitor ON MUTE", "text Monitor OFF UNMUTE",
+                "await text Blue outlines", "text Input monitoring ON", "text Input monitoring OFF",
                 "text 38 dB Send 1 on", "text MIN Send 1 on",
-                "click @350,442", "await text Blue outlines", "notext Monitor OFF",
-                "text MIN Sends on", "click @130,442", "await text Blue outlines", "text Monitor OFF",
+                "click @350,442", "await text Blue outlines", "notext Input monitoring OFF",
+                "text MIN Sends on", "click @130,442", "await text Blue outlines", "text Input monitoring OFF",
                 "text MIN Send 2 on",
                 "click @560,375", "await monitor false false -INF", "await text Blue outlines",
                 # A healthy drag survives the former ten-second idle token refresh.
@@ -389,25 +389,25 @@ async def runtime_console(*, desktop, bench):
                 "wheel @585,190 -1 alt", "await monitor false false -INF",
                 # Disable the last direct send before enabling either effect.
                 "await text Blue outlines", "click @560,375", "await text Blue outlines",
-                "click @350,442", "await text Blue outlines", "notext Monitor ON",
+                "click @350,442", "await text Blue outlines", "notext Input monitoring ON",
                 "click @560,375", "await text Blue outlines", "hits panel- 2",
                 "wheel @585,190 1 alt", "await text Blue outlines",
                 "monitor false false -95.5 dB", "hits panel- 4",
                 # One effect at a time. Neither gesture can increase the level.
-                "click @705,376", "await text Blue outlines", "text Dim ON", "hits panel- 3",
+                "click @552,446", "await text Blue outlines", "text Dim ON", "hits panel- 3",
                 "text 38 dB DIM on", "text MIN DIM on",
-                "text Lower only", "click @840,376", "notext Checking", "text Mono OFF",
+                "text Lower only", "click @842,446", "notext Checking", "text Mono OFF",
                 "drag @585,190 0 -45", "notext Checking",
                 "wheel @585,190 1 alt", "notext Checking", "monitor false false -95.5 dB",
-                "click @705,376", "await text Blue outlines", "text Dim OFF", "hits panel- 4",
-                "notext Lower only", "click @840,376", "await text Blue outlines", "text Mono ON",
+                "click @552,446", "await text Blue outlines", "text Dim OFF", "hits panel- 4",
+                "notext Lower only", "click @842,446", "await text Blue outlines", "text Mono ON",
                 "text Lower only", "monitor false true -95.5 dB", "hits panel- 3",
                 # Mute, attenuate to minimum, then clear MONO to recover controls.
                 "click @560,375", "await text Blue outlines", "monitor true true -95.5 dB",
                 "hits panel- 2", "click @560,375", "notext Checking",
                 "wheel @585,190 -1 alt", "await text Blue outlines", "monitor true true -INF",
                 "hits panel- 1", "click @130,442", "notext Checking",
-                "click @840,376", "await text Blue outlines", "text Mono OFF",
+                "click @842,446", "await text Blue outlines", "text Mono OFF",
                 "monitor true false -INF", "hits panel- 3", "notext Verified on the panel",
                 # Selecting HP leaves MON mute available. Raising HP requires
                 # a physical ceiling, and sends cannot start above HP minimum.
@@ -469,8 +469,8 @@ async def runtime_console(*, desktop, bench):
                 "drag @350,170 0 45", "await text Blue outlines", "text 38 dB",
                 "click @180,295", "notext Checking", "text Mic pad OFF", "notext Mic pad ON",
                 "click @88,295", "notext Checking", "text Mic 48 V OFF", "notext Mic 48 V ON",
-                "click @705,376", "await text Blue outlines", "text Dim ON",
-                "click @840,376", "await text Blue outlines", "text Mono ON",
+                "click @552,446", "await text Blue outlines", "text Dim ON",
+                "click @842,446", "await text Blue outlines", "text Mono ON",
                 "notext Verified on the panel",
             ]
         script.write_text("\n".join(lines) + "\n")

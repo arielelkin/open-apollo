@@ -98,7 +98,7 @@ mod tests {
         keyboard.key(&hits, Tab, true);
         assert_eq!(keyboard.focus, Some(PanelControl::Link));
         keyboard.key(&hits, Tab, true);
-        assert_eq!(keyboard.focus, Some(PanelControl::Headphones));
+        assert_eq!(keyboard.focus, Some(PanelControl::Headphones(1)));
         assert!(keyboard.clear());
         assert!(keyboard.key(&hits, ArrowUp, false).is_empty());
     }

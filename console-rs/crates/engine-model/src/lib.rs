@@ -34,6 +34,8 @@ mod slots;
 mod surfaces;
 mod midi;
 mod correction;
+mod panel;
+pub use panel::{PanelOutput, PanelSurface};
 mod panel_monitor;
 pub use panel_monitor::PanelControl;
 mod desktop;
@@ -83,6 +85,7 @@ pub struct EngineMixer {
     store: Store,
     live_meters: bool,
     panel: PanelMode,
+    panel_surface: PanelSurface,
     panel_only: bool,
     monitor_client: Option<panel_monitor::Client>,
     desktop: Option<Desktop>,
@@ -112,7 +115,10 @@ pub struct EngineMixer {
 impl EngineMixer {
     /// A mixer over an existing store.
     pub fn new(store: Store) -> EngineMixer {
+        let mut panel_surface = PanelSurface::default();
+        panel_surface.refresh(&store);
         EngineMixer {
+            panel_surface,
             store,
             live_meters: true,
             panel: PanelMode::Normal,
@@ -182,14 +188,8 @@ impl EngineMixer {
     /// Only fields explicitly reported by the observer in this tree.
     /// A descriptor default is not evidence of a physical switch position.
     pub fn panel_value(&self, path: &str) -> Option<&Value> {
-        if !self.panel_live() {
-            return None;
-        }
-        let property = self.store.property(path)?;
-        if property.extra.get("panel_readback")?.as_bool() != Some(true) {
-            return None;
-        }
-        property.value.as_ref().filter(|v| !matches!(v, Value::Null))
+        if !self.panel_live() || !self.panel_reports(path) { return None; }
+        self.store.value(path).filter(|v| !matches!(v, Value::Null))
     }
 
     /// Like [`EngineMixer::connect`] with explicit connection options; `writes` opens the writer
@@ -227,11 +227,14 @@ impl EngineMixer {
         self.frame_time.set(Some(self.meter_epoch.elapsed().as_secs_f64()));
         let engine = self.store.drain();
         let previous = self.panel;
+        if self.panel_only {
+            self.panel_surface.refresh(&self.store);
+        }
         if self.panel_observer() {
             // A wedged observer can leave its TCP connection open indefinitely.
             self.panel = if self.store.status() == &ua_engine::Status::Live
                 && self.bool_at("/devices/0/DeviceOnline") == Some(true)
-                && self.panel_monitor_ready()
+                && self.panel_ready()
                 && self.store.meters().last_panel_progress().is_some_and(|t| t.elapsed() < PANEL_TIMEOUT)
             {
                 PanelMode::Live
@@ -350,18 +353,6 @@ impl EngineMixer {
 
     fn panel_observer(&self) -> bool {
         self.bool_at("/devices/0/PanelReadOnly") == Some(true)
-    }
-
-    // Missing monitor values must never look like the knob is at minimum
-    // or the mute switch is clear. Only the isolated observer promises these.
-    fn panel_monitor_ready(&self) -> bool {
-        self.store.topology().monitor.as_ref().is_some_and(|m| {
-            self.f64_at(&m.level_db()).is_some_and(|db| (-96.0..=0.0).contains(&db))
-                && self.f64_at(&m.level()).is_some_and(|v| (0.0..=1.0).contains(&v))
-                && self.bool_at(&m.mute()).is_some()
-                && self.bool_at(&m.mono()).is_some()
-                && self.bool_at(&m.dim()).is_some()
-        })
     }
 
     fn bool_at(&self, path: &str) -> Option<bool> {

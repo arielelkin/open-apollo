@@ -27,8 +27,11 @@ pub fn status(s: &Desktop, live: bool) -> &'static str {
         "starting" => "Starting audio…",
         "select" => "Audio routing",
         "ready" if live => match s.detail() {
+            Some("sink_above") => "OS output above 100%",
             Some("other_sink") => "App on muted output",
             Some("other_source") => "App on muted input",
+            _ if s.volume().is_some_and(|(_, muted)| muted)
+                && (s.input().is_some() || s.detail().is_none()) => "OS output muted",
             Some("sink_partial") => "One OS output at 0%",
             // Older owners report input state only in the header.
             _ if s.input().is_some() => "Connected",
@@ -61,13 +64,28 @@ pub fn status(s: &Desktop, live: bool) -> &'static str {
     }
 }
 
-pub fn header(ui: &mut Ui, s: &Desktop) {
+pub fn header(ui: &mut Ui, s: &Desktop, width: f32) {
     let tint = if matches!(s.phase(), "ready" | "observer") { GREEN } else { DIM };
-    if let Some(rate) = s.sample_rate() {
-        label(ui, Rect::new(609.0, 22.0, 119.0, 34.0),
-              &format!("{} kHz", rate as f64 / 1000.0), 14.0, DIM, Align::Right);
+    if matches!(s.phase(), "select" | "ready") {
+        let (input, output) = s.default_routes();
+        for (x, label_text, selected) in [(0.0, "OS input", input), (160.0, "OS output", output)] {
+            let x = width * 0.5 - 108.0 + x;
+            let (value, color) = match selected {
+                Some(true) => ("Apollo", GREEN),
+                Some(false) => ("Not selected", DIM),
+                None => ("—", DIM),
+            };
+            ui.fill(Rect::new(x, 20.0, 1.0, 38.0), LINE);
+            label(ui, Rect::new(x + 18.0, 14.0, 136.0, 23.0), label_text, 12.0, DIM, Align::Left);
+            label(ui, Rect::new(x + 18.0, 35.0, 136.0, 28.0), value, 16.0, color, Align::Left);
+        }
     }
-    label(ui, Rect::new(735.0, 22.0, 197.0, 34.0), status(s, true), 16.0, tint, Align::Right);
+    let right = width - 270.0;
+    if let Some(rate) = s.sample_rate() {
+        label(ui, Rect::new(right, 14.0, 242.0, 23.0),
+              &format!("{} kHz", rate as f64 / 1000.0), 12.0, DIM, Align::Right);
+    }
+    label(ui, Rect::new(right, 35.0, 242.0, 28.0), status(s, true), 16.0, tint, Align::Right);
 }
 
 pub fn readout(ui: &mut Ui, s: &Desktop, hardware: &str) {
@@ -127,15 +145,16 @@ pub fn transport(ui: &mut Ui, s: &Desktop, live: bool) {
     } else if s.recording() && s.phase() == "ready" {
         label(ui, r(28.0, 520.0), "Recording mode", 15.0, DIM, Align::Left);
     } else if let Some((level, muted)) = s.volume().filter(|_| s.phase() == "ready") {
-        label(ui, r(28.0, 124.0), &format!("Desktop {level}%"), 14.0, TEXT, Align::Left);
+        label(ui, Rect::new(28.0, 500.0, 132.0, 22.0), "OS output volume", 12.0, DIM, Align::Left);
+        label(ui, Rect::new(28.0, 522.0, 132.0, 25.0), &format!("{level}%"), 17.0, TEXT, Align::Left);
         // Desktop mute is independent of panel telemetry. Allow silencing
         // during a gap without offering a level increase or unmute.
         if live {
-            button(ui, s, r(140.0, 41.0), "down", "−");
-            button(ui, s, r(186.0, 41.0), "up", "+");
+            button(ui, s, r(163.0, 41.0), "down", "−");
+            button(ui, s, r(209.0, 41.0), "up", "+");
         }
         let id = (live || !muted).then(|| desktop_action(s, if muted { "unmute" } else { "mute" }));
-        mute_button(ui, r(232.0, 116.0), 0.0, Some(muted), id);
+        mute_button(ui, r(255.0, 93.0), 0.0, Some(muted), id);
     }
 
     if matches!(s.phase(), "ready" | "select") {

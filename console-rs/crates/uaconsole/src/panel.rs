@@ -2,10 +2,10 @@
 //! mixer model and headless driver as the full Console, with no artwork.
 use std::sync::Arc;
 
-use engine_model::{EngineMixer, PanelControl};
+use engine_model::{EngineMixer, PanelControl, PanelOutput, PanelSurface};
 use houston::{Appearance, ImageCache, Rect, Resources, Rgba};
 use rack::{Align, Assets, HitKind, MixerModel, Ui, ViewState, WindowLayout};
-use ua_engine::{MeterReading, Value, tapers};
+use ua_engine::{InputStrip, MeterReading, Value, tapers};
 
 use crate::overlay::{OverlayStack, PlaceholderHook};
 mod cache;
@@ -13,6 +13,7 @@ mod desktop;
 mod keyboard;
 mod knob;
 mod meters;
+mod outputs;
 pub(crate) use cache::{PanelBase, PanelCache};
 pub use keyboard::Keyboard;
 pub use meters::Meters;
@@ -60,9 +61,23 @@ pub fn overlays(assets: &Assets, model: &dyn MixerModel) -> OverlayStack {
     }
 }
 
-pub fn layout() -> WindowLayout {
+const INPUT_WIDTH: f32 = 220.0;
+const OUTPUT_WIDTH: f32 = 232.0;
+
+fn output_width(panel: &PanelSurface) -> f32 {
+    // The control room needs room for its three switches and two status fields.
+    let switches = panel.outputs.iter().filter(|o| o.switches).count();
+    let rows = switches.max(usize::from(panel.talkback || panel.alt));
+    panel.outputs.len().max(2 * rows) as f32 * OUTPUT_WIDTH
+}
+
+fn body_width(panel: &PanelSurface) -> f32 {
+    panel.inputs.len() as f32 * INPUT_WIDTH + output_width(panel)
+}
+
+pub fn layout(panel: &PanelSurface) -> WindowLayout {
     let mut l = WindowLayout::new(&ViewState::default(), 0, 0);
-    l.width = WIDTH;
+    l.width = WIDTH.max(body_width(panel) + 56.0);
     l.height = HEIGHT;
     l
 }
@@ -72,7 +87,8 @@ fn label(ui: &mut Ui, r: Rect, text: &str, size: f32, color: Rgba, align: Align)
     ui.text(text, style, r, align);
 }
 
-fn meter(ui: &mut Ui, x: f32, y: f32, w: f32, r: MeterReading) {
+fn meter(ui: &mut Ui, area: Rect, r: MeterReading) {
+    let Rect { x, y, w, h } = area;
     // The observer also clears missing readings to the meter floor.
     // Avoid claiming that a missing reading proves silence.
     let text = if r.clip {
@@ -87,9 +103,9 @@ fn meter(ui: &mut Ui, x: f32, y: f32, w: f32, r: MeterReading) {
         let db = -60.0 + 60.0 * (i + 1) as f32 / n as f32;
         let color = if db > -1.0 { RED } else if db > -12.0 { AMBER } else { GREEN };
         let lit = r.level_db >= db || (r.peak_db >= db && r.peak_db < db + 60.0 / n as f32);
-        ui.fill(Rect::new(x + 5.0 * i as f32, y + 3.0, 3.0, 18.0), if lit { color } else { LINE });
+        ui.fill(Rect::new(x + 5.0 * i as f32, y + 3.0, 3.0, h - 6.0), if lit { color } else { LINE });
     }
-    label(ui, Rect::new(x + w - 56.0, y, 56.0, 24.0), &text, 14.0,
+    label(ui, Rect::new(x + w - 56.0, y, 56.0, h), &text, 14.0,
           if r.clip { RED } else { TEXT }, Align::Right);
 }
 
@@ -152,58 +168,116 @@ fn mic_flag(ui: &mut Ui, r: Rect, name: &str, state: Option<bool>, on: Rgba) {
 }
 
 fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
-             index: usize, x: f32, focus: bool, meters: &mut Meters) {
-    let store = mixer.store();
+             strip: &InputStrip, x: f32, focus: bool, meters: &mut Meters) {
+    let index = strip.index;
     let w = 178.0;
     ui.fill(Rect::new(x - 14.0, 78.0, w + 28.0, 406.0), CARD);
     if focus { ui.fill(Rect::new(x - 14.0, 78.0, w + 28.0, 3.0), GREEN); }
-    let title = format!("INPUT  {}", index + 1);
+    let title = format!("INPUT  {}", index.saturating_add(1));
     label(ui, Rect::new(x, 92.0, w, 24.0), &title, 12.0, if focus { GREEN } else { DIM }, Align::Left);
-    let channel = store.topology().all_inputs.iter().find(|s| s.index == index);
-    let Some((strip, p)) = channel.and_then(|s| Some((s, s.preamp.as_ref()?))) else {
-        meters.read(index, store, None);
-        label(ui, Rect::new(x, 155.0, w, 34.0), "Unavailable", 17.0, DIM, Align::Left);
-        return;
-    };
-    let source = match mixer.panel_value(&p.hi_z()).and_then(Value::as_bool) {
-        Some(true) => "HI-Z".into(),
-        None if p.has_hi_z => "—".into(),
+    let flag = |path: &str| mixer.panel_value(path).and_then(Value::as_bool);
+    let hiz = strip.preamp.as_ref().filter(|p| p.has_hi_z).map(|p| p.hi_z());
+    let source = match hiz.as_deref().map(flag) {
+        Some(Some(true)) => "HI-Z".into(),
+        Some(None) => "—".into(),
         _ => mixer.panel_value(&strip.io_type_path()).and_then(Value::as_str)
             .unwrap_or("—").to_uppercase(),
     };
-    let selector = Rect::new(x + 92.0, 88.0, w - 92.0, 32.0);
-    if let Some(id) = mixer.panel_control(PanelControl::MicLine(index)) {
-        control_face(ui, selector, true, BASE);
-        ui.hit(selector, id, HitKind::Tap);
+    if hiz.as_ref().is_some_and(|path| mixer.panel_reports(path)) || mixer.panel_reports(&strip.io_type_path()) {
+        let selector = Rect::new(x + 92.0, 88.0, w - 92.0, 32.0);
+        if let Some(id) = mixer.panel_control(PanelControl::MicLine(index)) {
+            control_face(ui, selector, true, BASE);
+            ui.hit(selector, id, HitKind::Tap);
+        }
+        label(ui, selector, &source, 16.0, TEXT, Align::Center);
     }
-    label(ui, selector, &source, 16.0, TEXT, Align::Center);
-    let gain = mixer.panel_value(&p.gain_db()).and_then(Value::as_f64);
-    knob::draw(ui, mixer, PanelControl::Gain(index), Rect::new(x + 33.0, 120.0, 112.0, 112.0), gain, focus);
-    meter(bars.unwrap_or(ui), x, 239.0, w, meters.read(index, store, strip.meters.first()));
-    let state = |path: String| mixer.panel_value(&path).and_then(Value::as_bool);
+    if let Some(p) = strip.preamp.as_ref().filter(|p| mixer.panel_reports(&p.gain_db())) {
+        let gain = mixer.panel_value(&p.gain_db()).and_then(Value::as_f64);
+        knob::draw(ui, mixer, PanelControl::Gain(index), Rect::new(x + 33.0, 120.0, 112.0, 112.0), gain, focus);
+    } else {
+        label(ui, Rect::new(x, 155.0, w, 34.0), &strip.name, 17.0, TEXT, Align::Center);
+    }
+    let meter_ui = bars.unwrap_or(ui);
+    for (i, path) in strip.meters.iter().filter(|m| mixer.panel_reports(&m.level())).enumerate() {
+        let (y, h) = if strip.is_stereo() { (234.0 + 21.0 * i as f32, 19.0) } else { (239.0, 24.0) };
+        meter(meter_ui, Rect::new(x, y, w, h), meters.read(mixer.store(), path));
+    }
     let cell = |i, j| Rect::new(x + 98.0 * i as f32, 277.0 + 43.0 * j as f32,
                                  if i == 0 { 92.0 } else { 80.0 }, 36.0);
-    if source == "MIC" {
-        switch(ui, cell(0, 0), "48 V", state(p.phantom()), AMBER, None);
-        switch(ui, cell(1, 0), "Pad", state(p.pad()), GREEN, mixer.panel_control(PanelControl::MicPad(index)));
-    } else {
-        mic_flag(ui, cell(0, 0), "Mic 48 V", state(p.phantom()), AMBER);
-        mic_flag(ui, cell(1, 0), "Mic pad", state(p.pad()), GREEN);
+    if let Some(p) = &strip.preamp {
+        if mixer.panel_reports(&p.phantom()) {
+            if source == "MIC" {
+                switch(ui, cell(0, 0), "48 V", flag(&p.phantom()), AMBER, None);
+            } else {
+                mic_flag(ui, cell(0, 0), "Mic 48 V", flag(&p.phantom()), AMBER);
+            }
+        }
+        if mixer.panel_reports(&p.pad()) {
+            if source == "MIC" {
+                switch(ui, cell(1, 0), "Pad", flag(&p.pad()), GREEN, mixer.panel_control(PanelControl::MicPad(index)));
+            } else {
+                mic_flag(ui, cell(1, 0), "Mic pad", flag(&p.pad()), GREEN);
+            }
+        }
+        if mixer.panel_reports(&p.low_cut()) {
+            switch(ui, cell(0, 1), "Low cut", flag(&p.low_cut()), GREEN, mixer.panel_control(PanelControl::LowCut(index)));
+        }
+        if mixer.panel_reports(&p.phase()) {
+            switch(ui, cell(1, 1), "Ø Inv", flag(&p.phase()), GREEN, mixer.panel_control(PanelControl::Phase(index)));
+        }
     }
-    switch(ui, cell(0, 1), "Low cut", state(p.low_cut()), GREEN, mixer.panel_control(PanelControl::LowCut(index)));
-    switch(ui, cell(1, 1), "Ø Inv", state(p.phase()), GREEN, mixer.panel_control(PanelControl::Phase(index)));
-    switch(ui, Rect::new(x, 363.0, w, 36.0), "Stereo link", state(strip.stereo()), GREEN,
-           mixer.panel_control(PanelControl::Link));
-    // Muting this send leaves the recording path alone.
-    let (state, color, muted) = match mixer.panel_input_monitor(index) {
-        Some("on") => ("ON", GREEN, Some(false)),
-        Some("off") => ("OFF", DIM, Some(true)),
-        Some("changing") => ("…", AMBER, None),
-        _ => ("—", DIM, None),
+    if mixer.panel_reports(&strip.stereo()) {
+        switch(ui, Rect::new(x, 363.0, w, 36.0), "Stereo link", flag(&strip.stereo()), GREEN,
+               strip.preamp.as_ref().and_then(|_| mixer.panel_control(PanelControl::Link)));
+    }
+    if !mixer.panel_reports(&format!("{}/DirectMonitor", strip.base)) { return; }
+    let active = match mixer.panel_input_monitor(index) {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
     };
-    label(ui, Rect::new(x, 422.0, 70.0, 22.0), "Monitor", 14.0, TEXT, Align::Left);
-    label(ui, Rect::new(x, 444.0, 70.0, 20.0), state, 12.0, color, Align::Left);
-    mute_button(ui, Rect::new(x, 422.0, w, 42.0), 78.0, muted, mixer.panel_input_action(index));
+    switch(ui, Rect::new(x, 422.0, w, 42.0), "Input monitoring", active, GREEN,
+           mixer.panel_input_action(index));
+}
+
+fn strips<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
+              panel: &PanelSurface, meters: &mut Meters) {
+    let focus_path = "/devices/0/FrontPanelFocus";
+    let focus = mixer.panel_value(focus_path).and_then(Value::as_str);
+    let selected = |base: &str| mixer.panel_value(&format!("{base}/SelectedOnFront")).and_then(Value::as_bool) == Some(true);
+    let mut target = None;
+    meters.begin(std::time::Instant::now());
+    let mut x = (layout(panel).width - body_width(panel)) * 0.5;
+    for strip in &panel.inputs {
+        let n = strip.index.saturating_add(1);
+        let active = if let Some(focus) = focus {
+            focus == format!("input{n}")
+        } else {
+            selected(&strip.base)
+        };
+        if active { target = Some(format!("Input {n}")); }
+        input(ui, bars.as_deref_mut(), mixer, strip, x + 14.0, active, meters);
+        x += INPUT_WIDTH;
+    }
+    let headphones = panel.headphones;
+    let output = panel.outputs.iter().find(|out| match (focus, out.knob) {
+        (Some("monitor"), Some(PanelControl::Level)) => true,
+        (Some("headphone"), Some(PanelControl::Headphones(_))) if headphones == 1 => true,
+        (Some(focus), Some(PanelControl::Headphones(n))) if focus == format!("headphone{n}") => true,
+        (Some("headphone"), Some(PanelControl::Headphones(_))) | (None, _) => selected(&out.base),
+        _ => false,
+    });
+    if let Some(out) = output { target = Some(outputs::title(out, headphones)); }
+    if mixer.panel_reports(focus_path) || target.is_some() {
+        let target = target.as_deref().unwrap_or("—");
+        let (r, align) = if mixer.desktop().is_some() {
+            (Rect::new(73.0, 42.0, 290.0, 21.0), Align::Left)
+        } else {
+            (Rect::new(414.0, 22.0, 226.0, 34.0), Align::Center)
+        };
+        label(ui, r, &format!("Hardware knob   {target}"), 14.0, DIM, align);
+    }
+    outputs::draw(ui, bars, mixer, panel, x, output.map(|o| o.base.as_str()), meters);
 }
 
 fn mark(ui: &mut Ui, x: f32, y: f32, scale: f32, color: Rgba) {
@@ -213,22 +287,22 @@ fn mark(ui: &mut Ui, x: f32, y: f32, scale: f32, color: Rgba) {
     }
 }
 
-pub fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &EngineMixer, meters: &mut Meters) {
-    ui.fill(Rect::new(0.0, 0.0, WIDTH, HEIGHT), BASE);
-    let store = mixer.store();
-    let mon = mixer.monitor();
+pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
+                panel: &PanelSurface, meters: &mut Meters) {
+    let width = layout(panel).width;
+    ui.fill(Rect::new(0.0, 0.0, width, HEIGHT), BASE);
     let session = mixer.desktop();
     // A listener on the local port alone does not identify this session.
     let live = session.is_none_or(|s| matches!(s.phase(),
         "observer" | "ready" | "select" | "finish" | "interrupt" | "stopping"))
-        && mixer.panel_live() && !mon.readout.is_empty() && mon.readout != "OFFLINE";
+        && mixer.panel_live();
     let control = mixer.panel_monitor_status();
     if !live {
         meters.reset();
         let state = session.map(|s| desktop::status(s, false))
             .or(control).unwrap_or("No Apollo connected");
-        mark(ui, WIDTH * 0.5 - 27.0, 241.0, 2.0, GREEN);
-        label(ui, Rect::new(28.0, 299.0, 904.0, 45.0), state, 23.0, TEXT, Align::Center);
+        mark(ui, width * 0.5 - 27.0, 241.0, 2.0, GREEN);
+        label(ui, Rect::new(28.0, 299.0, width - 56.0, 45.0), state, 23.0, TEXT, Align::Center);
         if let Some(s) = session {
             // Keep mute and orderly shutdown available during a session interruption.
             desktop::transport(ui, s, false);
@@ -236,79 +310,20 @@ pub fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &EngineMi
         return;
     }
     mark(ui, 28.0, 39.0, 1.0, GREEN);
-    let name = store.topology().device_name.as_deref().filter(|name| !name.is_empty())
+    let name = panel.name.as_deref().filter(|name| !name.is_empty())
         .unwrap_or("Open Apollo Console");
-    label(ui, Rect::new(73.0, 19.0, 340.0, 40.0), name, 23.0, TEXT, Align::Left);
+    let name_rect = if session.is_some() { Rect::new(73.0, 10.0, 290.0, 33.0) }
+                    else { Rect::new(73.0, 19.0, 340.0, 40.0) };
+    label(ui, name_rect, name, 23.0, TEXT, Align::Left);
     if let Some(s) = session {
-        desktop::header(ui, s);
+        desktop::header(ui, s, width);
     } else {
-        label(ui, Rect::new(684.0, 22.0, 246.0, 34.0),
+        label(ui, Rect::new(width - 276.0, 22.0, 246.0, 34.0),
               if mixer.panel_runtime() { "LIVE    /    LOCAL" }
               else if control.is_some() { "LIVE    /    SUPERVISED" } else { "LIVE    /    READ ONLY" },
               12.0, GREEN, Align::Right);
     }
-    let focus = mixer.panel_value("/devices/0/FrontPanelFocus").and_then(Value::as_str);
-    let target = match focus {
-        Some("input1") => "Input 1",
-        Some("input2") => "Input 2",
-        Some("monitor") => "Monitor",
-        Some("headphone") => "Headphones",
-        _ => "—",
-    };
-    label(ui, Rect::new(414.0, 22.0, 226.0, 34.0), &format!("Hardware knob   {target}"), 14.0, DIM, Align::Center);
-    meters.begin(std::time::Instant::now());
-    input(ui, bars.as_deref_mut(), mixer, 0, 42.0, focus == Some("input1"), meters);
-    input(ui, bars.as_deref_mut(), mixer, 1, 262.0, focus == Some("input2"), meters);
-    ui.fill(Rect::new(468.0, 78.0, 464.0, 406.0), CARD);
-    let hp = store.topology().headphones.first()
-        .and_then(|h| mixer.panel_value(&format!("{}/CRMonitorLevel", h.base)))
-        .and_then(Value::as_f64);
-    let Some(output) = &store.topology().monitor else {
-        meters.read(2, store, None);
-        meters.read(3, store, None);
-        return;
-    };
-    let level = mixer.panel_value(&output.level_db()).and_then(Value::as_f64);
-    for (x, title, kind, db, selected) in [
-        (468.0, "MONITOR  L / R", PanelControl::Level, level, focus == Some("monitor")),
-        (700.0, "HEADPHONES", PanelControl::Headphones, hp, focus == Some("headphone")),
-    ] {
-        if selected { ui.fill(Rect::new(x, 78.0, 232.0, 3.0), GREEN); }
-        label(ui, Rect::new(x, 92.0, 232.0, 24.0), title, 12.0, if selected { GREEN } else { DIM }, Align::Center);
-        knob::draw(ui, mixer, kind, Rect::new(x + 45.0, 120.0, 142.0, 142.0), db, selected);
-    }
-    ui.fill(Rect::new(700.0, 101.0, 1.0, 140.0), LINE);
-    // Both output knobs can have a keyboard focus ring down to y=265.
-    label(ui, Rect::new(602.0, 265.0, 196.0, 20.0), "MONITOR   ·   dBFS", 11.0, DIM, Align::Center);
-    for (i, side) in ["L", "R"].iter().enumerate() {
-        let y = 285.0 + i as f32 * 31.0;
-        label(ui, Rect::new(490.0, y, 25.0, 24.0), side, 12.0, DIM, Align::Left);
-        meter(bars.as_deref_mut().unwrap_or(ui), 516.0, y, 394.0, meters.read(i + 2, store, output.meters.get(i)));
-    }
-    let muted = match mixer.panel_value(&output.mute()) {
-        Some(Value::Bool(value)) => Some(*value),
-        _ => None,
-    };
-    label(ui, Rect::new(490.0, 350.0, 36.0, 49.0), "MON", 12.0, TEXT, Align::Left);
-    mute_button(ui, Rect::new(490.0, 350.0, 137.0, 49.0), 40.0, muted,
-                mixer.panel_control(PanelControl::Mute));
-    let state = |path: &str| mixer.panel_value(path).and_then(Value::as_bool);
-    switch(ui, Rect::new(635.0, 350.0, 133.0, 49.0), "Dim", state(&output.dim()), AMBER,
-           mixer.panel_control(PanelControl::Dim));
-    switch(ui, Rect::new(776.0, 350.0, 134.0, 49.0), "Mono", state(&output.mono()), GREEN,
-           mixer.panel_control(PanelControl::Mono));
-    switch(ui, Rect::new(490.0, 422.0, 205.0, 42.0), "Talkback", state("/TalkbackOn"), AMBER, None);
-    let alt = mixer.panel_value("/devices/0/AltMonSelection").and_then(Value::as_i64);
-    let speakers = match alt {
-        Some(0) => "Main".into(),
-        Some(n @ 1..=3) => format!("ALT {n}"),
-        _ => "—".into(),
-    };
-    let r = Rect::new(705.0, 422.0, 205.0, 42.0);
-    ui.fill(r, LINE);
-    ui.fill(r.inset(1.0, 1.0, 1.0, 1.0), BASE);
-    label(ui, Rect::new(715.0, r.y, 100.0, r.h), "Speakers / ALT", 13.0, TEXT, Align::Left);
-    label(ui, Rect::new(813.0, r.y, 86.0, r.h), &speakers, 13.0, DIM, Align::Right);
+    strips(ui, bars, mixer, panel, meters);
     if let Some(session) = mixer.desktop() {
         desktop::transport(ui, session, true);
         if session.phase() == "ready" && !session.recording() {
@@ -323,7 +338,7 @@ pub fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &EngineMi
             ui.hit(r, id, HitKind::Tap);
         }
     } else {
-        label(ui, Rect::new(28.0, 508.0, 904.0, 32.0),
+        label(ui, Rect::new(28.0, 508.0, width - 56.0, 32.0),
               "Meters in dBFS",
               14.0, DIM, Align::Left);
     }
@@ -333,6 +348,107 @@ pub fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &EngineMi
 mod tests {
     use super::*;
     use rack::{Control, ControlId, Draw};
+
+    #[test]
+    fn stereo_meters_fit_between_gain_and_switches() {
+        use ua_engine::{MeterPaths, Property, Snapshot, Store, Tree};
+        let assets = assets();
+        let mut tree = Tree::new();
+        tree.set_value("/devices/0/PanelReadOnly", true.into());
+        let mut report = Property::with_value(Value::Null);
+        report.extra.insert("panel_readback".into(), true.into());
+        let base = "/devices/0/inputs/0";
+        for key in ["preamps/0/Gain", "preamps/0/48V", "meters/0/MeterLevel", "meters/1/MeterLevel"] {
+            tree.set_property(&format!("{base}/{key}"), report.clone());
+        }
+        let mixer = EngineMixer::new(Store::from_snapshot(Snapshot::new(tree, Default::default())));
+        // A backend with a single gain for the pair. The Twin itself keeps
+        // the two physical preamp strips separate even while linked.
+        let mut strip = mixer.panel_surface().inputs[0].clone();
+        strip.right_index = Some(1);
+        strip.meters.push(MeterPaths::new(format!("{base}/meters/1")));
+        let mut ui = Ui::new(&assets);
+        let mut bars = Ui::new(&assets);
+        input(&mut ui, Some(&mut bars), &mixer, &strip, 42.0, false, &mut Meters::default());
+        let mut lanes = Vec::new();
+        for item in &bars.list.items {
+            let rect = match item {
+                Draw::Text { rect, .. } => { lanes.push(*rect); rect }
+                Draw::Fill { rect, .. } => rect,
+                _ => continue,
+            };
+            assert!(rect.y >= 232.0 && rect.max_y() <= 277.0, "{rect:?}");
+        }
+        assert_eq!(lanes.len(), 2);
+        assert!(lanes[0].max_y() <= lanes[1].y);
+    }
+
+    #[test]
+    fn strip_layout_tracks_physical_indices_and_individual_capabilities() {
+        use ua_engine::{Property, Snapshot, Store, Tree};
+
+        let assets = assets();
+        for (indices, monitor, headphones) in [
+            (&[0, 1][..], true, 1),
+            (&[0, 2, 4, 6, 8, 10, 12, 14][..], true, 2),
+            (&[4][..], false, 0),
+            (&[][..], true, 0),
+            (&[][..], false, 2),
+        ] {
+            let mut tree = Tree::new();
+            tree.set_value("/devices/0/PanelReadOnly", true.into());
+            let mut report = Property::with_value(Value::Null);
+            report.extra.insert("panel_readback".into(), true.into());
+            for &n in indices {
+                let base = format!("/devices/0/inputs/{n}");
+                tree.set_property(&format!("{base}/preamps/0/Gain"), report.clone());
+                tree.set_property(&format!("{base}/meters/0/MeterLevel"), report.clone());
+                tree.set_value(&format!("{base}/preamps/0/Phase"), true.into());
+                if n == 4 { tree.set_property(&format!("{base}/preamps/0/LowCut"), report.clone()); }
+            }
+            if monitor {
+                tree.set_value("/devices/0/outputs/21/CRMonitorLevelTapered", 0.5.into());
+                for key in ["CRMonitorLevel", "Mute", "meters/0/MeterLevel", "meters/1/MeterLevel"] {
+                    tree.set_property(&format!("/devices/0/outputs/21/{key}"), report.clone());
+                }
+            }
+            for n in 0..headphones {
+                let base = format!("/devices/0/outputs/{}", 22 + n);
+                tree.set_value(&format!("{base}/IOType"), "Headphone".into());
+                tree.set_property(&format!("{base}/CRMonitorLevel"), report.clone());
+            }
+            let mixer = EngineMixer::new(Store::from_snapshot(Snapshot::new(tree, Default::default())));
+            let panel = mixer.panel_surface();
+            let width = layout(panel).size().0;
+            let mut ui = Ui::new(&assets);
+            strips(&mut ui, None, &mixer, panel, &mut Meters::default());
+            assert!(ui.hits.is_empty());
+            let mut titles = Vec::new();
+            let mut knobs = Vec::new();
+            for draw in &ui.list.items {
+                let rect = match draw {
+                    Draw::Text { text, rect, .. } => { titles.push(text.as_str()); rect }
+                    Draw::Image { dst, .. } => { knobs.push(*dst); dst }
+                    Draw::Fill { rect, .. } => rect,
+                    _ => continue,
+                };
+                assert!(rect.x >= 0.0 && rect.max_x() <= width && rect.max_y() <= HEIGHT, "{rect:?}");
+            }
+            assert_eq!(knobs.len(), indices.len() + headphones + usize::from(monitor));
+            assert!(knobs.windows(2).all(|p| p[0].max_x() <= p[1].x));
+            for n in indices { assert!(titles.contains(&format!("INPUT  {}", n + 1).as_str())); }
+            assert_eq!(titles.contains(&"MONITOR  L / R"), monitor);
+            assert_eq!(titles.contains(&"HEADPHONES 2"), headphones == 2);
+            assert_eq!(titles.contains(&"Low cut"), indices.contains(&4));
+            for absent in ["Ø Inv", "Stereo link", "Talkback", "Dim", "Mono", "Speakers / ALT"] {
+                assert!(!titles.contains(&absent));
+            }
+            if indices.len() == 2 {
+                assert_eq!(width, 960.0);
+                assert_eq!(knobs.iter().map(|r| r.x).collect::<Vec<_>>(), [75.0, 295.0, 513.0, 745.0]);
+            }
+        }
+    }
 
     #[test]
     fn mute_title_and_red_fill_follow_readback_even_when_read_only() {

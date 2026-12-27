@@ -8,8 +8,27 @@ use rack::{Action, Control, ControlId};
 
 use crate::EngineMixer;
 
-mod controls;
-pub use controls::PanelControl;
+mod twin_mkii;
+use twin_mkii::parse;
+
+/// A control on the panel. Availability and the wire representation are
+/// supplied by the device backend, independently of display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelControl {
+    Level,
+    Mute,
+    Direct(usize),
+    /// Physical output number from HeadphoneOutput, starting at one.
+    Headphones(usize),
+    Dim,
+    Mono,
+    Gain(usize),
+    LowCut(usize),
+    Phase(usize),
+    MicLine(usize),
+    MicPad(usize),
+    Link,
+}
 
 const OFFER: &str = "/devices/0/PanelMonitorOffer";
 const LIMIT: Duration = Duration::from_secs(13);
@@ -22,35 +41,6 @@ struct Offer {
     label: &'static str,
     input: Option<usize>,
     runtime: Option<(PanelControl, u8)>,
-}
-
-fn parse(message: &str, current: (u8, bool)) -> Option<Offer> {
-    let (nonce, values) = message.split_once(' ')?;
-    if nonce.len() != 32 || !nonce.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
-        return None;
-    }
-    // The local supervisor offers one exact change. Switching direct
-    // monitoring never changes MON and requires mute at minimum.
-    let parked = (0, true);
-    let (old, target, control, label, input) = match values {
-        "direct 1 on" => (parked, parked, Control::DirectMonitor(true), "Input 1 monitor", Some(0)),
-        "direct 2 on" => (parked, parked, Control::DirectMonitor(true), "Input 2 monitor", Some(1)),
-        "direct 1 off" => (parked, parked, Control::DirectMonitor(false), "Input 1 monitor", Some(0)),
-        "direct 2 off" => (parked, parked, Control::DirectMonitor(false), "Input 2 monitor", Some(1)),
-        "148 0 136 0" => ((148, false), (136, false), Control::MonitorLevel, "Set MON to −28 dB", None),
-        "136 0 136 1" => ((136, false), (136, true), Control::MonitorMute, "Mute MON", None),
-        "136 1 136 0" => ((136, true), (136, false), Control::MonitorMute, "Unmute MON", None),
-        "136 0 148 0" => ((136, false), (148, false), Control::MonitorLevel, "Restore MON to −22 dB", None),
-        _ => return None,
-    };
-    (current == old).then(|| Offer {
-        message: message.to_owned(),
-        id: ControlId { strip: format!("panel-{nonce}").into(), control },
-        target,
-        label,
-        input,
-        runtime: None,
-    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,19 +146,15 @@ impl EngineMixer {
         let m = self.store.topology().monitor.as_ref()?;
         let ua_engine::Value::Number(db) = self.panel_value(&m.level_db())? else { return None };
         let ua_engine::Value::Bool(mute) = self.panel_value(&m.mute())? else { return None };
-        Some((controls::raw(*db)?, *mute))
+        Some((twin_mkii::raw(*db)?, *mute))
     }
 
     fn current_offer(&self) -> Option<Offer> {
         let client = self.monitor_client.as_ref()?;
-        if self.desktop.is_some() || self.runtime_property().is_some() || client.pending.is_some() || client.failed || client.ended {
+        if self.desktop.is_some() || client.pending.is_some() || client.failed || client.ended {
             return None;
         }
-        let property = self.store.property(OFFER)?;
-        if property.extra.get("panel_control")?.as_bool() != Some(true) {
-            return None;
-        }
-        let text = property.value.as_ref()?.as_str()?;
+        let text = self.twin_grant(OFFER)?;
         if client.verified.as_ref().is_some_and(|o| o.message == text) {
             return None;
         }
@@ -197,9 +183,7 @@ impl EngineMixer {
     }
 
     fn monitor_capable(&self) -> bool {
-        self.runtime_property().is_some() || self.store.property(OFFER)
-            .and_then(|p| p.extra.get("panel_control"))
-            .and_then(|v| v.as_bool()) == Some(true)
+        self.runtime_property().is_some() || self.twin_grant(OFFER).is_some()
     }
 
     pub fn panel_runtime(&self) -> bool {

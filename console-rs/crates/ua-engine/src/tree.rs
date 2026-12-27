@@ -237,6 +237,12 @@ impl Tree {
             .collect()
     }
 
+    /// The observer reports this property, even if its current reading is
+    /// temporarily unavailable. Ordinary descriptor values are not telemetry.
+    pub fn panel_reports(&self, path: &str) -> bool {
+        self.property(path).and_then(|p| p.extra.get("panel_readback")).and_then(Json::as_bool) == Some(true)
+    }
+
     pub fn has_property(&self, path: &str) -> bool {
         self.property(path).is_some()
     }
