@@ -38,6 +38,20 @@ int main(int argc, char **argv)
     if (argc != 2 || !getuid() || !path || strncmp(path, "/tmp/oa-stereo-", 15) ||
         !getenv("JACK_NO_START_SERVER") || access("link-test-only", F_OK))
         return 2;
+    if (!strcmp(argv[1], "physical")) {
+        /* Ardour auto-connects Master to physical JACK outputs. */
+        jack_client_t *sink = jack_client_open("qa_sink", JackNoStartServer | JackUseExactName, NULL);
+        if (!sink) return 3;
+        for (int i = 0; i < 2; i++)
+            if (!jack_port_register(sink, i ? "R" : "L", JACK_DEFAULT_AUDIO_TYPE,
+                                    JackPortIsInput | JackPortIsPhysical | JackPortIsTerminal, 0))
+                return 4;
+        if (jack_activate(sink)) return 5;
+        puts("ready");
+        fflush(stdout);
+        getchar();
+        return jack_client_close(sink);
+    }
     reference = !strcmp(argv[1], "reference");
     if (!reference && strcmp(argv[1], "silent")) return 2;
     jack_client_t *c = NULL;

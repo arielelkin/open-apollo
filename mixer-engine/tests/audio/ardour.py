@@ -11,6 +11,7 @@ import subprocess as sp
 import sys
 import tempfile
 
+import jack_graph
 import run
 from run import CLI, ENGINE, HERE, RATE, audio
 
@@ -33,6 +34,8 @@ async def exercise(root, jack, prefix=None):
     # Exercise RESET, staged START and the mapped bus image under late
     # capture wakeups. No system devices or kernel module are involved.
     run.build(root, worker_lag=512)
+    if prefix:
+        jack_graph.build(root, jack, prefix / "include")
     (root / "batch-capture").touch()
     (root / "late-playback").touch()
     ready = asyncio.Event()
@@ -47,6 +50,7 @@ async def exercise(root, jack, prefix=None):
     task = asyncio.create_task(audio.serve(root, lambda: run.DRIVER_PCM, lambda: None,
                                           lambda path: ready.set(), plugins=root,
                                           pipewire_prefix=prefix))
+    physical = None
     try:
         await asyncio.wait_for(ready.wait(), 10)
         env = dict(run.client_env(root), LANG="C")
@@ -62,11 +66,16 @@ async def exercise(root, jack, prefix=None):
             settings = profile / "ardour8"
             settings.mkdir(parents=True)
             shutil.copyfile(ENGINE / "ardour/fixed-rate.xml", settings / "config")
+            # Give Ardour a competing physical output, as on a laptop.
+            physical = await asyncio.create_subprocess_exec(
+                sys.executable, "-B", CLI, "audio", *options, root, root / "links", "physical",
+                env=env, cwd=root, stdin=sp.PIPE, stdout=sp.PIPE)
+            assert await asyncio.wait_for(physical.stdout.readline(), 4) == b"ready\n"
         output = root / "monitor.raw"
         for action in ("record", "replay"):
             cmd = [sys.executable, "-B", CLI, "audio", *options, root, "stdbuf", "-oL",
                    os.environ.get("ARDOUR_LUA", "ardour8-lua"), "-X", HERE / "ardour.lua",
-                   root, action, ENGINE / "ardour/open_apollo_stereo.lua"]
+                   root, action, ENGINE / "ardour/open_apollo_stereo.lua", "physical" if physical else "virtual"]
             app = await asyncio.create_subprocess_exec(*cmd, env=env, cwd=root,
                                                        stdin=sp.DEVNULL, stdout=sp.PIPE)
             try:
@@ -76,6 +85,7 @@ async def exercise(root, jack, prefix=None):
                     app.kill()
                     await app.wait()
             assert not task.done()
+            assert physical is None or physical.returncode is None
             if action == "record":
                 data = await asyncio.to_thread(output.read_bytes)
                 assert data.count(0) == len(data), "unexpected software monitoring"
@@ -85,9 +95,18 @@ async def exercise(root, jack, prefix=None):
         run.lifecycle(root, True)
         assert take == await asyncio.to_thread(read_take, root)
     finally:
+        if physical is not None and physical.returncode is None:
+            physical.stdin.close()
+            try:
+                await asyncio.wait_for(physical.wait(), 4)
+            except asyncio.TimeoutError:
+                physical.kill()
+                await physical.wait()
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+    if physical is not None:
+        assert physical.returncode == 0, "Competing JACK output did not close cleanly"
     # Read after reaping the writer. A final interrupted idle write
     # can end mid-frame, but even those trailing bytes must be zero.
     raw = output.read_bytes()
@@ -110,8 +129,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     jack = pipewire_jack(args.jack_dir)
     if args.pipewire_prefix:
-        import jack_graph
         with tempfile.TemporaryDirectory(prefix="oa-stereo-", dir="/tmp") as work:
             asyncio.run(jack_graph.exercise(Path(work), jack, args.pipewire_prefix))
-    with tempfile.TemporaryDirectory(prefix="oa-ardour-", dir="/tmp") as work:
+    with tempfile.TemporaryDirectory(prefix="oa-stereo-", dir="/tmp") as work:
         asyncio.run(exercise(Path(work), jack, args.pipewire_prefix))

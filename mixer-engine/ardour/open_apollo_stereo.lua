@@ -2,7 +2,7 @@
 ardour {
     ["type"] = "SessionInit",
     name = "Open Apollo stereo",
-    description = [[Route a new 48 kHz JACK session from LINE 1/2 through a stereo track to the master and MON L/R. Works with the desktop or private stereo devices.]]
+    description = [[Route a new 48 kHz JACK session from LINE 1/2 through a stereo track to the master and MON L/R. Check Ardour's separate metronome and audition outputs before use.]]
 }
 
 function factory () return function ()
@@ -44,7 +44,6 @@ function factory () return function ()
     end
     assert (monitor:get_value() == disk, "Could not select disk monitoring")
 
-    local _, ports = engine:get_backend_ports ("", ARDOUR.DataType("audio"), 0, C.StringVector())
     local function patch (port, target)
         -- Ardour can connect a new track to Master on its auto-connect
         -- thread. Keep that link. An empty port is not a required step.
@@ -52,12 +51,18 @@ function factory () return function ()
             if port:connected() then port:disconnect_all() end
             port:connect(target)
         end
-        -- A correct link beside an old hardware route is not sufficient.
-        local count = 0
-        for peer in ports[4]:iter() do
-            if port:connected_to(peer) then count = count + 1 end
+        -- PipeWire can report the old physical link briefly after a change.
+        -- Wait for the exclusive route without issuing the edit a second time.
+        for i = 1, 100 do
+            local _, ports = engine:get_backend_ports ("", ARDOUR.DataType("audio"), 0, C.StringVector())
+            local count = 0
+            for peer in ports[4]:iter() do
+                if port:connected_to(peer) then count = count + 1 end
+            end
+            if count == 1 and port:connected_to(target) then return end
+            ARDOUR.LuaAPI.usleep (10000)
         end
-        assert (count == 1 and port:connected_to(target), "Check routing for " .. port:name())
+        error ("Check routing for " .. port:name())
     end
     for i, side in ipairs(sides) do
         patch (track:input():nth(i-1), source .. side)

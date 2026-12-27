@@ -412,6 +412,11 @@ It replaces the new track and master output auto-connections. It leaves
 other sessions and global monitoring preferences alone. Disk monitoring
 does not control the Apollo's internal input mix.
 
+Ardour routes the metronome and audition preview separately from Master.
+Before using either, check its destination in Ardour's routing grid.
+On reopen Ardour 8 can reconnect the metronome to a built-in output
+even when Master still feeds only MON L/R.
+
 With the desktop devices selected and PipeWire providing the system JACK
 library, use the normal Ardour icon. Close Ardour first and install
 `mixer-engine/ardour/open_apollo_stereo.lua` in the normal Ardour 8
@@ -459,6 +464,9 @@ binutils to check the library's dependencies. It needs Ardour 8 with
 its Lua command-line host (`ardour8-lua` or set `ARDOUR_LUA`). It records
 a known stereo signal on simulated PCMs, reopens the project in another
 process and matches the saved audio and the ten-channel playback stream.
+The `--pipewire-prefix` variant also starts a simulated physical JACK
+output. It checks that Master starts there, then routes exclusively to
+MON L/R both after applying the template and after reopening the take.
 
 ```sh
 python3 mixer-engine/tests/audio/ardour.py "$JACK_DIR"

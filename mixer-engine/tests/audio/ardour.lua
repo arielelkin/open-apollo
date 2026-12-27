@@ -5,6 +5,11 @@ local dir, action, template = arg[1], arg[2], arg[3]
 assert (AudioEngine:set_backend("JACK", "Ardour", ""))
 if action == "record" then
     assert (create_session(dir .. "/Twin", "Twin", 48000))
+    if arg[4] == "physical" then
+        -- Reproduce Ardour's initial Master route to another audio device.
+        local outputs = Session:master_out():output()
+        assert (outputs:nth(0):connected_to("qa_sink:L") and outputs:nth(1):connected_to("qa_sink:R"))
+    end
     function ardour(meta) assert (meta.type == "SessionInit") end
     dofile (template)
     factory()()
