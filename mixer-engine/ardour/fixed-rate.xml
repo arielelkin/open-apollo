@@ -4,5 +4,6 @@
 <Ardour>
   <Config>
     <Option name="port-resampler-quality" value="0"/>
+    <Option name="monitoring-model" value="ExternalMonitoring"/>
   </Config>
 </Ardour>

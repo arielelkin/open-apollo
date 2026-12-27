@@ -32,17 +32,25 @@ function factory () return function ()
 
     local track = Session:new_audio_track (2, 2, nil, 1, "LINE 1-2",
         ARDOUR.PresentationInfo.max_order, ARDOUR.TrackMode.Normal, false):front()
-    -- The hardware may already be monitoring LINE. Do not mix in a delayed copy.
+    -- With external monitoring, Auto silences the track during capture
+    -- and replays the take from disk. Forcing Disk during capture can
+    -- expose part of the new take during Ardour 8's transport stop fade.
+    -- Keep software input monitoring off in other profiles too.
     local monitor = track:monitoring_control()
-    local disk = ARDOUR.MonitorChoice.MonitorDisk
-    monitor:set_value (disk, PBD.GroupControlDisposition.NoGroup)
+    local choice = ARDOUR.MonitorChoice.MonitorDisk
+    if ARDOUR.config():get_monitoring_model() == ARDOUR.MonitorModel.ExternalMonitoring
+        and Session:cfg():get_session_monitoring() == ARDOUR.MonitorChoice.MonitorAuto
+        and Session:cfg():get_record_mode() ~= ARDOUR.RecordMode.RecSoundOnSound then
+        choice = ARDOUR.MonitorChoice.MonitorAuto
+    end
+    monitor:set_value (choice, PBD.GroupControlDisposition.NoGroup)
     -- Ardour applies the change in its process thread. Saving immediately
     -- can persist the previous setting even when the next block succeeds.
     for i = 1, 100 do
-        if monitor:get_value() == disk then break end
+        if monitor:get_value() == choice then break end
         ARDOUR.LuaAPI.usleep (10000)
     end
-    assert (monitor:get_value() == disk, "Could not select disk monitoring")
+    assert (monitor:get_value() == choice, "Could not set track monitoring")
 
     local function patch (port, target)
         -- Ardour can connect a new track to Master on its auto-connect

@@ -404,13 +404,27 @@ gate and independent analog verification.
 
 The optional **Open Apollo stereo** template creates one unarmed stereo
 track in a new 48 kHz Ardour session. It connects LINE 1/2 to the track,
-the track to the stereo master, and the master to MON L/R. It selects
-**Disk** monitoring to avoid playing a second copy of the live inputs.
+the track to the stereo master, and the master to MON L/R.
 It requires a stereo master without Ardour's optional monitor section,
 so the template cannot bypass that section's mute and dim controls.
 It replaces the new track and master output auto-connections. It leaves
-other sessions and global monitoring preferences alone. Disk monitoring
-does not control the Apollo's internal input mix.
+other sessions and global monitoring preferences alone.
+
+For recording without software monitoring, select **Preferences →
+Monitoring → Record monitoring handled by → Audio Hardware**. With the
+session on Auto and normal layered recording, the template leaves both
+**In** and **Disk** unselected. Ardour silences the track during capture
+and replays it from disk. The template chooses this once, at creation.
+Select **Disk** before switching to software monitoring or moving the
+session to another computer if you want to keep live input out of MON.
+Changing this preference can enable a live path on tracks set to Auto.
+This setting leaves the Apollo's own input sends alone.
+
+With software monitoring configured, forced session monitoring or
+sound-on-sound recording, the template requests **Disk** to avoid a second
+copy of the live input. In Ardour 8.4 with **Disk** forced we sometimes
+measured a fragment of the new take at Stop in a simulated session. Use the
+Audio Hardware and Auto combination above for a silent recording pass.
 
 Ardour routes the metronome and audition preview separately from Master.
 Before using either, check its destination in Ardour's routing grid.
@@ -447,7 +461,7 @@ python3 tools/oa-daemon-client.py audio "$DIR" pw-jack ardour
 ```
 
 Choose **New Session → Open Apollo stereo** and select JACK. Check
-that the LINE 1-2 strip shows **Disk** and that both channels are
+that **In** is unselected on LINE 1-2 and that both channels are
 connected before arming. Without the template, connect `oa_line` FL/FR
 to the track inputs and the master L/R to `oa_monitor` FL/FR manually.
 Check the actual links with

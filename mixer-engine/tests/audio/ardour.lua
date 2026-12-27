@@ -3,8 +3,10 @@
 -- that the saved routing also works in a different Ardour process.
 local dir, action, template = arg[1], arg[2], arg[3]
 assert (AudioEngine:set_backend("JACK", "Ardour", ""))
-if action == "record" then
-    assert (create_session(dir .. "/Twin", "Twin", 48000))
+local software = action == "software"
+if action == "record" or software then
+    local name = software and "Other" or "Twin"
+    assert (create_session(dir .. "/" .. name, name, 48000))
     if arg[4] == "physical" then
         -- Reproduce Ardour's initial Master route to another audio device.
         local outputs = Session:master_out():output()
@@ -25,18 +27,46 @@ for t in Session:get_tracks():iter() do track = t end
 local arm = track:rec_enable_control()
 sleep(1)
 assert (arm:get_value() == 0)
-assert (track:monitoring_control():get_value() == ARDOUR.MonitorChoice.MonitorDisk)
+assert (Session:cfg():get_use_transport_fades())
+assert (ARDOUR.RecordMode.RecSoundOnSound ~= nil)
+if software then
+    assert (ARDOUR.config():get_monitoring_model() == ARDOUR.MonitorModel.SoftwareMonitoring)
+    assert (track:monitoring_control():get_value() == ARDOUR.MonitorChoice.MonitorDisk)
+    assert (track:monitoring_state() == ARDOUR.MonitorState.MonitoringDisk)
+else
+    assert (ARDOUR.config():get_monitoring_model() == ARDOUR.MonitorModel.ExternalMonitoring)
+    assert (track:monitoring_control():get_value() == ARDOUR.MonitorChoice.MonitorAuto)
+end
 -- Check the live graph after auto-connect settles, including on reopen.
 -- An extra output can leave the audio at MON unchanged.
 local function exclusive (port, target)
     local _, links = Session:engine():get_connections ("Ardour:" .. port:name(), C.StringVector())
     assert (links[2]:size() == 1 and port:connected_to(target), "Unexpected routing for " .. port:name())
 end
-local master = Session:master_out()
-for i, side in ipairs({"FL", "FR"}) do
-    exclusive (track:input():nth(i-1), "Apollo Twin MkII LINE 1/2:capture_" .. side)
-    exclusive (track:output():nth(i-1), master:input():nth(i-1):name())
-    exclusive (master:output():nth(i-1), "Apollo Twin MkII MON L/R:playback_" .. side)
+local function check_routes ()
+    local master = Session:master_out()
+    for i, side in ipairs({"FL", "FR"}) do
+        exclusive (track:input():nth(i-1), "Apollo Twin MkII LINE 1/2:capture_" .. side)
+        exclusive (track:output():nth(i-1), master:input():nth(i-1):name())
+        exclusive (master:output():nth(i-1), "Apollo Twin MkII MON L/R:playback_" .. side)
+    end
+end
+-- Unlink live ports before the command-line host unregisters them.
+-- Leave the saved connections intact for the next process.
+local function finish ()
+    for i = 0, 1 do
+        track:input():nth(i):disconnect_all()
+        track:output():nth(i):disconnect_all()
+        Session:master_out():output():nth(i):disconnect_all()
+    end
+    sleep(1)
+    close_session()
+    print ("DONE " .. action)
+end
+check_routes()
+if software then
+    finish()
+    return
 end
 if action == "replay" then
     -- Prove that the saved routing respects the master mute. Any output
@@ -50,7 +80,7 @@ if action == "replay" then
     Session:request_roll(ARDOUR.TransportRequestSource.TRS_UI)
     sleep(2)
     assert (Session:transport_sample() > 48000)
-    Session:request_stop(false, false, ARDOUR.TransportRequestSource.TRS_UI)
+    Session:request_stop(false, true, ARDOUR.TransportRequestSource.TRS_UI)
     sleep(1)
     mute:set_value(0, PBD.GroupControlDisposition.NoGroup)
     sleep(1)
@@ -65,28 +95,24 @@ if action == "record" then
 end
 Session:request_roll(ARDOUR.TransportRequestSource.TRS_UI)
 sleep(1)
+check_routes()
 if action == "record" then
     assert (Session:actively_recording())
+    assert (track:monitoring_state() == ARDOUR.MonitorState.MonitoringSilence)
     print ("RECORDING")
     sleep(4)
 else
+    assert (track:monitoring_state() == ARDOUR.MonitorState.MonitoringDisk)
+    print ("PLAYING")
     sleep(6)
 end
-Session:request_stop(false, false, ARDOUR.TransportRequestSource.TRS_UI)
+Session:request_stop(false, true, ARDOUR.TransportRequestSource.TRS_UI)
 sleep(1)
+check_routes()
 if action == "record" then
     arm:set_value(0, PBD.GroupControlDisposition.NoGroup)
     sleep(1)
     Session:disable_record(false, true)
     assert (Session:save_state("") == 0)
 end
--- The command-line host can unregister JACK ports before unlinking them.
--- Leave the saved connections intact and release only the live links.
-for i = 0, 1 do
-    track:input():nth(i):disconnect_all()
-    track:output():nth(i):disconnect_all()
-    Session:master_out():output():nth(i):disconnect_all()
-end
-sleep(1)
-close_session()
-print ("DONE " .. action)
+finish()
