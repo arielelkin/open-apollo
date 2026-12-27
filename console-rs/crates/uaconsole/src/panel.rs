@@ -264,9 +264,10 @@ pub fn draw(ui: &mut Ui, mixer: &EngineMixer, meters: &mut Meters) {
         knob::draw(ui, mixer, kind, Rect::new(x + 45.0, 120.0, 142.0, 142.0), db, selected);
     }
     ui.fill(Rect::new(700.0, 101.0, 1.0, 140.0), LINE);
-    label(ui, Rect::new(602.0, 246.0, 196.0, 22.0), "MONITOR   ·   dBFS", 11.0, DIM, Align::Center);
+    // Both output knobs can have a keyboard focus ring down to y=265.
+    label(ui, Rect::new(602.0, 265.0, 196.0, 20.0), "MONITOR   ·   dBFS", 11.0, DIM, Align::Center);
     for (i, side) in ["L", "R"].iter().enumerate() {
-        let y = 273.0 + i as f32 * 33.0;
+        let y = 285.0 + i as f32 * 31.0;
         label(ui, Rect::new(490.0, y, 25.0, 24.0), side, 12.0, DIM, Align::Left);
         meter(ui, 516.0, y, 394.0, meters.read(i + 2, store, output.meters.get(i)));
     }

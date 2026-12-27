@@ -71,6 +71,8 @@ pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect
             Some(max) => (format!("Max {max} dB"), BLUE),
             None => ("GAIN".to_owned(), DIM),
         })
+    } else if kind == PanelControl::Level && mixer.panel_monitor_lower_only() {
+        Some(("Lower only".into(), BLUE))
     } else if kind == PanelControl::Headphones && db.is_some() {
         Some(if action.is_none() {
             ("Read only".into(), DIM)

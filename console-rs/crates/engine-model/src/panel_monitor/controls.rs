@@ -342,6 +342,12 @@ impl EngineMixer {
         })
     }
 
+    pub fn panel_monitor_lower_only(&self) -> bool {
+        self.runtime_control(Level).is_some_and(|c| {
+            c.attenuate_only || Level.drag(c.current, 1.0, None) == Some(c.current)
+        })
+    }
+
     /// Highest attainable level for the next adjustment, including the
     /// 6 dB step limit. The physical limit may be higher.
     pub fn panel_hp_raise_limit_db(&self) -> Option<f64> {
