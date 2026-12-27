@@ -452,10 +452,12 @@ stayed at 40 dB. The probe reported no control attempts or publications.
 The monitor level read −96 dB with mute off. Minimum and mute are
 separate states. No signal was played during this check.
 
-The CLI reports front-panel selection with `SelectedOnFront`. As in the
-engine map, headphone focus appears on CUE 1. The input pair's link is
-the first strip's `Stereo` property. The panel view also includes talkback
-and ALT selection. These mappings still need physical checks.
+The CLI marks the selected control with `SelectedOnFront`. It shows
+headphone focus on the HP output and hides the duplicate CUE 1 alias.
+Each input reports its own `Stereo` bit. When the front Hi-Z jack is
+active it takes precedence over the stored MIC or LINE source in the
+meter view. The panel view also includes talkback and ALT selection.
+These last two mappings still need physical checks.
 
 The four candidate digital lanes cover the analog inputs and MON pair.
 The CLI marks missing data unavailable. A blank Console meter can also mean

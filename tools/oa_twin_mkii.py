@@ -287,6 +287,10 @@ def panel_target(tree, args, hp_max=0, line_max=None, names=(), desktop3=False):
         raise ValueError("above -22 dB, only lowering MON or muting is available")
     if op in INPUTS:
         key = input_key(op, args.input)
+        # A missing MIC grant says nothing about the selected source.
+        # Only check a relay or preamp's prerequisites if it is offered.
+        if desktop3 and op != "direct" and key not in names:
+            raise ValueError(f"input {args.input} {op} unavailable here. Check the Twin's front panel")
         path = PAIR[args.input - 1] + "/" + INPUTS[op]
     else:
         key = op

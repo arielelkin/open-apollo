@@ -275,7 +275,10 @@ def meter_lines(rows, values, *, stored_mic=False, width=None):
             detail.append("Send " + direct_state(controls.get("DirectMonitor")))
         elif "DirectMonitor" in controls:
             detail.append("Monitor " + direct_state(controls["DirectMonitor"]))
-        if "IOType" in controls:
+        if stored_mic and controls.get("HiZ") is True:
+            # The front jack overrides the stored rear source on this Twin.
+            detail.append("Hi-Z")
+        elif "IOType" in controls:
             detail.append(label(controls["IOType"]))
         for key in ("Gain", "CRMonitorLevel"):
             if key in controls:

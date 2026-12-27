@@ -399,6 +399,19 @@ def test_meter_view_shows_one_mono_channel_and_actual_switch_states(client):
             assert "Mic 48V OFF  Mic Pad ON" in text
 
 
+@pytest.mark.parametrize("stored", ["Mic", "Line"])
+def test_twin_meter_prefers_the_active_front_jack(client, stored):
+    base = "/devices/0/inputs/0"
+    values = {base + "/IOType/value": stored, base + "/preamps/0/HiZ/value": True,
+              base + "/preamps/0/48V/value": False}
+    rows = [(base, "Analog 1", list(values))]
+    text = list(client.meter_lines(rows, values, stored_mic=True))
+    assert text[1].endswith("Hi-Z") and "Mic 48V OFF" in text[2]
+    assert list(client.meter_lines(rows, values))[1].endswith(stored)
+    values[base + "/preamps/0/HiZ/value"] = False
+    assert list(client.meter_lines(rows, values, stored_mic=True))[1].endswith(stored)
+
+
 TOKEN = "a" * 32
 
 
@@ -888,6 +901,20 @@ def test_missing_desktop_grant_never_implies_bench_focus(
     assert control_command(client, monkeypatch, tree, command)[:2] == (1, [])
     message = capsys.readouterr().err
     assert detail in message and "MON selected" not in message
+
+
+@pytest.mark.parametrize("operation", [
+    "gain 38", "hpf on", "phase on", "pad on", "source line", "link on",
+])
+def test_unavailable_desktop_input_does_not_suggest_changing_source_or_outputs(
+        client, monkeypatch, capsys, operation):
+    tree = control_map("desktop3 mute hp gain2 hpf2 phase2", focus="headphone",
+                       sources=("Mic", "Line"), mon=-32, mute=False, hp=-20)
+    status, writes, reads = control_command(client, monkeypatch, tree, "input 1 " + operation)
+    assert status == 1 and not writes and len(reads) == 1
+    error = capsys.readouterr().err
+    assert "unavailable" in error and "front panel" in error
+    assert "LINE" not in error and "MON" not in error and "minimum" not in error
 
 
 @pytest.mark.parametrize("command,grant,changes", [
