@@ -71,9 +71,37 @@ def identity(node):
     return node["index"], node["properties"]["object.serial"], node.get("active_port")
 
 
+def graph_objects(data):
+    """Read one pw-dump snapshot, including on PipeWire 1.0.x."""
+    # Until PipeWire c36c028dd, a one-shot dump could also emit monitor
+    # removal notices on either side of the graph. Those events are not
+    # part of the snapshot. An ID may already have been reused in it.
+    decoder = json.JSONDecoder()
+    graph = None
+    pos = 0
+    while pos < len(data):
+        if data[pos].isspace():
+            pos += 1
+            continue
+        items, pos = decoder.raw_decode(data, pos)
+        if isinstance(items, list) and len(items) == 1 and isinstance(items[0], dict):
+            item = items[0]
+            key = item.get("id")
+            if type(key) is int and key >= 0 and item in (
+                    {"id": key}, {"id": key, "info": None}, {"id": key, "props": None}):
+                continue
+        if (graph is not None or not isinstance(items, list) or not items
+                or not all(isinstance(o, dict) and isinstance(o.get("type"), str) for o in items)):
+            raise ValueError("unexpected PipeWire graph data")
+        graph = items
+    if graph is None:
+        raise ValueError("missing PipeWire graph")
+    return graph
+
+
 def defaults(env):
-    data = sp.check_output(["pw-dump"], env=env, timeout=3, start_new_session=True)
-    meta, = [o["metadata"] for o in json.loads(data)
+    data = sp.check_output(["pw-dump"], env=env, timeout=3, start_new_session=True, text=True)
+    meta, = [o["metadata"] for o in graph_objects(data)
              if o["type"].endswith(":Metadata") and o["props"]["metadata.name"] == "default"]
     return {entry["key"]: entry["value"]["name"] for entry in meta
             if entry["subject"] == 0 and entry["key"] in (
@@ -346,7 +374,7 @@ class Desktop:
         self.links.update(pairs)
 
     def desktop_links(self):
-        graph = json.loads(self.pipewire("pw-dump"))
+        graph = graph_objects(self.pipewire("pw-dump"))
         # A short-lived unrelated client can vanish during the dump.
         props = {o["id"]: (o.get("info") or {}).get("props") or {} for o in graph}
 
@@ -363,7 +391,7 @@ class Desktop:
         # Keep even paused and native/JACK clients attached to silence until
         # the next session. Never destroy by numeric ID (the server reuses it).
         for kind, path in self.adapters.items():
-            graph = json.loads(self.pipewire("pw-dump"))
+            graph = graph_objects(self.pipewire("pw-dump"))
             links = [o.get("info") for o in graph if o["type"].endswith(":Link")]
             if not all(links):
                 return  # Keep silence if we cannot establish who is connected.

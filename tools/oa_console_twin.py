@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 
+from oa_desktop import graph_objects
 from oa_twin_mkii import DESKTOP_ENDPOINTS, grants
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -372,7 +373,7 @@ class Twin:
     def check_links(self):
         env = dict(PATH=SYSTEM_PATH, HOME=str(self.folder), XDG_RUNTIME_DIR=str(self.folder),
                    PIPEWIRE_RUNTIME_DIR=str(self.folder), PIPEWIRE_REMOTE="pipewire-0")
-        graph = json.loads(output("pw-dump", env=env))
+        graph = graph_objects(output("pw-dump", env=env))
         props = {o["id"]: o["info"]["props"] for o in graph if o["type"].endswith((":Node", ":Port"))}
         pairs = []
         for obj in graph:

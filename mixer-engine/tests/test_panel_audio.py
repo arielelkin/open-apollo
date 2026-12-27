@@ -82,6 +82,43 @@ def test_desktop_preflight_uses_local_server_without_changing_devices(tmp_path, 
     assert not session.changed and not session.children
 
 
+def test_desktop_dump_handles_client_removal_without_ignoring_a_lost_link(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
+    import oa_desktop as desktop
+
+    # A three-digit tombstone ends at byte 44 on Ubuntu 24.04.
+    removed = '[\n  {\n    "id": 105,\n    "info": null\n  }\n]\n'
+    assert len(removed) == 44
+    graph = [
+        {"id": 0, "type": "PipeWire:Interface:Core"},
+        {"id": 105, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "a"}}},
+        {"id": 2, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "b"}}},
+        {"id": 3, "type": "PipeWire:Interface:Port", "info": {"props": {"port.name": "out"}}},
+        {"id": 4, "type": "PipeWire:Interface:Port", "info": {"props": {"port.name": "in"}}},
+        {"id": 5, "type": "PipeWire:Interface:Link", "info": {
+            "output-node-id": 105, "output-port-id": 3, "input-node-id": 2, "input-port-id": 4}},
+    ]
+    notices = removed * 6 + '[{"id":11,"props":null}]\n[{"id":12}]\n'
+    session = desktop.Desktop(tmp_path, normal=True)
+    for prefix, suffix in (("", ""), (notices, ""), ("", notices), (removed, notices)):
+        session.pipewire = Mock(return_value=prefix + json.dumps(graph) + suffix)
+        assert list(session.desktop_links()) == [("a:out", "b:in")]
+        session.pipewire.assert_called_once_with("pw-dump")
+        session.pipewire.return_value = prefix + json.dumps(graph[:-1]) + suffix
+        assert list(session.desktop_links()) == []
+
+    for extra in ("", "[]", removed, "broken", '[{"id":4,"info":{}}]',
+                  '[{"id":"4","info":null}]', '[{"id":4,"info":null,"other":true}]',
+                  '[{"id":1},{"id":2}]', '{"id":3}'):
+        with pytest.raises(ValueError):
+            desktop.graph_objects(extra)
+        if extra and extra != removed:
+            with pytest.raises(ValueError):
+                desktop.graph_objects(json.dumps(graph) + extra)
+    with pytest.raises(ValueError):
+        desktop.graph_objects(json.dumps(graph) * 2)
+
+
 def test_desktop_failed_second_tunnel_never_publishes(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
     import oa_desktop as desktop
