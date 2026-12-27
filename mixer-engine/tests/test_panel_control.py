@@ -173,6 +173,68 @@ def test_parked_bench_controls():
 
 
 @unprivileged
+def test_desktop_line_controls_need_live_permission_and_physical_limits():
+    async def run():
+        async with running(runtime=True) as (session, source, port):
+            marker = session.path.parent / control.LINE_PERMISSION
+            session.line_permission = marker
+            source.line_ceiling = (39, 39)
+            source.applied = dict(source.current, hp1_level_raw=0,
+                                  hp1_level_tapered=control.monitor_hw_to_tapered(0))
+            await wait(lambda: session.previous["hp1_level_raw"] == 0)
+            assert "gain1" not in session.options
+            stale = session.nonce
+            marker.touch()
+            await wait(lambda: "gain1" in session.options)
+            assert set(session.options) == {"mute", "direct1", "direct2", "line1max39",
+                                            "line2max39", *control.LINE_CONTROLS}
+            for attempt in (f"{stale} phase1 1", f"{session.nonce} line1max39 1",
+                            f"{session.nonce} gain1 40"):
+                line = f"{attempt}\n".encode()
+                assert await request(session.path, line) == b"declined " + line
+            for ch, toggle in (("1", "on"), ("2", "off")):
+                for action, target in (("gain", "38"), ("gain", "39"),
+                                       ("hpf", toggle), ("phase", toggle)):
+                    result = await cli(session, port, "--socket", session.path, ch,
+                                       action, target, verb="input")
+                    assert not result[0], result
+                assert (await cli(session, port, "--socket", session.path, ch,
+                                  "gain", "40", verb="input"))[0] == 1
+                p = f"preamp_{int(ch)-1}_"
+                assert source.current[p+"gain"] == 39
+                assert source.current[p+"phase"] == source.current[p+"lowcut"] == (ch == "1")
+            for args, verb in ((("mute", "off"), "monitor"), (("mute", "on"), "monitor"),
+                               (("--socket", session.path, "1", "direct", "on"), "input"),
+                               (("--socket", session.path, "1", "direct", "off"), "input")):
+                result = await cli(session, port, *args, verb=verb)
+                assert result[0] == 0, result
+                assert ("gain1" in session.options) == (args == ("mute", "on") or
+                                                       args[-2:] == ("direct", "off"))
+            line = f"{session.nonce} gain2 38\n".encode()
+            marker.unlink()
+            assert await request(session.path, line) == b"declined " + line
+            await wait(lambda: "gain2" not in session.options)
+            assert source.current["preamp_1_gain"] == 39 and not session.invalid
+            assert source.state == (0, True) and source.direct == "off"
+    asyncio.run(run())
+
+
+def test_desktop_line_grants_withdraw_together():
+    values = dict(Panel().poll()[0], hp1_level_raw=0, monitor_level_raw=0,
+                  monitor_mute=True, preamp_0_gain=10)
+    def options(limits, **overrides):
+        return control.capabilities(dict(values, **overrides), False, line_ceiling=limits)
+    assert "gain1" not in options((10, 39)) and "gain2" in options((10, 39))
+    for limits in (None, (10,), (10, 38), (11, 48)):
+        assert not set(options(limits)).intersection(control.LINE_CONTROLS)
+    for changes in (dict(monitor_mute=False), dict(monitor_level_raw=1), dict(hp1_level_raw=1),
+                    dict(preamp_0_micline=False), dict(preamp_1_link=True), dict(preamp_0_48v=True),
+                    dict(direct_monitor="input2"), dict(monitor_dim=True), dict(monitor_mono=True),
+                    dict(front_panel_focus="headphone"), dict(preamp_0_hiz=True)):
+        assert not set(options((40, 39), **changes)).intersection(control.LINE_CONTROLS)
+
+
+@unprivileged
 def test_headphone_ceiling_is_a_grant_and_never_a_command():
     async def run():
         async with running(runtime=True) as (session, source, port):
@@ -441,6 +503,17 @@ def test_stereo_lifetime(tmp_path, monkeypatch, owner):
         announce(folder)
         await wait(lambda: observer.monitor.nonce)
         assert ("hp" in observer.monitor.options) == (owner == "h5")
+        marker = folder / control.LINE_PERMISSION if owner == "desktop" else None
+        assert observer.monitor.line_permission == marker
+        if marker:
+            source.line_ceiling = (39, 39)
+            marker.touch()
+            edit = control.Change("gain1", 38, source.generation, 1)
+            assert observer.monitor.line_allowed(edit)
+            marker.unlink()
+            with pytest.raises(OSError) as exc:
+                observer.monitor.write(edit)
+            assert exc.value.errno == errno.ESTALE and not source.applied
         port = observer.server.sockets[0].getsockname()[1]
         args = ("1", "direct", "on")
         result = await cli(observer.monitor, port, *args, verb="input")

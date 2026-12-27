@@ -23,6 +23,8 @@ ROUTES = ("off", "input1", "input2", "on")
 FIELDS = {"level": "monitor_level_raw", "mute": "monitor_mute", "hp": "hp1_level_raw",
           "dim": "monitor_dim", "mono": "monitor_mono"}
 EFFECT_LIMIT = 136  # -28 dB on MON
+LINE_CONTROLS = ("gain1", "gain2", "hpf1", "hpf2", "phase1", "phase2")
+LINE_PERMISSION = "line-controls"
 
 
 def effects(values):
@@ -71,7 +73,7 @@ def hp_limit(values, bench, ceiling=0):
     return min(raw + 12, ceiling) if raw < ceiling <= 148 else 0
 
 
-def capabilities(values, bench, resume=0, hp_ceiling=0, *, bench_inputs=False):
+def capabilities(values, bench, resume=0, hp_ceiling=0, *, bench_inputs=False, line_ceiling=None):
     """Offer only transitions possible in this sample. The driver rechecks."""
     raw, muted = values["monitor_level_raw"], values["monitor_mute"]
     direct = values["direct_monitor"]
@@ -125,6 +127,17 @@ def capabilities(values, bench, resume=0, hp_ceiling=0, *, bench_inputs=False):
         options += ["hpf1", "hpf2", "phase1", "phase2"]
         if inputs:
             options.extend(_input_options(values))
+    elif (not bench and parked and clean and not values["hp1_level_raw"]
+          and line_ceiling and len(line_ceiling) == 2 and
+          all(10 <= values[f"preamp_{i}_gain"] <= limit <= 47
+              for i, limit in enumerate(line_ceiling))):
+        # Advertise both restore limits even if a channel is already at
+        # minimum. Both clients must distinguish these from bench grants.
+        for n, limit in enumerate(line_ceiling, 1):
+            if limit > 10:
+                options.append(f"gain{n}")
+            options.append(f"line{n}max{limit}")
+        options += ["hpf1", "hpf2", "phase1", "phase2"]
     elif direct == "off":
         live = 0 < raw <= min(resume, EFFECT_LIMIT)
         if active and (parked or (live and len(active) == 1)):
@@ -188,6 +201,7 @@ class PanelControls(LocalMonitor):
         super().__init__(observer, path)
         self.bench = bench
         self.bench_inputs = bench_inputs
+        self.line_permission = None
         self.write = None
         self.stamp = self.count = 0
         self.options = ()
@@ -216,7 +230,22 @@ class PanelControls(LocalMonitor):
     def _options(self, values):
         return capabilities(values, self.bench, self.resume,
                             getattr(self.observer.source, "hp_ceiling", 0),
-                            bench_inputs=self.bench_inputs)
+                            bench_inputs=self.bench_inputs, line_ceiling=self._line_limits())
+
+    def _line_limits(self):
+        limits = getattr(self.observer.source, "line_ceiling", None)
+        if (limits and len(limits) == 2 and all(10 <= n <= 47 for n in limits)
+                and self.line_permission and self.line_permission.is_file()):
+            return limits
+        return None
+
+    def line_allowed(self, change):
+        """Stop accepting LINE edits as soon as the desktop owner leaves Ready."""
+        key = change.operation
+        if self.bench or key not in LINE_CONTROLS:
+            return True
+        limits = self._line_limits()
+        return bool(limits and (not key.startswith("gain") or change.target <= limits[int(key[-1])-1]))
 
     def accepts_effects(self, values):
         # Desktop users also operate physical switches. A recorder run
@@ -232,9 +261,10 @@ class PanelControls(LocalMonitor):
         return (active == self.confirmed_effects or
                 (self.busy and active == effects(self.target)))
 
-    def activate(self, write):
+    def activate(self, write, *, line_permission=None):
         """Called only after both streams are running and their owners checked."""
         _require(not self.invalid and self.write is None, "control session unavailable")
+        self.line_permission = line_permission
         self.write = write
 
     def _advertise(self, options):
@@ -290,9 +320,9 @@ class PanelControls(LocalMonitor):
             limit = hp_limit(self.previous, self.bench, getattr(self.observer.source, "hp_ceiling", 0))
             change = Change(key, value, self.generation, deadline, limit if key == "hp" else 0)
             target = change.expected(self.previous)
-            if target is None or (not self.bench and key == "level" and
+            if target is None or not self.line_allowed(change) or (not self.bench and key == "level" and
                                   self.previous["monitor_mute"] and value > self.previous["monitor_level_raw"]):
-                self._advertise(self.options)
+                self._advertise(self._options(self.previous))
                 await self._decline(writer, line)
                 return
             await self._apply(change, target, writer, line)

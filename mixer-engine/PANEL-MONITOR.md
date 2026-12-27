@@ -143,6 +143,14 @@ software ceiling and stop audio. Do not rely on the app to limit it.
   The optional `hpmaxN` tag alongside `hp` gives the highest permitted
   upward raw target for one move. Without that tag only decreases are
   available. The only command name is `hp`.
+- In mode 1 an active desktop owner can enable LINE gain, low cut and
+  polarity by keeping a `line-controls` file in the private graph
+  directory while ready. Select MON, mute it at minimum, set HP to
+  minimum and turn off sends, DIM and MONO. Both unlinked LINE gains
+  must be in the 10–47 dB range. Use e.g. `input 1 gain 38` for one
+  1 dB step, `input 2 hpf on` or `input 2 phase off`. Each gain can
+  return to its physically observed setting. The `line1maxN` and
+  `line2maxN` tags report those limits in dB. They are read-only.
 - Mode 2 adds recorder checks at muted minimum with both sends off.
   These include DIM and MONO at zero, `input 1 gain 38`, `input 2 hpf on`
   and `input 2 phase off`. Gain moves by 1 dB per change within 10–47 dB.

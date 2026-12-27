@@ -37,6 +37,17 @@ struct Grant<'a> {
     key: &'static str,
     bench: bool,
     hp_max: Option<u8>,
+    line_max: Option<[u8; 2]>,
+}
+
+impl Grant<'_> {
+    fn ceiling(&self, kind: PanelControl) -> Option<u8> {
+        match kind {
+            Gain(i) => self.line_max?.get(i).copied(),
+            Headphones => self.hp_max,
+            _ => None,
+        }
+    }
 }
 
 fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'_>> {
@@ -46,10 +57,20 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
     }
     let mut matched = None;
     let mut seen = 0u32;
-    let mut bench = false;
+    let mut bench_inputs = false;
+    let mut line_inputs = false;
+    let mut effects = false;
     let mut hp = false;
     let mut hp_max = None;
+    let mut limits = [None; 2];
     for name in names.split(' ') {
+        if let Some(s) = name.strip_prefix("line") {
+            let (channel, db) = s.split_once("max")?;
+            let i = match channel { "1" => 0, "2" => 1, _ => return None };
+            if limits[i].is_some() || db.len() != 2 { return None; }
+            limits[i] = Some(db.parse::<u8>().ok().filter(|n| (10..=47).contains(n))?);
+            continue;
+        }
         if let Some(s) = name.strip_prefix("hpmax") {
             if hp_max.is_some() || !matches!(s.as_bytes().first(), Some(b'1'..=b'9')) {
                 return None;
@@ -59,18 +80,30 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
         }
         let i = KEYS.iter().position(|(key, _)| *key == name)?;
         let (key, kind) = KEYS[i];
-        hp |= kind == Headphones;
-        bench |= !matches!(kind, Level | Mute | Direct(_) | Dim | Mono | Headphones);
-        if seen & (1 << i) != 0 || (desktop && bench) {
-            return None;
+        match kind {
+            Level | Mute | Direct(_) => (),
+            Headphones => hp = true,
+            Dim | Mono => effects = true,
+            Gain(_) | LowCut(_) | Phase(_) => line_inputs = true,
+            MicLine(_) | MicPad(_) | Link => bench_inputs = true,
         }
+        if seen & (1 << i) != 0 { return None; }
         seen |= 1 << i;
         if kind == wanted {
             matched = Some(key);
         }
     }
     if hp_max.is_some() && !hp { return None; }
-    Some(Grant { token, key: matched?, bench, hp_max })
+    // Both ceilings identify a desktop LINE grant, even for a standalone
+    // client. Bare input keys retain their original bench semantics.
+    let line_max = match limits {
+        [None, None] => None,
+        [Some(a), Some(b)] if line_inputs && !bench_inputs && !effects && !hp => Some([a, b]),
+        _ => return None,
+    };
+    let bench = bench_inputs || (line_inputs && line_max.is_none());
+    if desktop && bench { return None; }
+    Some(Grant { token, key: matched?, bench, hp_max, line_max })
 }
 
 pub(super) fn raw(db: f64) -> Option<u8> {
@@ -219,7 +252,7 @@ impl PanelControl {
         }
     }
 
-    fn drag(self, current: u8, value: f64, hp_max: Option<u8>) -> Option<u8> {
+    fn drag(self, current: u8, value: f64, ceiling: Option<u8>) -> Option<u8> {
         if !(0.0..=1.0).contains(&value) { return None; }
         let level = (value * 192.0).round() as u8;
         match self {
@@ -228,10 +261,14 @@ impl PanelControl {
                 // A gesture at or above the current position may never
                 // reduce an existing level above the grant ceiling.
                 Some(if level < current { level.min(148) }
-                     else { level.min(hp_limit(current, hp_max)) })
+                     else { level.min(hp_limit(current, ceiling)) })
             }
-            Gain(_) if (10..=47).contains(&current) => Some((tapers::preamp::db_from_tapered(value) as u8)
-                .clamp((current - 1).max(10), (current + 1).min(47))),
+            Gain(_) => {
+                let max = ceiling.unwrap_or(47).min(47);
+                if !(10..=max).contains(&current) { return None; }
+                Some((tapers::preamp::db_from_tapered(value) as u8)
+                    .clamp((current - 1).max(10), (current + 1).min(max)))
+            }
             _ => None,
         }
     }
@@ -274,7 +311,8 @@ impl EngineMixer {
         if client.declined_token.as_deref() == Some(grant.token) { return None; }
         let focus = self.panel_value("/devices/0/FrontPanelFocus")?.as_str()?;
         if kind != Headphones && focus != "monitor" { return None; }
-        if !inputs_allow([Input::read(self, 0)?, Input::read(self, 1)?], kind) { return None; }
+        let inputs = [Input::read(self, 0)?, Input::read(self, 1)?];
+        if !inputs_allow(inputs, kind) { return None; }
         let (raw, muted) = self.panel_mon()?;
         if raw > 148 { return None; }
         let parked = raw == 0 && muted;
@@ -289,6 +327,12 @@ impl EngineMixer {
             Dim | Mono if !grant.bench => live_effect_allowed((raw, muted), active, current),
             Headphones => active == 0 && hp_limit(current, grant.hp_max) != 0
                 && hp_position(focus, self.desktop.is_some(), grant.bench, (raw, muted)),
+            Gain(_) | LowCut(_) | Phase(_) if !grant.bench => {
+                let limits = grant.line_max?;
+                parked && active == 0 && Headphones.value(self)? == 0
+                    && inputs.iter().zip(limits).all(|(input, max)| (10..=max).contains(&input.gain))
+                    && !matches!(kind, Gain(i) if limits[i] == 10)
+            }
             MicLine(_) | MicPad(_) | Link => parked && active == 0 && grant.bench
                 && Headphones.value(self)? == 0,
             _ => parked,
@@ -300,6 +344,10 @@ impl EngineMixer {
 
     pub fn panel_hp_can_raise(&self) -> bool {
         self.runtime_control(Headphones).is_some_and(|c| hp_limit(c.current, c.grant.hp_max) > c.current)
+    }
+
+    pub fn panel_gain_limit(&self, index: usize) -> Option<u8> {
+        self.runtime_control(Gain(index))?.grant.ceiling(Gain(index))
     }
 
     pub fn panel_control(&self, kind: PanelControl) -> Option<ControlId> {
@@ -335,7 +383,7 @@ impl EngineMixer {
         let RuntimeControl { id: current_id, current, attenuate_only, grant } = self.runtime_control(kind)?;
         if current_id != *id { return None; }
         let command = format!("{} {}", grant.token, grant.key);
-        let hp_max = grant.hp_max;
+        let ceiling = grant.ceiling(kind);
         let mut target = self.panel_mon()?;
         let client = self.monitor_client.as_mut()?;
         let knob = matches!(kind, Level | Headphones | Gain(_));
@@ -346,7 +394,7 @@ impl EngineMixer {
             }
             Action::Set(_, value) if knob => {
                 let (_, preview) = client.drag.as_mut().filter(|(active, _)| active == id)?;
-                let next = kind.drag(current, *value, hp_max)?;
+                let next = kind.drag(current, *value, ceiling)?;
                 *preview = if attenuate_only { next.min(current) } else { next };
                 return None;
             }
@@ -355,7 +403,10 @@ impl EngineMixer {
             _ => return None,
         };
         if value == current || (attenuate_only && value > current) { return None; }
-        if kind == Headphones && (value > 148 || value > hp_limit(current, hp_max)) { return None; }
+        if kind == Headphones && (value > 148 || value > hp_limit(current, ceiling)) { return None; }
+        if let (Gain(_), Some(max)) = (kind, ceiling) {
+            if value.abs_diff(current) != 1 || !(10..=max).contains(&value) { return None; }
+        }
         match kind {
             Level => target.0 = value,
             Mute => target.1 = value != 0,
@@ -401,7 +452,7 @@ mod tests {
             for n in 1..=148 {
                 let text = format!("{token} hp hpmax{n}");
                 assert_eq!(capability(&text, Headphones, desktop),
-                    Some(Grant { token, key: "hp", bench: false, hp_max: Some(n) }));
+                    Some(Grant { token, key: "hp", bench: false, hp_max: Some(n), line_max: None }));
             }
             for bad in ["hpmax1", "hp hpmax", "hp hpmax0", "hp hpmax01", "hp hpmax+2",
                         "hp hpmax149", "hp hpmax256", "hp hpmax2 hpmax2", "hpmax1 hp hpmax2",
@@ -412,15 +463,60 @@ mod tests {
     }
 
     #[test]
-    fn input_grants_are_bench_only_and_never_aliased() {
+    fn unmarked_input_grants_are_bench_only_and_never_aliased() {
         let token = "0123456789abcdef0123456789abcdef";
-        for (name, kind) in [("micline1", MicLine(0)), ("micline2", MicLine(1)),
+        for (name, kind) in [("gain1", Gain(0)), ("gain2", Gain(1)),
+                             ("hpf1", LowCut(0)), ("hpf2", LowCut(1)),
+                             ("phase1", Phase(0)), ("phase2", Phase(1)),
+                             ("micline1", MicLine(0)), ("micline2", MicLine(1)),
                              ("micpad1", MicPad(0)), ("micpad2", MicPad(1)), ("link", Link)] {
             let grants = format!("{token} level {name}");
             assert_eq!(capability(&grants, kind, false),
-                Some(Grant { token, key: name, bench: true, hp_max: None }));
+                Some(Grant { token, key: name, bench: true, hp_max: None, line_max: None }));
             assert!(capability(&grants, Level, true).is_none());
             assert!(capability(&format!("{grants} {name}"), Level, false).is_none());
+        }
+    }
+
+    #[test]
+    fn line_ceilings_never_grant_implicit_controls_or_bench_privileges() {
+        let token = "0123456789abcdef0123456789abcdef";
+        for desktop in [false, true] {
+            for (key, kind) in [("gain1", Gain(0)), ("gain2", Gain(1)), ("hpf1", LowCut(0)),
+                                ("hpf2", LowCut(1)), ("phase1", Phase(0)), ("phase2", Phase(1))] {
+                let text = format!("{token} line2max47 level mute direct1 {key} direct2 line1max10");
+                let grant = capability(&text, kind, desktop).unwrap();
+                assert_eq!(grant, Grant { token, key, bench: false, hp_max: None, line_max: Some([10, 47]) });
+                assert_eq!(grant.ceiling(kind), match kind {
+                    Gain(0) => Some(10), Gain(1) => Some(47), _ => None,
+                });
+                for other in [Level, Mute, Direct(0), Direct(1)] {
+                    assert!(!capability(&text, other, desktop).unwrap().bench);
+                }
+                for other in [Gain(0), Gain(1), LowCut(0), LowCut(1), Phase(0), Phase(1), MicLine(0), Link] {
+                    if other != kind { assert!(capability(&text, other, desktop).is_none()); }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_line_metadata_invalidates_even_ordinary_keys() {
+        let token = "0123456789abcdef0123456789abcdef";
+        for desktop in [false, true] {
+            for bad in ["line1max11", "line2max34", "line1max11 line2max34 line1max39",
+                        "line1max11 line2max34 line2max34", "line1max11 line3max34",
+                        "line1max11 line02max34", "line1max11 line2max", "line1max11 line2max09",
+                        "line1max9 line2max34", "line1max48 line2max34", "line1max11 line2max034",
+                        "line1max+10 line2max34", "line1max11.0 line2max34", "line1max11 line2max34\n"] {
+                assert!(capability(&format!("{token} mute gain1 {bad}"), Mute, desktop).is_none(), "{bad}");
+            }
+            let text = format!("{token} mute direct2 line1max39 line2max41");
+            assert!(capability(&text, Mute, desktop).is_none());
+            for bad in ["hp", "hpmax10", "hp hpmax10", "dim", "mono", "micline1", "micline2",
+                        "micpad1", "micpad2", "link", "phase2"] {
+                assert!(capability(&format!("{text} phase2 {bad}"), Mute, desktop).is_none(), "{bad}");
+            }
         }
     }
 
@@ -536,6 +632,25 @@ mod tests {
         assert_eq!(Level.drag(32, position - 1.0 / 300.0, None), Some(31));
         assert_eq!(Level.drag(32, position - 1.0 / 3000.0, None), Some(32));
         assert_eq!(Headphones.drag(192, 191.0 / 192.0, None), Some(148));
+    }
+
+    #[test]
+    fn line_gain_steps_stop_at_the_advertised_ceiling() {
+        for kind in [Gain(0), Gain(1)] {
+            for max in 10..=47 {
+                for current in 10..=max {
+                    let (position, steps) = kind.encoder(f64::from(current));
+                    let step = 1.0 / f64::from(steps);
+                    let drag = |v| kind.drag(current, v, Some(max));
+                    assert_eq!(drag(position), Some(current));
+                    assert_eq!(drag(position + step), Some((current + 1).min(max)));
+                    assert_eq!(drag((position - step).max(0.0)), Some((current - 1).max(10)));
+                    assert_eq!(drag(1.0), Some((current + 1).min(max)));
+                    assert_eq!(drag(0.0), Some((current - 1).max(10)));
+                }
+                assert_eq!(kind.drag(max + 1, 0.0, Some(max)), None);
+            }
+        }
     }
 
     #[test]

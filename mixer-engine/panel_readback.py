@@ -74,6 +74,7 @@ class Panel:
         self.identity = self.binding()
         self.generation = 0
         self.hp_ceiling = 0
+        self.line_ceiling = None
         self.last = time.monotonic()
 
     def binding(self):
@@ -101,5 +102,9 @@ class Panel:
         rows = [s for s in text.splitlines() if s.startswith("monitor hp_ceiling")]
         match = re.fullmatch(r"monitor hp_ceiling ([1-9][0-9]{0,2})", rows[0]) if len(rows) == 1 else None
         self.hp_ceiling = int(match[1]) if match and int(match[1]) <= 148 else 0
+        rows = [s for s in text.splitlines() if s.startswith("monitor line_ceiling")]
+        match = re.fullmatch(r"monitor line_ceiling (\d\d) (\d\d)", rows[0], re.ASCII) if len(rows) == 1 else None
+        pair = tuple(map(int, match.groups())) if match else ()
+        self.line_ceiling = pair if pair and 10 <= min(pair) <= max(pair) <= 47 else None
         self.last, self.generation = now, generation
         return None if first else (values, lanes)

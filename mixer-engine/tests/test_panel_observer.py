@@ -75,6 +75,21 @@ def test_headphone_ceiling_requires_one_current_record(source, record, expected)
     assert "hp_ceiling" not in sample
 
 
+@pytest.mark.parametrize("record, expected", [
+    ("", None), ("10 47", (10, 47)), ("41 37", (41, 37)),
+    ("09 47", None), ("47 48", None), ("19", None), ("0 0", None),
+    ("010 29", None), ("33 33 33", None), ("33 33\nmonitor line_ceiling bad", None),
+])
+def test_line_limits_are_a_single_current_pair(source, record, expected):
+    source.path.write_text(TEXT + "monitor line_ceiling 47 47\n")
+    assert source.poll() is None
+    row = f"monitor line_ceiling {record}\n" if record else ""
+    source.path.write_text(TEXT.replace("41", "42") + row)
+    sample = source.poll()[0]
+    assert source.line_ceiling == expected
+    assert "line_ceiling" not in sample
+
+
 def test_twin_monitor_minimum_and_mute_are_independent(source, tmp_path):
     # Twin MkII DUO cold probe. Preserve the reported flag independently
     # of the level. This does not establish analog mute behavior.

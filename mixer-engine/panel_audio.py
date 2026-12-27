@@ -2,6 +2,7 @@
 """A foreground, private stereo session for an already prepared MkII DUO."""
 import asyncio
 from contextlib import ExitStack
+import errno
 import json
 import os
 from pathlib import Path
@@ -578,7 +579,9 @@ async def _run(observer, card, pipewire_prefix, owner, controls=None, lease=None
         check()
         announced = True
         if controls is not None:
-            controls.activate(dispatch)
+            from panel_control import LINE_PERMISSION
+            permission = folder / LINE_PERMISSION if owner == "desktop" else None
+            controls.activate(dispatch, line_permission=permission)
         if owner == "desktop":
             print("Stereo session ready for desktop audio.", flush=True)
             return
@@ -604,6 +607,10 @@ async def _run(observer, card, pipewire_prefix, owner, controls=None, lease=None
             require(not controls.invalid and not observer.closing, "panel unavailable")
         except (OSError, ValueError) as error:
             raise OSError("panel owner disconnected") from error
+        if not controls.line_allowed(change):
+            # Nothing has reached ALSA. A queued edit can be declined
+            # cleanly if the desktop owner just started disconnecting.
+            raise OSError(errno.ESTALE, "desktop controls no longer active")
         write(change)
 
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))

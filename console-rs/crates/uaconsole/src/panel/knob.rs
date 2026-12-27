@@ -66,8 +66,11 @@ pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect
     let value = db.map_or_else(|| "—".into(), |db| readout(kind, db));
     let secondary = if let Some(target) = preview {
         Some((format!("Target {}", readout(kind, target)), AMBER))
-    } else if input {
-        Some(("GAIN".to_owned(), DIM))
+    } else if let PanelControl::Gain(i) = kind {
+        Some(match mixer.panel_gain_limit(i) {
+            Some(max) => (format!("Max {max} dB"), BLUE),
+            None => ("GAIN".to_owned(), DIM),
+        })
     } else if kind == PanelControl::Headphones && db.is_some() {
         Some(if action.is_none() { ("Read only".into(), DIM) }
              else if mixer.panel_hp_can_raise() { ("Level".into(), BLUE) }

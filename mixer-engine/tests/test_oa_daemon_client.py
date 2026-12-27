@@ -396,13 +396,13 @@ TOKEN = "a" * 32
 
 
 def control_map(grant, *, focus="monitor", hp=-96, mon=-96, mute=True, sources=("Line", "Line"),
-                linked=(False, False), pad=False):
+                linked=(False, False), pad=False, gains=(39., 39.)):
     def fields(**values):
         return {key: {"panel_readback": True, "value": v} for key, v in values.items()}
 
     inputs = {}
     for i in range(2):
-        pre = fields(Gain=39., Pad=pad, LowCut=False, Phase=False, **{"48V": False})
+        pre = fields(Gain=gains[i], Pad=pad, LowCut=False, Phase=False, **{"48V": False})
         if i == 0:
             pre.update(fields(HiZ=False))
         inputs[str(i)] = {
@@ -434,13 +434,81 @@ def control_command(client, monkeypatch, tree, command, result=None):
     return status, writes, requests
 
 
+def first_input_and_monitor_fields(tree):
+    first = tree["children"]["inputs"]["children"]["0"]
+    preamp = first["children"]["preamps"]["children"]["0"]["properties"]
+    monitor = tree["children"]["outputs"]["children"]["4"]["properties"]
+    return {**preamp, **monitor, **first["properties"]}
+
+
 @pytest.mark.parametrize("names", [
     "hp hp", "hp link link", "hp micpad1 micpad1", "hp pad1", "hp micline3", "hp unknown",
     "hpmax1", "mute hpmax1", "hp hpmax", "hp hpmax0", "hp hpmax01", "hp hpmax149", "hp hpmax1.0",
     "hp hpmax-1", "hp hpmax+1", "hp hpmax１", "hp hpmax1 hpmax2", "hp hpmax1 hpmax1", "hp  hpmax1",
+    "gain1 line1max39", "hpf2 line2max39", "line1max39 line2max39",
+    "mute direct2 line1max39 line2max39", "gain1 line1max39 line1max39 line2max39",
+    "gain2 line1max39 line2max39 line2max40", "gain2 gain2 line1max39 line2max39",
 ])
 def test_invalid_grants_reject_every_operation(client, names):
-    assert client.grants(f"{TOKEN} {names}") == ("", [], 0)
+    assert client.grants(f"{TOKEN} {names}") == ("", [], 0, {})
+
+
+@pytest.mark.parametrize("extra", [
+    "line0max39", "line3max39", "line1max9", "line1max09", "line1max48", "line1max039",
+    "line1max+39", "line1max39.0", "line1max３９", "line1max39\n", "line1max39 ",
+    "line1max39 hp", "line1max39 hp hpmax12", "line1max39 dim", "line1max39 mono",
+    "line1max39 micline1", "line1max39 micpad2", "line1max39 link",
+])
+def test_invalid_line_grant_blocks_other_controls(client, monkeypatch, extra):
+    tree = control_map(f"mute gain1 line2max39 {extra}")
+    assert control_command(client, monkeypatch, tree, "monitor mute off")[:2] == (1, [])
+
+
+def test_line_controls_show_commands_and_limits(client):
+    text = client.local_controls(f"{TOKEN} gain1 phase2 hpf1 line2max47 gain2 line1max10")
+    assert text == ("Local controls input 1 gain (up to 10 dB), input 2 phase, "
+                    "input 1 hpf, input 2 gain (up to 47 dB)")
+
+
+@pytest.mark.parametrize("op,value,channel,reply,field", [
+    ("gain", "38", 1, 38., "Gain"), ("gain", "40", 2, 40., "Gain"),
+    ("hpf", "on", 1, True, "LowCut"), ("phase", "on", 2, True, "Phase"),
+])
+def test_line_command_and_bench_compatibility(client, monkeypatch, op, value, channel, reply, field):
+    key = f"{op}{channel}"
+    command = f"input {channel} {op} {value}"
+    for grant, hp in ((f"level mute direct1 direct2 line2max40 {key} line1max39", -96),
+                      (f"hp dim mono {key}", -74)):
+        tree = control_map(grant, hp=hp)
+        status, writes, requests = control_command(client, monkeypatch, tree, command, reply)
+        assert status == 0 and writes == [f"{TOKEN} {key} {int(reply)}"]
+        assert requests[1] == f"get /devices/0/inputs/{channel-1}/preamps/0/{field}/value?func_id=2"
+        assert control_command(client, monkeypatch, tree, command, 1)[0] == 1
+
+
+@pytest.mark.parametrize("command,changes", [
+    ("input 1 gain 40", {}), ("input 2 gain 41", dict(gains=(39, 40))),
+    ("input 2 gain 37", {}), ("input 1 phase on", {}), ("input 1 hpf off", {}),
+    ("input 1 hpf on", dict(gains=(39, 41))), ("input 2 phase on", dict(gains=(40, 39))),
+    ("input 1 hpf on", dict(gains=(39, 0))), ("input 1 hpf on", dict(gains=(38.5, 39))),
+    ("input 1 hpf on", dict(focus="headphone")), ("input 1 gain 38", dict(mon=-95.5)),
+    ("input 2 phase on", dict(mute=False)), ("input 1 hpf on", dict(hp=-95.5)),
+    ("input 1 gain 38", dict(linked=(True, True))), ("input 2 phase on", dict(linked=(False, True))),
+    ("input 1 hpf on", dict(sources=("Line", "Mic"))),
+])
+def test_line_requires_granted_step_and_both_inputs_ready(client, monkeypatch, command, changes):
+    tree = control_map("gain1 gain2 hpf1 phase2 line1max39 line2max40", **changes)
+    assert control_command(client, monkeypatch, tree, command)[:2] == (1, [])
+
+
+@pytest.mark.parametrize("field,value", [
+    ("HiZ", True), ("48V", True), ("DirectMonitor", "on"), ("DimOn", True),
+    ("MixToMono", True), ("Phase", None), ("LowCut", 0), ("Gain", True),
+])
+def test_line_switch_checks_physical_route(client, monkeypatch, field, value):
+    tree = control_map("phase2 line1max39 line2max39")
+    first_input_and_monitor_fields(tree)[field]["value"] = value
+    assert control_command(client, monkeypatch, tree, "input 2 phase on")[:2] == (1, [])
 
 
 def test_panel_displays_cli_controls_and_physical_link(client):
@@ -466,6 +534,7 @@ def test_panel_displays_cli_controls_and_physical_link(client):
 
 @pytest.mark.parametrize("op,value", [
     ("source", "on"), ("source", "hiz"), ("pad", "mic"), ("link", "both"), ("48v", "on"),
+    ("gain", "9"), ("gain", "48"), ("gain", "38.5"), ("phase", "1"), ("hpf", "true"),
 ])
 def test_invalid_input_rejected_before_connection(client, monkeypatch, op, value):
     monkeypatch.setattr(client, "Conn", lambda *_: pytest.fail("unexpected connection"))
@@ -555,10 +624,6 @@ def test_unavailable_panel_command_never_sent(client, monkeypatch, command, gran
 ])
 def test_link_rejects_mismatched_or_unsafe_inputs(client, monkeypatch, key, value, linked):
     tree = control_map("link", linked=(linked, linked))
-    first = tree["children"]["inputs"]["children"]["0"]
-    preamp = first["children"]["preamps"]["children"]["0"]["properties"]
-    monitor = tree["children"]["outputs"]["children"]["4"]["properties"]
-    fields = {**preamp, **monitor, **first["properties"]}
-    fields[key]["value"] = value
+    first_input_and_monitor_fields(tree)[key]["value"] = value
     command = "input 2 link off" if linked else "input 2 link on"
     assert control_command(client, monkeypatch, tree, command)[:2] == (1, [])

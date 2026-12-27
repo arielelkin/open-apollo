@@ -405,6 +405,12 @@ async def runtime_console(*, desktop, bench):
                 "await text Blue outlines", "await text Level", "key up",
                 "await text -74.0 dB", "await text Lower only", "hits panel- 1",
                 "drag @815,190 0 -45", "notext Checking", "text -74.0 dB",
+                "echo line-permission", "await text Max 38 dB", "text Max 39 dB",
+                "hits panel- 9", "drag @130,170 0 -45", "notext Checking",
+                "drag @130,170 0 45", "await text Blue outlines", "text 37 dB",
+                "drag @130,170 0 -45", "await text Blue outlines", "text 38 dB",
+                "click @310,340", "await text Blue outlines", "notext Low cut ON",
+                "click @400,340", "await text Blue outlines", "notext Ø Inv ON",
             ]
         else:
             lines += [
@@ -482,6 +488,13 @@ async def runtime_console(*, desktop, bench):
                     await asyncio.wait_for(gui.stdout.readuntil(b"hp-limit\n"), 10)
                     assert source.current["hp1_level_raw"] == 43
                     source.hp_ceiling = 44
+                    await asyncio.wait_for(gui.stdout.readuntil(b"line-permission\n"), 10)
+                    assert source.current["hp1_level_raw"] == 44
+                    session.line_permission = folder / "line-controls"
+                    session.line_permission.touch()
+                    source.line_ceiling = (38, 39)
+                    source.applied = dict(source.current, front_panel_focus="monitor",
+                                          hp1_level_raw=0, hp1_level_tapered=0.0)
             assert await asyncio.wait_for(gui.wait(), 30) == 0
             if desktop and bench:
                 assert source.applied is linked
@@ -489,7 +502,8 @@ async def runtime_console(*, desktop, bench):
             elif desktop:
                 assert source.direct == "off" and source.state == (0, True)
                 assert not source.current["monitor_dim"] and not source.current["monitor_mono"]
-                assert source.current["hp1_level_raw"] == 44
+                assert source.current["hp1_level_raw"] == 0
+                assert not source.current["preamp_1_lowcut"] and not source.current["preamp_1_phase"]
                 assert source.current["preamp_0_gain"] == 38
                 assert not source.current["preamp_0_pad"]
             else:

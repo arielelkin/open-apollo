@@ -68,7 +68,7 @@ toggles a switch. Each press sends at most one change. **Esc** clears
 keyboard focus.
 
 The desktop session can offer separate monitor and headphone levels,
-monitor mute, DIM, MONO and the two direct sends.
+monitor mute, DIM, MONO, the two direct sends and LINE controls.
 Direct sends are adjustable only with monitor level at minimum and mute
 engaged. Unmute starts at minimum. Later in the same session, the owner
 can also offer unmute at or below the last unmuted level. Each gesture
@@ -86,6 +86,12 @@ the limit, select HP and turn its physical level down to minimum, then
 up to the desired maximum. Switching away from HP clears it. The first
 reduction from above −22 dB goes to −22 dB or lower. **MIN** is the
 headphone encoder's lowest reading. A headphone change leaves MON alone.
+
+For LINE controls select MON, mute it at minimum, set HP to minimum
+and turn off both sends, DIM and MONO. On two unlinked LINE inputs
+with gains between 10 and 47 dB, a desktop owner can offer low cut,
+polarity and 1 dB gain steps. Each **Max** caption shows the upper
+limit established on the physical panel for that channel.
 
 In the bench session keep the physical knob on MON. The owner can offer
 headphone adjustment with MON muted at minimum or playing stereo at

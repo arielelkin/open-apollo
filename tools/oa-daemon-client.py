@@ -8,6 +8,9 @@
     oa-daemon-client.py monitor mute on            local MON mute
     oa-daemon-client.py monitor hp -80             independent headphone level in dB
     oa-daemon-client.py input 1 direct off         local input 1 monitoring
+    oa-daemon-client.py input 1 gain 38            LINE gain in 1 dB steps
+    oa-daemon-client.py input 1 hpf on             LINE low cut
+    oa-daemon-client.py input 2 phase on           invert LINE polarity
     oa-daemon-client.py input 1 source mic         attended bench MIC/LINE switch
     oa-daemon-client.py input 1 pad on             attended bench MIC pad
     oa-daemon-client.py input 1 link on            attended bench physical input pair
@@ -463,33 +466,49 @@ def input_key(op, channel):
 
 
 KEYS = set(OUTPUTS) | {input_key(op, n) for op in INPUTS for n in (1, 2)}
+LINE_KEYS = {input_key(op, n) for op in ("gain", "hpf", "phase") for n in (1, 2)}
 
 
 def grants(value):
+    invalid = "", [], 0, {}
     parts = value.split(" ") if isinstance(value, str) else []
     if len(parts) < 2 or not re.fullmatch("[0-9a-f]{32}", parts[0]):
-        return "", [], 0
+        return invalid
     names = []
     hp_max = 0
+    line_max = {}
     for part in parts[1:]:
         if part in KEYS and part not in names:
             names.append(part)
         elif not hp_max and "hp" in parts and re.fullmatch(r"hpmax[1-9][0-9]{0,2}", part):
             hp_max = int(part[5:])
             if hp_max > 148:
-                return "", [], 0
+                return invalid
+        elif match := re.fullmatch(r"line([12])max([0-9]{2})", part):
+            channel, limit = map(int, match.groups())
+            if channel in line_max or not 10 <= limit <= 47:
+                return invalid
+            line_max[channel] = limit
         else:
-            return "", [], 0
-    return parts[0], names, hp_max
+            return invalid
+    # Bare gain, HPF and phase are bench controls. Desktop LINE always
+    # supplies both ceilings, even if only one switch is available.
+    if line_max and (len(line_max) != 2 or LINE_KEYS.isdisjoint(names)
+                     or set(names) - LINE_KEYS - {"level", "mute", "direct1", "direct2"}):
+        return invalid
+    return parts[0], names, hp_max, line_max
 
 
 def local_controls(value):
-    _, names, hp_max = grants(value)
+    _, names, hp_max, line_max = grants(value)
     labels = {"hp": f"hp (up to {(hp_max-192)/2:g} dB)" if hp_max else "hp (lower only)",
               "link": "input 1 link"}
     for n in (1, 2):
         labels[f"micline{n}"] = f"input {n} source"
         labels[f"micpad{n}"] = f"input {n} pad"
+        labels[f"gain{n}"] = f"input {n} gain" + (f" (up to {line_max[n]} dB)" if line_max else "")
+        labels[f"hpf{n}"] = f"input {n} hpf"
+        labels[f"phase{n}"] = f"input {n} phase"
     return "Local controls " + (", ".join(labels.get(k, k) for k in names) or "unavailable")
 
 
@@ -515,7 +534,7 @@ def readback(tree, path):
     return prop["value"]
 
 
-def check_panel_route(tree, op, channel):
+def check_panel_route(tree, op, channel, line_max=None):
     """Require the corresponding physical setup as well as a session grant."""
     focus = readback(tree, "/devices/0/FrontPanelFocus")
     mon = panel_output(tree)
@@ -524,7 +543,7 @@ def check_panel_route(tree, op, channel):
     parked = level == -96 and mute is True
     bench_hp = op == "hp" and focus == "monitor" and level == -28 and mute is False
     if op != "hp" and readback(tree, panel_output(tree, True) + "/CRMonitorLevel") != -96:
-        raise ValueError("input relay checks require headphones at minimum")
+        raise ValueError("input changes require headphones at minimum")
     if (not (parked or bench_hp)
             or not (focus == "monitor" or (op == "hp" and focus == "headphone"))
             or readback(tree, mon + "/DimOn") is not False
@@ -550,6 +569,8 @@ def check_panel_route(tree, op, channel):
         if (type(gain) not in (int, float) or not (10 <= gain <= 47 or (op == "hp" and gain == 0))
                 or int(gain) != gain or any(type(v) is not bool for v in switches)):
             raise ValueError("check gain and input switch readings")
+        if line_max and gain > line_max[n]:
+            raise ValueError(f"input {n} exceeds its LINE gain limit")
         settings.append((gain, switches))
     if any(type(link) is not bool for link in links) or links[0] != links[1]:
         raise ValueError("input link readings disagree")
@@ -560,7 +581,7 @@ def check_panel_route(tree, op, channel):
         raise ValueError("input pair must be unlinked")
 
 
-def panel_target(tree, args, hp_max=0):
+def panel_target(tree, args, hp_max=0, line_max=None):
     """Match one actual readback path, never a default slot in the map."""
     op = "direct" if args.verb == "direct" else args.operation
     if op in INPUTS:
@@ -571,8 +592,8 @@ def panel_target(tree, args, hp_max=0):
         path = panel_output(tree, hp=op == "hp") + "/" + OUTPUTS[op]
 
     old = readback(tree, path)
-    if op in ("hp", "source", "pad", "link"):
-        check_panel_route(tree, op, getattr(args, "input", None))
+    if line_max or op in ("hp", "source", "pad", "link"):
+        check_panel_route(tree, op, getattr(args, "input", None), line_max)
     if op in ("level", "hp", "gain"):
         if type(old) not in (int, float) or not math.isfinite(old):
             raise ValueError("missing level readback")
@@ -580,6 +601,8 @@ def panel_target(tree, args, hp_max=0):
         if op == "gain":
             if abs(old - expected) != 1:
                 raise ValueError("change input gain by exactly 1 dB")
+            if line_max and expected > line_max[args.input]:
+                raise ValueError(f"input {args.input} gain limited to {line_max[args.input]} dB")
             target = int(expected)
         else:
             if expected > -22 or expected > old + 6:
@@ -608,8 +631,8 @@ def panel_target(tree, args, hp_max=0):
 def runtime_request(conn, tree, args):
     try:
         prop = tree["properties"]["PanelControls"]
-        nonce, names, hp_max = grants(prop["value"])
-        key, target, path, expected = panel_target(tree, args, hp_max)
+        nonce, names, hp_max, line_max = grants(prop["value"])
+        key, target, path, expected = panel_target(tree, args, hp_max, line_max)
         if prop.get("panel_control") is not True or key not in names:
             raise ValueError(f"{key} unavailable in this panel state")
     except (ValueError, KeyError, TypeError, AttributeError) as error:
@@ -830,8 +853,12 @@ def main(argv=None) -> int:
                          description="For desktop HP select headphones on the panel, mute MON at "
                                      "minimum and turn off DIM, MONO and direct monitoring. "
                                      "MON mute does not silence HP.")
-    inp = sub.add_parser("input", help="local input monitoring or bench preamp controls",
-                         description="Source, MIC pad and physical pair link require an attended "
+    inp = sub.add_parser("input", help="local input monitoring, LINE and bench preamp controls",
+                         description="When offered, change LINE gain by 1 dB within the limit "
+                                     "shown by panel, switch low cut (hpf) or invert polarity "
+                                     "(phase). Select MON, mute it at minimum, set HP to minimum "
+                                     "and turn off direct monitoring, DIM and MONO. "
+                                     "Source, MIC pad and physical pair link require an attended "
                                      "bench grant. Either input number controls the same link.")
     inp.add_argument("input", type=int, choices=(1, 2))
     for control, options, value_help in (
