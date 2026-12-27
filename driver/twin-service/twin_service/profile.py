@@ -131,6 +131,8 @@ FIXED = MappingProxyType(
         "mkii_panel_test": "N",
         "mkii_monitor_test": "N",
         "mkii_controls": 3,
+        "mkii_mic_controls": "N",
+        "mkii_source_switch": "N",
         "mixer_mailbox": "Y",
         "pcm_live_start": "Y",
     }

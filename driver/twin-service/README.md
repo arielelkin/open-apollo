@@ -44,7 +44,10 @@ The installer pins the local `driver/ua_apollo.ko` and checks its name,
 running kernel release and required parameters. The module and firmware stay
 in root-only files under `/usr/lib/open-apollo/twin-service`. The two system
 units go into `/etc/systemd/system`. Only `open-apollo-twin.socket` is enabled.
-The public `protocol` file in the service directory identifies version 1.
+The public `protocol` file in the service directory identifies version 2.
+The desktop profile keeps software MIC/LINE switching and MIC preamp edits
+disabled. Select MIC or LINE and set MIC gain on the front panel. Recording and
+playback remain available in the same session.
 Remove older services using their original installer before switching versions.
 The worker checks the connecting UID and requires that account to be active
 on the local seat at startup and when granting access.

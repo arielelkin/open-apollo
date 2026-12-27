@@ -38,12 +38,12 @@ class Profile(Offline):
     def test_slot_restriction_and_static_desktop_settings(self):
         a, b = slot(22), slot(88)
         params = profile.parameters(a)
-        self.assertEqual(len(params), 37)
+        self.assertEqual(len(params), 39)
         self.assertEqual(params["mkii_test_bdf"], a)
         self.assertEqual(dict(params, mkii_test_bdf=b), profile.parameters(b))
         self.assertEqual(params["mkii_controls"], 3)
-        for key in ("mkii_panel_test", "mkii_monitor_test", "input_strips_phantom", "plugin_host",
-                    "capture_slot_trace"):
+        for key in ("mkii_panel_test", "mkii_monitor_test", "mkii_mic_controls",
+                    "mkii_source_switch", "input_strips_phantom", "plugin_host", "capture_slot_trace"):
             self.assertEqual(params[key], "N")
         with self.assertRaises(TypeError):
             params["mkii_controls"] = 2
