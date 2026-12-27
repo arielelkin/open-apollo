@@ -74,6 +74,9 @@ The desktop session can offer separate monitor and headphone levels,
 monitor mute, DIM, MONO, the two direct sends and LINE controls.
 Use any blue control regardless of which input or output the hardware
 knob selects. Changing the hardware selection cancels a drag in progress.
+Dim captions on inactive knobs show a current constraint when known.
+For example, **HP > MIN** means the headphone level is above minimum,
+and **Send 1 on** means input 1 is feeding the monitor mix.
 To adjust a direct send, mute MON at minimum and turn off DIM and MONO.
 Enabling a send also requires HP at minimum. You can turn off an active
 send at any HP level.
@@ -90,7 +93,8 @@ For headphones, turn off both direct sends, DIM and MONO. Keep MON muted
 at minimum or playing at −28 dB or below after unmuting at minimum.
 **Lower only** means
 the owner allows attenuation. **Up to** shows the highest level available
-on the next gesture, up to 6 dB higher and at most −22 dB. To establish
+on the next gesture, up to 6 dB higher and at most −22 dB. At **MIN**,
+**Device limit** means no higher HP level is available yet. To establish
 the limit, bring HP to minimum, then select HP and use the physical knob
 to raise it to the desired maximum. Switching the knob to another target
 preserves this limit. Turning HP down physically lowers it. Changing MON
@@ -102,7 +106,8 @@ For LINE controls mute MON at minimum, set HP to minimum
 and turn off both sends, DIM and MONO. On two unlinked LINE inputs
 with gains between 10 and 47 dB, a desktop owner can offer low cut,
 polarity and 1 dB gain steps. Each **Max** caption shows the upper
-limit established on the physical panel for that channel. Lowering a
+limit established on the physical panel for that channel. At **Max 10 dB**
+the limit equals the minimum, so the knob stays inactive. Lowering a
 gain in Console, adjusting MON or HP and then parking both outputs again
 preserves the limit. Turning a gain on the Twin sets a new limit for that
 input. Sends, effects, raising MON above −22 dB or a loss of input

@@ -326,14 +326,15 @@ async def runtime_console(*, desktop, bench):
             source.applied = hp_min.copy()
             session.observer.refresh_panel()
             lines += [
-                "await text Blue outlines", "hits panel- 3", "text Read only",
+                "await text Blue outlines", "hits panel- 3", "text MIN Device limit",
+                "text -INF Muted", "text 39 dB GAIN",
                 "drag @585,190 0 -45", "notext Checking",
                 "click @560,375", "await monitor false false -INF", "await text Blue outlines",
-                "text MON UNMUTED", "echo low",
+                "text MON UNMUTED", "text MIN MON at MIN", "echo low",
                 # At hardware step 32, the general mixer taper mapped
                 # one point down to *more* volume. Start from physical
                 # readback, change fine mode and drift sideways too.
-                "await monitor false false -80.0 dB", "await text Blue outlines",
+                "await monitor false false -80.0 dB", "await text Blue outlines", "text 39 dB MON > MIN",
                 "press @585,190", "move @585,191", "text Target -80.5 dB",
                 "move @610,191 shift", "text Target -80.5 dB",
                 "move @585,192 shift", "text Target -80.5 dB",
@@ -364,10 +365,12 @@ async def runtime_console(*, desktop, bench):
                 "click @560,375", "await monitor true false -INF", "await text Blue outlines",
                 # HP is at minimum without a restore grant. No LINE permission yet.
                 "drag @815,190 0 30", "drag @130,170 0 -30", "click @180,295",
-                "click @130,442", "text Checking readback", "hits panel- 0",
+                "click @130,442", "text Checking readback", "hits panel- 0", "notext Device limit",
                 "await text Blue outlines", "text Monitor ON", "text Monitor OFF",
+                "text 38 dB Send 1 on", "text MIN Send 1 on",
                 "click @350,442", "await text Blue outlines", "notext Monitor OFF",
-                "click @130,442", "await text Blue outlines", "text Monitor OFF",
+                "text MIN Sends on", "click @130,442", "await text Blue outlines", "text Monitor OFF",
+                "text MIN Send 2 on",
                 "click @560,375", "await monitor false false -INF", "await text Blue outlines",
                 # A healthy drag survives the former ten-second idle token refresh.
                 "press @585,190", "move @585,145", "wait 10100", "text Target -90.0 dB",
@@ -389,6 +392,7 @@ async def runtime_console(*, desktop, bench):
                 "monitor false false -95.5 dB", "hits panel- 4",
                 # One effect at a time. Neither gesture can increase the level.
                 "click @705,376", "await text Blue outlines", "text Dim ON", "hits panel- 3",
+                "text 38 dB DIM on", "text MIN DIM on",
                 "text Lower only", "click @840,376", "notext Checking", "text Mono OFF",
                 "drag @585,190 0 -45", "notext Checking",
                 "wheel @585,190 1 alt", "notext Checking", "monitor false false -95.5 dB",
@@ -405,6 +409,7 @@ async def runtime_console(*, desktop, bench):
                 # Selecting HP leaves MON mute available. Raising HP requires
                 # a physical ceiling, and sends cannot start above HP minimum.
                 "echo hp-focus", "await text Lower only", "hits panel- 2",
+                "text 38 dB HP > MIN", "notext Device limit",
                 "key tab", "key up", "text -74.0 dB", "notext Checking",
                 "key down", "await text -74.5 dB", "await text Lower only", "echo hp-limit",
                 "await text Blue outlines", "await text Up to -74.0 dB", "key up",
@@ -421,6 +426,9 @@ async def runtime_console(*, desktop, bench):
                 "drag @130,170 0 -45", "await text Blue outlines", "text 38 dB",
                 "click @310,340", "await text Blue outlines", "notext Low cut ON",
                 "click @400,340", "await text Blue outlines", "notext Ø Inv ON",
+                # The owner's 10 dB ceiling has no corresponding gain key.
+                "echo line-min", "await text 10 dB Max 10 dB", "text Max 38 dB", "hits panel- 9",
+                "drag @350,170 0 -45", "notext Checking", "notext Target",
             ]
         else:
             lines += [
@@ -516,6 +524,9 @@ async def runtime_console(*, desktop, bench):
                                           monitor_level_raw=0, monitor_level_tapered=0.0,
                                           monitor_mute=True,
                                           hp1_level_raw=0, hp1_level_tapered=0.0)
+                    await asyncio.wait_for(gui.stdout.readuntil(b"line-min\n"), 10)
+                    source.line_ceiling = (38, 10)
+                    source.applied = dict(source.current, preamp_1_gain=10)
             assert await asyncio.wait_for(gui.wait(), 30) == 0
             if desktop and bench:
                 assert source.applied is linked

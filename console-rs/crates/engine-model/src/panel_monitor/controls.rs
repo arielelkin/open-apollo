@@ -400,6 +400,47 @@ impl EngineMixer {
         self.runtime_control(Gain(index))?.grant.ceiling(Gain(index))
     }
 
+    /// Caption for an inactive desktop knob. Keep the neutral labels when
+    /// the owner is absent, pending, stale or offering no usable controls.
+    pub fn panel_inactive_caption(&self, kind: PanelControl) -> Option<&'static str> {
+        if self.desktop.is_none() || !self.has_runtime_control() { return None; }
+        let mon = self.panel_mon()?;
+        if kind == Level {
+            return (mon == (0, true)).then_some("Muted");
+        }
+        kind.value(self)?;
+        match (Direct(0).value(self)?, Direct(1).value(self)?) {
+            (1, 1) => return Some("Sends on"),
+            (1, _) => return Some("Send 1 on"),
+            (_, 1) => return Some("Send 2 on"),
+            _ => (),
+        }
+        if Dim.value(self)? == 1 { return Some("DIM on"); }
+        if Mono.value(self)? == 1 { return Some("MONO on"); }
+        let hp = Headphones.value(self)?;
+        match kind {
+            Gain(_) if mon.0 > 0 => Some("MON > MIN"),
+            Gain(_) if !mon.1 => Some("MON open"),
+            Gain(_) if hp > 0 => Some("HP > MIN"),
+            Gain(i) => {
+                // At the minimum ceiling there is no gain key. The owner's
+                // validated LINE switch grant still carries both limits.
+                let line = self.runtime_control(LowCut(i))?;
+                (line.grant.ceiling(kind) == Some(10)).then_some("Max 10 dB")
+            }
+            Headphones if mon == (0, false) => Some("MON at MIN"),
+            Headphones if mon.0 > 0 && mon.1 => Some("MON muted"),
+            Headphones if mon.0 > 136 => Some("MON > −28 dB"),
+            // While playing, a DIM grant confirms the owner has observed
+            // an eligible MON level. A low readback alone cannot prove it.
+            Headphones if hp == 0 => {
+                let owner = self.runtime_control(if mon.1 { Mute } else { Dim })?;
+                owner.grant.hp_max.is_none().then_some("Device limit")
+            }
+            _ => None,
+        }
+    }
+
     pub fn panel_control(&self, kind: PanelControl) -> Option<ControlId> {
         self.runtime_control(kind).map(|control| control.id)
     }

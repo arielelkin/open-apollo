@@ -629,6 +629,21 @@ def test_independent_hp_command(client, monkeypatch, focus, mon, mute, hp, grant
     assert requests[1] == "get /devices/0/outputs/8/CRMonitorLevel/value?func_id=2"
 
 
+@pytest.mark.parametrize("command,grant,settings,detail", [
+    ("input 1 gain 38", "level mute", dict(mon=-28, mute=False), "MON muted at minimum"),
+    ("input 1 hpf on", "mute hp", dict(hp=-70), "headphones at minimum"),
+    ("input 2 phase on", "mute direct1 direct2", {}, "unavailable"),
+    ("input 1 source mic", "mute direct1 direct2", {}, "unavailable"),
+    ("monitor hp -90", "mute direct1 direct2", {}, "physical HP knob"),
+])
+def test_missing_desktop_grant_never_implies_bench_focus(
+        client, monkeypatch, capsys, command, grant, settings, detail):
+    tree = control_map(grant, focus="input2", **settings)
+    assert control_command(client, monkeypatch, tree, command)[:2] == (1, [])
+    message = capsys.readouterr().err
+    assert detail in message and "MON selected" not in message
+
+
 @pytest.mark.parametrize("command,grant,changes", [
     ("input 1 source mic", "micline1", dict(hp=-95.5)),
     ("input 2 pad on", "micpad2", dict(hp=-74, sources=("Line", "Mic"))),

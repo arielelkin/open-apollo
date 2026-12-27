@@ -64,8 +64,11 @@ pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect
         ui.image(&key, r, None, None, 1.0);
     }
     let value = db.map_or_else(|| "—".into(), |db| readout(kind, db));
+    let inactive = if action.is_none() { mixer.panel_inactive_caption(kind) } else { None };
     let secondary = if let Some(target) = preview {
         Some((format!("Target {}", readout(kind, target)), AMBER))
+    } else if let Some(caption) = inactive {
+        Some((caption.into(), DIM))
     } else if let PanelControl::Gain(i) = kind {
         Some(match mixer.panel_gain_limit(i) {
             Some(max) => (format!("Max {max} dB"), BLUE),

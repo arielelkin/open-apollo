@@ -545,18 +545,24 @@ def check_panel_route(tree, op, channel, line_max, focus, names):
                and -95.5 <= level <= -28 and level * 2 == int(level * 2))
     mic_gain = op == "gain" and set(names) == {
         f"gain{channel}", f"micline{channel}", f"micpad{channel}"}
-    bench_line = op in ("gain", "hpf", "phase") and not line_max and not mic_gain
-    if (bench_line or mic_gain or op in ("source", "pad", "link")) and focus != "monitor":
+    # Missing desktop keys are common during playback. Only an offered
+    # bare input key identifies the bench and its selector requirement.
+    offered = op in INPUTS and input_key(op, channel) in names
+    bench_line = offered and op in ("gain", "hpf", "phase") and not line_max and not mic_gain
+    if offered and (bench_line or mic_gain or op in ("source", "pad", "link")) and focus != "monitor":
         raise ValueError("bench input changes require MON selected")
     if (line_max or (op != "hp" and not bench_line)) and readback(
             tree, panel_output(tree, True) + "/CRMonitorLevel") != -96:
         raise ValueError("input changes require headphones at minimum")
-    if (not (parked or hp_live)
-            or (not bench_line and (readback(tree, mon + "/DimOn") is not False
-                                    or readback(tree, mon + "/MixToMono") is not False))
+    if not (parked or hp_live):
+        if op == "hp":
+            raise ValueError("HP needs MON muted at minimum or stereo playback through -28 dB")
+        raise ValueError("input changes require MON muted at minimum")
+    if ((not bench_line and (readback(tree, mon + "/DimOn") is not False
+                             or readback(tree, mon + "/MixToMono") is not False))
             or readback(tree, "/devices/0/DirectMonitor") != "off"
             or readback(tree, PAIR[0] + "/preamps/0/HiZ") is not False):
-        raise ValueError("check MON level and effects, direct monitoring and Hi-Z")
+        raise ValueError("check MON effects, direct monitoring and Hi-Z")
 
     links, settings = [], []
     for n, base in enumerate(PAIR, 1):
@@ -631,7 +637,9 @@ def panel_target(tree, args, hp_max=0, line_max=None, names=()):
                 if not -96 <= old <= 0 or not (2 * float(old)).is_integer():
                     raise ValueError("invalid HP level readback")
                 if expected > old and target > hp_max:
-                    raise ValueError("HP increase exceeds the current grant")
+                    if not hp_max:
+                        raise ValueError("use the physical HP knob to set the headphone limit")
+                    raise ValueError(f"next HP setting limited to {(hp_max - 192) / 2:g} dB")
     elif op == "source":
         if old not in ("Mic", "Line"):
             raise ValueError("missing input source readback")
@@ -651,8 +659,10 @@ def runtime_request(conn, tree, args):
     try:
         prop = tree["properties"]["PanelControls"]
         nonce, names, hp_max, line_max = grants(prop["value"])
+        if prop.get("panel_control") is not True or not nonce:
+            raise ValueError("local panel controls unavailable")
         key, target, path, expected = panel_target(tree, args, hp_max, line_max, names)
-        if prop.get("panel_control") is not True or key not in names:
+        if key not in names:
             raise ValueError(f"{key} unavailable in this panel state")
     except (ValueError, KeyError, TypeError, AttributeError) as error:
         print(f"No change sent ({error})", file=sys.stderr)
