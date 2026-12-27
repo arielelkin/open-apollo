@@ -44,13 +44,20 @@ function factory () return function ()
     end
     assert (monitor:get_value() == disk, "Could not select disk monitoring")
 
+    local _, ports = engine:get_backend_ports ("", ARDOUR.DataType("audio"), 0, C.StringVector())
     local function patch (port, target)
-        -- New sessions may already have hardware auto-connections to
-        -- another device. Do not retain those beside the Apollo route.
-        if port:connected() then port:disconnect_all() end
-        assert (not port:connected(), "Could not clear auto-connections for " .. port:name())
-        port:connect(target)
-        assert (port:connected_to(target), "Check routing for " .. port:name())
+        -- Ardour can connect a new track to Master on its auto-connect
+        -- thread. Keep that link. An empty port is not a required step.
+        if not port:connected_to(target) then
+            if port:connected() then port:disconnect_all() end
+            port:connect(target)
+        end
+        -- A correct link beside an old hardware route is not sufficient.
+        local count = 0
+        for peer in ports[4]:iter() do
+            if port:connected_to(peer) then count = count + 1 end
+        end
+        assert (count == 1 and port:connected_to(target), "Check routing for " .. port:name())
     end
     for i, side in ipairs(sides) do
         patch (track:input():nth(i-1), source .. side)
