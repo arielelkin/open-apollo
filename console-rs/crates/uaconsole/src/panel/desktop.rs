@@ -21,6 +21,7 @@ fn disabled(ui: &mut Ui, r: Rect, text: &str) {
 
 pub fn status(s: &Desktop, live: bool) -> &'static str {
     match s.phase() {
+        "ready" | "select" | "starting" if s.close_pending() => "Closing audio…",
         "detected" if s.detail() == Some("inactive") => "Apollo detected · Audio inactive",
         "detected" if s.detail() == Some("power") => "Waiting for Apollo power cycle",
         "detected" => "Apollo detected",
@@ -50,9 +51,14 @@ pub fn status(s: &Desktop, live: bool) -> &'static str {
     }
 }
 
-pub fn header(ui: &mut Ui, s: &Desktop) {
+pub fn header(ui: &mut Ui, s: &Desktop, controls: Option<&str>) {
     let tint = if matches!(s.phase(), "ready" | "observer") { GREEN } else { DIM };
-    let state = status(s, true);
+    let problem = controls.filter(|msg| matches!(*msg,
+        "Change unconfirmed" | "Change declined" | "Controls unavailable" | "Setting changed again"));
+    let (state, tint) = match problem {
+        Some(message) if s.phase() == "ready" && !s.close_pending() && !s.recording() => (message, AMBER),
+        _ => (status(s, true), tint),
+    };
     let summary = match s.sample_rate() {
         Some(rate) => format!("{state}   ·   {} kHz", rate as f64 / 1000.0),
         None => state.into(),
@@ -60,14 +66,19 @@ pub fn header(ui: &mut Ui, s: &Desktop) {
     label(ui, Rect::new(73.0, 42.0, 270.0, 21.0), &summary, 14.0, tint, Align::Left);
 }
 
-fn route(ui: &mut Ui, r: Rect, title: &str, selected: Option<bool>) {
+fn route(ui: &mut Ui, r: Rect, title: &str, selected: Option<bool>, muted: bool) {
     let (value, tint) = match selected {
+        Some(true) if muted => ("Apollo · Muted", DIM),
         Some(true) => ("Apollo", GREEN),
         Some(false) => ("Not selected", DIM),
         None => ("—", DIM),
     };
-    label(ui, r, title, 12.0, DIM, Align::Left);
-    label(ui, r, value, 14.0, tint, Align::Right);
+    field(ui, r, title, value, tint);
+}
+
+fn field(ui: &mut Ui, r: Rect, title: &str, value: &str, tint: Rgba) {
+    label(ui, Rect::new(r.x, r.y, r.w, 18.0), title, 12.0, DIM, Align::Center);
+    label(ui, Rect::new(r.x, r.y + 19.0, r.w, 21.0), value, 14.0, tint, Align::Center);
 }
 
 fn routing_issue(s: &Desktop) -> Option<&'static str> {
@@ -92,7 +103,7 @@ fn routing_issue(s: &Desktop) -> Option<&'static str> {
         Some("sink_above") => Some("OS output above 100%"),
         // Legacy owners did not supply per-channel levels.
         Some("sink_partial") if s.output_levels().is_none_or(|(l, r)| l == r) => Some("One OS output at 0%"),
-        _ if s.input().is_some() => None,
+        _ if matches!(s.input(), Some(DesktopInput::Muted | DesktopInput::Unassigned)) => None,
         Some("source_unassigned") => Some("OS input unassigned"),
         Some("source_muted") => Some("OS input muted"),
         Some("source_zero") => Some("OS input at 0%"),
@@ -106,40 +117,34 @@ pub fn system_audio(ui: &mut Ui, s: &Desktop, width: f32) {
     if !matches!(s.phase(), "select" | "ready") { return; }
     let x = width - 492.0;
     let issue = routing_issue(s);
-    let (top, second) = if issue.is_some() { (6.0, 27.0) } else { (14.0, 39.0) };
+    let top = if issue.is_some() { 8.0 } else { 18.0 };
     ui.fill(Rect::new(x, 6.0, 464.0, 65.0), CARD);
-    let r = |dx, y, w| Rect::new(x + dx, y, w, 22.0);
     let (input, output) = s.default_routes();
-    ui.fill(Rect::new(x + 224.0, top + 2.0, 1.0, second - top + 18.0), LINE);
-    route(ui, r(18.0, top, 188.0), "OS input", input);
-    route(ui, r(242.0, top, 204.0), "OS output", output);
-
-    let input_text = match s.input() {
-        Some(DesktopInput::Levels { left, right }) => format!("L {left}%     R {right}%"),
-        Some(DesktopInput::Muted) => "Muted".to_owned(),
-        _ => String::new(),
-    };
-    label(ui, r(18.0, second, 188.0), &input_text, 14.0, TEXT, Align::Left);
-    if let Some(reason) = issue {
-        label(ui, r(18.0, 48.0, 428.0), reason, 13.0, AMBER, Align::Left);
-    }
-    if s.phase() != "ready" || s.recording() || output != Some(true) { return; }
-    let Some((_, muted)) = s.volume() else { return };
-    if let Some((left, right)) = s.output_levels() {
+    let volume = if s.phase() == "ready" && !s.recording() {
+        s.volume().zip(s.output_levels())
+    } else { None };
+    let w = 464.0 / if volume.is_some() { 3.0 } else { 2.0 };
+    let cell = |i: f32| Rect::new(x + i * w, top, w, 40.0);
+    ui.fill(Rect::new(x + w, top, 1.0, 40.0), LINE);
+    route(ui, cell(0.0), "OS input", input, s.input() == Some(DesktopInput::Muted));
+    route(ui, cell(1.0), "OS output", output, false);
+    if let Some(((_, muted), (left, right))) = volume {
+        ui.fill(Rect::new(x + 2.0 * w, top, 1.0, 40.0), LINE);
         let level = if left == right { format!("{left}%") } else { format!("L {left}% R {right}%") };
-        let level_row = r(242.0, second, 204.0);
-        label(ui, level_row, if muted { "Muted" } else { "Volume" }, 12.0, DIM, Align::Left);
-        label(ui, level_row, &level, 14.0, if muted { DIM } else { TEXT }, Align::Right);
+        field(ui, cell(2.0), if muted { "OS volume · Muted" } else { "OS volume" },
+              &level, if muted { DIM } else { TEXT });
+    }
+    if let Some(reason) = issue {
+        label(ui, Rect::new(x + 8.0, 48.0, 448.0, 21.0), reason, 13.0, AMBER, Align::Center);
     }
 }
 
-pub fn transport(ui: &mut Ui, s: &Desktop) {
-    let r = |x, w| Rect::new(x, 502.0, w, 44.0);
+/// A session owner that still needs confirmation gets the vacant header
+/// space. An ordinary connected session has no transport controls.
+pub fn confirmation(ui: &mut Ui, s: &Desktop, width: f32) {
     if matches!(s.phase(), "finish" | "interrupt") {
-        // An interruption can arrive between clicks. Keep confirmation
-        // separate from the Disconnect button.
         let text = if s.recording() { "Recording stopped" } else { "Speakers off" };
-        let confirm = r(358.0, 188.0);
+        let confirm = Rect::new(width - 216.0, 16.0, 188.0, 44.0);
         if s.can_disconnect() {
             button(ui, s, confirm, "off", text);
         } else {
@@ -153,14 +158,7 @@ pub fn transport(ui: &mut Ui, s: &Desktop) {
                 Some("monitor_inputs") => "Input routing changed",
                 _ => return,
             };
-            label(ui, r(28.0, 318.0), reason, 14.0, DIM, Align::Left);
+            label(ui, Rect::new(width - 492.0, 16.0, 258.0, 44.0), reason, 14.0, DIM, Align::Right);
         }
-        return;
-    }
-    if s.recording() && s.phase() == "ready" {
-        label(ui, r(28.0, 520.0), "Recording mode", 15.0, DIM, Align::Left);
-    }
-    if matches!(s.phase(), "ready" | "select") {
-        button(ui, s, r(761.0, 171.0), "stop", "Disconnect");
     }
 }

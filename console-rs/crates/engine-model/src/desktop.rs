@@ -174,7 +174,7 @@ impl Desktop {
         matches!(self.phase(), "waiting" | "absent" | "detected" | "observer" | "closed" | "error" | "lost" | "hold")
     }
 
-    /// Only a window close, not the Disconnect button, asks to exit.
+    /// An ordinary window close asks the owner to stop before exiting.
     /// The separate on-screen confirmation is the only source of "off".
     pub fn request_close(&self) -> bool {
         if self.idle() {

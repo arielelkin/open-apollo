@@ -44,8 +44,9 @@ impl Keyboard {
             (HitKind::Tap, Enter | Space) => vec![Action::Tap(hit.id.clone())],
             (HitKind::Encoder { .. }, ArrowUp | ArrowRight | ArrowDown | ArrowLeft) => {
                 let lines = if matches!(key, ArrowUp | ArrowRight) { 1.0 } else { -1.0 };
+                // Arrow keys always move by one hardware tick.
                 crate::input::wheel_actions(std::slice::from_ref(hit), hit.rect.x + 1.0, hit.rect.y + 1.0,
-                                            lines, false, false).unwrap_or_default()
+                                            lines, true, false).unwrap_or_default()
             }
             _ => vec![],
         }

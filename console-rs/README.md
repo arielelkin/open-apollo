@@ -73,19 +73,25 @@ Filled switches show active settings. A dash indicates missing readback.
 The [local session](../mixer-engine/PANEL-MONITOR.md#local-panel-controls)
 supplies the available actions.
 Drag a knob up or down, holding **Shift** for smaller steps, or scroll
-over a knob. Each wheel notch changes MON or headphone level by 0.5 dB
-and input gain by 1 dB. If a Twin MkII reads 0 dB on LINE, the first
+over a knob. Each wheel notch changes MON or headphone level by 2 dB
+or 0.5 dB with **Shift**. One continuous scroll can change either output
+by up to 6 dB. Input gain changes by 1 dB per notch.
+If a Twin MkII reads 0 dB on LINE, the first
 upward step reaches 10 dB, its lowest writable gain. Scrolling down
 from zero leaves the gain alone.
-Amber marks a preview. Releasing the pointer or finishing a scroll
-submits one change. The device reading takes over as soon as it moves.
+Amber marks a preview. The device reading takes over as soon as it moves.
+In desktop mode 3 you can preview another knob while Console checks
+a level, gain or switch change. A preview started during that check
+is discarded. Start a new drag or scroll again after the check to
+change the setting. Switches wait for fresh readback.
 Press **Esc** to cancel a gesture. A dimmed number is read-only.
 The green strip header always follows the physical selector.
 
 Clicking, dragging or scrolling a knob selects it for the arrow keys
 without moving the physical selector. Wait for a scroll to finish before
 using the keys. **Tab** or **Shift+Tab** moves the amber outline between
-available controls. Arrow keys move a knob one step. **Space** or **Enter**
+available controls. Arrow keys move outputs by 0.5 dB and input gain by
+1 dB. **Space** or **Enter**
 toggles a switch. Each press sends at most one change. **Esc** clears
 keyboard focus.
 
@@ -151,17 +157,18 @@ The launcher sends device availability, routing and level data over stdin
 and receives desktop button requests over stdout. **MUTE** becomes a red
 **UNMUTE** when muted. On input strips these buttons affect monitoring
 only, leaving recording intact. **MON** controls the hardware monitor
-outputs. The top bar shows OS routes, levels and mute status. Adjust
-them in system sound settings. OS output volume acts on the virtual
+outputs. The top bar shows the default OS input, default OS output
+and playback volume. Adjust them in system sound settings. The input
+knobs show the Apollo’s preamp gains. OS output volume acts on the virtual
 playback device before both hardware volume controls. At 100% the
 desktop bridge passes playback at unity gain. Earlier bounded sessions
 attenuated playback by about 36 dB. Start at a low hardware level when
 switching profiles. Desktop processing and individual app volumes can
-also affect levels. The monitor
-and headphone rings follow the mixer taper while the dB values show the
-device readback. The owner can supply
-`--monitor-socket PATH` separately for the hardware controls. **Disconnect**
-stops accepting edits, clears active input sends and closes the audio path.
+also affect levels. The white pointer on each knob moves evenly with
+the dB value. On MON and headphones, noon is −48 dB. The segmented outer
+rings follow the mixer taper, so their angles can differ from the pointers.
+The owner can supply
+`--monitor-socket PATH` separately for the hardware controls.
 Additional windows show **Connected · Read only** and follow an existing
 session. Starting the panel by itself grants no driver access.
 **Driver update required** means the installed package is out of date or
@@ -174,9 +181,10 @@ and **F1** for performance statistics.
 
 On Linux, **Ctrl+Q** quits Console. **Ctrl+W** and **Alt+F4** close
 the focused window. During playback, quitting Console or closing
-the main window starts the same process as **Disconnect**. Console exits
-when the launcher reports that audio has disconnected. **Disconnect**
-alone leaves the window open.
+the main window stops accepting edits, clears active input sends and
+closes the audio path. Console exits once the owner reports that audio
+has disconnected. Powering off the interface while Console remains
+open returns to device discovery.
 
 During an attended Linux [monitor check](../mixer-engine/PANEL-MONITOR.md),
 use the local port and socket supplied by the supervisor.
@@ -243,7 +251,7 @@ The app and CLI run as the desktop user.
    OS mute and volume settings. If a stream is still connected at shutdown,
    its Apollo endpoint can remain visible and silent until reconnection or
    logout. Select a different device in OS settings to move the stream.
-4. Save recordings before **Disconnect**. After a successful cold start
+4. Save recordings before closing Console or powering off the interface. After a successful cold start
    the next attachment needs a power cycle of the Apollo. Close Console
    before reinstalling. The user uninstall option leaves the system
    service installed.

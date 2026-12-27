@@ -331,8 +331,8 @@ pub enum HitKind {
     /// A rotary knob: a [`HitKind::Drag`] that follows Settings › CONTROLS MODE
     /// ([`Interaction::controls_mode`]); the hit rect is centred on the knob.
     Knob { value: f64, span: f32, reset: Option<f64> },
-    /// Hardware encoder. A vertical drag spans `span` points and a wheel
-    /// notch moves one of `steps` intervals. No reset, jump or grouping.
+    /// Hardware encoder. A vertical drag spans `span` points across
+    /// `steps` hardware intervals. No reset, jump or grouping.
     Encoder { value: f64, steps: u16, span: f32 },
 }
 

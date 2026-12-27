@@ -819,17 +819,17 @@ impl App {
             return;
         }
         if lines.1 != 0.0 && !self.interaction.is_dragging() {
-            // While an edit is pending the knob has no hit region. Ignore
-            // further notches instead of panning a different knob into view.
-            if crate::panel::observer(&*self.model).is_some_and(|m| m.panel_change_pending()) {
-                return;
-            }
             if self.dirty {
                 self.rebuild();
             }
             let hits = active_hits!(self);
             if let Some(actions) = self.encoder_wheel.scroll(hits, (x, y), lines.1, fine, self.mods.alt_key()) {
                 self.apply(actions);
+                return;
+            }
+            // Independent knobs may still preview. Ignore notches over a
+            // busy knob instead of panning a different one into view.
+            if crate::panel::observer(&*self.model).is_some_and(|m| m.panel_change_pending()) {
                 return;
             }
             if self.mixer.wheel(
@@ -1344,9 +1344,8 @@ impl ApplicationHandler for App {
             self.changed();
         }
         // A wheel has no button release. Submit once when the burst ends,
-        // rechecking the original control id against pending panel updates.
+        // letting the model discard preview-only gestures before it pumps.
         if let Some(end) = self.encoder_wheel.finish_if_due(now) {
-            self.model.pump();
             self.apply(vec![end]);
         }
         let wheel_deadline = self.encoder_wheel.deadline();

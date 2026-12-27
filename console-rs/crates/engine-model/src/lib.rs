@@ -1005,6 +1005,12 @@ impl MixerModel for EngineMixer {
                     session.request(name);
                 }
             } else {
+                // A gesture ending during readback is a local preview.
+                // Do not let a receipt arriving in pump() turn it into a write.
+                if matches!(action, Action::GestureEnd(_)) && self.panel_change_pending() {
+                    self.cancel_panel_drag();
+                    return;
+                }
                 // Invalidate stale tokens and desktop phases before accepting
                 // a tap or committing the final value of a drag.
                 if matches!(action, Action::Tap(_) | Action::GestureEnd(_)) {

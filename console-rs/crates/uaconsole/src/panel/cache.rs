@@ -176,7 +176,7 @@ mod tests {
             let frame = Frame {
                 panel_base,
                 list: ui.list,
-                layout: crate::panel::layout(&Default::default()),
+                layout: crate::panel::layout(&Default::default(), true),
                 hits: vec![],
                 scrolls: vec![],
                 layers: vec![],

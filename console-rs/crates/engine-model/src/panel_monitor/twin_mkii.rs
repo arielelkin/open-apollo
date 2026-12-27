@@ -1,7 +1,7 @@
 //! Twin MkII local control protocol. The same guard protects the live
 //! session and the older single-operation supervisor. No other observer
 //! inherits these operation names, encoder limits or physical interlocks.
-use super::{Action, Control, ControlId, EngineMixer, OFFER, Offer, PanelControl};
+use super::{Action, Control, ControlId, EngineMixer, OFFER, Offer, PREVIEW_WINDOW, PanelControl};
 use ua_engine::{Value, tapers};
 use PanelControl::*;
 
@@ -277,6 +277,10 @@ struct RuntimeControl<'a> {
 }
 
 impl PanelControl {
+    fn knob(self) -> bool {
+        matches!(self, Level | HP | Gain(_))
+    }
+
     /// Identify a control across owner token rotations. A match does not
     /// authorize an action. Dispatch still compares the entire current id.
     pub fn from_id(id: &ControlId) -> Option<Self> {
@@ -454,7 +458,7 @@ impl EngineMixer {
 
     fn runtime_control(&self, kind: PanelControl) -> Option<RuntimeControl<'_>> {
         let client = self.monitor_client.as_ref()?;
-        if client.pending.is_some() || client.failed || client.ended
+        if client.failed || client.ended
             || self.desktop.as_ref().is_some_and(|s| {
                 client.desktop_session.is_none() || s.control_session() != client.desktop_session
             })
@@ -462,8 +466,16 @@ impl EngineMixer {
         {
             return None;
         }
-        let text = self.runtime_property()?;
+        let mut text = self.runtime_property()?;
+        if let Some(p) = &client.pending {
+            let previous = p.preview_grant.as_deref()?;
+            if !kind.knob() || kind == p.offer.runtime?.0 || p.start.elapsed() >= PREVIEW_WINDOW {
+                return None;
+            }
+            if text.is_empty() { text = previous; }
+        }
         let grant = capability(text, kind, self.desktop.is_some())?;
+        if client.pending.is_some() && grant.policy != Policy::Desktop { return None; }
         if client.consumed.as_ref().is_some_and(|(token, _)| token == grant.token) { return None; }
         let focus = self.panel_value("/devices/0/FrontPanelFocus")?.as_str()?;
         // A desktop source change shares the parked preamp checks with
@@ -489,9 +501,12 @@ impl EngineMixer {
                     return None;
                 }
             }
-            return (!bench).then(|| RuntimeControl {
-                id: kind.id(&grant, focus, current), current, attenuate_only: false, grant,
-            });
+            let mut id = kind.id(&grant, focus, current);
+            if client.pending.is_some() {
+                // This hit is for motion only. It can never equal a wire grant.
+                id.strip = id.strip.replacen("panel-", "panel-~", 1).into();
+            }
+            return (!bench).then_some(RuntimeControl { id, current, attenuate_only: false, grant });
         }
         if matches!(kind, Gain(_)) && !(10..=47).contains(&current) { return None; }
         if self.panel_value("/TalkbackOn")?.as_bool() != Some(false)
@@ -533,12 +548,16 @@ impl EngineMixer {
         self.runtime_control(kind).map(|control| control.id)
     }
 
+    pub(super) fn available_controls(&self) -> Vec<PanelControl> {
+        KEYS.iter().filter_map(|&(_, kind)| self.panel_control(kind).map(|_| kind)).collect()
+    }
+
     pub(super) fn has_runtime_control(&self) -> bool {
         KEYS.iter().any(|(_, kind)| self.panel_control(*kind).is_some())
     }
 
     pub(super) fn current_drag(&self, id: &ControlId) -> bool {
-        [Level, HP, Gain(0), Gain(1)].into_iter().any(|kind| self.panel_control(kind).as_ref() == Some(id))
+        PanelControl::from_id(id).is_some_and(|kind| kind.knob() && self.panel_control(kind).as_ref() == Some(id))
     }
 
     pub fn cancel_panel_drag(&mut self) -> bool {
@@ -549,7 +568,7 @@ impl EngineMixer {
     /// never becomes the source for hit testing, new commands or receipts.
     pub fn panel_preview(&self, kind: PanelControl) -> Option<f64> {
         let client = self.monitor_client.as_ref()?;
-        let value = if let Some((id, value)) = &client.drag {
+        let value = if let Some((id, value)) = client.drag.as_ref().filter(|(id, _)| PanelControl::from_id(id) == Some(kind)) {
             if self.panel_control(kind)? != *id { return None; }
             *value
         } else {
@@ -590,7 +609,7 @@ impl EngineMixer {
         };
         let mut target = self.panel_mon()?;
         let client = self.monitor_client.as_mut()?;
-        let knob = matches!(kind, Level | HP | Gain(_));
+        let knob = kind.knob();
         let value = match action {
             Action::GestureBegin(_) if knob => {
                 client.drag = Some((id.clone(), current));
@@ -606,7 +625,7 @@ impl EngineMixer {
             Action::Tap(_) if !knob && client.drag.is_none() => 1 - current,
             _ => return None,
         };
-        if value == current || (attenuate_only && value > current) { return None; }
+        if client.pending.is_some() || value == current || (attenuate_only && value > current) { return None; }
         if policy != Policy::Desktop {
             if kind == HP && (value > 148 || value > hp_limit(current, ceiling)) { return None; }
             if let Gain(_) = kind {

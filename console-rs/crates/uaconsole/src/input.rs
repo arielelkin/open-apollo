@@ -12,6 +12,9 @@ pub const WHEEL_STEP: f64 = 0.01;
 pub const WHEEL_STEP_FINE: f64 = 0.001;
 /// Touchpad pixels per wheel line.
 pub const PIXELS_PER_LINE: f64 = 24.0;
+/// MON and HP use half-dB ticks. Limit a whole scroll burst to 6 dB.
+const OUTPUT_TICKS_PER_LINE: f64 = 4.0;
+const OUTPUT_BURST_TICKS: f64 = 12.0;
 
 /// Second press within [`DOUBLE_CLICK`] at (nearly) the same spot.
 #[derive(Default)]
@@ -42,6 +45,7 @@ pub struct Wheel {
 
 struct Turn {
     id: ControlId,
+    origin: f64,
     position: f64,
     residual: f64,
     end: Instant,
@@ -72,15 +76,28 @@ impl Wheel {
                 let mut actions = Vec::new();
                 let end = Instant::now() + Duration::from_millis(120);
                 if self.turn.as_ref().is_none_or(|t| t.id != *id) {
-                    self.turn = Some(Turn { id: id.clone(), position: *value, residual: 0.0, end });
+                    self.turn = Some(Turn { id: id.clone(), origin: *value, position: *value, residual: 0.0, end });
                     actions.push(Action::GestureBegin(id.clone()));
                 }
                 let turn = self.turn.as_mut().unwrap();
                 turn.end = end;
-                let distance = turn.residual + lines;
+                let steps = f64::from(*steps);
+                let distance = if id.control == rack::Control::MonitorLevel {
+                    // Accumulate trackpad motion in ticks, including across Shift
+                    // changes. Discard excess at either stop so reversal is immediate.
+                    let ticks = lines * if fine { 1.0 } else { OUTPUT_TICKS_PER_LINE };
+                    let start = (turn.origin * steps).round();
+                    let current = (turn.position * steps).round();
+                    (turn.residual + ticks).clamp(
+                        (start - OUTPUT_BURST_TICKS).max(0.0) - current,
+                        (start + OUTPUT_BURST_TICKS).min(steps) - current,
+                    )
+                } else {
+                    turn.residual + lines
+                };
                 turn.residual = distance.fract();
                 if distance.abs() >= 1.0 {
-                    turn.position = (turn.position + distance.trunc() / f64::from(*steps)).clamp(0.0, 1.0);
+                    turn.position = (turn.position + distance.trunc() / steps).clamp(0.0, 1.0);
                     actions.push(Action::Set(id.clone(), turn.position));
                 }
                 Some(actions)
@@ -224,20 +241,25 @@ mod tests {
     }
 
     #[test]
-    fn encoder_wheel_uses_one_hardware_tick_per_notch() {
-        let id = ControlId { strip: "mon".into(), control: Control::MonitorLevel };
-        for steps in [55, 192] {
+    fn encoder_wheel_uses_four_ticks_for_outputs_and_one_for_gain_or_shift() {
+        for (name, control, steps, ticks) in [
+            ("panel-test-gain1", Control::Preamp("preamp_gain".into()), 55, 1.0),
+            ("panel-test-level", Control::MonitorLevel, 192, 4.0),
+            ("panel-test-hp", Control::MonitorLevel, 192, 4.0),
+        ] {
+            let id = ControlId { strip: name.into(), control };
             let hits = [Hit {
                 rect: Rect::new(0.0, 0.0, 10.0, 10.0),
                 id: id.clone(),
                 kind: HitKind::Encoder { value: 0.5, steps, span: 300.0 },
             }];
             for fine in [true, false] {
+                let per_line = if fine { 1.0 } else { ticks };
                 for lines in [-1.0, 1.0] {
                     let actions = wheel_actions(&hits, 1.0, 1.0, lines, fine, true).unwrap();
                     assert_eq!(actions, vec![
                         Action::GestureBegin(id.clone()),
-                        Action::Set(id.clone(), 0.5 + lines / f64::from(steps)),
+                        Action::Set(id.clone(), 0.5 + lines * per_line / f64::from(steps)),
                         Action::GestureEnd(id.clone()),
                     ]);
                 }
@@ -245,6 +267,58 @@ mod tests {
             for lines in [0.0, f64::NAN, f64::INFINITY] {
                 assert!(wheel_actions(&hits, 1.0, 1.0, lines, false, true).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn output_scroll_limits_the_entire_burst_and_reverses_at_either_stop() {
+        let id = ControlId { strip: "panel-test-level".into(), control: Control::MonitorLevel };
+        for start in [1.0_f64, 96.0, 190.0] {
+            let hits = [Hit {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0), id: id.clone(),
+                kind: HitKind::Encoder { value: start / 192.0, steps: 192, span: 300.0 },
+            }];
+            let mut wheel = Wheel::default();
+            let mut scroll = |lines, fine| wheel.scroll(&hits, (5.0, 5.0), lines, fine, false).unwrap();
+            let high = (start + 12.0).min(192.0);
+            let low = (start - 12.0).max(0.0);
+            assert_eq!(scroll(0.125, false), [Action::GestureBegin(id.clone())]);
+            for (lines, fine, expected) in [(0.5, true, start + 1.0), (100.0, false, high),
+                                            (-1.0, true, high - 1.0), (-100.0, false, low),
+                                            (1.0, false, low + 4.0)] {
+                let actions = scroll(lines, fine);
+                let [Action::Set(_, value)] = actions.as_slice() else { panic!("{actions:?}") };
+                assert!((value * 192.0 - expected).abs() < 1e-9);
+                if expected == high { assert!(scroll(20.0, false).is_empty()); }
+            }
+            assert_eq!(wheel.finish(), Some(Action::GestureEnd(id.clone())));
+        }
+    }
+
+    #[test]
+    fn pending_wheel_timer_cannot_finish_a_fresh_gesture_or_carry_over_ticks() {
+        let preview = ControlId { strip: "panel-~new.monitor.96-level".into(), control: Control::MonitorLevel };
+        let ready = ControlId { strip: "panel-new.monitor.96-level".into(), control: Control::MonitorLevel };
+        let pos = (5.0, 5.0);
+        for another_notch in [false, true] {
+            let mut wheel = Wheel::default();
+            let mut hits = [Hit {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0), id: preview.clone(),
+                kind: HitKind::Encoder { value: 0.5, steps: 192, span: 300.0 },
+            }];
+            wheel.scroll(&hits, pos, 1.125, false, false).unwrap();
+            hits[0].id = ready.clone();
+            if another_notch {
+                // Discard both the four pending ticks and the fractional remainder.
+                assert_eq!(wheel.scroll(&hits, pos, 0.125, false, false).unwrap(),
+                           [Action::GestureBegin(ready.clone())]);
+                assert_eq!(wheel.scroll(&hits, pos, 0.125, false, false).unwrap(),
+                           [Action::Set(ready.clone(), 0.5 + 1.0 / 192.0)]);
+            }
+            let end = wheel.deadline().unwrap();
+            let id = if another_notch { &ready } else { &preview };
+            assert_eq!(wheel.finish_if_due(end), Some(Action::GestureEnd(id.clone())));
+            assert!(wheel.finish_if_due(end).is_none());
         }
     }
 
@@ -257,19 +331,19 @@ mod tests {
         }];
         let mut wheel = Wheel::default();
         let pos = (5.0, 5.0);
-        assert_eq!(wheel.scroll(&hits, pos, 0.25, false, false).unwrap(), [Action::GestureBegin(id.clone())]);
-        assert!(wheel.scroll(&hits, pos, 0.5, false, false).unwrap().is_empty());
-        assert_eq!(wheel.scroll(&hits, pos, 2.25, false, false).unwrap(), [Action::Set(id.clone(), 0.5 + 3.0/192.0)]);
-        assert_eq!(wheel.scroll(&hits, pos, -1.0, false, false).unwrap(), [Action::Set(id.clone(), 0.5 + 2.0/192.0)]);
+        assert_eq!(wheel.scroll(&hits, pos, 0.125, false, false).unwrap(), [Action::GestureBegin(id.clone())]);
+        assert!(wheel.scroll(&hits, pos, 0.0625, false, false).unwrap().is_empty());
+        assert_eq!(wheel.scroll(&hits, pos, 0.5625, false, false).unwrap(), [Action::Set(id.clone(), 0.5 + 3.0/192.0)]);
+        assert_eq!(wheel.scroll(&hits, pos, -0.25, false, false).unwrap(), [Action::Set(id.clone(), 0.5 + 2.0/192.0)]);
         let end = wheel.deadline().unwrap();
         // Wayland can finish a touchpad gesture with a zero-delta event.
         assert!(wheel.scroll(&hits, pos, 0.0, false, false).is_none());
         assert!(wheel.finish_if_due(end - Duration::from_millis(1)).is_none());
         assert_eq!(wheel.finish_if_due(end), Some(Action::GestureEnd(id.clone())));
         assert!(wheel.finish_if_due(end).is_none() && wheel.deadline().is_none());
-        wheel.scroll(&hits, pos, 0.75, false, false);
+        wheel.scroll(&hits, pos, 0.125, false, false);
         hits[0].id.strip = "panel-second-hp".into();
-        assert_eq!(wheel.scroll(&hits, pos, 0.5, false, false).unwrap(),
+        assert_eq!(wheel.scroll(&hits, pos, 0.125, false, false).unwrap(),
                    [Action::GestureBegin(hits[0].id.clone())]);
         let cancelled = wheel.deadline().unwrap();
         wheel.finish(); // On focus loss the application discards the end.

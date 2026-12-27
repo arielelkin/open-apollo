@@ -34,6 +34,7 @@ pub enum PanelControl {
 
 const OFFER: &str = "/devices/0/PanelMonitorOffer";
 const LIMIT: Duration = Duration::from_secs(13);
+const PREVIEW_WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(Debug)]
 struct Offer {
@@ -134,6 +135,9 @@ struct Pending {
     start: Instant,
     result: Receiver<Receipt>,
     received: bool,
+    // The owner withdraws its entire grant while checking the hardware.
+    // Keep only enough context to start a local, independent knob gesture.
+    preview_grant: Option<String>,
 }
 
 pub(crate) struct Client {
@@ -146,6 +150,8 @@ pub(crate) struct Client {
     ended: bool,
     drag: Option<(ControlId, u8)>,
     consumed: Option<(String, Receipt)>,
+    // For paint only. No tokens or command targets survive in this list.
+    recent: Option<(Instant, Vec<PanelControl>)>,
 }
 
 impl EngineMixer {
@@ -153,7 +159,7 @@ impl EngineMixer {
         if cfg!(target_os = "linux") && self.panel_only {
             self.monitor_client = socket.filter(|p| p.is_absolute()).map(|socket| Client {
                 socket, generation: None, desktop_session: None, pending: None, verified: None,
-                failed: false, ended: false, drag: None, consumed: None,
+                failed: false, ended: false, drag: None, consumed: None, recent: None,
             });
         }
         self
@@ -224,6 +230,13 @@ impl EngineMixer {
         self.monitor_client.as_ref().is_some_and(|client| client.pending.is_some())
     }
 
+    /// Keep a normal control's colour while the owner withdraws the whole
+    /// panel for a single edit. Only panel_control() returns an actionable id.
+    pub fn panel_was_enabled(&self, kind: PanelControl) -> bool {
+        self.monitor_client.as_ref().and_then(|c| c.recent.as_ref())
+            .is_some_and(|(start, controls)| start.elapsed() < PREVIEW_WINDOW && controls.contains(&kind))
+    }
+
     pub fn panel_monitor_status(&self) -> Option<&'static str> {
         let client = self.monitor_client.as_ref()?;
         if !client.failed && !client.ended && (!self.panel_live() || !self.monitor_capable()) {
@@ -240,7 +253,7 @@ impl EngineMixer {
                 "Mixer ready"
             } else if matches!(client.consumed, Some((_, Receipt::Changed))) {
                 "Setting changed again"
-            } else if client.consumed.is_some() {
+            } else if matches!(client.consumed, Some((_, Receipt::Declined))) {
                 "Change declined"
             } else {
                 "Hardware read only"
@@ -277,7 +290,10 @@ impl EngineMixer {
             self.current_offer().filter(|o| matches!(action, Action::Tap(id) if o.id == *id))
         };
         let Some(offer) = offer else { return };
+        let painted = (offer.desktop3 && self.desktop.is_some()).then(|| self.available_controls());
+        let preview_grant = self.runtime_property().filter(|_| offer.physical_control()).map(str::to_owned);
         let client = self.monitor_client.as_mut().unwrap();
+        if client.pending.is_some() { return; }
         let start = Instant::now();
         let (sender, result) = mpsc::channel();
         let socket = client.socket.clone();
@@ -291,14 +307,18 @@ impl EngineMixer {
             return;
         }
         client.consumed = None;
+        client.recent = painted.map(|keys| (start, keys));
         client.generation = self.store.connection().map(|c| c.generation());
-        client.pending = Some(Pending { offer, start, result, received: false });
+        client.pending = Some(Pending { offer, start, result, received: false, preview_grant });
     }
 
     pub(crate) fn poll_monitor(&mut self) -> bool {
         if self.monitor_client.is_none() {
             return false;
         }
+        let expired = self.monitor_client.as_mut().and_then(|c| c.pending.as_mut()).is_some_and(|p| {
+            p.start.elapsed() >= PREVIEW_WINDOW && p.preview_grant.take().is_some()
+        });
         let stale_drag = self.monitor_client.as_ref().and_then(|c| c.drag.as_ref())
             .is_some_and(|(id, _)| !self.current_drag(id));
         if stale_drag { self.cancel_panel_drag(); }
@@ -310,12 +330,22 @@ impl EngineMixer {
             .filter(|_| self.runtime_property().is_some() && live.is_some());
         let client = self.monitor_client.as_mut().unwrap();
         let changed = client.poll(live, generation, confirmed);
+        // Receipts and grants arrive on different connections. Clear the
+        // old colours on a fresh grant, a real problem, or loss of the owner.
+        let refreshed = client.recent.as_ref().is_some_and(|(start, _)| {
+            start.elapsed() >= PREVIEW_WINDOW || client.failed || client.ended
+                || session.is_none() || session != client.desktop_session
+                || (client.pending.is_none() && !matches!(client.consumed, Some((_, Receipt::Confirmed))))
+        });
+        let renewed = client.recent.is_some() && client.pending.is_none() && self.has_runtime_control();
+        let client = self.monitor_client.as_mut().unwrap();
+        if refreshed || renewed { client.recent = None; }
         if let (Some(session), Some(generation)) = (session, generation) {
             if client.adopt_session(session, generation) { return true; }
         } else if self.desktop.is_none() && client.generation.is_none() && live.is_some() {
             client.generation = generation;
         }
-        changed || stale_drag
+        changed || stale_drag || expired || refreshed || renewed
     }
 }
 
@@ -335,11 +365,20 @@ impl Client {
         self.ended = false;
         self.verified = None;
         self.consumed = None;
+        self.recent = None;
         self.drag = None;
         true
     }
 
     fn poll(&mut self, live: Option<(u8, bool)>, generation: Option<u64>, confirmed: bool) -> bool {
+        let changed = self.poll_receipt(live, generation, confirmed);
+        // No pending gesture may survive a receipt, including a held
+        // pointer or a wheel burst whose end timer has not yet fired.
+        if changed { self.drag = None; }
+        changed
+    }
+
+    fn poll_receipt(&mut self, live: Option<(u8, bool)>, generation: Option<u64>, confirmed: bool) -> bool {
         if self.failed || self.ended {
             return false;
         }
@@ -384,6 +423,10 @@ impl Client {
         // Runtime receipts use the commanded field's readback. A physical
         // MON turn in the meantime is independent of an input edit.
         if p.received && confirmed && (p.offer.runtime.is_some() || Some(p.offer.target) == live) {
+            if p.offer.runtime.is_some() {
+                self.consumed = p.offer.message.split_once(' ')
+                    .map(|(token, _)| (token.to_owned(), Receipt::Confirmed));
+            }
             // The runtime has a typed receipt, never external recorder proof.
             self.verified = self.pending.take().map(|p| p.offer).filter(|o| o.runtime.is_none());
             return true;
@@ -423,9 +466,30 @@ mod tests {
     fn pending() -> (Client, mpsc::Sender<Receipt>) {
         let (sender, result) = mpsc::channel();
         let offer = parse("0123456789abcdef0123456789abcdef 148 0 136 0", (148, false)).unwrap();
-        let request = Pending { offer, start: Instant::now(), result, received: false };
+        let request = Pending { offer, start: Instant::now(), result, received: false, preview_grant: None };
         (Client { socket: PathBuf::new(), generation: Some(5), desktop_session: None, pending: Some(request),
-                  verified: None, failed: false, ended: false, drag: None, consumed: None }, sender)
+                  verified: None, failed: false, ended: false, drag: None, consumed: None, recent: None }, sender)
+    }
+
+    #[test]
+    fn every_receipt_drops_a_held_preview_and_consumes_the_old_grant() {
+        for receipt in [Receipt::Confirmed, Receipt::Declined, Receipt::Changed, Receipt::Unknown] {
+            let (mut client, sender) = pending();
+            let p = client.pending.as_mut().unwrap();
+            p.offer.runtime = Some((PanelControl::Level, 136));
+            p.offer.desktop3 = true;
+            client.drag = Some((ControlId { strip: "panel-~preview-hp".into(), control: Control::MonitorLevel }, 90));
+            assert!(!client.poll(Some((136, false)), Some(5), true));
+            assert!(client.drag.is_some());
+            sender.send(receipt).unwrap();
+            assert!(client.poll(Some((136, false)), Some(5), true));
+            assert!(client.drag.is_none());
+            if receipt == Receipt::Unknown {
+                assert!(client.failed);
+            } else {
+                assert_eq!(client.consumed, Some(("0123456789abcdef0123456789abcdef".into(), receipt)));
+            }
+        }
     }
 
     #[test]

@@ -25,6 +25,8 @@
 //! menu LABEL          click the row LABEL of the open menu (opens submenus on the way)
 //! key TEXT|enter|escape|backspace   text to the focused field
 //! command ID          a Console command id (`show_browser`, `undo`, …)
+//! close               request shutdown from the desktop owner
+//! controls ready|idle|pending   check write readiness or pending readback
 //! wait MS             pump the model for MS milliseconds
 //! await text TEXT / await monitor MUTE MONO READOUT   pump until matched (≤ 5 s)
 //! settle              pump until nothing changes for 300 ms (≤ 5 s)
@@ -412,12 +414,12 @@ impl Driver {
                 let lines = num(1)?;
                 self.move_to(p, 1);
                 if !self.route(PointerEvent::Wheel { x: p.0, y: p.1, lines, fine: shift })
-                    && lines != 0.0 && !self.interaction.is_dragging()
-                    && !crate::panel::observer(&*self.model).is_some_and(|m| m.panel_change_pending()) {
+                    && lines != 0.0 && !self.interaction.is_dragging() {
                     let adjust = crate::input::wheel_actions(&self.frame.hits, p.0, p.1, lines as f64, shift, keys.alt);
                     if let Some(actions) = adjust {
                         self.apply(actions);
-                    } else if self.mixer.wheel(&self.frame.scrolls, p.0, p.1, -lines * crate::app::SCROLL_PER_LINE) {
+                    } else if !crate::panel::observer(&*self.model).is_some_and(|m| m.panel_change_pending())
+                        && self.mixer.wheel(&self.frame.scrolls, p.0, p.1, -lines * crate::app::SCROLL_PER_LINE) {
                         self.rebuild();
                     }
                 }
@@ -465,8 +467,8 @@ impl Driver {
             "wait" => self.pump(Duration::from_millis(num(0)? as u64)),
             "await" => {
                 // Retry only observations. Never replay a click or an edit.
-                if !matches!(arg(0)?, "text" | "monitor" | "fill" | "hits") || args.len() < 2 {
-                    return Err("await requires a text, monitor, fill or hits assertion".into());
+                if !matches!(arg(0)?, "text" | "monitor" | "fill" | "hits" | "controls") || args.len() < 2 {
+                    return Err("await requires a text, monitor, fill, hits or controls assertion".into());
                 }
                 let check = args.join(" ");
                 let start = Instant::now();
@@ -479,6 +481,26 @@ impl Driver {
                 }
             }
             "settle" => self.settle(),
+            "close" => {
+                crate::panel::cancel_drag(&mut *self.model, &mut self.interaction);
+                self.model.pump();
+                let session = crate::panel::observer(&*self.model).and_then(|m| m.desktop())
+                    .ok_or("close requires a desktop session")?;
+                session.request_close();
+                self.rebuild();
+            }
+            "controls" => {
+                let panel = crate::panel::observer(&*self.model).ok_or("expected a mixer panel")?;
+                let ok = match arg(0)? {
+                    "ready" => panel.panel_monitor_status() == Some("Mixer ready"),
+                    "pending" => panel.panel_change_pending(),
+                    "idle" => !panel.panel_change_pending(),
+                    _ => return Err("expected controls ready, idle or pending".into()),
+                };
+                if !ok {
+                    return Err(format!("expected {}, got {:?}", args[0], panel.panel_monitor_status()));
+                }
+            }
             "shot" => self.shot(Path::new(arg(0)?))?,
             "monitor" => {
                 let state = self.model.monitor();
