@@ -72,6 +72,9 @@ class Desktop:
         # A normal desktop session may leave the user's choices to
         # WirePlumber after both selections have been confirmed.
         self.keep_defaults = False
+        # A confirmed hardware disconnect ends audio immediately, but the
+        # user's device preferences still apply on the next attachment.
+        self.detached = False
         self.published = {}
 
     def pact(self, *args):
@@ -229,6 +232,7 @@ class Desktop:
         # Even if the server vanished, signal both clients. Never unload
         # modules by number in a restarted or unrelated desktop daemon.
         active = set()
+        clean = clean and not self.detached
         failed_launch = starting and bool(self.children)
 
         def inspect():
@@ -257,7 +261,8 @@ class Desktop:
                          and all(p.poll() is None for p in self.children[:len(present)]))
                 if self.mute_fallbacks(nodes):
                     clean = False
-                if self.published and (starting or not clean or not self.keep_defaults):
+                remember = self.keep_defaults and not starting and (clean or self.detached)
+                if self.published and not remember:
                     self.restore_defaults(present)
         finally:
             for child in self.children:

@@ -161,7 +161,8 @@ def test_desktop_restore_defaults(tmp_path, monkeypatch, selection):
 @pytest.mark.parametrize("remember", [False, True])
 @pytest.mark.parametrize("case", ["paused", "active", "orphan", "volume-key", "port",
                                   "muted-port", "hotplug", "replaced", "level", "late-loss",
-                                  "late-playback", "unlinked", "missing"])
+                                  "late-playback", "unlinked", "missing", "detached",
+                                  "detached-pending"])
 def test_desktop_fallback_mute(tmp_path, monkeypatch, case, remember):
     """A stream waiting for a replacement target can appear corked."""
     monkeypatch.syspath_prepend(str(ENGINE_DIR.parent / "tools"))
@@ -189,11 +190,12 @@ def test_desktop_fallback_mute(tmp_path, monkeypatch, case, remember):
     sink, source = [node(name, i, False) for i, name in enumerate(desktop.NAMES.values(), 8)]
     session.published = {"sink": desktop.identity(sink), "source": desktop.identity(source)}
     session.keep_defaults = remember
+    session.detached = case.startswith("detached")
     stream = dict(index=12, sink=4294967295 if case == "orphan" else 8, corked=case != "active")
     target = 4294967295 if case in ("orphan", "unlinked") else 7
     state = dict(sinks=[fallback], sources=[], sink_inputs=[dict(stream, sink=target)], source_outputs=[])
     before = dict(state, sinks=[fallback, sink], sources=[source], sink_inputs=[stream])
-    if case == "orphan":
+    if case in ("orphan", "detached"):
         before = state
     if case == "missing":
         before = dict(state, sources=[source])
