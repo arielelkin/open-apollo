@@ -342,8 +342,12 @@ impl EngineMixer {
         })
     }
 
-    pub fn panel_hp_can_raise(&self) -> bool {
-        self.runtime_control(Headphones).is_some_and(|c| hp_limit(c.current, c.grant.hp_max) > c.current)
+    /// Highest attainable level for the next adjustment, including the
+    /// 6 dB step limit. The physical limit may be higher.
+    pub fn panel_hp_raise_limit_db(&self) -> Option<f64> {
+        let c = self.runtime_control(Headphones)?;
+        let limit = hp_limit(c.current, c.grant.hp_max);
+        (limit > c.current).then_some((f64::from(limit) - 192.0) / 2.0)
     }
 
     pub fn panel_gain_limit(&self, index: usize) -> Option<u8> {

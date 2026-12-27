@@ -84,8 +84,8 @@ Return to muted minimum to clear both separately if needed.
 For headphones, turn off both direct sends, DIM and MONO. Keep MON muted
 at minimum or playing at −28 dB or below after unmuting at minimum.
 Select headphones on the physical panel. **Lower only** means
-the owner allows attenuation. **Level** also allows an increase within
-the owner's limit, up to 6 dB per gesture and at most −22 dB. To establish
+the owner allows attenuation. **Up to** shows the highest level available
+on the next gesture, up to 6 dB higher and at most −22 dB. To establish
 the limit, select HP and turn its physical level down to minimum, then
 up to the desired maximum. Leaving HP focus, changing MON level or
 switching MON mute clears it. The first

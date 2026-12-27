@@ -72,9 +72,13 @@ pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect
             None => ("GAIN".to_owned(), DIM),
         })
     } else if kind == PanelControl::Headphones && db.is_some() {
-        Some(if action.is_none() { ("Read only".into(), DIM) }
-             else if mixer.panel_hp_can_raise() { ("Level".into(), BLUE) }
-             else { ("Lower only".into(), BLUE) })
+        Some(if action.is_none() {
+            ("Read only".into(), DIM)
+        } else if let Some(limit) = mixer.panel_hp_raise_limit_db() {
+            (format!("Up to {}", tapers::format_monitor_db(limit)), BLUE)
+        } else {
+            ("Lower only".into(), BLUE)
+        })
     } else {
         None
     };
