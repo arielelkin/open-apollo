@@ -263,6 +263,34 @@ def test_headphone_ceiling_is_a_grant_and_never_a_command():
     asyncio.run(run())
 
 
+@unprivileged
+def test_headphone_cli_during_stereo_playback():
+    async def run():
+        async with running(runtime=True) as (session, source, port):
+            source.state = (136, False)
+            source.applied = dict(source.current, front_panel_focus="headphone",
+                                  monitor_level_raw=136, monitor_mute=False,
+                                  monitor_level_tapered=control.monitor_hw_to_tapered(136))
+            await wait(lambda: session.previous == source.applied)
+            assert not session.options  # No unmute at zero yet.
+            source.applied = None
+            source.state = (0, False)
+            await wait(lambda: session.unmuted_at_zero)
+            source.state = (136, False)
+            await wait(lambda: session.resume == 136)
+            source.applied = dict(source.current, front_panel_focus="headphone")
+            source.hp_ceiling = 44
+            await wait(lambda: session.options == ("hp",))
+            before = source.current.copy()
+            assert (await cli(session, port, "hp", "-80"))[0] == 0
+            assert session.options == ("hp", "hpmax44")
+            assert source.current == dict(before, hp1_level_raw=32,
+                                          hp1_level_tapered=control.monitor_hw_to_tapered(32))
+            assert (await cli(session, port, "hp", "-74"))[0] == 0
+            assert source.current == before and not session.invalid
+    asyncio.run(run())
+
+
 def test_headphone_modes_and_input_grants():
     state = Panel().poll()[0]
     state.update(monitor_level_raw=0, monitor_mute=True, hp1_level_raw=0)
@@ -281,10 +309,15 @@ def test_headphone_modes_and_input_grants():
         for fields in ({"monitor_level_raw": 1}, {"direct_monitor": "input1"},
                        {"monitor_mono": True}, {"front_panel_focus": "unset"}):
             assert "hp" not in control.capabilities(dict(parked, **fields), not desktop, 0, 120)
-        for raw in (0, 12, 135, 136, 137):
+        for raw in (0, 1, 12, 135, 136, 137):
             playing = dict(parked, monitor_mute=False, monitor_level_raw=raw)
             assert ("hp" in control.capabilities(playing, not desktop, raw, 120)) == (
-                    not desktop and raw == 136)
+                    0 < raw <= 136 if desktop else raw == 136)
+            if desktop:
+                assert "hp" not in control.capabilities(playing, False, max(0, raw - 1), 120)
+                for fields in ({"monitor_dim": True}, {"monitor_mono": True},
+                               {"direct_monitor": "input2"}, {"preamp_0_48v": True}):
+                    assert not control.capabilities(dict(playing, **fields), False, raw, 120)
     assert control.Change("hp", 12, 0, 0).expected(state) is None
     assert control.Change("hp", 13, 0, 0, 20).expected(state) is None
     assert control.Change("hp", 12, 0, 0, 12).expected(state)["hp1_level_raw"] == 12

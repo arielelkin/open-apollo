@@ -8,6 +8,7 @@ import sys
 import unittest
 
 from panel_fixture import cli, running
+from hardware import monitor_hw_to_tapered
 from panel_monitor import DIRECT_STEPS
 
 CONSOLE = os.environ.get("OA_TEST_UACONSOLE")
@@ -405,6 +406,11 @@ async def runtime_console(*, desktop, bench):
                 "await text Blue outlines", "await text Level", "key up",
                 "await text -74.0 dB", "await text Lower only", "hits panel- 1",
                 "drag @815,190 0 -45", "notext Checking", "text -74.0 dB",
+                "echo hp-live", "await monitor false false -28.0 dB",
+                "await text Lower only", "hits panel- 1",
+                "wheel @815,190 -1 alt", "await text -74.5 dB", "await text Level",
+                "wheel @815,190 1 alt", "await text -74.0 dB", "await text Lower only",
+                "monitor false false -28.0 dB",
                 "echo line-permission", "await text Max 38 dB", "text Max 39 dB",
                 "hits panel- 9", "drag @130,170 0 -45", "notext Checking",
                 "drag @130,170 0 45", "await text Blue outlines", "text 37 dB",
@@ -488,12 +494,20 @@ async def runtime_console(*, desktop, bench):
                     await asyncio.wait_for(gui.stdout.readuntil(b"hp-limit\n"), 10)
                     assert source.current["hp1_level_raw"] == 43
                     source.hp_ceiling = 44
+                    await asyncio.wait_for(gui.stdout.readuntil(b"hp-live\n"), 10)
+                    # A second physical calibration with MON now playing.
+                    source.applied = dict(source.current, monitor_level_raw=136,
+                                          monitor_level_tapered=monitor_hw_to_tapered(136),
+                                          monitor_mute=False)
                     await asyncio.wait_for(gui.stdout.readuntil(b"line-permission\n"), 10)
+                    assert source.state == (136, False)
                     assert source.current["hp1_level_raw"] == 44
                     session.line_permission = folder / "line-controls"
                     session.line_permission.touch()
                     source.line_ceiling = (38, 39)
                     source.applied = dict(source.current, front_panel_focus="monitor",
+                                          monitor_level_raw=0, monitor_level_tapered=0.0,
+                                          monitor_mute=True,
                                           hp1_level_raw=0, hp1_level_tapered=0.0)
             assert await asyncio.wait_for(gui.wait(), 30) == 0
             if desktop and bench:

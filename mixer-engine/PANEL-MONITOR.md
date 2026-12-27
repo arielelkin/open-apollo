@@ -135,11 +135,13 @@ software ceiling and stop audio. Do not rely on the app to limit it.
 - Change one input monitor at a time with MON muted at minimum. Both
   sends start off. They leave the LINE capture route intact. Return
   both to off before shutdown.
-- For mode 1 headphones, park MON muted at minimum, turn off both
-  sends and effects, then select HP on the front panel. Turn the knob to
+- For mode 1 headphones, turn off both sends, DIM and MONO. MON can be
+  muted at minimum or playing at −28 dB or below after unmuting at
+  minimum. Select HP on the front panel. Turn the knob to
   minimum and then to the desired upper limit. Use `monitor hp -80`
   for an absolute target. Restores are limited to that physical setting,
-  6 dB per move and −22 dB overall. Leaving HP focus clears the limit.
+  6 dB per move and −22 dB overall. Leaving HP focus, changing MON level
+  or switching MON mute clears the limit.
   The optional `hpmaxN` tag alongside `hp` gives the highest permitted
   upward raw target for one move. Without that tag only decreases are
   available. The only command name is `hp`.

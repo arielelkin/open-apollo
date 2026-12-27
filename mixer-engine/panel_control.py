@@ -87,6 +87,7 @@ def capabilities(values, bench, resume=0, hp_ceiling=0, *, bench_inputs=False, l
         if values[p + "48v"] or values[p + "gain"] > 47:
             return ()
     parked = raw == 0 and muted
+    live = 0 < raw <= min(resume, EFFECT_LIMIT)
     active = effects(values)
     clean = direct == "off" and not active
     inputs = (bench and bench_inputs and focus == "monitor" and parked and clean
@@ -94,7 +95,8 @@ def capabilities(values, bench, resume=0, hp_ceiling=0, *, bench_inputs=False, l
     if connections(values) != LINE_PAIR:
         return _input_options(values) if inputs else ()
     hp = ()
-    if clean and (parked or (bench and raw == EFFECT_LIMIT and not muted)):
+    playing = not muted and (raw == EFFECT_LIMIT if bench else live)
+    if clean and (parked or playing):
         limit = hp_limit(values, bench, hp_ceiling)
         if limit:
             hp = ("hp", f"hpmax{limit}")
@@ -139,7 +141,6 @@ def capabilities(values, bench, resume=0, hp_ceiling=0, *, bench_inputs=False, l
             options.append(f"line{n}max{limit}")
         options += ["hpf1", "hpf2", "phase1", "phase2"]
     elif direct == "off":
-        live = 0 < raw <= min(resume, EFFECT_LIMIT)
         if active and (parked or (live and len(active) == 1)):
             options.extend(active)
         elif not active and live and not muted:

@@ -282,7 +282,7 @@ fn hp_limit(current: u8, hp_max: Option<u8>) -> u8 {
 // advertise HP alongside MON without granting any input controls.
 fn hp_position(focus: &str, desktop: bool, bench_grants: bool, mon: (u8, bool)) -> bool {
     match focus {
-        "headphone" => !bench_grants && mon == (0, true),
+        "headphone" => !bench_grants && matches!(mon, (0, true) | (1..=136, false)),
         "monitor" => !desktop && matches!(mon, (0, true) | (136, false)),
         _ => false,
     }
@@ -553,8 +553,9 @@ mod tests {
             for muted in [true, false] {
                 let mon = (raw, muted);
                 let parked = mon == (0, true);
-                assert_eq!(hp_position("headphone", true, false, mon), parked);
-                assert_eq!(hp_position("headphone", false, false, mon), parked);
+                let headphone = parked || (!muted && raw > 0 && raw <= 136);
+                assert_eq!(hp_position("headphone", true, false, mon), headphone);
+                assert_eq!(hp_position("headphone", false, false, mon), headphone);
                 assert!(!hp_position("headphone", false, true, mon));
                 assert!(!hp_position("monitor", true, false, mon));
                 assert!(!hp_position("input1", false, true, mon));

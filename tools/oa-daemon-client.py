@@ -541,10 +541,12 @@ def check_panel_route(tree, op, channel, line_max=None):
     level = readback(tree, mon + "/CRMonitorLevel")
     mute = readback(tree, mon + "/Mute")
     parked = level == -96 and mute is True
-    bench_hp = op == "hp" and focus == "monitor" and level == -28 and mute is False
+    hp_live = (op == "hp" and mute is False and type(level) in (int, float)
+               and -95.5 <= level <= -28 and level * 2 == int(level * 2)
+               and (focus == "headphone" or (focus == "monitor" and level == -28)))
     if op != "hp" and readback(tree, panel_output(tree, True) + "/CRMonitorLevel") != -96:
         raise ValueError("input changes require headphones at minimum")
-    if (not (parked or bench_hp)
+    if (not (parked or hp_live)
             or not (focus == "monitor" or (op == "hp" and focus == "headphone"))
             or readback(tree, mon + "/DimOn") is not False
             or readback(tree, mon + "/MixToMono") is not False
@@ -850,8 +852,9 @@ def main(argv=None) -> int:
     direct.add_argument("--socket", help="accept a supervised Twin change over a local socket")
     direct.add_argument("value", choices=("status", "on", "off"), nargs="?", default="status")
     mon = sub.add_parser("monitor", help="local MON level, mute, DIM and MONO, or independent HP level",
-                         description="For desktop HP select headphones on the panel, mute MON at "
-                                     "minimum and turn off DIM, MONO and direct monitoring. "
+                         description="For desktop HP select headphones on the panel. Keep MON "
+                                     "muted at minimum or playing at −28 dB or below after "
+                                     "unmuting at minimum. Turn off DIM, MONO and direct monitoring. "
                                      "MON mute does not silence HP.")
     inp = sub.add_parser("input", help="local input monitoring, LINE and bench preamp controls",
                          description="When offered, change LINE gain by 1 dB within the limit "
