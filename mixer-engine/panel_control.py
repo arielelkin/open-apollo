@@ -49,7 +49,7 @@ LINE_PAIR = ((True, False), (True, False))
 
 
 def _input_options(values):
-    """One source relay, MIC pad or physical pair link, with MON parked."""
+    """Source, single MIC gain/pad or physical pair link, with MON parked."""
     if any(not 10 <= values[f"preamp_{i}_gain"] <= 47 for i in range(2)):
         return ()
     pair = connections(values)
@@ -61,7 +61,7 @@ def _input_options(values):
         return ("micline1", "micline2") + (("link",) if matched else ())
     for i in range(2):
         if pair[i] == (False, False) and pair[1-i] == (True, False):
-            return (f"micline{i+1}", f"micpad{i+1}")
+            return (f"micline{i+1}", f"micpad{i+1}", f"gain{i+1}")
     return ()
 
 
@@ -78,6 +78,11 @@ def capabilities(values, bench, resume=0, hp_ceiling=0, *, bench_inputs=False, l
     raw, muted = values["monitor_level_raw"], values["monitor_mute"]
     direct = values["direct_monitor"]
     focus = values["front_panel_focus"]
+    # "unset" means an input owns the encoder. The MkII has two.
+    selected = values.get("front_panel_input")
+    preamp = focus == "unset" and type(selected) is int and selected in (0, 1)
+    if (bench and focus != "monitor") or (focus not in ("monitor", "headphone") and not preamp):
+        return ()
     if (direct not in ROUTES or
             raw > 148 or values["talkback_active"] or values["altmon_selection"]
             or values["preamp_0_hiz"]):
@@ -90,7 +95,7 @@ def capabilities(values, bench, resume=0, hp_ceiling=0, *, bench_inputs=False, l
     live = 0 < raw <= min(resume, EFFECT_LIMIT)
     active = effects(values)
     clean = direct == "off" and not active
-    inputs = (bench and bench_inputs and focus == "monitor" and parked and clean
+    inputs = (bench and bench_inputs and parked and clean
               and not values["hp1_level_raw"])
     if connections(values) != LINE_PAIR:
         return _input_options(values) if inputs else ()
@@ -102,8 +107,6 @@ def capabilities(values, bench, resume=0, hp_ceiling=0, *, bench_inputs=False, l
             hp = ("hp", f"hpmax{limit}")
         elif values["hp1_level_raw"]:
             hp = ("hp",)
-    if focus != "monitor":
-        return hp if focus == "headphone" and not bench else ()
     options = []
     if not active:
         if bench or not parked:
@@ -111,7 +114,11 @@ def capabilities(values, bench, resume=0, hp_ceiling=0, *, bench_inputs=False, l
         if bench or not muted or raw <= resume:
             options.append("mute")
         if parked:
-            options += ["direct1", "direct2"]
+            # MON mute does not silence HP. Allow an active send to be
+            # cleared even after a physical increase in headphone level.
+            for n in (1, 2):
+                if bench or not values["hp1_level_raw"] or direct in ("on", f"input{n}"):
+                    options.append(f"direct{n}")
     else:
         # A physical switch must never hide mute or attenuation. Never
         # grant a louder restore based on a level heard under DIM/MONO.
@@ -119,8 +126,7 @@ def capabilities(values, bench, resume=0, hp_ceiling=0, *, bench_inputs=False, l
             options.append("level")
         if not muted:
             options.append("mute")
-    if bench:
-        options.extend(hp)
+    options.extend(hp)
     if bench and parked and direct == "off":
         options += ["dim", "mono"]
         for i in range(2):

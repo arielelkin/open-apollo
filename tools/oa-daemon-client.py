@@ -8,7 +8,7 @@
     oa-daemon-client.py monitor mute on            local MON mute
     oa-daemon-client.py monitor hp -80             independent headphone level in dB
     oa-daemon-client.py input 1 direct off         local input 1 monitoring
-    oa-daemon-client.py input 1 gain 38            LINE gain in 1 dB steps
+    oa-daemon-client.py input 1 gain 38            LINE or attended MIC gain in 1 dB steps
     oa-daemon-client.py input 1 hpf on             LINE low cut
     oa-daemon-client.py input 2 phase on           invert LINE polarity
     oa-daemon-client.py input 1 source mic         attended bench MIC/LINE switch
@@ -494,7 +494,8 @@ def grants(value):
     # Bare gain, HPF and phase are bench controls. Desktop LINE always
     # supplies both ceilings, even if only one switch is available.
     if line_max and (len(line_max) != 2 or LINE_KEYS.isdisjoint(names)
-                     or set(names) - LINE_KEYS - {"level", "mute", "direct1", "direct2"}):
+                     or set(names) - LINE_KEYS - {"level", "mute", "direct1", "direct2", "hp"}
+                     or ("hp" in names and not 1 <= hp_max <= 12)):
         return invalid
     return parts[0], names, hp_max, line_max
 
@@ -534,25 +535,28 @@ def readback(tree, path):
     return prop["value"]
 
 
-def check_panel_route(tree, op, channel, line_max=None):
+def check_panel_route(tree, op, channel, line_max, focus, names):
     """Require the corresponding physical setup as well as a session grant."""
-    focus = readback(tree, "/devices/0/FrontPanelFocus")
     mon = panel_output(tree)
     level = readback(tree, mon + "/CRMonitorLevel")
     mute = readback(tree, mon + "/Mute")
     parked = level == -96 and mute is True
-    hp_live = (op == "hp" and mute is False and type(level) in (int, float)
-               and -95.5 <= level <= -28 and level * 2 == int(level * 2)
-               and (focus == "headphone" or (focus == "monitor" and level == -28)))
-    if op != "hp" and readback(tree, panel_output(tree, True) + "/CRMonitorLevel") != -96:
+    hp_live = (op == "hp" and not line_max and mute is False and type(level) in (int, float)
+               and -95.5 <= level <= -28 and level * 2 == int(level * 2))
+    mic_gain = op == "gain" and set(names) == {
+        f"gain{channel}", f"micline{channel}", f"micpad{channel}"}
+    bench_line = op in ("gain", "hpf", "phase") and not line_max and not mic_gain
+    if (bench_line or mic_gain or op in ("source", "pad", "link")) and focus != "monitor":
+        raise ValueError("bench input changes require MON selected")
+    if (line_max or (op != "hp" and not bench_line)) and readback(
+            tree, panel_output(tree, True) + "/CRMonitorLevel") != -96:
         raise ValueError("input changes require headphones at minimum")
     if (not (parked or hp_live)
-            or not (focus == "monitor" or (op == "hp" and focus == "headphone"))
-            or readback(tree, mon + "/DimOn") is not False
-            or readback(tree, mon + "/MixToMono") is not False
+            or (not bench_line and (readback(tree, mon + "/DimOn") is not False
+                                    or readback(tree, mon + "/MixToMono") is not False))
             or readback(tree, "/devices/0/DirectMonitor") != "off"
             or readback(tree, PAIR[0] + "/preamps/0/HiZ") is not False):
-        raise ValueError("check physical focus, MON, direct monitoring and Hi-Z")
+        raise ValueError("check MON level and effects, direct monitoring and Hi-Z")
 
     links, settings = [], []
     for n, base in enumerate(PAIR, 1):
@@ -560,15 +564,16 @@ def check_panel_route(tree, op, channel, line_max=None):
         if readback(tree, base + "/DirectMonitor") != "off" or readback(tree, pre + "48V") is not False:
             raise ValueError("direct monitoring and 48V must be off on both inputs")
         source = readback(tree, base + "/IOType")
-        if n == channel and op == "pad":
+        if n == channel and (op == "pad" or mic_gain):
             if source != "Mic":
-                raise ValueError("pad requires a MIC input")
+                raise ValueError("expected a MIC input")
         elif not (n == channel and op == "source") and source != "Line":
             raise ValueError(f"input {n} must be LINE")
         links.append(readback(tree, base + "/Stereo"))
         gain = readback(tree, pre + "Gain")
         switches = [readback(tree, pre + k) for k in ("Pad", "LowCut", "Phase")]
-        if (type(gain) not in (int, float) or not (10 <= gain <= 47 or (op == "hp" and gain == 0))
+        allow_zero = (op == "hp" and not line_max) or (bench_line and (op != "gain" or n != channel))
+        if (type(gain) not in (int, float) or not (10 <= gain <= 47 or (allow_zero and gain == 0))
                 or int(gain) != gain or any(type(v) is not bool for v in switches)):
             raise ValueError("check gain and input switch readings")
         if line_max and gain > line_max[n]:
@@ -583,7 +588,7 @@ def check_panel_route(tree, op, channel, line_max=None):
         raise ValueError("input pair must be unlinked")
 
 
-def panel_target(tree, args, hp_max=0, line_max=None):
+def panel_target(tree, args, hp_max=0, line_max=None, names=()):
     """Match one actual readback path, never a default slot in the map."""
     op = "direct" if args.verb == "direct" else args.operation
     if op in INPUTS:
@@ -594,8 +599,20 @@ def panel_target(tree, args, hp_max=0, line_max=None):
         path = panel_output(tree, hp=op == "hp") + "/" + OUTPUTS[op]
 
     old = readback(tree, path)
-    if line_max or op in ("hp", "source", "pad", "link"):
-        check_panel_route(tree, op, getattr(args, "input", None), line_max)
+    focus = readback(tree, "/devices/0/FrontPanelFocus")
+    if focus not in ("monitor", "headphone", "input1", "input2"):
+        raise ValueError("unknown physical focus")
+    if op == "direct":
+        mon = panel_output(tree)
+        if (readback(tree, mon + "/CRMonitorLevel") != -96 or readback(tree, mon + "/Mute") is not True
+                or readback(tree, mon + "/DimOn") is not False or readback(tree, mon + "/MixToMono") is not False):
+            raise ValueError("direct monitoring requires MON muted at minimum with DIM and MONO off")
+        # Only the bench offers a level edit with MON muted at minimum.
+        if (args.value == "on" and not ("level" in names and focus == "monitor" and not line_max)
+                and readback(tree, panel_output(tree, True) + "/CRMonitorLevel") != -96):
+            raise ValueError("set HP to minimum before enabling direct monitoring")
+    if line_max or op == "hp" or (op in INPUTS and op != "direct"):
+        check_panel_route(tree, op, getattr(args, "input", None), line_max, focus, names)
     if op in ("level", "hp", "gain"):
         if type(old) not in (int, float) or not math.isfinite(old):
             raise ValueError("missing level readback")
@@ -634,7 +651,7 @@ def runtime_request(conn, tree, args):
     try:
         prop = tree["properties"]["PanelControls"]
         nonce, names, hp_max, line_max = grants(prop["value"])
-        key, target, path, expected = panel_target(tree, args, hp_max, line_max)
+        key, target, path, expected = panel_target(tree, args, hp_max, line_max, names)
         if prop.get("panel_control") is not True or key not in names:
             raise ValueError(f"{key} unavailable in this panel state")
     except (ValueError, KeyError, TypeError, AttributeError) as error:
@@ -852,17 +869,17 @@ def main(argv=None) -> int:
     direct.add_argument("--socket", help="accept a supervised Twin change over a local socket")
     direct.add_argument("value", choices=("status", "on", "off"), nargs="?", default="status")
     mon = sub.add_parser("monitor", help="local MON level, mute, DIM and MONO, or independent HP level",
-                         description="For desktop HP select headphones on the panel. Keep MON "
+                         description="For desktop HP, keep MON "
                                      "muted at minimum or playing at −28 dB or below after "
                                      "unmuting at minimum. Turn off DIM, MONO and direct monitoring. "
                                      "MON mute does not silence HP.")
     inp = sub.add_parser("input", help="local input monitoring, LINE and bench preamp controls",
                          description="When offered, change LINE gain by 1 dB within the limit "
                                      "shown by panel, switch low cut (hpf) or invert polarity "
-                                     "(phase). Select MON, mute it at minimum, set HP to minimum "
+                                     "(phase). Mute MON at minimum, set HP to minimum "
                                      "and turn off direct monitoring, DIM and MONO. "
-                                     "Source, MIC pad and physical pair link require an attended "
-                                     "bench grant. Either input number controls the same link.")
+                                     "Source, MIC gain, MIC pad and physical pair link require an attended "
+                                     "bench grant with MON selected. Either input number controls the same link.")
     inp.add_argument("input", type=int, choices=(1, 2))
     for control, options, value_help in (
             (mon, OUTPUTS, "absolute dB for level or hp, otherwise on or off"),

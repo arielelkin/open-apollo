@@ -80,7 +80,7 @@ starting. The usual `--observe-panel` command always stays read-only.
 | Driver parameter | Stereo session owner | Available operations |
 |---|---|---|
 | `mkii_controls=0` (default) | Any existing owner, no runtime socket | No ALSA panel writes. The separate attended test requires its original gate. |
-| `mkii_controls=1` | Foreground terminal or desktop supervisor | MON level, mute, DIM, MONO and both input monitor sends |
+| `mkii_controls=1` | Foreground terminal or desktop supervisor | MON level, mute, DIM, MONO, HP level and both input monitor sends. The desktop supervisor can also grant LINE gain, low cut and polarity. |
 | `mkii_controls=2` | H5 supervisor with lifetime pipe | The same controls plus the parked bench checks below |
 
 Use a private directory owned by the desktop user, mode 0700. The socket
@@ -114,7 +114,12 @@ python3 tools/oa-daemon-client.py direct --input 1 status
 python3 tools/oa-daemon-client.py input 1 direct off
 ```
 
-Select MON on the hardware. Start muted at minimum, both inputs on LINE
+In mode 1 you can use any available control with MON, HP or either
+preamp selected on the hardware. Changing that selection invalidates
+pending gestures. The hardware knob still operates the selected control.
+Mode 2 requires MON selected.
+
+Start with MON muted at minimum, both inputs on LINE
 with gains at or below 47 dB, both stored phantom flags off and no Hi-Z,
 LINK, ALT, DIM, MONO or talkback. The physical knob can exceed the
 software ceiling and stop audio. Do not rely on the app to limit it.
@@ -132,22 +137,25 @@ software ceiling and stop audio. Do not rely on the app to limit it.
   minimum also allows clearing either effect. In mode 1 a physical switch
   change updates both clients. With a send active, clear effects on the
   panel before changing that send. Clear both effects before closing.
-- Change one input monitor at a time with MON muted at minimum. Both
-  sends start off. They leave the LINE capture route intact. Return
-  both to off before shutdown.
+- Change one input monitor at a time with MON muted at minimum and both
+  effects off. In mode 1, set HP to minimum to enable either send.
+  You can disable an active send at any valid HP level. Both sends
+  start off and leave the LINE capture route intact. Return both to
+  off before shutdown.
 - For mode 1 headphones, turn off both sends, DIM and MONO. MON can be
   muted at minimum or playing at −28 dB or below after unmuting at
-  minimum. Select HP on the front panel. Turn the knob to
-  minimum and then to the desired upper limit. Use `monitor hp -80`
+  minimum. To establish a restore limit, select HP on the front panel
+  and turn the knob to minimum and then to the desired upper limit.
+  You may then select a different control. Use `monitor hp -80`
   for an absolute target. Restores are limited to that physical setting,
-  6 dB per move and −22 dB overall. Leaving HP focus, changing MON level
-  or switching MON mute clears the limit.
+  6 dB per move and −22 dB overall. Changing MON level or mute,
+  enabling a send or effect, or losing fresh readback clears the limit.
   The optional `hpmaxN` tag alongside `hp` gives the highest permitted
   upward raw target for one move. Without that tag only decreases are
   available. The only command name is `hp`.
 - In mode 1 an active desktop owner can enable LINE gain, low cut and
   polarity by keeping a `line-controls` file in the private graph
-  directory while ready. Select MON, mute it at minimum, set HP to
+  directory while ready. Mute MON at minimum, set HP to
   minimum and turn off sends, DIM and MONO. Both unlinked LINE gains
   must be in the 10–47 dB range. Use e.g. `input 1 gain 38` for one
   1 dB step, `input 2 hpf on` or `input 2 phase off`. Each gain can
@@ -162,8 +170,10 @@ software ceiling and stop audio. Do not rely on the app to limit it.
 - With no headphones, XLR or Hi-Z connections, mode 2 can opt into
   `--bench-inputs`. Park MON muted at minimum and HP at minimum. Check
   both stored 48V flags, sends and effects are off. With both gains
-  at 10–47 dB, `input 1 source mic` allows `input 1 pad on`. Restore
-  the pad setting before `input 1 source line`. Use `input 1 link on`
+  at 10–47 dB, `input 1 source mic` allows `input 1 pad on` and
+  1 dB gain steps on input 1 only. Keep the other input on LINE
+  and both unlinked. Restore the gain and pad settings before
+  `input 1 source line`. Use `input 1 link on`
   and `input 1 link off` only with matching LINE gains and switches.
   These operations affect capture. Keep playback and input sources
   silent. Return to unlinked LINE before closing.

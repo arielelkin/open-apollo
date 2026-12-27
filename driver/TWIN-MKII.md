@@ -507,6 +507,13 @@ the operation, target, panel generation and deadline. It requires the
 original 48 kHz transport and checks the panel again before publication.
 An uncertain result after publication invalidates further writes.
 
+Mode 1 addresses controls directly with MON, HP or either preamp selected
+on the panel. When output focus is unset, only input indices 0 and 1 are
+recognized. Changing selection expires old requests. Wait for a software
+change to be confirmed before switching the physical selector. If the
+driver cannot verify a published change, it stops accepting writes.
+An idle selection change alone preserves learned limits.
+
 - MON level and mute start at muted minimum. Mode 1 allows unmuting at
   zero, then raising by up to 12 encoder steps per request through 148.
   While muted it can only restore a previously observed level or lower.
@@ -517,21 +524,24 @@ An uncertain result after publication invalidates further writes.
   lowers this limit. At muted zero either bit can be cleared separately.
   Mute and attenuation remain available with either bit set.
 - Turning either input send on or off requires muted minimum with DIM
-  and MONO clear. Both sends default off. Neither changes LINE capture.
-- Mode 1 can adjust HP1 with physical HP focus and sends, DIM and MONO
-  off. MON can be muted at zero, or playing at 1–136 within its restore
+  and MONO clear. In mode 1, enabling a send also requires HP at zero.
+  Disabling one works at any valid HP level. Both sends default off.
+  Neither changes LINE capture.
+- Mode 1 can adjust HP1 with sends, DIM and MONO off.
+  MON can be muted at zero, or playing at 1–136 within its restore
   limit after an observed stereo unmute at zero. Software can lower HP
-  immediately. After observing HP at zero, the driver learns an upper
-  bound from physical HP changes during the same focus period. Software
-  can restore up to that bound, at most 148 and 12 steps up per request.
+  immediately. Once the driver observes HP at zero, turn the physical
+  knob with HP selected to set an upper bound. Software can restore up
+  to that bound, at most 148 and 12 steps up per request. A physical
+  reduction lowers the bound even if a different control is now selected.
   Changing MON level or mute, losing eligibility or losing fresh readback
   clears the bound. The driver never changes focus or HP routing.
   Independent adjustment during playback has software coverage. First
   run the matching bench check with an independent recorder on MON.
   Then check both analog outputs with speakers disconnected and headphones
   off your ears before relying on the control.
-- Mode 1 also permits LINE gain, low cut and polarity with MON selected,
-  muted at zero, HP at zero, both sends and effects off, and two unlinked
+- Mode 1 also permits LINE gain, low cut and polarity with MON muted
+  at zero, HP at zero, both sends and effects off, and two unlinked
   LINE inputs at 10–47 dB without plug-in ownership. Each gain moves by
   1 dB at a time up to its observed physical setting. The two limits
   appear in `monitor line_ceiling`. Both expire when eligibility or
@@ -543,8 +553,11 @@ An uncertain result after publication invalidates further writes.
   exactly 136. Only HP at zero can be raised, to at most 12.
 - Mode 2 operations 16–20 require MON muted at zero, HP at zero,
   no effects, sends, phantom, Hi-Z or plug-in ownership, and gains of
-  10–47 dB. Switch one input to MIC, then only its MIC pad or return
-  to LINE. LINK changes both bits together on a matched LINE pair. Only
+  10–47 dB. With one input on MIC and the other on LINE, only the MIC
+  channel's pad, gain or return to LINE is available. The same conditions
+  apply to MIC gain. Operations 8 and 9 use the existing 1 dB steps
+  and the same 10–47 dB range. MIC gain has host tests only.
+  LINK changes both bits together on a matched LINE pair. Only
   unlink is available while linked. Open, prepare and join always
   require unlinked LINE on both channels. A failed acknowledgement
   after publication can require manual restoration and driver recovery.

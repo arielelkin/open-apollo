@@ -66,26 +66,27 @@ u32 ua_mkii_hp_ceiling(struct ua_device *ua)
 	return ua->mkii_monitor.hp_ceiling;
 }
 
-/* A change outside a transaction can be learned only after zero in this
- * same uninterrupted HP focus period at a fixed MON position. Track our
- * own writes too, so the first idle sample cannot mistake a software move
- * for a knob turn.
+/* At fixed MON, observe zero before learning a physical HP limit.
+ * Only an HP-focused turn can raise it. Preserve it across selection
+ * changes and track our writes so they never look like knob turns.
  */
 static void ua_mkii_hp_observe(struct ua_device *ua)
 {
 	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
-	u32 hp = UA_RB_HP1_VOLUME(ua->mixer_rb_data[2]);
+	const u32 *rb = ua->mixer_rb_data;
+	u32 hp = UA_RB_HP1_VOLUME(rb[2]);
 
 	if (!ua_mkii_desktop_eligible(ua, UA_MKII_HEADPHONES)) {
-		if (s->busy && UA_RB_HP_FOCUS_HP(s->flags))
+		if (s->hp_busy)
 			s->invalid = true;
 		ua_mkii_hp_reset(s);
 		return;
 	}
 	if (!ua_mkii_monitor_fresh(ua) ||
-	    ((s->monitor ^ ua->mixer_rb_data[2]) & UA_MKII_MON_FIELDS))
+	    ((s->monitor ^ rb[2]) & UA_MKII_MON_FIELDS))
 		ua_mkii_hp_reset(s);
-	if (!s->busy && s->hp_zero && hp != s->hp_last)
+	if (!s->busy && s->hp_zero && hp != s->hp_last &&
+	    (hp < s->hp_ceiling || (UA_RB_HP_FOCUS_VALID(rb[0]) && UA_RB_HP_FOCUS_HP(rb[0]))))
 		s->hp_ceiling = min_t(u32, hp, 148);
 	if (!hp)
 		s->hp_zero = true;
@@ -333,8 +334,9 @@ static int ua_mkii_direct_parse(const char *buf, size_t count,
 /* The Twin has no general mixer ioctl. Reuse its attended MON gate for
  * one analog fader at a time, with MON muted at minimum. Never re-open
  * PCM, change the record route or write a preamp/monitor register.
- * MON mute does not establish HP silence. Leave headphones disconnected
- * for the recorder check, including both direct send transitions.
+ * MON mute does not establish HP silence. Desktop enables require HP
+ * at minimum. Keep disabling available if HP later rises. Leave headphones
+ * disconnected for the recorder check, including both send transitions.
  */
 static int ua_mkii_direct_change(struct ua_device *ua, unsigned int input,
 				 bool on, u64 expires, u64 generation)
@@ -380,6 +382,7 @@ static int ua_mkii_direct_change(struct ua_device *ua, unsigned int input,
 	}
 	ret = mkii_controls ? -ESTALE : -EAGAIN;
 	if ((obs.monitor & UA_MKII_MON_FIELDS) != BIT(16) ||
+	    (mkii_controls == 1 && on && UA_RB_HP1_VOLUME(obs.monitor)) ||
 	    UA_RB_MON_DIM(obs.monitor) || UA_RB_MON_MONO(obs.monitor))
 		goto done;
 	ret = -EAGAIN;

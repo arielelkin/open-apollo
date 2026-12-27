@@ -36,6 +36,7 @@ struct Grant<'a> {
     token: &'a str,
     key: &'static str,
     bench: bool,
+    mic_gain: bool,
     hp_max: Option<u8>,
     line_max: Option<[u8; 2]>,
 }
@@ -48,6 +49,29 @@ impl Grant<'_> {
             _ => None,
         }
     }
+
+    fn allows_inputs(&self, inputs: [Input; 2], kind: PanelControl) -> bool {
+        // MIC gain has the same source, gain range and link checks as MIC pad.
+        inputs_allow(inputs, match kind {
+            Gain(i) if self.mic_gain => MicPad(i),
+            _ => kind,
+        })
+    }
+
+    fn line_position(&self, inputs: [Input; 2], kind: PanelControl, mon: (u8, bool), hp: u8) -> bool {
+        let Some(limits) = self.line_max else { return false };
+        mon == (0, true) && hp == 0
+            && inputs.iter().zip(limits).all(|(input, max)| (10..=max).contains(&input.gain))
+            && !matches!(kind, Gain(i) if limits[i] == 10)
+    }
+
+    // Called only with MON muted at minimum and both effects off. Clearing
+    // a send is always possible here. With a send active the bench drops
+    // input keys, but only the bench offers MON level in this position.
+    fn direct_allowed(&self, text: &str, desktop: bool, focus: &str, current: u8, hp: Option<u8>) -> bool {
+        current == 1 || hp == Some(0) || (!desktop && focus == "monitor" && self.line_max.is_none()
+            && capability(text, Level, false).is_some())
+    }
 }
 
 fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'_>> {
@@ -57,7 +81,9 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
     }
     let mut matched = None;
     let mut seen = 0u32;
-    let mut bench_inputs = false;
+    let mut link = false;
+    let mut mic_line = None;
+    let mut mic_pad = None;
     let mut line_inputs = false;
     let mut effects = false;
     let mut hp = false;
@@ -85,7 +111,9 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
             Headphones => hp = true,
             Dim | Mono => effects = true,
             Gain(_) | LowCut(_) | Phase(_) => line_inputs = true,
-            MicLine(_) | MicPad(_) | Link => bench_inputs = true,
+            MicLine(i) => mic_line = Some(i),
+            MicPad(i) => mic_pad = Some(i),
+            Link => link = true,
         }
         if seen & (1 << i) != 0 { return None; }
         seen |= 1 << i;
@@ -94,16 +122,24 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
         }
     }
     if hp_max.is_some() && !hp { return None; }
+    let bench_inputs = link || mic_line.is_some() || mic_pad.is_some();
     // Both ceilings identify a desktop LINE grant, even for a standalone
     // client. Bare input keys retain their original bench semantics.
     let line_max = match limits {
         [None, None] => None,
-        [Some(a), Some(b)] if line_inputs && !bench_inputs && !effects && !hp => Some([a, b]),
+        // LINE controls require HP at minimum. At that position the owner
+        // may also grant a bounded HP raise of at most 12 half-dB steps.
+        [Some(a), Some(b)] if line_inputs && !bench_inputs && !effects
+            && (!hp || matches!(hp_max, Some(1..=12))) => Some([a, b]),
         _ => return None,
     };
     let bench = bench_inputs || (line_inputs && line_max.is_none());
     if desktop && bench { return None; }
-    Some(Grant { token, key: matched?, bench, hp_max, line_max })
+    // Only the three matching keys identify the single-MIC bench mode.
+    // A bare bench gain key by itself still requires two LINE inputs.
+    let mic_gain = seen.count_ones() == 3 && matches!(wanted,
+        Gain(i) if mic_line == Some(i) && mic_pad == Some(i));
+    Some(Grant { token, key: matched?, bench, mic_gain, hp_max, line_max })
 }
 
 pub(super) fn raw(db: f64) -> Option<u8> {
@@ -224,7 +260,7 @@ impl PanelControl {
         }
     }
 
-    fn id(self, token: &str, key: &str, current: u8) -> ControlId {
+    fn id(self, grant: &Grant<'_>, focus: &str, current: u8) -> ControlId {
         let control = match self {
             Level | Headphones => Control::MonitorLevel,
             Mute => Control::MonitorMute,
@@ -238,7 +274,11 @@ impl PanelControl {
             MicPad(_) => Control::Preamp("micpad".into()),
             Link => Control::Preamp("link".into()),
         };
-        ControlId { strip: format!("panel-{token}-{key}").into(), control }
+        // Readbacks and the rotated token can arrive on separate subscriptions.
+        // A new physical selection or reading cancels even an in-flight drag
+        // whose control is still available under the same token.
+        let strip = format!("panel-{}.{focus}.{current}-{}", grant.token, grant.key);
+        ControlId { strip: strip.into(), control }
     }
 
     /// Normalized encoder position and number of intervals between its
@@ -278,14 +318,13 @@ fn hp_limit(current: u8, hp_max: Option<u8>) -> u8 {
     current.max(hp_max.unwrap_or(0).min(148).min(current.saturating_add(12)))
 }
 
-// A standalone client can connect to either owner. The bench can
-// advertise HP alongside MON without granting any input controls.
-fn hp_position(focus: &str, desktop: bool, bench_grants: bool, mon: (u8, bool)) -> bool {
-    match focus {
-        "headphone" => !bench_grants && matches!(mon, (0, true) | (1..=136, false)),
-        "monitor" => !desktop && matches!(mon, (0, true) | (136, false)),
-        _ => false,
-    }
+fn valid_focus(focus: &str, bench: bool) -> bool {
+    // The observer resolves preamp selection to one of the two input names.
+    focus == "monitor" || (!bench && matches!(focus, "headphone" | "input1" | "input2"))
+}
+
+fn hp_position(bench: bool, mon: (u8, bool)) -> bool {
+    matches!(mon, (0, true) | (136, false)) || (!bench && matches!(mon, (1..=135, false)))
 }
 
 impl EngineMixer {
@@ -307,12 +346,13 @@ impl EngineMixer {
         {
             return None;
         }
-        let grant = capability(self.runtime_property()?, kind, self.desktop.is_some())?;
+        let text = self.runtime_property()?;
+        let grant = capability(text, kind, self.desktop.is_some())?;
         if client.declined_token.as_deref() == Some(grant.token) { return None; }
         let focus = self.panel_value("/devices/0/FrontPanelFocus")?.as_str()?;
-        if kind != Headphones && focus != "monitor" { return None; }
+        if !valid_focus(focus, grant.bench) { return None; }
         let inputs = [Input::read(self, 0)?, Input::read(self, 1)?];
-        if !inputs_allow(inputs, kind) { return None; }
+        if !grant.allows_inputs(inputs, kind) { return None; }
         let (raw, muted) = self.panel_mon()?;
         if raw > 148 { return None; }
         let parked = raw == 0 && muted;
@@ -322,23 +362,23 @@ impl EngineMixer {
         let allowed = match kind {
             Level => raw != 0 || !attenuate_only,
             Mute => active == 0 || !muted,
-            Direct(_) => parked && active == 0,
+            Direct(_) => parked && active == 0
+                && grant.direct_allowed(text, self.desktop.is_some(), focus, current, Headphones.value(self)),
             _ if Direct(0).value(self)? != 0 || Direct(1).value(self)? != 0 => false,
             Dim | Mono if !grant.bench => live_effect_allowed((raw, muted), active, current),
             Headphones => active == 0 && hp_limit(current, grant.hp_max) != 0
-                && hp_position(focus, self.desktop.is_some(), grant.bench, (raw, muted)),
+                && hp_position(grant.bench, (raw, muted))
+                && (grant.line_max.is_none() || grant.line_position(inputs, kind, (raw, muted), current)),
             Gain(_) | LowCut(_) | Phase(_) if !grant.bench => {
-                let limits = grant.line_max?;
-                parked && active == 0 && Headphones.value(self)? == 0
-                    && inputs.iter().zip(limits).all(|(input, max)| (10..=max).contains(&input.gain))
-                    && !matches!(kind, Gain(i) if limits[i] == 10)
+                active == 0 && grant.line_position(inputs, kind, (raw, muted), Headphones.value(self)?)
             }
+            Gain(_) if grant.mic_gain => parked && active == 0 && Headphones.value(self)? == 0,
             MicLine(_) | MicPad(_) | Link => parked && active == 0 && grant.bench
                 && Headphones.value(self)? == 0,
             _ => parked,
         };
         allowed.then(|| RuntimeControl {
-            id: kind.id(grant.token, grant.key, current), current, attenuate_only, grant,
+            id: kind.id(&grant, focus, current), current, attenuate_only, grant,
         })
     }
 
@@ -414,8 +454,8 @@ impl EngineMixer {
         };
         if value == current || (attenuate_only && value > current) { return None; }
         if kind == Headphones && (value > 148 || value > hp_limit(current, ceiling)) { return None; }
-        if let (Gain(_), Some(max)) = (kind, ceiling) {
-            if value.abs_diff(current) != 1 || !(10..=max).contains(&value) { return None; }
+        if let Gain(_) = kind {
+            if value.abs_diff(current) != 1 || !(10..=ceiling.unwrap_or(47)).contains(&value) { return None; }
         }
         match kind {
             Level => target.0 = value,
@@ -462,7 +502,7 @@ mod tests {
             for n in 1..=148 {
                 let text = format!("{token} hp hpmax{n}");
                 assert_eq!(capability(&text, Headphones, desktop),
-                    Some(Grant { token, key: "hp", bench: false, hp_max: Some(n), line_max: None }));
+                    Some(Grant { token, key: "hp", bench: false, mic_gain: false, hp_max: Some(n), line_max: None }));
             }
             for bad in ["hpmax1", "hp hpmax", "hp hpmax0", "hp hpmax01", "hp hpmax+2",
                         "hp hpmax149", "hp hpmax256", "hp hpmax2 hpmax2", "hpmax1 hp hpmax2",
@@ -482,7 +522,7 @@ mod tests {
                              ("micpad1", MicPad(0)), ("micpad2", MicPad(1)), ("link", Link)] {
             let grants = format!("{token} level {name}");
             assert_eq!(capability(&grants, kind, false),
-                Some(Grant { token, key: name, bench: true, hp_max: None, line_max: None }));
+                Some(Grant { token, key: name, bench: true, mic_gain: false, hp_max: None, line_max: None }));
             assert!(capability(&grants, Level, true).is_none());
             assert!(capability(&format!("{grants} {name}"), Level, false).is_none());
         }
@@ -496,7 +536,7 @@ mod tests {
                                 ("hpf2", LowCut(1)), ("phase1", Phase(0)), ("phase2", Phase(1))] {
                 let text = format!("{token} line2max47 level mute direct1 {key} direct2 line1max10");
                 let grant = capability(&text, kind, desktop).unwrap();
-                assert_eq!(grant, Grant { token, key, bench: false, hp_max: None, line_max: Some([10, 47]) });
+                assert_eq!(grant, Grant { token, key, bench: false, mic_gain: false, hp_max: None, line_max: Some([10, 47]) });
                 assert_eq!(grant.ceiling(kind), match kind {
                     Gain(0) => Some(10), Gain(1) => Some(47), _ => None,
                 });
@@ -506,6 +546,96 @@ mod tests {
                 for other in [Gain(0), Gain(1), LowCut(0), LowCut(1), Phase(0), Phase(1), MicLine(0), Link] {
                     if other != kind { assert!(capability(&text, other, desktop).is_none()); }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn combined_line_and_hp_grants_keep_separate_limits_and_invalidate_old_gestures() {
+        let token = "0123456789abcdef0123456789abcdef";
+        for desktop in [false, true] {
+            for n in 1..=12 {
+                let text = format!("{token} mute direct1 direct2 hp hpmax{n} gain1 line1max39 gain2 line2max41 hpf1 hpf2 phase1 phase2");
+                for (kind, max) in [(Gain(0), 39), (Gain(1), 41), (Headphones, n)] {
+                    let grant = capability(&text, kind, desktop).unwrap();
+                    assert_eq!(grant.ceiling(kind), Some(max));
+                    assert!(!grant.bench && !grant.mic_gain);
+                    let line = Input { line: true, linked: false, gain: 39, pad: false, low_cut: false, phase: false };
+                    assert!(grant.line_position([line; 2], kind, (0, true), 0));
+                    assert!(!grant.line_position([line; 2], kind, (0, true), 1));
+                    assert!(!grant.line_position([line; 2], kind, (136, false), 0));
+                    assert!(!grant.line_position([Input { gain: 40, ..line }, line], kind, (0, true), 0));
+                    for focus in ["monitor", "headphone", "input1", "input2"] {
+                        let current = if kind == Headphones { 0 } else { 38 };
+                        let id = kind.id(&grant, focus, current);
+                        assert_eq!(PanelControl::from_id(&id), Some(kind));
+                        assert_ne!(id, kind.id(&grant, focus, current + 1));
+                        for next in ["monitor", "headphone", "input1", "input2"] {
+                            assert_eq!(id == kind.id(&grant, next, current), focus == next);
+                        }
+                    }
+                }
+                assert!(capability(&text, Level, desktop).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_sends_need_hp_at_minimum_to_enable_but_can_always_be_cleared_when_parked() {
+        let token = "0123456789abcdef0123456789abcdef";
+        for desktop in [false, true] {
+            for kind in [Direct(0), Direct(1)] {
+                let text = format!("{token} mute direct1 direct2");
+                let grant = capability(&text, kind, desktop).unwrap();
+                for focus in ["monitor", "headphone", "input1", "input2"] {
+                    for hp in [None, Some(0), Some(1), Some(192)] {
+                        assert_eq!(grant.direct_allowed(&text, desktop, focus, 0, hp), hp == Some(0));
+                        assert!(grant.direct_allowed(&text, desktop, focus, 1, hp));
+                    }
+                }
+                let text = format!("{token} level mute direct1 direct2");
+                let grant = capability(&text, kind, desktop).unwrap();
+                assert_eq!(grant.direct_allowed(&text, desktop, "monitor", 0, Some(44)), !desktop);
+                assert!(!grant.direct_allowed(&text, desktop, "input1", 0, Some(44)));
+            }
+        }
+    }
+
+    #[test]
+    fn mic_gain_needs_a_matching_bench_grant_and_one_unlinked_mic() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let line = Input { line: true, linked: false, gain: 39, pad: false, low_cut: false, phase: false };
+        let mic = Input { line: false, ..line };
+        for i in [0, 1] {
+            let n = i + 1;
+            let other = 2 - i;
+            let kind = Gain(i);
+            let text = format!("{token} micline{n} micpad{n} gain{n}");
+            let grant = capability(&text, kind, false).unwrap();
+            assert!(grant.bench && grant.mic_gain);
+            assert!(capability(&text, kind, true).is_none());
+            assert!(capability(&text, Gain(1 - i), false).is_none());
+            let mut pair = [line; 2];
+            assert!(!grant.allows_inputs(pair, kind));
+            pair[i] = mic;
+            assert!(grant.allows_inputs(pair, kind));
+            assert!(!grant.allows_inputs([pair[1], pair[0]], kind));
+            assert!(!grant.allows_inputs([mic, mic], kind));
+            for j in [0, 1] {
+                let mut bad = pair;
+                bad[j].gain = 0;
+                assert!(!grant.allows_inputs(bad, kind));
+                bad = pair;
+                bad[j].linked = true;
+                assert!(!grant.allows_inputs(bad, kind));
+            }
+            for keys in [format!("gain{n}"), format!("gain{n} micline{n}"),
+                         format!("gain{n} micpad{n} micline{other}"),
+                         format!("gain{n} micpad{other} micline{n}"),
+                         format!("gain{n} micpad{n} micline{n} level"),
+                         format!("gain{n} line1max40 line2max40")] {
+                let text = format!("{token} {keys}");
+                assert!(!capability(&text, kind, false).unwrap().allows_inputs(pair, kind));
             }
         }
     }
@@ -523,7 +653,7 @@ mod tests {
             }
             let text = format!("{token} mute direct2 line1max39 line2max41");
             assert!(capability(&text, Mute, desktop).is_none());
-            for bad in ["hp", "hpmax10", "hp hpmax10", "dim", "mono", "micline1", "micline2",
+            for bad in ["hp", "hpmax10", "hp hpmax13", "dim", "mono", "micline1", "micline2",
                         "micpad1", "micpad2", "link", "phase2"] {
                 assert!(capability(&format!("{text} phase2 {bad}"), Mute, desktop).is_none(), "{bad}");
             }
@@ -558,20 +688,25 @@ mod tests {
     }
 
     #[test]
-    fn headphone_grants_still_require_the_right_focus_and_monitor_state() {
+    fn only_observed_encoder_positions_are_valid_and_bench_stays_on_mon() {
+        for focus in ["monitor", "headphone", "input1", "input2"] {
+            assert!(valid_focus(focus, false));
+            assert_eq!(valid_focus(focus, true), focus == "monitor");
+        }
+        for focus in ["", "unset", "input0", "input3", "headphones", "unknown"] {
+            for bench in [true, false] { assert!(!valid_focus(focus, bench)); }
+        }
+    }
+
+    #[test]
+    fn headphone_grants_still_require_the_right_monitor_state() {
         for raw in 0..=192 {
             for muted in [true, false] {
                 let mon = (raw, muted);
                 let parked = mon == (0, true);
                 let headphone = parked || (!muted && raw > 0 && raw <= 136);
-                assert_eq!(hp_position("headphone", true, false, mon), headphone);
-                assert_eq!(hp_position("headphone", false, false, mon), headphone);
-                assert!(!hp_position("headphone", false, true, mon));
-                assert!(!hp_position("monitor", true, false, mon));
-                assert!(!hp_position("input1", false, true, mon));
-                for bench in [true, false] {
-                    assert_eq!(hp_position("monitor", false, bench, mon), parked || mon == (136, false));
-                }
+                assert_eq!(hp_position(false, mon), headphone);
+                assert_eq!(hp_position(true, mon), parked || mon == (136, false));
             }
         }
     }

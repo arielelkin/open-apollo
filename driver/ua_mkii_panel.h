@@ -47,9 +47,13 @@ static bool ua_mkii_mute_current(u64 expires)
 
 static bool ua_mkii_panel_words_valid(const u32 *rb)
 {
+	/* With output focus unset, only the two Twin preamps are valid
+	 * selections. Bit 26 has meaning only when bit 27 is set.
+	 */
 	return rb[0] != U32_MAX && rb[2] != U32_MAX && rb[3] != U32_MAX &&
 		rb[6] != U32_MAX && rb[38] != U32_MAX && rb[39] != U32_MAX &&
-		UA_RB_HP1_VOLUME(rb[2]) <= 192;
+		UA_RB_HP1_VOLUME(rb[2]) <= 192 &&
+		(UA_RB_HP_FOCUS_VALID(rb[0]) || UA_RB_SEL_INPUT(rb[3]) < 2);
 }
 
 enum ua_mkii_panel_scope {
@@ -101,9 +105,12 @@ static bool ua_mkii_panel_allowed(struct ua_device *ua, enum ua_mkii_panel_scope
 	unsigned int i;
 
 	if (!ua_mkii_panel_words_valid(rb) || UA_RB_HIZ_DETECT(rb[0], 0) ||
-	    UA_RB_ALTMON_SEL(rb[6]) || UA_RB_TALKBACK(rb[6]) ||
-	    !UA_RB_HP_FOCUS_VALID(rb[0]) ||
-	    UA_RB_HP_FOCUS_HP(rb[0]) != (hp && mkii_controls == 1))
+	    UA_RB_ALTMON_SEL(rb[6]) || UA_RB_TALKBACK(rb[6]))
+		return false;
+	/* Only desktop commands are independent of the encoder selection.
+	 * The full words still participate in every snapshot comparison.
+	 */
+	if (mkii_controls != 1 && (!UA_RB_HP_FOCUS_VALID(rb[0]) || UA_RB_HP_FOCUS_HP(rb[0])))
 		return false;
 	if (!mkii_controls && (UA_RB_MON_DIM(rb[2]) || UA_RB_MON_MONO(rb[2])))
 		return false;

@@ -49,7 +49,7 @@ static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value
 	switch (id) {
 	case UA_MKII_GAIN1:
 	case UA_MKII_GAIN2:
-		gain = ua_preamp_gain_db_from_code(UA_RB_PREAMP_GAINC(ua->mixer_rb_data[3], ch));
+		gain = ua_preamp_gain_db_from_code(UA_RB_PREAMP_GAINC(rb[3], ch));
 		if (gain < UA_PREAMP_GAIN_MIN_DB || gain > 47 ||
 		    value < UA_PREAMP_GAIN_MIN_DB || value > 47 ||
 		    (mkii_controls == 1 && value > ua->mkii_monitor.line_ceiling[ch]) ||
@@ -205,13 +205,6 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 			return -EINVAL;
 		return ua_mkii_direct_change(ua, id - UA_MKII_DIRECT1, value, expires, generation);
 	}
-	if (id == UA_MKII_HP)
-		scope = UA_MKII_HEADPHONES;
-	else if (id >= UA_MKII_MICLINE1)
-		scope = UA_MKII_BENCH_INPUT;
-	else if (id >= UA_MKII_GAIN1 && mkii_controls == 1)
-		scope = UA_MKII_LINE;
-
 	mutex_lock(&ua->lock);
 	ret = -ESTALE;
 	if (s->busy || s->invalid || s->attempted != s->verified || s->attempted == U32_MAX) {
@@ -220,6 +213,19 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 	}
 	if (!ua_mkii_current_panel(ua, generation) || !ua_mkii_monitor_current(expires))
 		goto out;
+	if (id == UA_MKII_HP)
+		scope = UA_MKII_HEADPHONES;
+	else if (id >= UA_MKII_MICLINE1)
+		scope = UA_MKII_BENCH_INPUT;
+	else if (id >= UA_MKII_GAIN1 && mkii_controls == 1)
+		scope = UA_MKII_LINE;
+	else if (mkii_controls == 2 && (id == UA_MKII_GAIN1 || id == UA_MKII_GAIN2) &&
+		 !UA_RB_PREAMP_MICLINE(ua->mixer_rb_data[0], id - UA_MKII_GAIN1))
+		/* Gain on an existing MIC needs the bench snapshot, which
+		 * requires an unlinked LINE on the other channel. The exact
+		 * source bits are verified throughout the transaction.
+		 */
+		scope = UA_MKII_BENCH_INPUT;
 	if (scope == UA_MKII_LINE ? !ua_mkii_line_ready(ua) : !ua_mkii_panel_allowed(ua, scope))
 		goto out;
 	ret = ua_mkii_control_batch(ua, id, value, batch);
@@ -230,9 +236,10 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 		goto out;
 	}
 	s->busy = true;
+	s->hp_busy = scope == UA_MKII_HEADPHONES;
 	s->attempted++;
 	ret = ua_mkii_monitor_change(ua, batch, ret, expires, scope);
-	s->busy = false;
+	s->busy = s->hp_busy = false;
 	s->transport = 0;
 	if (ret) {
 		ua_mkii_hp_reset(s);

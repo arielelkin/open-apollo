@@ -63,7 +63,7 @@ target previews a change. Releasing the pointer submits it once. Press
 **Esc** during a drag to cancel. The readout follows the device while
 the change is pending.
 One **Alt+wheel** notch moves one hardware step. MON and headphone levels
-use 0.5 dB steps and LINE gain uses 1 dB steps.
+use 0.5 dB steps and input gain uses 1 dB steps.
 
 Press **Tab** or **Shift+Tab** to move the amber outline between available
 hardware controls. Arrow keys move a knob one step. **Space** or **Enter**
@@ -72,8 +72,13 @@ keyboard focus.
 
 The desktop session can offer separate monitor and headphone levels,
 monitor mute, DIM, MONO, the two direct sends and LINE controls.
-Direct sends are adjustable only with monitor level at minimum and mute
-engaged. Unmute starts at minimum. Later in the same session, the owner
+Use any blue control regardless of which input or output the hardware
+knob selects. Changing the hardware selection cancels a drag in progress.
+To adjust a direct send, mute MON at minimum and turn off DIM and MONO.
+Enabling a send also requires HP at minimum. You can turn off an active
+send at any HP level.
+
+Unmute starts at minimum. Later in the same session, the owner
 can also offer unmute at or below the last unmuted level. Each gesture
 can raise the level by up to 6 dB with a ceiling of −22 dB. While muted,
 the level can only decrease. With both sends off, the owner can offer
@@ -83,16 +88,17 @@ Return to muted minimum to clear both separately if needed.
 
 For headphones, turn off both direct sends, DIM and MONO. Keep MON muted
 at minimum or playing at −28 dB or below after unmuting at minimum.
-Select headphones on the physical panel. **Lower only** means
+**Lower only** means
 the owner allows attenuation. **Up to** shows the highest level available
 on the next gesture, up to 6 dB higher and at most −22 dB. To establish
-the limit, select HP and turn its physical level down to minimum, then
-up to the desired maximum. Leaving HP focus, changing MON level or
-switching MON mute clears it. The first
+the limit, bring HP to minimum, then select HP and use the physical knob
+to raise it to the desired maximum. Switching the knob to another target
+preserves this limit. Turning HP down physically lowers it. Changing MON
+level or mute, enabling DIM or MONO, or activating a send clears it. The first
 reduction from above −22 dB goes to −22 dB or lower. **MIN** is the
 headphone encoder's lowest reading. A headphone change leaves MON alone.
 
-For LINE controls select MON, mute it at minimum, set HP to minimum
+For LINE controls mute MON at minimum, set HP to minimum
 and turn off both sends, DIM and MONO. On two unlinked LINE inputs
 with gains between 10 and 47 dB, a desktop owner can offer low cut,
 polarity and 1 dB gain steps. Each **Max** caption shows the upper
@@ -108,8 +114,9 @@ Only a bench owner started with `--bench-inputs` can offer input
 switching. Leave headphones disconnected at minimum and XLR empty.
 With both sends, DIM, MONO and phantom power off, no Hi-Z jack inserted
 and both gains in range, click **LINE** on either unlinked input to
-select **MIC**. Only that input's **Pad** and return to **LINE** are
-available while on MIC. With two LINE inputs at matching gains, pad,
+select **MIC**. While on MIC, only that input's gain, **Pad** and return
+to **LINE** are available. MIC gain also moves by 1 dB per release
+within 10–47 dB. With two LINE inputs at matching gains, pad,
 low cut and polarity, either **Stereo link** button controls the pair.
 While linked, only unlinking is available. Each button shows its own
 physical link bit. Phantom power, front-panel selection, talkback and

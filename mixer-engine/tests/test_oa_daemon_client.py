@@ -456,7 +456,7 @@ def test_invalid_grants_reject_every_operation(client, names):
 @pytest.mark.parametrize("extra", [
     "line0max39", "line3max39", "line1max9", "line1max09", "line1max48", "line1max039",
     "line1max+39", "line1max39.0", "line1max３９", "line1max39\n", "line1max39 ",
-    "line1max39 hp", "line1max39 hp hpmax12", "line1max39 dim", "line1max39 mono",
+    "line1max39 hp", "line1max39 hp hpmax13", "line1max39 dim", "line1max39 mono",
     "line1max39 micline1", "line1max39 micpad2", "line1max39 link",
 ])
 def test_invalid_line_grant_blocks_other_controls(client, monkeypatch, extra):
@@ -468,6 +468,20 @@ def test_line_controls_show_commands_and_limits(client):
     text = client.local_controls(f"{TOKEN} gain1 phase2 hpf1 line2max47 gain2 line1max10")
     assert text == ("Local controls input 1 gain (up to 10 dB), input 2 phase, "
                     "input 1 hpf, input 2 gain (up to 47 dB)")
+
+
+@pytest.mark.parametrize("focus", ["monitor", "headphone", "input1", "input2"])
+def test_combined_desktop_commands(client, monkeypatch, focus):
+    grant = "mute direct1 direct2 hp hpmax12 gain1 line1max39 gain2 line2max39 hpf1 hpf2 phase1 phase2"
+    tree = control_map(grant, focus=focus)
+    for command, reply, wire in (
+            ("monitor mute off", False, "mute 0"), ("monitor hp -90", -90., "hp 12"),
+            ("input 2 direct on", "on", "direct2 1"), ("input 1 gain 38", 38., "gain1 38"),
+            ("input 2 phase on", True, "phase2 1"), ("input 1 hpf on", True, "hpf1 1")):
+        assert control_command(client, monkeypatch, tree, command, reply)[:2] == (0, [f"{TOKEN} {wire}"])
+    tree = control_map(grant, focus=focus, hp=-95.5)
+    for command in ("input 1 gain 38", "monitor hp -90", "input 2 direct on"):
+        assert control_command(client, monkeypatch, tree, command)[:2] == (1, [])
 
 
 @pytest.mark.parametrize("op,value,channel,reply,field", [
@@ -491,7 +505,7 @@ def test_line_command_and_bench_compatibility(client, monkeypatch, op, value, ch
     ("input 2 gain 37", {}), ("input 1 phase on", {}), ("input 1 hpf off", {}),
     ("input 1 hpf on", dict(gains=(39, 41))), ("input 2 phase on", dict(gains=(40, 39))),
     ("input 1 hpf on", dict(gains=(39, 0))), ("input 1 hpf on", dict(gains=(38.5, 39))),
-    ("input 1 hpf on", dict(focus="headphone")), ("input 1 gain 38", dict(mon=-95.5)),
+    ("input 1 hpf on", dict(focus="unset")), ("input 1 gain 38", dict(mon=-95.5)),
     ("input 2 phase on", dict(mute=False)), ("input 1 hpf on", dict(hp=-95.5)),
     ("input 1 gain 38", dict(linked=(True, True))), ("input 2 phase on", dict(linked=(False, True))),
     ("input 1 hpf on", dict(sources=("Line", "Mic"))),
@@ -548,11 +562,14 @@ def test_invalid_input_rejected_before_connection(client, monkeypatch, op, value
     (2, "source", "line", "Mic", 1, "Line", "micline2", "IOType"),
     (2, "pad", "on", "Mic", 1, True, "micpad2", "preamps/0/Pad"),
     (1, "pad", "off", "Mic", 0, False, "micpad1", "preamps/0/Pad"),
+    (1, "gain", "38", "Mic", 38, 38., "gain1", "preamps/0/Gain"),
+    (2, "gain", "40", "Mic", 40, 40., "gain2", "preamps/0/Gain"),
 ])
 def test_attended_input_command(client, monkeypatch, channel, op, value, old, target, reply, key, field):
     sources = ["Line", "Line"]
     sources[channel - 1] = old
-    tree = control_map(key, sources=sources, pad=value == "off")
+    grant = f"micline{channel} micpad{channel} {key}" if op == "gain" else key
+    tree = control_map(grant, sources=sources, pad=value == "off")
     command = f"input {channel} {op} {value}"
     status, writes, requests = control_command(client, monkeypatch, tree, command, reply)
     assert status == 0 and writes == [f"{TOKEN} {key} {target}"]
@@ -560,6 +577,25 @@ def test_attended_input_command(client, monkeypatch, channel, op, value, old, ta
     assert requests[1] == f"get /devices/0/inputs/{channel-1}/{field}/value?func_id=2"
     wrong = 1 if op == "pad" else old
     assert control_command(client, monkeypatch, tree, command, wrong)[0] == 1
+
+
+@pytest.mark.parametrize("grant", [
+    "gain1", "micline1 gain1", "micpad1 gain1", "micline2 micpad2 gain1",
+    "micline1 micpad1 gain1 gain2", "gain1 line1max39 line2max39",
+])
+def test_mic_gain_requires_matching_bench_grant(client, monkeypatch, grant):
+    tree = control_map(grant, sources=("Mic", "Line"))
+    assert control_command(client, monkeypatch, tree, "input 1 gain 38")[:2] == (1, [])
+
+
+@pytest.mark.parametrize("changes", [
+    dict(hp=-95.5), dict(mon=-95.5), dict(mute=False), dict(focus="input1"),
+    dict(sources=("Mic", "Mic")), dict(sources=("Line", "Line")), dict(gains=(39, 0)),
+    dict(gains=(48, 39)), dict(linked=(True, True)), dict(linked=(False, True)),
+])
+def test_mic_gain_rejects_bad_route(client, monkeypatch, changes):
+    tree = control_map("micline1 micpad1 gain1", **{"sources": ("Mic", "Line"), **changes})
+    assert control_command(client, monkeypatch, tree, "input 1 gain 38")[:2] == (1, [])
 
 
 @pytest.mark.parametrize("channel,old", [(1, False), (2, True)])
@@ -582,6 +618,9 @@ def test_link_needs_both_bits_from_one_reply(client, monkeypatch, channel, old):
     ("headphone", -28, False, -74, "hp hpmax45", -73.5),
     ("monitor", -96, True, -96, "hp hpmax12", -90),
     ("monitor", -28, False, -74, "hp", -80),
+    ("monitor", -28.5, False, -74, "hp", -80),
+    ("input1", -96, True, -74, "hp", -80),
+    ("input2", -95.5, False, -74, "hp hpmax45", -73.5),
 ])
 def test_independent_hp_command(client, monkeypatch, focus, mon, mute, hp, grant, db):
     tree = control_map(grant, focus=focus, mon=mon, mute=mute, hp=hp)
@@ -611,8 +650,11 @@ def test_independent_hp_command(client, monkeypatch, focus, mon, mute, hp, grant
     ("monitor hp -80", "hp", dict(focus="headphone", mon=-27.5, mute=False)),
     ("monitor hp -80", "hp", dict(focus="headphone", mon=-28.25, mute=False)),
     ("monitor hp -80", "hp", dict(focus="headphone", mon=-96, mute=False)),
-    ("monitor hp -80", "hp", dict(focus="input1")),
-    ("monitor hp -80", "hp", dict(mon=-28.5, mute=False)),
+    ("monitor hp -80", "hp", dict(focus="input3")),
+    ("monitor hp -80", "hp", dict(mon=-27.5, mute=False)),
+    ("input 1 direct on", "direct1 mute", dict(hp=-95.5)),
+    ("input 1 direct on", "direct1 mute", dict(mute=False)),
+    ("input 1 direct on", "direct1 mute", dict(mon=-95.5)),
     ("monitor hp -80", "hp", dict(sources=("Mic", "Line"))),
 ])
 def test_unavailable_panel_command_never_sent(client, monkeypatch, command, grant, changes):

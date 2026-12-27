@@ -321,6 +321,10 @@ async def runtime_console(*, desktop, bench):
                 "text 41 dB", "notext Unavailable", "hits panel- 0",
             ]
         elif desktop:
+            # Start with HP at minimum so both sends can be enabled.
+            hp_min = dict(hp1_level_raw=0, hp1_level_tapered=0.)
+            source.applied = hp_min.copy()
+            session.observer.refresh_panel()
             lines += [
                 "await text Blue outlines", "hits panel- 3", "text Read only",
                 "drag @585,190 0 -45", "notext Checking",
@@ -358,7 +362,7 @@ async def runtime_console(*, desktop, bench):
                 "monitor false false -INF", "echo moving", "await text 38 dB",
                 "release", "notext Target", "monitor false false -INF",
                 "click @560,375", "await monitor true false -INF", "await text Blue outlines",
-                # HP and preamp controls remain read-only in a desktop session.
+                # HP is at minimum without a restore grant. No LINE permission yet.
                 "drag @815,190 0 30", "drag @130,170 0 -30", "click @180,295",
                 "click @130,442", "text Checking readback", "hits panel- 0",
                 "await text Blue outlines", "text Monitor ON", "text Monitor OFF",
@@ -398,21 +402,21 @@ async def runtime_console(*, desktop, bench):
                 "hits panel- 1", "click @130,442", "notext Checking",
                 "click @840,376", "await text Blue outlines", "text Mono OFF",
                 "monitor true false -INF", "hits panel- 3", "notext Verified on the panel",
-                # Selecting HP suspends the MON controls. No startup level
-                # grants a raise. Only the fresh driver ceiling can do so.
-                "echo hp-focus", "await text Lower only", "hits panel- 1",
+                # Selecting HP leaves MON mute available. Raising HP requires
+                # a physical ceiling, and sends cannot start above HP minimum.
+                "echo hp-focus", "await text Lower only", "hits panel- 2",
                 "key tab", "key up", "text -74.0 dB", "notext Checking",
                 "key down", "await text -74.5 dB", "await text Lower only", "echo hp-limit",
                 "await text Blue outlines", "await text Up to -74.0 dB", "key up",
-                "await text Lower only", "notext Up to", "text -74.0 dB", "hits panel- 1",
+                "await text Lower only", "notext Up to", "text -74.0 dB", "hits panel- 2",
                 "drag @815,190 0 -45", "notext Checking", "text -74.0 dB",
                 "echo hp-live", "await monitor false false -28.0 dB",
-                "await text Lower only", "hits panel- 1",
+                "await text Lower only", "hits panel- 5",
                 "wheel @815,190 -1 alt", "await text -74.5 dB", "await text Up to -74.0 dB",
                 "wheel @815,190 1 alt", "await text Lower only", "notext Up to", "text -74.0 dB",
                 "monitor false false -28.0 dB",
                 "echo line-permission", "await text Max 38 dB", "text Max 39 dB",
-                "hits panel- 9", "drag @130,170 0 -45", "notext Checking",
+                "text Input 2", "hits panel- 10", "drag @130,170 0 -45", "notext Checking",
                 "drag @130,170 0 45", "await text Blue outlines", "text 37 dB",
                 "drag @130,170 0 -45", "await text Blue outlines", "text 38 dB",
                 "click @310,340", "await text Blue outlines", "notext Low cut ON",
@@ -431,14 +435,15 @@ async def runtime_console(*, desktop, bench):
                 "text Up to -90.0 dB", "drag @815,190 0 -45", "await text Blue outlines",
                 "text Lower only", "notext Up to", "text -90.0 dB", "hits panel- 13",
                 "drag @815,190 0 75", "await text Blue outlines", "text MIN", "hits panel- 15",
-                # The relay removes every control except the matching
-                # source and MIC pad. The stored 48 V flag stays read only.
-                "key tab", "key enter", "await text Blue outlines", "hits panel- 2", "text MIC",
+                # Only this MIC's source, pad and gain remain available.
+                "key tab", "key enter", "await text Blue outlines", "hits panel- 3", "text MIC",
+                "drag @130,170 0 45", "await text Blue outlines", "text 38 dB",
+                "drag @130,170 0 -45", "await text Blue outlines", "notext 38 dB",
                 "click @88,295", "notext Checking", "text 48 V OFF",
                 "click @180,295", "await text Blue outlines", "text Pad ON",
                 "click @180,295", "await text Blue outlines", "text Pad OFF",
                 "click @180,104", "await text Blue outlines", "hits panel- 15",
-                "click @400,104", "await text Blue outlines", "hits panel- 2", "text MIC",
+                "click @400,104", "await text Blue outlines", "hits panel- 3", "text MIC",
                 "click @400,104", "await text Blue outlines", "hits panel- 15",
                 # Link only matched inputs. Both strips refer to a single
                 # pair operation and either side can release it.
@@ -480,18 +485,19 @@ async def runtime_console(*, desktop, bench):
                 else:
                     await asyncio.wait_for(gui.stdout.readuntil(b"low\n"), 10)
                     assert source.state == (0, False)
-                    source.applied = None
+                    source.applied = hp_min.copy()
                     source.state = (32, False)
                     await asyncio.wait_for(gui.stdout.readuntil(b"changing\n"), 10)
                     assert source.state == (32, False)
-                    source.applied = None
+                    source.applied = hp_min.copy()
                     source.state = (20, False)
                     await asyncio.wait_for(gui.stdout.readuntil(b"moving\n"), 10)
                     assert source.state == (0, False)
-                    source.applied = None
+                    source.applied = hp_min.copy()
                     source.gain = 38
                     await asyncio.wait_for(gui.stdout.readuntil(b"hp-focus\n"), 15)
-                    source.applied = dict(source.current, front_panel_focus="headphone")
+                    source.applied = dict(source.current, front_panel_focus="headphone",
+                                          hp1_level_raw=44, hp1_level_tapered=monitor_hw_to_tapered(44))
                     await asyncio.wait_for(gui.stdout.readuntil(b"hp-limit\n"), 10)
                     assert source.current["hp1_level_raw"] == 43
                     source.hp_ceiling = 44
@@ -506,7 +512,7 @@ async def runtime_console(*, desktop, bench):
                     session.line_permission = folder / "line-controls"
                     session.line_permission.touch()
                     source.line_ceiling = (38, 39)
-                    source.applied = dict(source.current, front_panel_focus="monitor",
+                    source.applied = dict(source.current, front_panel_focus="unset", front_panel_input=1,
                                           monitor_level_raw=0, monitor_level_tapered=0.0,
                                           monitor_mute=True,
                                           hp1_level_raw=0, hp1_level_tapered=0.0)
