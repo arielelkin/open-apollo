@@ -1,7 +1,6 @@
 """Device hot-plug, network id persistence, helper identity, Bonjour."""
 
 import errno
-import os
 from pathlib import Path
 
 import pytest
@@ -21,38 +20,29 @@ ONLINE = "/devices/0/DeviceOnline/value"
 
 # ── HardwareBackend: loss detection and reopen ──────────────────────
 
-@pytest.fixture
-def node(tmp_path):
-    """A regular file standing in for /dev/ua_apollo0 (ioctl -> ENOTTY,
-    which the backend treats as a live device on an old driver)."""
-    p = tmp_path / "ua_apollo0"
-    p.write_bytes(b"")
-    return p
-
-
 class TestBackendProbe:
-    def test_alive_on_old_driver(self, node):
-        be = HardwareBackend(str(node))
+    def test_alive_on_old_driver(self, driver_node):
+        be = HardwareBackend(str(driver_node))
         assert be.open()
         assert be.probe()
 
-    def test_node_removed(self, node):
-        be = HardwareBackend(str(node))
+    def test_node_removed(self, driver_node):
+        be = HardwareBackend(str(driver_node))
         be.open()
-        node.unlink()
+        driver_node.unlink()
         assert not be.probe()
 
-    def test_node_replaced(self, node, tmp_path):
-        be = HardwareBackend(str(node))
+    def test_node_replaced(self, driver_node, tmp_path):
+        be = HardwareBackend(str(driver_node))
         be.open()
         # Keep the old inode alive so the new file cannot reuse its number
-        node.rename(tmp_path / "old")
-        node.write_bytes(b"")
+        driver_node.rename(tmp_path / "old")
+        driver_node.write_bytes(b"")
         assert not be.probe()
 
     @pytest.mark.parametrize("err", [errno.ENODEV, errno.EIO])
-    def test_driver_reports_removed(self, node, monkeypatch, err):
-        be = HardwareBackend(str(node))
+    def test_driver_reports_removed(self, driver_node, monkeypatch, err):
+        be = HardwareBackend(str(driver_node))
         be.open()
 
         def gone(*a, **k):
@@ -60,8 +50,8 @@ class TestBackendProbe:
         monkeypatch.setattr(hardware.fcntl, "ioctl", gone)
         assert not be.probe()
 
-    def test_other_errors_are_not_loss(self, node, monkeypatch):
-        be = HardwareBackend(str(node))
+    def test_other_errors_are_not_loss(self, driver_node, monkeypatch):
+        be = HardwareBackend(str(driver_node))
         be.open()
 
         def busy(*a, **k):
@@ -74,8 +64,8 @@ class TestBackendProbe:
 
 
 class TestBackendReopen:
-    def test_mark_lost_then_reopen(self, node):
-        be = HardwareBackend(str(node))
+    def test_mark_lost_then_reopen(self, driver_node):
+        be = HardwareBackend(str(driver_node))
         be.open()
         be._cli_enabled = True
         be._cli_frozen = True
@@ -86,27 +76,25 @@ class TestBackendReopen:
         assert not be._cli_enabled and not be._cli_frozen
         be.close()
 
-    def test_reopen_while_node_absent(self, node):
-        be = HardwareBackend(str(node))
+    def test_reopen_while_node_absent(self, driver_node):
+        be = HardwareBackend(str(driver_node))
         be.open()
         be.mark_lost()
-        node.unlink()
+        driver_node.unlink()
         assert not be.reopen()
         assert not be.connected
 
-    def test_reopen_never_seen(self, tmp_path, monkeypatch):
+    def test_reopen_never_seen(self, driver_node, monkeypatch):
         be = HardwareBackend(None)
         monkeypatch.setattr(be, "_find_device", lambda: None)
         assert not be.reopen()
-        p = tmp_path / "ua_apollo0"
-        p.write_bytes(b"")
-        monkeypatch.setattr(be, "_find_device", lambda: str(p))
+        monkeypatch.setattr(be, "_find_device", lambda: str(driver_node))
         assert be.reopen()
-        assert be.device_path == str(p)
+        assert be.device_path == str(driver_node)
         be.close()
 
-    def test_reopen_rejects_dead_driver(self, node, monkeypatch):
-        be = HardwareBackend(str(node))
+    def test_reopen_rejects_dead_driver(self, driver_node, monkeypatch):
+        be = HardwareBackend(str(driver_node))
 
         def gone(*a, **k):
             raise OSError(errno.ENODEV, "gone")
@@ -114,8 +102,8 @@ class TestBackendReopen:
         assert not be.reopen()
         assert be.fd == -1
 
-    def test_readback_error_marks_lost(self, node, monkeypatch):
-        be = HardwareBackend(str(node))
+    def test_readback_error_marks_lost(self, driver_node, monkeypatch):
+        be = HardwareBackend(str(driver_node))
         be.open()
 
         def gone(*a, **k):

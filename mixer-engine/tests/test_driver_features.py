@@ -84,11 +84,9 @@ class TestSideGate:
             be.set_mixer_bus_param(0, 0, 0.7, side=1)
         assert drv.calls.count(hardware.UA_IOCTL_GET_VERSION) == 1
 
-    def test_reopen_asks_again(self, monkeypatch, tmp_path):
-        node = tmp_path / "ua_apollo0"
-        node.write_bytes(b"")
+    def test_reopen_asks_again(self, monkeypatch, driver_node):
         drv = FakeDriver(monkeypatch, None)
-        be = HardwareBackend(str(node))
+        be = HardwareBackend(str(driver_node))
         assert be.open()
         assert be.features() == 0
         drv.features = UA_FEAT_BUS_PARAM_SIDE      # driver reloaded

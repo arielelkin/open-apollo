@@ -22,6 +22,7 @@ class Reached(Exception):
 
 def start(args, stack, *, opened=False, stop_at="StateTree"):
     stack.enter_context(patch("sys.argv", ["ua_mixer_daemon.py", *args]))
+    stack.enter_context(patch.object(daemon_mod, "isolated_panel_probe", return_value=False))
     # make_backend picks HardwareBackend or the USB backend; whichever,
     # the device node is what fails or opens here (host independent)
     backend = stack.enter_context(patch.object(daemon_mod, "make_backend"))

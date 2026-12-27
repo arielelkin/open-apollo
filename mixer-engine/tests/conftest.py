@@ -20,6 +20,18 @@ def _private_home(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
 
 
+@pytest.fixture
+def driver_node(tmp_path, monkeypatch):
+    """Model an ordinary driver even when a live isolated Twin owns this host."""
+    import hardware
+
+    # A regular file returns ENOTTY, as an old driver does for new ioctls.
+    path = tmp_path / "ua_apollo0"
+    path.touch()
+    monkeypatch.setattr(hardware, "isolated_panel_probe", lambda: False)
+    return path
+
+
 class FakeBackend:
     """Stands in for hardware.HardwareBackend: records every write.
 
