@@ -86,7 +86,12 @@ def validate_panel(state, initial=False, *, h5=False, controls=None):
                 "unexpected direct monitoring state")
     for i in range(2):
         k = f"preamp_{i}_"
-        require(state[k + "micline"] and not state[k + "48v"] and not state[k + "link"],
+        require(not state[k + "48v"], "select both rear LINE inputs with stored phantom and LINK off")
+    if controls and h5 and not initial:
+        require(controls.accepts_inputs(state), "unexpected input source or link change")
+    else:
+        require(all(state[f"preamp_{i}_micline"] and not state[f"preamp_{i}_link"]
+                    for i in range(2)),
                 "select both rear LINE inputs with stored phantom and LINK off")
     require(not any(state[k] for k in ("preamp_0_hiz", "altmon_selection", "talkback_active")),
             "unexpected routing")
@@ -520,7 +525,10 @@ def check_owner(owner, fd=0):
         require(os.isatty(fd) and os.tcgetpgrp(fd) == os.getpgrp(), "need a foreground terminal")
 
 
-async def run(observer, card, pipewire_prefix=None, owner="terminal", monitor_socket=None):
+async def run(observer, card, pipewire_prefix=None, owner="terminal", monitor_socket=None,
+              *, bench_inputs=False):
+    if bench_inputs:
+        require(owner == "h5" and monitor_socket is not None, "input relays need an attended owner")
     if monitor_socket is None:
         return await _run(observer, card, pipewire_prefix, owner)
     from panel_control import PanelControls
@@ -535,7 +543,8 @@ async def run(observer, card, pipewire_prefix=None, owner="terminal", monitor_so
                 "create the socket directory inside your private runtime directory")
         monitor_socket.parent.mkdir(mode=0o700)
     with ExitStack() as lease:
-        async with PanelControls(observer, monitor_socket, bench=owner == "h5") as controls:
+        async with PanelControls(observer, monitor_socket, bench=owner == "h5",
+                                 bench_inputs=bench_inputs) as controls:
             await _run(observer, card, pipewire_prefix, owner, controls, lease)
 
 

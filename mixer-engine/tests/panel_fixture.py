@@ -66,7 +66,7 @@ async def wait(fn):
 
 
 @asynccontextmanager
-async def running(*, direct=False, runtime=False, bench=False):
+async def running(*, direct=False, runtime=False, bench=False, bench_inputs=False):
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp).resolve()
         source = Panel()
@@ -74,7 +74,7 @@ async def running(*, direct=False, runtime=False, bench=False):
             source.state = (0, True)
         observer = PanelObserver(source, 0, folder)
         path = folder / "mon.sock"
-        control = (PanelControls(observer, path, bench=bench) if runtime else
+        control = (PanelControls(observer, path, bench=bench, bench_inputs=bench_inputs) if runtime else
                    mon.MonitorSession(observer, path, direct=direct))
         async with control as session:
             if runtime:

@@ -144,7 +144,8 @@ class Desktop:
                                 muted=node["mute"], state=node["state"],
                                 active=sum(s[kind] == node["index"] for s in streams),
                                 elsewhere=sum(s[kind] in alternates for s in streams),
-                                volume=[v["value"] for v in node["volume"].values()])
+                                volume=[node["volume"][ch]["value"]
+                                        for ch in ("front-left", "front-right")])
         return result
 
     def preflight(self):

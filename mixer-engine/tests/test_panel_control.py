@@ -143,13 +143,14 @@ def test_unrequested_effect_stops_bench_but_preserves_desktop_route():
 def test_parked_bench_controls():
     async def run():
         async with running(runtime=True, bench=True) as (session, source, port):
-            assert session.options == tuple(control.OPERATIONS)
+            assert session.options == tuple(k for k in control.OPERATIONS
+                                            if not k.startswith(("mic", "link")))
             for ch in ("1", "2"):
                 assert "pad" + ch not in session.options
                 assert control.Change("pad" + ch, 1, 0, 0).expected(source.current) is None
                 bad = await cli(session, port, "--socket", session.path, ch,
                                 "pad", "on", verb="input")
-                assert bad[0] == 2, bad
+                assert bad[0] == 1, bad
             for action, target in (("hp", "-80"), ("dim", "on"), ("mono", "on")):
                 await wait(lambda: session.nonce)
                 result = await cli(session, port, action, target)
@@ -169,6 +170,117 @@ def test_parked_bench_controls():
             assert source.applied["hp1_level_raw"] == 32
             assert source.applied["monitor_dim"] and source.applied["monitor_mono"]
     asyncio.run(run())
+
+
+@unprivileged
+def test_headphone_ceiling_is_a_grant_and_never_a_command():
+    async def run():
+        async with running(runtime=True) as (session, source, port):
+            source.applied = dict(source.current, front_panel_focus="headphone")
+            await wait(lambda: session.options == ("hp",))
+            first = session.nonce
+            source.hp_ceiling = 60
+            await wait(lambda: session.options == ("hp", "hpmax56"))
+            assert session.nonce != first
+            for attempt in (f"{first} hp 52", f"{session.nonce} hpmax56 1",
+                            f"{session.nonce} hp 57"):
+                line = f"{attempt}\n".encode()
+                assert await request(session.path, line) == b"declined " + line
+            assert source.current["hp1_level_raw"] == 44
+            assert (await cli(session, port, "hp", "-68"))[0] == 0
+            assert source.current["hp1_level_raw"] == 56
+            assert session.options == ("hp", "hpmax60")
+            assert (await cli(session, port, "hp", "-65"))[0] == 1
+            assert (await cli(session, port, "hp", "-66"))[0] == 0
+            assert source.current["hp1_level_raw"] == 60 and session.options == ("hp",)
+            assert (await cli(session, port, "hp", "-96"))[0] == 0
+            assert source.current["hp1_level_raw"] == 0 and session.options == ("hp", "hpmax12")
+            source.hp_ceiling = 0
+            await wait(lambda: not session.options)
+            assert source.state == (0, True) and not session.invalid
+    asyncio.run(run())
+
+
+def test_headphone_modes_and_input_grants():
+    state = Panel().poll()[0]
+    state.update(monitor_level_raw=0, monitor_mute=True, hp1_level_raw=0)
+    assert "micline1" not in control.capabilities(state, True)
+    bench = control.capabilities(state, True, bench_inputs=True)
+    assert {"micline1", "micline2", "hp", "hpmax12"} <= set(bench)
+    assert not set(("link", "micpad1", "micpad2")) & set(bench)
+    for fields in ({"hp1_level_raw": 1}, {"preamp_1_gain": 0},
+                   {"direct_monitor": "input2"}, {"monitor_dim": True},
+                   {"preamp_0_48v": True}, {"preamp_1_48v": True}, {"preamp_0_hiz": True},
+                   {"monitor_mute": False}, {"front_panel_focus": "headphone"}):
+        opts = control.capabilities(dict(state, **fields), True, bench_inputs=True)
+        assert not any(key.startswith(("mic", "link")) for key in opts)
+    for desktop in (True, False):
+        parked = dict(state, front_panel_focus="headphone" if desktop else "monitor")
+        for fields in ({"monitor_level_raw": 1}, {"direct_monitor": "input1"},
+                       {"monitor_mono": True}, {"front_panel_focus": "unset"}):
+            assert "hp" not in control.capabilities(dict(parked, **fields), not desktop, 0, 120)
+        for raw in (0, 12, 135, 136, 137):
+            playing = dict(parked, monitor_mute=False, monitor_level_raw=raw)
+            assert ("hp" in control.capabilities(playing, not desktop, raw, 120)) == (
+                    not desktop and raw == 136)
+    assert control.Change("hp", 12, 0, 0).expected(state) is None
+    assert control.Change("hp", 13, 0, 0, 20).expected(state) is None
+    assert control.Change("hp", 12, 0, 0, 12).expected(state)["hp1_level_raw"] == 12
+
+
+@unprivileged
+def test_bench_mic_pad_link_and_restore():
+    async def run():
+        async with running(runtime=True, bench=True, bench_inputs=True) as (session, source, port):
+            def guard(state):
+                panel_audio.validate_panel(state, h5=True, controls=session)
+
+            async def change(ch, key, value):
+                result = await cli(session, port, "--socket", session.path, ch,
+                                   key, value, verb="input")
+                assert result[0] == 0, result
+                assert not session.invalid
+                guard(source.current)
+
+            session.observer.audio_guard = guard
+            assert "micline1" not in session.options
+            assert (await cli(session, port, "hp", "-96"))[0] == 0
+            original = source.current.copy()
+            with pytest.raises(ValueError, match="source"):
+                guard(dict(original, preamp_0_micline=False))
+            for ch in ("1", "2"):
+                await change(ch, "source", "mic")
+                assert session.options == ("micline" + ch, "micpad" + ch)
+                for kwargs in ({"initial": True, "h5": True}, {"h5": False}):
+                    with pytest.raises(ValueError, match="LINE"):
+                        panel_audio.validate_panel(source.current, controls=session, **kwargs)
+                with pytest.raises(ValueError, match="phantom"):
+                    guard(dict(source.current, preamp_1_48v=True))
+                await change(ch, "pad", "on")
+                assert source.current[f"preamp_{int(ch)-1}_pad"]
+                await change(ch, "pad", "off")
+                await change(ch, "source", "line")
+                assert source.current == original
+            # Mismatched switches never become a reason to gang settings.
+            await change("2", "hpf", "off")
+            assert "link" not in session.options
+            await change("2", "phase", "off")
+            assert "link" in session.options
+            before = source.current.copy()
+            await change("1", "link", "on")
+            assert source.current == dict(before, preamp_0_link=True, preamp_1_link=True)
+            assert session.options == ("link",)
+            with pytest.raises(ValueError, match="link"):
+                guard(dict(source.current, preamp_1_link=False))
+            await change("2", "link", "off")
+            assert source.current == before
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("owner,path", [("terminal", None), ("desktop", "/test"), ("h5", None)])
+def test_relay_opt_in_requires_h5_and_control_socket(owner, path):
+    with pytest.raises(ValueError, match="attended"):
+        asyncio.run(panel_audio.run(None, 0, owner=owner, monitor_socket=path, bench_inputs=True))
 
 
 @unprivileged
@@ -270,7 +382,7 @@ def test_alsa_lease(monkeypatch):
     lib.snd_ctl_elem_value_get_integer64.restype = c.c_longlong
     lib.snd_ctl_elem_value_get_name.restype = c.c_char_p
     with panel_alsa.control(3, source) as write:
-        codes = [*range(1, 10), 12, 13, 14, 15]
+        codes = [*range(1, 10), *range(12, 21)]
         for code, key in zip(codes, control.OPERATIONS, strict=True):
             change = control.Change(key, 1, 2**45, 2**60)
             write(change)

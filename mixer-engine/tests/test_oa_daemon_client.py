@@ -4,6 +4,7 @@ import importlib.util
 import json
 import socket
 import threading
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -389,3 +390,175 @@ def test_meter_view_shows_one_mono_channel_and_actual_switch_states(client):
             assert "48V OFF  Pad ON" in text and "Mic 48V" not in text
         else:
             assert "Mic 48V OFF  Mic Pad ON" in text
+
+
+TOKEN = "a" * 32
+
+
+def control_map(grant, *, focus="monitor", hp=-96, mon=-96, mute=True, sources=("Line", "Line"),
+                linked=(False, False), pad=False):
+    def fields(**values):
+        return {key: {"panel_readback": True, "value": v} for key, v in values.items()}
+
+    inputs = {}
+    for i in range(2):
+        pre = fields(Gain=39., Pad=pad, LowCut=False, Phase=False, **{"48V": False})
+        if i == 0:
+            pre.update(fields(HiZ=False))
+        inputs[str(i)] = {
+            "properties": fields(IOType=sources[i], Stereo=linked[i], DirectMonitor="off"),
+            "children": {"preamps": {"children": {"0": {"properties": pre}}}},
+        }
+    outputs = {"4": {"properties": fields(CRMonitorLevel=mon, Mute=mute, DimOn=False, MixToMono=False)},
+               "8": {"properties": fields(CRMonitorLevel=hp)}}
+    props = fields(FrontPanelFocus=focus, DirectMonitor="off", PanelReadOnly=True, DeviceOnline=True)
+    props["PanelControls"] = {"panel_control": True, "value": f"{TOKEN} {grant}"}
+    return {"properties": props, "children": {"inputs": {"children": inputs},
+                                              "outputs": {"children": outputs}}}
+
+
+def control_command(client, monkeypatch, tree, command, result=None):
+    """Run the CLI with both the observer and the private socket replaced."""
+    requests, writes = [], []
+
+    def replies(timeout, total):
+        path = requests[-1].split()[1].split("?")[0]
+        yield {"path": path, "parameters": {"func_id": len(requests)},
+               "data": tree if len(requests) == 1 else result}
+
+    conn = SimpleNamespace(sock=nullcontext(), send=requests.append, messages=replies)
+    monkeypatch.setattr(client, "Conn", lambda *_: conn)
+    monkeypatch.setattr(client, "accept_offer", lambda args, line, confirmation: writes.append(line))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/unused")
+    status = client.main(["--host", "127.0.0.1", *command.split()])
+    return status, writes, requests
+
+
+@pytest.mark.parametrize("names", [
+    "hp hp", "hp link link", "hp micpad1 micpad1", "hp pad1", "hp micline3", "hp unknown",
+    "hpmax1", "mute hpmax1", "hp hpmax", "hp hpmax0", "hp hpmax01", "hp hpmax149", "hp hpmax1.0",
+    "hp hpmax-1", "hp hpmax+1", "hp hpmax１", "hp hpmax1 hpmax2", "hp hpmax1 hpmax1", "hp  hpmax1",
+])
+def test_invalid_grants_reject_every_operation(client, names):
+    assert client.grants(f"{TOKEN} {names}") == ("", [], 0)
+
+
+def test_panel_displays_cli_controls_and_physical_link(client):
+    tree = control_map("hp hpmax148 micline1 micpad2 link", linked=(True, False))
+    rows = list(client.panel_paths(tree))
+    values = {}
+    for base, _, paths in rows:
+        for path in paths:
+            if path.endswith("/PanelControls/value"):
+                values[path] = tree["properties"]["PanelControls"]["value"]
+            elif path.startswith("/devices/0/"):
+                values[path] = client.readback(tree, path.removesuffix("/value"))
+            else:
+                values[path] = False
+    text = "\n".join(client.meter_lines(rows, values, observer=True))
+    assert "hp (up to -22 dB), input 1 source, input 2 pad, input 1 link" in text
+    assert "Link ON" in text and "Link OFF" in text and "Mic Pad OFF" in text
+    assert "hpmax" not in text and TOKEN not in text
+    narrow = list(client.meter_lines(rows[:1], values, observer=True, width=40))
+    assert "input 1 link" in " ".join(" ".join(narrow).split())
+    assert all(len(line) <= 40 for line in narrow if line.startswith("  Local") or line.startswith("    "))
+
+
+@pytest.mark.parametrize("op,value", [
+    ("source", "on"), ("source", "hiz"), ("pad", "mic"), ("link", "both"), ("48v", "on"),
+])
+def test_invalid_input_rejected_before_connection(client, monkeypatch, op, value):
+    monkeypatch.setattr(client, "Conn", lambda *_: pytest.fail("unexpected connection"))
+    with pytest.raises(SystemExit) as exc:
+        client.main(["--host", "127.0.0.1", "input", "--socket", "/unused", "1", op, value])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("channel,op,value,old,target,reply,key,field", [
+    (1, "source", "mic", "Line", 0, "Mic", "micline1", "IOType"),
+    (2, "source", "line", "Mic", 1, "Line", "micline2", "IOType"),
+    (2, "pad", "on", "Mic", 1, True, "micpad2", "preamps/0/Pad"),
+    (1, "pad", "off", "Mic", 0, False, "micpad1", "preamps/0/Pad"),
+])
+def test_attended_input_command(client, monkeypatch, channel, op, value, old, target, reply, key, field):
+    sources = ["Line", "Line"]
+    sources[channel - 1] = old
+    tree = control_map(key, sources=sources, pad=value == "off")
+    command = f"input {channel} {op} {value}"
+    status, writes, requests = control_command(client, monkeypatch, tree, command, reply)
+    assert status == 0 and writes == [f"{TOKEN} {key} {target}"]
+    assert {"IOType", "Stereo", "48V", "Pad", "HiZ"} <= set(requests[0].split("propfilter=")[1].split(","))
+    assert requests[1] == f"get /devices/0/inputs/{channel-1}/{field}/value?func_id=2"
+    wrong = 1 if op == "pad" else old
+    assert control_command(client, monkeypatch, tree, command, wrong)[0] == 1
+
+
+@pytest.mark.parametrize("channel,old", [(1, False), (2, True)])
+def test_link_needs_both_bits_from_one_reply(client, monkeypatch, channel, old):
+    tree = control_map("link", linked=(old, old))
+    command = f"input {channel} link {'off' if old else 'on'}"
+    for right in (old, not old):
+        result = control_map("link", linked=(not old, right))
+        status, writes, requests = control_command(client, monkeypatch, tree, command, result)
+        assert status == int(right == old)
+        assert writes == [f"{TOKEN} link {int(not old)}"]
+        assert requests[1] == "get /devices/0?recursive=1&func_id=2&propfilter=Stereo"
+
+
+@pytest.mark.parametrize("focus,mon,mute,hp,grant,db", [
+    ("headphone", -96, True, -74, "hp", -96),
+    ("headphone", -96, True, -74, "hp hpmax45", -73.5),
+    ("headphone", -96, True, -28, "hp hpmax148", -22),
+    ("monitor", -96, True, -96, "hp hpmax12", -90),
+    ("monitor", -28, False, -74, "hp", -80),
+])
+def test_independent_hp_command(client, monkeypatch, focus, mon, mute, hp, grant, db):
+    tree = control_map(grant, focus=focus, mon=mon, mute=mute, hp=hp)
+    status, writes, requests = control_command(client, monkeypatch, tree, f"monitor hp {db}", db)
+    assert status == 0 and writes == [f"{TOKEN} hp {int(192 + 2 * db)}"]
+    assert requests[1] == "get /devices/0/outputs/8/CRMonitorLevel/value?func_id=2"
+
+
+@pytest.mark.parametrize("command,grant,changes", [
+    ("input 1 source mic", "micline1", dict(hp=-95.5)),
+    ("input 2 pad on", "micpad2", dict(hp=-74, sources=("Line", "Mic"))),
+    ("input 1 link on", "link", dict(hp=-95)),
+    ("input 1 source mic", "micline2", {}),
+    ("input 1 source mic", "micline1", dict(focus="headphone")),
+    ("input 1 source mic", "micline1", dict(sources=("Line", "Mic"))),
+    ("input 2 source mic", "micline2", dict(linked=(True, True))),
+    ("input 2 pad on", "micpad2", {}),
+    ("input 1 link on", "link", dict(linked=(True, False))),
+    ("input 1 link on", "link", dict(sources=("Mic", "Line"))),
+    ("input 2 link off", "link", {}),
+    ("input 1 source mic", "micline1", dict(mon=-28, mute=False)),
+    ("monitor hp -74", "hp hpmax45", {}),
+    ("monitor hp -73.5", "hp", dict(focus="headphone")),
+    ("monitor hp -73", "hp hpmax45", dict(focus="headphone")),
+    ("monitor hp -67.5", "hp hpmax148", dict(focus="headphone")),
+    ("monitor hp -80", "hp", dict(focus="headphone", mon=-28, mute=False)),
+    ("monitor hp -80", "hp", dict(focus="input1")),
+    ("monitor hp -80", "hp", dict(mon=-28.5, mute=False)),
+    ("monitor hp -80", "hp", dict(sources=("Mic", "Line"))),
+])
+def test_unavailable_panel_command_never_sent(client, monkeypatch, command, grant, changes):
+    if command.startswith("monitor hp "):
+        changes = dict(changes, hp=-74)
+    tree = control_map(grant, **changes)
+    assert control_command(client, monkeypatch, tree, command)[:2] == (1, [])
+
+
+@pytest.mark.parametrize("linked", [True, False])
+@pytest.mark.parametrize("key,value", [
+    ("Gain", 40), ("Gain", 0), ("48V", True), ("HiZ", True), ("Pad", True), ("LowCut", True),
+    ("Phase", True), ("DirectMonitor", "on"), ("MixToMono", True), ("DimOn", True),
+])
+def test_link_rejects_mismatched_or_unsafe_inputs(client, monkeypatch, key, value, linked):
+    tree = control_map("link", linked=(linked, linked))
+    first = tree["children"]["inputs"]["children"]["0"]
+    preamp = first["children"]["preamps"]["children"]["0"]["properties"]
+    monitor = tree["children"]["outputs"]["children"]["4"]["properties"]
+    fields = {**preamp, **monitor, **first["properties"]}
+    fields[key]["value"] = value
+    command = "input 2 link off" if linked else "input 2 link on"
+    assert control_command(client, monkeypatch, tree, command)[:2] == (1, [])

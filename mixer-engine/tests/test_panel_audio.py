@@ -98,7 +98,8 @@ def test_desktop_stream_resumes_elsewhere(tmp_path, monkeypatch, kind):
         state[direction + "s"] = [dict(
             name=name, index=index, properties={"object.serial": str(index)}, mute=False,
             description=desktop.LABELS[direction], channel_map="front-left,front-right",
-            sample_specification="s32le 2ch 48000Hz", state="RUNNING", volume={})]
+            sample_specification="s32le 2ch 48000Hz", state="RUNNING",
+            volume={"front-right": {"value": 41000}, "front-left": {"value": 32000}})]
     apollo = state[kind + "s"][0]["index"]
     state[kind + "s"].append(fallback)
     stream = {kind: fallback["index"], "corked": True}
@@ -114,6 +115,7 @@ def test_desktop_stream_resumes_elsewhere(tmp_path, monkeypatch, kind):
     def counts():
         status = session.check()
         assert status[kind]["selected"] and fallback["mute"]
+        assert status[kind]["volume"] == [32000, 41000]
         return status[kind]["active"], status[kind]["elsewhere"]
 
     assert counts() == (0, 0)
@@ -261,7 +263,8 @@ def test_desktop_start_rollback(tmp_path, monkeypatch, case):
     muted = dict(initial, sinks=[dict(builtin, mute=True)])
     sink = dict(builtin, name=desktop.NAMES["sink"], index=4, properties={"object.serial": "10"},
                 description=desktop.LABELS["sink"], channel_map="front-left,front-right",
-                sample_specification="s32le 2ch 48000Hz", state="IDLE")
+                sample_specification="s32le 2ch 48000Hz", state="IDLE",
+                volume={"front-left": {"value": 65536}, "front-right": {"value": 65536}})
     published = dict(muted, sinks=muted["sinks"] + [sink])
     if case == "paused":
         published["sink_inputs"] = [dict(sink=4, corked=True)]
@@ -467,7 +470,24 @@ def test_private_pipewire_requires_stereo_session(tmp_path, monkeypatch):
     observe.assert_not_called()
     monkeypatch.setattr(sys, "argv", argv + ["--stereo-session", "3", "--port", "4820"])
     daemon.main()
-    observe.assert_called_once_with(3, 4820, True, tmp_path, "terminal", None)
+    observe.assert_called_once_with(3, 4820, True, tmp_path, "terminal", None, bench_inputs=False)
+
+
+def test_relay_owner_requires_explicit_h5_selection(tmp_path, monkeypatch):
+    observe = Mock()
+    monkeypatch.setattr(daemon, "observe_panel", observe)
+    argv = ["daemon", "--stereo-session", "3", "--port", "4820", "--bench-inputs"]
+    control = ["--monitor-socket", str(tmp_path / "panel.sock")]
+    for mode in ([], control, [*control, "--stereo-owner", "desktop"], ["--stereo-owner", "h5"]):
+        monkeypatch.setattr(sys, "argv", argv + mode)
+        with pytest.raises(SystemExit) as exc:
+            daemon.main()
+        assert exc.value.code == 2
+    observe.assert_not_called()
+    monkeypatch.setattr(sys, "argv", argv + control + ["--stereo-owner", "h5"])
+    daemon.main()
+    observe.assert_called_once_with(3, 4820, True, None, "h5", tmp_path / "panel.sock",
+                                    bench_inputs=True)
 
 
 def pipewire_install(root, libdir):

@@ -61,6 +61,20 @@ def test_lifetime(source):
         source.poll()
 
 
+@pytest.mark.parametrize("record, expected", [
+    ("", 0), ("monitor hp_ceiling 88\n", 88), ("monitor hp_ceiling 148\n", 148),
+    ("monitor hp_ceiling 149\n", 0), ("monitor hp_ceiling 01\n", 0),
+    ("monitor hp_ceiling 3\nmonitor hp_ceiling bad\n", 0),
+])
+def test_headphone_ceiling_requires_one_current_record(source, record, expected):
+    source.path.write_text(TEXT + "monitor hp_ceiling 148\n")
+    assert source.poll() is None
+    source.path.write_text(TEXT.replace("41", "42") + record)
+    sample = source.poll()[0]
+    assert source.hp_ceiling == expected
+    assert "hp_ceiling" not in sample
+
+
 def test_twin_monitor_minimum_and_mute_are_independent(source, tmp_path):
     # Twin MkII DUO cold probe. Preserve the reported flag independently
     # of the level. This does not establish analog mute behavior.

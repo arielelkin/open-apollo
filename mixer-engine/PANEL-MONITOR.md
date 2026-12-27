@@ -135,17 +135,31 @@ software ceiling and stop audio. Do not rely on the app to limit it.
 - Change one input monitor at a time with MON muted at minimum. Both
   sends start off. They leave the LINE capture route intact. Return
   both to off before shutdown.
-- Mode 2 adds checks at muted minimum with both sends off. These include
-  DIM and MONO at zero, `monitor hp -80`, `input 1 gain 38`,
-  `input 2 hpf on` and `input 2 phase off`.
-  HP can only go down, with the same absolute
-  target range as MON. Gain moves by 1 dB per change within 10–47 dB.
-  Input controls affect the recorded signal. Make these checks away
-  from a take. The recorder sequence restores DIM and MONO before
-  adjusting HP or preamps. An unrequested effect change stops the run.
-- Physical focus, MIC/LINE, stored MIC 48V and PAD, LINK, ALT and talkback have
-  readback only. A routing change can end the stereo session. The
-  input and MON meters report digital lanes. There is no HP meter.
+- For mode 1 headphones, park MON muted at minimum, turn off both
+  sends and effects, then select HP on the front panel. Turn the knob to
+  minimum and then to the desired upper limit. Use `monitor hp -80`
+  for an absolute target. Restores are limited to that physical setting,
+  6 dB per move and −22 dB overall. Leaving HP focus clears the limit.
+  The optional `hpmaxN` tag alongside `hp` gives the highest permitted
+  upward raw target for one move. Without that tag only decreases are
+  available. The only command name is `hp`.
+- Mode 2 adds recorder checks at muted minimum with both sends off.
+  These include DIM and MONO at zero, `input 1 gain 38`, `input 2 hpf on`
+  and `input 2 phase off`. Gain moves by 1 dB per change within 10–47 dB.
+  Clear both effects for HP changes. Keep MON selected. The recorder
+  can check HP at parked MON or in clean stereo at −28 dB. Only an HP
+  setting of minimum can be raised, to at most −90 dB.
+- With no headphones, XLR or Hi-Z connections, mode 2 can opt into
+  `--bench-inputs`. Park MON muted at minimum and HP at minimum. Check
+  both stored 48V flags, sends and effects are off. With both gains
+  at 10–47 dB, `input 1 source mic` allows `input 1 pad on`. Restore
+  the pad setting before `input 1 source line`. Use `input 1 link on`
+  and `input 1 link off` only with matching LINE gains and switches.
+  These operations affect capture. Keep playback and input sources
+  silent. Return to unlinked LINE before closing.
+- Physical focus, stored MIC 48V, ALT and talkback have readback only.
+  A routing change can end the stereo session. The input and MON meters
+  report digital lanes. There is no HP meter.
 
 ### Confirmation and failure
 

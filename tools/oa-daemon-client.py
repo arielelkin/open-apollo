@@ -6,7 +6,11 @@
     oa-daemon-client.py direct [--input N] [status|on|off]   input monitoring for this session
     oa-daemon-client.py monitor level -28          local MON level in dB
     oa-daemon-client.py monitor mute on            local MON mute
+    oa-daemon-client.py monitor hp -80             independent headphone level in dB
     oa-daemon-client.py input 1 direct off         local input 1 monitoring
+    oa-daemon-client.py input 1 source mic         attended bench MIC/LINE switch
+    oa-daemon-client.py input 1 pad on             attended bench MIC pad
+    oa-daemon-client.py input 1 link on            attended bench physical input pair
     oa-daemon-client.py monitor --socket PATH level DB   accept a supervised MON level
     oa-daemon-client.py monitor --socket PATH mute on    accept a supervised MON mute
     oa-daemon-client.py audio [--jack-libdir LIB] DIR PROGRAM [ARGS ...]   private stereo I/O
@@ -43,6 +47,7 @@ import signal
 import socket
 import struct
 import sys
+import textwrap
 import time
 
 NUL = b"\x00"
@@ -224,7 +229,7 @@ def direct_label(value, channel=None):
     return f"Direct monitoring {setting} (analog inputs to MON)"
 
 
-def meter_lines(rows, values, *, observer=False):
+def meter_lines(rows, values, *, observer=False, width=None):
     """Render a complete sample. Missing readings never imply a quiet signal."""
     def number(v):
         return type(v) in (int, float) and math.isfinite(v)
@@ -248,7 +253,12 @@ def meter_lines(rows, values, *, observer=False):
         if base == "/devices/0":
             yield "  " + direct_label(controls.get("DirectMonitor"))
             if "PanelControls" in controls:
-                yield "  " + local_controls(controls["PanelControls"])
+                offered = local_controls(controls["PanelControls"])
+                if width:
+                    yield from textwrap.wrap(offered, width=max(20, width),
+                                             initial_indent="  ", subsequent_indent="    ")
+                else:
+                    yield "  " + offered
             if "FrontPanelFocus" in controls:
                 detail.append("Focus " + label(controls["FrontPanelFocus"]).upper())
         elif "DirectMonitor" in controls:
@@ -284,8 +294,8 @@ def meter_lines(rows, values, *, observer=False):
                 continue
             peak = values.get(prefix + "MeterPeakLevel/value")
             clipped = any(values.get(prefix + k + "/value") is True for k in ("MeterClip", "Clip"))
-            width = round((max(-60., min(0., value)) + 60) / 2)
-            bar = "#" * width + "." * (30 - width)
+            filled = round((max(-60., min(0., value)) + 60) / 2)
+            bar = "#" * filled + "." * (30 - filled)
             hold = f"peak {peak:5.1f}" if number(peak) else "          "
             yield f"  {side:<5}  {value:5.1f}  {hold}  [{bar}]" + (" CLIP" if clipped else "")
 
@@ -336,11 +346,14 @@ def cmd_panel(conn: Conn, args) -> int:
             print(json.dumps(values, sort_keys=True), flush=True)
             return
         if meters:
-            lines = list(meter_lines(rows, values, observer=observer))
+            cols, height = shutil.get_terminal_size() if interactive else (0, 0)
+            lines = list(meter_lines(rows, values, observer=observer,
+                                     width=cols - 1 if interactive else None))
             if interactive:
-                cols, height = shutil.get_terminal_size()
                 if previous_lines and previous_lines < height:
                     sys.stdout.write(f"\033[{previous_lines}F")
+                    if len(lines) < previous_lines:
+                        sys.stdout.write("\033[J")
                 lines = ["\033[2K" + line[:max(1, cols - 1)] for line in lines]
                 previous_lines = len(lines)
             print("\n".join(lines), flush=True)
@@ -356,6 +369,8 @@ def cmd_panel(conn: Conn, args) -> int:
                     continue
                 if path == "/devices/0/PanelControls/value":
                     fields.append(local_controls(value))
+                elif observer and path.endswith("/Stereo/value"):
+                    fields.append(f"Link={value}")
                 elif "/meters/" in path:
                     level = "unavailable" if value is None else f"{value:.1f} dBFS"
                     fields.append(f"meter{path.split('/')[-3]}={level}")
@@ -436,49 +451,128 @@ def cmd_panel(conn: Conn, args) -> int:
 
 OUTPUTS = {"level": "CRMonitorLevel", "hp": "CRMonitorLevel", "mute": "Mute",
            "dim": "DimOn", "mono": "MixToMono"}
-INPUTS = {"direct": "DirectMonitor", "gain": "Gain", "hpf": "LowCut", "phase": "Phase"}
-KEYS = set(OUTPUTS) | {f"{key}{n}" for key in INPUTS for n in (1, 2)}
+INPUTS = {"direct": "DirectMonitor", "gain": "preamps/0/Gain", "hpf": "preamps/0/LowCut",
+          "phase": "preamps/0/Phase", "source": "IOType", "pad": "preamps/0/Pad", "link": "Stereo"}
+PAIR = ("/devices/0/inputs/0", "/devices/0/inputs/1")
+
+
+def input_key(op, channel):
+    if op == "link":
+        return "link"
+    return {"source": "micline", "pad": "micpad"}.get(op, op) + str(channel)
+
+
+KEYS = set(OUTPUTS) | {input_key(op, n) for op in INPUTS for n in (1, 2)}
 
 
 def grants(value):
     parts = value.split(" ") if isinstance(value, str) else []
-    if (len(parts) < 2 or not re.fullmatch("[0-9a-f]{32}", parts[0])
-            or not set(parts[1:]) <= KEYS or len(set(parts)) != len(parts)):
-        return "", []
-    return parts[0], parts[1:]
+    if len(parts) < 2 or not re.fullmatch("[0-9a-f]{32}", parts[0]):
+        return "", [], 0
+    names = []
+    hp_max = 0
+    for part in parts[1:]:
+        if part in KEYS and part not in names:
+            names.append(part)
+        elif not hp_max and "hp" in parts and re.fullmatch(r"hpmax[1-9][0-9]{0,2}", part):
+            hp_max = int(part[5:])
+            if hp_max > 148:
+                return "", [], 0
+        else:
+            return "", [], 0
+    return parts[0], names, hp_max
 
 
 def local_controls(value):
-    _, names = grants(value)
-    return "Local controls " + (", ".join(names) if names else "unavailable")
+    _, names, hp_max = grants(value)
+    labels = {"hp": f"hp (up to {(hp_max-192)/2:g} dB)" if hp_max else "hp (lower only)",
+              "link": "input 1 link"}
+    for n in (1, 2):
+        labels[f"micline{n}"] = f"input {n} source"
+        labels[f"micpad{n}"] = f"input {n} pad"
+    return "Local controls " + (", ".join(labels.get(k, k) for k in names) or "unavailable")
 
 
-def panel_target(tree, args):
-    """Match one actual readback path, never a default slot in the map."""
-    op = "direct" if args.verb == "direct" else args.operation
-    if op in INPUTS:
-        key = op + str(args.input)
-        group = f"/devices/0/inputs/{args.input - 1}"
-        path = group + ("" if op == "direct" else "/preamps/0") + "/" + INPUTS[op]
-    else:
-        key = op
-        # The physical MON reports mute and a level. The dedicated HP
-        # encoder reports its own level only. CUE and analog outs lack it.
-        outputs = [base for base, _, paths in panel_paths(tree)
-                   if "/outputs/" in base and base + "/CRMonitorLevel/value" in paths
-                   and (base + "/Mute/value" in paths) == (op != "hp")]
-        if len(outputs) != 1:
-            raise ValueError("ambiguous panel output")
-        path = outputs[0] + "/" + OUTPUTS[op]
+def panel_output(tree, hp=False):
+    # MON reports mute and a level. The HP encoder reports its own level
+    # only. CUE and analog outputs lack it.
+    outputs = [base for base, _, paths in panel_paths(tree)
+               if "/outputs/" in base and base + "/CRMonitorLevel/value" in paths
+               and (base + "/Mute/value" in paths) != hp]
+    if len(outputs) != 1:
+        raise ValueError("ambiguous panel output")
+    return outputs[0]
 
+
+def readback(tree, path):
     node = tree
     parts = path.removeprefix("/devices/0/").split("/")
     for part in parts[:-1]:
         node = node["children"][part]
     prop = node["properties"][parts[-1]]
-    old = prop["value"]
     if prop.get("panel_readback") is not True:
         raise ValueError("control has no hardware readback")
+    return prop["value"]
+
+
+def check_panel_route(tree, op, channel):
+    """Require the corresponding physical setup as well as a session grant."""
+    focus = readback(tree, "/devices/0/FrontPanelFocus")
+    mon = panel_output(tree)
+    level = readback(tree, mon + "/CRMonitorLevel")
+    mute = readback(tree, mon + "/Mute")
+    parked = level == -96 and mute is True
+    bench_hp = op == "hp" and focus == "monitor" and level == -28 and mute is False
+    if op != "hp" and readback(tree, panel_output(tree, True) + "/CRMonitorLevel") != -96:
+        raise ValueError("input relay checks require headphones at minimum")
+    if (not (parked or bench_hp)
+            or not (focus == "monitor" or (op == "hp" and focus == "headphone"))
+            or readback(tree, mon + "/DimOn") is not False
+            or readback(tree, mon + "/MixToMono") is not False
+            or readback(tree, "/devices/0/DirectMonitor") != "off"
+            or readback(tree, PAIR[0] + "/preamps/0/HiZ") is not False):
+        raise ValueError("check physical focus, MON, direct monitoring and Hi-Z")
+
+    links, settings = [], []
+    for n, base in enumerate(PAIR, 1):
+        pre = base + "/preamps/0/"
+        if readback(tree, base + "/DirectMonitor") != "off" or readback(tree, pre + "48V") is not False:
+            raise ValueError("direct monitoring and 48V must be off on both inputs")
+        source = readback(tree, base + "/IOType")
+        if n == channel and op == "pad":
+            if source != "Mic":
+                raise ValueError("pad requires a MIC input")
+        elif not (n == channel and op == "source") and source != "Line":
+            raise ValueError(f"input {n} must be LINE")
+        links.append(readback(tree, base + "/Stereo"))
+        gain = readback(tree, pre + "Gain")
+        switches = [readback(tree, pre + k) for k in ("Pad", "LowCut", "Phase")]
+        if (type(gain) not in (int, float) or not (10 <= gain <= 47 or (op == "hp" and gain == 0))
+                or int(gain) != gain or any(type(v) is not bool for v in switches)):
+            raise ValueError("check gain and input switch readings")
+        settings.append((gain, switches))
+    if any(type(link) is not bool for link in links) or links[0] != links[1]:
+        raise ValueError("input link readings disagree")
+    if op == "link":
+        if settings[0] != settings[1]:
+            raise ValueError("link requires two matching LINE inputs")
+    elif links[0]:
+        raise ValueError("input pair must be unlinked")
+
+
+def panel_target(tree, args, hp_max=0):
+    """Match one actual readback path, never a default slot in the map."""
+    op = "direct" if args.verb == "direct" else args.operation
+    if op in INPUTS:
+        key = input_key(op, args.input)
+        path = PAIR[args.input - 1] + "/" + INPUTS[op]
+    else:
+        key = op
+        path = panel_output(tree, hp=op == "hp") + "/" + OUTPUTS[op]
+
+    old = readback(tree, path)
+    if op in ("hp", "source", "pad", "link"):
+        check_panel_route(tree, op, getattr(args, "input", None))
     if op in ("level", "hp", "gain"):
         if type(old) not in (int, float) or not math.isfinite(old):
             raise ValueError("missing level readback")
@@ -488,9 +582,19 @@ def panel_target(tree, args):
                 raise ValueError("change input gain by exactly 1 dB")
             target = int(expected)
         else:
-            if expected > -22 or expected > old + 6 or (op == "hp" and expected >= old):
-                raise ValueError("maximum -22 dB, MON increase up to 6 dB, HP attenuation only")
+            if expected > -22 or expected > old + 6:
+                raise ValueError("maximum -22 dB, increase up to 6 dB")
             target = int(192 + 2 * expected)
+            if op == "hp":
+                if not -96 <= old <= 0 or not (2 * float(old)).is_integer():
+                    raise ValueError("invalid HP level readback")
+                if expected > old and target > hp_max:
+                    raise ValueError("HP increase exceeds the current grant")
+    elif op == "source":
+        if old not in ("Mic", "Line"):
+            raise ValueError("missing input source readback")
+        expected = args.value.capitalize()
+        target = int(expected == "Line")
     else:
         expected = args.value if op == "direct" else args.value == "on"
         if (op == "direct" and old not in ("on", "off")) or (op != "direct" and type(old) is not bool):
@@ -503,9 +607,9 @@ def panel_target(tree, args):
 
 def runtime_request(conn, tree, args):
     try:
-        key, target, path, expected = panel_target(tree, args)
         prop = tree["properties"]["PanelControls"]
-        nonce, names = grants(prop["value"])
+        nonce, names, hp_max = grants(prop["value"])
+        key, target, path, expected = panel_target(tree, args, hp_max)
         if prop.get("panel_control") is not True or key not in names:
             raise ValueError(f"{key} unavailable in this panel state")
     except (ValueError, KeyError, TypeError, AttributeError) as error:
@@ -515,14 +619,27 @@ def runtime_request(conn, tree, args):
         return 1
     # The receipt is bound to the exact local operation. Also require a
     # tagged native readback from the same observer connection.
-    conn.send(f"get {path}?func_id=2")
+    if key == "link":
+        # A pair can only be confirmed by reading both bits together.
+        path = "/devices/0"
+        conn.send(f"get {path}?recursive=1&func_id=2&propfilter=Stereo")
+    else:
+        conn.send(f"get {path}?func_id=2")
     for msg in conn.messages(None, args.timeout):
         if not isinstance(msg, dict) or msg.get("path") != path:
             continue
         params = msg.get("parameters")
-        if not isinstance(params, dict) or params.get("func_id") != 2:
+        if (not isinstance(params, dict) or type(params.get("func_id")) is not int
+                or params["func_id"] != 2):
             continue
         value = msg.get("data")
+        if key == "link":
+            try:
+                if not all(readback(value, base + "/Stereo") is expected for base in PAIR):
+                    break
+            except (KeyError, ValueError, TypeError, AttributeError):
+                break
+            value = expected
         if ("error" not in msg and value == expected and
                 isinstance(value, bool) == isinstance(expected, bool)):
             if key.startswith("direct"):
@@ -538,7 +655,8 @@ def runtime_request(conn, tree, args):
 def cmd_monitor(conn: Conn, args) -> int:
     """Discover the live session before sending anything on its private socket."""
     fields = ("PanelReadOnly,DeviceOnline,PanelMonitorOffer,PanelControls,FrontPanelFocus,"
-              "CRMonitorLevel,Mute,DimOn,MixToMono,Gain,LowCut,Phase,DirectMonitor")
+              "CRMonitorLevel,Mute,DimOn,MixToMono,Gain,LowCut,Phase,DirectMonitor,"
+              "IOType,Stereo,48V,Pad,HiZ")
     conn.send("get /devices/0?recursive=1&func_id=1&propfilter=" + fields)
     offer = None
     for msg in conn.messages(None, args.timeout):
@@ -708,13 +826,20 @@ def main(argv=None) -> int:
     direct.add_argument("--input", type=int, help="physical input number, starting at 1")
     direct.add_argument("--socket", help="accept a supervised Twin change over a local socket")
     direct.add_argument("value", choices=("status", "on", "off"), nargs="?", default="status")
-    mon = sub.add_parser("monitor", help="local MON level, mute, DIM and MONO, or bench HP")
-    inp = sub.add_parser("input", help="local input monitoring or bench preamp controls")
+    mon = sub.add_parser("monitor", help="local MON level, mute, DIM and MONO, or independent HP level",
+                         description="For desktop HP select headphones on the panel, mute MON at "
+                                     "minimum and turn off DIM, MONO and direct monitoring. "
+                                     "MON mute does not silence HP.")
+    inp = sub.add_parser("input", help="local input monitoring or bench preamp controls",
+                         description="Source, MIC pad and physical pair link require an attended "
+                                     "bench grant. Either input number controls the same link.")
     inp.add_argument("input", type=int, choices=(1, 2))
-    for control, options in ((mon, OUTPUTS), (inp, INPUTS)):
+    for control, options, value_help in (
+            (mon, OUTPUTS, "absolute dB for level or hp, otherwise on or off"),
+            (inp, INPUTS, "mic or line for source, whole dB for gain, otherwise on or off")):
         control.add_argument("--socket", help="private session socket (default $XDG_RUNTIME_DIR/open-apollo/monitor.sock)")
         control.add_argument("operation", choices=tuple(options))
-        control.add_argument("value", help="absolute dB for level, hp or gain, otherwise on or off")
+        control.add_argument("value", help=value_help)
     audio = sub.add_parser("audio", help="run an app on a local --stereo-session",
                            description="Start a new app instance. For Firefox, use "
                                        "--no-remote --profile DIR with a dedicated profile.")
@@ -773,6 +898,9 @@ def main(argv=None) -> int:
                     p.error("gain expects 10 to 47 dB in whole dB increments")
             elif not -96 <= args.value <= 0 or not (args.value * 2).is_integer():
                 p.error("level expects -96 to 0 dB in half dB increments")
+        elif args.operation == "source":
+            if args.value not in ("mic", "line"):
+                p.error("source expects mic or line")
         elif args.value not in ("on", "off"):
             p.error(f"{args.operation} expects on or off")
     if args.port is None:

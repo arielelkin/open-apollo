@@ -17,6 +17,7 @@ OPERATIONS = {
     "level": 1, "mute": 2, "direct1": 3, "direct2": 4,
     "hp": 5, "dim": 6, "mono": 7, "gain1": 8, "gain2": 9,
     "hpf1": 12, "hpf2": 13, "phase1": 14, "phase2": 15,
+    "micline1": 16, "micline2": 17, "micpad1": 18, "micpad2": 19, "link": 20,
 }
 ROUTES = ("off", "input1", "input2", "on")
 FIELDS = {"level": "monitor_level_raw", "mute": "monitor_mute", "hp": "hp1_level_raw",
@@ -38,22 +39,68 @@ def restore_limit(values, heard_zero, ceiling):
     return heard_zero, raw if stereo else min(ceiling, raw)
 
 
-def capabilities(values, bench, resume=0):
+def connections(values):
+    return tuple((values[f"preamp_{i}_micline"], values[f"preamp_{i}_link"]) for i in range(2))
+
+
+LINE_PAIR = ((True, False), (True, False))
+
+
+def _input_options(values):
+    """One source relay, MIC pad or physical pair link, with MON parked."""
+    if any(not 10 <= values[f"preamp_{i}_gain"] <= 47 for i in range(2)):
+        return ()
+    pair = connections(values)
+    matched = all(values[f"preamp_0_{k}"] == values[f"preamp_1_{k}"]
+                  for k in ("gain", "pad", "lowcut", "phase"))
+    if pair == ((True, True), (True, True)):
+        return ("link",) if matched else ()
+    if pair == LINE_PAIR:
+        return ("micline1", "micline2") + (("link",) if matched else ())
+    for i in range(2):
+        if pair[i] == (False, False) and pair[1-i] == (True, False):
+            return (f"micline{i+1}", f"micpad{i+1}")
+    return ()
+
+
+def hp_limit(values, bench, ceiling=0):
+    """Maximum upward HP target on this sample. The driver owns the ceiling."""
+    raw = values["hp1_level_raw"]
+    if bench:
+        return 12 if not raw else 0
+    return min(raw + 12, ceiling) if raw < ceiling <= 148 else 0
+
+
+def capabilities(values, bench, resume=0, hp_ceiling=0, *, bench_inputs=False):
     """Offer only transitions possible in this sample. The driver rechecks."""
     raw, muted = values["monitor_level_raw"], values["monitor_mute"]
     direct = values["direct_monitor"]
-    if (values["front_panel_focus"] != "monitor" or direct not in ROUTES or
+    focus = values["front_panel_focus"]
+    if (direct not in ROUTES or
             raw > 148 or values["talkback_active"] or values["altmon_selection"]
             or values["preamp_0_hiz"]):
         return ()
     for i in range(2):
         p = f"preamp_{i}_"
-        if (not values[p + "micline"] or values[p + "48v"] or values[p + "link"]
-                or values[p + "gain"] > 47):
+        if values[p + "48v"] or values[p + "gain"] > 47:
             return ()
     parked = raw == 0 and muted
-    options = []
     active = effects(values)
+    clean = direct == "off" and not active
+    inputs = (bench and bench_inputs and focus == "monitor" and parked and clean
+              and not values["hp1_level_raw"])
+    if connections(values) != LINE_PAIR:
+        return _input_options(values) if inputs else ()
+    hp = ()
+    if clean and (parked or (bench and raw == EFFECT_LIMIT and not muted)):
+        limit = hp_limit(values, bench, hp_ceiling)
+        if limit:
+            hp = ("hp", f"hpmax{limit}")
+        elif values["hp1_level_raw"]:
+            hp = ("hp",)
+    if focus != "monitor":
+        return hp if focus == "headphone" and not bench else ()
+    options = []
     if not active:
         if bench or not parked:
             options.append("level")
@@ -68,14 +115,16 @@ def capabilities(values, bench, resume=0):
             options.append("level")
         if not muted:
             options.append("mute")
+    if bench:
+        options.extend(hp)
     if bench and parked and direct == "off":
-        if values["hp1_level_raw"]:
-            options.append("hp")
         options += ["dim", "mono"]
         for i in range(2):
             if values[f"preamp_{i}_gain"] >= 10:
                 options.append(f"gain{i+1}")
         options += ["hpf1", "hpf2", "phase1", "phase2"]
+        if inputs:
+            options.extend(_input_options(values))
     elif direct == "off":
         live = 0 < raw <= min(resume, EFFECT_LIMIT)
         if active and (parked or (live and len(active) == 1)):
@@ -91,6 +140,7 @@ class Change:
     target: int
     generation: int
     deadline: int
+    hp_max: int = 0  # userspace constraint only, never sent to ALSA
 
     def expected(self, values):
         """Return the complete target panel, or None for a no-op/invalid step."""
@@ -100,7 +150,9 @@ class Change:
         result = values.copy()
         if key in ("level", "hp"):
             field = FIELDS[key]
-            if value > 148 or value > values[field] + 12 or (key == "hp" and value >= values[field]):
+            if not 0 <= value <= min(148, values[field] + 12):
+                return None
+            if key == "hp" and value > values[field] and value > self.hp_max:
                 return None
             if key == "level" and effects(values) and value > values[field]:
                 return None
@@ -119,8 +171,10 @@ class Change:
             result["direct_monitor"] = ROUTES[mask | bit if value else mask & ~bit]
         elif key in FIELDS:
             result[FIELDS[key]] = bool(value)
+        elif key == "link":
+            result["preamp_0_link"] = result["preamp_1_link"] = bool(value)
         else:
-            switch = "lowcut" if key.startswith("hpf") else key[:-1]
+            switch = {"hpf": "lowcut", "micpad": "pad"}.get(key[:-1], key[:-1])
             result[f"preamp_{int(key[-1])-1}_{switch}"] = bool(value)
         return result if result != values else None
 
@@ -130,9 +184,10 @@ class PanelControls(LocalMonitor):
 
     property_path = "/devices/0/PanelControls"
 
-    def __init__(self, observer, path, *, bench=False):
+    def __init__(self, observer, path, *, bench=False, bench_inputs=False):
         super().__init__(observer, path)
         self.bench = bench
+        self.bench_inputs = bench_inputs
         self.write = None
         self.stamp = self.count = 0
         self.options = ()
@@ -141,6 +196,7 @@ class PanelControls(LocalMonitor):
         self.moved = self.mismatch = False
         self.route = "off"
         self.confirmed_effects = ()
+        self.confirmed_inputs = LINE_PAIR
         self.unmuted_at_zero = False
         self.resume = self.generation = 0
 
@@ -148,6 +204,19 @@ class PanelControls(LocalMonitor):
         if self.busy and self.target["direct_monitor"] != self.route:
             return parked and direct in (self.route, "changing", self.target["direct_monitor"])
         return direct == self.route
+
+    def accepts_inputs(self, values):
+        pair = connections(values)
+        if pair != self.confirmed_inputs and not (self.busy and pair == connections(self.target)):
+            return False
+        if pair == LINE_PAIR:
+            return True
+        return self.bench and bool(self._options(values))
+
+    def _options(self, values):
+        return capabilities(values, self.bench, self.resume,
+                            getattr(self.observer.source, "hp_ceiling", 0),
+                            bench_inputs=self.bench_inputs)
 
     def accepts_effects(self, values):
         # Desktop users also operate physical switches. A recorder run
@@ -189,7 +258,7 @@ class PanelControls(LocalMonitor):
                     and values == dict(self.previous, direct_monitor="changing"))):
                 self.mismatch = True
         elif self.write and not self.invalid:
-            options = capabilities(values, self.bench, self.resume)
+            options = self._options(values)
             if (self.options != options or self.previous != values or
                     now - self.stamp >= .5):
                 self.previous = values.copy()
@@ -214,11 +283,12 @@ class PanelControls(LocalMonitor):
                 return
             key, value = match[2].decode(), int(match[3])
             if (match[1].decode() != nonce or nonce != self.nonce or self.busy or
-                    not self._live() or key not in self.options):
+                    not self._live() or key not in OPERATIONS or key not in self.options):
                 await self._decline(writer, line)
                 return
             deadline = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 3_000_000_000
-            change = Change(key, value, self.generation, deadline)
+            limit = hp_limit(self.previous, self.bench, getattr(self.observer.source, "hp_ceiling", 0))
+            change = Change(key, value, self.generation, deadline, limit if key == "hp" else 0)
             target = change.expected(self.previous)
             if target is None or (not self.bench and key == "level" and
                                   self.previous["monitor_mute"] and value > self.previous["monitor_level_raw"]):
@@ -269,6 +339,7 @@ class PanelControls(LocalMonitor):
                 return
             self.route = target["direct_monitor"]
             self.confirmed_effects = effects(target)
+            self.confirmed_inputs = connections(target)
             writer.write(b"applied " + line)
             await asyncio.wait_for(writer.drain(), .5)
             confirmed = True
@@ -276,7 +347,7 @@ class PanelControls(LocalMonitor):
             # receives EOF. Publish the confirmed state before closing.
             if self._live() and self.observer.last_panel == target and not self.mismatch:
                 self.previous = target
-                self._advertise(capabilities(target, self.bench, self.resume))
+                self._advertise(self._options(target))
         finally:
             self.invalid |= not confirmed
             self.busy = False
