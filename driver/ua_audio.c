@@ -3028,32 +3028,6 @@ static void ua_audio_adopt_fw_rate(struct ua_device *ua)
 	ua_ctl_notify_name(ua, "Sample Rate");
 }
 
-static void ua_seed_capture_routing(struct ua_device *ua)
-{
-	u64 keep = BIT_ULL(2) | BIT_ULL(3) | BIT_ULL(13) |
-		   BIT_ULL(16) | BIT_ULL(17) | BIT_ULL(23);
-	int s;
-
-	if (ua->dsp_inherited)
-		return;
-
-	/* The tested Twin MkII DUO also preserves S1's unidentified low
-	 * byte and the remaining input 1 custom preamp bytes (S18-22).
-	 * See ua_preamp_setting().
-	 */
-	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII)
-		keep |= BIT_ULL(1) | GENMASK_ULL(22, 18);
-	for (s = 1; s < UA_MIXER_BATCH_COUNT; s++) {
-		if (keep & BIT_ULL(s))
-			continue; /* monitor, preamps */
-		ua->mixer_val[s] = 0x20;
-		ua->mixer_mask[s] = 0xFF;
-	}
-	ua->mixer_val[35] = 0x05;
-	ua->mixer_mask[35] = 0x1F;
-	ua->mixer_dirty = true;
-}
-
 static int ua_audio_connect(struct ua_device *ua)
 {
 	struct ua_audio *audio = &ua->audio;
@@ -3357,7 +3331,28 @@ post_handshake:
 					 * Nothing at all on an inherited DSP:
 					 * it kept the last session's routing.
 					 */
-					ua_seed_capture_routing(ua);
+					if (!ua->dsp_inherited) {
+						const u64 keep = BIT_ULL(2) | BIT_ULL(3) |
+								 BIT_ULL(13) | BIT_ULL(16) |
+								 BIT_ULL(17) | BIT_ULL(23);
+						int s;
+						for (s = 1; s < UA_MIXER_BATCH_COUNT; s++) {
+							if (keep & BIT_ULL(s))
+								continue; /* monitor, preamps */
+							/* Twin MkII also leaves S1 (unknown
+							 * low byte) and input 1's custom
+							 * preamp bytes S18-22 untouched.
+							 */
+							if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
+							    (s == 1 || (s >= 18 && s <= 22)))
+								continue;
+							ua->mixer_val[s] = 0x20;
+							ua->mixer_mask[s] = 0xFF;
+						}
+						ua->mixer_val[35] = 0x05;
+						ua->mixer_mask[35] = 0x1F;
+						ua->mixer_dirty = true;
+					}
 
 					/*
 					 * Kext CPcieDevice::Connect ends with
