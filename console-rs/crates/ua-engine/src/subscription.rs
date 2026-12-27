@@ -141,13 +141,34 @@ impl SubscriptionPlan {
         let mut batches = Vec::new();
         let dev = format!("/devices/{}", topology.device);
 
-        let panel = tree.value(&format!("{dev}/PanelReadOnly")).and_then(Value::as_bool) == Some(true);
+        // A panel observer sends a normal map for topology. Only its marked
+        // properties, identity, connection and heartbeat can change. Include
+        // null readings so a temporarily unavailable meter can come back.
+        if tree.value(&format!("{dev}/PanelReadOnly")).and_then(Value::as_bool) == Some(true) {
+            let prefix = format!("{dev}/");
+            let mut paths = Vec::new();
+            for (path, property) in tree.properties() {
+                let local = path.strip_prefix(&prefix);
+                if local.is_none() && path.starts_with("/devices/") {
+                    continue;
+                }
+                if path == "/MeterPulse"
+                    || matches!(local, Some("PanelReadOnly" | "DeviceOnline" | "DeviceTypeID" | "DeviceName"))
+                    || ["panel_readback", "panel_control", "panel_session"].iter()
+                        .any(|k| property.extra.get(*k).and_then(|v| v.as_bool()) == Some(true))
+                {
+                    paths.push(format!("{path}/value"));
+                }
+            }
+            paths.sort_unstable();
+            return Self { batches: vec![Batch { label: "panel".into(), paths }] };
+        }
 
         // Every input node (right legs and inactive inputs too: pairing and activity change live).
         for n in tree.indices(&format!("{dev}/inputs")) {
             let base = format!("{dev}/inputs/{n}");
             // N/A inputs have a null IOType.
-            if !panel && tree
+            if tree
                 .value(&format!("{base}/IOType"))
                 .and_then(Value::as_str)
                 .is_none()
@@ -226,14 +247,7 @@ impl SubscriptionPlan {
                         .collect()
                 })
                 .unwrap_or_default();
-            if panel {
-                for lane in tree.children(&format!("{base}/meters")).iter().take(2) {
-                    let meter = MeterPaths::new(format!("{base}/meters/{lane}"));
-                    if tree.panel_reports(&meter.level()) {
-                        p.extend(meter.all().iter().filter(|x| tree.panel_reports(x)).filter_map(|x| value(x)));
-                    }
-                }
-            } else if let Some(m) = topology.monitor.as_ref().filter(|m| m.index == n) {
+            if let Some(m) = topology.monitor.as_ref().filter(|m| m.index == n) {
                 for meter in &m.meters {
                     p.extend(meter.all().iter().filter_map(|x| value(x)));
                 }
