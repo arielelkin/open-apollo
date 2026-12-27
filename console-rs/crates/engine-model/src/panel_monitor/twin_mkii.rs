@@ -34,6 +34,7 @@ pub(super) fn parse(message: &str, current: (u8, bool)) -> Option<Offer> {
         label,
         input,
         runtime: None,
+        desktop3: false,
     })
 }
 
@@ -48,17 +49,36 @@ const KEYS: &[(&str, PanelControl)] = &[
     ("micpad1", MicPad(0)), ("micpad2", MicPad(1)), ("link", Link),
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Policy {
+    Desktop,
+    Bench,
+    Legacy,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Grant<'a> {
     token: &'a str,
     key: &'static str,
-    bench: bool,
+    policy: Policy,
     mic_gain: bool,
     hp_max: Option<u8>,
     line_max: Option<[u8; 2]>,
 }
 
 impl Grant<'_> {
+    fn target(&self, kind: PanelControl, current: u8, position: f64) -> Option<u8> {
+        if self.policy != Policy::Desktop {
+            return kind.drag(current, position, self.ceiling(kind));
+        }
+        if !(0.0..=1.0).contains(&position) { return None; }
+        match kind {
+            Level | HP if current <= 192 => Some((position * 192.0).round() as u8),
+            Gain(_) => Some(tapers::preamp::db_from_tapered(position) as u8),
+            _ => None,
+        }
+    }
+
     fn ceiling(&self, kind: PanelControl) -> Option<u8> {
         match kind {
             Gain(i) => self.line_max?.get(i).copied(),
@@ -96,6 +116,9 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
     if token.len() != 32 || !token.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
         return None;
     }
+    // The full-range desktop protocol is explicit. Never infer it from
+    // individual control names that an older or supervised owner also uses.
+    let (normal, names) = names.strip_prefix("desktop3 ").map_or((false, names), |n| (true, n));
     let mut matched = None;
     let mut seen = 0u32;
     let mut link = false;
@@ -140,6 +163,10 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
     }
     if hp_max.is_some() && !hp { return None; }
     let bench_inputs = link || mic_line.is_some() || mic_pad.is_some();
+    if normal {
+        if bench_inputs || hp_max.is_some() || limits != [None; 2] { return None; }
+        return Some(Grant { token, key: matched?, policy: Policy::Desktop, mic_gain: false, hp_max, line_max: None });
+    }
     // Both ceilings identify a desktop LINE grant, even for a standalone
     // client. Bare input keys retain their original bench semantics.
     let line_max = match limits {
@@ -156,7 +183,8 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
     // A bare bench gain key by itself still requires two LINE inputs.
     let mic_gain = seen.count_ones() == 3 && matches!(wanted,
         Gain(i) if mic_line == Some(i) && mic_pad == Some(i));
-    Some(Grant { token, key: matched?, bench, mic_gain, hp_max, line_max })
+    let policy = if bench { Policy::Bench } else { Policy::Legacy };
+    Some(Grant { token, key: matched?, policy, mic_gain, hp_max, line_max })
 }
 
 pub(super) fn raw(db: f64) -> Option<u8> {
@@ -265,7 +293,7 @@ impl PanelControl {
             Mono => boolean(topology.monitor.as_ref()?.mono()),
             Gain(i) => {
                 let Value::Number(db) = mixer.panel_value(&preamp(i)?.gain_db())? else { return None };
-                (db.fract() == 0.0 && (10.0..=47.0).contains(db)).then_some(*db as u8)
+                (*db == 0.0 || (db.fract() == 0.0 && (10.0..=65.0).contains(db))).then_some(*db as u8)
             }
             LowCut(i) => boolean(preamp(i)?.low_cut()),
             Phase(i) => boolean(preamp(i)?.phase()),
@@ -419,17 +447,19 @@ impl EngineMixer {
         }
         let text = self.runtime_property()?;
         let grant = capability(text, kind, self.desktop.is_some())?;
-        if client.declined_token.as_deref() == Some(grant.token) { return None; }
+        if client.consumed.as_ref().is_some_and(|(token, _)| token == grant.token) { return None; }
         let focus = self.panel_value("/devices/0/FrontPanelFocus")?.as_str()?;
-        if !valid_focus(focus, grant.bench) { return None; }
+        let bench = grant.policy == Policy::Bench;
+        if !valid_focus(focus, bench) { return None; }
         let current = kind.value(self)?;
-        // The owner resolves the two choices together and grants only
-        // safe transitions. An inaudible edit has no hardware command.
-        if matches!(kind, InputMonitoring(_) | InputMute(_)) {
-            return (!grant.bench).then(|| RuntimeControl {
+        // The normal owner offers only controls available on the current
+        // source. In particular a LINE edit does not depend on either output.
+        if grant.policy == Policy::Desktop || matches!(kind, InputMonitoring(_) | InputMute(_)) {
+            return (!bench).then(|| RuntimeControl {
                 id: kind.id(&grant, focus, current), current, attenuate_only: false, grant,
             });
         }
+        if matches!(kind, Gain(_)) && !(10..=47).contains(&current) { return None; }
         if self.panel_value("/TalkbackOn")?.as_bool() != Some(false)
             || !matches!(self.panel_value("/devices/0/AltMonSelection")?, Value::Number(0.0))
         {
@@ -440,88 +470,29 @@ impl EngineMixer {
         let (raw, muted) = self.panel_mon()?;
         let parked = raw == 0 && muted;
         let active = Dim.value(self)? + Mono.value(self)?;
-        let attenuate_only = kind == Level && (raw > 148 || active != 0 || (muted && !grant.bench));
+        let attenuate_only = kind == Level && (raw > 148 || active != 0 || (muted && !bench));
         let allowed = match kind {
-            _ if raw > 148 => !grant.bench && (kind == Level || (kind == Mute && !muted)),
+            _ if raw > 148 => !bench && (kind == Level || (kind == Mute && !muted)),
             Level => raw != 0 || !attenuate_only,
             Mute => active == 0 || !muted,
             Direct(_) => parked && active == 0
                 && grant.direct_allowed(text, self.desktop.is_some(), focus, current, HP.value(self)),
             _ if Direct(0).value(self)? != 0 || Direct(1).value(self)? != 0 => false,
-            Dim | Mono if !grant.bench => live_effect_allowed((raw, muted), active, current),
+            Dim | Mono if !bench => live_effect_allowed((raw, muted), active, current),
             HP => active == 0 && hp_limit(current, grant.hp_max) != 0
-                && hp_position(grant.bench, (raw, muted))
+                && hp_position(bench, (raw, muted))
                 && (grant.line_max.is_none() || grant.line_position(inputs, kind, (raw, muted), current)),
-            Gain(_) | LowCut(_) | Phase(_) if !grant.bench => {
+            Gain(_) | LowCut(_) | Phase(_) if !bench => {
                 active == 0 && grant.line_position(inputs, kind, (raw, muted), HP.value(self)?)
             }
             Gain(_) if grant.mic_gain => parked && active == 0 && HP.value(self)? == 0,
-            MicLine(_) | MicPad(_) | Link => parked && active == 0 && grant.bench
+            MicLine(_) | MicPad(_) | Link => parked && active == 0 && bench
                 && HP.value(self)? == 0,
             _ => parked,
         };
         allowed.then(|| RuntimeControl {
             id: kind.id(&grant, focus, current), current, attenuate_only, grant,
         })
-    }
-
-    pub fn panel_monitor_lower_only(&self) -> bool {
-        self.runtime_control(Level).is_some_and(|c| {
-            c.attenuate_only || Level.drag(c.current, 1.0, None) == Some(c.current)
-        })
-    }
-
-    /// Highest attainable level for the next adjustment, including the
-    /// 6 dB step limit. The physical limit may be higher.
-    pub fn panel_hp_raise_limit_db(&self) -> Option<f64> {
-        let c = self.runtime_control(HP)?;
-        let limit = hp_limit(c.current, c.grant.hp_max);
-        (limit > c.current).then_some((f64::from(limit) - 192.0) / 2.0)
-    }
-
-    pub fn panel_gain_limit(&self, index: usize) -> Option<u8> {
-        self.runtime_control(Gain(index))?.grant.ceiling(Gain(index))
-    }
-
-    /// Caption for an inactive desktop knob. Keep the neutral labels when
-    /// the owner is absent, pending, stale or offering no usable controls.
-    pub fn panel_inactive_caption(&self, kind: PanelControl) -> Option<&'static str> {
-        if self.desktop.is_none() || !self.has_runtime_control() { return None; }
-        let mon = self.panel_mon()?;
-        if kind == Level {
-            return (mon == (0, true)).then_some("Muted");
-        }
-        kind.value(self)?;
-        match (Direct(0).value(self)?, Direct(1).value(self)?) {
-            (1, 1) => return Some("Sends on"),
-            (1, _) => return Some("Send 1 on"),
-            (_, 1) => return Some("Send 2 on"),
-            _ => (),
-        }
-        if Dim.value(self)? == 1 { return Some("DIM on"); }
-        if Mono.value(self)? == 1 { return Some("MONO on"); }
-        let hp = HP.value(self)?;
-        match kind {
-            Gain(_) if mon.0 > 0 => Some("MON > MIN"),
-            Gain(_) if !mon.1 => Some("MON open"),
-            Gain(_) if hp > 0 => Some("HP > MIN"),
-            Gain(i) => {
-                // At the minimum ceiling there is no gain key. The owner's
-                // validated LINE switch grant still carries both limits.
-                let line = self.runtime_control(LowCut(i))?;
-                (line.grant.ceiling(kind) == Some(10)).then_some("Max 10 dB")
-            }
-            HP if mon == (0, false) => Some("MON at MIN"),
-            HP if mon.0 > 0 && mon.1 => Some("MON muted"),
-            HP if mon.0 > 136 => Some("MON > −28 dB"),
-            // While playing, a DIM grant confirms the owner has observed
-            // an eligible MON level. A low readback alone cannot prove it.
-            HP if hp == 0 => {
-                let owner = self.runtime_control(if mon.1 { Mute } else { Dim })?;
-                owner.grant.hp_max.is_none().then_some("Device limit")
-            }
-            _ => None,
-        }
     }
 
     pub fn panel_control(&self, kind: PanelControl) -> Option<ControlId> {
@@ -548,7 +519,16 @@ impl EngineMixer {
     }
 
     pub(super) fn runtime_confirmed(&self, offer: &Offer) -> bool {
-        offer.runtime.is_none_or(|(kind, target)| kind.value(self) == Some(target))
+        let Some((kind, target)) = offer.runtime else { return true };
+        let Some(value) = kind.value(self) else { return false };
+        if value == target { return true; }
+        // The owner confirms readback before replying. By the time the
+        // reply arrives a physical operator may already have moved again.
+        // Require a fresh grant and keep showing the actual hardware value.
+        if !offer.physical_control() { return false; }
+        let Some((used, _)) = offer.message.split_once(' ') else { return false };
+        self.runtime_property().and_then(|text| capability(text, kind, true))
+            .is_some_and(|grant| grant.policy == Policy::Desktop && grant.token != used)
     }
 
     pub(super) fn runtime_offer(&mut self, action: &Action) -> Option<Offer> {
@@ -558,6 +538,11 @@ impl EngineMixer {
         if current_id != *id { return None; }
         let command = format!("{} {}", grant.token, grant.key);
         let ceiling = grant.ceiling(kind);
+        let policy = grant.policy;
+        let next = match action {
+            Action::Set(_, value) => grant.target(kind, current, *value),
+            _ => None,
+        };
         let mut target = self.panel_mon()?;
         let client = self.monitor_client.as_mut()?;
         let knob = matches!(kind, Level | HP | Gain(_));
@@ -566,9 +551,9 @@ impl EngineMixer {
                 client.drag = Some((id.clone(), current));
                 return None;
             }
-            Action::Set(_, value) if knob => {
+            Action::Set(_, _) if knob => {
                 let (_, preview) = client.drag.as_mut().filter(|(active, _)| active == id)?;
-                let next = kind.drag(current, *value, ceiling)?;
+                let next = next?;
                 *preview = if attenuate_only { next.min(current) } else { next };
                 return None;
             }
@@ -577,9 +562,11 @@ impl EngineMixer {
             _ => return None,
         };
         if value == current || (attenuate_only && value > current) { return None; }
-        if kind == HP && (value > 148 || value > hp_limit(current, ceiling)) { return None; }
-        if let Gain(_) = kind {
-            if value.abs_diff(current) != 1 || !(10..=ceiling.unwrap_or(47)).contains(&value) { return None; }
+        if policy != Policy::Desktop {
+            if kind == HP && (value > 148 || value > hp_limit(current, ceiling)) { return None; }
+            if let Gain(_) = kind {
+                if value.abs_diff(current) != 1 || !(10..=ceiling.unwrap_or(47)).contains(&value) { return None; }
+            }
         }
         match kind {
             Level => target.0 = value,
@@ -593,6 +580,7 @@ impl EngineMixer {
             label: "",
             input: None,
             runtime: Some((kind, value)),
+            desktop3: policy == Policy::Desktop,
         })
     }
 }
@@ -600,6 +588,38 @@ impl EngineMixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn normal_panel_has_full_travel_without_bench_source_writes() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let names = "level mute hp dim mono direct2 gain1 hpf1 phase1 monitor1 imute1";
+        let text = format!("{nonce} desktop3 {names}");
+        for desktop in [false, true] {
+            for &(key, kind) in KEYS {
+                let allowed = names.split(' ').any(|name| name == key);
+                assert_eq!(capability(&text, kind, desktop).is_some(), allowed, "{kind:?}");
+            }
+            for bad in ["hpmax148", "line1max47 line2max47", "level", "micline2", "link", "micpad1", "desktop3"] {
+                assert!(capability(&format!("{text} {bad}"), Level, desktop).is_none());
+            }
+            for kind in [Level, HP] {
+                let grant = capability(&text, kind, desktop).unwrap();
+                for current in [0, 118, 148, 156, 192] {
+                    for end in 0..=192 {
+                        assert_eq!(grant.target(kind, current, f64::from(end) / 192.0), Some(end));
+                    }
+                }
+                for bad in [f64::NAN, -0.01, 1.01] {
+                    assert_eq!(grant.target(kind, 10, bad), None);
+                }
+            }
+            let gain = capability(&text, Gain(0), desktop).unwrap();
+            for db in 10..=65 {
+                let pos = tapers::preamp::tapered_from_db(f64::from(db));
+                assert_eq!(gain.target(Gain(0), 39, pos), Some(db));
+            }
+        }
+    }
+
     #[test]
     fn backend_tag_or_legacy_grant_requires_the_exact_device_and_wiring() {
         use ua_engine::{Json, Property, Snapshot, Store, Tree};
@@ -670,7 +690,7 @@ mod tests {
             for n in 1..=148 {
                 let text = format!("{token} hp hpmax{n}");
                 assert_eq!(capability(&text, HP, desktop),
-                    Some(Grant { token, key: "hp", bench: false, mic_gain: false, hp_max: Some(n), line_max: None }));
+                    Some(Grant { token, key: "hp", policy: Policy::Legacy, mic_gain: false, hp_max: Some(n), line_max: None }));
             }
             for bad in ["hpmax1", "hp hpmax", "hp hpmax0", "hp hpmax01", "hp hpmax+2",
                         "hp hpmax149", "hp hpmax256", "hp hpmax2 hpmax2", "hpmax1 hp hpmax2",
@@ -690,7 +710,7 @@ mod tests {
                              ("micpad1", MicPad(0)), ("micpad2", MicPad(1)), ("link", Link)] {
             let grants = format!("{token} level {name}");
             assert_eq!(capability(&grants, kind, false),
-                Some(Grant { token, key: name, bench: true, mic_gain: false, hp_max: None, line_max: None }));
+                Some(Grant { token, key: name, policy: Policy::Bench, mic_gain: false, hp_max: None, line_max: None }));
             assert!(capability(&grants, Level, true).is_none());
             assert!(capability(&format!("{grants} {name}"), Level, false).is_none());
         }
@@ -704,12 +724,12 @@ mod tests {
                                 ("hpf2", LowCut(1)), ("phase1", Phase(0)), ("phase2", Phase(1))] {
                 let text = format!("{token} line2max47 level mute direct1 {key} direct2 line1max10");
                 let grant = capability(&text, kind, desktop).unwrap();
-                assert_eq!(grant, Grant { token, key, bench: false, mic_gain: false, hp_max: None, line_max: Some([10, 47]) });
+                assert_eq!(grant, Grant { token, key, policy: Policy::Legacy, mic_gain: false, hp_max: None, line_max: Some([10, 47]) });
                 assert_eq!(grant.ceiling(kind), match kind {
                     Gain(0) => Some(10), Gain(1) => Some(47), _ => None,
                 });
                 for other in [Level, Mute, Direct(0), Direct(1)] {
-                    assert!(!capability(&text, other, desktop).unwrap().bench);
+                    assert!(capability(&text, other, desktop).unwrap().policy == Policy::Legacy);
                 }
                 for other in [Gain(0), Gain(1), LowCut(0), LowCut(1), Phase(0), Phase(1), MicLine(0), Link] {
                     if other != kind { assert!(capability(&text, other, desktop).is_none()); }
@@ -727,7 +747,7 @@ mod tests {
                 for (kind, max) in [(Gain(0), 39), (Gain(1), 41), (HP, n)] {
                     let grant = capability(&text, kind, desktop).unwrap();
                     assert_eq!(grant.ceiling(kind), Some(max));
-                    assert!(!grant.bench && !grant.mic_gain);
+                    assert!(grant.policy != Policy::Bench && !grant.mic_gain);
                     let line = Input { line: true, linked: false, gain: 39, pad: false, low_cut: false, phase: false };
                     assert!(grant.line_position([line; 2], kind, (0, true), 0));
                     assert!(!grant.line_position([line; 2], kind, (0, true), 1));
@@ -780,7 +800,7 @@ mod tests {
             let kind = Gain(i);
             let text = format!("{token} micline{n} micpad{n} gain{n}");
             let grant = capability(&text, kind, false).unwrap();
-            assert!(grant.bench && grant.mic_gain);
+            assert!(grant.policy == Policy::Bench && grant.mic_gain);
             assert!(capability(&text, kind, true).is_none());
             assert!(capability(&text, Gain(1 - i), false).is_none());
             let mut pair = [line; 2];

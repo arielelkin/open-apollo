@@ -37,6 +37,7 @@
 //! nolayer PREFIX      fail if a layer's id starts with PREFIX (a window that should have closed)
 //! text TEXT           fail unless TEXT is drawn (texts joined by spaces: wrapped lines match)
 //! notext TEXT         fail if TEXT is drawn
+//! fill T R,G,B        check the last solid fill at T, ignoring text and images
 //! monitor MUTE MONO READOUT   check the model's two flags (true/false) and level text
 //! echo TEXT
 //! ```
@@ -464,8 +465,8 @@ impl Driver {
             "wait" => self.pump(Duration::from_millis(num(0)? as u64)),
             "await" => {
                 // Retry only observations. Never replay a click or an edit.
-                if !matches!(arg(0)?, "text" | "monitor") || args.len() < 2 {
-                    return Err("await requires a text or monitor assertion".into());
+                if !matches!(arg(0)?, "text" | "monitor" | "fill" | "hits") || args.len() < 2 {
+                    return Err("await requires a text, monitor, fill or hits assertion".into());
                 }
                 let check = args.join(" ");
                 let start = Instant::now();
@@ -537,6 +538,15 @@ impl Driver {
                         return Err(format!("{w0}x{h0} -> {}x{} is not {word}", now.0, now.1));
                     }
                 }
+            }
+            "fill" => {
+                let (x, y) = self.find(arg(0)?)?;
+                let want = houston::Rgba::parse(arg(1)?).ok_or("expected R,G,B")?;
+                let got = self.frame.list.items.iter().rev().find_map(|draw| match draw {
+                    rack::Draw::Fill { rect, color } if rect.contains(x, y) => Some(*color),
+                    _ => None,
+                });
+                if got != Some(want) { return Err(format!("fill at {x},{y}: {got:?}, expected {want:?}")); }
             }
             "text" | "notext" => {
                 let want = args.join(" ");

@@ -43,6 +43,15 @@ struct Offer {
     label: &'static str,
     input: Option<usize>,
     runtime: Option<(PanelControl, u8)>,
+    desktop3: bool,
+}
+
+impl Offer {
+    fn physical_control(&self) -> bool {
+        use PanelControl::*;
+        self.desktop3 && matches!(self.runtime,
+            Some((Level | Mute | Headphones(_) | Dim | Mono | Gain(_) | LowCut(_) | Phase(_), _)))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +59,8 @@ enum Receipt {
     Confirmed,
     // Only the runtime can state explicitly that no command was dispatched.
     Declined,
+    // The target was observed, then the panel moved again.
+    Changed,
     Unknown,
 }
 
@@ -100,6 +111,8 @@ fn read_receipt(mut stream: std::os::unix::net::UnixStream, message: &str, runti
                 Receipt::Confirmed
             } else if runtime && &reply[..used] == declined.as_bytes() {
                 Receipt::Declined
+            } else if runtime && &reply[..used] == format!("changed {message}\n").as_bytes() {
+                Receipt::Changed
             } else {
                 Receipt::Unknown
             });
@@ -130,7 +143,7 @@ pub(crate) struct Client {
     failed: bool,
     ended: bool,
     drag: Option<(ControlId, u8)>,
-    declined_token: Option<String>,
+    consumed: Option<(String, Receipt)>,
 }
 
 impl EngineMixer {
@@ -138,7 +151,7 @@ impl EngineMixer {
         if cfg!(target_os = "linux") && self.panel_only {
             self.monitor_client = socket.filter(|p| p.is_absolute()).map(|socket| Client {
                 socket, generation: None, desktop_session: None, pending: None, verified: None,
-                failed: false, ended: false, drag: None, declined_token: None,
+                failed: false, ended: false, drag: None, consumed: None,
             });
         }
         self
@@ -218,8 +231,10 @@ impl EngineMixer {
             } else if client.pending.is_some() {
                 "Checking readback…"
             } else if self.has_runtime_control() {
-                "Blue outlines show available controls"
-            } else if client.declined_token.is_some() {
+                "Mixer ready"
+            } else if matches!(client.consumed, Some((_, Receipt::Changed))) {
+                "Setting changed again"
+            } else if client.consumed.is_some() {
                 "Change declined"
             } else {
                 "Hardware read only"
@@ -269,7 +284,7 @@ impl EngineMixer {
             client.failed = true;
             return;
         }
-        client.declined_token = None;
+        client.consumed = None;
         client.generation = self.store.connection().map(|c| c.generation());
         client.pending = Some(Pending { offer, start, result, received: false });
     }
@@ -313,7 +328,7 @@ impl Client {
         self.desktop_session = Some(session);
         self.ended = false;
         self.verified = None;
-        self.declined_token = None;
+        self.consumed = None;
         self.drag = None;
         true
     }
@@ -340,9 +355,12 @@ impl Client {
         if !p.received {
             match p.result.try_recv() {
                 Ok(Receipt::Confirmed) => p.received = true,
-                Ok(Receipt::Declined) if p.offer.runtime.is_some() && p.start.elapsed() <= LIMIT => {
+                Ok(receipt @ (Receipt::Declined | Receipt::Changed))
+                    if p.offer.runtime.is_some() && p.start.elapsed() <= LIMIT
+                        && (receipt == Receipt::Declined || p.offer.physical_control()) => {
                     // A fresh user gesture with a new token is required. Never retry.
-                    self.declined_token = p.offer.message.split_once(' ').map(|(token, _)| token.to_owned());
+                    self.consumed = p.offer.message.split_once(' ')
+                        .map(|(token, _)| (token.to_owned(), receipt));
                     self.pending = None;
                     return true;
                 }
@@ -401,7 +419,7 @@ mod tests {
         let offer = parse("0123456789abcdef0123456789abcdef 148 0 136 0", (148, false)).unwrap();
         let request = Pending { offer, start: Instant::now(), result, received: false };
         (Client { socket: PathBuf::new(), generation: Some(5), desktop_session: None, pending: Some(request),
-                  verified: None, failed: false, ended: false, drag: None, declined_token: None }, sender)
+                  verified: None, failed: false, ended: false, drag: None, consumed: None }, sender)
     }
 
     #[test]
@@ -489,6 +507,8 @@ mod tests {
         for (verb, runtime, expected) in [
             ("declined", true, Receipt::Declined),
             ("declined", false, Receipt::Unknown),
+            ("changed", true, Receipt::Changed),
+            ("changed", false, Receipt::Unknown),
             ("applied", true, Receipt::Confirmed),
             ("verified", true, Receipt::Unknown),
             ("applied", false, Receipt::Unknown),
@@ -505,7 +525,29 @@ mod tests {
         sender.send(Receipt::Declined).unwrap();
         assert!(client.poll(Some((148, false)), Some(5), false));
         assert!(!client.failed && !client.ended && client.pending.is_none());
-        assert_eq!(client.declined_token.as_deref(), Some(&message[..32]));
+        assert_eq!(client.consumed, Some((message[..32].to_owned(), Receipt::Declined)));
+    }
+
+    #[test]
+    fn only_a_normal_desktop_receipt_can_report_a_subsequent_knob_turn() {
+        for desktop3 in [true, false] {
+            let (mut client, sender) = pending();
+            let offer = &mut client.pending.as_mut().unwrap().offer;
+            offer.runtime = Some((PanelControl::Level, 121));
+            offer.desktop3 = desktop3;
+            sender.send(Receipt::Changed).unwrap();
+            assert!(client.poll(Some((120, false)), Some(5), false));
+            assert!(client.pending.is_none() && client.verified.is_none());
+            assert_eq!(client.failed, !desktop3);
+            assert_eq!(client.consumed.map(|(_, reply)| reply), desktop3.then_some(Receipt::Changed));
+        }
+        let (mut client, sender) = pending();
+        let offer = &mut client.pending.as_mut().unwrap().offer;
+        offer.runtime = Some((PanelControl::InputMonitoring(0), 1));
+        offer.desktop3 = true;
+        sender.send(Receipt::Changed).unwrap();
+        assert!(client.poll(Some((148, false)), Some(5), false));
+        assert!(client.failed && client.consumed.is_none());
     }
 
     #[cfg(target_os = "linux")]

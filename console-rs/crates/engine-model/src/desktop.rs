@@ -25,6 +25,12 @@ pub struct Desktop {
     awaiting_start: bool,
 }
 
+fn levels(value: &Value) -> Option<(u64, u64)> {
+    let [left, right] = value.as_array()?.as_slice() else { return None };
+    let (left, right) = (left.as_u64()?, right.as_u64()?);
+    (left <= 999 && right <= 999).then_some((left, right))
+}
+
 impl Desktop {
     fn open() -> Self {
         let (tx, rx) = mpsc::channel();
@@ -122,6 +128,17 @@ impl Desktop {
         Some((self.status["volume"].as_u64()?, self.status["muted"].as_bool()?))
     }
 
+    /// The original desktop protocol only carried a single output level.
+    /// A stereo owner also supplies both channels so balance remains visible.
+    pub fn output_levels(&self) -> Option<(u64, u64)> {
+        let (level, _) = self.volume()?;
+        if self.default_routes().1 != Some(true) { return None; }
+        match self.status.get("output_volume") {
+            Some(pair) => levels(pair),
+            None => Some((level, level)),
+        }
+    }
+
     pub fn input(&self) -> Option<DesktopInput> {
         if self.phase() != "ready" || self.recording() {
             return None;
@@ -133,9 +150,8 @@ impl Desktop {
         if self.status["input_muted"].as_bool()? {
             return Some(DesktopInput::Muted);
         }
-        let [left, right] = self.status["input_volume"].as_array()?.as_slice() else { return None };
-        let (left, right) = (left.as_u64()?, right.as_u64()?);
-        (left <= 999 && right <= 999).then_some(DesktopInput::Levels { left, right })
+        let (left, right) = levels(&self.status["input_volume"])?;
+        Some(DesktopInput::Levels { left, right })
     }
 
     pub fn request(&self, action: &str) {

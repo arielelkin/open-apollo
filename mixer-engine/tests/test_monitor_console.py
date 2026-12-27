@@ -25,7 +25,7 @@ def exercise(refuse, disconnect=False, idle=False, direct=False):
         async with running(direct=direct) as (session, source, port):
             folder = session.path.parent
             script = folder / "test.drive"
-            lines = ["await text SUPERVISED", "await text Input monitoring OFF",
+            lines = ["await text SUPERVISED", "await text Input monitoring",
                      "notext Direct monitoring", "notext Enable direct"]
             if not direct:
                 lines.append("await monitor false false -22.0 dB")
@@ -161,7 +161,7 @@ async def desktop(record, *, interrupted=False):
             "await text Driver update required", "notext INPUT", "echo update",
             "await text Mixer already in use", "notext INPUT", "echo mixer",
             "await text Audio unavailable", "notext Test instruction", "echo unknown",
-            "await text Connected · Read only", "text INPUT", "text MONITOR", "text Input monitoring OFF",
+            "await text Connected · Read only", "text INPUT", "text MONITOR", "text Input monitoring",
             "notext Beta", "hits desktop- 0", "hits panel- 0", "echo observing",
             "await text No Apollo connected", "notext Twin", "notext MUTE", "echo unplugged",
             "await text System input unassigned", "text OS input Not selected OS output Apollo", "notext Sound Settings", "echo selecting",
@@ -170,23 +170,25 @@ async def desktop(record, *, interrupted=False):
                "await text requires system input at 100%", "echo input-level",
                "await text System output muted", "echo output-muted",
                "await text requires system output at 100%", "echo output-level"] if record else []),
-            "await text Connected", "notext Direct monitoring", "text Input monitoring OFF", "text 48 kHz",
+            "await text Connected", "notext Direct monitoring", "text Input monitoring", "text 48 kHz",
             "notext Sound Settings", "notext Beta",
-            *(["notext OS output volume 70%"] if record else [
-                "text Control room", "echo ready", "await text App on muted output", "text OS output volume 70%", "echo other-sink",
-                "await text App on muted input", "echo other-source",
-                "await text OS input muted", "text OS output volume 70% − + UNMUTE", "echo muted-source",
+            *(["notext Volume 70%"] if record else [
+                "text Control room", "echo ready", "await text App on another output", "text Volume 70%", "echo other-sink",
+                "await text App on another input", "echo other-source",
+                "await text OS input muted", "text Volume 70% − + UNMUTE", "echo muted-source",
                 "await text OS input at 0%", "echo zero-source",
                 "await text One OS input at 0%", "echo partial-source",
                 "await text One OS output at 0%", "echo partial-sink",
                 "await text OS input unassigned", "echo unassigned-source",
-                "await text L 100%", "text OS input", "text R 65%", "text App on muted output", "echo input-levels",
-                "await text OS input muted", "text Connected", "echo input-muted",
-                "await text OS input unassigned", "notext L 100%", "text Connected", "echo input-absent",
-                "await text L 90%", "text R 90%", "text Connected", "text OS output volume 70% − + MUTE",
-                "click @295,524", "await text OS output volume 70% − + UNMUTE", "text OS output muted",
-                "click @220,524", "await text OS output volume 75% − + UNMUTE",
-                "click @295,524", "await text OS output volume 75% − + MUTE",
+                "await text L 100%", "text OS input", "text R 65%", "text App on another output", "echo input-levels",
+                "await text Apollo Muted", "text Connected", "echo input-muted",
+                "await text OS input Not selected", "notext L 100%", "text Connected", "echo input-absent",
+                "await text Volume L 72% R 55%", "text OS output Apollo", "echo balance",
+                "await text OS output Not selected", "notext Volume", "hits desktop- 1", "echo inactive-output",
+                "await text L 90%", "text R 90%", "text Connected", "text Volume 70% − + MUTE",
+                "click @878,39", "await text Volume 70% − + UNMUTE", "fill @878,39 194,45,62",
+                "click @814,39", "await text Volume 75% − + UNMUTE",
+                "click @878,39", "await text Volume 75% − + MUTE",
             ]),
             *([
                 "echo active", "await text Audio interrupted", "text MON UNMUTE",
@@ -273,6 +275,10 @@ async def desktop(record, *, interrupted=False):
                                input_selected=step != "input-absent", input_muted=step == "input-muted",
                                input_volume=[100, 65])
                     await expect(step)
+                await send("ready", volume=72, output_volume=[72, 55], muted=False, output_selected=True)
+                await expect("balance")
+                await send("ready", volume=72, output_volume=[72, 55], muted=True, output_selected=False)
+                await expect("inactive-output")
                 await send("ready", "mute", volume=70, muted=False, input_selected=True,
                            input_muted=False, input_volume=[90, 90])
                 await send("ready", "up", volume=70, muted=True)
@@ -303,25 +309,55 @@ async def desktop(record, *, interrupted=False):
                 await gui.wait()
 
 
-async def runtime_console(*, desktop, bench, managed=False):
+async def runtime_console(*, desktop, bench, managed=False, desktop3=False):
     """Use the same panel and local socket as a session owner, without hardware."""
-    async with running(runtime=True, bench=bench, bench_inputs=bench, managed=managed) as (session, source, port):
+    async with running(runtime=True, bench=bench, bench_inputs=bench, managed=managed,
+                       desktop3=desktop3) as (session, source, port):
         folder = session.path.parent
         script = folder / "controls.drive"
-        lines = ["await text Input monitoring OFF", "text Hardware knob", "text MON UNMUTE",
-                 "text Stereo link OFF", "text Speakers / ALT Main"]
-        if managed:
+        lines = ["await text Input monitoring", "notext Hardware knob", "notext OFF", "notext MON >", "text MON UNMUTE",
+                 "text Stereo link", "text 48V", "notext Mic 48", "notext Lower only",
+                 "text Speakers / ALT Main"]
+        if desktop3:
+            # Reproduce the two reported lockouts. MON is muted at -37 dB
+            # and HP is already above the old ceiling with the knob on MON.
+            source.state = (118, True)
+            source.applied = dict(hp1_level_raw=170, hp1_level_tapered=monitor_hw_to_tapered(170))
+            session.observer.refresh_panel()
+            lines += [
+                "await text Mixer ready", "await monitor true false -37.0 dB", "text -11.0 dB",
+                "notext Max", "notext Up to", "notext Device limit", "hits panel- 15",
+                # A fresh software move no longer snaps either output to -22 dB.
+                "wheel @815,190 -1 alt", "await text -11.5 dB", "await text Mixer ready",
+                "wheel @815,190 1 alt", "await text -11.0 dB", "await text Mixer ready",
+                "drag @585,190 0 -75", "await monitor true false -13.0 dB", "await text Mixer ready",
+                "click @552,446", "await text Mixer ready", "fill @552,446 255,202,109",
+                "click @842,446", "await text Mixer ready", "monitor true true -13.0 dB",
+                "click @560,375", "await text Mixer ready", "monitor false true -13.0 dB",
+                "click @130,422", "await text Mixer ready", "fill @130,422 97,227,181",
+                "click @350,422", "await text Mixer ready", "fill @350,422 97,227,181",
+                "drag @130,170 0 -150", "await text Mixer ready", "text 65 dB",
+                "click @310,340", "await text Mixer ready", "fill @310,340 54,65,77",
+                "click @400,340", "await text Mixer ready", "fill @400,340 54,65,77",
+                "click @130,460", "await text Mixer ready", "fill @130,460 194,45,62",
+                "fill @130,422 97,227,181", "monitor false true -13.0 dB",
+                "drag @815,190 0 -75", "await text Mixer ready", "text 0.0 dB",
+                "click @552,446", "await text Mixer ready", "fill @552,446 54,65,77",
+                "click @560,375", "await text Mixer ready", "monitor true true -13.0 dB",
+                "notext Lower only", "notext MON >", "notext Hardware knob", "notext OFF",
+            ]
+        elif managed:
             source.applied = dict(hp1_level_raw=0, hp1_level_tapered=0.)
             session.observer.refresh_panel()
             lines += [
-                "await text Blue outlines", "text Input monitoring OFF MUTE",
-                "click @130,462", "await text Input monitoring OFF UNMUTE",
-                "await text Blue outlines", "click @130,422", "await text Input monitoring ON UNMUTE",
-                "await text Blue outlines", "echo silent",
-                "click @130,460", "await text Input monitoring ON MUTE", "await text Blue outlines",
-                "click @350,422", "await text Blue outlines", "notext Input monitoring OFF",
-                "click @130,460", "await text Input monitoring ON UNMUTE", "await text Blue outlines",
-                "click @350,422", "await text Input monitoring OFF MUTE", "await text Blue outlines",
+                "await text Mixer ready", "text Input monitoring MUTE", "fill @130,422 54,65,77",
+                "click @130,462", "await text Input monitoring UNMUTE", "fill @130,462 194,45,62",
+                "await text Mixer ready", "click @130,422", "await fill @130,422 97,227,181",
+                "await text Mixer ready", "text Input monitoring UNMUTE", "echo silent",
+                "click @130,460", "await text Input monitoring MUTE", "await text Mixer ready",
+                "click @350,422", "await text Mixer ready", "fill @350,422 97,227,181",
+                "click @130,460", "await text Input monitoring UNMUTE", "await text Mixer ready",
+                "click @350,422", "await text Mixer ready", "fill @350,422 54,65,77",
             ]
         elif desktop and bench:
             # Even an explicitly supplied bench socket must not grant the
@@ -329,12 +365,12 @@ async def runtime_console(*, desktop, bench, managed=False):
             lines += [
                 "hits panel- 0", "click @130,442", "drag @585,190 0 -45", "echo linking",
                 # Gain, focus and send status arrive on separate subscriptions.
-                "await text 41 dB", "await text Input 2", "await text Stereo link ON Input monitoring ON",
-                "text Input 2", "notext Unavailable", "hits panel- 0",
-                "text Stereo link ON Input monitoring OFF", "text Stereo link ON Input monitoring ON",
-                "text 41 dB GAIN -12.0", "echo linked",
-                "await text Stereo link OFF Input monitoring ON", "text Stereo link ON Input monitoring OFF",
-                "text 41 dB", "notext Unavailable", "hits panel- 0",
+                "await text 41 dB", "await fill @300,295 97,227,181",
+                "await fill @350,442 97,227,181", "notext Unavailable", "hits panel- 0",
+                "fill @80,295 97,227,181", "fill @130,442 17,22,28",
+                "text 41 dB -12.0", "echo linked",
+                "await fill @300,295 17,22,28", "fill @350,442 97,227,181",
+                "fill @80,295 97,227,181", "text 41 dB", "notext Unavailable", "hits panel- 0",
             ]
         elif desktop:
             # Start with HP at minimum so both sends can be enabled.
@@ -342,30 +378,30 @@ async def runtime_console(*, desktop, bench, managed=False):
             source.applied = hp_min.copy()
             session.observer.refresh_panel()
             lines += [
-                "await text Blue outlines", "hits panel- 3", "text MIN Device limit",
-                "text -INF Muted", "text 39 dB GAIN",
+                "await text Mixer ready", "hits panel- 3", "text MIN", "notext Device limit",
+                "text -INF", "text 39 dB",
                 "drag @585,190 0 -45", "notext Checking",
-                "click @560,375", "await monitor false false -INF", "await text Blue outlines",
-                "text MON MUTE", "text MIN MON at MIN", "echo low",
+                "click @560,375", "await monitor false false -INF", "await text Mixer ready",
+                "text MON MUTE", "text MIN", "echo low",
                 # At hardware step 32, the general mixer taper mapped
                 # one point down to *more* volume. Start from physical
                 # readback, change fine mode and drift sideways too.
-                "await monitor false false -80.0 dB", "await text Blue outlines", "text 39 dB MON > MIN",
+                "await monitor false false -80.0 dB", "await text Mixer ready", "text 39 dB",
                 "press @585,190", "move @585,191", "text Target -80.5 dB",
                 "move @610,191 shift", "text Target -80.5 dB",
                 "move @585,192 shift", "text Target -80.5 dB",
                 "wheel @585,192 1 alt", "text Target -80.5 dB", "monitor false false -80.0 dB",
-                "release", "await monitor false false -80.5 dB", "await text Blue outlines",
+                "release", "await monitor false false -80.5 dB", "await text Mixer ready",
                 "wheel @585,190 1 alt shift", "await monitor false false -80.0 dB",
                 # A quieter physical setting during attenuation cancels
                 # the old target, which would now be an increase.
-                "await text Blue outlines", "press @585,190", "move @585,191",
+                "await text Mixer ready", "press @585,190", "move @585,191",
                 "text Target -80.5 dB", "echo changing",
-                "await monitor false false -86.0 dB", "await text Blue outlines",
+                "await monitor false false -86.0 dB", "await text Mixer ready",
                 "release", "notext Target", "notext Checking",
                 "monitor false false -86.0 dB",
-                "await text Blue outlines", "drag @585,190 0 75",
-                "await monitor false false -INF", "await text Blue outlines",
+                "await text Mixer ready", "drag @585,190 0 75",
+                "await monitor false false -INF", "await text Mixer ready",
                 # Resizing or escaping cancels the gesture, including any
                 # further motion before the mouse button is released.
                 "press @585,190", "move @585,140", "text Target -90.0 dB",
@@ -378,112 +414,112 @@ async def runtime_console(*, desktop, bench, managed=False):
                 "press @585,190", "move @585,140", "text Target -90.0 dB",
                 "monitor false false -INF", "echo moving", "await text 38 dB",
                 "release", "notext Target", "monitor false false -INF",
-                "click @560,375", "await monitor true false -INF", "await text Blue outlines",
+                "click @560,375", "await monitor true false -INF", "await text Mixer ready",
                 # HP is at minimum without a restore grant. No LINE permission yet.
                 "drag @815,190 0 30", "drag @130,170 0 -30", "click @180,295",
                 "click @130,442", "text Checking readback", "hits panel- 0", "notext Device limit",
-                "await text Blue outlines", "text Input monitoring ON", "text Input monitoring OFF",
-                "text 38 dB Send 1 on", "text MIN Send 1 on",
-                "click @350,442", "await text Blue outlines", "notext Input monitoring OFF",
-                "text MIN Sends on", "click @130,442", "await text Blue outlines", "text Input monitoring OFF",
-                "text MIN Send 2 on",
-                "click @560,375", "await monitor false false -INF", "await text Blue outlines",
+                "await text Mixer ready", "fill @130,442 97,227,181", "fill @350,442 54,65,77",
+                "text 38 dB", "text MIN",
+                "click @350,442", "await text Mixer ready", "fill @350,442 97,227,181",
+                "click @130,442", "await text Mixer ready", "fill @130,442 54,65,77",
+                "fill @350,442 97,227,181",
+                "click @560,375", "await monitor false false -INF", "await text Mixer ready",
                 # A healthy drag survives the former ten-second idle token refresh.
                 "press @585,190", "move @585,145", "wait 10100", "text Target -90.0 dB",
                 "monitor false false -INF", "release", "await monitor false false -90.0 dB",
-                "await text Blue outlines",
-                "click @560,375", "await monitor true false -90.0 dB", "await text Blue outlines",
-                "text Lower only", "drag @585,190 0 -45", "notext Checking", "monitor true false -90.0 dB",
+                "await text Mixer ready",
+                "click @560,375", "await monitor true false -90.0 dB", "await text Mixer ready",
+                "notext Lower only", "drag @585,190 0 -45", "notext Checking", "monitor true false -90.0 dB",
                 "drag @585,190 0 45",
-                "await monitor true false -INF", "await text Blue outlines",
+                "await monitor true false -INF", "await text Mixer ready",
                 "click @560,375", "await monitor false false -INF",
-                "await text Blue outlines", "wheel @585,190 1 alt",
-                "await monitor false false -95.5 dB", "await text Blue outlines", "hits panel- 2",
+                "await text Mixer ready", "wheel @585,190 1 alt",
+                "await monitor false false -95.5 dB", "await text Mixer ready", "hits panel- 2",
                 "wheel @585,190 -1 alt", "await monitor false false -INF",
                 # Disable the last direct send before enabling either effect.
-                "await text Blue outlines", "click @560,375", "await text Blue outlines",
-                "click @350,442", "await text Blue outlines", "notext Input monitoring ON",
-                "click @560,375", "await text Blue outlines", "hits panel- 2",
-                "wheel @585,190 1 alt", "await text Blue outlines",
+                "await text Mixer ready", "click @560,375", "await text Mixer ready",
+                "click @350,442", "await text Mixer ready", "fill @350,442 54,65,77",
+                "click @560,375", "await text Mixer ready", "hits panel- 2",
+                "wheel @585,190 1 alt", "await text Mixer ready",
                 "monitor false false -95.5 dB", "hits panel- 4",
                 # One effect at a time. Neither gesture can increase the level.
-                "click @552,446", "await text Blue outlines", "text Dim ON", "hits panel- 3",
-                "text 38 dB DIM on", "text MIN DIM on",
-                "text Lower only", "click @842,446", "notext Checking", "text Mono OFF",
+                "click @552,446", "await text Mixer ready", "fill @552,446 255,202,109", "hits panel- 3",
+                "text 38 dB", "text MIN",
+                "notext Lower only", "click @842,446", "notext Checking", "fill @842,446 17,22,28",
                 "drag @585,190 0 -45", "notext Checking",
                 "wheel @585,190 1 alt", "notext Checking", "monitor false false -95.5 dB",
-                "click @552,446", "await text Blue outlines", "text Dim OFF", "hits panel- 4",
-                "notext Lower only", "click @842,446", "await text Blue outlines", "text Mono ON",
-                "text Lower only", "monitor false true -95.5 dB", "hits panel- 3",
+                "click @552,446", "await text Mixer ready", "fill @552,446 54,65,77", "hits panel- 4",
+                "notext Lower only", "click @842,446", "await text Mixer ready", "fill @842,446 97,227,181",
+                "notext Lower only", "monitor false true -95.5 dB", "hits panel- 3",
                 # Mute, attenuate to minimum, then clear MONO to recover controls.
-                "click @560,375", "await text Blue outlines", "monitor true true -95.5 dB",
+                "click @560,375", "await text Mixer ready", "monitor true true -95.5 dB",
                 "hits panel- 2", "click @560,375", "notext Checking",
-                "wheel @585,190 -1 alt", "await text Blue outlines", "monitor true true -INF",
+                "wheel @585,190 -1 alt", "await text Mixer ready", "monitor true true -INF",
                 "hits panel- 1", "click @130,442", "notext Checking",
-                "click @842,446", "await text Blue outlines", "text Mono OFF",
+                "click @842,446", "await text Mixer ready", "fill @842,446 17,22,28",
                 "monitor true false -INF", "hits panel- 3", "notext Verified on the panel",
                 # Selecting HP leaves MON mute available. Raising HP requires
                 # a physical ceiling, and sends cannot start above HP minimum.
-                "echo hp-focus", "await text Lower only", "hits panel- 2",
-                "text 38 dB HP > MIN", "notext Device limit",
+                "echo hp-focus", "await text -74.0 dB", "await hits panel- 2",
+                "text 38 dB", "notext Device limit",
                 "key tab", "key up", "text -74.0 dB", "notext Checking",
-                "key down", "await text -74.5 dB", "await text Lower only", "echo hp-limit",
-                "await text Blue outlines", "await text Up to -74.0 dB", "key up",
-                "await text Lower only", "notext Up to", "text -74.0 dB", "hits panel- 2",
+                "key down", "await text -74.5 dB", "await text Mixer ready", "echo hp-limit",
+                "await text Mixer ready", "await fill @28,78 97,227,181", "key up",
+                "await text -74.0 dB", "await text Mixer ready", "notext Up to", "hits panel- 2",
                 "drag @815,190 0 -45", "notext Checking", "text -74.0 dB",
                 "echo hp-live", "await monitor false false -28.0 dB",
-                "await text Lower only", "hits panel- 5",
-                "wheel @815,190 -1 alt", "await text -74.5 dB", "await text Up to -74.0 dB",
-                "wheel @815,190 1 alt", "await text Lower only", "notext Up to", "text -74.0 dB",
+                "await text Mixer ready", "hits panel- 5",
+                "wheel @815,190 -1 alt", "await text -74.5 dB", "await text Mixer ready",
+                "wheel @815,190 1 alt", "await text -74.0 dB", "await text Mixer ready", "notext Up to",
                 "monitor false false -28.0 dB",
-                "echo line-permission", "await text Max 38 dB", "text Max 39 dB",
-                "text Input 2", "hits panel- 10", "drag @130,170 0 -45", "notext Checking",
-                "drag @130,170 0 45", "await text Blue outlines", "text 37 dB",
-                "drag @130,170 0 -45", "await text Blue outlines", "text 38 dB",
-                "click @310,340", "await text Blue outlines", "notext Low cut ON",
-                "click @400,340", "await text Blue outlines", "notext Ø Inv ON",
+                "echo line-permission", "await hits panel- 10", "text 38 dB", "text 39 dB",
+                "fill @267,79 97,227,181", "drag @130,170 0 -45", "notext Checking",
+                "drag @130,170 0 45", "await text Mixer ready", "text 37 dB",
+                "drag @130,170 0 -45", "await text Mixer ready", "text 38 dB",
+                "click @310,340", "await text Mixer ready", "fill @310,340 54,65,77",
+                "click @400,340", "await text Mixer ready", "fill @400,340 54,65,77",
                 # The owner's 10 dB ceiling has no corresponding gain key.
-                "echo line-min", "await text 10 dB Max 10 dB", "text Max 38 dB", "hits panel- 9",
+                "echo line-min", "await text 10 dB", "text 38 dB", "await hits panel- 9",
                 "drag @350,170 0 -45", "notext Checking", "notext Target",
             ]
         else:
             lines += [
-                "await text Blue outlines", "hits panel- 13", "text Lower only",
+                "await text Mixer ready", "hits panel- 13", "notext Lower only",
                 # A direct send removes the bench grants. A knob that can
                 # only attenuate must be inactive at the minimum level.
-                "click @130,442", "await text Blue outlines", "hits panel- 3",
+                "click @130,442", "await text Mixer ready", "hits panel- 3",
                 "drag @585,190 0 -45", "notext Checking", "monitor true false -INF",
-                "click @130,442", "await text Blue outlines", "hits panel- 13",
+                "click @130,442", "await text Mixer ready", "hits panel- 13",
                 "drag @815,190 0 -45", "text -74.0 dB", "notext Checking",
-                "drag @815,190 0 75", "await text Blue outlines", "text MIN", "hits panel- 15",
-                "text Up to -90.0 dB", "drag @815,190 0 -45", "await text Blue outlines",
-                "text Lower only", "notext Up to", "text -90.0 dB", "hits panel- 13",
-                "drag @815,190 0 75", "await text Blue outlines", "text MIN", "hits panel- 15",
+                "drag @815,190 0 75", "await text Mixer ready", "text MIN", "hits panel- 15",
+                "notext Up to", "drag @815,190 0 -45", "await text Mixer ready",
+                "notext Lower only", "notext Up to", "text -90.0 dB", "hits panel- 13",
+                "drag @815,190 0 75", "await text Mixer ready", "text MIN", "hits panel- 15",
                 # Only this MIC's source, pad and gain remain available.
-                "key tab", "key enter", "await text Blue outlines", "hits panel- 3", "text MIC",
-                "drag @130,170 0 45", "await text Blue outlines", "text 38 dB",
-                "drag @130,170 0 -45", "await text Blue outlines", "notext 38 dB",
-                "click @88,295", "notext Checking", "text 48 V OFF",
-                "click @180,295", "await text Blue outlines", "text Pad ON",
-                "click @180,295", "await text Blue outlines", "text Pad OFF",
-                "click @180,104", "await text Blue outlines", "hits panel- 15",
-                "click @400,104", "await text Blue outlines", "hits panel- 3", "text MIC",
-                "click @400,104", "await text Blue outlines", "hits panel- 15",
+                "key tab", "key enter", "await text Mixer ready", "hits panel- 3", "text MIC",
+                "drag @130,170 0 45", "await text Mixer ready", "text 38 dB",
+                "drag @130,170 0 -45", "await text Mixer ready", "notext 38 dB",
+                "click @130,381", "notext Checking", "text 48V",
+                "click @180,295", "await text Mixer ready", "fill @180,295 97,227,181",
+                "click @180,295", "await text Mixer ready", "fill @180,295 54,65,77",
+                "click @180,104", "await text Mixer ready", "hits panel- 15",
+                "click @400,104", "await text Mixer ready", "hits panel- 3", "text MIC",
+                "click @400,104", "await text Mixer ready", "hits panel- 15",
                 # Link only matched inputs. Both strips refer to a single
                 # pair operation and either side can release it.
-                "click @310,340", "await text Blue outlines", "notext Low cut ON",
-                "click @400,340", "await text Blue outlines", "notext Ø Inv ON",
-                "click @130,381", "await text Blue outlines", "notext Stereo link OFF",
-                "text Stereo link ON", "hits panel- 1",
-                "click @350,381", "await text Blue outlines", "notext Stereo link ON",
+                "click @310,340", "await text Mixer ready", "fill @310,340 54,65,77",
+                "click @400,340", "await text Mixer ready", "fill @400,340 54,65,77",
+                "click @88,295", "await text Mixer ready", "fill @88,295 97,227,181",
+                "fill @308,295 97,227,181", "hits panel- 1",
+                "click @308,295", "await text Mixer ready", "fill @308,295 54,65,77",
                 # Gain changes only once on release. No local echo while dragging.
                 "press @130,170", "move @130,107", "text Target 40 dB", "text 39 dB",
-                "release", "await text Blue outlines", "text 40 dB",
-                "drag @350,170 0 45", "await text Blue outlines", "text 38 dB",
-                "click @180,295", "notext Checking", "text Mic pad OFF", "notext Mic pad ON",
-                "click @88,295", "notext Checking", "text Mic 48 V OFF", "notext Mic 48 V ON",
-                "click @552,446", "await text Blue outlines", "text Dim ON",
-                "click @842,446", "await text Blue outlines", "text Mono ON",
+                "release", "await text Mixer ready", "text 40 dB",
+                "drag @350,170 0 45", "await text Mixer ready", "text 38 dB",
+                "click @180,295", "notext Checking", "text Mic pad", "fill @180,295 17,22,28",
+                "click @130,381", "notext Checking", "text 48V", "fill @130,381 17,22,28",
+                "click @552,446", "await text Mixer ready", "fill @552,446 255,202,109",
+                "click @842,446", "await text Mixer ready", "fill @842,446 97,227,181",
                 "notext Verified on the panel",
             ]
         script.write_text("\n".join(lines) + "\n")
@@ -498,7 +534,8 @@ async def runtime_console(*, desktop, bench, managed=False):
                 gui.stdin.write(b'{"phase":"ready","id":1}\n')
                 await gui.stdin.drain()
                 if managed:
-                    await asyncio.wait_for(gui.stdout.readuntil(b"silent\n"), 10)
+                    if not desktop3:
+                        await asyncio.wait_for(gui.stdout.readuntil(b"silent\n"), 10)
                 elif bench:
                     await asyncio.wait_for(gui.stdout.readuntil(b"linking\n"), 10)
                     assert source.applied is None
@@ -527,6 +564,8 @@ async def runtime_console(*, desktop, bench, managed=False):
                     await asyncio.wait_for(gui.stdout.readuntil(b"hp-limit\n"), 10)
                     assert source.current["hp1_level_raw"] == 43
                     source.hp_ceiling = 44
+                    source.applied["front_panel_focus"] = "unset"
+                    source.applied["front_panel_input"] = 0
                     await asyncio.wait_for(gui.stdout.readuntil(b"hp-live\n"), 10)
                     # Preserve the physical HP limit while playing on MON
                     # with the front panel now selecting a preamp.
@@ -548,7 +587,14 @@ async def runtime_console(*, desktop, bench, managed=False):
                     source.line_ceiling = (38, 10)
                     source.applied = dict(source.current, preamp_1_gain=10)
             assert await asyncio.wait_for(gui.wait(), 30) == 0
-            if managed:
+            if desktop3:
+                assert source.state == (166, True) and source.direct == "input2" and not session.invalid
+                assert not source.current["monitor_dim"] and source.current["monitor_mono"]
+                assert source.current["hp1_level_raw"] == 192 and source.current["preamp_0_gain"] == 65
+                assert not source.current["preamp_1_lowcut"] and not source.current["preamp_1_phase"]
+                assert [session._mix_state(b) for b in session.observer.profile.inputs] == [
+                    (True, True), (True, False)]
+            elif managed:
                 assert source.direct == "off" and not session.invalid
                 assert [session._mix_state(b) for b in session.observer.profile.inputs] == [
                     (True, True), (False, False)]
@@ -577,6 +623,9 @@ async def runtime_console(*, desktop, bench, managed=False):
 @unittest.skipUnless(sys.platform.startswith("linux") and CONSOLE and os.getuid() != 0,
                      "set OA_TEST_UACONSOLE to the built Linux Console as a desktop user")
 class MonitorConsole(unittest.TestCase):
+    def test_normal_desktop_controls_at_actual_listening_levels(self):
+        asyncio.run(runtime_console(desktop=True, bench=False, managed=True, desktop3=True))
+
     def test_independent_input_monitoring_and_mute(self):
         asyncio.run(runtime_console(desktop=True, bench=False, managed=True))
 

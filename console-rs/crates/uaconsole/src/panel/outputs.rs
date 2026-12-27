@@ -111,7 +111,7 @@ fn speakers(ui: &mut Ui, mixer: &EngineMixer, left: f32) {
         _ => "—".into(),
     };
     let r = Rect::new(left, 350.0, 206.0, 40.0);
-    control_face(ui, r, false, BASE);
+    ui.fill(r, BASE);
     label(ui, Rect::new(r.x + 10.0, r.y, 100.0, r.h), "Speakers / ALT", 13.0, TEXT, Align::Left);
     label(ui, Rect::new(r.x + 108.0, r.y, 86.0, r.h), &speakers, 13.0, DIM, Align::Right);
 }

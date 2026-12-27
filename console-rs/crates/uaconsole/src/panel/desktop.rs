@@ -26,21 +26,7 @@ pub fn status(s: &Desktop, live: bool) -> &'static str {
         "detected" => "Apollo detected",
         "starting" => "Starting audio…",
         "select" => "Audio routing",
-        "ready" if live => match s.detail() {
-            Some("sink_above") => "OS output above 100%",
-            Some("other_sink") => "App on muted output",
-            Some("other_source") => "App on muted input",
-            _ if s.volume().is_some_and(|(_, muted)| muted)
-                && (s.input().is_some() || s.detail().is_none()) => "OS output muted",
-            Some("sink_partial") => "One OS output at 0%",
-            // Older owners report input state only in the header.
-            _ if s.input().is_some() => "Connected",
-            Some("source_unassigned") => "OS input unassigned",
-            Some("source_muted") => "OS input muted",
-            Some("source_zero") => "OS input at 0%",
-            Some("source_partial") => "One OS input at 0%",
-            _ => "Connected",
-        },
+        "ready" if live => "Connected",
         "observer" if live => "Connected · Read only",
         "ready" | "observer" => "Waiting for audio data",
         "finish" if !s.can_disconnect() => "Disconnect pending",
@@ -64,46 +50,100 @@ pub fn status(s: &Desktop, live: bool) -> &'static str {
     }
 }
 
-pub fn header(ui: &mut Ui, s: &Desktop, width: f32) {
+pub fn header(ui: &mut Ui, s: &Desktop) {
     let tint = if matches!(s.phase(), "ready" | "observer") { GREEN } else { DIM };
-    if matches!(s.phase(), "select" | "ready") {
-        let (input, output) = s.default_routes();
-        for (x, label_text, selected) in [(0.0, "OS input", input), (160.0, "OS output", output)] {
-            let x = width * 0.5 - 108.0 + x;
-            let (value, color) = match selected {
-                Some(true) => ("Apollo", GREEN),
-                Some(false) => ("Not selected", DIM),
-                None => ("—", DIM),
-            };
-            ui.fill(Rect::new(x, 20.0, 1.0, 38.0), LINE);
-            label(ui, Rect::new(x + 18.0, 14.0, 136.0, 23.0), label_text, 12.0, DIM, Align::Left);
-            label(ui, Rect::new(x + 18.0, 35.0, 136.0, 28.0), value, 16.0, color, Align::Left);
-        }
-    }
-    let right = width - 270.0;
-    if let Some(rate) = s.sample_rate() {
-        label(ui, Rect::new(right, 14.0, 242.0, 23.0),
-              &format!("{} kHz", rate as f64 / 1000.0), 12.0, DIM, Align::Right);
-    }
-    label(ui, Rect::new(right, 35.0, 242.0, 28.0), status(s, true), 16.0, tint, Align::Right);
+    let state = status(s, true);
+    let summary = match s.sample_rate() {
+        Some(rate) => format!("{state}   ·   {} kHz", rate as f64 / 1000.0),
+        None => state.into(),
+    };
+    label(ui, Rect::new(73.0, 42.0, 270.0, 21.0), &summary, 14.0, tint, Align::Left);
 }
 
-pub fn readout(ui: &mut Ui, s: &Desktop, hardware: &str) {
-    let mut r = Rect::new(358.0, 502.0, 394.0, 44.0);
-    if let Some(input) = s.input() {
-        let text = match input {
-            DesktopInput::Unassigned => "OS input unassigned".into(),
-            DesktopInput::Muted => "OS input muted".into(),
-            DesktopInput::Levels { left, right } => format!("OS input   L {left}%   R {right}%"),
-        };
-        r.h *= 0.5;
-        label(ui, r, &text, 14.0, TEXT, Align::Center);
-        r.y += r.h;
-    }
-    label(ui, r, hardware, 14.0, DIM, Align::Center);
+fn route(ui: &mut Ui, r: Rect, title: &str, selected: Option<bool>) {
+    let (value, tint) = match selected {
+        Some(true) => ("Apollo", GREEN),
+        Some(false) => ("Not selected", DIM),
+        None => ("—", DIM),
+    };
+    label(ui, r, title, 12.0, DIM, Align::Left);
+    label(ui, r, value, 14.0, tint, Align::Right);
 }
 
-pub fn transport(ui: &mut Ui, s: &Desktop, live: bool) {
+fn routing_issue(s: &Desktop) -> Option<&'static str> {
+    if s.phase() == "select" {
+        return Some(match s.routes() {
+            (false, false) => "System input and output unassigned",
+            (false, true) => "System input unassigned",
+            (true, false) => "System output unassigned",
+            (true, true) => match s.detail() {
+                Some("sink_above") => "System output above 100%",
+                Some("sink_muted") => "System output muted",
+                Some("source_muted") => "System input muted",
+                Some("sink_level") => "Recording mode requires system output at 100%",
+                Some("source_level") => "Recording mode requires system input at 100%",
+                _ => "System audio levels",
+            },
+        });
+    }
+    match s.detail() {
+        Some("other_sink") => Some("App on another output"),
+        Some("other_source") => Some("App on another input"),
+        Some("sink_above") => Some("OS output above 100%"),
+        // Legacy owners did not supply per-channel levels.
+        Some("sink_partial") if s.output_levels().is_none_or(|(l, r)| l == r) => Some("One OS output at 0%"),
+        _ if s.input().is_some() => None,
+        Some("source_unassigned") => Some("OS input unassigned"),
+        Some("source_muted") => Some("OS input muted"),
+        Some("source_zero") => Some("OS input at 0%"),
+        Some("source_partial") => Some("One OS input at 0%"),
+        _ => None,
+    }
+}
+
+/// Keep the OS routes and their software levels in one panel. Only the
+/// published default output accepts requests. MON and HP are independent.
+pub fn system_audio(ui: &mut Ui, s: &Desktop, width: f32, live: bool) {
+    if !matches!(s.phase(), "select" | "ready") { return; }
+    let x = width - 614.0;
+    let issue = routing_issue(s);
+    let (top, second) = if issue.is_some() { (6.0, 27.0) } else { (14.0, 39.0) };
+    ui.fill(Rect::new(x, 6.0, 586.0, 65.0), CARD);
+    let r = |dx, y, w| Rect::new(x + dx, y, w, 22.0);
+    let (input, output) = s.default_routes();
+    ui.fill(Rect::new(x + 195.0, top + 2.0, 1.0, second - top + 18.0), LINE);
+    route(ui, r(14.0, top, 167.0), "OS input", input);
+    route(ui, r(210.0, top, 182.0), "OS output", output);
+
+    let input_text = match s.input() {
+        Some(DesktopInput::Levels { left, right }) => format!("L {left}%     R {right}%"),
+        Some(DesktopInput::Muted) => "Muted".to_owned(),
+        _ => String::new(),
+    };
+    label(ui, r(14.0, second, 167.0), &input_text, 14.0, TEXT, Align::Left);
+    if let Some(reason) = issue {
+        label(ui, r(14.0, 48.0, 380.0), reason, 13.0, AMBER, Align::Left);
+    }
+    if s.phase() != "ready" || s.recording() || output != Some(true) { return; }
+    let Some((_, muted)) = s.volume() else { return };
+    if let Some((left, right)) = s.output_levels() {
+        let level = if left == right { format!("{left}%") } else { format!("L {left}% R {right}%") };
+        let level_row = r(210.0, second, 182.0);
+        label(ui, level_row, "Volume", 12.0, DIM, Align::Left);
+        label(ui, level_row, &level, 14.0, if muted { DIM } else { TEXT }, Align::Right);
+    }
+    // Mute stays available through a gap in panel telemetry. Unmuting
+    // and changing levels require live readback.
+    let key = |dx, w| Rect::new(x + dx, 20.0, w, 38.0);
+    if live && s.output_levels().is_some() {
+        button(ui, s, key(408.0, 37.0), "down", "−");
+        button(ui, s, key(450.0, 37.0), "up", "+");
+    }
+    let id = (live || !muted).then(|| desktop_action(s, if muted { "unmute" } else { "mute" }));
+    mute_button(ui, key(492.0, 80.0), 0.0, Some(muted), id);
+}
+
+pub fn transport(ui: &mut Ui, s: &Desktop) {
     let r = |x, w| Rect::new(x, 502.0, w, 44.0);
     if matches!(s.phase(), "finish" | "interrupt") {
         // This space is never used by volume, routing or connection buttons.
@@ -127,36 +167,9 @@ pub fn transport(ui: &mut Ui, s: &Desktop, live: bool) {
         }
         return;
     }
-    if s.phase() == "select" {
-        let routing = match s.routes() {
-            (false, false) => "System input and output unassigned",
-            (false, true) => "System input unassigned",
-            (true, false) => "System output unassigned",
-            (true, true) => match s.detail() {
-                Some("sink_above") => "System output above 100%",
-                Some("sink_muted") => "System output muted",
-                Some("source_muted") => "System input muted",
-                Some("sink_level") => "Recording mode requires system output at 100%",
-                Some("source_level") => "Recording mode requires system input at 100%",
-                _ => "System audio levels",
-            },
-        };
-        label(ui, r(28.0, 520.0), routing, 15.0, DIM, Align::Left);
-    } else if s.recording() && s.phase() == "ready" {
+    if s.recording() && s.phase() == "ready" {
         label(ui, r(28.0, 520.0), "Recording mode", 15.0, DIM, Align::Left);
-    } else if let Some((level, muted)) = s.volume().filter(|_| s.phase() == "ready") {
-        label(ui, Rect::new(28.0, 500.0, 132.0, 22.0), "OS output volume", 12.0, DIM, Align::Left);
-        label(ui, Rect::new(28.0, 522.0, 132.0, 25.0), &format!("{level}%"), 17.0, TEXT, Align::Left);
-        // Desktop mute is independent of panel telemetry. Allow silencing
-        // during a gap without offering a level increase or unmute.
-        if live {
-            button(ui, s, r(163.0, 41.0), "down", "−");
-            button(ui, s, r(209.0, 41.0), "up", "+");
-        }
-        let id = (live || !muted).then(|| desktop_action(s, if muted { "unmute" } else { "mute" }));
-        mute_button(ui, r(255.0, 93.0), 0.0, Some(muted), id);
     }
-
     if matches!(s.phase(), "ready" | "select") {
         button(ui, s, r(761.0, 171.0), "stop", "Disconnect");
     }

@@ -25,7 +25,6 @@ const CARD: Rgba = Rgba::rgb8(29, 36, 44);
 const LINE: Rgba = Rgba::rgb8(54, 65, 77);
 const TEXT: Rgba = Rgba::rgb8(238, 242, 245);
 const DIM: Rgba = Rgba::rgb8(160, 176, 190);
-const BLUE: Rgba = Rgba::rgb8(118, 195, 255);
 const GREEN: Rgba = Rgba::rgb8(97, 227, 181);
 const AMBER: Rgba = Rgba::rgb8(255, 202, 109);
 const RED: Rgba = Rgba::rgb8(255, 123, 123);
@@ -109,16 +108,6 @@ fn meter(ui: &mut Ui, area: Rect, r: MeterReading) {
           if r.clip { RED } else { TEXT }, Align::Right);
 }
 
-// The renderer rounds each edge to a pixel. At half scale a one-point
-// outline can disappear, taking the only cue that a control is enabled.
-fn control_face(ui: &mut Ui, r: Rect, enabled: bool, fill: Rgba) -> Rect {
-    let edge = if enabled { 2.0 } else { 1.0 };
-    let inner = r.inset(edge, edge, edge, edge);
-    ui.fill(r, if enabled { BLUE } else { LINE });
-    ui.fill(inner, fill);
-    inner
-}
-
 // Keep the full row as the pointer and keyboard target, including any
 // caption to the left. Only a confirmed state can name the next action.
 fn mute_button(ui: &mut Ui, row: Rect, caption_width: f32, muted: Option<bool>, id: Option<rack::ControlId>) {
@@ -132,39 +121,23 @@ fn mute_button(ui: &mut Ui, row: Rect, caption_width: f32, muted: Option<bool>, 
     } else {
         ("MUTE", BASE, if id.is_some() { TEXT } else { DIM })
     };
-    control_face(ui, button, id.is_some(), fill);
+    ui.fill(button, if !muted && id.is_some() { LINE } else { fill });
     label(ui, button, title, 12.0, text, Align::Center);
     if let Some(id) = id { ui.hit(row, id, HitKind::Tap); }
 }
 
-// Only controls carrying an owner-issued action get a blue outline and a hit.
-// State always follows live readback, including while a request is pending.
-fn switch_face(ui: &mut Ui, r: Rect, state: Option<bool>, on: Rgba, enabled: bool) -> (&'static str, Rgba) {
-    let (value, tint) = match state {
-        Some(true) => ("ON", on),
-        Some(false) => ("OFF", DIM),
-        None => ("—", DIM),
-    };
-    let inner = control_face(ui, r, enabled, BASE);
-    if state == Some(true) {
-        ui.fill(inner, on.with_alpha(0.13));
-    }
-    (value, tint)
-}
-
+// Only a confirmed true state gets the active fill. Missing readback
+// must stay distinct from a confirmed inactive switch.
 fn switch(ui: &mut Ui, r: Rect, name: &str, state: Option<bool>, on: Rgba, id: Option<rack::ControlId>) {
-    let (value, tint) = switch_face(ui, r, state, on, id.is_some());
-    label(ui, Rect::new(r.x + 7.0, r.y, r.w - 14.0, r.h), name, 13.0, TEXT, Align::Left);
-    label(ui, Rect::new(r.x, r.y, r.w - 7.0, r.h), value, 11.0, tint, Align::Right);
-    if let Some(id) = id { ui.hit(r, id, HitKind::Tap); }
-}
-
-// LINE and HI-Z can still report the stored microphone settings.
-fn mic_flag(ui: &mut Ui, r: Rect, name: &str, state: Option<bool>, on: Rgba) {
-    let (value, tint) = switch_face(ui, r, state, on, false);
-    let text = r.inset(4.0, 0.0, 4.0, 0.0);
-    ui.text(name, Ui::plain_style("DejaVu Sans", 11.0, false, TEXT), text, Align::Left);
-    label(ui, text, value, 11.0, tint, Align::Right);
+    let (fill, tint) = match state {
+        Some(true) => (on, BASE),
+        Some(false) if id.is_some() => (LINE, TEXT),
+        _ => (BASE, DIM),
+    };
+    ui.fill(r, fill);
+    let unknown = format!("{name}  —");
+    label(ui, r, if state.is_some() { name } else { &unknown }, 13.0, tint, Align::Center);
+    if let (Some(id), Some(_)) = (id, state) { ui.hit(r, id, HitKind::Tap); }
 }
 
 fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
@@ -186,7 +159,7 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     if hiz.as_ref().is_some_and(|path| mixer.panel_reports(path)) || mixer.panel_reports(&strip.io_type_path()) {
         let selector = Rect::new(x + 92.0, 88.0, w - 92.0, 32.0);
         if let Some(id) = mixer.panel_control(PanelControl::MicLine(index)) {
-            control_face(ui, selector, true, BASE);
+            ui.fill(selector, LINE);
             ui.hit(selector, id, HitKind::Tap);
         }
         label(ui, selector, &source, 16.0, TEXT, Align::Center);
@@ -204,20 +177,15 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     }
     let cell = |i, j| Rect::new(x + 98.0 * i as f32, 277.0 + 43.0 * j as f32,
                                  if i == 0 { 92.0 } else { 80.0 }, 36.0);
+    if mixer.panel_reports(&strip.stereo()) {
+        switch(ui, cell(0, 0), "Stereo link", flag(&strip.stereo()), GREEN,
+               strip.preamp.as_ref().and_then(|_| mixer.panel_control(PanelControl::Link)));
+    }
     if let Some(p) = &strip.preamp {
-        if mixer.panel_reports(&p.phantom()) {
-            if source == "MIC" {
-                switch(ui, cell(0, 0), "48 V", flag(&p.phantom()), AMBER, None);
-            } else {
-                mic_flag(ui, cell(0, 0), "Mic 48 V", flag(&p.phantom()), AMBER);
-            }
-        }
         if mixer.panel_reports(&p.pad()) {
-            if source == "MIC" {
-                switch(ui, cell(1, 0), "Pad", flag(&p.pad()), GREEN, mixer.panel_control(PanelControl::MicPad(index)));
-            } else {
-                mic_flag(ui, cell(1, 0), "Mic pad", flag(&p.pad()), GREEN);
-            }
+            let mic = source == "MIC";
+            let pad = mic.then(|| mixer.panel_control(PanelControl::MicPad(index))).flatten();
+            switch(ui, cell(1, 0), if mic { "Pad" } else { "Mic pad" }, flag(&p.pad()), GREEN, pad);
         }
         if mixer.panel_reports(&p.low_cut()) {
             switch(ui, cell(0, 1), "Low cut", flag(&p.low_cut()), GREEN, mixer.panel_control(PanelControl::LowCut(index)));
@@ -225,10 +193,10 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         if mixer.panel_reports(&p.phase()) {
             switch(ui, cell(1, 1), "Ø Inv", flag(&p.phase()), GREEN, mixer.panel_control(PanelControl::Phase(index)));
         }
-    }
-    if mixer.panel_reports(&strip.stereo()) {
-        switch(ui, Rect::new(x, 363.0, w, 36.0), "Stereo link", flag(&strip.stereo()), GREEN,
-               strip.preamp.as_ref().and_then(|_| mixer.panel_control(PanelControl::Link)));
+        // Stored phantom state remains visible when the source is LINE or HI-Z.
+        if mixer.panel_reports(&p.phantom()) {
+            switch(ui, Rect::new(x, 363.0, w, 36.0), "48V", flag(&p.phantom()), AMBER, None);
+        }
     }
     if !mixer.panel_reports(&format!("{}/DirectMonitor", strip.base)) { return; }
     if let Some((monitor, muted)) = mixer.panel_input_mix(index) {
@@ -252,7 +220,6 @@ fn strips<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &EngineMixe
     let focus_path = "/devices/0/FrontPanelFocus";
     let focus = mixer.panel_value(focus_path).and_then(Value::as_str);
     let selected = |base: &str| mixer.panel_value(&format!("{base}/SelectedOnFront")).and_then(Value::as_bool) == Some(true);
-    let mut target = None;
     meters.begin(std::time::Instant::now());
     let mut x = (layout(panel).width - body_width(panel)) * 0.5;
     for strip in &panel.inputs {
@@ -262,7 +229,6 @@ fn strips<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &EngineMixe
         } else {
             selected(&strip.base)
         };
-        if active { target = Some(format!("Input {n}")); }
         input(ui, bars.as_deref_mut(), mixer, strip, x + 14.0, active, meters);
         x += INPUT_WIDTH;
     }
@@ -274,16 +240,6 @@ fn strips<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &EngineMixe
         (Some("headphone"), Some(PanelControl::Headphones(_))) | (None, _) => selected(&out.base),
         _ => false,
     });
-    if let Some(out) = output { target = Some(outputs::title(out, headphones)); }
-    if mixer.panel_reports(focus_path) || target.is_some() {
-        let target = target.as_deref().unwrap_or("—");
-        let (r, align) = if mixer.desktop().is_some() {
-            (Rect::new(73.0, 42.0, 290.0, 21.0), Align::Left)
-        } else {
-            (Rect::new(414.0, 22.0, 226.0, 34.0), Align::Center)
-        };
-        label(ui, r, &format!("Hardware knob   {target}"), 14.0, DIM, align);
-    }
     outputs::draw(ui, bars, mixer, panel, x, output.map(|o| o.base.as_str()), meters);
 }
 
@@ -312,7 +268,8 @@ pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         label(ui, Rect::new(28.0, 299.0, width - 56.0, 45.0), state, 23.0, TEXT, Align::Center);
         if let Some(s) = session {
             // Keep mute and orderly shutdown available during a session interruption.
-            desktop::transport(ui, s, false);
+            desktop::system_audio(ui, s, width, false);
+            desktop::transport(ui, s);
         }
         return;
     }
@@ -323,7 +280,8 @@ pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
                     else { Rect::new(73.0, 19.0, 340.0, 40.0) };
     label(ui, name_rect, name, 23.0, TEXT, Align::Left);
     if let Some(s) = session {
-        desktop::header(ui, s, width);
+        desktop::header(ui, s);
+        desktop::system_audio(ui, s, width, true);
     } else {
         label(ui, Rect::new(width - 276.0, 22.0, 246.0, 34.0),
               if mixer.panel_runtime() { "LIVE    /    LOCAL" }
@@ -332,9 +290,10 @@ pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     }
     strips(ui, bars, mixer, panel, meters);
     if let Some(session) = mixer.desktop() {
-        desktop::transport(ui, session, true);
+        desktop::transport(ui, session);
         if session.phase() == "ready" && !session.recording() {
-            desktop::readout(ui, session, control.unwrap_or("Hardware read only"));
+            label(ui, Rect::new(28.0, 502.0, 690.0, 44.0), control.unwrap_or("Hardware read only"),
+                  14.0, DIM, Align::Left);
         }
     } else if let Some(status) = control {
         label(ui, Rect::new(28.0, 508.0, 548.0, 32.0), status, 15.0, TEXT, Align::Left);
@@ -446,9 +405,9 @@ mod tests {
             for n in indices { assert!(titles.contains(&format!("INPUT  {}", n + 1).as_str())); }
             assert_eq!(titles.contains(&"MONITOR  L / R"), monitor);
             assert_eq!(titles.contains(&"HEADPHONES 2"), headphones == 2);
-            assert_eq!(titles.contains(&"Low cut"), indices.contains(&4));
+            assert_eq!(titles.contains(&"Low cut  —"), indices.contains(&4));
             for absent in ["Ø Inv", "Stereo link", "Talkback", "Dim", "Mono", "Speakers / ALT"] {
-                assert!(!titles.contains(&absent));
+                assert!(!titles.iter().any(|title| title.starts_with(absent)));
             }
             if indices.len() == 2 {
                 assert_eq!(width, 960.0);

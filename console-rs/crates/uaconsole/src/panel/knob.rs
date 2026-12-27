@@ -10,7 +10,7 @@ fn face(size: u32, position: Option<f64>, focus: bool, enabled: bool, muted: boo
     let sweep = 0.75 * PI;
     let stop = (2.0 * position.unwrap_or(0.0) as f32 - 1.0) * sweep;
     let (sin, cos) = stop.sin_cos();
-    let accent = if muted { RED } else if focus { GREEN } else if enabled { BLUE } else { DIM };
+    let accent = if muted { RED } else if focus { GREEN } else if enabled { TEXT } else { DIM };
     let mut rgba = Vec::with_capacity((n * n * 4) as usize);
     for row in 0..n {
         let y = (row as f32 + 0.5) / r - 1.0;
@@ -24,7 +24,7 @@ fn face(size: u32, position: Option<f64>, focus: bool, enabled: bool, muted: boo
                 if position.is_some() && along > 0.56 && across.abs() < 0.032 {
                     TEXT
                 } else if radius > 0.75 {
-                    if enabled { BLUE } else { LINE }
+                    LINE
                 } else {
                     let light = (12.0 - 11.0 * y) as u8;
                     Rgba::rgb8(17 + light, 24 + light, 33 + light)
@@ -67,34 +67,12 @@ pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect
         ui.image(&key, r, None, None, 1.0);
     }
     let value = db.map_or_else(|| "—".into(), |db| readout(kind, db));
-    let inactive = if action.is_none() { mixer.panel_inactive_caption(kind) } else { None };
-    let secondary = if let Some(target) = preview {
-        Some((format!("Target {}", readout(kind, target)), AMBER))
-    } else if let Some(caption) = inactive {
-        Some((caption.into(), DIM))
-    } else if let PanelControl::Gain(i) = kind {
-        Some(match mixer.panel_gain_limit(i) {
-            Some(max) => (format!("Max {max} dB"), BLUE),
-            None => ("GAIN".to_owned(), DIM),
-        })
-    } else if kind == PanelControl::Level && mixer.panel_monitor_lower_only() {
-        Some(("Lower only".into(), BLUE))
-    } else if matches!(kind, PanelControl::Headphones(_)) && db.is_some() {
-        Some(if action.is_none() {
-            ("Read only".into(), DIM)
-        } else if let Some(limit) = mixer.panel_hp_raise_limit_db() {
-            (format!("Up to {}", tapers::format_monitor_db(limit)), BLUE)
-        } else {
-            ("Lower only".into(), BLUE)
-        })
-    } else {
-        None
-    };
+    let secondary = preview.map(|target| format!("Target {}", readout(kind, target)));
     let y = r.y + r.h * 0.5;
     let text = Rect::new(r.x, y - if secondary.is_some() { 22.0 } else { 13.0 }, r.w, 26.0);
     label(ui, text, &value, if input { 15.0 } else { 16.0 }, TEXT, Align::Center);
-    if let Some((caption, tint)) = secondary {
-        label(ui, Rect::new(r.x, y + 3.0, r.w, 19.0), &caption, 10.0, tint, Align::Center);
+    if let Some(caption) = secondary {
+        label(ui, Rect::new(r.x, y + 3.0, r.w, 19.0), &caption, 10.0, AMBER, Align::Center);
     }
     if let (Some(id), Some(db)) = (action, db) {
         let (value, steps) = kind.encoder(db);
