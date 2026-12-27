@@ -110,6 +110,7 @@ pub struct App {
     cursor: (f64, f64),
     panel_cursor: CursorIcon,
     panel_keyboard: crate::panel::Keyboard,
+    panel_meters: crate::panel::Meters,
     /// Middle-button drag pans.
     panning: bool,
     mods: ModifiersState,
@@ -222,7 +223,8 @@ impl App {
         if let Some(name) = &opts.open {
             mixer.open_named(name);
         }
-        let frame = build_frame(&assets, &*model, &mixer, &mut overlays, area, None);
+        let mut panel_meters = Default::default();
+        let frame = build_frame(&assets, &*model, &mixer, &mut overlays, area, None, &mut panel_meters);
         Self {
             assets,
             source: opts.source,
@@ -242,6 +244,7 @@ impl App {
             cursor: (0.0, 0.0),
             panel_cursor: CursorIcon::Default,
             panel_keyboard: Default::default(),
+            panel_meters,
             panning: false,
             mods: ModifiersState::empty(),
             overlays,
@@ -403,6 +406,7 @@ impl App {
             &mut self.overlays,
             area,
             hud,
+            &mut self.panel_meters,
         );
         if matches!(self.source, ModelSource::Panel(..)) {
             if !crate::panel::observer(&*self.model).is_some_and(|m| m.panel_live()) {

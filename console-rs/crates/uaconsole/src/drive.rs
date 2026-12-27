@@ -63,6 +63,7 @@ pub struct Driver {
     overlays: OverlayStack,
     interaction: Interaction,
     panel_keyboard: crate::panel::Keyboard,
+    panel_meters: crate::panel::Meters,
     frame: Frame,
     cursor: (f32, f32),
     deferred_tap: Option<Hit>,
@@ -102,7 +103,9 @@ impl Driver {
     pub fn new(assets: Assets, model: Box<dyn MixerModel>, scale: f32) -> Self {
         let mut overlays = crate::panel::overlays(&assets, &*model);
         let mixer = ViewState { window: Some((1920.0, 1050.0)), menu_bar: true, ..ViewState::default() };
-        let frame = build_frame(&assets, &*model, &mixer, &mut overlays, Rect::new(0.0, 0.0, 1.0, 1.0), None);
+        let mut panel_meters = Default::default();
+        let frame = build_frame(&assets, &*model, &mixer, &mut overlays,
+                                Rect::new(0.0, 0.0, 1.0, 1.0), None, &mut panel_meters);
         let mut d = Self {
             assets,
             model,
@@ -110,6 +113,7 @@ impl Driver {
             overlays,
             interaction: Interaction::default(),
             panel_keyboard: Default::default(),
+            panel_meters,
             frame,
             cursor: (0.0, 0.0),
             deferred_tap: None,
@@ -126,7 +130,8 @@ impl Driver {
     fn rebuild(&mut self) {
         let (w, h) = layout_for(&*self.model, &self.mixer).size();
         self.overlays.sync(&mut *self.model);
-        self.frame = build_frame(&self.assets, &*self.model, &self.mixer, &mut self.overlays, Rect::new(0.0, 0.0, w, h), None);
+        self.frame = build_frame(&self.assets, &*self.model, &self.mixer, &mut self.overlays,
+                                 Rect::new(0.0, 0.0, w, h), None, &mut self.panel_meters);
         if let Some(panel) = crate::panel::observer(&*self.model) {
             if !panel.panel_live() { self.panel_keyboard.clear(); }
             self.panel_keyboard.draw(&self.frame.hits, &mut self.frame.list);

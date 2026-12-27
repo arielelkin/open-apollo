@@ -45,10 +45,11 @@ pub fn build_frame(
     overlays: &mut OverlayStack,
     area: Rect,
     hud: Option<Hud>,
+    panel_meters: &mut crate::panel::Meters,
 ) -> Frame {
     let mut ui = Ui::new(assets);
     let layout = if let Some(observer) = crate::panel::observer(model) {
-        crate::panel::draw(&mut ui, observer);
+        crate::panel::draw(&mut ui, observer, panel_meters);
         crate::panel::layout()
     } else {
         let layout = build_window_with(&mut ui, model, view);

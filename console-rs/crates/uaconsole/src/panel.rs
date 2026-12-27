@@ -5,13 +5,15 @@ use std::sync::Arc;
 use engine_model::{EngineMixer, PanelControl};
 use houston::{Appearance, ImageCache, Rect, Resources, Rgba};
 use rack::{Align, Assets, HitKind, MixerModel, Ui, ViewState, WindowLayout};
-use ua_engine::{MeterPaths, MeterReading, Store, Value, tapers};
+use ua_engine::{MeterReading, Value, tapers};
 
 use crate::overlay::{OverlayStack, PlaceholderHook};
 mod desktop;
 mod keyboard;
 mod knob;
+mod meters;
 pub use keyboard::Keyboard;
+pub use meters::Meters;
 
 const WIDTH: f32 = 960.0;
 const HEIGHT: f32 = 570.0;
@@ -67,8 +69,7 @@ fn label(ui: &mut Ui, r: Rect, text: &str, size: f32, color: Rgba, align: Align)
     ui.text(text, style, r, align);
 }
 
-fn meter(ui: &mut Ui, x: f32, y: f32, w: f32, store: &Store, path: Option<&MeterPaths>) {
-    let r = path.map_or(MeterReading::SILENT, |m| store.meters().reading(&m.base));
+fn meter(ui: &mut Ui, x: f32, y: f32, w: f32, r: MeterReading) {
     // The observer also clears missing readings to the meter floor.
     // Avoid claiming that a missing reading proves silence.
     let text = if r.clip {
@@ -129,7 +130,7 @@ fn mic_flag(ui: &mut Ui, r: Rect, name: &str, state: Option<bool>, on: Rgba) {
     label(ui, text, value, 11.0, tint, Align::Right);
 }
 
-fn input(ui: &mut Ui, mixer: &EngineMixer, index: usize, x: f32, focus: bool) {
+fn input(ui: &mut Ui, mixer: &EngineMixer, index: usize, x: f32, focus: bool, meters: &mut Meters) {
     let store = mixer.store();
     let w = 178.0;
     ui.fill(Rect::new(x - 14.0, 78.0, w + 28.0, 406.0), CARD);
@@ -138,6 +139,7 @@ fn input(ui: &mut Ui, mixer: &EngineMixer, index: usize, x: f32, focus: bool) {
     label(ui, Rect::new(x, 92.0, w, 24.0), &title, 12.0, if focus { GREEN } else { DIM }, Align::Left);
     let channel = store.topology().all_inputs.iter().find(|s| s.index == index);
     let Some((strip, p)) = channel.and_then(|s| Some((s, s.preamp.as_ref()?))) else {
+        meters.read(index, store, None);
         label(ui, Rect::new(x, 155.0, w, 34.0), "Unavailable", 17.0, DIM, Align::Left);
         return;
     };
@@ -155,7 +157,7 @@ fn input(ui: &mut Ui, mixer: &EngineMixer, index: usize, x: f32, focus: bool) {
     label(ui, selector, &source, 16.0, TEXT, Align::Center);
     let gain = mixer.panel_value(&p.gain_db()).and_then(Value::as_f64);
     knob::draw(ui, mixer, PanelControl::Gain(index), Rect::new(x + 33.0, 120.0, 112.0, 112.0), gain, focus);
-    meter(ui, x, 239.0, w, store, strip.meters.first());
+    meter(ui, x, 239.0, w, meters.read(index, store, strip.meters.first()));
     let state = |path: String| mixer.panel_value(&path).and_then(Value::as_bool);
     let cell = |i, j| Rect::new(x + 98.0 * i as f32, 277.0 + 43.0 * j as f32,
                                  if i == 0 { 92.0 } else { 80.0 }, 36.0);
@@ -197,7 +199,7 @@ fn mark(ui: &mut Ui, x: f32, y: f32, scale: f32, color: Rgba) {
     }
 }
 
-pub fn draw(ui: &mut Ui, mixer: &EngineMixer) {
+pub fn draw(ui: &mut Ui, mixer: &EngineMixer, meters: &mut Meters) {
     ui.fill(Rect::new(0.0, 0.0, WIDTH, HEIGHT), BASE);
     let store = mixer.store();
     let mon = mixer.monitor();
@@ -208,6 +210,7 @@ pub fn draw(ui: &mut Ui, mixer: &EngineMixer) {
         && mixer.panel_live() && !mon.readout.is_empty() && mon.readout != "OFFLINE";
     let control = mixer.panel_monitor_status();
     if !live {
+        *meters = Meters::default();
         let state = session.map(|s| desktop::status(s, false))
             .or(control).unwrap_or("No Apollo connected");
         mark(ui, WIDTH * 0.5 - 27.0, 241.0, 2.0, GREEN);
@@ -239,13 +242,18 @@ pub fn draw(ui: &mut Ui, mixer: &EngineMixer) {
         _ => "—",
     };
     label(ui, Rect::new(414.0, 22.0, 226.0, 34.0), &format!("Hardware knob   {target}"), 14.0, DIM, Align::Center);
-    input(ui, mixer, 0, 42.0, focus == Some("input1"));
-    input(ui, mixer, 1, 262.0, focus == Some("input2"));
+    meters.begin(std::time::Instant::now());
+    input(ui, mixer, 0, 42.0, focus == Some("input1"), meters);
+    input(ui, mixer, 1, 262.0, focus == Some("input2"), meters);
     ui.fill(Rect::new(468.0, 78.0, 464.0, 406.0), CARD);
     let hp = store.topology().headphones.first()
         .and_then(|h| mixer.panel_value(&format!("{}/CRMonitorLevel", h.base)))
         .and_then(Value::as_f64);
-    let Some(output) = &store.topology().monitor else { return };
+    let Some(output) = &store.topology().monitor else {
+        meters.read(2, store, None);
+        meters.read(3, store, None);
+        return;
+    };
     let level = mixer.panel_value(&output.level_db()).and_then(Value::as_f64);
     for (x, title, kind, db, selected) in [
         (468.0, "MONITOR  L / R", PanelControl::Level, level, focus == Some("monitor")),
@@ -260,7 +268,7 @@ pub fn draw(ui: &mut Ui, mixer: &EngineMixer) {
     for (i, side) in ["L", "R"].iter().enumerate() {
         let y = 273.0 + i as f32 * 33.0;
         label(ui, Rect::new(490.0, y, 25.0, 24.0), side, 12.0, DIM, Align::Left);
-        meter(ui, 516.0, y, 394.0, store, output.meters.get(i));
+        meter(ui, 516.0, y, 394.0, meters.read(i + 2, store, output.meters.get(i)));
     }
     let muted = if mon.mute { "MON MUTED" } else { "MON UNMUTED" };
     let mute = Rect::new(490.0, 350.0, 137.0, 49.0);

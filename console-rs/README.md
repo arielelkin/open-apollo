@@ -46,7 +46,10 @@ link. On LINE and Hi-Z, **Mic 48 V** and **Mic pad** display the stored
 microphone settings. The output section shows monitor and headphone level,
 monitor mute, dim, mono, talkback and speaker selection. The L/R meters
 measure the monitor path in dBFS. A dash means a reading is unavailable
-or a meter is at its floor.
+or a meter is at its floor. Console groups small fluctuations below
+−54 dBFS into 250 ms display updates. Signal onset, 6 dB changes, clips
+and missing readings still appear on the next panel refresh. This only
+affects the display. Meter acquisition and recording run continuously.
 
 Each input's **Monitor** button shows its direct send to MON L/R. **OFF**
 means that send is at zero. **ON** means it is centered. Direct monitoring
