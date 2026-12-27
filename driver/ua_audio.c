@@ -8912,8 +8912,14 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 	snd_iprintf(buf, "temperature_raw\t%u\n", UA_RB_TEMPERATURE(rb[17]));
 	snd_iprintf(buf, "analog_board_id\t%u\n", UA_RB_BOARD_ID(rb[33]));
 	if (ua->mkii_test && (mkii_capture_once || ua_mkii_duplex || ua_mkii_panel_test)) {
+		const struct ua_mkii_source_failure *f = &controls.source_failure;
 		int i;
 
+		if (f->reason)
+			snd_iprintf(buf, "source failure %s generation %llu seq_wr %u input %u line %u "
+				    "moved %u error %d xor0 %08x xor2 %08x xor3 %08x xor6 %08x\n",
+				    f->reason, f->generation, f->seq_wr, f->input, f->line,
+				    f->moved, f->error, f->xor0, f->xor2, f->xor3, f->xor6);
 		if (rb[38] == U32_MAX || rb[39] == U32_MAX ||
 		    rb[0] == U32_MAX || rb[2] == U32_MAX ||
 		    rb[3] == U32_MAX || rb[6] == U32_MAX) {

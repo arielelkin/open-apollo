@@ -27,9 +27,14 @@ def test_monitor_sequence():
         csrc.source('ua_mkii_panel.h'),
         csrc.source('ua_mkii_monitor.h'),
         csrc.source('ua_mkii_controls.h'),
+        csrc.extract(csrc.source('ua_audio.c'), 'static void ua_mixer_state_proc_read('),
     ]
-    csrc.build_and_run(body.replace('/* definitions */', '\n'.join(pieces))
-                       .replace('/* implementation */', '\n'.join(functions)))
+    output = csrc.build_and_run(body.replace('/* definitions */', '\n'.join(pieces))
+                                .replace('/* implementation */', '\n'.join(functions)))
+    row = ('source failure fields generation 8 seq_wr 12 input 2 line 1 moved 1 error 0 '
+           'xor0 00100040 xor2 00200000 xor3 00400000 xor6 00800000')
+    assert [line for line in output.splitlines() if line.startswith('source failure')] == [row, row]
+    assert row + '\ninvalid mixer readback\n' in output
 
 
 def test_duplex_monitor_gate_lifetime():

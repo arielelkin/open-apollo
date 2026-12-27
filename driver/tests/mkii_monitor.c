@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Host stand-ins. Exercise the driver's own guard, mailbox and state machine. */
 #include <assert.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -13,7 +14,7 @@ typedef uint32_t u32;
 #define ua_mixer_kind(ua) (assert((ua)->mkii_test), 8)
 #define ua_kind_max_arm_ch(k) (assert((k) == 8), 1)
 #define ua_kind_allows(k, v) false
-typedef uint64_t u64;
+typedef unsigned long long u64;
 #define U32_MAX UINT32_MAX
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define NSEC_PER_SEC 1000000000ULL
@@ -36,6 +37,7 @@ typedef uint64_t u64;
 #define msecs_to_jiffies(n) (n)
 #define time_after_eq(a, b) ((a) >= (b))
 #define UA_MIXER_BATCH_COUNT 38
+#define UA_MIXER_RB_WORDS 40
 #define UA_REG_MIXER_SEQ_WR 0
 #define UA_REG_MIXER_SEQ_RD 1
 #define UA_DIR_PLAY 1
@@ -73,6 +75,9 @@ struct ua_device {
 };
 
 static struct ua_device unit;
+struct snd_info_entry { struct ua_device *private_data; };
+struct snd_info_buffer { int unused; };
+#define snd_iprintf(b, ...) ((void)(b), printf(__VA_ARGS__))
 static unsigned int mkii_controls;
 static bool mkii_source_switch;
 static bool mkii_mic_controls;
@@ -95,6 +100,7 @@ static enum fault {
 	FOCUS_BLIP, SELECT_AFTER, SOURCE_AFTER, HP_BLIP,
 	CLAIM_CUSTOM1, CLAIM_UNISON2, CLAIM_AFTER, CLAIM_BLIP,
 	SOURCE_BEFORE, GAIN_BLIP, CLAIM_WAIT, CLAIM_ACK_WAIT,
+	BAD_STATUS, STALE_SAMPLE, PANEL_BLIP,
 } fault;
 
 static u64 ktime_get_boottime_ns(void) { return now; }
@@ -262,6 +268,15 @@ static void msleep(int ms)
 		assert(ua_mkii_monitor_request(u, 1, now + NSEC_PER_SEC) == -EALREADY);
 	if (fault == FROZEN || (fault == FROZEN_ACK && writes))
 		return;
+	if (fault == BAD_STATUS && writes) {
+		/* A failed status read does not advance the cached generation. */
+		mutex_lock(&u->lock);
+		ua_mkii_monitor_readback(u, 0);
+		mutex_unlock(&u->lock);
+		return;
+	}
+	if (fault == STALE_SAMPLE && writes)
+		now += 200 * NSEC_PER_MSEC;
 	if (fault == CLAIM_WAIT || fault == CLAIM_ACK_WAIT) {
 		/* A claim lasts just one wake, between two serviced samples. */
 		u->audio.preamp[1].custom = ticks == (fault == CLAIM_WAIT ? 1 : 2);
@@ -326,6 +341,23 @@ static void msleep(int ms)
 		*rb ^= BIT(8);
 		u->mixer_rb_generation++;
 		fault = OK;
+	}
+	if (fault == PANEL_BLIP && ticks == 4) {
+		/* After an exact target, change unreported bits for one
+		 * serviced sample. Restore them before the waiter wakes.
+		 */
+		u32 *page = u->mixer_rb_data;
+
+		page[0] ^= BIT(20);
+		page[2] ^= BIT(21);
+		page[3] ^= BIT(22);
+		page[6] ^= BIT(23);
+		ua_mkii_monitor_readback(u, now);
+		page[0] ^= BIT(20);
+		page[2] ^= BIT(21);
+		page[3] ^= BIT(22);
+		page[6] ^= BIT(23);
+		u->mixer_rb_generation++;
 	}
 	if (fault == CLAIM_BLIP && writes) {
 		u->audio.preamp[1].unison_owned = true;
@@ -909,6 +941,7 @@ static void source_ack(unsigned int mode)
 			assert(ticks == flags_at + 1 && writes == 6 && !sends);
 			assert(last_mask == BIT(6 * ch));
 			assert(s->published == 1 && s->verified == 1 && !s->invalid);
+			assert(!s->source_failure.reason);
 			assert(UA_RB_PREAMP_MICLINE(rb[0], ch) == (u32)line);
 		}
 	}
@@ -922,6 +955,11 @@ static void source_ack(unsigned int mode)
 		assert(change(UA_MKII_MICLINE1, 0) == -EIO && s->invalid);
 		assert(s->published == 1 && !s->verified && change(UA_MKII_MICLINE1, 0));
 		assert(ticks == failures[i].rejected && writes == 6 && !sends);
+		if (mode == 2)
+			assert(!s->source_failure.reason);
+		else if (fault == REVERSE_FLAGS)
+			assert(!strcmp(s->source_failure.reason, "reversal") &&
+			       s->source_failure.moved && !s->source_failure.xor0);
 	}
 
 	if (mode != 2)
@@ -1022,6 +1060,7 @@ static void desktop_source(void)
 		fault = before[i];
 		assert(change(UA_MKII_MICLINE1, 0) == -ESTALE);
 		assert(!writes && !sends && !s->attempted && !s->invalid);
+		assert(!s->source_failure.reason);
 	}
 	for (unsigned int i = 0; i < ARRAY_SIZE(after); i++) {
 		source_runtime(3);
@@ -1030,6 +1069,47 @@ static void desktop_source(void)
 		assert(s->published == 1 && !s->verified && change(UA_MKII_MICLINE1, 1) == -EIO);
 		assert(writes == 6 && !sends);
 	}
+}
+
+static void source_failure(void)
+{
+	const struct ua_mkii_source_failure *f = &unit.mkii_monitor.source_failure;
+	struct snd_info_entry entry = { &unit };
+	const struct {
+		enum fault fault;
+		const char *reason;
+		int error;
+	} cases[] = {
+		{ BAD_STATUS, "status", 0 }, { BAD_AFTER, "words", 0 },
+		{ HP_BLIP, "eligibility", 0 }, { STALE_SAMPLE, "stale", 0 },
+		{ FROZEN_ACK, "stale", -ETIMEDOUT }, { DROP_WRITE, "waiter", -ETIMEDOUT },
+		{ BUSY_AGAIN, "waiter", -EAGAIN }, { UNEXPECTED_SEQ, "waiter", -ESTALE },
+	};
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		source_runtime(3);
+		fault = cases[i].fault;
+		assert(change(UA_MKII_MICLINE1, 0) == -EIO && unit.mkii_monitor.invalid);
+		assert(!strcmp(f->reason, cases[i].reason) && f->error == cases[i].error);
+		assert(f->input == 1 && !f->line);
+		if (cases[i].fault == BAD_STATUS)
+			assert(f->generation == 4 && f->seq_wr == 11);
+		if (cases[i].fault == HP_BLIP)
+			assert(f->generation == 5 && f->xor2 == BIT(8));
+	}
+
+	source_runtime(3);
+	unit.mixer_rb_data[0] &= ~BIT(6);
+	readback();
+	ua_mixer_state_proc_read(&entry, NULL);
+	fault = PANEL_BLIP;
+	assert(change(UA_MKII_MICLINE2, 1) == -EIO && writes == 6 && !sends);
+	assert(unit.mkii_monitor.invalid && unit.mixer_rb_generation == 9);
+	readback();
+	ua_mixer_state_proc_read(&entry, NULL);
+	unit.mixer_rb_data[38] = U32_MAX;
+	readback();
+	ua_mixer_state_proc_read(&entry, NULL);
 }
 
 static void panel_hp(u32 hp)
@@ -1779,8 +1859,10 @@ static void desktop_races(void)
 	fault = HP_BLIP;
 	assert(change(UA_MKII_HP, 170) == -EIO && s->invalid && !s->verified);
 	runtime(3);
+	mkii_source_switch = true;
 	fault = DROP_WRITE;
 	assert(change(UA_MKII_LEVEL, 192) == -EIO && s->invalid && !s->verified);
+	assert(s->published == 1 && !s->source_failure.reason);
 	runtime(3);
 	flags_at = 3;
 	fault = REVERSE_FLAGS;
@@ -2178,6 +2260,7 @@ int main(void)
 	source_ack(2);
 	source_ack(3);
 	desktop_source();
+	source_failure();
 	headphones();
 	live_headphones();
 	for (i = 1; i <= 2; i++) {

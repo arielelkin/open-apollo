@@ -195,6 +195,28 @@ bool ua_mkii_line_ceilings(struct ua_device *ua, u32 limits[2])
 	return true;
 }
 
+/* Keep the first rejection of a published desktop MIC/LINE change.
+ * The waiter may wake after another sample has replaced the evidence.
+ * A bad status has no new sample, so it records the last cached page.
+ */
+static void ua_mkii_source_failed(struct ua_device *ua, const char *reason, int error)
+{
+	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
+	const u32 *rb = ua->mixer_rb_data;
+
+	lockdep_assert_held(&ua->lock);
+	if (!s->source_busy || s->published != s->attempted || s->source_failure.reason)
+		return;
+	s->source_failure = (struct ua_mkii_source_failure) {
+		.reason = reason, .error = error,
+		.generation = ua->mixer_rb_generation, .seq_wr = ua->mixer_seq_wr,
+		.input = s->field_mask == BIT(0) ? 1 : 2,
+		.line = !!(s->target_flags & s->field_mask), .moved = s->moved,
+		.xor0 = s->flags ^ rb[0], .xor2 = s->monitor ^ rb[2],
+		.xor3 = s->gain ^ rb[3], .xor6 = s->alt ^ rb[6],
+	};
+}
+
 /* Called under ua->lock on every serviced snapshot, even while the DSP
  * mailbox is busy or the requesting task is asleep. A transient panel
  * change must not disappear behind the next sample. After publication
@@ -204,6 +226,7 @@ void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns)
 {
 	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
 	u32 *rb = ua->mixer_rb_data;
+	const char *reason = NULL;
 
 	lockdep_assert_held(&ua->lock);
 	if (!mkii_monitor_test && !mkii_controls)
@@ -220,12 +243,18 @@ void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns)
 	 * earlier offers without learning a new unmute or restore level.
 	 * A direct change checks its own DSP receipt while it owns the route.
 	 */
-	if (!sample_ns || (mkii_controls && !ua_mkii_panel_words_valid(rb)) ||
-	    (ua_mkii_desktop() && UA_RB_MON_VOLUME(rb[2]) > 192) ||
-	    (s->edit_input && !ua_mkii_edit_ready(ua, s->edit_input - 1)) ||
-	    (s->source_busy && !ua_mkii_panel_eligible(ua, UA_MKII_BENCH_INPUT)) ||
-	    (ua_mkii_desktop() && ua->audio.transport_running && !s->direct_busy && !s->source_busy &&
-	     ua_strips_mkii_monitor(ua) < 0)) {
+	if (!sample_ns)
+		reason = "status";
+	else if (mkii_controls && !ua_mkii_panel_words_valid(rb))
+		reason = "words";
+	else if ((ua_mkii_desktop() && UA_RB_MON_VOLUME(rb[2]) > 192) ||
+		 (s->edit_input && !ua_mkii_edit_ready(ua, s->edit_input - 1)) ||
+		 (s->source_busy && !ua_mkii_panel_eligible(ua, UA_MKII_BENCH_INPUT)) ||
+		 (ua_mkii_desktop() && ua->audio.transport_running && !s->direct_busy &&
+		  !s->source_busy && ua_strips_mkii_monitor(ua) < 0))
+		reason = "eligibility";
+	if (reason) {
+		ua_mkii_source_failed(ua, reason, 0);
 		ua_mkii_hp_reset(s);
 		ua_mkii_line_reset(s);
 		s->changed = ua->mixer_rb_generation + 1;
@@ -267,13 +296,18 @@ void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns)
 		s->sample_ns = sample_ns;
 		return;
 	}
-	if (!ua_mkii_monitor_fresh(ua) || rb[38] == U32_MAX || rb[39] == U32_MAX)
+	if (!ua_mkii_monitor_fresh(ua) || rb[38] == U32_MAX || rb[39] == U32_MAX) {
+		ua_mkii_source_failed(ua, "stale", 0);
 		s->invalid = true;
+	}
 	if (s->published > s->verified &&
 	    ua_mkii_fields_match(s, rb[0], rb[2], rb[3], rb[6], true))
 		s->moved = true;
-	else if (s->moved || !ua_mkii_fields_match(s, rb[0], rb[2], rb[3], rb[6], false))
+	else if (s->moved || !ua_mkii_fields_match(s, rb[0], rb[2], rb[3], rb[6], false)) {
+		ua_mkii_source_failed(ua, s->moved && !((rb[0] ^ s->flags) & s->field_mask) ?
+				      "reversal" : "fields", 0);
 		s->invalid = true;
+	}
 	s->sample_ns = sample_ns;
 }
 
@@ -596,8 +630,12 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 		mutex_unlock(&ua->lock);
 		msleep(20);
 		mutex_lock(&ua->lock);
-		if (!ua_mkii_monitor_current(expires) || !ua_mkii_monitor_fresh(ua))
+		if (!ua_mkii_monitor_current(expires))
 			return -ETIMEDOUT;
+		if (!ua_mkii_monitor_fresh(ua)) {
+			ua_mkii_source_failed(ua, "stale", -ETIMEDOUT);
+			return -ETIMEDOUT;
+		}
 		if (s->edit_input && !ua_mkii_edit_ready(ua, s->edit_input - 1))
 			return -EIO;
 		if (ua->mixer_rb_generation == s->generation)

@@ -101,8 +101,10 @@ by default. With the driver option enabled, a parked panel can offer
 button and CLI commands such as `input 1 source mic` and
 `input 1 source line` use the same operation. The owner checks the whole
 panel, including both stored phantom flags. Only an exact confirmation
-counts. Never repeat an unconfirmed change. Switching and its effect on
-the recorded signal still require physical validation.
+counts. In a hardware check the panel changed to MIC but the session
+stopped without confirmation. Use the physical selector in normal use.
+Never repeat an unconfirmed change. The driver's `mixer_state` can retain
+the first rejection in a `source failure` row until removal.
 
 Use a private directory owned by the desktop user, mode 0700. The socket
 is mode 0600. A pre-existing socket blocks startup. After preparing the

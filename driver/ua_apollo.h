@@ -1531,6 +1531,14 @@ struct ua_mkii_monitor_state {
 	bool busy, invalid, moved, runtime_started, unmuted_at_zero;
 	u32 direct_mask; /* one bit per analog strip, cleared on teardown */
 	bool direct_busy, direct_failed;
+	struct ua_mkii_source_failure {
+		const char *reason;
+		u64 generation;
+		u32 seq_wr, input;
+		u32 xor0, xor2, xor3, xor6;
+		int error;
+		bool line, moved;
+	} source_failure;
 };
 
 struct ua_device {

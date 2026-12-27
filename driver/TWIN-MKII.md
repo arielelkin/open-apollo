@@ -564,8 +564,11 @@ controls, including mute.
 The read-only module option `mkii_source_switch` defaults to false.
 It adds only operations 16 and 17 to mode 3, using the same single-bit
 source change as mode 2. Source changes have software coverage on both
-channels. The earlier hardware attempt on channel 1 changed the source
-without a confirmed receipt. The revised sequence awaits physical validation.
+channels. On a DUO with all audio jacks empty, a mode 3 request changed
+input 1 from LINE to MIC. The driver could not confirm the change and
+stopped accepting writes. The session ended after that one request.
+The later MIC readback cannot establish which earlier check failed.
+Keep the option disabled for normal use and select the source physically.
 
 Select MON and mute it at minimum. HP must be at minimum. Both sends,
 DIM, MONO, ALT, talkback, Hi-Z, link and both stored 48V flags must be
@@ -575,6 +578,17 @@ the change. An unchanged original sample may lag DSP consumption. Two
 newer samples must show the requested source with all other panel fields
 unchanged. A missing confirmation after publication blocks further writes,
 including an attempted return to the original source.
+
+After a published mode 3 source change fails, `mixer_state` retains one
+`source failure` row until removal. It records the first rejection, its
+generation, the host write sequence, input number, requested LINE bit
+and whether a sample had already matched the full target (`moved`).
+`xor0`, `xor2`, `xor3` and `xor6` show which bits differed from the
+pre-write panel words. A bad status has no new sample, so the row
+describes the last cached page. `eligibility` also covers conditions
+outside those words, including preamp ownership and the direct sends.
+A nonzero `error` is the waiter's errno before the driver reports EIO.
+The diagnostic uses cached data only.
 
 #### Bounded and attended sessions
 
