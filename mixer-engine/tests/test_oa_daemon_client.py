@@ -476,6 +476,8 @@ def first_input_and_monitor_fields(tree):
     "desktop3 gain1 line1max39 line2max39", "desktop3 hp hp", "desktop3 micline1 micline1",
     "desktop3 micline3", "desktop3 micline2 hpmax12", "desktop3 micline1 line1max39 line2max39",
     "desktop3 micpad2", "desktop3 link", "desktop3 level ", "desktop3 mono unknown",
+    "desktop3 gain1 hpf1 micpad1", "desktop3 hpf1 phase1 micpad1",
+    "desktop3 gain1 phase1 micpad1", "desktop3 gain1 hpf1 phase1 micpad2",
     "hp hp", "hp link link", "hp micpad1 micpad1", "hp pad1", "hp micline3", "hp unknown",
     "hpmax1", "mute hpmax1", "hp hpmax", "hp hpmax0", "hp hpmax01", "hp hpmax149", "hp hpmax1.0",
     "hp hpmax-1", "hp hpmax+1", "hp hpmax１", "hp hpmax1 hpmax2", "hp hpmax1 hpmax1", "hp  hpmax1",
@@ -500,12 +502,75 @@ def test_desktop3_uses_only_advertised_operations(client, monkeypatch):
     for command, reply, wire in (
             ("monitor level 0", 0., "level 192"), ("monitor hp 0", 0., "hp 192"),
             ("monitor mute off", False, "mute 0"), ("monitor dim off", False, "dim 0"),
-            ("monitor mono off", False, "mono 0"), ("input 2 direct on", "on", "direct2 1"),
-            ("input 2 gain 65", 65., "gain2 65"), ("input 2 hpf on", True, "hpf2 1"),
-            ("input 2 phase on", True, "phase2 1")):
+            ("monitor mono off", False, "mono 0"), ("input 2 direct on", "on", "direct2 1")):
         assert control_command(client, monkeypatch, tree, command, reply)[:2] == (0, [f"{TOKEN} {wire}"])
     assert control_command(client, monkeypatch, tree, "input 1 direct on")[:2] == (1, [])
-    assert control_command(client, monkeypatch, tree, "input 2 gain 65", 64.)[0] == 1
+
+
+@pytest.mark.parametrize("mic", [False, True])
+def test_desktop3_preamp_requires_matching_source_and_fresh_grant(client, monkeypatch, mic):
+    line = "desktop3 gain2 hpf2 phase2"
+    group = line + " micpad2"
+    grant = group if mic else line
+    tree = control_map(grant, focus="input1", hp=-1, mon=0, mute=False, sources=("Mic", "Mic" if mic else "Line"),
+                       gains=(0, 10 if mic else 0))
+    fields = first_input_and_monitor_fields(tree)
+    for field in ("48V", "HiZ", "DimOn", "MixToMono"):
+        fields[field]["value"] = True
+    assert ("input 2 pad" in client.twin.local_controls(f"{TOKEN} {grant}")) is mic
+    after = deepcopy(tree)
+    first_input_and_monitor_fields(after)["IOType"]["value"] = "Line"
+    prop = after["properties"]["PanelControls"]
+    prop["value"] = "b" * 32 + " " + grant
+    second = after["children"]["inputs"]["children"]["1"]
+    pre = second["children"]["preamps"]["children"]["0"]["properties"]
+    for op, wire, field, target in (("gain 65", "gain2 65", "Gain", 65.),
+                                     ("hpf on", "hpf2 1", "LowCut", True),
+                                     ("phase on", "phase2 1", "Phase", True),
+                                     ("pad on", "micpad2 1", "Pad", True)):
+        cmd = f"input 2 {op}"
+        if field == "Pad" and not mic:
+            assert control_command(client, monkeypatch, tree, cmd)[:2] == (1, [])
+            continue
+        old = pre[field]["value"]
+        pre[field]["value"] = target
+        status, writes, reads = control_command(client, monkeypatch, tree, cmd, after)
+        pre[field]["value"] = old
+        assert (status, writes) == (0, [f"{TOKEN} {wire}"])
+        assert len(reads) == 2 and "PanelControls" in reads[1] and "IOType" in reads[1]
+
+    def unconfirmed():
+        status, writes, reads = control_command(client, monkeypatch, tree, "input 2 gain 65", after)
+        assert (status, writes, len(reads)) == (1, [f"{TOKEN} gain2 65"], 2)
+
+    unconfirmed()  # Wrong target
+    pre["Gain"]["value"] = 65.
+    prop["value"] = f"{TOKEN} {grant}"
+    unconfirmed()  # Stale token
+    prop["value"] = "b" * 32 + " " + (line if mic else group)
+    second["properties"]["IOType"]["value"] = "Line" if mic else "Mic"
+    unconfirmed()  # Valid new grant for the wrong source
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("IOType", "Line"), ("HiZ", True), ("Stereo", True), ("48V", True), ("48V", 0),
+    ("Gain", 0), ("Gain", 65.5), ("Gain", True), ("Pad", 0), ("Pad", None),
+])
+def test_desktop3_mic_guards_before_and_after(client, monkeypatch, field, bad):
+    grant = "desktop3 gain1 hpf1 phase1 micpad1"
+    tree = control_map(grant, sources=("Mic", "Mic"), gains=(65, 0))
+    after = deepcopy(tree)
+    after["properties"]["PanelControls"]["value"] = "b" * 32 + " " + grant
+    first_input_and_monitor_fields(after)["Pad"]["value"] = True
+    cmd = "input 1 pad on"
+    for snapshot in (after, tree):
+        prop = first_input_and_monitor_fields(snapshot)[field]
+        if bad is None:
+            del prop["panel_readback"]
+        else:
+            prop["value"] = bad
+        status, writes, _ = control_command(client, monkeypatch, tree, cmd, after)
+        assert status == 1 and writes == ([f"{TOKEN} micpad1 1"] if snapshot is after else [])
 
 
 @pytest.mark.parametrize("changes", [

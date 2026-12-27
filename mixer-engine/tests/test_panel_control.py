@@ -155,6 +155,131 @@ def test_desktop3_native_ranges_and_independent_line_inputs():
         assert expected(op, target) is None
 
 
+def test_desktop3_mic_edits_are_independent_of_relay_and_other_input():
+    state = dict(Panel().poll()[0], preamp_0_micline=False, preamp_1_micline=False,
+                 preamp_0_gain=10, preamp_1_gain=65, front_panel_focus="headphone",
+                 monitor_level_raw=192, monitor_mute=False, direct_monitor="on",
+                 talkback_active=True, altmon_selection=2, monitor_mono=True)
+    groups = [{f"gain{n}", f"hpf{n}", f"phase{n}", f"micpad{n}"} for n in (1, 2)]
+    base = set(control.desktop_options(state))
+    assert set(control.desktop_options(state, source_switch=True, mic_controls="N")) == base
+    assert set(control.desktop_options(state, mic_controls=True)) == base | groups[0] | groups[1]
+    for i, group in enumerate(groups):
+        p = f"preamp_{i}_"
+        for field, value in (("gain", 0), ("gain", 66), ("gain", 10.5), ("48v", True), ("48v", 0)):
+            blocked = dict(state, **{p + field: value})
+            assert set(control.desktop_options(blocked, mic_controls=True)) == base | groups[1-i]
+        linked = dict(state, **{p + "link": True})
+        assert set(control.desktop_options(linked, mic_controls=True)) == base
+        line = dict(state, **{p + "micline": True})
+        for key in group:
+            value = {"gain": 10 if i else 65, "hpf": 1-i, "phase": 1-i, "micpad": 1}[key[:-1]]
+            change = control.Change(key, value, 1, 1, desktop3=True, mic=True)
+            assert change.expected(state) and change.expected(line) is None
+            assert control.Change(key, value, 1, 1, desktop3=True).expected(state) is None
+    state["preamp_0_hiz"] = True
+    assert set(control.desktop_options(state, mic_controls=True)) == base | groups[1]
+
+
+@unprivileged
+def test_desktop3_mic_cli_roundtrip():
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=True, mic_controls=True) as (
+                session, source, port):
+            stale = f"{session.nonce} gain1 65\n".encode()
+            source.applied = dict(source.current, preamp_0_micline=False, preamp_1_micline=False,
+                                  front_panel_focus="unset", front_panel_input=1)
+            session.observer.refresh_panel()
+            assert await request(session.path, stale) == b"declined " + stale
+            assert not set(session.options).intersection(control.SOURCE_KEYS)
+            for n in (1, 2):
+                for op, value, field, target in (("gain", "65", "gain", 65), ("pad", "on", "pad", True),
+                                                  ("hpf", "on" if n == 1 else "off", "lowcut", n == 1),
+                                                  ("phase", "on" if n == 1 else "off", "phase", n == 1),
+                                                  ("gain", "10", "gain", 10)):
+                    original = source.current.copy()
+                    result = await cli(session, port, "--socket", session.path, str(n), op, value, verb="input")
+                    assert result[0] == 0, result
+                    assert source.current == dict(original, **{f"preamp_{n-1}_{field}": target})
+            assert not session.invalid
+    asyncio.run(run())
+
+
+@unprivileged
+@pytest.mark.parametrize("line", [False, True])
+def test_desktop3_switch_after_verified_preamp_edit_supersedes_receipt(line):
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=True, mic_controls=not line) as (
+                session, source, port):
+            source.applied = dict(source.current, preamp_0_micline=line)
+            session.observer.refresh_panel()
+            poll = source.poll
+
+            def physical_switch():
+                if session.busy and session.write_complete and session.moved:
+                    source.applied["preamp_0_micline"] = not line
+                return poll()
+
+            source.poll = physical_switch
+            session.write = Mock(wraps=source.write)
+            old = session.nonce
+            command = f"{old} gain1 40\n".encode()
+            assert await request(session.path, command) == b"changed " + command
+            session.write.assert_called_once()
+            assert not session.invalid and session.nonce and session.nonce != old
+            assert session.previous == source.current
+            assert ("gain1" in session.options) is not line
+            assert (await cli(session, port, "hp", "-96"))[0] == 0
+    asyncio.run(run())
+
+
+@unprivileged
+@pytest.mark.parametrize("case", ["queued", "line", "mic", "phantom", "link", "hiz", "other"])
+def test_desktop3_preamp_keeps_original_source_through_confirmation(case):
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=True, mic_controls=True) as (
+                session, source, port):
+            line = case == "line"
+            source.applied = dict(source.current, preamp_0_micline=line)
+            session.observer.refresh_panel()
+            loop = asyncio.get_running_loop()
+
+            def write(change):
+                async def simulate():
+                    assert change.mic != line and session.permitted(change)
+                    if case != "queued":
+                        source.write(change)
+                        session.observer.refresh_panel()
+                    if case == "other":
+                        source.applied.update(preamp_1_micline=False, preamp_1_48v=True,
+                                              front_panel_focus="headphone")
+                        session.observer.refresh_panel()
+                        return
+                    field = {"phantom": "preamp_0_48v", "link": "preamp_1_link",
+                             "hiz": "preamp_0_hiz"}.get(case, "preamp_0_micline")
+                    source.applied[field] = not source.applied[field]
+                    session.observer.refresh_panel()
+                    source.applied[field] = not source.applied[field]
+                    session.observer.refresh_panel()
+                    assert not session.permitted(change)
+
+                asyncio.run_coroutine_threadsafe(simulate(), loop).result(timeout=2)
+                if case == "queued":
+                    raise OSError(errno.ESTALE, "panel moved")
+
+            session.write = write
+            command = f"{session.nonce} gain1 65\n".encode()
+            response = await request(session.path, command)
+            if case == "other":
+                assert response == b"applied " + command and not session.invalid
+                assert session.previous == source.current and session.nonce
+            elif case == "queued":
+                assert response == b"declined " + command and not session.invalid
+            else:
+                assert not response and session.invalid and not session.superseded
+    asyncio.run(run())
+
+
 @unprivileged
 def test_desktop3_live_session_and_withdrawal():
     async def run():

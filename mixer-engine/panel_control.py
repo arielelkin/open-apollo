@@ -25,6 +25,7 @@ FIELDS = {"level": "monitor_level_raw", "mute": "monitor_mute", "hp": "hp1_level
           "dim": "monitor_dim", "mono": "monitor_mono"}
 EFFECT_LIMIT = 136  # -28 dB on MON
 LINE_CONTROLS = ("gain1", "gain2", "hpf1", "hpf2", "phase1", "phase2")
+PREAMP_KEYS = LINE_CONTROLS + ("micpad1", "micpad2")
 SOURCE_KEYS = ("micline1", "micline2")
 LINE_PERMISSION = "line-controls"
 MIX_FLAGS = {"monitor": "InputMonitoring", "imute": "MonitorMute"}
@@ -103,20 +104,32 @@ def _desktop_sources(values):
     return tuple(key for i, key in enumerate(SOURCE_KEYS) if values[f"preamp_{1-i}_micline"])
 
 
-def desktop_options(values, *, source_switch=False):
-    """Mode 3 permits independent LINE edits and separately guarded relays."""
+def _desktop_preamp(values, i, mic):
+    """Keep the original source eligible throughout an independent edit."""
+    p = f"preamp_{i}_"
+    line = values[p + "micline"]
+    if (type(line) is not bool or line == mic
+            or any(values[f"preamp_{j}_link"] is not False for j in range(2))
+            or (i == 0 and values["preamp_0_hiz"] is not False)):
+        return False
+    gain = values[p + "gain"]
+    return not mic or (values[p + "48v"] is False and type(gain) is int and 10 <= gain <= 65)
+
+
+def desktop_options(values, *, source_switch=False, mic_controls=False):
+    """Mode 3 permits independent preamp edits and separately guarded relays."""
     if not valid_focus(values) or values["direct_monitor"] not in ROUTES:
         return ()
     for level in (values["monitor_level_raw"], values["hp1_level_raw"]):
         if type(level) is not int or not 0 <= level <= 192:
             return ()
     options = ["level", "mute", "hp", "dim", "mono", "direct1", "direct2"]
-    # Either link bit prevents an independent edit. The front Hi-Z
-    # jack overrides only the first input. Stored MIC flags are inert.
-    if all(values[f"preamp_{i}_link"] is False for i in range(2)):
-        for i in range(2):
-            if values[f"preamp_{i}_micline"] is True and (i == 1 or values["preamp_0_hiz"] is False):
-                options.extend((f"gain{i+1}", f"hpf{i+1}", f"phase{i+1}"))
+    for i in range(2):
+        mic = values[f"preamp_{i}_micline"] is False
+        if (not mic or mic_controls is True) and _desktop_preamp(values, i, mic):
+            options.extend((f"gain{i+1}", f"hpf{i+1}", f"phase{i+1}"))
+            if mic:
+                options.append(f"micpad{i+1}")
     if source_switch is True:
         options.extend(_desktop_sources(values))
     return tuple(options)
@@ -214,14 +227,17 @@ class Change:
     hp_max: int = 0  # userspace constraint only, never sent to ALSA
     desktop3: bool = False
     source_switch: bool = False
+    mic: bool = False  # Source bound to this preamp grant, not the current selector.
 
     def expected(self, values):
         """Return the complete target panel, or None for a no-op/invalid step."""
         key, value = self.operation, self.target
         if key not in OPERATIONS or type(value) is not int:
             return None
-        if self.desktop3 and key not in desktop_options(values, source_switch=self.source_switch):
-            return None
+        if self.desktop3:
+            options = desktop_options(values, source_switch=self.source_switch, mic_controls=self.mic)
+            if key not in options or (self.mic and f"micpad{key[-1]}" not in options):
+                return None
         result = values.copy()
         if key in ("level", "hp"):
             field = FIELDS[key]
@@ -271,8 +287,8 @@ class PanelControls(LocalMonitor):
         _require(not (bench and desktop), "conflicting control owners")
         self.desktop = desktop
         self.desktop3 = desktop and desktop3
-        self.source_switch = False
-        self.source_change = None
+        self.source_switch = self.mic_controls = False
+        self.source_change = self.preamp_change = None
         self.closing = False
         self.bench = bench
         self.bench_inputs = bench_inputs
@@ -314,7 +330,7 @@ class PanelControls(LocalMonitor):
 
     def _options(self, values):
         if self.desktop3:
-            options = desktop_options(values, source_switch=self.source_switch)
+            options = desktop_options(values, source_switch=self.source_switch, mic_controls=self.mic_controls)
             if not options or values["direct_monitor"] != self.route:
                 return ()
         else:
@@ -381,14 +397,16 @@ class PanelControls(LocalMonitor):
             return (self.closing and change.operation in ("direct1", "direct2") and change.target == 0
                     and self.route in ("on", "input" + change.operation[-1]))
         if self.desktop3:
-            if change.operation in SOURCE_KEYS:
-                # The worker may have waited while the panel moved. Even
-                # a transient difference disqualifies this relay request.
-                if (self.source_switch is not True or self.observer.last_panel != self.previous
-                        or not self._live()):
+            if change.operation in SOURCE_KEYS or change.operation in PREAMP_KEYS:
+                # The queued worker must still own its original grant.
+                relay = change.operation in SOURCE_KEYS
+                active = self.source_change if relay else self.preamp_change
+                if not self._live() or (change.mic and self.mic_controls is not True):
+                    return False
+                if relay and (self.source_switch is not True or self.observer.last_panel != self.previous):
                     return False
                 if self.busy:
-                    if self.source_change != change or self.moved or self.mismatch:
+                    if active != change or self.moved or self.mismatch:
                         return False
                 elif change.generation != self.generation or change.operation not in self.options:
                     return False
@@ -468,7 +486,15 @@ class PanelControls(LocalMonitor):
         if self.busy:
             if now - self.stamp >= .5:
                 self.mismatch = True
-            if self._matches_target(values):
+            edit = self.preamp_change
+            if edit and not _desktop_preamp(values, int(edit.operation[-1]) - 1, edit.mic):
+                # Once the driver and observer have both seen the requested
+                # value, a panel change supersedes it just like a knob turn.
+                if self.write_complete and self.moved and values["direct_monitor"] == self.route:
+                    self.superseded = True
+                else:
+                    self.mismatch = True
+            elif self._matches_target(values):
                 self.moved = True
             elif (self.desktop3 and self.source_change is None and self.moved and
                   self.target["direct_monitor"] == self.route == values["direct_monitor"]):
@@ -533,8 +559,9 @@ class PanelControls(LocalMonitor):
             limit = 0
             if key == "hp" and not self.desktop3:
                 limit = hp_limit(self.previous, self.bench, getattr(self.observer.source, "hp_ceiling", 0))
+            mic = self.desktop3 and key in PREAMP_KEYS and f"micpad{key[-1]}" in self.options
             change = Change(key, value, self.generation, deadline, limit, self.desktop3,
-                            self.source_switch)
+                            self.source_switch, mic)
             target = change.expected(self.previous)
             muted_raise = (not self.bench and not self.desktop3 and key == "level" and
                            self.previous["monitor_mute"] and value > self.previous["monitor_level_raw"])
@@ -559,6 +586,8 @@ class PanelControls(LocalMonitor):
         self.idle.clear()
         self.target = target
         self.source_change = change if self.desktop3 and change.operation in SOURCE_KEYS else None
+        self.preamp_change = change if self.desktop3 and change.operation in PREAMP_KEYS else None
+        self.write_complete = False
         self.moved = self.mismatch = self.superseded = False
         confirmed = False
         try:
@@ -568,6 +597,7 @@ class PanelControls(LocalMonitor):
             # The observer and both audio heartbeat loops must keep running.
             try:
                 await asyncio.to_thread(self.write, change)
+                self.write_complete = True
             except OSError as error:
                 # The driver reserves ESTALE for refusal before publication.
                 # A stale snapshot never authorizes a retry.
@@ -608,11 +638,13 @@ class PanelControls(LocalMonitor):
             confirmed = True
             # A stateless CLI can issue its next command as soon as it
             # receives EOF. Publish the confirmed state before closing.
-            if self._live() and self.observer.last_panel == target and not self.mismatch:
-                self.previous = target
-                self._advertise(self._options(target))
+            latest = self.observer.last_panel
+            if (self._live() and not self.mismatch and
+                    (latest == target or (self.preamp_change and self._matches_target(latest)))):
+                self.previous = latest.copy()
+                self._advertise(self._options(latest))
         finally:
             self.invalid |= not confirmed
-            self.source_change = None
+            self.source_change = self.preamp_change = None
             self.busy = False
             self.idle.set()

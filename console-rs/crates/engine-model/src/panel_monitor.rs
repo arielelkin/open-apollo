@@ -52,7 +52,7 @@ impl Offer {
     fn physical_control(&self) -> bool {
         use PanelControl::*;
         self.desktop3 && matches!(self.runtime,
-            Some((Level | Mute | Headphones(_) | Dim | Mono | Gain(_) | LowCut(_) | Phase(_), _)))
+            Some((Level | Mute | Headphones(_) | Dim | Mono | Gain(_) | LowCut(_) | Phase(_) | MicPad(_), _)))
     }
 }
 

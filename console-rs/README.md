@@ -85,8 +85,10 @@ level. **MUTE** on MON leaves the headphone output active.
 Each eligible unlinked LINE input has separate gain (10–65 dB), low cut
 and polarity controls. The source name follows the device. It becomes a
 button only when the owner grants a [MIC/LINE change](../driver/TWIN-MKII.md#micline-selection).
-This option is off by default and awaits hardware verification. 48V, pad,
-stereo link, talkback and speaker selection follow the device. Changing a
+The separate [MIC option](../driver/TWIN-MKII.md#mic-preamp-controls) enables
+the same three controls on MIC, plus **Pad**. Both options are off by default
+and await hardware verification. 48V, stereo link, talkback and speaker
+selection follow the device. Changing a
 setting during a drag can cancel the edit. Console never repeats a stale
 command.
 

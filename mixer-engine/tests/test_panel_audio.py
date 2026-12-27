@@ -698,6 +698,7 @@ def test_device_checks(tmp_path, monkeypatch):
     modes = tmp_path / "mkii_controls"
     legacy = SimpleNamespace(desktop3=False)
     normal = SimpleNamespace(desktop3=True, bench=False)
+    mic = tmp_path / "mkii_mic_controls"
     switch = tmp_path / "mkii_source_switch"
     switch.write_text("Y\n")
     modes.write_text("1")
@@ -715,18 +716,27 @@ def test_device_checks(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="mkii_controls"):
         audio.device_config(observer, 5, controls=legacy)
     assert audio.device_config(observer, 5, True, legacy) == config
-    assert not hasattr(legacy, "source_switch")
+    assert not hasattr(legacy, "source_switch") and not hasattr(legacy, "mic_controls")
     with pytest.raises(ValueError, match="mkii_controls"):
         audio.device_config(observer, 5, controls=normal)
     modes.write_text("3")
     observer.last_panel.update(monitor_level_raw=192, monitor_mute=False, monitor_dim=True)
-    for flag in (b"Y\n", b"N\n", b"y", b"1", b"Y Y", b" Y", b"Y\nN", b"\xff", b"Y"):
-        switch.write_bytes(flag)
-        assert audio.device_config(observer, 5, controls=normal) == config
-        assert normal.source_switch is (flag in (b"Y", b"Y\n"))
-    switch.unlink()
+    for option, name, other in ((switch, "source_switch", "mic_controls"),
+                                (mic, "mic_controls", "source_switch")):
+        for flag in (b"Y\n", b"N\n", b"y", b"1", b"Y Y", b" Y", b"Y\nN", b"\xff", b"Y"):
+            option.write_bytes(flag)
+            assert audio.device_config(observer, 5, controls=normal) == config
+            assert getattr(normal, name) is (flag in (b"Y", b"Y\n"))
+            assert not getattr(normal, other)
+        option.unlink()
+    mic.write_bytes(b"Y")
+    switch.write_bytes(b"Y")
     assert audio.device_config(observer, 5, controls=normal) == config
-    assert not normal.source_switch
+    assert normal.source_switch and normal.mic_controls
+    switch.unlink()
+    mic.unlink()
+    assert audio.device_config(observer, 5, controls=normal) == config
+    assert not normal.source_switch and not normal.mic_controls
     for controls in (None, legacy):
         with pytest.raises(ValueError, match="mkii_controls"):
             audio.device_config(observer, 5, controls=controls)

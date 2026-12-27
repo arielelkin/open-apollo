@@ -309,16 +309,39 @@ async def desktop(record, *, interrupted=False):
                 await gui.wait()
 
 
-async def runtime_console(*, desktop, bench, managed=False, desktop3=False, source_switch=False):
+async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
+                          source_switch=False, mic_controls=False):
     """Use the same panel and local socket as a session owner, without hardware."""
     async with running(runtime=True, bench=bench, bench_inputs=bench, managed=managed,
-                       desktop3=desktop3, source_switch=source_switch) as (session, source, port):
+                       desktop3=desktop3, source_switch=source_switch,
+                       mic_controls=mic_controls) as (session, source, port):
         folder = session.path.parent
         script = folder / "controls.drive"
         lines = ["await text Input monitoring", "notext Hardware knob", "notext OFF", "notext MON >", "text MON UNMUTE",
                  "text Stereo link", "text 48V", "notext Mic 48", "notext Lower only",
                  "text Speakers / ALT Main"]
-        if source_switch:
+        if mic_controls:
+            # Two independent MICs, with the first above the bench range
+            # and the encoder on input 2. Playback levels stay untouched.
+            source.state = (118, True)
+            source.applied = dict(preamp_0_micline=False, preamp_1_micline=False,
+                                  preamp_0_gain=58, front_panel_focus="unset", front_panel_input=1,
+                                  hp1_level_raw=162, hp1_level_tapered=monitor_hw_to_tapered(162))
+            session.observer.refresh_panel()
+            lines += [
+                "await text Mixer ready", "await hits panel- 17", "text MIC", "text 58 dB", "text -15.0 dB",
+                "click @180,104", "notext Checking", "click @130,381", "notext Checking",
+                "wheel @130,170 -1", "await text 57 dB", "await text Mixer ready",
+                "drag @130,170 0 -150", "await text Mixer ready", "text 65 dB",
+                "click @180,295", "await text Mixer ready", "fill @180,295 97,227,181",
+                "click @85,340", "await text Mixer ready", "fill @85,340 97,227,181",
+                "click @180,340", "await text Mixer ready", "fill @180,340 97,227,181",
+                "click @400,295", "await text Mixer ready", "fill @400,295 97,227,181",
+                "click @310,340", "await text Mixer ready", "fill @310,340 54,65,77",
+                "click @400,340", "await text Mixer ready", "fill @400,340 54,65,77",
+                "wheel @350,170 1", "await text 40 dB", "await text Mixer ready",
+            ]
+        elif source_switch:
             source.applied = dict(hp1_level_raw=0, hp1_level_tapered=0.)
             session.observer.refresh_panel()
             lines += [
@@ -607,7 +630,16 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False, sour
                     source.line_ceiling = (38, 10)
                     source.applied = dict(source.current, preamp_1_gain=10)
             assert await asyncio.wait_for(gui.wait(), 30) == 0
-            if source_switch:
+            if mic_controls:
+                assert source.state == (118, True) and source.direct == "off" and not session.invalid
+                assert source.current["hp1_level_raw"] == 162
+                for i, gain in enumerate((65, 40)):
+                    key = f"preamp_{i}_"
+                    assert source.current[key + "gain"] == gain and source.current[key + "pad"]
+                    assert source.current[key + "lowcut"] is (i == 0)
+                    assert source.current[key + "phase"] is (i == 0)
+                    assert not source.current[key + "micline"] and not source.current[key + "48v"]
+            elif source_switch:
                 assert source.state == (0, True) and source.direct == "off" and not session.invalid
                 assert source.current["hp1_level_raw"] == 1
                 assert all(source.current[f"preamp_{i}_micline"] for i in range(2))
@@ -647,6 +679,9 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False, sour
 @unittest.skipUnless(sys.platform.startswith("linux") and CONSOLE and os.getuid() != 0,
                      "set OA_TEST_UACONSOLE to the built Linux Console as a desktop user")
 class MonitorConsole(unittest.TestCase):
+    def test_desktop_mic_edits_while_headphones_are_up(self):
+        asyncio.run(runtime_console(desktop=True, bench=False, managed=True, desktop3=True, mic_controls=True))
+
     def test_desktop_source_selection_on_each_channel(self):
         asyncio.run(runtime_console(desktop=True, bench=False, managed=True, desktop3=True, source_switch=True))
 

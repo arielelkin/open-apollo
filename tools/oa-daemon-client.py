@@ -8,11 +8,11 @@
     oa-daemon-client.py monitor mute on            local MON mute
     oa-daemon-client.py monitor hp -80             independent headphone level in dB
     oa-daemon-client.py input 1 direct off         local input 1 monitoring
-    oa-daemon-client.py input 1 gain 38            LINE or attended MIC gain in whole dB
-    oa-daemon-client.py input 1 hpf on             LINE low cut
-    oa-daemon-client.py input 2 phase on           invert LINE polarity
+    oa-daemon-client.py input 1 gain 38            input gain in whole dB
+    oa-daemon-client.py input 1 hpf on             low cut
+    oa-daemon-client.py input 2 phase on           invert polarity
     oa-daemon-client.py input 1 source mic         MIC/LINE switch when granted
-    oa-daemon-client.py input 1 pad on             attended bench MIC pad
+    oa-daemon-client.py input 1 pad on             MIC pad when granted
     oa-daemon-client.py input 1 link on            attended bench physical input pair
     oa-daemon-client.py monitor --socket PATH level DB   accept a supervised MON level
     oa-daemon-client.py monitor --socket PATH mute on    accept a supervised MON mute

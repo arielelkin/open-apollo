@@ -46,8 +46,9 @@ def input_key(op, channel):
 MIX_KEYS = {input_key(op, n) for op in MIX for n in (1, 2)}
 KEYS = set(OUTPUTS) | MIX_KEYS | {input_key(op, n) for op in INPUTS for n in (1, 2)}
 LINE_KEYS = {input_key(op, n) for op in ("gain", "hpf", "phase") for n in (1, 2)}
+PREAMP_KEYS = LINE_KEYS | {"micpad1", "micpad2"}
 SOURCE_KEYS = {input_key("source", n) for n in (1, 2)}
-DESKTOP_KEYS = set(OUTPUTS) | MIX_KEYS | LINE_KEYS | SOURCE_KEYS | {"direct1", "direct2"}
+DESKTOP_KEYS = set(OUTPUTS) | MIX_KEYS | PREAMP_KEYS | SOURCE_KEYS | {"direct1", "direct2"}
 
 
 def grants(value):
@@ -64,6 +65,11 @@ def _parse_grant(value):
         names = parts[2:]
         if not names or len(set(names)) != len(names) or not set(names) <= DESKTOP_KEYS:
             return invalid
+        # A complete MIC group identifies the source for the shared
+        # gain, HPF and phase commands. Bare grants remain LINE only.
+        for n in (1, 2):
+            if f"micpad{n}" in names and not {f"gain{n}", f"hpf{n}", f"phase{n}"} <= set(names):
+                return invalid
         return parts[0], names, 0, {}, True
     names = []
     hp_max = 0
@@ -206,27 +212,30 @@ def desktop_source_state(tree, channel):
     return readback(tree, PAIR[channel - 1] + "/IOType"), settings
 
 
-def source_snapshot(conn, args, tag):
-    # Talkback is a root property. Fetch it in the same generation as
-    # both inputs and outputs, before and after the local transaction.
-    fields = "TalkbackOn,PanelReadOnly,DeviceOnline," + CONTROL_FIELDS
-    conn.send(f"get /?recursive=1&func_id={tag}&propfilter=" + fields)
+def desktop_snapshot(conn, args, tag, *, source):
+    # Only a relay needs the root talkback property in the same generation.
+    path = "/" if source else "/devices/0"
+    fields = ("TalkbackOn," if source else "") + "PanelReadOnly,DeviceOnline," + CONTROL_FIELDS
+    conn.send(f"get {path}?recursive=1&func_id={tag}&propfilter=" + fields)
     for msg in conn.messages(None, args.timeout):
-        if not isinstance(msg, dict) or msg.get("path") != "/":
+        if not isinstance(msg, dict) or msg.get("path") != path:
             continue
         params = msg.get("parameters")
         if not isinstance(params, dict) or type(params.get("func_id")) is not int or params["func_id"] != tag:
             continue
-        root = msg["data"]
-        if "error" in msg or readback(root, "TalkbackOn") is not False:
-            raise ValueError("source change requires talkback off")
-        tree = root["children"]["devices"]["children"]["0"]
+        if "error" in msg:
+            break
+        tree = msg["data"]
+        if source:
+            if readback(tree, "TalkbackOn") is not False:
+                raise ValueError("source change requires talkback off")
+            tree = tree["children"]["devices"]["children"]["0"]
         props = tree["properties"]
         if (supports(props, "PanelControls") and props["PanelReadOnly"]["value"] is True
                 and props["DeviceOnline"]["value"] is True):
             return tree
         break
-    raise ValueError("missing source readback")
+    raise ValueError("missing desktop readback")
 
 
 def monitor_mix(tree, channel):
@@ -244,15 +253,19 @@ def monitor_mix(tree, channel):
     return mix
 
 
-def check_desktop_line(tree, channel):
+def check_desktop_preamp(tree, channel, names):
     base = PAIR[channel - 1]
     pre = base + "/preamps/0/"
-    if (readback(tree, base + "/IOType") != "Line"
+    mic = f"micpad{channel}" in names
+    source = "Mic" if mic else "Line"
+    if (readback(tree, base + "/IOType") != source
             or any(readback(tree, p + "/Stereo") is not False for p in PAIR)
             or (channel == 1 and readback(tree, pre + "HiZ") is not False)):
-        raise ValueError(f"input {channel} must be an unlinked LINE input")
+        raise ValueError(f"input {channel} must be an unlinked {source.upper()} input")
+    if mic and readback(tree, pre + "48V") is not False:
+        raise ValueError(f"input {channel} must have 48V off")
     gain = readback(tree, pre + "Gain")
-    if (type(gain) not in (int, float) or not (gain == 0 or 10 <= gain <= 65)
+    if (type(gain) not in (int, float) or not ((not mic and gain == 0) or 10 <= gain <= 65)
             or int(gain) != gain):
         raise ValueError("invalid input gain readback")
 
@@ -283,8 +296,8 @@ def panel_target(tree, args, hp_max=0, line_max=None, names=(), desktop3=False):
     focus = readback(tree, "/devices/0/FrontPanelFocus")
     if focus not in ("monitor", "headphone", "input1", "input2"):
         raise ValueError("unknown physical focus")
-    if desktop3 and key in LINE_KEYS:
-        check_desktop_line(tree, args.input)
+    if desktop3 and key in PREAMP_KEYS:
+        check_desktop_preamp(tree, args.input, names)
     if desktop3 and key in SOURCE_KEYS:
         desktop_source_state(tree, args.input)
     if not desktop3 and op == "direct":
@@ -347,10 +360,11 @@ def runtime_request(conn, tree, args, accept_offer, direct_label):
         key, target, path, expected = panel_target(tree, args, hp_max, line_max, names, desktop3)
         if key not in names:
             raise ValueError(f"{key} unavailable in this panel state")
-        args.allow_changed = desktop3 and (key in OUTPUTS or key in LINE_KEYS)
+        preamp = desktop3 and key in PREAMP_KEYS
+        args.allow_changed = preamp or (desktop3 and key in OUTPUTS)
         source = desktop3 and key in SOURCE_KEYS
         if source:
-            before = source_snapshot(conn, args, 2)
+            before = desktop_snapshot(conn, args, 2, source=True)
             if before != tree:
                 raise ValueError("panel or source grant changed")
             _, settings = desktop_source_state(before, args.input)
@@ -361,14 +375,24 @@ def runtime_request(conn, tree, args, accept_offer, direct_label):
         return 1
     # The receipt is bound to the exact local operation. Also require a
     # tagged native readback from the same observer connection.
-    if source:
+    if source or preamp:
         try:
-            after = source_snapshot(conn, args, 3)
+            after = desktop_snapshot(conn, args, 3 if source else 2, source=source)
             updated = after["properties"]["PanelControls"]
             fresh, keys, _, _, mode3 = _parse_grant(updated["value"])
-            if (mode3 and fresh != nonce and key in keys
-                    and updated.get("panel_socket") == prop.get("panel_socket") and
-                    desktop_source_state(after, args.input) == (expected, settings)):
+            if (not mode3 or fresh == nonce or key not in keys
+                    or updated.get("panel_socket") != prop.get("panel_socket")):
+                raise ValueError("missing fresh grant")
+            if source:
+                confirmed = desktop_source_state(after, args.input) == (expected, settings)
+            else:
+                marker = f"micpad{args.input}"
+                if (marker in names) != (marker in keys):
+                    raise ValueError("input source changed")
+                check_desktop_preamp(after, args.input, keys)
+                value = readback(after, path.removesuffix("/value"))
+                confirmed = value == expected and isinstance(value, bool) == isinstance(expected, bool)
+            if confirmed:
                 print(f"Panel confirmed {key} {args.value}")
                 return 0
         except (KeyError, ValueError, TypeError, AttributeError):
@@ -455,8 +479,10 @@ def add_controls(sub):
                                      "grant, MON selected and muted at minimum, HP at minimum, sends, DIM, "
                                      "MONO, ALT, talkback, Hi-Z, link and both stored 48V settings off, "
                                      "both gains at 10 to 47 dB and the other input on LINE. "
-                                     "MIC gain, MIC pad and physical pair link require an attended "
-                                     "bench grant with MON selected. Either input number controls the same link.")
+                                     "A separate desktop option (off by default) enables MIC gain, low cut, "
+                                     "polarity and pad on eligible unlinked MIC inputs with 48V off. "
+                                     "Physical pair link requires a bench grant with MON selected. "
+                                     "Either input number controls the same link.")
     inp.add_argument("input", type=int, choices=(1, 2))
     for control, options, value_help in (
             (mon, OUTPUTS, "absolute dB for level or hp, otherwise on or off"),

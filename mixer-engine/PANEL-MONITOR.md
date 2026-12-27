@@ -87,7 +87,13 @@ The offer carries a `desktop3` tag after the identifier. The levels are
 independent from −96 to 0 dB. The desktop can set MON while muted.
 Each eligible LINE input accepts gain from 10 to 65 dB, low cut and
 polarity, independent of the other input or the physical knob selection.
-MIC gain, phantom, pad, link, ALT and talkback remain hardware operations.
+Phantom, link, ALT and talkback remain hardware operations.
+
+The [MIC preamp option](../driver/TWIN-MKII.md#mic-preamp-controls) extends
+these edits to MIC and adds `input 1 pad on` and `input 2 pad on`. It defaults
+off pending physical verification. On MIC the owner offers `micpadN` together
+with `gainN`, `hpfN` and `phaseN` for that input. Without the PAD key these
+three are LINE controls. A source change expires the previous offer.
 
 The [source selector](../driver/TWIN-MKII.md#micline-selection) is disabled
 by default. With the driver option enabled, a parked panel can offer
