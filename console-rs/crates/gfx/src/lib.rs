@@ -343,14 +343,31 @@ impl Renderer {
         offset: (f32, f32),
         clear: Rgba,
     ) {
+        self.render_layer_at(device, queue, &list.items, target, size_px, scale, offset, Some(clear));
+    }
+
+    /// Draw a layer of a frame. With no clear colour, composite over an
+    /// already initialized target, preserving the pixels outside the layer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_layer_at(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        items: &[Draw],
+        target: &wgpu::TextureView,
+        size_px: (u32, u32),
+        scale: f32,
+        offset: (f32, f32),
+        clear: Option<Rgba>,
+    ) {
         let scaled = |r: Rect, s: f32| Rect::new(r.x * s + offset.0, r.y * s + offset.1, r.w * s, r.h * s);
         // An opaque background that exactly replaces the clear can be
         // the clear itself. Compare the same snapped edges used below,
         // including offsets, so letterboxing and clipping stay intact.
         let viewport = Rect::new(0.0, 0.0, size_px.0 as f32, size_px.1 as f32);
-        let (clear, items) = match list.items.as_slice() {
+        let (clear, items) = match items {
             [Draw::Fill { rect, color }, rest @ ..]
-                if color.a == 1.0 && snap_edges(scaled(*rect, scale)) == viewport => (*color, rest),
+                if color.a == 1.0 && snap_edges(scaled(*rect, scale)) == viewport => (Some(*color), rest),
             items => (clear, items),
         };
         let mut verts: Vec<Vertex> = Vec::with_capacity(items.len() * 6);
@@ -486,7 +503,9 @@ impl Renderer {
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: clear.r as f64, g: clear.g as f64, b: clear.b as f64, a: clear.a as f64 }),
+                        load: clear.map_or(wgpu::LoadOp::Load, |c| wgpu::LoadOp::Clear(wgpu::Color {
+                            r: c.r as f64, g: c.g as f64, b: c.b as f64, a: c.a as f64,
+                        })),
                         store: wgpu::StoreOp::Store,
                     },
                 })],

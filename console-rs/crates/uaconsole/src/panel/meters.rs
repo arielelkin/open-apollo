@@ -5,6 +5,8 @@ use ua_engine::{MeterPaths, MeterReading, Store};
 
 #[derive(Default)]
 pub struct Meters {
+    /// Only the window renderer can reuse a layer beneath the meters.
+    pub separate_layer: bool,
     // Two inputs followed by monitor L/R. One deadline avoids alternating
     // redraws as each channel settles.
     shown: [MeterReading; 4],
@@ -20,6 +22,11 @@ fn quiet(r: MeterReading) -> bool {
 }
 
 impl Meters {
+    pub fn reset(&mut self) {
+        self.sampled = None;
+        self.shown.fill(MeterReading::SILENT);
+    }
+
     pub fn begin(&mut self, now: Instant) {
         if self.sampled.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250)) {
             self.sampled = Some(now);

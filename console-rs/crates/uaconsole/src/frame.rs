@@ -10,6 +10,7 @@ use crate::overlay::OverlayStack;
 
 pub struct Frame {
     pub list: DrawList,
+    pub panel_base: crate::panel::PanelBase,
     /// The mixer's hit regions (overlay panels hit-test their own events).
     pub hits: Vec<Hit>,
     /// Wheel-scrollable areas of the mixer (browser list, cells column).
@@ -48,8 +49,13 @@ pub fn build_frame(
     panel_meters: &mut crate::panel::Meters,
 ) -> Frame {
     let mut ui = Ui::new(assets);
+    let mut panel_base = crate::panel::PanelBase::default();
     let layout = if let Some(observer) = crate::panel::observer(model) {
-        crate::panel::draw(&mut ui, observer, panel_meters);
+        // Only a cached window can paint meter rows last. Headless scripts
+        // read the text in order, one channel including its meter at a time.
+        let mut meters = panel_meters.separate_layer.then(|| Ui::new(assets));
+        crate::panel::draw(&mut ui, meters.as_mut(), observer, panel_meters);
+        panel_base = crate::panel::PanelBase::finish(&mut ui, meters);
         crate::panel::layout()
     } else {
         let layout = build_window_with(&mut ui, model, view);
@@ -61,6 +67,7 @@ pub fn build_frame(
     }
     Frame {
         list: ui.list,
+        panel_base,
         hits: ui.hits,
         scrolls: ui.scrolls,
         layout,

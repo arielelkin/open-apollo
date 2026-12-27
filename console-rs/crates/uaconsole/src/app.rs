@@ -90,6 +90,7 @@ struct Gpu {
     window: Arc<Window>,
     surface: gfx::SurfaceGpu,
     renderer: gfx::Renderer,
+    panel_cache: Option<crate::panel::PanelCache>,
 }
 
 pub struct App {
@@ -356,8 +357,9 @@ impl App {
         self.model.pump();
         let dirty = self.dirty;
         let previous = std::mem::take(&mut self.frame.list.items);
+        let base = std::mem::take(&mut self.frame.panel_base);
         self.rebuild();
-        if dirty || self.frame.list.items != previous {
+        if dirty || self.frame.list.items != previous || self.frame.panel_base != base {
             self.request_redraw();
         }
     }
@@ -522,20 +524,16 @@ impl App {
             return;
         };
         let t = Instant::now();
-        let view = frame
-            .texture
-            .create_view(&gfx::wgpu::TextureViewDescriptor::default());
-        let main_list = self.parts.first().map(|p| &p.list).unwrap_or(&self.frame.list);
-        g.renderer.render_at(
-            &g.surface.device,
-            &g.surface.queue,
-            main_list,
-            &view,
-            size,
-            tf.scale,
-            tf.offset,
-            LETTERBOX,
-        );
+        if let Some(cache) = &mut g.panel_cache && self.frame.panel_base.active() {
+            cache.draw(&g.surface.device, &g.surface.queue, &mut g.renderer, &self.frame, &frame.texture, tf);
+        } else {
+            let view = frame.texture.create_view(&Default::default());
+            let main_list = self.parts.first().map(|p| &p.list).unwrap_or(&self.frame.list);
+            g.renderer.render_at(
+                &g.surface.device, &g.surface.queue, main_list, &view,
+                size, tf.scale, tf.offset, LETTERBOX,
+            );
+        }
         g.window.pre_present_notify();
         g.surface.present(frame);
         // Each separate window: its part of the frame, its rect's origin at the window's corner.
@@ -1095,7 +1093,7 @@ impl App {
         );
         self.scale_factor = window.scale_factor();
         let size = window.inner_size();
-        let surface = gfx::SurfaceGpu::new(
+        let mut surface = gfx::SurfaceGpu::new(
             Box::new(event_loop.owned_display_handle()),
             window.clone(),
             (size.width, size.height),
@@ -1123,11 +1121,13 @@ impl App {
         } else {
             meter_period(window.current_monitor().and_then(|m| m.refresh_rate_millihertz()))
         };
-        self.gpu = Some(Gpu {
-            window,
-            surface,
-            renderer,
-        });
+        let panel_cache = if matches!(self.source, ModelSource::Panel(..)) {
+            crate::panel::PanelCache::new(&mut surface)
+        } else {
+            None
+        };
+        self.panel_meters.separate_layer = panel_cache.is_some();
+        self.gpu = Some(Gpu { window, surface, renderer, panel_cache });
         // Console's menus and panels are windows of their own. Native Wayland cannot place
         // them: there only the free windows are (`popups::toplevel`; --x11 places them all).
         // The built-in front panel never creates secondary windows. Skip the
