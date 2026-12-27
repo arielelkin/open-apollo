@@ -21,6 +21,18 @@ local arm = track:rec_enable_control()
 sleep(1)
 assert (arm:get_value() == 0)
 assert (track:monitoring_control():get_value() == ARDOUR.MonitorChoice.MonitorDisk)
+-- Check the live graph after auto-connect settles, including on reopen.
+-- An extra output can leave the audio at MON unchanged.
+local function exclusive (port, target)
+    local _, links = Session:engine():get_connections ("Ardour:" .. port:name(), C.StringVector())
+    assert (links[2]:size() == 1 and port:connected_to(target), "Unexpected routing for " .. port:name())
+end
+local master = Session:master_out()
+for i, side in ipairs({"FL", "FR"}) do
+    exclusive (track:input():nth(i-1), "Apollo Twin MkII LINE 1/2:capture_" .. side)
+    exclusive (track:output():nth(i-1), master:input():nth(i-1):name())
+    exclusive (master:output():nth(i-1), "Apollo Twin MkII MON L/R:playback_" .. side)
+end
 if action == "replay" then
     -- Prove that the saved routing respects the master mute. Any output
     -- during this pass fails the sample comparison outside the real take.
