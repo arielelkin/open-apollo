@@ -4761,6 +4761,7 @@ bool ua_mkii_layout_ready(struct ua_device *ua, bool bench_input)
 	struct ua_chan_map *map = &a->chan_map[UA_DIR_REC];
 	struct ua_chan_map *play = &a->chan_map[UA_DIR_PLAY];
 	u32 *rb = ua->mixer_rb_data;
+	bool desktop = ua_mkii_desktop();
 	int i;
 
 	lockdep_assert_held(&ua->lock);
@@ -4778,19 +4779,27 @@ bool ua_mkii_layout_ready(struct ua_device *ua, bool bench_input)
 		dev_dbg(&ua->pdev->dev, "MkII PCM: layout or strip state not ready\n");
 		return false;
 	}
+	/* The two analog slots follow the physical inputs. Opening a
+	 * desktop stream neither selects a source nor sets phantom power.
+	 */
+	if (desktop && (!ua_mkii_duplex || rb[0] == U32_MAX || rb[3] == U32_MAX))
+		return false;
 	for (i = 0; i < 2; i++) {
-		int gain = ua_preamp_gain_db_from_code(UA_RB_PREAMP_GAINC(rb[3], i));
+		int gain;
 
-		if ((!bench_input && (!UA_RB_PREAMP_MICLINE(rb[0], i) ||
-				      UA_RB_PREAMP_LINK(rb[0], i))) ||
-		    UA_RB_PREAMP_48V(rb[0], i) ||
-		    UA_RB_HIZ_DETECT(rb[0], 0) ||
-		    (mkii_capture_once && (gain < 28 || gain > 47)) ||
-		    play->slot[i] != i || play->ch_id[i] != 0x0901 + i ||
+		if (play->slot[i] != i || play->ch_id[i] != 0x0901 + i ||
 		    map->slot[i] != i || map->ch_id[i] != i + 1) {
-			dev_dbg(&ua->pdev->dev, "MkII PCM: input or route %d not ready\n", i);
+			dev_dbg(&ua->pdev->dev, "MkII PCM: route %d not ready\n", i);
 			return false;
 		}
+		if (desktop)
+			continue;
+		gain = ua_preamp_gain_db_from_code(UA_RB_PREAMP_GAINC(rb[3], i));
+		if ((!bench_input && (!UA_RB_PREAMP_MICLINE(rb[0], i) ||
+				      UA_RB_PREAMP_LINK(rb[0], i))) ||
+		    UA_RB_PREAMP_48V(rb[0], i) || UA_RB_HIZ_DETECT(rb[0], 0) ||
+		    (mkii_capture_once && (gain < 28 || gain > 47)))
+			return false;
 	}
 	return true;
 }
@@ -4825,7 +4834,7 @@ static bool ua_mkii_io_ready(struct ua_device *ua, bool bench_input)
 			BIT(7) | BIT(8))) == UA_AX_CTRL_START && dma == 7;
 }
 
-/* Always require unlinked LINE on both inputs at open, prepare and join. */
+/* Bench input edits never relax the conditions for opening a PCM. */
 static bool ua_mkii_pcm_ready(struct ua_device *ua)
 {
 	return ua_mkii_io_ready(ua, false);

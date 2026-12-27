@@ -2,7 +2,8 @@
 
 The opt-in `mkii_duplex=1` mode supports simultaneous 48 kHz ALSA
 playback and LINE recording over native Thunderbolt 2. It requires a
-cold start and a manual DSP setup. See [duplex mode](#duplex-mode)
+cold start and DSP setup. The [desktop service](twin-service/README.md)
+can manage this sequence. See [duplex mode](#duplex-mode)
 for channel counts and hardware results.
 
 ## Direct monitoring
@@ -14,8 +15,8 @@ playback route in place. During duplex the existing `mkii_monitor_test`
 gate accepts one analog input at a time before any MON level step.
 The separate [runtime controls](#runtime-controls) interface can change
 the same two sends throughout a session.
-Each input has its own centered send. Changes require MON muted at
-minimum and a padded recorder as the only load. Disable both sends
+Each input has its own centered send. The attended test changes sends
+at muted minimum with a padded recorder as the only load. Disable both sends
 before stopping either stream during a normal session.
 If a change fails, a send may still be active. Keep MON muted, close
 both streams, and check driver state before teardown. Never retry
@@ -508,12 +509,32 @@ The worker can finish a copy already in progress before clearing the ring.
 ### Runtime controls
 
 The `mkii_controls` parameter defaults to zero. On an isolated DUO duplex
-probe, mode 1 registers one volatile ALSA CARD element named
+probe, modes 1–3 register one volatile ALSA CARD element named
 `Twin MkII Panel Request`. The [daemon](../mixer-engine/PANEL-MONITOR.md#local-panel-controls)
 locks it and submits one absolute target at a time. The driver validates
 the operation, target, panel generation and deadline. It requires the
 original 48 kHz transport and checks the panel again before publication.
 An uncertain result after publication invalidates further writes.
+
+#### Desktop session
+
+Mode 3 uses the same element and acknowledgment path. MON and headphone
+levels each accept 0–192 in half-dB steps. Volume, mute, DIM, MONO and
+the two direct sends operate independently, including while MON is muted.
+The panel selector determines which control the physical encoder changes.
+For an unlinked LINE input the software can set gain from 10 to 65 dB,
+low cut and polarity, unless a plug-in owns the preamp. The desktop
+command set excludes input switching, MIC gain, phantom, pad, linking,
+talkback, ALT and headphone routing. It preserves those physical settings.
+
+Stale requests rejected before publication require a new gesture.
+After publication, verification follows the commanded field. Turning
+an unrelated knob does not invalidate a matching write. Direct monitoring
+still starts disabled and must be cleared before normal shutdown.
+The desktop playback path uses unity gain. The attended levels below
+describe earlier profiles and do not establish acoustic levels in mode 3.
+
+#### Bounded and attended sessions
 
 Mode 1 addresses controls directly with MON, HP or either preamp selected
 on the panel. When output focus is unset, only input indices 0 and 1 are

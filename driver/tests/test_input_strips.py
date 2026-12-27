@@ -2008,6 +2008,7 @@ typedef unsigned int u32;
 #define UA_DIR_PLAY 1
 #define lockdep_assert_held(x) ((void)0)
 static bool mkii_capture_once, ua_mkii_duplex, live = true, link = true;
+static unsigned int mkii_controls;
 #define UA_REG_AX_CONTROL 0
 #define UA_REG_DMA_CTRL 1
 #define UA_AX_CTRL_START 15
@@ -2029,6 +2030,7 @@ struct ua_audio {
 };
 struct ua_device { struct ua_audio audio; u32 mixer_rb_data[4]; bool mixer_rb_seen, aceface_done, mkii_pcm_failed; };
 """ + macros + csrc.extract(hdr, 'static inline int ua_preamp_gain_db_from_code(') +
+                       csrc.extract(csrc.source('ua_core.c'), 'bool ua_mkii_desktop(') +
                        csrc.extract(audio, 'bool ua_mkii_layout_ready(') +
                        csrc.extract(audio, 'static bool ua_mkii_io_ready(') +
                        csrc.extract(audio, 'static bool ua_mkii_pcm_ready(') + r"""
@@ -2074,6 +2076,21 @@ int main(void)
     assert(ua_mkii_io_ready(&u, true));
     u.mixer_rb_data[0] |= BIT(3);
     assert(!ua_mkii_io_ready(&u, true));
+    mkii_controls = 3;
+    for (int running = 0; running <= 1; running++) {
+        u.audio.transport_running = running;
+        u.mixer_rb_data[0] = BIT(3) | BIT(9) | 0x104; /* MIC pair, phantom and link */
+        assert(ua_mkii_pcm_ready(&u));
+        u.mixer_rb_data[0] = BIT(24); /* Hi-Z */
+        assert(ua_mkii_pcm_ready(&u));
+        REJECT(mixer_rb_data[0], U32_MAX);
+        REJECT(mixer_rb_data[3], U32_MAX);
+        REJECT(audio.chan_map[0].slot[1],0);
+        REJECT(audio.chan_map[1].ch_id[0],0x902);
+        REJECT(audio.io_layout_stale,1);
+        REJECT(audio.ax_fault_latch,1);
+    }
+    mkii_controls = 0;
     u.mixer_rb_data[0] = 65;
     REJECT(mixer_rb_data[0],65 | (1 << 3));
     regs[0] = 15 | BIT(5);

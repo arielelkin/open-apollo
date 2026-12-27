@@ -93,7 +93,12 @@ MODULE_PARM_DESC(mkii_monitor_test, "Allow the bounded Twin MkII DUO monitor ver
 
 static unsigned int mkii_controls;
 module_param(mkii_controls, uint, 0444);
-MODULE_PARM_DESC(mkii_controls, "Twin MkII DUO: 0 off, 1 desktop MON/HP/DIM/MONO/direct/LINE, 2 attended bench");
+MODULE_PARM_DESC(mkii_controls, "Twin MkII DUO: 0 off, 1 limited controls, 2 attended bench, 3 desktop mixer");
+
+bool ua_mkii_desktop(void)
+{
+	return mkii_controls == 3;
+}
 
 bool ua_mkii_duplex;
 module_param_named(mkii_duplex, ua_mkii_duplex, bool, 0444);
@@ -5133,7 +5138,7 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return -EINVAL;
 	if (mkii_monitor_test && (!ua_mkii_duplex || !mixer_mailbox))
 		return -EINVAL;
-	if (mkii_controls && (mkii_controls > 2 || mkii_monitor_test ||
+	if (mkii_controls && (mkii_controls > 3 || mkii_monitor_test ||
 			      !ua_mkii_duplex || !mixer_mailbox))
 		return -EINVAL;
 	if (mkii_test_bdf && strcmp(mkii_test_bdf, pci_name(pdev)))

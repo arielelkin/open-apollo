@@ -78,7 +78,8 @@ static void ua_write(struct ua_device *u, u32 reg, u32 value) {
     else assert(reg==120 && value==(u->mixer_zero_pending ? 0u : 0x10001u));
     bus_writes++;
 }
-''' + csrc.extract(csrc.source('ua_core.c'), 'static void ua_mixer_flush_before(') + csrc.extract(
+''' + csrc.extract(csrc.source('ua_core.c'), 'bool ua_mkii_desktop(') + csrc.extract(
+    csrc.source('ua_core.c'), 'static void ua_mixer_flush_before(') + csrc.extract(
     csrc.source('ua_core.c'), 'void ua_mixer_flush_settings(') + r'''
 static void msleep(int ms)
 {

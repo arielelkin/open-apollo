@@ -14,6 +14,7 @@ def test_monitor_sequence():
         csrc.extract(header, 'static inline int ua_preamp_gain_db_from_code('),
     ]
     functions = [
+        csrc.extract(core, 'bool ua_mkii_desktop('),
         csrc.extract(csrc.source('ua_audio.c'), 'bool ua_mkii_monitor_ready('),
         csrc.extract(core, 'int ua_mixer_write_setting_locked('),
         csrc.extract(core, 'static bool ua_mkii_monitor_fresh('),

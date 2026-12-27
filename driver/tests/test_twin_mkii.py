@@ -130,7 +130,7 @@ static int probe(const char *pdev)
 int main(void)
 {
 	enum { PANEL = 16, ONCE = 32, DUPLEX = 64, MONITOR = 128 };
-	for (int flags = 0; flags < 1024; flags++) {
+	for (int flags = 0; flags < 1280; flags++) {
 		mkii_test_bdf = flags & 1 ? "twin" : NULL;
 		identify_only = flags & 2 ? "twin" : NULL;
 		strips = flags & 4;
@@ -156,7 +156,7 @@ int main(void)
 			break;
 		}
 		if (mkii_controls)
-			allowed &= mkii_controls <= 2 && !mkii_monitor_test && ua_mkii_duplex && mixer_mailbox;
+			allowed &= mkii_controls <= 3 && !mkii_monitor_test && ua_mkii_duplex && mixer_mailbox;
 		touched = 0;
 		assert(probe("twin") == (allowed ? (identify_only ? 1 : 2) : -EINVAL));
 		assert(touched == allowed);

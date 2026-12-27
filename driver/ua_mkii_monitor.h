@@ -23,9 +23,38 @@ static const struct ua_mkii_monitor_change ua_mkii_steps[] = {
 static bool ua_mkii_fields_match(const struct ua_mkii_monitor_state *s,
 				  u32 flags, u32 monitor, u32 gain, u32 alt, bool target)
 {
-	return flags == (target ? s->target_flags : s->flags) &&
-		monitor == (target ? s->target_monitor : s->monitor) &&
-		gain == (target ? s->target_gain : s->gain) && alt == s->alt;
+	/* A desktop send is verified by both DSP rings and the route mask.
+	 * For a mailbox command, compare the complete panel until publication.
+	 * Then require the entire addressed field, even bits shared by old and
+	 * new values. A physical edit to a different control is independent.
+	 */
+	if (ua_mkii_desktop() && s->direct_busy)
+		return true;
+	flags ^= target ? s->target_flags : s->flags;
+	monitor ^= target ? s->target_monitor : s->monitor;
+	gain ^= target ? s->target_gain : s->gain;
+	if (ua_mkii_desktop() && s->busy && s->published > s->verified) {
+		switch (s->field_index) {
+		case 0: return !(flags & s->field_mask);
+		case 2: return !(monitor & s->field_mask);
+		case 3: return !(gain & s->field_mask);
+		default: return false;
+		}
+	}
+	return !flags && !monitor && !gain && alt == s->alt;
+}
+
+/* A front jack overrides the stored source of channel 1 only. Keep the
+ * addressed input on unlinked LINE for the entire transaction, including
+ * the unlocked waits before publication and during acknowledgement.
+ */
+static bool ua_mkii_line_edit_ready(struct ua_device *ua, unsigned int ch)
+{
+	u32 flags = ua->mixer_rb_data[0];
+
+	return !ua->audio.preamp[ch].custom && !ua->audio.preamp[ch].unison_owned &&
+		UA_RB_PREAMP_MICLINE(flags, ch) && !UA_RB_PREAMP_LINK(flags, 0) &&
+		!UA_RB_PREAMP_LINK(flags, 1) && (ch || !UA_RB_HIZ_DETECT(flags, 0));
 }
 
 static void ua_mkii_hp_reset(struct ua_mkii_monitor_state *s)
@@ -162,7 +191,7 @@ bool ua_mkii_line_ceilings(struct ua_device *ua, u32 limits[2])
 /* Called under ua->lock on every serviced snapshot, even while the DSP
  * mailbox is busy or the requesting task is asleep. A transient panel
  * change must not disappear behind the next sample. After publication
- * allow only the old state followed by the exact target, never a reversal.
+ * allow only the old value followed by the exact target, never a reversal.
  */
 void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns)
 {
@@ -182,8 +211,13 @@ void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns)
 	}
 	/* A bad sample can disappear between two userspace polls. Expire
 	 * earlier offers without learning a new unmute or restore level.
+	 * A direct change checks its own DSP receipt while it owns the route.
 	 */
-	if (!sample_ns || (mkii_controls && !ua_mkii_panel_words_valid(rb))) {
+	if (!sample_ns || (mkii_controls && !ua_mkii_panel_words_valid(rb)) ||
+	    (ua_mkii_desktop() && UA_RB_MON_VOLUME(rb[2]) > 192) ||
+	    (s->line_input && !ua_mkii_line_edit_ready(ua, s->line_input - 1)) ||
+	    (ua_mkii_desktop() && ua->audio.transport_running && !s->direct_busy &&
+	     ua_strips_mkii_monitor(ua) < 0)) {
 		ua_mkii_hp_reset(s);
 		ua_mkii_line_reset(s);
 		s->changed = ua->mixer_rb_generation + 1;
@@ -196,7 +230,7 @@ void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns)
 		ua_mkii_hp_observe(ua);
 		ua_mkii_line_observe(ua);
 	}
-	if (mkii_controls && ua->audio.transport_running) {
+	if (mkii_controls && !ua_mkii_desktop() && ua->audio.transport_running) {
 		u32 raw = UA_RB_MON_VOLUME(rb[2]);
 		bool full = !UA_RB_MON_MUTE(rb[2]) && !UA_RB_MON_DIM(rb[2]) &&
 			    !UA_RB_MON_MONO(rb[2]);
@@ -277,11 +311,15 @@ static int ua_mkii_monitor_sample(struct ua_device *ua,
 				   struct ua_mkii_observation *obs,
 				   enum ua_mkii_panel_scope scope)
 {
+	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
 	unsigned long flags;
 	int ret;
 
 	if (!ua->host || !READ_ONCE(ua->audio.dsp_service_running) ||
 	    !ua_mkii_monitor_fresh(ua) ||
+	    (s->line_input && !ua_mkii_line_edit_ready(ua, s->line_input - 1)) ||
+	    (ua_mkii_desktop() && s->busy && !s->direct_busy &&
+	     ua_strips_mkii_monitor(ua) < 0) ||
 	    (scope == UA_MKII_LINE && !ua_mkii_line_ready(ua)) ||
 	    !ua_mkii_monitor_ready(ua, scope == UA_MKII_BENCH_INPUT && mkii_controls == 2))
 		return -EIO;
@@ -338,12 +376,10 @@ static int ua_mkii_direct_parse(const char *buf, size_t count,
 	return ua_mkii_parse_deadline(buf + 11, 16, expires);
 }
 
-/* The Twin has no general mixer ioctl. Reuse its attended MON gate for
- * one analog fader at a time, with MON muted at minimum. Never re-open
- * PCM, change the record route or write a preamp/monitor register.
- * MON mute does not establish HP silence. Desktop enables require HP
- * at minimum. Keep disabling available if HP later rises. Leave headphones
- * disconnected for the recorder check, including both send transitions.
+/* One analog fader at a time. Never re-open PCM, change the record
+ * route or write a preamp/monitor register. The desktop can adjust
+ * sends during playback. Its input signal is independent of host volume.
+ * The older clients retain their original parked output checks.
  */
 static int ua_mkii_direct_change(struct ua_device *ua, unsigned int input,
 				 bool on, u64 expires, u64 generation)
@@ -388,9 +424,10 @@ static int ua_mkii_direct_change(struct ua_device *ua, unsigned int input,
 		goto done;
 	}
 	ret = mkii_controls ? -ESTALE : -EAGAIN;
-	if ((obs.monitor & UA_MKII_MON_FIELDS) != BIT(16) ||
-	    (mkii_controls == 1 && on && UA_RB_HP1_VOLUME(obs.monitor)) ||
-	    UA_RB_MON_DIM(obs.monitor) || UA_RB_MON_MONO(obs.monitor))
+	if (!ua_mkii_desktop() &&
+	    ((obs.monitor & UA_MKII_MON_FIELDS) != BIT(16) ||
+	     (mkii_controls == 1 && on && UA_RB_HP1_VOLUME(obs.monitor)) ||
+	     UA_RB_MON_DIM(obs.monitor) || UA_RB_MON_MONO(obs.monitor)))
 		goto done;
 	ret = -EAGAIN;
 	ua_mkii_monitor_baseline(s, &obs);
@@ -432,6 +469,8 @@ static int ua_mkii_direct_change(struct ua_device *ua, unsigned int input,
 		if (!ua_mkii_monitor_current(expires)) {
 			ret = -ETIMEDOUT;
 		} else {
+			if (ua_mkii_desktop())
+				ua_mkii_monitor_baseline(s, &obs);
 			s->direct_mask = target;
 			s->changed = ua->mixer_rb_generation + 1;
 			if (ua_strips_mkii_monitor(ua) != target)
@@ -500,6 +539,8 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 	default: return -EINVAL;
 	}
 	*target = (*target & ~batch->mask) | (batch->value & batch->mask);
+	s->field_index = batch->index;
+	s->field_mask = batch->mask;
 
 	for (i = 0; i < 60; i++) {
 		mutex_unlock(&ua->lock);
@@ -511,6 +552,9 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 			return -ETIMEDOUT;
 		if (ua->mixer_rb_generation == s->generation)
 			continue;
+		/* Recheck LINE ownership after sleeping. The lock stays held
+		 * from this snapshot through publication.
+		 */
 		ret = ua_mkii_monitor_sample(ua, &obs, scope);
 		if (ret)
 			return ret;
@@ -535,7 +579,7 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 
 	/* Wait for the DSP to consume both the write and the zero pass.
 	 * The first idle sample starts the fence. Two newer samples must
-	 * then match exactly, with no change in any other field. MIC/LINE
+	 * then confirm the target. Older modes require the full panel. MIC/LINE
 	 * readback can lag consumption. While still at the original state,
 	 * keep the fence armed without counting another confirmation.
 	 */
@@ -570,9 +614,7 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 			ret = -ETIMEDOUT;
 			if (s->moved && ua_mkii_monitor_current(expires)) {
 				s->verified = s->attempted;
-				s->flags = s->target_flags;
-				s->monitor = s->target_monitor;
-				s->gain = s->target_gain;
+				ua_mkii_monitor_baseline(s, &obs);
 				s->changed = obs.generation;
 				s->moved = false;
 				ret = 0;

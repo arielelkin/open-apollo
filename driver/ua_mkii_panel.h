@@ -116,7 +116,11 @@ static bool ua_mkii_panel_eligible(struct ua_device *ua, enum ua_mkii_panel_scop
 	bool hp = scope == UA_MKII_HEADPHONES;
 	unsigned int i;
 
-	if (!ua_mkii_panel_words_valid(rb) || UA_RB_HIZ_DETECT(rb[0], 0) ||
+	if (!ua_mkii_panel_words_valid(rb))
+		return false;
+	if (ua_mkii_desktop())
+		return scope == UA_MKII_MONITOR && UA_RB_MON_VOLUME(rb[2]) <= 192;
+	if (UA_RB_HIZ_DETECT(rb[0], 0) ||
 	    UA_RB_ALTMON_SEL(rb[6]) || UA_RB_TALKBACK(rb[6]))
 		return false;
 	/* Only desktop commands are independent of the encoder selection.
