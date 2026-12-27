@@ -184,6 +184,30 @@ def test_bad_panel(bad):
         panel.decode(bad)
 
 
+@pytest.mark.parametrize("extra", [
+    "input 1 line 1 phantom 0 gain 38 hiz1 ?",
+    "switches 2 pad 0 lowcut 0 phase 0 link",
+    "  monitor raw 61 mute 0 dim 0 mono 1",
+    "headphone raw ?", "selected_input ?", "headphone_focus mic",
+    "meter words bad", "altmon_select 4", "readback generation ?",
+    "no mixer readback yet", "invalid mixer readback",
+])
+def test_corrupt_rows_cannot_hide_behind_valid_readback(extra):
+    with pytest.raises(ValueError):
+        panel.decode(TEXT + extra + "\n")
+
+
+def test_cached_diagnostics_do_not_look_like_control_rows():
+    extra = ("monitor hp_ceiling 100\nmonitor unmuted_at_zero 1\n"
+             "source failure waiter generation 40 seq_wr 5 input 1 line 0 moved 1 error -5\n")
+    assert panel.decode(TEXT + extra) == panel.decode(TEXT)
+
+
+def test_ambiguous_optional_route_never_confirms_off():
+    extra = "  direct monitor input1\n"
+    assert panel.decode(TEXT + extra)[1]["direct_monitor"] == "unknown"
+
+
 def test_panel_console_and_cli(source, tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     monkeypatch.setattr(daemon, "HardwareBackend", lambda *a: pytest.fail("opened a device"))

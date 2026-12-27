@@ -18,29 +18,34 @@ PARAMETER = Path("/sys/module/ua_apollo/parameters/mkii_test_bdf")
 
 def decode(text):
     """The isolated Twin MkII DUO proc format, including stored MIC flags."""
-    def fields(pattern):
-        matches = re.findall("^" + pattern + "$", text, re.M)
-        if len(matches) != 1:
-            raise ValueError(f"missing or repeated panel field {pattern}")
-        return (int(matches[0]),) if isinstance(matches[0], str) else tuple(map(int, matches[0]))
+    if "invalid mixer readback" in text or "no mixer readback" in text:
+        raise ValueError("invalid mixer readback")
 
-    generation, = fields(r"readback generation ([1-9][0-9]*)")
-    mon, mute, dim, mono = fields(r"monitor raw (\d+) mute ([01]) dim ([01]) mono ([01])")
-    hp, talk = fields(r"headphone raw (\d+) talk ([01])")
-    alt, = fields(r"altmon_select\s+([0-3])")
+    def fields(name, pattern, convert=int):
+        # Count candidate rows first. A malformed second copy must not
+        # leave the first one looking authoritative to the live controls.
+        rows = re.findall(rf"^[ \t]*{name}\b.*$", text, re.M)
+        match = len(rows) == 1 and re.fullmatch(name + r"[ \t]+" + pattern, rows[0])
+        if not match:
+            raise ValueError(f"invalid or ambiguous panel field {name}")
+        return tuple(map(convert, match.groups()))
+
+    generation, = fields("readback", r"generation ([1-9][0-9]*)")
+    mon, mute, dim, mono = fields(r"monitor[ \t]+raw", r"(\d+) mute ([01]) dim ([01]) mono ([01])")
+    hp, talk = fields("headphone", r"raw (\d+) talk ([01])")
+    alt, = fields("altmon_select", r"([0-3])")
     result = dict(monitor_mute=bool(mute), monitor_dim=bool(dim), monitor_mono=bool(mono),
                   talkback_active=bool(talk), altmon_selection=alt)
     # Older drivers have no route telemetry. MON mute is independent.
-    routes = re.findall(r"^direct monitor (.*)$", text, re.M)
-    result["direct_monitor"] = (routes[0] if len(routes) == 1 and
-                                routes[0] in ("on", "off", "input1", "input2", "changing")
-                                else "unknown")
-    focus = re.findall(r"^headphone_focus\s+(unset|monitor|headphone)$", text, re.M)
-    selected, = fields(r"selected_input\s+([0-7])")
-    if len(focus) != 1 or (focus[0] == "unset" and selected >= 2):
+    routes = re.findall(r"^[ \t]*direct\b.*$", text, re.M)
+    route = len(routes) == 1 and re.fullmatch("direct monitor (on|off|input1|input2|changing)", routes[0])
+    result["direct_monitor"] = route[1] if route else "unknown"
+    focus, = fields("headphone_focus", "(unset|monitor|headphone)", str)
+    selected, = fields("selected_input", "([0-7])")
+    if focus == "unset" and selected >= 2:
         raise ValueError("unrecognized Twin panel selection")
     result["front_panel_input"] = selected
-    result["front_panel_focus"] = focus[0]
+    result["front_panel_focus"] = focus
     for name, value in (("monitor", mon), ("hp1", hp)):
         if value > 192:
             raise ValueError("unverified output level")
@@ -48,23 +53,21 @@ def decode(text):
         result[name + "_level_tapered"] = monitor_hw_to_tapered(value)
     for i in range(2):
         line, phantom, gain, hiz = fields(
-            rf"input {i+1} line ([01]) phantom ([01]) gain (\d+) hiz1 ([01])")
+            rf"input[ \t]+{i+1}", r"line ([01]) phantom ([01]) gain (\d+) hiz1 ([01])")
         if gain != 0 and not 10 <= gain <= 65:
             raise ValueError("invalid input gain")
         if i and result["preamp_0_hiz"] != bool(hiz):
             raise ValueError("inconsistent Hi-Z")
         result["preamp_0_hiz"] = bool(hiz)
         pad, lowcut, phase, link = fields(
-            rf"switches {i+1} pad ([01]) lowcut ([01]) phase ([01]) link ([01])")
+            rf"switches[ \t]+{i+1}", "pad ([01]) lowcut ([01]) phase ([01]) link ([01])")
         prefix = f"preamp_{i}_"
         result[prefix + "gain"] = gain
         for key, value in (("micline", line), ("48v", phantom), ("pad", pad),
                            ("lowcut", lowcut), ("phase", phase), ("link", link)):
             result[prefix + key] = bool(value)
-    lanes = re.findall(r"^meter words ([0-9a-f]{8}) ([0-9a-f]{8})$", text, re.M)
-    if len(lanes) != 1:
-        raise ValueError("missing or repeated meter words")
-    return generation, result, tuple(int(word, 16) for word in lanes[0])
+    lanes = fields("meter", r"words ([0-9a-f]{8}) ([0-9a-f]{8})", lambda word: int(word, 16))
+    return generation, result, lanes
 
 
 class Panel:
