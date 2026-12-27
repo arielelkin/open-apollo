@@ -354,7 +354,10 @@ native path has been tested with simulated PCMs and real PipeWire and
 Ardour processes. At 48 kHz on PipeWire 1.0.5, a JACK echo test took
 about 100 ms from LINE to MON. This is still audible when monitoring
 vocals. JACK reported 56 ms on capture and 45 ms on playback.
-The tests omit converter, DSP and plug-in delay. See
+Two Ardour 8.4 checks with **In** selected included an armed recording.
+Nine markers per run passed from simulated inputs through the track
+to MON in 104–107 ms. One run exercised the driver's PCM callbacks with
+a simulated DMA ring. The tests omit converter, DSP and plug-in delay. See
 [the latency tests](#build-and-test-without-hardware).
 
 Both internal streams join the stock `pipewire.dummy` clock group.
@@ -483,6 +486,18 @@ sound-on-sound recording, the template requests **Disk** to avoid a second
 copy of the live input. In Ardour 8.4 with **Disk** forced we sometimes
 measured a fragment of the new take at Stop in a simulated session. Use the
 Audio Hardware and Auto combination above for a silent recording pass.
+
+To hear the live track through Ardour on headphones, first mute the
+Twin's physical MON and start HP low. Turn off both Console **Input
+monitoring** sends and select **In** alone on the track. This also
+works with transport stopped. Allow for the [measured software
+delay](#make-both-channels-available-in-sound-settings) of about 100 ms.
+Check the track and Master meters and leave both unmuted.
+Turning up HP cannot restore a muted Ardour Master or OS
+output. The track still feeds Master, so unmuting MON can put the live
+mic on the speakers. Return the track to its previous [monitoring
+mode](https://manual.ardour.org/appendix/monitor-modes/) before
+listening to the take.
 
 Ardour routes the metronome and audition preview separately from Master.
 Before using either, check its destination in Ardour's routing grid.

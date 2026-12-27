@@ -229,6 +229,9 @@ server, OS defaults and application launchers stay under your control.
 The [audio notes](../mixer-engine/PANEL-AUDIO.md#make-both-channels-available-in-sound-settings)
 distinguish the native desktop path's software tests from the earlier
 hardware observations. For Ardour, use the system PipeWire JACK library.
+See [recording and monitoring](../mixer-engine/PANEL-AUDIO.md#ardour)
+for the stereo template, hearing a live input through Ardour and
+replaying a take.
 
 ```sh
 bash scripts/install-uaconsole.sh --desktop-audio --check
