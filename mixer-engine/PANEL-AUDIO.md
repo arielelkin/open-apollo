@@ -141,6 +141,22 @@ These tests can catch an empty playback ring even if the pointer has wrapped.
 The driver host tests cover shared locking separately. Neither fixture runs
 a kernel interrupt or accesses hardware. The unlink case needs `pw-dump`.
 
+To isolate the delay heard when monitoring through a DAW, run
+`python3 mixer-engine/tests/audio/run.py --desktop-latency`. This needs
+the Pulse tunnel module and `pactl`. A direct link takes the place of DAW
+processing. The first run connects LINE to MON in the private engine.
+The second connects the corresponding endpoints in a simulated desktop
+at 1,024 frames. Add `--pipewire-prefix /absolute/path` to test a different
+engine runtime while retaining the system desktop packages.
+
+The test reports three stereo marker delays on the same simulated clock,
+including the offset between capture and playback preparation. It checks
+both channels for gaps between markers and the other outputs for silence.
+These numbers exclude converters, DSP and DAW processing. They measure
+software routing delay and cannot establish the latency of a hardware send.
+Each run samples one startup per route. Compare separate runs to see the
+variation in tunnel buffering.
+
 The same test runs from pytest when these dependencies are present.
 `python3 -m pytest mixer-engine/tests/test_panel_audio.py -k desktop_tunnels`
 also runs the desktop and backend on two isolated graphs. It resumes a

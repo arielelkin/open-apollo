@@ -95,6 +95,10 @@ static int prepare(snd_pcm_ioplug_t *io)
     s->batch = io->stream == SND_PCM_STREAM_CAPTURE && access("batch-capture", F_OK) == 0;
     s->late_pair = s->batch && access("late-pair", F_OK) == 0;
     s->origin = frame();
+    /* Compare LINE and MON sample indices even when PREPAREs are staggered. */
+    char origin[48];
+    snprintf(origin, sizeof(origin), "origin %llu", (unsigned long long)s->origin);
+    mark(io, origin);
 #ifdef PCM_CLOCK_PLUGIN
     qa_open(io->stream == SND_PCM_STREAM_CAPTURE, s->origin);
 #endif

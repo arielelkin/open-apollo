@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Run the foreground audio path on simulated ALSA devices only."""
 from array import array
+import argparse
 import asyncio
 from collections import Counter
 import contextlib
@@ -12,6 +13,7 @@ import os
 from pathlib import Path
 import select
 import shlex
+import shutil
 import signal
 import subprocess as sp
 import sys
@@ -591,12 +593,115 @@ def build(root, *, worker_lag=None):
     build_clock(root, worker_lag=worker_lag)
 
 
+async def desktop_latency(root, mode, prefix):
+    """Measure LINE to MON with a direct PipeWire link in place of a DAW."""
+    import oa_desktop as desktop
+
+    backend = root / mode
+    backend.mkdir(mode=0o700)
+    line = backend / "line.raw"
+    with line.open("xb") as f:
+        f.truncate(40 * RATE * 64)
+    direct = mode == "direct"
+    user = audio.Supervisor(backend if direct else backend / "desktop", lambda: None)
+
+    def measure():
+        session = desktop.Desktop(backend, env=user.env, pactl=shutil.which("pactl"), normal=True)
+        with contextlib.nullcontext() if direct else session:
+            names = desktop.TARGETS if direct else desktop.NAMES
+            for side in ("FL", "FR"):
+                session.pipewire("pw-link", f"{names['source']}:capture_{side}",
+                                 f"{names['sink']}:playback_{side}")
+
+            # Schedule three short stereo pulses after startup. Measure sample
+            # indices on the common mock clock, independent of file buffering.
+            log = (backend / "pcm.calls").read_text().splitlines()
+            origin = {row[0]: int(row.split()[2]) for row in log if " origin " in row}
+            assert origin.keys() == {"C", "P"}, "missing PREPARE clock"
+            start = time.monotonic_ns() * RATE // 10**9 - origin["C"] + RATE
+            sent = [start + n * RATE for n in range(3)]
+            # Keep both channels active between markers to catch silent gaps.
+            # A smooth pulse avoids threshold crossings from resampler ringing.
+            pulse = array("i", [2**25, -2**25] + [0] * 14) * RATE
+            for i in range(128):
+                peak = 2**25 + round(2**26 * math.sin(math.pi * i / 128)**2)
+                pulse[i * 16], pulse[i * 16 + 1] = peak, -peak
+            with line.open("r+b") as f:
+                for frame in sent:
+                    f.seek(frame * 64)
+                    pulse.tofile(f)
+            output = backend / "monitor.raw"
+            deadline = time.monotonic() + 7
+            while output.stat().st_size < (sent[-1] + 2 * RATE) * 40:
+                assert (backend / "ready").exists() and time.monotonic() < deadline
+                time.sleep(.05)
+            if not direct:
+                session.check()
+            with output.open("rb") as f:
+                data = array("i", f.read((sent[-1] + 2 * RATE) * 40))
+            assert all(not any(data[lane::10]) for lane in range(2, 10)), "unexpected output"
+            received = []
+            for i, sample in enumerate(data[::10]):
+                if sample > 2**26 and (not received or i - received[-1] > 2048):
+                    assert data[i * 10 + 1] < -(2**26), "missing right channel"
+                    received.append(i)
+            assert len(received) == len(sent), (mode, sent, received)
+            rising = next(i for i, sample in enumerate(pulse[::16]) if sample > 2**26)
+            delay = [b + origin["P"] - a - rising - origin["C"] for a, b in zip(sent, received)]
+            assert min(delay) > 0
+            gaps = [i for i in range(received[0] * 10, received[-1] * 10, 10)
+                    if data[i] < 2**22 or data[i + 1] > -(2**22)]
+            silent = sum(data[i] == data[i + 1] == 0 for i in gaps)
+            print(mode, delay, "frames", [round(n * 1000 / RATE, 1) for n in delay], "ms",
+                  len(gaps), "low-level frames,", silent, "silent", flush=True)
+            assert not gaps, (mode, "stereo gaps", len(gaps))
+
+    try:
+        if not direct:
+            user.folder.mkdir(mode=0o700)
+            # Only the simulated desktop runs at 1024. The engine stays at 2048.
+            with patch.object(audio, "SERVER", audio.SERVER.replace("2048", "1024")):
+                await user.prepare()
+        ready = asyncio.Event()
+        task = asyncio.create_task(audio.serve(backend, lambda: PCM, lambda: None,
+                                               lambda _: ready.set(), plugins=root,
+                                               pipewire_prefix=prefix, unity=True))
+        try:
+            await user.wait(lambda: ready.is_set() or task.done(), "fake duplex", timeout=10)
+            if task.done():
+                task.result()
+            await asyncio.to_thread(measure)
+            assert not task.done()
+            lifecycle(backend, True)
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+    finally:
+        user.stop()
+
+
 def main():
     if os.geteuid() == 0 or not __debug__:
         sys.exit("Run unprivileged with Python checks enabled")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--desktop-latency", action="store_true",
+                        help="measure the direct and desktop LINE to MON delay with mock PCMs")
+    parser.add_argument("--pipewire-prefix", type=Path)
+    args = parser.parse_args()
+    if args.pipewire_prefix and not args.desktop_latency:
+        parser.error("--pipewire-prefix requires --desktop-latency")
+    if args.desktop_latency and not shutil.which("pactl"):
+        parser.error("--desktop-latency requires pactl")
     with tempfile.TemporaryDirectory(prefix="oa-test-", dir="/tmp") as work:
         root = Path(work)
         build(root)
+        if args.desktop_latency:
+            sys.path.insert(0, str(CLI.parent))
+            print("48 kHz LINE to MON, 2048 engine / 1024 desktop", flush=True)
+            for mode in ("direct", "desktop"):
+                asyncio.run(desktop_latency(root, mode, args.pipewire_prefix))
+            return
         reject_invalid_playback(root)
         adapter_stops(root)
         (root / "unity").mkdir(mode=0o700)
