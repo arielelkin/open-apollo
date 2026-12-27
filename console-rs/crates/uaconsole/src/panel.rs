@@ -231,6 +231,13 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
                strip.preamp.as_ref().and_then(|_| mixer.panel_control(PanelControl::Link)));
     }
     if !mixer.panel_reports(&format!("{}/DirectMonitor", strip.base)) { return; }
+    if let Some((monitor, muted)) = mixer.panel_input_mix(index) {
+        switch(ui, Rect::new(x, 406.0, w, 32.0), "Input monitoring", Some(monitor), GREEN,
+               mixer.panel_control(PanelControl::InputMonitoring(index)));
+        mute_button(ui, Rect::new(x, 444.0, w, 32.0), 0.0, Some(muted),
+                    mixer.panel_control(PanelControl::InputMute(index)));
+        return;
+    }
     let active = match mixer.panel_input_monitor(index) {
         Some("on") => Some(true),
         Some("off") => Some(false),

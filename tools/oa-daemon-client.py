@@ -188,6 +188,9 @@ def panel_paths(tree, meters=False, *, root=None):
                     continue
                 paths = [f"{base}/{key}/value" for key in ("IOType", "Stereo", "DirectMonitor")
                          if reported(props, key)]
+                if observer:
+                    paths += [f"{base}/{key}/value" for key in ("InputMonitoring", "MonitorMute")
+                              if props.get(key, {}).get("panel_session") is True]
                 paths += [f"{base}/preamps/0/{key}/value" for key in
                           ("Gain", "48V", "Pad", "LowCut", "Phase", "HiZ") if reported(pre, key)]
             else:
@@ -266,6 +269,10 @@ def meter_lines(rows, values, *, stored_mic=False, width=None):
                     yield "  " + offered
             if "FrontPanelFocus" in controls:
                 detail.append("Focus " + label(controls["FrontPanelFocus"]).upper())
+        elif "InputMonitoring" in controls:
+            detail.extend(switches(controls, (("InputMonitoring", "Input monitoring"),
+                                              ("MonitorMute", "Mute"))))
+            detail.append("Send " + direct_state(controls.get("DirectMonitor")))
         elif "DirectMonitor" in controls:
             detail.append("Monitor " + direct_state(controls["DirectMonitor"]))
         if "IOType" in controls:
@@ -309,7 +316,7 @@ def cmd_panel(conn: Conn, args) -> int:
     meters = getattr(args, "meters", False)
     fields = ("PanelReadOnly,DeviceOnline,DeviceTypeID,Name,IOType,Gain,48V,Pad,LowCut,Phase,HiZ,CRMonitorLevel,Mute,"
               "DimOn,MixToMono,MeterLevel,Stereo,SelectedOnFront,AltMonSelection,DirectMonitor,"
-              "DirectMonitorAvailable,FrontPanelFocus,PanelControls,PanelMonitorOffer")
+              "InputMonitoring,MonitorMute,DirectMonitorAvailable,FrontPanelFocus,PanelControls,PanelMonitorOffer")
     if meters:
         fields += ",MeterPeakLevel,MeterClip,Clip"
     # TalkbackOn lives at the root and must have its own readback marker.

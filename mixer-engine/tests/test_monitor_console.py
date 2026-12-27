@@ -303,14 +303,27 @@ async def desktop(record, *, interrupted=False):
                 await gui.wait()
 
 
-async def runtime_console(*, desktop, bench):
+async def runtime_console(*, desktop, bench, managed=False):
     """Use the same panel and local socket as a session owner, without hardware."""
-    async with running(runtime=True, bench=bench, bench_inputs=bench) as (session, source, port):
+    async with running(runtime=True, bench=bench, bench_inputs=bench, managed=managed) as (session, source, port):
         folder = session.path.parent
         script = folder / "controls.drive"
         lines = ["await text Input monitoring OFF", "text Hardware knob", "text MON UNMUTE",
                  "text Stereo link OFF", "text Speakers / ALT Main"]
-        if desktop and bench:
+        if managed:
+            source.applied = dict(hp1_level_raw=0, hp1_level_tapered=0.)
+            session.observer.refresh_panel()
+            lines += [
+                "await text Blue outlines", "text Input monitoring OFF MUTE",
+                "click @130,462", "await text Input monitoring OFF UNMUTE",
+                "await text Blue outlines", "click @130,422", "await text Input monitoring ON UNMUTE",
+                "await text Blue outlines", "echo silent",
+                "click @130,460", "await text Input monitoring ON MUTE", "await text Blue outlines",
+                "click @350,422", "await text Blue outlines", "notext Input monitoring OFF",
+                "click @130,460", "await text Input monitoring ON UNMUTE", "await text Blue outlines",
+                "click @350,422", "await text Input monitoring OFF MUTE", "await text Blue outlines",
+            ]
+        elif desktop and bench:
             # Even an explicitly supplied bench socket must not grant the
             # desktop session access to the extra operations.
             lines += [
@@ -484,7 +497,9 @@ async def runtime_console(*, desktop, bench):
             if desktop:
                 gui.stdin.write(b'{"phase":"ready","id":1}\n')
                 await gui.stdin.drain()
-                if bench:
+                if managed:
+                    await asyncio.wait_for(gui.stdout.readuntil(b"silent\n"), 10)
+                elif bench:
                     await asyncio.wait_for(gui.stdout.readuntil(b"linking\n"), 10)
                     assert source.applied is None
                     linked = dict(preamp_0_link=True, preamp_1_link=True, preamp_1_gain=41,
@@ -533,7 +548,11 @@ async def runtime_console(*, desktop, bench):
                     source.line_ceiling = (38, 10)
                     source.applied = dict(source.current, preamp_1_gain=10)
             assert await asyncio.wait_for(gui.wait(), 30) == 0
-            if desktop and bench:
+            if managed:
+                assert source.direct == "off" and not session.invalid
+                assert [session._mix_state(b) for b in session.observer.profile.inputs] == [
+                    (True, True), (False, False)]
+            elif desktop and bench:
                 assert source.applied is linked
                 assert source.state == (0, True) and source.direct == "off"
             elif desktop:
@@ -558,6 +577,9 @@ async def runtime_console(*, desktop, bench):
 @unittest.skipUnless(sys.platform.startswith("linux") and CONSOLE and os.getuid() != 0,
                      "set OA_TEST_UACONSOLE to the built Linux Console as a desktop user")
 class MonitorConsole(unittest.TestCase):
+    def test_independent_input_monitoring_and_mute(self):
+        asyncio.run(runtime_console(desktop=True, bench=False, managed=True))
+
     def test_runtime_desktop_controls(self):
         asyncio.run(runtime_console(desktop=True, bench=False))
 

@@ -26,6 +26,7 @@ FIELDS = {"level": "monitor_level_raw", "mute": "monitor_mute", "hp": "hp1_level
 EFFECT_LIMIT = 136  # -28 dB on MON
 LINE_CONTROLS = ("gain1", "gain2", "hpf1", "hpf2", "phase1", "phase2")
 LINE_PERMISSION = "line-controls"
+MIX_FLAGS = {"monitor": "InputMonitoring", "imute": "MonitorMute"}
 
 
 def effects(values):
@@ -212,8 +213,11 @@ class PanelControls(LocalMonitor):
     profile_type = TwinMkII
     property_path = "/devices/0/PanelControls"
 
-    def __init__(self, observer, path, *, bench=False, bench_inputs=False):
+    def __init__(self, observer, path, *, bench=False, bench_inputs=False, desktop=False):
         super().__init__(observer, path)
+        _require(not (bench and desktop), "conflicting control owners")
+        self.desktop = desktop
+        self.closing = False
         self.bench = bench
         self.bench_inputs = bench_inputs
         self.line_permission = None
@@ -228,6 +232,14 @@ class PanelControls(LocalMonitor):
         self.confirmed_inputs = LINE_PAIR
         self.unmuted_at_zero = False
         self.resume = self.generation = 0
+        # These choices belong to this mixer session. DirectMonitor
+        # remains the independently observed DSP send, never a preference.
+        if desktop:
+            for base in observer.profile.inputs:
+                for name in MIX_FLAGS.values():
+                    path = f"{base}/{name}"
+                    observer.state.add_runtime_property(path, dict(type="bool", value=False, readonly=True))
+                    observer.state.get_prop_dict(path)["panel_session"] = True
 
     def accepts_route(self, direct, parked):
         if self.busy and self.target["direct_monitor"] != self.route:
@@ -245,9 +257,45 @@ class PanelControls(LocalMonitor):
         return self.bench and bool(self._options(values))
 
     def _options(self, values):
-        return capabilities(values, self.bench, self.resume,
-                            getattr(self.observer.source, "hp_ceiling", 0),
-                            bench_inputs=self.bench_inputs, line_ceiling=self._line_limits())
+        options = capabilities(values, self.bench, self.resume,
+                               getattr(self.observer.source, "hp_ceiling", 0),
+                               bench_inputs=self.bench_inputs, line_ceiling=self._line_limits())
+        if self.desktop and (self.closing or not self.line_permission.is_file()):
+            if not self.closing:
+                return ()
+            # Only the existing send(s) may be cleared after withdrawal.
+            return tuple(k for k in options if k.startswith("direct") and
+                         values["direct_monitor"] in ("on", "input" + k[-1]))
+        if self.desktop and values["direct_monitor"] == self.route:
+            # A choice which leaves the send silent needs no hardware
+            # permission. A change to the send needs the usual grant.
+            keys = list(options)
+            for n, base in enumerate(self.observer.profile.inputs, 1):
+                direct = f"direct{n}"
+                monitoring, muted = self._mix_state(base)
+                if muted or direct in options:
+                    keys.append(f"monitor{n}")
+                if not monitoring or direct in options:
+                    keys.append(f"imute{n}")
+                if muted and direct in options:
+                    keys.remove(direct)
+            return tuple(keys)
+        return options
+
+    def _mix_state(self, base):
+        get = self.observer.state.get_value
+        return get(base + "/InputMonitoring"), get(base + "/MonitorMute")
+
+    def _mix_edit(self, key, value):
+        """Resolve a single choice against the other one in the live tree."""
+        base = self.observer.profile.inputs[int(key[-1]) - 1]
+        name = MIX_FLAGS.get(key[:-1], "InputMonitoring")  # also handles directN
+        monitoring, muted = self._mix_state(base)
+        if name == "MonitorMute":
+            muted = bool(value)
+        else:
+            monitoring = bool(value)
+        return (f"{base}/{name}", bool(value)), int(monitoring and not muted)
 
     def _line_limits(self):
         limits = getattr(self.observer.source, "line_ceiling", None)
@@ -263,6 +311,12 @@ class PanelControls(LocalMonitor):
             return True
         limits = self._line_limits()
         return bool(limits and (not key.startswith("gain") or change.target <= limits[int(key[-1])-1]))
+
+    def permitted(self, change):
+        """Check again immediately before dispatch, including queued work."""
+        if self.desktop and (self.closing or not self.line_permission.is_file()):
+            return self.closing and change.operation in ("direct1", "direct2") and change.target == 0
+        return self.line_allowed(change)
 
     def accepts_effects(self, values):
         # Desktop users also operate physical switches. A recorder run
@@ -282,6 +336,7 @@ class PanelControls(LocalMonitor):
     def activate(self, write, *, line_permission=None):
         """Called only after both streams are running and their owners checked."""
         _require(not self.invalid and self.write is None, "control session unavailable")
+        _require(not self.desktop or line_permission is not None, "desktop permission missing")
         self.line_permission = line_permission
         self.write = write
 
@@ -297,7 +352,20 @@ class PanelControls(LocalMonitor):
         # succeeds. A later knob turn is independent of that receipt.
         if not self.bench and self.target["direct_monitor"] != self.previous["direct_monitor"]:
             return values["direct_monitor"] == self.target["direct_monitor"]
+        if self.desktop:
+            return self._matches_fields(values, self.target)
         return values == self.target
+
+    def _matches_fields(self, values, sample):
+        # A concurrent physical edit cannot confirm a command. Compare
+        # every field changed by that command, including derived levels.
+        return all(values[k] == sample[k] for k in self.target if self.target[k] != self.previous[k])
+
+    def _before_target(self, values):
+        if (self.target["direct_monitor"] != self.previous["direct_monitor"]
+                and values["direct_monitor"] == "changing"):
+            return self.desktop or values == dict(self.previous, direct_monitor="changing")
+        return self._matches_fields(values, self.previous) if self.desktop else values == self.previous
 
     def sample(self, values):
         now = _now()
@@ -314,16 +382,22 @@ class PanelControls(LocalMonitor):
                 self.mismatch = True
             if self._matches_target(values):
                 self.moved = True
-            elif self.moved or (values != self.previous and not (
-                    self.target["direct_monitor"] != self.previous["direct_monitor"]
-                    and values == dict(self.previous, direct_monitor="changing"))):
+            elif self.moved or not self._before_target(values):
                 self.mismatch = True
         elif self.write and not self.invalid:
+            # The owner renames the marker when leaving Ready. Do not
+            # acknowledge withdrawal while a command is still in flight.
+            ending = (self.desktop and not self.closing
+                      and self.line_permission.with_name("controls-closing").is_file())
+            if ending:
+                self.closing = True
             options = self._options(values)
-            if (self.options != options or self.previous != values or
+            if (ending or self.options != options or self.previous != values or
                     now - self.stamp >= .5):
                 self.previous = values.copy()
                 self._advertise(options)
+            if ending:
+                self.line_permission.with_name("controls-idle").touch(mode=0o600, exist_ok=False)
         self.stamp = now
 
     def _live(self):
@@ -344,19 +418,33 @@ class PanelControls(LocalMonitor):
                 return
             key, value = match[2].decode(), int(match[3])
             if (match[1].decode() != nonce or nonce != self.nonce or self.busy or
-                    not self._live() or key not in OPERATIONS or key not in self.options):
+                    not self._live() or key not in self.options):
                 await self._decline(writer, line)
                 return
+            mix = None
+            if self.desktop and key[:-1] in (*MIX_FLAGS, "direct"):
+                mix, send = self._mix_edit(key, value)
+                if (value not in (0, 1) or self.observer.state.get_value(mix[0]) == mix[1]
+                        or key not in self._options(self.previous)):
+                    await self._decline(writer, line)
+                    return
+                if send == (self.route in ("on", "input" + key[-1])):
+                    self.observer._push_to_clients(*mix)
+                    self._advertise(self._options(self.previous))
+                    writer.write(b"applied " + line)
+                    await asyncio.wait_for(writer.drain(), .5)
+                    return
+                key, value = "direct" + key[-1], send
             deadline = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 3_000_000_000
             limit = hp_limit(self.previous, self.bench, getattr(self.observer.source, "hp_ceiling", 0))
             change = Change(key, value, self.generation, deadline, limit if key == "hp" else 0)
             target = change.expected(self.previous)
-            if target is None or not self.line_allowed(change) or (not self.bench and key == "level" and
+            if target is None or not self.permitted(change) or (not self.bench and key == "level" and
                                   self.previous["monitor_mute"] and value > self.previous["monitor_level_raw"]):
                 self._advertise(self._options(self.previous))
                 await self._decline(writer, line)
                 return
-            await self._apply(change, target, writer, line)
+            await self._apply(change, target, writer, line, mix)
         except (OSError, EOFError, asyncio.LimitOverrunError, asyncio.TimeoutError):
             pass
         finally:
@@ -368,7 +456,7 @@ class PanelControls(LocalMonitor):
         writer.write(b"declined " + line)
         await asyncio.wait_for(writer.drain(), .5)
 
-    async def _apply(self, change, target, writer, line):
+    async def _apply(self, change, target, writer, line, mix=None):
         self.busy = True
         self.idle.clear()
         self.target = target
@@ -401,6 +489,8 @@ class PanelControls(LocalMonitor):
             self.route = target["direct_monitor"]
             self.confirmed_effects = effects(target)
             self.confirmed_inputs = connections(target)
+            if mix:
+                self.observer._push_to_clients(*mix)
             writer.write(b"applied " + line)
             await asyncio.wait_for(writer.drain(), .5)
             confirmed = True

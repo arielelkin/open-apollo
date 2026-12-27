@@ -18,6 +18,8 @@ pub enum PanelControl {
     Level,
     Mute,
     Direct(usize),
+    InputMonitoring(usize),
+    InputMute(usize),
     /// Physical output number from HeadphoneOutput, starting at one.
     Headphones(usize),
     Dim,
@@ -170,6 +172,19 @@ impl EngineMixer {
 
     pub fn panel_input_monitor(&self, index: usize) -> Option<&str> {
         self.panel_value(&format!("/devices/0/inputs/{index}/DirectMonitor"))?.as_str()
+    }
+
+    /// Only the mixer can report these choices. Neither the preamp nor
+    /// the actual DSP send alone identifies a muted monitor mix.
+    pub fn panel_input_mix(&self, index: usize) -> Option<(bool, bool)> {
+        if !self.panel_live() { return None; }
+        let flag = |name| {
+            let path = format!("/devices/0/inputs/{index}/{name}");
+            let prop = self.store.property(&path)?;
+            if prop.extra.get("panel_session")?.as_bool() != Some(true) { return None; }
+            self.store.value(&path)?.as_bool()
+        };
+        Some((flag("InputMonitoring")?, flag("MonitorMute")?))
     }
 
     pub fn panel_input_action(&self, index: usize) -> Option<ControlId> {
@@ -342,7 +357,9 @@ impl Client {
         }
         // The observer does not attach a nonce to samples. An earlier
         // transient match cannot be attributed to this receipt.
-        if p.received && confirmed && Some(p.offer.target) == live {
+        // Runtime receipts use the commanded field's readback. A physical
+        // MON turn in the meantime is independent of an input edit.
+        if p.received && confirmed && (p.offer.runtime.is_some() || Some(p.offer.target) == live) {
             // The runtime has a typed receipt, never external recorder proof.
             self.verified = self.pending.take().map(|p| p.offer).filter(|o| o.runtime.is_none());
             return true;
@@ -409,6 +426,16 @@ mod tests {
         client.pending.as_mut().unwrap().start = Instant::now() - LIMIT;
         assert!(client.poll(after, Some(5), true));
         assert!(client.failed && client.verified.is_none());
+    }
+
+    #[test]
+    fn runtime_needs_its_own_readback_after_an_unrelated_knob_turn() {
+        let (mut client, sender) = pending();
+        client.pending.as_mut().unwrap().offer.runtime = Some((PanelControl::InputMute(0), 1));
+        sender.send(Receipt::Confirmed).unwrap();
+        assert!(!client.poll(Some((88, true)), Some(5), false));
+        assert!(client.poll(Some((87, true)), Some(5), true));
+        assert!(!client.failed && client.pending.is_none() && client.verified.is_none());
     }
 
     #[test]

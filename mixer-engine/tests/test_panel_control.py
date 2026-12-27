@@ -56,6 +56,81 @@ def test_desktop_controls_and_readback():
 
 
 @unprivileged
+def test_desktop_input_monitor_and_mute():
+    async def run():
+        async with running(runtime=True, managed=True) as (session, source, port):
+            writes = []
+
+            def write(change):
+                writes.append((change.operation, change.target))
+                source.write(change)
+
+            session.write = write
+
+            async def edit(n, op, value, *, ok=True):
+                result = await cli(session, port, "--socket", session.path, str(n), op, value,
+                                   verb="input")
+                assert result[0] == (0 if ok else 1), result
+
+            # HP starts up. With no send, muting is a local mix choice.
+            await edit(1, "monitor", "on", ok=False)
+            nonce = session.nonce
+            await edit(1, "mute", "on")
+            assert nonce != session.nonce
+            replay = f"{nonce} imute1 0\n".encode()
+            assert await request(session.path, replay) == b"declined " + replay
+            await edit(1, "monitor", "on")
+            await edit(1, "mute", "off", ok=False)
+            await edit(1, "direct", "on", ok=False)
+            assert not writes and source.direct == "off"
+            code, out, err = await cli(session, port, "--meters", verb="panel")
+            assert code == 0 and "Input monitoring ON Mute ON Send OFF" in out, (out, err)
+            # Both LINE ceilings coexist with the new controls. An edit
+            # to one choice never silently toggles the other.
+            assert (await cli(session, port, "hp", "-96"))[0] == 0
+            assert "line1max39" in session.options and "imute1" in session.options
+            await edit(2, "gain", "38")
+            await edit(1, "mute", "off")
+            await edit(2, "monitor", "on")
+            assert source.direct == "on"
+            await edit(1, "mute", "on")
+            assert source.direct == "input2"
+            await edit(1, "monitor", "off")
+            await edit(1, "mute", "off")
+            await edit(2, "direct", "off")
+            assert source.direct == "off" and not session.invalid
+            assert writes == [("hp", 0), ("gain2", 38), ("direct1", 1), ("direct2", 1),
+                              ("direct1", 0), ("direct2", 0)]
+            await edit(2, "mute", "on")
+        async with running(runtime=True, managed=True) as (session, source, port):
+            for base in session.observer.profile.inputs:
+                assert session._mix_state(base) == (False, False)
+                for prop in control.MIX_FLAGS.values():
+                    meta = session.observer.state.get_prop_dict(base + "/" + prop)
+                    assert meta["readonly"] and meta["panel_session"] and not meta.get("panel_readback")
+    asyncio.run(run())
+
+
+@unprivileged
+def test_input_mix_rejects_stale_requests_and_withdrawal():
+    async def run():
+        async with running(runtime=True, managed=True) as (session, source, port):
+            assert (await cli(session, port, "hp", "-96"))[0] == 0
+            base = session.observer.profile.inputs[0]
+            session.write = Mock(side_effect=OSError(errno.ESTALE, "stale"))
+            line = f"{session.nonce} monitor1 1\n".encode()
+            assert await request(session.path, line) == b"declined " + line
+            assert session._mix_state(base) == (False, False) and source.direct == "off"
+            await wait(lambda: session.nonce)
+            assert session.write.call_count == 1
+            line = f"{session.nonce} imute1 1\n".encode()
+            session.line_permission.rename(session.line_permission.with_name("controls-closing"))
+            assert await request(session.path, line) == b"declined " + line
+            assert session._mix_state(base) == (False, False) and session.write.call_count == 1
+    asyncio.run(run())
+
+
+@unprivileged
 @pytest.mark.parametrize("bench", [True, False])
 def test_live_monitor_effects(bench):
     async def run():
@@ -218,6 +293,55 @@ def test_settled_desktop_send_and_physical_turn_in_one_sample():
             assert session.route == "input1" and not session.invalid
             assert session.previous["monitor_level_raw"] == 156
             assert calls == ["direct1"]
+    asyncio.run(run())
+
+
+@unprivileged
+@pytest.mark.parametrize("command", ["monitor1 1", "gain1 38", "mute 0"])
+def test_desktop_edits_confirm_only_the_commanded_fields(command):
+    async def run():
+        async with running(runtime=True, managed=True) as (session, source, port):
+            source.applied = dict(source.current, hp1_level_raw=0, hp1_level_tapered=0.)
+            session.observer.refresh_panel()
+            session.observer.audio_guard = lambda state: panel_audio.validate_panel(
+                state, desktop=True, controls=session)
+            loop = asyncio.get_running_loop()
+
+            def write(change):
+                def simulate():
+                    # Encoder selection can change before readback, followed
+                    # by a real adjustment of an unrelated control.
+                    source.applied.update(front_panel_focus="headphone")
+                    session.observer.refresh_panel()
+                    source.write(change)
+                    source.applied.update(preamp_1_gain=38)
+                    session.observer.refresh_panel()
+
+                loop.call_soon_threadsafe(simulate)
+
+            session.write = write
+            line = f"{session.nonce} {command}\n".encode()
+            assert await request(session.path, line) == b"applied " + line
+            assert not session.invalid and source.current["preamp_1_gain"] == 38
+            await wait(lambda: session.previous == source.current)
+    asyncio.run(run())
+
+
+@unprivileged
+def test_desktop_rejects_conflicting_gain_while_confirming():
+    async def run():
+        async with running(runtime=True, managed=True) as (session, source, port):
+            source.applied = dict(source.current, hp1_level_raw=0, hp1_level_tapered=0.)
+            session.observer.refresh_panel()
+
+            def write(change):
+                source.write(change)
+                source.applied["preamp_0_gain"] = 37
+
+            session.write = write
+            line = f"{session.nonce} gain1 38\n".encode()
+            assert not await request(session.path, line)
+            assert session.invalid
     asyncio.run(run())
 
 
@@ -715,8 +839,8 @@ def test_alsa_lease(monkeypatch):
 
 
 @unprivileged
-@pytest.mark.parametrize("owner", ["desktop", "h5"])
-def test_stereo_lifetime(tmp_path, monkeypatch, owner):
+@pytest.mark.parametrize("owner,managed", [("desktop", False), ("h5", False), ("desktop", True)])
+def test_stereo_lifetime(tmp_path, monkeypatch, owner, managed):
     from contextlib import contextmanager
     import time
     from ua_mixer_daemon import PanelObserver
@@ -749,6 +873,10 @@ def test_stereo_lifetime(tmp_path, monkeypatch, owner):
         assert path.is_socket() and not observer.monitor.nonce
         check()
         announce(folder)
+        if managed:
+            await wait(lambda: observer.monitor.previous is not None)
+            assert not observer.monitor.options and not observer.monitor.nonce
+            (folder / control.LINE_PERMISSION).touch()
         await wait(lambda: observer.monitor.nonce)
         assert "hp" in observer.monitor.options
         marker = folder / control.LINE_PERMISSION if owner == "desktop" else None
@@ -762,6 +890,11 @@ def test_stereo_lifetime(tmp_path, monkeypatch, owner):
             with pytest.raises(OSError) as exc:
                 observer.monitor.write(edit)
             assert exc.value.errno == errno.ESTALE and not source.applied
+            if managed:
+                with pytest.raises(OSError) as exc:
+                    observer.monitor.write(control.Change("mute", 0, source.generation, 1))
+                assert exc.value.errno == errno.ESTALE and not source.applied
+                marker.touch()
         port = observer.server.sockets[0].getsockname()[1]
         if marker:
             assert (await cli(observer.monitor, port, "hp", "-96"))[0] == 0
@@ -770,15 +903,25 @@ def test_stereo_lifetime(tmp_path, monkeypatch, owner):
         assert result[0] == 0, result
         assert source.direct == "input1"
         check()
+        if managed:
+            previous = observer.monitor.nonce
+            marker.rename(folder / "controls-closing")
+            await wait((folder / "controls-idle").is_file)
+            assert observer.monitor.options == ("direct1",)
+            assert observer.monitor.nonce != previous
+            assert not observer.monitor.permitted(control.Change("direct1", 1, source.generation, 1))
+            assert not observer.monitor.permitted(control.Change("mute", 0, source.generation, 1))
         result = await cli(observer.monitor, port, "1", "direct", "off", verb="input")
         assert result[0] == 0, result
+        if managed:
+            assert not observer.monitor.nonce and source.direct == "off"
         check()
         events.append("shutdown")
 
     monkeypatch.setattr(panel_alsa, "control", lease)
     monkeypatch.setattr(panel_audio, "serve", serve)
     source.last = time.monotonic()
-    asyncio.run(panel_audio.run(observer, 3, owner=owner, monitor_socket=path))
+    asyncio.run(panel_audio.run(observer, 3, owner=owner, monitor_socket=path, desktop_controls=managed))
     assert events == ["lease", "shutdown", "close"]
     assert observer.monitor is None and not observer.server.is_serving()
     assert all(c.args == (owner,) for c in checks.call_args_list)

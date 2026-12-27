@@ -4950,7 +4950,7 @@ class PanelObserver(MixerDaemon):
 
 
 async def _run_panel_observer(observer, audio_card=None, pipewire_prefix=None, owner="terminal",
-                              monitor_socket=None, *, bench_inputs=False):
+                              monitor_socket=None, *, bench_inputs=False, desktop_controls=False):
     """Stop through observe's cleanup path on a service manager's SIGTERM."""
     import signal
 
@@ -4961,7 +4961,7 @@ async def _run_panel_observer(observer, audio_card=None, pipewire_prefix=None, o
         import panel_audio
         task = asyncio.create_task(panel_audio.run(
             observer, audio_card, pipewire_prefix, owner, monitor_socket,
-            bench_inputs=bench_inputs))
+            bench_inputs=bench_inputs, desktop_controls=desktop_controls))
 
     stopping = False
 
@@ -4986,7 +4986,7 @@ async def _run_panel_observer(observer, audio_card=None, pipewire_prefix=None, o
 
 
 def observe_panel(card, port, stereo=False, pipewire_prefix=None, owner="terminal",
-                  monitor_socket=None, *, bench_inputs=False):
+                  monitor_socket=None, *, bench_inputs=False, desktop_controls=False):
     import tempfile
     from panel_readback import Panel
 
@@ -4994,7 +4994,8 @@ def observe_panel(card, port, stereo=False, pipewire_prefix=None, owner="termina
         observer = PanelObserver(Panel(card), port, Path(tmp))
         log.warning("Read-only TCP panel. Mixer defaults and DSP meters are unverified.")
         asyncio.run(_run_panel_observer(observer, card if stereo else None, pipewire_prefix,
-                                        owner, monitor_socket, bench_inputs=bench_inputs))
+                                        owner, monitor_socket, bench_inputs=bench_inputs,
+                                        desktop_controls=desktop_controls))
 
 
 def main():
@@ -5050,6 +5051,8 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
                         help="Enable typed local controls for an opted-in stereo driver")
     parser.add_argument("--bench-inputs", action="store_true",
                         help="include MIC/LINE, MIC pad and link in an attended H5 bench session")
+    parser.add_argument("--desktop-controls", action="store_true",
+                        help="bind local controls to the desktop owner's active session")
     parser.add_argument("--stereo-owner", choices=("terminal", "desktop", "h5"),
                         help="Foreground terminal (default), or a supervisor with a lifetime pipe "
                              "for desktop audio or the attended H5 monitor gate")
@@ -5146,6 +5149,8 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
         parser.error("--monitor-socket requires --stereo-session and an absolute socket path")
     if args.bench_inputs and (args.stereo_owner != "h5" or not args.monitor_socket):
         parser.error("--bench-inputs requires --stereo-owner h5 and --monitor-socket")
+    if args.desktop_controls and (args.stereo_owner != "desktop" or not args.monitor_socket):
+        parser.error("--desktop-controls requires --stereo-owner desktop and --monitor-socket")
     if args.stereo_owner and not stereo:
         parser.error("--stereo-owner requires --stereo-session")
     if args.stereo_pipewire_prefix is not None and not stereo:
@@ -5159,7 +5164,7 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
         try:
             observe_panel(card, args.port or DEFAULT_PORT, stereo, args.stereo_pipewire_prefix,
                           args.stereo_owner or "terminal", args.monitor_socket,
-                          bench_inputs=args.bench_inputs)
+                          bench_inputs=args.bench_inputs, desktop_controls=args.desktop_controls)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             parser.exit(1, f"Panel unavailable ({error})\n")
         except KeyboardInterrupt:

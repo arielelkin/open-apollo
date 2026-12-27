@@ -533,7 +533,9 @@ def check_owner(owner, fd=0):
 
 
 async def run(observer, card, pipewire_prefix=None, owner="terminal", monitor_socket=None,
-              *, bench_inputs=False):
+              *, bench_inputs=False, desktop_controls=False):
+    if desktop_controls:
+        require(owner == "desktop" and monitor_socket is not None, "missing desktop control owner")
     if bench_inputs:
         require(owner == "h5" and monitor_socket is not None, "input relays need an attended owner")
     if monitor_socket is None:
@@ -551,7 +553,7 @@ async def run(observer, card, pipewire_prefix=None, owner="terminal", monitor_so
         monitor_socket.parent.mkdir(mode=0o700)
     with ExitStack() as lease:
         async with PanelControls(observer, monitor_socket, bench=owner == "h5",
-                                 bench_inputs=bench_inputs) as controls:
+                                 bench_inputs=bench_inputs, desktop=desktop_controls) as controls:
             await _run(observer, card, pipewire_prefix, owner, controls, lease)
 
 
@@ -614,7 +616,7 @@ async def _run(observer, card, pipewire_prefix, owner, controls=None, lease=None
             require(not controls.invalid and not observer.closing, "panel unavailable")
         except (OSError, ValueError) as error:
             raise OSError("panel owner disconnected") from error
-        if not controls.line_allowed(change):
+        if not controls.permitted(change):
             # Nothing has reached ALSA. A queued edit can be declined
             # cleanly if the desktop owner just started disconnecting.
             raise OSError(errno.ESTALE, "desktop controls no longer active")

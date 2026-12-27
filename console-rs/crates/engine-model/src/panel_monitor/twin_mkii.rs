@@ -39,6 +39,8 @@ pub(super) fn parse(message: &str, current: (u8, bool)) -> Option<Offer> {
 
 const KEYS: &[(&str, PanelControl)] = &[
     ("level", Level), ("mute", Mute), ("direct1", Direct(0)), ("direct2", Direct(1)),
+    ("monitor1", InputMonitoring(0)), ("monitor2", InputMonitoring(1)),
+    ("imute1", InputMute(0)), ("imute2", InputMute(1)),
     ("hp", HP), ("dim", Dim), ("mono", Mono),
     ("gain1", Gain(0)), ("gain2", Gain(1)),
     ("hpf1", LowCut(0)), ("hpf2", LowCut(1)), ("phase1", Phase(0)), ("phase2", Phase(1)),
@@ -122,7 +124,7 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
         let i = KEYS.iter().position(|(key, _)| *key == name)?;
         let (key, kind) = KEYS[i];
         match kind {
-            Level | Mute | Direct(_) => (),
+            Level | Mute | Direct(_) | InputMonitoring(_) | InputMute(_) => (),
             Headphones(_) => hp = true,
             Dim | Mono => effects = true,
             Gain(_) | LowCut(_) | Phase(_) => line_inputs = true,
@@ -249,6 +251,11 @@ impl PanelControl {
                 "on" => Some(1),
                 _ => None,
             },
+            InputMonitoring(i) | InputMute(i) => {
+                let (monitor, muted) = mixer.panel_input_mix(i)?;
+                if Direct(i).value(mixer)? != u8::from(monitor && !muted) { return None; }
+                Some(u8::from(if self == InputMute(i) { muted } else { monitor }))
+            }
             Headphones(number) => {
                 let hp = topology.headphones.iter().find(|h| h.number == number)?;
                 let Value::Number(db) = mixer.panel_value(&format!("{}/CRMonitorLevel", hp.base))? else { return None };
@@ -279,7 +286,8 @@ impl PanelControl {
         let control = match self {
             Level | Headphones(_) => Control::MonitorLevel,
             Mute => Control::MonitorMute,
-            Direct(_) => Control::DirectMonitor(current == 0),
+            Direct(_) | InputMonitoring(_) => Control::DirectMonitor(current == 0),
+            InputMute(_) => Control::Mute,
             Dim => Control::MonitorDim,
             Mono => Control::MonitorMono,
             Gain(_) => Control::Preamp("preamp_gain".into()),
@@ -406,8 +414,6 @@ impl EngineMixer {
                 client.desktop_session.is_none() || s.control_session() != client.desktop_session
             })
             || client.generation != Some(self.store.connection()?.generation())
-            || !matches!(self.panel_value("/TalkbackOn")?, Value::Bool(false))
-            || !matches!(self.panel_value("/devices/0/AltMonSelection")?, Value::Number(0.0))
         {
             return None;
         }
@@ -416,12 +422,24 @@ impl EngineMixer {
         if client.declined_token.as_deref() == Some(grant.token) { return None; }
         let focus = self.panel_value("/devices/0/FrontPanelFocus")?.as_str()?;
         if !valid_focus(focus, grant.bench) { return None; }
+        let current = kind.value(self)?;
+        // The owner resolves the two choices together and grants only
+        // safe transitions. An inaudible edit has no hardware command.
+        if matches!(kind, InputMonitoring(_) | InputMute(_)) {
+            return (!grant.bench).then(|| RuntimeControl {
+                id: kind.id(&grant, focus, current), current, attenuate_only: false, grant,
+            });
+        }
+        if self.panel_value("/TalkbackOn")?.as_bool() != Some(false)
+            || !matches!(self.panel_value("/devices/0/AltMonSelection")?, Value::Number(0.0))
+        {
+            return None;
+        }
         let inputs = [Input::read(self, 0)?, Input::read(self, 1)?];
         if !grant.allows_inputs(inputs, kind) { return None; }
         let (raw, muted) = self.panel_mon()?;
         let parked = raw == 0 && muted;
         let active = Dim.value(self)? + Mono.value(self)?;
-        let current = kind.value(self)?;
         let attenuate_only = kind == Level && (raw > 148 || active != 0 || (muted && !grant.bench));
         let allowed = match kind {
             _ if raw > 148 => !grant.bench && (kind == Level || (kind == Mute && !muted)),

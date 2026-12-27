@@ -695,7 +695,8 @@ def test_private_pipewire_requires_stereo_session(tmp_path, monkeypatch):
     observe.assert_not_called()
     monkeypatch.setattr(sys, "argv", argv + ["--stereo-session", "3", "--port", "4820"])
     daemon.main()
-    observe.assert_called_once_with(3, 4820, True, tmp_path, "terminal", None, bench_inputs=False)
+    observe.assert_called_once_with(3, 4820, True, tmp_path, "terminal", None,
+                                    bench_inputs=False, desktop_controls=False)
 
 
 def test_relay_owner_requires_explicit_h5_selection(tmp_path, monkeypatch):
@@ -712,7 +713,24 @@ def test_relay_owner_requires_explicit_h5_selection(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", argv + control + ["--stereo-owner", "h5"])
     daemon.main()
     observe.assert_called_once_with(3, 4820, True, None, "h5", tmp_path / "panel.sock",
-                                    bench_inputs=True)
+                                    bench_inputs=True, desktop_controls=False)
+
+
+def test_desktop_controls_require_desktop_owner_and_socket(tmp_path, monkeypatch):
+    observe = Mock()
+    monkeypatch.setattr(daemon, "observe_panel", observe)
+    argv = ["daemon", "--stereo-session", "3", "--port", "4820", "--desktop-controls"]
+    control = ["--monitor-socket", str(tmp_path / "panel.sock")]
+    for mode in ([], control, [*control, "--stereo-owner", "h5"], ["--stereo-owner", "desktop"]):
+        monkeypatch.setattr(sys, "argv", argv + mode)
+        with pytest.raises(SystemExit) as exc:
+            daemon.main()
+        assert exc.value.code == 2
+    observe.assert_not_called()
+    monkeypatch.setattr(sys, "argv", argv + control + ["--stereo-owner", "desktop"])
+    daemon.main()
+    observe.assert_called_once_with(3, 4820, True, None, "desktop", tmp_path / "panel.sock",
+                                    bench_inputs=False, desktop_controls=True)
 
 
 def pipewire_install(root, libdir):

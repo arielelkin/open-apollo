@@ -13,7 +13,7 @@ DESKTOP_ENDPOINTS = {
 BACKEND = "twin-mkii-v1"
 CONTROL_FIELDS = ("DeviceTypeID,PanelMonitorOffer,PanelControls,FrontPanelFocus,"
                   "CRMonitorLevel,Mute,DimOn,MixToMono,Gain,LowCut,Phase,DirectMonitor,"
-                  "IOType,Stereo,48V,Pad,HiZ")
+                  "InputMonitoring,MonitorMute,IOType,Stereo,48V,Pad,HiZ")
 
 
 def is_twin(props):
@@ -33,16 +33,18 @@ OUTPUTS = {"level": "CRMonitorLevel", "hp": "CRMonitorLevel", "mute": "Mute",
            "dim": "DimOn", "mono": "MixToMono"}
 INPUTS = {"direct": "DirectMonitor", "gain": "preamps/0/Gain", "hpf": "preamps/0/LowCut",
           "phase": "preamps/0/Phase", "source": "IOType", "pad": "preamps/0/Pad", "link": "Stereo"}
+MIX = {"monitor": "InputMonitoring", "mute": "MonitorMute"}
 PAIR = ("/devices/0/inputs/0", "/devices/0/inputs/1")
 
 
 def input_key(op, channel):
     if op == "link":
         return "link"
-    return {"source": "micline", "pad": "micpad"}.get(op, op) + str(channel)
+    return {"source": "micline", "pad": "micpad", "mute": "imute"}.get(op, op) + str(channel)
 
 
-KEYS = set(OUTPUTS) | {input_key(op, n) for op in INPUTS for n in (1, 2)}
+MIX_KEYS = {input_key(op, n) for op in MIX for n in (1, 2)}
+KEYS = set(OUTPUTS) | MIX_KEYS | {input_key(op, n) for op in INPUTS for n in (1, 2)}
 LINE_KEYS = {input_key(op, n) for op in ("gain", "hpf", "phase") for n in (1, 2)}
 
 
@@ -71,7 +73,7 @@ def grants(value):
     # Bare gain, HPF and phase are bench controls. Desktop LINE always
     # supplies both ceilings, even if only one switch is available.
     if line_max and (len(line_max) != 2 or LINE_KEYS.isdisjoint(names)
-                     or set(names) - LINE_KEYS - {"level", "mute", "direct1", "direct2", "hp"}
+                     or set(names) - LINE_KEYS - MIX_KEYS - {"level", "mute", "direct1", "direct2", "hp"}
                      or ("hp" in names and not 1 <= hp_max <= 12)):
         return invalid
     return parts[0], names, hp_max, line_max
@@ -82,6 +84,8 @@ def local_controls(value):
     labels = {"hp": f"hp (up to {(hp_max-192)/2:g} dB)" if hp_max else "hp (lower only)",
               "link": "input 1 link"}
     for n in (1, 2):
+        labels[f"monitor{n}"] = f"input {n} monitor"
+        labels[f"imute{n}"] = f"input {n} mute"
         labels[f"micline{n}"] = f"input {n} source"
         labels[f"micpad{n}"] = f"input {n} pad"
         labels[f"gain{n}"] = f"input {n} gain" + (f" (up to {line_max[n]} dB)" if line_max else "")
@@ -177,9 +181,30 @@ def check_panel_route(tree, op, channel, line_max, focus, names):
         raise ValueError("input pair must be unlinked")
 
 
+def monitor_mix(tree, channel):
+    """Return both mixer choices only with a matching measured send."""
+    props = tree["children"]["inputs"]["children"][str(channel - 1)]["properties"]
+    mix = {}
+    for op, name in MIX.items():
+        prop = props[name]
+        if prop.get("panel_session") is not True or type(prop["value"]) is not bool:
+            raise ValueError("input mixer unavailable")
+        mix[op] = prop["value"]
+    effective = "on" if mix["monitor"] and not mix["mute"] else "off"
+    if readback(tree, PAIR[channel - 1] + "/DirectMonitor") != effective:
+        raise ValueError("input monitoring has not settled")
+    return mix
+
+
 def panel_target(tree, args, hp_max=0, line_max=None, names=()):
     """Match one actual readback path, never a default slot in the map."""
     op = "direct" if args.verb == "direct" else args.operation
+    if args.verb == "input" and op in MIX:
+        expected = monitor_mix(tree, args.input)
+        if expected[op] == (args.value == "on"):
+            raise ValueError("input already at requested value")
+        expected[op] = args.value == "on"
+        return input_key(op, args.input), int(expected[op]), "/devices/0", expected
     mon = panel_output(tree)
     level = readback(tree, mon + "/CRMonitorLevel")
     if type(level) not in (int, float) or not -96 <= level <= 0 or not (2 * float(level)).is_integer():
@@ -259,7 +284,9 @@ def runtime_request(conn, tree, args, accept_offer, direct_label):
         return 1
     # The receipt is bound to the exact local operation. Also require a
     # tagged native readback from the same observer connection.
-    if key == "link":
+    if key in MIX_KEYS:
+        conn.send(f"get {path}?recursive=1&func_id=2&propfilter=InputMonitoring,MonitorMute,DirectMonitor")
+    elif key == "link":
         # A pair can only be confirmed by reading both bits together.
         path = "/devices/0"
         conn.send(f"get {path}?recursive=1&func_id=2&propfilter=Stereo")
@@ -273,6 +300,14 @@ def runtime_request(conn, tree, args, accept_offer, direct_label):
                 or params["func_id"] != 2):
             continue
         value = msg.get("data")
+        if key in MIX_KEYS:
+            try:
+                if "error" in msg or monitor_mix(value, args.input) != expected:
+                    break
+            except (KeyError, ValueError, TypeError, AttributeError):
+                break
+            print(f"Input {args.input} {args.operation} {args.value.upper()}")
+            return 0
         if key == "link":
             try:
                 if not all(readback(value, base + "/Stereo") is expected for base in PAIR):
@@ -321,7 +356,9 @@ def add_controls(sub):
                                      "unmuting at minimum. Turn off DIM, MONO and direct monitoring. "
                                      "MON mute does not silence HP.")
     inp = sub.add_parser("input", help="local input monitoring, LINE and bench preamp controls",
-                         description="When offered, change LINE gain by 1 dB within the limit "
+                         description="Monitor sends this input to the mix. Mute silences that send "
+                                     "without changing monitoring or recording. "
+                                     "When offered, change LINE gain by 1 dB within the limit "
                                      "shown by panel, switch low cut (hpf) or invert polarity "
                                      "(phase). Mute MON at minimum, set HP to minimum "
                                      "and turn off direct monitoring, DIM and MONO. "
@@ -330,7 +367,7 @@ def add_controls(sub):
     inp.add_argument("input", type=int, choices=(1, 2))
     for control, options, value_help in (
             (mon, OUTPUTS, "absolute dB for level or hp, otherwise on or off"),
-            (inp, INPUTS, "mic or line for source, whole dB for gain, otherwise on or off")):
+            (inp, INPUTS | MIX, "mic or line for source, whole dB for gain, otherwise on or off")):
         control.add_argument("--socket", help="private session socket (default $XDG_RUNTIME_DIR/open-apollo/monitor.sock)")
         control.add_argument("operation", choices=tuple(options))
         control.add_argument("value", help=value_help)

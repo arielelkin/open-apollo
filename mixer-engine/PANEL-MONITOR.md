@@ -114,6 +114,33 @@ python3 tools/oa-daemon-client.py direct --input 1 status
 python3 tools/oa-daemon-client.py input 1 direct off
 ```
 
+### Input monitoring and mute
+
+The desktop owner enables two independent mix settings per input with
+`--desktop-controls`. **Input monitoring** sends that input to the monitor
+mix. **MUTE** silences its contribution while preserving the monitoring
+choice. Both choices start off each session and neither affects recorded
+audio. For example, with the desktop session active, these commands set up
+a muted input. The first two commands make no hardware write.
+
+```sh
+oa-daemon-client input 1 mute on
+oa-daemon-client input 1 monitor on
+oa-daemon-client panel --meters
+```
+
+`input 1 mute off` would now enable the actual send. Any change to that
+send needs the same device conditions as `input 1 direct`, including MON
+muted at minimum and both effects off. HP must be at minimum to enable it.
+Console disables unavailable actions. Neither client queues a change for later.
+
+The daemon reports `InputMonitoring` and `MonitorMute` as session choices.
+`DirectMonitor` reports the effective hardware send. A direct command cannot
+bypass a strip mute. The ordinary observer and the supervised bench keep
+their original controls.
+
+### Device limits
+
 In mode 1 you can use any available control with MON, HP or either
 preamp selected on the hardware. Changing that selection invalidates
 pending gestures. The hardware knob still operates the selected control.
