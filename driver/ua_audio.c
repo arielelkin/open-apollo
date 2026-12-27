@@ -2457,6 +2457,8 @@ static void ua_dsp_service_handler(struct work_struct *work)
 
 	rb_status = ua_read(ua, UA_REG_MIXER_RB_STATUS);
 
+	if (ua->mkii_test && rb_status == U32_MAX)
+		ua_mkii_monitor_readback(ua, 0);
 	if (rb_status == 1) {
 		u64 sample_ns = ua->mkii_test ? ktime_get_boottime_ns() : 0;
 
@@ -4752,7 +4754,7 @@ bool mkii_capture_once;
 module_param(mkii_capture_once, bool, 0444);
 MODULE_PARM_DESC(mkii_capture_once, "Permit one privileged 48 kHz LINE capture in isolated MkII strip mode");
 
-static bool ua_mkii_pcm_ready(struct ua_device *ua)
+static bool ua_mkii_io_ready(struct ua_device *ua, bool bench_input)
 {
 	struct ua_audio *a = &ua->audio;
 	struct ua_chan_map *map = &a->chan_map[UA_DIR_REC];
@@ -4779,7 +4781,9 @@ static bool ua_mkii_pcm_ready(struct ua_device *ua)
 	for (i = 0; i < 2; i++) {
 		int gain = ua_preamp_gain_db_from_code(UA_RB_PREAMP_GAINC(rb[3], i));
 
-		if (!UA_RB_PREAMP_MICLINE(rb[0], i) || UA_RB_PREAMP_48V(rb[0], i) ||
+		if ((!bench_input && (!UA_RB_PREAMP_MICLINE(rb[0], i) ||
+				      UA_RB_PREAMP_LINK(rb[0], i))) ||
+		    UA_RB_PREAMP_48V(rb[0], i) ||
 		    UA_RB_HIZ_DETECT(rb[0], 0) ||
 		    (mkii_capture_once && (gain < 28 || gain > 47)) ||
 		    play->slot[i] != i || play->ch_id[i] != 0x0901 + i ||
@@ -4811,15 +4815,22 @@ static bool ua_mkii_pcm_ready(struct ua_device *ua)
 			BIT(7) | BIT(8))) == UA_AX_CTRL_START && dma == 7;
 }
 
+/* Always require unlinked LINE on both inputs at open, prepare and join. */
+static bool ua_mkii_pcm_ready(struct ua_device *ua)
+{
+	return ua_mkii_io_ready(ua, false);
+}
+
 /* Reuse the same 48 kHz strip, layout, clock and live DMA checks as
  * opening the other half of a duplex session. Caller holds ua->lock.
+ * Only a running bench input transaction checks MIC/LINK in its snapshot.
  */
-bool ua_mkii_monitor_ready(struct ua_device *ua)
+bool ua_mkii_monitor_ready(struct ua_device *ua, bool bench_input)
 {
 	return ua->mkii_test && ua_mkii_duplex && ua->mkii_prepared &&
 		ua->mkii_pcm_open == (BIT(SNDRV_PCM_STREAM_CAPTURE) |
 				      BIT(SNDRV_PCM_STREAM_PLAYBACK)) &&
-		ua->audio.transport_running && ua_mkii_pcm_ready(ua);
+		ua->audio.transport_running && ua_mkii_io_ready(ua, bench_input);
 }
 
 static int ua_pcm_open(struct snd_pcm_substream *sub)
@@ -8864,6 +8875,8 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 	mutex_lock(&ua->lock);
 	direct = ua->mkii_test ? ua_strips_mkii_monitor(ua) : -ENODATA;
 	controls = ua->mkii_monitor;
+	if (controls.hp_ceiling)
+		controls.hp_ceiling = ua_mkii_hp_ceiling(ua);
 	used = ua->mkii_panel_used;
 	published = ua->mkii_panel_published;
 	memcpy(rb, ua->mixer_rb_data, sizeof(rb));
@@ -8909,6 +8922,7 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 			 */
 			snd_iprintf(buf, "panel changed generation %llu\n", controls.changed);
 			snd_iprintf(buf, "monitor unmuted_at_zero %u\n", controls.unmuted_at_zero);
+			snd_iprintf(buf, "monitor hp_ceiling %u\n", controls.hp_ceiling);
 		}
 		snd_iprintf(buf, "direct monitor %s\n",
 			    (unsigned int)direct < ARRAY_SIZE(direct_names) ? direct_names[direct] :

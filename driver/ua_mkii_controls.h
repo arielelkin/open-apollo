@@ -11,6 +11,8 @@ enum ua_mkii_control {
 	/* 10 and 11 are retired. PAD is unavailable on LINE. */
 	UA_MKII_HPF1 = 12, UA_MKII_HPF2,
 	UA_MKII_PHASE1, UA_MKII_PHASE2,
+	UA_MKII_MICLINE1 = 16, UA_MKII_MICLINE2,
+	UA_MKII_MICPAD1, UA_MKII_MICPAD2, UA_MKII_LINK,
 };
 
 static int ua_mkii_preamp_field(struct ua_device *ua, struct ua_mkii_setting *field,
@@ -20,19 +22,30 @@ static int ua_mkii_preamp_field(struct ua_device *ua, struct ua_mkii_setting *fi
 				 &field->mask, &field->value);
 }
 
-/* No recording route, source relay, phantom supply or stereo link.
- * Reuse the normal preamp encoder, including GainA/B/C in a single
+/* Reuse the normal preamp encoder, including GainA/B/C in a single
  * mailbox sequence. Only GainC is reported back by the device.
  */
 static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value,
 				struct ua_mkii_setting *batch)
 {
 	unsigned int ch = (id - UA_MKII_GAIN1) % 2;
+	const u32 *rb = ua->mixer_rb_data;
 	u32 param;
 	int gain;
 
 	if (ua->audio.preamp[ch].custom || ua->audio.preamp[ch].unison_owned)
 		return -EBUSY;
+	if (id >= UA_MKII_MICLINE1) {
+		/* From linked LINE only unlink. From MIC only its own PAD
+		 * or its return to LINE. Never switch the other input.
+		 */
+		if (id == UA_MKII_LINK) {
+			if (!ua_mkii_link_matched(rb))
+				return -EPERM;
+		} else if (UA_RB_PREAMP_LINK(rb[0], 0) || !UA_RB_PREAMP_MICLINE(rb[0], ch ^ 1)) {
+			return -EPERM;
+		}
+	}
 	switch (id) {
 	case UA_MKII_GAIN1:
 	case UA_MKII_GAIN2:
@@ -53,6 +66,19 @@ static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value
 	case UA_MKII_PHASE1:
 	case UA_MKII_PHASE2:
 		param = UA_PREAMP_PARAM_PHASE;
+		break;
+	case UA_MKII_MICLINE1:
+	case UA_MKII_MICLINE2:
+		param = UA_PREAMP_PARAM_MIC_LINE;
+		break;
+	case UA_MKII_MICPAD1:
+	case UA_MKII_MICPAD2:
+		if (UA_RB_PREAMP_MICLINE(rb[0], ch))
+			return -EPERM;
+		param = UA_PREAMP_PARAM_PAD;
+		break;
+	case UA_MKII_LINK:
+		param = UA_PREAMP_PARAM_LINK;
 		break;
 	default:
 		return -EINVAL;
@@ -101,8 +127,7 @@ static int ua_mkii_control_batch(struct ua_device *ua, unsigned int id, u32 valu
 	if (id == UA_MKII_DIM || id == UA_MKII_MONO) {
 		if (direct || !ua_mkii_effect_allowed(&ua->mkii_monitor, mon, id, value))
 			return -EPERM;
-	} else if (id >= UA_MKII_HP) {
-		/* Headphones and preamps remain parked bench checks. */
+	} else if (id >= UA_MKII_GAIN1) {
 		if (mkii_controls != 2 || direct || (mon & UA_MKII_MON_FIELDS) != BIT(16))
 			return -EPERM;
 	} else if (!attenuate && (UA_RB_MON_DIM(mon) || UA_RB_MON_MONO(mon))) {
@@ -124,12 +149,17 @@ static int ua_mkii_control_batch(struct ua_device *ua, unsigned int id, u32 valu
 		batch->mask = 0xff;
 		batch->value = value;
 		break;
-	case UA_MKII_HP:
-		if (value > 148 || value >= UA_RB_HP1_VOLUME(mon))
+	case UA_MKII_HP: {
+		u32 hp = UA_RB_HP1_VOLUME(mon);
+
+		if (value > 148 || value > hp + 12)
+			return -ERANGE;
+		if (value > hp && (mkii_controls == 2 ? hp != 0 : value > ua_mkii_hp_ceiling(ua)))
 			return -ERANGE;
 		batch->mask = 0xff00;
 		batch->value = value << 8;
 		break;
+	}
 	case UA_MKII_MUTE:
 	case UA_MKII_DIM:
 	case UA_MKII_MONO:
@@ -152,6 +182,7 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 {
 	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
 	struct ua_mkii_setting batch[3];
+	enum ua_mkii_panel_scope scope = UA_MKII_MONITOR;
 	unsigned int id, value;
 	u64 generation, expires;
 	int ret;
@@ -159,7 +190,7 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 	if (!mkii_controls || mkii_controls > 2 || mkii_monitor_test || ua_mkii_panel_test ||
 	    !ua->mkii_test || !ua_mkii_duplex || mkii_capture_once || atomic_read(&ua->shutdown))
 		return -EPERM;
-	if (request[0] < UA_MKII_LEVEL || request[0] > UA_MKII_PHASE2 ||
+	if (request[0] < UA_MKII_LEVEL || request[0] > UA_MKII_LINK ||
 	    (request[0] > UA_MKII_GAIN2 && request[0] < UA_MKII_HPF1) ||
 	    request[1] < 0 || request[1] > 148 || request[2] <= 0 || request[3] <= 0)
 		return -EINVAL;
@@ -172,6 +203,10 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 			return -EINVAL;
 		return ua_mkii_direct_change(ua, id - UA_MKII_DIRECT1, value, expires, generation);
 	}
+	if (id == UA_MKII_HP)
+		scope = UA_MKII_HEADPHONES;
+	else if (id >= UA_MKII_MICLINE1)
+		scope = UA_MKII_BENCH_INPUT;
 
 	mutex_lock(&ua->lock);
 	ret = -ESTALE;
@@ -179,7 +214,8 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 		ret = -EIO;
 		goto out;
 	}
-	if (!ua_mkii_current_panel(ua, generation) || !ua_mkii_monitor_current(expires))
+	if (!ua_mkii_current_panel(ua, generation) || !ua_mkii_monitor_current(expires) ||
+	    !ua_mkii_panel_allowed(ua, scope))
 		goto out;
 	ret = ua_mkii_control_batch(ua, id, value, batch);
 	if (ret < 0)
@@ -190,9 +226,11 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 	}
 	s->busy = true;
 	s->attempted++;
-	ret = ua_mkii_monitor_change(ua, batch, ret, expires);
+	ret = ua_mkii_monitor_change(ua, batch, ret, expires, scope);
 	s->busy = false;
 	s->transport = 0;
+	if (ret)
+		ua_mkii_hp_reset(s);
 	if (ret && s->published == s->attempted) {
 		s->invalid = true;
 		ret = -EIO;

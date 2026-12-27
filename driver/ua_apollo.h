@@ -1521,6 +1521,8 @@ struct ua_mkii_monitor_state {
 	u32 transport, flags, gain, alt, monitor, seq;
 	u32 target_flags, target_gain, target_monitor;
 	u32 resume_level;
+	u32 hp_last, hp_ceiling;
+	bool hp_zero;
 	u32 stops, clock_changes;
 	u64 generation, sample_ns, changed;
 	bool busy, invalid, moved, runtime_started, unmuted_at_zero;
@@ -1918,7 +1920,8 @@ extern bool mkii_capture_once;
 extern bool ua_mkii_panel_test;
 extern bool ua_mkii_duplex;
 bool ua_mkii_link_ready(struct ua_device *ua);
-bool ua_mkii_monitor_ready(struct ua_device *ua);
+bool ua_mkii_monitor_ready(struct ua_device *ua, bool bench_input);
+u32 ua_mkii_hp_ceiling(struct ua_device *ua);
 int ua_mkii_controls_init(struct ua_device *ua);
 void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns);
 int ua_audio_set_clock(struct ua_device *ua, unsigned int rate);

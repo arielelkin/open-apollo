@@ -76,6 +76,9 @@ static bool mkii_monitor_test, ua_mkii_panel_test, mkii_capture_once, ua_mkii_du
 static bool mixer_mailbox, ready, collision, blocked, cancelled;
 static u64 now;
 static u32 posted[38][2], accepted[38], wr, rd;
+static u32 last_mask;
+static u64 route_generation;
+static bool route_fenced;
 static int deny_index;
 static int ticks, writes;
 static enum fault {
@@ -84,6 +87,7 @@ static enum fault {
 	CLOCK_RELOCK, TIMER_STOP, BAD_BEFORE, NO_ACK, BAD_AFTER,
 	DROP_WRITE, WRONG_GAIN, WRONG_MUTE, COLLATERAL, NO_ZERO, LATE_STOP,
 	EXPIRED_ACK, FROZEN_ACK, UNEXPECTED_SEQ, STOP_AT_FINAL_READ, REENTRANT,
+	DIRECT_BLIP, HP_AFTER,
 } fault;
 
 static u64 ktime_get_boottime_ns(void) { return now; }
@@ -95,7 +99,11 @@ static bool down_read_trylock(int *lock)
 	return true;
 }
 
-static bool ua_mkii_pcm_ready(struct ua_device *u) { return ready && u->host; }
+static bool ua_mkii_io_ready(struct ua_device *u, bool bench_input)
+{
+	assert(!bench_input || (u->audio.transport_running && mkii_controls == 2));
+	return ready && u->host;
+}
 static bool ua_strips_live(struct ua_device *u) { return ready && u->host; }
 static bool ua_mkii_link_ready(struct ua_device *u) { return u->host; }
 static bool ua_instances_analog_conflict(struct ua_device *u, unsigned int i, u32 mask)
@@ -148,6 +156,11 @@ static void ua_write(struct ua_device *u, u32 reg, u32 value)
 	assert(u->lock && !u->shutdown);
 	assert(!!u->audio.timer_lock == (u->mixer_zero_pending == 0));
 	assert(u->audio.timer_lock == u->audio.dma_sem);
+	/* HP and input mailbox writes check the route in the current
+	 * snapshot, before taking the timer lock to publish.
+	 */
+	if ((u->mixer_mask[2] & 0xff00) || (u->mixer_mask[0] & (7u | (7u << 6))))
+		assert(route_generation == u->mixer_rb_generation);
 	if (!mkii_controls)
 		assert(reg == (writes % 3 == 0 ? 116u : writes % 3 == 1 ? 120u : UA_REG_MIXER_SEQ_WR));
 	writes++;
@@ -170,8 +183,10 @@ static u32 routed;
 static int ua_strips_mkii_monitor(struct ua_device *u)
 {
 	assert(u->lock);
-	if (u->mkii_monitor.transport)
-		assert(u->audio.timer_lock);
+	route_generation = u->mixer_rb_generation;
+	route_fenced = u->audio.timer_lock && u->audio.dma_sem;
+	if (u->mkii_monitor.transport && !u->mkii_monitor.busy)
+		assert(route_fenced);
 	return u->mkii_monitor.direct_mask == routed ? (int)routed : -ENODATA;
 }
 static int ua_strips_mkii_set_direct(struct ua_device *u, unsigned int input, bool on)
@@ -179,6 +194,7 @@ static int ua_strips_mkii_set_direct(struct ua_device *u, unsigned int input, bo
 	assert(input < 2 && on != !!(routed & BIT(input)) && u->mkii_monitor.direct_busy);
 	routed ^= BIT(input);
 	assert(u->lock && host.mutex && u->audio.timer_lock && u->audio.dma_sem);
+	route_fenced = false; /* Require a new check on acknowledgement. */
 	sends++;
 	return fault == DROP_WRITE ? -EIO : 0;
 }
@@ -232,6 +248,12 @@ static void msleep(int ms)
 			cancelled = true;
 	}
 	mutex_lock(&u->lock);
+	if (fault == DIRECT_BLIP && ticks == 1) {
+		routed = 1; /* A route mismatch between two command polls. */
+		ua_mkii_monitor_readback(u, now);
+		routed = 0;
+		u->mixer_rb_generation++;
+	}
 	if ((fault == BAD_BEFORE && ticks == 1) || (fault == BAD_AFTER && writes)) {
 		u32 good = u->mixer_rb_data[38];
 
@@ -266,6 +288,9 @@ static void msleep(int ms)
 		}
 		if (i == 2 && (mask & (BIT(31) | BIT(17))))
 			assert(mask == BIT(31) || mask == BIT(17));
+		if (!i)
+			assert(!(mask & (BIT(3) | BIT(9))));
+		last_mask = mask;
 		if (fault != DROP_WRITE) {
 			u32 *p = i == 16 || i == 17 ? &accepted[i] : &u->mixer_rb_data[i];
 
@@ -273,6 +298,8 @@ static void msleep(int ms)
 		}
 	}
 	if (u->mixer_zero_pending) {
+		if (fault == HP_AFTER)
+			*rb |= BIT(8);
 		if (fault == WRONG_GAIN)
 			*rb ^= 1;
 		if (fault == WRONG_MUTE)
@@ -314,6 +341,8 @@ static void init(void)
 	mixer_mailbox = false; /* Cannot turn the clearing pass off in QA. */
 	ticks = writes = sends = 0;
 	routed = 0;
+	route_generation = 0;
+	route_fenced = false;
 	now = 1;
 	cancelled = false;
 	wr = rd = 10;
@@ -345,6 +374,8 @@ static int change(s64 operation, s64 target)
 	s64 req[] = { operation, target, unit.mixer_rb_generation, now + NSEC_PER_SEC };
 	int ret = ua_mkii_control_request(&unit, req);
 
+	if (!ret && (operation == UA_MKII_DIRECT1 || operation == UA_MKII_DIRECT2))
+		assert(route_fenced);
 	assert(!unit.mkii_monitor.busy && !unit.lock && !unit.audio.dma_sem && !unit.audio.timer_lock);
 	return ret;
 }
@@ -363,6 +394,203 @@ static void panel_monitor(u32 monitor)
 {
 	unit.mixer_rb_data[2] = (155 << 8) | monitor;
 	readback();
+}
+
+static void bench_hp(u32 hp)
+{
+	unit.mixer_rb_data[2] = BIT(16) | (hp << 8);
+	readback();
+}
+
+static void bench_inputs(void)
+{
+	u32 *rb = unit.mixer_rb_data;
+	const u32 line = 65 | BIT(27), link = 0x104;
+	const u32 mismatch[] = { BIT(1), BIT(4), BIT(5), BIT(2), BIT(8) };
+
+	assert(UA_MKII_MICLINE1 == 16 && UA_MKII_MICLINE2 == 17);
+	assert(UA_MKII_MICPAD1 == 18 && UA_MKII_MICPAD2 == 19 && UA_MKII_LINK == 20);
+	for (int ch = 0; ch < 2; ch++) {
+		int source = UA_MKII_MICLINE1 + ch, pad = UA_MKII_MICPAD1 + ch;
+		u32 line_bit = BIT(ch * 6), pad_bit = line_bit << 1, gain;
+
+		runtime(2);
+		bench_hp(1);
+		assert(change(source, 0) && !writes);
+		bench_hp(0);
+		assert(change(21, 0) && change(source, 2) && change(pad, 1) && !writes);
+		gain = rb[3];
+		assert(!change(source, 0) && rb[0] == (line ^ line_bit) && last_mask == line_bit);
+		assert(change(source ^ 1, 0) && change(pad ^ 1, 1) && change(UA_MKII_LINK, 1));
+		assert(change(UA_MKII_DIRECT1, 1) && !sends && change(UA_MKII_MUTE, 0));
+		assert(change(UA_MKII_HP, 12) && change(UA_MKII_GAIN1, 38) && change(UA_MKII_HPF2, 1));
+		assert(change(10 + ch, 1) && change(pad, 2) && writes == 6);
+		bench_hp(1);
+		assert(change(pad, 1) && change(source, 1) && writes == 6);
+		bench_hp(0);
+		assert(!change(pad, 1) && last_mask == pad_bit && rb[0] == (line ^ line_bit ^ pad_bit));
+		assert(!change(pad, 0) && !change(source, 1));
+		assert(rb[0] == line && rb[3] == gain && writes == 24 && !sends);
+	}
+
+	runtime(2);
+	bench_hp(0);
+	assert(change(UA_MKII_LINK, 1)); /* Different gains. */
+	rb[3] = 1 | (1 << 6);
+	for (unsigned int i = 0; i < ARRAY_SIZE(mismatch); i++) {
+		rb[0] = line | mismatch[i];
+		readback();
+		assert(change(UA_MKII_LINK, 1));
+	}
+	rb[0] = line;
+	bench_hp(1);
+	assert(change(UA_MKII_LINK, 1) && !writes);
+	bench_hp(0);
+	assert(!writes && !change(UA_MKII_LINK, 1) && last_mask == link && rb[0] == (line | link));
+	assert(change(UA_MKII_DIRECT2, 1) && !sends && change(UA_MKII_MONO, 1));
+	assert(change(UA_MKII_MICLINE1, 0) && change(UA_MKII_MICPAD2, 1) && writes == 6);
+	bench_hp(1);
+	assert(change(UA_MKII_LINK, 0) && writes == 6);
+	bench_hp(0);
+	assert(!change(UA_MKII_LINK, 0) && last_mask == link && rb[0] == line && writes == 12);
+
+#define REJECT_INPUT(expr) do { runtime(2); bench_hp(0); rb[3] = 30 | (30 << 6); expr; readback(); \
+	assert(change(UA_MKII_MICLINE1, 0) && change(UA_MKII_LINK, 1) && !writes); } while (0)
+	REJECT_INPUT(mkii_controls = 1);
+	REJECT_INPUT(rb[0] |= BIT(3));
+	REJECT_INPUT(rb[0] |= BIT(9));
+	REJECT_INPUT(rb[0] |= BIT(24));
+	REJECT_INPUT(rb[0] |= BIT(26));
+	REJECT_INPUT(rb[0] &= ~BIT(27));
+	REJECT_INPUT(rb[0] &= ~65u);
+	REJECT_INPUT(rb[2] |= BIT(31));
+	REJECT_INPUT(rb[2] |= BIT(17));
+	REJECT_INPUT(rb[2] &= ~BIT(16));
+	REJECT_INPUT(rb[2] |= 1);
+	REJECT_INPUT(rb[3] = 0);
+	REJECT_INPUT(rb[3] = 39 | (39 << 6));
+	REJECT_INPUT(rb[6] |= BIT(8));
+	REJECT_INPUT(rb[6] |= BIT(28));
+	REJECT_INPUT(unit.audio.preamp[1].custom = true);
+	REJECT_INPUT(unit.audio.preamp[0].unison_owned = true);
+	REJECT_INPUT(routed = unit.mkii_monitor.direct_mask = 1);
+#undef REJECT_INPUT
+	runtime(2);
+	bench_hp(0);
+	fault = HP; /* A knob change before publication cancels the source request. */
+	assert(change(UA_MKII_MICLINE1, 0) == -ESTALE && !writes);
+	runtime(2);
+	bench_hp(0);
+	fault = HP_AFTER;
+	assert(change(UA_MKII_MICLINE1, 0) == -EIO && unit.mkii_monitor.invalid);
+	assert(unit.mkii_monitor.published == 1 && !unit.mkii_monitor.verified && writes == 6);
+	runtime(2);
+	bench_hp(0);
+	fault = COLLATERAL; /* A MIC-specific gain recall is not an acknowledgement. */
+	assert(change(UA_MKII_MICLINE1, 0) == -EIO && unit.mkii_monitor.invalid);
+	assert(change(UA_MKII_MICLINE1, 1) && writes == 6);
+}
+
+static void panel_hp(u32 hp)
+{
+	unit.mixer_rb_data[0] |= BIT(26);
+	unit.mixer_rb_data[2] = BIT(16) | (hp << 8);
+	readback();
+}
+
+static void headphones(void)
+{
+	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
+	u32 *rb = unit.mixer_rb_data;
+	const u32 monitors[] = { BIT(16), 136 };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(monitors); i++) {
+		runtime(2);
+		panel_monitor(monitors[i]);
+		assert(!change(UA_MKII_HP, 0) && last_mask == 0xff00);
+		assert(change(UA_MKII_HP, 13) && !change(UA_MKII_HP, 12));
+		assert(change(UA_MKII_HP, 13) && !change(UA_MKII_HP, 0));
+		assert(!change(UA_MKII_HP, 1) && change(UA_MKII_HP, 2));
+		assert(rb[2] == (monitors[i] | BIT(8)) && writes == 24);
+		panel_monitor(monitors[i] | BIT(17));
+		assert(change(UA_MKII_HP, 0));
+		panel_monitor(monitors[i] | BIT(31));
+		assert(change(UA_MKII_HP, 0));
+	}
+	runtime(2);
+	panel_monitor(135);
+	assert(change(UA_MKII_HP, 0));
+	panel_monitor(BIT(16) | 136);
+	assert(change(UA_MKII_HP, 0));
+	panel_hp(100);
+	assert(change(UA_MKII_HP, 0) && !writes);
+
+	runtime(1);
+	panel_hp(155);
+	assert(change(UA_MKII_HP, 149) && !change(UA_MKII_HP, 100));
+	panel_hp(110); /* Physical movement before zero grants nothing. */
+	assert(!s->hp_ceiling && change(UA_MKII_HP, 111));
+	panel_hp(0);
+	assert(change(UA_MKII_HP, 1));
+	panel_hp(170);
+	assert(s->hp_ceiling == 148 && !change(UA_MKII_HP, 136));
+	readback();
+	assert(s->hp_ceiling == 148 && !change(UA_MKII_HP, 148));
+	assert(!change(UA_MKII_HP, 0));
+	readback();
+	assert(s->hp_ceiling == 148 && change(UA_MKII_HP, 13) && !change(UA_MKII_HP, 12));
+	panel_hp(9); /* A physical reduction lowers the bound, including at zero. */
+	assert(s->hp_ceiling == 9 && !change(UA_MKII_HP, 4));
+	assert(change(UA_MKII_HP, 10) && !change(UA_MKII_HP, 9));
+	panel_hp(0);
+	assert(!s->hp_ceiling && change(UA_MKII_HP, 1));
+
+#define REVOKE(expr) do { runtime(1); panel_hp(0); panel_hp(24); \
+	assert(s->hp_ceiling == 24); expr; readback(); assert(!s->hp_ceiling); \
+	panel_hp(12); assert(!s->hp_ceiling && change(UA_MKII_HP, 13) && !writes); } while (0)
+	REVOKE(rb[0] &= ~BIT(26));
+	REVOKE(rb[0] &= ~BIT(27));
+	REVOKE(rb[2] |= BIT(17));
+	REVOKE(rb[2] |= BIT(31));
+	REVOKE(rb[2] |= 1);
+	REVOKE(rb[2] &= ~BIT(16));
+	REVOKE(rb[38] = U32_MAX);
+	REVOKE(rb[2] |= 255 << 8);
+	REVOKE(routed = s->direct_mask = 2);
+	REVOKE(unit.audio.transport_gen++);
+	REVOKE(unit.audio.mkii_stops++);
+	REVOKE(unit.audio.clock_lock_changes++);
+	REVOKE(unit.audio.running_subs = 1);
+	REVOKE(unit.mixer_ready = false);
+	REVOKE(now += 200 * NSEC_PER_MSEC);
+#undef REVOKE
+	runtime(1);
+	panel_hp(0);
+	panel_hp(24);
+	mutex_lock(&unit.lock);
+	assert(ua_mkii_hp_ceiling(&unit) == 24);
+	now += 200 * NSEC_PER_MSEC;
+	assert(!ua_mkii_hp_ceiling(&unit));
+	ua_mkii_monitor_readback(&unit, 0); /* Failed status read. */
+	assert(!s->hp_ceiling && !s->hp_zero && !s->sample_ns);
+	mutex_unlock(&unit.lock);
+	runtime(1);
+	panel_hp(0);
+	panel_hp(24);
+	assert(!change(UA_MKII_HP, 12));
+	ticks = 0;
+	fault = DIRECT_BLIP;
+	assert(change(UA_MKII_HP, 24) == -ESTALE && !s->hp_ceiling && writes == 6);
+	runtime(1);
+	panel_hp(0);
+	panel_hp(24);
+	fault = BAD_BEFORE;
+	assert(change(UA_MKII_HP, 12) == -ESTALE && !s->hp_ceiling && !writes);
+	runtime(1);
+	panel_hp(0);
+	panel_hp(24);
+	fault = WRONG_MUTE;
+	assert(change(UA_MKII_HP, 12) == -EIO && !s->hp_ceiling && s->invalid);
 }
 
 static void live_effect(unsigned int mode, int id)
@@ -693,7 +921,7 @@ int main(void)
 	assert(ua_mkii_direct_request(&unit, 0, true, now + NSEC_PER_SEC) && !sends);
 	unit.dsp[1].cmd.capacity = 16;
 	assert(!ua_mkii_direct_request(&unit, 0, true, now + NSEC_PER_SEC));
-	assert(s->direct_mask == 1 && routed == 1 && sends == 1 && request(0));
+	assert(route_fenced && s->direct_mask == 1 && routed == 1 && sends == 1 && request(0));
 	assert(ua_mkii_direct_request(&unit, 0, true, now + NSEC_PER_SEC));
 	assert(!ua_mkii_direct_request(&unit, 1, true, now + NSEC_PER_SEC));
 	assert(s->direct_mask == 3 && routed == 3 && sends == 2 && request(0));
@@ -811,6 +1039,8 @@ int main(void)
 	DENY(unit.mixer_zero_pending = 1);
 	DENY(wr = rd = unit.mixer_seq_wr = U32_MAX - 2);
 	controls();
+	bench_inputs();
+	headphones();
 	for (i = 1; i <= 2; i++) {
 		live_effect(i, UA_MKII_DIM);
 		live_effect(i, UA_MKII_MONO);

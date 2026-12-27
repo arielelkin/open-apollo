@@ -52,8 +52,80 @@ static bool ua_mkii_panel_words_valid(const u32 *rb)
 		UA_RB_HP1_VOLUME(rb[2]) <= 192;
 }
 
+enum ua_mkii_panel_scope {
+	UA_MKII_MONITOR, UA_MKII_HEADPHONES, UA_MKII_BENCH_INPUT,
+};
+
+static bool ua_mkii_parked(u32 mon)
+{
+	return !UA_RB_MON_VOLUME(mon) && UA_RB_MON_MUTE(mon) &&
+		!UA_RB_MON_DIM(mon) && !UA_RB_MON_MONO(mon);
+}
+
+static bool ua_mkii_link_matched(const u32 *rb)
+{
+	u32 f = rb[0];
+
+	return UA_RB_PREAMP_MICLINE(f, 0) && UA_RB_PREAMP_MICLINE(f, 1) &&
+		UA_RB_PREAMP_GAINC(rb[3], 0) == UA_RB_PREAMP_GAINC(rb[3], 1) &&
+		UA_RB_PREAMP_PAD(f, 0) == UA_RB_PREAMP_PAD(f, 1) &&
+		UA_RB_PREAMP_LOWCUT(f, 0) == UA_RB_PREAMP_LOWCUT(f, 1) &&
+		UA_RB_PREAMP_PHASE(f, 0) == UA_RB_PREAMP_PHASE(f, 1);
+}
+
+/* Cached observations only. Never change focus or compensate for a
+ * physical switch by altering another setting.
+ */
+static bool ua_mkii_panel_allowed(struct ua_device *ua, enum ua_mkii_panel_scope scope)
+{
+	const u32 *rb = ua->mixer_rb_data;
+	bool input = scope == UA_MKII_BENCH_INPUT;
+	bool hp = scope == UA_MKII_HEADPHONES;
+	unsigned int i;
+
+	if (!ua_mkii_panel_words_valid(rb) || UA_RB_HIZ_DETECT(rb[0], 0) ||
+	    UA_RB_ALTMON_SEL(rb[6]) || UA_RB_TALKBACK(rb[6]) ||
+	    !UA_RB_HP_FOCUS_VALID(rb[0]) ||
+	    UA_RB_HP_FOCUS_HP(rb[0]) != (hp && mkii_controls == 1))
+		return false;
+	if (!mkii_controls && (UA_RB_MON_DIM(rb[2]) || UA_RB_MON_MONO(rb[2])))
+		return false;
+	if (input || hp) {
+		bool live = hp && mkii_controls == 2 && UA_RB_MON_VOLUME(rb[2]) == 136 &&
+			    !UA_RB_MON_MUTE(rb[2]) && !UA_RB_MON_DIM(rb[2]) && !UA_RB_MON_MONO(rb[2]);
+
+		if (!mkii_controls || (input && (mkii_controls != 2 || UA_RB_HP1_VOLUME(rb[2]))) ||
+		    (!ua_mkii_parked(rb[2]) && !live) || ua_strips_mkii_monitor(ua))
+			return false;
+	}
+	for (i = 0; i < 2; i++) {
+		int gain = ua_preamp_gain_db_from_code(UA_RB_PREAMP_GAINC(rb[3], i));
+
+		if (UA_RB_PREAMP_48V(rb[0], i) || (!mkii_controls && gain < 28) || gain > 47)
+			return false;
+		if (input) {
+			if (gain < UA_PREAMP_GAIN_MIN_DB || ua->audio.preamp[i].custom ||
+			    ua->audio.preamp[i].unison_owned)
+				return false;
+		} else if (!UA_RB_PREAMP_MICLINE(rb[0], i) || UA_RB_PREAMP_LINK(rb[0], i)) {
+			return false;
+		}
+	}
+	/* The only bench states are unlinked with at most one MIC,
+	 * or a matched LINE pair with both link bits set.
+	 */
+	if (!input)
+		return true;
+	if (UA_RB_PREAMP_LINK(rb[0], 0) != UA_RB_PREAMP_LINK(rb[0], 1))
+		return false;
+	if (UA_RB_PREAMP_LINK(rb[0], 0))
+		return ua_mkii_link_matched(rb);
+	return UA_RB_PREAMP_MICLINE(rb[0], 0) || UA_RB_PREAMP_MICLINE(rb[0], 1);
+}
+
 /* ua->lock held. Never infer acknowledgement from the write cache. */
-static int ua_mkii_panel_snapshot(struct ua_device *ua, struct ua_mkii_observation *obs)
+static int ua_mkii_panel_snapshot(struct ua_device *ua, struct ua_mkii_observation *obs,
+				  enum ua_mkii_panel_scope scope)
 {
 	u32 *rb = ua->mixer_rb_data;
 	unsigned int i;
@@ -63,26 +135,10 @@ static int ua_mkii_panel_snapshot(struct ua_device *ua, struct ua_mkii_observati
 	    READ_ONCE(ua->audio.dsp_service_count) < 5 ||
 	    ua->audio.ax_fault_latch || !ua->mixer_ready || !ua->mixer_rb_seen ||
 	    !ua->mixer_rb_generation || !ua->host ||
-	    (ua_mkii_panel_test && (ua_strips_live(ua) || !ua_mkii_link_ready(ua))) ||
-	    !ua_mkii_panel_words_valid(rb) || UA_RB_HIZ_DETECT(rb[0], 0) ||
-	    UA_RB_ALTMON_SEL(rb[6]))
+	    (ua_mkii_panel_test && (ua_strips_live(ua) || !ua_mkii_link_ready(ua))))
 		return -EIO;
-	/* Recheck the attended test conditions under the same lock as
-	 * publication. Userspace checks can age while waiting for sudo.
-	 * Runtime effect transitions are checked by the typed request
-	 * and exact readback checks. Legacy tests require both bits off.
-	 */
-	if ((!mkii_controls && (UA_RB_MON_DIM(rb[2]) || UA_RB_MON_MONO(rb[2]))) ||
-	    UA_RB_TALKBACK(rb[6]) ||
-	    !UA_RB_HP_FOCUS_VALID(rb[0]) || UA_RB_HP_FOCUS_HP(rb[0]))
+	if (!ua_mkii_panel_allowed(ua, scope))
 		return -EPERM;
-	for (i = 0; i < 2; i++) {
-		int gain = ua_preamp_gain_db_from_code(UA_RB_PREAMP_GAINC(rb[3], i));
-
-		if (!UA_RB_PREAMP_MICLINE(rb[0], i) || UA_RB_PREAMP_48V(rb[0], i) ||
-		    UA_RB_PREAMP_LINK(rb[0], i) || (!mkii_controls && gain < 28) || gain > 47)
-			return -EPERM;
-	}
 	if (ua->mixer_dirty || ua->mixer_zero_pending ||
 	    ua_read(ua, UA_REG_MIXER_SEQ_WR) != ua->mixer_seq_wr ||
 	    ua_read(ua, UA_REG_MIXER_SEQ_RD) != ua->mixer_seq_wr)
@@ -104,7 +160,7 @@ static int ua_mkii_observe(struct ua_device *ua, struct ua_mkii_observation *obs
 		return -EIO;
 	if (UA_RB_MON_VOLUME(ua->mixer_rb_data[2]))
 		return -EPERM;
-	return ua_mkii_panel_snapshot(ua, obs);
+	return ua_mkii_panel_snapshot(ua, obs, UA_MKII_MONITOR);
 }
 
 /* Only the driver's typed control encoders construct these. A preamp

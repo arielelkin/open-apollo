@@ -28,6 +28,63 @@ static bool ua_mkii_fields_match(const struct ua_mkii_monitor_state *s,
 		gain == (target ? s->target_gain : s->gain) && alt == s->alt;
 }
 
+static void ua_mkii_hp_reset(struct ua_mkii_monitor_state *s)
+{
+	s->hp_zero = false;
+	s->hp_ceiling = 0;
+}
+
+static bool ua_mkii_hp_eligible(struct ua_device *ua)
+{
+	unsigned long flags;
+	bool running;
+
+	if (mkii_controls != 1 || ua->mkii_monitor.invalid || !ua->mkii_prepared ||
+	    !ua->mixer_ready || !ua->mixer_rb_seen || READ_ONCE(ua->audio.dsp_service_count) < 5 ||
+	    ua->mkii_pcm_open != (BIT(SNDRV_PCM_STREAM_CAPTURE) | BIT(SNDRV_PCM_STREAM_PLAYBACK)) ||
+	    !ua_mkii_panel_allowed(ua, UA_MKII_HEADPHONES))
+		return false;
+	spin_lock_irqsave(&ua->audio.timer_lock, flags);
+	running = ua_mkii_running_locked(ua, 1, 0);
+	spin_unlock_irqrestore(&ua->audio.timer_lock, flags);
+	return running;
+}
+
+/* The proc reader and the command path both hold ua->lock. A stale
+ * observation must never authorize a raise, even before the next sample.
+ */
+u32 ua_mkii_hp_ceiling(struct ua_device *ua)
+{
+	lockdep_assert_held(&ua->lock);
+	if (!ua_mkii_monitor_fresh(ua) || !ua_mkii_hp_eligible(ua))
+		return 0;
+	return ua->mkii_monitor.hp_ceiling;
+}
+
+/* A change outside a transaction can be learned only after zero in this
+ * same uninterrupted HP focus period. Track our own writes too, so that
+ * the first idle sample cannot mistake a software move for a knob turn.
+ */
+static void ua_mkii_hp_observe(struct ua_device *ua)
+{
+	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
+	u32 hp = UA_RB_HP1_VOLUME(ua->mixer_rb_data[2]);
+
+	if (!ua_mkii_hp_eligible(ua)) {
+		if (s->busy && UA_RB_HP_FOCUS_HP(s->flags))
+			s->invalid = true;
+		ua_mkii_hp_reset(s);
+		return;
+	}
+	if (!ua_mkii_monitor_fresh(ua))
+		ua_mkii_hp_reset(s);
+	if (!s->busy && s->hp_zero && hp != s->hp_last)
+		s->hp_ceiling = min_t(u32, hp, 148);
+	if (!hp)
+		s->hp_zero = true;
+	s->hp_last = hp;
+}
+
 /* Called under ua->lock on every serviced snapshot, even while the DSP
  * mailbox is busy or the requesting task is asleep. A transient panel
  * change must not disappear behind the next sample. After publication
@@ -52,13 +109,16 @@ void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns)
 	/* A bad sample can disappear between two userspace polls. Expire
 	 * earlier offers without learning a new unmute or restore level.
 	 */
-	if (mkii_controls && !ua_mkii_panel_words_valid(rb)) {
+	if (!sample_ns || (mkii_controls && !ua_mkii_panel_words_valid(rb))) {
+		ua_mkii_hp_reset(s);
 		s->changed = ua->mixer_rb_generation + 1;
 		s->sample_ns = 0;
 		if (s->transport)
 			s->invalid = true;
 		return;
 	}
+	if (mkii_controls == 1)
+		ua_mkii_hp_observe(ua);
 	if (mkii_controls && ua->audio.transport_running) {
 		u32 raw = UA_RB_MON_VOLUME(rb[2]);
 		bool full = !UA_RB_MON_MUTE(rb[2]) && !UA_RB_MON_DIM(rb[2]) &&
@@ -137,15 +197,17 @@ static bool ua_mkii_current_panel(struct ua_device *ua, u64 generation)
 }
 
 static int ua_mkii_monitor_sample(struct ua_device *ua,
-				   struct ua_mkii_observation *obs)
+				   struct ua_mkii_observation *obs,
+				   enum ua_mkii_panel_scope scope)
 {
 	unsigned long flags;
 	int ret;
 
 	if (!ua->host || !READ_ONCE(ua->audio.dsp_service_running) ||
-	    !ua_mkii_monitor_fresh(ua) || !ua_mkii_monitor_ready(ua))
+	    !ua_mkii_monitor_fresh(ua) ||
+	    !ua_mkii_monitor_ready(ua, scope == UA_MKII_BENCH_INPUT && mkii_controls == 2))
 		return -EIO;
-	ret = ua_mkii_panel_snapshot(ua, obs);
+	ret = ua_mkii_panel_snapshot(ua, obs, scope);
 	/* A stop or stale sample during either SEQ read invalidates even
 	 * the last acknowledgement. No PCI access inside the fence.
 	 */
@@ -240,7 +302,7 @@ static int ua_mkii_direct_change(struct ua_device *ua, unsigned int input,
 	ua_mkii_monitor_begin(ua);
 	if (!s->transport)
 		goto done;
-	ret = ua_mkii_monitor_sample(ua, &obs);
+	ret = ua_mkii_monitor_sample(ua, &obs, UA_MKII_MONITOR);
 	if (ret) {
 		if (mkii_controls && ret == -EPERM)
 			ret = -ESTALE;
@@ -279,7 +341,8 @@ static int ua_mkii_direct_change(struct ua_device *ua, unsigned int input,
 		ret = ua_xact_wait_commands(ua, epoch, gen);
 	mutex_lock(&ua->lock);
 	if (!ret && (ua->host->epoch != epoch || ua->dsp[0].cmd.gen != gen[0] ||
-		     ua->dsp[1].cmd.gen != gen[1] || ua_mkii_monitor_sample(ua, &obs) ||
+		     ua->dsp[1].cmd.gen != gen[1] ||
+		     ua_mkii_monitor_sample(ua, &obs, UA_MKII_MONITOR) ||
 		     !ua_mkii_matches(s, &obs, false) || !ua_mkii_hold_running(ua, &flags)))
 		ret = -EIO;
 	s->busy = s->direct_busy = false;
@@ -320,7 +383,7 @@ static int ua_mkii_direct_request(struct ua_device *ua, unsigned int input,
  * batch[0] always describes the one field observable on the panel.
  */
 static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_setting *batch,
-				   unsigned int count, u64 expires)
+				   unsigned int count, u64 expires, enum ua_mkii_panel_scope scope)
 {
 	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
 	struct ua_mkii_observation obs;
@@ -334,7 +397,7 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 		ua_mkii_monitor_begin(ua);
 	if (!s->transport || !ua_mkii_monitor_current(expires))
 		return -ETIMEDOUT;
-	ret = ua_mkii_monitor_sample(ua, &obs);
+	ret = ua_mkii_monitor_sample(ua, &obs, scope);
 	if (ret)
 		return ret;
 	if (!s->verified || mkii_controls)
@@ -364,7 +427,7 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 			return -ETIMEDOUT;
 		if (ua->mixer_rb_generation == s->generation)
 			continue;
-		ret = ua_mkii_monitor_sample(ua, &obs);
+		ret = ua_mkii_monitor_sample(ua, &obs, scope);
 		if (ret)
 			return ret;
 		if (obs.generation <= s->generation ||
@@ -398,7 +461,7 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 			return -ETIMEDOUT;
 		if (ua->mixer_rb_generation == s->generation)
 			continue;
-		ret = ua_mkii_monitor_sample(ua, &obs);
+		ret = ua_mkii_monitor_sample(ua, &obs, scope);
 		if (ret == -EAGAIN && !confirm)
 			continue;
 		if (ret)
@@ -458,7 +521,7 @@ static int ua_mkii_monitor_request(struct ua_device *ua, unsigned int step,
 	if ((ua->mixer_rb_data[2] & UA_MKII_MON_FIELDS) != change->before)
 		ret = -ESTALE;
 	else
-		ret = ua_mkii_monitor_change(ua, &field, 1, expires);
+		ret = ua_mkii_monitor_change(ua, &field, 1, expires, UA_MKII_MONITOR);
 	if (s->verified == ARRAY_SIZE(ua_mkii_steps))
 		s->transport = 0;
 	s->busy = false;

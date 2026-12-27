@@ -93,7 +93,7 @@ MODULE_PARM_DESC(mkii_monitor_test, "Allow the bounded Twin MkII DUO monitor ver
 
 static unsigned int mkii_controls;
 module_param(mkii_controls, uint, 0444);
-MODULE_PARM_DESC(mkii_controls, "Twin MkII DUO: 0 off, 1 MON/DIM/MONO/direct, 2 add bench controls");
+MODULE_PARM_DESC(mkii_controls, "Twin MkII DUO: 0 off, 1 desktop MON/HP/DIM/MONO/direct, 2 attended bench");
 
 bool ua_mkii_duplex;
 module_param_named(mkii_duplex, ua_mkii_duplex, bool, 0444);
@@ -1505,23 +1505,31 @@ static void ua_mkii_release_running(struct ua_device *ua, unsigned long flags)
 	up_read(&ua->audio.dma_sem);
 }
 
+/* Called under ua->lock and timer_lock, without reading hardware. */
+static bool ua_mkii_running_locked(struct ua_device *ua, u32 transport, u32 stops)
+{
+	struct ua_audio *a = &ua->audio;
+
+	return !atomic_read(&ua->shutdown) && a->transport_running &&
+		a->transport_gen == transport && a->mkii_stops == stops &&
+		a->running_subs == (BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC)) &&
+		READ_ONCE(a->dsp_service_running) && READ_ONCE(a->period_timer_running) &&
+		a->clock_lock_valid && READ_ONCE(a->clock_locked) &&
+		a->clock_lock_changes == ua->mkii_monitor.clock_changes &&
+		!a->irq_subs && !a->irq_dead && !a->mkii_staging &&
+		!a->mkii_play_stopped && !a->ax_fault_latch;
+}
+
 static bool ua_mkii_hold_running(struct ua_device *ua, unsigned long *flags)
 {
 	struct ua_audio *a = &ua->audio;
+	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
 
 	lockdep_assert_held(&ua->lock);
 	if (!down_read_trylock(&a->dma_sem))
 		return false;
 	spin_lock_irqsave(&a->timer_lock, *flags);
-	if (atomic_read(&ua->shutdown) || !a->transport_running ||
-	    a->transport_gen != ua->mkii_monitor.transport ||
-	    a->mkii_stops != ua->mkii_monitor.stops || !ua_mkii_monitor_fresh(ua) ||
-	    a->running_subs != (BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC)) ||
-	    !READ_ONCE(a->dsp_service_running) || !READ_ONCE(a->period_timer_running) ||
-	    !a->clock_lock_valid || !READ_ONCE(a->clock_locked) ||
-	    a->clock_lock_changes != ua->mkii_monitor.clock_changes ||
-	    a->irq_subs || a->irq_dead ||
-	    a->mkii_staging || a->mkii_play_stopped || a->ax_fault_latch) {
+	if (!ua_mkii_running_locked(ua, s->transport, s->stops) || !ua_mkii_monitor_fresh(ua)) {
 		ua_mkii_release_running(ua, *flags);
 		return false;
 	}

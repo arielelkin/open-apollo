@@ -453,8 +453,8 @@ The MON fields expose the driver's raw word 2 interpretation. The physical
 tests above corroborate mute at two levels and one 6 dB level change.
 The complete level taper remains uncalibrated. An older build reports MON
 unavailable. These values cannot establish speaker level or provide a
-safety interlock. Twin MkII mode skips the general ALSA mixer. Input
-selection and phantom are read-only. The [runtime controls](#runtime-controls)
+safety interlock. Twin MkII mode skips the general ALSA mixer. Phantom
+is read-only. The [runtime controls](#runtime-controls)
 and [attended sequence](#attended-monitor-check-during-duplex) are separate,
 mutually exclusive options.
 
@@ -518,10 +518,24 @@ An uncertain result after publication invalidates further writes.
   Mute and attenuation remain available with either bit set.
 - Turning either input send on or off requires muted minimum with DIM
   and MONO clear. Both sends default off. Neither changes LINE capture.
-- Mode 2 adds recorder-only checks with MON at muted minimum and both
-  sends off. It permits both effect bits, headphone attenuation and
-  single-channel LINE gain, low cut and polarity operations. It
-  also permits the recorder owner to prepare a level while muted.
+- Mode 1 can adjust HP1 with physical HP focus, MON muted at zero and
+  sends, DIM and MONO off. After observing the minimum, the driver learns
+  an upper bound from physical HP changes during the same focus period.
+  Software can attenuate or restore up to that bound. The maximum is 148,
+  with at most 12 steps up per request. Losing eligibility or fresh
+  readback clears the bound. The driver never changes focus or HP routing.
+- Mode 2 adds recorder-only checks with MON focus. At muted minimum with
+  both sends off it permits both effect bits, LINE gain, low cut and
+  polarity. The recorder can prepare a level while muted. HP changes
+  require no effects or sends and either parked MON or unmuted MON at
+  exactly 136. Only HP at zero can be raised, to at most 12.
+- Mode 2 operations 16–20 require MON muted at zero, HP at zero,
+  no effects, sends, phantom, Hi-Z or plug-in ownership, and gains of
+  10–47 dB. Switch one input to MIC, then only its MIC pad or return
+  to LINE. LINK changes both bits together on a matched LINE pair. Only
+  unlink is available while linked. Open, prepare and join always
+  require unlinked LINE on both channels. A failed acknowledgement
+  after publication can require manual restoration and driver recovery.
 
 The [Twin MkII hardware manual, page 23](https://media.uaudio.com/support/manuals/hardware/Apollo%20Twin%20MkII%20Hardware%20Manual.pdf#page=23)
 limits PAD to microphone inputs. The panel reports stored MIC settings

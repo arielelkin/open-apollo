@@ -370,6 +370,7 @@ struct snd_info_buffer { int unused; };
 #include <errno.h>
 static int mask;
 static int ua_strips_mkii_monitor(struct ua_device *ua) { (void)ua; return mask; }
+static u32 ua_mkii_hp_ceiling(struct ua_device *ua) { return ua->mkii_monitor.hp_ceiling; }
 static bool mkii_capture_once, ua_mkii_duplex, ua_mkii_panel_test;
 '''
     main = r'''
@@ -388,7 +389,7 @@ int main(void)
         dev.mkii_monitor = (struct ua_mkii_monitor_state) {
             .runtime_started = i > 0, .attempted = 4, .published = 4, .verified = 3,
             .busy = i == 1, .invalid = i > 1,
-            .changed = 35, .unmuted_at_zero = i == 1,
+            .changed = 35, .unmuted_at_zero = i == 1, .hp_ceiling = i == 1 ? 12 : 0,
         };
         mask = cases[i];
         ua_mixer_state_proc_read(&entry, NULL);
@@ -403,6 +404,8 @@ int main(void)
     assert 'monitor unmuted_at_zero' not in other + twin
     assert 'panel changed generation 35\nmonitor unmuted_at_zero 1\n' in changes[0]
     assert 'panel changed generation 35\nmonitor unmuted_at_zero 0\n' in changes[1]
+    assert 'monitor hp_ceiling 12\n' in changes[0]
+    assert 'monitor hp_ceiling 0\n' in changes[1]
     assert 'controls attempted 4 published 4 verified 3 busy 1 invalid 0\n' in changes[0]
     assert 'controls attempted 4 published 4 verified 3 busy 0 invalid 1\n' in changes[1]
     assert [panel.decode(x)[1]['direct_monitor'] for x in changes] == [

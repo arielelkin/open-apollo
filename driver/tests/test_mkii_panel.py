@@ -20,6 +20,7 @@ typedef uint64_t u64;
 #define time_after_eq(a,b) ((a)>=(b))
 #define BIT(n) (1u << (n))
 #define UA_MIXER_BATCH_COUNT 38
+#define UA_PREAMP_GAIN_MIN_DB 10
 #define UA_REG_MIXER_SEQ_WR 0
 #define UA_REG_MIXER_SEQ_RD 1
 #define mutex_lock(p) assert(++*(p)==1)
@@ -31,7 +32,8 @@ struct ua_device {
     bool mixer_rb_seen, host, mixer_dirty, mkii_panel_used, mkii_panel_published;
     u32 mixer_val[38], mixer_zero_pending;
     int lock;
-    struct { bool transport_running, ax_fault_latch, dsp_service_running; int dsp_service_count; } audio;
+    struct { bool transport_running, ax_fault_latch, dsp_service_running; int dsp_service_count;
+        struct { bool custom, unison_owned; } preamp[2]; } audio;
 };
 static bool ua_mkii_panel_test = true;
 static unsigned int mkii_controls;
@@ -52,6 +54,7 @@ static u64 ktime_get_boottime_ns(void)
 }
 static struct ua_device unit;
 static bool ua_strips_live(struct ua_device *u) { return !u->host; }
+static int ua_strips_mkii_monitor(struct ua_device *u) { (void)u; assert(0); }
 static bool ua_mkii_link_ready(struct ua_device *u) { return u->host; }
 static u32 ua_read(struct ua_device *u, int i) {
     if (scenario==12 && writes && i==UA_REG_MIXER_SEQ_RD) late=1;

@@ -1940,7 +1940,8 @@ def test_mkii_capture_gate():
     assert 'dma_ctrl != 7' in prep and 'frame_ctr != 8' in prep
     macros = ''.join(line+'\n' for line in hdr.replace('\\\n','').splitlines()
                      if line.startswith(('#define UA_RB_PREAMP_GAINC(', '#define UA_RB_PREAMP_MICLINE(',
-                                         '#define UA_RB_PREAMP_48V(', '#define UA_RB_HIZ_DETECT(')))
+                                         '#define UA_RB_PREAMP_48V(', '#define UA_RB_HIZ_DETECT(',
+                                         '#define UA_RB_PREAMP_LINK(')))
     csrc.build_and_run(r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -1970,6 +1971,7 @@ struct ua_audio {
 };
 struct ua_device { struct ua_audio audio; u32 mixer_rb_data[4]; bool mixer_rb_seen, aceface_done, mkii_pcm_failed; };
 """ + macros + csrc.extract(hdr, 'static inline int ua_preamp_gain_db_from_code(') +
+                       csrc.extract(audio, 'static bool ua_mkii_io_ready(') +
                        csrc.extract(audio, 'static bool ua_mkii_pcm_ready(') + r"""
 int main(void)
 {
@@ -1985,6 +1987,7 @@ int main(void)
 #define REJECT(field,value) do { struct ua_device bad = u; bad.field = value; \
     assert(!ua_mkii_pcm_ready(&bad)); } while (0)
     REJECT(mixer_rb_data[0],1);
+    REJECT(mixer_rb_data[0],65 | 0x104);
     REJECT(mixer_rb_data[0],65 | (1 << 9));
     REJECT(mixer_rb_data[0],65 | (1 << 24));
     REJECT(mixer_rb_data[3],28);
@@ -2003,6 +2006,16 @@ int main(void)
     REJECT(mkii_pcm_failed,true);
     u.audio.transport_running = true;
     assert(ua_mkii_pcm_ready(&u));
+    REJECT(mixer_rb_data[0],1);
+    REJECT(mixer_rb_data[0],65 | 0x104);
+    REJECT(mixer_rb_data[0],65 | 0x100);
+    u.mixer_rb_data[0] = 1;
+    assert(ua_mkii_io_ready(&u, true));
+    u.mixer_rb_data[0] = 65 | 0x104;
+    assert(ua_mkii_io_ready(&u, true));
+    u.mixer_rb_data[0] |= BIT(3);
+    assert(!ua_mkii_io_ready(&u, true));
+    u.mixer_rb_data[0] = 65;
     REJECT(mixer_rb_data[0],65 | (1 << 3));
     regs[0] = 15 | BIT(5);
     assert(ua_mkii_pcm_ready(&u));
