@@ -179,7 +179,10 @@ async def desktop(record, *, interrupted=False):
                 "await text One OS input at 0%", "echo partial-source",
                 "await text One OS output at 0%", "echo partial-sink",
                 "await text OS input unassigned", "echo unassigned-source",
-                "await text Connected", "click @295,524", "await text Unmute",
+                "await text L 100%", "text OS input", "text R 65%", "text App on muted output", "echo input-levels",
+                "await text OS input muted", "text Connected", "echo input-muted",
+                "await text OS input unassigned", "notext L 100%", "text Connected", "echo input-absent",
+                "await text L 90%", "text R 90%", "text Connected", "click @295,524", "await text Unmute",
                 "click @220,524", "await text Desktop 75%",
             ]),
             *([
@@ -261,7 +264,14 @@ async def desktop(record, *, interrupted=False):
                                      ("source_unassigned", "unassigned-source")):
                     await send("ready", volume=70, muted=False, detail=detail)
                     await expect(step)
-                await send("ready", "mute", volume=70, muted=False)
+                for step, detail in [("input-levels", "other_sink"), ("input-muted", "source_muted"),
+                                     ("input-absent", "source_unassigned")]:
+                    await send("ready", volume=70, muted=False, detail=detail,
+                               input_selected=step != "input-absent", input_muted=step == "input-muted",
+                               input_volume=[100, 65])
+                    await expect(step)
+                await send("ready", "mute", volume=70, muted=False, input_selected=True,
+                           input_muted=False, input_volume=[90, 90])
                 await send("ready", "up", volume=70, muted=True)
                 await send("ready", None if interrupted else "stop", volume=75, muted=True)
             if interrupted:
@@ -291,7 +301,7 @@ async def desktop(record, *, interrupted=False):
 
 async def runtime_console(*, desktop, bench):
     """Use the same panel and local socket as a session owner, without hardware."""
-    async with running(runtime=True, bench=bench) as (session, source, port):
+    async with running(runtime=True, bench=bench, bench_inputs=bench) as (session, source, port):
         folder = session.path.parent
         script = folder / "controls.drive"
         lines = ["await text Monitor OFF", "text Hardware knob", "text MON MUTED",
@@ -301,7 +311,9 @@ async def runtime_console(*, desktop, bench):
             # desktop session access to the extra operations.
             lines += [
                 "hits panel- 0", "click @130,442", "drag @585,190 0 -45", "echo linking",
-                "await text 41 dB", "text Input 2", "notext Unavailable", "hits panel- 0",
+                # Gain, focus and send status arrive on separate subscriptions.
+                "await text 41 dB", "await text Input 2", "await text Stereo link ON Monitor ON",
+                "text Input 2", "notext Unavailable", "hits panel- 0",
                 "text Stereo link ON Monitor OFF", "text Stereo link ON Monitor ON",
                 "text 41 dB GAIN -12.0", "echo linked",
                 "await text Stereo link OFF Monitor ON", "text Stereo link ON Monitor OFF",
@@ -385,6 +397,14 @@ async def runtime_console(*, desktop, bench):
                 "hits panel- 1", "click @130,442", "notext Checking",
                 "click @840,376", "await text Blue outlines", "text Mono OFF",
                 "monitor true false -INF", "hits panel- 3", "notext Verified on the panel",
+                # Selecting HP suspends the MON controls. No startup level
+                # grants a raise. Only the fresh driver ceiling can do so.
+                "echo hp-focus", "await text Lower only", "hits panel- 1",
+                "key tab", "key up", "text -74.0 dB", "notext Checking",
+                "key down", "await text -74.5 dB", "await text Lower only", "echo hp-limit",
+                "await text Blue outlines", "await text Level", "key up",
+                "await text -74.0 dB", "await text Lower only", "hits panel- 1",
+                "drag @815,190 0 -45", "notext Checking", "text -74.0 dB",
             ]
         else:
             lines += [
@@ -394,16 +414,32 @@ async def runtime_console(*, desktop, bench):
                 "click @130,442", "await text Blue outlines", "hits panel- 3",
                 "drag @585,190 0 -45", "notext Checking", "monitor true false -INF",
                 "click @130,442", "await text Blue outlines", "hits panel- 13",
+                "drag @815,190 0 -45", "text -74.0 dB", "notext Checking",
+                "drag @815,190 0 75", "await text Blue outlines", "text MIN", "hits panel- 15",
+                "drag @815,190 0 -45", "await text Blue outlines", "text -90.0 dB", "hits panel- 13",
+                "drag @815,190 0 75", "await text Blue outlines", "text MIN", "hits panel- 15",
+                # The relay removes every control except the matching
+                # source and MIC pad. The stored 48 V flag stays read only.
+                "key tab", "key enter", "await text Blue outlines", "hits panel- 2", "text MIC",
+                "click @88,295", "notext Checking", "text 48 V OFF",
+                "click @180,295", "await text Blue outlines", "text Pad ON",
+                "click @180,295", "await text Blue outlines", "text Pad OFF",
+                "click @180,104", "await text Blue outlines", "hits panel- 15",
+                "click @400,104", "await text Blue outlines", "hits panel- 2", "text MIC",
+                "click @400,104", "await text Blue outlines", "hits panel- 15",
+                # Link only matched inputs. Both strips refer to a single
+                # pair operation and either side can release it.
+                "click @310,340", "await text Blue outlines", "notext Low cut ON",
+                "click @400,340", "await text Blue outlines", "notext Ø Inv ON",
+                "click @130,381", "await text Blue outlines", "notext Stereo link OFF",
+                "text Stereo link ON", "hits panel- 1",
+                "click @350,381", "await text Blue outlines", "notext Stereo link ON",
                 # Gain changes only once on release. No local echo while dragging.
                 "press @130,170", "move @130,107", "text Target 40 dB", "text 39 dB",
                 "release", "await text Blue outlines", "text 40 dB",
                 "drag @350,170 0 45", "await text Blue outlines", "text 38 dB",
-                "drag @815,190 0 -45", "text -74.0 dB", "notext Checking",
-                "drag @815,190 0 75", "await text Blue outlines", "text MIN",
                 "click @180,295", "notext Checking", "text Mic pad OFF", "notext Mic pad ON",
                 "click @88,295", "notext Checking", "text Mic 48 V OFF", "notext Mic 48 V ON",
-                "click @310,340", "await text Blue outlines", "notext Low cut ON",
-                "click @400,340", "await text Blue outlines", "notext Ø Inv ON",
                 "click @705,376", "await text Blue outlines", "text Dim ON",
                 "click @840,376", "await text Blue outlines", "text Mono ON",
                 "notext Verified on the panel",
@@ -441,6 +477,11 @@ async def runtime_console(*, desktop, bench):
                     assert source.state == (0, False)
                     source.applied = None
                     source.gain = 38
+                    await asyncio.wait_for(gui.stdout.readuntil(b"hp-focus\n"), 15)
+                    source.applied = dict(source.current, front_panel_focus="headphone")
+                    await asyncio.wait_for(gui.stdout.readuntil(b"hp-limit\n"), 10)
+                    assert source.current["hp1_level_raw"] == 43
+                    source.hp_ceiling = 44
             assert await asyncio.wait_for(gui.wait(), 30) == 0
             if desktop and bench:
                 assert source.applied is linked

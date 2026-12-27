@@ -15,6 +15,9 @@ pub enum PanelControl {
     Gain(usize),
     LowCut(usize),
     Phase(usize),
+    MicLine(usize),
+    MicPad(usize),
+    Link,
 }
 
 use PanelControl::*;
@@ -24,27 +27,50 @@ const KEYS: &[(&str, PanelControl)] = &[
     ("hp", Headphones), ("dim", Dim), ("mono", Mono),
     ("gain1", Gain(0)), ("gain2", Gain(1)),
     ("hpf1", LowCut(0)), ("hpf2", LowCut(1)), ("phase1", Phase(0)), ("phase2", Phase(1)),
+    ("micline1", MicLine(0)), ("micline2", MicLine(1)),
+    ("micpad1", MicPad(0)), ("micpad2", MicPad(1)), ("link", Link),
 ];
 
-fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<(&str, &'static str)> {
+#[derive(Debug, PartialEq, Eq)]
+struct Grant<'a> {
+    token: &'a str,
+    key: &'static str,
+    bench: bool,
+    hp_max: Option<u8>,
+}
+
+fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'_>> {
     let (token, names) = text.split_once(' ')?;
     if token.len() != 32 || !token.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
         return None;
     }
     let mut matched = None;
-    let mut seen = 0u16;
+    let mut seen = 0u32;
+    let mut bench = false;
+    let mut hp = false;
+    let mut hp_max = None;
     for name in names.split(' ') {
+        if let Some(s) = name.strip_prefix("hpmax") {
+            if hp_max.is_some() || !matches!(s.as_bytes().first(), Some(b'1'..=b'9')) {
+                return None;
+            }
+            hp_max = Some(s.parse::<u8>().ok().filter(|n| *n <= 148)?);
+            continue;
+        }
         let i = KEYS.iter().position(|(key, _)| *key == name)?;
         let (key, kind) = KEYS[i];
-        if seen & (1 << i) != 0 || (desktop && !matches!(kind, Level | Mute | Direct(_) | Dim | Mono)) {
+        hp |= kind == Headphones;
+        bench |= !matches!(kind, Level | Mute | Direct(_) | Dim | Mono | Headphones);
+        if seen & (1 << i) != 0 || (desktop && bench) {
             return None;
         }
         seen |= 1 << i;
         if kind == wanted {
-            matched = Some((token, key));
+            matched = Some(key);
         }
     }
-    matched
+    if hp_max.is_some() && !hp { return None; }
+    Some(Grant { token, key: matched?, bench, hp_max })
 }
 
 pub(super) fn raw(db: f64) -> Option<u8> {
@@ -62,13 +88,68 @@ fn live_effect_allowed((raw, muted): (u8, bool), active: u8, current: u8) -> boo
     }
 }
 
-struct RuntimeControl {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Input {
+    line: bool,
+    linked: bool,
+    gain: u8,
+    pad: bool,
+    low_cut: bool,
+    phase: bool,
+}
+
+impl Input {
+    fn read(mixer: &EngineMixer, index: usize) -> Option<Self> {
+        let strip = mixer.store.topology().all_inputs.iter().find(|s| s.index == index)?;
+        let p = strip.preamp.as_ref()?;
+        let flag = |path: String| match mixer.panel_value(&path)? {
+            Value::Bool(v) => Some(*v),
+            _ => None,
+        };
+        // The Twin has a single front jack, on input 1.
+        if flag(p.phantom())? || (index == 0 && flag(p.hi_z())?) { return None; }
+        let line = match mixer.panel_value(&strip.io_type_path())?.as_str()? {
+            "Line" => true,
+            "Mic" => false,
+            _ => return None,
+        };
+        let Value::Number(db) = mixer.panel_value(&p.gain_db())? else { return None };
+        if *db != 0.0 && !(db.fract() == 0.0 && (10.0..=47.0).contains(db)) { return None; }
+        Some(Self { line, gain: *db as u8, linked: flag(strip.stereo())?,
+            pad: flag(p.pad())?, low_cut: flag(p.low_cut())?, phase: flag(p.phase())? })
+    }
+}
+
+fn inputs_allow([a, b]: [Input; 2], kind: PanelControl) -> bool {
+    if a.linked != b.linked { return false; }
+    let gains = a.gain >= 10 && b.gain >= 10;
+    if kind == Link {
+        return gains && a.line && a == b;
+    }
+    if a.linked { return false; }
+    match kind {
+        MicLine(i @ 0..=1) => gains && [b, a][i].line,
+        MicPad(i @ 0..=1) => gains && ![a, b][i].line && [b, a][i].line,
+        MicLine(_) | MicPad(_) => false,
+        _ => a.line && b.line,
+    }
+}
+
+struct RuntimeControl<'a> {
+    grant: Grant<'a>,
     id: ControlId,
     current: u8,
     attenuate_only: bool,
 }
 
 impl PanelControl {
+    /// Identify a control across owner token rotations. A match does not
+    /// authorize an action. Dispatch still compares the entire current id.
+    pub fn from_id(id: &ControlId) -> Option<Self> {
+        let (_, name) = id.strip.strip_prefix("panel-")?.split_once('-')?;
+        KEYS.iter().find_map(|&(key, kind)| (key == name).then_some(kind))
+    }
+
     fn value(self, mixer: &EngineMixer) -> Option<u8> {
         let topology = mixer.store.topology();
         let preamp = |index| topology.all_inputs.iter().find(|s| s.index == index)?.preamp.as_ref();
@@ -97,6 +178,16 @@ impl PanelControl {
             }
             LowCut(i) => boolean(preamp(i)?.low_cut()),
             Phase(i) => boolean(preamp(i)?.phase()),
+            MicLine(i) => Some(u8::from(Input::read(mixer, i)?.line)),
+            MicPad(i) => {
+                let input = Input::read(mixer, i)?;
+                (!input.line).then_some(u8::from(input.pad))
+            }
+            Link => {
+                let a = Input::read(mixer, 0)?;
+                let b = Input::read(mixer, 1)?;
+                inputs_allow([a, b], Link).then_some(u8::from(a.linked))
+            }
         }
     }
 
@@ -110,6 +201,9 @@ impl PanelControl {
             Gain(_) => Control::Preamp("preamp_gain".into()),
             LowCut(_) => Control::Preamp("low_cut".into()),
             Phase(_) => Control::Preamp("phase".into()),
+            MicLine(_) => Control::Preamp("micline".into()),
+            MicPad(_) => Control::Preamp("micpad".into()),
+            Link => Control::Preamp("link".into()),
         };
         ControlId { strip: format!("panel-{token}-{key}").into(), control }
     }
@@ -125,18 +219,35 @@ impl PanelControl {
         }
     }
 
-    fn drag(self, current: u8, value: f64) -> Option<u8> {
+    fn drag(self, current: u8, value: f64, hp_max: Option<u8>) -> Option<u8> {
         if !(0.0..=1.0).contains(&value) { return None; }
         let level = (value * 192.0).round() as u8;
         match self {
             Level if current <= 148 => Some(level.min(148).min(current + 12)),
             Headphones => {
-                Some(if level < current { level.min(148) } else { current })
+                // A gesture at or above the current position may never
+                // reduce an existing level above the grant ceiling.
+                Some(if level < current { level.min(148) }
+                     else { level.min(hp_limit(current, hp_max)) })
             }
             Gain(_) if (10..=47).contains(&current) => Some((tapers::preamp::db_from_tapered(value) as u8)
                 .clamp((current - 1).max(10), (current + 1).min(47))),
             _ => None,
         }
+    }
+}
+
+fn hp_limit(current: u8, hp_max: Option<u8>) -> u8 {
+    current.max(hp_max.unwrap_or(0).min(148).min(current.saturating_add(12)))
+}
+
+// A standalone client can connect to either owner. The bench can
+// advertise HP alongside MON without granting any input controls.
+fn hp_position(focus: &str, desktop: bool, bench_grants: bool, mon: (u8, bool)) -> bool {
+    match focus {
+        "headphone" => !bench_grants && mon == (0, true),
+        "monitor" => !desktop && matches!(mon, (0, true) | (136, false)),
+        _ => false,
     }
 }
 
@@ -147,38 +258,48 @@ impl EngineMixer {
         property.value.as_ref()?.as_str()
     }
 
-    fn runtime_control(&self, kind: PanelControl) -> Option<RuntimeControl> {
+    fn runtime_control(&self, kind: PanelControl) -> Option<RuntimeControl<'_>> {
         let client = self.monitor_client.as_ref()?;
         if client.pending.is_some() || client.failed || client.ended
             || self.desktop.as_ref().is_some_and(|s| {
                 client.desktop_session.is_none() || s.control_session() != client.desktop_session
             })
             || client.generation != Some(self.store.connection()?.generation())
-            || self.panel_value("/devices/0/FrontPanelFocus")?.as_str()? != "monitor"
+            || !matches!(self.panel_value("/TalkbackOn")?, Value::Bool(false))
+            || !matches!(self.panel_value("/devices/0/AltMonSelection")?, Value::Number(0.0))
         {
             return None;
         }
-        let grants = self.runtime_property()?;
-        let (token, key) = capability(grants, kind, self.desktop.is_some())?;
-        if client.declined_token.as_deref() == Some(token) { return None; }
-        // A standalone client can use a desktop socket. Low cut is specific
-        // to the parked bench, while DIM and MONO are shared.
-        let bench = self.desktop.is_none() && grants.split(' ').any(|name| name == "hpf1");
+        let grant = capability(self.runtime_property()?, kind, self.desktop.is_some())?;
+        if client.declined_token.as_deref() == Some(grant.token) { return None; }
+        let focus = self.panel_value("/devices/0/FrontPanelFocus")?.as_str()?;
+        if kind != Headphones && focus != "monitor" { return None; }
+        if !inputs_allow([Input::read(self, 0)?, Input::read(self, 1)?], kind) { return None; }
         let (raw, muted) = self.panel_mon()?;
         if raw > 148 { return None; }
         let parked = raw == 0 && muted;
         let active = Dim.value(self)? + Mono.value(self)?;
         let current = kind.value(self)?;
-        let attenuate_only = kind == Level && (active != 0 || (muted && !bench));
+        let attenuate_only = kind == Level && (active != 0 || (muted && !grant.bench));
         let allowed = match kind {
             Level => raw != 0 || !attenuate_only,
             Mute => active == 0 || !muted,
             Direct(_) => parked && active == 0,
             _ if Direct(0).value(self)? != 0 || Direct(1).value(self)? != 0 => false,
-            Dim | Mono if !bench => live_effect_allowed((raw, muted), active, current),
-            _ => parked && (kind != Headphones || current != 0),
+            Dim | Mono if !grant.bench => live_effect_allowed((raw, muted), active, current),
+            Headphones => active == 0 && hp_limit(current, grant.hp_max) != 0
+                && hp_position(focus, self.desktop.is_some(), grant.bench, (raw, muted)),
+            MicLine(_) | MicPad(_) | Link => parked && active == 0 && grant.bench
+                && Headphones.value(self)? == 0,
+            _ => parked,
         };
-        allowed.then(|| RuntimeControl { id: kind.id(token, key, current), current, attenuate_only })
+        allowed.then(|| RuntimeControl {
+            id: kind.id(grant.token, grant.key, current), current, attenuate_only, grant,
+        })
+    }
+
+    pub fn panel_hp_can_raise(&self) -> bool {
+        self.runtime_control(Headphones).is_some_and(|c| hp_limit(c.current, c.grant.hp_max) > c.current)
     }
 
     pub fn panel_control(&self, kind: PanelControl) -> Option<ControlId> {
@@ -210,12 +331,11 @@ impl EngineMixer {
 
     pub(super) fn runtime_offer(&mut self, action: &Action) -> Option<Offer> {
         let id = action.id();
-        let (_, name) = id.strip.rsplit_once('-')?;
-        let (_, kind) = *KEYS.iter().find(|(key, _)| *key == name)?;
-        let RuntimeControl { id: current_id, current, attenuate_only } = self.runtime_control(kind)?;
+        let kind = PanelControl::from_id(id)?;
+        let RuntimeControl { id: current_id, current, attenuate_only, grant } = self.runtime_control(kind)?;
         if current_id != *id { return None; }
-        let (token, key) = capability(self.runtime_property()?, kind, self.desktop.is_some())?;
-        let command = format!("{token} {key}");
+        let command = format!("{} {}", grant.token, grant.key);
+        let hp_max = grant.hp_max;
         let mut target = self.panel_mon()?;
         let client = self.monitor_client.as_mut()?;
         let knob = matches!(kind, Level | Headphones | Gain(_));
@@ -226,7 +346,7 @@ impl EngineMixer {
             }
             Action::Set(_, value) if knob => {
                 let (_, preview) = client.drag.as_mut().filter(|(active, _)| active == id)?;
-                let next = kind.drag(current, *value)?;
+                let next = kind.drag(current, *value, hp_max)?;
                 *preview = if attenuate_only { next.min(current) } else { next };
                 return None;
             }
@@ -235,6 +355,7 @@ impl EngineMixer {
             _ => return None,
         };
         if value == current || (attenuate_only && value > current) { return None; }
+        if kind == Headphones && (value > 148 || value > hp_limit(current, hp_max)) { return None; }
         match kind {
             Level => target.0 = value,
             Mute => target.1 = value != 0,
@@ -258,26 +379,114 @@ mod tests {
     fn only_explicit_controls_in_the_right_mode() {
         let nonce = "0123456789abcdef0123456789abcdef";
         let grants = format!("{nonce} level mute direct1");
-        assert_eq!(capability(&grants, Direct(0), true), Some((nonce, "direct1")));
+        assert_eq!(capability(&grants, Direct(0), true).unwrap().key, "direct1");
         assert!(capability(&grants, Direct(1), true).is_none());
         for malformed in [" level", "level\n", "level level", "level madeup", "level "] {
             assert!(capability(&format!("{nonce} {malformed}"), Level, false).is_none());
         }
         assert!(capability(&grants[1..], Level, false).is_none());
-        assert!(capability(&format!("{grants} hp"), Level, true).is_none());
+        assert!(capability(&format!("{grants} hp"), Level, true).is_some());
         assert!(capability(&format!("{grants} hp"), Headphones, false).is_some());
         let effects = format!("{nonce} level mute dim mono");
-        assert_eq!(capability(&effects, Dim, true), Some((nonce, "dim")));
-        assert_eq!(capability(&effects, Mono, true), Some((nonce, "mono")));
+        assert_eq!(capability(&effects, Dim, true).unwrap().key, "dim");
+        assert_eq!(capability(&effects, Mono, true).unwrap().key, "mono");
         assert!(capability(&format!("{effects} hpf1"), Dim, true).is_none());
-        assert!(capability(&format!("{effects} hp"), Mono, true).is_none());
+        assert!(capability(&format!("{effects} hp"), Mono, true).is_some());
+    }
+
+    #[test]
+    fn headphone_limit_is_metadata_for_an_explicit_grant() {
+        let token = "0123456789abcdef0123456789abcdef";
+        for desktop in [false, true] {
+            for n in 1..=148 {
+                let text = format!("{token} hp hpmax{n}");
+                assert_eq!(capability(&text, Headphones, desktop),
+                    Some(Grant { token, key: "hp", bench: false, hp_max: Some(n) }));
+            }
+            for bad in ["hpmax1", "hp hpmax", "hp hpmax0", "hp hpmax01", "hp hpmax+2",
+                        "hp hpmax149", "hp hpmax256", "hp hpmax2 hpmax2", "hpmax1 hp hpmax2",
+                        "hp hpmax2.0", "hp hpmax2\n", "hp hpmax3 hp", "hp hpmax3 bad"] {
+                assert!(capability(&format!("{token} mute {bad}"), Mute, desktop).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn input_grants_are_bench_only_and_never_aliased() {
+        let token = "0123456789abcdef0123456789abcdef";
+        for (name, kind) in [("micline1", MicLine(0)), ("micline2", MicLine(1)),
+                             ("micpad1", MicPad(0)), ("micpad2", MicPad(1)), ("link", Link)] {
+            let grants = format!("{token} level {name}");
+            assert_eq!(capability(&grants, kind, false),
+                Some(Grant { token, key: name, bench: true, hp_max: None }));
+            assert!(capability(&grants, Level, true).is_none());
+            assert!(capability(&format!("{grants} {name}"), Level, false).is_none());
+        }
+    }
+
+    #[test]
+    fn one_mic_at_a_time_or_one_matched_pair() {
+        let line = Input { line: true, linked: false, gain: 39, pad: false, low_cut: false, phase: false };
+        let mic = Input { line: false, ..line };
+        let linked = Input { linked: true, ..line };
+        let zero = Input { gain: 0, ..line };
+        for &(_, kind) in KEYS {
+            assert_eq!(inputs_allow([mic, line], kind), matches!(kind, MicLine(0) | MicPad(0)));
+            assert_eq!(inputs_allow([line, mic], kind), matches!(kind, MicLine(1) | MicPad(1)));
+            assert_eq!(inputs_allow([linked, linked], kind), kind == Link);
+            assert!(!inputs_allow([linked, line], kind));
+            assert!(!inputs_allow([mic, mic], kind));
+        }
+        for i in [0, 1] {
+            assert!(inputs_allow([line, line], MicLine(i)));
+            assert!(!inputs_allow([line, line], MicPad(i)));
+            assert!(!inputs_allow([line, zero], MicLine(i)));
+        }
+        assert!(inputs_allow([line, line], Link));
+        assert!(!inputs_allow([zero, zero], Link));
+        for other in [Input { gain: 40, ..line }, Input { pad: true, ..line },
+                      Input { low_cut: true, ..line }, Input { phase: true, ..line }] {
+            assert!(!inputs_allow([line, other], Link));
+            assert!(!inputs_allow([linked, Input { linked: true, ..other }], Link));
+        }
+    }
+
+    #[test]
+    fn headphone_grants_still_require_the_right_focus_and_monitor_state() {
+        for raw in 0..=192 {
+            for muted in [true, false] {
+                let mon = (raw, muted);
+                let parked = mon == (0, true);
+                assert_eq!(hp_position("headphone", true, false, mon), parked);
+                assert_eq!(hp_position("headphone", false, false, mon), parked);
+                assert!(!hp_position("headphone", false, true, mon));
+                assert!(!hp_position("monitor", true, false, mon));
+                assert!(!hp_position("input1", false, true, mon));
+                for bench in [true, false] {
+                    assert_eq!(hp_position("monitor", false, bench, mon), parked || mon == (136, false));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn headphone_raises_are_bounded_by_both_limits() {
+        for current in 0..=192 {
+            for max in 1..=148 {
+                let top = Headphones.drag(current, 1.0, Some(max)).unwrap();
+                assert_eq!(top, current.max(max.min(current + 12)));
+                assert_eq!(Headphones.drag(current, current as f64 / 192.0, Some(max)), Some(current));
+                assert_eq!(Headphones.drag(current, 0.0, Some(max)), Some(0));
+            }
+        }
+        assert_eq!(Headphones.drag(142, 1.0, Some(192)), Some(148));
     }
 
     #[test]
     fn stale_pad_grants_invalidate_the_entire_panel_offer() {
         let nonce = "0123456789abcdef0123456789abcdef";
         let bench = format!("{nonce} level mute dim mono hpf1 hpf2 phase1 phase2");
-        assert_eq!(capability(&bench, LowCut(0), false), Some((nonce, "hpf1")));
+        assert_eq!(capability(&bench, LowCut(0), false).unwrap().key, "hpf1");
         for pad in ["pad1", "pad2"] {
             assert!(capability(&format!("{bench} {pad}"), LowCut(0), false).is_none());
             assert!(capability(&format!("{nonce} level {pad}"), Level, true).is_none());
@@ -309,42 +518,42 @@ mod tests {
             for current in range {
                 let db = if matches!(kind, Gain(_)) { current as f64 } else { (current as f64 - 192.0) / 2.0 };
                 let (position, steps) = kind.encoder(db);
-                assert_eq!(kind.drag(current, position), Some(current));
+                assert_eq!(kind.drag(current, position, None), Some(current));
                 if matches!(kind, Gain(_)) {
                     let step = 1.0 / f64::from(steps);
-                    assert_eq!(kind.drag(current, (position - step).max(0.0)), Some((current - 1).max(10)));
-                    assert_eq!(kind.drag(current, position + step), Some((current + 1).min(47)));
+                    assert_eq!(kind.drag(current, (position - step).max(0.0), None), Some((current - 1).max(10)));
+                    assert_eq!(kind.drag(current, position + step, None), Some((current + 1).min(47)));
                 }
                 for delta in [1.0 / 3000.0, 1.0 / 300.0, 1.0 / f64::from(steps), 0.1, 1.0] {
-                    let down = kind.drag(current, (position - delta).max(0.0)).unwrap();
-                    let up = kind.drag(current, (position + delta).min(1.0)).unwrap();
+                    let down = kind.drag(current, (position - delta).max(0.0), None).unwrap();
+                    let up = kind.drag(current, (position + delta).min(1.0), None).unwrap();
                     assert!(down <= current && current <= up, "{kind:?} at {current}");
                     if kind == Headphones { assert_eq!(up, current); }
                 }
             }
         }
         let (position, _) = Level.encoder(-80.0);
-        assert_eq!(Level.drag(32, position - 1.0 / 300.0), Some(31));
-        assert_eq!(Level.drag(32, position - 1.0 / 3000.0), Some(32));
-        assert_eq!(Headphones.drag(192, 191.0 / 192.0), Some(148));
+        assert_eq!(Level.drag(32, position - 1.0 / 300.0, None), Some(31));
+        assert_eq!(Level.drag(32, position - 1.0 / 3000.0, None), Some(32));
+        assert_eq!(Headphones.drag(192, 191.0 / 192.0, None), Some(148));
     }
 
     #[test]
     fn knob_targets_are_bounded_per_release() {
-        assert_eq!(Level.drag(0, 1.0), Some(12));
-        assert_eq!(Level.drag(140, 1.0), Some(148));
-        assert_eq!(Level.drag(148, 0.0), Some(0));
-        assert_eq!(Level.drag(149, 0.0), None);
-        assert_eq!(Level.drag(148, f64::NAN), None);
-        assert_eq!(Headphones.drag(130, 1.0), Some(130));
-        assert_eq!(Headphones.drag(130, 0.0), Some(0));
+        assert_eq!(Level.drag(0, 1.0, None), Some(12));
+        assert_eq!(Level.drag(140, 1.0, None), Some(148));
+        assert_eq!(Level.drag(148, 0.0, None), Some(0));
+        assert_eq!(Level.drag(149, 0.0, None), None);
+        assert_eq!(Level.drag(148, f64::NAN, None), None);
+        assert_eq!(Headphones.drag(130, 1.0, None), Some(130));
+        assert_eq!(Headphones.drag(130, 0.0, None), Some(0));
         // The shared preamp taper already rounds to the nearest dB.
         for db in [38.99, 39.01] {
-            assert_eq!(Gain(0).drag(39, tapers::preamp::tapered_from_db(db)), Some(39));
+            assert_eq!(Gain(0).drag(39, tapers::preamp::tapered_from_db(db), None), Some(39));
         }
-        assert_eq!(Gain(0).drag(20, 1.0), Some(21));
-        assert_eq!(Gain(1).drag(10, 0.0), Some(10));
-        assert_eq!(Gain(0).drag(47, 1.0), Some(47));
-        assert_eq!(Gain(0).drag(48, 0.0), None);
+        assert_eq!(Gain(0).drag(20, 1.0, None), Some(21));
+        assert_eq!(Gain(1).drag(10, 0.0, None), Some(10));
+        assert_eq!(Gain(0).drag(47, 1.0, None), Some(47));
+        assert_eq!(Gain(0).drag(48, 0.0, None), None);
     }
 }

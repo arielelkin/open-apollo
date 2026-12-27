@@ -9,7 +9,9 @@ use ua_engine::{MeterPaths, MeterReading, Store, Value, tapers};
 
 use crate::overlay::{OverlayStack, PlaceholderHook};
 mod desktop;
+mod keyboard;
 mod knob;
+pub use keyboard::Keyboard;
 
 const WIDTH: f32 = 960.0;
 const HEIGHT: f32 = 570.0;
@@ -145,7 +147,12 @@ fn input(ui: &mut Ui, mixer: &EngineMixer, index: usize, x: f32, focus: bool) {
         _ => mixer.panel_value(&strip.io_type_path()).and_then(Value::as_str)
             .unwrap_or("—").to_uppercase(),
     };
-    label(ui, Rect::new(x, 92.0, w, 24.0), &source, 16.0, TEXT, Align::Right);
+    let selector = Rect::new(x + 92.0, 88.0, w - 92.0, 32.0);
+    if let Some(id) = mixer.panel_control(PanelControl::MicLine(index)) {
+        control_face(ui, selector, true, BASE);
+        ui.hit(selector, id, HitKind::Tap);
+    }
+    label(ui, selector, &source, 16.0, TEXT, Align::Center);
     let gain = mixer.panel_value(&p.gain_db()).and_then(Value::as_f64);
     knob::draw(ui, mixer, PanelControl::Gain(index), Rect::new(x + 33.0, 120.0, 112.0, 112.0), gain, focus);
     meter(ui, x, 239.0, w, store, strip.meters.first());
@@ -154,14 +161,15 @@ fn input(ui: &mut Ui, mixer: &EngineMixer, index: usize, x: f32, focus: bool) {
                                  if i == 0 { 92.0 } else { 80.0 }, 36.0);
     if source == "MIC" {
         switch(ui, cell(0, 0), "48 V", state(p.phantom()), AMBER, None);
-        switch(ui, cell(1, 0), "Pad", state(p.pad()), GREEN, None);
+        switch(ui, cell(1, 0), "Pad", state(p.pad()), GREEN, mixer.panel_control(PanelControl::MicPad(index)));
     } else {
         mic_flag(ui, cell(0, 0), "Mic 48 V", state(p.phantom()), AMBER);
         mic_flag(ui, cell(1, 0), "Mic pad", state(p.pad()), GREEN);
     }
     switch(ui, cell(0, 1), "Low cut", state(p.low_cut()), GREEN, mixer.panel_control(PanelControl::LowCut(index)));
     switch(ui, cell(1, 1), "Ø Inv", state(p.phase()), GREEN, mixer.panel_control(PanelControl::Phase(index)));
-    switch(ui, Rect::new(x, 363.0, w, 36.0), "Stereo link", state(strip.stereo()), GREEN, None);
+    switch(ui, Rect::new(x, 363.0, w, 36.0), "Stereo link", state(strip.stereo()), GREEN,
+           mixer.panel_control(PanelControl::Link));
     // The label follows this strip's reported send, never the clicked target.
     let action = mixer.panel_input_action(index);
     let send = mixer.panel_input_monitor(index);
@@ -282,8 +290,7 @@ pub fn draw(ui: &mut Ui, mixer: &EngineMixer) {
     if let Some(session) = mixer.desktop() {
         desktop::transport(ui, session, true);
         if session.phase() == "ready" && !session.recording() {
-            label(ui, Rect::new(358.0, 502.0, 394.0, 44.0),
-                control.unwrap_or("Hardware read only"), 14.0, DIM, Align::Center);
+            desktop::readout(ui, session, control.unwrap_or("Hardware read only"));
         }
     } else if let Some(status) = control {
         label(ui, Rect::new(28.0, 508.0, 548.0, 32.0), status, 15.0, TEXT, Align::Left);

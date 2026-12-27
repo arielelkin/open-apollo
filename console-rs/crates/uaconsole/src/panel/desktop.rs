@@ -1,7 +1,7 @@
 //! Only a live, identified session displays the mixer.
 //! Render device and routing state, never free-form instructions from the owner.
 use super::*;
-use engine_model::Desktop;
+use engine_model::{Desktop, DesktopInput};
 use rack::{Control, ControlId};
 
 fn button(ui: &mut Ui, s: &Desktop, r: Rect, action: &str, text: &str, main: bool) {
@@ -25,11 +25,13 @@ pub fn status(s: &Desktop, live: bool) -> &'static str {
         "ready" if live => match s.detail() {
             Some("other_sink") => "App on muted output",
             Some("other_source") => "App on muted input",
+            Some("sink_partial") => "One OS output at 0%",
+            // Older owners report input state only in the header.
+            _ if s.input().is_some() => "Connected",
             Some("source_unassigned") => "OS input unassigned",
             Some("source_muted") => "OS input muted",
             Some("source_zero") => "OS input at 0%",
             Some("source_partial") => "One OS input at 0%",
-            Some("sink_partial") => "One OS output at 0%",
             _ => "Connected",
         },
         "observer" if live => "Connected · Read only",
@@ -62,6 +64,21 @@ pub fn header(ui: &mut Ui, s: &Desktop) {
               &format!("{} kHz", rate as f64 / 1000.0), 14.0, DIM, Align::Right);
     }
     label(ui, Rect::new(735.0, 22.0, 197.0, 34.0), status(s, true), 16.0, tint, Align::Right);
+}
+
+pub fn readout(ui: &mut Ui, s: &Desktop, hardware: &str) {
+    let mut r = Rect::new(358.0, 502.0, 394.0, 44.0);
+    if let Some(input) = s.input() {
+        let text = match input {
+            DesktopInput::Unassigned => "OS input unassigned".into(),
+            DesktopInput::Muted => "OS input muted".into(),
+            DesktopInput::Levels { left, right } => format!("OS input   L {left}%   R {right}%"),
+        };
+        r.h *= 0.5;
+        label(ui, r, &text, 14.0, TEXT, Align::Center);
+        r.y += r.h;
+    }
+    label(ui, r, hardware, 14.0, DIM, Align::Center);
 }
 
 pub fn transport(ui: &mut Ui, s: &Desktop, live: bool) {

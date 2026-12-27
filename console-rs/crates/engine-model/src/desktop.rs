@@ -7,6 +7,14 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use serde_json::Value;
 use super::EngineMixer;
 
+/// System capture volume, independent of the hardware preamps and meters.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DesktopInput {
+    Unassigned,
+    Muted,
+    Levels { left: u64, right: u64 },
+}
+
 pub struct Desktop {
     rx: Receiver<Value>,
     status: Value,
@@ -104,6 +112,22 @@ impl Desktop {
         Some((self.status["volume"].as_u64()?, self.status["muted"].as_bool()?))
     }
 
+    pub fn input(&self) -> Option<DesktopInput> {
+        if self.phase() != "ready" || self.recording() {
+            return None;
+        }
+        // A missing route field from an older owner does not mean unassigned.
+        if !self.status["input_selected"].as_bool()? {
+            return Some(DesktopInput::Unassigned);
+        }
+        if self.status["input_muted"].as_bool()? {
+            return Some(DesktopInput::Muted);
+        }
+        let [left, right] = self.status["input_volume"].as_array()?.as_slice() else { return None };
+        let (left, right) = (left.as_u64()?, right.as_u64()?);
+        (left <= 999 && right <= 999).then_some(DesktopInput::Levels { left, right })
+    }
+
     pub fn request(&self, action: &str) {
         if matches!(action, "stop" | "off" | "down" | "up" | "mute" | "unmute") {
             let _ = writeln!(std::io::stdout().lock(), "{} {action}", self.id());
@@ -154,6 +178,32 @@ impl EngineMixer {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn desktop_input_follows_each_ready_message_independently_of_detail() {
+        let (tx, rx) = mpsc::channel();
+        let mut desktop = Desktop {
+            rx, status: Value::Null, close_pending: Cell::new(false), session: 0, awaiting_start: false,
+        };
+        for (mut status, expected) in [
+            (
+                json!({"input_selected": true, "input_muted": false, "input_volume": [0, 125]}),
+                Some(DesktopInput::Levels { left: 0, right: 125 }),
+            ),
+            (json!({"input_selected": true, "input_muted": true}), Some(DesktopInput::Muted)),
+            (json!({"input_selected": false}), Some(DesktopInput::Unassigned)),
+            (json!({}), None),
+            (json!({"input_selected": true, "input_muted": false, "input_volume": [50]}), None),
+            (json!({"input_selected": true, "input_muted": false, "input_volume": [50, 1000]}), None),
+            (json!({"input_selected": false, "record": true}), None),
+        ] {
+            status["phase"] = json!("ready");
+            status["detail"] = json!("other_sink");
+            tx.send(status).unwrap();
+            assert!(desktop.poll());
+            assert_eq!(desktop.input(), expected);
+        }
+    }
 
     #[test]
     fn only_a_completed_teardown_and_new_start_advance_the_control_session() {

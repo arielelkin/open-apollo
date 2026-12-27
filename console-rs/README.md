@@ -62,8 +62,13 @@ the change is pending.
 One **Alt+wheel** notch moves one hardware step. MON and headphone levels
 use 0.5 dB steps and LINE gain uses 1 dB steps.
 
-The desktop session can offer monitor level, mute, DIM, MONO and
-the two direct sends.
+Press **Tab** or **Shift+Tab** to move the amber outline between available
+hardware controls. Arrow keys move a knob one step. **Space** or **Enter**
+toggles a switch. Each press sends at most one change. **Esc** clears
+keyboard focus.
+
+The desktop session can offer separate monitor and headphone levels,
+monitor mute, DIM, MONO and the two direct sends.
 Direct sends are adjustable only with monitor level at minimum and mute
 engaged. Unmute starts at minimum. Later in the same session, the owner
 can also offer unmute at or below the last unmuted level. Each gesture
@@ -73,12 +78,31 @@ DIM or MONO individually through −28 dB. While either effect is active
 only attenuation and mute remain available alongside a bounded clear.
 Return to muted minimum to clear both separately if needed.
 
-A separate bench session can also offer headphone attenuation,
-LINE gain, low cut and polarity. Headphone adjustments can only lower the
-level. The first reduction from above −22 dB goes to −22 dB or lower.
-Gain changes by at most 1 dB per release within the 10–47 dB range.
-Source, phantom power, pad, link, front-panel selection, talkback and ALT are
-readouts. Available controls can change when a physical setting changes.
+For headphones, mute MON at minimum, turn off both direct sends, DIM and
+MONO, then select headphones on the physical panel. **Lower only** means
+the owner allows attenuation. **Level** also allows an increase within
+the owner's limit, up to 6 dB per gesture and at most −22 dB. To establish
+the limit, select HP and turn its physical level down to minimum, then
+up to the desired maximum. Switching away from HP clears it. The first
+reduction from above −22 dB goes to −22 dB or lower. **MIN** is the
+headphone encoder's lowest reading. A headphone change leaves MON alone.
+
+In the bench session keep the physical knob on MON. The owner can offer
+headphone adjustment with MON muted at minimum or playing stereo at
+−28 dB, with both sends, DIM and MONO off. With MON muted at minimum,
+the owner can also offer LINE gain, low cut and polarity. Gain changes
+by at most 1 dB per release within the 10–47 dB range.
+
+Only a bench owner started with `--bench-inputs` can offer input
+switching. Leave headphones disconnected at minimum and XLR empty.
+With both sends, DIM, MONO and phantom power off, no Hi-Z jack inserted
+and both gains in range, click **LINE** on either unlinked input to
+select **MIC**. Only that input's **Pad** and return to **LINE** are
+available while on MIC. With two LINE inputs at matching gains, pad,
+low cut and polarity, either **Stereo link** button controls the pair.
+While linked, only unlinking is available. Each button shows its own
+physical link bit. Phantom power, front-panel selection, talkback and
+ALT are readouts.
 
 **Change declined** means the owner did not send the command to the
 device. **Change unconfirmed** means Console could not establish the

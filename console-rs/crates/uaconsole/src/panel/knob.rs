@@ -69,7 +69,9 @@ pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect
     } else if input {
         Some(("GAIN".to_owned(), DIM))
     } else if kind == PanelControl::Headphones && db.is_some() {
-        Some(if action.is_some() { ("Lower only".into(), BLUE) } else { ("Read only".into(), DIM) })
+        Some(if action.is_none() { ("Read only".into(), DIM) }
+             else if mixer.panel_hp_can_raise() { ("Level".into(), BLUE) }
+             else { ("Lower only".into(), BLUE) })
     } else {
         None
     };

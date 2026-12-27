@@ -109,6 +109,7 @@ pub struct App {
     clicks: ClickTracker,
     cursor: (f64, f64),
     panel_cursor: CursorIcon,
+    panel_keyboard: crate::panel::Keyboard,
     /// Middle-button drag pans.
     panning: bool,
     mods: ModifiersState,
@@ -240,6 +241,7 @@ impl App {
             hidden_floating: None,
             cursor: (0.0, 0.0),
             panel_cursor: CursorIcon::Default,
+            panel_keyboard: Default::default(),
             panning: false,
             mods: ModifiersState::empty(),
             overlays,
@@ -402,6 +404,12 @@ impl App {
             area,
             hud,
         );
+        if matches!(self.source, ModelSource::Panel(..)) {
+            if !crate::panel::observer(&*self.model).is_some_and(|m| m.panel_live()) {
+                self.panel_keyboard.clear();
+            }
+            self.panel_keyboard.draw(&self.frame.hits, &mut self.frame.list);
+        }
         self.parts = if self.mixer.windowing.is_some() {
             let from = self.active.and_then(|i| self.popups.wins.get(i)).map(|w| w.id.clone());
             self.parts_of = self.popups.assign(&self.frame.layers, from.as_deref());
@@ -636,6 +644,7 @@ impl App {
     }
 
     fn pointer_down(&mut self) {
+        if self.panel_keyboard.clear() { self.changed(); }
         let double = self
             .clicks
             .press(Instant::now(), self.cursor, 4.0 * self.scale_factor);
@@ -809,6 +818,7 @@ impl App {
             // Option / Alt + wheel adjusts the control under the pointer; a plain wheel scrolls.
             if self.mods.alt_key() {
                 if let Some(actions) = wheel_actions(active_hits!(self), x, y, lines.1, fine) {
+                    self.panel_keyboard.clear();
                     self.apply(actions);
                     return;
                 }
@@ -1468,6 +1478,7 @@ impl App {
                 // initial unfocused state, which is not a change.
                 self.focus_check |= self.main_focused && self.mixer.menu.is_some();
                 self.main_focused = false;
+                if self.panel_keyboard.clear() { self.changed(); }
                 // Losing focus cancels a preview. Only an actual release
                 // should submit a physical control change.
                 self.cancel_panel_drag();
@@ -1484,6 +1495,21 @@ impl App {
                 if matches!(self.source, ModelSource::Panel(..)) {
                     if event.logical_key == Key::Named(NamedKey::Escape) {
                         self.cancel_panel_drag();
+                        if self.panel_keyboard.clear() { self.changed(); }
+                    } else if !event.repeat && !self.interaction.is_dragging()
+                        && (self.mods.is_empty() || self.mods == ModifiersState::SHIFT)
+                    {
+                        if let Key::Named(key @ (NamedKey::Tab | NamedKey::Enter | NamedKey::Space |
+                            NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::ArrowLeft | NamedKey::ArrowRight))
+                            = event.logical_key
+                        {
+                            // Dispatch only with the token the user saw. If a
+                            // newer sample is pending, the owner rejects the old id.
+                            let actions = self.panel_keyboard.key(&self.frame.hits, key, self.mods.shift_key());
+                            if key == NamedKey::Tab { self.changed(); }
+                            self.apply(actions);
+                            return;
+                        }
                     }
                     if let Some(cmd) = shortcut(&event.logical_key, event.physical_key, self.mods)
                         .filter(|cmd| cmd.panel_shortcut())

@@ -37,7 +37,7 @@ mod correction;
 mod panel_monitor;
 pub use panel_monitor::PanelControl;
 mod desktop;
-pub use desktop::Desktop;
+pub use desktop::{Desktop, DesktopInput};
 
 pub use slots::{SlotInfo, SlotSource};
 

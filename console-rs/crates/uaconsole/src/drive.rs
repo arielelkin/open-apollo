@@ -62,6 +62,7 @@ pub struct Driver {
     mixer: ViewState,
     overlays: OverlayStack,
     interaction: Interaction,
+    panel_keyboard: crate::panel::Keyboard,
     frame: Frame,
     cursor: (f32, f32),
     deferred_tap: Option<Hit>,
@@ -108,6 +109,7 @@ impl Driver {
             mixer,
             overlays,
             interaction: Interaction::default(),
+            panel_keyboard: Default::default(),
             frame,
             cursor: (0.0, 0.0),
             deferred_tap: None,
@@ -125,6 +127,10 @@ impl Driver {
         let (w, h) = layout_for(&*self.model, &self.mixer).size();
         self.overlays.sync(&mut *self.model);
         self.frame = build_frame(&self.assets, &*self.model, &self.mixer, &mut self.overlays, Rect::new(0.0, 0.0, w, h), None);
+        if let Some(panel) = crate::panel::observer(&*self.model) {
+            if !panel.panel_live() { self.panel_keyboard.clear(); }
+            self.panel_keyboard.draw(&self.frame.hits, &mut self.frame.list);
+        }
     }
 
     fn pump(&mut self, for_: Duration) {
@@ -206,6 +212,7 @@ impl Driver {
     }
 
     fn down(&mut self, double: bool) {
+        self.panel_keyboard.clear();
         let (x, y) = self.cursor;
         if self.route(PointerEvent::Down { x, y, double }) {
             return;
@@ -402,6 +409,7 @@ impl Driver {
                     // As App::wheel: Option/Alt adjusts the control, a plain wheel scrolls.
                     let adjust = keys.alt.then(|| crate::input::wheel_actions(&self.frame.hits, p.0, p.1, lines as f64, shift)).flatten();
                     if let Some(actions) = adjust {
+                        self.panel_keyboard.clear();
                         self.apply(actions);
                     } else if self.mixer.wheel(&self.frame.scrolls, p.0, p.1, -lines * crate::app::SCROLL_PER_LINE) {
                         self.rebuild();
@@ -410,9 +418,32 @@ impl Driver {
             }
             "menu" => self.menu_row(&args.join(" "))?,
             "key" => {
+                if crate::panel::observer(&*self.model).is_some() {
+                    use winit::keyboard::NamedKey;
+                    let key = match arg(0)? {
+                        "tab" => NamedKey::Tab,
+                        "enter" => NamedKey::Enter,
+                        "space" => NamedKey::Space,
+                        "up" => NamedKey::ArrowUp,
+                        "down" => NamedKey::ArrowDown,
+                        "left" => NamedKey::ArrowLeft,
+                        "right" => NamedKey::ArrowRight,
+                        "escape" => {
+                            crate::panel::cancel_drag(&mut *self.model, &mut self.interaction);
+                            self.panel_keyboard.clear();
+                            self.rebuild();
+                            return Ok(());
+                        }
+                        _ => return Err(format!("unknown panel key {args:?}")),
+                    };
+                    if !self.interaction.is_dragging() && !keys.alt && !keys.cmd {
+                        let actions = self.panel_keyboard.key(&self.frame.hits, key, shift);
+                        self.apply(actions);
+                    }
+                    return Ok(());
+                }
                 match arg(0)? {
                     "enter" => self.mixer.key_enter(&mut *self.model),
-                    "escape" if crate::panel::cancel_drag(&mut *self.model, &mut self.interaction) => (),
                     "escape" => self.mixer.key_escape(),
                     "backspace" => self.mixer.key_backspace(),
                     _ => self.mixer.key_text(&args.join(" ")),
