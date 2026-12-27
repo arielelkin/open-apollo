@@ -1416,6 +1416,11 @@ else:
 # ================================================================
 main() {
     parse_args "$@"
+    # DKMS and the generic PCI rules can bind the card even with --skip-init.
+    if [[ -e /usr/lib/open-apollo/twin-service || -e /run/open-apollo-twin.active ]]; then
+        fail "Finish the Twin session and remove its idle service first. See driver/twin-service/README.md."
+        return 1
+    fi
     # --yes: every read sees EOF and takes its default; [ -t 0 ] is false.
     [ "$ASSUME_YES" = "1" ] && exec </dev/null
     # pkexec (the setup GUI) sets PKEXEC_UID instead of SUDO_USER; the

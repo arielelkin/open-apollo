@@ -1,0 +1,255 @@
+# SPDX-License-Identifier: GPL-2.0-only
+from hashlib import sha256
+import importlib.util
+import os
+import shutil
+import stat
+import subprocess as sp
+from unittest.mock import patch
+
+from twin_fakes import HERE, Offline, profile, trusted
+
+spec = importlib.util.spec_from_file_location("twin_install", HERE / "install.py")
+install = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(install)
+
+
+class Install(Offline):
+    def setUp(self):
+        super().setUp()
+        self.stage = self.base / "stage"
+        self.root = self.stage / install.ROOT.relative_to("/")
+        self.units = self.stage / install.UNIT.relative_to("/")
+        self.checkout = self.base / "driver" / "twin-service"
+        self.checkout.mkdir(parents=True)
+        for directory in ("systemd", "twin_service"):
+            shutil.copytree(HERE / directory, self.checkout / directory)
+        shutil.copyfile(HERE / "serve", self.checkout / "serve")
+        self.module = self.checkout.parent / profile.MODULE.name
+        self.module.write_bytes(b"synthetic module")
+        self.firmware = self.base / "assets"
+        self.firmware.mkdir()
+        pins = {}
+        for key in profile.PINS:
+            (self.firmware / (key + ".bill")).write_bytes(key.encode())
+            pins[key] = sha256(key.encode()).hexdigest()
+        (self.firmware / "extra.bill").write_bytes(b"ignored")
+        self.use(patch.multiple(install, HERE=self.checkout, PINS=pins))
+        self.info = {
+            "name": "ua_apollo",
+            "depends": "snd-pcm,snd",
+            "vermagic": os.uname().release + " SMP",
+            "parm": "\n".join(f"{key}:option" for key in (*profile.FIXED, "mkii_test_bdf")),
+        }
+        self.use(patch.object(trusted, "run", side_effect=self.modinfo))
+
+    def modinfo(self, program, flag, field, module):
+        self.assertEqual((program, flag), ("/usr/sbin/modinfo", "-F"))
+        self.assertEqual(module, self.root / profile.MODULE.name)
+        return self.info[field]
+
+    def simulated_host(self):
+        self.units.mkdir(parents=True)
+        self.root.parent.parent.mkdir(parents=True)
+        self.use(patch.multiple(
+            install, ROOT=self.root, MODULE=self.root / profile.MODULE.name, UNIT=self.units,
+            OTHER_UNIT_DIRS=(), SOCKET=self.base / "socket", FW=self.base / "firmware",
+        ))
+        for name in ("check_tools", "check_conflicts", "trusted", "clear_staging"):
+            self.use(patch.object(install, name))
+        self.use(patch.object(install.pwd, "getpwuid"))
+        self.commands = []
+        self.link = self.units / "sockets.target.wants" / install.NAME
+        self.link.parent.mkdir()
+        self.failures = set()
+
+        def systemctl(program, action, *args):
+            self.assertEqual(program, install.SYSTEMCTL)
+            self.commands.append(action)
+            if action == "daemon-reload":
+                self.assertEqual(args, ())
+            else:
+                self.assertIn(action, ("enable", "disable"))
+                self.assertEqual(args, ("--now", install.NAME))
+                if action == "enable":
+                    self.link.symlink_to(self.units / install.NAME)
+            if action in self.failures:
+                raise sp.CalledProcessError(1, [program, action, *args])
+            if action == "disable":
+                self.link.unlink()
+
+        self.use(patch.object(install, "run", side_effect=systemctl))
+
+    def test_failed_reload_or_partial_enable_allows_fresh_install(self):
+        self.simulated_host()
+        for failure, expected in (
+            ("daemon-reload", ["daemon-reload"]),
+            ("enable", ["daemon-reload", "enable", "disable", "daemon-reload"]),
+        ):
+            self.commands.clear()
+            self.failures = {failure}
+            with self.assertRaises(sp.CalledProcessError):
+                install.install(42, self.firmware)
+            self.assertEqual(self.commands, expected)
+            self.assertFalse(self.root.exists())
+            self.assertFalse(self.link.is_symlink())
+            self.assertFalse(any((self.units / name).exists() for name in install.UNITS))
+        self.failures.clear()
+        install.install(42, self.firmware)
+        self.assertTrue(self.link.is_file())
+
+    def test_unconfirmed_stop_keeps_installation_and_final_reload_cannot_strand_it(self):
+        self.simulated_host()
+        self.failures = {"enable", "disable"}
+        with self.assertRaises(sp.CalledProcessError):
+            install.install(42, self.firmware)
+        self.assertTrue(self.link.is_file())
+        self.assertTrue(install.MODULE.is_file())
+        self.failures = {"daemon-reload"}
+        with self.assertRaises(sp.CalledProcessError):
+            install.remove(42)
+        self.assertFalse(self.root.exists())
+        self.assertFalse(self.link.is_symlink())
+        self.failures.clear()
+        install.install(42, self.firmware)
+        self.assertTrue(self.link.is_file())
+
+    def test_hard_links_and_files_added_during_disable_survive(self):
+        self.simulated_host()
+        install.install(42, self.firmware)
+        for path in (self.units / install.NAME, install.MODULE, self.root / "dsp" / "0da.bill"):
+            other = self.base / "other"
+            os.link(path, other)
+            with self.assertRaisesRegex(RuntimeError, "unsafe file"):
+                install.remove(42)
+            self.assertTrue(path.samefile(other))
+            other.unlink()
+        self.assertEqual(self.commands, ["daemon-reload", "enable"])
+        extra = self.root / "dsp" / "unrelated"
+        with patch.object(install, "run", side_effect=lambda *args: extra.touch()):
+            with self.assertRaisesRegex(RuntimeError, "unexpected files"):
+                install.remove(42)
+        self.assertTrue(extra.exists())
+        self.assertTrue(install.MODULE.is_file())
+        self.assertTrue(self.link.is_file())
+
+    def test_failed_activation_preserves_a_replaced_file(self):
+        self.simulated_host()
+        systemctl = install.run.side_effect
+
+        def replace_module(program, action, *args):
+            if action == "enable":
+                install.MODULE.rename(self.base / "original")
+                install.MODULE.write_bytes(b"replacement")
+            return systemctl(program, action, *args)
+
+        install.run.side_effect = replace_module
+        self.failures.add("enable")
+        with self.assertRaisesRegex(RuntimeError, "replaced file"):
+            install.install(42, self.firmware)
+        self.assertEqual(install.MODULE.read_bytes(), b"replacement")
+        self.assertTrue((self.units / install.NAME).is_file())
+
+    def test_non_root_staging_uses_only_fixed_files_and_modes(self):
+        install.write_tree(42, self.firmware, self.stage)
+        module = self.root / profile.MODULE.name
+        self.assertEqual(trusted.digest(module), (self.root / "ua_apollo.ko.sha256").read_text())
+        self.assertEqual((self.root / "uid").read_text(), "42")
+        self.assertEqual((self.root / "protocol").read_text(), profile.PROTOCOL)
+        self.assertEqual(stat.S_IMODE((self.root / "protocol").stat().st_mode), 0o644)
+        files = set((self.root / "dsp").iterdir())
+        self.assertEqual({p.stem for p in files}, profile.PINS.keys())
+        for path in (module, *files):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.stage.stat().st_mode), 0o700)
+        self.assertEqual({p.name for p in self.units.iterdir()}, set(install.UNITS))
+        sock = (self.units / install.NAME).read_text()
+        self.assertIn("SocketUser=42\nSocketMode=0600", sock)
+        service = (self.units / install.UNITS[1]).read_text()
+        self.assertIn(f"ExecStart=/usr/bin/python3 -I -S -B {install.ROOT}/serve", service)
+        self.assertIn("ProtectHome=yes", service)
+        self.assertFalse((self.stage / "lib/modules").exists())
+        with self.assertRaises(FileExistsError):
+            install.write_tree(42, self.firmware, self.stage)
+
+    def test_wrong_payload_and_symlink_are_rejected(self):
+        path = self.firmware / "0eb.bill"
+        path.write_bytes(b"wrong")
+        with self.assertRaisesRegex(RuntimeError, "digest"):
+            install.write_tree(42, self.firmware, self.stage)
+        self.assertFalse(self.stage.exists())
+        path.unlink()
+        path.symlink_to(self.module)
+        with self.assertRaises(OSError):
+            install.write_tree(42, self.firmware, self.stage)
+        self.assertFalse(self.stage.exists())
+
+    def test_dependencies_are_module_names_only(self):
+        module = self.root / profile.MODULE.name
+        self.assertEqual(trusted.check_module(module), ["snd-pcm", "snd"])
+        for unsafe in ("--option", "dir/module", "ua-apollo", "snd,"):
+            self.info["depends"] = unsafe
+            with self.assertRaisesRegex(RuntimeError, "dependency"):
+                trusted.check_module(module)
+
+    def test_missing_tool_blocks_install_before_any_changes(self):
+        with patch.object(trusted.Path, "is_file", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "missing tool"):
+                install.install(42, self.firmware)
+
+    def test_kernel_mismatch_or_missing_slot_parameter_undo_new_files(self):
+        self.info["vermagic"] = "other"
+        with self.assertRaisesRegex(RuntimeError, "kernel mismatch"):
+            install.write_tree(42, self.firmware, self.stage)
+        self.assertFalse(self.root.exists())
+        self.assertEqual(list(self.units.iterdir()), [])
+        self.info["vermagic"] = os.uname().release
+        self.info["parm"] = self.info["parm"].replace("mkii_test_bdf", "missing")
+        with self.assertRaisesRegex(RuntimeError, "missing driver parameters"):
+            trusted.check_module(self.root / profile.MODULE.name)
+
+    def test_existing_driver_installer_or_unit_is_never_overwritten(self):
+        with patch.object(trusted, "run", return_value="some-module"):
+            with self.assertRaisesRegex(RuntimeError, "auto-loadable"):
+                trusted.check_conflicts()
+        self.units.mkdir(parents=True)
+        path = self.units / install.NAME
+        path.write_text("existing")
+        with patch.multiple(install, ROOT=self.root, UNIT=self.units,
+                            SOCKET=self.base / "socket", FW=self.base / "firmware"), \
+                patch.object(install, "check_conflicts"), patch.object(install, "trusted"), \
+                patch.object(install, "check_tools"):
+            with self.assertRaisesRegex(RuntimeError, "existing systemd unit"):
+                install.install(42, self.firmware)
+        self.assertEqual(path.read_text(), "existing")
+
+    def test_ownership_check_rejects_non_root_or_writable_paths(self):
+        with self.assertRaises(RuntimeError):
+            trusted.trusted(self.module)
+        self.module.chmod(0o666)
+        with self.assertRaises(RuntimeError):
+            trusted.trusted(self.module)
+
+    def test_removal_requires_same_uid_unmodified_units_and_known_files(self):
+        install.write_tree(42, self.firmware, self.stage)
+        with patch.multiple(install, ROOT=self.root, UNIT=self.units), \
+                patch.object(install, "trusted"), patch.object(install, "run") as command:
+            with self.assertRaisesRegex(RuntimeError, "different service owner"):
+                install.remove(43)
+            unit = self.units / install.NAME
+            original = unit.read_bytes()
+            unit.write_bytes(b"modified")
+            with self.assertRaisesRegex(RuntimeError, "modified unit"):
+                install.remove(42)
+            unit.write_bytes(original)
+            other = self.root / "other"
+            other.touch()
+            with self.assertRaisesRegex(RuntimeError, "unexpected files"):
+                install.remove(42)
+            command.assert_not_called()
+            self.assertTrue(other.is_file())
+            other.unlink()
+            install.remove(42)
+            self.assertEqual(command.call_count, 2)
+            self.assertFalse(self.root.exists())
+            self.assertEqual(list(self.units.iterdir()), [])

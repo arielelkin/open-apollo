@@ -246,6 +246,19 @@ run STUB_UID=1000 -- --yes
 check "without root it refuses" test $? = 1
 check "without root nothing is removed" test -e "$R/etc/udev/rules.d/91-ua-apollo.rules"
 
+for conflict in usr/lib/open-apollo/twin-service run/open-apollo-twin.active; do
+    populate
+    mkdir -p "$(dirname "$R/$conflict")"
+    touch "$R/$conflict"
+    run STUB_UID=1000 -- --list
+    check "--list remains available with $conflict" test $? = 0
+    run -- --yes --purge
+    check "$conflict blocks generic removal" test $? = 1
+    check "Twin driver and firmware survive --purge" test -e "$state/loaded" -a -d "$R/lib/firmware/ua_apollo"
+    check "no service or module changes" hasnt "$log" "systemctl"
+    check "no unload attempted" hasnt "$log" "rmmod"
+done
+
 # ---- default --yes: everything but the extracted firmware and imported art ----
 
 populate

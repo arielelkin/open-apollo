@@ -1,0 +1,13 @@
+[Unit]
+Description=Open Apollo Twin MkII DUO desktop socket
+
+[Socket]
+ListenStream=/run/open-apollo-twin.sock
+SocketUser=@UID@
+SocketMode=0600
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

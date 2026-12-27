@@ -1,0 +1,566 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""One systemd connection for the installed desktop driver. No user paths or commands."""
+
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import stat
+import struct
+import subprocess as sp
+import sys
+import time
+
+from . import validation
+from .profile import (
+    BDF, DRIVER, FW, GREETING, HOLD, MOD, MODULE, PINS, ROOT, RULE,
+    absent, arrival, check_endpoint, discover, isolation_rules, need, parameters,
+)
+from .trusted import (
+    STAGE_MARKER, check_conflicts, check_module, check_tools, clear_staging, digest,
+    locked, run, trusted,
+)
+
+LOGINS = Path("/run/systemd/users")
+FIRMWARE_PATH = Path("/sys/module/firmware_class/parameters/path")
+PRIVATE = ["user::rw-", "group::---", "other::---"]
+
+
+def identity(path):
+    item = path.stat()
+    return item.st_dev, item.st_ino, item.st_rdev
+
+
+def driver_empty():
+    """A loaded module with no clients, PCI binding or dependent module."""
+    return (
+        (MOD / "initstate").read_text().strip() == "live"
+        and (MOD / "refcnt").read_text().strip() == "0"
+        and not any((MOD / "holders").iterdir())
+        and (DRIVER / "module").resolve(strict=True) == MOD
+        and all(p.name == "module" or stat.S_ISREG(p.lstat().st_mode) for p in DRIVER.iterdir())
+    )
+
+
+def unbound(dev):
+    need(not os.path.lexists(MOD) and not os.path.lexists(dev / "driver"), "driver present")
+    need((dev / "enable").read_text().strip() == "0", "PCI enabled")
+    with (dev / "config").open("rb", buffering=0) as src:
+        cfg = src.read(64)
+    need(
+        len(cfg) == 64
+        and struct.unpack_from("<HHH", cfg) in ((0x1A00, 2, 0), (0x1A00, 2, 2))
+        and struct.unpack_from("<HH", cfg, 44) == (0x1A00, 13)
+        and not struct.unpack_from("<H", cfg, 6)[0] & 0xF900,
+        "unexpected PCI endpoint",
+    )
+
+
+class Device:
+    """One lease. Only an explicit request can command a live device."""
+
+    def __init__(self, uid):
+        self.uid = uid
+        self.shared = [PRIVATE[0], f"user:{uid}:rw-", PRIVATE[1], "mask::rw-", PRIVATE[2]]
+        self.granted = []
+        self.created = []
+        self.rule_id = None
+        self.hold_id = None
+        self.endpoint_arrival = None
+        self.card_arrival = None
+        self.nodes = {}
+        self.phase = "new"
+        self.terminating = False
+
+    def endpoint(self):
+        need(discover() == self.dev, "PCI slot changed")
+        need(identity(self.dev / "uevent") == self.endpoint_id, "device replaced")
+        need((self.dev / "iommu_group/type").read_text().strip() in ("DMA", "DMA-FQ"), "IOMMU")
+
+    def active_seat(self):
+        login = (LOGINS / str(self.uid)).read_text().splitlines()
+        seats = [row for row in login if row.startswith("ACTIVE_SEATS=")]
+        need(
+            "STATE=active" in login and len(seats) == 1
+            and re.fullmatch(r"ACTIVE_SEATS=seat[0-9A-Za-z_-]+", seats[0]),
+            "inactive or ambiguous local seat",
+        )
+
+    def ready(self):
+        check_conflicts()
+        need(not FIRMWARE_PATH.read_text().strip(), "custom firmware path")
+        self.active_seat()
+        # A replug between prepare and load can reuse both the address and
+        # the sysfs inode. Require the same udev appearance as well.
+        stamp = arrival(run("/usr/bin/udevadm", "info", "-q", "property", "-p", self.dev))
+        need(stamp and self.endpoint_arrival in (None, stamp), "PCI attachment changed")
+        self.endpoint_arrival = stamp
+        self.endpoint()
+        unbound(self.dev)
+
+    def verify_files(self):
+        trusted(MODULE)
+        pin = ROOT / "ua_apollo.ko.sha256"
+        trusted(pin)
+        need(digest(MODULE) == pin.read_text(), "driver changed")
+        return check_module(MODULE)
+
+    def prepare(self):
+        need(absent(HOLD), "driver lease held")
+        check_tools()
+        self.dev = discover()
+        self.params = parameters(self.dev.name)
+        self.rules = isolation_rules(self.dev.name)
+        self.endpoint_id = identity(self.dev / "uevent")
+        self.upstream = tuple(
+            p.name for p in self.dev.resolve(strict=True).parents if BDF.fullmatch(p.name)
+        )
+        self.ready()
+        self.verify_files()
+        trusted(FW.parent.resolve(strict=True), directory=True)
+        clear_staging()
+        for folder in (FW, FW / "dsp"):
+            folder.mkdir(mode=0o700)
+            self.created.append((folder, identity(folder)))
+        marker = FW / STAGE_MARKER
+        with marker.open("xb") as output:
+            self.created.append((marker, identity(marker)))
+            os.fchmod(output.fileno(), 0o600)
+            output.write((ROOT / "ua_apollo.ko.sha256").read_bytes())
+        for key, pin in PINS.items():
+            dest = FW / "dsp" / (key + ".bill")
+            source = ROOT / "dsp" / dest.name
+            trusted(source)
+            with dest.open("xb") as output:
+                self.created.append((dest, identity(dest)))
+                os.fchmod(output.fileno(), 0o600)
+                output.write(source.read_bytes())
+            need(digest(dest) == pin, "firmware")
+        trusted(RULE.parent.parent, directory=True)
+        if not RULE.parent.exists():
+            RULE.parent.mkdir()
+            RULE.parent.chmod(0o755)
+        trusted(RULE.parent, directory=True)
+        with RULE.open("xb") as rule:
+            self.rule_id = identity(RULE)
+            rule.write(self.rules)
+            os.fchmod(rule.fileno(), 0o644)
+        run("/usr/bin/udevadm", "control", "--reload")
+
+    def unstage(self):
+        while self.created:
+            p, key = self.created[-1]
+            need(identity(p) == key and not p.is_symlink(), "firmware path replaced")
+            if p in (FW, FW / "dsp"):
+                p.rmdir()
+            else:
+                p.unlink()
+            self.created.pop()
+
+    def check_rule(self):
+        trusted(RULE)
+        need(identity(RULE) == self.rule_id and RULE.read_bytes() == self.rules, "lost isolation")
+
+    def release_rule(self):
+        if self.rule_id is not None:
+            need(absent(MOD) and identity(RULE) == self.rule_id, "unsafe rule removal")
+            RULE.unlink()
+            self.rule_id = None
+            run("/usr/bin/udevadm", "control", "--reload")
+
+    def load(self):
+        dependencies = self.verify_files()
+        self.check_rule()
+        for key, pin in PINS.items():
+            need(digest(FW / "dsp" / (key + ".bill")) == pin, "staged firmware changed")
+        for module in dependencies:
+            run("/usr/sbin/modprobe", "--", module)
+        self.ready()
+        HOLD.touch(mode=0o600, exist_ok=False)
+        self.hold_id = identity(HOLD)
+        self.started = f"{time.time():.6f}"
+        try:
+            run("/usr/sbin/insmod", MODULE, *(f"{k}={v}" for k, v in self.params.items()))
+        except sp.CalledProcessError:
+            # A rejected module (for example Secure Boot) need not leave a
+            # stale lease. Keep it if the original device is not demonstrably idle.
+            self.endpoint()
+            unbound(self.dev)
+            need(identity(HOLD) == self.hold_id, "lease changed")
+            HOLD.unlink()
+            self.hold_id = None
+            raise
+        self.module_id = identity(MOD)
+        self.unstage()
+        run("/usr/bin/udevadm", "settle", "--timeout=30")
+
+    def bound(self):
+        self.lease()
+        self.endpoint()
+        self.profile()
+        need((self.dev / "driver").resolve(strict=True) == DRIVER, "lost driver")
+        # The desktop never uses the raw interface. Keep it inaccessible.
+        (raw,) = Path("/dev").glob("ua_apollo[0-9]*")
+        st = raw.lstat()
+        need(
+            stat.S_ISCHR(st.st_mode)
+            and st.st_uid == 0
+            and stat.S_IMODE(st.st_mode) == 0o600
+            and self.dev.resolve(strict=True)
+            in (Path("/sys/dev/char") / f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}")
+            .resolve(strict=True)
+            .parents,
+            "raw device access",
+        )
+        with (self.dev / "config").open("rb", buffering=0) as src:
+            validation.verify_config(src.read(64))
+        (card,) = (self.dev / "sound").glob("card[0-9]*")
+        need(re.fullmatch("card[0-9]+", card.name), "sound card")
+        n = card.name[4:]
+        properties = run("/usr/bin/udevadm", "info", "-q", "property", "-p", card)
+        need({"ACP_IGNORE=1", "PULSE_IGNORE=1"} <= set(properties.splitlines()), "udev isolation")
+        if not self.nodes:
+            self.raw = raw
+            self.raw_id = identity(raw)
+            self.card_arrival = arrival(properties)
+            self.proc = Path("/proc/asound") / card.name
+            for name in (f"controlC{n}", f"pcmC{n}D0c", f"pcmC{n}D0p"):
+                path = Path("/dev/snd") / name
+                self.nodes[path] = identity(path)
+        need(self.raw == raw and identity(raw) == self.raw_id, "raw device changed")
+        need(
+            self.proc.name == card.name and arrival(properties) == self.card_arrival,
+            "card changed",
+        )
+
+    def acl(self, path):
+        st = path.lstat()
+        need(
+            stat.S_ISCHR(st.st_mode)
+            and st.st_uid == 0
+            and os.major(st.st_rdev) == 116
+            and identity(path) == self.nodes[path],
+            "sound device replaced",
+        )
+        local = Path("/sys/class/sound") / path.name
+        need(
+            (self.dev / "sound" / self.proc.name).resolve(strict=True)
+            in local.resolve(strict=True).parents
+            and (local / "dev").read_text().strip() == f"116:{os.minor(st.st_rdev)}",
+            "wrong ALSA device",
+        )
+        result = run("/usr/bin/getfacl", "-cnp", path).strip().splitlines()
+        need(result in (PRIVATE, self.shared), "unexpected audio ACL")
+        return result
+
+    def idle(self):
+        need((MOD / "refcnt").read_text().strip() == "0", "driver busy")
+        for side in "cp":
+            need(
+                (self.proc / f"pcm0{side}/sub0/status").read_text().strip() == "closed", "PCM busy"
+            )
+
+    def isolate(self):
+        self.bound()
+        self.idle()
+        # Validate all three nodes before clearing any exact per-UID ACL.
+        shared = [path for path in self.nodes if self.acl(path) == self.shared]
+        if shared:
+            run("/usr/bin/setfacl", "-b", *shared)
+        self.private()
+        self.idle()
+
+    def private(self):
+        need(all(self.acl(path) == PRIVATE for path in self.nodes), "ALSA access not private")
+
+    def grant(self):
+        self.check(live=True)
+        self.private()
+        self.granted = list(self.nodes)
+        run("/usr/bin/setfacl", "-m", f"u:{self.uid}:rw-", *self.granted)
+        need(all(self.acl(p) == self.shared for p in self.nodes), "grant failed")
+
+    def revoke(self):
+        # Also revoke a partial grant or a grant interrupted by client exit.
+        pending, self.granted = self.granted, []
+        failed = []
+        for p in pending:
+            try:
+                if self.acl(p) == self.shared:
+                    run("/usr/bin/setfacl", "-b", p)
+                need(self.acl(p) == PRIVATE, "access not restored")
+            except Exception:
+                failed.append(p.name)
+        need(not failed, "failed to restore temporary audio permissions " + repr(failed))
+
+    def messages(self, marker, deadline):
+        # Journald may lag a completed kernel operation. Wait for the
+        # expected event only. The deadline limits polling, not the time
+        # to read a long session. Never repeat a failed command.
+        prefix = f"ua_apollo {self.dev.name}: " + marker
+        while True:
+            need(deadline is None or time.monotonic() < deadline, "journal deadline expired")
+            log = run(
+                "/usr/bin/journalctl",
+                "-k",
+                "-b",
+                "--since=@" + str(self.started),
+                "-o", "cat",
+                "--no-pager",
+                "-q",
+                timeout=30,
+            )
+            if deadline is None or any(row.startswith(prefix) for row in log.splitlines()):
+                return log
+            if self.terminating or time.monotonic() + 0.05 >= deadline:
+                return log
+            time.sleep(0.05)
+
+    def journal(self, stopped=False, finished=False):
+        marker = "ua_remove:" if finished else validation.RECEIPT if stopped else "registered as "
+        log = self.messages(marker, time.monotonic() + 2)
+        validation.log_check(log, self.dev.name, stopped, finished, upstream=self.upstream)
+
+    def check(self, live=False, stopped=False, *, shutdown=False):
+        self.bound()
+        self.idle()
+        self.journal(stopped)
+        self.private()
+        mixer = (self.proc / "mixer_state").read_text()
+        started = validation.idle_periods((self.proc / "period_irq").read_text())
+        need(shutdown or not started, "unexpected earlier transport")
+        validation.control_count(mixer, started=started)
+        validation.desktop_layout((self.proc / "io_map").read_text())
+        if shutdown:
+            need(live != stopped, "invalid shutdown phase")
+            validation.quiet_for_shutdown(mixer, live)
+        else:
+            self.active_seat()
+            validation.parked(mixer, live)
+        validation.state(
+            *((self.proc / name).read_text() for name in ("clock", "dsp_state", "plugin_host")),
+            live,
+            stopped,
+        )
+        self.lease()
+        self.endpoint()
+        self.profile()
+        self.idle()
+
+    def profile(self):
+        need(identity(MOD) == self.module_id, "driver replaced")
+        for key, value in self.params.items():
+            need((MOD / "parameters" / key).read_text().strip() == str(value), "driver profile")
+
+    def gate(self, command):
+        # This worker serves installed desktop sessions only. Grant and start
+        # remain strict, even when the previous operation left MON muted.
+        self.check(live=command == "stop", shutdown=command == "stop")
+        payload = b"stop" if command == "stop" else "".join(PINS.values()).encode()
+        with (self.dev / ("mkii_strips_" + command)).open("wb", buffering=0) as out:
+            need(out.write(payload) == len(payload), "short gate write")
+
+    def remove(self):
+        self.check(stopped=True, shutdown=True)
+        run("/usr/sbin/rmmod", "ua_apollo")
+        self.endpoint()
+        unbound(self.dev)
+        self.journal(True, True)
+        self.lease()
+        self.release_rule()
+        need(identity(HOLD) == self.hold_id, "lease changed")
+        HOLD.unlink()
+
+    def removal_event(self, deadline=None):
+        messages = self.messages("ua_remove:", deadline)
+        need(
+            validation.surprise_removal(messages, self.dev.name, self.raw.name),
+            "no matching physical removal",
+        )
+
+    def lease(self):
+        trusted(HOLD)
+        self.check_rule()
+        need(identity(HOLD) == self.hold_id and absent(FW), "lost driver lease")
+
+    def replacement(self):
+        """Return None if absent, False while removing, or a fresh unbound Twin.
+
+        A consumed probe in this pinned driver refuses all later attachments
+        before PCI enable. A later udev arrival proves a new appearance even
+        when sysfs reuses the inode. Never access a register or bind it here.
+        """
+        if absent(self.dev):
+            return None
+        try:
+            event = self.dev / "uevent"
+            key = identity(event)
+            if not self.card_arrival:
+                need(key == self.endpoint_id, "another attachment")
+                return False
+            if not absent(self.dev / "driver") or (self.dev / "enable").read_text().strip() != "0":
+                return False
+            props = run("/usr/bin/udevadm", "info", "-q", "property", "-p", self.dev)
+            stamp = arrival(props)
+            if not stamp or stamp <= self.card_arrival:
+                return False
+            check_endpoint(self.dev, event.read_text())
+            need(identity(event) == key and absent(self.dev / "driver"), "another attachment")
+            return key, stamp
+        except (OSError, sp.CalledProcessError):
+            # A sysfs read of a disappearing attribute can return ENODEV.
+            return False
+
+    def detach(self):
+        """Retire only our empty module after the kernel removed the PCI function.
+
+        The removal log is written at entry to ua_remove(). Wait for the
+        old nodes and binding to disappear before unloading.
+        No strip command or register access is possible on this path.
+        """
+        need(not self.granted and len(self.nodes) == 3 and not self.created, "incomplete session")
+        pending = (self.proc, self.raw, *self.nodes)
+        deadline = time.monotonic() + 3
+        self.removal_event(deadline)
+        while not absent(*pending) or (following := self.replacement()) is False:
+            need(not self.terminating and time.monotonic() < deadline, "device removal incomplete")
+            time.sleep(0.05)
+
+        # ALSA can remove the nodes before the last closing descriptor
+        # drops its module reference. Share the original removal deadline.
+        while (MOD / "refcnt").read_text().strip() != "0":
+            need(not self.terminating and time.monotonic() < deadline, "driver still in use")
+            time.sleep(0.05)
+
+        self.lease()
+        self.profile()
+        need(driver_empty(), "driver still in use")
+        need(absent(*pending) and self.replacement() == following, "another attachment")
+        need(not self.terminating, "worker terminating")
+        run("/usr/sbin/rmmod", "ua_apollo")
+        self.removal_event()
+        self.lease()
+        need(absent(MOD, DRIVER, *pending) and self.replacement() == following, "device changed")
+        self.release_rule()
+        need(
+            identity(HOLD) == self.hold_id and absent(RULE, FW, MOD, DRIVER, *pending)
+            and self.replacement() == following,
+            "lease changed",
+        )
+        HOLD.unlink()
+
+    def request(self, op):
+        # A failed command ends the connection. In particular there is no
+        # implicit stop, reattach, forced removal or retry on transport loss.
+        def start():
+            self.gate("start")
+
+        def stop():
+            self.gate("stop")
+
+        allowed = {
+            "new": {"prepare": self.prepare},
+            "prepare": {"load": self.load},
+            "load": {"isolate": self.isolate, "start": start},
+            "isolate": {"start": start},
+            "start": {"grant": self.grant, "stop": stop},
+            "grant": {"revoke": self.revoke},
+            "revoke": {"ping": None, "stop": stop, "detach": self.detach},
+            "stop": {"remove": self.remove},
+        }.get(self.phase, {})
+        need(op in allowed, "out-of-order request")
+        action = allowed[op]
+        if action is not None:
+            action()
+            self.phase = op
+
+    def terminate(self, sock):
+        # Finish any in-flight operation and interrupt a blocked read. No
+        # queued command can start after shutdown, even if already buffered.
+        self.terminating = True
+        try:
+            sock.shutdown(socket.SHUT_RD)
+        except OSError:
+            pass
+
+    def owner_lost(self):
+        # A completed revoke is the only phase in which the owner can
+        # disappear during playback. Hold the lock and only watch for the
+        # old nodes to vanish. Never query live state or issue a stop.
+        if self.phase != "revoke" or self.granted or len(self.nodes) != 3:
+            return
+        while not self.terminating:
+            if absent(self.proc, self.raw, *self.nodes):
+                self.detach()
+                return
+            time.sleep(0.5)
+
+    def receive(self, sock, deadline):
+        # A socket timeout alone applies to each read, so a partial line
+        # could otherwise leave temporary access open indefinitely.
+        line = bytearray()
+        while len(line) < 24:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                need(remaining > 0, "temporary access expired")
+                sock.settimeout(remaining)
+            try:
+                byte = sock.recv(1)
+            except ConnectionError:
+                byte = b""
+            if not byte:
+                need(not line, "incomplete driver message")
+                return None
+            line.extend(byte)
+            if byte == b"\n":
+                return bytes(line)
+        raise RuntimeError("invalid driver message")
+
+    def serve(self, sock):
+        try:
+            sock.sendall(GREETING)
+            deadline = None
+            while not self.terminating:
+                line = self.receive(sock, deadline)
+                if self.terminating:
+                    return
+                if line is None:
+                    return self.owner_lost()
+                self.request(line[:-1].decode("ascii"))
+                deadline = time.monotonic() + 15 if self.phase == "grant" else None
+                sock.settimeout(15 if deadline is not None else None)
+                try:
+                    sock.sendall(b"ok " + line)
+                except ConnectionError:
+                    return self.owner_lost()
+                if self.phase in ("remove", "detach"):
+                    return
+        finally:
+            try:
+                self.revoke()
+            finally:
+                self.unstage()
+                if self.hold_id is None and not HOLD.exists():
+                    self.release_rule()
+
+
+def main():
+    need(
+        os.geteuid() == 0 and Path(__file__).resolve().parent.parent == ROOT,
+        "installed worker only",
+    )
+    os.umask(0o077)
+    trusted(ROOT / "uid")
+    uid = int((ROOT / "uid").read_text())
+    with socket.socket(fileno=0) as sock, locked():
+        _, peer, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        need(peer == uid and uid > 0, "unauthorized peer")
+        session = Device(uid)
+        signal.signal(signal.SIGTERM, lambda *_: session.terminate(sock))
+        try:
+            session.serve(sock)
+        except sp.CalledProcessError as error:
+            if error.stderr:
+                print(error.stderr.rstrip(), file=sys.stderr)
+            raise

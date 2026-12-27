@@ -1,0 +1,221 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Install the opt-in systemd socket from a trusted checkout. Never load a driver."""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import pwd
+import stat
+import subprocess as sp
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from twin_service.profile import FW, HOLD, MOD, MODULE, PINS, PROTOCOL, ROOT, RULE, SOCKET, need
+from twin_service.trusted import (
+    check_conflicts, check_module, check_tools, clear_staging, locked, run, trusted,
+)
+
+UNIT = Path("/etc/systemd/system")
+OTHER_UNIT_DIRS = (Path("/run/systemd/system"), Path("/usr/local/lib/systemd/system"),
+                   Path("/usr/lib/systemd/system"), Path("/lib/systemd/system"))
+NAME = "open-apollo-twin.socket"
+UNITS = (NAME, "open-apollo-twin@.service")
+CODE = ("__init__.py", "profile.py", "validation.py", "trusted.py", "worker.py")
+SYSTEMCTL = "/usr/bin/systemctl"
+
+
+def read_file(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as src:
+        need(stat.S_ISREG(os.fstat(fd).st_mode), f"expected regular file {path}")
+        return src.read()
+
+
+def unit_bytes(name, uid):
+    return read_file(HERE / "systemd" / name).replace(b"@UID@", str(uid).encode("ascii"))
+
+
+def payload(uid, firmware):
+    """Only these files can be installed. The admin trusts the checkout and its build."""
+    module = read_file(HERE.parent / MODULE.name)
+    files = {
+        ROOT / "uid": (str(uid).encode("ascii"), 0o644),
+        ROOT / "protocol": (PROTOCOL.encode("ascii"), 0o644),
+        ROOT / "serve": (read_file(HERE / "serve"), 0o644),
+        MODULE: (module, 0o600),
+        ROOT / "ua_apollo.ko.sha256": (hashlib.sha256(module).hexdigest().encode(), 0o644),
+    }
+    for name in CODE:
+        files[ROOT / "twin_service" / name] = (read_file(HERE / "twin_service" / name), 0o644)
+    for key, pin in PINS.items():
+        name = key + ".bill"
+        data = read_file(firmware / name)
+        need(hashlib.sha256(data).hexdigest() == pin, f"wrong firmware digest for {name}")
+        files[ROOT / "dsp" / name] = (data, 0o600)
+    for name in UNITS:
+        files[UNIT / name] = (unit_bytes(name, uid), 0o644)
+    return files
+
+
+def discard(created):
+    """Check the entire set before deleting only the recorded entries."""
+    for path, original in created.items():
+        current = path.lstat()
+        need(os.path.samestat(original, current), f"replaced file {path}")
+        if stat.S_ISDIR(current.st_mode):
+            need(all(p in created for p in path.iterdir()), f"unexpected files in {path}")
+        else:
+            need(stat.S_ISREG(current.st_mode) and current.st_nlink == 1, f"unsafe file {path}")
+    for path in reversed(created):
+        if stat.S_ISDIR(created[path].st_mode):
+            path.rmdir()
+        else:
+            path.unlink()
+
+
+def write_tree(uid, firmware, stage=None):
+    """Build the same tree for offline staging and installation. Never overwrite."""
+    files = payload(uid, firmware)
+
+    def at(path):
+        return path if stage is None else stage / path.relative_to("/")
+
+    if stage is not None:
+        stage.mkdir(mode=0o700)
+        for directory in (ROOT.parent, UNIT):
+            at(directory).mkdir(parents=True)
+    else:
+        trusted(UNIT, directory=True)
+        trusted(ROOT.parent.parent, directory=True)
+        if not ROOT.parent.exists():
+            ROOT.parent.mkdir()
+            ROOT.parent.chmod(0o755)
+        trusted(ROOT.parent, directory=True)
+
+    created = {}
+    try:
+        for directory in (ROOT, ROOT / "twin_service", ROOT / "dsp"):
+            dest = at(directory)
+            dest.mkdir()
+            created[dest] = dest.lstat()
+            dest.chmod(0o700 if directory.name == "dsp" else 0o755)
+        for path, (data, mode) in files.items():
+            dest = at(path)
+            with dest.open("xb") as output:
+                created[dest] = os.fstat(output.fileno())
+                output.write(data)
+                os.fchmod(output.fileno(), mode)
+            if path == MODULE:
+                # Check the copied bytes, never execute a user-supplied program.
+                check_module(dest)
+            if stage is None:
+                trusted(dest)
+    except BaseException:
+        discard(created)
+        raise
+    return created
+
+
+def install(uid, firmware):
+    check_tools()
+    check_conflicts()
+    trusted(FW.parent.resolve(strict=True), directory=True)
+    for path in (ROOT, SOCKET, FW):
+        need(not os.path.lexists(path), f"existing {path}")
+    for base in (UNIT, *OTHER_UNIT_DIRS):
+        for name in UNITS:
+            for path in (base / name, base / (name + ".d"), base / "sockets.target.wants" / name):
+                need(not os.path.lexists(path), f"existing systemd unit or override {path}")
+    pwd.getpwuid(uid)
+    created = write_tree(uid, firmware)
+    try:
+        run(SYSTEMCTL, "daemon-reload")
+    except BaseException:
+        installed_files(uid)
+        discard(created)
+        raise
+    try:
+        run(SYSTEMCTL, "enable", "--now", NAME)
+    except BaseException:
+        # enable --now can create the wants link before startup fails.
+        # Keep the complete installation if we cannot confirm it stopped.
+        disable_and_remove(uid, created)
+        raise
+
+
+def installed_files(uid):
+    """Record this worker's directories first so they are removed last."""
+    expected = {
+        ROOT: {"uid", "protocol", "serve", MODULE.name, "ua_apollo.ko.sha256", "dsp", "twin_service"},
+        ROOT / "twin_service": set(CODE),
+        ROOT / "dsp": {key + ".bill" for key in PINS},
+    }
+    files = {}
+    for folder, entries in expected.items():
+        trusted(folder, directory=True)
+        files[folder] = folder.lstat()
+        need({p.name for p in folder.iterdir()} == entries, f"unexpected files in {folder}")
+    for folder, entries in {**expected, UNIT: UNITS}.items():
+        for name in entries:
+            path = folder / name
+            if path in expected:
+                continue
+            trusted(path)
+            files[path] = path.lstat()
+            need(files[path].st_nlink == 1, f"unsafe file {path}")
+    need((ROOT / "uid").read_text() == str(uid), "different service owner")
+    for name in UNITS:
+        need((UNIT / name).read_bytes() == unit_bytes(name, uid), f"modified unit {name}")
+    return files
+
+
+def disable_and_remove(uid, files):
+    run(SYSTEMCTL, "disable", "--now", NAME)
+    installed_files(uid)
+    discard(files)
+    # A failed reload still leaves the filesystem ready for a fresh install.
+    run(SYSTEMCTL, "daemon-reload")
+
+
+def remove(uid):
+    files = installed_files(uid)
+    clear_staging()
+    disable_and_remove(uid, files)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--uid", type=int, required=True, help="numeric desktop user ID")
+    parser.add_argument("--firmware-dir", type=Path, help="directory containing your five .bill files")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--stage", type=Path, help="build a private tree in a new directory without root")
+    action.add_argument("--remove", action="store_true", help="remove this installation while idle")
+    args = parser.parse_args()
+    need(0 < args.uid < 2**32 - 1, "expected a non-root desktop UID")
+    if args.remove == bool(args.firmware_dir):
+        parser.error("specify either --firmware-dir or --remove")
+    os.umask(0o077)
+    if args.stage:
+        need(os.geteuid() != 0, "use --stage unprivileged")
+        write_tree(args.uid, args.firmware_dir, args.stage.absolute())
+        return
+    need(os.geteuid() == 0, "installation and removal require root")
+    with locked():
+        for path in (MOD, HOLD, RULE):
+            need(not os.path.lexists(path), f"driver in use or unresolved session at {path}")
+        if args.remove:
+            remove(args.uid)
+        else:
+            install(args.uid, args.firmware_dir)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, KeyError, RuntimeError, sp.CalledProcessError) as error:
+        if isinstance(error, sp.CalledProcessError) and error.stderr:
+            print(error.stderr.rstrip(), file=sys.stderr)
+        sys.exit(f"Twin service operation failed. {error}")

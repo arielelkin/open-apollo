@@ -382,6 +382,11 @@ main() {
         fail "Run it as root: pkexec bash scripts/setup-root.sh ... (the setup wizard does)"
         return 1
     fi
+    # Even --keep-current would install competing firmware before install.sh.
+    if [[ -e /usr/lib/open-apollo/twin-service || -e /run/open-apollo-twin.active ]]; then
+        marker source failed "Finish the Twin session and remove its idle service first. See driver/twin-service/README.md."
+        return 1
+    fi
     USER_UID=$(id -u "$TARGET_USER" 2>/dev/null)
     USER_GID=$(id -g "$TARGET_USER" 2>/dev/null)
     USER_HOME=$(getent passwd "$TARGET_USER" 2>/dev/null | cut -d: -f6)

@@ -1,0 +1,19 @@
+[Unit]
+Description=Open Apollo Twin MkII DUO driver session
+After=systemd-udevd.service
+
+[Service]
+Type=exec
+KillMode=mixed
+ExecStart=/usr/bin/python3 -I -S -B /usr/lib/open-apollo/twin-service/serve
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+ProtectSystem=full
+ReadWritePaths=/lib/firmware
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+CapabilityBoundingSet=CAP_SYS_MODULE CAP_DAC_OVERRIDE CAP_FOWNER

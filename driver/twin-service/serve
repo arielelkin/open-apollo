@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Invoked with -I -S -B. Never import from the desktop user's checkout.
+import sys
+
+sys.path.insert(0, "/usr/lib/open-apollo/twin-service")
+from twin_service.worker import main
+
+main()

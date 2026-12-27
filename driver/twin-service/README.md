@@ -1,0 +1,144 @@
+# Twin MkII DUO desktop service
+
+This optional systemd socket handles one desktop user's cold Twin session.
+The socket listens at boot. Only an explicit client request can load the
+module. Installation leaves PCI, audio devices and the running kernel alone.
+
+The [driver limits](../TWIN-MKII.md#duplex-mode) apply. This profile needs a
+single Twin MkII DUO on PCI, a translated IOMMU domain, the supported firmware
+revision, 48 kHz internal clock and the S/PDIF layout. Keep speakers off and
+headphones disconnected during startup and teardown. Start with MON muted at
+minimum, DIM, MONO, talkback and alternate monitoring off, both inputs set to
+unlinked LINE, 48 V off and the Hi-Z jack empty.
+
+## One-time setup
+
+Use a trusted checkout on a systemd desktop with logind, udev, kernel headers,
+Python 3.9 or later, kmod and the ACL tools. The module must be loadable under
+the host's signing policy. Review the checkout and build before installation.
+The administrator is trusting both the installer and the local kernel code.
+
+Build for the running kernel using [the build guide](../BUILDING.md). Use
+only the build step. The general PCI installer, DKMS and `make install` enable
+automatic binding and conflict with this service. An existing worker,
+overlapping PCI rules, auto-loadable module or competing firmware directory
+will also block setup. The installer leaves existing installations in place.
+
+Supply the directory containing your own `0eb.bill`, `0da.bill`, `0a5.bill`,
+`0c2.bill` and `12b.bill`. Only these five files are copied. The
+[public catalog](../../console-rs/crates/oa-assets/data/firmware-pins.json)
+lists their known SHA-256 digests. The files are never distributed here.
+
+From the repository root, as the intended desktop user, run
+
+```sh
+make -C driver
+sudo scripts/install-twin-service.sh --uid "$(id -u)" --firmware-dir /path/to/your/dsp
+```
+
+The installer pins the local `driver/ua_apollo.ko` and checks its name,
+running kernel release and required parameters. The module and firmware stay
+in root-only files under `/usr/lib/open-apollo/twin-service`. The two system
+units go into `/etc/systemd/system`. Only `open-apollo-twin.socket` is enabled.
+The public `protocol` file in the service directory identifies version 1.
+Remove older services using their original installer before switching versions.
+The worker checks the connecting UID and requires that account to be active
+on the local seat at startup and when granting access.
+
+After a kernel change, remove the idle installation with its original
+checkout and repeat setup with a freshly built module. Removal refuses a
+busy driver, an unresolved session, unexpected files, hard links or changed
+units.
+
+```sh
+sudo scripts/install-twin-service.sh --uid "$(id -u)" --remove
+```
+
+If socket activation fails, the installer tries to disable and stop the
+socket before removing its files. If that stop fails, the installation
+stays in place. Resolve the systemd error and retry `--remove` while idle.
+If only the final daemon reload fails, the files are already gone. Run
+`sudo systemctl daemon-reload` when systemd is available or repeat setup.
+
+To inspect a private copy without privileges, append `--stage NEW_DIRECTORY`
+to the install command and omit `sudo`. This still requires the module and
+all five firmware files. Keep the staged tree private. Staging skips host
+conflict checks and never contacts systemd.
+
+## Session contract
+
+The worker discovers the single UA PCI function from its kernel events. It
+requires vendor and device `1A00:0002`, subsystem `1A00:000D` and a matching
+full PCI slot. It rechecks these before loading the module with the selected
+slot and fixed desktop options, including `mkii_controls=1`. The kernel
+checks the precise model, DSP ownership, firmware and cold boot words.
+
+One authenticated connection to `/run/open-apollo-twin.sock` receives
+`ready 1` and keeps the lease until teardown. Each line contains a single
+verb and receives `ok` followed by a space and that verb. No operation
+accepts arguments. A rejected request closes the connection.
+
+1. `prepare` verifies the installed files, stages the five private firmware
+   files and installs a temporary udev rule for the selected slot. `load`
+   loads the module's dependencies, rechecks the endpoint, marks the lease
+   active, loads the module once and removes staged firmware.
+2. Send `isolate` to check the ALSA control, capture and playback nodes.
+   It clears the desktop user's exact ACL wherever present, leaves private
+   nodes alone and rejects unfamiliar permissions. `start` requires private
+   nodes, idle ALSA and a parked panel. It sends the ordered digests to
+   the kernel gate.
+3. After the strips settle, `grant` checks the live DSPs and temporarily
+   shares all three nodes with the entire desktop UID. The owner opens
+   its handles and sends `revoke` within 15 seconds. Existing descriptors
+   stay open, but the ACLs return to private. The raw device
+   remains private. `ping` is valid after revocation.
+4. For normal shutdown, disable both direct sends, mute MON and close
+   **all ALSA handles, including control**, before `stop`. Send `remove`
+   after the DSPs settle. The worker requires idle streams, confirmed
+   controls, healthy transport
+   and completion of two stops and five releases before unloading.
+5. On physical loss after revocation, close all handles and use `detach`
+   alone. The worker requires matching registration and surprise removal
+   messages, disappearance of the original nodes and an empty driver.
+   It leaves a returning device unbound.
+
+The supported desktop session has one duplex transport generation with
+periods in both directions and zero xrun stops. A stop before transport
+starts requires no earlier mailbox controls. Repeated starts, a partial
+stream or failed health checks block normal teardown. The worker waits
+briefly for journal evidence of registration, DSP completion and removal.
+It checks PCI link faults on the Twin's route and DMA faults on the Twin.
+
+## Interrupted sessions
+
+Losing the connection never commands a live device. After a successful
+`revoke`, if the owner disconnects between requests, the worker keeps the
+exclusive lock and watches only for disappearance of the original device
+nodes. After they vanish it attempts the same verified `detach` once.
+It does not stop strips, reset PCI, bind a returning Twin or restart audio.
+While the Twin remains present, no new session can take over.
+
+On failure the worker tries to revoke temporary access and remove its staged
+firmware. If `/run/open-apollo-twin.active` remains, keep speakers off and
+leave isolation and the driver intact. Inspect the worker's system journal.
+Avoid automatic retries, forced unloads and manual deletion of the lease.
+
+After a crash and reboot, `prepare` and `--remove` can clear a complete
+leftover stage under `/lib/firmware/ua_apollo` while holding the lock.
+This requires no module, lease or isolation rule, the private root-owned
+tree, the stage marker matching the installed module pin and exactly five
+verified firmware files. Incomplete or unrecognized trees block cleanup.
+An administrator should identify who owns the files. If confirmed to be
+an interrupted stage, with the socket disabled and no worker, module,
+lease or rule present, rename the whole directory to a private, unused
+backup location on the same filesystem. Retain the backup for inspection
+or restoration. Leave unrelated firmware in place.
+
+## Offline tests
+
+```sh
+python3 -B -m unittest discover -s driver/twin-service/tests
+```
+
+These tests use generated files and simulated commands. They do not load a
+module, access hardware or require an installed service.

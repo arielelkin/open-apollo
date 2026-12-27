@@ -574,6 +574,11 @@ main() {
         echo "  Usage: sudo bash scripts/uninstall.sh"
         return 1
     fi
+    # Only the Twin worker may unload its driver after verified teardown.
+    if [[ -e $ROOT/usr/lib/open-apollo/twin-service || -e $ROOT/run/open-apollo-twin.active ]]; then
+        fail "Finish the Twin session and remove its idle service first. See driver/twin-service/README.md."
+        return 1
+    fi
     # --yes, or no terminal to ask on: ask nothing
     if [ "$ASSUME_YES" = 1 ] || [ ! -t 0 ]; then
         ASSUME_YES=1

@@ -75,7 +75,9 @@ repo="$tmp_dir/repo"
 win="$tmp_dir/win"
 home="$tmp_dir/home"
 mkdir -p "$bin" "$state" "$repo/scripts" "$win" "$home" "$tmp_dir/tmp"
-cp "$PROJECT_DIR/scripts/setup-root.sh" "$PROJECT_DIR/scripts/oa-log.sh" "$PROJECT_DIR/scripts/oa_redact.py" "$repo/scripts/"
+cp "$PROJECT_DIR/scripts/oa-log.sh" "$PROJECT_DIR/scripts/oa_redact.py" "$repo/scripts/"
+sed "s|/usr/lib/open-apollo/twin-service|$state/service|g; s|/run/open-apollo-twin.active|$state/lease|g" \
+    "$PROJECT_DIR/scripts/setup-root.sh" > "$repo/scripts/setup-root.sh"
 for tool in bash env rm rmdir sed grep head cut tee mktemp cat dirname mkdir touch \
             python3 date uname basename seq find wc tr; do
     ln -s "$(command -v "$tool")" "$bin/$tool"
@@ -173,6 +175,16 @@ markers() { grep '^::step' "$tmp_dir/out" | cut -d' ' -f2,3 | tr '\n' ' ' | sed 
 line_of() { grep -nF -- "$1" "$log" | head -1 | cut -d: -f1; }
 before()  { local a b; a=$(line_of "$1"); b=$(line_of "$2"); [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; }
 ALL="source start source done remove start remove done import start import done firmware start firmware done driver start driver done"
+
+for conflict in service lease; do
+    reset
+    touch "$state/$conflict"
+    run -- --user tester --mount /dev/test --keep-current
+    check "Twin $conflict blocks setup even with --keep-current" test $? = 1
+    check "the wizard reports the conflict" has "$tmp_dir/out" "::step source failed Finish the Twin"
+    check "no mount or firmware extraction starts" hasnt "$log" "mount "
+    check "no asset tool runs" hasnt "$log" "oa-assets"
+done
 
 # ---- a good install, read from a folder ----
 

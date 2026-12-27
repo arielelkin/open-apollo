@@ -1,0 +1,538 @@
+# SPDX-License-Identifier: GPL-2.0-only
+from hashlib import sha256
+import io
+import subprocess as sp
+from unittest.mock import Mock, call, patch
+
+from twin_fakes import Offline, config, endpoint, profile, slot, trusted, validation, worker
+
+
+class Stream:
+    def __init__(self, data):
+        self.data = io.BytesIO(data)
+        self.replies = []
+        self.timeouts = []
+
+    def recv(self, size):
+        return self.data.read(size)
+
+    def sendall(self, data):
+        self.replies.append(data)
+
+    def settimeout(self, value):
+        self.timeouts.append(value)
+
+
+class Protocol(Offline):
+    def setUp(self):
+        super().setUp()
+        self.device = worker.Device(42)
+        self.calls = Mock()
+        for name in ("prepare", "load", "isolate", "gate", "grant", "revoke", "remove", "detach"):
+            setattr(self.device, name, getattr(self.calls, name))
+
+    def test_exact_commands_and_replies(self):
+        commands = b"prepare\nload\nisolate\nstart\ngrant\nrevoke\nping\nping\nstop\nremove\n"
+        sock = Stream(commands)
+        self.device.serve(sock)
+        self.assertEqual(sock.replies, [b"ready 1\n", *[b"ok " + op for op in commands.splitlines(True)]])
+        self.assertEqual(sock.timeouts.count(15), 1)
+        self.calls.gate.assert_has_calls([call("start"), call("stop")])
+        self.calls.remove.assert_called_once_with()
+        self.calls.detach.assert_not_called()
+
+    def test_invalid_or_out_of_order_never_dispatch(self):
+        for data in (b"\n", b"grant\n", b"__init__\n", b"detach\n", b"prepare /path\n",
+                     b"prepare", b"load mkii_controls=2\n", b"A" * 24 + b"\n"):
+            sock = Stream(data)
+            with self.assertRaises(RuntimeError):
+                self.device.serve(sock)
+            self.assertEqual(sock.replies, [profile.GREETING])
+        self.assertTrue(all(op == call.revoke() for op in self.calls.mock_calls))
+
+    def test_shutdown_fences_queued_commands(self):
+        sock = Stream(b"prepare\nload\n")
+        sock.shutdown = Mock()
+        self.calls.prepare.side_effect = lambda: self.device.terminate(sock)
+        self.device.serve(sock)
+        self.assertEqual(sock.replies, [profile.GREETING, b"ok prepare\n"])
+        self.calls.load.assert_not_called()
+
+    def test_disconnect_or_bad_message_after_grant_never_stops(self):
+        for suffix in (b"", b"stop\n"):
+            self.device.phase = "new"
+            sock = Stream(b"prepare\nload\nstart\ngrant\n" + suffix)
+            if suffix:
+                with self.assertRaises(RuntimeError):
+                    self.device.serve(sock)
+            else:
+                self.device.serve(sock)
+            self.calls.revoke.assert_called_once_with()
+            self.calls.gate.assert_called_once_with("start")
+            self.calls.remove.assert_not_called()
+            self.calls.detach.assert_not_called()
+            self.calls.reset_mock()
+
+    def test_one_deadline_for_partial_revoke(self):
+        self.device.phase = "start"
+        sock = Stream(b"grant\nrevoke\n")
+        with patch.object(worker.time, "monotonic", side_effect=[1, 5, 10, 16]):
+            with self.assertRaisesRegex(RuntimeError, "expired"):
+                self.device.serve(sock)
+        self.assertEqual(sock.timeouts, [15, 11, 6])
+        self.assertEqual(sock.replies, [profile.GREETING, b"ok grant\n"])
+        self.calls.revoke.assert_called_once_with()
+        self.calls.detach.assert_not_called()
+
+
+class Session(Offline):
+    def setUp(self):
+        super().setUp()
+        self.dev = endpoint(self.pci / slot(97))
+        (self.dev / "enable").write_text("0")
+        (self.dev / "config").write_bytes(config(0))
+        (self.dev / "iommu_group").mkdir()
+        (self.dev / "iommu_group/type").write_text("DMA")
+        self.device = worker.Device(42)
+        self.use(patch.multiple(
+            worker, LOGINS=self.base / "users", FIRMWARE_PATH=self.base / "firmware-path",
+            check_conflicts=Mock(),
+        ))
+        worker.FIRMWARE_PATH.touch()
+        worker.LOGINS.mkdir()
+        (worker.LOGINS / "42").write_text("STATE=active\nACTIVE_SEATS=seat3")
+        self.arrival = "USEC_INITIALIZED=11"
+        (worker.ROOT / "dsp").mkdir(parents=True)
+        worker.MODULE.write_bytes(b"synthetic module")
+        (worker.ROOT / "ua_apollo.ko.sha256").write_text(worker.digest(worker.MODULE))
+        pins = {}
+        for key in profile.PINS:
+            (worker.ROOT / "dsp" / (key + ".bill")).write_bytes(key.encode())
+            pins[key] = sha256(key.encode()).hexdigest()
+        self.use(patch.multiple(worker, PINS=pins, trusted=Mock(), check_module=Mock(return_value=[])))
+        self.use(patch.object(trusted, "PINS", pins))
+        self.run = self.use(patch.object(worker, "run", side_effect=self.command))
+
+    def command(self, program, *args):
+        if program == "/usr/sbin/insmod":
+            params = worker.MOD / "parameters"
+            params.mkdir(parents=True)
+            for pair in args[1:]:
+                name, value = pair.split("=")
+                (params / name).write_text(value)
+        elif program == "/usr/bin/udevadm":
+            if args[0] == "info":
+                return self.arrival
+        else:
+            self.fail(f"unexpected command {program}")
+
+    def test_load_rechecks_target_before_insmod(self):
+        def replace_before_load(program, *args):
+            if args == ("control", "--reload") and worker.RULE.exists():
+                endpoint(self.pci / slot(98))
+            return self.command(program, *args)
+
+        self.run.side_effect = replace_before_load
+        with self.assertRaisesRegex(RuntimeError, "multiple UA"):
+            self.device.serve(Stream(b"prepare\nload\n"))
+        for path in (worker.MOD, worker.FW, worker.RULE, worker.HOLD):
+            self.assertFalse(path.exists())
+
+    def test_hash_failure_cleans_only_our_files(self):
+        bad = worker.ROOT / "dsp" / "0a5.bill"
+        bad.write_bytes(b"wrong")
+        with self.assertRaisesRegex(RuntimeError, "firmware"):
+            self.device.serve(Stream(b"prepare\nload\n"))
+        self.assertFalse(worker.FW.exists())
+        self.assertEqual(self.run.call_count, 1)
+        worker.FW.mkdir()
+        with self.assertRaises(RuntimeError):
+            self.device.serve(Stream(b"prepare\n"))
+        self.assertTrue(worker.FW.exists())
+
+    def test_interrupted_staging_requires_exact_private_tree_and_matching_owner(self):
+        self.device.prepare()
+        worker.RULE.unlink()  # simulate a reboot losing only the runtime rule
+        marker = worker.FW / trusted.STAGE_MARKER
+        original = marker.read_bytes()
+        sample = worker.FW / "dsp" / "0eb.bill"
+        other = worker.FW / "unexpected"
+        with patch.object(trusted, "trusted"):
+            for path in (worker.MOD, worker.HOLD, worker.RULE, other):
+                path.touch()
+                with self.assertRaises(RuntimeError):
+                    trusted.clear_staging()
+                path.unlink()
+            marker.write_bytes(b"other")
+            with self.assertRaisesRegex(RuntimeError, "unknown staging owner"):
+                trusted.clear_staging()
+            marker.write_bytes(original)
+            backup = self.base / "backup"
+            sample.rename(backup)
+            sample.symlink_to(backup)
+            with self.assertRaises(RuntimeError):
+                trusted.clear_staging()
+            self.assertEqual(backup.read_bytes(), b"0eb")
+            sample.unlink()
+            backup.rename(sample)
+            sample.write_bytes(b"")
+            with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                trusted.clear_staging()
+            self.assertEqual(len(list(sample.parent.iterdir())), 5)
+            sample.write_bytes(b"0eb")
+            next_owner = worker.Device(42)
+            next_owner.serve(Stream(b"prepare\n"))
+        self.assertFalse(worker.FW.exists())
+        self.assertFalse(worker.RULE.exists())
+
+    def test_dependencies_precede_final_endpoint_check_and_lease(self):
+        worker.check_module.return_value = ["snd-pcm"]
+
+        def dependency(program, *args):
+            if program == "/usr/sbin/modprobe":
+                self.assertEqual(args, ("--", "snd-pcm"))
+                self.assertFalse(worker.HOLD.exists())
+                self.arrival = "USEC_INITIALIZED=12"
+                return
+            return self.command(program, *args)
+
+        self.run.side_effect = dependency
+        with self.assertRaisesRegex(RuntimeError, "PCI attachment changed"):
+            self.device.serve(Stream(b"prepare\nload\n"))
+        self.assertFalse(worker.MOD.exists())
+        self.assertFalse(worker.HOLD.exists())
+
+    def test_isolate_control_or_playback_and_require_private_before_grant(self):
+        names = [self.base / name for name in ("control", "capture", "playback")]
+        device = self.device
+        device.nodes = dict.fromkeys(names)
+        device.bound = device.idle = device.check = Mock()
+        acl = dict.fromkeys(names, device.shared)
+        acl[names[1]] = worker.PRIVATE
+        device.acl = acl.__getitem__
+        with self.assertRaisesRegex(RuntimeError, "not private"):
+            device.grant()
+        self.run.assert_not_called()
+
+        def change(program, action, *args):
+            self.assertEqual(program, "/usr/bin/setfacl")
+            if action == "-b":
+                acl.update(dict.fromkeys(args, worker.PRIVATE))
+            else:
+                self.assertEqual((action, *args), ("-m", "u:42:rw-", *names))
+                acl.update(dict.fromkeys(names, device.shared))
+
+        self.run.side_effect = change
+        device.isolate()
+        device.isolate()
+        self.run.assert_called_once_with("/usr/bin/setfacl", "-b", names[0], names[2])
+        device.grant()
+        device.revoke()
+        self.assertEqual(acl, dict.fromkeys(names, worker.PRIVATE))
+
+    def test_changed_module_is_refused(self):
+        worker.MODULE.write_bytes(b"changed")
+        with self.assertRaisesRegex(RuntimeError, "driver changed"):
+            self.device.serve(Stream(b"prepare\nload\n"))
+        self.assertEqual(self.run.call_count, 1)
+
+    def test_same_address_replug_still_rejected(self):
+        def replace_before_load(program, *args):
+            if args == ("control", "--reload"):
+                self.arrival = "USEC_INITIALIZED=12"
+            return self.command(program, *args)
+
+        self.run.side_effect = replace_before_load
+        with self.assertRaisesRegex(RuntimeError, "PCI attachment changed"):
+            self.device.serve(Stream(b"prepare\nload\n"))
+        for path in (worker.MOD, worker.FW, worker.RULE, worker.HOLD):
+            self.assertFalse(path.exists())
+
+    def test_only_live_local_seat_with_translated_dma(self):
+        (worker.LOGINS / "42").write_text("STATE=active\nACTIVE_SEATS=")
+        with self.assertRaisesRegex(RuntimeError, "local seat"):
+            self.device.prepare()
+        (worker.LOGINS / "42").write_text("STATE=active\nACTIVE_SEATS=seat0")
+        (self.dev / "iommu_group/type").write_text("identity")
+        with self.assertRaisesRegex(RuntimeError, "IOMMU"):
+            self.device.prepare()
+        worker.FIRMWARE_PATH.write_text("/other")
+        with self.assertRaisesRegex(RuntimeError, "firmware path"):
+            self.device.prepare()
+        self.assertFalse(worker.FW.exists())
+
+    def test_only_a_proven_idle_rejection_drops_the_lease(self):
+        def reject(program, *args):
+            if program == "/usr/sbin/insmod":
+                if uncertain:
+                    (self.dev / "enable").write_text("1")
+                raise sp.CalledProcessError(1, program)
+            return self.command(program, *args)
+
+        self.run.side_effect = reject
+        for uncertain in (False, True):
+            with self.assertRaises((sp.CalledProcessError, RuntimeError)):
+                worker.Device(42).serve(Stream(b"prepare\nload\n"))
+            self.assertFalse(worker.FW.exists())
+            self.assertEqual(worker.RULE.exists(), uncertain)
+            self.assertEqual(worker.HOLD.exists(), uncertain)
+
+    def test_loaded_disconnect_holds_and_parameter_change_blocks_commands(self):
+        self.device.serve(Stream(b"prepare\nload\n"))
+        self.assertTrue(worker.HOLD.exists())
+        self.assertFalse(worker.FW.exists())
+        self.assertEqual(worker.RULE.read_bytes(), profile.isolation_rules(self.dev.name))
+        self.device.profile()
+        (worker.MOD / "parameters" / "mkii_controls").write_text("2")
+        with self.assertRaisesRegex(RuntimeError, "driver profile"):
+            self.device.request("start")
+        self.assertFalse((self.dev / "mkii_strips_start").exists())
+        self.assertTrue(worker.HOLD.exists())
+
+    def test_unload_requires_a_clean_receipt_to_clear_the_lease(self):
+        def remove_module(program, *args):
+            if program == "/usr/sbin/rmmod":
+                self.assertEqual(args, ("ua_apollo",))
+                worker.MOD.rename(self.base / f"retired-{clean}")
+            else:
+                return self.command(program, *args)
+
+        self.run.side_effect = remove_module
+        for clean in (True, False):
+            device = worker.Device(42)
+            device.serve(Stream(b"prepare\nload\n"))
+            device.phase = "stop"
+            device.check = Mock()
+            device.journal = Mock()
+            if clean:
+                device.request("remove")
+            else:
+                device.journal.side_effect = RuntimeError("no receipt")
+                with self.assertRaisesRegex(RuntimeError, "no receipt"):
+                    device.request("remove")
+            device.check.assert_called_once_with(stopped=True, shutdown=True)
+            device.journal.assert_called_once_with(True, True)
+            self.assertEqual(worker.RULE.exists(), not clean)
+            self.assertEqual(worker.HOLD.exists(), not clean)
+
+    def test_gate_payloads_and_no_stop_after_failure(self):
+        self.device.dev = self.dev
+        self.device.check = Mock()
+        self.device.phase = "load"
+        self.device.request("start")
+        payload = (self.dev / "mkii_strips_start").read_bytes()
+        self.assertEqual(payload, "".join(worker.PINS.values()).encode())
+        self.assertEqual(len(payload), 320)
+        self.device.request("stop")
+        self.assertEqual((self.dev / "mkii_strips_stop").read_bytes(), b"stop")
+        self.device.check.side_effect = RuntimeError("unconfirmed stop")
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            self.device.request("remove")
+        self.run.assert_not_called()
+
+    def test_revoke_after_partial_grant(self):
+        names = [self.base / name for name in ("control", "capture", "playback")]
+        self.device.nodes = dict.fromkeys(names)
+        self.device.check = Mock()
+        acl = dict.fromkeys(names, worker.PRIVATE)
+        self.device.acl = acl.__getitem__
+
+        def partial_grant(program, action, *args):
+            self.assertEqual(program, "/usr/bin/setfacl")
+            if action == "-m":
+                self.assertEqual(args, ("u:42:rw-", *names))
+                acl[names[0]] = self.device.shared
+                raise sp.CalledProcessError(1, program)
+            self.assertEqual((action, *args), ("-b", names[0]))
+            acl[names[0]] = worker.PRIVATE
+
+        self.run.side_effect = partial_grant
+        self.device.phase = "start"
+        with self.assertRaises(sp.CalledProcessError):
+            self.device.serve(Stream(b"grant\n"))
+        self.assertEqual(self.device.granted, [])
+        self.assertEqual(acl, dict.fromkeys(names, worker.PRIVATE))
+
+
+class Removal(Offline):
+    def setUp(self):
+        super().setUp()
+        self.device = d = worker.Device(42)
+        d.dev = self.pci / slot(21)
+        d.proc = self.base / "old-card"
+        d.raw = self.base / "ua_apollo4"
+        d.nodes = {self.base / n: None for n in ("control", "capture", "playback")}
+        d.started = "1.0"
+        d.phase = "revoke"
+        d.card_arrival = 9
+        d.rules = profile.isolation_rules(d.dev.name)
+        worker.RULE.parent.mkdir()
+        worker.RULE.write_bytes(d.rules)
+        d.rule_id = worker.identity(worker.RULE)
+        worker.HOLD.touch()
+        d.hold_id = worker.identity(worker.HOLD)
+        worker.MOD.mkdir()
+        d.module_id = worker.identity(worker.MOD)
+        d.params = profile.parameters(d.dev.name)
+        (worker.MOD / "parameters").mkdir()
+        for key, value in d.params.items():
+            (worker.MOD / "parameters" / key).write_text(str(value))
+        (worker.MOD / "initstate").write_text("live")
+        (worker.MOD / "refcnt").write_text("0")
+        (worker.MOD / "holders").mkdir()
+        worker.DRIVER.mkdir()
+        (worker.DRIVER / "module").symlink_to(worker.MOD)
+        self.messages = (
+            f"ua_apollo {d.dev.name}: registered as /dev/{d.raw.name}\n"
+            f"ua_apollo {d.dev.name}: ua_remove: surprise=1\n"
+        )
+        self.unloads = 0
+        self.use(patch.object(worker, "trusted"))
+        self.run = self.use(patch.object(worker, "run", side_effect=self.command))
+
+    def command(self, program, *args, timeout=None):
+        if program == "/usr/bin/journalctl":
+            self.assertEqual(timeout, 30)
+            self.assertFalse(any(arg.startswith("--grep") for arg in args))
+            return self.messages
+        if program == "/usr/bin/udevadm":
+            return "USEC_INITIALIZED=11"
+        self.assertEqual((program, *args), ("/usr/sbin/rmmod", "ua_apollo"))
+        self.unloads += 1
+        worker.DRIVER.rename(self.base / "removed-driver")
+        worker.MOD.rename(self.base / "removed-module")
+
+    def test_owner_eof_waits_for_disappearance_before_exact_detach(self):
+        self.device.proc.mkdir()
+        self.messages = self.messages.splitlines()[0]
+
+        def wait(interval):
+            self.assertEqual(self.unloads, 0)
+            if self.device.proc.exists():
+                self.run.assert_not_called()
+                self.device.proc.rmdir()
+            else:
+                self.messages += f"\nua_apollo {self.device.dev.name}: ua_remove: surprise=1"
+
+        with patch.object(worker.time, "sleep", side_effect=wait) as sleep:
+            self.device.serve(Stream(b"ping\n"))
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(self.unloads, 1)
+        self.assertFalse(worker.HOLD.exists())
+
+    def test_termination_while_orphaned_or_failed_request_leaves_driver_alone(self):
+        self.device.proc.mkdir()
+        for invalid in (b"other\n", b"sto"):
+            with self.assertRaises(RuntimeError):
+                self.device.serve(Stream(invalid))
+        with patch.object(worker.time, "sleep", side_effect=lambda _: self.device.terminate(Mock())):
+            self.device.serve(Stream(b""))
+        self.run.assert_not_called()
+        self.assertEqual(self.unloads, 0)
+        self.assertTrue(worker.HOLD.exists())
+
+    def test_owner_loss_during_failed_command_never_dispatches_detach(self):
+        self.device.gate = Mock(side_effect=ConnectionError("failed gate"))
+        with self.assertRaisesRegex(ConnectionError, "failed gate"):
+            self.device.serve(Stream(b"stop\n"))
+        self.run.assert_not_called()
+        self.assertTrue(worker.HOLD.exists())
+
+    def test_reset_after_revoke_has_same_guards_as_eof(self):
+        sock = Stream(b"")
+        sock.recv = Mock(side_effect=ConnectionResetError())
+        self.messages = self.messages.replace("surprise=1", "surprise=0")
+        with self.assertRaisesRegex(RuntimeError, "no matching physical removal"):
+            self.device.serve(sock)
+        self.assertEqual(self.unloads, 0)
+        self.assertTrue(worker.HOLD.exists())
+
+    def test_journal_timeout_never_retries_a_command(self):
+        self.run.side_effect = sp.TimeoutExpired("journalctl", 30)
+        with self.assertRaises(sp.TimeoutExpired):
+            self.device.serve(Stream(b"detach\n"))
+        self.run.assert_called_once()
+        self.assertEqual(self.run.call_args.args[0], "/usr/bin/journalctl")
+        self.assertTrue(worker.HOLD.exists())
+
+    def test_slow_session_read_can_finish_but_never_extends_marker_polling(self):
+        now = 0
+
+        def delayed(*args, **kwargs):
+            nonlocal now
+            now += 5
+            return self.command(*args, **kwargs)
+
+        self.run.side_effect = delayed
+        with patch.object(worker.time, "monotonic", side_effect=lambda: now):
+            self.device.removal_event(now + 3)
+            self.assertEqual(self.run.call_count, 1)
+            self.messages = self.messages.splitlines()[0]
+            with self.assertRaisesRegex(RuntimeError, "no matching physical removal"):
+                self.device.removal_event(now + 3)
+            self.assertEqual(self.run.call_count, 2)
+
+    def test_late_journal_markers_are_waited_for_once(self):
+        d = self.device
+        d.upstream = (slot(22),)
+        for stopped, finished, marker in (
+            (False, False, "registered as /dev/ua_apollo4"),
+            (True, False, validation.RECEIPT),
+            (True, True, "ua_remove: surprise=0"),
+        ):
+            log = f"ua_apollo {d.dev.name}: {marker}"
+            self.run.side_effect = [f"ua_apollo {slot(22)}: {marker}", log]
+            with patch.object(worker.time, "sleep") as sleep, patch.object(validation, "log_check") as check:
+                d.journal(stopped, finished)
+            sleep.assert_called_once()
+            check.assert_called_once_with(log, d.dev.name, stopped, finished, upstream=d.upstream)
+
+    def test_detach_on_replug_never_touches_registers_or_gates(self):
+        dev = endpoint(self.device.dev)
+        (dev / "enable").write_text("0")
+        self.device.request("detach")
+        self.assertEqual(self.unloads, 1)
+        self.assertEqual({p.name for p in dev.iterdir()}, {"uevent", "enable"})
+        self.assertFalse(worker.HOLD.exists())
+        self.assertFalse(worker.RULE.exists())
+
+    def test_mismatching_or_duplicate_removal_never_unloads(self):
+        good = self.messages
+        for bad in (good.replace("surprise=1", "surprise=0"), good + good,
+                    good.replace("ua_apollo4", "ua_apollo2"), good.replace(slot(21), slot(22))):
+            self.messages = bad
+            with patch.object(worker.time, "monotonic", side_effect=[0, 0, 4]), \
+                    self.assertRaisesRegex(RuntimeError, "no matching physical removal"):
+                self.device.request("detach")
+        self.assertEqual(self.unloads, 0)
+        self.assertTrue(worker.HOLD.exists())
+
+    def test_owner_loss_allows_final_descriptor_to_close_before_detach(self):
+        refs = worker.MOD / "refcnt"
+        refs.write_text("1")
+
+        def close_last_handle(_):
+            self.assertEqual(self.unloads, 0)
+            self.assertTrue(worker.HOLD.exists())
+            refs.write_text("0")
+
+        with patch.object(worker.time, "sleep", side_effect=close_last_handle) as wait:
+            self.device.serve(Stream(b""))
+        wait.assert_called_once()
+        self.assertEqual(self.unloads, 1)
+        self.assertFalse(worker.HOLD.exists())
+
+    def test_detach_rejects_busy_module_or_wrong_replacement(self):
+        (worker.MOD / "refcnt").write_text("1")
+        with patch.object(worker.time, "monotonic", side_effect=[0, 0, 3]), \
+                self.assertRaisesRegex(RuntimeError, "still in use"):
+            self.device.request("detach")
+        self.assertEqual(self.unloads, 0)
+        self.assertTrue(worker.HOLD.exists())
+        (worker.MOD / "refcnt").write_text("0")
+        dev = endpoint(self.device.dev, subsystem="1A00:0010")
+        (dev / "enable").write_text("0")
+        with self.assertRaisesRegex(RuntimeError, "unexpected PCI"):
+            self.device.request("detach")
+        self.assertEqual(self.unloads, 0)
+        self.assertTrue(worker.HOLD.exists())

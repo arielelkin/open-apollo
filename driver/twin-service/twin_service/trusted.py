@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Shared installation and worker checks. All privileged commands use fixed paths."""
+
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess as sp
+
+from .profile import FIXED, FW, HOLD, LOCK, MOD, PINS, ROOT, RULE, need
+
+STAGE_MARKER = ".open-apollo-twin"
+
+
+def run(program, *args, timeout=None):
+    return sp.run(
+        [program, *args],
+        stdin=sp.DEVNULL,
+        capture_output=True,
+        check=True,
+        timeout=timeout,
+        text=True,
+        env={"PATH": "/usr/sbin:/usr/bin", "LANG": "C"},
+    ).stdout
+
+
+def digest(path):
+    with path.open("rb") as src:
+        sha = hashlib.sha256()
+        for block in iter(lambda: src.read(65536), b""):
+            sha.update(block)
+    return sha.hexdigest()
+
+
+def trusted(path, *, directory=False):
+    """Reject symlinks, non-root ownership and writable parents."""
+    for item in (path, *path.parents):
+        st = item.lstat()
+        kind = stat.S_ISDIR if directory or item != path else stat.S_ISREG
+        need(kind(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022, f"unsafe {item}")
+
+
+@contextmanager
+def locked():
+    trusted(LOCK.parent, directory=True)
+    fd = os.open(LOCK, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        trusted(LOCK)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def clear_staging():
+    """Under the exclusive lock, recognize a complete stage from this installation."""
+    try:
+        FW.lstat()
+    except FileNotFoundError:
+        return
+    for path in (MOD, HOLD, RULE):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        raise RuntimeError(f"unresolved session at {path}")
+
+    # /lib itself may be a symlink. Neither staged directory may be one.
+    folder = FW.parent.resolve(strict=True) / FW.name
+    dsp = folder / "dsp"
+    marker = folder / STAGE_MARKER
+    entries = {dsp / (key + ".bill"): pin for key, pin in PINS.items()}
+    for path, expected in ((folder, {dsp, marker}), (dsp, set(entries))):
+        trusted(path, directory=True)
+        need(stat.S_IMODE(path.lstat().st_mode) == 0o700 and set(path.iterdir()) == expected,
+             f"unrecognized firmware staging at {folder}")
+    pin = ROOT / "ua_apollo.ko.sha256"
+    trusted(pin)
+    for path in (marker, *entries):
+        trusted(path)
+        st = path.lstat()
+        need(st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o600, "unsafe staged file")
+    owner = pin.read_bytes()
+    need(re.fullmatch(b"[a-f0-9]{64}", owner) and marker.read_bytes() == owner,
+         "unknown staging owner")
+    need(all(digest(path) == digest_pin for path, digest_pin in entries.items()),
+         "incomplete firmware staging")
+    for path in entries:
+        path.unlink()
+    dsp.rmdir()
+    marker.unlink()
+    folder.rmdir()
+
+
+def check_tools():
+    for path in (
+        "/usr/bin/getfacl", "/usr/bin/setfacl", "/usr/bin/udevadm", "/usr/bin/journalctl",
+        "/usr/sbin/modinfo", "/usr/sbin/modprobe", "/usr/sbin/insmod", "/usr/sbin/rmmod",
+    ):
+        need(Path(path).is_file() and os.access(path, os.X_OK), f"missing tool {path}")
+
+
+def check_module(path):
+    def info(field):
+        return run("/usr/sbin/modinfo", "-F", field, path).strip()
+
+    need(info("name") == "ua_apollo", "unexpected driver")
+    need(info("vermagic").partition(" ")[0] == os.uname().release, "kernel mismatch")
+    # Older modules may silently ignore unknown options, including the slot restriction.
+    names = {line.partition(":")[0] for line in info("parm").splitlines()}
+    need(FIXED.keys() <= names and "mkii_test_bdf" in names, "missing driver parameters")
+    depends = info("depends")
+    modules = depends.split(",") if depends else []
+    for name in modules:
+        need(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", name)
+             and name.replace("-", "_") != "ua_apollo", "unexpected driver dependency")
+    return modules
+
+
+def check_conflicts():
+    """Never layer this service over the generic PCI installation or legacy worker."""
+    try:
+        run("/usr/sbin/modinfo", "-n", "ua_apollo")
+    except sp.CalledProcessError as exc:
+        if exc.returncode != 1 or "Module ua_apollo not found" not in exc.stderr:
+            raise
+    else:
+        raise RuntimeError("an auto-loadable ua_apollo is already installed")
+
+    conflicts = [
+        Path("/usr/lib/open-apollo-twin"),
+        Path("/etc/modules-load.d/ua_apollo.conf"),
+        Path("/etc/modprobe.d/open-apollo-plugin-hosting.conf"),
+        FW.parent / "universal-audio",
+    ]
+    for base in ("/etc", "/run", "/usr/local/lib", "/usr/lib", "/lib"):
+        rules = Path(base) / "udev/rules.d"
+        conflicts += [rules / "70-ua-apollo-access.rules", rules / "91-ua-apollo.rules"]
+        if rules != RULE.parent:
+            conflicts.append(rules / RULE.name)
+    # The kernel also searches version-specific and update directories first.
+    updates = FW.parent / "updates"
+    release = os.uname().release
+    for folder in (updates, updates / release, FW.parent / release):
+        conflicts += [folder / "universal-audio", folder / FW.name]
+    for path in conflicts:
+        need(not os.path.lexists(path), f"conflicting installation at {path}")

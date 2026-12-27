@@ -27,10 +27,25 @@ touch "$tmp/ua-mixer-daemon.service" "$tmp/mixer-engine/ua_mixer_daemon.py"
 ln -s "$(command -v grep)" "$tmp/bin/grep"
 cp "$repo/scripts/oa-log.sh" "$tmp/scripts/"
 touch "$tmp/ua_apollo0"
-sed "s|/etc/systemd/user/|$tmp/|g; s|/dev/ua_apollo0|$tmp/ua_apollo0|g" \
+sed "s|/etc/systemd/user/|$tmp/|g; s|/dev/ua_apollo0|$tmp/ua_apollo0|g;
+     s|/usr/lib/open-apollo/twin-service|$tmp/service|g; s|/run/open-apollo-twin.active|$tmp/lease|g" \
     "$repo/scripts/install.sh" > "$tmp/scripts/install.sh"
 # shellcheck source=scripts/install.sh
 source "$tmp/scripts/install.sh"
+
+# Stop the test at the first side effect if the preflight ever regresses.
+for conflict in service lease; do
+    touch "$tmp/$conflict"
+    (
+        PATH="$tmp/bin"
+        desktop_user() { echo tester; }
+        oa_log_start() { exit 2; }
+        main --yes --skip-init --no-dkms
+    ) > "$tmp/out" && exit 1
+    grep -q 'driver/twin-service/README.md' "$tmp/out"
+    rm "$tmp/$conflict"
+done
+echo "PASS: generic installation refuses Twin service ownership before any changes"
 
 upgrade() (
     local mode=$1 restarted=""

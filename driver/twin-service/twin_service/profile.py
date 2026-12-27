@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""The desktop DUO recipe. No host inspection or device selection at import time."""
+
+from pathlib import Path
+import re
+from types import MappingProxyType
+
+ROOT = Path("/usr/lib/open-apollo/twin-service")
+SOCKET = Path("/run/open-apollo-twin.sock")
+LOCK = Path("/run/open-apollo-twin.lock")
+HOLD = Path("/run/open-apollo-twin.active")
+RULE = Path("/run/udev/rules.d/72-open-apollo-twin-isolate.rules")
+PCI = Path("/sys/bus/pci/devices")
+MOD = Path("/sys/module/ua_apollo")
+DRIVER = Path("/sys/bus/pci/drivers/ua_apollo")
+FW = Path("/lib/firmware/ua_apollo")
+MODULE = ROOT / "ua_apollo.ko"
+RATE = 48000
+PROTOCOL = "1"
+GREETING = f"ready {PROTOCOL}\n".encode("ascii")
+BDF = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
+
+
+def need(ok, why):
+    if not ok:
+        raise RuntimeError(why)
+
+
+def arrival(properties):
+    """Monotonic udev initialization time on this boot. None if ambiguous."""
+    stamps = re.findall(r"^USEC_INITIALIZED=([1-9][0-9]*)$", properties, re.M)
+    return int(stamps[0]) if len(stamps) == 1 else None
+
+
+def absent(*paths):
+    # Require readable parent directories. A broken symlink still counts as present.
+    return all(p not in p.parent.iterdir() for p in paths)
+
+
+def check_bdf(bdf):
+    need(BDF.fullmatch(bdf), "invalid PCI slot")
+
+
+def property_value(event, name):
+    prefix = name + "="
+    values = [row[len(prefix):] for row in event.splitlines() if row.startswith(prefix)]
+    need(len(values) == 1, "missing or ambiguous " + name)
+    return values[0]
+
+
+def check_endpoint(path, event):
+    check_bdf(path.name)
+    need(
+        property_value(event, "PCI_ID") == "1A00:0002"
+        and property_value(event, "PCI_SUBSYS_ID") == "1A00:000D"
+        and property_value(event, "PCI_SLOT_NAME") == path.name,
+        "unexpected PCI endpoint",
+    )
+
+
+def discover():
+    """Reject ambiguous setups, including another UA model in a different slot."""
+    selected = None
+    for path in PCI.iterdir():
+        event = (path / "uevent").read_text()
+        pci_id = property_value(event, "PCI_ID")
+        need(re.fullmatch("[0-9A-F]{4}:[0-9A-F]{4}", pci_id), "invalid PCI identity")
+        if pci_id.startswith("1A00:"):
+            need(selected is None, "multiple UA PCI devices")
+            check_endpoint(path, event)
+            selected = path
+    need(selected is not None, "no Twin MkII DUO detected")
+    return selected
+
+
+def isolation_rules(bdf):
+    check_bdf(bdf)
+    return (
+        f'SUBSYSTEM=="sound", KERNELS=="{bdf}", ENV{{ACP_IGNORE}}="1", '
+        'ENV{PULSE_IGNORE}="1", TAG-="uaccess", MODE:="0600", OWNER:="root"\n'
+        f'KERNEL=="ua_apollo[0-9]*", KERNELS=="{bdf}", TAG-="uaccess", '
+        'MODE:="0600", OWNER:="root"\n'
+    ).encode()
+
+
+# The gate takes five digests in this order, independent of the order in
+# oa-assets/data/firmware-pins.json. The offline test verifies every pin.
+PINS = MappingProxyType(
+    {
+        "0eb": "2b879e0824970650f4ae0de110bb4bdb22897d0833d85156dd36f51986c15ea7",
+        "0da": "37cd9c2df53ec742d61353437ad7f7212633e27801f1cf1f57e3818cbe47dd06",
+        "0a5": "1fe90428f88b7f8c0a35b01ea0cfca3937d4b365b7c6ef427d24cfee65ee6c81",
+        "0c2": "ad0946b371df47c9a7d459c7b5b288d58aad9690b6a9a39a6c5895ac36720a2f",
+        "12b": "ff60952444ae492aa1a8b85dae686ad8445b9971260174202ad1ce13c73ba02d",
+    }
+)
+
+FIXED = MappingProxyType(
+    {
+        "dsp_status_check": 2,
+        "dma_per_dsp": "Y",
+        "dma64_audio": "N",
+        "kext_connect": "Y",
+        "io_map": 1,
+        "no_plugins": "Y",
+        "input_strips": "Y",
+        "input_strips_dsp": 1,
+        "input_strips_mask": 3,
+        "input_strips_inputs": 0,
+        "input_strips_virtual": 0,
+        "input_strips_route": 131071,
+        "input_strips_form": 1,
+        "input_strips_params": 1,
+        "input_strips_steps": 0,
+        "input_strips_phantom": "N",
+        "plugin_host": "N",
+        "mixer_fw_stage": "N",
+        "pcie_tuning": "N",
+        "full_shutdown": "N",
+        "warm_dma_reset": "N",
+        "warm_only": "N",
+        "dsp_ready_wait": 1,
+        "rate_ack_real": "Y",
+        "mkii_duplex": "Y",
+        "mkii_capture_once": "N",
+        "capture_slot_trace": "N",
+        "post_start_clock": "Y",
+        "rate_change": 0,
+        "ax_control_ext": "N",
+        "period_irq": "N",
+        "mkii_panel_test": "N",
+        "mkii_monitor_test": "N",
+        "mkii_controls": 1,
+        "mixer_mailbox": "Y",
+        "pcm_live_start": "Y",
+    }
+)
+
+
+def parameters(bdf):
+    check_bdf(bdf)
+    return MappingProxyType({**FIXED, "mkii_test_bdf": bdf})
