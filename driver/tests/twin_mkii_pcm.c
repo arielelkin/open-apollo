@@ -521,6 +521,18 @@ int main(int argc, char **argv)
 		assert(!copy(&play, 0, 1, 0) && !bus[0][0]);
 		assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
 		assert(ua_pcm_pointer(&play) == 17);
+		/* ALSA may ask for either position between hrtimer ticks. A
+		 * failed read must never look like the last frame of the ring.
+		 */
+		assert(!a->irq_subs);
+		sample_pos = N - 1;
+		assert(ua_pcm_pointer(&rec) == N - 1);
+		assert(ua_pcm_pointer(&play) == N - 1);
+		sample_pos = UINT32_MAX;
+		assert(ua_pcm_pointer(&rec) == SNDRV_PCM_POS_XRUN);
+		assert(ua_pcm_pointer(&play) == SNDRV_PCM_POS_XRUN);
+		assert(xrun_stops == 3);
+		sample_pos = N + 17;
 		assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
 		drain();
 		assert(!bus[0][0]);
@@ -626,6 +638,9 @@ int main(int argc, char **argv)
 	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
 	assert(!copy(&play, 0, 1, 0) && bus[0][0]);
 	atomic_store(&ua.shutdown, 1);
+	unsigned int reads_before_shutdown = reg_reads;
+	assert(ua_pcm_pointer(&play) == SNDRV_PCM_POS_XRUN);
+	assert(reg_reads == reads_before_shutdown);
 	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
 	assert(!ua_pcm_hw_free(&play) && bus[0][0] && !a->dma_sem && !ua.lock);
 	assert(!a->mkii_silence_work.pending);

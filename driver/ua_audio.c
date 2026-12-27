@@ -7135,12 +7135,13 @@ static snd_pcm_uframes_t ua_pcm_pointer(struct snd_pcm_substream *sub)
 	sp = ua_read(ua, UA_REG_AX_SAMPLE_POS);
 
 	/*
-	 * An IRQ-served stream has no 1 ms poll to notice a dead link or a
-	 * transport stopped or restarted under it: report the XRUN here.
-	 * Called under the stream lock, so the owner bit is stable.
+	 * This read can fail between hrtimer polls, including during
+	 * removal. Reject all ones before the modulo turns it into the
+	 * last frame in the ring. An IRQ-served stream also needs the
+	 * transport check here. The stream lock stabilizes the owner bit.
 	 */
-	if (test_bit(dir, &audio->irq_subs) &&
-	    (sp == 0xFFFFFFFF || ua_period_irq_stale(audio, dir))) {
+	if (sp == 0xFFFFFFFF ||
+	    (test_bit(dir, &audio->irq_subs) && ua_period_irq_stale(audio, dir))) {
 		ua_err_count(ua, UA_ERR_XRUN_STOP);
 		return SNDRV_PCM_POS_XRUN;
 	}
