@@ -42,7 +42,7 @@ static bool ua_mkii_desktop_eligible(struct ua_device *ua, enum ua_mkii_panel_sc
 	if (mkii_controls != 1 || ua->mkii_monitor.invalid || !ua->mkii_prepared ||
 	    !ua->mixer_ready || !ua->mixer_rb_seen || READ_ONCE(ua->audio.dsp_service_count) < 5 ||
 	    ua->mkii_pcm_open != (BIT(SNDRV_PCM_STREAM_CAPTURE) | BIT(SNDRV_PCM_STREAM_PLAYBACK)) ||
-	    !ua_mkii_panel_allowed(ua, scope))
+	    !ua_mkii_panel_eligible(ua, scope))
 		return false;
 	if (scope == UA_MKII_LINE &&
 	    (!ua->mkii_test || !ua_mkii_duplex || !ua_mkii_layout_ready(ua, false) ||
@@ -98,13 +98,15 @@ static void ua_mkii_line_reset(struct ua_mkii_monitor_state *s)
 	s->line_ceiling[0] = s->line_ceiling[1] = 0;
 }
 
-/* The first eligible readback establishes both bounds. Only a physical
- * change to that channel replaces its bound. Verification commits s->gain
- * before clearing busy, so a software step never looks like a knob turn.
+/* Learn limits only at parked outputs. During playback a physical gain
+ * change discards that input's limit until we park again. Verification
+ * commits s->gain before clearing busy, so a software step never looks
+ * like a knob turn.
  */
 static void ua_mkii_line_observe(struct ua_device *ua)
 {
 	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
+	bool parked = ua_mkii_line_parked(ua->mixer_rb_data[2]);
 	unsigned int i;
 
 	if (!ua_mkii_desktop_eligible(ua, UA_MKII_LINE)) {
@@ -115,13 +117,13 @@ static void ua_mkii_line_observe(struct ua_device *ua)
 		ua_mkii_line_reset(s);
 	if (s->busy)
 		return;
-	if (!s->line_ceiling[0])
+	if (parked && (!s->line_ceiling[0] || !s->line_ceiling[1]))
 		s->changed = ua->mixer_rb_generation;
 	for (i = 0; i < 2; i++) {
 		u32 code = UA_RB_PREAMP_GAINC(ua->mixer_rb_data[3], i);
 
 		if (!s->line_ceiling[i] || code != UA_RB_PREAMP_GAINC(s->gain, i))
-			s->line_ceiling[i] = ua_preamp_gain_db_from_code(code);
+			s->line_ceiling[i] = parked ? ua_preamp_gain_db_from_code(code) : 0;
 	}
 }
 
@@ -134,7 +136,8 @@ static bool ua_mkii_line_ready(struct ua_device *ua)
 
 	if (!ua_mkii_monitor_fresh(ua) || !ua_mkii_desktop_eligible(ua, UA_MKII_LINE))
 		ua_mkii_line_reset(s);
-	return s->line_ceiling[0] && s->line_ceiling[1];
+	return s->line_ceiling[0] && s->line_ceiling[1] &&
+		ua_mkii_line_parked(ua->mixer_rb_data[2]);
 }
 
 /* Desktop-only proc row. Keep the attended bench format unchanged. */

@@ -66,6 +66,11 @@ static bool ua_mkii_parked(u32 mon)
 		!UA_RB_MON_DIM(mon) && !UA_RB_MON_MONO(mon);
 }
 
+static bool ua_mkii_line_parked(u32 mon)
+{
+	return ua_mkii_parked(mon) && !UA_RB_HP1_VOLUME(mon);
+}
+
 /* During playback the bench has one fixed MON checkpoint. The desktop
  * also requires an observed unmute at zero and the current restore limit.
  */
@@ -93,10 +98,10 @@ static bool ua_mkii_link_matched(const u32 *rb)
 		UA_RB_PREAMP_PHASE(f, 0) == UA_RB_PREAMP_PHASE(f, 1);
 }
 
-/* Cached observations only. Never change focus or compensate for a
- * physical switch by altering another setting.
+/* Cached observations only. LINE limits may survive a change of output
+ * volume. Commands still require both outputs parked, checked below.
  */
-static bool ua_mkii_panel_allowed(struct ua_device *ua, enum ua_mkii_panel_scope scope)
+static bool ua_mkii_panel_eligible(struct ua_device *ua, enum ua_mkii_panel_scope scope)
 {
 	const u32 *rb = ua->mixer_rb_data;
 	bool bench = scope == UA_MKII_BENCH_INPUT;
@@ -115,10 +120,15 @@ static bool ua_mkii_panel_allowed(struct ua_device *ua, enum ua_mkii_panel_scope
 	if (!mkii_controls && (UA_RB_MON_DIM(rb[2]) || UA_RB_MON_MONO(rb[2])))
 		return false;
 	if (input || hp) {
-		if (!mkii_controls || (input && (mkii_controls != (bench ? 2 : 1) ||
-						UA_RB_HP1_VOLUME(rb[2]))) ||
-		    (!ua_mkii_parked(rb[2]) && !(hp && ua_mkii_hp_live(ua, rb[2]))) ||
-		    ua_strips_mkii_monitor(ua))
+		if (!mkii_controls || ua_strips_mkii_monitor(ua))
+			return false;
+		if (bench && (mkii_controls != 2 || !ua_mkii_line_parked(rb[2])))
+			return false;
+		if (hp && !ua_mkii_parked(rb[2]) && !ua_mkii_hp_live(ua, rb[2]))
+			return false;
+		if (scope == UA_MKII_LINE &&
+		    (mkii_controls != 1 || UA_RB_MON_VOLUME(rb[2]) > 148 ||
+		     UA_RB_MON_DIM(rb[2]) || UA_RB_MON_MONO(rb[2])))
 			return false;
 	}
 	for (i = 0; i < 2; i++) {
@@ -144,6 +154,12 @@ static bool ua_mkii_panel_allowed(struct ua_device *ua, enum ua_mkii_panel_scope
 	if (UA_RB_PREAMP_LINK(rb[0], 0))
 		return ua_mkii_link_matched(rb);
 	return UA_RB_PREAMP_MICLINE(rb[0], 0) || UA_RB_PREAMP_MICLINE(rb[0], 1);
+}
+
+static bool ua_mkii_panel_allowed(struct ua_device *ua, enum ua_mkii_panel_scope scope)
+{
+	return (scope != UA_MKII_LINE || ua_mkii_line_parked(ua->mixer_rb_data[2])) &&
+		ua_mkii_panel_eligible(ua, scope);
 }
 
 /* ua->lock held. Never infer acknowledgement from the write cache. */

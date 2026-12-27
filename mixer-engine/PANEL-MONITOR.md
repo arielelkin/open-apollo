@@ -161,6 +161,10 @@ software ceiling and stop audio. Do not rely on the app to limit it.
   1 dB step, `input 2 hpf on` or `input 2 phase off`. Each gain can
   return to its physically observed setting. The `line1maxN` and
   `line2maxN` tags report those limits in dB. They are read-only.
+  They disappear when adjusting output levels and return at muted MON
+  minimum with HP at minimum. Turning a gain on the device replaces that
+  input's limit. Sends, effects and a loss of input eligibility or fresh
+  readings reset both limits.
 - Mode 2 adds recorder checks at muted minimum with both sends off.
   These include DIM and MONO at zero, `input 1 gain 38`, `input 2 hpf on`
   and `input 2 phase off`. Gain moves by 1 dB per change within 10–47 dB.

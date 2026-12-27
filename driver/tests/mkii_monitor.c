@@ -454,6 +454,80 @@ static void check_line(unsigned int first, unsigned int second)
 	mutex_unlock(&unit.lock);
 }
 
+static void desktop_line_after_playback(void)
+{
+	u32 *rb = unit.mixer_rb_data;
+	s64 stale[] = { UA_MKII_GAIN1, 11, 0, 0 };
+
+	/* Lower an input in Console, play music, then return to the mixer.
+	 * Output adjustments must not silently turn 10 dB into a fixed gain.
+	 */
+	runtime(1);
+	rb[3] = 2 | (31 << 6);
+	bench_hp(0);
+	check_line(11, 40);
+	assert(!change(UA_MKII_GAIN1, 10) && !change(UA_MKII_GAIN2, 39));
+	stale[2] = unit.mixer_rb_generation;
+	assert(!change(UA_MKII_MUTE, 0) && !change(UA_MKII_LEVEL, 12));
+	check_line(0, 0);
+	assert(change(UA_MKII_GAIN1, 11) && change(UA_MKII_HPF2, 1));
+	assert(!change(UA_MKII_MUTE, 1) && !change(UA_MKII_LEVEL, 0));
+	check_line(11, 40);
+	bench_hp(24);
+	check_line(0, 0);
+	assert(change(UA_MKII_GAIN2, 40) && change(UA_MKII_PHASE1, 1));
+	bench_hp(0);
+	check_line(11, 40);
+	stale[3] = now + NSEC_PER_SEC;
+	assert(ua_mkii_control_request(&unit, stale) == -ESTALE);
+	assert(!change(UA_MKII_GAIN1, 11) && change(UA_MKII_GAIN1, 12) == -ERANGE);
+
+	/* A physical gain change during playback replaces just that limit.
+	 * Freshness and input eligibility still take precedence over recall.
+	 */
+	assert(!change(UA_MKII_GAIN1, 10));
+	bench_hp(24);
+	rb[3] -= 1 << 6;
+	readback();
+	check_line(0, 0);
+	assert(unit.mkii_monitor.line_ceiling[0] == 11 && !unit.mkii_monitor.line_ceiling[1]);
+	bench_hp(0);
+	check_line(11, 38);
+	assert(change(UA_MKII_GAIN2, 39) == -ERANGE);
+	bench_hp(24);
+	now += 200 * NSEC_PER_MSEC;
+	check_line(0, 0);
+	bench_hp(0);
+	check_line(10, 38);
+	assert(change(UA_MKII_GAIN1, 11) == -ERANGE);
+
+	/* A physical excursion back to the same value still expires the
+	 * earlier restore limit. An effect or owner change revokes both.
+	 */
+	for (int i = 0; i < 3; i++) {
+		runtime(1);
+		bench_hp(0);
+		assert(!change(UA_MKII_GAIN1, 38) && !change(UA_MKII_GAIN2, 39));
+		bench_hp(24);
+		if (!i)
+			rb[3]--;
+		else if (i == 1)
+			rb[2] |= BIT(17);
+		else
+			unit.audio.preamp[1].custom = true;
+		readback();
+		if (!i)
+			rb[3]++;
+		rb[2] &= ~BIT(17);
+		unit.audio.preamp[1].custom = false;
+		readback();
+		assert(!unit.mkii_monitor.line_ceiling[0]);
+		bench_hp(0);
+		check_line(38, i ? 39 : 40);
+		assert(change(UA_MKII_GAIN1, 39) == -ERANGE);
+	}
+}
+
 static void desktop_line(void)
 {
 	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
@@ -1518,6 +1592,7 @@ int main(void)
 	DENY(wr = rd = unit.mixer_seq_wr = U32_MAX - 2);
 	controls();
 	desktop_line();
+	desktop_line_after_playback();
 	desktop_selection();
 	bench_inputs();
 	bench_mic_gain();

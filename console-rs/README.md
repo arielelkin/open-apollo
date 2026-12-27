@@ -102,7 +102,12 @@ For LINE controls mute MON at minimum, set HP to minimum
 and turn off both sends, DIM and MONO. On two unlinked LINE inputs
 with gains between 10 and 47 dB, a desktop owner can offer low cut,
 polarity and 1 dB gain steps. Each **Max** caption shows the upper
-limit established on the physical panel for that channel.
+limit established on the physical panel for that channel. Lowering a
+gain in Console, adjusting MON or HP and then parking both outputs again
+preserves the limit. Turning a gain on the Twin sets a new limit for that
+input. Sends, effects, raising MON above −22 dB or a loss of input
+eligibility or fresh readings reset both limits. A failed operation
+also clears them once the driver has begun the change.
 
 In the bench session keep the physical knob on MON. The owner can offer
 headphone adjustment with MON muted at minimum or playing stereo at
