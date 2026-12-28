@@ -2,7 +2,7 @@
 
 The opt-in driver profile targets one cold Twin MkII DUO on native Thunderbolt 2, internal 48 kHz, S/PDIF layout, firmware 0x090f8d84 and FPGA 0x9c0c852b. It registers an ALSA PCM with 16 inputs and 10 outputs. It needs no desktop service, mixer daemon, GUI or licensed effect. Two DSP input strips are required for live analog recording. The target must already enumerate with the expected PCI identity.
 
-The integration build has run on hardware. The isolated profile and revised PCM START path here have software coverage. They still need an attended analog check. Keep speakers and headphones disconnected for that check. Other DSP counts, firmware, adapter paths, rates, digital modes and suspend are outside this profile.
+The [hardware check](#hardware-check) exercised capture-first duplex on one DUO with 512-frame periods and an 8192-frame buffer. Keep speakers and headphones disconnected during bring-up. Other DSP counts, firmware, adapter paths, rates, digital modes and suspend are outside this profile.
 
 ## Basis for the profile
 
@@ -17,9 +17,21 @@ One DUO on a native TB2 Mac running Linux 7.0.0-56 supplied these observations. 
 | Transport | `DMA_CTRL` goes from 1 to 7, `AX_CONTROL` from arm 1 to start `0x0f`. The second stream joins the existing transport. Capture slots 0/1 carry analog inputs and 26/27 carry internal MON. Playback slots 0/1 feed MON. |
 | Release | Two strip stops and five module releases consumed on DSP 1. No warm reuse. |
 
-An earlier six-second LINE capture separated 997 and 1499 Hz on channels 0 and 1 at −25.3 and −23.1 dBFS. The opposite tone was below −106 dBFS. With both open orders, two 120-second runs overlapped for 116 seconds each. Both period counters advanced with no fallbacks. The recordings contained 11,328,000 frames in total. Later tests used a separate recorder on MON L/R.
+Earlier integration builds produced a six-second LINE capture separating 997 and 1499 Hz on channels 0 and 1 at −25.3 and −23.1 dBFS. The opposite tone was below −106 dBFS. Two 120-second runs tested both open orders with 116 seconds of overlap each. Both period counters advanced with no fallbacks. The recordings contained 11,328,000 frames in total.
 
-The shared transport can move while one client is still preparing. The updated callback keeps queued playback in host memory until START, maps both directions from their own start positions and silences stopped playback. The playback worker budgets 48 frames for the first copy and eight more for fetch lead, keeping a 64-frame arc clear until it can publish the tail. Those margins await physical validation. End-to-end latency has yet to be measured. A missed window reports an XRUN. The host fixtures in `driver/tests/test_twin_mkii_{duplex,stop}.py` exercise starts, wrap, deadlines and cancellation.
+The shared transport can move while one client is still preparing. The callback keeps queued playback in host memory until START, maps both directions from their own start positions and silences stopped playback. The playback worker budgets 48 frames for the first copy and eight more for fetch lead, keeping a 64-frame arc clear until it can publish the tail. A missed window reports an XRUN. The host fixtures in `driver/tests/test_twin_mkii_{duplex,stop}.py` exercise starts, wrap, deadlines and cancellation.
+
+## Hardware check
+
+The test module used the driver sources at `b071dd2`, which adds panel freshness checks and guards for an optional idle clock change. The DUO locked at 48 kHz on attachment, so the clock change itself still has only host coverage in this series. The earlier revision `61ce2dd` uses the same PCM transport logic and lacks the additional readiness and clock checks. It passed 193 host tests and had no separate hardware run.
+
+Capture ran while playback was prepared, cancelled, started and stopped. LINE 1 and 2 retained distinct 997 Hz and 1499 Hz tones throughout the 13.26-second test interval. The internal MON channels and a Zoom H5 on MON L/R agreed on the stereo markers.
+
+- Cancelling a full 8192-frame prefill before START produced no marker.
+- Immediate starts and a start after a one-second hold preserved the first marker on each side. Internal MON matched from stimulus frame zero.
+- DROP with over 7000 frames queued at the preceding delay query produced no sustained marker continuation. Playback restarted with the new marker. The driver reported zero XRUN stops, two strip stops and five module releases.
+
+The H5 had different input trims and captured short decays after DROP. The recordings showed the expected marker order and continuity in this run. The test used a single buffer configuration and opened capture first. Playback-first operation on this build, absolute latency, analog gain matching, the 48-frame copy and eight-frame fetch margins and missed-window handling remain unverified on hardware.
 
 ## Build and test
 
