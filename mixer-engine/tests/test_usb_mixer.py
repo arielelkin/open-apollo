@@ -234,9 +234,11 @@ def _c_mask(expr):
 
 
 def test_monitor_mapping_matches_driver_source():
-    """Every explicit case of ua_monitor_set_param: same setting and mask."""
+    """The monitor setter uses the shared encoder. Check its settings and masks."""
     src = (DRIVER / "ua_core.c").read_text()
-    body = src[src.index("ua_monitor_set_param(struct ua_device *ua"):]
+    setter = src.split("ua_monitor_set_param(struct ua_device *ua", 1)[1].split("\n}\n", 1)[0]
+    assert "ua_monitor_setting(ua, ch_idx, param_id, value," in setter
+    body = src[src.index("ua_monitor_setting(struct ua_device *ua"):]
     body = body[:body.index("\n}\n")]
     resolve = _c_defines()
     checked = 0

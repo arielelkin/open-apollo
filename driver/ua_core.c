@@ -82,6 +82,10 @@ module_param(mkii_duplex_bdf, charp, 0444);
 MODULE_PARM_DESC(mkii_duplex_bdf,
 		 "Cold Twin MkII DUO PCI address (domain:bus:slot.func) for exclusive 48 kHz duplex");
 
+static unsigned int mkii_controls;
+module_param(mkii_controls, uint, 0444);
+MODULE_PARM_DESC(mkii_controls, "Twin MkII DUO duplex panel requests (0 off, 3 monitor and direct sends)");
+
 static bool full_shutdown;
 module_param(full_shutdown, bool, 0444);
 MODULE_PARM_DESC(full_shutdown,
@@ -1462,31 +1466,15 @@ int ua_mixer_write_setting_locked(struct ua_device *ua,
 	return 0;
 }
 
-/**
- * ua_mixer_flush_settings - Write all 38 settings + single SEQ bump
- * @ua: device (caller must hold ua->lock)
- *
- * Called from the DSP service loop at 10 Hz.  Matches the kext's
- * _flushCachedSettings which is called from GetReadback at ~33Hz.
- *
- * With mixer_mailbox (the default) each changed setting is written
- * once and then cleared to zeros on the next flush, as the kext's
- * _writeSetting does; mixer_mailbox=0 keeps the old persistent val/mask
- * behaviour, which left the PAD/48V/Mic-Line relays dead.
+/* Caller holds ua->lock and checked SEQ_RD. Only posted writes here
+ * so the Twin can exclude PCM STOP without holding a spinlock over reads.
  */
-void ua_mixer_flush_settings(struct ua_device *ua)
+static void ua_mixer_flush_idle(struct ua_device *ua, u32 seq_rd)
 {
-	u32 seq_rd, word_a, word_b, reg;
+	bool mailbox = (ua->mkii_duplex && mkii_controls) || READ_ONCE(mixer_mailbox);
+	u32 word_a, word_b, reg;
 	u64 zero_next = 0;
 	int i;
-
-	if (!ua->mixer_ready || !ua->mixer_dirty)
-		return;
-
-	/* Check DSP idle: SEQ_RD must match our cached SEQ_WR */
-	seq_rd = ua_read(ua, UA_REG_MIXER_SEQ_RD);
-	if (seq_rd != ua->mixer_seq_wr)
-		return;  /* DSP still processing previous batch */
 
 	/*
 	 * Write the changed settings to SRAM, then one SEQ_WR bump.
@@ -1512,7 +1500,7 @@ void ua_mixer_flush_settings(struct ua_device *ua)
 		 * clear those defaults, breaking DSP module configuration
 		 * (e.g., monitor processing depends on preset defaults).
 		 */
-		if (mixer_mailbox && !ua->mixer_mask[i] &&
+		if (mailbox && !ua->mixer_mask[i] &&
 		    (ua->mixer_zero_pending & BIT_ULL(i))) {
 			/* mixer_mailbox: the one zero pass after a write */
 			reg = ua_mixer_setting_reg(i);
@@ -1529,7 +1517,7 @@ void ua_mixer_flush_settings(struct ua_device *ua)
 			 ((ua->mixer_val[i] >> 16) & 0xFFFF);
 		ua_write(ua, reg, word_a);
 		ua_write(ua, reg + 4, word_b);
-		if (mixer_mailbox) {
+		if (mailbox) {
 			ua->mixer_mask[i] = 0;
 			zero_next |= BIT_ULL(i);
 		}
@@ -1544,6 +1532,32 @@ void ua_mixer_flush_settings(struct ua_device *ua)
 	dev_dbg(&ua->pdev->dev,
 		"mixer_flush: SEQ_WR=%u (SEQ_RD was %u)\n",
 		ua->mixer_seq_wr, seq_rd);
+}
+
+/**
+ * ua_mixer_flush_settings - Write all 38 settings + single SEQ bump
+ * @ua: device (caller must hold ua->lock)
+ *
+ * Called from the DSP service loop at 10 Hz.  Matches the kext's
+ * _flushCachedSettings which is called from GetReadback at ~33Hz.
+ *
+ * With mixer_mailbox (the default) each changed setting is written
+ * once and then cleared to zeros on the next flush, as the kext's
+ * _writeSetting does; mixer_mailbox=0 keeps the old persistent val/mask
+ * behaviour, which left the PAD/48V/Mic-Line relays dead.
+ */
+void ua_mixer_flush_settings(struct ua_device *ua)
+{
+	u32 seq_rd;
+
+	if (!ua->mixer_ready || !ua->mixer_dirty)
+		return;
+
+	/* Check DSP idle: SEQ_RD must match our cached SEQ_WR */
+	seq_rd = ua_read(ua, UA_REG_MIXER_SEQ_RD);
+	if (seq_rd != ua->mixer_seq_wr)
+		return;  /* DSP still processing previous batch */
+	ua_mixer_flush_idle(ua, seq_rd);
 }
 
 static int ua_mixer_read_setting_locked(struct ua_device *ua,
@@ -1964,7 +1978,7 @@ static bool ua_other_field_lookup(u32 param, u32 value, unsigned int *setting,
 }
 
 /*
- * ua_monitor_set_param - Set a monitor parameter via DSP mixer settings
+ * ua_monitor_setting - Encode a monitor parameter without staging a write
  * @ua: device
  * @ch_idx: monitor channel index (from IOKit captures)
  * @param_id: monitor parameter ID (UA_MON_PARAM_*)
@@ -1979,11 +1993,12 @@ static bool ua_other_field_lookup(u32 param, u32 value, unsigned int *setting,
  * (UAD2System.kext v11.8.1, arm64e).  See the complete mapping in
  * plans/reports/hardware-re-260321-1301-setotherparam-setting-map.md
  *
- * Must be called with ua->lock held.
+ * With ua->lock held, return 1 for a setting, 0 for an accepted
+ * parameter without a write, or a negative error.
  */
-UA_GCC_OPTIMIZE("Os") int
-ua_monitor_set_param(struct ua_device *ua, unsigned int ch_idx,
-		     u32 param_id, u32 value)
+static UA_GCC_OPTIMIZE("Os") int
+ua_monitor_setting(struct ua_device *ua, unsigned int ch_idx, u32 param_id, u32 value,
+		   unsigned int *index, u32 *mask, u32 *encoded)
 {
 	unsigned int setting_idx;
 	u32 hw_val, hw_mask;
@@ -2456,6 +2471,25 @@ ua_monitor_set_param(struct ua_device *ua, unsigned int ch_idx,
 			param_id, ch_idx, value);
 		return 0;
 	}
+
+	*index = setting_idx;
+	*mask = hw_mask;
+	*encoded = hw_val;
+	return 1;
+}
+
+/* Called with ua->lock held. Only mapped parameters enter the write cache. */
+UA_GCC_OPTIMIZE("Os") int
+ua_monitor_set_param(struct ua_device *ua, unsigned int ch_idx,
+		     u32 param_id, u32 value)
+{
+	unsigned int setting_idx;
+	u32 hw_val, hw_mask;
+	int ret;
+
+	ret = ua_monitor_setting(ua, ch_idx, param_id, value, &setting_idx, &hw_mask, &hw_val);
+	if (ret <= 0)
+		return ret;
 
 	dev_dbg(&ua->pdev->dev,
 		"monitor->mixer: setting[%u] val=0x%08x mask=0x%08x "
@@ -4795,6 +4829,48 @@ static bool ua_mkii_link_ready(struct ua_device *ua)
 	return !ua_mkii_link_failure(ua);
 }
 
+#include "ua_mkii_controls.h"
+
+static int ua_mkii_control_info(struct snd_kcontrol *control, struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_INTEGER64;
+	info->count = 4;
+	info->value.integer64.min = 0;
+	info->value.integer64.max = S64_MAX;
+	info->value.integer64.step = 1;
+	return 0;
+}
+
+static int ua_mkii_control_put(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	struct ua_device *ua = snd_kcontrol_chip(control);
+	int ret;
+
+	/* Share the chardev removal barrier. Removal must wait out both
+	 * DSP ring acknowledgement and the consecutive readback checks.
+	 */
+	if (!down_read_trylock(&ua->ioctl_sem))
+		return -EBUSY;
+	ret = ua->removed ? -ENODEV : ua_mkii_control_request(ua, value->value.integer64.value);
+	up_read(&ua->ioctl_sem);
+	return ret ? ret : 1;
+}
+
+int ua_mkii_controls_init(struct ua_device *ua)
+{
+	static const struct snd_kcontrol_new control = {
+		.iface = SNDRV_CTL_ELEM_IFACE_CARD,
+		.name = "Twin MkII Panel Request",
+		.access = SNDRV_CTL_ELEM_ACCESS_WRITE | SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+		.info = ua_mkii_control_info,
+		.put = ua_mkii_control_put,
+	};
+
+	if (!ua->mkii_duplex || mkii_controls != 3)
+		return 0;
+	return snd_ctl_add(ua->audio.card, snd_ctl_new1(&control, ua));
+}
+
 static bool ua_mkii_payload_ready(struct ua_device *ua)
 {
 	return time_before(jiffies, ua->host->payload_until) && ua_mkii_link_ready(ua);
@@ -5838,6 +5914,8 @@ static int __init ua_init(void)
 {
 	int ret;
 
+	if (mkii_controls && (mkii_controls != 3 || !mkii_duplex_bdf || !mixer_mailbox))
+		return -EINVAL;
 	if (mkii_duplex_bdf) {
 		if (!ua_mkii_audio_options_ok()) {
 			pr_err(DRIVER_NAME ": Twin MkII needs mapped I/O and default audio and PCI settings\n");

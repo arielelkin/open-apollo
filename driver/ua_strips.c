@@ -1079,11 +1079,12 @@ bool ua_strips_live(struct ua_device *ua)
 	return st && st->state == UA_STRIPS_LIVE;
 }
 
-/* A live pass proves both command rings drained. Check that the retained
- * routing state still has both analog control-room sends off.
+/* The initial pass and each update must drain both command rings.
+ * Report verified command state only, never infer it from the cache.
  */
 int ua_strips_mkii_monitor(struct ua_device *ua)
 {
+	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
 	struct ua_plugin_host *h = ua->host;
 	struct ua_strips *st = h ? h->strips : NULL;
 	unsigned int i;
@@ -1091,18 +1092,22 @@ int ua_strips_mkii_monitor(struct ua_device *ua)
 	lockdep_assert_held(&ua->lock);
 	if (!ua->mkii_duplex || !st || !ua->dsps_connected ||
 	    st->state != UA_STRIPS_LIVE || st->epoch != h->epoch ||
-	    st->n_mic != 2 || st->n != 2)
+	    st->n_mic != 2 || st->n != 2 || s->direct_failed ||
+	    s->direct_mask > 3 || atomic_read(&ua->shutdown))
 		return -ENODATA;
+	if (s->direct_busy)
+		return -EINPROGRESS;
 	for (i = 0; i < 2; i++) {
 		const struct ua_strip *strip = &st->strip[i];
+		u32 gain = s->direct_mask & BIT(i) ? UA_MKII_CENTER_GAIN : 0;
 
 		if (!ua_plugin_dsp_admitted(ua, i) ||
 		    strip->kind != UA_STRIP_KIND_MIC || strip->input != i ||
 		    strip->synch != i || strip->state != UA_STRIP_LIVE ||
-		    !ua_dsp_cr_matches(ua, strip->synch, 0))
+		    !ua_dsp_cr_matches(ua, strip->synch, gain))
 			return -ENODATA;
 	}
-	return 0;
+	return s->direct_mask;
 }
 
 /*

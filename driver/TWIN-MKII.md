@@ -143,6 +143,34 @@ aplay -D "hw:${N:?},0" -t raw -f S32_LE -r 48000 -c 10 --buffer-size=8192 --peri
 
 Use the same interleaved settings in an application. For the LINE setup, capture channels 0/1 carry LINE 1/2 and playback 0/1 feed MON L/R. Keep other outputs silent and software monitoring off. During overlap check both hrtimer elapsed counters advance in `period_irq`, transport 1 and transport_gen 1. This exercise checks streaming only.
 
+## Optional duplex mixer controls
+
+The default profile exposes no write controls. Adding `mkii_controls=3`
+at load enables one volatile ALSA CARD request on the original duplex
+run. Leave it disabled for standalone PCM tests. The earlier integration
+build demonstrated the operations below. The reduced controller still
+needs hardware validation.
+
+| Request | Command and confirmation |
+| --- | --- |
+| MON and HP levels | Use the shared monitor encoder for setting 2, respectively bits 0–7 and 8–15. Each level runs from 0 to 192 in half-dB steps. |
+| MON mute | Write only the mute mask in setting 2, leaving mono untouched. The integration build played through HP while MON was muted. |
+| Input 1 and 2 sends | Set both parameter 0 weights on each strip owner and DSP 0 to zero or `0x3f3504f3` (center). The H5 recorded separate and combined LINE signals while ALSA capture remained available with sends off. |
+
+The write-only tuple carries operation, absolute value, panel generation
+and a CLOCK_BOOTTIME deadline in nanoseconds. The driver requires an
+unchanged newer page before publishing a mailbox edit or enabling a send.
+After the mailbox clears, three new pages must confirm the addressed
+field. Send receipts check DSP queue consumption and the driver's cached
+weights. Only a separate recording can verify the physical output.
+
+Opening PCM with the sends off follows the panel's input choices. It
+does not change source or phantom power. New direct sends also require
+link, phantom and Hi-Z off. End the controller while both streams are
+still running and verify sends off. An ambiguous write, clock change or
+stopped stream ends control access and can leave a send active. In that
+case isolate outputs and preserve the session for supervised recovery.
+
 ## Close and remove
 
 Let both clients finish normally. Prevent reopening, revoke the temporary ACLs and confirm both handles closed, owners idle, transport 0 and refcnt 0. Repeat all live checks including sends off and clean logs. As administrator issue `printf '%s' stop > "${dev:?}/mkii_strips_stop"` once. Require success and the target's ordered kernel messages `queued 2 stops and 5 releases (manual stop)` then `DSP 1 teardown consumed: 2 stops, 5 releases since probe`.

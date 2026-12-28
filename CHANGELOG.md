@@ -15,6 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The [mixer panel observer](mixer-engine/PANEL.md) can publish the selected
   Twin MkII DUO's cached controls and digital meters through the existing
   mixer protocol without issuing hardware commands.
+- A separate Twin MkII DUO driver option enables confirmed MON and HP
+  levels, MON mute and independent input monitor sends during duplex.
 - Plug-in mapper: the Eventide H910 Harmonizer maps, on the VSTPluginMain route with a host for the
   Visual C++ 2008 dynamic runtime it is built against (`executor/msvc90_capture.py`: the MSVCR90
   start-up and C calls and the MSVCP90 strings and string streams its own code reaches). Its

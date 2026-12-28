@@ -55,7 +55,7 @@ static void queue_work(int *q, struct work_struct *work)
 struct ua_audio {
 	struct work_struct mkii_play_work;
 	atomic_bool mkii_play_stopped;
-	bool mkii_play_ready, mkii_first_poll[2];
+	bool mkii_play_ready, mkii_first_poll[2], mkii_stopped;
 	unsigned int mkii_start, mkii_shift[2];
 #ifdef PCM_FIXTURE
 	PCM_FIELDS

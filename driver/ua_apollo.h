@@ -1394,6 +1394,7 @@ struct ua_audio {
 	bool mkii_staging;      /* also sampled by a contended silence fill */
 	bool mkii_play_ready;   /* worker released the mapped prefill */
 	bool mkii_first_poll[2];
+	bool mkii_stopped; /* first STOP ends panel access, timer_lock */
 	unsigned int mkii_start;     /* logical origin chosen at playback START */
 	unsigned int mkii_shift[2]; /* logical to physical offset for this run */
 	char *mkii_shadow;      /* private playback ring under dma_sem */
@@ -1525,7 +1526,31 @@ struct ua_dsp_ext {
 
 struct ua_plugin_host;
 
+/* Twin MkII DUO, guarded by ua->lock. Direct sends have ring receipts
+ * independent of the monitor mailbox sequence.
+ */
+#define UA_MKII_CENTER_GAIN 0x3f3504f3U /* IEEE-754 sqrt(1/2), each side */
+
+/* Check before adding a direct send. A physical input change must never
+ * block recording, turning a send off or muting MON.
+ */
+static inline bool ua_mkii_inputs_ready(u32 flags)
+{
+	return !UA_RB_HIZ_DETECT(flags, 0) &&
+		!UA_RB_PREAMP_LINK(flags, 0) && !UA_RB_PREAMP_LINK(flags, 1) &&
+		!UA_RB_PREAMP_48V(flags, 0) && !UA_RB_PREAMP_48V(flags, 1);
+}
+
+struct ua_mkii_monitor_state {
+	u64 changed, sample_ns;
+	u32 flags, monitor, gain, alt, clock_changes;
+	u32 attempted, published, verified;
+	u32 mask, before, target, direct_mask;
+	bool busy, invalid, moved, direct_busy, direct_failed;
+};
+
 struct ua_device {
+	struct ua_mkii_monitor_state mkii_monitor;
 	/* Opt-in cold Twin MkII DUO session. Only this endpoint is probed. */
 	bool mkii_duplex;
 	/* ua->lock. A late lock cannot recover a failed request. */
@@ -1897,6 +1922,9 @@ int ua_audio_preinit_dma(struct ua_device *ua);
 int ua_audio_reprogram_dma(struct ua_device *ua);
 int ua_audio_init(struct ua_device *ua);
 bool ua_mkii_audio_options_ok(void);
+bool ua_mkii_io_ready(struct ua_device *ua);
+int ua_mkii_controls_init(struct ua_device *ua);
+void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns);
 void ua_audio_fini(struct ua_device *ua);
 void ua_audio_free_dma(struct ua_device *ua);
 void ua_audio_suspend(struct ua_device *ua);

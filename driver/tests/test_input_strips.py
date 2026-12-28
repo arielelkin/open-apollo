@@ -595,6 +595,11 @@ struct ua_device {
 	atomic_t shutdown;
 	struct ua_plugin_host *host;
 	bool dsps_connected, mkii_duplex;
+	struct ua_mkii_monitor_state {
+		u32 direct_mask;
+		bool direct_busy, direct_failed;
+	} mkii_monitor;
+#define UA_MKII_CENTER_GAIN 0x3f3504f3U
 	struct ua_audio audio;
 	u32 device_type;
 };
@@ -1821,6 +1826,22 @@ int main(void)
 	assert(bus_owner[0] == 1 && bus_owner[1] == 1);
 	assert(direct_calls == 4);
 	check_direct(0);
+	dev.mkii_monitor.direct_busy = true;
+	check_direct(-EINPROGRESS);
+	dev.mkii_monitor.direct_busy = false;
+	dev.mkii_monitor.direct_failed = true;
+	check_direct(-ENODATA);
+	dev.mkii_monitor.direct_failed = false;
+	for (unsigned int mask = 1; mask <= 3; mask++) {
+		dev.mkii_monitor.direct_mask = mask;
+		check_direct(-ENODATA);
+		for (unsigned int i = 0; i < 2; i++)
+			for (unsigned int j = 0; j < 2; j++)
+				dev.dspx.bus_coef[i][0][j] = mask & BIT(i) ? UA_MKII_CENTER_GAIN : 0;
+		check_direct(mask);
+	}
+	memset(dev.dspx.bus_coef, 0, sizeof(dev.dspx.bus_coef));
+	dev.mkii_monitor.direct_mask = 0;
 	direct_calls--;
 	check_direct(-ENODATA);
 	direct_calls++;

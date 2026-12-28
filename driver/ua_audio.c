@@ -2453,8 +2453,10 @@ static void ua_dsp_service_handler(struct work_struct *work)
 
 	rb_status = ua_read(ua, UA_REG_MIXER_RB_STATUS);
 
-	if (ua->mkii_duplex && rb_status == U32_MAX)
+	if (ua->mkii_duplex && rb_status == U32_MAX) {
 		ua->mkii_panel_sample_ns = 0;
+		ua_mkii_monitor_readback(ua, 0);
+	}
 	if (rb_status == 1) {
 		if (ua->mkii_duplex)
 			ua->mkii_panel_sample_ns = ktime_get_boottime_ns();
@@ -2467,6 +2469,8 @@ static void ua_dsp_service_handler(struct work_struct *work)
 		}
 		ua->mixer_rb_status = 1;
 		ua->mixer_rb_generation++;
+		if (ua->mkii_duplex)
+			ua_mkii_monitor_readback(ua, ua->mkii_panel_sample_ns);
 		ua_write(ua, UA_REG_MIXER_RB_STATUS, 0);
 
 		/* Front-panel changes → ALSA controls (no write back) */
@@ -4774,7 +4778,7 @@ bool ua_mkii_audio_options_ok(void)
  * strip pair and clock before the first prepare and again on a join.
  * Reading the panel never selects a preamp source or changes its gain.
  */
-static bool ua_mkii_pcm_ready(struct ua_device *ua)
+bool ua_mkii_io_ready(struct ua_device *ua)
 {
 	struct ua_audio *a = &ua->audio;
 	const struct ua_chan_map *rec = &a->chan_map[UA_DIR_REC];
@@ -4795,15 +4799,14 @@ static bool ua_mkii_pcm_ready(struct ua_device *ua)
 	    a->io_desc[UA_DIR_REC].count != 34 || a->io_desc[UA_DIR_PLAY].count != 46 ||
 	    a->rec_channels != 34 || a->play_channels != 46 ||
 	    rec->channels != 16 || play->channels != 10 ||
-	    !ua_strips_live(ua) || ua_strips_mkii_monitor(ua) != 0)
+	    !ua_strips_live(ua))
 		return false;
 
-	if (rb[0] == U32_MAX || rb[3] == U32_MAX || UA_RB_HIZ_DETECT(rb[0], 0))
+	if (rb[0] == U32_MAX || rb[3] == U32_MAX)
 		return false;
 	for (i = 0; i < 2; i++) {
 		if (play->slot[i] != i || play->ch_id[i] != 0x0901 + i ||
-		    rec->slot[i] != i || rec->ch_id[i] != i + 1 ||
-		    UA_RB_PREAMP_LINK(rb[0], i) || UA_RB_PREAMP_48V(rb[0], i))
+		    rec->slot[i] != i || rec->ch_id[i] != i + 1)
 			return false;
 	}
 	reason = ua_mkii_link_failure(ua);
@@ -4824,6 +4827,14 @@ static bool ua_mkii_pcm_ready(struct ua_device *ua)
 	dma = ua_read(ua, UA_REG_DMA_CTRL);
 	return (ctrl & (UA_AX_CTRL_START | UA_AX_CTRL_EXT_MODE |
 			BIT(7) | BIT(8))) == UA_AX_CTRL_START && dma == 7;
+}
+
+static bool ua_mkii_pcm_ready(struct ua_device *ua)
+{
+	/* PCM follows the physical inputs. Opening a stream neither switches
+	 * a relay nor routes a microphone to the monitors.
+	 */
+	return ua_strips_mkii_monitor(ua) == 0 && ua_mkii_io_ready(ua);
 }
 
 static int ua_pcm_open(struct snd_pcm_substream *sub)
@@ -7423,8 +7434,11 @@ static int ua_pcm_trigger(struct snd_pcm_substream *sub, int cmd)
 		 * the bits, or they outlive the stream.
 		 */
 		spin_lock_irqsave(&audio->timer_lock, flags);
-		if (dir == UA_DIR_PLAY && ua->mkii_duplex)
-			ua_mkii_stop_playback(ua);
+		if (ua->mkii_duplex) {
+			audio->mkii_stopped = true;
+			if (dir == UA_DIR_PLAY)
+				ua_mkii_stop_playback(ua);
+		}
 		__clear_bit(dir, &audio->running_subs);
 		__clear_bit(dir, &audio->irq_subs);
 		if (!(audio->running_subs & ~audio->irq_subs)) {
@@ -9233,12 +9247,15 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 {
 	struct ua_device *ua = entry->private_data;
 	u32 rb[UA_MIXER_RB_WORDS];
+	struct ua_mkii_monitor_state controls;
 	u64 generation;
 	bool seen;
+	static const char * const direct_names[] = { "off", "input1", "input2", "on" };
 	int direct;
 
 	mutex_lock(&ua->lock);
 	direct = ua->mkii_duplex ? ua_strips_mkii_monitor(ua) : -ENODATA;
+	controls = ua->mkii_monitor;
 	generation = ua->mixer_rb_generation;
 	memcpy(rb, ua->mixer_rb_data, sizeof(rb));
 	seen = ua->mixer_rb_seen;
@@ -9266,7 +9283,17 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 			return;
 		}
 		snd_iprintf(buf, "readback generation %llu\n", generation);
-		snd_iprintf(buf, "direct monitor %s\n", direct == 0 ? "off" : "unknown");
+		if (controls.changed) {
+			snd_iprintf(buf, "controls attempted %u published %u verified %u busy %u invalid %u\n",
+				    controls.attempted, controls.published, controls.verified,
+				    controls.busy, controls.invalid);
+			snd_iprintf(buf, "panel changed generation %llu\n", controls.changed);
+			snd_iprintf(buf, "panel sample_ns %llu words %08x %08x %08x %08x\n",
+				    controls.sample_ns, rb[0], rb[2], rb[3], rb[6]);
+		}
+		snd_iprintf(buf, "direct monitor %s\n",
+			    (unsigned int)direct < ARRAY_SIZE(direct_names) ? direct_names[direct] :
+			    direct == -EINPROGRESS ? "changing" : "unknown");
 		snd_iprintf(buf, "monitor raw %u mute %u dim %u mono %u\n",
 			    UA_RB_MON_VOLUME(rb[2]), UA_RB_MON_MUTE(rb[2]),
 			    UA_RB_MON_DIM(rb[2]), UA_RB_MON_MONO(rb[2]));
@@ -10467,7 +10494,7 @@ int ua_audio_init(struct ua_device *ua)
 	}
 
 	/* Register ALSA mixer controls */
-	ret = ua->mkii_duplex ? 0 : ua_mixer_init(ua);
+	ret = ua->mkii_duplex ? ua_mkii_controls_init(ua) : ua_mixer_init(ua);
 	if (ret) {
 		dev_err(&ua->pdev->dev, "mixer init failed: %d\n", ret);
 		goto err_card;

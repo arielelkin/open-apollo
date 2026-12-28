@@ -43,6 +43,8 @@ static int atomic_cmpxchg(atomic_t *p, int old, int next)
 	atomic_compare_exchange_strong(p, &old, next);
 	return old;
 }
+static unsigned int mkii_controls;
+static bool mixer_mailbox = true;
 static const char *mkii_duplex_bdf = "0000:01:00.0";
 #define PCI_DEVICE_ID_UA_APOLLO 2
 #define PCI_VENDOR_ID_UA 0x1a00
@@ -144,6 +146,15 @@ static void check(int count, u32 a, u32 b, int expected, int nreads, int allowed
 int main(void)
 {
 	check(0, 0, 0, 0, 0, 0);
+	for (mkii_controls = 1; mkii_controls < 5; mkii_controls++)
+		if (mkii_controls != 3)
+			assert(ua_init() == -EINVAL);
+	mkii_controls = 3;
+	mixer_mailbox = false;
+	assert(ua_init() == -EINVAL);
+	mixer_mailbox = true;
+	check(3, 0x1c03, 3, 0, 2, 1);
+	mkii_controls = 0;
 	check(1, 0x81c0b, 0x8000b, -ENODEV, 2, 0);
 	check(3, 0x81c0b, 0x8000b, -ENODEV, 2, 0);
 	check(3, 0x1c03, 3, 0, 2, 1);
@@ -201,6 +212,9 @@ int main(void)
 	check(0, 0, 0, -EBUSY, 0, 0);
 	register_error = 0;
 	mkii_duplex_bdf = NULL;
+	mkii_controls = 3;
+	assert(ua_init() == -EINVAL);
+	mkii_controls = 0;
 	check(1, 0x1c03, 3, 0, 0, 1);
 	strips = false;
 	check(1, 0x81c0b, 0x8000b, 0, 0, 1);
@@ -382,6 +396,7 @@ def test_mkii_capture_gate():
     audio = csrc.source('ua_audio.c')
     hdr = csrc.source('ua_apollo.h')
     prep = csrc.extract(audio, 'static int ua_audio_prepare_transport(')
+    inputs = csrc.extract(csrc.source('ua_apollo.h'), 'static inline bool ua_mkii_inputs_ready(')
     assert prep.index('ua_io_map_prepare(ua)') < prep.index('!ua_mkii_pcm_ready(ua)') < prep.index('ua_write(')
     assert 'dma_ctrl != 7' in prep and 'frame_ctr != 8' in prep
     macros = ''.join(line+'\n' for line in hdr.replace('\\\n','').splitlines()
@@ -420,7 +435,7 @@ struct ua_audio {
 enum { UA_MKII_CLOCK_NEW, UA_MKII_CLOCK_PENDING, UA_MKII_CLOCK_FAILED, UA_MKII_CLOCK_VERIFIED };
 struct ua_device { struct ua_audio audio; u32 mixer_rb_data[4], mkii_clock;
                    bool mixer_rb_seen, aceface_done, mkii_pcm_failed; };
-""" + macros + csrc.extract(audio, 'static bool ua_mkii_pcm_ready(') + r"""
+""" + macros + inputs + csrc.extract(audio, 'bool ua_mkii_io_ready(') + csrc.extract(audio, 'static bool ua_mkii_pcm_ready(') + r"""
 int main(void)
 {
     struct ua_device u = {
@@ -449,14 +464,11 @@ int main(void)
     REJECT(audio.play_channels, 45);
     REJECT(mixer_rb_data[0], U32_MAX);
     REJECT(mixer_rb_data[3], U32_MAX);
-    REJECT(mixer_rb_data[0], BIT(24));
     for (int i = 0; i < 2; i++) {
         REJECT(audio.io_desc[i].valid, 0);
         REJECT(audio.io_desc[i].count, 0);
         REJECT(audio.io_desc_bad[i], 1);
         REJECT(audio.chan_map[i].channels, 2);
-        REJECT(mixer_rb_data[0], 65 | BIT(6 * i + 2));
-        REJECT(mixer_rb_data[0], 65 | BIT(6 * i + 3));
         for (int j = 0; j < 2; j++) {
             REJECT(audio.chan_map[i].slot[j], 1 - j);
             REJECT(audio.chan_map[i].ch_id[j], 0);
@@ -467,6 +479,14 @@ int main(void)
     monitoring = 0;
     for (int running = 0; running <= 1; running++) {
         u.audio.transport_running = running;
+        /* Hi-Z, link and phantom affect new direct sends, not PCM. */
+        const u32 switches[] = { BIT(24), BIT(2), BIT(8), BIT(3), BIT(9) };
+        assert(ua_mkii_inputs_ready(65));
+        for (unsigned int j = 0; j < sizeof(switches) / sizeof(switches[0]); j++) {
+            u.mixer_rb_data[0] = 65 | switches[j];
+            assert(!ua_mkii_inputs_ready(u.mixer_rb_data[0]));
+            assert(ua_mkii_pcm_ready(&u));
+        }
         /* Both physically selected input types work without writing a relay. */
         for (int modes = 0; modes < 4; modes++) {
             u.mixer_rb_data[0] = (modes & 1) | ((modes >> 1) << 6);
