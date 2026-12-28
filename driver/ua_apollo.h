@@ -1546,6 +1546,13 @@ struct ua_device {
 	bool mkii_panel_published;
 	bool mkii_panel_used; /* single isolated monitor mute attempt */
 	bool mkii_test; /* isolated strip test, PCM blocked by default */
+	/* Per cold probe, protected by ua->lock. No strip start during a
+	 * clock request or after a failed one, even if the clock locks late.
+	 */
+	enum {
+		UA_MKII_CLOCK_NEW, UA_MKII_CLOCK_PENDING,
+		UA_MKII_CLOCK_FAILED, UA_MKII_CLOCK_VERIFIED,
+	} mkii_clock;
 	bool mkii_capture_used, mkii_prepared, mkii_pcm_failed;
 	unsigned int mkii_pcm_open; /* bit per ALSA stream, protected by ua->lock */
 	struct pci_dev *pdev;
@@ -1931,6 +1938,8 @@ extern bool mkii_capture_once;
 extern bool ua_mkii_panel_test;
 extern bool ua_mkii_duplex;
 bool ua_mkii_desktop(void);
+int ua_audio_mkii_clock_48k(struct ua_device *ua, const char **phase);
+bool ua_mkii_clock_idle(struct ua_device *ua);
 const char *ua_mkii_link_failure(struct ua_device *ua);
 bool ua_mkii_layout_ready(struct ua_device *ua, bool bench_input);
 const char *ua_mkii_monitor_failure(struct ua_device *ua, bool bench_input);

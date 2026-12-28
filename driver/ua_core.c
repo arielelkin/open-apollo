@@ -22,6 +22,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/cred.h>
 #include <linux/sched/signal.h>
 #include <linux/pci.h>
 #include <linux/interrupt.h>
@@ -4910,10 +4911,8 @@ out:
 	return ret ? ret : -ENODEV;
 }
 
-/* Test unit only. Return the first failed check without re-reading the link.
- * The shared rate gate and the exact MkII rate check take separate samples.
- */
-const char *ua_mkii_link_failure(struct ua_device *ua)
+/* Shared by the normal 48 kHz link check and the idle clock gate. */
+static const char *ua_mkii_dsp_failure(struct ua_device *ua)
 {
 	static const u32 geometry[] = {
 		0x4000, 0xa9b9, 0x1fff, 0xff51b0, 0xe0000, 0x92800,
@@ -4922,20 +4921,6 @@ const char *ua_mkii_link_failure(struct ua_device *ua)
 	unsigned int i, j;
 
 	lockdep_assert_held(&ua->lock);
-	if (atomic_read(&ua->shutdown))
-		return "shutdown";
-	if (!ua->dsps_connected)
-		return "dsps_disconnected";
-	if (!ua_audio_plugin_rate_ready(ua))
-		return "rate_ready";
-	if (ua->audio.sample_rate != 48000)
-		return "sample_rate";
-	if (ua->audio.clock_source != 0x0c)
-		return "clock_source";
-	if (ua->audio.rate_index != 2)
-		return "rate_index";
-	if (ua_read(ua, UA_REG_NOTIF_RATE_INFO) != 0x201)
-		return "rate_info";
 	if (ua_read(ua, UA_REG_FPGA_REV) != ua->fpga_rev)
 		return "fpga_rev";
 	for (i = 0; i < 2; i++) {
@@ -4960,6 +4945,29 @@ const char *ua_mkii_link_failure(struct ua_device *ua)
 		}
 	}
 	return NULL;
+}
+
+/* Test unit only. Return the first failed check without re-reading the link.
+ * The shared rate gate and the exact MkII rate check take separate samples.
+ */
+const char *ua_mkii_link_failure(struct ua_device *ua)
+{
+	lockdep_assert_held(&ua->lock);
+	if (atomic_read(&ua->shutdown))
+		return "shutdown";
+	if (!ua->dsps_connected)
+		return "dsps_disconnected";
+	if (!ua_audio_plugin_rate_ready(ua))
+		return "rate_ready";
+	if (ua->audio.sample_rate != 48000)
+		return "sample_rate";
+	if (ua->audio.clock_source != 0x0c)
+		return "clock_source";
+	if (ua->audio.rate_index != 2)
+		return "rate_index";
+	if (ua_read(ua, UA_REG_NOTIF_RATE_INFO) != 0x201)
+		return "rate_info";
+	return ua_mkii_dsp_failure(ua);
 }
 
 static bool ua_mkii_link_ready(struct ua_device *ua)
@@ -5078,6 +5086,90 @@ static ssize_t mkii_panel_mute_store(struct device *dev,
 }
 static DEVICE_ATTR_WO(mkii_panel_mute);
 
+static bool ua_mkii_clock_drained(struct ua_device *ua, struct ua_dsp_ring *r,
+				  unsigned int expected)
+{
+	return r->live && r->capacity && r->write_ptr == expected &&
+	       ua_read(ua, r->reg_base + UA_RING_WRITE_PTR) == expected &&
+	       ua_read(ua, r->reg_base + UA_RING_DOORBELL) == expected &&
+	       !ua_dsp_ring_update_pos(ua, r) && !ua_dsp_ring_pending(r);
+}
+
+/* Before the first strip request only. The cold DUO has one connect per
+ * DSP, one finalize on DSP 0, and one entry per rate ack on both DSPs.
+ */
+bool ua_mkii_clock_idle(struct ua_device *ua)
+{
+	struct ua_audio *a = &ua->audio;
+	unsigned int i;
+
+	lockdep_assert_held(&ua->lock);
+	if (ua->mkii_clock != UA_MKII_CLOCK_PENDING || atomic_read(&ua->shutdown) ||
+	    !ua->mkii_test || !ua_mkii_desktop() || !ua_mkii_duplex ||
+	    mkii_source_switch || mkii_mic_controls || ua->dsp_inherited ||
+	    !ua->dsps_connected || !ua->aceface_done || !a->connected ||
+	    !ua->host || ua->host->epoch != 2 || ua->host->payload_ready ||
+	    !ua_strips_mkii_idle(ua) || ua->mkii_pcm_open || ua->mkii_prepared ||
+	    ua->mkii_pcm_failed || a->transport_running || a->transport_gen ||
+	    a->ax_fault_latch || !READ_ONCE(a->dsp_service_running) ||
+	    !ua_mkii_monitor_fresh(ua) || !ua_mkii_panel_words_valid(ua->mixer_rb_data) ||
+	    !ua_mkii_line_parked(ua->mixer_rb_data[2]) ||
+	    UA_RB_PREAMP_48V(ua->mixer_rb_data[0], 0) ||
+	    UA_RB_PREAMP_48V(ua->mixer_rb_data[0], 1) ||
+	    ua_read(ua, UA_REG_AX_CONTROL) || ua_read(ua, UA_REG_DMA_CTRL) != 7 ||
+	    ua_mkii_dsp_failure(ua))
+		return false;
+	for (i = 0; i < 2; i++)
+		if (!ua->dsp[i].rings_allocated ||
+		    !ua_mkii_clock_drained(ua, &ua->dsp[i].cmd, 2 - i + a->rate_ack_sent) ||
+		    !ua_mkii_clock_drained(ua, &ua->dsp[i].resp, 0))
+			return false;
+	return true;
+}
+
+static ssize_t mkii_clock_48k_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct ua_device *ua = dev_get_drvdata(dev);
+	const char *phase;
+	int ret;
+
+	if (!uid_eq(current_euid(), GLOBAL_ROOT_UID))
+		return -EPERM;
+	if (count != 5 || memcmp(buf, "48000", 5))
+		return -EINVAL;
+	mutex_lock(&ua->lock);
+	if (ua->mkii_clock != UA_MKII_CLOCK_NEW) {
+		mutex_unlock(&ua->lock);
+		return -EALREADY;
+	}
+	/* A late request cannot disqualify an ordinary 48 kHz session.
+	 * Opening either PCM requires live strips under this same lock.
+	 */
+	if (ua->audio.rate_acked == 48000 || !ua_strips_mkii_idle(ua) ||
+	    ua->mkii_pcm_open || ua->mkii_prepared) {
+		mutex_unlock(&ua->lock);
+		return -EBUSY;
+	}
+	ua->mkii_clock = UA_MKII_CLOCK_PENDING;
+	ret = ua_audio_mkii_clock_48k(ua, &phase);
+	if (!ret && (!ua_mkii_clock_idle(ua) || !ua_mkii_link_ready(ua)))
+		ret = -EIO;
+	ua->mkii_clock = ret ? UA_MKII_CLOCK_FAILED : UA_MKII_CLOCK_VERIFIED;
+	if (ret)
+		dev_warn(dev, "MkII idle clock failed during %s: %d (last rate info 0x%08x)\n",
+			 phase, ret, ua->audio.last_rate_info);
+	else
+		dev_info(dev, "MkII idle clock verified at 48000 Hz (%u changes)\n",
+			 ua->audio.clock_lock_changes);
+	mutex_unlock(&ua->lock);
+	if (ret)
+		return ret;
+	return count;
+}
+static DEVICE_ATTR_WO(mkii_clock_48k);
+
 /* Root-only, device-specific, and removed before any driver teardown. */
 static ssize_t mkii_strips_start_store(struct device *dev,
 				       struct device_attribute *attr,
@@ -5087,7 +5179,8 @@ static ssize_t mkii_strips_start_store(struct device *dev,
 	int ret;
 
 	mutex_lock(&ua->lock);
-	if (!ua_mkii_link_ready(ua)) {
+	if ((ua->mkii_clock != UA_MKII_CLOCK_NEW &&
+	     ua->mkii_clock != UA_MKII_CLOCK_VERIFIED) || !ua_mkii_link_ready(ua)) {
 		ret = -EIO;
 	} else {
 		ret = ua_strips_start_mkii(ua, buf, count);
@@ -5481,6 +5574,9 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		 ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
 		 device_create_file(&pdev->dev, &dev_attr_mkii_monitor_step))
 		dev_warn(&pdev->dev, "cannot expose duplex monitor check\n");
+	else if (ua->mkii_test && ua_mkii_desktop() && !mkii_source_switch &&
+		 !mkii_mic_controls && device_create_file(&pdev->dev, &dev_attr_mkii_clock_48k))
+		dev_warn(&pdev->dev, "cannot expose idle clock request\n");
 	return 0;
 
 err_ida:
@@ -5512,6 +5608,8 @@ static void ua_remove(struct pci_dev *pdev)
 	if (ua_mkii_panel_test) {
 		device_remove_file(&pdev->dev, &dev_attr_mkii_panel_mute);
 	} else if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII && ua_strips_wanted()) {
+		if (ua_mkii_desktop() && !mkii_source_switch && !mkii_mic_controls)
+			device_remove_file(&pdev->dev, &dev_attr_mkii_clock_48k);
 		if (mkii_monitor_test)
 			device_remove_file(&pdev->dev, &dev_attr_mkii_monitor_step);
 		device_remove_file(&pdev->dev, &dev_attr_mkii_strips_start);

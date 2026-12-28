@@ -407,6 +407,7 @@ int ua_unison_restore(struct ua_device *, u64, const struct ua_unison_image *);
 bool ua_strips_wanted(void);
 int ua_strips_stop_mkii(struct ua_device *ua);
 int ua_strips_start_mkii(struct ua_device *ua, const char *hashes, size_t count);
+bool ua_strips_mkii_idle(struct ua_device *ua);
 void ua_strips_init(struct ua_device *ua);		/* probe */
 bool ua_strips_model_known(u32 device_type);
 void ua_strips_free(struct ua_device *ua);		/* host free */

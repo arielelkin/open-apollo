@@ -1572,7 +1572,7 @@ def test_waits_are_off_lock():
     assert stop.index('mutex_unlock(&ua->lock)') < stop.index('ua_plugin_fence_wait(')
     assert set(hooks) <= {'ua_strips_init(', 'ua_strips_proc(',
                           'ua_strips_model_known(', 'ua_strips_wanted(',
-                          'ua_strips_live(', 'ua_strips_mkii_monitor(',
+                          'ua_strips_live(', 'ua_strips_mkii_monitor(', 'ua_strips_mkii_idle(',
                           'ua_strips_start_mkii(', 'ua_strips_stop_mkii('}, hooks
 
 
@@ -2029,7 +2029,9 @@ struct ua_audio {
     int ax_fault_latch, buf_frame_size, io_desc_bad[2], rec_channels, play_channels;
     struct { int valid, count; } io_desc[2];
 };
-struct ua_device { struct ua_audio audio; u32 mixer_rb_data[4]; bool mixer_rb_seen, aceface_done, mkii_pcm_failed; };
+enum { UA_MKII_CLOCK_NEW, UA_MKII_CLOCK_PENDING, UA_MKII_CLOCK_FAILED, UA_MKII_CLOCK_VERIFIED };
+struct ua_device { struct ua_audio audio; u32 mixer_rb_data[4], mkii_clock;
+                   bool mixer_rb_seen, aceface_done, mkii_pcm_failed; };
 """ + macros + csrc.extract(hdr, 'static inline int ua_preamp_gain_db_from_code(') +
                        csrc.extract(csrc.source('ua_core.c'), 'bool ua_mkii_desktop(') +
                        csrc.extract(audio, 'bool ua_mkii_layout_ready(') +
@@ -2048,6 +2050,8 @@ int main(void)
     assert(ua_mkii_pcm_ready(&u));
 #define REJECT(field,value) do { struct ua_device bad = u; bad.field = value; \
     assert(!ua_mkii_pcm_ready(&bad)); } while (0)
+    REJECT(mkii_clock, UA_MKII_CLOCK_PENDING);
+    REJECT(mkii_clock, UA_MKII_CLOCK_FAILED);
     REJECT(mixer_rb_data[0],1);
     REJECT(mixer_rb_data[0],65 | 0x104);
     REJECT(mixer_rb_data[0],65 | (1 << 9));
@@ -2078,6 +2082,10 @@ int main(void)
     u.mixer_rb_data[0] |= BIT(3);
     assert(ua_mkii_io_failure(&u, true));
     mkii_controls = 3;
+    REJECT(mkii_clock, UA_MKII_CLOCK_PENDING);
+    REJECT(mkii_clock, UA_MKII_CLOCK_FAILED);
+    u.mkii_clock = UA_MKII_CLOCK_VERIFIED;
+    assert(ua_mkii_pcm_ready(&u));
     /* A desktop MIC/LINE change keeps the normal running PCM gate. */
     for (unsigned ch = 0; ch < 2; ch++) {
         u.mixer_rb_data[0] = BIT(27) | (65 ^ BIT(6 * ch));

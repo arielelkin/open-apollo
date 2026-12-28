@@ -1379,6 +1379,16 @@ void ua_strips_connected(struct ua_device *ua)
 			   msecs_to_jiffies(UA_STRIPS_SETTLE_MS));
 }
 
+bool ua_strips_mkii_idle(struct ua_device *ua)
+{
+	struct ua_strips *st = ua->host ? ua->host->strips : NULL;
+
+	lockdep_assert_held(&ua->lock);
+	return ua->device_type == UA_DEV_APOLLO_TWIN_MKII && st &&
+	       st->state == UA_STRIPS_IDLE && !st->start_requested && st->n_mic == 2 &&
+	       !ua_plugin_host_enabled() && !ua_plugin_chain_enabled();
+}
+
 /*
  * One explicit pass per probe. Compare the administrator's five expected
  * SHA-256 digests with the actual retained catalog entries, in recipe order.
@@ -1392,9 +1402,7 @@ int ua_strips_start_mkii(struct ua_device *ua, const char *hashes, size_t count)
 	unsigned int j;
 
 	lockdep_assert_held(&ua->lock);
-	if (ua->device_type != UA_DEV_APOLLO_TWIN_MKII || !st ||
-	    st->state != UA_STRIPS_IDLE || st->start_requested || st->n_mic != 2 ||
-	    ua_plugin_host_enabled() || ua_plugin_chain_enabled())
+	if (!ua_strips_mkii_idle(ua))
 		return -EPERM;
 	if (count != 64 * UA_STRIP_MODS)
 		return -EINVAL;
