@@ -1,0 +1,113 @@
+"""Single mono insert for an explicitly selected Twin MkII DUO host session.
+
+The regular desktop never registers this backend. The caller owns the session
+and serializes PCM transitions with PluginTransactions. CREATE checks the
+board's current authorization, including on every reload. No cached license
+state, vendor library or mapper runs in the privileged device owner.
+"""
+from dataclasses import replace
+import hashlib
+import json
+from pathlib import Path
+
+from native_chain_composer import compose, MON_TAP, RECORD_TAP
+from native_profiled_carrier_provider import ProfiledCarrierProvider
+from plugin_delay import InputLatency, plan_compensation
+from plugin_license import BOARD_BASE, BOARD_WORDS, _licence_id
+from plugin_native_chain import CompensationOutcome, NativeChainBackend
+from plugin_transactions import ActivateOutcome, Outcome
+
+
+INPUT = '/devices/0/inputs/0'
+SLOT = INPUT + '/effects/0'
+
+
+def mono_provider(bundle, bundle_sha256, entry, module_store):
+    """Resolve one pinned mapper output against its oa-assets DSP entry.
+
+    Run as the ordinary user. A family ID differing from the descriptor
+    requires a separate mapping and cannot use this one-ID profile.
+    """
+    raw = Path(bundle).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != bundle_sha256:
+        raise ValueError('runtime bundle changed')
+    data = json.loads(raw)
+    desc, dll = data['descriptor'], data['dll']
+    if (data.get('schema') != 'openapollo-profiled-runtime-bundle/1'
+            or data.get('status') != 'pass' or data.get('layout') != 'mono'
+            or data.get('carrier_channels') != 1 or desc.get('sample_rate') != 48000
+            or data['name'] != entry['name'] or desc['plugin'] != entry['name']
+            or desc['render_id'] != _licence_id(entry)
+            or desc['render_id'] != entry['render_id']
+            or desc['plugin_sha256'] != entry['sha256'] or dll['sha256'] != entry['sha256']):
+        raise ValueError('runtime bundle does not match the selected mono effect')
+    hashes = {item['sha256'] for item in entry['modules']}
+    if not desc['resources'] or any(item['sha256'] not in hashes for item in desc['resources']):
+        raise ValueError('descriptor resources differ from the installed effect')
+    with Path(dll['path']).open('rb') as handle:
+        if hashlib.file_digest(handle, 'sha256').hexdigest() != entry['sha256']:
+            raise ValueError('installed effect changed')
+    data['_sha256'] = bundle_sha256
+    return ProfiledCarrierProvider(Path(bundle), 0, data=data, module_store=Path(module_store))
+
+
+class TwinMonoInsert(NativeChainBackend):
+    """One immutable routing choice per probe, dry recording by default."""
+
+    def __init__(self, publisher, driver, provider, *, render_id, session_valid, record=False):
+        if (type(record) is not bool or type(render_id) is not int
+                or not BOARD_BASE <= render_id < BOARD_BASE + BOARD_WORDS
+                or provider.slot != SLOT or self._provider_channels(provider) != (0,)
+                or provider.sample_rate != 48000):
+            raise ValueError('expected one mono 48 kHz input and a selected effect')
+        super().__init__(publisher, driver, provider, composer=compose, max_inserts=1,
+                         start_staged=True, session_valid=session_valid)
+        self.render_id = render_id
+        self.record = record
+
+    def set_record_tap(self, channel, pre):
+        return CompensationOutcome(Outcome.FAILED, self.compensation_setting,
+                                   detail='The record tap is fixed for this device session')
+
+    def _compose(self, sources, channels, compensation=None, record_pre=None):
+        dry = not self.record
+        state = self.publisher.state
+        if (channels != (0,) or list(sources) != [SLOT] or self._chains
+                or state.get_value(INPUT + '/Stereo') is not False
+                or state.get_value(INPUT + '/RecordPreEffects') is not dry):
+            raise ValueError('input or recording route differs from the device session')
+        # Only the selected carrier changes. Keep the two existing strips'
+        # record budget and never issue a device-wide delay operation.
+        latency = self._latency(sources)
+        item = InputLatency(channels, latency, 0 if dry else latency, group=-1)
+        delay, = plan_compensation(self.compensation_setting, (item,))
+        if delay.overloaded:
+            raise ValueError('effect exceeds the existing record delay budget')
+        chain, args, order = super()._compose(sources, channels, delay, dry)
+        if (chain.render_ids != (self.render_id,) or args['render_id'] != self.render_id
+                or args['dsp'] != 1 or chain.needs_staging):
+            raise ValueError('one inline mono effect on DSP 1 required')
+        # The unset input tap in REC comes from zero-filled strip storage.
+        # Request both words explicitly before allowing START in either mode.
+        taps = chain.record_tap_plan(dry).observations
+        if (len(taps) != 2 or taps[0] != (*MON_TAP, (RECORD_TAP if dry else 0,))
+                or taps[1][:2] != (10, 4)
+                or bool(taps[1][2][0] & RECORD_TAP) != self.record):
+            raise ValueError('inconsistent record taps')
+        observations = tuple(dict.fromkeys((*chain.observations, *taps)))
+        args['stage'] = True
+        return replace(chain, observations=observations), args, order
+
+    def activate(self, prepared):
+        result = super().activate(prepared)
+        if result.status is Outcome.CONFIRMED:
+            chain = prepared.token.candidate
+            # Headers are immutable here. Do not learn a different routing
+            # word as a dynamic parameter or publish an unconfirmed lease.
+            watches = self._live_observations(chain.composed)
+            words = self._read_spans(chain.native, watches)
+            if any(words[row, offset + i] != word for row, offset, expected in watches
+                   for i, word in enumerate(expected)):
+                return ActivateOutcome(Outcome.FAILED, previous_retained=True)
+            self._session()
+        return result
