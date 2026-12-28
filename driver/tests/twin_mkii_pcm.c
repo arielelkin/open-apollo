@@ -145,6 +145,19 @@ static void stop_in_sync(void)
 	on_sync = NULL;
 	assert(a->dma_sem && !ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
 }
+static void stop_capture_in_sync(void)
+{
+	on_sync = NULL;
+	assert(ua.lock && a->dma_sem && a->period_timer_running);
+	assert(!ua_pcm_trigger(&rec, SNDRV_PCM_TRIGGER_STOP));
+}
+static void pause_timer_in_sync(void)
+{
+	on_sync = NULL;
+	assert(ua.lock && a->dma_sem && a->period_timer_running);
+	a->period_timer_running = false;
+	hrtimer_cancel(&a->period_timer);
+}
 static void drain(void)
 {
 	if (!a->mkii_silence_work.pending) return;
@@ -470,6 +483,23 @@ int main(int argc, char **argv)
 
 		ua.mkii_test = true;
 		prepare_failures();
+		/* Playback prepare clears the ring while capture runs. A timer
+		 * paused for reconfiguration must resume, but a capture STOP
+		 * during the same window must leave the open transport idle.
+		 */
+		a->transport_running = true;
+		assert(!ua_pcm_prepare(&rec));
+		assert(!ua_pcm_trigger(&rec, SNDRV_PCM_TRIGGER_START));
+		on_sync = pause_timer_in_sync;
+		assert(!ua_pcm_prepare(&play));
+		assert(!on_sync && a->period_timer_running && a->period_timer);
+		unsigned int stops = a->mkii_stops;
+		on_sync = stop_capture_in_sync;
+		assert(!ua_pcm_prepare(&play));
+		assert(!on_sync && !a->running_subs && a->transport_running);
+		assert(a->mkii_stops == stops + 1);
+		assert(!a->period_timer_running && !a->period_timer);
+
 		assert(!ua_pcm_prepare(&rec));
 		assert(!ua_pcm_trigger(&rec, SNDRV_PCM_TRIGGER_START));
 		assert(!ua_pcm_prepare(&play));

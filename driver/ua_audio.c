@@ -6295,6 +6295,7 @@ static int ua_pcm_prepare(struct snd_pcm_substream *sub)
 {
 	struct ua_device *ua = snd_pcm_substream_chip(sub);
 	struct ua_audio *audio = &ua->audio;
+	unsigned long flags;
 	bool timer_was_running;
 	bool mkii_play = sub->stream == SNDRV_PCM_STREAM_PLAYBACK &&
 			 ua->device_type == UA_DEV_APOLLO_TWIN_MKII;
@@ -6335,7 +6336,7 @@ static int ua_pcm_prepare(struct snd_pcm_substream *sub)
 		goto unlock;
 	}
 
-	timer_was_running = audio->period_timer_running;
+	timer_was_running = READ_ONCE(audio->period_timer_running);
 
 	if (mkii_play) {
 		ua_mkii_reset_playback(ua);
@@ -6372,15 +6373,20 @@ prepared:
 		ua_dsp_service_start(ua);
 
 	/*
-	 * The prepared substream is never running (ALSA refuses prepare
-	 * then), so a timer that was running served the other one.
+	 * Restore polling after reconfiguration only if the peer still
+	 * needs it. An unlinked peer can STOP while prepare sleeps, even
+	 * with the transport running. Serialize the recheck and arm with
+	 * trigger and teardown.
 	 */
+	spin_lock_irqsave(&audio->timer_lock, flags);
 	if (timer_was_running && !audio->period_timer_running &&
-	    audio->transport_running) {
+	    (audio->running_subs & ~audio->irq_subs) &&
+	    audio->transport_running && !atomic_read(&ua->shutdown)) {
 		audio->period_timer_running = true;
 		hrtimer_start(&audio->period_timer, ms_to_ktime(1),
 			      HRTIMER_MODE_REL_SOFT);
 	}
+	spin_unlock_irqrestore(&audio->timer_lock, flags);
 result:
 	if (ret && ua->mkii_test) {
 		/* Fail future STARTs, including an already prepared peer.
