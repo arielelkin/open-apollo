@@ -547,7 +547,14 @@ set to MIC. It defaults to false. It uses operations 8 and 9 in mode 3,
 with the same source, ownership, range, phantom and link checks as full
 MIC control. The [desktop service](twin-service/README.md#optional-mic-gain)
 can enable it independently of the cold clock option. This narrower
-permission has host tests only. It adds no source or relay operations.
+permission adds no source or relay operations.
+
+On one Twin MkII DUO at 48 kHz over native Thunderbolt 2, the installed
+Console changed MIC 1 from 38 to 37 dB with MON selected on the hardware.
+The driver confirmed the gain code change, the second input and both
+output levels stayed fixed, and the CLI showed 37 dB. Both monitor sends
+were off. This checks control readback on MIC 1. MIC 2 and the gain change
+in recorded audio remain unverified.
 
 The read-only module option `mkii_mic_controls` defaults to false. It
 extends gain, low cut and polarity to MIC and enables MIC PAD in mode 3.
@@ -677,7 +684,7 @@ An idle selection change alone preserves learned limits.
   10–47 dB. With one input on MIC and the other on LINE, only the MIC
   channel's pad, gain or return to LINE is available. The same conditions
   apply to MIC gain. Operations 8 and 9 use the existing 1 dB steps
-  and the same 10–47 dB range. MIC gain has host tests only.
+  and the same 10–47 dB range. This bench mode's MIC gain has host tests only.
   LINK changes both bits together on a matched LINE pair. Only
   unlink is available while linked. Open, prepare and join always
   require unlinked LINE on both channels. A failed acknowledgement

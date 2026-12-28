@@ -116,11 +116,13 @@ or **LINE** segment follows the device. Only the other segment accepts a
 click, and only with a [source change grant](../driver/TWIN-MKII.md#micline-selection).
 The [gain-only option](../driver/twin-service/README.md#optional-mic-gain)
 enables gain on an eligible input already set to MIC, even with MON or HP
-selected. The broader [MIC option](../driver/TWIN-MKII.md#mic-preamp-controls)
-also enables low cut, polarity and **Pad**. These options and source switching
-are off by default pending hardware verification. 48V, stereo link, talkback
-and speaker selection follow the device. Changing a setting during a drag
-can cancel the edit. Console never repeats a stale command.
+selected. On one Twin MkII DUO, the [MIC 1 gain check](../driver/TWIN-MKII.md#mic-preamp-controls)
+passed with MON selected. The broader MIC option also enables low cut,
+polarity and **Pad**. Both options and source switching are off by
+default. The broader controls and source switching still need hardware
+verification. 48V, stereo link, talkback and speaker selection follow
+the device. Changing a setting during a drag can cancel the edit.
+Console never repeats a stale command.
 
 In the bench session keep the physical knob on MON. The owner can offer
 headphone adjustment with MON muted at minimum or playing stereo at
