@@ -528,6 +528,38 @@ def adapter_stops(root):
         elif label == "eof":
             assert b"(EOF)" in result.stderr, result
 
+    # Fail the second write after the silent desktop prefill. The final PCM
+    # worker must distinguish time waiting for samples from time in ALSA.
+    options = fixture("pull-xrun")
+    folder = options["cwd"]
+    (folder / "desktop-pcm").touch()
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with parent, child, sp.Popen([audio.BRIDGE, "--desktop-playback"], stdin=child, **options) as p:
+        child.close()
+        try:
+            parent.settimeout(4)
+            assert parent.recv(16) == bytes(8)
+            released = time.monotonic_ns()
+            parent.sendall(bytes(256 * 40))
+            assert parent.recv(16) == (1).to_bytes(8, sys.byteorder)
+            pulled = time.monotonic_ns()
+            (folder / "fault-xrun").touch()
+            parent.sendall(bytes(256 * 40))
+            _, errors = p.communicate(timeout=4)
+        finally:
+            if p.poll() is None:
+                p.kill()
+    stopped(sp.CompletedProcess(p.args, p.returncode, stderr=errors), "alsa-write", -errno.EPIPE, 1)
+    pull, stop = errors.decode().splitlines()[-2:]
+    assert pull.startswith("oa_output pull "), pull
+    timing = dict(field.split("=") for field in pull.split()[2:])
+    assert 8192 - 1536 <= int(timing["writable"]) < 8192, pull
+    assert (released <= int(timing["prev_write_ns"]) <= int(timing["request_ns"]) <= pulled
+            <= int(timing["reply_ns"]) <= int(timing["submit_ns"])
+            <= int(stop.rsplit("=", 1)[1])), (pull, stop)
+    calls = Counter((folder / "pcm.calls").read_text().splitlines())
+    assert calls["P prepare"] == calls["P start"] == calls["P injected-xrun"] == calls["P close"] == 1
+
     block = array("i", [-(2**31), 2**31 - 1] + [0] * 8) * 2048
     result = sp.run([audio.BRIDGE, "--playback", "--unity"], input=block.tobytes(), timeout=4,
                     **fixture("unity"))

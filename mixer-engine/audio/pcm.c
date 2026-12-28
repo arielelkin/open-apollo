@@ -75,8 +75,16 @@ static int validate(const int32_t *data, unsigned period, bool unity)
     return 1;
 }
 
+static uint64_t monotonic_ns(void)
+{
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t))
+        return 0;
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
 /* Nonblocking readi() can return every few samples even with avail_min
- * set. Wait for a complete period before each desktop transfer. */
+ * set. Return the observed availability at the watermark. */
 static int wait_pcm(snd_pcm_t *pcm, unsigned watermark)
 {
     for (;;) {
@@ -86,7 +94,7 @@ static int wait_pcm(snd_pcm_t *pcm, unsigned watermark)
         if (avail >= RING)
             return -EPIPE;
         if (avail >= watermark)
-            return 0;
+            return (int)avail;
         int ready = snd_pcm_wait(pcm, 500);
         if (ready <= 0)
             return ready ? ready : -ETIMEDOUT;
@@ -136,6 +144,10 @@ int run_pcm(bool capture, bool unity, bool desktop)
     const char *stage = "alsa-open";
     const char *reason = NULL;
     uint64_t completed = 0;
+    /* Keep just the current pull, in memory. An underrun reported by writei
+     * may have happened while waiting for the graph to supply this block. */
+    uint64_t previous_write = 0, request = 0, reply = 0, submit = 0;
+    int writable = 0;
     const unsigned period = desktop ? DESKTOP_FRAMES : FRAMES;
     const unsigned avail = desktop && !capture ? RING - PLAYBACK_LEAD : period;
     static int32_t block[FRAMES * INPUTS];
@@ -154,12 +166,18 @@ int run_pcm(bool capture, bool unity, bool desktop)
             stage = "silent-prefill";
             for (unsigned i = 0; err >= 0 && i < RING; i += period)
                 err = pcm_block(pcm, false, block, period, &stage);
+            if (err >= 0)
+                previous_write = monotonic_ns();
         }
         while (err >= 0) {
             /* The first capture read starts the PCM. */
             if (desktop && (!capture || completed)) {
                 stage = "alsa-watermark";
                 err = wait_pcm(pcm, avail);
+                if (!capture) {
+                    writable = err;
+                    request = reply = submit = 0;
+                }
                 if (err < 0) {
                     if (err == -EPIPE)
                         reason = "XRUN";
@@ -168,8 +186,13 @@ int run_pcm(bool capture, bool unity, bool desktop)
             }
             if (!capture) {
                 stage = desktop ? "playback-handoff" : "stdin";
-                err = desktop ? desktop_block(completed, block)
-                              : pipe_block(false, block, period * OUTPUTS * sizeof(*block));
+                if (desktop) {
+                    request = monotonic_ns();
+                    err = desktop_block(completed, block);
+                    reply = monotonic_ns();
+                } else {
+                    err = pipe_block(false, block, period * OUTPUTS * sizeof(*block));
+                }
                 if (err > 0) {
                     stage = "validate";
                     err = validate(block, period, unity);
@@ -181,12 +204,16 @@ int run_pcm(bool capture, bool unity, bool desktop)
                 }
             }
             stage = capture ? "alsa-read" : "alsa-write";
+            if (desktop && !capture)
+                submit = monotonic_ns();
             err = pcm_block(pcm, capture, block, period, &stage);
             if (err < 0) {
                 if (err == -EPIPE)
                     reason = "XRUN";
                 break;
             }
+            if (desktop && !capture)
+                previous_write = monotonic_ns();
             if (capture) {
                 /* Read the complete hardware frame, but only pass LINE
                  * 1/2 to the desktop, in one small pipe transfer. */
@@ -206,15 +233,16 @@ int run_pcm(bool capture, bool unity, bool desktop)
     }
     /* Record when we first observed the failure. EOF can follow an earlier
      * underrun while blocked on stdin. Sample state before drop changes it. */
-    struct timespec t;
-    uint64_t mono_ns = 0;
-    if (!clock_gettime(CLOCK_MONOTONIC, &t))
-        mono_ns = (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+    uint64_t mono_ns = monotonic_ns();
     const char *state = opened ? snd_pcm_state_name(snd_pcm_state(pcm)) : "unopened";
     if (opened) {
         snd_pcm_drop(pcm);
         snd_pcm_close(pcm);
     }
+    if (previous_write)
+        fprintf(stderr, "%s pull prev_write_ns=%" PRIu64 " writable=%d request_ns=%" PRIu64
+                        " reply_ns=%" PRIu64 " submit_ns=%" PRIu64 "\n",
+                name, previous_write, writable, request, reply, submit);
     fprintf(stderr, "%s stopped (%s) stage=%s err=%d pcm_state=%s completed_periods=%" PRIu64
                     " mono_ns=%" PRIu64 "\n",
             name, reason ? reason : snd_strerror(err), stage, err, state ? state : "unknown",

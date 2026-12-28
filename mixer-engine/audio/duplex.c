@@ -41,6 +41,7 @@ struct graph {
     int supervisor;
     uint64_t deadline, last, earliest;
     uint64_t cycles, captured, queued, written;
+    uint64_t pull_ns, empty_ns, send_ns;
     unsigned silence;
     size_t read_offset, write_offset;
     bool unity, priming, ready, failed, requested;
@@ -61,6 +62,13 @@ static void fail(struct graph *g, const char *reason)
     if (!g->failed) {
         g->failed = true;
         close(STDOUT_FILENO);
+        /* Last accepted pull. Its index matches completed_periods on a
+         * failed write, but a failed watermark precedes the next pull.
+         * The main loop owns these stamps. Never log in an RT callback. */
+        if (g->pull_ns)
+            fprintf(stderr, "Desktop pull period=%llu received_ns=%llu empty_ns=%llu send_ns=%llu\n",
+                    (unsigned long long)g->written, (unsigned long long)g->pull_ns,
+                    (unsigned long long)g->empty_ns, (unsigned long long)g->send_ns);
         fprintf(stderr, "Stereo session stopped (%s) after %llu playback periods\n", reason,
                 (unsigned long long)g->written);
         pw_main_loop_quit(g->main);
@@ -150,8 +158,11 @@ static void playback_ready(void *data, uint64_t count)
     if (!g->requested || !supervised(g))
         return;
     int result = desktop_playback(g->desktop, g->playback[0]);
-    if (result == -EAGAIN)
+    if (result == -EAGAIN) {
+        if (!g->empty_ns)
+            g->empty_ns = now(CLOCK_MONOTONIC);
         return;
+    }
     size_t size = DESKTOP_FRAMES * sizeof(g->playback[0][0]);
     if (result < 0) {
         bool streaming;
@@ -159,6 +170,7 @@ static void playback_ready(void *data, uint64_t count)
         fail(g, why ? why : "invalid desktop MON queue");
         return;
     }
+    g->send_ns = now(CLOCK_MONOTONIC);
     if (send(STDOUT_FILENO, g->playback[0], size, MSG_DONTWAIT | MSG_NOSIGNAL) != (ssize_t)size) {
         fail(g, "desktop playback handoff");
         return;
@@ -180,6 +192,8 @@ static void playback_request(void *data, int fd, uint32_t mask)
         return;
     }
     g->written = completed;
+    g->pull_ns = now(CLOCK_MONOTONIC);
+    g->empty_ns = g->send_ns = 0;
     g->requested = true;
     playback_ready(g, 0);
 }

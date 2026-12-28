@@ -634,3 +634,17 @@ fallbacks since module load. A nonzero count or a dead IRQ blocks a new
 session until the fault has been investigated and the driver reloaded.
 If the device state is uncertain, leave cabling and power unchanged and
 avoid forced removal.
+
+On desktop playback failure, compare the worker's `oa_output pull` line
+with the bridge's `Desktop pull` line. The times are monotonic nanoseconds.
+`prev_write_ns` precedes the watermark wait. `writable` is ALSA's last
+reported availability in frames or a negative wait error. The hardware
+pointer can advance before the next write.
+
+For a failed write, match `period` to `completed_periods`. Follow
+`request_ns` → `received_ns` → `send_ns` → `reply_ns` → `submit_ns`
+to separate the handoff from the ALSA call. A nonzero `empty_ns` marks
+the first time the bridge lacked a block. Its wait includes scheduling
+delay. A failed watermark sends no new request, so the bridge can still
+show the preceding pull. The final `mono_ns` records when the worker
+noticed the failure.
