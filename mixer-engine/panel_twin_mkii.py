@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Console bindings for the isolated Twin MkII DUO probe's decoded samples."""
 
-from hardware import preamp_db_to_tapered
+from hardware import (MONITOR_READBACK_FLAGS, PREAMP_READBACK_FLAGS,
+                      monitor_hw_to_db, preamp_db_to_tapered, preamp_io_type)
 from metering import readback_meter_table
 
 
@@ -64,13 +65,11 @@ class TwinMkII:
             "/devices/0/AltMonSelection": values["altmon_selection"],
             "/devices/0/DirectMonitor": route,
             "/devices/0/FrontPanelFocus": selected,
-            self.mon + "/Mute": values["monitor_mute"],
-            self.mon + "/DimOn": values["monitor_dim"],
-            self.mon + "/MixToMono": values["monitor_mono"],
-            self.mon + "/CRMonitorLevel": (values["monitor_level_raw"] - 192) / 2.0,
+            **{f"{self.mon}/{prop}": values[key] for prop, key in MONITOR_READBACK_FLAGS},
+            self.mon + "/CRMonitorLevel": monitor_hw_to_db(values["monitor_level_raw"]),
             self.mon + "/CRMonitorLevelTapered": values["monitor_level_tapered"],
             self.mon + "/SelectedOnFront": focus == "monitor",
-            self.hp + "/CRMonitorLevel": (values["hp1_level_raw"] - 192) / 2.0,
+            self.hp + "/CRMonitorLevel": monitor_hw_to_db(values["hp1_level_raw"]),
             self.hp + "/SelectedOnFront": focus == "headphone",
         }
         if self.cue:
@@ -84,15 +83,14 @@ class TwinMkII:
             if route in ("input1", "input2"):
                 send = "on" if route == number else "off"
             result[base + "/DirectMonitor"] = send
-            result[base + "/IOType"] = "Line" if values[prefix + "micline"] else "Mic"
+            result[base + "/IOType"] = preamp_io_type(values[prefix + "micline"])
             # Preserve the individual link bits, including a disagreement.
             result[base + "/Stereo"] = values[prefix + "link"]
             pre = base + "/preamps/0/"
             gain = values[prefix + "gain"]
             result[pre + "Gain"] = float(gain)
             result[pre + "GainTapered"] = preamp_db_to_tapered(gain)
-            for prop, field in (("48V", "48v"), ("Pad", "pad"), ("LowCut", "lowcut"),
-                                ("Phase", "phase"), ("HiZ", "hiz")):
+            for prop, field in PREAMP_READBACK_FLAGS:
                 if prefix + field in values:
                     result[pre + prop] = values[prefix + field]
         return result

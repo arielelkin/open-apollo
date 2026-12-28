@@ -1024,6 +1024,26 @@ def encode_monitor_level(db: float) -> int:
     return max(0, min(384, int(round(192 + db * 2))))
 
 
+def monitor_hw_to_db(raw: int) -> float:
+    """Convert a MON or HP half-dB code without rounding or clipping it."""
+    return (raw - 192) / 2.0
+
+
+# Console property, decoded readback field. The daemon handles echoes
+# and paired channels. A panel observer publishes each physical bit.
+MONITOR_READBACK_FLAGS = (
+    ("Mute", "monitor_mute"), ("DimOn", "monitor_dim"), ("MixToMono", "monitor_mono"),
+)
+PREAMP_READBACK_FLAGS = (
+    ("48V", "48v"), ("Pad", "pad"), ("LowCut", "lowcut"), ("Phase", "phase"), ("HiZ", "hiz"),
+)
+
+
+def preamp_io_type(micline: bool) -> str:
+    """Stored input choice, independent of the front jack's Hi-Z override."""
+    return "Line" if micline else "Mic"
+
+
 _INV_SQRT2 = 0.7071067811865476  # 1/sqrt(2), exact -3.01 dB
 
 
@@ -4436,7 +4456,7 @@ class HardwareRouter:
             if control in ("CRMonitorLevel", "CRMonitorLevelTapered"):
                 if control == "CRMonitorLevelTapered":
                     hw_value = monitor_tapered_to_hw(float(value))
-                    db = (hw_value - 192) / 2.0
+                    db = monitor_hw_to_db(hw_value)
                 else:
                     db = float(value)
                     hw_value = encode_monitor_level(db)
@@ -4572,7 +4592,7 @@ class HardwareRouter:
                     return
                 if control == "CRMonitorLevelTapered":
                     hw_value = monitor_tapered_to_hw(float(value))
-                    db = (hw_value - 192) / 2.0
+                    db = monitor_hw_to_db(hw_value)
                 else:
                     db = float(value)
                     hw_value = encode_monitor_level(db)
@@ -5472,7 +5492,7 @@ class HardwareRouter:
         mon_raw = d2 & 0xFF
         hp1_raw = (d2 >> 8) & 0xFF
         result["monitor_level_raw"] = mon_raw
-        result["monitor_level_db"] = (mon_raw - 192) / 2.0
+        result["monitor_level_db"] = monitor_hw_to_db(mon_raw)
         result["monitor_level_tapered"] = monitor_hw_to_tapered(mon_raw)
         result["hp1_level_raw"] = hp1_raw
         result["hp1_level_tapered"] = monitor_hw_to_tapered(hp1_raw)

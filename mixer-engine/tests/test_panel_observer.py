@@ -507,6 +507,22 @@ def test_panel_sigterm_cancels_and_joins(monkeypatch):
 
     asyncio.run(run())
 
+def test_observer_preserves_disagreeing_link_bits_without_pair_writes(source, tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon.HardwareRouter, "link_readback", lambda *a: pytest.fail("link write"))
+    observer = daemon.PanelObserver(source, 0, tmp_path)
+    assert not observer.refresh_panel()
+    for i, expected in enumerate(((True, False), (False, True))):
+        text = TEXT.replace("41", str(i + 42))
+        rows = [row.replace("link 0", "link 1") if row.startswith(f"switches {i+1} ") else row
+                for row in text.splitlines()]
+        source.path.write_text("\n".join(rows) + "\n")
+        assert observer.refresh_panel()
+        for n, linked in enumerate(expected):
+            base = f"/devices/0/inputs/{n}"
+            assert observer.state.get_value(base + "/Stereo/value") is linked
+            assert observer.state.get_value(base + "/preamps/0/Gain/value") == 38 + n
+
+
 def test_panel_selection(source, tmp_path):
     observer = daemon.PanelObserver(source, 0, tmp_path)
     assert not observer.refresh_panel()

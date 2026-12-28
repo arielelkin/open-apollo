@@ -36,6 +36,33 @@ def selected(tree, outs=(14, 15, 16, 17, 18), ins=(0, 1, 2, 3)):
 
 
 class TestOutputIndexes:
+    def test_twin_x_gen2_generated_map(self, tmp_path):
+        from test_generated_device_maps import load_generator
+
+        gen = load_generator()
+        path = tmp_path / "twin.json"
+        path.write_text(gen.dump(gen.generate_for("apollo-twin-x-gen-2")))
+        tree = StateTree()
+        tree.load_device_map(path)
+        backend = FakeBackend()
+        router = HardwareRouter(backend, tree)
+        daemon = MixerDaemon(tree, router)
+        sync(daemon, backend, mon_raw=73, mute=True, dim=True, mono=True,
+             gains_c=[29, 30, 0, 0], hiz=(True, False),
+             flags={0: {"micline", "pad", "48v"}, 1: {"phase", "lowcut"}})
+        mon = f"{OUT}/{router.monitor_output_index()}"
+        assert val(tree, mon + "/CRMonitorLevel") == -59.5
+        for flag in ("Mute", "DimOn", "MixToMono"):
+            assert val(tree, f"{mon}/{flag}") is True
+        assert val(tree, f"{IN}/0/preamps/0/HiZ") is True
+        expected = [("Line", {"48V", "Pad"}), ("Mic", {"LowCut", "Phase"})]
+        for index, (mode, enabled) in enumerate(expected):
+            base = f"{IN}/{index}"
+            assert val(tree, base + "/IOType") == mode
+            assert val(tree, base + "/preamps/0/Gain") == 38 + index
+            for flag in ("48V", "Pad", "LowCut", "Phase"):
+                assert val(tree, f"{base}/preamps/0/{flag}") is (flag in enabled)
+
     def test_x4_monitor_and_headphones(self, daemon, backend, tree):
         pushed = {}
         push = daemon._push_to_clients
@@ -58,7 +85,9 @@ class TestOutputIndexes:
         router = HardwareRouter(backend, tree)
         d = MixerDaemon(tree, router)
         cue1_before = val(tree, f"{OUT}/18/Mute")
-        sync(d, backend, mon_raw=172, mute=True, mono=True)
+        sync(d, backend, mon_raw=172, mute=True, mono=True, flags={7: {"micline", "phase"}})
+        assert val(tree, f"{IN}/7/IOType") == "Line"
+        assert val(tree, f"{IN}/7/preamps/0/Phase") is True
         assert val(tree, f"{OUT}/22/CRMonitorLevel") == -10.0
         assert val(tree, f"{OUT}/22/Mute") is True
         assert val(tree, f"{OUT}/22/MixToMono") is True

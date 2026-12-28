@@ -16,6 +16,16 @@ def restore_taper():
     set_monitor_taper(None)
 
 
+def test_monitor_and_headphone_codes_round_trip_independent_of_taper():
+    for raw in range(193):
+        db = hardware.monitor_hw_to_db(raw)
+        assert db == -96 + raw * .5
+        assert hardware.encode_monitor_level(db) == raw
+    # Legacy clients can send values above the physical desktop range.
+    # Decoding must not silently collapse them onto the maximum.
+    assert hardware.monitor_hw_to_db(193) == .5
+
+
 def test_x4_table_regenerates_the_captured_luts():
     fwd, rev = mf.taper_luts(monitor_taper_table(load_descriptor("apollo-x4")))
     assert fwd == hardware._MONITOR_TAPER_FWD

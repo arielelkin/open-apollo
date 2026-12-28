@@ -60,11 +60,12 @@ from model_info import ModelInfo, monitor_param_allowed
 from hardware import (CLOCK_CONTROL_PATHS, CUE_34_OFF_RATE, effective_cue_count, CLOCK_SOURCE_MAP,
                       DRIVER_PARAM_CLOCK_SOURCE,
                       DRIVER_PARAM_SAMPLE_RATE, DRIVER_PARAM_TRANSPORT_RUNNING,
+                      MONITOR_READBACK_FLAGS, PREAMP_READBACK_FLAGS,
                       HardwareBackend, HardwareRouter, clock_source_names, encode_monitor_level,
                       device_clock_menu, isolated_panel_probe,
-                      fader_db_to_tapered, normalize_global,
+                      fader_db_to_tapered, monitor_hw_to_db, normalize_global,
                       pcie_link_below_minimum,
-                      pcie_link_text, preamp_db_to_tapered)
+                      pcie_link_text, preamp_db_to_tapered, preamp_io_type)
 import pipewire_state
 from metering import (NullMeter, ReadbackMeter, SILENCE_DB, find_apollo_card,
                       METER_TICK_SEC, make_meter,
@@ -1981,8 +1982,7 @@ class MixerDaemon:
             mon_base = f"/devices/0/outputs/{mon_out}"
             self._sync_level_readback(mon_base, "monitor", rb, last_rb)
 
-            for ctrl, key in (("Mute", "monitor_mute"), ("DimOn", "monitor_dim"),
-                              ("MixToMono", "monitor_mono")):
+            for ctrl, key in MONITOR_READBACK_FLAGS:
                 val = rb.get(key, False)
                 if val != last_rb.get(key):
                     self._push_to_clients(f"{mon_base}/{ctrl}", val)
@@ -2050,9 +2050,7 @@ class MixerDaemon:
                     router._gain_last[inp] = (gain_dB, time.monotonic())
 
             # Flags
-            for ctrl, key in [("48V", "48v"), ("Pad", "pad"),
-                              ("LowCut", "lowcut"), ("Phase", "phase"),
-                              ("HiZ", "hiz")]:
+            for ctrl, key in PREAMP_READBACK_FLAGS:
                 if f"{prefix}_{key}" not in rb:
                     continue    # HiZ: inputs 1-2 only
                 val = rb[f"{prefix}_{key}"]
@@ -2065,8 +2063,7 @@ class MixerDaemon:
             # IOType and Link (Stereo) are at input level, not preamps/0
             micline = rb.get(f"{prefix}_micline", False)
             if micline != last_rb.get(f"{prefix}_micline"):
-                iotype = "Line" if micline else "Mic"
-                self._push_to_clients(f"{in_base}/IOType", iotype)
+                self._push_to_clients(f"{in_base}/IOType", preamp_io_type(micline))
             # Link: the driver reports the bit on both preamps of a pair;
             # the leader's goes through the router's Link (the right leg
             # parks, the pans spread, the buses are rewritten), as a
@@ -2104,7 +2101,7 @@ class MixerDaemon:
         if any(self._readback_suppressed(p) for p in
                (level, tapered, level + "/value", tapered + "/value")):
             return
-        self._push_to_clients(level, (raw - 192) / 2.0)
+        self._push_to_clients(level, monitor_hw_to_db(raw))
         self._push_to_clients(tapered, rb[f"{key}_level_tapered"])
 
     def _sync_front_panel(self, rb: dict, last_rb: dict, preamps: list):
@@ -3127,7 +3124,7 @@ class MixerDaemon:
         if mon_out is not None:   # x4 18, x8p 22
             defaults[f"/devices/0/outputs/{mon_out}/MixInSource/value"] = "mon"
             defaults[f"/devices/0/outputs/{mon_out}/CRMonitorLevel/value"] = \
-                (mon_raw - 192) / 2.0
+                monitor_hw_to_db(mon_raw)
 
         # Push every input fader (x4: 24) via the state tree path (the
         # proven FaderLevel→bus coefficient pipeline).
@@ -4017,7 +4014,7 @@ class MixerDaemon:
                                           encode_monitor_level(v)))
             elif v is not None:
                 self._push_to_clients(f"{base}/CRMonitorLevel",
-                                      (monitor_tapered_to_hw(v) - 192) / 2.0)
+                                      monitor_hw_to_db(monitor_tapered_to_hw(v)))
 
         # A Snapshot or channel Preset name that exists is recalled
         self.commands.on_set(path, cmd.value, old=old_value, client=client.id)
