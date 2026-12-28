@@ -394,6 +394,66 @@ def test_direct_monitor_model_defaults(generated, slug, device, public, dsps, co
         assert not be.bus_params and not be.bus_params_r
 
 
+@pytest.mark.parametrize("slug,device,public,dsps,count", [
+    ("apollo-x4", 0x1F, 0x1A, 4, 4),
+    ("apollo-twin-x-gen-2", 0x3B, 0x25, 2, 2),
+])
+def test_direct_monitor_restored_device_name(gen, tmp_path, slug, device, public, dsps, count):
+    path = X4
+    if slug != "apollo-x4":
+        path = tmp_path / "map.json"
+        path.write_text(gen.dump(gen.generate_for(slug)))
+    tree = StateTree()
+    tree.load_device_map(path)
+    saved = tmp_path / "saved.json"
+    saved.write_text(json.dumps({"/devices/0/DeviceName/value": "Studio"}))
+    tree.enable_persistence(saved)
+    assert tree.get_value("/devices/0/DeviceName/value") == "Studio"
+
+    r, be = monitor_router(tree, slug, device, public, dsps)
+    assert r.configure_direct_monitor()
+    assert be.bus_params == be.bus_params_r == [(i, 0, 0.0) for i in range(count)]
+    be.clear()
+    r.on_set(f"{IN}/0/FaderLevel/value", 0.0)
+    for writes in (be.bus_params, be.bus_params_r):
+        assert [(bus, v) for bus, sub, v in writes if sub == 0] == [(0, 0.0)]
+
+
+def test_direct_monitor_live_rename_preserves_sends(tree):
+    r, be = monitor_router(tree)
+    assert r.configure_direct_monitor() and r.set_direct_monitor(True, 0)
+    be.clear()
+    assert tree.set("/devices/0/DeviceName/value", "Studio")
+    assert r.refresh_direct_monitor()
+    assert r.direct_monitor_inputs == (True, False, False, False)
+    assert not be.bus_params and not be.bus_params_r
+
+
+def test_direct_monitor_renamed_wrong_map_is_not_admitted():
+    tree = StateTree()
+    tree.load_device_map(X8P)
+    for prop in ("DeviceName", "DeviceTypeID"):
+        assert tree.set(f"/devices/0/{prop}/value", "Apollo x4")
+    r, be = monitor_router(tree)
+    assert not r.configure_direct_monitor()
+    assert not be.bus_params and not be.bus_params_r
+
+
+def test_direct_monitor_missing_map_identity_keeps_legacy_mix(tmp_path):
+    data = json.loads(X4.read_text())
+    del data["device_name"]
+    path = tmp_path / "unnamed.json"
+    path.write_text(json.dumps(data))
+    tree = StateTree()
+    tree.load_device_map(path)
+    assert tree.get_value("/devices/0/DeviceName/value") == "Apollo x4"
+    r, be = monitor_router(tree)
+    assert not r.configure_direct_monitor()
+    assert not be.bus_params and not be.bus_params_r
+    r.on_set(f"{IN}/0/FaderLevel/value", 0.0)
+    assert be.bus_params[0][2] > 0
+
+
 def test_direct_monitor_requires_positive_capability(tree):
     r, be = monitor_router(tree)
     for key, bad in (("public_type", 0), ("device_type", 0x36), ("connected", 0),

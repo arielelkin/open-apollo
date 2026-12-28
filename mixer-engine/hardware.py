@@ -2753,10 +2753,10 @@ class HardwareRouter:
         if isinstance(info, dict) and (info.get("device_type") != device or
                 info.get("public_type") != public or info.get("num_dsps") != dsps):
             return False
-        # Neither the router's x4 fallback nor a mismatched --device-map
-        # authorizes writes. Check both the descriptor and the actual tree.
+        # Compare the descriptor with the loaded map's metadata. A saved
+        # or live DeviceName edit must never change monitoring eligibility.
         if (not self.model_data.get("model") or
-                self._tree_value("/devices/0/DeviceName/value") != self.model_data["model"]):
+                getattr(self.state_tree, "device_name", None) != self.model_data["model"]):
             return False
         table = self._input_buses()
         for ch, bus in enumerate(buses):

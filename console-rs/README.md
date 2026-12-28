@@ -29,6 +29,10 @@ the device map and driver report compatible live strips. The switch
 requires Console writes enabled. The mixer reports its configuration.
 These paths have software coverage and await physical verification.
 Other models retain their existing routing when capability is unknown.
+Renaming a device does not change its monitoring support. A custom device
+map needs a top-level `device_name` matching the model descriptor. With a
+missing or mismatched name, existing fader routing applies and saved
+faders can send audio to the monitors.
 
 ## Front panel
 
