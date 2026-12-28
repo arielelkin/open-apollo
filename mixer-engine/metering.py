@@ -20,7 +20,6 @@ for all channels.
 
 import array
 import glob
-import json
 import logging
 import math
 import os
@@ -28,6 +27,8 @@ import re
 import subprocess
 import threading
 import time
+
+from pipewire_dump import graph_objects
 
 log = logging.getLogger("ua-metering")
 
@@ -389,7 +390,7 @@ def find_pipewire_capture_node(env):
     try:
         out = subprocess.run(["pw-dump"], env=env, capture_output=True,
                              timeout=10).stdout
-        objs = json.loads(out or b"[]")
+        objs = graph_objects(out)
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
     for obj in objs:

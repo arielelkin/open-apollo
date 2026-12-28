@@ -48,6 +48,16 @@ env -i PATH="$tmp/bin" HOME="$tmp/home" "$cli" desktop relative >error 2>&1 || r
 [[ "$rc" = 2 ]]
 grep -q 'use the private directory' error
 
+# The standalone CLI gets its desktop decoder from inside the archive.
+env -i PATH="$tmp/bin" HOME="$tmp/home" python3 -IB - "$cli" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import oa_desktop
+import pipewire_dump
+assert pipewire_dump.__file__.startswith(sys.argv[1] + "/")
+assert oa_desktop.graph_objects is pipewire_dump.graph_objects
+PY
+
 run --prefix "$prefix"
 grep -Fq 'oa-daemon-client --help' log
 run --prefix "$prefix" --uninstall
@@ -111,7 +121,11 @@ _, _, script, *args = shlex.split(command)
 sys.path.insert(0, str(Path(script).parent))
 import oa_console
 import oa_console_twin
+import oa_desktop
+import pipewire_state
 import ua_mixer_daemon
+
+assert oa_desktop.graph_objects is pipewire_state.graph_objects
 
 with patch.dict(sys.modules, {"gi.repository": SimpleNamespace(Gio=None, GLib=None)}), \
      patch.object(oa_console_twin, "check_tools") as tools, \

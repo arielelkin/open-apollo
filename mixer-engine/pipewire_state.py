@@ -27,6 +27,8 @@ import re
 import shutil
 import subprocess
 
+from pipewire_dump import graph_objects
+
 PREFIX = "/openapollo/pipewire"
 WRITABLE = ("ForceQuantum", "ForceRate")
 _DEFAULTS = {
@@ -230,10 +232,10 @@ class PipeWireState:
         env, owner = self.locate(card)
         dump = self.run(["pw-dump"], env) if env is not None else None
         try:
-            objs = json.loads(dump) if dump else None
+            objs = graph_objects(dump) if dump else None
         except ValueError:
             objs = None
-        if not isinstance(objs, list):
+        if objs is None:
             self.env = None
             self.values = {k: v for k, (_, v) in _DEFAULTS.items()}
             self.values["Owner"] = owner

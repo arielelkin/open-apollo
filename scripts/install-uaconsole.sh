@@ -407,7 +407,7 @@ install_audio() (
         mixer-engine/{json_frame_codec,metering,model_features,model_info,native_carrier}.py \
         mixer-engine/panel_{alsa,audio,control,readback,socket,twin_mkii}.py \
         mixer-engine/plugin_{license,lifecycle,publication,remote,remote_codec,transactions}.py \
-        mixer-engine/{pipewire_state,protocol,session_dirty,session_xml,state_tree}.py \
+        mixer-engine/{pipewire_dump,pipewire_state,protocol,session_dirty,session_xml,state_tree}.py \
         mixer-engine/{ua_catalogue,ua_mixer_daemon,ubjson_codec,wire_command_framer}.py
     install -Dm755 -- "$BRIDGE" "$stage/mixer-engine/audio/oa-pw-duplex"
     if command -v strip >/dev/null 2>&1; then

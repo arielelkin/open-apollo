@@ -99,6 +99,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   structure (`classify_vst2_iuadplug.py`): the Brainworx-framework plug-ins (`vst2_bx`) map
   with `--all` instead of failing the generic family's RTTI check, and a JUCE one goes to
   `dspaudioprocessor`, which asks for its facts by name (#127).
+- On PipeWire 1.0.x, the Console's PipeWire panel and capture meters now keep working
+  when `pw-dump` prints removal notices before or after the graph.
 - With native plug-in hosting on, the Virtual, S/PDIF and ADAT inputs can be stereo linked and
   unlinked. The daemon refused every link but Analog 1-2 / 3-4, though plug-in chains only
   ever sit on inputs 1-4 and a link elsewhere only rewrites the mix. Verified on an x4: linked

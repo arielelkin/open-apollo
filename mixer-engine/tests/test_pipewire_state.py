@@ -4,8 +4,9 @@
 import copy
 import json
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+import metering
 import pipewire_state as pw
 from fake_hw_daemon import FixturePipeWire
 from protocol import Command
@@ -14,6 +15,9 @@ from ua_mixer_daemon import RUNTIME_PROPERTIES, MixerClient, MixerDaemon
 
 DUMP = json.loads((Path(__file__).parent / "fixtures" /
                    "pipewire_dump.json").read_text())
+# PipeWire 1.0.x can report removals around a one-shot dump. ID 101
+# already belongs to the Apollo capture node in the snapshot.
+REMOVALS = '[{"id":101,"info":null}]\n[{"id":31,"props":null}]\n[{"id":42}]\n'
 
 TOP = """\
 S   ID  QUANT   RATE    WAIT    BUSY   W/Q   B/Q  ERR FORMAT           NAME
@@ -57,6 +61,42 @@ def test_fixture_lists_the_apollo_nodes_and_their_streams():
             v["MaxQuantum"], v["ForceQuantum"], v["Xruns"], v["Owner"]) == (
         True, 48000, 1024, 32, 2048, 0, 0, "pipewire (4242)")
     assert json.loads(v["AllowedRates"]) == [44100, 48000, 96000]
+
+
+def test_removal_notices_leave_the_pipewire_panel_intact():
+    s, _ = state(top=TOP)
+    expected = s.poll()
+    graph = json.dumps(DUMP)
+    for dump in (REMOVALS + graph, graph + REMOVALS, REMOVALS + graph + REMOVALS):
+        s.run = Mock(side_effect=[dump, TOP])
+        assert s.poll() == expected
+
+
+def test_meter_finds_the_capture_node_amid_removals():
+    graph = json.dumps(DUMP).encode()
+    with patch.object(metering.subprocess, "run") as run:
+        for dump in (graph, REMOVALS.encode() + graph + REMOVALS.encode()):
+            run.return_value.stdout = dump
+            assert metering.find_pipewire_capture_node({}) == "alsa_input.pci-test.pro-input-0"
+
+
+def test_missing_malformed_or_ambiguous_snapshot_is_unavailable():
+    graph = json.dumps(DUMP)
+    s, _ = state()
+    assert s.poll()["Available"]
+    with patch.object(metering.subprocess, "run") as run:
+        for dump in ("[]", REMOVALS, graph * 2, graph + "broken",
+                     graph + '[{"id":true}]', graph + '[{"id":101,"info":{}}]'):
+            s.run = Mock(return_value=dump)
+            v = s.poll()
+            assert not v["Available"] and s.env is None
+            assert v["Owner"] == "pipewire (4242)" and v["Nodes"] == "[]"
+            assert s.force("ForceQuantum", 256) is None
+            s.run.assert_called_once_with(["pw-dump"], {})
+            run.return_value.stdout = dump.encode()
+            assert metering.find_pipewire_capture_node({}) is None
+        run.return_value.stdout = graph.encode() + b"\xff"
+        assert metering.find_pipewire_capture_node({}) is None
 
 
 def test_pw_top_gives_the_running_quantum_and_xruns():
