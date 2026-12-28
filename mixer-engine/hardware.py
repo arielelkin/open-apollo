@@ -1402,6 +1402,29 @@ def uint32_to_float(u: int) -> float:
 
 # ── Hardware Backend ────────────────────────────────────────────────
 
+def board_query(fd: int) -> tuple[int, int, tuple]:
+    """Read plug-in authorization using a caller-owned Apollo device fd.
+
+    Returns (date, epoch, words): the date word the driver sent with
+    the query, the plug-in host epoch the answer belongs to and the
+    768 words exactly as the device returned them (words[i] is for the
+    plug-in with render id 0x800 + i; plugin_license decodes them).
+    Raises OSError on failure, preserving the driver's errno. The
+    read-only query can block for up to ~2 s while the device answers.
+    """
+    if fd < 0:
+        raise OSError(errno.ENODEV, "no device open")
+    # Filled in place: an immutable argument is limited to 1024 bytes
+    buf = bytearray(_BOARD_QUERY_SIZE)
+    struct.pack_into('<I', buf, 0, _BOARD_QUERY_SIZE)
+    fcntl.ioctl(fd, UA_IOCTL_BOARD_QUERY, buf, True)
+    _size, _flags, date, _reserved, epoch = struct.unpack_from(
+        _BOARD_QUERY_HEAD, buf, 0)
+    words = struct.unpack_from(f'<{UA_BOARD_QUERY_WORDS}I', buf,
+                               struct.calcsize(_BOARD_QUERY_HEAD))
+    return date, epoch, words
+
+
 def isolated_panel_probe():
     """The explicitly selected test BDF excludes ordinary hardware sessions."""
     try:
@@ -2368,33 +2391,8 @@ class HardwareBackend:
         return bool(self.features2() & UA_FEAT2_PLUGIN_HOST)
 
     def board_query(self) -> tuple[int, int, tuple]:
-        """UA_IOCTL_BOARD_QUERY: the device's per-plug-in authorization
-        answer, read fresh from the device by the driver.
-
-        Returns (date, epoch, words): the date word the driver sent with
-        the query, the plug-in host epoch the answer belongs to and the
-        768 words exactly as the device returned them (words[i] is for the
-        plug-in with render id 0x800 + i; plugin_license decodes them).
-        Raises OSError on any failure, the driver's errno unchanged:
-        EOPNOTSUPP (plugin_host=0), EBUSY, ETIMEDOUT, EPROTO, ESTALE,
-        ERANGE, ENODEV; ENOTTY from a driver without the ioctl.
-
-        Read-only: nothing about authorization is sent but this query, and
-        nothing is kept.  It blocks until the device answers (up to ~2 s):
-        callers run it off the event loop thread.
-        """
-        fd = self.fd
-        if fd < 0:
-            raise OSError(errno.ENODEV, "no device open")
-        # Filled in place: an immutable argument is limited to 1024 bytes
-        buf = bytearray(_BOARD_QUERY_SIZE)
-        struct.pack_into('<I', buf, 0, _BOARD_QUERY_SIZE)
-        fcntl.ioctl(fd, UA_IOCTL_BOARD_QUERY, buf, True)
-        _size, _flags, date, _reserved, epoch = struct.unpack_from(
-            _BOARD_QUERY_HEAD, buf, 0)
-        words = struct.unpack_from(f'<{UA_BOARD_QUERY_WORDS}I', buf,
-                                   struct.calcsize(_BOARD_QUERY_HEAD))
-        return date, epoch, words
+        """Read fresh authorization with board_query on this session's fd."""
+        return board_query(self.fd)
 
     def get_system_info(self) -> dict | None:
         """UA_IOCTL_GET_SYSTEM_INFO as a dict (every field of

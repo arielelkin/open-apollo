@@ -442,6 +442,13 @@ class TestIoctl:
         assert struct.unpack_from('<I', sent)[0] == 3096
         assert not any(sent[4:])
 
+    def test_board_query_uses_the_caller_fd(self, monkeypatch):
+        drv = FakeIoctl(monkeypatch)
+        fd = 12345
+
+        assert hardware.board_query(fd) == (0x01234567, 0x1122334455667788, drv.words)
+        assert [(call[0], call[1]) for call in drv.calls] == [(fd, hardware.UA_IOCTL_BOARD_QUERY)]
+
     @pytest.mark.parametrize("err", [errno.EOPNOTSUPP, errno.EBUSY,
                                      errno.ETIMEDOUT, errno.EPROTO,
                                      errno.ESTALE, errno.ERANGE, errno.ENODEV,
