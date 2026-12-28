@@ -115,7 +115,7 @@ static enum fault {
 	DIRECT_BLIP, HP_AFTER, BUSY_AGAIN, REVERSE_FLAGS, LATE_GAIN,
 	FOCUS_BLIP, SELECT_AFTER, SOURCE_AFTER, HP_BLIP,
 	CLAIM_CUSTOM1, CLAIM_UNISON2, CLAIM_AFTER, CLAIM_BLIP,
-	SOURCE_BEFORE, GAIN_BLIP, CLAIM_WAIT, CLAIM_ACK_WAIT,
+	SOURCE_BEFORE, GAIN_BLIP, CLAIM_WAIT, CLAIM_ACK_WAIT, DIRECT_ACK_WAIT,
 	BAD_STATUS, STALE_SAMPLE, PANEL_BLIP, CACHED_GEOMETRY,
 } fault;
 
@@ -325,6 +325,11 @@ static void msleep(int ms)
 		/* A claim lasts just one wake, between two serviced samples. */
 		u->audio.preamp[1].custom = ticks == (fault == CLAIM_WAIT ? 1 : 2);
 		if (u->audio.preamp[1].custom)
+			return;
+	}
+	if (fault == DIRECT_ACK_WAIT) {
+		routed = ticks == 2 ? 1 : 0;
+		if (routed)
 			return;
 	}
 	u->mixer_rb_generation++;
@@ -1129,6 +1134,26 @@ static void source_readiness(void)
 	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
 	const struct ua_mkii_source_failure *f = &s->source_failure;
 	const unsigned int count = ARRAY_SIZE(readiness);
+	const enum fault between[] = { CLAIM_ACK_WAIT, DIRECT_ACK_WAIT };
+
+	/* A claim on input 2 or a route mismatch can be visible at a
+	 * waiter wake without a new panel generation. Both preamps
+	 * must stay free and both sends off for MIC 1.
+	 */
+	source_runtime(3);
+	fault = CLAIM_WAIT;
+	assert(change(UA_MKII_MICLINE1, 0) == -ESTALE && ticks == 1);
+	assert(!writes && !s->attempted && !s->invalid && !f->reason && reads == count);
+	for (unsigned int i = 0; i < ARRAY_SIZE(between); i++) {
+		source_runtime(3);
+		fault = between[i];
+		assert(change(UA_MKII_MICLINE1, 0) == -EIO && ticks == 2);
+		assert(s->invalid && s->published == 1 && !s->verified);
+		assert(f->reason && !strcmp(f->reason, "eligibility") && f->error == -EIO);
+		assert(f->generation == 4 && f->seq_wr == 11 && !f->moved);
+		assert(change(UA_MKII_MICLINE1, 0) == -EIO);
+		assert(writes == 3 && !sends && reads == 2 * count);
+	}
 
 	/* The first two checks precede publication. A preflight failure
 	 * cannot leave a diagnostic for a command that was never posted.

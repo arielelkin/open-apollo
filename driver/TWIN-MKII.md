@@ -589,8 +589,10 @@ Keep the option disabled for normal use and select the source physically.
 Select MON and mute it at minimum. HP must be at minimum. Both sends,
 DIM, MONO, ALT, talkback, Hi-Z, link and both stored 48V flags must be
 off. Both preamps must be unowned, with gains from 10 to 47 dB and the
-other input on LINE. The driver checks all these conditions again during
-the change. An unchanged original sample may lag DSP consumption. Two
+other input on LINE. In mode 3 the driver rechecks these conditions on
+every serviced sample and each time the request wakes, even if the
+panel generation is unchanged. Ownership and direct routing are checked
+from cached state. An unchanged original sample may lag DSP consumption. Two
 newer samples must show the requested source with all other panel fields
 unchanged. A missing confirmation after publication blocks further writes,
 including an attempted return to the original source.

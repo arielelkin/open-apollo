@@ -64,6 +64,17 @@ static bool ua_mkii_edit_ready(struct ua_device *ua, unsigned int ch)
 			gain >= UA_PREAMP_GAIN_MIN_DB && gain <= UA_PREAMP_GAIN_MAX_DB);
 }
 
+/* Ownership and direct routing can change without advancing the panel
+ * generation. Recheck cached state at each wake and serviced sample.
+ */
+static bool ua_mkii_input_ready(struct ua_device *ua)
+{
+	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
+
+	return (!s->edit_input || ua_mkii_edit_ready(ua, s->edit_input - 1)) &&
+		(!s->source_busy || ua_mkii_panel_eligible(ua, UA_MKII_BENCH_INPUT));
+}
+
 static void ua_mkii_hp_reset(struct ua_mkii_monitor_state *s)
 {
 	s->hp_zero = false;
@@ -248,8 +259,7 @@ void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns)
 	else if (mkii_controls && !ua_mkii_panel_words_valid(rb))
 		reason = "words";
 	else if ((ua_mkii_desktop() && UA_RB_MON_VOLUME(rb[2]) > 192) ||
-		 (s->edit_input && !ua_mkii_edit_ready(ua, s->edit_input - 1)) ||
-		 (s->source_busy && !ua_mkii_panel_eligible(ua, UA_MKII_BENCH_INPUT)) ||
+		 !ua_mkii_input_ready(ua) ||
 		 (ua_mkii_desktop() && ua->audio.transport_running && !s->direct_busy &&
 		  !s->source_busy && ua_strips_mkii_monitor(ua) < 0))
 		reason = "eligibility";
@@ -601,7 +611,7 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 		/* Ownership can change without a new panel generation. The
 		 * lock stays held from this check through publication.
 		 */
-		if (s->edit_input && !ua_mkii_edit_ready(ua, s->edit_input - 1))
+		if (!ua_mkii_input_ready(ua))
 			return -EIO;
 		if (ua->mixer_rb_generation == s->generation)
 			continue;
@@ -643,8 +653,10 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 			ua_mkii_source_failed(ua, "stale", -ETIMEDOUT);
 			return -ETIMEDOUT;
 		}
-		if (s->edit_input && !ua_mkii_edit_ready(ua, s->edit_input - 1))
+		if (!ua_mkii_input_ready(ua)) {
+			ua_mkii_source_failed(ua, "eligibility", -EIO);
 			return -EIO;
+		}
 		if (ua->mixer_rb_generation == s->generation)
 			continue;
 		ret = ua_mkii_monitor_sample(ua, &obs, scope);
