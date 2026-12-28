@@ -327,7 +327,7 @@ def test_desktop3_preamp_keeps_original_source_through_confirmation(case, gain_o
             key = "micgain1" if gain_only and not line else "gain1"
             command = f"{session.nonce} {key} 65\n".encode()
             response = await request(session.path, command)
-            if case == "other" or (case == "reserved" and not gain_only):
+            if case == "other":
                 assert response == b"applied " + command and not session.invalid
                 assert session.previous == source.current and session.nonce
             elif case in ("queued", "withdrawn"):

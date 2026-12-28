@@ -108,11 +108,11 @@ def _desktop_sources(values):
     return tuple(key for i, key in enumerate(SOURCE_KEYS) if values[f"preamp_{1-i}_micline"])
 
 
-def _desktop_preamp(values, i, mic, *, gain_only=False):
+def _desktop_preamp(values, i, mic):
     """Keep the original source eligible throughout an independent edit."""
     p = f"preamp_{i}_"
     line = values[p + "micline"]
-    if (type(line) is not bool or line == mic or (gain_only and values.get(p + "invalid_mic_gain"))
+    if (type(line) is not bool or line == mic or (mic and values.get(p + "invalid_mic_gain"))
             or any(values[f"preamp_{j}_link"] is not False for j in range(2))
             or (i == 0 and values["preamp_0_hiz"] is not False)):
         return False
@@ -131,7 +131,7 @@ def desktop_options(values, *, source_switch=False, mic_controls=False, mic_gain
     for i in range(2):
         mic = values[f"preamp_{i}_micline"] is False
         gain_only = mic and mic_controls is not True
-        if not _desktop_preamp(values, i, mic, gain_only=gain_only):
+        if not _desktop_preamp(values, i, mic):
             continue
         if gain_only:
             if mic_gain is True:
@@ -516,8 +516,7 @@ class PanelControls(LocalMonitor):
             if now - self.stamp >= .5:
                 self.mismatch = True
             edit = self.preamp_change
-            if edit and not _desktop_preamp(values, int(edit.operation[-1]) - 1, edit.mic,
-                                             gain_only=edit.operation in MIC_GAIN_KEYS):
+            if edit and not _desktop_preamp(values, int(edit.operation[-1]) - 1, edit.mic):
                 # Once the driver and observer have both seen the requested
                 # value, a panel change supersedes it just like a knob turn.
                 if self.write_complete and self.moved and values["direct_monitor"] == self.route:

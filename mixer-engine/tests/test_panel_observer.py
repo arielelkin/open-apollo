@@ -219,18 +219,27 @@ def test_desktop_mic_gain_checks_unclamped_code_per_input(i):
     text = text.replace("gain 38", "gain 65").replace("gain 39", "gain 65")
     original = panel.decode(text)[1]  # Older drivers omit the raw words.
     options = desktop_options(original, mic_gain=True)
+    full_options = desktop_options(original, mic_controls=True)
     key = f"micgain{i+1}"
+    full_targets = {f"gain{i+1}": 10, f"hpf{i+1}": 1-i, f"phase{i+1}": 1-i, f"micpad{i+1}": i}
     assert key in options
+    assert full_targets.keys() <= set(full_options)
     change = Change(key, 10, 41, 1, desktop3=True, mic=True)
+    full_changes = [Change(k, target, 41, 1, desktop3=True, mic=True) for k, target in full_targets.items()]
     for code in (0, 56, *range(57, 64)):
         word = 0x1000f000 | (code << (6 * i)) | (56 << (6 * (1-i)))
         values = panel.decode(text + row(word))[1]
         assert values[f"preamp_{i}_gain"] == 65
         assert desktop_options(values, mic_gain=True) == tuple(k for k in options if code == 56 or k != key)
         assert bool(change.expected(values)) is (code == 56)
-        assert desktop_options(values, mic_controls=True) == desktop_options(original, mic_controls=True)
+        expected_full = tuple(k for k in full_options if code == 56 or k not in full_targets)
+        assert desktop_options(values, mic_controls=True) == expected_full
+        for full_change in full_changes:
+            assert bool(full_change.expected(values)) is (code == 56)
     for bad in (row(0xe38) * 2, "panel sample_ns bad\n"):
-        assert desktop_options(panel.decode(text + bad)[1], mic_gain=True) == desktop_options(original)
+        values = panel.decode(text + bad)[1]
+        assert desktop_options(values, mic_gain=True) == desktop_options(original)
+        assert desktop_options(values, mic_controls=True) == desktop_options(original)
     line = TEXT.replace("gain 38", "gain 0").replace("gain 39", "gain 0")
     assert panel.decode(line + row(0)) == panel.decode(line)
 
