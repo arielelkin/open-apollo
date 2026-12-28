@@ -94,6 +94,28 @@ PAD and source changes unavailable in software. Isolate outputs and disable
 input monitoring during testing. Gain changes can reach headphones even
 when MON is muted.
 
+### Optional preamp edits
+
+Update the mixer, Console and CLI together before enabling this option.
+Older clients can reject the entire control list when it contains a new
+combination of permissions.
+
+Append `--allow-preamp-edits` to enable MIC gain, low cut and polarity on
+inputs already set to MIC, plus link and unlink for a matched pair of rear
+LINE inputs. This requires a build with `mkii_preamp_edits`. Choose only one
+of `--allow-preamp-edits` and `--allow-mic-gain`. Either can be combined with
+`--allow-idle-clock`.
+
+The private `preamp-edits` file pins the reviewed module digest. The worker
+checks it at `prepare` and `load` before passing `mkii_preamp_edits=Y`.
+`mkii_mic_gain`, `mkii_mic_controls` and `mkii_source_switch` stay disabled.
+Use the front panel to change input source, MIC PAD or phantom power.
+
+The MIC edits use the same per-input conditions as the gain-only option.
+For LINE link and unlink, both rear inputs must be set to LINE with matching
+gain, PAD, low cut and polarity. Keep phantom off on both inputs and the
+front Hi-Z jack empty. Both inputs must be free of plug-in ownership.
+
 ### Optional cold clock change
 
 Some cold starts report an internal 44.1 kHz firmware clock while the host

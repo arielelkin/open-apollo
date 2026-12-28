@@ -46,7 +46,15 @@ static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value
 
 	if (ua->audio.preamp[ch].custom || ua->audio.preamp[ch].unison_owned)
 		return -EBUSY;
-	if (ua_mkii_desktop() && !ua_mkii_desktop_source(id)) {
+	/* A physical source or PAD operation can start before its switch
+	 * changes. Do not stage an edit against the outgoing source.
+	 */
+	if (rb[3] & (BIT(12) | BIT(13)))
+		return -ESTALE;
+	if (ua_mkii_desktop() && id == UA_MKII_LINK) {
+		if (!mkii_preamp_edits || !ua_mkii_link_editable(ua))
+			return -EPERM;
+	} else if (ua_mkii_desktop() && !ua_mkii_desktop_source(id)) {
 		if ((id > UA_MKII_PHASE2 && id != UA_MKII_MICPAD1 && id != UA_MKII_MICPAD2) ||
 		    !ua_mkii_edit_ready(ua, ch))
 			return -EPERM;
@@ -54,6 +62,7 @@ static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value
 		 * edit_ready rechecks the source and live guards through readback.
 		 */
 		if (!UA_RB_PREAMP_MICLINE(rb[0], ch) && !mkii_mic_controls &&
+		    !(mkii_preamp_edits && id <= UA_MKII_PHASE2) &&
 		    !(mkii_mic_gain && (id == UA_MKII_GAIN1 || id == UA_MKII_GAIN2)))
 			return -EPERM;
 	} else if (id >= UA_MKII_MICLINE1) {
@@ -296,7 +305,8 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 	s->hp_busy = scope == UA_MKII_HEADPHONES;
 	s->source_busy = ua_mkii_desktop() && scope == UA_MKII_BENCH_INPUT;
 	if (ua_mkii_desktop() && !s->source_busy && id >= UA_MKII_GAIN1)
-		s->edit_input = 1 + ua_mkii_input_channel(id);
+		s->edit_input = id == UA_MKII_LINK ? (BIT(0) | BIT(1)) :
+				BIT(ua_mkii_input_channel(id));
 	s->attempted++;
 	ret = ua_mkii_monitor_change(ua, batch, ret, expires, scope);
 	if (ret)

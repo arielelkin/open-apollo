@@ -154,6 +154,7 @@ class Install(Offline):
         install.write_tree(42, self.firmware, self.stage)
         self.assertFalse((self.root / "idle-clock").exists())
         self.assertFalse((self.root / "mic-gain").exists())
+        self.assertFalse((self.root / "preamp-edits").exists())
         module = self.root / profile.MODULE.name
         self.assertEqual(trusted.digest(module), (self.root / "ua_apollo.ko.sha256").read_text())
         self.assertEqual((self.root / "uid").read_text(), "42")
@@ -221,6 +222,44 @@ class Install(Offline):
         self.assertEqual((self.root / "mic-gain").read_text(), trusted.digest(self.module))
         self.assertFalse((self.root / "idle-clock").exists())
 
+    def test_preamp_edits_require_driver_support_and_have_a_separate_pin(self):
+        self.simulated_host()
+        self.info["parm"] += "\nmkii_mic_gain:option"
+        with self.assertRaisesRegex(RuntimeError, "missing mkii_preamp_edits"):
+            install.install(42, self.firmware, allow_preamp_edits=True)
+        self.assertFalse(self.root.exists())
+        self.assertEqual(self.commands, [])
+        self.info["parm"] += "\nmkii_preamp_edits:option"
+        install.install(42, self.firmware, allow_preamp_edits=True, allow_idle_clock=True)
+        self.assertTrue((self.root / "idle-clock").exists())
+        self.assertFalse((self.root / "mic-gain").exists())
+        marker = self.root / "preamp-edits"
+        pin = trusted.digest(install.MODULE)
+        self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
+        self.assertEqual(marker.read_text(), pin)
+        marker.write_text("changed")
+        with self.assertRaisesRegex(RuntimeError, "changed preamp-edits authorization"):
+            install.remove(42)
+        marker.write_text(pin)
+        install.remove(42)
+        self.assertFalse(self.root.exists())
+
+    def test_preamp_edits_cli_conflicts_and_unprivileged_stage(self):
+        argv = ["install.py", "--uid", "42", "--allow-preamp-edits"]
+        stage = ["--firmware-dir", str(self.firmware), "--stage", str(self.stage)]
+        for invalid in (["--remove"], ["--allow-mic-gain", *stage]):
+            with patch.multiple(install.sys, argv=[*argv, *invalid], stderr=None):
+                with self.assertRaises(SystemExit) as exc:
+                    install.main()
+                self.assertEqual(exc.exception.code, 2)
+        self.assertFalse(self.stage.exists())
+        self.info["parm"] += "\nmkii_mic_gain:option\nmkii_preamp_edits:option"
+        with patch.object(install.sys, "argv", [*argv, *stage]), \
+                patch.object(install.os, "umask"), patch.object(install.os, "geteuid", return_value=42):
+            install.main()
+        self.assertEqual((self.root / "preamp-edits").read_text(), trusted.digest(self.module))
+        self.assertFalse((self.root / "mic-gain").exists())
+
     def test_wrong_payload_and_symlink_are_rejected(self):
         path = self.firmware / "0eb.bill"
         path.write_bytes(b"wrong")
@@ -235,7 +274,7 @@ class Install(Offline):
 
     def test_dependencies_are_module_names_only(self):
         module = self.root / profile.MODULE.name
-        self.assertEqual(trusted.check_module(module), (["snd-pcm", "snd"], None))
+        self.assertEqual(trusted.check_module(module), (["snd-pcm", "snd"], None, None))
         for unsafe in ("--option", "dir/module", "ua-apollo", "snd,"):
             self.info["depends"] = unsafe
             with self.assertRaisesRegex(RuntimeError, "dependency"):

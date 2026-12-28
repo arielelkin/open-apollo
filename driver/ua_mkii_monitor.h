@@ -64,6 +64,36 @@ static bool ua_mkii_edit_ready(struct ua_device *ua, unsigned int ch)
 			gain >= UA_PREAMP_GAIN_MIN_DB && gain <= UA_PREAMP_GAIN_MAX_DB);
 }
 
+/* LINK is a single setting with feedback on both rear inputs. Neither
+ * preamp may implicitly acquire the other one's source or gain.
+ */
+static bool ua_mkii_link_editable(struct ua_device *ua)
+{
+	const struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
+	const u32 *rb = ua->mixer_rb_data;
+	unsigned int ch;
+
+	if (UA_RB_HIZ_DETECT(rb[0], 0) ||
+	    UA_RB_PREAMP_LINK(rb[0], 0) != UA_RB_PREAMP_LINK(rb[0], 1) ||
+	    (rb[3] & (BIT(12) | BIT(13))))
+		return false;
+	for (ch = 0; ch < 2; ch++) {
+		u32 gain = UA_RB_PREAMP_GAIN_DB(rb[3], ch);
+
+		if (!UA_RB_PREAMP_MICLINE(rb[0], ch) || UA_RB_PREAMP_48V(rb[0], ch) ||
+		    gain < UA_PREAMP_GAIN_MIN_DB || gain > UA_PREAMP_GAIN_MAX_DB ||
+		    ua->audio.preamp[ch].custom || ua->audio.preamp[ch].unison_owned)
+			return false;
+	}
+	/* A physical turn can arrive in the first unlinked sample. Only the
+	 * two LINK bits confirm the command once both inputs are independent.
+	 */
+	if (s->published > s->verified && !(s->target_flags & s->field_mask) &&
+	    !UA_RB_PREAMP_LINK(rb[0], 0))
+		return true;
+	return ua_mkii_link_matched(rb);
+}
+
 /* Ownership and direct routing can change without advancing the panel
  * generation. Recheck cached state at each wake and serviced sample.
  */
@@ -71,6 +101,8 @@ static bool ua_mkii_input_ready(struct ua_device *ua)
 {
 	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
 
+	if (s->edit_input == (BIT(0) | BIT(1)))
+		return ua_mkii_link_editable(ua);
 	return (!s->edit_input || ua_mkii_edit_ready(ua, s->edit_input - 1)) &&
 		(!s->source_busy || ua_mkii_panel_eligible(ua, UA_MKII_BENCH_INPUT));
 }

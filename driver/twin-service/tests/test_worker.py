@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 from hashlib import sha256
 import io
+import os
 import subprocess as sp
 from unittest.mock import Mock, call, patch
 
@@ -58,9 +59,11 @@ class Protocol(Offline):
         self.assertEqual(sock.replies, [profile.GREETING, b"ok prepare\n"])
         self.calls.load.assert_not_called()
 
-    def test_load_cannot_request_gain(self):
-        with self.assertRaises(RuntimeError):
-            self.device.serve(Stream(b"prepare\nload mkii_mic_gain=Y\n"))
+    def test_load_cannot_request_preamp_permissions(self):
+        for key in (b"mkii_mic_gain", b"mkii_preamp_edits"):
+            with self.assertRaises(RuntimeError):
+                self.device.serve(Stream(b"prepare\nload " + key + b"=Y\n"))
+            self.device.phase = "new"
         self.calls.load.assert_not_called()
 
     def test_disconnect_or_bad_message_after_grant_never_stops(self):
@@ -115,12 +118,19 @@ class Session(Offline):
             (worker.ROOT / "dsp" / (key + ".bill")).write_bytes(key.encode())
             pins[key] = sha256(key.encode()).hexdigest()
         self.dependencies = []
-        self.use(patch.multiple(
-            worker, PINS=pins, trusted=Mock(),
-            check_module=lambda path, *, allow_mic_gain: (self.dependencies, allow_mic_gain),
-        ))
-        self.use(patch.object(trusted, "PINS", pins))
+        self.module_params = {*profile.FIXED, "mkii_test_bdf", "mkii_mic_gain", "mkii_preamp_edits"}
+        self.use(patch.multiple(worker, PINS=pins, trusted=Mock()))
+        self.use(patch.multiple(trusted, PINS=pins, run=self.modinfo))
         self.run = self.use(patch.object(worker, "run", side_effect=self.command))
+
+    def modinfo(self, program, flag, field, module):
+        self.assertEqual((program, flag, module), ("/usr/sbin/modinfo", "-F", worker.MODULE))
+        return {
+            "name": "ua_apollo",
+            "vermagic": os.uname().release,
+            "parm": "\n".join(sorted(self.module_params)),
+            "depends": ",".join(self.dependencies),
+        }[field]
 
     def command(self, program, *args):
         if program == "/usr/sbin/insmod":
@@ -289,6 +299,7 @@ class Session(Offline):
     def test_loaded_disconnect_holds_and_parameter_change_blocks_commands(self):
         self.device.serve(Stream(b"prepare\nload\n"))
         self.assertEqual(self.device.params["mkii_mic_gain"], "N")
+        self.assertEqual(self.device.params["mkii_preamp_edits"], "N")
         self.assertTrue(worker.HOLD.exists())
         self.assertFalse(worker.FW.exists())
         self.assertEqual(worker.RULE.read_bytes(), profile.isolation_rules(self.dev.name))
@@ -304,7 +315,7 @@ class Session(Offline):
         marker.write_text(worker.digest(worker.MODULE))
         marker.chmod(0o600)
         self.device.serve(Stream(b"prepare\nload\n"))
-        expected = dict(profile.parameters(self.dev.name), mkii_mic_gain="Y")
+        expected = dict(profile.parameters(self.dev.name), mkii_mic_gain="Y", mkii_preamp_edits="N")
         self.assertEqual(self.device.params, expected)
         self.device.profile()
         (worker.MOD / "parameters" / "mkii_mic_gain").write_text("N")
@@ -323,6 +334,55 @@ class Session(Offline):
             self.device.prepare()
         marker.chmod(0o600)
         self.device.prepare()
+        marker.unlink()
+        with self.assertRaisesRegex(RuntimeError, "driver profile changed"):
+            self.device.load()
+        self.assertFalse(worker.MOD.exists())
+        self.assertFalse(worker.HOLD.exists())
+
+    def test_gain_permission_still_works_on_modules_without_preamp_edits(self):
+        self.module_params.remove("mkii_preamp_edits")
+        marker = worker.ROOT / "mic-gain"
+        marker.write_text(worker.digest(worker.MODULE))
+        marker.chmod(0o600)
+        self.device.serve(Stream(b"prepare\nload\n"))
+        self.assertEqual(self.device.params, dict(profile.parameters(self.dev.name), mkii_mic_gain="Y"))
+        self.device.profile()
+
+    def test_preamp_edits_pin_enables_the_desktop_gate_and_checks_readback(self):
+        marker = worker.ROOT / "preamp-edits"
+        marker.write_text(worker.digest(worker.MODULE))
+        marker.chmod(0o600)
+        self.device.serve(Stream(b"prepare\nload\n"))
+        expected = dict(profile.parameters(self.dev.name), mkii_mic_gain="N", mkii_preamp_edits="Y")
+        self.assertEqual(self.device.params, expected)
+        self.device.profile()
+        (worker.MOD / "parameters" / "mkii_preamp_edits").write_text("N")
+        with self.assertRaisesRegex(RuntimeError, "driver profile"):
+            self.device.profile()
+
+    def test_invalid_conflicting_or_changed_preamp_edits_permission_blocks_load(self):
+        marker = worker.ROOT / "preamp-edits"
+        pin = worker.digest(worker.MODULE)
+        marker.write_text(pin)
+        marker.chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, "invalid preamp edits authorization"):
+            self.device.prepare()
+        marker.chmod(0o600)
+        gain = worker.ROOT / "mic-gain"
+        os.link(marker, gain)
+        with self.assertRaisesRegex(RuntimeError, "invalid MIC gain authorization"):
+            self.device.prepare()
+        gain.unlink()
+        gain.write_text(pin)
+        gain.chmod(0o600)
+        with self.assertRaisesRegex(RuntimeError, "conflicting preamp authorizations"):
+            self.device.prepare()
+        gain.unlink()
+        self.device.prepare()
+        marker.write_text("changed")
+        with self.assertRaisesRegex(RuntimeError, "invalid preamp edits authorization"):
+            self.device.load()
         marker.unlink()
         with self.assertRaisesRegex(RuntimeError, "driver profile changed"):
             self.device.load()

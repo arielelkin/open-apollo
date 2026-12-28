@@ -118,9 +118,11 @@ class Device:
         trusted(pin)
         module_digest = digest(MODULE)
         need(module_digest == pin.read_text(), "driver changed")
-        allowed = authorized(ROOT / "mic-gain", "MIC gain", module_digest)
-        dependencies, gain = check_module(MODULE, allow_mic_gain=allowed)
-        return dependencies, parameters(self.dev.name, mic_gain=gain)
+        allow_gain = authorized(ROOT / "mic-gain", "MIC gain", module_digest)
+        allow_edits = authorized(ROOT / "preamp-edits", "preamp edits", module_digest)
+        dependencies, gain, edits = check_module(MODULE, allow_mic_gain=allow_gain,
+                                                 allow_preamp_edits=allow_edits)
+        return dependencies, parameters(self.dev.name, mic_gain=gain, preamp_edits=edits)
 
     def prepare(self):
         need(absent(HOLD), "driver lease held")

@@ -101,6 +101,7 @@ static unsigned int mkii_controls;
 static bool mkii_source_switch;
 static bool mkii_mic_controls;
 static bool mkii_mic_gain;
+static bool mkii_preamp_edits;
 static bool mkii_monitor_test, ua_mkii_panel_test, mkii_capture_once, ua_mkii_duplex;
 static bool mixer_mailbox, ready, collision, blocked, cancelled;
 static u64 now;
@@ -123,7 +124,8 @@ static enum fault {
 	CLAIM_CUSTOM1, CLAIM_UNISON2, CLAIM_AFTER, CLAIM_BLIP,
 	SOURCE_BEFORE, GAIN_BLIP, CLAIM_WAIT, CLAIM_ACK_WAIT, DIRECT_ACK_WAIT,
 	BAD_STATUS, STALE_SAMPLE, PANEL_BLIP, CACHED_GEOMETRY,
-	TRANSITION_BLIP, FREEZE_ON_CLEAR,
+	TRANSITION_BLIP, FREEZE_ON_CLEAR, TURN_AT_UNLINK, TURN_AFTER_UNLINK,
+	TURN_BEFORE_LINK, TURN_LINKED,
 } fault;
 
 static u64 ktime_get_boottime_ns(void) { return now; }
@@ -436,6 +438,19 @@ static void msleep(int ms)
 		u->mixer_rb_generation++;
 		fault = OK;
 	}
+	if (writes && !(u->mixer_rb_data[0] & 0x104) &&
+	    (fault == TURN_AT_UNLINK || (fault == TURN_AFTER_UNLINK && s->moved))) {
+		u->mixer_rb_data[3]++;
+		fault = OK;
+	}
+	if (writes && fault == TURN_BEFORE_LINK && !(u->mixer_rb_data[0] & 0x104)) {
+		u->mixer_rb_data[3]++;
+		fault = OK;
+	}
+	if (writes && fault == TURN_LINKED && (u->mixer_rb_data[0] & 0x104) == 0x104) {
+		u->mixer_rb_data[3] += 1 | (1 << 6);
+		fault = OK;
+	}
 	if (writes && (flags_blip || fault == GAIN_BLIP)) {
 		u32 gain = u->mixer_rb_data[3];
 
@@ -541,6 +556,7 @@ static void init(void)
 	mkii_source_switch = false;
 	mkii_mic_controls = false;
 	mkii_mic_gain = false;
+	mkii_preamp_edits = false;
 	flags_blip = 0;
 	memset(masks, 0, sizeof(masks));
 	deny_index = -1;
@@ -2333,6 +2349,112 @@ static void mic_runtime(void)
 	readback();
 }
 
+static void desktop_preamp_edits(void)
+{
+	u32 *rb = unit.mixer_rb_data;
+	const u32 pair = 65 | BIT(27) | BIT(26); /* LINE, HP focus */
+	const u32 disagree[] = { 65, BIT(24), BIT(0), BIT(6), BIT(2), BIT(3), BIT(9),
+				 BIT(1), BIT(5), BIT(10) };
+
+	for (int ch = 0; ch < 2; ch++) {
+		runtime(3);
+		mkii_preamp_edits = true;
+		rb[0] = pair & ~BIT(6 * ch);
+		rb[2] = 192 | (144 << 8);
+		rb[3] = 15 | (15 << 6) | BIT(12 + ch);
+		readback();
+		assert(change(UA_MKII_GAIN1 + ch, 32) == -ESTALE);
+		assert(change(UA_MKII_HPF1 + ch, 1) == -ESTALE);
+		assert(change(UA_MKII_PHASE1 + ch, 1) == -ESTALE);
+		assert(change(UA_MKII_GAIN2 - ch, 32) == -ESTALE);
+		assert(change(UA_MKII_HPF2 - ch, 1) == -ESTALE);
+		assert(!writes);
+		rb[3] &= ~BIT(12 + ch);
+		readback();
+		assert(!change(UA_MKII_GAIN1 + ch, 32));
+		assert(!change(UA_MKII_HPF1 + ch, 1));
+		assert(!change(UA_MKII_PHASE1 + ch, 1));
+		assert(change(UA_MKII_MICPAD1 + ch, 1) == -EPERM);
+		assert(change(UA_MKII_MICLINE1 + ch, 1) == -EPERM);
+		assert(change(UA_MKII_LINK, 1) == -EPERM);
+	}
+
+	runtime(3);
+	rb[2] = 180 | (95 << 8);
+	rb[3] = 56 | (56 << 6);
+	rb[0] = pair;
+	readback();
+	assert(change(UA_MKII_LINK, 1) == -EPERM);
+	mkii_preamp_edits = true;
+	for (unsigned int i = 0; i < ARRAY_SIZE(disagree); i++) {
+		rb[0] = pair ^ disagree[i];
+		readback();
+		assert(change(UA_MKII_LINK, 1) && !writes);
+	}
+	rb[0] = pair;
+	for (unsigned int code = 0; code <= 63; code++) {
+		rb[3] = code | (56 << 6);
+		readback();
+		if (code != 56)
+			assert(change(UA_MKII_LINK, 1) && !writes);
+		if (code && code <= 56)
+			continue;
+		rb[3] = code | (code << 6);
+		readback();
+		assert(change(UA_MKII_LINK, 1) && !writes);
+	}
+	for (int ch = 0; ch < 2; ch++) {
+		rb[3] = 56 | (56 << 6) | BIT(12 + ch);
+		readback();
+		assert(change(UA_MKII_LINK, 1) == -ESTALE && !writes);
+	}
+	rb[3] = 56 | (56 << 6);
+	readback();
+	assert(!change(UA_MKII_LINK, 1) && last_mask == 0x104 && rb[0] == (pair | 0x104));
+	assert(change(UA_MKII_HPF1, 1) && change(UA_MKII_GAIN2, 45));
+	assert(!change(UA_MKII_LINK, 0) && last_mask == 0x104 && rb[0] == pair);
+	assert(writes == 12); /* six mailbox writes per LINK transaction */
+
+	for (int i = 0; i < 2; i++) {
+		runtime(3);
+		mkii_preamp_edits = true;
+		rb[0] = pair | 0x104;
+		rb[3] = 28 | (28 << 6);
+		readback();
+		fault = i ? TURN_AFTER_UNLINK : TURN_AT_UNLINK;
+		assert(!change(UA_MKII_LINK, 0) && !unit.mkii_monitor.invalid);
+		assert(writes == 6 && rb[0] == pair && rb[3] == (29 | (28 << 6)));
+		assert(change(UA_MKII_LINK, 1) == -EPERM);
+
+		runtime(3);
+		mkii_preamp_edits = true;
+		rb[0] = pair;
+		rb[3] = 28 | (28 << 6);
+		readback();
+		flags_at = i ? 6 : 0;
+		fault = i ? TURN_BEFORE_LINK : TURN_LINKED;
+		if (i) {
+			assert(change(UA_MKII_LINK, 1) == -EIO && unit.mkii_monitor.invalid);
+			assert(rb[0] == pair && rb[3] == (29 | (28 << 6)));
+		} else {
+			assert(!change(UA_MKII_LINK, 1) && !unit.mkii_monitor.invalid);
+			assert(rb[0] == (pair | 0x104) && rb[3] == (29 | (29 << 6)));
+		}
+		assert(writes == 6);
+	}
+
+	for (int i = 0; i < 3; i++) {
+		runtime(3);
+		mkii_preamp_edits = true;
+		rb[0] = pair;
+		rb[3] = 28 | (28 << 6);
+		readback();
+		fault = i == 0 ? CLAIM_CUSTOM1 : i == 1 ? CLAIM_UNISON2 : CLAIM_AFTER;
+		assert(change(UA_MKII_LINK, 1));
+		assert(i == 2 ? writes == 6 && unit.mkii_monitor.invalid : !writes);
+	}
+}
+
 static void desktop_mic_gain_guards(void)
 {
 	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
@@ -2630,6 +2752,7 @@ int main(void)
 	desktop_mic_edits(false);
 	desktop_mic_edits(true);
 	desktop_mic_gain_guards();
+	desktop_preamp_edits();
 	desktop_mic_guards();
 	desktop_line();
 	desktop_line_after_playback();

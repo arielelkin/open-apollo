@@ -60,6 +60,7 @@ def test_duplex_monitor_gate_lifetime():
     assert 'module_param(mkii_mic_controls, bool, 0444)' in core
     assert 'static bool mkii_mic_gain;' in core
     assert 'module_param(mkii_mic_gain, bool, 0444)' in core
+    assert 'module_param(mkii_preamp_edits, bool, 0444)' in core
     put = csrc.extract(core, 'static int ua_mkii_control_put(')
     assert put.index('down_read_trylock') < put.index('ua->removed') < put.index(
         'ua_mkii_control_request') < put.index('up_read')

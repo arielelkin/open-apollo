@@ -111,6 +111,11 @@ module_param(mkii_mic_gain, bool, 0444);
 MODULE_PARM_DESC(mkii_mic_gain,
 		 "Twin MkII DUO: desktop gain only on existing MIC inputs (default off)");
 
+static bool mkii_preamp_edits;
+module_param(mkii_preamp_edits, bool, 0444);
+MODULE_PARM_DESC(mkii_preamp_edits,
+		 "Twin MkII DUO: desktop MIC gain, low cut, phase and matched LINE link (default off)");
+
 bool ua_mkii_desktop(void)
 {
 	return mkii_controls == 3;

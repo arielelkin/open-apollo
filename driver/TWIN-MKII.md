@@ -531,7 +531,19 @@ the two direct sends operate independently, including while MON is muted.
 The panel selector determines which control the physical encoder changes.
 For an unlinked LINE input the software can set gain from 10 to 65 dB,
 low cut and polarity, unless a plug-in owns the preamp. Desktop controls
-leave phantom, linking, talkback, ALT and headphone routing to the hardware.
+leave phantom, talkback, ALT and headphone routing to the hardware.
+
+The optional `mkii_preamp_edits` flag enables MIC gain, low cut and polarity
+without granting PAD or source switching. It also enables LINK (operation 20)
+for two unowned rear LINE inputs at matching gains from 10 to 65 dB. PAD,
+low cut and polarity must match, both stored phantom flags must be clear,
+and Hi-Z must be absent. The driver uses the shared preamp encoder for
+both link bits. A linked pair offers unlink in place of separate preamp
+edits. The two monitor sends remain independent.
+
+On one Twin MkII DUO the bench session confirmed linking and unlinking at
+37 dB. Desktop-mode linking and the new combination of permissions have
+software coverage. See the [service option](twin-service/README.md#optional-preamp-edits).
 
 Stale requests rejected before publication require a new gesture.
 After publication, verification follows the commanded field. Turning
