@@ -795,6 +795,34 @@ fn twin_panel_only_never_unlocks_or_inherits_defaults() {
 }
 
 #[test]
+fn twin_panel_fields_keep_switches_levels_and_sends_distinct() {
+    let Some(d) = FakeDaemon::start(&["--panel-fixture"]) else { return };
+    let mut m = d.console_with(true);
+    pump_until(&mut m, "panel values", EngineMixer::panel_live);
+    let gain = "/devices/0/inputs/0/preamps/0/Gain";
+    let phantom = "/devices/0/inputs/0/preamps/0/48V";
+    let send = "/devices/0/inputs/0/DirectMonitor";
+    assert_eq!(m.panel_flag(phantom), Some(false));
+    assert_eq!(m.panel_number(gain), Some(38.0));
+    assert_eq!(m.panel_number(phantom), None);
+    assert_eq!(m.panel_flag(gain), None);
+    assert_eq!(m.panel_value("/devices/0/DeviceName"), None);
+    for (state, expected) in [("off", Some(false)), ("on", Some(true)), ("unknown", None)] {
+        m.store_mut().apply([(send.to_owned(), state.into())]);
+        assert_eq!(m.panel_input_monitor(0), expected);
+        assert_eq!(m.direct_monitor(IN0), expected.map(|active| (active, false)));
+        assert_eq!(m.panel_input_mix(0), None);
+    }
+    for value in [false.into(), f64::NAN.into(), f64::INFINITY.into(), ua_engine::Value::Null] {
+        m.store_mut().apply([(gain.to_owned(), value)]);
+        assert_eq!(m.panel_number(gain), None);
+    }
+    m.store_mut().apply([(phantom.to_owned(), 0.0.into())]);
+    assert_eq!(m.panel_flag(phantom), None);
+    assert!(!m.store().writer().writes_enabled);
+}
+
+#[test]
 fn twin_incomplete_monitor_is_offline_even_with_heartbeat() {
     let Some(d) = FakeDaemon::start(&["--panel-fixture"]) else { return };
     let mut m = d.console_with(true);
@@ -804,6 +832,11 @@ fn twin_incomplete_monitor_is_offline_even_with_heartbeat() {
         ("MixToMono", ua_engine::Value::Null),
         ("DimOn", ua_engine::Value::Null),
         ("CRMonitorLevel", ua_engine::Value::Null),
+        ("Mute", 0.0.into()),
+        ("MixToMono", 1.0.into()),
+        ("DimOn", 0.0.into()),
+        ("CRMonitorLevel", false.into()),
+        ("CRMonitorLevelTapered", true.into()),
         ("CRMonitorLevel", 1.0.into()),
         ("CRMonitorLevelTapered", (-0.1).into()),
     ] {
@@ -818,6 +851,16 @@ fn twin_incomplete_monitor_is_offline_even_with_heartbeat() {
         m.pump();
         assert_eq!(m.monitor().readout, "-54.0 dB");
         assert!(m.monitor().mute && m.monitor().mono);
+    }
+    for field in ["DeviceOnline", "PanelReadOnly"] {
+        let path = format!("/devices/0/{field}");
+        m.store_mut().apply([(path.clone(), 1.0.into())]);
+        m.pump();
+        assert_eq!(m.monitor().readout, "OFFLINE", "{field}");
+        assert!(!m.store().writer().writes_enabled);
+        m.store_mut().apply([(path, true.into())]);
+        m.pump();
+        assert!(m.panel_live());
     }
 }
 
@@ -835,6 +878,8 @@ fn twin_observer_does_not_authorize_a_replacement_engine() {
         pump_until(&mut m, "replacement tree", |m| {
             *m.store().status() == ua_engine::Status::Live && m.session_name().contains("Engine changed")
         });
+        assert!(m.store().property("/devices/0/PanelReadOnly").is_none());
+        assert!(!m.store().tree().panel_restricted(0));
         assert!(!m.store().writer().writes_enabled);
         assert!(!m.store().connection().unwrap().allows_writes());
         let mark = normal.mark();

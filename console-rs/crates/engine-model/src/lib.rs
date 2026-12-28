@@ -185,13 +185,6 @@ impl EngineMixer {
         self.panel == PanelMode::Offline || (self.panel == PanelMode::Live && !self.panel_live())
     }
 
-    /// Only fields explicitly reported by the observer in this tree.
-    /// A descriptor default is not evidence of a physical switch position.
-    pub fn panel_value(&self, path: &str) -> Option<&Value> {
-        if !self.panel_live() || !self.panel_reports(path) { return None; }
-        self.store.value(path).filter(|v| !matches!(v, Value::Null))
-    }
-
     /// Like [`EngineMixer::connect`] with explicit connection options; `writes` opens the writer
     /// gate (it has no effect unless `options.allow_writes` is set too).
     pub fn connect_with(endpoint: Endpoint, options: Options, writes: bool) -> EngineMixer {
@@ -230,10 +223,11 @@ impl EngineMixer {
         if self.panel_only {
             self.panel_surface.refresh(&self.store);
         }
-        if self.panel_observer() {
+        if self.store.tree().panel_restricted(0) {
             // A wedged observer can leave its TCP connection open indefinitely.
             self.panel = if self.store.status() == &ua_engine::Status::Live
-                && self.bool_at("/devices/0/DeviceOnline") == Some(true)
+                && self.store.tree().is_panel(0)
+                && matches!(self.store.value("/devices/0/DeviceOnline"), Some(Value::Bool(true)))
                 && self.panel_ready()
                 && self.store.meters().last_panel_progress().is_some_and(|t| t.elapsed() < PANEL_TIMEOUT)
             {
@@ -351,11 +345,7 @@ impl EngineMixer {
     }
 
     fn panel_locked(&self) -> bool {
-        self.panel != PanelMode::Normal || self.panel_observer()
-    }
-
-    fn panel_observer(&self) -> bool {
-        self.bool_at("/devices/0/PanelReadOnly") == Some(true)
+        self.panel != PanelMode::Normal || self.store.tree().panel_restricted(0)
     }
 
     fn bool_at(&self, path: &str) -> Option<bool> {
@@ -515,7 +505,7 @@ impl MixerModel for EngineMixer {
         if self.panel == PanelMode::EngineChanged {
             return "Engine changed · Read-only · Settings → WRITES".into();
         }
-        if self.panel_observer() {
+        if self.store.tree().panel_restricted(0) {
             if self.panel_offline() {
                 return "Read-only panel · Offline".into();
             }
@@ -896,16 +886,15 @@ impl MixerModel for EngineMixer {
     }
 
     fn direct_monitor(&self, strip: &str) -> Option<(bool, bool)> {
-        if self.store.status() != &ua_engine::Status::Live || self.panel_offline()
-            || !self.store.topology().all_inputs.iter().any(|s| s.base.as_str() == strip)
-        {
+        if self.store.status() != &ua_engine::Status::Live || self.panel_offline() {
             return None;
         }
-        let enabled = match self.str_at(&format!("{strip}/DirectMonitor"))? {
-            "on" => true,
-            "off" => false,
-            _ => return None,
-        };
+        self.store.topology().all_inputs.iter().find(|s| s.base.as_str() == strip)?;
+        let path = format!("{strip}/DirectMonitor");
+        if self.store.tree().panel_restricted(0) {
+            return Some((panel::direct_send(self.panel_value(&path)?.as_str()?)?, false));
+        }
+        let enabled = panel::direct_send(self.str_at(&path)?)?;
         let writable = !self.panel_locked() && self.store.writer().writes_enabled
             && self.bool_at("/devices/0/DirectMonitorAvailable") == Some(true);
         Some((enabled, writable))
@@ -1033,7 +1022,7 @@ impl MixerModel for EngineMixer {
         if self.panel_locked() {
             if self.panel == PanelMode::EngineChanged
                 && self.store.status() == &ua_engine::Status::Live
-                && !self.panel_observer()
+                && !self.store.tree().panel_restricted(0)
                 && matches!(action, Action::Toggle(id) if id.control == Control::WritesEnabled)
             {
                 self.store.set_engine_writes(true);

@@ -162,7 +162,7 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     if focus { ui.fill(Rect::new(x - 14.0, 78.0, w + 28.0, 3.0), GREEN); }
     let title = format!("INPUT  {}", index.saturating_add(1));
     label(ui, Rect::new(x, 92.0, w, 24.0), &title, 12.0, if focus { GREEN } else { DIM }, Align::Left);
-    let flag = |path: &str| mixer.panel_value(path).and_then(Value::as_bool);
+    let flag = |path: &str| mixer.panel_flag(path);
     let hiz = strip.preamp.as_ref().filter(|p| p.has_hi_z).map(|p| p.hi_z());
     let source = match hiz.as_deref().map(flag) {
         Some(Some(true)) => "HI-Z".into(),
@@ -193,7 +193,7 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         }
     }
     if let Some(p) = strip.preamp.as_ref().filter(|p| mixer.panel_reports(&p.gain_db())) {
-        let gain = mixer.panel_value(&p.gain_db()).and_then(Value::as_f64);
+        let gain = mixer.panel_number(&p.gain_db());
         knob::draw(ui, mixer, PanelControl::Gain(index), Rect::new(x + 33.0, 120.0, 112.0, 112.0), gain, focus);
     } else {
         label(ui, Rect::new(x, 155.0, w, 34.0), &strip.name, 17.0, TEXT, Align::Center);
@@ -233,11 +233,7 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
                     Button::new(mixer, PanelControl::InputMute(index)));
         return;
     }
-    let active = match mixer.panel_input_monitor(index) {
-        Some("on") => Some(true),
-        Some("off") => Some(false),
-        _ => None,
-    };
+    let active = mixer.panel_input_monitor(index);
     let id = mixer.panel_input_action(index);
     switch(ui, Rect::new(x, 422.0, w, 42.0), "Input monitoring", active, GREEN,
            Button { available: id.is_some() || mixer.panel_was_enabled(PanelControl::Direct(index)), id });
@@ -247,7 +243,7 @@ fn strips<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &EngineMixe
               panel: &PanelSurface, meters: &mut Meters) {
     let focus_path = "/devices/0/FrontPanelFocus";
     let focus = mixer.panel_value(focus_path).and_then(Value::as_str);
-    let selected = |base: &str| mixer.panel_value(&format!("{base}/SelectedOnFront")).and_then(Value::as_bool) == Some(true);
+    let selected = |base: &str| mixer.panel_flag(&format!("{base}/SelectedOnFront")) == Some(true);
     meters.begin(mixer.store().tree_revision(), std::time::Instant::now());
     let mut x = (layout(panel, mixer.desktop().is_some()).width - body_width(panel)) * 0.5;
     for strip in &panel.inputs {

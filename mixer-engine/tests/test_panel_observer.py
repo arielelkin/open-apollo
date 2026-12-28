@@ -268,6 +268,12 @@ def test_panel_console_and_cli(source, tmp_path, monkeypatch):
     assert state.get_value(gain) == 38
     assert state.get_value(analog + "/preamps/0/48V/value") is True
     assert state.get_value(mute) is True
+    # The observer client deliberately distinguishes JSON booleans from
+    # numeric levels. Check the real decoder and daemon, including startup.
+    for path in (base + "/PanelReadOnly", base + "/DeviceOnline",
+                 "/TalkbackOn", f"{base}/outputs/{mon}/DimOn",
+                 f"{base}/outputs/{mon}/MixToMono"):
+        assert type(state.get_value(path + "/value")) is bool, path
     assert state.get_value("/SampleRate/value") is None
     assert state.get_value("/ClockLocked/value") is None
     for name in ("FaderLevel", "FaderLevelTapered", "Solo", "Pan"):
@@ -326,6 +332,8 @@ def test_panel_console_and_cli(source, tmp_path, monkeypatch):
                 ticks.cancel()
                 await asyncio.gather(ticks, return_exceptions=True)
             assert snapshot[gain] == 38 and snapshot[mute] is True
+            for flag in ("MixToMono", "DimOn"):
+                assert type(snapshot[f"{base}/outputs/{mon}/{flag}/value"]) is bool
             assert snapshot[hp_level + "/value"] == -74.0
             assert snapshot[analog + "/SelectedOnFront/value"] is True
             assert snapshot[analog + "/Stereo/value"] is False

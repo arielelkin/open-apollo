@@ -65,7 +65,7 @@ impl Changes<'_> {
 }
 
 /// Properties whose change alters the strip layout.
-const STRUCTURAL: [&str; 12] = [
+const STRUCTURAL: [&str; 13] = [
     "Stereo",
     "Active",
     "IOType",
@@ -77,6 +77,7 @@ const STRUCTURAL: [&str; 12] = [
     "DeviceName",
     "ID",
     "DeviceOnline",
+    "PanelReadOnly",
     "MultiUnitOrder",
 ];
 /// Properties whose change can change other properties' metadata (`48V/enabled`…). A new

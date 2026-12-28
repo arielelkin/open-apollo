@@ -589,6 +589,14 @@ fn panel_subscriptions_follow_observations_and_local_session_metadata() {
         "/devices/0/PanelReadOnly/value", "/devices/0/inputs/7/MonitorMute/value",
     ]);
 
+    for marker in [Value::from(1.0), Value::Null] {
+        tree.set_value("/devices/0/PanelReadOnly", marker);
+        assert!(!tree.is_panel(0));
+        let restricted = SubscriptionPlan::new(&Topology::default(), &tree);
+        assert!(plan.all_paths().eq(restricted.all_paths()));
+    }
+    tree.set_value("/devices/0/PanelReadOnly", true.into());
+
     // A regular mixer in the same tree keeps its ordinary subscriptions.
     tree.set_value("/devices/1/inputs/7/IOType", "Line".into());
     tree.set_value("/devices/1/inputs/7/Mute", Value::Bool(false));

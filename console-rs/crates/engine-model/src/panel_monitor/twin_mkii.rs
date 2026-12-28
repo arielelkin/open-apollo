@@ -2,7 +2,7 @@
 //! session and the older single-operation supervisor. No other observer
 //! inherits these operation names, encoder limits or physical interlocks.
 use super::{Action, Control, ControlId, EngineMixer, OFFER, Offer, PREVIEW_WINDOW, PanelControl};
-use ua_engine::{Value, tapers};
+use ua_engine::tapers;
 use PanelControl::*;
 
 mod turn;
@@ -264,10 +264,7 @@ impl Input {
     fn read(mixer: &EngineMixer, index: usize) -> Option<Self> {
         let strip = mixer.store.topology().all_inputs.iter().find(|s| s.index == index)?;
         let p = strip.preamp.as_ref()?;
-        let flag = |path: String| match mixer.panel_value(&path)? {
-            Value::Bool(v) => Some(*v),
-            _ => None,
-        };
+        let flag = |path: String| mixer.panel_flag(&path);
         // The Twin has a single front jack, on input 1.
         if flag(p.phantom())? || (index == 0 && flag(p.hi_z())?) { return None; }
         let line = match mixer.panel_value(&strip.io_type_path())?.as_str()? {
@@ -275,9 +272,9 @@ impl Input {
             "Mic" => false,
             _ => return None,
         };
-        let Value::Number(db) = mixer.panel_value(&p.gain_db())? else { return None };
-        if *db != 0.0 && !(db.fract() == 0.0 && (10.0..=47.0).contains(db)) { return None; }
-        Some(Self { line, gain: *db as u8, linked: flag(strip.stereo())?,
+        let db = mixer.panel_number(&p.gain_db())?;
+        if db != 0.0 && !(db.fract() == 0.0 && (10.0..=47.0).contains(&db)) { return None; }
+        Some(Self { line, gain: db as u8, linked: flag(strip.stereo())?,
             pad: flag(p.pad())?, low_cut: flag(p.low_cut())?, phase: flag(p.phase())? })
     }
 }
@@ -348,18 +345,11 @@ impl PanelControl {
     fn value(self, mixer: &EngineMixer) -> Option<u8> {
         let topology = mixer.store.topology();
         let preamp = |index| topology.all_inputs.iter().find(|s| s.index == index)?.preamp.as_ref();
-        let boolean = |path: String| match mixer.panel_value(&path)? {
-            Value::Bool(v) => Some(u8::from(*v)),
-            _ => None,
-        };
+        let boolean = |path: String| mixer.panel_flag(&path).map(u8::from);
         match self {
             Level => Some(mixer.panel_mon()?.0),
             Mute => Some(u8::from(mixer.panel_mon()?.1)),
-            Direct(index) => match mixer.panel_input_monitor(index)? {
-                "off" => Some(0),
-                "on" => Some(1),
-                _ => None,
-            },
+            Direct(index) => mixer.panel_input_monitor(index).map(u8::from),
             InputMonitoring(i) | InputMute(i) => {
                 let (monitor, muted) = mixer.panel_input_mix(i)?;
                 if Direct(i).value(mixer)? != u8::from(monitor && !muted) { return None; }
@@ -367,14 +357,13 @@ impl PanelControl {
             }
             Headphones(number) => {
                 let hp = topology.headphones.iter().find(|h| h.number == number)?;
-                let Value::Number(db) = mixer.panel_value(&format!("{}/CRMonitorLevel", hp.base))? else { return None };
-                raw(*db)
+                raw(mixer.panel_number(&format!("{}/CRMonitorLevel", hp.base))?)
             }
             Dim => boolean(topology.monitor.as_ref()?.dim()),
             Mono => boolean(topology.monitor.as_ref()?.mono()),
             Gain(i) => {
-                let Value::Number(db) = mixer.panel_value(&preamp(i)?.gain_db())? else { return None };
-                (*db == 0.0 || (db.fract() == 0.0 && (10.0..=65.0).contains(db))).then_some(*db as u8)
+                let db = mixer.panel_number(&preamp(i)?.gain_db())?;
+                (db == 0.0 || (db.fract() == 0.0 && (10.0..=65.0).contains(&db))).then_some(db as u8)
             }
             LowCut(i) => boolean(preamp(i)?.low_cut()),
             Phase(i) => boolean(preamp(i)?.phase()),
@@ -467,19 +456,6 @@ fn hp_position(bench: bool, mon: (u8, bool)) -> bool {
 }
 
 impl EngineMixer {
-    // Missing monitor values must never look like the knob is at minimum
-    // or the mute switch is clear. Only the isolated observer promises these.
-    pub(crate) fn twin_monitor_ready(&self) -> bool {
-        self.store.topology_for_device(0).and_then(|t| t.monitor.as_ref()).is_some_and(|m| {
-            [m.level_db(), m.level(), m.mute(), m.mono(), m.dim()].iter().all(|p| self.panel_reports(p))
-                && self.f64_at(&m.level_db()).is_some_and(|db| (-96.0..=0.0).contains(&db))
-                && self.f64_at(&m.level()).is_some_and(|v| (0.0..=1.0).contains(&v))
-                && self.bool_at(&m.mute()).is_some()
-                && self.bool_at(&m.mono()).is_some()
-                && self.bool_at(&m.dim()).is_some()
-        })
-    }
-
     pub(crate) fn is_twin(&self) -> bool {
         self.str_at("/devices/0/DeviceTypeID") == Some("Apollo Twin MkII")
     }
@@ -495,7 +471,7 @@ impl EngineMixer {
         // type and physical topology even for a tagged grant. An unknown
         // tag must never fall back to the legacy protocol.
         if property.extra.get("panel_backend").is_some_and(|id| id != "twin-mkii-v1")
-            || !matches!(self.store.value("/devices/0/PanelReadOnly"), Some(Value::Bool(true)))
+            || !self.store.tree().is_panel(0)
             || !self.is_twin() || self.store.topologies().len() != 1
         {
             return None;
@@ -548,7 +524,7 @@ impl EngineMixer {
                 let inputs = &self.store.topology().all_inputs;
                 let strip = inputs.iter().find(|s| s.index == i)?;
                 let pre = strip.preamp.as_ref()?;
-                let clear = |path: String| self.panel_value(&path).and_then(Value::as_bool) == Some(false);
+                let clear = |path: String| self.panel_flag(&path) == Some(false);
                 let source = if grant.mic_edit { "Mic" } else { "Line" };
                 if self.panel_value(&strip.io_type_path())?.as_str()? != source
                     || (i == 0 && !clear(pre.hi_z()))
@@ -566,8 +542,8 @@ impl EngineMixer {
             return (!bench).then_some(RuntimeControl { id, current, attenuate_only: false, grant });
         }
         if matches!(kind, Gain(_)) && !(10..=47).contains(&current) { return None; }
-        if self.panel_value("/TalkbackOn")?.as_bool() != Some(false)
-            || !matches!(self.panel_value("/devices/0/AltMonSelection")?, Value::Number(0.0))
+        if self.panel_flag("/TalkbackOn") != Some(false)
+            || self.panel_number("/devices/0/AltMonSelection") != Some(0.0)
         {
             return None;
         }
@@ -849,7 +825,7 @@ mod tests {
             for n in 0..2 {
                 tree.set_value(&format!("/devices/0/inputs/{n}/preamps/0/Gain"), 12.0.into());
             }
-            for (name, value) in [("CRMonitorLevel", Value::from(-96.0)), ("Mute", true.into())] {
+            for (name, value) in [("CRMonitorLevel", ua_engine::Value::from(-96.0)), ("Mute", true.into())] {
                 let mut reading = Property::with_value(value);
                 reading.extra.insert("panel_readback".into(), true.into());
                 tree.set_property(&format!("/devices/0/outputs/4/{name}"), reading);

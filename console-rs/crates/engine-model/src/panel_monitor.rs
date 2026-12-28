@@ -171,9 +171,7 @@ impl EngineMixer {
 
     fn panel_mon(&self) -> Option<(u8, bool)> {
         let m = self.store.topology().monitor.as_ref()?;
-        let ua_engine::Value::Number(db) = self.panel_value(&m.level_db())? else { return None };
-        let ua_engine::Value::Bool(mute) = self.panel_value(&m.mute())? else { return None };
-        Some((twin_mkii::raw(*db)?, *mute))
+        Some((twin_mkii::raw(self.panel_number(&m.level_db())?)?, self.panel_flag(&m.mute())?))
     }
 
     fn current_offer(&self) -> Option<Offer> {
@@ -188,15 +186,11 @@ impl EngineMixer {
         let offer = parse(text, self.panel_mon()?)?;
         if let Control::DirectMonitor(on) = offer.id.control {
             let current = self.panel_input_monitor(offer.input?)?;
-            if current != if on { "off" } else { "on" } {
+            if current == on {
                 return None;
             }
         }
         Some(offer)
-    }
-
-    pub fn panel_input_monitor(&self, index: usize) -> Option<&str> {
-        self.panel_value(&format!("/devices/0/inputs/{index}/DirectMonitor"))?.as_str()
     }
 
     /// Only the mixer can report these choices. Neither the preamp nor
@@ -207,7 +201,8 @@ impl EngineMixer {
             let path = format!("/devices/0/inputs/{index}/{name}");
             let prop = self.store.property(&path)?;
             if prop.extra.get("panel_session")?.as_bool() != Some(true) { return None; }
-            self.store.value(&path)?.as_bool()
+            let ua_engine::Value::Bool(v) = prop.value.as_ref()? else { return None };
+            Some(*v)
         };
         Some((flag("InputMonitoring")?, flag("MonitorMute")?))
     }
@@ -278,7 +273,7 @@ impl EngineMixer {
             offer.label
         } else if let Some((index, Control::DirectMonitor(on))) = client.verified.as_ref()
             .and_then(|o| Some((o.input?, &o.id.control))) {
-            if self.panel_input_monitor(index) == Some(if *on { "on" } else { "off" }) {
+            if self.panel_input_monitor(index) == Some(*on) {
                 "Driver confirmed input monitor"
             } else {
                 "Checking input monitor…"

@@ -63,7 +63,7 @@ pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect
     // Both indicators follow the device taper. Only gestures use the linear encoder.
     let position = shown.map(|db| kind.ring_position(db));
     let muted = kind == PanelControl::Level && mixer.store().topology().monitor.as_ref()
-        .and_then(|output| mixer.panel_value(&output.mute())).and_then(Value::as_bool) == Some(true);
+        .and_then(|output| mixer.panel_flag(&output.mute())) == Some(true);
     let fingerprint = ((r.w as u64) << 32) + position.map_or(0, |p| (p * 10000.0).round() as u64 + 1) * 8
         + u64::from(muted) * 4
         + u64::from(focus) * 2 + u64::from(enabled);

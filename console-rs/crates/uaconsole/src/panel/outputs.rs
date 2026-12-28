@@ -45,7 +45,7 @@ pub(super) fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &E
         label(ui, heading, &name, 12.0, if focus { GREEN } else { DIM }, Align::Center);
         let path = format!("{}/CRMonitorLevel", output.base);
         if !mixer.panel_reports(&path) { continue; }
-        let db = mixer.panel_value(&path).and_then(Value::as_f64);
+        let db = mixer.panel_number(&path);
         if let Some(kind) = output.knob {
             knob::draw(ui, mixer, kind, Rect::new(left + (width - size) / 2.0, y, size, size), db, focus);
         } else {
@@ -73,10 +73,7 @@ pub(super) fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &E
         }
     }
     // A numeric or missing mute flag cannot identify the next action.
-    let state = |path: &str| match mixer.panel_value(path) {
-        Some(Value::Bool(value)) => Some(*value),
-        _ => None,
-    };
+    let state = |path: &str| mixer.panel_flag(path);
     let groups = panel.outputs.iter().filter(|o| o.switches);
     let count = groups.clone().count().max(1);
     let width = w / count as f32;
@@ -128,9 +125,9 @@ pub(super) fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &E
 }
 
 fn speakers(ui: &mut Ui, mixer: &EngineMixer, r: Rect) {
-    let speakers = match mixer.panel_value("/devices/0/AltMonSelection").and_then(Value::as_i64) {
-        Some(0) => "Main".into(),
-        Some(n) if n > 0 => format!("ALT {n}"),
+    let speakers = match mixer.panel_number("/devices/0/AltMonSelection") {
+        Some(0.0) => "Main".into(),
+        Some(n) if n > 0.0 && n.fract() == 0.0 => format!("ALT {n}"),
         _ => "—".into(),
     };
     ui.fill(r, CARD);

@@ -144,7 +144,7 @@ impl SubscriptionPlan {
         // A panel observer sends a normal map for topology. Only its marked
         // properties, identity, connection and heartbeat can change. Include
         // null readings so a temporarily unavailable meter can come back.
-        if tree.value(&format!("{dev}/PanelReadOnly")).and_then(Value::as_bool) == Some(true) {
+        if tree.panel_restricted(topology.device) {
             let prefix = format!("{dev}/");
             let mut paths = Vec::new();
             for (path, property) in tree.properties() {

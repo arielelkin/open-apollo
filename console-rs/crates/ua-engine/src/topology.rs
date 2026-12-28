@@ -717,7 +717,7 @@ impl Topology {
             })
             .unwrap_or(4)
             .max(0) as usize;
-        let panel = b(tree, &format!("{dev}/PanelReadOnly")) == Some(true);
+        let panel = tree.is_panel(device);
         let bld = Builder {
             tree,
             cue_bus_count: cue_count,

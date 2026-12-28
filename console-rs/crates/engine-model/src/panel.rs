@@ -34,7 +34,7 @@ impl PanelSurface {
         *self = Self { revisions, ..Self::default() };
         let tree = store.tree();
         let Some(t) = store.topology_for_device(0) else { return };
-        if !matches!(tree.value("/devices/0/PanelReadOnly"), Some(Value::Bool(true))) { return; }
+        if !tree.is_panel(0) { return; }
         self.name = t.device_name.clone();
         self.talkback = tree.panel_reports(&t.talkback.on());
         self.alt = tree.panel_reports("/devices/0/AltMonSelection");
@@ -81,6 +81,37 @@ impl EngineMixer {
         self.store.tree().panel_reports(path)
     }
 
+    // Readiness runs before panel_live() can be true. Never substitute
+    // device map defaults for a missing reading.
+    fn panel_field(&self, path: &str) -> Option<&Value> {
+        if !self.panel_reports(path) { return None; }
+        self.store.value(path).filter(|v| !matches!(v, Value::Null))
+    }
+
+    pub fn panel_value(&self, path: &str) -> Option<&Value> {
+        if !self.panel_live() { return None; }
+        self.panel_field(path)
+    }
+
+    /// Unlike ordinary engine values, observer flags and numbers have
+    /// distinct wire types. Both the display and the controls depend on it.
+    pub fn panel_flag(&self, path: &str) -> Option<bool> {
+        let Value::Bool(v) = self.panel_value(path)? else { return None };
+        Some(*v)
+    }
+
+    pub fn panel_number(&self, path: &str) -> Option<f64> {
+        let Value::Number(v) = self.panel_value(path)? else { return None };
+        v.is_finite().then_some(*v)
+    }
+
+    /// The physical send. A user's monitoring and mute choices are separate
+    /// session values (see `panel_input_mix`).
+    pub fn panel_input_monitor(&self, index: usize) -> Option<bool> {
+        let path = format!("/devices/0/inputs/{index}/DirectMonitor");
+        direct_send(self.panel_value(&path)?.as_str()?)
+    }
+
     pub fn panel_surface(&self) -> &PanelSurface {
         &self.panel_surface
     }
@@ -98,10 +129,23 @@ impl EngineMixer {
         // Never loosen the monitor contract of an existing owner. The
         // standalone panel can also show read-only observers without a MON.
         if self.is_twin() || !self.panel_only {
-            return self.twin_monitor_ready();
+            return self.store.topology_for_device(0).and_then(|t| t.monitor.as_ref()).is_some_and(|m| {
+                matches!(self.panel_field(&m.level_db()), Some(Value::Number(db)) if (-96.0..=0.0).contains(db))
+                    && matches!(self.panel_field(&m.level()), Some(Value::Number(v)) if (0.0..=1.0).contains(v))
+                    && [m.mute(), m.mono(), m.dim()].iter()
+                        .all(|p| matches!(self.panel_field(p), Some(Value::Bool(_))))
+            });
         }
         let panel = self.panel_surface();
         !panel.inputs.is_empty() || !panel.outputs.is_empty() || panel.talkback || panel.alt
+    }
+}
+
+pub(super) fn direct_send(state: &str) -> Option<bool> {
+    match state {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -225,6 +269,16 @@ mod tests {
         assert_eq!(*meters, view.outputs[0].meters);
         assert_eq!(meters[0].base, format!("{output}/meters/3"));
         assert_eq!(meters[1].base, format!("{output}/meters/5"));
+
+        // A numeric marker cannot enable observer layout or engine writes.
+        mixer.store_mut().apply([("/devices/0/PanelReadOnly".into(), 1.0.into())]);
+        mixer.pump();
+        assert!(mixer.store().tree().panel_restricted(0));
+        assert!(mixer.panel_surface().outputs.is_empty());
+        assert_eq!(mixer.store().topology().input(0).unwrap().meters[0].base, format!("{input}/meters/0"));
+        mixer.store_mut().apply([("/devices/0/PanelReadOnly".into(), true.into())]);
+        mixer.pump();
+        assert_eq!(mixer.panel_surface().outputs.len(), 1);
 
         // A regular engine can replace an observer at the same endpoint.
         // Its own mixer keeps the normal lanes, the panel drops all strips.
