@@ -164,9 +164,10 @@ playback device before both hardware volume controls. At 100% the
 desktop bridge passes playback at unity gain. Earlier bounded sessions
 attenuated playback by about 36 dB. Start at a low hardware level when
 switching profiles. Desktop processing and individual app volumes can
-also affect levels. The white pointer on each knob moves evenly with
-the dB value. On MON and headphones, noon is −48 dB. The segmented outer
-rings follow the mixer taper, so their angles can differ from the pointers.
+also affect levels. Every knob uses a segmented ring. The white pointer
+and the end of the lit ring share one angle. On MON and headphones
+they follow the mixer's nonlinear scale, while a given drag distance
+still corresponds to a fixed change in dB.
 The owner can supply
 `--monitor-socket PATH` separately for the hardware controls.
 Additional windows show **Connected · Read only** and follow an existing
