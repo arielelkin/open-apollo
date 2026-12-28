@@ -14,6 +14,10 @@ The worker checks the panel format, transport and monitoring routes.
 It does not set levels, mute, change sources or enable phantom power.
 Keep sources quiet during cold startup. An analog strip can pass audio
 briefly before the DSP receives its zero monitor weights.
+Keep powered speakers off until the clock and audio routes are stable.
+Switch them off before shutdown or a clock change. A recorder on MON L/R
+picked up brief pulses at power-up and during a 44.1 to 48 kHz change
+even with MON muted at minimum.
 
 ## One-time setup
 

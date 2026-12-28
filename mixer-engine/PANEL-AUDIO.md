@@ -87,8 +87,30 @@ measured a 6 dB level change, mute, unmute and restore.
 
 The [optional Console desktop setup](../console-rs/README.md#desktop-audio-on-linux)
 ran on one Twin MkII DUO at 48 kHz over native Thunderbolt 2. Ubuntu's
-PipeWire 1.0.5 served regular desktop applications. The private engine
-used PipeWire 1.4.9. These observations cover separate sessions.
+PipeWire 1.0.5 served regular desktop applications.
+
+**Current desktop bridge.** The installed Console used the system
+PipeWire graph for playback and recording together. A padded H5 recorded
+MON L/R from before power-up through driver removal. There were brief
+pulses at power-up and during the [optional cold clock change](../driver/twin-service/README.md#optional-cold-clock-change)
+from 44.1 to 48 kHz, despite MON mute at minimum. Keep speakers off for
+these transitions and shutdown.
+
+- Spotify played, paused and resumed on both channels. OS mute and MON
+  mute each silenced the signal and restored the previous level.
+- Ardour 8's Lua host used JACK and the stereo template. The H5 matched
+  both inputs with **In** selected on the unarmed track. With external
+  monitoring, Auto and both input sends off, MON stayed quiet during
+  recording. A second Ardour process reopened the 999,808-frame stereo
+  take. The active passage on each channel matched on MON through the master bus.
+  The test disconnected the click and auditioner from the analog source
+  device. It did not measure physical monitoring latency.
+- The driver reported one transport generation, no xruns and a normal
+  removal. On a separate start already at 48 kHz, the listener confirmed
+  clean Spotify playback, pause and resume through both powered monitors.
+
+**Earlier desktop tunnels.** The private engine used PipeWire 1.4.9.
+These observations cover separate sessions.
 
 - Ardour 8's Lua host recorded both LINE inputs via JACK, saved, closed
   and reopened the session. All six stereo links through the track and
@@ -349,9 +371,9 @@ the bridge and removes unused endpoints. Clients still attached to an
 endpoint keep a silent route. This protects a recording from switching
 to another microphone. Other devices keep their own mute and volume.
 
-The hardware results above used the earlier desktop tunnels. The new
-native path has been tested with simulated PCMs and real PipeWire and
-Ardour processes. At 48 kHz on PipeWire 1.0.5, a JACK echo test took
+The [hardware results](#installed-desktop) cover playback, monitoring
+and recording. The following timing tests used simulated PCMs and real
+PipeWire and Ardour processes. At 48 kHz on PipeWire 1.0.5, a JACK echo took
 about 100 ms from LINE to MON. This is still audible when monitoring
 vocals. JACK reported 56 ms on capture and 45 ms on playback.
 Two Ardour 8.4 checks with **In** selected included an armed recording.

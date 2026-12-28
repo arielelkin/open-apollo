@@ -227,9 +227,9 @@ client runtime or Pulse utility, pass `--pipewire-prefix /absolute/prefix`
 or `--pactl /absolute/path/to/pactl` to both commands. The desktop
 server, OS defaults and application launchers stay under your control.
 
-The [audio notes](../mixer-engine/PANEL-AUDIO.md#make-both-channels-available-in-sound-settings)
-distinguish the native desktop path's software tests from the earlier
-hardware observations. For Ardour, use the system PipeWire JACK library.
+See the [hardware results](../mixer-engine/PANEL-AUDIO.md#installed-desktop)
+and [simulated timing measurements](../mixer-engine/PANEL-AUDIO.md#make-both-channels-available-in-sound-settings).
+For Ardour, use the system PipeWire JACK library.
 See [recording and monitoring](../mixer-engine/PANEL-AUDIO.md#ardour)
 for the stereo template, hearing a live input through Ardour and
 replaying a take.
@@ -246,6 +246,7 @@ separately. The service owns module loading and private firmware.
 The app and CLI run as the desktop user.
 
 1. Check the [driver requirements](../driver/twin-service/README.md).
+   Keep powered speakers off during startup, clock changes and shutdown.
    Open **Open Apollo Console**. It watches for
    the device, including while disconnected.
 2. Select **Apollo Twin MkII MON L/R** and **Apollo Twin MkII LINE 1/2**
