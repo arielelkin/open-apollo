@@ -533,3 +533,54 @@ fn engine_writes_switch_opens_and_closes_the_connection_gate() {
     assert_eq!(server.set_commands().len(), n);
     assert!(!store.connection().unwrap().allows_writes());
 }
+
+/// A subscription can deliver before the recursive get reply. The tree supplies a
+/// newer level, omits the current clip, and must clear the previous session's peak.
+#[test]
+fn live_tree_keeps_a_meter_push_during_loading() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let key = "/test/meters/0";
+    let clip = format!("{key}/MeterClip/value");
+    let level = format!("{key}/MeterLevel/value");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port());
+    let mut store = Store::new();
+    store.meters().ingest(&format!("{key}/MeterPeakLevel"), &(-3.0).into());
+    let handle = store.meters().handle(key);
+    store.connect(endpoint, Options { send_identity: false, console_hello: false, ..Options::default() });
+    let client = store.connection().unwrap();
+    wait_until("loading", T, || client.status() == ConnectionState::Loading);
+    for path in [&clip, &level] {
+        client.send(ua_engine::Command::Subscribe(path.clone())).unwrap();
+    }
+
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(T)).unwrap();
+    let mut commands = BufReader::new(&peer).split(0);
+    let get = String::from_utf8(commands.next().unwrap().unwrap()).unwrap();
+    let id = get.split_once("func_id=").unwrap().1.split('&').next().unwrap();
+    for path in [&clip, &level] {
+        assert_eq!(commands.next().unwrap().unwrap(), format!("subscribe {path}").as_bytes());
+    }
+    let first = serde_json::json!({"path": clip, "data": false});
+    let clip_push = serde_json::json!({"path": clip, "data": true});
+    let level_push = serde_json::json!({"path": level, "data": -12.0});
+    write!(peer, "{first}\0{clip_push}\0{level_push}\0").unwrap();
+    wait_until("early meter pushes", T, || {
+        let r = handle.reading();
+        r.clip && r.level_db == -12.0
+    });
+
+    let mut tree = ua_engine::Tree::new();
+    tree.set_value(&level, (-24.0).into());
+    let reply = serde_json::json!({"path": "/", "parameters": {"func_id": id}, "data": tree.node_json("/")});
+    write!(peer, "{reply}\0").unwrap();
+    drain_until(&mut store, "tree loaded", T, |s| s.status() == &Status::Live);
+    let r = handle.reading();
+    assert!(r.clip, "lost a push while loading: {r:?}");
+    assert_eq!((r.level_db, r.peak_db, r.updates), (-24.0, ua_engine::MeterReading::FLOOR, 4));
+    let stats = store.meters().stats();
+    assert_eq!((stats.pushes, stats.active_meters), (4, 1));
+}

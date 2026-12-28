@@ -264,6 +264,10 @@ impl MeterStore {
 
     /// Replaces meter measurements from a tree, preserving handles and push statistics.
     pub fn seed(&self, tree: &Tree) {
+        self.seed_with_pushes(tree, &HashMap::new());
+    }
+
+    pub(crate) fn seed_with_pushes(&self, tree: &Tree, pushes: &HashMap<String, Value>) {
         {
             let mut t = self.timing.lock().unwrap_or_else(|e| e.into_inner());
             t.panel_tick = None;
@@ -274,14 +278,13 @@ impl MeterStore {
         for slot in self.slots.read().unwrap_or_else(|e| e.into_inner()).values() {
             slot.store_measurement(MeterReading::SILENT);
         }
-        for (path, prop) in tree.properties() {
-            let Some((key, mp)) = Self::meter_key(path) else {
-                continue;
-            };
-            if mp == MeterProperty::Pulse {
-                continue;
-            }
-            if let Some(v) = &prop.value {
+        // Early pushes were already counted. Restore them before applying any explicit tree values.
+        let early = pushes.iter().map(|(path, v)| (path.as_str(), v));
+        let values = tree.properties().filter_map(|(path, p)| Some((path, p.value.as_ref()?)));
+        for (path, v) in early.chain(values) {
+            if let Some((key, mp)) = Self::meter_key(path)
+                && mp != MeterProperty::Pulse
+            {
                 self.slot(key).apply(mp, v);
             }
         }

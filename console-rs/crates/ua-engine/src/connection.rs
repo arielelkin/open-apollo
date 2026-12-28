@@ -643,6 +643,8 @@ fn pending_for_path(pending: &HashMap<u64, Pending>, path: &str) -> Option<u64> 
 /// Tree loading state within a session.
 struct TreeLoad {
     tree: Option<Tree>,
+    /// Latest push per meter property while waiting for the tree and its stubs.
+    meter_pushes: HashMap<String, Value>,
     outstanding: usize,
     rounds: u32,
     /// The root `get` failed: end the session (and reconnect with backoff).
@@ -793,12 +795,7 @@ impl Task {
                     path: "/".into(),
                 },
             );
-            load = Some(TreeLoad {
-                tree: None,
-                outstanding: 1,
-                rounds: 0,
-                failed: None,
-            });
+            load = Some(TreeLoad { tree: None, meter_pushes: HashMap::new(), outstanding: 1, rounds: 0, failed: None });
             self.set_state(ConnectionState::Loading);
         } else {
             self.set_state(ConnectionState::Ready);
@@ -1005,6 +1002,9 @@ impl Task {
                 if m.is_value_push() {
                     let v = m.value().unwrap_or(Value::Null);
                     if self.meters.ingest(&m.path, &v) {
+                        if let Some(l) = load {
+                            l.meter_pushes.insert(path::property_path(&m.path).to_owned(), v);
+                        }
                         continue;
                     }
                     values.push((path::property_path(&m.path).to_owned(), v));
@@ -1107,9 +1107,10 @@ impl Task {
             }
             return;
         }
-        let tree = load.take().and_then(|l| l.tree).unwrap_or_default();
+        let tree = l.tree.take().unwrap_or_default();
         // Seed live meters here. By the time Store drains the tree, newer pushes may have arrived.
-        self.meters.seed(&tree);
+        self.meters.seed_with_pushes(&tree, &l.meter_pushes);
+        *load = None;
         let info = SnapshotInfo {
             source: Some(format!("live {}", self.endpoint)),
             captured: Some(crate::iso8601_now()),
