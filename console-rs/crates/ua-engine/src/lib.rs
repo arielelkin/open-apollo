@@ -67,7 +67,7 @@ pub use store::{Changes, Refusal, Status, Store, UNDO_REDO};
 pub use subscription::{Batch, SubscriptionPlan};
 pub use topology::{
     AuxStrip, CueOutput, HeadphoneOutput, InputKind, InputStrip, InsertPaths, MeterPaths,
-    MonitorOutput, PluginParamPaths, PluginParameter, PreampPaths, SendPaths, TalkbackPaths,
+    MonitorOutput, PluginParamPaths, PluginParameter, PreampPaths, ReportedOutput, SendPaths, TalkbackPaths,
     Topology,
 };
 pub use tree::{Meta, Node, Property, Snapshot, SnapshotInfo, Tree};

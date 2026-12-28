@@ -508,6 +508,26 @@ fn plugin_parameters() {
 }
 
 #[test]
+fn headphone_numbers_follow_engine_order_in_both_modes() {
+    let mut tree = ua_engine::Tree::new();
+    let hp = serde_json::json!({"properties": {
+        "IOType": {"value": "Headphone"},
+        "CRMonitorLevel": {"value": null, "panel_readback": true}
+    }});
+    let outputs = serde_json::json!({"children": {"10": hp, "2": hp}});
+    tree.insert_node(&outputs, "/devices/0/outputs");
+    for observer in [false, true] {
+        tree.set_value("/devices/0/PanelReadOnly", observer.into());
+        let t = Topology::from_tree(&tree);
+        assert_eq!(
+            t.headphones.iter().map(|h| (h.number, h.index)).collect::<Vec<_>>(),
+            [(1, 2), (2, 10)]
+        );
+        assert_eq!(t.reported_outputs.len(), if observer { 2 } else { 0 });
+    }
+}
+
+#[test]
 fn panel_uses_reported_hi_z_and_monitor_instead_of_template_properties() {
     use ua_engine::{Property, Tree};
     let mut tree = Tree::new();

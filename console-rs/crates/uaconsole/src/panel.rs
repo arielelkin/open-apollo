@@ -66,7 +66,7 @@ const OUTPUT_WIDTH: f32 = 232.0;
 
 fn output_width(panel: &PanelSurface) -> f32 {
     // A control room spans two columns to fit its row of switches.
-    let switches = panel.outputs.iter().filter(|o| o.switches).count();
+    let switches = panel.outputs.iter().filter(|o| o.report.has_switches()).count();
     let rows = switches.max(usize::from(panel.talkback || panel.alt));
     panel.outputs.len().max(2 * rows) as f32 * OUTPUT_WIDTH
 }

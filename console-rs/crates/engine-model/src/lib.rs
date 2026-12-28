@@ -507,12 +507,9 @@ impl MixerModel for EngineMixer {
             if self.panel_offline() {
                 return "Read-only panel · Offline".into();
             }
-            if let Some(hp) = self.store.topology().headphones.first() {
-                let path = format!("{}/CRMonitorLevel", hp.base);
-                if self.panel_reports(&path) {
-                    let label = self.panel_number(&path).map_or_else(|| "—".into(), tapers::format_headphone_db);
-                    return format!("Read-only panel · HP {label} · Mix unavailable");
-                }
+            if let Some(path) = self.panel_headphone_level(1) {
+                let label = self.panel_number(path).map_or_else(|| "—".into(), tapers::format_headphone_db);
+                return format!("Read-only panel · HP {label} · Mix unavailable");
             }
             return "Read-only panel · Mix unavailable".into();
         }

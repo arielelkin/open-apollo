@@ -741,7 +741,7 @@ fn twin_panel_only_never_unlocks_or_inherits_defaults() {
     assert_eq!(m.panel_value(gain).unwrap().as_f64(), Some(38.0));
     assert_eq!(m.panel_value(hp).unwrap().as_f64(), Some(-74.0));
     assert!(m.panel_value("/devices/0/inputs/0/Name").is_none());
-    let meter = m.panel_surface().outputs[0].meters[0].clone();
+    let meter = m.panel_surface().outputs[0].report.meters[0].clone();
     pump_until(&mut m, "live observer meter", |m| {
         let lane = m.panel_meter(&meter);
         lane.level_db > ua_engine::MeterReading::FLOOR

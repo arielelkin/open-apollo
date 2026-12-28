@@ -7,7 +7,7 @@ pub(super) fn title(output: &PanelOutput, headphones: usize) -> String {
         Some(PanelControl::Level) => "Monitor".into(),
         Some(PanelControl::Headphones(1)) if headphones == 1 => "Headphones".into(),
         Some(PanelControl::Headphones(n)) => format!("Headphones {n}"),
-        _ => output.name.clone(),
+        _ => output.report.name.clone(),
     }
 }
 
@@ -24,7 +24,7 @@ pub(super) fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &E
     let stacked = matches!(panel.outputs.as_slice(), [mon, rest @ ..]
         if mon.knob == Some(PanelControl::Level) && rest.iter().all(|out|
             matches!(out.knob, Some(PanelControl::Headphones(_)))
-                && out.meters.is_empty() && !out.switches));
+                && out.report.meters.is_empty() && !out.report.has_switches()));
     let hp_width = if stacked { headphones as f32 * HP_WIDTH } else { 0.0 };
     let column = if stacked { w } else { w / panel.outputs.len().max(1) as f32 };
     for (i, output) in panel.outputs.iter().enumerate() {
@@ -34,18 +34,17 @@ pub(super) fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &E
         } else {
             (x + i as f32 * column, 78.0, column, if stacked { 154.0 } else { 132.0 }, 106.0)
         };
-        let focus = selected == Some(output.base.as_str());
+        let focus = selected == Some(output.report.base.as_str());
         if focus { ui.fill(Rect::new(left, top, width, 3.0), GREEN); }
         if i != 0 && !compact { ui.fill(Rect::new(left, 101.0, 1.0, 126.0), LINE); }
         let mut name = title(output, headphones).to_uppercase();
-        if output.knob == Some(PanelControl::Level) && output.meters.len() == 2 {
+        if output.knob == Some(PanelControl::Level) && output.report.meters.len() == 2 {
             name.push_str("  L / R");
         }
         let heading = Rect::new(left, top + if compact { 4.0 } else { 7.0 }, width, 18.0);
         label(ui, heading, &name, 12.0, if focus { GREEN } else { DIM }, Align::Center);
-        let path = format!("{}/CRMonitorLevel", output.base);
-        if !mixer.panel_reports(&path) { continue; }
-        let db = mixer.panel_number(&path);
+        let Some(path) = output.report.level.as_deref() else { continue };
+        let db = mixer.panel_number(path);
         if let Some(kind) = output.knob {
             knob::draw(ui, mixer, kind, Rect::new(left + (width - size) / 2.0, y, size, size), db, focus);
         } else {
@@ -54,7 +53,7 @@ pub(super) fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &E
         }
     }
 
-    let metered = panel.outputs.iter().filter(|o| !o.meters.is_empty());
+    let metered = panel.outputs.iter().filter(|o| !o.report.meters.is_empty());
     let width = w / metered.clone().count().max(1) as f32;
     for (j, output) in metered.enumerate() {
         let left = x + width * j as f32;
@@ -64,9 +63,10 @@ pub(super) fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &E
             let text = format!("{}   ·   dBFS", title(output, headphones).to_uppercase());
             label(ui, Rect::new(left, 238.0, width, 20.0), &text, 11.0, DIM, Align::Center);
         }
-        for (i, path) in output.meters.iter().enumerate() {
+        let lanes = &output.report.meters;
+        for (i, path) in lanes.iter().enumerate() {
             let y = 261.0 + i as f32 * 22.0;
-            let side = if output.meters.len() == 1 { "" } else if i == 0 { "L" } else { "R" };
+            let side = if lanes.len() == 1 { "" } else if i == 0 { "L" } else { "R" };
             label(ui, Rect::new(left + 14.0, y, 25.0, 19.0), side, 12.0, DIM, Align::Left);
             let area = Rect::new(left + 56.0, y, width - 70.0, 19.0);
             meter(bars.as_deref_mut().unwrap_or(ui), area, meters.read(mixer, path));
@@ -74,33 +74,29 @@ pub(super) fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &E
     }
     // A numeric or missing mute flag cannot identify the next action.
     let state = |path: &str| mixer.panel_flag(path);
-    let groups = panel.outputs.iter().filter(|o| o.switches);
+    let groups = panel.outputs.iter().filter(|o| o.report.has_switches());
     let count = groups.clone().count().max(1);
     let width = w / count as f32;
     for (i, group) in groups.map(Some).chain(std::iter::once(None)).take(count).enumerate() {
         let left = x + i as f32 * width + 14.0;
         let mon = group.is_some_and(|out| out.knob == Some(PanelControl::Level));
         let action = |kind| if mon { Button::new(mixer, kind) } else { Button::default() };
-        if let Some(out) = group {
-            let mute = format!("{}/Mute", out.base);
-            if mixer.panel_reports(&mute) {
-                let name = if mon { "MON" } else { &out.name };
-                let caption = if mon { 42.0 } else { 89.0 };
-                let row = Rect::new(left, 306.0, width - 28.0, 30.0);
-                label(ui, Rect::new(left, row.y, caption, row.h), name, 12.0, TEXT, Align::Left);
-                mute_button(ui, row, caption, state(&mute), action(PanelControl::Mute));
-            }
+        let report = group.map(|out| &out.report);
+        if let Some(out) = report && let Some(mute) = out.mute.as_deref() {
+            let name = if mon { "MON" } else { &out.name };
+            let caption = if mon { 42.0 } else { 89.0 };
+            let row = Rect::new(left, 306.0, width - 28.0, 30.0);
+            label(ui, Rect::new(left, row.y, caption, row.h), name, 12.0, TEXT, Align::Left);
+            mute_button(ui, row, caption, state(mute), action(PanelControl::Mute));
         }
 
-        let reported = |key| group.map(|out| format!("{}/{key}", out.base))
-            .filter(|path| mixer.panel_reports(path));
-        let dim = reported("DimOn");
-        let mono = reported("MixToMono");
+        let dim = report.and_then(|out| out.dim.as_deref());
+        let mono = report.and_then(|out| out.mono.as_deref());
         let talkback = (i == 0 && panel.talkback).then_some("/TalkbackOn");
         let controls = [
-            (dim.as_deref(), "Dim", AMBER, action(PanelControl::Dim)),
+            (dim, "Dim", AMBER, action(PanelControl::Dim)),
             (talkback, "Talkback", AMBER, Button::default()),
-            (mono.as_deref(), "Mono", GREEN, action(PanelControl::Mono)),
+            (mono, "Mono", GREEN, action(PanelControl::Mono)),
         ];
         let n = controls.iter().filter(|c| c.0.is_some()).count();
         let alt = i == 0 && panel.alt;

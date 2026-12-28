@@ -5,7 +5,7 @@
 
 use super::{EngineMixer, PanelControl, preamp_led, surfaces::source_label};
 use rack::model::{MonitorOptions, PreampState};
-use ua_engine::{InputStrip, MeterPaths, MeterReading, Store, Value};
+use ua_engine::{InputStrip, MeterPaths, MeterReading, ReportedOutput, Store, Value};
 
 #[derive(Default)]
 pub struct PanelSurface {
@@ -19,11 +19,8 @@ pub struct PanelSurface {
 }
 
 pub struct PanelOutput {
-    pub base: String,
-    pub name: String,
+    pub report: ReportedOutput,
     pub knob: Option<PanelControl>,
-    pub meters: Vec<MeterPaths>,
-    pub switches: bool,
 }
 
 impl PanelSurface {
@@ -49,25 +46,14 @@ impl PanelSurface {
                 || !s.meters.is_empty()
         }).cloned().collect();
 
-        for index in tree.indices("/devices/0/outputs") {
-            let base = format!("/devices/0/outputs/{index}");
-            let meters: Vec<_> = MeterPaths::reported(tree, &base).take(2).collect();
-            // A selected-on-front flag alone can be an alias of a physical
-            // output, e.g. CUE 1 mirroring the headphone jack.
-            let switches = reported(&base, &["Mute", "DimOn", "MixToMono"]);
-            if meters.is_empty() && !switches && !tree.panel_reports(&format!("{base}/CRMonitorLevel")) {
-                continue;
-            }
-            let knob = if t.monitor.as_ref().is_some_and(|m| m.index == index) {
+        for report in &t.reported_outputs {
+            let knob = if t.monitor.as_ref().is_some_and(|m| m.base == report.base) {
                 Some(PanelControl::Level)
             } else {
-                t.headphones.iter().find(|hp| hp.index == index).map(|hp| PanelControl::Headphones(hp.number))
+                t.headphones.iter().find(|hp| hp.base == report.base).map(|hp| PanelControl::Headphones(hp.number))
             };
-            let name = tree.value(&format!("{base}/Name")).and_then(Value::as_str)
-                .filter(|s| !s.is_empty()).map(str::to_owned)
-                .unwrap_or_else(|| format!("OUT {}", index.saturating_add(1)));
             if matches!(knob, Some(PanelControl::Headphones(_))) { self.headphones += 1; }
-            self.outputs.push(PanelOutput { base, name, knob, meters, switches });
+            self.outputs.push(PanelOutput { report: report.clone(), knob });
         }
         self.outputs.sort_by_key(|out| match out.knob {
             Some(PanelControl::Level) => 0,
@@ -117,6 +103,12 @@ impl EngineMixer {
         &self.panel_surface
     }
 
+    pub(super) fn panel_headphone_level(&self, number: usize) -> Option<&str> {
+        let t = self.store.topology_for_device(0)?;
+        let hp = t.headphones.iter().find(|hp| hp.number == number)?;
+        t.reported_outputs.iter().find(|out| out.base == hp.base)?.level.as_deref()
+    }
+
     /// Hi-Z overrides the stored MIC/LINE choice. A jack sensor that has
     /// stopped reporting cannot be assumed to be unplugged.
     pub fn panel_source(&self, strip: &InputStrip) -> Option<String> {
@@ -163,11 +155,11 @@ impl EngineMixer {
         }
         panel.outputs.iter().find(|out| match (focus, out.knob) {
             (Some("monitor"), Some(PanelControl::Level)) => true,
-            (Some("headphone"), Some(PanelControl::Headphones(_))) => panel.headphones == 1 || selected(&out.base),
+            (Some("headphone"), Some(PanelControl::Headphones(_))) => panel.headphones == 1 || selected(&out.report.base),
             (Some(f), Some(PanelControl::Headphones(n))) => f == format!("headphone{n}"),
-            (None, _) => selected(&out.base),
+            (None, _) => selected(&out.report.base),
             _ => false,
-        }).map(|out| out.base.as_str())
+        }).map(|out| out.report.base.as_str())
     }
 
     pub fn panel_alt_selection(&self) -> Option<u8> {
@@ -336,7 +328,7 @@ mod tests {
         assert_eq!(view.inputs.len(), 1);
         assert_eq!(view.inputs[0].meters[0].base, format!("{input}/meters/3"));
         let meters = &topology.monitor.as_ref().unwrap().meters;
-        assert_eq!(*meters, view.outputs[0].meters);
+        assert_eq!(*meters, view.outputs[0].report.meters);
         assert_eq!(meters[0].base, format!("{output}/meters/3"));
         assert_eq!(meters[1].base, format!("{output}/meters/5"));
 
@@ -380,9 +372,9 @@ mod tests {
         assert_eq!(outputs.iter().map(|o| o.knob).collect::<Vec<_>>(),
             [Some(PanelControl::Level), Some(PanelControl::Headphones(1)),
              Some(PanelControl::Headphones(2)), None]);
-        assert!(outputs[0].switches && !outputs[1].switches);
-        assert_eq!(outputs[2].base, "/devices/0/outputs/11");
-        assert_eq!(outputs[3].meters[0].base, "/devices/0/outputs/3/meters/0");
+        assert!(outputs[0].report.has_switches() && !outputs[1].report.has_switches());
+        assert_eq!(outputs[2].report.base, "/devices/0/outputs/11");
+        assert_eq!(outputs[3].report.meters[0].base, "/devices/0/outputs/3/meters/0");
         assert!(surface.inputs.is_empty() && !surface.talkback && !surface.alt);
     }
 }

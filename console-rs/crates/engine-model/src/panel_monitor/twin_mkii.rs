@@ -351,8 +351,7 @@ impl PanelControl {
                 Some(u8::from(if self == InputMute(i) { muted } else { monitor }))
             }
             Headphones(number) => {
-                let hp = topology.headphones.iter().find(|h| h.number == number)?;
-                monitor::hw_from_db_exact(mixer.panel_number(&format!("{}/CRMonitorLevel", hp.base))?)
+                monitor::hw_from_db_exact(mixer.panel_number(mixer.panel_headphone_level(number)?)?)
             }
             Dim => boolean(topology.monitor.as_ref()?.dim()),
             Mono => boolean(topology.monitor.as_ref()?.mono()),
@@ -451,6 +450,17 @@ fn hp_position(bench: bool, mon: (u8, bool)) -> bool {
     matches!(mon, (0, true) | (136, false)) || (!bench && matches!(mon, (1..=135, false)))
 }
 
+// A Twin owner addresses two encoders by role. Extra levels, conflicting
+// labels or a second MON must not silently target the first output.
+fn twin_outputs(t: &ua_engine::Topology) -> bool {
+    let (Some(mon), [hp]) = (&t.monitor, t.headphones.as_slice()) else { return false };
+    let levels = t.reported_outputs.iter().filter(|o| o.level.is_some());
+    let matches = |base: &str, mute: bool, role: &str| levels.clone().any(|o|
+        o.base == base && o.mute.is_some() == mute && o.io_type.as_deref().is_none_or(|io| io == role)
+    );
+    levels.clone().count() == 2 && matches(&mon.base, true, "Monitor") && matches(&hp.base, false, "Headphone")
+}
+
 impl EngineMixer {
     pub(crate) fn is_twin(&self) -> bool {
         self.str_at("/devices/0/DeviceTypeID") == Some("Apollo Twin MkII")
@@ -473,7 +483,7 @@ impl EngineMixer {
             return None;
         }
         let t = self.store.topology_for_device(0)?;
-        if t.monitor.is_none() || t.headphones.len() != 1
+        if !twin_outputs(t)
             || !t.all_inputs.iter().filter(|s| s.preamp.is_some()).map(|s| s.index).eq([0, 1])
         {
             return None;
@@ -812,44 +822,88 @@ mod tests {
 
     #[test]
     fn backend_tag_or_legacy_grant_requires_the_exact_device_and_wiring() {
-        use ua_engine::{Json, Property, Snapshot, Store, Tree};
-        let granted = |tag: Option<Json>, model: &str, extra: Option<&str>| {
-            let mut tree = Tree::new();
-            tree.set_value("/devices/0/PanelReadOnly", true.into());
-            tree.set_value("/devices/0/DeviceTypeID", model.into());
-            tree.set_value("/devices/0/DeviceName", "Apollo Twin MkII".into());
-            for n in 0..2 {
-                tree.set_value(&format!("/devices/0/inputs/{n}/preamps/0/Gain"), 12.0.into());
-            }
-            for (name, value) in [("CRMonitorLevel", ua_engine::Value::from(-96.0)), ("Mute", true.into())] {
-                let mut reading = Property::with_value(value);
-                reading.extra.insert("panel_readback".into(), true.into());
-                tree.set_property(&format!("/devices/0/outputs/4/{name}"), reading);
-            }
-            tree.set_value("/devices/0/outputs/5/IOType", "Headphone".into());
+        use ua_engine::{Json, Property, Snapshot, Store, Tree, Value};
+        let mixer = |tree| EngineMixer::new(Store::from_snapshot(Snapshot::new(tree, Default::default())));
+        let report = |value| {
+            let mut p = Property::with_value(value);
+            p.extra.insert("panel_readback".into(), true.into());
+            p
+        };
+        let level = report((-96.0).into());
+        let mute = report(true.into());
+        let mut tree = Tree::new();
+        tree.set_value("/devices/0/PanelReadOnly", true.into());
+        tree.set_value("/devices/0/DeviceTypeID", "Apollo Twin MkII".into());
+        tree.set_value("/devices/0/DeviceName", "Apollo Twin MkII".into());
+        for n in 0..2 {
+            tree.set_value(&format!("/devices/0/inputs/{n}/preamps/0/Gain"), 12.0.into());
+        }
+        tree.set_property("/devices/0/outputs/4/CRMonitorLevel", level.clone());
+        tree.set_property("/devices/0/outputs/4/Mute", mute.clone());
+        tree.set_property("/devices/0/outputs/5/CRMonitorLevel", level.clone());
+        tree.set_value("/devices/0/outputs/5/Name", "HP 1".into());
+        // A dormant descriptor and an alias are not extra physical levels.
+        tree.set_value("/devices/0/outputs/8/CRMonitorLevel", (-48.0).into());
+        tree.set_property("/devices/0/outputs/8/SelectedOnFront", report(true.into()));
+
+        let grant = |tag: Option<Json>| {
             let mut p = Property::with_value("0123456789abcdef0123456789abcdef hp".into());
             p.extra.insert("panel_control".into(), true.into());
             if let Some(tag) = tag { p.extra.insert("panel_backend".into(), tag); }
-            match extra {
-                Some(OFFER) => tree.set_property(OFFER, p.clone()),
-                Some(path) => { tree.set_value(path, "Headphone".into()); }
-                None => (),
-            }
-            tree.set_property(CONTROLS, p);
-            let mixer = EngineMixer::new(Store::from_snapshot(Snapshot::new(tree, Default::default())));
-            mixer.runtime_property().is_some() || mixer.twin_grant(OFFER).is_some()
+            p
         };
-        let twin = "Apollo Twin MkII";
-        for tag in [None, Some(Json::from("twin-mkii-v1"))] {
-            assert!(granted(tag.clone(), twin, None));
-            assert!(!granted(tag.clone(), "Apollo Twin X", None));
-            for extra in ["/devices/0/outputs/8/IOType", "/devices/0/inputs/2/preamps/0/Gain",
-                          "/devices/1/outputs/0/IOType", OFFER] {
-                assert!(!granted(tag.clone(), twin, Some(extra)));
+        for owner in [CONTROLS, OFFER] {
+            for tag in [None, Some(Json::from("twin-mkii-v1"))] {
+                let mut tree = tree.clone();
+                let p = grant(tag);
+                tree.set_property(owner, p.clone());
+                let allowed = |t| mixer(t).twin_grant(owner).is_some();
+                // Older maps can omit IOType. Once present it must agree
+                // with the observed controls, even after an in-place update.
+                let mut live = mixer(tree.clone());
+                assert!(live.twin_grant(owner).is_some());
+                assert_eq!(live.panel_headphone_level(1), Some("/devices/0/outputs/5/CRMonitorLevel"));
+                for (io, valid) in [("Monitor", true), ("Cue", false), ("Monitor", true)] {
+                    live.store_mut().apply([("/devices/0/outputs/4/IOType".into(), io.into())]);
+                    assert_eq!(live.twin_grant(owner).is_some(), valid);
+                }
+                // A missing value leaves the reported layout intact. A live
+                // owner still needs the actual level before an edit.
+                for n in [4, 5] {
+                    live.store_mut().apply([(format!("/devices/0/outputs/{n}/CRMonitorLevel"), Value::Null)]);
+                    assert!(live.twin_grant(owner).is_some());
+                }
+                live.store_mut().apply([("/devices/0/outputs/5/IOType".into(), "Cue".into())]);
+                assert!(live.twin_grant(owner).is_none());
+                assert!(live.panel_headphone_level(1).is_none());
+                tree.set_value("/devices/0/outputs/5/IOType", "Headphone".into());
+                assert!(allowed(tree.clone()));
+                for (path, property) in [
+                    (if owner == OFFER { CONTROLS } else { OFFER }, p.clone()),
+                    ("/devices/0/DeviceTypeID", Property::with_value("Apollo Twin X".into())),
+                    ("/devices/0/inputs/2/preamps/0/Gain", report(12.0.into())),
+                    ("/devices/1/outputs/0/IOType", Property::with_value("Headphone".into())),
+                    ("/devices/0/outputs/8/IOType", Property::with_value("Headphone".into())),
+                    ("/devices/0/outputs/8/CRMonitorLevel", level.clone()),
+                    ("/devices/0/outputs/08/CRMonitorLevel", level.clone()),
+                    ("/devices/0/outputs/5/Mute", mute.clone()),
+                    ("/devices/0/outputs/5/IOType", Property::with_value(Value::Null)),
+                    ("/devices/0/outputs/4/IOType", Property::with_value(true.into())),
+                    ("/devices/0/outputs/5/CRMonitorLevel", Property::with_value((-96.0).into())),
+                ] {
+                    let mut changed = tree.clone();
+                    changed.set_property(path, property);
+                    assert!(!allowed(changed), "{owner} {path}");
+                }
+                tree.set_property("/devices/0/outputs/2/CRMonitorLevel", level.clone());
+                tree.set_property("/devices/0/outputs/2/Mute", mute.clone());
+                assert!(!allowed(tree));
             }
         }
         for tag in [Json::Null, Json::from("another-backend"), Json::from(true)] {
-            assert!(!granted(Some(tag), twin, None));
+            let mut tree = tree.clone();
+            tree.set_property(CONTROLS, grant(Some(tag)));
+            assert!(mixer(tree).runtime_property().is_none());
         }
         assert!(capability("0123456789abcdef0123456789abcdef hp", Headphones(2), true).is_none());
     }
