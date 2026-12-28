@@ -414,7 +414,10 @@ impl App {
         );
         if matches!(self.source, ModelSource::Panel(..)) {
             if !crate::panel::observer(&*self.model).is_some_and(|m| m.panel_live()) {
+                if self.panel_keyboard.holding() { self.cancel_panel_drag(); }
                 self.panel_keyboard.clear();
+            } else if self.panel_keyboard.drop_missing_hold(&self.frame.hits) {
+                self.cancel_panel_drag();
             }
             self.panel_keyboard.draw(&self.frame.hits, &mut self.frame.list);
         }
@@ -649,7 +652,7 @@ impl App {
     }
 
     fn pointer_down(&mut self) {
-        if self.encoder_wheel.deadline().is_some() { self.cancel_panel_drag(); }
+        if self.panel_keyboard.holding() || self.encoder_wheel.deadline().is_some() { self.cancel_panel_drag(); }
         if self.panel_keyboard.clear() { self.changed(); }
         let double = self
             .clicks
@@ -721,6 +724,7 @@ impl App {
     }
 
     fn cancel_panel_drag(&mut self) {
+        self.panel_keyboard.cancel_hold();
         self.encoder_wheel.finish();
         if crate::panel::cancel_drag(&mut *self.model, &mut self.interaction) {
             self.changed();
@@ -819,6 +823,7 @@ impl App {
             return;
         }
         if lines.1 != 0.0 && !self.interaction.is_dragging() {
+            if self.panel_keyboard.holding() { self.cancel_panel_drag(); }
             if self.dirty {
                 self.rebuild();
             }
@@ -1511,6 +1516,15 @@ impl App {
                 self.panning = false;
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            // Synthetic releases on focus loss must leave cancellation to
+            // Focused(false), which discards the unsent target.
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
+                if event.state == ElementState::Released && self.panel_keyboard.holding() =>
+            {
+                if let Some(end) = self.panel_keyboard.release(event.physical_key) {
+                    self.apply(vec![end]);
+                }
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
@@ -1518,16 +1532,25 @@ impl App {
             } if event.state == ElementState::Pressed => {
                 if matches!(self.source, ModelSource::Panel(..)) {
                     if event.logical_key == Key::Named(NamedKey::Escape) {
+                        if event.repeat { return; }
                         self.cancel_panel_drag();
                         if self.panel_keyboard.clear() { self.changed(); }
-                    } else if !event.repeat && !self.interaction.is_dragging()
+                    } else if !self.interaction.is_dragging()
                         && (self.mods.is_empty() || self.mods == ModifiersState::SHIFT)
                     {
                         if let Some(key) = crate::input::panel_key(&event.logical_key, &self.encoder_wheel) {
                             // Dispatch only with the token the user saw. If a
                             // newer sample is pending, the owner rejects the old id.
-                            let actions = self.panel_keyboard.key(&self.frame.hits, key, self.mods.shift_key());
-                            if key == NamedKey::Tab { self.changed(); }
+                            let desktop = crate::panel::observer(&*self.model)
+                                .is_some_and(|m| m.desktop().is_some() && m.panel_live());
+                            if !desktop && self.panel_keyboard.holding() {
+                                self.cancel_panel_drag();
+                                return;
+                            }
+                            let actions = self.panel_keyboard.press(
+                                &self.frame.hits, key, event.physical_key, self.mods.shift_key(), event.repeat, desktop,
+                            );
+                            if key == NamedKey::Tab && !event.repeat { self.changed(); }
                             self.apply(actions);
                             return;
                         }
@@ -1581,6 +1604,35 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_panel_down_ignores_reversals_until_the_same_physical_key_is_released() {
+        use winit::keyboard::{KeyCode, NamedKey::*, PhysicalKey::Code};
+        let id = ControlId { strip: "panel-live-level".into(), control: rack::Control::MonitorLevel };
+        let hits = [rack::Hit {
+            id: id.clone(), rect: houston::Rect::new(0.0, 0.0, 30.0, 30.0),
+            kind: rack::HitKind::Encoder { value: 100.0 / 192.0, steps: 192, span: 300.0 },
+        }];
+        let mut kb = crate::panel::Keyboard::default();
+        kb.key(&hits, Tab, false);
+        let numpad = Code(KeyCode::Numpad2);
+        let first = kb.press(&hits, ArrowDown, numpad, true, false, true);
+        assert_eq!(first, [Action::GestureBegin(id.clone()), Action::Set(id.clone(), 99.0 / 192.0)]);
+        kb.follow_gesture(&first);
+        for (key, code) in [(ArrowUp, KeyCode::ArrowUp), (ArrowRight, KeyCode::ArrowRight),
+                            (ArrowDown, KeyCode::ArrowDown), (Tab, KeyCode::Tab)] {
+            for repeat in [false, true] {
+                assert!(kb.press(&hits, key, Code(code), false, repeat, true).is_empty());
+            }
+            assert!(kb.release(Code(code)).is_none());
+        }
+        assert_eq!(kb.press(&hits, ArrowDown, numpad, true, true, true),
+                   [Action::Set(id.clone(), 98.0 / 192.0)]);
+        // Lifting Shift first can make the logical release "2".
+        assert!(kb.release(Code(KeyCode::ShiftLeft)).is_none());
+        assert_eq!(kb.release(numpad), Some(Action::GestureEnd(id)));
+        assert!(kb.release(numpad).is_none());
+    }
 
     #[test]
     fn meters_redraw_at_the_display_rate() {

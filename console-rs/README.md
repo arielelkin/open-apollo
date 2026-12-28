@@ -102,10 +102,10 @@ Clicking, dragging or scrolling a knob selects it for the arrow keys
 without moving the physical selector. Wait for a scroll to finish before
 using the keys. **Tab** or **Shift+Tab** moves keyboard focus between
 available controls. A focused knob has an amber underline.
-Arrow keys move outputs by 0.5 dB and input gain by
-1 dB. **Space** or **Enter**
-toggles a switch. Each press sends at most one change. **Esc** clears
-keyboard focus.
+Arrow keys move outputs by 0.5 dB and input gain by 1 dB. In the desktop
+session, hold **↑** or **↓** to keep turning the selected knob. Release
+the key before changing direction. **Space** or **Enter** toggles a switch
+once per press. **Esc** clears keyboard focus.
 
 In the desktop session, MON and headphone levels are independent.
 Both accept −96 to 0 dB. The hardware knob selects what you turn by hand.

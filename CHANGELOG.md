@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- In the desktop mixer, hold ↑ or ↓ to adjust the selected input gain,
+  monitor or headphone level. Switches still toggle once per press.
 - Plug-in mapper: the Eventide H910 Harmonizer maps, on the VSTPluginMain route with a host for the
   Visual C++ 2008 dynamic runtime it is built against (`executor/msvc90_capture.py`: the MSVCR90
   start-up and C calls and the MSVCP90 strings and string streams its own code reaches). Its
