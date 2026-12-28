@@ -1,4 +1,6 @@
 """Independent native leases, linked layouts, and kernel feature admission."""
+import pytest
+from hardware import UA_FEAT2_PLUGIN_CHAIN
 from test_plugin_native import Provider, SLOT, FIELD
 from plugin_native import NativePluginBackend, register_native
 from plugin_driver import NativeInstance
@@ -6,7 +8,7 @@ from plugin_publication import Publisher
 from plugin_transactions import PluginTransactions
 from state_tree import StateTree
 from helper_tree import HelperTree
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 class MemoryDriver:
     def __init__(self):
@@ -95,6 +97,17 @@ def test_old_kernel_instance_limit_still_refuses_second_input():
     assert tx.load(a.slot,a.name).committed
     before=list(driver.calls)
     assert tx.load(b.slot,b.name).error and driver.calls==before
+
+@pytest.mark.parametrize('features', [0, UA_FEAT2_PLUGIN_CHAIN])
+def test_registration_requires_plugin_host(features):
+    hw = Mock(connected=True, fd=19)
+    hw.get_driver_param.return_value = 48000
+    hw.features2.return_value = features
+    with patch('plugin_native.Publisher') as publisher, patch('plugin_native.PluginDriver') as driver:
+        with pytest.raises(ValueError, match='plug-in hosting'):
+            register_native(StateTree(), HelperTree(), hw, (provider(2),))
+    publisher.assert_not_called()
+    driver.assert_not_called()
 
 def test_registration_uses_explicit_driver_features():
     for features,maximum,stereo in [(1,1,False),(7,4,True)]:

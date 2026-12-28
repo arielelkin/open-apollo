@@ -86,6 +86,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 - A failed DSP sample-rate acknowledgement now keeps the input strip
   clock check closed until a successful send.
+- The mixer reports native plug-in hosting as unavailable when the driver
+  does not advertise the host feature, before publishing any provider.
 - Driver: a cold start (the Apollo power-cycled, or its Thunderbolt link dropped) no longer
   changes the preamps of inputs 1 and 2. The connect's capture-routing seed also wrote their gain,
   HiZ impedance and knob steps, which put input 1 at 41 dB and a Hi-Z input 2 below its minimum.

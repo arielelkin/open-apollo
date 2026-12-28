@@ -533,7 +533,8 @@ def load_provider(path):
 
 def register_native(state, helper, hardware, provider):
     """Borrow the existing hardware fd; never reconnect or restore saved leases."""
-    from hardware import (DRIVER_PARAM_SAMPLE_RATE, UA_FEAT2_PLUGIN_MULTI_INPUT,
+    from hardware import (DRIVER_PARAM_SAMPLE_RATE, UA_FEAT2_PLUGIN_HOST,
+                          UA_FEAT2_PLUGIN_MULTI_INPUT,
                           UA_FEAT2_PLUGIN_STEREO, UA_FEAT2_PLUGIN_SWAP,
                           UA_FEAT2_PLUGIN_CHAIN, UA_FEAT2_PLUGIN_DELAY_COMP,
                           UA_FEAT2_PLUGIN_UNISON, UA_FEAT2_PLUGIN_ANALOG_LEASE,
@@ -550,6 +551,8 @@ def register_native(state, helper, hardware, provider):
     features = hardware.features2()
     if type(features) is not int:
         raise ValueError("driver feature word required")
+    if not features & UA_FEAT2_PLUGIN_HOST:
+        raise ValueError('driver does not advertise plug-in hosting')
     publisher = Publisher(state, helper, owner=uuid.uuid4().hex)
     backend_type = NativePluginBackend
     options = {}
