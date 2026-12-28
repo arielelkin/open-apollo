@@ -300,7 +300,7 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 	s->attempted++;
 	ret = ua_mkii_monitor_change(ua, batch, ret, expires, scope);
 	if (ret)
-		ua_mkii_source_failed(ua, "waiter", ret);
+		ua_mkii_preamp_failed(ua, "waiter", ret);
 	s->edit_input = 0;
 	s->busy = s->hp_busy = s->source_busy = false;
 	s->transport = 0;

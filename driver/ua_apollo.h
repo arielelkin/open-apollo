@@ -865,7 +865,8 @@ static inline bool ua_public_output_mute(u32 pt)
 /*
  * rb_data[3]: GainC, 6-bit fields at shifts 0/6/16/22 for inputs 1-4
  * (the same layout setting[3] is written with); dB = GainC + 9.  Bits
- * 15:12 are a gap and 31:28 track the front-panel selection.
+ * 15:12 are outside the gain fields (Twin MkII bits 12/13 can change
+ * during a preamp transition) and 31:28 track the front-panel selection.
  */
 #define UA_RB_PREAMP_GAINC(data3, ch) \
 	(((data3) >> (((ch) & 3) * 6 + (((ch) & 2) ? 4 : 0))) & 0x3F)
@@ -1540,20 +1541,20 @@ struct ua_mkii_monitor_state {
 	u32 resume_level;
 	u32 hp_last, hp_ceiling;
 	u32 line_ceiling[2]; /* dB, both zero until an eligible LINE observation */
-	bool hp_zero, hp_busy, source_busy;
+	bool hp_zero, hp_busy, source_busy, preamp_transition;
 	u32 stops, clock_changes;
 	u64 generation, sample_ns, changed;
 	bool busy, invalid, moved, runtime_started, unmuted_at_zero;
 	u32 direct_mask; /* one bit per analog strip, cleared on teardown */
 	bool direct_busy, direct_failed;
-	struct ua_mkii_source_failure {
+	struct ua_mkii_preamp_failure {
 		const char *reason;
 		u64 generation;
 		u32 seq_wr, input;
 		u32 xor0, xor2, xor3, xor6;
 		int error;
-		bool line, moved;
-	} source_failure;
+		bool pad, target, moved;
+	} preamp_failure;
 };
 
 struct ua_device {

@@ -597,9 +597,27 @@ newer samples must show the requested source with all other panel fields
 unchanged. A missing confirmation after publication blocks further writes,
 including an attempted return to the original source.
 
-After a published mode 3 source change fails, `mixer_state` retains one
-`source failure` row until removal. It records the first rejection, its
-generation, the host write sequence, input number, requested LINE bit
+On one DUO, physical MIC/LINE changes raised bit 12 (input 1) or 13
+(input 2) of readback word 3 two samples before the source changed.
+The bit cleared six samples after the change. Physical PAD changes on
+MIC 1 showed the same sequence with four samples after the change.
+The driver does not depend on these sample counts.
+
+The driver refuses to begin a MIC/LINE or PAD edit with either input
+still switching. After publication it can follow one such transition
+across the change. No sample with the bit set counts as confirmation.
+The normal deadline and two clear target samples still apply. Desktop
+PAD keeps the independent strip checks described above. The original
+state may lag consumption before either operation. A pulse on the
+other input cannot extend that wait. The captured
+changes pass software replay. PAD on input 2 has simulated
+coverage only. Confirmation of a software source change on hardware
+remains unverified.
+
+After a published mode 3 source or PAD change fails, `mixer_state` retains one
+`source failure` or `pad failure` row until removal. It records the first
+rejection, its generation, the host write sequence, input number, requested
+LINE or PAD bit
 and whether a sample had already matched the full target (`moved`).
 `xor0`, `xor2`, `xor3` and `xor6` show which bits differed from the
 pre-write panel words. A bad status has no new sample, so the row
@@ -610,6 +628,8 @@ The reason identifies the first observed rejection. For example,
 `rate_ready` means the shared rate gate failed. `rate_info` means the
 subsequent MkII comparison against `0x201` failed. `ax_unreadable`
 denotes an all-ones AX read and `ax_control` a rejected AX state.
+`transition` means the indication cleared before the source changed or
+appeared after the target was already clear.
 `fence` means the final post-snapshot check failed. It covers both
 transport changes and stale samples. `waiter` can still cover other
 failures, including a mailbox timeout. Recording the reason uses the

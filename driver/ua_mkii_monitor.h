@@ -206,23 +206,41 @@ bool ua_mkii_line_ceilings(struct ua_device *ua, u32 limits[2])
 	return true;
 }
 
-/* Keep the first rejection of a published desktop MIC/LINE change.
+/* On the Twin MkII a physical MIC/LINE or PAD change can raise a bit
+ * above the two GainC fields, spanning both the old and new setting.
+ * Only the addressed channel's indication qualifies, never a gain,
+ * polarity, filter, LINK or output edit.
+ */
+static u32 ua_mkii_transition_bit(const struct ua_mkii_monitor_state *s)
+{
+	if (s->field_index != 0)
+		return 0;
+	if (s->field_mask == BIT(0) || s->field_mask == BIT(1))
+		return BIT(12);
+	if (s->field_mask == BIT(6) || s->field_mask == BIT(7))
+		return BIT(13);
+	return 0;
+}
+
+/* Keep the first rejection of a published desktop MIC/LINE or PAD change.
  * The waiter may wake after another sample has replaced the evidence.
  * A bad status has no new sample, so it records the last cached page.
  */
-static void ua_mkii_source_failed(struct ua_device *ua, const char *reason, int error)
+static void ua_mkii_preamp_failed(struct ua_device *ua, const char *reason, int error)
 {
 	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
 	const u32 *rb = ua->mixer_rb_data;
 
 	lockdep_assert_held(&ua->lock);
-	if (!s->source_busy || s->published != s->attempted || s->source_failure.reason)
+	if ((!s->source_busy && !s->edit_input) || s->published != s->attempted ||
+	    !ua_mkii_transition_bit(s) || s->preamp_failure.reason)
 		return;
-	s->source_failure = (struct ua_mkii_source_failure) {
+	s->preamp_failure = (struct ua_mkii_preamp_failure) {
 		.reason = reason, .error = error,
 		.generation = ua->mixer_rb_generation, .seq_wr = ua->mixer_seq_wr,
-		.input = s->field_mask == BIT(0) ? 1 : 2,
-		.line = !!(s->target_flags & s->field_mask), .moved = s->moved,
+		.input = ua_mkii_transition_bit(s) == BIT(12) ? 1 : 2,
+		.pad = !!(s->field_mask & (BIT(1) | BIT(7))),
+		.target = !!(s->target_flags & s->field_mask), .moved = s->moved,
 		.xor0 = s->flags ^ rb[0], .xor2 = s->monitor ^ rb[2],
 		.xor3 = s->gain ^ rb[3], .xor6 = s->alt ^ rb[6],
 	};
@@ -238,6 +256,8 @@ void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns)
 	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
 	u32 *rb = ua->mixer_rb_data;
 	const char *reason = NULL;
+	u32 transition, gain;
+	bool target, active;
 
 	lockdep_assert_held(&ua->lock);
 	if (!mkii_monitor_test && !mkii_controls)
@@ -264,7 +284,7 @@ void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns)
 		  !s->source_busy && ua_strips_mkii_monitor(ua) < 0))
 		reason = "eligibility";
 	if (reason) {
-		ua_mkii_source_failed(ua, reason, 0);
+		ua_mkii_preamp_failed(ua, reason, 0);
 		ua_mkii_hp_reset(s);
 		ua_mkii_line_reset(s);
 		s->changed = ua->mixer_rb_generation + 1;
@@ -307,17 +327,30 @@ void ua_mkii_monitor_readback(struct ua_device *ua, u64 sample_ns)
 		return;
 	}
 	if (!ua_mkii_monitor_fresh(ua) || rb[38] == U32_MAX || rb[39] == U32_MAX) {
-		ua_mkii_source_failed(ua, "stale", 0);
+		ua_mkii_preamp_failed(ua, "stale", 0);
 		s->invalid = true;
 	}
-	if (s->published > s->verified &&
-	    ua_mkii_fields_match(s, rb[0], rb[2], rb[3], rb[6], true))
-		s->moved = true;
-	else if (s->moved || !ua_mkii_fields_match(s, rb[0], rb[2], rb[3], rb[6], false)) {
-		ua_mkii_source_failed(ua, s->moved && !((rb[0] ^ s->flags) & s->field_mask) ?
+	/* Follow at most one pulse, even between waiter wakes. It can
+	 * accompany either edge of the change, but cannot end before it
+	 * or begin after it. Keep the raw page for failure diagnostics.
+	 */
+	transition = s->published > s->verified ? ua_mkii_transition_bit(s) : 0;
+	active = rb[3] & transition;
+	gain = rb[3] & ~transition;
+	target = s->published > s->verified &&
+		 ua_mkii_fields_match(s, rb[0], rb[2], gain, rb[6], true);
+	if (!target && (s->moved || !ua_mkii_fields_match(s, rb[0], rb[2], gain, rb[6], false))) {
+		ua_mkii_preamp_failed(ua, s->moved && !((rb[0] ^ s->flags) & s->field_mask) ?
 				      "reversal" : "fields", 0);
 		s->invalid = true;
+	} else if ((active && !s->preamp_transition && s->moved) ||
+		   (!active && s->preamp_transition && !target)) {
+		ua_mkii_preamp_failed(ua, "transition", 0);
+		s->invalid = true;
 	}
+	s->preamp_transition = active;
+	if (target)
+		s->moved = true;
 	s->sample_ns = sample_ns;
 }
 
@@ -376,7 +409,7 @@ static int ua_mkii_monitor_sample(struct ua_device *ua,
 		return -EIO;
 	reason = ua_mkii_monitor_failure(ua, scope == UA_MKII_BENCH_INPUT && mkii_controls == 2);
 	if (reason) {
-		ua_mkii_source_failed(ua, reason, -EIO);
+		ua_mkii_preamp_failed(ua, reason, -EIO);
 		return -EIO;
 	}
 	ret = ua_mkii_panel_snapshot(ua, obs, scope);
@@ -384,7 +417,7 @@ static int ua_mkii_monitor_sample(struct ua_device *ua,
 	 * the last acknowledgement. No PCI access inside the fence.
 	 */
 	if (!ua_mkii_hold_running(ua, &flags)) {
-		ua_mkii_source_failed(ua, "fence", -EIO);
+		ua_mkii_preamp_failed(ua, "fence", -EIO);
 		return -EIO;
 	}
 	ua_mkii_release_running(ua, flags);
@@ -565,12 +598,10 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 				   unsigned int count, u64 expires, enum ua_mkii_panel_scope scope)
 {
 	struct ua_mkii_monitor_state *s = &ua->mkii_monitor;
-	bool mic_line = scope == UA_MKII_BENCH_INPUT && count == 1 && batch->index == 0 &&
-			(batch->mask == BIT(0) || batch->mask == BIT(6));
 	struct ua_mkii_observation obs;
 	unsigned int i, confirm = 0;
 	unsigned long flags;
-	u32 *target;
+	u32 *target, transition;
 	bool published;
 	int ret;
 
@@ -599,6 +630,10 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 	*target = (*target & ~batch->mask) | (batch->value & batch->mask);
 	s->field_index = batch->index;
 	s->field_mask = batch->mask;
+	transition = ua_mkii_transition_bit(s);
+	/* Don't adopt an in-progress physical switch as the baseline. */
+	if (transition && (s->gain & (BIT(12) | BIT(13))))
+		return -ESTALE;
 
 	for (i = 0; i < 60; i++) {
 		mutex_unlock(&ua->lock);
@@ -639,9 +674,9 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 
 	/* Wait for the DSP to consume both the write and the zero pass.
 	 * The first idle sample starts the fence. Two newer samples must
-	 * then confirm the target. MIC/LINE readback can lag consumption.
-	 * While the full panel still shows the original state,
-	 * keep the fence armed without counting another confirmation.
+	 * then confirm the target. MIC/LINE and PAD readback can lag
+	 * consumption. Allow an unchanged preamp status while waiting
+	 * for the transition, without counting another confirmation.
 	 */
 	for (i = 0; i < 100; i++) {
 		mutex_unlock(&ua->lock);
@@ -650,11 +685,11 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 		if (!ua_mkii_monitor_current(expires))
 			return -ETIMEDOUT;
 		if (!ua_mkii_monitor_fresh(ua)) {
-			ua_mkii_source_failed(ua, "stale", -ETIMEDOUT);
+			ua_mkii_preamp_failed(ua, "stale", -ETIMEDOUT);
 			return -ETIMEDOUT;
 		}
 		if (!ua_mkii_input_ready(ua)) {
-			ua_mkii_source_failed(ua, "eligibility", -EIO);
+			ua_mkii_preamp_failed(ua, "eligibility", -EIO);
 			return -EIO;
 		}
 		if (ua->mixer_rb_generation == s->generation)
@@ -666,9 +701,15 @@ static int ua_mkii_monitor_change(struct ua_device *ua, const struct ua_mkii_set
 			return ret;
 		if (obs.generation <= s->generation || obs.seq != s->seq)
 			return -ESTALE;
-		if (ua_mkii_matches(s, &obs, true))
+		/* Do not count a target while the preamp is switching.
+		 * Two newer, clear observations are still required.
+		 */
+		if (s->preamp_transition)
+			confirm = 1;
+		else if (ua_mkii_matches(s, &obs, true))
 			confirm++;
-		else if (!s->moved && (!confirm || mic_line) && ua_mkii_matches(s, &obs, false))
+		else if (!s->moved && ua_mkii_matches(s, &obs, false) &&
+			 (!confirm || (transition && !((obs.gain ^ s->gain) & GENMASK(15, 12)))))
 			confirm = 1;
 		else
 			return -EIO;

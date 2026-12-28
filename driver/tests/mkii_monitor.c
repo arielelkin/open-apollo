@@ -110,6 +110,8 @@ static u64 route_generation;
 static bool route_fenced;
 static int deny_index;
 static int ticks, writes, flags_at;
+static u32 transition;
+static int transition_start, transition_end;
 static enum fault {
 	OK, FROZEN, KNOB, HP, EARLY_STOP, REOPEN, EXPIRED_READ,
 	XRUN, CANCEL, CANCEL_AT_FLUSH, STALE_AT_FLUSH, BLIP, SERVICE_STOP,
@@ -121,6 +123,7 @@ static enum fault {
 	CLAIM_CUSTOM1, CLAIM_UNISON2, CLAIM_AFTER, CLAIM_BLIP,
 	SOURCE_BEFORE, GAIN_BLIP, CLAIM_WAIT, CLAIM_ACK_WAIT, DIRECT_ACK_WAIT,
 	BAD_STATUS, STALE_SAMPLE, PANEL_BLIP, CACHED_GEOMETRY,
+	TRANSITION_BLIP, FREEZE_ON_CLEAR,
 } fault;
 
 static u64 ktime_get_boottime_ns(void) { return now; }
@@ -316,6 +319,8 @@ static void msleep(int ms)
 		assert(ua_mkii_monitor_request(u, 1, now + NSEC_PER_SEC) == -EALREADY);
 	if (fault == FROZEN || (fault == FROZEN_ACK && writes))
 		return;
+	if (fault == FREEZE_ON_CLEAR && ticks > transition_end)
+		return;
 	if (fault == BAD_STATUS && writes) {
 		/* A failed status read does not advance the cached generation. */
 		mutex_lock(&u->lock);
@@ -354,6 +359,16 @@ static void msleep(int ms)
 		host.dsp[0].regs[0]++;
 	if (ticks == flags_at)
 		u->mixer_rb_data[0] = accepted[0];
+	if (ticks == transition_start)
+		u->mixer_rb_data[3] |= transition;
+	if (ticks == transition_end)
+		u->mixer_rb_data[3] &= ~transition;
+	if (fault == TRANSITION_BLIP && ticks == transition_end + 1) {
+		u->mixer_rb_data[3] |= transition;
+		ua_mkii_monitor_readback(u, now);
+		u->mixer_rb_data[3] &= ~transition;
+		u->mixer_rb_generation++;
+	}
 	if (fault == REVERSE_FLAGS && ticks == flags_at + 1)
 		u->mixer_rb_data[0] = s->flags;
 	if (fault == LATE_GAIN && ticks == 5)
@@ -535,6 +550,7 @@ static void init(void)
 	ua_mkii_panel_test = mkii_capture_once = collision = blocked = false;
 	mixer_mailbox = false; /* Cannot turn the clearing pass off in QA. */
 	ticks = writes = sends = flags_at = 0;
+	transition = transition_start = transition_end = 0;
 	routed = 0;
 	route_generation = 0;
 	route_fenced = false;
@@ -1003,7 +1019,7 @@ static void source_ack(unsigned int mode)
 			assert(ticks == flags_at + 1 && writes == 6 && !sends);
 			assert(last_mask == BIT(6 * ch));
 			assert(s->published == 1 && s->verified == 1 && !s->invalid);
-			assert(!s->source_failure.reason);
+			assert(!s->preamp_failure.reason);
 			assert(UA_RB_PREAMP_MICLINE(rb[0], ch) == (u32)line);
 		}
 	}
@@ -1018,25 +1034,133 @@ static void source_ack(unsigned int mode)
 		assert(s->published == 1 && !s->verified && change(UA_MKII_MICLINE1, 0));
 		assert(ticks == failures[i].rejected && writes == 6 && !sends);
 		if (mode == 2)
-			assert(!s->source_failure.reason);
+			assert(!s->preamp_failure.reason);
 		else if (fault == REVERSE_FLAGS)
-			assert(!strcmp(s->source_failure.reason, "reversal") &&
-			       s->source_failure.moved && !s->source_failure.xor0);
+			assert(!strcmp(s->preamp_failure.reason, "reversal") &&
+			       s->preamp_failure.moved && !s->preamp_failure.xor0);
 	}
 
 	if (mode != 2)
 		return;
-	/* Other setting-0 writes still fail on the second idle original. */
+	/* Non-transitioning setting-0 writes still fail on the second idle original. */
 	runtime(2);
 	rb[3] = 28 | (28 << 6);
 	bench_hp(0);
 	flags_at = 5;
 	assert(change(UA_MKII_LINK, 1) == -EIO && ticks == 4 && s->invalid);
 	runtime(2);
-	rb[0] &= ~BIT(0);
 	bench_hp(0);
 	flags_at = 5;
-	assert(change(UA_MKII_MICPAD1, 1) == -EIO && ticks == 4 && s->invalid);
+	assert(change(UA_MKII_HPF1, 1) == -EIO && ticks == 4 && s->invalid);
+}
+
+static void preamp_transition(unsigned int mode, int ch, bool pad, bool value)
+{
+	u32 *rb = unit.mixer_rb_data;
+
+	source_runtime(mode);
+	mkii_mic_controls = mode == 3;
+	if (pad || value)
+		rb[0] &= ~BIT(6 * ch);
+	if (pad && !value)
+		rb[0] |= BIT(6 * ch + 1);
+	rb[3] = BIT(14) | 17 | (28 << 6);
+	readback();
+	/* Relative sample sequence seen on the panel. The requested bit
+	 * changes while a separate channel-specific indication is high.
+	 */
+	transition = BIT(12 + ch);
+	transition_start = 3;
+	flags_at = 5;
+	transition_end = flags_at + (pad ? 4 : 6);
+}
+
+static void preamp_ack(unsigned int mode)
+{
+	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
+	const struct {
+		u32 bits;
+		int start, end, failed;
+		enum fault fault;
+	} reject[] = {
+		{ BIT(13), 3, 11, 3, OK }, /* Wrong input. */
+		{ BIT(12) | BIT(15), 3, 11, 3, OK },
+		{ BIT(12), 3, 11, 5, LATE_GAIN },
+		{ BIT(12), 3, 11, 6, REVERSE_FLAGS },
+		{ BIT(12), 3, 11, 12, TRANSITION_BLIP },
+		{ BIT(12), 3, 11, 21, FREEZE_ON_CLEAR },
+		{ BIT(12), 3, 4, 4, OK }, /* Cleared before the change. */
+		{ BIT(12), 6, 11, 6, OK }, /* New pulse after a clean target. */
+		{ BIT(12), 3, 0, 50, OK }, /* Stuck, despite the target. */
+		{ BIT(12), 3, 49, 50, OK }, /* Just one clear target. */
+	};
+
+	for (int ch = 0; ch < 2; ch++) {
+		for (int op = 0; op < 4; op++) {
+			bool pad = op >= 2, value = op & 1;
+			int id = (pad ? UA_MKII_MICPAD1 : UA_MKII_MICLINE1) + ch;
+
+			preamp_transition(mode, ch, pad, value);
+			assert(!change(id, value));
+			assert(ticks == transition_end + 1 && writes == 6 && !sends);
+			assert(s->published == 1 && s->verified == 1 && !s->invalid);
+			assert(!s->preamp_failure.reason && s->gain == (BIT(14) | 17 | (28 << 6)));
+		}
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(reject); i++) {
+		preamp_transition(mode, 0, false, false);
+		transition = reject[i].bits;
+		transition_start = reject[i].start;
+		transition_end = reject[i].end;
+		fault = reject[i].fault;
+		assert(change(UA_MKII_MICLINE1, 0) == -EIO && s->invalid);
+		assert(ticks == reject[i].failed && s->published == 1 && !s->verified);
+		if (mode == 3 && fault == TRANSITION_BLIP)
+			assert(!strcmp(s->preamp_failure.reason, "transition") &&
+			       s->preamp_failure.moved && s->preamp_failure.xor3 == BIT(12));
+		assert(change(UA_MKII_MICLINE1, 0) && writes == 6 && !sends);
+	}
+	/* The panel can lag mailbox consumption even before the first
+	 * transition indication. No fixed relationship to the idle fence.
+	 */
+	preamp_transition(mode, 0, true, true);
+	transition_start = 8;
+	flags_at = 10;
+	transition_end = 14;
+	assert(!change(UA_MKII_MICPAD1, 1) && ticks == 15 && writes == 6);
+	preamp_transition(mode, 0, true, true);
+	transition = 0;
+	assert(!change(UA_MKII_MICPAD1, 1) && ticks == 6 && writes == 6);
+	preamp_transition(mode, 0, true, true);
+	transition = 0;
+	flags_at = 0;
+	fault = DROP_WRITE;
+	assert(change(UA_MKII_MICPAD1, 1) == -EIO && s->invalid && ticks == 50);
+	/* PAD on the desktop compares just the edit, but a pulse on the
+	 * other input cannot buy more time. Nor can a second pulse pass.
+	 */
+	preamp_transition(mode, 1, true, false);
+	transition = BIT(12);
+	assert(change(UA_MKII_MICPAD2, 0) == -EIO && s->invalid && ticks < flags_at);
+	preamp_transition(mode, 1, true, false);
+	fault = TRANSITION_BLIP;
+	assert(change(UA_MKII_MICPAD2, 0) == -EIO && s->invalid && !s->verified);
+	preamp_transition(mode, 1, true, false);
+	transition_end = 4;
+	assert(change(UA_MKII_MICPAD2, 0) == -EIO && s->invalid && ticks == 4);
+
+	/* A physical transition is never a starting point for a write. */
+	preamp_transition(mode, 1, true, true);
+	unit.mixer_rb_data[3] |= transition;
+	readback();
+	assert(change(UA_MKII_MICPAD2, 1) == -ESTALE && !writes && !s->published);
+	preamp_transition(mode, 0, false, false);
+	unit.mixer_rb_data[3] |= BIT(13);
+	readback();
+	assert(change(UA_MKII_MICLINE1, 0) == -ESTALE && !writes && !s->published);
+	preamp_transition(mode, 0, false, false);
+	transition_start = 1;
+	assert(change(UA_MKII_MICLINE1, 0) && !writes && !s->published);
 }
 
 static void desktop_source(void)
@@ -1122,7 +1246,7 @@ static void desktop_source(void)
 		fault = before[i];
 		assert(change(UA_MKII_MICLINE1, 0) == -ESTALE);
 		assert(!writes && !sends && !s->attempted && !s->invalid);
-		assert(!s->source_failure.reason);
+		assert(!s->preamp_failure.reason);
 	}
 	for (unsigned int i = 0; i < ARRAY_SIZE(after); i++) {
 		source_runtime(3);
@@ -1136,7 +1260,7 @@ static void desktop_source(void)
 static void source_readiness(void)
 {
 	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
-	const struct ua_mkii_source_failure *f = &s->source_failure;
+	const struct ua_mkii_preamp_failure *f = &s->preamp_failure;
 	const unsigned int count = ARRAY_SIZE(readiness);
 	const enum fault between[] = { CLAIM_ACK_WAIT, DIRECT_ACK_WAIT };
 
@@ -1197,9 +1321,9 @@ static void source_readiness(void)
 	assert(f->reason && !strcmp(f->reason, "ax_control"));
 }
 
-static void source_failure(void)
+static void preamp_failure(void)
 {
-	const struct ua_mkii_source_failure *f = &unit.mkii_monitor.source_failure;
+	const struct ua_mkii_preamp_failure *f = &unit.mkii_monitor.preamp_failure;
 	struct snd_info_entry entry = { &unit };
 	const struct {
 		enum fault fault;
@@ -1218,7 +1342,7 @@ static void source_failure(void)
 		fault = cases[i].fault;
 		assert(change(UA_MKII_MICLINE1, 0) == -EIO && unit.mkii_monitor.invalid);
 		assert(!strcmp(f->reason, cases[i].reason) && f->error == cases[i].error);
-		assert(f->input == 1 && !f->line);
+		assert(f->input == 1 && !f->pad && !f->target);
 		if (cases[i].fault == BAD_STATUS)
 			assert(f->generation == 4 && f->seq_wr == 11);
 		if (cases[i].fault == HP_BLIP)
@@ -1237,6 +1361,14 @@ static void source_failure(void)
 	readback();
 	ua_mixer_state_proc_read(&entry, NULL);
 	unit.mixer_rb_data[38] = U32_MAX;
+	readback();
+	ua_mixer_state_proc_read(&entry, NULL);
+
+	preamp_transition(3, 1, true, false);
+	fault = TRANSITION_BLIP;
+	assert(change(UA_MKII_MICPAD2, 0) == -EIO && writes == 6);
+	assert(f->pad && f->input == 2 && !f->target && f->moved);
+	assert(!strcmp(f->reason, "transition") && f->xor3 == BIT(13));
 	readback();
 	ua_mixer_state_proc_read(&entry, NULL);
 }
@@ -2029,7 +2161,7 @@ static void desktop_races(void)
 	mkii_source_switch = true;
 	fault = DROP_WRITE;
 	assert(change(UA_MKII_LEVEL, 192) == -EIO && s->invalid && !s->verified);
-	assert(s->published == 1 && !s->source_failure.reason);
+	assert(s->published == 1 && !s->preamp_failure.reason);
 	runtime(3);
 	flags_at = 3;
 	fault = REVERSE_FLAGS;
@@ -2506,9 +2638,11 @@ int main(void)
 	bench_mic_gain();
 	source_ack(2);
 	source_ack(3);
+	preamp_ack(2);
+	preamp_ack(3);
 	desktop_source();
 	source_readiness();
-	source_failure();
+	preamp_failure();
 	headphones();
 	live_headphones();
 	for (i = 1; i <= 2; i++) {

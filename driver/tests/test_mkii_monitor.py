@@ -44,6 +44,10 @@ def test_monitor_sequence():
            'xor0 00100040 xor2 00200000 xor3 00400000 xor6 00800000')
     assert [line for line in output.splitlines() if line.startswith('source failure')] == [row, row]
     assert row + '\ninvalid mixer readback\n' in output
+    pad, = [line for line in output.splitlines() if line.startswith('pad failure')]
+    assert pad.startswith('pad failure transition generation ')
+    assert pad.endswith('seq_wr 12 input 2 enabled 0 moved 1 error 0 '
+                        'xor0 00000080 xor2 00000000 xor3 00002000 xor6 00000000')
 
 
 def test_duplex_monitor_gate_lifetime():
