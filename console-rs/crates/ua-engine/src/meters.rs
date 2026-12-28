@@ -84,11 +84,10 @@ impl MeterSlot {
         }
     }
 
-    fn store(&self, r: MeterReading) {
+    fn store_measurement(&self, r: MeterReading) {
         self.level.store(r.level_db.to_bits(), Relaxed);
         self.peak.store(r.peak_db.to_bits(), Relaxed);
         self.clip.store(r.clip, Relaxed);
-        self.updates.store(r.updates, Relaxed);
     }
 
     fn apply(&self, prop: MeterProperty, value: &Value) {
@@ -263,12 +262,17 @@ impl MeterStore {
         true
     }
 
-    /// Seeds meters from a tree (initial values; does not count as pushes).
+    /// Replaces meter measurements from a tree, preserving handles and push statistics.
     pub fn seed(&self, tree: &Tree) {
         {
             let mut t = self.timing.lock().unwrap_or_else(|e| e.into_inner());
             t.panel_tick = None;
             t.panel_advanced = None;
+        }
+        // A new tree can omit whole lanes or individual properties on a reused path.
+        // Keep each slot's update count so the next push doesn't count it as active twice.
+        for slot in self.slots.read().unwrap_or_else(|e| e.into_inner()).values() {
+            slot.store_measurement(MeterReading::SILENT);
         }
         for (path, prop) in tree.properties() {
             let Some((key, mp)) = Self::meter_key(path) else {
@@ -364,7 +368,9 @@ impl MeterStore {
 
     /// Test and simulation hook: sets a reading directly.
     pub fn set(&self, key: &str, reading: MeterReading) {
-        self.slot(key).store(reading);
+        let slot = self.slot(key);
+        slot.store_measurement(reading);
+        slot.updates.store(reading.updates, Relaxed);
         self.generation.fetch_add(1, Relaxed);
     }
 

@@ -143,6 +143,54 @@ fn meters_are_seeded_from_the_tree() {
 }
 
 #[test]
+fn replacing_a_tree_drops_old_peaks_clips_and_missing_lanes() {
+    let left = "/devices/0/inputs/0/meters/0";
+    let right = "/devices/0/inputs/0/meters/1";
+    let mut stereo = ua_engine::Tree::new();
+    stereo.set_value(&format!("{left}/MeterLevel"), (-18.0).into());
+    stereo.set_value(&format!("{left}/MeterPeakLevel"), (-1.0).into());
+    stereo.set_value(&format!("{left}/MeterClip"), true.into());
+    stereo.set_value(&format!("{right}/MeterLevel"), (-8.0).into());
+    let mut store = Store::from_snapshot(Snapshot::new(stereo, Default::default()));
+    let first = store.meters().handle(left);
+    let second = store.meters().handle(right);
+    assert!(first.reading().clip);
+    assert_eq!(second.reading().level_db, -8.0);
+
+    // A replacement may reuse a path but report only level on one lane.
+    let mut mono = ua_engine::Tree::new();
+    mono.set_value(&format!("{left}/MeterLevel"), (-35.0).into());
+    store.load(Snapshot::new(mono, Default::default()));
+    let level_only = MeterReading { level_db: -35.0, ..MeterReading::SILENT };
+    assert_eq!(store.meter(left), level_only);
+    assert_eq!(first.reading(), level_only);
+    assert_eq!(second.reading(), MeterReading::SILENT);
+    store.meters().ingest(&format!("{left}/MeterLevel"), &(-6.0).into());
+    assert_eq!(first.reading().level_db, -6.0);
+}
+
+#[test]
+fn seeding_preserves_push_counts_and_handles_for_absent_meters() {
+    let meters = MeterStore::new();
+    let key = "/devices/0/inputs/0/CustomIntegratedPreampInputMeter";
+    let handle = meters.handle(key);
+    meters.ingest(key, &(-12.0).into());
+    let generation = meters.generation();
+
+    meters.seed(&ua_engine::Tree::new());
+    assert_eq!(meters.generation(), generation + 1);
+    assert_eq!(handle.reading(), MeterReading { updates: 1, ..MeterReading::SILENT });
+    let stats = meters.stats();
+    assert_eq!((stats.pushes, stats.active_meters), (1, 1));
+
+    meters.ingest(key, &(-30.0).into());
+    assert_eq!(handle.reading().level_db, -30.0);
+    assert_eq!(handle.reading().updates, 2);
+    let stats = meters.stats();
+    assert_eq!((stats.pushes, stats.active_meters), (2, 1));
+}
+
+#[test]
 fn snapshot_save_and_reload() {
     let mut store = x4_store();
     let strip = store.topology().inputs[0].clone();

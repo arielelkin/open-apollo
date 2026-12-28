@@ -103,8 +103,8 @@ pub struct EngineMixer {
     local_sessions_dir: Option<String>,
     midi: midi::MidiState,
     correction: correction::CorrectionState,
-    /// Engine and Console meter ballistics ([`rack::ballistics`]), per meter node.
-    ballistics: RefCell<MeterBank>,
+    /// Tree revision and per-meter ballistics. A replacement tree can reuse every path.
+    ballistics: RefCell<(u64, MeterBank)>,
     /// Epoch of the meter clock.
     meter_epoch: Instant,
     /// The frame's time on the meter clock, set by [`EngineMixer::pump`]; every meter drawn in a
@@ -239,7 +239,7 @@ impl EngineMixer {
             self.panel = PanelMode::EngineChanged;
         }
         if previous != self.panel {
-            self.ballistics.get_mut().clear();
+            *self.ballistics.get_mut() = Default::default();
         }
         let helper = self.helper.as_mut().is_some_and(|h| h.drain());
         if self.panel != PanelMode::Normal {
@@ -424,7 +424,12 @@ impl EngineMixer {
         // clock: the daemon publishes raw levels at its own rate.
         let now = self.frame_time.get().unwrap_or_else(|| self.meter_epoch.elapsed().as_secs_f64());
         let hold = self.str_at("/PeakHold").and_then(Hold::from_label).unwrap_or(Hold::DEFAULT_PEAK);
-        let mut bank = self.ballistics.borrow_mut();
+        let mut cache = self.ballistics.borrow_mut();
+        let (tree, bank) = &mut *cache;
+        if *tree != self.store.tree_revision() {
+            bank.clear();
+            *tree = self.store.tree_revision();
+        }
         let left = bank.update(&meters[0].base, now, l.level_db as f64, l.peak_db as f64, hold);
         let right = match meters.get(1) {
             Some(m) => bank.update(&m.base, now, rr.level_db as f64, rr.peak_db as f64, hold),
