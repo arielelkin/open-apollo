@@ -45,6 +45,58 @@ Nothing here loads a DLL into a process or talks to a device or the network: eve
 runs inside Unicorn, against the user's own `UAD2SDK.dll`. The output is made from UA's code and
 stays on that machine; `tools/check-clean-repo.py` refuses it in the repository.
 
+## Reproduce startup offline
+
+A historical hardware result may use a different implementation. The previous UA 1176LN
+Legacy provider used hand-built tables, and the previous AKG BX 20 result used startup
+words from a Mac trace. Both titles can be mapped directly from a Windows UAD 12.0.0-602
+installation. Their layouts still need live qualification with these maps.
+
+From the repository root, activate the mapper environment and set `WIN` to the absolute
+Windows installation path. Use the original installation here because the default `stage`
+selection omits these titles. The example uses installed panel specs and Console strip
+modules. For a private import, point `SPECS` at the specs and `STRIP` at the directory
+containing the five strip `.bill` files. Keep the output outside the checkout.
+
+```bash
+SPECS=/usr/share/open-apollo/plugin-specs
+STRIP=/lib/firmware/universal-audio/dsp
+CHECK=$(mktemp -d)
+oa-assets dsp --from "$WIN" --out "$CHECK/dsp"
+(
+  cd tools/plugin-mapper
+  python3 -m plugin_mapper --from "$WIN" --specs "$SPECS" --module-store "$CHECK/dsp" \
+    --work "$CHECK/work" --out "$CHECK/maps" --workers 1 \
+    --only "UAD UA 1176LN Legacy" --only "UAD AKG BX 20"
+)
+python3 tools/plugin-qualify.py --maps "$CHECK/maps" --specs "$SPECS" --out "$CHECK/checks" \
+  offline --verify-startup --strip-dir "$STRIP" \
+  --only "UAD UA 1176LN Legacy" --only "UAD AKG BX 20"
+```
+
+With `--only`, the mapper selects the named DLLs offline. The qualification tool
+checks each indexed layout in a fresh process with a 15-minute timeout. A mono-only
+map checks mono only. Inspect the layout names in the output for stereo coverage.
+Provider construction exercises startup replay, carrier composition, CREATE and
+observation planning. The bundle contains no reference plans to compare. The
+emulator checks the DLL and SDK identities and compares startup events, final DSP
+words, parameter integers and formatted texts with the map. Cached defaults and
+tables are ignored.
+
+Each `$CHECK/checks/startup/<plug-in>-<layout>.json` records the last completed
+check for that layout. Check the exit status too. An unreadable bundle can stop
+the tool before it replaces an earlier result. `pass` means startup matched, `fail` means a comparison
+differed, and `error` means verification could not complete. For setup errors check
+the mapper dependencies, original DLLs and SDK, metadata, module store and strip
+directory. Ordinary offline checks update only the standard qualification files.
+With `--verify-startup`, a missing requested title, indexed mapping failure, failed
+panel check, startup difference or verification error returns a nonzero exit status.
+
+Repeat the last command for another cold start. Keep a separate output directory
+for each independent build. The metadata path in the profile can differ between
+builds. These offline checks leave Console offerings and board authorization
+unchanged. Live load, control readback, meters, latency and audio need separate checks.
+
 ## How it works
 
 | Stage | Code | What it does |
@@ -57,8 +109,8 @@ stays on that machine; `tools/check-clean-repo.py` refuses it in the repository.
 
 Parameter names, step labels and Console defaults come from the panel specs, which match the
 Console's own values for every live plug-in. Without a Console capture the program loader is
-the authority on the default vector it accepts. Latency is not in the plug-in's code path the
-executor runs; it comes from the known-good list (0 and `latency_source: unknown` otherwise).
+the authority on the default vector it accepts. The mapper prefers the plug-in's reported latency,
+then the known-good list, and records 0 with `latency_source: unknown` when neither is available.
 
 `executor/win32-ctype.json` is Wine's Win32 character-type tables (from Wine 11.19's
 `sortdefault.nls`, LGPL; `executor/build_win32_tables.py` rebuilds it), which the plug-ins' C

@@ -4,6 +4,8 @@ Apollo, no UA data): python3 tools/test-plugin-qualify.py"""
 import importlib.util
 import json
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -108,6 +110,105 @@ class FakeDaemon(threading.Thread):
                 send({"path": path, "data": value, "parameters": params})
 
 
+def check_startup(common):
+    cap = SimpleNamespace(defaults={1: 2}, startup_events=[("write", 1, (2,))],
+                          defaults_values=(3,), startup_formatted=("test",))
+    startup = dict(shadow={"0x1": 2}, events=[["write", 1, [2]]], integer_values=[3], formatted=["test"])
+    assert q.compare_startup(startup, cap) == ("pass", "startup reproduced")
+    for key in startup:
+        assert q.compare_startup({**startup, key: None}, cap) == ("fail", "startup %s differs" % key)
+
+    # Exercise spawn through the actual CLI with a synthetic engine in a temporary tree.
+    root = Path(common.out).parent / "cold"
+    engine, maps = root / "mixer-engine", root / "maps"
+    engine.mkdir(parents=True)
+    maps.mkdir()
+    script = root / "tools" / "plugin-qualify.py"
+    script.parent.mkdir()
+    script.write_bytes(Path(q.__file__).read_bytes())
+    (engine / "native_carrier.py").write_text("DSPDIR = None")
+    (engine / "native_profiled_carrier_provider.py").write_text("""
+import native_carrier
+class ProfiledCarrierProvider:
+    layout = "mono"
+    def __init__(self, path, data, module_store):
+        assert self.layout == data["layout"]
+        assert native_carrier.DSPDIR == "strips"
+        self.profile = data["profile"]
+    def composition_arguments(self): pass
+    def create_arguments(self): pass
+    def observations(self): pass
+class StereoProfiledCarrierProvider(ProfiledCarrierProvider):
+    layout = "stereo"
+""")
+    (engine / "generic_capture.py").write_text("""
+import os
+class GenericCapture:
+    sdk_sha256 = "sdk"
+    defaults = {1: 2}
+    startup_events = [("write", 1, (2,))]
+    defaults_values = (3,)
+    startup_formatted = ("test",)
+    def __init__(self, profile, auto_start):
+        print("/private/test", flush=True)
+        if os.environ["OA_UAD_SDK"] == "broken":
+            raise ValueError("/private/test")
+    def describe(self): pass
+    def start(self): pass
+""")
+    key = dict(dll_sha256="dll", uad_sdk_sha256="sdk")
+    index = dict(uad_sdk="ok", module_store="modules", bundles=[])
+    for layout in ("mono", "stereo"):
+        entry = dict(name=NAME, layout=layout, file=layout + ".json", key=key)
+        index["bundles"].append(entry)
+        dll = dict(sha256="dll")
+        bundle = dict(BUNDLE, name=NAME, layout=layout, dll=dll, descriptor=dict(plugin_sha256="dll"),
+                      profile=dict(dll=dll, stereo_channel_request=layout == "stereo"), startup=startup)
+        (maps / entry["file"]).write_text(json.dumps(bundle))
+
+    out = root / "checks"
+
+    def run(expected, *flags, specs=common.specs):
+        (maps / "index.json").write_text(json.dumps(index))
+        proc = subprocess.run([sys.executable, str(script), "--maps", str(maps), "--specs", specs,
+                               "--out", str(out), "offline", "--strip-dir", "strips", *flags],
+                              capture_output=True, timeout=30)
+        assert b"/private/test" not in proc.stdout + proc.stderr
+        assert b"Traceback" not in proc.stderr, proc.stderr
+        assert proc.returncode == expected, (proc.stdout, proc.stderr)
+        assert all("/private/test" not in f.read_text() for f in out.rglob("*.json"))
+        return proc
+
+    mono = out / "startup/test-comp-mono.json"
+    run(0, "--verify-startup")
+    assert json.loads(mono.read_text())["result"] == "pass"
+    assert json.loads((out / "startup/test-comp-stereo.json").read_text())["result"] == "pass"
+    run(1, "--verify-startup", specs=str(root / "absent-specs"))
+    index["bundles"].pop()
+    key["dll_sha256"] = "other"
+    run(1, "--verify-startup")
+    assert "identity differs" in mono.read_text()
+    key.update(dll_sha256="dll", uad_sdk_sha256="other")
+    run(1, "--verify-startup")
+    assert "SDK differs" in mono.read_text()
+    index["uad_sdk"] = "broken"
+    run(1, "--verify-startup")
+    assert json.loads(mono.read_text())["result"] == "error"
+    assert "emulator setup (ValueError)" in mono.read_text()
+    index["uad_sdk"] = "ok"
+    key["uad_sdk_sha256"] = "sdk"
+    data = json.loads((maps / "mono.json").read_text())
+    data["startup"]["shadow"] = {}
+    (maps / "mono.json").write_text(json.dumps(data))
+    run(1, "--verify-startup")
+    run(0)
+    assert "startup shadow differs" in mono.read_text()
+    assert json.loads(mono.read_text())["result"] == "fail"
+    assert json.loads((out / "test-comp.json").read_text())["layouts"]["mono"]["map"]["result"] == "pass"
+    missing = run(1, "--verify-startup", "--only", "Missing")
+    assert b"No bundle for one or more requested plug-ins" in missing.stderr
+
+
 def main():
     # panel: hidden parameter and unbound element
     assert q.panel_check(SPEC, 3) == ("pass", "3/3")
@@ -129,7 +230,8 @@ def main():
         fake.start()
         common = SimpleNamespace(out=str(out), maps=str(maps), specs=str(specs),
                                  uad=None, by="tester", how=q.HOW)
-        q.offline(SimpleNamespace(**vars(common), only=None), q.Recorder(common))
+        check_startup(common)
+        q.offline(SimpleNamespace(**vars(common), only=None, verify_startup=False), q.Recorder(common))
         args = SimpleNamespace(**vars(common), device="Apollo x4", only=None, layout=None, skip_done=False,
                                signal=False, host="127.0.0.1", port=fake.port)
         q.live(args, q.Recorder(args))

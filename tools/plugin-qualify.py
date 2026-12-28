@@ -24,7 +24,7 @@ Examples:
   tools/plugin-qualify.py mark "Pultec EQP-1A" mono audio pass --device "Apollo x4"
   tools/gen-status-graph.py
 
-Standard library only.
+Standard library only, except offline --verify-startup (mapper dependencies).
 """
 import argparse
 import datetime
@@ -156,12 +156,105 @@ def load_bundle(maps, entry):
         return json.load(f)
 
 
+def compare_startup(startup, cap):
+    # The mapper serializes emulator tuples as JSON arrays and word addresses as hex keys.
+    actual = {"shadow": {hex(k): v for k, v in cap.defaults.items()},
+              "events": cap.startup_events, "integer_values": cap.defaults_values,
+              "formatted": cap.startup_formatted}
+    for key, value in json.loads(json.dumps(actual)).items():
+        if startup[key] != value:
+            return "fail", "startup %s differs" % key
+    return "pass", "startup reproduced"
+
+
+def cold_start(reply, path, bundle, key, sdk, modules, strip_dir):
+    """Report only a short outcome. Diagnostics and exceptions can contain private data."""
+    from pathlib import Path
+    with open(os.devnull, "w") as quiet:
+        os.dup2(quiet.fileno(), 1)
+        os.dup2(quiet.fileno(), 2)
+    phase = "dependencies"
+    try:
+        os.environ["OA_UAD_SDK"] = sdk  # bound at emulator import
+        sys.path.insert(0, os.path.join(ROOT, "mixer-engine"))
+        import native_carrier
+        if strip_dir:
+            native_carrier.DSPDIR = strip_dir
+        from native_profiled_carrier_provider import ProfiledCarrierProvider, StereoProfiledCarrierProvider
+        from generic_capture import GenericCapture
+
+        phase = "carrier construction"
+        kind = {"mono": ProfiledCarrierProvider, "stereo": StereoProfiledCarrierProvider}[bundle["layout"]]
+        provider = kind(path, data=bundle, module_store=Path(modules))
+        provider.composition_arguments()
+        provider.create_arguments()
+        provider.observations()
+        phase = "emulator setup"
+        # GenericCapture verifies the DLL bytes against the profile. Start directly
+        # to avoid cached tables and defaults, with the descriptor calls of emulator_worker.
+        cap = GenericCapture(provider.profile, auto_start=False)
+        if cap.sdk_sha256 != key["uad_sdk_sha256"]:
+            reply.send(("error", "SDK differs from map"))
+            return
+        phase = "emulator startup"
+        cap.describe()
+        cap.start()
+        cap.describe()
+        reply.send(compare_startup(bundle["startup"], cap))
+    except Exception as error:
+        reply.send(("error", "%s (%s)" % (phase, type(error).__name__)))
+
+
+def verify_startup(index, entry, bundle, args):
+    import multiprocessing
+    ctx = multiprocessing.get_context("spawn")
+    try:
+        key, profile = entry["key"], bundle["profile"]
+        if (any(bundle[k] != entry[k] for k in ("name", "layout"))
+                or profile["stereo_channel_request"] != (entry["layout"] == "stereo")
+                or not (key["dll_sha256"] == profile["dll"]["sha256"] == bundle["dll"]["sha256"]
+                        == bundle["descriptor"]["plugin_sha256"])):
+            return "fail", "bundle identity differs from index"
+        path = os.path.join(args.maps, os.path.basename(entry["file"]))
+        reader, writer = ctx.Pipe(duplex=False)
+        with reader, writer:
+            worker = ctx.Process(target=cold_start, args=(writer, path, bundle, key, index["uad_sdk"],
+                                                          index["module_store"], args.strip_dir))
+            worker.start()
+            writer.close()
+            try:
+                worker.join(900)
+                if worker.is_alive():
+                    return "error", "startup timed out"
+                return reader.recv() if worker.exitcode == 0 else ("error", "startup worker stopped")
+            finally:
+                if worker.is_alive():
+                    worker.kill()
+                    worker.join()
+                worker.close()
+    except Exception as error:
+        return "error", "startup setup (%s)" % type(error).__name__
+
+
+def record_startup(rec, entry, result, detail):
+    # Keep the optional check out of the closed status-graph schema.
+    name, layout = entry["name"], entry["layout"]
+    directory = os.path.join(rec.out, "startup")
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, slug(name) + "-" + slug(layout) + ".json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(dict(rec.meta, plugin=short(name), layout=layout, result=result, detail=detail), f, indent=1)
+        f.write("\n")
+    print("  %-8s startup %s %s" % (layout, result, detail))
+
+
 def offline(args, rec):
     with open(os.path.join(args.maps, "index.json"), encoding="utf-8") as f:
         index = json.load(f)
     specs = load_specs(args.specs)
     names = set(args.only or [])
     want = (lambda n: not names or n in names or short(n) in names)
+    verified, failed = set(), False
     for e in sorted(index["bundles"], key=lambda e: (e["name"], e["layout"])):
         if not want(e["name"]):
             continue
@@ -169,23 +262,34 @@ def offline(args, rec):
         bundle = load_bundle(args.maps, e)
         n = len(bundle["control_sweep"])
         rec.record(e["name"], e["layout"], "map", "pass", "%d parameters" % n)
+        if args.verify_startup:
+            result, reason = verify_startup(index, e, bundle, args)
+            record_startup(rec, e, result, reason)
+            failed |= result != "pass"
+            verified.update((e["name"], short(e["name"])))
         spec = specs.get(e["name"])
-        if spec is None:
-            rec.record(e["name"], e["layout"], "panel", "fail", "no panel spec")
-            continue
-        rec.record(e["name"], e["layout"], "panel", *panel_check(spec, n))
-        if not spec_has_meters(spec):
+        panel = panel_check(spec, n) if spec is not None else ("fail", "no panel spec")
+        rec.record(e["name"], e["layout"], "panel", *panel)
+        failed |= panel[0] == "fail"
+        if spec is not None and not spec_has_meters(spec):
             rec.record(e["name"], e["layout"], "meters", "n/a", "no meters on the panel")
     for name, f in sorted(index.get("failures", {}).items()):
         if not want(name):
             continue
         print(name)
+        failed = True
         for stage, reason in sorted(f.get("reasons", {}).items()):
             for layout in ((stage,) if stage in ("mono", "stereo") else ("mono", "stereo")):
                 rec.record(name, layout, "map", "fail", "%s: %s" % (stage, reason))
     for name in index.get("waiting_for_licence", []):
         if want(name):
             print("%s: waits for a licence, not mapped" % name)
+    if args.verify_startup:
+        if not verified or names - verified:
+            print("No bundle for one or more requested plug-ins", file=sys.stderr)
+            failed = True
+        if failed:
+            raise SystemExit(1)
 
 
 # --------------------------------------------------------------------------
@@ -439,6 +543,9 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("offline", help="map and panel checks; no Apollo")
     p.add_argument("--only", action="append", metavar="NAME")
+    p.add_argument("--verify-startup", action="store_true",
+                   help="rebuild the carrier and compare a fresh emulator start with each map")
+    p.add_argument("--strip-dir", help="Console strip DSP directory for --verify-startup")
     p = sub.add_parser("live", help="load, controls, text and meters on the Apollo")
     p.add_argument("--device", required=True, help='Apollo model, e.g. "Apollo x4"')
     p.add_argument("--only", action="append", metavar="NAME")
