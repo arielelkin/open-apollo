@@ -193,3 +193,10 @@ def _no_live_pipewire_rate(monkeypatch):
     import hardware
     monkeypatch.setattr(hardware, "pipewire_force_rate",
                         lambda rate, device=None: False)
+
+
+@pytest.fixture(autouse=True)
+def _no_live_panel(tmp_path_factory, monkeypatch):
+    """Ordinary backend tests should see an unselected driver on any host."""
+    import hardware
+    monkeypatch.setattr(hardware, "PANEL_BDF", tmp_path_factory.getbasetemp() / "absent_bdf")

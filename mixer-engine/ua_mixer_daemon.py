@@ -59,11 +59,12 @@ from model_info import ModelInfo, monitor_param_allowed
 from hardware import (CLOCK_CONTROL_PATHS, CUE_34_OFF_RATE, effective_cue_count, CLOCK_SOURCE_MAP,
                       DRIVER_PARAM_CLOCK_SOURCE,
                       DRIVER_PARAM_SAMPLE_RATE, DRIVER_PARAM_TRANSPORT_RUNNING,
+                      MONITOR_READBACK_FLAGS, PREAMP_READBACK_FLAGS,
                       HardwareBackend, HardwareRouter, clock_source_names, encode_monitor_level,
-                      device_clock_menu,
-                      fader_db_to_tapered, normalize_global,
+                      device_clock_menu, isolated_panel_probe,
+                      fader_db_to_tapered, monitor_hw_to_db, normalize_global,
                       pcie_link_below_minimum,
-                      pcie_link_text, preamp_db_to_tapered)
+                      pcie_link_text, preamp_db_to_tapered, preamp_io_type)
 import pipewire_state
 from metering import (NullMeter, ReadbackMeter, SILENCE_DB, find_apollo_card,
                       METER_TICK_SEC, make_meter,
@@ -1961,8 +1962,7 @@ class MixerDaemon:
             mon_base = f"/devices/0/outputs/{mon_out}"
             self._sync_level_readback(mon_base, "monitor", rb, last_rb)
 
-            for ctrl, key in (("Mute", "monitor_mute"), ("DimOn", "monitor_dim"),
-                              ("MixToMono", "monitor_mono")):
+            for ctrl, key in MONITOR_READBACK_FLAGS:
                 val = rb.get(key, False)
                 if val != last_rb.get(key):
                     self._push_to_clients(f"{mon_base}/{ctrl}", val)
@@ -2030,9 +2030,7 @@ class MixerDaemon:
                     router._gain_last[inp] = (gain_dB, time.monotonic())
 
             # Flags
-            for ctrl, key in [("48V", "48v"), ("Pad", "pad"),
-                              ("LowCut", "lowcut"), ("Phase", "phase"),
-                              ("HiZ", "hiz")]:
+            for ctrl, key in PREAMP_READBACK_FLAGS:
                 if f"{prefix}_{key}" not in rb:
                     continue    # HiZ: inputs 1-2 only
                 val = rb[f"{prefix}_{key}"]
@@ -2045,8 +2043,7 @@ class MixerDaemon:
             # IOType and Link (Stereo) are at input level, not preamps/0
             micline = rb.get(f"{prefix}_micline", False)
             if micline != last_rb.get(f"{prefix}_micline"):
-                iotype = "Line" if micline else "Mic"
-                self._push_to_clients(f"{in_base}/IOType", iotype)
+                self._push_to_clients(f"{in_base}/IOType", preamp_io_type(micline))
             # Link: the driver reports the bit on both preamps of a pair;
             # the leader's goes through the router's Link (the right leg
             # parks, the pans spread, the buses are rewritten), as a
@@ -2084,7 +2081,7 @@ class MixerDaemon:
         if any(self._readback_suppressed(p) for p in
                (level, tapered, level + "/value", tapered + "/value")):
             return
-        self._push_to_clients(level, (raw - 192) / 2.0)
+        self._push_to_clients(level, monitor_hw_to_db(raw))
         self._push_to_clients(tapered, rb[f"{key}_level_tapered"])
 
     def _sync_front_panel(self, rb: dict, last_rb: dict, preamps: list):
@@ -3071,7 +3068,7 @@ class MixerDaemon:
         if mon_out is not None:   # x4 18, x8p 22
             defaults[f"/devices/0/outputs/{mon_out}/MixInSource/value"] = "mon"
             defaults[f"/devices/0/outputs/{mon_out}/CRMonitorLevel/value"] = \
-                (mon_raw - 192) / 2.0
+                monitor_hw_to_db(mon_raw)
 
         # Push every input fader (x4: 24) via the state tree path (the
         # proven FaderLevel→bus coefficient pipeline).
@@ -3946,7 +3943,7 @@ class MixerDaemon:
                                           encode_monitor_level(v)))
             elif v is not None:
                 self._push_to_clients(f"{base}/CRMonitorLevel",
-                                      (monitor_tapered_to_hw(v) - 192) / 2.0)
+                                      monitor_hw_to_db(monitor_tapered_to_hw(v)))
 
         # A Snapshot or channel Preset name that exists is recalled
         self.commands.on_set(path, cmd.value, old=old_value, client=client.id)
@@ -4560,7 +4557,7 @@ def lookup_device(device_type: int, public_type: int | None = None
     return model, (candidate if candidate.exists() else None)
 
 
-def generate_device_map(slug: str) -> Path | None:
+def generate_device_map(slug: str, cache_dir=None) -> Path | None:
     """Generate (or reuse) the cached map for a model, via tools/gen-device-map.py.
 
     The map lives in $XDG_CACHE_HOME/open-apollo/device_maps (default
@@ -4575,7 +4572,7 @@ def generate_device_map(slug: str) -> Path | None:
             return None
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        return Path(mod.ensure_cached(slug))
+        return Path(mod.ensure_cached(slug, cache_dir=cache_dir))
     except Exception as e:   # missing tools/, bad JSON, unwritable cache ...
         log.warning("Could not generate a device map for %s: %s", slug, e)
         return None
@@ -4709,6 +4706,193 @@ def make_backend(args):
     return HardwareBackend(args.device, safe_mode=args.safe_mode)
 
 
+class PanelObserver(MixerDaemon):
+    """Loopback Console protocol over an already running probe's cached state.
+
+    A profile maps each sample to {property path: observed value}. Its
+    meters map binds physical meter paths to ReadbackMeter table rows.
+    Profiles without meters need only supply an empty map.
+    """
+
+    def __init__(self, source, port, scratch):
+        from panel_readback import PROFILES
+        from types import SimpleNamespace
+
+        profile = PROFILES.get(source.model)
+        if profile is None:
+            raise ValueError(f"unsupported panel source: {source.model}")
+        device_map = generate_device_map(source.model, cache_dir=scratch)
+        if device_map is None:
+            raise ValueError(f"cannot generate {source.model} map")
+        state = StateTree()
+        state.load_device_map(device_map)
+        apply_runtime_properties(state)
+        desc = load_descriptor(source.model)
+        self.topology = HardwareRouter(SimpleNamespace(connected=False), state,
+                                       model=descriptor_model(source.model))
+        self.topology.set_model_data(desc)
+        self.profile = profile(self.topology, state, desc)
+        table = tuple(self.profile.meters.values())
+        super().__init__(state, None, "127.0.0.1", port, helper_port=0,
+                         metering=ReadbackMeter(table), software_only=True,
+                         sessions_dir=scratch / "sessions", presets_dir=scratch / "presets")
+        # Keep structural labels, including fixed input and output types.
+        # An editable source, switch or level needs an actual observation.
+        for path in state.all_paths():
+            prop = state.get_prop_dict(path)
+            prop["readonly"] = True
+            prop.pop("default", None)
+            if path.startswith("/devices/0/"):
+                name = path.rsplit("/", 1)[-1]
+                if name in ("Type", "Name", "DeviceName", "DeviceTypeID"):
+                    continue
+                if name == "IOType" and not prop.get("values"):
+                    continue
+                prop["value"] = None
+            elif path in ("/AudioStreaming", "/ClockSource", "/ClockLocked", "/SampleRate",
+                          "/BufferSize", "/TalkbackOn", "/TotalDSPLoad", "/TotalPGMLoad",
+                          "/TotalMEMLoad"):
+                prop["value"] = None
+        state.add_runtime_property("/devices/0/PanelReadOnly",
+                                   {"type": "bool", "value": True, "readonly": True})
+        self.source = source
+        self.closing = False
+        self._panel_writers = set()
+        self.panel_meters = {}
+        for channel, base in enumerate(self.profile.meters):
+            for name, field in (("MeterLevel", 0), ("MeterPeakLevel", 1), ("MeterClip", 2), ("Clip", 2)):
+                path = f"{base}/{name}"
+                if state.get_prop_dict(path) is not None:
+                    self.panel_meters[path] = (channel, field)
+        self._reported = set()
+        self._hw_init_done = True
+        self._set_device_online(False)
+
+    async def _handle_text_client(self, reader, writer):
+        # A socket may have been accepted before the listening socket closed
+        # while its coroutine is still waiting for its first event-loop turn.
+        if self.closing:
+            writer.transport.abort()
+            return
+        # The base handler drops the client before waiting for its pending
+        # writes to drain. Keep the transport reachable until that wait ends.
+        self._panel_writers.add(writer)
+        try:
+            await super()._handle_text_client(reader, writer)
+        finally:
+            self._panel_writers.discard(writer)
+            writer.transport.abort()
+
+    @staticmethod
+    def _panel_sleep_hint(cmd):
+        return cmd.verb == "set" and cmd.path == "/Sleep" and isinstance(cmd.value, bool)
+
+    def _dispatch_cmd(self, client, cmd):
+        # Console opens even read-only connections with "set /Sleep false".
+        # This is a socket hint. The observer always sends its heartbeat.
+        if self._panel_sleep_hint(cmd):
+            if cmd.raw_params:
+                self._send_response(client, cmd.path, False, cmd.raw_params)
+            return
+        if cmd.verb not in ("get", "subscribe", "unsubscribe", "json"):
+            self._send_engine_error(client, cmd.path, "Panel is read-only", cmd.raw_params)
+            return
+        super()._dispatch_cmd(client, cmd)
+
+    def _subscribe_single(self, client, path, raw_params=None):
+        super()._subscribe_single(client, path, raw_params)
+        if (path.removesuffix("/value") in self._reported and
+                self.state.get_value(path) is None and not client.ubjson):
+            self._send_response(client, path, None, raw_params)
+
+    def refresh_panel(self):
+        sample = self.source.poll()
+        if sample is None:
+            return False
+        values, packed = sample
+        readings = self.profile.readbacks(values)
+        if self.panel_meters:
+            self._metering.feed(self.profile.meter_frame(packed))
+            for path, (channel, field) in self.panel_meters.items():
+                readings[path] = self._metering.get_channel_meter(channel)[field]
+
+        # Only the profile can attest a panel reading. The ordinary daemon
+        # also publishes initialization and derived mixer state.
+        for path in self._reported - readings.keys():
+            self.state.get_prop_dict(path).pop("panel_readback", None)
+            self._push_to_clients(path, None)
+        for path, value in readings.items():
+            prop = self.state.get_prop_dict(path)
+            if prop is None:
+                raise ValueError(f"panel path missing from device map: {path}")
+            prop["panel_readback"] = True
+            if prop.get("value") != value:
+                self._push_to_clients(path, value)
+        self._reported = set(readings)
+        self._meter_pulse_counter += 1
+        self._push_to_clients("/MeterPulse", self._meter_pulse_counter)
+        self._set_device_online(True)
+        return True
+
+    async def observe(self):
+        while not self.refresh_panel():
+            await asyncio.sleep(.05)
+        self._init_fired = True
+        self._fire_init_complete()
+        server_task = asyncio.create_task(self.start())
+        try:
+            while not server_task.done():
+                await asyncio.sleep(.05)
+                self.refresh_panel()
+            await server_task
+        finally:
+            self.closing = True
+            self._set_device_online(False)
+            if self.server:
+                self.server.close()
+            writers = list(self._panel_writers)
+            for writer in writers:
+                writer.close()
+            # A paused CLI must never hold up observer shutdown.
+            await asyncio.sleep(.05)
+            for writer in writers:
+                writer.transport.abort()
+            server_task.cancel()
+            await asyncio.gather(server_task, return_exceptions=True)
+
+
+async def _run_panel_observer(observer):
+    """Stop through observe's cleanup path on SIGTERM."""
+    import signal
+
+    loop = asyncio.get_running_loop()
+    task = asyncio.create_task(observer.observe())
+    stopping = False
+
+    def stop():
+        nonlocal stopping
+        if not stopping and not observer.closing:
+            stopping = True
+            task.cancel()
+
+    loop.add_signal_handler(signal.SIGTERM, stop)
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+
+
+def observe_panel(card, port):
+    import tempfile
+    from panel_readback import Panel
+
+    with tempfile.TemporaryDirectory(prefix="oa-observer-") as tmp:
+        observer = PanelObserver(Panel(card), port, Path(tmp))
+        asyncio.run(_run_panel_observer(observer))
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="UA Mixer Engine daemon for Linux",
@@ -4756,6 +4940,9 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
                                help="Exit (status 1) when the device node "
                                     "cannot be opened at start, instead of "
                                     "waiting for it")
+    hardware_mode.add_argument("--observe-panel", type=int, metavar="CARD",
+                               help="Read cached Twin MkII DUO panel data only, on loopback. "
+                                    "No hardware initialization, control writes or audio streams")
     native_source = parser.add_mutually_exclusive_group()
     native_source.add_argument("--native-plugin-provider", type=Path, metavar="FILE",
                                help="Experimental single-insert hosting through an explicitly "
@@ -4839,6 +5026,22 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     parser.add_argument("--factory-presets-dir", type=Path,
                         help="Read-only factory .fxp/.uadchannel directory")
     args = parser.parse_args()
+    if args.observe_panel is not None:
+        if args.observe_panel < 0 or args.host not in (DEFAULT_HOST, "127.0.0.1"):
+            parser.error("--observe-panel requires a nonnegative card and loopback")
+        if args.port is not None and not 1 <= args.port <= 65535:
+            parser.error("invalid observer port")
+        try:
+            observe_panel(args.observe_panel, args.port or DEFAULT_PORT)
+        except (OSError, ValueError, RuntimeError) as error:
+            parser.exit(1, f"Panel unavailable ({error})\n")
+        except KeyboardInterrupt:
+            pass
+        return
+    # Only an explicit USB selection can bypass PCIe detection here.
+    if not args.no_hardware and not (args.usb and hardware_usb) and isolated_panel_probe():
+        parser.error("isolated Twin active, use --observe-panel CARD")
+
     native_enabled = bool(args.native_plugin_provider or args.native_plugin_bundles)
     if args.emulator_workers < 0:
         parser.error("--emulator-workers must be 0 or more")
