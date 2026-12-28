@@ -47,6 +47,7 @@ struct Turn {
     id: ControlId,
     rect: houston::Rect,
     origin: f64,
+    steps: u16,
     position: f64,
     residual: f64,
     end: Instant,
@@ -95,29 +96,34 @@ impl Wheel {
                 if self.turn.as_ref().is_none_or(|t| t.id != *id) {
                     self.turn = Some(Turn {
                         id: id.clone(), rect: hit.rect, origin: *value, position: *value,
-                        residual: 0.0, end,
+                        steps: *steps, residual: 0.0, end,
                     });
                     actions.push(Action::GestureBegin(id.clone()));
                 }
                 let turn = self.turn.as_mut().unwrap();
                 turn.end = end;
-                let steps = f64::from(*steps);
+                // The mixer interprets this entire gesture on its initial
+                // scale, even if a readback retires a step at the low end.
+                let scale = f64::from(turn.steps);
                 let distance = if id.control == rack::Control::MonitorLevel {
                     // Accumulate trackpad motion in ticks, including across Shift
                     // changes. Discard excess at either stop so reversal is immediate.
                     let ticks = lines * if fine { 1.0 } else { OUTPUT_TICKS_PER_LINE };
-                    let start = (turn.origin * steps).round();
-                    let current = (turn.position * steps).round();
+                    let start = (turn.origin * scale).round();
+                    let current = (turn.position * scale).round();
                     (turn.residual + ticks).clamp(
                         (start - OUTPUT_BURST_TICKS).max(0.0) - current,
-                        (start + OUTPUT_BURST_TICKS).min(steps) - current,
+                        (start + OUTPUT_BURST_TICKS).min(scale) - current,
                     )
                 } else {
-                    turn.residual + lines
+                    let low = f64::from(turn.steps.saturating_sub(*steps));
+                    turn.position = turn.position.max(low / scale);
+                    let current = (turn.position * scale).round();
+                    (turn.residual + lines).clamp(low - current, scale - current)
                 };
                 turn.residual = distance.fract();
                 if distance.abs() >= 1.0 {
-                    turn.position = (turn.position + distance.trunc() / steps).clamp(0.0, 1.0);
+                    turn.position = (turn.position + distance.trunc() / scale).clamp(0.0, 1.0);
                     actions.push(Action::Set(id.clone(), turn.position));
                 }
                 Some(actions)
@@ -287,6 +293,53 @@ mod tests {
             for lines in [0.0, f64::NAN, f64::INFINITY] {
                 assert!(wheel_actions(&hits, 1.0, 1.0, lines, false, true).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn gain_wheel_keeps_the_gesture_scale_when_line_leaves_zero() {
+        let id = ControlId { strip: "panel-test-gain1".into(), control: Control::Preamp("preamp_gain".into()) };
+        let mut wheel = Wheel::default();
+        let mut scroll = |live_db, lines| {
+            let (value, steps) = engine_model::PanelControl::Gain(0).encoder(live_db);
+            let hits = [Hit {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0), id: id.clone(),
+                kind: HitKind::Encoder { value, steps, span: 300.0 },
+            }];
+            let actions = wheel.scroll(&hits, (5.0, 5.0), lines, false, false).unwrap();
+            actions.into_iter().find_map(|action| match action {
+                Action::Set(_, v) => Some((v * 56.0).round() as i32),
+                _ => None,
+            })
+        };
+        // The owner interprets the entire gesture relative to the first
+        // reading, even after it has confirmed the first writable gain.
+        assert_eq!(scroll(0.0, 1.0), Some(1));
+        assert_eq!(scroll(10.0, -0.75), None);
+        assert_eq!(scroll(10.0, 28.0), Some(29));
+        assert_eq!(scroll(38.0, -50.0), Some(1));
+        assert_eq!(scroll(10.0, -1.0), None);
+        assert_eq!(scroll(10.0, 1.0), Some(2));
+        // A reversal on an old hit may locally reach tick zero. The
+        // mixer's new floor must apply before the next upward notch.
+        assert_eq!(scroll(0.0, -2.0), Some(0));
+        assert_eq!(scroll(10.0, 1.0), Some(2));
+    }
+
+    #[test]
+    fn gain_wheel_discards_outward_motion_at_both_stops() {
+        for db in [0.0, 10.0, 65.0] {
+            let mut wheel = Wheel::default();
+            let id = ControlId { strip: "panel-test-gain1".into(), control: Control::Preamp("preamp_gain".into()) };
+            let (value, steps) = engine_model::PanelControl::Gain(0).encoder(db);
+            let hits = [Hit {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0), id: id.clone(),
+                kind: HitKind::Encoder { value, steps, span: 300.0 },
+            }];
+            let outward = if db == 65.0 { 1.0 } else { -1.0 };
+            let mut scroll = |lines| wheel.scroll(&hits, (5.0, 5.0), lines, false, false).unwrap();
+            assert_eq!(scroll(outward * 0.75), [Action::GestureBegin(id.clone())]);
+            assert_eq!(scroll(-outward), [Action::Set(id, value - outward / f64::from(steps))]);
         }
     }
 

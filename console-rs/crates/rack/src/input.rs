@@ -638,9 +638,14 @@ impl Interaction {
         }
         let delta = if let Some(distance) = &mut a.encoder_delta {
             if !y.is_finite() { return vec![]; }
+            let span = f64::from(a.span.max(1.0));
             *distance += (f64::from(a.start_y) - f64::from(y)) / scale;
             a.start_y = y;
-            *distance / f64::from(a.span.max(1.0))
+            // Let attenuation start immediately at the top. Keep travel
+            // below minimum so a cut and return at the same sensitivity
+            // cannot raise the level above where the gesture started.
+            *distance = distance.min((1.0 - a.origin) * span);
+            *distance / span
         } else {
             ((a.start_y - y) as f64 + (x - a.start_x) as f64 * 0.25) / (a.span.max(1.0) as f64 * scale)
         };
@@ -705,6 +710,32 @@ mod tests {
         i.mods.alt = true;
         assert!(i.pointer_down(&hits, 10.0, 100.0, false).is_empty());
         assert!(!i.is_dragging());
+    }
+
+    #[test]
+    fn encoder_can_attenuate_immediately_and_never_rebounds_above_its_origin() {
+        let hits = [Hit {
+            rect: Rect::new(0.0, 0.0, 60.0, 300.0), id: id(),
+            kind: HitKind::Encoder { value: 0.5, steps: 192, span: 300.0 },
+        }];
+        for dir in [-1.0, 1.0] {
+            let mut i = Interaction::default();
+            i.pointer_down(&hits, 10.0, 100.0, false);
+            let mut drag = |y, fine| match i.pointer_move(y, y, fine).as_slice() {
+                [Action::Set(_, v)] => *v,
+                actions => panic!("{actions:?}"),
+            };
+            let end = 100.0 + dir * 300.0;
+            let bound = if dir > 0.0 { 0.0 } else { 1.0 };
+            assert_eq!(drag(end, false), bound);
+            assert_eq!(drag(end, true), bound);
+            assert_eq!(drag(100.0, false), if dir > 0.0 { 0.5 } else { 0.0 });
+        }
+        let mut i = Interaction::default();
+        i.pointer_down(&hits, 10.0, 100.0, false);
+        i.pointer_move(10.0, -200.0, false);
+        let reversed = i.pointer_move(10.0, -170.0, true);
+        assert_eq!(reversed, [Action::Set(id(), 0.99)]);
     }
 
     #[test]

@@ -26,6 +26,12 @@ enum Step {
 }
 
 impl Turn {
+    // LINE can start below the first writable gain. A nonzero starting
+    // gain or a dispatched edit excludes that position for this turn.
+    fn gain_engaged(&self) -> bool {
+        matches!(self.kind, PanelControl::Gain(_)) && self.sent != 0
+    }
+
     pub(super) fn new(kind: PanelControl, control: RuntimeControl<'_>, focus: &str) -> Self {
         let RuntimeControl { current, grant, id, .. } = control;
         Self {
@@ -72,6 +78,15 @@ impl Turn {
 }
 
 impl EngineMixer {
+    /// Scale of the current hit. Retire the extra LINE step on dispatch,
+    /// even if the device hasn't returned the new value yet.
+    pub fn panel_encoder(&self, kind: PanelControl, db: f64) -> (f64, u16) {
+        if db == 0.0 && self.turn_for(kind).is_some_and(|t| !t.released && t.gain_engaged()) {
+            return kind.encoder(ua_engine::tapers::preamp::MIN_DB);
+        }
+        kind.encoder(db)
+    }
+
     pub(super) fn turn_for(&self, kind: PanelControl) -> Option<&Turn> {
         self.monitor_client.as_ref()?.turn.as_ref().filter(|t| t.kind == kind)
     }
@@ -82,9 +97,8 @@ impl EngineMixer {
         match action {
             Action::Set(_, position) => {
                 if let Some(goal) = Grant::desktop_target(turn.kind, turn.origin, *position) {
-                    // A LINE sentinel can be read but cannot be restored by a write.
-                    turn.goal = if matches!(turn.kind, PanelControl::Gain(_)) && turn.sent != 0 {
-                        goal.max(10)
+                    turn.goal = if turn.gain_engaged() {
+                        goal.max(ua_engine::tapers::preamp::MIN_DB as u8)
                     } else { goal };
                     turn.moved = Instant::now();
                 }
@@ -105,5 +119,30 @@ impl EngineMixer {
             self.monitor_client.as_mut().unwrap().turn = Some(turn);
         }
         send
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn line_zero_retires_on_dispatch_even_before_the_owner_replies() {
+    let mut mixer = EngineMixer::new(ua_engine::Store::new());
+    mixer.panel_only = true;
+    let mut mixer = mixer.with_monitor_socket(Some("/unused".into()));
+    let kind = PanelControl::Gain(1);
+    let text = "0123456789abcdef0123456789abcdef desktop3 gain2";
+    let grant = super::capability(text, kind, true).unwrap();
+    let id = kind.id(&grant, "monitor", 0);
+    let control = RuntimeControl { grant, current: 0, id: id.clone(), attenuate_only: false };
+    mixer.monitor_client.as_mut().unwrap().turn = Some(Turn::new(kind, control, "monitor"));
+    let step = 1.0 / 56.0;
+    assert!(mixer.update_turn(&Action::Set(id.clone(), step)));
+    assert_eq!(mixer.turn_for(kind).unwrap().goal, 10);
+    assert_eq!(mixer.panel_encoder(kind, 0.0), (0.0, 56));
+    mixer.monitor_client.as_mut().unwrap().turn.as_mut().unwrap().sent = 10;
+    assert_eq!(mixer.panel_encoder(kind, 0.0), (0.0, 55));
+    assert_eq!(mixer.panel_encoder(PanelControl::Gain(0), 0.0), (0.0, 56));
+    for (pos, expected) in [(0.0, 10), (2.0 * step, 11)] {
+        assert!(mixer.update_turn(&Action::Set(id.clone(), pos)));
+        assert_eq!(mixer.turn_for(kind).unwrap().goal, expected);
     }
 }

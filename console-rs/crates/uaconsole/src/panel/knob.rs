@@ -80,7 +80,7 @@ pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect
         for edge in keyboard::outline(r) { ui.fill(edge, AMBER); }
     }
     if let (Some(id), Some(db)) = (action, db) {
-        let (value, steps) = kind.encoder(db);
+        let (value, steps) = mixer.panel_encoder(kind, db);
         ui.hit(r, id, HitKind::Encoder { value, steps, span: 300.0 });
     }
 }
