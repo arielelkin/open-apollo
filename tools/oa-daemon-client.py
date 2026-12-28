@@ -233,7 +233,7 @@ def direct_label(value, channel=None):
     setting = direct_state(value)
     if channel:
         return f"Input {channel} monitor {setting}"
-    return f"Direct monitoring {setting} (analog inputs to MON)"
+    return f"Direct monitoring {setting} (analog inputs to the monitor mix)"
 
 
 def meter_lines(rows, values, *, stored_mic=False, width=None):
@@ -535,8 +535,9 @@ def accept_offer(args, offer, confirmation):
                 reply += data
         except (OSError, KeyboardInterrupt):
             pass
-    if args.verb == "direct" or getattr(args, "operation", None) == "direct":
-        print("Direct monitoring may still be on. Keep MON muted at minimum. Do not retry.", file=sys.stderr)
+    if args.verb == "direct" or (args.verb == "input" and args.operation in ("direct", "monitor", "mute")):
+        print("Direct monitoring may still be on. Mute MON and lower HP to minimum. Do not retry.",
+              file=sys.stderr)
     else:
         print("Panel result unknown. Stop and check the hardware. Do not retry.", file=sys.stderr)
     return 1
@@ -625,7 +626,7 @@ def main(argv=None) -> int:
     panel.add_argument("--initial-only", action="store_true",
                        help="keep watching after printing just the first complete snapshot")
     panel.add_argument("--for", dest="duration", type=float, metavar="SECONDS")
-    direct = sub.add_parser("direct", help="analog inputs to MON for this mixer session")
+    direct = sub.add_parser("direct", help="analog inputs to the monitor mix for this session")
     direct.set_defaults(path="/devices/0/DirectMonitor/value")
     direct.add_argument("--input", type=int, help="physical input number, starting at 1")
     direct.add_argument("--socket", help="accept a supervised Twin change over a local socket")

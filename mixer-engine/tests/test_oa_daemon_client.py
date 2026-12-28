@@ -7,6 +7,7 @@ import threading
 from contextlib import nullcontext
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -87,7 +88,7 @@ def test_direct(client, capsys, operation, reply, success):
     srv = Server(lambda c: [{"path": path, "data": "on"},
                             {"path": path, "data": reply, "parameters": {"func_id": 1}}])
     assert run(client, srv, "direct", operation) == (0 if success else 1)
-    assert f"Direct monitoring {reply.upper()}" in capsys.readouterr().out
+    assert f"Direct monitoring {reply.upper()} (analog inputs to the monitor mix)" in capsys.readouterr().out
     expected = f"get {path}?func_id=1" if operation == "status" else f"set {path}?func_id=1 {operation}"
     assert srv.commands == [expected]
 
@@ -101,6 +102,21 @@ def test_monitor_by_input(client, capsys, operation):
     assert f"Input 2 monitor {value.upper()}" in capsys.readouterr().out
     expected = f"get {path}?func_id=1" if operation == "status" else f"set {path}?func_id=1 {value}"
     assert server.commands == [expected]
+
+
+@pytest.mark.parametrize("operation", ["monitor", "mute", "direct"])
+def test_missing_input_send_receipt_covers_both_outputs(client, monkeypatch, capsys, operation):
+    sock = MagicMock()
+    peer = sock.return_value.__enter__.return_value
+    peer.getsockopt.return_value = client.struct.pack("3i", 1, 1000, 1000)
+    peer.recv.return_value = b""
+    monkeypatch.setattr(client.socket, "socket", sock)
+    monkeypatch.setattr(client.os, "getuid", lambda: 1000)
+    args = SimpleNamespace(verb="input", operation=operation, socket="local", timeout=1)
+    assert client.accept_offer(args, "request", None) == 1
+    error = capsys.readouterr().err
+    assert "Mute MON" in error and "lower HP" in error
+    peer.sendall.assert_called_once_with(b"request\n")
 
 
 def test_direct_row_requires_capability(client):

@@ -64,10 +64,12 @@ the selection. Red **UNMUTE** restores the selected mix. Both choices
 start off and neither silences the input to recording applications.
 The [CLI and Console](../mixer-engine/PANEL-MONITOR.md#input-monitoring-and-mute)
 share these settings. Earlier observers report just the actual send.
-Software monitoring in a recording application is separate. In one
-[headphone monitoring test](../mixer-engine/PANEL-AUDIO.md#installed-desktop)
-with software monitoring disabled and MON muted at minimum, the live
-mic was inaudible in headphones even with its send to MON enabled.
+On the [tested Twin MkII DUO](../mixer-engine/PANEL-AUDIO.md#installed-desktop),
+the monitor mix also reaches the headphones with MON muted. For direct
+mic monitoring, mute MON, start HP low, unmute the input strip and turn
+on **Input monitoring**. Leave software monitoring off to avoid an echo.
+Turn off the send before unmuting the speakers. MON and HP have separate
+levels and share this mix.
 
 Filled switches show active settings. A dash indicates missing readback.
 The [local session](../mixer-engine/PANEL-MONITOR.md#local-panel-controls)

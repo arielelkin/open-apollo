@@ -144,7 +144,11 @@ The desktop owner enables two independent mix settings per input with
 `--desktop-controls`. **Input monitoring** sends that input to the monitor
 mix. **MUTE** silences its contribution while preserving the monitoring
 choice. Both choices start off each session and neither affects recorded
-audio. For example, with the desktop session active, these commands set up
+audio. On the [tested Twin MkII DUO](PANEL-AUDIO.md#installed-desktop)
+the mix reaches headphones even when MON is muted. Turn off live mic sends
+before unmuting MON.
+
+With the desktop session active, these commands set up
 a muted input. The first two commands make no hardware write.
 
 ```sh

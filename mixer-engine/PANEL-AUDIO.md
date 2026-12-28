@@ -108,6 +108,17 @@ these transitions and shutdown.
 - The driver reported one transport generation, no xruns and a normal
   removal. On a separate start already at 48 kHz, the listener confirmed
   clean Spotify playback, pause and resume through both powered monitors.
+- In a separate headphone test, ALSA playback ran out of samples while idle after
+  about 7½ minutes. Capture then closed. The driver reported no PCIe,
+  AX or DSP errors. After powering the Twin off and on, the open Console
+  reconnected without a reboot. The cause of the underrun is unresolved.
+- On that new connection, a stereo reference reached the correct sides
+  of a padded H5 on the headphone jack. With MON muted at minimum, HP at
+  −28 dB and computer playback paused, enabling **Input monitoring** on
+  MIC 1 sent the mic to both headphone channels. Both returned to the
+  noise floor when disabled. Capture contained the mic in all three
+  passes. This tests the shared mix. Independent cues and direct
+  monitoring latency remain unmeasured.
 
 **Earlier desktop tunnels.** The private engine used PipeWire 1.4.9.
 These observations cover separate sessions.
@@ -508,6 +519,12 @@ sound-on-sound recording, the template requests **Disk** to avoid a second
 copy of the live input. In Ardour 8.4 with **Disk** forced we sometimes
 measured a fragment of the new take at Stop in a simulated session. Use the
 Audio Hardware and Auto combination above for a silent recording pass.
+
+For direct tracking on the tested Twin MkII DUO, leave Ardour on Audio
+Hardware and Auto. With the speakers off, mute MON and start HP low.
+In Console, unmute the mic strip and enable **Input monitoring** there.
+Adjust HP to taste. This path also works with Ardour closed. Turn off
+the send before unmuting MON to keep the live mic out of the speakers.
 
 To hear the live track through Ardour on headphones, first mute the
 Twin's physical MON and start HP low. Turn off both Console **Input

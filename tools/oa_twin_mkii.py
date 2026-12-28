@@ -474,7 +474,8 @@ def add_controls(sub):
                                      "Legacy and bench sessions have additional limits. "
                                      "MON mute does not silence HP.")
     inp = sub.add_parser("input", help="local input monitoring, source and preamp controls",
-                         description="Monitor sends this input to the mix. Mute silences that send "
+                         description="Monitor sends this input to the monitor mix. MON mute leaves HP live. "
+                                     "Mute silences the input send "
                                      "without changing monitoring or recording. "
                                      "On an unlinked LINE input, set gain (10 to 65 dB in whole dB), "
                                      "switch low cut (hpf) or invert polarity (phase). "
