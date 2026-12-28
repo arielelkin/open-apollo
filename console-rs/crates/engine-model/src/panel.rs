@@ -3,7 +3,8 @@
 //! defaults. Only an explicit report adds a field to this view. A temporary
 //! null reading leaves the field in place but cannot enable an operation.
 
-use super::{EngineMixer, PanelControl};
+use super::{EngineMixer, PanelControl, preamp_led, surfaces::source_label};
+use rack::model::{MonitorOptions, PreampState};
 use ua_engine::{InputStrip, MeterPaths, MeterReading, Store, Value};
 
 #[derive(Default)]
@@ -114,6 +115,75 @@ impl EngineMixer {
 
     pub fn panel_surface(&self) -> &PanelSurface {
         &self.panel_surface
+    }
+
+    /// Hi-Z overrides the stored MIC/LINE choice. A jack sensor that has
+    /// stopped reporting cannot be assumed to be unplugged.
+    pub fn panel_source(&self, strip: &InputStrip) -> Option<String> {
+        if let Some(p) = strip.preamp.as_ref().filter(|p| p.has_hi_z)
+            && self.panel_flag(&p.hi_z())?
+        { return Some("HI-Z".into()); }
+        let io = self.panel_value(&strip.io_type_path())?.as_str()?;
+        (!io.is_empty()).then(|| source_label(io))
+    }
+
+    // The rack needs a complete PreampState. In the front-panel view each
+    // switch can be drawn independently as unavailable.
+    pub(super) fn panel_preamp(&self, strip: &InputStrip) -> Option<PreampState> {
+        let p = strip.preamp.as_ref()?;
+        let gain = self.panel_number(&p.gain())?;
+        if !(0.0..=1.0).contains(&gain) { return None; }
+        Some(PreampState {
+            gain,
+            gain_text: format!("{:.0} dB", self.panel_number(&p.gain_db())?),
+            source: self.panel_source(strip)?,
+            phantom: self.panel_flag(&p.phantom())?,
+            pad: self.panel_flag(&p.pad())?,
+            low_cut: self.panel_flag(&p.low_cut())?,
+            phase: self.panel_flag(&p.phase())?,
+            input_led: strip.meters.first().map_or(0.0, |lane| preamp_led(self.panel_meter(lane).level_db)),
+            ..PreampState::default()
+        })
+    }
+
+    /// Path of the physical control under the front-panel encoder. Some
+    /// observers only provide per-strip selection flags.
+    pub fn panel_selection(&self) -> Option<&str> {
+        if !self.panel_live() { return None; }
+        let panel = self.panel_surface();
+        let path = "/devices/0/FrontPanelFocus";
+        let focus = if self.panel_reports(path) { Some(self.panel_value(path)?.as_str()?) } else { None };
+        let selected = |base: &str| self.panel_flag(&format!("{base}/SelectedOnFront")) == Some(true);
+        for strip in &panel.inputs {
+            let active = match focus {
+                Some(f) => f == format!("input{}", strip.index.saturating_add(1)),
+                None => selected(&strip.base),
+            };
+            if active { return Some(&strip.base); }
+        }
+        panel.outputs.iter().find(|out| match (focus, out.knob) {
+            (Some("monitor"), Some(PanelControl::Level)) => true,
+            (Some("headphone"), Some(PanelControl::Headphones(_))) => panel.headphones == 1 || selected(&out.base),
+            (Some(f), Some(PanelControl::Headphones(n))) => f == format!("headphone{n}"),
+            (None, _) => selected(&out.base),
+            _ => false,
+        }).map(|out| out.base.as_str())
+    }
+
+    pub fn panel_alt_selection(&self) -> Option<u8> {
+        let n = self.panel_number("/devices/0/AltMonSelection")?;
+        (n.fract() == 0.0 && (0.0..=255.0).contains(&n)).then_some(n as u8)
+    }
+
+    pub(super) fn panel_monitor_options(&self) -> MonitorOptions {
+        let Some(m) = self.store.topology().monitor.as_ref() else { return MonitorOptions::default() };
+        MonitorOptions {
+            dim: self.panel_flag(&m.dim()),
+            talkback: self.panel_flag(&self.store.topology().talkback.on()),
+            alt_selection: self.panel_alt_selection().unwrap_or_default(),
+            knob_focus: self.panel_selection() == Some(m.base.as_str()),
+            ..MonitorOptions::default()
+        }
     }
 
     /// The two presentations share the physical sample. Drawing scales

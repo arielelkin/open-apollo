@@ -125,10 +125,10 @@ pub(super) fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &E
 }
 
 fn speakers(ui: &mut Ui, mixer: &EngineMixer, r: Rect) {
-    let speakers = match mixer.panel_number("/devices/0/AltMonSelection") {
-        Some(0.0) => "Main".into(),
-        Some(n) if n > 0.0 && n.fract() == 0.0 => format!("ALT {n}"),
-        _ => "—".into(),
+    let speakers = match mixer.panel_alt_selection() {
+        Some(0) => "Main".into(),
+        Some(n) => format!("ALT {n}"),
+        None => "—".into(),
     };
     ui.fill(r, CARD);
     label(ui, Rect::new(r.x + 10.0, r.y, r.w - 112.0, r.h), "Speakers / ALT", 13.0, TEXT, Align::Left);

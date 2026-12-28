@@ -795,6 +795,62 @@ fn twin_panel_only_never_unlocks_or_inherits_defaults() {
 }
 
 #[test]
+fn both_presentations_use_only_the_live_physical_readings() {
+    let Some(d) = FakeDaemon::start(&["--panel-fixture"]) else { return };
+    let mut m = d.console_with(true);
+    pump_until(&mut m, "panel values", EngineMixer::panel_live);
+    let first = strip(&m, IN0);
+    let second = strip(&m, "/devices/0/inputs/1");
+    let pre = m.preamp(&first).unwrap();
+    assert_eq!(pre.gain_text, "38 dB");
+    assert!(!pre.phantom_enabled && !pre.pad_enabled);
+    assert!(pre.input_led > 0.0);
+    assert!(m.monitor_options().dim_readout.is_empty());
+    assert_eq!(m.monitor_options().dim, Some(false));
+    assert_eq!(m.monitor_options().talkback, Some(false));
+    // Missing data on one channel must not change its neighbour. The
+    // rack needs a complete preamp. The panel can show partial fields.
+    for (field, invalid) in [
+        ("IOType", ua_engine::Value::Null),
+        ("preamps/0/HiZ", ua_engine::Value::Null),
+        ("preamps/0/Gain", false.into()),
+        ("preamps/0/GainTapered", ua_engine::Value::Null),
+        ("preamps/0/48V", 0.0.into()),
+        ("preamps/0/Pad", ua_engine::Value::Null),
+        ("preamps/0/LowCut", 1.0.into()),
+        ("preamps/0/Phase", ua_engine::Value::Null),
+    ] {
+        let path = format!("{IN0}/{field}");
+        let saved = m.store().value(&path).unwrap().clone();
+        m.store_mut().apply([(path.clone(), invalid)]);
+        assert!(m.preamp(&first).is_none(), "{field}");
+        assert_eq!(m.preamp(&second).unwrap().gain_text, "39 dB");
+        m.store_mut().apply([(path, saved)]);
+        assert_eq!(m.preamp(&first).unwrap().source, "LINE");
+    }
+
+    let hp = "/devices/0/outputs/5/CRMonitorLevel";
+    m.store_mut().apply([(hp.into(), (-96.0).into())]);
+    assert!(m.session_name().contains("HP MIN"));
+    m.store_mut().apply([(hp.into(), ua_engine::Value::Null)]);
+    assert!(!m.session_name().contains("HP -"));
+
+    // An explicit focus wins over a stale per-channel alias. A reported
+    // but unavailable focus must not be inferred from that alias.
+    let focus = "/devices/0/FrontPanelFocus";
+    m.store_mut().apply([(focus.into(), "monitor".into())]);
+    assert!(m.monitor_options().knob_focus);
+    m.store_mut().apply([(focus.into(), ua_engine::Value::Null)]);
+    assert!(!m.monitor_options().knob_focus);
+    m.store_mut().apply([(format!("{IN0}/preamps/0/HiZ"), true.into())]);
+    assert_eq!(m.preamp(&first).unwrap().source, "HI-Z");
+    let calls = d.hw_since(0);
+    // The full Console announces /Sleep on connection. The observer
+    // consumes that per-client hint without forwarding a hardware edit.
+    assert!(calls.iter().all(|(name, _)| name == "panel_socket_hint"), "{calls:?}");
+}
+
+#[test]
 fn twin_panel_fields_keep_switches_levels_and_sends_distinct() {
     let Some(d) = FakeDaemon::start(&["--panel-fixture"]) else { return };
     let mut m = d.console_with(true);

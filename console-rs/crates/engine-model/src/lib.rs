@@ -220,9 +220,7 @@ impl EngineMixer {
         self.frame_time.set(Some(self.meter_epoch.elapsed().as_secs_f64()));
         let engine = self.store.drain();
         let previous = self.panel;
-        if self.panel_only {
-            self.panel_surface.refresh(&self.store);
-        }
+        self.panel_surface.refresh(&self.store);
         if self.store.tree().panel_restricted(0) {
             // A wedged observer can leave its TCP connection open indefinitely.
             self.panel = if self.store.status() == &ua_engine::Status::Live
@@ -509,12 +507,14 @@ impl MixerModel for EngineMixer {
             if self.panel_offline() {
                 return "Read-only panel · Offline".into();
             }
-            if let Some(db) = self.store.topology().headphones.first()
-                .and_then(|hp| self.f64_at(&format!("{}/CRMonitorLevel", hp.base)))
-            {
-                return format!("Read-only panel · HP {} · Levels unverified · Mix unavailable", tapers::format_monitor_db(db));
+            if let Some(hp) = self.store.topology().headphones.first() {
+                let path = format!("{}/CRMonitorLevel", hp.base);
+                if self.panel_reports(&path) {
+                    let label = self.panel_number(&path).map_or_else(|| "—".into(), tapers::format_headphone_db);
+                    return format!("Read-only panel · HP {label} · Mix unavailable");
+                }
             }
-            return "Read-only panel · Mix unavailable · Levels unverified".into();
+            return "Read-only panel · Mix unavailable".into();
         }
         // Console's name for the `/Session` value (`- New Session -` when never saved).
         let name = match self.str_at("/Session") {
@@ -660,6 +660,9 @@ impl MixerModel for EngineMixer {
         }
         let s = self.input(&strip.id)?;
         let p = s.preamp.as_ref()?;
+        if self.store.tree().panel_restricted(0) {
+            return self.panel_preamp(s);
+        }
         let io = self.io_type(s);
         let gain_text = match self.str_at(&p.custom_display_text()) {
             Some(custom) if custom.chars().any(|c| c.is_ascii_digit()) => custom.to_owned(),
@@ -679,18 +682,7 @@ impl MixerModel for EngineMixer {
             _ => "MIC",
         };
         let input_led = match &s.preamp_meter {
-            Some(key) if self.live_meters => {
-                let db = self.store.meters().reading(key).level_db;
-                if db > -1.0 {
-                    1.0
-                } else if db > -12.0 {
-                    0.67
-                } else if db > -40.0 {
-                    0.34
-                } else {
-                    0.0
-                }
-            }
+            Some(key) if self.live_meters => preamp_led(self.store.meters().reading(key).level_db),
             _ => 0.0,
         };
         Some(PreampState {
@@ -882,6 +874,7 @@ impl MixerModel for EngineMixer {
 
     fn monitor_options(&self) -> MonitorOptions {
         if self.panel_offline() { return MonitorOptions::default(); }
+        if self.store.tree().panel_restricted(0) { return self.panel_monitor_options(); }
         self.surface_monitor_options()
     }
 
@@ -1141,6 +1134,14 @@ impl MixerModel for EngineMixer {
             }
         }
     }
+}
+
+/// The four frames of the preamp signal indicator.
+fn preamp_led(db: f32) -> f64 {
+    if db > -1.0 { 1.0 }
+    else if db > -12.0 { 0.67 }
+    else if db > -40.0 { 0.34 }
+    else { 0.0 }
 }
 
 /// The engine runs on this computer (`127.0.0.1`, `localhost`, `::1`).

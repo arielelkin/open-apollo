@@ -5,7 +5,9 @@ use std::sync::Arc;
 use engine_model::{EngineMixer, PanelControl, PanelOutput, PanelSurface};
 use houston::{Appearance, ImageCache, Rect, Resources, Rgba};
 use rack::{Align, Assets, HitKind, MixerModel, Ui, ViewState, WindowLayout};
-use ua_engine::{InputStrip, MeterReading, Value, tapers};
+use ua_engine::{InputStrip, MeterReading, tapers};
+#[cfg(test)]
+use ua_engine::Value;
 
 use crate::overlay::{OverlayStack, PlaceholderHook};
 mod cache;
@@ -163,17 +165,11 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     let title = format!("INPUT  {}", index.saturating_add(1));
     label(ui, Rect::new(x, 92.0, w, 24.0), &title, 12.0, if focus { GREEN } else { DIM }, Align::Left);
     let flag = |path: &str| mixer.panel_flag(path);
-    let hiz = strip.preamp.as_ref().filter(|p| p.has_hi_z).map(|p| p.hi_z());
-    let source = match hiz.as_deref().map(flag) {
-        Some(Some(true)) => "HI-Z".into(),
-        Some(None) => "—".into(),
-        _ => mixer.panel_value(&strip.io_type_path()).and_then(Value::as_str)
-            .unwrap_or("—").to_uppercase(),
-    };
+    let source = mixer.panel_source(strip).unwrap_or_else(|| "—".into());
     // Reserve the same rows across strips, even when a switch is absent.
     // Register the source before gain to preserve the keyboard tab order.
     let row = |j| Rect::new(x, 277.0 + 32.0 * j as f32, w, 27.0);
-    if hiz.as_ref().is_some_and(|path| mixer.panel_reports(path)) || mixer.panel_reports(&strip.io_type_path()) {
+    if strip.preamp.as_ref().is_some_and(|p| p.has_hi_z) || mixer.panel_reports(&strip.io_type_path()) {
         let selector = row(0);
         let mic_line = strip.preamp.is_some() && ["Mic", "Line"].into_iter()
             .all(|kind| strip.io_type_choices.iter().any(|choice| choice == kind));
@@ -241,30 +237,15 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
 
 fn strips<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
               panel: &PanelSurface, meters: &mut Meters) {
-    let focus_path = "/devices/0/FrontPanelFocus";
-    let focus = mixer.panel_value(focus_path).and_then(Value::as_str);
-    let selected = |base: &str| mixer.panel_flag(&format!("{base}/SelectedOnFront")) == Some(true);
+    let selected = mixer.panel_selection();
     meters.begin(mixer.store().tree_revision(), std::time::Instant::now());
     let mut x = (layout(panel, mixer.desktop().is_some()).width - body_width(panel)) * 0.5;
     for strip in &panel.inputs {
-        let n = strip.index.saturating_add(1);
-        let active = if let Some(focus) = focus {
-            focus == format!("input{n}")
-        } else {
-            selected(&strip.base)
-        };
+        let active = selected == Some(strip.base.as_str());
         input(ui, bars.as_deref_mut(), mixer, strip, x + 14.0, active, meters);
         x += INPUT_WIDTH;
     }
-    let headphones = panel.headphones;
-    let output = panel.outputs.iter().find(|out| match (focus, out.knob) {
-        (Some("monitor"), Some(PanelControl::Level)) => true,
-        (Some("headphone"), Some(PanelControl::Headphones(_))) if headphones == 1 => true,
-        (Some(focus), Some(PanelControl::Headphones(n))) if focus == format!("headphone{n}") => true,
-        (Some("headphone"), Some(PanelControl::Headphones(_))) | (None, _) => selected(&out.base),
-        _ => false,
-    });
-    outputs::draw(ui, bars, mixer, panel, x, output.map(|o| o.base.as_str()), meters);
+    outputs::draw(ui, bars, mixer, panel, x, selected, meters);
 }
 
 fn mark(ui: &mut Ui, x: f32, y: f32, scale: f32, color: Rgba) {

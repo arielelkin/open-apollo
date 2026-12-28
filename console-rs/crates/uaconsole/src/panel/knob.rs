@@ -48,8 +48,7 @@ fn face(size: u32, position: Option<f64>, focus: bool, enabled: bool, muted: boo
 fn readout(kind: PanelControl, db: f64) -> String {
     match kind {
         PanelControl::Gain(_) => format!("{db:.0} dB"),
-        // The headphone encoder reports its minimum, not a mute state.
-        PanelControl::Headphones(_) if db <= tapers::monitor::MIN_DB => "MIN".into(),
+        PanelControl::Headphones(_) => tapers::format_headphone_db(db),
         _ => tapers::format_monitor_db(db),
     }
 }
