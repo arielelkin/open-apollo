@@ -20,7 +20,8 @@ typedef unsigned int u32;
 #define UA_REG_TRANSPORT 0x2220
 struct pci_dev { bool master, present; };
 struct ua_device { struct pci_dev *pdev; atomic_int shutdown; bool locked;
-		   bool audio_stopped; };
+		   bool audio_stopped, mkii_duplex;
+		   struct { bool connected, transport_running; } audio; };
 static char log_[256];
 static void note(const char *s) { strcat(log_, s); strcat(log_, " "); }
 #define atomic_set(p, v) atomic_store(p, v)
@@ -82,6 +83,20 @@ int main(void)
 			     "payloads dma "));
 	assert(!ua.audio_stopped && atomic_load(&ua.shutdown));
 
+	/* A vanished DUO needs no more PCI or DSP commands. */
+	ua.mkii_duplex = true;
+	for (int audio = 0; audio <= 1; audio++) {
+		log_[0] = 0;
+		atomic_store(&ua.shutdown, 0);
+		ua.audio.connected = ua.audio.transport_running = true;
+		ua_probe_unwind_dsp(&ua, audio);
+		assert(!strcmp(log_, audio ?
+			"svcstop wdcancel timerstop syncirq fini rings payloads dma " :
+			"syncirq rings payloads dma "));
+		assert(!ua.audio.connected && !ua.audio.transport_running);
+		assert(atomic_load(&ua.shutdown));
+	}
+	ua.mkii_duplex = false;
 	/* full_shutdown reset the DMA engines in the quiesce: quiet too */
 	pci.master = true;
 	pci.present = true;

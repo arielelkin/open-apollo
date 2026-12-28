@@ -14,6 +14,7 @@
 #include <linux/interrupt.h>
 #include <linux/mutex.h>
 #include <linux/rwsem.h>
+#include <linux/bitmap.h>
 #include <linux/cdev.h>
 #include <linux/completion.h>
 #include <linux/workqueue.h>
@@ -1242,8 +1243,11 @@ struct ua_audio {
 	struct ua_dma_ring rec_ring;
 	void *play_buf;             /* vmap()ed flat view of play_ring */
 	void *rec_buf;              /* vmap()ed flat view of rec_ring */
-	struct rw_semaphore dma_sem; /* read: PCM copy/silence, dma_test;
-				      * write: ua_audio_fini() teardown */
+	/*
+	 * Readers pin DMA for transfers and tests. Writers change the
+	 * layout or tear down the rings.
+	 */
+	struct rw_semaphore dma_sem;
 
 	/* Audio state */
 	bool connected;             /* DSP firmware connection established */
@@ -1378,6 +1382,21 @@ struct ua_audio {
 	struct ua_pirq_trace *pirq_trace; /* [2], period_irq_trace=1, lazily */
 	unsigned int pirq_trace_cur;    /* session being recorded */
 	spinlock_t pirq_trace_lock;
+	struct work_struct mkii_play_work;
+	/* Lock order: dma_sem, mkii_writer, mkii_play_sem.
+	 * A live copy drops mkii_play_sem while faulting into its shadow.
+	 */
+	struct mutex mkii_writer;
+	struct rw_semaphore mkii_play_sem;
+	spinlock_t mkii_silence_lock;
+	DECLARE_BITMAP(mkii_silence, UA_MAX_BUF_FRAMES);
+	bool mkii_play_stopped; /* READ/WRITE_ONCE across STOP, the worker and copy */
+	bool mkii_staging;      /* also sampled by a contended silence fill */
+	bool mkii_play_ready;   /* worker released the mapped prefill */
+	bool mkii_first_poll[2];
+	unsigned int mkii_start;     /* logical origin chosen at playback START */
+	unsigned int mkii_shift[2]; /* logical to physical offset for this run */
+	char *mkii_shadow;      /* private playback ring under dma_sem */
 	struct delayed_work period_wd;  /* IRQ-path watchdog */
 	struct ua_period_stats pstats;
 
@@ -1507,6 +1526,10 @@ struct ua_dsp_ext {
 struct ua_plugin_host;
 
 struct ua_device {
+	/* Opt-in cold Twin MkII DUO session. Only this endpoint is probed. */
+	bool mkii_duplex;
+	bool mkii_pcm_used, mkii_prepared, mkii_pcm_failed;
+	unsigned int mkii_pcm_open; /* bit per ALSA stream, protected by ua->lock */
 	struct pci_dev *pdev;
 	void __iomem *regs;         /* BAR0 MMIO base */
 	resource_size_t regs_phys;  /* BAR0 physical address */
@@ -1867,6 +1890,7 @@ static inline void ua_disable_vector(struct ua_device *ua, unsigned int vector)
 int ua_audio_preinit_dma(struct ua_device *ua);
 int ua_audio_reprogram_dma(struct ua_device *ua);
 int ua_audio_init(struct ua_device *ua);
+bool ua_mkii_audio_options_ok(void);
 void ua_audio_fini(struct ua_device *ua);
 void ua_audio_free_dma(struct ua_device *ua);
 void ua_audio_suspend(struct ua_device *ua);
@@ -1885,6 +1909,7 @@ bool ua_notif_irq_enabled(void);
 void ua_audio_period_wd_cancel(struct ua_device *ua);
 void ua_audio_stop_period_timer(struct ua_device *ua);
 bool ua_audio_plugin_rate_ready(struct ua_device *ua);
+const char *ua_mkii_link_failure(struct ua_device *ua);
 int ua_audio_set_clock(struct ua_device *ua, unsigned int rate);
 int ua_audio_set_clock_source(struct ua_device *ua, unsigned int source);
 bool ua_clock_source_valid(const struct ua_device *ua, unsigned int source);
@@ -1934,10 +1959,10 @@ u32 ua_device_mode_word(struct ua_device *ua, u32 value);	/* ua->lock */
 int ua_dsp_rings_init(struct ua_device *ua);	/* also re-arms on resume */
 void ua_dsp_rings_fini(struct ua_device *ua, bool dma_quiet);
 void ua_dsp_rings_quiesce(struct ua_device *ua);
-void ua_dsp_rings_neutralize(struct ua_device *ua);
+int ua_dsp_rings_neutralize(struct ua_device *ua);
 void ua_dsp_cache_firmware(struct ua_device *ua, bool mixer, bool chain);
 u32 ua_dsp_dma_ctrl_clean(struct ua_device *ua, u32 dma_ctrl);
-void ua_dsp_rings_reprogram(struct ua_device *ua);
+int ua_dsp_rings_reprogram(struct ua_device *ua);
 int ua_dsp_load_firmware(struct ua_device *ua, const void *fw_data,
 			 size_t fw_size);
 int ua_dsp_load_mixer_blocks(struct ua_device *ua);
@@ -1967,6 +1992,7 @@ int ua_dsp_replay_bus_params(struct ua_device *ua);	/* ua->lock */
 int ua_dsp_replay_if_pending(struct ua_device *ua, const char *why); /* ua->lock */
 int ua_dsp_set_bus_owner(struct ua_device *ua, u32 bus_id, u32 dsp_idx);
 int ua_dsp_move_bus(struct ua_device *ua, u32 bus_id, u32 dsp_idx); /* ua->lock */
+bool ua_dsp_cr_matches(struct ua_device *ua, u32 bus_id, u32 gain); /* ua->lock */
 int ua_dsp_set_bus_enable(struct ua_device *ua, u32 bus_idx, int enable);
 u32 ua_dsp_get_bus_enable_mask(struct ua_device *ua);
 int ua_dsp_set_input_param(struct ua_device *ua, u32 input, u32 sub,

@@ -153,7 +153,9 @@ def blob_arrays():
 
 
 STRIPS_STUBS = r'''
-void ua_preamp_phantom_resync(struct ua_device *ua, unsigned int mask) { (void)ua; (void)mask; }
+static unsigned int phantom_writes;
+void ua_preamp_phantom_resync(struct ua_device *ua, unsigned int mask)
+{ (void)ua; (void)mask; phantom_writes++; }
 /* ua_dsp.c's bus hosting table: which DSP each input bus was given (-1 never) */
 static int bus_owner[32] = { [0 ... 31] = -1 };
 static unsigned int bus_moves;
@@ -170,6 +172,7 @@ int ua_dsp_move_bus(struct ua_device *ua, u32 bus, u32 dsp)
 	return ua_dsp_set_bus_owner(ua, bus, dsp);
 }
 #define UA_DEV_APOLLO_X4 0x1F
+#define UA_DEV_APOLLO_TWIN_MKII 0x92
 #define UA_DEV_APOLLO_TWIN_X_GEN2 0x3B
 #define UA_DEV_APOLLO_TWIN_X_GEN2_B 0x3C
 #define UA_DEV_APOLLO_TWIN_X_GEN2_TB4 0x40
@@ -184,9 +187,12 @@ struct kernel_param_ops {
 static int sysfs_emit(char *b, const char *fmt, ...) { (void)b; (void)fmt; return 0; }
 struct ua_model_desc { unsigned int preamps; };
 static struct ua_model_desc x4_model = { 4 };
+static struct ua_model_desc duo_model = { 2 };
 static const struct ua_model_desc *ua_model_lookup(u32 t, const char **n)
 {
 	(void)n;
+	if (t == UA_DEV_APOLLO_TWIN_MKII || t == UA_DEV_APOLLO_TWIN_X_GEN2)
+		return &duo_model;
 	return t == 0x1F ? &x4_model : NULL;
 }
 static const char *ua_device_name(u32 t) { return t == 0x1F ? "Apollo x4" : "Other"; }
@@ -581,13 +587,14 @@ struct ua_dsp_state { struct ua_dsp_ring cmd, resp; bool rings_allocated; };
 struct ua_plugin_host;
 struct ua_audio { unsigned int sample_rate; bool connected; };
 struct ua_device {
+	struct { u32 bus_coef[2][1][2]; } dspx;
 	struct pci_dev *pdev;
 	unsigned int num_dsps;
 	struct ua_dsp_state dsp[UA_MAX_DSPS];
 	struct mutex lock;
 	atomic_t shutdown;
 	struct ua_plugin_host *host;
-	bool dsps_connected;
+	bool dsps_connected, mkii_duplex;
 	struct ua_audio audio;
 	u32 device_type;
 };
@@ -679,17 +686,39 @@ static int snd_card_ro_proc_new(struct snd_card *c, const char *n, void *p,
 /* The route defaults on DSPs 1-3 (inline, no wait) */
 static u32 raw[4096][5];
 static unsigned int nraw;
+static int raw_error;
+static unsigned int direct_calls, fail_direct;
+static bool ua_dsp_cr_matches(struct ua_device *ua, u32 bus, u32 gain)
+{
+	assert(ua->lock.held && bus < 2);
+	return direct_calls >= 2 * (bus + 1) && bus_owner[bus] == 1 &&
+		ua->dspx.bus_coef[bus][0][0] == gain && ua->dspx.bus_coef[bus][0][1] == gain;
+}
+static int ua_dsp_set_bus_param(struct ua_device *ua, u32 bus, u32 param,
+				u32 side, u32 value)
+{
+	assert(ua->lock.held && ua->device_type == UA_DEV_APOLLO_TWIN_MKII);
+	assert(bus < 2 && bus_owner[bus] == 1 && param == 0);
+	assert(value == 0);
+	assert(bus == (direct_calls / 2) % 2 && side == direct_calls % 2);
+	ua->dspx.bus_coef[bus][0][side] = value;
+	return ++direct_calls == fail_direct ? -EIO : 0;
+}
+static bool route_pending;
 static int ua_dsp_ring_send_raw(struct ua_device *ua, unsigned int dsp, u32 w0,
 				u32 w1, u32 w2, u32 w3)
 {
-	assert(ua->lock.held && dsp >= 1 && dsp < 4);
+	assert(ua->lock.held && dsp < ua->num_dsps);
+	assert(w1 < 32 && bus_owner[w1] >= 0 && dsp != (u32)bus_owner[w1]);
 	raw[nraw][0] = dsp;
 	raw[nraw][1] = w0;
 	raw[nraw][2] = w1;
 	raw[nraw][3] = w2;
 	raw[nraw][4] = w3;
 	nraw++;
-	return 0;
+	if (route_pending)
+		ua->dsp[dsp].cmd.write_ptr++;
+	return raw_error;
 }
 '''
 
@@ -791,7 +820,9 @@ static void setup(u32 type)
 	input_strips_params = 0;
 	input_strips_dsp = 0;
 	chain_on = false;
-	nraw = queued = 0;
+	route_pending = false;
+	raw_error = nraw = queued = 0;
+	direct_calls = fail_direct = phantom_writes = 0;
 	k_log_reset();
 }
 
@@ -1534,8 +1565,15 @@ def test_waits_are_off_lock():
         assert before.rfind('mutex_unlock(&ua->lock)') > before.rfind('mutex_lock(&ua->lock)')
     hooks = re.findall(r'ua_strips_\w+\(', csrc.source('ua_core.c') +
                        csrc.source('ua_audio.c') + csrc.source('ua_dsp.c'))
+    live = csrc.extract(src, 'bool ua_strips_live(')
+    assert 'return st && st->state == UA_STRIPS_LIVE;' in live
+    assert not re.search(r'\w+\s*\(', live.split('{', 1)[1])
+    stop = csrc.extract(csrc.source('ua_core.c'), 'static ssize_t mkii_strips_stop_store(')
+    assert stop.index('mutex_unlock(&ua->lock)') < stop.index('ua_plugin_fence_wait(')
     assert set(hooks) <= {'ua_strips_init(', 'ua_strips_proc(',
-                          'ua_strips_model_known('}, hooks
+                          'ua_strips_model_known(', 'ua_strips_wanted(',
+                          'ua_strips_live(', 'ua_strips_mkii_monitor(', 'ua_strips_mkii_idle(',
+                          'ua_strips_start_mkii(', 'ua_strips_stop_mkii('}, hooks
 
 
 def test_strip_start_waits_for_confirmed_clock_without_acquiring_resources():
@@ -1562,3 +1600,413 @@ int main(void)
     return 0;
 }
 ''')
+
+
+def test_twin_mkii_duo_analog_only():
+    """Replay the native TB2 DUO cold boot words and pool geometry."""
+    build_host(r'''
+static bool payload_ready(struct ua_device *ua)
+{
+	assert(ua->lock.held);
+	return plugin_rate_ready && !atomic_read(&ua->shutdown);
+}
+static void mkii(void)
+{
+	setup(UA_DEV_APOLLO_TWIN_MKII);
+	dev.mkii_duplex = true;
+	host.payload_ready = payload_ready;
+	rings_all();
+	dev.num_dsps = 2;
+	input_strips_dsp = 1;
+	input_strips_form = 1;
+	input_strips_params = 1;
+	input_strips_virtual = 0xf;
+	regs[0][0x1a4 / 4] = 0x00001c03;
+	regs[1][0x1a4 / 4] = 0x00000003;
+	for (unsigned i = 0; i < 2; i++) {
+		regs[i][0x14 / 4] = 0xa9b9;
+		regs[i][0x18 / 4] = 0x1fff;
+		regs[i][0x1c / 4] = 0xff51b0;
+		regs[i][0x190 / 4] = 0x8008e50;
+	}
+}
+static bool payload_blocked(struct ua_device *ua)
+{
+	return false;
+}
+static bool modules_only(struct ua_device *ua)
+{
+	return payload_ready(ua) && replies_made < 5;
+}
+static void expire_after_upload(void)
+{
+	if (replies_made == 1)
+		host.payload_ready = payload_blocked;
+}
+static void check_direct(int state)
+{
+	mutex_lock(&dev.lock);
+	assert(ua_strips_mkii_monitor(&dev) == state);
+	mutex_unlock(&dev.lock);
+}
+static int start_mkii(int bad)
+{
+	char hashes[321];
+	int ret;
+
+	for (int j = 0; j < 5; j++)
+		bin2hex(hashes + j * 64, host.strips->mod[j]->sha256, 32);
+	if (bad == 1)
+		hashes[319] ^= 1;
+	mutex_lock(&dev.lock);
+	ret = ua_strips_start_mkii(&dev, hashes, bad == 2 ? 319 : 320);
+	mutex_unlock(&dev.lock);
+	return ret;
+}
+int main(void)
+{
+	/* The ordinary profile still connects automatically and builds
+	 * Virtual strips. It never writes the MkII monitor coefficients.
+	 */
+	setup(UA_DEV_APOLLO_TWIN_X_GEN2);
+	rings_all();
+	dev.num_dsps = 2;
+	input_strips_dsp = 1;
+	input_strips_virtual = 0xf;
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(queued == 1 && host.strips->n_mic == 2 && host.strips->n == 6);
+	ua_strips_run(&dev);
+	assert(ua_strips_live(&dev) && !direct_calls && nraw == 6);
+	assert(host.dsp[1].uploads == 5 && phantom_writes == 1);
+	teardown("ordinary Twin X");
+	mkii();
+	dev.mkii_duplex = false;
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(host.strips->state == UA_STRIPS_OFF && !queued && !nputs);
+	mkii();
+	dev.num_dsps = 1;
+	ua_strips_init(&dev);
+	assert(host.strips->state == UA_STRIPS_OFF);
+	mkii();
+	input_strips_params = 0;
+	ua_strips_init(&dev);
+	assert(host.strips->state == UA_STRIPS_OFF);
+	mkii();
+	input_strips_form = 0;
+	ua_strips_init(&dev);
+	assert(host.strips->state == UA_STRIPS_OFF);
+	mkii();
+	input_strips_steps = 1;
+	ua_strips_init(&dev);
+	assert(host.strips->state == UA_STRIPS_OFF);
+	mkii();
+	regs[0][0x1a4 / 4] = 0x00081c0b;
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(start_mkii(0) == -EBUSY);
+	assert(!host.dsp[0].owned && host.dsp[1].owned);
+	ua_strips_run(&dev);
+	assert(!nputs && !host.dsp[1].uploads && !nraw);
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	reply_status = 0xf0010006;
+	ua_strips_run(&dev);
+	assert(host.strips->state == UA_STRIPS_FAILED && !host.strips->created);
+	assert(host.dsp[1].quarantined && host.dsp[1].replies_bad == 1 && !nraw);
+	teardown("refused upload");
+	assert(host.dsp[1].releases == 1 && !host.dsp[1].stops && !host.dsp[0].releases);
+	assert(host.strips->mod[0]->res[1].state == UA_RES_NONE);
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	raw_error = -EBUSY;
+	ua_strips_run(&dev);
+	assert(host.strips->state == UA_STRIPS_FAILED);
+	assert(!host.strips->created && host.strips->failures == 1);
+	teardown("route failed");
+	assert(host.dsp[1].releases == 5 && !host.dsp[0].releases);
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	route_pending = true;
+	ua_strips_run(&dev);
+	assert(host.strips->state == UA_STRIPS_FAILED);
+	assert(!host.strips->created && host.strips->failures == 1);
+	assert(HAS("route consumption unproven") && !sleeps_locked);
+	check_direct(-ENODATA);
+	teardown("route stalled");
+	for (int fail = 1; fail <= 4; fail++) {
+		mkii();
+		ua_strips_init(&dev);
+		cold_connect();
+		assert(!start_mkii(0));
+		fail_direct = fail;
+		ua_strips_run(&dev);
+		assert(host.strips->state == UA_STRIPS_FAILED && !host.strips->created);
+		assert(direct_calls == (unsigned int)fail && !ua_strips_live(&dev));
+		check_direct(-ENODATA);
+		teardown("monitor coefficients incomplete");
+	}
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	check_direct(-ENODATA);
+	ua_strips_run(&dev);
+	assert(ua_strips_live(&dev) && direct_calls == 4);
+	check_direct(0);
+	dev.dspx.bus_coef[1][0][0] = 1;
+	check_direct(-ENODATA);
+	dev.dspx.bus_coef[1][0][0] = 0;
+	host.dsp[0].quarantined = true;
+	check_direct(-ENODATA);
+	host.dsp[0].quarantined = false;
+	host.payload_ready = payload_blocked; /* inline teardown still permitted */
+	teardown("disconnect");
+	check_direct(-ENODATA);
+	assert(host.dsp[1].releases == 5 && host.dsp[1].stops == 2);
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	dev.dsp[0].rings_allocated = false;
+	assert(start_mkii(0) == -EBUSY);
+	ua_strips_run(&dev);
+	assert(!nputs && !host.dsp[1].uploads);
+	mkii();
+	dev.audio.sample_rate = 44100;
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(start_mkii(0) == -EBUSY);
+	ua_strips_run(&dev);
+	assert(!nputs && !host.dsp[1].uploads);
+	mkii();
+	ua_strips_init(&dev);
+	assert(host.strips->n == 2 && host.strips->n_mic == 2);
+	assert(host.strips->strip[0].synch == 0 && host.strips->strip[1].synch == 1);
+	cold_connect();
+	assert(host.dsp[1].owned);
+	ua_strips_run(&dev);
+	assert(host.strips->state == UA_STRIPS_IDLE && !nputs && !nraw);
+	assert(start_mkii(1) == -EPERM);
+	assert(start_mkii(2) == -EINVAL);
+	assert(!start_mkii(0));
+	plugin_rate_ready = false;
+	ua_strips_run(&dev);
+	plugin_rate_ready = true;
+	assert(host.strips->state == UA_STRIPS_IDLE && !nputs);
+	assert(start_mkii(0) == -EPERM);
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	assert(start_mkii(0) == -EPERM);
+	ua_strips_run(&dev);
+	assert(host.strips->state == UA_STRIPS_LIVE);
+	assert(!host.dsp[0].uploads && host.dsp[1].uploads == 5);
+	assert(host.dsp[1].replies_ok == 5 && host.dsp[1].tx_xacts == 7);
+	assert(!phantom_writes && !host.board_queries && !sleeps_locked);
+	assert(nraw == 2);
+	for (int i = 0; i < 2; i++)
+		assert(raw[i][0] == 0 && raw[i][1] == 0x001e0004 &&
+		       raw[i][2] == (u32)i && raw[i][3] == 7 && raw[i][4] == 0x1ffff);
+	ua_strips_rebuild_set("1", NULL);
+	service();
+	assert(queued == 1 && !host.strips->teardowns);
+	assert(bus_owner[0] == 1 && bus_owner[1] == 1);
+	assert(direct_calls == 4);
+	check_direct(0);
+	direct_calls--;
+	check_direct(-ENODATA);
+	direct_calls++;
+	host.epoch++;
+	check_direct(-ENODATA);
+	host.epoch--;
+	assert(strstr(proc(), "DSP 1: owned by this driver"));
+	/* Simulate the off-lock window after preparation but before publication. */
+	struct ua_xact *late = ua_xact_alloc(1, 0);
+	late->epoch = host.epoch;
+	ua_xact_inline(late, 0x001f0004, 0, 0, 0);
+	assert(!ua_xact_map(&dev, late));
+	teardown("disconnect");
+	unsigned int before = nputs;
+	assert(ua_xact_publish(&dev, late) == -ESTALE && nputs == before);
+	mutex_lock(&dev.lock);
+	ua_xact_discard(&dev, late);
+	mutex_unlock(&dev.lock);
+	ua_plugin_host_quiesce(&dev, "remove", true);
+	assert(!host.fence[1] && !host.dsp[1].quarantined);
+	assert(HAS("DSP 1 teardown consumed: 2 stops, 5 releases"));
+	connect_again();
+	assert(start_mkii(0) == -EPERM);
+	assert(host.dsp[1].releases == 5 && host.dsp[1].stops == 2);
+	for (int j = 0; j < 5; j++)
+		assert(host.strips->mod[j]->res[1].state == UA_RES_NONE);
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	host.payload_ready = payload_blocked;
+	ua_strips_run(&dev);
+	assert(!host.dsp[1].uploads && host.strips->state != UA_STRIPS_LIVE);
+	teardown("expired");
+	assert(ua_pool_owner_idle(host.dsp[1].pools) && !host.fence[1] && !nputs);
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	on_tick = expire_after_upload;
+	ua_strips_run(&dev);
+	assert(host.dsp[1].uploads == 2 && host.strips->state == UA_STRIPS_FAILED);
+	teardown("expired after second upload");
+	assert(host.dsp[1].releases == 2 && !host.dsp[1].stops && !nraw);
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	host.payload_ready = modules_only;
+	ua_strips_run(&dev);
+	assert(host.strips->state == UA_STRIPS_FAILED);
+	assert(host.dsp[1].uploads == 5 && !host.dsp[1].memspecs);
+	teardown("first strip never published");
+	assert(host.dsp[1].releases == 5 && !host.dsp[1].stops);
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	ua_strips_run(&dev);
+	mutex_lock(&host.mutex);
+	mutex_lock(&dev.lock);
+	assert(!ua_strips_stop_mkii(&dev));
+	assert(ua_strips_stop_mkii(&dev) == -EPERM);
+	mutex_unlock(&dev.lock);
+	assert(!ua_plugin_fence_wait(&dev, 1));
+	mutex_unlock(&host.mutex);
+	assert(host.dsp[1].releases == 5 && host.dsp[1].stops == 2);
+	assert(!host.fence[1] && host.strips->state == UA_STRIPS_IDLE);
+
+	/* Surprise removal drops the strips without sending a teardown. */
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	ua_strips_run(&dev);
+	assert(ua_strips_live(&dev));
+	unsigned int reads = reg_reads, routes = nraw, puts = nputs;
+	dev.shutdown.counter = 1;
+	ua_plugin_device_lost(&dev, "surprise removal");
+	assert(host.strips->state == UA_STRIPS_IDLE && !host.strips->teardowns);
+	for (int i = 0; i < 2; i++)
+		assert(!host.dsp[i].owned && !host.dsp[i].pools && !host.fence[i]);
+	assert(reg_reads == reads && nraw == routes && nputs == puts && direct_calls == 4);
+	assert(!HAS("teardown not sent") && !HAS("teardown unproven"));
+
+	/* A stop was already published, but its DSP acknowledgement
+	 * never arrived. Drop the fence without a second teardown. */
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	ua_strips_run(&dev);
+	mutex_lock(&host.mutex);
+	mutex_lock(&dev.lock);
+	assert(!ua_strips_stop_mkii(&dev));
+	mutex_unlock(&dev.lock);
+	mutex_unlock(&host.mutex);
+	assert(host.fence[1] && host.strips->teardowns == 1);
+	reads = reg_reads;
+	puts = nputs;
+	dev.shutdown.counter = 1;
+	ua_plugin_device_lost(&dev, "surprise removal");
+	assert(!host.fence[1] && host.strips->teardowns == 1);
+	assert(reg_reads == reads && nputs == puts && !host.dsp[1].owned);
+	teardown_host();
+	assert(!k_objects && !dma_live);
+	return 0;
+}
+''')
+
+
+def test_mkii_invalid_position_cannot_prove_drain():
+    fn = csrc.extract(csrc.source('ua_dsp.c'), 'int ua_dsp_ring_update_pos(')
+    csrc.build_and_run(r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+typedef uint32_t u32;
+#define UA_RING_POSITION 4
+struct ua_device { u32 mkii_duplex, pos; };
+struct ua_dsp_ring { u32 reg_base, capacity, hw_pos; };
+static u32 ua_read(struct ua_device *ua, u32 offset)
+{
+    assert(offset == 4);
+    return ua->pos;
+}
+""" + fn + r"""
+int main(void)
+{
+    struct ua_device ua = {0, 1024};
+    struct ua_dsp_ring ring = {0, 1024, 0};
+    assert(!ua_dsp_ring_update_pos(&ua, &ring) && ring.hw_pos == 0);
+    ua.mkii_duplex = 1;
+    assert(ua_dsp_ring_update_pos(&ua, &ring) == -EIO);
+    ua.pos = UINT32_MAX;
+    assert(ua_dsp_ring_update_pos(&ua, &ring) == -ENODEV);
+    ua.pos = 1023;
+    assert(!ua_dsp_ring_update_pos(&ua, &ring) && ring.hw_pos == 1023);
+    return 0;
+}
+""")
+
+
+def test_mkii_dma_readback():
+    dsp = csrc.source('ua_dsp.c')
+    block = dsp.split('u32 en = 0, dma;', 1)[1].split('DMA_CTRL after per-DSP enable:', 1)[0]
+    block = block.rsplit('dev_info(', 1)[0]
+    csrc.build_and_run(r"""
+#include <assert.h>
+#include <errno.h>
+typedef unsigned int u32;
+#define UA_REG_DMA_CTRL 0
+#define UA_DMA_RESET_V2_MASK 0x1ff00
+#define BIT(i) (1u << (i))
+#define dev_info(...) ((void)0)
+struct ua_device {
+    unsigned num_dsps, mkii_duplex, dma_ctrl_cache;
+    struct { unsigned rings_allocated; } dsp[2];
+};
+static unsigned reads[3], nr, nw;
+#define ua_read(u,r) reads[nr++]
+static void ua_write(struct ua_device *ua, unsigned reg, unsigned val)
+{
+    assert(ua && reg == UA_REG_DMA_CTRL);
+    assert(nw < 3 && val == (nw == 1 ? 0x607 : 7));
+    nw++;
+}
+static int enable(struct ua_device *ua)
+{
+    unsigned i;
+    u32 en = 0, dma;
+""" + block + r"""
+    return 0;
+}
+int main(void)
+{
+    struct ua_device dev = {2,1,0,{{1},{1}}};
+    for (unsigned fail = 0; fail <= 3; fail++) {
+        nr = nw = 0;
+        reads[0] = 1;
+        reads[1] = reads[2] = 7;
+        if (fail < 3)
+            reads[fail] = ~0u;
+        assert(enable(&dev) == (fail == 3 ? 0 : -EIO));
+        assert(nw == (fail < 2 ? fail : 3));
+    }
+    return 0;
+}
+""")

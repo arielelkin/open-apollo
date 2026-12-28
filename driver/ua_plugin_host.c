@@ -160,6 +160,15 @@ int ua_plugin_fence_wait(struct ua_device *ua, unsigned int dsp)
 	if (ret && ret != -ENODEV)
 		ua_plugin_quarantine(ua, dsp, "a teardown was not taken", ret);
 	if (h->fence[dsp] == x) {
+		if (ua->mkii_duplex) {
+			if (ret)
+				dev_warn(&ua->pdev->dev,
+					 "DSP %u teardown unproven (%d)\n", dsp, ret);
+			else
+				dev_info(&ua->pdev->dev,
+					 "DSP %u teardown consumed: %u stops, %u releases since probe\n",
+					 dsp, h->dsp[dsp].stops, h->dsp[dsp].releases);
+		}
 		h->fence[dsp] = NULL;
 		ua_xact_done(ua, x);
 	}
@@ -224,7 +233,7 @@ void ua_plugin_host_quiesce(struct ua_device *ua, const char *why,
 }
 
 /**
- * ua_plugin_device_lost - the device's state is gone (a PCIe error)
+ * ua_plugin_device_lost - state lost to a PCIe error or surprise removal
  * @ua: device (no lock held; the shutdown flag is already set)
  * @why: for the log
  *
@@ -243,6 +252,9 @@ void ua_plugin_device_lost(struct ua_device *ua, const char *why)
 	cancel_delayed_work_sync(&h->work);
 	if (!h->active)
 		return;
+	/* Serialize with a manual stop waiting off-lock for its fence. */
+	if (ua->mkii_duplex)
+		mutex_lock(&h->mutex);
 	mutex_lock(&ua->lock);
 	ua_strips_lost(ua);
 	for (i = 0; i < UA_HOST_DSPS; i++) {
@@ -254,6 +266,8 @@ void ua_plugin_device_lost(struct ua_device *ua, const char *why)
 	}
 	ua_plugin_epoch_bump(ua, why);
 	mutex_unlock(&ua->lock);
+	if (ua->mkii_duplex)
+		mutex_unlock(&h->mutex);
 }
 
 /* The DSP service loop's share (ua->lock held, every 10 ms) */

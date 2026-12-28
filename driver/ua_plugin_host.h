@@ -96,6 +96,9 @@ struct ua_plugin_host {
 	 */
 	struct ua_xact *fence[UA_HOST_DSPS];
 
+	/* MkII cold strip pass only, checked under ua->lock on every submit. */
+	bool (*payload_ready)(struct ua_device *ua);
+	unsigned long payload_until;
 	struct ua_strips *strips;	/* ua_strips.c, input_strips=1 only */
 	struct delayed_work work;	/* strip passes */
 };
@@ -187,6 +190,7 @@ int ua_xact_poll(struct ua_device *ua, struct ua_xact *x);	/* ua->lock */
 int ua_xact_publish(struct ua_device *ua, struct ua_xact *x);	/* no lock */
 int ua_xact_wait(struct ua_device *ua, struct ua_xact *x,
 		 unsigned int timeout_ms);			/* no lock */
+int ua_xact_wait_commands(struct ua_device *ua, u64 epoch, const u32 gen[2]);
 int ua_xact_run(struct ua_device *ua, struct ua_xact *x,
 		unsigned int timeout_ms);	/* host->mutex, no ua->lock */
 const __le32 *ua_xact_reply(const struct ua_xact *x, unsigned int i);
@@ -402,6 +406,9 @@ int ua_unison_restore(struct ua_device *, u64, const struct ua_unison_image *);
 
 /* ---- Console input strips on DSP 0 (ua_strips.c, input_strips=1) ---- */
 bool ua_strips_wanted(void);
+int ua_strips_stop_mkii(struct ua_device *ua);
+int ua_strips_start_mkii(struct ua_device *ua, const char *hashes, size_t count);
+bool ua_strips_mkii_idle(struct ua_device *ua);
 void ua_strips_init(struct ua_device *ua);		/* probe */
 bool ua_strips_model_known(u32 device_type);
 void ua_strips_free(struct ua_device *ua);		/* host free */
@@ -416,6 +423,7 @@ int ua_strips_override_target(struct ua_device *ua, unsigned int dsp,
 int ua_strips_restore(struct ua_device *ua, struct ua_xact *x,
 		      u32 synch, u32 generation); /* ua->lock */
 bool ua_strips_live(struct ua_device *ua);		/* ua->lock */
+int ua_strips_mkii_monitor(struct ua_device *ua); /* ua->lock, zero or -errno */
 void ua_strips_proc(struct ua_device *ua, struct snd_info_buffer *buf);
 
 /* ---- epoch and quarantine (ua_plugin_host.c) ---- */

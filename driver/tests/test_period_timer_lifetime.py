@@ -40,10 +40,26 @@ typedef unsigned long snd_pcm_uframes_t;
 static unsigned long jiffies;
 static int *system_highpri_wq;
 static bool pcm_live_start = true;
+#ifndef PCM_FIXTURE
+typedef unsigned int u32;
+#define U32_MAX (~0u)
+#define ua_read(u, reg) 0U
+#endif
 struct snd_pcm_status { snd_pcm_uframes_t hw_ptr; };
-struct snd_pcm_runtime { snd_pcm_uframes_t buffer_size;
-			 struct snd_pcm_status *status; };
+struct snd_pcm_runtime { unsigned int channels; snd_pcm_uframes_t buffer_size;
+			 struct snd_pcm_status *status; unsigned period_size; };
+struct work_struct { bool pending; };
+#define UA_DEV_APOLLO_TWIN_MKII 0x92
+static void queue_work(int *q, struct work_struct *work)
+{ assert(q == system_highpri_wq); work->pending = true; }
 struct ua_audio {
+	struct work_struct mkii_play_work;
+	atomic_bool mkii_play_stopped;
+	bool mkii_play_ready, mkii_first_poll[2];
+	unsigned int mkii_start, mkii_shift[2];
+#ifdef PCM_FIXTURE
+	PCM_FIELDS
+#endif
 	pthread_mutex_t timer_lock;
 	bool period_timer_running;
 	int period_timer, period_wd;
@@ -51,7 +67,10 @@ struct ua_audio {
 	unsigned int transport_gen, irq_gen[2];
 	snd_pcm_uframes_t last_play_period_pos, last_rec_period_pos;
 };
-struct ua_device { struct ua_audio audio; atomic_int shutdown; };
+struct ua_device { struct ua_audio audio; atomic_int shutdown; int device_type, num_dsps;
+	struct pci_dev *pdev;
+	int lock;
+	bool resume_pending, mkii_duplex, mkii_pcm_failed; };
 struct snd_pcm_substream { struct ua_device *ua; int stream;
 			   struct snd_pcm_runtime *runtime; };
 #define snd_pcm_substream_chip(s) ((s)->ua)
@@ -142,6 +161,7 @@ int main(void)
 def test_start_cannot_arm_after_the_teardown_stop():
     audio = csrc.source('ua_audio.c')
     code = (csrc.extract(audio, 'void ua_audio_stop_period_timer(') +
+            '\n' + csrc.extract(audio, 'static void ua_mkii_stop_playback(') +
             '\n' + csrc.extract(audio, 'static int ua_pcm_trigger('))
     csrc.build_and_run(PREFIX + code + MAIN, threads=True)
 

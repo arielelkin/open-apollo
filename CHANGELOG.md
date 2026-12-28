@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Driver support for [Twin MkII DUO analog duplex](driver/TWIN-MKII.md)
+  at 48 kHz on a selected native Thunderbolt 2 endpoint. Capture and playback
+  have independent ALSA start positions on the shared transport.
 - Plug-in mapper: the Eventide H910 Harmonizer maps, on the VSTPluginMain route with a host for the
   Visual C++ 2008 dynamic runtime it is built against (`executor/msvc90_capture.py`: the MSVCR90
   start-up and C calls and the MSVCP90 strings and string streams its own code reaches). Its

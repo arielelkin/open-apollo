@@ -126,7 +126,13 @@ def test_remove_order():
         'cdev_device_del(',
         'put_device(&ua->chardev);',
     ]
-    at = [rm.index(s) for s in steps]
+    # A powered-off MkII blocks BAR access immediately. The common path
+    # still raises the flag under the lock after a live hardware stop.
+    assert 'bool mkii_lost = dead && ua->mkii_duplex;' in rm
+    assert rm.index('if (mkii_lost)') < rm.index('atomic_set(&ua->shutdown, 1);') < \
+        rm.index('device_remove_group(')
+    common = rm[rm.index(steps[0]):]
+    at = [common.index(s) for s in steps]
     assert at == sorted(at), [s for s, i in zip(steps, at)]
 
 
@@ -148,3 +154,83 @@ def test_struct_owned_by_the_chardev():
         fini.replace('snd_card_free_when_closed() returned', '')
     assert fini.index('snd_card_free(audio->card);') < \
         fini.index('ua_audio_free_dma(ua);')
+
+
+def test_duplex_blocks_raw_access_and_retires_lost_device():
+    """Run open() and remove() with live and absent devices in both modes."""
+    op = csrc.extract(csrc.source('ua_event.c'), 'int ua_event_open(')
+    rm = csrc.extract(csrc.source('ua_core.c'), 'static void ua_remove(')
+    csrc.build_and_run(r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdlib.h>
+struct ua_device {
+	bool mkii_duplex, shutdown, removed;
+	struct { bool connected, transport_running; } audio;
+};
+struct pci_dev { struct ua_device *ua; bool present; };
+struct inode { struct ua_device *i_cdev; };
+struct ua_file { struct ua_device *ua; };
+struct file { struct ua_file *private_data; };
+static int groups, lost, quiet, writes, allocated;
+#define container_of(p,t,m) (p)
+#define kzalloc(n,f) (++allocated, calloc(1,n))
+#define INIT_KFIFO(...) ((void)0)
+#define spin_lock_irqsave(l,f) ((f) = 0)
+#define spin_unlock_irqrestore(l,f) ((void)(f))
+#define list_add_tail(...) ((void)0)
+#define nonseekable_open(...) 0
+#define pci_get_drvdata(p) ((p)->ua)
+#define pci_device_is_present(p) ((p)->present)
+#define atomic_set(p,v) (*(p) = (v))
+#define atomic_read(p) (*(p))
+#define device_remove_group(...) do { assert(ua->shutdown == dead); groups++; } while (0)
+#define dev_info(...) ((void)0)
+#define ua_pause_set(...) ((void)0)
+#define ua_unit_unregister(...) ((void)0)
+#define down_write(...) ((void)0)
+#define up_write(...) ((void)0)
+#define ua_event_offline(...) ((void)0)
+#define cancel_work_sync(...) ((void)0)
+#define ua_dsp_service_stop(...) ((void)0)
+#define ua_audio_period_wd_cancel(...) ((void)0)
+#define ua_audio_stop_period_timer(...) ((void)0)
+#define ua_plugin_device_lost(u,w) do { assert((u)->shutdown && groups); lost++; } while (0)
+#define ua_plugin_host_quiesce(u,w,on) do { assert((on) == !dead); quiet++; } while (0)
+#define mutex_lock(...) ((void)0)
+#define mutex_unlock(...) ((void)0)
+#define ua_hw_quiesce_locked(u) assert(!dead && !(u)->shutdown)
+#define ua_write(...) (++writes)
+#define msleep(...) ((void)0)
+#define pci_clear_master(...) assert(!dead)
+#define ua_irq_mask_all(...) ((void)0)
+#define free_irq(...) ((void)0)
+#define pci_free_irq_vectors(...) ((void)0)
+#define ua_audio_fini(u) assert((u)->shutdown)
+#define ua_dsp_rings_fini(...) ((void)0)
+#define ua_dsp_free_plugin_payloads(...) ((void)0)
+#define cdev_device_del(...) ((void)0)
+#define ida_free(...) ((void)0)
+#define put_device(...) ((void)0)
+''' + op + rm + r'''
+int main(void)
+{
+	for (int flags = 0; flags < 4; ++flags) {
+		bool targeted = flags & 1, present = flags & 2;
+		struct ua_device u = { .mkii_duplex = targeted, .audio = {true, true} };
+		struct pci_dev pci = { &u, present };
+		struct inode node = { &u };
+		struct file f = {};
+		groups = lost = quiet = writes = allocated = 0;
+		assert(ua_event_open(&node, &f) == (targeted ? -EBUSY : 0));
+		assert(allocated == !targeted);
+		free(f.private_data);
+		ua_remove(&pci);
+		assert(u.removed && u.shutdown && groups == targeted && writes == present);
+		assert(lost == (targeted && !present) && quiet == !lost);
+		if (lost)
+			assert(!u.audio.connected && !u.audio.transport_running);
+	}
+}
+''')
