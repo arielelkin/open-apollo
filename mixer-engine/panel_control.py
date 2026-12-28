@@ -56,13 +56,17 @@ def connections(values):
 LINE_PAIR = ((True, False), (True, False))
 
 
+def _matched_pair(values):
+    return all(values[f"preamp_0_{k}"] == values[f"preamp_1_{k}"]
+               for k in ("gain", "pad", "lowcut", "phase"))
+
+
 def _input_options(values):
     """Source, single MIC gain/pad or physical pair link, with MON parked."""
     if any(not 10 <= values[f"preamp_{i}_gain"] <= 47 for i in range(2)):
         return ()
     pair = connections(values)
-    matched = all(values[f"preamp_0_{k}"] == values[f"preamp_1_{k}"]
-                  for k in ("gain", "pad", "lowcut", "phase"))
+    matched = _matched_pair(values)
     if pair == ((True, True), (True, True)):
         return ("link",) if matched else ()
     if pair == LINE_PAIR:
@@ -120,7 +124,22 @@ def _desktop_preamp(values, i, mic):
     return not mic or (values[p + "48v"] is False and type(gain) is int and 10 <= gain <= 65)
 
 
-def desktop_options(values, *, source_switch=False, mic_controls=False, mic_gain=False):
+def _desktop_link(values, *, unlinking=False):
+    """Only join or separate a matched rear LINE pair, without copying edits."""
+    for i in range(2):
+        p = f"preamp_{i}_"
+        gain = values[p + "gain"]
+        if (values[p + "micline"] is not True or values[p + "48v"] is not False
+                or type(values[p + "link"]) is not bool
+                or type(gain) is not int or not 10 <= gain <= 65):
+            return False
+    return (values["preamp_0_hiz"] is False
+            and values["preamp_0_link"] == values["preamp_1_link"]
+            and ((unlinking and not values["preamp_0_link"]) or _matched_pair(values)))
+
+
+def desktop_options(values, *, source_switch=False, mic_controls=False, mic_gain=False,
+                    preamp_edits=False):
     """Mode 3 permits independent preamp edits and separately guarded relays."""
     if not valid_focus(values) or values["direct_monitor"] not in ROUTES:
         return ()
@@ -130,16 +149,19 @@ def desktop_options(values, *, source_switch=False, mic_controls=False, mic_gain
     options = ["level", "mute", "hp", "dim", "mono", "direct1", "direct2"]
     for i in range(2):
         mic = values[f"preamp_{i}_micline"] is False
-        gain_only = mic and mic_controls is not True
         if not _desktop_preamp(values, i, mic):
             continue
-        if gain_only:
-            if mic_gain is True:
+        if mic and mic_controls is not True:
+            if mic_gain is True or preamp_edits is True:
                 options.append(MIC_GAIN_KEYS[i])
+            if preamp_edits is True:
+                options.extend((f"hpf{i+1}", f"phase{i+1}"))
             continue
         options.extend((f"gain{i+1}", f"hpf{i+1}", f"phase{i+1}"))
         if mic:
             options.append(f"micpad{i+1}")
+    if preamp_edits is True and _desktop_link(values):
+        options.append("link")
     if source_switch is True:
         options.extend(_desktop_sources(values))
     return tuple(options)
@@ -249,7 +271,7 @@ class Change:
             return None
         if self.desktop3:
             full_mic = self.mic and not gain_only
-            options = desktop_options(values, source_switch=self.source_switch,
+            options = desktop_options(values, source_switch=self.source_switch, preamp_edits=key == "link",
                                       mic_controls=full_mic, mic_gain=gain_only)
             if key not in options or (full_mic and f"micpad{key[-1]}" not in options):
                 return None
@@ -302,7 +324,7 @@ class PanelControls(LocalMonitor):
         _require(not (bench and desktop), "conflicting control owners")
         self.desktop = desktop
         self.desktop3 = desktop and desktop3
-        self.source_switch = self.mic_controls = self.mic_gain = False
+        self.source_switch = self.mic_controls = self.mic_gain = self.preamp_edits = False
         self.source_change = self.preamp_change = None
         self.closing = False
         self.bench = bench
@@ -349,7 +371,7 @@ class PanelControls(LocalMonitor):
 
     def _options(self, values):
         if self.desktop3:
-            options = desktop_options(values, source_switch=self.source_switch,
+            options = desktop_options(values, source_switch=self.source_switch, preamp_edits=self.preamp_edits,
                                       mic_controls=self.mic_controls, mic_gain=self.mic_gain)
             if not options or values["direct_monitor"] != self.route:
                 return ()
@@ -414,15 +436,19 @@ class PanelControls(LocalMonitor):
         if change.desktop3 != self.desktop3 or change.generation < self._generation_floor:
             return False
         if change.operation in MIC_GAIN_KEYS:
-            if not self.desktop3 or self.mic_gain is not True or self.mic_controls is True:
+            if (not self.desktop3 or self.mic_controls is True or
+                    (self.mic_gain is not True and self.preamp_edits is not True)):
                 return False
         elif change.mic and self.mic_controls is not True:
-            return False
+            if self.preamp_edits is not True or not change.operation.startswith(("hpf", "phase")):
+                return False
         if self.desktop and (self.closing or not self.line_permission.is_file()):
             return (self.closing and change.operation in ("direct1", "direct2") and change.target == 0
                     and self.route in ("on", "input" + change.operation[-1]))
         if self.desktop3:
-            if change.operation in SOURCE_KEYS or change.operation in PREAMP_KEYS:
+            if change.operation == "link" and self.preamp_edits is not True:
+                return False
+            if change.operation in SOURCE_KEYS or change.operation in PREAMP_KEYS or change.operation == "link":
                 # The queued worker must still own its original grant.
                 relay = change.operation in SOURCE_KEYS
                 active = self.source_change if relay else self.preamp_change
@@ -516,7 +542,8 @@ class PanelControls(LocalMonitor):
             if now - self.stamp >= .5:
                 self.mismatch = True
             edit = self.preamp_change
-            if edit and not _desktop_preamp(values, int(edit.operation[-1]) - 1, edit.mic):
+            if edit and not (_desktop_link(values, unlinking=not edit.target) if edit.operation == "link" else
+                             _desktop_preamp(values, int(edit.operation[-1]) - 1, edit.mic)):
                 # Once the driver and observer have both seen the requested
                 # value, a panel change supersedes it just like a knob turn.
                 if self.write_complete and self.moved and values["direct_monitor"] == self.route:
@@ -596,7 +623,7 @@ class PanelControls(LocalMonitor):
             if key == "hp" and not self.desktop3:
                 limit = hp_limit(self.previous, self.bench, getattr(self.observer.source, "hp_ceiling", 0))
             mic = self.desktop3 and key in PREAMP_KEYS and (
-                key in MIC_GAIN_KEYS or f"micpad{key[-1]}" in self.options)
+                f"micgain{key[-1]}" in self.options or f"micpad{key[-1]}" in self.options)
             change = Change(key, value, self.generation, deadline, limit, self.desktop3,
                             self.source_switch, mic)
             target = change.expected(self.previous)
@@ -627,7 +654,7 @@ class PanelControls(LocalMonitor):
         self.idle.clear()
         self.target = target
         self.source_change = change if self.desktop3 and change.operation in SOURCE_KEYS else None
-        self.preamp_change = change if self.desktop3 and change.operation in PREAMP_KEYS else None
+        self.preamp_change = change if self.desktop3 and change.operation in (*PREAMP_KEYS, "link") else None
         self.write_complete = False
         self.moved = self.mismatch = self.superseded = False
         confirmed = False

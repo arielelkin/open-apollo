@@ -512,7 +512,7 @@ def first_input_and_monitor_fields(tree):
     "desktop3", "mute desktop3", "desktop3 desktop3 mute", "desktop3 hp hpmax148",
     "desktop3 gain1 line1max39 line2max39", "desktop3 hp hp", "desktop3 micline1 micline1",
     "desktop3 micline3", "desktop3 micline2 hpmax12", "desktop3 micline1 line1max39 line2max39",
-    "desktop3 micpad2", "desktop3 link", "desktop3 level ", "desktop3 mono unknown",
+    "desktop3 micpad2", "desktop3 link link", "desktop3 link micgain1", "desktop3 level ", "desktop3 mono unknown",
     "desktop3 gain1 hpf1 micpad1", "desktop3 hpf1 phase1 micpad1",
     "desktop3 gain1 phase1 micpad1", "desktop3 gain1 hpf1 phase1 micpad2",
     "micgain1", "hp micgain2", "gain1 line1max39 line2max39 micgain2",
@@ -921,6 +921,72 @@ def test_mic_gain_requires_matching_bench_grant(client, monkeypatch, grant):
 def test_mic_gain_rejects_bad_route(client, monkeypatch, changes):
     tree = control_map("micline1 micpad1 gain1", **{"sources": ("Mic", "Line"), **changes})
     assert control_command(client, monkeypatch, tree, "input 1 gain 38")[:2] == (1, [])
+
+
+@pytest.mark.parametrize("op,field", [("hpf", "LowCut"), ("phase", "Phase")])
+def test_desktop3_mic_switches_without_pad(client, monkeypatch, op, field):
+    tree = control_map("desktop3 phase1 micgain1 hpf1", sources=("Mic", "Line"),
+                       gains=(65, 0), mon=0, hp=-1, mute=False, focus="input2")
+    after = deepcopy(tree)
+    after["properties"]["PanelControls"]["value"] = "b" * 32 + " desktop3 micgain1 hpf1 phase1"
+    first_input_and_monitor_fields(after)[field]["value"] = True
+    command = f"input 1 {op} on"
+    wire = [f"{TOKEN} {op}1 1"]
+    assert control_command(client, monkeypatch, tree, command, after)[:2] == (0, wire)
+    for denied in ["pad on", "source line"]:
+        assert control_command(client, monkeypatch, tree, f"input 1 {denied}")[:2] == (1, [])
+    after["properties"]["PanelControls"]["value"] = "b" * 32 + " desktop3 hpf1 phase1"
+    assert control_command(client, monkeypatch, tree, command, after)[:2] == (1, wire)
+    tree["properties"]["PanelControls"]["value"] = f"{TOKEN} desktop3 hpf1 phase1"
+    assert control_command(client, monkeypatch, tree, command)[:2] == (1, [])
+
+
+@pytest.mark.parametrize("old", [False, True])
+@pytest.mark.parametrize("channel", [1, 2])
+def test_desktop3_link_confirms_matched_pair_with_fresh_grant(client, monkeypatch, old, channel):
+    options = dict(focus="headphone", mon=0, hp=-1, mute=False, gains=(65, 65), pad=True)
+    tree = control_map("desktop3 link", linked=(old, old), **options)
+    after = control_map("desktop3 link", linked=(not old, not old), **options)
+    command = f"input {channel} link {'off' if old else 'on'}"
+    wire = [f"{TOKEN} link {int(not old)}"]
+    assert control_command(client, monkeypatch, tree, command, after)[:2] == (1, wire)
+    after["properties"]["PanelControls"]["value"] = "b" * 32 + " desktop3 link"
+    assert control_command(client, monkeypatch, tree, command, after)[:2] == (0, wire)
+    for field, value in [("Stereo", old), ("HiZ", True), ("48V", True), ("Gain", 64),
+                         ("Pad", False), ("Phase", True), ("LowCut", True), ("IOType", "Mic")]:
+        for before in [True, False]:
+            bad = deepcopy(tree if before else after)
+            prop = first_input_and_monitor_fields(bad)[field]
+            prop["value"] = not prop["value"] if field == "Stereo" else value
+            result = control_command(client, monkeypatch, bad if before else tree, command, after if before else bad)
+            moved = old and not before and field in ("Gain", "Pad", "Phase", "LowCut")
+            assert result[:2] == (0 if moved else 1, [] if before else wire)
+
+
+@pytest.mark.parametrize("old,gains,grant,status", [
+    (True, (39, 38), "gain1 gain2", 0),
+    (True, (38, 38), "link", 0),
+    (False, (38, 38), "link", 0),
+    (False, (38, 38), "gain1 gain2", 1),
+    (False, (39, 38), "link", 1),
+])
+def test_desktop3_link_after_physical_gain_turn(client, monkeypatch, old, gains, grant, status):
+    tree = control_map("desktop3 link", linked=(old, old))
+    after = control_map("desktop3 " + grant, linked=(not old, not old), gains=gains)
+    command = f"input 1 link {'off' if old else 'on'}"
+    wire = [f"{TOKEN} link {int(not old)}"]
+    prop = after["properties"]["PanelControls"]
+    assert control_command(client, monkeypatch, tree, command, after)[:2] == (1, wire)
+    prop["value"] = "b" * 32 + " desktop3 " + grant
+    assert control_command(client, monkeypatch, tree, command, after)[:2] == (status, wire)
+    prop["panel_socket"] = "m-123456789abc.sock"
+    assert control_command(client, monkeypatch, tree, command, after)[:2] == (1, wire)
+
+
+@pytest.mark.parametrize("gain", [0, 9, 63.5, 66, True])
+def test_desktop3_link_rejects_equal_invalid_gains(client, monkeypatch, gain):
+    tree = control_map("desktop3 link", gains=(gain, gain))
+    assert control_command(client, monkeypatch, tree, "input 2 link on")[:2] == (1, [])
 
 
 @pytest.mark.parametrize("channel,old", [(1, False), (2, True)])

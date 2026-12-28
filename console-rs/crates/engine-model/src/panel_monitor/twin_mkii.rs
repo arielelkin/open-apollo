@@ -126,7 +126,7 @@ impl Grant<'_> {
     }
 }
 
-// A gain-only MIC permission and a normal gain share an operation.
+// A dedicated MIC gain permission and a normal gain share an operation.
 // Count them in the same slot so a contradictory offer fails in full.
 fn gain_alias(name: &str) -> Option<(&'static str, &'static str, usize)> {
     match name {
@@ -149,7 +149,7 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
     let mut link = false;
     let mut mic_line = None;
     let mut mic_pad = None;
-    let mut gain_only = [false; 2];
+    let mut mic_gain = [false; 2];
     let mut line_inputs = false;
     let mut effects = false;
     let mut hp = false;
@@ -173,7 +173,7 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
         let alias = gain_alias(name);
         if let Some((_, _, channel)) = alias {
             if !normal { return None; }
-            gain_only[channel] = true;
+            mic_gain[channel] = true;
         }
         let i = KEYS.iter().position(|(key, _)| *key == alias.map_or(name, |a| a.1))?;
         let (key, kind) = KEYS[i];
@@ -195,21 +195,22 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
     if hp_max.is_some() && !hp { return None; }
     let bench_inputs = link || mic_line.is_some() || mic_pad.is_some();
     if normal {
-        if link || hp_max.is_some() || limits != [None; 2] { return None; }
-        // An eligible MIC offers its entire strip including PAD. A bare
-        // gain/low-cut/phase grant still identifies LINE on older owners.
+        if hp_max.is_some() || limits != [None; 2] { return None; }
+        // A dedicated MIC gain can include both switches without PAD.
+        // The older full MIC group still requires the shared gain and PAD.
         let mut mic_edit = false;
-        if mic_pad.is_some() || gain_only.contains(&true) {
+        if mic_pad.is_some() || mic_gain.contains(&true) {
+            if link { return None; }
             let has = |op| KEYS.iter().enumerate().any(|(n, &(_, k))| k == op && seen & (1 << n) != 0);
-            for i in [0, 1] {
-                if gain_only[i] {
-                    if has(MicPad(i)) || has(LowCut(i)) || has(Phase(i)) { return None; }
-                    mic_edit |= wanted == Gain(i);
+            for (i, dedicated) in mic_gain.into_iter().enumerate() {
+                let edits = [Gain(i), LowCut(i), Phase(i)];
+                if dedicated {
+                    if has(MicPad(i)) || has(LowCut(i)) != has(Phase(i)) { return None; }
+                } else if has(MicPad(i)) {
+                    if !edits.into_iter().all(has) { return None; }
+                } else {
                     continue;
                 }
-                if !has(MicPad(i)) { continue; }
-                let edits = [Gain(i), LowCut(i), Phase(i)];
-                if !edits.into_iter().all(has) { return None; }
                 mic_edit |= wanted == MicPad(i) || edits.contains(&wanted);
             }
         }
@@ -256,7 +257,11 @@ struct Input {
 }
 
 impl Input {
-    fn read(mixer: &EngineMixer, index: usize) -> Option<Self> {
+    fn gain(db: f64, max_gain: u8) -> Option<u8> {
+        (db == 0.0 || (db.fract() == 0.0 && (10.0..=f64::from(max_gain)).contains(&db))).then_some(db as u8)
+    }
+
+    fn read(mixer: &EngineMixer, index: usize, max_gain: u8) -> Option<Self> {
         let strip = mixer.store.topology().all_inputs.iter().find(|s| s.index == index)?;
         let p = strip.preamp.as_ref()?;
         let flag = |path: String| mixer.panel_flag(&path);
@@ -267,9 +272,8 @@ impl Input {
             "Mic" => false,
             _ => return None,
         };
-        let db = mixer.panel_number(&p.gain_db())?;
-        if db != 0.0 && !(db.fract() == 0.0 && (10.0..=47.0).contains(&db)) { return None; }
-        Some(Self { line, gain: db as u8, linked: flag(strip.stereo())?,
+        let gain = Self::gain(mixer.panel_number(&p.gain_db())?, max_gain)?;
+        Some(Self { line, gain, linked: flag(strip.stereo())?,
             pad: flag(p.pad())?, low_cut: flag(p.low_cut())?, phase: flag(p.phase())? })
     }
 }
@@ -278,7 +282,7 @@ fn inputs_allow([a, b]: [Input; 2], kind: PanelControl) -> bool {
     if a.linked != b.linked { return false; }
     let gains = a.gain >= 10 && b.gain >= 10;
     if kind == Link {
-        return gains && a.line && a == b;
+        return gains && a.gain <= 65 && a.line && a == b;
     }
     if a.linked { return false; }
     match kind {
@@ -287,6 +291,21 @@ fn inputs_allow([a, b]: [Input; 2], kind: PanelControl) -> bool {
         MicLine(_) | MicPad(_) => false,
         _ => a.line && b.line,
     }
+}
+
+// A physical turn after unlink can make the gains independent and
+// withdraw Link. Accept a fresh desktop grant without enabling a new edit.
+fn desktop_link_confirmed(inputs: [Input; 2], target: u8, used: &str, text: &str) -> bool {
+    if !inputs.iter().all(|i| i.line && (10..=65).contains(&i.gain) && u8::from(i.linked) == target) {
+        return false;
+    }
+    let grant = if target == 0 {
+        KEYS.iter().find_map(|&(_, kind)| capability(text, kind, true))
+    } else {
+        if !inputs_allow(inputs, Link) { return false; }
+        capability(text, Link, true)
+    };
+    grant.is_some_and(|g| g.policy == Policy::Desktop && g.token != used)
 }
 
 struct RuntimeControl<'a> {
@@ -355,17 +374,14 @@ impl PanelControl {
             }
             Dim => boolean(topology.monitor.as_ref()?.dim()),
             Mono => boolean(topology.monitor.as_ref()?.mono()),
-            Gain(i) => {
-                let db = mixer.panel_number(&preamp(i)?.gain_db())?;
-                (db == 0.0 || (db.fract() == 0.0 && (10.0..=65.0).contains(&db))).then_some(db as u8)
-            }
+            Gain(i) => Input::gain(mixer.panel_number(&preamp(i)?.gain_db())?, 65),
             LowCut(i) => boolean(preamp(i)?.low_cut()),
             Phase(i) => boolean(preamp(i)?.phase()),
-            MicLine(i) => Some(u8::from(Input::read(mixer, i)?.line)),
+            MicLine(i) => Some(u8::from(Input::read(mixer, i, 47)?.line)),
             MicPad(i) => boolean(preamp(i)?.pad()),
             Link => {
-                let a = Input::read(mixer, 0)?;
-                let b = Input::read(mixer, 1)?;
+                let a = Input::read(mixer, 0, 65)?;
+                let b = Input::read(mixer, 1, 65)?;
                 inputs_allow([a, b], Link).then_some(u8::from(a.linked))
             }
         }
@@ -553,7 +569,7 @@ impl EngineMixer {
         {
             return None;
         }
-        let inputs = [Input::read(self, 0)?, Input::read(self, 1)?];
+        let inputs = [Input::read(self, 0, 47)?, Input::read(self, 1, 47)?];
         if !grant.allows_inputs(inputs, kind) { return None; }
         let (raw, muted) = self.panel_mon()?;
         let parked = raw == 0 && muted;
@@ -646,6 +662,13 @@ impl EngineMixer {
 
     pub(super) fn runtime_confirmed(&self, offer: &Offer) -> bool {
         let Some((kind, target)) = offer.runtime else { return true };
+        if offer.desktop3 && kind == Link {
+            let Some((used, _)) = offer.message.split_once(' ') else { return false };
+            let Some(text) = self.runtime_property() else { return false };
+            let Some(a) = Input::read(self, 0, 65) else { return false };
+            let Some(b) = Input::read(self, 1, 65) else { return false };
+            return desktop_link_confirmed([a, b], target, used, text);
+        }
         let Some(value) = kind.value(self) else { return false };
         if value == target { return true; }
         // The owner confirms readback before replying. By the time the
@@ -719,7 +742,7 @@ mod tests {
     #[test]
     fn normal_panel_uses_only_explicit_desktop_grants() {
         let nonce = "0123456789abcdef0123456789abcdef";
-        let names = "level mute hp dim mono direct2 gain1 hpf1 phase1 monitor1 imute1";
+        let names = "level mute hp dim mono direct2 gain1 hpf1 phase1 monitor1 imute1 link";
         let text = format!("{nonce} desktop3 {names}");
         for desktop in [false, true] {
             for &(key, kind) in KEYS {
@@ -749,6 +772,30 @@ mod tests {
             for db in 10..=65 {
                 let pos = tapers::preamp::tapered_from_db(f64::from(db));
                 assert_eq!(gain.target(Gain(0), 39, pos), Some(db));
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_mic_switches_require_the_pair_and_keep_the_source() {
+        let token = "0123456789abcdef0123456789abcdef";
+        for i in [0, 1] {
+            let n = i + 1;
+            let other = 2 - i;
+            let text = format!("{token} desktop3 phase{n} micgain{n} hpf{n} hpf{other} phase{other}");
+            for kind in [Gain(i), LowCut(i), Phase(i)] {
+                let grant = capability(&text, kind, true).unwrap();
+                assert!(grant.mic_edit);
+                assert_eq!(PanelControl::from_id(&kind.id(&grant, "headphone", 0)), Some(kind));
+            }
+            for kind in [LowCut(1 - i), Phase(1 - i)] {
+                assert!(!capability(&text, kind, true).unwrap().mic_edit);
+            }
+            for kind in [MicPad(i), MicLine(i), Link] {
+                assert!(capability(&text, kind, true).is_none());
+            }
+            for bad in [format!("micpad{n}"), format!("gain{n}"), "link".into()] {
+                assert!(capability(&format!("{text} {bad}"), Phase(i), true).is_none());
             }
         }
     }
@@ -1089,6 +1136,47 @@ mod tests {
                         "micpad1", "micpad2", "link", "phase2"] {
                 assert!(capability(&format!("{text} phase2 {bad}"), Mute, desktop).is_none(), "{bad}");
             }
+        }
+    }
+
+    #[test]
+    fn desktop_link_checks_both_bits_and_the_full_line_gain_range() {
+        let text = "0123456789abcdef0123456789abcdef desktop3 link";
+        assert_eq!(capability(text, Link, true).unwrap().policy, Policy::Desktop);
+        for db in [9.0_f64, 10.0, 47.0, 48.0, 64.5, 65.0, 66.0] {
+            let valid = db.fract() == 0.0 && (10.0..=65.0).contains(&db);
+            assert_eq!(Input::gain(db, 65).is_some(), valid);
+            assert_eq!(Input::gain(db, 47).is_some(), valid && db <= 47.0);
+        }
+        for gain in [0, 9, 10, 47, 48, 65, 66] {
+            for linked in [false, true] {
+                let a = Input { line: true, linked, gain, pad: true, low_cut: true, phase: true };
+                assert_eq!(inputs_allow([a, a], Link), (10..=65).contains(&gain));
+                assert!(!inputs_allow([a, Input { linked: !linked, ..a }], Link));
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_link_receipt_allows_a_subsequent_physical_gain_turn() {
+        let used = "0123456789abcdef0123456789abcdef";
+        let fresh = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let unlinked = format!("{fresh} desktop3 gain1 gain2");
+        let linked = format!("{fresh} desktop3 link");
+        let a = Input { line: true, linked: false, gain: 39, pad: false, low_cut: false, phase: false };
+        let b = Input { gain: 38, ..a };
+        let moved = Input { linked: true, ..b };
+        assert!(desktop_link_confirmed([a, b], 0, used, &unlinked));
+        assert!(!inputs_allow([a, b], Link));
+        assert!(desktop_link_confirmed([moved, moved], 1, used, &linked));
+        assert!(!desktop_link_confirmed([moved, moved], 1, used, &unlinked));
+        assert!(!desktop_link_confirmed([Input { linked: true, ..a }, moved], 1, used, &linked));
+        for target in [0, 1] {
+            assert!(!desktop_link_confirmed([a, moved], target, used, &linked));
+        }
+        for bad in [format!("{used} desktop3 gain1"), format!("{fresh} mute"),
+                    format!("{fresh} desktop3 gain1 unknown")] {
+            assert!(!desktop_link_confirmed([a, b], 0, used, &bad));
         }
     }
 

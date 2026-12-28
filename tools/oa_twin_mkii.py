@@ -79,7 +79,7 @@ KEYS = set(OUTPUTS) | MIX_KEYS | {input_key(op, n) for op in INPUTS for n in (1,
 LINE_KEYS = {input_key(op, n) for op in ("gain", "hpf", "phase") for n in (1, 2)}
 PREAMP_KEYS = LINE_KEYS | {"micpad1", "micpad2", "micgain1", "micgain2"}
 SOURCE_KEYS = {input_key("source", n) for n in (1, 2)}
-DESKTOP_KEYS = set(OUTPUTS) | MIX_KEYS | PREAMP_KEYS | SOURCE_KEYS | {"direct1", "direct2"}
+DESKTOP_KEYS = set(OUTPUTS) | MIX_KEYS | PREAMP_KEYS | SOURCE_KEYS | {"direct1", "direct2", "link"}
 
 
 def grants(value):
@@ -97,13 +97,16 @@ def _parse_grant(value):
         keys = set(names)
         if not names or len(keys) != len(names) or not keys <= DESKTOP_KEYS:
             return invalid
-        # A complete MIC group identifies the source for the shared
-        # commands. A dedicated MIC gain key is exclusive to that input.
+        # Shared switches identify MIC only with a dedicated gain key
+        # or the complete older group including PAD.
         for n in (1, 2):
             shared = {f"gain{n}", f"hpf{n}", f"phase{n}"}
             if f"micpad{n}" in keys and not shared <= keys:
                 return invalid
-            if f"micgain{n}" in keys and not shared.isdisjoint(keys):
+            if f"micgain{n}" in keys:
+                if f"gain{n}" in keys or (f"hpf{n}" in keys) != (f"phase{n}" in keys):
+                    return invalid
+            if "link" in keys and desktop_mic(n, keys):
                 return invalid
         return parts[0], names, 0, {}, True
     names = []
@@ -292,6 +295,27 @@ def check_desktop_preamp(tree, channel, names):
         raise ValueError("invalid input gain readback")
 
 
+def desktop_link_state(tree, *, unlinking=False):
+    """Require a matched rear LINE pair until both bits confirm unlink."""
+    pair = []
+    for base in PAIR:
+        pre = base + "/preamps/0/"
+        gain = readback(tree, pre + "Gain")
+        flags = tuple(readback(tree, pre + name) for name in ("Pad", "LowCut", "Phase"))
+        linked = readback(tree, base + "/Stereo")
+        if (readback(tree, base + "/IOType") != "Line"
+                or readback(tree, pre + "48V") is not False
+                or (base == PAIR[0] and readback(tree, pre + "HiZ") is not False)
+                or type(gain) not in (int, float) or not 10 <= gain <= 65 or int(gain) != gain
+                or type(linked) is not bool or any(type(v) is not bool for v in flags)):
+            raise ValueError("link requires rear LINE inputs with 48V and Hi-Z off and valid readings")
+        pair.append((linked, gain, flags))
+    linked = pair[0][0]
+    if pair[1][0] != linked or (pair[0] != pair[1] and not (unlinking and not linked)):
+        raise ValueError("link requires matching LINE inputs and link readings")
+    return linked
+
+
 def panel_target(tree, layout, args, hp_max=0, line_max=None, names=(), desktop3=False):
     """Match one actual readback path, never a default slot in the map."""
     op = "direct" if args.verb == "direct" else args.operation
@@ -324,6 +348,8 @@ def panel_target(tree, layout, args, hp_max=0, line_max=None, names=(), desktop3
     focus = readback(tree, "/devices/0/FrontPanelFocus")
     if focus not in ("monitor", "headphone", "input1", "input2"):
         raise ValueError("unknown physical focus")
+    if desktop3 and key == "link":
+        desktop_link_state(tree)
     if desktop3 and key in PREAMP_KEYS:
         check_desktop_preamp(tree, args.input, names)
     if desktop3 and key in SOURCE_KEYS:
@@ -389,6 +415,7 @@ def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
         if key not in names:
             raise ValueError(f"{key} unavailable in this panel state")
         preamp = desktop3 and key in PREAMP_KEYS
+        link = desktop3 and key == "link"
         args.allow_changed = preamp or (desktop3 and key in OUTPUTS)
         source = desktop3 and key in SOURCE_KEYS
         if source:
@@ -403,16 +430,20 @@ def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
         return 1
     # The receipt is bound to the exact local operation. Also require a
     # tagged native readback from the same observer connection.
-    if source or preamp:
+    if source or preamp or link:
         try:
             after = desktop_snapshot(conn, args, 3 if source else 2, layout=layout, source=source)
             updated = after["properties"]["PanelControls"]
             fresh, keys, _, _, mode3 = _parse_grant(updated["value"])
-            if (not mode3 or fresh == nonce or key not in keys
+            # A turn after unlink can withdraw the next link grant.
+            unlinking = link and not expected
+            if (not mode3 or fresh == nonce or (key not in keys and not unlinking)
                     or updated.get("panel_socket") != prop.get("panel_socket")):
                 raise ValueError("missing fresh grant")
             if source:
                 confirmed = desktop_source_state(after, layout, args.input) == (expected, settings)
+            elif link:
+                confirmed = desktop_link_state(after, unlinking=unlinking) is expected
             else:
                 if desktop_mic(args.input, names) != desktop_mic(args.input, keys):
                     raise ValueError("input source changed")
@@ -508,9 +539,9 @@ def add_controls(sub):
                                      "MONO, ALT, talkback, Hi-Z, link and both stored 48V settings off, "
                                      "both gains at 10 to 47 dB and the other input on LINE. "
                                      "Desktop MIC gain (10 to 65 dB) requires an unlinked MIC input with "
-                                     "48V and Hi-Z off. Separate options enable gain alone or gain with "
-                                     "low cut, polarity and pad. Both default to off. "
-                                     "Physical pair link requires a bench grant with MON selected. "
+                                     "48V and Hi-Z off. Low cut and polarity may be granted with MIC gain "
+                                     "independently of pad. Desktop link requires matched rear LINE inputs "
+                                     "at 10 to 65 dB with 48V and Hi-Z off. Bench link requires MON selected. "
                                      "Either input number controls the same link.")
     inp.add_argument("input", type=int, choices=(1, 2))
     for control, options, value_help in (

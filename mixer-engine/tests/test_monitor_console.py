@@ -322,11 +322,12 @@ async def desktop(record, *, interrupted=False):
 
 
 async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
-                          source_switch=False, mic_controls=False, mic_gain=False):
+                          source_switch=False, mic_controls=False, mic_gain=False, preamp_edits=False):
     """Use the same panel and local socket as a session owner, without hardware."""
     async with running(runtime=True, bench=bench, bench_inputs=bench, managed=managed,
                        desktop3=desktop3, source_switch=source_switch,
-                       mic_controls=mic_controls, mic_gain=mic_gain) as (session, source, port):
+                       mic_controls=mic_controls, mic_gain=mic_gain,
+                       preamp_edits=preamp_edits) as (session, source, port):
         folder = session.path.parent
         script = folder / "controls.drive"
         lines = ["await text Input monitoring", "notext Hardware knob", "notext OFF", "notext MON >", "text MON UNMUTE",
@@ -409,6 +410,24 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 # A nonzero HP level withdraws only the two source grants.
                 "wheel @846,423 1 shift", "await hits panel- 15", "text -95.5 dB",
                 "click @86,290", "controls idle", "fill @86,290 17,22,28",
+            ]
+        elif preamp_edits:
+            line = dict(source.current, preamp_1_lowcut=False, preamp_1_phase=False,
+                        front_panel_focus="unset", front_panel_input=1)
+            source.applied = line.copy()
+            session.observer.refresh_panel()
+            lines += [
+                "await controls ready", "fill @88,354 54,65,77", "fill @308,354 54,65,77",
+                "click @88,354", "await controls ready", "fill @88,354 97,227,181",
+                "fill @308,354 97,227,181", "click @308,354", "await controls ready",
+                "fill @88,354 54,65,77", "fill @308,354 54,65,77", "echo unlinked",
+                # The physical source selector changes while the encoder stays on input 2.
+                "await fill @86,290 97,227,181", "await fill @180,386 17,22,28",
+                "await controls ready", "click @180,386", "controls idle",
+                "click @88,354", "controls idle",
+                "wheel @130,170 1", "await controls ready", "text 40 dB",
+                "click @85,386", "await controls ready", "fill @85,386 97,227,181",
+                "click @180,354", "await controls ready", "fill @180,354 97,227,181",
             ]
         elif desktop3:
             # The owner declines one stale edit and immediately grants
@@ -692,6 +711,11 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                     assert source.current["hp1_level_raw"] == 92
                     source.applied = dict(source.current, hp1_level_raw=68, hp1_level_tapered=monitor_hw_to_tapered(68))
                     session.observer.refresh_panel()
+                if preamp_edits:
+                    await asyncio.wait_for(gui.stdout.readuntil(b"unlinked\n"), 10)
+                    assert source.current == line
+                    source.applied = dict(line, preamp_0_micline=False)
+                    session.observer.refresh_panel()
                 if managed:
                     if not desktop3:
                         await asyncio.wait_for(gui.stdout.readuntil(b"silent\n"), 10)
@@ -768,6 +792,10 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 assert source.current["front_panel_focus"] == "monitor"
                 assert source.current["preamp_1_gain"] == 40
                 assert all(source.current[f"preamp_{i}_micline"] for i in range(2))
+            elif preamp_edits:
+                assert source.current == dict(line, preamp_0_micline=False, preamp_0_gain=40,
+                                              preamp_0_lowcut=True, preamp_0_phase=True)
+                assert not session.invalid
             elif desktop3:
                 assert source.state == (166, True) and source.direct == "input2" and not session.invalid
                 assert not source.current["monitor_dim"] and source.current["monitor_mono"]
@@ -813,6 +841,9 @@ class MonitorConsole(unittest.TestCase):
 
     def test_desktop_source_selection_on_each_channel(self):
         asyncio.run(runtime_console(desktop=True, bench=False, managed=True, desktop3=True, source_switch=True))
+
+    def test_desktop_stereo_line_link_and_independent_mic_edits(self):
+        asyncio.run(runtime_console(desktop=True, bench=False, managed=True, desktop3=True, preamp_edits=True))
 
     def test_normal_desktop_controls_at_actual_listening_levels(self):
         asyncio.run(runtime_console(desktop=True, bench=False, managed=True, desktop3=True))

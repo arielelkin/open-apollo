@@ -167,7 +167,7 @@ def device_config(observer, card, h5=False, controls=None):
     validate_panel(observer.last_panel, initial=True, desktop=desktop3, controls=controls if desktop3 else None)
     if desktop3:
         # Older mode 3 drivers can lack any of these independent opt-ins.
-        for option in ("source_switch", "mic_controls", "mic_gain"):
+        for option in ("source_switch", "mic_controls", "mic_gain", "preamp_edits"):
             try:
                 enabled = PARAMETER.with_name("mkii_" + option).read_bytes() in (b"Y", b"Y\n")
             except OSError:

@@ -225,6 +225,92 @@ def test_desktop3_gain_only_cli_roundtrip():
 
 
 @unprivileged
+def test_desktop3_non_relay_mic_edits_and_matched_line_link():
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=True, preamp_edits=True) as (
+                session, source, port):
+            session.write = Mock(wraps=source.write)
+
+            async def edit(n, op, value):
+                result = await cli(session, port, "--socket", session.path, str(n), op, value, verb="input")
+                assert result[0] == 0, result
+                assert not session.invalid
+
+            line = dict(source.current, preamp_0_gain=65, preamp_1_gain=65, preamp_1_lowcut=False,
+                        preamp_1_phase=False, front_panel_focus="headphone", monitor_mute=False)
+            source.applied = line.copy()
+            session.observer.refresh_panel()
+            assert "link" in session.options
+            await edit(1, "link", "on")
+            assert source.current == dict(line, preamp_0_link=True, preamp_1_link=True)
+            assert not set(session.options).intersection(control.PREAMP_KEYS)
+            await edit(2, "link", "off")
+            assert source.current == line
+            for n in (1, 2):
+                p = f"preamp_{n-1}_"
+                for bad in ({"preamp_0_hiz": True}, {p+"gain": 64}, {p+"pad": True}, {p+"link": True},
+                            {p+"48v": True}, {p+"phase": True}, {p+"lowcut": True}, {p+"micline": False}):
+                    assert "link" not in control.desktop_options(dict(line, **bad), preamp_edits=True)
+                source.applied = dict(line, **{p+"micline": False})
+                session.observer.refresh_panel()
+                assert "link" not in session.options
+                for op in ("gain", "micpad", "micline"):
+                    assert f"{op}{n}" not in session.options
+                for op, value in (("gain", "35"), ("hpf", "on"), ("phase", "on")):
+                    await edit(n, op, value)
+                    change = session.write.call_args.args[0]
+                    assert change.mic and change.expected(line) is None
+                assert source.current == dict(line, **{p+"micline": False, p+"gain": 35,
+                                                        p+"lowcut": True, p+"phase": True})
+            assert session.write.call_count == 8
+    asyncio.run(run())
+
+
+@unprivileged
+def test_desktop3_unlink_accepts_independent_knob_turn_and_can_decline_a_stale_edit():
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=True, preamp_edits=True) as (
+                session, source, port):
+            source.applied = dict(source.current, preamp_0_gain=39, preamp_0_link=True, preamp_1_link=True,
+                                  preamp_1_lowcut=False, preamp_1_phase=False)
+            session.observer.refresh_panel()
+            def stale(change):
+                source.applied["preamp_1_gain"] = 38
+                raise OSError(errno.ESTALE, "panel moved")
+
+            session.write = Mock(side_effect=stale)
+            wire = f"{session.nonce} link 0\n".encode()
+            assert await request(session.path, wire) == b"declined " + wire
+            assert not session.invalid and session.write.call_count == 1
+            source.applied["preamp_1_gain"] = 39
+            await wait(lambda: "link" in session.options)
+
+            def unlink(change):
+                source.write(change)
+                source.applied["preamp_1_gain"] = 38
+
+            session.write = unlink
+            wire = f"{session.nonce} link 0\n".encode()
+            assert await request(session.path, wire) == b"applied " + wire
+            assert not session.invalid and "link" not in session.options
+            assert source.current["preamp_1_gain"] == 38
+            assert {"gain1", "gain2"}.issubset(session.options)
+
+            def link(change):
+                source.write(change)
+                source.applied.update(preamp_0_gain=40, preamp_1_gain=40)
+
+            source.applied["preamp_1_gain"] = 39
+            await wait(lambda: "link" in session.options)
+            session.write = link
+            wire = f"{session.nonce} link 1\n".encode()
+            assert await request(session.path, wire) == b"applied " + wire
+            assert not session.invalid and "link" in session.options
+            assert source.current["preamp_0_gain"] == source.current["preamp_1_gain"] == 40
+    asyncio.run(run())
+
+
+@unprivileged
 def test_desktop3_mic_cli_roundtrip():
     async def run():
         async with running(runtime=True, managed=True, desktop3=True, mic_controls=True) as (
