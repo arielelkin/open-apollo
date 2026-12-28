@@ -7,6 +7,7 @@ mod drive;
 mod frame;
 mod input;
 mod overlay;
+mod panel;
 mod plugin;
 mod popups;
 mod settings;
@@ -36,11 +37,16 @@ fn main() -> ExitCode {
         println!("{}", cli::USAGE);
         return ExitCode::SUCCESS;
     }
-    let Some(assets) = load_assets() else {
-        return ExitCode::from(2);
+    let assets = if args.panel {
+        panel::assets()
+    } else {
+        let Some(assets) = load_assets() else {
+            return ExitCode::from(2);
+        };
+        assets
     };
     let headless = args.render.is_some() || args.bench.is_some() || args.drive.is_some();
-    let settings = Settings::load();
+    let settings = if args.panel { Settings::default() } else { Settings::load() };
 
     // The window connects to the local engine unless told otherwise; headless modes use
     // preview data unless --engine/--mock is given.
@@ -49,6 +55,7 @@ fn main() -> ExitCode {
         .clone()
         .or_else(|| (!headless).then(cli::EngineAddr::local));
     let source = match (&args.mock, engine) {
+        (_, addr) if args.panel => ModelSource::Panel(addr.unwrap_or_else(cli::EngineAddr::local)),
         _ if args.preview => ModelSource::Preview,
         (Some(path), _) => ModelSource::Mock(path.clone()),
         (None, Some(addr)) => ModelSource::Engine {
@@ -66,17 +73,24 @@ fn main() -> ExitCode {
             eprintln!("uaconsole: {e}; showing preview data");
             source::preview("preview")
         });
-        if matches!(source, ModelSource::Engine { .. }) {
+        if matches!(source, ModelSource::Engine { .. } | ModelSource::Panel(_)) {
             // Headless frames from a live engine: wait (≤10 s) for the tree and first pushes.
             let deadline = Instant::now() + std::time::Duration::from_secs(10);
             while Instant::now() < deadline {
                 opened.model.pump();
-                if !opened.model.inputs().is_empty() {
+                if panel::observer(&*opened.model).is_some_and(|p| p.panel_live())
+                    || (!args.panel && !opened.model.inputs().is_empty()) {
                     std::thread::sleep(std::time::Duration::from_millis(500));
                     opened.model.pump();
-                    break;
+                    if !args.panel || panel::observer(&*opened.model).is_some_and(|p| p.panel_live()) {
+                        break;
+                    }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if args.panel && !panel::observer(&*opened.model).is_some_and(|p| p.panel_live()) {
+                eprintln!("uaconsole: timed out waiting for a live front panel");
+                return ExitCode::from(3);
             }
             eprintln!("engine: {} inputs, {} auxes", opened.model.inputs().len(), opened.model.auxes().len());
         }
@@ -142,6 +156,7 @@ fn load_assets() -> Option<Assets> {
         for c in Resources::candidates() {
             eprintln!("  {}", c.display());
         }
+        eprintln!("For a local panel observer, try uaconsole --panel --engine 127.0.0.1:PORT");
         return None;
     };
     let t = Instant::now();

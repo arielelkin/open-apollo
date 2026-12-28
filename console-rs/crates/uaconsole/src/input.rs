@@ -62,6 +62,21 @@ pub enum Command {
     Escape,
 }
 
+impl Command {
+    pub fn panel_shortcut(self) -> bool {
+        matches!(self, Self::Quit | Self::ToggleFullscreen | Self::ZoomReset |
+                 Self::ZoomIn | Self::ZoomOut | Self::ToggleViewMode | Self::ToggleStats)
+    }
+}
+
+#[test]
+fn panel_shortcuts_leave_mixer_layout_alone() {
+    assert!(Command::Quit.panel_shortcut());
+    assert!(Command::ToggleFullscreen.panel_shortcut());
+    assert!(!Command::ToggleCompact.panel_shortcut());
+    assert!(!Command::Escape.panel_shortcut());
+}
+
 /// Keyboard shortcuts. Characters are matched on the logical key (layout aware); the physical
 /// key is the fallback for layouts whose keys produce non-ASCII characters.
 pub fn shortcut(key: &Key, physical: PhysicalKey, mods: ModifiersState) -> Option<Command> {

@@ -138,6 +138,28 @@ impl SubscriptionPlan {
         let mut batches = Vec::new();
         let dev = format!("/devices/{}", topology.device);
 
+        // A panel observer sends a normal map for topology. Only its marked
+        // properties, identity, connection and heartbeat can change. Include
+        // null readings so a temporarily unavailable meter can come back.
+        if tree.panel_restricted(topology.device) {
+            let prefix = format!("{dev}/");
+            let mut paths = Vec::new();
+            for (path, _) in tree.properties() {
+                let local = path.strip_prefix(&prefix);
+                if local.is_none() && path.starts_with("/devices/") {
+                    continue;
+                }
+                if path == "/MeterPulse"
+                    || matches!(local, Some("PanelReadOnly" | "DeviceOnline" | "DeviceTypeID" | "DeviceName"))
+                    || tree.panel_reports(path)
+                {
+                    paths.push(format!("{path}/value"));
+                }
+            }
+            paths.sort_unstable();
+            return Self { batches: vec![Batch { label: "panel".into(), paths }] };
+        }
+
         // Every input node (right legs and inactive inputs too: pairing and activity change live).
         for n in tree.indices(&format!("{dev}/inputs")) {
             let base = format!("{dev}/inputs/{n}");

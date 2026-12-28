@@ -23,6 +23,9 @@ pub struct Frame {
 
 /// The window layout `build_window_with` will produce for `view`, without building it.
 pub fn layout_for(model: &dyn MixerModel, view: &ViewState) -> WindowLayout {
+    if crate::panel::observer(model).is_some() {
+        return crate::panel::layout();
+    }
     WindowLayout::for_model(model, view)
 }
 
@@ -44,8 +47,14 @@ pub fn build_frame(
     hud: Option<Hud>,
 ) -> Frame {
     let mut ui = Ui::new(assets);
-    let layout = build_window_with(&mut ui, model, view);
-    overlays.build(&mut ui, area);
+    let layout = if let Some(observer) = crate::panel::observer(model) {
+        crate::panel::draw(&mut ui, observer);
+        crate::panel::layout()
+    } else {
+        let layout = build_window_with(&mut ui, model, view);
+        overlays.build(&mut ui, area);
+        layout
+    };
     if let Some(hud) = hud {
         draw_hud(&mut ui, hud, area);
     }

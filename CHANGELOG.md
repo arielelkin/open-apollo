@@ -60,6 +60,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Optional [48 kHz PipeWire transport](mixer-engine/audio/README.md)
   for a supervised Twin MkII DUO session. Building this helper alone
   leaves desktop devices, routes and defaults unchanged.
+- Console's optional [read-only panel](console-rs/README.md#optional-read-only-twin-panel)
+  displays the two Twin MkII DUO inputs, MON and headphone levels using
+  shared meter readings and no UA artwork.
 
 ### Changed
 - Plug-in mapper: a map's latency is what the plug-in reports at mapping time (UA's host asks

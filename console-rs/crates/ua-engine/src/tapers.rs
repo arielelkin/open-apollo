@@ -172,6 +172,11 @@ pub fn format_monitor_db(db: f64) -> String {
     format!("{:.1} dB", v as f64)
 }
 
+/// The headphone encoder reports its minimum, not a mute state.
+pub fn format_headphone_db(db: f64) -> String {
+    if db <= monitor::MIN_DB { "MIN".into() } else { format_monitor_db(db) }
+}
+
 // The engine's 361-point fader sweep (index i → dB at t = i/360), from open-apollo
 // `mixer-engine/hardware.py` (captured on an Apollo x4 over 4710).
 const FADER_LUT: [f64; 361] = [

@@ -10,6 +10,7 @@ pub const USAGE: &str = "\
 uaconsole — a native UAD Console for open-apollo
 
 usage:
+  uaconsole --panel [--engine 127.0.0.1:PORT]           live front panel without Console artwork
   uaconsole [--compact] [--fit|--1to1] [--engine host[:port]] [--mock snapshot.json]
             [--preview] [--writes] [--live-meters] [--stats] [--open-plugin STRIP:SLOT]
             [--open SHEET] [--view SPEC]
@@ -108,6 +109,7 @@ pub struct Args {
     /// Window size in points for `--render` (Console lays out to its window).
     pub size: Option<(f32, f32)>,
     pub compact: bool,
+    pub panel: bool,
     pub view: Option<ViewMode>,
     pub engine: Option<EngineAddr>,
     pub mock: Option<PathBuf>,
@@ -156,6 +158,7 @@ impl Args {
         while let Some(a) = it.next() {
             let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
             match a.as_str() {
+                "--panel" => out.panel = true,
                 "--render" => out.render = Some(value("--render")?.into()),
                 "--drive" => out.drive = Some(PathBuf::from(value("--drive")?)),
                 "--bench" => {
@@ -219,6 +222,17 @@ impl Args {
         }
         if out.engine.is_some() && out.mock.is_some() {
             return Err("--engine and --mock are exclusive".into());
+        }
+        if out.panel {
+            if out.engine.as_ref().is_some_and(|a| a.host != "127.0.0.1" || a.port == 0) {
+                return Err("--panel requires a local observer at 127.0.0.1:PORT".into());
+            }
+            if out.mock.is_some() || out.preview || out.writes || out.compact || out.open_plugin.is_some()
+                || out.open.is_some() || out.view_spec.is_some() || out.menu.is_some() || out.menu_bar
+                || out.screen.is_some() || !out.window_pos.is_empty()
+            {
+                return Err("--panel uses live readback only and has its own layout".into());
+            }
         }
         Ok(out)
     }
@@ -297,6 +311,15 @@ mod tests {
             .to_string(),
             "[::1]:9"
         );
+    }
+
+    #[test]
+    fn panel() {
+        assert!(parse("--panel --engine 127.0.0.1:14710 --drive test").unwrap().panel);
+        for conflict in ["--writes", "--preview", "--mock file", "--engine studio:4710",
+                         "--engine 127.0.0.1:0", "--compact", "--open settings"] {
+            assert!(parse(&format!("--panel {conflict}")).is_err());
+        }
     }
 
     #[test]

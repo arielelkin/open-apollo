@@ -34,13 +34,14 @@ mod slots;
 mod surfaces;
 mod midi;
 mod correction;
+mod panel;
 
 pub use slots::{SlotInfo, SlotSource};
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rack::geometry::StripKind;
 use rack::model::{
@@ -62,10 +63,24 @@ pub const INSERT_SLOTS: usize = 4;
 /// `Control::Insert` index rack uses for the Unison slot.
 pub const UNISON_SLOT: u8 = 255;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelMode {
+    Normal,
+    Live,
+    Offline,
+    // A normal engine replaced the observer. Require an explicit WRITES
+    // action before sending anything to a possibly different device.
+    EngineChanged,
+}
+
+const PANEL_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// `rack::MixerModel` backed by the engine.
 pub struct EngineMixer {
     store: Store,
     live_meters: bool,
+    panel: PanelMode,
+    panel_only: bool,
     taps: Vec<ControlId>,
     /// Plug-in name copied with the COPY modifier / insert menu, pasted into an empty slot.
     clipboard: Option<String>,
@@ -95,6 +110,8 @@ impl EngineMixer {
         EngineMixer {
             store,
             live_meters: true,
+            panel: PanelMode::Normal,
+            panel_only: false,
             taps: Vec::new(),
             clipboard: None,
             native_load_notice: None,
@@ -122,6 +139,37 @@ impl EngineMixer {
             },
             writes,
         )
+    }
+
+    /// Only accept a live panel observer. Never connect to a helper, load
+    /// user preferences or offer to enable engine writes on replacement.
+    pub fn connect_panel(endpoint: Endpoint) -> Self {
+        let mut store = Store::new();
+        store.connect(endpoint, Options {
+            allow_writes: false,
+            console_hello: false,
+            ..Options::default()
+        });
+        store.set_writes_enabled(false);
+        let mut mixer = Self::new(store);
+        mixer.panel_only = true;
+        mixer.panel = PanelMode::Offline;
+        mixer
+    }
+
+    pub fn panel_only(&self) -> bool {
+        self.panel_only
+    }
+
+    pub fn panel_live(&self) -> bool {
+        self.panel == PanelMode::Live
+            && self.store.status() == &ua_engine::Status::Live
+            && self.store.meters().last_panel_progress().is_some_and(|t| t.elapsed() < PANEL_TIMEOUT)
+    }
+
+    fn panel_offline(&self) -> bool {
+        // A heartbeat can expire between pumping the store and rendering.
+        self.panel == PanelMode::Offline || (self.panel == PanelMode::Live && !self.panel_live())
     }
 
     /// Like [`EngineMixer::connect`] with explicit connection options; `writes` opens the writer
@@ -158,7 +206,36 @@ impl EngineMixer {
     pub fn pump(&mut self) -> bool {
         self.frame_time.set(Some(self.meter_epoch.elapsed().as_secs_f64()));
         let engine = self.store.drain();
+        let previous = self.panel;
+        if self.store.tree().panel_restricted(0) {
+            // A wedged observer can leave its TCP connection open indefinitely.
+            self.panel = if self.store.status() == &ua_engine::Status::Live
+                && self.store.tree().is_panel(0)
+                && matches!(self.store.value("/devices/0/DeviceOnline"), Some(Value::Bool(true)))
+                && self.panel_ready()
+                && self.store.meters().last_panel_progress().is_some_and(|t| t.elapsed() < PANEL_TIMEOUT)
+            {
+                PanelMode::Live
+            } else {
+                PanelMode::Offline
+            };
+        } else if self.panel_only {
+            self.panel = PanelMode::Offline;
+        } else if previous != PanelMode::Normal {
+            self.panel = PanelMode::EngineChanged;
+        }
+        if previous != self.panel { self.ballistics.get_mut().clear(); }
         let helper = self.helper.as_mut().is_some_and(|h| h.drain());
+        if self.panel != PanelMode::Normal {
+            if previous == PanelMode::Normal {
+                // Discard pending replies and timers from the previous engine.
+                self.midi = midi::MidiState::default();
+                self.correction = correction::CorrectionState::default();
+            }
+            // The Store and the socket have independently configurable gates.
+            self.store.set_engine_writes(false);
+            return engine || helper || previous != self.panel;
+        }
         let midi = self.poll_midi();
         let correction = self.poll_correction();
         engine || helper || midi || correction
@@ -178,7 +255,14 @@ impl EngineMixer {
     /// When [`EngineMixer::pump`] next has timed work (to schedule a wake-up).
     pub fn next_deadline(&self) -> Option<Instant> {
         let helper = self.helper.as_ref().and_then(|h| h.next_deadline());
-        self.store.next_deadline().into_iter().chain(helper).chain(self.midi_deadline()).chain(self.correction_deadline()).min()
+        // A stalled TCP connection may never send another frame to wake us.
+        let expiry = if self.panel == PanelMode::Live {
+            self.store.meters().last_panel_progress().map(|t| t + PANEL_TIMEOUT)
+        } else {
+            None
+        };
+        self.store.next_deadline().into_iter().chain(helper).chain(expiry)
+            .chain(self.midi_deadline()).chain(self.correction_deadline()).min()
     }
 
     /// Moves on every meter push: redraw meters when it changes.
@@ -240,6 +324,10 @@ impl EngineMixer {
         self.store.value(path).and_then(Value::as_f64)
     }
 
+    fn panel_locked(&self) -> bool {
+        self.panel != PanelMode::Normal || self.store.tree().panel_restricted(0)
+    }
+
     fn bool_at(&self, path: &str) -> Option<bool> {
         self.store.value(path).and_then(Value::as_bool)
     }
@@ -293,8 +381,22 @@ impl EngineMixer {
     }
 
     fn frame(&self, meters: &[MeterPaths]) -> MeterFrame {
-        if !self.live_meters || meters.is_empty() {
+        if !self.live_meters || meters.is_empty() || self.panel_offline() {
             return MeterFrame::default();
+        }
+        if self.panel == PanelMode::Live {
+            // The observer owns its peak and clip holds.
+            use rack::scales::meter_fraction;
+            let l = self.panel_meter(&meters[0]);
+            let rr = meters.get(1).map(|p| self.panel_meter(p)).unwrap_or(l);
+            return MeterFrame {
+                left: meter_fraction(l.level_db as f64),
+                right: meter_fraction(rr.level_db as f64),
+                peak_left: meter_fraction(l.peak_db as f64),
+                peak_right: meter_fraction(rr.peak_db as f64),
+                clip_left: l.clip,
+                clip_right: rr.clip,
+            };
         }
         let keys: Vec<&str> = meters.iter().map(|m| m.base.as_str()).collect();
         let r = self.store.meters().readings(&keys);
@@ -380,6 +482,16 @@ impl MixerModel for EngineMixer {
     }
 
     fn session_name(&self) -> String {
+        if self.panel == PanelMode::EngineChanged {
+            return "Engine changed · Read-only · Settings → WRITES".into();
+        }
+        if self.store.tree().panel_restricted(0) {
+            if self.panel_offline() {
+                return "Read-only panel · Disconnected".into();
+            }
+            let hp = self.panel_headphone_db().map_or_else(|| "—".into(), tapers::format_headphone_db);
+            return format!("Read-only panel · HP {hp} · Mix unavailable");
+        }
         // Console's name for the `/Session` value (`- New Session -` when never saved).
         let name = match self.str_at("/Session") {
             Some(v) => ua_engine::session::display_name(v),
@@ -519,8 +631,12 @@ impl MixerModel for EngineMixer {
     }
 
     fn preamp(&self, strip: &StripInfo) -> Option<PreampState> {
+        if self.panel_offline() {
+            return None;
+        }
         let s = self.input(&strip.id)?;
         let p = s.preamp.as_ref()?;
+        if self.panel == PanelMode::Live { return self.panel_preamp(s); }
         let io = self.io_type(s);
         let gain_text = match self.str_at(&p.custom_display_text()) {
             Some(custom) if custom.chars().any(|c| c.is_ascii_digit()) => custom.to_owned(),
@@ -542,15 +658,7 @@ impl MixerModel for EngineMixer {
         let input_led = match &s.preamp_meter {
             Some(key) if self.live_meters => {
                 let db = self.store.meters().reading(key).level_db;
-                if db > -1.0 {
-                    1.0
-                } else if db > -12.0 {
-                    0.67
-                } else if db > -40.0 {
-                    0.34
-                } else {
-                    0.0
-                }
+                preamp_led(db)
             }
             _ => 0.0,
         };
@@ -633,6 +741,9 @@ impl MixerModel for EngineMixer {
     }
 
     fn monitor(&self) -> MonitorState {
+        if self.panel_offline() {
+            return MonitorState { level: 0.0, readout: String::new(), mono: false, mute: false };
+        }
         let Some(m) = &self.store.topology().monitor else {
             return MonitorState {
                 level: 0.0,
@@ -655,7 +766,16 @@ impl MixerModel for EngineMixer {
 
     fn monitor_meters(&self) -> MeterFrame {
         match &self.store.topology().monitor {
-            Some(m) => self.frame(&m.meters.clone()),
+            Some(m) => {
+                let mut frame = self.frame(&m.meters);
+                if self.panel == PanelMode::Live && m.meters.len() == 1 {
+                    // MON is stereo. An absent lane cannot mirror the other one.
+                    frame.right = 0.0;
+                    frame.peak_right = 0.0;
+                    frame.clip_right = false;
+                }
+                frame
+            }
             None => MeterFrame::default(),
         }
     }
@@ -739,6 +859,7 @@ impl MixerModel for EngineMixer {
     }
 
     fn monitor_options(&self) -> MonitorOptions {
+        if self.panel_offline() { return MonitorOptions::default(); }
         self.surface_monitor_options()
     }
 
@@ -751,6 +872,9 @@ impl MixerModel for EngineMixer {
     }
 
     fn set_text(&mut self, id: &ControlId, text: &str) {
+        if self.panel_locked() {
+            return;
+        }
         if let Control::SettingEdit(k) = &id.control {
             return self.apply_setting(k, &rack::settings::SettingOp::Text(text.to_string()));
         }
@@ -780,7 +904,9 @@ impl MixerModel for EngineMixer {
     }
 
     fn apply_setting_writes(&mut self, writes: Vec<rack::settings::Write>) {
-        self.write_settings(writes);
+        if !self.panel_locked() {
+            self.write_settings(writes);
+        }
     }
 
     fn strip_menu_state(&self, s: &StripInfo) -> rack::menu::StripMenuState {
@@ -796,7 +922,7 @@ impl MixerModel for EngineMixer {
             .map(|t| rack::model::DeviceInfo {
                 index: t.device,
                 name: t.device_name.clone().unwrap_or_default(),
-                online: t.device_online,
+                online: t.device_online && self.panel != PanelMode::Offline,
             })
             .collect()
     }
@@ -815,16 +941,33 @@ impl MixerModel for EngineMixer {
     }
 
     fn set_background(&mut self, background: bool) {
-        self.store.set_sleep(background);
+        if !self.panel_locked() {
+            self.store.set_sleep(background);
+        }
     }
 
     /// Console posts `SaveLastUsedSession` when it quits; through the session command path, so
     /// a read-only run sends nothing.
     fn quit(&mut self) {
-        self.session_command(&ua_engine::SessionCommand::SaveLastUsed);
+        if !self.panel_locked() {
+            self.session_command(&ua_engine::SessionCommand::SaveLastUsed);
+        }
     }
 
     fn apply(&mut self, action: &Action) {
+        // A read-only probe has no mix to edit. Avoid a local echo of
+        // changes that would leave the panel showing a fictitious state.
+        if self.panel_locked() {
+            if self.panel == PanelMode::EngineChanged
+                && self.store.status() == &ua_engine::Status::Live
+                && !self.store.tree().panel_restricted(0)
+                && matches!(action, Action::Toggle(id) if id.control == Control::WritesEnabled)
+            {
+                self.store.set_engine_writes(true);
+                self.panel = PanelMode::Normal;
+            }
+            return;
+        }
         // A double-click reset: the same control → path mapping as a drag, written as Console's
         // `set <prop>/value "default"` (MAP.md: CMxNtwk_Server::setObjectValue).
         if let Action::Reset(id, v) = action {
@@ -930,6 +1073,13 @@ impl MixerModel for EngineMixer {
             }
         }
     }
+}
+
+fn preamp_led(db: f32) -> f64 {
+    if db > -1.0 { 1.0 }
+    else if db > -12.0 { 0.67 }
+    else if db > -40.0 { 0.34 }
+    else { 0.0 }
 }
 
 /// The engine runs on this computer (`127.0.0.1`, `localhost`, `::1`).

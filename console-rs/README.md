@@ -11,6 +11,29 @@ protocol UA's own Mixer Engine speaks.
 The console uses UA's art, but **open-apollo does not ship it**. uaconsole reads the art at
 run time from your own UAD Console install. See [Where the art comes from](#where-the-art-comes-from).
 
+## Optional read-only Twin panel
+
+Start the local [Twin MkII DUO observer](../mixer-engine/PANEL.md) first.
+For an isolated 48 kHz duplex session, run this from the repository root.
+
+```sh
+cargo run --locked --manifest-path console-rs/Cargo.toml -p uaconsole -- --panel --engine 127.0.0.1:4710
+```
+
+This view uses Console's existing mixer model and renderer without loading
+the full mixer's artwork or saved preferences. It accepts a loopback observer
+only and rejects `--writes`. The two physical preamps stay separate even
+when linked. Each input shows its own monitoring state independently of
+MON mute. A dash in a switch row means the reading is unavailable or
+changing. The display shows both input meters and the MON pair in dBFS.
+A dash can mean a missing reading or a signal at the meter floor. HP has
+a level only. Its minimum setting reads `MIN`, independent of MON mute.
+Digital meters cannot verify analog output levels.
+
+The window shows Disconnected until the observer's heartbeat advances and MON
+readback is complete. It hides the readings on disconnect or after two seconds
+without progress. The ordinary Console launch and artwork setup remain available.
+
 ## Install
 
 ### From source (any distribution)

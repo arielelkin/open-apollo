@@ -65,7 +65,8 @@ impl Changes<'_> {
 }
 
 /// Properties whose change alters the strip layout.
-const STRUCTURAL: [&str; 12] = [
+const STRUCTURAL: [&str; 13] = [
+    "PanelReadOnly",
     "Stereo",
     "Active",
     "IOType",

@@ -15,6 +15,8 @@ pub enum ModelSource {
     Mock(PathBuf),
     /// A live UA Mixer Engine (open-apollo daemon or UA's). Read-only unless `writes`.
     Engine { addr: EngineAddr, writes: bool },
+    /// Require the loopback daemon's panel readback, without a helper.
+    Panel(EngineAddr),
 }
 
 pub struct OpenedModel {
@@ -29,6 +31,13 @@ impl ModelSource {
     /// Opens the model. Callers fall back to [`ModelSource::Preview`] on error.
     pub fn open(&self) -> Result<OpenedModel, String> {
         Ok(match self {
+            ModelSource::Panel(addr) => OpenedModel {
+                model: Box::new(engine_model::EngineMixer::connect_panel(
+                    ua_engine::Endpoint::new(addr.host.clone(), addr.port),
+                )),
+                live_meters: true,
+                label: format!("Front panel · {addr}"),
+            },
             ModelSource::Preview => preview("preview"),
             ModelSource::Mock(path) => OpenedModel {
                 model: Box::new(engine_model::EngineMixer::from_snapshot(path).map_err(|e| e.to_string())?),

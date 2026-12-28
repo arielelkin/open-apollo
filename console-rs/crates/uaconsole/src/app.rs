@@ -202,7 +202,7 @@ impl App {
             eprintln!("uaconsole: {e}; showing preview data");
             crate::source::preview("preview")
         });
-        let mut overlays = OverlayStack::new(Box::new(crate::plugin::PluginUiHook::new(&assets.images)));
+        let mut overlays = crate::panel::overlays(&assets, &*model);
         let mut pending_open = None;
         if let Some((strip, slot)) = &opts.open_plugin {
             if !overlays.on_open_plugin(strip, *slot, &*model) {
@@ -884,6 +884,9 @@ impl App {
     /// Persists zoom, view mode, compact, the mixer's view state and the engine when they changed.
     fn save_settings(&mut self) {
         self.save_at = None;
+        if matches!(self.source, ModelSource::Panel(_)) {
+            return;
+        }
         let mut next = self.current_settings();
         if let ModelSource::Engine { addr, .. } = &self.source {
             next.engine = Some(addr.clone());
@@ -1209,7 +1212,7 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // Changed view state is written once it has been still for SAVE_DELAY.
         let now = Instant::now();
-        if self.current_settings().mixer == self.settings.mixer {
+        if matches!(self.source, ModelSource::Panel(_)) || self.current_settings().mixer == self.settings.mixer {
             self.save_at = None;
         } else if self.save_at.is_some_and(|t| now >= t) {
             self.save_settings();
@@ -1383,6 +1386,14 @@ impl App {
                 is_synthetic: false,
                 ..
             } if event.state == ElementState::Pressed => {
+                if matches!(self.source, ModelSource::Panel(_)) {
+                    if let Some(cmd) = shortcut(&event.logical_key, event.physical_key, self.mods)
+                        .filter(|cmd| cmd.panel_shortcut())
+                    {
+                        self.command(cmd, event.repeat, event_loop);
+                    }
+                    return;
+                }
                 if self.text_key(&event) {
                     return;
                 }

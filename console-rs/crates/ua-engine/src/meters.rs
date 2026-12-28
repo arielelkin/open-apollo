@@ -135,6 +135,8 @@ pub struct MeterStats {
 struct PulseTiming {
     last: Option<Instant>,
     intervals: VecDeque<f64>,
+    panel_tick: Option<i64>,
+    panel_advanced: Option<Instant>,
 }
 
 /// Thread-safe store of meter values (`Send + Sync`).
@@ -233,6 +235,23 @@ impl MeterStore {
                 }
             }
             t.last = Some(now);
+            // The first subscribe response can be cached. Only a strictly
+            // increasing integer after that proves the observer is running.
+            if let Value::Number(n) = value
+                && *n > 0.0 && *n < 9.0e15 && n.fract() == 0.0
+            {
+                let tick = *n as i64;
+                if let Some(previous) = t.panel_tick.replace(tick) {
+                    if tick > previous {
+                        t.panel_advanced = Some(now);
+                    } else if tick < previous {
+                        t.panel_advanced = None;
+                    }
+                }
+            } else {
+                t.panel_tick = None;
+                t.panel_advanced = None;
+            }
             return true;
         }
         let slot = self.slot(key);
@@ -246,6 +265,11 @@ impl MeterStore {
 
     /// Seeds meters from a tree (initial values; does not count as pushes).
     pub fn seed(&self, tree: &Tree) {
+        {
+            let mut t = self.timing.lock().unwrap_or_else(|e| e.into_inner());
+            t.panel_tick = None;
+            t.panel_advanced = None;
+        }
         for (path, prop) in tree.properties() {
             let Some((key, mp)) = Self::meter_key(path) else {
                 continue;
@@ -286,6 +310,11 @@ impl MeterStore {
     /// A lock-free reader for `key` (the slot is created if the meter has not been seen yet).
     pub fn handle(&self, key: &str) -> MeterHandle {
         MeterHandle(self.slot(key))
+    }
+
+    /// Arrival time of the last advancing observer tick since the tree loaded.
+    pub fn last_panel_progress(&self) -> Option<Instant> {
+        self.timing.lock().unwrap_or_else(|e| e.into_inner()).panel_advanced
     }
 
     /// Latest `/MeterPulse` counter.
@@ -347,4 +376,28 @@ impl MeterStore {
             .clear();
         self.generation.fetch_add(1, Relaxed);
     }
+}
+
+#[test]
+fn panel_heartbeat_requires_progress_after_tree_replacement() {
+    let store = MeterStore::new();
+    let tick = |n| {
+        store.ingest("/MeterPulse/value", &Value::Number(n));
+        store.last_panel_progress()
+    };
+    assert_eq!(tick(10.0), None);
+    assert_eq!(tick(10.0), None);
+    let progress = tick(11.0);
+    assert!(progress.is_some());
+    assert_eq!(tick(11.0), progress);
+    store.seed(&Tree::new());
+    assert_eq!(store.last_panel_progress(), None);
+    assert_eq!(tick(12.0), None);
+    assert!(tick(13.0).is_some());
+    assert_eq!(tick(1.0), None);
+    assert_eq!(tick(1.5), None);
+    assert_eq!(tick(2.0), None);
+    assert!(tick(3.0).is_some());
+    store.ingest("/MeterPulse", &Value::Null);
+    assert_eq!(store.last_panel_progress(), None);
 }

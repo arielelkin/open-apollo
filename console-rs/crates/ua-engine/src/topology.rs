@@ -26,6 +26,16 @@ impl MeterPaths {
     pub fn new(base: impl Into<String>) -> MeterPaths {
         MeterPaths { base: base.into() }
     }
+
+    /// Physical meter lanes in the observer's display order. A spare
+    /// descriptor slot must not take the place of a reported lane.
+    pub fn reported<'a>(tree: &'a Tree, base: &str) -> impl Iterator<Item = Self> + 'a {
+        let meters = format!("{base}/meters");
+        tree.children(&meters).iter()
+            .map(move |k| Self::new(format!("{meters}/{k}")))
+            .filter(|lane| tree.panel_reports(&lane.level()))
+    }
+
     pub fn level(&self) -> String {
         format!("{}/MeterLevel", self.base)
     }
@@ -671,7 +681,7 @@ pub struct Topology {
     pub device_name: Option<String>,
     pub device_online: bool,
     pub cascade_order: i64,
-    /// Every input strip (pairs folded), visible or not, excluding the talkback mic.
+    /// Every input strip (pairs folded except physical panel preamps), visible or not, excluding the talkback mic.
     pub all_inputs: Vec<InputStrip>,
     /// The input strips Console shows, in order (the visible subset of `all_inputs`).
     pub inputs: Vec<InputStrip>,
@@ -706,28 +716,32 @@ impl Topology {
             })
             .unwrap_or(4)
             .max(0) as usize;
+        let panel = tree.is_panel(device);
         let bld = Builder {
             tree,
             cue_bus_count: cue_count,
+            panel,
         };
 
-        // Inputs, folding stereo pairs into the left (even) input.
+        // The panel observer reports each preamp's own link bit, meter and
+        // direct send, even while linked or while the two bits disagree.
+        let fold_pair = |left: usize| {
+            let base = format!("{dev}/inputs/{left}");
+            b(tree, &format!("{base}/Stereo")) == Some(true)
+                && !(panel && tree.has_node(&format!("{base}/preamps/0")))
+        };
         let mut inputs = Vec::new();
         let mut talkback_strip = None;
         let indices = tree.indices(&format!("{dev}/inputs"));
         let has = |n: usize| indices.contains(&n);
         for &n in &indices {
             let base = format!("{dev}/inputs/{n}");
-            let stereo = b(tree, &format!("{base}/Stereo")).unwrap_or(false);
             // The right leg of a pair: its left input is linked, whatever its own `Stereo` says
             // (UA links both; a daemon may push the leader's flag first or alone).
-            if n % 2 == 1
-                && has(n - 1)
-                && b(tree, &format!("{dev}/inputs/{}/Stereo", n - 1)).unwrap_or(false)
-            {
+            if n % 2 == 1 && has(n - 1) && fold_pair(n - 1) {
                 continue;
             }
-            let right = (stereo && n % 2 == 0 && has(n + 1)).then_some(n + 1);
+            let right = (n % 2 == 0 && has(n + 1) && fold_pair(n)).then_some(n + 1);
             let strip = bld.input(device, n, base, right);
             if strip.kind == InputKind::Talkback {
                 talkback_strip = Some(strip);
@@ -763,7 +777,11 @@ impl Topology {
             let io = s(tree, &format!("{base}/IOType")).unwrap_or_default();
             let name = s(tree, &format!("{base}/Name")).unwrap_or_else(|| format!("OUT {}", n + 1));
             let level_path = format!("{base}/CRMonitorLevelTapered");
-            let has_level = tree.has_property(&level_path);
+            let has_level = if panel {
+                tree.panel_reports(&level_path)
+            } else {
+                tree.has_property(&level_path)
+            };
             if io == "Headphone" || (io.is_empty() && name.starts_with("HP")) {
                 hps.push(HeadphoneOutput {
                     index: n,
@@ -852,6 +870,7 @@ impl Topology {
 struct Builder<'a> {
     tree: &'a Tree,
     cue_bus_count: usize,
+    panel: bool,
 }
 
 impl Builder<'_> {
@@ -863,7 +882,11 @@ impl Builder<'_> {
         let io_meta = tree.meta(&format!("{base}/IOType"));
         let preamp_base = format!("{base}/preamps/0");
         let preamp = tree.has_node(&preamp_base).then(|| PreampPaths {
-            has_hi_z: tree.has_property(&format!("{preamp_base}/HiZ")),
+            has_hi_z: if self.panel {
+                tree.panel_reports(&format!("{preamp_base}/HiZ"))
+            } else {
+                tree.has_property(&format!("{preamp_base}/HiZ"))
+            },
             phantom_enabled: tree
                 .meta(&format!("{preamp_base}/48V"))
                 .and_then(|m| m.enabled)
@@ -969,9 +992,13 @@ impl Builder<'_> {
     }
 
     fn meters(&self, base: &str, stereo: bool) -> Vec<MeterPaths> {
+        let count = if stereo { 2 } else { 1 };
+        if self.panel {
+            return MeterPaths::reported(self.tree, base).take(count).collect();
+        }
         let all = self.tree.children(&format!("{base}/meters"));
         all.iter()
-            .take(if stereo { 2 } else { 1 })
+            .take(count)
             .map(|k| MeterPaths::new(format!("{base}/meters/{k}")))
             .collect()
     }
