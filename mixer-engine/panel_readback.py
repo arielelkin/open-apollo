@@ -51,6 +51,12 @@ def decode(text):
             raise ValueError("unverified output level")
         result[name + "_level_raw"] = value
         result[name + "_level_tapered"] = monitor_hw_to_tapered(value)
+    # Desktop drivers can report rb[0], rb[2], rb[3], rb[6]. The displayed
+    # gain clamps reserved GainC codes 57..63 to the same 65 dB as code 56.
+    samples = re.findall(r"^[ \t]*panel[ \t]+sample_ns\b.*$", text, re.M)
+    sample = len(samples) == 1 and re.fullmatch(
+        r"panel sample_ns [0-9]+ words [0-9a-f]{8} [0-9a-f]{8} ([0-9a-f]{8}) [0-9a-f]{8}", samples[0])
+    gain_word = int(sample[1], 16) if sample else 0
     for i in range(2):
         line, phantom, gain, hiz = fields(
             rf"input[ \t]+{i+1}", r"line ([01]) phantom ([01]) gain (\d+) hiz1 ([01])")
@@ -63,6 +69,8 @@ def decode(text):
             rf"switches[ \t]+{i+1}", "pad ([01]) lowcut ([01]) phase ([01]) link ([01])")
         prefix = f"preamp_{i}_"
         result[prefix + "gain"] = gain
+        if samples and not line and not 1 <= ((gain_word >> (6 * i)) & 0x3f) <= 56:
+            result[prefix + "invalid_mic_gain"] = True
         for key, value in (("micline", line), ("48v", phantom), ("pad", pad),
                            ("lowcut", lowcut), ("phase", phase), ("link", link)):
             result[prefix + key] = bool(value)

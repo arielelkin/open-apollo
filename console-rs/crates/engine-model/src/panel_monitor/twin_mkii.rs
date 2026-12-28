@@ -119,6 +119,16 @@ impl Grant<'_> {
     }
 }
 
+// A gain-only MIC permission and a normal gain share an operation.
+// Count them in the same slot so a contradictory offer fails in full.
+fn gain_alias(name: &str) -> Option<(&'static str, &'static str, usize)> {
+    match name {
+        "micgain1" => Some(("micgain1", "gain1", 0)),
+        "micgain2" => Some(("micgain2", "gain2", 1)),
+        _ => None,
+    }
+}
+
 fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'_>> {
     let (token, names) = text.split_once(' ')?;
     if token.len() != 32 || !token.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
@@ -132,6 +142,7 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
     let mut link = false;
     let mut mic_line = None;
     let mut mic_pad = None;
+    let mut gain_only = [false; 2];
     let mut line_inputs = false;
     let mut effects = false;
     let mut hp = false;
@@ -152,7 +163,12 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
             hp_max = Some(s.parse::<u8>().ok().filter(|n| *n <= 148)?);
             continue;
         }
-        let i = KEYS.iter().position(|(key, _)| *key == name)?;
+        let alias = gain_alias(name);
+        if let Some((_, _, channel)) = alias {
+            if !normal { return None; }
+            gain_only[channel] = true;
+        }
+        let i = KEYS.iter().position(|(key, _)| *key == alias.map_or(name, |a| a.1))?;
         let (key, kind) = KEYS[i];
         match kind {
             Level | Mute | Direct(_) | InputMonitoring(_) | InputMute(_) => (),
@@ -166,7 +182,7 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
         if seen & (1 << i) != 0 { return None; }
         seen |= 1 << i;
         if kind == wanted {
-            matched = Some(key);
+            matched = Some(alias.map_or(key, |a| a.0));
         }
     }
     if hp_max.is_some() && !hp { return None; }
@@ -176,9 +192,14 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
         // An eligible MIC offers its entire strip including PAD. A bare
         // gain/low-cut/phase grant still identifies LINE on older owners.
         let mut mic_edit = false;
-        if mic_pad.is_some() {
+        if mic_pad.is_some() || gain_only.contains(&true) {
             let has = |op| KEYS.iter().enumerate().any(|(n, &(_, k))| k == op && seen & (1 << n) != 0);
             for i in [0, 1] {
+                if gain_only[i] {
+                    if has(MicPad(i)) || has(LowCut(i)) || has(Phase(i)) { return None; }
+                    mic_edit |= wanted == Gain(i);
+                    continue;
+                }
                 if !has(MicPad(i)) { continue; }
                 let edits = [Gain(i), LowCut(i), Phase(i)];
                 if !edits.into_iter().all(has) { return None; }
@@ -285,6 +306,7 @@ impl PanelControl {
     /// authorize an action. Dispatch still compares the entire current id.
     pub fn from_id(id: &ControlId) -> Option<Self> {
         let (_, name) = id.strip.strip_prefix("panel-")?.split_once('-')?;
+        if let Some((_, _, channel)) = gain_alias(name) { return Some(Gain(channel)); }
         KEYS.iter().find_map(|&(key, kind)| (key == name).then_some(kind))
     }
 
@@ -687,6 +709,27 @@ mod tests {
                 let pos = tapers::preamp::tapered_from_db(f64::from(db));
                 assert_eq!(gain.target(Gain(0), 39, pos), Some(db));
             }
+        }
+    }
+
+    #[test]
+    fn desktop_gain_only_never_grants_a_relay_or_mixed_source() {
+        let token = "0123456789abcdef0123456789abcdef";
+        for (i, alias) in ["micgain1", "micgain2"].into_iter().enumerate() {
+            let other = 2 - i;
+            let msg = format!("{token} desktop3 level {alias} gain{other} hpf{other} phase{other}");
+            let mic = capability(&msg, Gain(i), true).unwrap();
+            assert!(mic.mic_edit && mic.key == alias);
+            let id = Gain(i).id(&mic, "monitor", 38);
+            assert_eq!(PanelControl::from_id(&id), Some(Gain(i)));
+            assert!(!capability(&msg, Gain(1 - i), true).unwrap().mic_edit);
+            for kind in [LowCut(i), Phase(i), MicPad(i), MicLine(i)] {
+                assert!(capability(&msg, kind, true).is_none());
+            }
+            for conflict in ["gain", "hpf", "phase", "micpad", "micgain"] {
+                assert!(capability(&format!("{msg} {conflict}{}", i + 1), Level, true).is_none());
+            }
+            assert!(capability(&format!("{token} level {alias}"), Level, false).is_none());
         }
     }
 

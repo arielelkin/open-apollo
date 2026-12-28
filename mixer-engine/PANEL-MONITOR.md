@@ -123,6 +123,13 @@ or `monitor.sock` with the foreground supervisor above. An explicit
 The default TCP port for all CLI commands is 4710. Specify `--port 4711`
 for a daemon on the former alternate client port.
 
+With the optional [MIC gain permission](../driver/twin-service/README.md#optional-mic-gain),
+`input 1 gain DB` uses the existing gain operation on MIC 1. The same
+applies to input 2. Selecting MON or HP on the front panel does not change
+which preamp the CLI addresses. The owner advertises `micgain1` or
+`micgain2` for gain only. Update Console and the CLI together with the
+owner before enabling the permission. Older clients reject unknown keys.
+
 ```sh
 python3 tools/oa-daemon-client.py panel --observer --meters
 python3 tools/oa-daemon-client.py monitor mute off

@@ -208,6 +208,33 @@ def test_ambiguous_optional_route_never_confirms_off():
     assert panel.decode(TEXT + extra)[1]["direct_monitor"] == "unknown"
 
 
+@pytest.mark.parametrize("i", [0, 1])
+def test_desktop_mic_gain_checks_unclamped_code_per_input(i):
+    from panel_control import Change, desktop_options
+
+    def row(word):
+        return f"panel sample_ns 47000000000 words 00000000 8001002b {word:08x} c0000040\n"
+
+    text = TEXT.replace("line 1", "line 0").replace("phantom 1", "phantom 0")
+    text = text.replace("gain 38", "gain 65").replace("gain 39", "gain 65")
+    original = panel.decode(text)[1]  # Older drivers omit the raw words.
+    options = desktop_options(original, mic_gain=True)
+    key = f"micgain{i+1}"
+    assert key in options
+    change = Change(key, 10, 41, 1, desktop3=True, mic=True)
+    for code in (0, 56, *range(57, 64)):
+        word = 0x1000f000 | (code << (6 * i)) | (56 << (6 * (1-i)))
+        values = panel.decode(text + row(word))[1]
+        assert values[f"preamp_{i}_gain"] == 65
+        assert desktop_options(values, mic_gain=True) == tuple(k for k in options if code == 56 or k != key)
+        assert bool(change.expected(values)) is (code == 56)
+        assert desktop_options(values, mic_controls=True) == desktop_options(original, mic_controls=True)
+    for bad in (row(0xe38) * 2, "panel sample_ns bad\n"):
+        assert desktop_options(panel.decode(text + bad)[1], mic_gain=True) == desktop_options(original)
+    line = TEXT.replace("gain 38", "gain 0").replace("gain 39", "gain 0")
+    assert panel.decode(line + row(0)) == panel.decode(line)
+
+
 def test_panel_console_and_cli(source, tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     monkeypatch.setattr(daemon, "HardwareBackend", lambda *a: pytest.fail("opened a device"))

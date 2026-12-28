@@ -849,9 +849,9 @@ def test_device_checks(tmp_path, monkeypatch):
     modes = tmp_path / "mkii_controls"
     legacy = SimpleNamespace(desktop3=False)
     normal = SimpleNamespace(desktop3=True, bench=False)
-    mic = tmp_path / "mkii_mic_controls"
-    switch = tmp_path / "mkii_source_switch"
-    switch.write_text("Y\n")
+    options = {name: tmp_path / ("mkii_" + name) for name in ("source_switch", "mic_controls", "mic_gain")}
+    for option in options.values():
+        option.write_text("Y\n")
     modes.write_text("1")
     assert audio.device_config(observer, 5) == config
     assert audio.device_config(observer, 5, controls=legacy) == config
@@ -867,27 +867,28 @@ def test_device_checks(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="mkii_controls"):
         audio.device_config(observer, 5, controls=legacy)
     assert audio.device_config(observer, 5, True, legacy) == config
-    assert not hasattr(legacy, "source_switch") and not hasattr(legacy, "mic_controls")
+    assert not any(hasattr(legacy, name) for name in options)
     with pytest.raises(ValueError, match="mkii_controls"):
         audio.device_config(observer, 5, controls=normal)
     modes.write_text("3")
     observer.last_panel.update(monitor_level_raw=192, monitor_mute=False, monitor_dim=True)
-    for option, name, other in ((switch, "source_switch", "mic_controls"),
-                                (mic, "mic_controls", "source_switch")):
+    for option in options.values():
+        option.unlink()
+    for name, option in options.items():
         for flag in (b"Y\n", b"N\n", b"y", b"1", b"Y Y", b" Y", b"Y\nN", b"\xff", b"Y"):
             option.write_bytes(flag)
             assert audio.device_config(observer, 5, controls=normal) == config
             assert getattr(normal, name) is (flag in (b"Y", b"Y\n"))
-            assert not getattr(normal, other)
+            assert not any(getattr(normal, other) for other in options if other != name)
         option.unlink()
-    mic.write_bytes(b"Y")
-    switch.write_bytes(b"Y")
+    for option in options.values():
+        option.write_bytes(b"Y")
     assert audio.device_config(observer, 5, controls=normal) == config
-    assert normal.source_switch and normal.mic_controls
-    switch.unlink()
-    mic.unlink()
+    assert all(getattr(normal, name) for name in options)
+    for option in options.values():
+        option.unlink()
     assert audio.device_config(observer, 5, controls=normal) == config
-    assert not normal.source_switch and not normal.mic_controls
+    assert not any(getattr(normal, name) for name in options)
     for controls in (None, legacy):
         with pytest.raises(ValueError, match="mkii_controls"):
             audio.device_config(observer, 5, controls=controls)

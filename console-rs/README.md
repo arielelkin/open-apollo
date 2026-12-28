@@ -108,9 +108,11 @@ Each eligible unlinked LINE input has separate gain (10–65 dB), low cut
 and polarity controls. On preamps with both sources, the filled **MIC**
 or **LINE** segment follows the device. Only the other segment accepts a
 click, and only with a [source change grant](../driver/TWIN-MKII.md#micline-selection).
-The separate [MIC option](../driver/TWIN-MKII.md#mic-preamp-controls) enables
-the same three controls on MIC, plus **Pad**. Both options are off by default
-pending completion of hardware verification. 48V, stereo link, talkback
+The [gain-only option](../driver/twin-service/README.md#optional-mic-gain)
+enables gain on an eligible input already set to MIC, even with MON or HP
+selected. The broader [MIC option](../driver/TWIN-MKII.md#mic-preamp-controls)
+also enables low cut, polarity and **Pad**. These options and source switching
+are off by default pending hardware verification. 48V, stereo link, talkback
 and speaker selection follow the device. Changing a setting during a drag
 can cancel the edit. Console never repeats a stale command.
 

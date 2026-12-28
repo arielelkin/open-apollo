@@ -46,7 +46,7 @@ def input_key(op, channel):
 MIX_KEYS = {input_key(op, n) for op in MIX for n in (1, 2)}
 KEYS = set(OUTPUTS) | MIX_KEYS | {input_key(op, n) for op in INPUTS for n in (1, 2)}
 LINE_KEYS = {input_key(op, n) for op in ("gain", "hpf", "phase") for n in (1, 2)}
-PREAMP_KEYS = LINE_KEYS | {"micpad1", "micpad2"}
+PREAMP_KEYS = LINE_KEYS | {"micpad1", "micpad2", "micgain1", "micgain2"}
 SOURCE_KEYS = {input_key("source", n) for n in (1, 2)}
 DESKTOP_KEYS = set(OUTPUTS) | MIX_KEYS | PREAMP_KEYS | SOURCE_KEYS | {"direct1", "direct2"}
 
@@ -63,12 +63,16 @@ def _parse_grant(value):
         return invalid
     if parts[1] == "desktop3":
         names = parts[2:]
-        if not names or len(set(names)) != len(names) or not set(names) <= DESKTOP_KEYS:
+        keys = set(names)
+        if not names or len(keys) != len(names) or not keys <= DESKTOP_KEYS:
             return invalid
         # A complete MIC group identifies the source for the shared
-        # gain, HPF and phase commands. Bare grants remain LINE only.
+        # commands. A dedicated MIC gain key is exclusive to that input.
         for n in (1, 2):
-            if f"micpad{n}" in names and not {f"gain{n}", f"hpf{n}", f"phase{n}"} <= set(names):
+            shared = {f"gain{n}", f"hpf{n}", f"phase{n}"}
+            if f"micpad{n}" in keys and not shared <= keys:
+                return invalid
+            if f"micgain{n}" in keys and not shared.isdisjoint(keys):
                 return invalid
         return parts[0], names, 0, {}, True
     names = []
@@ -108,6 +112,7 @@ def local_controls(value):
         labels[f"imute{n}"] = f"input {n} mute"
         labels[f"micline{n}"] = f"input {n} source"
         labels[f"micpad{n}"] = f"input {n} pad"
+        labels[f"micgain{n}"] = f"input {n} gain"
         labels[f"gain{n}"] = f"input {n} gain" + (f" (up to {line_max[n]} dB)" if line_max else "")
         labels[f"hpf{n}"] = f"input {n} hpf"
         labels[f"phase{n}"] = f"input {n} phase"
@@ -253,10 +258,14 @@ def monitor_mix(tree, channel):
     return mix
 
 
+def desktop_mic(channel, names):
+    return f"micgain{channel}" in names or f"micpad{channel}" in names
+
+
 def check_desktop_preamp(tree, channel, names):
     base = PAIR[channel - 1]
     pre = base + "/preamps/0/"
-    mic = f"micpad{channel}" in names
+    mic = desktop_mic(channel, names)
     source = "Mic" if mic else "Line"
     if (readback(tree, base + "/IOType") != source
             or any(readback(tree, p + "/Stereo") is not False for p in PAIR)
@@ -287,6 +296,8 @@ def panel_target(tree, args, hp_max=0, line_max=None, names=(), desktop3=False):
         raise ValueError("above -22 dB, only lowering MON or muting is available")
     if op in INPUTS:
         key = input_key(op, args.input)
+        if desktop3 and op == "gain" and f"micgain{args.input}" in names:
+            key = f"micgain{args.input}"
         # A missing MIC grant says nothing about the selected source.
         # Only check a relay or preamp's prerequisites if it is offered.
         if desktop3 and op != "direct" and key not in names:
@@ -390,8 +401,7 @@ def runtime_request(conn, tree, args, accept_offer, direct_label):
             if source:
                 confirmed = desktop_source_state(after, args.input) == (expected, settings)
             else:
-                marker = f"micpad{args.input}"
-                if (marker in names) != (marker in keys):
+                if desktop_mic(args.input, names) != desktop_mic(args.input, keys):
                     raise ValueError("input source changed")
                 check_desktop_preamp(after, args.input, keys)
                 value = readback(after, path.removesuffix("/value"))
@@ -484,8 +494,9 @@ def add_controls(sub):
                                      "grant, MON selected and muted at minimum, HP at minimum, sends, DIM, "
                                      "MONO, ALT, talkback, Hi-Z, link and both stored 48V settings off, "
                                      "both gains at 10 to 47 dB and the other input on LINE. "
-                                     "A separate desktop option (off by default) enables MIC gain, low cut, "
-                                     "polarity and pad on eligible unlinked MIC inputs with 48V off. "
+                                     "Desktop MIC gain (10 to 65 dB) requires an unlinked MIC input with "
+                                     "48V and Hi-Z off. Separate options enable gain alone or gain with "
+                                     "low cut, polarity and pad. Both default to off. "
                                      "Physical pair link requires a bench grant with MON selected. "
                                      "Either input number controls the same link.")
     inp.add_argument("input", type=int, choices=(1, 2))
