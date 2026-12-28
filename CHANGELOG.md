@@ -57,6 +57,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The [local mixer owner and CLI](mixer-engine/PANEL.md#optional-local-mixer)
   expose these operations over a private socket. The existing observer
   protocol stays read-only.
+- Optional [48 kHz PipeWire transport](mixer-engine/audio/README.md)
+  for a supervised Twin MkII DUO session. Building this helper alone
+  leaves desktop devices, routes and defaults unchanged.
 
 ### Changed
 - Plug-in mapper: a map's latency is what the plug-in reports at mapping time (UA's host asks
