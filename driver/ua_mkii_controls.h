@@ -41,7 +41,7 @@ static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value
 {
 	unsigned int ch = ua_mkii_input_channel(id);
 	const u32 *rb = ua->mixer_rb_data;
-	u32 param;
+	u32 param, ab, c;
 	int gain;
 
 	if (ua->audio.preamp[ch].custom || ua->audio.preamp[ch].unison_owned)
@@ -78,9 +78,11 @@ static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value
 		     (mkii_controls == 1 && value > ua->mkii_monitor.line_ceiling[ch]) ||
 		     abs((int)value - gain) != 1))
 			return -ERANGE;
-		if (ua_mkii_preamp_field(ua, batch, ch, UA_PREAMP_PARAM_GAIN_C, value - 9) ||
-		    ua_mkii_preamp_field(ua, batch + 1, ch, UA_PREAMP_PARAM_GAIN_A, value - 10) ||
-		    ua_mkii_preamp_field(ua, batch + 2, ch, UA_PREAMP_PARAM_GAIN_B, value - 10))
+		ab = ua_preamp_gain_ab(value);
+		c = ua_preamp_gain_c(value);
+		if (ua_mkii_preamp_field(ua, batch, ch, UA_PREAMP_PARAM_GAIN_C, c) ||
+		    ua_mkii_preamp_field(ua, batch + 1, ch, UA_PREAMP_PARAM_GAIN_A, ab) ||
+		    ua_mkii_preamp_field(ua, batch + 2, ch, UA_PREAMP_PARAM_GAIN_B, ab))
 			return -EINVAL;
 		return 3;
 	case UA_MKII_HPF1:
@@ -178,6 +180,8 @@ static int ua_mkii_control_batch(struct ua_device *ua, unsigned int id, u32 valu
 				 struct ua_mkii_setting *batch)
 {
 	int direct = ua_strips_mkii_monitor(ua);
+	u32 param, raw = value;
+	unsigned int ch = 0;
 	int ret;
 
 	if (direct < 0 || UA_RB_MON_VOLUME(ua->mixer_rb_data[2]) > 192)
@@ -188,30 +192,38 @@ static int ua_mkii_control_batch(struct ua_device *ua, unsigned int id, u32 valu
 			return ret;
 	}
 
-	/* Same setting 2 fields as ua_monitor_set_param(). Touch only one
-	 * bit of the combined mute/mono pair, preserving the other bit.
-	 */
-	batch->index = 2;
 	switch (id) {
 	case UA_MKII_LEVEL:
-		batch->mask = 0xff;
-		batch->value = value;
-		break;
 	case UA_MKII_HP:
-		batch->mask = 0xff00;
-		batch->value = value << 8;
+		param = id == UA_MKII_LEVEL ? UA_MON_PARAM_LEVEL : UA_MON_PARAM_HP1_VOL;
+		ch = 1;
+		break;
+	case UA_MKII_DIM:
+		if (value > 1)
+			return -EINVAL;
+		param = UA_MON_PARAM_DIM;
 		break;
 	case UA_MKII_MUTE:
-	case UA_MKII_DIM:
 	case UA_MKII_MONO:
 		if (value > 1)
 			return -EINVAL;
-		batch->mask = id == UA_MKII_MUTE ? BIT(16) :
-			      id == UA_MKII_DIM ? BIT(31) : BIT(17);
-		batch->value = value ? batch->mask : 0;
+		param = UA_MON_PARAM_MUTE;
+		raw = id == UA_MKII_MUTE ? UA_MON_MUTE_ON : UA_MON_MONO;
 		break;
 	default:
 		return ua_mkii_preamp_batch(ua, id, value, batch);
+	}
+
+	ret = ua_monitor_setting(ua, ch, param, raw, &batch->index, &batch->mask, &batch->value);
+	if (ret <= 0 || batch->index != 2)
+		return ret < 0 ? ret : -EINVAL;
+	if (param == UA_MON_PARAM_MUTE) {
+		/* Encode the selected bit as on even for a clear, so its
+		 * position supplies the mask without touching the other bit.
+		 */
+		batch->mask = batch->value;
+		if (!value)
+			batch->value = 0;
 	}
 	return 1;
 }

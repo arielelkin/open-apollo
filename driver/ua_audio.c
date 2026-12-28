@@ -7461,7 +7461,7 @@ static int ua_ctl_preamp_write(struct ua_device *ua, unsigned int ch,
 
 /* --- Preamp Gain (INTEGER dB, per-channel; settings: GainA/B/C triplet) --- */
 
-/* 1 dB steps, 10..65 dB (GainA/GainB = dB-10 up to 54, GainC = dB-9 up to 56) */
+/* 1 dB steps, 10..65 dB */
 static const DECLARE_TLV_DB_SCALE(preamp_gain_tlv,
 				  UA_PREAMP_GAIN_MIN_DB * 100, 100, 0);
 
@@ -7508,8 +7508,8 @@ static int ua_preamp_gain_put(struct snd_kcontrol *kctl,
 	 * field the readback reports) dB-9.  One lock hold, so the three go
 	 * out in the same mailbox commit.
 	 */
-	a = newval - 10;
-	c = newval - 9;
+	a = ua_preamp_gain_ab(newval);
+	c = ua_preamp_gain_c(newval);
 	mutex_lock(&ua->lock);
 	if (ua->audio.preamp[ch].custom || ua->audio.preamp[ch].unison_owned) {
 		mutex_unlock(&ua->lock);

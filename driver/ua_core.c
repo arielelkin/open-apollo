@@ -2081,7 +2081,7 @@ static bool ua_other_field_lookup(u32 param, u32 value, unsigned int *setting,
 }
 
 /*
- * ua_monitor_set_param - Set a monitor parameter via DSP mixer settings
+ * ua_monitor_setting - Encode a monitor parameter without staging a write
  * @ua: device
  * @ch_idx: monitor channel index (from IOKit captures)
  * @param_id: monitor parameter ID (UA_MON_PARAM_*)
@@ -2096,11 +2096,12 @@ static bool ua_other_field_lookup(u32 param, u32 value, unsigned int *setting,
  * (UAD2System.kext v11.8.1, arm64e).  See the complete mapping in
  * plans/reports/hardware-re-260321-1301-setotherparam-setting-map.md
  *
- * Must be called with ua->lock held.
+ * With ua->lock held, return 1 for a setting, 0 for an accepted
+ * parameter without a write, or a negative error.
  */
-UA_GCC_OPTIMIZE("Os") int
-ua_monitor_set_param(struct ua_device *ua, unsigned int ch_idx,
-		     u32 param_id, u32 value)
+static UA_GCC_OPTIMIZE("Os") int
+ua_monitor_setting(struct ua_device *ua, unsigned int ch_idx, u32 param_id, u32 value,
+		   unsigned int *index, u32 *mask, u32 *encoded)
 {
 	unsigned int setting_idx;
 	u32 hw_val, hw_mask;
@@ -2574,6 +2575,25 @@ ua_monitor_set_param(struct ua_device *ua, unsigned int ch_idx,
 		return 0;
 	}
 
+	*index = setting_idx;
+	*mask = hw_mask;
+	*encoded = hw_val;
+	return 1;
+}
+
+/* Called with ua->lock held. Only mapped parameters enter the write cache. */
+UA_GCC_OPTIMIZE("Os") int
+ua_monitor_set_param(struct ua_device *ua, unsigned int ch_idx,
+		     u32 param_id, u32 value)
+{
+	unsigned int setting_idx;
+	u32 hw_val, hw_mask;
+	int ret;
+
+	ret = ua_monitor_setting(ua, ch_idx, param_id, value, &setting_idx, &hw_mask, &hw_val);
+	if (ret <= 0)
+		return ret;
+
 	dev_dbg(&ua->pdev->dev,
 		"monitor->mixer: setting[%u] val=0x%08x mask=0x%08x "
 		"(ch=%u param=0x%x raw=0x%x)\n",
@@ -2843,7 +2863,7 @@ void ua_unison_set_owned_locked(struct ua_device *ua, u32 synch, bool owned)
 int ua_unison_capture_locked(struct ua_device *ua, u32 synch, struct ua_unison_image *im)
 {
 	unsigned int k, ch, p, i;
-	u32 inputs[2] = {synch & 0xffff, synch >> 16}, mask, val;
+	u32 inputs[2] = {synch & 0xffff, synch >> 16}, mask, val, gain_ab;
 	if (!ua->mixer_ready || !ua->mixer_rb_seen || ua->mixer_dirty ||
 	    ua_read(ua, UA_REG_MIXER_SEQ_RD) != ua->mixer_seq_wr || ua->mixer_rb_data[38] == ~0u ||
 	    ua->mixer_rb_data[39] == ~0u)
@@ -2878,14 +2898,10 @@ int ua_unison_capture_locked(struct ua_device *ua, u32 synch, struct ua_unison_i
 			im->value[0] = (im->value[0] & ~mask) | (ua->mixer_rb_data[0] & mask);
 		}
 		/* Ordinary GainA/B follow physical GainC, not a stale write cache. */
-		val = ua_preamp_gain_db_from_code((im->value[i] >> p) & 63);
-		val = val >= 10 ? val - 10 : 0;
-		for (p = 9; p <= 10; p++) {
-			ua_preamp_setting(ua, ch, p, val, &i, &mask, &val);
+		gain_ab = ua_preamp_gain_ab(ua_preamp_gain_db_from_code((im->value[i] >> p) & 63));
+		for (p = UA_PREAMP_PARAM_GAIN_B; p <= UA_PREAMP_PARAM_GAIN_A; p++) {
+			ua_preamp_setting(ua, ch, p, gain_ab, &i, &mask, &val);
 			im->value[i] = (im->value[i] & ~mask) | val;
-			val = ua_preamp_gain_db_from_code(
-			    UA_RB_PREAMP_GAINC(ua->mixer_rb_data[ch < 4 ? 3 : 7], ch & 3));
-			val = val >= 10 ? val - 10 : 0;
 		}
 	}
 	for (i = 0; i < UA_UNISON_SETTINGS; i++)

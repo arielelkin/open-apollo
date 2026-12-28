@@ -31,7 +31,11 @@ typedef unsigned long long u64;
 #define spin_lock_irqsave(p, f) do { assert(++*(p) == 1); (f) = 42; } while (0)
 #define spin_unlock_irqrestore(p, f) assert((f) == 42 && --*(p) == 0)
 #define up_read(p) assert(--*(p) == 0)
-#define dev_dbg(...) ((void)0)
+#define UA_GCC_OPTIMIZE(x)
+#define UA_MIXER_KIND_NONE (-1)
+#define GENMASK(h, l) ((U32_MAX >> (31 - (h))) & (U32_MAX << (l)))
+#define ua_device_mode_word(ua, value) ((value) & 0xff)
+#define dev_dbg(dev, ...) ((void)sizeof(printf(__VA_ARGS__)))
 #define dev_info_ratelimited(...) ((void)0)
 #define dev_warn(...) ((void)0)
 #define jiffies 0ul
@@ -1853,6 +1857,44 @@ static void controls(void)
 	assert(change(UA_MKII_HP, 120) && !writes);
 }
 
+static void monitor_encoding(void)
+{
+	struct ua_mkii_setting field;
+
+	runtime(3);
+	mutex_lock(&unit.lock);
+	/* Cache-only, unknown, rejected, kind-gated and out-of-range. */
+	assert(!ua_monitor_set_param(&unit, 0, UA_MON_PARAM_DSP_SPANNING, 1));
+	assert(!ua_monitor_set_param(&unit, 0, 0, 1));
+	assert(ua_monitor_set_param(&unit, 0, 0x09, 1) == -EINVAL);
+	assert(ua_monitor_set_param(&unit, 0, UA_MON_PARAM_MONO, 1) == -EINVAL);
+	assert(ua_monitor_set_param(&unit, 0, 0x8b, 1) == -EINVAL);
+	assert(!unit.mixer_dirty);
+
+	assert(!ua_monitor_set_param(&unit, 1, UA_MON_PARAM_LEVEL, 0x1c0));
+	assert(!ua_monitor_set_param(&unit, 1, UA_MON_PARAM_HP1_VOL, 0x17f));
+	assert(!ua_monitor_set_param(&unit, 0, UA_MON_PARAM_DIM, 2));
+	assert(unit.mixer_mask[2] == (BIT(31) | 0xffff));
+	assert(unit.mixer_val[2] == (BIT(31) | 0x7fc0));
+	mutex_unlock(&unit.lock);
+
+	runtime(3);
+	mutex_lock(&unit.lock);
+	for (u32 v = 0; v <= 3; v++) {
+		u32 bits = ((v & 2) ? BIT(16) : 0) | ((v & 1) ? BIT(17) : 0);
+
+		assert(!ua_monitor_set_param(&unit, 0, UA_MON_PARAM_MUTE, v));
+		assert(unit.mixer_mask[2] == (BIT(16) | BIT(17)) && unit.mixer_val[2] == bits);
+		assert(ua_mkii_control_batch(&unit, UA_MKII_MUTE, v >> 1, &field) == 1);
+		assert(field.index == 2 && field.mask == BIT(16) && field.value == (bits & BIT(16)));
+		assert(ua_mkii_control_batch(&unit, UA_MKII_MONO, v & 1, &field) == 1);
+		assert(field.index == 2 && field.mask == BIT(17) && field.value == (bits & BIT(17)));
+	}
+	collision = true;
+	assert(ua_monitor_set_param(&unit, 1, UA_MON_PARAM_LEVEL, 192) == -EBUSY);
+	mutex_unlock(&unit.lock);
+}
+
 static void desktop_mixer(void)
 {
 	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
@@ -2449,6 +2491,7 @@ int main(void)
 	DENY(unit.mixer_zero_pending = 1);
 	DENY(wr = rd = unit.mixer_seq_wr = U32_MAX - 2);
 	controls();
+	monitor_encoding();
 	desktop_mixer();
 	desktop_races();
 	desktop_input_edits();

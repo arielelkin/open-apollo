@@ -249,3 +249,27 @@ int main(void) {
  return 0;
 }
 ''', extra=('-Wno-sign-compare',))
+
+
+def test_ordinary_gain_baseline_matches_encoder_and_preserves_zero():
+    program(r'''
+int main(void) {
+ struct ua_plugin_host h={0};
+ struct ua_device d={.host=&h,.mixer_ready=true,.mixer_rb_seen=true};
+ struct ua_unison_image im;
+ d.audio.num_preamps=4;
+ d.mixer_val[16]=d.mixer_val[17]=255;
+ for (u32 code=0; code<=56; code++) {
+  d.mixer_rb_data[3]=code;
+  assert(!ua_unison_capture_locked(&d,0x00200000,&im));
+  assert(im.value[3]==code);
+  assert(im.value[16]==(code ? code-1 : 0) && im.value[17]==im.value[16]);
+  if (code) {
+   int db=code+9;
+   assert(ua_preamp_gain_db_from_code(code)==db);
+   assert(ua_preamp_gain_ab(db)==im.value[16] && ua_preamp_gain_c(db)==code);
+  }
+ }
+ return 0;
+}
+''')

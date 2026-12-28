@@ -998,6 +998,21 @@ struct ua_preamp_state {
 			 * user changes it (nothing is written before that) */
 };
 
+/*
+ * Ordinary preamp gain. At 65 dB the kernel sends A/B = 55 and C = 56.
+ * Legacy mixer-engine/hardware.py caps A/B at 54.
+ */
+static inline u32 ua_preamp_gain_ab(int db)
+{
+	/* A zero GainC readback leaves the Unison baseline at zero. */
+	return db >= 10 ? db - 10 : 0;
+}
+
+static inline u32 ua_preamp_gain_c(int db)
+{
+	return db - 9;
+}
+
 /* Original ordinary GainC decode; custom PGA requests have no unique inverse. */
 static inline int ua_preamp_gain_db_from_code(u32 code)
 {

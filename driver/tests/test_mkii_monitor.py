@@ -9,10 +9,11 @@ def test_monitor_sequence():
     header = csrc.source('ua_apollo.h')
     body = csrc.source('tests/mkii_monitor.c')
     pieces = [
+        csrc.between(header, '#define UA_MON_PARAM_OUT_PAD_A', '#define UA_BUS_ANALOG_IN'),
         csrc.extract(header, 'struct ua_mkii_monitor_state {') + ';',
         csrc.between(header, '#define UA_PREAMP_PARAM_MIC_LINE', '/* Legacy aliases'),
         csrc.between(header, '#define UA_RB_PREAMP_MICLINE', '#define UA_RB_HP2_VOLUME'),
-        csrc.extract(header, 'static inline int ua_preamp_gain_db_from_code('),
+        csrc.between(header, 'static inline u32 ua_preamp_gain_ab(', '/* Monitor section state cache'),
     ]
     functions = [
         csrc.extract(core, 'bool ua_mkii_desktop('),
@@ -29,6 +30,7 @@ def test_monitor_sequence():
         csrc.extract(core, 'static bool ua_mkii_hold_running('),
         csrc.extract(core, 'static void ua_mixer_flush_before('),
         csrc.extract(core, 'void ua_mixer_flush_settings('),
+        csrc.between(core, 'static bool ua_other_param_allowed(', '#define UA_PHANTOM_RESYNC_MS'),
         csrc.extract(core, 'static bool ua_preamp_phase_inverted('),
         csrc.extract(core, 'static int ua_preamp_setting('),
         csrc.source('ua_mkii_panel.h'),
