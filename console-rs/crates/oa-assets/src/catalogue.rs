@@ -67,8 +67,7 @@ pub fn write(root: &Path, data: &Path) -> Result<Written, String> {
             .or_else(|| x.and_then(|p| p.vstids.as_deref()))
             .map(|s| s.split(',').next().unwrap_or("").to_string())
             .unwrap_or_default();
-        let render_id =
-            m["renderID"].as_u64().or_else(|| m["renderid"].as_u64()).or_else(|| x.and_then(|p| p.renderid));
+        let render_id = crate::dsp::manifest_render_id(&m).or_else(|| x.and_then(|p| p.renderid));
         let tree = presets.as_ref().and_then(|p| ci_path(p, &[name])).map(|d| dir_tree(&d, ".fxp")).unwrap_or_default();
         let mut categories = ua.categories.get(name).cloned().unwrap_or_default();
         if categories.is_empty() {
@@ -354,7 +353,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 
 #[derive(Default)]
 struct UaPlugin {
-    renderid: Option<u64>,
+    renderid: Option<u32>,
     vstids: Option<String>,
 }
 
@@ -395,7 +394,7 @@ impl UaXml {
                         out.plugins.insert(
                             title,
                             UaPlugin {
-                                renderid: attr(tag, "renderid").and_then(|v| v.parse().ok()),
+                                renderid: attr(tag, "renderid").and_then(|v| v.trim().parse().ok()),
                                 vstids: attr(tag, "vstids"),
                             },
                         );
@@ -506,6 +505,48 @@ mod tests {
         let m = crate::import::read_manifest(&data);
         assert_eq!(m["ua_catalogue"]["plugins"], 1);
         fs::remove_dir_all(&t).ok();
+    }
+
+    #[test]
+    fn catalogue_reads_both_manifest_render_id_formats() {
+        let t = std::env::temp_dir().join(format!("oa-assets-catalogue-render-ids-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let tools = t.join("c/Program Files (x86)/Universal Audio/Powered Plugins");
+        let cases = [
+            ("V1 integer", json!({"renderid": 2001}), Some(2001)),
+            ("V1 string", json!({"renderid": " 2002 "}), Some(2002)),
+            ("V2 integer", json!({"renderID": 2003}), Some(2003)),
+            ("V2 string", json!({"renderID": "\t2004\n"}), Some(2004)),
+            ("V2 precedence", json!({"renderID": "2005", "renderid": 2006}), Some(2005)),
+            ("Invalid V2", json!({"renderID": "invalid", "renderid": "2007"}), Some(2007)),
+            ("XML fallback", json!({"renderID": 4294969296_u64}), Some(2008)),
+            ("XML overflow", json!({}), None),
+            ("Missing", json!({}), None),
+            ("Invalid", json!({"renderID": true, "renderid": 1.5}), None),
+            ("Overflow", json!({"renderID": "4294969296", "renderid": 4294969296_u64}), None),
+        ];
+        for (name, manifest, _) in &cases {
+            let dir = tools.join("Manifest").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let mut manifest = manifest.clone();
+            manifest["name"] = json!(name);
+            fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        }
+        fs::write(
+            tools.join("UA.xml"),
+            r#"<UA><plugins><plugin id="1" title="XML fallback" renderid=" 2008 "/>
+<plugin id="2" title="XML overflow" renderid="4294969296"/></plugins></UA>"#,
+        )
+        .unwrap();
+        let data = t.join("data");
+        assert_eq!(write(&t.join("c"), &data).unwrap().plugins, cases.len());
+        let doc = read_json(&data.join("ua-catalogue/plugins.json")).unwrap();
+        fs::remove_dir_all(&t).unwrap();
+        let plugins = doc["plugins"].as_array().unwrap();
+        for (name, _, expected) in cases {
+            let entry = plugins.iter().find(|p| p["name"] == name).unwrap();
+            assert_eq!(entry["render_id"].as_u64(), expected, "{name}");
+        }
     }
 
     /// An Apollo-less install: no `Presets/Channel Strip`, the strips only in the cached MSI
