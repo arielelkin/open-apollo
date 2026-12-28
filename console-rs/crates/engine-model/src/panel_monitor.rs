@@ -171,7 +171,8 @@ impl EngineMixer {
 
     fn panel_mon(&self) -> Option<(u8, bool)> {
         let m = self.store.topology().monitor.as_ref()?;
-        Some((twin_mkii::raw(self.panel_number(&m.level_db())?)?, self.panel_flag(&m.mute())?))
+        let level = ua_engine::tapers::monitor::hw_from_db_exact(self.panel_number(&m.level_db())?)?;
+        Some((level, self.panel_flag(&m.mute())?))
     }
 
     fn current_offer(&self) -> Option<Offer> {

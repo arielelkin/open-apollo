@@ -118,6 +118,27 @@ fn monitor_anchors() {
 }
 
 #[test]
+fn exact_monitor_readback_keeps_every_half_db_without_rounding() {
+    for code in 0..=192 {
+        let db = (f64::from(code) - 192.0) / 2.0;
+        assert_eq!(monitor::db_from_hw(code), db);
+        assert_eq!(monitor::hw_from_db_exact(db), Some(code));
+    }
+    for db in [
+        -96.5,
+        -2.25,
+        -f64::EPSILON,
+        f64::EPSILON,
+        0.5,
+        f64::NAN,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+    ] {
+        assert_eq!(monitor::hw_from_db_exact(db), None, "{db:?}");
+    }
+}
+
+#[test]
 fn monitor_defaults_and_round_trip() {
     assert_eq!(monitor::db_from_tapered(0.0740741), -55.0); // tree default
     assert_eq!(monitor::db_from_tapered(0.09259258955717087), -52.0); // live

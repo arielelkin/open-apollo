@@ -2,7 +2,7 @@
 //! session and the older single-operation supervisor. No other observer
 //! inherits these operation names, encoder limits or physical interlocks.
 use super::{Action, Control, ControlId, EngineMixer, OFFER, Offer, PREVIEW_WINDOW, PanelControl};
-use ua_engine::tapers;
+use ua_engine::tapers::{self, monitor};
 use PanelControl::*;
 
 mod turn;
@@ -82,7 +82,7 @@ impl Grant<'_> {
     fn desktop_target(kind: PanelControl, current: u8, position: f64) -> Option<u8> {
         if !(0.0..=1.0).contains(&position) { return None; }
         match kind {
-            Level | HP if current <= 192 => Some((position * 192.0).round() as u8),
+            Level | HP if current <= monitor::MAX_HW => Some((position * f64::from(monitor::MAX_HW)).round() as u8),
             // GainC 0 is a possible LINE reading below the first writable
             // gain. Keep it as a no-op until the gesture moves up one step.
             Gain(_) if current == 0 => {
@@ -235,11 +235,6 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
     Some(Grant { token, key: matched?, policy, mic_edit, hp_max, line_max })
 }
 
-pub(super) fn raw(db: f64) -> Option<u8> {
-    let raw = 192.0 + 2.0 * db;
-    (raw.fract() == 0.0 && (0.0..=192.0).contains(&raw)).then_some(raw as u8)
-}
-
 // The owner also checks the last level heard with both effects off.
 fn live_effect_allowed((raw, muted): (u8, bool), active: u8, current: u8) -> bool {
     let live = (1..=136).contains(&raw);
@@ -357,7 +352,7 @@ impl PanelControl {
             }
             Headphones(number) => {
                 let hp = topology.headphones.iter().find(|h| h.number == number)?;
-                raw(mixer.panel_number(&format!("{}/CRMonitorLevel", hp.base))?)
+                monitor::hw_from_db_exact(mixer.panel_number(&format!("{}/CRMonitorLevel", hp.base))?)
             }
             Dim => boolean(topology.monitor.as_ref()?.dim()),
             Mono => boolean(topology.monitor.as_ref()?.mono()),
@@ -405,7 +400,7 @@ impl PanelControl {
     pub fn ring_position(self, db: f64) -> f64 {
         match self {
             Gain(_) => tapers::preamp::tapered_from_db(db),
-            _ => tapers::monitor::tapered_from_db(db),
+            _ => monitor::tapered_from_db(db),
         }
     }
 
@@ -415,16 +410,17 @@ impl PanelControl {
         if matches!(self, Gain(_)) {
             (tapers::preamp::tapered_from_db(db), GAIN_STEPS + u16::from(db == 0.0))
         } else {
-            (((192.0 + 2.0 * db) / 192.0).clamp(0.0, 1.0), 192)
+            let position = (db - monitor::MIN_DB) / (monitor::MAX_DB - monitor::MIN_DB);
+            (position.clamp(0.0, 1.0), u16::from(monitor::MAX_HW))
         }
     }
 
     fn drag(self, current: u8, value: f64, ceiling: Option<u8>) -> Option<u8> {
         if !(0.0..=1.0).contains(&value) { return None; }
-        let level = (value * 192.0).round() as u8;
+        let level = (value * f64::from(monitor::MAX_HW)).round() as u8;
         match self {
             Level if current <= 148 => Some(level.min(148).min(current + 12)),
-            Level if current <= 192 => Some(if level < current { level.min(148) } else { current }),
+            Level if current <= monitor::MAX_HW => Some(if level < current { level.min(148) } else { current }),
             HP => {
                 // A gesture at or above the current position may never
                 // reduce an existing level above the grant ceiling.
@@ -635,7 +631,7 @@ impl EngineMixer {
             if live != offer.preview_from? && live != target { return None; }
             target
         };
-        Some(if matches!(kind, Gain(_)) { value as f64 } else { (value as f64 - 192.0) / 2.0 })
+        Some(if matches!(kind, Gain(_)) { f64::from(value) } else { monitor::db_from_hw(value) })
     }
 
     pub(super) fn runtime_confirmed(&self, offer: &Offer) -> bool {
