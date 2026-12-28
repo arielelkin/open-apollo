@@ -32,6 +32,18 @@ def identity(path):
     return item.st_dev, item.st_ino, item.st_rdev
 
 
+def authorized(marker, purpose, module_digest=None):
+    if absent(marker):
+        return False
+    trusted(marker)
+    st = marker.lstat()
+    if module_digest is None:
+        module_digest = digest(MODULE)
+    need(st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o600
+         and marker.read_text() == module_digest, f"invalid {purpose} authorization")
+    return True
+
+
 def driver_empty():
     """A loaded module with no clients, PCI binding or dependent module."""
     return (
@@ -104,21 +116,23 @@ class Device:
         trusted(MODULE)
         pin = ROOT / "ua_apollo.ko.sha256"
         trusted(pin)
-        need(digest(MODULE) == pin.read_text(), "driver changed")
-        return check_module(MODULE)
+        module_digest = digest(MODULE)
+        need(module_digest == pin.read_text(), "driver changed")
+        allowed = authorized(ROOT / "mic-gain", "MIC gain", module_digest)
+        dependencies, gain = check_module(MODULE, allow_mic_gain=allowed)
+        return dependencies, parameters(self.dev.name, mic_gain=gain)
 
     def prepare(self):
         need(absent(HOLD), "driver lease held")
         check_tools()
         self.dev = discover()
-        self.params = parameters(self.dev.name)
         self.rules = isolation_rules(self.dev.name)
         self.endpoint_id = identity(self.dev / "uevent")
         self.upstream = tuple(
             p.name for p in self.dev.resolve(strict=True).parents if BDF.fullmatch(p.name)
         )
         self.ready()
-        self.verify_files()
+        _, self.params = self.verify_files()
         trusted(FW.parent.resolve(strict=True), directory=True)
         clear_staging()
         for folder in (FW, FW / "dsp"):
@@ -171,7 +185,8 @@ class Device:
             run("/usr/bin/udevadm", "control", "--reload")
 
     def load(self):
-        dependencies = self.verify_files()
+        dependencies, params = self.verify_files()
+        need(params == self.params, "driver profile changed")
         self.check_rule()
         for key, pin in PINS.items():
             need(digest(FW / "dsp" / (key + ".bill")) == pin, "staged firmware changed")
@@ -367,25 +382,15 @@ class Device:
         for key, value in self.params.items():
             need((MOD / "parameters" / key).read_text().strip() == str(value), "driver profile")
 
-    def clock_authorized(self):
-        marker = ROOT / "idle-clock"
-        if absent(marker):
-            return False
-        trusted(marker)
-        st = marker.lstat()
-        need(st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o600
-             and marker.read_text() == digest(MODULE), "invalid clock authorization")
-        return True
-
     def prepare_clock(self):
         self.clock = self.check(preflight=True)
         if self.clock == validation.NATIVE:
             return
         need(self.clock == validation.COLD and self.params["mkii_controls"] == 3,
              "unsupported cold clock")
-        authorized = self.clock_authorized()
+        allow_clock = authorized(ROOT / "idle-clock", "clock")
         need(self.check(preflight=True) == self.clock, "unstable cold clock")
-        if not authorized:
+        if not allow_clock:
             # Only this exact never-started case can retire without a stop receipt.
             self.unload(stopped=False)
             raise RuntimeError("cold 44100 Hz clock, change disabled, idle driver removed")

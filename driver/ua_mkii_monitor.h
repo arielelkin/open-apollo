@@ -60,7 +60,7 @@ static bool ua_mkii_edit_ready(struct ua_device *ua, unsigned int ch)
 	    (!ch && UA_RB_HIZ_DETECT(flags, 0)))
 		return false;
 	/* Check the unclamped gain so only MIC codes 1..56 qualify. */
-	return line || (mkii_mic_controls && !UA_RB_PREAMP_48V(flags, ch) &&
+	return line || (!UA_RB_PREAMP_48V(flags, ch) &&
 			gain >= UA_PREAMP_GAIN_MIN_DB && gain <= UA_PREAMP_GAIN_MAX_DB);
 }
 

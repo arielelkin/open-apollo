@@ -78,6 +78,7 @@ static enum { OK, DROP, NO_ACK, NO_LOCK, LOST, PARTIAL, NO_ADVANCE, STALLED,
               BAD_READ, LATE_LOSS, KNOB, INCONSISTENT } fault;
 static u32 regs[64], uid, bells, sends, starts, polls;
 static bool desktop, idle, mkii_source_switch, mkii_mic_controls, ua_mkii_duplex = true;
+static bool mkii_mic_gain;
 static bool rate_ack_real = true, post_start_clock = true, rate_change, adopt_fw_rate;
 static void msleep(unsigned int ms);
 
@@ -190,6 +191,7 @@ static void reset(void)
 	memset(regs, 0, sizeof(regs));
 	uid = bells = sends = starts = polls = 0;
 	desktop = idle = true;
+	mkii_mic_gain = mkii_mic_controls = mkii_source_switch = false;
 	fault = OK;
 	host = (typeof(host)){ .epoch = 2 };
 	unit = (struct ua_device){ .pdev = &pci, .host = &host, .num_dsps = 2,
@@ -231,6 +233,10 @@ int main(void)
 	assert(mkii_clock_48k_store(&dev, NULL, "48000\n", 6) == -EINVAL);
 	assert(mkii_clock_48k_store(&dev, NULL, "44100", 5) == -EINVAL);
 	assert(!bells && !sends && start() < 0);
+	/* Gain alone leaves the cold startup sequence and exclusions intact. */
+	reset();
+	mkii_mic_gain = true;
+	assert(request() == 5 && bells == 1 && sends == 2 && start() == 4);
 	for (int i = OK; i <= INCONSISTENT; i++) {
 		reset();
 		fault = i;
@@ -260,6 +266,8 @@ int main(void)
 	}
 #define REJECT(cond) do { reset(); cond; assert(request() < 0 && !bells && !sends); } while (0)
 	REJECT(desktop = false);
+	REJECT(mkii_mic_gain = mkii_source_switch = true);
+	REJECT(mkii_mic_gain = mkii_mic_controls = true);
 	REJECT(idle = false);
 	assert(unit.mkii_clock == UA_MKII_CLOCK_NEW);
 	REJECT(unit.audio.clock_source = 5);

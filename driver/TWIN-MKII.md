@@ -542,6 +542,13 @@ describe earlier profiles and do not establish acoustic levels in mode 3.
 
 #### MIC preamp controls
 
+The optional `mkii_mic_gain` setting enables just gain on inputs already
+set to MIC. It defaults to false. It uses operations 8 and 9 in mode 3,
+with the same source, ownership, range, phantom and link checks as full
+MIC control. The [desktop service](twin-service/README.md#optional-mic-gain)
+can enable it independently of the cold clock option. This narrower
+permission has host tests only. It adds no source or relay operations.
+
 The read-only module option `mkii_mic_controls` defaults to false. It
 extends gain, low cut and polarity to MIC and enables MIC PAD in mode 3.
 It cannot change the source or switch phantom power. The addressed input

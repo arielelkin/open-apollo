@@ -25,6 +25,7 @@ NAME = "open-apollo-twin.socket"
 UNITS = (NAME, "open-apollo-twin@.service")
 CODE = ("__init__.py", "profile.py", "validation.py", "trusted.py", "worker.py")
 SYSTEMCTL = "/usr/bin/systemctl"
+AUTHORIZATIONS = ("idle-clock", "mic-gain")
 
 
 def read_file(path):
@@ -38,7 +39,7 @@ def unit_bytes(name, uid):
     return read_file(HERE / "systemd" / name).replace(b"@UID@", str(uid).encode("ascii"))
 
 
-def payload(uid, firmware, *, allow_idle_clock=False):
+def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False):
     """Only these files can be installed. The admin trusts the checkout and its build."""
     module = read_file(HERE.parent / MODULE.name)
     pin = hashlib.sha256(module).hexdigest().encode()
@@ -51,6 +52,8 @@ def payload(uid, firmware, *, allow_idle_clock=False):
     }
     if allow_idle_clock:
         files[ROOT / "idle-clock"] = (pin, 0o600)
+    if allow_mic_gain:
+        files[ROOT / "mic-gain"] = (pin, 0o600)
     for name in CODE:
         files[ROOT / "twin_service" / name] = (read_file(HERE / "twin_service" / name), 0o644)
     for key, pin in PINS.items():
@@ -79,9 +82,9 @@ def discard(created):
             path.unlink()
 
 
-def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False):
+def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_gain=False):
     """Build the same tree for offline staging and installation. Never overwrite."""
-    files = payload(uid, firmware, allow_idle_clock=allow_idle_clock)
+    files = payload(uid, firmware, allow_idle_clock=allow_idle_clock, allow_mic_gain=allow_mic_gain)
 
     def at(path):
         return path if stage is None else stage / path.relative_to("/")
@@ -113,7 +116,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False):
                 os.fchmod(output.fileno(), mode)
             if path == MODULE:
                 # Check the copied bytes, never execute a user-supplied program.
-                check_module(dest)
+                check_module(dest, allow_mic_gain=allow_mic_gain)
             if stage is None:
                 trusted(dest)
     except BaseException:
@@ -122,7 +125,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False):
     return created
 
 
-def install(uid, firmware, *, allow_idle_clock=False):
+def install(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False):
     check_tools()
     check_conflicts()
     trusted(FW.parent.resolve(strict=True), directory=True)
@@ -133,7 +136,7 @@ def install(uid, firmware, *, allow_idle_clock=False):
             for path in (base / name, base / (name + ".d"), base / "sockets.target.wants" / name):
                 need(not os.path.lexists(path), f"existing systemd unit or override {path}")
     pwd.getpwuid(uid)
-    created = write_tree(uid, firmware, allow_idle_clock=allow_idle_clock)
+    created = write_tree(uid, firmware, allow_idle_clock=allow_idle_clock, allow_mic_gain=allow_mic_gain)
     try:
         run(SYSTEMCTL, "daemon-reload")
     except BaseException:
@@ -156,8 +159,9 @@ def installed_files(uid):
         ROOT / "twin_service": set(CODE),
         ROOT / "dsp": {key + ".bill" for key in PINS},
     }
-    if os.path.lexists(ROOT / "idle-clock"):
-        expected[ROOT].add("idle-clock")
+    for name in AUTHORIZATIONS:
+        if os.path.lexists(ROOT / name):
+            expected[ROOT].add(name)
     files = {}
     for folder, entries in expected.items():
         trusted(folder, directory=True)
@@ -172,9 +176,10 @@ def installed_files(uid):
             files[path] = path.lstat()
             need(files[path].st_nlink == 1, f"unsafe file {path}")
     need((ROOT / "uid").read_text() == str(uid), "different service owner")
-    if "idle-clock" in expected[ROOT]:
-        need((ROOT / "idle-clock").read_bytes() == (ROOT / "ua_apollo.ko.sha256").read_bytes(),
-             "changed clock authorization")
+    for name in AUTHORIZATIONS:
+        if name in expected[ROOT]:
+            need((ROOT / name).read_bytes() == (ROOT / "ua_apollo.ko.sha256").read_bytes(),
+                 f"changed {name} authorization")
     for name in UNITS:
         need((UNIT / name).read_bytes() == unit_bytes(name, uid), f"modified unit {name}")
     return files
@@ -200,20 +205,22 @@ def main():
     parser.add_argument("--firmware-dir", type=Path, help="directory containing your five .bill files")
     parser.add_argument("--allow-idle-clock", action="store_true",
                         help="allow one stopped 44.1 to 48 kHz change on a parked cold Twin")
+    parser.add_argument("--allow-mic-gain", action="store_true",
+                        help="allow gain edits on inputs already set to MIC")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--stage", type=Path, help="build a private tree in a new directory without root")
     action.add_argument("--remove", action="store_true", help="remove this installation while idle")
     args = parser.parse_args()
     need(0 < args.uid < 2**32 - 1, "expected a non-root desktop UID")
-    if args.remove and args.allow_idle_clock:
-        parser.error("--allow-idle-clock is an installation option")
+    if args.remove and (args.allow_idle_clock or args.allow_mic_gain):
+        parser.error("--allow-idle-clock and --allow-mic-gain are installation options")
     if args.remove == bool(args.firmware_dir):
         parser.error("specify either --firmware-dir or --remove")
     os.umask(0o077)
     if args.stage:
         need(os.geteuid() != 0, "use --stage unprivileged")
         write_tree(args.uid, args.firmware_dir, args.stage.absolute(),
-                   allow_idle_clock=args.allow_idle_clock)
+                   allow_idle_clock=args.allow_idle_clock, allow_mic_gain=args.allow_mic_gain)
         return
     need(os.geteuid() == 0, "installation and removal require root")
     with locked():
@@ -222,7 +229,8 @@ def main():
         if args.remove:
             remove(args.uid)
         else:
-            install(args.uid, args.firmware_dir, allow_idle_clock=args.allow_idle_clock)
+            install(args.uid, args.firmware_dir,
+                    allow_idle_clock=args.allow_idle_clock, allow_mic_gain=args.allow_mic_gain)
 
 
 if __name__ == "__main__":

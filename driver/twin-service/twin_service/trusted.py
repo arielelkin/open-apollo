@@ -103,7 +103,8 @@ def check_tools():
         need(Path(path).is_file() and os.access(path, os.X_OK), f"missing tool {path}")
 
 
-def check_module(path):
+def check_module(path, *, allow_mic_gain=False):
+    """Return dependencies and the gain setting, omitted for older modules."""
     def info(field):
         return run("/usr/sbin/modinfo", "-F", field, path).strip()
 
@@ -112,12 +113,13 @@ def check_module(path):
     # Older modules may silently ignore unknown options, including the slot restriction.
     names = {line.partition(":")[0] for line in info("parm").splitlines()}
     need(FIXED.keys() <= names and "mkii_test_bdf" in names, "missing driver parameters")
+    need(not allow_mic_gain or "mkii_mic_gain" in names, "missing mkii_mic_gain parameter")
     depends = info("depends")
     modules = depends.split(",") if depends else []
     for name in modules:
         need(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", name)
              and name.replace("-", "_") != "ua_apollo", "unexpected driver dependency")
-    return modules
+    return modules, allow_mic_gain if "mkii_mic_gain" in names else None
 
 
 def check_conflicts():

@@ -96,6 +96,7 @@ struct snd_info_buffer { int unused; };
 static unsigned int mkii_controls;
 static bool mkii_source_switch;
 static bool mkii_mic_controls;
+static bool mkii_mic_gain;
 static bool mkii_monitor_test, ua_mkii_panel_test, mkii_capture_once, ua_mkii_duplex;
 static bool mixer_mailbox, ready, collision, blocked, cancelled;
 static u64 now;
@@ -515,6 +516,7 @@ static void init(void)
 	mkii_controls = 0;
 	mkii_source_switch = false;
 	mkii_mic_controls = false;
+	mkii_mic_gain = false;
 	flags_blip = 0;
 	memset(masks, 0, sizeof(masks));
 	deny_index = -1;
@@ -2028,7 +2030,7 @@ static void desktop_input_edits(void)
 	}
 }
 
-static void desktop_mic_edits(void)
+static void desktop_mic_edits(bool gain_only)
 {
 	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
 	u32 *rb = unit.mixer_rb_data;
@@ -2047,8 +2049,9 @@ static void desktop_mic_edits(void)
 				u32 rest = (i == 3 ? BIT(28) : 0) | (32u << other);
 
 				runtime(3);
-				mkii_mic_controls = true;
-				mkii_source_switch = i == 1;
+				mkii_mic_controls = !gain_only;
+				mkii_mic_gain = gain_only;
+				mkii_source_switch = !gain_only && i == 1;
 				routed = s->direct_mask = 3;
 				unit.audio.preamp[1 - ch].custom = true;
 				rb[0] = flags;
@@ -2069,19 +2072,25 @@ static void desktop_mic_edits(void)
 					int op = ops[j] + ch;
 					u32 bit = bits[j] << shift;
 
+					if (gain_only) {
+						assert(change(op, 1) == -EPERM);
+						continue;
+					}
 					assert(change(op, 2) == -EINVAL);
 					assert(!change(op, 1) && rb[0] == (flags | bit) && last_mask == bit);
 					assert(!change(op, 0) && rb[0] == flags && last_mask == bit);
 				}
-				assert(writes == 56 * 14 + 6 * 6 && !sends && routed == 3);
+				assert(writes == 56 * 14 + (gain_only ? 0 : 6 * 6) && !sends && routed == 3);
 				assert(rb[2] == live && rb[3] == (rest | (1u << shift)));
-				assert(s->verified == 62 && s->verified == s->published && !s->invalid);
+				assert(s->verified == (gain_only ? 56 : 62) &&
+				       s->verified == s->published && !s->invalid);
 			}
 		}
 
 		/* Even a parked, eligible pair needs its own relay opt-in. */
 		runtime(3);
-		mkii_mic_controls = true;
+		mkii_mic_controls = !gain_only;
+		mkii_mic_gain = gain_only;
 		rb[3] = 30 | (30 << 6);
 		bench_hp(0);
 		assert(change(UA_MKII_LINK, 1) == -EPERM && change(UA_MKII_MICLINE1 + ch, 0));
@@ -2102,9 +2111,15 @@ static void desktop_mic_edits(void)
 
 		/* Switching a source does not bypass either strip policy. */
 		source_runtime(3);
-		mkii_mic_controls = true;
+		mkii_mic_controls = !gain_only;
+		mkii_mic_gain = gain_only;
 		assert(!change(UA_MKII_MICLINE1 + ch, 0));
-		assert(!change(UA_MKII_MICPAD1 + ch, 1));
+		if (gain_only) {
+			assert(change(UA_MKII_MICPAD1 + ch, 1) == -EPERM);
+			assert(!change(gain, 25));
+		} else {
+			assert(!change(UA_MKII_MICPAD1 + ch, 1));
+		}
 		assert(!change(UA_MKII_MICLINE1 + ch, 1));
 		assert(change(UA_MKII_MICPAD1 + ch, 0) == -EPERM);
 		assert(!change(gain, 65) && s->verified == 4);
@@ -2119,6 +2134,69 @@ static void mic_runtime(void)
 	readback();
 }
 
+static void desktop_mic_gain_guards(void)
+{
+	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
+	u32 *rb = unit.mixer_rb_data;
+
+	for (int ch = 0; ch < 2; ch++) {
+		int gain = UA_MKII_GAIN1 + ch;
+		const u32 unsafe[] = { BIT(3 + 6 * ch), BIT(2), BIT(8) };
+		s64 stale[] = { gain, 25, 0, NSEC_PER_SEC };
+
+		runtime(3);
+		rb[0] = BIT(27); /* MON selected, both inputs on MIC. */
+		readback();
+		assert(change(gain, 25) == -EPERM && !writes);
+		mkii_mic_gain = true;
+		/* Even if both sources accept gain, a request issued for one
+		 * source must not reach the other after a physical switch.
+		 */
+		for (int i = 0; i < 2; i++) {
+			stale[2] = unit.mixer_rb_generation;
+			rb[0] ^= BIT(6 * ch);
+			readback();
+			assert(ua_mkii_control_request(&unit, stale) == -ESTALE);
+			assert(!writes && !s->attempted && !s->invalid);
+		}
+		for (unsigned int i = 0; i < ARRAY_SIZE(unsafe); i++) {
+			rb[0] = BIT(27) | unsafe[i];
+			readback();
+			assert(change(gain, 25) == -EPERM && !writes);
+		}
+		if (!ch) {
+			rb[0] = BIT(27) | BIT(24);
+			readback();
+			assert(change(gain, 25) == -EPERM && !writes);
+		}
+		fault = ch ? CLAIM_UNISON2 : CLAIM_CUSTOM1;
+		rb[0] = BIT(27);
+		readback();
+		assert(change(gain, 25) == -ESTALE && !writes && !s->attempted);
+
+		runtime(3);
+		mkii_mic_gain = true;
+		rb[0] = BIT(27) | (ch ? BIT(24) : 0);
+		readback();
+		deny_index = 17;
+		assert(change(gain, 25) == -ESTALE && !writes && !s->attempted);
+		assert(!unit.mixer_dirty && !unit.mixer_mask[3] && !unit.mixer_mask[16]);
+		deny_index = -1;
+		readback();
+		flags_blip = BIT(3 + 6 * ch);
+		assert(change(gain, 25) == -EIO && s->invalid && s->published == 1);
+		assert(!s->verified && change(gain, 24) == -EIO && !sends);
+
+		runtime(3);
+		mkii_mic_gain = true;
+		rb[0] = BIT(27);
+		readback();
+		fault = DROP_WRITE;
+		assert(change(gain, 25) == -EIO && s->invalid && !s->verified);
+		assert(s->published == 1 && writes == 14 && !sends);
+	}
+}
+
 static void desktop_mic_guards(void)
 {
 	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
@@ -2131,6 +2209,7 @@ static void desktop_mic_guards(void)
 	for (unsigned int mode = 0; mode <= 3; mode++) {
 		runtime(mode);
 		mkii_mic_controls = mode != 3;
+		mkii_mic_gain = mode != 3;
 		rb[0] &= ~BIT(0);
 		readback();
 		assert(change(UA_MKII_GAIN1, 38) && change(UA_MKII_HPF1, 1));
@@ -2348,7 +2427,9 @@ int main(void)
 	desktop_mixer();
 	desktop_races();
 	desktop_input_edits();
-	desktop_mic_edits();
+	desktop_mic_edits(false);
+	desktop_mic_edits(true);
+	desktop_mic_gain_guards();
 	desktop_mic_guards();
 	desktop_line();
 	desktop_line_after_playback();

@@ -153,6 +153,7 @@ class Install(Offline):
     def test_non_root_staging_uses_only_fixed_files_and_modes(self):
         install.write_tree(42, self.firmware, self.stage)
         self.assertFalse((self.root / "idle-clock").exists())
+        self.assertFalse((self.root / "mic-gain").exists())
         module = self.root / profile.MODULE.name
         self.assertEqual(trusted.digest(module), (self.root / "ua_apollo.ko.sha256").read_text())
         self.assertEqual((self.root / "uid").read_text(), "42")
@@ -176,11 +177,49 @@ class Install(Offline):
     def test_idle_clock_requires_explicit_module_pin_and_can_be_removed(self):
         self.simulated_host()
         install.install(42, self.firmware, allow_idle_clock=True)
+        self.assertFalse((self.root / "mic-gain").exists())
         marker = self.root / "idle-clock"
         self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
         self.assertEqual(marker.read_text(), trusted.digest(install.MODULE))
         install.remove(42)
         self.assertFalse(self.root.exists())
+
+    def test_gain_requires_support_only_when_requested(self):
+        self.simulated_host()
+        with self.assertRaisesRegex(RuntimeError, "missing mkii_mic_gain"):
+            install.install(42, self.firmware, allow_mic_gain=True)
+        self.assertFalse(self.root.exists())
+        self.assertEqual(self.commands, [])
+        self.info["parm"] += "\nmkii_mic_gain:option"
+        self.assertIs(trusted.check_module(install.MODULE)[1], False)
+        self.assertIs(trusted.check_module(install.MODULE, allow_mic_gain=True)[1], True)
+        for clock in (False, True):
+            install.install(42, self.firmware, allow_mic_gain=True, allow_idle_clock=clock)
+            self.assertEqual((self.root / "idle-clock").exists(), clock)
+            marker = self.root / "mic-gain"
+            self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
+            pin = trusted.digest(install.MODULE)
+            self.assertEqual(marker.read_text(), pin)
+            marker.write_text("changed")
+            with self.assertRaisesRegex(RuntimeError, "changed mic-gain authorization"):
+                install.remove(42)
+            marker.write_text(pin)
+            install.remove(42)
+            self.assertFalse(self.root.exists())
+
+    def test_gain_flag_is_an_installation_option(self):
+        argv = ["install.py", "--uid", "42", "--allow-mic-gain"]
+        with patch.multiple(install.sys, argv=[*argv, "--remove"], stderr=None):
+            with self.assertRaises(SystemExit) as exc:
+                install.main()
+            self.assertEqual(exc.exception.code, 2)
+        self.info["parm"] += "\nmkii_mic_gain:option"
+        argv.extend(("--firmware-dir", str(self.firmware), "--stage", str(self.stage)))
+        with patch.object(install.sys, "argv", argv), patch.object(install.os, "umask"):
+            with patch.object(install.os, "geteuid", return_value=42):
+                install.main()
+        self.assertEqual((self.root / "mic-gain").read_text(), trusted.digest(self.module))
+        self.assertFalse((self.root / "idle-clock").exists())
 
     def test_wrong_payload_and_symlink_are_rejected(self):
         path = self.firmware / "0eb.bill"
@@ -196,7 +235,7 @@ class Install(Offline):
 
     def test_dependencies_are_module_names_only(self):
         module = self.root / profile.MODULE.name
-        self.assertEqual(trusted.check_module(module), ["snd-pcm", "snd"])
+        self.assertEqual(trusted.check_module(module), (["snd-pcm", "snd"], None))
         for unsafe in ("--option", "dir/module", "ua-apollo", "snd,"):
             self.info["depends"] = unsafe
             with self.assertRaisesRegex(RuntimeError, "dependency"):

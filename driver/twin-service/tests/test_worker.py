@@ -58,6 +58,11 @@ class Protocol(Offline):
         self.assertEqual(sock.replies, [profile.GREETING, b"ok prepare\n"])
         self.calls.load.assert_not_called()
 
+    def test_load_cannot_request_gain(self):
+        with self.assertRaises(RuntimeError):
+            self.device.serve(Stream(b"prepare\nload mkii_mic_gain=Y\n"))
+        self.calls.load.assert_not_called()
+
     def test_disconnect_or_bad_message_after_grant_never_stops(self):
         for suffix in (b"", b"stop\n"):
             self.device.phase = "new"
@@ -109,7 +114,11 @@ class Session(Offline):
         for key in profile.PINS:
             (worker.ROOT / "dsp" / (key + ".bill")).write_bytes(key.encode())
             pins[key] = sha256(key.encode()).hexdigest()
-        self.use(patch.multiple(worker, PINS=pins, trusted=Mock(), check_module=Mock(return_value=[])))
+        self.dependencies = []
+        self.use(patch.multiple(
+            worker, PINS=pins, trusted=Mock(),
+            check_module=lambda path, *, allow_mic_gain: (self.dependencies, allow_mic_gain),
+        ))
         self.use(patch.object(trusted, "PINS", pins))
         self.run = self.use(patch.object(worker, "run", side_effect=self.command))
 
@@ -186,7 +195,7 @@ class Session(Offline):
         self.assertFalse(worker.RULE.exists())
 
     def test_dependencies_precede_final_endpoint_check_and_lease(self):
-        worker.check_module.return_value = ["snd-pcm"]
+        self.dependencies.append("snd-pcm")
 
         def dependency(program, *args):
             if program == "/usr/sbin/modprobe":
@@ -279,6 +288,7 @@ class Session(Offline):
 
     def test_loaded_disconnect_holds_and_parameter_change_blocks_commands(self):
         self.device.serve(Stream(b"prepare\nload\n"))
+        self.assertEqual(self.device.params["mkii_mic_gain"], "N")
         self.assertTrue(worker.HOLD.exists())
         self.assertFalse(worker.FW.exists())
         self.assertEqual(worker.RULE.read_bytes(), profile.isolation_rules(self.dev.name))
@@ -288,6 +298,36 @@ class Session(Offline):
             self.device.request("start")
         self.assertFalse((self.dev / "mkii_strips_start").exists())
         self.assertTrue(worker.HOLD.exists())
+
+    def test_mic_gain_pin_enables_only_gain_and_checks_readback(self):
+        marker = worker.ROOT / "mic-gain"
+        marker.write_text(worker.digest(worker.MODULE))
+        marker.chmod(0o600)
+        self.device.serve(Stream(b"prepare\nload\n"))
+        expected = dict(profile.parameters(self.dev.name), mkii_mic_gain="Y")
+        self.assertEqual(self.device.params, expected)
+        self.device.profile()
+        (worker.MOD / "parameters" / "mkii_mic_gain").write_text("N")
+        with self.assertRaisesRegex(RuntimeError, "driver profile"):
+            self.device.profile()
+
+    def test_invalid_or_changed_gain_permission_blocks_load(self):
+        marker = worker.ROOT / "mic-gain"
+        marker.write_text("wrong")
+        marker.chmod(0o600)
+        with self.assertRaisesRegex(RuntimeError, "invalid MIC gain authorization"):
+            self.device.prepare()
+        marker.write_text(worker.digest(worker.MODULE))
+        marker.chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, "invalid MIC gain authorization"):
+            self.device.prepare()
+        marker.chmod(0o600)
+        self.device.prepare()
+        marker.unlink()
+        with self.assertRaisesRegex(RuntimeError, "driver profile changed"):
+            self.device.load()
+        self.assertFalse(worker.MOD.exists())
+        self.assertFalse(worker.HOLD.exists())
 
     def test_unload_requires_a_clean_receipt_to_clear_the_lease(self):
         def remove_module(program, *args):

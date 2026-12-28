@@ -49,9 +49,9 @@ running kernel release and required parameters. The module and firmware stay
 in root-only files under `/usr/lib/open-apollo/twin-service`. The two system
 units go into `/etc/systemd/system`. Only `open-apollo-twin.socket` is enabled.
 The public `protocol` file in the service directory identifies version 2.
-The desktop profile keeps software MIC/LINE switching and MIC preamp edits
-disabled. Select MIC or LINE and set MIC gain on the front panel. Recording and
-playback remain available in the same session.
+The default desktop profile keeps software MIC/LINE switching and MIC preamp
+edits disabled. Select MIC or LINE and set MIC gain on the front panel.
+Recording and playback remain available in the same session.
 Remove older services using their original installer before switching versions.
 The worker checks the connecting UID and requires that account to be active
 on the local seat at startup and when granting access.
@@ -75,6 +75,24 @@ To inspect a private copy without privileges, append `--stage NEW_DIRECTORY`
 to the install command and omit `sudo`. This still requires the module and
 all five firmware files. Keep the staged tree private. Staging skips host
 conflict checks and never contacts systemd.
+
+### Optional MIC gain
+
+For gain control on inputs already set to MIC, append `--allow-mic-gain` to the
+installation command. This requires a build with `mkii_mic_gain`. Older
+builds still work without this option. The private `mic-gain` file pins the
+reviewed module digest. The worker checks it at `prepare` and `load` before
+passing `mkii_mic_gain=Y`. The client cannot request this permission.
+The separate `--allow-idle-clock` option can be used alongside it.
+
+Select MIC on the front panel. Software can adjust either eligible input
+from 10 to 65 dB regardless of which control the physical encoder selects.
+The inputs must be unlinked, with phantom off and no plug-in ownership on
+the addressed input. The front Hi-Z jack overrides input 1 only.
+`mkii_mic_controls=N` and `mkii_source_switch=N` keep MIC low cut, polarity,
+PAD and source changes unavailable in software. Isolate outputs and disable
+input monitoring during testing. Gain changes can reach headphones even
+when MON is muted.
 
 ### Optional cold clock change
 
