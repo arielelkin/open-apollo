@@ -69,7 +69,7 @@ pub(super) fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &E
             let side = if output.meters.len() == 1 { "" } else if i == 0 { "L" } else { "R" };
             label(ui, Rect::new(left + 14.0, y, 25.0, 19.0), side, 12.0, DIM, Align::Left);
             let area = Rect::new(left + 56.0, y, width - 70.0, 19.0);
-            meter(bars.as_deref_mut().unwrap_or(ui), area, meters.read(mixer.store(), path));
+            meter(bars.as_deref_mut().unwrap_or(ui), area, meters.read(mixer, path));
         }
     }
     // A numeric or missing mute flag cannot identify the next action.

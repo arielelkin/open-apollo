@@ -199,9 +199,9 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         label(ui, Rect::new(x, 155.0, w, 34.0), &strip.name, 17.0, TEXT, Align::Center);
     }
     let meter_ui = bars.unwrap_or(ui);
-    for (i, path) in strip.meters.iter().filter(|m| mixer.panel_reports(&m.level())).enumerate() {
+    for (i, path) in strip.meters.iter().enumerate() {
         let (y, h) = if strip.is_stereo() { (234.0 + 21.0 * i as f32, 19.0) } else { (239.0, 24.0) };
-        meter(meter_ui, Rect::new(x, y, w, h), meters.read(mixer.store(), path));
+        meter(meter_ui, Rect::new(x, y, w, h), meters.read(mixer, path));
     }
     // Stored phantom state remains visible when the source is LINE or HI-Z.
     if let Some(p) = strip.preamp.as_ref().filter(|p| mixer.panel_reports(&p.phantom())) {
@@ -248,7 +248,7 @@ fn strips<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &EngineMixe
     let focus_path = "/devices/0/FrontPanelFocus";
     let focus = mixer.panel_value(focus_path).and_then(Value::as_str);
     let selected = |base: &str| mixer.panel_value(&format!("{base}/SelectedOnFront")).and_then(Value::as_bool) == Some(true);
-    meters.begin(std::time::Instant::now());
+    meters.begin(mixer.store().tree_revision(), std::time::Instant::now());
     let mut x = (layout(panel, mixer.desktop().is_some()).width - body_width(panel)) * 0.5;
     for strip in &panel.inputs {
         let n = strip.index.saturating_add(1);

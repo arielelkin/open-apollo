@@ -4,7 +4,7 @@
 //! null reading leaves the field in place but cannot enable an operation.
 
 use super::{EngineMixer, PanelControl};
-use ua_engine::{InputStrip, MeterPaths, Store, Value};
+use ua_engine::{InputStrip, MeterPaths, MeterReading, Store, Value};
 
 #[derive(Default)]
 pub struct PanelSurface {
@@ -34,7 +34,7 @@ impl PanelSurface {
         *self = Self { revisions, ..Self::default() };
         let tree = store.tree();
         let Some(t) = store.topology_for_device(0) else { return };
-        if tree.value("/devices/0/PanelReadOnly").and_then(Value::as_bool) != Some(true) { return; }
+        if !matches!(tree.value("/devices/0/PanelReadOnly"), Some(Value::Bool(true))) { return; }
         self.name = t.device_name.clone();
         self.talkback = tree.panel_reports(&t.talkback.on());
         self.alt = tree.panel_reports("/devices/0/AltMonSelection");
@@ -45,14 +45,12 @@ impl PanelSurface {
             s.preamp.as_ref().is_some_and(|p| {
                 reported(&p.base, &["Gain", "48V", "Pad", "LowCut", "Phase", "HiZ"])
             }) || reported(&s.base, &["IOType", "Stereo", "DirectMonitor"])
-                || s.meters.iter().any(|m| tree.panel_reports(&m.level()))
+                || !s.meters.is_empty()
         }).cloned().collect();
 
         for index in tree.indices("/devices/0/outputs") {
             let base = format!("/devices/0/outputs/{index}");
-            let meters: Vec<_> = tree.children(&format!("{base}/meters")).iter().take(2)
-                .map(|k| MeterPaths::new(format!("{base}/meters/{k}")))
-                .filter(|m| tree.panel_reports(&m.level())).collect();
+            let meters: Vec<_> = MeterPaths::reported(tree, &base).take(2).collect();
             // A selected-on-front flag alone can be an alias of a physical
             // output, e.g. CUE 1 mirroring the headphone jack.
             let switches = reported(&base, &["Mute", "DimOn", "MixToMono"]);
@@ -87,6 +85,15 @@ impl EngineMixer {
         &self.panel_surface
     }
 
+    /// The two presentations share the physical sample. Drawing scales
+    /// and near-floor smoothing belong to the presentation.
+    pub fn panel_meter(&self, path: &MeterPaths) -> MeterReading {
+        if !self.live_meters || !self.panel_live() {
+            return MeterReading::SILENT;
+        }
+        reported_meter(&self.store, path)
+    }
+
     pub(super) fn panel_ready(&self) -> bool {
         // Never loosen the monitor contract of an existing owner. The
         // standalone panel can also show read-only observers without a MON.
@@ -96,6 +103,21 @@ impl EngineMixer {
         let panel = self.panel_surface();
         !panel.inputs.is_empty() || !panel.outputs.is_empty() || panel.talkback || panel.alt
     }
+}
+
+fn reported_meter(store: &Store, path: &MeterPaths) -> MeterReading {
+    let tree = store.tree();
+    if !tree.panel_reports(&path.level()) {
+        return MeterReading::SILENT;
+    }
+    let mut reading = store.meter(&path.base);
+    if !tree.panel_reports(&path.peak()) {
+        reading.peak_db = MeterReading::FLOOR;
+    }
+    if !tree.panel_reports(&path.clip()) {
+        reading.clip = false;
+    }
+    reading
 }
 
 #[cfg(test)]
@@ -151,6 +173,67 @@ mod tests {
         assert!(mixer.panel_ready());
         assert!(mixer.panel_reports("/devices/0/inputs/2/preamps/0/Gain"));
         assert!(!mixer.panel_reports("/devices/0/inputs/0/preamps/0/Gain"));
+    }
+
+    #[test]
+    fn a_reused_meter_path_cannot_inherit_unreported_peaks_or_clips() {
+        let meter = MeterPaths::new("/devices/0/outputs/4/meters/1");
+        let mut tree = Tree::new();
+        tree.set_value("/devices/0/PanelReadOnly", true.into());
+        reported(&mut tree, &meter.level(), (-26.0).into());
+        reported(&mut tree, &meter.peak(), (-3.0).into());
+        reported(&mut tree, &meter.clip(), true.into());
+        let mut mixer = panel(tree.clone());
+        assert!(reported_meter(mixer.store(), &meter).clip);
+
+        tree.set_property(&meter.peak(), Property::with_value((-3.0).into()));
+        tree.set_property(&meter.clip(), Property::with_value(true.into()));
+        mixer.store_mut().load(Snapshot::new(tree.clone(), Default::default()));
+        assert_eq!(reported_meter(mixer.store(), &meter),
+                   MeterReading { level_db: -26.0, ..MeterReading::SILENT });
+        tree.set_property(&meter.level(), Property::with_value(0.0.into()));
+        mixer.store_mut().load(Snapshot::new(tree, Default::default()));
+        assert_eq!(reported_meter(mixer.store(), &meter), MeterReading::SILENT);
+    }
+
+    #[test]
+    fn both_views_find_reported_lanes_after_unused_slots() {
+        let mut tree = Tree::new();
+        let input = "/devices/0/inputs/0";
+        let output = "/devices/0/outputs/4";
+        reported(&mut tree, &format!("{output}/CRMonitorLevel"), (-34.0).into());
+        reported(&mut tree, &format!("{output}/Mute"), true.into());
+        tree.set_value(&format!("{output}/CRMonitorLevelTapered"), 0.5.into());
+        for base in [input, output] {
+            for i in [0, 1] {
+                tree.set_value(&format!("{base}/meters/{i}/MeterLevel"), 0.0.into());
+            }
+            reported(&mut tree, &format!("{base}/meters/3/MeterLevel"), Value::Null);
+        }
+        reported(&mut tree, &format!("{output}/meters/5/MeterLevel"), (-24.0).into());
+        let normal = ua_engine::Topology::from_tree(&tree);
+        assert_eq!(normal.input(0).unwrap().meters[0].base, format!("{input}/meters/0"));
+        assert_eq!(normal.monitor.unwrap().meters[1].base, format!("{output}/meters/1"));
+
+        tree.set_value("/devices/0/PanelReadOnly", true.into());
+        let mut mixer = panel(tree.clone());
+        let view = mixer.panel_surface();
+        let topology = mixer.store().topology();
+        assert_eq!(view.inputs.len(), 1);
+        assert_eq!(view.inputs[0].meters[0].base, format!("{input}/meters/3"));
+        let meters = &topology.monitor.as_ref().unwrap().meters;
+        assert_eq!(*meters, view.outputs[0].meters);
+        assert_eq!(meters[0].base, format!("{output}/meters/3"));
+        assert_eq!(meters[1].base, format!("{output}/meters/5"));
+
+        // A regular engine can replace an observer at the same endpoint.
+        // Its own mixer keeps the normal lanes, the panel drops all strips.
+        tree.set_value("/devices/0/PanelReadOnly", false.into());
+        mixer.store_mut().load(Snapshot::new(tree, Default::default()));
+        mixer.pump();
+        assert_eq!(mixer.store().topology().input(0).unwrap().meters[0].base, format!("{input}/meters/0"));
+        assert!(mixer.panel_surface().inputs.is_empty());
+        assert!(mixer.panel_surface().outputs.is_empty());
     }
 
     #[test]

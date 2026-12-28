@@ -710,9 +710,14 @@ fn twin_mkii_read_only_panel() {
     assert!(m.preamp(&s).is_none());
     assert_eq!(m.monitor_meters().level(), 0.0);
     d.set_readback(&[1]);
-    pump_until(&mut m, "heartbeat resumed", |m| m.preamp(&s).is_some());
+    pump_until(&mut m, "heartbeat resumed", |m| {
+        m.preamp(&s).is_some() && m.monitor_meters().left > 0.0
+    });
     assert!(m.monitor().mute);
     m.store_mut().disconnect();
+    // Both views must drop readings before the next UI pump.
+    assert_eq!(m.monitor_meters(), rack::model::MeterFrame::default());
+    assert!(m.preamp(&s).is_none());
     m.pump();
     assert!(m.session_name().contains("Offline"));
     assert!(m.devices().iter().all(|d| !d.online));
@@ -736,6 +741,12 @@ fn twin_panel_only_never_unlocks_or_inherits_defaults() {
     assert_eq!(m.panel_value(gain).unwrap().as_f64(), Some(38.0));
     assert_eq!(m.panel_value(hp).unwrap().as_f64(), Some(-74.0));
     assert!(m.panel_value("/devices/0/inputs/0/Name").is_none());
+    let meter = m.panel_surface().outputs[0].meters[0].clone();
+    pump_until(&mut m, "live observer meter", |m| {
+        let lane = m.panel_meter(&meter);
+        lane.level_db > ua_engine::MeterReading::FLOOR
+            && m.monitor_meters().left == rack::scales::meter_fraction(lane.level_db as f64)
+    });
     for path in [gain, hp, "/devices/0/inputs/0/preamps/0/48V", "/devices/0/inputs/0/preamps/0/HiZ"] {
         assert!(m.panel_value(path).is_some());
         m.store_mut().apply([(path.to_owned(), ua_engine::Value::Null)]);
@@ -761,9 +772,16 @@ fn twin_panel_only_never_unlocks_or_inherits_defaults() {
     // The full engine initializes its own DSP before announcing LISTENING.
     // Count everything from before our client connects, including its hello.
     let before_connect = normal.mark();
+    pump_until(&mut m, "live meter before replacement", |m| {
+        m.panel_meter(&meter).level_db > ua_engine::MeterReading::FLOOR
+    });
     m.store_mut().connect(ua_engine::Endpoint::new("127.0.0.1", normal.port), options);
+    assert_eq!(m.panel_meter(&meter), ua_engine::MeterReading::SILENT);
     pump_until(&mut m, "normal replacement", |m| *m.store().status() == ua_engine::Status::Live);
     assert!(!m.panel_live());
+    assert!(m.panel_surface().inputs.is_empty());
+    assert!(m.panel_surface().outputs.is_empty());
+    assert_eq!(m.monitor_meters(), rack::model::MeterFrame::default());
     assert_eq!(m.monitor().readout, "OFFLINE");
     assert!(m.panel_value(gain).is_none());
     m.apply(&Action::Toggle(id("settings", Control::WritesEnabled)));

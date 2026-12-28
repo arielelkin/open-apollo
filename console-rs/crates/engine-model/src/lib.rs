@@ -182,7 +182,7 @@ impl EngineMixer {
 
     fn panel_offline(&self) -> bool {
         // A heartbeat can expire between pumping the store and rendering.
-        self.panel == PanelMode::Offline || (self.panel_only && !self.panel_live())
+        self.panel == PanelMode::Offline || (self.panel == PanelMode::Live && !self.panel_live())
     }
 
     /// Only fields explicitly reported by the observer in this tree.
@@ -245,6 +245,9 @@ impl EngineMixer {
             self.panel = PanelMode::Offline;
         } else if previous != PanelMode::Normal {
             self.panel = PanelMode::EngineChanged;
+        }
+        if previous != self.panel {
+            self.ballistics.get_mut().clear();
         }
         let helper = self.helper.as_mut().is_some_and(|h| h.drain());
         if self.panel != PanelMode::Normal {
@@ -411,14 +414,11 @@ impl EngineMixer {
         if !self.live_meters || meters.is_empty() || self.panel_offline() {
             return MeterFrame::default();
         }
-        let keys: Vec<&str> = meters.iter().map(|m| m.base.as_str()).collect();
-        let r = self.store.meters().readings(&keys);
-        let l = r.first().copied().unwrap_or(MeterReading::SILENT);
-        let rr = r.get(1).copied().unwrap_or(l);
         if self.panel == PanelMode::Live {
-            // Show only the current probe sample. A null push maps to the
-            // meter floor and must clear both the bar and any held peak.
+            // The observer owns its peak and clip holds.
             use rack::scales::meter_fraction;
+            let l = self.panel_meter(&meters[0]);
+            let rr = meters.get(1).map(|p| self.panel_meter(p)).unwrap_or(l);
             return MeterFrame {
                 left: meter_fraction(l.level_db as f64),
                 right: meter_fraction(rr.level_db as f64),
@@ -428,6 +428,10 @@ impl EngineMixer {
                 clip_right: rr.clip,
             };
         }
+        let keys: Vec<&str> = meters.iter().map(|m| m.base.as_str()).collect();
+        let r = self.store.meters().readings(&keys);
+        let l = r.first().copied().unwrap_or(MeterReading::SILENT);
+        let rr = r.get(1).copied().unwrap_or(l);
         // Drawn with the engine's release and peak hold and Console's easing, against the frame
         // clock: the daemon publishes raw levels at its own rate.
         let now = self.frame_time.get().unwrap_or_else(|| self.meter_epoch.elapsed().as_secs_f64());

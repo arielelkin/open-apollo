@@ -2,7 +2,8 @@
 //! The observer and its peak/clip detection continue at their full rate.
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use ua_engine::{MeterPaths, MeterReading, Store};
+use engine_model::EngineMixer;
+use ua_engine::{MeterPaths, MeterReading};
 
 #[derive(Default)]
 pub struct Meters {
@@ -11,7 +12,7 @@ pub struct Meters {
     // Keep a quiet reading with its physical path when rows move. One
     // deadline bounds the cache and avoids alternating per-channel redraws.
     shown: HashMap<String, MeterReading>,
-    sampled: Option<Instant>,
+    sampled: Option<(u64, Instant)>,
 }
 
 fn quiet(r: MeterReading) -> bool {
@@ -28,18 +29,15 @@ impl Meters {
         self.shown.clear();
     }
 
-    pub fn begin(&mut self, now: Instant) {
-        if self.sampled.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250)) {
-            self.sampled = Some(now);
+    pub fn begin(&mut self, revision: u64, now: Instant) {
+        if self.sampled.is_none_or(|(tree, t)| tree != revision || now.duration_since(t) >= Duration::from_millis(250)) {
+            self.sampled = Some((revision, now));
             self.shown.clear();
         }
     }
 
-    pub fn read(&mut self, store: &Store, path: &MeterPaths) -> MeterReading {
-        let mut reading = store.meters().reading(&path.base);
-        if !store.tree().panel_reports(&path.clip()) { reading.clip = false; }
-        if !store.tree().panel_reports(&path.peak()) { reading.peak_db = MeterReading::FLOOR; }
-        self.update(&path.base, reading)
+    pub fn read(&mut self, mixer: &EngineMixer, path: &MeterPaths) -> MeterReading {
+        self.update(&path.base, mixer.panel_meter(path))
     }
 
     fn update(&mut self, path: &str, next: MeterReading) -> MeterReading {
@@ -71,23 +69,25 @@ mod tests {
     fn near_floor_variation_shares_a_presentation_deadline() {
         let mut meters = Meters::default();
         let t = Instant::now();
-        meters.begin(t);
+        meters.begin(1, t);
         assert_eq!(meters.update("lane/0", level(-58.0)), level(-58.0));
         for ms in [50, 100, 150, 200, 249] {
-            meters.begin(t + Duration::from_millis(ms));
+            meters.begin(1, t + Duration::from_millis(ms));
             assert_eq!(meters.update("lane/0", level(-56.3)), level(-58.0));
             assert_eq!(meters.update("lane/3", level(-61.0)), level(-61.0));
             assert_eq!(meters.update("lane/3", level(-60.0)), level(-61.0));
         }
-        meters.begin(t + Duration::from_millis(250));
+        meters.begin(1, t + Duration::from_millis(250));
         assert_eq!(meters.update("lane/0", level(-56.3)), level(-56.3));
+        meters.begin(2, t + Duration::from_millis(251));
+        assert_eq!(meters.update("lane/0", level(-58.0)), level(-58.0));
         assert_eq!(meters.update("lane/3", level(-60.0)), level(-60.0));
     }
 
     #[test]
     fn onset_clip_loss_and_recovery_always_show_immediately() {
         let mut meters = Meters::default();
-        meters.begin(Instant::now());
+        meters.begin(1, Instant::now());
         for event in [
             level(-54.0),
             level(-63.0),
@@ -106,7 +106,7 @@ mod tests {
     #[test]
     fn a_quiet_recovery_does_not_reuse_the_pre_gap_reading() {
         let mut meters = Meters::default();
-        meters.begin(Instant::now());
+        meters.begin(1, Instant::now());
         meters.update("lane/2", level(-60.0));
         meters.update("lane/2", MeterReading::SILENT);
         assert_eq!(meters.update("lane/2", level(-59.0)), level(-59.0));

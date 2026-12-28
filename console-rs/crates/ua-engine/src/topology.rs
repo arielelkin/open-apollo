@@ -26,6 +26,16 @@ impl MeterPaths {
     pub fn new(base: impl Into<String>) -> MeterPaths {
         MeterPaths { base: base.into() }
     }
+
+    /// Physical meter lanes in the observer's display order. A spare
+    /// descriptor slot must not take the place of a reported lane.
+    pub fn reported<'a>(tree: &'a Tree, base: &str) -> impl Iterator<Item = Self> + 'a {
+        let meters = format!("{base}/meters");
+        tree.children(&meters).iter()
+            .map(move |k| Self::new(format!("{meters}/{k}")))
+            .filter(|lane| tree.panel_reports(&lane.level()))
+    }
+
     pub fn level(&self) -> String {
         format!("{}/MeterLevel", self.base)
     }
@@ -987,9 +997,13 @@ impl Builder<'_> {
     }
 
     fn meters(&self, base: &str, stereo: bool) -> Vec<MeterPaths> {
+        let count = if stereo { 2 } else { 1 };
+        if self.panel {
+            return MeterPaths::reported(self.tree, base).take(count).collect();
+        }
         let all = self.tree.children(&format!("{base}/meters"));
         all.iter()
-            .take(if stereo { 2 } else { 1 })
+            .take(count)
             .map(|k| MeterPaths::new(format!("{base}/meters/{k}")))
             .collect()
     }
