@@ -5,6 +5,9 @@ use super::{Action, Control, ControlId, EngineMixer, OFFER, Offer, PREVIEW_WINDO
 use ua_engine::{Value, tapers};
 use PanelControl::*;
 
+mod turn;
+pub(super) use turn::Turn;
+
 pub(super) const CONTROLS: &str = "/devices/0/PanelControls";
 const HP: PanelControl = Headphones(1);
 const GAIN_STEPS: u16 = (tapers::preamp::MAX_DB - tapers::preamp::MIN_DB) as u16;
@@ -73,6 +76,10 @@ impl Grant<'_> {
         if self.policy != Policy::Desktop {
             return kind.drag(current, position, self.ceiling(kind));
         }
+        Self::desktop_target(kind, current, position)
+    }
+
+    fn desktop_target(kind: PanelControl, current: u8, position: f64) -> Option<u8> {
         if !(0.0..=1.0).contains(&position) { return None; }
         match kind {
             Level | HP if current <= 192 => Some((position * 192.0).round() as u8),
@@ -297,6 +304,26 @@ struct RuntimeControl<'a> {
     attenuate_only: bool,
 }
 
+impl RuntimeControl<'_> {
+    fn offer(self, kind: PanelControl, value: u8, mut target: (u8, bool)) -> Offer {
+        match kind {
+            Level => target.0 = value,
+            Mute => target.1 = value != 0,
+            _ => (),
+        }
+        Offer {
+            message: format!("{} {} {value}", self.grant.token, self.grant.key),
+            id: self.id,
+            target,
+            label: "",
+            input: None,
+            runtime: Some((kind, value)),
+            preview_from: kind.knob().then_some(self.current),
+            desktop3: self.grant.policy == Policy::Desktop,
+        }
+    }
+}
+
 impl PanelControl {
     fn knob(self) -> bool {
         matches!(self, Level | HP | Gain(_))
@@ -308,6 +335,14 @@ impl PanelControl {
         let (_, name) = id.strip.strip_prefix("panel-")?.split_once('-')?;
         if let Some((_, _, channel)) = gain_alias(name) { return Some(Gain(channel)); }
         KEYS.iter().find_map(|&(key, kind)| (key == name).then_some(kind))
+    }
+
+    /// An accepted turn keeps its original hit through readbacks. An
+    /// unexpected replacement on the same knob ends the active gesture.
+    /// A preview made while another knob was busy was never a live edit.
+    pub fn replaced_turn(previous: &ControlId, next: &ControlId) -> bool {
+        previous != next && !previous.strip.starts_with("panel-~")
+            && Self::from_id(previous).is_some_and(|k| k.knob() && Self::from_id(next) == Some(k))
     }
 
     fn value(self, mixer: &EngineMixer) -> Option<u8> {
@@ -567,6 +602,11 @@ impl EngineMixer {
     }
 
     pub fn panel_control(&self, kind: PanelControl) -> Option<ControlId> {
+        // Keep a wheel burst on its original coordinates even as the owner
+        // rotates the wire token. Sending always requires runtime_control().
+        if let Some(turn) = self.turn_for(kind).filter(|t| !t.released) {
+            return Some(turn.id.clone());
+        }
         self.runtime_control(kind).map(|control| control.id)
     }
 
@@ -575,22 +615,40 @@ impl EngineMixer {
     }
 
     pub(super) fn has_runtime_control(&self) -> bool {
-        KEYS.iter().any(|(_, kind)| self.panel_control(*kind).is_some())
+        KEYS.iter().any(|(_, kind)| self.runtime_control(*kind).is_some())
     }
 
     pub(super) fn current_drag(&self, id: &ControlId) -> bool {
         PanelControl::from_id(id).is_some_and(|kind| kind.knob() && self.panel_control(kind).as_ref() == Some(id))
     }
 
+    pub(crate) fn cancel_panel_preview(&mut self) {
+        if let Some(client) = &mut self.monitor_client { client.drag = None; }
+    }
+
     pub fn cancel_panel_drag(&mut self) -> bool {
-        self.monitor_client.as_mut().is_some_and(|client| client.drag.take().is_some())
+        self.monitor_client.as_mut().is_some_and(|client| {
+            let dragged = client.drag.take().is_some();
+            client.turn.take().is_some() || dragged
+        })
+    }
+
+    pub fn panel_turning(&self, kind: PanelControl) -> bool {
+        if let Some(turn) = self.turn_for(kind) {
+            return !turn.released && turn.goal != turn.origin;
+        }
+        self.monitor_client.as_ref().and_then(|c| c.drag.as_ref()).is_some_and(|(id, value)| {
+            PanelControl::from_id(id) == Some(kind) && Some(*value) != kind.value(self)
+        })
     }
 
     /// Paint a gesture through release until hardware moves. The preview
     /// never becomes the source for hit testing, new commands or receipts.
     pub fn panel_preview(&self, kind: PanelControl) -> Option<f64> {
         let client = self.monitor_client.as_ref()?;
-        let value = if let Some((id, value)) = client.drag.as_ref().filter(|(id, _)| PanelControl::from_id(id) == Some(kind)) {
+        let value = if let Some(turn) = self.turn_for(kind) {
+            turn.goal
+        } else if let Some((id, value)) = client.drag.as_ref().filter(|(id, _)| PanelControl::from_id(id) == Some(kind)) {
             if self.panel_control(kind)? != *id { return None; }
             *value
         } else {
@@ -620,55 +678,56 @@ impl EngineMixer {
     pub(super) fn runtime_offer(&mut self, action: &Action) -> Option<Offer> {
         let id = action.id();
         let kind = PanelControl::from_id(id)?;
-        let RuntimeControl { id: current_id, current, attenuate_only, grant } = self.runtime_control(kind)?;
-        if current_id != *id { return None; }
-        let command = format!("{} {}", grant.token, grant.key);
-        let ceiling = grant.ceiling(kind);
-        let policy = grant.policy;
-        let next = match action {
-            Action::Set(_, value) => grant.target(kind, current, *value),
-            _ => None,
-        };
-        let mut target = self.panel_mon()?;
-        let client = self.monitor_client.as_mut()?;
+        if matches!(action, Action::GestureBegin(_)) && kind.knob() {
+            // A wheel retarget replaces a held gesture without an End,
+            // even if the new hit expired before dispatch. Preserve a
+            // released final position while previewing a different knob.
+            let client = self.monitor_client.as_mut()?;
+            client.turn.take_if(|t| !t.released);
+            client.drag = None;
+        }
+        let drag = if matches!(action, Action::GestureEnd(_)) {
+            self.monitor_client.as_mut()?.drag.take()
+        } else { None };
+        let control = self.runtime_control(kind)?;
+        if control.id != *id { return None; }
+        let current = control.current;
+        let policy = control.grant.policy;
+        let client = self.monitor_client.as_ref()?;
         let knob = kind.knob();
         let value = match action {
+            Action::GestureBegin(_) if knob && policy == Policy::Desktop
+                && client.pending.is_none() && client.turn.is_none() => {
+                let focus = self.panel_value("/devices/0/FrontPanelFocus")?.as_str()?;
+                let turn = Turn::new(kind, control, focus);
+                self.monitor_client.as_mut()?.turn = Some(turn);
+                return None;
+            }
             Action::GestureBegin(_) if knob => {
-                client.drag = Some((id.clone(), current));
+                self.monitor_client.as_mut()?.drag = Some((id.clone(), current));
                 return None;
             }
-            Action::Set(_, _) if knob => {
-                let (_, preview) = client.drag.as_mut().filter(|(active, _)| active == id)?;
-                let next = next?;
-                *preview = if attenuate_only { next.min(current) } else { next };
+            Action::Set(_, position) if knob => {
+                let next = control.grant.target(kind, current, *position)?;
+                let value = if control.attenuate_only { next.min(current) } else { next };
+                let (_, preview) = self.monitor_client.as_mut()?.drag.as_mut().filter(|(active, _)| active == id)?;
+                *preview = value;
                 return None;
             }
-            Action::GestureEnd(_) if knob => client.drag.take().filter(|(active, _)| active == id)?.1,
+            Action::GestureEnd(_) if knob => drag.filter(|(active, _)| active == id)?.1,
             Action::Tap(_) if !knob && client.drag.is_none() => 1 - current,
             _ => return None,
         };
-        if client.pending.is_some() || value == current || (attenuate_only && value > current) { return None; }
+        if client.pending.is_some() || client.turn.is_some() || value == current
+            || (control.attenuate_only && value > current) { return None; }
         if policy != Policy::Desktop {
+            let ceiling = control.grant.ceiling(kind);
             if kind == HP && (value > 148 || value > hp_limit(current, ceiling)) { return None; }
             if let Gain(_) = kind {
                 if value.abs_diff(current) != 1 || !(10..=ceiling.unwrap_or(47)).contains(&value) { return None; }
             }
         }
-        match kind {
-            Level => target.0 = value,
-            Mute => target.1 = value != 0,
-            _ => (),
-        }
-        Some(Offer {
-            message: format!("{command} {value}"),
-            id: current_id,
-            target,
-            label: "",
-            input: None,
-            runtime: Some((kind, value)),
-            preview_from: knob.then_some(current),
-            desktop3: policy == Policy::Desktop,
-        })
+        Some(control.offer(kind, value, self.panel_mon()?))
     }
 }
 
@@ -730,6 +789,29 @@ mod tests {
                 assert!(capability(&format!("{msg} {conflict}{}", i + 1), Level, true).is_none());
             }
             assert!(capability(&format!("{token} level {alias}"), Level, false).is_none());
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_wheel_retarget_drops_a_held_turn_even_if_the_new_hit_has_expired() {
+        let mut mixer = EngineMixer::new(ua_engine::Store::new());
+        mixer.panel_only = true;
+        let mut mixer = mixer.with_monitor_socket(Some("/unused".into()));
+        for released in [false, true] {
+            let text = "0123456789abcdef0123456789abcdef desktop3 hp level";
+            let grant = capability(text, Level, true).unwrap();
+            let id = Level.id(&grant, "monitor", 126);
+            let control = RuntimeControl { current: 126, attenuate_only: false, grant, id: id.clone() };
+            let client = mixer.monitor_client.as_mut().unwrap();
+            client.turn = Some(Turn::new(Level, control, "monitor"));
+            assert!(mixer.update_turn(&Action::Set(id.clone(), 0.5)));
+            if released { assert!(mixer.update_turn(&Action::GestureEnd(id))); }
+            let hp = HP.id(&capability(text, HP, true).unwrap(), "monitor", 0);
+            assert!(mixer.runtime_offer(&Action::GestureBegin(hp)).is_none());
+            mixer.cancel_panel_preview();
+            assert_eq!(mixer.turn_for(Level).is_some(), released);
+            assert_eq!(mixer.cancel_panel_drag(), released);
         }
     }
 

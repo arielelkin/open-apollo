@@ -1343,8 +1343,8 @@ impl ApplicationHandler for App {
         if self.mixer.expire_modifier(self.model.as_ref(), Instant::now()) {
             self.changed();
         }
-        // A wheel has no button release. Submit once when the burst ends,
-        // letting the model discard preview-only gestures before it pumps.
+        // A wheel has no button release. Close the gesture after a pause.
+        // The desktop owner can already be confirming a live movement.
         if let Some(end) = self.encoder_wheel.finish_if_due(now) {
             self.apply(vec![end]);
         }
@@ -1503,8 +1503,8 @@ impl App {
                 self.focus_check |= self.main_focused && self.mixer.menu.is_some();
                 self.main_focused = false;
                 if self.panel_keyboard.clear() { self.changed(); }
-                // Losing focus cancels a preview. Only an actual release
-                // should submit a physical control change.
+                // Discard any unsent positions before pointer_up(). The
+                // compositor may deliver the real release elsewhere.
                 self.cancel_panel_drag();
                 let actions = self.interaction.pointer_up();
                 self.apply(actions);

@@ -77,6 +77,9 @@ pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect
     let color = if preview.is_some() { AMBER } else if enabled { TEXT } else { DIM };
     let size = if input { 15.0 } else if r.w < 130.0 { 14.0 } else { 16.0 };
     label(ui, text, &value, size, color, Align::Center);
+    if mixer.panel_turning(kind) {
+        for edge in keyboard::outline(r) { ui.fill(edge, AMBER); }
+    }
     if let (Some(id), Some(db)) = (action, db) {
         let (value, steps) = kind.encoder(db);
         ui.hit(r, id, HitKind::Encoder { value, steps, span: 300.0 });

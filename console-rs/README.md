@@ -81,18 +81,24 @@ by up to 6 dB. Input gain changes by 1 dB per notch.
 If a Twin MkII reads 0 dB on LINE, the first
 upward step reaches 10 dB, its lowest writable gain. Scrolling down
 from zero leaves the gain alone.
-Amber marks a preview. The device reading takes over as soon as it moves.
-In desktop mode 3 you can preview another knob while Console checks
-a level, gain or switch change. A preview started during that check
-is discarded. Start a new drag or scroll again after the check to
-change the setting. Switches wait for fresh readback.
-Press **Esc** to cancel a gesture. A dimmed number is read-only.
+With the Twin's desktop controls, gain, MON and headphone levels change
+as you drag. Console sends the first change immediately. While the device
+confirms it, Console keeps just the latest position. An amber number shows
+the requested value. The outline disappears when you release the knob or
+stop scrolling. **Esc** cancels unsent changes. It cannot undo a change
+that has already reached the device.
+
+While a change is pending, a different knob can show a preview. Start a
+fresh gesture after confirmation to change that second knob. An unexpected
+readback or a declined request ends the current gesture. Switches wait for
+fresh readback. A dimmed number is read-only.
 The green strip header always follows the physical selector.
 
 Clicking, dragging or scrolling a knob selects it for the arrow keys
 without moving the physical selector. Wait for a scroll to finish before
-using the keys. **Tab** or **Shift+Tab** moves the amber outline between
-available controls. Arrow keys move outputs by 0.5 dB and input gain by
+using the keys. **Tab** or **Shift+Tab** moves keyboard focus between
+available controls. A focused knob has an amber underline.
+Arrow keys move outputs by 0.5 dB and input gain by
 1 dB. **Space** or **Enter**
 toggles a switch. Each press sends at most one change. **Esc** clears
 keyboard focus.

@@ -1004,11 +1004,15 @@ impl MixerModel for EngineMixer {
                 if let Some(session) = &self.desktop && **strip == session.id() {
                     session.request(name);
                 }
+            } else if self.update_turn(action) {
+                // Fold in the latest position before a receipt can release
+                // the next write. pump() also checks the session and grant.
+                self.pump();
             } else {
-                // A gesture ending during readback is a local preview.
+                // A different gesture ending during readback is a local preview.
                 // Do not let a receipt arriving in pump() turn it into a write.
                 if matches!(action, Action::GestureEnd(_)) && self.panel_change_pending() {
-                    self.cancel_panel_drag();
+                    self.cancel_panel_preview();
                     return;
                 }
                 // Invalidate stale tokens and desktop phases before accepting

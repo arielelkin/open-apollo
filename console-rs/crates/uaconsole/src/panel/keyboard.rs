@@ -8,10 +8,22 @@ use winit::keyboard::NamedKey;
 pub struct Keyboard {
     // Keep only the control kind. Never retain a token or a proposed target.
     focus: Option<PanelControl>,
+    tabbed: bool,
+}
+
+pub(super) fn outline(rect: Rect) -> [Rect; 4] {
+    let r = rect.inset(-3.0, -3.0, -3.0, -3.0);
+    [
+        Rect::new(r.x, r.y, r.w, 2.0),
+        Rect::new(r.x, r.y + r.h - 2.0, r.w, 2.0),
+        Rect::new(r.x, r.y, 2.0, r.h),
+        Rect::new(r.x + r.w - 2.0, r.y, 2.0, r.h),
+    ]
 }
 
 impl Keyboard {
     pub fn clear(&mut self) -> bool {
+        self.tabbed = false;
         self.focus.take().is_some()
     }
 
@@ -19,7 +31,11 @@ impl Keyboard {
     /// This selects a local arrow-key target, never the physical selector.
     pub fn follow_gesture(&mut self, actions: &[Action]) {
         if let Some(Action::GestureBegin(id)) = actions.first() {
-            self.focus = PanelControl::from_id(id);
+            let next = PanelControl::from_id(id);
+            // An arrow press emits the whole gesture at once. Preserve
+            // its Tab indicator, but never leave a box after pointer input.
+            self.tabbed &= self.focus == next && matches!(actions.last(), Some(Action::GestureEnd(_)));
+            self.focus = next;
         }
     }
 
@@ -34,6 +50,7 @@ impl Keyboard {
             if shift { order.reverse(); }
             self.focus = order.iter().position(|k| Some(*k) == self.focus)
                 .and_then(|i| order.get(i + 1)).or(order.first()).copied();
+            self.tabbed = true;
             return vec![];
         }
         let Some(focus) = self.focus else { return vec![] };
@@ -44,6 +61,7 @@ impl Keyboard {
             (HitKind::Tap, Enter | Space) => vec![Action::Tap(hit.id.clone())],
             (HitKind::Encoder { .. }, ArrowUp | ArrowRight | ArrowDown | ArrowLeft) => {
                 let lines = if matches!(key, ArrowUp | ArrowRight) { 1.0 } else { -1.0 };
+                self.tabbed = true;
                 // Arrow keys always move by one hardware tick.
                 crate::input::wheel_actions(std::slice::from_ref(hit), hit.rect.x + 1.0, hit.rect.y + 1.0,
                                             lines, true, false).unwrap_or_default()
@@ -53,15 +71,16 @@ impl Keyboard {
     }
 
     pub fn draw(&self, hits: &[Hit], list: &mut DrawList) {
+        if !self.tabbed { return; }
         let Some(focus) = self.focus else { return };
         for hit in hits.iter().filter(|h| PanelControl::from_id(&h.id) == Some(focus)) {
-            let r = hit.rect.inset(-3.0, -3.0, -3.0, -3.0);
-            for rect in [
-                Rect::new(r.x, r.y, r.w, 2.0),
-                Rect::new(r.x, r.y + r.h - 2.0, r.w, 2.0),
-                Rect::new(r.x, r.y, 2.0, r.h),
-                Rect::new(r.x + r.w - 2.0, r.y, 2.0, r.h),
-            ] {
+            if matches!(hit.kind, HitKind::Encoder { .. }) {
+                let r = hit.rect;
+                let rect = Rect::new(r.x + r.w * 0.35, r.y + r.h - 3.0, r.w * 0.3, 2.0);
+                list.push(Draw::Fill { rect, color: super::AMBER });
+                continue;
+            }
+            for rect in outline(hit.rect) {
                 list.push(Draw::Fill { rect, color: super::AMBER });
             }
         }
@@ -92,9 +111,15 @@ mod tests {
         keyboard.follow_gesture(&[Action::Set(first.id.clone(), 0.5)]);
         keyboard.follow_gesture(&[Action::GestureEnd(first.id)]);
         assert_eq!(keyboard.focus, Some(PanelControl::Gain(1)));
+        let mut list = DrawList::default();
+        keyboard.draw(std::slice::from_ref(&next), &mut list);
+        assert_eq!(list.len(), 0);
         assert!(keyboard.key(&[other], ArrowUp, false).is_empty());
         let actions = keyboard.key(std::slice::from_ref(&next), ArrowUp, false);
         assert_eq!(actions.first(), Some(&Action::GestureBegin(next.id.clone())));
+        keyboard.follow_gesture(&actions);
+        keyboard.draw(std::slice::from_ref(&next), &mut list);
+        assert_eq!(list.len(), 1);
         assert!(keyboard.clear());
         assert!(keyboard.key(&[next], ArrowUp, false).is_empty());
     }
@@ -113,6 +138,9 @@ mod tests {
         assert_eq!(list.len(), 8);
         assert!(keyboard.key(&hits, ArrowUp, false).is_empty());
         keyboard.key(&hits, Tab, false);
+        let mut marks = DrawList::default();
+        keyboard.draw(&hits, &mut marks);
+        assert_eq!(marks.len(), 1, "knob keyboard focus is an underline");
         assert!(keyboard.key(&hits, Enter, false).is_empty());
         assert!(keyboard.key(&hits[..3], ArrowUp, false).is_empty());
         let next = hit("panel-new-hp", hp);

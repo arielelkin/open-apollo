@@ -37,7 +37,7 @@ impl ClickTracker {
 
 /// Group a short burst of wheel events into one encoder gesture. Many
 /// touchpads deliver fractions of a line. Keep those within the same
-/// control and owner token, never across a change of physical selection.
+/// gesture. A confirmed desktop movement may renew its owner token.
 #[derive(Default)]
 pub struct Wheel {
     turn: Option<Turn>,
@@ -45,6 +45,7 @@ pub struct Wheel {
 
 struct Turn {
     id: ControlId,
+    rect: houston::Rect,
     origin: f64,
     position: f64,
     residual: f64,
@@ -69,14 +70,33 @@ impl Wheel {
     /// existing Alt gesture for faders and other controls over scroll areas.
     pub fn scroll(&mut self, hits: &[Hit], pos: (f32, f32), lines: f64, fine: bool, alt: bool) -> Option<Vec<Action>> {
         if !lines.is_finite() || lines == 0.0 { return None; }
-        let hit = hits.iter().rev().find(|h| h.rect.contains(pos.0, pos.1))?;
+        let hit = hits.iter().rev().find(|h| h.rect.contains(pos.0, pos.1));
+        let end = Instant::now() + Duration::from_millis(120);
+        // After a physical override or a decline, wait for the wheel to
+        // stop before using the replacement grant. The hit may disappear
+        // temporarily. Even fractional input or motion against an end
+        // stop is part of the original burst.
+        if let Some(t) = &mut self.turn {
+            let interrupted = match hit {
+                Some(Hit { kind: HitKind::Encoder { steps, .. }, id, .. }) if *steps > 0 =>
+                    engine_model::PanelControl::replaced_turn(&t.id, id),
+                _ => t.rect.contains(pos.0, pos.1),
+            };
+            if interrupted {
+                t.end = end;
+                return Some(Vec::new());
+            }
+        }
+        let hit = hit?;
         let id = &hit.id;
         match &hit.kind {
             HitKind::Encoder { value, steps, .. } if *steps > 0 => {
                 let mut actions = Vec::new();
-                let end = Instant::now() + Duration::from_millis(120);
                 if self.turn.as_ref().is_none_or(|t| t.id != *id) {
-                    self.turn = Some(Turn { id: id.clone(), origin: *value, position: *value, residual: 0.0, end });
+                    self.turn = Some(Turn {
+                        id: id.clone(), rect: hit.rect, origin: *value, position: *value,
+                        residual: 0.0, end,
+                    });
                     actions.push(Action::GestureBegin(id.clone()));
                 }
                 let turn = self.turn.as_mut().unwrap();
@@ -296,6 +316,79 @@ mod tests {
     }
 
     #[test]
+    fn wheel_at_a_stop_cannot_oppose_a_physical_level_change() {
+        for (key, control, steps) in [
+            ("level", Control::MonitorLevel, 192),
+            ("hp", Control::MonitorLevel, 192),
+            ("gain1", Control::Preamp("preamp_gain".into()), 55),
+        ] {
+            for (start, direction) in [(0.0, -1.0), (1.0, 1.0)] {
+                let mut wheel = Wheel::default();
+                let pos = (5.0, 5.0);
+                let id = ControlId { strip: format!("panel-first-{key}").into(), control: control.clone() };
+                let mut hits = [Hit {
+                    rect: Rect::new(0.0, 0.0, 10.0, 10.0), id: id.clone(),
+                    kind: HitKind::Encoder { value: start, steps, span: 300.0 },
+                }];
+                for _ in 0..4 { wheel.scroll(&hits, pos, direction * 0.125, false, false).unwrap(); }
+                hits[0].id.strip = format!("panel-override-{key}").into();
+                hits[0].kind = HitKind::Encoder { value: 0.5, steps, span: 300.0 };
+                assert!(wheel.scroll(&hits, pos, direction, false, false).unwrap().is_empty());
+                assert_eq!(wheel.finish_if_due(wheel.deadline().unwrap()), Some(Action::GestureEnd(id)));
+                assert!(matches!(wheel.scroll(&hits, pos, direction, false, false).unwrap().as_slice(),
+                                 [Action::GestureBegin(new), Action::Set(_, _)] if new == &hits[0].id));
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_reversal_and_missing_hits_do_not_rearm_an_interrupted_burst() {
+        let mut wheel = Wheel::default();
+        let pos = (5.0, 5.0);
+        let id = ControlId { strip: "panel-first.monitor.96-level".into(), control: Control::MonitorLevel };
+        let mut hits = [Hit {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0), id: id.clone(),
+            kind: HitKind::Encoder { value: 0.5, steps: 192, span: 300.0 },
+        }];
+        wheel.scroll(&hits, pos, 3.0, false, false).unwrap();
+        assert_eq!(wheel.scroll(&hits, pos, -3.0, false, false).unwrap(), [Action::Set(id.clone(), 0.5)]);
+        let before = Instant::now();
+        wheel.turn.as_mut().unwrap().end = before;
+        assert!(wheel.scroll(&[], pos, 1.0, false, false).unwrap().is_empty());
+        assert!(wheel.finish_if_due(before).is_none());
+        for token in ["panel-~wait.monitor.96-level", "panel-fresh.monitor.96-level"] {
+            hits[0].id.strip = token.into();
+            assert!(wheel.scroll(&hits, pos, 1.0, false, false).unwrap().is_empty());
+        }
+        assert_eq!(wheel.finish(), Some(Action::GestureEnd(id)));
+    }
+
+    #[test]
+    fn wheel_momentum_stops_after_an_override_until_the_burst_ends() {
+        let mut wheel = Wheel::default();
+        let pos = (5.0, 5.0);
+        let id = ControlId { strip: "panel-first.monitor.96-level".into(), control: Control::MonitorLevel };
+        let mut hits = [Hit {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0), id: id.clone(),
+            kind: HitKind::Encoder { value: 0.5, steps: 192, span: 300.0 },
+        }];
+        assert_eq!(wheel.scroll(&hits, pos, 20.0, false, false).unwrap(),
+                   [Action::GestureBegin(id.clone()), Action::Set(id.clone(), 108.0 / 192.0)]);
+        for token in ["panel-changed.monitor.48-level", "panel-next.monitor.48-level"] {
+            hits[0].id.strip = token.into();
+            hits[0].kind = HitKind::Encoder { value: 0.25, steps: 192, span: 300.0 };
+            assert!(wheel.scroll(&hits, pos, 1.0, false, false).unwrap().is_empty());
+        }
+        assert_eq!(wheel.finish_if_due(wheel.deadline().unwrap()), Some(Action::GestureEnd(id)));
+        let next = &hits[0].id;
+        assert_eq!(wheel.scroll(&hits, pos, 1.0, false, false).unwrap(),
+                   [Action::GestureBegin(next.clone()), Action::Set(next.clone(), 52.0 / 192.0)]);
+        hits[0].id.strip = "panel-next.monitor.96-hp".into();
+        assert_eq!(wheel.scroll(&hits, pos, 0.1, false, false).unwrap(),
+                   [Action::GestureBegin(hits[0].id.clone())]);
+    }
+
+    #[test]
     fn pending_wheel_timer_cannot_finish_a_fresh_gesture_or_carry_over_ticks() {
         let preview = ControlId { strip: "panel-~new.monitor.96-level".into(), control: Control::MonitorLevel };
         let ready = ControlId { strip: "panel-new.monitor.96-level".into(), control: Control::MonitorLevel };
@@ -343,8 +436,8 @@ mod tests {
         assert!(wheel.finish_if_due(end).is_none() && wheel.deadline().is_none());
         wheel.scroll(&hits, pos, 0.125, false, false);
         hits[0].id.strip = "panel-second-hp".into();
-        assert_eq!(wheel.scroll(&hits, pos, 0.125, false, false).unwrap(),
-                   [Action::GestureBegin(hits[0].id.clone())]);
+        // A replaced grant cancels even a fractional first movement.
+        assert!(wheel.scroll(&hits, pos, 0.125, false, false).unwrap().is_empty());
         let cancelled = wheel.deadline().unwrap();
         wheel.finish(); // On focus loss the application discards the end.
         assert!(wheel.finish_if_due(cancelled).is_none());

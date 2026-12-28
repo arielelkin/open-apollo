@@ -149,6 +149,7 @@ pub(crate) struct Client {
     failed: bool,
     ended: bool,
     drag: Option<(ControlId, u8)>,
+    turn: Option<twin_mkii::Turn>,
     consumed: Option<(String, Receipt)>,
     // The observer can deliver the next grant before the socket receipt.
     // Keep the result visible independently of control availability.
@@ -162,7 +163,7 @@ impl EngineMixer {
         if cfg!(target_os = "linux") && self.panel_only {
             self.monitor_client = socket.filter(|p| p.is_absolute()).map(|socket| Client {
                 socket, generation: None, desktop_session: None, pending: None, verified: None,
-                failed: false, ended: false, drag: None, consumed: None, notice: None, recent: None,
+                failed: false, ended: false, drag: None, turn: None, consumed: None, notice: None, recent: None,
             });
         }
         self
@@ -230,7 +231,8 @@ impl EngineMixer {
     }
 
     pub fn panel_change_pending(&self) -> bool {
-        self.monitor_client.as_ref().is_some_and(|client| client.pending.is_some())
+        self.monitor_client.as_ref().is_some_and(|c| c.pending.is_some()
+            || c.turn.as_ref().is_some_and(|t| t.released))
     }
 
     pub fn panel_controls_ready(&self) -> bool {
@@ -294,7 +296,10 @@ impl EngineMixer {
         } else {
             self.current_offer().filter(|o| matches!(action, Action::Tap(id) if o.id == *id))
         };
-        let Some(offer) = offer else { return };
+        if let Some(offer) = offer { self.dispatch_monitor(offer); }
+    }
+
+    fn dispatch_monitor(&mut self, offer: Offer) {
         let painted = (offer.desktop3 && self.desktop.is_some()).then(|| self.available_controls());
         let preview_grant = self.runtime_property().filter(|_| offer.physical_control()).map(str::to_owned);
         let client = self.monitor_client.as_mut().unwrap();
@@ -327,7 +332,7 @@ impl EngineMixer {
         });
         let stale_drag = self.monitor_client.as_ref().and_then(|c| c.drag.as_ref())
             .is_some_and(|(id, _)| !self.current_drag(id));
-        if stale_drag { self.cancel_panel_drag(); }
+        if stale_drag { self.cancel_panel_preview(); }
         let live = self.panel_mon().filter(|_| self.monitor_capable());
         let confirmed = self.monitor_client.as_ref().and_then(|c| c.pending.as_ref())
             .is_none_or(|p| self.runtime_confirmed(&p.offer));
@@ -351,7 +356,8 @@ impl EngineMixer {
         } else if self.desktop.is_none() && client.generation.is_none() && live.is_some() {
             client.generation = generation;
         }
-        changed || stale_drag || expired || refreshed || renewed
+        let turn = self.advance_turn();
+        changed || stale_drag || expired || refreshed || renewed || turn
     }
 }
 
@@ -374,13 +380,14 @@ impl Client {
         self.notice = None;
         self.recent = None;
         self.drag = None;
+        self.turn = None;
         true
     }
 
     fn poll(&mut self, live: Option<(u8, bool)>, generation: Option<u64>, confirmed: bool) -> bool {
         let changed = self.poll_receipt(live, generation, confirmed);
-        // No pending gesture may survive a receipt, including a held
-        // pointer or a wheel burst whose end timer has not yet fired.
+        // A preview begun during someone else's pending change never
+        // becomes a live turn, even if the pointer is still held.
         if changed { self.drag = None; }
         let expired = self.notice.take_if(|(at, _)| at.elapsed() >= Duration::from_secs(2));
         changed || expired.is_some()
@@ -481,7 +488,7 @@ mod tests {
         let offer = parse("0123456789abcdef0123456789abcdef 148 0 136 0", (148, false)).unwrap();
         let request = Pending { offer, start: Instant::now(), result, received: false, preview_grant: None };
         (Client { socket: PathBuf::new(), generation: Some(5), desktop_session: None, pending: Some(request),
-                  verified: None, failed: false, ended: false, drag: None, consumed: None,
+                  verified: None, failed: false, ended: false, drag: None, turn: None, consumed: None,
                   notice: None, recent: None }, sender)
     }
 

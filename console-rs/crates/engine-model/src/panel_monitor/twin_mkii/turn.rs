@@ -1,0 +1,109 @@
+//! Continuous desktop turns. Keep one hardware operation in flight and
+//! one replaceable pointer position. Only a confirmed edit may hand the
+//! gesture to a fresh grant. Never send a backlog of intermediate levels.
+use super::{Action, ControlId, EngineMixer, Grant, Offer, PREVIEW_WINDOW, PanelControl, Policy, RuntimeControl};
+use super::super::Receipt;
+use std::time::Instant;
+
+pub(crate) struct Turn {
+    pub(super) id: ControlId,
+    kind: PanelControl,
+    focus: String,
+    key: &'static str,
+    mic: bool,
+    pub(super) origin: u8,
+    pub(super) goal: u8,
+    sent: u8,
+    // None between dispatch and the first matching new grant.
+    bound: Option<ControlId>,
+    moved: Instant,
+    pub(in super::super) released: bool,
+}
+
+enum Step {
+    Hold,
+    Send(Offer),
+}
+
+impl Turn {
+    pub(super) fn new(kind: PanelControl, control: RuntimeControl<'_>, focus: &str) -> Self {
+        let RuntimeControl { current, grant, id, .. } = control;
+        Self {
+            bound: Some(id.clone()), id, kind, focus: focus.to_owned(), key: grant.key, mic: grant.mic_edit,
+            origin: current, goal: current, sent: current, moved: Instant::now(), released: false,
+        }
+    }
+
+    fn step(&mut self, mixer: &EngineMixer) -> Option<Step> {
+        let client = mixer.monitor_client.as_ref()?;
+        if client.failed || client.ended || !mixer.panel_live()
+            || mixer.panel_value("/devices/0/FrontPanelFocus")?.as_str()? != self.focus
+            || (self.sent != self.goal && self.moved.elapsed() >= PREVIEW_WINDOW)
+        {
+            return None;
+        }
+        let live = self.kind.value(mixer)?;
+        if let Some(p) = &client.pending {
+            // A physical turn to a third value always takes precedence.
+            return (self.bound.is_none() && p.offer.runtime == Some((self.kind, self.sent))
+                && (live == self.sent || Some(live) == p.offer.preview_from)).then_some(Step::Hold);
+        }
+        if live != self.sent { return None; }
+        if self.bound.is_none() {
+            let (used, Receipt::Confirmed) = client.consumed.as_ref()? else { return None };
+            // The grant subscription can lag the receipt and readback.
+            let text = mixer.runtime_property()?;
+            if text.is_empty() || text.split_once(' ')?.0 == used { return Some(Step::Hold); }
+        }
+        let control = mixer.runtime_control(self.kind)?;
+        if control.grant.policy != Policy::Desktop || control.grant.key != self.key
+            || control.grant.mic_edit != self.mic || self.bound.as_ref().is_some_and(|id| id != &control.id)
+        {
+            return None;
+        }
+        if self.sent == self.goal {
+            self.bound = Some(control.id);
+            return Some(Step::Hold);
+        }
+        self.sent = self.goal;
+        self.bound = None;
+        Some(Step::Send(control.offer(self.kind, self.goal, mixer.panel_mon()?)))
+    }
+}
+
+impl EngineMixer {
+    pub(super) fn turn_for(&self, kind: PanelControl) -> Option<&Turn> {
+        self.monitor_client.as_ref()?.turn.as_ref().filter(|t| t.kind == kind)
+    }
+
+    pub(crate) fn update_turn(&mut self, action: &Action) -> bool {
+        let Some(turn) = self.monitor_client.as_mut().and_then(|c| c.turn.as_mut()) else { return false };
+        if turn.released || turn.id != *action.id() { return false; }
+        match action {
+            Action::Set(_, position) => {
+                if let Some(goal) = Grant::desktop_target(turn.kind, turn.origin, *position) {
+                    // A LINE sentinel can be read but cannot be restored by a write.
+                    turn.goal = if matches!(turn.kind, PanelControl::Gain(_)) && turn.sent != 0 {
+                        goal.max(10)
+                    } else { goal };
+                    turn.moved = Instant::now();
+                }
+            }
+            Action::GestureEnd(_) => turn.released = true,
+            _ => return false,
+        }
+        true
+    }
+
+    pub(in super::super) fn advance_turn(&mut self) -> bool {
+        let Some(mut turn) = self.monitor_client.as_mut().and_then(|c| c.turn.take()) else { return false };
+        if turn.released && turn.goal == turn.sent { return true; }
+        let Some(step) = turn.step(self) else { return true };
+        let send = matches!(step, Step::Send(_));
+        if let Step::Send(offer) = step { self.dispatch_monitor(offer); }
+        if !(send && turn.released) {
+            self.monitor_client.as_mut().unwrap().turn = Some(turn);
+        }
+        send
+    }
+}

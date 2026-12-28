@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 import unittest
 
 from panel_fixture import cli, running
@@ -321,11 +322,11 @@ async def desktop(record, *, interrupted=False):
 
 
 async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
-                          source_switch=False, mic_controls=False):
+                          source_switch=False, mic_controls=False, mic_gain=False):
     """Use the same panel and local socket as a session owner, without hardware."""
     async with running(runtime=True, bench=bench, bench_inputs=bench, managed=managed,
                        desktop3=desktop3, source_switch=source_switch,
-                       mic_controls=mic_controls) as (session, source, port):
+                       mic_controls=mic_controls, mic_gain=mic_gain) as (session, source, port):
         folder = session.path.parent
         script = folder / "controls.drive"
         lines = ["await text Input monitoring", "notext Hardware knob", "notext OFF", "notext MON >", "text MON UNMUTE",
@@ -333,7 +334,40 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                  "text Speakers / ALT Main"]
         if desktop:
             lines += ["notext Mixer ready", "notext Disconnect", "hits desktop- 0"]
-        if mic_controls:
+        if mic_gain:
+            # Keep the physical encoder on MON. Hold the first simulated
+            # readback until all eight motion events have been delivered.
+            source.applied = dict(preamp_0_micline=False, preamp_0_gain=37)
+            session.observer.refresh_panel()
+            write, writes = session.write, []
+            moved = threading.Event()
+
+            def record(change):
+                writes.append((change.operation, change.target))
+                if len(writes) == 1:
+                    assert moved.wait(3)
+                write(change)
+
+            session.write = record
+            lines += [
+                "await controls ready", "await hits panel- 13", "text 37 dB",
+                "fill @86,290 97,227,181", "fill @130,322 17,22,28",
+                "click @85,386", "click @180,386", "controls idle",
+                "press @130,170", "fill @72,166 29,36,44",
+                "move @130,110", "text 48 dB", "fill @72,166 255,202,109", "echo moved",
+                "await controls ready", "text 48 dB", "echo held",
+                "move @130,170", "await controls ready", "text 37 dB", "release",
+                "fill @72,166 29,36,44", "wheel @130,170 -1", "await controls ready",
+                "text 36 dB", "fill @72,166 29,36,44",
+                # The other channel is still a LINE input.
+                "press @350,170", "move @350,230", "await controls ready", "text 28 dB", "release",
+                "press @846,423", "move @846,348", "await controls ready", "text -50.0 dB",
+                # The physical HP knob takes over. Moving or releasing
+                # the old pointer must never put the level back.
+                "echo physical", "await text -62.0 dB", "move @846,410", "release",
+                "await controls ready", "text -62.0 dB",
+            ]
+        elif mic_controls:
             # Two independent MICs, with the first above the bench range
             # and the encoder on input 2. Playback levels stay untouched.
             source.state = (118, True)
@@ -343,16 +377,16 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
             session.observer.refresh_panel()
             lines += [
                 "await controls ready", "await hits panel- 17", "text MIC", "text 58 dB", "text -15.0 dB",
-                "fill @140,104 97,227,181", "fill @195,104 17,22,28",
-                "click @195,104", "controls idle", "click @130,381", "controls idle",
+                "fill @86,290 97,227,181", "fill @176,290 17,22,28",
+                "click @176,290", "controls idle", "click @130,322", "controls idle",
                 "wheel @130,170 -1", "await text 57 dB", "await controls ready",
                 "drag @130,170 0 -150", "await controls ready", "text 65 dB",
-                "click @180,340", "await controls ready", "fill @180,340 97,227,181",
-                "click @85,340", "await controls ready", "fill @85,340 97,227,181",
-                "click @180,295", "await controls ready", "fill @180,295 97,227,181",
-                "click @400,340", "await controls ready", "fill @400,340 97,227,181",
-                "click @310,340", "await controls ready", "fill @310,340 54,65,77",
-                "click @400,295", "await controls ready", "fill @400,295 54,65,77",
+                "click @180,386", "await controls ready", "fill @180,386 97,227,181",
+                "click @85,386", "await controls ready", "fill @85,386 97,227,181",
+                "click @180,354", "await controls ready", "fill @180,354 97,227,181",
+                "click @400,386", "await controls ready", "fill @400,386 97,227,181",
+                "click @310,386", "await controls ready", "fill @310,386 54,65,77",
+                "click @400,354", "await controls ready", "fill @400,354 54,65,77",
                 "wheel @350,170 1", "await text 40 dB", "await controls ready",
             ]
         elif source_switch:
@@ -360,20 +394,21 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
             session.observer.refresh_panel()
             lines += [
                 "await controls ready", "await hits panel- 17", "text MIC LINE",
-                "fill @195,104 97,227,181", "fill @140,104 54,65,77",
+                "fill @176,290 97,227,181", "fill @86,290 54,65,77",
                 # The selected segment never toggles the source.
-                "click @195,104", "controls idle", "hits panel- 17",
-                "click @140,104", "await hits panel- 13", "fill @140,104 97,227,181",
-                "click @140,104", "controls idle", "hits panel- 13",
+                "click @176,290", "controls idle", "hits panel- 17",
+                "click @86,290", "await hits panel- 13", "fill @86,290 97,227,181",
+                "click @86,290", "controls idle", "hits panel- 13",
                 # Only one source can switch to MIC. The opposite channel
                 # stays on LINE, with its normal controls available.
-                "click @360,104", "controls idle", "fill @415,104 97,227,181",
-                "click @195,104", "await hits panel- 17", "fill @195,104 97,227,181",
-                "click @360,104", "await hits panel- 13", "fill @360,104 97,227,181",
-                "click @415,104", "await hits panel- 17", "fill @415,104 97,227,181",
+                "click @306,290", "controls idle", "fill @396,290 97,227,181",
+                "wheel @350,170 1", "await controls ready", "text 40 dB",
+                "click @176,290", "await hits panel- 17", "fill @176,290 97,227,181",
+                "click @306,290", "await hits panel- 13", "fill @306,290 97,227,181",
+                "click @396,290", "await hits panel- 17", "fill @396,290 97,227,181",
                 # A nonzero HP level withdraws only the two source grants.
                 "wheel @846,423 1 shift", "await hits panel- 15", "text -95.5 dB",
-                "click @140,104", "controls idle", "fill @140,104 17,22,28",
+                "click @86,290", "controls idle", "fill @86,290 17,22,28",
             ]
         elif desktop3:
             # The owner declines one stale edit and immediately grants
@@ -394,7 +429,10 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
             lines += [
                 "await controls ready", "await monitor true false -37.0 dB", "text -11.0 dB",
                 "notext Max", "notext Up to", "notext Device limit", "hits panel- 15",
-                "wheel @700,190 -1", "await controls ready", "text Change declined",
+                # The first move is declined. Queued and continuing
+                # movements must not reissue it against a fresh token.
+                "press @700,190", "move @700,265", "await controls ready", "text Change declined",
+                "move @700,255", "release", "controls idle",
                 "monitor true false -37.0 dB", "hits panel- 15",
                 # GainC zero is a readback below the first writable gain.
                 # Neither downward motion nor a horizontal drag may raise it.
@@ -412,7 +450,7 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 # A fresh software move no longer snaps either output to -22 dB.
                 "wheel @846,423 -1", "text -13.0 dB", "notext Target", "hits panel- 3",
                 # Switch colours stay stable, without authorizing a tap during readback.
-                "fill @535,446 54,65,77", "fill @130,462 54,65,77", "fill @130,381 17,22,28",
+                "fill @535,446 54,65,77", "fill @130,462 54,65,77", "fill @130,322 17,22,28",
                 "wheel @846,423 -1", "text -13.0 dB",
                 # The submitted HP edit and a held MON preview coexist.
                 # Both an early release and a held preview crossing the
@@ -433,19 +471,21 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 "wheel @700,190 50", "await monitor true false -29.0 dB", "await controls ready",
                 "wheel @700,190 -50", "await monitor true false -35.0 dB", "await controls ready",
                 "wheel @700,190 -1", "await monitor true false -37.0 dB", "await controls ready",
-                # Equal drag distances on either side of noon give equal dB changes.
+                # Actual readback must follow motion while still held. Equal
+                # drag distances on either side of noon give equal dB changes.
                 "press @700,190", "move @700,265", "text -61.0 dB",
-                "move @700,190", "text -37.0 dB", "move @700,115", "text -13.0 dB",
-                "release", "text -13.0 dB", "notext Target", "hits panel- 3",
-                "monitor true false -37.0 dB", "await monitor true false -13.0 dB", "await controls ready",
+                "await monitor true false -61.0 dB", "await controls ready",
+                "move @700,190", "text -37.0 dB", "await monitor true false -37.0 dB", "await controls ready",
+                "move @700,115", "text -13.0 dB", "await monitor true false -13.0 dB", "await controls ready",
+                "release", "text -13.0 dB", "notext Target", "controls idle", "hits panel- 15",
                 "click @535,446", "await controls ready", "fill @535,446 255,202,109",
                 "click @721,446", "await controls ready", "monitor true true -13.0 dB",
                 "click @700,321", "await controls ready", "monitor false true -13.0 dB",
                 "click @130,422", "await controls ready", "fill @130,422 97,227,181",
                 "click @350,422", "await controls ready", "fill @350,422 97,227,181",
                 "drag @130,170 0 -150", "await controls ready", "text 65 dB",
-                "click @310,340", "await controls ready", "fill @310,340 54,65,77",
-                "click @400,295", "await controls ready", "fill @400,295 54,65,77",
+                "click @310,386", "await controls ready", "fill @310,386 54,65,77",
+                "click @400,354", "await controls ready", "fill @400,354 54,65,77",
                 "click @130,460", "await controls ready", "fill @130,460 194,45,62",
                 "fill @130,422 97,227,181", "monitor false true -13.0 dB",
                 "drag @846,423 0 -75", "await controls ready", "text 0.0 dB",
@@ -472,12 +512,12 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
             lines += [
                 "hits panel- 0", "click @130,442", "drag @700,190 0 -45", "echo linking",
                 # Gain, focus and send status arrive on separate subscriptions.
-                "await text 41 dB", "await fill @300,295 97,227,181",
+                "await text 41 dB", "await fill @300,354 97,227,181",
                 "await fill @350,442 97,227,181", "notext Unavailable", "hits panel- 0",
-                "fill @80,295 97,227,181", "fill @130,442 17,22,28",
+                "fill @80,354 97,227,181", "fill @130,442 17,22,28",
                 "text 41 dB -12.0", "echo linked",
-                "await fill @300,295 17,22,28", "fill @350,442 97,227,181",
-                "fill @80,295 97,227,181", "text 41 dB", "notext Unavailable", "hits panel- 0",
+                "await fill @300,354 17,22,28", "fill @350,442 97,227,181",
+                "fill @80,354 97,227,181", "text 41 dB", "notext Unavailable", "hits panel- 0",
             ]
         elif desktop:
             # Start with HP at minimum so both sends can be enabled.
@@ -524,7 +564,7 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 "release", "notext -90.0 dB", "monitor false false -INF",
                 "click @700,321", "await monitor true false -INF", "await controls ready",
                 # HP is at minimum without a restore grant. No LINE permission yet.
-                "drag @846,423 0 30", "drag @130,170 0 -30", "click @180,340",
+                "drag @846,423 0 30", "drag @130,170 0 -30", "click @180,386",
                 "click @130,442", "controls pending", "hits panel- 0", "notext Device limit",
                 "await controls ready", "fill @130,442 97,227,181", "fill @350,442 54,65,77",
                 "text 38 dB", "text MIN",
@@ -584,8 +624,8 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 "fill @267,79 97,227,181", "drag @130,170 0 -45", "controls idle",
                 "drag @130,170 0 45", "await controls ready", "text 37 dB",
                 "drag @130,170 0 -45", "await controls ready", "text 38 dB",
-                "click @310,340", "await controls ready", "fill @310,340 54,65,77",
-                "click @400,295", "await controls ready", "fill @400,295 54,65,77",
+                "click @310,386", "await controls ready", "fill @310,386 54,65,77",
+                "click @400,354", "await controls ready", "fill @400,354 54,65,77",
                 # The owner's 10 dB ceiling has no corresponding gain key.
                 "echo line-min", "await text 10 dB", "text 38 dB", "await hits panel- 9",
                 "drag @350,170 0 -45", "controls idle", "notext Target",
@@ -606,28 +646,28 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 # Clear HP knob focus so Tab starts on input 1's MIC selector.
                 # Only this MIC's source, pad and gain remain available.
                 "key escape", "key tab", "key enter", "await controls ready", "hits panel- 3",
-                "fill @140,104 97,227,181",
+                "fill @86,290 97,227,181",
                 "drag @130,170 0 45", "await controls ready", "text 38 dB",
                 "drag @130,170 0 -45", "await controls ready", "notext 38 dB",
-                "click @130,381", "controls idle", "text 48V",
-                "click @180,340", "await controls ready", "fill @180,340 97,227,181",
-                "click @180,340", "await controls ready", "fill @180,340 54,65,77",
-                "click @195,104", "await controls ready", "hits panel- 15",
-                "click @360,104", "await controls ready", "hits panel- 3", "fill @360,104 97,227,181",
-                "click @415,104", "await controls ready", "hits panel- 15",
+                "click @130,322", "controls idle", "text 48V",
+                "click @180,386", "await controls ready", "fill @180,386 97,227,181",
+                "click @180,386", "await controls ready", "fill @180,386 54,65,77",
+                "click @176,290", "await controls ready", "hits panel- 15",
+                "click @306,290", "await controls ready", "hits panel- 3", "fill @306,290 97,227,181",
+                "click @396,290", "await controls ready", "hits panel- 15",
                 # Link only matched inputs. Both strips refer to a single
                 # pair operation and either side can release it.
-                "click @310,340", "await controls ready", "fill @310,340 54,65,77",
-                "click @400,295", "await controls ready", "fill @400,295 54,65,77",
-                "click @88,295", "await controls ready", "fill @88,295 97,227,181",
-                "fill @308,295 97,227,181", "hits panel- 1",
-                "click @308,295", "await controls ready", "fill @308,295 54,65,77",
+                "click @310,386", "await controls ready", "fill @310,386 54,65,77",
+                "click @400,354", "await controls ready", "fill @400,354 54,65,77",
+                "click @88,354", "await controls ready", "fill @88,354 97,227,181",
+                "fill @308,354 97,227,181", "hits panel- 1",
+                "click @308,354", "await controls ready", "fill @308,354 54,65,77",
                 # Use one readout through drag, release and hardware confirmation.
                 "press @130,170", "move @130,107", "text 40 dB", "notext Target",
                 "release", "text 40 dB", "hits panel- 0", "await controls ready", "text 40 dB",
                 "drag @350,170 0 45", "await controls ready", "text 38 dB",
-                "click @180,340", "controls idle", "text Mic pad", "fill @180,340 17,22,28",
-                "click @130,381", "controls idle", "text 48V", "fill @130,381 17,22,28",
+                "click @180,386", "controls idle", "text Mic pad", "fill @180,386 17,22,28",
+                "click @130,322", "controls idle", "text 48V", "fill @130,322 17,22,28",
                 "click @535,446", "await controls ready", "fill @535,446 255,202,109",
                 "click @721,446", "await controls ready", "fill @721,446 97,227,181",
                 "notext Verified on the panel",
@@ -643,6 +683,15 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
             if desktop:
                 gui.stdin.write(b'{"phase":"ready","id":1}\n')
                 await gui.stdin.drain()
+                if mic_gain:
+                    await asyncio.wait_for(gui.stdout.readuntil(b"moved\n"), 10)
+                    moved.set()
+                    await asyncio.wait_for(gui.stdout.readuntil(b"held\n"), 10)
+                    assert writes[:2] == [("micgain1", 38), ("micgain1", 48)]
+                    await asyncio.wait_for(gui.stdout.readuntil(b"physical\n"), 10)
+                    assert source.current["hp1_level_raw"] == 92
+                    source.applied = dict(source.current, hp1_level_raw=68, hp1_level_tapered=monitor_hw_to_tapered(68))
+                    session.observer.refresh_panel()
                 if managed:
                     if not desktop3:
                         await asyncio.wait_for(gui.stdout.readuntil(b"silent\n"), 10)
@@ -697,7 +746,14 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                     source.line_ceiling = (38, 10)
                     source.applied = dict(source.current, preamp_1_gain=10)
             assert await asyncio.wait_for(gui.wait(), 30) == 0
-            if mic_controls:
+            if mic_gain:
+                assert source.state == (0, True) and source.direct == "off" and not session.invalid
+                assert source.current["front_panel_focus"] == "monitor"
+                assert source.current["hp1_level_raw"] == 68
+                assert source.current["preamp_0_gain"] == 36 and source.current["preamp_1_gain"] == 28
+                assert [v for k, v in writes if k == "micgain1"].count(48) == 1
+                assert {k for k, _ in writes} == {"micgain1", "gain2", "hp"}
+            elif mic_controls:
                 assert source.state == (118, True) and source.direct == "off" and not session.invalid
                 assert source.current["hp1_level_raw"] == 162
                 for i, gain in enumerate((65, 40)):
@@ -709,6 +765,8 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
             elif source_switch:
                 assert source.state == (0, True) and source.direct == "off" and not session.invalid
                 assert source.current["hp1_level_raw"] == 1
+                assert source.current["front_panel_focus"] == "monitor"
+                assert source.current["preamp_1_gain"] == 40
                 assert all(source.current[f"preamp_{i}_micline"] for i in range(2))
             elif desktop3:
                 assert source.state == (166, True) and source.direct == "input2" and not session.invalid
@@ -747,6 +805,9 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
 @unittest.skipUnless(sys.platform.startswith("linux") and CONSOLE and os.getuid() != 0,
                      "set OA_TEST_UACONSOLE to the built Linux Console as a desktop user")
 class MonitorConsole(unittest.TestCase):
+    def test_desktop_live_gain_only_on_mic_with_monitor_selected(self):
+        asyncio.run(runtime_console(desktop=True, bench=False, managed=True, desktop3=True, mic_gain=True))
+
     def test_desktop_mic_edits_while_headphones_are_up(self):
         asyncio.run(runtime_console(desktop=True, bench=False, managed=True, desktop3=True, mic_controls=True))
 

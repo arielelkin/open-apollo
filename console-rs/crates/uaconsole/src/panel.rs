@@ -42,8 +42,7 @@ pub fn observer(model: &dyn MixerModel) -> Option<&EngineMixer> {
     model.as_any()?.downcast_ref::<EngineMixer>().filter(|m| m.panel_only())
 }
 
-/// Drop both the gesture and its proposed target. Forwarding GestureEnd
-/// here would submit the preview as if the user had released the knob.
+/// Drop all unsent positions. This never undoes a submitted movement.
 pub fn cancel_drag(model: &mut dyn MixerModel, interaction: &mut rack::Interaction) -> bool {
     let panel = model.as_any_mut().and_then(|m| m.downcast_mut::<EngineMixer>());
     let Some(panel) = panel.filter(|m| m.panel_only()) else { return false };
@@ -171,16 +170,19 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         _ => mixer.panel_value(&strip.io_type_path()).and_then(Value::as_str)
             .unwrap_or("—").to_uppercase(),
     };
+    // Reserve the same rows across strips, even when a switch is absent.
+    // Register the source before gain to preserve the keyboard tab order.
+    let row = |j| Rect::new(x, 277.0 + 32.0 * j as f32, w, 27.0);
     if hiz.as_ref().is_some_and(|path| mixer.panel_reports(path)) || mixer.panel_reports(&strip.io_type_path()) {
-        let selector = Rect::new(x + 74.0, 88.0, w - 74.0, 32.0);
+        let selector = row(0);
         let mic_line = strip.preamp.is_some() && ["Mic", "Line"].into_iter()
             .all(|kind| strip.io_type_choices.iter().any(|choice| choice == kind));
         if mic_line && matches!(source.as_str(), "MIC" | "LINE") {
             // A MicLine grant changes the current source. Only its opposite
             // segment may consume it, including via keyboard navigation.
             let target = Button::new(mixer, PanelControl::MicLine(index));
-            let half = (selector.w - 2.0) * 0.5;
-            for (dx, name) in [(0.0, "MIC"), (half + 2.0, "LINE")] {
+            let half = (selector.w - 4.0) * 0.5;
+            for (dx, name) in [(0.0, "MIC"), (half + 4.0, "LINE")] {
                 let r = Rect::new(selector.x + dx, selector.y, half, selector.h);
                 let active = source == name;
                 let id = if active { Button::default() } else { target.clone() };
@@ -201,27 +203,26 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         let (y, h) = if strip.is_stereo() { (234.0 + 21.0 * i as f32, 19.0) } else { (239.0, 24.0) };
         meter(meter_ui, Rect::new(x, y, w, h), meters.read(mixer.store(), path));
     }
-    let cell = |i, j| Rect::new(x + 98.0 * i as f32, 277.0 + 43.0 * j as f32,
-                                 if i == 0 { 92.0 } else { 80.0 }, 36.0);
+    // Stored phantom state remains visible when the source is LINE or HI-Z.
+    if let Some(p) = strip.preamp.as_ref().filter(|p| mixer.panel_reports(&p.phantom())) {
+        switch(ui, row(1), "48V", flag(&p.phantom()), AMBER, Button::default());
+    }
+    let cell = |i, j| Rect { x: x + 98.0 * i as f32, w: if i == 0 { 92.0 } else { 80.0 }, ..row(j) };
     if mixer.panel_reports(&strip.stereo()) {
-        switch(ui, cell(0, 0), "Stereo link", flag(&strip.stereo()), GREEN,
+        switch(ui, cell(0, 2), "Stereo link", flag(&strip.stereo()), GREEN,
                strip.preamp.as_ref().map(|_| Button::new(mixer, PanelControl::Link)).unwrap_or_default());
     }
     if let Some(p) = &strip.preamp {
         if mixer.panel_reports(&p.phase()) {
-            switch(ui, cell(1, 0), "Ø Inv", flag(&p.phase()), GREEN, Button::new(mixer, PanelControl::Phase(index)));
+            switch(ui, cell(1, 2), "Ø Inv", flag(&p.phase()), GREEN, Button::new(mixer, PanelControl::Phase(index)));
         }
         if mixer.panel_reports(&p.low_cut()) {
-            switch(ui, cell(0, 1), "Low cut", flag(&p.low_cut()), GREEN, Button::new(mixer, PanelControl::LowCut(index)));
+            switch(ui, cell(0, 3), "Low cut", flag(&p.low_cut()), GREEN, Button::new(mixer, PanelControl::LowCut(index)));
         }
         if mixer.panel_reports(&p.pad()) {
             let mic = source == "MIC";
             let pad = mic.then(|| Button::new(mixer, PanelControl::MicPad(index))).unwrap_or_default();
-            switch(ui, cell(1, 1), if mic { "Pad" } else { "Mic pad" }, flag(&p.pad()), GREEN, pad);
-        }
-        // Stored phantom state remains visible when the source is LINE or HI-Z.
-        if mixer.panel_reports(&p.phantom()) {
-            switch(ui, Rect::new(x, 363.0, w, 36.0), "48V", flag(&p.phantom()), AMBER, Button::default());
+            switch(ui, cell(1, 3), if mic { "Pad" } else { "Mic pad" }, flag(&p.pad()), GREEN, pad);
         }
     }
     if !mixer.panel_reports(&format!("{}/DirectMonitor", strip.base)) { return; }
@@ -349,7 +350,8 @@ mod tests {
         let mut report = Property::with_value(Value::Null);
         report.extra.insert("panel_readback".into(), true.into());
         let base = "/devices/0/inputs/0";
-        for key in ["preamps/0/Gain", "preamps/0/48V", "meters/0/MeterLevel", "meters/1/MeterLevel"] {
+        for key in ["IOType", "Stereo", "preamps/0/Gain", "preamps/0/48V", "preamps/0/Phase",
+                    "preamps/0/LowCut", "preamps/0/Pad", "meters/0/MeterLevel", "meters/1/MeterLevel"] {
             tree.set_property(&format!("{base}/{key}"), report.clone());
         }
         let mixer = EngineMixer::new(Store::from_snapshot(Snapshot::new(tree, Default::default())));
@@ -361,6 +363,20 @@ mod tests {
         let mut ui = Ui::new(&assets);
         let mut bars = Ui::new(&assets);
         input(&mut ui, Some(&mut bars), &mixer, &strip, 42.0, false, &mut Meters::default());
+        // A missing source reading occupies the same row as MIC/LINE.
+        let caption = |name: &str| ui.list.items.iter().find_map(|draw| match draw {
+            Draw::Text { text, rect, .. } if rect.y >= 232.0 && text.starts_with(name) => Some(*rect),
+            _ => None,
+        }).unwrap();
+        let source = caption("—");
+        let phantom = caption("48V");
+        let (link, phase) = (caption("Stereo link"), caption("Ø Inv"));
+        let (cut, pad) = (caption("Low cut"), caption("Mic pad"));
+        assert!(source.max_y() < phantom.y && phantom.max_y() < link.y);
+        assert!(link.y == phase.y && link.max_x() < phase.x);
+        assert!(cut.y == pad.y && cut.max_x() < pad.x);
+        assert!(link.max_y() < cut.y && cut.max_y() < 406.0);
+        assert!(ui.hits.is_empty());
         let mut lanes = Vec::new();
         for item in &bars.list.items {
             let rect = match item {
@@ -368,7 +384,7 @@ mod tests {
                 Draw::Fill { rect, .. } => rect,
                 _ => continue,
             };
-            assert!(rect.y >= 232.0 && rect.max_y() <= 277.0, "{rect:?}");
+            assert!(rect.y >= 232.0 && rect.max_y() < source.y, "{rect:?}");
         }
         assert_eq!(lanes.len(), 2);
         assert!(lanes[0].max_y() <= lanes[1].y);
