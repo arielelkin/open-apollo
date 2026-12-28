@@ -4,6 +4,7 @@ import math
 import os
 import re
 import sys
+from typing import NamedTuple
 
 DESKTOP_ENDPOINTS = {
     "sink": ("open_apollo_twin_mkii_mon", "oa_monitor", "Apollo Twin MkII MON L/R"),
@@ -21,12 +22,42 @@ def is_twin(props):
     return props.get("DeviceTypeID", {}).get("value") == "Apollo Twin MkII"
 
 
-def supports(props, name):
-    """Old observers omit the version. An explicit unknown version always fails."""
-    prop = props.get(name, {})
-    return (is_twin(props) and prop.get("panel_control") is True
-            and prop.get("panel_backend", BACKEND) == BACKEND
-            and not ("PanelControls" in props and "PanelMonitorOffer" in props))
+class PanelLayout(NamedTuple):
+    owner: str
+    monitor: str
+    headphones: str
+
+
+def control_layout(tree):
+    """Resolve the same owner and physical outputs for display, edits and receipts."""
+    props = tree.get("properties", {})
+    owners = [name for name in ("PanelControls", "PanelMonitorOffer") if name in props]
+    if (len(owners) != 1 or not is_twin(props)
+            or props.get("PanelReadOnly", {}).get("value") is not True):
+        return None
+    owner = owners[0]
+    prop = props[owner]
+    # Older observers omit the version. An explicit unknown version always fails.
+    if prop.get("panel_control") is not True or prop.get("panel_backend", BACKEND) != BACKEND:
+        return None
+    outputs = {}
+    for index, row in tree.get("children", {}).get("outputs", {}).get("children", {}).items():
+        if not index.isdecimal():
+            continue
+        fields = row.get("properties", {})
+        io = fields.get("IOType", {}).get("value")
+        if fields.get("CRMonitorLevel", {}).get("panel_readback") is not True:
+            if io == "Headphone":
+                return None
+            continue
+        # MON reports mute and a level. HP reports just a level.
+        role = "Monitor" if fields.get("Mute", {}).get("panel_readback") is True else "Headphone"
+        if role in outputs or ("IOType" in fields and io != role):
+            return None
+        outputs[role] = f"/devices/0/outputs/{index}"
+    if len(outputs) != 2:
+        return None
+    return PanelLayout(owner, outputs["Monitor"], outputs["Headphone"])
 
 
 OUTPUTS = {"level": "CRMonitorLevel", "hp": "CRMonitorLevel", "mute": "Mute",
@@ -119,23 +150,6 @@ def local_controls(value):
     return "Local controls " + (", ".join(labels.get(k, k) for k in names) or "unavailable")
 
 
-def panel_output(tree, hp=False):
-    # MON reports mute and a level. The HP encoder reports its own level
-    # only. CUE and analog outputs lack it.
-    outputs = []
-    for index, row in tree["children"]["outputs"]["children"].items():
-        props = row.get("properties", {})
-        if (index.isdecimal() and props.get("CRMonitorLevel", {}).get("panel_readback") is True
-                and (props.get("Mute", {}).get("panel_readback") is True) != hp):
-            role = "Headphone" if hp else "Monitor"
-            if "IOType" in props and props["IOType"].get("value") != role:
-                raise ValueError(f"unexpected {role} output")
-            outputs.append(f"/devices/0/outputs/{index}")
-    if len(outputs) != 1:
-        raise ValueError("ambiguous panel output")
-    return outputs[0]
-
-
 def readback(tree, path):
     node = tree
     parts = path.removeprefix("/devices/0/").split("/")
@@ -147,9 +161,9 @@ def readback(tree, path):
     return prop["value"]
 
 
-def check_panel_route(tree, op, channel, line_max, focus, names):
+def check_panel_route(tree, layout, op, channel, line_max, focus, names):
     """Require the corresponding physical setup as well as a session grant."""
-    mon = panel_output(tree)
+    mon = layout.monitor
     level = readback(tree, mon + "/CRMonitorLevel")
     mute = readback(tree, mon + "/Mute")
     parked = level == -96 and mute is True
@@ -164,7 +178,7 @@ def check_panel_route(tree, op, channel, line_max, focus, names):
     if offered and (bench_line or mic_gain or op in ("source", "pad", "link")) and focus != "monitor":
         raise ValueError("bench input changes require MON selected")
     if (line_max or (op != "hp" and not bench_line)) and readback(
-            tree, panel_output(tree, True) + "/CRMonitorLevel") != -96:
+            tree, layout.headphones + "/CRMonitorLevel") != -96:
         raise ValueError("input changes require headphones at minimum")
     if not (parked or hp_live):
         if op == "hp":
@@ -207,17 +221,17 @@ def check_panel_route(tree, op, channel, line_max, focus, names):
     return settings
 
 
-def desktop_source_state(tree, channel):
+def desktop_source_state(tree, layout, channel):
     """Validate all fixed relay conditions and retain the other input settings."""
     focus = readback(tree, "/devices/0/FrontPanelFocus")
     alt = readback(tree, "/devices/0/AltMonSelection")
     if focus != "monitor" or type(alt) is not int or alt != 0:
         raise ValueError("select MON with ALT off for a source change")
-    settings = check_panel_route(tree, "source", channel, {}, focus, ())
+    settings = check_panel_route(tree, layout, "source", channel, {}, focus, ())
     return readback(tree, PAIR[channel - 1] + "/IOType"), settings
 
 
-def desktop_snapshot(conn, args, tag, *, source):
+def desktop_snapshot(conn, args, tag, *, layout, source):
     # Only a relay needs the root talkback property in the same generation.
     path = "/" if source else "/devices/0"
     fields = ("TalkbackOn," if source else "") + "PanelReadOnly,DeviceOnline," + CONTROL_FIELDS
@@ -236,8 +250,7 @@ def desktop_snapshot(conn, args, tag, *, source):
                 raise ValueError("source change requires talkback off")
             tree = tree["children"]["devices"]["children"]["0"]
         props = tree["properties"]
-        if (supports(props, "PanelControls") and props["PanelReadOnly"]["value"] is True
-                and props["DeviceOnline"]["value"] is True):
+        if control_layout(tree) == layout and props["DeviceOnline"]["value"] is True:
             return tree
         break
     raise ValueError("missing desktop readback")
@@ -279,7 +292,7 @@ def check_desktop_preamp(tree, channel, names):
         raise ValueError("invalid input gain readback")
 
 
-def panel_target(tree, args, hp_max=0, line_max=None, names=(), desktop3=False):
+def panel_target(tree, layout, args, hp_max=0, line_max=None, names=(), desktop3=False):
     """Match one actual readback path, never a default slot in the map."""
     op = "direct" if args.verb == "direct" else args.operation
     if args.verb == "input" and op in MIX:
@@ -288,7 +301,7 @@ def panel_target(tree, args, hp_max=0, line_max=None, names=(), desktop3=False):
             raise ValueError("input already at requested value")
         expected[op] = args.value == "on"
         return input_key(op, args.input), int(expected[op]), "/devices/0", expected
-    mon = panel_output(tree)
+    mon = layout.monitor
     level = readback(tree, mon + "/CRMonitorLevel")
     if type(level) not in (int, float) or not -96 <= level <= 0 or not (2 * float(level)).is_integer():
         raise ValueError("invalid MON level readback")
@@ -305,7 +318,7 @@ def panel_target(tree, args, hp_max=0, line_max=None, names=(), desktop3=False):
         path = PAIR[args.input - 1] + "/" + INPUTS[op]
     else:
         key = op
-        path = (panel_output(tree, True) if op == "hp" else mon) + "/" + OUTPUTS[op]
+        path = (layout.headphones if op == "hp" else mon) + "/" + OUTPUTS[op]
 
     old = readback(tree, path)
     focus = readback(tree, "/devices/0/FrontPanelFocus")
@@ -314,17 +327,17 @@ def panel_target(tree, args, hp_max=0, line_max=None, names=(), desktop3=False):
     if desktop3 and key in PREAMP_KEYS:
         check_desktop_preamp(tree, args.input, names)
     if desktop3 and key in SOURCE_KEYS:
-        desktop_source_state(tree, args.input)
+        desktop_source_state(tree, layout, args.input)
     if not desktop3 and op == "direct":
         if (level != -96 or readback(tree, mon + "/Mute") is not True
                 or readback(tree, mon + "/DimOn") is not False or readback(tree, mon + "/MixToMono") is not False):
             raise ValueError("direct monitoring requires MON muted at minimum with DIM and MONO off")
         # Only the bench offers a level edit with MON muted at minimum.
         if (args.value == "on" and not ("level" in names and focus == "monitor" and not line_max)
-                and readback(tree, panel_output(tree, True) + "/CRMonitorLevel") != -96):
+                and readback(tree, layout.headphones + "/CRMonitorLevel") != -96):
             raise ValueError("set HP to minimum before enabling direct monitoring")
     if not desktop3 and (line_max or op == "hp" or (op in INPUTS and op != "direct")):
-        check_panel_route(tree, op, getattr(args, "input", None), line_max, focus, names)
+        check_panel_route(tree, layout, op, getattr(args, "input", None), line_max, focus, names)
     if op in ("level", "hp", "gain"):
         if type(old) not in (int, float) or not math.isfinite(old):
             raise ValueError("missing level readback")
@@ -361,28 +374,28 @@ def panel_target(tree, args, hp_max=0, line_max=None, names=(), desktop3=False):
     return key, target, path + "/value", expected
 
 
-def runtime_request(conn, tree, args, accept_offer, direct_label):
+def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
     try:
         prop = tree["properties"]["PanelControls"]
         nonce, names, hp_max, line_max, desktop3 = _parse_grant(prop["value"])
-        if not supports(tree["properties"], "PanelControls") or not nonce:
+        if not nonce:
             raise ValueError("local panel controls unavailable")
         if getattr(args, "discover_socket", False) and "panel_socket" in prop:
             name = prop["panel_socket"]
             if not isinstance(name, str) or not re.fullmatch(r"m-[a-f0-9]{12}\.sock", name):
                 raise ValueError("invalid desktop control socket")
             args.socket = os.path.join(os.path.dirname(args.socket), name)
-        key, target, path, expected = panel_target(tree, args, hp_max, line_max, names, desktop3)
+        key, target, path, expected = panel_target(tree, layout, args, hp_max, line_max, names, desktop3)
         if key not in names:
             raise ValueError(f"{key} unavailable in this panel state")
         preamp = desktop3 and key in PREAMP_KEYS
         args.allow_changed = preamp or (desktop3 and key in OUTPUTS)
         source = desktop3 and key in SOURCE_KEYS
         if source:
-            before = desktop_snapshot(conn, args, 2, source=True)
+            before = desktop_snapshot(conn, args, 2, layout=layout, source=True)
             if before != tree:
                 raise ValueError("panel or source grant changed")
-            _, settings = desktop_source_state(before, args.input)
+            _, settings = desktop_source_state(before, layout, args.input)
     except (ValueError, KeyError, TypeError, AttributeError) as error:
         print(f"No change sent ({error})", file=sys.stderr)
         return 1
@@ -392,14 +405,14 @@ def runtime_request(conn, tree, args, accept_offer, direct_label):
     # tagged native readback from the same observer connection.
     if source or preamp:
         try:
-            after = desktop_snapshot(conn, args, 3 if source else 2, source=source)
+            after = desktop_snapshot(conn, args, 3 if source else 2, layout=layout, source=source)
             updated = after["properties"]["PanelControls"]
             fresh, keys, _, _, mode3 = _parse_grant(updated["value"])
             if (not mode3 or fresh == nonce or key not in keys
                     or updated.get("panel_socket") != prop.get("panel_socket")):
                 raise ValueError("missing fresh grant")
             if source:
-                confirmed = desktop_source_state(after, args.input) == (expected, settings)
+                confirmed = desktop_source_state(after, layout, args.input) == (expected, settings)
             else:
                 if desktop_mic(args.input, names) != desktop_mic(args.input, keys):
                     raise ValueError("input source changed")

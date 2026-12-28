@@ -167,7 +167,8 @@ def panel_paths(tree, meters=False, *, root=None):
         for key in ("FrontPanelFocus", "DirectMonitor", "AltMonSelection"):
             if reported(device, key):
                 paths.append(f"/devices/0/{key}/value")
-        if twin.supports(device, "PanelControls"):
+        layout = twin.control_layout(tree)
+        if layout and layout.owner == "PanelControls":
             paths.append("/devices/0/PanelControls/value")
         if paths:
             yield "/devices/0", "Front panel", paths
@@ -275,11 +276,16 @@ def meter_lines(rows, values, *, stored_mic=False, width=None):
             detail.append("Send " + direct_state(controls.get("DirectMonitor")))
         elif "DirectMonitor" in controls:
             detail.append("Monitor " + direct_state(controls["DirectMonitor"]))
-        if stored_mic and controls.get("HiZ") is True:
+        source = controls.get("IOType")
+        if stored_mic and "HiZ" in controls and type(controls["HiZ"]) is not bool:
+            source = None
+        elif stored_mic and controls.get("HiZ") is True:
             # The front jack overrides the stored rear source on this Twin.
-            detail.append("Hi-Z")
+            source = "Hi-Z"
+        if stored_mic and ("IOType" in controls or "HiZ" in controls):
+            detail.append(label(source) if isinstance(source, str) and source else "Source unavailable")
         elif "IOType" in controls:
-            detail.append(label(controls["IOType"]))
+            detail.append(label(source))
         for key in ("Gain", "CRMonitorLevel"):
             if key in controls:
                 v = controls[key]
@@ -291,8 +297,7 @@ def meter_lines(rows, values, *, stored_mic=False, width=None):
         yield (f"{title:<18} " + " ".join(detail)).rstrip()
         # The Twin observer reports stored MIC flags. On the full mixer
         # a LINE Pad property can instead represent a reference level.
-        other = controls.get("IOType") in ("Line", "Hi-Z") or controls.get("HiZ") is True
-        mic = "Mic " if stored_mic and other else ""
+        mic = "Mic " if stored_mic and source != "Mic" else ""
         inputs = list(switches(controls, (("48V", mic + "48V"), ("Pad", mic + "Pad"), ("LowCut", "HPF"),
                                           ("Phase", "Invert"), ("HiZ", "Hi-Z"), ("Stereo", "Link"))))
         if inputs:
@@ -481,18 +486,16 @@ def cmd_monitor(conn: Conn, args) -> int:
                 continue
             tree = msg["data"]
             props = tree["properties"]
-            if props["PanelReadOnly"]["value"] is not True or props["DeviceOnline"]["value"] is not True:
+            if props["DeviceOnline"]["value"] is not True:
                 break
-            runtime = twin.supports(props, "PanelControls")
-            supervised = twin.supports(props, "PanelMonitorOffer")
+            layout = twin.control_layout(tree)
         except (KeyError, TypeError, AttributeError):
             break
-        if runtime:
-            return twin.runtime_request(conn, tree, args, accept_offer, direct_label)
-        if supervised:
-            return twin.supervised_request(args, props["PanelMonitorOffer"].get("value"),
-                                           accept_offer, direct_label)
-        break
+        if not layout:
+            break
+        if layout.owner == "PanelControls":
+            return twin.runtime_request(conn, tree, layout, args, accept_offer, direct_label)
+        return twin.supervised_request(args, props[layout.owner].get("value"), accept_offer, direct_label)
     print("No matching local panel backend available", file=sys.stderr)
     return 1
 

@@ -426,6 +426,14 @@ def test_twin_meter_prefers_the_active_front_jack(client, stored):
     assert list(client.meter_lines(rows, values))[1].endswith(stored)
     values[base + "/preamps/0/HiZ/value"] = False
     assert list(client.meter_lines(rows, values, stored_mic=True))[1].endswith(stored)
+    for unknown in (None, 0, "false"):
+        values[base + "/preamps/0/HiZ/value"] = unknown
+        text = list(client.meter_lines(rows, values, stored_mic=True))
+        assert "Source unavailable" in text[1] and stored not in text[1]
+        assert "Mic 48V OFF" in text[2]
+    values[base + "/preamps/0/HiZ/value"] = False
+    values[base + "/IOType/value"] = None
+    assert "Source unavailable" in list(client.meter_lines(rows, values, stored_mic=True))[1]
 
 
 TOKEN = "a" * 32
@@ -578,6 +586,10 @@ def test_desktop3_preamp_requires_matching_source_and_fresh_grant(client, monkey
 
     unconfirmed()  # Wrong target
     pre["Gain"]["value"] = 65.
+    outputs = after["children"]["outputs"]["children"]
+    outputs["16"] = outputs.pop("8")
+    unconfirmed()  # New output layout in the same response
+    outputs["8"] = outputs.pop("16")
     prop["value"] = f"{TOKEN} {grant}"
     unconfirmed()  # Stale token
     prop["value"] = "b" * 32 + " " + (line if mic else group)
@@ -1055,6 +1067,9 @@ def test_sparse_panel_discovery_uses_reported_fields_and_lanes(client):
 def test_local_protocol_requires_matching_model_and_backend(
         client, monkeypatch, supervised, model, backend, valid):
     tree = control_map("mute")
+    # A spare map entry without physical readback must not count as another MON.
+    tree["children"]["outputs"]["children"]["22"] = {"properties": {
+        "IOType": {"value": "Monitor"}, "CRMonitorLevel": {"value": -96}, "Mute": {"value": True}}}
     props = tree["properties"]
     props["DeviceName"] = {"value": "Apollo Twin MkII"}  # user-editable
     if model is None:
@@ -1081,3 +1096,28 @@ def test_twin_output_requires_an_unambiguous_matching_role(client, monkeypatch):
     outputs["4"]["properties"]["IOType"] = {"value": "Monitor"}
     outputs["23"] = outputs["4"]
     assert control_command(client, monkeypatch, tree, "monitor mute off", False)[:2] == (1, [])
+
+
+@pytest.mark.parametrize("supervised", [False, True])
+@pytest.mark.parametrize("conflict", ["second HP", "extra HP jack", "wrong HP role", "second MON", "map only"])
+def test_twin_controls_share_one_physical_output_pair(client, monkeypatch, supervised, conflict):
+    tree = control_map("desktop3 mute")
+    props = tree["properties"]
+    if supervised:
+        props["PanelMonitorOffer"] = props.pop("PanelControls")
+        props["PanelMonitorOffer"]["value"] = f"{TOKEN} 136 1 136 0"
+    outputs = tree["children"]["outputs"]["children"]
+    if conflict == "second HP":
+        outputs["08"] = outputs["8"]
+    elif conflict == "extra HP jack":
+        outputs["10"] = {"properties": {"IOType": {"value": "Headphone"}}}
+    elif conflict == "wrong HP role":
+        outputs["8"]["properties"]["IOType"] = {"value": "Cue"}
+    elif conflict == "second MON":
+        outputs["18"] = outputs["4"]
+    else:
+        del outputs["8"]["properties"]["CRMonitorLevel"]["panel_readback"]
+    assert control_command(client, monkeypatch, tree, "monitor mute off", False)[:2] == (1, [])
+    paths = [p for _, _, group in client.panel_paths(tree) for p in group]
+    assert "/devices/0/PanelControls/value" not in paths
+    assert "/devices/0/outputs/4/CRMonitorLevel/value" in paths
