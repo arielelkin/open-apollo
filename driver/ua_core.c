@@ -4800,6 +4800,104 @@ static bool ua_mkii_payload_ready(struct ua_device *ua)
 	return time_before(jiffies, ua->host->payload_until) && ua_mkii_link_ready(ua);
 }
 
+/* Check the last serviced snapshot without changing any panel setting.
+ * With output focus unset, only the two preamps are valid selections.
+ */
+static bool ua_mkii_clock_panel_ready(struct ua_device *ua)
+{
+	const u32 *rb = ua->mixer_rb_data;
+	u32 mon = rb[2];
+
+	return ua->mkii_panel_sample_ns &&
+		ktime_get_boottime_ns() - ua->mkii_panel_sample_ns < 200 * NSEC_PER_MSEC &&
+		rb[0] != U32_MAX && mon != U32_MAX && rb[3] != U32_MAX &&
+		rb[6] != U32_MAX && rb[38] != U32_MAX && rb[39] != U32_MAX &&
+		(UA_RB_HP_FOCUS_VALID(rb[0]) || UA_RB_SEL_INPUT(rb[3]) < 2) &&
+		!UA_RB_MON_VOLUME(mon) && UA_RB_MON_MUTE(mon) &&
+		!UA_RB_MON_DIM(mon) && !UA_RB_MON_MONO(mon) && !UA_RB_HP1_VOLUME(mon) &&
+		!UA_RB_PREAMP_48V(rb[0], 0) && !UA_RB_PREAMP_48V(rb[0], 1);
+}
+
+static bool ua_mkii_clock_drained(struct ua_device *ua, struct ua_dsp_ring *r,
+				  unsigned int expected)
+{
+	return r->live && r->capacity && r->write_ptr == expected &&
+	       ua_read(ua, r->reg_base + UA_RING_WRITE_PTR) == expected &&
+	       ua_read(ua, r->reg_base + UA_RING_DOORBELL) == expected &&
+	       !ua_dsp_ring_update_pos(ua, r) && !ua_dsp_ring_pending(r);
+}
+
+/* Before the first strip request only. The cold DUO has one connect per
+ * DSP, one finalize on DSP 0, and one entry per rate ack on both DSPs.
+ */
+bool ua_mkii_clock_idle(struct ua_device *ua)
+{
+	struct ua_audio *a = &ua->audio;
+	unsigned int i;
+
+	lockdep_assert_held(&ua->lock);
+	if (ua->mkii_clock != UA_MKII_CLOCK_PENDING || atomic_read(&ua->shutdown) ||
+	    !ua->mkii_duplex || ua->dsp_inherited ||
+	    !ua->dsps_connected || !ua->aceface_done || !a->connected ||
+	    !ua->host || ua->host->epoch != 2 || ua->host->payload_ready ||
+	    !ua_strips_mkii_idle(ua) || ua->mkii_pcm_open || ua->mkii_prepared ||
+	    ua->mkii_pcm_failed || a->transport_running || a->transport_gen ||
+	    a->ax_fault_latch || !READ_ONCE(a->dsp_service_running) ||
+	    !ua_mkii_clock_panel_ready(ua) ||
+	    ua_read(ua, UA_REG_AX_CONTROL) || ua_read(ua, UA_REG_DMA_CTRL) != 7 ||
+	    ua_mkii_dsp_failure(ua))
+		return false;
+	for (i = 0; i < 2; i++)
+		if (!ua->dsp[i].rings_allocated ||
+		    !ua_mkii_clock_drained(ua, &ua->dsp[i].cmd, 2 - i + a->rate_ack_sent) ||
+		    !ua_mkii_clock_drained(ua, &ua->dsp[i].resp, 0))
+			return false;
+	return true;
+}
+
+static ssize_t mkii_clock_48k_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct ua_device *ua = dev_get_drvdata(dev);
+	const char *phase;
+	int ret;
+
+	if (!uid_eq(current_euid(), GLOBAL_ROOT_UID))
+		return -EPERM;
+	if (count != 5 || memcmp(buf, "48000", 5))
+		return -EINVAL;
+	mutex_lock(&ua->lock);
+	if (ua->mkii_clock != UA_MKII_CLOCK_NEW) {
+		mutex_unlock(&ua->lock);
+		return -EALREADY;
+	}
+	/* A late request cannot disqualify an ordinary 48 kHz session.
+	 * Opening either PCM requires live strips under this same lock.
+	 */
+	if (ua->audio.rate_acked == 48000 || !ua_strips_mkii_idle(ua) ||
+	    ua->mkii_pcm_open || ua->mkii_prepared) {
+		mutex_unlock(&ua->lock);
+		return -EBUSY;
+	}
+	ua->mkii_clock = UA_MKII_CLOCK_PENDING;
+	ret = ua_audio_mkii_clock_48k(ua, &phase);
+	if (!ret && (!ua_mkii_clock_idle(ua) || !ua_mkii_link_ready(ua)))
+		ret = -EIO;
+	ua->mkii_clock = ret ? UA_MKII_CLOCK_FAILED : UA_MKII_CLOCK_VERIFIED;
+	if (ret)
+		dev_warn(dev, "MkII idle clock failed during %s: %d (last rate info 0x%08x)\n",
+			 phase, ret, ua->audio.last_rate_info);
+	else
+		dev_info(dev, "MkII idle clock verified at 48000 Hz (%u changes)\n",
+			 ua->audio.clock_lock_changes);
+	mutex_unlock(&ua->lock);
+	if (ret)
+		return ret;
+	return count;
+}
+static DEVICE_ATTR_WO(mkii_clock_48k);
+
 /* Root-only, device-specific, and removed before any driver teardown. */
 static ssize_t mkii_strips_start_store(struct device *dev,
 				       struct device_attribute *attr,
@@ -4809,7 +4907,11 @@ static ssize_t mkii_strips_start_store(struct device *dev,
 	int ret;
 
 	mutex_lock(&ua->lock);
-	ret = ua_mkii_link_ready(ua) ? ua_strips_start_mkii(ua, buf, count) : -EIO;
+	if ((ua->mkii_clock != UA_MKII_CLOCK_NEW &&
+	     ua->mkii_clock != UA_MKII_CLOCK_VERIFIED) || !ua_mkii_link_ready(ua))
+		ret = -EIO;
+	else
+		ret = ua_strips_start_mkii(ua, buf, count);
 	if (!ret) {
 		ua->host->payload_until = jiffies + msecs_to_jiffies(2000);
 		ua->host->payload_ready = ua_mkii_payload_ready;
@@ -4850,6 +4952,7 @@ static ssize_t mkii_strips_stop_store(struct device *dev,
 static DEVICE_ATTR_WO(mkii_strips_stop);
 
 static struct attribute *mkii_strips_attrs[] = {
+	&dev_attr_mkii_clock_48k.attr,
 	&dev_attr_mkii_strips_stop.attr,
 	&dev_attr_mkii_strips_start.attr,
 	NULL,

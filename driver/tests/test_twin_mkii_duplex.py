@@ -252,7 +252,7 @@ struct host {
 };
 struct ua_device {
 	struct host *host;
-	int lock, shutdown, mkii_pcm_open;
+	int lock, shutdown, mkii_pcm_open, mkii_clock;
 	bool ready, dsps_connected, mkii_pcm_used;
 	u32 fpga_rev;
 	struct { bool owned; struct { bool live; } cmd, resp; } dsp[2];
@@ -262,6 +262,7 @@ struct ua_device {
 	} audio;
 };
 
+enum { UA_MKII_CLOCK_NEW, UA_MKII_CLOCK_PENDING, UA_MKII_CLOCK_FAILED, UA_MKII_CLOCK_VERIFIED };
 static u32 regs[0xc080 / 4];
 static int starts, stops, fences, fence_error;
 static u32 ua_read(struct ua_device *ua, u32 offset)
@@ -416,7 +417,8 @@ struct ua_audio {
     int ax_fault_latch, buf_frame_size, io_desc_bad[2], rec_channels, play_channels;
     struct { int valid, count; } io_desc[2];
 };
-struct ua_device { struct ua_audio audio; u32 mixer_rb_data[4];
+enum { UA_MKII_CLOCK_NEW, UA_MKII_CLOCK_PENDING, UA_MKII_CLOCK_FAILED, UA_MKII_CLOCK_VERIFIED };
+struct ua_device { struct ua_audio audio; u32 mixer_rb_data[4], mkii_clock;
                    bool mixer_rb_seen, aceface_done, mkii_pcm_failed; };
 """ + macros + csrc.extract(audio, 'static bool ua_mkii_pcm_ready(') + r"""
 int main(void)
@@ -430,6 +432,10 @@ int main(void)
     assert(ua_mkii_pcm_ready(&u));
 #define REJECT(field,value) do { struct ua_device bad = u; bad.field = value; \
     assert(!ua_mkii_pcm_ready(&bad)); } while (0)
+    REJECT(mkii_clock, UA_MKII_CLOCK_PENDING);
+    REJECT(mkii_clock, UA_MKII_CLOCK_FAILED);
+    u.mkii_clock = UA_MKII_CLOCK_VERIFIED;
+    assert(ua_mkii_pcm_ready(&u));
     REJECT(mkii_pcm_failed, true);
     REJECT(mixer_rb_seen, false);
     REJECT(aceface_done, false);

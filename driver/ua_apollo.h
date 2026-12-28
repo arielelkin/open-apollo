@@ -1528,6 +1528,12 @@ struct ua_plugin_host;
 struct ua_device {
 	/* Opt-in cold Twin MkII DUO session. Only this endpoint is probed. */
 	bool mkii_duplex;
+	/* ua->lock. A late lock cannot recover a failed request. */
+	enum {
+		UA_MKII_CLOCK_NEW, UA_MKII_CLOCK_PENDING,
+		UA_MKII_CLOCK_FAILED, UA_MKII_CLOCK_VERIFIED,
+	} mkii_clock;
+	u64 mkii_panel_sample_ns;
 	bool mkii_pcm_used, mkii_prepared, mkii_pcm_failed;
 	unsigned int mkii_pcm_open; /* bit per ALSA stream, protected by ua->lock */
 	struct pci_dev *pdev;
@@ -1909,6 +1915,8 @@ bool ua_notif_irq_enabled(void);
 void ua_audio_period_wd_cancel(struct ua_device *ua);
 void ua_audio_stop_period_timer(struct ua_device *ua);
 bool ua_audio_plugin_rate_ready(struct ua_device *ua);
+bool ua_mkii_clock_idle(struct ua_device *ua);
+int ua_audio_mkii_clock_48k(struct ua_device *ua, const char **phase);
 const char *ua_mkii_link_failure(struct ua_device *ua);
 int ua_audio_set_clock(struct ua_device *ua, unsigned int rate);
 int ua_audio_set_clock_source(struct ua_device *ua, unsigned int source);

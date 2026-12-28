@@ -1118,7 +1118,8 @@ static void ua_io_desc_log(struct ua_device *ua, unsigned int dir,
 /*
  * Read both descriptors (ua_io_desc_store() semantics).  Logs a direction
  * when @always_log is set, when it changed, or when a read turned bad.
- * Returns true if either stored descriptor changed.  Caller holds io_lock.
+ * Returns true if either stored descriptor changed. Caller holds io_lock.
+ * During an idle MkII clock request callers take ua->lock first.
  */
 static bool ua_io_desc_read_locked(struct ua_device *ua, const char *why,
 				   bool always_log)
@@ -1138,6 +1139,12 @@ static bool ua_io_desc_read_locked(struct ua_device *ua, const char *why,
 		bool diff;
 
 		ua_io_desc_fetch(ua, dir, &d);
+		if (ua->mkii_clock == UA_MKII_CLOCK_PENDING) {
+			lockdep_assert_held(&ua->lock);
+			if (!d.valid || !ua_io_desc_same(&d, &audio->io_desc[dir]) ||
+			    memcmp(d.hdr, audio->io_desc[dir].hdr, sizeof(d.hdr)))
+				ua->mkii_clock = UA_MKII_CLOCK_FAILED;
+		}
 		diff = ua_io_desc_store(audio, dir, &d);
 		changed |= diff;
 		if (always_log || diff || (audio->io_desc_bad[dir] && !was_bad))
@@ -2021,6 +2028,13 @@ static void ua_clock_lock_update(struct ua_device *ua, u32 rate_info)
 	struct ua_audio *audio = &ua->audio;
 	bool locked;
 
+	/* Remember even a transient bad sample during the one idle change.
+	 * Only the old lock, an optional drop at 44.1, then 48 are valid.
+	 */
+	if (ua->mkii_clock == UA_MKII_CLOCK_PENDING &&
+	    rate_info != audio->last_rate_info && rate_info != 0x201 &&
+	    !(audio->last_rate_info == 0x101 && rate_info == 0x100))
+		ua->mkii_clock = UA_MKII_CLOCK_FAILED;
 	if (rate_info == 0xFFFFFFFF)
 		return;
 	audio->last_rate_info = rate_info;
@@ -2439,7 +2453,12 @@ static void ua_dsp_service_handler(struct work_struct *work)
 
 	rb_status = ua_read(ua, UA_REG_MIXER_RB_STATUS);
 
+	if (ua->mkii_duplex && rb_status == U32_MAX)
+		ua->mkii_panel_sample_ns = 0;
 	if (rb_status == 1) {
+		if (ua->mkii_duplex)
+			ua->mkii_panel_sample_ns = ktime_get_boottime_ns();
+
 		/* Readback ready — drain 40 words into cache, then re-arm */
 		for (i = 0; i < UA_MIXER_RB_WORDS; i++) {
 			data[i] = ua_read(ua,
@@ -4766,6 +4785,8 @@ static bool ua_mkii_pcm_ready(struct ua_device *ua)
 	int i;
 
 	lockdep_assert_held(&ua->lock);
+	if (ua->mkii_clock != UA_MKII_CLOCK_NEW && ua->mkii_clock != UA_MKII_CLOCK_VERIFIED)
+		return false;
 	if (ua->mkii_pcm_failed || !ua->mixer_rb_seen || !ua->aceface_done ||
 	    !a->io_ready || a->io_layout_stale || !a->io_map_active ||
 	    a->io_map_rate != 48000 || a->ax_fault_latch || a->buf_frame_size != 8192 ||
@@ -5918,6 +5939,91 @@ static void ua_audio_hi_from_hi(struct ua_device *ua, unsigned int rate)
 #define UA_RATE_POLL_MS		25
 #define UA_RATE_POLL_MAX_MS	4000
 #define UA_RATE_ACK_HOLD_MS	1500
+
+/* These rates use the same DMA layout. Require fresh, unchanged descriptors
+ * rather than accepting the last valid map when a header read failed.
+ */
+static bool ua_mkii_clock_map(struct ua_device *ua)
+{
+	struct ua_audio *a = &ua->audio;
+	bool valid;
+
+	if (!a->io_ready || !a->io_map_active || a->io_layout_stale ||
+	    a->io_map_rate != 48000 || a->buf_frame_size != 8192 ||
+	    a->rec_channels != 34 || a->play_channels != 46 ||
+	    a->chan_map[UA_DIR_REC].channels != 16 || a->chan_map[UA_DIR_PLAY].channels != 10)
+		return false;
+	mutex_lock(&a->io_lock);
+	valid = !a->io_desc_bad[UA_DIR_REC] && !a->io_desc_bad[UA_DIR_PLAY] &&
+		!ua_io_desc_read_locked(ua, "idle clock", false) &&
+		ua->mkii_clock == UA_MKII_CLOCK_PENDING && !atomic_read(&ua->shutdown);
+	mutex_unlock(&a->io_lock);
+	return valid;
+}
+
+/* Cold MkII duplex probe only. Use the stopped-clock sequence, without a
+ * reconnect, teardown, retry or any PCM operation. The sysfs file pins
+ * this request across sleeps. Let the normal DSP service process notifications
+ * and observe every lock transition while strip start remains blocked.
+ */
+int ua_audio_mkii_clock_48k(struct ua_device *ua, const char **phase)
+{
+	struct ua_audio *a = &ua->audio;
+	u64 generation = ua->mixer_rb_generation;
+	unsigned int waited;
+	int ret;
+
+	lockdep_assert_held(&ua->lock);
+	*phase = "preflight";
+	if (!rate_ack_real || !post_start_clock || adopt_fw_rate || rate_change ||
+	    a->clock_source != UA_CLOCK_INTERNAL || a->rate_index != UA_RATE_48000 ||
+	    a->sample_rate != 48000 || !(a->fw_rate_mask & BIT(UA_RATE_48000)) ||
+	    !(a->clock_src_mask & BIT(UA_CLOCK_INTERNAL)) ||
+	    !a->clock_lock_valid || !a->clock_locked || a->clock_lock_changes ||
+	    a->rate_ack_sent != 1 || a->rate_acked != 44100 || a->last_rate_info != 0x101 ||
+	    !ua_mkii_clock_idle(ua) || !ua_mkii_clock_map(ua) ||
+	    ua_read(ua, UA_REG_NOTIF_RATE_INFO) != 0x101)
+		return -EBUSY;
+
+	*phase = "clock acknowledgment";
+	ret = ua_audio_clock_change_locked(ua, (UA_RATE_48000 << 8) | UA_CLOCK_INTERNAL);
+	if (ret)
+		return ret;
+	*phase = "firmware lock and panel readback";
+	for (waited = 0; waited < UA_RATE_POLL_MAX_MS; waited += UA_RATE_POLL_MS) {
+		mutex_unlock(&ua->lock);
+		msleep(UA_RATE_POLL_MS);
+		mutex_lock(&ua->lock);
+		if (atomic_read(&ua->shutdown) || !READ_ONCE(a->dsp_service_running))
+			return -ENODEV;
+		if (ua->mkii_clock != UA_MKII_CLOCK_PENDING)
+			return -EIO;
+		if (a->last_rate_info == 0x201 && ua->mixer_rb_generation != generation)
+			break;
+	}
+	if (waited >= UA_RATE_POLL_MAX_MS)
+		return -ETIMEDOUT;
+	if (!ua_mkii_clock_idle(ua) || !ua_mkii_clock_map(ua) ||
+	    ua_read(ua, UA_REG_NOTIF_RATE_INFO) != 0x201)
+		return -EIO;
+
+	*phase = "DSP acknowledgment";
+	generation = ua->mixer_rb_generation;
+	ret = ua_audio_rate_ack_send(ua, 48000, "MkII idle clock");
+	if (ret)
+		return ret;
+	*phase = "post-ack verification";
+	mutex_unlock(&ua->lock);
+	msleep(UA_RATE_ACK_HOLD_MS);
+	mutex_lock(&ua->lock);
+	if (atomic_read(&ua->shutdown) || ua->mkii_clock != UA_MKII_CLOCK_PENDING ||
+	    !a->clock_locked || a->last_rate_info != 0x201 || a->rate_ack_sent != 2 ||
+	    ua->mixer_rb_generation == generation || !ua_audio_plugin_rate_ready(ua) ||
+	    !ua_mkii_clock_map(ua))
+		return -EIO;
+	ua_audio_read_fw_latency(ua, "MkII idle clock");
+	return 0;
+}
 
 /*
  * One DSP service step while ua->lock is held through a long wait (the

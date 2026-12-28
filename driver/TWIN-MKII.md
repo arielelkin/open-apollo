@@ -94,11 +94,38 @@ insmod ./driver/ua_apollo.ko mkii_duplex_bdf="${BDF:?}" input_strips=1 dsp_statu
 
 Module insertion can succeed without binding. Verify `$dev/driver` resolves to `/sys/bus/pci/drivers/ua_apollo`, both strip attributes exist and `/sys/module/ua_apollo/parameters/` matches the profile (booleans Y/N). Confirm memory and bus mastering enabled with no PCI errors. Take N from the single `$dev/sound/cardN`. Set `N` to that number and `card=/proc/asound/card${N:?}`. Check the following files under that card. Recheck the applicable fields after each transition.
 
-- `clock` must show source 0x0c, locked 48000 Hz index 2, firmware 0x00000201 and one real 48000 Hz DSP acknowledgment. Stop on 44.1 kHz or warm ownership. There is no clock conversion step.
+- `clock` must show source 0x0c, locked 48000 Hz index 2, firmware 0x00000201 and a real 48000 Hz DSP acknowledgment before starting strips. A fresh 44.1 kHz connection has one explicit idle option below. Stop on warm ownership.
 - `io_map` must show 16 capture and 10 playback channels, respectively 34 and 46 DMA slots. In `mixer_state` require valid advancing readback, both inputs line 1, phantom 0, hiz1 0, link 0 and the parked outputs above.
 - `plugin_host` must show active, both DSPs owned with cold words 0x00001c03 and 0x00000003, five catalog entries, no quarantine, held, awaiting or leaked transactions, bad replies or timeouts. Initially no uploads or allocations.
 - `dsp_state` must show two connected DSPs, no errors and initially idle SDK strips with mask 0x3, virtual 0 and zero passes. For each live command and response ring require sw write, WRITE_PTR, DOORBELL and POSITION equal and below 1024 once settled. Reject unreadable registers or faults.
 - Require both `pcm0c/sub0/status` and `pcm0p/sub0/status` closed, `period_irq` transport 0, both owners idle, irq_dead 0 and no fallbacks. Initially transport_gen and the stop count are both 0. Check module refcnt 0 and no open control, PCM or raw nodes.
+
+### Only for a fresh internal 44.1 kHz connection
+
+Skip this step if the DSPs already acknowledged 48000 Hz. One integration
+build observed `NOTIF_RATE_INFO=0x101` and an acknowledgment at 44100 Hz
+despite a 48000 Hz host target. A stopped clock request for `0x20c` led to
+loss and return of lock, `0x201`, then a second DSP acknowledgment at
+48000 Hz. This branch follows that sequence with the shared clock writer.
+The isolated version has been tested with simulated registers.
+
+After all other idle checks above and before loading strips, require a
+stable `0x101` with exactly one 44100 Hz acknowledgment. Verify MON muted
+at minimum, HP minimum, DIM and MONO off and both stored phantom flags
+off. Keep all outputs isolated and leave the controls untouched. As
+administrator on the verified endpoint, issue at most one request.
+
+```sh
+printf '%s' 48000 > "${dev:?}/mkii_clock_48k"
+```
+
+Require a successful write, the device log `MkII idle clock verified at
+48000 Hz`, the 48 kHz readbacks above, two acknowledgments in total and
+the same descriptor layout. On any failure stop here. Do not retry the
+request or start strips. A partial transition can leave the clock and
+DSPs at different rates. A preflight failure can consume the request.
+Never reload to retry. After supervised shutdown, power-cycle the interface
+before a later probe. This option never switches a running stream.
 
 ## Start and use ALSA
 
