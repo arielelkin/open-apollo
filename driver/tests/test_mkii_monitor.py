@@ -29,6 +29,7 @@ def test_monitor_sequence():
         csrc.extract(core, 'static bool ua_mkii_hold_running('),
         csrc.extract(core, 'static void ua_mixer_flush_before('),
         csrc.extract(core, 'void ua_mixer_flush_settings('),
+        csrc.extract(core, 'static bool ua_preamp_phase_inverted('),
         csrc.extract(core, 'static int ua_preamp_setting('),
         csrc.source('ua_mkii_panel.h'),
         csrc.source('ua_mkii_monitor.h'),
