@@ -34,6 +34,10 @@ struct ua_strips;
 #define UA_HOST_DSPS		8	/* UA_MAX_DSPS */
 
 /* ---- module parameters (ua_plugin_host.c) ---- */
+bool ua_mkii_insert_stopped(struct ua_device *ua);
+bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify);
+bool ua_mkii_inventory(struct ua_device *ua);
+bool ua_mkii_inventory_ready(struct ua_device *ua, bool verify);
 bool ua_plugin_host_enabled(void);	/* plugin_host=1 */
 
 /* ---- per-DSP ownership ---- */
@@ -63,6 +67,11 @@ struct ua_unison_image {
 struct ua_plugin_host {
 	bool (*payload_ready)(struct ua_device *ua);
 	unsigned long payload_until;
+	/* Cold MkII bench only. The profile is immutable for this probe. */
+	u32 mkii_insert_id;
+	bool mkii_record;
+	bool mkii_started, mkii_failed, mkii_writing; /* ua->lock */
+	u8 mkii_taps; /* readback evidence for strip and effect, ua->lock */
 	struct ua_device *ua;
 	struct mutex mutex;		/* long operations; before ua->lock */
 	u64 epoch;			/* ua->lock; never 0 */
@@ -393,6 +402,7 @@ int ua_plugin_admit_chain(struct ua_device *ua, const u32 *ids, unsigned int n,
 void ua_instances_teardown(struct ua_device *ua, const char *why); /* ua->lock */
 bool ua_instances_strips_busy(struct ua_device *ua); /* ua->lock */
 void ua_instances_dsp_gone(struct ua_device *ua, unsigned int dsp); /* ua->lock */
+void ua_mkii_retire_orphan(struct ua_device *ua);
 void ua_plugin_file_release(struct ua_file *uf);	/* no lock */
 
 bool ua_instances_analog_conflict(struct ua_device *, unsigned int, u32);

@@ -123,6 +123,25 @@ static char *mkii_test_bdf;
 module_param(mkii_test_bdf, charp, 0444);
 MODULE_PARM_DESC(mkii_test_bdf, "Restrict Twin MkII DUO Beta strip probe to this PCI address and tested firmware");
 
+static unsigned int mkii_insert_render_id;
+module_param(mkii_insert_render_id, uint, 0444);
+MODULE_PARM_DESC(mkii_insert_render_id,
+		 "Twin MkII DUO: restrict the experimental host to one licensed mono LINE 1 effect of this render ID (0 off)");
+static bool mkii_insert_record;
+module_param(mkii_insert_record, bool, 0444);
+MODULE_PARM_DESC(mkii_insert_record,
+		 "Twin MkII insert only: explicitly print LINE 1 through the effect (default dry)");
+
+static bool mkii_inventory;
+module_param(mkii_inventory, bool, 0444);
+MODULE_PARM_DESC(mkii_inventory,
+		 "Twin MkII DUO: one administrator board query before strip upload, without PCM or mixer controls (default off)");
+
+bool ua_mkii_inventory(struct ua_device *ua)
+{
+	return ua->mkii_test && mkii_inventory;
+}
+
 static bool full_shutdown;
 module_param(full_shutdown, bool, 0444);
 MODULE_PARM_DESC(full_shutdown,
@@ -1052,13 +1071,18 @@ static long ua_ioctl_get_version(struct ua_device *ua, unsigned long arg)
 	 * Second feature word (ABI 1.8): bit 31 only when it carries a bit,
 	 * so with plugin_host=0 the features word is what it always was.
 	 */
-	if (ua_plugin_host_enabled())
+	if (mkii_insert_render_id)
+		v.reserved[0] = UA_FEAT2_PLUGIN_HOST | UA_FEAT2_PLUGIN_CHAIN |
+				UA_FEAT2_PLUGIN_START_STAGED;
+	else if (ua_plugin_host_enabled())
 		v.reserved[0] |= UA_FEAT2_PLUGIN_HOST | UA_FEAT2_PLUGIN_MULTI_INPUT |
 				 UA_FEAT2_PLUGIN_STEREO | UA_FEAT2_PLUGIN_SWAP |
 				 UA_FEAT2_PLUGIN_CHAIN | UA_FEAT2_PLUGIN_DELAY |
 				 UA_FEAT2_PLUGIN_UNISON | UA_FEAT2_PLUGIN_ANALOG_LEASE |
 				 UA_FEAT2_PLUGIN_START_STAGED |
 				 UA_FEAT2_PLUGIN_VIRTUAL_INPUTS;
+	if (mkii_inventory || mkii_insert_render_id)
+		v.features = UA_FEAT_EVENTS | UA_FEAT_PLUGIN_CAPS;
 	if (v.reserved[0])
 		v.features |= UA_FEAT_FEATURES2;
 
@@ -1166,7 +1190,7 @@ static long ua_ioctl_get_pause_info(struct ua_device *ua, unsigned long arg)
 
 /*
  * UA_IOCTL_GET_PLUGIN_CAPS: the plug-in operations accepted right now (none
- * unless plugin_host=1) and what the driver last did.  No register access.
+ * unless plugin_host=1 or the isolated MkII inventory is armed) and state.  No register access.
  */
 static long ua_ioctl_get_plugin_caps(struct ua_device *ua, unsigned long arg)
 {
@@ -4066,12 +4090,20 @@ static long ua_ioctl_dispatch(struct ua_device *ua, struct ua_file *uf,
 {
 	if (ua_mkii_panel_test || mkii_monitor_test || mkii_controls)
 		return -EPERM;
+	/* A passed fd must not confer privileges. Deny even raw-capable
+	 * callers everything outside the selected profile before any taint. */
+	if (ua->mkii_test &&
+	    ((!ua_mkii_inventory(ua) && !mkii_insert_render_id) || !capable(CAP_SYS_ADMIN) ||
+	     (cmd != UA_IOCTL_GET_VERSION && cmd != UA_IOCTL_GET_PLUGIN_CAPS &&
+	      cmd != UA_IOCTL_BOARD_QUERY &&
+	      !(mkii_insert_render_id && cmd == UA_IOCTL_PLUGIN_INSTANCE))))
+		return -EPERM;
 	if (ua_ioctl_touches_dsp_pools(cmd))
 		ua_plugin_taint(ua, "a raw DSP ioctl");
 
 	switch (cmd) {
 	/*
-	 * Plug-in hosting (ABI 1.8): -EOPNOTSUPP unless plugin_host=1.  Not
+	 * Plug-in hosting (ABI 1.8), including the isolated inventory.  Not
 	 * raw: every word that reaches the device is the driver's own.
 	 */
 	case UA_IOCTL_BOARD_QUERY:
@@ -5113,6 +5145,75 @@ static bool ua_mkii_clock_drained(struct ua_device *ua, struct ua_dsp_ring *r,
 	       !ua_dsp_ring_update_pos(ua, r) && !ua_dsp_ring_pending(r);
 }
 
+/* Restoration is allowed after a failed observation only on a proven
+ * stopped, healthy transport. Do not rely solely on the software flag. */
+bool ua_mkii_insert_stopped(struct ua_device *ua)
+{
+	lockdep_assert_held(&ua->lock);
+	return !ua->mkii_pcm_open && !ua->audio.transport_running &&
+	       ua_mkii_link_ready(ua) && !ua_read(ua, UA_REG_AX_CONTROL) &&
+	       ua_read(ua, UA_REG_DMA_CTRL) == 7;
+}
+
+/* Staging and routing are stopped-only. A running read transaction
+ * requires both halves of a verified duplex transport. No mixer writes. */
+bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
+{
+	struct ua_plugin_host *h = ua->host;
+	struct ua_audio *a = &ua->audio;
+
+	lockdep_assert_held(&ua->lock);
+	if (!ua->mkii_test || !h->mkii_insert_id || !ua_mkii_duplex ||
+	    atomic_read(&ua->shutdown) || h->epoch != 2 || h->mkii_failed ||
+	    h->board_query_failures || h->xact_leaked || h->fence[0] || h->fence[1] ||
+	    !ua->dsps_connected || !a->connected || !READ_ONCE(a->dsp_service_running) ||
+	    a->sample_rate != 48000 || a->rate_acked != 48000 || a->clock_source != 0x0c ||
+	    !ua_plugin_dsp_admitted(ua, 0) || !ua_plugin_dsp_admitted(ua, 1) ||
+	    !ua_pool_owner_idle(h->dsp[0].pools) || !ua_mkii_layout_ready(ua, false) ||
+	    ua_strips_mkii_monitor(ua) != 0)
+		return false;
+	if (ua->mkii_pcm_open || a->transport_running)
+		return running && h->mkii_started && ua->mkii_pcm_open == 3 &&
+		       a->transport_running && (!verify || !ua_mkii_monitor_failure(ua, false));
+	return !verify || ua_mkii_insert_stopped(ua);
+}
+
+/* GET_PLUGIN_CAPS is cached. Recheck the hardware only for the actual
+ * ioctl, with host->mutex serializing all attempts across open files. */
+bool ua_mkii_inventory_ready(struct ua_device *ua, bool verify)
+{
+	struct ua_plugin_host *h = ua->host;
+	struct ua_audio *a = &ua->audio;
+	unsigned int i;
+
+	lockdep_assert_held(&ua->lock);
+	if (!ua_mkii_inventory(ua) || atomic_read(&ua->shutdown) ||
+	    !h || h->epoch != 2 || h->board_queries || h->n_instances ||
+	    h->xact_count || h->xact_leaked || h->payload_ready || ua->dsp_inherited ||
+	    !ua->dsps_connected || !ua->aceface_done || !a->connected ||
+	    !ua_strips_mkii_idle(ua) || ua->mkii_pcm_open || ua->mkii_prepared ||
+	    a->transport_running || a->transport_gen || a->ax_fault_latch ||
+	    !READ_ONCE(a->dsp_service_running) || a->sample_rate != 48000 ||
+	    a->clock_source != 0x0c || a->rate_index != 2 || a->rate_acked != 48000)
+		return false;
+	for (i = 0; i < 2; i++)
+		if (!ua_plugin_dsp_admitted(ua, i) || h->fence[i] ||
+		    !ua_pool_owner_idle(h->dsp[i].pools) || !ua->dsp[i].rings_allocated ||
+		    !ua->dsp[i].cmd.live || !ua->dsp[i].resp.live)
+			return false;
+	if (!verify)
+		return true;
+	lockdep_assert_held(&h->mutex);
+	if (!ua_mkii_link_ready(ua) || ua_read(ua, UA_REG_AX_CONTROL) ||
+	    ua_read(ua, UA_REG_DMA_CTRL) != 7)
+		return false;
+	for (i = 0; i < 2; i++)
+		if (!ua_mkii_clock_drained(ua, &ua->dsp[i].cmd, 2 - i + a->rate_ack_sent) ||
+		    !ua_mkii_clock_drained(ua, &ua->dsp[i].resp, 0))
+			return false;
+	return true;
+}
+
 /* Before the first strip request only. The cold DUO has one connect per
  * DSP, one finalize on DSP 0, and one entry per rate ack on both DSPs.
  */
@@ -5274,6 +5375,19 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if ((mkii_capture_once || ua_mkii_duplex || ua_mkii_panel_test) &&
 	    (!mkii_test_bdf || !ua_strips_wanted() || identify_only))
 		return -EINVAL;
+	if (mkii_insert_record && !mkii_insert_render_id)
+		return -EINVAL;
+	if (mkii_insert_render_id &&
+	    (mkii_insert_render_id < UA_BOARD_QUERY_BASE ||
+	     mkii_insert_render_id >= UA_BOARD_QUERY_BASE + UA_BOARD_QUERY_WORDS ||
+	     !ua_mkii_duplex || mkii_inventory || mkii_controls || mkii_monitor_test ||
+	     mkii_source_switch || mkii_mic_controls || mkii_mic_gain))
+		return -EINVAL;
+	if (mkii_inventory && (!mkii_test_bdf || identify_only || !ua_strips_wanted() ||
+			       ua_mkii_duplex || mkii_capture_once || ua_mkii_panel_test ||
+			       mkii_monitor_test || mkii_controls || mkii_source_switch ||
+			       mkii_mic_controls || mkii_mic_gain))
+		return -EINVAL;
 	if (mkii_capture_once && ua_mkii_duplex)
 		return -EINVAL;
 	if (ua_mkii_panel_test && (ua_mkii_duplex || mkii_capture_once || !mixer_mailbox))
@@ -5324,6 +5438,9 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = ua_plugin_host_init(ua);
 	if (ret)
 		goto err_put;
+
+	ua->host->mkii_insert_id = mkii_insert_render_id;
+	ua->host->mkii_record = mkii_insert_record;
 
 	/* Enable device */
 	ret = pcim_enable_device(pdev);
@@ -5389,7 +5506,7 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	     ua->public_type != 0x12 || ua->num_dsps != 2 || !ua->fw_v2 ||
 	     ua->subsystem_id != 0x000d || ua->fpga_rev != 0x9c0c852b ||
 	     ua_read(ua, UA_REG_FW_RELEASE) != 0x090f8d84 ||
-	     ua_plugin_host_enabled() || ua_plugin_chain_enabled() ||
+	     ua_plugin_host_enabled() != !!mkii_insert_render_id || ua_plugin_chain_enabled() ||
 	     mixer_fw_stage || full_shutdown || warm_dma_reset)) {
 		ret = -ENODEV;
 		goto err_put;
@@ -5584,7 +5701,8 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ua_mkii_panel_test) {
 		if (device_create_file(&pdev->dev, &dev_attr_mkii_panel_mute))
 			dev_warn(&pdev->dev, "cannot expose isolated monitor mute\n");
-	} else if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII && ua_strips_wanted() &&
+	} else if (!mkii_inventory && ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
+		   ua_strips_wanted() &&
 	    (device_create_file(&pdev->dev, &dev_attr_mkii_strips_stop) ||
 	     device_create_file(&pdev->dev, &dev_attr_mkii_strips_start)))
 		dev_warn(&pdev->dev, "cannot expose manual strip start, leaving strips idle\n");
@@ -5625,7 +5743,8 @@ static void ua_remove(struct pci_dev *pdev)
 
 	if (ua_mkii_panel_test) {
 		device_remove_file(&pdev->dev, &dev_attr_mkii_panel_mute);
-	} else if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII && ua_strips_wanted()) {
+	} else if (!mkii_inventory && ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
+		   ua_strips_wanted()) {
 		if (ua_mkii_desktop() && !mkii_source_switch && !mkii_mic_controls)
 			device_remove_file(&pdev->dev, &dev_attr_mkii_clock_48k);
 		if (mkii_monitor_test)

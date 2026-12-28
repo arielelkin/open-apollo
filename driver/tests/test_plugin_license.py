@@ -127,6 +127,21 @@ LIC_STUBS = r'''
 static s64 now = 1791892800LL;		/* 2026-10-13 12:00 UTC */
 static s64 ktime_get_real_seconds(void) { return now; }
 static u64 div_u64_rem(u64 n, u32 d, u32 *rem) { *rem = (u32)(n % d); return n / d; }
+static bool inventory, inventory_link, insert_link = true;
+bool ua_mkii_insert_stopped(struct ua_device *ua) { return !ua->mkii_pcm_open && !ua->audio.transport_running; }
+bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
+{
+	lockdep_assert_held(&ua->lock);
+	return insert_link && !ua->host->mkii_failed && !ua->host->board_query_failures;
+}
+bool ua_mkii_inventory(struct ua_device *ua) { return inventory && ua->mkii_test; }
+bool ua_mkii_inventory_ready(struct ua_device *ua, bool verify)
+{
+	lockdep_assert_held(&ua->lock);
+	if (verify)
+		lockdep_assert_held(&ua->host->mutex);
+	return ua_mkii_inventory(ua) && !ua->host->board_queries && (!verify || inventory_link);
+}
 static bool host_param = true;
 bool ua_plugin_host_enabled(void) { return host_param; }
 /* the strips are not part of these tests */
@@ -859,3 +874,41 @@ int ua_unison_restore(struct ua_device *ua, u64 epoch, const struct ua_unison_im
 }
 
 '''
+
+
+def test_mkii_inventory_is_one_query_even_after_timeout():
+    build_license(r'''
+int main(void)
+{
+	for (int fail = 0; fail <= 1; fail++) {
+		struct ua_board_query q = { .struct_size = sizeof(q) };
+		setup();
+		host_param = false;
+		dev.mkii_test = inventory = true;
+		inventory_link = false;
+		assert(ua_plugin_ioctl_board_query(&dev, (unsigned long)&q) == -EBUSY);
+		assert(!host.board_queries && !nbells);
+		inventory_link = true;
+		mutex_lock(&dev.lock);
+		assert(ua_plugin_host_ops(&dev) == UA_PLUGIN_OP_BOARD_QUERY);
+		mutex_unlock(&dev.lock);
+		assert(ua_plugin_ioctl_instance(&dev, &file_a, 0) == -EOPNOTSUPP);
+		assert(ua_plugin_ioctl_delay(&dev, 0) == -EOPNOTSUPP);
+		bq_table[92] = 0x81000000;
+		bq_mode = fail ? BQ_SILENT : BQ_OK;
+		assert(ua_plugin_ioctl_board_query(&dev, (unsigned long)&q) ==
+		       (fail ? -ETIMEDOUT : 0));
+		assert(q.words[92] == (fail ? 0u : bq_table[92]));
+		mutex_lock(&dev.lock);
+		assert(!ua_plugin_host_ops(&dev));
+		mutex_unlock(&dev.lock);
+		q = (struct ua_board_query){ .struct_size = sizeof(q) };
+		assert(ua_plugin_ioctl_board_query(&dev, (unsigned long)&q) == -EBUSY);
+		assert(nbells == 2 && bells[0] == 1 && !bells[1] && host.board_queries == 1);
+		assert(!host.n_instances && !uploads() && all_idle());
+		assert(!host.admitted && !host.refused);
+		cleanup();
+	}
+	return 0;
+}
+''')

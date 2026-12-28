@@ -120,11 +120,12 @@ int ua_plugin_board_query(struct ua_device *ua, u32 *words, u32 *date,
 	struct ua_xact *x;
 	u32 cookie;
 	u64 e;
+	bool inventory = ua_mkii_inventory(ua);
 	unsigned int i;
 	int ret;
 
 	lockdep_assert_held(&h->mutex);
-	if (!ua_plugin_host_enabled())
+	if (!ua_plugin_host_enabled() && !inventory)
 		return -EOPNOTSUPP;
 	ret = ua_plugin_date(ktime_get_real_seconds(), date);
 	if (ret)
@@ -134,8 +135,15 @@ int ua_plugin_board_query(struct ua_device *ua, u32 *words, u32 *date,
 	if (!x)
 		return -ENOMEM;
 	mutex_lock(&ua->lock);
+	if ((inventory && !ua_mkii_inventory_ready(ua, false)) ||
+	    (h->mkii_insert_id && (h->n_instances || !ua_mkii_insert_ready(ua, false, false)))) {
+		mutex_unlock(&ua->lock);
+		ua_xact_discard(ua, x);
+		return -EBUSY;
+	}
 	e = h->epoch;
-	h->board_queries++;
+	if (!inventory && !h->mkii_insert_id)
+		h->board_queries++;
 	mutex_unlock(&ua->lock);
 	x->epoch = e;
 	x->rx_fill = UA_BQ_SENTINEL;
@@ -148,8 +156,23 @@ int ua_plugin_board_query(struct ua_device *ua, u32 *words, u32 *date,
 	ua_xact_inline(x, UA_BQ_CMD_DATE, *date, 0, 0);
 	ua_xact_inline(x, UA_BQ_CMD_QUERY, cookie, 0, 0);
 	ret = ua_xact_map(ua, x);
-	if (!ret)
+	if (inventory || h->mkii_insert_id) {
+		/* No sleep, retry or other producer between the final cold-ring
+		 * check and submission. No retry after an uncertain answer. */
+		mutex_lock(&ua->lock);
+		if (!ret && !(inventory ? ua_mkii_inventory_ready(ua, true) :
+			      ua_mkii_insert_ready(ua, false, true))) {
+			mutex_unlock(&ua->lock);
+			ua_xact_discard(ua, x);
+			return -EBUSY;
+		}
+		h->board_queries++;
+		if (!ret)
+			ret = ua_xact_submit(ua, x);
+		mutex_unlock(&ua->lock);
+	} else if (!ret) {
 		ret = ua_xact_publish(ua, x);
+	}
 	if (ret)
 		goto fail_unpublished;
 	ret = ua_xact_wait(ua, x, UA_BQ_WAIT_MS);
@@ -268,7 +291,8 @@ int ua_plugin_admit_chain(struct ua_device *ua, const u32 *ids, unsigned int n,
 		for (i = 0; i < n; i++) {
 			*word = words[ids[i] - UA_BQ_BASE];
 			*state = ua_plugin_license_state(*word);
-			if (!ua_plugin_license_admits(*state)) {
+			if (!ua_plugin_license_admits(*state) ||
+			    (h->mkii_insert_id && *state != UA_PLUGIN_LICENSE_AUTHORIZED)) {
 				ret = -EACCES;
 				break;
 			}
@@ -295,7 +319,7 @@ long ua_plugin_ioctl_board_query(struct ua_device *ua, unsigned long arg)
 	struct ua_board_query *q;
 	long ret;
 
-	if (!ua_plugin_host_enabled())
+	if (!ua_plugin_host_enabled() && !ua_mkii_inventory(ua))
 		return -EOPNOTSUPP;
 	q = kvzalloc(sizeof(*q), GFP_KERNEL);
 	if (!q)

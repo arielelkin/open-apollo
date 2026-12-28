@@ -115,7 +115,11 @@ typedef int atomic_t;
 static const char *mkii_test_bdf, *identify_only;
 static bool strips, ua_mkii_panel_test, ua_mkii_duplex, mkii_capture_once;
 static unsigned int mkii_controls;
-static bool mkii_monitor_test, mixer_mailbox;
+static bool mkii_monitor_test, mixer_mailbox, mkii_inventory;
+static bool mkii_source_switch, mkii_mic_controls, mkii_mic_gain, mkii_insert_record;
+static u32 mkii_insert_render_id;
+#define UA_BOARD_QUERY_BASE 0x800
+#define UA_BOARD_QUERY_WORDS 768
 static int touched;
 #define ua_strips_wanted() strips
 #define pci_name(pdev) (pdev)
@@ -130,7 +134,15 @@ static int probe(const char *pdev)
 int main(void)
 {
 	enum { PANEL = 16, ONCE = 32, DUPLEX = 64, MONITOR = 128 };
+	for (int effect = 0; effect < 5; effect++)
+	for (int mode = 0; mode < 16; mode++)
 	for (int flags = 0; flags < 1280; flags++) {
+		mkii_insert_record = effect == 2 || effect == 3;
+		mkii_insert_render_id = effect == 4 ? 0xb00 : effect == 1 || effect == 2 ? 2067 : 0;
+		mkii_inventory = mode & 1;
+		mkii_source_switch = mode & 2;
+		mkii_mic_controls = mode & 4;
+		mkii_mic_gain = mode & 8;
 		mkii_test_bdf = flags & 1 ? "twin" : NULL;
 		identify_only = flags & 2 ? "twin" : NULL;
 		strips = flags & 4;
@@ -157,6 +169,10 @@ int main(void)
 		}
 		if (mkii_controls)
 			allowed &= mkii_controls <= 3 && !mkii_monitor_test && ua_mkii_duplex && mixer_mailbox;
+		if (mkii_inventory)
+			allowed &= mode == 1 && (flags & ~8) == 5;
+		if (effect)
+			allowed &= effect <= 2 && !mode && (flags & ~8) == (5 | DUPLEX);
 		touched = 0;
 		assert(probe("twin") == (allowed ? (identify_only ? 1 : 2) : -EINVAL));
 		assert(touched == allowed);
@@ -203,6 +219,7 @@ static const char *mkii_test_bdf = "twin", *identify_only;
 static int dsp_status_check = 2;
 static bool ua_kext_connect = true, mixer_fw_stage, full_shutdown, warm_dma_reset;
 #define ua_strips_wanted() false
+static u32 mkii_insert_render_id;
 #define ua_plugin_host_enabled() false
 #define ua_plugin_chain_enabled() false
 #define UA_DEV_APOLLO_TWIN_MKII 0x92
@@ -466,3 +483,62 @@ int main(void)
     source.last -= 2
     with pytest.raises(ValueError, match='stalled'):
         source.poll()
+
+
+def test_mkii_inventory_admin_fd_and_ioctl_allowlist():
+    core = csrc.source('ua_core.c')
+    event = csrc.extract(csrc.source('ua_event.c'), 'int ua_event_open(')
+    dispatch = csrc.extract(core, 'static long ua_ioctl_dispatch(')
+    probe = csrc.extract(core, 'static int ua_probe(')
+    assert 'else if (!mkii_inventory &&' in probe.split('dev_attr_mkii_strips_start')[0]
+    gate = csrc.between(dispatch, 'if (ua_mkii_panel_test', 'if (ua_ioctl_touches_dsp_pools')
+    opening = csrc.between(event, 'if (ua->mkii_test', 'uf = kzalloc')
+    csrc.build_and_run(PREFIX + r'''
+#include <errno.h>
+static bool mkii_inventory, admin, ua_mkii_panel_test, mkii_monitor_test, mkii_controls;
+#define capable(cap) admin
+static u32 mkii_insert_render_id;
+enum { UA_IOCTL_GET_VERSION = 4, UA_IOCTL_GET_PLUGIN_CAPS = 7,
+       UA_IOCTL_BOARD_QUERY = 144, UA_IOCTL_PLUGIN_INSTANCE = 148 };
+struct host { u32 mkii_insert_id; };
+struct ua_device { bool mkii_test; struct host *host; };
+''' + csrc.extract(core, 'bool ua_mkii_inventory(') + r'''
+static int open_gate(struct ua_device *ua)
+{
+''' + opening + r'''
+	return 0;
+}
+static int command_gate(struct ua_device *ua, unsigned int cmd)
+{
+''' + gate + r'''
+	return 0;
+}
+int main(void)
+{
+	struct host host = {0};
+	struct ua_device u = {true, &host};
+	assert(open_gate(&u) == -EBUSY);
+	admin = true;
+	assert(open_gate(&u) == -EBUSY && command_gate(&u, 144) == -EPERM);
+	mkii_inventory = true;
+	assert(!open_gate(&u));
+	for (int i = 0; i < 256; i++)
+		assert(command_gate(&u, i) == ((i == 4 || i == 7 || i == 144) ? 0 : -EPERM));
+	assert(command_gate(&u, 144 | 0x10000) == -EPERM);
+	mkii_controls = true;
+	assert(command_gate(&u, 144) == -EPERM);
+	mkii_controls = false;
+	admin = false;
+	assert(open_gate(&u) == -EPERM && command_gate(&u, 144) == -EPERM);
+	mkii_inventory = false;
+	mkii_insert_render_id = host.mkii_insert_id = 2067;
+	assert(open_gate(&u) == -EPERM);
+	admin = true;
+	assert(!open_gate(&u));
+	for (int i = 0; i < 256; i++)
+		assert(command_gate(&u, i) == ((i == 4 || i == 7 || i == 144 || i == 148) ? 0 : -EPERM));
+	u.mkii_test = false;
+	assert(!open_gate(&u) && !command_gate(&u, 0));
+	return 0;
+}
+''')

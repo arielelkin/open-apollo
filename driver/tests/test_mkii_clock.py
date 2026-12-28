@@ -17,7 +17,8 @@ def test_idle_clock():
                  'bool ua_audio_plugin_rate_ready')),
         (core, ('const char *ua_mkii_link_failure', 'static bool ua_mkii_link_ready',
                 'static bool ua_mkii_payload_ready', 'static bool ua_mkii_clock_drained',
-                'bool ua_mkii_clock_idle')),
+                'bool ua_mkii_inventory', 'bool ua_mkii_inventory_ready',
+                'bool ua_mkii_insert_stopped', 'bool ua_mkii_insert_ready', 'bool ua_mkii_clock_idle')),
         (audio, ('static bool ua_mkii_clock_map', 'int ua_audio_mkii_clock_48k')),
         (core, ('static ssize_t mkii_clock_48k_store', 'static ssize_t mkii_strips_start_store')),
     ):

@@ -113,7 +113,8 @@ typedef uint32_t __u32;
 #define __user
 #define DRIVER_VERSION "0.2.0"
 struct ua_device { int unused; };
-static bool solo, host;
+static bool solo, host, mkii_inventory;
+static unsigned mkii_insert_render_id;
 static bool ua_dsp_solo_flag_honoured(void) { return solo; }
 static bool ua_plugin_host_enabled(void) { return host; }
 static struct ua_version out;
@@ -147,6 +148,10 @@ int main(void)
 	       UA_FEAT2_PLUGIN_MULTI_INPUT | UA_FEAT2_PLUGIN_STEREO | UA_FEAT2_PLUGIN_SWAP | UA_FEAT2_PLUGIN_CHAIN | UA_FEAT2_PLUGIN_DELAY | UA_FEAT2_PLUGIN_UNISON | UA_FEAT2_PLUGIN_ANALOG_LEASE | UA_FEAT2_PLUGIN_START_STAGED | UA_FEAT2_PLUGIN_VIRTUAL_INPUTS));
 	assert(UA_FEAT2_PLUGIN_MULTI_INPUT == 2 && UA_FEAT2_PLUGIN_STEREO == 4);
 	assert(!out.reserved[1] && !out.reserved[2] && !out.reserved[3]);
+	mkii_insert_render_id = 2067;
+	assert(!ua_ioctl_get_version(&ua, 1));
+	assert(out.reserved[0] == (UA_FEAT2_PLUGIN_HOST | UA_FEAT2_PLUGIN_CHAIN |
+				   UA_FEAT2_PLUGIN_START_STAGED));
 	return 0;
 }
 ''', extra=('-Wno-unused-parameter',))

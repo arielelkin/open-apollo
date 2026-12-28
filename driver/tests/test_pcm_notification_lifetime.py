@@ -21,6 +21,7 @@ PREFIX = r'''
 #define BIT(s) (1u << (s))
 #define dev_dbg(...) ((void)0)
 #define dev_info_ratelimited(...) ((void)0)
+#define ua_mkii_retire_orphan(ua) assert(!ua_locked && !(ua)->mkii_pcm_open)
 static int audio_locked, ua_locked, stops, stop_under_lock;
 #define spin_lock_irqsave(l, f) do { (f) = 0; assert(!audio_locked); audio_locked = 1; } while (0)
 #define spin_unlock_irqrestore(l, f) do { (void)(f); audio_locked = 0; } while (0)

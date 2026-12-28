@@ -582,7 +582,8 @@ struct ua_dsp_ring {
 };
 struct ua_dsp_state { struct ua_dsp_ring cmd, resp; bool rings_allocated; };
 struct ua_plugin_host;
-struct ua_audio { unsigned int sample_rate; bool connected, transport_running; };
+struct ua_audio { unsigned int sample_rate, rate_acked, clock_source;
+                  bool connected, transport_running, dsp_service_running; };
 struct ua_mkii_monitor_state { u32 direct_mask; bool direct_busy, direct_failed; };
 #define UA_BUS_COEF_BUSES 32
 struct ua_device {
@@ -595,6 +596,7 @@ struct ua_device {
 	atomic_t shutdown;
 	struct ua_plugin_host *host;
 	bool dsps_connected, mkii_test;
+	unsigned int mkii_pcm_open;
 	struct ua_audio audio;
 	u32 device_type;
 };
@@ -724,7 +726,8 @@ static int ua_dsp_ring_send_raw(struct ua_device *ua, unsigned int dsp, u32 w0,
 
 
 STRIPS_ONLY = r'''
-bool ua_plugin_host_enabled(void) { return false; }
+static bool hosting;
+bool ua_plugin_host_enabled(void) { return hosting; }
 /* No plug-in instances in these tests (test_plugin_license.py has them) */
 bool ua_instances_strips_busy(struct ua_device *ua) { (void)ua; return false; }
 void ua_instances_teardown(struct ua_device *ua, const char *why) { (void)ua; (void)why; }
@@ -1851,6 +1854,33 @@ int main(void)
 	assert(host.dsp[1].releases == 5 && host.dsp[1].stops == 2);
 	assert(!host.fence[1] && host.strips->state == UA_STRIPS_IDLE);
 
+	/* Explicit insert mode still requires the manual strip pass. Its
+	 * teardown receipt covers only the releases from this pass. */
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	hosting = true;
+	assert(start_mkii(0) == -EPERM);
+	host.mkii_insert_id = 2067;
+	assert(!start_mkii(0));
+	ua_strips_run(&dev);
+	assert(ua_strips_live(&dev));
+	mutex_lock(&host.mutex);
+	mutex_lock(&dev.lock);
+	host.dsp[1].releases = 7;
+	host.n_instances = 1;
+	assert(ua_strips_stop_mkii(&dev) == -EPERM);
+	host.n_instances = 0;
+	host.mkii_started = true;
+	assert(ua_strips_stop_mkii(&dev) == -EPERM);
+	host.mkii_started = false;
+	assert(!ua_strips_stop_mkii(&dev));
+	mutex_unlock(&dev.lock);
+	assert(!ua_plugin_fence_wait(&dev, 1));
+	mutex_unlock(&host.mutex);
+	assert(host.dsp[1].releases == 12 && host.dsp[1].stops == 2);
+	hosting = false;
+
 	/* Switch off during duplex with a live direct send. Audio cleanup
 	 * must not try to stop the vanished strips or await a DSP fence. */
 	mkii();
@@ -2031,7 +2061,10 @@ struct ua_audio {
     struct { int valid, count; } io_desc[2];
 };
 enum { UA_MKII_CLOCK_NEW, UA_MKII_CLOCK_PENDING, UA_MKII_CLOCK_FAILED, UA_MKII_CLOCK_VERIFIED };
-struct ua_device { struct ua_audio audio; u32 mixer_rb_data[4], mkii_clock;
+static bool admitted = true;
+#define ua_plugin_dsp_admitted(ua, i) ((i) == 1 && admitted)
+static struct { u32 mkii_insert_id; bool mkii_started, mkii_failed, mkii_writing; } host;
+struct ua_device { typeof(host) *host; struct ua_audio audio; u32 mixer_rb_data[4], mkii_clock;
                    bool mixer_rb_seen, aceface_done, mkii_pcm_failed; };
 """ + macros + csrc.extract(hdr, 'static inline int ua_preamp_gain_db_from_code(') +
                        csrc.extract(csrc.source('ua_core.c'), 'bool ua_mkii_desktop(') +
@@ -2040,7 +2073,7 @@ struct ua_device { struct ua_audio audio; u32 mixer_rb_data[4], mkii_clock;
                        csrc.extract(audio, 'static bool ua_mkii_pcm_ready(') + r"""
 int main(void)
 {
-    struct ua_device u = {
+    struct ua_device u = { .host = &host,
         .audio = { .chan_map = {{16,{0,1},{1,2}}, {10,{0,1},{0x901,0x902}}}, .io_ready = 1, .io_map_active = 1,
                    .io_map_rate = 48000, .buf_frame_size = 8192, .rec_channels = 34,
                    .play_channels = 46, .io_desc = {{1,34},{1,46}} },
@@ -2068,6 +2101,19 @@ int main(void)
     assert(!ua_mkii_pcm_ready(&u)); /* conflicting modes */
     mkii_capture_once = false;
     assert(ua_mkii_pcm_ready(&u));
+    host.mkii_insert_id = 2067;
+    assert(!ua_mkii_pcm_ready(&u));
+    host.mkii_started = true;
+    assert(ua_mkii_pcm_ready(&u));
+    admitted = false;
+    assert(!ua_mkii_pcm_ready(&u));
+    admitted = true;
+    host.mkii_writing = true;
+    assert(!ua_mkii_pcm_ready(&u));
+    host.mkii_writing = false;
+    host.mkii_failed = true;
+    assert(!ua_mkii_pcm_ready(&u));
+    host = (typeof(host)){0};
     REJECT(audio.chan_map[1].slot[1],0);
     REJECT(audio.chan_map[1].ch_id[0],0x902);
     REJECT(mkii_pcm_failed,true);

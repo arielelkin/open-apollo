@@ -4855,6 +4855,10 @@ static const char *ua_mkii_io_failure(struct ua_device *ua, bool bench_input)
 /* Bench input edits never relax the conditions for opening a PCM. */
 static bool ua_mkii_pcm_ready(struct ua_device *ua)
 {
+	if (ua->host->mkii_insert_id &&
+	    (!ua->host->mkii_started || ua->host->mkii_failed || ua->host->mkii_writing ||
+	     !ua_plugin_dsp_admitted(ua, 1)))
+		return false;
 	return (ua->mkii_clock == UA_MKII_CLOCK_NEW ||
 		ua->mkii_clock == UA_MKII_CLOCK_VERIFIED) && !ua_mkii_io_failure(ua, false);
 }
@@ -5021,7 +5025,10 @@ static int ua_pcm_close(struct snd_pcm_substream *sub)
 	if (ua->mkii_test) {
 		mutex_lock(&ua->lock);
 		ua->mkii_pcm_open &= ~BIT(sub->stream);
+		both_closed = !ua->mkii_pcm_open;
 		mutex_unlock(&ua->lock);
+		if (both_closed)
+			ua_mkii_retire_orphan(ua);
 	}
 	return 0;
 }

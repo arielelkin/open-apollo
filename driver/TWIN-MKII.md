@@ -782,3 +782,28 @@ After publication, both the request and its clearing pass must drain.
 Two further readbacks must agree on the new state. An interrupted or
 failed transaction can leave the hardware changed. Stop the test on
 any uncertainty. Do not retry or automatically restore a previous level.
+
+## Optional DSP host on a cold DUO
+
+These two independent profiles are under development. The normal desktop
+service enables neither. Both require the pinned cold DUO above at 48 kHz,
+a single privileged owner and no other device manager. Their coverage so
+far consists of software tests. Leave speakers disconnected for validation.
+
+* `mkii_inventory=1` permits one read of the board's license table before
+  strip startup, with PCM and plug-in hosting disabled. The standard
+  board query and catalog supply the names and states. Keep the answer in
+  memory. Missing data means unknown.
+* `mkii_insert_render_id` selects one licensed effect for the first mono
+  input. This requires duplex, manual strip startup and `plugin_host=1`.
+  Leave the preset plug-in chain, panel writes and monitor tests disabled.
+  The caller stages a single complete chain on DSP 1, reads both record
+  taps and requests START. CREATE asks the board for fresh authorization
+  and rejects demo states. The default records the dry input. Only an
+  explicit `mkii_insert_record=1` selects recording through the effect.
+  Input sends remain off in this profile.
+
+Read GET_PLUGIN_CAPS for currently available operations. Close both PCM
+handles before loading, editing or destroying an insert. A running duplex
+transport permits effect readback only. On any uncertain transaction,
+stop streaming and inspect the driver state before further action.

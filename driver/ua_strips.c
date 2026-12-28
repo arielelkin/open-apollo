@@ -1386,7 +1386,8 @@ bool ua_strips_mkii_idle(struct ua_device *ua)
 	lockdep_assert_held(&ua->lock);
 	return ua->device_type == UA_DEV_APOLLO_TWIN_MKII && st &&
 	       st->state == UA_STRIPS_IDLE && !st->start_requested && st->n_mic == 2 &&
-	       !ua_plugin_host_enabled() && !ua_plugin_chain_enabled();
+	       ua_plugin_host_enabled() == !!ua->host->mkii_insert_id &&
+	       !ua_plugin_chain_enabled();
 }
 
 /*
@@ -2045,12 +2046,18 @@ void ua_strips_teardown(struct ua_device *ua, const char *why)
 	    st->state != UA_STRIPS_FAILED)
 		return;
 	/* Invalidate even a prepared upload currently retrying publication.
-	 * The MkII test excludes other plug-in host clients. */
+	 * Manual MkII stop requires that every insert has retired. */
 	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII)
 		ua_plugin_epoch_bump(ua, "Twin MkII strip teardown");
 	st->gen++;
 	st->teardowns++;
 
+	/* Quiesce can enter here without the manual stop gate. A chain may
+	 * still reference the shared modules after an unproven retirement. */
+	if (h->mkii_insert_id && !ua_plugin_dsp_admitted(ua, ua_strips_dsp)) {
+		ua_strips_forget(ua, st);
+		return;
+	}
 	x = ua_xact_alloc(ua_strips_dsp, 0);
 	if (x) {
 		x->epoch = h->epoch;
@@ -2105,15 +2112,19 @@ int ua_strips_stop_mkii(struct ua_device *ua)
 {
 	struct ua_plugin_host *h = ua->host;
 	struct ua_strips *st = h->strips;
+	u32 releases = h->dsp[1].releases;
+	u32 stops = h->dsp[1].stops;
 
 	lockdep_assert_held(&h->mutex);
 	lockdep_assert_held(&ua->lock);
 	if (ua->device_type != UA_DEV_APOLLO_TWIN_MKII || !st ||
 	    st->state != UA_STRIPS_LIVE || st->created != 1 || st->failures ||
-	    h->fence[1] || h->dsp[1].stops || h->dsp[1].releases)
+	    !ua_plugin_dsp_admitted(ua, 1) || h->n_instances || h->mkii_started ||
+	    h->fence[0] || h->fence[1] ||
+	    (!h->mkii_insert_id && (stops || releases)))
 		return -EPERM;
 	ua_strips_teardown(ua, "manual stop");
-	if (!h->fence[1] || h->dsp[1].stops != 2 || h->dsp[1].releases != 5)
+	if (!h->fence[1] || h->dsp[1].stops - stops != 2 || h->dsp[1].releases - releases != 5)
 		return -EIO;
 	return 0;
 }
