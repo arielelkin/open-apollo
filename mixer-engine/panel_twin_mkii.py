@@ -8,6 +8,7 @@ from metering import readback_meter_table
 
 class TwinMkII:
     model = "apollo-twin-mkii"
+    control_backend = "twin-mkii-v1"
 
     def __init__(self, topology, state, descriptor):
         # Resolve roles while the map still contains its topology hints.
@@ -28,6 +29,8 @@ class TwinMkII:
 
         add("/devices/0/FrontPanelFocus", "string")
         add("/devices/0/DirectMonitor", "string")
+        for base in self.inputs:
+            add(base + "/DirectMonitor", "string")
         # A physical HP encoder with no software knob in the device map.
         add(self.hp + "/SelectedOnFront", "bool")
         if self.cue:
@@ -78,6 +81,10 @@ class TwinMkII:
             prefix = f"preamp_{i}_"
             number = f"input{i + 1}"
             result[base + "/SelectedOnFront"] = selected == number
+            send = route
+            if route in ("input1", "input2"):
+                send = "on" if route == number else "off"
+            result[base + "/DirectMonitor"] = send
             result[base + "/IOType"] = preamp_io_type(values[prefix + "micline"])
             # Preserve the individual link bits, including a disagreement.
             result[base + "/Stereo"] = values[prefix + "link"]

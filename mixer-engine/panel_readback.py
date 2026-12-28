@@ -37,7 +37,7 @@ def decode(text):
                   talkback_active=bool(talk), altmon_selection=alt)
     # Missing or ambiguous route telemetry stays unknown. MON mute is independent.
     routes = re.findall(r"^[ \t]*direct\b.*$", text, re.M)
-    route = len(routes) == 1 and re.fullmatch("direct monitor (off|unknown)", routes[0])
+    route = len(routes) == 1 and re.fullmatch("direct monitor (on|off|input1|input2|changing|unknown)", routes[0])
     result["direct_monitor"] = route[1] if route else "unknown"
     focus, = fields("headphone_focus", "(unset|monitor|headphone)", str)
     selected, = fields("selected_input", "([0-7])")
@@ -89,13 +89,19 @@ class Panel:
             raise ValueError("panel device changed")
         return target.stat().st_ino, self.path.stat().st_ino
 
-    def poll(self):
+    def snapshot(self):
+        minimum = self.generation
         if self.binding() != self.identity:
             raise ValueError("panel replaced")
         text = self.path.read_text()
         generation, values, lanes = decode(text)
-        if self.binding() != self.identity or generation < self.generation:
+        if self.binding() != self.identity or generation < minimum:
             raise ValueError("panel restarted")
+        return generation, values, lanes, text
+
+    def poll(self):
+        generation, values, lanes, text = self.snapshot()
+        self.record = text
         now = time.monotonic()
         if generation == self.generation:
             if now - self.last > 1:

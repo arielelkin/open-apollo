@@ -16,7 +16,9 @@ TOOL = ENGINE_DIR.parent / "tools" / "oa-daemon-client.py"
 def client():
     spec = importlib.util.spec_from_file_location("oa_daemon_client", TOOL)
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(TOOL.parent))
+        spec.loader.exec_module(mod)
     return mod
 
 

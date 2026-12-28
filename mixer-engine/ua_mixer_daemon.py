@@ -4757,6 +4757,7 @@ class PanelObserver(MixerDaemon):
                                    {"type": "bool", "value": True, "readonly": True})
         self.source = source
         self.closing = False
+        self.monitor = None
         self._panel_writers = set()
         self.panel_meters = {}
         for channel, base in enumerate(self.profile.meters):
@@ -4807,6 +4808,8 @@ class PanelObserver(MixerDaemon):
 
     def refresh_panel(self):
         sample = self.source.poll()
+        if self.monitor is not None:
+            self.monitor.sample(sample)
         if sample is None:
             return False
         values, packed = sample
@@ -4847,6 +4850,8 @@ class PanelObserver(MixerDaemon):
             await server_task
         finally:
             self.closing = True
+            if self.monitor is not None:
+                self.monitor.close()
             self._set_device_online(False)
             if self.server:
                 self.server.close()
@@ -4884,13 +4889,17 @@ async def _run_panel_observer(observer):
         loop.remove_signal_handler(signal.SIGTERM)
 
 
-def observe_panel(card, port):
+def observe_panel(card, port, control_socket=None):
     import tempfile
     from panel_readback import Panel
 
     with tempfile.TemporaryDirectory(prefix="oa-observer-") as tmp:
         observer = PanelObserver(Panel(card), port, Path(tmp))
-        asyncio.run(_run_panel_observer(observer))
+        if control_socket is None:
+            asyncio.run(_run_panel_observer(observer))
+        else:
+            from panel_control import run
+            asyncio.run(run(observer, card, control_socket))
 
 
 def main():
@@ -4940,9 +4949,11 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
                                help="Exit (status 1) when the device node "
                                     "cannot be opened at start, instead of "
                                     "waiting for it")
+    parser.add_argument("--panel-controls", type=Path, metavar="SOCKET",
+                        help="Enable local Twin control alongside --observe-panel (mode 3 only)")
     hardware_mode.add_argument("--observe-panel", type=int, metavar="CARD",
                                help="Read cached Twin MkII DUO panel data only, on loopback. "
-                                    "No hardware initialization, control writes or audio streams")
+                                    "No audio streams. Writes require --panel-controls")
     native_source = parser.add_mutually_exclusive_group()
     native_source.add_argument("--native-plugin-provider", type=Path, metavar="FILE",
                                help="Experimental single-insert hosting through an explicitly "
@@ -5026,13 +5037,18 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     parser.add_argument("--factory-presets-dir", type=Path,
                         help="Read-only factory .fxp/.uadchannel directory")
     args = parser.parse_args()
+    if args.panel_controls is not None and args.observe_panel is None:
+        parser.error("--panel-controls requires --observe-panel CARD")
     if args.observe_panel is not None:
         if args.observe_panel < 0 or args.host not in (DEFAULT_HOST, "127.0.0.1"):
             parser.error("--observe-panel requires a nonnegative card and loopback")
         if args.port is not None and not 1 <= args.port <= 65535:
             parser.error("invalid observer port")
         try:
-            observe_panel(args.observe_panel, args.port or DEFAULT_PORT)
+            if args.panel_controls is None:
+                observe_panel(args.observe_panel, args.port or DEFAULT_PORT)
+            else:
+                observe_panel(args.observe_panel, args.port or DEFAULT_PORT, args.panel_controls)
         except (OSError, ValueError, RuntimeError) as error:
             parser.exit(1, f"Panel unavailable ({error})\n")
         except KeyboardInterrupt:

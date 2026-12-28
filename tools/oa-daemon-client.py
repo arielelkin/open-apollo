@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tiny client for the open-apollo mixer daemon (stdlib only), for titan tests.
 
+    oa-daemon-client.py panel              show Twin levels, sends and meters
     oa-daemon-client.py set PATH VALUE     set a control, print the echo
     oa-daemon-client.py get PATH           print the value at PATH
     oa-daemon-client.py watch [--for SECONDS] PATH...   subscribe, print pushes
@@ -29,6 +30,7 @@ import os
 import socket
 import sys
 import time
+import oa_twin_mkii as twin
 
 NUL = b"\x00"
 DEFAULT_PORT = 4711
@@ -133,7 +135,10 @@ def main(argv=None) -> int:
     w.add_argument("paths", nargs="+")
     w.add_argument("--for", dest="duration", type=float, default=None,
                    metavar="SECONDS", help="stop after this long")
+    twin.add_controls(sub)
     args = p.parse_args(argv)
+    if args.verb in ("monitor", "input"):
+        twin.validate_control(p, args)
 
     try:
         conn = Conn(args.host, args.port, args.timeout)
@@ -142,6 +147,8 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return 2
     with conn.sock:
+        if args.verb in ("monitor", "input", "panel"):
+            return twin.command(conn, args)
         return {"set": cmd_set, "get": cmd_get,
                 "watch": cmd_watch}[args.verb](conn, args)
 
