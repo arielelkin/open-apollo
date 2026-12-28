@@ -38,16 +38,19 @@ def unit_bytes(name, uid):
     return read_file(HERE / "systemd" / name).replace(b"@UID@", str(uid).encode("ascii"))
 
 
-def payload(uid, firmware):
+def payload(uid, firmware, *, allow_idle_clock=False):
     """Only these files can be installed. The admin trusts the checkout and its build."""
     module = read_file(HERE.parent / MODULE.name)
+    pin = hashlib.sha256(module).hexdigest().encode()
     files = {
         ROOT / "uid": (str(uid).encode("ascii"), 0o644),
         ROOT / "protocol": (PROTOCOL.encode("ascii"), 0o644),
         ROOT / "serve": (read_file(HERE / "serve"), 0o644),
         MODULE: (module, 0o600),
-        ROOT / "ua_apollo.ko.sha256": (hashlib.sha256(module).hexdigest().encode(), 0o644),
+        ROOT / "ua_apollo.ko.sha256": (pin, 0o644),
     }
+    if allow_idle_clock:
+        files[ROOT / "idle-clock"] = (pin, 0o600)
     for name in CODE:
         files[ROOT / "twin_service" / name] = (read_file(HERE / "twin_service" / name), 0o644)
     for key, pin in PINS.items():
@@ -76,9 +79,9 @@ def discard(created):
             path.unlink()
 
 
-def write_tree(uid, firmware, stage=None):
+def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False):
     """Build the same tree for offline staging and installation. Never overwrite."""
-    files = payload(uid, firmware)
+    files = payload(uid, firmware, allow_idle_clock=allow_idle_clock)
 
     def at(path):
         return path if stage is None else stage / path.relative_to("/")
@@ -119,7 +122,7 @@ def write_tree(uid, firmware, stage=None):
     return created
 
 
-def install(uid, firmware):
+def install(uid, firmware, *, allow_idle_clock=False):
     check_tools()
     check_conflicts()
     trusted(FW.parent.resolve(strict=True), directory=True)
@@ -130,7 +133,7 @@ def install(uid, firmware):
             for path in (base / name, base / (name + ".d"), base / "sockets.target.wants" / name):
                 need(not os.path.lexists(path), f"existing systemd unit or override {path}")
     pwd.getpwuid(uid)
-    created = write_tree(uid, firmware)
+    created = write_tree(uid, firmware, allow_idle_clock=allow_idle_clock)
     try:
         run(SYSTEMCTL, "daemon-reload")
     except BaseException:
@@ -153,6 +156,8 @@ def installed_files(uid):
         ROOT / "twin_service": set(CODE),
         ROOT / "dsp": {key + ".bill" for key in PINS},
     }
+    if os.path.lexists(ROOT / "idle-clock"):
+        expected[ROOT].add("idle-clock")
     files = {}
     for folder, entries in expected.items():
         trusted(folder, directory=True)
@@ -167,6 +172,9 @@ def installed_files(uid):
             files[path] = path.lstat()
             need(files[path].st_nlink == 1, f"unsafe file {path}")
     need((ROOT / "uid").read_text() == str(uid), "different service owner")
+    if "idle-clock" in expected[ROOT]:
+        need((ROOT / "idle-clock").read_bytes() == (ROOT / "ua_apollo.ko.sha256").read_bytes(),
+             "changed clock authorization")
     for name in UNITS:
         need((UNIT / name).read_bytes() == unit_bytes(name, uid), f"modified unit {name}")
     return files
@@ -190,17 +198,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--uid", type=int, required=True, help="numeric desktop user ID")
     parser.add_argument("--firmware-dir", type=Path, help="directory containing your five .bill files")
+    parser.add_argument("--allow-idle-clock", action="store_true",
+                        help="allow one stopped 44.1 to 48 kHz change on a parked cold Twin")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--stage", type=Path, help="build a private tree in a new directory without root")
     action.add_argument("--remove", action="store_true", help="remove this installation while idle")
     args = parser.parse_args()
     need(0 < args.uid < 2**32 - 1, "expected a non-root desktop UID")
+    if args.remove and args.allow_idle_clock:
+        parser.error("--allow-idle-clock is an installation option")
     if args.remove == bool(args.firmware_dir):
         parser.error("specify either --firmware-dir or --remove")
     os.umask(0o077)
     if args.stage:
         need(os.geteuid() != 0, "use --stage unprivileged")
-        write_tree(args.uid, args.firmware_dir, args.stage.absolute())
+        write_tree(args.uid, args.firmware_dir, args.stage.absolute(),
+                   allow_idle_clock=args.allow_idle_clock)
         return
     need(os.geteuid() == 0, "installation and removal require root")
     with locked():
@@ -209,7 +222,7 @@ def main():
         if args.remove:
             remove(args.uid)
         else:
-            install(args.uid, args.firmware_dir)
+            install(args.uid, args.firmware_dir, allow_idle_clock=args.allow_idle_clock)
 
 
 if __name__ == "__main__":

@@ -114,7 +114,7 @@ class Checks(Offline):
             "Apollo Twin MkII: FPGA rev 0x9c0c852b", validation.BOOT,
             "2 DSP(s) polled, 0 not ready", "all 2 DSPs connected",
             "mixer firmware stage skipped", "cold start, DSPs this driver may use: 0x3",
-            "rate ack 48000 Hz", "registered as /dev/ua_apollo7",
+            "rate ack 48000 Hz to the DSPs (connect)", "registered as /dev/ua_apollo7",
             "queued 2 stops and 5 releases (manual stop)", validation.RECEIPT,
             "ua_remove: surprise=0",
         ]

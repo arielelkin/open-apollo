@@ -72,6 +72,29 @@ to the install command and omit `sudo`. This still requires the module and
 all five firmware files. Keep the staged tree private. Staging skips host
 conflict checks and never contacts systemd.
 
+### Optional cold clock change
+
+Some cold starts report an internal 44.1 kHz firmware clock while the host
+requests 48 kHz. By default, the worker refuses this start. If two checks
+confirm a parked, never-started Twin, it unloads the idle driver and requires
+a normal removal record before releasing the lease.
+
+For a build with the `mkii_clock_48k` kernel gate, the administrator can append
+`--allow-idle-clock` to the installation command. This opt-in setting
+records the module digest in the private `idle-clock` file. It applies to each
+fresh cold session of that installation. The desktop protocol stays the same.
+
+Before starting from 44.1 kHz, mute the monitor at minimum, turn headphones
+to minimum and switch off dim, mono, talk and both phantom supplies. The
+worker checks private, closed PCM devices, idle sends, empty strip pools,
+and one 44.1 kHz DSP acknowledgment. On `start` it can then request 48 kHz
+once with transport stopped. It requires the clock acknowledgment, a locked
+48 kHz firmware reading, delivery to both DSPs and a verified kernel record
+before starting strips. Any observed loss and return of lock must be confined
+to this change. A failed clock request leaves the driver isolated with the
+lease held. The worker never retries. Native 48 kHz starts skip this step
+and preserve physical settings.
+
 ## Session contract
 
 The worker discovers the single UA PCI function from its kernel events. It

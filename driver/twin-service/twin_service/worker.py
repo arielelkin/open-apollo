@@ -14,7 +14,7 @@ import time
 
 from . import validation
 from .profile import (
-    BDF, DRIVER, FW, GREETING, HOLD, MOD, MODULE, PINS, ROOT, RULE,
+    BDF, DRIVER, FW, GREETING, HOLD, MOD, MODULE, PINS, RATE, ROOT, RULE,
     absent, arrival, check_endpoint, discover, isolation_rules, need, parameters,
 )
 from .trusted import (
@@ -72,6 +72,7 @@ class Device:
         self.nodes = {}
         self.phase = "new"
         self.terminating = False
+        self.clock = validation.NATIVE
 
     def endpoint(self):
         need(discover() == self.dev, "PCI slot changed")
@@ -317,18 +318,30 @@ class Device:
                 return log
             time.sleep(0.05)
 
-    def journal(self, stopped=False, finished=False):
+    def journal(self, stopped=False, finished=False, *, preflight=False, priming=False):
         marker = "ua_remove:" if finished else validation.RECEIPT if stopped else "registered as "
+        if priming:
+            marker = validation.VERIFIED
         log = self.messages(marker, time.monotonic() + 2)
-        validation.log_check(log, self.dev.name, stopped, finished, upstream=self.upstream)
+        clock = validation.log_check(
+            log, self.dev.name, stopped, finished, upstream=self.upstream,
+            preflight=preflight or (finished and self.clock == validation.COLD),
+            primed=priming or bool(self.clock.status),
+        )
+        if not (preflight or priming):
+            need(clock == self.clock, "clock history changed")
+        return clock
 
-    def check(self, live=False, stopped=False, *, shutdown=False):
+    def check(self, live=False, stopped=False, *, shutdown=False, preflight=False, priming=False):
+        if preflight or priming:
+            need(not (live or stopped or shutdown), "invalid clock phase")
         self.bound()
         self.idle()
-        self.journal(stopped)
+        clock = self.journal(stopped, preflight=preflight, priming=priming)
+        parked = clock != validation.NATIVE and not (live or stopped)
         self.private()
         mixer = (self.proc / "mixer_state").read_text()
-        started = validation.idle_periods((self.proc / "period_irq").read_text())
+        started = validation.idle_periods((self.proc / "period_irq").read_text(), pristine=parked)
         need(shutdown or not started, "unexpected earlier transport")
         validation.control_count(mixer, started=started)
         validation.desktop_layout((self.proc / "io_map").read_text())
@@ -336,34 +349,73 @@ class Device:
             need(live != stopped, "invalid shutdown phase")
         else:
             self.active_seat()
-        validation.idle_panel(mixer, live)
+        validation.idle_panel(mixer, live, parked=parked)
         validation.state(
             *((self.proc / name).read_text() for name in ("clock", "dsp_state", "plugin_host")),
             live,
             stopped,
+            expected=clock,
         )
         self.lease()
         self.endpoint()
         self.profile()
         self.idle()
+        return clock
 
     def profile(self):
         need(identity(MOD) == self.module_id, "driver replaced")
         for key, value in self.params.items():
             need((MOD / "parameters" / key).read_text().strip() == str(value), "driver profile")
 
+    def clock_authorized(self):
+        marker = ROOT / "idle-clock"
+        if absent(marker):
+            return False
+        trusted(marker)
+        st = marker.lstat()
+        need(st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o600
+             and marker.read_text() == digest(MODULE), "invalid clock authorization")
+        return True
+
+    def prepare_clock(self):
+        self.clock = self.check(preflight=True)
+        if self.clock == validation.NATIVE:
+            return
+        need(self.clock == validation.COLD and self.params["mkii_controls"] == 3,
+             "unsupported cold clock")
+        authorized = self.clock_authorized()
+        need(self.check(preflight=True) == self.clock, "unstable cold clock")
+        if not authorized:
+            # Only this exact never-started case can retire without a stop receipt.
+            self.unload(stopped=False)
+            raise RuntimeError("cold 44100 Hz clock, change disabled, idle driver removed")
+        fd = os.open(self.dev / "mkii_clock_48k", os.O_WRONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "wb", buffering=0) as out:
+            need(not self.terminating, "worker terminating")
+            need(out.write(b"48000") == 5, "short clock write")
+        self.clock = self.check(priming=True)
+        need(self.clock.rate == RATE and self.clock.status, "unverified clock change")
+
     def gate(self, command):
-        self.check(live=command == "stop", shutdown=command == "stop")
+        if command == "start":
+            self.prepare_clock()
+        else:
+            self.check(live=True, shutdown=True)
         payload = b"stop" if command == "stop" else "".join(PINS.values()).encode()
         with (self.dev / ("mkii_strips_" + command)).open("wb", buffering=0) as out:
+            if command == "start":
+                need(not self.terminating, "worker terminating")
             need(out.write(payload) == len(payload), "short gate write")
 
     def remove(self):
         self.check(stopped=True, shutdown=True)
+        self.unload(stopped=True)
+
+    def unload(self, *, stopped):
         run("/usr/sbin/rmmod", "ua_apollo")
         self.endpoint()
         unbound(self.dev)
-        self.journal(True, True)
+        self.journal(stopped, True)
         self.lease()
         self.release_rule()
         need(identity(HOLD) == self.hold_id, "lease changed")
@@ -451,6 +503,7 @@ class Device:
         # A failed command ends the connection. In particular there is no
         # implicit stop, reattach, forced removal or retry on transport loss.
         def start():
+            self.phase = "starting"
             self.gate("start")
 
         def stop():

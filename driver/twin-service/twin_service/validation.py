@@ -3,6 +3,7 @@
 
 import re
 import struct
+from typing import NamedTuple
 
 from .profile import PINS, RATE, need
 
@@ -12,6 +13,21 @@ GEOM = (
 )
 BOOT = "Twin MkII boot words before ring setup: 0x00001c03 0x00000003"
 RECEIPT = "DSP 1 teardown consumed: 2 stops, 5 releases since probe"
+VERIFIED = "MkII idle clock verified at 48000 Hz"
+
+
+class Clock(NamedTuple):
+    """Firmware rate and the single stopped clock transaction, if any."""
+    rate: int
+    changes: int = 0
+    status: int = 0
+
+    def bits(self):
+        return tuple((self.status >> bit) & 1 for bit in (5, 22, 4))
+
+
+NATIVE = Clock(RATE)
+COLD = Clock(44100)
 
 
 def surprise_removal(messages, bdf, raw_name=None):
@@ -124,9 +140,29 @@ def desktop_layout(text):
     require("^playback: 10 ALSA channels, DMA frame 46 slots, S/PDIF mode$", text)
 
 
-def healthy_transport(clock, dsp):
-    require(r"^clock source\s+0x0c$", clock)
-    require(r"^firmware rate info\s+0x00000201 \(rate index 2\)$", clock)
+def healthy_transport(clock, dsp, *, expected=NATIVE):
+    def field(name, pattern, skip=()):
+        rows = [s for s in clock.splitlines() if s.startswith(name) and not s.startswith(skip)]
+        need(len(rows) == 1 and re.fullmatch(pattern, rows[0][len(name):]),
+             "unexpected clock field " + name)
+
+    # The host stays at 48 kHz even when the cold firmware selected index 1.
+    field("clock source", r"\s+0x0c", ("clock source menu ",))
+    field("rate", r"\s+48000 Hz \(index 2\)", ("rate mask ", "rate acks "))
+    field("firmware rate info", r"\s+0x00000101 \(rate index 1\)" if expected == COLD
+          else r"\s+0x00000201 \(rate index 2\)")
+    field("clock locked", rf"\s+yes \({expected.changes} changes\)")
+    field("rate acks", rf" to the DSPs \(rate_ack_real=1\): {1 + bool(expected.status)}, "
+          rf"last {expected.rate} Hz")
+    if expected != NATIVE:
+        field("rate mask", r" 0xC08C\[7:0\]\s+0x7e")
+        field("source mask", r" 0xC08C\s+0x1421")
+        field("adopt_fw_rate", "=0")
+        field("AX_CONTROL fault flags", r": bit 7 seen 0 times, bit 8 seen 0 times "
+              r"\(latched now: 0x0\)")
+        b5, b22, b4 = expected.bits()
+        field("clock acks", rf" \(clock_ack_bit5=0\): bit5 {b5}  bit22 {b22}  bit4 {b4}  "
+              rf"last status 0x{expected.status:08x}")
     if "0xffffffff" in dsp.lower() or "not live" in dsp:
         raise RuntimeError("Invalid register or inactive ring")
     rings = re.findall(
@@ -141,15 +177,13 @@ def healthy_transport(clock, dsp):
         if len(set(ring[1:])) != 1 or int(ring[1]) >= 1024:
             raise RuntimeError("Unconsumed command or invalid ring position")
 
-    require(r"^rate\s+48000 Hz ", clock)
-    require(r"^clock locked\s+yes \(0 changes\)$", clock)
-    require(r"^rate acks to the DSPs \(rate_ack_real=1\): [1-9]\d*, last 48000 Hz$", clock)
     require(r"^dsps\s+2 \(connected yes,", dsp)
     require(
         r"^error counters\s+xrun stops 0 \(\+0 for layout changes\), pcie errors 0, "
         r"AX faults 0, DSP error vectors 0, block-send errors 0 \(last kext result 0\)$",
         dsp,
     )
+    return [int(r[1]) for r in rings]
 
 
 def transactions(block, dsp_index, live, stopped):
@@ -167,17 +201,53 @@ def transactions(block, dsp_index, live, stopped):
          f"unexpected DSP {dsp_index} transaction counts")
 
 
-def log_check(log, bdf, stopped=False, finished=False, *, upstream=()):
+def clock_history(lines, preflight, primed):
+    """Require the complete ordered clock history for just this probe."""
+    events = [s for s in lines if s.startswith((
+        "rate ack", "registered as ", "clock ack", "MkII idle clock",
+        "clock locked", "clock lost lock", "clock change",
+    ))]
+    need(len(events) >= 2 and re.fullmatch(r"registered as /dev/ua_apollo[0-9]+", events[1]),
+         "unexpected clock or registration order")
+    if not primed and events[0] == "rate ack 48000 Hz to the DSPs (connect)":
+        need(len(events) == 2, "unexpected clock event")
+        return NATIVE
+    need((preflight or primed) and events[0] == "rate ack 44100 Hz to the DSPs (connect)",
+         "unexpected connect clock")
+    if not primed:
+        need(len(events) == 2, "unexpected idle clock event")
+        return COLD
+    need(len(events) in (5, 7), "missing or repeated clock event")
+    changes = len(events) - 5
+    ack = re.fullmatch(r"clock ack: notif_status=0x([0-9a-f]{8}) "
+                       r"\(bit5=([01]) bit22=([01]) bit4=([01])\) after \d+ ms", events[2])
+    need(ack, "missing clock acknowledgment")
+    clock = Clock(RATE, changes, int(ack[1], 16))
+    need(clock.status != 0xffffffff and any(clock.bits())
+         and clock.bits() == tuple(map(int, ack.groups()[1:])), "invalid clock acknowledgment")
+    if changes:
+        need(events[3:5] == ["clock lost lock (rate info 0x00000100)",
+                             "clock locked (rate info 0x00000201)"], "unexpected clock lock history")
+    need(events[-2:] == ["rate ack 48000 Hz to the DSPs (MkII idle clock)",
+                         f"{VERIFIED} ({changes} changes)"], "unverified idle clock")
+    return clock
+
+
+def log_check(log, bdf, stopped=False, finished=False, *, upstream=(), preflight=False, primed=False):
     verify_log(log, bdf, upstream)
-    lines = [line for line in log.splitlines() if "ua_apollo " + bdf + ":" in line]
+    prefix = f"ua_apollo {bdf}: "
+    lines = [line[len(prefix):].lstrip() for line in log.splitlines() if line.startswith(prefix)]
     log = "\n".join(lines)
+    clock = clock_history(lines, preflight, primed)
+    if clock == COLD:
+        need(not stopped and not re.search(r"MkII PCM|input strips: (?!enabled for )", log),
+             "unexpected activity before clock setup")
     for word in (
         BOOT,
         "2 DSP(s) polled, 0 not ready",
         "all 2 DSPs connected",
         "mixer firmware stage skipped",
         "cold start, DSPs this driver may use: 0x3",
-        "rate ack 48000 Hz",
         "registered as /dev/ua_apollo",
     ):
         need(sum(word in line for line in lines) == 1, "missing or repeated " + word)
@@ -203,18 +273,25 @@ def log_check(log, bdf, stopped=False, finished=False, *, upstream=()):
         need(sum(text in line for line in lines) == int(stopped), "teardown evidence " + text)
     if finished:
         need(
-            stopped
-            and "ua_remove: surprise=0" in log
-            and log.index(RECEIPT) < log.index("ua_remove:"),
+            (stopped or clock == COLD)
+            and "ua_remove: surprise=0" in lines
+            and log.index(RECEIPT if stopped else "registered as ") < log.index("ua_remove:"),
             "unclean remove",
         )
     if stopped:
         need(log.index("queued 2 stops") < log.index(RECEIPT), "wrong teardown order")
+    return clock
 
 
-def state(clock, dsp, host, live, stopped=False):
+def state(clock, dsp, host, live, stopped=False, *, expected=NATIVE):
     need(not (live and stopped), "invalid state")
-    healthy_transport(clock, dsp)
+    need(expected != COLD or not (live or stopped), "strips require 48000 Hz")
+    positions = healthy_transport(clock, dsp, expected=expected)
+    if expected != NATIVE and not (live or stopped):
+        need(positions == ([3, 0, 2, 0] if expected == COLD else [4, 0, 3, 0]),
+             "unexpected idle ring positions")
+        require(r"^bus_enable\s+mask 0x7f enabled, known 0x00$", dsp)
+        require(r"^bus_coef_cache\s+0 of 448 cells, 0 replay\(s\)$", dsp)
 
     require(
         r"^plug-in host\s+plugin_host=0, active, epoch " + ("3" if stopped else "2") + "$", host
@@ -241,7 +318,7 @@ def state(clock, dsp, host, live, stopped=False):
         parts = dsp.split(f"\ndsp {i}:")
         need(len(parts) == 2, "missing or repeated DSP state")
         part = parts[1].split("\ndsp ")[0]
-        expected = (
+        registers = (
             [("10000000" if i else "00000400")]
             + re.findall(r"[0-9a-f]{8}", GEOM)
             + [("0008000b" if i else "00081c0b")]
@@ -251,7 +328,7 @@ def state(clock, dsp, host, live, stopped=False):
             part,
             re.M,
         )
-        need(actual == expected, "unexpected live DSP registers")
+        need(actual == registers, "unexpected live DSP registers")
         transactions(block, i, live, stopped)
         if live:
             require(rf"^dsp {i}: .*rings allocated$", dsp)
@@ -287,7 +364,7 @@ def control_count(text, *, started=True):
     return int(match[1])
 
 
-def idle_periods(text):
+def idle_periods(text, *, pristine=False):
     """The privileged gates run only before or after a single duplex start."""
     rows = [line.split() for line in text.splitlines()]
     need(all(len(row) == 2 for row in rows), "malformed period counters")
@@ -295,6 +372,11 @@ def idle_periods(text):
     need(len(stats) == len(rows), "duplicate period counters")
     generation = stats.get("transport_gen")
     need(generation in ("0", "1"), "invalid transport_gen")
+    if pristine:
+        need(generation == "0" and all(stats.get(name) == "0" for name in (
+            "elapsed_hrtimer_rec", "elapsed_hrtimer_play", "elapsed_irq_rec", "elapsed_irq_play",
+            "timer_irqs", "eob_irqs", "thread_runs", "settles",
+        )), "earlier transport activity")
     for name, value in [
         ("transport", 0),
         ("period_irq", 0),
@@ -315,7 +397,7 @@ def idle_periods(text):
     return generation == "1"
 
 
-def idle_panel(text, live):
+def idle_panel(text, live, *, parked=False):
     """Validate cached panel readings and idle sends, preserving physical settings."""
 
     def fields(name, pattern, count=1):
@@ -341,3 +423,7 @@ def idle_panel(text, live):
         need(switch[1] == source[1] == str(channel), "ambiguous preamp")
         need(source[2] == "0" or 10 <= int(source[2]) <= 65, "invalid preamp gain")
     need(inputs[0][3] == inputs[1][3], "inconsistent Hi-Z")
+    if parked:
+        need("raw 0 mute 1 dim 0 mono 0" in mon[0] and "raw 0 talk 0" in hp[0]
+             and all("phantom 0" in source[0] for source in inputs),
+             "clock setup requires muted monitor at zero, headphones at zero and phantom off")

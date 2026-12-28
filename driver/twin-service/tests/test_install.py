@@ -152,6 +152,7 @@ class Install(Offline):
 
     def test_non_root_staging_uses_only_fixed_files_and_modes(self):
         install.write_tree(42, self.firmware, self.stage)
+        self.assertFalse((self.root / "idle-clock").exists())
         module = self.root / profile.MODULE.name
         self.assertEqual(trusted.digest(module), (self.root / "ua_apollo.ko.sha256").read_text())
         self.assertEqual((self.root / "uid").read_text(), "42")
@@ -171,6 +172,15 @@ class Install(Offline):
         self.assertFalse((self.stage / "lib/modules").exists())
         with self.assertRaises(FileExistsError):
             install.write_tree(42, self.firmware, self.stage)
+
+    def test_idle_clock_requires_explicit_module_pin_and_can_be_removed(self):
+        self.simulated_host()
+        install.install(42, self.firmware, allow_idle_clock=True)
+        marker = self.root / "idle-clock"
+        self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
+        self.assertEqual(marker.read_text(), trusted.digest(install.MODULE))
+        install.remove(42)
+        self.assertFalse(self.root.exists())
 
     def test_wrong_payload_and_symlink_are_rejected(self):
         path = self.firmware / "0eb.bill"

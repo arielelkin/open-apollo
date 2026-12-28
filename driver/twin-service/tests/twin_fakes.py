@@ -38,7 +38,7 @@ def dsp_snapshot(phase):
     """Synthetic /proc/asound fields at the three strip lifecycle gates."""
     clock = """clock source 0x0c
 firmware rate info 0x00000201 (rate index 2)
-rate 48000 Hz internal
+rate 48000 Hz (index 2)
 clock locked yes (0 changes)
 rate acks to the DSPs (rate_ack_real=1): 1, last 48000 Hz"""
     dsp = [

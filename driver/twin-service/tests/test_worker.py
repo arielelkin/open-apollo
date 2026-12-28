@@ -317,7 +317,7 @@ class Session(Offline):
 
     def test_gate_payloads_and_no_stop_after_failure(self):
         self.device.dev = self.dev
-        self.device.check = Mock()
+        self.device.check = Mock(return_value=validation.NATIVE)
         self.device.phase = "load"
         self.device.request("start")
         payload = (self.dev / "mkii_strips_start").read_bytes()
@@ -483,9 +483,11 @@ class Removal(Offline):
             log = f"ua_apollo {d.dev.name}: {marker}"
             self.run.side_effect = [f"ua_apollo {slot(22)}: {marker}", log]
             with patch.object(worker.time, "sleep") as sleep, patch.object(validation, "log_check") as check:
+                check.return_value = validation.NATIVE
                 d.journal(stopped, finished)
             sleep.assert_called_once()
-            check.assert_called_once_with(log, d.dev.name, stopped, finished, upstream=d.upstream)
+            check.assert_called_once_with(log, d.dev.name, stopped, finished, upstream=d.upstream,
+                                          preflight=False, primed=False)
 
     def test_detach_on_replug_never_touches_registers_or_gates(self):
         dev = endpoint(self.device.dev)
