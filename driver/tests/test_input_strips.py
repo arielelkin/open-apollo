@@ -2016,7 +2016,8 @@ static unsigned int mkii_controls;
 #define UA_AX_CTRL_EXT_MODE 512
 #define U32_MAX (~0u)
 #define BIT(i) (1u << (i))
-#define dev_info_ratelimited(...) ((void)0)
+static unsigned int transport_reports;
+#define dev_info_ratelimited(...) ((void)++transport_reports)
 #define dev_dbg(...) ((void)0)
 static u32 regs[] = {15, 7};
 #define ua_read(u, reg) regs[reg]
@@ -2109,10 +2110,13 @@ int main(void)
     REJECT(mixer_rb_data[0],65 | (1 << 3));
     regs[0] = 15 | BIT(5);
     assert(ua_mkii_pcm_ready(&u));
+    /* A panel edit samples the running transport repeatedly. */
+    assert(!transport_reports);
     for (unsigned bit = 0; bit < 4; bit++) {
         regs[0] = 15 ^ BIT(bit);
         assert(!ua_mkii_pcm_ready(&u));
     }
+    assert(transport_reports == 4);
     for (unsigned bit = 7; bit <= 9; bit++) {
         regs[0] = 15 | BIT(bit);
         assert(!ua_mkii_pcm_ready(&u));
@@ -2121,7 +2125,9 @@ int main(void)
     assert(!ua_mkii_pcm_ready(&u));
     regs[0] = 15;
     regs[1] = 1;
+    transport_reports = 0;
     assert(!ua_mkii_pcm_ready(&u));
+    assert(transport_reports == 1);
     regs[1] = 7;
     live = false;
     assert(!ua_mkii_pcm_ready(&u));

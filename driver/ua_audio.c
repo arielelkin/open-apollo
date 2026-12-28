@@ -4837,13 +4837,19 @@ static const char *ua_mkii_io_failure(struct ua_device *ua, bool bench_input)
 	if (ctrl == U32_MAX)
 		return "ax_unreadable";
 	dma = ua_read(ua, UA_REG_DMA_CTRL);
-	dev_info_ratelimited(&ua->pdev->dev,
-			     "MkII PCM join: AX_CONTROL=0x%08x DMA_CTRL=0x%08x\n",
-			     ctrl, dma);
 	if ((ctrl & (UA_AX_CTRL_START | UA_AX_CTRL_EXT_MODE |
 		     BIT(7) | BIT(8))) != UA_AX_CTRL_START)
-		return "ax_control";
-	return dma == 7 ? NULL : "dma_ctrl";
+		reason = "ax_control";
+	else if (dma != 7)
+		reason = "dma_ctrl";
+	else
+		return NULL;
+
+	/* Panel readback also checks the running transport on each sample. */
+	dev_info_ratelimited(&ua->pdev->dev,
+			     "MkII transport check failed (%s): AX_CONTROL=0x%08x DMA_CTRL=0x%08x\n",
+			     reason, ctrl, dma);
+	return reason;
 }
 
 /* Bench input edits never relax the conditions for opening a PCM. */
