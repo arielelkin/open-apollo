@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: GPL-2.0-only
+cmake_minimum_required(VERSION 3.25)
+project(OpenApollo1176 VERSION 0.3.0 LANGUAGES C CXX)
+
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "The insert uses the Linux audio owner")
+endif()
+set(VST3_SDK_ROOT "" CACHE PATH "Steinberg VST3 SDK checkout")
+# Pin the MIT release, including just the submodules built below.
+find_package(Git REQUIRED)
+function(check_sdk directory revision)
+    set(path "${VST3_SDK_ROOT}/${directory}")
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${path}" rev-parse HEAD
+                    OUTPUT_VARIABLE head OUTPUT_STRIP_TRAILING_WHITESPACE)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${path}" diff --quiet --ignore-submodules=all HEAD --
+                    RESULT_VARIABLE dirty)
+    if(NOT head STREQUAL revision OR NOT dirty EQUAL 0)
+        message(FATAL_ERROR "Expected a clean VST3 SDK v3.8.1_build_84 checkout in ${path}")
+    endif()
+endfunction()
+check_sdk(.              3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96)
+check_sdk(base           fcf9da0bd27a16f7f03773a3a39822f28f5c8477)
+check_sdk(cmake          054c9143cbb8d47fc4694e473f2ee3b4d951a8f5)
+check_sdk(pluginterfaces 4f547e8e102b47de4a8b8aaf343c73b700786372)
+check_sdk(public.sdk     586dc5e6c8012c3e4b01c79389375cbe96bdb1da)
+
+set(SMTG_CREATE_PLUGIN_LINK OFF CACHE BOOL "" FORCE)
+set(SMTG_ENABLE_VSTGUI_SUPPORT OFF CACHE BOOL "" FORCE)
+set(SMTG_ENABLE_VST3_PLUGIN_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SMTG_ENABLE_VST3_HOSTING_EXAMPLES OFF CACHE BOOL "" FORCE)
+add_subdirectory("${VST3_SDK_ROOT}" steinberg EXCLUDE_FROM_ALL)
+list(APPEND CMAKE_MODULE_PATH "${VST3_SDK_ROOT}/cmake/modules")
+include(SMTG_VST3_SDK)
+smtg_enable_vst3_sdk()
+
+add_library(oa_channel STATIC channel.cpp)
+set_target_properties(oa_channel PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden)
+target_compile_features(oa_channel PUBLIC cxx_std_17)
+target_compile_options(oa_channel PRIVATE -Wall -Wextra -Werror)
+smtg_add_vst3plugin(OpenApollo1176 plugin.cpp)
+target_link_libraries(OpenApollo1176 PRIVATE oa_channel sdk)
+smtg_target_add_plugin_resources(OpenApollo1176 RESOURCES VST3-SDK-LICENSE.txt)
+
+option(OPEN_APOLLO_EDITOR "Build the shared Console panel as an X11 VST3 editor" ON)
+if(OPEN_APOLLO_EDITOR)
+    set(panel "${CMAKE_CURRENT_SOURCE_DIR}/../console-rs")
+    set(OA_PANEL_ARCHIVE "" CACHE FILEPATH "Optional prebuilt liblegacy_panel_ffi.a")
+    if(NOT OA_PANEL_ARCHIVE)
+        find_program(CARGO cargo REQUIRED)
+        set(OA_PANEL_ARCHIVE "${CMAKE_BINARY_DIR}/cargo/release/liblegacy_panel_ffi.a")
+        add_custom_target(oa_panel
+            COMMAND "${CARGO}" build --locked --release -p legacy-panel-ffi
+                    --target-dir "${CMAKE_BINARY_DIR}/cargo"
+            WORKING_DIRECTORY "${panel}" BYPRODUCTS "${OA_PANEL_ARCHIVE}" VERBATIM)
+        add_dependencies(OpenApollo1176 oa_panel)
+    endif()
+    find_path(CAIRO_INCLUDE cairo-xcb.h PATH_SUFFIXES cairo REQUIRED)
+    find_path(XCB_INCLUDE xcb/xcb.h REQUIRED)
+    find_library(CAIRO_LIBRARY cairo REQUIRED)
+    find_library(XCB_LIBRARY xcb REQUIRED)
+    target_compile_definitions(OpenApollo1176 PRIVATE OA_EDITOR=1)
+    target_sources(OpenApollo1176 PRIVATE editor.cpp)
+    target_include_directories(OpenApollo1176 PRIVATE "${panel}/crates/legacy-panel-ffi"
+        "${CAIRO_INCLUDE}" "${XCB_INCLUDE}")
+    target_link_libraries(OpenApollo1176 PRIVATE "${OA_PANEL_ARCHIVE}" "${CAIRO_LIBRARY}"
+        "${XCB_LIBRARY}" ${CMAKE_DL_LIBS})
+    target_link_options(OpenApollo1176 PRIVATE "LINKER:--exclude-libs,liblegacy_panel_ffi.a")
+endif()
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(ASOUND REQUIRED IMPORTED_TARGET alsa)
+set(audio "${CMAKE_CURRENT_SOURCE_DIR}/../mixer-engine/audio")
+add_executable(oa-1176-owner worker.cpp ${audio}/virtual_pcm.c ${audio}/pcm.c)
+set_target_properties(oa-1176-owner PROPERTIES SKIP_BUILD_RPATH ON)
+target_include_directories(oa-1176-owner PRIVATE ${audio})
+target_compile_options(oa-1176-owner PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(oa-1176-owner PRIVATE oa_channel PkgConfig::ASOUND)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(oa-insert-test tests/loop.cpp)
+    target_include_directories(oa-insert-test PRIVATE .)
+    target_compile_options(oa-insert-test PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(oa-insert-test PRIVATE oa_channel)
+    add_test(NAME sample-positions COMMAND oa-insert-test)
+
+    add_executable(oa-processor-test tests/processor.cpp
+        "${VST3_SDK_ROOT}/public.sdk/source/common/memorystream.cpp"
+        "${VST3_SDK_ROOT}/public.sdk/source/vst/hosting/module_linux.cpp")
+    target_compile_features(oa-processor-test PRIVATE cxx_std_17)
+    target_link_libraries(oa-processor-test PRIVATE sdk_hosting ${CMAKE_DL_LIBS})
+    add_dependencies(oa-processor-test OpenApollo1176)
+    get_target_property(bundle OpenApollo1176 SMTG_PLUGIN_PACKAGE_PATH)
+    add_test(NAME processor-state COMMAND oa-processor-test "${bundle}")
+    set_tests_properties(processor-state PROPERTIES ENVIRONMENT "OPEN_APOLLO_1176_PEER_UID=invalid")
+endif()

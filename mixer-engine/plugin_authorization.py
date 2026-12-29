@@ -69,6 +69,20 @@ def from_daemon(host='127.0.0.1', port=4710, timeout=10.0):
     return _answer(out)
 
 
+def _manifest_entries(manifest):
+    path = Path(manifest) if manifest else plugin_license.DEFAULT_MANIFEST
+    try:
+        return json.loads(path.read_text())['plugins']
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def from_words(words, manifest=None):
+    """Decode a caller's board table into {name: state}, or None when no answer is available."""
+    entries = _manifest_entries(manifest)
+    return _from_entries(words, entries) if entries is not None else None
+
+
 def from_device(device='/dev/ua_apollo0', manifest=None):
     """{name: state} from the device's own board table, or None (busy, no plug-in host, no manifest)."""
     import os
@@ -77,12 +91,8 @@ def from_device(device='/dev/ua_apollo0', manifest=None):
         from hardware import HardwareBackend
     except Exception:
         return None
-    path = Path(manifest) if manifest else plugin_license.DEFAULT_MANIFEST
-    try:
-        entries = json.loads(path.read_text())['plugins']
-    except (OSError, ValueError, KeyError):
-        return None
-    if not os.path.exists(device):
+    entries = _manifest_entries(manifest)
+    if entries is None or not os.path.exists(device):
         return None
     backend = HardwareBackend(device)
     try:
@@ -96,6 +106,10 @@ def from_device(device='/dev/ua_apollo0', manifest=None):
             backend.close()
         except Exception:
             pass
+    return _from_entries(words, entries)
+
+
+def _from_entries(words, entries):
     out = {}
     for entry in entries:
         name = entry.get('name')

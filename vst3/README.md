@@ -1,0 +1,333 @@
+# Open Apollo 1176LN for Linux
+
+This standalone VST3 target routes one mono track through a separately
+authorized 1176LN on the Twin MkII Virtual 1 path. The external supervisor
+owns device setup, licensing, isolation and cleanup. The plug-in contains
+no compressor, vendor binaries or DSP settings. The normal project build
+does not install or activate it.
+
+**Status.** Ardour 8.4 played a saved mono track through a licensed
+1176LN Legacy on a physical Twin MkII DUO at 48 kHz. The
+[isolated Twin profile](../driver/TWIN-MKII.md#isolated-virtual-1-variant)
+requires a separate supervisor. The desktop service does not provide
+this endpoint. Without a worker a fully wet instance will be silent.
+**Bypass** still returns the latency-compensated source.
+
+The [live measurements](#live-controls-in-ardour) cover all five
+settings before playback, Output automation and gain-reduction readings.
+Ardour restored the project settings while the same DSP instance stayed
+loaded. Both graphical presentations were exercised separately in
+Ardour with a simulated device.
+
+## Measured on one Twin MkII DUO
+
+The board authorized the effect on DSP 1 for two fixed-preset runs with all analog
+jacks empty. Each began with direct 1 kHz probes before Ardour connected.
+The table gives gain in the last 200 ms of each successive 500 ms tone.
+
+| Direct probe at 4:1 | −48.16 dBFS | −30.10 dBFS | −18.06 dBFS |
+|---|---:|---:|---:|
+| Factory Input and Output | +1.26 dB | +1.26 dB | +1.26 dB |
+| Higher drive | +1.19 dB | −3.75 dB | −13.44 dB |
+| Higher drive, Output lowered again | −7.10 dB | −11.57 dB | −21.06 dB |
+
+For higher drive the owner lowered Output from 0.625 to 0.25 before
+raising Input from 0.5 to 0.875. The underlying gain changes of −22.5 and
++22.5 dB would cancel without compression. Reducing Output again to 0.125
+changed the return by 7.62–8.29 dB. Gain was still evolving during the
+tones. Power off restored unity within 0.001 dB in both runs.
+
+Ardour 8.4 ran through its Lua session executable with PipeWire JACK at
+512 frames, 100% Mix and −3 dB Return. The second run (higher drive) gave the
+following RMS gains after removing the Return trim.
+
+| Successive 300 ms sections | First | Second | Third | Fourth |
+|---|---:|---:|---:|---:|
+| Peak input (dBFS) | −30.10 | −18.06 | −36.12 | −24.08 |
+| First playback (dB) | −3.16 | −12.57 | −7.44 | −8.85 |
+| Reopened project (dB) | −3.21 | −12.59 | −7.48 | −8.86 |
+
+Gain recovered from −11.87 to −5.08 dB across the first and last 50 ms
+of the third section. These readings include attack and release. Ardour
+recalled its saved controls and reconnected to the same configured DSP
+instance. Reloading the hardware preset after a cold start was not tested.
+
+Measured send-to-capture lag across ten PCM starts was 3,817–3,830
+frames (79.5–79.8 ms). The worker recalibrated each time. Ardour reported
+12,288 frames including queues. Dry, wet, reopened and bypass audio all
+began at frame 12,001. In both runs the source file checksum stayed
+unchanged and all 72,000 compared bypass samples matched the source.
+
+Both runs released the effect and the strip cleanly. The digital monitor
+return stayed silent. These short tests did not exercise analog listening,
+long sessions, or simultaneous operation with Console.
+The GUI picker and the Steinberg validator were tested separately in software.
+
+### Live controls in Ardour
+
+Two more runs used Ardour 8.4's Lua host at 48 kHz mono and 512 frames.
+Each kept one authorized instance loaded across three Ardour launches.
+With both PCM streams running, the owner set Input, Output, Attack,
+Release and Ratio before rolling. Only **Output** moved during playback.
+Ardour saved the five settings (including 8:1) and the Output lane.
+Both reopens used the existing DSP settings. Recall onto a newly loaded
+effect remains untested.
+
+Each run had five initial edits and six automated Output changes. The
+owner checked 71 of 82 coefficient destinations before and after each
+edit. Service time including readback was 39.1–50.4 ms per edit. We
+measured the audio response to Output. The four other controls still
+need individual audio measurements. All 114 host GR values per run
+matched the sequence of DSP values converted through the panel's meter
+curve (299 and 272 polls respectively). The host could skip readings
+and repeat the last one. Every play reached the bottom of the meter
+curve, where the needle stops distinguishing deeper reductions.
+
+We required less than 2% RMS difference relative to the first processed
+take in each section. At each Output change we excluded the short span
+between that change in the two takes plus one 1 kHz cycle on each side.
+A separate check found no silent 5 ms blocks across the tones, including
+those spans.
+
+| Comparison | Before Output drop | Lowered | Restored |
+|---|---:|---:|---:|
+| New insert vs first reopen | 0.476% | 3.363% | 2.339% |
+| Two reopens after a bypass play | 1.200% | 0.519% | 0.018% |
+
+The first run failed in the middle and last sections. The louder tone
+starting at 0.85 s accounted for over 99% of the squared error. Bypass
+still feeds the compressor, so we played it first in the second run.
+This gave both processed plays a project reload immediately after the
+same signal. Both reopens agreed within the limit. Compressor history
+could explain the difference. The first-play failure remains unresolved.
+
+Bypass matched all 72,000 source samples (1.5 s) in each run. The file
+checksum stayed unchanged. Both runs reported zero worker and plug-in
+faults and released the effect and strip. These measurements cover
+the digital return only.
+
+## In Ardour
+
+1. Make the built `OpenApollo1176.vst3` bundle visible in the test
+   profile's VST3 search path and scan it. Start the matching worker
+   before adding the effect or opening a saved project.
+2. In the mixer, double-click the empty processor area on a mono track.
+   Search for `1176`, double-click **Open Apollo 1176LN** (VST3, 1/1),
+   then choose **Insert Plugin(s)**.
+3. Double-click the inserted processor. With a live control owner, wait
+   for **DSP connected** and **Synced**. **Applying** means the device
+   is catching up. **Fixed preset** means the current owner supports audio
+   only. In that case the five dial settings can be edited in the project
+   but will have no effect on the hardware.
+4. Drag **Input**, **Output**, **Attack** or **Release** or scroll over
+   them. Hold Shift for fine changes. Click a ratio from 4:1 through
+   **ALL**. Ctrl-click resets a control. The GR needle uses the installed
+   panel's calibration. It shows needle travel, with no numerical dB
+   estimate. Missing data hides the needle.
+5. **Send** trims the signal before processing. **Return** trims the
+   processed signal. **Mix** sets the wet percentage. **Bypass** selects
+   the time-aligned original. Use the DAW's preset, project and automation
+   controls. Edits leave the original recording untouched.
+
+**Input** and **Output** show Legacy dial positions. **Send** and
+**Return** show trim in dB. For example, an Output lane change from
+−37.5 to −40.5 produced a 3.75 dB drop on the Twin. Restoring it raised
+the level by 3.00–3.18 dB while the compressor was still responding.
+
+### Editor and artwork
+
+The default editor uses [Console's artwork-independent
+panel](../console-rs/crates/plugin-ui/README.md). It works without the UA
+images. Hosts without X11 embedding and a VST3 Linux run loop can use
+their generic editor. To enable **UA PANEL**, use the matching
+`PluginSpec_ua_1176ln_legacy.json` and recipes from the open-apollo panel
+data, then run the importer against your own installation.
+
+```sh
+oa-assets plugins --from "$UA_ROOT" --spec ua_1176ln_legacy --verify
+```
+
+The standard locations under `$XDG_DATA_HOME/open-apollo` are
+`plugin-specs` and `generated/Images`. The defaults use `~/.local/share`.
+For another location, set `OA_PLUGIN_SPECS` to the spec directory and
+`OA_PLUGIN_ART` to the directory containing `Images` before launching
+the host. The current Legacy recipe uses resized and composed artwork
+from the user's plug-in. Keep those files private. Switching presentation
+preserves the instance, its parameter values and automation.
+
+### Automation and recall
+
+The host can automate all nine settings. The first four IDs and the
+plug-in class ID are stable. Older four-value sessions recall the
+driven 4:1 profile. New instances start at the Legacy factory settings.
+Neither version embeds authorization data or vendor code.
+
+The plug-in handles Send, Return, Mix and Bypass at the supplied sample
+offsets. The hardware path takes positions from 256-frame audio blocks.
+It uses 513 positions per dial and five ratios. A busy owner finishes one
+edit at a time and takes the newest demand. Give multi-knob presets a
+short silent lead-in. **Preset too late** means program audio reached the
+deadline before the initial target was confirmed. That run remains silent
+on the wet path. Save and close the project, check the worker is ready,
+then reopen the project. Allow silence before the first sound and wait
+for **Synced**. Bypass plays the delayed original without restarting the
+connection.
+
+**Ardour 8.4 timing.** The [route](https://github.com/Ardour/ardour/blob/8.4/libs/ardour/route.cc#L545-L571)
+passes the processor's output time to [automation](https://github.com/Ardour/ardour/blob/8.4/libs/ardour/plugin_insert.cc#L956-L1002).
+In a 48 kHz mono session a Mix change reached the recorded audio 12,288
+frames after the lane point, even with no worker. To target an input
+event on that route, draw the change 256 ms early. Leave audio delay
+compensation enabled. Use the initial preset for changes at the very
+start. With the lane drawn 256 ms early and a 512-frame buffer, all
+eight Output transitions across four processed plays on the Twin
+landed 11–16 ms **before** their targets. We measured the midpoint of
+each level change to 1 ms resolution. The residual depends on the
+host, queue timing and device. Avoid assuming a fixed correction.
+
+For a separate processed take, route the source track's output to a
+second mono track and record that track in real time. Leave the source
+disarmed. In the Ardour tests, the second track's own outputs were
+disconnected. Do not route it back to the source. Mute one track before
+listening to the other. To keep the dry track playable without the
+worker, engage **Bypass** and save the project. In a separate Ardour
+check without a worker, saving and reopening this way preserved all
+72,000 dry samples exactly.
+
+Avoid fast export.
+If the host requests offline processing at startup, the plug-in reports
+state 4 and produces no wet signal.
+
+Ardour 8.4 shows the **DSP** connection state as a number. A connection
+alone does not demonstrate hardware processing.
+
+| DSP | Meaning |
+|---|---|
+| 0 | Disconnected |
+| 1 | Buffering |
+| 2 | Connected |
+| 3 | Interrupted |
+| 4 | Requires real-time playback |
+| 5 | Requires a 48 kHz session |
+| 6 | Simulation, connected to a test fixture |
+| 7 | Host block exceeds 2,048 frames |
+| 8 | Initial preset missed its audio deadline |
+
+**Controls** is separate from **DSP**. Its values are 0 unavailable,
+1 fixed preset, 2 applying and 3 synced.
+
+## Build and test offline
+
+Use Git, CMake 3.25+, a C++17 toolchain, pkg-config and ALSA development
+headers. The default editor also requires the Console Rust toolchain,
+Cairo with XCB and the XCB development headers. To build for the host's
+generic editor alone, configure with `-DOPEN_APOLLO_EDITOR=OFF`.
+From the repository root, with the SDK outside the source tree, run
+the following commands.
+
+```sh
+git clone --branch v3.8.1_build_84 --depth 1 https://github.com/steinbergmedia/vst3sdk.git ../vst3sdk
+git -C ../vst3sdk submodule update --init base cmake pluginterfaces public.sdk
+(
+export OPEN_APOLLO_1176_SESSION="validator-$$"
+cmake -S vst3 -B build-vst3 -DCMAKE_BUILD_TYPE=Release -DVST3_SDK_ROOT="$PWD/../vst3sdk"
+cmake --build build-vst3 --target OpenApollo1176 oa-insert-test oa-processor-test oa-1176-owner
+ctest --test-dir build-vst3 -R '^(sample-positions|processor-state)$' --output-on-failure
+build-vst3/bin/Release/validator build-vst3/VST3/Release/OpenApollo1176.vst3
+python3 mixer-engine/tests/audio/virtual_pcm.py
+)
+```
+
+CMake checks the SDK and four required Git revisions at configuration.
+Use a clean checkout. The insert sources are GPL-2.0-only. The pinned
+Steinberg SDK components use MIT. Keep [the SDK notice](VST3-SDK-LICENSE.txt)
+in the bundle's `Contents/Resources` when distributing builds.
+
+For a **synthetic test only**, launch a real-time host and
+`oa-insert-test --serve 60` with the same unique
+`OPEN_APOLLO_1176_SESSION` beginning with `test-`. Wait for `TEST READY`
+before activating the insert. This test server simulates a 3,019-frame
+delay and 0.375 gain for 60 seconds without opening ALSA. With an
+inherited test supervisor socket it also applies a linear fader on
+confirmed Output changes. Neither case demonstrates compression or
+hardware timing.
+
+## Host limits
+
+Use one 48 kHz mono instance, 32-bit float, real-time playback and a
+small host block (e.g. 512 frames). The plug-in reports 12,288 frames
+(256 ms) of latency including buffering. Bypass and dry mix follow the
+same delay. Bypass still sends audio during real-time operation. The
+processor tells the host it cannot prefetch. Prefetch and offline render
+callbacks produce only the delayed dry contribution. Missing or late wet audio silences
+the wet contribution and interrupts the run. To reconnect, save and
+close the project, restore the worker, then reopen the project. Changing
+Bypass or stopping the transport alone does not reopen the connection.
+Use matching builds at both ends.
+
+The worker holds both Apollo PCMs. A separately clocked DAW can drain
+the nominal 3,072-frame send prebuffer or run ahead of replies. There is no
+drift correction. At 100 ppm the clocks diverge by 4.8 frames per second.
+Count the initial **2–3 minutes** from plug-in activation. Ardour can
+keep processing with transport stopped. Watch `QUEUE periods=N send_blocks=N`
+on stderr every 938 active periods (about five seconds). Each queued
+block is 256 frames. Holding an initial block for preset confirmation
+uses some return headroom. With a 2,048-frame host block, a late release
+can leave only about 512 frames, under two minutes at 100 ppm. A sustained
+trend toward empty or rising occupancy can precede a failure. Scheduling
+stalls can also end a run. Longer use needs clock synchronization or
+drift compensation.
+
+## Supervised hardware protocol
+
+Only use the unprivileged Release worker under a supervisor with an
+isolated Virtual 1 lease, muted monitoring and verified teardown.
+For ordinary DAW launches, the desktop user can call
+[`published_session(runtime, session, peer_uid)`](../mixer-engine/vst3_1176.py)
+once the worker is ready. Keep that context open while accepting clients.
+It publishes `$XDG_RUNTIME_DIR/open-apollo/1176.active` atomically and
+removes its own file on exit. Closing the context stops discovery. Shut
+down the worker separately to close an existing connection.
+
+The locator is a regular file owned by the desktop user with permissions
+`0600`. It holds the worker UID, one space, `insert-` followed by 24 lowercase
+hex digits matching the worker's session name, and a newline. Test fixtures
+use `test-`. A stale or malformed locator blocks connection. The plug-in
+consults the file on activation only.
+
+Alternatively, set a matching `OPEN_APOLLO_1176_SESSION` in worker and
+host. Explicit session or peer settings skip the locator. Each side
+expects its own UID unless `OPEN_APOLLO_1176_PEER_UID` names the other
+side's numeric UID. Keep stdin open as a control pipe, continuously
+drain stderr, and redirect stdout to a private binary file. It can contain
+all 16 capture lanes (interleaved S32_LE), including unrelated inputs.
+
+1. Run `oa-1176-owner --probe CARD_NUMBER` on the plain Virtual strip
+   before loading the effect. Establish unity gain, alignment and
+   isolation, then close both PCMs. Repeat with the authorized insert
+   and compare Output and Power changes, closing the PCMs for each edit.
+   Restore and verify the preset before serving. Require exit
+   zero, `monitor_peak` below 0.001 and matching positive pilots at
+   1,536–6,144 frames. The 0.64 squared correlation threshold may reject
+   fractional delays or filtered returns. Inverted pilots also fail.
+   Stop on `LAG 0` and inspect the capture. A valid lag alone can indicate
+   dry loopback. Check lane 4 (zero-based) for decreasing gain across the
+   approximately −48, −30 and −18 dBFS tones. Constant gain is inconclusive.
+2. After verified cleanup, `oa-1176-owner --serve CARD_NUMBER` measures
+   its own lag. Wait for `LAG N` and `READY` before activating the host
+   instance. For live controls, pass the optional inherited Unix
+   `SOCK_SEQPACKET` descriptor after `CARD_NUMBER`. Run the
+   [control adapter](../mixer-engine/NATIVE-HOSTING.md) on the lease
+   thread after binding to the active streams and checking the preset.
+   Keep PCM running until the end of the session. After closing both
+   streams the only allowed operation on the bound instance is DESTROY.
+   Record the source output on a separate track at 100% Mix.
+   Check that DSP stays Connected after buffering. Serve saves only the
+   initial 24,576 calibration frames.
+3. Close the Ardour project and send a single `S` byte on stdin. Require
+   exit zero, `STOP 0`, a nonzero connection and period count, and both
+   `faults=0` and `plugin_failures=0` in the summary. Reject any
+   `PRESET_MISSES`. Verify a non-silent,
+   aligned recording with gain reduction. Confirm device closure and
+   restoration through the supervisor. On any failure stop, preserve
+   diagnostics and verify cleanup before another attempt.

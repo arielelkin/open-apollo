@@ -1,4 +1,4 @@
-"""plugin_authorization: the daemon's /plugins answer, read like a client would."""
+"""Plug-in authorization from a daemon or a caller-owned board table."""
 import json
 import socket
 import threading
@@ -55,3 +55,23 @@ def test_no_daemon_and_no_device():
         s.bind(('127.0.0.1', 0))
         port = s.getsockname()[1]
     assert auth.authorized_plugins(port=port, device='/nonexistent', timeout=1)['source'] is None
+
+
+def test_from_words_preserves_authorization_states(tmp_path):
+    manifest = tmp_path / 'manifest.json'
+    manifest.write_text(json.dumps({'plugins': [
+        {'name': 'UAD A', 'render_id': 0xAFF, 'ua_xml': [{'renderid': 0x800}]},
+        {'name': 'UAD B', 'render_id': 0x801},
+        {'name': 'UAD C', 'render_id': 0x802},
+        {'name': 'UAD D', 'render_id': None},
+    ]}))
+    words = (0x81000000, 0x80001000, 0x80000000) + (0,) * 765
+
+    states = auth.from_words(words, manifest=manifest)
+
+    assert states == {'UAD A': auth.AUTHORIZED, 'UAD B': auth.DEMO,
+                      'UAD C': auth.UNAUTHORIZED, 'UAD D': auth.UNKNOWN}
+    assert auth.authorized_names({'plugins': states}) == {'UAD A', 'UAD B'}
+    assert auth.from_words((0,) * 768, manifest=manifest) is None
+    assert auth.from_words(words[:-1], manifest=manifest) is None
+    assert auth.from_words(words, manifest=tmp_path / 'missing.json') is None

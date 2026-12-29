@@ -61,7 +61,7 @@ impl PluginUiHook {
                 lib.attach(images);
                 log_line(&format!("plug-in specs: {} in {}", lib.entries.len(), lib.folder.display()));
             }
-            None => log_line("plug-in specs: none found (generic parameter lists only)"),
+            None => log_line("plug-in specs: none found (using built-in editors and parameter lists)"),
         }
         Self {
             specs,
@@ -137,9 +137,10 @@ impl PluginHook for PluginUiHook {
                 ids[0]
             )),
             Some(plugin_ui::Availability::Unavailable(ids)) => log_line(&format!(
-                "{name}: no panel from this install ({} ids without a recipe, e.g. {}); showing the parameter list",
+                "{name}: no panel from this install ({} ids without a recipe, e.g. {}); showing the {} panel",
                 ids.len(),
-                ids[0]
+                ids[0],
+                window.content.kind()
             )),
             _ => {}
         }
@@ -155,6 +156,7 @@ impl PluginHook for PluginUiHook {
         let offline = match (&paths, &window.content) {
             (Some(_), _) => None,
             (None, Content::Spec(p)) => Some(MockParams::from_spec(&p.spec)),
+            (None, Content::Legacy(_)) => Some(plugin_ui::legacy::LegacyEditor::preview()),
             (None, _) => Some(MockParams::default()),
         };
         let snapshot = match (&offline, engine(model), &paths) {

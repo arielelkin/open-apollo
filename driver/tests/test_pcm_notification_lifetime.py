@@ -21,6 +21,7 @@ PREFIX = r'''
 #define BIT(s) (1u << (s))
 #define dev_dbg(...) ((void)0)
 #define dev_info_ratelimited(...) ((void)0)
+#define ua_mkii_retire_orphan(ua) assert(!ua_locked && !(ua)->mkii_pcm_open)
 static int audio_locked, ua_locked, stops, stop_under_lock;
 #define spin_lock_irqsave(l, f) do { (f) = 0; assert(!audio_locked); audio_locked = 1; } while (0)
 #define spin_unlock_irqrestore(l, f) do { (void)(f); audio_locked = 0; } while (0)
@@ -28,7 +29,9 @@ struct snd_pcm_substream;
 struct ua_audio { int lock; struct snd_pcm_substream *play_sub, *rec_sub;
 		  bool transport_running; unsigned stream_rate[2]; };
 struct pci_dev { int dev; };
+struct ua_plugin_host { bool mkii_virtual; int mutex; };
 struct ua_device { struct ua_audio audio; int lock; struct pci_dev *pdev;
+		   struct ua_plugin_host *host;
 		   bool mkii_test, mkii_capture_used; unsigned mkii_pcm_open; };
 struct snd_pcm_runtime;
 struct snd_pcm_substream { struct ua_device *ua; int stream; struct snd_pcm_runtime *runtime; };
@@ -138,6 +141,7 @@ def test_mkii_duplex_reopen():
     csrc.build_and_run(PREFIX + r"""
 #include <errno.h>
 #define atomic_read(...) 0
+#define mutex_trylock(p) (*(p) ? false : (++*(p), true))
 #define capable(...) admin
 #define SNDRV_PCM_RATE_48000 128
 #define SNDRV_PCM_FORMAT_S32_LE 10
@@ -160,7 +164,8 @@ struct snd_pcm_hw_params { unsigned rate, channels, format, frames; };
 """ + driver + r"""
 int main(void)
 {
-    struct ua_device ua = { .mkii_test = true };
+    struct ua_plugin_host host = {0};
+    struct ua_device ua = { .mkii_test = true, .host = &host };
     struct snd_pcm_runtime r[2] = {0};
     struct snd_pcm_substream sub[] = {{&ua, 0, r}, {&ua, 1, r+1}};
     assert(ua_pcm_open(&sub[0]) == -EBUSY);
@@ -169,12 +174,19 @@ int main(void)
     assert(ua_pcm_open(&sub[1]) == -EBUSY && !ua.mkii_pcm_open);
     ready = true;
     for (int n = 0; n < 100; n++) {
+        host.mkii_virtual = n >= 50;
         int first = n % 2, second = 1 - first;
         for (int j = 0; j < 2; j++) {
             int side = j ? second : first;
             struct snd_pcm_hw_params p = {48000, side ? 16 : 10, 10, 8192};
+            if (host.mkii_virtual) {
+                host.mutex = 1; /* board query or staging has the host */
+                assert(ua_pcm_open(&sub[side]) == -EBUSY && host.mutex == 1);
+                host.mutex = 0;
+            }
             assert(!ua_pcm_open(&sub[side]));
             assert(ua_pcm_open(&sub[side]) == -EBUSY);
+            assert(!host.mutex && !ua.lock);
             assert(r[side].hw.rate_min == 48000 && r[side].hw.rate_max == 48000);
             assert(!ua_pcm_hw_params(&sub[side], &p));
             p.rate = 44100;

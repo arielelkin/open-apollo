@@ -9,6 +9,7 @@ def test_idle_clock():
     core, audio, dsp = (csrc.source('ua_' + name + '.c') for name in ('core', 'audio', 'dsp'))
     code = [khost.PREFIX, csrc.source('tests/mkii_clock.c').split('/* driver */')[0]]
     for source, signatures in (
+        (csrc.source('ua_plugin_host.h'), ('static inline bool ua_mkii_insert_confirmed',)),
         (dsp, ('int ua_dsp_ring_update_pos', 'unsigned int ua_dsp_ring_pending',
                'int ua_dsp_send_rate_ack')),
         (audio, ('static bool ua_io_desc_same', 'static bool ua_io_desc_store',
@@ -18,9 +19,11 @@ def test_idle_clock():
         (core, ('const char *ua_mkii_link_failure', 'static bool ua_mkii_link_ready',
                 'static bool ua_mkii_payload_ready', 'static bool ua_mkii_clock_drained',
                 'bool ua_mkii_relay_profile', 'static bool ua_mkii_clock_profile',
-                'bool ua_mkii_clock_idle')),
+                'bool ua_mkii_inventory', 'bool ua_mkii_inventory_ready',
+                'bool ua_mkii_insert_stopped', 'bool ua_mkii_insert_ready', 'bool ua_mkii_clock_idle')),
         (audio, ('static bool ua_mkii_clock_map', 'int ua_audio_mkii_clock_48k')),
-        (core, ('static ssize_t mkii_clock_48k_store', 'static ssize_t mkii_strips_start_store')),
+        (core, ('static ssize_t mkii_clock_48k_store', 'bool ua_mkii_virtual_parked',
+                'static ssize_t mkii_strips_start_store')),
     ):
         code.extend(csrc.extract(source, signature + '(') for signature in signatures)
     code.append(csrc.source('tests/mkii_clock.c').split('/* driver */')[1])

@@ -14,6 +14,7 @@ webview = ["bridge", "dep:wry", "dep:gtk", "dep:webkit2gtk", "dep:png"]
 houston = { version = "0.1.0", path = "../houston" }
 parking_lot = "0.12.5"
 rack = { version = "0.1.0", path = "../rack" }
+resvg = "0.48.1"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10.9"

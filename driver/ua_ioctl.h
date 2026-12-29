@@ -727,7 +727,9 @@ struct ua_pause_info {
  * `operations` has a UA_PLUGIN_OP_* bit for each plug-in hosting operation
  * the driver accepts right now, and only then: the module was loaded with
  * plugin_host=1 (UA_FEAT2_PLUGIN_HOST), the device is up and connected, and
- * DSP 0's rings run.  With plugin_host=0 (the default) it is 0, as it was
+ * DSP 0's rings run. The isolated mkii_inventory=1 mode offers only
+ * BOARD_QUERY once to CAP_SYS_ADMIN, leaving UA_FEAT2_PLUGIN_HOST clear.
+ * Otherwise with plugin_host=0 (the default) it is 0, as it was
  * before ABI 1.8, and a client that presents plug-ins must treat every one
  * as unavailable on the hardware.  A bit that is clear means the ioctl
  * fails now (-EOPNOTSUPP, -ENODEV, ...), not that it does not exist.
@@ -986,7 +988,8 @@ struct ua_event {
 /*
  * Plug-in hosting (ABI 1.8, UA_FEAT2_PLUGIN_HOST).  Served only when the
  * module was loaded with plugin_host=1 (default off); otherwise both
- * ioctls fail with -EOPNOTSUPP.  Neither needs CAP_SYS_RAWIO: everything
+ * ioctls fail with -EOPNOTSUPP except the isolated MkII inventory above.
+ * Neither needs CAP_SYS_RAWIO: everything
  * that reaches the device is built by the driver (no address, command word
  * or code byte comes from user space; modules are read by the driver from
  * /lib/firmware/universal-audio/plugins/modules/<sha256>.bill).
@@ -994,6 +997,26 @@ struct ua_event {
  * Numbers: 0x90 BOARD_QUERY, 0x94 PLUGIN_INSTANCE.  0x91 and 0x92 are never
  * assigned (an earlier prototype's registration and host-backing
  * transports); 0x93 is kept for a catalog ioctl.
+ *
+ * Twin MkII DUO isolated insert profile (mkii_insert_render_id, default
+ * off): one administrator fd, one authorized product, no demos. Only
+ * GET_VERSION, GET_PLUGIN_CAPS, BOARD_QUERY and PLUGIN_INSTANCE. After
+ * manual strip start, stage one complete CHAIN on DSP 1. For LINE 1
+ * (mono input 0), SERVICE must observe word 4 of rows 1 and 10 before
+ * START. Record is pre-effect unless mkii_insert_record is set at probe.
+ *
+ * mkii_insert_virtual=1 advertises UA_FEAT2_PLUGIN_VIRTUAL_INPUTS and
+ * requires wet recording with render ID 2054 on Virtual 1 (mono input
+ * 24). SERVICE must observe row 0 words 7 and 9 (0x83e and 2054) and
+ * word 4 of rows 1 and 6 before START. Only this profile also allows
+ * plain-strip PCM when no instance exists.
+ *
+ * START precedes insert PCM. Only the Virtual 1 profile permits live
+ * writes, with both PCM streams running. Each SERVICE is one unmasked
+ * 178-word 1176LN coefficient update, one coefficient readback, or a
+ * meter read (row 6 word 45). DESTROY requires closed PCM. If the owner
+ * exits while PCM is open, defer restoration until the last stream closes
+ * and refuse another insert until the next cold probe.
  *
  * Licensing.  The driver hosts only plug-ins the device itself says are
  * authorized, and never anything else:

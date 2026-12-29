@@ -29,6 +29,8 @@ enum { UA_DIR_PLAY, UA_DIR_REC, UA_DIRS };
 #define ua_mkii_monitor_fresh(ua) true
 #define ua_mkii_panel_words_valid(rb) true
 #define ua_mkii_line_parked(mon) ((mon) == 0x10000)
+#define UA_RB_ALTMON_SEL(v) ((v) >> 28)
+#define UA_RB_TALKBACK(v) ((v) & BIT(8))
 #define UA_RB_PREAMP_48V(flags, ch) ((flags) & BIT((ch)*6 + 3))
 #define ua_strips_mkii_idle(ua) idle
 #define ua_strips_start_mkii(ua, buf, count) (starts++, 0)
@@ -47,6 +49,7 @@ struct ua_audio {
 	u32 io_map_rate, buf_frame_size, rec_channels, play_channels;
 	struct { u32 channels; } chan_map[2];
 	bool connected, transport_running, ax_fault_latch, dsp_service_running;
+	unsigned long running_subs;
 	u32 transport_gen, rate_index, sample_rate, clock_source, fw_rate_mask, clock_src_mask;
 	bool clock_locked, clock_lock_valid;
 	u32 clock_lock_changes, last_rate_info, rate_ack_sent, rate_acked;
@@ -55,7 +58,20 @@ struct ua_audio {
 struct ua_device;
 struct device { struct ua_device *driver; };
 struct device_attribute;
-static struct {
+static bool mkii_inventory, owned[2], pools_idle, layout, running_ok;
+static int direct;
+#define ua_mkii_layout_ready(ua, bench) layout
+#define ua_strips_mkii_monitor(ua) direct
+#define ua_mkii_monitor_failure(ua, bench) (!running_ok)
+#define ua_plugin_dsp_admitted(u, i) owned[i]
+#define ua_pool_owner_idle(pool) pools_idle
+static struct ua_plugin_host {
+	struct mutex mutex;
+	u32 board_queries, n_instances, xact_count, xact_leaked, mkii_insert_id, board_query_failures;
+	bool mkii_started, mkii_failed, mkii_virtual, mkii_record;
+	u32 mkii_service_gen;
+	u8 mkii_taps;
+	bool fence[2];
 	bool (*payload_ready)(struct ua_device *);
 	unsigned long payload_until;
 	u64 epoch;
@@ -67,9 +83,11 @@ struct ua_device {
 	struct { bool rings_allocated; struct ua_dsp_ring cmd, resp; } dsp[2];
 	struct { struct device dev; } *pdev;
 	typeof(host) *host;
-	u32 num_dsps, device_type, mkii_clock, mixer_rb_data[4], mixer_rb_generation;
+	u32 num_dsps, device_type, mkii_clock, mixer_rb_data[7], mixer_rb_generation;
+	bool mixer_rb_seen;
 	bool mkii_test, dsps_connected, aceface_done, dsp_inherited;
-	bool mkii_prepared, mkii_pcm_open, mkii_pcm_failed;
+	bool mkii_prepared, mkii_pcm_failed;
+	u32 mkii_pcm_open;
 };
 static struct ua_device unit;
 static struct device dev = { .driver = &unit };
@@ -224,8 +242,114 @@ static void reset(void)
 	}
 }
 
+static void insert_ready_test(void)
+{
+	reset();
+	owned[0] = owned[1] = pools_idle = layout = true;
+	host.mkii_insert_id = 2067;
+	mutex_lock(&unit.lock);
+	assert(!ua_mkii_insert_ready(&unit, false, true));
+	unit.audio.rate_acked = 48000;
+	sample(0x201);
+	assert(ua_mkii_insert_ready(&unit, false, true));
+	assert(!ua_mkii_virtual_parked(&unit));
+	unit.mixer_rb_seen = true;
+	assert(ua_mkii_virtual_parked(&unit));
+	for (unsigned i = 0; i < 17; i++) {
+		unit.mixer_rb_data[2] ^= BIT(i);
+		assert(!ua_mkii_virtual_parked(&unit));
+		unit.mixer_rb_data[2] ^= BIT(i);
+	}
+	unit.mixer_rb_data[6] = BIT(8);
+	assert(!ua_mkii_virtual_parked(&unit));
+	unit.mixer_rb_data[6] = BIT(28);
+	assert(!ua_mkii_virtual_parked(&unit));
+	unit.mixer_rb_data[6] = 0;
+#define DENY(field, value) do { \
+	typeof(field) saved = field; field = value; \
+	assert(!ua_mkii_insert_ready(&unit, false, true)); field = saved; \
+} while (0)
+	DENY(layout, false);
+	DENY(direct, 1);
+	DENY(direct, -ENODATA);
+	DENY(owned[0], false);
+	DENY(owned[1], false);
+	DENY(host.mkii_failed, true);
+	DENY(host.board_query_failures, 1);
+	DENY(host.fence[1], true);
+	DENY(regs[UA_REG_AX_CONTROL], 1);
+	DENY(regs[UA_REG_DMA_CTRL], 0);
+#undef DENY
+	unit.audio.transport_running = host.mkii_started = true;
+	unit.mkii_pcm_open = 1;
+	assert(!ua_mkii_insert_ready(&unit, true, true));
+	unit.mkii_pcm_open = 3;
+	assert(!ua_mkii_insert_ready(&unit, true, true));
+	running_ok = true;
+	assert(ua_mkii_insert_ready(&unit, true, true));
+	assert(!ua_mkii_insert_ready(&unit, false, true));
+	host.mkii_insert_id = 2054;
+	host.mkii_record = host.mkii_virtual = true;
+	host.mkii_taps = 15;
+	host.n_instances = unit.audio.transport_gen = 1;
+	unit.audio.running_subs = BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC);
+	host.payload_until = jiffies + 1;
+	assert(ua_mkii_insert_ready(&unit, true, true));
+	unit.audio.running_subs = BIT(UA_DIR_PLAY);
+	assert(!ua_mkii_insert_ready(&unit, true, true));
+	assert(ua_mkii_payload_ready(&unit)); /* STOP alone leaves the link healthy. */
+	sample(0x200);
+	assert(!ua_mkii_payload_ready(&unit));
+	mutex_unlock(&unit.lock);
+}
+
+static void inventory_test(void)
+{
+	reset();
+	mkii_inventory = true;
+	owned[0] = owned[1] = pools_idle = true;
+	mutex_lock(&host.mutex);
+	mutex_lock(&unit.lock);
+	assert(!ua_mkii_inventory_ready(&unit, true)); /* 44.1 kHz */
+	unit.audio.rate_acked = 48000;
+	sample(0x201);
+	assert(ua_mkii_inventory_ready(&unit, true));
+#define REFUSE(field, value) do { \
+	typeof(field) saved = field; field = value; \
+	assert(!ua_mkii_inventory_ready(&unit, true)); field = saved; \
+} while (0)
+	REFUSE(mkii_inventory, false);
+	REFUSE(unit.mkii_test, false);
+	REFUSE(host.board_queries, 1);
+	REFUSE(host.epoch, 3);
+	REFUSE(host.xact_count, 1);
+	REFUSE(host.fence[1], true);
+	REFUSE(unit.mkii_pcm_open, true);
+	REFUSE(unit.audio.transport_running, true);
+	REFUSE(unit.audio.dsp_service_running, false);
+	REFUSE(unit.dsp_inherited, true);
+	REFUSE(owned[0], false);
+	REFUSE(owned[1], false);
+	REFUSE(pools_idle, false);
+	REFUSE(idle, false);
+	REFUSE(regs[UA_REG_AX_CONTROL], 1);
+	REFUSE(regs[UA_REG_DMA_CTRL], 0);
+	REFUSE(regs[16 + UA_RING_POSITION], 2);
+	REFUSE(regs[28 + UA_RING_DOORBELL], 1);
+	REFUSE(unit.dsp[0].resp.live, false);
+	atomic_set(&unit.shutdown, 1);
+	assert(!ua_mkii_inventory_ready(&unit, false));
+	assert(!bells && !sends && !starts);
+	mutex_unlock(&unit.lock);
+	mutex_unlock(&host.mutex);
+	mkii_inventory = false;
+#undef REFUSE
+}
+
 int main(void)
 {
+	inventory_test();
+	insert_ready_test();
 	reset();
 	uid = 1000;
 	assert(request() == -EPERM);

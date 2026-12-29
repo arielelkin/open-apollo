@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// The DAW owns the UI thread, undo, automation and presets. Its controller
+// is the only link between this X11 child and the processor.
+#include "public.sdk/source/vst/vsteditcontroller.h"
+#include "parameters.h"
+#include "insert.h"
+#include "legacy.h"
+#include <cairo-xcb.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace oa {
+using namespace Steinberg;
+using namespace Steinberg::Vst;
+namespace {
+
+constexpr int width = 820, faceHeight = 280, height = faceHeight + 66;
+constexpr int firstFader = 196, faderSpacing = 136, faderWidth = 116;
+constexpr int noEdit = -1;
+constexpr int artworkButton = -2;
+constexpr unsigned amber = 0xffc46e, label = 0xe9e9e3, gray = 0xa9b3b8;
+
+void color(cairo_t* c, unsigned rgb) {
+    cairo_set_source_rgb(c, ((rgb >> 16) & 255) / 255., ((rgb >> 8) & 255) / 255., (rgb & 255) / 255.);
+}
+
+void box(cairo_t* c, int x, int y, double w, int h, unsigned rgb) {
+    color(c, rgb);
+    cairo_rectangle(c, x, y, w, h);
+    cairo_fill(c);
+}
+
+void text(cairo_t* c, double x, int y, const char* s, unsigned rgb, int size = 12) {
+    color(c, rgb);
+    cairo_set_font_size(c, size);
+    cairo_move_to(c, x, y);
+    cairo_show_text(c, s);
+}
+
+void button(cairo_t* c, int x, int w, const char* s, bool on) {
+    box(c, x, 296, w, 34, on ? amber : 0x313a41);
+    cairo_text_extents_t ext{};
+    cairo_set_font_size(c, 11);
+    cairo_text_extents(c, s, &ext);
+    text(c, x + (w - ext.x_advance) * .5, 317, s, on ? 0x111518 : label, 11);
+}
+
+using Values = std::array<double, synchronization + 1>;
+
+void footer(cairo_t* c, const Values& v, int current, bool art, bool missing) {
+    constexpr const char* states[count] = {"Disconnected", "Buffering", "DSP connected",
+        "Interrupted", "Real time only", "Use 48 kHz", "Simulation", "Block too large", "Preset too late"};
+    constexpr const char* sync[controlStateCount] = {"", "Fixed preset", "Applying", "Synced"};
+    auto state = unsigned(std::round(v[status] * (count - 1)));
+    auto control = unsigned(std::round(v[synchronization] * (controlStateCount - 1)));
+    box(c, 0, faceHeight, width, height - faceHeight, 0x11161a);
+    cairo_select_font_face(c, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    color(c, state == live ? 0x83dbc0 : state == interrupted ? 0xff8278 : state == disconnected ? gray : amber);
+    cairo_arc(c, 25, 305, 4., 0, 6.29);
+    cairo_fill(c);
+    text(c, 37, 310, states[state], label, 13);
+    const char* detail = sync[control];
+    if (state != live && state != simulation && state != filling) {
+        if (v[bypass] >= .5 || v[mix] == 0.)
+            detail = "Dry only";
+        else
+            detail = v[mix] == 1. ? "Bypass for dry audio" : "Wet unavailable";
+    }
+    text(c, 37, 328, detail, gray, 11);
+    constexpr const char* titles[] = {"SEND", "RETURN", "MIX"};
+    for (int i = 0; i < 3; ++i) {
+        auto id = sendTrim + i;
+        double level = v[id];
+        int x = firstFader + i * faderSpacing;
+        char value[32];
+        if (id == mix)
+            std::snprintf(value, sizeof(value), "%.0f%%", level * 100.);
+        else
+            std::snprintf(value, sizeof(value), "%+.1f dB", 48 * level - (i == 0 ? 48 : 36));
+        text(c, x, 308, titles[i], gray, 11);
+        cairo_text_extents_t ext{};
+        cairo_text_extents(c, value, &ext);
+        text(c, x + faderWidth - ext.x_advance, 308, value, label, 11);
+        box(c, x, 319, faderWidth, 3, 0x3c474d);
+        box(c, x, 319, level * faderWidth, 3, int(id) == current ? label : amber);
+        box(c, x + int(level * faderWidth) - 2, 315, 4, 11, label);
+    }
+    button(c, 610, 84, missing ? "NO ART" : "UA PANEL", art);
+    button(c, 706, 94, "BYPASS", v[bypass] >= .5);
+}
+
+class View final : public EditorView, public Linux::ITimerHandler {
+    FUnknownPtr<Linux::IRunLoop> loop;
+    xcb_connection_t* x = nullptr;
+    xcb_window_t window = 0;
+    cairo_surface_t* surface = nullptr;
+    void* face = nullptr;
+    std::vector<uint32_t> pixels;
+    int changing = noEdit;
+    int lastX = 0, lastY = 0;
+    double dragValue = 0.;
+    bool dirty = true, art = false, missing = false, ticking = false;
+    Values previous{};
+
+    void draw() {
+        Values v{};
+        for (ParamID i = 0; i < v.size(); ++i) {
+            double value = controller->getParamNormalized(i);
+            v[i] = std::isfinite(value) ? std::clamp(value, 0., 1.) : 0.;
+        }
+        if (!dirty && previous == v)
+            return;
+        std::array<float, 5> knobs{};
+        for (unsigned i = 0; i < knobs.size(); ++i)
+            knobs[i] = float(normalized(drive + i, v[drive + i]));
+        float needle = v[reduction] > 0. ? float(v[reduction]) : NAN;
+        auto* rgba = reinterpret_cast<uint8_t*>(pixels.data());
+        if (!oa_legacy_render(face, rgba, knobs.data(), needle,
+                              changing >= int(drive) ? changing - int(drive) : noEdit))
+            return;
+        // The shared renderer is opaque RGBA. Cairo RGB24 is native 0x00RRGGBB.
+        for (std::size_t i = 0; i < pixels.size(); ++i) {
+            auto* p = rgba + 4 * i;
+            pixels[i] = (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | p[2];
+        }
+        auto* image = cairo_image_surface_create_for_data(rgba, CAIRO_FORMAT_RGB24, width,
+                                                         faceHeight, width * 4);
+        auto* c = cairo_create(surface);
+        cairo_set_source_surface(c, image, 0, 0);
+        cairo_paint(c);
+        footer(c, v, changing, art, missing);
+        cairo_destroy(c);
+        cairo_surface_destroy(image);
+        cairo_surface_flush(surface);
+        xcb_flush(x);
+        previous = v;
+        dirty = false;
+    }
+
+    void end() {
+        if (changing != noEdit) {
+            auto id = changing;
+            changing = noEdit;
+            dirty = true;
+            controller->endEdit(id);
+        }
+    }
+
+    void update(double value) {
+        value = normalized(changing, value);
+        if (controller->getParamNormalized(changing) == value)
+            return;
+        if (controller->setParamNormalized(changing, value) == kResultOk) {
+            controller->performEdit(changing, value);
+            dirty = true;
+        }
+    }
+
+    int hit(int px, int py, float& step) {
+        if (py < faceHeight) {
+            auto index = oa_legacy_hit(face, px, py, &step);
+            return index < 0 ? noEdit : int(drive) + index;
+        }
+        if (py < 292 || py > 333)
+            return noEdit;
+        if (px >= 706 && px < 800)
+            return bypass;
+        if (px >= 610 && px < 694)
+            return artworkButton;
+        for (int i = 0; i < 3; ++i) {
+            int dx = px - firstFader - i * faderSpacing;
+            if (dx >= 0 && dx < faderWidth)
+                return int(sendTrim) + i;
+        }
+        return noEdit;
+    }
+
+    void press(const xcb_button_press_event_t& e) {
+        if (e.detail != 1 && e.detail != 4 && e.detail != 5)
+            return;
+        // A host can hide its parent without detaching this view, losing
+        // the matching release. Never carry the old gesture into a new one.
+        end();
+        bool wheel = e.detail != 1;
+        float step = -1;
+        int id = hit(e.event_x, e.event_y, step);
+        if (id == noEdit || (wheel && (id == artworkButton || id == bypass)))
+            return;
+        if (id == artworkButton) {
+            bool enable = !art;
+            art = oa_legacy_artwork(face, enable) != 0;
+            missing = enable && !art;
+            dirty = true;
+            return;
+        }
+        // Notification only. Some hosts don't implement gesture bracketing.
+        controller->beginEdit(id);
+        changing = id;
+        lastX = e.event_x;
+        lastY = e.event_y;
+        dirty = true;
+        double current = controller->getParamNormalized(id);
+        dragValue = current;
+        if (id == bypass)
+            update(current >= .5 ? 0. : 1.);
+        else if (e.state & XCB_MOD_MASK_CONTROL)
+            update(defaults[id]);
+        else if (wheel) {
+            double amount = id == ratio ? .25 : (e.state & XCB_MOD_MASK_SHIFT) ? .002 : .02;
+            update(current + (e.detail == 4 ? amount : -amount));
+        } else if (step >= 0.)
+            update(step);
+        else
+            return; // Hold one DAW gesture over the entire drag.
+        end();
+    }
+
+    void move(const xcb_motion_notify_event_t& e) {
+        if (changing == noEdit)
+            return;
+        int dx = e.event_x - lastX, dy = lastY - e.event_y;
+        lastX = e.event_x;
+        lastY = e.event_y;
+        // Match rack's linear knob gesture and plugin-ui's 200 point span.
+        double delta = changing >= int(drive) ? (dy + .25 * dx) / 200. : dx / double(faderWidth);
+        if (e.state & XCB_MOD_MASK_SHIFT)
+            delta *= .1;
+        dragValue = std::clamp(dragValue + delta, 0., 1.);
+        update(dragValue);
+    }
+
+    void cleanup() {
+        if (ticking) {
+            ticking = false;
+            loop->unregisterTimer(this);
+        }
+        loop = nullptr;
+        end();
+        if (surface) {
+            // Cairo caches XCB devices by connection address. Each editor
+            // owns its connection, so retire the device before disconnect.
+            auto* device = cairo_device_reference(cairo_surface_get_device(surface));
+            cairo_surface_finish(surface);
+            cairo_surface_destroy(surface);
+            if (device) {
+                cairo_device_finish(device);
+                cairo_device_destroy(device);
+            }
+        }
+        surface = nullptr;
+        if (x)
+            xcb_disconnect(x);
+        x = nullptr;
+        window = 0;
+        oa_legacy_destroy(face);
+        face = nullptr;
+        art = missing = false;
+    }
+
+public:
+    explicit View(EditController* c) : EditorView(c), pixels(width * faceHeight) {
+        rect = ViewRect(0, 0, width, height);
+    }
+    ~View() override { cleanup(); }
+    DEFINE_INTERFACES
+        DEF_INTERFACE(Linux::ITimerHandler)
+    END_DEFINE_INTERFACES(EditorView)
+    REFCOUNT_METHODS(EditorView)
+
+    tresult PLUGIN_API isPlatformTypeSupported(FIDString type) override {
+        return type && !std::strcmp(type, kPlatformTypeX11EmbedWindowID) ? kResultTrue : kResultFalse;
+    }
+    tresult PLUGIN_API attached(void* parent, FIDString type) override {
+        if (x || !parent || isPlatformTypeSupported(type) != kResultTrue)
+            return kResultFalse;
+        loop = FUnknownPtr<Linux::IRunLoop>(plugFrame);
+        if (!loop)
+            loop = FUnknownPtr<Linux::IRunLoop>(controller->getHostContext());
+        if (!loop)
+            return kResultFalse;
+        auto failed = [&] { cleanup(); return kResultFalse; };
+        x = xcb_connect(nullptr, nullptr);
+        if (!x || xcb_connection_has_error(x))
+            return failed();
+        auto parentId = xcb_window_t(reinterpret_cast<uintptr_t>(parent));
+        auto cookie = xcb_get_window_attributes(x, parentId);
+        auto* attrs = xcb_get_window_attributes_reply(x, cookie, nullptr);
+        if (!attrs)
+            return failed();
+        xcb_visualtype_t* visual = nullptr;
+        for (auto s = xcb_setup_roots_iterator(xcb_get_setup(x)); s.rem; xcb_screen_next(&s))
+            for (auto d = xcb_screen_allowed_depths_iterator(s.data); d.rem; xcb_depth_next(&d))
+                for (auto v = xcb_depth_visuals_iterator(d.data); v.rem; xcb_visualtype_next(&v))
+                    if (v.data->visual_id == attrs->visual)
+                        visual = v.data;
+        std::free(attrs);
+        if (!visual || !(face = oa_legacy_create()))
+            return failed();
+        window = xcb_generate_id(x);
+        const uint32_t mask = XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_BUTTON_PRESS |
+                              XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_BUTTON_1_MOTION |
+                              XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_VISIBILITY_CHANGE;
+        auto create = xcb_create_window_checked(x, XCB_COPY_FROM_PARENT, window, parentId,
+            0, 0, width, height, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, visual->visual_id,
+            XCB_CW_EVENT_MASK, &mask);
+        if (auto* error = xcb_request_check(x, create)) {
+            std::free(error);
+            return failed();
+        }
+        surface = cairo_xcb_surface_create(x, window, visual, width, height);
+        if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS ||
+            loop->registerTimer(this, 24) != kResultOk)
+            return failed();
+        ticking = true;
+        xcb_map_window(x, window);
+        dirty = true;
+        draw();
+        return EditorView::attached(parent, type);
+    }
+
+    tresult PLUGIN_API removed() override {
+        cleanup();
+        return EditorView::removed();
+    }
+
+    void PLUGIN_API onTimer() override {
+        if (!ticking || !x)
+            return;
+        for (unsigned count = 0; count < 256; ++count) {
+            auto* e = xcb_poll_for_event(x);
+            if (!e)
+                break;
+            switch (e->response_type & 0x7f) {
+            case XCB_EXPOSE: dirty = true; break;
+            case XCB_UNMAP_NOTIFY: end(); break;
+            case XCB_VISIBILITY_NOTIFY:
+                if (reinterpret_cast<xcb_visibility_notify_event_t*>(e)->state == XCB_VISIBILITY_FULLY_OBSCURED)
+                    end();
+                break;
+            case XCB_BUTTON_PRESS: press(*reinterpret_cast<xcb_button_press_event_t*>(e)); break;
+            case XCB_BUTTON_RELEASE:
+                if (reinterpret_cast<xcb_button_release_event_t*>(e)->detail == 1)
+                    end();
+                break;
+            case XCB_MOTION_NOTIFY: move(*reinterpret_cast<xcb_motion_notify_event_t*>(e)); break;
+            }
+            std::free(e);
+        }
+        if (changing != noEdit) {
+            // Ancestor unmaps do not always deliver UnmapNotify on the
+            // child. A lost implicit grab must still finish host automation.
+            auto* pointer = xcb_query_pointer_reply(x, xcb_query_pointer(x, window), nullptr);
+            if (!pointer || !(pointer->mask & XCB_BUTTON_MASK_1))
+                end();
+            std::free(pointer);
+        }
+        draw();
+    }
+};
+} // namespace
+
+IPlugView* makePanel(EditController* controller) {
+    return new View(controller);
+}
+} // namespace oa

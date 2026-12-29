@@ -251,6 +251,7 @@ int ua_xact_submit(struct ua_device *ua, struct ua_xact *x)
 	struct ua_plugin_host *h = ua->host;
 	struct ua_dsp_state *ds;
 	unsigned int i, cmd_start, resp_start;
+	unsigned long flags = 0;
 	int ret;
 
 	lockdep_assert_held(&ua->lock);
@@ -292,6 +293,10 @@ int ua_xact_submit(struct ua_device *ua, struct ua_xact *x)
 		if (ret)
 			return ret;
 		if (ua_dsp_ring_pending(&ds->resp)) {
+			/* Live SERVICE cannot resync another owner's descriptor
+			 * or ring a doorbell outside the duplex fence. */
+			if (x->mkii_transport)
+				return -EBUSY;
 			/*
 			 * A reply descriptor someone published and nobody got
 			 * an answer in (its buffer is parked by its owner):
@@ -334,6 +339,10 @@ int ua_xact_submit(struct ua_device *ua, struct ua_xact *x)
 			goto unwind;
 	}
 
+	if (x->mkii_transport && !ua_mkii_insert_hold(ua, x, &flags)) {
+		ret = -EBUSY;
+		goto unwind;
+	}
 	/* The payload and the reply area are in place before any doorbell */
 	dma_wmb();
 	if (x->n_rx) {
@@ -348,6 +357,8 @@ int ua_xact_submit(struct ua_device *ua, struct ua_xact *x)
 			.ring = &ds->cmd, .gen = ds->cmd.gen,
 			.end = ds->cmd.write_ptr };
 	}
+	if (x->mkii_transport)
+		ua_mkii_release_running(ua, flags);
 	x->state = UA_XACT_PUBLISHED;
 	x->published = jiffies;
 	list_add_tail(&x->node, &h->xacts);

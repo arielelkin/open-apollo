@@ -81,7 +81,7 @@
 static bool input_strips;
 module_param(input_strips, bool, 0444);
 MODULE_PARM_DESC(input_strips,
-		 "Create the Console's Mic Input Strip on the selected DSP for every analog preamp input after a connect (and rebuild them after each rate change), as the macOS driver does, so the analog inputs reach the record channels, the monitor mix and the meters after a Linux cold start. Needs the strip modules in /lib/firmware/universal-audio/dsp/ (oa-assets firmware, from your own UA install) and an Apollo power-cycled with this driver loaded; strips another OS left are never touched. Apollo x4, Twin X Gen 2 and Twin MkII DUO Beta (manual start only, 48 kHz analog, DSP 1, no phantom resync; default: off)");
+		 "Create the Console's Mic Input Strip on the selected DSP for every analog preamp input after a connect (and rebuild them after each rate change), as the macOS driver does, so the analog inputs reach the record channels, the monitor mix and the meters after a Linux cold start. Needs the strip modules in /lib/firmware/universal-audio/dsp/ (oa-assets firmware, from your own UA install) and an Apollo power-cycled with this driver loaded; strips another OS left are never touched. Apollo x4, Twin X Gen 2 and Twin MkII DUO Beta (manual start only, 48 kHz analog or isolated Virtual 1, DSP 1, no phantom resync; default: off)");
 
 /*
  * Bring-up aid: send only the first N steps of each strip (1 code pages,
@@ -999,10 +999,12 @@ void ua_strips_init(struct ua_device *ua)
 	}
 	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
 	    (input_strips_form != 1 || input_strips_params != 1 ||
-	     input_strips_steps || (input_strips_mask & 3) != 3 ||
+	     input_strips_steps ||
+	     (h->mkii_virtual ? (input_strips_mask || input_strips_virtual != 1) :
+				(input_strips_mask & 3) != 3) ||
 	     input_strips_inputs == 1 || input_strips_route != 0x1ffff)) {
 		ua_strips_disable(ua, st,
-				  "Twin MkII needs two complete SDK strips with captured parameters and default routing");
+				  "Twin MkII needs complete SDK strips with the selected profile's masks and default routing");
 		return;
 	}
 	st->first_synch = ua_strips_models[i].first_synch;
@@ -1024,7 +1026,7 @@ void ua_strips_init(struct ua_device *ua)
 	st->n_mic = st->n;
 	/* Then the Virtual inputs' Input Strips, after every Mic strip */
 	vmask = input_strips_virtual & (BIT(UA_STRIP_MAX_VIRTUAL) - 1);
-	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII)
+	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII && !h->mkii_virtual)
 		vmask = 0;
 	for (i = 0; i < UA_STRIP_MAX_VIRTUAL; i++) {
 		if (!(vmask & BIT(i)))
@@ -1093,11 +1095,22 @@ int ua_strips_mkii_monitor(struct ua_device *ua)
 	lockdep_assert_held(&ua->lock);
 	if (ua->device_type != UA_DEV_APOLLO_TWIN_MKII || !st ||
 	    !ua->dsps_connected || st->state != UA_STRIPS_LIVE ||
-	    st->epoch != h->epoch || st->n_mic != 2 || s->direct_mask > 3 ||
+	    st->epoch != h->epoch || s->direct_mask > 3 ||
 	    h->dsp[0].quarantined || h->dsp[1].quarantined || s->direct_failed)
 		return -ENODATA;
 	if (s->direct_busy)
 		return -EINPROGRESS;
+	if (h->mkii_virtual) {
+		const struct ua_strip *strip = &st->strip[0];
+
+		if (st->n != 1 || st->n_mic || strip->kind != UA_STRIP_KIND_INPUT ||
+		    strip->input || strip->synch != 0x18 || strip->state != UA_STRIP_LIVE ||
+		    s->direct_mask || !ua_dsp_cr_matches(ua, strip->synch, 0))
+			return -ENODATA;
+		return 0;
+	}
+	if (st->n_mic != 2)
+		return -ENODATA;
 	for (i = 0; i < 2; i++) {
 		const struct ua_strip *strip = &st->strip[i];
 		u32 gain = s->direct_mask & BIT(i) ? UA_MKII_CENTER_GAIN : 0;
@@ -1385,8 +1398,10 @@ bool ua_strips_mkii_idle(struct ua_device *ua)
 
 	lockdep_assert_held(&ua->lock);
 	return ua->device_type == UA_DEV_APOLLO_TWIN_MKII && st &&
-	       st->state == UA_STRIPS_IDLE && !st->start_requested && st->n_mic == 2 &&
-	       !ua_plugin_host_enabled() && !ua_plugin_chain_enabled();
+	       st->state == UA_STRIPS_IDLE && !st->start_requested &&
+	       (ua->host->mkii_virtual ? st->n == 1 && !st->n_mic : st->n_mic == 2) &&
+	       ua_plugin_host_enabled() == !!ua->host->mkii_insert_id &&
+	       !ua_plugin_chain_enabled();
 }
 
 /*
@@ -1783,7 +1798,7 @@ int ua_strips_mkii_set_direct(struct ua_device *ua, unsigned int input, bool on)
 	u32 gain = on ? UA_MKII_CENTER_GAIN : 0;
 
 	lockdep_assert_held(&ua->lock);
-	if (input >= 2)
+	if (input >= 2 || ua->host->mkii_virtual)
 		return -EINVAL;
 	return ua_mkii_direct_gain(ua, st->strip[input].synch, gain, false);
 }
@@ -1921,8 +1936,7 @@ void ua_strips_run(struct ua_device *ua)
 		 * solo must reach it (the x4's input bus is its DSP input).
 		 */
 		ret = ua_dsp_move_bus(ua, st->strip[k].synch, ua_strips_dsp);
-		if (!ret && ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
-		    st->strip[k].kind == UA_STRIP_KIND_MIC)
+		if (!ret && ua->device_type == UA_DEV_APOLLO_TWIN_MKII)
 			ret = ua_mkii_direct_gain(ua, st->strip[k].synch, 0, true);
 		if (ret && ua->device_type == UA_DEV_APOLLO_TWIN_MKII) {
 			ua_strips_fail(ua, st, ret, "mix coefficients incomplete",
@@ -2045,12 +2059,18 @@ void ua_strips_teardown(struct ua_device *ua, const char *why)
 	    st->state != UA_STRIPS_FAILED)
 		return;
 	/* Invalidate even a prepared upload currently retrying publication.
-	 * The MkII test excludes other plug-in host clients. */
+	 * Manual MkII stop requires that every insert has retired. */
 	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII)
 		ua_plugin_epoch_bump(ua, "Twin MkII strip teardown");
 	st->gen++;
 	st->teardowns++;
 
+	/* Quiesce can enter here without the manual stop gate. A chain may
+	 * still reference the shared modules after an unproven retirement. */
+	if (h->mkii_insert_id && !ua_plugin_dsp_admitted(ua, ua_strips_dsp)) {
+		ua_strips_forget(ua, st);
+		return;
+	}
 	x = ua_xact_alloc(ua_strips_dsp, 0);
 	if (x) {
 		x->epoch = h->epoch;
@@ -2105,15 +2125,20 @@ int ua_strips_stop_mkii(struct ua_device *ua)
 {
 	struct ua_plugin_host *h = ua->host;
 	struct ua_strips *st = h->strips;
+	u32 releases = h->dsp[1].releases;
+	u32 stops = h->dsp[1].stops;
 
 	lockdep_assert_held(&h->mutex);
 	lockdep_assert_held(&ua->lock);
 	if (ua->device_type != UA_DEV_APOLLO_TWIN_MKII || !st ||
 	    st->state != UA_STRIPS_LIVE || st->created != 1 || st->failures ||
-	    h->fence[1] || h->dsp[1].stops || h->dsp[1].releases)
+	    !ua_plugin_dsp_admitted(ua, 1) || h->n_instances || h->mkii_started ||
+	    h->fence[0] || h->fence[1] ||
+	    (!h->mkii_insert_id && (stops || releases)))
 		return -EPERM;
 	ua_strips_teardown(ua, "manual stop");
-	if (!h->fence[1] || h->dsp[1].stops != 2 || h->dsp[1].releases != 5)
+	if (!h->fence[1] || h->dsp[1].stops - stops != (h->mkii_virtual ? 1 : 2) ||
+	    h->dsp[1].releases - releases != UA_STRIP_MODS)
 		return -EIO;
 	return 0;
 }

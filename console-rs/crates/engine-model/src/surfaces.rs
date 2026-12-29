@@ -102,9 +102,10 @@ impl EngineMixer {
     pub(crate) fn surface_catalog(&self) -> Vec<PluginEntry> {
         let mut order = self.store.tree().indices("/plugins");
         order.sort_unstable();
-        // Native hosting lists only plug-ins that load in both mono and stereo; without
-        // `/NativePluginHosting` (UA's engine, no hosting) the catalogue is shown whole.
+        // Native hosts require both layouts unless the backend explicitly declares
+        // mono-only operation. An empty stereo slot list alone says nothing about the host.
         let hosting = self.bool_at("/NativePluginHosting") == Some(true);
+        let mono_only = matches!(self.store.value("/NativeMonoOnly"), Some(Value::Bool(true)));
         order
             .into_iter()
             .filter_map(|p| {
@@ -129,11 +130,18 @@ impl EngineMixer {
                 let has_slots = |k: &str| {
                     self.store.value(&format!("{base}/{k}")).map(self::categories).is_some_and(|l| !l.is_empty())
                 };
-                let hidden = hosting && !(has_slots("NativeMonoSlots") && has_slots("NativeStereoSlots"));
+                let native_supported = flag("NativeLoadSupported");
+                let hidden = if !hosting {
+                    false
+                } else if mono_only {
+                    native_supported != Some(true) || !has_slots("NativeMonoSlots")
+                } else {
+                    !has_slots("NativeMonoSlots") || !has_slots("NativeStereoSlots")
+                };
                 let category = categories.first().cloned().unwrap_or_default();
                 Some(PluginEntry {
                     name, category, categories, enabled, favorite: false, badge,
-                    native_supported: flag("NativeLoadSupported"),
+                    native_supported,
                     native_hint: self.str_at(&format!("{base}/NativeLoadHint")).map(str::to_owned),
                     hidden,
                     unison: flag("Unison"),

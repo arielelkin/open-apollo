@@ -615,6 +615,8 @@ class NativeChainBackend(NativePluginBackend):
     def _candidate(self, native, composed, sources, ordered, previous, changed_slot, serial, retained):
         if type(native.handle) is not int or not 0 < native.handle <= 0xffffffff:
             raise ValueError('bounded native instance identity required')
+        # A previously observed moving coefficient belongs to one allocation.
+        self._dynamic.pop(native.handle, None)
         leases = {}
         for slot, view in zip(ordered, composed.effects):
             if previous and slot in previous.leases and slot != changed_slot:
@@ -706,7 +708,8 @@ class NativeChainBackend(NativePluginBackend):
             self.invalidate()
             return PrepareOutcome(Outcome.INDETERMINATE, detail='Native chain CREATE unconfirmed')
         change = _Change(slot, previous, candidate)
-        change.start_staged = bool(chunks or composed.needs_staging) and not previous
+        # A driver can require verification before START even for a short CREATE.
+        change.start_staged = bool(arguments.get('stage')) and not previous
         self._pending[channels] = change
         prepared = PreparedPlugin(change, candidate.leases[slot].loaded,
                                   old.loaded.handle if old else None)

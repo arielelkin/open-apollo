@@ -828,3 +828,92 @@ After publication, both the request and its clearing pass must drain.
 Two further readbacks must agree on the new state. An interrupted or
 failed transaction can leave the hardware changed. Stop the test on
 any uncertainty. Do not retry or automatically restore a previous level.
+
+## Optional DSP host on a cold DUO
+
+These two independent profiles are under development. The normal desktop
+service enables neither. Both require the pinned cold DUO above at 48 kHz,
+a single privileged owner and no other device manager. See the
+[hardware results](../mixer-engine/NATIVE-HOSTING.md#twin-mkii-duo-at-48-khz)
+for the insert profile. The separate inventory-only profile has software
+coverage. Leave speakers disconnected for validation.
+
+* `mkii_inventory=1` permits one read of the board's license table before
+  strip startup, with PCM and plug-in hosting disabled. The standard
+  board query and catalog supply the names and states. Keep the answer in
+  memory. Missing data means unknown.
+* `mkii_insert_render_id` selects one licensed effect for the first mono
+  input. This requires duplex, manual strip startup and `plugin_host=1`.
+  Leave the preset plug-in chain, panel writes and monitor tests disabled.
+  The caller stages a single complete chain on DSP 1, reads both record
+  taps and requests START. CREATE asks the board for fresh authorization
+  and rejects demo states. The default records the dry input. Only an
+  explicit `mkii_insert_record=1` selects recording through the effect.
+  Input sends remain off in this profile.
+
+### Isolated Virtual 1 variant
+
+The opt-in `mkii_insert_virtual=1` variant for the
+[Linux VST3 transport](../vst3/README.md) requires
+`mkii_insert_render_id=2054`, `mkii_insert_record=1`,
+`input_strips_mask=0` and `input_strips_virtual=1`. All other insert
+requirements still apply. The unit must already be on its internal
+clock at 48 kHz at cold startup. Do not use `mkii_clock_48k` for this
+profile. Even a verified clock change prevents Virtual strip startup.
+The [48 kHz hardware results](../vst3/README.md#measured-on-one-twin-mkii-duo)
+cover one authorized mono 1176LN Legacy per run across two fixed-preset
+and two [live control sessions](../vst3/README.md#live-controls-in-ardour).
+
+Keep MON muted at zero, headphones at zero,
+talkback and ALT off, and physical outputs disconnected. The driver
+checks cached panel settings at strip start, on PCM open and at insert
+admission. Leave the panel untouched and stop streaming if it changes.
+The driver cannot measure analog output levels.
+
+The same five pinned modules back one plain Input Strip on DSP 1.
+Only ALSA playback index 4 reaches DMA (Virtual 1, slot 20). Capture
+retains all 16 mapped channels, including Virtual 1 at index 4 (slot 18)
+and both monitor returns for leakage checks. Plain duplex is available
+before CREATE and after confirmed DESTROY. Close both streams for the
+entire authorization, staging and activation sequence.
+
+GET_VERSION adds `UA_FEAT2_PLUGIN_VIRTUAL_INPUTS`. Stage a mono chain on
+DSP input 24, read row 0 words 7 and 9 (Input Strip 0x83e and 1176LN
+Legacy 2054), then verify the record taps at row 1 word 4 and row 6
+word 4. START requires all four readbacks. DESTROY restores the retained
+plain strip. Manual stop then retires one strip and five modules.
+
+Read GET_PLUGIN_CAPS for currently available operations. Close both PCM
+handles before loading, starting or destroying an insert. With both
+streams running, the same owner may use SERVICE on this confirmed
+1176LN Legacy instance. Send one complete 178-word native update with
+32 unmasked commands, or issue one of the 13 coefficient reads or the
+gain-reduction meter read (row 6, word 45, length 1). The driver checks
+the exact private layout, command order, destinations and finite data.
+It rejects partial updates and combined reads and writes. The owner
+remains responsible for mapping controls to valid coefficient values.
+
+The first admitted live SERVICE, including a read, binds the lease to
+that transport even if publication then fails. Before that admission,
+stopped edits remain available. Read the 13 coefficient spans live and
+confirm SERVICE alone (mask 8) before submitting an update.
+
+If either PCM closes or the transport changes after live admission,
+GET_PLUGIN_CAPS reports no operations while PCM is active and only
+DESTROY (mask 4) once both handles close and the transport stops. A
+late valid SERVICE on that lease returns `-EBUSY` without submitting a
+DSP command, even for an otherwise valid stopped edit. Reopening PCM
+returns `-EBUSY` and preparing again returns `-EIO`. DESTROY checks the
+stopped hardware and restores the plain strip. A new CREATE in the same
+epoch starts unbound. The fixed probe uses no live SERVICE and retains
+both DESTROY and SERVICE (mask 12) after close.
+
+The driver checks both PCM STARTs and rejects a STOP, transport change
+or clock-lock transition between admission and publication of each live
+request. Keep SERVICE off the audio callback because it waits
+for DSP completion. On one Twin, both live sessions checked all five
+settings with duplex PCM running before playback. During playback
+the host automated only Output and read the meter. Transport rejection
+paths have software coverage.
+On any uncertain transaction, stop streaming and inspect the driver
+state before further action.

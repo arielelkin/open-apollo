@@ -16,6 +16,7 @@
  * (see ua_chardev_release), so the pointer needs no extra reference.
  */
 
+#include <linux/capability.h>
 #include <linux/slab.h>
 #include <linux/poll.h>
 #include <linux/ktime.h>
@@ -134,8 +135,10 @@ int ua_event_open(struct inode *inode, struct file *filp)
 	struct ua_file *uf;
 	unsigned long flags;
 
-	if (ua->mkii_test)
+	if (ua->mkii_test && !ua_mkii_inventory(ua) && !ua->host->mkii_insert_id)
 		return -EBUSY;
+	if (ua->mkii_test && !capable(CAP_SYS_ADMIN))
+		return -EPERM;
 	uf = kzalloc(sizeof(*uf), GFP_KERNEL);
 	if (!uf)
 		return -ENOMEM;
@@ -143,6 +146,11 @@ int ua_event_open(struct inode *inode, struct file *filp)
 	INIT_KFIFO(uf->events);
 
 	spin_lock_irqsave(&ua->event_lock, flags);
+	if (ua->mkii_test && ua->host->mkii_insert_id && !list_empty(&ua->event_files)) {
+		spin_unlock_irqrestore(&ua->event_lock, flags);
+		kfree(uf);
+		return -EBUSY;
+	}
 	list_add_tail(&uf->node, &ua->event_files);
 	spin_unlock_irqrestore(&ua->event_lock, flags);
 

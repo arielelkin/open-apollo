@@ -59,6 +59,7 @@ struct ua_plugin_inst {
 	struct ua_unison_image analog_base, analog_current, analog_rollback;
 	bool strip_override;		/* reserves the retained plain strip */
 	u32 strip_generation;
+	u32 mkii_tap_words[2]; /* immutable full words from the staged command list */
 	u32 scratch_base[UA_POOLS];	/* baseline shared by this DSP's claims */
 	u32 scratch_need[UA_POOLS];	/* this chain's minimum scratch */
 	bool scratch_claim;
@@ -249,6 +250,11 @@ static int ua_inst_unplace(struct ua_device *ua,
 	bool stops;
 	int ret = 0;
 
+	if (h->mkii_insert_id) {
+		h->mkii_started = false;
+		h->mkii_taps = 0;
+		h->mkii_service_gen = 0;
+	}
 	if (!in->placed)
 		return 0;
 	in->placed = false;
@@ -363,6 +369,12 @@ void ua_instances_dsp_gone(struct ua_device *ua, unsigned int dsp)
 	list_for_each_entry(in, &h->instances, node) {
 		if (in->dsp != dsp || !in->placed)
 			continue;
+		if (h->mkii_insert_id) {
+			h->mkii_started = false;
+			h->mkii_taps = 0;
+			h->mkii_service_gen = 0;
+			h->mkii_failed = true;
+		}
 		if (in->analog_owned)
 			ua_inst_analog_failed(ua, in, -ESTALE);
 		/* the ledger is about to go: forget the leases, send nothing */
@@ -534,6 +546,162 @@ static int ua_inst_chain_ids(const struct ua_memspec_row *rows, unsigned int nr,
 		return -EINVAL;
 	*nids = n - first;
 	return 0;
+}
+
+/* native_chain_composer replaces the Mic rows with an Input Strip and
+ * four retained delay buffers. The plain strip's 256-word buffers are
+ * independent. No extra pointers into either carrier or effect header. */
+static bool ua_mkii_virtual_rows(const struct ua_memspec_row *rows, unsigned int nr)
+{
+	static const struct ua_memspec_row carrier[] = {
+		{ 1, 10, 0xffffffff, 0 },
+		{ 1, 30, 6, 0 },
+		{ 3, 2048, 0x0100000e, 2 },
+		{ 3, 2048, 0x0100000f, 2 },
+		{ 3, 2048, 0x01000006, 2 },
+		{ 3, 2048, 0x01000007, 2 },
+	};
+	unsigned int i;
+
+	if (nr <= ARRAY_SIZE(carrier) || memcmp(rows, carrier, sizeof(carrier)) ||
+	    rows[6].link != 8 || rows[6].dwords < 5)
+		return false;
+	for (i = 7; i < nr; i++)
+		if (rows[i].link < 0x06000005)
+			return false;
+	return true;
+}
+
+static unsigned int ua_mkii_effect_row(const struct ua_plugin_host *h)
+{
+	return h->mkii_virtual ? 6 : 10;
+}
+
+/* The bench accepts a complete staged mono recipe. ua_inst_check_cmds()
+ * already checked bounds and links. Apply the masked writes in order just
+ * to channel counts and record taps. The private rows start zero-filled.
+ * The effect follows the Mic (row 10) or Input (row 6) strip. */
+static bool ua_mkii_mono_recipe(const struct ua_memspec_row *rows, unsigned int nr,
+				const u32 *cmd, unsigned int nw,
+				const struct ua_plugin_host *h, u32 taps[2])
+{
+	u32 fields[3][17] = {};
+	unsigned int effect = ua_mkii_effect_row(h);
+	unsigned int i, len;
+
+	if (nr <= effect || rows[1].link != 6 || rows[effect].link != 8 ||
+	    (h->mkii_virtual && !ua_mkii_virtual_rows(rows, nr)))
+		return false;
+	for (i = 0; i < nw; i += len) {
+		u32 row = cmd[i + 1] >> 24, pos = cmd[i + 1] & 0xffffff;
+		u32 k, mask = cmd[i + 2];
+
+		len = cmd[i] & 0xffff;
+		if (row != 0 && row != 1 && row != effect)
+			continue;
+		for (k = 3; k < len && pos < ARRAY_SIZE(fields[0]); k++) {
+			fields[row == effect ? 2 : row][pos++] = cmd[i + k];
+			while (mask & 1) {
+				pos++;
+				mask >>= 1;
+			}
+			mask >>= 1;
+		}
+	}
+	for (i = 0; i < 3; i++)
+		if (fields[i][1] != 1 || fields[i][2] != 1)
+			return false;
+	if (h->mkii_virtual &&
+	    (fields[0][4] != 0x22 || fields[1][0] != 0x40000000 ||
+	     fields[1][5] != 256 || fields[1][8] || fields[1][16] > 200))
+		return false;
+	taps[0] = fields[1][4];
+	taps[1] = fields[2][4];
+	return taps[0] == (h->mkii_record ? 0 : 4) && taps[1] != 0xffcccccc &&
+	       !!(taps[1] & 4) == h->mkii_record;
+}
+
+/* Once staged, only effect parameters may change. The effect header,
+ * carrier, record tap and complete routing directory stay immutable. */
+static bool ua_mkii_effect_write(const u32 *cmd, unsigned int nw, unsigned int effect)
+{
+	unsigned int i;
+
+	for (i = 0; i < nw; i += cmd[i] & 0xffff)
+		if (cmd[i + 1] < ((effect << 24) | 5))
+			return false;
+	return true;
+}
+
+/* The authorized mono 1176LN Legacy on Virtual 1 has one known private
+ * layout. CREATE already checked the first six rows and the mono recipe.
+ * The two four-word buffers are state, never control destinations. */
+static bool ua_mkii_1176_live(const struct ua_plugin_inst *in)
+{
+	static const struct ua_memspec_row effect[] = {
+		{ 1, 66, 8, 0 },
+		{ 2, 4, 0x06000014, 2 }, { 1, 4, 0x06000015, 2 },
+		{ 1, 5, 0x0600003c, 0 }, { 1, 30, 0x06000040, 0 },
+		{ 1, 18, 0x06000041, 0 },
+	};
+
+	return in->render_id == 2054 && in->dsp == 1 && in->strip_override &&
+	       in->started && in->synch == 0x00200018 && in->n_priv == 6 + ARRAY_SIZE(effect) &&
+	       !memcmp(in->rows + 6, effect, sizeof(effect));
+}
+
+struct ua_1176_span {
+	u8 row, word, count;
+};
+
+/* The meter is row 6 word 45. The remaining reads are the native
+ * coefficient checks before and after each update. */
+static bool ua_mkii_1176_read(unsigned int row, u32 word, unsigned int nr)
+{
+	static const struct ua_1176_span reads[] = {
+		{ 6, 45, 1 },
+		{ 6, 14, 4 }, { 6, 19, 1 }, { 6, 24, 1 }, { 6, 29, 13 },
+		{ 6, 46, 5 }, { 6, 53, 3 }, { 6, 58, 2 }, { 9, 3, 2 },
+		{ 10, 3, 3 }, { 10, 7, 16 }, { 10, 23, 7 },
+		{ 11, 3, 3 }, { 11, 7, 11 },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(reads); i++)
+		if (row == reads[i].row && word == reads[i].word && nr == reads[i].count)
+			return true;
+	return false;
+}
+
+/* After ua_inst_check_cmds() has checked all bounds and links, accept only
+ * the complete native coefficient update, in order, without skips. No
+ * header, pointer, tap, meter, carrier or signal buffer is writable. */
+static bool ua_mkii_1176_write(const u32 *cmd, unsigned int nw)
+{
+	static const struct ua_1176_span update[] = {
+		{ 6, 24, 1 }, { 6, 29, 1 }, { 6, 30, 1 }, { 6, 31, 1 },
+		{ 6, 32, 1 }, { 6, 33, 1 }, { 6, 34, 1 }, { 6, 35, 1 },
+		{ 6, 36, 1 }, { 6, 37, 1 }, { 6, 38, 1 }, { 6, 39, 1 },
+		{ 6, 40, 1 }, { 6, 41, 1 }, { 6, 46, 1 }, { 6, 47, 1 },
+		{ 6, 48, 1 }, { 6, 49, 1 }, { 6, 50, 1 }, { 6, 53, 1 },
+		{ 6, 54, 1 }, { 6, 55, 1 }, { 6, 58, 1 }, { 6, 59, 1 },
+		{ 9, 0, 5 }, { 10, 0, 30 }, { 11, 0, 18 },
+		{ 6, 14, 1 }, { 6, 15, 1 }, { 6, 16, 1 }, { 6, 17, 1 }, { 6, 19, 1 },
+	};
+	unsigned int i, k, pos = 0;
+
+	for (i = 0; i < ARRAY_SIZE(update); i++) {
+		unsigned int len = update[i].count + 3;
+
+		if (len > nw - pos || (cmd[pos] & 0xffff) != len || cmd[pos + 2] ||
+		    cmd[pos + 1] != (((u32)update[i].row << 24) | update[i].word))
+			return false;
+		for (k = 3; k < len; k++)
+			if ((cmd[pos + k] & 0x7f800000) == 0x7f800000)
+				return false;
+		pos += len;
+	}
+	return pos == nw;
 }
 
 /* Topology changes require a freshly admitted allocation, never SERVICE. */
@@ -762,12 +930,13 @@ static bool ua_inst_inputs_overlap(u32 a, u32 b)
 static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 			    struct ua_plugin_instance *req, const u8 (*sha)[32],
 			    const struct ua_memspec_row *rows, const u32 *cmd, const u32 *ids,
-			    unsigned int nids, u32 carrier)
+			    unsigned int nids, u32 carrier, const u32 taps[2])
 {
 	struct ua_plugin_host *h = ua->host;
 	struct ua_pool_request *rq = NULL;
 	struct ua_plugin_inst *in = NULL;
 	unsigned int i, n, dsp = 0;
+	u32 initial_tx = 0;
 	u64 epoch;
 	int ret, retired;
 
@@ -839,6 +1008,17 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 				      req->reserved[5]};
 
 		ret = 0;
+		if (h->mkii_insert_id) {
+			if (h->n_instances || !ua_mkii_insert_ready(ua, false, true)) {
+				mutex_unlock(&ua->lock);
+				ret = -EBUSY;
+				goto fail;
+			}
+			initial_tx = h->dsp[1].tx_xacts;
+			memcpy(in->mkii_tap_words, taps, sizeof(in->mkii_tap_words));
+			h->mkii_taps = 0;
+			h->payload_until = jiffies + msecs_to_jiffies(2000);
+		}
 		if (req->flags & (UA_PLUGIN_CREATE_F_START | UA_PLUGIN_CREATE_F_STAGE)) {
 			struct ua_plugin_inst *other;
 
@@ -927,6 +1107,8 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 
 takedown:
 	mutex_lock(&ua->lock);
+	if (h->mkii_insert_id && h->dsp[1].tx_xacts != initial_tx)
+		h->mkii_failed = true;
 	retired = ua_inst_unplace(ua, in, !h->dsp[in->dsp].quarantined, true);
 	mutex_unlock(&ua->lock);
 	if (retired > 0) {
@@ -961,16 +1143,45 @@ unlock:
 }
 
 /* host->mutex held; retain lane ownership until both fences complete. */
-static int ua_inst_retire(struct ua_device *ua, struct ua_plugin_inst *in)
+static int ua_inst_retire(struct ua_device *ua, struct ua_plugin_inst *in, bool closing)
 {
+	struct ua_plugin_host *h = ua->host;
 	int ret;
+
 	mutex_lock(&ua->lock);
+	if (h->mkii_insert_id && !in->lost &&
+	    (ua->mkii_pcm_open || ua->audio.transport_running)) {
+		/* Do not switch a live recording to a different route. Close
+		 * cannot return EBUSY. Detach the file and block new PCM opens
+		 * until the last stream has stopped the shared transport. */
+		if (closing) {
+			in->owner = NULL;
+			h->mkii_failed = true;
+		}
+		mutex_unlock(&ua->lock);
+		return -EBUSY;
+	}
+	if (h->mkii_insert_id && !in->lost && !ua_mkii_insert_stopped(ua)) {
+		h->mkii_failed = true;
+		ua_plugin_quarantine(ua, in->dsp, "insert restore transport unproven", -EIO);
+	}
 	ret = ua_inst_unplace(ua, in, !in->lost, true);
 	mutex_unlock(&ua->lock);
 	if (ret > 0)
 		ret = ua_plugin_fence_wait(ua, in->dsp);
 	ret = ua_inst_analog_restore(ua, in, ret);
 	mutex_lock(&ua->lock);
+	/* A lost lease or a skipped staged release is not a receipt. Recheck
+	 * after waiting: removal may have dropped the fence in the meantime. */
+	if (h->mkii_insert_id) {
+		if (!ret && (in->lost || h->epoch != in->epoch ||
+			     !ua_plugin_dsp_admitted(ua, in->dsp)))
+			ret = -EIO;
+		if (ret) {
+			h->mkii_failed = true;
+			ua_plugin_quarantine(ua, in->dsp, "insert retirement unproven", ret);
+		}
+	}
 	list_del(&in->node);
 	ua->host->n_instances--;
 	ua_inst_free(ua, in);
@@ -988,7 +1199,7 @@ static int ua_plugin_destroy(struct ua_device *ua, struct ua_file *uf, u32 handl
 	mutex_lock(&ua->lock);
 	in = ua_inst_find(h, uf, handle);
 	mutex_unlock(&ua->lock);
-	ret = in ? ua_inst_retire(ua, in) : -ENOENT;
+	ret = in ? ua_inst_retire(ua, in, false) : -ENOENT;
 	mutex_unlock(&h->mutex);
 	return ret;
 }
@@ -1003,11 +1214,27 @@ void ua_plugin_file_release(struct ua_file *uf)
 	mutex_lock(&h->mutex);
 	list_for_each_entry_safe (in, tmp, &h->instances, node) {
 		if (in->owner == uf)
-			ua_inst_retire(ua, in);
+			ua_inst_retire(ua, in, true);
 	}
 	mutex_unlock(&h->mutex);
 }
 
+
+/* Called off-lock after the final PCM close. A concurrent file close
+ * either left us the orphan or will itself observe a stopped transport. */
+void ua_mkii_retire_orphan(struct ua_device *ua)
+{
+	struct ua_plugin_host *h = ua->host;
+	struct ua_plugin_inst *in, *tmp;
+
+	if (!h || !h->mkii_insert_id)
+		return;
+	mutex_lock(&h->mutex);
+	list_for_each_entry_safe(in, tmp, &h->instances, node)
+		if (!in->owner)
+			ua_inst_retire(ua, in, true);
+	mutex_unlock(&h->mutex);
+}
 
 /* SERVICE uses the CREATE layout, never caller-supplied DSP addresses. */
 static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
@@ -1021,8 +1248,10 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	__le32 *dest;
 	unsigned int nw = req->reserved[1], nr = req->reserved[4];
 	unsigned int row = req->reserved[0] >> 24, i, ncmd = 0;
+	unsigned int effect = ua_mkii_effect_row(h);
 	u32 word = req->reserved[0] & 0xffffff, probe[4];
-	bool resync = false;
+	bool resync = false, live;
+	u32 stops = 0, clock_changes = 0;
 	unsigned int dsp = 0;
 	u64 epoch = 0;
 	int ret;
@@ -1040,14 +1269,40 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		ret = -ESTALE;
 		goto unlock;
 	}
+	live = h->mkii_virtual && (ua->mkii_pcm_open || ua->audio.transport_running);
+	/* A live transaction verifies hardware at publication, under the same
+	 * instance lease. Capture both counters before checking the streams
+	 * and clock. The Virtual profile has no monitor session baseline. */
+	if (live) {
+		stops = READ_ONCE(ua->audio.mkii_stops);
+		clock_changes = ua->audio.clock_lock_changes;
+	}
+	if ((h->mkii_insert_id || live) &&
+	    !ua_mkii_insert_ready(ua, in->started && (!nw || live), !live)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
 	if (!in->loaded || (!in->started && !in->strip_override)) {
 		ret = -EINVAL;
+		goto unlock;
+	}
+	if (live && (!ua_mkii_1176_live(in) ||
+		     (nr && (nw || !ua_mkii_1176_read(row, word, nr))))) {
+		ret = -EPERM;
 		goto unlock;
 	}
 	if (nw) {
 		ret = ua_inst_check_cmds(in->rows, in->n_priv, cmd, nw);
 		if (ret < 0)
 			goto unlock;
+		if (h->mkii_insert_id) {
+			if (!in->started || !ua_mkii_effect_write(cmd, nw, effect) ||
+			    (live && !ua_mkii_1176_write(cmd, nw))) {
+				ret = -EPERM;
+				goto unlock;
+			}
+			h->payload_until = jiffies + msecs_to_jiffies(250);
+		}
 		if (in->strip_override && ua_inst_writes_directory(cmd, nw)) {
 			ret = -EINVAL;
 			goto unlock;
@@ -1064,6 +1319,15 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		goto unlock;
 	}
 	x->epoch = in->epoch;
+	if (live) {
+		/* Bind even a read before dropping ua->lock. A racing close
+		 * must never turn a queued update into a stopped SERVICE. */
+		if (!h->mkii_service_gen)
+			h->mkii_service_gen = ua->audio.transport_gen;
+		x->mkii_transport = h->mkii_service_gen;
+		x->mkii_stops = stops;
+		x->mkii_clock_changes = clock_changes;
+	}
 	if (nw) {
 		dest = ua_xact_cmd(x, nw);
 		if (dest)
@@ -1075,9 +1339,14 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		ua_xact_inline(x, 0x000c0004,
 			       in->lease[in->n_res + row].base + word, nr, word);
 	}
+	/* Keep PCM open excluded through publication, retries and completion. */
+	if (h->mkii_insert_id && nw)
+		h->mkii_writing = true;
 	mutex_unlock(&ua->lock);
 	ret = ua_xact_run(ua, x, UA_XACT_WAIT_MS);
 	mutex_lock(&ua->lock);
+	if (h->mkii_insert_id && nw)
+		h->mkii_writing = false;
 	if (x->state >= UA_XACT_PUBLISHED)
 		h->dsp[in->dsp].writes += ncmd;
 	if (!ret && (in->lost || h->epoch != in->epoch))
@@ -1103,9 +1372,37 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			epoch = in->epoch;
 			resync = true;
 		} else {
-			for (i = 0; i < nr; i++)
+			for (i = 0; i < nr; i++) {
 				values[i] = le32_to_cpu(reply[i + 2]);
+				if (live && values[i] == x->rx_fill)
+					ret = -EPROTO;
+			}
+			if (h->mkii_insert_id && (row == 1 || row == effect) &&
+			    word <= 4 && word + nr > 4) {
+				u32 tap = values[4 - word];
+
+				if (tap == x->rx_fill || tap != in->mkii_tap_words[row == effect])
+					ret = -EPROTO;
+				else
+					h->mkii_taps |= row == effect ? 2 : 1;
+			}
+			if (h->mkii_virtual && !row) {
+				for (i = 7; i <= 9; i += 2) {
+					if (word > i || word + nr <= i)
+						continue;
+					if (values[i - word] != (i == 7 ? 0x83e : h->mkii_insert_id))
+						ret = -EPROTO;
+					else
+						h->mkii_taps |= i == 7 ? 4 : 8;
+				}
+			}
 		}
+	}
+	/* A pre-publication STOP leaves both rings untouched. */
+	if (h->mkii_insert_id && ret &&
+	    !(live && ret == -EBUSY && x->state < UA_XACT_PUBLISHED)) {
+		h->mkii_failed = true;
+		resync = false;
 	}
 	ua_xact_done(ua, x);
 unlock:
@@ -1296,6 +1593,9 @@ static int ua_plugin_start_staged(struct ua_device *ua, struct ua_file *uf,
 	mutex_lock(&ua->lock);
 	in = ua_inst_find(h, uf, req->handle);
 	ret = !in ? -ENOENT : 0;
+	if (!ret && h->mkii_insert_id &&
+	    (!ua_mkii_insert_confirmed(h) || !ua_mkii_insert_ready(ua, false, true)))
+		ret = -EPERM;
 	if (!ret && (in->unison || !in->loaded || in->started || in->route_pending ||
 		     !in->strip_override))
 		ret = -EPERM;
@@ -1322,6 +1622,11 @@ static int ua_plugin_start_staged(struct ua_device *ua, struct ua_file *uf,
 	mutex_lock(&ua->lock);
 	if (!ret && (in->lost || h->epoch != req->epoch))
 		ret = -ESTALE;
+	if (h->mkii_insert_id) {
+		h->mkii_started = !ret;
+		if (ret)
+			h->mkii_failed = true;
+	}
 	if (!ret)
 		dev_info(&ua->pdev->dev, "plug-in host: instance %u started on its DSP input\n",
 			 in->handle);
@@ -1529,6 +1834,7 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 	u32 *cmd = NULL;
 	u8 (*sha)[32] = NULL;
 	unsigned int i, nw = 0, nids = 0;
+	u32 taps[2] = {};
 	u32 ids[5], carrier = 0x846;	/* the strip a START/STAGE replaces */
 	long ret;
 
@@ -1538,6 +1844,23 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 		return -EFAULT;
 	if (req.struct_size != sizeof(req) || req.license_state || req.license_word)
 		return -EINVAL;
+	if (ua->host->mkii_insert_id) {
+		switch (req.op) {
+		case UA_PLUGIN_INST_CREATE:
+			if (req.render_id != ua->host->mkii_insert_id || req.dsp != 1 ||
+			    req.flags != (UA_PLUGIN_CREATE_F_STAGE | UA_PLUGIN_CREATE_F_CHAIN) ||
+			    req.reserved[0] != ((UA_INST_SPAN_NONE << 16) |
+						(ua->host->mkii_virtual ? 0x18 : 0)))
+				return -EPERM;
+			break;
+		case UA_PLUGIN_INST_START:
+		case UA_PLUGIN_INST_SERVICE:
+		case UA_PLUGIN_INST_DESTROY:
+			break;
+		default:
+			return -EOPNOTSUPP;
+		}
+	}
 	if (req.op == UA_PLUGIN_INST_BEGIN_UNISON || req.op == UA_PLUGIN_INST_ACTIVATE_UNISON) {
 		ret = ua_plugin_unison_lifecycle(ua, uf, &req);
 		if (!ret && copy_to_user((void __user *)arg, &req, sizeof(req)))
@@ -1657,8 +1980,14 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 		}
 	}
 
+	if (ua->host->mkii_insert_id &&
+	    (carrier != (ua->host->mkii_virtual ? 0x83e : 0x846) || nids != 1 ||
+	     !ua_mkii_mono_recipe(rows, req.n_private, cmd, nw, ua->host, taps))) {
+		ret = -EPERM;
+		goto out;
+	}
 	ret = ua_plugin_create(ua, uf, &req, (const u8 (*)[32])sha, rows, cmd, ids, nids,
-			       carrier);
+			       carrier, taps);
 	if ((!ret || ret == -EACCES) &&
 	    copy_to_user((void __user *)arg, &req, sizeof(req)))
 		ret = -EFAULT;

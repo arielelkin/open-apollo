@@ -554,9 +554,43 @@ fn visible(m: &EngineMixer) -> Vec<String> {
 #[test]
 fn browser_lists_only_plugins_native_in_both_layouts_when_hosting() {
     let server = MockEngine::start(filter_tree(true), MockOptions::default()).unwrap();
-    let m = live(&server);
+    let mut m = live(&server);
     assert_eq!(m.plugin_catalog().len(), 4, "indices stay those of the full catalogue");
     assert_eq!(visible(&m), ["A"]);
+    m.store_mut().apply([("/NativeMonoOnly".into(), false.into())]);
+    assert_eq!(visible(&m), ["A"]);
+}
+
+#[test]
+fn mono_only_host_lists_its_supported_insert_and_checks_the_destination() {
+    let mut t = native_tree(1);
+    t.set_value("/NativeMonoOnly", true.into());
+    t.set_value("/plugins/0/NativeLoadSupported", false.into());
+    for field in ["NativeLoadSlots", "NativeMonoSlots", "NativeStereoSlots"] {
+        t.set_value(&format!("/plugins/0/{field}"), "".into());
+    }
+    t.set_value("/plugins/1/NativeLoadSlots", SLOT0.into());
+    t.set_value("/plugins/1/NativeMonoSlots", SLOT0.into());
+    t.set_value("/plugins/1/NativeStereoSlots", "".into());
+    let server = MockEngine::start(t, MockOptions::default()).unwrap();
+    let mut m = live(&server);
+    assert_eq!(visible(&m), ["UAD 1176LN Rev E"]);
+    m.store_mut().apply([("/NativeMonoOnly".into(), false.into())]);
+    assert!(visible(&m).is_empty());
+    m.store_mut().apply([("/NativeMonoOnly".into(), true.into())]);
+    assert_eq!(visible(&m), ["UAD 1176LN Rev E"]);
+    assign_native(&mut m, 1, 0);
+    assert!(m.plugin_notice().unwrap().contains("no native mono loader"));
+    assert!(server.write_commands().is_empty());
+    assign_native(&mut m, 0, 0);
+    assert_eq!(writes_after(&server, 1), [format!("set {SLOT0}/EffectName/value \"UAD 1176LN Rev E\"")]);
+    m.store_mut().apply([("/plugins/1/NativeLoadSupported".into(), false.into())]);
+    assert!(visible(&m).is_empty());
+    m.store_mut().apply([
+        ("/plugins/1/NativeLoadSupported".into(), true.into()),
+        ("/plugins/1/NativeMonoSlots".into(), "".into()),
+    ]);
+    assert!(visible(&m).is_empty());
 }
 
 #[test]

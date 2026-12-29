@@ -17,6 +17,7 @@ use houston::{Insets, Rect, Rgba};
 use rack::{Action, Align, Control, ControlId, Hit, HitKind, PluginWindowButton as B, TextStyle, Ui};
 
 use crate::generic::GenericPanel;
+use crate::legacy::{self, LegacyEditor};
 use crate::library::{Availability, PluginSpecLibrary};
 use crate::panel::{PluginPanel, action_id};
 use crate::params::ParamSource;
@@ -43,6 +44,7 @@ pub enum Content {
     /// UA's HTML GUI; the shell's webview covers [`WindowLayout::editor`].
     Web(LunaComponent),
     Spec(PluginPanel),
+    Legacy(Box<LegacyEditor>),
     Generic(GenericPanel),
 }
 
@@ -51,6 +53,7 @@ impl Content {
         match self {
             Content::Web(_) => "web",
             Content::Spec(_) => "spec",
+            Content::Legacy(_) => "built-in Legacy",
             Content::Generic(_) => "generic",
         }
     }
@@ -310,10 +313,11 @@ fn wireframe() -> bool {
 }
 
 impl PluginWindow {
-    /// Picks the content for `effect_name`: UA's HTML GUI when a lunacomponent with images
+    /// Legacy uses its shared editor unless OA_LEGACY_EDITOR=full requests the original selection.
+    /// Other effects use UA's HTML GUI when a lunacomponent with images
     /// matches (and `prefer_web`), else a panel spec with elements whose art is all present
     /// ([`PluginSpecLibrary::availability`] is `Ready`; a legacy development folder, or
-    /// [`WIREFRAME_ENV`], opens it regardless), else the generic list.
+    /// [`WIREFRAME_ENV`], opens it regardless), then the built-in Legacy editor or the generic list.
     pub fn open(
         slot: impl Into<Arc<str>>,
         effect_name: &str,
@@ -328,11 +332,18 @@ impl PluginWindow {
         let found =
             specs.and_then(|l| l.spec_for_effect(effect_name).map(|s| (l, s))).filter(|(_, s)| !s.elements.is_empty());
         let availability = found.as_ref().map(|(lib, spec)| lib.availability(spec));
-        let content = if let Some(c) = web {
+        let ready = availability.as_ref().is_some_and(Availability::is_ready);
+        let full = std::env::var("OA_LEGACY_EDITOR").as_deref() == Ok("full");
+        let use_spec = found.as_ref().is_some_and(|(lib, _)| lib.is_legacy() || wireframe() || ready);
+        let content = if effect_name == legacy::EFFECT && (!full || (web.is_none() && !use_spec)) {
+            let mut editor = LegacyEditor::new(slot.clone(), found.as_ref().map(|(_, s)| s.clone()));
+            if let Some((lib, _)) = found.filter(|_| ready) {
+                editor.offer_artwork(lib);
+            }
+            Content::Legacy(Box::new(editor))
+        } else if let Some(c) = web {
             Content::Web(c.clone())
-        } else if let Some((lib, spec)) = found.filter(|(lib, _)| {
-            lib.is_legacy() || wireframe() || availability.as_ref().is_some_and(Availability::is_ready)
-        }) {
+        } else if let Some((lib, spec)) = found.filter(|_| use_spec) {
             Content::Spec(PluginPanel::new(spec, lib, slot.clone()))
         } else {
             Content::Generic(GenericPanel::new(slot.clone()))
@@ -370,6 +381,7 @@ impl PluginWindow {
         match &self.content {
             Content::Web(c) => scaled((c.window.width, c.window.height)),
             Content::Spec(p) => scaled(p.size()),
+            Content::Legacy(p) => p.size(params, k),
             Content::Generic(g) => {
                 let (w, h) = g.size(params);
                 (w, h.min(600.0))
@@ -439,7 +451,8 @@ impl PluginWindow {
             }
             Content::Spec(p) => p.build(ui, l.editor, params),
             // No "no parameters" text while the parameters are still coming.
-            Content::Generic(_) if self.loading => {}
+            Content::Generic(_) | Content::Legacy(_) if self.loading => {}
+            Content::Legacy(p) => p.build(ui, l.editor, params, self.chrome.power),
             Content::Generic(g) => g.build(ui, l.editor, params),
         }
         if self.loading {
@@ -795,6 +808,7 @@ impl PluginWindow {
         }
         let handled = match &mut self.content {
             Content::Spec(p) => p.apply(action, params),
+            Content::Legacy(p) => p.apply(action, params),
             Content::Generic(g) => g.apply(action, params),
             Content::Web(_) => false,
         };
@@ -875,6 +889,7 @@ impl PluginWindow {
     /// The read-only meter queries of a spec panel (empty for other content).
     pub fn meter_queries(&self) -> Vec<String> {
         match &self.content {
+            Content::Legacy(p) if self.chrome.power => p.meter_query().into_iter().collect(),
             Content::Spec(p) => p.meter_queries(),
             _ => Vec::new(),
         }
@@ -883,6 +898,7 @@ impl PluginWindow {
     /// A reply to one of [`meter_queries`](Self::meter_queries).
     pub fn ingest_meter_reply(&mut self, query: &str, reply: &serde_json::Value, params: &dyn ParamSource) -> bool {
         match &mut self.content {
+            Content::Legacy(p) if self.chrome.power => p.ingest(query, reply, params),
             Content::Spec(p) => p.ingest_reply(query, reply, params),
             _ => false,
         }

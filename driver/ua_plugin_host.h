@@ -30,10 +30,18 @@ struct ua_device;
 struct ua_file;
 struct snd_info_buffer;
 struct ua_strips;
+struct ua_xact;
 
 #define UA_HOST_DSPS		8	/* UA_MAX_DSPS */
 
 /* ---- module parameters (ua_plugin_host.c) ---- */
+bool ua_mkii_insert_stopped(struct ua_device *ua);
+bool ua_mkii_virtual_parked(struct ua_device *ua);
+bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify);
+bool ua_mkii_insert_hold(struct ua_device *ua, struct ua_xact *x, unsigned long *flags);
+void ua_mkii_release_running(struct ua_device *ua, unsigned long flags);
+bool ua_mkii_inventory(struct ua_device *ua);
+bool ua_mkii_inventory_ready(struct ua_device *ua, bool verify);
 bool ua_plugin_host_enabled(void);	/* plugin_host=1 */
 
 /* ---- per-DSP ownership ---- */
@@ -63,6 +71,13 @@ struct ua_unison_image {
 struct ua_plugin_host {
 	bool (*payload_ready)(struct ua_device *ua);
 	unsigned long payload_until;
+	/* Cold MkII bench only. The profile is immutable for this probe. */
+	u32 mkii_insert_id;
+	bool mkii_record;
+	bool mkii_virtual;	/* isolated Virtual 1 instead of the two Mic strips */
+	bool mkii_started, mkii_failed, mkii_writing; /* ua->lock */
+	u8 mkii_taps; /* bits 0/1: taps, 2/3: Virtual directory IDs, ua->lock */
+	u32 mkii_service_gen; /* sole Virtual lease's first live transport, ua->lock */
 	struct ua_device *ua;
 	struct mutex mutex;		/* long operations; before ua->lock */
 	u64 epoch;			/* ua->lock; never 0 */
@@ -101,6 +116,11 @@ struct ua_plugin_host {
 	struct ua_strips *strips;	/* ua_strips.c, input_strips=1 only */
 	struct delayed_work work;	/* strip passes */
 };
+
+static inline bool ua_mkii_insert_confirmed(const struct ua_plugin_host *h)
+{
+	return h->mkii_taps == (h->mkii_virtual ? 15 : 3);
+}
 
 /* ---- ring primitives exported by ua_dsp.c for ua_dsp_xact.c ---- */
 struct ua_dsp_ring;
@@ -160,6 +180,8 @@ struct ua_xact {
 	bool released;			/* the caller is done with it */
 	bool waiting;			/* counted in host->xact_waiting */
 	bool detached;			/* ua_xact_fini() took it off the list */
+	u32 mkii_transport, mkii_stops;	/* nonzero transport fences live SERVICE */
+	u32 mkii_clock_changes;		/* lock transitions at SERVICE admission */
 	/* layout */
 	unsigned int n;
 	u32 ent[UA_XACT_ENTS_MAX][4];	/* DMA_REF entries: word 2 = offset */
@@ -393,6 +415,7 @@ int ua_plugin_admit_chain(struct ua_device *ua, const u32 *ids, unsigned int n,
 void ua_instances_teardown(struct ua_device *ua, const char *why); /* ua->lock */
 bool ua_instances_strips_busy(struct ua_device *ua); /* ua->lock */
 void ua_instances_dsp_gone(struct ua_device *ua, unsigned int dsp); /* ua->lock */
+void ua_mkii_retire_orphan(struct ua_device *ua);
 void ua_plugin_file_release(struct ua_file *uf);	/* no lock */
 
 bool ua_instances_analog_conflict(struct ua_device *, unsigned int, u32);

@@ -1,0 +1,177 @@
+//! No device, display, backend, spec collection or artwork required.
+use houston::{Appearance, ImageCache, Resources};
+use plugin_ui::legacy::{DEFAULTS, EFFECT, LegacyEditor, LegacyPanel, SIZE};
+use plugin_ui::{Content, MockEvent, PluginWindow};
+use rack::{Action, Assets, Control, ControlId, Ui};
+use std::sync::Arc;
+
+#[test]
+fn legacy_panel_tracks_parameters_and_needle() {
+    let mut panel = LegacyPanel::new();
+    let idle = panel.render(DEFAULTS, f32::NAN, -1);
+    assert_eq!((idle.width, idle.height), SIZE);
+    assert_eq!(idle.rgba.len(), 820 * 280 * 4);
+    assert!(idle.rgba.chunks_exact(4).all(|p| p[3] == 255));
+    for i in 0..5 {
+        let mut values = DEFAULTS;
+        values[i] = 1.;
+        assert!(idle.rgba != panel.render(values, f32::NAN, -1).rgba);
+    }
+    let left = panel.render(DEFAULTS, 0., -1);
+    let right = panel.render(DEFAULTS, 1., -1);
+    assert!(idle.rgba != left.rgba && left.rgba != right.rgba);
+    assert!(!panel.set_artwork(false));
+    assert!(idle.rgba == panel.render(DEFAULTS, f32::NAN, -1).rgba);
+}
+
+#[test]
+fn scaled_console_hits_and_vst3_hits_make_the_same_edits() {
+    let resources = Resources { root: "/nonexistent".into(), console_version: None };
+    let assets = Assets::from_parts(resources.clone(), Appearance::default(), Arc::new(ImageCache::new(resources)));
+    let mut ui = Ui::new(&assets);
+    let mut win = PluginWindow::open("/slot", EFFECT, "Insert", None, None, false);
+    assert!(matches!(win.content, Content::Legacy(_)));
+    assert!(win.meter_queries().is_empty());
+    win.scale = 75;
+    let mut p = LegacyEditor::preview();
+    let native = LegacyPanel::new();
+    let editor = win.build(&mut ui, (13., 17.), &p).editor;
+    assert_eq!((editor.w, editor.h), (615., 210.));
+    let id = |control| ControlId { strip: "/slot".into(), control };
+    for (i, x) in [100., 510., 218., 324.].into_iter().enumerate() {
+        let point = ui.hit_rect(&id(Control::PluginParam(i as u16))).unwrap();
+        assert!(point.contains(editor.x + 0.75 * x, editor.y + 0.75 * 145.));
+        assert_eq!(native.hit(x, 145.), Some((i as i32, -1.)));
+    }
+    assert!(native.hit(580., 140.).is_none());
+    for i in 0..5 {
+        let y = 97. + 24. * i as f32;
+        let button = id(Control::PluginStep(4, i));
+        assert!(ui.hit_rect(&button).unwrap().contains(editor.x + 0.75 * 414., editor.y + 0.75 * y));
+        let (_, v) = native.hit(414., y).unwrap();
+        assert_eq!(v, i as f32 / 4.);
+        p.events.clear();
+        win.apply(&Action::Tap(button), &mut p);
+        assert_eq!(p.events, [MockEvent::Begin, MockEvent::Set(4, v as f64), MockEvent::End]);
+    }
+    let knob = id(Control::PluginParam(1));
+    for a in [Action::GestureBegin(knob.clone()), Action::Set(knob.clone(), 0.18), Action::GestureEnd(knob)] {
+        assert!(win.apply(&a, &mut p).is_some());
+    }
+    assert_eq!(p.value(1), Some(0.18));
+    assert_eq!(p.depth, 0);
+    let other = PluginWindow::open("/slot", "UAD UA 1176LN Rev E", "Insert", None, None, false);
+    assert!(matches!(other.content, Content::Generic(_)));
+}
+
+#[test]
+fn calibrated_gr_only_and_discard_non_gr_replies() {
+    use plugin_ui::{MockParam, PluginSpec};
+    use serde_json::json;
+    let spec: PluginSpec = serde_json::from_value(json!({
+        "schema":2, "effectName":EFFECT,"namePattern":EFFECT,
+        "size":{"w":820,"h":280},
+        "meterSources":{"meter0":{"vendorSpecificFloat":45,"calibration":[[0,0],[1,0.75]]}}
+    }))
+    .unwrap();
+    let mut editor = LegacyEditor::new("/slot".into(), Some(Arc::new(spec)));
+    let q = editor.meter_query().unwrap();
+    assert_eq!(q, "/slot/VendorSpecific/value?floats=45");
+    let resources = Resources { root: "/nonexistent".into(), console_version: None };
+    let assets = Assets::from_parts(resources.clone(), Appearance::default(), Arc::new(ImageCache::new(resources)));
+    let mut params = LegacyEditor::preview();
+    for name in ["Meter", "Power"] {
+        params.params.push(MockParam { name: name.into(), value: 1., steps: vec![] });
+    }
+    let draw = |editor: &LegacyEditor, p: &plugin_ui::MockParams| {
+        let (w, h) = editor.size(p, 1.);
+        editor.build(&mut Ui::new(&assets), houston::Rect::new(0., 0., w, h), p, true);
+        assets.images.get("runtime:plugin//slot/legacy/").unwrap()
+    };
+    let idle = draw(&editor, &params);
+    assert!(editor.ingest(&q, &json!("3f800000"), &params));
+    let live = draw(&editor, &params);
+    assert!(idle.rgba != live.rgba);
+    assert!(live.rgba == LegacyPanel::new().render(DEFAULTS, 0.75, -1).rgba);
+    params.params[5].value = 0.;
+    assert!(editor.ingest(&q, &json!("3f800000"), &params));
+    params.params[5].value = 1.;
+    assert!(idle.rgba == draw(&editor, &params).rgba);
+}
+
+#[test]
+#[ignore = "requires the local Legacy spec and ten imported sprites"]
+fn installed_legacy() {
+    let mut panel = LegacyPanel::new();
+    let original = panel.render(DEFAULTS, f32::NAN, -1);
+    assert!(panel.set_artwork(true));
+    for (i, (x, y)) in [(125., 125.), (280., 125.), (410., 92.), (410., 160.)].into_iter().enumerate() {
+        assert_eq!(panel.hit(x, y), Some((i as i32, -1.)));
+    }
+    for (i, (x, y)) in [(510., 161.), (510., 134.), (510., 107.), (510., 79.), (550., 220.)].into_iter().enumerate() {
+        assert_eq!(panel.hit(x, y), Some((4, i as f32 / 4.)));
+    }
+    assert_eq!(panel.hit(712., 100.), None);
+    assert_eq!(panel.hit(610., 115.), None);
+    let idle = panel.render(DEFAULTS, f32::NAN, -1);
+    let left = panel.render(DEFAULTS, 0., -1);
+    let right = panel.render(DEFAULTS, 1., -1);
+    assert!(idle.rgba != original.rgba && left.rgba != right.rgba);
+    assert!(!panel.set_artwork(false));
+    assert!(panel.render(DEFAULTS, f32::NAN, -1).rgba == original.rgba);
+}
+
+#[test]
+#[ignore = "requires the local Legacy spec and ten imported sprites"]
+fn installed_legacy_console() {
+    let lib = plugin_ui::PluginSpecLibrary::locate().unwrap();
+    let resources = Resources { root: lib.folder.clone(), console_version: None };
+    let assets = Assets::from_parts(resources.clone(), Appearance::default(), Arc::new(ImageCache::new(resources)));
+    lib.attach(&assets.images);
+    let mut params = plugin_ui::MockParams::from_spec(&lib.spec_for_effect(EFFECT).unwrap());
+    let mut win = PluginWindow::open("/slot", EFFECT, "Insert", Some(&lib), None, false);
+    if std::env::var("OA_LEGACY_EDITOR").as_deref() == Ok("full") {
+        assert!(matches!(win.content, Content::Spec(_)));
+        return;
+    }
+    assert!(matches!(win.content, Content::Legacy(_)));
+    win.scale = 75;
+    let id = |control| ControlId { strip: "/slot".into(), control };
+    let button = id(Control::PluginElement(0));
+    let mut ui = Ui::new(&assets);
+    let rect = win.build(&mut ui, (10., 20.), &params).editor;
+    assert!(ui.hit_rect(&button).is_some());
+    let raster = || assets.images.get("runtime:plugin//slot/legacy/").unwrap();
+    let original = raster();
+    win.apply(&Action::Tap(button.clone()), &mut params);
+    assert!(params.events.is_empty());
+    let mut ui = Ui::new(&assets);
+    win.build(&mut ui, (10., 20.), &params);
+    let imported = raster();
+    assert!(original.rgba != imported.rgba);
+    let hit =
+        |control, x: f32, y: f32| ui.hit_rect(&id(control)).unwrap().contains(rect.x + 0.75 * x, rect.y + 0.75 * y);
+    assert!(hit(Control::PluginParam(2), 410., 92.));
+    assert!(!hit(Control::PluginParam(2), 218., 145.));
+    assert!(hit(Control::PluginStep(4, 4), 550., 220.));
+    let query = win.meter_queries().pop().unwrap();
+    assert!(win.ingest_meter_reply(&query, &serde_json::json!("3f800000"), &params));
+    let draw = |win: &PluginWindow, params: &plugin_ui::MockParams| {
+        win.build(&mut Ui::new(&assets), (10., 20.), params);
+        raster()
+    };
+    assert!(draw(&win, &params).rgba != imported.rgba);
+    win.chrome.power = false;
+    assert!(win.meter_queries().is_empty());
+    let bypass = draw(&win, &params);
+    win.chrome.power = true;
+    params.params[6].value = 0.;
+    assert!(bypass.rgba == draw(&win, &params).rgba);
+    params.params[6].value = 1.;
+    params.params[5].value = 0.;
+    assert!(draw(&win, &params).rgba != imported.rgba);
+    params.params[5].value = 1.;
+    win.apply(&Action::Tap(button), &mut params);
+    assert!(win.ingest_meter_reply(&query, &serde_json::Value::Null, &params));
+    assert!(original.rgba == draw(&win, &params).rgba);
+}

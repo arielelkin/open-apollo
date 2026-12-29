@@ -7,7 +7,8 @@
  * plugin_host=1 (default off) turns on UA_IOCTL_BOARD_QUERY and
  * UA_IOCTL_PLUGIN_INSTANCE (ua_ioctl.h, "Plug-in hosting").  With it off
  * both fail with -EOPNOTSUPP, GET_PLUGIN_CAPS reports no operation and
- * GET_VERSION's features word is what it was before ABI 1.8.
+ * GET_VERSION's features word is what it was before ABI 1.8. The isolated
+ * MkII inventory can offer a single BOARD_QUERY with hosting still off.
  */
 
 #include <linux/errno.h>
@@ -354,8 +355,23 @@ u64 ua_plugin_host_ops(struct ua_device *ua)
 	unsigned int i;
 
 	lockdep_assert_held(&ua->lock);
+	if (ua_mkii_inventory(ua))
+		return ua_mkii_inventory_ready(ua, false) ? UA_PLUGIN_OP_BOARD_QUERY : 0;
 	if (!plugin_host || !ua->host)
 		return 0;
+	if (ua->host->mkii_insert_id) {
+		struct ua_plugin_host *h = ua->host;
+
+		ops = h->n_instances && !ua->mkii_pcm_open && !ua->audio.transport_running ?
+		      UA_PLUGIN_OP_DESTROY : 0;
+		if (!ua_mkii_insert_ready(ua, h->mkii_started, false))
+			return ops;
+		if (!h->n_instances)
+			return UA_PLUGIN_OP_BOARD_QUERY | UA_PLUGIN_OP_CREATE;
+		if (!h->mkii_started && ua_mkii_insert_confirmed(h))
+			ops |= UA_PLUGIN_OP_START;
+		return ops | UA_PLUGIN_OP_SERVICE;
+	}
 	ops = UA_PLUGIN_OP_DESTROY;
 	if (atomic_read(&ua->shutdown) || !ua->num_dsps || !ua->audio.connected ||
 	    !ds->rings_allocated || !ds->cmd.live || !ds->resp.live)
