@@ -13,14 +13,15 @@ requires a separate supervisor. The desktop service does not provide
 this endpoint. Without a worker a fully wet instance will be silent.
 **Bypass** still returns the latency-compensated source.
 
-The five live controls, gain-reduction display, host automation, versioned
-presets and two graphical presentations have passed software tests. The
-measurements below used a preset set **before** playback. Live updates
-on the Twin still need a separate hardware check.
+The [live measurements](#live-controls-in-ardour) cover all five
+settings before playback, Output automation and gain-reduction readings.
+Ardour restored the project settings while the same DSP instance stayed
+loaded. Both graphical presentations were exercised separately in
+Ardour with a simulated device.
 
 ## Measured on one Twin MkII DUO
 
-The board authorized the effect on DSP 1 for two runs with all analog
+The board authorized the effect on DSP 1 for two fixed-preset runs with all analog
 jacks empty. Each began with direct 1 kHz probes before Ardour connected.
 The table gives gain in the last 200 ms of each successive 500 ms tone.
 
@@ -62,6 +63,49 @@ return stayed silent. These short tests did not exercise analog listening,
 long sessions, or simultaneous operation with Console.
 The GUI picker and the Steinberg validator were tested separately in software.
 
+### Live controls in Ardour
+
+Two more runs used Ardour 8.4's Lua host at 48 kHz mono and 512 frames.
+Each kept one authorized instance loaded across three Ardour launches.
+With both PCM streams running, the owner set Input, Output, Attack,
+Release and Ratio before rolling. Only **Output** moved during playback.
+Ardour saved the five settings (including 8:1) and the Output lane.
+Both reopens used the existing DSP settings. Recall onto a newly loaded
+effect remains untested.
+
+Each run had five initial edits and six automated Output changes. The
+owner checked 71 of 82 coefficient destinations before and after each
+edit. Service time including readback was 39.1–50.4 ms per edit. We
+measured the audio response to Output. The four other controls still
+need individual audio measurements. All 114 host GR values per run
+matched the sequence of DSP values converted through the panel's meter
+curve (299 and 272 polls respectively). The host could skip readings
+and repeat the last one. Every play reached the bottom of the meter
+curve, where the needle stops distinguishing deeper reductions.
+
+We required less than 2% RMS difference relative to the first processed
+take in each section. At each Output change we excluded the short span
+between that change in the two takes plus one 1 kHz cycle on each side.
+A separate check found no silent 5 ms blocks across the tones, including
+those spans.
+
+| Comparison | Before Output drop | Lowered | Restored |
+|---|---:|---:|---:|
+| New insert vs first reopen | 0.476% | 3.363% | 2.339% |
+| Two reopens after a bypass play | 1.200% | 0.519% | 0.018% |
+
+The first run failed in the middle and last sections. The louder tone
+starting at 0.85 s accounted for over 99% of the squared error. Bypass
+still feeds the compressor, so we played it first in the second run.
+This gave both processed plays a project reload immediately after the
+same signal. Both reopens agreed within the limit. Compressor history
+could explain the difference. The first-play failure remains unresolved.
+
+Bypass matched all 72,000 source samples (1.5 s) in each run. The file
+checksum stayed unchanged. Both runs reported zero worker and plug-in
+faults and released the effect and strip. These measurements cover
+the digital return only.
+
 ## In Ardour
 
 1. Make the built `OpenApollo1176.vst3` bundle visible in the test
@@ -84,6 +128,11 @@ The GUI picker and the Steinberg validator were tested separately in software.
    processed signal. **Mix** sets the wet percentage. **Bypass** selects
    the time-aligned original. Use the DAW's preset, project and automation
    controls. Edits leave the original recording untouched.
+
+**Input** and **Output** show Legacy dial positions. **Send** and
+**Return** show trim in dB. For example, an Output lane change from
+−37.5 to −40.5 produced a 3.75 dB drop on the Twin. Restoring it raised
+the level by 3.00–3.18 dB while the compressor was still responding.
 
 ### Editor and artwork
 
@@ -119,7 +168,10 @@ It uses 513 positions per dial and five ratios. A busy owner finishes one
 edit at a time and takes the newest demand. Give multi-knob presets a
 short silent lead-in. **Preset too late** means program audio reached the
 deadline before the initial target was confirmed. That run remains silent
-on the wet path. Reactivate the processor once the settings have settled.
+on the wet path. Save and close the project, check the worker is ready,
+then reopen the project. Allow silence before the first sound and wait
+for **Synced**. Bypass plays the delayed original without restarting the
+connection.
 
 **Ardour 8.4 timing.** The [route](https://github.com/Ardour/ardour/blob/8.4/libs/ardour/route.cc#L545-L571)
 passes the processor's output time to [automation](https://github.com/Ardour/ardour/blob/8.4/libs/ardour/plugin_insert.cc#L956-L1002).
@@ -127,15 +179,22 @@ In a 48 kHz mono session a Mix change reached the recorded audio 12,288
 frames after the lane point, even with no worker. To target an input
 event on that route, draw the change 256 ms early. Leave audio delay
 compensation enabled. Use the initial preset for changes at the very
-start. This corrects only the host offset. In a software test with slow
-simulated device calls, the two Output changes still took 49 and 53 ms.
-Both times repeated on reopen. Hardware timing remains unmeasured.
-Other hosts may schedule differently.
+start. With the lane drawn 256 ms early and a 512-frame buffer, all
+eight Output transitions across four processed plays on the Twin
+landed 11–16 ms **before** their targets. We measured the midpoint of
+each level change to 1 ms resolution. The residual depends on the
+host, queue timing and device. Avoid assuming a fixed correction.
 
 For a separate processed take, route the source track's output to a
 second mono track and record that track in real time. Leave the source
 disarmed. In the Ardour tests, the second track's own outputs were
-disconnected. Do not route it back to the source. Avoid fast export.
+disconnected. Do not route it back to the source. Mute one track before
+listening to the other. To keep the dry track playable without the
+worker, engage **Bypass** and save the project. In a separate Ardour
+check without a worker, saving and reopening this way preserved all
+72,000 dry samples exactly.
+
+Avoid fast export.
 If the host requests offline processing at startup, the plug-in reports
 state 4 and produces no wet signal.
 

@@ -815,7 +815,8 @@ requirements still apply. The unit must already be on its internal
 clock at 48 kHz at cold startup. Do not use `mkii_clock_48k` for this
 profile. Even a verified clock change prevents Virtual strip startup.
 The [48 kHz hardware results](../vst3/README.md#measured-on-one-twin-mkii-duo)
-cover one authorized mono 1176LN Legacy and two short hardware runs.
+cover one authorized mono 1176LN Legacy per run across two fixed-preset
+and two [live control sessions](../vst3/README.md#live-controls-in-ardour).
 
 Keep MON muted at zero, headphones at zero,
 talkback and ALT off, and physical outputs disconnected. The driver
@@ -864,7 +865,9 @@ both DESTROY and SERVICE (mask 12) after close.
 The driver checks both PCM STARTs and rejects a STOP, transport change
 or clock-lock transition between admission and publication of each live
 request. Keep SERVICE off the audio callback because it waits
-for DSP completion. The live update path has synthetic test coverage.
-The earlier hardware results cover stopped edits. On any uncertain
-transaction, stop streaming and inspect the driver state before further
-action.
+for DSP completion. On one Twin, both live sessions checked all five
+settings with duplex PCM running before playback. During playback
+the host automated only Output and read the meter. Transport rejection
+paths have software coverage.
+On any uncertain transaction, stop streaming and inspect the driver
+state before further action.

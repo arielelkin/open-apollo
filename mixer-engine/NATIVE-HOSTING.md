@@ -214,8 +214,11 @@ cover direct gain and Power probes, then nondestructive Ardour playback,
 project reopen with the effect still loaded and delay-compensated bypass.
 
 For an active Virtual 1 session, the device owner can additionally accept
-Input, Output, Attack, Release and Ratio. This path has software coverage.
-It still needs a hardware pass with controls moving during playback.
+Input, Output, Attack, Release and Ratio. On one Twin, [Ardour's live
+sessions](../vst3/README.md#live-controls-in-ardour) confirmed all five
+settings with duplex PCM running before playback. During playback,
+only Output was automated. It changed the digital return and the host
+received gain-reduction readings through the panel's meter curve.
 The host sends positions only. It never supplies a recipe or a DSP address.
 
 * `Legacy1176` uses the same slot, panel metadata, parameter setters and
