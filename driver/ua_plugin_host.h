@@ -77,6 +77,7 @@ struct ua_plugin_host {
 	bool mkii_virtual;	/* isolated Virtual 1 instead of the two Mic strips */
 	bool mkii_started, mkii_failed, mkii_writing; /* ua->lock */
 	u8 mkii_taps; /* bits 0/1: taps, 2/3: Virtual directory IDs, ua->lock */
+	u32 mkii_service_gen; /* sole Virtual lease's first live transport, ua->lock */
 	struct ua_device *ua;
 	struct mutex mutex;		/* long operations; before ua->lock */
 	u64 epoch;			/* ua->lock; never 0 */

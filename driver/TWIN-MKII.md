@@ -846,6 +846,21 @@ the exact private layout, command order, destinations and finite data.
 It rejects partial updates and combined reads and writes. The owner
 remains responsible for mapping controls to valid coefficient values.
 
+The first admitted live SERVICE, including a read, binds the lease to
+that transport even if publication then fails. Before that admission,
+stopped edits remain available. Read the 13 coefficient spans live and
+confirm SERVICE alone (mask 8) before submitting an update.
+
+If either PCM closes or the transport changes after live admission,
+GET_PLUGIN_CAPS reports no operations while PCM is active and only
+DESTROY (mask 4) once both handles close and the transport stops. A
+late valid SERVICE on that lease returns `-EBUSY` without submitting a
+DSP command, even for an otherwise valid stopped edit. Reopening PCM
+returns `-EBUSY` and preparing again returns `-EIO`. DESTROY checks the
+stopped hardware and restores the plain strip. A new CREATE in the same
+epoch starts unbound. The fixed probe uses no live SERVICE and retains
+both DESTROY and SERVICE (mask 12) after close.
+
 The driver checks both PCM STARTs and rejects a STOP, transport change
 or clock-lock transition between admission and publication of each live
 request. Keep SERVICE off the audio callback because it waits

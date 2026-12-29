@@ -5179,6 +5179,11 @@ bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
 	    !ua_pool_owner_idle(h->dsp[0].pools) || !ua_mkii_layout_ready(ua, false) ||
 	    ua_strips_mkii_monitor(ua) != 0)
 		return false;
+	/* After live SERVICE the sole Virtual instance is bound to this
+	 * transport. DESTROY checks stopped hardware independently. */
+	if (h->mkii_virtual && h->mkii_service_gen &&
+	    (!a->transport_running || a->transport_gen != h->mkii_service_gen))
+		return false;
 	if (ua->mkii_pcm_open || a->transport_running) {
 		if (h->mkii_virtual &&
 		    (h->mkii_insert_id != 2054 || !h->mkii_record || h->n_instances != 1 ||

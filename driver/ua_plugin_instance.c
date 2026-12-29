@@ -253,6 +253,7 @@ static int ua_inst_unplace(struct ua_device *ua,
 	if (h->mkii_insert_id) {
 		h->mkii_started = false;
 		h->mkii_taps = 0;
+		h->mkii_service_gen = 0;
 	}
 	if (!in->placed)
 		return 0;
@@ -371,6 +372,7 @@ void ua_instances_dsp_gone(struct ua_device *ua, unsigned int dsp)
 		if (h->mkii_insert_id) {
 			h->mkii_started = false;
 			h->mkii_taps = 0;
+			h->mkii_service_gen = 0;
 			h->mkii_failed = true;
 		}
 		if (in->analog_owned)
@@ -1318,7 +1320,11 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	}
 	x->epoch = in->epoch;
 	if (live) {
-		x->mkii_transport = ua->audio.transport_gen;
+		/* Bind even a read before dropping ua->lock. A racing close
+		 * must never turn a queued update into a stopped SERVICE. */
+		if (!h->mkii_service_gen)
+			h->mkii_service_gen = ua->audio.transport_gen;
+		x->mkii_transport = h->mkii_service_gen;
 		x->mkii_stops = stops;
 		x->mkii_clock_changes = clock_changes;
 	}

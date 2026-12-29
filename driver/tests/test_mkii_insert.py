@@ -180,7 +180,8 @@ static bool relock_before_payload(struct ua_device *ua)
     return ua_mkii_payload_ready(ua);
 }
 /* Synthetic native update and gain-reduction read on the leased instance. */
-static void live_controls(struct ua_plugin_instance *q)
+static void live_controls(struct ua_plugin_instance *q, struct snd_pcm_substream *rec,
+                          struct snd_pcm_substream *play, bool reads_only)
 {
     const u8 scalar[] = {24,29,30,31,32,33,34,35,36,37,38,39,40,41,
                          46,47,48,49,50,53,54,55,58,59,14,15,16,17,19};
@@ -216,7 +217,6 @@ static void live_controls(struct ua_plugin_instance *q)
 #define SERVICE(req) ua_plugin_ioctl_instance(&dev,&file_a,(unsigned long)&(req))
 #define REFUSE(field, value) do { typeof(field) was = field; field = value; \
     assert(SERVICE(update) < 0); field = was; } while (0)
-    dev.audio.transport_gen = 2; /* a plain loopback preceded CREATE */
     dev.audio.clock_lock_valid = dev.audio.clock_locked = true;
     dev.audio.period_timer_running = dev.mkii_prepared = true;
     ax_control = UA_AX_CTRL_START;
@@ -226,6 +226,27 @@ static void live_controls(struct ua_plugin_instance *q)
     }
     dev.audio.running_subs = 3;
     assert(caps() == UA_PLUGIN_OP_SERVICE);
+    assert(!host.mkii_service_gen);
+    /* The worker can exit after the initial reads, before the first setter. */
+    const u8 spans[][3] = {
+        {6,14,4}, {6,19,1}, {6,24,1}, {6,29,13}, {6,46,5}, {6,53,3}, {6,58,2},
+        {9,3,2}, {10,3,3}, {10,7,16}, {10,23,7}, {11,3,3}, {11,7,11}
+    };
+    for (unsigned j = 0; j < ARRAY_SIZE(spans); j++) {
+        unsigned row = spans[j][0], word = spans[j][1];
+        read.reserved[0] = (row << 24) | word;
+        read.reserved[4] = spans[j][2];
+        assert(!SERVICE(read) && service_addr == in->lease[in->n_res+row].base + word);
+        assert(host.mkii_service_gen == dev.audio.transport_gen);
+    }
+    if (reads_only)
+        goto close_worker;
+    read.reserved[0] = 0x0600002d;
+    read.reserved[4] = 1;
+    values[0] = 99;
+    c = dev.dsp[1].cmd.write_ptr;
+    resp = dev.dsp[1].resp.write_ptr;
+    bells_before = nbells;
     REFUSE(ax_control,0);
     REFUSE(dev.mkii_pcm_open,1);
     REFUSE(dev.mkii_prepared,false);
@@ -297,19 +318,31 @@ static void live_controls(struct ua_plugin_instance *q)
     assert(!dev.mkii_monitor.clock_changes && dev.audio.clock_lock_changes == 4);
     assert(!SERVICE(read) && !values[0] && service_addr == in->lease[in->n_res+6].base + 45);
     assert(!timer_locked && !dma_locked && nbells == bells_before+3);
-    const u8 spans[][3] = {
-        {6,14,4}, {6,19,1}, {6,24,1}, {6,29,13}, {6,46,5}, {6,53,3}, {6,58,2},
-        {9,3,2}, {10,3,3}, {10,7,16}, {10,23,7}, {11,3,3}, {11,7,11}
-    };
-    for (unsigned j = 0; j < ARRAY_SIZE(spans); j++) {
-        unsigned row = spans[j][0], word = spans[j][1];
-        read.reserved[0] = (row << 24) | word;
-        read.reserved[4] = spans[j][2];
-        assert(!SERVICE(read) && service_addr == in->lease[in->n_res+row].base + word);
-    }
+close_worker:
     assert_no_routes(c);
+    assert(caps() == UA_PLUGIN_OP_SERVICE);
+    mutex_lock(&dev.lock);
+    assert(!ua_mkii_pcm_ready(&dev));
+    mutex_unlock(&dev.lock);
+    unsigned sent = nputs;
+    bells_before = nbells;
+    writes = host.dsp[1].writes;
+    unsigned long deadline = host.payload_until;
+    dev.audio.transport_gen++;
+    assert(!caps() && SERVICE(update) == -EBUSY && SERVICE(read) == -EBUSY);
+    dev.audio.transport_gen--;
+    dev.audio.running_subs = BIT(UA_DIR_PLAY);
+    assert(!ua_pcm_close(rec) && !caps());
+    assert(SERVICE(update) == -EBUSY && ua_pcm_open(rec) == -EBUSY);
     dev.audio.running_subs = 0;
     ax_control = 0;
+    assert(!ua_pcm_close(play) && !dev.mkii_pcm_open && !dev.audio.transport_running);
+    assert(caps() == UA_PLUGIN_OP_DESTROY);
+    assert(SERVICE(update) == -EBUSY && SERVICE(read) == -EBUSY);
+    assert(action(q,UA_PLUGIN_INST_SERVICE,0,false,0x06000005) == -EBUSY);
+    assert(ua_pcm_open(play) == -EBUSY && ua_pcm_open(rec) == -EBUSY);
+    assert(!host.mkii_failed && !host.mkii_writing && deadline == host.payload_until);
+    assert(nputs == sent && nbells == bells_before && host.dsp[1].writes == writes);
 #undef REFUSE
 #undef SERVICE
 }
@@ -412,49 +445,68 @@ static void virtual_pass(void)
     assert(CREATE_VIRTUAL() == -EACCES && !host.n_instances && uploads() == 5);
     q.epoch = q.license_word = q.license_state = 0;
     bq_table[6] = 0x81000000;
-    c = dev.dsp[1].cmd.write_ptr;
-    assert(!CREATE_VIRTUAL() && host.board_queries == 2);
-    assert_no_routes(c);
-    assert(ua_pcm_open(&play) == -EBUSY && ua_pcm_open(&rec) == -EBUSY);
-    assert(!action(&q,service,1,false,0) && !action(&q,service,10,true,0));
-    assert(host.mkii_taps == 1);
-    assert(!action(&q,service,6,true,0));
-    assert(action(&q,activate,0,false,0) == -EPERM);
-    for (unsigned word = 7; word <= 9; word += 2) {
-        u32 value;
-        struct ua_plugin_instance read = {
-            .struct_size=sizeof(read), .op=service, .handle=q.handle, .epoch=q.epoch,
-            .reserved={word,0,0,0,1}, .privates=(uintptr_t)&value
-        };
-        assert(!(caps() & UA_PLUGIN_OP_START));
-        assert(!ua_plugin_ioctl_instance(&dev,&file_a,(unsigned long)&read));
+    const struct ua_plugin_instance request = q;
+    enum { READS_ONLY, EDIT, FIXED };
+    dev.audio.transport_gen = 1; /* plain loopback preceded CREATE */
+    for (unsigned pass = READS_ONLY; pass <= FIXED; pass++) {
+        q = request;
+        c = dev.dsp[1].cmd.write_ptr;
+        assert(!CREATE_VIRTUAL() && host.board_queries == 2 + pass && q.epoch == 2);
+        assert_no_routes(c);
+        assert(ua_pcm_open(&play) == -EBUSY && ua_pcm_open(&rec) == -EBUSY);
+        assert(!action(&q,service,1,false,0) && !action(&q,service,10,true,0));
+        assert(host.mkii_taps == 1);
+        assert(!action(&q,service,6,true,0));
+        assert(action(&q,activate,0,false,0) == -EPERM);
+        for (unsigned word = 7; word <= 9; word += 2) {
+            u32 value;
+            struct ua_plugin_instance read = {
+                .struct_size=sizeof(read), .op=service, .handle=q.handle, .epoch=q.epoch,
+                .reserved={word,0,0,0,1}, .privates=(uintptr_t)&value
+            };
+            assert(!(caps() & UA_PLUGIN_OP_START));
+            assert(!ua_plugin_ioctl_instance(&dev,&file_a,(unsigned long)&read));
+        }
+        assert(caps() == (UA_PLUGIN_OP_START | UA_PLUGIN_OP_SERVICE | UA_PLUGIN_OP_DESTROY));
+        assert(ua_pcm_open(&play) == -EBUSY && ua_pcm_open(&rec) == -EBUSY);
+        assert(!action(&q,activate,0,false,0));
+        assert(caps() == (UA_PLUGIN_OP_DESTROY | UA_PLUGIN_OP_SERVICE));
+        assert(action(&q,service,0,false,0x05000005) == -EPERM);
+        assert(action(&q,service,0,false,0x06000004) == -EPERM);
+        assert(!action(&q,service,0,false,0x06000005));
+        assert(!ua_pcm_open(&rec) && !ua_pcm_open(&play) && dev.mkii_pcm_open == 3);
+        dev.audio.transport_gen++;
+        dev.audio.transport_running = true;
+        assert(action(&q,service,0,false,0x06000005) == -EBUSY);
+        assert(destroy(&file_a,q.handle) == -EBUSY);
+        if (pass == FIXED) {
+            /* No live SERVICE on the older fixed probe. */
+            dev.audio.running_subs = 3;
+            ax_control = UA_AX_CTRL_START;
+            assert(caps() == UA_PLUGIN_OP_SERVICE);
+            dev.audio.running_subs = ax_control = 0;
+            assert(!ua_pcm_close(&rec) && !ua_pcm_close(&play));
+            assert(caps() == (UA_PLUGIN_OP_DESTROY | UA_PLUGIN_OP_SERVICE));
+            assert(!action(&q,service,0,false,0x06000005));
+        } else {
+            live_controls(&q, &rec, &play, pass == READS_ONLY);
+        }
+        c = dev.dsp[1].cmd.write_ptr;
+        assert(!destroy(&file_a,q.handle));
+        assert(slots[2][c][1] == 0x00200018 && !slots[2][c][2]);
+        assert(slots[2][c+1][1] == 0x00200018 && slots[2][c+1][2] == plain->strip[0].header);
+        assert(!host.n_instances && !host.fence[1] && !host.mkii_taps && !host.mkii_started);
+        assert(!host.mkii_service_gen && caps() == (UA_PLUGIN_OP_BOARD_QUERY | UA_PLUGIN_OP_CREATE));
+        assert(!ua_pcm_open(&play) && !ua_pcm_open(&rec) && dev.mkii_pcm_open == 3);
+        assert(!ua_pcm_close(&play) && !ua_pcm_close(&rec));
     }
-    assert(caps() & UA_PLUGIN_OP_START);
-    assert(ua_pcm_open(&play) == -EBUSY && ua_pcm_open(&rec) == -EBUSY);
-    assert(!action(&q,activate,0,false,0));
-    assert(action(&q,service,0,false,0x05000005) == -EPERM);
-    assert(action(&q,service,0,false,0x06000004) == -EPERM);
-    assert(!action(&q,service,0,false,0x06000005));
-    assert(!ua_pcm_open(&rec) && !ua_pcm_open(&play) && dev.mkii_pcm_open == 3);
-    dev.audio.transport_running = true;
-    assert(action(&q,service,0,false,0x06000005) == -EBUSY);
-    assert(destroy(&file_a,q.handle) == -EBUSY);
-    live_controls(&q);
-    assert(!ua_pcm_close(&rec) && !ua_pcm_close(&play));
-    c = dev.dsp[1].cmd.write_ptr;
-    assert(!destroy(&file_a,q.handle));
-    assert(slots[2][c][1] == 0x00200018 && !slots[2][c][2]);
-    assert(slots[2][c+1][1] == 0x00200018 && slots[2][c+1][2] == plain->strip[0].header);
-    assert(!host.n_instances && !host.fence[1] && !host.mkii_taps && !host.mkii_started);
-    assert(!ua_pcm_open(&play) && !ua_pcm_open(&rec) && dev.mkii_pcm_open == 3);
-    assert(!ua_pcm_close(&play) && !ua_pcm_close(&rec));
     mutex_lock(&host.mutex);
     mutex_lock(&dev.lock);
     assert(!ua_strips_stop_mkii(&dev));
     mutex_unlock(&dev.lock);
     assert(!ua_plugin_fence_wait(&dev, 1));
     mutex_unlock(&host.mutex);
-    assert(host.dsp[1].stops == 1 && host.dsp[1].releases == 7 && all_idle());
+    assert(host.dsp[1].stops == 1 && host.dsp[1].releases == 11 && all_idle());
     mutex_lock(&dev.lock);
     ua_strips_free(&dev);
     mutex_unlock(&dev.lock);

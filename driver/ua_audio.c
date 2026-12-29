@@ -4868,6 +4868,9 @@ static bool ua_mkii_pcm_ready(struct ua_device *ua)
 				  !ua_plugin_dsp_admitted(ua, 1)))
 		return false;
 	if (h->mkii_virtual) {
+		/* No reopen or re-prepare on a live-controlled lease. */
+		if (h->mkii_service_gen)
+			return false;
 		/* Plain loopback before CREATE or after a fenced DESTROY.
 		 * No pending or partially confirmed chain may open a PCM. */
 		if (!h->mkii_insert_id || h->epoch != 2 || h->board_query_failures ||

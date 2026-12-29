@@ -69,6 +69,7 @@ static struct ua_plugin_host {
 	struct mutex mutex;
 	u32 board_queries, n_instances, xact_count, xact_leaked, mkii_insert_id, board_query_failures;
 	bool mkii_started, mkii_failed, mkii_virtual, mkii_record;
+	u32 mkii_service_gen;
 	u8 mkii_taps;
 	bool fence[2];
 	bool (*payload_ready)(struct ua_device *);
