@@ -6,11 +6,55 @@ owns device setup, licensing, isolation and cleanup. The plug-in contains
 no compressor, vendor binaries or DSP settings. The normal project build
 does not install or activate it.
 
-**Status.** The plug-in has passed the Steinberg validator and Ardour
-8.4 playback, recall, and bypass tests with a simulated audio return.
-The [isolated Twin profile](../driver/TWIN-MKII.md#isolated-virtual-1-variant)
-still requires a physical test. The desktop service does not provide
+**Status.** Ardour 8.4 played a saved mono track through a licensed
+1176LN Legacy on a physical Twin MkII DUO at 48 kHz. The
+[isolated Twin profile](../driver/TWIN-MKII.md#isolated-virtual-1-variant)
+requires a separate supervisor. The desktop service does not provide
 this endpoint. Without a worker a fully wet instance will be silent.
+
+## Measured on one Twin MkII DUO
+
+The board authorized the effect on DSP 1 for two runs with all analog
+jacks empty. Each began with direct 1 kHz probes before Ardour connected.
+The table gives gain in the last 200 ms of each successive 500 ms tone.
+
+| Direct probe at 4:1 | −48.16 dBFS | −30.10 dBFS | −18.06 dBFS |
+|---|---:|---:|---:|
+| Factory Input and Output | +1.26 dB | +1.26 dB | +1.26 dB |
+| Higher drive | +1.19 dB | −3.75 dB | −13.44 dB |
+| Higher drive, Output lowered again | −7.10 dB | −11.57 dB | −21.06 dB |
+
+For higher drive the owner lowered Output from 0.625 to 0.25 before
+raising Input from 0.5 to 0.875. The underlying gain changes of −22.5 and
++22.5 dB would cancel without compression. Reducing Output again to 0.125
+changed the return by 7.62–8.29 dB. Gain was still evolving during the
+tones. Power off restored unity within 0.001 dB in both runs.
+
+Ardour 8.4 ran through its Lua session executable with PipeWire JACK at
+512 frames, 100% Mix and −3 dB Return. The second run (higher drive) gave the
+following RMS gains after removing the Return trim.
+
+| Successive 300 ms sections | First | Second | Third | Fourth |
+|---|---:|---:|---:|---:|
+| Peak input (dBFS) | −30.10 | −18.06 | −36.12 | −24.08 |
+| First playback (dB) | −3.16 | −12.57 | −7.44 | −8.85 |
+| Reopened project (dB) | −3.21 | −12.59 | −7.48 | −8.86 |
+
+Gain recovered from −11.87 to −5.08 dB across the first and last 50 ms
+of the third section. These readings include attack and release. Ardour
+recalled its saved controls and reconnected to the same configured DSP
+instance. Reloading the hardware preset after a cold start was not tested.
+
+Measured send-to-capture lag across ten PCM starts was 3,817–3,830
+frames (79.5–79.8 ms). The worker recalibrated each time. Ardour reported
+12,288 frames including queues. Dry, wet, reopened and bypass audio all
+began at frame 12,001. In both runs the source file checksum stayed
+unchanged and all 72,000 compared bypass samples matched the source.
+
+Both runs released the effect and the strip cleanly. The digital monitor
+return stayed silent. These short tests did not exercise analog listening,
+long sessions, or simultaneous operation with Console.
+The GUI picker and the Steinberg validator were tested separately in software.
 
 ## In Ardour
 

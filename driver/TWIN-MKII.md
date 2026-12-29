@@ -814,6 +814,8 @@ The opt-in `mkii_insert_virtual=1` variant for the
 requirements still apply. The unit must already be on its internal
 clock at 48 kHz at cold startup. Do not use `mkii_clock_48k` for this
 profile. Even a verified clock change prevents Virtual strip startup.
+The [48 kHz hardware results](../vst3/README.md#measured-on-one-twin-mkii-duo)
+cover one authorized mono 1176LN Legacy and two short hardware runs.
 
 Keep MON muted at zero, headphones at zero,
 talkback and ALT off, and physical outputs disconnected. The driver
