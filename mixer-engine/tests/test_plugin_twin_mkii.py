@@ -8,11 +8,14 @@ import json
 import pytest
 
 from native_chain_composer import _shadow
+from plugin_test_support import MemoryWriter
 from plugin_transactions import Outcome, PluginTransactions
 from plugin_twin_mkii import INPUT, SLOT, TwinMonoInsert, mono_provider
+from protocol import Command
 from test_native_chain_composer import Provider as Carrier, providers  # noqa: F401
 from test_plugin_native import FIELD, Provider
 from test_plugin_native_chain import Driver, model
+from ua_mixer_daemon import MixerClient, MixerDaemon
 
 
 class Effect(Provider, Carrier):
@@ -77,6 +80,62 @@ def test_staged_chain_and_reload(providers, record):
         assert words[10, 5] == 73
         assert tx.unload(SLOT).committed
         assert not driver.active and not driver.memory
+
+
+@pytest.mark.parametrize('record', [False, True])
+def test_console_insert_keeps_session_tap(providers, record):
+    driver, backend, tx = fixture(providers, record=record)
+    state, helper = backend.publisher.state, backend.publisher.helper
+    for i, name in enumerate(('Test', 'No provider')):
+        state.add_runtime_property(f'/plugins/{i}/Name', {'type': 'string', 'value': name})
+    daemon = MixerDaemon(state, None, helper_tree=helper, plugin_transactions=tx, plugin_hosting=True)
+    assert state.get_value('/NativePluginHosting') is True
+    assert state.get_value('/NativeMonoOnly') is True
+    assert state.get_value('/plugins/0/NativeLoadSupported') is True
+    assert state.get_value('/plugins/0/NativeMonoSlots') == SLOT
+    assert state.get_value('/plugins/0/NativeStereoSlots') == ''
+    assert state.get_value('/plugins/1/NativeLoadSupported') is False
+    # Publishing a loader is independent from board authorization.
+    assert state.get_value('/plugins/0/Authorized') is None
+    writer = MemoryWriter()
+    client = MixerClient(None, writer)
+
+    def send(path, value):
+        writer.frames.clear()
+        daemon._handle_set(client, Command('set', path, value, raw_params={'func_id': '1'}))
+        return [json.loads(frame.rstrip(b'\0')) for frame in writer.frames]
+
+    def accepted(path, value):
+        reply, = send(path, value)
+        assert reply == {'path': path, 'data': value, 'parameters': {'func_id': 1}}
+
+    name = SLOT + '/EffectName/value'
+    accepted(name, 'Test')
+    handle, = driver.active
+    assert state.get_value(SLOT + '/EffectName') == 'Test'
+    accepted(SLOT + '/' + FIELD + '/value', 0.73)
+    assert driver.memory[handle][10, 5] == 73
+    assert state.get_value(SLOT + '/' + FIELD) == 0.73
+    assert helper.get_value(SLOT + '/parameters/0/StringValue') == '73'
+
+    # This synthetic provider has no bypass plan. Preserve the published Power.
+    before = list(driver.calls)
+    power = SLOT + '/Power/value'
+    error, = send(power, False)
+    assert error['path'] == power and error['error'] == 'openapollo.plugin_transaction_failed'
+    assert state.get_value(power) is helper.get_value(SLOT + '/Power') is True
+    assert driver.calls == before
+
+    tap = INPUT + '/RecordPreEffects/value'
+    error, correction = send(tap, record)
+    assert error['path'] == tap and error['error'] == 'openapollo.plugin_transaction_failed'
+    assert correction == {'path': tap, 'data': not record}
+    assert state.get_value(tap) is (not record)
+    assert driver.calls == before
+
+    accepted(name, '')
+    assert state.get_value(SLOT + '/EffectInstance') == 0
+    assert not driver.active and not driver.memory
 
 
 @pytest.mark.parametrize('fault', ['render', 'route', 'overload', 'oversize'])

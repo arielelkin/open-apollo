@@ -68,6 +68,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `docs/status/PLUGINS.md` and the plug-in UI README.
 
 ### Fixed
+- Console lists supported mono inserts on hosts that explicitly offer
+  only mono processing. Other native hosts still require both layouts.
 - Console clears stale meter levels, peaks and clip lights when a replacement
   mixer tree reuses a channel path or omits a meter.
 - `ua-engine` preserves meter readings received after the live tree is queued.

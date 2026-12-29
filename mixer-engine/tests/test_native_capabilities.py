@@ -22,6 +22,7 @@ def test_native_capabilities_publish_all_slots_without_licence_changes():
     MixerDaemon(state, None, helper_tree=helper, plugin_transactions=tx,
                 plugin_hosting=True)
     assert state.get_value('/NativePluginHosting') is True
+    assert state.get_value('/NativeMonoOnly') is False
     assert state.get_value('/plugins/0/NativeLoadSupported') is True
     assert state.get_value('/plugins/0/NativeLoadSlots') == SLOT + ',' + second
     assert state.get_value('/plugins/0/NativeSampleRate') == 48000
@@ -40,4 +41,5 @@ def test_legacy_engine_does_not_advertise_native_restrictions():
     catalogue(state)
     MixerDaemon(state, None)
     assert state.get_prop_dict('/NativePluginHosting') is None
+    assert state.get_prop_dict('/NativeMonoOnly') is None
     assert state.get_prop_dict('/plugins/0/NativeLoadSupported') is None

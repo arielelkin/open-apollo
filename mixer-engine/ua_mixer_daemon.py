@@ -934,6 +934,7 @@ class MixerDaemon:
             layout = 'stereo' if len(cap.get('channels', [0])) == 2 else 'mono'
             entry[layout].extend(slot for slot in cap['slots'] if slot not in entry[layout])
         self._publish_license('/NativePluginHosting', True, 'bool')
+        self._publish_license('/NativeMonoOnly', getattr(native, 'mono_only', False) is True, 'bool')
         self._publish_license('/NativeMaxInstances', native.max_instances, 'int')
         self._publish_license('/NativeMaxInserts', getattr(native, 'max_inserts', 1), 'int')
         self._publish_license('/NativeChainSupported', getattr(native, 'chain_supported', False), 'bool')

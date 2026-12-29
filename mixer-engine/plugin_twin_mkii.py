@@ -54,6 +54,8 @@ def mono_provider(bundle, bundle_sha256, entry, module_store):
 class TwinMonoInsert(NativeChainBackend):
     """One immutable routing choice per probe, dry recording by default."""
 
+    mono_only = True
+
     def __init__(self, publisher, driver, provider, *, render_id, session_valid, record=False):
         if (type(record) is not bool or type(render_id) is not int
                 or not BOARD_BASE <= render_id < BOARD_BASE + BOARD_WORDS
