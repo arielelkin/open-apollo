@@ -179,9 +179,13 @@ def device_config(observer, card, h5=False, controls=None):
                 data = b""
             flags[option] = {b"Y": True, b"N": False}.get(data.removesuffix(b"\n"))
             setattr(controls, option, flags[option] is True)
-        if None in flags.values() or (controls.preamp_edits and len(flags) != 4):
+        combined = controls.preamp_edits and controls.source_switch and controls.mic_controls
+        # A driver advertising PREAMP relay selection is never a legacy
+        # standalone PAD owner, even if a parameter is missing.
+        if (None in flags.values() or (controls.preamp_edits and len(flags) != 4)
+                or (observer.last_panel.get("relay_preamp_focus") and not combined)):
             controls.source_switch = controls.mic_controls = False
-        elif controls.preamp_edits and controls.source_switch and controls.mic_controls:
+        elif combined:
             # A converted session has two rate acknowledgments even when
             # the lock never dropped. This file contains cached state only.
             # Withhold the relays on ambiguous evidence, never the audio.

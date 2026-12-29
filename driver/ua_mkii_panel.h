@@ -123,11 +123,18 @@ static bool ua_mkii_panel_eligible(struct ua_device *ua, enum ua_mkii_panel_scop
 	if (UA_RB_HIZ_DETECT(rb[0], 0) ||
 	    UA_RB_ALTMON_SEL(rb[6]) || UA_RB_TALKBACK(rb[6]))
 		return false;
-	/* Desktop MIC/LINE uses the bench input checks, including MON focus.
-	 * Only the limited profile ignores focus on this path.
+	/* The combined desktop profile addresses a relay by operation ID.
+	 * Either valid PREAMP selection can stay in place. The complete
+	 * selector still participates in generation and acknowledgement.
 	 */
-	if (mkii_controls != 1 && (!UA_RB_HP_FOCUS_VALID(rb[0]) || UA_RB_HP_FOCUS_HP(rb[0])))
-		return false;
+	if (mkii_controls != 1) {
+		if (UA_RB_HP_FOCUS_VALID(rb[0])) {
+			if (UA_RB_HP_FOCUS_HP(rb[0]))
+				return false;
+		} else if (!ua_mkii_relay_profile()) {
+			return false;
+		}
+	}
 	if (!mkii_controls && (UA_RB_MON_DIM(rb[2]) || UA_RB_MON_MONO(rb[2])))
 		return false;
 	if (input || hp) {

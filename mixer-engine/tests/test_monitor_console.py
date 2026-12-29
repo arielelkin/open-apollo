@@ -322,7 +322,8 @@ async def desktop(record, *, interrupted=False):
 
 
 async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
-                          source_switch=False, mic_controls=False, mic_gain=False, preamp_edits=False):
+                          source_switch=False, mic_controls=False, mic_gain=False, preamp_edits=False,
+                          preamp_focus=None):
     """Use the same panel and local socket as a session owner, without hardware."""
     async with running(runtime=True, bench=bench, bench_inputs=bench, managed=managed,
                        desktop3=desktop3, source_switch=source_switch,
@@ -340,6 +341,11 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
             line = dict(source.current, hp1_level_raw=0, hp1_level_tapered=0.,
                         preamp_0_gain=47, preamp_1_gain=47,
                         preamp_1_lowcut=False, preamp_1_phase=False)
+            if preamp_focus is not None:
+                # The same gestures must reach each strip without taking
+                # over the physical knob on either preamp.
+                line.update(front_panel_focus="unset", front_panel_input=preamp_focus,
+                            relay_preamp_focus=True)
             source.applied = line.copy()
             session.observer.refresh_panel()
             write, writes = session.write, []
@@ -867,8 +873,11 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                      "set OA_TEST_UACONSOLE to the built Linux Console as a desktop user")
 class MonitorConsole(unittest.TestCase):
     def test_desktop_guarded_relays_follow_live_mic_gain(self):
-        asyncio.run(runtime_console(desktop=True, bench=False, managed=True, desktop3=True,
-                                    source_switch=True, mic_controls=True, preamp_edits=True))
+        for selected in (None, 0, 1):
+            with self.subTest(preamp_focus=selected):
+                asyncio.run(runtime_console(desktop=True, bench=False, managed=True, desktop3=True,
+                                            source_switch=True, mic_controls=True, preamp_edits=True,
+                                            preamp_focus=selected))
 
     def test_desktop_live_gain_only_on_mic_with_monitor_selected(self):
         asyncio.run(runtime_console(desktop=True, bench=False, managed=True, desktop3=True, mic_gain=True))

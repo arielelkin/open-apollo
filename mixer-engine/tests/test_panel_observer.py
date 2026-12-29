@@ -203,6 +203,14 @@ def test_cached_diagnostics_do_not_look_like_control_rows():
     assert panel.decode(TEXT + extra) == panel.decode(TEXT)
 
 
+def test_relay_preamp_focus_requires_one_exact_row():
+    marker = "relay_focus monitor input1 input2\n"
+    assert panel.decode(TEXT + marker)[1]["relay_preamp_focus"] is True
+    for extra in ("", " " + marker, marker * 2, marker.rstrip() + " extra\n",
+                  marker + "  relay_focus ?\n"):
+        assert panel.decode(TEXT + extra)[1]["relay_preamp_focus"] is False
+
+
 def test_ambiguous_optional_route_never_confirms_off():
     extra = "  direct monitor input1\n"
     assert panel.decode(TEXT + extra)[1]["direct_monitor"] == "unknown"

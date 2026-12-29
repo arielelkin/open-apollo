@@ -673,7 +673,7 @@ def test_desktop3_gain_only_checks_source_before_and_after(client, monkeypatch, 
 
 
 @pytest.mark.parametrize("changes", [
-    dict(focus="input1"), dict(hp=-95.5), dict(mon=-95.5), dict(mute=False),
+    dict(focus="headphone"), dict(focus="input3"), dict(hp=-95.5), dict(mon=-95.5), dict(mute=False),
     dict(linked=(True, True)), dict(linked=(True, False)), dict(sources=("Line", "Mic")),
     dict(sources=("Mic", "Line")), dict(gains=(0, 39)), dict(gains=(39, 48)),
 ])
@@ -703,12 +703,14 @@ def test_desktop3_source_refuses_active_panel_fields(client, monkeypatch, field)
 @pytest.mark.parametrize("case", [
     "valid", "stale", "talk", "alt", "phantom", "missing", "collateral",
     "stale_after", "talk_after", "wrong_after", "wrong_tag", "missing_after", "wrong_socket", "wrong_key",
+    "stale_focus", "changed_focus", "unread_focus", "headphone_focus", "invalid_focus", "missing_grant",
 ])
 @pytest.mark.parametrize("op", ["source", "pad"])
-def test_desktop3_cli_relay_checks_both_snapshots(client, monkeypatch, case, op):
+@pytest.mark.parametrize("focus", ["monitor", "input1", "input2"])
+def test_desktop3_cli_relay_checks_both_snapshots(client, monkeypatch, case, op, focus):
     pad = op == "pad"
     keys = "micline1 micgain1 hpf1 phase1 micpad1" if pad else "micline1"
-    tree = control_map("desktop3 " + keys, pad=True, gains=(10, 47),
+    tree = control_map("desktop3 " + keys, focus=focus, pad=True, gains=(10, 47),
                        sources=("Mic" if pad else "Line", "Line"))
     grant = tree["properties"]["PanelControls"]["value"]
     assert client.twin.grants(grant) == (TOKEN, keys.split(), 0, {})
@@ -748,6 +750,17 @@ def test_desktop3_cli_relay_checks_both_snapshots(client, monkeypatch, case, op)
         after["properties"]["PanelControls"]["panel_socket"] = "m-123456789abc.sock"
     elif case == "wrong_key":
         after["properties"]["PanelControls"]["value"] = "b" * 32 + " desktop3 micline2"
+    elif case in ("stale_focus", "changed_focus"):
+        snapshot = before if case == "stale_focus" else after
+        snapshot["properties"]["FrontPanelFocus"]["value"] = "input2" if focus != "input2" else "input1"
+    elif case == "unread_focus":
+        del after["properties"]["FrontPanelFocus"]["panel_readback"]
+    elif case in ("headphone_focus", "invalid_focus"):
+        new_focus = "headphone" if case == "headphone_focus" else "input3"
+        for snapshot in (tree, before):
+            snapshot["properties"]["FrontPanelFocus"]["value"] = new_focus
+    elif case == "missing_grant":
+        tree["properties"]["PanelControls"]["value"] = f"{TOKEN} desktop3 micgain1 hpf1 phase1"
     requests, writes = [], []
 
     def replies(*_):
@@ -770,7 +783,8 @@ def test_desktop3_cli_relay_checks_both_snapshots(client, monkeypatch, case, op)
     monkeypatch.setenv("XDG_RUNTIME_DIR", "/unused")
     status = client.main(["--host", "127.0.0.1", "input", "1", op, "off" if pad else "mic"])
     assert status == (0 if case == "valid" else 1)
-    if case in ("stale", "talk", "alt", "phantom", "missing"):
+    if case in ("stale", "talk", "alt", "phantom", "missing", "stale_focus",
+                "headphone_focus", "invalid_focus", "missing_grant"):
         assert not writes
     else:
         wire = "micpad1" if pad else "micline1"

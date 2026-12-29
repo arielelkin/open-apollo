@@ -1954,6 +1954,7 @@ extern bool mkii_capture_once;
 extern bool ua_mkii_panel_test;
 extern bool ua_mkii_duplex;
 bool ua_mkii_desktop(void);
+bool ua_mkii_relay_profile(void);
 int ua_audio_mkii_clock_48k(struct ua_device *ua, const char **phase);
 bool ua_mkii_clock_idle(struct ua_device *ua);
 const char *ua_mkii_link_failure(struct ua_device *ua);

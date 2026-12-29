@@ -46,6 +46,9 @@ def decode(text):
         raise ValueError("unrecognized Twin panel selection")
     result["front_panel_input"] = selected
     result["front_panel_focus"] = focus
+    # Older builds only accept parked relay edits with MON selected.
+    rows = re.findall(r"^[ \t]*relay_focus\b.*$", text, re.M)
+    result["relay_preamp_focus"] = rows == ["relay_focus monitor input1 input2"]
     for name, value in (("monitor", mon), ("hp1", hp)):
         if value > 192:
             raise ValueError("unverified output level")

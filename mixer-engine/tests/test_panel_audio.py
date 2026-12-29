@@ -899,6 +899,9 @@ def test_device_checks(tmp_path, monkeypatch):
         assert normal.preamp_edits and not normal.mic_gain
         assert normal.source_switch == normal.mic_controls == (data == native)
     clock.write_bytes(native)
+    observer.last_panel["relay_preamp_focus"] = True
+    assert audio.device_config(observer, 5, controls=normal) == config
+    assert normal.source_switch and normal.mic_controls
     for name, option in options.items():
         original = option.read_bytes()
         for bad in (b"", b"Y\nN", b"Y\n\n"):
@@ -906,14 +909,14 @@ def test_device_checks(tmp_path, monkeypatch):
             assert audio.device_config(observer, 5, controls=normal) == config
             assert not normal.source_switch and not normal.mic_controls
         option.unlink()
-        if name != "preamp_edits":
-            assert audio.device_config(observer, 5, controls=normal) == config
-            assert not normal.source_switch and not normal.mic_controls
+        assert audio.device_config(observer, 5, controls=normal) == config
+        assert not normal.source_switch and not normal.mic_controls
         option.mkdir()  # Present but unreadable, not an earlier driver.
         assert audio.device_config(observer, 5, controls=normal) == config
         assert not normal.source_switch and not normal.mic_controls
         option.rmdir()
         option.write_bytes(original)
+    del observer.last_panel["relay_preamp_focus"]
     options["mic_gain"].write_bytes(b"Y")
     assert audio.device_config(observer, 5, controls=normal) == config
     assert normal.preamp_edits and not normal.source_switch and not normal.mic_controls

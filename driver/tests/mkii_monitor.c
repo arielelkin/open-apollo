@@ -122,7 +122,7 @@ static enum fault {
 	DROP_WRITE, WRONG_GAIN, WRONG_MUTE, COLLATERAL, NO_ZERO, LATE_STOP,
 	EXPIRED_ACK, FROZEN_ACK, UNEXPECTED_SEQ, STOP_AT_FINAL_READ, REENTRANT,
 	DIRECT_BLIP, HP_AFTER, BUSY_AGAIN, REVERSE_FLAGS, LATE_GAIN,
-	FOCUS_BLIP, SELECT_AFTER, SOURCE_AFTER, HP_BLIP,
+	FOCUS_BLIP, SELECT_BLIP, SELECT_AFTER, SOURCE_AFTER, HP_BLIP,
 	CLAIM_CUSTOM1, CLAIM_UNISON2, CLAIM_AFTER, CLAIM_BLIP,
 	SOURCE_BEFORE, GAIN_BLIP, CLAIM_WAIT, CLAIM_ACK_WAIT, DIRECT_ACK_WAIT,
 	BAD_STATUS, STALE_SAMPLE, PANEL_BLIP, CACHED_GEOMETRY,
@@ -403,10 +403,13 @@ static void msleep(int ms)
 		u->mixer_rb_data[6] ^= BIT(4);
 		u->mixer_rb_generation++;
 	}
-	if (fault == FOCUS_BLIP && ticks == 1) {
-		u->mixer_rb_data[0] ^= BIT(26);
+	if ((fault == FOCUS_BLIP || fault == SELECT_BLIP) && ticks == 1) {
+		u32 *word = &u->mixer_rb_data[fault == FOCUS_BLIP ? 0 : 3];
+		u32 bit = fault == FOCUS_BLIP ? BIT(26) : BIT(28);
+
+		*word ^= bit;
 		ua_mkii_monitor_readback(u, now);
-		u->mixer_rb_data[0] ^= BIT(26);
+		*word ^= bit;
 		u->mixer_rb_generation++;
 	}
 	if (fault == HP_BLIP && writes) {
@@ -1313,6 +1316,50 @@ static void desktop_relays(void)
 	assert(!change(UA_MKII_LINK, 0) && rb[0] == 0x08000041 && rb[3] == 0x434d);
 	assert(s->verified == 10 && !s->invalid && writes == 60);
 
+	/* In PREAMP mode the encoder may be on either strip. Only the
+	 * operation ID may choose which relay changes.
+	 */
+	for (int selected = 0; selected < 2; selected++) {
+		relay_runtime();
+		rb[0] &= ~BIT(27);
+		rb[3] = 0x434d | (selected ? BIT(28) : 0);
+		readback();
+		for (int ch = 0; ch < 2; ch++) {
+			int source = UA_MKII_MICLINE1 + ch, pad = UA_MKII_MICPAD1 + ch;
+			u32 bit = BIT(ch * 6);
+
+			assert(!change(source, 0) && last_mask == bit && rb[0] == (0x41 ^ bit));
+			assert(!change(pad, 1) && last_mask == 2 * bit);
+			assert(!change(pad, 0) && last_mask == 2 * bit);
+			assert(!change(source, 1) && rb[0] == 0x41);
+			assert(rb[2] == 0x10000 && UA_RB_SEL_INPUT(rb[3]) == (u32)selected);
+		}
+		assert(s->verified == 8 && !s->invalid && !sends);
+	}
+
+	ua_mixer_state_proc_read(&(struct snd_info_entry){ &unit }, NULL);
+
+	/* Both starting positions are valid. A change between them still
+	 * expires the gesture, or invalidates a write already published.
+	 */
+	relay_runtime();
+	rb[0] &= ~BIT(27);
+	readback();
+	s64 stale[] = { UA_MKII_MICLINE1, 0, unit.mixer_rb_generation, now + NSEC_PER_SEC };
+	rb[3] ^= BIT(28);
+	readback();
+	assert(ua_mkii_control_request(&unit, stale) == -ESTALE && !writes && !s->attempted);
+	fault = SELECT_AFTER;
+	assert(change(UA_MKII_MICLINE2, 0) == -EIO && s->invalid && !s->verified);
+
+	relay_runtime();
+	rb[0] &= ~BIT(27);
+	rb[3] &= ~BIT(28);
+	readback();
+	fault = SELECT_BLIP;
+	assert(change(UA_MKII_MICLINE2, 0) == -ESTALE && !writes && !s->invalid);
+	assert(ticks == 1 && !UA_RB_SEL_INPUT(rb[3]) && !s->published);
+
 	for (int ch = 0; ch < 2; ch++) {
 		int source = UA_MKII_MICLINE1 + ch, pad = UA_MKII_MICPAD1 + ch;
 
@@ -1358,6 +1405,9 @@ static void desktop_relays(void)
 		REJECT_PAD(rb[0] |= BIT(9));
 		REJECT_PAD(rb[0] |= BIT(24));
 		REJECT_PAD(rb[0] |= BIT(26));
+		REJECT_PAD(rb[0] &= ~BIT(27); rb[3] |= BIT(29));
+		REJECT_PAD(rb[0] &= ~BIT(27); rb[2] |= 1);
+		REJECT_PAD(rb[0] &= ~BIT(27); rb[2] |= BIT(8));
 		REJECT_PAD(rb[2] = 0);
 		REJECT_PAD(rb[2] |= 1);
 		REJECT_PAD(rb[2] |= BIT(8));

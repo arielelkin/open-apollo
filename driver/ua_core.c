@@ -123,7 +123,7 @@ bool ua_mkii_desktop(void)
 
 MODULE_INFO(mkii_relay_profile, "1");
 
-static bool ua_mkii_relay_profile(void)
+bool ua_mkii_relay_profile(void)
 {
 	return ua_mkii_desktop() && mkii_preamp_edits && mkii_source_switch &&
 		mkii_mic_controls && !mkii_mic_gain;

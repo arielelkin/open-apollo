@@ -96,7 +96,10 @@ def valid_focus(values):
 
 def _desktop_sources(values):
     """A relay can only move with both outputs parked and the other input on LINE."""
-    if (values["front_panel_focus"] != "monitor" or values["monitor_mute"] is not True
+    focus = values["front_panel_focus"]
+    if focus != "monitor" and not (focus == "unset" and values.get("relay_preamp_focus") is True):
+        return ()
+    if (values["monitor_mute"] is not True
             or values["monitor_level_raw"] != 0 or values["hp1_level_raw"] != 0
             or values["monitor_dim"] is not False or values["monitor_mono"] is not False
             or type(values["altmon_selection"]) is not int or values["altmon_selection"] != 0

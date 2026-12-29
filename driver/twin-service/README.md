@@ -132,11 +132,14 @@ The four MIC/LINE and PAD writes require a native 48 kHz start. After an idle
 clock conversion they remain unavailable for that session. Gain, low cut,
 polarity and LINK remain available under the preamp edit conditions above.
 
-To switch source or PAD, select MON and mute it at minimum, turn HP down to
+To switch source or PAD, mute MON at minimum, turn HP down to
 minimum and switch off both direct monitor sends and both 48 V supplies.
 Keep both inputs unlinked and free of plug-in ownership, leave Hi-Z empty
 and switch off DIM, MONO, ALT and talkback. Set both gains between 10 and
-47 dB and leave the other input on rear LINE.
+47 dB and leave the other input on rear LINE. Use MON selection for the
+hardware-verified path. Drivers advertising `relay_focus monitor input1 input2`
+also accept either PREAMP selection in this profile. That path has only
+been tested in software. Leave the knob and buttons untouched until confirmation.
 
 On one Twin MkII DUO at native 48 kHz, the CLI verified MIC/LINE and
 PAD on both inputs and matched LINE linking with the earlier combined

@@ -615,7 +615,16 @@ both sends were off and both output levels stayed at minimum. This checks
 control state. Rejection of unsafe states and the converted-session
 exclusion have software coverage only.
 
-Select MON and mute it at minimum. HP must be at minimum. Both sends,
+The hardware checks above used MON selection. In the combined desktop
+profile, a single `relay_focus monitor input1 input2` row in `mixer_state`
+indicates support for either PREAMP selection. The row describes the
+profile. The clock and panel checks still determine availability. This
+extension has software coverage only. The operation addresses the input
+named by the client. Leave the knob and buttons untouched until confirmation.
+Older drivers and the source-only and bench profiles require MON selection.
+HP selection is excluded.
+
+Mute MON at minimum and set HP to minimum. Both sends,
 DIM, MONO, ALT, talkback, Hi-Z, link and both stored 48V flags must be
 off. Both preamps must be unowned, with gains from 10 to 47 dB and the
 other input on LINE. In mode 3 the driver rechecks these conditions on

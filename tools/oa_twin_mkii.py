@@ -227,13 +227,13 @@ def check_panel_route(tree, layout, op, channel, line_max, focus, names):
 
 
 def desktop_source_state(tree, layout, channel):
-    """Validate all fixed relay conditions and retain the other input settings."""
+    """Validate the relay conditions and retain the selector and input settings."""
     focus = readback(tree, "/devices/0/FrontPanelFocus")
     alt = readback(tree, "/devices/0/AltMonSelection")
-    if focus != "monitor" or type(alt) is not int or alt != 0:
-        raise ValueError("select MON with ALT off for a source change")
+    if focus not in ("monitor", "input1", "input2") or type(alt) is not int or alt != 0:
+        raise ValueError("select MON or either preamp with ALT off for a relay change")
     settings = check_panel_route(tree, layout, "source", channel, {}, focus, ())
-    return readback(tree, PAIR[channel - 1] + "/IOType"), settings
+    return focus, readback(tree, PAIR[channel - 1] + "/IOType"), settings
 
 
 def desktop_snapshot(conn, args, tag, *, layout, source):
@@ -426,7 +426,7 @@ def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
             before = desktop_snapshot(conn, args, 2, layout=layout, source=True)
             if before != tree:
                 raise ValueError("panel or source grant changed")
-            original, settings = desktop_source_state(before, layout, args.input)
+            focus, original, settings = desktop_source_state(before, layout, args.input)
             if guarded_pad:
                 if original != "Mic":
                     raise ValueError("expected a MIC input")
@@ -450,7 +450,8 @@ def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
                 raise ValueError("missing fresh grant")
             if relay:
                 expected_source = "Mic" if guarded_pad else expected
-                confirmed = (desktop_source_state(after, layout, args.input) == (expected_source, settings)
+                confirmed = (desktop_source_state(after, layout, args.input)
+                             == (focus, expected_source, settings)
                              and (not guarded_pad or f"micgain{args.input}" in keys))
             elif link:
                 confirmed = desktop_link_state(after, unlinking=unlinking) is expected
@@ -545,9 +546,11 @@ def add_controls(sub):
                                      "switch low cut (hpf) or invert polarity (phase). "
                                      "Legacy and bench sessions have additional limits. "
                                      "Desktop MIC/LINE switching and guarded MIC PAD require a source "
-                                     "grant, MON selected and muted at minimum, HP at minimum, sends, DIM, "
+                                     "grant, MON muted at minimum, HP at minimum, sends, DIM, "
                                      "MONO, ALT, talkback, Hi-Z, link and both stored 48V settings off, "
-                                     "both gains at 10 to 47 dB and the other input on LINE. "
+                                     "both gains at 10 to 47 dB and the other input on LINE. Select MON. "
+                                     "The combined profile also accepts either PREAMP with a supporting "
+                                     "driver and owner. Leave the knob and buttons alone until confirmed. "
                                      "Desktop MIC gain (10 to 65 dB) requires an unlinked MIC input with "
                                      "48V and Hi-Z off. Low cut and polarity may be granted with MIC gain "
                                      "independently of pad. Desktop link requires matched rear LINE inputs "

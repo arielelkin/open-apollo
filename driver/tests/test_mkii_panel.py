@@ -39,6 +39,7 @@ struct ua_device {
 static bool ua_mkii_panel_test = true;
 static unsigned int mkii_controls;
 static bool mkii_source_switch;
+static bool mkii_preamp_edits, mkii_mic_controls, mkii_mic_gain;
 static bool mkii_monitor_test;
 #define signal_pending(task) 0
 #define ua_mkii_hold_running(u,f) (assert(0), false)
@@ -80,6 +81,7 @@ static void ua_write(struct ua_device *u, u32 reg, u32 value) {
     bus_writes++;
 }
 ''' + csrc.extract(csrc.source('ua_core.c'), 'bool ua_mkii_desktop(') + csrc.extract(
+    csrc.source('ua_core.c'), 'bool ua_mkii_relay_profile(') + csrc.extract(
     csrc.source('ua_core.c'), 'static void ua_mixer_flush_before(') + csrc.extract(
     csrc.source('ua_core.c'), 'void ua_mixer_flush_settings(') + r'''
 static void msleep(int ms)

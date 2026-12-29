@@ -9073,6 +9073,8 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 			 * to compare a manual switch without issuing a command.
 			 */
 			if (ua_mkii_desktop()) {
+				if (ua_mkii_relay_profile())
+					snd_iprintf(buf, "relay_focus monitor input1 input2\n");
 				snd_iprintf(buf, "panel sample_ns %llu words %08x %08x %08x %08x\n",
 					    controls.sample_ns, rb[0], rb[2], rb[3], rb[6]);
 				/* Synch-in 2 is the candidate talkback meter. */

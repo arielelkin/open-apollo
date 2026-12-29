@@ -127,8 +127,11 @@ when both rear LINE inputs have matching gains, pad, low cut and polarity,
 with phantom and Hi-Z off. Unlink the pair to edit each preamp again.
 The optional [guarded relay profile](../driver/twin-service/README.md#optional-guarded-preamp-relays)
 enables **MIC**, **LINE** and MIC **PAD** when both outputs are at minimum,
-MON is selected and muted, and the [input and clock conditions](../driver/TWIN-MKII.md#micline-selection)
-are satisfied. Other controls remain independent of relay availability.
+MON is muted and the [input and clock conditions](../driver/TWIN-MKII.md#micline-selection)
+are satisfied. Select MON on older drivers. With a matching driver and
+owner the buttons can also address either strip while PREAMP 1 or 2 is
+selected. This additional selection has software coverage only.
+Leave the physical knob and buttons untouched until confirmation.
 On one Twin MkII DUO at native 48 kHz, both the CLI and the installed
 Console switched each input to MIC, toggled PAD and restored LINE.
 The CLI also reflected the link and unlink changes made in Console.

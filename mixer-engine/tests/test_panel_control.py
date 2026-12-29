@@ -41,6 +41,31 @@ def test_desktop3_source_only_when_parked_and_opted_in():
             assert change.expected(panel) is None
 
 
+@pytest.mark.parametrize("selected", [0, 1])
+def test_desktop3_parked_relays_with_preamp_selected(selected):
+    panel = dict(Panel().poll()[0], monitor_level_raw=0, monitor_mute=True, hp1_level_raw=0,
+                 front_panel_focus="unset", front_panel_input=selected, preamp_1_micline=False)
+    guarded = dict(source_switch=True, mic_controls=True, preamp_edits=True)
+
+    def relays(**changes):
+        options = control.desktop_options(dict(panel, **changes), **guarded)
+        return set(options).intersection(control.SOURCE_KEYS + control.PAD_KEYS)
+
+    assert not relays()
+    assert relays(front_panel_focus="monitor") == {"micline2", "micpad2"}
+    assert not relays(relay_preamp_focus=1)
+    panel["relay_preamp_focus"] = True
+    assert relays() == {"micline2", "micpad2"}
+    assert relays(preamp_1_micline=True) == set(control.SOURCE_KEYS)
+    assert not control.capabilities(panel, False)
+    assert not control.capabilities(panel, True, bench_inputs=True)
+    for bad in (dict(front_panel_focus="headphone"), dict(front_panel_focus="unknown"),
+                dict(front_panel_input=2), dict(front_panel_input=True), dict(hp1_level_raw=1),
+                dict(monitor_mute=False), dict(direct_monitor="input2"), dict(preamp_0_48v=True),
+                dict(preamp_1_gain=48), dict(preamp_0_hiz=True), dict(preamp_1_link=True)):
+        assert not relays(**bad)
+
+
 @unprivileged
 def test_desktop3_independent_source_roundtrip():
     async def run():
@@ -80,12 +105,16 @@ def test_desktop3_independent_source_roundtrip():
 
 
 @unprivileged
-@pytest.mark.parametrize("case", ["queued", "before", "after", "reverted"])
+@pytest.mark.parametrize("case", ["queued", "before", "after", "reverted", "focus", "focus_queued"])
 def test_desktop3_source_requires_exact_panel_through_confirmation(case):
     async def run():
-        async with running(runtime=True, managed=True, desktop3=True, source_switch=True) as (
-                session, source, port):
+        focus = case in ("focus", "focus_queued")
+        queued = case in ("queued", "focus_queued")
+        async with running(runtime=True, managed=True, desktop3=True, source_switch=True,
+                           preamp_edits=focus, mic_controls=focus) as (session, source, port):
             source.applied = dict(source.current, hp1_level_raw=0, hp1_level_tapered=0.)
+            if focus:
+                source.applied.update(relay_preamp_focus=True, front_panel_focus="unset", front_panel_input=1)
             session.observer.refresh_panel()
             loop = asyncio.get_running_loop()
             writes = []
@@ -93,31 +122,35 @@ def test_desktop3_source_requires_exact_panel_through_confirmation(case):
             def write(change):
                 async def simulate():
                     assert session.permitted(change)
-                    if case in ("queued", "before"):
-                        source.applied["preamp_1_gain"] = 38
+                    if queued or case == "before":
+                        field = "front_panel_input" if focus else "preamp_1_gain"
+                        old = source.applied[field]
+                        source.applied[field] = 0 if focus else 38
                         session.observer.refresh_panel()
-                        source.applied["preamp_1_gain"] = 39
+                        source.applied[field] = old
                         session.observer.refresh_panel()
                         assert not session.permitted(change)
-                    if case == "queued":
+                    if queued:
                         return
                     writes.append(change)
                     source.write(change)
                     session.observer.refresh_panel()
-                    if case in ("after", "reverted"):
-                        source.applied["preamp_0_micline" if case == "reverted" else "preamp_1_pad"] = True
+                    moves = {"after": dict(preamp_1_pad=True), "reverted": dict(preamp_0_micline=True),
+                             "focus": dict(front_panel_input=0)}
+                    if case in moves:
+                        source.applied.update(moves[case])
                         session.observer.refresh_panel()
                         source.applied.update(session.target)
                         session.observer.refresh_panel()
 
                 asyncio.run_coroutine_threadsafe(simulate(), loop).result(timeout=2)
-                if case == "queued":
+                if queued:
                     raise OSError(errno.ESTALE, "panel moved")
 
             session.write = write
             line = f"{session.nonce} micline1 0\n".encode()
             response = await request(session.path, line)
-            if case == "queued":
+            if queued:
                 assert response == b"declined " + line and not session.invalid and not writes
                 await wait(lambda: session.nonce)
                 assert await request(session.path, line) == b"declined " + line
@@ -272,6 +305,7 @@ def test_desktop3_guarded_preamp_relays():
         async with running(runtime=True, managed=True, desktop3=True, mic_controls=True,
                            source_switch=True, preamp_edits=True) as (session, source, port):
             parked = dict(source.current, hp1_level_raw=0, hp1_level_tapered=0.,
+                          relay_preamp_focus=True, front_panel_focus="unset", front_panel_input=1,
                           preamp_0_gain=22, preamp_1_gain=22, preamp_1_lowcut=False, preamp_1_phase=False)
             source.applied = parked.copy()
             session.observer.refresh_panel()

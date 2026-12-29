@@ -95,7 +95,10 @@ With [guarded preamp relays](../driver/twin-service/README.md#optional-guarded-p
 Console and the CLI share `input 1 source mic`, `input 1 pad on`,
 `input 1 pad off` and `input 1 source line`. Substitute `2` for input 2.
 Install matching versions of both clients, the owner and the driver.
-Both outputs must be at minimum with MON selected and muted. See the
+Both outputs must be at minimum with MON muted. The owner offers relay
+edits with either PREAMP selected only when the driver advertises this
+capability. Otherwise select MON. Leave the panel untouched until
+confirmation. See the
 [complete conditions](../driver/TWIN-MKII.md#micline-selection).
 The owner requires exact confirmation, including the other input.
 Never repeat an unconfirmed change. The driver's `mixer_state` can retain

@@ -462,9 +462,14 @@ fn hp_limit(current: u8, hp_max: Option<u8>) -> u8 {
     current.max(hp_max.unwrap_or(0).min(148).min(current.saturating_add(12)))
 }
 
-fn valid_focus(focus: &str, bench: bool) -> bool {
+fn valid_focus(focus: &str, policy: Policy, relay: bool) -> bool {
     // The observer resolves preamp selection to one of the two input names.
-    focus == "monitor" || (!bench && matches!(focus, "headphone" | "input1" | "input2"))
+    match focus {
+        "monitor" => true,
+        "input1" | "input2" => policy == Policy::Desktop || (!relay && policy == Policy::Legacy),
+        "headphone" => !relay && policy != Policy::Bench,
+        _ => false,
+    }
 }
 
 fn hp_position(bench: bool, mon: (u8, bool)) -> bool {
@@ -538,11 +543,11 @@ impl EngineMixer {
         if client.pending.is_some() && grant.policy != Policy::Desktop { return None; }
         if client.consumed.as_ref().is_some_and(|(token, _)| token == grant.token) { return None; }
         let focus = self.panel_value("/devices/0/FrontPanelFocus")?.as_str()?;
-        // Desktop source changes and dedicated MIC PAD share the parked checks with
-        // the attended path. All other desktop controls remain independent.
+        // Desktop relays on PREAMP require an explicit offer from the owner.
+        // Keep the parked output checks below and MON-only bench controls.
         let bench = grant.policy == Policy::Bench;
         let relay = matches!(kind, MicLine(_)) || grant.parked_pad;
-        if !valid_focus(focus, bench || relay) { return None; }
+        if !valid_focus(focus, grant.policy, relay) { return None; }
         let current = kind.value(self)?;
         if (grant.policy == Policy::Desktop && !relay) || matches!(kind, InputMonitoring(_) | InputMute(_)) {
             if let Gain(i) | LowCut(i) | Phase(i) | MicPad(i) = kind {
@@ -833,6 +838,10 @@ mod tests {
             assert!(capability(&parked, MicLine(i), true).is_some());
             for kind in [MicPad(i), MicLine(i)] {
                 assert!(capability(&live, kind, true).is_none());
+                let grant = capability(&parked, kind, true).unwrap();
+                // A selection change after rendering expires the hit target.
+                assert_ne!(kind.id(&grant, "input1", 0), kind.id(&grant, "input2", 0));
+                assert_ne!(kind.id(&grant, "input1", 0), kind.id(&grant, "monitor", 0));
             }
             for kind in [Gain(i), LowCut(i), Phase(i)] {
                 let grant = capability(&parked, kind, true).unwrap();
@@ -1271,13 +1280,19 @@ mod tests {
     }
 
     #[test]
-    fn only_observed_encoder_positions_are_valid_and_bench_stays_on_mon() {
-        for focus in ["monitor", "headphone", "input1", "input2"] {
-            assert!(valid_focus(focus, false));
-            assert_eq!(valid_focus(focus, true), focus == "monitor");
-        }
-        for focus in ["", "unset", "input0", "input3", "headphones", "unknown"] {
-            for bench in [true, false] { assert!(!valid_focus(focus, bench)); }
+    fn only_desktop_relays_can_keep_either_preamp_selected() {
+        for policy in [Policy::Bench, Policy::Legacy, Policy::Desktop] {
+            for relay in [true, false] {
+                assert!(valid_focus("monitor", policy, relay));
+                assert_eq!(valid_focus("headphone", policy, relay), !relay && policy != Policy::Bench);
+                for focus in ["input1", "input2"] {
+                    let allowed = if relay { policy == Policy::Desktop } else { policy != Policy::Bench };
+                    assert_eq!(valid_focus(focus, policy, relay), allowed);
+                }
+                for focus in ["", "unset", "input0", "input3", "headphones", "unknown"] {
+                    assert!(!valid_focus(focus, policy, relay));
+                }
+            }
         }
     }
 
