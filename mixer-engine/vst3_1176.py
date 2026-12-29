@@ -115,8 +115,9 @@ class ControlPort:
             raise ValueError('inactive 1176 control ticket')
         # Virtual1176 validates all five targets before the first I/O.
         # Bound the *whole* sequence, not each read and write separately.
-        # Leave one final ioctl timeout before the PCM peer's two-second limit.
-        deadline = time.monotonic() + 1.
+        # Leave the final one-second ioctl and a scheduling margin inside
+        # the PCM peer's two-second limit.
+        deadline = time.monotonic() + .85
         edited, reached = self.controls.service(fields[3:], deadline=deadline)
         sample = None
         now = time.monotonic()
@@ -131,6 +132,12 @@ class ControlPort:
             self._meter_due = now + 1 / 32
             self._stream = ticket[:2]
         response = _REPLY.pack(*ticket, int(reached), self._needle)
-        if self.sock.send(response, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL) != len(response):
+        try:
+            sent = self.sock.send(response, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+        except (BrokenPipeError, ConnectionResetError):
+            # The DSP operation already completed. Preserve its receipt for
+            # the owner even when the last PCM worker just exited.
+            return ticket, edited, reached, sample
+        if sent != len(response):
             raise RuntimeError('short 1176 control reply')
         return ticket, edited, reached, sample

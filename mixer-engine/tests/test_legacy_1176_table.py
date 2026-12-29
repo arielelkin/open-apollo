@@ -168,6 +168,18 @@ def test_control_session_port(blob, monkeypatch):
         assert struct.unpack('=5I', peer.recv(64)) == (2, 1, 2, 1, 0xffffffff)
 
 
+def test_closed_worker_cannot_erase_completed_control_or_meter(blob):
+    owner, live = controller(blob)
+    local, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with local, peer:
+        port = ControlPort(local, live)
+        peer.send(struct.pack('=8I', 1, 1, 2, 32, 0, 0, 0, 4))
+        peer.close()
+        ticket, changed, reached, reading = port.service()
+        assert ticket == (1, 1, 2) and changed == 1 and not reached
+        assert reading is not None and owner.writes == 1 and owner.reads == 27
+
+
 def test_deadline_before_write_retires_lease(blob, monkeypatch):
     owner, live = controller(blob)
     monkeypatch.setattr('time.monotonic', lambda: float(owner.reads))
