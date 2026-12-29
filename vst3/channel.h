@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
+#include "control.h"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -7,9 +8,10 @@
 namespace oa {
 
 // Linux, same host. The owner maps ALSA exclusively. A connected DAW only
-// receives a pair of SPSC queues carrying mono audio, never a device fd.
+// receives a pair of mono audio queues and normalized controls, never a device fd.
 constexpr unsigned rate = 48000;
 constexpr unsigned quantum = 256;
+constexpr unsigned maxHostFrames = 8 * quantum;
 constexpr unsigned delay = 48 * quantum;
 using Samples = std::array<float, quantum>;
 
@@ -17,6 +19,7 @@ struct Block {
     uint32_t run;
     uint32_t index;
     Samples audio;
+    ControlPoint controls;
 };
 
 struct Queue {
@@ -55,6 +58,7 @@ struct Channel {
     std::atomic<uint32_t> failed{0};
     std::atomic<uint32_t> pluginFailures{0};
     std::atomic<uint32_t> online{1};
+    ControlBank controls;
     Queue send;
     Queue reply;
 };

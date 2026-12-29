@@ -20,7 +20,15 @@
 namespace oa {
 namespace {
 constexpr int seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
-constexpr uint32_t protocol = 0x4f413102;
+constexpr uint32_t protocol = 0x4f413105;
+constexpr int backlog = 16;
+
+bool sizedAndSealed(int fd) {
+    struct stat s{};
+    const auto got = fcntl(fd, F_GET_SEALS);
+    // Some kernels add F_SEAL_EXEC to non-executable mappings.
+    return got >= 0 && (got & seals) == seals && !fstat(fd, &s) && s.st_size == sizeof(Channel);
+}
 // Normally both processes run as the desktop user. The supervised PCM
 // worker can instead run under a dedicated, unprivileged account.
 uid_t peerUid() {
@@ -83,7 +91,7 @@ int endpoint(bool server, uid_t uid, const char* name) {
         return -1;
     const auto addr = reinterpret_cast<const sockaddr*>(&a);
     const auto len = socklen_t(offsetof(sockaddr_un, sun_path) + n + 1);
-    if (server ? (::bind(s, addr, len) == 0 && ::listen(s, 1) == 0) :
+    if (server ? (::bind(s, addr, len) == 0 && ::listen(s, backlog) == 0) :
                  (::connect(s, addr, len) == 0))
         return s;
     ::close(s);
@@ -154,10 +162,8 @@ bool Connection::connect() {
     socket = endpoint(false, uid, name);
     pollfd ready{socket, POLLIN, 0};
     int fd = -1;
-    struct stat s{};
     if (socket >= 0 && local(socket, uid) && poll(&ready, 1, 200) == 1 &&
-        transfer(socket, fd, false) && !fstat(fd, &s) &&
-        s.st_size == sizeof(Channel) && fcntl(fd, F_GET_SEALS) == seals)
+        transfer(socket, fd, false) && sizedAndSealed(fd))
         audio = map(fd);
     simulation = audio && name && !std::strncmp(name, "test-", 5);
     if (fd >= 0)
@@ -168,14 +174,20 @@ bool Connection::connect() {
 }
 
 bool Connection::offer(int listener) {
-    int peer = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
-    if (peer < 0)
+    if (audio)
         return false;
-    if (audio || !local(peer, peerUid())) {
-        ::close(peer);
-        return false;
+    // A project may have closed while its connection waited behind
+    // the previous project. Skip stale entries before creating a ring.
+    for (int i = 0; i < backlog; ++i) {
+        socket = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        if (socket < 0)
+            return false;
+        if (!gone() && local(socket, peerUid()))
+            break;
+        close();
     }
-    socket = peer;
+    if (socket < 0)
+        return false;
     int fd = memfd_create("open-apollo-insert", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (fd >= 0 && !ftruncate(fd, sizeof(Channel)) && !fcntl(fd, F_ADD_SEALS, seals)) {
         if (auto* ptr = map(fd)) {

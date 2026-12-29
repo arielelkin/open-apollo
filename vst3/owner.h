@@ -6,13 +6,15 @@
 
 namespace oa {
 
-// The connection carries audio only. It cannot change the active chain,
+// The connection carries audio and knobs. It cannot change the active chain,
 // start a DSP, select a physical output or issue a driver command.
 struct Owner {
     int listener;
     Connection client;
     Route route;
-    uint64_t periods = 0, faults = 0, connections = 0;
+    const bool controlled;
+    uint64_t periods = 0, faults = 0, connections = 0, drains = 0;
+    uint64_t presetMisses = 0;
 
     uint64_t pastFailures = 0;
     uint64_t pluginFailures() const {
@@ -20,7 +22,8 @@ struct Owner {
             client.audio->pluginFailures.load(std::memory_order_acquire) : 0);
     }
 
-    explicit Owner(unsigned lag) : listener(listenForProcessor()), route(lag) {}
+    explicit Owner(unsigned lag, bool controls = false)
+        : listener(listenForProcessor()), route(lag), controlled(controls) {}
     void drop() {
         // A processor observing our orderly shutdown can itself interrupt.
         // Count only failures reported before we notify it.
@@ -38,20 +41,31 @@ struct Owner {
     void exchange(const Samples& in, Samples& out) {
         if (client.audio && client.gone())
             drop();
-        if (client.offer(listener))
+        // A new connection can wait in the listener while the previous
+        // project is closing. Never accept and reject it on a stale poll.
+        if (!client.audio && client.offer(listener)) {
             ++connections;
+            client.audio->controls.enabled.store(controlled);
+        }
         if (!client.audio) {
             out.fill(0);
             return;
         }
         int result = route.cycle(*client.audio, in, out);
-        if (result > 0 && ++periods % 938 == 0) // about five seconds at 48 kHz
+        if (result == Route::exchanged && ++periods % 938 == 0) // about five seconds at 48 kHz
             std::fprintf(stderr, "QUEUE periods=%llu send_blocks=%u\n",
                          static_cast<unsigned long long>(periods), client.audio->send.size());
         if (result < 0)
             ++faults;
+        if (result == Route::drained)
+            ++drains;
+        if (result == Route::presetLate)
+            ++presetMisses;
     }
     void summary() const {
+        std::fprintf(stderr, "DRAINS %llu\n", static_cast<unsigned long long>(drains));
+        if (presetMisses)
+            std::fprintf(stderr, "PRESET_MISSES %llu\n", static_cast<unsigned long long>(presetMisses));
         std::fprintf(stderr, "connections=%llu periods=%llu faults=%llu plugin_failures=%llu\n",
                      static_cast<unsigned long long>(connections),
                      static_cast<unsigned long long>(periods),

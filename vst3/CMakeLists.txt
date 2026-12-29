@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 cmake_minimum_required(VERSION 3.25)
-project(OpenApollo1176 VERSION 0.2.0 LANGUAGES C CXX)
+project(OpenApollo1176 VERSION 0.3.0 LANGUAGES C CXX)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "The insert uses the Linux audio owner")
@@ -41,6 +41,32 @@ smtg_add_vst3plugin(OpenApollo1176 plugin.cpp)
 target_link_libraries(OpenApollo1176 PRIVATE oa_channel sdk)
 smtg_target_add_plugin_resources(OpenApollo1176 RESOURCES VST3-SDK-LICENSE.txt)
 
+option(OPEN_APOLLO_EDITOR "Build the shared Console panel as an X11 VST3 editor" ON)
+if(OPEN_APOLLO_EDITOR)
+    set(panel "${CMAKE_CURRENT_SOURCE_DIR}/../console-rs")
+    set(OA_PANEL_ARCHIVE "" CACHE FILEPATH "Optional prebuilt liblegacy_panel_ffi.a")
+    if(NOT OA_PANEL_ARCHIVE)
+        find_program(CARGO cargo REQUIRED)
+        set(OA_PANEL_ARCHIVE "${CMAKE_BINARY_DIR}/cargo/release/liblegacy_panel_ffi.a")
+        add_custom_target(oa_panel
+            COMMAND "${CARGO}" build --locked --release -p legacy-panel-ffi
+                    --target-dir "${CMAKE_BINARY_DIR}/cargo"
+            WORKING_DIRECTORY "${panel}" BYPRODUCTS "${OA_PANEL_ARCHIVE}" VERBATIM)
+        add_dependencies(OpenApollo1176 oa_panel)
+    endif()
+    find_path(CAIRO_INCLUDE cairo-xcb.h PATH_SUFFIXES cairo REQUIRED)
+    find_path(XCB_INCLUDE xcb/xcb.h REQUIRED)
+    find_library(CAIRO_LIBRARY cairo REQUIRED)
+    find_library(XCB_LIBRARY xcb REQUIRED)
+    target_compile_definitions(OpenApollo1176 PRIVATE OA_EDITOR=1)
+    target_sources(OpenApollo1176 PRIVATE editor.cpp)
+    target_include_directories(OpenApollo1176 PRIVATE "${panel}/crates/legacy-panel-ffi"
+        "${CAIRO_INCLUDE}" "${XCB_INCLUDE}")
+    target_link_libraries(OpenApollo1176 PRIVATE "${OA_PANEL_ARCHIVE}" "${CAIRO_LIBRARY}"
+        "${XCB_LIBRARY}" ${CMAKE_DL_LIBS})
+    target_link_options(OpenApollo1176 PRIVATE "LINKER:--exclude-libs,liblegacy_panel_ffi.a")
+endif()
+
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(ASOUND REQUIRED IMPORTED_TARGET alsa)
 set(audio "${CMAKE_CURRENT_SOURCE_DIR}/../mixer-engine/audio")
@@ -57,4 +83,14 @@ if(BUILD_TESTING)
     target_compile_options(oa-insert-test PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(oa-insert-test PRIVATE oa_channel)
     add_test(NAME sample-positions COMMAND oa-insert-test)
+
+    add_executable(oa-processor-test tests/processor.cpp
+        "${VST3_SDK_ROOT}/public.sdk/source/common/memorystream.cpp"
+        "${VST3_SDK_ROOT}/public.sdk/source/vst/hosting/module_linux.cpp")
+    target_compile_features(oa-processor-test PRIVATE cxx_std_17)
+    target_link_libraries(oa-processor-test PRIVATE sdk_hosting ${CMAKE_DL_LIBS})
+    add_dependencies(oa-processor-test OpenApollo1176)
+    get_target_property(bundle OpenApollo1176 SMTG_PLUGIN_PACKAGE_PATH)
+    add_test(NAME processor-state COMMAND oa-processor-test "${bundle}")
+    set_tests_properties(processor-state PROPERTIES ENVIRONMENT "OPEN_APOLLO_1176_PEER_UID=invalid")
 endif()

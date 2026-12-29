@@ -15,7 +15,8 @@ struct Levels {
     bool bypass = false;
 };
 
-enum Status { disconnected, filling, live, interrupted, realtimeOnly, need48k, simulation, count };
+enum Status { disconnected, filling, live, interrupted, realtimeOnly, need48k, simulation,
+              oversized, presetMiss, count };
 
 class Insert {
     struct Frame {
@@ -24,6 +25,7 @@ class Insert {
     };
     std::array<Frame, delay> history{};
     Block sending{}, returned{};
+    ControlPoint current{1, {}};
     uint64_t frame = 0;
     uint32_t run = 0;
     Channel* link = nullptr;
@@ -50,6 +52,25 @@ class Insert {
     }
 
 public:
+    void setKnob(unsigned k, uint32_t value) {
+        if (current.positions[k] == value)
+            return;
+        current.positions[k] = value;
+        if (++current.revision == 0)
+            ++current.revision;
+    }
+    uint32_t revision() const { return current.revision; }
+    void checkHostBlock(unsigned frames) {
+        // Eight 256-frame periods leave four periods of jitter margin in
+        // the 12-block startup queue. Preserve the delayed dry contribution.
+        if (frames > maxHostFrames && link) {
+            if (status == live)
+                link->pluginFailures.fetch_add(1, std::memory_order_release);
+            link->run.store(0, std::memory_order_release);
+            link = nullptr;
+            status = oversized;
+        }
+    }
     void stop() {
         if (link)
             link->run.store(0, std::memory_order_release);
@@ -78,19 +99,27 @@ public:
         if (!std::isfinite(x))
             x = 0;
         const auto i = frame % quantum;
-        if (link && !i) {
-            if (!link->online.load(std::memory_order_acquire) ||
-                link->failed.load(std::memory_order_acquire) == run)
+        if (link && !i && status != presetMiss) {
+            sending.controls = current;
+            // The owner publishes the cause before failed. Observe that
+            // flag first to distinguish a late preset from a PCM fault.
+            const bool lost = link->failed.load(std::memory_order_acquire) == run;
+            if (lost && link->controls.missedRun.load() == run) {
+                // Keep the connection alive so the pending preset can
+                // settle. Refuse all wet audio until the next start.
+                status = presetMiss;
+            } else if (lost || !link->online.load(std::memory_order_acquire))
                 fail();
             else if (frame >= delay)
                 receive();
         }
         auto& pending = history[frame % delay];
+        const bool active = link && status != presetMiss;
         const float y = frame < delay ? 0.f :
-            pending.dry + (link ? pending.wet * returned.audio[i] : 0.f);
+            pending.dry + (active ? pending.wet * returned.audio[i] : 0.f);
         const float mix = levels.bypass ? 0.f : levels.mix;
         pending = {x * (1.f - mix), levels.receive * mix};
-        if (link) {
+        if (active) {
             sending.audio[i] = std::clamp(x * levels.send, -1.f, 1.f);
             if (i == quantum - 1) {
                 sending.run = run;

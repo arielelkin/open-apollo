@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "insert.h"
+#include "parameters.h"
 #include "base/source/fstreamer.h"
+#include "pluginterfaces/base/ustring.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
 #include "public.sdk/source/main/pluginfactory.h"
 #include "public.sdk/source/vst/vstaudioeffect.h"
 #include "public.sdk/source/vst/vsteditcontroller.h"
+#include <cstring>
 
 namespace oa {
 using namespace Steinberg;
@@ -15,32 +18,51 @@ static const FUID controllerId(0x608F6773, 0x17E346A1, 0xACBC85EE, 0x504DDD89);
 
 // Persist normalized controls only. DSP handles and authorization belong
 // to the external owner and never become part of a project.
-enum : ParamID { bypass, sendTrim, returnTrim, mix, status };
-using Settings = std::array<double, status>;
-constexpr Settings defaults = {0., 1., 0.75, 1.};
-constexpr int32 version = 1;
 static bool readSettings(IBStream* stream, Settings& state) {
     if (!stream)
         return false;
     IBStreamer reader(stream, kLittleEndian);
     int32 v;
-    if (!reader.readInt32(v) || v != version)
+    if (!reader.readInt32(v) || (v != 1 && v != version))
         return false;
-    for (auto& s : state)
+    state = defaults;
+    if (v == 1) {
+        // The original owner used the driven preset for the fixed insert.
+        state[drive] = .875;
+        state[outputLevel] = .25;
+    }
+    for (auto id : writable) {
+        if (v == 1 && id >= drive)
+            break;
+        double s;
         if (!reader.readDouble(s) || !std::isfinite(s) || s < 0 || s > 1)
             return false;
+        state[id] = normalized(id, s);
+    }
     return true;
 }
+
+#if OA_EDITOR
+IPlugView* makePanel(EditController*);
+#endif
 
 class Controls final : public EditController {
 public:
     static FUnknown* make(void*) { return static_cast<IEditController*>(new Controls); }
+#if OA_EDITOR
+    IPlugView* PLUGIN_API createView(FIDString name) override {
+        return name && std::strcmp(name, ViewType::kEditor) == 0 ? makePanel(this) : nullptr;
+    }
+#endif
     tresult PLUGIN_API initialize(FUnknown* context) override {
         auto result = EditController::initialize(context);
         if (result != kResultOk)
             return result;
-        parameters.addParameter(STR16("Bypass"), nullptr, 1, 0.,
-                                ParameterInfo::kCanAutomate | ParameterInfo::kIsBypass, bypass);
+        auto* button = new StringListParameter(STR16("Bypass"), bypass, nullptr,
+                                ParameterInfo::kCanAutomate | ParameterInfo::kIsBypass);
+        button->appendString(STR16("Off"));
+        button->appendString(STR16("On"));
+        parameters.addParameter(button);
         parameters.addParameter(new RangeParameter(STR16("Send"), sendTrim, STR16("dB"), -48, 0, 0));
         parameters.addParameter(new RangeParameter(STR16("Return"), returnTrim, STR16("dB"), -36, 12, 0));
         parameters.addParameter(new RangeParameter(STR16("Mix"), mix, STR16("%"), 0, 100, 100));
@@ -48,16 +70,62 @@ public:
                                                  ParameterInfo::kIsReadOnly | ParameterInfo::kIsList);
         for (auto* name : {STR16("Disconnected"), STR16("Buffering"), STR16("Connected"),
                            STR16("Interrupted"), STR16("Realtime only"), STR16("48 kHz required"),
-                           STR16("Simulation")})
+                           STR16("Simulation"), STR16("Use at most 2048 frames"),
+                           STR16("Preset too late")})
             activity->appendString(name);
         parameters.addParameter(activity);
+        auto knob = [&](const TChar* name, ParamID id, double lo, double hi) {
+            auto* p = new RangeParameter(name, id, nullptr, lo, hi, lo + (hi - lo) * defaults[id]);
+            p->setPrecision(2);
+            parameters.addParameter(p);
+        };
+        knob(STR16("Input"), drive, -48, 0);
+        knob(STR16("Output"), outputLevel, -48, 0);
+        knob(STR16("Attack"), attack, 1, 7);
+        knob(STR16("Release"), releaseTime, 1, 7);
+        auto* choices = new StringListParameter(STR16("Ratio"), ratio, nullptr,
+                                ParameterInfo::kCanAutomate | ParameterInfo::kIsList);
+        for (auto* name : {STR16("4:1"), STR16("8:1"), STR16("12:1"), STR16("20:1"), STR16("ALL")})
+            choices->appendString(name);
+        parameters.addParameter(choices);
+        parameters.addParameter(STR16("Gain Reduction"), nullptr, 0, 0.,
+                                ParameterInfo::kIsReadOnly, reduction);
+        auto* sync = new StringListParameter(STR16("Controls"), synchronization, nullptr,
+                                ParameterInfo::kIsReadOnly | ParameterInfo::kIsList);
+        for (auto* name : {STR16("Unavailable"), STR16("Fixed preset"), STR16("Applying"),
+                           STR16("Synced")})
+            sync->appendString(name);
+        parameters.addParameter(sync);
         return kResultOk;
+    }
+    tresult PLUGIN_API notify(IMessage* message) override {
+        if (message && message->getMessageID() && !std::strcmp(message->getMessageID(), "inactive")) {
+            for (auto id : {status, reduction, synchronization})
+                setParamNormalized(id, 0.);
+            return kResultOk;
+        }
+        return EditController::notify(message);
+    }
+    tresult PLUGIN_API getParamStringByValue(ParamID id, ParamValue x, String128 text) override {
+        if ((id == drive || id == outputLevel) && x == 0. && text) {
+            UString(text, 128).fromAscii("-Inf");
+            return kResultOk;
+        }
+        return EditController::getParamStringByValue(id, x, text);
+    }
+    tresult PLUGIN_API getParamValueByString(ParamID id, TChar* text, ParamValue& x) override {
+        if ((id == drive || id == outputLevel) && text &&
+            text[0] == '-' && text[1] == 'I' && text[2] == 'n' && text[3] == 'f' && !text[4]) {
+            x = 0.;
+            return kResultOk;
+        }
+        return EditController::getParamValueByString(id, text, x);
     }
     tresult PLUGIN_API setComponentState(IBStream* stream) override {
         Settings state;
         if (!readSettings(stream, state))
             return kResultFalse;
-        for (ParamID id = 0; id < state.size(); ++id)
+        for (auto id : writable)
             setParamNormalized(id, state[id]);
         return kResultOk;
     }
@@ -81,13 +149,14 @@ class Processor final : public AudioEffect {
     Insert insert;
     Levels levels; // Only the processing thread updates the derived gains.
     std::atomic<bool> restore{false};
-    std::array<std::atomic<double>, status> settings{};
+    std::array<std::atomic<double>, reduction> settings{};
     static_assert(std::atomic<double>::is_always_lock_free);
     bool started = false;
-    Status announced = count;
+    bool offline = false;
+    std::array<double, 3> announced{{-1., -1., -1.}};
 
-    void change(ParamID id, double normalized) {
-        double x = std::clamp(normalized, 0., 1.);
+    void change(ParamID id, double value) {
+        double x = normalized(id, value);
         settings[id].store(x, std::memory_order_relaxed);
         setLevel(id, x);
     }
@@ -100,17 +169,48 @@ class Processor final : public AudioEffect {
             levels.receive = float(std::pow(10., (48 * x - 36) / 20));
         else if (id == sendTrim)
             levels.send = float(std::pow(10., (48 * x - 48) / 20));
+        else if (id >= drive && id <= ratio) {
+            auto k = id - drive;
+            insert.setKnob(k, uint32_t(std::lround(x * maxima[k])));
+        }
     }
     void stop() {
         insert.stop();
         started = false;
-        announced = count;
+        announced.fill(-1.);
+    }
+    void report(IParameterChanges* dest) {
+        if (!dest)
+            return;
+        auto notify = [&](int slot, ParamID id, double value) {
+            if (announced[slot] == value)
+                return;
+            int32 index = 0;
+            auto* q = dest->addParameterData(id, index);
+            if (q && q->addPoint(0, value, index) == kResultOk)
+                announced[slot] = value;
+        };
+        Status shown = endpoint.simulation && insert.state() == live ? simulation : insert.state();
+        ControlState controls = unavailable;
+        uint32_t needle = noNeedle;
+        if (endpoint.audio && (shown == live || shown == simulation || shown == filling)) {
+            auto& bank = endpoint.audio->controls;
+            controls = fixedPreset;
+            if (bank.enabled.load()) {
+                controls = bank.confirmed.load() == insert.revision() && shown != filling ? applied : pending;
+                needle = bank.needle.load();
+            }
+        }
+        notify(0, status, double(shown) / (count - 1));
+        // The panel calibration reserves zero for a missing reading.
+        notify(1, reduction, needle <= needleScale ? double(needle) / needleScale : 0.);
+        notify(2, synchronization, double(controls) / (controlStateCount - 1));
     }
 
 public:
     Processor() {
         setControllerClass(controllerId);
-        for (ParamID id = 0; id < defaults.size(); ++id)
+        for (auto id : writable)
             change(id, defaults[id]);
     }
     static FUnknown* make(void*) { return static_cast<IAudioProcessor*>(new Processor); }
@@ -133,6 +233,8 @@ public:
     tresult PLUGIN_API setActive(TBool active) override {
         stop();
         endpoint.close();
+        if (!active && getPeer())
+            sendMessageID("inactive");
         if (active && processSetup.sampleRate == rate && processSetup.processMode != kOffline)
             endpoint.connect();
         return AudioEffect::setActive(active);
@@ -145,7 +247,7 @@ public:
         Settings state;
         if (!readSettings(stream, state))
             return kResultFalse;
-        for (ParamID id = 0; id < state.size(); ++id)
+        for (auto id : writable)
             settings[id].store(state[id], std::memory_order_relaxed);
         restore.store(true, std::memory_order_release);
         return kResultOk;
@@ -156,21 +258,21 @@ public:
         IBStreamer writer(stream, kLittleEndian);
         if (!writer.writeInt32(version))
             return kResultFalse;
-        for (auto& s : settings)
-            if (!writer.writeDouble(s.load(std::memory_order_relaxed)))
+        for (auto id : writable)
+            if (!writer.writeDouble(settings[id].load(std::memory_order_relaxed)))
                 return kResultFalse;
         return kResultOk;
     }
 
     tresult PLUGIN_API process(ProcessData& data) override {
         if (restore.exchange(false, std::memory_order_acquire))
-            for (ParamID id = 0; id < settings.size(); ++id)
+            for (auto id : writable)
                 setLevel(id, settings[id].load(std::memory_order_relaxed));
-        std::array<Events, status> changes{};
+        std::array<Events, reduction> changes{};
         auto* params = data.inputParameterChanges;
         for (int32 i = 0; params && i < params->getParameterCount(); ++i) {
             auto* queue = params->getParameterData(i);
-            if (queue && queue->getParameterId() < status) {
+            if (queue && queue->getParameterId() < reduction && queue->getParameterId() != status) {
                 auto& e = changes[queue->getParameterId()];
                 e.queue = queue;
                 e.advance();
@@ -185,6 +287,11 @@ public:
                 }
             }
         };
+        const bool offlineNow = data.processMode == kOffline || processSetup.processMode == kOffline;
+        if (offlineNow != offline) {
+            stop();
+            offline = offlineNow;
+        }
         if (data.numSamples == 0 || !data.numInputs || !data.numOutputs) {
             apply(INT32_MAX);
             return kResultOk;
@@ -198,12 +305,13 @@ public:
         if (!started) {
             if (processSetup.sampleRate != rate)
                 insert.start(nullptr, need48k);
-            else if (data.processMode == kOffline || processSetup.processMode == kOffline)
+            else if (offline)
                 insert.start(nullptr, realtimeOnly);
             else
                 insert.start(endpoint.audio);
             started = true;
         }
+        insert.checkHostBlock(unsigned(data.numSamples));
         auto* input = data.inputs[0].channelBuffers32[0];
         auto* output = data.outputs[0].channelBuffers32[0];
         const bool quiet = data.inputs[0].silenceFlags & 1;
@@ -213,17 +321,12 @@ public:
             output[i] = insert.sample(quiet ? 0.f : input[i], levels);
             silent &= output[i] == 0.f;
         }
+        // Ardour 8.4 sends its cycle-end point at numSamples and can
+        // suppress the duplicate at offset zero on the following call.
+        // Carry it forward without changing the last sample of this block.
+        apply(data.numSamples);
         data.outputs[0].silenceFlags = silent ? 1 : 0;
-        Status shown = endpoint.simulation && insert.state() == live ? simulation : insert.state();
-        if (auto* dest = data.outputParameterChanges; dest && announced != shown) {
-            int32 index = 0;
-            const ParamID id = status;
-            if (auto* queue = dest->addParameterData(id, index)) {
-                auto value = double(shown) / (count - 1);
-                if (queue->addPoint(0, value, index) == kResultOk)
-                    announced = shown;
-            }
-        }
+        report(data.outputParameterChanges);
         return kResultOk;
     }
 };
@@ -232,8 +335,8 @@ public:
 BEGIN_FACTORY_DEF("Open Apollo", "https://github.com/rolotrealanis98/open-apollo", "")
 DEF_CLASS2(INLINE_UID_FROM_FUID(oa::effectId), Steinberg::PClassInfo::kManyInstances,
            kVstAudioEffectClass, "Open Apollo 1176LN", 0, "Fx|Dynamics|Mono",
-           "0.2.0", kVstVersionString, oa::Processor::make)
+           "0.3.0", kVstVersionString, oa::Processor::make)
 DEF_CLASS2(INLINE_UID_FROM_FUID(oa::controllerId), Steinberg::PClassInfo::kManyInstances,
            kVstComponentControllerClass, "Open Apollo 1176LN Controller", 0, "",
-           "0.2.0", kVstVersionString, oa::Controls::make)
+           "0.3.0", kVstVersionString, oa::Controls::make)
 END_FACTORY

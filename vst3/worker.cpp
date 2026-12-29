@@ -2,10 +2,12 @@
 // Unprivileged PCM half of one already-authorized Virtual 1 insert.
 // The device owner controls the lease, the setting and the stop order.
 #include "calibration.h"
+#include "control_port.h"
 #include "owner.h"
 #include "virtual_pcm.h"
 
 #include <cerrno>
+#include <charconv>
 #include <csignal>
 #include <cstring>
 #include <filesystem>
@@ -43,12 +45,13 @@ struct Session {
     bool serve;
     Calibration cal;
     std::optional<Owner> owner;
+    ControlPort controls;
     uint64_t frame = 0;
     std::vector<int32_t> recording;
     std::array<int32_t, 48> sine{};
     float monitorPeak = 0;
 
-    explicit Session(bool running) : serve(running),
+    Session(bool running, int fd) : serve(running), controls(fd),
         recording((serve ? Calibration::frames : probeFrames) * channels) {
         // The probe runs only on an explicitly isolated channel.
         for (unsigned i = 0; i < sine.size(); ++i)
@@ -74,7 +77,7 @@ struct Session {
             if (!lag)
                 return -ENODATA;
             if (serve) {
-                owner.emplace(lag);
+                owner.emplace(lag, controls.enabled());
                 if (owner->listener < 0)
                     return -EADDRINUSE;
                 std::fprintf(stderr, "READY\n");
@@ -105,6 +108,9 @@ struct Session {
             owner->exchange(in, out);
             if (owner->faults || owner->pluginFailures())
                 return -EPIPE;
+            if (!controls.tick(owner->client.audio, uint32_t(owner->connections),
+                               owner->route.playing(), owner->route.target()))
+                return -EPROTO;
             for (unsigned i = 0; i < quantum; ++i)
                 send[i] = fixed(out[i]);
         }
@@ -115,13 +121,23 @@ struct Session {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3 || (std::strcmp(argv[1], "--probe") && std::strcmp(argv[1], "--serve")) ||
+    int fd = -1;
+    if (argc == 4 && !std::strcmp(argv[1], "--serve")) {
+        auto* end = argv[3] + std::strlen(argv[3]);
+        auto result = std::from_chars(argv[3], end, fd);
+        int type = 0;
+        socklen_t len = sizeof(type);
+        if (result.ec != std::errc{} || result.ptr != end || fd < 3 ||
+            getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_SEQPACKET)
+            return 2;
+    }
+    if ((argc != 3 && fd < 3) || (std::strcmp(argv[1], "--probe") && std::strcmp(argv[1], "--serve")) ||
         getuid() != geteuid() || !getuid() || !isolated(argv[2])) {
         std::fprintf(stderr, "Requires the isolated Virtual 1 profile and --probe|--serve CARD_NUMBER\n");
         return 2;
     }
     std::signal(SIGPIPE, SIG_IGN);
-    Session session(std::strcmp(argv[1], "--serve") == 0);
+    Session session(std::strcmp(argv[1], "--serve") == 0, fd);
     const auto device = std::string("hw:") + argv[2] + ",0";
     int code = oa_virtual_run(device.c_str(), &session, [](void* p, const int32_t* in, int32_t* send) {
         return static_cast<Session*>(p)->period(in, send);
