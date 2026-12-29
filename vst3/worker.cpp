@@ -38,7 +38,7 @@ bool isolated(const std::string& card) {
         return std::getline(std::ifstream(module / "parameters" / name), text) && text == expected;
     };
     return parameter("mkii_insert_virtual", "Y") && parameter("mkii_insert_record", "Y") &&
-           parameter("mkii_insert_render_id", "2054");
+           parameter("mkii_insert_render_id", "2054") && parameter("input_strips_mask", "0");
 }
 
 struct Session {

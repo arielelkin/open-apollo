@@ -33,6 +33,10 @@ class ControlPort {
 public:
     explicit ControlPort(int socket = -1) : fd(socket) {}
     bool enabled() const { return fd >= 0; }
+    void disconnect() {
+        if (enabled())
+            shutdown(fd, SHUT_RDWR);
+    }
     // Called by the PCM helper, never from the VST process callback.
     // The supervisor applies at most one edit per request. While busy,
     // new host targets replace previous ones as the audio is delivered.

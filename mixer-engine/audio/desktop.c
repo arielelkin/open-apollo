@@ -58,7 +58,7 @@ struct desktop {
     uint64_t last_capture, missed_at;
     unsigned requested, available;
     char detail[160];
-    unsigned preroll;
+    unsigned preroll, playback_lead;
     bool closed;
 };
 
@@ -287,19 +287,20 @@ static struct pw_stream *endpoint(struct desktop *d, struct pw_loop *loop, bool 
 
 /* During negotiation the adapter can replace an initial latency pod.
  * Publish after the stereo links exist, when the owner opens the gate. */
-static bool advertise(struct pw_stream *s, bool source)
+static bool advertise(struct desktop *d, bool source)
 {
     uint8_t space[512];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(space, sizeof(space));
     /* LINE needs a full request in hand. MON includes the ALSA lead.
      * Both keep a reserve plus, on average, half a PCM period of skew. */
     unsigned frames = DESKTOP_FRAMES / 2 +
-                      (source ? LINE_PAD + DESKTOP_QUANTUM : MON_PAD + PLAYBACK_LEAD);
+                      (source ? LINE_PAD + DESKTOP_QUANTUM : MON_PAD + d->playback_lead);
     uint64_t ns = (frames * 1000000000ULL + RATE - 1) / RATE;
     struct spa_latency_info latency = SPA_LATENCY_INFO(
         source ? SPA_DIRECTION_OUTPUT : SPA_DIRECTION_INPUT,
         .min_ns = ns, .max_ns = ns);
     const struct spa_pod *params[] = {spa_latency_build(&b, SPA_PARAM_Latency, &latency)};
+    struct pw_stream *s = source ? d->line.stream : d->monitor.stream;
     return params[0] && pw_stream_update_params(s, params, 1) >= 0;
 }
 
@@ -324,7 +325,7 @@ static void owner_ready(void *data, int fd, uint32_t mask)
             d->error = "desktop streams not running at activation";
             return;
         }
-        if (!advertise(d->line.stream, true) || !advertise(d->monitor.stream, false)) {
+        if (!advertise(d, true) || !advertise(d, false)) {
             d->error = "cannot publish desktop latency";
             return;
         }
@@ -342,6 +343,7 @@ struct desktop *desktop_open(struct pw_loop *loop, int owner, struct spa_source 
 {
     static struct desktop d;
     d.loop = loop;
+    d.playback_lead = PLAYBACK_LEAD;
     d.data_ready = data_ready;
     /* The ring starts zeroed. No PCM pull can consume this reserve
      * until the first complete MON block has been published. */
@@ -367,6 +369,15 @@ static const char *status(struct desktop *d)
              error, d->requested, d->available, (unsigned long long)d->missed_at,
              (unsigned long long)d->last_capture);
     return d->detail;
+}
+
+bool desktop_insert_lead(struct desktop *d, uint64_t lead)
+{
+    unsigned remaining = oa_insert_pull_lead(lead);
+    if (d->enabled || !remaining)
+        return false;
+    d->playback_lead = remaining;
+    return true;
 }
 
 const char *desktop_check(struct desktop *d, bool *ready)

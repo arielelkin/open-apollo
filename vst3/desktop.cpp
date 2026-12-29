@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "desktop_session.h"
+#include "virtual_pcm.h"
+#include <charconv>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <fcntl.h>
+#include <sys/stat.h>
+
+namespace {
+int number(const char* text) {
+    auto end = text + std::strlen(text);
+    int value;
+    auto parsed = std::from_chars(text, end, value);
+    return parsed.ec == std::errc{} && parsed.ptr == end ? value : -1;
+}
+
+bool packet(int fd) {
+    int type;
+    socklen_t len = sizeof(type);
+    return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0 && type == SOCK_SEQPACKET &&
+           !getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &type, &len) && type == AF_UNIX;
+}
+
+bool desktop(int card) {
+    namespace fs = std::filesystem;
+    const auto* session = std::getenv("OPEN_APOLLO_1176_SESSION");
+    const auto* uid = std::getenv("OPEN_APOLLO_1176_PEER_UID");
+    if (!session || std::strncmp(session, "insert-", 7) || std::strlen(session) != 31 ||
+        std::strspn(session + 7, "0123456789abcdef") != 24 ||
+        !getuid() || getuid() != geteuid() || (uid && uid_t(number(uid)) != getuid()) ||
+        !std::getenv("ALSA_CONFIG_PATH") || card < 0)
+        return false;
+    auto module = fs::path("/sys/module/ua_apollo");
+    auto link = fs::path("/sys/class/sound") / ("card" + std::to_string(card)) / "device/driver/module";
+    std::error_code ec;
+    std::string flag;
+    return fs::equivalent(link, module, ec) &&
+           std::getline(std::ifstream(module / "parameters/mkii_desktop_insert"), flag) && flag == "Y";
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 4)
+        return 2;
+    int card = number(argv[1]), control = number(argv[2]), ready = number(argv[3]);
+    struct stat s{};
+    if (control < 3 || ready < 3 || control == ready || !packet(control) || !packet(ready) ||
+        !packet(STDIN_FILENO) || fstat(STDOUT_FILENO, &s) || !S_ISFIFO(s.st_mode) ||
+        !desktop(card) || fcntl(STDOUT_FILENO, F_SETFL, O_NONBLOCK) < 0) {
+        std::fprintf(stderr, "Requires a managed Twin desktop insert session\n");
+        return 2;
+    }
+    std::signal(SIGPIPE, SIG_IGN);
+    oa::DesktopSession session(control, ready);
+    int code = oa_desktop_virtual_run(card, &session, [](void* ctx, const int32_t* in,
+                                                        int32_t* mono, int32_t* monitor,
+                                                        unsigned lead) {
+        return static_cast<oa::DesktopSession*>(ctx)->period(in, mono, monitor, lead);
+    });
+    session.finish(code);
+    return code ? 1 : 0;
+}

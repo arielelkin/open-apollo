@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * The daemon owns the two PCM workers. Losing either ends this session.
+ * The daemon owns the PCM workers. Losing a worker ends this session.
  *
  * One capture period drives each cycle of the private graph. In the
  * desktop graph, desktop.c handles the independent PipeWire clock.
@@ -182,16 +182,17 @@ static void playback_ready(void *data, uint64_t count)
 static void playback_request(void *data, int fd, uint32_t mask)
 {
     struct graph *g = data;
-    uint64_t completed;
+    struct oa_insert_start request;
     if (!supervised(g))
         return;
+    ssize_t n = recv(fd, &request, sizeof(request), MSG_TRUNC | MSG_DONTWAIT);
+    bool start = !g->queued && n == sizeof(request) && desktop_insert_lead(g->desktop, request.lead);
     if (mask & (SPA_IO_ERR | SPA_IO_HUP) || !g->ready || g->requested ||
-        recv(fd, &completed, sizeof(completed), MSG_TRUNC | MSG_DONTWAIT) != sizeof(completed) ||
-        completed != g->queued) {
+        (!start && n != sizeof(request.completed)) || request.completed != g->queued) {
         fail(g, "lost desktop playback");
         return;
     }
-    g->written = completed;
+    g->written = request.completed;
     g->pull_ns = now(CLOCK_MONOTONIC);
     g->empty_ns = g->send_ns = 0;
     g->requested = true;

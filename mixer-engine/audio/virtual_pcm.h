@@ -16,6 +16,14 @@ extern "C" {
 int oa_virtual_run(const char *device, void *ctx,
                    int (*cycle)(void *ctx, const int32_t *capture, int32_t *send));
 
+/* The combined desktop profile uses the supervisor's private ALSA
+ * configuration. Verify both raw device identities before PREPARE.
+ * The callback fills only MON 0/1 of a 10-channel playback packet and
+ * the independent mono Virtual 1 send. Other nonzero lanes are fatal. */
+typedef int oa_desktop_cycle(void *ctx, const int32_t *capture, int32_t *send,
+                             int32_t *monitor, unsigned lead);
+int oa_desktop_virtual_run(int card, void *ctx, oa_desktop_cycle *cycle);
+
 #ifdef __cplusplus
 }
 #endif

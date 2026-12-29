@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 cmake_minimum_required(VERSION 3.25)
-project(OpenApollo1176 VERSION 0.3.0 LANGUAGES C CXX)
+project(OpenApollo1176 VERSION 0.4.0 LANGUAGES C CXX)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "The insert uses the Linux audio owner")
@@ -70,11 +70,15 @@ endif()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(ASOUND REQUIRED IMPORTED_TARGET alsa)
 set(audio "${CMAKE_CURRENT_SOURCE_DIR}/../mixer-engine/audio")
-add_executable(oa-1176-owner worker.cpp ${audio}/virtual_pcm.c ${audio}/pcm.c)
-set_target_properties(oa-1176-owner PROPERTIES SKIP_BUILD_RPATH ON)
-target_include_directories(oa-1176-owner PRIVATE ${audio})
-target_compile_options(oa-1176-owner PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(oa-1176-owner PRIVATE oa_channel PkgConfig::ASOUND)
+function(add_pcm_owner target source)
+    add_executable(${target} ${source} ${audio}/virtual_pcm.c ${audio}/pcm.c)
+    set_target_properties(${target} PROPERTIES SKIP_BUILD_RPATH ON)
+    target_include_directories(${target} PRIVATE ${audio})
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(${target} PRIVATE oa_channel PkgConfig::ASOUND)
+endfunction()
+add_pcm_owner(oa-1176-owner worker.cpp)
+add_pcm_owner(oa-1176-desktop desktop.cpp)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -83,6 +87,13 @@ if(BUILD_TESTING)
     target_compile_options(oa-insert-test PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(oa-insert-test PRIVATE oa_channel)
     add_test(NAME sample-positions COMMAND oa-insert-test)
+
+    add_executable(oa-desktop-test tests/desktop.cpp)
+    target_include_directories(oa-desktop-test PRIVATE . ${audio})
+    target_compile_options(oa-desktop-test PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(oa-desktop-test PRIVATE oa_channel)
+    add_test(NAME desktop-insert COMMAND oa-desktop-test)
+    set_tests_properties(desktop-insert PROPERTIES TIMEOUT 10)
 
     add_executable(oa-processor-test tests/processor.cpp
         "${VST3_SDK_ROOT}/public.sdk/source/common/memorystream.cpp"

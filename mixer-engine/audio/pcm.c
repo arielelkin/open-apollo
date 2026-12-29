@@ -62,7 +62,7 @@ static int pipe_block(bool capture, int32_t *data, size_t size)
     return 1;
 }
 
-static int validate(const int32_t *data, unsigned period, bool unity)
+int oa_validate_playback(const int32_t *data, unsigned period, bool unity)
 {
     /* Recheck the whole period at the final handoff, before sending
      * even one frame. All other output lanes must stay silent. */
@@ -195,7 +195,7 @@ int run_pcm(bool capture, bool unity, bool desktop)
                 }
                 if (err > 0) {
                     stage = "validate";
-                    err = validate(block, period, unity);
+                    err = oa_validate_playback(block, period, unity);
                 }
                 if (err <= 0) {
                     if (!err)

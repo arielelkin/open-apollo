@@ -23,6 +23,7 @@ pcm.hw {
 """
 PTR = ct.POINTER(ct.c_int32)
 CYCLE = ct.CFUNCTYPE(ct.c_int, ct.c_void_p, PTR, PTR)
+DESKTOP = ct.CFUNCTYPE(ct.c_int, ct.c_void_p, PTR, PTR, PTR, ct.c_uint)
 FRAMES = 256
 RING = 8192
 BLOCKS = 80
@@ -78,6 +79,43 @@ def check(run, folder, fault, expected):
     print("PASS", fault or "normal", "lag", lag)
 
 
+def desktop(run, folder, spill):
+    folder.mkdir()
+    os.chdir(folder)
+    Path("desktop-pcm").touch()
+    Path("batch-capture").touch()
+    Path("line.raw").write_bytes(bytes((BLOCKS + 2) * FRAMES * 16 * 4))
+    leads = []
+    monitor = array("i", [-(2**31), 2**31 - 1] + [0] * 8) * FRAMES
+    mono = array("i", range(FRAMES))
+
+    @DESKTOP
+    def cycle(ctx, capture, send, packet, lead):
+        if any(packet[:10 * FRAMES]) or any(send[:FRAMES]):
+            return -errno.ENOTEMPTY
+        leads.append(lead)
+        ct.memmove(packet, monitor.buffer_info()[0], len(monitor) * 4)
+        ct.memmove(send, mono.buffer_info()[0], len(mono) * 4)
+        if spill:
+            packet[10 * (FRAMES - 1) + 4] = 1  # Reject even if overwritten later.
+        return int(len(leads) > BLOCKS)
+
+    assert run(8, None, cycle) == -errno.ENODEV and not leads
+    assert "prepare" not in Path("pcm.calls").read_text()
+    assert run(7, None, cycle) == (-errno.ERANGE if spill else 0)
+    # The fixture also calls stop during close. Check explicit DROPs only.
+    assert Path("drops").read_text() == "PC"
+    assert len(leads) == (1 if spill else BLOCKS + 1)
+    assert len(set(leads)) == 1 and 2048 <= leads[0] <= 3584
+    playback = array("i", Path("monitor.raw").read_bytes())
+    wanted = array("i", [0]) * (RING * 10)
+    if not spill:
+        monitor[4::10] = mono
+        wanted.extend(monitor * BLOCKS)
+    assert playback == wanted
+    print("PASS desktop", "reject spill" if spill else "MON + Virtual 1", "lead", leads[0])
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
@@ -89,13 +127,25 @@ if __name__ == "__main__":
         lib = root / "test.so"
         sp.run(["cc", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
                 ENGINE / "audio/pcm.c", ENGINE / "audio/virtual_pcm.c",
-                "-Wl,--wrap=snd_pcm_drop", "-x", "c", "-", *flags, "-o", lib],
+                "-Wl,--wrap=snd_pcm_drop,--wrap=snd_pcm_type,--wrap=snd_pcm_info",
+                "-Wl,--wrap=snd_pcm_info_get_card,--wrap=snd_pcm_info_get_device",
+                "-x", "c", "-", *flags, "-o", lib],
                check=True, text=True, input="""
 #include <alsa/asoundlib.h>
 #include <unistd.h>
+/* Only this fixture library reports the synthetic PCMs as hw:7,0. */
+snd_pcm_type_t __wrap_snd_pcm_type(snd_pcm_t *pcm) { (void)pcm; return SND_PCM_TYPE_HW; }
+int __wrap_snd_pcm_info(snd_pcm_t *pcm, snd_pcm_info_t *info) { (void)pcm; (void)info; return 0; }
+int __wrap_snd_pcm_info_get_card(const snd_pcm_info_t *info) { (void)info; return 7; }
+unsigned __wrap_snd_pcm_info_get_device(const snd_pcm_info_t *info) { (void)info; return 0; }
 int __real_snd_pcm_drop(snd_pcm_t *pcm);
 int __wrap_snd_pcm_drop(snd_pcm_t *pcm)
 {
+    FILE *calls = fopen("drops", "a");
+    if (!calls)
+        return -EIO;
+    fputc(snd_pcm_stream(pcm) == SND_PCM_STREAM_PLAYBACK ? 'P' : 'C', calls);
+    fclose(calls);
     int err = __real_snd_pcm_drop(pcm);
     return unlink("fault-drop") == 0 ? -EIO : err;
 }
@@ -106,3 +156,7 @@ int __wrap_snd_pcm_drop(snd_pcm_t *pcm)
                                 ("fault-suspend-c", -errno.ESTRPIPE), ("fault-xrun", -errno.EPIPE),
                                 ("fault-drop", -errno.EUCLEAN)):
             check(run, root / (fault or "normal"), fault, expected)
+        combined = ct.CDLL(str(lib)).oa_desktop_virtual_run
+        combined.argtypes = [ct.c_int, ct.c_void_p, DESKTOP]
+        desktop(combined, root / "combined", False)
+        desktop(combined, root / "spill", True)

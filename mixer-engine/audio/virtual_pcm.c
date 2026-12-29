@@ -8,8 +8,7 @@
 
 enum {
     VIRTUAL_ONE = 4,
-    WATERMARK = RING - 14 * DESKTOP_FRAMES,
-    MIN_INITIAL_LEAD = 8 * DESKTOP_FRAMES,
+    WATERMARK = RING - INSERT_MAX_LEAD,
 };
 
 static bool hw_device(const char *name)
@@ -28,11 +27,19 @@ static int check_lead(snd_pcm_t *play, unsigned minimum)
     snd_pcm_sframes_t avail = snd_pcm_avail(play);
     if (avail < 0)
         return (int)avail;
-    return avail > RING - minimum ? -EPIPE : 0;
+    return avail > RING - minimum ? -EPIPE : RING - (int)avail;
 }
 
-int oa_virtual_run(const char *device, void *ctx,
-                   int (*cycle)(void *ctx, const int32_t *capture, int32_t *send))
+static bool raw_pcm(snd_pcm_t *pcm, int card)
+{
+    snd_pcm_info_t *info;
+    snd_pcm_info_alloca(&info);
+    return snd_pcm_type(pcm) == SND_PCM_TYPE_HW && !snd_pcm_info(pcm, info) &&
+           snd_pcm_info_get_card(info) == card && snd_pcm_info_get_device(info) == 0;
+}
+
+static int run(const char *device, void *ctx, int (*cycle)(void *, const int32_t *, int32_t *),
+               int card, oa_desktop_cycle *desktop)
 {
     const int flags = SND_PCM_NONBLOCK | SND_PCM_NO_AUTO_RESAMPLE | SND_PCM_NO_AUTO_CHANNELS |
                       SND_PCM_NO_AUTO_FORMAT | SND_PCM_NO_SOFTVOL;
@@ -41,16 +48,18 @@ int oa_virtual_run(const char *device, void *ctx,
     const char *stage = NULL;
     snd_pcm_t *play, *rec;
     bool play_ready = false, rec_ready = false, cleanup_failed = false;
-    if (!hw_device(device) || !cycle)
-        return -EINVAL;
     if (!geteuid())
         return -EPERM;
-    int err = snd_pcm_open(&play, device, SND_PCM_STREAM_PLAYBACK, flags);
+    int err = snd_pcm_open(&play, desktop ? "oa_output" : device, SND_PCM_STREAM_PLAYBACK, flags);
     if (err < 0)
         return err;
-    err = snd_pcm_open(&rec, device, SND_PCM_STREAM_CAPTURE, flags);
+    err = snd_pcm_open(&rec, desktop ? "oa_input" : device, SND_PCM_STREAM_CAPTURE, flags);
     if (err < 0)
         goto close_play;
+    if (desktop && (!raw_pcm(play, card) || !raw_pcm(rec, card))) {
+        err = -ENODEV;
+        goto done;
+    }
     err = oa_pcm_configure(play, false, DESKTOP_FRAMES, WATERMARK);
     if (err < 0)
         goto done;
@@ -72,9 +81,10 @@ int oa_virtual_run(const char *device, void *ctx,
     if (err < 0)
         goto done;
     rec_ready = true;
-    err = check_lead(play, MIN_INITIAL_LEAD);
+    err = check_lead(play, INSERT_MIN_LEAD);
     if (err < 0)
         goto done;
+    unsigned lead = (unsigned)err;
     err = snd_pcm_start(rec);
     if (err < 0)
         goto done;
@@ -84,7 +94,14 @@ int oa_virtual_run(const char *device, void *ctx,
             (err = oa_pcm_wait(play, WATERMARK)) < 0)
             break;
         memset(send, 0, sizeof(send));
-        err = cycle(ctx, in, send);
+        if (desktop) {
+            memset(out, 0, sizeof(out));
+            err = desktop(ctx, in, send, out, lead);
+            if (!err && oa_validate_playback(out, DESKTOP_FRAMES, true) < 0)
+                err = -ERANGE;
+        } else {
+            err = cycle(ctx, in, send);
+        }
         if (err) {
             if (err > 0)
                 err = err == 1 ? 0 : -EPROTO;
@@ -107,4 +124,19 @@ close_play:
     if (snd_pcm_close(play) < 0)
         cleanup_failed = true;
     return cleanup_failed ? -EUCLEAN : err;
+}
+
+int oa_virtual_run(const char *device, void *ctx,
+                   int (*cycle)(void *ctx, const int32_t *capture, int32_t *send))
+{
+    if (!hw_device(device) || !cycle)
+        return -EINVAL;
+    return run(device, ctx, cycle, -1, NULL);
+}
+
+int oa_desktop_virtual_run(int card, void *ctx, oa_desktop_cycle *cycle)
+{
+    if (card < 0 || !cycle)
+        return -EINVAL;
+    return run(NULL, ctx, NULL, card, cycle);
 }

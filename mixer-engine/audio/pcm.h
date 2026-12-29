@@ -12,10 +12,31 @@ enum {
     DESKTOP_FRAMES = 256,
     DESKTOP_QUANTUM = 1024,
     PLAYBACK_LEAD = DESKTOP_QUANTUM + 2 * DESKTOP_FRAMES,
+    INSERT_MIN_LEAD = 8 * DESKTOP_FRAMES,
+    INSERT_MAX_LEAD = 14 * DESKTOP_FRAMES,
 };
+
+/* The duplex owner extends only its first MON pull with the measured
+ * PREPARE alignment. Ordinary pulls are a single completed count. */
+struct oa_insert_start {
+    uint64_t completed;
+    uint64_t lead;
+};
+
+/* Capture frame k is paired with playback frame k + lead, but MON
+ * for each block is pulled only after a whole capture period arrived.
+ * Return the nominal remaining queue at that pull, before phase skew. */
+static inline unsigned oa_insert_pull_lead(uint64_t lead)
+{
+    if (lead < INSERT_MIN_LEAD || lead > INSERT_MAX_LEAD)
+        return 0;
+    return (unsigned)lead - DESKTOP_FRAMES;
+}
+
 #define TEST_DIVISOR 64 /* Historical test sessions peak at -36.1 dBFS. */
 
 typedef struct _snd_pcm snd_pcm_t;
+int oa_validate_playback(const int32_t *data, unsigned period, bool unity);
 int oa_pcm_configure(snd_pcm_t *pcm, bool capture, unsigned period, unsigned avail);
 int oa_pcm_wait(snd_pcm_t *pcm, unsigned watermark);
 int oa_pcm_block(snd_pcm_t *pcm, bool capture, int32_t *data, unsigned count,
