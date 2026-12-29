@@ -851,6 +851,23 @@ coverage. Leave speakers disconnected for validation.
   explicit `mkii_insert_record=1` selects recording through the effect.
   Input sends remain off in this profile.
 
+### Desktop Virtual 1 with dry inputs
+
+The [optional desktop service](twin-service/README.md#optional-1176-for-daws)
+adds `mkii_desktop_insert=1` to a Virtual 1 session with both analog
+strips (`input_strips_mask=3`) and guarded hardware controls. The
+driver checks native internal 48 kHz, the mixed strip placement and one
+authorized 1176LN Legacy on DSP 1. This variant needs its own physical
+trial. Measurements for the isolated profile below cover a different
+allocation.
+
+One process holds both PCMs throughout calibration and playback. ALSA
+playback channels 1 and 2 go to MON L/R. Channel 5 sends to Virtual 1
+(DMA slot 20). Capture 5 carries the processed return (slot 18). The
+record tap applies only to Virtual 1. Capture 1 and 2 remain dry and
+both direct input sends stay disabled. The initial calibration is silent
+on the stereo path. The insert owner stops after this PCM generation.
+
 ### Isolated Virtual 1 variant
 
 The opt-in `mkii_insert_virtual=1` variant for the

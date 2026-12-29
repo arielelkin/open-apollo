@@ -171,6 +171,51 @@ to this change. A failed clock request leaves the driver isolated with the
 lease held. The worker never retries. Native 48 kHz starts skip this step
 and preserve physical settings.
 
+### Optional 1176 for DAWs
+
+The [desktop insert](../TWIN-MKII.md#desktop-virtual-1-with-dry-inputs)
+keeps normal stereo playback and dry recording alongside one mono
+1176LN Legacy. It needs an authorized board, the matching VST3,
+Python 3.10+ and the [private runtime bundle](../../mixer-engine/NATIVE-HOSTING.md#building-the-private-1176ln-bundle).
+The combined profile still needs physical validation. Keep physical
+outputs unplugged for the first check.
+
+On a fresh system, follow the [Console prerequisites](../../console-rs/README.md#desktop-audio-on-linux)
+and [build the VST3 and desktop worker](../../vst3/README.md#build-and-test-offline).
+For this configuration use the following installation steps in place of
+the basic service and launcher commands. Back up any existing installation
+and use its normal removal procedure first.
+
+```sh
+make -C driver
+sudo scripts/install-twin-service.sh --uid "$(id -u)" --firmware-dir "$WORK/firmware/dsp" \
+    --allow-preamp-relays --legacy1176 "$WORK/plugin"
+scripts/install-uaconsole.sh --desktop-audio --legacy1176 build-vst3/bin/Release/oa-1176-desktop
+mkdir -p "$HOME/.vst3"
+cp -a build-vst3/VST3/Release/OpenApollo1176.vst3 "$HOME/.vst3/"
+```
+
+This installation adds `CAP_SYS_ADMIN` to the service's capability
+bounding set for the driver's plug-in ioctls. The service verifies the
+module and bundle digests, queries board authorization and holds the raw
+device. It stages the three private modules only around instance creation.
+The unprivileged audio worker gets a dedicated control connection for the
+five Legacy controls and meter. Neither Console nor the DAW receives the
+raw descriptor. Keep the bundle, extracted artwork and packages containing
+them private.
+
+The feature starts off. Enable **1176 for DAWs** in Console while
+disconnected to request `prepare-1176` on the next cold connection. The
+ordinary `prepare` path is unchanged. The preference persists across
+launches. Even with `--allow-idle-clock` installed, the insert requires
+native 48 kHz. A failed clock, licensing or placement check cannot fall
+back to an unprocessed signal. See the [Ardour workflow](../../vst3/README.md#record-compress-and-export-in-ardour).
+
+On shutdown the owner withdraws discovery and quiesces parameter and
+meter work, then drains the duplex process before releasing the DSP
+instance and strips. Leave the hardware connected if teardown cannot
+be verified and follow the [interrupted session guidance](#interrupted-sessions).
+
 ## Session contract
 
 The worker discovers the single UA PCI function from its kernel events. It

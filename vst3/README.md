@@ -1,23 +1,69 @@
 # Open Apollo 1176LN for Linux
 
-This standalone VST3 target routes one mono track through a separately
-authorized 1176LN on the Twin MkII Virtual 1 path. The external supervisor
-owns device setup, licensing, isolation and cleanup. The plug-in contains
-no compressor, vendor binaries or DSP settings. The normal project build
-does not install or activate it.
+Insert **Open Apollo 1176LN** on one mono track. The licensed 1176LN Legacy
+runs on the Twin MkII DUO via Virtual 1. The plug-in contains no compressor
+or vendor binaries. The [optional desktop owner](../driver/twin-service/README.md#optional-1176-for-daws)
+starts with Console and shares one pair of PCMs with normal desktop audio.
+The [isolated owner](#supervised-hardware-protocol) is for development.
+Without an owner a fully wet instance is silent. **Bypass** still returns
+the latency-compensated source.
 
-**Status.** Ardour 8.4 played a saved mono track through a licensed
-1176LN Legacy on a physical Twin MkII DUO at 48 kHz. The
-[isolated Twin profile](../driver/TWIN-MKII.md#isolated-virtual-1-variant)
-requires a separate supervisor. The desktop service does not provide
-this endpoint. Without a worker a fully wet instance will be silent.
-**Bypass** still returns the latency-compensated source.
+**Validation.** Ardour 8.4 played a saved mono track through an authorized
+1176LN Legacy on a physical Twin MkII DUO at 48 kHz using the isolated
+owner. The combined desktop profile still needs a hardware trial.
 
 The [live measurements](#live-controls-in-ardour) cover all five
 settings before playback, Output automation and gain-reduction readings.
 Ardour restored the project settings while the same DSP instance stayed
 loaded. Both graphical presentations were exercised separately in
-Ardour with a simulated device.
+Ardour with a simulated device. In a separate GUI check with a simulated
+return, both the wet and bypassed real-time WAV exports aligned to the
+source at zero sample offset. Fast export lost the wet signal.
+
+## Record, compress and export in Ardour
+
+1. With the Twin off, open Console and enable **1176 for DAWs**. This
+   preference is available with the matching desktop install and persists.
+   The next cold start needs the internal clock already at 48 kHz, MON
+   muted at minimum, HP at minimum, phantom and alternate outputs off.
+   Keep speakers off until the mixer and routes are ready. The Console
+   header should show **1176**.
+2. Select the Apollo input and output in the OS. Start Ardour normally
+   with JACK on PipeWire, a 48 kHz session and a 512-frame buffer.
+   Feed a mono audio track from Apollo capture 1, select MIC on input 1
+   for a dynamic XLR microphone and record a phrase with a second of quiet at
+   each end. Leave the master clear of other sources. Keep live microphone
+   monitoring out of speakers. The physical inputs record dry.
+3. Stop, disarm and switch the track to **Disk**. Leave outputs unplugged
+   for the first check and inspect the exports afterward. On a verified
+   listening setup, start at minimum and raise the listening level slowly.
+   [Insert the effect](#in-ardour) when ready for a short pass. With a
+   separate PipeWire clock, [drift can accumulate even while stopped](#host-limits).
+   Wait for **DSP connected** and **Synced**. Use **Mix** at 100% and
+   start at 4:1. For a strong effect, lower Output to −36 before raising
+   Input toward −6. Check the gain-reduction needle on louder syllables.
+   Match playback level by ear and compare with the editor's **Bypass**.
+   Leave the original take in place. Save the session.
+4. Confirm **DSP connected** and **Synced** again, with **Bypass** off.
+   Use **Session → Export → Export to Audio File(s)…** (Alt+E).
+   Under **Time Span**, check **RT** for each selected range on every
+   export. Choose only the Master under **Channels** and export WAV at
+   48 kHz. Check the entire file before sharing. **Quick Export**, region export
+   and other offline renders cannot produce the hardware return.
+   Alternatively, [print to a second audio track](#print-a-processed-copy)
+   in real time, then export that recording.
+5. Close the Ardour session first. Switch any powered speakers off before
+   quitting Console. To recover the ordinary desktop profile, turn
+   **1176 for DAWs** off while disconnected before the next cold start.
+
+This is a playback insert with 256 ms of compensated delay. Direct input
+monitoring is disabled in this profile. Use the ordinary desktop profile
+for direct tracking. Keep Console open while the project uses the effect.
+If Console shows **1176 stopped**, stereo can continue but the insert
+owner is gone. Stop the export, save and close the project, switch any
+speakers off and quit Console. After clean shutdown, start a fresh cold
+session before reopening the project. A single plug-in interruption with
+the owner still available only requires reopening the project.
 
 ## Measured on one Twin MkII DUO
 
@@ -108,9 +154,8 @@ the digital return only.
 
 ## In Ardour
 
-1. Make the built `OpenApollo1176.vst3` bundle visible in the test
-   profile's VST3 search path and scan it. Start the matching worker
-   before adding the effect or opening a saved project.
+1. Scan for new plug-ins in Ardour's Plugin Manager if necessary. Start
+   the matching Console session before opening a project with the effect.
 2. In the mixer, double-click the empty processor area on a mono track.
    Search for `1176`, double-click **Open Apollo 1176LN** (VST3, 1/1),
    then choose **Insert Plugin(s)**.
@@ -185,6 +230,8 @@ landed 11–16 ms **before** their targets. We measured the midpoint of
 each level change to 1 ms resolution. The residual depends on the
 host, queue timing and device. Avoid assuming a fixed correction.
 
+### Print a processed copy
+
 For a separate processed take, route the source track's output to a
 second mono track and record that track in real time. Leave the source
 disarmed. In the Ardour tests, the second track's own outputs were
@@ -231,8 +278,8 @@ git -C ../vst3sdk submodule update --init base cmake pluginterfaces public.sdk
 (
 export OPEN_APOLLO_1176_SESSION="validator-$$"
 cmake -S vst3 -B build-vst3 -DCMAKE_BUILD_TYPE=Release -DVST3_SDK_ROOT="$PWD/../vst3sdk"
-cmake --build build-vst3 --target OpenApollo1176 oa-insert-test oa-processor-test oa-1176-owner
-ctest --test-dir build-vst3 -R '^(sample-positions|processor-state)$' --output-on-failure
+cmake --build build-vst3 --target OpenApollo1176 oa-insert-test oa-processor-test oa-1176-owner oa-1176-desktop oa-desktop-test
+ctest --test-dir build-vst3 -R '^(sample-positions|processor-state|desktop-insert)$' --output-on-failure
 build-vst3/bin/Release/validator build-vst3/VST3/Release/OpenApollo1176.vst3
 python3 mixer-engine/tests/audio/virtual_pcm.py
 )
@@ -265,7 +312,9 @@ close the project, restore the worker, then reopen the project. Changing
 Bypass or stopping the transport alone does not reopen the connection.
 Use matching builds at both ends.
 
-The worker holds both Apollo PCMs. A separately clocked DAW can drain
+The desktop owner interleaves stereo playback, stereo capture and the mono
+send and return in the same 256-frame hardware periods. The isolated owner
+holds both Apollo PCMs exclusively. In either case a separately clocked DAW can drain
 the nominal 3,072-frame send prebuffer or run ahead of replies. There is no
 drift correction. At 100 ppm the clocks diverge by 4.8 frames per second.
 Count the initial **2–3 minutes** from plug-in activation. Ardour can
@@ -280,7 +329,8 @@ drift compensation.
 
 ## Supervised hardware protocol
 
-Only use the unprivileged Release worker under a supervisor with an
+These steps apply only to `oa-1176-owner`. The desktop path manages
+discovery and teardown itself. Only use the isolated Release worker under a supervisor with an
 isolated Virtual 1 lease, muted monitoring and verified teardown.
 For ordinary DAW launches, the desktop user can call
 [`published_session(runtime, session, peer_uid)`](../mixer-engine/vst3_1176.py)

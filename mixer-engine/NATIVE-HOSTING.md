@@ -198,7 +198,7 @@ uses one mono insert on input 1, DSP 1, with the recording tap set at
 attachment. `TwinMonoInsert` uses the shared native chain composer and
 transaction engine. The device owner checks board authorization and both
 tap words before starting. Close both PCM handles for edits and unload.
-The desktop service leaves hosting disabled. When a caller supplies this backend to
+The standard analog desktop profile leaves hosting disabled. When a caller supplies this backend to
 the mixer, it advertises mono capability to the shared Console browser. The browser,
 load, control and unload paths have software coverage with simulated devices. The
 hardware observations below used an isolated owner. The 1176 Power comparison used
@@ -208,7 +208,7 @@ The [Virtual 1 profile](../driver/TWIN-MKII.md#isolated-virtual-1-variant)
 uses the same `TwinMonoInsert` with `virtual=True` and `record=True`.
 It sends the processed signal back to a [mono DAW insert](../vst3/README.md).
 The record tap belongs to the Virtual strip. This profile creates no
-analog input strips and cannot be combined with the desktop session.
+analog input strips and requires exclusive use of the Twin.
 The [hardware measurements](../vst3/README.md#measured-on-one-twin-mkii-duo)
 cover direct gain and Power probes, then nondestructive Ardour playback,
 project reopen with the effect still loaded and delay-compensated bypass.
@@ -273,3 +273,50 @@ The Console GUI was closed and all analog outputs were disconnected.
 
 Input sends stayed off throughout. These tests leave processed listening,
 audible bypass and interactive desktop hosting unverified.
+
+The [combined desktop variant](../driver/TWIN-MKII.md#desktop-virtual-1-with-dry-inputs)
+keeps the two physical strips dry. The service uses the same mono
+provider, control table and board authorization. One user audio process
+handles both stereo I/O and the mono VST3 return. See the
+[installation and permissions](../driver/twin-service/README.md#optional-1176-for-daws).
+
+### Building the private 1176LN bundle
+
+Use your own UAD 12.0.0.602 Windows tree, the [mapper's Python
+environment](../tools/plugin-mapper/README.md) with Python 3.11 or newer,
+`oa-assets` and the matching Legacy panel spec. Run from the repository
+root as the desktop user. Set `WIN` and `SPECS` to absolute paths for
+the Windows tree and the directory containing the panel specs. Keep
+the working directory outside the checkout.
+
+```bash
+umask 077
+WORK=$(mktemp -d)
+oa-assets firmware --from "$WIN" --out "$WORK/firmware"
+oa-assets dsp --from "$WIN" --out "$WORK/plugins"
+(
+  cd tools/plugin-mapper
+  python3 -m plugin_mapper --from "$WIN" --specs "$SPECS" \
+    --module-store "$WORK/plugins" --work "$WORK/work" --out "$WORK/maps" \
+    --only "UAD UA 1176LN Legacy"
+)
+python3 -B mixer-engine/tools/build_1176.py \
+  --bundle "$WORK/maps/ua-1176ln-legacy-mono-runtime-bundle.json" \
+  --sdk "$WIN/Windows/System32/UAD2SDK.dll" \
+  --spec "$SPECS/PluginSpec_ua_1176ln_legacy.json" \
+  --module-store "$WORK/plugins" --dsp "$WORK/firmware/dsp" \
+  --out "$WORK/plugin"
+```
+
+The builder runs the mapper's setters offline, lowers Output to 0.25,
+raises Input to 0.875 and checks the full control sweep. It requires the
+approved hashes for the startup sequence, control table, meter spec and
+three additional DSP modules. A different release or map can fail these
+checks. Keep the six files in `$WORK/plugin` private. The five common
+strip modules stay in `$WORK/firmware/dsp`. Only these data directories
+are needed from this build at service installation.
+
+The service loads its installed copy with `desktop_1176.load_bundle`.
+The lease thread checks the board for render ID 2054 on every cold start.
+CREATE independently checks authorization again. Demo or unknown status
+cannot start the insert. No board answer is saved in the bundle.
