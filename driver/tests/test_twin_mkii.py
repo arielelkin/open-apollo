@@ -64,12 +64,14 @@ int main(void)
 		assert(map.ch_id[0] == 1 && map.slot[0] == 0);
 		assert(map.ch_id[1] == 2 && map.slot[1] == 1);
 		assert(map.slot[2] == 26 && map.slot[3] == 27);
+		assert(map.slot[4] == 18 && map.ch_id[4] == 0x0701);
 
 		ua_chan_map_build(&ua, UA_DIR_PLAY, 48000, mode, &map, note, sizeof(note));
 		assert(map.channels == 10);
 		assert(map.ch_id[0] == 0x0901 && map.slot[0] == 0);
 		assert(map.ch_id[1] == 0x0902 && map.slot[1] == 1);
 		assert(map.slot[2] == 30 && map.slot[3] == 31);
+		assert(map.slot[4] == 20 && map.ch_id[4] == 0x0701);
 		assert(map.slot[8] == 28 && map.slot[9] == 29);
 		assert(!note[0]);
 	}
@@ -117,6 +119,7 @@ static bool strips, ua_mkii_panel_test, ua_mkii_duplex, mkii_capture_once;
 static unsigned int mkii_controls;
 static bool mkii_monitor_test, mixer_mailbox, mkii_inventory;
 static bool mkii_source_switch, mkii_mic_controls, mkii_mic_gain, mkii_insert_record;
+static bool mkii_insert_virtual;
 static u32 mkii_insert_render_id;
 #define UA_BOARD_QUERY_BASE 0x800
 #define UA_BOARD_QUERY_WORDS 768
@@ -134,11 +137,14 @@ static int probe(const char *pdev)
 int main(void)
 {
 	enum { PANEL = 16, ONCE = 32, DUPLEX = 64, MONITOR = 128 };
-	for (int effect = 0; effect < 5; effect++)
+	for (int effect = 0; effect < 8; effect++)
 	for (int mode = 0; mode < 16; mode++)
 	for (int flags = 0; flags < 1280; flags++) {
-		mkii_insert_record = effect == 2 || effect == 3;
+		mkii_insert_virtual = effect >= 5;
+		mkii_insert_record = effect == 2 || effect == 3 || effect == 5 || effect == 7;
 		mkii_insert_render_id = effect == 4 ? 0xb00 : effect == 1 || effect == 2 ? 2067 : 0;
+		if (mkii_insert_virtual)
+			mkii_insert_render_id = effect == 7 ? 2067 : 2054;
 		mkii_inventory = mode & 1;
 		mkii_source_switch = mode & 2;
 		mkii_mic_controls = mode & 4;
@@ -172,7 +178,7 @@ int main(void)
 		if (mkii_inventory)
 			allowed &= mode == 1 && (flags & ~8) == 5;
 		if (effect)
-			allowed &= effect <= 2 && !mode && (flags & ~8) == (5 | DUPLEX);
+			allowed &= (effect <= 2 || effect == 5) && !mode && (flags & ~8) == (5 | DUPLEX);
 		touched = 0;
 		assert(probe("twin") == (allowed ? (identify_only ? 1 : 2) : -EINVAL));
 		assert(touched == allowed);

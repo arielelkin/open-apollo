@@ -1,7 +1,57 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Isolated mono host exercise using synthetic rows, licenses and DSP replies."""
 import csrc
+import test_input_strips as strips
 import test_plugin_swap as swap
+
+
+def pcm_gates():
+    """Run strip start and PCM callbacks on the same simulated DUO as the insert."""
+    hdr, core, audio, panel = (csrc.source('ua_' + name) for name in
+                              ('apollo.h', 'core.c', 'audio.c', 'mkii_panel.h'))
+    macros = '\n'.join(line for line in hdr.replace('\\\n', '').splitlines()
+                       if line.startswith('#define UA_RB_'))
+    return r'''
+#undef ua_mkii_layout_ready
+#define UA_DIR_REC 0
+#define UA_DIR_PLAY 1
+#define SNDRV_PCM_STREAM_PLAYBACK 0
+#define SNDRV_PCM_STREAM_CAPTURE 1
+#define SNDRV_PCM_RATE_48000 128
+#define mkii_capture_once false
+#define capable(...) true
+#define ua_mkii_desktop() false
+#define ua_mkii_link_failure(u) (insert_link ? NULL : "link")
+#define UA_AX_CTRL_START 15
+#define UA_AX_CTRL_EXT_MODE 512
+#define ua_read(u,r) ((r) ? 7 : ax_control)
+static struct ua_device *dev_get_drvdata(struct device *d) { return &dev; }
+#define snd_pcm_substream_chip(s) ((s)->ua)
+#define snd_pcm_hw_constraint_minmax(...) ((void)0)
+#define snd_pcm_hw_constraint_msbits(...) 0
+#define snd_pcm_hw_rule_add(...) ((void)0)
+#define ua_io_map_open_channels(u,d,f) (*(f)=(u)->audio.buf_frame_size,(u)->audio.chan_map[d].channels)
+#define spin_lock_irqsave(l,f) ((f) = 0)
+#define spin_unlock_irqrestore(l,f) ((void)(f))
+#define ua_audio_stop_transport(u) ((u)->audio.transport_running = false)
+enum { UA_MKII_CLOCK_NEW, UA_MKII_CLOCK_VERIFIED };
+struct device_attribute;
+static struct hw { unsigned rates, rate_min, rate_max, channels_min, channels_max; } ua_pcm_hw;
+struct snd_pcm_runtime { struct hw hw; };
+struct snd_pcm_substream { struct ua_device *ua; unsigned stream; struct snd_pcm_runtime *runtime; };
+''' + macros + '\n' + '\n'.join(csrc.extract(src, sig + '(') for src, sig in (
+        (hdr, 'static inline int ua_preamp_gain_db_from_code'),
+        (panel, 'static bool ua_mkii_panel_words_valid'),
+        (panel, 'static bool ua_mkii_parked'),
+        (panel, 'static bool ua_mkii_line_parked'),
+        (core, 'bool ua_mkii_virtual_parked'),
+        (core, 'static ssize_t mkii_strips_start_store'),
+        (audio, 'bool ua_mkii_layout_ready'),
+        (audio, 'static const char *ua_mkii_io_failure'),
+        (audio, 'static bool ua_mkii_pcm_ready'),
+        (audio, 'static int ua_pcm_open'),
+        (audio, 'static int ua_pcm_close'),
+    )) + '\n#undef ua_read\n'
 
 
 def test_mkii_mono_lease(monkeypatch):
@@ -22,8 +72,9 @@ static unsigned ax_control;
         'static bool ua_mkii_payload_ready(')) + '\n#undef ua_read\n'
     monkeypatch.setattr(swap.license, 'LIC_STUBS', stubs.replace(before, real))
     monkeypatch.setattr(swap.service, 'READ_FAKE', swap.service.READ_FAKE.replace(
-        '0x12340000u + k', 'service_mode == 6 ? 0xffcccccc : service_mode == 5 ? k + 8 : k'))
-    swap.run(r'''
+        '0x12340000u + k', 'service_mode == 6 ? 0xffcccccc : service_mode == 5 ? k + 8 : '
+        'e[3] == 7 ? 0x83e : e[3] == 9 ? 0x806 : k'))
+    swap.run(pcm_gates() + strips.blob_arrays() + csrc.extract(strips.GLUE, 'static void all_blobs(') + r'''
 static u32 commands[] = {
     0x0014000a,0,0xa4,0x40000000,1,1,0x22,2,0x846,0x806,
     0x00140006,0x01000001,2,1,1,4,
@@ -105,11 +156,161 @@ static void check_unproven(unsigned sent)
     mutex_unlock(&dev.lock);
     mutex_unlock(&host.mutex);
 }
+/* One complete cold pass. Use the composer's Input rows and masked
+ * commands, with synthetic effect rows and modules. Keep a row 10 to
+ * prove it cannot be mistaken for the analog carrier's effect tap. */
+static void virtual_pass(void)
+{
+    struct ua_plugin_private rows[] = {
+        {1,10,0xffffffff,0}, {1,30,6,0}, {3,2048,0x0100000e,2},
+        {3,2048,0x0100000f,2}, {3,2048,0x01000006,2}, {3,2048,0x01000007,2},
+        {1,32,8,0}, {2,8,0x06000010,0}, {1,8,0x06000011,0},
+        {3,8,0x06000012,0}, {1,8,0x06000013,0}, {1,8,0x06000014,0}
+    };
+    u32 cmd[] = {
+        0x0014000a,0,0xa4,0x40000000,1,1,0x22,2,0x83e,0x806,
+        0x00140009,0x01000000,0xdfffec,0x40000000,1,1,256,0x3a888889,0x3b83126f,
+        0x00140008,0x01000001,0x3fb6,1,1,256,0,200,
+        0x00140006,0x06000001,2,1,1,4,
+    };
+    uintptr_t p = (uintptr_t)cmd;
+    struct ua_plugin_instance q = {
+        .struct_size=sizeof(q), .op=UA_PLUGIN_INST_CREATE,
+        .flags=UA_PLUGIN_CREATE_F_STAGE | UA_PLUGIN_CREATE_F_CHAIN,
+        .render_id=0x806, .dsp=1, .n_resources=2, .n_private=ARRAY_SIZE(rows),
+        .resources=(uintptr_t)res, .privates=(uintptr_t)rows,
+        .reserved={0x00200018,ARRAY_SIZE(cmd),(u32)p,(u64)p>>32}
+    };
+    char pins[321];
+    struct snd_pcm_runtime runtime[2] = {};
+    struct snd_pcm_substream play = {&dev, 0, runtime}, rec = {&dev, 1, runtime+1};
+    unsigned c, service = UA_PLUGIN_INST_SERVICE, activate = UA_PLUGIN_INST_START;
+    setup();
+    dev.device_type = UA_DEV_APOLLO_TWIN_MKII;
+    dev.num_dsps = 2;
+    dev.mkii_test = dev.audio.connected = dev.audio.dsp_service_running = true;
+    dev.audio.rate_acked = 48000;
+    dev.audio.clock_source = 12;
+    host.epoch = 2;
+    host.mkii_insert_id = 2054;
+    host.mkii_record = host.mkii_virtual = true;
+    dev.mixer_rb_seen = dev.aceface_done = dev.audio.io_ready = dev.audio.io_map_active = true;
+    dev.audio.io_map_rate = 48000;
+    dev.audio.buf_frame_size = 8192;
+    dev.audio.io_desc[0].valid = dev.audio.io_desc[1].valid = true;
+    dev.audio.rec_channels = dev.audio.io_desc[0].count = 34;
+    dev.audio.play_channels = dev.audio.io_desc[1].count = 46;
+    dev.audio.chan_map[0] = (struct ua_chan_map){16,{0,1,26,27,18},{1,2,0x901,0x902,0x701}};
+    dev.audio.chan_map[1] = (struct ua_chan_map){10,{0,1,30,31,20},{0x901,0x902,0xa03,0xa04,0x701}};
+    dev.mixer_rb_data[0] = 65;
+    direct_calls = service_mode = ax_control = 0;
+    input_strips = true;
+    input_strips_mask = 0;
+    input_strips_virtual = input_strips_dsp = input_strips_form = input_strips_params = 1;
+    all_blobs(false);
+    ua_strips_init(&dev);
+    plain = host.strips;
+    assert(plain && plain->state == UA_STRIPS_IDLE);
+    for (unsigned j = 0; j < 5; j++)
+        bin2hex(pins + 64*j, plain->mod[j]->sha256, 32);
+    assert(mkii_strips_start_store(NULL,NULL,pins,320) == -EIO); /* MON unmuted */
+    dev.mixer_rb_data[2] = BIT(16) | BIT(8);
+    assert(mkii_strips_start_store(NULL,NULL,pins,320) == -EIO); /* HP above minimum */
+    dev.mixer_rb_data[2] = BIT(16);
+    dev.mkii_clock = UA_MKII_CLOCK_VERIFIED;
+    assert(mkii_strips_start_store(NULL,NULL,pins,320) == -EIO);
+    assert(!host.payload_ready && !plain->start_requested && !uploads());
+    dev.mkii_clock = UA_MKII_CLOCK_NEW;
+    assert(mkii_strips_start_store(NULL,NULL,pins,320) == 320);
+    ua_strips_run(&dev);
+    assert(ua_strips_live(&dev) && direct_calls == 2);
+    disk[ndisk++] = (struct disk){name_code,mod_code,sizeof(mod_code)};
+    disk[ndisk++] = (struct disk){name_data,mod_data,sizeof(mod_data)};
+    memcpy(res[0].sha256,sha_code,32);
+    memcpy(res[1].sha256,sha_data,32);
+#define CREATE_VIRTUAL() ua_plugin_ioctl_instance(&dev,&file_a,(unsigned long)&q)
+#define DENY(field, val) do { typeof(field) saved = field; field = val; \
+    assert(CREATE_VIRTUAL() == -EPERM); field = saved; } while (0)
+    DENY(q.reserved[0],0x00200000);
+    DENY(q.reserved[0],0x00200019);
+    DENY(cmd[8],0x846);
+    DENY(cmd[24],512);
+    DENY(cmd[25],1);
+    DENY(cmd[26],201);
+    DENY(cmd[32],0);
+    DENY(rows[2].dwords,256);
+    DENY(rows[7].link,0x01000009);
+    assert(!host.board_queries);
+    dev.mixer_rb_data[2] = 0;
+    assert(ua_pcm_open(&play) == -EBUSY && ua_pcm_open(&rec) == -EBUSY);
+    dev.mixer_rb_data[2] = BIT(16) | BIT(8);
+    assert(ua_pcm_open(&play) == -EBUSY && ua_pcm_open(&rec) == -EBUSY);
+    dev.mixer_rb_data[2] = BIT(16);
+    assert(!ua_pcm_open(&play) && !ua_pcm_open(&rec) && dev.mkii_pcm_open == 3);
+    dev.audio.transport_running = true;
+    assert(CREATE_VIRTUAL() == -EBUSY && !host.board_queries);
+    assert(!ua_pcm_close(&play) && !ua_pcm_close(&rec));
+    assert(!dev.mkii_pcm_open && !dev.audio.transport_running);
+    bq_table[6] = 1;
+    assert(CREATE_VIRTUAL() == -EACCES && !host.n_instances && uploads() == 5);
+    q.epoch = q.license_word = q.license_state = 0;
+    bq_table[6] = 0x81000000;
+    c = dev.dsp[1].cmd.write_ptr;
+    assert(!CREATE_VIRTUAL() && host.board_queries == 2);
+    assert_no_routes(c);
+    assert(ua_pcm_open(&play) == -EBUSY && ua_pcm_open(&rec) == -EBUSY);
+    assert(!action(&q,service,1,false,0) && !action(&q,service,10,true,0));
+    assert(host.mkii_taps == 1);
+    assert(!action(&q,service,6,true,0));
+    assert(action(&q,activate,0,false,0) == -EPERM);
+    for (unsigned word = 7; word <= 9; word += 2) {
+        u32 value;
+        struct ua_plugin_instance read = {
+            .struct_size=sizeof(read), .op=service, .handle=q.handle, .epoch=q.epoch,
+            .reserved={word,0,0,0,1}, .privates=(uintptr_t)&value
+        };
+        assert(!(caps() & UA_PLUGIN_OP_START));
+        assert(!ua_plugin_ioctl_instance(&dev,&file_a,(unsigned long)&read));
+    }
+    assert(caps() & UA_PLUGIN_OP_START);
+    assert(ua_pcm_open(&play) == -EBUSY && ua_pcm_open(&rec) == -EBUSY);
+    assert(!action(&q,activate,0,false,0));
+    assert(action(&q,service,0,false,0x05000005) == -EPERM);
+    assert(action(&q,service,0,false,0x06000004) == -EPERM);
+    assert(!action(&q,service,0,false,0x06000005));
+    assert(!ua_pcm_open(&rec) && !ua_pcm_open(&play) && dev.mkii_pcm_open == 3);
+    dev.audio.transport_running = true;
+    assert(action(&q,service,0,false,0x06000005) == -EBUSY);
+    assert(destroy(&file_a,q.handle) == -EBUSY);
+    assert(!ua_pcm_close(&rec) && !ua_pcm_close(&play));
+    c = dev.dsp[1].cmd.write_ptr;
+    assert(!destroy(&file_a,q.handle));
+    assert(slots[2][c][1] == 0x00200018 && !slots[2][c][2]);
+    assert(slots[2][c+1][1] == 0x00200018 && slots[2][c+1][2] == plain->strip[0].header);
+    assert(!host.n_instances && !host.fence[1] && !host.mkii_taps && !host.mkii_started);
+    assert(!ua_pcm_open(&play) && !ua_pcm_open(&rec) && dev.mkii_pcm_open == 3);
+    assert(!ua_pcm_close(&play) && !ua_pcm_close(&rec));
+    mutex_lock(&host.mutex);
+    mutex_lock(&dev.lock);
+    assert(!ua_strips_stop_mkii(&dev));
+    mutex_unlock(&dev.lock);
+    assert(!ua_plugin_fence_wait(&dev, 1));
+    mutex_unlock(&host.mutex);
+    assert(host.dsp[1].stops == 1 && host.dsp[1].releases == 7 && all_idle());
+    mutex_lock(&dev.lock);
+    ua_strips_free(&dev);
+    mutex_unlock(&dev.lock);
+    cleanup();
+    assert(!k_objects && !dma_live && !sleeps_locked);
+#undef DENY
+#undef CREATE_VIRTUAL
+}
 int main(void)
 {
     struct ua_plugin_instance q, other;
     const unsigned service = UA_PLUGIN_INST_SERVICE;
     const unsigned activate = UA_PLUGIN_INST_START;
+    virtual_pass();
     bench();
     insert_link = false;
     assert(!caps() && create_mono(&q) == -EBUSY);

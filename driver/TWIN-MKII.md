@@ -805,6 +805,34 @@ coverage. Leave speakers disconnected for validation.
   explicit `mkii_insert_record=1` selects recording through the effect.
   Input sends remain off in this profile.
 
+### Isolated Virtual 1 variant
+
+The experimental `mkii_insert_virtual=1` variant requires
+`mkii_insert_render_id=2054`, `mkii_insert_record=1`,
+`input_strips_mask=0` and `input_strips_virtual=1`. All other insert
+requirements still apply. The unit must already be on its internal
+clock at 48 kHz at cold startup. Do not use `mkii_clock_48k` for this
+profile. Even a verified clock change prevents Virtual strip startup.
+
+Keep MON muted at zero, headphones at zero,
+talkback and ALT off, and physical outputs disconnected. The driver
+checks cached panel settings at strip start, on PCM open and at insert
+admission. Leave the panel untouched and stop streaming if it changes.
+The driver cannot measure analog output levels.
+
+The same five pinned modules back one plain Input Strip on DSP 1.
+Only ALSA playback index 4 reaches DMA (Virtual 1, slot 20). Capture
+retains all 16 mapped channels, including Virtual 1 at index 4 (slot 18)
+and both monitor returns for leakage checks. Plain duplex is available
+before CREATE and after confirmed DESTROY. Close both streams for the
+entire authorization, staging and activation sequence.
+
+GET_VERSION adds `UA_FEAT2_PLUGIN_VIRTUAL_INPUTS`. Stage a mono chain on
+DSP input 24, read row 0 words 7 and 9 (Input Strip 0x83e and 1176LN
+Legacy 2054), then verify the record taps at row 1 word 4 and row 6
+word 4. START requires all four readbacks. DESTROY restores the retained
+plain strip. Manual stop then retires one strip and five modules.
+
 Read GET_PLUGIN_CAPS for currently available operations. Close both PCM
 handles before loading, editing or destroying an insert. A running duplex
 transport permits effect readback only. On any uncertain transaction,

@@ -42,7 +42,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 struct device { int id; };
 struct pci_dev { struct device dev; };
-struct ua_chan_map { unsigned int channels; unsigned char slot[64]; };
+struct ua_chan_map { unsigned int channels; unsigned char slot[64]; unsigned int ch_id[64]; };
 struct ua_dma_ring { char *cpu, *device; size_t bytes; };
 struct iov_iter { char *p; size_t left; };
 static bool capture_slot_trace = true;
@@ -451,6 +451,8 @@ static void prepare_failures(void)
 static void init_image(void)
 {
 	static struct pci_dev pci;
+	static typeof(*ua.host) host;
+	ua.host = &host;
 	ua.pdev = &pci;
 	ua.device_type = UA_DEV_APOLLO_TWIN_MKII;
 	atomic_store(&permit, 1);
@@ -463,8 +465,8 @@ static void init_image(void)
 	a->play_ring = (struct ua_dma_ring){ (char *)cpu, (char *)bus, sizeof(bus) };
 	a->rec_ring = (struct ua_dma_ring){ (char *)input, (char *)adc, sizeof(input) };
 	a->io_map_active = a->rec_debug_done = true;
-	a->chan_map[0] = (struct ua_chan_map){ IN, { /* record */ } };
-	a->chan_map[1] = (struct ua_chan_map){ OUT, { /* playback */ } };
+	a->chan_map[0] = (struct ua_chan_map){ IN, { /* record */ }, { [4] = 0x701 } };
+	a->chan_map[1] = (struct ua_chan_map){ OUT, { /* playback */ }, { [4] = 0x701 } };
 }
 
 #ifndef PCM_CLOCK_PLUGIN
@@ -483,6 +485,36 @@ int main(int argc, char **argv)
 
 		ua.mkii_test = true;
 		prepare_failures();
+		/* Even a full-frame write must leave all physical slots silent. */
+		ua.host->mkii_virtual = true;
+		assert(!ua_pcm_prepare(&play));
+		for (unsigned c = 0; c < OUT; c++)
+			src[0][c] = c + 1;
+		assert(!copy(&play, 0, 1, 0));
+		assert(((u32 *)a->mkii_prefill)[20] == 5);
+		a->io_map_active = false;
+		assert(copy(&play, 0, 1, 0) == -EPIPE);
+		assert(!((u32 *)a->mkii_prefill)[20]);
+		a->io_map_active = true;
+		a->chan_map[1].slot[4] = 0;
+		assert(copy(&play, 0, 1, 0) == -EPIPE);
+		a->chan_map[1].slot[4] = 20;
+		assert(!copy(&play, 0, 1, 0));
+		assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+		drain();
+		for (unsigned c = 0; c < P; c++)
+			assert(bus[0][c] == (c == 20 ? 5 : 0));
+		/* Dropping the map after START must clear prior audio from
+		 * the rejected span in both CPU and device ring images. */
+		a->io_map_active = false;
+		assert(copy(&play, 0, 1, 0) == -EPIPE);
+		for (unsigned c = 0; c < P; c++)
+			assert(!bus[0][c] && !cpu[0][c]);
+		a->io_map_active = true;
+		assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
+		assert(!ua_pcm_hw_free(&play));
+		memset(src[0], 0, sizeof(src[0]));
+		ua.host->mkii_virtual = false;
 		/* Playback prepare clears the ring while capture runs. A timer
 		 * paused for reconfiguration must resume, but a capture STOP
 		 * during the same window must leave the open transport idle.

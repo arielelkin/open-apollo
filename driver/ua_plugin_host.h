@@ -35,6 +35,7 @@ struct ua_strips;
 
 /* ---- module parameters (ua_plugin_host.c) ---- */
 bool ua_mkii_insert_stopped(struct ua_device *ua);
+bool ua_mkii_virtual_parked(struct ua_device *ua);
 bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify);
 bool ua_mkii_inventory(struct ua_device *ua);
 bool ua_mkii_inventory_ready(struct ua_device *ua, bool verify);
@@ -70,8 +71,9 @@ struct ua_plugin_host {
 	/* Cold MkII bench only. The profile is immutable for this probe. */
 	u32 mkii_insert_id;
 	bool mkii_record;
+	bool mkii_virtual;	/* isolated Virtual 1 instead of the two Mic strips */
 	bool mkii_started, mkii_failed, mkii_writing; /* ua->lock */
-	u8 mkii_taps; /* readback evidence for strip and effect, ua->lock */
+	u8 mkii_taps; /* bits 0/1: taps, 2/3: Virtual directory IDs, ua->lock */
 	struct ua_device *ua;
 	struct mutex mutex;		/* long operations; before ua->lock */
 	u64 epoch;			/* ua->lock; never 0 */
@@ -110,6 +112,11 @@ struct ua_plugin_host {
 	struct ua_strips *strips;	/* ua_strips.c, input_strips=1 only */
 	struct delayed_work work;	/* strip passes */
 };
+
+static inline bool ua_mkii_insert_confirmed(const struct ua_plugin_host *h)
+{
+	return h->mkii_taps == (h->mkii_virtual ? 15 : 3);
+}
 
 /* ---- ring primitives exported by ua_dsp.c for ua_dsp_xact.c ---- */
 struct ua_dsp_ring;

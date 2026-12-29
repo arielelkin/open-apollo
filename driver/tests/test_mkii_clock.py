@@ -20,7 +20,8 @@ def test_idle_clock():
                 'bool ua_mkii_inventory', 'bool ua_mkii_inventory_ready',
                 'bool ua_mkii_insert_stopped', 'bool ua_mkii_insert_ready', 'bool ua_mkii_clock_idle')),
         (audio, ('static bool ua_mkii_clock_map', 'int ua_audio_mkii_clock_48k')),
-        (core, ('static ssize_t mkii_clock_48k_store', 'static ssize_t mkii_strips_start_store')),
+        (core, ('static ssize_t mkii_clock_48k_store', 'bool ua_mkii_virtual_parked',
+                'static ssize_t mkii_strips_start_store')),
     ):
         code.extend(csrc.extract(source, signature + '(') for signature in signatures)
     code.append(csrc.source('tests/mkii_clock.c').split('/* driver */')[1])

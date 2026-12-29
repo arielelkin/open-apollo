@@ -126,11 +126,15 @@ MODULE_PARM_DESC(mkii_test_bdf, "Restrict Twin MkII DUO Beta strip probe to this
 static unsigned int mkii_insert_render_id;
 module_param(mkii_insert_render_id, uint, 0444);
 MODULE_PARM_DESC(mkii_insert_render_id,
-		 "Twin MkII DUO: restrict the experimental host to one licensed mono LINE 1 effect of this render ID (0 off)");
+		 "Twin MkII DUO: one licensed mono effect of this render ID (0 off, LINE 1 unless mkii_insert_virtual)");
 static bool mkii_insert_record;
 module_param(mkii_insert_record, bool, 0444);
 MODULE_PARM_DESC(mkii_insert_record,
-		 "Twin MkII insert only: explicitly print LINE 1 through the effect (default dry)");
+		 "Twin MkII insert only: explicitly record through the effect (default dry)");
+static bool mkii_insert_virtual;
+module_param(mkii_insert_virtual, bool, 0444);
+MODULE_PARM_DESC(mkii_insert_virtual,
+		 "Twin MkII DUO: isolated Virtual 1 only, requires mkii_insert_render_id=2054, mkii_insert_record=1 and strip masks 0/1 (default off)");
 
 static bool mkii_inventory;
 module_param(mkii_inventory, bool, 0444);
@@ -1073,7 +1077,8 @@ static long ua_ioctl_get_version(struct ua_device *ua, unsigned long arg)
 	 */
 	if (mkii_insert_render_id)
 		v.reserved[0] = UA_FEAT2_PLUGIN_HOST | UA_FEAT2_PLUGIN_CHAIN |
-				UA_FEAT2_PLUGIN_START_STAGED;
+				UA_FEAT2_PLUGIN_START_STAGED |
+				(mkii_insert_virtual ? UA_FEAT2_PLUGIN_VIRTUAL_INPUTS : 0);
 	else if (ua_plugin_host_enabled())
 		v.reserved[0] |= UA_FEAT2_PLUGIN_HOST | UA_FEAT2_PLUGIN_MULTI_INPUT |
 				 UA_FEAT2_PLUGIN_STEREO | UA_FEAT2_PLUGIN_SWAP |
@@ -5289,6 +5294,18 @@ static ssize_t mkii_clock_48k_store(struct device *dev,
 }
 static DEVICE_ATTR_WO(mkii_clock_48k);
 
+/* Cached observations only. Never change panel or clock settings here. */
+bool ua_mkii_virtual_parked(struct ua_device *ua)
+{
+	const u32 *rb = ua->mixer_rb_data;
+
+	lockdep_assert_held(&ua->lock);
+	return ua->mkii_clock == UA_MKII_CLOCK_NEW && ua->audio.sample_rate == 48000 &&
+	       ua->audio.rate_acked == 48000 && ua->audio.clock_source == 0x0c &&
+	       ua->mixer_rb_seen && ua_mkii_panel_words_valid(rb) &&
+	       ua_mkii_line_parked(rb[2]) && !UA_RB_ALTMON_SEL(rb[6]) && !UA_RB_TALKBACK(rb[6]);
+}
+
 /* Root-only, device-specific, and removed before any driver teardown. */
 static ssize_t mkii_strips_start_store(struct device *dev,
 				       struct device_attribute *attr,
@@ -5299,7 +5316,8 @@ static ssize_t mkii_strips_start_store(struct device *dev,
 
 	mutex_lock(&ua->lock);
 	if ((ua->mkii_clock != UA_MKII_CLOCK_NEW &&
-	     ua->mkii_clock != UA_MKII_CLOCK_VERIFIED) || !ua_mkii_link_ready(ua)) {
+	     ua->mkii_clock != UA_MKII_CLOCK_VERIFIED) || !ua_mkii_link_ready(ua) ||
+	    (ua->host->mkii_virtual && !ua_mkii_virtual_parked(ua))) {
 		ret = -EIO;
 	} else {
 		ret = ua_strips_start_mkii(ua, buf, count);
@@ -5375,6 +5393,8 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if ((mkii_capture_once || ua_mkii_duplex || ua_mkii_panel_test) &&
 	    (!mkii_test_bdf || !ua_strips_wanted() || identify_only))
 		return -EINVAL;
+	if (mkii_insert_virtual && (mkii_insert_render_id != 2054 || !mkii_insert_record))
+		return -EINVAL;
 	if (mkii_insert_record && !mkii_insert_render_id)
 		return -EINVAL;
 	if (mkii_insert_render_id &&
@@ -5441,6 +5461,7 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	ua->host->mkii_insert_id = mkii_insert_render_id;
 	ua->host->mkii_record = mkii_insert_record;
+	ua->host->mkii_virtual = mkii_insert_virtual;
 
 	/* Enable device */
 	ret = pcim_enable_device(pdev);

@@ -546,27 +546,59 @@ static int ua_inst_chain_ids(const struct ua_memspec_row *rows, unsigned int nr,
 	return 0;
 }
 
+/* native_chain_composer replaces the Mic rows with an Input Strip and
+ * four retained delay buffers. The plain strip's 256-word buffers are
+ * independent. No extra pointers into either carrier or effect header. */
+static bool ua_mkii_virtual_rows(const struct ua_memspec_row *rows, unsigned int nr)
+{
+	static const struct ua_memspec_row carrier[] = {
+		{ 1, 10, 0xffffffff, 0 },
+		{ 1, 30, 6, 0 },
+		{ 3, 2048, 0x0100000e, 2 },
+		{ 3, 2048, 0x0100000f, 2 },
+		{ 3, 2048, 0x01000006, 2 },
+		{ 3, 2048, 0x01000007, 2 },
+	};
+	unsigned int i;
+
+	if (nr <= ARRAY_SIZE(carrier) || memcmp(rows, carrier, sizeof(carrier)) ||
+	    rows[6].link != 8 || rows[6].dwords < 5)
+		return false;
+	for (i = 7; i < nr; i++)
+		if (rows[i].link < 0x06000005)
+			return false;
+	return true;
+}
+
+static unsigned int ua_mkii_effect_row(const struct ua_plugin_host *h)
+{
+	return h->mkii_virtual ? 6 : 10;
+}
+
 /* The bench accepts a complete staged mono recipe. ua_inst_check_cmds()
  * already checked bounds and links. Apply the masked writes in order just
  * to channel counts and record taps. The private rows start zero-filled.
- * The effect owns rows 10+, after the nine Mic Input Strip rows. */
+ * The effect follows the Mic (row 10) or Input (row 6) strip. */
 static bool ua_mkii_mono_recipe(const struct ua_memspec_row *rows, unsigned int nr,
-				const u32 *cmd, unsigned int nw, bool record, u32 taps[2])
+				const u32 *cmd, unsigned int nw,
+				const struct ua_plugin_host *h, u32 taps[2])
 {
-	u32 fields[3][5] = {};
+	u32 fields[3][17] = {};
+	unsigned int effect = ua_mkii_effect_row(h);
 	unsigned int i, len;
 
-	if (nr <= 10 || rows[1].link != 6 || rows[10].link != 8)
+	if (nr <= effect || rows[1].link != 6 || rows[effect].link != 8 ||
+	    (h->mkii_virtual && !ua_mkii_virtual_rows(rows, nr)))
 		return false;
 	for (i = 0; i < nw; i += len) {
 		u32 row = cmd[i + 1] >> 24, pos = cmd[i + 1] & 0xffffff;
 		u32 k, mask = cmd[i + 2];
 
 		len = cmd[i] & 0xffff;
-		if (row != 0 && row != 1 && row != 10)
+		if (row != 0 && row != 1 && row != effect)
 			continue;
-		for (k = 3; k < len && pos < 5; k++) {
-			fields[row == 10 ? 2 : row][pos++] = cmd[i + k];
+		for (k = 3; k < len && pos < ARRAY_SIZE(fields[0]); k++) {
+			fields[row == effect ? 2 : row][pos++] = cmd[i + k];
 			while (mask & 1) {
 				pos++;
 				mask >>= 1;
@@ -577,20 +609,24 @@ static bool ua_mkii_mono_recipe(const struct ua_memspec_row *rows, unsigned int 
 	for (i = 0; i < 3; i++)
 		if (fields[i][1] != 1 || fields[i][2] != 1)
 			return false;
+	if (h->mkii_virtual &&
+	    (fields[0][4] != 0x22 || fields[1][0] != 0x40000000 ||
+	     fields[1][5] != 256 || fields[1][8] || fields[1][16] > 200))
+		return false;
 	taps[0] = fields[1][4];
 	taps[1] = fields[2][4];
-	return taps[0] == (record ? 0 : 4) && taps[1] != 0xffcccccc &&
-	       !!(taps[1] & 4) == record;
+	return taps[0] == (h->mkii_record ? 0 : 4) && taps[1] != 0xffcccccc &&
+	       !!(taps[1] & 4) == h->mkii_record;
 }
 
 /* Once staged, only effect parameters may change. The effect header,
  * carrier, record tap and complete routing directory stay immutable. */
-static bool ua_mkii_effect_write(const u32 *cmd, unsigned int nw)
+static bool ua_mkii_effect_write(const u32 *cmd, unsigned int nw, unsigned int effect)
 {
 	unsigned int i;
 
 	for (i = 0; i < nw; i += cmd[i] & 0xffff)
-		if (cmd[i + 1] < ((10u << 24) | 5))
+		if (cmd[i + 1] < ((effect << 24) | 5))
 			return false;
 	return true;
 }
@@ -1139,6 +1175,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	__le32 *dest;
 	unsigned int nw = req->reserved[1], nr = req->reserved[4];
 	unsigned int row = req->reserved[0] >> 24, i, ncmd = 0;
+	unsigned int effect = ua_mkii_effect_row(h);
 	u32 word = req->reserved[0] & 0xffffff, probe[4];
 	bool resync = false;
 	unsigned int dsp = 0;
@@ -1171,7 +1208,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		if (ret < 0)
 			goto unlock;
 		if (h->mkii_insert_id) {
-			if (!in->started || !ua_mkii_effect_write(cmd, nw)) {
+			if (!in->started || !ua_mkii_effect_write(cmd, nw, effect)) {
 				ret = -EPERM;
 				goto unlock;
 			}
@@ -1239,14 +1276,24 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		} else {
 			for (i = 0; i < nr; i++)
 				values[i] = le32_to_cpu(reply[i + 2]);
-			if (h->mkii_insert_id && (row == 1 || row == 10) &&
+			if (h->mkii_insert_id && (row == 1 || row == effect) &&
 			    word <= 4 && word + nr > 4) {
 				u32 tap = values[4 - word];
 
-				if (tap == x->rx_fill || tap != in->mkii_tap_words[row == 10])
+				if (tap == x->rx_fill || tap != in->mkii_tap_words[row == effect])
 					ret = -EPROTO;
 				else
-					h->mkii_taps |= row == 10 ? 2 : 1;
+					h->mkii_taps |= row == effect ? 2 : 1;
+			}
+			if (h->mkii_virtual && !row) {
+				for (i = 7; i <= 9; i += 2) {
+					if (word > i || word + nr <= i)
+						continue;
+					if (values[i - word] != (i == 7 ? 0x83e : h->mkii_insert_id))
+						ret = -EPROTO;
+					else
+						h->mkii_taps |= i == 7 ? 4 : 8;
+				}
 			}
 		}
 	}
@@ -1444,7 +1491,7 @@ static int ua_plugin_start_staged(struct ua_device *ua, struct ua_file *uf,
 	in = ua_inst_find(h, uf, req->handle);
 	ret = !in ? -ENOENT : 0;
 	if (!ret && h->mkii_insert_id &&
-	    (h->mkii_taps != 3 || !ua_mkii_insert_ready(ua, false, true)))
+	    (!ua_mkii_insert_confirmed(h) || !ua_mkii_insert_ready(ua, false, true)))
 		ret = -EPERM;
 	if (!ret && (in->unison || !in->loaded || in->started || in->route_pending ||
 		     !in->strip_override))
@@ -1699,7 +1746,8 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 		case UA_PLUGIN_INST_CREATE:
 			if (req.render_id != ua->host->mkii_insert_id || req.dsp != 1 ||
 			    req.flags != (UA_PLUGIN_CREATE_F_STAGE | UA_PLUGIN_CREATE_F_CHAIN) ||
-			    req.reserved[0] != (UA_INST_SPAN_NONE << 16))
+			    req.reserved[0] != ((UA_INST_SPAN_NONE << 16) |
+						(ua->host->mkii_virtual ? 0x18 : 0)))
 				return -EPERM;
 			break;
 		case UA_PLUGIN_INST_START:
@@ -1830,8 +1878,8 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 	}
 
 	if (ua->host->mkii_insert_id &&
-	    (carrier != 0x846 || nids != 1 ||
-	     !ua_mkii_mono_recipe(rows, req.n_private, cmd, nw, ua->host->mkii_record, taps))) {
+	    (carrier != (ua->host->mkii_virtual ? 0x83e : 0x846) || nids != 1 ||
+	     !ua_mkii_mono_recipe(rows, req.n_private, cmd, nw, ua->host, taps))) {
 		ret = -EPERM;
 		goto out;
 	}

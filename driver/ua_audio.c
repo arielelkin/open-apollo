@@ -4787,6 +4787,13 @@ bool ua_mkii_layout_ready(struct ua_device *ua, bool bench_input)
 		dev_dbg(&ua->pdev->dev, "MkII PCM: layout or strip state not ready\n");
 		return false;
 	}
+	/* Virtual 1 and both monitor returns must remain observable. */
+	if (ua->host->mkii_virtual &&
+	    (!ua_mkii_virtual_parked(ua) || play->slot[4] != 20 || play->ch_id[4] != 0x0701 ||
+	     map->slot[4] != 18 || map->ch_id[4] != 0x0701 ||
+	     map->slot[2] != 26 || map->ch_id[2] != 0x0901 ||
+	     map->slot[3] != 27 || map->ch_id[3] != 0x0902))
+		return false;
 	/* The two analog slots follow the physical inputs. Opening a
 	 * desktop stream neither selects a source nor sets phantom power.
 	 */
@@ -4855,10 +4862,27 @@ static const char *ua_mkii_io_failure(struct ua_device *ua, bool bench_input)
 /* Bench input edits never relax the conditions for opening a PCM. */
 static bool ua_mkii_pcm_ready(struct ua_device *ua)
 {
-	if (ua->host->mkii_insert_id &&
-	    (!ua->host->mkii_started || ua->host->mkii_failed || ua->host->mkii_writing ||
-	     !ua_plugin_dsp_admitted(ua, 1)))
+	struct ua_plugin_host *h = ua->host;
+
+	if (h->mkii_insert_id && (h->mkii_failed || h->mkii_writing ||
+				  !ua_plugin_dsp_admitted(ua, 1)))
 		return false;
+	if (h->mkii_virtual) {
+		/* Plain loopback before CREATE or after a fenced DESTROY.
+		 * No pending or partially confirmed chain may open a PCM. */
+		if (!h->mkii_insert_id || h->epoch != 2 || h->board_query_failures ||
+		    h->xact_leaked || h->fence[0] || h->fence[1] ||
+		    !ua_plugin_dsp_admitted(ua, 0) || ua_strips_mkii_monitor(ua))
+			return false;
+		if (h->n_instances) {
+			if (h->n_instances != 1 || !h->mkii_started || !ua_mkii_insert_confirmed(h))
+				return false;
+		} else if (h->mkii_started || h->mkii_taps) {
+			return false;
+		}
+	} else if (h->mkii_insert_id && !h->mkii_started) {
+		return false;
+	}
 	return (ua->mkii_clock == UA_MKII_CLOCK_NEW ||
 		ua->mkii_clock == UA_MKII_CLOCK_VERIFIED) && !ua_mkii_io_failure(ua, false);
 }
@@ -4952,6 +4976,12 @@ static int ua_pcm_open(struct snd_pcm_substream *sub)
 	snd_pcm_hw_rule_add(runtime, 0, SNDRV_PCM_HW_PARAM_RATE,
 			    ua_pcm_rate_rule, sub, SNDRV_PCM_HW_PARAM_RATE, -1);
 	if (ua->mkii_test) {
+		/* A plain Virtual strip allows PCM even with zero instances.
+		 * Exclude board queries and CREATE before placement, too. */
+		bool isolated = ua->host->mkii_virtual;
+
+		if (isolated && !mutex_trylock(&ua->host->mutex))
+			return -EBUSY;
 		mutex_lock(&ua->lock);
 		if ((ua->mkii_capture_used && !ua_mkii_duplex) ||
 		    (ua->mkii_pcm_open & BIT(sub->stream)) ||
@@ -4963,11 +4993,15 @@ static int ua_pcm_open(struct snd_pcm_substream *sub)
 					     sub->stream, ua->mkii_pcm_open, ch, frames,
 					     audio->transport_running);
 			mutex_unlock(&ua->lock);
+			if (isolated)
+				mutex_unlock(&ua->host->mutex);
 			return -EBUSY;
 		}
 		ua->mkii_capture_used = true;
 		ua->mkii_pcm_open |= BIT(sub->stream);
 		mutex_unlock(&ua->lock);
+		if (isolated)
+			mutex_unlock(&ua->host->mutex);
 	}
 
 	spin_lock_irqsave(&audio->lock, flags);
@@ -5167,7 +5201,7 @@ static u64 ua_capture_slot_bits(const u32 *frame, unsigned int slots)
  * silent; capture returns silence for ALSA channels beyond the map
  * (a stream opened before a layout change).  Caller holds dma_sem (read).
  */
-static int ua_pcm_copy_mapped(struct ua_audio *audio,
+static int ua_pcm_copy_mapped(struct ua_audio *audio, bool virtual_only,
 			      struct snd_pcm_runtime *rt, bool playback,
 			      char *dma_buf, unsigned int hw_frame_sz,
 			      unsigned long start_frame, unsigned long frames,
@@ -5186,6 +5220,9 @@ static int ua_pcm_copy_mapped(struct ua_audio *audio,
 
 	if (user_ch > UA_MAX_CHANNELS || hw_ch > UA_MAX_CHANNELS)
 		return -EINVAL;
+	if (virtual_only && (n != 10 || hw_ch != 46 || map->slot[4] != 20 ||
+			     map->ch_id[4] != 0x0701))
+		return -EPIPE;
 
 	/* Every slot must lie inside the hardware frame */
 	for (c = 0; c < n; c++)
@@ -5201,6 +5238,10 @@ static int ua_pcm_copy_mapped(struct ua_audio *audio,
 			    user_frame_sz)
 				return -EFAULT;
 			memset(hw, 0, hw_frame_sz);
+			if (virtual_only) {
+				hw[20] = tmp[4];
+				continue;
+			}
 			for (c = 0; c < n; c++)
 				if (map->slot[c] != UA_CHAN_NO_SLOT)
 					hw[map->slot[c]] = tmp[c];
@@ -5300,10 +5341,15 @@ static int ua_pcm_copy(struct snd_pcm_substream *sub, int channel,
 	start_frame = hwoff / user_frame_sz;
 
 	if (playback) {
+		bool virtual_only = ua->mkii_test && ua->host->mkii_virtual;
+
 		if (audio->io_map_active) {
-			ret = ua_pcm_copy_mapped(audio, rt, true, dma_buf,
+			ret = ua_pcm_copy_mapped(audio, virtual_only, rt, true, dma_buf,
 						 hw_frame_sz, start_frame,
 						 frames, iter);
+		} else if (virtual_only) {
+			/* Reject linear output and clear the whole span below. */
+			ret = -EPIPE;
 		} else {
 			for (i = 0; i < frames; i++) {
 				unsigned long f = (start_frame + i) %
@@ -5354,7 +5400,7 @@ static int ua_pcm_copy(struct snd_pcm_substream *sub, int channel,
 					false);
 
 		if (audio->io_map_active) {
-			ret = ua_pcm_copy_mapped(audio, rt, false, dma_buf,
+			ret = ua_pcm_copy_mapped(audio, false, rt, false, dma_buf,
 						 hw_frame_sz, start_frame,
 						 frames, iter);
 			goto out;

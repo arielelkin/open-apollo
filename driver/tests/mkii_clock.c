@@ -29,6 +29,8 @@ enum { UA_DIR_PLAY, UA_DIR_REC, UA_DIRS };
 #define ua_mkii_monitor_fresh(ua) true
 #define ua_mkii_panel_words_valid(rb) true
 #define ua_mkii_line_parked(mon) ((mon) == 0x10000)
+#define UA_RB_ALTMON_SEL(v) ((v) >> 28)
+#define UA_RB_TALKBACK(v) ((v) & BIT(8))
 #define UA_RB_PREAMP_48V(flags, ch) ((flags) & BIT((ch)*6 + 3))
 #define ua_strips_mkii_idle(ua) idle
 #define ua_strips_start_mkii(ua, buf, count) (starts++, 0)
@@ -65,7 +67,7 @@ static int direct;
 static struct ua_plugin_host {
 	struct mutex mutex;
 	u32 board_queries, n_instances, xact_count, xact_leaked, mkii_insert_id, board_query_failures;
-	bool mkii_started, mkii_failed;
+	bool mkii_started, mkii_failed, mkii_virtual;
 	bool fence[2];
 	bool (*payload_ready)(struct ua_device *);
 	unsigned long payload_until;
@@ -78,7 +80,8 @@ struct ua_device {
 	struct { bool rings_allocated; struct ua_dsp_ring cmd, resp; } dsp[2];
 	struct { struct device dev; } *pdev;
 	typeof(host) *host;
-	u32 num_dsps, device_type, mkii_clock, mixer_rb_data[4], mixer_rb_generation;
+	u32 num_dsps, device_type, mkii_clock, mixer_rb_data[7], mixer_rb_generation;
+	bool mixer_rb_seen;
 	bool mkii_test, dsps_connected, aceface_done, dsp_inherited;
 	bool mkii_prepared, mkii_pcm_failed;
 	u32 mkii_pcm_open;
@@ -246,6 +249,19 @@ static void insert_ready_test(void)
 	unit.audio.rate_acked = 48000;
 	sample(0x201);
 	assert(ua_mkii_insert_ready(&unit, false, true));
+	assert(!ua_mkii_virtual_parked(&unit));
+	unit.mixer_rb_seen = true;
+	assert(ua_mkii_virtual_parked(&unit));
+	for (unsigned i = 0; i < 17; i++) {
+		unit.mixer_rb_data[2] ^= BIT(i);
+		assert(!ua_mkii_virtual_parked(&unit));
+		unit.mixer_rb_data[2] ^= BIT(i);
+	}
+	unit.mixer_rb_data[6] = BIT(8);
+	assert(!ua_mkii_virtual_parked(&unit));
+	unit.mixer_rb_data[6] = BIT(28);
+	assert(!ua_mkii_virtual_parked(&unit));
+	unit.mixer_rb_data[6] = 0;
 #define DENY(field, value) do { \
 	typeof(field) saved = field; field = value; \
 	assert(!ua_mkii_insert_ready(&unit, false, true)); field = saved; \

@@ -368,7 +368,7 @@ u64 ua_plugin_host_ops(struct ua_device *ua)
 			return ops;
 		if (!h->n_instances)
 			return UA_PLUGIN_OP_BOARD_QUERY | UA_PLUGIN_OP_CREATE;
-		if (!h->mkii_started && h->mkii_taps == 3)
+		if (!h->mkii_started && ua_mkii_insert_confirmed(h))
 			ops |= UA_PLUGIN_OP_START;
 		return ops | UA_PLUGIN_OP_SERVICE;
 	}
