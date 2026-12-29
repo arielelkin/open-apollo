@@ -21,6 +21,7 @@ typedef uint64_t u64;
 #define BIT(n) (1u << (n))
 #define UA_MIXER_BATCH_COUNT 38
 #define UA_PREAMP_GAIN_MIN_DB 10
+#define UA_PREAMP_GAIN_MAX_DB 65
 #define UA_REG_MIXER_SEQ_WR 0
 #define UA_REG_MIXER_SEQ_RD 1
 #define mutex_lock(p) assert(++*(p)==1)

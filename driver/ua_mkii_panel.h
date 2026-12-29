@@ -60,10 +60,15 @@ enum ua_mkii_panel_scope {
 	UA_MKII_MONITOR, UA_MKII_HEADPHONES, UA_MKII_LINE, UA_MKII_BENCH_INPUT,
 };
 
+static bool ua_mkii_muted(u32 mon)
+{
+	return UA_RB_MON_MUTE(mon) &&
+		!UA_RB_MON_DIM(mon) && !UA_RB_MON_MONO(mon);
+}
+
 static bool ua_mkii_parked(u32 mon)
 {
-	return !UA_RB_MON_VOLUME(mon) && UA_RB_MON_MUTE(mon) &&
-		!UA_RB_MON_DIM(mon) && !UA_RB_MON_MONO(mon);
+	return !UA_RB_MON_VOLUME(mon) && ua_mkii_muted(mon);
 }
 
 static bool ua_mkii_line_parked(u32 mon)
@@ -112,6 +117,7 @@ static bool ua_mkii_panel_eligible(struct ua_device *ua, enum ua_mkii_panel_scop
 {
 	const u32 *rb = ua->mixer_rb_data;
 	bool bench = scope == UA_MKII_BENCH_INPUT;
+	bool independent = bench && ua_mkii_relay_profile();
 	bool input = bench || scope == UA_MKII_LINE;
 	bool hp = scope == UA_MKII_HEADPHONES;
 	unsigned int i;
@@ -123,18 +129,13 @@ static bool ua_mkii_panel_eligible(struct ua_device *ua, enum ua_mkii_panel_scop
 	if (UA_RB_HIZ_DETECT(rb[0], 0) ||
 	    UA_RB_ALTMON_SEL(rb[6]) || UA_RB_TALKBACK(rb[6]))
 		return false;
-	/* The combined desktop profile addresses a relay by operation ID.
-	 * Either valid PREAMP selection can stay in place. The complete
-	 * selector still participates in generation and acknowledgement.
+	/* Only the combined desktop profile addresses relays independently
+	 * of the encoder. Its selector and output levels must still match
+	 * the original snapshot throughout the operation.
 	 */
-	if (mkii_controls != 1) {
-		if (UA_RB_HP_FOCUS_VALID(rb[0])) {
-			if (UA_RB_HP_FOCUS_HP(rb[0]))
-				return false;
-		} else if (!ua_mkii_relay_profile()) {
-			return false;
-		}
-	}
+	if (mkii_controls != 1 && !independent &&
+	    (!UA_RB_HP_FOCUS_VALID(rb[0]) || UA_RB_HP_FOCUS_HP(rb[0])))
+		return false;
 	if (!mkii_controls && (UA_RB_MON_DIM(rb[2]) || UA_RB_MON_MONO(rb[2])))
 		return false;
 	if (input || hp) {
@@ -142,7 +143,12 @@ static bool ua_mkii_panel_eligible(struct ua_device *ua, enum ua_mkii_panel_scop
 			return false;
 		if (bench && mkii_controls != 2 && !(ua_mkii_desktop() && mkii_source_switch))
 			return false;
-		if (bench && !ua_mkii_line_parked(rb[2]))
+		if (independent) {
+			/* MON mute does not silence HP. Never move either level. */
+			if (!ua_mkii_muted(rb[2]) || UA_RB_MON_VOLUME(rb[2]) > 192 ||
+			    UA_RB_HP1_VOLUME(rb[2]))
+				return false;
+		} else if (bench && !ua_mkii_line_parked(rb[2]))
 			return false;
 		if (hp && (UA_RB_MON_VOLUME(rb[2]) > 136 ||
 			   UA_RB_MON_DIM(rb[2]) || UA_RB_MON_MONO(rb[2])))
@@ -153,22 +159,26 @@ static bool ua_mkii_panel_eligible(struct ua_device *ua, enum ua_mkii_panel_scop
 			return false;
 	}
 	for (i = 0; i < 2; i++) {
-		int gain = ua_preamp_gain_db_from_code(UA_RB_PREAMP_GAINC(rb[3], i));
+		/* Do not admit reserved GainC codes that display as 65 dB. */
+		int gain = UA_RB_PREAMP_GAIN_DB(rb[3], i);
 
-		if (UA_RB_PREAMP_48V(rb[0], i) || (!mkii_controls && gain < 28) || gain > 47)
+		if (UA_RB_PREAMP_48V(rb[0], i) || (!mkii_controls && gain < 28) ||
+		    gain > (independent ? UA_PREAMP_GAIN_MAX_DB : 47))
 			return false;
 		if (input) {
 			if (gain < UA_PREAMP_GAIN_MIN_DB || ua->audio.preamp[i].custom ||
 			    ua->audio.preamp[i].unison_owned)
 				return false;
 		}
+		if (independent && UA_RB_PREAMP_LINK(rb[0], i))
+			return false;
 		if (!bench && (!UA_RB_PREAMP_MICLINE(rb[0], i) || UA_RB_PREAMP_LINK(rb[0], i)))
 			return false;
 	}
 	/* The only bench states are unlinked with at most one MIC,
 	 * or a matched LINE pair with both link bits set.
 	 */
-	if (!bench)
+	if (!bench || independent)
 		return true;
 	if (UA_RB_PREAMP_LINK(rb[0], 0) != UA_RB_PREAMP_LINK(rb[0], 1))
 		return false;

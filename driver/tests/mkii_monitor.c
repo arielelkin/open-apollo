@@ -1339,6 +1339,66 @@ static void desktop_relays(void)
 
 	ua_mixer_state_proc_read(&(struct snd_info_entry){ &unit }, NULL);
 
+	/* PREAMP 1, LINE 1 at 21 dB, LINE 2 at 22 dB, Spotify at -49 dB.
+	 * Only the user mutes or unmutes. Changing the source never touches
+	 * the monitor mailbox or sends and the listening level survives.
+	 */
+	relay_runtime();
+	rb[0] = 0x41;
+	rb[2] = 94;
+	rb[3] = 0x434c;
+	readback();
+	assert(change(UA_MKII_MICLINE1, 0) == -ESTALE && !s->attempted && !writes);
+	assert(!change(UA_MKII_MUTE, 1));
+	assert(!change(UA_MKII_MICLINE1, 0) && last_mask == BIT(0));
+	assert(!change(UA_MKII_MICLINE1, 1) && last_mask == BIT(0));
+	assert(rb[2] == (BIT(16) | 94) && rb[3] == 0x434c && !sends);
+	assert(!change(UA_MKII_MUTE, 0) && rb[2] == 94 && s->verified == 4);
+
+	/* Muting must keep the actual listening level. Two unlinked MICs
+	 * may coexist, even with the selector on HP. All eight edits
+	 * preserve output settings and the other channel's source and PAD.
+	 */
+	for (int first = 0; first < 2; first++) {
+		int other = first ^ 1;
+		u32 level = BIT(16) | (first ? 192 : 94);
+		u32 gain = first ? (1 << 6) | 56 : (56 << 6) | 1;
+		u32 focus = BIT(27) | (first ? BIT(26) : 0);
+
+		relay_runtime();
+		rb[0] = focus | 0x41;
+		rb[2] = level;
+		rb[3] = gain;
+		readback();
+		assert(!change(UA_MKII_MICLINE1 + first, 0));
+		assert(!change(UA_MKII_MICPAD1 + first, 1));
+		assert(!change(UA_MKII_MICLINE1 + other, 0));
+		assert(!change(UA_MKII_MICPAD1 + other, 1));
+		assert(rb[0] == (focus | 0x82));
+		assert(!change(UA_MKII_MICPAD1 + first, 0));
+		assert(!change(UA_MKII_MICLINE1 + first, 1));
+		assert(rb[0] == (focus | BIT(6 * first) | BIT(6 * other + 1)));
+		assert(!change(UA_MKII_MICPAD1 + other, 0));
+		assert(!change(UA_MKII_MICLINE1 + other, 1));
+		assert(rb[0] == (focus | 0x41) && rb[2] == level && rb[3] == gain);
+		assert(s->verified == 8 && !s->invalid && writes == 48 && !sends);
+	}
+
+	/* Both nonzero positions are valid, but a volume turn cannot be
+	 * used to confirm a request against a different panel snapshot. */
+	relay_runtime();
+	rb[2] |= 94;
+	readback();
+	fault = KNOB;
+	assert(change(UA_MKII_MICLINE1, 0) == -ESTALE && !writes && !s->invalid);
+
+	relay_runtime();
+	rb[2] |= 94;
+	readback();
+	fault = WRONG_GAIN; /* MON level changes after publication. */
+	assert(change(UA_MKII_MICLINE1, 0) == -EIO && s->invalid && !s->verified);
+	assert(s->published == 1 && writes == 6 && !sends);
+
 	/* Both starting positions are valid. A change between them still
 	 * expires the gesture, or invalidates a write already published.
 	 */
@@ -1399,22 +1459,25 @@ static void desktop_relays(void)
 	for (int ch = 0; ch < 2; ch++) {
 #define REJECT_PAD(expr) do { relay_runtime(); rb[0] &= ~BIT(ch * 6); expr; readback(); \
 	assert(change(UA_MKII_MICPAD1 + ch, 1) == -ESTALE && !writes && !s->attempted && !sends); } while (0)
-		REJECT_PAD(rb[0] &= ~BIT((1 - ch) * 6));
+		REJECT_PAD(rb[0] |= BIT(2));
+		REJECT_PAD(rb[0] |= BIT(8));
 		REJECT_PAD(rb[0] |= BIT(2) | BIT(8));
 		REJECT_PAD(rb[0] |= BIT(3));
 		REJECT_PAD(rb[0] |= BIT(9));
 		REJECT_PAD(rb[0] |= BIT(24));
-		REJECT_PAD(rb[0] |= BIT(26));
+		REJECT_PAD(rb[0] |= BIT(26); rb[2] = 94);
 		REJECT_PAD(rb[0] &= ~BIT(27); rb[3] |= BIT(29));
-		REJECT_PAD(rb[0] &= ~BIT(27); rb[2] |= 1);
+		REJECT_PAD(rb[0] &= ~BIT(27); rb[2] = 94);
 		REJECT_PAD(rb[0] &= ~BIT(27); rb[2] |= BIT(8));
 		REJECT_PAD(rb[2] = 0);
-		REJECT_PAD(rb[2] |= 1);
+		REJECT_PAD(rb[2] |= 193);
 		REJECT_PAD(rb[2] |= BIT(8));
 		REJECT_PAD(rb[2] |= BIT(17));
 		REJECT_PAD(rb[2] |= BIT(31));
-		REJECT_PAD(rb[3] = 39 | (30 << 6)); /* 48 dB */
-		REJECT_PAD(rb[3] = 30 | (39 << 6));
+		REJECT_PAD(rb[3] = 30 << 6);
+		REJECT_PAD(rb[3] = 30);
+		REJECT_PAD(rb[3] = 57 | (30 << 6)); /* Reserved code, displays as 65 dB. */
+		REJECT_PAD(rb[3] = 30 | (63 << 6));
 		REJECT_PAD(rb[6] |= BIT(8));
 		REJECT_PAD(rb[6] |= BIT(28));
 		REJECT_PAD(unit.audio.preamp[1].custom = true);

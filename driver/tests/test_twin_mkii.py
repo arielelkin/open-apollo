@@ -429,8 +429,8 @@ int main(void)
     assert 'panel changed generation 35\nmonitor unmuted_at_zero 1\n' in changes[0]
     assert 'panel changed generation 35\nmonitor unmuted_at_zero 0\n' in changes[1]
     assert 'panel sample_ns' not in other + twin + changes[0]
-    assert 'relay_focus' not in other + twin + changes[0]
-    assert panel.decode(changes[1])[1]['relay_preamp_focus'] is True
+    assert 'relay_' not in other + twin + changes[0]
+    assert panel.decode(changes[1])[1]['relay_muted'] is True
     assert 'panel sample_ns 47000000000 words 00000201 8001002b 000007de c0000040\n' in changes[1]
     assert 'synch_in 2' not in other + twin + changes[0]
     assert 'synch_in 2 meter 0345\n' in changes[1]

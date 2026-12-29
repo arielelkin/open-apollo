@@ -68,13 +68,14 @@ static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value
 		    !(mkii_mic_gain && (id == UA_MKII_GAIN1 || id == UA_MKII_GAIN2)))
 			return -EPERM;
 	} else if (id >= UA_MKII_MICLINE1) {
-		/* From linked LINE only unlink. From MIC only its own PAD
-		 * or its return to LINE. Never switch the other input.
+		/* The combined desktop profile checks both unlinked preamps
+		 * throughout confirmation. Older profiles require a LINE peer.
 		 */
 		if (id == UA_MKII_LINK) {
 			if (!ua_mkii_link_matched(rb))
 				return -EPERM;
-		} else if (UA_RB_PREAMP_LINK(rb[0], 0) || !UA_RB_PREAMP_MICLINE(rb[0], ch ^ 1)) {
+		} else if (UA_RB_PREAMP_LINK(rb[0], 0) ||
+			   (!ua_mkii_relay_profile() && !UA_RB_PREAMP_MICLINE(rb[0], ch ^ 1))) {
 			return -EPERM;
 		}
 	}

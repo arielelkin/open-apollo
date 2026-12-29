@@ -615,14 +615,11 @@ both sends were off and both output levels stayed at minimum. This checks
 control state. Rejection of unsafe states and the converted-session
 exclusion have software coverage only.
 
-The hardware checks above used MON selection. In the combined desktop
-profile, a single `relay_focus monitor input1 input2` row in `mixer_state`
-indicates support for either PREAMP selection. The row describes the
-profile. The clock and panel checks still determine availability.
-The operation addresses the input named by the client. Leave the knob
-and buttons untouched until confirmation.
-Older drivers and the source-only and bench profiles require MON selection.
-HP selection is excluded.
+The hardware checks above used MON selection. The earlier combined
+desktop profile advertised `relay_focus monitor input1 input2` in
+`mixer_state`. This also allowed either PREAMP selection. It required
+MON muted at minimum, HP at minimum, gains of 10–47 dB and the other
+input on LINE. The source-only and bench profiles require MON selection.
 
 On the same DUO at native 48 kHz, with all audio jacks empty and both
 gains at 22 dB, the operator selected PREAMP 2 and used Console to
@@ -635,10 +632,19 @@ released the device on normal quit. This measured relay readback only.
 Edits to the input selected on the panel and CLI writes with either
 PREAMP selected have software coverage only.
 
-Mute MON at minimum and set HP to minimum. Both sends,
-DIM, MONO, ALT, talkback, Hi-Z, link and both stored 48V flags must be
-off. Both preamps must be unowned, with gains from 10 to 47 dB and the
-other input on LINE. In mode 3 the driver rechecks these conditions on
+The new combined profile advertises `relay_mode muted`. **Software
+coverage only** for keeping the muted MON level, selecting HP, using
+two independent MICs or switching above 47 dB. The user must mute MON.
+The driver never changes either output level or unmutes either output
+for an input change. HP must be at minimum. Either input can be MIC or
+LINE and either gain can be 10–65 dB. Both raw gain codes must be valid.
+PAD applies to MIC only. The client names the input independently of
+the physical selector.
+
+Both monitor sends, DIM, MONO, ALT, talkback, Hi-Z, link and both
+stored 48V flags must be off. Neither preamp can have a custom or
+Unison owner. Leave the panel untouched until confirmation.
+In mode 3 the driver rechecks these conditions on
 every serviced sample and each time the request wakes, even if the
 panel generation is unchanged. Ownership and direct routing are checked
 from cached state. An unchanged original sample may lag DSP consumption. Two
