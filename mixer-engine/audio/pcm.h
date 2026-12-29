@@ -3,6 +3,7 @@
 #define OA_STEREO_PCM_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 enum { FRAMES = 2048, RATE = 48000, RING = 8192, OUTPUTS = 10, INPUTS = 16 };
 /* The hardware ring stays fixed. Leave a full graph request in ALSA
@@ -13,6 +14,12 @@ enum {
     PLAYBACK_LEAD = DESKTOP_QUANTUM + 2 * DESKTOP_FRAMES,
 };
 #define TEST_DIVISOR 64 /* Historical test sessions peak at -36.1 dBFS. */
+
+typedef struct _snd_pcm snd_pcm_t;
+int oa_pcm_configure(snd_pcm_t *pcm, bool capture, unsigned period, unsigned avail);
+int oa_pcm_wait(snd_pcm_t *pcm, unsigned watermark);
+int oa_pcm_block(snd_pcm_t *pcm, bool capture, int32_t *data, unsigned count,
+                 const char **stage);
 
 int run_pcm(bool capture, bool unity, bool desktop);
 

@@ -15,7 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 
-static int configure(snd_pcm_t *pcm, bool capture, unsigned period, unsigned avail)
+int oa_pcm_configure(snd_pcm_t *pcm, bool capture, unsigned period, unsigned avail)
 {
     snd_pcm_hw_params_t *hw;
     snd_pcm_sw_params_t *sw;
@@ -85,7 +85,7 @@ static uint64_t monotonic_ns(void)
 
 /* Nonblocking readi() can return every few samples even with avail_min
  * set. Return the observed availability at the watermark. */
-static int wait_pcm(snd_pcm_t *pcm, unsigned watermark)
+int oa_pcm_wait(snd_pcm_t *pcm, unsigned watermark)
 {
     for (;;) {
         snd_pcm_sframes_t avail = snd_pcm_avail_update(pcm);
@@ -114,8 +114,8 @@ static int desktop_block(uint64_t completed, int32_t *data)
     return n == (ssize_t)size ? 1 : !n ? 0 : -EPROTO;
 }
 
-static int pcm_block(snd_pcm_t *pcm, bool capture, int32_t *data, snd_pcm_uframes_t count,
-                     const char **stage)
+int oa_pcm_block(snd_pcm_t *pcm, bool capture, int32_t *data, unsigned count,
+                 const char **stage)
 {
     while (count) {
         snd_pcm_sframes_t n =
@@ -133,7 +133,7 @@ static int pcm_block(snd_pcm_t *pcm, bool capture, int32_t *data, snd_pcm_uframe
         if (!n || (snd_pcm_uframes_t)n > count)
             return -EIO;
         data += n * (capture ? INPUTS : OUTPUTS);
-        count -= (snd_pcm_uframes_t)n;
+        count -= (unsigned)n;
     }
     return 0;
 }
@@ -161,11 +161,11 @@ int run_pcm(bool capture, bool unity, bool desktop)
     bool opened = err >= 0;
     if (opened) {
         stage = "alsa-configure";
-        err = configure(pcm, capture, period, avail);
+        err = oa_pcm_configure(pcm, capture, period, avail);
         if (err >= 0 && desktop && !capture) {
             stage = "silent-prefill";
             for (unsigned i = 0; err >= 0 && i < RING; i += period)
-                err = pcm_block(pcm, false, block, period, &stage);
+                err = oa_pcm_block(pcm, false, block, period, &stage);
             if (err >= 0)
                 previous_write = monotonic_ns();
         }
@@ -173,7 +173,7 @@ int run_pcm(bool capture, bool unity, bool desktop)
             /* The first capture read starts the PCM. */
             if (desktop && (!capture || completed)) {
                 stage = "alsa-watermark";
-                err = wait_pcm(pcm, avail);
+                err = oa_pcm_wait(pcm, avail);
                 if (!capture) {
                     writable = err;
                     request = reply = submit = 0;
@@ -206,7 +206,7 @@ int run_pcm(bool capture, bool unity, bool desktop)
             stage = capture ? "alsa-read" : "alsa-write";
             if (desktop && !capture)
                 submit = monotonic_ns();
-            err = pcm_block(pcm, capture, block, period, &stage);
+            err = oa_pcm_block(pcm, capture, block, period, &stage);
             if (err < 0) {
                 if (err == -EPIPE)
                     reason = "XRUN";
