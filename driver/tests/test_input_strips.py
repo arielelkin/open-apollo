@@ -715,7 +715,9 @@ static int ua_dsp_set_bus_param(struct ua_device *ua, u32 bus, u32 param,
 {
 	assert(ua->lock.held && ua->device_type == UA_DEV_APOLLO_TWIN_MKII);
 	assert(bus_owner[bus] == 1 && param == 0 && side == direct_calls % 2);
-	if (ua->host->mkii_virtual)
+	if (ua->host->mkii_desktop_insert)
+		assert(bus == (direct_calls < 4 ? direct_calls / 2 : 24) && direct_calls < 6 && !value);
+	else if (ua->host->mkii_virtual)
 		assert(bus == 24 && direct_calls < 2 && !value);
 	else {
 		assert(value == (direct_calls >= 4 && direct_calls < 8 ? 0x3f3504f3U : 0));
@@ -1592,7 +1594,7 @@ def test_waits_are_off_lock():
     stop = csrc.extract(csrc.source('ua_core.c'), 'static ssize_t mkii_strips_stop_store(')
     assert stop.index('mutex_unlock(&ua->lock)') < stop.index('ua_plugin_fence_wait(')
     assert set(hooks) <= {'ua_strips_init(', 'ua_strips_proc(',
-                          'ua_strips_model_known(', 'ua_strips_wanted(',
+                          'ua_strips_model_known(', 'ua_strips_wanted(', 'ua_strips_mkii_desktop_config(',
                           'ua_strips_live(', 'ua_strips_mkii_monitor(', 'ua_strips_mkii_idle(',
                           'ua_strips_start_mkii(', 'ua_strips_stop_mkii('}, hooks
 
@@ -1893,6 +1895,7 @@ int main(void)
 	assert(ua_strips_stop_mkii(&dev) == -EPERM);
 	host.mkii_started = false;
 	assert(!ua_strips_stop_mkii(&dev));
+	assert(host.strips->n == 2 && host.strips->n_mic == 2);
 	mutex_unlock(&dev.lock);
 	assert(!ua_plugin_fence_wait(&dev, 1));
 	mutex_unlock(&host.mutex);
@@ -2099,6 +2102,7 @@ typedef unsigned int u32;
 #define lockdep_assert_held(x) ((void)0)
 static bool mkii_capture_once, ua_mkii_duplex, live = true, link = true;
 static unsigned int mkii_controls;
+#define READ_ONCE(v) (v)
 #define UA_REG_AX_CONTROL 0
 #define UA_REG_DMA_CTRL 1
 #define UA_AX_CTRL_START 15
@@ -2115,6 +2119,7 @@ static u32 regs[] = {15, 7};
 struct ua_chan_map { int channels, slot[5], ch_id[5]; };
 struct ua_audio {
     struct ua_chan_map chan_map[2];
+    unsigned transport_gen, mkii_stops;
     int io_ready, io_layout_stale, transport_running, io_map_active, io_map_rate;
     int ax_fault_latch, buf_frame_size, io_desc_bad[2], rec_channels, play_channels;
     struct { int valid, count; } io_desc[2];
@@ -2124,12 +2129,12 @@ static bool admitted = true;
 static bool dsp0 = true, parked = true;
 static int monitor;
 #define ua_plugin_dsp_admitted(ua, i) ((i) ? admitted : dsp0)
-#define ua_mkii_virtual_parked(ua) parked
+#define ua_mkii_virtual_panel_ready(ua) parked
 #define ua_strips_mkii_monitor(ua) monitor
 static struct ua_plugin_host {
     u32 mkii_insert_id, epoch, board_query_failures, xact_leaked, n_instances, mkii_taps;
     u32 mkii_service_gen;
-    bool mkii_started, mkii_failed, mkii_writing, mkii_virtual, fence[2];
+    bool mkii_started, mkii_failed, mkii_writing, mkii_virtual, mkii_desktop_insert, fence[2];
 } host;
 struct ua_device { typeof(host) *host; struct ua_audio audio; u32 mixer_rb_data[4], mkii_clock;
                    bool mixer_rb_seen, aceface_done, mkii_pcm_failed; };

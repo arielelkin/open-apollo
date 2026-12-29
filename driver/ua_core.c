@@ -123,6 +123,12 @@ bool ua_mkii_desktop(void)
 
 MODULE_INFO(mkii_relay_profile, "1");
 
+static bool mkii_desktop_insert;
+module_param(mkii_desktop_insert, bool, 0444);
+MODULE_INFO(mkii_desktop_insert, "1");
+MODULE_PARM_DESC(mkii_desktop_insert,
+		 "Twin MkII DUO: one authorized Virtual 1 insert alongside two dry inputs and desktop MON/HP at native 48 kHz, direct sends disabled (default off)");
+
 bool ua_mkii_relay_profile(void)
 {
 	return ua_mkii_desktop() && mkii_preamp_edits && mkii_source_switch &&
@@ -131,6 +137,8 @@ bool ua_mkii_relay_profile(void)
 
 static bool ua_mkii_clock_profile(void)
 {
+	if (mkii_desktop_insert)
+		return false;
 	return (ua_mkii_desktop() && !mkii_source_switch && !mkii_mic_controls) ||
 		ua_mkii_relay_profile();
 }
@@ -153,7 +161,7 @@ MODULE_PARM_DESC(mkii_insert_record,
 static bool mkii_insert_virtual;
 module_param(mkii_insert_virtual, bool, 0444);
 MODULE_PARM_DESC(mkii_insert_virtual,
-		 "Twin MkII DUO: isolated Virtual 1 only, requires mkii_insert_render_id=2054, mkii_insert_record=1 and strip masks 0/1 (default off)");
+		 "Twin MkII DUO: Virtual 1 with mkii_insert_render_id=2054, mkii_insert_record=1 and strip masks 0/1 (3/1 with mkii_desktop_insert, default off)");
 
 static bool mkii_inventory;
 module_param(mkii_inventory, bool, 0444);
@@ -4114,7 +4122,8 @@ static bool ua_ioctl_touches_dsp_pools(unsigned int cmd)
 static long ua_ioctl_dispatch(struct ua_device *ua, struct ua_file *uf,
 			      unsigned int cmd, unsigned long arg)
 {
-	if (ua_mkii_panel_test || mkii_monitor_test || mkii_controls)
+	if (ua_mkii_panel_test || mkii_monitor_test ||
+	    (mkii_controls && !(ua->mkii_test && mkii_desktop_insert)))
 		return -EPERM;
 	/* A passed fd must not confer privileges. Deny even raw-capable
 	 * callers everything outside the selected profile before any taint. */
@@ -5182,7 +5191,7 @@ bool ua_mkii_insert_stopped(struct ua_device *ua)
 }
 
 /* Staging and routing are stopped-only. A running SERVICE transaction
- * requires both halves of a verified duplex transport. No mixer writes. */
+ * requires both halves of a verified duplex transport. */
 bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
 {
 	struct ua_plugin_host *h = ua->host;
@@ -5197,6 +5206,13 @@ bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
 	    !ua_plugin_dsp_admitted(ua, 0) || !ua_plugin_dsp_admitted(ua, 1) ||
 	    !ua_pool_owner_idle(h->dsp[0].pools) || !ua_mkii_layout_ready(ua, false) ||
 	    ua_strips_mkii_monitor(ua) != 0)
+		return false;
+	/* One staging window before desktop PCM. Once streaming starts,
+	 * only SERVICE on this original duplex generation can pass here.
+	 * DESTROY uses the separate stopped-hardware gate. */
+	if (h->mkii_desktop_insert && a->transport_gen &&
+	    (!running || a->transport_gen != 1 || !a->transport_running ||
+	     READ_ONCE(a->mkii_stops)))
 		return false;
 	/* After live SERVICE the sole Virtual instance is bound to this
 	 * transport. DESTROY checks stopped hardware independently. */
@@ -5348,15 +5364,30 @@ static ssize_t mkii_clock_48k_store(struct device *dev,
 static DEVICE_ATTR_WO(mkii_clock_48k);
 
 /* Cached observations only. Never change panel or clock settings here. */
-bool ua_mkii_virtual_parked(struct ua_device *ua)
+bool ua_mkii_virtual_panel_ready(struct ua_device *ua)
 {
 	const u32 *rb = ua->mixer_rb_data;
+	struct ua_audio *a = &ua->audio;
 
 	lockdep_assert_held(&ua->lock);
-	return ua->mkii_clock == UA_MKII_CLOCK_NEW && ua->audio.sample_rate == 48000 &&
-	       ua->audio.rate_acked == 48000 && ua->audio.clock_source == 0x0c &&
-	       ua->mixer_rb_seen && ua_mkii_panel_words_valid(rb) &&
-	       ua_mkii_line_parked(rb[2]) && !UA_RB_ALTMON_SEL(rb[6]) && !UA_RB_TALKBACK(rb[6]);
+	if (ua->mkii_clock != UA_MKII_CLOCK_NEW || a->sample_rate != 48000 ||
+	    a->rate_acked != 48000 || a->clock_source != 0x0c ||
+	    !ua->mixer_rb_seen || !ua_mkii_panel_words_valid(rb) ||
+	    UA_RB_ALTMON_SEL(rb[6]) || UA_RB_TALKBACK(rb[6]))
+		return false;
+	if (ua->host->mkii_desktop_insert) {
+		if (!ua_mkii_monitor_fresh(ua) || !a->clock_lock_valid ||
+		    !READ_ONCE(a->clock_locked) || a->clock_lock_changes ||
+		    UA_RB_PREAMP_48V(rb[0], 0) || UA_RB_PREAMP_48V(rb[0], 1))
+			return false;
+		/* Preserve parked startup through strip placement, both PCM
+		 * prepares and joining the transport. Only then allow levels. */
+		if (a->transport_running && a->transport_gen == 1 &&
+		    READ_ONCE(a->running_subs) == (BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC)) &&
+		    !READ_ONCE(a->mkii_stops))
+			return UA_RB_MON_VOLUME(rb[2]) <= 192;
+	}
+	return ua_mkii_line_parked(rb[2]);
 }
 
 /* Root-only, device-specific, and removed before any driver teardown. */
@@ -5370,7 +5401,7 @@ static ssize_t mkii_strips_start_store(struct device *dev,
 	mutex_lock(&ua->lock);
 	if ((ua->mkii_clock != UA_MKII_CLOCK_NEW &&
 	     ua->mkii_clock != UA_MKII_CLOCK_VERIFIED) || !ua_mkii_link_ready(ua) ||
-	    (ua->host->mkii_virtual && !ua_mkii_virtual_parked(ua))) {
+	    (ua->host->mkii_virtual && !ua_mkii_virtual_panel_ready(ua))) {
 		ret = -EIO;
 	} else {
 		ret = ua_strips_start_mkii(ua, buf, count);
@@ -5448,13 +5479,17 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return -EINVAL;
 	if (mkii_insert_virtual && (mkii_insert_render_id != 2054 || !mkii_insert_record))
 		return -EINVAL;
+	if (mkii_desktop_insert && (!mkii_insert_virtual || !ua_mkii_relay_profile() ||
+				    !ua_strips_mkii_desktop_config()))
+		return -EINVAL;
 	if (mkii_insert_record && !mkii_insert_render_id)
 		return -EINVAL;
 	if (mkii_insert_render_id &&
 	    (mkii_insert_render_id < UA_BOARD_QUERY_BASE ||
 	     mkii_insert_render_id >= UA_BOARD_QUERY_BASE + UA_BOARD_QUERY_WORDS ||
-	     !ua_mkii_duplex || mkii_inventory || mkii_controls || mkii_monitor_test ||
-	     mkii_source_switch || mkii_mic_controls || mkii_mic_gain))
+	     !ua_mkii_duplex || mkii_inventory || mkii_monitor_test ||
+	     (!mkii_desktop_insert && (mkii_controls || mkii_source_switch ||
+				       mkii_mic_controls || mkii_mic_gain))))
 		return -EINVAL;
 	if (mkii_inventory && (!mkii_test_bdf || identify_only || !ua_strips_wanted() ||
 			       ua_mkii_duplex || mkii_capture_once || ua_mkii_panel_test ||
@@ -5515,6 +5550,7 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ua->host->mkii_insert_id = mkii_insert_render_id;
 	ua->host->mkii_record = mkii_insert_record;
 	ua->host->mkii_virtual = mkii_insert_virtual;
+	ua->host->mkii_desktop_insert = mkii_desktop_insert;
 
 	/* Enable device */
 	ret = pcim_enable_device(pdev);

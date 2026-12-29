@@ -64,6 +64,10 @@ def test_desktop(tmp_path):
         assert send(1, bad) == 4
 
 
+def test_desktop_insert(tmp_path):
+    subprocess.run([build_desktop(tmp_path), 'insert'], check=True, timeout=10)
+
+
 def test_abandoned_prefill():
     """hw_free must clear the ring even if playback START never arrived."""
     with tempfile.TemporaryDirectory() as temp:

@@ -36,7 +36,8 @@ struct ua_xact;
 
 /* ---- module parameters (ua_plugin_host.c) ---- */
 bool ua_mkii_insert_stopped(struct ua_device *ua);
-bool ua_mkii_virtual_parked(struct ua_device *ua);
+bool ua_mkii_virtual_panel_ready(struct ua_device *ua);
+bool ua_strips_mkii_desktop_config(void);
 bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify);
 bool ua_mkii_insert_hold(struct ua_device *ua, struct ua_xact *x, unsigned long *flags);
 void ua_mkii_release_running(struct ua_device *ua, unsigned long flags);
@@ -71,10 +72,11 @@ struct ua_unison_image {
 struct ua_plugin_host {
 	bool (*payload_ready)(struct ua_device *ua);
 	unsigned long payload_until;
-	/* Cold MkII bench only. The profile is immutable for this probe. */
+	/* Cold MkII only. The profile is immutable for this probe. */
 	u32 mkii_insert_id;
 	bool mkii_record;
-	bool mkii_virtual;	/* isolated Virtual 1 instead of the two Mic strips */
+	bool mkii_virtual;	/* the sole insert targets Virtual 1 */
+	bool mkii_desktop_insert; /* retain two dry Mic strips alongside it */
 	bool mkii_started, mkii_failed, mkii_writing; /* ua->lock */
 	u8 mkii_taps; /* bits 0/1: taps, 2/3: Virtual directory IDs, ua->lock */
 	u32 mkii_service_gen; /* sole Virtual lease's first live transport, ua->lock */

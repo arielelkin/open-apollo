@@ -29,6 +29,7 @@ enum { UA_DIR_PLAY, UA_DIR_REC, UA_DIRS };
 #define ua_mkii_monitor_fresh(ua) true
 #define ua_mkii_panel_words_valid(rb) true
 #define ua_mkii_line_parked(mon) ((mon) == 0x10000)
+#define UA_RB_MON_VOLUME(mon) ((mon) & 255)
 #define UA_RB_ALTMON_SEL(v) ((v) >> 28)
 #define UA_RB_TALKBACK(v) ((v) & BIT(8))
 #define UA_RB_PREAMP_48V(flags, ch) ((flags) & BIT((ch)*6 + 3))
@@ -50,7 +51,7 @@ struct ua_audio {
 	struct { u32 channels; } chan_map[2];
 	bool connected, transport_running, ax_fault_latch, dsp_service_running;
 	unsigned long running_subs;
-	u32 transport_gen, rate_index, sample_rate, clock_source, fw_rate_mask, clock_src_mask;
+	u32 transport_gen, mkii_stops, rate_index, sample_rate, clock_source, fw_rate_mask, clock_src_mask;
 	bool clock_locked, clock_lock_valid;
 	u32 clock_lock_changes, last_rate_info, rate_ack_sent, rate_acked;
 	u32 clock_ack_last, clock_ack_count[3];
@@ -68,7 +69,7 @@ static int direct;
 static struct ua_plugin_host {
 	struct mutex mutex;
 	u32 board_queries, n_instances, xact_count, xact_leaked, mkii_insert_id, board_query_failures;
-	bool mkii_started, mkii_failed, mkii_virtual, mkii_record;
+	bool mkii_started, mkii_failed, mkii_virtual, mkii_record, mkii_desktop_insert;
 	u32 mkii_service_gen;
 	u8 mkii_taps;
 	bool fence[2];
@@ -96,7 +97,7 @@ static enum { OK, DROP, NO_ACK, NO_LOCK, LOST, PARTIAL, NO_ADVANCE, STALLED,
               BAD_READ, LATE_LOSS, KNOB, INCONSISTENT } fault;
 static u32 regs[64], uid, bells, sends, starts, polls;
 static bool desktop, idle, mkii_source_switch, mkii_mic_controls, ua_mkii_duplex = true;
-static bool mkii_mic_gain, mkii_preamp_edits;
+static bool mkii_mic_gain, mkii_preamp_edits, mkii_desktop_insert;
 static bool rate_ack_real = true, post_start_clock = true, rate_change, adopt_fw_rate;
 static void msleep(unsigned int ms);
 
@@ -209,6 +210,7 @@ static void reset(void)
 	memset(regs, 0, sizeof(regs));
 	uid = bells = sends = starts = polls = 0;
 	desktop = idle = true;
+	mkii_desktop_insert = false;
 	mkii_preamp_edits = mkii_mic_gain = mkii_mic_controls = mkii_source_switch = false;
 	fault = OK;
 	host = (typeof(host)){ .epoch = 2 };
@@ -250,20 +252,22 @@ static void insert_ready_test(void)
 	mutex_lock(&unit.lock);
 	assert(!ua_mkii_insert_ready(&unit, false, true));
 	unit.audio.rate_acked = 48000;
+	unit.audio.clock_lock_valid = unit.audio.clock_locked = false;
 	sample(0x201);
+	assert(unit.audio.clock_lock_valid && unit.audio.clock_locked && !unit.audio.clock_lock_changes);
 	assert(ua_mkii_insert_ready(&unit, false, true));
-	assert(!ua_mkii_virtual_parked(&unit));
+	assert(!ua_mkii_virtual_panel_ready(&unit));
 	unit.mixer_rb_seen = true;
-	assert(ua_mkii_virtual_parked(&unit));
+	assert(ua_mkii_virtual_panel_ready(&unit));
 	for (unsigned i = 0; i < 17; i++) {
 		unit.mixer_rb_data[2] ^= BIT(i);
-		assert(!ua_mkii_virtual_parked(&unit));
+		assert(!ua_mkii_virtual_panel_ready(&unit));
 		unit.mixer_rb_data[2] ^= BIT(i);
 	}
 	unit.mixer_rb_data[6] = BIT(8);
-	assert(!ua_mkii_virtual_parked(&unit));
+	assert(!ua_mkii_virtual_panel_ready(&unit));
 	unit.mixer_rb_data[6] = BIT(28);
-	assert(!ua_mkii_virtual_parked(&unit));
+	assert(!ua_mkii_virtual_panel_ready(&unit));
 	unit.mixer_rb_data[6] = 0;
 #define DENY(field, value) do { \
 	typeof(field) saved = field; field = value; \
@@ -295,7 +299,12 @@ static void insert_ready_test(void)
 	unit.audio.running_subs = BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC);
 	host.payload_until = jiffies + 1;
 	assert(ua_mkii_insert_ready(&unit, true, true));
+	host.mkii_desktop_insert = true;
+	unit.mixer_rb_data[2] = 192;
+	assert(ua_mkii_virtual_panel_ready(&unit));
+	assert(ua_mkii_insert_ready(&unit, true, true));
 	unit.audio.running_subs = BIT(UA_DIR_PLAY);
+	assert(!ua_mkii_virtual_panel_ready(&unit));
 	assert(!ua_mkii_insert_ready(&unit, true, true));
 	assert(ua_mkii_payload_ready(&unit)); /* STOP alone leaves the link healthy. */
 	sample(0x200);
@@ -375,6 +384,9 @@ int main(void)
 			assert(request() < 0 && !bells && !sends);
 		}
 	}
+	reset();
+	mkii_source_switch = mkii_mic_controls = mkii_preamp_edits = mkii_desktop_insert = true;
+	assert(request() < 0 && !bells && !sends);
 	reset();
 	mkii_source_switch = mkii_mic_controls = mkii_preamp_edits = true;
 	desktop = false;

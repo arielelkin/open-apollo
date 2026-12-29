@@ -119,14 +119,16 @@ static bool strips, ua_mkii_panel_test, ua_mkii_duplex, mkii_capture_once;
 static unsigned int mkii_controls;
 static bool mkii_monitor_test, mixer_mailbox, mkii_inventory;
 static bool mkii_source_switch, mkii_mic_controls, mkii_mic_gain, mkii_insert_record;
-static bool mkii_insert_virtual;
+static bool mkii_insert_virtual, mkii_preamp_edits, mkii_desktop_insert, config;
 static u32 mkii_insert_render_id;
 #define UA_BOARD_QUERY_BASE 0x800
 #define UA_BOARD_QUERY_WORDS 768
 static int touched;
 #define ua_strips_wanted() strips
+#define ua_strips_mkii_desktop_config() config
 #define pci_name(pdev) (pdev)
 #define ua_identify_only(pdev) (++touched, 1)
+''' + csrc.extract(core, 'bool ua_mkii_desktop(') + csrc.extract(core, 'bool ua_mkii_relay_profile(') + r'''
 static int probe(const char *pdev)
 {
 ''' + guards + r'''
@@ -137,10 +139,14 @@ static int probe(const char *pdev)
 int main(void)
 {
 	enum { PANEL = 16, ONCE = 32, DUPLEX = 64, MONITOR = 128 };
+	for (int desktop = 0; desktop < 8; desktop++)
 	for (int effect = 0; effect < 8; effect++)
 	for (int mode = 0; mode < 16; mode++)
 	for (int flags = 0; flags < 1280; flags++) {
 		mkii_insert_virtual = effect >= 5;
+		mkii_desktop_insert = desktop & 1;
+		mkii_preamp_edits = desktop & 2;
+		config = desktop & 4;
 		mkii_insert_record = effect == 2 || effect == 3 || effect == 5 || effect == 7;
 		mkii_insert_render_id = effect == 4 ? 0xb00 : effect == 1 || effect == 2 ? 2067 : 0;
 		if (mkii_insert_virtual)
@@ -177,7 +183,10 @@ int main(void)
 			allowed &= mkii_controls <= 3 && !mkii_monitor_test && ua_mkii_duplex && mixer_mailbox;
 		if (mkii_inventory)
 			allowed &= mode == 1 && (flags & ~8) == 5;
-		if (effect)
+		if (mkii_desktop_insert)
+			allowed &= desktop == 7 && effect == 5 && mode == 6 &&
+				   flags == (5 | 8 | DUPLEX | (3 << 8));
+		else if (effect)
 			allowed &= (effect <= 2 || effect == 5) && !mode && (flags & ~8) == (5 | DUPLEX);
 		touched = 0;
 		assert(probe("twin") == (allowed ? (identify_only ? 1 : 2) : -EINVAL));
@@ -505,6 +514,7 @@ def test_mkii_inventory_admin_fd_and_ioctl_allowlist():
     csrc.build_and_run(PREFIX + r'''
 #include <errno.h>
 static bool mkii_inventory, admin, ua_mkii_panel_test, mkii_monitor_test, mkii_controls;
+static bool mkii_desktop_insert;
 #define capable(cap) admin
 static u32 mkii_insert_render_id;
 enum { UA_IOCTL_GET_VERSION = 4, UA_IOCTL_GET_PLUGIN_CAPS = 7,
@@ -546,6 +556,15 @@ int main(void)
 	assert(!open_gate(&u));
 	for (int i = 0; i < 256; i++)
 		assert(command_gate(&u, i) == ((i == 4 || i == 7 || i == 144 || i == 148) ? 0 : -EPERM));
+	mkii_controls = mkii_desktop_insert = true;
+	mkii_insert_render_id = host.mkii_insert_id = 2054;
+	for (int i = 0; i < 256; i++) {
+		admin = true;
+		assert(command_gate(&u, i) == ((i == 4 || i == 7 || i == 144 || i == 148) ? 0 : -EPERM));
+		admin = false;
+		assert(command_gate(&u, i) == -EPERM);
+	}
+	mkii_controls = mkii_desktop_insert = false;
 	u.mkii_test = false;
 	assert(!open_gate(&u) && !command_gate(&u, 0));
 	return 0;

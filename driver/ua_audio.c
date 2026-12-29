@@ -4789,7 +4789,7 @@ bool ua_mkii_layout_ready(struct ua_device *ua, bool bench_input)
 	}
 	/* Virtual 1 and both monitor returns must remain observable. */
 	if (ua->host->mkii_virtual &&
-	    (!ua_mkii_virtual_parked(ua) || play->slot[4] != 20 || play->ch_id[4] != 0x0701 ||
+	    (!ua_mkii_virtual_panel_ready(ua) || play->slot[4] != 20 || play->ch_id[4] != 0x0701 ||
 	     map->slot[4] != 18 || map->ch_id[4] != 0x0701 ||
 	     map->slot[2] != 26 || map->ch_id[2] != 0x0901 ||
 	     map->slot[3] != 27 || map->ch_id[3] != 0x0902))
@@ -4868,6 +4868,12 @@ static bool ua_mkii_pcm_ready(struct ua_device *ua)
 				  !ua_plugin_dsp_admitted(ua, 1)))
 		return false;
 	if (h->mkii_virtual) {
+		/* The desktop grants ALSA only after START. Unlike the lab's
+		 * loopback there is no plain-strip PCM or second transport. */
+		if (h->mkii_desktop_insert &&
+		    (!h->n_instances || READ_ONCE(ua->audio.mkii_stops) ||
+		     ua->audio.transport_gen != (ua->audio.transport_running ? 1 : 0)))
+			return false;
 		/* No reopen or re-prepare on a live-controlled lease. */
 		if (h->mkii_service_gen)
 			return false;
@@ -5204,12 +5210,15 @@ static u64 ua_capture_slot_bits(const u32 *frame, unsigned int slots)
  * silent; capture returns silence for ALSA channels beyond the map
  * (a stream opened before a layout change).  Caller holds dma_sem (read).
  */
-static int ua_pcm_copy_mapped(struct ua_audio *audio, bool virtual_only,
+static int ua_pcm_copy_mapped(struct ua_device *ua,
 			      struct snd_pcm_runtime *rt, bool playback,
 			      char *dma_buf, unsigned int hw_frame_sz,
 			      unsigned long start_frame, unsigned long frames,
 			      struct iov_iter *iter)
 {
+	struct ua_audio *audio = &ua->audio;
+	bool insert = ua->mkii_test && ua->host->mkii_virtual;
+	bool desktop_insert = insert && ua->host->mkii_desktop_insert;
 	const struct ua_chan_map *map =
 		&audio->chan_map[playback ? UA_DIR_PLAY : UA_DIR_REC];
 	unsigned int hw_ch = hw_frame_sz / UA_SAMPLE_BYTES;
@@ -5223,8 +5232,22 @@ static int ua_pcm_copy_mapped(struct ua_audio *audio, bool virtual_only,
 
 	if (user_ch > UA_MAX_CHANNELS || hw_ch > UA_MAX_CHANNELS)
 		return -EINVAL;
-	if (virtual_only && (n != 10 || hw_ch != 46 || map->slot[4] != 20 ||
-			     map->ch_id[4] != 0x0701))
+	if (insert && playback && (n != 10 || hw_ch != 46 || map->slot[4] != 20 ||
+				   map->ch_id[4] != 0x0701))
+		return -EPIPE;
+	/* Validate both sides of the physical/Virtual boundary at copy
+	 * time too. No fallback to a linear or differently ordered map. */
+	if (desktop_insert && (map->slot[0] != 0 || map->slot[1] != 1 ||
+			       user_ch != map->channels || map->ch_id[4] != 0x0701))
+		return -EPIPE;
+	if (desktop_insert && playback &&
+	    (map->ch_id[0] != 0x0901 || map->ch_id[1] != 0x0902))
+		return -EPIPE;
+	if (desktop_insert && !playback &&
+	    (n != 16 || hw_ch != 34 || map->slot[4] != 18 ||
+	     map->ch_id[0] != 1 || map->ch_id[1] != 2 ||
+	     map->slot[2] != 26 || map->slot[3] != 27 ||
+	     map->ch_id[2] != 0x0901 || map->ch_id[3] != 0x0902))
 		return -EPIPE;
 
 	/* Every slot must lie inside the hardware frame */
@@ -5241,7 +5264,11 @@ static int ua_pcm_copy_mapped(struct ua_audio *audio, bool virtual_only,
 			    user_frame_sz)
 				return -EFAULT;
 			memset(hw, 0, hw_frame_sz);
-			if (virtual_only) {
+			if (insert) {
+				if (desktop_insert) {
+					hw[0] = tmp[0];
+					hw[1] = tmp[1];
+				}
 				hw[20] = tmp[4];
 				continue;
 			}
@@ -5344,13 +5371,11 @@ static int ua_pcm_copy(struct snd_pcm_substream *sub, int channel,
 	start_frame = hwoff / user_frame_sz;
 
 	if (playback) {
-		bool virtual_only = ua->mkii_test && ua->host->mkii_virtual;
-
 		if (audio->io_map_active) {
-			ret = ua_pcm_copy_mapped(audio, virtual_only, rt, true, dma_buf,
+			ret = ua_pcm_copy_mapped(ua, rt, true, dma_buf,
 						 hw_frame_sz, start_frame,
 						 frames, iter);
-		} else if (virtual_only) {
+		} else if (ua->mkii_test && ua->host->mkii_virtual) {
 			/* Reject linear output and clear the whole span below. */
 			ret = -EPIPE;
 		} else {
@@ -5403,9 +5428,13 @@ static int ua_pcm_copy(struct snd_pcm_substream *sub, int channel,
 					false);
 
 		if (audio->io_map_active) {
-			ret = ua_pcm_copy_mapped(audio, false, rt, false, dma_buf,
+			ret = ua_pcm_copy_mapped(ua, rt, false, dma_buf,
 						 hw_frame_sz, start_frame,
 						 frames, iter);
+			goto out;
+		}
+		if (ua->mkii_test && ua->host->mkii_desktop_insert) {
+			ret = -EPIPE;
 			goto out;
 		}
 
@@ -7197,6 +7226,7 @@ static int ua_pcm_trigger(struct snd_pcm_substream *sub, int cmd)
 		}
 		if (ua->mkii_test) {
 			if (READ_ONCE(ua->mkii_pcm_failed) ||
+			    (ua->host->mkii_desktop_insert && audio->mkii_stops) ||
 			    (dir == UA_DIR_PLAY && READ_ONCE(audio->mkii_play_stopped))) {
 				spin_unlock_irqrestore(&audio->timer_lock, flags);
 				return -EPIPE;
@@ -7250,8 +7280,11 @@ static int ua_pcm_trigger(struct snd_pcm_substream *sub, int cmd)
 		spin_lock_irqsave(&audio->timer_lock, flags);
 		if (ua->mkii_test)
 			audio->mkii_stops++;
-		if (dir == UA_DIR_PLAY &&
-		    ua->device_type == UA_DEV_APOLLO_TWIN_MKII) {
+		/* The desktop insert needs capture for its return path.
+		 * An unexpected capture STOP must silence the send and MON
+		 * even if userspace leaves the playback handle open. */
+		if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
+		    (dir == UA_DIR_PLAY || (ua->mkii_test && ua->host->mkii_desktop_insert))) {
 			WRITE_ONCE(audio->mkii_play_stopped, true);
 			if (!atomic_read(&ua->shutdown))
 				queue_work(system_highpri_wq, &audio->mkii_silence_work);

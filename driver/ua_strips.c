@@ -172,6 +172,16 @@ bool ua_strips_wanted(void)
 	return input_strips;
 }
 
+/* Exact desktop service parameters. Check before probing PCI as well
+ * as at strip construction. Never infer this profile from the masks. */
+bool ua_strips_mkii_desktop_config(void)
+{
+	return input_strips && input_strips_dsp == 1 && !input_strips_inputs &&
+	       input_strips_mask == 3 && input_strips_virtual == 1 && !input_strips_phantom &&
+	       input_strips_form == 1 && input_strips_params == 1 && !input_strips_steps &&
+	       input_strips_route == 0x1ffff;
+}
+
 /* UA_STRIPS_PLANNER_BEGIN: no kernel calls in here, the host tests build it */
 
 #define UA_STRIP_MAX_MIC	8	/* Mic strips (x4: four preamps; 8 for input_strips_inputs) */
@@ -1000,7 +1010,8 @@ void ua_strips_init(struct ua_device *ua)
 	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
 	    (input_strips_form != 1 || input_strips_params != 1 ||
 	     input_strips_steps ||
-	     (h->mkii_virtual ? (input_strips_mask || input_strips_virtual != 1) :
+	     (h->mkii_desktop_insert ? !ua_strips_mkii_desktop_config() :
+	      h->mkii_virtual ? (input_strips_mask || input_strips_virtual != 1) :
 				(input_strips_mask & 3) != 3) ||
 	     input_strips_inputs == 1 || input_strips_route != 0x1ffff)) {
 		ua_strips_disable(ua, st,
@@ -1082,6 +1093,13 @@ bool ua_strips_live(struct ua_device *ua)
 /* The mixer's centre pan at unity, IEEE-754 sqrt(1/2) for each side. */
 #define UA_MKII_CENTER_GAIN 0x3f3504f3U
 
+static bool ua_mkii_strip_count(const struct ua_plugin_host *h, const struct ua_strips *st)
+{
+	unsigned int mics = h->mkii_virtual && !h->mkii_desktop_insert ? 0 : 2;
+
+	return st->n_mic == mics && st->n == mics + h->mkii_virtual;
+}
+
 /* Command state, not an analog measurement. Only report a setting after
  * the initial pass or a live update has drained both command rings.
  */
@@ -1100,18 +1118,17 @@ int ua_strips_mkii_monitor(struct ua_device *ua)
 		return -ENODATA;
 	if (s->direct_busy)
 		return -EINPROGRESS;
+	if (!ua_mkii_strip_count(h, st))
+		return -ENODATA;
 	if (h->mkii_virtual) {
-		const struct ua_strip *strip = &st->strip[0];
+		const struct ua_strip *strip = &st->strip[st->n_mic];
 
-		if (st->n != 1 || st->n_mic || strip->kind != UA_STRIP_KIND_INPUT ||
+		if (strip->kind != UA_STRIP_KIND_INPUT ||
 		    strip->input || strip->synch != 0x18 || strip->state != UA_STRIP_LIVE ||
 		    s->direct_mask || !ua_dsp_cr_matches(ua, strip->synch, 0))
 			return -ENODATA;
-		return 0;
 	}
-	if (st->n_mic != 2)
-		return -ENODATA;
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < st->n_mic; i++) {
 		const struct ua_strip *strip = &st->strip[i];
 		u32 gain = s->direct_mask & BIT(i) ? UA_MKII_CENTER_GAIN : 0;
 
@@ -1399,7 +1416,7 @@ bool ua_strips_mkii_idle(struct ua_device *ua)
 	lockdep_assert_held(&ua->lock);
 	return ua->device_type == UA_DEV_APOLLO_TWIN_MKII && st &&
 	       st->state == UA_STRIPS_IDLE && !st->start_requested &&
-	       (ua->host->mkii_virtual ? st->n == 1 && !st->n_mic : st->n_mic == 2) &&
+	       ua_mkii_strip_count(ua->host, st) &&
 	       ua_plugin_host_enabled() == !!ua->host->mkii_insert_id &&
 	       !ua_plugin_chain_enabled();
 }
@@ -2132,12 +2149,13 @@ int ua_strips_stop_mkii(struct ua_device *ua)
 	lockdep_assert_held(&ua->lock);
 	if (ua->device_type != UA_DEV_APOLLO_TWIN_MKII || !st ||
 	    st->state != UA_STRIPS_LIVE || st->created != 1 || st->failures ||
+	    !ua_mkii_strip_count(h, st) ||
 	    !ua_plugin_dsp_admitted(ua, 1) || h->n_instances || h->mkii_started ||
 	    h->fence[0] || h->fence[1] ||
 	    (!h->mkii_insert_id && (stops || releases)))
 		return -EPERM;
 	ua_strips_teardown(ua, "manual stop");
-	if (!h->fence[1] || h->dsp[1].stops - stops != (h->mkii_virtual ? 1 : 2) ||
+	if (!h->fence[1] || h->dsp[1].stops - stops != st->n ||
 	    h->dsp[1].releases - releases != UA_STRIP_MODS)
 		return -EIO;
 	return 0;

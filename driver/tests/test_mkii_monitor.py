@@ -6,6 +6,7 @@ import csrc
 def test_monitor_sequence():
     core = csrc.source('ua_core.c')
     audio = csrc.source('ua_audio.c')
+    strips = csrc.source('ua_strips.c')
     header = csrc.source('ua_apollo.h')
     body = csrc.source('tests/mkii_monitor.c')
     pieces = [
@@ -18,6 +19,11 @@ def test_monitor_sequence():
     functions = [
         csrc.extract(core, 'bool ua_mkii_desktop('),
         csrc.extract(core, 'bool ua_mkii_relay_profile('),
+        csrc.extract(strips, 'static bool ua_mkii_strip_count('),
+        csrc.extract(strips, 'int ua_strips_mkii_monitor(').replace(
+            'ua_strips_mkii_monitor(', 'insert_monitor('),
+        csrc.extract(audio, 'bool ua_mkii_layout_ready(').replace(
+            'ua_mkii_layout_ready(', 'insert_layout('),
         csrc.extract(audio, 'bool ua_audio_plugin_rate_ready('),
         csrc.extract(core, 'static const char *ua_mkii_dsp_failure('),
         csrc.extract(core, 'const char *ua_mkii_link_failure('),
@@ -35,6 +41,7 @@ def test_monitor_sequence():
         csrc.extract(core, 'static bool ua_preamp_phase_inverted('),
         csrc.extract(core, 'static int ua_preamp_setting('),
         csrc.source('ua_mkii_panel.h'),
+        csrc.extract(core, 'bool ua_mkii_virtual_panel_ready('),
         csrc.source('ua_mkii_monitor.h'),
         csrc.source('ua_mkii_controls.h'),
         csrc.extract(audio, 'static void ua_mixer_state_proc_read('),

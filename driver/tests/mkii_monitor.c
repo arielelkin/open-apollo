@@ -63,7 +63,18 @@ typedef unsigned long long u64;
 #define SNDRV_PCM_STREAM_PLAYBACK 0
 /* definitions */
 
+/* Use the driver's strip and layout predicates for the desktop insert.
+ * The older fault-injection fixtures model only their success or failure. */
+#define UA_MKII_CENTER_GAIN 0x3f3504f3U
+enum { UA_DEV_APOLLO_TWIN_MKII, UA_STRIPS_LIVE, UA_STRIP_LIVE, UA_STRIP_KIND_MIC, UA_STRIP_KIND_INPUT };
+struct ua_strip { unsigned kind, input, synch, state; };
+struct ua_strips { unsigned n, n_mic, state; u64 epoch; struct ua_strip strip[3]; };
+struct ua_chan_map { unsigned channels; u8 slot[5]; unsigned short ch_id[5]; };
 struct ua_audio {
+	struct ua_chan_map chan_map[2];
+	struct { bool valid; unsigned count; } io_desc[2];
+	bool io_ready, io_layout_stale, io_map_active, io_desc_bad[2];
+	unsigned io_map_rate, buf_frame_size, rec_channels, play_channels;
 	struct { bool custom, unison_owned; } preamp[2];
 	unsigned int model, num_hiz;
 	bool connected;
@@ -77,9 +88,17 @@ struct ua_audio {
 };
 
 struct ua_dsp_ring { bool live; u32 capacity, gen, pending; };
-static struct { int mutex; u64 epoch; struct { u32 regs[11]; } dsp[2]; } host;
+static struct ua_plugin_host {
+	int mutex;
+	u64 epoch;
+	struct { u32 regs[11]; bool quarantined; } dsp[2];
+	bool mkii_virtual, mkii_desktop_insert;
+	struct ua_strips *strips;
+} host;
 struct ua_device {
 	typeof(host) *host;
+	int device_type;
+	bool mkii_pcm_failed, aceface_done;
 	struct { struct ua_dsp_ring cmd; bool rings_allocated; struct ua_dsp_ring resp; } dsp[2];
 	bool dsps_connected;
 	u32 fpga_rev;
@@ -100,6 +119,7 @@ struct snd_info_entry { struct ua_device *private_data; };
 struct snd_info_buffer { int unused; };
 #define snd_iprintf(b, ...) ((void)(b), printf(__VA_ARGS__))
 static unsigned int mkii_controls;
+static bool mkii_desktop_insert;
 static bool mkii_source_switch;
 static bool mkii_mic_controls;
 static bool mkii_mic_gain;
@@ -139,9 +159,19 @@ static bool down_read_trylock(int *lock)
 	return true;
 }
 
+static int insert_monitor(struct ua_device *);
+static bool insert_layout(struct ua_device *, bool);
+bool ua_mkii_virtual_panel_ready(struct ua_device *);
+static bool ua_dsp_cr_matches(struct ua_device *u, u32 bus, u32 gain)
+{
+	assert(u->lock && (bus == 0 || bus == 1 || bus == 24));
+	return !gain;
+}
 static bool ua_mkii_layout_ready(struct ua_device *u, bool bench_input)
 {
 	assert(u->lock && !u->audio.timer_lock);
+	if (u->host && u->host->mkii_desktop_insert)
+		return insert_layout(u, bench_input);
 	assert(!bench_input || (u->audio.transport_running && mkii_controls == 2));
 	if (mkii_controls != 3 && !bench_input && (u->mixer_rb_data[0] & 65) != 65)
 		return false;
@@ -266,6 +296,8 @@ static int ua_strips_mkii_monitor(struct ua_device *u)
 	route_fenced = u->audio.timer_lock && u->audio.dma_sem;
 	if (u->mkii_monitor.transport && !u->mkii_monitor.busy)
 		assert(route_fenced);
+	if (u->host && u->host->mkii_desktop_insert)
+		return insert_monitor(u);
 	return u->mkii_monitor.direct_mask == routed ? (int)routed : -ENODATA;
 }
 static int ua_strips_mkii_set_direct(struct ua_device *u, unsigned int input, bool on)
@@ -538,6 +570,7 @@ static void msleep(int ms)
 
 static void init(void)
 {
+	host = (struct ua_plugin_host){0};
 	unit = (struct ua_device) {
 		.mkii_test = true, .host = &host, .mixer_rb_seen = true, .mixer_ready = true,
 		.dsps_connected = true, .fpga_rev = 1,
@@ -558,6 +591,7 @@ static void init(void)
 			host.dsp[i].regs[j] = readiness[5 + j].value;
 	reads = fail_read = fail_value = 0;
 	mkii_controls = 0;
+	mkii_desktop_insert = false;
 	mkii_source_switch = false;
 	mkii_mic_controls = false;
 	mkii_mic_gain = false;
@@ -1290,6 +1324,59 @@ static void relay_runtime(void)
 	rb[3] = 0x1000434d;
 	rb[6] = 0xc0000021;
 	readback();
+}
+
+static void desktop_insert_controls(void)
+{
+	struct ua_strips live = {
+		.n = 3, .n_mic = 2, .state = UA_STRIPS_LIVE, .epoch = 2,
+		.strip = { { UA_STRIP_KIND_MIC, 0, 0, UA_STRIP_LIVE },
+			   { UA_STRIP_KIND_MIC, 1, 1, UA_STRIP_LIVE },
+			   { UA_STRIP_KIND_INPUT, 0, 24, UA_STRIP_LIVE } },
+	};
+	struct ua_audio *a = &unit.audio;
+	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
+	u32 *rb = unit.mixer_rb_data;
+
+	relay_runtime();
+	mkii_desktop_insert = host.mkii_virtual = host.mkii_desktop_insert = true;
+	host.strips = &live;
+	host.epoch = live.epoch;
+	unit.device_type = UA_DEV_APOLLO_TWIN_MKII;
+	unit.aceface_done = a->io_ready = a->io_map_active = true;
+	a->io_map_rate = 48000;
+	a->buf_frame_size = 8192;
+	a->io_desc[0].valid = a->io_desc[1].valid = true;
+	a->rec_channels = a->io_desc[0].count = 34;
+	a->play_channels = a->io_desc[1].count = 46;
+	a->chan_map[0] = (struct ua_chan_map){16,{0,1,26,27,18},{1,2,0x901,0x902,0x701}};
+	a->chan_map[1] = (struct ua_chan_map){10,{0,1,30,31,20},{0x901,0x902,0xa03,0xa04,0x701}};
+	assert(ua_mkii_line_parked(rb[2]));
+	/* Both handles open but only one START. Fail before publication
+	 * even when a parked panel makes the layout eligible for joining. */
+	for (unsigned mask = 1; mask <= 2; mask++) {
+		a->running_subs = mask;
+		readback();
+		assert(change(UA_MKII_LEVEL, 12) < 0 && !writes && !s->published);
+		assert(ua_mkii_line_parked(rb[2]) && !s->invalid);
+	}
+	a->running_subs = 3;
+	readback();
+	assert(change(UA_MKII_DIRECT1, 1) == -EPERM);
+	assert(change(UA_MKII_DIRECT2, 1) == -EPERM);
+	assert(!sends && !writes && !s->invalid && !s->direct_failed);
+	assert(!change(UA_MKII_MICLINE1, 0) && !UA_RB_PREAMP_MICLINE(rb[0], 0));
+	assert(!change(UA_MKII_GAIN1, 55) && UA_RB_PREAMP_GAIN_DB(rb[3], 0) == 55);
+	assert(!change(UA_MKII_MUTE, 0) && !UA_RB_MON_MUTE(rb[2]));
+	assert(!change(UA_MKII_LEVEL, 12) && UA_RB_MON_VOLUME(rb[2]) == 12);
+	assert(!change(UA_MKII_HP, 12) && UA_RB_HP1_VOLUME(rb[2]) == 12);
+	assert(s->verified == 5 && s->published == 5 && !s->invalid);
+	int before = writes;
+	a->mkii_stops++;
+	a->running_subs = BIT(UA_DIR_REC);
+	readback();
+	assert(change(UA_MKII_LEVEL, 13) < 0 && writes == before && s->published == 5);
+	host.strips = NULL;
 }
 
 static void desktop_relays(void)
@@ -2903,6 +2990,7 @@ int main(void)
 	DENY(unit.mixer_zero_pending = 1);
 	DENY(wr = rd = unit.mixer_seq_wr = U32_MAX - 2);
 	controls();
+	desktop_insert_controls();
 	monitor_encoding();
 	desktop_mixer();
 	desktop_races();

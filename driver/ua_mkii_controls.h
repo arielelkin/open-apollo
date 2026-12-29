@@ -264,6 +264,10 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 	generation = request[2];
 	expires = request[3];
 	if (id == UA_MKII_DIRECT1 || id == UA_MKII_DIRECT2) {
+		/* Reject before starting a transaction. No direct signal
+		 * belongs in the desktop insert's hardware monitor mix. */
+		if (mkii_desktop_insert)
+			return -EPERM;
 		if (value > 1)
 			return -EINVAL;
 		return ua_mkii_direct_change(ua, id - UA_MKII_DIRECT1, value, expires, generation);
