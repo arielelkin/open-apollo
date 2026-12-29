@@ -10,11 +10,12 @@ import pytest
 from native_chain_composer import _shadow
 from plugin_test_support import MemoryWriter
 from plugin_transactions import Outcome, PluginTransactions
-from plugin_twin_mkii import INPUT, SLOT, TwinMonoInsert, mono_provider
+from plugin_twin_mkii import (INPUT, SLOT, VIRTUAL_INPUT, VIRTUAL_SLOT,
+                              TwinMonoInsert, mono_provider)
 from protocol import Command
 from test_native_chain_composer import Provider as Carrier, providers  # noqa: F401
 from test_plugin_native import FIELD, Provider
-from test_plugin_native_chain import Driver, model
+from test_plugin_native_chain import Driver, model, virtual_model
 from ua_mixer_daemon import MixerClient, MixerDaemon
 
 
@@ -45,16 +46,22 @@ class Memory(Driver):
         self.calls.append(('write', native.handle, tuple(writes)))
 
 
-def fixture(providers, *, record=False):
-    state, _, _, original, _ = model()
-    state.add_runtime_property(INPUT + '/RecordPreEffects', {'type': 'bool', 'value': not record})
-    recipe = providers(1)[0].carrier
+def fixture(providers, *, record=False, virtual=False):
+    if virtual:
+        state, _, original, _ = virtual_model()
+    else:
+        state, _, _, original, _ = model()
+    source = VIRTUAL_INPUT if virtual else INPUT
+    state.add_runtime_property(source + '/RecordPreEffects', {'type': 'bool', 'value': not record})
+    recipe = providers(1, 14 if virtual else 0)[0].carrier
     # The shared fake carrier normally uses 0x456, outside the board table.
     recipe._arguments['render_id'] = 0x806
     fx = Effect(recipe, 'Test')
+    if virtual:
+        fx.slot = VIRTUAL_SLOT
     driver = Memory()
     backend = TwinMonoInsert(original.publisher, driver, fx, render_id=0x806,
-                             session_valid=lambda: True, **({'record': True} if record else {}))
+                             session_valid=lambda: True, virtual=virtual, record=record)
     return driver, backend, PluginTransactions(original.publisher, backend)
 
 
@@ -196,19 +203,20 @@ def test_recycled_handle_does_not_inherit_moving_words(providers):
     assert not driver.memory
 
 
-def test_board_refusal_cannot_become_a_lease(providers):
-    driver, backend, tx = fixture(providers)
+@pytest.mark.parametrize('virtual', [False, True])
+def test_board_refusal_cannot_become_a_lease(providers, virtual):
+    driver, backend, tx = fixture(providers, virtual=virtual, record=virtual)
 
     def denied(**kwargs):
         raise PermissionError(errno.EACCES, 'board denied CREATE')
 
     driver.create = denied
-    assert not tx.load(SLOT, 'Test').committed
+    assert not tx.load(VIRTUAL_SLOT if virtual else SLOT, 'Test').committed
     assert not driver.active and not driver.memory
     assert not backend.publisher.connected
 
 
-def test_mapper_identity_checked_before_provider_creation(tmp_path):
+def test_mapper_identity_checked_before_provider_creation(tmp_path, monkeypatch):
     effect = tmp_path / 'effect'
     effect.write_bytes(b'synthetic effect')
     sha = hashlib.sha256(effect.read_bytes()).hexdigest()
@@ -226,6 +234,116 @@ def test_mapper_identity_checked_before_provider_creation(tmp_path):
         mono_provider(path, pin, dict(entry, ua_xml=[dict(renderid=0x807)]), tmp_path)
     with pytest.raises(ValueError, match='resources differ'):
         mono_provider(path, pin, dict(entry, modules=[]), tmp_path)
+    with pytest.raises(ValueError, match='Virtual 1'):
+        mono_provider(path, pin, dict(entry, render_id=2067), tmp_path, virtual=True)
+    monkeypatch.setattr('plugin_twin_mkii.ProfiledCarrierProvider',
+                        lambda bundle, index, **kwargs: index)
+    assert mono_provider(path, pin, entry, tmp_path) == 0
+    assert mono_provider(path, pin, entry, tmp_path, virtual=True) == 14
     effect.write_bytes(b'changed')
     with pytest.raises(ValueError, match='installed effect changed'):
         mono_provider(path, pin, entry, tmp_path)
+
+
+def test_virtual_wet_chain_and_reload(providers):
+    driver, backend, tx = fixture(providers, record=True, virtual=True)
+    state = backend.publisher.state
+    assert not tx.load(SLOT, 'Test').committed
+    assert not driver.calls
+    for _ in range(2):
+        driver.calls.clear()
+        assert tx.load(VIRTUAL_SLOT, 'Test').committed
+        handle, = driver.active
+        words = driver.memory[handle]
+        assert driver.pairs[-1] == (24, 32)
+        assert driver.calls[0] == ('create', handle, True, True)
+        start = driver.calls.index(('start', handle))
+        for calls in (driver.calls[:start], driver.calls[start+1:]):
+            for word in ((0, 7), (1, 4), (6, 4)):
+                assert ('read', handle, (*word, 1)) in calls
+        assert words[0, 7] == 0x83e and words[0, 9] == 2054
+        assert words.get((1, 4), 0) == 0 and words[6, 4] & 4
+        assert (words[1, 8], words[1, 16]) == (0, 169)
+        assert backend.set_record_tap(14, True).status is Outcome.FAILED
+        before = words.copy()
+        assert tx.control(VIRTUAL_SLOT, FIELD, .73).committed
+        assert words == {**before, (6, 5): 73}
+        assert state.get_value(SLOT + '/EffectName') == ''
+        assert tx.unload(VIRTUAL_SLOT).committed
+        assert not driver.active and not driver.memory
+
+
+@pytest.mark.parametrize('virtual,record,render', [
+    (True, False, 2054), (True, True, 2067), (False, True, 2054), (1, True, 2054)])
+def test_virtual_provider_requires_explicit_wet_legacy_session(providers, virtual, record, render):
+    driver, backend, _ = fixture(providers, record=True, virtual=True)
+    provider, = backend.providers.values()
+    with pytest.raises(ValueError):
+        TwinMonoInsert(backend.publisher, driver, provider, session_valid=lambda: True,
+                       virtual=virtual, record=record, render_id=render)
+    assert not driver.calls
+
+
+@pytest.mark.parametrize('setting', ['Stereo', 'RecordPreEffects'])
+def test_virtual_route_mismatch_refused_before_create(providers, setting):
+    driver, backend, tx = fixture(providers, record=True, virtual=True)
+    backend.publisher.state.set_value(VIRTUAL_INPUT + '/' + setting, True)
+    assert not tx.load(VIRTUAL_SLOT, 'Test').committed
+    assert not driver.calls
+
+
+@pytest.mark.parametrize('word', [(0, 1), (0, 7), (1, 4), (6, 4)])
+def test_virtual_route_mismatch_at_start_never_publishes(providers, word):
+    driver, backend, tx = fixture(providers, record=True, virtual=True)
+    start = driver.start
+
+    def change_route(native):
+        start(native)
+        words = driver.memory[native.handle]
+        words[word] = words.get(word, 0) ^ 4
+
+    driver.start = change_route
+    result = tx.load(VIRTUAL_SLOT, 'Test')
+    assert not result.committed and not result.quarantined
+    assert_virtual_rollback(driver)
+    assert backend.publisher.state.get_value(VIRTUAL_SLOT + '/EffectName') == ''
+
+
+def assert_virtual_rollback(driver):
+    handle = driver.calls[0][1]
+    start = driver.calls.index(('start', handle))
+    assert all(call[0] == 'read' for call in driver.calls[start + 1:-1])
+    assert driver.calls[-1] == ('destroy', handle)
+    assert not driver.active and not driver.memory
+
+
+@pytest.mark.parametrize('fault', ['refused', 'io', 'session'])
+def test_virtual_exception_after_start_retires_or_quarantines(providers, fault):
+    driver, backend, tx = fixture(providers, record=True, virtual=True)
+    service = driver.service
+
+    def fail_live_read(native, *, writes=(), read=None):
+        if native.handle in driver.active and read and fault != 'session':
+            raise OSError(errno.EBUSY if fault == 'refused' else errno.EIO, 'read failed')
+        return service(native, writes=writes, read=read)
+
+    driver.service = fail_live_read
+    backend.session_valid = lambda: fault != 'session' or not driver.active
+    result = tx.load(VIRTUAL_SLOT, 'Test')
+    assert not result.committed
+    assert backend.publisher.state.get_value(VIRTUAL_SLOT + '/EffectName') == ''
+    if fault == 'refused':
+        assert not result.quarantined
+        assert_virtual_rollback(driver)
+    else:
+        # Invalidation fences DESTROY too. Retain the unresolved lease and
+        # refuse further transactions until the owner closes the session.
+        assert result.quarantined and tx.quarantined and not driver.valid
+        prepared, = tx.unresolved
+        handle, = driver.active
+        assert prepared.token.candidate.native.handle == handle
+        start = driver.calls.index(('start', handle))
+        assert all(call[0] == 'read' for call in driver.calls[start + 1:])
+        before = list(driver.calls)
+        assert tx.load(VIRTUAL_SLOT, 'Test').quarantined
+        assert driver.calls == before

@@ -10,6 +10,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from native_carrier import INPUT_CARRIER
 from native_chain_composer import compose, MON_TAP, RECORD_TAP
 from native_profiled_carrier_provider import ProfiledCarrierProvider
 from plugin_delay import InputLatency, plan_compensation
@@ -20,14 +21,23 @@ from plugin_transactions import ActivateOutcome, Outcome
 
 INPUT = '/devices/0/inputs/0'
 SLOT = INPUT + '/effects/0'
+# This isolated plan uses the upstream composer's Virtual 1 identity (14,
+# DSP input 0x18). The live Twin console indexes Virtual 1 at 12. Never
+# register this plan's slot in the live mixer or use it for console routing.
+VIRTUAL_INDEX = 14
+VIRTUAL_INPUT = f'/devices/0/inputs/{VIRTUAL_INDEX}'
+VIRTUAL_SLOT = VIRTUAL_INPUT + '/effects/0'
+LEGACY_1176LN = 2054
 
 
-def mono_provider(bundle, bundle_sha256, entry, module_store):
+def mono_provider(bundle, bundle_sha256, entry, module_store, *, virtual=False):
     """Resolve one pinned mapper output against its oa-assets DSP entry.
 
     Run as the ordinary user. A family ID differing from the descriptor
     requires a separate mapping and cannot use this one-ID profile.
     """
+    if type(virtual) is not bool or (virtual and entry['render_id'] != LEGACY_1176LN):
+        raise ValueError('Virtual 1 requires 1176LN Legacy')
     raw = Path(bundle).read_bytes()
     if hashlib.sha256(raw).hexdigest() != bundle_sha256:
         raise ValueError('runtime bundle changed')
@@ -48,22 +58,33 @@ def mono_provider(bundle, bundle_sha256, entry, module_store):
         if hashlib.file_digest(handle, 'sha256').hexdigest() != entry['sha256']:
             raise ValueError('installed effect changed')
     data['_sha256'] = bundle_sha256
-    return ProfiledCarrierProvider(Path(bundle), 0, data=data, module_store=Path(module_store))
+    return ProfiledCarrierProvider(Path(bundle), VIRTUAL_INDEX if virtual else 0,
+                                   data=data, module_store=Path(module_store))
 
 
 class TwinMonoInsert(NativeChainBackend):
-    """One immutable routing choice per probe, dry recording by default."""
+    """One route per session. Virtual 1 requires an isolated driver and a wet record tap.
+
+    The caller keeps both PCMs closed during transitions and control transactions.
+    The driver owns the playback/capture mapping and suppresses physical sends.
+    """
 
     mono_only = True
 
-    def __init__(self, publisher, driver, provider, *, render_id, session_valid, record=False):
+    def __init__(self, publisher, driver, provider, *, render_id, session_valid,
+                 record=False, virtual=False):
+        if type(virtual) is not bool or (virtual and (record is not True or render_id != LEGACY_1176LN)):
+            raise ValueError('Virtual 1 requires wet 1176LN Legacy')
+        self.input = VIRTUAL_INPUT if virtual else INPUT
+        self.slot = VIRTUAL_SLOT if virtual else SLOT
+        self.channels = (VIRTUAL_INDEX,) if virtual else (0,)
         if (type(record) is not bool or type(render_id) is not int
                 or not BOARD_BASE <= render_id < BOARD_BASE + BOARD_WORDS
-                or provider.slot != SLOT or self._provider_channels(provider) != (0,)
+                or provider.slot != self.slot or self._provider_channels(provider) != self.channels
                 or provider.sample_rate != 48000):
             raise ValueError('expected one mono 48 kHz input and a selected effect')
         super().__init__(publisher, driver, provider, composer=compose, max_inserts=1,
-                         start_staged=True, session_valid=session_valid)
+                         start_staged=True, session_valid=session_valid, virtual_inputs=virtual)
         self.render_id = render_id
         self.record = record
 
@@ -74,12 +95,12 @@ class TwinMonoInsert(NativeChainBackend):
     def _compose(self, sources, channels, compensation=None, record_pre=None):
         dry = not self.record
         state = self.publisher.state
-        if (channels != (0,) or list(sources) != [SLOT] or self._chains
-                or state.get_value(INPUT + '/Stereo') is not False
-                or state.get_value(INPUT + '/RecordPreEffects') is not dry):
+        if (channels != self.channels or list(sources) != [self.slot] or self._chains
+                or state.get_value(self.input + '/Stereo') is not False
+                or state.get_value(self.input + '/RecordPreEffects') is not dry):
             raise ValueError('input or recording route differs from the device session')
-        # Only the selected carrier changes. Keep the two existing strips'
-        # record budget and never issue a device-wide delay operation.
+        # Only the selected carrier changes. Keep the existing record
+        # budget and never issue a device-wide delay operation.
         latency = self._latency(sources)
         item = InputLatency(channels, latency, 0 if dry else latency, group=-1)
         delay, = plan_compensation(self.compensation_setting, (item,))
@@ -92,11 +113,13 @@ class TwinMonoInsert(NativeChainBackend):
         # The unset input tap in REC comes from zero-filled strip storage.
         # Request both words explicitly before allowing START in either mode.
         taps = chain.record_tap_plan(dry).observations
+        effect_row = 6 if self.virtual_inputs else 10
         if (len(taps) != 2 or taps[0] != (*MON_TAP, (RECORD_TAP if dry else 0,))
-                or taps[1][:2] != (10, 4)
+                or taps[1][:2] != (effect_row, 4)
                 or bool(taps[1][2][0] & RECORD_TAP) != self.record):
             raise ValueError('inconsistent record taps')
-        observations = tuple(dict.fromkeys((*chain.observations, *taps)))
+        strip = ((0, 7, (INPUT_CARRIER,)),) if self.virtual_inputs else ()
+        observations = tuple(dict.fromkeys((*chain.observations, *taps, *strip)))
         args['stage'] = True
         return replace(chain, observations=observations), args, order
 
