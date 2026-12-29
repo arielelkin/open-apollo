@@ -136,10 +136,11 @@ To switch source or PAD, mute MON at minimum, turn HP down to
 minimum and switch off both direct monitor sends and both 48 V supplies.
 Keep both inputs unlinked and free of plug-in ownership, leave Hi-Z empty
 and switch off DIM, MONO, ALT and talkback. Set both gains between 10 and
-47 dB and leave the other input on rear LINE. Use MON selection for the
-hardware-verified path. Drivers advertising `relay_focus monitor input1 input2`
-also accept either PREAMP selection in this profile. That path has only
-been tested in software. Leave the knob and buttons untouched until confirmation.
+47 dB and leave the other input on rear LINE. Select MON or, with a
+driver advertising `relay_focus monitor input1 input2`, either PREAMP.
+Leave the knob and buttons untouched until confirmation.
+With PREAMP selected, the hardware check covered Console edits to the
+opposite input.
 
 On one Twin MkII DUO at native 48 kHz, the CLI verified MIC/LINE and
 PAD on both inputs and matched LINE linking with the earlier combined

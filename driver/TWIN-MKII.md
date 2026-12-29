@@ -618,11 +618,22 @@ exclusion have software coverage only.
 The hardware checks above used MON selection. In the combined desktop
 profile, a single `relay_focus monitor input1 input2` row in `mixer_state`
 indicates support for either PREAMP selection. The row describes the
-profile. The clock and panel checks still determine availability. This
-extension has software coverage only. The operation addresses the input
-named by the client. Leave the knob and buttons untouched until confirmation.
+profile. The clock and panel checks still determine availability.
+The operation addresses the input named by the client. Leave the knob
+and buttons untouched until confirmation.
 Older drivers and the source-only and bench profiles require MON selection.
 HP selection is excluded.
+
+On the same DUO at native 48 kHz, with all audio jacks empty and both
+gains at 22 dB, the operator selected PREAMP 2 and used Console to
+switch input 1 to MIC, engage PAD, disengage PAD and restore LINE.
+With PREAMP 1 selected, the operator repeated the sequence on input 2.
+All eight requests were published and verified. The CLI followed each
+change. The selector and the other input stayed unchanged during each
+edit. Both gains stayed at 22 dB. The driver reported no errors and
+released the device on normal quit. This measured relay readback only.
+Edits to the input selected on the panel and CLI writes with either
+PREAMP selected have software coverage only.
 
 Mute MON at minimum and set HP to minimum. Both sends,
 DIM, MONO, ALT, talkback, Hi-Z, link and both stored 48V flags must be
