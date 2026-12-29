@@ -9,6 +9,7 @@ def test_idle_clock():
     core, audio, dsp = (csrc.source('ua_' + name + '.c') for name in ('core', 'audio', 'dsp'))
     code = [khost.PREFIX, csrc.source('tests/mkii_clock.c').split('/* driver */')[0]]
     for source, signatures in (
+        (csrc.source('ua_plugin_host.h'), ('static inline bool ua_mkii_insert_confirmed',)),
         (dsp, ('int ua_dsp_ring_update_pos', 'unsigned int ua_dsp_ring_pending',
                'int ua_dsp_send_rate_ack')),
         (audio, ('static bool ua_io_desc_same', 'static bool ua_io_desc_store',

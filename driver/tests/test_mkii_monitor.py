@@ -25,7 +25,7 @@ def test_monitor_sequence():
         csrc.extract(audio, 'const char *ua_mkii_monitor_failure('),
         csrc.extract(core, 'int ua_mixer_write_setting_locked('),
         csrc.extract(core, 'static bool ua_mkii_monitor_fresh('),
-        csrc.extract(core, 'static void ua_mkii_release_running('),
+        csrc.extract(core, 'void ua_mkii_release_running('),
         csrc.extract(core, 'static bool ua_mkii_running_locked('),
         csrc.extract(core, 'static bool ua_mkii_hold_running('),
         csrc.extract(core, 'static void ua_mixer_flush_before('),

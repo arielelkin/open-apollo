@@ -13,8 +13,7 @@ def pcm_gates():
                        if line.startswith('#define UA_RB_'))
     return r'''
 #undef ua_mkii_layout_ready
-#define UA_DIR_REC 0
-#define UA_DIR_PLAY 1
+#undef ua_mkii_monitor_failure
 #define SNDRV_PCM_STREAM_PLAYBACK 0
 #define SNDRV_PCM_STREAM_CAPTURE 1
 #define SNDRV_PCM_RATE_48000 128
@@ -31,8 +30,6 @@ static struct ua_device *dev_get_drvdata(struct device *d) { return &dev; }
 #define snd_pcm_hw_constraint_msbits(...) 0
 #define snd_pcm_hw_rule_add(...) ((void)0)
 #define ua_io_map_open_channels(u,d,f) (*(f)=(u)->audio.buf_frame_size,(u)->audio.chan_map[d].channels)
-#define spin_lock_irqsave(l,f) ((f) = 0)
-#define spin_unlock_irqrestore(l,f) ((void)(f))
 #define ua_audio_stop_transport(u) ((u)->audio.transport_running = false)
 enum { UA_MKII_CLOCK_NEW, UA_MKII_CLOCK_VERIFIED };
 struct device_attribute;
@@ -48,6 +45,7 @@ struct snd_pcm_substream { struct ua_device *ua; unsigned stream; struct snd_pcm
         (core, 'static ssize_t mkii_strips_start_store'),
         (audio, 'bool ua_mkii_layout_ready'),
         (audio, 'static const char *ua_mkii_io_failure'),
+        (audio, 'const char *ua_mkii_monitor_failure'),
         (audio, 'static bool ua_mkii_pcm_ready'),
         (audio, 'static int ua_pcm_open'),
         (audio, 'static int ua_pcm_close'),
@@ -60,8 +58,18 @@ def test_mkii_mono_lease(monkeypatch):
     before = csrc.between(stubs, 'bool ua_mkii_insert_stopped(', 'bool ua_mkii_inventory(')
     real = r"""
 #define ua_mkii_duplex true
-#define ua_mkii_layout_ready(u,b) insert_link
-#define ua_mkii_monitor_failure(u,b) false
+#define UA_REAL_MKII_INSERT 1
+#define UA_DIR_REC 0
+#define UA_DIR_PLAY 1
+static bool timer_locked, dma_locked, late_stop;
+#define spin_lock_irqsave(l,f) (assert(!timer_locked), timer_locked = true, (f) = 0)
+#define spin_unlock_irqrestore(l,f) (assert(timer_locked), timer_locked = false, (void)(f))
+#define down_read_trylock(l) (assert(!dma_locked), (late_stop ? ++a->mkii_stops : 0), dma_locked = true)
+#define up_read(l) (assert(dma_locked && !timer_locked), dma_locked = false)
+bool ua_mkii_layout_ready(struct ua_device *ua, bool bench_input);
+const char *ua_mkii_monitor_failure(struct ua_device *ua, bool bench_input);
+#define ua_mkii_layout_ready(u,b) ((u)->host->mkii_virtual ? ua_mkii_layout_ready(u,b) : insert_link)
+#define ua_mkii_monitor_failure(u,b) ((u)->host->mkii_virtual && ua_mkii_monitor_failure(u,b))
 #define ua_mkii_link_ready(u) insert_link
 #define UA_REG_AX_CONTROL 0
 #define UA_REG_DMA_CTRL 1
@@ -69,6 +77,8 @@ static unsigned ax_control;
 #define ua_read(u,r) ((r) ? 7 : ax_control)
 """ + '\n'.join(csrc.extract(core, sig) for sig in (
         'bool ua_mkii_insert_stopped(', 'bool ua_mkii_insert_ready(',
+        'void ua_mkii_release_running(', 'static bool ua_mkii_running_locked(',
+        'bool ua_mkii_insert_hold(',
         'static bool ua_mkii_payload_ready(')) + '\n#undef ua_read\n'
     monkeypatch.setattr(swap.license, 'LIC_STUBS', stubs.replace(before, real))
     monkeypatch.setattr(swap.service, 'READ_FAKE', swap.service.READ_FAKE.replace(
@@ -156,6 +166,153 @@ static void check_unproven(unsigned sent)
     mutex_unlock(&dev.lock);
     mutex_unlock(&host.mutex);
 }
+/* Between admission and the real payload check, simulate a capture STOP
+ * or a clock loss followed by relock. Both leave the link readable. */
+static bool stop_before_payload(struct ua_device *ua)
+{
+    ua->audio.running_subs &= ~BIT(UA_DIR_REC);
+    ua->audio.mkii_stops++;
+    return ua_mkii_payload_ready(ua);
+}
+static bool relock_before_payload(struct ua_device *ua)
+{
+    ua->audio.clock_lock_changes += 2;
+    return ua_mkii_payload_ready(ua);
+}
+/* Synthetic native update and gain-reduction read on the leased instance. */
+static void live_controls(struct ua_plugin_instance *q)
+{
+    const u8 scalar[] = {24,29,30,31,32,33,34,35,36,37,38,39,40,41,
+                         46,47,48,49,50,53,54,55,58,59,14,15,16,17,19};
+    const u8 sizes[] = {5,30,18};
+    struct ua_plugin_inst *in = owned(&file_a, q);
+    u32 cmd[178] = {}, values[16] = {99};
+    uintptr_t p = (uintptr_t)cmd;
+    unsigned n = 0, c = dev.dsp[1].cmd.write_ptr, bells_before = nbells;
+    unsigned resp = dev.dsp[1].resp.write_ptr, writes = host.dsp[1].writes;
+    struct ua_plugin_instance update = {
+        .struct_size=sizeof(update), .op=UA_PLUGIN_INST_SERVICE,
+        .handle=q->handle, .epoch=q->epoch,
+        .reserved={0,ARRAY_SIZE(cmd),(u32)p,(u64)p>>32}
+    };
+    struct ua_plugin_instance read = {
+        .struct_size=sizeof(read), .op=UA_PLUGIN_INST_SERVICE,
+        .handle=q->handle, .epoch=q->epoch, .reserved={0x0600002d,0,0,0,1},
+        .privates=(uintptr_t)values
+    };
+    for (unsigned j = 0; j < ARRAY_SIZE(scalar); j++) {
+        if (j == 24)
+            for (unsigned k = 0; k < ARRAY_SIZE(sizes); k++) {
+                cmd[n] = 0x00140003 + sizes[k];
+                cmd[n+1] = (9+k) << 24;
+                n += sizes[k] + 3;
+            }
+        cmd[n] = 0x00140004;
+        cmd[n+1] = 0x06000000 + scalar[j];
+        cmd[n+3] = 0x3f800000;
+        n += 4;
+    }
+    assert(n == ARRAY_SIZE(cmd));
+#define SERVICE(req) ua_plugin_ioctl_instance(&dev,&file_a,(unsigned long)&(req))
+#define REFUSE(field, value) do { typeof(field) was = field; field = value; \
+    assert(SERVICE(update) < 0); field = was; } while (0)
+    dev.audio.transport_gen = 2; /* a plain loopback preceded CREATE */
+    dev.audio.clock_lock_valid = dev.audio.clock_locked = true;
+    dev.audio.period_timer_running = dev.mkii_prepared = true;
+    ax_control = UA_AX_CTRL_START;
+    for (unsigned mask = 0; mask < 3; mask++) {
+        dev.audio.running_subs = mask;
+        assert(!caps() && SERVICE(update) == -EBUSY && SERVICE(read) == -EBUSY);
+    }
+    dev.audio.running_subs = 3;
+    assert(caps() == UA_PLUGIN_OP_SERVICE);
+    REFUSE(ax_control,0);
+    REFUSE(dev.mkii_pcm_open,1);
+    REFUSE(dev.mkii_prepared,false);
+    REFUSE(dev.mixer_rb_data[2],0);
+    REFUSE(dev.audio.ax_fault_latch,true);
+    REFUSE(dev.audio.clock_lock_valid,false);
+    REFUSE(dev.audio.clock_locked,false);
+    REFUSE(host.mkii_taps,7);
+    REFUSE(host.mkii_record,false);
+    REFUSE(host.mkii_insert_id,0);
+    REFUSE(host.mkii_insert_id,2055);
+    REFUSE(in->render_id,2055);
+    REFUSE(in->synch,0x00200000);
+    REFUSE(in->rows[6].dwords,67);
+    REFUSE(in->rows[9].link,0x0600003d);
+    REFUSE(update.epoch,3);
+    REFUSE(update.reserved[1],174);
+    assert(ua_plugin_ioctl_instance(&dev,&file_b,(unsigned long)&update) == -ENOENT);
+    read.reserved[4] = 2;
+    assert(SERVICE(read) == -EPERM);
+    read.reserved[4] = 1;
+    read.reserved[0] = 0x07000000;
+    assert(SERVICE(read) == -EPERM);
+    read.reserved[0] = 0x0600002d;
+    for (unsigned i = 0; i < n; i += cmd[i]&0xffff) {
+        REFUSE(cmd[i+1],0x0600002d); /* meter */
+        REFUSE(cmd[i+1],0x07000000); /* signal */
+        REFUSE(cmd[i+2],1);          /* masked */
+        REFUSE(cmd[i+3],0x7fc00000); /* NaN */
+    }
+    update.reserved[0] = read.reserved[0];
+    update.reserved[4] = 1;
+    update.privates = read.privates;
+    assert(SERVICE(update) == -EPERM);
+    update.reserved[0] = update.reserved[4] = update.privates = 0;
+    /* No implicit resync, even if a stale descriptor precedes a read. */
+    dev.dsp[1].resp.write_ptr++;
+    assert(SERVICE(read) == -EBUSY && dev.dsp[1].resp.write_ptr == resp+1);
+    dev.dsp[1].resp.write_ptr = resp;
+    host.payload_ready = stop_before_payload;
+    assert(SERVICE(update) == -EBUSY && dev.audio.running_subs == BIT(UA_DIR_PLAY));
+    assert(!host.mkii_failed && !host.mkii_writing && nbells == bells_before);
+    assert(dev.dsp[1].cmd.write_ptr == c && dev.dsp[1].resp.write_ptr == resp);
+    dev.audio.running_subs = 3;
+    host.payload_ready = ua_mkii_payload_ready;
+    fail_put_at = nputs;
+    assert(SERVICE(update) == -EBUSY && nputs > fail_put_at+1);
+    fail_put_at = ~0u;
+    assert(!host.mkii_failed && !host.mkii_writing && nbells == bells_before);
+    /* A prior change is fine in this stable duplex session. A
+     * change during this transaction must still reject the publication. */
+    dev.audio.clock_lock_changes = 2;
+    assert(!dev.mkii_monitor.clock_changes);
+    host.payload_ready = relock_before_payload;
+    assert(SERVICE(update) == -EBUSY && dev.audio.clock_lock_changes == 4);
+    host.payload_ready = ua_mkii_payload_ready;
+    /* A STOP/START between validation and doorbell invalidates even a
+     * full running mask. Unwind both ring cursors before trying again. */
+    late_stop = true;
+    assert(SERVICE(update) == -EBUSY && SERVICE(read) == -EBUSY);
+    late_stop = false;
+    assert(!timer_locked && !dma_locked && !host.mkii_failed && !host.mkii_writing);
+    assert(dev.dsp[1].cmd.write_ptr == c && dev.dsp[1].resp.write_ptr == resp);
+    assert(nbells == bells_before && host.dsp[1].writes == writes);
+    /* Each valid live update arms its own short payload deadline, even
+     * when START and the previous edit were a long time ago. */
+    jiffies = host.payload_until + 10000;
+    assert(!SERVICE(update) && host.dsp[1].writes == writes + 32);
+    assert(!dev.mkii_monitor.clock_changes && dev.audio.clock_lock_changes == 4);
+    assert(!SERVICE(read) && !values[0] && service_addr == in->lease[in->n_res+6].base + 45);
+    assert(!timer_locked && !dma_locked && nbells == bells_before+3);
+    const u8 spans[][3] = {
+        {6,14,4}, {6,19,1}, {6,24,1}, {6,29,13}, {6,46,5}, {6,53,3}, {6,58,2},
+        {9,3,2}, {10,3,3}, {10,7,16}, {10,23,7}, {11,3,3}, {11,7,11}
+    };
+    for (unsigned j = 0; j < ARRAY_SIZE(spans); j++) {
+        unsigned row = spans[j][0], word = spans[j][1];
+        read.reserved[0] = (row << 24) | word;
+        read.reserved[4] = spans[j][2];
+        assert(!SERVICE(read) && service_addr == in->lease[in->n_res+row].base + word);
+    }
+    assert_no_routes(c);
+    dev.audio.running_subs = 0;
+    ax_control = 0;
+#undef REFUSE
+#undef SERVICE
+}
 /* One complete cold pass. Use the composer's Input rows and masked
  * commands, with synthetic effect rows and modules. Keep a row 10 to
  * prove it cannot be mistaken for the analog carrier's effect tap. */
@@ -164,8 +321,8 @@ static void virtual_pass(void)
     struct ua_plugin_private rows[] = {
         {1,10,0xffffffff,0}, {1,30,6,0}, {3,2048,0x0100000e,2},
         {3,2048,0x0100000f,2}, {3,2048,0x01000006,2}, {3,2048,0x01000007,2},
-        {1,32,8,0}, {2,8,0x06000010,0}, {1,8,0x06000011,0},
-        {3,8,0x06000012,0}, {1,8,0x06000013,0}, {1,8,0x06000014,0}
+        {1,66,8,0}, {2,4,0x06000014,2}, {1,4,0x06000015,2},
+        {1,5,0x0600003c,0}, {1,30,0x06000040,0}, {1,18,0x06000041,0}
     };
     u32 cmd[] = {
         0x0014000a,0,0xa4,0x40000000,1,1,0x22,2,0x83e,0x806,
@@ -282,6 +439,7 @@ static void virtual_pass(void)
     dev.audio.transport_running = true;
     assert(action(&q,service,0,false,0x06000005) == -EBUSY);
     assert(destroy(&file_a,q.handle) == -EBUSY);
+    live_controls(&q);
     assert(!ua_pcm_close(&rec) && !ua_pcm_close(&play));
     c = dev.dsp[1].cmd.write_ptr;
     assert(!destroy(&file_a,q.handle));

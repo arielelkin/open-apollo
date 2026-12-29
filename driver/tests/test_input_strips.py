@@ -585,6 +585,10 @@ struct ua_plugin_host;
 struct ua_chan_map { unsigned int channels; u8 slot[5]; u16 ch_id[5]; };
 struct ua_audio {
 	unsigned int sample_rate, rate_acked, clock_source;
+	unsigned int transport_gen, mkii_stops, clock_lock_changes;
+	unsigned long running_subs, irq_subs;
+	bool irq_dead, period_timer_running, clock_locked, clock_lock_valid;
+	bool mkii_staging, mkii_play_stopped;
 	bool connected, transport_running, dsp_service_running;
 	struct snd_pcm_substream *play_sub, *rec_sub;
 	struct ua_chan_map chan_map[2];
@@ -592,7 +596,7 @@ struct ua_audio {
 	u32 io_map_rate, buf_frame_size, rec_channels, play_channels;
 	struct { bool valid; u32 count; } io_desc[2];
 };
-struct ua_mkii_monitor_state { u32 direct_mask; bool direct_busy, direct_failed; };
+struct ua_mkii_monitor_state { u32 direct_mask, clock_changes; bool direct_busy, direct_failed; };
 #define UA_BUS_COEF_BUSES 32
 struct ua_device {
 	struct ua_mkii_monitor_state mkii_monitor;
@@ -605,7 +609,7 @@ struct ua_device {
 	struct ua_plugin_host *host;
 	bool dsps_connected, mkii_test;
 	unsigned int mkii_pcm_open;
-	bool mkii_capture_used, mkii_pcm_failed, mixer_rb_seen, aceface_done;
+	bool mkii_capture_used, mkii_pcm_failed, mkii_prepared, mixer_rb_seen, aceface_done;
 	u32 mixer_rb_data[40], mkii_clock;
 	struct ua_audio audio;
 	u32 device_type;

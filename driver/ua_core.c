@@ -1545,18 +1545,19 @@ static bool ua_mkii_monitor_fresh(struct ua_device *ua)
 		ktime_get_boottime_ns() - s->sample_ns < 200 * NSEC_PER_MSEC;
 }
 
-/* Only the attended duplex test uses this fence. Take it after the last
- * PCI read. Keep STOP and prefill changes out of the posted mixer writes.
+/* Take this duplex fence after the last PCI read. Keep STOP and prefill
+ * changes out of posted mixer writes and live insert doorbells.
  * No PCI reads, sleeping calls or waits for DSP acknowledgement inside.
  */
-static void ua_mkii_release_running(struct ua_device *ua, unsigned long flags)
+void ua_mkii_release_running(struct ua_device *ua, unsigned long flags)
 {
 	spin_unlock_irqrestore(&ua->audio.timer_lock, flags);
 	up_read(&ua->audio.dma_sem);
 }
 
 /* Called under ua->lock and timer_lock, without reading hardware. */
-static bool ua_mkii_running_locked(struct ua_device *ua, u32 transport, u32 stops)
+static bool ua_mkii_running_locked(struct ua_device *ua, u32 transport, u32 stops,
+				   u32 clock_changes)
 {
 	struct ua_audio *a = &ua->audio;
 
@@ -1565,7 +1566,7 @@ static bool ua_mkii_running_locked(struct ua_device *ua, u32 transport, u32 stop
 		a->running_subs == (BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC)) &&
 		READ_ONCE(a->dsp_service_running) && READ_ONCE(a->period_timer_running) &&
 		a->clock_lock_valid && READ_ONCE(a->clock_locked) &&
-		a->clock_lock_changes == ua->mkii_monitor.clock_changes &&
+		a->clock_lock_changes == clock_changes &&
 		!a->irq_subs && !a->irq_dead && !a->mkii_staging &&
 		!a->mkii_play_stopped && !a->ax_fault_latch;
 }
@@ -1579,7 +1580,8 @@ static bool ua_mkii_hold_running(struct ua_device *ua, unsigned long *flags)
 	if (!down_read_trylock(&a->dma_sem))
 		return false;
 	spin_lock_irqsave(&a->timer_lock, *flags);
-	if (!ua_mkii_running_locked(ua, s->transport, s->stops) || !ua_mkii_monitor_fresh(ua)) {
+	if (!ua_mkii_running_locked(ua, s->transport, s->stops, s->clock_changes) ||
+	    !ua_mkii_monitor_fresh(ua)) {
 		ua_mkii_release_running(ua, *flags);
 		return false;
 	}
@@ -5160,7 +5162,7 @@ bool ua_mkii_insert_stopped(struct ua_device *ua)
 	       ua_read(ua, UA_REG_DMA_CTRL) == 7;
 }
 
-/* Staging and routing are stopped-only. A running read transaction
+/* Staging and routing are stopped-only. A running SERVICE transaction
  * requires both halves of a verified duplex transport. No mixer writes. */
 bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
 {
@@ -5177,10 +5179,38 @@ bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
 	    !ua_pool_owner_idle(h->dsp[0].pools) || !ua_mkii_layout_ready(ua, false) ||
 	    ua_strips_mkii_monitor(ua) != 0)
 		return false;
-	if (ua->mkii_pcm_open || a->transport_running)
+	if (ua->mkii_pcm_open || a->transport_running) {
+		if (h->mkii_virtual &&
+		    (h->mkii_insert_id != 2054 || !h->mkii_record || h->n_instances != 1 ||
+		     !ua_mkii_insert_confirmed(h) || !a->transport_gen ||
+		     !a->clock_lock_valid || !READ_ONCE(a->clock_locked) ||
+		     READ_ONCE(a->running_subs) != (BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC))))
+			return false;
 		return running && h->mkii_started && ua->mkii_pcm_open == 3 &&
 		       a->transport_running && (!verify || !ua_mkii_monitor_failure(ua, false));
+	}
 	return !verify || ua_mkii_insert_stopped(ua);
+}
+
+/* host->mutex pins the sole instance through mapping and ring retries.
+ * Recheck its epoch, admission and transport before publication, then
+ * exclude trigger(STOP) through the last doorbell only. */
+bool ua_mkii_insert_hold(struct ua_device *ua, struct ua_xact *x, unsigned long *flags)
+{
+	struct ua_audio *a = &ua->audio;
+
+	lockdep_assert_held(&ua->lock);
+	lockdep_assert_held(&ua->host->mutex);
+	if (!a->transport_running || !ua_mkii_insert_ready(ua, true, true) ||
+	    !down_read_trylock(&a->dma_sem))
+		return false;
+	spin_lock_irqsave(&a->timer_lock, *flags);
+	if (!ua_mkii_running_locked(ua, x->mkii_transport, x->mkii_stops,
+				    x->mkii_clock_changes)) {
+		ua_mkii_release_running(ua, *flags);
+		return false;
+	}
+	return true;
 }
 
 /* GET_PLUGIN_CAPS is cached. Recheck the hardware only for the actual

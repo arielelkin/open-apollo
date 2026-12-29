@@ -49,6 +49,7 @@ struct ua_audio {
 	u32 io_map_rate, buf_frame_size, rec_channels, play_channels;
 	struct { u32 channels; } chan_map[2];
 	bool connected, transport_running, ax_fault_latch, dsp_service_running;
+	unsigned long running_subs;
 	u32 transport_gen, rate_index, sample_rate, clock_source, fw_rate_mask, clock_src_mask;
 	bool clock_locked, clock_lock_valid;
 	u32 clock_lock_changes, last_rate_info, rate_ack_sent, rate_acked;
@@ -67,7 +68,8 @@ static int direct;
 static struct ua_plugin_host {
 	struct mutex mutex;
 	u32 board_queries, n_instances, xact_count, xact_leaked, mkii_insert_id, board_query_failures;
-	bool mkii_started, mkii_failed, mkii_virtual;
+	bool mkii_started, mkii_failed, mkii_virtual, mkii_record;
+	u8 mkii_taps;
 	bool fence[2];
 	bool (*payload_ready)(struct ua_device *);
 	unsigned long payload_until;
@@ -285,6 +287,18 @@ static void insert_ready_test(void)
 	running_ok = true;
 	assert(ua_mkii_insert_ready(&unit, true, true));
 	assert(!ua_mkii_insert_ready(&unit, false, true));
+	host.mkii_insert_id = 2054;
+	host.mkii_record = host.mkii_virtual = true;
+	host.mkii_taps = 15;
+	host.n_instances = unit.audio.transport_gen = 1;
+	unit.audio.running_subs = BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC);
+	host.payload_until = jiffies + 1;
+	assert(ua_mkii_insert_ready(&unit, true, true));
+	unit.audio.running_subs = BIT(UA_DIR_PLAY);
+	assert(!ua_mkii_insert_ready(&unit, true, true));
+	assert(ua_mkii_payload_ready(&unit)); /* STOP alone leaves the link healthy. */
+	sample(0x200);
+	assert(!ua_mkii_payload_ready(&unit));
 	mutex_unlock(&unit.lock);
 }
 

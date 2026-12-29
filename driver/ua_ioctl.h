@@ -1011,8 +1011,10 @@ struct ua_event {
  * word 4 of rows 1 and 6 before START. Only this profile also allows
  * plain-strip PCM when no instance exists.
  *
- * START precedes insert PCM. SERVICE writes target effect parameters only with
- * both PCM streams closed. DESTROY also requires closed PCM. If the owner
+ * START precedes insert PCM. Only the Virtual 1 profile permits live
+ * writes, with both PCM streams running. Each SERVICE is one unmasked
+ * 178-word 1176LN coefficient update, one coefficient readback, or a
+ * meter read (row 6 word 45). DESTROY requires closed PCM. If the owner
  * exits while PCM is open, defer restoration until the last stream closes
  * and refuse another insert until the next cold probe.
  *

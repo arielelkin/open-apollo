@@ -837,6 +837,19 @@ word 4. START requires all four readbacks. DESTROY restores the retained
 plain strip. Manual stop then retires one strip and five modules.
 
 Read GET_PLUGIN_CAPS for currently available operations. Close both PCM
-handles before loading, editing or destroying an insert. A running duplex
-transport permits effect readback only. On any uncertain transaction,
-stop streaming and inspect the driver state before further action.
+handles before loading, starting or destroying an insert. With both
+streams running, the same owner may use SERVICE on this confirmed
+1176LN Legacy instance. Send one complete 178-word native update with
+32 unmasked commands, or issue one of the 13 coefficient reads or the
+gain-reduction meter read (row 6, word 45, length 1). The driver checks
+the exact private layout, command order, destinations and finite data.
+It rejects partial updates and combined reads and writes. The owner
+remains responsible for mapping controls to valid coefficient values.
+
+The driver checks both PCM STARTs and rejects a STOP, transport change
+or clock-lock transition between admission and publication of each live
+request. Keep SERVICE off the audio callback because it waits
+for DSP completion. The live update path has synthetic test coverage.
+The earlier hardware results cover stopped edits. On any uncertain
+transaction, stop streaming and inspect the driver state before further
+action.

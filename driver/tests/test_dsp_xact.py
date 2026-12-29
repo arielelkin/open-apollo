@@ -48,6 +48,12 @@ static bool fatal_signal_pending(struct task_struct *t) { (void)t; return false;
 '''
 
 FPGA = r'''
+#ifndef UA_REAL_MKII_INSERT
+bool ua_mkii_insert_hold(struct ua_device *ua, struct ua_xact *x, unsigned long *flags)
+{ (void)ua; (void)x; (void)flags; abort(); }
+void ua_mkii_release_running(struct ua_device *ua, unsigned long flags)
+{ (void)ua; (void)flags; abort(); }
+#endif
 /* ---- the fake FPGA: DSP 0's two rings ---- */
 static struct ua_device dev;
 static struct ua_plugin_host host;

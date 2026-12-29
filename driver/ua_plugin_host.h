@@ -30,6 +30,7 @@ struct ua_device;
 struct ua_file;
 struct snd_info_buffer;
 struct ua_strips;
+struct ua_xact;
 
 #define UA_HOST_DSPS		8	/* UA_MAX_DSPS */
 
@@ -37,6 +38,8 @@ struct ua_strips;
 bool ua_mkii_insert_stopped(struct ua_device *ua);
 bool ua_mkii_virtual_parked(struct ua_device *ua);
 bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify);
+bool ua_mkii_insert_hold(struct ua_device *ua, struct ua_xact *x, unsigned long *flags);
+void ua_mkii_release_running(struct ua_device *ua, unsigned long flags);
 bool ua_mkii_inventory(struct ua_device *ua);
 bool ua_mkii_inventory_ready(struct ua_device *ua, bool verify);
 bool ua_plugin_host_enabled(void);	/* plugin_host=1 */
@@ -176,6 +179,8 @@ struct ua_xact {
 	bool released;			/* the caller is done with it */
 	bool waiting;			/* counted in host->xact_waiting */
 	bool detached;			/* ua_xact_fini() took it off the list */
+	u32 mkii_transport, mkii_stops;	/* nonzero transport fences live SERVICE */
+	u32 mkii_clock_changes;		/* lock transitions at SERVICE admission */
 	/* layout */
 	unsigned int n;
 	u32 ent[UA_XACT_ENTS_MAX][4];	/* DMA_REF entries: word 2 = offset */

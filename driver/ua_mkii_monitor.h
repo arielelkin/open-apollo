@@ -97,7 +97,7 @@ static bool ua_mkii_desktop_eligible(struct ua_device *ua, enum ua_mkii_panel_sc
 	     ua->audio.clock_source != 0x0c || ua->audio.rate_index != 2))
 		return false;
 	spin_lock_irqsave(&ua->audio.timer_lock, flags);
-	running = ua_mkii_running_locked(ua, 1, 0);
+	running = ua_mkii_running_locked(ua, 1, 0, ua->mkii_monitor.clock_changes);
 	spin_unlock_irqrestore(&ua->audio.timer_lock, flags);
 	return running;
 }
