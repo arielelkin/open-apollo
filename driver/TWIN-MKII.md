@@ -807,7 +807,8 @@ coverage. Leave speakers disconnected for validation.
 
 ### Isolated Virtual 1 variant
 
-The experimental `mkii_insert_virtual=1` variant requires
+The opt-in `mkii_insert_virtual=1` variant for the
+[Linux VST3 transport](../vst3/README.md) requires
 `mkii_insert_render_id=2054`, `mkii_insert_record=1`,
 `input_strips_mask=0` and `input_strips_virtual=1`. All other insert
 requirements still apply. The unit must already be on its internal
