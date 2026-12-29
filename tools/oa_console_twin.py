@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Desktop owner for one cold Twin MkII DUO connection."""
 
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 import stat
@@ -24,7 +25,7 @@ sys.path[:0] = [str(ROOT / "driver/twin-service"), str(ENGINE)]
 from twin_service import profile, validation
 from twin_service.profile import absent, arrival, need
 from twin_service.trusted import trusted
-from panel_audio import (BRIDGE, SYSTEM_PATH, Transport, graph_environment, require_runtime,
+from panel_audio import (BRIDGE, INSERT_BRIDGE, SYSTEM_PATH, Transport, graph_environment, require_runtime,
                          require_desktop_runtime)
 from panel_control import LINE_PERMISSION, ROUTES
 from panel_readback import ASOUND, SOUND, decode
@@ -54,6 +55,39 @@ def check_tools():
         need(shutil.which(name, path=SYSTEM_PATH), f"missing {name}")
 
 
+def legacy1176(enable=None):
+    """Remember the disconnected Console's DAW choice, without altering the service."""
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    file = config / "open-apollo" / "desktop-1176"
+    capable = ((profile.ROOT / "desktop-1176").is_file() and os.access(INSERT_BRIDGE, os.X_OK)
+               and (ENGINE / "vst3_1176.py").is_file())
+    if not capable:
+        return None
+    if enable is not None:
+        file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=file.parent, delete=False) as pending:
+            pending.write(b"on\n" if enable else b"off\n")
+        os.replace(pending.name, file)
+    try:
+        return file.read_bytes() == b"on\n"
+    except FileNotFoundError:
+        return False
+
+
+def receive_control(peer):
+    marker, fds, flags, _ = socket.recv_fds(peer, 1, 1)
+    try:
+        need(marker == b"+" and len(fds) == 1 and not (flags & socket.MSG_CTRUNC),
+             "missing 1176 control connection")
+        control = socket.socket(fileno=fds[0])
+        fds.clear()
+        control.set_inheritable(False)
+        return control
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
 @contextmanager
 def connection(cancelled):
     # A worker retiring the previous attachment holds the lock until
@@ -75,7 +109,7 @@ def connection(cancelled):
                 raise
             _, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
             need(uid == 0, "unexpected driver service")
-            with peer.makefile("rb") as stream:
+            with peer.makefile("rb") as stream, ExitStack() as lease:
                 try:
                     greeting = stream.readline(16)
                 except ConnectionResetError:
@@ -86,16 +120,27 @@ def connection(cancelled):
                 # A timeout cannot tell us whether the worker completed a mutation.
                 peer.settimeout(None)
 
+                insert = False
+
                 def request(op):
+                    nonlocal insert
+                    if op == "prepare-1176":
+                        insert = True
+                    control = None
                     line = op.encode("ascii") + b"\n"
                     try:
                         peer.sendall(line)
+                        if insert and op == "grant":
+                            control = lease.enter_context(receive_control(peer))
                         reply = stream.readline(24)
                     except (BrokenPipeError, EOFError) as error:
                         # The Console pipe closing means quit. A lost
                         # service connection must take the fault path.
                         raise RuntimeError("Twin service lost at " + op) from error
+                    if insert and op == "ping" and reply == b"inactive ping\n":
+                        return False
                     need(reply == b"ok " + line, "Twin service failed at " + op)
+                    return control
 
                 yield request
                 return
@@ -132,6 +177,14 @@ class Twin:
         self.generation = 0
         self.changing = None
         self.checked = None
+        self.insert = None
+        self.publication = None
+
+    @property
+    def legacy1176_active(self):
+        # A stopped insert and an ordinary stereo session look identical
+        # at the PCM level. Only report an outage when the user opted in.
+        return None if self.insert is None else self.publication is not None
 
     def present(self):
         try:
@@ -187,7 +240,7 @@ class Twin:
         self.nodes = (SND / f"controlC{self.card}", SND / f"pcmC{self.card}D0c", SND / f"pcmC{self.card}D0p")
         # The worker checks all three nodes and removes only its user's ACL.
         self.request("isolate")
-        validation.desktop_layout((self.proc / "io_map").read_text())
+        validation.desktop_layout((self.proc / "io_map").read_text(), insert=self.insert is not None)
         self.generation = decode((self.proc / "mixer_state").read_text())[0]
         time.sleep(.25)
         self.idle_panel(False)
@@ -225,7 +278,13 @@ class Twin:
             if self.request is None:
                 yield None
                 return
-            self.request("prepare")
+            # Only a paired, explicitly provisioned service and app advertise
+            # this optional profile. The ordinary audio install is unchanged.
+            if legacy1176():
+                locator = runtime / "1176.active"
+                need(not os.path.lexists(locator), f"existing 1176 locator at {locator}")
+                self.insert = "insert-" + secrets.token_hex(12)
+            self.request("prepare-1176" if self.insert else "prepare")
             if cancelled():
                 yield None
                 return
@@ -251,8 +310,14 @@ class Twin:
                         yield audio
                     self.closed()
                 except Exception:
-                    if not (self.revoked and (self.daemon is None or self.daemon.poll() is not None)
-                            and self.removed(wait=True)):
+                    if not self.revoked or (self.daemon is not None and self.daemon.poll() is None):
+                        raise
+                    if not self.removed(wait=True):
+                        if self.insert and not entered and self.present():
+                            # A calibration failure precedes publication. The
+                            # service verifies the idle PCMs, raw lease and
+                            # healthy DSP before any cleanup command.
+                            self.request("abort")
                         raise
                     self.request("detach")
                     self.detached = True
@@ -272,19 +337,24 @@ class Twin:
             # also requires this to be the first PCM start of this probe.
             self.transport = Transport(self.card)
             need(self.transport.generation == 0, "unexpected earlier transport")
-            self.request("grant")
+            control = self.request("grant")
             try:
                 try:
                     self.native, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
                     lease.enter_context(self.native)
-                    with peer:
+                    with peer, control if self.insert else nullcontext():
                         env.update(OA_DESKTOP_FD=str(peer.fileno()), OA_DESKTOP_RUNTIME=str(runtime.parent))
+                        inherited = (peer.fileno(),)
+                        if self.insert:
+                            env.update(OA_1176_CONTROL=str(control.fileno()),
+                                       OPEN_APOLLO_1176_SESSION=self.insert)
+                            inherited += (control.fileno(),)
                         self.daemon = sp.Popen([
                             "setpriv", "--pdeathsig=TERM", "--no-new-privs", "--", sys.executable, "-Bu", DAEMON,
                             "--stereo-session", self.card, "--stereo-owner", "desktop", "--desktop-controls",
                             "--desktop-unity", "--port", str(port), "--monitor-socket", self.monitor,
                             "--stereo-pipewire-prefix", prefix,
-                        ], cwd=home, env=env, stdin=sp.PIPE, start_new_session=True, pass_fds=(peer.fileno(),))
+                        ], cwd=home, env=env, stdin=sp.PIPE, start_new_session=True, pass_fds=inherited)
                     end = time.monotonic() + 8
                     while True:
                         need(self.daemon.poll() is None and time.monotonic() < end, "stereo startup failed")
@@ -299,7 +369,20 @@ class Twin:
                     self.request("revoke")
                     self.revoked = True
                 self.check(starting=True)
-                yield
+                if self.insert:
+                    from vst3_1176 import published_session
+
+                    self.request("activate")
+                    try:
+                        with ExitStack() as publication:
+                            publication.enter_context(published_session(runtime.parent, self.insert, os.geteuid()))
+                            self.publication = publication
+                            yield
+                    finally:
+                        self.publication = None
+                        self.request("quiesce")
+                else:
+                    yield
                 self.check()
                 need(self.pcm_owners() == self.owners, "PCM owner changed")
             finally:
@@ -313,9 +396,9 @@ class Twin:
             need(code == 0 and not self.folder.exists(), "unclean stereo shutdown")
 
     def pcm_owners(self):
-        def worker(pid):
+        def worker(pid, executable=BRIDGE):
             process = Path("/proc") / pid
-            need((process / "exe").resolve(strict=True) == BRIDGE
+            need((process / "exe").resolve(strict=True) == executable
                  and re.search(rf"^PPid:\s+{self.daemon.pid}$", (process / "status").read_text(), re.M),
                  "unexpected audio worker")
             return process, (process / "cmdline").read_bytes().split(b"\0")[1:]
@@ -324,8 +407,14 @@ class Twin:
         for side, arg in (("c", b"--desktop-capture"), ("p", b"--desktop-playback")):
             text = (self.proc / f"pcm0{side}/sub0/status").read_text()
             pid, = re.findall(r"^owner_pid\s*:\s*([1-9][0-9]*)$", text, re.M)
-            process, args = worker(pid)
-            need(re.search(r"^state:\s+RUNNING$", text, re.M) and args == [arg, b""], "unexpected PCM worker")
+            process, args = worker(pid, INSERT_BRIDGE if self.insert else BRIDGE)
+            need(re.search(r"^state:\s+RUNNING$", text, re.M), "PCM not running")
+            if self.insert:
+                need(len(args) == 4 and args[0] == self.card.encode() and args[-1] == b""
+                     and args[1] != args[2] and all(x.isdigit() and int(x) >= 3 for x in args[1:3])
+                     and (not owners or owners[0] == process), "unexpected 1176 PCM owner")
+            else:
+                need(args == [arg, b""], "unexpected PCM worker")
             owners.append(process)
         # The public links target internal nodes named after this PID.
         pid = (self.folder / "ready").read_text()
@@ -339,7 +428,10 @@ class Twin:
 
     def closed(self):
         time.sleep(.25)
-        need(absent(*self.owners) and (profile.MOD / "refcnt").read_text().strip() == "0",
+        # The worker owns the raw handle until it confirms DESTROY. It
+        # separately checks the original refcount and then zero before STOP.
+        refs = ("1", "2") if self.insert else ("0",)
+        need(absent(*self.owners) and (profile.MOD / "refcnt").read_text().strip() in refs,
              "audio helpers still active")
         for side in "cp":
             need((self.proc / f"pcm0{side}/sub0/status").read_text().strip() == "closed", "PCM busy")
@@ -367,7 +459,10 @@ class Twin:
         if self.checked is None or time.monotonic() - self.checked >= 3:
             need(self.present() and self.pcm_owners() == self.owners, "lost Twin or PCM owner")
             self.transport.advance()
-            self.request("ping")
+            if self.request("ping") is False and self.publication is not None:
+                # The PCM owner dropped the insert, but stereo can continue.
+                self.publication.close()
+                self.publication = None
             self.checked = time.monotonic()
         text = (self.proc / "mixer_state").read_text()
         generation, panel, _ = decode(text)

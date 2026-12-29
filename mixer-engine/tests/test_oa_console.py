@@ -187,6 +187,14 @@ class TestOwner(unittest.TestCase):
         self.assertEqual(self.window.show.call_args.kwargs["volume"], 50)
         self.assertFalse(self.window.show.call_args.kwargs["input_selected"])
 
+    def test_insert_status_distinguishes_stopped_from_ordinary_stereo(self):
+        self.device.check.return_value = routes()
+        console.ready(self.window, self.device, 48000)
+        self.assertNotIn("legacy1176", self.window.show.call_args.kwargs)
+        for active in (True, False):
+            console.ready(self.window, self.device, 48000, active)
+            self.assertIs(self.window.show.call_args.kwargs["legacy1176"], active)
+
     def test_amplification_and_balance_follow_the_os_without_forcing_a_mute(self):
         self.device.published = {"sink": (4, "11", None)}
         state = routes()

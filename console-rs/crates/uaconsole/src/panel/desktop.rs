@@ -51,19 +51,37 @@ pub fn status(s: &Desktop, live: bool) -> &'static str {
     }
 }
 
+pub fn preference(ui: &mut Ui, s: &Desktop, width: f32, center: f32) {
+    if s.phase() != "absent" { return; }
+    let Some(enabled) = s.legacy_1176() else { return };
+    let r = Rect::new(width * 0.5 - 76.0, center + 76.0, 152.0, 36.0);
+    let id = desktop_action(s, "legacy1176");
+    switch(ui, r, "1176 for DAWs", Some(enabled), GREEN, Button { id: Some(id), available: true });
+}
+
 pub fn header(ui: &mut Ui, s: &Desktop, controls: Option<&str>) {
     let tint = if matches!(s.phase(), "ready" | "observer") { GREEN } else { DIM };
     let problem = controls.filter(|msg| matches!(*msg,
         "Change unconfirmed" | "Change declined" | "Controls unavailable" | "Setting changed again"));
-    let (state, tint) = match problem {
+    let (state, mut tint) = match problem {
         Some(message) if s.phase() == "ready" && !s.close_pending() && !s.recording() => (message, AMBER),
         _ => (status(s, true), tint),
     };
-    let summary = match s.sample_rate() {
+    let mut summary = match s.sample_rate() {
         Some(rate) => format!("{state}   ·   {} kHz", rate as f64 / 1000.0),
         None => state.into(),
     };
-    label(ui, Rect::new(73.0, 42.0, 270.0, 21.0), &summary, 14.0, tint, Align::Left);
+    if s.phase() == "ready" {
+        match s.legacy_1176() {
+            Some(true) => summary.push_str("   ·   1176"),
+            Some(false) => {
+                summary.push_str("   ·   1176 stopped");
+                tint = AMBER;
+            }
+            None => {}
+        }
+    }
+    label(ui, Rect::new(73.0, 42.0, 380.0, 21.0), &summary, 14.0, tint, Align::Left);
 }
 
 fn route(ui: &mut Ui, r: Rect, title: &str, selected: Option<bool>, muted: bool) {

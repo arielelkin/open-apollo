@@ -94,13 +94,14 @@ def route_detail(state):
     return None
 
 
-def ready(window, device, rate):
+def ready(window, device, rate, insert=None):
     """Each check verifies the published name, object serial, port and index."""
     state = device.check()
     sink = state["sink"]
     source = state["source"]
     output = [round(100 * v / 65536) for v in sink["volume"]]
     window.show("ready", rate=rate, detail=route_detail(state), muted=sink["muted"],
+                **({"legacy1176": insert} if isinstance(insert, bool) else {}),
                 volume=max(output) if sink["selected"] else None,
                 output_selected=sink["selected"], input_selected=source["selected"], input_muted=source["muted"],
                 output_volume=output, input_volume=[round(100 * v / 65536) for v in source["volume"]])
@@ -110,7 +111,7 @@ def interact(window, device, audio):
     """Drain pending control edits before withdrawing the desktop routes."""
     with audio.controls():
         try:
-            ready(window, device, audio.rate)
+            ready(window, device, audio.rate, getattr(audio, "legacy1176_active", None))
             checked = time.monotonic()
             while True:
                 action = window.read(.08)
@@ -118,7 +119,7 @@ def interact(window, device, audio):
                 if window.quitting or action == "stop":
                     return
                 if time.monotonic() - checked >= 1:
-                    ready(window, device, audio.rate)
+                    ready(window, device, audio.rate, getattr(audio, "legacy1176_active", None))
                     checked = time.monotonic()
         except (BrokenPipeError, EOFError):
             # A closed GUI is an ordinary request to stop. Audio and driver
@@ -244,11 +245,18 @@ def connect(window, backend, runtime, options):
 def watch(window, discover, runtime, options):
     """One attempt per physical appearance. A second window never takes over."""
     previous = None
+    setting = getattr(options, "legacy1176", None)
     while not window.quitting:
         backend = discover()
         if backend is None:
             if previous is None or not previous.present():
                 previous = None
+                enabled = setting() if setting else None
+                if enabled is not None:
+                    window.show("absent", legacy1176=enabled)
+                    if window.read(.5) == "legacy1176":
+                        setting(not enabled)
+                    continue
                 window.show("absent")
         elif previous is None or previous.identity != backend.identity:
             previous = backend
@@ -276,7 +284,8 @@ def main(argv=None):
     p.add_argument("--pactl", default="pactl")
     p.add_argument("--check", action="store_true", help="check desktop tools without starting audio")
     options = p.parse_args(argv)
-    from oa_console_twin import discover
+    from oa_console_twin import discover, legacy1176
+    options.legacy1176 = legacy1176
 
     if options.check:
         from oa_console_twin import check_runtime, check_tools

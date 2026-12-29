@@ -1172,8 +1172,8 @@ def test_panel_loss_ends_session(tmp_path, monkeypatch, reason, private, capsys)
     prefix = tmp_path / "test prefix" if private else None
     monkeypatch.setattr(audio, "device_config", lambda *a: "fixture")
 
-    async def serve(folder, config, check, announce, *, card, pipewire_prefix, unity, desktop):
-        assert desktop is None
+    async def serve(folder, config, check, announce, *, card, pipewire_prefix, unity, desktop, insert):
+        assert desktop is insert is None
         assert not unity
         assert card == 3 and folder.parent == runtime
         assert pipewire_prefix == prefix

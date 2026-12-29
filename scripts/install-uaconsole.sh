@@ -10,6 +10,7 @@
 #   --prefix DIR      install into DIR/bin, DIR/share and DIR/lib (default: ~/.local)
 #   --desktop-audio   open the local audio session from the same Console menu entry
 #                     (Python 3.10+, separate driver service for live audio)
+#   --legacy1176 FILE  optional companion oa-1176-desktop built with the VST3
 #   --pipewire-prefix DIR  PipeWire client runtime for --desktop-audio (default: /usr)
 #   --pactl FILE      pactl for --desktop-audio (default: pactl on PATH)
 #   --no-build        use the existing release binary and, for desktop audio,
@@ -48,6 +49,7 @@ usage()  { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p;}' "${BASH_SOURCE
 
 PREFIX=""
 DESKTOP_AUDIO=0
+LEGACY1176=""
 AUDIO_ARGS=()
 BUILD=1
 CHECK_ONLY=0
@@ -63,6 +65,9 @@ while [[ $# -gt 0 ]]; do
             PREFIX="$2"; shift 2 ;;
         --prefix=*) PREFIX="${1#--prefix=}"; shift ;;
         --desktop-audio) DESKTOP_AUDIO=1; shift ;;
+        --legacy1176)
+            [[ $# -ge 2 && -f "$2" && -x "$2" ]] || { fail "expected an executable oa-1176-desktop"; exit 2; }
+            LEGACY1176="$(realpath -- "$2")"; shift 2 ;;
         --pipewire-prefix|--pipewire-prefix=*|--pactl|--pactl=*)
             option="${1%%=*}"
             if [[ "$1" == *=* ]]; then
@@ -85,8 +90,8 @@ while [[ $# -gt 0 ]]; do
         *) fail "unknown option: $1 (see --help)"; exit 2 ;;
     esac
 done
-if [[ "$DESKTOP_AUDIO" == 0 && ${#AUDIO_ARGS[@]} -gt 0 ]]; then
-    fail "--pipewire-prefix and --pactl require --desktop-audio"
+if [[ "$DESKTOP_AUDIO" == 0 && ( ${#AUDIO_ARGS[@]} -gt 0 || -n "$LEGACY1176" ) ]]; then
+    fail "--pipewire-prefix, --pactl and --legacy1176 require --desktop-audio"
     exit 2
 fi
 
@@ -410,6 +415,10 @@ install_audio() (
         mixer-engine/{pipewire_dump,pipewire_state,protocol,session_dirty,session_xml,state_tree}.py \
         mixer-engine/{ua_catalogue,ua_mixer_daemon,ubjson_codec,wire_command_framer}.py
     install -Dm755 -- "$BRIDGE" "$stage/mixer-engine/audio/oa-pw-duplex"
+    if [[ -n "$LEGACY1176" ]]; then
+        install -Dm644 -- mixer-engine/vst3_1176.py "$stage/mixer-engine/vst3_1176.py"
+        install -Dm755 -- "$LEGACY1176" "$stage/mixer-engine/audio/oa-1176-desktop"
+    fi
     if command -v strip >/dev/null 2>&1; then
         strip --strip-debug -- "$stage/mixer-engine/audio/oa-pw-duplex" 2>/dev/null || true
     fi

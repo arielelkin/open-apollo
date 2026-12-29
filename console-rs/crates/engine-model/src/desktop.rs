@@ -116,6 +116,12 @@ impl Desktop {
         (self.status["input_selected"].as_bool(), output)
     }
 
+    /// A preference while absent. When ready, None is ordinary stereo
+    /// and Some(false) means the selected insert has stopped.
+    pub fn legacy_1176(&self) -> Option<bool> {
+        self.status["legacy1176"].as_bool()
+    }
+
     pub fn recording(&self) -> bool {
         self.status["record"].as_bool().unwrap_or(false)
     }
@@ -155,7 +161,9 @@ impl Desktop {
     }
 
     pub fn request(&self, action: &str) {
-        if matches!(action, "stop" | "off" | "down" | "up" | "mute" | "unmute") {
+        if matches!(action, "stop" | "off" | "down" | "up" | "mute" | "unmute")
+            || (action == "legacy1176" && self.phase() == "absent" && self.legacy_1176().is_some())
+        {
             let _ = writeln!(std::io::stdout().lock(), "{} {action}", self.id());
         }
     }

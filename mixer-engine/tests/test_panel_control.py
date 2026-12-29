@@ -67,6 +67,23 @@ def test_desktop3_parked_relays_with_preamp_selected(selected):
 
 
 @unprivileged
+def test_virtual_insert_keeps_dry_inputs_without_monitor_offers():
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=True) as (session, source, port):
+            session.virtual_insert = True
+            session.observer.refresh_panel()
+            options = set(session._options(source.current))
+            assert {"level", "mute", "hp", "gain1", "gain2"} <= options
+            assert not any(key.startswith(("monitor", "direct", "imute")) for key in options)
+            for operation in ("monitor", "direct", "mute"):
+                result = await cli(session, port, "--socket", session.path, "1", operation,
+                                   "on", verb="input")
+                assert result[0] == 1
+            assert source.direct == "off" and not session.invalid
+    asyncio.run(run())
+
+
+@unprivileged
 def test_desktop3_independent_source_roundtrip():
     async def run():
         async with running(runtime=True, managed=True, desktop3=True, source_switch=True) as (

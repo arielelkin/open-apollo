@@ -19,6 +19,7 @@ import time
 
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 BRIDGE = Path(__file__).resolve().parent / "audio" / "oa-pw-duplex"
+INSERT_BRIDGE = BRIDGE.with_name("oa-1176-desktop")
 DESKTOP_FRAMES = 256  # pcm.h, verified against the negotiated ALSA parameters
 
 
@@ -361,6 +362,8 @@ class Supervisor:
         self.progress = self.stamp = 0
         self.periods = -1
         self.connected = False
+        self.insert_status = None
+        self.insert_worker = None
 
     def launch(self, *args, env=None, stdin=subprocess.DEVNULL, stdout=None, pass_fds=()):
         self.check()
@@ -371,6 +374,18 @@ class Supervisor:
         return p
 
     def stop(self):
+        insert_error = None
+        if self.insert_status is not None:
+            # Keep the stereo bridge (both ends of the pull protocol) alive
+            # until the owner has dropped playback and capture in order.
+            try:
+                self.insert_status.sendall(b"S")
+                if self.insert_worker.wait(timeout=2) != 0:
+                    insert_error = "1176 audio owner failed"
+            except (OSError, subprocess.TimeoutExpired) as error:
+                insert_error = f"1176 audio owner lost: {error}"
+            finally:
+                self.insert_status.close()
         # Revoke the bridge first. A blocked PCM must never prevent the
         # other processes from receiving their own stop signals.
         if self.channel is not None:
@@ -389,6 +404,7 @@ class Supervisor:
                     break
                 time.sleep(.01)
             if not pending:
+                require(insert_error is None, insert_error)
                 return
         raise ValueError(f"children still present {[p.pid for p in pending]}. "
                          "PCM may be open. Do not stop strips or unload the driver")
@@ -532,13 +548,29 @@ class Supervisor:
             require([v for v in info.splitlines() if v.startswith(key + "=")] == [key + "=1"],
                     "isolate the raw card from desktop discovery first")
 
-    def start_pcm(self, config, writer, reader, plugins=None):
+    def start_pcm(self, config, writer, reader, plugins=None, *, insert=None):
         path = self.folder / "alsa.conf"
         path.write_text(config)
         env = dict(self.env, ALSA_CONFIG_PATH=str(path))
         if plugins is not None:
             env["ALSA_PLUGIN_DIR"] = str(plugins)
         self.players = {}
+        if insert is not None:
+            card, control, name = insert
+            require(self.desktop and self.playback_args and plugins is None, "invalid insert owner")
+            status, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            env["OPEN_APOLLO_1176_SESSION"] = name
+            try:
+                with worker, control:
+                    fds = (control.fileno(), worker.fileno())
+                    self.insert_worker = self.launch(INSERT_BRIDGE, str(card), *map(str, fds),
+                                                     env=env, stdin=reader, stdout=writer, pass_fds=fds)
+            except BaseException:
+                status.close()
+                raise
+            self.insert_status = status
+            self.players = dict.fromkeys("pc", self.insert_worker)
+            return
         p = ("--desktop-playback",) if self.desktop else ("--playback", *self.playback_args)
         c = "--desktop-capture" if self.desktop else "--capture"
         self.players["p"] = self.launch(BRIDGE, *p, env=env, stdin=reader, stdout=subprocess.DEVNULL)
@@ -546,7 +578,7 @@ class Supervisor:
 
 
 async def serve(folder, config, check, announce, *, card=None, plugins=None, pipewire_prefix=None,
-                unity=False, desktop=None):
+                unity=False, desktop=None, insert=None):
     """Expose the session only after both PCM data streams are flowing."""
     require((card is None) != (plugins is None), "choose a prepared card or test plugins")
     supervisor = Supervisor(folder, check, unity=unity, desktop=desktop)
@@ -575,9 +607,12 @@ async def serve(folder, config, check, announce, *, card=None, plugins=None, pip
                 transport = Transport(card)
             # Read the binding, panel and closed PCM state again immediately
             # before launch. No asynchronous work between checks and open.
-            supervisor.start_pcm(config(), writer, reader, plugins)
+            supervisor.start_pcm(config(), writer, reader, plugins, insert=insert)
         period = DESKTOP_FRAMES if desktop else 2048
         await supervisor.wait(lambda: supervisor.periods * period >= 24 * 2048, "duplex startup", timeout=4)
+        if insert is not None:
+            require(supervisor.insert_status.recv(2, socket.MSG_DONTWAIT) == b"R",
+                    "1176 calibration incomplete")
         if card is not None:
             require_running(card, supervisor.players, period)
             transport.advance()
@@ -626,6 +661,20 @@ def desktop_connection(runtime, lease):
     require(desktop == runtime.parent.parent, "unexpected desktop runtime")
     require_desktop_runtime(desktop)
     return desktop, peer
+
+
+def insert_connection(card, lease):
+    """Receive a bounded parameter channel, never a hardware fd."""
+    fd = int(os.environ["OA_1176_CONTROL"])
+    require(fd >= 3, "missing 1176 control connection")
+    control = lease.enter_context(socket.socket(fileno=fd))
+    require(control.family == socket.AF_UNIX and control.type == socket.SOCK_SEQPACKET,
+            "invalid 1176 control socket")
+    _, uid, _ = struct.unpack("3i", control.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    require(uid == 0, "unexpected 1176 service")
+    name = os.environ.get("OPEN_APOLLO_1176_SESSION", "")
+    require(re.fullmatch(r"insert-[0-9a-f]{24}", name), "invalid 1176 session")
+    return card, control, name
 
 
 async def run(observer, card, pipewire_prefix=None, owner="terminal", monitor_socket=None,
@@ -730,6 +779,11 @@ async def _run(observer, card, pipewire_prefix, owner, controls=None, lease=None
     if "OA_DESKTOP_FD" in os.environ or "OA_DESKTOP_RUNTIME" in os.environ:
         require(owner == "desktop" and unity, "native audio needs the managed desktop session")
         desktop = desktop_connection(runtime, lease)
+    insert = None
+    if "OA_1176_CONTROL" in os.environ:
+        require(desktop is not None, "1176 needs the managed desktop session")
+        insert = insert_connection(card, lease)
+        controls.virtual_insert = True
     observer.audio_guard = guard
     task = asyncio.create_task(observer.observe())
     try:
@@ -747,7 +801,7 @@ async def _run(observer, card, pipewire_prefix, owner, controls=None, lease=None
             await serve(Path(name), lambda: device_config(observer, card, h5, controls),
                         check, announce,
                         card=card, pipewire_prefix=pipewire_prefix,
-                        unity=unity, desktop=desktop)
+                        unity=unity, desktop=desktop, insert=insert)
     finally:
         if controls is not None:
             controls.close()

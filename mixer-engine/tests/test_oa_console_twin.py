@@ -41,6 +41,25 @@ controls attempted {count} published {count} verified {count} busy 0 invalid 0
 
 
 class TestService(unittest.TestCase):
+    def test_control_handoff_is_a_single_non_inheritable_socket(self):
+        from twin_service.insert import InsertLease
+
+        with ExitStack() as stack:
+            short = InsertLease.__new__(InsertLease)
+            a, b = [stack.enter_context(x) for x in socket.socketpair()]
+            short.offer(a)
+            stack.enter_context(short.port)
+            a.sendall(b"ok grant\n")
+            control = stack.enter_context(twin.receive_control(b))
+            self.assertFalse(control.get_inheritable())
+            self.assertEqual(control.type, socket.SOCK_SEQPACKET)
+            control.sendall(b"test")
+            self.assertEqual(short.port.recv(100), b"test")
+            self.assertEqual(b.recv(32), b"ok grant\n")
+            a.sendall(b"+")
+            with self.assertRaises(RuntimeError):
+                twin.receive_control(b)
+
     def test_require_root_peer_and_version_before_any_request(self):
         for uid, greeting in ((1234, twin.profile.GREETING), (0, b"ready\n")):
             with self.subTest(uid=uid, greeting=greeting), patch.object(twin.socket, "socket") as sock:
@@ -107,7 +126,7 @@ class TestTwin(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = root = Path(tmp.name) / "open-apollo"
         root.mkdir(mode=0o700)
-        for key in ("MOD", "HOLD", "DRIVER"):
+        for key in ("MOD", "HOLD", "DRIVER", "ROOT"):
             self.replace(twin.profile, key, root / key)
         for key in ("BOOT", "SND", "SOUND", "ASOUND"):
             self.replace(twin, key, root / key)
@@ -164,6 +183,10 @@ class TestTwin(unittest.TestCase):
 
     def command(self, name):
         self.commands.append(name)
+        if name == "grant" and self.backend.insert:
+            self.port, endpoint = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            self.addCleanup(self.port.close)
+            return endpoint
         if name == "load":
             twin.profile.DRIVER.mkdir()
             (self.dev / "driver").symlink_to(twin.profile.DRIVER)
@@ -195,7 +218,15 @@ elapsed_hrtimer_play {self.generation}
         self.assertEqual(self.commands[-1], "grant")
         self.assertEqual(env["HOME"], env["XDG_RUNTIME_DIR"])
         self.assertEqual(env["OA_DESKTOP_RUNTIME"], str(self.root.parent))
-        self.assertEqual(pass_fds, (int(env["OA_DESKTOP_FD"]),))
+        expected = (int(env["OA_DESKTOP_FD"]),)
+        if self.backend.insert:
+            self.assertEqual(env["OPEN_APOLLO_1176_SESSION"], self.backend.insert)
+            expected += (int(env["OA_1176_CONTROL"]),)
+            sock = socket.socket(fileno=os.dup(expected[1]))
+            self.addCleanup(sock.close)
+            sock.sendall(b"owned")
+            self.assertEqual(self.port.recv(8), b"owned")
+        self.assertEqual(pass_fds, expected)
         self.peer = socket.socket(fileno=os.dup(pass_fds[0]))
         self.addCleanup(self.peer.close)
         self.assertEqual(self.peer.family, socket.AF_UNIX)
@@ -217,7 +248,7 @@ elapsed_hrtimer_play {self.generation}
         if self.proc.exists():
             self.periods(False)
             twin.profile.MOD.mkdir()
-            (twin.profile.MOD / "refcnt").write_text("0")
+            (twin.profile.MOD / "refcnt").write_text("2" if self.backend.insert else "0")
             for side in "cp":
                 path = self.proc / f"pcm0{side}/sub0"
                 path.mkdir(parents=True)
@@ -351,9 +382,81 @@ elapsed_hrtimer_play {self.generation}
             self.assertNotEqual(audio.monitor, old)
         self.assertTrue(old.exists())
 
+    def enable_insert(self):
+        twin.profile.ROOT.mkdir()
+        (twin.profile.ROOT / "desktop-1176").touch()
+        self.replace(twin, "INSERT_BRIDGE", Path("/usr/bin/true"))
+        patcher = patch.dict(os.environ, XDG_CONFIG_HOME=str(self.root / "preferences"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.assertFalse(twin.legacy1176())
+        self.assertTrue(twin.legacy1176(True))
+
+    def test_integrated_insert_lifetime(self):
+        self.enable_insert()
+        locator = self.root / "1176.active"
+        with self.session() as audio:
+            self.assertRegex(audio.insert, "^insert-[0-9a-f]{24}$")
+            self.assertEqual(self.commands, ["prepare-1176", "load", "isolate", "start",
+                                             "grant", "revoke", "ping", "activate"])
+            self.assertEqual(locator.read_text(), f"{os.geteuid()} {audio.insert}\n")
+            self.advance(.1)
+            audio.clear_sends()
+        self.assertFalse(locator.exists())
+        self.assertEqual(self.commands[-3:], ["quiesce", "stop", "remove"])
+
+    def test_inactive_insert_removes_locator_but_keeps_stereo(self):
+        self.enable_insert()
+        window, device = Mock(quitting=False), Mock()
+        device.check.return_value = {k: dict(selected=True, volume=[65536, 65536], muted=False, elsewhere=0)
+                                     for k in ("sink", "source")}
+
+        def action(timeout):
+            if window.show.call_count == 1:
+                self.advance(3.1)
+                return None
+            return "stop"
+
+        def drain(seconds):
+            (self.folder / "controls-idle").touch()
+            self.advance(seconds)
+
+        window.read.side_effect = action
+        with self.session() as audio:
+            with patch.object(audio, "request", return_value=False) as service, \
+                    patch.object(console, "time", twin.time), patch.object(twin.time, "sleep", drain):
+                console.interact(window, device, audio)
+                service.assert_called_once_with("ping")
+            self.assertEqual([msg.kwargs["legacy1176"] for msg in window.show.call_args_list],
+                             [True, False])
+            self.assertFalse((self.root / "1176.active").exists())
+            audio.clear_sends()
+        self.assertEqual(self.commands[-3:], ["quiesce", "stop", "remove"])
+
+    def test_unpublished_insert_start_failure_requests_checked_retirement(self):
+        self.enable_insert()
+        def failed(*args, **kwargs):
+            child = self.spawn(*args, **kwargs)
+            (self.folder / "ready").unlink()
+            child.poll.return_value = 1
+            return child
+        twin.sp.Popen.side_effect = failed
+        with self.assertRaisesRegex(RuntimeError, "stereo startup failed"), self.session():
+            self.fail("unexpected launch")
+        self.assertEqual(self.commands[-2:], ["revoke", "abort"])
+        self.assertFalse((self.root / "1176.active").exists())
+
+    def test_failed_publication_drains_bound_insert(self):
+        self.enable_insert()
+        with patch("vst3_1176.published_session", side_effect=FileExistsError("locator")):
+            with self.assertRaisesRegex(FileExistsError, "locator"), self.session():
+                self.fail("unexpected launch")
+        self.assertEqual(self.commands[-3:], ["activate", "quiesce", "abort"])
+
     def test_session_orders_access_and_stop(self):
         with self.session() as audio:
             self.assertIs(audio, self.backend)
+            self.assertIsNone(audio.legacy1176_active)
             self.assertNotEqual(audio.native.fileno(), -1)
             audio.native.sendall(b"A")
             self.assertEqual(self.peer.recv(2, socket.MSG_DONTWAIT), b"A")

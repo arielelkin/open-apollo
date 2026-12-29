@@ -158,9 +158,11 @@ async def desktop(record, *, interrupted=False):
             "await text No Apollo connected", "notext Offline", "notext Beta",
             "notext INPUT", "notext MONITOR", "notext Direct monitoring",
             "notext Twin", "notext kHz", "notext Test instruction",
-            "notext Sound Settings", "notext Connect", "hits desktop- 0", "echo absent",
+            "notext Sound Settings", "notext Connect", "notext 1176", "hits desktop- 0", "echo absent",
+            "await text 1176 for DAWs", "hits desktop- 1", "fill @480,348 54,65,77", "click @480,348",
+            "await fill @480,348 97,227,181", "hits desktop- 1", "click @480,348",
             "await text Apollo detected", "notext INPUT", "notext MONITOR", "notext Twin",
-            "notext Sound Settings", "notext Connect", "hits desktop- 0", "echo detected",
+            "notext Sound Settings", "notext Connect", "notext 1176", "hits desktop- 0", "echo detected",
             "await text Audio inactive", "notext Twin", "hits desktop- 0", "echo inactive",
             "await text Waiting for Apollo power cycle", "notext INPUT", "echo power",
             "await text System audio in use", "notext INPUT", "echo busy",
@@ -183,7 +185,9 @@ async def desktop(record, *, interrupted=False):
             "notext Sound Settings", "notext Beta", "notext Disconnect", "notext Mixer ready",
             "hits desktop- 0",
             *(["notext OS volume"] if record else [
-                "text Control room", "echo ready", "await text App on another output", "text OS volume 70%", "echo other-sink",
+                "text Control room", "text 1176", "notext 1176 for DAWs", "echo ready",
+                "await text 1176 stopped", "text Connected", "echo insert-stopped",
+                "await text App on another output", "notext 1176", "text OS volume 70%", "echo other-sink",
                 "await text App on another input", "echo other-source",
                 "await text OS input muted", "text OS volume · Muted 70%", "echo muted-source",
                 "await text OS input at 0%", "echo zero-source",
@@ -254,6 +258,9 @@ async def desktop(record, *, interrupted=False):
                                   ("error", "unknown")]:
                 await send(phase, detail=("Test instruction" if detail == "unknown" else detail))
                 await expect(detail or phase)
+                if phase == "absent":
+                    await send("absent", "legacy1176", legacy1176=False)
+                    await send("absent", "legacy1176", legacy1176=True)
             await send("observer")
             await expect("observing")
             await send("absent")
@@ -269,8 +276,10 @@ async def desktop(record, *, interrupted=False):
                     await expect(step)
                 await send("ready", "stop")
             else:
-                await send("ready", volume=70, muted=False)
+                await send("ready", volume=70, muted=False, legacy1176=True)
                 await expect("ready")
+                await send("ready", volume=70, muted=False, legacy1176=False)
+                await expect("insert-stopped")
                 await send("ready", volume=70, muted=False, detail="other_sink")
                 await expect("other-sink")
                 await send("ready", volume=70, muted=False, detail="other_source")
