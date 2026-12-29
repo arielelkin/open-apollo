@@ -177,7 +177,10 @@ static snd_pcm_sframes_t move(snd_pcm_ioplug_t *io, const snd_pcm_channel_area_t
         mark(io, "unexpected-transfer");
         return -EIO;
     }
-    if (access(fault, F_OK) == 0 && unlink(fault) == 0) {
+    /* A readi/writei may use several transfers. After any progress ALSA
+     * returns the partial count instead of a later transfer error. Inject
+     * once at the start of a call so the worker actually sees ESTRPIPE. */
+    if (!offset && access(fault, F_OK) == 0 && unlink(fault) == 0) {
         mark(io, "injected-suspend");
         return -ESTRPIPE;
     }
