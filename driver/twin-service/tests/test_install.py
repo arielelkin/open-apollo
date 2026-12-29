@@ -81,6 +81,35 @@ class Install(Offline):
 
         self.use(patch.object(install, "run", side_effect=systemctl))
 
+    def test_1176_requires_a_matching_module_and_installs_only_the_pinned_data(self):
+        folder = self.base / "plugin"
+        folder.mkdir()
+        assets = {"example.bill": sha256(b"example").hexdigest()}
+        (folder / "example.bill").write_bytes(b"example")
+        (folder / "unknown.py").write_text("raise AssertionError()")
+        engine = self.base / "mixer-engine"
+        engine.mkdir()
+        for file in install.HOST:
+            (engine / file).touch()
+        self.use(patch.object(install, "insert_assets", return_value=assets))
+        self.info["mkii_relay_profile"] = "1"
+        self.info["mkii_desktop_insert"] = ""
+        for name in (*profile.INSERT, "mkii_mic_gain", "mkii_preamp_edits"):
+            self.info["parm"] += f"\n{name}:option"
+        self.simulated_host()
+        with self.assertRaisesRegex(RuntimeError, "desktop insert driver"):
+            install.write_tree(21, self.firmware, allow_preamp_relays=True, legacy1176=folder)
+        self.info["mkii_desktop_insert"] = "1"
+        created = install.write_tree(21, self.firmware, allow_preamp_relays=True, legacy1176=folder)
+        self.assertEqual(created.keys(), install.installed_files(21).keys())
+        self.assertEqual({p.name for p in (self.root / "legacy1176").iterdir()}, set(assets))
+        self.assertEqual(stat.S_IMODE((self.root / "legacy1176").stat().st_mode), 0o700)
+        self.assertIn(b"CAP_SYS_ADMIN", (self.units / install.UNITS[1]).read_bytes())
+        self.assertNotIn(b"CAP_SYS_ADMIN", install.unit_bytes(install.UNITS[1], 21))
+        (folder / "example.bill").write_bytes(b"modified")
+        with self.assertRaisesRegex(RuntimeError, "wrong 1176 digest"):
+            install.payload(21, self.firmware, allow_preamp_relays=True, legacy1176=folder)
+
     def test_failed_reload_or_partial_enable_allows_fresh_install(self):
         self.simulated_host()
         for failure, expected in (

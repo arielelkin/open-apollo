@@ -139,7 +139,17 @@ FIXED = MappingProxyType(
 )
 
 
-def parameters(bdf, *, mic_gain=None, preamp_edits=None, preamp_relays=False):
+INSERT = MappingProxyType({
+    "mkii_desktop_insert": "Y",
+    "mkii_insert_virtual": "Y",
+    "mkii_insert_record": "Y",  # Wet Virtual 1 return only. Both physical inputs stay dry.
+    "mkii_insert_render_id": 2054,
+    "plugin_host": "Y",
+    "input_strips_virtual": 1,
+})
+
+
+def parameters(bdf, *, mic_gain=None, preamp_edits=None, preamp_relays=False, insert=False):
     check_bdf(bdf)
     params = {**FIXED, "mkii_test_bdf": bdf}
     if mic_gain is not None:
@@ -149,4 +159,7 @@ def parameters(bdf, *, mic_gain=None, preamp_edits=None, preamp_relays=False):
     if preamp_relays:
         params.update(mkii_preamp_edits="Y", mkii_source_switch="Y", mkii_mic_controls="Y",
                       mkii_mic_gain="N")
+    if insert:
+        need(preamp_relays, "1176 requires the desktop preamp profile")
+        params.update(INSERT)
     return MappingProxyType(params)

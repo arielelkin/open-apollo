@@ -85,6 +85,7 @@ class Device:
         self.phase = "new"
         self.terminating = False
         self.clock = validation.NATIVE
+        self.insert = None
 
     def endpoint(self):
         need(discover() == self.dev, "PCI slot changed")
@@ -121,10 +122,15 @@ class Device:
         allow_gain = authorized(ROOT / "mic-gain", "MIC gain", module_digest)
         allow_edits = authorized(ROOT / "preamp-edits", "preamp edits", module_digest)
         allow_relays = authorized(ROOT / "preamp-relays", "preamp relays", module_digest)
+        insert = self.insert is not None
+        if insert:
+            need(authorized(ROOT / "desktop-1176", "desktop insert", module_digest),
+                 "desktop insert not installed")
         dependencies, gain, edits = check_module(MODULE, allow_mic_gain=allow_gain,
                                                  allow_preamp_edits=allow_edits,
-                                                 allow_preamp_relays=allow_relays)
-        params = parameters(self.dev.name, mic_gain=gain, preamp_edits=edits, preamp_relays=allow_relays)
+                                                 allow_preamp_relays=allow_relays, insert=insert)
+        params = parameters(self.dev.name, mic_gain=gain, preamp_edits=edits,
+                            preamp_relays=allow_relays, insert=insert)
         return dependencies, params, module_digest if allow_relays else None
 
     def prepare(self):
@@ -136,6 +142,9 @@ class Device:
         self.upstream = tuple(
             p.name for p in self.dev.resolve(strict=True).parents if BDF.fullmatch(p.name)
         )
+        if (ROOT / "desktop-1176").exists() and os.path.lexists(FW.parent / "universal-audio"):
+            from .insert import clear_resources
+            clear_resources()
         self.ready()
         _, self.params, self.relay_module_digest = self.verify_files()
         trusted(FW.parent.resolve(strict=True), directory=True)
@@ -222,7 +231,7 @@ class Device:
         self.endpoint()
         self.profile()
         need((self.dev / "driver").resolve(strict=True) == DRIVER, "lost driver")
-        # The desktop never uses the raw interface. Keep it inaccessible.
+        # Only the optional host inside this service opens the raw node.
         (raw,) = Path("/dev").glob("ua_apollo[0-9]*")
         st = raw.lstat()
         need(
@@ -277,7 +286,8 @@ class Device:
         return result
 
     def idle(self):
-        need((MOD / "refcnt").read_text().strip() == "0", "driver busy")
+        refs = self.insert.idle_refs(self.raw_id) if self.insert else "0"
+        need((MOD / "refcnt").read_text().strip() == refs, "driver busy")
         for side in "cp":
             need(
                 (self.proc / f"pcm0{side}/sub0/status").read_text().strip() == "closed", "PCM busy"
@@ -298,6 +308,16 @@ class Device:
 
     def grant(self):
         self.check(live=True)
+        if self.insert:
+            if not self.insert.start(self):
+                # A definite negative license response made no instance.
+                self.gate("stop")
+                self.remove()
+                raise RuntimeError("1176LN Legacy not authorized on this Twin")
+            self.bound()
+            self.idle()
+            self.active_seat()
+            validation.idle_panel((self.proc / "mixer_state").read_text(), True, parked=True)
         self.private()
         self.granted = list(self.nodes)
         run("/usr/bin/setfacl", "-m", f"u:{self.uid}:rw-", *self.granted)
@@ -340,14 +360,17 @@ class Device:
             time.sleep(0.05)
 
     def journal(self, stopped=False, finished=False, *, preflight=False, priming=False):
-        marker = "ua_remove:" if finished else validation.RECEIPT if stopped else "registered as "
+        counts = self.insert.counts() if self.insert else None
+        marker = "ua_remove:" if finished else validation.receipt(counts) if stopped else "registered as "
+        if counts and counts.queries == 2 and not (stopped or finished):
+            marker = validation.INSERT_RECEIPT if counts.inserts else "plug-in host: instance "
         if priming:
             marker = validation.VERIFIED
         log = self.messages(marker, time.monotonic() + 2)
         clock = validation.log_check(
             log, self.dev.name, stopped, finished, upstream=self.upstream,
             preflight=preflight or (finished and self.clock == validation.COLD),
-            primed=priming or bool(self.clock.status),
+            primed=priming or bool(self.clock.status), insert=counts,
         )
         if not (preflight or priming):
             need(clock == self.clock, "clock history changed")
@@ -359,13 +382,14 @@ class Device:
         self.bound()
         self.idle()
         clock = self.journal(stopped, preflight=preflight, priming=priming)
-        parked = clock != validation.NATIVE and not (live or stopped)
+        parked = (clock != validation.NATIVE and not (live or stopped)
+                  or self.insert is not None and not shutdown)
         self.private()
         mixer = (self.proc / "mixer_state").read_text()
         started = validation.idle_periods((self.proc / "period_irq").read_text(), pristine=parked)
         need(shutdown or not started, "unexpected earlier transport")
         validation.control_count(mixer, started=started)
-        validation.desktop_layout((self.proc / "io_map").read_text())
+        validation.desktop_layout((self.proc / "io_map").read_text(), insert=self.insert is not None)
         if shutdown:
             need(live != stopped, "invalid shutdown phase")
         else:
@@ -375,7 +399,7 @@ class Device:
             *((self.proc / name).read_text() for name in ("clock", "dsp_state", "plugin_host")),
             live,
             stopped,
-            expected=clock,
+            expected=clock, insert=self.insert.counts() if self.insert else None,
         )
         self.lease()
         self.endpoint()
@@ -394,7 +418,7 @@ class Device:
             return
         need(self.clock == validation.COLD and self.params["mkii_controls"] == 3,
              "unsupported cold clock")
-        allow_clock = authorized(ROOT / "idle-clock", "clock")
+        allow_clock = self.insert is None and authorized(ROOT / "idle-clock", "clock")
         need(self.check(preflight=True) == self.clock, "unstable cold clock")
         if not allow_clock:
             # Only this exact never-started case can retire without a stop receipt.
@@ -407,10 +431,29 @@ class Device:
         self.clock = self.check(priming=True)
         need(self.clock.rate == RATE and self.clock.status, "unverified clock change")
 
+    def retire_insert(self):
+        # The daemon has drained its workers and closed both PCMs. No live
+        # control call may race the final idle check or the destroy fence.
+        need(not self.insert.listening, "1176 controls still active")
+        self.bound()
+        self.private()
+        self.idle()
+        self.journal()
+        started = validation.idle_periods((self.proc / "period_irq").read_text())
+        mixer = (self.proc / "mixer_state").read_text()
+        validation.control_count(mixer, started=started)
+        validation.idle_panel(mixer, True)
+        validation.healthy_transport((self.proc / "clock").read_text(),
+                                     (self.proc / "dsp_state").read_text())
+        self.insert.host.destroy(transported=started)
+        self.insert.close()
+
     def gate(self, command):
         if command == "start":
             self.prepare_clock()
         else:
+            if self.insert and self.insert.fd is not None:
+                self.retire_insert()
             self.check(live=True, shutdown=True)
         payload = b"stop" if command == "stop" else "".join(PINS.values()).encode()
         with (self.dev / ("mkii_strips_" + command)).open("wb", buffering=0) as out:
@@ -483,6 +526,8 @@ class Device:
         pending = (self.proc, self.raw, *self.nodes)
         deadline = time.monotonic() + 3
         self.removal_event(deadline)
+        if self.insert:
+            self.insert.close()
         while not absent(*pending) or (following := self.replacement()) is False:
             need(not self.terminating and time.monotonic() < deadline, "device removal incomplete")
             time.sleep(0.05)
@@ -520,6 +565,28 @@ class Device:
         def stop():
             self.gate("stop")
 
+        if self.phase == "new" and op == "prepare-1176":
+            from .insert import InsertLease
+            need(authorized(ROOT / "desktop-1176", "desktop insert"), "1176 not installed")
+            self.insert = InsertLease()
+            op = "prepare"
+        if self.phase == "revoke" and self.insert:
+            if op == "abort":
+                # Calibration can fail before activation, or publishing the
+                # user locator can fail after a successful bind and quiesce.
+                need(self.insert.fd is not None and not self.insert.failed
+                     and not self.insert.listening, "insert not quiescent")
+                self.gate("stop")
+                self.remove()
+                self.phase = "remove"
+                return
+            if op == "activate":
+                self.insert.activate()
+                return
+            if op == "quiesce":
+                need(self.insert.host.bound, "1176 not active")
+                self.insert.listening = False
+                return
         allowed = {
             "new": {"prepare": self.prepare},
             "prepare": {"load": self.load},
@@ -551,6 +618,8 @@ class Device:
         # old nodes to vanish. Never query live state or issue a stop.
         if self.phase != "revoke" or self.granted or len(self.nodes) != 3:
             return
+        if self.insert:
+            self.insert.listening = False
         while not self.terminating:
             if absent(self.proc, self.raw, *self.nodes):
                 self.detach()
@@ -583,16 +652,31 @@ class Device:
             sock.sendall(GREETING)
             deadline = None
             while not self.terminating:
+                if self.insert and self.insert.listening:
+                    self.insert.wait(sock)
                 line = self.receive(sock, deadline)
                 if self.terminating:
                     return
                 if line is None:
                     return self.owner_lost()
+                if self.insert and self.insert.failed and line != b"detach\n":
+                    if line == b"quiesce\n":
+                        sock.sendall(b"ok " + line)
+                    else:
+                        sock.sendall(b"fault " + line)
+                    continue
                 self.request(line[:-1].decode("ascii"))
+                if self.insert and self.insert.failed and line == b"activate\n":
+                    sock.sendall(b"fault " + line)
+                    continue
                 deadline = time.monotonic() + 15 if self.phase == "grant" else None
                 sock.settimeout(15 if deadline is not None else None)
                 try:
-                    sock.sendall(b"ok " + line)
+                    if self.insert and self.phase == "grant":
+                        self.insert.offer(sock)
+                    inactive = (line == b"ping\n" and self.insert and self.insert.host.bound
+                                and self.insert.port is None)
+                    sock.sendall((b"inactive " if inactive else b"ok ") + line)
                 except ConnectionError:
                     return self.owner_lost()
                 if self.phase in ("remove", "detach"):
@@ -601,6 +685,8 @@ class Device:
             try:
                 self.revoke()
             finally:
+                if self.insert:
+                    self.insert.close()
                 self.unstage()
                 if self.hold_id is None and not HOLD.exists():
                     self.release_rule()

@@ -125,6 +125,32 @@ class Checks(Offline):
         validation.log_check(log(messages[:-3]), bdf)
         validation.log_check(log(messages[:-1]), bdf, True)
         validation.log_check(log(messages), bdf, True, True)
+        insert = validation.Insert(queries=2, inserts=1, bound=True)
+        virtual = messages[:-3] + [
+            "plug-in host: plug-in 0x806 instance 1 placed on DSP 1 (not routed)",
+            "plug-in host: instance 1 started on its DSP input",
+            "DSP 1 teardown consumed: 0 stops, 3 releases since probe",
+            "input strips: queued 3 stops and 5 releases (manual stop)",
+            "DSP 1 teardown consumed: 3 stops, 8 releases since probe",
+            "ua_remove: surprise=0",
+        ]
+        validation.log_check(log(virtual[:-4]), bdf, insert=validation.Insert(queries=2))
+        validation.log_check(log(virtual[:-3]), bdf, insert=insert)
+        validation.log_check(log(virtual[:-1]), bdf, True, insert=insert)
+        validation.log_check(log(virtual), bdf, True, True, insert=insert)
+        for entries, counts in (
+            (virtual[:-3], validation.Insert(queries=2)),  # premature destroy
+            (virtual[:-4], insert),  # no destroy fence
+            (virtual[:-3] + [virtual[-4]], insert),
+            (virtual[:-5] + [virtual[-5].replace("instance 1", "instance 2")], validation.Insert(2)),
+        ):
+            with self.assertRaises(RuntimeError):
+                validation.log_check(log(entries), bdf, insert=counts)
+        for bad in (log(messages), log(virtual).replace("0x806", "0x807"),
+                    log(virtual[:-4] + virtual[-3:]), log(virtual).replace("8 releases", "5 releases"),
+                    log(virtual[:-4] + [virtual[-3], virtual[-4], *virtual[-2:]])):
+            with self.assertRaises(RuntimeError):
+                validation.log_check(bad, bdf, True, True, insert=insert)
         for bad in (
             log(messages[:-1]), log(messages[:-2] + messages[-1:]),
             log(messages).replace(prefix + validation.RECEIPT, "other: " + validation.RECEIPT),
@@ -133,6 +159,92 @@ class Checks(Offline):
         ):
             with self.assertRaises(RuntimeError):
                 validation.log_check(bad, bdf, True, True)
+
+    def test_desktop_insert_counts_match_a_licensed_instance(self):
+        insert = validation.Insert()
+        self.assertEqual(insert.sent(1, True, False), (8, 5, 26, 3, 6, 0, 0))
+        # Two edits, six meter reads, thirteen reads to bind. No insert
+        # writes to the analog strips. DSP 0 only sees two board queries.
+        completed = validation.Insert(2, 1, True, 2, 6)
+        self.assertEqual(completed.sent(0, False, True), (2, 0, 0, 0, 0, 0, 0))
+        self.assertEqual(completed.sent(1, True, False), (174, 8, 38, 4, 148, 0, 3))
+        self.assertEqual(completed.sent(1, False, True), (175, 8, 38, 4, 148, 3, 8))
+        params = profile.parameters(slot(2), preamp_relays=True, insert=True)
+        self.assertEqual(params["mkii_insert_render_id"], 2054)
+        self.assertEqual((params["input_strips_mask"], params["input_strips_virtual"]), (3, 1))
+        for key in ("mkii_desktop_insert", "plugin_host", "mkii_insert_virtual", "mkii_insert_record"):
+            self.assertEqual(params[key], "Y")
+        driver = "\n".join(p.read_text() for p in HERE.parent.glob("*.c"))
+        self.assertLessEqual(params.keys(), set(re.findall(r"MODULE_PARM_DESC\((\w+),", driver)))
+        with self.assertRaises(RuntimeError):
+            profile.parameters(slot(2), insert=True)
+
+    def test_mixed_strip_lifetime(self):
+        # Five shared modules. Adding two analog strips to the Virtual-only
+        # session adds two transactions, twenty fills, two specs and four writes.
+        plain = (8, 5, 26, 3, 6, 0, 0)
+        # Virtual-only after 11 edits and 272 polls had 681 transactions,
+        # 18 fills, 2 specs, 432 writes and 3 releases after DESTROY.
+        played = validation.Insert(2, 1, True, 11, 272)
+        for phase, counts, sent in (
+            ("idle", validation.Insert(), (0,) * 7),
+            ("live", validation.Insert(), plain),
+            ("live", validation.Insert(1), plain),
+            ("stopped", validation.Insert(1), (9, 5, 26, 3, 6, 3, 5)),
+            ("live", validation.Insert(2, 1), (101, 8, 38, 4, 84, 0, 3)),
+            ("live", validation.Insert(2, 1, True), (114, 8, 38, 4, 84, 0, 3)),
+            ("live", played, (683, 8, 38, 4, 436, 0, 3)),
+            ("stopped", played, (684, 8, 38, 4, 436, 3, 8)),
+        ):
+            with self.subTest(phase=phase, counts=counts):
+                fields = dsp_snapshot(phase, mixed_sent=sent, queries=counts.queries,
+                                      admitted=counts.inserts)
+                validation.state(*fields, live=phase == "live", stopped=phase == "stopped",
+                                 insert=counts)
+
+    def test_mixed_controls_require_a_bound_insert_even_with_matching_totals(self):
+        for counts, sent in (
+            (validation.Insert(1, 0, True), (8, 5, 26, 3, 6, 0, 0)),
+            (validation.Insert(2, 1, False, 1), (128, 8, 38, 4, 116, 0, 3)),
+            (validation.Insert(2, 1, False, 0, 1), (102, 8, 38, 4, 84, 0, 3)),
+            (validation.Insert(2, 1, True, -1), (87, 8, 38, 4, 52, 0, 3)),
+            (validation.Insert(2, 1, True, 0, -1), (113, 8, 38, 4, 84, 0, 3)),
+        ):
+            fields = dsp_snapshot("live", mixed_sent=sent, queries=counts.queries,
+                                  admitted=counts.inserts)
+            with self.subTest(counts=counts), self.assertRaises(RuntimeError):
+                validation.state(*fields, live=True, insert=counts)
+
+    def test_mixed_state_after_destroy_requires_exact_placement_counts_and_references(self):
+        counts = validation.Insert(2, 1, True, 11, 272)
+        for phase, sent in (("live", (683, 8, 38, 4, 436, 0, 3)),
+                            ("stopped", (684, 8, 38, 4, 436, 3, 8))):
+            live = phase == "live"
+            fields = dsp_snapshot(phase, mixed_sent=sent, queries=2, admitted=1)
+            validation.state(*fields, live=live, stopped=not live, insert=counts)
+            bad = [
+                (1, "failures 0", "failures 1"), (1, "6 of 448", "4 of 448"),
+                (2, "users 1", "users 2"), (2, "instances: 0", "instances: 1"),
+                (2, "0 failed", "1 failed"), (2, "0 refused", "1 refused"),
+                (2, "transactions 2,", "transactions 1,"), (2, "0 leaked", "1 leaked"),
+                (2, "writes 436", "writes 404"), (2, f"transactions {sent[0]},",
+                                                  f"transactions {sent[0] - 1},"),
+            ]
+            if live:
+                bad += [(1, "0x9d1b0", "0x9d15c"), (1, "0x9d15c", "0x9d108"),
+                        (1, "0x9d108", "0x9d1b0"), (1, "DSP input 24", "DSP input 25"),
+                        (2, "used 206", "used 168"), (2, "holds 14", "holds 15"),
+                        (2, "releases 3", "releases 2")]
+            else:
+                bad += [(2, "holds 0", "holds 1"), (2, "stops 3", "stops 2"),
+                        (2, "releases 8", "releases 5")]
+            for index, before, after in bad:
+                with self.subTest(phase=phase, field=before):
+                    changed = list(fields)
+                    self.assertIn(before, changed[index])
+                    changed[index] = changed[index].replace(before, after, 1)
+                    with self.assertRaises(RuntimeError):
+                        validation.state(*changed, live=live, stopped=not live, insert=counts)
 
     def test_idle_endpoints_accept_physical_controls_but_require_inactive_sends(self):
         mixer = """readback generation 1
@@ -193,23 +305,32 @@ elapsed_hrtimer_play 3
                 validation.idle_periods(bad)
 
     def test_desktop_layout_checks_real_slot_references_and_stride(self):
-        def layout(playback_stride=46):
+        def layout(playback_stride=46, record_slot=18, playback_slot=20):
             text = [
                 "io_map 1 (descriptor layout)", "model Apollo Twin MkII (device type 0x92)",
                 "public_type 0x12", "rate 48000 Hz",
             ]
-            for name, count, stride, ids in (
-                ("record", 16, 34, [1, 2, 0x901, 0x902]),
-                ("playback", 10, playback_stride, [0x901, 0x902]),
+            for name, count, stride, slots, ids in (
+                ("record", 16, 34, [0, 1, 26, 27, record_slot], [1, 2, 0x901, 0x902, 0x701]),
+                ("playback", 10, playback_stride, [0, 1, 30, 31, playback_slot],
+                 [0x901, 0x902, 0xa03, 0xa04, 0x701]),
             ):
-                ids.extend([0] * (stride - len(ids)))
+                descriptor = dict(zip(slots, ids))
+                slots.extend(i for i in range(stride) if i not in descriptor)
                 text += ["", f"{name}: {count} ALSA channels, DMA frame {stride} slots, S/PDIF mode"]
-                text.extend(f"  ch {i} slot {i} 0x{ids[i]:04x}" for i in range(count))
+                text.extend(f"  ch {i} slot {s} 0x{descriptor.get(s, 0):04x}"
+                            for i, s in enumerate(slots[:count]))
                 text.append(f"{name} descriptor: {stride} slots, word5 0x0")
-                text.extend(f"  slot {i} 0x{value:04x}" for i, value in enumerate(ids))
+                text.extend(f"  slot {i} 0x{descriptor.get(i, 0):04x}" for i in range(stride))
             return "\n".join(text)
 
         validation.desktop_layout(layout())
+        validation.desktop_layout(layout(), insert=True)
+        for bad in (layout(record_slot=19), layout(playback_slot=21),
+                    layout().replace("0x0a03", "0x0a01"), layout().replace("0x0701", "0x0702")):
+            validation.desktop_layout(bad)
+            with self.assertRaises(ValueError):
+                validation.desktop_layout(bad, insert=True)
         for bad in (layout(45), layout().replace("slot 1 0x0002", "slot 1 0x0001"),
                     layout().replace("ch 1 slot 1", "ch 1 slot 2"), layout() + "\nstale"):
             with self.assertRaises((ValueError, RuntimeError)):

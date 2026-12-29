@@ -25,7 +25,9 @@ NAME = "open-apollo-twin.socket"
 UNITS = (NAME, "open-apollo-twin@.service")
 CODE = ("__init__.py", "profile.py", "validation.py", "trusted.py", "worker.py")
 SYSTEMCTL = "/usr/bin/systemctl"
-AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays")
+AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays", "desktop-1176")
+HOST = ("desktop_1176.py", "hardware.py", "model_features.py", "plugin_driver.py",
+        "plugin_license.py", "legacy_1176.py", "legacy_1176_table.py", "vst3_1176.py")
 
 
 def read_file(path):
@@ -35,12 +37,29 @@ def read_file(path):
         return src.read()
 
 
-def unit_bytes(name, uid):
-    return read_file(HERE / "systemd" / name).replace(b"@UID@", str(uid).encode("ascii"))
+def unit_bytes(name, uid, insert=False):
+    data = read_file(HERE / "systemd" / name).replace(b"@UID@", str(uid).encode("ascii"))
+    if insert and name.endswith(".service"):
+        # The isolated driver requires this capability for every host ioctl.
+        # Ordinary desktop packages retain their original bounding set.
+        data = data.replace(b" CAP_FOWNER\n", b" CAP_FOWNER CAP_SYS_ADMIN\n")
+        need(b" CAP_SYS_ADMIN\n" in data, "missing plug-in host capability")
+    return data
+
+
+def insert_assets():
+    # Import the checkout's code only. The optional asset directory contains
+    # data, never Python modules or a custom search path.
+    sys.path.insert(0, str(HERE.parents[1] / "mixer-engine"))
+    try:
+        from desktop_1176 import FILES
+        return FILES
+    finally:
+        sys.path.pop(0)
 
 
 def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
-            allow_preamp_edits=False, allow_preamp_relays=False):
+            allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None):
     """Only these files can be installed. The admin trusts the checkout and its build."""
     module = read_file(HERE.parent / MODULE.name)
     pin = hashlib.sha256(module).hexdigest().encode()
@@ -59,6 +78,17 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
         files[ROOT / "preamp-edits"] = (pin, 0o600)
     if allow_preamp_relays:
         files[ROOT / "preamp-relays"] = (pin, 0o600)
+    if legacy1176 is not None:
+        need(allow_preamp_relays, "1176 requires --allow-preamp-relays")
+        files[ROOT / "desktop-1176"] = (pin, 0o600)
+        name = "insert.py"
+        files[ROOT / "twin_service" / name] = (read_file(HERE / "twin_service" / name), 0o644)
+        for name in HOST:
+            files[ROOT / name] = (read_file(HERE.parents[1] / "mixer-engine" / name), 0o644)
+        for name, expected in insert_assets().items():
+            contents = read_file(legacy1176 / name)
+            need(hashlib.sha256(contents).hexdigest() == expected, f"wrong 1176 digest for {name}")
+            files[ROOT / "legacy1176" / name] = (contents, 0o600)
     for name in CODE:
         files[ROOT / "twin_service" / name] = (read_file(HERE / "twin_service" / name), 0o644)
     for key, pin in PINS.items():
@@ -67,7 +97,7 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
         need(hashlib.sha256(data).hexdigest() == pin, f"wrong firmware digest for {name}")
         files[ROOT / "dsp" / name] = (data, 0o600)
     for name in UNITS:
-        files[UNIT / name] = (unit_bytes(name, uid), 0o644)
+        files[UNIT / name] = (unit_bytes(name, uid, legacy1176 is not None), 0o644)
     return files
 
 
@@ -88,11 +118,11 @@ def discard(created):
 
 
 def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_gain=False,
-               allow_preamp_edits=False, allow_preamp_relays=False):
+               allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None):
     """Build the same tree for offline staging and installation. Never overwrite."""
     files = payload(uid, firmware, allow_idle_clock=allow_idle_clock,
                     allow_mic_gain=allow_mic_gain, allow_preamp_edits=allow_preamp_edits,
-                    allow_preamp_relays=allow_preamp_relays)
+                    allow_preamp_relays=allow_preamp_relays, legacy1176=legacy1176)
 
     def at(path):
         return path if stage is None else stage / path.relative_to("/")
@@ -111,11 +141,14 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
 
     created = {}
     try:
-        for directory in (ROOT, ROOT / "twin_service", ROOT / "dsp"):
+        directories = [ROOT, ROOT / "twin_service", ROOT / "dsp"]
+        if legacy1176 is not None:
+            directories.append(ROOT / "legacy1176")
+        for directory in directories:
             dest = at(directory)
             dest.mkdir()
             created[dest] = dest.lstat()
-            dest.chmod(0o700 if directory.name == "dsp" else 0o755)
+            dest.chmod(0o700 if directory.name in ("dsp", "legacy1176") else 0o755)
         for path, (data, mode) in files.items():
             dest = at(path)
             with dest.open("xb") as output:
@@ -126,7 +159,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
                 # Check the copied bytes, never execute a user-supplied program.
                 check_module(dest, allow_mic_gain=allow_mic_gain,
                              allow_preamp_edits=allow_preamp_edits,
-                             allow_preamp_relays=allow_preamp_relays)
+                             allow_preamp_relays=allow_preamp_relays, insert=legacy1176 is not None)
             if stage is None:
                 trusted(dest)
     except BaseException:
@@ -136,7 +169,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
 
 
 def install(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
-            allow_preamp_edits=False, allow_preamp_relays=False):
+            allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None):
     check_tools()
     check_conflicts()
     trusted(FW.parent.resolve(strict=True), directory=True)
@@ -149,7 +182,7 @@ def install(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
     pwd.getpwuid(uid)
     created = write_tree(uid, firmware, allow_idle_clock=allow_idle_clock,
                          allow_mic_gain=allow_mic_gain, allow_preamp_edits=allow_preamp_edits,
-                         allow_preamp_relays=allow_preamp_relays)
+                         allow_preamp_relays=allow_preamp_relays, legacy1176=legacy1176)
     try:
         run(SYSTEMCTL, "daemon-reload")
     except BaseException:
@@ -175,6 +208,11 @@ def installed_files(uid):
     for name in AUTHORIZATIONS:
         if os.path.lexists(ROOT / name):
             expected[ROOT].add(name)
+    insert = "desktop-1176" in expected[ROOT]
+    if insert:
+        expected[ROOT].update(HOST, ("legacy1176",))
+        expected[ROOT / "twin_service"].add("insert.py")
+        expected[ROOT / "legacy1176"] = set(insert_assets())
     files = {}
     for folder, entries in expected.items():
         trusted(folder, directory=True)
@@ -194,7 +232,7 @@ def installed_files(uid):
             need((ROOT / name).read_bytes() == (ROOT / "ua_apollo.ko.sha256").read_bytes(),
                  f"changed {name} authorization")
     for name in UNITS:
-        need((UNIT / name).read_bytes() == unit_bytes(name, uid), f"modified unit {name}")
+        need((UNIT / name).read_bytes() == unit_bytes(name, uid, insert), f"modified unit {name}")
     return files
 
 
@@ -216,6 +254,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--uid", type=int, required=True, help="numeric desktop user ID")
     parser.add_argument("--firmware-dir", type=Path, help="directory containing your five .bill files")
+    parser.add_argument("--legacy1176", type=Path,
+                        help="include your generated, licensed 1176LN Legacy desktop bundle")
     parser.add_argument("--allow-idle-clock", action="store_true",
                         help="allow one stopped 44.1 to 48 kHz change on a parked cold Twin")
     preamp = parser.add_mutually_exclusive_group()
@@ -231,7 +271,8 @@ def main():
     args = parser.parse_args()
     need(0 < args.uid < 2**32 - 1, "expected a non-root desktop UID")
     options = dict(allow_idle_clock=args.allow_idle_clock, allow_mic_gain=args.allow_mic_gain,
-                   allow_preamp_edits=args.allow_preamp_edits, allow_preamp_relays=args.allow_preamp_relays)
+                   allow_preamp_edits=args.allow_preamp_edits, allow_preamp_relays=args.allow_preamp_relays,
+                   legacy1176=args.legacy1176)
     if args.remove and any(options.values()):
         parser.error("authorization flags are installation options")
     if args.remove == bool(args.firmware_dir):

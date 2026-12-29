@@ -10,7 +10,7 @@ import re
 import stat
 import subprocess as sp
 
-from .profile import FIXED, FW, HOLD, LOCK, MOD, PINS, ROOT, RULE, need
+from .profile import FIXED, FW, HOLD, INSERT, LOCK, MOD, PINS, ROOT, RULE, need
 
 STAGE_MARKER = ".open-apollo-twin"
 
@@ -57,8 +57,12 @@ def locked():
 
 def clear_staging():
     """Under the exclusive lock, recognize a complete stage from this installation."""
+    clear_bills(FW, ("dsp",), PINS)
+
+
+def clear_bills(root, directories, pins):
     try:
-        FW.lstat()
+        root.lstat()
     except FileNotFoundError:
         return
     for path in (MOD, HOLD, RULE):
@@ -68,12 +72,18 @@ def clear_staging():
             continue
         raise RuntimeError(f"unresolved session at {path}")
 
-    # /lib itself may be a symlink. Neither staged directory may be one.
-    folder = FW.parent.resolve(strict=True) / FW.name
-    dsp = folder / "dsp"
+    # /lib itself may be a symlink. No staged directory may be one.
+    folder = root.parent.resolve(strict=True) / root.name
     marker = folder / STAGE_MARKER
-    entries = {dsp / (key + ".bill"): pin for key, pin in PINS.items()}
-    for path, expected in ((folder, {dsp, marker}), (dsp, set(entries))):
+    tree = {folder: {marker}}
+    leaf = folder
+    for subdir in directories:
+        tree[leaf].add(leaf / subdir)
+        leaf = leaf / subdir
+        tree[leaf] = set()
+    entries = {leaf / (key + ".bill"): pin for key, pin in pins.items()}
+    tree[leaf].update(entries)
+    for path, expected in tree.items():
         trusted(path, directory=True)
         need(stat.S_IMODE(path.lstat().st_mode) == 0o700 and set(path.iterdir()) == expected,
              f"unrecognized firmware staging at {folder}")
@@ -90,9 +100,9 @@ def clear_staging():
          "incomplete firmware staging")
     for path in entries:
         path.unlink()
-    dsp.rmdir()
     marker.unlink()
-    folder.rmdir()
+    for path in reversed(tree):
+        path.rmdir()
 
 
 def check_tools():
@@ -103,7 +113,8 @@ def check_tools():
         need(Path(path).is_file() and os.access(path, os.X_OK), f"missing tool {path}")
 
 
-def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_preamp_relays=False):
+def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_preamp_relays=False,
+                 insert=False):
     """Return dependencies and preamp settings, using None for unsupported options."""
     def info(field):
         return run("/usr/sbin/modinfo", "-F", field, path).strip()
@@ -121,6 +132,9 @@ def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_
          "missing mkii_preamp_edits parameter")
     if allow_preamp_relays:
         need(info("mkii_relay_profile") == "1", "unsupported mkii_relay_profile")
+    if insert:
+        need(allow_preamp_relays and INSERT.keys() <= names and info("mkii_desktop_insert") == "1",
+             "unsupported desktop insert driver")
     depends = info("depends")
     modules = depends.split(",") if depends else []
     for name in modules:

@@ -2,10 +2,15 @@
 from hashlib import sha256
 import io
 import os
+import shutil
+import socket
 import subprocess as sp
+import sys
+from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 from twin_fakes import Offline, config, endpoint, profile, slot, trusted, validation, worker
+from twin_service import insert
 
 
 class Stream:
@@ -91,6 +96,59 @@ class Protocol(Offline):
         self.assertEqual(sock.replies, [profile.GREETING, b"ok grant\n"])
         self.calls.revoke.assert_called_once_with()
         self.calls.detach.assert_not_called()
+
+    def test_abort_requires_a_quiescent_lease_and_revoke(self):
+        d = self.device
+        d.insert = Mock(fd=5, listening=False, failed=False)
+        for phase, listening, failed in (("grant", False, False), ("revoke", True, False),
+                                        ("revoke", False, True)):
+            d.phase = phase
+            d.insert.listening, d.insert.failed = listening, failed
+            with self.assertRaises(RuntimeError):
+                d.request("abort")
+        self.calls.gate.assert_not_called()
+        self.calls.remove.assert_not_called()
+        d.insert.failed = False
+        d.request("abort")
+        self.assertEqual(self.calls.mock_calls, [call.gate("stop"), call.remove()])
+        self.assertEqual(d.phase, "remove")
+
+    def test_bind_fault_allows_detach_without_retrying_or_stopping(self):
+        d = self.device
+        d.phase = "revoke"
+        lease = d.insert = object.__new__(insert.InsertLease)
+        lease.fd = None
+        lease.listening = lease.failed = False
+        lease.port = Mock()
+        lease.host = Mock(bound=False)
+        lease.host.live.side_effect = RuntimeError("DSP readback")
+        sock = Stream(b"activate\nping\nabort\nstop\ndetach\n")
+        d.serve(sock)
+        self.assertEqual(sock.replies, [profile.GREETING, b"fault activate\n", b"fault ping\n",
+                                        b"fault abort\n", b"fault stop\n", b"ok detach\n"])
+        self.assertTrue(lease.failed)
+        lease.host.live.assert_called_once()
+        self.calls.gate.assert_not_called()
+        self.calls.detach.assert_called_once_with()
+
+    def test_insert_peer_close_and_fault_are_distinct(self):
+        for fault in (False, True):
+            lease = object.__new__(insert.InsertLease)
+            lease.host = Mock()
+            lease.host.service.side_effect = OSError("readback")
+            lease.failed, lease.listening = False, True
+            lease.port, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            supervisor, remote = socket.socketpair()
+            with peer, lease.port, supervisor, remote:
+                if fault:
+                    peer.send(b"request")
+                else:
+                    peer.close()
+                lease.wait(supervisor)
+                self.assertEqual(lease.failed, fault)
+                self.assertFalse(lease.listening)
+                self.assertIsNone(lease.port)
+                self.assertEqual(lease.host.service.call_count, int(fault))
 
 
 class Session(Offline):
@@ -205,6 +263,32 @@ class Session(Offline):
             next_owner.serve(Stream(b"prepare\n"))
         self.assertFalse(worker.FW.exists())
         self.assertFalse(worker.RULE.exists())
+
+    def test_staged_effect_recovery_requires_complete_owned_files(self):
+        modules = {sha256(data).hexdigest(): data for data in (b"eq", b"compressor", b"support")}
+        folder = worker.FW.parent / "universal-audio"
+        self.use(patch.multiple(insert, FW=worker.FW, ROOT=worker.ROOT, check_conflicts=Mock()))
+        self.use(patch.dict(sys.modules, desktop_1176=SimpleNamespace(MODULES=tuple(modules))))
+        self.use(patch.object(trusted, "trusted"))
+        with insert.resources(modules):
+            self.assertTrue((folder / trusted.STAGE_MARKER).is_file())
+            sample = next((folder / "plugins/modules").glob("*.bill"))
+            original = sample.read_bytes()
+            sample.write_bytes(b"other")
+            with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                insert.clear_resources()
+            sample.write_bytes(original)
+            worker.HOLD.touch()
+            with self.assertRaisesRegex(RuntimeError, "unresolved session"):
+                insert.clear_resources()
+            worker.HOLD.unlink()
+            # Simulate the complete tree left behind by interruption.
+            saved = self.base / "copy"
+            shutil.copytree(folder, saved)
+        self.assertFalse(folder.exists())
+        saved.rename(folder)
+        insert.clear_resources()
+        self.assertFalse(folder.exists())
 
     def test_dependencies_precede_final_endpoint_check_and_lease(self):
         self.dependencies.append("snd-pcm")
@@ -656,7 +740,7 @@ class Removal(Offline):
                 d.journal(stopped, finished)
             sleep.assert_called_once()
             check.assert_called_once_with(log, d.dev.name, stopped, finished, upstream=d.upstream,
-                                          preflight=False, primed=False)
+                                          preflight=False, primed=False, insert=None)
 
     def test_detach_on_replug_never_touches_registers_or_gates(self):
         dev = endpoint(self.device.dev)

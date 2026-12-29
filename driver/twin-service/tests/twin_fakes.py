@@ -34,8 +34,8 @@ def config(command, status=0):
     return data
 
 
-def dsp_snapshot(phase):
-    """Synthetic /proc/asound fields at the three strip lifecycle gates."""
+def dsp_snapshot(phase, *, mixed_sent=None, queries=0, admitted=0):
+    """Synthetic strip gates. Supply independent DSP 1 counters for a mixed session."""
     clock = """clock source 0x0c
 firmware rate info 0x00000201 (rate index 2)
 rate 48000 Hz (index 2)
@@ -48,7 +48,8 @@ rate acks to the DSPs (rate_ack_real=1): 1, last 48000 Hz"""
     ]
     live = phase == "live"
     epoch = 3 if phase == "stopped" else 2
-    host = [f"plug-in host plugin_host=0, active, epoch {epoch}"]
+    virtual = int(mixed_sent is not None)
+    host = [f"plug-in host plugin_host={virtual}, active, epoch {epoch}"]
     geometry = ("size 00004000 0000a9b9 00001fff 00ff51b0 base 000e0000 00092800 000c5000 "
                 "08008e50 scratch 00000080 00000080 00008000")
     offsets = (*range(0x10, 0x20, 4), *range(0x184, 0x1a0, 4))
@@ -62,27 +63,36 @@ rate acks to the DSPs (rate_ack_real=1): 1, last 48000 Hz"""
         for ring in ("cmd ", "resp"):
             dsp.append(f"  {ring} ring: sw write 1, last pos 1; hw WRITE_PTR 1 DOORBELL 1 POSITION 1")
         host.extend([f"DSP {i}: owned, boot word 0x{boot}: cold", "  registers: " + geometry])
-        if not live:
-            host.extend(f"  pool {n}: base 0 used 0 free 1 allocations 0 holds 0" for n in range(4))
-        tx, uploads, fills, specs, writes, stops, releases = {
+        pools = [(0, 0)] * 4
+        if live and i:
+            pools = ([(994, 5), (206, 10), (32, 2), (17440, 14)] if virtual else
+                     [(994, 5), (168, 8), (32, 2), (16416, 10)])
+        for n, (words, count) in enumerate(pools):
+            host.append(f"  pool {n}: base 0 used {words} free 1 allocations {count} holds {count}")
+        sent = {
             "idle": (0, 0, 0, 0, 0, 0, 0),
             "live": (7, 5, 20, 2, 4, 0, 0),
             "stopped": (8, 5, 20, 2, 4, 2, 5),
         }[phase if i else "idle"]
+        if virtual:
+            sent = mixed_sent if i else (queries, 0, 0, 0, 0, 0, 0)
+        tx, uploads, fills, specs, writes, stops, releases = sent
         host.append(f"  sent: transactions {tx}, uploads {uploads} (replies ok {uploads}, bad 0), "
                     f"zero-fills {fills}, memspecs {specs}, writes {writes}, stops {stops}, "
                     f"releases {releases}, timeouts 0")
     state = "live" if live else "idle"
     started = int(phase != "idle")
     dsp.extend([
-        f"input strips on (input_strips=1, mask 0x3, virtual 0x0, form sdk), state {state}",
+        f"input strips on (input_strips=1, mask 0x3, virtual 0x{virtual}, form sdk), state {state}",
         "  DSP 1: owned by this driver, boot word 0x00000003 at the last cold start",
         f"  passes {started}, completed {started}, teardowns {int(phase == 'stopped')}, "
         f"failures 0, rate {48000 * started} Hz",
     ])
     if live:
-        for i in range(2):
-            dsp.append(f"  strip {i}: input {i+1} (DSP input {i}), instance 0x0000{i}, live (taken)")
+        for i, address in enumerate(("9d1b0", "9d15c")):
+            dsp.append(f"  strip {i}: input {i+1} (DSP input {i}), instance 0x{address}, live (taken)")
+        if virtual:
+            dsp.append("  strip 2: Virtual 1 (DSP input 24), instance 0x9d108, live (taken)")
     host.extend(["transactions: 0 held (0 bytes), 0 awaiting replies, 0 leaked",
                  "catalog: 5 module(s)", "instances: 0"])
     for key, address in zip(profile.PINS, ("e0000", "e006c", "e025c", "e038c", "e03a2")):
@@ -92,6 +102,9 @@ rate acks to the DSPs (rate_ack_real=1): 1, last 48000 Hz"""
             dsp.append(f"  module 0x{key}: resident at 0x{address}")
             entry += f" DSP 1 @0x{address}"
         host.append(entry)
+    if virtual:
+        dsp.append(f"bus_coef_cache {6 * started} of 448 cells, 0 replay(s)")
+        host.append(f"authorization: {queries} board queries (0 failed), {admitted} admitted, 0 refused")
     return clock, "\n".join(dsp), "\n".join(host)
 
 

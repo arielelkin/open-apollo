@@ -13,6 +13,7 @@ GEOM = (
 )
 BOOT = "Twin MkII boot words before ring setup: 0x00001c03 0x00000003"
 RECEIPT = "DSP 1 teardown consumed: 2 stops, 5 releases since probe"
+INSERT_RECEIPT = "DSP 1 teardown consumed: 0 stops, 3 releases since probe"
 VERIFIED = "MkII idle clock verified at 48000 Hz"
 
 
@@ -28,6 +29,37 @@ class Clock(NamedTuple):
 
 NATIVE = Clock(RATE)
 COLD = Clock(44100)
+
+
+class Insert(NamedTuple):
+    """Completed operations of the single licensed Virtual 1 instance."""
+    queries: int = 0
+    inserts: int = 0
+    bound: bool = False
+    edits: int = 0
+    polls: int = 0
+
+    def sent(self, dsp, live, stopped):
+        if not dsp:
+            return self.queries, 0, 0, 0, 0, 0, 0
+        if not (live or stopped):
+            return (0,) * 7
+        # Five shared modules, two analog strips, one Virtual strip.
+        tx, uploads, fills, specs, writes, releases = 8, 5, 26, 3, 6, 0
+        if self.inserts:
+            # The fixed startup and DESTROY add 93 transactions. The live
+            # bind reads 13 regions. A change reads, writes once, then reads
+            # back the same regions. Meter samples are single reads.
+            tx += 93 + 13 * self.bound + 27 * self.edits + self.polls
+            uploads, fills, specs, releases = 8, 38, 4, 3
+            writes += 78 + 32 * self.edits
+        return tx + stopped, uploads, fills, specs, writes, 3 * stopped, releases + 5 * stopped
+
+
+def receipt(insert):
+    if insert is None:
+        return RECEIPT
+    return f"DSP 1 teardown consumed: 3 stops, {5 + 3 * insert.inserts} releases since probe"
 
 
 def surprise_removal(messages, bdf, raw_name=None):
@@ -85,7 +117,7 @@ def verify_config(config):
         raise RuntimeError("PCI command or status unsafe")
 
 
-def check_map(text):
+def check_map(text, *, insert=False):
     for pattern in (
         r"io_map\s+1 \(descriptor layout(?:, auto)?\)",
         r"model\s+Apollo Twin MkII \(device type 0x92\)",
@@ -96,7 +128,12 @@ def check_map(text):
             raise ValueError(f"expected {pattern}")
     if "last read not usable" in text or "stale" in text:
         raise ValueError("descriptor stale or invalid")
-    for direction, ids in [("record", (1, 2, 0x901, 0x902)), ("playback", (0x901, 0x902))]:
+    capture = (1, 2, 0x901, 0x902)
+    playback = (0x901, 0x902)
+    if insert:
+        capture += (0x701,)
+        playback += (0xa03, 0xa04, 0x701)
+    for direction, ids in [("record", capture), ("playback", playback)]:
         parts = text.split("\n" + direction + ": ")
         if len(parts) != 2:
             raise ValueError(f"missing or duplicate {direction} map")
@@ -125,6 +162,7 @@ def check_map(text):
                 or pos >= len(slots)
                 or int(slots[pos][1], 16) != wanted
                 or sum(int(v, 16) == wanted for _, v in slots) != 1
+                or (insert and i == 4 and pos != (18 if direction == "record" else 20))
             ):
                 raise ValueError(f"{direction} channel {i} missing or ambiguous")
 
@@ -134,8 +172,8 @@ def require(pattern, data):
         raise RuntimeError("missing expected status " + pattern)
 
 
-def desktop_layout(text):
-    check_map(text)
+def desktop_layout(text, *, insert=False):
+    check_map(text, insert=insert)
     require("^record: 16 ALSA channels, DMA frame 34 slots, S/PDIF mode$", text)
     require("^playback: 10 ALSA channels, DMA frame 46 slots, S/PDIF mode$", text)
 
@@ -186,9 +224,11 @@ def healthy_transport(clock, dsp, *, expected=NATIVE):
     return [int(r[1]) for r in rings]
 
 
-def transactions(block, dsp_index, live, stopped):
+def transactions(block, dsp_index, live, stopped, insert=None):
     """Only DSP 1 receives strip modules. Teardown adds one transaction."""
-    if not dsp_index or not (live or stopped):
+    if insert is not None:
+        tx, uploads, fills, specs, writes, stops, releases = insert.sent(dsp_index, live, stopped)
+    elif not dsp_index or not (live or stopped):
         tx, uploads, fills, specs, writes, stops, releases = 0, 0, 0, 0, 0, 0, 0
     elif live:
         tx, uploads, fills, specs, writes, stops, releases = 7, 5, 20, 2, 4, 0, 0
@@ -233,7 +273,8 @@ def clock_history(lines, preflight, primed):
     return clock
 
 
-def log_check(log, bdf, stopped=False, finished=False, *, upstream=(), preflight=False, primed=False):
+def log_check(log, bdf, stopped=False, finished=False, *, upstream=(), preflight=False, primed=False,
+              insert=None):
     verify_log(log, bdf, upstream)
     prefix = f"ua_apollo {bdf}: "
     lines = [line[len(prefix):].lstrip() for line in log.splitlines() if line.startswith(prefix)]
@@ -269,21 +310,40 @@ def log_check(log, bdf, stopped=False, finished=False, *, upstream=(), preflight
         "unexpected recovery",
     )
     need(sum("ua_remove:" in line for line in lines) == int(finished), "unexpected remove")
-    for text in ("queued 2 stops and 5 releases (manual stop)", RECEIPT):
+    queued = f"queued {3 if insert is not None else 2} stops and 5 releases (manual stop)"
+    consumed = receipt(insert)
+    if insert is not None:
+        # A fenced instance removal must precede strip retirement. Count
+        # releases cumulatively since the cold probe, including the effect.
+        events = [s for s in lines if "teardown" in s or "instance " in s
+                  or s.startswith("input strips: queued")]
+        expected = []
+        if insert.queries == 2:
+            placed = events and re.fullmatch(
+                r"plug-in host: plug-in 0x806 instance ([1-9]\d*) placed on DSP 1 \(not routed\)",
+                events[0])
+            need(placed, "missing 1176 placement")
+            expected += [events[0], f"plug-in host: instance {placed[1]} started on its DSP input"]
+        if insert.inserts:
+            expected.append(INSERT_RECEIPT)
+        if stopped:
+            expected += ["input strips: " + queued, consumed]
+        need(events == expected, "unexpected instance or teardown order")
+    for text in (queued, consumed):
         need(sum(text in line for line in lines) == int(stopped), "teardown evidence " + text)
     if finished:
         need(
             (stopped or clock == COLD)
             and "ua_remove: surprise=0" in lines
-            and log.index(RECEIPT if stopped else "registered as ") < log.index("ua_remove:"),
+            and log.index(consumed if stopped else "registered as ") < log.index("ua_remove:"),
             "unclean remove",
         )
     if stopped:
-        need(log.index("queued 2 stops") < log.index(RECEIPT), "wrong teardown order")
+        need(log.index(queued) < log.index(consumed), "wrong teardown order")
     return clock
 
 
-def state(clock, dsp, host, live, stopped=False, *, expected=NATIVE):
+def state(clock, dsp, host, live, stopped=False, *, expected=NATIVE, insert=None):
     need(not (live and stopped), "invalid state")
     need(expected != COLD or not (live or stopped), "strips require 48000 Hz")
     positions = healthy_transport(clock, dsp, expected=expected)
@@ -293,14 +353,25 @@ def state(clock, dsp, host, live, stopped=False, *, expected=NATIVE):
         require(r"^bus_enable\s+mask 0x7f enabled, known 0x00$", dsp)
         require(r"^bus_coef_cache\s+0 of 448 cells, 0 replay\(s\)$", dsp)
 
-    require(
-        r"^plug-in host\s+plugin_host=0, active, epoch " + ("3" if stopped else "2") + "$", host
-    )
+    virtual = int(insert is not None)
+    if insert is not None:
+        need(expected in (NATIVE, COLD) and insert.inserts in (0, 1)
+             and insert.queries in ((2,) if insert.inserts else (0, 1))
+             and (insert.inserts or not insert.bound)
+             and insert.edits >= 0 and insert.polls >= 0
+             and (insert.bound or not (insert.edits or insert.polls))
+             and (live or stopped or not insert.queries), "unexpected insert phase")
+        require(rf"^authorization: {insert.queries} board queries \(0 failed\), "
+                rf"{insert.inserts} admitted, 0 refused$", host)
+        require(rf"^bus_coef_cache\s+{6 if live or stopped else 0} of 448 cells, 0 replay\(s\)$", dsp)
+        if live:
+            require(r"^  strip 2: Virtual 1 \(DSP input 24\), instance 0x9d108, live ", dsp)
+    require(rf"^plug-in host\s+plugin_host={virtual}, active, epoch {3 if stopped else 2}$", host)
     require(r"^transactions: 0 held \(0 bytes\), 0 awaiting replies, 0 leaked$", host)
     require(r"^catalog: 5 module\(s\)$", host)
     require(r"^instances: 0$", host)
     require(
-        r"^input strips\s+on \(input_strips=1, mask 0x3, virtual 0x0, form sdk\), state "
+        rf"^input strips\s+on \(input_strips=1, mask 0x3, virtual 0x{virtual}, form sdk\), state "
         + ("live" if live else "idle")
         + "$",
         dsp,
@@ -329,10 +400,15 @@ def state(clock, dsp, host, live, stopped=False, *, expected=NATIVE):
             re.M,
         )
         need(actual == registers, "unexpected live DSP registers")
-        transactions(block, i, live, stopped)
+        transactions(block, i, live, stopped, insert)
+        if insert is not None and live:
+            used = re.findall(r"^  pool [0-3]: .* used (\d+) .* allocations (\d+) holds \2$", block, re.M)
+            need(used == ([("994", "5"), ("206", "10"), ("32", "2"), ("17440", "14")]
+                          if i else [("0", "0")] * 4), "unexpected carrier allocation")
         if live:
             require(rf"^dsp {i}: .*rings allocated$", dsp)
-            require(rf"^  strip {i}: input {i+1} \(DSP input {i}\), instance 0x[0-9a-f]+, live ", dsp)
+            instance = ("9d1b0", "9d15c")[i] if insert is not None else "[0-9a-f]+"
+            require(rf"^  strip {i}: input {i+1} \(DSP input {i}\), instance 0x{instance}, live ", dsp)
         else:
             need(
                 len(re.findall(r"^  pool [0-3]: .* used 0 .* allocations 0 holds 0$", block, re.M))
