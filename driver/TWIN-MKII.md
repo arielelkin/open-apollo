@@ -604,8 +604,16 @@ now tracks the relay transition and waits for settled readback.
 On one DUO at native 48 kHz with all jacks empty, the CLI switched each
 input from LINE to MIC, turned PAD on and off and returned to LINE.
 Both gains were 22 dB. This used the existing driver with all three
-permissions and a temporary owner. The new installer, stricter kernel
-PAD checks and converted-session exclusion have software coverage.
+permissions and a temporary owner.
+
+On the same DUO, the installed guarded profile and Console repeated the
+sequence on both inputs at 22 dB and linked and unlinked the LINE pair
+four times. The CLI followed the panel changes. The driver verified all
+16 commands with no invalid latch or stream error. The two monitor
+outputs were connected to powered-off speakers, input jacks were empty,
+both sends were off and both output levels stayed at minimum. This checks
+control state. Rejection of unsafe states and the converted-session
+exclusion have software coverage only.
 
 Select MON and mute it at minimum. HP must be at minimum. Both sends,
 DIM, MONO, ALT, talkback, Hi-Z, link and both stored 48V flags must be

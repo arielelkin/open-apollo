@@ -129,8 +129,9 @@ The optional [guarded relay profile](../driver/twin-service/README.md#optional-g
 enables **MIC**, **LINE** and MIC **PAD** when both outputs are at minimum,
 MON is selected and muted, and the [input and clock conditions](../driver/TWIN-MKII.md#micline-selection)
 are satisfied. Other controls remain independent of relay availability.
-The CLI verified both relays on each input of one Twin MkII DUO. The
-corresponding Console buttons have been exercised with simulated hardware.
+On one Twin MkII DUO at native 48 kHz, both the CLI and the installed
+Console switched each input to MIC, toggled PAD and restored LINE.
+The CLI also reflected the link and unlink changes made in Console.
 48V, talkback and speaker selection follow the device.
 Changing a setting during a drag can cancel the edit.
 Console never repeats a stale command.

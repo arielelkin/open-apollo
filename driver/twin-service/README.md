@@ -138,12 +138,11 @@ Keep both inputs unlinked and free of plug-in ownership, leave Hi-Z empty
 and switch off DIM, MONO, ALT and talkback. Set both gains between 10 and
 47 dB and leave the other input on rear LINE.
 
-On one Twin MkII DUO at native 48 kHz, the CLI used the earlier combined
-module permissions to verify MIC/LINE and PAD changes in both directions on both
-inputs at 22 dB, plus LINE link and unlink. All analog jacks were empty and
-both direct sends were off. MON stayed selected and muted at minimum, and
-HP stayed at minimum. The new installer and kernel relay guards have offline
-software coverage.
+On one Twin MkII DUO at native 48 kHz, the CLI verified MIC/LINE and
+PAD on both inputs and matched LINE linking with the earlier combined
+permissions. After upgrading the service, the installed Console exercised
+the [guarded profile](../TWIN-MKII.md#micline-selection) on the same unit.
+The CLI showed both source and PAD changes and four link and unlink cycles.
 
 ### Optional cold clock change
 
