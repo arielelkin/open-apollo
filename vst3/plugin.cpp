@@ -4,6 +4,7 @@
 #include "base/source/fstreamer.h"
 #include "pluginterfaces/base/ustring.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
+#include "pluginterfaces/vst/ivstprefetchablesupport.h"
 #include "public.sdk/source/main/pluginfactory.h"
 #include "public.sdk/source/vst/vstaudioeffect.h"
 #include "public.sdk/source/vst/vsteditcontroller.h"
@@ -144,7 +145,7 @@ struct Events {
     }
 };
 
-class Processor final : public AudioEffect {
+class Processor final : public AudioEffect, public IPrefetchableSupport {
     Connection endpoint;
     Insert insert;
     Levels levels; // Only the processing thread updates the derived gains.
@@ -198,7 +199,8 @@ class Processor final : public AudioEffect {
             controls = fixedPreset;
             if (bank.enabled.load()) {
                 controls = bank.confirmed.load() == insert.revision() && shown != filling ? applied : pending;
-                needle = bank.needle.load();
+                if (shown != filling)
+                    needle = bank.needle.load();
             }
         }
         notify(0, status, double(shown) / (count - 1));
@@ -214,6 +216,14 @@ public:
             change(id, defaults[id]);
     }
     static FUnknown* make(void*) { return static_cast<IAudioProcessor*>(new Processor); }
+    DEFINE_INTERFACES
+        DEF_INTERFACE(IPrefetchableSupport)
+    END_DEFINE_INTERFACES(AudioEffect)
+    REFCOUNT_METHODS(AudioEffect)
+    tresult PLUGIN_API getPrefetchableSupport(PrefetchableSupport& mode) override {
+        mode = kIsNeverPrefetchable;
+        return kResultOk;
+    }
     tresult PLUGIN_API initialize(FUnknown* context) override {
         const auto r = AudioEffect::initialize(context);
         if (r != kResultOk)
@@ -287,9 +297,12 @@ public:
                 }
             }
         };
-        const bool offlineNow = data.processMode == kOffline || processSetup.processMode == kOffline;
+        // A host can enter prefetch between callbacks without another
+        // setupProcessing call. Only a real-time clock can feed the DSP.
+        const bool offlineNow = data.processMode != kRealtime || processSetup.processMode == kOffline;
         if (offlineNow != offline) {
-            stop();
+            insert.endRun();
+            started = false;
             offline = offlineNow;
         }
         if (data.numSamples == 0 || !data.numInputs || !data.numOutputs) {

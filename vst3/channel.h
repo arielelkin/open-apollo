@@ -52,8 +52,8 @@ struct Queue {
 
 static_assert(std::atomic<uint32_t>::is_always_lock_free);
 struct Channel {
-    // The processor starts a new run at each transport restart. No thread
-    // ever rewinds the opposite side's queue indices.
+    // Each processing restart begins a new run. Hosts can keep processing
+    // when transport stops. Neither side rewinds the other side's queue.
     std::atomic<uint32_t> run{0};
     std::atomic<uint32_t> failed{0};
     std::atomic<uint32_t> pluginFailures{0};

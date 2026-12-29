@@ -391,6 +391,36 @@ static void reviseAtFirstAudio(unsigned lag) {
     check(plugin.state() == live && !client.pluginFailures.load());
 }
 
+static void prefetchBetweenRuns() {
+    Channel client{};
+    Insert plugin;
+    Route route(fixtureLag);
+    Cable cable;
+    const Levels half{1.f, 1.f, .5f, false};
+    constexpr unsigned pause = 17;
+    for (float x : {.25f, .5f}) {
+        if (x == .5f) {
+            plugin.start(nullptr, realtimeOnly);
+            for (unsigned i = 0; i < pause; ++i)
+                check(plugin.sample(.75f, half) == .125f);
+        }
+        plugin.start(&client);
+        for (unsigned b = 0; b < delay / quantum + 3; ++b) {
+            for (unsigned i = 0; i < quantum; ++i) {
+                const auto f = b * quantum + i;
+                // Only queued dry samples survive the mode change. In
+                // particular, never replay the previous run's wet block.
+                const float carry = x == .25f ? 0.f : f < delay - pause ? .125f : .375f;
+                check(plugin.sample(x, half) == (f < delay ? carry : x * (.5f + .5f * gain)));
+            }
+            cable.read(fixtureLag);
+            check(route.cycle(client, cable.in, cable.out) >= 0);
+            cable.write();
+        }
+        check(plugin.state() == live && !client.pluginFailures.load());
+    }
+}
+
 static void roundtrip(unsigned lag) {
     Channel client{};
     Insert plugin;
@@ -440,6 +470,7 @@ int main(int argc, char** argv) {
         restart();
         controls();
         missedControl();
+        prefetchBetweenRuns();
         drain(false);
         drain(true);
         for (unsigned lag : {fixtureLag, Calibration::maxLag}) {

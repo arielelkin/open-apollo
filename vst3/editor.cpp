@@ -61,7 +61,14 @@ void footer(cairo_t* c, const Values& v, int current, bool art, bool missing) {
     cairo_arc(c, 25, 305, 4., 0, 6.29);
     cairo_fill(c);
     text(c, 37, 310, states[state], label, 13);
-    text(c, 37, 328, sync[control], gray, 11);
+    const char* detail = sync[control];
+    if (state != live && state != simulation && state != filling) {
+        if (v[bypass] >= .5 || v[mix] == 0.)
+            detail = "Dry only";
+        else
+            detail = v[mix] == 1. ? "Bypass for dry audio" : "Wet unavailable";
+    }
+    text(c, 37, 328, detail, gray, 11);
     constexpr const char* titles[] = {"SEND", "RETURN", "MIX"};
     for (int i = 0; i < 3; ++i) {
         auto id = sendTrim + i;
@@ -216,7 +223,8 @@ class View final : public EditorView, public Linux::ITimerHandler {
         int dx = e.event_x - lastX, dy = lastY - e.event_y;
         lastX = e.event_x;
         lastY = e.event_y;
-        double delta = changing >= int(drive) ? (dx + dy) / 160. : dx / double(faderWidth);
+        // Match rack's linear knob gesture and plugin-ui's 200 point span.
+        double delta = changing >= int(drive) ? (dy + .25 * dx) / 200. : dx / double(faderWidth);
         if (e.state & XCB_MOD_MASK_SHIFT)
             delta *= .1;
         dragValue = std::clamp(dragValue + delta, 0., 1.);
@@ -248,6 +256,7 @@ class View final : public EditorView, public Linux::ITimerHandler {
         window = 0;
         oa_legacy_destroy(face);
         face = nullptr;
+        art = missing = false;
     }
 
 public:

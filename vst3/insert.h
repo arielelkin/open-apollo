@@ -26,7 +26,9 @@ class Insert {
     std::array<Frame, delay> history{};
     Block sending{}, returned{};
     ControlPoint current{1, {}};
-    uint64_t frame = 0;
+    // The host can suspend the DSP clock mid-stream. Keep the dry
+    // path's sample index independent of each hardware run.
+    uint64_t frame = 0, dryFrame = 0;
     uint32_t run = 0;
     Channel* link = nullptr;
     Status status = disconnected;
@@ -71,15 +73,19 @@ public:
             status = oversized;
         }
     }
-    void stop() {
+    void endRun() {
         if (link)
             link->run.store(0, std::memory_order_release);
         link = nullptr;
         status = disconnected;
         frame = 0;
     }
+    void stop() {
+        endRun();
+        dryFrame = 0;
+    }
     void start(Channel* channel, Status unavailable = disconnected) {
-        stop();
+        endRun();
         status = unavailable;
         if (!channel || !channel->online.load(std::memory_order_acquire))
             return;
@@ -113,10 +119,10 @@ public:
             else if (frame >= delay)
                 receive();
         }
-        auto& pending = history[frame % delay];
+        auto& pending = history[dryFrame % delay];
         const bool active = link && status != presetMiss;
-        const float y = frame < delay ? 0.f :
-            pending.dry + (active ? pending.wet * returned.audio[i] : 0.f);
+        const float dry = dryFrame < delay ? 0.f : pending.dry;
+        const float y = dry + (active && frame >= delay ? pending.wet * returned.audio[i] : 0.f);
         const float mix = levels.bypass ? 0.f : levels.mix;
         pending = {x * (1.f - mix), levels.receive * mix};
         if (active) {
@@ -129,6 +135,7 @@ public:
             }
         }
         ++frame;
+        ++dryFrame;
         return std::isfinite(y) ? y : 0.f;
     }
 };

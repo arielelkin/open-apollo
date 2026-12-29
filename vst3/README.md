@@ -198,7 +198,9 @@ hardware timing.
 Use one 48 kHz mono instance, 32-bit float, real-time playback and a
 small host block (e.g. 512 frames). The plug-in reports 12,288 frames
 (256 ms) of latency including buffering. Bypass and dry mix follow the
-same delay. Bypass still sends audio. Missing or late wet audio silences
+same delay. Bypass still sends audio during real-time operation. The
+processor tells the host it cannot prefetch. Prefetch and offline render
+callbacks produce only the delayed dry contribution. Missing or late wet audio silences
 the wet contribution and interrupts the run. To reconnect, save and
 close the project, restore the worker, then reopen the project. Changing
 Bypass or stopping the transport alone does not reopen the connection.

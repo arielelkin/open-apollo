@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "base/source/fstreamer.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
+#include "pluginterfaces/vst/ivstprefetchablesupport.h"
 #include "public.sdk/source/common/memorystream.h"
 #include "public.sdk/source/vst/hosting/module.h"
 #include "public.sdk/source/vst/hosting/parameterchanges.h"
@@ -9,6 +10,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 using namespace Steinberg;
 using namespace Steinberg::Vst;
@@ -61,6 +63,10 @@ int main(int argc, char** argv) {
     auto controller = factory.createInstance<IEditController>(cid);
     check(controller && controller->initialize(nullptr) == kResultOk);
     FUnknownPtr<IAudioProcessor> processor(component);
+    FUnknownPtr<IPrefetchableSupport> prefetch(component);
+    PrefetchableSupport preference = kIsYetPrefetchable;
+    check(prefetch && prefetch->getPrefetchableSupport(preference) == kResultOk);
+    check(preference == kIsNeverPrefetchable);
     for (unsigned i = 0; i < initial.size(); ++i)
         check(controller->getParamNormalized(ids[i]) == initial[i]);
     verify(*component, *controller, initial);
@@ -122,6 +128,40 @@ int main(int argc, char** argv) {
         for (int i = 0; i < frames; ++i)
             check(data.outputs[0].channelBuffers32[0][i] == dry);
     }
+    processor->setProcessing(false);
+    check(component->setActive(false) == kResultOk);
+
+    // Prefetch can switch per callback even under real-time setup. Keep
+    // this test disconnected from any local owner using an overlong name.
+    check(setenv("OPEN_APOLLO_1176_SESSION", std::string(128, 'x').c_str(), 1) == 0);
+    setup.processMode = kRealtime;
+    check(processor->setupProcessing(setup) == kResultOk);
+    check(component->setActive(true) == kResultOk);
+    processor->setProcessing(true);
+    ParameterChanges reports;
+    data.outputParameterChanges = &reports;
+    unsigned played = 0;
+    for (auto mode : {kPrefetch, kRealtime, kPrefetch}) {
+        data.processMode = mode;
+        reports.clearQueue();
+        for (unsigned i = 0; i <= latency / frames; ++i) {
+            // A processing-mode switch can occur mid-stream. No gap,
+            // skipped samples or dry history from before deactivation.
+            for (int j = 0; j < frames; ++j)
+                data.inputs[0].channelBuffers32[0][j] = float(played + j + 1) / 65536.f;
+            process();
+            for (int j = 0; j < frames; ++j, ++played) {
+                const float expected = played < latency ? 0.f : float(played - latency + 1) / 65536.f;
+                check(data.outputs[0].channelBuffers32[0][j] == expected);
+            }
+        }
+        int32 offset = -1;
+        double status = -1;
+        auto* queue = reports.getParameterData(0);
+        check(queue && queue->getParameterId() == 4 && queue->getPoint(0, offset, status) == kResultOk);
+        check(status == (mode == kRealtime ? 0. : 4. / 8.));
+    }
+    data.outputParameterChanges = nullptr;
     processor->setProcessing(false);
     check(component->setActive(false) == kResultOk);
     check(controller->terminate() == kResultOk);
