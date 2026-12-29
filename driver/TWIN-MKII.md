@@ -787,8 +787,10 @@ any uncertainty. Do not retry or automatically restore a previous level.
 
 These two independent profiles are under development. The normal desktop
 service enables neither. Both require the pinned cold DUO above at 48 kHz,
-a single privileged owner and no other device manager. Their coverage so
-far consists of software tests. Leave speakers disconnected for validation.
+a single privileged owner and no other device manager. See the
+[hardware results](../mixer-engine/NATIVE-HOSTING.md#twin-mkii-duo-at-48-khz)
+for the insert profile. The separate inventory-only profile has software
+coverage. Leave speakers disconnected for validation.
 
 * `mkii_inventory=1` permits one read of the board's license table before
   strip startup, with PCM and plug-in hosting disabled. The standard
