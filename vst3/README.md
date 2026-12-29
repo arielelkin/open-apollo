@@ -221,14 +221,18 @@ drift compensation.
 
 Only use the unprivileged Release worker under a supervisor with an
 isolated Virtual 1 lease, muted monitoring and verified teardown.
-For ordinary DAW launches, the supervisor can publish
-`$XDG_RUNTIME_DIR/open-apollo/1176.active` once the worker is ready.
-Use a regular file owned by the desktop user with permissions `0600`.
-Write the worker UID, one space, `insert-` followed by 24 lowercase
-hex digits matching the worker's session name, and a newline. Publish
-by atomic replacement and remove the same file on shutdown. A stale
-or malformed locator blocks connection. Test fixtures use `test-`.
-The plug-in consults the file on activation only.
+For ordinary DAW launches, the desktop user can call
+[`published_session(runtime, session, peer_uid)`](../mixer-engine/vst3_1176.py)
+once the worker is ready. Keep that context open while accepting clients.
+It publishes `$XDG_RUNTIME_DIR/open-apollo/1176.active` atomically and
+removes its own file on exit. Closing the context stops discovery. Shut
+down the worker separately to close an existing connection.
+
+The locator is a regular file owned by the desktop user with permissions
+`0600`. It holds the worker UID, one space, `insert-` followed by 24 lowercase
+hex digits matching the worker's session name, and a newline. Test fixtures
+use `test-`. A stale or malformed locator blocks connection. The plug-in
+consults the file on activation only.
 
 Alternatively, set a matching `OPEN_APOLLO_1176_SESSION` in worker and
 host. Explicit session or peer settings skip the locator. Each side

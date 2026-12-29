@@ -1,20 +1,91 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Owner side of vst3/control_port.h. Run on the Virtual 1 lease thread.
+"""Desktop session publication and Virtual 1 owner control.
 
-The worker inherits one end of a local SOCK_SEQPACKET pair. Register the
-other end with the owner's event loop only while duplex PCM is running.
+For vst3/control_port.h, the worker inherits one end of a local
+SOCK_SEQPACKET pair. Register the other end with the owner's event loop
+on the Virtual 1 lease thread only while duplex PCM is running.
 Service one request per readiness event. A transport or readback error
 terminates this session. The owner remains responsible for stopping PCM
 before retiring the insert.
 """
+import os
+import re
+import secrets
 import socket
+import stat
 import struct
 import time
+from contextlib import ExitStack, contextmanager, suppress
+from pathlib import Path
 
 
 _REQUEST = struct.Struct('=8I')
 _REPLY = struct.Struct('=5I')
 NO_NEEDLE = 0xffffffff
+
+
+@contextmanager
+def published_session(runtime, session, peer_uid):
+    """Publish a ready worker's locator for the lifetime of the context.
+
+    Enter as the desktop user after verifying readiness of the worker
+    with the matching session name and UID.
+    """
+    uid = os.getuid()
+    if not uid or os.geteuid() != uid:
+        raise PermissionError('use the unprivileged desktop account')
+    if type(peer_uid) is not int or not 0 < peer_uid < 0xffffffff:
+        raise ValueError('invalid 1176 worker UID')
+    match = re.fullmatch(r'(?:insert|test)-[0-9a-f]{24}', session)
+    if not match:
+        raise ValueError('invalid 1176 session name')
+    payload = f'{peer_uid} {match.group()}\n'.encode('ascii')
+
+    runtime = Path(runtime)
+    folder = 'open-apollo'
+    marker = '1176.active'
+    if not runtime.is_absolute():
+        raise ValueError('XDG runtime directory must be absolute')
+    path = runtime / folder / marker
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        root_fd = os.open(runtime, flags)
+        stack.callback(os.close, root_fd)
+        root = os.fstat(root_fd)
+        if root.st_uid != uid or stat.S_IMODE(root.st_mode) != 0o700:
+            raise PermissionError('need a private XDG runtime directory')
+        if len(os.fsencode(path)) >= os.fpathconf(root_fd, 'PC_PATH_MAX'):
+            raise ValueError('1176 locator path is too long')
+
+        with suppress(FileExistsError):
+            os.mkdir(folder, 0o700, dir_fd=root_fd)
+        folder_fd = os.open(folder, flags, dir_fd=root_fd)
+        stack.callback(os.close, folder_fd)
+        directory = os.fstat(folder_fd)
+        if directory.st_uid != uid or stat.S_IMODE(directory.st_mode) != 0o700:
+            raise PermissionError('need a private open-apollo runtime directory')
+
+        temporary = '.1176-' + secrets.token_hex(12)
+        file_fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                          0o600, dir_fd=folder_fd)
+        stack.callback(os.close, file_fd)
+        try:
+            try:
+                os.fchmod(file_fd, 0o600)
+                if os.write(file_fd, payload) != len(payload):
+                    raise OSError('short 1176 locator write')
+                # The destination becomes visible only after a complete write.
+                os.link(temporary, marker, src_dir_fd=folder_fd, dst_dir_fd=folder_fd,
+                        follow_symlinks=False)
+            finally:
+                os.unlink(temporary, dir_fd=folder_fd)
+            yield path
+        finally:
+            # Retain the descriptor so a replacement cannot reuse this inode.
+            with suppress(FileNotFoundError):
+                active = os.stat(marker, dir_fd=folder_fd, follow_symlinks=False)
+                if os.path.samestat(os.fstat(file_fd), active):
+                    os.unlink(marker, dir_fd=folder_fd)
 
 
 class ControlPort:
