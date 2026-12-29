@@ -24,6 +24,7 @@ pub mod engine;
 pub mod generic;
 pub mod graph;
 pub mod library;
+pub mod legacy;
 pub mod meters;
 pub mod panel;
 pub mod params;
