@@ -20,6 +20,14 @@ fn legacy_panel_tracks_parameters_and_needle() {
     let left = panel.render(DEFAULTS, 0., -1);
     let right = panel.render(DEFAULTS, 1., -1);
     assert!(idle.rgba != left.rgba && left.rgba != right.rgba);
+    // Compare the last row of the glass, away from the caption and tick marks.
+    // The needle should meet the bezel throughout the sweep, then disappear.
+    let row = 195 * SIZE.0 as usize;
+    let glass = (row + 650) * 4..(row + 710) * 4;
+    let center = panel.render(DEFAULTS, 0.5, -1);
+    for image in [&left, &center, &right] {
+        assert_ne!(idle.rgba[glass.clone()], image.rgba[glass.clone()]);
+    }
     assert!(!panel.set_artwork(false));
     assert!(idle.rgba == panel.render(DEFAULTS, f32::NAN, -1).rgba);
 }

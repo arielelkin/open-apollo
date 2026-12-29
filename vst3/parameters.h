@@ -29,7 +29,14 @@ inline double normalized(uint32_t id, double value) {
         return std::min(4., std::floor(x * 5.)) / 4.;
     if (id >= drive && id < ratio) {
         const auto maximum = maxima[id - drive];
-        return std::round(x * maximum) / maximum;
+        // Match legacy_1176_table.quantize, including the factory Release
+        // cell. Display, recall and revision acknowledgements must describe
+        // the position the hardware actually receives.
+        const auto raw = uint32_t(std::lround(x * maximum));
+        const auto cell = (raw + 32) / 64;
+        if (id == releaseTime && cell == 341)
+            return defaults[releaseTime];
+        return double(cell * 64) / maximum;
     }
     return x;
 }

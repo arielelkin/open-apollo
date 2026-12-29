@@ -413,10 +413,20 @@ fn every_catalog_spec_opens_and_builds_its_window() {
         let spec = lib.spec(entry).unwrap();
         let params = MockParams::from_spec(&spec);
         let win = plugin_ui::PluginWindow::open(SLOT, &entry.effect_name, "Software preview", Some(&lib), None, false);
-        // A release folder opens a panel only when its art is all there (availability).
+        // The shared Legacy editor works with or without the optional artwork.
+        // Other catalog panels still require a complete sprite set.
         let drawable =
             !spec.elements.is_empty() && (lib.is_legacy() || lib.availability_of(entry.stem(), &spec).is_ready());
-        assert_eq!(win.content.kind(), if drawable { "spec" } else { "generic" }, "{}", entry.stem());
+        let expected = if entry.effect_name == plugin_ui::legacy::EFFECT
+            && (!drawable || std::env::var("OA_LEGACY_EDITOR").as_deref() != Ok("full"))
+        {
+            "built-in Legacy"
+        } else if drawable {
+            "spec"
+        } else {
+            "generic"
+        };
+        assert_eq!(win.content.kind(), expected, "{}", entry.stem());
         let mut ui = Ui::new(&assets);
         let layout = win.build(&mut ui, (0.0, 0.0), &params);
         assert!(ui.current_clip().is_none(), "{} leaves an unbalanced clip stack", entry.stem());

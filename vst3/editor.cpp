@@ -40,7 +40,13 @@ void text(cairo_t* c, double x, int y, const char* s, unsigned rgb, int size = 1
 }
 
 void button(cairo_t* c, int x, int w, const char* s, bool on) {
-    box(c, x, 296, w, 34, on ? amber : 0x313a41);
+    color(c, on ? amber : 0x313a41);
+    cairo_new_sub_path(c);
+    cairo_arc(c, x + w - 4, 300, 4, -1.571, 0);
+    cairo_arc(c, x + w - 4, 326, 4, 0, 1.571);
+    cairo_arc(c, x + 4, 326, 4, 1.571, 3.142);
+    cairo_arc(c, x + 4, 300, 4, 3.142, 4.713);
+    cairo_fill(c);
     cairo_text_extents_t ext{};
     cairo_set_font_size(c, 11);
     cairo_text_extents(c, s, &ext);
@@ -49,27 +55,52 @@ void button(cairo_t* c, int x, int w, const char* s, bool on) {
 
 using Values = std::array<double, synchronization + 1>;
 
-void footer(cairo_t* c, const Values& v, int current, bool art, bool missing) {
-    constexpr const char* states[count] = {"Disconnected", "Buffering", "DSP connected",
+// Host notifications for status, meter and sync can arrive separately.
+// A retained reading is meaningful only while the return is in the mix.
+struct Signal {
+    Status state;
+    ControlState control;
+    bool bypassed, dry;
+
+    explicit Signal(const Values& v)
+        : state(Status(std::lround(v[status] * (count - 1)))),
+          control(ControlState(std::lround(v[synchronization] * (controlStateCount - 1)))),
+          bypassed(v[bypass] >= .5), dry(bypassed || v[mix] == 0.) {}
+
+    bool receiving() const { return state == live || state == simulation; }
+    float meter(double value) const {
+        return receiving() && !dry && (control == pending || control == applied) && value > 0.
+            ? float(value) : NAN;
+    }
+};
+
+void footer(cairo_t* c, const Values& v, const Signal& signal, int current, bool art, bool missing) {
+    constexpr const char* states[count] = {"Disconnected", "Awaiting return", "DSP connected",
         "Interrupted", "Real time only", "Use 48 kHz", "Simulation", "Block too large", "Preset too late"};
     constexpr const char* sync[controlStateCount] = {"", "Fixed preset", "Applying", "Synced"};
-    auto state = unsigned(std::round(v[status] * (count - 1)));
-    auto control = unsigned(std::round(v[synchronization] * (controlStateCount - 1)));
+    const auto state = signal.state;
     box(c, 0, faceHeight, width, height - faceHeight, 0x11161a);
     cairo_select_font_face(c, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-    color(c, state == live ? 0x83dbc0 : state == interrupted ? 0xff8278 : state == disconnected ? gray : amber);
+    const bool fault = state == interrupted || state == presetMiss || state == oversized;
+    color(c, fault ? 0xff8278 : signal.dry || state == disconnected ? gray : state == live ? 0x83dbc0 : amber);
     cairo_arc(c, 25, 305, 4., 0, 6.29);
     cairo_fill(c);
     text(c, 37, 310, states[state], label, 13);
-    const char* detail = sync[control];
-    if (state != live && state != simulation && state != filling) {
-        if (v[bypass] >= .5 || v[mix] == 0.)
-            detail = "Dry only";
-        else
-            detail = v[mix] == 1. ? "Bypass for dry audio" : "Wet unavailable";
-    }
+    const char* detail;
+    char path[48];
+    if (signal.receiving()) {
+        const char* route = signal.bypassed ? "Bypass" : signal.dry ? "Dry" : v[mix] == 1. ? "Wet" : "Blend";
+        const char* controls = sync[signal.control];
+        std::snprintf(path, sizeof(path), "%s%s%s", route, *controls ? " · " : "", controls);
+        detail = path;
+    } else if (signal.dry)
+        detail = signal.bypassed ? "Bypass · Dry" : "Dry only";
+    else if (state == filling)
+        detail = "Buffering";
+    else
+        detail = v[mix] == 1. ? "Bypass for dry audio" : "Wet unavailable";
     text(c, 37, 328, detail, gray, 11);
-    constexpr const char* titles[] = {"SEND", "RETURN", "MIX"};
+    constexpr const char* titles[] = {"SEND", "RETURN", "WET MIX"};
     for (int i = 0; i < 3; ++i) {
         auto id = sendTrim + i;
         double level = v[id];
@@ -83,12 +114,17 @@ void footer(cairo_t* c, const Values& v, int current, bool art, bool missing) {
         cairo_text_extents_t ext{};
         cairo_text_extents(c, value, &ext);
         text(c, x + faderWidth - ext.x_advance, 308, value, label, 11);
-        box(c, x, 319, faderWidth, 3, 0x3c474d);
-        box(c, x, 319, level * faderWidth, 3, int(id) == current ? label : amber);
-        box(c, x + int(level * faderWidth) - 2, 315, 4, 11, label);
+        const int offset = int(std::lround(level * faderWidth));
+        const auto fill = int(id) == current ? label : signal.bypassed ? gray : amber;
+        box(c, x, 319, faderWidth, 4, 0x3c474d);
+        box(c, x, 319, offset, 4, fill);
+        if (id == returnTrim) // Unity is inside this trim's range.
+            box(c, x + int(defaults[id] * faderWidth), 316, 1, 10, gray);
+        box(c, x + offset - 4, 313, 8, 16, 0x080c10);
+        box(c, x + offset - 3, 314, 6, 14, label);
     }
     button(c, 610, 84, missing ? "NO ART" : "UA PANEL", art);
-    button(c, 706, 94, "BYPASS", v[bypass] >= .5);
+    button(c, 706, 94, signal.bypassed ? "BYPASSED" : "BYPASS", signal.bypassed);
 }
 
 class View final : public EditorView, public Linux::ITimerHandler {
@@ -115,9 +151,9 @@ class View final : public EditorView, public Linux::ITimerHandler {
         std::array<float, 5> knobs{};
         for (unsigned i = 0; i < knobs.size(); ++i)
             knobs[i] = float(normalized(drive + i, v[drive + i]));
-        float needle = v[reduction] > 0. ? float(v[reduction]) : NAN;
+        const Signal signal(v);
         auto* rgba = reinterpret_cast<uint8_t*>(pixels.data());
-        if (!oa_legacy_render(face, rgba, knobs.data(), needle,
+        if (!oa_legacy_render(face, rgba, knobs.data(), signal.meter(v[reduction]),
                               changing >= int(drive) ? changing - int(drive) : noEdit))
             return;
         // The shared renderer is opaque RGBA. Cairo RGB24 is native 0x00RRGGBB.
@@ -130,7 +166,7 @@ class View final : public EditorView, public Linux::ITimerHandler {
         auto* c = cairo_create(surface);
         cairo_set_source_surface(c, image, 0, 0);
         cairo_paint(c);
-        footer(c, v, changing, art, missing);
+        footer(c, v, signal, changing, art, missing);
         cairo_destroy(c);
         cairo_surface_destroy(image);
         cairo_surface_flush(surface);
@@ -171,7 +207,7 @@ class View final : public EditorView, public Linux::ITimerHandler {
             return artworkButton;
         for (int i = 0; i < 3; ++i) {
             int dx = px - firstFader - i * faderSpacing;
-            if (dx >= 0 && dx < faderWidth)
+            if (dx >= -4 && dx <= faderWidth + 4)
                 return int(sendTrim) + i;
         }
         return noEdit;

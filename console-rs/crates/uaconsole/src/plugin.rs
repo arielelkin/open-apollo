@@ -758,15 +758,20 @@ mod tests {
 
     #[test]
     fn resize_scales_the_window_and_is_remembered() {
-        // Spec panels scale; the generic list does not, so this needs a spec folder.
-        if plugin_ui::PluginSpecLibrary::locate().is_none() {
-            eprintln!("skipped: no plug-in spec folder (set OA_PLUGIN_SPECS)");
-            return;
-        }
+        // A partial catalog can contain only Legacy. Use its scalable panel
+        // even on installations without a Vitalizer spec or any artwork.
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../ua-engine/tests/fixtures/apollo-x4-12.0.0.snapshot.json");
+        let mut snap = ua_engine::Snapshot::load(path).expect("fixture");
+        let effect = format!(r#"{{"type":"string","value":"{}"}}"#, plugin_ui::legacy::EFFECT);
+        snap.tree.set_property(
+            "/devices/0/inputs/0/effects/1/EffectName",
+            ua_engine::Property::from_json(&effect.parse::<ua_engine::Json>().unwrap()),
+        );
         let assets = assets();
         let mut hook = PluginUiHook::new(&assets.images);
         hook.scales = Rc::new(RefCell::new(PluginScales::default()));
-        let mut model = with_presets();
+        let mut model = EngineMixer::new(ua_engine::Store::from_snapshot(snap));
         let mut panel = hook.on_open_plugin("in0", 1, &model).unwrap();
         panel.sync(&mut model);
         let (w0, h0) = panel.size();

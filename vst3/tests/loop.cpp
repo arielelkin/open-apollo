@@ -289,6 +289,15 @@ static void restart() {
     check(plugin.state() == oversized && !c.run.load());
     check(normalized(ratio, .15) == 0. && normalized(ratio, .39) == .25);
     check(normalized(ratio, .6) == .75 && normalized(ratio, 1.) == 1.);
+    for (auto id : {drive, outputLevel, attack, releaseTime}) {
+        check(normalized(id, defaults[id]) == defaults[id]);
+        for (unsigned raw = 0; raw <= 32768; ++raw) {
+            double value = normalized(id, raw / 32768.);
+            auto grid = ((raw + 32) / 64) * 64;
+            check(value * 32768 == (id == releaseTime && grid == 21824 ? 21823 : grid));
+            check(normalized(id, value) == value);
+        }
+    }
 }
 
 static void restore(unsigned lag, unsigned audibleAt, unsigned ackAt, bool misses, unsigned burst = quantum) {

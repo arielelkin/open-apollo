@@ -108,6 +108,8 @@ public:
         return EditController::notify(message);
     }
     tresult PLUGIN_API getParamStringByValue(ParamID id, ParamValue x, String128 text) override {
+        if (id >= drive && id <= ratio && std::isfinite(x))
+            x = normalized(id, x);
         if ((id == drive || id == outputLevel) && x == 0. && text) {
             UString(text, 128).fromAscii("-Inf");
             return kResultOk;
@@ -348,8 +350,8 @@ public:
 BEGIN_FACTORY_DEF("Open Apollo", "https://github.com/rolotrealanis98/open-apollo", "")
 DEF_CLASS2(INLINE_UID_FROM_FUID(oa::effectId), Steinberg::PClassInfo::kManyInstances,
            kVstAudioEffectClass, "Open Apollo 1176LN", 0, "Fx|Dynamics|Mono",
-           "0.3.0", kVstVersionString, oa::Processor::make)
+           "0.4.0", kVstVersionString, oa::Processor::make)
 DEF_CLASS2(INLINE_UID_FROM_FUID(oa::controllerId), Steinberg::PClassInfo::kManyInstances,
            kVstComponentControllerClass, "Open Apollo 1176LN Controller", 0, "",
-           "0.3.0", kVstVersionString, oa::Controls::make)
+           "0.4.0", kVstVersionString, oa::Controls::make)
 END_FACTORY

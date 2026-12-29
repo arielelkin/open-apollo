@@ -192,11 +192,14 @@ impl LegacyPanel {
                 art.needle(&mut out, needle);
             }
         } else if metering {
-            let angle = needle.clamp(0., 1.) * 84. - 42.;
+            // The pivot is below the glass. Clip the shaft at the lower bezel
+            // even at full deflection so the needle stays attached to it.
+            let angle = (needle.clamp(0., 1.) * 84. - 42.).to_radians();
+            let base = 681. + 20. * angle.tan();
             let mut path = PathBuilder::new();
-            path.move_to(679.4, 186.);
-            path.line_to(681., 100.);
-            path.line_to(682.6, 186.);
+            path.move_to(base - 1.6, 196.);
+            path.line_to(681. + 116. * angle.sin(), 216. - 116. * angle.cos());
+            path.line_to(base + 1.6, 196.);
             path.close();
             let mut paint = Paint::default();
             paint.set_color_rgba8(161, 49, 28, 255);
@@ -204,7 +207,7 @@ impl LegacyPanel {
                 &path.finish().unwrap(),
                 &paint,
                 FillRule::Winding,
-                Transform::from_rotate_at(angle, 681., 216.),
+                Transform::identity(),
                 None,
             );
         }
@@ -222,9 +225,12 @@ impl LegacyPanel {
             let v = if values[i].is_finite() { values[i].clamp(0., 1.) } else { DEFAULTS[i] };
             let scale = if i < 2 { 1. } else { 0.7 };
             let angle = v * 270. - 135.;
-            write!(layer,r##"<g transform="translate({x} {Y}) scale({scale})">
-                <path transform="rotate({angle})" d="M0 -35v16" stroke="#ffcb78" stroke-width="4" stroke-linecap="round"/></g>"##).unwrap();
             let color = if active == i as i32 { "#fff" } else { "#ffcb78" };
+            // The arc follows the dial's 270° sweep, inside the engraved ticks.
+            let travel = (270. * v).to_radians() * 46.;
+            write!(layer,r##"<g transform="translate({x} {Y}) scale({scale})" stroke="{color}" fill="none">
+                <circle r="46" transform="rotate(135)" stroke-dasharray="{travel} 300" stroke-width="2"/>
+                <path transform="rotate({angle})" d="M0 -35v16" stroke-width="4" stroke-linecap="round"/></g>"##).unwrap();
             let value = readout(i, v);
             write!(layer, r#"<text x="{x}" y="226" font-size="14" fill="{color}">{value}</text>"#).unwrap();
         }
@@ -241,7 +247,7 @@ impl LegacyPanel {
             )
             .unwrap();
         }
-        let status = if metering { "GR" } else { "NO METER DATA" };
+        let status = if metering { "" } else { "NO READING" };
         write!(
             layer,
             r##"<text x="681" y="225" font-size="11" fill="#b9c3c8" letter-spacing="1.2">{status}</text></svg>"##

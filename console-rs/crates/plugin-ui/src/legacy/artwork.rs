@@ -151,7 +151,7 @@ impl Artwork {
         }
         let (bg, fg) =
             if step_index(values[4] as f64, 5) == 4 { ("#fac272", "#241e19") } else { ("#171c20", "#e3e1da") };
-        let status = if metering { "GR ONLY" } else { "NO METER DATA" };
+        let status = if metering { "GAIN REDUCTION" } else { "NO READING" };
         write!(layer,r##"<rect x="520" y="205" width="62" height="28" rx="4" fill="{bg}" stroke="#111"/><text x="551" y="223" fill="{fg}">ALL</text><text x="686" y="223" fill="#babfc2">{status}</text></svg>"##).unwrap();
         draw_svg(out, &layer, options);
     }
