@@ -25,7 +25,7 @@ NAME = "open-apollo-twin.socket"
 UNITS = (NAME, "open-apollo-twin@.service")
 CODE = ("__init__.py", "profile.py", "validation.py", "trusted.py", "worker.py")
 SYSTEMCTL = "/usr/bin/systemctl"
-AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits")
+AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays")
 
 
 def read_file(path):
@@ -40,7 +40,7 @@ def unit_bytes(name, uid):
 
 
 def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
-            allow_preamp_edits=False):
+            allow_preamp_edits=False, allow_preamp_relays=False):
     """Only these files can be installed. The admin trusts the checkout and its build."""
     module = read_file(HERE.parent / MODULE.name)
     pin = hashlib.sha256(module).hexdigest().encode()
@@ -57,6 +57,8 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
         files[ROOT / "mic-gain"] = (pin, 0o600)
     if allow_preamp_edits:
         files[ROOT / "preamp-edits"] = (pin, 0o600)
+    if allow_preamp_relays:
+        files[ROOT / "preamp-relays"] = (pin, 0o600)
     for name in CODE:
         files[ROOT / "twin_service" / name] = (read_file(HERE / "twin_service" / name), 0o644)
     for key, pin in PINS.items():
@@ -86,10 +88,11 @@ def discard(created):
 
 
 def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_gain=False,
-               allow_preamp_edits=False):
+               allow_preamp_edits=False, allow_preamp_relays=False):
     """Build the same tree for offline staging and installation. Never overwrite."""
     files = payload(uid, firmware, allow_idle_clock=allow_idle_clock,
-                    allow_mic_gain=allow_mic_gain, allow_preamp_edits=allow_preamp_edits)
+                    allow_mic_gain=allow_mic_gain, allow_preamp_edits=allow_preamp_edits,
+                    allow_preamp_relays=allow_preamp_relays)
 
     def at(path):
         return path if stage is None else stage / path.relative_to("/")
@@ -122,7 +125,8 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
             if path == MODULE:
                 # Check the copied bytes, never execute a user-supplied program.
                 check_module(dest, allow_mic_gain=allow_mic_gain,
-                             allow_preamp_edits=allow_preamp_edits)
+                             allow_preamp_edits=allow_preamp_edits,
+                             allow_preamp_relays=allow_preamp_relays)
             if stage is None:
                 trusted(dest)
     except BaseException:
@@ -132,7 +136,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
 
 
 def install(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
-            allow_preamp_edits=False):
+            allow_preamp_edits=False, allow_preamp_relays=False):
     check_tools()
     check_conflicts()
     trusted(FW.parent.resolve(strict=True), directory=True)
@@ -144,7 +148,8 @@ def install(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
                 need(not os.path.lexists(path), f"existing systemd unit or override {path}")
     pwd.getpwuid(uid)
     created = write_tree(uid, firmware, allow_idle_clock=allow_idle_clock,
-                         allow_mic_gain=allow_mic_gain, allow_preamp_edits=allow_preamp_edits)
+                         allow_mic_gain=allow_mic_gain, allow_preamp_edits=allow_preamp_edits,
+                         allow_preamp_relays=allow_preamp_relays)
     try:
         run(SYSTEMCTL, "daemon-reload")
     except BaseException:
@@ -218,21 +223,23 @@ def main():
                         help="allow gain edits on inputs already set to MIC")
     preamp.add_argument("--allow-preamp-edits", action="store_true",
                         help="allow MIC gain, low cut and polarity edits and matched rear LINE linking")
+    preamp.add_argument("--allow-preamp-relays", action="store_true",
+                        help="allow preamp edits and guarded MIC/LINE source and MIC PAD switches")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--stage", type=Path, help="build a private tree in a new directory without root")
     action.add_argument("--remove", action="store_true", help="remove this installation while idle")
     args = parser.parse_args()
     need(0 < args.uid < 2**32 - 1, "expected a non-root desktop UID")
-    if args.remove and (args.allow_idle_clock or args.allow_mic_gain or args.allow_preamp_edits):
-        parser.error("--allow-idle-clock, --allow-mic-gain and --allow-preamp-edits are installation options")
+    options = dict(allow_idle_clock=args.allow_idle_clock, allow_mic_gain=args.allow_mic_gain,
+                   allow_preamp_edits=args.allow_preamp_edits, allow_preamp_relays=args.allow_preamp_relays)
+    if args.remove and any(options.values()):
+        parser.error("authorization flags are installation options")
     if args.remove == bool(args.firmware_dir):
         parser.error("specify either --firmware-dir or --remove")
     os.umask(0o077)
     if args.stage:
         need(os.geteuid() != 0, "use --stage unprivileged")
-        write_tree(args.uid, args.firmware_dir, args.stage.absolute(),
-                   allow_idle_clock=args.allow_idle_clock, allow_mic_gain=args.allow_mic_gain,
-                   allow_preamp_edits=args.allow_preamp_edits)
+        write_tree(args.uid, args.firmware_dir, args.stage.absolute(), **options)
         return
     need(os.geteuid() == 0, "installation and removal require root")
     with locked():
@@ -241,9 +248,7 @@ def main():
         if args.remove:
             remove(args.uid)
         else:
-            install(args.uid, args.firmware_dir,
-                    allow_idle_clock=args.allow_idle_clock, allow_mic_gain=args.allow_mic_gain,
-                    allow_preamp_edits=args.allow_preamp_edits)
+            install(args.uid, args.firmware_dir, **options)
 
 
 if __name__ == "__main__":

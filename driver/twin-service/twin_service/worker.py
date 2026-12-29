@@ -120,9 +120,12 @@ class Device:
         need(module_digest == pin.read_text(), "driver changed")
         allow_gain = authorized(ROOT / "mic-gain", "MIC gain", module_digest)
         allow_edits = authorized(ROOT / "preamp-edits", "preamp edits", module_digest)
+        allow_relays = authorized(ROOT / "preamp-relays", "preamp relays", module_digest)
         dependencies, gain, edits = check_module(MODULE, allow_mic_gain=allow_gain,
-                                                 allow_preamp_edits=allow_edits)
-        return dependencies, parameters(self.dev.name, mic_gain=gain, preamp_edits=edits)
+                                                 allow_preamp_edits=allow_edits,
+                                                 allow_preamp_relays=allow_relays)
+        params = parameters(self.dev.name, mic_gain=gain, preamp_edits=edits, preamp_relays=allow_relays)
+        return dependencies, params, module_digest if allow_relays else None
 
     def prepare(self):
         need(absent(HOLD), "driver lease held")
@@ -134,7 +137,7 @@ class Device:
             p.name for p in self.dev.resolve(strict=True).parents if BDF.fullmatch(p.name)
         )
         self.ready()
-        _, self.params = self.verify_files()
+        _, self.params, self.relay_module_digest = self.verify_files()
         trusted(FW.parent.resolve(strict=True), directory=True)
         clear_staging()
         for folder in (FW, FW / "dsp"):
@@ -187,8 +190,9 @@ class Device:
             run("/usr/bin/udevadm", "control", "--reload")
 
     def load(self):
-        dependencies, params = self.verify_files()
+        dependencies, params, relay_module_digest = self.verify_files()
         need(params == self.params, "driver profile changed")
+        need(relay_module_digest == self.relay_module_digest, "relay driver changed")
         self.check_rule()
         for key, pin in PINS.items():
             need(digest(FW / "dsp" / (key + ".bill")) == pin, "staged firmware changed")

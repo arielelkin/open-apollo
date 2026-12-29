@@ -139,11 +139,14 @@ FIXED = MappingProxyType(
 )
 
 
-def parameters(bdf, *, mic_gain=None, preamp_edits=None):
+def parameters(bdf, *, mic_gain=None, preamp_edits=None, preamp_relays=False):
     check_bdf(bdf)
     params = {**FIXED, "mkii_test_bdf": bdf}
     if mic_gain is not None:
         params["mkii_mic_gain"] = "Y" if mic_gain else "N"
     if preamp_edits is not None:
         params["mkii_preamp_edits"] = "Y" if preamp_edits else "N"
+    if preamp_relays:
+        params.update(mkii_preamp_edits="Y", mkii_source_switch="Y", mkii_mic_controls="Y",
+                      mkii_mic_gain="N")
     return MappingProxyType(params)

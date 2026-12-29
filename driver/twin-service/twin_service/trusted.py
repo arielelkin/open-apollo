@@ -103,19 +103,24 @@ def check_tools():
         need(Path(path).is_file() and os.access(path, os.X_OK), f"missing tool {path}")
 
 
-def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False):
+def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_preamp_relays=False):
     """Return dependencies and preamp settings, using None for unsupported options."""
     def info(field):
         return run("/usr/sbin/modinfo", "-F", field, path).strip()
 
-    need(not (allow_mic_gain and allow_preamp_edits), "conflicting preamp authorizations")
+    need(sum((allow_mic_gain, allow_preamp_edits, allow_preamp_relays)) <= 1,
+         "conflicting preamp authorizations")
     need(info("name") == "ua_apollo", "unexpected driver")
     need(info("vermagic").partition(" ")[0] == os.uname().release, "kernel mismatch")
     # Older modules may silently ignore unknown options, including the slot restriction.
     names = {line.partition(":")[0] for line in info("parm").splitlines()}
     need(FIXED.keys() <= names and "mkii_test_bdf" in names, "missing driver parameters")
-    need(not allow_mic_gain or "mkii_mic_gain" in names, "missing mkii_mic_gain parameter")
-    need(not allow_preamp_edits or "mkii_preamp_edits" in names, "missing mkii_preamp_edits parameter")
+    need(not (allow_mic_gain or allow_preamp_relays) or "mkii_mic_gain" in names,
+         "missing mkii_mic_gain parameter")
+    need(not (allow_preamp_edits or allow_preamp_relays) or "mkii_preamp_edits" in names,
+         "missing mkii_preamp_edits parameter")
+    if allow_preamp_relays:
+        need(info("mkii_relay_profile") == "1", "unsupported mkii_relay_profile")
     depends = info("depends")
     modules = depends.split(",") if depends else []
     for name in modules:

@@ -102,9 +102,8 @@ combination of permissions.
 
 Append `--allow-preamp-edits` to enable MIC gain, low cut and polarity on
 inputs already set to MIC, plus link and unlink for a matched pair of rear
-LINE inputs. This requires a build with `mkii_preamp_edits`. Choose only one
-of `--allow-preamp-edits` and `--allow-mic-gain`. Either can be combined with
-`--allow-idle-clock`.
+LINE inputs. This requires a build with `mkii_preamp_edits`. Choose one preamp
+option per installation. Each can be combined with `--allow-idle-clock`.
 
 The private `preamp-edits` file pins the reviewed module digest. The worker
 checks it at `prepare` and `load` before passing `mkii_preamp_edits=Y`.
@@ -115,6 +114,36 @@ The MIC edits use the same per-input conditions as the gain-only option.
 For LINE link and unlink, both rear inputs must be set to LINE with matching
 gain, PAD, low cut and polarity. Keep phantom off on both inputs and the
 front Hi-Z jack empty. Both inputs must be free of plug-in ownership.
+
+### Optional guarded preamp relays
+
+Append `--allow-preamp-relays` to enable guarded MIC/LINE source and MIC PAD
+switching on both inputs, in addition to the preamp edits above. Choose this
+option by itself or with `--allow-idle-clock`. Use matching mixer, Console and
+CLI builds.
+
+Staging, installation, `prepare` and `load` require a module that reports
+`mkii_relay_profile=1` through `modinfo` and has all required parameters.
+The single private `preamp-relays` file pins the module digest. The worker
+verifies it before loading with `mkii_controls=3`, `mkii_preamp_edits=Y`,
+`mkii_source_switch=Y`, `mkii_mic_controls=Y` and `mkii_mic_gain=N`.
+
+The four MIC/LINE and PAD writes require a native 48 kHz start. After an idle
+clock conversion they remain unavailable for that session. Gain, low cut,
+polarity and LINK remain available under the preamp edit conditions above.
+
+To switch source or PAD, select MON and mute it at minimum, turn HP down to
+minimum and switch off both direct monitor sends and both 48 V supplies.
+Keep both inputs unlinked and free of plug-in ownership, leave Hi-Z empty
+and switch off DIM, MONO, ALT and talkback. Set both gains between 10 and
+47 dB and leave the other input on rear LINE.
+
+On one Twin MkII DUO at native 48 kHz, the earlier combined module permissions
+were used to verify MIC/LINE and PAD changes in both directions on both
+inputs at 22 dB, plus LINE link and unlink. All analog jacks were empty and
+both direct sends were off. MON stayed selected and muted at minimum, and
+HP stayed at minimum. The new installer and kernel relay guards have offline
+software coverage.
 
 ### Optional cold clock change
 

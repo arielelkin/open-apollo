@@ -205,6 +205,49 @@ class ClockStart(Offline):
             d.request("grant")
         self.run.assert_not_called()
 
+    def test_preamp_relay_profile_can_use_authorized_cold_clock_change(self):
+        d = self.device
+        d.params = profile.parameters(d.dev.name, preamp_relays=True)
+        d.request("start")
+        self.assertEqual(self.prime.read_bytes(), b"48000")
+        self.assertEqual(d.clock, validation.Clock(48000, 2, 0x400020))
+        self.assertTrue(self.strips.is_file())
+
+    def test_native_session_accepts_retained_mic_pad_at_start_and_shutdown(self):
+        d = self.device
+        d.params = profile.parameters(d.dev.name, preamp_relays=True)
+        self.events[-2] = self.events[-2].replace("44100", "48000")
+        self.install_snapshot(dsp_snapshot("idle"))
+        mixer = d.proc / "mixer_state"
+        retained = (PANEL.replace("input 1 line 1", "input 1 line 0")
+                    .replace("switches 1 pad 0", "switches 1 pad 1")
+                    .replace("gain 20", "gain 22"))
+        mixer.write_text(retained)
+        d.request("start")
+        self.assertEqual(self.prime.read_bytes(), b"")
+        self.assertTrue(self.strips.is_file())
+
+        self.install_snapshot(dsp_snapshot("live"))
+        (d.proc / "period_irq").write_text(
+            PERIODS.replace("transport_gen 0", "transport_gen 1")
+            .replace("elapsed_hrtimer_rec 0", "elapsed_hrtimer_rec 2")
+            .replace("elapsed_hrtimer_play 0", "elapsed_hrtimer_play 3")
+        )
+        controls = "controls attempted 2 published 2 verified 2 busy 0 invalid 0\n"
+        live = retained.replace("monitor unknown", "monitor off")
+        mixer.write_text(live + controls.replace("verified 2", "verified 1"))
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed panel transaction"):
+            d.check(live=True, shutdown=True)
+        mixer.write_text(live + controls)
+        d.request("stop")
+        self.assertEqual((d.dev / "mkii_strips_stop").read_bytes(), b"stop")
+
+        self.events.extend(["input strips: queued 2 stops and 5 releases (manual stop)", validation.RECEIPT])
+        self.install_snapshot(dsp_snapshot("stopped"))
+        mixer.write_text(retained + controls)
+        d.request("remove")
+        self.assertFalse(worker.HOLD.exists())
+
     def test_missing_receipt_after_write_never_retries_or_unloads(self):
         self.device.messages.side_effect = lambda *args: self.journal("", None)
         with self.assertRaisesRegex(RuntimeError, "missing or repeated clock event"):

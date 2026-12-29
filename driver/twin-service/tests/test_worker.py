@@ -60,7 +60,7 @@ class Protocol(Offline):
         self.calls.load.assert_not_called()
 
     def test_load_cannot_request_preamp_permissions(self):
-        for key in (b"mkii_mic_gain", b"mkii_preamp_edits"):
+        for key in (b"mkii_mic_gain", b"mkii_preamp_edits", b"mkii_source_switch", b"mkii_mic_controls"):
             with self.assertRaises(RuntimeError):
                 self.device.serve(Stream(b"prepare\nload " + key + b"=Y\n"))
             self.device.phase = "new"
@@ -119,6 +119,7 @@ class Session(Offline):
             pins[key] = sha256(key.encode()).hexdigest()
         self.dependencies = []
         self.module_params = {*profile.FIXED, "mkii_test_bdf", "mkii_mic_gain", "mkii_preamp_edits"}
+        self.relay_profile = ""
         self.use(patch.multiple(worker, PINS=pins, trusted=Mock()))
         self.use(patch.multiple(trusted, PINS=pins, run=self.modinfo))
         self.run = self.use(patch.object(worker, "run", side_effect=self.command))
@@ -130,6 +131,7 @@ class Session(Offline):
             "vermagic": os.uname().release,
             "parm": "\n".join(sorted(self.module_params)),
             "depends": ",".join(self.dependencies),
+            "mkii_relay_profile": self.relay_profile,
         }[field]
 
     def command(self, program, *args):
@@ -385,6 +387,73 @@ class Session(Offline):
             self.device.load()
         marker.unlink()
         with self.assertRaisesRegex(RuntimeError, "driver profile changed"):
+            self.device.load()
+        self.assertFalse(worker.MOD.exists())
+        self.assertFalse(worker.HOLD.exists())
+
+    def test_preamp_relays_pin_enables_exact_profile_and_checks_readback(self):
+        self.relay_profile = " 1\n"
+        marker = worker.ROOT / "preamp-relays"
+        marker.write_text(worker.digest(worker.MODULE))
+        marker.chmod(0o600)
+        self.device.serve(Stream(b"prepare\nload\n"))
+        expected = dict(profile.parameters(self.dev.name), mkii_controls=3,
+                        mkii_preamp_edits="Y", mkii_source_switch="Y",
+                        mkii_mic_controls="Y", mkii_mic_gain="N")
+        self.assertEqual(self.device.params, expected)
+        self.device.profile()
+        (worker.MOD / "parameters" / "mkii_source_switch").write_text("N")
+        with self.assertRaisesRegex(RuntimeError, "driver profile"):
+            self.device.profile()
+
+    def test_preamp_relay_capability_alone_does_not_grant_relay_access(self):
+        self.relay_profile = "1"
+        marker = worker.ROOT / "preamp-edits"
+        marker.write_text(worker.digest(worker.MODULE))
+        marker.chmod(0o600)
+        self.device.serve(Stream(b"prepare\nload\n"))
+        expected = dict(profile.parameters(self.dev.name), mkii_mic_gain="N", mkii_preamp_edits="Y")
+        self.assertEqual(self.device.params, expected)
+
+    def test_preamp_relays_reject_invalid_pins_conflicts_and_changes_before_load(self):
+        marker = worker.ROOT / "preamp-relays"
+        pin = worker.digest(worker.MODULE)
+        marker.write_text(pin)
+        marker.chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, "invalid preamp relays authorization"):
+            self.device.prepare()
+        marker.chmod(0o600)
+        marker.write_text("changed")
+        with self.assertRaisesRegex(RuntimeError, "invalid preamp relays authorization"):
+            self.device.prepare()
+        marker.write_text(pin)
+        with self.assertRaisesRegex(RuntimeError, "unsupported mkii_relay_profile"):
+            self.device.prepare()
+        self.relay_profile = "1"
+        for name in ("mic-gain", "preamp-edits"):
+            conflict = worker.ROOT / name
+            conflict.write_text(pin)
+            conflict.chmod(0o600)
+            with self.assertRaisesRegex(RuntimeError, "conflicting preamp authorizations"):
+                self.device.prepare()
+            conflict.unlink()
+        self.device.prepare()
+        self.relay_profile = "1\n1"
+        with self.assertRaisesRegex(RuntimeError, "unsupported mkii_relay_profile"):
+            self.device.load()
+        self.relay_profile = "1"
+        marker.chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, "invalid preamp relays authorization"):
+            self.device.load()
+        marker.unlink()
+        with self.assertRaisesRegex(RuntimeError, "driver profile changed"):
+            self.device.load()
+        worker.MODULE.write_bytes(b"replacement module")
+        revised = worker.digest(worker.MODULE)
+        (worker.ROOT / "ua_apollo.ko.sha256").write_text(revised)
+        marker.write_text(revised)
+        marker.chmod(0o600)
+        with self.assertRaisesRegex(RuntimeError, "relay driver changed"):
             self.device.load()
         self.assertFalse(worker.MOD.exists())
         self.assertFalse(worker.HOLD.exists())
