@@ -87,24 +87,25 @@ The offer carries a `desktop3` tag after the identifier. The levels are
 independent from −96 to 0 dB. The desktop can set MON while muted.
 Each eligible LINE input accepts gain from 10 to 65 dB, low cut and
 polarity, independent of the other input or the physical knob selection.
-Phantom, link, ALT and talkback remain hardware operations.
+The optional [preamp edits](../driver/twin-service/README.md#optional-preamp-edits)
+also allow MIC gain, low cut, polarity and matched LINE link and unlink.
+Phantom, ALT and talkback remain hardware operations.
 
-The [MIC preamp option](../driver/TWIN-MKII.md#mic-preamp-controls) extends
-these edits to MIC and adds `input 1 pad on` and `input 2 pad on`. It defaults
-off pending further hardware checks. On MIC the owner offers `micpadN` together
-with `gainN`, `hpfN` and `phaseN` for that input. Without the PAD key these
-three are LINE controls. A source change expires the previous offer.
-
-The [source selector](../driver/TWIN-MKII.md#micline-selection) is disabled
-by default. With the driver option enabled, a parked panel can offer
-`micline1` or `micline2` in the same `desktop3` grant. The Console source
-button and CLI commands such as `input 1 source mic` and
-`input 1 source line` use the same operation. The owner checks the whole
-panel, including both stored phantom flags. Only an exact confirmation
-counts. In a hardware check the panel changed to MIC but the session
-stopped without confirmation. Use the physical selector in normal use.
+With [guarded preamp relays](../driver/twin-service/README.md#optional-guarded-preamp-relays),
+Console and the CLI share `input 1 source mic`, `input 1 pad on`,
+`input 1 pad off` and `input 1 source line`. Substitute `2` for input 2.
+Install matching versions of both clients, the owner and the driver.
+Both outputs must be at minimum with MON selected and muted. See the
+[complete conditions](../driver/TWIN-MKII.md#micline-selection).
+The owner requires exact confirmation, including the other input.
 Never repeat an unconfirmed change. The driver's `mixer_state` can retain
-the first rejection in a `source failure` row until removal.
+the first rejection in a `source failure` or `pad failure` row until removal.
+
+On MIC the combined profile advertises `micgainN hpfN phaseN`. It adds
+`micpadN` only alongside a valid `miclineN` grant for the same input.
+Gain and filter edits remain available when either output is raised.
+The standalone `mkii_mic_controls` profile retains the original
+`gainN hpfN phaseN micpadN` set. A source change expires the previous offer.
 
 Use a private directory owned by the desktop user, mode 0700. The socket
 is mode 0600. A pre-existing socket blocks startup. After preparing the

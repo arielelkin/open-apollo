@@ -40,6 +40,7 @@ pub(super) fn parse(message: &str, current: (u8, bool)) -> Option<Offer> {
         runtime: None,
         preview_from: None,
         desktop3: false,
+        parked_pad: false,
     })
 }
 
@@ -67,6 +68,7 @@ struct Grant<'a> {
     key: &'static str,
     policy: Policy,
     mic_edit: bool,
+    parked_pad: bool,
     hp_max: Option<u8>,
     line_max: Option<[u8; 2]>,
 }
@@ -196,25 +198,27 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
     let bench_inputs = link || mic_line.is_some() || mic_pad.is_some();
     if normal {
         if hp_max.is_some() || limits != [None; 2] { return None; }
-        // A dedicated MIC gain can include both switches without PAD.
-        // The older full MIC group still requires the shared gain and PAD.
+        // Dedicated MIC gain keeps its key as the parked relays come and go.
+        // With shared gain, PAD still identifies the older full MIC group.
         let mut mic_edit = false;
+        let mut parked_pad = false;
         if mic_pad.is_some() || mic_gain.contains(&true) {
             if link { return None; }
             let has = |op| KEYS.iter().enumerate().any(|(n, &(_, k))| k == op && seen & (1 << n) != 0);
             for (i, dedicated) in mic_gain.into_iter().enumerate() {
                 let edits = [Gain(i), LowCut(i), Phase(i)];
-                if dedicated {
-                    if has(MicPad(i)) || has(LowCut(i)) != has(Phase(i)) { return None; }
-                } else if has(MicPad(i)) {
-                    if !edits.into_iter().all(has) { return None; }
+                if has(MicPad(i)) {
+                    if !edits.into_iter().all(has) || (dedicated && !has(MicLine(i))) { return None; }
+                    parked_pad |= dedicated && wanted == MicPad(i);
+                } else if dedicated {
+                    if has(LowCut(i)) != has(Phase(i)) { return None; }
                 } else {
                     continue;
                 }
                 mic_edit |= wanted == MicPad(i) || edits.contains(&wanted);
             }
         }
-        return Some(Grant { token, key: matched?, policy: Policy::Desktop, mic_edit, hp_max, line_max: None });
+        return Some(Grant { token, key: matched?, policy: Policy::Desktop, mic_edit, parked_pad, hp_max, line_max: None });
     }
     // Both ceilings identify a desktop LINE grant, even for a standalone
     // client. Bare input keys retain their original bench semantics.
@@ -233,7 +237,7 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
     let mic_edit = seen.count_ones() == 3 && matches!(wanted,
         Gain(i) if mic_line == Some(i) && mic_pad == Some(i));
     let policy = if bench { Policy::Bench } else { Policy::Legacy };
-    Some(Grant { token, key: matched?, policy, mic_edit, hp_max, line_max })
+    Some(Grant { token, key: matched?, policy, mic_edit, parked_pad: false, hp_max, line_max })
 }
 
 // The owner also checks the last level heard with both effects off.
@@ -331,6 +335,7 @@ impl RuntimeControl<'_> {
             runtime: Some((kind, value)),
             preview_from: kind.knob().then_some(self.current),
             desktop3: self.grant.policy == Policy::Desktop,
+            parked_pad: self.grant.parked_pad,
         }
     }
 }
@@ -533,10 +538,10 @@ impl EngineMixer {
         if client.pending.is_some() && grant.policy != Policy::Desktop { return None; }
         if client.consumed.as_ref().is_some_and(|(token, _)| token == grant.token) { return None; }
         let focus = self.panel_value("/devices/0/FrontPanelFocus")?.as_str()?;
-        // A desktop source change shares the parked preamp checks with
+        // Desktop source changes and dedicated MIC PAD share the parked checks with
         // the attended path. All other desktop controls remain independent.
         let bench = grant.policy == Policy::Bench;
-        let relay = matches!(kind, MicLine(_));
+        let relay = matches!(kind, MicLine(_)) || grant.parked_pad;
         if !valid_focus(focus, bench || relay) { return None; }
         let current = kind.value(self)?;
         if (grant.policy == Policy::Desktop && !relay) || matches!(kind, InputMonitoring(_) | InputMute(_)) {
@@ -801,6 +806,64 @@ mod tests {
     }
 
     #[test]
+    fn a_new_grant_cannot_confirm_a_different_guarded_pad_value() {
+        for i in [0, 1] {
+            let n = i + 1;
+            let kind = MicPad(i);
+            for (key, parked) in [("micgain", true), ("gain", false)] {
+                let text = format!("0123456789abcdef0123456789abcdef desktop3 {key}{n} hpf{n} phase{n} micpad{n} micline{n}");
+                let grant = capability(&text, kind, true).unwrap();
+                let id = kind.id(&grant, "monitor", 0);
+                let control = RuntimeControl { grant, id, current: 0, attenuate_only: false };
+                let offer = control.offer(kind, 1, (0, true));
+                assert_eq!(offer.physical_control(), !parked);
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_mic_gain_keeps_its_wire_key_when_parked_relays_drop() {
+        let token = "0123456789abcdef0123456789abcdef";
+        for i in [0, 1] {
+            let n = i + 1;
+            let live = format!("{token} desktop3 micgain{n} hpf{n} phase{n}");
+            let parked = format!("{live} micpad{n} micline{n}");
+            let pad = capability(&parked, MicPad(i), true).unwrap();
+            assert!(pad.mic_edit && pad.parked_pad);
+            assert!(capability(&parked, MicLine(i), true).is_some());
+            for kind in [MicPad(i), MicLine(i)] {
+                assert!(capability(&live, kind, true).is_none());
+            }
+            for kind in [Gain(i), LowCut(i), Phase(i)] {
+                let grant = capability(&parked, kind, true).unwrap();
+                assert!(grant.mic_edit && !grant.parked_pad);
+                assert_eq!(grant, capability(&live, kind, true).unwrap());
+            }
+            let gain = Gain(i);
+            for (text, current, next) in [(&parked, 47, 48), (&live, 48, 49)] {
+                let grant = capability(text, gain, true).unwrap();
+                assert_eq!(grant.key, format!("micgain{n}"));
+                assert_eq!(grant.target(gain, current, gain.encoder(f64::from(next)).0), Some(next));
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_dedicated_mic_pad_requires_matching_source_and_switches() {
+        for i in [0, 1] {
+            let n = i + 1;
+            let base = format!("0123456789abcdef0123456789abcdef desktop3 mute micgain{n} micpad{n}");
+            for extra in [
+                format!("micline{n}"), format!("hpf{n} micline{n}"), format!("phase{n} micline{n}"),
+                format!("hpf{n} phase{n} micline{}", 2 - i), format!("hpf{n} phase{n} micline{n} link"),
+                format!("hpf{n} phase{n} micline{n} gain{n}"), format!("hpf{n} phase{n} micline{n} micpad{n}"),
+            ] {
+                assert!(capability(&format!("{base} {extra}"), Mute, true).is_none(), "{extra}");
+            }
+        }
+    }
+
+    #[test]
     fn desktop_gain_only_never_grants_a_relay_or_mixed_source() {
         let token = "0123456789abcdef0123456789abcdef";
         for (i, alias) in ["micgain1", "micgain2"].into_iter().enumerate() {
@@ -852,7 +915,7 @@ mod tests {
             let text = format!("{base}{marker}");
             assert!(!capability(&text, Mute, true).unwrap().mic_edit);
             for (i, active) in mic.into_iter().enumerate() {
-                assert_eq!(capability(&text, MicPad(i), true).is_some(), active);
+                assert_eq!(capability(&text, MicPad(i), true).map(|g| g.parked_pad), active.then_some(false));
                 for k in [Gain(i), LowCut(i), Phase(i)] {
                     let grant = capability(&text, k, true).unwrap();
                     assert_eq!(grant.mic_edit, active);
@@ -981,7 +1044,7 @@ mod tests {
             for n in 1..=148 {
                 let text = format!("{token} hp hpmax{n}");
                 assert_eq!(capability(&text, HP, desktop),
-                    Some(Grant { token, key: "hp", policy: Policy::Legacy, mic_edit: false, hp_max: Some(n), line_max: None }));
+                    Some(Grant { token, key: "hp", policy: Policy::Legacy, mic_edit: false, parked_pad: false, hp_max: Some(n), line_max: None }));
             }
             for bad in ["hpmax1", "hp hpmax", "hp hpmax0", "hp hpmax01", "hp hpmax+2",
                         "hp hpmax149", "hp hpmax256", "hp hpmax2 hpmax2", "hpmax1 hp hpmax2",
@@ -1001,7 +1064,7 @@ mod tests {
                              ("micpad1", MicPad(0)), ("micpad2", MicPad(1)), ("link", Link)] {
             let grants = format!("{token} level {name}");
             assert_eq!(capability(&grants, kind, false),
-                Some(Grant { token, key: name, policy: Policy::Bench, mic_edit: false, hp_max: None, line_max: None }));
+                Some(Grant { token, key: name, policy: Policy::Bench, mic_edit: false, parked_pad: false, hp_max: None, line_max: None }));
             assert!(capability(&grants, Level, true).is_none());
             assert!(capability(&format!("{grants} {name}"), Level, false).is_none());
         }
@@ -1015,7 +1078,7 @@ mod tests {
                                 ("hpf2", LowCut(1)), ("phase1", Phase(0)), ("phase2", Phase(1))] {
                 let text = format!("{token} line2max47 level mute direct1 {key} direct2 line1max10");
                 let grant = capability(&text, kind, desktop).unwrap();
-                assert_eq!(grant, Grant { token, key, policy: Policy::Legacy, mic_edit: false, hp_max: None, line_max: Some([10, 47]) });
+                assert_eq!(grant, Grant { token, key, policy: Policy::Legacy, mic_edit: false, parked_pad: false, hp_max: None, line_max: Some([10, 47]) });
                 assert_eq!(grant.ceiling(kind), match kind {
                     Gain(0) => Some(10), Gain(1) => Some(47), _ => None,
                 });

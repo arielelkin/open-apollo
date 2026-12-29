@@ -267,6 +267,57 @@ def test_desktop3_non_relay_mic_edits_and_matched_line_link():
 
 
 @unprivileged
+def test_desktop3_guarded_preamp_relays():
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=True, mic_controls=True,
+                           source_switch=True, preamp_edits=True) as (session, source, port):
+            parked = dict(source.current, hp1_level_raw=0, hp1_level_tapered=0.,
+                          preamp_0_gain=22, preamp_1_gain=22, preamp_1_lowcut=False, preamp_1_phase=False)
+            source.applied = parked.copy()
+            session.observer.refresh_panel()
+            session.write = Mock(wraps=source.write)
+
+            async def edit(n, op, value, *, ok=True):
+                result = await cli(session, port, "--socket", session.path, str(n), op, value, verb="input")
+                assert result[0] == (0 if ok else 1), result
+                assert not session.invalid
+
+            for n in (1, 2):
+                await edit(n, "source", "mic")
+                assert f"micpad{n}" in session.options
+                # Crossing the relay limit must not change the gain key
+                # during a continuous Console turn or lose a CLI receipt.
+                for gain in (47, 48, 47, 22):
+                    await edit(n, "gain", str(gain))
+                    assert session.write.call_args.args[0].operation == f"micgain{n}"
+                    assert (f"micpad{n}" in session.options) == (gain <= 47)
+                await edit(n, "pad", "on")
+                pad = session.write.call_args.args[0]
+                assert session._relay(pad.operation)
+                stale = f"{session.nonce} micpad{n} 0\n".encode()
+                source.applied.update(hp1_level_raw=12)
+                session.observer.refresh_panel()
+                assert all(k not in session.options for k in (*control.PAD_KEYS, *control.SOURCE_KEYS))
+                assert f"micgain{n}" in session.options and f"gain{n}" not in session.options
+                assert await request(session.path, stale) == b"declined " + stale
+                await edit(n, "pad", "off", ok=False)
+                await edit(n, "gain", "21")
+                await edit(n, "hpf", "on")
+                await edit(n, "phase", "on")
+                assert session.write.call_args.args[0].mic
+                source.applied.update(hp1_level_raw=0)
+                session.observer.refresh_panel()
+                await edit(n, "phase", "off")
+                await edit(n, "hpf", "off")
+                await edit(n, "gain", "22")
+                await edit(n, "pad", "off")
+                await edit(n, "source", "line")
+                assert source.current == parked
+            assert session.write.call_count == 28
+    asyncio.run(run())
+
+
+@unprivileged
 def test_desktop3_unlink_accepts_independent_knob_turn_and_can_decline_a_stale_edit():
     async def run():
         async with running(runtime=True, managed=True, desktop3=True, preamp_edits=True) as (

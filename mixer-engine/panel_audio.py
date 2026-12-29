@@ -166,13 +166,32 @@ def device_config(observer, card, h5=False, controls=None):
     require_fresh(observer.source)
     validate_panel(observer.last_panel, initial=True, desktop=desktop3, controls=controls if desktop3 else None)
     if desktop3:
-        # Older mode 3 drivers can lack any of these independent opt-ins.
+        # Older mode 3 drivers may omit newer opt-ins. An unreadable flag
+        # must never downgrade a guarded PAD to legacy independent PAD.
+        flags = {}
         for option in ("source_switch", "mic_controls", "mic_gain", "preamp_edits"):
             try:
-                enabled = PARAMETER.with_name("mkii_" + option).read_bytes() in (b"Y", b"Y\n")
+                data = PARAMETER.with_name("mkii_" + option).read_bytes()
+            except FileNotFoundError:
+                setattr(controls, option, False)
+                continue
             except OSError:
-                enabled = False
-            setattr(controls, option, enabled)
+                data = b""
+            flags[option] = {b"Y": True, b"N": False}.get(data.removesuffix(b"\n"))
+            setattr(controls, option, flags[option] is True)
+        if None in flags.values() or (controls.preamp_edits and len(flags) != 4):
+            controls.source_switch = controls.mic_controls = False
+        elif controls.preamp_edits and controls.source_switch and controls.mic_controls:
+            # A converted session has two rate acknowledgments even when
+            # the lock never dropped. This file contains cached state only.
+            # Withhold the relays on ambiguous evidence, never the audio.
+            try:
+                acks = [line for line in (proc / "clock").read_bytes().splitlines()
+                        if line.startswith(b"rate acks to the DSPs")]
+            except OSError:
+                acks = []
+            if controls.mic_gain or acks != [b"rate acks to the DSPs (rate_ack_real=1): 1, last 48000 Hz"]:
+                controls.source_switch = controls.mic_controls = False
     return config
 
 

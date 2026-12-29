@@ -97,14 +97,16 @@ def _parse_grant(value):
         keys = set(names)
         if not names or len(keys) != len(names) or not keys <= DESKTOP_KEYS:
             return invalid
-        # Shared switches identify MIC only with a dedicated gain key
-        # or the complete older group including PAD.
+        # A guarded PAD travels with the source grant and the dedicated
+        # MIC edits. Older profiles use the shared gain with PAD.
         for n in (1, 2):
-            shared = {f"gain{n}", f"hpf{n}", f"phase{n}"}
-            if f"micpad{n}" in keys and not shared <= keys:
-                return invalid
-            if f"micgain{n}" in keys:
+            dedicated = f"micgain{n}" in keys
+            if dedicated:
                 if f"gain{n}" in keys or (f"hpf{n}" in keys) != (f"phase{n}" in keys):
+                    return invalid
+            if f"micpad{n}" in keys:
+                required = {f"micline{n}" if dedicated else f"gain{n}", f"hpf{n}", f"phase{n}"}
+                if not required <= keys:
                     return invalid
             if "link" in keys and desktop_mic(n, keys):
                 return invalid
@@ -206,14 +208,14 @@ def check_panel_route(tree, layout, op, channel, line_max, focus, names):
             raise ValueError(f"input {n} must be LINE")
         links.append(readback(tree, base + "/Stereo"))
         gain = readback(tree, pre + "Gain")
-        switches = [readback(tree, pre + k) for k in ("Pad", "LowCut", "Phase")]
+        switches = {k: readback(tree, pre + k) for k in ("Pad", "LowCut", "Phase")}
         allow_zero = (op == "hp" and not line_max) or (bench_line and (op != "gain" or n != channel))
         if (type(gain) not in (int, float) or not (10 <= gain <= 47 or (allow_zero and gain == 0))
-                or int(gain) != gain or any(type(v) is not bool for v in switches)):
+                or int(gain) != gain or any(type(v) is not bool for v in switches.values())):
             raise ValueError("check gain and input switch readings")
         if line_max and gain > line_max[n]:
             raise ValueError(f"input {n} exceeds its LINE gain limit")
-        settings.append((gain, switches))
+        settings.append(dict(switches, Gain=gain))
     if any(type(link) is not bool for link in links) or links[0] != links[1]:
         raise ValueError("input link readings disagree")
     if op == "link":
@@ -416,13 +418,19 @@ def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
             raise ValueError(f"{key} unavailable in this panel state")
         preamp = desktop3 and key in PREAMP_KEYS
         link = desktop3 and key == "link"
-        args.allow_changed = preamp or (desktop3 and key in OUTPUTS)
         source = desktop3 and key in SOURCE_KEYS
-        if source:
+        guarded_pad = (preamp and args.operation == "pad" and f"micgain{args.input}" in names)
+        relay = source or guarded_pad
+        args.allow_changed = (preamp and not relay) or (desktop3 and key in OUTPUTS)
+        if relay:
             before = desktop_snapshot(conn, args, 2, layout=layout, source=True)
             if before != tree:
                 raise ValueError("panel or source grant changed")
-            _, settings = desktop_source_state(before, layout, args.input)
+            original, settings = desktop_source_state(before, layout, args.input)
+            if guarded_pad:
+                if original != "Mic":
+                    raise ValueError("expected a MIC input")
+                settings[args.input - 1]["Pad"] = expected
     except (ValueError, KeyError, TypeError, AttributeError) as error:
         print(f"No change sent ({error})", file=sys.stderr)
         return 1
@@ -432,7 +440,7 @@ def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
     # tagged native readback from the same observer connection.
     if source or preamp or link:
         try:
-            after = desktop_snapshot(conn, args, 3 if source else 2, layout=layout, source=source)
+            after = desktop_snapshot(conn, args, 3 if relay else 2, layout=layout, source=relay)
             updated = after["properties"]["PanelControls"]
             fresh, keys, _, _, mode3 = _parse_grant(updated["value"])
             # A turn after unlink can withdraw the next link grant.
@@ -440,8 +448,10 @@ def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
             if (not mode3 or fresh == nonce or (key not in keys and not unlinking)
                     or updated.get("panel_socket") != prop.get("panel_socket")):
                 raise ValueError("missing fresh grant")
-            if source:
-                confirmed = desktop_source_state(after, layout, args.input) == (expected, settings)
+            if relay:
+                expected_source = "Mic" if guarded_pad else expected
+                confirmed = (desktop_source_state(after, layout, args.input) == (expected_source, settings)
+                             and (not guarded_pad or f"micgain{args.input}" in keys))
             elif link:
                 confirmed = desktop_link_state(after, unlinking=unlinking) is expected
             else:
@@ -534,7 +544,7 @@ def add_controls(sub):
                                      "On an unlinked LINE input, set gain (10 to 65 dB in whole dB), "
                                      "switch low cut (hpf) or invert polarity (phase). "
                                      "Legacy and bench sessions have additional limits. "
-                                     "MIC/LINE switching is off by default on desktop. It requires a source "
+                                     "Desktop MIC/LINE switching and guarded MIC PAD require a source "
                                      "grant, MON selected and muted at minimum, HP at minimum, sends, DIM, "
                                      "MONO, ALT, talkback, Hi-Z, link and both stored 48V settings off, "
                                      "both gains at 10 to 47 dB and the other input on LINE. "

@@ -597,6 +597,10 @@ combines it with `mkii_preamp_edits` and `mkii_mic_controls`, leaving
 A successful idle clock conversion leaves these four operations disabled
 for that session. The remaining preamp and output controls still work.
 
+On an earlier driver a LINE to MIC request changed the panel without a
+confirmed receipt. The first failing sample was unavailable. The driver
+now tracks the relay transition and waits for settled readback.
+
 On one DUO at native 48 kHz with all jacks empty, the CLI switched each
 input from LINE to MIC, turned PAD on and off and returned to LINE.
 Both gains were 22 dB. This used the existing driver with all three
@@ -623,13 +627,11 @@ The driver does not depend on these sample counts.
 The driver refuses to begin a MIC/LINE or PAD edit with either input
 still switching. After publication it can follow one such transition
 across the change. No sample with the bit set counts as confirmation.
-The normal deadline and two clear target samples still apply. Desktop
-PAD keeps the independent strip checks described above. The original
-state may lag consumption before either operation. A pulse on the
-other input cannot extend that wait. The captured
-changes pass software replay. PAD on input 2 has simulated
-coverage only. Confirmation of a software source change on hardware
-remains unverified.
+The normal deadline and two clear target samples still apply. The
+standalone PAD permission retains its independent strip checks. In the
+combined profile, PAD and MIC/LINE both require the complete panel to
+match. The original state may lag consumption before either operation.
+A pulse on the other input cannot extend that wait.
 
 After a published mode 3 source or PAD change fails, `mixer_state` retains one
 `source failure` or `pad failure` row until removal. It records the first

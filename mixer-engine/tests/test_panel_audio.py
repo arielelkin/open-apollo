@@ -885,6 +885,38 @@ def test_device_checks(tmp_path, monkeypatch):
         option.write_bytes(b"Y")
     assert audio.device_config(observer, 5, controls=normal) == config
     assert all(getattr(normal, name) for name in options)
+    options["mic_gain"].write_bytes(b"N")
+    options["preamp_edits"] = tmp_path / "mkii_preamp_edits"
+    options["preamp_edits"].write_bytes(b"Y")
+    clock = proc / "clock"
+    native = b"rate acks to the DSPs (rate_ack_real=1): 1, last 48000 Hz\n"
+    converted = native.replace(b": 1,", b": 2,")
+    for data in (None, b"", native, converted, native + converted, native + native,
+                 native.replace(b"48000", b"44100"), native.replace(b"real=1", b"real=0")):
+        if data is not None:
+            clock.write_bytes(data)
+        assert audio.device_config(observer, 5, controls=normal) == config
+        assert normal.preamp_edits and not normal.mic_gain
+        assert normal.source_switch == normal.mic_controls == (data == native)
+    clock.write_bytes(native)
+    for name, option in options.items():
+        original = option.read_bytes()
+        for bad in (b"", b"Y\nN", b"Y\n\n"):
+            option.write_bytes(bad)
+            assert audio.device_config(observer, 5, controls=normal) == config
+            assert not normal.source_switch and not normal.mic_controls
+        option.unlink()
+        if name != "preamp_edits":
+            assert audio.device_config(observer, 5, controls=normal) == config
+            assert not normal.source_switch and not normal.mic_controls
+        option.mkdir()  # Present but unreadable, not an earlier driver.
+        assert audio.device_config(observer, 5, controls=normal) == config
+        assert not normal.source_switch and not normal.mic_controls
+        option.rmdir()
+        option.write_bytes(original)
+    options["mic_gain"].write_bytes(b"Y")
+    assert audio.device_config(observer, 5, controls=normal) == config
+    assert normal.preamp_edits and not normal.source_switch and not normal.mic_controls
     for option in options.values():
         option.unlink()
     assert audio.device_config(observer, 5, controls=normal) == config

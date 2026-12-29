@@ -29,7 +29,8 @@ FIELDS = {"level": "monitor_level_raw", "mute": "monitor_mute", "hp": "hp1_level
 EFFECT_LIMIT = 136  # -28 dB on MON
 LINE_CONTROLS = ("gain1", "gain2", "hpf1", "hpf2", "phase1", "phase2")
 MIC_GAIN_KEYS = ("micgain1", "micgain2")
-PREAMP_KEYS = LINE_CONTROLS + ("micpad1", "micpad2") + MIC_GAIN_KEYS
+PAD_KEYS = ("micpad1", "micpad2")
+PREAMP_KEYS = LINE_CONTROLS + PAD_KEYS + MIC_GAIN_KEYS
 SOURCE_KEYS = ("micline1", "micline2")
 LINE_PERMISSION = "line-controls"
 MIX_FLAGS = {"monitor": "InputMonitoring", "imute": "MonitorMute"}
@@ -147,23 +148,28 @@ def desktop_options(values, *, source_switch=False, mic_controls=False, mic_gain
         if type(level) is not int or not 0 <= level <= 192:
             return ()
     options = ["level", "mute", "hp", "dim", "mono", "direct1", "direct2"]
+    sources = _desktop_sources(values) if source_switch is True else ()
+    guarded = preamp_edits is True and source_switch is True
     for i in range(2):
         mic = values[f"preamp_{i}_micline"] is False
         if not _desktop_preamp(values, i, mic):
             continue
-        if mic and mic_controls is not True:
+        # Keep the MIC gain key stable across the PAD eligibility boundary.
+        # Otherwise a turn across 47 dB would lose its own receipt.
+        if mic and (mic_controls is not True or guarded):
             if mic_gain is True or preamp_edits is True:
                 options.append(MIC_GAIN_KEYS[i])
             if preamp_edits is True:
                 options.extend((f"hpf{i+1}", f"phase{i+1}"))
+            if mic_controls is True and SOURCE_KEYS[i] in sources:
+                options.append(PAD_KEYS[i])
             continue
         options.extend((f"gain{i+1}", f"hpf{i+1}", f"phase{i+1}"))
         if mic:
             options.append(f"micpad{i+1}")
     if preamp_edits is True and _desktop_link(values):
         options.append("link")
-    if source_switch is True:
-        options.extend(_desktop_sources(values))
+    options.extend(sources)
     return tuple(options)
 
 
@@ -369,10 +375,17 @@ class PanelControls(LocalMonitor):
     def _generation_floor(self):
         return getattr(self.observer.source, "generation_floor", 0)
 
+    def _desktop_options(self, values):
+        return desktop_options(values, source_switch=self.source_switch, preamp_edits=self.preamp_edits,
+                               mic_controls=self.mic_controls, mic_gain=self.mic_gain)
+
+    def _relay(self, key):
+        return self.desktop3 and (key in SOURCE_KEYS or
+                                  (key in PAD_KEYS and self.source_switch and self.preamp_edits))
+
     def _options(self, values):
         if self.desktop3:
-            options = desktop_options(values, source_switch=self.source_switch, preamp_edits=self.preamp_edits,
-                                      mic_controls=self.mic_controls, mic_gain=self.mic_gain)
+            options = self._desktop_options(values)
             if not options or values["direct_monitor"] != self.route:
                 return ()
         else:
@@ -435,26 +448,20 @@ class PanelControls(LocalMonitor):
         """Check again immediately before dispatch, including queued work."""
         if change.desktop3 != self.desktop3 or change.generation < self._generation_floor:
             return False
-        if change.operation in MIC_GAIN_KEYS:
-            if (not self.desktop3 or self.mic_controls is True or
-                    (self.mic_gain is not True and self.preamp_edits is not True)):
-                return False
-        elif change.mic and self.mic_controls is not True:
-            if self.preamp_edits is not True or not change.operation.startswith(("hpf", "phase")):
-                return False
+        if not self.desktop3 and (change.mic or change.operation in MIC_GAIN_KEYS):
+            return False
         if self.desktop and (self.closing or not self.line_permission.is_file()):
             return (self.closing and change.operation in ("direct1", "direct2") and change.target == 0
                     and self.route in ("on", "input" + change.operation[-1]))
         if self.desktop3:
-            if change.operation == "link" and self.preamp_edits is not True:
-                return False
             if change.operation in SOURCE_KEYS or change.operation in PREAMP_KEYS or change.operation == "link":
-                # The queued worker must still own its original grant.
-                relay = change.operation in SOURCE_KEYS
+                # Reuse the published policy. A panel move can withdraw a
+                # relay and leave MIC gain, low cut and polarity available.
+                relay = self._relay(change.operation)
                 active = self.source_change if relay else self.preamp_change
-                if not self._live():
+                if not self._live() or change.operation not in self._desktop_options(self.observer.last_panel):
                     return False
-                if relay and (self.source_switch is not True or self.observer.last_panel != self.previous):
+                if relay and self.observer.last_panel != self.previous:
                     return False
                 if self.busy:
                     if active != change or self.moved or self.mismatch:
@@ -653,8 +660,9 @@ class PanelControls(LocalMonitor):
         self.busy = True
         self.idle.clear()
         self.target = target
-        self.source_change = change if self.desktop3 and change.operation in SOURCE_KEYS else None
-        self.preamp_change = change if self.desktop3 and change.operation in (*PREAMP_KEYS, "link") else None
+        self.source_change = change if self._relay(change.operation) else None
+        self.preamp_change = (change if self.desktop3 and self.source_change is None
+                              and change.operation in (*PREAMP_KEYS, "link") else None)
         self.write_complete = False
         self.moved = self.mismatch = self.superseded = False
         confirmed = False

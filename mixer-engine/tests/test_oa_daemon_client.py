@@ -519,6 +519,8 @@ def first_input_and_monitor_fields(tree):
     "desktop3 micgain", "desktop3 micgain3", "desktop3 micgain01", "desktop3 micgain2 micgain2",
     "desktop3 micgain1 gain1", "desktop3 hpf2 micgain2", "desktop3 micgain1 phase1",
     "desktop3 micgain2 micpad2", "desktop3 micgain1 gain1 hpf1 phase1 micpad1",
+    "desktop3 micgain1 hpf1 phase1 micpad1 micline2", "desktop3 micgain1 micpad1 micline1",
+    "desktop3 micgain1 hpf1 phase1 micpad1", "desktop3 micgain1 hpf1 phase1 micpad1 micline1 link",
     "hp hp", "hp link link", "hp micpad1 micpad1", "hp pad1", "hp micline3", "hp unknown",
     "hpmax1", "mute hpmax1", "hp hpmax", "hp hpmax0", "hp hpmax01", "hp hpmax149", "hp hpmax1.0",
     "hp hpmax-1", "hp hpmax+1", "hp hpmax１", "hp hpmax1 hpmax2", "hp hpmax1 hpmax1", "hp  hpmax1",
@@ -702,11 +704,15 @@ def test_desktop3_source_refuses_active_panel_fields(client, monkeypatch, field)
     "valid", "stale", "talk", "alt", "phantom", "missing", "collateral",
     "stale_after", "talk_after", "wrong_after", "wrong_tag", "missing_after", "wrong_socket", "wrong_key",
 ])
-def test_desktop3_cli_source_checks_both_snapshots(client, monkeypatch, case):
-    tree = control_map("desktop3 micline1", pad=True, gains=(10, 47))
+@pytest.mark.parametrize("op", ["source", "pad"])
+def test_desktop3_cli_relay_checks_both_snapshots(client, monkeypatch, case, op):
+    pad = op == "pad"
+    keys = "micline1 micgain1 hpf1 phase1 micpad1" if pad else "micline1"
+    tree = control_map("desktop3 " + keys, pad=True, gains=(10, 47),
+                       sources=("Mic" if pad else "Line", "Line"))
     grant = tree["properties"]["PanelControls"]["value"]
-    assert client.twin.grants(grant) == (TOKEN, ["micline1"], 0, {})
-    assert "input 1 source" in client.twin.local_controls(grant)
+    assert client.twin.grants(grant) == (TOKEN, keys.split(), 0, {})
+    assert f"input 1 {op}" in client.twin.local_controls(grant)
 
     def root(device, talk):
         return {"properties": {"TalkbackOn": {"panel_readback": True, "value": talk}},
@@ -714,8 +720,11 @@ def test_desktop3_cli_source_checks_both_snapshots(client, monkeypatch, case):
 
     before = deepcopy(tree)
     after = deepcopy(tree)
-    after["properties"]["PanelControls"]["value"] = "b" * 32 + " desktop3 micline1"
-    first_input_and_monitor_fields(after)["IOType"]["value"] = "Mic"
+    after["properties"]["PanelControls"]["value"] = "b" * 32 + " desktop3 " + keys
+    fields = first_input_and_monitor_fields(after)
+    fields["IOType"]["value"] = "Mic"
+    if pad:
+        fields["Pad"]["value"] = False
     if case == "stale":
         before["properties"]["PanelControls"]["value"] = "b" * 32 + " desktop3 micline1"
     elif case == "alt":
@@ -725,7 +734,10 @@ def test_desktop3_cli_source_checks_both_snapshots(client, monkeypatch, case):
     elif case == "missing":
         del first_input_and_monitor_fields(tree)["HiZ"]["panel_readback"]
     elif case == "collateral":
-        first_input_and_monitor_fields(after)["Pad"]["value"] = False
+        if pad:
+            fields["LowCut"]["value"] = True
+        else:
+            fields["Pad"]["value"] = False
     elif case == "stale_after":
         after["properties"]["PanelControls"]["value"] = grant
     elif case == "wrong_after":
@@ -756,12 +768,13 @@ def test_desktop3_cli_source_checks_both_snapshots(client, monkeypatch, case):
     monkeypatch.setattr(client, "Conn", lambda *_: conn)
     monkeypatch.setattr(client, "accept_offer", accept)
     monkeypatch.setenv("XDG_RUNTIME_DIR", "/unused")
-    status = client.main(["--host", "127.0.0.1", "input", "1", "source", "mic"])
+    status = client.main(["--host", "127.0.0.1", "input", "1", op, "off" if pad else "mic"])
     assert status == (0 if case == "valid" else 1)
     if case in ("stale", "talk", "alt", "phantom", "missing"):
         assert not writes
     else:
-        assert writes == [f"{TOKEN} micline1 0"]
+        wire = "micpad1" if pad else "micline1"
+        assert writes == [f"{TOKEN} {wire} 0"]
 
 
 @pytest.mark.parametrize("extra", [

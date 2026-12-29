@@ -125,9 +125,12 @@ passed with MON selected. The [preamp edits option](../driver/twin-service/READM
 also enables MIC low cut and polarity. **Stereo link** becomes available
 when both rear LINE inputs have matching gains, pad, low cut and polarity,
 with phantom and Hi-Z off. Unlink the pair to edit each preamp again.
-The [driver notes](../driver/TWIN-MKII.md#mic-preamp-controls) distinguish
-hardware observations from software coverage. MIC PAD and source changes
-require separate driver permissions. These options default to off.
+The optional [guarded relay profile](../driver/twin-service/README.md#optional-guarded-preamp-relays)
+enables **MIC**, **LINE** and MIC **PAD** when both outputs are at minimum,
+MON is selected and muted, and the [input and clock conditions](../driver/TWIN-MKII.md#micline-selection)
+are satisfied. Other controls remain independent of relay availability.
+The CLI verified both relays on each input of one Twin MkII DUO. The
+corresponding Console buttons have been exercised with simulated hardware.
 48V, talkback and speaker selection follow the device.
 Changing a setting during a drag can cancel the edit.
 Console never repeats a stale command.

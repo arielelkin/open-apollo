@@ -47,12 +47,14 @@ struct Offer {
     // Stop painting the preview if the hardware moves to a third value.
     preview_from: Option<u8>,
     desktop3: bool,
+    // The guarded PAD, like MIC/LINE, requires an exact target readback.
+    parked_pad: bool,
 }
 
 impl Offer {
     fn physical_control(&self) -> bool {
         use PanelControl::*;
-        self.desktop3 && matches!(self.runtime,
+        self.desktop3 && !self.parked_pad && matches!(self.runtime,
             Some((Level | Mute | Headphones(_) | Dim | Mono | Gain(_) | LowCut(_) | Phase(_) | MicPad(_), _)))
     }
 }

@@ -335,7 +335,35 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                  "text Speakers / ALT Main"]
         if desktop:
             lines += ["notext Mixer ready", "notext Disconnect", "hits desktop- 0"]
-        if mic_gain:
+        relays = source_switch and mic_controls and preamp_edits
+        if relays:
+            line = dict(source.current, hp1_level_raw=0, hp1_level_tapered=0.,
+                        preamp_0_gain=47, preamp_1_gain=47,
+                        preamp_1_lowcut=False, preamp_1_phase=False)
+            source.applied = line.copy()
+            session.observer.refresh_panel()
+            write, writes = session.write, []
+
+            def record(change):
+                writes.append((change.operation, change.target))
+                write(change)
+
+            session.write = record
+            lines += ["await controls ready"]
+            for x in (0, 220):
+                # The MIC gain must survive losing both relay grants and
+                # recover them on the way back, without changing source.
+                lines += [
+                    f"click @{86+x},290", "await controls ready", f"fill @{86+x},290 97,227,181",
+                    f"wheel @{130+x},170 1", "await controls ready", "text 48 dB",
+                    f"click @{180+x},386", "controls idle", f"fill @{180+x},386 17,22,28",
+                    f"click @{176+x},290", "controls idle", f"fill @{176+x},290 17,22,28",
+                    f"wheel @{130+x},170 -1", "await controls ready",
+                    f"click @{180+x},386", "await controls ready", f"fill @{180+x},386 97,227,181",
+                    f"click @{180+x},386", "await controls ready", f"fill @{180+x},386 54,65,77",
+                    f"click @{176+x},290", "await controls ready", f"fill @{176+x},290 97,227,181",
+                ]
+        elif mic_gain:
             # Keep the physical encoder on MON. Hold the first simulated
             # readback until all eight motion events have been delivered.
             source.applied = dict(preamp_0_micline=False, preamp_0_gain=37)
@@ -711,7 +739,7 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                     assert source.current["hp1_level_raw"] == 92
                     source.applied = dict(source.current, hp1_level_raw=68, hp1_level_tapered=monitor_hw_to_tapered(68))
                     session.observer.refresh_panel()
-                if preamp_edits:
+                if preamp_edits and not relays:
                     await asyncio.wait_for(gui.stdout.readuntil(b"unlinked\n"), 10)
                     assert source.current == line
                     source.applied = dict(line, preamp_0_micline=False)
@@ -770,7 +798,12 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                     source.line_ceiling = (38, 10)
                     source.applied = dict(source.current, preamp_1_gain=10)
             assert await asyncio.wait_for(gui.wait(), 30) == 0
-            if mic_gain:
+            if relays:
+                assert source.current == line and not session.invalid
+                assert writes == [(op + n, value) for n in ("1", "2") for op, value in (
+                    ("micline", 0), ("micgain", 48), ("micgain", 47),
+                    ("micpad", 1), ("micpad", 0), ("micline", 1))]
+            elif mic_gain:
                 assert source.state == (0, True) and source.direct == "off" and not session.invalid
                 assert source.current["front_panel_focus"] == "monitor"
                 assert source.current["hp1_level_raw"] == 68
@@ -833,6 +866,10 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
 @unittest.skipUnless(sys.platform.startswith("linux") and CONSOLE and os.getuid() != 0,
                      "set OA_TEST_UACONSOLE to the built Linux Console as a desktop user")
 class MonitorConsole(unittest.TestCase):
+    def test_desktop_guarded_relays_follow_live_mic_gain(self):
+        asyncio.run(runtime_console(desktop=True, bench=False, managed=True, desktop3=True,
+                                    source_switch=True, mic_controls=True, preamp_edits=True))
+
     def test_desktop_live_gain_only_on_mic_with_monitor_selected(self):
         asyncio.run(runtime_console(desktop=True, bench=False, managed=True, desktop3=True, mic_gain=True))
 
