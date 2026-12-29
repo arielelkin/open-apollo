@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "channel.h"
+#include <cerrno>
+#include <climits>
 #include <cstddef>
 #include <charconv>
 #include <cstdio>
@@ -8,6 +10,7 @@
 #include <fcntl.h>
 #include <new>
 #include <poll.h>
+#include <string_view>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -29,14 +32,50 @@ uid_t peerUid() {
     auto parsed = std::from_chars(text, end, id);
     return parsed.ec == std::errc{} && parsed.ptr == end && id ? id : uid_t(-1);
 }
-int endpoint(bool server) {
+// Only the desktop client consults the locator, once per connection.
+// Keep the selected uid for both the socket address and SO_PEERCRED.
+const char* activeSession(uid_t& uid, char (&line)[64]) {
+    const char* runtime = std::getenv("XDG_RUNTIME_DIR");
+    if (!runtime || !*runtime)
+        return "default";
+    char path[PATH_MAX];
+    int n = std::snprintf(path, sizeof(path), "%s/open-apollo/1176.active", runtime);
+    if (*runtime != '/' || n <= 0 || size_t(n) >= sizeof(path))
+        return nullptr;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
+    if (fd < 0)
+        return errno == ENOENT ? "default" : nullptr;
+    struct stat s{};
+    bool valid = !fstat(fd, &s) && S_ISREG(s.st_mode) && (s.st_mode & 07777) == 0600 &&
+                 s.st_uid && s.st_uid == getuid() && s.st_size > 0 && s.st_size < off_t(sizeof(line));
+    ssize_t count = valid ? read(fd, line, sizeof(line)) : -1;
+    ::close(fd);
+    if (count <= 0 || count != s.st_size || line[count - 1] != '\n')
+        return nullptr;
+    char* end = line + count - 1;
+    *end = '\0';
+    auto parsed = std::from_chars(line, end, uid);
+    if (parsed.ec != std::errc{} || !uid || uid == uid_t(-1) || *parsed.ptr != ' ')
+        return nullptr;
+    const char* name = parsed.ptr + 1;
+    std::string_view session(name, end - name);
+    if (session.size() < 24)
+        return nullptr;
+    auto prefix = session.substr(0, session.size() - 24);
+    auto suffix = session.substr(prefix.size());
+    if ((prefix != "insert-" && prefix != "test-") ||
+        suffix.find_first_not_of("0123456789abcdef") != std::string_view::npos)
+        return nullptr;
+    return name;
+}
+
+int endpoint(bool server, uid_t uid, const char* name) {
     // Abstract socket. A separate name permits an isolated workstation
     // session without changing a host's normal plug-in search path.
-    const char* name = std::getenv("OPEN_APOLLO_1176_SESSION");
     sockaddr_un a{};
     a.sun_family = AF_UNIX;
     int n = std::snprintf(a.sun_path + 1, sizeof(a.sun_path) - 1, "oa.1176.1.%u.%s",
-                          server ? getuid() : peerUid(), name ? name : "default");
+                          uid, name ? name : "default");
     if (n <= 0 || size_t(n) >= sizeof(a.sun_path) - 1)
         return -1;
     int s = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -50,11 +89,11 @@ int endpoint(bool server) {
     ::close(s);
     return -1;
 }
-bool local(int s) {
+bool local(int s, uid_t uid) {
     ucred cred{};
     socklen_t len = sizeof(cred);
     return !getsockopt(s, SOL_SOCKET, SO_PEERCRED, &cred, &len) &&
-           len == sizeof(cred) && cred.uid == peerUid();
+           len == sizeof(cred) && cred.uid == uid;
 }
 
 bool transfer(int socket, int& fd, bool send) {
@@ -98,18 +137,29 @@ Channel* map(int fd) {
 }
 } // namespace
 
-int listenForProcessor() { return endpoint(true); }
+int listenForProcessor() {
+    return endpoint(true, getuid(), std::getenv("OPEN_APOLLO_1176_SESSION"));
+}
 
 bool Connection::connect() {
     close();
-    socket = endpoint(false);
+    uid_t uid = peerUid();
+    const char* name = std::getenv("OPEN_APOLLO_1176_SESSION");
+    char line[64];
+    if (!name && !std::getenv("OPEN_APOLLO_1176_PEER_UID")) {
+        name = activeSession(uid, line);
+        if (!name)
+            return false;
+    }
+    socket = endpoint(false, uid, name);
     pollfd ready{socket, POLLIN, 0};
     int fd = -1;
     struct stat s{};
-    if (socket >= 0 && local(socket) && poll(&ready, 1, 200) == 1 &&
+    if (socket >= 0 && local(socket, uid) && poll(&ready, 1, 200) == 1 &&
         transfer(socket, fd, false) && !fstat(fd, &s) &&
         s.st_size == sizeof(Channel) && fcntl(fd, F_GET_SEALS) == seals)
         audio = map(fd);
+    simulation = audio && name && !std::strncmp(name, "test-", 5);
     if (fd >= 0)
         ::close(fd);
     if (!audio)
@@ -121,7 +171,7 @@ bool Connection::offer(int listener) {
     int peer = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (peer < 0)
         return false;
-    if (audio || !local(peer)) {
+    if (audio || !local(peer, peerUid())) {
         ::close(peer);
         return false;
     }
@@ -153,5 +203,6 @@ void Connection::close() {
         ::close(socket);
     audio = nullptr;
     socket = -1;
+    simulation = false;
 }
 } // namespace oa

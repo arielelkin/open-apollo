@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 cmake_minimum_required(VERSION 3.25)
-project(OpenApollo1176 VERSION 0.1.0 LANGUAGES C CXX)
+project(OpenApollo1176 VERSION 0.2.0 LANGUAGES C CXX)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "The insert uses the Linux audio owner")

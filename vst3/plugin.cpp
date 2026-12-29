@@ -47,7 +47,8 @@ public:
         auto* activity = new StringListParameter(STR16("DSP"), status, nullptr,
                                                  ParameterInfo::kIsReadOnly | ParameterInfo::kIsList);
         for (auto* name : {STR16("Disconnected"), STR16("Buffering"), STR16("Connected"),
-                           STR16("Interrupted"), STR16("Realtime only"), STR16("48 kHz required")})
+                           STR16("Interrupted"), STR16("Realtime only"), STR16("48 kHz required"),
+                           STR16("Simulation")})
             activity->appendString(name);
         parameters.addParameter(activity);
         return kResultOk;
@@ -213,13 +214,14 @@ public:
             silent &= output[i] == 0.f;
         }
         data.outputs[0].silenceFlags = silent ? 1 : 0;
-        if (auto* dest = data.outputParameterChanges; dest && announced != insert.state()) {
+        Status shown = endpoint.simulation && insert.state() == live ? simulation : insert.state();
+        if (auto* dest = data.outputParameterChanges; dest && announced != shown) {
             int32 index = 0;
             const ParamID id = status;
             if (auto* queue = dest->addParameterData(id, index)) {
-                auto value = double(insert.state()) / (count - 1);
+                auto value = double(shown) / (count - 1);
                 if (queue->addPoint(0, value, index) == kResultOk)
-                    announced = insert.state();
+                    announced = shown;
             }
         }
         return kResultOk;
@@ -230,8 +232,8 @@ public:
 BEGIN_FACTORY_DEF("Open Apollo", "https://github.com/rolotrealanis98/open-apollo", "")
 DEF_CLASS2(INLINE_UID_FROM_FUID(oa::effectId), Steinberg::PClassInfo::kManyInstances,
            kVstAudioEffectClass, "Open Apollo 1176LN", 0, "Fx|Dynamics|Mono",
-           "0.1.0", kVstVersionString, oa::Processor::make)
+           "0.2.0", kVstVersionString, oa::Processor::make)
 DEF_CLASS2(INLINE_UID_FROM_FUID(oa::controllerId), Steinberg::PClassInfo::kManyInstances,
            kVstComponentControllerClass, "Open Apollo 1176LN Controller", 0, "",
-           "0.1.0", kVstVersionString, oa::Controls::make)
+           "0.2.0", kVstVersionString, oa::Controls::make)
 END_FACTORY

@@ -64,6 +64,7 @@ struct Channel {
 struct Connection {
     Channel* audio = nullptr;
     int socket = -1;
+    bool simulation = false;
     Connection() = default;
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;

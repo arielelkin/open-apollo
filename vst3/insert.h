@@ -15,7 +15,7 @@ struct Levels {
     bool bypass = false;
 };
 
-enum Status { disconnected, filling, live, interrupted, realtimeOnly, need48k, count };
+enum Status { disconnected, filling, live, interrupted, realtimeOnly, need48k, simulation, count };
 
 class Insert {
     struct Frame {

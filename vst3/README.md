@@ -78,9 +78,8 @@ disconnected. Do not route it back to the source. Avoid fast export.
 If the host requests offline processing at startup, the plug-in reports
 state 4 and produces no wet signal.
 
-Ardour 8.4 shows the **DSP** connection state as a number. The same
-readout applies to the software fixture, so a connection alone does
-not demonstrate hardware processing.
+Ardour 8.4 shows the **DSP** connection state as a number. A connection
+alone does not demonstrate hardware processing.
 
 | DSP | Meaning |
 |---|---|
@@ -90,6 +89,7 @@ not demonstrate hardware processing.
 | 3 | Interrupted |
 | 4 | Requires real-time playback |
 | 5 | Requires a 48 kHz session |
+| 6 | Simulation, connected to a test fixture |
 
 ## Build and test offline
 
@@ -145,7 +145,17 @@ needs clock synchronization or drift compensation.
 
 Only use the unprivileged Release worker under a supervisor with an
 isolated Virtual 1 lease, muted monitoring and verified teardown.
-Set a matching `OPEN_APOLLO_1176_SESSION` in worker and host. Each side
+For ordinary DAW launches, the supervisor can publish
+`$XDG_RUNTIME_DIR/open-apollo/1176.active` once the worker is ready.
+Use a regular file owned by the desktop user with permissions `0600`.
+Write the worker UID, one space, `insert-` followed by 24 lowercase
+hex digits matching the worker's session name, and a newline. Publish
+by atomic replacement and remove the same file on shutdown. A stale
+or malformed locator blocks connection. Test fixtures use `test-`.
+The plug-in consults the file on activation only.
+
+Alternatively, set a matching `OPEN_APOLLO_1176_SESSION` in worker and
+host. Explicit session or peer settings skip the locator. Each side
 expects its own UID unless `OPEN_APOLLO_1176_PEER_UID` names the other
 side's numeric UID. Keep stdin open as a control pipe, continuously
 drain stderr, and redirect stdout to a private binary file. It can contain

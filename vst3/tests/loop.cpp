@@ -7,6 +7,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <poll.h>
+#include <string>
+#include <sys/stat.h>
 #include <thread>
 
 using namespace oa;
@@ -17,6 +20,56 @@ constexpr float gain = 0.375f;
 static void check(bool result) {
     if (!result)
         std::abort();
+}
+
+static void discovery() {
+    if (!getuid())
+        return; // A root-owned locator is never valid.
+    char runtime[] = "/tmp/oa-1176-XXXXXX";
+    check(mkdtemp(runtime) && !setenv("XDG_RUNTIME_DIR", runtime, 1));
+    std::string dir = std::string(runtime) + "/open-apollo";
+    check(!mkdir(dir.c_str(), 0700));
+    std::string path = dir + "/1176.active";
+    char session[32];
+    std::snprintf(session, sizeof(session), "test-%024x", unsigned(getpid()));
+    check(!unsetenv("OPEN_APOLLO_1176_PEER_UID"));
+    check(!setenv("OPEN_APOLLO_1176_SESSION", session, 1));
+    int listener = listenForProcessor();
+    check(listener >= 0);
+    Connection client;
+    auto handshake = [&] {
+        Connection worker;
+        std::thread server([&] {
+            pollfd ready{listener, POLLIN, 0};
+            check(poll(&ready, 1, 1000) == 1 && worker.offer(listener));
+        });
+        check(client.connect() && client.simulation);
+        server.join();
+        worker.audio->run.store(42);
+        check(client.audio->run.load() == 42);
+        client.close();
+        check(!client.simulation);
+    };
+
+    FILE* file = std::fopen(path.c_str(), "w");
+    check(file && !fchmod(fileno(file), 0600));
+    check(std::fprintf(file, "%u %s", getuid(), session) > 0 && !std::fflush(file));
+    handshake(); // Explicit session ignores a malformed locator.
+    check(!unsetenv("OPEN_APOLLO_1176_SESSION"));
+    check(!client.connect()); // Missing newline.
+    check(std::fputc('\n', file) != EOF && !std::fclose(file));
+    check(!chmod(path.c_str(), 0644) && !client.connect());
+    check(!chmod(path.c_str(), 0600));
+    handshake(); // The same server is now discovered without overrides.
+    // A worker under our own UID still exists, but the locator selects a
+    // different owner. A client ignoring that field would reach our listener.
+    file = std::fopen(path.c_str(), "w");
+    check(file && std::fprintf(file, "%u %s\n", getuid() + 1, session) > 0 && !std::fclose(file));
+    check(!client.connect());
+    pollfd idle{listener, POLLIN, 0};
+    check(!poll(&idle, 1, 0));
+    close(listener);
+    check(!unlink(path.c_str()) && !rmdir(dir.c_str()) && !rmdir(runtime));
 }
 
 struct Cable {
@@ -78,6 +131,7 @@ static void roundtrip(unsigned lag) {
 
 int main(int argc, char** argv) {
     if (argc == 1) {
+        discovery();
         for (unsigned lag : {256, 2048, 2059, 3019, 4095, 6143, 6144})
             roundtrip(lag);
         for (auto lag : {Calibration::minLag, 2049u, fixtureLag, Calibration::maxLag}) {
