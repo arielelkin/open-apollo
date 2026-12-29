@@ -33,6 +33,45 @@ const AMBER: Rgba = Rgba::rgb8(255, 202, 109);
 const RED: Rgba = Rgba::rgb8(255, 123, 123);
 const MUTE_FILL: Rgba = Rgba::rgb8(194, 45, 62);
 
+/// Passive hover regions. These never enter pointer or keyboard hit testing.
+#[derive(Default)]
+pub(crate) struct Hints(Vec<(Rect, f32, &'static str)>);
+
+impl Hints {
+    fn add(&mut self, button: Rect, strip_x: f32, status: &str) {
+        let text = match status {
+            "mute-mon" => "Mute MON to switch",
+            "park-mon" => "Mute MON at minimum",
+            "lower-hp" => "Set HP to minimum",
+            "monitoring" => "Input monitoring is active",
+            "48v" => "Stored 48V is on",
+            "linked" => "Stereo link is active",
+            "hi-z" => "Hi-Z is connected",
+            "gain" => "Check preamp gain",
+            "effects" => "Check monitor switches",
+            "focus" => "Select MON on the Twin",
+            "peer-mic" => "Other input is on MIC",
+            "pad-on-line" => "PAD requires MIC",
+            "unavailable" => "Control unavailable",
+            _ => return,
+        };
+        self.0.push((button, strip_x, text));
+    }
+
+    pub fn at(&self, (x, y): (f32, f32)) -> Option<(f32, &'static str)> {
+        self.0.iter().find(|(r, ..)| r.contains(x, y)).map(|&(_, x, text)| (x, text))
+    }
+
+    pub fn draw(&self, cursor: (f32, f32), list: &mut rack::DrawList) {
+        let Some((x, text)) = self.at(cursor) else { return };
+        // The unused margin below this strip keeps meters and 48V visible.
+        list.push(rack::Draw::Text {
+            text: text.into(), rect: Rect::new(x - 14.0, 484.0, 206.0, 24.0),
+            style: Ui::plain_style("DejaVu Sans", 12.0, false, TEXT), align: Align::Center,
+        });
+    }
+}
+
 pub fn assets() -> Assets {
     // No installation is probed, even for headless frames.
     let resources = Resources { root: "/nonexistent/uaconsole-panel".into(), console_version: None };
@@ -157,7 +196,7 @@ fn switch(ui: &mut Ui, r: Rect, name: &str, state: Option<bool>, on: Rgba, Butto
 }
 
 fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
-             strip: &InputStrip, x: f32, focus: bool, meters: &mut Meters) {
+             strip: &InputStrip, x: f32, focus: bool, meters: &mut Meters, hints: &mut Hints) {
     let index = strip.index;
     let w = 178.0;
     ui.fill(Rect::new(x - 14.0, 78.0, w + 28.0, 406.0), CARD);
@@ -166,6 +205,7 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     label(ui, Rect::new(x, 92.0, w, 24.0), &title, 12.0, if focus { GREEN } else { DIM }, Align::Left);
     let flag = |path: &str| mixer.panel_flag(path);
     let source = mixer.panel_source(strip).unwrap_or_else(|| "—".into());
+    let status = mixer.panel_relay_status(index).filter(|_| !mixer.panel_change_pending());
     // Reserve the same rows across strips, even when a switch is absent.
     // Register the source before gain to preserve the keyboard tab order.
     let row = |j| Rect::new(x, 277.0 + 32.0 * j as f32, w, 27.0);
@@ -182,6 +222,9 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
                 let r = Rect::new(selector.x + dx, selector.y, half, selector.h);
                 let active = source == name;
                 let id = if active { Button::default() } else { target.clone() };
+                if !active && !id.available {
+                    if let Some(reason) = status { hints.add(r, x, reason); }
+                }
                 switch(ui, r, name, Some(active), GREEN, id);
             }
         } else {
@@ -218,6 +261,12 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         if mixer.panel_reports(&p.pad()) {
             let mic = source == "MIC";
             let pad = mic.then(|| Button::new(mixer, PanelControl::MicPad(index))).unwrap_or_default();
+            if !pad.available {
+                if let Some(reason) = status {
+                    hints.add(cell(1, 3), x, if mic { reason } else { "pad-on-line" });
+                }
+            }
+            // A stored MIC pad can still be set while LINE is active.
             switch(ui, cell(1, 3), if mic { "Pad" } else { "Mic pad" }, flag(&p.pad()), GREEN, pad);
         }
     }
@@ -236,13 +285,13 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
 }
 
 fn strips<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
-              panel: &PanelSurface, meters: &mut Meters) {
+              panel: &PanelSurface, meters: &mut Meters, hints: &mut Hints) {
     let selected = mixer.panel_selection();
     meters.begin(mixer.store().tree_revision(), std::time::Instant::now());
     let mut x = (layout(panel, mixer.desktop().is_some()).width - body_width(panel)) * 0.5;
     for strip in &panel.inputs {
         let active = selected == Some(strip.base.as_str());
-        input(ui, bars.as_deref_mut(), mixer, strip, x + 14.0, active, meters);
+        input(ui, bars.as_deref_mut(), mixer, strip, x + 14.0, active, meters, hints);
         x += INPUT_WIDTH;
     }
     outputs::draw(ui, bars, mixer, panel, x, selected, meters);
@@ -256,7 +305,7 @@ fn mark(ui: &mut Ui, x: f32, y: f32, scale: f32, color: Rgba) {
 }
 
 pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
-                panel: &PanelSurface, meters: &mut Meters) {
+                panel: &PanelSurface, meters: &mut Meters, hints: &mut Hints) {
     let session = mixer.desktop();
     let window = layout(panel, session.is_some());
     let width = window.width;
@@ -295,7 +344,7 @@ pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
               else if control.is_some() { "LIVE    /    SUPERVISED" } else { "LIVE    /    READ ONLY" },
               12.0, GREEN, Align::Right);
     }
-    strips(ui, bars, mixer, panel, meters);
+    strips(ui, bars, mixer, panel, meters, hints);
     if let Some(s) = session {
         desktop::confirmation(ui, s, width);
     } else if let Some(status) = control {
@@ -339,7 +388,7 @@ mod tests {
         strip.meters.push(MeterPaths::new(format!("{base}/meters/1")));
         let mut ui = Ui::new(&assets);
         let mut bars = Ui::new(&assets);
-        input(&mut ui, Some(&mut bars), &mixer, &strip, 42.0, false, &mut Meters::default());
+        input(&mut ui, Some(&mut bars), &mixer, &strip, 42.0, false, &mut Meters::default(), &mut Hints::default());
         // A missing source reading occupies the same row as MIC/LINE.
         let caption = |name: &str| ui.list.items.iter().find_map(|draw| match draw {
             Draw::Text { text, rect, .. } if rect.y >= 232.0 && text.starts_with(name) => Some(*rect),
@@ -405,7 +454,7 @@ mod tests {
             let panel = mixer.panel_surface();
             let width = layout(panel, true).size().0;
             let mut ui = Ui::new(&assets);
-            strips(&mut ui, None, &mixer, panel, &mut Meters::default());
+            strips(&mut ui, None, &mixer, panel, &mut Meters::default(), &mut Hints::default());
             assert!(ui.hits.is_empty());
             let mut titles = Vec::new();
             let mut knobs = Vec::new();
@@ -460,7 +509,7 @@ mod tests {
         }
         let mixer = EngineMixer::new(Store::from_snapshot(Snapshot::new(tree, Default::default())));
         let mut ui = Ui::new(&assets);
-        strips(&mut ui, None, &mixer, mixer.panel_surface(), &mut Meters::default());
+        strips(&mut ui, None, &mixer, mixer.panel_surface(), &mut Meters::default(), &mut Hints::default());
         assert!(ui.hits.is_empty());
         let caption = |name: &str| ui.list.items.iter().find_map(|draw| match draw {
             Draw::Text { text, rect, .. } if text.starts_with(name) => Some(*rect),

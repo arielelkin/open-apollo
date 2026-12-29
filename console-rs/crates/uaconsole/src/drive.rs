@@ -138,6 +138,9 @@ impl Driver {
         if let Some(panel) = crate::panel::observer(&*self.model) {
             if !panel.panel_live() { self.panel_keyboard.clear(); }
             self.panel_keyboard.draw(&self.frame.hits, &mut self.frame.list);
+            if !self.interaction.is_dragging() {
+                self.frame.panel_hints.draw(self.cursor, &mut self.frame.list);
+            }
         }
     }
 
@@ -294,6 +297,9 @@ impl Driver {
             let t = i as f32 / steps.max(1) as f32;
             self.cursor = (from.0 + (p.0 - from.0) * t, from.1 + (p.1 - from.1) * t);
             self.motion();
+        }
+        if self.frame.panel_hints.at(from) != self.frame.panel_hints.at(self.cursor) {
+            self.rebuild();
         }
     }
 

@@ -196,6 +196,18 @@ impl EngineMixer {
         Some(offer)
     }
 
+    /// Owner's per-input explanation for the panel. A status never grants
+    /// a control. Call panel_control for the current actionable hit.
+    pub fn panel_relay_status(&self, index: usize) -> Option<&str> {
+        if index > 1 || !self.panel_live() { return None; }
+        let prop = self.store.property(&format!("/devices/0/inputs/{index}/RelayStatus"))?;
+        if !prop.meta.readonly || prop.meta.ty.as_deref() != Some("string")
+            || prop.extra.get("panel_session")?.as_bool() != Some(true) {
+            return None;
+        }
+        prop.value.as_ref()?.as_str()
+    }
+
     /// Only the mixer can report these choices. Neither the preamp nor
     /// the actual DSP send alone identifies a muted monitor mix.
     pub fn panel_input_mix(&self, index: usize) -> Option<(bool, bool)> {

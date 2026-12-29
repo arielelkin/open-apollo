@@ -440,7 +440,7 @@ TOKEN = "a" * 32
 
 
 def control_map(grant, *, focus="monitor", hp=-96, mon=-96, mute=True, sources=("Line", "Line"),
-                linked=(False, False), pad=False, gains=(39., 39.)):
+                linked=(False, False), pad=False, gains=(39., 39.), relay_statuses=(None, None)):
     def fields(**values):
         return {key: {"panel_readback": True, "value": v} for key, v in values.items()}
 
@@ -453,6 +453,10 @@ def control_map(grant, *, focus="monitor", hp=-96, mon=-96, mute=True, sources=(
             "properties": fields(IOType=sources[i], Stereo=linked[i], DirectMonitor="off"),
             "children": {"preamps": {"children": {"0": {"properties": pre}}}},
         }
+        if relay_statuses[i] is not None:
+            inputs[str(i)]["properties"]["RelayStatus"] = {
+                "type": "string", "readonly": True, "panel_session": True, "value": relay_statuses[i],
+            }
     outputs = {"4": {"properties": fields(CRMonitorLevel=mon, Mute=mute, DimOn=False, MixToMono=False)},
                "8": {"properties": fields(CRMonitorLevel=hp)}}
     props = fields(FrontPanelFocus=focus, DirectMonitor="off", AltMonSelection=0,
@@ -463,14 +467,20 @@ def control_map(grant, *, focus="monitor", hp=-96, mon=-96, mute=True, sources=(
                                               "outputs": {"children": outputs}}}
 
 
-def control_command(client, monkeypatch, tree, command, result=None):
+def control_command(client, monkeypatch, tree, command, result=None, *, relay_before=None):
     """Run the CLI with both the observer and the private socket replaced."""
     requests, writes = [], []
 
     def replies(timeout, total):
         path = requests[-1].split()[1].split("?")[0]
+        data = tree if len(requests) == 1 else result
+        if path == "/":
+            if len(requests) == 2:
+                data = tree if relay_before is None else relay_before
+            data = {"properties": {"TalkbackOn": {"panel_readback": True, "value": False}},
+                    "children": {"devices": {"children": {"0": data}}}}
         yield {"path": path, "parameters": {"func_id": len(requests)},
-               "data": tree if len(requests) == 1 else result}
+               "data": data}
 
     conn = SimpleNamespace(sock=nullcontext(), send=requests.append, messages=replies)
     monkeypatch.setattr(client, "Conn", lambda *_: conn)
@@ -789,6 +799,116 @@ def test_desktop3_cli_relay_checks_both_snapshots(client, monkeypatch, case, op,
     else:
         wire = "micpad1" if pad else "micline1"
         assert writes == [f"{TOKEN} {wire} 0"]
+
+
+@pytest.mark.parametrize("focus,mon,gains,channel,op,target,peer,wire", [
+    ("headphone", -37.5, (65, 48), 1, "source", "mic", "Mic", "micline1 0"),
+    ("input1", 0, (48, 65), 2, "source", "line", "Mic", "micline2 1"),
+    ("input2", -95.5, (65, 48), 2, "pad", "on", "Mic", "micpad2 1"),
+    ("monitor", -96, (10, 47), 1, "pad", "on", "Line", "micpad1 1"),
+])
+def test_desktop3_cli_muted_relay_receipt(client, monkeypatch, focus, mon, gains, channel, op, target, peer, wire):
+    keys = f"micline{channel}"
+    if op == "pad":
+        keys += f" micgain{channel} hpf{channel} phase{channel} micpad{channel}"
+    grant = "desktop3 " + keys
+    sources = [peer, peer]
+    sources[channel - 1] = "Line" if target == "mic" else "Mic"
+    tree = control_map(grant, focus=focus, mon=mon, gains=gains, sources=sources,
+                       relay_statuses=("ready-muted", "ready-muted"))
+    after = deepcopy(tree)
+    after["properties"]["PanelControls"]["value"] = "b" * 32 + " " + grant
+    strip = after["children"]["inputs"]["children"][str(channel - 1)]
+    if op == "source":
+        strip["properties"]["IOType"]["value"] = target.capitalize()
+    else:
+        strip["children"]["preamps"]["children"]["0"]["properties"]["Pad"]["value"] = True
+    command = f"input {channel} {op} {target}"
+    status, writes, reads = control_command(client, monkeypatch, tree, command, after)
+    assert (status, writes, len(reads)) == (0, [f"{TOKEN} {wire}"], 3)
+    assert all("RelayStatus" in request for request in reads)
+
+    peer_props = after["children"]["inputs"]["children"][str(2 - channel)]["properties"]
+    for prop, changed in (
+            (first_input_and_monitor_fields(after)["CRMonitorLevel"], -39),
+            (peer_props["IOType"], "Line" if peer == "Mic" else "Mic"),
+            (peer_props["RelayStatus"], "ready-parked"),
+            (strip["properties"]["RelayStatus"], "unavailable"),
+    ):
+        old = prop["value"]
+        prop["value"] = changed
+        assert control_command(client, monkeypatch, tree, command, after)[:2] == (1, [f"{TOKEN} {wire}"])
+        prop["value"] = old
+
+    before = deepcopy(tree)
+    before["children"]["inputs"]["children"]["0"]["properties"]["RelayStatus"]["value"] = "ready-parked"
+    assert control_command(client, monkeypatch, tree, command, after, relay_before=before)[:2] == (1, [])
+
+
+@pytest.mark.parametrize("peer_status,metadata", [
+    (None, {}),
+    ("ready-parked", {}),
+    ("unavailable", {}),
+    ("unknown", {}),
+    ("ready-muted", {"panel_session": False}),
+    ("ready-muted", {"readonly": False}),
+    ("ready-muted", {"type": "bool"}),
+])
+def test_desktop3_cli_relay_needs_both_readiness_properties(client, monkeypatch, peer_status, metadata):
+    tree = control_map("desktop3 micline1", mon=-42, relay_statuses=("ready-muted", peer_status))
+    if peer_status is not None:
+        tree["children"]["inputs"]["children"]["1"]["properties"]["RelayStatus"].update(metadata)
+    status, writes, reads = control_command(client, monkeypatch, tree, "input 1 source mic")
+    assert (status, writes, len(reads)) == (1, [], 1)
+
+
+@pytest.mark.parametrize("changes", [
+    dict(mute=False), dict(hp=-95.5), dict(mon=-42.25), dict(focus="input3"),
+    dict(linked=(True, True)), dict(gains=(65, 66)), dict(sources=("Line", "unknown")),
+])
+def test_desktop3_cli_muted_relay_checks_physical_readback(client, monkeypatch, changes):
+    settings = dict(focus="headphone", mon=-42, gains=(65, 65), sources=("Line", "Mic"))
+    tree = control_map("desktop3 micline1", relay_statuses=("ready-muted", "ready-muted"),
+                       **(settings | changes))
+    assert control_command(client, monkeypatch, tree, "input 1 source mic")[:2] == (1, [])
+
+
+@pytest.mark.parametrize("command,grant,source,reason,detail", [
+    ("pad on", "micline1 gain1 hpf1 phase1", "Line", "ready-muted", "PAD requires MIC"),
+    ("source line", "mute", "Mic", "mute-mon", "Mute MON"),
+    ("source line", "mute", "Mic", "lower-hp", "Set HP to minimum"),
+    ("pad on", "micgain1", "Mic", "48v", "Stored 48V is on"),
+    ("pad on", "micgain1", "Mic", "ready-muted", "pad unavailable"),
+    ("source line", "mute", "Mic", "ready-muted", "source unavailable"),
+])
+def test_desktop3_cli_relay_unavailable_reason(client, monkeypatch, capsys, command, grant, source, reason, detail):
+    tree = control_map("desktop3 " + grant, sources=(source, "Line"),
+                       relay_statuses=(reason, reason))
+    assert control_command(client, monkeypatch, tree, "input 1 " + command)[:2] == (1, [])
+    assert detail in capsys.readouterr().err
+
+
+def test_desktop3_cli_parked_relay_accepts_normal_peer_status_change(client, monkeypatch):
+    tree = control_map("desktop3 micline1 micline2", relay_statuses=("ready-parked", "ready-parked"))
+    after = control_map("desktop3 micline1", sources=("Mic", "Line"),
+                        relay_statuses=("ready-parked", "peer-mic"))
+    after["properties"]["PanelControls"]["value"] = "b" * 32 + " desktop3 micline1"
+    status, writes, reads = control_command(client, monkeypatch, tree, "input 1 source mic", after)
+    assert (status, writes, len(reads)) == (0, [f"{TOKEN} micline1 0"], 3)
+
+
+def test_panel_displays_only_tagged_twin_relay_status(client):
+    tree = control_map("desktop3 mute", relay_statuses=("mute-mon", "mute-mon"))
+    inputs = tree["children"]["inputs"]["children"]
+    inputs["1"]["properties"]["RelayStatus"]["panel_session"] = False
+    rows = list(client.panel_paths(tree))
+    statuses = [path for _, _, paths in rows for path in paths if path.endswith("/RelayStatus/value")]
+    assert statuses == ["/devices/0/inputs/0/RelayStatus/value"]
+    status = statuses[0]
+    row = [("/devices/0/inputs/0", "Analog 1", [status])]
+    assert "  MIC/LINE  Mute MON" in client.meter_lines(row, {status: "mute-mon"})
+    assert "  MIC/LINE ready" in client.meter_lines(row, {status: "ready-muted"})
+    assert not any("MIC/LINE" in line for line in client.meter_lines(row, {status: "unavailable"}))
 
 
 @pytest.mark.parametrize("extra", [

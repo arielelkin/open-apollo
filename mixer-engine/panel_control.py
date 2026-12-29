@@ -94,26 +94,48 @@ def valid_focus(values):
         focus == "unset" and type(selected) is int and selected in (0, 1))
 
 
-def _desktop_sources(values):
-    """A relay can only move with both outputs parked and the other input on LINE."""
+def _combined_relays(values):
+    # Older combined drivers advertise the selector extension only after
+    # the runtime starts. Neither profile permits legacy standalone PAD.
+    return values.get("relay_muted") is True or values.get("relay_preamp_focus") is True
+
+
+def _relay_status(values, i):
+    """First obstacle to moving this source, after desktop/profile checks."""
+    muted = values.get("relay_muted") is True
+    pair = connections(values)
+    if values.get("relay_invalid") or any(type(line) is not bool for line, _ in pair):
+        return "unavailable"
+    # Report input blockers first. On older profiles the MIC pad is
+    # independent of MON and changing an output cannot clear these.
+    if any(values[f"preamp_{j}_48v"] is not False for j in range(2)):
+        return "48v"
+    if any(link is not False for _, link in pair):
+        return "linked"
+    if values["preamp_0_hiz"] is not False:
+        return "hi-z"
+    if values.get("relay_invalid_gain") or any(values.get(f"preamp_{j}_invalid_mic_gain") for j in range(2)):
+        return "gain"
+    for j in range(2):
+        gain = values[f"preamp_{j}_gain"]
+        if type(gain) is not int or not 10 <= gain <= (65 if muted else 47):
+            return "gain"
+    if values["monitor_mute"] is not True or (not muted and values["monitor_level_raw"] != 0):
+        return "mute-mon" if muted else "park-mon"
+    if values["hp1_level_raw"] != 0:
+        return "lower-hp"
+    if values["direct_monitor"] != "off":
+        return "monitoring"
+    if (values["monitor_dim"] is not False or values["monitor_mono"] is not False
+            or type(values["altmon_selection"]) is not int or values["altmon_selection"] != 0
+            or values["talkback_active"] is not False):
+        return "effects"
+    if muted:
+        return "ready-muted"
     focus = values["front_panel_focus"]
     if focus != "monitor" and not (focus == "unset" and values.get("relay_preamp_focus") is True):
-        return ()
-    if (values["monitor_mute"] is not True
-            or values["monitor_level_raw"] != 0 or values["hp1_level_raw"] != 0
-            or values["monitor_dim"] is not False or values["monitor_mono"] is not False
-            or type(values["altmon_selection"]) is not int or values["altmon_selection"] != 0
-            or values["talkback_active"] is not False
-            or values["direct_monitor"] != "off" or values["preamp_0_hiz"] is not False):
-        return ()
-    for i in range(2):
-        p = f"preamp_{i}_"
-        gain = values[p + "gain"]
-        if (values[p + "link"] is not False or values[p + "48v"] is not False
-                or type(values[p + "micline"]) is not bool
-                or type(gain) is not int or not 10 <= gain <= 47):
-            return ()
-    return tuple(key for i, key in enumerate(SOURCE_KEYS) if values[f"preamp_{1-i}_micline"])
+        return "focus"
+    return "ready-parked" if pair[1-i][0] else "peer-mic"
 
 
 def _desktop_preamp(values, i, mic):
@@ -151,8 +173,13 @@ def desktop_options(values, *, source_switch=False, mic_controls=False, mic_gain
         if type(level) is not int or not 0 <= level <= 192:
             return ()
     options = ["level", "mute", "hp", "dim", "mono", "direct1", "direct2"]
-    sources = _desktop_sources(values) if source_switch is True else ()
     guarded = preamp_edits is True and source_switch is True
+    # Combined drivers must never fall back to independent legacy PAD.
+    combined = guarded and mic_controls is True and mic_gain is False
+    if values.get("relay_invalid") or (_combined_relays(values) and not combined):
+        source_switch = mic_controls = False
+    sources = tuple(key for i, key in enumerate(SOURCE_KEYS)
+                    if source_switch is True and _relay_status(values, i) in ("ready-muted", "ready-parked"))
     for i in range(2):
         mic = values[f"preamp_{i}_micline"] is False
         if not _desktop_preamp(values, i, mic):
@@ -280,9 +307,18 @@ class Change:
             return None
         if self.desktop3:
             full_mic = self.mic and not gain_only
-            options = desktop_options(values, source_switch=self.source_switch, preamp_edits=key == "link",
-                                      mic_controls=full_mic, mic_gain=gain_only)
-            if key not in options or (full_mic and f"micpad{key[-1]}" not in options):
+            # For a combined profile, source_switch already carries the
+            # combined opt-in. Gain, HPF and phase stay independent of PAD.
+            guarded = _combined_relays(values) or values.get("relay_invalid") is True
+            options = desktop_options(values, source_switch=self.source_switch,
+                                      preamp_edits=guarded or key == "link",
+                                      mic_controls=full_mic or (guarded and self.source_switch),
+                                      mic_gain=gain_only and not guarded)
+            if key not in options:
+                return None
+            if self.mic and key not in PREAMP_KEYS:
+                return None
+            if key in PREAMP_KEYS and values[f"preamp_{int(key[-1])-1}_micline"] == self.mic:
                 return None
         result = values.copy()
         if key in ("level", "hp"):
@@ -354,9 +390,11 @@ class PanelControls(LocalMonitor):
         # remains the independently observed DSP send, never a preference.
         if desktop:
             for base in observer.profile.inputs:
-                for name in MIX_FLAGS.values():
+                for name in (*MIX_FLAGS.values(), "RelayStatus"):
                     path = f"{base}/{name}"
-                    observer.state.add_runtime_property(path, dict(type="bool", value=False, readonly=True))
+                    prop = (dict(type="string", value="unavailable", readonly=True) if name == "RelayStatus"
+                            else dict(type="bool", value=False, readonly=True))
+                    observer.state.add_runtime_property(path, prop)
                     observer.state.get_prop_dict(path)["panel_session"] = True
 
     def accepts_route(self, direct, parked):
@@ -507,6 +545,16 @@ class PanelControls(LocalMonitor):
         # needs _options() to validate the confirmed bench input state.
         if self.generation < self._generation_floor:
             options = ()
+        if self.desktop3:
+            for i, base in enumerate(self.observer.profile.inputs):
+                status = "unavailable"
+                if options and self.source_switch and not self.closing:
+                    status = _relay_status(self.previous, i)
+                    if status.startswith("ready-") and SOURCE_KEYS[i] not in options:
+                        status = "unavailable"
+                path = base + "/RelayStatus"
+                if self.observer.state.get_value(path) != status:
+                    self.observer._push_to_clients(path, status)
         self.options = options
         self.nonce = secrets.token_hex(16) if options else ""
         # The policy tag belongs to the offer, never the command vocabulary.

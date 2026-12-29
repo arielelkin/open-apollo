@@ -47,8 +47,11 @@ def decode(text):
     result["front_panel_input"] = selected
     result["front_panel_focus"] = focus
     # Older builds only accept parked relay edits with MON selected.
-    rows = re.findall(r"^[ \t]*relay_focus\b.*$", text, re.M)
+    rows = re.findall(r"^[ \t]*relay_.*$", text, re.M | re.I)
     result["relay_preamp_focus"] = rows == ["relay_focus monitor input1 input2"]
+    result["relay_muted"] = rows == ["relay_mode muted"]
+    if rows and not (result["relay_preamp_focus"] or result["relay_muted"]):
+        result["relay_invalid"] = True
     for name, value in (("monitor", mon), ("hp1", hp)):
         if value > 192:
             raise ValueError("unverified output level")
@@ -72,7 +75,12 @@ def decode(text):
             rf"switches[ \t]+{i+1}", "pad ([01]) lowcut ([01]) phase ([01]) link ([01])")
         prefix = f"preamp_{i}_"
         result[prefix + "gain"] = gain
-        if samples and not line and not 1 <= ((gain_word >> (6 * i)) & 0x3f) <= 56:
+        code = (gain_word >> (6 * i)) & 0x3f
+        # The muted profile requires raw evidence even on LINE. Keep only
+        # invalidity so a valid gain change needs no derived target fields.
+        if result["relay_muted"] and (not 1 <= code <= 56 or gain != code + 9):
+            result["relay_invalid_gain"] = True
+        if samples and not line and not 1 <= code <= 56:
             result[prefix + "invalid_mic_gain"] = True
         for key, value in (("micline", line), ("48v", phantom), ("pad", pad),
                            ("lowcut", lowcut), ("phase", phase), ("link", link)):

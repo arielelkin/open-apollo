@@ -192,6 +192,8 @@ def panel_paths(tree, meters=False, *, root=None):
                 if observer:
                     paths += [f"{base}/{key}/value" for key in ("InputMonitoring", "MonitorMute")
                               if props.get(key, {}).get("panel_session") is True]
+                if is_twin and twin.relay_status(props) is not None:
+                    paths.append(f"{base}/RelayStatus/value")
                 paths += [f"{base}/preamps/0/{key}/value" for key in
                           ("Gain", "48V", "Pad", "LowCut", "Phase", "HiZ") if reported(pre, key)]
             else:
@@ -295,6 +297,11 @@ def meter_lines(rows, values, *, stored_mic=False, width=None):
         if "AltMonSelection" in controls:
             detail.append("ALT=" + label(controls["AltMonSelection"]))
         yield (f"{title:<18} " + " ".join(detail)).rstrip()
+        status = controls.get("RelayStatus")
+        if status in twin.RELAY_READY:
+            yield "  MIC/LINE ready"
+        elif isinstance(status, str) and status != "unavailable" and status in twin.RELAY_BLOCKERS:
+            yield "  MIC/LINE  " + twin.RELAY_BLOCKERS[status]
         # The Twin observer reports stored MIC flags. On the full mixer
         # a LINE Pad property can instead represent a reference level.
         mic = "Mic " if stored_mic and source != "Mic" else ""
@@ -324,7 +331,8 @@ def cmd_panel(conn: Conn, args) -> int:
     meters = getattr(args, "meters", False)
     fields = ("PanelReadOnly,DeviceOnline,DeviceTypeID,Name,IOType,Gain,48V,Pad,LowCut,Phase,HiZ,CRMonitorLevel,Mute,"
               "DimOn,MixToMono,MeterLevel,Stereo,SelectedOnFront,AltMonSelection,DirectMonitor,"
-              "InputMonitoring,MonitorMute,DirectMonitorAvailable,FrontPanelFocus,PanelControls,PanelMonitorOffer")
+              "InputMonitoring,MonitorMute,RelayStatus,DirectMonitorAvailable,FrontPanelFocus,PanelControls,"
+              "PanelMonitorOffer")
     if meters:
         fields += ",MeterPeakLevel,MeterClip,Clip"
     # TalkbackOn lives at the root and must have its own readback marker.

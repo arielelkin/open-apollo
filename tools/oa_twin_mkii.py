@@ -14,7 +14,7 @@ DESKTOP_ENDPOINTS = {
 BACKEND = "twin-mkii-v1"
 CONTROL_FIELDS = ("DeviceTypeID,PanelMonitorOffer,PanelControls,FrontPanelFocus,AltMonSelection,"
                   "CRMonitorLevel,Mute,DimOn,MixToMono,Gain,LowCut,Phase,DirectMonitor,"
-                  "InputMonitoring,MonitorMute,IOType,Stereo,48V,Pad,HiZ")
+                  "InputMonitoring,MonitorMute,RelayStatus,IOType,Stereo,48V,Pad,HiZ")
 
 
 def is_twin(props):
@@ -66,6 +66,23 @@ INPUTS = {"direct": "DirectMonitor", "gain": "preamps/0/Gain", "hpf": "preamps/0
           "phase": "preamps/0/Phase", "source": "IOType", "pad": "preamps/0/Pad", "link": "Stereo"}
 MIX = {"monitor": "InputMonitoring", "mute": "MonitorMute"}
 PAIR = ("/devices/0/inputs/0", "/devices/0/inputs/1")
+PARKED_RELAY_FOCUSES = ("monitor", "input1", "input2")
+FOCUSES = PARKED_RELAY_FOCUSES + ("headphone",)
+RELAY_READY = ("ready-muted", "ready-parked")
+RELAY_BLOCKERS = {
+    "mute-mon": "Mute MON",
+    "park-mon": "Mute MON and set its level to minimum",
+    "lower-hp": "Set HP to minimum",
+    "monitoring": "Turn off both input monitor sends",
+    "48v": "Stored 48V is on",
+    "linked": "Unlink the inputs",
+    "hi-z": "Hi-Z is connected",
+    "gain": "Check both input gains",
+    "effects": "Turn off DIM, MONO, ALT and talkback",
+    "focus": "Check the Twin's front-panel selector",
+    "peer-mic": "Set the other input to LINE",
+    "unavailable": "Relay control unavailable. Check the Twin's front panel",
+}
 
 
 def input_key(op, channel):
@@ -166,7 +183,20 @@ def readback(tree, path):
     return prop["value"]
 
 
-def check_panel_route(tree, layout, op, channel, line_max, focus, names):
+def relay_status(props):
+    prop = props.get("RelayStatus", {})
+    value = prop.get("value")
+    if (prop.get("readonly") is True and prop.get("panel_session") is True and prop.get("type") == "string"
+            and isinstance(value, str) and (value in RELAY_READY or value in RELAY_BLOCKERS)):
+        return value
+    return None
+
+
+def valid_db(level):
+    return type(level) in (int, float) and -96 <= level <= 0 and (2 * float(level)).is_integer()
+
+
+def check_panel_route(tree, layout, op, channel, line_max, focus, names, *, muted_relay=False):
     """Require the corresponding physical setup as well as a session grant."""
     mon = layout.monitor
     level = readback(tree, mon + "/CRMonitorLevel")
@@ -185,32 +215,36 @@ def check_panel_route(tree, layout, op, channel, line_max, focus, names):
     if (line_max or (op != "hp" and not bench_line)) and readback(
             tree, layout.headphones + "/CRMonitorLevel") != -96:
         raise ValueError("input changes require headphones at minimum")
-    if not (parked or hp_live):
+    if not (parked or hp_live or (muted_relay and mute is True and valid_db(level))):
         if op == "hp":
             raise ValueError("HP needs MON muted at minimum or stereo playback through -28 dB")
-        raise ValueError("input changes require MON muted at minimum")
+        raise ValueError("Mute MON" if muted_relay else "input changes require MON muted at minimum")
     if ((not bench_line and (readback(tree, mon + "/DimOn") is not False
                              or readback(tree, mon + "/MixToMono") is not False))
             or readback(tree, "/devices/0/DirectMonitor") != "off"
             or readback(tree, PAIR[0] + "/preamps/0/HiZ") is not False):
         raise ValueError("check MON effects, direct monitoring and Hi-Z")
 
+    max_gain = 65 if muted_relay else 47
     links, settings = [], []
     for n, base in enumerate(PAIR, 1):
         pre = base + "/preamps/0/"
         if readback(tree, base + "/DirectMonitor") != "off" or readback(tree, pre + "48V") is not False:
             raise ValueError("direct monitoring and 48V must be off on both inputs")
         source = readback(tree, base + "/IOType")
-        if n == channel and (op == "pad" or mic_gain):
+        if muted_relay:
+            if source not in ("Mic", "Line"):
+                raise ValueError(f"input {n} source unavailable")
+        elif n == channel and (op == "pad" or mic_gain):
             if source != "Mic":
-                raise ValueError("expected a MIC input")
+                raise ValueError("PAD requires MIC" if op == "pad" else "expected a MIC input")
         elif not (n == channel and op == "source") and source != "Line":
             raise ValueError(f"input {n} must be LINE")
         links.append(readback(tree, base + "/Stereo"))
         gain = readback(tree, pre + "Gain")
         switches = {k: readback(tree, pre + k) for k in ("Pad", "LowCut", "Phase")}
         allow_zero = (op == "hp" and not line_max) or (bench_line and (op != "gain" or n != channel))
-        if (type(gain) not in (int, float) or not (10 <= gain <= 47 or (allow_zero and gain == 0))
+        if (type(gain) not in (int, float) or not (10 <= gain <= max_gain or (allow_zero and gain == 0))
                 or int(gain) != gain or any(type(v) is not bool for v in switches.values())):
             raise ValueError("check gain and input switch readings")
         if line_max and gain > line_max[n]:
@@ -226,14 +260,39 @@ def check_panel_route(tree, layout, op, channel, line_max, focus, names):
     return settings
 
 
-def desktop_source_state(tree, layout, channel):
-    """Validate the relay conditions and retain the selector and input settings."""
+class DesktopRelayState(NamedTuple):
+    focus: str
+    source: str
+    peer_source: str
+    monitor_level: float
+    settings: list
+    status: str | None
+    muted_relay: bool
+
+
+def desktop_source_state(tree, layout, channel, *, pad):
+    """Validate the relay conditions and retain the readings used for confirmation."""
+    inputs = tree["children"]["inputs"]["children"]
+    statuses = tuple(relay_status(inputs[index]["properties"]) for index in ("0", "1"))
+    status = statuses[channel - 1]
+    if status in RELAY_BLOCKERS:
+        raise ValueError(RELAY_BLOCKERS[status])
+    muted_relay = statuses == ("ready-muted", "ready-muted")
     focus = readback(tree, "/devices/0/FrontPanelFocus")
     alt = readback(tree, "/devices/0/AltMonSelection")
-    if focus not in ("monitor", "input1", "input2") or type(alt) is not int or alt != 0:
-        raise ValueError("select MON or either preamp with ALT off for a relay change")
-    settings = check_panel_route(tree, layout, "source", channel, {}, focus, ())
-    return focus, readback(tree, PAIR[channel - 1] + "/IOType"), settings
+    if type(alt) is not int or alt != 0:
+        raise ValueError("Turn off ALT for a relay change")
+    if focus not in FOCUSES:
+        raise ValueError("unknown physical focus")
+    if not muted_relay and focus not in PARKED_RELAY_FOCUSES:
+        raise ValueError("select MON or either preamp for a relay change")
+    source = readback(tree, PAIR[channel - 1] + "/IOType")
+    if pad and source != "Mic":
+        raise ValueError("PAD requires MIC")
+    settings = check_panel_route(tree, layout, "source", channel, {}, focus, (), muted_relay=muted_relay)
+    peer_source = readback(tree, PAIR[2 - channel] + "/IOType")
+    level = readback(tree, layout.monitor + "/CRMonitorLevel")
+    return DesktopRelayState(focus, source, peer_source, level, settings, status, muted_relay)
 
 
 def desktop_snapshot(conn, args, tag, *, layout, source):
@@ -329,7 +388,7 @@ def panel_target(tree, layout, args, hp_max=0, line_max=None, names=(), desktop3
         return input_key(op, args.input), int(expected[op]), "/devices/0", expected
     mon = layout.monitor
     level = readback(tree, mon + "/CRMonitorLevel")
-    if type(level) not in (int, float) or not -96 <= level <= 0 or not (2 * float(level)).is_integer():
+    if not valid_db(level):
         raise ValueError("invalid MON level readback")
     if not desktop3 and level > -22 and op != "level" and not (op == "mute" and args.value == "on"):
         raise ValueError("above -22 dB, only lowering MON or muting is available")
@@ -337,9 +396,18 @@ def panel_target(tree, layout, args, hp_max=0, line_max=None, names=(), desktop3
         key = input_key(op, args.input)
         if desktop3 and op == "gain" and f"micgain{args.input}" in names:
             key = f"micgain{args.input}"
+        if op in ("source", "pad"):
+            input_props = tree["children"]["inputs"]["children"][str(args.input - 1)]["properties"]
+            source = input_props.get("IOType", {})
+            if op == "pad" and source.get("panel_readback") is True and source.get("value") == "Line":
+                raise ValueError("PAD requires MIC")
         # A missing MIC grant says nothing about the selected source.
         # Only check a relay or preamp's prerequisites if it is offered.
         if desktop3 and op != "direct" and key not in names:
+            if op in ("source", "pad"):
+                status = relay_status(input_props)
+                if status in RELAY_BLOCKERS:
+                    raise ValueError(RELAY_BLOCKERS[status])
             raise ValueError(f"input {args.input} {op} unavailable here. Check the Twin's front panel")
         path = PAIR[args.input - 1] + "/" + INPUTS[op]
     else:
@@ -348,14 +416,12 @@ def panel_target(tree, layout, args, hp_max=0, line_max=None, names=(), desktop3
 
     old = readback(tree, path)
     focus = readback(tree, "/devices/0/FrontPanelFocus")
-    if focus not in ("monitor", "headphone", "input1", "input2"):
+    if focus not in FOCUSES:
         raise ValueError("unknown physical focus")
     if desktop3 and key == "link":
         desktop_link_state(tree)
     if desktop3 and key in PREAMP_KEYS:
         check_desktop_preamp(tree, args.input, names)
-    if desktop3 and key in SOURCE_KEYS:
-        desktop_source_state(tree, layout, args.input)
     if not desktop3 and op == "direct":
         if (level != -96 or readback(tree, mon + "/Mute") is not True
                 or readback(tree, mon + "/DimOn") is not False or readback(tree, mon + "/MixToMono") is not False):
@@ -381,7 +447,7 @@ def panel_target(tree, layout, args, hp_max=0, line_max=None, names=(), desktop3
                 raise ValueError("maximum -22 dB, increase up to 6 dB")
             target = int(192 + 2 * expected)
             if op == "hp":
-                if not -96 <= old <= 0 or not (2 * float(old)).is_integer():
+                if not valid_db(old):
                     raise ValueError("invalid HP level readback")
                 if not desktop3 and expected > old and target > hp_max:
                     if not hp_max:
@@ -423,14 +489,15 @@ def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
         relay = source or guarded_pad
         args.allow_changed = (preamp and not relay) or (desktop3 and key in OUTPUTS)
         if relay:
+            desktop_source_state(tree, layout, args.input, pad=guarded_pad)
             before = desktop_snapshot(conn, args, 2, layout=layout, source=True)
             if before != tree:
                 raise ValueError("panel or source grant changed")
-            focus, original, settings = desktop_source_state(before, layout, args.input)
+            expected_relay = desktop_source_state(before, layout, args.input, pad=guarded_pad)
             if guarded_pad:
-                if original != "Mic":
-                    raise ValueError("expected a MIC input")
-                settings[args.input - 1]["Pad"] = expected
+                expected_relay.settings[args.input - 1]["Pad"] = expected
+            else:
+                expected_relay = expected_relay._replace(source=expected)
     except (ValueError, KeyError, TypeError, AttributeError) as error:
         print(f"No change sent ({error})", file=sys.stderr)
         return 1
@@ -449,9 +516,8 @@ def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
                     or updated.get("panel_socket") != prop.get("panel_socket")):
                 raise ValueError("missing fresh grant")
             if relay:
-                expected_source = "Mic" if guarded_pad else expected
-                confirmed = (desktop_source_state(after, layout, args.input)
-                             == (focus, expected_source, settings)
+                confirmed = (desktop_source_state(after, layout, args.input, pad=guarded_pad)
+                             == expected_relay
                              and (not guarded_pad or f"micgain{args.input}" in keys))
             elif link:
                 confirmed = desktop_link_state(after, unlinking=unlinking) is expected
@@ -545,12 +611,15 @@ def add_controls(sub):
                                      "On an unlinked LINE input, set gain (10 to 65 dB in whole dB), "
                                      "switch low cut (hpf) or invert polarity (phase). "
                                      "Legacy and bench sessions have additional limits. "
-                                     "Desktop MIC/LINE switching and guarded MIC PAD require a source "
-                                     "grant, MON muted at minimum, HP at minimum, sends, DIM, "
-                                     "MONO, ALT, talkback, Hi-Z, link and both stored 48V settings off, "
-                                     "both gains at 10 to 47 dB and the other input on LINE. Select MON. "
-                                     "The combined profile also accepts either PREAMP with a supporting "
-                                     "driver and owner. Leave the knob and buttons alone until confirmed. "
+                                     "Desktop MIC/LINE switching and guarded MIC PAD need a grant and "
+                                     "MON muted, HP at minimum, and both monitor sends, DIM, MONO, ALT, "
+                                     "talkback, Hi-Z, link and both stored 48V settings off. PAD requires MIC. "
+                                     "With relay status ready-muted on both inputs, each can use MIC or LINE "
+                                     "at 10 to 65 dB with any valid front-panel selection. Older profiles "
+                                     "also need MON at minimum, both gains at 10 to 47 dB and the other input "
+                                     "on LINE. Legacy sessions require MON selected, or either PREAMP when "
+                                     "the driver and owner offer it. Leave the knob and buttons alone until "
+                                     "confirmed. Gain carries over. Check live DAW returns before unmuting. "
                                      "Desktop MIC gain (10 to 65 dB) requires an unlinked MIC input with "
                                      "48V and Hi-Z off. Low cut and polarity may be granted with MIC gain "
                                      "independently of pad. Desktop link requires matched rear LINE inputs "

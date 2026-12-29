@@ -95,11 +95,19 @@ With [guarded preamp relays](../driver/twin-service/README.md#optional-guarded-p
 Console and the CLI share `input 1 source mic`, `input 1 pad on`,
 `input 1 pad off` and `input 1 source line`. Substitute `2` for input 2.
 Install matching versions of both clients, the owner and the driver.
-Both outputs must be at minimum with MON muted. The owner offers relay
-edits with either PREAMP selected only when the driver advertises this
-capability. Otherwise select MON. Leave the panel untouched until
-confirmation. See the
-[complete conditions](../driver/TWIN-MKII.md#micline-selection).
+Mute MON, lower HP to minimum and leave the panel untouched until
+confirmation. The [complete conditions](../driver/TWIN-MKII.md#micline-selection)
+depend on the driver. With `relay_mode muted`, MON may keep its level
+while muted. This extension has software coverage only.
+Gain carries over when changing source. Check the gain and any live DAW
+return before unmuting. A DAW can monitor the mic even with both direct
+sends off.
+
+For each input, the desktop owner publishes a read-only `RelayStatus`.
+Console shows the reason for an unavailable control on hover. The
+CLI exposes the same status in `panel --json`. Only a fresh offer
+permits a command. Both inputs must report `ready-muted` for the new
+limits. A missing status retains the earlier parked limits.
 The owner requires exact confirmation, including the other input.
 Never repeat an unconfirmed change. The driver's `mixer_state` can retain
 the first rejection in a `source failure` or `pad failure` row until removal.

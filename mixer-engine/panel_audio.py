@@ -180,10 +180,12 @@ def device_config(observer, card, h5=False, controls=None):
             flags[option] = {b"Y": True, b"N": False}.get(data.removesuffix(b"\n"))
             setattr(controls, option, flags[option] is True)
         combined = controls.preamp_edits and controls.source_switch and controls.mic_controls
-        # A driver advertising PREAMP relay selection is never a legacy
+        # A driver advertising a combined relay profile is never a legacy
         # standalone PAD owner, even if a parameter is missing.
         if (None in flags.values() or (controls.preamp_edits and len(flags) != 4)
-                or (observer.last_panel.get("relay_preamp_focus") and not combined)):
+                or observer.last_panel.get("relay_invalid")
+                or (not combined and (observer.last_panel.get("relay_preamp_focus")
+                                      or observer.last_panel.get("relay_muted")))):
             controls.source_switch = controls.mic_controls = False
         elif combined:
             # A converted session has two rate acknowledgments even when

@@ -647,3 +647,33 @@ def test_twin_reports_only_physical_meter_lanes(source, tmp_path):
         prop = state.get_prop_dict(p)
         assert prop is None or (not prop.get("panel_readback") and prop["value"] is None)
     assert len([p for p in observer.panel_meters if p.endswith("/MeterLevel")]) == 4
+
+
+def test_muted_relay_marker_requires_unambiguous_raw_gains_on_both_sources():
+    from panel_control import desktop_options, PAD_KEYS, SOURCE_KEYS
+
+    text = TEXT.replace("phantom 1", "phantom 0").replace("mono 1", "mono 0").replace("raw 44", "raw 0")
+    text = text.replace("gain 38", "gain 65").replace("gain 39", "gain 65")
+    text = text.replace("input 2 line 1", "input 2 line 0")
+    marker = "relay_mode muted\n"
+    sample = "panel sample_ns 1 words 00000000 00000000 00000e38 00000000\n"
+    flags = dict(source_switch=True, mic_controls=True, preamp_edits=True)
+
+    def relays(rows, **changes):
+        values = panel.decode(text + rows)[1]
+        options = desktop_options(values, **dict(flags, **changes))
+        return set(options).intersection(PAD_KEYS + SOURCE_KEYS)
+
+    assert relays(marker + sample) == {*SOURCE_KEYS, "micpad2"}
+    for rows in (marker * 2, " " + marker, marker.rstrip() + " extra\n",
+                 marker + "relay_focus monitor input1 input2\n", marker + " relay_mode ?\n"):
+        assert panel.decode(text + rows)[1]["relay_invalid"]
+        assert not relays(rows + sample)
+    for option in flags:
+        assert not relays(marker + sample, **{option: False})
+    for bad in ("", sample * 2, "panel sample_ns bad\n"):
+        assert not relays(marker + bad)
+    for i in range(2):
+        for code in (0, 55, *range(57, 64)):
+            word = (code << (6*i)) | (56 << (6*(1-i)))
+            assert not relays(marker + sample.replace("00000e38", f"{word:08x}"))

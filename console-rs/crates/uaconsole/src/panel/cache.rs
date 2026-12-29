@@ -175,6 +175,7 @@ mod tests {
             let panel_base = PanelBase::finish(&mut ui, Some(bars));
             let frame = Frame {
                 panel_base,
+                panel_hints: Default::default(),
                 list: ui.list,
                 layout: crate::panel::layout(&Default::default(), true),
                 hits: vec![],

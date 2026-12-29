@@ -352,6 +352,37 @@ def test_desktop3_guarded_preamp_relays():
 
 
 @unprivileged
+def test_desktop3_cli_changes_dual_mic_without_moving_outputs():
+    from hardware import monitor_hw_to_tapered
+
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=True, mic_controls=True,
+                           source_switch=True, preamp_edits=True) as (session, source, port):
+            held = dict(source.current, relay_muted=True, front_panel_focus="headphone",
+                        monitor_level_raw=94, monitor_level_tapered=monitor_hw_to_tapered(94),
+                        hp1_level_raw=0, hp1_level_tapered=0., preamp_0_gain=65)
+            source.applied = dict(held, monitor_mute=False)
+            session.observer.refresh_panel()
+            session.write = Mock(wraps=source.write)
+
+            async def edit(n, op, value):
+                return await cli(session, port, "--socket", session.path, str(n), op, value, verb="input")
+
+            code, out, err = await edit(1, "source", "mic")
+            assert code and "Mute MON" in err, (code, out, err)
+            session.write.assert_not_called()
+            source.applied = held.copy()
+            session.observer.refresh_panel()
+            for n, op, value in ((1, "source", "mic"), (2, "source", "mic"), (2, "pad", "on"),
+                                 (2, "pad", "off"), (1, "source", "line"), (2, "source", "line")):
+                result = await edit(n, op, value)
+                assert result[0] == 0, result
+            assert source.current == held and not session.invalid
+            assert session.write.call_count == 6
+    asyncio.run(run())
+
+
+@unprivileged
 def test_desktop3_unlink_accepts_independent_knob_turn_and_can_decline_a_stale_edit():
     async def run():
         async with running(runtime=True, managed=True, desktop3=True, preamp_edits=True) as (
@@ -1684,3 +1715,99 @@ def test_exit_during_pending_control():
         assert session.idle.is_set() and not session.path.exists()
 
     asyncio.run(run())
+
+
+def test_muted_relays_dual_mic_and_status(tmp_path):
+    from ua_mixer_daemon import PanelObserver
+
+    source = Panel()
+    observer = PanelObserver(source, 0, tmp_path)
+    session = control.PanelControls(observer, tmp_path / "monitor.sock", desktop=True, desktop3=True)
+    session.server = Mock()
+    session.source_switch = session.preamp_edits = session.mic_controls = True
+    permission = tmp_path / "line-controls"
+    permission.touch()
+    session.activate(Mock(), line_permission=permission)
+    paths = [base + "/RelayStatus" for base in observer.profile.inputs]
+    for path in paths:
+        prop = observer.state.get_prop_dict(path)
+        assert prop["type"] == "string" and prop["readonly"] and prop["panel_session"]
+
+    def sample(panel, first="ready-muted", second=None):
+        observer.last_panel = panel
+        session.route = panel["direct_monitor"]
+        session.sample(panel)
+        assert [observer.state.get_value(p) for p in paths] == [first, second or first]
+        for i, status in enumerate((first, second or first)):
+            ready = status.startswith("ready-")
+            assert (control.SOURCE_KEYS[i] in session.options) == ready
+            assert (control.PAD_KEYS[i] in session.options) == (ready and not panel[f"preamp_{i}_micline"])
+
+    base = dict(source.poll()[0], relay_muted=True, hp1_level_raw=0, monitor_level_raw=192,
+                monitor_mute=True, preamp_0_gain=10, preamp_1_gain=65, front_panel_focus="headphone")
+    panel = base
+    for op, value in (("micline1", 0), ("micline2", 0), ("micpad2", 1), ("micpad1", 1),
+                      ("micgain1", 65), ("micline1", 1), ("micline2", 1)):
+        sample(panel)
+        assert op in session.options
+        change = control.Change(op, value, source.generation, 1, desktop3=True,
+                                source_switch=True, mic=op in control.PREAMP_KEYS)
+        assert session.permitted(change)
+        if session._relay(op):
+            observer.last_panel = dict(panel, monitor_level_raw=191)
+            assert not session.permitted(change)
+            assert change.expected(dict(panel, monitor_mute=False)) is None
+            assert change.expected(dict(panel, hp1_level_raw=1)) is None
+        panel = change.expected(panel)
+        assert panel is not None
+    assert panel == dict(base, preamp_0_gain=65, preamp_0_pad=True, preamp_1_pad=True)
+    for focus in ("unset", "monitor", "headphone"):
+        for raw in (0, 1, 148, 192):
+            sample(dict(panel, front_panel_focus=focus, monitor_level_raw=raw))
+    mic = dict(panel, preamp_0_micline=False, preamp_1_micline=False)
+    for reason, changes in (
+            ("mute-mon", dict(monitor_mute=False, hp1_level_raw=1)),
+            ("lower-hp", dict(hp1_level_raw=1)), ("monitoring", dict(direct_monitor="input2")),
+            ("48v", dict(preamp_1_48v=True)), ("linked", dict(preamp_0_link=True)),
+            ("hi-z", dict(preamp_0_hiz=True)), ("gain", dict(preamp_0_gain=0)),
+            ("effects", dict(monitor_mono=True)), ("effects", dict(monitor_dim=True)),
+            ("effects", dict(altmon_selection=1)), ("effects", dict(talkback_active=True)),
+            ("unavailable", dict(relay_invalid=True)), ("unavailable", dict(monitor_level_raw=193))):
+        sample(dict(mic, **changes), reason)
+    blocked = dict(mic, monitor_mute=False)
+    sample(blocked, "mute-mon")
+    for key in ("micgain1", "micgain2", "hpf1", "phase1"):
+        assert key in session.options
+        change = control.Change(key, 10 if key.startswith("micgain") else 1, source.generation, 1,
+                                desktop3=True, source_switch=True, mic=True)
+        assert session.permitted(change)
+    session.source_switch = False
+    sample(mic, "unavailable")
+    session.source_switch = True
+    older = dict(base, relay_muted=False, preamp_1_gain=47, preamp_1_micline=False)
+    sample(older, "park-mon")
+    older.update(monitor_level_raw=0)
+    sample(older, "focus")
+    sample(dict(older, front_panel_focus="monitor"), "peer-mic", "ready-parked")
+    # A late combined marker cannot enable the old independent MIC PAD.
+    for marker, expected in (("relay_preamp_focus", ("peer-mic", "ready-parked")),
+                             ("relay_muted", ("ready-muted", "ready-muted"))):
+        marked = dict(older, front_panel_focus="monitor")
+        marked[marker] = True
+        standalone = control.desktop_options(marked, mic_controls=True, source_switch=True)
+        assert not set(standalone).intersection(control.SOURCE_KEYS + control.PAD_KEYS)
+        sample(marked, *expected)
+        pad = control.Change("micpad2", 1, source.generation, 1, desktop3=True, source_switch=True, mic=True)
+        assert pad.expected(marked) == dict(marked, preamp_1_pad=True)
+        assert pad.expected(dict(marked, monitor_mute=False)) is None
+    source.generation_floor = source.generation + 1
+    sample(mic, "unavailable")
+
+
+def test_standalone_pad_reports_input_blocker_before_output_parking():
+    state = dict(Panel().poll()[0], preamp_0_micline=False, monitor_mute=False)
+    options = dict(source_switch=True, mic_controls=True)
+    assert "micpad1" in control.desktop_options(state, **options)
+    state["preamp_0_48v"] = True
+    assert "micpad1" not in control.desktop_options(state, **options)
+    assert control._relay_status(state, 0) == "48v"

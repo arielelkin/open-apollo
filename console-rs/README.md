@@ -126,11 +126,13 @@ also enables MIC low cut and polarity. **Stereo link** becomes available
 when both rear LINE inputs have matching gains, pad, low cut and polarity,
 with phantom and Hi-Z off. Unlink the pair to edit each preamp again.
 The optional [guarded relay profile](../driver/twin-service/README.md#optional-guarded-preamp-relays)
-enables **MIC**, **LINE** and MIC **PAD** when both outputs are at minimum,
-MON is muted and the [input and clock conditions](../driver/TWIN-MKII.md#micline-selection)
-are satisfied. Select MON on older drivers. With a matching driver and
-owner you can leave PREAMP 1 or 2 selected while editing either strip.
-Leave the knob and buttons untouched until confirmation.
+enables **MIC**, **LINE** and MIC **PAD** when MON is muted, HP is at
+minimum and the [input and clock conditions](../driver/TWIN-MKII.md#micline-selection)
+are satisfied. Hover over a disabled button to see the reason. On LINE,
+**Mic pad** shows the stored MIC setting. The new `relay_mode muted`
+profile keeps the muted MON level and accepts either input on MIC with
+any valid selector. These changes have software coverage only. Older
+drivers require MON at minimum. Leave the panel still until confirmation.
 
 On one Twin MkII DUO at native 48 kHz, both clients switched each input
 to MIC, toggled PAD and restored LINE with MON selected. With PREAMP

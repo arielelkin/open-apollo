@@ -110,6 +110,7 @@ pub struct App {
     clicks: ClickTracker,
     cursor: (f64, f64),
     panel_cursor: CursorIcon,
+    panel_pointer_inside: bool,
     panel_keyboard: crate::panel::Keyboard,
     encoder_wheel: Wheel,
     panel_meters: crate::panel::Meters,
@@ -245,6 +246,7 @@ impl App {
             hidden_floating: None,
             cursor: (0.0, 0.0),
             panel_cursor: CursorIcon::Default,
+            panel_pointer_inside: false,
             panel_keyboard: Default::default(),
             encoder_wheel: Default::default(),
             panel_meters,
@@ -420,6 +422,9 @@ impl App {
                 self.cancel_panel_drag();
             }
             self.panel_keyboard.draw(&self.frame.hits, &mut self.frame.list);
+            if self.panel_pointer_inside && !self.interaction.is_dragging() {
+                self.frame.panel_hints.draw(self.cursor_pt(), &mut self.frame.list);
+            }
         }
         self.parts = if self.mixer.windowing.is_some() {
             let from = self.active.and_then(|i| self.popups.wins.get(i)).map(|w| w.id.clone());
@@ -745,6 +750,12 @@ impl App {
             return;
         }
         let last = std::mem::replace(&mut self.cursor, pos);
+        if matches!(self.source, ModelSource::Panel(..)) {
+            let hints = &self.frame.panel_hints;
+            let old = if self.panel_pointer_inside { hints.at(self.transform().to_logical(last)) } else { None };
+            self.panel_pointer_inside = true;
+            if old != hints.at(self.cursor_pt()) { self.changed(); }
+        }
         if self.panning {
             self.pan_by((pos.0 - last.0) as f32, (pos.1 - last.1) as f32);
             return;
@@ -1503,6 +1514,10 @@ impl App {
                 if std::env::var_os("UACONSOLE_DEBUG_WINDOWS").is_some() {
                     eprintln!("mixer window lost focus");
                 }
+                if self.panel_pointer_inside {
+                    self.panel_pointer_inside = false;
+                    self.changed();
+                }
                 // Only a menu that is open when focus goes closes (JUCE); windows report an
                 // initial unfocused state, which is not a change.
                 self.focus_check |= self.main_focused && self.mixer.menu.is_some();
@@ -1575,6 +1590,10 @@ impl App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer_moved((position.x, position.y))
+            }
+            WindowEvent::CursorLeft { .. } if self.panel_pointer_inside => {
+                self.panel_pointer_inside = false;
+                self.changed();
             }
             WindowEvent::MouseInput { state, button, .. } => match (button, state) {
                 (MouseButton::Left, ElementState::Pressed) => self.pointer_down(),

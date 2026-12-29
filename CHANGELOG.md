@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Console and the CLI explain why a Twin MkII MIC/LINE or PAD edit is
+  unavailable. With the new opt-in driver profile, users can mute MON
+  without losing its level and switch either unlinked input. HP must
+  stay at minimum. These additional states have software coverage only.
 - In the desktop mixer, hold ↑ or ↓ to adjust the selected input gain,
   monitor or headphone level. Switches still toggle once per press.
 - Plug-in mapper: the Eventide H910 Harmonizer maps, on the VSTPluginMain route with a host for the

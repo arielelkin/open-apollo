@@ -323,7 +323,7 @@ async def desktop(record, *, interrupted=False):
 
 async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                           source_switch=False, mic_controls=False, mic_gain=False, preamp_edits=False,
-                          preamp_focus=None):
+                          preamp_focus=None, retained_mon=None):
     """Use the same panel and local socket as a session owner, without hardware."""
     async with running(runtime=True, bench=bench, bench_inputs=bench, managed=managed,
                        desktop3=desktop3, source_switch=source_switch,
@@ -346,6 +346,11 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 # over the physical knob on either preamp.
                 line.update(front_panel_focus="unset", front_panel_input=preamp_focus,
                             relay_preamp_focus=True)
+            if retained_mon is not None:
+                # The physical selector is on HP and MON retains its listening level.
+                line.update(front_panel_focus="headphone", relay_muted=True,
+                            monitor_level_raw=retained_mon, monitor_level_tapered=monitor_hw_to_tapered(retained_mon),
+                            preamp_0_gain=65, preamp_1_gain=21)
             source.applied = line.copy()
             session.observer.refresh_panel()
             write, writes = session.write, []
@@ -356,7 +361,26 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
 
             session.write = record
             lines += ["await controls ready"]
-            for x in (0, 220):
+            if retained_mon is not None:
+                level = f"{(retained_mon - 192) / 2:.1f} dB"
+                lines += [
+                    "click @700,321", "await controls ready", f"monitor false false {level}",
+                    "move @86,290", "text Mute MON to switch", "click @86,290", "controls idle",
+                    "move @180,386", "text PAD requires MIC", "move @180,200", "notext PAD requires MIC",
+                    "click @700,321", "await controls ready", f"monitor true false {level}",
+                    "move @86,290", "notext Mute MON to switch",
+                    "click @86,290", "await controls ready", "fill @86,290 97,227,181",
+                    "click @306,290", "await controls ready", "fill @306,290 97,227,181",
+                    "click @180,386", "await controls ready", "fill @180,386 97,227,181",
+                    "click @176,290", "await controls ready", "fill @176,290 97,227,181",
+                    # Preserve the stored MIC pad while LINE is active, with no edit target.
+                    "move @180,386", "text PAD requires MIC", "fill @180,386 97,227,181",
+                    "click @180,386", "controls idle", "click @86,290", "await controls ready",
+                    "click @180,386", "await controls ready", "fill @180,386 54,65,77",
+                    "click @176,290", "await controls ready", "click @396,290", "await controls ready",
+                    f"monitor true false {level}",
+                ]
+            for x in ((0, 220) if retained_mon is None else ()):
                 # The MIC gain must survive losing both relay grants and
                 # recover them on the way back, without changing source.
                 lines += [
@@ -804,7 +828,12 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                     source.line_ceiling = (38, 10)
                     source.applied = dict(source.current, preamp_1_gain=10)
             assert await asyncio.wait_for(gui.wait(), 30) == 0
-            if relays:
+            if retained_mon is not None:
+                assert source.current == line and not session.invalid
+                assert writes == [("mute", 0), ("mute", 1), ("micline1", 0), ("micline2", 0),
+                                  ("micpad1", 1), ("micline1", 1), ("micline1", 0), ("micpad1", 0),
+                                  ("micline1", 1), ("micline2", 1)]
+            elif relays:
                 assert source.current == line and not session.invalid
                 assert writes == [(op + n, value) for n in ("1", "2") for op, value in (
                     ("micline", 0), ("micgain", 48), ("micgain", 47),
@@ -872,6 +901,13 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
 @unittest.skipUnless(sys.platform.startswith("linux") and CONSOLE and os.getuid() != 0,
                      "set OA_TEST_UACONSOLE to the built Linux Console as a desktop user")
 class MonitorConsole(unittest.TestCase):
+    def test_desktop_muted_relays_hints_and_dual_mic(self):
+        for raw in (94, 170):
+            with self.subTest(retained_mon=raw):
+                asyncio.run(runtime_console(desktop=True, bench=False, managed=True, desktop3=True,
+                                            source_switch=True, mic_controls=True, preamp_edits=True,
+                                            retained_mon=raw))
+
     def test_desktop_guarded_relays_follow_live_mic_gain(self):
         for selected in (None, 0, 1):
             with self.subTest(preamp_focus=selected):

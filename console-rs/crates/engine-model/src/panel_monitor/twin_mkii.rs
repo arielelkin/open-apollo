@@ -104,6 +104,15 @@ impl Grant<'_> {
         }
     }
 
+    fn guarded_relay(&self, kind: PanelControl) -> bool {
+        matches!(kind, MicLine(_)) || (matches!(kind, MicPad(_)) && self.parked_pad)
+    }
+
+    fn muted_relay<'a>(&self, kind: PanelControl, status: impl Fn(usize) -> Option<&'a str>) -> bool {
+        self.policy == Policy::Desktop && self.guarded_relay(kind)
+            && (0..2).all(|i| status(i) == Some("ready-muted"))
+    }
+
     fn allows_inputs(&self, inputs: [Input; 2], kind: PanelControl) -> bool {
         // MIC gain has the same source, gain range and link checks as MIC pad.
         inputs_allow(inputs, match kind {
@@ -297,6 +306,17 @@ fn inputs_allow([a, b]: [Input; 2], kind: PanelControl) -> bool {
     }
 }
 
+// Only the paired desktop status permits independent sources. A stored
+// PAD on a LINE input is dormant until that strip returns to MIC.
+fn muted_relay_inputs(inputs: [Input; 2], kind: PanelControl) -> bool {
+    if !inputs.iter().all(|i| !i.linked && (10..=65).contains(&i.gain)) { return false; }
+    match kind {
+        MicLine(0..=1) => true,
+        MicPad(i @ 0..=1) => !inputs[i].line,
+        _ => false,
+    }
+}
+
 // A physical turn after unlink can make the gains independent and
 // withdraw Link. Accept a fresh desktop grant without enabling a new edit.
 fn desktop_link_confirmed(inputs: [Input; 2], target: u8, used: &str, text: &str) -> bool {
@@ -382,7 +402,9 @@ impl PanelControl {
             Gain(i) => Input::gain(mixer.panel_number(&preamp(i)?.gain_db())?, 65),
             LowCut(i) => boolean(preamp(i)?.low_cut()),
             Phase(i) => boolean(preamp(i)?.phase()),
-            MicLine(i) => Some(u8::from(Input::read(mixer, i, 47)?.line)),
+            // Read the full range even during grant withdrawal. Dispatch
+            // separately validates both channels against the profile limit.
+            MicLine(i) => Some(u8::from(Input::read(mixer, i, 65)?.line)),
             MicPad(i) => boolean(preamp(i)?.pad()),
             Link => {
                 let a = Input::read(mixer, 0, 65)?;
@@ -543,11 +565,12 @@ impl EngineMixer {
         if client.pending.is_some() && grant.policy != Policy::Desktop { return None; }
         if client.consumed.as_ref().is_some_and(|(token, _)| token == grant.token) { return None; }
         let focus = self.panel_value("/devices/0/FrontPanelFocus")?.as_str()?;
-        // Desktop relays on PREAMP require an explicit offer from the owner.
-        // Keep the parked output checks below and MON-only bench controls.
         let bench = grant.policy == Policy::Bench;
-        let relay = matches!(kind, MicLine(_)) || grant.parked_pad;
-        if !valid_focus(focus, grant.policy, relay) { return None; }
+        let relay = grant.guarded_relay(kind);
+        // Only a matching desktop3 relay grant can use the owner's paired
+        // readiness. All older grants keep their focus and parking rules.
+        let muted_relay = grant.muted_relay(kind, |i| self.panel_relay_status(i));
+        if !valid_focus(focus, grant.policy, relay && !muted_relay) { return None; }
         let current = kind.value(self)?;
         if (grant.policy == Policy::Desktop && !relay) || matches!(kind, InputMonitoring(_) | InputMute(_)) {
             if let Gain(i) | LowCut(i) | Phase(i) | MicPad(i) = kind {
@@ -579,19 +602,23 @@ impl EngineMixer {
         {
             return None;
         }
-        let inputs = [Input::read(self, 0, 47)?, Input::read(self, 1, 47)?];
-        if !grant.allows_inputs(inputs, kind) { return None; }
+        let limit = if muted_relay { 65 } else { 47 };
+        let inputs = [Input::read(self, 0, limit)?, Input::read(self, 1, limit)?];
+        if muted_relay {
+            if !muted_relay_inputs(inputs, kind) { return None; }
+        } else if !grant.allows_inputs(inputs, kind) { return None; }
         let (raw, muted) = self.panel_mon()?;
         let parked = raw == 0 && muted;
         let active = Dim.value(self)? + Mono.value(self)?;
         let attenuate_only = kind == Level && (raw > 148 || active != 0 || (muted && !bench));
         let allowed = match kind {
-            _ if raw > 148 => !bench && (kind == Level || (kind == Mute && !muted)),
+            _ if raw > 148 && !muted_relay => !bench && (kind == Level || (kind == Mute && !muted)),
             Level => raw != 0 || !attenuate_only,
             Mute => active == 0 || !muted,
             Direct(_) => parked && active == 0
                 && grant.direct_allowed(text, self.desktop.is_some(), focus, current, HP.value(self)),
             _ if Direct(0).value(self)? != 0 || Direct(1).value(self)? != 0 => false,
+            _ if muted_relay => muted && active == 0 && HP.value(self)? == 0,
             Dim | Mono if !bench => live_effect_allowed((raw, muted), active, current),
             HP => active == 0 && hp_limit(current, grant.hp_max) != 0
                 && hp_position(bench, (raw, muted))
@@ -1249,6 +1276,54 @@ mod tests {
         for bad in [format!("{used} desktop3 gain1"), format!("{fresh} mute"),
                     format!("{fresh} desktop3 gain1 unknown")] {
             assert!(!desktop_link_confirmed([a, b], 0, used, &bad));
+        }
+    }
+
+    #[test]
+    fn muted_relays_need_both_statuses_and_a_matching_desktop_grant() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let ready = Some("ready-muted");
+        for i in [0, 1] {
+            let n = i + 1;
+            let keys = format!("micline{n} micgain{n} hpf{n} phase{n} micpad{n}");
+            let text = format!("{token} desktop3 {keys}");
+            for kind in [MicLine(i), MicPad(i), Gain(i), LowCut(i), Phase(i)] {
+                let grant = capability(&text, kind, true).unwrap();
+                assert_eq!(grant.muted_relay(kind, |_| ready), matches!(kind, MicLine(_) | MicPad(_)));
+                for bad in [None, Some("ready-parked"), Some("mute-mon"), Some("ready-muted ")] {
+                    for side in [0, 1] {
+                        assert!(!grant.muted_relay(kind, |j| if j == side { bad } else { ready }));
+                    }
+                }
+            }
+            assert!(capability(&text, MicLine(1 - i), true).is_none());
+            let legacy = text.replace("micgain", "gain");
+            let pad = capability(&legacy, MicPad(i), true).unwrap();
+            assert!(!pad.muted_relay(MicPad(i), |_| ready));
+            let bench = format!("{token} micline{n}");
+            assert!(!capability(&bench, MicLine(i), false).unwrap().muted_relay(MicLine(i), |_| ready));
+        }
+    }
+
+    #[test]
+    fn muted_relays_allow_independent_sources_but_only_edit_mic_pad() {
+        let mic = Input { line: false, linked: false, gain: 65, pad: true, low_cut: false, phase: false };
+        let line = Input { line: true, gain: 10, ..mic };
+        for a in [mic, line] {
+            for b in [mic, line] {
+                for i in [0, 1] {
+                    assert!(muted_relay_inputs([a, b], MicLine(i)));
+                    assert_eq!(muted_relay_inputs([a, b], MicPad(i)), ![a, b][i].line);
+                }
+            }
+        }
+        for bad in [Input { gain: 0, ..mic }, Input { gain: 9, ..mic },
+                    Input { gain: 66, ..mic }, Input { linked: true, ..mic }] {
+            for pair in [[mic, bad], [bad, mic], [bad, bad]] {
+                for kind in [MicLine(0), MicLine(1), MicPad(0), MicPad(1)] {
+                    assert!(!muted_relay_inputs(pair, kind));
+                }
+            }
         }
     }
 

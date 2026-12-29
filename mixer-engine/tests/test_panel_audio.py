@@ -899,6 +899,19 @@ def test_device_checks(tmp_path, monkeypatch):
         assert normal.preamp_edits and not normal.mic_gain
         assert normal.source_switch == normal.mic_controls == (data == native)
     clock.write_bytes(native)
+    observer.last_panel["relay_muted"] = True
+    assert audio.device_config(observer, 5, controls=normal) == config
+    assert normal.source_switch and normal.mic_controls
+    for bad in (b"N", b""):
+        options["preamp_edits"].write_bytes(bad)
+        assert audio.device_config(observer, 5, controls=normal) == config
+        assert not normal.source_switch and not normal.mic_controls
+    options["preamp_edits"].write_bytes(b"Y")
+    clock.write_bytes(converted)
+    assert audio.device_config(observer, 5, controls=normal) == config
+    assert not normal.source_switch and not normal.mic_controls
+    clock.write_bytes(native)
+    del observer.last_panel["relay_muted"]
     observer.last_panel["relay_preamp_focus"] = True
     assert audio.device_config(observer, 5, controls=normal) == config
     assert normal.source_switch and normal.mic_controls
