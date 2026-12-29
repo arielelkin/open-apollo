@@ -541,13 +541,14 @@ and Hi-Z must be absent. The driver uses the shared preamp encoder for
 both link bits. A linked pair offers unlink in place of separate preamp
 edits. The two monitor sends remain independent.
 
-On one Twin MkII DUO the bench session confirmed linking and unlinking at
-37 dB. Desktop-mode linking and the new combination of permissions have
-software coverage. See the [service option](twin-service/README.md#optional-preamp-edits).
+One Twin MkII DUO confirmed LINE link and unlink at 37 dB on the bench and
+22 dB in desktop mode. Linking can also move the physical input selector
+to input 1. See the [service option](twin-service/README.md#optional-preamp-edits).
 
 Stale requests rejected before publication require a new gesture.
-After publication, verification follows the commanded field. Turning
-an unrelated knob does not invalidate a matching write. Direct monitoring
+For independent controls, verification follows the commanded field. Turning
+an unrelated knob does not invalidate a matching write. The guarded relay
+operations below require the whole panel to settle. Direct monitoring
 still starts disabled and must be cleared before normal shutdown.
 The desktop playback path uses unity gain. The attended levels below
 describe earlier profiles and do not establish acoustic levels in mode 3.
@@ -568,19 +569,17 @@ output levels stayed fixed, and the CLI showed 37 dB. Both monitor sends
 were off. This checks control readback on MIC 1. MIC 2 and the gain change
 in recorded audio remain unverified.
 
-The read-only module option `mkii_mic_controls` defaults to false. It
+The standalone module option `mkii_mic_controls` defaults to false. It
 extends gain, low cut and polarity to MIC and enables MIC PAD in mode 3.
 It cannot change the source or switch phantom power. The addressed input
 must remain on MIC at 10–65 dB with phantom off and no plug-in ownership.
 Both link bits must be clear. A front jack overrides input 1 only.
 Neither the encoder selector nor the other input's source affects these
-edits. Lower gain to 47 dB or below on both inputs for a source change.
+edits. The combined profile below adds further conditions for PAD.
 
-In one mode 3 test with all audio jacks empty, the user selected MIC 1
-on the device. The CLI confirmed gain changes from 21 to 20 dB and back,
-low cut and polarity on and off, and PAD on. The owner declined PAD off
-before publication. The user restored PAD and LINE on the device. MIC 2,
-PAD release and the effect on recorded audio still need verification.
+With all audio jacks empty, the CLI confirmed MIC 1 gain changes from
+21 to 20 dB and back, low cut and polarity on and off. These tests checked
+the panel state. They did not measure the effect on recorded audio.
 
 Raising gain or releasing PAD can increase the level reaching headphones
 even when MON is muted. Isolate the outputs and disable input monitoring
@@ -589,14 +588,20 @@ controls, including mute.
 
 #### MIC/LINE selection
 
-The read-only module option `mkii_source_switch` defaults to false.
-It adds only operations 16 and 17 to mode 3, using the same single-bit
-source change as mode 2. Source changes have software coverage on both
-channels. On a DUO with all audio jacks empty, a mode 3 request changed
-input 1 from LINE to MIC. The driver could not confirm the change and
-stopped accepting writes. The session ended after that one request.
-The later MIC readback cannot establish which earlier check failed.
-Keep the option disabled for normal use and select the source physically.
+The optional `mkii_source_switch` enables operations 16 and 17 in mode 3,
+using the same single-bit source change as mode 2. The
+[guarded service profile](twin-service/README.md#optional-guarded-preamp-relays)
+combines it with `mkii_preamp_edits` and `mkii_mic_controls`, leaving
+`mkii_mic_gain` off. With these settings both MIC/LINE and MIC PAD
+(operations 18 and 19) require a native 48 kHz start and the checks below.
+A successful idle clock conversion leaves these four operations disabled
+for that session. The remaining preamp and output controls still work.
+
+On one DUO at native 48 kHz with all jacks empty, the CLI switched each
+input from LINE to MIC, turned PAD on and off and returned to LINE.
+Both gains were 22 dB. This used the existing driver with all three
+permissions and a temporary owner. The new installer, stricter kernel
+PAD checks and converted-session exclusion have software coverage.
 
 Select MON and mute it at minimum. HP must be at minimum. Both sends,
 DIM, MONO, ALT, talkback, Hi-Z, link and both stored 48V flags must be
@@ -605,7 +610,7 @@ other input on LINE. In mode 3 the driver rechecks these conditions on
 every serviced sample and each time the request wakes, even if the
 panel generation is unchanged. Ownership and direct routing are checked
 from cached state. An unchanged original sample may lag DSP consumption. Two
-newer samples must show the requested source with all other panel fields
+newer samples must show the requested source or PAD with all other panel fields
 unchanged. A missing confirmation after publication blocks further writes,
 including an attempted return to the original source.
 
@@ -729,8 +734,7 @@ limits PAD to microphone inputs. The panel reports stored MIC settings
 even on LINE. The driver rejects retired PAD operation numbers 10 and 11
 and keeps subsequent operation numbers unchanged.
 
-The runtime interface has software coverage. Hardware results above
-cover the earlier attended controls, with a different command path.
+The hardware results under each mode apply to that mode and command path.
 
 ### Isolated one-shot monitor experiment
 

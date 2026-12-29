@@ -78,7 +78,7 @@ static enum { OK, DROP, NO_ACK, NO_LOCK, LOST, PARTIAL, NO_ADVANCE, STALLED,
               BAD_READ, LATE_LOSS, KNOB, INCONSISTENT } fault;
 static u32 regs[64], uid, bells, sends, starts, polls;
 static bool desktop, idle, mkii_source_switch, mkii_mic_controls, ua_mkii_duplex = true;
-static bool mkii_mic_gain;
+static bool mkii_mic_gain, mkii_preamp_edits;
 static bool rate_ack_real = true, post_start_clock = true, rate_change, adopt_fw_rate;
 static void msleep(unsigned int ms);
 
@@ -191,7 +191,7 @@ static void reset(void)
 	memset(regs, 0, sizeof(regs));
 	uid = bells = sends = starts = polls = 0;
 	desktop = idle = true;
-	mkii_mic_gain = mkii_mic_controls = mkii_source_switch = false;
+	mkii_preamp_edits = mkii_mic_gain = mkii_mic_controls = mkii_source_switch = false;
 	fault = OK;
 	host = (typeof(host)){ .epoch = 2 };
 	unit = (struct ua_device){ .pdev = &pci, .host = &host, .num_dsps = 2,
@@ -237,6 +237,24 @@ int main(void)
 	reset();
 	mkii_mic_gain = true;
 	assert(request() == 5 && bells == 1 && sends == 2 && start() == 4);
+	/* Only the complete relay grant joins the ordinary clock profiles. */
+	for (unsigned i = 0; i < 16; i++) {
+		reset();
+		mkii_source_switch = i & 1;
+		mkii_mic_controls = i & 2;
+		mkii_preamp_edits = i & 4;
+		mkii_mic_gain = i & 8;
+		if (!(i & 3) || i == 7) {
+			assert(request() == 5 && unit.mkii_clock == UA_MKII_CLOCK_VERIFIED);
+			assert(request() == -EALREADY && bells == 1 && sends == 2 && start() == 4);
+		} else {
+			assert(request() < 0 && !bells && !sends);
+		}
+	}
+	reset();
+	mkii_source_switch = mkii_mic_controls = mkii_preamp_edits = true;
+	desktop = false;
+	assert(request() < 0 && !bells && !sends);
 	for (int i = OK; i <= INCONSISTENT; i++) {
 		reset();
 		fault = i;

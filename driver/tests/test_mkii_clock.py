@@ -17,6 +17,7 @@ def test_idle_clock():
                  'bool ua_audio_plugin_rate_ready')),
         (core, ('const char *ua_mkii_link_failure', 'static bool ua_mkii_link_ready',
                 'static bool ua_mkii_payload_ready', 'static bool ua_mkii_clock_drained',
+                'static bool ua_mkii_relay_profile', 'static bool ua_mkii_clock_profile',
                 'bool ua_mkii_clock_idle')),
         (audio, ('static bool ua_mkii_clock_map', 'int ua_audio_mkii_clock_48k')),
         (core, ('static ssize_t mkii_clock_48k_store', 'static ssize_t mkii_strips_start_store')),
@@ -30,7 +31,9 @@ def test_clock_lifetime():
     core = csrc.source('ua_core.c')
     assert 'static DEVICE_ATTR_WO(mkii_clock_48k);' in core
     probe = csrc.extract(core, 'static int ua_probe(')
-    assert 'ua_mkii_desktop()' in probe.split('dev_attr_mkii_clock_48k')[0]
+    assert 'MODULE_INFO(mkii_relay_profile, "1");' in core
+    assert 'ua_mkii_clock_profile()' in probe.split('dev_attr_mkii_clock_48k')[0]
     remove = csrc.extract(core, 'static void ua_remove(')
+    assert 'ua_mkii_clock_profile()' in remove.split('dev_attr_mkii_clock_48k')[0]
     assert remove.index('dev_attr_mkii_clock_48k') < remove.index('dev_attr_mkii_strips_start')
     assert core.count('ua_audio_mkii_clock_48k(') == 1

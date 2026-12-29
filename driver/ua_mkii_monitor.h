@@ -25,7 +25,7 @@ static bool ua_mkii_fields_match(const struct ua_mkii_monitor_state *s,
 {
 	/* A desktop send is verified by both DSP rings and the route mask.
 	 * For a mailbox command, compare the complete panel until publication.
-	 * MIC/LINE keeps the full comparison through acknowledgement.
+	 * Guarded relays keep the full comparison through acknowledgement.
 	 * Other desktop edits then require the entire addressed field.
 	 */
 	if (ua_mkii_desktop() && s->direct_busy)

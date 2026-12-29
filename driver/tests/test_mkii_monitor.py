@@ -17,6 +17,7 @@ def test_monitor_sequence():
     ]
     functions = [
         csrc.extract(core, 'bool ua_mkii_desktop('),
+        csrc.extract(core, 'static bool ua_mkii_relay_profile('),
         csrc.extract(audio, 'bool ua_audio_plugin_rate_ready('),
         csrc.extract(core, 'static const char *ua_mkii_dsp_failure('),
         csrc.extract(core, 'const char *ua_mkii_link_failure('),

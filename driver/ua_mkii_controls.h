@@ -20,8 +20,10 @@ static unsigned int ua_mkii_input_channel(unsigned int id)
 	return (id - UA_MKII_GAIN1) % 2;
 }
 
-static bool ua_mkii_desktop_source(unsigned int id)
+static bool ua_mkii_desktop_relay(unsigned int id)
 {
+	if (id == UA_MKII_MICPAD1 || id == UA_MKII_MICPAD2)
+		return ua_mkii_relay_profile();
 	return ua_mkii_desktop() && mkii_source_switch &&
 		(id == UA_MKII_MICLINE1 || id == UA_MKII_MICLINE2);
 }
@@ -54,7 +56,7 @@ static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value
 	if (ua_mkii_desktop() && id == UA_MKII_LINK) {
 		if (!mkii_preamp_edits || !ua_mkii_link_editable(ua))
 			return -EPERM;
-	} else if (ua_mkii_desktop() && !ua_mkii_desktop_source(id)) {
+	} else if (ua_mkii_desktop() && !ua_mkii_desktop_relay(id)) {
 		if ((id > UA_MKII_PHASE2 && id != UA_MKII_MICPAD1 && id != UA_MKII_MICPAD2) ||
 		    !ua_mkii_edit_ready(ua, ch))
 			return -EPERM;
@@ -274,11 +276,16 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 	}
 	if (!ua_mkii_current_panel(ua, generation) || !ua_mkii_monitor_current(expires))
 		goto out;
-	/* Only the two opted-in desktop source operations may enter the
-	 * bench input path. Strip edits check the addressed input separately.
+	/* The combined profile qualifies relays only on native startup.
+	 * After idle conversion, independent strip and output edits remain usable.
 	 */
+	if (ua_mkii_relay_profile() && id >= UA_MKII_MICLINE1 && id <= UA_MKII_MICPAD2 &&
+	    ua->mkii_clock != UA_MKII_CLOCK_NEW) {
+		ret = -EPERM;
+		goto out;
+	}
 	if (ua_mkii_desktop())
-		scope = ua_mkii_desktop_source(id) ? UA_MKII_BENCH_INPUT : UA_MKII_MONITOR;
+		scope = ua_mkii_desktop_relay(id) ? UA_MKII_BENCH_INPUT : UA_MKII_MONITOR;
 	else if (id == UA_MKII_HP)
 		scope = UA_MKII_HEADPHONES;
 	else if (id >= UA_MKII_MICLINE1)

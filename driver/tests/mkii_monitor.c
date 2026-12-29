@@ -89,6 +89,8 @@ struct ua_device {
 	u64 mixer_zero_pending, mixer_rb_generation;
 	bool mkii_test, mkii_prepared, mkii_capture_used, mixer_ready;
 	bool mixer_rb_seen, mixer_dirty, mkii_panel_used, mkii_panel_published;
+	enum { UA_MKII_CLOCK_NEW, UA_MKII_CLOCK_PENDING,
+	       UA_MKII_CLOCK_FAILED, UA_MKII_CLOCK_VERIFIED } mkii_clock;
 	unsigned int mkii_pcm_open;
 	int lock, shutdown;
 };
@@ -1271,6 +1273,112 @@ static void desktop_source(void)
 		assert(s->published == 1 && !s->verified && change(UA_MKII_MICLINE1, 1) == -EIO);
 		assert(writes == 6 && !sends);
 	}
+}
+
+static void relay_runtime(void)
+{
+	u32 *rb = unit.mixer_rb_data;
+
+	source_runtime(3);
+	mkii_preamp_edits = mkii_mic_controls = true;
+	/* Recorded matched 22 dB LINE pair, MON focus, muted and parked. */
+	rb[0] = 0x08000041;
+	rb[2] = 0x00010000;
+	rb[3] = 0x1000434d;
+	rb[6] = 0xc0000021;
+	readback();
+}
+
+static void desktop_relays(void)
+{
+	u32 *rb = unit.mixer_rb_data;
+	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
+
+	relay_runtime();
+	for (int ch = 0; ch < 2; ch++) {
+		int source = UA_MKII_MICLINE1 + ch, pad = UA_MKII_MICPAD1 + ch;
+		u32 line = rb[0], bit = BIT(ch * 6);
+
+		assert(change(pad, 1) == -EPERM);
+		assert(!change(source, 0) && last_mask == bit && rb[0] == (line ^ bit));
+		assert(!change(pad, 1) && last_mask == 2 * bit && rb[0] == (line ^ (3 * bit)));
+		assert(!change(pad, 0) && last_mask == 2 * bit && rb[0] == (line ^ bit));
+		assert(!change(source, 1) && last_mask == bit && rb[0] == line);
+		assert(rb[2] == 0x10000 && rb[3] == 0x1000434d && rb[6] == 0xc0000021);
+	}
+	fault = SELECT_AFTER; /* LINK switches the selector to input 1. */
+	assert(!change(UA_MKII_LINK, 1) && last_mask == 0x104);
+	assert(rb[0] == 0x08000145 && rb[3] == 0x434d);
+	fault = OK;
+	assert(!change(UA_MKII_LINK, 0) && rb[0] == 0x08000041 && rb[3] == 0x434d);
+	assert(s->verified == 10 && !s->invalid && writes == 60);
+
+	for (int ch = 0; ch < 2; ch++) {
+		int source = UA_MKII_MICLINE1 + ch, pad = UA_MKII_MICPAD1 + ch;
+
+		for (int state = UA_MKII_CLOCK_PENDING; state <= UA_MKII_CLOCK_VERIFIED; state++) {
+			relay_runtime();
+			unit.mkii_clock = state;
+			assert(change(source, 0) == -EPERM);
+			rb[0] ^= BIT(ch * 6);
+			readback();
+			assert(change(source, 1) == -EPERM && change(pad, 1) == -EPERM);
+			rb[0] ^= BIT(ch * 6 + 1);
+			readback();
+			assert(change(pad, 0) == -EPERM && !writes && !s->attempted && !sends);
+		}
+		assert(!change(UA_MKII_HP, 80));
+		assert(!change(UA_MKII_GAIN1 + ch, 23));
+		assert(!change(UA_MKII_HPF1 + ch, 1));
+		assert(!change(UA_MKII_PHASE1 + ch, 1));
+
+		relay_runtime();
+		rb[0] ^= BIT(ch * 6);
+		readback();
+		fault = HP; /* A change before posting is a clean refusal. */
+		assert(change(pad, 1) == -ESTALE && !s->attempted && !writes && !s->invalid);
+
+		relay_runtime();
+		rb[0] ^= BIT(ch * 6);
+		readback();
+		fault = SELECT_AFTER;
+		assert(change(pad, 1) == -EIO && s->invalid && !s->verified);
+		assert(s->preamp_failure.pad && s->preamp_failure.xor3 == BIT(28));
+	}
+	relay_runtime();
+	unit.mkii_clock = UA_MKII_CLOCK_VERIFIED;
+	assert(!change(UA_MKII_LINK, 1) && !change(UA_MKII_LINK, 0));
+
+	for (int ch = 0; ch < 2; ch++) {
+#define REJECT_PAD(expr) do { relay_runtime(); rb[0] &= ~BIT(ch * 6); expr; readback(); \
+	assert(change(UA_MKII_MICPAD1 + ch, 1) == -ESTALE && !writes && !s->attempted && !sends); } while (0)
+		REJECT_PAD(rb[0] &= ~BIT((1 - ch) * 6));
+		REJECT_PAD(rb[0] |= BIT(2) | BIT(8));
+		REJECT_PAD(rb[0] |= BIT(3));
+		REJECT_PAD(rb[0] |= BIT(9));
+		REJECT_PAD(rb[0] |= BIT(24));
+		REJECT_PAD(rb[0] |= BIT(26));
+		REJECT_PAD(rb[2] = 0);
+		REJECT_PAD(rb[2] |= 1);
+		REJECT_PAD(rb[2] |= BIT(8));
+		REJECT_PAD(rb[2] |= BIT(17));
+		REJECT_PAD(rb[2] |= BIT(31));
+		REJECT_PAD(rb[3] = 39 | (30 << 6)); /* 48 dB */
+		REJECT_PAD(rb[3] = 30 | (39 << 6));
+		REJECT_PAD(rb[6] |= BIT(8));
+		REJECT_PAD(rb[6] |= BIT(28));
+		REJECT_PAD(unit.audio.preamp[1].custom = true);
+		REJECT_PAD(unit.audio.preamp[0].unison_owned = true);
+		REJECT_PAD(routed = s->direct_mask = 2);
+#undef REJECT_PAD
+	}
+
+	/* Legacy partial grants keep their existing independent PAD policy. */
+	relay_runtime();
+	mkii_preamp_edits = false;
+	rb[0] &= ~BIT(0);
+	bench_hp(80);
+	assert(!change(UA_MKII_MICPAD1, 1));
 }
 
 static void source_readiness(void)
@@ -2764,6 +2872,7 @@ int main(void)
 	preamp_ack(2);
 	preamp_ack(3);
 	desktop_source();
+	desktop_relays();
 	source_readiness();
 	preamp_failure();
 	headphones();

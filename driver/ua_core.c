@@ -121,6 +121,20 @@ bool ua_mkii_desktop(void)
 	return mkii_controls == 3;
 }
 
+MODULE_INFO(mkii_relay_profile, "1");
+
+static bool ua_mkii_relay_profile(void)
+{
+	return ua_mkii_desktop() && mkii_preamp_edits && mkii_source_switch &&
+		mkii_mic_controls && !mkii_mic_gain;
+}
+
+static bool ua_mkii_clock_profile(void)
+{
+	return (ua_mkii_desktop() && !mkii_source_switch && !mkii_mic_controls) ||
+		ua_mkii_relay_profile();
+}
+
 bool ua_mkii_duplex;
 module_param_named(mkii_duplex, ua_mkii_duplex, bool, 0444);
 MODULE_PARM_DESC(mkii_duplex, "Enable 48 kHz ALSA duplex after manual MkII DUO strip start");
@@ -5128,8 +5142,7 @@ bool ua_mkii_clock_idle(struct ua_device *ua)
 
 	lockdep_assert_held(&ua->lock);
 	if (ua->mkii_clock != UA_MKII_CLOCK_PENDING || atomic_read(&ua->shutdown) ||
-	    !ua->mkii_test || !ua_mkii_desktop() || !ua_mkii_duplex ||
-	    mkii_source_switch || mkii_mic_controls || ua->dsp_inherited ||
+	    !ua->mkii_test || !ua_mkii_clock_profile() || !ua_mkii_duplex || ua->dsp_inherited ||
 	    !ua->dsps_connected || !ua->aceface_done || !a->connected ||
 	    !ua->host || ua->host->epoch != 2 || ua->host->payload_ready ||
 	    !ua_strips_mkii_idle(ua) || ua->mkii_pcm_open || ua->mkii_prepared ||
@@ -5597,8 +5610,8 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		 ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
 		 device_create_file(&pdev->dev, &dev_attr_mkii_monitor_step))
 		dev_warn(&pdev->dev, "cannot expose duplex monitor check\n");
-	else if (ua->mkii_test && ua_mkii_desktop() && !mkii_source_switch &&
-		 !mkii_mic_controls && device_create_file(&pdev->dev, &dev_attr_mkii_clock_48k))
+	else if (ua->mkii_test && ua_mkii_clock_profile() &&
+		 device_create_file(&pdev->dev, &dev_attr_mkii_clock_48k))
 		dev_warn(&pdev->dev, "cannot expose idle clock request\n");
 	return 0;
 
@@ -5631,7 +5644,7 @@ static void ua_remove(struct pci_dev *pdev)
 	if (ua_mkii_panel_test) {
 		device_remove_file(&pdev->dev, &dev_attr_mkii_panel_mute);
 	} else if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII && ua_strips_wanted()) {
-		if (ua_mkii_desktop() && !mkii_source_switch && !mkii_mic_controls)
+		if (ua_mkii_clock_profile())
 			device_remove_file(&pdev->dev, &dev_attr_mkii_clock_48k);
 		if (mkii_monitor_test)
 			device_remove_file(&pdev->dev, &dev_attr_mkii_monitor_step);
