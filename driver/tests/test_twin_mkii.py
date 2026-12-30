@@ -123,7 +123,7 @@ static bool strips, ua_mkii_panel_test, ua_mkii_duplex, mkii_capture_once;
 static unsigned int mkii_controls;
 static bool mkii_monitor_test, mixer_mailbox, mkii_inventory;
 static bool mkii_source_switch, mkii_mic_controls, mkii_mic_gain, mkii_insert_record;
-static bool mkii_insert_virtual, mkii_preamp_edits, mkii_desktop_insert, config;
+static bool mkii_insert_virtual, mkii_preamp_edits, mkii_desktop_insert, mkii_live_insert, config;
 static u32 mkii_insert_render_id, mkii_classic;
 #define UA_BOARD_QUERY_BASE 0x800
 #define UA_BOARD_QUERY_WORDS 768
@@ -207,6 +207,11 @@ int main(void)
 		touched = 0;
 		assert(probe("twin") == (allowed ? (identify_only ? 1 : 2) : -EINVAL));
 		assert(touched == allowed);
+		mkii_live_insert = true;
+		touched = 0;
+		bool live = allowed && mkii_desktop_insert && effect == 5;
+		assert(probe("twin") == (live ? 2 : -EINVAL) && touched == live);
+		mkii_live_insert = false;
 		if (mkii_test_bdf) {
 			touched = 0;
 			assert(probe("other") < 0 && !touched);

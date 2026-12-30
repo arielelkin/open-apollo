@@ -362,15 +362,19 @@ u64 ua_plugin_host_ops(struct ua_device *ua)
 	if (ua->host->mkii_insert_id) {
 		struct ua_plugin_host *h = ua->host;
 
+		if (h->mkii_live_insert && h->mkii_writing)
+			return 0;
 		ops = h->n_instances && !ua->mkii_pcm_open && !ua->audio.transport_running ?
 		      UA_PLUGIN_OP_DESTROY : 0;
-		if (!ua_mkii_insert_ready(ua, h->mkii_started, false))
+		if (!ua_mkii_insert_ready(ua, h->mkii_live_insert || h->mkii_started, false))
 			return ops;
 		if (!h->n_instances) {
 			if (h->mkii_classic && (h->admitted || h->refused))
 				return 0;
 			return UA_PLUGIN_OP_BOARD_QUERY | UA_PLUGIN_OP_CREATE;
 		}
+		if (h->mkii_live_insert)
+			ops |= UA_PLUGIN_OP_DESTROY;
 		if (!h->mkii_started && ua_mkii_insert_confirmed(h))
 			ops |= UA_PLUGIN_OP_START;
 		return ops | UA_PLUGIN_OP_SERVICE;

@@ -13,6 +13,8 @@
 #   --legacy1176 FILE  install the oa-1176-desktop helper and its matching VST3
 #                     bundle into ~/.vst3 (DIR/.vst3 with --prefix), plus any
 #                     paired builds provisioned by the installed service.
+#                     With --live-inserts in the service, pass oa-live-desktop
+#                     or build it alongside oa-1176-desktop.
 #                     --prefix reads markers in DIR/usr/lib/open-apollo/twin-service
 #                     for packaging. The running app uses the system service.
 #   --pipewire-prefix DIR  PipeWire client runtime for --desktop-audio (default: /usr)
@@ -70,7 +72,7 @@ while [[ $# -gt 0 ]]; do
         --prefix=*) PREFIX="${1#--prefix=}"; shift ;;
         --desktop-audio) DESKTOP_AUDIO=1; shift ;;
         --legacy1176)
-            [[ $# -ge 2 && -f "$2" && -x "$2" ]] || { fail "expected an executable oa-1176-desktop"; exit 2; }
+            [[ $# -ge 2 && -f "$2" && -x "$2" ]] || { fail "expected a built desktop insert worker"; exit 2; }
             LEGACY1176="$(realpath -- "$2")"; shift 2 ;;
         --pipewire-prefix|--pipewire-prefix=*|--pactl|--pactl=*)
             option="${1%%=*}"
@@ -115,6 +117,7 @@ VST3_DIR="${PREFIX:-$HOME}/.vst3"
 SERVICE_ROOT="${PREFIX}/usr/lib/open-apollo/twin-service"
 VST3_KEYS=(1176)
 VST3_INSTALL=()
+LIVE_HELPER=
 if [[ -n "$LEGACY1176" && "$UNINSTALL" == 0 ]]; then
     keys="$(python3 -I -c 'import json,sys; print(*json.load(open(sys.argv[1])), sep="\n")' "$REPO/vst3/classics.json")"
     while IFS= read -r key; do
@@ -574,10 +577,14 @@ install_audio() (
     printf %s "$VST3_DIR" > "$stage/vst3/directory"
     if [[ -n "$LEGACY1176" ]]; then
         install -Dm644 -- mixer-engine/vst3_1176.py "$stage/mixer-engine/vst3_1176.py"
-        for key in "${VST3_INSTALL[@]}"; do
-            vst3_paths "$key"
-            install -Dm755 -- "$VST3_HELPER" "$stage/mixer-engine/audio/oa-$key-desktop"
-        done
+        if [[ -n "$LIVE_HELPER" ]]; then
+            install -Dm755 -- "$LIVE_HELPER" "$stage/mixer-engine/audio/oa-live-desktop"
+        else
+            for key in "${VST3_INSTALL[@]}"; do
+                vst3_paths "$key"
+                install -Dm755 -- "$VST3_HELPER" "$stage/mixer-engine/audio/oa-$key-desktop"
+            done
+        fi
     fi
     if command -v strip >/dev/null 2>&1; then
         strip --strip-debug -- "$stage/mixer-engine/audio/oa-pw-duplex" 2>/dev/null || true
@@ -599,7 +606,20 @@ install_files() {
     lock_audio
     if [[ -n "$LEGACY1176" ]]; then
         local key
+        if [[ -f "$SERVICE_ROOT/desktop-live" ]]; then
+            LIVE_HELPER="${LEGACY1176%/*}/oa-live-desktop"
+            if [[ ! -x "$LIVE_HELPER" || ! -f "$LIVE_HELPER" || ! -f "$SERVICE_ROOT/desktop-1176" ]]; then
+                fail "The live insert service needs its 1176 profile and matching $LIVE_HELPER."
+                exit 1
+            fi
+        elif [[ "${LEGACY1176##*/}" == oa-live-desktop ]]; then
+            fail "Install the service with --live-inserts before using oa-live-desktop."
+            exit 1
+        fi
         for key in "${VST3_KEYS[@]}"; do
+            if [[ "$key" == reve && -n "$LIVE_HELPER" ]]; then
+                continue  # Rev E is available for offline rehearsal only.
+            fi
             vst3_paths "$key"
             if [[ "$key" != 1176 ]]; then
                 if [[ ! -f "$SERVICE_ROOT/desktop-$key" ]]; then
@@ -608,8 +628,8 @@ install_files() {
                     fi
                     continue
                 fi
-                if [[ ! -x "$VST3_HELPER" || ! -f "$VST3_HELPER" || ! -d "$VST3_SOURCE" ]]; then
-                    warn "Skipping $VST3_NAME. Build its matching helper and VST3 together."
+                if [[ ! -d "$VST3_SOURCE" || ( -z "$LIVE_HELPER" && ( ! -x "$VST3_HELPER" || ! -f "$VST3_HELPER" ) ) ]]; then
+                    warn "Skipping $VST3_NAME. Build its matching worker and VST3 together."
                     continue
                 fi
             fi
@@ -752,7 +772,11 @@ main() {
         echo "  Open 'Open Apollo Console' in your menu. Without a supported device it opens disconnected."
         echo "  Live audio requires the driver service, PyGObject, a PipeWire desktop and pactl."
         if [[ -n "$LEGACY1176" ]]; then
-            echo "  1176 for DAWs defaults on with the matching service. Your saved choice takes priority."
+            if [[ -n "$LIVE_HELPER" ]]; then
+                echo "  Choose a plug-in in your DAW. One mono insert can use the Twin at a time."
+            else
+                echo "  1176 for DAWs defaults on with the matching service. Your saved choice takes priority."
+            fi
             echo "  The insert needs native 48 kHz and board authorization. Switch it off while disconnected"
             echo "  for direct input monitoring or to recover ordinary audio after a failed start."
             if [[ "$VST3_DIR" != "$HOME/.vst3" ]]; then

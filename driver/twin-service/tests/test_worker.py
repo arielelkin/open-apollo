@@ -258,6 +258,7 @@ class Session(Offline):
             "parm": "\n".join(sorted(self.module_params)),
             "depends": ",".join(self.dependencies),
             "mkii_relay_profile": self.relay_profile,
+            "mkii_desktop_insert": "1", "mkii_live_insert": "1",
         }[field]
 
     def command(self, program, *args):
@@ -272,6 +273,37 @@ class Session(Offline):
                 return self.arrival
         else:
             self.fail(f"unexpected command {program}")
+
+    def test_live_profile_requires_installed_and_current_title_pins(self):
+        self.module_params.update(profile.INSERT, ("mkii_classic", "mkii_live_insert"))
+        self.relay_profile = "1"
+        for name in ("desktop-1176", "preamp-relays", "desktop-live"):
+            marker = worker.ROOT / name
+            marker.write_text(worker.digest(worker.MODULE))
+            marker.chmod(0o600)
+        self.device.request("prepare-live")
+        self.device.request("load")
+        self.assertEqual(self.device.params["mkii_live_insert"], "Y")
+        self.assertEqual(self.device.params["mkii_classic"], 0)
+        self.assertEqual(self.device.params["mkii_insert_render_id"], 2054)
+        self.device.phase = "revoke"
+        self.device.bound = self.device.private = Mock()
+        self.device.raw_id = worker.identity(worker.MODULE)
+        self.device.insert.fd = os.open(worker.MODULE, os.O_RDONLY)
+        self.device.insert.refs = "1"
+        self.addCleanup(self.device.insert.close)
+        self.assertTrue(self.device.live_title("1176"))
+        with patch.object(self.device, "active_seat", side_effect=RuntimeError("inactive")):
+            self.assertFalse(self.device.live_title("1176"))
+        with patch.object(self.device, "bound", side_effect=RuntimeError("driver changed")):
+            with self.assertRaisesRegex(RuntimeError, "driver changed"):
+                self.device.live_title("1176")
+        self.assertFalse(self.device.live_title("gray"))
+        marker = worker.ROOT / "desktop-gray"
+        marker.write_text("changed")
+        marker.chmod(0o600)
+        with self.assertRaisesRegex(RuntimeError, "invalid desktop insert"):
+            self.device.live_title("gray")
 
     def test_load_rechecks_target_before_insmod(self):
         def replace_before_load(program, *args):
@@ -331,6 +363,19 @@ class Session(Offline):
             next_owner.serve(Stream(b"prepare\n"))
         self.assertFalse(worker.FW.exists())
         self.assertFalse(worker.RULE.exists())
+
+    def test_stage_refusal_requires_no_create_and_clean_rollback(self):
+        self.use(patch.multiple(insert, FW=worker.FW, ROOT=worker.ROOT, check_conflicts=Mock()))
+        marker = worker.ROOT / "ua_apollo.ko.sha256"
+        marker.unlink()
+        with self.assertRaises(insert.StageUnavailable):
+            with insert.resources({}):
+                self.fail("unexpected CREATE")
+        self.assertFalse((worker.FW.parent / "universal-audio").exists())
+        with patch.object(type(marker), "rmdir", side_effect=OSError("cleanup")):
+            with self.assertRaisesRegex(OSError, "cleanup"):
+                with insert.resources({}):
+                    self.fail("unexpected CREATE")
 
     def test_staged_effect_recovery_requires_complete_owned_files(self):
         modules = {sha256(data).hexdigest(): data for data in (b"eq", b"compressor", b"support")}
@@ -723,6 +768,51 @@ class Removal(Offline):
         worker.DRIVER.rename(self.base / "removed-driver")
         worker.MOD.rename(self.base / "removed-module")
 
+    def check_insert_owner_loss(self, lease, controls):
+        d = self.device
+        d.proc.mkdir()
+        d.insert = lease
+        d.raw.touch()
+        lease.fd = os.open(d.raw, os.O_RDONLY)
+        self.addCleanup(lease.close)
+        lease.listening = True
+        peers = []
+
+        def connect():
+            port, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            peers.append(self.use(peer))
+            return port
+
+        lease.port = connect()
+        for lane in controls:
+            lane.control = connect()
+
+        def unplug(interval):
+            self.run.assert_not_called()
+            self.assertFalse(lease.listening)
+            for peer in peers:
+                self.assertEqual(peer.recv(1, socket.MSG_DONTWAIT), b"")
+            self.assertTrue(os.path.samestat(os.fstat(lease.fd), d.raw.stat()))
+            self.assertTrue(worker.HOLD.exists())
+            d.raw.unlink()
+            d.proc.rmdir()
+
+        with patch.object(worker.time, "sleep", side_effect=unplug) as wait:
+            d.owner_lost()
+        wait.assert_called_once()
+        self.assertIsNone(lease.fd)
+        self.assertEqual(self.unloads, 1)
+        self.assertFalse(worker.HOLD.exists())
+
+    def test_static_insert_owner_loss_disconnects_before_removal(self):
+        with patch.object(insert.InsertLease, "load_bundle"):
+            lease = insert.InsertLease()
+        self.check_insert_owner_loss(lease, ())
+
+    def test_live_insert_owner_loss_disconnects_before_removal(self):
+        lease = insert.LiveInsertLease()
+        self.check_insert_owner_loss(lease, (lease,))
+
     def test_owner_eof_waits_for_disappearance_before_exact_detach(self):
         self.device.proc.mkdir()
         self.messages = self.messages.splitlines()[0]
@@ -859,3 +949,259 @@ class Removal(Offline):
             self.device.request("detach")
         self.assertEqual(self.unloads, 0)
         self.assertTrue(worker.HOLD.exists())
+
+
+class LiveInserts(Offline):
+    def setUp(self):
+        super().setUp()
+        self.owner = worker.Device(42)
+        self.owner.phase = "revoke"
+        self.owner.live_title = Mock(return_value=True)
+        self.lease = self.owner.insert = insert.LiveInsertLease()
+        self.lease.device = self.owner
+        self.lease.port, self.peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.use(self.peer)
+        self.addCleanup(self.lease.close)
+        self.owner.request("activate")
+        self.hosts = []
+
+        def host(fd, bundle, *, streaming):
+            self.assertTrue(streaming)
+            result = Mock(code=bundle.code, key=bundle.key, bound=False, queries=0, inserts=0,
+                          handle=len(self.hosts)+1, polls=0, edits=0, render_id=2130,
+                          uploads=10, fills=14, tx=59, writes=28)
+
+            def authorize():
+                result.queries = 1
+                return bundle.allowed
+
+            def start():
+                result.queries = 2
+                return True
+
+            result.authorize.side_effect = authorize
+            result.start.side_effect = start
+            result.live.side_effect = lambda port: setattr(result, "bound", True)
+            result.destroy.side_effect = lambda **kwargs: setattr(result, "inserts", 1)
+            self.hosts.append(result)
+            return result
+
+        self.bundle = SimpleNamespace(code=2, key="gray", modules={}, allowed=True)
+        self.lease.load_bundle = Mock(return_value=self.bundle)
+        self.profiles = {"gray": self.bundle, "bx20": SimpleNamespace(
+            code=9, key="bx20", modules={}, allowed=True)}
+        self.use(patch.dict(sys.modules, desktop_1176=SimpleNamespace(Host=host),
+                            desktop_classics=SimpleNamespace(PROFILES=self.profiles)))
+        self.stage = self.use(patch.object(insert, "resources"))
+
+    def exchange(self, op, seq, *, code=2, status=0):
+        self.peer.send(insert.FRAME.pack(op, seq, code))
+        if status == 2:
+            with self.assertRaises(RuntimeError):
+                self.lease.packet()
+        else:
+            self.lease.packet()
+        data, fds, flags, _ = socket.recv_fds(self.peer, 13, 1, socket.MSG_DONTWAIT)
+        self.assertEqual(insert.FRAME.unpack(data), (op | insert.REPLY, seq, status))
+        self.assertEqual(len(fds), int(op == insert.LOAD and status == 0))
+        if fds:
+            return self.use(socket.socket(fileno=fds[0]))
+
+    def test_denial_release_before_activation_and_repeat_load(self):
+        self.owner.live_title.return_value = False
+        self.exchange(insert.LOAD, 1, status=1)
+        self.assertFalse(self.hosts)
+        self.owner.live_title.return_value = True
+        self.bundle.allowed = False
+        self.exchange(insert.LOAD, 2, status=1)
+        self.hosts[-1].start.assert_not_called()
+        self.stage.assert_not_called()
+        self.bundle.allowed = True
+        old = self.exchange(insert.LOAD, 3)
+        self.exchange(insert.RELEASE, 3)
+        self.hosts[-1].live.assert_not_called()
+        self.hosts[-1].destroy.assert_called_once_with(running=True)
+        self.assertEqual(old.recv(1), b"")
+        active = self.exchange(insert.LOAD, 4)
+        self.exchange(insert.ACTIVATE, 4)
+        self.hosts[-1].live.assert_called_once_with(self.lease.control)
+        active.close()
+        self.exchange(insert.RELEASE, 4)
+        self.assertEqual(self.lease.counts().sent(0, True, False), (5, 0, 0, 0, 0, 0, 0))
+        self.assertEqual(self.lease.counts().sent(1, True, False), (126, 25, 54, 5, 62, 0, 20))
+        self.assertEqual(self.lease.load_bundle.call_count, 3)
+        self.assertTrue(all(h.invalidate.call_count == 1 for h in self.hosts))
+
+    def test_failed_operation_latches_and_blocks_queued_requests(self):
+        self.exchange(insert.LOAD, 1)
+        self.hosts[-1].live.side_effect = RuntimeError("unconfirmed")
+        self.peer.send(insert.FRAME.pack(insert.ACTIVATE, 1, 2))
+        self.peer.send(insert.FRAME.pack(insert.RELEASE, 1, 2))
+        supervisor, remote = socket.socketpair()
+        with supervisor, remote:
+            self.lease.wait(supervisor)
+        self.assertTrue(self.lease.failed)
+        # An unread pipelined RELEASE can reset the peer on close.
+        self.assertIsNone(self.lease.port)
+        self.hosts[-1].destroy.assert_not_called()
+
+    def test_stale_release_and_wrong_class_never_destroy(self):
+        self.exchange(insert.LOAD, 1)
+        self.exchange(insert.RELEASE, 2, status=2)
+        self.exchange(insert.RELEASE, 1, code=0, status=2)
+        self.hosts[-1].destroy.assert_not_called()
+
+    def test_shutdown_wins_and_ping_reports_only_bound_title(self):
+        self.exchange(insert.LOAD, 1)
+        self.exchange(insert.ACTIVATE, 1)
+        self.peer.send(insert.FRAME.pack(insert.RELEASE, 1, 2))
+        stream = Stream(b"ping\nquiesce\ndetach\n")
+        self.owner.detach = Mock()
+        self.owner.revoke = Mock()
+        with patch.object(insert.select, "select", return_value=([stream, self.lease.port], [], [])):
+            self.owner.serve(stream)
+        self.assertEqual(stream.replies, [profile.GREETING, b"active gray\n", b"ok quiesce\n",
+                                          b"ok detach\n"])
+        self.hosts[-1].destroy.assert_not_called()
+        self.assertFalse(self.lease.listening)
+
+    def test_failed_initial_lane_probe_preserves_empty_session(self):
+        self.lease.close()
+        self.owner.insert = lease = insert.LiveInsertLease()
+        lease.port, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        peer.close()
+        stream = Stream(b"activate\nping\nquiesce\nstop\nremove\n")
+        self.owner.gate = Mock()
+        self.owner.remove = Mock()
+        self.owner.revoke = Mock()
+        self.owner.serve(stream)
+        self.assertEqual(stream.replies, [profile.GREETING, b"inactive activate\n", b"inactive ping\n",
+                                          b"ok quiesce\n", b"ok stop\n", b"ok remove\n"])
+        self.assertEqual(lease.counts(), validation.Insert())
+        self.owner.gate.assert_called_once_with("stop")
+
+    def spring(self):
+        self.lease.load_bundle.return_value = self.profiles["bx20"]
+        port = self.exchange(insert.LOAD, 1, code=9)
+        self.peer.send(insert.FRAME.pack(insert.ACTIVATE, 1, 9))
+        self.lease.packet()
+        self.assertEqual(port.recv(2), b"W")
+        self.assertIsNone(self.lease.active_key())
+        return port
+
+    def test_shutdown_interrupts_spring_wait_without_hardware_retry(self):
+        port = self.spring()
+        stream = Stream(b"ping\nquiesce\ndetach\n")
+        self.owner.detach = self.owner.revoke = Mock()
+        with patch.object(insert.select, "select", return_value=([stream], [], [])):
+            self.owner.serve(stream)
+        self.assertEqual(stream.replies, [profile.GREETING, b"ok ping\n", b"ok quiesce\n", b"ok detach\n"])
+        self.assertEqual(port.recv(2), b"")
+        self.assertFalse(self.lease.failed)
+        self.hosts[-1].destroy.assert_not_called()
+
+    def test_spring_reply_only_after_quiet(self):
+        port = self.spring()
+        port.send(b"Q")
+        self.lease.wet_reply([self.lease.control])
+        self.assertEqual(self.peer.recv(13), insert.FRAME.pack(insert.ACTIVATE | insert.REPLY, 1, 0))
+        self.assertEqual(self.lease.active_key(), "bx20")
+
+    def test_spring_timeout_disables_only_the_insert(self):
+        self.spring()
+        with patch.object(insert.select, "select", return_value=([], [], [])):
+            self.lease.wait(object())
+        self.assertEqual(self.peer.recv(13), insert.FRAME.pack(insert.ACTIVATE | insert.REPLY, 1, 2))
+        self.assertTrue(self.lease.inactive())
+        self.assertFalse(self.lease.failed)
+        self.assertIsNone(self.lease.wet_deadline)
+        self.assertTrue(self.lease.host.bound)
+        self.hosts[-1].destroy.assert_not_called()
+
+    def test_quiesce_retains_host_until_final_stopped_release(self):
+        raw = self.base / "raw"
+        raw.touch()
+        self.lease.fd = os.open(raw, os.O_RDONLY)
+        self.exchange(insert.LOAD, 1)
+        self.exchange(insert.ACTIVATE, 1)
+        self.owner.request("quiesce")
+        self.hosts[-1].destroy.assert_not_called()
+        self.owner.proc = self.base
+        for name in ("period_irq", "mixer_state", "clock", "dsp_state"):
+            (self.base / name).touch()
+        with patch.multiple(self.owner, bound=Mock(), private=Mock(), idle=Mock(), journal=Mock()), \
+                patch.multiple(validation, idle_periods=Mock(return_value=True), control_count=Mock(),
+                               idle_panel=Mock(), healthy_transport=Mock()):
+            self.owner.retire_insert()
+        self.hosts[-1].destroy.assert_called_once_with(transported=True)
+        self.hosts[-1].invalidate.assert_called_once()
+        self.assertIsNone(self.lease.fd)
+        self.assertEqual(self.lease.counts().inserts, 1)
+
+    def test_clean_local_refusals_preserve_exact_query_count(self):
+        self.lease.load_bundle.side_effect = ValueError("wrong digest")
+        self.exchange(insert.LOAD, 1, status=1)
+        self.assertFalse(self.hosts)
+        self.lease.load_bundle.side_effect = None
+        self.stage.side_effect = insert.StageUnavailable("unavailable")
+        self.exchange(insert.LOAD, 2, status=1)
+        self.hosts[-1].start.assert_not_called()
+        self.assertIsNone(self.lease.host)
+        self.stage.side_effect = None
+        self.exchange(insert.LOAD, 3)
+        self.exchange(insert.RELEASE, 3)
+        self.assertEqual(self.lease.counts().sent(0, True, False)[0], 3)
+
+    def test_cleanup_error_after_create_remains_terminal(self):
+        self.stage.return_value.__exit__.side_effect = OSError("cleanup")
+        self.peer.send(insert.FRAME.pack(insert.LOAD, 1, 2))
+        supervisor, remote = socket.socketpair()
+        with supervisor, remote:
+            self.lease.wait(supervisor)
+        self.assertTrue(self.lease.failed)
+        self.hosts[-1].start.assert_called_once()
+        self.hosts[-1].destroy.assert_not_called()
+
+    def test_only_legacy_installed(self):
+        self.profiles.clear()
+        self.lease.load_bundle.return_value = SimpleNamespace(code=0, key="1176", modules={}, allowed=True)
+        for seq in (1, 2):
+            self.exchange(insert.LOAD, seq, code=0)
+            self.exchange(insert.ACTIVATE, seq, code=0)
+            self.assertEqual(self.lease.active_key(), "1176")
+            self.exchange(insert.RELEASE, seq, code=0)
+        self.assertEqual(self.lease.counts().sent(1, False, True), (221, 11, 50, 5, 162, 3, 11))
+
+    def lost_reply(self, op):
+        self.peer.send(insert.FRAME.pack(op, 1, 2))
+        self.peer.close()
+        self.lease.packet()
+        self.assertTrue(self.lease.inactive())
+        self.assertFalse(self.lease.failed)
+        self.owner.request("quiesce")
+
+    def test_lost_load_reply_preserves_stopped_retirement(self):
+        self.lost_reply(insert.LOAD)
+        self.assertIs(self.lease.host, self.hosts[-1])
+        self.lease.host.destroy.assert_not_called()
+
+    def test_lost_activate_reply_preserves_stopped_retirement(self):
+        self.exchange(insert.LOAD, 1)
+        self.lost_reply(insert.ACTIVATE)
+        self.assertTrue(self.lease.host.bound)
+        self.lease.host.destroy.assert_not_called()
+
+    def test_lost_release_reply_preserves_confirmed_retirement(self):
+        self.exchange(insert.LOAD, 1)
+        self.lost_reply(insert.RELEASE)
+        self.assertIsNone(self.lease.host)
+        self.hosts[-1].destroy.assert_called_once_with(running=True)
+        self.assertEqual(self.lease.counts().releases(), 10)
+
+    def test_spring_lost_control_peer_after_wet_restore(self):
+        port = self.spring()
+        port.close()
+        self.lease.wet_reply([self.lease.control])
+        self.assertTrue(self.lease.inactive())
+        self.assertFalse(self.lease.failed)
+        self.assertTrue(self.lease.host.bound)

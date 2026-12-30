@@ -54,7 +54,97 @@ struct snd_pcm_substream { struct ua_device *ua; unsigned stream; struct snd_pcm
     )) + '\n#undef ua_read\n'
 
 
-def test_mkii_mono_lease(monkeypatch):
+VIRTUAL_SETUP = r'''
+    dev.device_type = UA_DEV_APOLLO_TWIN_MKII;
+    dev.num_dsps = 2;
+    dev.mkii_test = dev.audio.connected = dev.audio.dsp_service_running = true;
+    dev.audio.rate_acked = 48000;
+    dev.audio.clock_source = 12;
+    host.epoch = 2;
+    host.mkii_insert_id = q.render_id;
+    host.mkii_record = host.mkii_virtual = true;
+    host.mkii_desktop_insert = desktop;
+    dev.mixer_rb_seen = dev.aceface_done = dev.audio.io_ready = dev.audio.io_map_active = true;
+    dev.audio.io_map_rate = 48000;
+    dev.audio.buf_frame_size = 8192;
+    dev.audio.io_desc[0].valid = dev.audio.io_desc[1].valid = true;
+    dev.audio.rec_channels = dev.audio.io_desc[0].count = 34;
+    dev.audio.play_channels = dev.audio.io_desc[1].count = 46;
+    dev.audio.chan_map[0] = (struct ua_chan_map){16,{0,1,26,27,18},{1,2,0x901,0x902,0x701}};
+    dev.audio.chan_map[1] = (struct ua_chan_map){10,{0,1,30,31,20},{0x901,0x902,0xa03,0xa04,0x701}};
+    /* A desktop session starts with the physical source still on MIC 1.
+     * The isolated bench still requires two LINE sources. */
+    dev.mixer_rb_data[0] = desktop ? 64 : 65;
+    dev.mixer_rb_data[3] = (desktop ? 46 : 26) | (26 << 6);
+    direct_calls = service_mode = ax_control = 0;
+    input_strips = true;
+    input_strips_mask = desktop ? 3 : 0;
+    input_strips_phantom = false;
+    input_strips_virtual = input_strips_dsp = input_strips_form = input_strips_params = 1;
+    if (desktop) {
+        assert(ua_strips_mkii_desktop_config());
+#define BAD_PROFILE(field, value) do { typeof(field) was = field; field = value; \
+    assert(!ua_strips_mkii_desktop_config()); field = was; } while (0)
+        BAD_PROFILE(input_strips_mask,0);
+        BAD_PROFILE(input_strips_mask,1);
+        BAD_PROFILE(input_strips_mask,7);
+        BAD_PROFILE(input_strips_virtual,0);
+        BAD_PROFILE(input_strips_virtual,3);
+        BAD_PROFILE(input_strips_phantom,true);
+        BAD_PROFILE(input_strips_inputs,1);
+        BAD_PROFILE(input_strips_steps,1);
+        BAD_PROFILE(input_strips_params,0);
+        BAD_PROFILE(input_strips_form,0);
+        BAD_PROFILE(input_strips_route,0);
+        BAD_PROFILE(input_strips_dsp,0);
+#undef BAD_PROFILE
+    }
+    all_blobs(false);
+    ua_strips_init(&dev);
+    plain = host.strips;
+    assert(plain && plain->state == UA_STRIPS_IDLE);
+    for (unsigned j = 0; j < 5; j++)
+        bin2hex(pins + 64*j, plain->mod[j]->sha256, 32);
+    assert(mkii_strips_start_store(NULL,NULL,pins,320) == -EIO); /* MON unmuted */
+    dev.mixer_rb_data[2] = BIT(16) | BIT(8);
+    assert(mkii_strips_start_store(NULL,NULL,pins,320) == -EIO); /* HP above minimum */
+    dev.mixer_rb_data[2] = BIT(16);
+    dev.mkii_clock = UA_MKII_CLOCK_VERIFIED;
+    assert(mkii_strips_start_store(NULL,NULL,pins,320) == -EIO);
+    assert(!host.payload_ready && !plain->start_requested && !uploads());
+    dev.mkii_clock = UA_MKII_CLOCK_NEW;
+    if (desktop) {
+        assert(mkii_strips_start_store(NULL,NULL,pins,320) == -EIO);
+        dev.audio.clock_locked = dev.audio.clock_lock_valid = true;
+        fresh = false;
+        assert(mkii_strips_start_store(NULL,NULL,pins,320) == -EIO);
+        fresh = true;
+        dev.mixer_rb_data[0] |= BIT(3);
+        assert(mkii_strips_start_store(NULL,NULL,pins,320) == -EIO);
+        dev.mixer_rb_data[0] = 64;
+    }
+    assert(mkii_strips_start_store(NULL,NULL,pins,320) == 320);
+    ua_strips_run(&dev);
+    assert(ua_strips_live(&dev) && direct_calls == (desktop ? 6u : 2u));
+    if (desktop) {
+        struct ua_pool_usage usage[4];
+        const unsigned expected[] = {994,206,32,17440};
+        assert(plain->n == 3 && plain->n_mic == 2);
+        assert(plain->strip[0].header == 0x9d1b0 && plain->strip[1].header == 0x9d15c);
+        assert(plain->strip[2].header == 0x9d108 && plain->strip[2].synch == 24);
+        assert(host.dsp[1].tx_xacts == 8 && host.dsp[1].uploads == 5 &&
+               host.dsp[1].zero_fills == 26 && host.dsp[1].memspecs == 3 && host.dsp[1].writes == 6);
+        assert(!ua_pool_read_usage(host.dsp[1].pools,usage));
+        for (unsigned i = 0; i < 4; i++) assert(usage[i].used_words == expected[i]);
+    }
+    disk[ndisk++] = (struct disk){name_code,mod_code,sizeof(mod_code)};
+    disk[ndisk++] = (struct disk){name_data,mod_data,sizeof(mod_data)};
+    memcpy(res[0].sha256,sha_code,32);
+    memcpy(res[1].sha256,sha_data,32);
+'''
+
+
+def configure_mkii(monkeypatch):
     core = csrc.source('ua_core.c')
     stubs = swap.license.LIC_STUBS
     before = csrc.between(stubs, 'bool ua_mkii_insert_stopped(', 'bool ua_mkii_inventory(')
@@ -83,10 +173,15 @@ static unsigned ax_control;
         'bool ua_mkii_insert_hold(',
         'static bool ua_mkii_payload_ready(')) + '\n#undef ua_read\n'
     monkeypatch.setattr(swap.license, 'LIC_STUBS', stubs.replace(before, real))
+    return pcm_gates() + strips.blob_arrays() + csrc.extract(strips.GLUE, "static void all_blobs(")
+
+
+def test_mkii_mono_lease(monkeypatch):
+    driver = configure_mkii(monkeypatch)
     monkeypatch.setattr(swap.service, 'READ_FAKE', swap.service.READ_FAKE.replace(
         '0x12340000u + k', 'service_mode == 6 ? 0xffcccccc : service_mode == 5 ? k + 8 : '
         'e[3] == 7 ? 0x83e : e[3] == 9 ? host.mkii_insert_id : k'))
-    swap.run(pcm_gates() + strips.blob_arrays() + csrc.extract(strips.GLUE, 'static void all_blobs(') + r'''
+    swap.run(driver + r'''
 static u32 commands[] = {
     0x0014000a,0,0xa4,0x40000000,1,1,0x22,2,0x846,0x806,
     0x00140006,0x01000001,2,1,1,4,
@@ -530,92 +625,7 @@ static void virtual_pass(bool desktop, bool pultec)
     struct snd_pcm_substream play = {&dev, 0, runtime}, rec = {&dev, 1, runtime+1};
     unsigned c, service = UA_PLUGIN_INST_SERVICE, activate = UA_PLUGIN_INST_START;
     setup();
-    dev.device_type = UA_DEV_APOLLO_TWIN_MKII;
-    dev.num_dsps = 2;
-    dev.mkii_test = dev.audio.connected = dev.audio.dsp_service_running = true;
-    dev.audio.rate_acked = 48000;
-    dev.audio.clock_source = 12;
-    host.epoch = 2;
-    host.mkii_insert_id = q.render_id;
-    host.mkii_record = host.mkii_virtual = true;
-    host.mkii_desktop_insert = desktop;
-    dev.mixer_rb_seen = dev.aceface_done = dev.audio.io_ready = dev.audio.io_map_active = true;
-    dev.audio.io_map_rate = 48000;
-    dev.audio.buf_frame_size = 8192;
-    dev.audio.io_desc[0].valid = dev.audio.io_desc[1].valid = true;
-    dev.audio.rec_channels = dev.audio.io_desc[0].count = 34;
-    dev.audio.play_channels = dev.audio.io_desc[1].count = 46;
-    dev.audio.chan_map[0] = (struct ua_chan_map){16,{0,1,26,27,18},{1,2,0x901,0x902,0x701}};
-    dev.audio.chan_map[1] = (struct ua_chan_map){10,{0,1,30,31,20},{0x901,0x902,0xa03,0xa04,0x701}};
-    /* A desktop session starts with the physical source still on MIC 1.
-     * The isolated bench still requires two LINE sources. */
-    dev.mixer_rb_data[0] = desktop ? 64 : 65;
-    dev.mixer_rb_data[3] = (desktop ? 46 : 26) | (26 << 6);
-    direct_calls = service_mode = ax_control = 0;
-    input_strips = true;
-    input_strips_mask = desktop ? 3 : 0;
-    input_strips_phantom = false;
-    input_strips_virtual = input_strips_dsp = input_strips_form = input_strips_params = 1;
-    if (desktop) {
-        assert(ua_strips_mkii_desktop_config());
-#define BAD_PROFILE(field, value) do { typeof(field) was = field; field = value; \
-    assert(!ua_strips_mkii_desktop_config()); field = was; } while (0)
-        BAD_PROFILE(input_strips_mask,0);
-        BAD_PROFILE(input_strips_mask,1);
-        BAD_PROFILE(input_strips_mask,7);
-        BAD_PROFILE(input_strips_virtual,0);
-        BAD_PROFILE(input_strips_virtual,3);
-        BAD_PROFILE(input_strips_phantom,true);
-        BAD_PROFILE(input_strips_inputs,1);
-        BAD_PROFILE(input_strips_steps,1);
-        BAD_PROFILE(input_strips_params,0);
-        BAD_PROFILE(input_strips_form,0);
-        BAD_PROFILE(input_strips_route,0);
-        BAD_PROFILE(input_strips_dsp,0);
-#undef BAD_PROFILE
-    }
-    all_blobs(false);
-    ua_strips_init(&dev);
-    plain = host.strips;
-    assert(plain && plain->state == UA_STRIPS_IDLE);
-    for (unsigned j = 0; j < 5; j++)
-        bin2hex(pins + 64*j, plain->mod[j]->sha256, 32);
-    assert(mkii_strips_start_store(NULL,NULL,pins,320) == -EIO); /* MON unmuted */
-    dev.mixer_rb_data[2] = BIT(16) | BIT(8);
-    assert(mkii_strips_start_store(NULL,NULL,pins,320) == -EIO); /* HP above minimum */
-    dev.mixer_rb_data[2] = BIT(16);
-    dev.mkii_clock = UA_MKII_CLOCK_VERIFIED;
-    assert(mkii_strips_start_store(NULL,NULL,pins,320) == -EIO);
-    assert(!host.payload_ready && !plain->start_requested && !uploads());
-    dev.mkii_clock = UA_MKII_CLOCK_NEW;
-    if (desktop) {
-        assert(mkii_strips_start_store(NULL,NULL,pins,320) == -EIO);
-        dev.audio.clock_locked = dev.audio.clock_lock_valid = true;
-        fresh = false;
-        assert(mkii_strips_start_store(NULL,NULL,pins,320) == -EIO);
-        fresh = true;
-        dev.mixer_rb_data[0] |= BIT(3);
-        assert(mkii_strips_start_store(NULL,NULL,pins,320) == -EIO);
-        dev.mixer_rb_data[0] = 64;
-    }
-    assert(mkii_strips_start_store(NULL,NULL,pins,320) == 320);
-    ua_strips_run(&dev);
-    assert(ua_strips_live(&dev) && direct_calls == (desktop ? 6u : 2u));
-    if (desktop) {
-        struct ua_pool_usage usage[4];
-        const unsigned expected[] = {994,206,32,17440};
-        assert(plain->n == 3 && plain->n_mic == 2);
-        assert(plain->strip[0].header == 0x9d1b0 && plain->strip[1].header == 0x9d15c);
-        assert(plain->strip[2].header == 0x9d108 && plain->strip[2].synch == 24);
-        assert(host.dsp[1].tx_xacts == 8 && host.dsp[1].uploads == 5 &&
-               host.dsp[1].zero_fills == 26 && host.dsp[1].memspecs == 3 && host.dsp[1].writes == 6);
-        assert(!ua_pool_read_usage(host.dsp[1].pools,usage));
-        for (unsigned i = 0; i < 4; i++) assert(usage[i].used_words == expected[i]);
-    }
-    disk[ndisk++] = (struct disk){name_code,mod_code,sizeof(mod_code)};
-    disk[ndisk++] = (struct disk){name_data,mod_data,sizeof(mod_data)};
-    memcpy(res[0].sha256,sha_code,32);
-    memcpy(res[1].sha256,sha_data,32);
+''' + VIRTUAL_SETUP + r'''
 #define CREATE_VIRTUAL() ua_plugin_ioctl_instance(&dev,&file_a,(unsigned long)&q)
 #define DENY(field, val) do { typeof(field) saved = field; field = val; \
     assert(CREATE_VIRTUAL() == -EPERM); field = saved; } while (0)

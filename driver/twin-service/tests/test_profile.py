@@ -142,6 +142,25 @@ class Checks(Offline):
         placed = log(virtual).replace("0x806", "0x852")
         released = placed.replace("3 releases", "10 releases").replace("8 releases", "15 releases")
         validation.log_check(released, bdf, True, True, insert=gray)
+        # A second successful effect follows a clean authorization denial.
+        twice = gray._replace(handle=2, previous=(insert._replace(handle=1), validation.Insert(1)))
+        recurring = log(virtual[:-3] + [
+            "plug-in host: plug-in 0x852 instance 2 placed on DSP 1 (not routed)",
+            "plug-in host: instance 2 started on its DSP input",
+            "DSP 1 teardown consumed: 0 stops, 13 releases since probe",
+            virtual[-3], virtual[-2].replace("8 releases", "18 releases"), virtual[-1],
+        ])
+        validation.log_check(recurring, bdf, True, True, insert=twice)
+        self.assertEqual(twice.marker(), "DSP 1 teardown consumed: 0 stops, 13 releases since probe")
+        for bad in (recurring.replace("instance 2", "instance 1"),
+                    recurring.replace("13 releases", "10 releases"),
+                    recurring.replace("18 releases", "15 releases")):
+            with self.assertRaises(RuntimeError):
+                validation.log_check(bad, bdf, True, True, insert=twice)
+        fields = dsp_snapshot("stopped", mixed_sent=(174, 18, 52, 5, 112, 3, 18), queries=5, admitted=2)
+        validation.state(*fields, live=False, stopped=True, insert=twice)
+        with self.assertRaises(RuntimeError):
+            validation.state(*fields, live=False, stopped=True, insert=gray)
         for mismatch in (placed, released.replace("0x852", "0x806"),
                          released.replace("15 releases", "8 releases")):
             with self.assertRaises(RuntimeError):

@@ -83,12 +83,14 @@ struct Signal {
 
 void footer(cairo_t* c, const Values& v, const Signal& signal, int current, bool art, bool missing, double scale) {
     constexpr const char* states[count] = {"Disconnected", "Awaiting return", "DSP connected",
-        "Interrupted", "Real time only", "Use 48 kHz", "Simulation", "Block too large", "Preset too late"};
+        "Interrupted", "Real time only", "Use 48 kHz", "Simulation", "Block too large", "Preset too late",
+        "Loading DSP", "DSP busy", "DSP denied", "DSP fault", "Applying preset"};
     constexpr const char* sync[controlStateCount] = {"", "Fixed preset", "Applying", "Synced"};
     const auto state = signal.state;
     box(c, 0, faceHeight, width, height - faceHeight, 0x11161a);
     cairo_select_font_face(c, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-    const bool fault = state == interrupted || state == presetMiss || state == oversized;
+    const bool fault = state == interrupted || state == presetMiss || state == oversized ||
+                       state == deniedDSP || state == faultDSP;
     color(c, fault ? 0xff8278 : signal.dry || state == disconnected ? gray : state == live ? 0x83dbc0 : amber);
     cairo_arc(c, 25, 305, 4., 0, 6.29);
     cairo_fill(c);
@@ -102,6 +104,10 @@ void footer(cairo_t* c, const Values& v, const Signal& signal, int current, bool
         detail = path;
     } else if (signal.dry)
         detail = signal.bypassed ? "Bypass · Dry" : "Dry only";
+    else if (state == busyDSP)
+        detail = "Waiting for a slot";
+    else if (state == loadingDSP || state == settlingDSP)
+        detail = "Wet signal pending";
     else if (state == filling)
         detail = "Buffering";
     else

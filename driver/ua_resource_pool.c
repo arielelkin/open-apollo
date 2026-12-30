@@ -323,7 +323,7 @@ int ua_pool_reserve(struct ua_pool_owner *o, unsigned int kind, u32 words,
 }
 
 static int ua_pool_release_locked(struct ua_pool_owner *o,
-				  const struct ua_pool_lease *lease, bool *last)
+				  const struct ua_pool_lease *lease, bool *last, bool check_only)
 {
 	struct ua_pool_extent *e, *p, *next, **pp;
 	struct ua_pool_hold **hp, *h;
@@ -347,6 +347,10 @@ static int ua_pool_release_locked(struct ua_pool_owner *o,
 			continue;
 		if (e->base != lease->base || e->words != lease->words)
 			return -ESTALE;
+		if (check_only) {
+			*last = e->refs == 1;
+			return 0;
+		}
 		*hp = h->next;
 		kfree(h);
 		if (--e->refs)
@@ -384,6 +388,20 @@ static int ua_pool_release_locked(struct ua_pool_owner *o,
 	return -ESTALE;
 }
 
+/* Inspect a hold without dropping it. ua->lock must remain held through
+ * the matching release, so nobody can acquire an intervening hold. */
+int ua_pool_last_hold(struct ua_pool_owner *o, const struct ua_pool_lease *lease, bool *last)
+{
+	int ret;
+
+	if (!o || !last)
+		return -EINVAL;
+	mutex_lock(&o->lock);
+	ret = ua_pool_release_locked(o, lease, last, true);
+	mutex_unlock(&o->lock);
+	return ret;
+}
+
 int ua_pool_release(struct ua_pool_owner *o, const struct ua_pool_lease *lease)
 {
 	return ua_pool_release_last(o, lease, NULL);
@@ -400,7 +418,7 @@ int ua_pool_release_last(struct ua_pool_owner *o,
 	if (!o)
 		return -EINVAL;
 	mutex_lock(&o->lock);
-	ret = ua_pool_release_locked(o, lease, last);
+	ret = ua_pool_release_locked(o, lease, last, false);
 	mutex_unlock(&o->lock);
 	return ret;
 }
@@ -433,7 +451,7 @@ int ua_pool_reserve_batch(struct ua_pool_owner *o,
 	}
 	if (ret) {
 		while (i)
-			WARN_ON_ONCE(ua_pool_release_locked(o, &out[--i], NULL));
+			WARN_ON_ONCE(ua_pool_release_locked(o, &out[--i], NULL, false));
 		memset(out, 0, sizeof(*out) * count);
 	}
 	mutex_unlock(&o->lock);

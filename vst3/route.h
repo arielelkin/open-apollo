@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
+#include "calibration.h"
 #include "channel.h"
 #include <algorithm>
 #include <cmath>
@@ -10,8 +11,10 @@ namespace oa {
 // frames on an active run. Give both independently scheduled clients
 // headroom, then use the measured offset down to the individual sample.
 class Route {
-    static constexpr unsigned prebuffer = 12;
     const unsigned lag;
+    const unsigned prebuffer;
+    const bool holdSilence;
+    unsigned quiet = 0;
     uint32_t run = 0;
     uint64_t sent = 0;
     ControlPoint demand{};
@@ -36,12 +39,18 @@ class Route {
     }
 
 public:
-    explicit Route(unsigned lag) : lag(lag) {}
+    // Divide the fixed latency left after the measured DSP round trip
+    // between the two queues. Shorter paths can absorb longer DAW stalls
+    // without delaying the insert or borrowing from the host block budget.
+    explicit Route(unsigned lag, bool holdSilence = false)
+        : lag(lag), prebuffer(holdSilence ? (delay - lag) / (2 * quantum) : 12),
+          holdSilence(holdSilence) {}
     const ControlPoint& target() const { return demand; }
     uint32_t playing() const { return run; }
     void reset() {
         run = 0;
         sent = 0;
+        quiet = 0;
         buffered = started = audible = false;
         demand = {};
     }
@@ -80,6 +89,19 @@ public:
         if (client.run.load(std::memory_order_acquire) != run)
             return idle;
 
+        // Only a live, non-reverb lane can wait out a stopped host.
+        // Require more than both pipelines' worth of uninterrupted
+        // digital zeroes in this run. Keep the actual head and all
+        // indices in place while the host rebuilds the normal lead.
+        if (holdSilence) {
+            if (head.audio != Samples{} || in != Samples{})
+                quiet = 0;
+            else if (quiet <= delay + Calibration::maxLag)
+                quiet += quantum;
+            else if (queued < prebuffer)
+                return idle;
+        }
+
         // Continue processing actual leading silence while a restored
         // preset settles. No program audio has reached the DSP yet. Keep
         // the first nonzero block intact until its own target is confirmed.
@@ -88,6 +110,7 @@ public:
                 // Allow for another host callback plus two periods of
                 // scheduling jitter before the fixed presentation time.
                 if (queued * quantum + lag + maxHostFrames + 2 * quantum >= delay) {
+                    client.missedRevision.store(demand.revision);
                     client.controls.missedRun.store(run);
                     return lost(presetLate);
                 }

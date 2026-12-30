@@ -2134,7 +2134,7 @@ static int monitor;
 static struct ua_plugin_host {
     u32 mkii_insert_id, epoch, board_query_failures, xact_leaked, n_instances, mkii_taps;
     u32 mkii_service_gen;
-    bool mkii_started, mkii_failed, mkii_writing, mkii_virtual, mkii_desktop_insert, fence[2];
+    bool mkii_started, mkii_failed, mkii_writing, mkii_virtual, mkii_desktop_insert, mkii_live_insert, fence[2];
 } host;
 struct ua_device { typeof(host) *host; struct ua_audio audio; u32 mixer_rb_data[4], mkii_clock;
                    bool mixer_rb_seen, aceface_done, mkii_pcm_failed; };

@@ -208,7 +208,7 @@ The Console installer copies the matching VST3 into `~/.vst3` (or
 copy outside that search path first. Rerun the same command after
 an interrupted installation. Reinstalling without `--legacy1176`
 removes the managed VST3 and helper, so keep that option for projects
-using the insert. With both packages provisioned, Console requests
+using the insert. With both packages provisioned in the fixed-title configuration, Console requests
 `prepare-1176` by default.
 An explicit **1176 for DAWs** choice persists across launches. Turn it
 off while disconnected for ordinary tracking with direct input monitoring.
@@ -234,11 +234,11 @@ with complete builds. A marker alone never grants authorization.
 
 For Pultec EQP-1A Legacy, add `--classic "$WORK/eqp"`. The installer
 selects the pinned startup, control bank and seven additional modules.
-When EQP is selected, the service supplies both `mkii_classic=10` and
+For a fixed EQP session, the service supplies both `mkii_classic=10` and
 `mkii_insert_render_id=2067` to the matching driver. The mono Virtual 1
 path has only been tested offline. Hardware wet response is unverified.
 
-Select one installed title in Console while disconnected. On connection,
+Without `--live-inserts`, select one installed title in Console while disconnected. On connection,
 the service checks the board for that title's family and the driver checks
 again before creating the exact selected program. The cold probe admits
 one instance. A second title needs another probe. To remove an installation
@@ -247,12 +247,64 @@ Recovery can identify a complete staged set of modules. If an interruption
 left only a subset, preserve it for inspection and follow the interrupted
 session guidance. Never force release of a live instance.
 
-These extra profiles are for attended validation. On the BX 20, START is
+These extra profiles are for attended validation. In fixed BX 20 mode, START is
 followed by dry sequences 23 and 26 with PCM closed. Delay measurement
 then uses the normal audio path. Sequences 29 and 32 restore the wet mix
 while streaming. The DAW locator is published only when the return has
 settled. Failure to settle disables the insert for that session. An
 uncertain DSP write is terminal and must never be repeated.
+
+### Change the DAW insert during one desktop session
+
+This **opt-in, offline-tested** mode targets the Twin MkII DUO at native
+48 kHz. It keeps both dry inputs and stereo playback on the same duplex
+transport. One effect at a time can use the mono Virtual 1 lane. Continuous
+audio during changes still requires supervised hardware validation.
+
+Build `oa-live-desktop` alongside the existing VST3 and helper targets in
+the same configuration. Add `--live-inserts` to the service installation
+above, keeping `--legacy1176` and `--allow-preamp-relays`. Include each
+additional licensed profile with `--classic`. Use the same Console installer
+command as above. The installer checks the driver's live feature and
+binds the `desktop-live` permission to that exact module. A saved Off
+preference stays off. Enable DAW inserts while disconnected, then choose
+the VST3 in the DAW. Remove the active instance to free the lane for the
+next one. Bypass leaves the instance loaded.
+
+Console requests `prepare-live`. The service opens one private raw
+descriptor before PCM starts and passes a lifecycle socket to the audio
+worker at `grant`. After `revoke` and `activate`, the worker may send
+12-byte packets containing three native-endian unsigned 32-bit integers.
+The fields are operation, sequence and class code. A reply sets bit 31
+of the operation, echoes the sequence and replaces the code with the
+result. Result 0 confirms success, 1 declines a LOAD before CREATE, and
+2 disables the insert. A lost reply never permits a retry. The service
+declines a LOAD if the local seat is inactive, the title is absent or
+unauthorized, its bundle fails validation, or staging fails and cleans
+up successfully. Any completed board query still counts.
+
+1. `LOAD` (1) requires a silent lane. The sequence starts at one and
+   increases for every request, including denials. The service rechecks
+   the title marker and data, queries the board and stages only the
+   required modules. The kernel checks authorization again at CREATE.
+   A successful reply carries a new private control socket.
+2. `ACTIVATE` (2) uses the same sequence and class after the worker
+   measures the new path. For BX 20 the service restores wet processing
+   and waits for the quiet-return acknowledgement while still servicing
+   Console heartbeats and shutdown. A successful `ping` reports
+   `active <key>` only after activation completes.
+3. `RELEASE` (3) follows isolation of the old lane. It also retires a
+   canceled LOAD before activation. The service closes the control
+   socket and verifies DESTROY before accepting another LOAD.
+
+A failed initial calibration, an unsettled BX 20 return after confirmed
+wet writes, or a lost reply after a confirmed operation disables the
+insert while stereo continues. On `quiesce` the service closes the worker
+sockets. Any remaining healthy effect is retired after both streams close.
+The service checks each placement, START and cumulative release receipt
+in order, along with board-query and DSP totals. Lost device identity,
+failed staging cleanup and uncertain DSP operations end insert service
+and require verified physical removal.
 
 ## Session contract
 
@@ -264,7 +316,8 @@ checks the precise model, DSP ownership, firmware and cold boot words.
 
 One authenticated connection to `/run/open-apollo-twin.sock` receives
 `ready 2` and keeps the lease until teardown. Each line contains a single
-verb and receives `ok` followed by a space and that verb. No operation
+verb and normally receives `ok` followed by a space and that verb. Insert
+status replies can also report `active <key>`, `inactive` or `fault`. No operation
 accepts arguments. A rejected request closes the connection.
 
 1. `prepare` verifies the installed files, stages the five private firmware
@@ -285,7 +338,9 @@ accepts arguments. A rejected request closes the connection.
    **all ALSA handles, including control**, before `stop`. Send `remove`
    after the DSPs settle. The worker requires idle streams, confirmed
    controls, healthy transport
-   and completion of two stops and five releases before unloading.
+   and completion of two stops and five releases before unloading. With
+   Virtual 1 enabled, three strips stop and effect releases are counted
+   in addition to the five shared modules.
 5. On physical loss after revocation, close all handles and use `detach`
    alone. The worker requires matching registration and surprise removal
    messages, disappearance of the original nodes and an empty driver.

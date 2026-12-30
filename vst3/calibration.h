@@ -35,15 +35,20 @@ struct Calibration {
         return 0;
     }
 
-    unsigned match(unsigned start) const {
+    // The latency reference must retain its polarity. On other buses
+    // either polarity would indicate an unwanted copy of the marker.
+    unsigned match(unsigned start, const float* trace = nullptr) const {
+        const auto* samples = trace ? trace : captured.data();
         unsigned best = 0;
         double peak = 0, power = 0;
         for (unsigned lag = minLag; lag <= maxLag; ++lag) {
             double dot = 0;
-            const auto* signal = captured.data() + start + lag;
+            const auto* signal = samples + start + lag;
             for (unsigned j = 0; j < marker.size(); ++j)
                 dot += marker[j] * signal[j];
-            if (start == second)
+            if (trace)
+                dot = std::abs(dot);
+            else if (start == second)
                 dot = -dot;
             if (dot > peak) {
                 best = lag;
@@ -51,7 +56,7 @@ struct Calibration {
             }
         }
         for (unsigned j = 0; j < marker.size(); ++j) {
-            double sample = captured[start + best + j];
+            double sample = samples[start + best + j];
             power += sample * sample;
         }
         // Reject silence and unrelated peaks. A nonlinear return need

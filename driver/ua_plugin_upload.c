@@ -195,6 +195,10 @@ int ua_plugin_upload(struct ua_device *ua, unsigned int dsp,
 	if (!x)
 		return -ENOMEM;
 	x->epoch = epoch;
+	/* Strip startup uses the same SDK form before there is an instance.
+	 * host->mutex serializes both upload paths and the instance count. */
+	if (h->mkii_live_insert && h->n_instances)
+		ua_mkii_bind_live(h, x);
 	ret = ua_upload_build(x, e, dest, form);
 	if (ret) {
 		ua_xact_discard(ua, x);

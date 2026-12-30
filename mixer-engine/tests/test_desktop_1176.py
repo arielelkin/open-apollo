@@ -64,6 +64,31 @@ def test_unlicensed_session_is_consumed(rig, word):
         rig.host.start()
 
 
+@pytest.mark.parametrize("running", [True, False])
+def test_streaming_legacy_release_or_final_close(rig, tmp_path, running):
+    def create(**kwargs):
+        rig.ops, rig.instances = 12, 1
+        return NativeInstance(7, 1, 2)
+
+    def read(*args, **kwargs):
+        if not rig.driver.start.called:
+            rig.ops = 268
+        return (1,)
+
+    rig.driver.create.side_effect = create
+    rig.driver.service.side_effect = read
+    host = d.Host(42, d.load_bundle(tmp_path), streaming=True)
+    assert host.start()
+    host.live(object())
+    assert host.handle == 7
+    if not running:
+        rig.ops = 4
+    host.destroy(running=running)
+    assert rig.ops == (3 if running else 0)
+    with pytest.raises(RuntimeError):
+        host.start()
+
+
 def test_single_live_binding(rig):
     host = rig.host
     assert host.authorize() and host.queries == 1
@@ -83,7 +108,7 @@ def test_single_live_binding(rig):
             operation()
 
 
-def _named_lease(rig, monkeypatch, key, bundle):
+def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False):
     """Run the actual owner and its sequenced socket against the offline mapper."""
     from tools.build_1176 import Transcript
     from vst3_1176 import ControlPort
@@ -99,19 +124,26 @@ def _named_lease(rig, monkeypatch, key, bundle):
             return result
         return run
 
-    rig.driver.create.side_effect = operation(memory.create, 268)
+    rig.driver.create.side_effect = operation(memory.create, 12 if streaming else 268)
     rig.driver.start.side_effect = operation(memory.start, 12)
-    rig.driver.destroy.side_effect = operation(memory.destroy, 0)
+    rig.driver.destroy.side_effect = operation(memory.destroy, 3 if streaming else 0)
+    if streaming:
+        def staged_service(instance, **kwargs):
+            result = memory.service(instance, **kwargs)
+            if not memory.live:
+                rig.ops = 268
+            return result
+        rig.driver.service.side_effect = staged_service
     # A legacy-only license must not satisfy another family.
-    assert not d.Host(42, bundle).start()
+    assert not d.Host(42, bundle, streaming=streaming).start()
     rig.driver.create.assert_not_called()
     profile = profiles.PROFILES[key]
     rig.words[profile.render_id - d.plugin_license.BOARD_BASE] = 0x81000000
-    host = d.Host(42, bundle)
+    host = d.Host(42, bundle, streaming=streaming)
     assert host.start()
     assert rig.driver.create.call_args.kwargs["render_id"] == profile.render_id
     assert host.uploads == len(bundle.modules)
-    rig.ops = 8
+    rig.ops = 12 if streaming else 8
     owner, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     with owner, client:
         host.live(owner)
@@ -130,8 +162,8 @@ def _named_lease(rig, monkeypatch, key, bundle):
         assert host._controls.values == tuple(values)
         assert host.tx == rig.driver.service.call_count + 4 + host.uploads
         assert host.writes > profiles.write_count(memory.calls[0][1]["commands"])
-    rig.ops = 4
-    host.destroy()
+    rig.ops = 12 if streaming else 4
+    host.destroy(running=streaming)
     assert (host.bound, host.queries, host.inserts, host.edits) == (True, 2, 1, edits)
     assert memory.instance is None
 
@@ -157,13 +189,14 @@ def test_collection_family_does_not_select_an_arbitrary_member(rig, monkeypatch)
 
 @pytest.mark.skipif("OA_TEST_CLASSICS" not in os.environ, reason="optional local mapper data")
 @pytest.mark.parametrize("key", profiles.PROFILES)
-def test_generated_named_lease(key, rig, monkeypatch, tmp_path):
+@pytest.mark.parametrize("streaming", [False, True])
+def test_generated_named_lease(key, rig, monkeypatch, tmp_path, streaming):
     origin = Path(os.environ["OA_TEST_CLASSICS"]) / key
     stage = tmp_path / key
     stage.mkdir()
     for name in profiles.files(key, (origin / "startup.json").read_bytes()):
         (stage / name).write_bytes((origin / name).read_bytes())
-    _named_lease(rig, monkeypatch, key, d.load_bundle(stage, key=key))
+    _named_lease(rig, monkeypatch, key, d.load_bundle(stage, key=key), streaming=streaming)
 
 
 def test_admitted_family_codes_match_the_published_processor():

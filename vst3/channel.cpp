@@ -21,6 +21,7 @@ namespace oa {
 namespace {
 constexpr int seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
 constexpr uint32_t protocol = classCode ? 0x4f414300 | classCode : 0x4f413105;
+constexpr uint32_t liveStamp(const Title& title) { return 0x4f414c00 | title.code; }
 constexpr int backlog = 16;
 
 bool sizedAndSealed(int fd) {
@@ -77,13 +78,13 @@ const char* activeSession(uid_t& uid, char (&line)[64]) {
     return name;
 }
 
-int endpoint(bool server, uid_t uid, const char* name) {
+int endpoint(bool server, uid_t uid, const char* name, const char* key = OA_KEY) {
     // Abstract socket. A separate name permits an isolated workstation
     // session without changing a host's normal plug-in search path.
     sockaddr_un a{};
     a.sun_family = AF_UNIX;
-    int n = std::snprintf(a.sun_path + 1, sizeof(a.sun_path) - 1, "oa." OA_KEY ".1.%u.%s",
-                          uid, name ? name : "default");
+    int n = std::snprintf(a.sun_path + 1, sizeof(a.sun_path) - 1, "oa.%s.1.%u.%s",
+                          key, uid, name ? name : "default");
     if (n <= 0 || size_t(n) >= sizeof(a.sun_path) - 1)
         return -1;
     int s = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -104,8 +105,7 @@ bool local(int s, uid_t uid) {
            len == sizeof(cred) && cred.uid == uid;
 }
 
-bool transfer(int socket, int& fd, bool send) {
-    uint32_t stamp = send ? protocol : 0;
+bool transfer(int socket, int& fd, bool send, uint32_t& stamp) {
     iovec data{&stamp, sizeof(stamp)};
     alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
     msghdr msg{};
@@ -135,7 +135,7 @@ bool transfer(int socket, int& fd, bool send) {
         else
             ::close(received);
     }
-    return n == sizeof(stamp) && stamp == protocol && c->cmsg_len == CMSG_LEN(sizeof(fd)) &&
+    return n == sizeof(stamp) && c->cmsg_len == CMSG_LEN(sizeof(fd)) &&
            !(msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC));
 }
 Channel* map(int fd) {
@@ -149,7 +149,11 @@ int listenForProcessor() {
     return endpoint(true, getuid(), std::getenv(OA_ENV "_SESSION"));
 }
 
-bool Connection::connect() {
+int listenLive(const Title& title, const char* session) {
+    return endpoint(true, getuid(), session, title.key);
+}
+
+bool Connection::connect(const Title& title) {
     close();
     uid_t uid = peerUid();
     const char* name = std::getenv(OA_ENV "_SESSION");
@@ -159,11 +163,13 @@ bool Connection::connect() {
         if (!name)
             return false;
     }
-    socket = endpoint(false, uid, name);
+    socket = endpoint(false, uid, name, title.key);
+    uint32_t stamp = 0;
     pollfd ready{socket, POLLIN, 0};
     int fd = -1;
     if (socket >= 0 && local(socket, uid) && poll(&ready, 1, 200) == 1 &&
-        transfer(socket, fd, false) && sizedAndSealed(fd))
+        transfer(socket, fd, false, stamp) && (stamp == protocol || stamp == liveStamp(title)) &&
+        sizedAndSealed(fd))
         audio = map(fd);
     simulation = audio && name && !std::strncmp(name, "test-", 5);
     if (fd >= 0)
@@ -173,7 +179,7 @@ bool Connection::connect() {
     return audio;
 }
 
-bool Connection::offer(int listener) {
+bool Connection::offer(int listener, const Title* dynamic) {
     if (audio)
         return false;
     // A project may have closed while its connection waited behind
@@ -182,7 +188,7 @@ bool Connection::offer(int listener) {
         socket = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
         if (socket < 0)
             return false;
-        if (!gone() && local(socket, peerUid()))
+        if (!gone() && local(socket, dynamic ? getuid() : peerUid()))
             break;
         close();
     }
@@ -192,7 +198,10 @@ bool Connection::offer(int listener) {
     if (fd >= 0 && !ftruncate(fd, sizeof(Channel)) && !fcntl(fd, F_ADD_SEALS, seals)) {
         if (auto* ptr = map(fd)) {
             audio = new (ptr) Channel{};
-            if (!transfer(socket, fd, true))
+            uint32_t stamp = dynamic ? liveStamp(*dynamic) : protocol;
+            if (dynamic)
+                audio->admission.store(Admission::waiting);
+            if (!transfer(socket, fd, true, stamp))
                 close();
         }
     }

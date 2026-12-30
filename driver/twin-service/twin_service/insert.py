@@ -5,7 +5,10 @@ from contextlib import contextmanager
 import os
 import select
 import socket
+import struct
+import subprocess
 import sys
+import time
 
 from . import validation
 from .profile import FW, MOD, ROOT, need
@@ -39,26 +42,42 @@ def clear_resources():
     clear_bills(root, ("plugins", "modules"), pins)
 
 
+class StageUnavailable(RuntimeError):
+    """Staging failed before CREATE and all owned temporary files were removed."""
+
+
 @contextmanager
 def resources(modules):
     """Keep the extra compiled modules visible to request_firmware only for CREATE."""
     root = FW.parent / "universal-audio"
     folder = root / "plugins" / "modules"
     created = []
-    check_conflicts()
+    ready = False
+    tracked = True
     try:
+        check_conflicts()
         for path in (root, folder.parent, folder):
             path.mkdir(mode=0o700)
+            tracked = False
             created.append((path, path.lstat(), True))
+            tracked = True
         files = {folder / (pin + ".bill"): data for pin, data in modules.items()}
         files[root / STAGE_MARKER] = (ROOT / "ua_apollo.ko.sha256").read_bytes()
         for path, data in files.items():
             with path.open("xb") as f:
+                tracked = False
                 created.append((path, os.fstat(f.fileno()), False))
+                tracked = True
                 os.fchmod(f.fileno(), 0o600)
                 f.write(data)
+        ready = True
         yield
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        if ready or not tracked:
+            raise
+        raise StageUnavailable("unable to stage effect modules") from error
     finally:
+        # Cleanup failure supersedes any recoverable setup error.
         for path, original, directory in reversed(created):
             need(os.path.samestat(original, path.lstat()), "plug-in staging replaced")
             if directory:
@@ -70,25 +89,30 @@ def resources(modules):
 class InsertLease:
     """One PCM lifetime, one effect on the Virtual 1 strip, no per-DAW hardware opens."""
 
+    dynamic = False
+
     def __init__(self, key="1176"):
+        self.fd = self.host = self.port = None
+        self.listening = self.failed = False
+        self.key = key
+        self.code, self.render_id = 0, 2054
+        if not self.dynamic:
+            if key != "1176":
+                from desktop_classics import PROFILES
+                profile = PROFILES[key]
+                self.code, self.render_id = profile.code, profile.render_id
+            self.bundle = self.load_bundle(key)
+
+    def load_bundle(self, key):
         # Installed alongside serve only by the explicit plug-in option. Import
         # under isolated Python, never from a desktop path or a user bundle.
         from desktop_1176 import load_bundle
 
-        self.key = key
-        self.code, self.render_id = 0, 2054
-        if key != "1176":
-            from desktop_classics import PROFILES
-            profile = PROFILES[key]
-            self.code, self.render_id = profile.code, profile.render_id
-        folder = ROOT / ("legacy1176" if not self.code else "classic-" + key)
+        folder = ROOT / ("legacy1176" if key == "1176" else "classic-" + key)
         trusted(folder, directory=True)
         for path in folder.iterdir():
             trusted(path)
-        self.bundle = load_bundle(folder, key=key)
-        self.fd = self.host = self.port = None
-        self.listening = False
-        self.failed = False
+        return load_bundle(folder, key=key)
 
     def counts(self):
         h = self.host
@@ -96,7 +120,7 @@ class InsertLease:
             return validation.Insert()
         charge = (validation.Charge(h.render_id, h.uploads, h.fills, h.tx, h.writes)
                   if h.code else None)
-        return validation.Insert(h.queries, h.inserts, h.bound, h.edits, h.polls, charge)
+        return validation.Insert(h.queries, h.inserts, h.bound, h.edits, h.polls, charge, h.handle)
 
     def idle_refs(self, raw_id):
         if self.fd is None:
@@ -113,6 +137,9 @@ class InsertLease:
         self.refs = (MOD / "refcnt").read_text().strip()
         need(self.refs in ("1", "2"), "unexpected raw open references")
         device.idle()
+        if self.dynamic:
+            self.device = device
+            return True
         self.host = Host(self.fd, self.bundle)
         licensed = self.host.authorize()
         device.check(live=True)
@@ -124,8 +151,7 @@ class InsertLease:
         return True
 
     def offer(self, client):
-        # The only transferred handle is a local socket. The audio helper
-        # can submit five bounded parameters and receive a confirmed meter.
+        # The only transferred handle is a local control or lifecycle socket.
         self.port, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         with peer:
             need(socket.send_fds(client, [b"+"], [peer.fileno()]) == 1, "control fd transfer")
@@ -145,6 +171,13 @@ class InsertLease:
             self.disconnect()
             return
         self.listening = True
+
+    def quiesce(self):
+        need(self.host.bound, "insert not active")
+        self.listening = False
+
+    def inactive(self):
+        return self.host.bound and self.port is None
 
     def quiet_return(self):
         """Only the PCM owner can observe the tail after wet restoration."""
@@ -197,3 +230,213 @@ class InsertLease:
                 self.host.invalidate()
             os.close(self.fd)
             self.fd = None
+
+
+FRAME = struct.Struct("=III")
+LOAD, ACTIVATE, RELEASE = 1, 2, 3
+REPLY = 0x80000000
+
+
+class LiveInsertLease(InsertLease):
+    """One raw owner and one lifecycle socket across sequential effect generations."""
+
+    dynamic = True
+
+    def __init__(self):
+        super().__init__("live")
+        self.history = []
+        self.sequence = 0
+        self.activated = False
+        self.wet_deadline = None
+        self.control = None
+
+    def counts(self):
+        return self.snapshot()._replace(previous=tuple(self.history))
+
+    def snapshot(self):
+        item = super().counts()
+        if self.host is None:
+            return item
+        return item._replace(sequence=self.sequence, key=self.host.key)
+
+    def activate(self):
+        need(self.port is not None and not self.activated, "invalid live binding")
+        self.port.setblocking(False)
+        self.activated = self.listening = True
+        # The unprocessed Virtual lane may already have failed calibration.
+        try:
+            if not self.port.recv(1, socket.MSG_PEEK):
+                self.disconnect()
+        except BlockingIOError:
+            pass
+        except ConnectionResetError:
+            self.disconnect()
+
+    def quiesce(self):
+        need(self.activated, "live worker not active")
+        # Wake the broker even if it is waiting on a queued request or wet
+        # acknowledgement. Retain the raw fd and lease for stopped retirement.
+        self.disconnect()
+
+    def active_key(self):
+        if self.listening and self.control is not None and self.host.bound and self.wet_deadline is None:
+            return self.host.key
+
+    def inactive(self):
+        return self.activated and self.port is None
+
+    def disconnect(self):
+        if self.control is not None:
+            self.control.close()
+            self.control = None
+        self.wet_deadline = None
+        super().disconnect()
+
+    def archive(self):
+        receipt = self.snapshot()
+        self.history.append(receipt)
+        usage = receipt.usage() if receipt.inserts else None
+        print(f"Virtual 1 seq={receipt.sequence} key={receipt.key} handle={receipt.handle} "
+              f"queries={receipt.queries} bound={receipt.bound} destroyed={receipt.inserts} "
+              f"tx={usage.transactions if usage else 0} releases={usage.modules if usage else 0}",
+              file=sys.stderr)
+        self.host.invalidate()
+        self.host = None
+
+    def load(self, code):
+        from desktop_1176 import Host
+        from desktop_classics import PROFILES
+
+        keys = {0: "1176", **{profile.code: key for key, profile in PROFILES.items()}}
+        need(code in keys, "unsupported live insert class")
+        key = keys[code]
+        if not self.device.live_title(key):
+            print(f"Virtual 1 seq={self.sequence} key={key} unavailable", file=sys.stderr)
+            return False
+        # Only local bundle parsing is recoverable here. Device identity,
+        # capabilities and board I/O stay outside the refusal handler.
+        try:
+            bundle = self.load_bundle(key)
+            host = Host(self.fd, bundle, streaming=True)
+            need(host.code == code, "unexpected profile identity")
+        except (OSError, ValueError, RuntimeError, KeyError) as error:
+            print(f"Virtual 1 seq={self.sequence} key={key} bundle rejected: {error}", file=sys.stderr)
+            return False
+        self.host = host
+        if not self.host.authorize():
+            self.archive()
+            return False
+        try:
+            with resources(bundle.modules):
+                need(not self.device.terminating and self.host.start(), "failed to place live effect")
+        except StageUnavailable:
+            self.archive()  # The successful board query still counts.
+            return False
+        return True
+
+    def transition(self, op, seq, code):
+        if op == LOAD:
+            need(self.host is None and seq == self.sequence + 1, "invalid LOAD generation")
+            self.sequence = seq
+            return self.load(code)
+
+        need(self.host is not None and seq == self.sequence and code == self.host.code,
+             "stale effect generation")
+        if op == ACTIVATE:
+            need(not self.host.bound and self.control is not None, "invalid live activation")
+            self.host.live(self.control)
+        elif op == RELEASE:
+            # One owner thread. A queued edit belongs only to the old socket.
+            if self.control is not None:
+                self.control.close()
+                self.control = None
+            self.host.destroy(running=True)
+            self.archive()
+        else:
+            raise RuntimeError("invalid effect operation")
+        return True
+
+    def packet(self):
+        try:
+            data, _, flags, _ = self.port.recvmsg(FRAME.size, 0, socket.MSG_DONTWAIT)
+        except ConnectionResetError:
+            self.disconnect()
+            return
+        if not data:
+            self.disconnect()
+            return
+        need(not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) and len(data) == FRAME.size,
+             "malformed lifecycle request")
+        op, seq, code = FRAME.unpack(data)
+        try:
+            ok = self.transition(op, seq, code)
+        except Exception:
+            self.reply(op, seq, 2)
+            raise
+        # All DSP work is confirmed. Losing the broker now disables the
+        # lane and retains any healthy effect for stopped retirement.
+        if op == ACTIVATE and self.host.key == "bx20":
+            try:
+                if self.control.send(b"W", socket.MSG_DONTWAIT) == 1:
+                    self.wet_deadline = time.monotonic() + 11
+                    return
+            except OSError:
+                pass
+            self.wet_reply([])
+            return
+        self.reply(op, seq, int(not ok))
+
+    def reply(self, op, seq, result):
+        reply = FRAME.pack(op | REPLY, seq, result)
+        try:
+            if not result and op == LOAD:
+                self.control, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                with peer:
+                    sent = socket.send_fds(self.port, [reply], [peer.fileno()], socket.MSG_DONTWAIT)
+            else:
+                sent = self.port.send(reply, socket.MSG_DONTWAIT)
+            if sent == len(reply):
+                return
+        except OSError:
+            pass
+        self.disconnect()
+
+    def wet_reply(self, readable):
+        # The Console connection stays responsive throughout spring decay.
+        try:
+            ok = (self.control in readable and self.port not in readable
+                  and self.control.recv(2, socket.MSG_DONTWAIT) == b"Q")
+        except OSError:
+            ok = False
+        self.wet_deadline = None
+        self.reply(ACTIVATE, self.sequence, 0 if ok else 2)
+        if not ok:
+            print("BX 20 wet return unavailable, stereo continues", file=sys.stderr)
+            self.disconnect()
+
+    def wait(self, client):
+        while self.listening:
+            sockets = [client, self.port]
+            if self.control is not None and self.host.bound:
+                sockets.append(self.control)
+            timeout = None if self.wet_deadline is None else max(0, self.wet_deadline - time.monotonic())
+            readable, _, _ = select.select(sockets, [], [], timeout)
+            if client in readable or self.device.terminating:
+                return
+            try:
+                if self.wet_deadline is not None:
+                    self.wet_reply(readable)
+                elif self.port in readable:
+                    self.packet()
+                else:
+                    try:
+                        packet = self.control.recv(1, socket.MSG_PEEK)
+                    except ConnectionResetError:
+                        packet = b""
+                    if packet:
+                        self.host.service()
+                    else:
+                        self.control.close()
+                        self.control = None
+            except Exception as error:
+                self.fault(error)

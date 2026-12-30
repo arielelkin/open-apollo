@@ -129,6 +129,12 @@ MODULE_INFO(mkii_desktop_insert, "1");
 MODULE_PARM_DESC(mkii_desktop_insert,
 		 "Twin MkII DUO: one authorized Virtual 1 insert alongside two dry inputs and desktop MON/HP at native 48 kHz, direct sends disabled (default off)");
 
+static bool mkii_live_insert;
+module_param(mkii_live_insert, bool, 0444);
+MODULE_INFO(mkii_live_insert, "1");
+MODULE_PARM_DESC(mkii_live_insert,
+		 "Twin MkII DUO: allow sequential pinned Virtual 1 effects during the first desktop duplex session (default off)");
+
 bool ua_mkii_relay_profile(void)
 {
 	return ua_mkii_desktop() && mkii_preamp_edits && mkii_source_switch &&
@@ -5195,8 +5201,9 @@ bool ua_mkii_insert_stopped(struct ua_device *ua)
 	       ua_read(ua, UA_REG_DMA_CTRL) == 7;
 }
 
-/* Staging and routing are stopped-only. A running SERVICE transaction
- * requires both halves of a verified duplex transport. */
+/* Static profiles stage before PCM. The live desktop profile only admits
+ * operations between the first duplex START and the first STOP. Hardware
+ * restoration after STOP uses ua_mkii_insert_stopped() independently. */
 bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
 {
 	struct ua_plugin_host *h = ua->host;
@@ -5212,9 +5219,17 @@ bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
 	    !ua_pool_owner_idle(h->dsp[0].pools) || !ua_mkii_layout_ready(ua, false) ||
 	    ua_strips_mkii_monitor(ua) != 0)
 		return false;
-	/* One staging window before desktop PCM. Once streaming starts,
-	 * only SERVICE on this original duplex generation can pass here.
-	 * DESTROY uses the separate stopped-hardware gate. */
+	/* The lane can be empty, staging, confirmed, routed or retiring.
+	 * Do not infer the health of the shared transport from route state. */
+	if (h->mkii_live_insert)
+		return running && h->mkii_desktop_insert && h->mkii_virtual && h->mkii_record &&
+		       h->mkii_insert_id == 2054 && !h->mkii_classic && h->n_instances <= 1 &&
+		       ua->mkii_pcm_open == 3 && a->transport_running && a->transport_gen == 1 &&
+		       !READ_ONCE(a->mkii_stops) && !a->clock_lock_changes &&
+		       a->clock_lock_valid && READ_ONCE(a->clock_locked) &&
+		       READ_ONCE(a->running_subs) == (BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC)) &&
+		       (!verify || !ua_mkii_monitor_failure(ua, false));
+	/* Static desktop staging is confined to the window before PCM. */
 	if (h->mkii_desktop_insert && a->transport_gen &&
 	    (!running || a->transport_gen != 1 || !a->transport_running ||
 	     READ_ONCE(a->mkii_stops)))
@@ -5243,7 +5258,7 @@ bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
 	return !verify || ua_mkii_insert_stopped(ua);
 }
 
-/* host->mutex pins the sole instance through mapping and ring retries.
+/* host->mutex serializes lane changes through mapping and ring retries.
  * Recheck its epoch, admission and transport before publication, then
  * exclude trigger(STOP) through the last doorbell only. */
 bool ua_mkii_insert_hold(struct ua_device *ua, struct ua_xact *x, unsigned long *flags)
@@ -5490,6 +5505,8 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	    (!mkii_test_bdf || !ua_strips_wanted() || identify_only))
 		return -EINVAL;
 	classic = ua_mkii_classic_lookup(mkii_classic, mkii_insert_render_id);
+	if (mkii_live_insert && (!mkii_desktop_insert || mkii_classic || mkii_insert_render_id != 2054))
+		return -EINVAL;
 	if (mkii_classic && (!classic || !mkii_desktop_insert))
 		return -EINVAL;
 	if (mkii_insert_virtual && (!mkii_insert_record ||
@@ -5569,6 +5586,7 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ua->host->mkii_record = mkii_insert_record;
 	ua->host->mkii_virtual = mkii_insert_virtual;
 	ua->host->mkii_desktop_insert = mkii_desktop_insert;
+	ua->host->mkii_live_insert = mkii_live_insert;
 
 	/* Enable device */
 	ret = pcim_enable_device(pdev);

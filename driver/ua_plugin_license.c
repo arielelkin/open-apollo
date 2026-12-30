@@ -138,7 +138,7 @@ int ua_plugin_board_query(struct ua_device *ua, u32 *words, u32 *date,
 	/* A developer profile consumes its one CREATE attempt even on denial. */
 	if ((h->mkii_classic && (h->admitted || h->refused)) ||
 	    (inventory && !ua_mkii_inventory_ready(ua, false)) ||
-	    (h->mkii_insert_id && (h->n_instances || !ua_mkii_insert_ready(ua, false, false)))) {
+	    (h->mkii_insert_id && (h->n_instances || !ua_mkii_insert_ready(ua, h->mkii_live_insert, false)))) {
 		mutex_unlock(&ua->lock);
 		ua_xact_discard(ua, x);
 		return -EBUSY;
@@ -148,6 +148,7 @@ int ua_plugin_board_query(struct ua_device *ua, u32 *words, u32 *date,
 		h->board_queries++;
 	mutex_unlock(&ua->lock);
 	x->epoch = e;
+	ua_mkii_bind_live(h, x);
 	x->rx_fill = UA_BQ_SENTINEL;
 	/* The owned request's low 32 bits, as the original sends its own */
 	cookie = lower_32_bits((uintptr_t)x);
@@ -159,18 +160,19 @@ int ua_plugin_board_query(struct ua_device *ua, u32 *words, u32 *date,
 	ua_xact_inline(x, UA_BQ_CMD_QUERY, cookie, 0, 0);
 	ret = ua_xact_map(ua, x);
 	if (inventory || h->mkii_insert_id) {
-		/* No sleep, retry or other producer between the final cold-ring
+		/* No sleep, retry or other producer between the final ring
 		 * check and submission. No retry after an uncertain answer. */
 		mutex_lock(&ua->lock);
 		if (!ret && !(inventory ? ua_mkii_inventory_ready(ua, true) :
-			      ua_mkii_insert_ready(ua, false, true))) {
+			      ua_mkii_insert_ready(ua, h->mkii_live_insert, true))) {
 			mutex_unlock(&ua->lock);
 			ua_xact_discard(ua, x);
 			return -EBUSY;
 		}
-		h->board_queries++;
 		if (!ret)
 			ret = ua_xact_submit(ua, x);
+		if (!h->mkii_live_insert || !ret)
+			h->board_queries++;
 		mutex_unlock(&ua->lock);
 	} else if (!ret) {
 		ret = ua_xact_publish(ua, x);
@@ -180,6 +182,8 @@ int ua_plugin_board_query(struct ua_device *ua, u32 *words, u32 *date,
 	ret = ua_xact_wait(ua, x, UA_BQ_WAIT_MS);
 
 	mutex_lock(&ua->lock);
+	if (!ret && !ua_mkii_live_complete(ua, h, x))
+		ret = -ESTALE;
 	if (!ret) {
 		r = ua_xact_reply(x, 0);
 		if (le32_to_cpu(r[0]) != UA_BQ_REPLY ||
@@ -205,6 +209,8 @@ int ua_plugin_board_query(struct ua_device *ua, u32 *words, u32 *date,
 
 fail_unpublished:
 	ua_xact_discard(ua, x);
+	if (h->mkii_live_insert)
+		return ret == -EAGAIN ? -EBUSY : ret;
 	mutex_lock(&ua->lock);
 	h->board_query_failures++;
 	mutex_unlock(&ua->lock);

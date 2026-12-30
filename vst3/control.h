@@ -28,13 +28,24 @@ constexpr Positions initialPositions{16384, 20480, 16384, 21823, 0};
 
 // Reserve the nearest cell for the exact factory value, including
 // LN Release and the coarser Rev A / AE gain and timing banks.
+struct Title {
+    const char* key;
+    uint32_t code;
+    bool spring;
+    Positions limits, steps, preset;
+
+    constexpr uint32_t quantize(size_t index, uint32_t raw) const {
+        if (limits[index] != 32768)
+            return raw;
+        const auto stride = steps[index];
+        const auto cell = (raw + stride / 2) / stride;
+        const auto factory = preset[index];
+        return cell == (factory + stride / 2) / stride ? factory : cell * stride;
+    }
+};
+constexpr Title compiledTitle{OA_KEY, classCode, reverb, maxima, strides, initialPositions};
 constexpr uint32_t quantize(size_t index, uint32_t raw) {
-    if (maxima[index] != 32768)
-        return raw;
-    const auto stride = strides[index];
-    const auto cell = (raw + stride / 2) / stride;
-    const auto preset = initialPositions[index];
-    return cell == (preset + stride / 2) / stride ? preset : cell * stride;
+    return compiledTitle.quantize(index, raw);
 }
 
 constexpr uint32_t noNeedle = UINT32_MAX;

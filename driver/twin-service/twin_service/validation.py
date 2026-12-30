@@ -47,6 +47,24 @@ class Insert(NamedTuple):
     edits: int = 0
     polls: int = 0
     charge: Charge | None = None
+    handle: int | None = None
+    sequence: int = 0
+    key: str = ""
+    previous: tuple = ()  # Immutable snapshots of retired generations and clean denials.
+
+    def attempts(self):
+        return (*self.previous, self)
+
+    def releases(self):
+        return sum(item.usage().modules for item in self.attempts() if item.inserts)
+
+    def marker(self):
+        for item in reversed(self.attempts()):
+            if item.inserts:
+                return insert_receipt(self)
+            if item.queries == 2:
+                return "plug-in host: instance " + (str(item.handle) + " " if item.handle else "")
+        return "registered as "
 
     def usage(self):
         if self.charge is not None:
@@ -58,13 +76,15 @@ class Insert(NamedTuple):
 
     def sent(self, dsp, live, stopped):
         if not dsp:
-            return self.queries, 0, 0, 0, 0, 0, 0
+            return sum(item.queries for item in self.attempts()), 0, 0, 0, 0, 0, 0
         if not (live or stopped):
             return (0,) * 7
         # Five shared modules, two analog strips, one Virtual strip.
         tx, uploads, fills, specs, writes, releases = 8, 5, 26, 3, 6, 0
-        if self.inserts:
-            effect = self.usage()
+        for item in self.attempts():
+            if not item.inserts:
+                continue
+            effect = item.usage()
             tx += effect.transactions
             uploads += effect.modules
             fills += effect.fills
@@ -77,11 +97,15 @@ class Insert(NamedTuple):
 def receipt(insert):
     if insert is None:
         return RECEIPT
-    return f"DSP 1 teardown consumed: 3 stops, {5 + insert.usage().modules * insert.inserts} releases since probe"
+    return f"DSP 1 teardown consumed: 3 stops, {5 + insert.releases()} releases since probe"
 
 
 def insert_receipt(insert):
-    return f"DSP 1 teardown consumed: 0 stops, {insert.usage().modules} releases since probe"
+    return release_receipt(insert.releases())
+
+
+def release_receipt(count):
+    return f"DSP 1 teardown consumed: 0 stops, {count} releases since probe"
 
 
 def surprise_removal(messages, bdf, raw_name=None):
@@ -340,14 +364,20 @@ def log_check(log, bdf, stopped=False, finished=False, *, upstream=(), preflight
         events = [s for s in lines if "teardown" in s or "instance " in s
                   or s.startswith("input strips: queued")]
         expected = []
-        if insert.queries == 2:
-            placed = events and re.fullmatch(
-                rf"plug-in host: plug-in {insert.usage().render_id:#x} instance ([1-9]\d*) placed on DSP 1 \(not routed\)",
-                events[0])
-            need(placed, "missing insert placement")
-            expected += [events[0], f"plug-in host: instance {placed[1]} started on its DSP input"]
-        if insert.inserts:
-            expected.append(insert_receipt(insert))
+        releases = 0
+        for item in insert.attempts():
+            if item.queries != 2:
+                continue
+            index = len(expected)
+            placed = index < len(events) and re.fullmatch(
+                rf"plug-in host: plug-in {item.usage().render_id:#x} instance ([1-9]\d*) placed on DSP 1 \(not routed\)",
+                events[index])
+            need(placed and (item.handle is None or item.handle == int(placed[1])),
+                 "missing insert placement")
+            expected += [events[index], f"plug-in host: instance {placed[1]} started on its DSP input"]
+            if item.inserts:
+                releases += item.usage().modules
+                expected.append(release_receipt(releases))
         if stopped:
             expected += ["input strips: " + queued, consumed]
         need(events == expected, "unexpected instance or teardown order")
@@ -377,14 +407,18 @@ def state(clock, dsp, host, live, stopped=False, *, expected=NATIVE, insert=None
 
     virtual = int(insert is not None)
     if insert is not None:
-        need(expected in (NATIVE, COLD) and insert.inserts in (0, 1)
-             and insert.queries in ((2,) if insert.inserts else (0, 1))
-             and (insert.inserts or not insert.bound)
-             and insert.edits >= 0 and insert.polls >= 0
-             and (insert.bound or not (insert.edits or insert.polls))
-             and (live or stopped or not insert.queries), "unexpected insert phase")
-        require(rf"^authorization: {insert.queries} board queries \(0 failed\), "
-                rf"{insert.inserts} admitted, 0 refused$", host)
+        queries = admitted = 0
+        for item in insert.attempts():
+            need(expected in (NATIVE, COLD) and item.inserts in (0, 1)
+                 and item.queries in ((2,) if item.inserts else (0, 1))
+                 and (item.inserts or not item.bound)
+                 and item.edits >= 0 and item.polls >= 0
+                 and (item.bound or not (item.edits or item.polls))
+                 and (live or stopped or not item.queries), "unexpected insert phase")
+            queries += item.queries
+            admitted += item.inserts
+        require(rf"^authorization: {queries} board queries \(0 failed\), "
+                rf"{admitted} admitted, 0 refused$", host)
         require(rf"^bus_coef_cache\s+{6 if live or stopped else 0} of 448 cells, 0 replay\(s\)$", dsp)
         if live:
             require(r"^  strip 2: Virtual 1 \(DSP input 24\), instance 0x9d108, live ", dsp)

@@ -37,7 +37,7 @@ def classic_keys():
 def insert_bridge(key):
     if key == "1176":
         return INSERT_BRIDGE
-    require(key in classic_keys(), "unknown DAW insert")
+    require(key == "live" or key in classic_keys(), "unknown DAW insert")
     return INSERT_BRIDGE.with_name(f"oa-{key}-desktop")
 
 
@@ -578,6 +578,8 @@ class Supervisor:
             require(self.desktop and self.playback_args and plugins is None, "invalid insert owner")
             status, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             env[f"OPEN_APOLLO_{key.upper()}_SESSION"] = name
+            if key == "live":
+                env["OA_LIVE_KEYS"] = os.environ["OA_LIVE_KEYS"]
             try:
                 with worker, control:
                     fds = (control.fileno(), worker.fileno())
@@ -627,9 +629,18 @@ async def serve(folder, config, check, announce, *, card=None, plugins=None, pip
             # before launch. No asynchronous work between checks and open.
             supervisor.start_pcm(config(), writer, reader, plugins, insert=insert)
         period = DESKTOP_FRAMES if desktop else 2048
-        await supervisor.wait(lambda: supervisor.periods * period >= 24 * 2048, "duplex startup", timeout=4)
+        def primed():
+            return (supervisor.periods * period >= 24 * 2048 and
+                    (insert is None or bool(select.select([supervisor.insert_status], [], [], 0)[0])))
+
+        # A live worker measures its return off the audio thread. The PCM
+        # period count alone does not establish that the reply is ready.
+        await supervisor.wait(primed, "duplex startup", timeout=4)
         if insert is not None:
-            require(supervisor.insert_status.recv(2, socket.MSG_DONTWAIT) == b"R",
+            status = supervisor.insert_status.recv(2, socket.MSG_DONTWAIT)
+            # A disabled live lane has no lease or available listeners.
+            # The service sees its socket close and withholds DAW publication.
+            require(status == b"R" or (insert[3] == "live" and status == b"D"),
                     "DAW insert calibration incomplete")
         if card is not None:
             require_running(card, supervisor.players, period)
@@ -689,7 +700,12 @@ def insert_connection(card, lease):
         key, fd = "1176", int(os.environ["OA_1176_CONTROL"])
     else:
         key = os.environ.get("OA_INSERT_KEY")
-        require(key in classic_keys(), "unknown DAW insert")
+        if key == "live":
+            keys = os.environ.get("OA_LIVE_KEYS", "").split(",")
+            require(len(keys) == len(set(keys)) and "1176" in keys and
+                    set(keys) <= {"1176", *classic_keys()}, "invalid live DAW titles")
+        else:
+            require(key in classic_keys(), "unknown DAW insert")
         fd = int(os.environ.get("OA_INSERT_CONTROL", "-1"))
     require(fd >= 3, "missing DAW insert control connection")
     control = lease.enter_context(socket.socket(fileno=fd))

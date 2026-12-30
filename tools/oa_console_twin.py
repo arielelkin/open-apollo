@@ -83,14 +83,18 @@ def installed_bundle(key):
 
 
 def insert_options():
-    """Only matched installations are selectable. Never replace a missing title."""
+    """Derive the DAW's choices from matched service profiles and user bundles."""
     keys = ("1176", *classic_keys())
     options = ["off"]
+    live = (profile.ROOT / "desktop-live").is_file()
     if (ENGINE / "vst3_1176.py").is_file():
         for key in keys:
+            if live and key == "reve":
+                continue
             if not (profile.ROOT / ("desktop-" + key)).is_file():
                 continue
-            helper = INSERT_BRIDGE if key == "1176" else insert_bridge(key)
+            helper = insert_bridge("live") if live else (
+                INSERT_BRIDGE if key == "1176" else insert_bridge(key))
             if helper.is_file() and os.access(helper, os.X_OK) and installed_bundle(key):
                 options.append(key)
     try:
@@ -100,6 +104,13 @@ def insert_options():
     else:
         selected = "1176" if raw == b"on\n" else next(
             (key for key in keys[1:] if raw == (key + "\n").encode()), "off")
+    if live:
+        if "1176" not in options:
+            return ("off" if selected == "off" else "live"), ["off"]
+        options.append("live")
+        # A saved Off stays off. The DAW chooses among installed titles.
+        if selected != "off":
+            selected = "live"
     return selected, options
 
 
@@ -111,12 +122,16 @@ def legacy1176(enable=None):
     if enable is not None:
         save_insert("1176" if enable else "off")
         return enable
-    return selected == "1176"
+    return selected in ("1176", "live")
 
 
 def choose_insert(window):
     selected, options = insert_options()
-    if options == ["off", "1176"] and selected in options:
+    if "live" in options:
+        window.show("absent", live_inserts=selected == "live")
+        if window.read(.5) == "toggle-inserts":
+            save_insert("off" if selected == "live" else "1176")
+    elif options == ["off", "1176"] and selected in options:
         window.show("absent", legacy1176=selected == "1176")
         if window.read(.5) == "legacy1176":
             save_insert("off" if selected == "1176" else "1176")
@@ -197,6 +212,8 @@ def connection(cancelled):
                         raise RuntimeError("Twin service lost at " + op) from error
                     if insert and op in ("ping", "activate") and reply == b"inactive " + line:
                         return False
+                    if insert and op == "ping" and re.fullmatch(rb"active [a-z0-9]{1,12}\n", reply):
+                        return reply[7:-1].decode("ascii")
                     need(reply == b"ok " + line, "Twin service failed at " + op)
                     return control
 
@@ -237,6 +254,8 @@ class Twin:
         self.checked = None
         self.insert = None
         self.insert_key = "off"
+        self.insert_titles = ()
+        self.active_title = None
         self.publication = None
 
     @property
@@ -251,7 +270,7 @@ class Twin:
             return {}
         if self.insert_key == "1176" and self.insert:
             return {"legacy1176": self.legacy1176_active}
-        return {"daw": self.insert_key, "active": self.publication is not None,
+        return {"daw": self.active_title or self.insert_key, "active": self.publication is not None,
                 "unavailable": self.insert is None}
 
     def present(self):
@@ -350,8 +369,11 @@ class Twin:
             # this optional profile. The ordinary audio install is unchanged.
             self.insert_key, options = insert_options()
             if self.insert_key != "off" and self.insert_key in options:
-                locator = runtime / f"{self.insert_key}.active"
-                need(not os.path.lexists(locator), f"existing {self.insert_key} locator at {locator}")
+                self.insert_titles = (tuple(k for k in options if k not in ("live", "off"))
+                                      if self.insert_key == "live" else (self.insert_key,))
+                for key in self.insert_titles:
+                    locator = runtime / f"{key}.active"
+                    need(not os.path.lexists(locator), f"existing {key} locator at {locator}")
                 self.insert = "insert-" + secrets.token_hex(12)
             self.request(f"prepare-{self.insert_key}" if self.insert else "prepare")
             if cancelled():
@@ -419,6 +441,8 @@ class Twin:
                                 env["OA_1176_CONTROL"] = str(control.fileno())
                             else:
                                 env.update(OA_INSERT_KEY=self.insert_key, OA_INSERT_CONTROL=str(control.fileno()))
+                                if self.insert_key == "live":
+                                    env["OA_LIVE_KEYS"] = ",".join(self.insert_titles)
                             env[f"OPEN_APOLLO_{self.insert_key.upper()}_SESSION"] = self.insert
                             inherited += (control.fileno(),)
                         self.daemon = sp.Popen([
@@ -448,8 +472,9 @@ class Twin:
                     try:
                         with ExitStack() as publication:
                             if active:
-                                publication.enter_context(published_session(
-                                    runtime.parent, self.insert, os.geteuid(), key=self.insert_key))
+                                for key in self.insert_titles:
+                                    publication.enter_context(published_session(
+                                        runtime.parent, self.insert, os.geteuid(), key=key))
                                 self.publication = publication
                             yield
                     finally:
@@ -533,7 +558,12 @@ class Twin:
         if self.checked is None or time.monotonic() - self.checked >= 3:
             need(self.present() and self.pcm_owners() == self.owners, "lost Twin or PCM owner")
             self.transport.advance()
-            if self.request("ping") is False and self.publication is not None:
+            title = self.request("ping")
+            self.active_title = None
+            if isinstance(title, str):
+                need(self.insert_key == "live" and title in self.insert_titles, "unknown live insert")
+                self.active_title = title
+            if title is False and self.publication is not None:
                 # The PCM owner dropped the insert, but stereo can continue.
                 self.publication.close()
                 self.publication = None

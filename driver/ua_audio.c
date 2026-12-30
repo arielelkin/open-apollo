@@ -4868,10 +4868,11 @@ static bool ua_mkii_pcm_ready(struct ua_device *ua)
 				  !ua_plugin_dsp_admitted(ua, 1)))
 		return false;
 	if (h->mkii_virtual) {
-		/* The desktop grants ALSA only after START. Unlike the lab's
-		 * loopback there is no plain-strip PCM or second transport. */
+		/* A live desktop starts on the plain Virtual strip, a static
+		 * desktop on the confirmed effect. Neither permits a restart. */
 		if (h->mkii_desktop_insert &&
-		    (!h->n_instances || READ_ONCE(ua->audio.mkii_stops) ||
+		    ((h->mkii_live_insert ? !!h->n_instances : !h->n_instances) ||
+		     READ_ONCE(ua->audio.mkii_stops) ||
 		     ua->audio.transport_gen != (ua->audio.transport_running ? 1 : 0)))
 			return false;
 		/* No reopen or re-prepare on a live-controlled lease. */

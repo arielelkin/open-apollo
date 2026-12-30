@@ -86,6 +86,7 @@ struct ua_plugin_host {
 	bool mkii_record;
 	bool mkii_virtual;	/* the sole insert targets Virtual 1 */
 	bool mkii_desktop_insert; /* retain two dry Mic strips alongside it */
+	bool mkii_live_insert; /* one replaceable Virtual 1 lease on duplex generation 1 */
 	bool mkii_started, mkii_failed, mkii_writing; /* ua->lock */
 	u8 mkii_taps; /* bits 0/1: taps, 2/3: Virtual directory IDs, ua->lock */
 	u32 mkii_service_gen; /* sole Virtual lease's first live transport, ua->lock */
@@ -191,8 +192,9 @@ struct ua_xact {
 	bool released;			/* the caller is done with it */
 	bool waiting;			/* counted in host->xact_waiting */
 	bool detached;			/* ua_xact_fini() took it off the list */
-	u32 mkii_transport, mkii_stops;	/* nonzero transport fences live SERVICE */
-	u32 mkii_clock_changes;		/* lock transitions at SERVICE admission */
+	bool mkii_service_read;		/* pure SERVICE observation, no writes */
+	u32 mkii_transport, mkii_stops;	/* nonzero transport fences live publication */
+	u32 mkii_clock_changes;		/* lock transitions at admission */
 	/* layout */
 	unsigned int n;
 	u32 ent[UA_XACT_ENTS_MAX][4];	/* DMA_REF entries: word 2 = offset */
@@ -211,6 +213,30 @@ struct ua_xact {
 	struct ua_xact_ref ref[2];	/* [0] command ring, [1] response ring */
 	unsigned long published;	/* jiffies */
 };
+
+/* No restart or lock transition is valid during a live desktop lease.
+ * Specify the same baseline on every transaction, even if a STOP raced
+ * mapping or firmware lookup. A zero transport would remove the fence. */
+static inline void ua_mkii_bind_live(const struct ua_plugin_host *h, struct ua_xact *x)
+{
+	if (h->mkii_live_insert)
+		x->mkii_transport = 1; /* stops and clock changes must both remain zero */
+}
+
+/* Under ua->lock, after both positions have passed the transaction.
+ * Check the same transport a second time before accepting a receipt. */
+static inline bool ua_mkii_live_complete(struct ua_device *ua, const struct ua_plugin_host *h,
+					 struct ua_xact *x)
+{
+	unsigned long flags;
+
+	if (!h->mkii_live_insert || !x->mkii_transport)
+		return true;
+	if (!ua_mkii_insert_hold(ua, x, &flags))
+		return false;
+	ua_mkii_release_running(ua, flags);
+	return true;
+}
 
 struct ua_xact *ua_xact_alloc(unsigned int dsp, size_t payload_cap);
 void ua_xact_inline(struct ua_xact *x, u32 w0, u32 w1, u32 w2, u32 w3);

@@ -122,6 +122,10 @@ impl Desktop {
         self.status["legacy1176"].as_bool()
     }
 
+    pub fn live_inserts(&self) -> Option<bool> {
+        self.status["live_inserts"].as_bool()
+    }
+
     /// Only known keys get a label. The parent cannot supply display text.
     pub fn daw_title(&self) -> Option<&'static str> {
         static CLASSICS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
@@ -129,6 +133,7 @@ impl Desktop {
         });
         match self.status["daw"].as_str()? {
             "off" if self.phase() == "absent" => Some("Tracking only"),
+            "live" => Some("DAW plug-ins"),
             "1176" => Some("1176LN Legacy"),
             key => CLASSICS.get(key)?["title"].as_str()?.strip_prefix("UAD "),
         }
@@ -185,6 +190,7 @@ impl Desktop {
             || (matches!(action, "insert-prev" | "insert-next") && self.phase() == "absent"
                 && self.daw_title().is_some())
             || (action == "legacy1176" && self.phase() == "absent" && self.legacy_1176().is_some())
+            || (action == "toggle-inserts" && self.phase() == "absent" && self.live_inserts().is_some())
         {
             let _ = writeln!(std::io::stdout().lock(), "{} {action}", self.id());
         }
@@ -243,6 +249,11 @@ mod tests {
         };
         d.status = json!({"phase":"absent", "daw":"off"});
         assert_eq!(d.daw_title(), Some("Tracking only"));
+        d.status = json!({"phase":"absent", "live_inserts":false});
+        assert_eq!(d.live_inserts(), Some(false));
+        d.status = json!({"phase":"ready", "daw":"live", "active":true});
+        assert_eq!(d.daw_title(), Some("DAW plug-ins"));
+        assert!(d.daw_active());
         d.status = json!({"phase":"ready", "daw":"gray", "active":true});
         assert_eq!(d.daw_title(), Some("Teletronix LA-2A Gray"));
         assert!(d.daw_active());

@@ -123,16 +123,23 @@ class Device:
         allow_edits = authorized(ROOT / "preamp-edits", "preamp edits", module_digest)
         allow_relays = authorized(ROOT / "preamp-relays", "preamp relays", module_digest)
         insert = self.insert is not None
+        live_inserts = bool(insert and self.insert.dynamic)
+        if live_inserts:
+            need(authorized(ROOT / "desktop-1176", "desktop insert", module_digest),
+                 "missing base insert installation")
         if insert:
             need(authorized(ROOT / ("desktop-" + self.insert.key), "desktop insert", module_digest),
                  "desktop insert not installed")
         dependencies, gain, edits = check_module(MODULE, allow_mic_gain=allow_gain,
                                                  allow_preamp_edits=allow_edits,
                                                  allow_preamp_relays=allow_relays, insert=insert,
-                                                 classics=bool(insert and self.insert.code))
+                                                 classics=bool(insert and self.insert.code),
+                                                 live_inserts=live_inserts)
         params = parameters(self.dev.name, mic_gain=gain, preamp_edits=edits,
                             preamp_relays=allow_relays, insert=insert)
-        if insert and self.insert.code:
+        if live_inserts:
+            params = dict(params, mkii_live_insert="Y", mkii_classic=0)
+        elif insert and self.insert.code:
             params = dict(params, mkii_classic=self.insert.code, mkii_insert_render_id=self.insert.render_id)
         return dependencies, params, module_digest if allow_relays else None
 
@@ -326,6 +333,22 @@ class Device:
         run("/usr/bin/setfacl", "-m", f"u:{self.uid}:rw-", *self.granted)
         need(all(self.acl(p) == self.shared for p in self.nodes), "grant failed")
 
+    def live_title(self, key):
+        """Recheck the original owner and exact installation before each live query."""
+        need(self.phase == "revoke" and not self.granted and not self.terminating,
+             "live session unavailable")
+        self.bound()
+        self.private()
+        need(self.insert.fd is not None, "lost raw descriptor")
+        self.insert.idle_refs(self.raw_id)
+        need(authorized(ROOT / "desktop-live", "live inserts", self.relay_module_digest),
+             "live insert permission removed")
+        try:
+            self.active_seat()
+        except (OSError, RuntimeError, UnicodeError):
+            return False
+        return authorized(ROOT / ("desktop-" + key), "desktop insert", self.relay_module_digest)
+
     def revoke(self):
         # Also revoke a partial grant or a grant interrupted by client exit.
         pending, self.granted = self.granted, []
@@ -365,8 +388,8 @@ class Device:
     def journal(self, stopped=False, finished=False, *, preflight=False, priming=False):
         counts = self.insert.counts() if self.insert else None
         marker = "ua_remove:" if finished else validation.receipt(counts) if stopped else "registered as "
-        if counts and counts.queries == 2 and not (stopped or finished):
-            marker = validation.insert_receipt(counts) if counts.inserts else "plug-in host: instance "
+        if counts and not (stopped or finished):
+            marker = counts.marker()
         if priming:
             marker = validation.VERIFIED
         log = self.messages(marker, time.monotonic() + 2)
@@ -448,7 +471,8 @@ class Device:
         validation.idle_panel(mixer, True)
         validation.healthy_transport((self.proc / "clock").read_text(),
                                      (self.proc / "dsp_state").read_text())
-        self.insert.host.destroy(transported=started)
+        if self.insert.host is not None:
+            self.insert.host.destroy(transported=started)
         self.insert.close()
 
     def gate(self, command):
@@ -571,8 +595,8 @@ class Device:
         if self.phase == "new" and re.fullmatch("prepare-[a-z0-9]{1,12}", op):
             key = op.removeprefix("prepare-")
             need(authorized(ROOT / ("desktop-" + key), "desktop insert"), "insert not installed")
-            from .insert import InsertLease
-            self.insert = InsertLease(key)
+            from .insert import InsertLease, LiveInsertLease
+            self.insert = LiveInsertLease() if key == "live" else InsertLease(key)
             op = "prepare"
         if self.phase == "revoke" and self.insert:
             if op == "abort":
@@ -588,8 +612,7 @@ class Device:
                 self.insert.activate()
                 return
             if op == "quiesce":
-                need(self.insert.host.bound, "insert not active")
-                self.insert.listening = False
+                self.insert.quiesce()
                 return
         allowed = {
             "new": {"prepare": self.prepare},
@@ -623,7 +646,8 @@ class Device:
         if self.phase != "revoke" or self.granted or len(self.nodes) != 3:
             return
         if self.insert:
-            self.insert.listening = False
+            # Wake the audio worker now. Keep the raw lease until verified removal.
+            self.insert.disconnect()
         while not self.terminating:
             if absent(self.proc, self.raw, *self.nodes):
                 self.detach()
@@ -675,9 +699,13 @@ class Device:
                         continue
                     if self.insert and self.phase == "grant":
                         self.insert.offer(sock)
-                    inactive = (line in (b"ping\n", b"activate\n") and self.insert and self.insert.host.bound
-                                and self.insert.port is None)
-                    sock.sendall((b"inactive " if inactive else b"ok ") + line)
+                    inactive = (line in (b"ping\n", b"activate\n") and self.insert
+                                and self.insert.inactive())
+                    if (line == b"ping\n" and self.insert and self.insert.dynamic
+                            and (key := self.insert.active_key())):
+                        sock.sendall(b"active " + key.encode("ascii") + b"\n")
+                    else:
+                        sock.sendall((b"inactive " if inactive else b"ok ") + line)
                 except ConnectionError:
                     return self.owner_lost()
                 if self.phase in ("remove", "detach"):

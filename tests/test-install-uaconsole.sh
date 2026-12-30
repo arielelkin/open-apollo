@@ -312,9 +312,36 @@ done
 run --prefix "$prefix" "${legacy[@]}"
 diff -qr --exclude=.installed-by-uaconsole -- "$source_bundle" "$vst3"
 diff -qr --exclude=.installed-by-uaconsole -- "$extra_source" "$extra"
+# A live service runs one PCM worker for all matching bundles. A missing
+# helper must fail before replacing the previous working application.
+live_marker="${marker%/*}/desktop-live"
+ln_marker="${marker%/*}/desktop-1176"
+live_worker="$audio/mixer-engine/audio/oa-live-desktop"
+touch "$live_marker" "$ln_marker"
+if run --prefix "$prefix" "${legacy[@]}" 2>error; then exit 1; fi
+grep -q 'oa-live-desktop' error
+[[ -x "$companion" && -x "$extra_helper" && ! -e "$live_worker" ]]
+cp "$helper" "${helper%/*}/oa-live-desktop"
+rm "${helper%/*}/oa-gray-desktop"
+run --prefix "$prefix" --desktop-audio --legacy1176 "${helper%/*}/oa-live-desktop"
+[[ -x "$live_worker" && ! -e "$companion" && ! -e "$extra_helper" ]]
+env -i HOME="$tmp/home" PATH="$tmp/bin" python3 -BEs - "$audio" "$prefix" <<'CHECK'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1] + "/tools")
+import oa_console_twin as twin
+twin.profile.ROOT = Path(sys.argv[2]) / "usr/lib/open-apollo/twin-service"
+assert twin.insert_options() == ("live", ["off", "1176", "gray", "live"])
+twin.save_insert("off")
+assert twin.insert_options()[0] == "off"
+CHECK
+rm "$ln_marker" "$live_marker"
+if run --prefix "$prefix" --desktop-audio --legacy1176 "${helper%/*}/oa-live-desktop" 2>error; then exit 1; fi
+grep -q 'Install the service with --live-inserts' error
+[[ -x "$live_worker" && -d "$extra" ]]
 rm "$marker"
 run --prefix "$prefix" "${legacy[@]}"
-[[ ! -e "$extra" && ! -e "$extra_helper" && -x "$companion" ]]
+[[ ! -e "$extra" && ! -e "$extra_helper" && -x "$companion" && ! -e "$live_worker" ]]
 touch "$marker"
 run --prefix "$prefix" "${legacy[@]}"
 retired="$vst3_dir/OpenApolloRETIRED.vst3"

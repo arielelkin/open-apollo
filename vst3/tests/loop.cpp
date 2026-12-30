@@ -215,6 +215,262 @@ struct Cable {
     }
 };
 
+// Five one-at-a-time edits exceed the startup deadline. Keep the
+// delayed source until the owner confirms the preset. The next run
+// must recheck the newest controls before any program reaches the DSP.
+static void dynamicPreset(bool bypass) {
+    int pair[2];
+    check(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
+    ControlPort port(pair[0]);
+    Channel client{};
+    client.admission.store(Admission::ready);
+    client.controls.enabled.store(1);
+    Insert plugin;
+    for (unsigned i = 0; i < 5; ++i)
+        plugin.setKnob(i, i == 4 ? 1 : 1024);
+    Route route(fixtureLag);
+    Cable cable;
+    unsigned edits = 0, restart = 0;
+    bool missed = false;
+    constexpr float x = .5f;
+    const Levels levels{1.f, .125f, 1.f, bypass};
+    for (unsigned b = 0; b < 200; ++b) {
+        if (b == 40)
+            plugin.setKnob(0, 2048);
+        if (b == 165) {
+            client.online.store(0);
+            client.admission.store(Admission::fault);
+        }
+        plugin.follow(client, b == 0);
+        if (!restart && client.run.load() == 2) {
+            check(edits == 5 && missed);
+            restart = b;
+        }
+        for (unsigned i = 0; i < quantum; ++i) {
+            float expected = b < delay / quantum ? 0.f : x;
+            if (restart && !bypass && b >= restart + delay / quantum) {
+                const float fade = b == restart + delay / quantum ? float(i + 1) / quantum : 1.f;
+                expected = b >= 165 ? 0.f : x + (x * gain * levels.receive - x) * fade;
+            }
+            check(plugin.sample(x, levels) == expected);
+        }
+        missed |= plugin.state() == settlingDSP;
+        if (b >= 165)
+            continue;
+        cable.read(fixtureLag);
+        check(route.cycle(client, cable.in, cable.out) >= 0);
+        cable.write();
+        if (!restart || !client.controls.confirmed.load())
+            check(cable.out == Samples{});
+        check(port.tick(&client, 1, route.playing(), route.target()));
+        if (edits < 5 && b % 12 != 11)
+            continue;
+        ControlRequest req{};
+        auto n = recv(pair[1], &req, sizeof(req), MSG_DONTWAIT);
+        if (n < 0 && errno == EAGAIN)
+            continue;
+        check(n == sizeof(req) && req[1] == (restart ? 2u : 1u));
+        check(req[3] == (restart ? 2048u : 1024u));
+        if (!restart)
+            ++edits;
+        ControlReply ack{1, req[1], req[2], unsigned(edits == 5), 0};
+        check(send(pair[1], &ack, sizeof(ack), 0) == sizeof(ack));
+    }
+    check(restart && plugin.state() == faultDSP && !client.pluginFailures.load());
+    close(pair[0]);
+    close(pair[1]);
+}
+
+// Ardour Dummy lost about eleven periods per 1400 blocks. Also stop
+// callbacks for 64 ms between two passes, with the PCM still running.
+static void idleClock(unsigned lag, bool bypass) {
+    Channel client{};
+    client.admission.store(Admission::ready);
+    client.controls.enabled.store(1);
+    Insert plugin;
+    plugin.follow(client, true);
+    const auto run = client.run.load();
+    Route route(lag, true);
+    Cable cable;
+    Levels levels;
+    levels.bypass = bypass;
+    auto impulse = [](unsigned frame) {
+        return frame == 100 * quantum + 17 || frame == 1400 * quantum + 23 ||
+               frame == 2800 * quantum + 31;
+    };
+    unsigned frame = 0;
+    for (unsigned period = 0; period < 3000; ++period) {
+        const auto elapsed = period < 1411 ? period : std::max(period, 1423u) - 12;
+        const auto callbacks = (elapsed + 1) * 700 / 1411;
+        if (callbacks * 2 * quantum > frame) {
+            if (frame == 1200 * quantum)
+                plugin.setKnob(0, 4000);
+            plugin.follow(client, false);
+            for (unsigned i = 0; i < 2 * quantum; ++i, ++frame) {
+                const float y = plugin.sample(impulse(frame) ? .5f : 0.f, levels);
+                const float expected = frame >= delay && impulse(frame - delay) ?
+                    .5f * (bypass ? 1.f : gain) : 0.f;
+                check(y == expected);
+            }
+        }
+        cable.read(lag);
+        const auto result = route.cycle(client, cable.in, cable.out);
+        check(result == Route::idle || result == Route::exchanged);
+        client.controls.confirmed.store(route.target().revision);
+        cable.write();
+    }
+    check(frame > 2801 * quantum + delay && route.target().revision == plugin.revision());
+    check(run && client.run.load() == run && plugin.state() == live);
+    check(!client.failed.load() && !client.pluginFailures.load());
+}
+
+// A missing reply always interrupts the run. Until the first wet
+// return, the listener has heard only the delayed, untrimmed source.
+static void dynamicInterruption(bool wet, bool bypass) {
+    Channel client{};
+    client.admission.store(Admission::ready);
+    Insert plugin;
+    Levels levels;
+    levels.bypass = bypass;
+    auto source = [](unsigned frame) { return float(1 + frame % 101) / 256.f; };
+    const unsigned missing = delay + (wet ? quantum : 0);
+    for (unsigned f = 0; f < missing + 2 * delay; ++f) {
+        if (f % quantum == 0)
+            plugin.follow(client, f == 0);
+        if (wet && f == delay) {
+            Block first{client.run.load(), 0, {}, {}};
+            first.audio.fill(.03125f);
+            check(client.reply.push(first));
+        }
+        const float y = plugin.sample(source(f), levels);
+        if (f >= missing) {
+            check(y == (wet && !bypass ? 0.f : source(f - delay)));
+            check(plugin.state() == interrupted);
+        } else if (f < delay)
+            check(y == 0.f);
+        else
+            check(plugin.state() == live);
+    }
+    check(!client.run.load() && client.pluginFailures.load() == 1);
+}
+
+// Reject an oversized callback without changing the level that was
+// already audible. A later transport restart must not replay an
+// unattenuated block just because the first wet reply is fading in.
+static void dynamicBudget() {
+    Channel client{};
+    client.admission.store(Admission::ready);
+    Insert plugin;
+    constexpr float loud = .75f;
+    const Levels levels{1.f, .0625f, 1.f, false};
+    plugin.follow(client, true, maxHostFrames + 1);
+    check(plugin.state() == oversized && !client.demand.load());
+    for (unsigned f = 0; f < delay + quantum; ++f)
+        check(plugin.sample(loud, levels) == (f < delay ? 0.f : loud));
+    plugin.follow(client, true);
+    plugin.follow(client, false, maxHostFrames + 1);
+    check(plugin.state() == oversized && !client.run.load());
+    check(plugin.sample(loud, levels) == loud);
+
+    for (unsigned run = 0; run < 2; ++run) {
+        plugin.endRun();
+        plugin.follow(client, true);
+        for (unsigned i = 0; i < delay; ++i)
+            check(plugin.sample(loud, levels) == (run ? 0.f : loud));
+        Block first{client.run.load(), 0, {}, {}};
+        first.audio.fill(loud);
+        check(client.reply.push(first));
+        for (unsigned i = 0; i < quantum; ++i) {
+            const auto heard = plugin.sample(loud, levels);
+            if (run || i == quantum - 1)
+                check(heard == loud * levels.receive);
+        }
+        plugin.follow(client, false, maxHostFrames + 1);
+        check(plugin.state() == oversized && !client.run.load());
+        check(plugin.sample(loud, levels) == 0.f);
+    }
+
+    // Both setProcessing(false) and setActive(false) call stop(). On
+    // reactivation the same processor can receive a new queued channel.
+    Channel queued{};
+    queued.admission.store(Admission::busy);
+    plugin.stop();
+    plugin.follow(queued, true);
+    check(plugin.state() == busyDSP);
+    for (unsigned f = 0; f < delay + quantum; ++f)
+        check(plugin.sample(loud, levels) == 0.f);
+    queued.admission.store(Admission::ready);
+    plugin.follow(queued, false);
+    for (unsigned f = 0; f < delay; ++f)
+        check(plugin.sample(loud, levels) == 0.f);
+    Block first{queued.run.load(), 0, {}, {}};
+    first.audio.fill(loud);
+    check(queued.reply.push(first));
+    check(plugin.sample(loud, levels) == loud * levels.receive);
+}
+
+// In the JACK replay Ardour advanced twelve fewer blocks in one interval,
+// then two fewer later. Absorb those scheduling gaps using the lag already
+// measured for this lane. Every nonzero sample must stay at the same offset.
+static void graphEdit(unsigned lag) {
+    Channel client{};
+    client.admission.store(Admission::ready);
+    Insert plugin;
+    plugin.follow(client, true);
+    Route route(lag, true);
+    Cable cable;
+    auto signal = [](unsigned f) { return .25f + float(f % 5059) / 16384.f; };
+    unsigned frame = 0;
+    for (unsigned p = 0; p < 1200; ++p) {
+        if (!(p % 2) && (p < 120 || p >= 132) && p != 416) {
+            plugin.follow(client, false);
+            for (unsigned i = 0; i < 2 * quantum; ++i, ++frame) {
+                const float y = plugin.sample(signal(frame), {});
+                if (frame < delay)
+                    check(y == 0.f);
+                else if (frame >= delay + quantum)
+                    check(y == signal(frame - delay) * gain);
+            }
+        }
+        cable.read(lag);
+        auto result = route.cycle(client, cable.in, cable.out);
+        check(result == Route::idle || result == Route::exchanged);
+        cable.write();
+    }
+    check(plugin.state() == live && !client.pluginFailures.load() && !client.failed.load());
+}
+
+enum class Gap { fixed, shortSilence, program, tail };
+
+static void unsafeGap(Gap gap) {
+    Channel client{};
+    Insert plugin;
+    plugin.start(&client);
+    Route route(fixtureLag, gap != Gap::fixed);
+    Samples in{}, out{};
+    const unsigned blocks = gap == Gap::shortSilence ? 60 : 160;
+    for (unsigned b = 0; b < blocks; ++b) {
+        for (unsigned i = 0; i < quantum; ++i)
+            plugin.sample(gap == Gap::program && b >= 120 ? .5f : 0.f, {});
+        check(route.cycle(client, in, out) >= 0);
+    }
+    // A single least-significant bit on the return breaks verified silence.
+    if (gap == Gap::tail)
+        in[17] = 1.f / 8388608.f;
+    // Expend only the blocks that are actually left. Lose the run on
+    // the very next absent block even if it is expected to contain zeros.
+    unsigned queued = client.send.size();
+    check(queued > 0 && queued < delay / quantum);
+    for (unsigned i = 0; i < queued; ++i) {
+        check(route.cycle(client, in, out) == Route::exchanged);
+        in.fill(0.f);
+    }
+    check(route.cycle(client, in, out) == Route::drained);
+    check(client.failed.load() == client.run.load());
+    check(plugin.sample(.25f, {}) == 0.f && plugin.state() == interrupted);
+    check(client.pluginFailures.load() == 1 && !client.run.load());
+}
+
 static void drain(bool moreAudio) {
     Channel client{};
     Insert plugin;
@@ -479,10 +735,22 @@ int main(int argc, char** argv) {
         restart();
         controls();
         missedControl();
+        dynamicPreset(false);
+        dynamicPreset(true);
+        for (bool wet : {false, true})
+            for (bool bypass : {false, true})
+                dynamicInterruption(wet, bypass);
         prefetchBetweenRuns();
         drain(false);
         drain(true);
+        for (auto gap : {Gap::fixed, Gap::shortSilence, Gap::program, Gap::tail})
+            unsafeGap(gap);
+        graphEdit(3793);
+        graphEdit(4139);
+        dynamicBudget();
         for (unsigned lag : {fixtureLag, Calibration::maxLag}) {
+            idleClock(lag, false);
+            idleClock(lag, true);
             reviseAtFirstAudio(lag);
             restore(lag, 0, 8, false);
             for (auto burst : {64u, 256u, 512u, 997u, 1024u, 2048u}) {

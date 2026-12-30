@@ -77,7 +77,9 @@ public:
         for (auto* name : {STR16("Disconnected"), STR16("Buffering"), STR16("Connected"),
                            STR16("Interrupted"), STR16("Realtime only"), STR16("48 kHz required"),
                            STR16("Simulation"), STR16("Use at most 2048 frames"),
-                           STR16("Preset too late")})
+                           STR16("Preset too late"), STR16("Loading DSP"),
+                           STR16("DSP busy"), STR16("DSP denied"), STR16("DSP fault"),
+                           STR16("Applying preset")})
             activity->appendString(name);
         parameters.addParameter(activity);
 #ifdef OA_CLASSIC
@@ -203,7 +205,7 @@ class Processor final : public AudioEffect, public IPrefetchableSupport {
     std::array<std::atomic<double>, reduction> settings{};
     static_assert(std::atomic<double>::is_always_lock_free);
     bool started = false;
-    bool offline = false;
+    bool offline = false, rendering = false;
     std::array<double, 3> announced{{-1., -1., -1.}};
 
     void change(ParamID id, double value) {
@@ -351,8 +353,15 @@ public:
         // A host can enter prefetch between callbacks without another
         // setupProcessing call. Only a real-time clock can feed the DSP.
         const bool offlineNow = data.processMode != kRealtime || processSetup.processMode == kOffline;
-        if (offlineNow != offline) {
-            insert.endRun();
+        const bool renderNow = data.processMode == kOffline || processSetup.processMode == kOffline;
+        if (offlineNow != offline || renderNow != rendering) {
+            // Offline export starts a separate timeline. Do not print
+            // pending realtime samples or replay an offline tail on exit.
+            if (renderNow || rendering)
+                insert.stop();
+            else
+                insert.endRun();
+            rendering = renderNow;
             started = false;
             offline = offlineNow;
         }
@@ -366,16 +375,20 @@ public:
             !data.inputs[0].channelBuffers32 || !data.outputs[0].channelBuffers32 ||
             !data.inputs[0].channelBuffers32[0] || !data.outputs[0].channelBuffers32[0])
             return kResultFalse;
-        if (!started) {
+        if (endpoint.audio && processSetup.sampleRate == rate && !offline) {
+            insert.follow(*endpoint.audio, !started, unsigned(data.numSamples));
+            // An unsupported first callback has not requested a lease.
+            // A previously active run still latches its interruption.
+            started = started || unsigned(data.numSamples) <= maxHostFrames;
+        } else if (!started) {
             if (processSetup.sampleRate != rate)
                 insert.start(nullptr, need48k);
             else if (offline)
                 insert.start(nullptr, realtimeOnly);
             else
-                insert.start(endpoint.audio);
+                insert.start(nullptr);
             started = true;
         }
-        insert.checkHostBlock(unsigned(data.numSamples));
         auto* input = data.inputs[0].channelBuffers32[0];
         auto* output = data.outputs[0].channelBuffers32[0];
         const bool quiet = data.inputs[0].silenceFlags & 1;

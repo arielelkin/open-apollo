@@ -51,6 +51,10 @@ struct Queue {
 };
 
 static_assert(std::atomic<uint32_t>::is_always_lock_free);
+// Live sessions have a separate protocol stamp. Only the processor sets
+// demand. The worker publishes admission after the physical route is ready.
+enum class Admission : uint32_t { fixed, waiting, busy, loading, ready, denied, fault };
+static_assert(std::atomic<Admission>::is_always_lock_free);
 struct Channel {
     // Each processing restart begins a new run. Hosts can keep processing
     // when transport stops. Neither side rewinds the other side's queue.
@@ -59,6 +63,9 @@ struct Channel {
     std::atomic<uint32_t> pluginFailures{0};
     std::atomic<uint32_t> online{1};
     ControlBank controls;
+    std::atomic<Admission> admission{Admission::fixed};
+    std::atomic<uint32_t> demand{0};
+    std::atomic<uint32_t> missedRevision{0};
     Queue send;
     Queue reply;
 };
@@ -74,11 +81,12 @@ struct Connection {
     Connection& operator=(const Connection&) = delete;
     ~Connection() { close(); }
     void close();
-    bool connect();
-    bool offer(int listener);
+    bool connect(const Title& title = compiledTitle);
+    bool offer(int listener, const Title* dynamic = nullptr);
     bool gone() const;
 };
 
 int listenForProcessor();
+int listenLive(const Title& title, const char* session);
 
 } // namespace oa

@@ -108,7 +108,28 @@ class Install(Offline):
         self.info["parm"] += "\nmkii_classic:selector"
         with self.assertRaisesRegex(RuntimeError, "one directory"):
             install.payload(21, self.firmware, **dict(opts, classics=folders[1:]*2))
+        with self.assertRaisesRegex(RuntimeError, "require --legacy1176"):
+            install.payload(21, self.firmware, live_inserts=True)
+        with self.assertRaisesRegex(RuntimeError, "live insert driver"):
+            install.write_tree(21, self.firmware, live_inserts=True, **opts)
+        self.info["parm"] += "\nmkii_live_insert:enabled"
+        self.info["mkii_live_insert"] = "0"
+        with self.assertRaisesRegex(RuntimeError, "live insert driver"):
+            install.write_tree(21, self.firmware, live_inserts=True, **opts)
+        self.info["mkii_live_insert"] = "1"
+        live = install.write_tree(21, self.firmware, live_inserts=True, **opts)
+        self.assertEqual(live.keys(), install.installed_files(21).keys())
+        self.assertEqual((self.root / "desktop-live").read_bytes(),
+                         (self.root / "ua_apollo.ko.sha256").read_bytes())
+        install.discard(live)
+        legacy_only = install.write_tree(21, self.firmware, live_inserts=True,
+                                         allow_preamp_relays=True, legacy1176=folders[0])
+        self.assertEqual(legacy_only.keys(), install.installed_files(21).keys())
+        self.assertIn(self.root / "desktop_classics.py", legacy_only)
+        self.assertFalse((self.root / "desktop-gray").exists())
+        install.discard(legacy_only)
         created = install.write_tree(21, self.firmware, **opts)
+        self.assertFalse((self.root / "desktop-live").exists())
         self.assertEqual(created.keys(), install.installed_files(21).keys())
         self.assertIn(self.root / "eqp_table.py", created)
         for key in ("gray", "silver", "eqp"):

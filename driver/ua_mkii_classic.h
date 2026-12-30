@@ -44,6 +44,28 @@ static bool ua_classic_recipe(const struct ua_mkii_classic *p,
 	return p->id == req->render_id && !strcmp(hex, p->pin);
 }
 
+/* A live CREATE carries no class selector. Different products sharing a
+ * board ID must still match one complete, pinned implementation. */
+static const struct ua_mkii_classic *ua_mkii_live_recipe(
+	const struct ua_plugin_instance *req, const u8 (*sha)[32],
+	const struct ua_memspec_row *rows, const u32 *cmd)
+{
+	static const struct ua_mkii_classic ln = {
+		.id = 2054, .pin = "1ddd004850257c1eb4cd10f3b6fbebf14071e462a5016dcc4f5cb7f0f97ad7f5"
+	};
+	const struct ua_mkii_classic *p;
+	unsigned int i;
+
+	if (req->render_id == ln.id)
+		return ua_classic_recipe(&ln, req, sha, rows, cmd) ? &ln : NULL;
+	for (i = 1; i <= 10; i++) {
+		p = ua_mkii_classic_lookup(i, req->render_id);
+		if (p && ua_classic_recipe(p, req, sha, rows, cmd))
+			return p;
+	}
+	return NULL;
+}
+
 struct ua_classic_span {
 	u32 row, word, count; /* word can exceed 16 bits */
 };
@@ -52,14 +74,28 @@ struct ua_classic_span {
 static bool ua_mkii_pultec_read(unsigned int row, u32 word, unsigned int nr);
 static bool ua_mkii_pultec_write(const u32 *cmd, unsigned int nw, u32 next);
 
-static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, u32 count,
-			    bool live, bool started)
+static bool ua_mkii_route_read(u32 row, u32 word, u32 count)
 {
 	static const struct ua_classic_span route[] = {
 		{0,0,3}, {0,4,2}, {6,1,2}, {6,4,1}, {0,9,1}, {1,4,1}, {0,7,1},
 	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(route); i++)
+		if (row == route[i].row && word == route[i].word && count == route[i].count)
+			return true;
+	return false;
+}
+
+static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, u32 count,
+			    bool live, bool started)
+{
 	static const struct ua_classic_span input[] = {
 		{1,1,2}, {1,5,1}, {1,8,1}, {1,16,1},
+	};
+	static const struct ua_classic_span ln_init[] = {
+		{6,5,1}, {6,7,4}, {6,14,4}, {6,19,1}, {6,24,1}, {6,29,16}, {6,45,11},
+		{6,58,2}, {9,3,2}, {10,3,3}, {10,7,16}, {10,23,7}, {11,3,3}, {11,7,11},
 	};
 	static const struct ua_classic_span legacy_init[] = {
 		{6,5,1}, {6,7,4}, {6,14,6}, {9,3,3}, {9,7,16}, {9,23,16}, {9,39,7}, {9,48,2},
@@ -99,13 +135,16 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		if (AT(list[i].row, list[i].word, list[i].count)) \
 			return true; \
 } while (0)
-	if (!live)
-		ALLOW(route);
+	if (!live && ua_mkii_route_read(row, word, count))
+		return true;
 	if (!started) {
 		ALLOW(input);
 		if ((p->id == 2130 || p->id == 2120) && row >= 10 && row <= 13)
 			return (word == 3 && count == 3) || (word == 7 && count == 1);
 		switch (p->id) {
+		case 2054:
+			ALLOW(ln_init);
+			break;
 		case 2075:
 			ALLOW(legacy_init);
 			break;

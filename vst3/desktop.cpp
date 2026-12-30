@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#ifdef OA_LIVE
+#include "live_session.h"
+#define OA_SESSION "OPEN_APOLLO_LIVE_SESSION"
+#else
 #include "desktop_session.h"
+#define OA_SESSION OA_ENV "_SESSION"
+#endif
 #include "virtual_pcm.h"
 #include <charconv>
 #include <csignal>
@@ -27,8 +33,12 @@ bool packet(int fd) {
 
 bool desktop(int card) {
     namespace fs = std::filesystem;
-    const auto* session = std::getenv(OA_ENV "_SESSION");
+    const auto* session = std::getenv(OA_SESSION);
+#ifdef OA_LIVE
+    const auto* uid = std::getenv("OPEN_APOLLO_LIVE_PEER_UID");
+#else
     const auto* uid = std::getenv(OA_ENV "_PEER_UID");
+#endif
     if (!session || std::strncmp(session, "insert-", 7) || std::strlen(session) != 31 ||
         std::strspn(session + 7, "0123456789abcdef") != 24 ||
         !getuid() || getuid() != geteuid() || (uid && uid_t(number(uid)) != getuid()) ||
@@ -38,6 +48,10 @@ bool desktop(int card) {
     auto link = fs::path("/sys/class/sound") / ("card" + std::to_string(card)) / "device/driver/module";
     std::error_code ec;
     std::string flag;
+#ifdef OA_LIVE
+    if (!std::getline(std::ifstream(module / "parameters/mkii_live_insert"), flag) || flag != "Y")
+        return false;
+#endif
     return fs::equivalent(link, module, ec) &&
            std::getline(std::ifstream(module / "parameters/mkii_desktop_insert"), flag) && flag == "Y";
 }
@@ -55,11 +69,17 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::signal(SIGPIPE, SIG_IGN);
+#ifdef OA_LIVE
+    oa::LiveSession session(control, ready);
+    if (!session.start(std::getenv(OA_SESSION), std::getenv("OA_LIVE_KEYS")))
+        return 2;
+#else
     oa::DesktopSession session(control, ready);
+#endif
     int code = oa_desktop_virtual_run(card, &session, [](void* ctx, const int32_t* in,
                                                         int32_t* mono, int32_t* monitor,
                                                         unsigned lead) {
-        return static_cast<oa::DesktopSession*>(ctx)->period(in, mono, monitor, lead);
+        return static_cast<decltype(session)*>(ctx)->period(in, mono, monitor, lead);
     });
     session.finish(code);
     return code ? 1 : 0;

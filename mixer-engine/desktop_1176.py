@@ -80,14 +80,16 @@ _FEATURES = (hardware.UA_FEAT2_PLUGIN_HOST | hardware.UA_FEAT2_PLUGIN_CHAIN |
 
 
 class Host:
-    """One borrowed raw descriptor, one lease thread, one cold start.
+    """One borrowed raw descriptor, one lease thread, one effect generation.
 
     The caller controls module staging, physical isolation, stream lifetime
     and device health checks. False from authorize/start means a clean
     refusal. Exceptions end the session. Invalidate before closing the fd.
     """
 
-    def __init__(self, fd, bundle):
+    def __init__(self, fd, bundle, *, streaming=False):
+        self.streaming = streaming
+        self.handle = None
         self._thread = threading.current_thread()
         self.fd = fd
         self._driver = PluginDriver(fd)
@@ -153,7 +155,7 @@ class Host:
         return reply
 
     def start(self):
-        """Both PCM devices must remain closed until the complete preset is confirmed."""
+        """Require a fixed transport state through all staged observations."""
         if self._phase == "new" and not self.authorize():
             return False
         self._begin("authorized")
@@ -165,6 +167,9 @@ class Host:
         if (instance.dsp, instance.epoch) != (1, 2):
             raise RuntimeError("unexpected Virtual 1 instance identity")
         self._instance = instance
+        self.handle = instance.handle
+        if self.streaming:
+            self._caps(1, 12)
         phase = "before START"
         for action, *args in steps:
             if action == "read":
@@ -204,11 +209,11 @@ class Host:
         """Bind once to the running duplex transport before advertising the worker."""
         self._begin("started")
         port = ControlPort(control_socket, self._controls, code=self.code)
-        self._caps(1, 8)
+        self._caps(1, 12 if self.streaming else 8)
         self._controls.verify(deadline=time.monotonic() + 1)
         if self.key == "bx20":
             self._controls.calibration(wet=True, deadline=time.monotonic() + 1)
-        self._caps(1, 8)
+        self._caps(1, 12 if self.streaming else 8)
         self.bound = True
         self._port = port
         self._phase = "live"
@@ -222,16 +227,14 @@ class Host:
         self._phase = "live"
         return result
 
-    def destroy(self, *, transported=True):
-        """Only after both streams are closed. A live lease can now only be destroyed."""
+    def destroy(self, *, transported=True, running=False):
+        """Release a silenced live lane or retire after both streams are closed."""
         phase = self._begin("started", "live")
-        if phase == "live" and not transported:
+        if (running and not self.streaming) or ((phase == "live" or self.streaming) and not transported):
             raise RuntimeError("lost desktop transport generation")
-        # Even a failed calibration consumes the desktop transport. It
-        # permits DESTROY only, and no new board query or CREATE afterwards.
-        self._caps(1, 4 if transported else 12)
+        self._caps(1, 4 if transported and not running else 12)
         self._driver.destroy(self._instance)
-        self._caps(0, 0 if transported or self.code else 3)
+        self._caps(0, 3 if running or not (transported or self.code) else 0)
         self.inserts = 1
         self._phase = "destroyed"
 

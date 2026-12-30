@@ -41,6 +41,22 @@ controls attempted {count} published {count} verified {count} busy 0 invalid 0
 
 
 class TestService(unittest.TestCase):
+    def test_live_ping_only_accepts_a_short_key(self):
+        for reply, key in ((b"active 1176\n", "1176"), (b"active gray\n", "gray"),
+                           (b"ok ping\n", None), (b"inactive ping\n", False),
+                           (b"active ../gray\n", "invalid")):
+            with self.subTest(reply=reply), patch.object(twin.socket, "socket") as sock:
+                peer = sock.return_value.__enter__.return_value
+                peer.getsockopt.return_value = struct.pack("3i", 1, 0, 0)
+                peer.makefile.return_value = io.BytesIO(twin.profile.GREETING + b"ok prepare-live\n" + reply)
+                with twin.connection(lambda: False) as request:
+                    request("prepare-live")
+                    if key == "invalid":
+                        with self.assertRaises(RuntimeError):
+                            request("ping")
+                    else:
+                        self.assertEqual(request("ping"), key)
+
     def test_control_handoff_is_a_single_non_inheritable_socket(self):
         from twin_service.insert import InsertLease
 
@@ -442,6 +458,85 @@ elapsed_hrtimer_play {self.generation}
             audio.clear_sends()
         self.assertFalse((self.root / "gray.active").exists())
 
+    def provision_live(self):
+        self.provision_classic()
+        (twin.profile.ROOT / "desktop-live").touch()
+        panel_audio.insert_bridge("live").touch(mode=0o700)
+        panel_audio.insert_bridge("gray").unlink()
+        self.assertEqual(twin.insert_options(), ("live", ["off", "1176", "gray", "live"]))
+
+    def test_live_mode_ignores_offline_only_marker(self):
+        self.provision_live()
+        (twin.profile.ROOT / "desktop-reve").touch()
+        with patch.object(twin, "installed_bundle", return_value=True):
+            self.assertEqual(twin.insert_options(), ("live", ["off", "1176", "gray", "live"]))
+
+    def test_live_mode_preserves_off_and_removes_title_selection(self):
+        self.provision_live()
+        twin.save_insert("off")
+        window = Mock()
+        window.read.side_effect = ["insert-next", "toggle-inserts", "toggle-inserts"]
+        twin.choose_insert(window)
+        window.show.assert_called_with("absent", live_inserts=False)
+        self.assertEqual(twin.insert_options()[0], "off")
+        twin.choose_insert(window)
+        self.assertEqual(twin.insert_options()[0], "live")
+        twin.choose_insert(window)
+        window.show.assert_called_with("absent", live_inserts=True)
+        self.assertEqual(twin.insert_options()[0], "off")
+
+    def test_live_titles_follow_one_worker_across_multiple_pings(self):
+        self.provision_live()
+        markers = [self.root / f"{key}.active" for key in ("1176", "gray")]
+        with self.session() as audio:
+            self.assertEqual(self.commands[0], "prepare-live")
+            env = twin.sp.Popen.call_args.kwargs["env"]
+            self.assertEqual(env["OA_LIVE_KEYS"], "1176,gray")
+            self.assertEqual(env["OA_INSERT_KEY"], "live")
+            self.assertEqual(list(self.root.glob("live.active")), [])
+            original = [p.stat().st_ino for p in markers]
+            self.assertEqual({p.read_text() for p in markers}, {f"{os.geteuid()} {audio.insert}\n"})
+            with patch.object(audio, "request", side_effect=["1176", None, "gray", None, False]):
+                for title in ("1176", "live", "gray", "live"):
+                    self.advance(3.1)
+                    audio.check()
+                    self.assertEqual(audio.daw_status, dict(daw=title, active=True, unavailable=False))
+                    self.assertEqual([p.stat().st_ino for p in markers], original)
+                self.advance(3.1)
+                audio.check()
+                self.assertFalse(audio.daw_status["active"])
+                self.assertTrue(all(not p.exists() for p in markers))
+            self.assertEqual(audio.insert_key, "live")
+            audio.clear_sends()
+        self.assertEqual(self.commands.count("grant"), 1)
+        self.assertEqual(self.commands[-3:], ["quiesce", "stop", "remove"])
+
+    def test_live_locator_conflict_does_not_consume_a_cold_start(self):
+        self.provision_live()
+        occupied = self.root / "gray.active"
+        occupied.write_text("someone else")
+        with self.assertRaisesRegex(RuntimeError, "existing gray locator"), self.session():
+            self.fail("unexpected launch")
+        self.assertFalse(self.commands)
+        self.assertEqual(occupied.read_text(), "someone else")
+
+    def test_live_partial_publication_withdraws_all_titles(self):
+        import vst3_1176
+        self.provision_live()
+        publish = vst3_1176.published_session
+
+        def partial(*args, key):
+            if key == "gray":
+                self.assertTrue((self.root / "1176.active").is_file())
+                raise FileExistsError("already published")
+            return publish(*args, key=key)
+
+        with patch.object(vst3_1176, "published_session", partial):
+            with self.assertRaisesRegex(FileExistsError, "already published"), self.session():
+                self.fail("unexpected launch")
+        self.assertFalse((self.root / "1176.active").exists())
+        self.assertEqual(self.commands[-3:], ["activate", "quiesce", "abort"])
+
     def test_missing_selected_insert_stays_unavailable_instead_of_switching_to_ln(self):
         self.provision_classic()
         twin.save_insert("gray")
@@ -473,6 +568,34 @@ elapsed_hrtimer_play {self.generation}
             self.assertNotIn("OPEN_APOLLO_1176_SESSION", launch.kwargs["env"])
         with self.assertRaises(ValueError):
             panel_audio.insert_bridge("../unknown")
+
+    def test_one_live_worker_gets_only_the_matched_titles_and_lifecycle_fd(self):
+        names = "1176,gray,bx20"
+        name = "insert-" + "7" * 24
+        owner, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        env = dict(OA_INSERT_KEY="live", OA_INSERT_CONTROL=str(peer.fileno()),
+                   OA_LIVE_KEYS=names, OPEN_APOLLO_LIVE_SESSION=name)
+        with owner, peer, ExitStack() as lease, patch.dict(os.environ, env, clear=True):
+            for bad in ("", "gray", "1176,gray,gray", "1176,other", "1176,live"):
+                with self.subTest(bad=bad), patch.dict(os.environ, OA_LIVE_KEYS=bad), \
+                        self.assertRaisesRegex(ValueError, "invalid live DAW titles"):
+                    panel_audio.insert_connection(7, lease)
+            # Emulate the inherited root-owned lifecycle socket only.
+            fd = peer.detach()
+            with patch.object(panel_audio.struct, "unpack", return_value=(999, 0, 0)):
+                binding = panel_audio.insert_connection(7, lease)
+            session = panel_audio.Supervisor(self.root, Mock(), unity=True, desktop=Mock())
+            session.launch = Mock()
+            session.start_pcm("test", Mock(), Mock(), insert=binding)
+            lease.enter_context(session.insert_status)
+            session.launch.assert_called_once()
+            launch = session.launch.call_args
+            self.assertEqual(launch.args[0].name, "oa-live-desktop")
+            self.assertEqual(launch.kwargs["env"]["OPEN_APOLLO_LIVE_SESSION"], name)
+            self.assertEqual(launch.kwargs["env"]["OA_LIVE_KEYS"], names)
+            self.assertNotIn("OA_INSERT_CONTROL", launch.kwargs["env"])
+            self.assertEqual(launch.kwargs["pass_fds"][0], fd)
+            self.assertIs(session.players["c"], session.players["p"])
 
     def test_installed_insert_defaults_on_without_overriding_tracking_choice(self):
         self.enable_insert()

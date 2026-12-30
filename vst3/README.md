@@ -8,6 +8,32 @@ The [isolated owner](#supervised-hardware-protocol) is for development.
 Without an owner a fully wet instance is silent. **Bypass** still returns
 the latency-compensated source.
 
+### Change effects with the DAW open
+
+The [live desktop option](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session)
+loads an authorized effect when the DAW starts processing it. It keeps
+the same stereo playback, dry inputs and Console session. This path has
+been exercised with simulated audio and DSP replies. The measurements
+below cover the fixed 1176LN configuration.
+
+With **DAW plug-ins** enabled, insert a matching mono VST3 on the track.
+Remove the plug-in in the DAW to release its lane. You can then insert
+another title without restarting Console or the audio streams. One instance
+uses each mono lane. Neither pausing nor using the plug-in's own Bypass
+button releases it. A new waiting instance plays latency-compensated dry
+audio and takes the lane when it becomes free. If the DAW reconnects a
+previously wet processor, its wet part stays silent until the DSP returns.
+Use **Bypass** to hear the untrimmed source.
+The plug-in blends into processed audio over one 256-frame block after
+the first confirmed preset arrives.
+
+For a real-time export wait for **DSP connected** and **Synced**, and
+keep both throughout the pass. A waiting instance can print dry audio.
+A failure before the first wet return leaves the delayed dry signal.
+After that, an interruption loses the wet contribution, which can mean
+silence at 100% Mix. Stop the export if the connection changes.
+The plug-in's Bypass always delays the original by the same amount.
+
 **Validation.** In Ardour 8.4 on a Twin MkII DUO at 48 kHz, the combined
 desktop profile recorded a dry mono vocal while Console was open. Inserting
 the authorized 1176LN Legacy on that track allowed live edits and playback
@@ -325,7 +351,11 @@ The desktop owner interleaves stereo playback, stereo capture and the mono
 send and return in the same 256-frame hardware periods. The isolated owner
 holds both Apollo PCMs exclusively. In either case a separately clocked DAW can drain
 the nominal 3,072-frame send prebuffer or run ahead of replies. There is no
-drift correction. At 100 ppm the clocks diverge by 4.8 frames per second.
+continuous drift correction. At 100 ppm the clocks diverge by 4.8 frames
+per second. The live desktop worker splits the delay left after a measured
+round trip between send and return. For non-reverb inserts it can hold a
+zero block to restore the normal queue depth after a silent idle period.
+Missing program audio still interrupts the insert.
 Count the initial **2–3 minutes** from plug-in activation. Ardour can
 keep processing with transport stopped. Watch `QUEUE periods=N send_blocks=N`
 on stderr every 938 active periods (about five seconds). Each queued

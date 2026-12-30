@@ -67,10 +67,14 @@ pub fn preference(ui: &mut Ui, s: &Desktop, width: f32, center: f32) {
         button(ui, s, Rect::new(x + 135.0, y - 5.0, 76.0, 36.0), "insert-next", "Next");
         return;
     }
-    let Some(enabled) = s.legacy_1176() else { return };
+    let (action, label, enabled) = match (s.live_inserts(), s.legacy_1176()) {
+        (Some(on), _) => ("toggle-inserts", "DAW plug-ins", on),
+        (_, Some(on)) => ("legacy1176", "1176 for DAWs", on),
+        _ => return,
+    };
     let r = Rect::new(width * 0.5 - 76.0, center + 76.0, 152.0, 36.0);
-    let id = desktop_action(s, "legacy1176");
-    switch(ui, r, "1176 for DAWs", Some(enabled), GREEN, Button { id: Some(id), available: true });
+    let id = desktop_action(s, action);
+    switch(ui, r, label, Some(enabled), GREEN, Button { id: Some(id), available: true });
 }
 
 pub fn header(ui: &mut Ui, s: &Desktop, controls: Option<&str>) {

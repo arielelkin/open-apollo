@@ -11,15 +11,12 @@ namespace oa {
 
 // The desktop bridge speaks stereo only. The mono insert is clocked
 // directly by this same pair of ALSA handles, including during startup.
-class DesktopSession {
+class DesktopBridge {
+protected:
     static_assert(quantum == DESKTOP_FRAMES && rate == RATE && Calibration::frames % quantum == 0);
     int ready;
-    int controlFd;
-    ControlPort control;
-    Calibration calibration;
-    std::optional<Owner> owner;
     uint64_t completed = 0;
-    uint64_t failures = 0;
+    explicit DesktopBridge(int readyFd) : ready(readyFd) {}
 
     // At 48 kHz, require two complete 250 ms predelay spans below
     // -120 dBFS peak on the *digital* Virtual 1 lane. A late reflection
@@ -49,7 +46,7 @@ class DesktopSession {
             skip -= std::min(skip, quantum);
             return quiet >= window;
         }
-    } wet;
+    };
 
     int stop() const {
         char command;
@@ -95,6 +92,21 @@ class DesktopSession {
         return recv(STDIN_FILENO, monitor, bytes, MSG_DONTWAIT | MSG_TRUNC) == bytes ? 0 : -EPROTO;
     }
 
+    int bridge(const int32_t* capture, int32_t* monitor, unsigned lead) {
+        if (int status = stop())
+            return status;
+        return stereo(capture, monitor, lead);
+    }
+};
+
+class DesktopSession : private DesktopBridge {
+    int controlFd;
+    ControlPort control;
+    Calibration calibration;
+    std::optional<Owner> owner;
+    uint64_t failures = 0;
+
+    WetReturn wet;
     void disable(const char* reason) {
         std::fprintf(stderr, OA_KEY " %s, disabling insert in PCM worker\n", reason);
         control.disconnect();
@@ -197,12 +209,10 @@ class DesktopSession {
     }
 
 public:
-    DesktopSession(int controlFd, int readyFd) : ready(readyFd), controlFd(controlFd), control(controlFd) {}
+    DesktopSession(int controlFd, int readyFd) : DesktopBridge(readyFd), controlFd(controlFd), control(controlFd) {}
 
     int period(const int32_t* capture, int32_t* mono, int32_t* monitor, unsigned lead) {
-        if (int status = stop())
-            return status;
-        if (int status = stereo(capture, monitor, lead))
+        if (int status = bridge(capture, monitor, lead))
             return status;
         auto frame = completed++ * quantum;
         if (frame < Calibration::frames) {

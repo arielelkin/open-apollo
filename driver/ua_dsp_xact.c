@@ -293,7 +293,7 @@ int ua_xact_submit(struct ua_device *ua, struct ua_xact *x)
 		if (ret)
 			return ret;
 		if (ua_dsp_ring_pending(&ds->resp)) {
-			/* Live SERVICE cannot resync another owner's descriptor
+			/* A live transaction cannot resync another owner's descriptor
 			 * or ring a doorbell outside the duplex fence. */
 			if (x->mkii_transport)
 				return -EBUSY;
@@ -592,6 +592,18 @@ int ua_xact_run(struct ua_device *ua, struct ua_xact *x,
 	if (ret)
 		return ret;
 	ret = ua_xact_wait(ua, x, timeout_ms);
+	if (!ret && ua->host->mkii_live_insert && x->mkii_transport) {
+		mutex_lock(&ua->lock);
+		if (!ua_mkii_live_complete(ua, ua->host, x))
+			ret = -ESTALE;
+		mutex_unlock(&ua->lock);
+		/* Both rings drained in the original epoch. A pure read cannot
+		 * have changed DSP state. Discard its stale observation and
+		 * block live use in SERVICE, preserving stopped restoration.
+		 * A failed wait or an uncertain mutation still quarantines. */
+		if (ret && x->mkii_service_read)
+			return ret;
+	}
 	if (ret && ret != -ENODEV) {
 		mutex_lock(&ua->lock);
 		ua_xact_report(ua, x, ret);

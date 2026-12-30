@@ -11,6 +11,7 @@ namespace oa {
 // One outstanding request at most, including across DAW reconnects.
 class ControlPort {
     int fd;
+    const Title* title;
     struct Ticket {
         uint32_t connection, run, revision;
         bool operator==(const Ticket& other) const {
@@ -18,11 +19,9 @@ class ControlPort {
         }
     };
     struct Request {
-#ifdef OA_CLASSIC
         // Confirm the selected title with the supervisor before any edit.
         // Several product variants share a render ID and control layout.
-        uint32_t code = classCode;
-#endif
+        uint32_t code;
         Ticket ticket;
         Positions targets;
     };
@@ -30,13 +29,15 @@ class ControlPort {
         Ticket ticket;
         uint32_t synced, needle;
     };
-    static_assert(sizeof(Request) == (classCode ? 36 : 32) && sizeof(Reply) == 20);
+    static_assert(sizeof(Request) == 36 && sizeof(Reply) == 20);
     Ticket sent{};
     bool waiting = false;
     unsigned meterPeriods = 0, pendingPeriods = 0;
 
 public:
-    explicit ControlPort(int socket = -1) : fd(socket) {}
+    explicit ControlPort(int socket = -1, const Title& spec = compiledTitle)
+        : fd(socket), title(&spec) {}
+    bool outstanding() const { return waiting; }
     bool enabled() const { return fd >= 0; }
     void disconnect() {
         if (enabled())
@@ -72,6 +73,7 @@ public:
         if (!run)
             return true;
         Request req{};
+        req.code = title->code;
         auto& controls = client->controls;
         auto rev = demand.revision;
         req.targets = demand.positions;
@@ -85,13 +87,16 @@ public:
         // A stationary control bank needs only the ~24 Hz GR poll.
         if (sent == req.ticket && controls.confirmed.load() == rev && ++meterPeriods < 8)
             return true;
-        for (std::size_t i = 0; i < maxima.size(); ++i)
-            if (req.targets[i] > maxima[i] || (classCode && quantize(i, req.targets[i]) != req.targets[i]))
+        for (std::size_t i = 0; i < title->limits.size(); ++i)
+            if (req.targets[i] > title->limits[i] || (req.code && title->quantize(i, req.targets[i]) != req.targets[i]))
                 return false;
-        auto n = send(fd, &req, sizeof(req), MSG_DONTWAIT | MSG_NOSIGNAL);
+        // The original 1176 wire format omits the class prefix.
+        const auto skip = req.code ? 0u : sizeof(req.code);
+        const auto length = sizeof(req) - skip;
+        auto n = send(fd, reinterpret_cast<const char*>(&req) + skip, length, MSG_DONTWAIT | MSG_NOSIGNAL);
         if (n < 0 && (errno == EAGAIN || errno == EINTR))
             return true;
-        if (n != ssize_t(sizeof(req)))
+        if (n != ssize_t(length))
             return false;
         pendingPeriods = 0;
         waiting = true;

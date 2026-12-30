@@ -16,11 +16,11 @@ struct Levels {
 };
 
 enum Status { disconnected, filling, live, interrupted, realtimeOnly, need48k, simulation,
-              oversized, presetMiss, count };
+              oversized, presetMiss, loadingDSP, busyDSP, deniedDSP, faultDSP, settlingDSP, count };
 
 class Insert {
     struct Frame {
-        float dry;
+        float raw, dry;
         float wet;
     };
     std::array<Frame, delay> history{};
@@ -32,6 +32,9 @@ class Insert {
     uint32_t run = 0;
     Channel* link = nullptr;
     Status status = disconnected;
+    bool dynamic = false;
+    bool hadWet = false;
+    bool firstWet = false;
 
     void fail() {
         status = interrupted;
@@ -45,6 +48,8 @@ class Insert {
                 continue;
             if (returned.index == uint32_t((frame - delay) / quantum)) {
                 status = live;
+                firstWet = !hadWet;
+                hadWet = true;
                 return;
             }
             break;
@@ -100,7 +105,44 @@ public:
         link->run.store(run, std::memory_order_release);
         status = filling;
     }
-    Status state() const { return status; }
+    // Called at the start of a valid realtime callback. A pending
+    // activation must not consume any of the fixed wet latency budget.
+    // start() keeps the delayed dry history across the admission boundary.
+    void follow(Channel& channel, bool first, unsigned samples = quantum) {
+        auto admission = channel.admission.load(std::memory_order_acquire);
+        dynamic = admission != Admission::fixed;
+        if (samples > maxHostFrames) {
+            if (first)
+                start(nullptr, oversized);
+            else
+                checkHostBlock(samples);
+            return;
+        }
+        if (!dynamic) {
+            if (first)
+                start(&channel);
+            return;
+        }
+        if (!channel.demand.load(std::memory_order_relaxed))
+            channel.demand.store(1, std::memory_order_release);
+        if (admission == Admission::ready && channel.online.load()) {
+            // The missed target is frozen in the route. Knobs may have
+            // moved since then. Start a fresh run only once that target
+            // settled, and let the normal gate verify the latest settings.
+            auto& controls = channel.controls;
+            const auto target = channel.missedRevision.load();
+            const bool settled = status == presetMiss && controls.missedRun.load() == run &&
+                                 target && controls.confirmed.load() == target;
+            if (first || status == loadingDSP || status == busyDSP || settled)
+                start(&channel);
+            return;
+        }
+        endRun();
+        status = admission == Admission::busy ? busyDSP :
+                 admission == Admission::denied ? deniedDSP :
+                 admission == Admission::loading || admission == Admission::waiting ? loadingDSP : faultDSP;
+    }
+    Status state() const { return dynamic && status == presetMiss ? settlingDSP : status; }
     float sample(float x, const Levels& levels) {
         if (!std::isfinite(x))
             x = 0;
@@ -122,9 +164,22 @@ public:
         auto& pending = history[dryFrame % delay];
         const bool active = link && status != presetMiss;
         const float dry = dryFrame < delay ? 0.f : pending.dry;
-        const float y = dry + (active && frame >= delay ? pending.wet * returned.audio[i] : 0.f);
+        const float raw = dryFrame < delay ? 0.f : pending.raw;
+        float y = dry + (active && frame >= delay ? pending.wet * returned.audio[i] : 0.f);
+        // Keep the original dry timeline through admission and a late
+        // initial preset. Once wet, a fault removes only the wet portion.
+        // Never jump to an untrimmed source after losing a quiet effect.
+        // This is per processor. A host may deactivate and reattach it
+        // automatically, without the user choosing a louder dry signal.
+        if (dynamic && !hadWet &&
+            (status == loadingDSP || status == busyDSP || status == deniedDSP ||
+             status == filling || status == presetMiss || status == faultDSP ||
+             status == interrupted || status == oversized))
+            y = raw;
+        else if (dynamic && status == live && firstWet && pending.wet != 0.f)
+            y = raw + (y - raw) * (float(i + 1) / quantum);
         const float mix = levels.bypass ? 0.f : levels.mix;
-        pending = {x * (1.f - mix), levels.receive * mix};
+        pending = {x, x * (1.f - mix), levels.receive * mix};
         if (active) {
             sending.audio[i] = std::clamp(x * levels.send, -1.f, 1.f);
             if (i == quantum - 1) {
