@@ -63,8 +63,9 @@ struct ua_plugin_inst {
 	u32 strip_generation;
 	const struct ua_mkii_classic *mkii_profile; /* exact pinned CREATE, immutable */
 	u32 mkii_sequence; /* advances on confirmed writes only */
-	u8 mkii_taps; /* per-handle taps, directory IDs and paired channel counts */
-	u8 mkii_post_taps; /* physical route rechecked after START, before Direct */
+	struct ua_mkii_chain mkii_chain;
+	u16 mkii_taps; /* per-handle taps, directory IDs and paired channel counts */
+	u16 mkii_post_taps; /* physical route rechecked after START, before Direct */
 	u8 mkii_source; /* 1 MIC, 2 LINE, otherwise a non-input instance */
 	u8 mkii_widths; /* post-START directory and effect widths */
 	u8 mkii_bx_ack; /* BX 20 matrix and per-mix confirmations */
@@ -85,9 +86,23 @@ static bool ua_mkii_stereo_synch(const struct ua_plugin_host *h, u32 synch)
 	       (synch == 0x00190018 || synch == 0x001b001a);
 }
 
+static unsigned int ua_mkii_units(const struct ua_plugin_inst *in)
+{
+	if (in->mkii_chain.count)
+		return in->mkii_chain.count;
+	return in->mkii_profile && in->mkii_profile->stereo ? 2 : 1;
+}
+
+static unsigned int ua_mkii_route_mask(const struct ua_plugin_inst *in)
+{
+	if (in->mkii_chain.count)
+		return BIT(2 + 2 * in->mkii_chain.count) - 1;
+	return in->mkii_profile && in->mkii_profile->stereo ? 127 : 15;
+}
+
 static bool ua_mkii_route_confirmed(const struct ua_plugin_inst *in)
 {
-	return in->mkii_taps == (in->mkii_profile && in->mkii_profile->stereo ? 127 : 15);
+	return in->mkii_taps == ua_mkii_route_mask(in);
 }
 
 /* One authoritative owner per physical strip, under ua->lock. */
@@ -114,7 +129,7 @@ const char *ua_mkii_input_mode(const struct ua_plugin_host *h, unsigned int ch)
 		return "none";
 	if (in->lost || !in->owner)
 		return "unknown";
-	if (!in->started || in->mkii_post_taps != 15)
+	if (!in->started || in->mkii_post_taps != ua_mkii_route_mask(in))
 		return "pending";
 	return in->mkii_profile->record ? "rec" : "mon";
 }
@@ -124,7 +139,7 @@ bool ua_mkii_input_busy(const struct ua_plugin_host *h, unsigned int ch, bool di
 	const struct ua_plugin_inst *in = ua_mkii_input_owner(h, ch);
 
 	/* A physical source change never blocks Direct-off or removal. */
-	return in && (!direct || !in->started || in->mkii_post_taps != 15 ||
+	return in && (!direct || !in->started || in->mkii_post_taps != ua_mkii_route_mask(in) ||
 		      ua_mkii_input_source(h->ua, ch) != in->mkii_source);
 }
 
@@ -145,7 +160,7 @@ u64 ua_mkii_multi_ops(const struct ua_plugin_host *h)
 		if (!in->placed || !in->loaded || !in->owner || in->lost ||
 		    in->epoch != h->epoch || (in->started && !ua_mkii_route_confirmed(in)))
 			return 0;
-		occupied += in->mkii_profile && in->mkii_profile->stereo ? 2 : 1;
+		occupied += ua_mkii_units(in);
 		if (in->started)
 			continue;
 		if (staged)
@@ -1202,7 +1217,7 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 			    struct ua_plugin_instance *req, const u8 (*sha)[32],
 			    const struct ua_memspec_row *rows, const u32 *cmd, const u32 *ids,
 			    unsigned int nids, u32 carrier, const u32 taps[2],
-			    const struct ua_mkii_classic *profile)
+			    const struct ua_mkii_classic *profile, const struct ua_mkii_chain *chain)
 {
 	struct ua_plugin_host *h = ua->host;
 	struct ua_pool_request *rq = NULL;
@@ -1222,6 +1237,7 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 	 * host->mutex serializes this reservation through placement. */
 	if (h->mkii_virtual > 1) {
 		struct ua_plugin_inst *other;
+		unsigned int units = profile && profile->stereo ? 2 : nids;
 
 		mutex_lock(&ua->lock);
 		ret = ua_mkii_insert_available(h) ? 0 : -EBUSY;
@@ -1230,9 +1246,13 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 		if (!ret && profile && profile->input &&
 		    !ua_mkii_input_source(ua, req->reserved[0] & 0xffff))
 			ret = -EADDRINUSE;
-		list_for_each_entry(other, &h->instances, node)
+		list_for_each_entry(other, &h->instances, node) {
 			if (other->owner != uf || ua_inst_inputs_overlap(other->synch, req->reserved[0]))
 				ret = -EBUSY;
+			units += ua_mkii_units(other);
+		}
+		if (!ret && units > h->mkii_virtual)
+			ret = -EBUSY;
 		if (!ret && h->mkii_virtual == 4 && !ua_mkii_mix_fits(h, req->render_id))
 			ret = -ENOSPC;
 		mutex_unlock(&ua->lock);
@@ -1315,6 +1335,10 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 				goto fail;
 			}
 			initial_tx = h->dsp[1].tx_xacts;
+			if (chain->count) {
+				in->mkii_chain = *chain;
+				profile = in->mkii_chain.effect;
+			}
 			in->mkii_profile = profile;
 			if (profile && profile->input) {
 				in->mkii_source = ua_mkii_input_source(ua, req->reserved[0] & 0xffff);
@@ -1772,6 +1796,70 @@ static bool ua_mkii_pair_observe(struct ua_plugin_inst *in, u32 row, u32 word,
 	return true;
 }
 
+/* A chain SERVICE belongs to exactly one effect. The pinned row ranges
+ * select its validator and sequence. No batch may cross an effect boundary.
+ * Only dedicated observations can confirm route IDs and record taps. */
+static bool ua_mkii_chain_service(struct ua_plugin_inst *in, unsigned int row,
+				  u32 word, unsigned int nr, const u32 *cmd, unsigned int nw,
+				  u32 **sequence, u32 *advance, u32 *bit, u32 *expected)
+{
+	struct ua_mkii_chain *chain = &in->mkii_chain;
+	const struct ua_mkii_classic *p;
+	unsigned int i, pos, end;
+	bool record = in->mkii_profile->record;
+
+	if (nw) {
+		if (nr || !in->started)
+			return false;
+		row = cmd[1] >> 24;
+	}
+	if (row < 10) {
+		if (nw)
+			return false;
+		if (!row && nr == 1 && word >= 7 && (word & 1) && word <= 7 + 2 * chain->count) {
+			i = (word - 7) / 2;
+			*bit = BIT(2 * i);
+			*expected = i ? chain->effect[i - 1].id : 0x846;
+			return true;
+		}
+		if (row == 1 && word == 4 && nr == 1) {
+			*bit = BIT(1);
+			*expected = record ? 0 : 4;
+			return true;
+		}
+		return ua_classic_read(in->mkii_profile, row, word, nr, false, in->started);
+	}
+	if (row >= in->n_priv)
+		return false;
+	for (i = 0; i + 1 < chain->count && row >= chain->effect[i + 1].base; i++)
+		;
+	p = &chain->effect[i];
+	if (!nw) {
+		if (row == p->base && word == 4 && nr == 1) {
+			*bit = BIT(3 + 2 * i);
+			*expected = record && i == chain->count - 1 ? 4 : 0;
+			return true;
+		}
+		if (in->started && !(row == p->base && word == 1 && nr == 2)) {
+			if (p->id == 2054)
+				return ua_mkii_1176_read(row - p->base + 6, word, nr);
+			return ua_classic_read(p, row - p->base + 10, word, nr, true, true);
+		}
+		return ua_classic_read(p, row - p->base + 10, word, nr, false, in->started);
+	}
+	/* ua_inst_check_cmds checked block lengths and links before this walk. */
+	end = i + 1 < chain->count ? chain->effect[i + 1].base : in->n_priv;
+	for (pos = 0; pos < nw; pos += cmd[pos] & 0xffff)
+		if (cmd[pos + 1] < ((u32)p->base << 24) + 5 || cmd[pos + 1] >> 24 >= end)
+			return false;
+	*sequence = &chain->sequence[i];
+	if (p->id != 2054)
+		return ua_classic_write(p, cmd, nw, true, **sequence, advance);
+	*advance = 3;
+	return ua_mkii_1176_write(cmd, nw, p->base) &&
+	       cmd[161] == **sequence && cmd[177] == **sequence;
+}
+
 /* SERVICE uses the CREATE layout, never caller-supplied DSP addresses. */
 static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 				      const struct ua_plugin_instance *req,
@@ -1787,7 +1875,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	unsigned int effect = ua_mkii_effect_row(h);
 	u32 word = req->reserved[0] & 0xffffff, probe[4];
 	const struct ua_mkii_classic *classic;
-	u32 advance = 0;
+	u32 advance = 0, bit = 0, expected = 0, *sequence = NULL;
 	bool resync = false, live, pultec;
 	u32 stops = 0, clock_changes = 0;
 	unsigned int dsp = 0;
@@ -1836,7 +1924,14 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		ret = -EPERM;
 		goto unlock;
 	}
-	if (h->mkii_live_insert &&
+	if (in->mkii_chain.count) {
+		if ((nw && ua_inst_check_cmds(in->rows, in->n_priv, cmd, nw) < 0) ||
+		    !ua_mkii_chain_service(in, row, word, nr, cmd, nw, &sequence,
+					   &advance, &bit, &expected)) {
+			ret = -EPERM;
+			goto unlock;
+		}
+	} else if (h->mkii_live_insert &&
 	    (!in->started || (nr && ua_mkii_route_read(row == effect ? 6 : row, word, nr)))) {
 		if (nw || !nr || !ua_classic_read(classic, row, word, nr, false, in->started)) {
 			ret = -EPERM;
@@ -1867,7 +1962,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	if (classic && classic->id == 2054)
 		classic = NULL; /* The LN has no sequence bank. */
 	if (nw) {
-		ret = ua_inst_check_cmds(in->rows, in->n_priv, cmd, nw);
+		ret = sequence ? 0 : ua_inst_check_cmds(in->rows, in->n_priv, cmd, nw);
 		if (ret < 0)
 			goto unlock;
 		if (h->mkii_insert_id) {
@@ -1882,16 +1977,16 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			if (!in->started || (stereo && !ua_mkii_pair_ready(in)) ||
 			    !ua_mkii_effect_write(cmd, nw, effect) ||
 			    (pultec && !classic && !ua_mkii_pultec_write(cmd, nw, in->mkii_sequence)) ||
-			    (classic && !ua_classic_write(classic, cmd, nw, live && !initial_mix,
+			    (!sequence && classic && !ua_classic_write(classic, cmd, nw, live && !initial_mix,
 							   in->mkii_sequence, &advance)) ||
-			    (live && !classic && !pultec &&
+			    (!sequence && live && !classic && !pultec &&
 			     (!ua_mkii_1176_write(cmd, nw, effect) ||
 			      (in->mkii_source && (cmd[161] != in->mkii_sequence ||
 						   cmd[177] != in->mkii_sequence))))) {
 				ret = -EPERM;
 				goto unlock;
 			}
-			if (in->mkii_source && in->mkii_post_taps != 15) {
+			if (in->mkii_source && in->mkii_post_taps != ua_mkii_route_mask(in)) {
 				ret = -EBUSY;
 				goto unlock;
 			}
@@ -1928,7 +2023,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		if (h->mkii_live_insert) {
 			ua_mkii_bind_live(h, x);
 			/* Interlock Direct-on before dropping the device lock. The
-			 * owner confirms coefficients before rechecking all four
+			 * owner confirms coefficients before rechecking all
 			 * route words. No edit may change the carrier itself. */
 			if (nw && in->mkii_source) {
 				x->mkii_source = in->mkii_source;
@@ -1976,7 +2071,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		if (ret == -EADDRINUSE)
 			ret = -EIO;
 		if (x->state < UA_XACT_PUBLISHED) {
-			in->mkii_post_taps = 15;
+			in->mkii_post_taps = ua_mkii_route_mask(in);
 			if (ret == -EBUSY && x->check.reason &&
 			    !strcmp(x->check.reason, "input_changed"))
 				ret = -EADDRINUSE;
@@ -1985,7 +2080,10 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	if (!ret && (classic || pultec || in->mkii_source) && nw) {
 		if (classic && classic->stereo && classic->id == 2181 && in->mkii_sequence < 38)
 			in->mkii_bx_ack = 0;
-		in->mkii_sequence += classic ? advance : 3;
+		if (sequence)
+			*sequence += advance;
+		else
+			in->mkii_sequence += classic ? advance : 3;
 	}
 	if (!ret && nr) {
 		reply = ua_xact_reply(x, 0);
@@ -2008,7 +2106,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			epoch = in->epoch;
 			resync = true;
 		} else {
-			u8 *taps = h->mkii_virtual > 1 ? &in->mkii_taps : &h->mkii_taps;
+			u16 *taps = h->mkii_virtual > 1 ? &in->mkii_taps : &h->mkii_taps;
 
 			if (in->mkii_source && in->started)
 				taps = &in->mkii_post_taps;
@@ -2020,7 +2118,13 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			if (!ret && classic && classic->stereo &&
 			    !ua_mkii_pair_observe(in, row, word, nr, values))
 				ret = -EPROTO;
-			if (h->mkii_insert_id && (row == 1 || row == effect) &&
+			if (in->mkii_chain.count && bit) {
+				if (values[0] != expected)
+					ret = -EPROTO;
+				else if (!ret)
+					*taps |= bit;
+			}
+			if (!in->mkii_chain.count && h->mkii_insert_id && (row == 1 || row == effect) &&
 			    word <= 4 && word + nr > 4) {
 				u32 tap = values[4 - word];
 
@@ -2029,7 +2133,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 				else
 					*taps |= row == effect ? 2 : 1;
 			}
-			if (h->mkii_virtual && !row) {
+			if (!in->mkii_chain.count && h->mkii_virtual && !row) {
 				for (i = 7; i <= 9; i += 2) {
 					if (word > i || word + nr <= i)
 						continue;
@@ -2487,6 +2591,7 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 	u8 (*sha)[32] = NULL;
 	unsigned int i, nw = 0, nids = 0;
 	u32 taps[2] = {};
+	struct ua_mkii_chain chain = {};
 	const struct ua_mkii_classic *profile = NULL;
 	u32 ids[5], carrier = 0x846;	/* the strip a START/STAGE replaces */
 	long ret;
@@ -2643,10 +2748,17 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 		bool input = ua_mkii_input_synch(ua->host, req.reserved[0]);
 
 		ret = -EPERM;
-		if (carrier != (ua->host->mkii_virtual && !input ? 0x83e : 0x846) || nids != 1)
+		if (!nids || (!input && nids != 1) ||
+		    carrier != (ua->host->mkii_virtual && !input ? 0x83e : 0x846))
 			goto out;
 		if (ua->host->mkii_live_insert) {
-			profile = ua_mkii_live_recipe(&req, sha, rows, cmd);
+			if (input && nids > 1) {
+				if (!ua_mkii_input_chain(&chain, &req, sha, rows, cmd, ids, nids))
+					goto out;
+				profile = chain.effect;
+			} else {
+				profile = ua_mkii_live_recipe(&req, sha, rows, cmd);
+			}
 			if (!profile || profile->input != input ||
 			    ((profile->id == 2080 || profile->id == 2190) &&
 			     ua->host->mkii_virtual != 4) ||
@@ -2658,11 +2770,11 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 			if (profile && !ua_classic_recipe(profile, &req, sha, rows, cmd))
 				goto out;
 		}
-		if (!ua_mkii_insert_recipe(rows, req.n_private, cmd, nw, ua->host, profile, taps))
+		if (!chain.count && !ua_mkii_insert_recipe(rows, req.n_private, cmd, nw, ua->host, profile, taps))
 			goto out;
 	}
 	ret = ua_plugin_create(ua, uf, &req, (const u8 (*)[32])sha, rows, cmd, ids, nids,
-			       carrier, taps, profile);
+			       carrier, taps, profile, &chain);
 	if ((!ret || ret == -EACCES) &&
 	    copy_to_user((void __user *)arg, &req, sizeof(req)))
 		ret = -EFAULT;

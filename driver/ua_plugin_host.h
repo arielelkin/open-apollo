@@ -106,6 +106,7 @@ struct ua_mkii_classic {
 	bool stereo; /* live-only recipe on one aligned Virtual pair */
 	bool input;  /* replace a retained mono Mic strip instead */
 	bool record; /* per-input tap, meaningful only with input */
+	u8 base; /* effect row within an ordered Mic chain, zero for singletons */
 };
 const struct ua_mkii_classic *ua_mkii_classic_lookup(u32 code, u32 id);
 
@@ -122,7 +123,7 @@ struct ua_plugin_host {
 	bool mkii_live_inputs; /* opt-in pinned physical insert profiles */
 	bool mkii_live_insert; /* replaceable effects on duplex generation 1 */
 	bool mkii_started, mkii_failed, mkii_writing; /* ua->lock */
-	u8 mkii_taps; /* bits 0/1: taps, 2/3: Virtual directory IDs, ua->lock */
+	u16 mkii_taps; /* bits 0/1: taps, 2/3: Virtual directory IDs, ua->lock */
 	u32 mkii_service_gen; /* sole Virtual lease's first live transport, ua->lock */
 	struct ua_device *ua;
 	struct mutex mutex;		/* long operations; before ua->lock */

@@ -44,6 +44,135 @@ static bool ua_classic_recipe(const struct ua_mkii_classic *p,
 	return p->id == req->render_id && !strcmp(hex, p->pin);
 }
 
+/* Each pin covers the complete ordered CREATE, including module order,
+ * shared Mic strip, delay, every link and initial tap. Reproduce from
+ * checked single-title inputs with desktop_chain.compose and recipe_pin
+ * in tests/test_mkii_classic.py. No caller-supplied row offsets. */
+struct ua_mkii_chain {
+	unsigned int count;
+	struct ua_mkii_classic effect[4];
+	u32 sequence[4];
+};
+
+static bool ua_mkii_input_chain(struct ua_mkii_chain *chain,
+				const struct ua_plugin_instance *req, const u8 (*sha)[32],
+				const struct ua_memspec_row *rows, const u32 *cmd,
+				const u32 *ids, unsigned int count)
+{
+	static const struct {
+		u32 ids[4];
+		const char *rec, *mon;
+	} pins[] = {
+		{ { 2054, 2054 },
+		  "759f655c66b73045b3aefac26ecdd8d9a1ae886dda5ee6e0d12b05eb69f50f65",
+		  "5444f90b2d7b274f1be52725f9353ccb79443a482eab93697769371744ce428b" },
+		{ { 2054, 2080 },
+		  "3dcf859c83bd52705415860e91b4a87b097e67a297290def814d3366c61de28d",
+		  "7d365a779fb35c68537816585f0769091871b20def665d8d6de5aef7aab5649b" },
+		{ { 2054, 2190 },
+		  "b440bd8cee7d1f4844520c2a451ac55814df6d53e17d488c2dc42b783aa10284",
+		  "8e1ca497cfc4c53335e719d479e5f6cd56a78be8a52ea8dce2e0e8ad22a9eac0" },
+		{ { 2080, 2054 },
+		  "99a4b1b9e7e329628637fd13e93fde9288f92b1e246652ccfe733112666bd5fc",
+		  "d523a8ce3fe8e3e90a7b1b3f738b22f097a415a236a5e7f8d74752e278f0f9f6" },
+		{ { 2080, 2080 },
+		  "2594d4b344930ac834fea664b1570bcd155d50e27870dc0efb414c1f73ef3013",
+		  "2fe87caf1397958dc9d17951d0f26d6bc3450a16e249647079bee4251963672f" },
+		{ { 2080, 2190 },
+		  "9766d09444efd3c32d02a6cbb5ab6517c3bcdda349b9057d0f3268d776ad4fa8",
+		  "0df2c69d765b41b8b06cb79463b05cf459a0d7efb3f82bcb94020d2c1c3708e0" },
+		{ { 2190, 2054 },
+		  "3a7d97a6c9b7eb42dee0d4e1f0e8c86eac858f995877c82aef8b1e92657868ee",
+		  "3a388fc361a3cfb7dd7ab3c1f9d2e96c8ef5f0b32f30c629ce45b99cfce96aaa" },
+		{ { 2190, 2080 },
+		  "d2ae103410fb8d6c5d51547c041ab687917ee4fbce3ded8cf58e6511f9e3c1ce",
+		  "31a552d4b30e4615014df1fc803ad4028b24ecafe8a20560d14286e7d8ee0df4" },
+		{ { 2054, 2054, 2054 },
+		  "a436923bfce8f9e0a4bbc83f5fe17445c135e36ea032e8cfc5000f41d87f4392",
+		  "4ce0abd6428f53daca4df77204ab4c3b9a7f6224eea6a78e2286f368b05e081d" },
+		{ { 2054, 2054, 2080 },
+		  "3ffb1bcaedd9c106bd3269faec9fb782df54b578d005dbbd4a750d867d68dedd",
+		  "6799ff939aa7d804cedc0673a609e1937737eb7bb0ac5eb3011447de25ccf635" },
+		{ { 2054, 2080, 2054 },
+		  "4de324328d98f164f6f6f77227cadf56f71d0175f64645abe4259b24280a150b",
+		  "fb8150bf59f5b7bdbde2bc054197f1c3cd49532c518b27671cc534923e66dae3" },
+		{ { 2054, 2080, 2080 },
+		  "17ed3ad7381278e050c7770486df6f925e52c66164217e9b985913c4a3630618",
+		  "61abae2c7cb66b1d0ddba23a41cc42425bd960b4eb6d145390f6cf09254acc9a" },
+		{ { 2080, 2054, 2054 },
+		  "c05c2d2f8bb700d895a3d37a3331bd1cb7ffc60ab382782989d26818e6c8033b",
+		  "4933ea7f6714133f2d91072ea07e53d4e0ba6875ebfcee4f6b4d3f0cde7165f2" },
+		{ { 2080, 2054, 2080 },
+		  "78f0a204b72c60a4a41f979d265ea85a55fe448f245a07352ab4cf378654a44c",
+		  "aca743bf788fdd51a3b80ffd1d94f8e2c7e1faeca7fb9c17a8fafc76d42ba02d" },
+		{ { 2080, 2080, 2054 },
+		  "1b8539392aa1777997f3013f15189f0aac6cb5e29fe5b113cf53fda0561ea0f0",
+		  "d6c7a605236ad469be6d6aa3e514572f3a1ae0f23d0d669d40f6f4749bb29e95" },
+		{ { 2080, 2080, 2080 },
+		  "4dd97f983e8ccc64a345b9dbcfb943ae19b151b0d31b7eab346036380988e2e5",
+		  "4e49fcd6697be2286ae731811d3f24503a8d27424cafe88a5bdf628c106da098" },
+		{ { 2054, 2054, 2054, 2054 },
+		  "3cbb59b313681d0ac0dddf38c718f61bbaaf5b7757ad8cf9546af82f226a99e1",
+		  "50ab52c89c2582a80557bbf89f937dc0e0f84d67a721bb77cd9f13c80ccbca9a" },
+		{ { 2054, 2054, 2054, 2080 },
+		  "3ae12066bbed60970fd6007967fa4e8d178ab721f1dbde6d561d5c81aa0795ff",
+		  "c2ea2a24e795091f1c3ec26e808bcef4622f3c704fed7db4c2410ac9481418c3" },
+		{ { 2054, 2054, 2080, 2054 },
+		  "ad61c2576981cfa3554817c3e83a65f8bad265001faead572b0d84b0b25c4efc",
+		  "ed3a5cf7476977fd1d164b6ae2a0377a8dcb775f4a8e34f476a05b59c3407b36" },
+		{ { 2054, 2080, 2054, 2054 },
+		  "71cc114bfcc603b363a742df2d91d68a189d6b28b1576689fdd0650fe2231634",
+		  "948d190eb417eb77a6bdc2f4e57b0557384cdb6b332b3804f7cd3270ab7a1c77" },
+		{ { 2080, 2054, 2054, 2054 },
+		  "6a0ca41fad224c3e6dd214dc1559221f4d99d174736935ecac89681336d28336",
+		  "7707bd53f6e004e90000a10e33d93d728f06be9e7e78ef6d4e20e9531b1f6b21" },
+	};
+	unsigned int i, base = 10;
+	struct ua_mkii_classic *p = chain->effect;
+
+	if (count < 2 || count > ARRAY_SIZE(chain->effect))
+		return false;
+	for (i = 0; i < count; i++) {
+		if (base >= req->n_private || rows[base].link != 8 + 2 * i)
+			return false;
+		p[i].id = ids[i];
+		p[i].input = true;
+		p[i].base = base;
+		switch (ids[i]) {
+		case 2054:
+			base += 6;
+			chain->sequence[i] = 17;
+			break;
+		case 2080:
+			base += 3;
+			chain->sequence[i] = 130;
+			break;
+		case 2190:
+			base += 28;
+			chain->sequence[i] = 64;
+			break;
+		default:
+			return false;
+		}
+	}
+	if (base != req->n_private || rows[1].link != 6)
+		return false;
+	chain->count = count;
+	for (i = 0; i < ARRAY_SIZE(pins); i++) {
+		if ((count < 4 && pins[i].ids[count]) ||
+		    memcmp(ids, pins[i].ids, count * sizeof(*ids)))
+			continue;
+		p->record = true;
+		p->pin = pins[i].rec;
+		if (ua_classic_recipe(p, req, sha, rows, cmd))
+			return true;
+		p->record = false;
+		p->pin = pins[i].mon;
+		return ua_classic_recipe(p, req, sha, rows, cmd);
+	}
+	return false;
+}
+
 /* A live CREATE carries no class selector. Different products sharing a
  * board ID must still match one complete, pinned implementation. */
 static const struct ua_mkii_classic *ua_mkii_live_recipe(
@@ -630,9 +759,9 @@ static bool ua_classic_write(const struct ua_mkii_classic *p, const u32 *cmd,
 	*advance = 3;
 	switch (p->id) {
 	case 2080:
-		return ua_neve_legacy_write(cmd, nw, next, advance, p->input ? 4 : 0);
+		return ua_neve_legacy_write(cmd, nw, next, advance, p->base ? p->base - 6 : p->input ? 4 : 0);
 	case 2190:
-		return ua_neve_write(cmd, nw, next, advance, p->input ? 4 : 0);
+		return ua_neve_write(cmd, nw, next, advance, p->base ? p->base - 6 : p->input ? 4 : 0);
 	case 2067:
 		/* The three DAW controls update EQ only. Power stays on. */
 		return nw == 28 && ua_mkii_pultec_write(cmd, nw, next);
