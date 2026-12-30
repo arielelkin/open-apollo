@@ -94,7 +94,7 @@ static struct ua_plugin_host {
 	u64 epoch;
 	struct { u32 regs[11]; bool quarantined; } dsp[2];
 	u8 mkii_virtual;
-	bool mkii_desktop_insert, mkii_live_insert, mkii_live_direct;
+	bool mkii_desktop_insert, mkii_live_insert, mkii_live_direct, mkii_live_inputs;
 	bool mkii_failed, xact_leaked, fence[2];
 	struct ua_strips *strips;
 } host;
@@ -166,6 +166,16 @@ static int insert_monitor(struct ua_device *);
 static bool insert_layout(struct ua_device *, bool, struct ua_mkii_check *);
 bool ua_mkii_virtual_panel_ready(struct ua_device *, struct ua_mkii_check *);
 static u32 routed;
+static u32 input_slots, input_pending;
+static const char *ua_mkii_input_mode(const struct ua_plugin_host *h, unsigned int ch)
+{
+	assert(h->mkii_live_inputs);
+	return input_slots & BIT(ch) ? "rec" : "none";
+}
+static bool ua_mkii_input_busy(const struct ua_plugin_host *h, unsigned int ch, bool direct)
+{
+	return h && (BIT(ch) & (direct ? input_pending : input_slots));
+}
 static void ua_plugin_quarantine(struct ua_device *u, unsigned int dsp, const char *why, int ret)
 {
 	assert(u->lock && dsp < 2 && why && ret);
@@ -1393,6 +1403,9 @@ static void desktop_insert_controls(void)
 	host.mutex = 1;
 	assert(change(UA_MKII_DIRECT1, 1) == -ESTALE && !sends && !s->invalid);
 	host.mutex = 0;
+	input_pending = 1;
+	assert(change(UA_MKII_DIRECT1, 1) == -ESTALE && !sends && !s->invalid);
+	input_pending = 0;
 	assert(!change(UA_MKII_DIRECT1, 1) && routed == 1 && s->direct_mask == 1);
 	readback();
 	assert(!change(UA_MKII_DIRECT2, 1) && routed == 3 && s->direct_mask == 3);
@@ -2637,7 +2650,11 @@ static void desktop_mic_edits(bool gain_only)
 		source_runtime(3);
 		mkii_mic_controls = !gain_only;
 		mkii_mic_gain = gain_only;
+		input_slots = BIT(ch);
+		assert(change(UA_MKII_MICLINE1 + ch, 0) == -ESTALE && !writes && !s->invalid);
+		input_slots = BIT(ch ^ 1);
 		assert(!change(UA_MKII_MICLINE1 + ch, 0));
+		input_slots = 0;
 		if (gain_only) {
 			assert(change(UA_MKII_MICPAD1 + ch, 1) == -EPERM);
 			assert(!change(gain, 25));
@@ -2719,6 +2736,9 @@ static void desktop_preamp_edits(void)
 	}
 	rb[3] = 56 | (56 << 6);
 	readback();
+	input_slots = BIT(1);
+	assert(change(UA_MKII_LINK, 1) == -ESTALE && !writes);
+	input_slots = 0;
 	assert(!change(UA_MKII_LINK, 1) && last_mask == 0x104 && rb[0] == (pair | 0x104));
 	assert(change(UA_MKII_HPF1, 1) && change(UA_MKII_GAIN2, 45));
 	assert(!change(UA_MKII_LINK, 0) && last_mask == 0x104 && rb[0] == pair);

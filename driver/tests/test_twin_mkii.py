@@ -108,6 +108,8 @@ def test_mkii_probe_modes_before_pci():
     assert 'MODULE_INFO(mkii_live_four, "1");' in core
     assert 'MODULE_INFO(mkii_live_direct, "1");' in core
     assert 'module_param(mkii_live_direct, bool, 0444);' in core
+    assert 'MODULE_INFO(mkii_live_inputs, "1");' in core
+    assert 'module_param(mkii_live_inputs, bool, 0444);' in core
     assert 'module_param(mkii_live_lanes, uint, 0444);' in core
     desktop = ''.join(csrc.extract(core, name) for name in (
         'bool ua_mkii_desktop(', 'bool ua_mkii_relay_profile(', 'static unsigned int ua_mkii_desktop_lanes('))
@@ -131,7 +133,7 @@ static unsigned int mkii_controls;
 static bool mkii_monitor_test, mixer_mailbox, mkii_inventory;
 static bool mkii_source_switch, mkii_mic_controls, mkii_mic_gain, mkii_insert_record;
 static bool mkii_insert_virtual, mkii_preamp_edits, mkii_desktop_insert, mkii_live_insert, config;
-static bool mkii_live_direct;
+static bool mkii_live_direct, mkii_live_inputs;
 static u32 mkii_insert_render_id, mkii_classic, mkii_live_lanes;
 #define UA_BOARD_QUERY_BASE 0x800
 #define UA_BOARD_QUERY_WORDS 768
@@ -229,6 +231,9 @@ int main(void)
 		assert(probe("twin") == (live ? 2 : -EINVAL) && touched == live);
 		mkii_live_direct = false;
 		profile = 2;
+		mkii_live_inputs = mkii_live_direct = true;
+		assert(probe("twin") == -EINVAL);
+		mkii_live_inputs = mkii_live_direct = false;
 		touched = 0;
 		assert(probe("twin") == (live ? 2 : -EINVAL) && touched == live);
 		mkii_live_insert = false;
@@ -242,6 +247,12 @@ int main(void)
 		assert(probe("twin") == -EINVAL && !touched);
 		mkii_live_lanes = 4;
 		assert(probe("twin") == (live ? 2 : -EINVAL) && touched == live);
+		touched = 0;
+		mkii_live_inputs = true;
+		assert(probe("twin") == -EINVAL && !touched);
+		mkii_live_direct = true;
+		assert(probe("twin") == (live ? 2 : -EINVAL) && touched == live);
+		mkii_live_inputs = mkii_live_direct = false;
 		touched = 0;
 		mkii_live_insert = false;
 		assert(probe("twin") == -EINVAL && !touched);
@@ -466,7 +477,9 @@ def test_mkii_mixer_readback(monkeypatch, tmp_path):
 typedef unsigned long long u64;
 #define UA_MIXER_RB_WORDS 40
 ''' + csrc.extract(csrc.source('ua_apollo.h'), 'struct ua_mkii_monitor_state {') + r''';
+struct ua_plugin_host { bool mkii_live_inputs; };
 struct ua_device {
+    struct ua_plugin_host *host;
     struct ua_mkii_monitor_state mkii_monitor;
     u32 mixer_rb_data[UA_MIXER_RB_WORDS];
     u64 mixer_rb_generation;
@@ -480,6 +493,11 @@ struct snd_info_buffer { int unused; };
 
 #include <errno.h>
 static int mask;
+static const char *ua_mkii_input_mode(struct ua_plugin_host *h, unsigned int ch)
+{
+    assert(h->mkii_live_inputs && ch < 2);
+    return ch ? "mon" : "rec";
+}
 static int ua_strips_mkii_monitor(struct ua_device *ua) { (void)ua; return mask; }
 static u32 ua_mkii_hp_ceiling(struct ua_device *ua) { return ua->mkii_monitor.hp_ceiling; }
 static bool ua_mkii_line_ceilings(struct ua_device *ua, u32 limits[2])
@@ -503,6 +521,8 @@ int main(void)
     ua_mkii_duplex = true;
     ua_mixer_state_proc_read(&entry, NULL);
     dev.mkii_test = true;
+    struct ua_plugin_host host = {};
+    dev.host = &host;
     int cases[] = {0, 1, 2, 3, -EINPROGRESS, -ENODATA, 4};
     for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
         puts("---");
@@ -514,6 +534,7 @@ int main(void)
         };
         mask = cases[i];
         desktop = i == 2;
+        host.mkii_live_inputs = desktop;
         ua_mixer_state_proc_read(&entry, NULL);
     }
 }
@@ -528,6 +549,8 @@ int main(void)
     assert 'panel changed generation 35\nmonitor unmuted_at_zero 0\n' in changes[1]
     assert 'panel sample_ns' not in other + twin + changes[0]
     assert 'relay_focus' not in other + twin + changes[0]
+    assert 'input_fx' not in other + twin + changes[0]
+    assert 'input_fx 1 rec\ninput_fx 2 mon\n' in changes[1]
     assert panel.decode(changes[1])[1]['relay_preamp_focus'] is True
     assert 'panel sample_ns 47000000000 words 00000201 8001002b 000007de c0000040\n' in changes[1]
     assert 'synch_in 2' not in other + twin + changes[0]

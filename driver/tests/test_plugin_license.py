@@ -129,6 +129,7 @@ static s64 ktime_get_real_seconds(void) { return now; }
 static u64 div_u64_rem(u64 n, u32 d, u32 *rem) { *rem = (u32)(n % d); return n / d; }
 static bool inventory, inventory_link, insert_link = true;
 bool ua_mkii_insert_stopped(struct ua_device *ua) { return !ua->mkii_pcm_open && !ua->audio.transport_running; }
+int ua_mkii_input_source(struct ua_device *ua, unsigned int ch) { return 0; }
 bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
 {
 	lockdep_assert_held(&ua->lock);

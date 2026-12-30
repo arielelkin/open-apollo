@@ -48,6 +48,14 @@ static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value
 
 	if (ua->audio.preamp[ch].custom || ua->audio.preamp[ch].unison_owned)
 		return -EBUSY;
+	/* No mailbox operation has been published. A newly claimed input
+	 * invalidates these clicks, just like a physical relay transition. */
+	if (id == UA_MKII_LINK && (ua_mkii_input_busy(ua->host, 0, false) ||
+				   ua_mkii_input_busy(ua->host, 1, false)))
+		return -ESTALE;
+	if ((id == UA_MKII_MICLINE1 || id == UA_MKII_MICLINE2) &&
+	    ua_mkii_input_busy(ua->host, ch, false))
+		return -ESTALE;
 	/* A physical source or PAD operation can start before its switch
 	 * changes. Do not stage an edit against the outgoing source.
 	 */

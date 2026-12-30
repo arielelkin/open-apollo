@@ -162,7 +162,10 @@ def configure_mkii(monkeypatch):
     core = csrc.source('ua_core.c')
     stubs = swap.license.LIC_STUBS
     before = csrc.between(stubs, 'bool ua_mkii_insert_stopped(', 'bool ua_mkii_inventory(')
-    real = r"""
+    macros = '\n'.join(line for line in csrc.source('ua_apollo.h').splitlines() if
+                       line.startswith(('#define UA_RB_PREAMP_LINK(', '#define UA_RB_HIZ_DETECT(',
+                                        '#define UA_RB_PREAMP_MICLINE(')))
+    real = macros + r"""
 #define ua_mkii_duplex true
 #define UA_REAL_MKII_INSERT 1
 #define UA_DIR_REC 0
@@ -183,7 +186,7 @@ static unsigned ax_control;
 #define ua_read(u,r) ((r) ? 7 : ax_control)
 """ + '\n'.join(csrc.extract(core, sig) for sig in (
         'bool ua_mkii_insert_stopped(', 'static bool ua_mkii_insert_check(',
-        'bool ua_mkii_insert_ready(',
+        'bool ua_mkii_insert_ready(', 'int ua_mkii_input_source(',
         'void ua_mkii_release_running(', 'static const char *ua_mkii_running_failure(',
         'static bool ua_mkii_running_locked(',
         'bool ua_mkii_insert_hold(',

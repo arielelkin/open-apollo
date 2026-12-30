@@ -546,6 +546,7 @@ static int ua_mkii_direct_change(struct ua_device *ua, unsigned int input,
 	if (mkii_controls)
 		ret = -ESTALE;
 	if ((mkii_controls && !ua_mkii_current_panel(ua, generation)) ||
+	    (on && ua_mkii_input_busy(ua->host, input, true)) ||
 	    !!(before & BIT(input)) == on ||
 	    !ua_mkii_monitor_current(expires))
 		goto out;

@@ -151,6 +151,12 @@ MODULE_INFO(mkii_live_direct, "1");
 MODULE_PARM_DESC(mkii_live_direct,
 		 "Twin MkII DUO: allow per-input physical monitoring with mkii_live_insert (default off)");
 
+static bool mkii_live_inputs;
+module_param(mkii_live_inputs, bool, 0444);
+MODULE_INFO(mkii_live_inputs, "1");
+MODULE_PARM_DESC(mkii_live_inputs,
+		 "Twin MkII DUO: pinned physical input effects with four live lanes and direct monitoring (default off)");
+
 bool ua_mkii_relay_profile(void)
 {
 	return ua_mkii_desktop() && mkii_preamp_edits && mkii_source_switch &&
@@ -5345,6 +5351,24 @@ bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
 	return ua_mkii_insert_check(ua, running, verify, &check);
 }
 
+/* A pending Mic-strip replacement belongs to the source present at CREATE.
+ * The ordinary live checks already cover clock, freshness and phantom.
+ * Never silence a send or move a relay on the user's behalf. */
+int ua_mkii_input_source(struct ua_device *ua, unsigned int ch)
+{
+	const u32 *rb = ua->mixer_rb_data;
+
+	lockdep_assert_held(&ua->lock);
+	if (ch >= 2 || !ua->host->mkii_live_inputs || ua->mkii_monitor.source_busy ||
+	    ua->mkii_monitor.edit_input == (BIT(0) | BIT(1)) ||
+	    (ua->mkii_monitor.direct_mask & BIT(ch)) || (rb[3] & (BIT(12) | BIT(13))) ||
+	    UA_RB_PREAMP_LINK(rb[0], 0) || UA_RB_PREAMP_LINK(rb[0], 1) ||
+	    (!ch && UA_RB_HIZ_DETECT(rb[0], 0)) ||
+	    ua->audio.preamp[ch].custom || ua->audio.preamp[ch].unison_owned)
+		return 0;
+	return UA_RB_PREAMP_MICLINE(rb[0], ch) ? 2 : 1;
+}
+
 /* host->mutex serializes lane changes through mapping and ring retries.
  * Recheck its epoch, admission and transport before publication, then
  * exclude trigger(STOP) through the last doorbell only. */
@@ -5359,6 +5383,8 @@ bool ua_mkii_insert_hold(struct ua_device *ua, struct ua_xact *x, unsigned long 
 		return ua_mkii_refuse(&x->check, "transport");
 	if (!ua_mkii_insert_check(ua, true, true, &x->check))
 		return false;
+	if (x->mkii_source && ua_mkii_input_source(ua, x->mkii_input) != x->mkii_source)
+		return ua_mkii_refuse(&x->check, "input_changed");
 	if (!down_read_trylock(&a->dma_sem))
 		return ua_mkii_refuse(&x->check, "dma_busy");
 	spin_lock_irqsave(&a->timer_lock, *flags);
@@ -5620,6 +5646,8 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	classic = ua_mkii_classic_lookup(mkii_classic, mkii_insert_render_id);
 	if ((mkii_live_direct || mkii_live_lanes) && !mkii_live_insert)
 		return -EINVAL;
+	if (mkii_live_inputs && (!mkii_live_direct || mkii_live_lanes != 4))
+		return -EINVAL;
 	if (mkii_live_insert && (!mkii_desktop_insert || mkii_classic || mkii_insert_render_id != 2054))
 		return -EINVAL;
 	if (mkii_classic && (!classic || !mkii_desktop_insert))
@@ -5703,6 +5731,7 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ua->host->mkii_desktop_insert = mkii_desktop_insert;
 	ua->host->mkii_live_insert = mkii_live_insert;
 	ua->host->mkii_live_direct = mkii_live_direct;
+	ua->host->mkii_live_inputs = mkii_live_inputs;
 
 	/* Enable device */
 	ret = pcim_enable_device(pdev);

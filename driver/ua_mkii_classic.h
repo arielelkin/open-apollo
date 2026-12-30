@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Included by ua_plugin_instance.c. Developer validation only, native
- * 48 kHz Virtual inserts. Code is the class code in vst3/classics.json.
+ * 48 kHz inserts. Virtual class codes are in vst3/classics.json.
  * A family authorization never selects a particular implementation. */
 const struct ua_mkii_classic *ua_mkii_classic_lookup(u32 code, u32 id)
 {
@@ -53,6 +53,14 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 	static const struct ua_mkii_classic ln = {
 		.id = 2054, .pin = "1ddd004850257c1eb4cd10f3b6fbebf14071e462a5016dcc4f5cb7f0f97ad7f5"
 	};
+	/* Same authorized effect, distinct Mic carrier and recording tap.
+	 * The immutable recipe binds the choice. Never use a global REC bit. */
+	static const struct ua_mkii_classic inputs[] = {
+		{ .id = 2054, .input = true, .record = true,
+		  .pin = "e2cd0c51ece8644cb1db6c22d8c72cb1d19539bff6ed74cf16fbbae0bdf06b56" },
+		{ .id = 2054, .input = true,
+		  .pin = "670c28d0f4525a679a6bf14e51f7d91ed0e41b1c2d7246e41bfccbd3d50bf990" },
+	};
 	/* Classes 11 and 12 are live only. Both aligned pairs share the
 	 * same recipe per effect. Check SYNCH separately. */
 	static const struct ua_mkii_classic paired[] = {
@@ -67,6 +75,12 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 	for (i = 0; i < ARRAY_SIZE(paired); i++)
 		if (req->render_id == paired[i].id && ua_classic_recipe(&paired[i], req, sha, rows, cmd))
 			return &paired[i];
+	if (req->render_id == ln.id && (req->reserved[0] & 0xffff) < 2) {
+		for (i = 0; i < ARRAY_SIZE(inputs); i++)
+			if (ua_classic_recipe(&inputs[i], req, sha, rows, cmd))
+				return &inputs[i];
+		return NULL;
+	}
 	if (req->render_id == ln.id)
 		return ua_classic_recipe(&ln, req, sha, rows, cmd) ? &ln : NULL;
 	for (i = 1; i <= 10; i++) {
@@ -146,6 +160,21 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		if (AT(list[i].row, list[i].word, list[i].count)) \
 			return true; \
 } while (0)
+	if (p->input) {
+		/* The 1176 follows ten Mic rows instead of six Input rows.
+		 * Only the corresponding staged spans and route checks move. */
+		if (live || (row >= 2 && row < 10))
+			return false;
+		if (row >= 10)
+			row -= 4;
+		if (ua_mkii_route_read(row, word, count))
+			return true;
+		if (!started) {
+			ALLOW(input);
+			ALLOW(ln_init);
+		}
+		return false;
+	}
 	if (p->stereo && (AT(0,1,2) || (p->id == 2181 && started && live && AT(33,9,5))))
 		return true;
 	if (!live && ua_mkii_route_read(row, word, count))

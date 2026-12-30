@@ -584,6 +584,7 @@ struct ua_dsp_state { struct ua_dsp_ring cmd, resp; bool rings_allocated; };
 struct ua_plugin_host;
 struct ua_chan_map { unsigned int channels; u8 slot[16]; u16 ch_id[16]; };
 struct ua_audio {
+	struct { bool custom, unison_owned; } preamp[2];
 	unsigned int sample_rate, rate_acked, clock_source;
 	unsigned int transport_gen, mkii_stops, clock_lock_changes;
 	unsigned long running_subs, irq_subs;
@@ -596,7 +597,7 @@ struct ua_audio {
 	u32 io_map_rate, buf_frame_size, rec_channels, play_channels;
 	struct { bool valid; u32 count; } io_desc[2];
 };
-struct ua_mkii_monitor_state { u32 direct_mask, clock_changes; bool direct_busy, direct_failed; };
+struct ua_mkii_monitor_state { u32 direct_mask, clock_changes, edit_input; bool direct_busy, direct_failed, source_busy; };
 #define UA_BUS_COEF_BUSES 32
 struct ua_device {
 	struct ua_mkii_monitor_state mkii_monitor;

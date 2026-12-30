@@ -104,6 +104,8 @@ struct ua_mkii_classic {
 	u32 peak_tag; /* fixed row 9 word 28 on the LA-2 collection */
 	bool la2;
 	bool stereo; /* live-only recipe on one aligned Virtual pair */
+	bool input;  /* replace a retained mono Mic strip instead */
+	bool record; /* per-input tap, meaningful only with input */
 };
 const struct ua_mkii_classic *ua_mkii_classic_lookup(u32 code, u32 id);
 
@@ -117,6 +119,7 @@ struct ua_plugin_host {
 	u8 mkii_virtual;	/* retained Virtual strips, 0, 1, 2 or 4 */
 	bool mkii_desktop_insert; /* retain two dry Mic strips alongside it */
 	bool mkii_live_direct; /* allow physical CR sends during live inserts */
+	bool mkii_live_inputs; /* opt-in pinned physical insert profiles */
 	bool mkii_live_insert; /* replaceable effects on duplex generation 1 */
 	bool mkii_started, mkii_failed, mkii_writing; /* ua->lock */
 	u8 mkii_taps; /* bits 0/1: taps, 2/3: Virtual directory IDs, ua->lock */
@@ -224,6 +227,7 @@ struct ua_xact {
 	bool waiting;			/* counted in host->xact_waiting */
 	bool detached;			/* ua_xact_fini() took it off the list */
 	bool mkii_service_read;		/* pure SERVICE observation, no writes */
+	u8 mkii_input, mkii_source;	/* nonzero source binds physical START to MIC/LINE */
 	struct ua_mkii_check check;	/* first failed poll or live receipt check */
 	u32 mkii_transport, mkii_stops;	/* nonzero transport fences live publication */
 	u32 mkii_clock_changes;		/* lock transitions at admission */
@@ -538,6 +542,9 @@ int ua_plugin_fence_wait(struct ua_device *ua, unsigned int dsp); /* host->mutex
 void ua_plugin_host_free(struct ua_device *ua);		/* chardev release */
 bool ua_mkii_insert_available(const struct ua_plugin_host *h); /* ua->lock */
 u64 ua_mkii_multi_ops(const struct ua_plugin_host *h);	/* ua->lock */
+int ua_mkii_input_source(struct ua_device *ua, unsigned int ch); /* ua->lock */
+bool ua_mkii_input_busy(const struct ua_plugin_host *h, unsigned int ch, bool direct);
+const char *ua_mkii_input_mode(const struct ua_plugin_host *h, unsigned int ch); /* ua->lock */
 u64 ua_plugin_host_ops(struct ua_device *ua);		/* ua->lock */
 void ua_plugin_host_caps(struct ua_device *ua, u32 *state, u32 *owned,
 			 u32 *quarantined, u32 *instances);	/* ua->lock */

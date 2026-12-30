@@ -9149,10 +9149,15 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 	u64 generation;
 	bool seen, used, published, line;
 	static const char * const direct_names[] = { "off", "input1", "input2", "on" };
+	const char *fx[2] = {};
 	int direct;
 
 	mutex_lock(&ua->lock);
 	direct = ua->mkii_test ? ua_strips_mkii_monitor(ua) : -ENODATA;
+	if (ua->mkii_test && ua->host && ua->host->mkii_live_inputs) {
+		fx[0] = ua_mkii_input_mode(ua->host, 0);
+		fx[1] = ua_mkii_input_mode(ua->host, 1);
+	}
 	controls = ua->mkii_monitor;
 	if (controls.hp_ceiling)
 		controls.hp_ceiling = ua_mkii_hp_ceiling(ua);
@@ -9226,6 +9231,8 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 				snd_iprintf(buf, "synch_in 2 meter %04x\n", rb[9] >> 16);
 			}
 		}
+		if (fx[0])
+			snd_iprintf(buf, "input_fx 1 %s\ninput_fx 2 %s\n", fx[0], fx[1]);
 		snd_iprintf(buf, "direct monitor %s\n",
 			    (unsigned int)direct < ARRAY_SIZE(direct_names) ? direct_names[direct] :
 			    direct == -EINPROGRESS ? "changing" : "unknown");
