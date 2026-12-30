@@ -17,6 +17,7 @@
 //!   [`content`]: the `ua-content://` scheme Console 1.3.1 serves them on; [`webview`] (feature
 //!   `webview`) hosts them in WebKitGTK.
 
+mod artwork;
 #[cfg(feature = "bridge")]
 pub mod bridge;
 pub mod content;
@@ -26,6 +27,7 @@ pub mod graph;
 pub mod library;
 pub mod legacy;
 pub mod meters;
+pub mod neve;
 pub mod panel;
 pub mod params;
 pub mod paths;

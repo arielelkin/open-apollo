@@ -1,5 +1,6 @@
 //! Single-threaded host adapter. See legacy.h for the buffer sizes and ownership contract.
 use plugin_ui::legacy::{LegacyPanel, SIZE};
+use plugin_ui::neve::NevePanel;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[unsafe(no_mangle)]
@@ -79,10 +80,92 @@ pub unsafe extern "C" fn oa_legacy_hit(panel: *const LegacyPanel, x: i32, y: i32
     index
 }
 
+/// # Safety
+/// Supply writable storage for the logical height of a successfully loaded panel.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oa_neve_create(legacy: i32, height: *mut u32) -> *mut NevePanel {
+    let Some(height) = (unsafe { height.as_mut() }) else { return std::ptr::null_mut() };
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(panel) = NevePanel::locate(legacy != 0) else { return std::ptr::null_mut() };
+        *height = panel.size().1;
+        Box::into_raw(Box::new(panel))
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// Pass a live oa_neve_create handle exactly once, or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oa_neve_destroy(panel: *mut NevePanel) {
+    if !panel.is_null() {
+        unsafe { drop(Box::from_raw(panel)) }
+    }
+}
+
+/// # Safety
+/// Use an exclusive live handle and disjoint buffers for five input floats and capacity output bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oa_neve_render(
+    panel: *const NevePanel,
+    rgba: *mut u8,
+    capacity: usize,
+    values: *const [f32; 5],
+    active: i32,
+) -> i32 {
+    let (Some(panel), Some(values)) = (unsafe { (panel.as_ref(), values.as_ref()) }) else { return 0 };
+    let (width, height) = panel.size();
+    if rgba.is_null() || capacity < (width * height * 16) as usize {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let image = panel.render(*values, active);
+        unsafe { std::ptr::copy_nonoverlapping(image.rgba.as_ptr(), rgba, image.rgba.len()) };
+        1
+    }))
+    .unwrap_or(0)
+}
+
+/// # Safety
+/// Use a live handle and writable output float.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oa_neve_hit(panel: *const NevePanel, x: i32, y: i32, eq_in: i32, choice: *mut f32) -> i32 {
+    let (Some(panel), Some(choice)) = (unsafe { (panel.as_ref(), choice.as_mut()) }) else { return -1 };
+    let (index, step) = panel.hit(x as f32, y as f32, eq_in != 0).unwrap_or((-1, -1.));
+    *choice = step;
+    index
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use plugin_ui::legacy::{DEFAULTS, SIZE};
+
+    #[test]
+    #[ignore = "requires both 88RS specs and their imported artwork"]
+    fn installed_neve_host_round_trip() {
+        for (legacy, expected, eq_y) in [(0, 700, 22), (1, 545, 44)] {
+            let mut height = 0;
+            let mut step = -1.;
+            unsafe {
+                let panel = oa_neve_create(legacy, &mut height);
+                assert!(!panel.is_null());
+                assert_eq!(height, expected);
+                let mut pixels = vec![0; 820 * height as usize * 16];
+                let values = [0.5, 0.5, 0.5, 0.5, 0.];
+                assert_eq!(oa_neve_render(panel, pixels.as_mut_ptr(), pixels.len() - 1, &values, -1), 0);
+                assert_eq!(oa_neve_render(panel, pixels.as_mut_ptr(), pixels.len(), &values, -1), 1);
+                assert!(pixels.chunks_exact(4).all(|p| p[3] == 255));
+                assert_eq!(oa_neve_hit(panel, 254, 490, 0, &mut step), 0);
+                assert_eq!(step, -1.);
+                assert_eq!(oa_neve_hit(panel, 227, eq_y, 0, &mut step), 4);
+                assert_eq!(step, 1.);
+                assert_eq!(oa_neve_hit(panel, 227, eq_y, 1, &mut step), 4);
+                assert_eq!(step, 0.);
+                assert_eq!(oa_neve_hit(panel, 40, 100, 1, &mut step), -1);
+                oa_neve_destroy(panel);
+            }
+        }
+    }
 
     #[test]
     fn host_round_trip() {

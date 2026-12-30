@@ -10,7 +10,7 @@ extern "C" {
 // UI thread only. Each view owns one panel. No windowing, DSP or audio callbacks.
 void* oa_legacy_create(void);
 void oa_legacy_destroy(void* panel);
-// Off initially. Returns 1 if enabled with the installed Legacy spec and artwork, otherwise 0.
+// The VST3 view requests the installed Legacy panel on attachment. Returns 1 while enabled.
 int oa_legacy_artwork(void* panel, int enabled);
 // Writes 820 x 280 packed RGBA8. Pass normalized Input, Output, Attack, Release,
 // Ratio (4,8,12,20,ALL), normalized needle or NaN, active parameter or -1.
@@ -22,6 +22,15 @@ int oa_legacy_render_sized(void* panel, uint8_t* rgba, size_t capacity, uint32_t
                            uint32_t height, const float* values, float needle, int active);
 // Returns the parameter index or -1. Writes -1 for drag, normalized step for tap.
 int oa_legacy_hit(void* panel, int x, int y, float* choice);
+
+// 88RS uses its original panel when available. Null selects the caller's
+// fallback. On success, width is 820 points and height is returned here.
+void* oa_neve_create(int legacy, uint32_t* height);
+void oa_neve_destroy(void* panel);
+// Render at 2x into 820 * height * 16 bytes of packed RGBA8. Pass normalized
+// LF, LMF, HMF, HF gains and EQ In. Coordinates for hit testing are logical.
+int oa_neve_render(void* panel, uint8_t* rgba, size_t capacity, const float* values, int active);
+int oa_neve_hit(void* panel, int x, int y, int eq_in, float* choice);
 
 #ifdef __cplusplus
 }

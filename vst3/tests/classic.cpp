@@ -114,10 +114,13 @@ int main(int argc, char** argv) {
         auto view = owned(controller->createView(ViewType::kEditor));
         check(view && view->isPlatformTypeSupported(kPlatformTypeX11EmbedWindowID) == kResultTrue);
         ViewRect size;
-        check(view->getSize(&size) == kResultOk && size.getWidth() == 820 && size.getHeight() == 346);
+        check(view->getSize(&size) == kResultOk && size.getWidth() == 820);
+        const auto height = size.getHeight();
+        check(height == 346 || (legacy && height == 545 + 66) || (neve && height == 700 + 66));
         FUnknownPtr<IPlugViewContentScaleSupport> scale(view);
         check(scale && scale->setContentScaleFactor(1.25f) == kResultTrue);
-        check(view->getSize(&size) == kResultOk && size.getWidth() == 1025 && size.getHeight() == 433);
+        check(view->getSize(&size) == kResultOk && size.getWidth() == 1025 &&
+              size.getHeight() == std::lround(1.25 * height));
     }
 #else
     check(!controller->createView(ViewType::kEditor));

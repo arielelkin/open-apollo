@@ -3,14 +3,14 @@
 mod artwork;
 
 use std::fmt::Write;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use houston::{ImageCache, ImageData, Rect, Rgba};
 use parking_lot::Mutex;
 use rack::{Action, Align, Control, ControlId, HitKind, Ui};
 use resvg::usvg;
-use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, PixmapRef, Transform};
+use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 use crate::panel::DRAG_SPAN;
 use crate::params::{step_index, step_value};
@@ -127,22 +127,7 @@ impl Default for LegacyPanel {
 
 impl LegacyPanel {
     pub fn new() -> Self {
-        let mut options = usvg::Options::default();
-        static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
-        options.fontdb = FONTS
-            .get_or_init(|| {
-                use usvg::fontdb::{Database, Family, Query};
-                let mut fonts = Database::new();
-                fonts.load_system_fonts();
-                let fallback = ["DejaVu Sans", "Noto Sans", "Liberation Sans", "Cantarell", "Ubuntu"]
-                    .into_iter()
-                    .find(|name| fonts.query(&Query { families: &[Family::Name(name)], ..Query::default() }).is_some());
-                if let Some(name) = fallback {
-                    fonts.set_sans_serif_family(name);
-                }
-                Arc::new(fonts)
-            })
-            .clone();
+        let options = crate::artwork::fonts();
         Self { base: face(&options, SIZE, None), options, art: None, controls: Mutex::default() }
     }
 
@@ -304,7 +289,18 @@ impl LegacyEditor {
         }
     }
 
+    /// The physical insert has no artwork toggle or extra parameter rows.
+    pub fn for_input(target: Arc<str>) -> Self {
+        let mut editor = Self::new(target, None);
+        // Only one physical strip editor is visible. Keep instance
+        // generations in hit IDs, never in the GPU texture cache.
+        editor.raster = "panel/input-1176/".into();
+        editor.panel.set_artwork(true);
+        editor
+    }
+
     pub(crate) fn offer_artwork(&mut self, lib: &PluginSpecLibrary) {
+        self.art_failed = !self.panel.select_artwork(true, Some(lib));
         self.art_roots = Some((lib.folder.clone(), lib.art_root.clone()));
     }
 
@@ -344,7 +340,12 @@ impl LegacyEditor {
 
     /// The physical insert owner supplies calibrated travel directly. NaN hides the needle.
     pub fn build_with_needle(
-        &self, ui: &mut Ui, mut rect: Rect, params: &dyn ParamSource, slot_power: bool, needle: f32,
+        &self,
+        ui: &mut Ui,
+        mut rect: Rect,
+        params: &dyn ParamSource,
+        slot_power: bool,
+        needle: f32,
     ) {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let extra = self.extra(params);

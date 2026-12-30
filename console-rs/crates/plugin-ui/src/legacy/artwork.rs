@@ -1,8 +1,8 @@
 //! CPU output for the Legacy spec's image-only draw list. PluginPanel owns the layout,
 //! actions and frame tables. Only its five external controls are exposed to the host.
 use super::*;
+use crate::artwork::{assets, blit};
 use crate::{PluginPanel, PluginSpecLibrary};
-use houston::{Appearance, Resources};
 use rack::{Assets, Draw, Frame};
 
 const PANEL: Rect = Rect { x: 10., y: 52., w: 800., h: 145. };
@@ -14,24 +14,8 @@ pub(super) struct Artwork {
     background: Arc<str>,
     backing: Arc<ImageData>,
     meter: (Arc<ImageData>, Rect, u32),
+    meter_bank: Arc<str>,
     hits: Vec<(Rect, i32, f32)>,
-}
-
-fn blit(out: &mut Pixmap, img: &ImageData, dst: Rect, frame: Option<Frame>) {
-    let (y, h) = frame.map_or((0, img.height), |f| (f.index * f.height, f.height));
-    let scale = transform(out);
-    let (w, h_out) = ((dst.w * scale.sx).round() as u32, (dst.h * scale.sy).round() as u32);
-    let bytes = img.resample_area_premul((0, y, img.width, h), w, h_out);
-    if let Some(px) = PixmapRef::from_bytes(&bytes, w, h_out) {
-        out.draw_pixmap(
-            (dst.x * scale.sx).round() as i32,
-            (dst.y * scale.sy).round() as i32,
-            px,
-            &Default::default(),
-            Transform::identity(),
-            None,
-        );
-    }
 }
 
 impl Artwork {
@@ -40,16 +24,14 @@ impl Artwork {
         if spec.effect_name != EFFECT || !lib.availability(&spec).is_ready() || spec.parameters.len() != 7 {
             return None;
         }
-        let resources = Resources { root: lib.folder.clone(), console_version: None };
-        let images = Arc::new(ImageCache::new(resources.clone()));
-        lib.attach(&images);
-        let assets = Assets::from_parts(resources, Appearance::default(), images);
+        let assets = assets(lib);
         let background = lib.sprite_key(spec.background.as_ref()?)?;
         let bg = assets.images.get(&background)?;
         if (bg.width, bg.height) != (1900, 344) {
             return None;
         }
         let mut meter = None;
+        let mut meter_bank = None;
         for el in &spec.elements {
             let Some(name) = &el.sprite else { continue };
             let key = lib.sprite_key(name)?;
@@ -62,6 +44,8 @@ impl Artwork {
             }
             if el.frame_source.as_ref().and_then(|s| s.meter.as_deref()) == Some("meter0") {
                 meter = Some((key, el.frame_count()));
+            } else if el.frame_source.as_ref().and_then(|s| s.params.as_deref()) == Some(&[5]) {
+                meter_bank = Some(key);
             }
         }
         let (meter_key, frames) = meter?;
@@ -97,7 +81,7 @@ impl Artwork {
             return None;
         }
         hits.push((ALL, 4, 1.));
-        Some(Self { panel, assets, background, backing: bg, meter, hits })
+        Some(Self { panel, assets, background, backing: bg, meter, meter_bank: meter_bank?, hits })
     }
 
     pub fn background(&self, base: &mut Pixmap, options: &usvg::Options) {
@@ -107,7 +91,7 @@ impl Artwork {
             ..Default::default()
         };
         draw_svg(base, include_str!("../legacy.svg"), &shell);
-        blit(base, &self.backing, PANEL, None);
+        blit(base, &self.backing, PANEL, None, transform(base));
     }
 
     pub fn regions(&self) -> impl Iterator<Item = (Rect, u16, Option<u16>)> + '_ {
@@ -142,7 +126,15 @@ impl Artwork {
                 }
                 if let Some(img) = self.assets.images.get(key) {
                     if !Arc::ptr_eq(&img, &self.meter.0) {
-                        blit(out, &img, *dst, *frame);
+                        blit(out, &img, *dst, *frame, transform(out));
+                        // The meter selector is display-only on the imported face.
+                        if key == &self.meter_bank {
+                            let mut paint = Paint::default();
+                            paint.set_color_rgba8(10, 14, 18, 145);
+                            if let Some(rect) = tiny_skia::Rect::from_xywh(dst.x, dst.y, dst.w, dst.h) {
+                                out.fill_rect(rect, &paint, transform(out), None);
+                            }
+                        }
                     }
                 }
             }
@@ -164,7 +156,7 @@ impl Artwork {
     pub fn needle(&self, out: &mut Pixmap, value: f32) {
         let (img, dst, n) = &self.meter;
         let frame = Frame { index: step_index(value as f64, *n as usize) as u32, height: img.height / n };
-        blit(out, img, *dst, Some(frame));
+        blit(out, img, *dst, Some(frame), transform(out));
     }
 }
 
@@ -177,7 +169,13 @@ fn scaled_frame_keeps_source_detail_and_logical_position() {
         image.rgba.extend_from_slice(&[red, 0, 0, 255]);
     }
     let mut out = Pixmap::new(SIZE.0 * 2, SIZE.1 * 2).unwrap();
-    blit(&mut out, &image, Rect::new(10., 52., 1., 1.), Some(Frame { index: 1, height: 2 }));
+    blit(
+        &mut out,
+        &image,
+        Rect::new(10., 52., 1., 1.),
+        Some(Frame { index: 1, height: 2 }),
+        Transform::from_scale(2., 2.),
+    );
     for (x, y, red) in [(20, 104, 10), (21, 104, 20), (20, 105, 30), (21, 105, 40)] {
         assert_eq!(out.pixel(x, y).unwrap().red(), red);
     }

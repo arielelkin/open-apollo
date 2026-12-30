@@ -8,13 +8,16 @@
 #include <cairo-xcb.h>
 #ifdef OA_CLASSIC
 #include "classic_face.h"
-#else
+#endif
+#if !defined(OA_CLASSIC) || defined(OA_NEVE)
 #include "legacy.h"
 #endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <memory>
+#include <string_view>
 #include <vector>
 
 namespace oa {
@@ -22,7 +25,7 @@ using namespace Steinberg;
 using namespace Steinberg::Vst;
 namespace {
 
-constexpr int width = 820, faceHeight = 280, height = faceHeight + 66;
+constexpr int width = 820, footerY = 280, footerHeight = 66;
 constexpr int zoomX = 174, zoomWidth = 52;
 constexpr int firstFader = 242, faderSpacing = 122, faderWidth = 108;
 constexpr int noEdit = -1;
@@ -100,7 +103,7 @@ void footer(cairo_t* c, const Values& v, const Signal& signal, int current, bool
         "Loading DSP", "DSP busy", "DSP denied", "DSP fault", "Applying preset"};
     constexpr const char* sync[controlStateCount] = {"", "Fixed preset", "Applying", "Synced"};
     const auto state = signal.state;
-    box(c, 0, faceHeight, width, height - faceHeight, 0x11161a);
+    box(c, 0, footerY, width, footerHeight, 0x11161a);
     cairo_select_font_face(c, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
     const bool fault = state == interrupted || state == presetMiss || state == oversized ||
                        state == deniedDSP || state == faultDSP;
@@ -162,7 +165,12 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
     xcb_connection_t* x = nullptr;
     xcb_window_t window = 0;
     cairo_surface_t* surface = nullptr;
-#ifndef OA_CLASSIC
+    int faceHeight = footerY;
+    int height() const { return faceHeight + footerHeight; }
+#ifdef OA_NEVE
+    std::unique_ptr<void, decltype(&oa_neve_destroy)> face{nullptr, oa_neve_destroy};
+    std::vector<uint32_t> pixels;
+#elif !defined(OA_CLASSIC)
     void* face = nullptr;
     std::vector<uint32_t> pixels = std::vector<uint32_t>(width * faceHeight);
 #endif
@@ -174,7 +182,7 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
 
     double scale() const { return rect.getWidth() / double(width); }
     int facePixels() const { return int(std::lround(faceHeight * scale())); }
-    double footerScale() const { return (rect.getHeight() - facePixels()) / double(height - faceHeight); }
+    double footerScale() const { return (rect.getHeight() - facePixels()) / double(footerHeight); }
 
     void zoom(bool backwards) {
         // Keep the size button accessible even on smaller displays.
@@ -202,41 +210,66 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         return v;
     }
 
+#if !defined(OA_CLASSIC) || defined(OA_NEVE)
+    bool drawPanel(cairo_t* c, const Values& v, int active) {
+        std::array<float, 5> knobs{};
+        for (unsigned i = 0; i < knobs.size(); ++i)
+            knobs[i] = float(normalized(drive + i, v[drive + i]));
+        auto* rgba = reinterpret_cast<uint8_t*>(pixels.data());
+        const auto capacity = pixels.size() * sizeof(uint32_t);
+#ifdef OA_NEVE
+        const int w = width * 2, h = faceHeight * 2;
+        if (!oa_neve_render(face.get(), rgba, capacity, knobs.data(), active))
+            return false;
+#else
+        const int w = rect.getWidth(), h = facePixels();
+        if (!oa_legacy_render_sized(face, rgba, capacity, w, h, knobs.data(), Signal(v).meter(v[reduction]), active))
+            return false;
+#endif
+        // The shared renderer is opaque RGBA. Cairo RGB24 is native 0x00RRGGBB.
+        for (std::size_t i = 0; i < pixels.size(); ++i) {
+            auto* p = rgba + 4 * i;
+            pixels[i] = (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | p[2];
+        }
+        auto* image = cairo_image_surface_create_for_data(rgba, CAIRO_FORMAT_RGB24, w, h, w * 4);
+        cairo_scale(c, double(rect.getWidth()) / w, double(facePixels()) / h);
+        cairo_set_source_surface(c, image, 0, 0);
+        cairo_paint(c);
+        cairo_surface_destroy(image);
+        return true;
+    }
+#endif
+
+    bool drawFace(cairo_t* c, const Values& v, int active) {
+#ifdef OA_CLASSIC
+#ifdef OA_NEVE
+        if (face)
+            return drawPanel(c, v, active);
+#endif
+        cairo_scale(c, scale(), double(facePixels()) / faceHeight);
+        classicface::draw(c, v.data() + drive, active);
+        return true;
+#else
+        return drawPanel(c, v, active);
+#endif
+    }
+
     void draw() {
         const auto v = readValues();
         if (!dirty && previous == v)
             return;
         const Signal signal(v);
         const int active = changing >= int(drive) ? changing - int(drive) : noEdit;
-#ifdef OA_CLASSIC
         auto* c = cairo_create(surface);
         cairo_save(c);
-        cairo_scale(c, scale(), double(facePixels()) / faceHeight);
-        classicface::draw(c, v.data() + drive, active);
-        cairo_restore(c);
-#else
-        std::array<float, 5> knobs{};
-        for (unsigned i = 0; i < knobs.size(); ++i)
-            knobs[i] = float(normalized(drive + i, v[drive + i]));
-        auto* rgba = reinterpret_cast<uint8_t*>(pixels.data());
-        if (!oa_legacy_render_sized(face, rgba, pixels.size() * sizeof(uint32_t), rect.getWidth(), facePixels(),
-                                    knobs.data(), signal.meter(v[reduction]), active))
+        if (!drawFace(c, v, active)) {
+            cairo_destroy(c);
             return;
-        // The shared renderer is opaque RGBA. Cairo RGB24 is native 0x00RRGGBB.
-        for (std::size_t i = 0; i < pixels.size(); ++i) {
-            auto* p = rgba + 4 * i;
-            pixels[i] = (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | p[2];
         }
-        auto* image = cairo_image_surface_create_for_data(rgba, CAIRO_FORMAT_RGB24, rect.getWidth(),
-                                                         facePixels(), rect.getWidth() * 4);
-        auto* c = cairo_create(surface);
-        cairo_set_source_surface(c, image, 0, 0);
-        cairo_paint(c);
-        cairo_surface_destroy(image);
-#endif
+        cairo_restore(c);
         cairo_translate(c, 0, facePixels());
         cairo_scale(c, scale(), footerScale());
-        cairo_translate(c, 0, -faceHeight);
+        cairo_translate(c, 0, -footerY);
         footer(c, v, signal, changing, art, missing, scale());
         cairo_destroy(c);
         cairo_surface_flush(surface);
@@ -268,14 +301,18 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         const int px = int(xPixel / scale());
         if (yPixel < facePixels()) {
             const int py = yPixel * faceHeight / facePixels();
-#ifdef OA_CLASSIC
+#ifdef OA_NEVE
+            const auto v = readValues();
+            auto index = face ? oa_neve_hit(face.get(), px, py, v[drive + 4] >= .5, &step)
+                              : classicface::hit(px, py, v.data() + drive, step);
+#elif defined(OA_CLASSIC)
             auto index = classicface::hit(px, py, readValues().data() + drive, step);
 #else
             auto index = oa_legacy_hit(face, px, py, &step);
 #endif
             return index < 0 ? noEdit : int(drive) + index;
         }
-        const int py = faceHeight + int((yPixel - facePixels()) / footerScale());
+        const int py = footerY + int((yPixel - facePixels()) / footerScale());
         if (py < 292 || py > 333)
             return noEdit;
         if (px >= zoomX && px < zoomX + zoomWidth)
@@ -404,7 +441,18 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
 
 public:
     explicit View(EditController* c) : EditorView(c) {
-        rect = ViewRect(0, 0, width, height);
+#ifdef OA_NEVE
+        // Hosts query getSize before attachment. Keep this layout until the
+        // view dies, including any detach/reattach cycle on the same view.
+        static_assert(knobCount == 5);
+        uint32_t logicalHeight = 0;
+        face.reset(oa_neve_create(std::string_view(OA_KEY) == "neve88legacy", &logicalHeight));
+        if (face) {
+            faceHeight = int(logicalHeight);
+            pixels.resize(width * faceHeight * 4);
+        }
+#endif
+        rect = ViewRect(0, 0, width, height());
     }
     ~View() override { cleanup(); }
     DEFINE_INTERFACES
@@ -417,7 +465,7 @@ public:
         if (!std::isfinite(factor) || factor <= 0.f)
             return kInvalidArgument;
         factor = std::clamp(factor, .5f, 3.f);
-        ViewRect wanted(0, 0, int(std::lround(width * factor)), int(std::lround(height * factor)));
+        ViewRect wanted(0, 0, int(std::lround(width * factor)), int(std::lround(height() * factor)));
         if (wanted.getWidth() == rect.getWidth() && wanted.getHeight() == rect.getHeight())
             return kResultTrue;
         // Hosts can set the initial scale even before setFrame. Once there is a
@@ -430,7 +478,7 @@ public:
             return kInvalidArgument;
         const auto w = int64_t(size->right) - size->left;
         const auto h = int64_t(size->bottom) - size->top;
-        if (w < width / 2 || w > width * 3 || std::abs(h - w * double(height) / width) > 1.)
+        if (w < width / 2 || w > width * 3 || std::abs(h - w * double(height()) / width) > 1.)
             return kInvalidArgument;
         if (w != rect.getWidth() || h != rect.getHeight()) {
             end();
@@ -475,7 +523,7 @@ public:
                     if (v.data->visual_id == attrs->visual) {
                         visual = v.data;
                         maxZoom = std::min(.95 * s.data->width_in_pixels / width,
-                                           .8 * s.data->height_in_pixels / height);
+                                           .8 * s.data->height_in_pixels / height());
                     }
         std::free(attrs);
         if (!visual)
@@ -483,6 +531,7 @@ public:
 #ifndef OA_CLASSIC
         if (!(face = oa_legacy_create()))
             return failed();
+        art = oa_legacy_artwork(face, 1) != 0;
 #endif
         window = xcb_generate_id(x);
         const uint32_t mask = XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_BUTTON_PRESS |

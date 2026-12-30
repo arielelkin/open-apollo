@@ -150,13 +150,7 @@ fn installed_legacy_console() {
     let rect = win.build(&mut ui, (10., 20.), &params).editor;
     assert!(ui.hit_rect(&button).is_some());
     let raster = || assets.images.get("runtime:plugin//slot/legacy/").unwrap();
-    let original = raster();
-    win.apply(&Action::Tap(button.clone()), &mut params);
-    assert!(params.events.is_empty());
-    let mut ui = Ui::new(&assets);
-    win.build(&mut ui, (10., 20.), &params);
     let imported = raster();
-    assert!(original.rgba != imported.rgba);
     let hit =
         |control, x: f32, y: f32| ui.hit_rect(&id(control)).unwrap().contains(rect.x + 0.75 * x, rect.y + 0.75 * y);
     assert!(hit(Control::PluginParam(2), 410., 92.));
@@ -181,5 +175,18 @@ fn installed_legacy_console() {
     params.params[5].value = 1.;
     win.apply(&Action::Tap(button), &mut params);
     assert!(win.ingest_meter_reply(&query, &serde_json::Value::Null, &params));
-    assert!(original.rgba == draw(&win, &params).rgba);
+    let original = draw(&win, &params);
+    assert!(original.rgba != imported.rgba);
+    assert!(params.events.is_empty());
+    win.apply(&Action::Tap(id(Control::PluginElement(0))), &mut params);
+    assert!(imported.rgba == draw(&win, &params).rgba);
+    let physical = LegacyEditor::for_input("/input".into());
+    let mut ui = Ui::new(&assets);
+    physical.build_with_needle(&mut ui, rect, &LegacyEditor::preview(), true, f32::NAN);
+    assert_eq!(ui.hits.len(), 9);
+    assert!(
+        ui.hits.iter().all(|h| matches!(h.id.control, Control::PluginParam(0..=3) | Control::PluginStep(4, 0..=4)))
+    );
+    assert!(ui.hits[2].rect.contains(rect.x + 0.75 * 410., rect.y + 0.75 * 92.));
+    assert!(assets.images.get("runtime:panel/input-1176/").unwrap().rgba == imported.rgba);
 }

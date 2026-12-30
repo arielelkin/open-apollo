@@ -333,12 +333,13 @@ the level by 3.00–3.18 dB while the compressor was still responding.
 
 ### Editor and artwork
 
-The default editor uses [Console's artwork-independent
-panel](../console-rs/crates/plugin-ui/README.md). It works without the UA
-images. The editor follows the host's VST3 scale when supplied. Click the
+The 1176LN Legacy editor opens with the original artwork when the panel spec
+and imported images are available. Otherwise it uses [Console's built-in
+panel](../console-rs/crates/plugin-ui/README.md). Click **UA PANEL** to
+switch between them. The editor follows the host's VST3 scale when supplied. Click the
 percentage in the footer to zoom in or Shift-click to zoom out. The same
 scale applies to both panels. Hosts without X11 embedding and a VST3
-Linux run loop can use their generic editor. To enable **UA PANEL**, use the matching
+Linux run loop can use their generic editor. To import the artwork, use the matching
 `PluginSpec_ua_1176ln_legacy.json` and recipes from the open-apollo panel
 data, then run the importer against your own installation.
 
@@ -532,8 +533,14 @@ when a host's generic editor displays numbers. Drag a knob vertically or
 scroll over it. Shift makes finer changes where the control allows them.
 Click a switch such as **EQ In** to change it. Scrolling over a bank of
 buttons only changes the selection when the list is too long to fit.
-Ctrl-click restores the factory setting. **UA PANEL** is exclusive to the
-1176LN Legacy.
+Ctrl-click restores the factory setting. The **UA PANEL** toggle is exclusive to
+the 1176LN Legacy.
+
+Neve 88RS and 88RS Legacy automatically use their original artwork with the matching
+specs and imported images. Include `--spec neve_88rs --spec neve_88rs_legacy` in the
+[artwork import](#editor-and-artwork) to build them. The four highlighted gain knobs
+and EQ switch accept edits. The dimmed controls are unavailable. Without the matching
+resources, the compact five-control editor still works.
 
 The live Twin desktop has run 1176LN Legacy and LA-2A Gray on hardware.
 Other titles await desktop qualification. Rev E is available for offline
