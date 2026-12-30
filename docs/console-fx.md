@@ -19,6 +19,23 @@ You can open or reopen Console from the applications menu while the CLI reports 
 
 When Console starts audio first, quitting Console ends audio as usual. Use CLI commands directly. Starting a second `session` reports `observer` and exits.
 
+## Observing a running session
+
+The following commands work whether Console or the CLI started audio. Neither command starts a driver, opens a window or takes ownership.
+
+```sh
+oa-daemon-client session --status
+oa-daemon-client session --watch --for 30
+```
+
+Both print JSON. The first object reports the current `ready` state, including `rate`, `output_selected`, `input_selected`, OS volume and mute, and the DAW status when available. OS levels describe PipeWire. For the physical knobs use `panel --json`. Without a ready owner, the command reports `unavailable` and exits unsuccessfully.
+
+`--watch` streams changes as JSON Lines. Omit `--for` to follow the whole session. A normal shutdown ends in `closed`. A lost session exits unsuccessfully. After a disconnect, wait for the next ready owner and subscribe again. The owner disconnects a blocked reader to keep audio running.
+
+### DAW preference
+
+`oa-daemon-client session --daw` lists the saved selection and installed choices for the next connection. On a dynamic installation `live` lets the DAW request inserts. For diagnostics, `off` disables both DAW hosting and the physical input FX slots on the next connection. Older fixed installations list their own choices. With the interface disconnected, use `oa-daemon-client session --daw live` to restore dynamic hosting if listed.
+
 ## Reading the mixer
 
 ```sh
@@ -70,13 +87,15 @@ oa-daemon-client fx --json watch
 oa-daemon-client fx --json watch --meters --for 10
 ```
 
-Each line is a complete JSON snapshot. The first line gives the current state. Later lines follow changes from either client. A slow reader receives the latest state when it catches up, so use the command’s own response to confirm an edit. A quiet session can produce just one line. An optional positive `--for` duration starts with the first snapshot. Expiration and Ctrl-C stop normally. Loss of the session ends the stream with `result` set to `unknown` and a nonzero exit. Discard previous state before subscribing again.
+Each `status` line is a complete JSON snapshot. The first gives the current state. Later lines follow changes from either client. A slow reader receives the latest state when it catches up, so use the command’s own response to confirm an edit. A quiet session can produce just one line. An optional positive `--for` duration starts with the first snapshot. Expiration and Ctrl-C stop normally. Discard previous state before subscribing again.
 
 Use `inputs[0]` for input 1 and `inputs[1]` for input 2. `capabilities` is keyed by title, for example `1176` for `1176-mon`. Each entry lists modes, meters and parameters. Position controls give inclusive bounds, step size and any substitutions. Index controls give labels in zero-based order. An empty parameter map means live controls are unavailable. Check the current slot and editor reasons before editing.
 
 With `--meters`, the matching `meters` array reports the 1176 gain-reduction needle. A reading includes `sample`, the broker sequence, and `gain_reduction` in normalized `needle_travel` units from 0 to 1. This is the calibrated display position. There is no dB conversion. A missing, bypassed, unsupported or expired reading is `null`. Readings expire after 750 ms at `expires_monotonic` in local monotonic seconds. Meter-only updates preserve the edit revision.
 
 Subscribers share the Console editor’s reads. With the editor closed, the session requests a reading up to five times per second per live 1176 while a meter subscriber is listening. Edits take priority. Plain `watch` and `status` do not request meters. For panel levels use `oa-daemon-client panel --json --meters --watch`.
+
+On an orderly stop, `fx --json watch` ends with `{"result":"closed"}`. This means the owner withdrew the FX controls. Follow `session --watch` for the end of audio. If the owner disappears or a change is unresolved, an FX subscriber reports `unknown` and fails. No subscription event substitutes for the editing client's own receipt.
 
 ## Changing a loaded effect
 
@@ -104,7 +123,7 @@ The following values are integer control positions. For `set`, the slot must exp
 | 88RS and 88RS Legacy | `lf`, `lmf`, `hmf`, `hf` | 0 through 32768 by 256. The center is 16384. |
 | 88RS and 88RS Legacy | `eq` | 0 selects OUT and 1 selects IN. |
 
-Results `status`, `confirmed`, `updated` and `unchanged` exit successfully. `updated` covers a local change such as clearing a bypassed slot. A nonzero exit means stop and inspect the result.
+Results `status`, `confirmed`, `updated` and `unchanged` exit successfully, as does `closed` for a subscription. `updated` covers a local change such as clearing a bypassed slot. A nonzero exit means stop and inspect the result.
 
 * `busy` means another operation held the slot or the request expired before dispatch. `stale` means the revision changed. Neither sent an edit. Read `fx --json status` again before deciding what to do.
 * `declined` means the slot or DSP refused the change. Check the current effect ID and the slot and editor reasons. `invalid` means the command was malformed. `unavailable` means the client could not reach a session.

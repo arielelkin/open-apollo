@@ -6,6 +6,7 @@ from contextlib import ExitStack, nullcontext
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import subprocess
 import sys
@@ -65,6 +66,67 @@ class TestFx(unittest.TestCase):
                        env=dict(PATH=os.environ["PATH"], HOME=str(self.runtime), XDG_RUNTIME_DIR=str(self.runtime)))
         return cli
 
+    def test_packaged_session_status_reports_owner_changes_and_distinguishes_eof(self):
+        cli = self.packaged_cli()
+        env = dict(PATH=os.environ["PATH"], HOME=str(self.runtime), XDG_RUNTIME_DIR=str(self.runtime))
+        window = console.Window(Mock())
+        first = dict(phase="ready", rate=48000, output_selected=True, daw="live", active=True)
+        changed = dict(first, output_selected=False)
+        for mode in ("status", "timed", "normal", "lost"):
+            flags = {"status": ["--status"], "timed": ["--watch", "--for", ".1"]}.get(mode, ["--watch"])
+            with self.subTest(mode=mode), window.reporting(self.directory), subprocess.Popen(
+                    [cli, "session", *flags], env=env, cwd=self.runtime, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True) as proc:
+                try:
+                    window.show(**first, input_fx=[dict(needle=0)])
+                    self.assertTrue(select.select([window.status_listener], [], [], 3)[0])
+                    window.accept_reader()
+                    window.show(**first, input_fx=[dict(needle=1)])
+                    if mode == "normal":
+                        window.show(**changed)
+                        window.show("stopping")
+                        window.show("closed")
+                    elif mode == "lost":
+                        window.readers.pop().close()
+                    out, err = proc.communicate(timeout=3)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                frames = [json.loads(line) for line in out.splitlines()]
+                self.assertEqual(proc.returncode, int(mode == "lost"), err)
+                if mode == "normal":
+                    self.assertEqual(frames, [first, changed, dict(phase="stopping"), dict(phase="closed")])
+                elif mode == "lost":
+                    self.assertEqual([frame["phase"] for frame in frames], ["ready", "unknown"])
+                else:
+                    self.assertEqual(frames, [first])
+
+    def test_closed_output_keeps_the_edit_outcome_on_stderr(self):
+        args = Mock(operation="set", json=True)
+        for result in ("confirmed", "unchanged", "updated"):
+            with self.subTest(result=result), patch.object(oa_fx, "emit_event", return_value=False), \
+                    patch.object(oa_fx, "control_diagnostic") as tell:
+                self.assertEqual(oa_fx.report(args, dict(result=result)), 1)
+                tell.assert_called_once_with(f"FX {result}, but the output reader closed. Do not retry.")
+
+    def test_piped_subscriber_exit_does_not_report_owner_failure(self):
+        cli = self.packaged_cli()
+        env = dict(PATH=os.environ["PATH"], HOME=str(self.runtime), XDG_RUNTIME_DIR=str(self.runtime))
+        window = console.Window(Mock())
+        with window.reporting(self.directory), ExitStack() as stack:
+            proc = stack.enter_context(subprocess.Popen(
+                [cli, "session", "--watch"], env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+            stack.callback(proc.kill)
+            self.assertTrue(select.select([window.status_listener], [], [], 3)[0])
+            window.show("ready")
+            window.accept_reader()
+            self.assertEqual(json.loads(proc.stdout.readline()), dict(phase="ready"))
+            proc.stdout.close()  # A consumer such as head -1 has finished.
+            window.show("ready", input_selected=True)
+            self.assertEqual(proc.wait(timeout=3), 1)
+            self.assertEqual(proc.stderr.read(), "")
+            self.assertFalse(window.quitting)
+
     def test_packaged_commands(self):
         cli = self.packaged_cli()
 
@@ -81,8 +143,11 @@ class TestFx(unittest.TestCase):
                     self.fx.poll()
                     self.fx.advance()
                     self.endpoint.poll(True)
-                    if result == "unknown" and self.endpoint.watchers:
+                    if result in ("closed", "unknown") and self.endpoint.watchers:
+                        if result == "closed":
+                            self.endpoint.end_subscriptions()
                         self.endpoint.close()
+                        self.endpoint.watchers.clear()
                     try:
                         op, seq, value = self.fx.packet.unpack(self.peer.recv(16))
                     except BlockingIOError:
@@ -94,7 +159,7 @@ class TestFx(unittest.TestCase):
                         reply = self.fx.confirmed + 32768
                     self.peer.send(self.fx.packet.pack(0x80000000 | op, seq, reply))
                 out, err = proc.communicate()
-                self.assertEqual(proc.returncode, int(result not in ("confirmed", "status", "unchanged", "updated")), err)
+                self.assertEqual(proc.returncode, int(result not in ("confirmed", "status", "unchanged", "updated", "closed")), err)
                 if args[0] == "watch":
                     frames = [json.loads(line) for line in out.splitlines()]
                     self.assertEqual(frames[-1]["result"], result)
@@ -165,6 +230,8 @@ class TestFx(unittest.TestCase):
         self.assertEqual(frames[1]["meters"][0]["gain_reduction"], .5)
         self.assertEqual(frames[1]["meters"][0]["unit"], "needle_travel")
         self.assertEqual(frames[0]["revision"], frames[1]["revision"])
+        frames = run("watch", result="closed")
+        self.assertEqual([frame["result"] for frame in frames], ["status", "closed"])
         frames = run("watch", result="unknown")
         self.assertEqual([frame["result"] for frame in frames], ["status", "unknown"])
         self.assertIn("message", frames[-1])
@@ -220,6 +287,14 @@ class TestFx(unittest.TestCase):
         async def load():
             loaded = await run_cli("load", "1", effect)
             self.assertEqual(loaded["inputs"][0]["active"], effect)
+            route = await asyncio.to_thread(subprocess.run, [cli, "session", "--status"],
+                                            cwd=self.runtime, env=env, capture_output=True, timeout=5)
+            self.assertEqual(route.returncode, 0, (route.stdout, route.stderr))
+            status = json.loads(route.stdout)
+            self.assertEqual(status["phase"], "ready")
+            self.assertEqual(status["rate"], 48000)
+            self.assertTrue(status["input_selected"] and status["output_selected"] and status["active"])
+            self.assertNotIn("input_fx", status)
 
         async def exercise():
             with patch.object(twin, "identity", return_value=None):
@@ -248,6 +323,7 @@ class TestFx(unittest.TestCase):
                             events = cleanup.enter_context(tempfile.TemporaryFile())
                             window = console.Headless(events.fileno())
                             cleanup.enter_context(window.listening(session.path))
+                            cleanup.enter_context(window.reporting(self.directory))
                             owner = asyncio.create_task(asyncio.to_thread(console.interact, window, device, audio))
                             await load()
                             attachment = await asyncio.to_thread(console.attach, self.directory)
@@ -263,6 +339,7 @@ class TestFx(unittest.TestCase):
                             peer.close()
                         else:
                             window = console.Window(gui)
+                            cleanup.enter_context(window.reporting(self.directory))
                             owner = asyncio.create_task(asyncio.to_thread(console.interact, window, device, audio))
                             await load()
                         await wait(lambda: len(self.calls) >= 2 or gui.poll() is not None)
@@ -330,15 +407,52 @@ class TestFx(unittest.TestCase):
         self.assertEqual(slow.recv(1), b"")
         self.assertFalse(self.endpoint.watchers)
 
+    def test_unconfirmed_write_never_gets_a_clean_subscription_end(self):
+        watcher, _ = self.subscribe()
+        self.fx.request("input-fx 0 1176-mon")
+        self.assertIsNotNone(self.fx.pending)
+        self.endpoint.end_subscriptions()
+        self.endpoint.close()
+        self.assertEqual(watcher.recv(8192), b"")
+
+    def test_owner_exit_with_the_last_ack_still_queued(self):
+        # Exercise the actual service exit before reading the terminal
+        # packet. Linux can report a reset first when the ack is unread.
+        directory = self.directory / "r"
+        directory.mkdir(mode=0o700)
+        for normal in (True, False):
+            with self.subTest(normal=normal), ExitStack() as context, \
+                    socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+                endpoint = context.enter_context(oa_fx.serve(directory, self.fx))
+                peer.settimeout(.5)
+                peer.connect(str(directory / oa_fx.NAME))
+                endpoint.poll(True)
+                peer.recv(8192)
+                peer.send(b"watch")
+                endpoint.poll(True)
+                stream = oa_fx.local_events(peer, None)
+                self.assertEqual(next(stream)["result"], "status")
+                peer.send(b"ack")
+                if normal:
+                    context.close()
+                    self.assertEqual(next(stream), {"result": "closed"})
+                else:
+                    context.__exit__(RuntimeError, RuntimeError("session lost"), None)
+                    with self.assertRaises((OSError, EOFError)):
+                        next(stream)
+
     def test_new_watch_receives_snapshot_while_dsp_meter_read_is_outstanding(self):
         self.compressor()
         self.fx.watch_meter()
         self.assertEqual(self.fx.pending[0], 7)
-        _, plain = self.subscribe()
-        _, metered = self.subscribe(meters=True)
+        plain_socket, plain = self.subscribe()
+        meter_socket, metered = self.subscribe(meters=True)
         self.assertEqual(plain["revision"], metered["revision"])
         self.assertEqual(metered["meters"], [None, None])
         self.assertEqual(self.fx.pending[0], 7)
+        self.endpoint.end_subscriptions()
+        self.assertEqual(json.loads(meter_socket.recv(8192)), {"result": "closed"})
+        self.assertEqual(json.loads(plain_socket.recv(8192)), {"result": "closed"})
 
     def test_expired_reader_allows_watch_and_drops_abandoned_edit(self):
         self.compressor()

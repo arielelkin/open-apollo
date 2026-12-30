@@ -615,6 +615,27 @@ def insert_options():
     return selected, options
 
 
+def daw_preference(request):
+    """Report or change the preference for the next cold connection."""
+    selected, choices = insert_options()
+    dynamic = (profile.ROOT / "desktop-live").is_file()
+    if dynamic:
+        choices = [key for key in choices if key in ("off", "live")]
+    if request != "list":
+        if choices == ["off"] and (dynamic or selected == "off"):
+            raise ValueError("no DAW insert profile installed")
+        if request not in choices:
+            raise ValueError(f"unavailable DAW profile {request!r}, choose from {', '.join(choices)}")
+        if request != selected:
+            # This atomic preference, like the disconnected GUI selector,
+            # never claims desktop.lock or changes a running session.
+            if not absent(profile.MOD, profile.HOLD) or discover() is not None:
+                raise ValueError("disconnect the Twin before changing the DAW preference")
+            save_insert(request)
+            selected = request
+    return dict(selected=selected, choices=choices, available=selected in choices, dynamic=dynamic)
+
+
 def legacy1176(enable=None):
     """Compatibility for the original two-position preference."""
     selected, options = insert_options()

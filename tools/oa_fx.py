@@ -17,6 +17,7 @@ import time
 from oa_twin_mkii import control_diagnostic
 
 NAME = "fx.sock"
+SESSION = "session.sock"
 PARAMS = ("input", "output", "attack", "release", "ratio")
 EQ = ("lf", "lmf", "hmf", "hf", "eq")
 
@@ -50,6 +51,48 @@ def capabilities(fx):
 def same_user(peer):
     _, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
     return uid == os.geteuid() != 0
+
+
+@contextmanager
+def local_client(name, timeout):
+    directory = Path(os.getenv("XDG_RUNTIME_DIR", "")) / "open-apollo"
+    if not directory.is_absolute() or not os.geteuid():
+        raise OSError("use a regular desktop account")
+    st = directory.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+        raise OSError("expected a private Console runtime directory")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+        peer.settimeout(timeout)
+        peer.connect(str(directory / name))
+        if not same_user(peer):
+            raise OSError("wrong Console user")
+        yield peer
+
+
+def local_events(peer, duration):
+    """Wait for one snapshot, then report updates until the optional deadline."""
+    deadline = None
+    while True:
+        try:
+            packet = peer.recv(8192)
+        except ConnectionResetError:
+            # Linux reports ECONNRESET first when the owner closed with an
+            # unread ack. Only consume data it had already sent before close.
+            packet = peer.recv(8192, socket.MSG_DONTWAIT)
+        except socket.timeout:
+            if deadline is None:
+                raise
+            packet = None
+        if packet is not None:
+            if not packet:
+                raise EOFError("desktop session disconnected")
+            if deadline is None and duration is not None:
+                deadline = time.monotonic() + duration
+            yield json.loads(packet)
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            return
+        peer.settimeout(None if remaining is None else min(remaining, 86400))
 
 
 def send(peer, state, result):
@@ -94,6 +137,8 @@ def serve(directory, fx):
         endpoint = Endpoint(listener, fx) if listener else None
         try:
             yield endpoint
+            if endpoint:
+                endpoint.end_subscriptions()
         finally:
             if endpoint:
                 endpoint.close()
@@ -141,6 +186,17 @@ class Endpoint:
         for peer in (self.reader, self.writer, *self.watchers):
             if peer:
                 peer.close()
+
+    def end_subscriptions(self):
+        # A normal stop withdraws controls before driver shutdown. Never
+        # turn an interrupted edit or a broker failure into a clean EOF.
+        fx = self.fx
+        if (self.writer or fx.peer.fileno() < 0 or fx.rebind or fx.queued
+                or (fx.pending and fx.pending[0] != 7)):
+            return
+        for peer in self.watchers:
+            with suppress(OSError):
+                send(peer, {}, "closed")
 
     def snapshot(self, online):
         fx = self.fx
@@ -320,6 +376,19 @@ def arguments(sub):
                                 "1176 release uses 21823 for 21824. Ratio 0..4 = 4, 8, 12, 20, ALL. EQ 0 out, 1 in.")
 
 
+def emit_event(state, *, sort_keys=False):
+    """Keep the CLI output pipe separate from the owner's reply socket."""
+    try:
+        print(json.dumps(state, separators=(",", ":"), allow_nan=False, sort_keys=sort_keys), flush=True)
+    except BrokenPipeError:
+        # A consumer such as head -1 has gone. Prevent a second failed flush
+        # at interpreter exit without changing the owner's signal handling.
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+        return False
+    return True
+
+
 def report(args, state):
     result = state["result"]
     hints = {
@@ -337,7 +406,10 @@ def report(args, state):
             state["message"] = hints[result]
         control_diagnostic(hints[result])
     if args.json:
-        print(json.dumps(state, separators=(",", ":")), flush=True)
+        if not emit_event(state):
+            if result in ("confirmed", "updated", "unchanged"):
+                control_diagnostic(f"FX {result}, but the output reader closed. Do not retry.")
+            return 1
     else:
         print("FX", result, state.get("revision", ""))
         for channel, slot in enumerate(state.get("inputs", []), 1):
@@ -362,31 +434,29 @@ def report(args, state):
                 ids = "  ".join(f"{title}-{mode}" for mode in sorted(info["modes"]))
                 print(f"  {info['name']}  {ids}")
         sys.stdout.flush()
-    return 0 if result in ("status", "confirmed", "updated", "unchanged") else 1
+    return 0 if result in ("status", "confirmed", "updated", "unchanged", "closed") else 1
 
 
 def watch(peer, args):
     peer.sendall(b"watch meters" if args.meters else b"watch")
-    state = json.loads(peer.recv(8192))
-    deadline = None if args.duration is None else time.monotonic() + args.duration
-    while True:
+    for state in local_events(peer, args.duration):
         for i, meter in enumerate(state.get("meters", [])):
             if meter and time.monotonic() >= meter["expires_monotonic"]:
                 state["meters"][i] = None
+        if state["result"] == "closed":
+            return report(args, state)
         if report(args, state):
             return 1
-        peer.sendall(b"ack")
-        while True:
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
-                return 0
-            # Bound each system wait even for very long subscriptions.
-            peer.settimeout(None if remaining is None else min(remaining, 86400))
-            try:
-                state = json.loads(peer.recv(8192))
-                break
-            except socket.timeout:
-                continue
+        # The owner may already have queued the terminal event and closed
+        # while we consumed the last snapshot. Require the explicit event.
+        try:
+            peer.sendall(b"ack")
+        except (BrokenPipeError, ConnectionResetError):
+            terminal = json.loads(peer.recv(8192, socket.MSG_DONTWAIT))
+            if terminal != {"result": "closed"}:
+                raise
+            return report(args, terminal)
+    return 0
 
 
 def run(parser, args):
@@ -405,19 +475,9 @@ def run(parser, args):
         parser.error("use the replacement effect ID ending in -mon or -rec")
     if args.operation == "set" and not 0 <= args.position <= 32768:
         parser.error("expected a position in 0..32768")
-    directory = Path(os.getenv("XDG_RUNTIME_DIR", "")) / "open-apollo"
     attempted = False
     try:
-        if not directory.is_absolute() or not os.geteuid():
-            raise OSError("use a regular desktop account")
-        st = directory.lstat()
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
-            raise OSError("expected a private Console runtime directory")
-        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
-            peer.settimeout(args.timeout)
-            peer.connect(str(directory / NAME))
-            if not same_user(peer):
-                raise OSError("wrong Console user")
+        with local_client(NAME, args.timeout) as peer:
             state = json.loads(peer.recv(8192))
             if state["result"] not in ("status", "unknown"):
                 raise ValueError("missing Console FX snapshot")
@@ -439,10 +499,10 @@ def run(parser, args):
                     raise OSError("short FX command")
                 peer.settimeout(15)
                 state = json.loads(peer.recv(8192))
-                if state["result"] == "status":
+                if state["result"] in ("status", "closed"):
                     raise ValueError("missing receipt")
             return report(args, state)
-    except (OSError, ValueError, TypeError, KeyError, IndexError, KeyboardInterrupt) as error:
+    except (OSError, EOFError, ValueError, TypeError, KeyError, IndexError, KeyboardInterrupt) as error:
         if not attempted:
             control_diagnostic(f"Console FX unavailable ({error})")
         return report(args, dict(result="unknown" if attempted else "unavailable"))

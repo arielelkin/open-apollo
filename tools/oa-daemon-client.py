@@ -20,6 +20,9 @@
     oa-daemon-client.py fx set 1 1176-mon output 20480   set the active output position
     oa-daemon-client.py fx --json watch --meters        follow input insert changes
     oa-daemon-client.py session                 own the desktop session without a GUI
+    oa-daemon-client.py session --status        read the running owner's JSON header
+    oa-daemon-client.py session --watch         follow owner status as JSON Lines
+    oa-daemon-client.py session --daw [PROFILE] list or select a DAW preference while disconnected
     oa-daemon-client.py audio [--jack-libdir LIB] DIR PROGRAM [ARGS ...]   private stereo I/O
     oa-daemon-client.py desktop DIR        publish stereo input and output in Sound Settings
     oa-daemon-client.py set PATH VALUE     set a control, print the echo
@@ -158,7 +161,8 @@ def cmd_watch(conn: Conn, args) -> int:
                 print("Expected a mixer event object", file=sys.stderr)
                 return 1
             try:
-                print(json.dumps(msg, separators=(",", ":"), allow_nan=False), flush=True)
+                if not oa_fx.emit_event(msg):
+                    return 1
             except ValueError:
                 print("Invalid JSON in mixer event", file=sys.stderr)
                 return 1
@@ -387,8 +391,11 @@ def cmd_panel(conn: Conn, args) -> int:
     def display():
         nonlocal previous_lines
         if args.json:
-            print(json.dumps(values, sort_keys=True), flush=True)
-            return
+            try:
+                return oa_fx.emit_event(values, sort_keys=True)
+            except ValueError:
+                print("Invalid JSON in panel event", file=sys.stderr)
+                return False
         if meters:
             cols, height = shutil.get_terminal_size() if interactive else (0, 0)
             lines = list(meter_lines(rows, values, stored_mic=stored_mic,
@@ -445,7 +452,8 @@ def cmd_panel(conn: Conn, args) -> int:
                 # and disconnects, without logging every meter transition.
                 dirty = False
             if complete and dirty and (now >= next_print or (end and now >= end)):
-                display()
+                if display() is False:
+                    return 1
                 displayed = True
                 if not args.watch:
                     return 0
@@ -618,6 +626,30 @@ def launch_audio(folder, program, jack_libdir=None):
         signal.signal(signal.SIGPIPE, saved)
 
 
+def session_events(args):
+    """Observe either owner without attaching a renderer or claiming audio."""
+    received = False
+    try:
+        with oa_fx.local_client(oa_fx.SESSION, args.timeout) as peer:
+            for state in oa_fx.local_events(peer, args.duration):
+                phase = state["phase"]
+                if not received and phase != "ready":
+                    raise ValueError("no active desktop session")
+                if not oa_fx.emit_event(state):
+                    return 1
+                if not args.watch or phase == "closed":
+                    return 0
+                if phase in ("absent", "error", "hold"):
+                    return 1
+                received = True
+            return 0
+    except KeyboardInterrupt:
+        return 0
+    except (OSError, EOFError, ValueError, TypeError, KeyError) as error:
+        oa_fx.emit_event(dict(phase="unknown" if received else "unavailable", message=str(error)))
+        return 1
+
+
 def cmd_session(parser, args):
     """Exec the desktop owner so interrupt and termination reach it directly."""
     from pathlib import Path
@@ -625,6 +657,12 @@ def cmd_session(parser, args):
 
     if args.host != "127.0.0.1" or args.port is not None:
         parser.error("session only runs on the local desktop, without a daemon port")
+    if args.duration is not None and (not args.watch or not math.isfinite(args.duration) or args.duration <= 0):
+        parser.error("--for requires --watch and a positive finite duration")
+    if args.status or args.watch:
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            parser.error("--timeout must be positive and finite")
+        return session_events(args)
     archive = getattr(__loader__, "archive", None)
     if archive:
         root = Path(archive).resolve().parents[1] / "lib/open-apollo/console"
@@ -638,6 +676,8 @@ def cmd_session(parser, args):
         options = []
     if args.check:
         options.append("--check")
+    if args.daw is not None:
+        options.append("--daw=" + args.daw)
     os.execv(sys.executable, [sys.executable, "-BEs", str(owner), "--headless", *options])
 
 
@@ -680,7 +720,13 @@ def main(argv=None) -> int:
                              description="Run the same desktop owner as Console. Prints JSON Lines "
                                          "on lifecycle or route changes. Stop with Ctrl+C or SIGTERM. "
                                          "If Console is already open, use panel and fx directly.")
-    session.add_argument("--check", action="store_true", help="check the installation without starting audio")
+    mode = session.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="check the installation without starting audio")
+    mode.add_argument("--status", action="store_true", help="print the current desktop route and DAW status as JSON")
+    mode.add_argument("--watch", action="store_true", help="subscribe to the running owner's status as JSON Lines")
+    mode.add_argument("--daw", nargs="?", const="list", metavar="PROFILE",
+                      help="list or set the DAW preference for the next connection")
+    session.add_argument("--for", dest="duration", type=float, metavar="SECONDS", help="duration for --watch")
     audio = sub.add_parser("audio", help="run an app on a local --stereo-session",
                            description="Start a new app instance. For Firefox, use "
                                        "--no-remote --profile DIR with a dedicated profile.")

@@ -306,6 +306,19 @@ def test_panel_last_change_is_sent_even_when_meters_stop(client, capsys):
     assert updates[-1]["/devices/0/outputs/4/Mute/value"] is True
 
 
+@pytest.mark.parametrize("verb", ["watch", "panel"])
+def test_json_watch_reader_failure_ends_subscription_without_reconnecting(client, monkeypatch, capsys, verb):
+    emitter = MagicMock(return_value=False)
+    monkeypatch.setattr(client.oa_fx, "emit_event", emitter)
+    if verb == "panel":
+        result = run(client, Server(panel_reply), "panel", "--watch", "--json", "--for", ".3")
+    else:
+        result = run(client, Server(lambda c: [{"path": "/x", "data": 1}]), "watch", "--json", "/x")
+    assert result == 1
+    emitter.assert_called_once()
+    assert not capsys.readouterr().err
+
+
 def test_panel_detects_disconnect(client, capsys):
     def reply(cmd):
         result = panel_reply(cmd)

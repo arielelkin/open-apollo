@@ -67,6 +67,32 @@ class TestHeadless(unittest.TestCase):
             self.assertTrue(window.failed)
 
     @desktop_user
+    def test_slow_session_observer_cannot_hold_up_the_owner_or_request_edits(self):
+        with tempfile.TemporaryDirectory() as tmp, self.window.reporting(Path(tmp)):
+            self.window.show("ready")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+                peer.connect(str(Path(tmp) / console.SESSION))
+                self.window.accept_reader()
+                peer.send(b"desktop-1 stop\n")
+                next(iter(self.window.readers)).setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+                for level in range(256):
+                    self.window.show("ready", volume=level)
+                self.assertFalse(self.window.readers)
+                self.assertFalse(self.window.quitting)
+                self.assertEqual(self.window.last, dict(phase="ready", volume=255))
+
+    def test_daw_preference_failure_reports_json_without_claiming_audio(self):
+        with patch("oa_console_twin.daw_preference", side_effect=ValueError("connected")), \
+                patch.object(console, "runtime_directory") as runtime, \
+                patch.object(console, "watch") as watch, patch("sys.stdout", new_callable=io.StringIO) as out:
+            with self.assertRaises(SystemExit) as result:
+                console.main(["--headless", "--daw", "off"])
+            self.assertEqual(result.exception.code, 1)
+            self.assertEqual(json.loads(out.getvalue()), dict(result="unavailable", message="connected"))
+            runtime.assert_not_called()
+            watch.assert_not_called()
+
+    @desktop_user
     def test_attached_windows_cannot_stop_audio_or_reuse_buffered_input(self):
         with tempfile.TemporaryDirectory() as tmp:
             monitor = Path(tmp) / "m-123456789abc.sock"
@@ -185,6 +211,7 @@ class TestOwner(unittest.TestCase):
         self.options = SimpleNamespace(pipewire_prefix=None, pactl="unused",
                                        monitor=self.runtime / "m-123456789abc.sock")
         self.window = Mock(quitting=False, last={})
+        self.window.reporting.return_value = nullcontext()
         self.window.stopping.return_value = False
         self.backend = Mock(rate=48000, detached=False)
         self.backend.in_use.return_value = self.backend.used.return_value = False

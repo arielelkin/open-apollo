@@ -23,7 +23,7 @@ import time
 import traceback
 
 from oa_desktop import Desktop, DesktopBusy, DesktopOffline, DesktopPortsUnavailable
-from oa_fx import local_listener, same_user
+from oa_fx import SESSION, local_listener, same_user
 
 PORT = 4710
 VIEW = "console.sock"
@@ -59,6 +59,53 @@ class Window:
         self.last = {}
         self.buffer = b""
         self.quitting = False
+        self.status_listener = None
+        self.readers = set()
+        self.header = None
+
+    @contextmanager
+    def reporting(self, directory):
+        """One-way subscription to the same header as the foreground owner."""
+        with local_listener(directory / SESSION, socket.SOCK_SEQPACKET, "Session status") as listener:
+            self.status_listener = listener
+            try:
+                yield
+            finally:
+                self.status_listener = None
+                while self.readers:
+                    self.readers.pop().close()
+
+    def accept_reader(self):
+        if self.status_listener is None:
+            return
+        try:
+            peer, _ = self.status_listener.accept()
+        except OSError:
+            return
+        try:
+            peer.setblocking(False)
+            # A status client only receives events. Discard exited readers
+            # and any who tried to write before admitting a new subscriber.
+            for old in select.select(list(self.readers), [], [], 0)[0]:
+                self.readers.remove(old)
+                old.close()
+            if same_user(peer) and len(self.readers) < 16:
+                peer.sendall(self.header)
+                self.readers.add(peer)
+                return
+        except OSError:
+            pass
+        peer.close()
+
+    def report(self, header):
+        self.header = header
+        for peer in list(self.readers):
+            try:
+                peer.sendall(header)
+            except OSError:
+                # Never stall audio for a slow or disconnected observer.
+                self.readers.remove(peer)
+                peer.close()
 
     def show(self, phase, **fields):
         if phase == "absent" and self.last.get("detail") == "direct":
@@ -77,6 +124,11 @@ class Window:
             self.fx_revision = self.revision
         if phase == "starting":
             self.start_revision = self.revision
+        # Meter traffic and slot changes belong to the panel and FX feeds.
+        summary = {k: v for k, v in state.items() if k != "input_fx"}
+        header = (json.dumps(summary, separators=(",", ":")) + "\n").encode()
+        if header != self.header:
+            self.report(header)
         self.publish(state)
         self.last = state
 
@@ -172,14 +224,13 @@ class Headless(Window):
 
     def publish(self, state):
         self.show_viewer(state)
-        # Subscribe through panel/fx for high-rate data. Don't let a slow
-        # status consumer block DSP receipts, route checks or shutdown.
-        status = {k: v for k, v in state.items() if k != "input_fx"}
-        if status != {k: v for k, v in self.last.items() if k != "input_fx"}:
-            self.pending = (json.dumps(status, separators=(",", ":")) + "\n").encode()
-            self.flush()
         if state["phase"] in ("observer", "error", "hold", "detected"):
             self.failed = self.quitting = True
+
+    def report(self, header):
+        super().report(header)
+        self.pending = header
+        self.flush()
 
     def flush(self):
         if self.pending and select.select([], [self.fd], [], 0)[1]:
@@ -288,6 +339,7 @@ def interact(window, device, audio):
                 audio.check()
                 if window.quitting or action == "stop":
                     return
+                window.accept_reader()
                 if isinstance(status, dict) and "input_fx" in status:
                     # Stop takes priority over each step of an insert change.
                     if window.buffered_stop():
@@ -399,6 +451,7 @@ def connect(window, backend, runtime, options):
             if not window.stopping():
                 with backend.open(runtime, options.pipewire_prefix, PORT, window.stopping, options.monitor) as audio:
                     if audio is not None:
+                        views.enter_context(window.reporting(runtime))
                         if isinstance(window, Headless):
                             views.enter_context(window.listening(options.monitor))
                         device.folder = audio.folder
@@ -478,6 +531,7 @@ def main(argv=None):
     p.add_argument("--pactl", default="pactl")
     p.add_argument("--check", action="store_true", help="check desktop tools without starting audio")
     p.add_argument("--headless", action="store_true", help="run in the foreground without a window")
+    p.add_argument("--daw", metavar="PROFILE", help="read or save a DAW preference without starting audio")
     options = p.parse_args(argv)
     from oa_console_twin import choose_insert, discover
     options.choose_insert = choose_insert
@@ -493,6 +547,15 @@ def main(argv=None):
         except (ImportError, OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
             p.exit(1, f"Desktop audio dependency check failed. {error}\n")
         print("Desktop audio tools available. No device or service was opened.")
+        return
+    if options.daw is not None:
+        from oa_console_twin import daw_preference
+        try:
+            result = daw_preference(options.daw)
+        except (OSError, RuntimeError, ValueError) as error:
+            print(json.dumps(dict(result="unavailable", message=str(error))))
+            p.exit(1)
+        print(json.dumps(result))
         return
     runtime = runtime_directory()
     options.monitor = runtime / f"m-{secrets.token_hex(6)}.sock"

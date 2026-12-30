@@ -443,6 +443,49 @@ elapsed_hrtimer_play {self.generation}
         (twin.profile.ROOT / "desktop-gray").touch()
         self.assertEqual(twin.insert_options(), ("1176", ["off", "1176", "gray"]))
 
+    def test_daw_preference_changes_only_installed_profiles_while_disconnected(self):
+        self.provision_classic()
+        discover = self.replace(twin, "discover", Mock(return_value=self.backend))
+        self.assertEqual(twin.daw_preference("list"), dict(
+            selected="1176", choices=["off", "1176", "gray"], available=True, dynamic=False))
+        twin.daw_preference("1176")
+        discover.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "disconnect"):
+            twin.daw_preference("gray")
+        self.assertFalse(twin.preference().exists())
+        discover.return_value = None
+        for marker in (twin.profile.MOD, twin.profile.HOLD):
+            marker.touch()
+            with self.assertRaisesRegex(ValueError, "disconnect"):
+                twin.daw_preference("gray")
+            marker.unlink()
+            self.assertFalse(twin.preference().exists())
+        self.assertEqual(twin.daw_preference("gray")["selected"], "gray")
+        panel_audio.insert_bridge("gray").unlink()
+        self.assertFalse(twin.daw_preference("list")["available"])
+        for request in ("gray", "live", "../unknown"):
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                twin.daw_preference(request)
+        self.assertEqual(twin.preference().read_text(), "gray\n")
+        twin.daw_preference("1176")
+        self.assertEqual(twin.preference().read_text(), "on\n")
+
+    def test_daw_preference_live_only_allows_diagnostic_toggle(self):
+        self.provision_live()
+        self.replace(twin, "discover", Mock(return_value=None))
+        self.assertEqual(twin.daw_preference("list"), dict(
+            selected="live", choices=["off", "live"], available=True, dynamic=True))
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            twin.daw_preference("1176")
+        twin.daw_preference("off")
+        self.assertEqual(twin.insert_options()[0], "off")
+        twin.daw_preference("live")
+        self.assertEqual(twin.insert_options()[0], "live")
+        panel_audio.insert_bridge("live").unlink()
+        self.assertFalse(twin.daw_preference("list")["available"])
+        with self.assertRaisesRegex(ValueError, "no DAW"):
+            twin.daw_preference("off")
+
     def test_choose_only_installed_profiles_before_cold_launch(self):
         self.provision_classic()
         window = Mock()
@@ -1271,6 +1314,7 @@ elapsed_hrtimer_play {self.generation}
         device = MagicMock(adapters={})
         device.__enter__.side_effect = timeout
         window = Mock()
+        window.reporting.return_value = nullcontext()
         window.stopping.return_value = False
         options = SimpleNamespace(pipewire_prefix=None, pactl="unused", monitor=self.root / "monitor.sock")
         with patch.object(console, "Desktop", return_value=device), \

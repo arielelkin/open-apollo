@@ -106,6 +106,10 @@ if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$app
     printf 'import sys\nprint(*sys.argv[1:], sep="\\n")\n' > oa_console.py
     env -i HOME="$tmp/home" PATH="$tmp/bin" "$cli" session --check > "$tmp/cli-args"
     diff -u <(printf '%s\n' --headless --pipewire-prefix "$tmp/private PW" --pactl "$tmp/custom pactl" --check) "$tmp/cli-args"
+    env -i HOME="$tmp/home" PATH="$tmp/bin" "$cli" session --daw > "$tmp/cli-args"
+    grep -Fxq -- '--daw=list' "$tmp/cli-args"
+    env -i HOME="$tmp/home" PATH="$tmp/bin" "$cli" session --daw off > "$tmp/cli-args"
+    grep -Fxq -- '--daw=off' "$tmp/cli-args"
 )
 
 # While the owner holds its lock, all three paths must leave the live
