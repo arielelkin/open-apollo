@@ -174,10 +174,11 @@ bool ua_strips_wanted(void)
 
 /* Exact desktop service parameters. Check before probing PCI as well
  * as at strip construction. Never infer this profile from the masks. */
-bool ua_strips_mkii_desktop_config(bool dual)
+bool ua_strips_mkii_desktop_config(unsigned int lanes)
 {
-	return input_strips && input_strips_dsp == 1 && !input_strips_inputs &&
-	       input_strips_mask == 3 && input_strips_virtual == (dual ? 3 : 1) &&
+	return (lanes == 1 || lanes == 2 || lanes == 4) &&
+	       input_strips && input_strips_dsp == 1 && !input_strips_inputs &&
+	       input_strips_mask == 3 && input_strips_virtual == BIT(lanes) - 1 &&
 	       !input_strips_phantom &&
 	       input_strips_form == 1 && input_strips_params == 1 && !input_strips_steps &&
 	       input_strips_route == 0x1ffff;
@@ -1011,7 +1012,7 @@ void ua_strips_init(struct ua_device *ua)
 	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
 	    (input_strips_form != 1 || input_strips_params != 1 ||
 	     input_strips_steps ||
-	     (h->mkii_desktop_insert ? !ua_strips_mkii_desktop_config(h->mkii_dual_insert) :
+	     (h->mkii_desktop_insert ? !ua_strips_mkii_desktop_config(h->mkii_virtual) :
 	      h->mkii_virtual ? (input_strips_mask || input_strips_virtual != 1) :
 				(input_strips_mask & 3) != 3) ||
 	     input_strips_inputs == 1 || input_strips_route != 0x1ffff)) {
@@ -1098,10 +1099,11 @@ static bool ua_mkii_strip_count(const struct ua_plugin_host *h, const struct ua_
 {
 	unsigned int mics = h->mkii_virtual && !h->mkii_desktop_insert ? 0 : 2;
 
-	if (h->mkii_dual_insert &&
-	    (!h->mkii_desktop_insert || !h->mkii_live_insert || !h->mkii_virtual))
+	if (h->mkii_virtual > 1 &&
+	    (!h->mkii_desktop_insert || !h->mkii_live_insert ||
+	     (h->mkii_virtual != 2 && h->mkii_virtual != 4)))
 		return false;
-	return st->n_mic == mics && st->n == mics + h->mkii_virtual + h->mkii_dual_insert;
+	return st->n_mic == mics && st->n == mics + h->mkii_virtual;
 }
 
 /* Command state, not an analog measurement. Only report a setting after

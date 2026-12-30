@@ -16,19 +16,24 @@ def program():
     functions = ['void ua_dma_ring_sync_frames', 'void ua_clear_playback',
                  'void ua_mkii_silence_work', 'void ua_mkii_reset_playback',
                  'int ua_pcm_hw_free',
-                 'u64 ua_capture_slot_bits', 'int ua_pcm_copy_mapped',
+                 'u64 ua_capture_slot_bits', 'bool ua_mkii_virtual_map', 'int ua_pcm_copy_mapped',
                  'int ua_pcm_copy', 'int ua_pcm_silence', 'int ua_pcm_prepare',
                  'int ua_pcm_trigger', 'snd_pcm_uframes_t ua_pcm_pointer',
                  'int ua_pcm_ioctl']
     layout = csrc.source('../configs/pipewire/tests/twin-mkii-io_map-48k.txt')
-    slots = re.findall(r'^  ch +\d+ +slot +(\d+)', layout, re.M)
-    assert len(slots) == 26
+    # Use the captured Twin's complete IDs and slots, independent of the driver's table.
+    channels = re.findall(r'^  ch +(\d+) +slot +(\d+) +(0x[0-9a-f]+)', layout, re.M)
+    assert [int(ch) for ch, _, _ in channels] == list(range(16)) + list(range(10))
+    slots = [slot for _, slot, _ in channels]
+    ids = [cid for _, _, cid in channels]
     definitions = '\n'.join(csrc.extract(audio, 'static ' + f + '(')
                             for f in functions)
     return (header + PREFIX.replace('PCM_FIELDS', fields)
             + main.replace('/* callbacks */', definitions)
             .replace('/* record */', ','.join(slots[:16]))
-            .replace('/* playback */', ','.join(slots[16:])))
+            .replace('/* playback */', ','.join(slots[16:]))
+            .replace('/* record IDs */', ','.join(ids[:16]))
+            .replace('/* playback IDs */', ','.join(ids[16:])))
 
 
 def test_twin_pcm():
@@ -66,7 +71,7 @@ def test_desktop(tmp_path):
 
 def test_desktop_insert(tmp_path):
     exe = build_desktop(tmp_path)
-    for mode in ('insert', 'dual'):
+    for mode in ('insert', 'dual', 'four'):
         subprocess.run([exe, mode], check=True, timeout=10)
 
 

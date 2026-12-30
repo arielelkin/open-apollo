@@ -132,9 +132,16 @@ MODULE_PARM_DESC(mkii_desktop_insert,
 static bool mkii_live_insert;
 module_param(mkii_live_insert, bool, 0444);
 MODULE_INFO(mkii_live_insert, "1");
+/* The earlier desktop verifier checks for exactly "2". A four-lane
+ * client must check the additional marker and the explicit parameter. */
 MODULE_INFO(mkii_live_lanes, "2");
+MODULE_INFO(mkii_live_four, "1");
+static unsigned int mkii_live_lanes;
+module_param(mkii_live_lanes, uint, 0444);
+MODULE_PARM_DESC(mkii_live_lanes,
+		 "Twin MkII DUO: 0 preserves one/two-lane profiles, 4 opts in to experimental live mono Virtual 1-4 with mask 15");
 MODULE_PARM_DESC(mkii_live_insert,
-		 "Twin MkII DUO: allow pinned effects during the first desktop duplex session on Virtual 1 (mask 1) or Virtual 1 and 2 (mask 3) (default off)");
+		 "Twin MkII DUO: allow pinned effects during the first desktop duplex session on Virtual 1 (mask 1) or Virtual 1 and 2 (mask 3), or with explicit mkii_live_lanes=4 (default off)");
 
 bool ua_mkii_relay_profile(void)
 {
@@ -168,7 +175,7 @@ MODULE_PARM_DESC(mkii_insert_record,
 static bool mkii_insert_virtual;
 module_param(mkii_insert_virtual, bool, 0444);
 MODULE_PARM_DESC(mkii_insert_virtual,
-		 "Twin MkII DUO: Virtual 1 with mkii_insert_render_id=2054, isolated 2067 or pinned mkii_classic, mkii_insert_record=1 and strip masks 0/1 (3/1 with mkii_desktop_insert, also 3/3 with mkii_live_insert, default off)");
+		 "Twin MkII DUO: Virtual 1 with mkii_insert_render_id=2054, isolated 2067 or pinned mkii_classic, mkii_insert_record=1 and strip masks 0/1 (3/1 with mkii_desktop_insert, also 3/3 live or 3/15 with mkii_live_lanes=4, default off)");
 
 static unsigned int mkii_classic;
 module_param(mkii_classic, uint, 0444);
@@ -5225,7 +5232,7 @@ bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
 	if (h->mkii_live_insert)
 		return running && h->mkii_desktop_insert && h->mkii_virtual && h->mkii_record &&
 		       h->mkii_insert_id == 2054 && !h->mkii_classic &&
-		       h->n_instances <= (h->mkii_dual_insert ? 2 : 1) &&
+		       h->n_instances <= h->mkii_virtual &&
 		       ua->mkii_pcm_open == 3 && a->transport_running && a->transport_gen == 1 &&
 		       !READ_ONCE(a->mkii_stops) && !a->clock_lock_changes &&
 		       a->clock_lock_valid && READ_ONCE(a->clock_locked) &&
@@ -5492,6 +5499,18 @@ static bool ua_mkii_claim_cold_probe(struct ua_device *ua)
 	return boot0 == 0x1c03 && boot1 == 3;
 }
 
+/* Called before PCI access. Do not select four routes from a mask alone:
+ * 0x0f is also input_strips_virtual's default on other models. */
+static unsigned int ua_mkii_desktop_lanes(void)
+{
+	if (mkii_live_lanes)
+		return mkii_live_lanes == 4 && mkii_live_insert &&
+		       ua_strips_mkii_desktop_config(4) ? 4 : 0;
+	if (ua_strips_mkii_desktop_config(1))
+		return 1;
+	return mkii_live_insert && ua_strips_mkii_desktop_config(2) ? 2 : 0;
+}
+
 static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct ua_device *ua;
@@ -5507,6 +5526,8 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	    (!mkii_test_bdf || !ua_strips_wanted() || identify_only))
 		return -EINVAL;
 	classic = ua_mkii_classic_lookup(mkii_classic, mkii_insert_render_id);
+	if (mkii_live_lanes && !mkii_live_insert)
+		return -EINVAL;
 	if (mkii_live_insert && (!mkii_desktop_insert || mkii_classic || mkii_insert_render_id != 2054))
 		return -EINVAL;
 	if (mkii_classic && (!classic || !mkii_desktop_insert))
@@ -5516,8 +5537,7 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	     (mkii_desktop_insert || mkii_insert_render_id != 2067))))
 		return -EINVAL;
 	if (mkii_desktop_insert && (!mkii_insert_virtual || !ua_mkii_relay_profile() ||
-				    (!ua_strips_mkii_desktop_config(false) &&
-				     (!mkii_live_insert || !ua_strips_mkii_desktop_config(true)))))
+				    !ua_mkii_desktop_lanes()))
 		return -EINVAL;
 	if (mkii_insert_record && !mkii_insert_render_id)
 		return -EINVAL;
@@ -5587,10 +5607,9 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ua->host->mkii_insert_id = mkii_insert_render_id;
 	ua->host->mkii_classic = classic;
 	ua->host->mkii_record = mkii_insert_record;
-	ua->host->mkii_virtual = mkii_insert_virtual;
+	ua->host->mkii_virtual = mkii_desktop_insert ? ua_mkii_desktop_lanes() : mkii_insert_virtual;
 	ua->host->mkii_desktop_insert = mkii_desktop_insert;
 	ua->host->mkii_live_insert = mkii_live_insert;
-	ua->host->mkii_dual_insert = mkii_live_insert && ua_strips_mkii_desktop_config(true);
 
 	/* Enable device */
 	ret = pcim_enable_device(pdev);

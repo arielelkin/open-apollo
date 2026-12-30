@@ -582,7 +582,7 @@ struct ua_dsp_ring {
 };
 struct ua_dsp_state { struct ua_dsp_ring cmd, resp; bool rings_allocated; };
 struct ua_plugin_host;
-struct ua_chan_map { unsigned int channels; u8 slot[6]; u16 ch_id[6]; };
+struct ua_chan_map { unsigned int channels; u8 slot[16]; u16 ch_id[16]; };
 struct ua_audio {
 	unsigned int sample_rate, rate_acked, clock_source;
 	unsigned int transport_gen, mkii_stops, clock_lock_changes;
@@ -706,7 +706,7 @@ static int raw_error;
 static unsigned int direct_calls, fail_direct;
 static bool ua_dsp_cr_matches(struct ua_device *ua, u32 bus, u32 gain)
 {
-	assert(ua->lock.held && (bus < 2 || bus == 24 || (ua->host->mkii_dual_insert && bus == 25)));
+	assert(ua->lock.held && (bus < 2 || (bus >= 24 && bus - 24 < ua->host->mkii_virtual)));
 	return direct_calls >= (bus >= 24 ? 2 * (bus - 23) : 2 * (bus + 1)) && bus_owner[bus] == 1 &&
 		ua->dspx.bus_coef[bus][0][0] == gain && ua->dspx.bus_coef[bus][0][1] == gain;
 }
@@ -717,7 +717,7 @@ static int ua_dsp_set_bus_param(struct ua_device *ua, u32 bus, u32 param,
 	assert(bus_owner[bus] == 1 && param == 0 && side == direct_calls % 2);
 	if (ua->host->mkii_desktop_insert)
 		assert(bus == (direct_calls < 4 ? direct_calls / 2 : 22 + direct_calls / 2) &&
-		       direct_calls < (ua->host->mkii_dual_insert ? 8u : 6u) && !value);
+		       direct_calls < (4u + 2 * ua->host->mkii_virtual) && !value);
 	else if (ua->host->mkii_virtual)
 		assert(bus == 24 && direct_calls < 2 && !value);
 	else {
@@ -2117,7 +2117,9 @@ static u32 regs[] = {15, 7};
 #define ua_read(u, reg) regs[reg]
 #define ua_strips_live(x) live
 #define ua_mkii_link_failure(x) (link ? NULL : "link")
-struct ua_chan_map { int channels, slot[6], ch_id[6]; };
+typedef unsigned short u16;
+typedef unsigned char u8;
+struct ua_chan_map { int channels, slot[16], ch_id[16]; };
 struct ua_audio {
     struct ua_chan_map chan_map[2];
     unsigned transport_gen, mkii_stops;
@@ -2135,13 +2137,15 @@ static int monitor;
 static struct ua_plugin_host {
     u32 mkii_insert_id, epoch, board_query_failures, xact_leaked, n_instances, mkii_taps;
     u32 mkii_service_gen;
-    bool mkii_started, mkii_failed, mkii_writing, mkii_virtual, mkii_desktop_insert, mkii_live_insert, mkii_dual_insert, fence[2];
+    u8 mkii_virtual;
+    bool mkii_started, mkii_failed, mkii_writing, mkii_desktop_insert, mkii_live_insert, fence[2];
 } host;
 struct ua_device { typeof(host) *host; struct ua_audio audio; u32 mixer_rb_data[4], mkii_clock;
                    bool mixer_rb_seen, aceface_done, mkii_pcm_failed; };
 """ + macros + csrc.extract(hdr, 'static inline int ua_preamp_gain_db_from_code(') +
                        csrc.extract(csrc.source('ua_core.c'), 'bool ua_mkii_desktop(') +
                        csrc.extract(csrc.source('ua_plugin_host.h'), 'static inline bool ua_mkii_insert_confirmed(') +
+                       csrc.extract(audio, 'static bool ua_mkii_virtual_map(') +
                        csrc.extract(audio, 'bool ua_mkii_layout_ready(') +
                        csrc.extract(audio, 'static const char *ua_mkii_io_failure(') +
                        csrc.extract(audio, 'static bool ua_mkii_pcm_ready(') + r"""

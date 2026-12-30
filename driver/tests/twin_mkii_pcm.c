@@ -42,6 +42,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 struct device { int id; };
 struct pci_dev { struct device dev; };
+typedef unsigned short u16;
+typedef unsigned char u8;
 struct ua_chan_map { unsigned int channels; unsigned char slot[64]; unsigned int ch_id[64]; };
 struct ua_dma_ring { char *cpu, *device; size_t bytes; };
 struct iov_iter { char *p; size_t left; };
@@ -465,15 +467,15 @@ static void init_image(void)
 	a->play_ring = (struct ua_dma_ring){ (char *)cpu, (char *)bus, sizeof(bus) };
 	a->rec_ring = (struct ua_dma_ring){ (char *)input, (char *)adc, sizeof(input) };
 	a->io_map_active = a->rec_debug_done = true;
-	a->chan_map[0] = (struct ua_chan_map){ IN, { /* record */ }, { 1, 2, 0x901, 0x902, 0x701, 0x702 } };
-	a->chan_map[1] = (struct ua_chan_map){ OUT, { /* playback */ }, { 0x901, 0x902, 0, 0, 0x701, 0x702 } };
+	a->chan_map[0] = (struct ua_chan_map){ IN, { /* record */ }, { /* record IDs */ } };
+	a->chan_map[1] = (struct ua_chan_map){ OUT, { /* playback */ }, { /* playback IDs */ } };
 }
 
 #ifndef PCM_CLOCK_PLUGIN
-static void desktop_insert(bool dual)
+static void desktop_insert(unsigned int lanes)
 {
-	ua.host->mkii_dual_insert = dual;
-	ua.mkii_test = ua.host->mkii_virtual = ua.host->mkii_desktop_insert = true;
+	ua.host->mkii_virtual = lanes;
+	ua.mkii_test = ua.host->mkii_desktop_insert = true;
 	assert(!ua_pcm_prepare(&play));
 	assert(!ua_pcm_prepare(&rec));
 	for (int i = 0; i < 2; i++)
@@ -485,7 +487,9 @@ static void desktop_insert(bool dual)
 	assert(!ua_pcm_trigger(&rec, SNDRV_PCM_TRIGGER_START));
 	for (int i = 0; i < 2; i++) {
 		int f = i ? 0 : N-1;
-		u32 expected[P] = { src[i][0], src[i][1], [20] = src[i][4], [21] = dual ? src[i][5] : 0 };
+		u32 expected[P] = { src[i][0], src[i][1], [20] = src[i][4],
+			[21] = lanes >= 2 ? src[i][5] : 0, [22] = lanes == 4 ? src[i][6] : 0,
+			[23] = lanes == 4 ? src[i][7] : 0 };
 		assert(!memcmp(bus[f], expected, sizeof(expected)));
 		for (int slot = 0; slot < R; slot++)
 			adc[f][slot] = 500 + slot + i * 100;
@@ -496,13 +500,14 @@ static void desktop_insert(bool dual)
 		assert(dst[i][0] == 500 + offset && dst[i][1] == 501 + offset);
 		assert(dst[i][2] == 526 + offset && dst[i][3] == 527 + offset);
 		assert(dst[i][4] == 518 + offset && dst[i][5] == 519 + offset);
+		assert(dst[i][6] == 520 + offset && dst[i][7] == 521 + offset);
 	}
 	/* A stale layout never falls back to exposing linear slots. */
 	for (int dir = 0; dir < 2; dir++) {
 		struct ua_chan_map *map = &a->chan_map[dir];
 		struct snd_pcm_substream *sub = dir == UA_DIR_PLAY ? &play : &rec;
-		for (int c = 0; c < (dual ? 6 : 5); c++) {
-			if (sub == &play && (c == 2 || c == 3))
+		for (unsigned c = 0; c < (lanes == 4 ? map->channels : 4 + lanes); c++) {
+			if (lanes != 4 && sub == &play && (c == 2 || c == 3))
 				continue;
 			map->ch_id[c] ^= 1;
 			assert(copy(sub, N-1, 2, 0) == -EPIPE);
@@ -536,8 +541,8 @@ int main(int argc, char **argv)
 	assert(ua_pcm_ioctl(&rec, SNDRV_PCM_IOCTL1_RESET, NULL) == -EINVAL);
 	if (argc == 3 && !strcmp(argv[1], "desktop"))
 		return desktop(argv[2]);
-	if (argc == 2 && (!strcmp(argv[1], "insert") || !strcmp(argv[1], "dual"))) {
-		desktop_insert(!strcmp(argv[1], "dual"));
+	if (argc == 2 && (!strcmp(argv[1], "insert") || !strcmp(argv[1], "dual") || !strcmp(argv[1], "four"))) {
+		desktop_insert(!strcmp(argv[1], "four") ? 4 : !strcmp(argv[1], "dual") ? 2 : 1);
 		return 0;
 	}
 	if (argc == 2 && !strcmp(argv[1], "prefill")) {

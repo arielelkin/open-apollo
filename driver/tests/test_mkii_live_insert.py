@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Sequential, single-lane desktop operation on the fake DUO and PCM callbacks."""
+"""Sequential and concurrent desktop operation on the fake DUO and PCM callbacks."""
 
 import hashlib
 import re
@@ -32,7 +32,7 @@ def live_source(monkeypatch):
         header = struct.pack('<5I', 0x6c6c6942, ident, w2, n - 20, size)
         return hashlib.sha256(header + bytes((i * 17 + 3) & 255 for i in range(20, n))).hexdigest()
 
-    # Build the fake driver's table with two synthetic recipe fingerprints.
+    # Build the fake driver's table with synthetic recipe fingerprints.
     # All production validation code runs, including the independent board query.
     rows = [[1, 10, 0xffffffff, 0], [1, 30, 6, 0],
             *[[3, 2048, 0x01000000 + k, 2] for k in (14, 15, 6, 7)], [1, 64, 8, 0]]
@@ -41,8 +41,9 @@ def live_source(monkeypatch):
            0x140006, 0x06000001, 2, 1, 1, 4]
     body = khost.body
     profiles = body('ua_mkii_classic.h')
-    for rid in (2075, 2070):
+    for rid in (2181, 2075, 2070):
         cmd[9] = rid
+        cmd[16] = 2048 if rid == 2181 else 256
         pin = classic.recipe_pin(dict(render_id=rid, scratch=[512, 288, 0],
                                      private_rows=rows, commands=cmd,
                                      resources=[module(64, 0xf00001, 0x02000000, 3),
@@ -343,8 +344,7 @@ int main(void)
 ''')
 
 
-def test_dual_virtual_lanes(monkeypatch):
-    swap.run(live_source(monkeypatch) + r'''
+MULTI_HELPERS = r'''
 static struct ua_plugin_instance lane_stage(unsigned int lane, unsigned int id)
 {
     uintptr_t p=(uintptr_t)cmd;
@@ -357,7 +357,7 @@ static struct ua_plugin_instance lane_stage(unsigned int lane, unsigned int id)
         .reserved={0x00200018+lane,ARRAY_SIZE(cmd),(u32)p,(u64)p>>32,0x1200200}
     };
 }
-static void confirm(struct ua_plugin_instance *q)
+static struct ua_plugin_instance checked_start(struct ua_plugin_instance *q)
 {
     struct ua_plugin_instance start={
         .struct_size=sizeof(*q), .op=UA_PLUGIN_INST_START, .handle=q->handle, .epoch=q->epoch
@@ -375,8 +375,13 @@ static void confirm(struct ua_plugin_instance *q)
         assert(!SEND(read) && value==observed);
     }
     assert(caps()==268);
+    return start;
+}
+static void confirm(struct ua_plugin_instance *q)
+{
+    struct ua_plugin_instance start=checked_start(q);
     unsigned c=dev.dsp[1].cmd.write_ptr;
-    assert(!SEND(start) && caps()==(host.n_instances==2 ? 12 : 15));
+    assert(!SEND(start) && caps()==(host.n_instances==host.mkii_virtual ? 12 : 15));
     assert(slots[2][c][1]==q->reserved[0] && slots[2][c+1][1]==q->reserved[0]);
     assert(slots[2][c+1][2]==owned(&file_a,q)->lease[q->n_resources].base);
     for (unsigned i=2;i<5;i++)
@@ -395,6 +400,11 @@ static void check_tap(struct ua_plugin_instance *q)
     assert(!SEND(read) && value==4);
     assert(slots[2][c][1]==in->lease[in->n_res+6].base+4);
 }
+'''
+
+
+def test_dual_virtual_lanes(monkeypatch):
+    swap.run(live_source(monkeypatch) + MULTI_HELPERS + r'''
 /* Even without a last module hold, restoring a routed strip needs
  * a real command and must keep both owners until POSITION advances. */
 static void check_dual_restore(void)
@@ -414,7 +424,8 @@ static void exercise_dual(unsigned int first, bool stopped, bool orphan)
     struct snd_pcm_substream play = {&dev, 0, runtime}, rec = {&dev, 1, runtime+1};
     struct ua_plugin_instance q={.render_id=2054};
     setup();
-    host.mkii_live_insert=host.mkii_dual_insert=true;
+    host.mkii_live_insert=true;
+    host.mkii_virtual=2;
 ''' + insert.VIRTUAL_SETUP + r'''
     struct ua_pool_usage baseline[4], one[4], after[4];
     assert(!ua_pool_read_usage(host.dsp[1].pools,baseline));
@@ -551,6 +562,199 @@ int main(void)
     exercise_dual(1,false,false);
     exercise_dual(1,true,false);
     exercise_dual(0,true,true);
+    return 0;
+}
+''')
+
+
+def test_four_virtual_lanes(monkeypatch):
+    swap.run(live_source(monkeypatch) + MULTI_HELPERS + r'''
+enum four_case { REPLACE, ORPHAN, STAGED_CLOCK, START_TIMEOUT, RETIRE_STOP };
+static void four(enum four_case fault)
+{
+    const bool quarantine=fault==START_TIMEOUT || fault==RETIRE_STOP;
+    const bool desktop=true;
+    char pins[321];
+    struct snd_pcm_runtime runtime[2] = {};
+    struct snd_pcm_substream play = {&dev, 0, runtime}, rec = {&dev, 1, runtime+1};
+    struct ua_plugin_instance q={.render_id=2054}, lanes[4];
+    setup();
+    host.mkii_live_insert=true;
+    host.mkii_virtual=4;
+''' + insert.VIRTUAL_SETUP + r'''
+    struct ua_pool_owner *pools=host.dsp[1].pools;
+    struct ua_pool_usage baseline[4], after[4], before[4];
+    assert(!ua_pool_read_usage(pools,baseline));
+    const unsigned counts[]={5,16,2,26};
+    for (unsigned i=0;i<4;i++) assert(baseline[i].unique_allocations==counts[i]);
+    assert(!caps() && !ua_pcm_open(&rec) && !ua_pcm_open(&play));
+    dev.audio.transport_gen=1;
+    dev.audio.transport_running=dev.audio.period_timer_running=dev.mkii_prepared=true;
+    ax_control=UA_AX_CTRL_START;
+    dev.audio.running_subs=3;
+    dev.mixer_rb_data[2]=12 | (18 << 8);
+    assert(caps()==3);
+    for (unsigned i=0;i<2;i++) {
+        struct ua_chan_map *map=&dev.audio.chan_map[i];
+        for (unsigned j=0;j<map->channels;j++) {
+            map->slot[j]^=1;
+            assert(!caps());
+            map->slot[j]^=1;
+            map->ch_id[j]^=1;
+            assert(!caps());
+            map->ch_id[j]^=1;
+        }
+        for (unsigned j=24;j<28;j++) {
+            dev.dspx.bus_coef[j][0][i]=1;
+            assert(!caps());
+            dev.dspx.bus_coef[j][0][i]=0;
+        }
+    }
+    const u32 invalid[]={0x00200017,0x0020001c,0x001b001a,0x00190018,0x0021001b};
+    for (unsigned i=0;i<ARRAY_SIZE(invalid);i++) {
+        q=lane_stage(0,2075);
+        q.reserved[0]=invalid[i];
+        assert(SEND(q)==-EPERM && !host.board_queries);
+    }
+    /* Even a matching BX 20 profile does not admit a multi-lane reverb. */
+    q=lane_stage(3,2181);
+    cmd[16]=2048;
+    bq_table[2181-0x800]=0x81000000;
+    assert(SEND(q)==-EPERM && !host.board_queries);
+    cmd[16]=256;
+    bq_table[2075-0x800]=bq_table[2070-0x800]=0x81000000;
+    const unsigned order[]={3,0,2,1};
+    for (unsigned i=0;i<4;i++) {
+        unsigned lane=order[i];
+        if (i==3) {
+            /* Force allocation failure after shared module and private row
+             * claims. All earlier handles must keep their leases and taps. */
+            struct ua_pool_lease filler;
+            assert(!ua_pool_read_usage(pools,before));
+            assert(!ua_pool_reserve(pools,3,before[3].largest_request_words,&filler,false,&filler));
+            unsigned tx=host.dsp[1].tx_xacts;
+            q=lane_stage(lane,2075);
+            assert(SEND(q)==-ENOSPC && host.dsp[1].tx_xacts==tx && caps()==15);
+            assert(!ua_pool_release(pools,&filler));
+            assert(!ua_pool_read_usage(pools,after) && !memcmp(before,after,sizeof(before)));
+        }
+        lanes[lane]=lane_stage(lane,2075);
+        assert(!SEND(lanes[lane]) && caps()==12 && host.n_instances==i+1);
+        unsigned queries=host.board_queries;
+        q=lane_stage((lane+1)%4,2075);
+        assert(SEND(q)==-EBUSY && host.board_queries==queries);
+        for (unsigned j=0;j<i;j++)
+            check_tap(&lanes[order[j]]);
+        assert(!owned(&file_a,&lanes[lane])->mkii_taps);
+        if (i==3 && (fault==STAGED_CLOCK || fault==START_TIMEOUT)) {
+            struct ua_plugin_instance start=checked_start(&lanes[lane]);
+            assert(!ua_pool_read_usage(pools,before));
+            unsigned sent=nbells;
+            if (fault==STAGED_CLOCK) {
+                /* A lock loss and recovery invalidates this generation.
+                 * The fourth handle remains staged and never routes. */
+                dev.audio.clock_lock_changes+=2;
+                assert(SEND(start)==-EPERM && nbells==sent);
+                assert(!owned(&file_a,&lanes[lane])->started);
+            } else {
+                stalled=true;
+                assert(SEND(start)==-ETIMEDOUT && nbells==sent+1);
+                stalled=false;
+                assert(host.mkii_failed && host.dsp[1].timeouts==1);
+                assert(owned(&file_a,&lanes[lane])->started);
+            }
+            break;
+        }
+        confirm(&lanes[lane]);
+        q=lane_stage(lane,2075);
+        assert(SEND(q)==-EBUSY && host.board_queries==queries);
+    }
+    assert(host.n_instances==4 && uploads()==7);
+    if (fault!=STAGED_CLOCK && fault!=START_TIMEOUT) assert(caps()==12);
+    if (fault==RETIRE_STOP) {
+        assert(!ua_pool_read_usage(pools,before));
+        on_tick=stop_in_service;
+        assert(destroy(&file_a,lanes[3].handle)==-ESTALE && !on_tick && host.mkii_failed);
+    }
+    if (fault>=STAGED_CLOCK) {
+        /* Until both PCMs close, no peer or shared module can be reclaimed,
+         * even if a published START or retirement is unproven. */
+        assert(!caps() && host.dsp[1].quarantined==quarantine);
+        unsigned sent=nbells;
+        for (unsigned j=0;j<4;j++) {
+            struct ua_plugin_inst *in=owned(&file_a,&lanes[j]);
+            assert(in && in->placed && in->mkii_taps==15);
+            assert(in->started==(fault!=STAGED_CLOCK || j!=order[3]));
+            assert(destroy(&file_a,lanes[j].handle)==-EBUSY);
+        }
+        assert(nbells==sent && host.n_instances==4 && !host.dsp[1].releases);
+        assert(!ua_pool_read_usage(pools,after) && !memcmp(before,after,sizeof(before)));
+    } else if (fault==ORPHAN) {
+        unsigned sent=nbells;
+        ua_plugin_file_release(&file_a);
+        assert(!caps() && nbells==sent && host.n_instances==4);
+    } else {
+        for (unsigned lane=0;lane<4;lane++) {
+            unsigned c=dev.dsp[1].cmd.write_ptr;
+            assert(!destroy(&file_a,lanes[lane].handle) && caps()==15);
+            assert(slots[2][c][1]==0x00200018+lane);
+            assert(slots[2][c+1][2]==plain->strip[2+lane].header);
+            for (unsigned j=0;j<4;j++)
+                if (lane!=j) check_tap(&lanes[j]);
+            q=lane_stage(lane,2070);
+            assert(ua_plugin_ioctl_instance(&dev,&file_b,(unsigned long)&q)==-EBUSY);
+            assert(!SEND(q) && caps()==12 && q.handle!=lanes[lane].handle);
+            assert(destroy(&file_a,lanes[lane].handle)==-ENOENT);
+            confirm(&q);
+            lanes[lane]=q;
+        }
+        assert(!host.dsp[1].releases && uploads()==7);
+        for (unsigned i=0;i<4;i++) {
+            assert(!destroy(&file_a,lanes[order[i]].handle));
+            assert(caps()==(i==3 ? 3 : 15) && host.dsp[1].releases==(i==3 ? 2 : 0));
+        }
+    }
+    dev.audio.mkii_stops++;
+    dev.audio.running_subs=2;
+    assert(!ua_pcm_close(&rec) && !caps());
+    dev.audio.running_subs=ax_control=0;
+    if (fault>=STAGED_CLOCK) {
+        assert(host.n_instances==4 && !host.dsp[1].releases);
+        assert(!ua_pool_read_usage(pools,after) && !memcmp(before,after,sizeof(before)));
+    }
+    assert(!ua_pcm_close(&play));
+    if (fault>=STAGED_CLOCK) {
+        unsigned sent=nbells;
+        for (unsigned i=0;i<4;i++) {
+            assert(caps()==4);
+            assert(destroy(&file_a,lanes[order[i]].handle)==(quarantine ? -ESTALE : 0));
+        }
+        if (quarantine) {
+            assert(nbells==sent && host.dsp[1].quarantined && !host.dsp[1].releases);
+            assert(!host.n_instances && !caps() && !ua_plugin_dsp_admitted(&dev,1));
+            goto finish;
+        }
+    }
+    assert(!caps() && !host.n_instances && !host.dsp[1].quarantined && host.dsp[1].releases==2);
+    assert(!ua_pool_read_usage(pools,after) && !memcmp(baseline,after,sizeof(baseline)));
+    mutex_lock(&host.mutex);
+    mutex_lock(&dev.lock);
+    assert(!ua_strips_stop_mkii(&dev));
+    mutex_unlock(&dev.lock);
+    assert(!ua_plugin_fence_wait(&dev,1));
+    mutex_unlock(&host.mutex);
+    assert(host.dsp[1].stops==6 && host.dsp[1].releases==7);
+    assert(ua_pool_owner_idle(pools) && ua_pool_owner_idle(host.dsp[0].pools));
+finish:
+    mutex_lock(&dev.lock);
+    ua_strips_free(&dev);
+    mutex_unlock(&dev.lock);
+    cleanup();
+    assert(!k_objects && !dma_live && !sleeps_locked);
+}
+int main(void)
+{
+    for (int fault=REPLACE; fault<=RETIRE_STOP; fault++) four(fault);
     return 0;
 }
 ''')

@@ -75,16 +75,17 @@ struct ua_plugin_inst {
 	struct ua_memspec_row *rows;	/* immutable bounds and link ownership */
 };
 
-/* Only one staged instance may exist, even if both lanes are empty.
+/* Only one staged instance may exist, even with multiple lanes free.
  * Derive capacity and START from the live handles under ua->lock. Never
  * let the survivor's readbacks confirm a replacement. */
-u64 ua_mkii_dual_ops(const struct ua_plugin_host *h)
+u64 ua_mkii_multi_ops(const struct ua_plugin_host *h)
 {
 	const struct ua_plugin_inst *in;
 	u64 ops = h->n_instances ? UA_PLUGIN_OP_SERVICE | UA_PLUGIN_OP_DESTROY : 0;
 	bool staged = false;
 
-	if (!h->mkii_dual_insert || !h->mkii_live_insert || h->n_instances > 2)
+	if ((h->mkii_virtual != 2 && h->mkii_virtual != 4) ||
+	    !h->mkii_live_insert || h->n_instances > h->mkii_virtual)
 		return 0;
 	list_for_each_entry(in, &h->instances, node) {
 		if (!in->placed || !in->loaded || !in->owner || in->lost ||
@@ -98,7 +99,7 @@ u64 ua_mkii_dual_ops(const struct ua_plugin_host *h)
 		if (in->mkii_taps == 15)
 			ops |= UA_PLUGIN_OP_START;
 	}
-	if (!staged && h->n_instances < 2)
+	if (!staged && h->n_instances < h->mkii_virtual)
 		ops |= UA_PLUGIN_OP_BOARD_QUERY | UA_PLUGIN_OP_CREATE;
 	return ops;
 }
@@ -106,19 +107,21 @@ u64 ua_mkii_dual_ops(const struct ua_plugin_host *h)
 /* Both the independent board query and CREATE require a free lane. */
 bool ua_mkii_insert_available(const struct ua_plugin_host *h)
 {
-	return h->mkii_dual_insert ? !!(ua_mkii_dual_ops(h) & UA_PLUGIN_OP_CREATE) :
+	return h->mkii_virtual > 1 ? !!(ua_mkii_multi_ops(h) & UA_PLUGIN_OP_CREATE) :
 				    !h->n_instances;
 }
 
 static bool ua_mkii_virtual_synch(const struct ua_plugin_host *h, u32 synch)
 {
-	return synch == 0x00200018 || (h->mkii_dual_insert && synch == 0x00200019);
+	/* The high half stays the mono sentinel. Never admit a linked pair. */
+	return (h->mkii_virtual == 1 || h->mkii_virtual == 2 || h->mkii_virtual == 4) &&
+	       synch >= 0x00200018 && synch < 0x00200018U + h->mkii_virtual;
 }
 
 static bool ua_mkii_instance_confirmed(const struct ua_plugin_host *h,
 				       const struct ua_plugin_inst *in)
 {
-	return h->mkii_dual_insert ? in->mkii_taps == 15 : ua_mkii_insert_confirmed(h);
+	return h->mkii_virtual > 1 ? in->mkii_taps == 15 : ua_mkii_insert_confirmed(h);
 }
 
 /* ua->lock held; generic ALSA/ioctl/raw writes cannot cross an owned lane. */
@@ -301,7 +304,7 @@ static int ua_inst_unplace(struct ua_device *ua,
 	bool stops;
 	int ret = 0;
 
-	if (h->mkii_insert_id && !h->mkii_dual_insert) {
+	if (h->mkii_insert_id && h->mkii_virtual <= 1) {
 		h->mkii_started = false;
 		h->mkii_taps = 0;
 		h->mkii_service_gen = 0;
@@ -1087,10 +1090,10 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 	if (mutex_lock_killable(&h->mutex))
 		return -EINTR;
 
-	/* The second lane belongs to the same file. Refuse an occupied
+	/* All lanes belong to the same file. Refuse an occupied
 	 * input or a second pending stage before issuing a board query.
 	 * host->mutex serializes this reservation through placement. */
-	if (h->mkii_dual_insert) {
+	if (h->mkii_virtual > 1) {
 		struct ua_plugin_inst *other;
 
 		mutex_lock(&ua->lock);
@@ -1182,7 +1185,7 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 			else if (h->mkii_virtual && h->mkii_insert_id == 2067)
 				in->mkii_sequence = 14;
 			memcpy(in->mkii_tap_words, taps, sizeof(in->mkii_tap_words));
-			if (!h->mkii_dual_insert)
+			if (h->mkii_virtual <= 1)
 				h->mkii_taps = 0;
 			h->payload_until = jiffies + msecs_to_jiffies(2000);
 		}
@@ -1193,9 +1196,9 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 							&in->strip_generation, carrier);
 			/* Each input has exactly one routed owner, regardless of file. */
 			list_for_each_entry (other, &h->instances, node)
-				if ((h->mkii_dual_insert || (req->flags & UA_PLUGIN_CREATE_F_START)) &&
+				if ((h->mkii_virtual > 1 || (req->flags & UA_PLUGIN_CREATE_F_START)) &&
 				    other->dsp == req->dsp && other->placed && !other->lost &&
-				    (h->mkii_dual_insert || other->started || other->route_pending) &&
+				    (h->mkii_virtual > 1 || other->started || other->route_pending) &&
 				    ua_inst_inputs_overlap(other->synch, req->reserved[0]))
 					ret = -EBUSY;
 			if (!ret) {
@@ -1337,7 +1340,7 @@ static int ua_mkii_retire_live(struct ua_device *ua, struct ua_plugin_inst *in)
 	if (!ua_mkii_insert_ready(ua, true, true) || !h->n_instances ||
 	    !in->placed || !in->loaded || !in->strip_override || in->analog_owned ||
 	    in->epoch != h->epoch || in->dsp != 1 || !ua_mkii_virtual_synch(h, in->synch) ||
-	    (!h->mkii_dual_insert && in->started != h->mkii_started) ||
+	    (h->mkii_virtual <= 1 && in->started != h->mkii_started) ||
 	    (in->started && !ua_mkii_instance_confirmed(h, in)))
 		return -EBUSY;
 	x = ua_xact_alloc(1, 0);
@@ -1370,7 +1373,7 @@ static int ua_mkii_retire_live(struct ua_device *ua, struct ua_plugin_inst *in)
 	/* A cancelled duplicate never routed and owns no module
 	 * exclusively. Its private rows were already fenced at CREATE.
 	 * Do not fabricate a zero-command transaction or release a peer. */
-	if (h->mkii_dual_insert && !in->started && !releases) {
+	if (h->mkii_virtual > 1 && !in->started && !releases) {
 		unsigned long flags;
 
 		if (!ua_mkii_insert_hold(ua, x, &flags)) {
@@ -1459,7 +1462,7 @@ static int ua_inst_retire(struct ua_device *ua, struct ua_plugin_inst *in, bool 
 		}
 	}
 free_instance:
-	if (!ret && h->mkii_dual_insert)
+	if (!ret && h->mkii_virtual > 1)
 		dev_info(&ua->pdev->dev, "plug-in host: instance %u retired on DSP input %u\n",
 			 in->handle, in->synch & 0xffff);
 	list_del(&in->node);
@@ -1646,7 +1649,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	if (live) {
 		/* Bind even a read before dropping ua->lock. A racing close
 		 * must never turn a queued update into a stopped SERVICE. */
-		if (!h->mkii_dual_insert && !h->mkii_service_gen)
+		if (h->mkii_virtual <= 1 && !h->mkii_service_gen)
 			h->mkii_service_gen = ua->audio.transport_gen;
 		if (h->mkii_live_insert) {
 			ua_mkii_bind_live(h, x);
@@ -1710,7 +1713,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			epoch = in->epoch;
 			resync = true;
 		} else {
-			u8 *taps = h->mkii_dual_insert ? &in->mkii_taps : &h->mkii_taps;
+			u8 *taps = h->mkii_virtual > 1 ? &in->mkii_taps : &h->mkii_taps;
 
 			for (i = 0; i < nr; i++) {
 				values[i] = le32_to_cpu(reply[i + 2]);
@@ -1946,7 +1949,7 @@ static int ua_plugin_start_staged(struct ua_device *ua, struct ua_file *uf,
 	if (!ret) {
 		list_for_each_entry (other, &h->instances, node)
 			if (other != in && other->placed && !other->lost &&
-			    (h->mkii_dual_insert || other->started || other->route_pending) &&
+			    (h->mkii_virtual > 1 || other->started || other->route_pending) &&
 			    ua_inst_inputs_overlap(in->synch, other->synch)) {
 				ret = -EBUSY;
 				break;
@@ -1958,17 +1961,17 @@ static int ua_plugin_start_staged(struct ua_device *ua, struct ua_file *uf,
 		ret = -ESTALE;
 	if (ret)
 		goto out;
-	if (h->mkii_dual_insert)
+	if (h->mkii_virtual > 1)
 		h->mkii_writing = true;
 	mutex_unlock(&ua->lock);
 	ret = ua_inst_start(ua, in, NULL, 0, in->synch, true);
 	mutex_lock(&ua->lock);
-	if (h->mkii_dual_insert)
+	if (h->mkii_virtual > 1)
 		h->mkii_writing = false;
 	if (!ret && (in->lost || h->epoch != req->epoch))
 		ret = -ESTALE;
 	if (h->mkii_insert_id) {
-		if (!h->mkii_dual_insert)
+		if (h->mkii_virtual <= 1)
 			h->mkii_started = !ret;
 		if (ret && (!h->mkii_live_insert || in->started))
 			h->mkii_failed = true;
@@ -2335,7 +2338,7 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 			goto out;
 		if (ua->host->mkii_live_insert) {
 			profile = ua_mkii_live_recipe(&req, sha, rows, cmd);
-			if (!profile || (ua->host->mkii_dual_insert && profile->id == 2181))
+			if (!profile || (ua->host->mkii_virtual > 1 && profile->id == 2181))
 				goto out;
 		} else {
 			profile = ua->host->mkii_classic;

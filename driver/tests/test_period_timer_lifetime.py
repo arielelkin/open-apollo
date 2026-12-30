@@ -62,7 +62,7 @@ struct ua_audio {
 	snd_pcm_uframes_t last_play_period_pos, last_rec_period_pos;
 };
 struct ua_device { struct ua_audio audio; atomic_int shutdown; int device_type;
-	struct { bool mkii_virtual, mkii_desktop_insert, mkii_dual_insert; } *host;
+	struct { unsigned int mkii_virtual; bool mkii_desktop_insert; } *host;
 	struct pci_dev *pdev;
 	int lock;
 	bool mkii_test, mkii_pcm_failed, resume_pending; };

@@ -71,7 +71,8 @@ static struct ua_plugin_host {
 	const struct ua_mkii_classic *mkii_classic;
 	struct mutex mutex;
 	u32 board_queries, n_instances, xact_count, xact_leaked, mkii_insert_id, board_query_failures;
-	bool mkii_started, mkii_failed, mkii_virtual, mkii_record, mkii_desktop_insert, mkii_live_insert, mkii_dual_insert;
+	unsigned int mkii_virtual;
+	bool mkii_started, mkii_failed, mkii_record, mkii_desktop_insert, mkii_live_insert;
 	u32 mkii_service_gen;
 	u8 mkii_taps;
 	bool fence[2];
@@ -295,7 +296,8 @@ static void insert_ready_test(void)
 	assert(ua_mkii_insert_ready(&unit, true, true));
 	assert(!ua_mkii_insert_ready(&unit, false, true));
 	host.mkii_insert_id = 2054;
-	host.mkii_record = host.mkii_virtual = true;
+	host.mkii_virtual = 1;
+	host.mkii_record = true;
 	host.mkii_taps = 15;
 	host.n_instances = unit.audio.transport_gen = 1;
 	unit.audio.running_subs = BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC);

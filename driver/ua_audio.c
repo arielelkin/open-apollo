@@ -4762,6 +4762,30 @@ bool mkii_capture_once;
 module_param(mkii_capture_once, bool, 0444);
 MODULE_PARM_DESC(mkii_capture_once, "Permit one privileged 48 kHz LINE capture in isolated MkII strip mode");
 
+/* Keep the one/two-lane contracts. The experimental four-lane profile
+ * additionally pins the entire S/PDIF layout, including AUX returns used
+ * for isolation checks. Never derive a playback destination from user data. */
+static bool ua_mkii_virtual_map(const struct ua_chan_map *map, bool playback, unsigned int lanes)
+{
+	static const u16 rec_id[] = { 1, 2, 0x901, 0x902, 0x701, 0x702, 0x703, 0x704,
+				      0x501, 0x502, 0x201, 0x202, 0x203, 0x204, 0xb01, 0xb02 };
+	static const u16 play_id[] = { 0x901, 0x902, 0xa03, 0xa04, 0x701, 0x702, 0x703,
+				       0x704, 0xa01, 0xa02 };
+	static const u8 rec_slot[] = { 0, 1, 26, 27, 18, 19, 20, 21, 16, 17, 28, 29, 30, 31, 32, 33 };
+	static const u8 play_slot[] = { 0, 1, 30, 31, 20, 21, 22, 23, 28, 29 };
+	const u16 *id = playback ? play_id : rec_id;
+	const u8 *slot = playback ? play_slot : rec_slot;
+	unsigned int i, end;
+
+	if (lanes != 1 && lanes != 2 && lanes != 4)
+		return false;
+	end = lanes == 4 ? (playback ? 10 : 16) : 4 + lanes;
+	for (i = lanes == 4 ? 0 : 4; i < end; i++)
+		if (map->slot[i] != slot[i] || map->ch_id[i] != id[i])
+			return false;
+	return true;
+}
+
 /* Cached portion of the duplex gate, also usable on the readback path. */
 bool ua_mkii_layout_ready(struct ua_device *ua, bool bench_input)
 {
@@ -4789,11 +4813,9 @@ bool ua_mkii_layout_ready(struct ua_device *ua, bool bench_input)
 	}
 	/* Each enabled Virtual lane and both MON returns must remain observable. */
 	if (ua->host->mkii_virtual &&
-	    (!ua_mkii_virtual_panel_ready(ua) || play->slot[4] != 20 || play->ch_id[4] != 0x0701 ||
-	     map->slot[4] != 18 || map->ch_id[4] != 0x0701 ||
-	     (ua->host->mkii_dual_insert &&
-	      (play->slot[5] != 21 || play->ch_id[5] != 0x0702 ||
-	       map->slot[5] != 19 || map->ch_id[5] != 0x0702)) ||
+	    (!ua_mkii_virtual_panel_ready(ua) ||
+	     !ua_mkii_virtual_map(play, true, ua->host->mkii_virtual) ||
+	     !ua_mkii_virtual_map(map, false, ua->host->mkii_virtual) ||
 	     map->slot[2] != 26 || map->ch_id[2] != 0x0901 ||
 	     map->slot[3] != 27 || map->ch_id[3] != 0x0902))
 		return false;
@@ -5223,7 +5245,7 @@ static int ua_pcm_copy_mapped(struct ua_device *ua,
 	struct ua_audio *audio = &ua->audio;
 	bool insert = ua->mkii_test && ua->host->mkii_virtual;
 	bool desktop_insert = insert && ua->host->mkii_desktop_insert;
-	bool dual = desktop_insert && ua->host->mkii_dual_insert;
+	unsigned int lanes = insert ? ua->host->mkii_virtual : 0;
 	const struct ua_chan_map *map =
 		&audio->chan_map[playback ? UA_DIR_PLAY : UA_DIR_REC];
 	unsigned int hw_ch = hw_frame_sz / UA_SAMPLE_BYTES;
@@ -5237,21 +5259,20 @@ static int ua_pcm_copy_mapped(struct ua_device *ua,
 
 	if (user_ch > UA_MAX_CHANNELS || hw_ch > UA_MAX_CHANNELS)
 		return -EINVAL;
-	if (insert && playback && (n != 10 || hw_ch != 46 || map->slot[4] != 20 ||
-				   map->ch_id[4] != 0x0701))
+	if (insert && ((playback && (n != 10 || hw_ch != 46)) ||
+		       (!desktop_insert && lanes != 1) ||
+		       ((desktop_insert || playback) && !ua_mkii_virtual_map(map, playback, lanes))))
 		return -EPIPE;
 	/* Validate both sides of the physical/Virtual boundary at copy
 	 * time too. No fallback to a linear or differently ordered map. */
 	if (desktop_insert && (map->slot[0] != 0 || map->slot[1] != 1 ||
-			       user_ch != map->channels || map->ch_id[4] != 0x0701))
-		return -EPIPE;
-	if (dual && (map->ch_id[5] != 0x0702 || map->slot[5] != (playback ? 21 : 19)))
+			       user_ch != map->channels))
 		return -EPIPE;
 	if (desktop_insert && playback &&
 	    (map->ch_id[0] != 0x0901 || map->ch_id[1] != 0x0902))
 		return -EPIPE;
 	if (desktop_insert && !playback &&
-	    (n != 16 || hw_ch != 34 || map->slot[4] != 18 ||
+	    (n != 16 || hw_ch != 34 ||
 	     map->ch_id[0] != 1 || map->ch_id[1] != 2 ||
 	     map->slot[2] != 26 || map->slot[3] != 27 ||
 	     map->ch_id[2] != 0x0901 || map->ch_id[3] != 0x0902))
@@ -5276,9 +5297,8 @@ static int ua_pcm_copy_mapped(struct ua_device *ua,
 					hw[0] = tmp[0];
 					hw[1] = tmp[1];
 				}
-				hw[20] = tmp[4];
-				if (dual)
-					hw[21] = tmp[5];
+				for (c = 0; c < lanes; c++)
+					hw[20 + c] = tmp[4 + c];
 				continue;
 			}
 			for (c = 0; c < n; c++)

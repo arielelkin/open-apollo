@@ -22,6 +22,7 @@ def test_monitor_sequence():
         csrc.extract(strips, 'static bool ua_mkii_strip_count('),
         csrc.extract(strips, 'int ua_strips_mkii_monitor(').replace(
             'ua_strips_mkii_monitor(', 'insert_monitor('),
+        csrc.extract(audio, 'static bool ua_mkii_virtual_map('),
         csrc.extract(audio, 'bool ua_mkii_layout_ready(').replace(
             'ua_mkii_layout_ready(', 'insert_layout('),
         csrc.extract(audio, 'bool ua_audio_plugin_rate_ready('),

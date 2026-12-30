@@ -45,6 +45,7 @@ struct snd_pcm_substream { struct ua_device *ua; unsigned stream; struct snd_pcm
         (panel, 'static bool ua_mkii_line_parked'),
         (core, 'bool ua_mkii_virtual_panel_ready'),
         (core, 'static ssize_t mkii_strips_start_store'),
+        (audio, 'static bool ua_mkii_virtual_map'),
         (audio, 'bool ua_mkii_layout_ready'),
         (audio, 'static const char *ua_mkii_io_failure'),
         (audio, 'const char *ua_mkii_monitor_failure'),
@@ -62,7 +63,8 @@ VIRTUAL_SETUP = r'''
     dev.audio.clock_source = 12;
     host.epoch = 2;
     host.mkii_insert_id = q.render_id;
-    host.mkii_record = host.mkii_virtual = true;
+    host.mkii_record = true;
+    if (!host.mkii_virtual) host.mkii_virtual = 1;
     host.mkii_desktop_insert = desktop;
     dev.mixer_rb_seen = dev.aceface_done = dev.audio.io_ready = dev.audio.io_map_active = true;
     dev.audio.io_map_rate = 48000;
@@ -70,8 +72,10 @@ VIRTUAL_SETUP = r'''
     dev.audio.io_desc[0].valid = dev.audio.io_desc[1].valid = true;
     dev.audio.rec_channels = dev.audio.io_desc[0].count = 34;
     dev.audio.play_channels = dev.audio.io_desc[1].count = 46;
-    dev.audio.chan_map[0] = (struct ua_chan_map){16,{0,1,26,27,18,19},{1,2,0x901,0x902,0x701,0x702}};
-    dev.audio.chan_map[1] = (struct ua_chan_map){10,{0,1,30,31,20,21},{0x901,0x902,0xa03,0xa04,0x701,0x702}};
+    dev.audio.chan_map[0] = (struct ua_chan_map){16,{0,1,26,27,18,19,20,21,16,17,28,29,30,31,32,33},
+        {1,2,0x901,0x902,0x701,0x702,0x703,0x704,0x501,0x502,0x201,0x202,0x203,0x204,0xb01,0xb02}};
+    dev.audio.chan_map[1] = (struct ua_chan_map){10,{0,1,30,31,20,21,22,23,28,29},
+        {0x901,0x902,0xa03,0xa04,0x701,0x702,0x703,0x704,0xa01,0xa02}};
     /* A desktop session starts with the physical source still on MIC 1.
      * The isolated bench still requires two LINE sources. */
     dev.mixer_rb_data[0] = desktop ? 64 : 65;
@@ -81,18 +85,18 @@ VIRTUAL_SETUP = r'''
     input_strips_mask = desktop ? 3 : 0;
     input_strips_phantom = false;
     input_strips_virtual = input_strips_dsp = input_strips_form = input_strips_params = 1;
-    if (host.mkii_dual_insert)
-        input_strips_virtual=3;
+    input_strips_virtual = BIT(host.mkii_virtual) - 1;
     if (desktop) {
-        assert(ua_strips_mkii_desktop_config(host.mkii_dual_insert));
-        assert(!ua_strips_mkii_desktop_config(!host.mkii_dual_insert));
+        assert(ua_strips_mkii_desktop_config(host.mkii_virtual));
+        for (unsigned n=0; n<=8; n++)
+            assert(ua_strips_mkii_desktop_config(n) == (n == host.mkii_virtual));
 #define BAD_PROFILE(field, value) do { typeof(field) was = field; field = value; \
-    assert(!ua_strips_mkii_desktop_config(host.mkii_dual_insert)); field = was; } while (0)
+    assert(!ua_strips_mkii_desktop_config(host.mkii_virtual)); field = was; } while (0)
         BAD_PROFILE(input_strips_mask,0);
         BAD_PROFILE(input_strips_mask,1);
         BAD_PROFILE(input_strips_mask,7);
         BAD_PROFILE(input_strips_virtual,0);
-        BAD_PROFILE(input_strips_virtual,host.mkii_dual_insert ? 1 : 3);
+        BAD_PROFILE(input_strips_virtual,host.mkii_virtual > 1 ? 1 : 3);
         BAD_PROFILE(input_strips_virtual,7);
         BAD_PROFILE(input_strips_phantom,true);
         BAD_PROFILE(input_strips_inputs,1);
@@ -129,19 +133,21 @@ VIRTUAL_SETUP = r'''
     }
     assert(mkii_strips_start_store(NULL,NULL,pins,320) == 320);
     ua_strips_run(&dev);
-    assert(ua_strips_live(&dev) && direct_calls == (desktop ? (host.mkii_dual_insert ? 8u : 6u) : 2u));
+    assert(ua_strips_live(&dev) && direct_calls == (desktop ? 4u + 2 * host.mkii_virtual : 2u));
     if (desktop) {
         struct ua_pool_usage usage[4];
-        unsigned dual=host.mkii_dual_insert;
-        const unsigned expected[] = {994,206+38*dual,32,17440+1024*dual};
-        assert(plain->n == 3+dual && plain->n_mic == 2);
+        unsigned extra=host.mkii_virtual-1;
+        const unsigned expected[] = {994,206+38*extra,32,17440+1024*extra};
+        assert(plain->n == 3+extra && plain->n_mic == 2);
         assert(plain->strip[0].header == 0x9d1b0 && plain->strip[1].header == 0x9d15c);
         assert(plain->strip[2].header == 0x9d108 && plain->strip[2].synch == 24);
-        if (dual)
-            assert(plain->strip[3].header == 0x9d0e2 && plain->strip[3].synch == 25);
-        assert(host.dsp[1].tx_xacts == 8+dual && host.dsp[1].uploads == 5 &&
-               host.dsp[1].zero_fills == 26+6*dual && host.dsp[1].memspecs == 3+dual &&
-               host.dsp[1].writes == 6+2*dual);
+        for (unsigned lane=1; lane<host.mkii_virtual; lane++) {
+            assert(plain->strip[2+lane].header == 0x9d108 - 38*lane);
+            assert(plain->strip[2+lane].synch == 24+lane);
+        }
+        assert(host.dsp[1].tx_xacts == 8+extra && host.dsp[1].uploads == 5 &&
+               host.dsp[1].zero_fills == 26+6*extra && host.dsp[1].memspecs == 3+extra &&
+               host.dsp[1].writes == 6+2*extra);
         assert(!ua_pool_read_usage(host.dsp[1].pools,usage));
         for (unsigned i = 0; i < 4; i++) assert(usage[i].used_words == expected[i]);
     }

@@ -9,6 +9,7 @@
 #include <string.h>
 typedef int64_t s64;
 typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define ua_mixer_kind(ua) (assert((ua)->mkii_test), 8)
@@ -69,7 +70,7 @@ typedef unsigned long long u64;
 enum { UA_DEV_APOLLO_TWIN_MKII, UA_STRIPS_LIVE, UA_STRIP_LIVE, UA_STRIP_KIND_MIC, UA_STRIP_KIND_INPUT };
 struct ua_strip { unsigned kind, input, synch, state; };
 struct ua_strips { unsigned n, n_mic, state; u64 epoch; struct ua_strip strip[3]; };
-struct ua_chan_map { unsigned channels; u8 slot[5]; unsigned short ch_id[5]; };
+struct ua_chan_map { unsigned channels; u8 slot[16]; unsigned short ch_id[16]; };
 struct ua_audio {
 	struct ua_chan_map chan_map[2];
 	struct { bool valid; unsigned count; } io_desc[2];
@@ -92,7 +93,8 @@ static struct ua_plugin_host {
 	int mutex;
 	u64 epoch;
 	struct { u32 regs[11]; bool quarantined; } dsp[2];
-	bool mkii_virtual, mkii_desktop_insert;
+	u8 mkii_virtual;
+	bool mkii_desktop_insert, mkii_live_insert;
 	struct ua_strips *strips;
 } host;
 struct ua_device {
@@ -1339,7 +1341,8 @@ static void desktop_insert_controls(void)
 	u32 *rb = unit.mixer_rb_data;
 
 	relay_runtime();
-	mkii_desktop_insert = host.mkii_virtual = host.mkii_desktop_insert = true;
+	host.mkii_virtual = 1;
+	mkii_desktop_insert = host.mkii_desktop_insert = true;
 	host.strips = &live;
 	host.epoch = live.epoch;
 	unit.device_type = UA_DEV_APOLLO_TWIN_MKII;

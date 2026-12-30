@@ -104,6 +104,11 @@ def test_twin_mkii_stereo_map():
 def test_mkii_probe_modes_before_pci():
     """Only valid mode combinations may proceed to identify or set up PCI."""
     core = csrc.source('ua_core.c')
+    assert 'MODULE_INFO(mkii_live_lanes, "2");' in core
+    assert 'MODULE_INFO(mkii_live_four, "1");' in core
+    assert 'module_param(mkii_live_lanes, uint, 0444);' in core
+    desktop = ''.join(csrc.extract(core, name) for name in (
+        'bool ua_mkii_desktop(', 'bool ua_mkii_relay_profile(', 'static unsigned int ua_mkii_desktop_lanes('))
     probe = csrc.extract(core, 'static int ua_probe(')
     state = csrc.between(core, 'enum ua_mkii_probe_state {', 'bool ua_mkii_panel_test;')
     # Replace the first allocation and everything beyond it with a sentinel.
@@ -124,16 +129,16 @@ static unsigned int mkii_controls;
 static bool mkii_monitor_test, mixer_mailbox, mkii_inventory;
 static bool mkii_source_switch, mkii_mic_controls, mkii_mic_gain, mkii_insert_record;
 static bool mkii_insert_virtual, mkii_preamp_edits, mkii_desktop_insert, mkii_live_insert, config;
-static u32 mkii_insert_render_id, mkii_classic;
+static u32 mkii_insert_render_id, mkii_classic, mkii_live_lanes;
 #define UA_BOARD_QUERY_BASE 0x800
 #define UA_BOARD_QUERY_WORDS 768
 static int touched;
 #define ua_strips_wanted() strips
-#define ua_strips_mkii_desktop_config(dual) (config && dual_profile == (dual))
-static bool dual_profile;
+#define ua_strips_mkii_desktop_config(n) (config && profile == (n))
+static unsigned profile = 1;
 #define pci_name(pdev) (pdev)
 #define ua_identify_only(pdev) (++touched, 1)
-''' + csrc.extract(core, 'bool ua_mkii_desktop(') + csrc.extract(core, 'bool ua_mkii_relay_profile(') + r'''
+''' + desktop + r'''
 static int probe(const char *pdev)
 {
 	const struct ua_mkii_classic *classic;
@@ -212,7 +217,7 @@ int main(void)
 		touched = 0;
 		bool live = allowed && mkii_desktop_insert && effect == 5;
 		assert(probe("twin") == (live ? 2 : -EINVAL) && touched == live);
-		dual_profile = true;
+		profile = 2;
 		touched = 0;
 		assert(probe("twin") == (live ? 2 : -EINVAL) && touched == live);
 		mkii_live_insert = false;
@@ -220,7 +225,27 @@ int main(void)
 			touched = 0;
 			assert(probe("twin") == -EINVAL && !touched);
 		}
-		dual_profile = false;
+		profile = 4;
+		touched = 0;
+		mkii_live_insert = true;
+		assert(probe("twin") == -EINVAL && !touched);
+		mkii_live_lanes = 4;
+		assert(probe("twin") == (live ? 2 : -EINVAL) && touched == live);
+		touched = 0;
+		mkii_live_insert = false;
+		assert(probe("twin") == -EINVAL && !touched);
+		if (live) {
+			mkii_live_insert = true;
+			for (mkii_live_lanes = 1; mkii_live_lanes <= 8; mkii_live_lanes++)
+				if (mkii_live_lanes != 4)
+					assert(probe("twin") == -EINVAL && !touched);
+			mkii_live_lanes = 4;
+			for (profile = 1; profile < 4; profile++)
+				assert(probe("twin") == -EINVAL && !touched);
+			mkii_live_insert = false;
+		}
+		profile = 1;
+		mkii_live_lanes = 0;
 		if (mkii_test_bdf) {
 			touched = 0;
 			assert(probe("other") < 0 && !touched);
