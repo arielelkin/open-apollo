@@ -349,3 +349,24 @@ def test_virtual_exception_after_start_retires_or_quarantines(providers, fault):
         before = list(driver.calls)
         assert tx.load(VIRTUAL_SLOT, 'Test').quarantined
         assert driver.calls == before
+
+
+def test_long_bx20_compensation_is_only_available_to_rehearsal(providers):
+    from tools.build_virtual import Rehearsal, offline_session
+
+    recipe = providers(1, 14)[0].carrier
+    recipe._arguments['render_id'] = 2181
+    fx = Effect(recipe, 'Test')
+    fx.slot = VIRTUAL_SLOT
+    fx.descriptor_latency_samples = 974
+    with pytest.raises(ValueError, match='Virtual 1'):
+        offline_session(fx, 2181, TwinMonoInsert)
+    with pytest.raises(ValueError, match='offline transcript'):
+        Rehearsal(None, Memory(), fx, render_id=2181)
+    _, driver, tx, confirm = offline_session(fx, 2181, Rehearsal)
+    assert driver.memory[1, 5] == 2048
+    assert driver.memory[1, 8] == 0
+    assert driver.memory[1, 16] == 26
+    assert driver.memory[0, 9] == 2181
+    confirm(tx.unload(VIRTUAL_SLOT))
+    assert driver.instance is None

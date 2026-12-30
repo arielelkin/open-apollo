@@ -66,21 +66,14 @@ class Transcript:
         self.instance = None
 
 
-def compile_data(path, module_store, dsp):
-    import native_carrier
+def offline_session(provider, render_id, backend_type):
+    """Load one mono Virtual 1 slot against a new in-memory transcript."""
     from helper_tree import HelperTree
     from plugin_publication import Publisher
     from plugin_transactions import PluginTransactions
-    from plugin_twin_mkii import VIRTUAL_INPUT, VIRTUAL_SLOT, TwinMonoInsert, mono_provider
+    from plugin_twin_mkii import VIRTUAL_INPUT, VIRTUAL_SLOT
     from state_tree import StateTree
 
-    native_carrier.DSPDIR = str(dsp)
-    entries = json.loads((module_store / "manifest.json").read_bytes())["plugins"]
-    entry, = (e for e in entries if e["render_id"] == 2054)
-    if entry["sha256"] != "c3bfd937c0224d9c4c4ee04516951d06462c50f0bd47df1afc6bce48e0703001":
-        raise ValueError("unsupported Legacy DLL")
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    provider = mono_provider(path, digest, entry, module_store / "modules", virtual=True)
     state = StateTree()
     for field in ("Stereo", "RecordPreEffects"):
         state.add_runtime_property(VIRTUAL_INPUT + "/" + field, {"type": "bool", "value": False})
@@ -89,8 +82,8 @@ def compile_data(path, module_store, dsp):
         state.add_runtime_property(VIRTUAL_SLOT + "/" + field, {"type": kind, "value": value})
     pub = Publisher(state, HelperTree(), owner="offline-plan")
     driver = Transcript()
-    backend = TwinMonoInsert(pub, driver, provider, render_id=2054, record=True,
-                             session_valid=lambda: driver.valid, virtual=True)
+    backend = backend_type(pub, driver, provider, render_id=render_id, record=True,
+                           session_valid=lambda: driver.valid, virtual=True)
     tx = PluginTransactions(pub, backend)
 
     def confirm(result):
@@ -98,6 +91,21 @@ def compile_data(path, module_store, dsp):
             raise ValueError(result.detail or "offline transaction failed")
 
     confirm(tx.load(VIRTUAL_SLOT, provider.name))
+    return state, driver, tx, confirm
+
+
+def compile_data(path, module_store, dsp):
+    import native_carrier
+    from plugin_twin_mkii import VIRTUAL_SLOT, TwinMonoInsert, mono_provider
+
+    native_carrier.DSPDIR = str(dsp)
+    entries = json.loads((module_store / "manifest.json").read_bytes())["plugins"]
+    entry, = (e for e in entries if e["render_id"] == 2054)
+    if entry["sha256"] != "c3bfd937c0224d9c4c4ee04516951d06462c50f0bd47df1afc6bce48e0703001":
+        raise ValueError("unsupported Legacy DLL")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    provider = mono_provider(path, digest, entry, module_store / "modules", virtual=True)
+    _, driver, tx, confirm = offline_session(provider, 2054, TwinMonoInsert)
     for index, value in ((1, .25), (0, .875)):
         confirm(tx.control(VIRTUAL_SLOT, f"parameters/{index}/NormalizedValue", value))
     # The sweep consumes the transcript. Save the two-edit startup first.

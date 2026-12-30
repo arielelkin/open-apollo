@@ -40,6 +40,11 @@ def mono_provider(bundle, bundle_sha256, entry, module_store, *, virtual=False):
     """
     if type(virtual) is not bool or (virtual and entry['render_id'] not in VIRTUAL_EFFECTS):
         raise ValueError('Virtual 1 requires 1176LN Legacy or Pultec EQP-1A Legacy')
+    return _mapped_mono(bundle, bundle_sha256, entry, module_store, VIRTUAL_INDEX if virtual else 0)
+
+
+def _mapped_mono(bundle, bundle_sha256, entry, module_store, input_index):
+    """Check mapper identity for both the supported host and the offline transcript."""
     raw = Path(bundle).read_bytes()
     if hashlib.sha256(raw).hexdigest() != bundle_sha256:
         raise ValueError('runtime bundle changed')
@@ -60,7 +65,7 @@ def mono_provider(bundle, bundle_sha256, entry, module_store, *, virtual=False):
         if hashlib.file_digest(handle, 'sha256').hexdigest() != entry['sha256']:
             raise ValueError('installed effect changed')
     data['_sha256'] = bundle_sha256
-    return ProfiledCarrierProvider(Path(bundle), VIRTUAL_INDEX if virtual else 0,
+    return ProfiledCarrierProvider(Path(bundle), input_index,
                                    data=data, module_store=Path(module_store))
 
 
@@ -72,10 +77,11 @@ class TwinMonoInsert(NativeChainBackend):
     """
 
     mono_only = True
+    virtual_effects = VIRTUAL_EFFECTS
 
     def __init__(self, publisher, driver, provider, *, render_id, session_valid,
                  record=False, virtual=False):
-        if type(virtual) is not bool or (virtual and (record is not True or render_id not in VIRTUAL_EFFECTS)):
+        if type(virtual) is not bool or (virtual and (record is not True or render_id not in self.virtual_effects)):
             raise ValueError('Virtual 1 requires wet 1176LN Legacy or Pultec EQP-1A Legacy')
         self.input = VIRTUAL_INPUT if virtual else INPUT
         self.slot = VIRTUAL_SLOT if virtual else SLOT
