@@ -67,12 +67,7 @@ static void checkFace() {
 #endif
 
 static unsigned spacing(unsigned i) {
-    const std::string_view title(OA_KEY);
-    if (title == "neve88" || title == "neve88legacy") return 256;
-    if (title == "ae" || title == "reva" || title == "reve")
-        return i < 2 ? 1024 : 8192;
-    return title == "eqp" || title == "eqpst" ||
-           ((title == "bx20" || title == "bx20st") && (i == 1 || i == 2)) ? 1024 : 64;
+    return strides[i];
 }
 
 int main(int argc, char** argv) {
@@ -141,10 +136,10 @@ int main(int argc, char** argv) {
         if (!info.stepCount) {
             check(controller->setParamNormalized(info.id, 701. / 32768.) == kResultOk);
             const auto stride = spacing(k);
-            const double snapped = ((701 + stride / 2) / stride * stride) / 32768.;
+            const double snapped = quantize(k, 701) / 32768.;
             if (spacing(k) > 64) {
-                const auto suffix = stride == 256 ? u" (129 positions)" :
-                                    stride == 1024 ? u" (33 positions)" : u" (5 positions)";
+                const auto ascii = " (" + std::to_string(1 + maxima[k] / stride) + " positions)";
+                const std::u16string suffix(ascii.begin(), ascii.end());
                 check(std::u16string_view(info.title).find(suffix) != std::u16string_view::npos);
             }
             check(controller->getParamNormalized(info.id) == snapped);
@@ -184,9 +179,9 @@ int main(int argc, char** argv) {
             continue;
         const unsigned step = spacing(i);
         for (unsigned raw = 0; raw <= maxima[i]; ++raw) {
-            unsigned bin = raw / step + (raw % step >= step / 2);
+            unsigned bin = raw / step + (2 * (raw % step) >= step);
             unsigned expected = bin * step;
-            if (initialPositions[i] + step / 2 >= expected && initialPositions[i] < expected + step / 2)
+            if (initialPositions[i] + step / 2 >= expected && initialPositions[i] < expected + (step + 1) / 2)
                 expected = initialPositions[i];
             check(quantize(i, raw) == expected);
             const auto param = 5 + i;
@@ -367,8 +362,9 @@ int main(int argc, char** argv) {
         double requested;
         if (maxima[i] == 32768) {
             // A request just below the first nonzero cell must snap up.
-            changed[i] = spacing(i);
-            requested = double(changed[i] - 3) / maxima[i];
+            const auto raw = spacing(i) - std::min(3u, spacing(i) / 2);
+            changed[i] = quantize(i, raw);
+            requested = double(raw) / maxima[i];
         } else {
             // Test a point inside a discrete bin whose value differs from the factory setting.
             changed[i] = maxima[i] == initialPositions[i] ? maxima[i] - 1 : maxima[i];

@@ -17,7 +17,7 @@ constexpr Positions maxima{@maximums@};
 constexpr Positions initialPositions{@initial@};
 struct Knob {
     const char16_t* label;
-    const char16_t* steps[11];
+    const char16_t* steps[@max_steps@];
 };
 constexpr Knob knobs[] = {
 @knobs@};
