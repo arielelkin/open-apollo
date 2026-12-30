@@ -5,7 +5,7 @@ import re
 import struct
 from typing import NamedTuple
 
-from .profile import PINS, RATE, need
+from .profile import PAIRED, PINS, RATE, need
 
 GEOM = (
     "registers: size 00004000 0000a9b9 00001fff 00ff51b0 "
@@ -74,9 +74,10 @@ class Insert(NamedTuple):
             need(seq in items, "unknown insert sequence")
             item = items[seq]
             handle, lane = item.handle, item.lane
-            paired = item.key == "bx20st"
+            paired = item.key in PAIRED
             if paired:
-                need(self.lanes == 4 and lane in (0, 2) and item.usage().render_id == 2181,
+                need(self.lanes == 4 and lane in (0, 2)
+                     and item.usage().render_id == PAIRED[item.key].render_id,
                      "invalid stereo placement")
             rails = (lane, lane + 1) if paired else (lane,)
             if placed:

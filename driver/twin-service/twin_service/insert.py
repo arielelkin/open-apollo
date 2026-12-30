@@ -12,7 +12,7 @@ import sys
 import time
 
 from . import validation
-from .profile import FW, MOD, ROOT, need
+from .profile import FW, MOD, PAIRED, PAIRED_CODES, ROOT, need
 from .trusted import STAGE_MARKER, check_conflicts, clear_bills, trusted
 
 
@@ -30,18 +30,18 @@ def clear_resources():
         for path in (root, leaf.parent, leaf):
             trusted(path, directory=True)
         names = {path.name for path in leaf.iterdir()}
-        for key in (*PROFILES, "bx20st"):
+        for key in (*PROFILES, *PAIRED):
             if not (ROOT / ("desktop-" + key)).is_file():
                 continue
             start = ROOT / ("classic-" + key) / "startup.json"
-            if key == "bx20st":
+            if key in PAIRED:
                 # Both pairs use the same seven modules.
-                import bx20_stereo
+                from desktop_1176 import paired_profile
                 trusted(start.parent, directory=True)
                 trusted(start.parent / "12", directory=True)
                 start = start.parent / "12" / start.name
                 trusted(start)
-                assets = bx20_stereo.files(0, start.read_bytes())
+                assets = paired_profile(key).files(0, start.read_bytes())
             else:
                 trusted(start)
                 assets = files(key, start.read_bytes())
@@ -122,7 +122,7 @@ class InsertLease:
 
         folder = ROOT / ("legacy1176" if key == "1176" else "classic-" + key)
         trusted(folder, directory=True)
-        if key == "bx20st":
+        if key in PAIRED:
             need(self.dynamic and self.lanes == 4 and pair in (0, 1), "invalid stereo pair")
             need({p.name for p in folder.iterdir()} == {"12", "34"}, "unexpected stereo data")
             folder = folder / ("12", "34")[pair]
@@ -311,7 +311,7 @@ class LiveInsertLease(InsertLease):
         self.sequence = 0
         self.activated = False
         self.wet_deadline = self.wet_slot = None
-        self.bx20st = False
+        self.paired = frozenset()
 
     def peers(self, slot):
         return [s for s in self.slots if s is not slot and s.host is not None]
@@ -319,7 +319,7 @@ class LiveInsertLease(InsertLease):
     def peer_occupancy(self, slot):
         # CAPS reports handles, but CREATE depends on free Virtual channels.
         peers = self.peers(slot)
-        return len(peers), sum(2 if s.host.code == 11 else 1 for s in peers)
+        return len(peers), sum(2 if s.host.code in PAIRED_CODES else 1 for s in peers)
 
     def shared(self, slot):
         # A module shared by three or four clients still uploads once and
@@ -406,13 +406,13 @@ class LiveInsertLease(InsertLease):
         slot.shared_uploads = 0
 
     def fits(self, slot, code):
-        # Class 11 takes one handle on two aligned strips. Its second
+        # Each paired effect takes one handle on two aligned strips. Its second
         # channel never gets a separate sequence, control port or receipt.
-        if code == 11 and (self.lanes != 4 or slot.index not in (0, 2)):
+        if code in PAIRED_CODES and (self.lanes != 4 or slot.index not in (0, 2)):
             return False
         active = [s for s in self.slots if s.host is not None]
-        wanted = {slot.index, slot.index + 1} if code == 11 else {slot.index}
-        if any(s.index in wanted or (s.host.code == 11 and s.index + 1 in wanted) for s in active):
+        wanted = {slot.index, slot.index + 1} if code in PAIRED_CODES else {slot.index}
+        if any(s.index in wanted or (s.host.code in PAIRED_CODES and s.index + 1 in wanted) for s in active):
             return False
         # Exact exclusions for this pinned four-strip catalog. Two springs
         # need 8200 words in pool 2 (8188 usable). Spring + optical + FET
@@ -428,7 +428,7 @@ class LiveInsertLease(InsertLease):
         from desktop_1176 import Host
         from desktop_classics import PROFILES
 
-        keys = {0: "1176", 11: "bx20st", **{profile.code: key for key, profile in PROFILES.items()}}
+        keys = {0: "1176", **PAIRED_CODES, **{profile.code: key for key, profile in PROFILES.items()}}
         need(code in keys, "unsupported live insert class")
         key = keys[code]
         if (self.lanes > 1 and key == "bx20") or not self.device.live_title(key):
@@ -437,10 +437,11 @@ class LiveInsertLease(InsertLease):
         # Only local bundle parsing is recoverable here. Device identity,
         # capabilities and board I/O stay outside the refusal handler.
         try:
-            bundle = self.load_bundle(key, pair=slot.index // 2) if code == 11 else self.load_bundle(key)
+            bundle = self.load_bundle(key, pair=slot.index // 2) if code in PAIRED_CODES else self.load_bundle(key)
             peers = (lambda: self.peer_occupancy(slot)) if self.lanes > 1 else None
             host = Host(self.fd, bundle, streaming=True, lane=slot.index, peers=peers, capacity=self.lanes)
-            need(host.code == code, "unexpected profile identity")
+            need(host.code == code and (key not in PAIRED or host.render_id == PAIRED[key].render_id),
+                 "unexpected profile identity")
         except (OSError, ValueError, RuntimeError, KeyError) as error:
             print(f"Virtual {slot.index + 1} seq={slot.sequence} key={key} bundle rejected: {error}",
                   file=sys.stderr)
@@ -471,7 +472,8 @@ class LiveInsertLease(InsertLease):
         if op == LOAD:
             # A request intersecting either strip of a pair is a clean
             # refusal. Keep the existing mono generation checks otherwise.
-            need(seq == self.sequence + 1 and (slot.host is None or code == 11 or slot.host.code == 11),
+            need(seq == self.sequence + 1 and (slot.host is None or code in PAIRED_CODES
+                                              or slot.host.code in PAIRED_CODES),
                  "invalid LOAD generation")
             if not self.fits(slot, code):
                 self.sequence = seq

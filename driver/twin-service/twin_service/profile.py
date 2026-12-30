@@ -4,6 +4,7 @@
 from pathlib import Path
 import re
 from types import MappingProxyType
+from typing import NamedTuple
 
 ROOT = Path("/usr/lib/open-apollo/twin-service")
 SOCKET = Path("/run/open-apollo-twin.sock")
@@ -19,6 +20,20 @@ RATE = 48000
 PROTOCOL = "2"
 GREETING = f"ready {PROTOCOL}\n".encode("ascii")
 BDF = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
+
+
+class PairedProfile(NamedTuple):
+    code: int
+    render_id: int
+    adapter: str
+
+
+# Paired inserts are live-only and never enter the fixed mono catalog.
+PAIRED = MappingProxyType({
+    "bx20st": PairedProfile(11, 2181, "bx20_stereo.py"),
+    "eqpst": PairedProfile(12, 2067, "eqp_stereo.py"),
+})
+PAIRED_CODES = MappingProxyType({profile.code: key for key, profile in PAIRED.items()})
 
 
 def need(ok, why):

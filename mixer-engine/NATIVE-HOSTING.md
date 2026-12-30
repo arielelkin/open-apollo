@@ -449,3 +449,28 @@ Require both returns simultaneously quiet for 500 ms at approximately
 Keep both channels unavailable if they fail to settle within ten seconds.
 Drain both before reuse and verify separate wet impulses and tails on
 hardware. Predelay and spring decay remain part of the wet signal.
+
+### Rehearsing a paired Pultec EQP-1A Legacy offline
+
+Use the stereo runtime bundle from the same Pultec mapping as the mono
+version. The two versions share a board ID but have different startup
+recipes. The stereo version requires an aligned pair of Virtual channels.
+
+```bash
+(
+  set -e
+  umask 077
+  python3 -B mixer-engine/tools/build_eqp_stereo.py --key eqpst \
+    --bundle "$WORK/maps-eqp/pultec-eqp-1a-legacy-stereo-runtime-bundle.json" \
+    --sdk "$WIN/Windows/System32/UAD2SDK.dll" --dsp "$WORK/firmware/dsp" \
+    --module-store "$WORK/plugins" --out "$WORK/eqpst"
+  cd mixer-engine
+  OA_TEST_EQPST="$WORK/eqpst" python3 -B -m pytest -q tests/test_eqp_stereo.py
+)
+```
+
+The compiler checks both startups, compares the initial 35 setter
+transactions across pairs, and replays all 4,356 LF Boost, Low Freq and
+HF Boost combinations against each plan. These checks cover staging and
+parameter mapping. Stereo separation, audible response and the DSP load
+still need measurement on a Twin.

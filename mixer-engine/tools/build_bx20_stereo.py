@@ -1,59 +1,25 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Build a private, offline BX 20 stereo Virtual 1/2 and 3/4 rehearsal."""
-from dataclasses import replace
+from functools import partial
 from itertools import islice
 import json
 from pathlib import Path
 import sys
-import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bx20_stereo as stereo
 from tools import build_virtual as v
 from tools import compile_bx20 as bx
-from native_profiled_carrier_provider import StereoProfiledCarrierProvider
-from native_chain_composer import compose, MON_TAP, RECORD_TAP
-from plugin_delay import InputLatency, plan_compensation
-from plugin_twin_mkii import _checked_bundle, _VerifiedInsert
+from tools import build_stereo as paired
 
-PAIRS = ("12", "34")
+PAIRS = paired.PAIRS
+mapped = partial(paired.mapped, latency=974, load=3621)
 
 
-def mapped(path, digest, entry, modules, index):
-    data = _checked_bundle(path, digest, entry, "stereo", 2)
-    desc = data["descriptor"]
-    if (any(desc[k] != [2, 2] for k in ("normalized_io", "host_requested_io", "io"))
-            or desc["configured_input_channels"] != 2 or desc["block_size"] != 32
-            or desc["latency_samples"] != 974 or desc["load_units"] != 3621
-            or not data["profile"]["stereo_channel_request"]):
-        raise ValueError("unexpected BX 20 stereo descriptor")
-    return StereoProfiledCarrierProvider(path, index, data=data, module_store=modules)
-
-
-class Rehearsal(_VerifiedInsert):
-    def __init__(self, publisher, driver, provider, *, render_id, session_valid, record, virtual):
-        if (type(driver) is not v.Transcript or render_id != 2181 or not record or not virtual
-                or provider.channels not in ((14, 15), (16, 17))):
-            raise ValueError("expected an offline BX 20 stereo pair")
-        super().__init__(publisher, driver, provider, composer=compose, max_inserts=1,
-                         start_staged=True, session_valid=session_valid, virtual_inputs=True,
-                         stereo=True, compensation_setting="Long")
-
-    def _compose(self, sources, channels, compensation=None, record_pre=None):
-        latency = self._latency(sources)
-        delay, = plan_compensation("Long", (InputLatency(channels, latency, latency, group=-1),))
-        if delay.overloaded or self._record_pre(channels) or latency != 974:
-            raise ValueError("unexpected BX 20 delay or tap")
-        chain, args, order = super()._compose(sources, channels, delay, False)
-        taps = chain.record_tap_plan(False).observations
-        if (chain.render_ids != (2181,) or args["dsp"] != 1 or chain.needs_staging
-                or taps[0] != (*MON_TAP, (0,)) or taps[1][:2] != (6, 4)
-                or not taps[1][2][0] & RECORD_TAP):
-            raise ValueError("expected one wet BX 20 on DSP 1")
-        strip = (0, 7, (v.carrier.INPUT_CARRIER,))
-        observations = tuple(dict.fromkeys((*chain.observations, *taps, strip)))
-        args["stage"] = True
-        return replace(chain, observations=observations), args, order
+class Rehearsal(paired.Rehearsal):
+    effect_id = 2181
+    latency = 974
+    setting = "Long"
 
 
 def learn(path, store, dsp, pair):
@@ -113,36 +79,11 @@ def compile_plans(first, second):
     right, check = second
     if len(check) != 7 or records[:7] != check:
         raise ValueError("BX 20 paired calibration or first edits differ")
-    starts = [stereo.startup(i, plan["startup.json"]) for i, plan in enumerate((left, right))]
-    # Pair selection is the only permitted difference between cold recipes.
-    if (starts[0][1:] != starts[1][1:] or
-            dict(starts[0][0][1], input_pair=list(stereo.PAIRS[1])) != starts[1][0][1]):
-        raise ValueError("BX 20 startup differs outside pair selection")
-    for pair, files in enumerate((left, right)):
-        calls = starts[pair]
-        bank = bx.compile_records(calls, records, key=stereo.KEY)
-        stereo.load_table(pair, calls, bank)
-        files["controls.bin"] = bank
-        if {name: v.digest(raw) for name, raw in files.items()} != stereo.files(pair, files["startup.json"]):
-            raise ValueError("unexpected BX 20 stereo files")
-    return left, right
+    return paired.replay(stereo, bx.compile_records, left, right, records)
 
 
 def main():
-    args = v.arguments(__doc__, (stereo.KEY,), "out")
-    store, dsp = args.module_store.resolve(), args.dsp.resolve()
-    with tempfile.TemporaryDirectory() as work:
-        path = Path(work) / args.bundle.name
-        path.write_bytes(args.bundle.read_bytes())
-        plans = compile_plans(learn(path, store, dsp, 0), learn(path, store, dsp, 1))
-    args.out.mkdir(mode=0o700)
-    for name, files in zip(PAIRS, plans):
-        target = args.out / name
-        target.mkdir(mode=0o700)
-        for file, data in files.items():
-            with (target / file).open("xb") as handle:
-                handle.write(data)
-        print(stereo.KEY, name, v.digest(files["startup.json"]), v.digest(files["controls.bin"]))
+    paired.build(stereo, __doc__, learn, compile_plans)
 
 
 if __name__ == "__main__":

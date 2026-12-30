@@ -108,11 +108,18 @@ def test_single_live_binding(rig):
             operation()
 
 
-def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False):
+def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False, pair=None):
     """Run the actual owner and its sequenced socket against the offline mapper."""
     from tools.build_1176 import Transcript
     from vst3_1176 import ControlPort
     memory = Transcript()
+    options = dict(streaming=streaming)
+    if pair is not None:
+        options.update(capacity=4, lane=2 * pair, peers=lambda: (0, 0))
+        profile = d.paired_profile(key).PROFILES[pair]
+    else:
+        profile = profiles.PROFILES[key]
+    live_ops = 15 if pair is not None else 12
     monkeypatch.setattr(d, "ControlPort", ControlPort)
     rig.driver.service.side_effect = memory.service
 
@@ -125,7 +132,7 @@ def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False):
         return run
 
     rig.driver.create.side_effect = operation(memory.create, 12 if streaming else 268)
-    rig.driver.start.side_effect = operation(memory.start, 12)
+    rig.driver.start.side_effect = operation(memory.start, live_ops)
     rig.driver.destroy.side_effect = operation(memory.destroy, 3 if streaming else 0)
     if streaming:
         def staged_service(instance, **kwargs):
@@ -135,22 +142,23 @@ def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False):
             return result
         rig.driver.service.side_effect = staged_service
     # A legacy-only license must not satisfy another family.
-    assert not d.Host(42, bundle, streaming=streaming).start()
+    assert not d.Host(42, bundle, **options).start()
     rig.driver.create.assert_not_called()
-    profile = profiles.PROFILES[key]
     rig.words[profile.render_id - d.plugin_license.BOARD_BASE] = 0x81000000
-    host = d.Host(42, bundle, streaming=streaming)
+    host = d.Host(42, bundle, **options)
     assert host.start()
     assert rig.driver.create.call_args.kwargs["render_id"] == profile.render_id
     assert host.uploads == len(bundle.modules)
-    rig.ops = 12 if streaming else 8
+    if pair is not None:
+        assert rig.driver.create.call_args.kwargs["input_pair"] == [24 + 2 * pair, 25 + 2 * pair]
+    rig.ops = live_ops if streaming else 8
     owner, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     with owner, client:
         host.live(owner)
         values = list(host._controls.values)
         values[0] = 0 if values[0] else (1 if key == "bx20" else 32768)
         edits = 1
-        if key == "eqp":
+        if key in ("eqp", "eqpst"):
             # A combined automation target takes three confirmed setter calls.
             values[1:3] = [1, 16384]
             edits = 3
@@ -162,7 +170,7 @@ def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False):
         assert host._controls.values == tuple(values)
         assert host.tx == rig.driver.service.call_count + 4 + host.uploads
         assert host.writes > profiles.write_count(memory.calls[0][1]["commands"])
-    rig.ops = 12 if streaming else 4
+    rig.ops = live_ops if streaming else 4
     host.destroy(running=streaming)
     assert (host.bound, host.queries, host.inserts, host.edits) == (True, 2, 1, edits)
     assert memory.instance is None
@@ -197,6 +205,25 @@ def test_generated_named_lease(key, rig, monkeypatch, tmp_path, streaming):
     for name in profiles.files(key, (origin / "startup.json").read_bytes()):
         (stage / name).write_bytes((origin / name).read_bytes())
     _named_lease(rig, monkeypatch, key, d.load_bundle(stage, key=key), streaming=streaming)
+
+
+@pytest.mark.parametrize("lane, capacity", [(0, 1), (0, 2), (1, 4), (3, 4)])
+def test_eqp_pair_requires_aligned_four_lane_owner(rig, lane, capacity):
+    bundle = d.Bundle(b"", b"", b"", {}, "eqpst")
+    with pytest.raises(ValueError, match="aligned four-lane"):
+        d.Host(42, bundle, streaming=True, lane=lane, capacity=capacity,
+               peers=(lambda: (0, 0)) if capacity > 1 else None)
+    rig.driver.create.assert_not_called()
+
+
+@pytest.mark.skipif("OA_TEST_EQPST" not in os.environ, reason="optional local stereo data")
+@pytest.mark.parametrize("pair", (0, 1))
+def test_eqp_pair_lease(pair, rig, monkeypatch):
+    folder = Path(os.environ["OA_TEST_EQPST"]) / ("12", "34")[pair]
+    bundle = d.load_bundle(folder, key="eqpst", pair=pair)
+    with pytest.raises(ValueError, match="digest mismatch"):
+        d.Host(42, bundle, streaming=True, lane=2 * (1 - pair), capacity=4, peers=lambda: (0, 0))
+    _named_lease(rig, monkeypatch, "eqpst", bundle, streaming=True, pair=pair)
 
 
 def test_admitted_family_codes_match_the_published_processor():

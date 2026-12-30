@@ -71,7 +71,7 @@ def test_reject_mono_configuration(monkeypatch, field):
         data["profile"][field] = False
     else:
         desc[field] = 1 if field == "configured_input_channels" else [1, 1]
-    monkeypatch.setattr(build, "_checked_bundle", lambda *args: data)
+    monkeypatch.setattr(build.paired, "_checked_bundle", lambda *args: data)
     with pytest.raises(ValueError, match="stereo descriptor"):
         build.mapped(None, None, None, None, 14)
 

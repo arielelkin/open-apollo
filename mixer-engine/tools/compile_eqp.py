@@ -35,7 +35,7 @@ def sweep():
 
 def capture(provider, state, driver, tx, confirm):
     def positions():
-        return tuple(round(state.get_value(f"{v.VIRTUAL_SLOT}/parameters/{i}/NormalizedValue") * top)
+        return tuple(round(state.get_value(f"{provider.slot}/parameters/{i}/NormalizedValue") * top)
                      for i, top in enumerate(provider.maxima))
 
     before = positions()
@@ -46,14 +46,14 @@ def capture(provider, state, driver, tx, confirm):
             continue
         driver.calls.clear()
         field = f"parameters/{ordinal}/NormalizedValue"
-        confirm(tx.control(v.VIRTUAL_SLOT, field, raw / provider.maxima[ordinal]))
+        confirm(tx.control(provider.slot, field, raw / provider.maxima[ordinal]))
         after = positions()
         v.check_change("eqp", before, after, ordinal, raw)
         yield tuple(after[j] for j in ORDINALS) + (0, 0), driver.calls.copy()
         before = after
 
 
-def compile_records(startup, records):
+def compile_records(startup, records, *, key="eqp"):
     cells = [None] * table._COUNT
     trajectory = []
     for values, calls in records:
@@ -72,7 +72,7 @@ def compile_records(startup, records):
         raise ValueError("incomplete EQP sweep or missing restore")
     raw = table._HEADER.pack(table._MAGIC, table._startup_hash(startup))
     raw += b"".join(table._CELL.pack(*cell) for cell in cells)
-    replay = table.load_table(raw, v.digest(raw), key="eqp", startup=startup)
+    replay = table.load_table(raw, v.digest(raw), key=key, startup=startup)
     for n, expected in enumerate(trajectory, 1):
         edit = replay.plan(expected.values)
         if edit != expected:

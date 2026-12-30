@@ -260,6 +260,7 @@ class Session(Offline):
             "mkii_relay_profile": self.relay_profile,
             "mkii_desktop_insert": "1", "mkii_live_insert": "1", "mkii_live_lanes": "2",
             "mkii_live_four": "1", "mkii_live_direct": "1",
+            "mkii_eqpst": getattr(self, "eqp_marker", ""),
             "mkii_bx20st": getattr(self, "stereo_marker", ""),
         }[field]
 
@@ -357,9 +358,25 @@ class Session(Offline):
         with self.assertRaisesRegex(RuntimeError, "requires live inserts"):
             self.device.request("prepare-bx20st")
         self.device.request("prepare-live")
-        self.assertTrue(self.device.insert.bx20st)
+        self.assertEqual(self.device.insert.paired, {"bx20st"})
         self.stereo_marker = ""
         with self.assertRaisesRegex(RuntimeError, "four-lane inserts require"):
+            self.device.request("load")
+        self.assertFalse(worker.MOD.exists())
+
+    def test_eqp_pair_requires_additional_driver_support_at_load(self):
+        self.module_params.update(profile.INSERT, ("mkii_classic", "mkii_live_insert", "mkii_live_lanes"))
+        self.relay_profile = self.stereo_marker = self.eqp_marker = "1"
+        for name in ("desktop-1176", "preamp-relays", "desktop-live", "desktop-live-4", "desktop-eqpst"):
+            marker = worker.ROOT / name
+            marker.write_text(worker.digest(worker.MODULE))
+            marker.chmod(0o600)
+        with self.assertRaisesRegex(RuntimeError, "requires live inserts"):
+            self.device.request("prepare-eqpst")
+        self.device.request("prepare-live")
+        self.assertEqual(self.device.insert.paired, {"eqpst"})
+        self.eqp_marker = ""
+        with self.assertRaisesRegex(RuntimeError, "mkii_eqpst=1"):
             self.device.request("load")
         self.assertFalse(worker.MOD.exists())
 
@@ -373,7 +390,7 @@ class Session(Offline):
             marker.chmod(0o600)
         self.stereo_marker = "1"
         self.device.request("prepare-live")
-        self.assertFalse(self.device.insert.bx20st)
+        self.assertFalse(self.device.insert.paired)
         self.assertEqual(self.device.params["input_strips_virtual"], 15)
         self.assertEqual(self.device.params["mkii_live_lanes"], 4)
         self.assertEqual(self.device.params["mkii_live_direct"], "Y")
@@ -481,6 +498,30 @@ class Session(Offline):
         self.assertFalse(folder.exists())
         saved.rename(folder)
         insert.clear_resources()
+        self.assertFalse(folder.exists())
+
+    def test_staged_eqp_recovery_matches_the_installed_pair(self):
+        modules = {sha256(bytes([i])).hexdigest(): bytes([i]) for i in range(7)}
+        folder = worker.FW.parent / "universal-audio"
+        self.use(patch.multiple(insert, FW=worker.FW, ROOT=worker.ROOT, check_conflicts=Mock(), trusted=Mock()))
+        self.use(patch.object(trusted, "trusted"))
+        (worker.ROOT / "desktop_classics.py").touch()
+        (worker.ROOT / "desktop-eqpst").touch()
+        pair = worker.ROOT / "classic-eqpst" / "12"
+        pair.mkdir(parents=True)
+        (pair / "startup.json").write_bytes(b"eqp")
+        adapter = Mock()
+        adapter.files.return_value = {pin + ".bill": pin for pin in modules}
+        catalog = Mock(return_value=adapter)
+        self.use(patch.dict(sys.modules, desktop_1176=SimpleNamespace(MODULES=(), paired_profile=catalog),
+                            desktop_classics=SimpleNamespace(PROFILES={}, files=Mock())))
+        saved = self.base / "copy"
+        with insert.resources(modules):
+            shutil.copytree(folder, saved)
+        saved.rename(folder)
+        insert.clear_resources()
+        catalog.assert_called_once_with("eqpst")
+        adapter.files.assert_called_once_with(0, b"eqp")
         self.assertFalse(folder.exists())
 
     def test_dependencies_precede_final_endpoint_check_and_lease(self):
@@ -1048,7 +1089,8 @@ class LiveInserts(Offline):
         def host(fd, bundle, *, streaming, lane=0, peers=None, capacity=1):
             self.assertTrue(streaming)
             result = Mock(lane=lane, peers=peers, code=bundle.code, key=bundle.key, bound=False, queries=0, inserts=0,
-                          handle=len(self.hosts)+1, polls=0, edits=0, render_id=2130,
+                          handle=len(self.hosts)+1, polls=0, edits=0,
+                          render_id=getattr(bundle, "render_id", 2130),
                           uploads=10, fills=14, tx=59, writes=28)
 
             def authorize():
@@ -1311,18 +1353,60 @@ class LiveInserts(Offline):
 
     def paired(self, lanes=4):
         self.multi(lanes)
-        self.profiles["bx20st"] = SimpleNamespace(code=11, key="bx20st", modules={"spring": None}, allowed=True)
+        self.profiles["eqpst"] = SimpleNamespace(code=12, key="eqpst", render_id=2067,
+                                                      modules={"eq": None}, allowed=True)
+        self.profiles["bx20st"] = SimpleNamespace(code=11, key="bx20st", render_id=2181,
+                                                       modules={"spring": None}, allowed=True)
         self.lease.load_bundle.side_effect = lambda key, **kwargs: self.profiles[key]
 
     def start_pair(self, lane, seq):
         code = lane << 16 | 11
         port = self.exchange(insert.LOAD, seq, code=code)
         self.lease.load_bundle.assert_called_with("bx20st", pair=lane // 2)
-        self.hosts[-1].render_id = 2181
         self.peer.send(insert.FRAME.pack(insert.ACTIVATE, seq, code))
         self.lease.packet()
         self.assertEqual(port.recv(2), b"W")
         return port
+
+    def test_two_eqp_pairs_share_modules_until_last_release(self):
+        self.paired()
+        for seq, lane in ((1, 2), (2, 0)):
+            code = lane << 16 | 12
+            self.exchange(insert.LOAD, seq, code=code)
+            self.lease.load_bundle.assert_called_with("eqpst", pair=lane // 2)
+            self.exchange(insert.ACTIVATE, seq, code=code)
+        self.exchange(insert.RELEASE, 1, code=2 << 16 | 12)
+        self.assertEqual(self.lease.active_key(), "eqpst")
+        self.lease.retire(started=True)
+        counts = self.lease.counts()
+        self.assertIn("retired on DSP input 24", counts.marker())
+        self.assertEqual([(i.shared_uploads, i.shared_releases) for i in counts.previous],
+                         [(0, 1), (1, 0)])
+
+    def test_eqp_and_spring_share_four_lanes_with_independent_activation(self):
+        self.paired()
+        self.exchange(insert.LOAD, 1, code=1 << 16 | 12, status=1)
+        self.owner.live_title.assert_not_called()
+        self.exchange(insert.LOAD, 2, code=12)
+        self.lease.load_bundle.assert_called_with("eqpst", pair=0)
+        self.exchange(insert.ACTIVATE, 2, code=12)
+        self.assertIsNone(self.lease.wet_slot)
+        for seq, code in enumerate((0, 1 << 16, 11, 12), 3):
+            self.exchange(insert.LOAD, seq, code=code, status=1)
+        port = self.start_pair(2, 7)
+        port.send(b"Q")
+        self.lease.wet_reply([self.lease.slots[2].control])
+        self.assertEqual(self.peer.recv(13), insert.FRAME.pack(insert.ACTIVATE | insert.REPLY, 7, 0))
+        self.assertEqual(self.lease.active_key(), "eqpst,bx20st")
+        self.assertEqual([h.peers() for h in self.hosts], [(1, 2), (1, 2)])
+        self.exchange(insert.RELEASE, 2, code=12)
+        self.assertEqual(self.hosts[-1].peers(), (0, 0))
+        self.exchange(insert.RELEASE, 7, code=2 << 16 | 11)
+        counts = self.lease.counts()
+        self.assertIn("retired on DSP input 26", counts.marker())
+        wrong = counts.previous[0]._replace(charge=counts.previous[1].charge)
+        with self.assertRaisesRegex(RuntimeError, "invalid stereo placement"):
+            counts._replace(previous=(wrong, counts.previous[1])).marker()
 
     def test_pair_conflicts_are_clean_and_release_both_channels(self):
         self.paired()
@@ -1372,6 +1456,7 @@ class LiveInserts(Offline):
     def test_pair_declined_on_dual_profile(self):
         self.paired(2)
         self.exchange(insert.LOAD, 1, code=11, status=1)
+        self.exchange(insert.LOAD, 2, code=12, status=1)
         self.owner.live_title.assert_not_called()
 
     def test_pool_exhaustion_in_any_arrival_order_never_reaches_device(self):

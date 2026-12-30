@@ -3,6 +3,7 @@
 import errno
 import fcntl
 import hashlib
+from importlib import import_module
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,12 +49,19 @@ class Bundle:
     key: str = "1176"
 
 
+# Import only the paired adapters explicitly installed with the service.
+PAIRED_MODULES = {"bx20st": "bx20_stereo", "eqpst": "eqp_stereo"}
+
+
+def paired_profile(key):
+    return import_module(PAIRED_MODULES[key])
+
+
 def load_bundle(directory, *, key="1176", pair=None):
     """Read the fixed files from the service's already trusted directory."""
     directory = Path(directory)
-    if key == "bx20st":
-        import bx20_stereo
-        pins = bx20_stereo.files(pair, _regular(directory / "startup.json"))
+    if key in PAIRED_MODULES:
+        pins = paired_profile(key).files(pair, _regular(directory / "startup.json"))
     elif pair is not None:
         raise ValueError("unexpected mono pair")
     elif key == "1176":
@@ -109,6 +117,7 @@ class Host:
         self.queries = self.inserts = self.edits = self.polls = 0
         self.bound = False
         self.key = bundle.key
+        self.paired = self.key in PAIRED_MODULES
         self.code, self.render_id = 0, 2054
         if self.key == "1176":
             self._calls = json.loads(checked("startup.json", bundle.startup))
@@ -116,18 +125,15 @@ class Host:
             self._table = load_table(bundle.table, FILES["legacy1176.bin"])
         else:
             import desktop_classics
-            if self.key == "bx20st":
-                import bx20_stereo
+            if self.paired:
                 if capacity != 4 or lane not in (0, 2):
-                    raise ValueError("paired BX 20 requires aligned four-lane transport")
-                pair = lane // 2
-                profile = bx20_stereo.PROFILES[pair]
-                self._calls = bx20_stereo.startup(pair, bundle.startup)
-                self._table = bx20_stereo.load_table(pair, self._calls, bundle.table)
+                    raise ValueError("paired insert requires aligned four-lane transport")
+                catalog, index = paired_profile(self.key), lane // 2
             else:
-                profile = desktop_classics.PROFILES[self.key]
-                self._calls = desktop_classics.startup(self.key, bundle.startup)
-                self._table = desktop_classics.load_table(self.key, self._calls, bundle.table)
+                catalog, index = desktop_classics, self.key
+            profile = catalog.PROFILES[index]
+            self._calls = catalog.startup(index, bundle.startup)
+            self._table = catalog.load_table(index, self._calls, bundle.table)
             self.code, self.render_id = profile.code, profile.render_id
             recipe = self._calls[0][1]
             self.uploads = len(recipe["resources"]) - 5
@@ -138,7 +144,7 @@ class Host:
             self.writes = desktop_classics.write_count(recipe["commands"])
         if peers is not None:
             recipe = self._calls[0][1]
-            route = [24 + lane, 25 + lane] if self.key == "bx20st" else [24, 32]
+            route = [24 + lane, 25 + lane] if self.paired else [24, 32]
             if (self.key == "bx20" or recipe["input_pair"] != route
                     or set(recipe["resources"][5:]) != set(bundle.modules)
                     or len(recipe["resources"]) != len(bundle.modules) + 5):
@@ -164,7 +170,7 @@ class Host:
         count, occupied = self.peers() if self.peers is not None else (0, 0)
         if present:
             count += 1
-            occupied += 2 if self.key == "bx20st" else 1
+            occupied += 2 if self.paired else 1
         if staged is not None:
             operations = staged
         elif stopped:
@@ -208,7 +214,7 @@ class Host:
         self._occupancy(False)
         (_, recipe), *steps = self._calls
         # Override only SYNCH, after validating the original pinned transcript.
-        if self.lane and self.key != "bx20st":
+        if self.lane and not self.paired:
             recipe = dict(recipe, input_pair=(24 + self.lane, 32))
         # The kernel independently queries the board again during CREATE.
         try:

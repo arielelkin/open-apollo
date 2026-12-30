@@ -13,7 +13,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from twin_service.profile import FW, HOLD, MOD, MODULE, PINS, PROTOCOL, ROOT, RULE, SOCKET, need
+from twin_service.profile import FW, HOLD, MOD, MODULE, PAIRED, PINS, PROTOCOL, ROOT, RULE, SOCKET, need
 from twin_service.trusted import (
     check_conflicts, check_module, check_tools, clear_staging, locked, run, trusted,
 )
@@ -62,10 +62,11 @@ def insert_assets():
 
 def classic_path(value):
     """Allow explicit stereo KEY=PATH and the established named directories."""
-    if value.startswith("bx20st="):
-        path = Path(value.partition("=")[2])
-        if path.name != "bx20st":
-            raise argparse.ArgumentTypeError("expected a directory named bx20st")
+    key, sep, folder = value.partition("=")
+    if sep and key in PAIRED:
+        path = Path(folder)
+        if path.name != key:
+            raise argparse.ArgumentTypeError(f"expected a directory named {key}")
         return path
     return Path(value)
 
@@ -76,9 +77,9 @@ def classic_assets(folder, *, pair=None):
     try:
         import desktop_classics
         key = folder.name.removeprefix("classic-")
-        if key == "bx20st" and pair in (0, 1):
-            import bx20_stereo
-            return bx20_stereo.files(pair, read_file(folder / ("12", "34")[pair] / "startup.json"))
+        if key in PAIRED and pair in (0, 1):
+            from desktop_1176 import paired_profile
+            return paired_profile(key).files(pair, read_file(folder / ("12", "34")[pair] / "startup.json"))
         need(key in desktop_classics.PROFILES, "unsupported insert profile")
         return desktop_classics.files(key, read_file(folder / "startup.json"))
     finally:
@@ -124,18 +125,18 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
             key = folder.name
             need(not key.startswith("classic-") and ROOT / ("desktop-" + key) not in files,
                  "use one directory named for each class")
-            if key == "bx20st":
-                need(live_inserts and live_lanes == 4, "bx20st requires --live-inserts --live-lanes 4")
+            if key in PAIRED:
+                need(live_inserts and live_lanes == 4, f"{key} requires --live-inserts --live-lanes 4")
                 need(not folder.is_symlink() and {p.name for p in folder.iterdir()} == {"12", "34"}
                      and all(not p.is_symlink() and p.is_dir() for p in folder.iterdir()),
-                     "expected both BX 20 pair directories")
-                name = "bx20_stereo.py"
+                     f"expected both {key} pair directories")
+                name = PAIRED[key].adapter
                 files[ROOT / name] = (read_file(HERE.parents[1] / "mixer-engine" / name), 0o644)
                 groups = [(leaf, classic_assets(folder, pair=i)) for i, leaf in enumerate(("12", "34"))]
                 # Crash cleanup identifies the staged modules from pair 12.
                 first, second = ({n: pin for n, pin in assets.items() if n.endswith(".bill")}
                                  for _, assets in groups)
-                need(first == second and len(first) == 7, "unexpected BX 20 pair modules")
+                need(first == second and len(first) == 7, f"unexpected {key} pair modules")
             else:
                 groups = [("", classic_assets(folder))]
             for leaf, assets in groups:
@@ -213,8 +214,9 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
         if legacy1176 is not None:
             directories.append(ROOT / "legacy1176")
         directories.extend(ROOT / ("classic-" + folder.name) for folder in classics)
-        if ROOT / "desktop-bx20st" in files:
-            directories.extend(ROOT / "classic-bx20st" / leaf for leaf in ("12", "34"))
+        paired = {key for key in PAIRED if ROOT / ("desktop-" + key) in files}
+        for key in sorted(paired):
+            directories.extend(ROOT / ("classic-" + key) / leaf for leaf in ("12", "34"))
         for directory in directories:
             dest = at(directory)
             dest.mkdir()
@@ -233,7 +235,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
                              allow_preamp_relays=allow_preamp_relays, insert=legacy1176 is not None,
                              classics=bool(classics), live_inserts=live_inserts,
                              live_lanes=live_lanes, live_direct=live_direct,
-                             bx20st=ROOT / "desktop-bx20st" in files)
+                             paired=paired)
             if stage is None:
                 trusted(dest)
     except BaseException:
@@ -299,9 +301,9 @@ def installed_files(uid):
             trusted(folder, directory=True)
             key = folder.name.removeprefix("classic-")
             expected[ROOT].update(CLASSIC_HOST, (folder.name, "desktop-" + key))
-            if key == "bx20st":
-                need("desktop-live-4" in expected[ROOT], "missing BX 20 four-lane installation")
-                expected[ROOT].add("bx20_stereo.py")
+            if key in PAIRED:
+                need("desktop-live-4" in expected[ROOT], f"missing {key} four-lane installation")
+                expected[ROOT].add(PAIRED[key].adapter)
                 expected[folder] = {"12", "34"}
                 for pair, leaf in enumerate(("12", "34")):
                     trusted(folder / leaf, directory=True)
@@ -322,7 +324,7 @@ def installed_files(uid):
             files[path] = path.lstat()
             need(files[path].st_nlink == 1, f"unsafe file {path}")
     need((ROOT / "uid").read_text() == str(uid), "different service owner")
-    for name in AUTHORIZATIONS:
+    for name in (*AUTHORIZATIONS, *("desktop-" + key for key in PAIRED)):
         if name in expected[ROOT]:
             need((ROOT / name).read_bytes() == (ROOT / "ua_apollo.ko.sha256").read_bytes(),
                  f"changed {name} authorization")

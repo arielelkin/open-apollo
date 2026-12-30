@@ -326,6 +326,17 @@ when only mono effects are installed. The service checks both markers before loa
 the module, checks the selected pair's data and requires a fresh board
 grant. The mono BX 20 profile remains separate.
 
+For **paired Pultec EQP-1A Legacy**, use
+`--live-inserts --live-lanes 4 --classic eqpst="$WORK/eqpst"`.
+The installer and service additionally require `mkii_eqpst=1` for this
+profile. The private directory must contain both `12` and `34` with
+their respective pinned startup and control data. Class 12 takes one
+handle on Virtual 1/2 or 3/4 (lane index 0 or 2). The service checks a
+fresh grant for render ID 2067 and confirms both channels before accepting
+LF Boost, Low Freq and HF Boost edits over one control socket. ACTIVATE
+completes after readback. The wet-return exchange below applies only to
+BX 20.
+
 One class 11 instance occupies Virtual 1/2 or 3/4. Use lane index 0 or 2
 respectively for its single lifecycle request and control socket. The
 owner confirms the stereo matrix and prepares dry calibration on both

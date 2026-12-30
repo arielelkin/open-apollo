@@ -115,7 +115,7 @@ def check_tools():
 
 def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_preamp_relays=False,
                  insert=False, classics=False, live_inserts=False, live_lanes=1, live_direct=False,
-                 bx20st=False):
+                 paired=()):
     """Return dependencies and preamp settings, using None for unsupported options."""
     def info(field):
         return run("/usr/sbin/modinfo", "-F", field, path).strip()
@@ -150,9 +150,11 @@ def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_
              "unsupported dual insert driver")
     # Four-lane EDQUOT recovery depends on the paired driver revision
     # even when the installed catalog contains only mono effects.
-    if live_lanes == 4 or bx20st:
+    if live_lanes == 4 or paired:
         need(live_lanes == 4 and info("mkii_bx20st") == "1",
              "four-lane inserts require a driver with mkii_bx20st=1")
+    if "eqpst" in paired:
+        need(info("mkii_eqpst") == "1", "eqpst requires a driver with mkii_eqpst=1")
     if classics or live_inserts:
         need(insert and "mkii_classic" in names, "missing additional Virtual 1 driver profiles")
     depends = info("depends")

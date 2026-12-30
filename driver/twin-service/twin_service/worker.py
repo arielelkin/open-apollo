@@ -14,7 +14,7 @@ import time
 
 from . import validation
 from .profile import (
-    BDF, DRIVER, FW, GREETING, HOLD, MOD, MODULE, PINS, RATE, ROOT, RULE,
+    BDF, DRIVER, FW, GREETING, HOLD, MOD, MODULE, PAIRED, PINS, RATE, ROOT, RULE,
     absent, arrival, check_endpoint, discover, isolation_rules, need, parameters,
 )
 from .trusted import (
@@ -133,7 +133,9 @@ class Device:
         live_inserts = bool(insert and self.insert.dynamic)
         live_direct = live_inserts and authorized(ROOT / "desktop-live-direct", "live direct", module_digest)
         if live_inserts:
-            self.insert.bx20st = authorized(ROOT / "desktop-bx20st", "stereo BX 20", module_digest)
+            self.insert.paired = frozenset(
+                key for key in PAIRED
+                if authorized(ROOT / ("desktop-" + key), key, module_digest))
             need(installed_lanes(module_digest) == self.insert.lanes, "changed live lane count")
             need(authorized(ROOT / "desktop-1176", "desktop insert", module_digest),
                  "missing base insert installation")
@@ -146,7 +148,7 @@ class Device:
                                                  classics=bool(insert and self.insert.code),
                                                  live_inserts=live_inserts, live_direct=live_direct,
                                                  live_lanes=self.insert.lanes if live_inserts else 1,
-                                                 bx20st=live_inserts and self.insert.bx20st)
+                                                 paired=self.insert.paired if live_inserts else ())
         params = parameters(self.dev.name, mic_gain=gain, preamp_edits=edits,
                             preamp_relays=allow_relays, insert=insert)
         if live_inserts:
@@ -367,7 +369,7 @@ class Device:
             self.active_seat()
         except (OSError, RuntimeError, UnicodeError):
             return False
-        if key == "bx20st" and not self.insert.bx20st:
+        if key in PAIRED and key not in self.insert.paired:
             return False
         return authorized(ROOT / ("desktop-" + key), "desktop insert", self.relay_module_digest)
 
@@ -616,7 +618,7 @@ class Device:
 
         if self.phase == "new" and re.fullmatch("prepare-[a-z0-9]{1,12}", op):
             key = op.removeprefix("prepare-")
-            need(key != "bx20st", "stereo BX 20 requires live inserts")
+            need(key not in PAIRED, "stereo insert requires live inserts")
             need(authorized(ROOT / ("desktop-" + key), "desktop insert"), "insert not installed")
             from .insert import InsertLease, LiveInsertLease
             if key == "live":
