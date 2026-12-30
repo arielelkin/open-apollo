@@ -23,7 +23,7 @@ class Insert {
         float raw, dry;
         float wet;
     };
-    std::array<Frame, delay> history{};
+    std::array<std::array<Frame, 2>, delay> history{};
     Block sending{}, returned{};
     ControlPoint current{1, {}};
     // The host can suspend the DSP clock mid-stream. Keep the dry
@@ -144,8 +144,15 @@ public:
     }
     Status state() const { return dynamic && status == presetMiss ? settlingDSP : status; }
     float sample(float x, const Levels& levels) {
-        if (!std::isfinite(x))
-            x = 0;
+        return process<1>({x}, levels)[0];
+    }
+    std::array<float, 2> sample(float left, float right, const Levels& levels) {
+        return process<2>({left, right}, levels);
+    }
+
+private:
+    template<size_t N>
+    std::array<float, N> process(std::array<float, N> samples, const Levels& levels) {
         const auto i = frame % quantum;
         if (link && !i && status != presetMiss) {
             sending.controls = current;
@@ -163,35 +170,43 @@ public:
         }
         auto& pending = history[dryFrame % delay];
         const bool active = link && status != presetMiss;
-        const float dry = dryFrame < delay ? 0.f : pending.dry;
-        const float raw = dryFrame < delay ? 0.f : pending.raw;
-        float y = dry + (active && frame >= delay ? pending.wet * returned.audio[i] : 0.f);
-        // Keep the original dry timeline through admission and a late
-        // initial preset. Once wet, a fault removes only the wet portion.
-        // Never jump to an untrimmed source after losing a quiet effect.
-        // This is per processor. A host may deactivate and reattach it
-        // automatically, without the user choosing a louder dry signal.
-        if (dynamic && !hadWet &&
+        const float mix = levels.bypass ? 0.f : levels.mix;
+        // A mono insert passes raw audio until its first wet return.
+        // On a stereo FX bus the dry path already exists upstream.
+        // Respect Mix throughout admission and fade in only the wet leg.
+        const bool passRaw = N == 1 && dynamic && !hadWet &&
             (status == loadingDSP || status == busyDSP || status == deniedDSP ||
              status == filling || status == presetMiss || status == faultDSP ||
-             status == interrupted || status == oversized))
-            y = raw;
-        else if (dynamic && status == live && firstWet && pending.wet != 0.f)
-            y = raw + (y - raw) * (float(i + 1) / quantum);
-        const float mix = levels.bypass ? 0.f : levels.mix;
-        pending = {x, x * (1.f - mix), levels.receive * mix};
-        if (active) {
-            sending.audio[i] = std::clamp(x * levels.send, -1.f, 1.f);
-            if (i == quantum - 1) {
-                sending.run = run;
-                sending.index = uint32_t(frame / quantum);
-                if (!link->send.push(sending))
-                    fail();
+             status == interrupted || status == oversized);
+        for (size_t side = 0; side < N; ++side) {
+            auto& past = pending[side];
+            const float x = std::isfinite(samples[side]) ? samples[side] : 0.f;
+            const float dry = dryFrame < delay ? 0.f : past.dry;
+            const float raw = dryFrame < delay ? 0.f : past.raw;
+            float y = dry;
+            if (active) {
+                (side ? sending.right : sending.audio)[i] = std::clamp(x * levels.send, -1.f, 1.f);
+                if (frame >= delay)
+                    y += past.wet * (side ? returned.right : returned.audio)[i];
             }
+            if (passRaw)
+                y = raw;
+            else if (dynamic && status == live && firstWet && past.wet != 0.f) {
+                const float from = N == 1 ? raw : dry;
+                y = from + (y - from) * (float(i + 1) / quantum);
+            }
+            past = {x, x * (1.f - mix), levels.receive * mix};
+            samples[side] = std::isfinite(y) ? y : 0.f;
+        }
+        if (active && i == quantum - 1) {
+            sending.run = run;
+            sending.index = uint32_t(frame / quantum);
+            if (!link->send.push(sending))
+                fail();
         }
         ++frame;
         ++dryFrame;
-        return std::isfinite(y) ? y : 0.f;
+        return samples;
     }
 };
 } // namespace oa

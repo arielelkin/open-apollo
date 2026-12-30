@@ -6,7 +6,7 @@
 
 namespace oa {
 
-// Reuse the desktop bridge, the calibrated mono Route and the existing
+// Reuse the desktop bridge, the calibrated Route and the existing
 // preset/meter protocol. The broker owns all connection setup and teardown.
 class LiveSession : private DesktopBridge {
     const unsigned lanes;
@@ -58,39 +58,56 @@ class LiveSession : private DesktopBridge {
             // Every new chain gets a full maximum-lag span of zero send
             // before marker frame zero. Only the initial plain strip runs
             // behind the closed desktop gate and can check MON for leaks.
-            if (phase == LiveSlot::probe && frame < Calibration::maxLag) {
+            const bool probe = phase == LiveSlot::probe;
+            const bool pair = probe && slot.title->stereo;
+            const unsigned lead = probe ? Calibration::maxLag : 0u;
+            const unsigned span = lead + Calibration::frames;
+            const unsigned side = frame / span;
+            const unsigned position = frame % span;
+            if (position < lead) {
                 frame += quantum;
                 return;
             }
-            unsigned offset = frame - (phase == LiveSlot::probe ? Calibration::maxLag : 0u);
+            // Probe one side at a time with the effect dry. Each probe
+            // checks leakage onto its sibling as well as other returns.
+            auto& detector = slots[lane + side].calibration;
             for (unsigned i = 0; i < quantum; ++i) {
                 const auto* sample = capture + i * INPUTS;
-                mono[i] = slot.calibration.sample(offset + i, sample);
+                mono[side * quantum + i] = detector.sample(position - lead + i, sample);
             }
             frame += quantum;
-            if (offset + quantum == Calibration::frames)
+            if (frame == (pair ? 2 : 1) * span)
                 slot.complete(phase, LiveSlot::captured);
             return;
         }
         if (phase != LiveSlot::quiet && phase != LiveSlot::play && phase != LiveSlot::drain)
             return;
-        Samples in{}, out{};
-        for (unsigned i = 0; i < quantum; ++i)
+        const bool pair = slot.title->stereo;
+        Samples in{}, out{}, rightIn{}, rightOut{};
+        for (unsigned i = 0; i < quantum; ++i) {
             in[i] = floating(capture[i * INPUTS + 4 + lane]);
+            if (pair)
+                rightIn[i] = floating(capture[i * INPUTS + 5 + lane]);
+        }
         if (phase == LiveSlot::play) {
             if (begin) {
-                route.emplace(slot.lag, !slot.title->spring);
+                // Include the full 250 ms BX 20 predelay before interpreting
+                // digital silence as a stopped host. Never advance an echo
+                // to compensate for a missing host callback.
+                route.emplace(slot.lag, pair || !slot.title->spring,
+                              slot.title->spring ? rate / 4 : 0u);
                 control = ControlPort(slot.edits, *slot.title);
                 slot.client->controls.enabled.store(1);
                 auto loading = Admission::loading;
                 slot.client->admission.compare_exchange_strong(loading, Admission::ready);
             }
-            const auto result = route->cycle(*slot.client, in, out);
+            const auto result = route->cycle(*slot.client, in, out,
+                                             pair ? &rightIn : nullptr, pair ? &rightOut : nullptr);
             report.drained += result == Route::drained;
             report.late += result == Route::presetLate;
             report.invalid += result == Route::badQueue;
             report.peakPpm = std::max(report.peakPpm, std::abs(route->ppm()));
-            if (result == Route::exchanged && !slot.title->spring) {
+            if (result == Route::exchanged && (pair || !slot.title->spring)) {
                 report.lastLead = route->sendBlocks();
                 if (!report.minLead || report.lastLead < report.minLead)
                     report.minLead = report.lastLead;
@@ -102,8 +119,11 @@ class LiveSession : private DesktopBridge {
                 fail();
                 return;
             }
-            for (unsigned i = 0; i < quantum; ++i)
+            for (unsigned i = 0; i < quantum; ++i) {
                 mono[i] = fixed(out[i], &report.clipped);
+                if (pair)
+                    mono[quantum + i] = fixed(rightOut[i], &report.clipped);
+            }
             return;
         }
         // On RELEASE stop submitting edits and wait for the single
@@ -120,14 +140,20 @@ class LiveSession : private DesktopBridge {
         }
         if (!control.outstanding() || !broker.peerBusy(lane))
             wet.waiting += quantum;
-        const bool settled = wet.observe(in);
+        const bool settled = wet.observe(in, pair ? &rightIn : nullptr);
         if (!control.outstanding() && (slot.title->spring ? settled : !wet.skip)) {
             route.reset();
             control = ControlPort();
             previous = LiveSlot::idle;
             slot.complete(phase, phase == LiveSlot::quiet ? LiveSlot::settled : LiveSlot::drained);
         } else if (wet.waiting >= WetReturn::limit) {
-            fail();
+            // A non-decaying return alone doesn't implicate peer commands.
+            // Stop producing audio on this pair. Keep the DSP and its
+            // strips leased until stopped cleanup rather than reusing it.
+            if (pair && slot.title->spring && !control.outstanding())
+                slot.complete(phase, LiveSlot::held);
+            else
+                fail();
         }
     }
 

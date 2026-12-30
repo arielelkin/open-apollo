@@ -712,11 +712,12 @@ def insert_connection(card, lease):
         if key == "live":
             keys = os.environ.get("OA_LIVE_KEYS", "").split(",")
             lanes = os.environ.get("OA_LIVE_LANES", "1")
-            require(lanes == "1" or (lanes in ("2", "4") and "bx20" not in keys), "invalid live DAW lane setup")
+            require(lanes in ("1", "2", "4") and (lanes == "1" or "bx20" not in keys) and
+                    (lanes == "4" or "bx20st" not in keys), "invalid live DAW lane setup")
             require(len(keys) == len(set(keys)) and "1176" in keys and
                     set(keys) <= {"1176", *classic_keys()}, "invalid live DAW titles")
         else:
-            require(key in classic_keys(), "unknown DAW insert")
+            require(key in classic_keys() and key != "bx20st", "unknown DAW insert")
         fd = int(os.environ.get("OA_INSERT_CONTROL", "-1"))
     require(fd >= 3, "missing DAW insert control connection")
     control = lease.enter_context(socket.socket(fileno=fd))

@@ -20,8 +20,8 @@
 namespace oa {
 namespace {
 constexpr int seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
-constexpr uint32_t protocol = classCode ? 0x4f414300 | classCode : 0x4f413105;
-constexpr uint32_t liveStamp(const Title& title) { return 0x4f414c00 | title.code; }
+constexpr uint32_t protocol = classCode ? 0x4f414400 | classCode : 0x4f413106;
+constexpr uint32_t liveStamp(const Title& title) { return 0x4f414d00 | title.code; }
 constexpr int backlog = 16;
 
 bool sizedAndSealed(int fd) {
@@ -168,7 +168,8 @@ bool Connection::connect(const Title& title) {
     pollfd ready{socket, POLLIN, 0};
     int fd = -1;
     if (socket >= 0 && local(socket, uid) && poll(&ready, 1, 200) == 1 &&
-        transfer(socket, fd, false, stamp) && (stamp == protocol || stamp == liveStamp(title)) &&
+        transfer(socket, fd, false, stamp) &&
+        (stamp == liveStamp(title) || (!title.stereo && stamp == protocol)) &&
         sizedAndSealed(fd))
         audio = map(fd);
     simulation = audio && name && !std::strncmp(name, "test-", 5);

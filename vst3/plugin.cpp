@@ -198,6 +198,8 @@ struct Events {
 };
 
 class Processor final : public AudioEffect, public IPrefetchableSupport {
+    static constexpr auto layout = compiledTitle.stereo ? SpeakerArr::kStereo : SpeakerArr::kMono;
+    static constexpr int32 channels = compiledTitle.stereo ? 2 : 1;
     Connection endpoint;
     Insert insert;
     Levels levels; // Only the processing thread updates the derived gains.
@@ -281,14 +283,14 @@ public:
         const auto r = AudioEffect::initialize(context);
         if (r != kResultOk)
             return r;
-        addAudioInput(STR16("Mono"), SpeakerArr::kMono);
-        addAudioOutput(STR16("Return"), SpeakerArr::kMono);
+        addAudioInput(compiledTitle.stereo ? STR16("Stereo") : STR16("Mono"), layout);
+        addAudioOutput(STR16("Return"), layout);
         return kResultOk;
     }
     tresult PLUGIN_API setBusArrangements(SpeakerArrangement* in, int32 ni,
                                          SpeakerArrangement* out, int32 no) override {
         return ni == 1 && no == 1 && in && out &&
-               in[0] == SpeakerArr::kMono && out[0] == SpeakerArr::kMono ? kResultTrue : kResultFalse;
+               in[0] == layout && out[0] == layout ? kResultTrue : kResultFalse;
     }
     uint32 PLUGIN_API getLatencySamples() override { return delay; }
     uint32 PLUGIN_API getTailSamples() override { return reverb ? kInfiniteTail : delay; }
@@ -371,10 +373,14 @@ public:
         }
         if (data.symbolicSampleSize != kSample32 || data.numSamples < 0 ||
             data.numInputs != 1 || data.numOutputs != 1 || !data.inputs || !data.outputs ||
-            data.inputs[0].numChannels != 1 || data.outputs[0].numChannels != 1 ||
-            !data.inputs[0].channelBuffers32 || !data.outputs[0].channelBuffers32 ||
-            !data.inputs[0].channelBuffers32[0] || !data.outputs[0].channelBuffers32[0])
+            data.inputs[0].numChannels != channels || data.outputs[0].numChannels != channels ||
+            !data.inputs[0].channelBuffers32 || !data.outputs[0].channelBuffers32)
             return kResultFalse;
+        auto** input = data.inputs[0].channelBuffers32;
+        auto** output = data.outputs[0].channelBuffers32;
+        for (int32 side = 0; side < channels; ++side)
+            if (!input[side] || !output[side])
+                return kResultFalse;
         if (endpoint.audio && processSetup.sampleRate == rate && !offline) {
             insert.follow(*endpoint.audio, !started, unsigned(data.numSamples));
             // An unsupported first callback has not requested a lease.
@@ -389,20 +395,28 @@ public:
                 insert.start(nullptr);
             started = true;
         }
-        auto* input = data.inputs[0].channelBuffers32[0];
-        auto* output = data.outputs[0].channelBuffers32[0];
-        const bool quiet = data.inputs[0].silenceFlags & 1;
-        bool silent = true;
+        const auto quiet = data.inputs[0].silenceFlags;
+        uint64 silent = (1u << channels) - 1;
         for (int32 i = 0; i < data.numSamples; ++i) {
             apply(i);
-            output[i] = insert.sample(quiet ? 0.f : input[i], levels);
-            silent &= output[i] == 0.f;
+            const float left = quiet & 1 ? 0.f : input[0][i];
+            if constexpr (compiledTitle.stereo) {
+                const float right = quiet & 2 ? 0.f : input[1][i];
+                const auto pair = insert.sample(left, right, levels);
+                output[0][i] = pair[0];
+                output[1][i] = pair[1];
+            } else {
+                output[0][i] = insert.sample(left, levels);
+            }
+            for (int32 side = 0; side < channels; ++side)
+                if (output[side][i] != 0.f)
+                    silent &= ~(1u << side);
         }
         // Ardour 8.4 sends its cycle-end point at numSamples and can
         // suppress the duplicate at offset zero on the following call.
         // Carry it forward without changing the last sample of this block.
         apply(data.numSamples);
-        data.outputs[0].silenceFlags = silent ? 1 : 0;
+        data.outputs[0].silenceFlags = silent;
         report(data.outputParameterChanges);
         return kResultOk;
     }

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Synthetic panel and local sockets. No access to a physical PCM."""
 import asyncio
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,40 @@ import panel_readback
 import ua_mixer_daemon as daemon
 
 MAP = ENGINE_DIR.parent / "configs/pipewire/tests/twin-mkii-io_map-48k.txt"
+
+
+@pytest.mark.parametrize("lanes,title", [("1", "bx20st"), ("2", "bx20st"), ("4", "bx20")])
+def test_insert_connection_rejects_reverb_on_wrong_live_lanes(monkeypatch, lanes, title):
+    monkeypatch.delenv("OA_1176_CONTROL", raising=False)
+    monkeypatch.setenv("OA_INSERT_KEY", "live")
+    monkeypatch.setenv("OA_LIVE_KEYS", f"1176,{title}")
+    monkeypatch.setenv("OA_LIVE_LANES", lanes)
+    with ExitStack() as lease, pytest.raises(ValueError, match="invalid live DAW lane setup"):
+        audio.insert_connection(7, lease)
+
+
+def test_insert_connection_rejects_static_stereo_reverb(monkeypatch):
+    monkeypatch.delenv("OA_1176_CONTROL", raising=False)
+    monkeypatch.setenv("OA_INSERT_KEY", "bx20st")
+    with ExitStack() as lease, pytest.raises(ValueError, match="unknown DAW insert"):
+        audio.insert_connection(7, lease)
+
+
+def test_insert_connection_accepts_four_lane_stereo_reverb(monkeypatch):
+    name = "insert-" + "7" * 24
+    monkeypatch.delenv("OA_1176_CONTROL", raising=False)
+    monkeypatch.setenv("OA_INSERT_KEY", "live")
+    monkeypatch.setenv("OA_LIVE_KEYS", "1176,bx20st")
+    monkeypatch.setenv("OA_LIVE_LANES", "4")
+    monkeypatch.setenv("OPEN_APOLLO_LIVE_SESSION", name)
+    monkeypatch.setattr(audio.struct, "unpack", Mock(return_value=(123, 0, 0)))
+    owner, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with owner, peer, ExitStack() as lease:
+        monkeypatch.setenv("OA_INSERT_CONTROL", str(peer.fileno()))
+        inherit = Mock(return_value=peer)
+        monkeypatch.setattr(audio.socket, "socket", inherit)
+        assert audio.insert_connection(7, lease) == (7, peer, name, "live")
+        inherit.assert_called_once_with(fileno=peer.fileno())
 
 
 def test_desktop_jack_labels_match_ardour(tmp_path, monkeypatch):

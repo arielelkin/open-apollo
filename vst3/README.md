@@ -15,9 +15,10 @@ loads an authorized effect when the DAW starts processing it. It keeps
 the same stereo playback, dry inputs and Console session.
 
 Console enables **DAW plug-ins** by default and respects a saved Off
-setting. Enabling this mode reserves the virtual routes at startup and
-disables direct input monitoring. To use direct monitoring, switch the
-option off while disconnected. A previous single-title selection enables
+setting. Enabling this mode reserves the virtual routes at startup. The
+default profile disables direct input monitoring during DAW use. The
+opt-in `--live-direct` profile keeps the two input sends available,
+initially off, and leaves recording dry. A previous single-title selection enables
 the new mode and leaves the choice of effect to the DAW.
 
 Insert a matching mono VST3 on the track.
@@ -34,7 +35,7 @@ the first confirmed preset arrives.
 With the optional `--live-lanes 2` service profile, use Virtual 1 and 2
 on separate mono tracks, including two copies of the same title.
 Each instance has independent controls and delay measurement. Replacing
-one leaves the other loaded. BX 20 is limited to the single-lane profile
+one leaves the other loaded. Mono BX 20 requires the single-lane profile
 and Rev E remains offline only. A DSP fault or an isolation failure
 disables both lanes. The service can keep ordinary stereo audio running
 when the placement and hardware state are still known.
@@ -64,6 +65,32 @@ pair. The PCM tests check the captured channel map and reject writes
 outside the selected outputs. Simulated DAW clients check independent
 automation, delay alignment, a stalled client, a fifth waiting processor
 and reuse of a middle slot. Physical validation still covers two lanes.
+
+### Stereo spring return
+
+The [paired service profile](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session)
+adds a distinct stereo BX 20 VST3 with one set of parameters. Use the
+matching service, bridge and plug-in build together. The paired audio
+transport changes the shared memory layout. Older mono class IDs and
+saved parameter values are unchanged.
+
+On a stereo bus send both tracks to **Spring**, insert the stereo BX 20,
+and set **Wet Mix** to 100%. Keep each track's dry path to Master. The
+plug-in occupies Virtual 1/2 or 3/4 and the service calibrates both
+channels before admitting audio. The return respects the wet mix while
+waiting, so a fully wet bus starts silent. Mute the bus to compare with
+the dry mix. The insert's own Bypass passes delayed dry audio and would
+add a second copy of the source.
+
+Keep the transport rolling beyond the last region until the reverb
+decays. Include that time in real-time exports. The VST3 reports an open
+tail and continues receiving both channels through digital silence.
+Deleting the plug-in removes its audible return. The service drains
+both channels before reuse and keeps the pair reserved until shutdown
+if it cannot confirm silence. Adjacent mono instances can keep working.
+
+The four-channel, stereo and concurrent monitoring paths have software
+coverage. Their combined use still needs a Twin hardware check.
 
 For a real-time export wait for **DSP connected** and **Synced**, and
 keep both throughout the pass. A waiting instance can print dry audio.

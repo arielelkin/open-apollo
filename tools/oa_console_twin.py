@@ -90,13 +90,13 @@ def live_lanes():
 
 def insert_options():
     """Derive the DAW's choices from matched service profiles and user bundles."""
-    keys = ("1176", *classic_keys())
     options = ["off"]
     live = (profile.ROOT / "desktop-live").is_file()
-    multi = live and live_lanes() > 1
+    lanes = live_lanes() if live else 0
+    keys = ("1176", *(key for key in classic_keys() if key != "bx20st" or lanes == 4))
     if (ENGINE / "vst3_1176.py").is_file():
         for key in keys:
-            if (live and key == "reve") or (multi and key == "bx20"):
+            if (live and key == "reve") or (lanes > 1 and key == "bx20"):
                 continue
             if not (profile.ROOT / ("desktop-" + key)).is_file():
                 continue

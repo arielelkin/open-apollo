@@ -2,7 +2,7 @@
 #include "live_fixture.h"
 #include <pthread.h>
 
-// Concurrent mono processors. Distinct signed sequences and nonperiod
+// Concurrent processors. Distinct signed sequences and nonperiod
 // delays catch a misplaced frame, swapped returns and shared queue state.
 struct Track {
     Connection endpoint;
@@ -12,6 +12,9 @@ struct Track {
     int edits = -1;
     bool paused = false;
     unsigned toneStart = UINT32_MAX;
+    unsigned bypass = UINT32_MAX;
+    unsigned silence = UINT32_MAX, receivedTail = 0;
+    static constexpr unsigned echoOffset = 19000;
     std::array<float, 64> tone{};
 
     void beginDrift() {
@@ -32,6 +35,35 @@ struct Track {
             return tone[t % tone.size()];
         return (lane ? -.125f : .25f) + float((t * 13 + sequence) % 257) / 8192.f;
     }
+    float rightInput(unsigned t) const {
+        // Distinct right channel and a right-only leading attack.
+        return t >= toneStart ? tone[(t + 13) % tone.size()] * -.5f :
+               .25f - float((t * 29 + 7) % 521) / 8192.f;
+    }
+    void stereoSample(unsigned sample) {
+        auto left = [&](unsigned t) {
+            return t < began * quantum + 3 * quantum || t >= silence ? 0.f : source(t);
+        };
+        auto right = [&](unsigned t) { return t >= silence ? 0.f : rightInput(t); };
+        Levels levels;
+        levels.bypass = sample >= bypass;
+        const auto output = plugin.sample(left(sample), right(sample), levels);
+        const auto due = sample - delay;
+        const bool dry = sample >= delay && due >= bypass;
+        // A pending fully wet send must never double the original mix.
+        const bool wet = began && sample >= began * quantum + delay;
+        const float ramp = wet ? std::min(1.f, float(due - began * quantum + 1) / quantum) : 0.f;
+        const float a = dry ? 1.f : ramp / (lane ? 4 : 2);
+        const float b = dry ? 1.f : ramp / 4;
+        check(std::abs(output[0] - a * left(due)) < 1e-6f);
+        if (sample >= delay && due >= silence && output[1] != 0.f) {
+            check(output[1] == floating(1 << 20));
+            check(due == silence + echoOffset);
+            ++receivedTail;
+        } else {
+            check(std::abs(output[1] - b * right(due)) < 1e-6f);
+        }
+    }
     void process() {
         if (!endpoint.audio)
             return;
@@ -41,6 +73,10 @@ struct Track {
             began = blocks;
         for (unsigned i = 0; i < quantum; ++i) {
             unsigned sample = blocks * quantum + i;
+            if (code == 11) {
+                stereoSample(sample);
+                continue;
+            }
             float expected = sample < delay ? 0.f : source(sample - delay);
             if (run > 1 && sample < began * quantum + delay)
                 expected = 0.f; // setProcessing(false) cleared the dry delay.
@@ -97,7 +133,10 @@ struct Track {
 };
 
 int main(int argc, char** argv) {
-    check(argc == 1 || (argc == 2 && std::string_view(argv[1]) == "four"));
+    const std::string_view mode = argc == 2 ? argv[1] : "";
+    const bool dryHold = mode == "dry-tail" || mode == "cancel-tail";
+    const bool stereo = dryHold || mode == "tail" || mode == "stereo";
+    check(argc == 1 || (argc == 2 && (stereo || mode == "four")));
     const unsigned lanes = argc == 2 ? 4 : 2;
     auto name = "test-dual-" + std::to_string(getpid());
     check(!setenv(OA_ENV "_SESSION", name.c_str(), 1));
@@ -110,13 +149,20 @@ int main(int argc, char** argv) {
     check(dup2(line[1], STDOUT_FILENO) == STDOUT_FILENO);
     int32_t capture[quantum * INPUTS]{}, sendLane[4 * quantum]{}, packet[quantum * OUTPUTS]{};
     int32_t output[quantum * OUTPUTS], dry[quantum * 2];
-    constexpr unsigned lag[]{3793, 4139, 3703, 4837};
+    unsigned lag[]{3793, 4139, 3703, 4837};
+    if (stereo) {
+        lag[1] = lag[0];
+        lag[2] = lag[3];
+    }
     int32_t cable[4][Calibration::maxLag]{};
     unsigned period = 0;
     Track* tracks[4]{};
     bool crossed = false;
     bool probing = true;
     bool liveLeak = false;
+    unsigned reflection = UINT32_MAX, echoLane = 0;
+    unsigned silentLane = 4, echoFrame = UINT32_MAX;
+    bool armEcho = false, stuckRight = false;
     unsigned pilots = 0;
     auto step = [&](LiveSession& session, bool threaded = false) {
         if (!threaded)
@@ -129,11 +175,15 @@ int main(int argc, char** argv) {
             p[0] = frame;
             p[1] = -int(frame);
             for (unsigned l = 0; l < lanes; ++l)
-                p[4 + l] = cable[l][frame % lag[l]];
+                p[4 + l] = l == silentLane ? 0 : cable[l][frame % lag[l]];
             if (crossed)
                 p[4] = -p[3 + lanes];
             if (liveLeak)
                 p[5] = p[4];
+            if (period == reflection && !i)
+                p[4 + echoLane] = 1 << 20;
+            if (frame == echoFrame || (stuckRight && !i))
+                p[4 + echoLane] = 1 << 20;
         }
         check(send(monitor[1], packet, sizeof(packet), 0) == sizeof(packet));
         std::fill_n(sendLane, lanes * quantum, INT32_MAX);
@@ -147,6 +197,10 @@ int main(int argc, char** argv) {
             auto frame = period * quantum + i;
             for (unsigned l = 0; l < lanes; ++l) {
                 int32_t value = sendLane[l * quantum + i];
+                if (armEcho && l == echoLane && !value) {
+                    echoFrame = frame + lag[l] + Track::echoOffset;
+                    armEcho = false;
+                }
                 cable[l][frame % lag[l]] = value / (l ? 4 : 2);
                 if (probing && value) {
                     check(pilots / 510 == l);
@@ -164,7 +218,7 @@ int main(int argc, char** argv) {
     };
     auto start = [&](LiveSession& session, char expected) {
         period = pilots = 0;
-        check(session.start(name.c_str(), "1176,gray"));
+        check(session.start(name.c_str(), stereo ? "1176,gray,bx20st" : "1176,gray"));
         char result = 0;
         while (recv(ready[1], &result, 1, MSG_DONTWAIT) < 0) {
             check(errno == EAGAIN && period < 1500);
@@ -221,7 +275,22 @@ int main(int argc, char** argv) {
     };
     auto activate = [&](Track& t) {
         t.edits = reply(service[1], t.message(1));
+        t.paused = t.code == 11;
         command(t.message(2));
+        if (t.paused) {
+            // After switching the DSP back to wet a reflection on only
+            // the right must restart the common half-second quiet window.
+            check(send(t.edits, "W", 1, MSG_NOSIGNAL) == 1);
+            echoLane = t.lane + 1;
+            reflection = period + 74;
+            char ack = 0;
+            while (recv(t.edits, &ack, 1, MSG_DONTWAIT | MSG_TRUNC) < 0) {
+                check(errno == EAGAIN && period < reflection + 1000);
+                step(session);
+            }
+            check(ack == 'Q' && period > reflection + rate / (2 * quantum));
+            t.paused = false;
+        }
         reply(service[1], t.message(2));
         for (unsigned i = 0; !t.began; ++i) {
             check(i < 1000);
@@ -232,32 +301,19 @@ int main(int argc, char** argv) {
     };
     auto release = [&](Track& t) {
         t.disconnect();
+        if (t.code == 11) {
+            echoLane = t.lane + 1;
+            reflection = period + 64;
+        }
         command(t.message(3));
+        if (t.code == 11)
+            check(period > reflection + rate / (2 * quantum));
         tracks[t.lane] = nullptr;
         close(t.edits);
         t.edits = -1;
         reply(service[1], t.message(3));
     };
 
-    Track left(0, 1, 0, 1024);
-    tracks[0] = &left;
-    command(left.message(1));
-    activate(left);
-    Track right(1, 2, 0, 2048);
-    tracks[1] = &right;
-    command(right.message(1));
-    // The owner can be busy on the second placement for more than
-    // the usual edit timeout. Audio and PDC must continue unchanged.
-    left.paused = true;
-    run(420);
-    left.paused = false;
-    left.verified();
-    activate(right);
-    left.verified();
-    left.plugin.setKnob(0, left.knob = 3072);
-    run(40);
-    left.verified();
-    right.verified();
     // Race each DAW callback against the PCM period, bounding the
     // scheduler skew to one quantum. Miss callbacks on just one lane.
     auto concurrent = [&](Track& stalled, unsigned gap, unsigned periods) {
@@ -266,7 +322,7 @@ int main(int argc, char** argv) {
         auto produce = [&](Track* t) {
             for (unsigned i = 0; i < periods; ++i) {
                 pthread_barrier_wait(&clock);
-                if (t != &stalled || i >= gap)
+                if (t && (t != &stalled || i >= gap))
                     t->process();
                 pthread_barrier_wait(&clock);
             }
@@ -283,6 +339,178 @@ int main(int argc, char** argv) {
             workers[i].join();
         check(!pthread_barrier_destroy(&clock));
     };
+    Track left(0, 1, 0, 1024);
+    tracks[0] = &left;
+    command(left.message(1));
+    activate(left);
+    Track right(1, 2, stereo ? 2 : 0, 2048);
+    tracks[1] = &right;
+    command(right.message(1));
+    // The owner can be busy on the second placement for more than
+    // the usual edit timeout. Audio and PDC must continue unchanged.
+    left.paused = true;
+    run(420);
+    left.paused = false;
+    left.verified();
+    activate(right);
+    left.verified();
+    left.plugin.setKnob(0, left.knob = 3072);
+    run(40);
+    left.verified();
+    right.verified();
+    if (stereo) {
+        if (dryHold) {
+            // Ten seconds of signal after cancellation or unequal dry
+            // measurement. The stereo handle must remain reserved without
+            // blocking a replacement in the neighboring pair.
+            lag[3] = lag[2] + 1;
+            Track held(2, 3, 11, 1);
+            tracks[2] = &held;
+            command(held.message(1));
+            held.edits = reply(service[1], held.message(1));
+            held.paused = true;
+            if (mode == "cancel-tail") {
+                run(20);
+                held.disconnect();
+                tracks[2] = nullptr;
+            } else {
+                run(260);
+            }
+            echoLane = 3;
+            stuckRight = true;
+            run(2100);
+            char packet;
+            check(recv(held.edits, &packet, 1, MSG_DONTWAIT) == 0);
+            check(recv(service[1], &packet, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+            if (tracks[2])
+                check(held.plugin.state() == faultDSP);
+            stuckRight = false;
+            release(right);
+            Track replacement(1, 4, 0, 2048);
+            tracks[1] = &replacement;
+            command(replacement.message(1));
+            activate(replacement);
+            left.verified();
+            release(replacement);
+            release(left);
+            return 0;
+        }
+        if (mode == "tail") {
+            // Prove failure containment for both a non-settling activation
+            // and a non-settling drain. Keep both peer tickets advancing.
+            Track bus(2, 3, 11, 1);
+            tracks[2] = &bus;
+            command(bus.message(1));
+            activate(bus);
+            echoLane = 3;
+            bus.disconnect();
+            tracks[2] = nullptr;
+            stuckRight = true;
+            run(2100);
+            char ack;
+            check(recv(bus.edits, &ack, 1, MSG_DONTWAIT) == 0);
+            stuckRight = false;
+            left.verified();
+            right.verified();
+            release(left);
+            release(right);
+
+            Track blocked(0, 4, 11, 1);
+            tracks[0] = &blocked;
+            command(blocked.message(1));
+            blocked.edits = reply(service[1], blocked.message(1));
+            blocked.paused = true;
+            command(blocked.message(2));
+            echoLane = 1;
+            stuckRight = true;
+            check(send(blocked.edits, "W", 1, MSG_NOSIGNAL) == 1);
+            run(2100);
+            check(recv(blocked.edits, &ack, 1, MSG_DONTWAIT) == 1 && ack == 'T');
+            reply(service[1], blocked.message(2), 3);
+            run(40);
+            check(blocked.plugin.state() == faultDSP);
+            check(recv(blocked.edits, &ack, 1, MSG_DONTWAIT) == 0);
+            // Neither pair can be reassigned, even if the tail goes quiet.
+            stuckRight = false;
+            Track queued(0, 5, 2, 7040);
+            for (unsigned i = 0; i < 180; ++i) {
+                queued.process();
+                step(session);
+            }
+            check(queued.plugin.state() == busyDSP);
+            check(recv(service[1], &ack, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+            return 0;
+        }
+        for (unsigned seq : {3, 4}) {
+            // A one-frame error and a missing right channel must both
+            // retire the pair before ACTIVATE. Neither affects the monos.
+            lag[3] = lag[2] + (seq == 3);
+            silentLane = seq == 4 ? 3 : 4;
+            Track rejected(2, seq, 11, 1);
+            tracks[2] = &rejected;
+            command(rejected.message(1));
+            rejected.edits = reply(service[1], rejected.message(1));
+            command(rejected.message(3));
+            reply(service[1], rejected.message(3));
+            tracks[2] = nullptr;
+            run(40);
+            check(rejected.endpoint.audio->admission.load() == Admission::fault);
+            check(!rejected.began && !rejected.replies);
+            left.verified();
+            right.verified();
+        }
+        silentLane = 4;
+        Track bus(2, 5, 11, 1);
+        tracks[2] = &bus;
+        command(bus.message(1));
+        activate(bus);
+        bus.plugin.setKnob(3, 16384);
+        left.plugin.setKnob(0, left.knob = 4096);
+        right.plugin.setKnob(0, right.knob = 2048);
+        run(120);
+        bus.verified();
+        left.verified();
+        right.verified();
+        // A sparse right-only return must arrive on its original frame,
+        // even with a short callback gap between dry and wet signals.
+        bus.silence = bus.blocks * quantum;
+        echoLane = 3;
+        armEcho = true;
+        run(90);
+        concurrent(bus, 4, 16);
+        for (unsigned n = 0; n < 4; ++n)
+            bus.process();
+        run(110);
+        check(bus.receivedTail == 1);
+        release(bus);
+        left.verified();
+        right.verified();
+        release(left);
+        release(right);
+
+        // A fresh bus can reuse the first pair without a PCM restart.
+        Track first(0, 6, 11, 1);
+        tracks[0] = &first;
+        command(first.message(1));
+        activate(first);
+        first.beginDrift();
+        const auto read = first.endpoint.audio->send.read.load();
+        constexpr unsigned periods = 18000;
+        for (unsigned i = 1; i <= periods; ++i) {
+            first.process();
+            if (i % 2500 == 0)
+                first.process();
+            step(session, true);
+        }
+        check(first.endpoint.audio->send.read.load() - read > periods);
+        first.bypass = first.blocks * quantum;
+        run(120);
+        first.verified();
+        release(first);
+        run(50);
+        check(std::all_of(std::begin(sendLane), std::end(sendLane), [](int x) { return !x; }));
+        return 0;
+    }
     if (lanes == 4) {
         Track third(2, 3, 2, 4096), fourth(3, 4, 0, 5120);
         for (auto* t : {&third, &fourth}) {

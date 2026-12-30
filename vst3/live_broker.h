@@ -58,7 +58,7 @@ struct LiveProbe : Calibration {
 // thread touches the Route. Only the broker changes bindings, after observing
 // drained. A disconnected peer remains mapped until the PCM has let go.
 struct LiveSlot {
-    enum Phase { cold, idle, probe, captured, measured, quiet, settled, play, drain, drained, failed };
+    enum Phase { cold, idle, probe, captured, measured, quiet, settled, play, drain, drained, held, failed };
     LiveProbe calibration;
     unsigned lag = 0;
     std::atomic<Phase> phase{idle};
@@ -102,6 +102,27 @@ class LiveBroker {
         return std::any_of(owners.begin(), owners.end(), [](const Peer* p) { return p; });
     }
 
+    // Only the first channel owns the connection, tickets and lifetime.
+    // Keep an aligned pair together and pack mono work into half-used pairs
+    // first. Never move a processor that's already playing.
+    unsigned placement(const Title& title) const {
+        unsigned empty = lanes;
+        for (unsigned i = 0; i < lanes; ++i) {
+            if (owners[i])
+                continue;
+            if (title.stereo) {
+                if (!(i & 1) && i + 1 < lanes && !owners[i + 1])
+                    return i;
+            } else if (lanes > 1 && owners[i ^ 1]) {
+                if (!owners[i ^ 1]->title->stereo)
+                    return i;
+            } else if (empty == lanes) {
+                empty = i;
+            }
+        }
+        return empty;
+    }
+
     // Check lifetime even while the owner is authorizing an effect. A
     // pending client owns no DSP and can disappear at any time.
     Peer* pollClients() {
@@ -120,7 +141,8 @@ class LiveBroker {
                 peer.order = ++next;
             if (occupied() || first)
                 channel.admission.store(Admission::busy);
-            if (!first || peer.order < first->order)
+            // A waiting stereo bus cannot block a mono track that fits.
+            if ((!first || peer.order < first->order) && placement(*peer.title) < lanes)
                 first = &peer;
         }
         return first;
@@ -233,6 +255,8 @@ class LiveBroker {
             slot.edits = fd;
             return 0;
         }
+        if (valid && op == activate && slot.phase.load() == LiveSlot::held)
+            return reply.value == 3 ? 0 : 2;
         if (!valid || (op == load && reply.value != 1) || (op != load && reply.value))
             return 2;
         return int(reply.value);
@@ -262,8 +286,10 @@ class LiveBroker {
                 else if (n >= 0 || (errno != EAGAIN && errno != EINTR))
                     return 2;
             }
-            if (wet && slot.phase.load() == LiveSlot::settled) {
-                if (send(slot.edits, "Q", 1, MSG_DONTWAIT | MSG_NOSIGNAL) != 1)
+            const auto phase = slot.phase.load();
+            if (wet && (phase == LiveSlot::settled || phase == LiveSlot::held)) {
+                const char receipt = phase == LiveSlot::settled ? 'Q' : 'T';
+                if (send(slot.edits, &receipt, 1, MSG_DONTWAIT | MSG_NOSIGNAL) != 1)
                     return 2;
                 wet = false;
             }
@@ -278,11 +304,18 @@ class LiveBroker {
         slot.lag = slot.calibration.measure();
         std::fprintf(stderr, "live seq=%u class=%u lag=%u frames lane=%u\n", slot.sequence,
                      slot.title ? slot.title->code : 0, slot.lag, slot.calibration.lane + 1);
+        if (slot.title && slot.title->stereo) {
+            const auto other = slots[slot.calibration.lane + 1].calibration.measure();
+            std::fprintf(stderr, "live seq=%u stereo right lag=%u frames\n", slot.sequence, other);
+            if (slot.lag != other)
+                return false;
+        }
         return slot.lag != 0;
     }
 
     bool isolated(const LiveSlot& slot) const {
-        if (!slot.calibration.leaked())
+        if (!slot.calibration.leaked() && (!slot.title || !slot.title->stereo ||
+            !slots[slot.calibration.lane + 1].calibration.leaked()))
             return true;
         std::fprintf(stderr, "live seq=%u marker on MON, AUX or peer return, insert disabled\n", slot.sequence);
         return false;
@@ -322,6 +355,8 @@ class LiveBroker {
                 slot.phase.store(LiveSlot::measured);
                 if (transact(slot, activate))
                     return false;
+                if (slot.phase.load() == LiveSlot::held)
+                    return hold(lane);
                 if (!disconnected()) {
                     slot.phase.store(LiveSlot::play);
                     return true;
@@ -349,9 +384,12 @@ class LiveBroker {
 
     bool retire(unsigned lane) {
         auto& slot = slots[lane];
-        while (slot.phase.load() != LiveSlot::drained)
+        while (slot.phase.load() != LiveSlot::drained) {
+            if (slot.phase.load() == LiveSlot::held)
+                return hold(lane);
             if (!wait())
                 return false;
+        }
         if (transact(slot, release))
             return false;
         ::close(slot.edits);
@@ -362,6 +400,21 @@ class LiveBroker {
         // return. Keep it dry without treating that as a license denial.
         slot.client->admission.store(Admission::fault);
         owners[lane] = nullptr;
+        return true;
+    }
+
+    bool hold(unsigned lane) {
+        // No release or reassignment without quiet on both channels.
+        // The PCM side has stopped using the socket and the client.
+        auto& slot = slots[lane];
+        if (slot.edits < 0 || !slot.title->stereo || !slot.title->spring)
+            return false;
+        slot.client->online.store(0);
+        slot.client->admission.store(Admission::fault);
+        ::close(slot.edits);
+        slot.edits = -1;
+        std::fprintf(stderr, "live seq=%u lane=%u stereo tail still active, held until stop\n",
+                     slot.sequence, lane + 1);
         return true;
     }
 
@@ -388,7 +441,8 @@ class LiveBroker {
         while (wait(&candidate)) {
             for (unsigned i = 0; i < lanes; ++i) {
                 auto phase = slots[i].phase.load();
-                if (phase == LiveSlot::drain || phase == LiveSlot::drained) {
+                if (phase == LiveSlot::drain || phase == LiveSlot::drained ||
+                    (phase == LiveSlot::held && slots[i].edits >= 0)) {
                     if (!retire(i))
                         return;
                     candidate = nullptr; // poll again after servicing the RPC
@@ -396,13 +450,9 @@ class LiveBroker {
             }
             if (!candidate)
                 continue;
-            for (unsigned i = 0; i < lanes; ++i) {
-                if (!owners[i]) {
-                    if (!lease(i, *candidate))
-                        return;
-                    break;
-                }
-            }
+            const auto lane = placement(*candidate->title);
+            if (lane < lanes && !lease(lane, *candidate))
+                return;
         }
     }
 
@@ -453,7 +503,8 @@ public:
             for (const auto& spec : liveTitles)
                 if (key == spec.key)
                     chosen = &spec;
-            if (!chosen || (lanes > 1 && chosen->spring) || used == std::size(listeners))
+            if (!chosen || (chosen->stereo ? lanes != 4 : lanes > 1 && chosen->spring) ||
+                used == std::size(listeners))
                 return false;
             auto& entry = listeners[used++];
             entry.title = chosen;

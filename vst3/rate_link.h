@@ -64,8 +64,10 @@ class RateLink {
     static_assert(slots * q > Calibration::maxLag + 2 * q);
     static_assert(Interpolator::half < q);
     std::array<Span, slots> map{};
-    std::array<float, history * 2> captured{};
-    std::array<float, 4 * q> source{};
+    struct Plane {
+        std::array<float, history * 2> captured{};
+        std::array<float, 4 * q> source{};
+    } left, right;
     uint64_t base = 0;    // head block start, in host samples
     uint64_t inverse = 0; // span containing next return sample
     uint64_t next = 0;    // next host reply frame
@@ -135,7 +137,8 @@ public:
         minimum = Queue::capacity;
         observed = thin = samples = 0;
         tracking = false;
-        std::fill_n(source.begin(), q, 0.f);
+        std::fill_n(left.source.begin(), q, 0.f);
+        std::fill_n(right.source.begin(), q, 0.f);
         // No span or return data survives through the minimum measured lag.
     }
     uint32_t index() const { return uint32_t(base / q); }
@@ -156,33 +159,42 @@ public:
     // Compose a single output period using up to three source blocks.
     // The head stays buffered when advancing by less than its remainder.
     unsigned render(const Block& head, Queue& send, Samples& out, uint64_t hardware, unsigned queued,
-                    unsigned lag) {
+                    unsigned lag, Samples* rightOut = nullptr) {
         fill = double(queued) - offset / q;
         const double end = offset + q * ratio;
         const unsigned consumed = unsigned(end) / q;
         map[(hardware / q) % slots] = {base, offset, ratio, end};
-        if (aligned()) {
-            out = head.audio;
-            std::copy(head.audio.begin(), head.audio.end(), source.begin());
-        } else {
-            std::copy(head.audio.begin(), head.audio.end(), source.begin() + q);
+        // Both sides use one phase, source position and read cursor. Don't
+        // release the shared lookahead block until both have consumed it.
+        auto plane = [&](Plane& state, Samples Block::*field, Samples& dest) {
+            auto& source = state.source;
+            const auto& input = head.*field;
+            if (aligned()) {
+                dest = input;
+                std::copy(input.begin(), input.end(), source.begin());
+                return;
+            }
+            std::copy(input.begin(), input.end(), source.begin() + q);
             const auto future = lookahead();
             for (unsigned n = 1; n <= future; ++n) {
-                const auto& samples = peek(send, n).audio;
+                const auto& samples = peek(send, n).*field;
                 std::copy(samples.begin(), samples.end(), source.begin() + (n + 1) * q);
             }
             for (unsigned i = 0; i < q; ++i) {
                 const double pos = offset + i * ratio;
                 const auto j = unsigned(pos);
-                out[i] = kernels.read(source.data() + q + j, pos - j);
+                dest[i] = kernels.read(source.data() + q + j, pos - j);
             }
             if (consumed)
                 std::copy_n(source.begin() + consumed * q, q, source.begin());
-            if (consumed == 2) {
-                // peek already checked the run and index.
-                auto n = send.read.load(std::memory_order_relaxed);
-                send.read.store(n + 1, std::memory_order_release);
-            }
+        };
+        plane(left, &Block::audio, out);
+        if (rightOut)
+            plane(right, &Block::right, *rightOut);
+        if (consumed == 2) {
+            // peek already checked the run and index.
+            auto n = send.read.load(std::memory_order_relaxed);
+            send.read.store(n + 1, std::memory_order_release);
         }
         base += consumed * q;
         offset = end - consumed * q;
@@ -191,11 +203,16 @@ public:
     }
 
     bool capture(Queue& reply, Block& block, uint32_t run, uint64_t hardware, unsigned lag,
-                 const Samples& in) {
+                 const Samples& in, const Samples* rightIn = nullptr) {
         // Mirrored storage permits contiguous FIR windows across wrap.
-        auto* dst = captured.data() + hardware % history;
-        std::copy(in.begin(), in.end(), dst);
-        std::copy(in.begin(), in.end(), dst + history);
+        auto record = [&](Plane& plane, const Samples& input) {
+            auto* dst = plane.captured.data() + hardware % history;
+            std::copy(input.begin(), input.end(), dst);
+            std::copy(input.begin(), input.end(), dst + history);
+        };
+        record(left, in);
+        if (rightIn)
+            record(right, *rightIn);
         const uint64_t limit = hardware + q;
         if (limit <= lag)
             return true;
@@ -223,7 +240,9 @@ public:
             unsigned i = unsigned(center % history);
             if (i < Interpolator::half)
                 i += history;
-            block.audio[next % q] = kernels.read(captured.data() + i, frac);
+            block.audio[next % q] = kernels.read(left.captured.data() + i, frac);
+            if (rightIn)
+                block.right[next % q] = kernels.read(right.captured.data() + i, frac);
             if (++next % q == 0) {
                 block.run = run;
                 block.index = uint32_t(next / q - 1);

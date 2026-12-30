@@ -16,6 +16,7 @@ class Route {
     RateLink clock;
     const unsigned prebuffer;
     const bool adaptive;
+    const unsigned silenceFrames;
     unsigned quiet = 0;
     uint32_t run = 0;
     uint64_t sent = 0;
@@ -44,9 +45,9 @@ public:
     // Divide the fixed latency left after the measured DSP round trip
     // between the two queues. Shorter paths can absorb longer DAW stalls
     // without delaying the insert or borrowing from the host block budget.
-    explicit Route(unsigned lag, bool adaptive = false)
+    explicit Route(unsigned lag, bool adaptive = false, unsigned predelay = 0)
         : lag(lag), prebuffer(adaptive ? RateLink::reserve(lag) : 12),
-          adaptive(adaptive) {}
+          adaptive(adaptive), silenceFrames(delay + Calibration::maxLag + predelay) {}
     const ControlPoint& target() const { return demand; }
     uint32_t playing() const { return run; }
     double ppm() const { return clock.ppm(); }
@@ -66,8 +67,16 @@ public:
     // the first request for more audio in that run. A corrupt queue is
     // always an owner failure, whether the DAW resumes or not.
     enum Result { badQueue = -1, idle = 0, exchanged = 1, drained = 2, presetLate = 3 };
-    int cycle(Channel& client, const Samples& in, Samples& out) {
+    int cycle(Channel& client, const Samples& in, Samples& out,
+              const Samples* rightIn = nullptr, Samples* rightOut = nullptr) {
         out.fill(0.f);
+        if (rightOut)
+            rightOut->fill(0.f);
+        if (bool(rightIn) != bool(rightOut))
+            return badQueue;
+        auto signal = [rightIn](const Block& block) {
+            return block.audio != Samples{} || (rightIn && block.right != Samples{});
+        };
         auto current = client.run.load(std::memory_order_acquire);
         if (current != run) {
             const bool keep = buffered && head.run == current;
@@ -95,20 +104,21 @@ public:
         if (client.run.load(std::memory_order_acquire) != run)
             return idle;
 
-        // Only a live, non-reverb lane can wait out a stopped host.
+        // A live route can wait out a stopped host only after its actual
+        // return has gone silent. A tail on either side keeps time moving.
         // Require more than both pipelines' worth of uninterrupted
         // digital zeroes in this run. Keep the actual head and all
         // indices in place while the host rebuilds the normal lead.
         if (adaptive) {
-            if (head.audio != Samples{} || in != Samples{})
+            if (signal(head) || in != Samples{} || (rightIn && *rightIn != Samples{}))
                 quiet = 0;
-            else if (quiet <= delay + Calibration::maxLag)
+            else if (quiet <= silenceFrames)
                 quiet += quantum;
             else if (queued < prebuffer)
                 return idle;
         }
 
-        bool program = head.audio != Samples{};
+        bool program = signal(head);
         if (adaptive) {
             if (!prebuffer)
                 return lost(badQueue);
@@ -123,7 +133,7 @@ public:
                     return lost(badQueue);
                 // An interpolated send can touch the first nonzero block
                 // while processing the preceding zero block.
-                if (!program && ahead.audio != Samples{}) {
+                if (!program && signal(ahead)) {
                     demand = ahead.controls;
                     quiet = 0;
                     program = true;
@@ -151,9 +161,9 @@ public:
         }
         started = true;
         if (adaptive) {
-            if (!clock.capture(client.reply,reply,run,sent,lag,in))
+            if (!clock.capture(client.reply,reply,run,sent,lag,in,rightIn))
                 return lost(badQueue);
-            buffered = !clock.render(head,client.send,out,sent,queued,lag);
+            buffered = !clock.render(head,client.send,out,sent,queued,lag,rightOut);
             sent += quantum;
             return exchanged;
         }
@@ -162,6 +172,8 @@ public:
                 continue;
             uint64_t frame = sent + i - lag;
             reply.audio[frame % quantum] = in[i];
+            if (rightIn)
+                reply.right[frame % quantum] = (*rightIn)[i];
             if (frame % quantum == quantum - 1) {
                 reply.run = run;
                 reply.index = uint32_t(frame / quantum);
@@ -170,6 +182,8 @@ public:
             }
         }
         out = head.audio;
+        if (rightOut)
+            *rightOut = head.right;
         buffered = false;
         sent += quantum;
         return exchanged;

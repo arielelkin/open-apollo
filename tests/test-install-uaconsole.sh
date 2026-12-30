@@ -321,18 +321,28 @@ diff -qr --exclude=.installed-by-uaconsole -- "$extra_source" "$extra"
 # helper must fail before replacing the previous working application.
 live_marker="${marker%/*}/desktop-live"
 dual_marker="${marker%/*}/desktop-live-2"
+four_marker="${marker%/*}/desktop-live-4"
 ln_marker="${marker%/*}/desktop-1176"
 bx_marker="${marker%/*}/desktop-bx20"
+bx_stereo_marker="${marker%/*}/desktop-bx20st"
 rev_marker="${marker%/*}/desktop-reve"
 live_worker="$audio/mixer-engine/audio/oa-live-desktop"
 bx_source="${source_bundle%/*}/OpenApolloBX20.vst3"
 bx_bundle="$vst3_dir/OpenApolloBX20.vst3"
+bx_stereo_source="${source_bundle%/*}/OpenApolloBX20ST.vst3"
+bx_stereo_bundle="$vst3_dir/OpenApolloBX20ST.vst3"
 rev_bundle="$vst3_dir/OpenApolloREVE.vst3"
-for key in BX20 REVE; do
+for key in BX20 BX20ST REVE; do
     built="${source_bundle%/*}/OpenApollo$key.vst3"
     cp -a -- "$source_bundle" "$built"
     mv "$built/Contents/x86_64-linux/"{OpenApollo1176,"OpenApollo$key"}.so
 done
+# Neither a complete stereo bundle nor a stray four-lane marker enables stereo in a static install.
+touch "$bx_stereo_marker" "$four_marker"
+cp "$helper" "${helper%/*}/oa-bx20st-desktop"
+run --prefix "$prefix" "${legacy[@]}"
+[[ ! -e "$bx_stereo_bundle" && ! -e "$audio/mixer-engine/audio/oa-bx20st-desktop" ]]
+rm "$four_marker" "${helper%/*}/oa-bx20st-desktop"
 touch "$live_marker" "$ln_marker"
 if run --prefix "$prefix" "${legacy[@]}" 2>error; then exit 1; fi
 grep -q 'oa-live-desktop' error
@@ -344,7 +354,7 @@ touch "$bx_marker" "$rev_marker"
 run --prefix "$prefix" "${live[@]}"
 grep -Fq 'One mono insert can use the Twin at a time.' log
 [[ -x "$live_worker" && ! -e "$companion" && ! -e "$extra_helper" ]]
-[[ -d "$bx_bundle" && ! -e "$rev_bundle" ]]
+[[ -d "$bx_bundle" && ! -e "$bx_stereo_bundle" && ! -e "$rev_bundle" ]]
 env -i HOME="$tmp/home" PATH="$tmp/bin" python3 -BEs - "$audio" "$prefix" <<'CHECK'
 from pathlib import Path
 import sys
@@ -361,7 +371,7 @@ touch "$dual_marker"
 run --prefix "$prefix" "${live[@]}"
 grep -Fq 'Choose up to two simultaneous mono inserts in your DAW.' log
 [[ -x "$live_worker" && -d "$vst3" && -d "$extra" && ! -e "$bx_bundle" && ! -e "$rev_bundle" ]]
-[[ -f "$dual_marker" && -f "$bx_marker" && -f "$rev_marker" ]]
+[[ ! -e "$bx_stereo_bundle" && -f "$dual_marker" && -f "$bx_marker" && -f "$bx_stereo_marker" && -f "$rev_marker" ]]
 env -i HOME="$tmp/home" PATH="$tmp/bin" python3 -BEs - "$audio" "$prefix" <<'CHECK'
 from pathlib import Path
 import sys
@@ -372,15 +382,28 @@ assert twin.insert_options() == ("off", ["off", "1176", "gray", "live"])
 CHECK
 
 rm "$dual_marker"
-four_marker="${marker%/*}/desktop-live-4"
 touch "$four_marker"
+rm "$bx_stereo_marker"
 run --prefix "$prefix" "${live[@]}"
 grep -Fq 'Four Virtual channels reserved.' log
 [[ -x "$live_worker" && -d "$vst3" && -d "$extra" && ! -e "$bx_bundle" && ! -e "$rev_bundle" ]]
+[[ ! -e "$bx_stereo_bundle" ]]
+touch "$bx_stereo_marker"
+run --prefix "$prefix" "${live[@]}"
+diff -qr --exclude=.installed-by-uaconsole -- "$bx_stereo_source" "$bx_stereo_bundle"
+[[ -f "$bx_stereo_bundle/Contents/.installed-by-uaconsole" && ! -e "$audio/mixer-engine/audio/oa-bx20st-desktop" ]]
+env -i HOME="$tmp/home" PATH="$tmp/bin" python3 -BEs - "$audio" "$prefix" <<'CHECK'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1] + "/tools")
+import oa_console_twin as twin
+twin.profile.ROOT = Path(sys.argv[2]) / "usr/lib/open-apollo/twin-service"
+assert twin.insert_options() == ("off", ["off", "1176", "gray", "bx20st", "live"])
+CHECK
 rm "$four_marker"
 run --prefix "$prefix" "${live[@]}"
 diff -qr --exclude=.installed-by-uaconsole -- "$bx_source" "$bx_bundle"
-[[ ! -e "$rev_bundle" ]]
+[[ ! -e "$bx_stereo_bundle" && ! -e "$rev_bundle" ]]
 rm "$ln_marker" "$live_marker" "$bx_marker" "$rev_marker"
 touch "$dual_marker"
 if run --prefix "$prefix" "${live[@]}" 2>error; then exit 1; fi

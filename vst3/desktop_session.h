@@ -33,10 +33,13 @@ protected:
             skip = lag;
             quiet = 0;
         }
-        bool observe(const Samples& in) {
+        bool observe(const Samples& in, const Samples* right = nullptr) {
             float peak = 0;
             for (float x : in)
                 peak = std::max(peak, std::abs(x));
+            if (right)
+                for (float x : *right)
+                    peak = std::max(peak, std::abs(x));
             if (peak > threshold) {
                 lastPeak = peak;
                 quiet = 0;

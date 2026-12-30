@@ -8,7 +8,7 @@
 
 namespace oa {
 
-// Mono controls in wire order, in the original control's normalized units.
+// Shared controls in wire order, in the original control's normalized units.
 // The DAW can request positions only. It never sees a lease or DSP words.
 using Positions = std::array<uint32_t, 5>;
 #ifdef OA_CLASSIC
@@ -20,6 +20,7 @@ using Positions = std::array<uint32_t, 5>;
 constexpr uint32_t classCode = 0;
 constexpr char effectCategory[] = "Fx|Dynamics|Mono";
 constexpr bool reverb = false;
+constexpr bool stereoBus = false;
 constexpr size_t knobCount = 5;
 constexpr Positions strides{64, 64, 64, 64, 1};
 constexpr Positions maxima{32768, 32768, 32768, 32768, 4};
@@ -33,6 +34,7 @@ struct Title {
     uint32_t code;
     bool spring;
     Positions limits, steps, preset;
+    bool stereo = false;
 
     constexpr uint32_t quantize(size_t index, uint32_t raw) const {
         if (limits[index] != 32768)
@@ -43,7 +45,7 @@ struct Title {
         return cell == (factory + stride / 2) / stride ? factory : cell * stride;
     }
 };
-constexpr Title compiledTitle{OA_KEY, classCode, reverb, maxima, strides, initialPositions};
+constexpr Title compiledTitle{OA_KEY, classCode, reverb, maxima, strides, initialPositions, stereoBus};
 constexpr uint32_t quantize(size_t index, uint32_t raw) {
     return compiledTitle.quantize(index, raw);
 }

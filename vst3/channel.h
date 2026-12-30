@@ -8,7 +8,7 @@
 namespace oa {
 
 // Linux, same host. The owner maps ALSA exclusively. A connected DAW only
-// receives a pair of mono audio queues and normalized controls, never a device fd.
+// receives a pair of audio queues and normalized controls, never a device fd.
 constexpr unsigned rate = 48000;
 constexpr unsigned quantum = 256;
 constexpr unsigned maxHostFrames = 8 * quantum;
@@ -20,6 +20,7 @@ struct Block {
     uint32_t index;
     Samples audio;
     ControlPoint controls;
+    Samples right{}; // audio is left. Publish both sides with one queue index.
 };
 
 struct Queue {

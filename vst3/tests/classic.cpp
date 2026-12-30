@@ -70,7 +70,7 @@ static unsigned spacing(unsigned i) {
     const std::string_view title(OA_KEY);
     if (title == "ae" || title == "reva" || title == "reve")
         return i < 2 ? 1024 : 8192;
-    return title == "eqp" || (title == "bx20" && (i == 1 || i == 2)) ? 1024 : 64;
+    return title == "eqp" || ((title == "bx20" || title == "bx20st") && (i == 1 || i == 2)) ? 1024 : 64;
 }
 
 int main(int argc, char** argv) {
@@ -82,13 +82,15 @@ int main(int argc, char** argv) {
     const auto& factory = module->getFactory();
     const VST3::UID effect(0x7DF193AA, 0xD8694D4B, 0x80DFBC46, 0x27175500 | classCode);
     const VST3::UID controllerClass(0xAB3D4CAE, 0x6E834738, 0xB71C04A0, 0xB0F42200 | classCode);
-    if (std::string_view(OA_KEY) == "eqp") {
+    constexpr bool stereo = std::string_view(OA_KEY) == "bx20st";
+    static_assert(compiledTitle.stereo == stereo);
+    if (stereo || std::string_view(OA_KEY) == "eqp") {
         const auto info = factory.classInfos();
         const auto found = std::find_if(info.begin(), info.end(),
                                         [&](const auto& entry) { return entry.ID() == effect; });
         check(found != info.end());
-        check(found->name() == "Open Apollo Pultec EQP-1A Legacy");
-        check(found->subCategoriesString() == "Fx|EQ|Mono");
+        check(found->name() == (stereo ? "Open Apollo AKG BX 20 Stereo" : "Open Apollo Pultec EQP-1A Legacy"));
+        check(found->subCategoriesString() == (stereo ? "Fx|Reverb|Stereo" : "Fx|EQ|Mono"));
     }
     auto component = factory.createInstance<IComponent>(effect);
     check(component && component->initialize(nullptr) == kResultOk);
@@ -193,13 +195,22 @@ int main(int argc, char** argv) {
     FUnknownPtr<IAudioProcessor> processor(component);
     check(processor && processor->getLatencySamples() == delay);
     check(processor->getTailSamples() == (reverb ? kInfiniteTail : delay));
+    SpeakerArrangement layout = stereo ? SpeakerArr::kStereo : SpeakerArr::kMono;
+    SpeakerArrangement wrongLayout = stereo ? SpeakerArr::kMono : SpeakerArr::kStereo;
+    check(processor->setBusArrangements(&layout, 1, &layout, 1) == kResultTrue);
+    check(processor->setBusArrangements(&wrongLayout, 1, &layout, 1) == kResultFalse);
+    check(processor->setBusArrangements(&layout, 1, &wrongLayout, 1) == kResultFalse);
     ProcessSetup setup{kRealtime, kSample32, quantum, rate};
     check(processor->setupProcessing(setup) == kResultOk);
     HostProcessData data;
     check(data.prepare(*component, quantum, kSample32));
     data.numSamples = quantum;
     data.processMode = kRealtime;
+    check(data.inputs[0].numChannels == (stereo ? 2 : 1));
+    check(data.outputs[0].numChannels == (stereo ? 2 : 1));
     std::fill_n(data.inputs[0].channelBuffers32[0], quantum, .5f);
+    if (stereo)
+        std::fill_n(data.inputs[0].channelBuffers32[1], quantum, -.25f);
     ParameterChanges reports;
     data.outputParameterChanges = &reports;
     auto process = [&](IParameterChanges* edits = nullptr) {
@@ -243,6 +254,17 @@ int main(int argc, char** argv) {
         check(wrong->setActive(false) == kResultOk);
         check(wrong->terminate() == kResultOk);
     }
+    if (stereo) {
+        // A fixed mono owner must never serve the stereo processor, even
+        // with a matching key, shared memory size and class code.
+        Connection fixed, client;
+        std::thread accept([&] {
+            pollfd fd{listener, POLLIN, 0};
+            check(poll(&fd, 1, 2000) == 1 && fixed.offer(listener));
+        });
+        check(!client.connect());
+        accept.join();
+    }
     // Exercise normal DAW discovery, with no environment overrides.
     // The locator intentionally never accepts a root-owned file.
     char runtime[] = "runtime-XXXXXX";
@@ -259,7 +281,7 @@ int main(int argc, char** argv) {
     Connection owner;
     std::thread accept([&] {
         pollfd fd{listener, POLLIN, 0};
-        check(poll(&fd, 1, 2000) == 1 && owner.offer(listener));
+        check(poll(&fd, 1, 2000) == 1 && owner.offer(listener, stereo ? &compiledTitle : nullptr));
     });
     check(component->setActive(true) == kResultOk);
     accept.join();
@@ -269,6 +291,23 @@ int main(int argc, char** argv) {
         check(!setenv(OA_ENV "_SESSION", name, 1));
     }
     processor->setProcessing(true);
+    if (stereo) {
+        check(owner.audio->admission.load() == Admission::waiting);
+        auto*& right = data.inputs[0].channelBuffers32[1];
+        auto* savedRight = right;
+        right = nullptr;
+        check(processor->process(data) == kResultFalse && !owner.audio->demand.load());
+        right = savedRight;
+        for (unsigned i = 0; i <= delay; i += quantum) {
+            process();
+            check(data.outputs[0].silenceFlags == 3);
+            for (int side : {0, 1})
+                for (unsigned j = 0; j < quantum; ++j)
+                    check(data.outputs[0].channelBuffers32[side][j] == 0.f);
+        }
+        check(owner.audio->demand.load() && !owner.audio->send.size());
+        owner.audio->admission.store(Admission::ready);
+    }
     int pair[2];
     check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
     ControlPort control(pair[0]);
@@ -276,6 +315,10 @@ int main(int argc, char** argv) {
     auto sent = [&](Positions expected) {
         check(owner.audio->send.pop(block));
         check(block.controls.positions == expected);
+        for (unsigned i = 0; i < quantum; ++i) {
+            check(block.audio[i] == .5f);
+            check(block.right[i] == (stereo ? -.25f : 0.f));
+        }
         auto tick = [&] { return control.tick(owner.audio, 1, block.run, block.controls); };
         check(tick());
         std::array<uint32_t, 9> req{};
@@ -331,6 +374,36 @@ int main(int argc, char** argv) {
     sent(changed);
     for (unsigned i = 0; i < knobCount; ++i)
         check(controller->getParamNormalized(5 + i) == double(changed[i]) / maxima[i]);
+    if (stereo) {
+        processor->setProcessing(false);
+        processor->setProcessing(true);
+        // In-place processing. Alternate silent inputs and return the
+        // opposite side to exercise independent silence flags and tails.
+        auto** output = data.outputs[0].channelBuffers32;
+        auto** input = data.inputs[0].channelBuffers32;
+        data.outputs[0].channelBuffers32 = input;
+        const unsigned latency = delay / quantum;
+        for (unsigned n = 0; n < latency + 3; ++n) {
+            data.inputs[0].silenceFlags = n == 0 ? 1 : n == 1 ? 2 : 3;
+            std::fill_n(input[0], quantum, .5f);
+            std::fill_n(input[1], quantum, -.25f);
+            process();
+            check(owner.audio->send.pop(block) && block.index == n);
+            check(data.outputs[0].silenceFlags == (n == latency ? 2u : n == latency + 1 ? 1u : 3u));
+            for (unsigned i = 0; i < quantum; ++i) {
+                check(block.audio[i] == (n == 1 ? .5f : 0.f));
+                check(block.right[i] == (n == 0 ? -.25f : 0.f));
+                check(input[0][i] == (n == latency ? -.25f * (i + 1) / quantum : 0.f));
+                check(input[1][i] == (n == latency + 1 ? .5f : 0.f));
+            }
+            std::swap(block.audio, block.right);
+            check(owner.audio->reply.push(block));
+        }
+        data.outputs[0].channelBuffers32 = output;
+        data.inputs[0].silenceFlags = 0;
+        std::fill_n(input[0], quantum, .5f);
+        std::fill_n(input[1], quantum, -.25f);
+    }
     processor->setProcessing(false);
     check(component->setActive(false) == kResultOk);
     owner.close();
@@ -349,8 +422,12 @@ int main(int argc, char** argv) {
     check(bypass.addParameterData(0, index)->addPoint(0, 1., index) == kResultOk);
     for (unsigned i = 0; i <= delay; i += quantum) {
         process(i ? nullptr : &bypass);
-        for (unsigned j = 0; j < quantum; ++j)
+        check(data.outputs[0].silenceFlags == (i == delay ? 0u : stereo ? 3u : 1u));
+        for (unsigned j = 0; j < quantum; ++j) {
             check(data.outputs[0].channelBuffers32[0][j] == (i == delay ? .5f : 0.f));
+            if (stereo)
+                check(data.outputs[0].channelBuffers32[1][j] == (i == delay ? -.25f : 0.f));
+        }
     }
     processor->setProcessing(false);
     check(component->setActive(false) == kResultOk);

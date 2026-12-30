@@ -208,7 +208,8 @@ inline void draw(cairo_t* c, const double* values, int active) {
     cairo_move_to(c, 64, 36);
     cairo_show_text(c, std::string_view(OA_NAME).substr(sizeof("Open Apollo ") - 1).data());
     caption(c, 734, 24, "OPEN APOLLO", 15, accent);
-    caption(c, 734, 41, reverb ? "REVERB  ·  MONO" : equalizer ? "EQ  ·  MONO" : "DYNAMICS  ·  MONO",
+    caption(c, 734, 41, compiledTitle.stereo ? "REVERB  ·  STEREO" :
+            reverb ? "REVERB  ·  MONO" : equalizer ? "EQ  ·  MONO" : "DYNAMICS  ·  MONO",
             11, steel);
     for (size_t i = 0; i < knobCount; ++i) {
         const bool editing = int(i) == active;

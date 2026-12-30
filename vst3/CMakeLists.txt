@@ -118,7 +118,7 @@ if(BUILD_TESTING)
     set_tests_properties(processor-state PROPERTIES ENVIRONMENT "OPEN_APOLLO_1176_PEER_UID=invalid")
 endif()
 
-set(OPEN_APOLLO_CLASSICS "OFF" CACHE STRING "Additional mono inserts (ON or semicolon-separated keys)")
+set(OPEN_APOLLO_CLASSICS "OFF" CACHE STRING "Additional inserts (ON or semicolon-separated keys)")
 if(OPEN_APOLLO_CLASSICS)
     include(classics.cmake)
     if(BUILD_TESTING AND TARGET oa_channel_bx20)
@@ -126,7 +126,7 @@ if(OPEN_APOLLO_CLASSICS)
     endif()
 endif()
 
-# One PCM pair shared by all installed mono titles. The runtime list can
+# One PCM pair shared by all installed titles. The runtime list can
 # narrow this catalog but never enable an unbuilt title.
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/live_titles.inc" CONTENT "${live_titles}")
 find_package(Threads REQUIRED)
@@ -151,6 +151,14 @@ if(BUILD_TESTING AND TARGET oa_channel_gray)
     add_live_test(dual)
     add_test(NAME desktop-four COMMAND oa-dual-test four)
     set_tests_properties(desktop-four PROPERTIES TIMEOUT 10)
+    if(TARGET oa_channel_bx20st)
+        add_test(NAME desktop-stereo COMMAND oa-dual-test stereo)
+        add_test(NAME desktop-tail COMMAND oa-dual-test tail)
+        add_test(NAME desktop-dry-tail COMMAND oa-dual-test dry-tail)
+        add_test(NAME desktop-cancel-tail COMMAND oa-dual-test cancel-tail)
+        set_tests_properties(desktop-stereo desktop-tail desktop-dry-tail desktop-cancel-tail
+                             PROPERTIES TIMEOUT 10)
+    endif()
     if(TARGET oa_channel_bx20)
         add_live_test(live)
     endif()
