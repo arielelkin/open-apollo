@@ -20,11 +20,12 @@ fn disabled(ui: &mut Ui, r: Rect, text: &str) {
 }
 
 pub fn status(s: &Desktop, live: bool) -> &'static str {
-    if s.direct_warning() {
-        return "Input monitoring may still be on";
-    }
+    // A missing final send readback describes uncertainty, not the
+    // reason audio stopped. Keep it separate from the session state.
     match s.phase() {
         _ if s.attached() && s.close_pending() => "Closing Console…",
+        "hold" => "Audio stopped",
+        "lost" => "Connection lost",
         "ready" | "select" | "starting" if s.close_pending() => "Closing audio…",
         "detected" if s.detail() == Some("inactive") => "Apollo detected · Audio inactive",
         "detected" if s.detail() == Some("power") => "Waiting for Apollo power cycle",
@@ -42,6 +43,7 @@ pub fn status(s: &Desktop, live: bool) -> &'static str {
         "closed" if s.detail() == Some("muted") => "Disconnected · Other devices left muted",
         "closed" => "Disconnected",
         "error" => match s.detail() {
+            Some("direct") => "Audio stopped",
             Some("busy") => "System audio in use",
             Some("declined") => "Driver installation cancelled",
             Some("service") => "Driver service unavailable",
@@ -49,9 +51,7 @@ pub fn status(s: &Desktop, live: bool) -> &'static str {
             Some("mixer") => "Mixer already in use",
             _ => "Audio unavailable",
         },
-        "hold" => "Driver active",
         "interrupt" => "Audio interrupted",
-        "lost" => "Connection lost",
         _ => "No Apollo connected",
     }
 }

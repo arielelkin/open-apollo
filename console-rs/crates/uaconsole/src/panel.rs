@@ -293,7 +293,14 @@ pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         if let Some(s) = session {
             if s.direct_warning() {
                 label(ui, Rect::new(28.0, center + 65.0, width - 56.0, 30.0),
-                      "Lower headphone and monitor levels on the Apollo.", 16.0, AMBER, Align::Center);
+                      "Couldn’t verify input monitoring. Lower MON and headphone levels on the Apollo.",
+                      16.0, AMBER, Align::Center);
+            }
+            if s.phase() == "hold" {
+                let y = center + if s.direct_warning() { 98.0 } else { 65.0 };
+                label(ui, Rect::new(28.0, y, width - 56.0, 30.0),
+                      "Switch off speakers before restarting the Apollo to reconnect.",
+                      16.0, DIM, Align::Center);
             }
             desktop::preference(ui, s, width, center);
             // Keep route status and orderly shutdown available if telemetry stops.
