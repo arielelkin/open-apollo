@@ -5,8 +5,12 @@
 #include "public.sdk/source/vst/vsteditcontroller.h"
 #include "parameters.h"
 #include "insert.h"
-#include "legacy.h"
 #include <cairo-xcb.h>
+#ifdef OA_CLASSIC
+#include "classic_face.h"
+#else
+#include "legacy.h"
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -129,7 +133,8 @@ void footer(cairo_t* c, const Values& v, const Signal& signal, int current, bool
     char zoom[12];
     std::snprintf(zoom, sizeof(zoom), "%.0f%%", scale * 100.);
     button(c, zoomX, zoomWidth, zoom, false);
-    button(c, 610, 84, missing ? "NO ART" : "UA PANEL", art);
+    if constexpr (!classCode)
+        button(c, 610, 84, missing ? "NO ART" : "UA PANEL", art);
     button(c, 706, 94, signal.bypassed ? "BYPASSED" : "BYPASS", signal.bypassed);
 }
 
@@ -138,8 +143,10 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
     xcb_connection_t* x = nullptr;
     xcb_window_t window = 0;
     cairo_surface_t* surface = nullptr;
+#ifndef OA_CLASSIC
     void* face = nullptr;
-    std::vector<uint32_t> pixels;
+    std::vector<uint32_t> pixels = std::vector<uint32_t>(width * faceHeight);
+#endif
     int changing = noEdit;
     int lastX = 0, lastY = 0;
     double dragValue = 0., maxZoom = 3.;
@@ -161,22 +168,40 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         setContentScaleFactor(float(*target));
     }
 
-    void draw() {
+    Values readValues() const {
         Values v{};
-        for (ParamID i = 0; i < v.size(); ++i) {
-            double value = controller->getParamNormalized(i);
-            v[i] = std::isfinite(value) ? std::clamp(value, 0., 1.) : 0.;
-        }
+        auto read = [&](ParamID id) {
+            double value = controller->getParamNormalized(id);
+            v[id] = std::isfinite(value) ? std::clamp(value, 0., 1.) : 0.;
+        };
+        for (auto id : writable)
+            read(id);
+        read(status);
+        read(synchronization);
+        if constexpr (!classCode)
+            read(reduction);
+        return v;
+    }
+
+    void draw() {
+        const auto v = readValues();
         if (!dirty && previous == v)
             return;
+        const Signal signal(v);
+        const int active = changing >= int(drive) ? changing - int(drive) : noEdit;
+#ifdef OA_CLASSIC
+        auto* c = cairo_create(surface);
+        cairo_save(c);
+        cairo_scale(c, scale(), double(facePixels()) / faceHeight);
+        classicface::draw(c, v.data() + drive, active);
+        cairo_restore(c);
+#else
         std::array<float, 5> knobs{};
         for (unsigned i = 0; i < knobs.size(); ++i)
             knobs[i] = float(normalized(drive + i, v[drive + i]));
-        const Signal signal(v);
         auto* rgba = reinterpret_cast<uint8_t*>(pixels.data());
         if (!oa_legacy_render_sized(face, rgba, pixels.size() * sizeof(uint32_t), rect.getWidth(), facePixels(),
-                                    knobs.data(), signal.meter(v[reduction]),
-                                    changing >= int(drive) ? changing - int(drive) : noEdit))
+                                    knobs.data(), signal.meter(v[reduction]), active))
             return;
         // The shared renderer is opaque RGBA. Cairo RGB24 is native 0x00RRGGBB.
         for (std::size_t i = 0; i < pixels.size(); ++i) {
@@ -188,12 +213,13 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         auto* c = cairo_create(surface);
         cairo_set_source_surface(c, image, 0, 0);
         cairo_paint(c);
+        cairo_surface_destroy(image);
+#endif
         cairo_translate(c, 0, facePixels());
         cairo_scale(c, scale(), footerScale());
         cairo_translate(c, 0, -faceHeight);
         footer(c, v, signal, changing, art, missing, scale());
         cairo_destroy(c);
-        cairo_surface_destroy(image);
         cairo_surface_flush(surface);
         xcb_flush(x);
         previous = v;
@@ -223,7 +249,11 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         const int px = int(xPixel / scale());
         if (yPixel < facePixels()) {
             const int py = yPixel * faceHeight / facePixels();
+#ifdef OA_CLASSIC
+            auto index = classicface::hit(px, py, readValues().data() + drive, step);
+#else
             auto index = oa_legacy_hit(face, px, py, &step);
+#endif
             return index < 0 ? noEdit : int(drive) + index;
         }
         const int py = faceHeight + int((yPixel - facePixels()) / footerScale());
@@ -233,7 +263,7 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
             return zoomButton;
         if (px >= 706 && px < 800)
             return bypass;
-        if (px >= 610 && px < 694)
+        if (!classCode && px >= 610 && px < 694)
             return artworkButton;
         for (int i = 0; i < 3; ++i) {
             int dx = px - firstFader - i * faderSpacing;
@@ -259,6 +289,7 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
             zoom(e.state & XCB_MOD_MASK_SHIFT);
             return;
         }
+#ifndef OA_CLASSIC
         if (id == artworkButton) {
             bool enable = !art;
             art = oa_legacy_artwork(face, enable) != 0;
@@ -266,21 +297,41 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
             dirty = true;
             return;
         }
+#endif
         // Notification only. Some hosts don't implement gesture bracketing.
         controller->beginEdit(id);
         changing = id;
         lastX = e.event_x;
         lastY = e.event_y;
         dirty = true;
-        double current = controller->getParamNormalized(id);
+        // The LN host may supply an intermediate automation value. Start a
+        // gesture from the same cell the panel displays and the DSP uses.
+        const double current = normalized(id, controller->getParamNormalized(id));
         dragValue = current;
         if (id == bypass)
             update(current >= .5 ? 0. : 1.);
-        else if (e.state & XCB_MOD_MASK_CONTROL)
+        else if (!wheel && (e.state & XCB_MOD_MASK_CONTROL))
             update(defaults[id]);
         else if (wheel) {
-            double amount = id == ratio ? .25 : (e.state & XCB_MOD_MASK_SHIFT) ? .002 : .02;
-            update(current + (e.detail == 4 ? amount : -amount));
+            const double amount = (e.state & XCB_MOD_MASK_SHIFT) ? .002 : .02;
+            const int direction = e.detail == 4 ? 1 : -1;
+#ifdef OA_CLASSIC
+            if (id >= int(drive) && knobs[id - drive].steps[0]) {
+                // Wheel up selects the row above the current one.
+                const int last = maxima[id - drive];
+                const int index = int(std::lround(current * last));
+                update(double(classicface::choice(last + 1, index, -direction)) / last);
+            } else
+#endif
+            if (id >= int(drive)) {
+                // Step from the cell center even when its factory value is off-grid.
+                // update() maps the destination cell back to the exact preset.
+                const auto k = id - drive;
+                const double cells = double(maxima[k]) / strides[k];
+                const double jump = std::max(1., std::round(amount * cells));
+                update((std::round(current * cells) + direction * jump) / cells);
+            } else
+                update(current + direction * amount);
         } else if (step >= 0.)
             update(step);
         else
@@ -326,13 +377,15 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
             xcb_disconnect(x);
         x = nullptr;
         window = 0;
+#ifndef OA_CLASSIC
         oa_legacy_destroy(face);
         face = nullptr;
         art = missing = false;
+#endif
     }
 
 public:
-    explicit View(EditController* c) : EditorView(c), pixels(width * faceHeight) {
+    explicit View(EditController* c) : EditorView(c) {
         rect = ViewRect(0, 0, width, height);
     }
     ~View() override { cleanup(); }
@@ -363,7 +416,9 @@ public:
             return kInvalidArgument;
         if (w != rect.getWidth() || h != rect.getHeight()) {
             end();
+#ifndef OA_CLASSIC
             pixels.resize(w * std::lround(faceHeight * double(w) / width));
+#endif
             if (surface) {
                 const uint32_t dimensions[] = {uint32_t(w), uint32_t(h)};
                 xcb_configure_window(x, window, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, dimensions);
@@ -405,8 +460,12 @@ public:
                                            .8 * s.data->height_in_pixels / height);
                     }
         std::free(attrs);
-        if (!visual || !(face = oa_legacy_create()))
+        if (!visual)
             return failed();
+#ifndef OA_CLASSIC
+        if (!(face = oa_legacy_create()))
+            return failed();
+#endif
         window = xcb_generate_id(x);
         const uint32_t mask = XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_BUTTON_PRESS |
                               XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_BUTTON_1_MOTION |

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "control_port.h"
+#ifdef OA_EDITOR
+#include "classic_face.h"
+#endif
 #include "base/source/fstreamer.h"
+#include "pluginterfaces/gui/iplugview.h"
+#include "pluginterfaces/gui/iplugviewcontentscalesupport.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
 #include "public.sdk/source/common/memorystream.h"
 #include "public.sdk/source/vst/hosting/module.h"
@@ -29,6 +34,37 @@ static void check(bool ok, int line = __builtin_LINE()) {
         std::abort();
     }
 }
+
+#ifdef OA_EDITOR
+static void checkFace() {
+    namespace face = oa::classicface;
+    double values[knobCount]{};
+    for (size_t i = 0; i < knobCount; ++i) {
+        auto click = [&](int y) {
+            float step = -1;
+            check(face::hit(int(face::center(i)), y, values, step) == int(i));
+            return step;
+        };
+        if (!knobs[i].steps[0]) {
+            check(click(face::axis) == -1);
+            continue;
+        }
+        const int count = int(maxima[i]) + 1;
+        for (int j = 0; j < count; ++j) {
+            if (count > 5) {
+                values[i] = double(j) / maxima[i];
+                check(click(face::rowY(3, 0)) == float((j + count - 1) % count) / maxima[i]);
+                check(click(face::rowY(3, 1)) == float(j) / maxima[i]);
+                check(click(face::rowY(3, 2)) == float((j + 1) % count) / maxima[i]);
+            } else {
+                check(click(face::rowY(count, j)) == float(j) / maxima[i]);
+                check(face::choice(count, j, -1) == std::max(j - 1, 0));
+                check(face::choice(count, j, 1) == std::min(j + 1, count - 1));
+            }
+        }
+    }
+}
+#endif
 
 static unsigned spacing(unsigned i) {
     const std::string_view title(OA_KEY);
@@ -61,7 +97,20 @@ int main(int argc, char** argv) {
     check(VST3::UID(cid) == controllerClass);
     auto controller = factory.createInstance<IEditController>(cid);
     check(controller && controller->initialize(nullptr) == kResultOk);
+#ifdef OA_EDITOR
+    {
+        checkFace();
+        auto view = owned(controller->createView(ViewType::kEditor));
+        check(view && view->isPlatformTypeSupported(kPlatformTypeX11EmbedWindowID) == kResultTrue);
+        ViewRect size;
+        check(view->getSize(&size) == kResultOk && size.getWidth() == 820 && size.getHeight() == 346);
+        FUnknownPtr<IPlugViewContentScaleSupport> scale(view);
+        check(scale && scale->setContentScaleFactor(1.25f) == kResultTrue);
+        check(view->getSize(&size) == kResultOk && size.getWidth() == 1025 && size.getHeight() == 433);
+    }
+#else
     check(!controller->createView(ViewType::kEditor));
+#endif
     check(controller->getParameterCount() == int32(knobCount + 6));
     for (int32 i = 0; i < controller->getParameterCount(); ++i) {
         ParameterInfo info{};
@@ -90,7 +139,25 @@ int main(int argc, char** argv) {
             String128 label{};
             check(controller->getParamStringByValue(info.id, double(j) / info.stepCount, label) == kResultOk);
             check(std::u16string(label) == knobs[k].steps[j]);
+            // Host automation can land between choices. Verify the value fed
+            // to both the face and the wheel uses the controller's VST bin.
+            const double offGrid = (j + .95) / (info.stepCount + 1);
+            check(controller->setParamNormalized(info.id, offGrid) == kResultOk);
+            const double snapped = controller->getParamNormalized(info.id);
+            check(snapped == double(j) / info.stepCount);
+#ifdef OA_EDITOR
+            namespace face = oa::classicface;
+            double values[knobCount]{};
+            values[k] = snapped;
+            const int count = info.stepCount + 1;
+            const int row = count > 5 ? face::rowY(3, 1) : face::rowY(count, j);
+            float selected = -1;
+            check(face::hit(int(face::center(k)), row, values, selected) == int(k));
+            check(selected == float(snapped));
+#endif
         }
+        if (info.stepCount)
+            check(controller->setParamNormalized(info.id, info.defaultNormalizedValue) == kResultOk);
     }
 
     // Check both sides of every continuous boundary and the exceptional

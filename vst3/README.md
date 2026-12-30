@@ -338,8 +338,14 @@ drift compensation.
 
 ## Additional mono inserts
 
-These opt-in VST3 classes use the host's generic editor. The 1176LN Legacy
-has the graphical editor and is the only title with a physically verified
+These opt-in VST3 classes have their own X11 panels and share the 1176LN
+Legacy footer. It shows the DSP connection and control sync in words even
+when a host's generic editor displays numbers. Drag a knob vertically or
+scroll over it. Shift makes finer changes where the control allows them.
+Ctrl-click restores the factory setting. **UA PANEL** is exclusive to the
+1176LN Legacy.
+
+The 1176LN Legacy is the only title with a physically verified
 live Twin desktop session. The additional desktop profiles await hardware
 qualification. Rev E is available for offline rehearsal only, with strict
 nine-word control readback. A prior x4 startup readback failure remains
