@@ -178,4 +178,4 @@ def compile_data(key, path, module_store, dsp, startup):
 
 
 if __name__ == "__main__":
-    build_controls(v.arguments(__doc__, ("1176se", "reva", "ae"), "plan"), compile_data)
+    build_controls(v.arguments(__doc__, tuple(table._STEPS), "plan"), compile_data)

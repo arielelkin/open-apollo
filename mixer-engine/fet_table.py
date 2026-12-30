@@ -16,18 +16,24 @@ _MAGIC = b"OAFETV01"
 _HEADER = struct.Struct("<8s8s32s5I")
 _STEPS = {"1176se": (64, 64, 64, 64, 1),
           "reva": (1024, 1024, 8192, 8192, 1),
+          "reve": (1024, 1024, 8192, 8192, 1),
           "ae": (1024, 1024, 8192, 8192, 1)}
 _SE_SPANS = ((6, 12, 4), (6, 17, 1), (6, 20, 16), (6, 36, 11), (6, 50, 3), (6, 54, 2))
 _SE_GAIN = (54, 55, 52, 12, 13, 14, 15, 17)
 
 
-_MODERN_SPANS = (
-    (6, 51, 1), (6, 59, 16), (6, 75, 16), (6, 91, 16), (6, 107, 16),
-    (6, 123, 9), (6, 133, 1), (6, 138, 1), (6, 143, 6), (6, 153, 7),
-    (6, 163, 1), (6, 170, 3), (9, 3, 2),
-)
-# Each Rev A / AE change writes this complete frame once or twice. Words
-# 6:160..161 and 9:0..2 are emitted but absent from the mapper readback.
+def _modern_spans(key):
+    # Rev E observes two additional words at 6:160..161 on every edit.
+    return (
+        (6, 51, 1), (6, 59, 16), (6, 75, 16), (6, 91, 16), (6, 107, 16),
+        (6, 123, 9), (6, 133, 1), (6, 138, 1), (6, 143, 6),
+        (6, 153, 9 if key == "reve" else 7),
+        (6, 163, 1), (6, 170, 3), (9, 3, 2),
+    )
+
+
+# Each modern edit writes this complete frame once or twice. Words 9:0..2
+# are emitted but absent from the mapper readback for all three variants.
 _MODERN_FRAME = (
     *((6, o, 1) for o in (59, 138, 69, 70, 73, 74, 75, 76, 77, 78, 143, 144, 145, 146,
                          160, 161, 147, 148, 153, 154, 155, 156, 157, 79, 80, 81, 71, 72)),
@@ -49,7 +55,7 @@ def _layout(key):
     if key == "1176se":
         # Independent Input, Output, ratio-dependent Attack and Release, Ratio.
         return ((513, 1), (513, 1), (5 * 513, 1), (5 * 513, 1), (5, 25))
-    if key in ("reva", "ae"):
+    if key in ("reva", "ae", "reve"):
         return ((275, len(_TIMING)), (275 * 33, 3), (275 * 33, 3), (33 * 33, 1))
     raise ValueError("unsupported FET class")
 
@@ -95,7 +101,7 @@ class _Table:
         self._pending = None
         self._retired = False
         self._next = 14 if self._legacy else 12
-        self._spans = _SE_SPANS if self._legacy else _MODERN_SPANS
+        self._spans = _SE_SPANS if self._legacy else _modern_spans(key)
         self._memory = {(r, o + i): w for call in startup if call[0] == "read"
                         for _, r, o, words in (call,) for i, w in enumerate(words)}
         self.observations = _observe(self._memory, self._spans)

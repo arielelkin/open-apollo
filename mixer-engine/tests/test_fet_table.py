@@ -16,7 +16,7 @@ SPECS = json.loads((Path(__file__).parents[2] / "vst3/classics.json").read_bytes
 
 def fixture(key):
     spec = SPECS[key]
-    spans = table._SE_SPANS if key == "1176se" else table._MODERN_SPANS
+    spans = table._SE_SPANS if key == "1176se" else table._modern_spans(key)
     startup = [["create", {"render_id": spec["id"]}], ["start"]]
     startup.extend(["read", r, o, [1] * n] for r, o, n in spans)
     raw = table._HEADER.pack(table._MAGIC, key.encode(), table._startup_hash(startup), *spec["defaults"])
@@ -58,7 +58,7 @@ def samples(t):
             values = target
 
 
-@pytest.mark.parametrize("key", ("1176se", "reva", "ae"))
+@pytest.mark.parametrize("key", ("1176se", "reva", "ae", "reve"))
 def test_sweep_rebuilds_every_cell_and_checks_transactions(key):
     raw, startup = fixture(key)
     spec = SPECS[key]
@@ -87,7 +87,7 @@ def test_admission_quantization_and_retirement(key):
     with pytest.raises(ValueError):
         load("ae" if key == "reva" else "reva", raw, startup)
     with pytest.raises(ValueError):
-        load("reve", raw, startup)
+        load("unknown", raw, startup)
     t = load(key, raw, startup)
     initial = tuple(SPECS[key]["defaults"])
     assert t.values == initial
@@ -120,7 +120,7 @@ def test_se_sequence_and_subset_reads():
     assert gain[-4][3][0] == 20
 
 
-@pytest.mark.parametrize("key", ("ae", "reva"))
+@pytest.mark.parametrize("key", ("ae", "reva", "reve"))
 def test_double_frames_are_ordered_and_only_last_is_observed(key):
     t = load(key, *fixture(key))
     for index, seq in [(2, 12), (3, 18), (4, 24)]:
@@ -136,3 +136,18 @@ def test_double_frames_are_ordered_and_only_last_is_observed(key):
             assert words[4:half-1] == words[half+4:-1]
         assert edit.after[1][2][0] == edit.after[6][2][0] == words[-1]
         t.commit(edit, edit.after)
+
+
+@pytest.mark.parametrize("key, width", (("reva", 7), ("ae", 7), ("reve", 9)))
+def test_mapped_readback_width_and_retirement(key, width):
+    t = load(key, *fixture(key))
+    edit = t.plan((0, *t.values[1:]))
+    for spans in (edit.before, edit.after):
+        words, = (words for r, o, words in spans if (r, o) == (6, 153))
+        assert len(words) == width
+    changed = tuple((r, o, (*words[:-1], words[-1] ^ 1) if (r, o) == (6, 153) else words)
+                    for r, o, words in edit.after)
+    with pytest.raises(ValueError, match="retired"):
+        t.commit(edit, changed)
+    with pytest.raises(RuntimeError, match="retired"):
+        t.plan(t.values)

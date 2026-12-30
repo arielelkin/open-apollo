@@ -32,7 +32,7 @@ static void check(bool ok, int line = __builtin_LINE()) {
 
 static unsigned spacing(unsigned i) {
     const std::string_view title(OA_KEY);
-    if (title == "ae" || title == "reva")
+    if (title == "ae" || title == "reva" || title == "reve")
         return i < 2 ? 1024 : 8192;
     return title == "bx20" && (i == 1 || i == 2) ? 1024 : 64;
 }
