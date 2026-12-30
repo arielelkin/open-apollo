@@ -141,6 +141,10 @@ public:
             return kResultFalse;
         return EditController::setParamNormalized(id, normalized(id, x));
     }
+    ParamValue PLUGIN_API plainParamToNormalized(ParamID id, ParamValue plain) override {
+        const auto x = EditController::plainParamToNormalized(id, plain);
+        return std::isfinite(x) ? normalized(id, x) : 0.;
+    }
     ParamValue PLUGIN_API normalizedParamToPlain(ParamID id, ParamValue x) override {
         return EditController::normalizedParamToPlain(id, std::isfinite(x) ? normalized(id, x) : 0.);
     }
@@ -160,7 +164,13 @@ public:
             x = 0.;
             return kResultOk;
         }
-        return EditController::getParamValueByString(id, text, x);
+        auto result = EditController::getParamValueByString(id, text, x);
+        if (classCode && result == kResultOk && id >= drive && id < drive + knobCount) {
+            if (!std::isfinite(x))
+                return kResultFalse;
+            x = normalized(id, x);
+        }
+        return result;
     }
     tresult PLUGIN_API setComponentState(IBStream* stream) override {
         Settings state;

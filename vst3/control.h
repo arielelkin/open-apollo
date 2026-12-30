@@ -20,17 +20,17 @@ using Positions = std::array<uint32_t, 5>;
 constexpr uint32_t classCode = 0;
 constexpr bool reverb = false;
 constexpr size_t knobCount = 5;
+constexpr Positions strides{64, 64, 64, 64, 1};
 constexpr Positions maxima{32768, 32768, 32768, 32768, 4};
 constexpr Positions initialPositions{16384, 20480, 16384, 21823, 0};
 #endif
 
-// Match the owner's lookup. BX20 Bass and Treble share a 33 by 33
-// table. Other controls use 513 cells. Each continuous control reserves
-// the nearest cell for its exact factory value, including LN Release.
+// Reserve the nearest cell for the exact factory value, including
+// LN Release and the coarser Rev A / AE gain and timing banks.
 constexpr uint32_t quantize(size_t index, uint32_t raw) {
     if (maxima[index] != 32768)
         return raw;
-    const unsigned stride = reverb && (index == 1 || index == 2) ? 1024 : 64;
+    const auto stride = strides[index];
     const auto cell = (raw + stride / 2) / stride;
     const auto preset = initialPositions[index];
     return cell == (preset + stride / 2) / stride ? preset : cell * stride;

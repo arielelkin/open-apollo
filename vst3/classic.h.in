@@ -6,6 +6,7 @@
 #define OA_NAME "Open Apollo @display@"
 constexpr uint32_t classCode = @code@;
 constexpr bool reverb = @reverb@;
+constexpr Positions strides{@strides@};
 constexpr Positions maxima{@maximums@};
 constexpr Positions initialPositions{@initial@};
 struct Knob {

@@ -31,7 +31,10 @@ static void check(bool ok, int line = __builtin_LINE()) {
 }
 
 static unsigned spacing(unsigned i) {
-    return std::string_view(OA_KEY) == "bx20" && (i == 1 || i == 2) ? 1024 : 64;
+    const std::string_view title(OA_KEY);
+    if (title == "ae" || title == "reva")
+        return i < 2 ? 1024 : 8192;
+    return title == "bx20" && (i == 1 || i == 2) ? 1024 : 64;
 }
 
 int main(int argc, char** argv) {
@@ -63,7 +66,11 @@ int main(int argc, char** argv) {
         check(controller->getParamNormalized(info.id) == info.defaultNormalizedValue);
         if (!info.stepCount) {
             check(controller->setParamNormalized(info.id, 701. / 32768.) == kResultOk);
-            const double snapped = (spacing(k) == 64 ? 704. : 1024.) / 32768.;
+            const double snapped = (spacing(k) == 64 ? 704. : spacing(k) == 1024 ? 1024. : 0.) / 32768.;
+            if (spacing(k) > 64) {
+                const auto suffix = spacing(k) == 1024 ? u" (33 positions)" : u" (5 positions)";
+                check(std::u16string_view(info.title).find(suffix) != std::u16string_view::npos);
+            }
             check(controller->getParamNormalized(info.id) == snapped);
             check(controller->normalizedParamToPlain(info.id, 701. / 32768.) == 100 * snapped);
             check(controller->setParamNormalized(info.id, info.defaultNormalizedValue) == kResultOk);
@@ -87,6 +94,18 @@ int main(int argc, char** argv) {
             if (initialPositions[i] + step / 2 >= expected && initialPositions[i] < expected + step / 2)
                 expected = initialPositions[i];
             check(quantize(i, raw) == expected);
+            const auto param = 5 + i;
+            const auto snapped = double(expected) / maxima[i];
+            check(controller->plainParamToNormalized(param, 100. * raw / maxima[i]) == snapped);
+            if (raw % step == 0 || raw % step == step / 2) {
+                String128 text{}, intended{};
+                ParamValue parsed = -1.;
+                check(controller->getParamStringByValue(param, double(raw) / maxima[i], text) == kResultOk);
+                check(controller->getParamStringByValue(param, snapped, intended) == kResultOk);
+                check(std::u16string_view(text) == std::u16string_view(intended));
+                check(controller->getParamValueByString(param, text, parsed) == kResultOk);
+                check(parsed == snapped); // Including exact, nonuniform factory cells.
+            }
         }
     }
 
@@ -196,8 +215,9 @@ int main(int argc, char** argv) {
     for (unsigned i = 0; i < knobCount; ++i) {
         int32 index;
         auto* queue = edits.addParameterData(5 + i, index);
-        changed[i] = maxima[i] == 32768 ? (spacing(i) == 64 ? 704 : 1024) : maxima[i];
-        const auto requested = maxima[i] == 32768 ? 701 + i : maxima[i];
+        // A request just below the first nonzero cell must snap up.
+        changed[i] = maxima[i] == 32768 ? spacing(i) : maxima[i];
+        const auto requested = maxima[i] == 32768 ? changed[i] - 3 : maxima[i];
         check(queue && queue->addPoint(quantum, double(requested) / maxima[i], index) == kResultOk);
     }
     process(&edits);
