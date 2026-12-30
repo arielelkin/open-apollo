@@ -1,5 +1,7 @@
 {
   "la2a": {
+    "ids": ["peak", "gain", "mode"],
+    "strides": [64, 64, 1],
     "title": "UAD Teletronix LA-2A Legacy",
     "id": 2075,
     "code": 1,
@@ -10,6 +12,8 @@
     "steps": [[], [], ["Comp", "Limit"]]
   },
   "gray": {
+    "ids": ["peak", "gain", "mode", "emphasis"],
+    "strides": [64, 64, 1, 64],
     "title": "UAD Teletronix LA-2A Gray",
     "id": 2130,
     "code": 2,
@@ -20,6 +24,8 @@
     "steps": [[], [], ["Comp", "Limit"], []]
   },
   "silver": {
+    "ids": ["peak", "gain", "mode", "emphasis"],
+    "strides": [64, 64, 1, 64],
     "title": "UAD Teletronix LA-2A Silver",
     "id": 2130,
     "code": 3,
@@ -30,6 +36,8 @@
     "steps": [[], [], ["Comp", "Limit"], []]
   },
   "la2": {
+    "ids": ["peak", "gain", "emphasis"],
+    "strides": [64, 64, 64],
     "title": "UAD Teletronix LA-2",
     "id": 2130,
     "code": 4,
@@ -40,6 +48,8 @@
     "steps": [[], [], []]
   },
   "1176se": {
+    "ids": ["input", "output", "attack", "release", "ratio"],
+    "strides": [64, 64, 64, 64, 1],
     "title": "UAD UA 1176SE Legacy",
     "id": 2070,
     "code": 5,
@@ -50,6 +60,8 @@
     "steps": [[], [], [], [], ["4:1", "8:1", "12:1", "20:1", "ALL"]]
   },
   "reva": {
+    "ids": ["input", "output", "attack", "release", "ratio"],
+    "strides": [1024, 1024, 8192, 8192, 1],
     "title": "UAD UA 1176 Rev A",
     "id": 2120,
     "code": 6,
@@ -60,6 +72,8 @@
     "steps": [[], [], [], [], ["None", "4:1", "8:1", "12:1", "20:1", "4:1+8:1", "8:1+12:1", "12:1+20:1", "4:1+12:1", "8:1+20:1", "4:1+20:1"]]
   },
   "ae": {
+    "ids": ["input", "output", "attack", "release", "ratio"],
+    "strides": [1024, 1024, 8192, 8192, 1],
     "title": "UAD UA 1176AE",
     "id": 2120,
     "code": 7,
@@ -70,6 +84,8 @@
     "steps": [[], [], [], [], ["None", "2:1", "4:1", "8:1", "20:1", "2:1+4:1", "4:1+8:1", "8:1+20:1", "2:1+8:1", "4:1+20:1", "2:1+20:1"]]
   },
   "reve": {
+    "ids": ["input", "output", "attack", "release", "ratio"],
+    "strides": [1024, 1024, 8192, 8192, 1],
     "title": "UAD UA 1176LN Rev E",
     "id": 2120,
     "code": 8,
@@ -80,6 +96,8 @@
     "steps": [[], [], [], [], ["None", "4:1", "8:1", "12:1", "20:1", "4:1+8:1", "8:1+12:1", "12:1+20:1", "4:1+12:1", "8:1+20:1", "4:1+20:1"]]
   },
   "bx20": {
+    "ids": ["low-cut", "bass", "treble", "predelay", "decay-1"],
+    "strides": [1, 1024, 1024, 64, 64],
     "title": "UAD AKG BX 20",
     "id": 2181,
     "code": 9,
@@ -90,6 +108,8 @@
     "steps": [["Off", "80 Hz"], [], [], [], []]
   },
   "bx20st": {
+    "ids": ["low-cut", "bass", "treble", "predelay", "decay-1"],
+    "strides": [1, 1024, 1024, 64, 64],
     "title": "UAD AKG BX 20",
     "id": 2181,
     "code": 11,
@@ -101,6 +121,8 @@
     "steps": [["Off", "80 Hz"], [], [], [], []]
   },
   "eqp": {
+    "ids": ["lf", "freq", "hf"],
+    "strides": [1024, 1, 1024],
     "title": "UAD Pultec EQP-1A Legacy",
     "id": 2067,
     "code": 10,
@@ -137,6 +159,8 @@
     "strides": [256, 256, 256, 256, 1, 1, 512, 512, 1, 512, 1, 512, 1, 512, 1, 512, 1, 512, 1, 512, 1, 512, 1, 512, 1, 1, 1, 512, 4096, 1, 1, 4096, 8192, 4096, 8192, 4096, 1, 1, 512]
   },
   "eqpst": {
+    "ids": ["lf", "freq", "hf"],
+    "strides": [1024, 1, 1024],
     "title": "UAD Pultec EQP-1A Legacy",
     "id": 2067,
     "code": 12,
