@@ -137,6 +137,7 @@ MODULE_INFO(mkii_live_insert, "1");
 MODULE_INFO(mkii_live_lanes, "2");
 MODULE_INFO(mkii_live_four, "1");
 MODULE_INFO(mkii_bx20st, "1");
+MODULE_INFO(mkii_eqpst, "1");
 static unsigned int mkii_live_lanes;
 module_param(mkii_live_lanes, uint, 0444);
 MODULE_PARM_DESC(mkii_live_lanes,

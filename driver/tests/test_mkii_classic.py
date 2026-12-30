@@ -166,6 +166,13 @@ static void lease(bool deny, int board)
     assert(SEND(q) == -EPERM); /* no production pin matches synthetic inputs */
     fixture.pin = pin;
     host.mkii_classic = &fixture;
+    if (RENDER_ID == 2067) {
+        for (u32 first=0;first<=2;first+=2) {
+            struct ua_plugin_instance paired=q;
+            paired.reserved[0]=0x00190018+(first<<16)+first;
+            assert(SEND(paired)==-EPERM && !paired.handle && !host.n_instances);
+        }
+    }
 #define ALTER(field) do { field ^= 1; assert(SEND(q) == -EPERM); field ^= 1; } while (0)
     ALTER(stage_words[22]); /* tap bit 2 alone isn't the full word */
     ALTER(rows[6].dwords);

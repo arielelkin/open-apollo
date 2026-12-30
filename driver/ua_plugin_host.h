@@ -74,7 +74,7 @@ struct ua_mkii_classic {
 	const char *pin;
 	u32 peak_tag; /* fixed row 9 word 28 on the LA-2 collection */
 	bool la2;
-	bool stereo; /* live-only BX 20 on one aligned pair */
+	bool stereo; /* live-only recipe on one aligned Virtual pair */
 };
 const struct ua_mkii_classic *ua_mkii_classic_lookup(u32 code, u32 id);
 

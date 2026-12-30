@@ -64,7 +64,8 @@ struct ua_plugin_inst {
 	const struct ua_mkii_classic *mkii_profile; /* exact pinned CREATE, immutable */
 	u32 mkii_sequence; /* advances on confirmed writes only */
 	u8 mkii_taps; /* per-handle taps, directory IDs and paired channel counts */
-	u8 mkii_bx_ack; /* post-START stereo widths, then per-mix confirmations */
+	u8 mkii_widths; /* post-START directory and effect widths */
+	u8 mkii_bx_ack; /* BX 20 matrix and per-mix confirmations */
 	u32 mkii_tap_words[2]; /* immutable full words from the staged command list */
 	u32 scratch_base[UA_POOLS];	/* baseline shared by this DSP's claims */
 	u32 scratch_need[UA_POOLS];	/* this chain's minimum scratch */
@@ -129,7 +130,7 @@ bool ua_mkii_insert_available(const struct ua_plugin_host *h)
 
 static bool ua_mkii_virtual_synch(const struct ua_plugin_host *h, u32 synch)
 {
-	/* Only the separately pinned stereo profile may override the mono sentinel. */
+	/* Only separately pinned stereo profiles may override the mono sentinel. */
 	return (h->mkii_virtual == 1 || h->mkii_virtual == 2 || h->mkii_virtual == 4) &&
 	       synch >= 0x00200018 && synch < 0x00200018U + h->mkii_virtual;
 }
@@ -655,19 +656,20 @@ static bool ua_mkii_virtual_rows(const struct ua_memspec_row *rows, unsigned int
 	return true;
 }
 
-/* Pultec EQP-1A Legacy, mono. Rows 10 and 13 are the only control
- * banks. State and delay rows are never SERVICE destinations. */
-static bool ua_mkii_pultec_rows(const struct ua_memspec_row *rows, unsigned int nr)
+/* Pultec EQP-1A Legacy shares the control banks at rows 10 and 13.
+ * Only the final state row grows for stereo. Never expose it to SERVICE. */
+static bool ua_mkii_pultec_rows(const struct ua_memspec_row *rows, unsigned int nr, bool stereo)
 {
+	const struct ua_memspec_row state = { 1, stereo ? 130 : 66, 0x06000010, 2 };
 	static const struct ua_memspec_row effect[] = {
 		{ 1, 26, 8, 0 }, { 1, 14, 0x06000009, 2 },
 		{ 1, 2, 0x0600000a, 2 }, { 2, 2, 0x0600000b, 2 },
 		{ 1, 11, 0x0600000c, 0 }, { 1, 24, 0x0600000d, 2 },
 		{ 2, 24, 0x0600000e, 2 }, { 1, 33, 0x0600000f, 0 },
-		{ 1, 66, 0x06000010, 2 },
 	};
 
-	return nr == 6 + ARRAY_SIZE(effect) && !memcmp(rows + 6, effect, sizeof(effect));
+	return nr == 6 + ARRAY_SIZE(effect) + 1 && !memcmp(rows + 6, effect, sizeof(effect)) &&
+	       !memcmp(rows + nr - 1, &state, sizeof(state));
 }
 
 static bool ua_mkii_pultec_read(unsigned int row, u32 word, unsigned int nr)
@@ -720,7 +722,7 @@ static bool ua_mkii_insert_recipe(const struct ua_memspec_row *rows, unsigned in
 				const struct ua_plugin_host *h,
 				const struct ua_mkii_classic *profile, u32 taps[2])
 {
-	u32 fields[3][17] = {};
+	u32 fields[3][20] = {};
 	u32 id = profile ? profile->id : h->mkii_insert_id;
 	bool pultec = h->mkii_virtual && id == 2067;
 	u32 width = profile && profile->stereo ? 2 : 1;
@@ -730,7 +732,7 @@ static bool ua_mkii_insert_recipe(const struct ua_memspec_row *rows, unsigned in
 
 	if (nr <= effect || rows[1].link != 6 || rows[effect].link != 8 ||
 	    (h->mkii_virtual && !ua_mkii_virtual_rows(rows, nr)) ||
-	    (pultec && !ua_mkii_pultec_rows(rows, nr)))
+	    (pultec && !ua_mkii_pultec_rows(rows, nr, width == 2)))
 		return false;
 	for (i = 0; i < nw; i += len) {
 		u32 row = cmd[i + 1] >> 24, pos = cmd[i + 1] & 0xffffff;
@@ -772,8 +774,16 @@ static bool ua_mkii_insert_recipe(const struct ua_memspec_row *rows, unsigned in
 	for (i = 0; i < 3; i++)
 		if (fields[i][1] != width || fields[i][2] != width)
 			return false;
-	if (width == 2 && (id != 2181 || fields[1][16] != 26 || fields[2][4] != 4))
-		return false;
+	if (width == 2) {
+		if (fields[2][4] != 4)
+			return false;
+		if (pultec) {
+			if (fields[1][16] != 169 || fields[2][19] != 128)
+				return false;
+		} else if (id != 2181 || fields[1][16] != 26) {
+			return false;
+		}
+	}
 	if (h->mkii_virtual &&
 	    (fields[0][4] != 0x22 || fields[1][0] != 0x40000000 ||
 	     fields[1][5] != (profile && id == 2181 ? 2048 : 256) ||
@@ -1597,18 +1607,22 @@ void ua_mkii_retire_orphan(struct ua_device *ua)
 /* A ring receipt alone cannot confirm the paired route. The stereo
  * startup reads back both channel counts at each of the three heads
  * before START, then the directory and effect widths again afterwards.
- * Each subsequent mix transition has its own readback set. */
-static bool ua_mkii_bx_ready(const struct ua_plugin_inst *in)
+ * Only BX 20 needs the matrix and subsequent mix confirmations. */
+static bool ua_mkii_pair_ready(const struct ua_plugin_inst *in)
 {
+	if (in->mkii_widths != 3)
+		return false;
+	if (in->render_id != 2181)
+		return in->render_id == 2067;
 	if (in->mkii_sequence == 23)
-		return in->mkii_bx_ack == 3; /* post-START widths */
+		return true;
 	if (in->mkii_sequence == 26)
 		return in->mkii_bx_ack == 7; /* matrix plus both trailing markers */
 	return in->mkii_sequence > 38 || in->mkii_bx_ack == 15;
 }
 
-static bool ua_mkii_bx_observe(struct ua_plugin_inst *in, u32 row, u32 word,
-			       unsigned int nr, const u32 *values)
+static bool ua_mkii_pair_observe(struct ua_plugin_inst *in, u32 row, u32 word,
+				 unsigned int nr, const u32 *values)
 {
 	u32 seq = in->mkii_sequence - 3;
 
@@ -1617,13 +1631,13 @@ static bool ua_mkii_bx_observe(struct ua_plugin_inst *in, u32 row, u32 word,
 			return false;
 		if (!in->started)
 			in->mkii_taps |= row == 0 ? 16 : row == 1 ? 32 : 64;
-		else if (in->mkii_sequence == 23 && row != 1)
-			in->mkii_bx_ack |= row == 0 ? 1 : 2;
+		else if (row != 1)
+			in->mkii_widths |= row == 0 ? 1 : 2;
 		return true;
 	}
 	if (!row && !word && nr == 3)
 		return values[0] == 0x40000000 && values[1] == 2 && values[2] == 2;
-	if (!in->started || row != 33 || seq < 23 || seq > 35)
+	if (in->render_id != 2181 || !in->started || row != 33 || seq < 23 || seq > 35)
 		return true;
 	if (nr == 1 && (word == 26 || word == 633954)) {
 		if (*values != seq)
@@ -1719,7 +1733,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	} else if (classic && classic->id != 2054) {
 		if (in->render_id != classic->id || in->dsp != 1 || !in->strip_override ||
 		    !ua_mkii_instance_synch(h, in) || ((live || nw) && !in->started) ||
-		    (pultec && !ua_mkii_pultec_rows(in->rows, in->n_priv)) ||
+		    (pultec && !ua_mkii_pultec_rows(in->rows, in->n_priv, classic->stereo)) ||
 		    (nr && (nw || !ua_classic_read(classic, row, word, nr, live, in->started)))) {
 			ret = -EPERM;
 			goto unlock;
@@ -1727,7 +1741,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	} else if (pultec && (live || nw)) {
 		if (in->render_id != 2067 || in->dsp != 1 || !in->strip_override ||
 		    !in->started || !ua_mkii_instance_synch(h, in) ||
-		    !ua_mkii_pultec_rows(in->rows, in->n_priv) ||
+		    !ua_mkii_pultec_rows(in->rows, in->n_priv, false) ||
 		    (nr && (nw || !ua_mkii_pultec_read(row, word, nr)))) {
 			ret = -EPERM;
 			goto unlock;
@@ -1752,7 +1766,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 					   (stereo ? (in->mkii_sequence == 26 || in->mkii_sequence == 29) :
 						     in->mkii_sequence < 29);
 
-			if (!in->started || (stereo && !ua_mkii_bx_ready(in)) ||
+			if (!in->started || (stereo && !ua_mkii_pair_ready(in)) ||
 			    !ua_mkii_effect_write(cmd, nw, effect) ||
 			    (pultec && !classic && !ua_mkii_pultec_write(cmd, nw, in->mkii_sequence)) ||
 			    (classic && !ua_classic_write(classic, cmd, nw, live && !initial_mix,
@@ -1824,7 +1838,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	     ua->audio.clock_lock_changes != x->mkii_clock_changes))
 		ret = -ESTALE;
 	if (!ret && (classic || pultec) && nw) {
-		if (classic && classic->stereo && in->mkii_sequence < 38)
+		if (classic && classic->stereo && classic->id == 2181 && in->mkii_sequence < 38)
 			in->mkii_bx_ack = 0;
 		in->mkii_sequence += classic ? advance : 3;
 	}
@@ -1857,7 +1871,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 					ret = -EPROTO;
 			}
 			if (!ret && classic && classic->stereo &&
-			    !ua_mkii_bx_observe(in, row, word, nr, values))
+			    !ua_mkii_pair_observe(in, row, word, nr, values))
 				ret = -EPROTO;
 			if (h->mkii_insert_id && (row == 1 || row == effect) &&
 			    word <= 4 && word + nr > 4) {
@@ -2341,7 +2355,8 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 			    req.flags != (UA_PLUGIN_CREATE_F_STAGE | UA_PLUGIN_CREATE_F_CHAIN) ||
 			    (ua->host->mkii_virtual ?
 			     (!ua_mkii_virtual_synch(ua->host, req.reserved[0]) &&
-			      !(req.render_id == 2181 && ua_mkii_stereo_synch(ua->host, req.reserved[0]))) :
+			      !((req.render_id == 2181 || req.render_id == 2067) &&
+				ua_mkii_stereo_synch(ua->host, req.reserved[0]))) :
 			     req.reserved[0] != (UA_INST_SPAN_NONE << 16)))
 				return -EPERM;
 			break;

@@ -29,7 +29,7 @@ def stereo_source(monkeypatch):
                                        resources=[live.module(64, 0xf00001, 0x02000000, 3),
                                                   live.module(60, 0xf00002, 1, 2)]))
     body = khost.body
-    profiles, n = re.subn(r'(\.stereo = true,\s*\.pin = ")[0-9a-f]{64}', rf'\g<1>{pin}',
+    profiles, n = re.subn(r'(\.id = 2181, .*\.stereo = true,\s*\.pin = ")[0-9a-f]{64}', rf'\g<1>{pin}',
                           body('ua_mkii_classic.h'))
     assert n == 1
     # Simulate clock loss during the real atomic placement and rollback.
@@ -43,9 +43,7 @@ def stereo_source(monkeypatch):
             ','.join('{' + ','.join(map(str, r)) + '}' for r in rows) + '};\n')
 
 
-def test_stereo_lifecycle(monkeypatch):
-    assert 'MODULE_INFO(mkii_bx20st, "1");' in csrc.source('ua_core.c')
-    live.swap.run(stereo_source(monkeypatch) + r'''
+PAIR_IO = r'''
 static struct ua_plugin_instance pair(unsigned first)
 {
     uintptr_t p=(uintptr_t)bx_cmd;
@@ -83,6 +81,12 @@ static int edit_bx(struct ua_plugin_instance *q,u32 *data,unsigned count)
     return SEND(req);
 }
 #define ONE 0x3f800000u
+'''
+
+
+def test_stereo_lifecycle(monkeypatch):
+    assert 'MODULE_INFO(mkii_bx20st, "1");' in csrc.source('ua_core.c')
+    live.swap.run(stereo_source(monkeypatch) + PAIR_IO + r'''
 static void mix(u32 *data,u32 seq)
 {
     const u32 matrix[]={1,9,10,11,12,13,26,633954};

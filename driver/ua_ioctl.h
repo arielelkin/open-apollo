@@ -1195,7 +1195,11 @@ struct ua_plugin_private {
  * Pool usage was restored, no DSP 1 command or handle was issued and existing
  * routes are unchanged. Recheck CAPS before continuing. An unproven capacity
  * refusal after admission begins returns EIO. A pair counts as one instance
- * but occupies two channels for the BOARD_QUERY and CREATE operation bits. */
+ * but occupies two channels for the BOARD_QUERY and CREATE operation bits.
+ * The additional mkii_eqpst=1 marker allows the pinned stereo Pultec EQP-1A
+ * Legacy recipe on Virtual 1/2 or 3/4. Confirm both widths on rows 0, 1, 6
+ * before START and rows 0, 6 again before the first 28-word EQ edit.
+ * Power stays on. Sequence numbers start at 14 and advance by three. */
 #define UA_PLUGIN_CREATE_F_STAGE	(1u << 2)
 /* START/STAGE chain: Mic carrier followed by one to four licensed effects. */
 #define UA_PLUGIN_CREATE_F_CHAIN	(1u << 3)

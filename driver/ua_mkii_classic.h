@@ -53,17 +53,20 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 	static const struct ua_mkii_classic ln = {
 		.id = 2054, .pin = "1ddd004850257c1eb4cd10f3b6fbebf14071e462a5016dcc4f5cb7f0f97ad7f5"
 	};
-	/* Class 11 is deliberately absent from the static mono selector.
-	 * The two stereo pairs share the same recipe. Check SYNCH separately. */
-	static const struct ua_mkii_classic bx20st = {
-		.id = 2181, .first_sequence = 23, .stereo = true,
-		.pin = "38bf012ad638dd4eebe9e7926ef607ccbccde08dfb68523d765011a9efea48e6"
+	/* Classes 11 and 12 are live only. Both aligned pairs share the
+	 * same recipe per effect. Check SYNCH separately. */
+	static const struct ua_mkii_classic paired[] = {
+		{ .id = 2181, .first_sequence = 23, .stereo = true,
+		  .pin = "38bf012ad638dd4eebe9e7926ef607ccbccde08dfb68523d765011a9efea48e6" },
+		{ .id = 2067, .first_sequence = 14, .stereo = true,
+		  .pin = "c2f73802ab8bdc08aa7eace748122002f6fd344fcb1c600797a7503ccf84c620" },
 	};
 	const struct ua_mkii_classic *p;
 	unsigned int i;
 
-	if (req->render_id == bx20st.id && ua_classic_recipe(&bx20st, req, sha, rows, cmd))
-		return &bx20st;
+	for (i = 0; i < ARRAY_SIZE(paired); i++)
+		if (req->render_id == paired[i].id && ua_classic_recipe(&paired[i], req, sha, rows, cmd))
+			return &paired[i];
 	if (req->render_id == ln.id)
 		return ua_classic_recipe(&ln, req, sha, rows, cmd) ? &ln : NULL;
 	for (i = 1; i <= 10; i++) {
@@ -143,7 +146,7 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		if (AT(list[i].row, list[i].word, list[i].count)) \
 			return true; \
 } while (0)
-	if (p->stereo && (AT(0,1,2) || (started && live && AT(33,9,5))))
+	if (p->stereo && (AT(0,1,2) || (p->id == 2181 && started && live && AT(33,9,5))))
 		return true;
 	if (!live && ua_mkii_route_read(row, word, count))
 		return true;
