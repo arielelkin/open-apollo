@@ -22,7 +22,7 @@ def pcm_gates():
 #define ua_mkii_desktop() host.mkii_desktop_insert
 static bool fresh = true;
 #define ua_mkii_monitor_fresh(u) fresh
-#define ua_mkii_link_failure(u) (insert_link ? NULL : "link")
+#define ua_mkii_link_failure(u,c) (insert_link ? NULL : "link")
 #define UA_AX_CTRL_START 15
 #define UA_AX_CTRL_EXT_MODE 512
 #define ua_read(u,r) ((r) ? 7 : ax_control)
@@ -167,23 +167,25 @@ def configure_mkii(monkeypatch):
 #define UA_REAL_MKII_INSERT 1
 #define UA_DIR_REC 0
 #define UA_DIR_PLAY 1
-static bool timer_locked, dma_locked, late_stop;
+static bool timer_locked, dma_locked, late_stop, dma_busy;
 #define spin_lock_irqsave(l,f) (assert(!timer_locked), timer_locked = true, (f) = 0)
 #define spin_unlock_irqrestore(l,f) (assert(timer_locked), timer_locked = false, (void)(f))
-#define down_read_trylock(l) (assert(!dma_locked), (late_stop ? ++a->mkii_stops : 0), dma_locked = true)
+#define down_read_trylock(l) (assert(!dma_locked), (late_stop ? ++a->mkii_stops : 0), dma_locked = !dma_busy)
 #define up_read(l) (assert(dma_locked && !timer_locked), dma_locked = false)
-bool ua_mkii_layout_ready(struct ua_device *ua, bool bench_input);
-const char *ua_mkii_monitor_failure(struct ua_device *ua, bool bench_input);
-#define ua_mkii_layout_ready(u,b) ((u)->host->mkii_virtual ? ua_mkii_layout_ready(u,b) : insert_link)
-#define ua_mkii_monitor_failure(u,b) ((u)->host->mkii_virtual && ua_mkii_monitor_failure(u,b))
+bool ua_mkii_layout_ready(struct ua_device *ua, bool bench_input, struct ua_mkii_check *check);
+const char *ua_mkii_monitor_failure(struct ua_device *ua, bool bench_input, struct ua_mkii_check *check);
+#define ua_mkii_layout_ready(u,b,c) ((u)->host->mkii_virtual ? ua_mkii_layout_ready(u,b,c) : insert_link)
+#define ua_mkii_monitor_failure(u,b,c) ((u)->host->mkii_virtual ? ua_mkii_monitor_failure(u,b,c) : NULL)
 #define ua_mkii_link_ready(u) insert_link
 #define UA_REG_AX_CONTROL 0
 #define UA_REG_DMA_CTRL 1
 static unsigned ax_control;
 #define ua_read(u,r) ((r) ? 7 : ax_control)
 """ + '\n'.join(csrc.extract(core, sig) for sig in (
-        'bool ua_mkii_insert_stopped(', 'bool ua_mkii_insert_ready(',
-        'void ua_mkii_release_running(', 'static bool ua_mkii_running_locked(',
+        'bool ua_mkii_insert_stopped(', 'static bool ua_mkii_insert_check(',
+        'bool ua_mkii_insert_ready(',
+        'void ua_mkii_release_running(', 'static const char *ua_mkii_running_failure(',
+        'static bool ua_mkii_running_locked(',
         'bool ua_mkii_insert_hold(',
         'static bool ua_mkii_payload_ready(')) + '\n#undef ua_read\n'
     monkeypatch.setattr(swap.license, 'LIC_STUBS', stubs.replace(before, real))

@@ -64,9 +64,17 @@ The opt-in four-channel profile uses the Twin's remaining Virtual 3/4
 pair. The PCM tests check the captured channel map and reject writes
 outside the selected outputs. Simulated DAW clients check independent
 automation, delay alignment, a stalled client, a fifth waiting processor
-and reuse of a middle slot. Physical validation still covers two lanes.
+and reuse of a middle slot. On the Twin all four paths calibrated,
+and 1176LN Legacy and Gray started. Only the two-lane session has
+verified simultaneous effect audio.
 
 ### Stereo spring return
+
+**Hardware validation blocked.** The first Twin MkII DUO trial could
+not verify [stereo START](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session).
+The command queue advanced through all nine entries. The resulting
+routes and audio state are unknown. Both the workflow below and direct
+monitoring alongside four Virtual channels have software coverage only.
 
 The [paired service profile](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session)
 adds a distinct stereo BX 20 VST3 with one set of parameters. Use the
@@ -87,10 +95,8 @@ decays. Include that time in real-time exports. The VST3 reports an open
 tail and continues receiving both channels through digital silence.
 Deleting the plug-in removes its audible return. The service drains
 both channels before reuse and keeps the pair reserved until shutdown
-if it cannot confirm silence. Adjacent mono instances can keep working.
-
-The four-channel, stereo and concurrent monitoring paths have software
-coverage. Their combined use still needs a Twin hardware check.
+if it cannot confirm silence. Adjacent mono instances can keep working
+after a tail timeout, provided the driver still confirms their DSP state.
 
 For an Ardour mix, route each track to Master and add a post-fader
 internal aux send to Spring. In Ardour 8.4 with simulated DSP returns,

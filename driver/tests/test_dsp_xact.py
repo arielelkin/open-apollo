@@ -428,6 +428,12 @@ int main(void)
 
 def test_epoch_change_refuses_and_goes_stale():
     run(r'''
+static void change_epoch(void)
+{
+	host.epoch++;
+	on_tick = NULL;
+}
+
 int main(void)
 {
 	struct ua_xact *x;
@@ -457,6 +463,15 @@ int main(void)
 	stalled = false;
 	fpga_tick();
 	locked_reclaim();
+	assert(!host.xact_count && !dma_live && !k_objects);
+
+	/* Ordinary transactions retain the original warning only. */
+	k_log_reset();
+	x = upload(10, 0xc2);
+	on_tick = change_epoch;
+	assert(ua_xact_run(&dev, x, UA_XACT_WAIT_MS) == -ESTALE);
+	assert(quarantined[0] && K_HAS("ended -") && !K_HAS("stale transaction"));
+	locked_done(x);
 	assert(!host.xact_count && !dma_live && !k_objects);
 	return 0;
 }

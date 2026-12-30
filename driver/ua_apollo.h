@@ -1528,6 +1528,7 @@ struct ua_dsp_ext {
 };
 
 struct ua_plugin_host;
+struct ua_mkii_check;
 
 /* The monitor transaction belongs to one device and one transport.
  * All fields are protected by ua->lock.
@@ -1950,6 +1951,7 @@ bool ua_notif_irq_enabled(void);
 void ua_audio_period_wd_cancel(struct ua_device *ua);
 void ua_audio_stop_period_timer(struct ua_device *ua);
 bool ua_audio_plugin_rate_ready(struct ua_device *ua);
+bool ua_audio_plugin_rate_check(struct ua_device *ua, struct ua_mkii_check *check);
 extern bool mkii_capture_once;
 extern bool ua_mkii_panel_test;
 extern bool ua_mkii_duplex;
@@ -1957,9 +1959,11 @@ bool ua_mkii_desktop(void);
 bool ua_mkii_relay_profile(void);
 int ua_audio_mkii_clock_48k(struct ua_device *ua, const char **phase);
 bool ua_mkii_clock_idle(struct ua_device *ua);
-const char *ua_mkii_link_failure(struct ua_device *ua);
-bool ua_mkii_layout_ready(struct ua_device *ua, bool bench_input);
-const char *ua_mkii_monitor_failure(struct ua_device *ua, bool bench_input);
+const char *ua_mkii_link_failure(struct ua_device *ua, struct ua_mkii_check *check);
+bool ua_mkii_layout_ready(struct ua_device *ua, bool bench_input,
+			  struct ua_mkii_check *check);
+const char *ua_mkii_monitor_failure(struct ua_device *ua, bool bench_input,
+				    struct ua_mkii_check *check);
 u32 ua_mkii_hp_ceiling(struct ua_device *ua);
 bool ua_mkii_line_ceilings(struct ua_device *ua, u32 limits[2]);
 int ua_mkii_controls_init(struct ua_device *ua);

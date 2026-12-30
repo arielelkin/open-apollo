@@ -7,7 +7,7 @@ import khost
 
 def test_idle_clock():
     core, audio, dsp = (csrc.source('ua_' + name + '.c') for name in ('core', 'audio', 'dsp'))
-    code = [khost.PREFIX, csrc.source('tests/mkii_clock.c').split('/* driver */')[0]]
+    code = [khost.PREFIX, csrc.mkii_check(), csrc.source('tests/mkii_clock.c').split('/* driver */')[0]]
     for source, signatures in (
         (csrc.source('ua_plugin_host.h'), ('static inline bool ua_mkii_insert_confirmed',)),
         (dsp, ('int ua_dsp_ring_update_pos', 'unsigned int ua_dsp_ring_pending',
@@ -15,12 +15,13 @@ def test_idle_clock():
         (audio, ('static bool ua_io_desc_same', 'static bool ua_io_desc_store',
                  'static bool ua_io_desc_read_locked', 'static void ua_clock_lock_update',
                  'static int ua_audio_clock_change_locked', 'static int ua_audio_rate_ack_send',
-                 'bool ua_audio_plugin_rate_ready')),
+                 'bool ua_audio_plugin_rate_check', 'bool ua_audio_plugin_rate_ready')),
         (core, ('const char *ua_mkii_link_failure', 'static bool ua_mkii_link_ready',
                 'static bool ua_mkii_payload_ready', 'static bool ua_mkii_clock_drained',
                 'bool ua_mkii_relay_profile', 'static bool ua_mkii_clock_profile',
                 'bool ua_mkii_inventory', 'bool ua_mkii_inventory_ready',
-                'bool ua_mkii_insert_stopped', 'bool ua_mkii_insert_ready', 'bool ua_mkii_clock_idle')),
+                'bool ua_mkii_insert_stopped', 'static bool ua_mkii_insert_check',
+                'bool ua_mkii_insert_ready', 'bool ua_mkii_clock_idle')),
         (audio, ('static bool ua_mkii_clock_map', 'int ua_audio_mkii_clock_48k')),
         (core, ('static ssize_t mkii_clock_48k_store', 'bool ua_mkii_virtual_panel_ready',
                 'static ssize_t mkii_strips_start_store')),

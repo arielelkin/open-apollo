@@ -37,6 +37,7 @@ static int ua_dsp_ring_send_raw(struct ua_device *ua, unsigned int dsp,
     code += csrc.extract(audio, 'static unsigned int ua_rate_hz(')
     code += csrc.extract(audio, 'static int ua_audio_rate_ack_send(')
     code += csrc.extract(audio, 'static void ua_audio_post_start_clock(')
+    code += csrc.mkii_check() + csrc.extract(audio, 'bool ua_audio_plugin_rate_check(')
     code += csrc.extract(audio, 'bool ua_audio_plugin_rate_ready(') + r'''
 int main(void)
 {

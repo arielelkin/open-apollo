@@ -25,7 +25,7 @@ enum { UA_DIR_PLAY, UA_DIR_REC, UA_DIRS };
 #define ua_io_desc_log(ua, dir, why) ((void)0)
 #define ua_audio_read_fw_latency(ua, why) ((void)0)
 #define ua_mkii_desktop() desktop
-#define ua_mkii_dsp_failure(ua) NULL
+#define ua_mkii_dsp_failure(ua, check) NULL
 #define ua_mkii_monitor_fresh(ua) true
 #define ua_mkii_panel_words_valid(rb) true
 #define ua_mkii_line_parked(mon) ((mon) == 0x10000)
@@ -61,9 +61,9 @@ struct device { struct ua_device *driver; };
 struct device_attribute;
 static bool mkii_inventory, owned[2], pools_idle, layout, running_ok;
 static int direct;
-#define ua_mkii_layout_ready(ua, bench) layout
+#define ua_mkii_layout_ready(ua, bench, check) layout
 #define ua_strips_mkii_monitor(ua) direct
-#define ua_mkii_monitor_failure(ua, bench) (!running_ok)
+#define ua_mkii_monitor_failure(ua, bench, check) (running_ok ? NULL : "monitor")
 #define ua_plugin_dsp_admitted(u, i) owned[i]
 #define ua_pool_owner_idle(pool) pools_idle
 struct ua_mkii_classic { u32 id; };
@@ -259,18 +259,18 @@ static void insert_ready_test(void)
 	sample(0x201);
 	assert(unit.audio.clock_lock_valid && unit.audio.clock_locked && !unit.audio.clock_lock_changes);
 	assert(ua_mkii_insert_ready(&unit, false, true));
-	assert(!ua_mkii_virtual_panel_ready(&unit));
+	assert(!ua_mkii_virtual_panel_ready(&unit, NULL));
 	unit.mixer_rb_seen = true;
-	assert(ua_mkii_virtual_panel_ready(&unit));
+	assert(ua_mkii_virtual_panel_ready(&unit, NULL));
 	for (unsigned i = 0; i < 17; i++) {
 		unit.mixer_rb_data[2] ^= BIT(i);
-		assert(!ua_mkii_virtual_panel_ready(&unit));
+		assert(!ua_mkii_virtual_panel_ready(&unit, NULL));
 		unit.mixer_rb_data[2] ^= BIT(i);
 	}
 	unit.mixer_rb_data[6] = BIT(8);
-	assert(!ua_mkii_virtual_panel_ready(&unit));
+	assert(!ua_mkii_virtual_panel_ready(&unit, NULL));
 	unit.mixer_rb_data[6] = BIT(28);
-	assert(!ua_mkii_virtual_panel_ready(&unit));
+	assert(!ua_mkii_virtual_panel_ready(&unit, NULL));
 	unit.mixer_rb_data[6] = 0;
 #define DENY(field, value) do { \
 	typeof(field) saved = field; field = value; \
@@ -305,10 +305,10 @@ static void insert_ready_test(void)
 	assert(ua_mkii_insert_ready(&unit, true, true));
 	host.mkii_desktop_insert = true;
 	unit.mixer_rb_data[2] = 192;
-	assert(ua_mkii_virtual_panel_ready(&unit));
+	assert(ua_mkii_virtual_panel_ready(&unit, NULL));
 	assert(ua_mkii_insert_ready(&unit, true, true));
 	unit.audio.running_subs = BIT(UA_DIR_PLAY);
-	assert(!ua_mkii_virtual_panel_ready(&unit));
+	assert(!ua_mkii_virtual_panel_ready(&unit, NULL));
 	assert(!ua_mkii_insert_ready(&unit, true, true));
 	assert(ua_mkii_payload_ready(&unit)); /* STOP alone leaves the link healthy. */
 	sample(0x200);

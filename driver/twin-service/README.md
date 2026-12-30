@@ -326,6 +326,24 @@ when only mono effects are installed. The service checks both markers before loa
 the module, checks the selected pair's data and requires a fresh board
 grant. The mono BX 20 profile remains separate.
 
+On the Twin MkII DUO the first paired BX 20 START on Virtual 3/4 ended
+with `-ESTALE` after the two mono inserts had started. Do not retry
+that session. The command queue had advanced through all nine entries.
+START requests no reply, so the queue position alone cannot identify
+the active input routes. DSP 1 owns both analog strips, all four
+Virtual strips and the inserts. Resetting that DSP would interrupt
+all of them.
+
+An "unproven" transaction and quarantine identify an uncertain write.
+Neither `-ESTALE` alone nor a missing log proves nonpublication. The
+owner can also lose its epoch after a successful transaction. For a live
+START that goes stale inside `ua_xact_run()` after publication, check
+`phase=poll` or `phase=retired` and `check=` in the kernel log. A rejected
+register check also records the original sample. A clean later snapshot
+cannot verify a prior route change. Keep the affected DSP quarantined
+after an uncertain write. A refused, unpublished START still owns its
+staged resources until verified retirement.
+
 For **paired Pultec EQP-1A Legacy**, use
 `--live-inserts --live-lanes 4 --classic eqpst="$WORK/eqpst"`.
 The installer and service additionally require `mkii_eqpst=1` for this

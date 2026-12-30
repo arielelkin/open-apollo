@@ -124,7 +124,7 @@ static bool ua_mkii_desktop_eligible(struct ua_device *ua, enum ua_mkii_panel_sc
 	    !ua_mkii_panel_eligible(ua, scope))
 		return false;
 	if (scope == UA_MKII_LINE &&
-	    (!ua->mkii_test || !ua_mkii_duplex || !ua_mkii_layout_ready(ua, false) ||
+	    (!ua->mkii_test || !ua_mkii_duplex || !ua_mkii_layout_ready(ua, false, NULL) ||
 	     !ua->audio.connected || ua->audio.sample_rate != 48000 || ua->audio.rate_acked != 48000 ||
 	     ua->audio.clock_source != 0x0c || ua->audio.rate_index != 2))
 		return false;
@@ -439,7 +439,7 @@ static int ua_mkii_monitor_sample(struct ua_device *ua,
 	     ua_strips_mkii_monitor(ua) < 0) ||
 	    (scope == UA_MKII_LINE && !ua_mkii_line_ready(ua)))
 		return -EIO;
-	reason = ua_mkii_monitor_failure(ua, scope == UA_MKII_BENCH_INPUT && mkii_controls == 2);
+	reason = ua_mkii_monitor_failure(ua, scope == UA_MKII_BENCH_INPUT && mkii_controls == 2, NULL);
 	if (reason) {
 		ua_mkii_preamp_failed(ua, reason, -EIO);
 		return -EIO;

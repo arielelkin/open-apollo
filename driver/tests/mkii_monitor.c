@@ -163,8 +163,8 @@ static bool down_read_trylock(int *lock)
 }
 
 static int insert_monitor(struct ua_device *);
-static bool insert_layout(struct ua_device *, bool);
-bool ua_mkii_virtual_panel_ready(struct ua_device *);
+static bool insert_layout(struct ua_device *, bool, struct ua_mkii_check *);
+bool ua_mkii_virtual_panel_ready(struct ua_device *, struct ua_mkii_check *);
 static u32 routed;
 static void ua_plugin_quarantine(struct ua_device *u, unsigned int dsp, const char *why, int ret)
 {
@@ -181,11 +181,11 @@ static bool ua_dsp_cr_matches(struct ua_device *u, u32 bus, u32 gain)
 	assert(u->lock && (bus == 0 || bus == 1 || bus == 24));
 	return gain == ((routed & BIT(bus)) ? UA_MKII_CENTER_GAIN : 0);
 }
-static bool ua_mkii_layout_ready(struct ua_device *u, bool bench_input)
+static bool ua_mkii_layout_ready(struct ua_device *u, bool bench_input, struct ua_mkii_check *check)
 {
 	assert(u->lock && !u->audio.timer_lock);
 	if (u->host && u->host->mkii_desktop_insert)
-		return insert_layout(u, bench_input);
+		return insert_layout(u, bench_input, check);
 	assert(!bench_input || (u->audio.transport_running && mkii_controls == 2));
 	if (mkii_controls != 3 && !bench_input && (u->mixer_rb_data[0] & 65) != 65)
 		return false;
@@ -1558,6 +1558,28 @@ static void desktop_relays(void)
 	rb[0] &= ~BIT(0);
 	bench_hp(80);
 	assert(!change(UA_MKII_MICPAD1, 1));
+}
+
+/* The live insert uses these same gates. Every failure must describe the
+ * original sample, including the two separate reads of RATE_INFO. */
+static void receipt_samples(void)
+{
+	for (unsigned int i = 0; i < ARRAY_SIZE(readiness); i++) {
+		struct ua_mkii_check check = { .dsp = -1 };
+		const char *reason;
+		u32 reg = readiness[i].reg;
+
+		source_runtime(3);
+		fail_read = i + 1;
+		fail_value = i == 1 ? 0x205 : U32_MAX;
+		mutex_lock(&unit.lock);
+		reason = ua_mkii_monitor_failure(&unit, false, &check);
+		mutex_unlock(&unit.lock);
+		assert(reason && !strcmp(reason, readiness[i].reason));
+		assert(check.sampled && check.reg == reg && check.value == fail_value);
+		assert(check.dsp == (reg >= 0x1000 ? 1 : reg >= 0x800 ? 0 : -1));
+		assert(reads == fail_read && !writes && !sends);
+	}
 }
 
 static void source_readiness(void)
@@ -3053,6 +3075,7 @@ int main(void)
 	preamp_ack(3);
 	desktop_source();
 	desktop_relays();
+	receipt_samples();
 	source_readiness();
 	preamp_failure();
 	headphones();

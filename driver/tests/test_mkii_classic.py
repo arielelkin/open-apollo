@@ -37,6 +37,7 @@ def test_developer_lease(monkeypatch, code, render_id):
     fence = r'''
 static u32 observed;
 #define UA_REAL_MKII_INSERT 1
+#define ua_mkii_insert_check(u,r,v,c) ua_mkii_insert_ready(u,r,v)
 #define UA_DIR_REC 0
 #define UA_DIR_PLAY 1
 static bool timer_locked, dma_locked;
@@ -46,7 +47,7 @@ static unsigned holds;
 #define down_read_trylock(l) (assert(!dma_locked), holds++, dma_locked=true)
 #define up_read(l) (assert(dma_locked && !timer_locked), dma_locked=false)
 ''' + '\n'.join(csrc.extract(core, sig) for sig in (
-        'void ua_mkii_release_running(', 'static bool ua_mkii_running_locked(',
+        'void ua_mkii_release_running(', 'static const char *ua_mkii_running_failure(',
         'bool ua_mkii_insert_hold('))
     monkeypatch.setattr(swap.license, 'LIC_STUBS', swap.license.LIC_STUBS + fence + '\n')
 

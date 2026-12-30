@@ -194,7 +194,21 @@ static void add_mono_peers(struct ua_plugin_instance *q,unsigned peer)
     }
 }
 enum scenario { OK, ORPHAN, BAD_WIDTH, BAD_POST_WIDTH, BAD_MATRIX, BAD_MIX, STALE_MARKER,
-                SECOND_PAIR, PAIR_FIRST, CANCEL_STAGE, PARTIAL, LOST_PLACEMENT, RETIRE_STOP };
+                SECOND_PAIR, PAIR_FIRST, CANCEL_STAGE, PARTIAL, LOST_PLACEMENT, RETIRE_STOP,
+                START_REFUSED_SOLO, START_EPOCH, START_REFUSED, START_UNPROVEN };
+static unsigned prefix;
+static void lose_epoch(void)
+{
+    assert(!dma_locked && !timer_locked && pos[2]!=target[2]);
+    host.epoch++;
+    on_tick=NULL;
+}
+static void lose_dma_check(void)
+{
+    assert(!dma_locked && !timer_locked && pos[2]!=target[2]);
+    dma_busy=true;
+    on_tick=NULL;
+}
 static void run_pair(unsigned first,enum scenario fault)
 {
     const bool desktop=true;
@@ -236,7 +250,7 @@ static void run_pair(unsigned first,enum scenario fault)
         ua_plugin_file_release(&file_a);
         goto close;
     }
-    if (fault==PAIR_FIRST || fault==CANCEL_STAGE)
+    if (fault==PAIR_FIRST || fault==CANCEL_STAGE || fault==START_REFUSED_SOLO)
         goto stage;
     if (fault==OK) {
         bad=pair(first);
@@ -336,6 +350,61 @@ stage:
     assert(!read_bx(&q,6,1,width,2));
     struct ua_plugin_instance start=checked_start(&q);
     unsigned c=dev.dsp[1].cmd.write_ptr;
+    if (fault==START_REFUSED || fault==START_REFUSED_SOLO) {
+        /* Fail any slot, or the DMA guard after packing the entire packet. */
+        assert(!ua_pool_read_usage(host.dsp[1].pools,held));
+        sent=nbells;
+        unsigned before=nputs;
+        if (prefix==9 || fault==START_REFUSED_SOLO) dma_busy=true;
+        else fail_put_at=nputs+prefix;
+        assert(SEND(start)==-EBUSY && nbells==sent && !in->started);
+        if (dma_busy) assert(nputs==before+9);
+        dma_busy=false;
+        fail_put_at=~0u;
+        assert(caps()==268 && dev.dsp[1].cmd.write_ptr==c);
+        assert(!ua_pool_read_usage(host.dsp[1].pools,after) && !memcmp(held,after,sizeof(held)));
+        if (fault==START_REFUSED_SOLO) {
+            assert(!destroy(&file_a,q.handle) && nbells==sent+1 && caps()==3);
+            assert(!host.n_instances && host.dsp[1].releases==2 && !host.dsp[1].stops);
+            assert_no_routes(initial);
+            goto close;
+        }
+        /* Both synthetic modules are shared with the mono peers. */
+        assert(!destroy(&file_a,q.handle) && nbells==sent && caps()==15);
+        assert(dev.dsp[1].cmd.write_ptr==c && host.n_instances==2);
+        check_tap(&a);
+        check_tap(&b);
+        assert(!destroy(&file_a,b.handle) && !destroy(&file_a,a.handle));
+        goto close;
+    }
+    if (fault==START_UNPROVEN || fault==START_EPOCH) {
+        /* The ring may advance through any prefix of the START packet.
+         * This models command consumption, not the resulting routes. */
+        unsigned progress=fault==START_EPOCH ? 9 : prefix;
+        assert(!ua_pool_read_usage(host.dsp[1].pools,held));
+        sent=nbells;
+        k_log_reset();
+        consume_limit=consumed+progress;
+        if (progress==9) on_tick=fault==START_EPOCH ? lose_epoch : lose_dma_check;
+        assert(SEND(start)==(progress==9 ? -ESTALE : -ETIMEDOUT));
+        if (fault==START_EPOCH) assert(K_HAS("phase=poll check=epoch"));
+        else if (progress==9) assert(dma_busy && K_HAS("phase=retired check=dma_busy"));
+        assert(!on_tick);
+        dma_busy=false;
+        assert(nbells==sent+1 && pos[2]==((c+progress)&1023) && target[2]==((c+9)&1023));
+        assert(host.dsp[1].quarantined && in->started && host.xact_count==(progress!=9));
+        /* A late drain lets us reclaim the transaction, never the resources
+         * whose route was not established. Do not retry START or STOP. */
+        consume_limit=~0u;
+        fpga_tick();
+        mutex_lock(&dev.lock);
+        ua_xact_reclaim(&dev);
+        mutex_unlock(&dev.lock);
+        assert(!host.xact_count && host.dsp[1].quarantined && nbells==sent+1);
+        assert(SEND(start)<0 && nbells==sent+1);
+        assert(!ua_pool_read_usage(host.dsp[1].pools,after) && !memcmp(held,after,sizeof(held)));
+        goto failed;
+    }
     assert(!SEND(start) && in->started);
     if (fault==PAIR_FIRST) {
         assert(host.n_instances==1 && caps()==15);
@@ -424,6 +493,7 @@ stage:
         assert(!ua_pool_read_usage(host.dsp[1].pools,held));
         c=dev.dsp[1].cmd.write_ptr;
         if (fault==RETIRE_STOP) {
+            sent=nbells;
             on_tick=stop_in_service;
             assert(destroy(&file_a,q.handle)==-ESTALE && !on_tick && host.dsp[1].quarantined);
             assert(!ua_pool_read_usage(host.dsp[1].pools,after) && !memcmp(held,after,sizeof(held)));
@@ -460,8 +530,12 @@ close:
         assert_no_routes(initial);
         check_strips(&q);
     }
-    if (fault==RETIRE_STOP) {
+    if (fault==RETIRE_STOP || fault==START_UNPROVEN || fault==START_EPOCH) {
         assert(host.dsp[1].quarantined && !host.dsp[1].releases);
+        assert(nbells==sent+1);
+        mutex_lock(&dev.lock);
+        assert(!ua_plugin_dsp_admitted(&dev,1));
+        mutex_unlock(&dev.lock);
     } else {
         assert(!host.dsp[1].quarantined && host.dsp[1].releases==2);
         assert(!ua_pool_read_usage(host.dsp[1].pools,after) && !memcmp(baseline,after,sizeof(after)));
@@ -481,8 +555,13 @@ close:
 }
 int main(void)
 {
-    for (unsigned first=0;first<=2;first+=2)
-        for (int fault=OK;fault<=RETIRE_STOP;fault++) run_pair(first,fault);
+    for (unsigned first=0;first<=2;first+=2) {
+        for (int fault=OK;fault<=START_EPOCH;fault++) run_pair(first,fault);
+        for (prefix=0;prefix<=9;prefix++) {
+            run_pair(first,START_REFUSED);
+            run_pair(first,START_UNPROVEN);
+        }
+    }
     return 0;
 }
 ''')

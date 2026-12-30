@@ -4787,50 +4787,66 @@ static bool ua_mkii_virtual_map(const struct ua_chan_map *map, bool playback, un
 }
 
 /* Cached portion of the duplex gate, also usable on the readback path. */
-bool ua_mkii_layout_ready(struct ua_device *ua, bool bench_input)
+bool ua_mkii_layout_ready(struct ua_device *ua, bool bench_input,
+			  struct ua_mkii_check *check)
 {
 	struct ua_audio *a = &ua->audio;
 	struct ua_chan_map *map = &a->chan_map[UA_DIR_REC];
 	struct ua_chan_map *play = &a->chan_map[UA_DIR_PLAY];
 	u32 *rb = ua->mixer_rb_data;
 	bool desktop = ua_mkii_desktop();
+	const char *why = NULL;
 	int i;
 
 	lockdep_assert_held(&ua->lock);
-	if (mkii_capture_once == ua_mkii_duplex || ua->mkii_pcm_failed ||
-	    !ua->mixer_rb_seen || !ua->aceface_done ||
-	    !a->io_ready || a->io_layout_stale ||
-	    (a->transport_running && !ua_mkii_duplex) ||
-	    !a->io_map_active || a->io_map_rate != 48000 || a->ax_fault_latch ||
-	    a->buf_frame_size != 8192 ||
-	    a->io_desc_bad[UA_DIR_REC] || a->io_desc_bad[UA_DIR_PLAY] ||
-	    !a->io_desc[UA_DIR_REC].valid || !a->io_desc[UA_DIR_PLAY].valid ||
-	    a->io_desc[UA_DIR_REC].count != 34 || a->io_desc[UA_DIR_PLAY].count != 46 ||
-	    a->rec_channels != 34 || a->play_channels != 46 ||
-	    map->channels != 16 || play->channels != 10 || !ua_strips_live(ua)) {
+	if (mkii_capture_once == ua_mkii_duplex)
+		why = "duplex";
+	else if (ua->mkii_pcm_failed)
+		why = "pcm_failed";
+	else if (!ua->mixer_rb_seen || !ua->aceface_done)
+		why = "mixer";
+	else if (!a->io_ready || a->io_layout_stale ||
+		 (a->transport_running && !ua_mkii_duplex) ||
+		 !a->io_map_active || a->io_map_rate != 48000)
+		why = "io_layout";
+	else if (a->ax_fault_latch)
+		why = "ax_fault";
+	else if (a->buf_frame_size != 8192 ||
+		 a->io_desc_bad[UA_DIR_REC] || a->io_desc_bad[UA_DIR_PLAY] ||
+		 !a->io_desc[UA_DIR_REC].valid || !a->io_desc[UA_DIR_PLAY].valid ||
+		 a->io_desc[UA_DIR_REC].count != 34 || a->io_desc[UA_DIR_PLAY].count != 46 ||
+		 a->rec_channels != 34 || a->play_channels != 46)
+		why = "io_geometry";
+	else if (map->channels != 16 || play->channels != 10)
+		why = "channel_map";
+	else if (!ua_strips_live(ua))
+		why = "strips_live";
+	if (why) {
 		dev_dbg(&ua->pdev->dev, "MkII PCM: layout or strip state not ready\n");
-		return false;
+		return ua_mkii_refuse(check, why);
 	}
 	/* Each enabled Virtual lane and both MON returns must remain observable. */
-	if (ua->host->mkii_virtual &&
-	    (!ua_mkii_virtual_panel_ready(ua) ||
-	     !ua_mkii_virtual_map(play, true, ua->host->mkii_virtual) ||
-	     !ua_mkii_virtual_map(map, false, ua->host->mkii_virtual) ||
-	     map->slot[2] != 26 || map->ch_id[2] != 0x0901 ||
-	     map->slot[3] != 27 || map->ch_id[3] != 0x0902))
-		return false;
+	if (ua->host->mkii_virtual) {
+		if (!ua_mkii_virtual_panel_ready(ua, check))
+			return false;
+		if (!ua_mkii_virtual_map(play, true, ua->host->mkii_virtual) ||
+		    !ua_mkii_virtual_map(map, false, ua->host->mkii_virtual) ||
+		    map->slot[2] != 26 || map->ch_id[2] != 0x0901 ||
+		    map->slot[3] != 27 || map->ch_id[3] != 0x0902)
+			return ua_mkii_refuse(check, "channel_map");
+	}
 	/* The two analog slots follow the physical inputs. Opening a
 	 * desktop stream neither selects a source nor sets phantom power.
 	 */
 	if (desktop && (!ua_mkii_duplex || rb[0] == U32_MAX || rb[3] == U32_MAX))
-		return false;
+		return ua_mkii_refuse(check, "panel");
 	for (i = 0; i < 2; i++) {
 		int gain;
 
 		if (play->slot[i] != i || play->ch_id[i] != 0x0901 + i ||
 		    map->slot[i] != i || map->ch_id[i] != i + 1) {
 			dev_dbg(&ua->pdev->dev, "MkII PCM: route %d not ready\n", i);
-			return false;
+			return ua_mkii_refuse(check, "channel_map");
 		}
 		if (desktop)
 			continue;
@@ -4844,15 +4860,16 @@ bool ua_mkii_layout_ready(struct ua_device *ua, bool bench_input)
 	return true;
 }
 
-static const char *ua_mkii_io_failure(struct ua_device *ua, bool bench_input)
+static const char *ua_mkii_io_failure(struct ua_device *ua, bool bench_input,
+				      struct ua_mkii_check *check)
 {
 	struct ua_audio *a = &ua->audio;
 	const char *reason;
 	u32 ctrl, dma;
 
-	if (!ua_mkii_layout_ready(ua, bench_input))
-		return "layout";
-	reason = ua_mkii_link_failure(ua);
+	if (!ua_mkii_layout_ready(ua, bench_input, check))
+		return check && check->reason ? check->reason : "layout";
+	reason = ua_mkii_link_failure(ua, check);
 	if (reason) {
 		dev_dbg(&ua->pdev->dev, "MkII PCM: link not ready\n");
 		return reason;
@@ -4867,13 +4884,13 @@ static const char *ua_mkii_io_failure(struct ua_device *ua, bool bench_input)
 	 */
 	ctrl = ua_read(ua, UA_REG_AX_CONTROL);
 	if (ctrl == U32_MAX)
-		return "ax_unreadable";
+		return ua_mkii_bad_reg(check, "ax_unreadable", -1, UA_REG_AX_CONTROL, ctrl);
 	dma = ua_read(ua, UA_REG_DMA_CTRL);
 	if ((ctrl & (UA_AX_CTRL_START | UA_AX_CTRL_EXT_MODE |
 		     BIT(7) | BIT(8))) != UA_AX_CTRL_START)
-		reason = "ax_control";
+		reason = ua_mkii_bad_reg(check, "ax_control", -1, UA_REG_AX_CONTROL, ctrl);
 	else if (dma != 7)
-		reason = "dma_ctrl";
+		reason = ua_mkii_bad_reg(check, "dma_ctrl", -1, UA_REG_DMA_CTRL, dma);
 	else
 		return NULL;
 
@@ -4919,14 +4936,15 @@ static bool ua_mkii_pcm_ready(struct ua_device *ua)
 		return false;
 	}
 	return (ua->mkii_clock == UA_MKII_CLOCK_NEW ||
-		ua->mkii_clock == UA_MKII_CLOCK_VERIFIED) && !ua_mkii_io_failure(ua, false);
+		ua->mkii_clock == UA_MKII_CLOCK_VERIFIED) && !ua_mkii_io_failure(ua, false, NULL);
 }
 
 /* Reuse the same 48 kHz strip, layout, clock and live DMA checks as
  * opening the other half of a duplex session. Caller holds ua->lock.
  * Only a running bench input transaction checks MIC/LINK in its snapshot.
  */
-const char *ua_mkii_monitor_failure(struct ua_device *ua, bool bench_input)
+const char *ua_mkii_monitor_failure(struct ua_device *ua, bool bench_input,
+				    struct ua_mkii_check *check)
 {
 	if (!ua->mkii_test || !ua_mkii_duplex || !ua->mkii_prepared)
 		return "duplex";
@@ -4935,7 +4953,7 @@ const char *ua_mkii_monitor_failure(struct ua_device *ua, bool bench_input)
 		return "pcm_open";
 	if (!ua->audio.transport_running)
 		return "transport";
-	return ua_mkii_io_failure(ua, bench_input);
+	return ua_mkii_io_failure(ua, bench_input, check);
 }
 
 static int ua_pcm_open(struct snd_pcm_substream *sub)
@@ -5658,7 +5676,7 @@ static int ua_pcm_silence(struct snd_pcm_substream *sub, int channel,
  * ua->lock.
  */
 /* Input strips must use the same rate as the acknowledged, settled DSP clock. */
-bool ua_audio_plugin_rate_ready(struct ua_device *ua)
+bool ua_audio_plugin_rate_check(struct ua_device *ua, struct ua_mkii_check *check)
 {
 	struct ua_audio *audio = &ua->audio;
 	u32 info;
@@ -5668,8 +5686,17 @@ bool ua_audio_plugin_rate_ready(struct ua_device *ua)
 	    !audio->sample_rate || audio->rate_acked != audio->sample_rate)
 		return false;
 	info = ua_read(ua, UA_REG_NOTIF_RATE_INFO);
-	return info != 0xffffffff && (info & 3) == 1 &&
-	       ((info >> 8) & 0xff) == audio->rate_index;
+	if (info == 0xffffffff || (info & 3) != 1 ||
+	    ((info >> 8) & 0xff) != audio->rate_index) {
+		ua_mkii_bad_reg(check, "rate_ready", -1, UA_REG_NOTIF_RATE_INFO, info);
+		return false;
+	}
+	return true;
+}
+
+bool ua_audio_plugin_rate_ready(struct ua_device *ua)
+{
+	return ua_audio_plugin_rate_check(ua, NULL);
 }
 
 static void ua_audio_post_start_clock(struct ua_device *ua)

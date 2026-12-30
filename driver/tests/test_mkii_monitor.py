@@ -10,6 +10,7 @@ def test_monitor_sequence():
     header = csrc.source('ua_apollo.h')
     body = csrc.source('tests/mkii_monitor.c')
     pieces = [
+        csrc.mkii_check(),
         csrc.between(header, '#define UA_MON_PARAM_OUT_PAD_A', '#define UA_BUS_ANALOG_IN'),
         csrc.extract(header, 'struct ua_mkii_monitor_state {') + ';',
         csrc.between(header, '#define UA_PREAMP_PARAM_MIC_LINE', '/* Legacy aliases'),
@@ -25,6 +26,7 @@ def test_monitor_sequence():
         csrc.extract(audio, 'static bool ua_mkii_virtual_map('),
         csrc.extract(audio, 'bool ua_mkii_layout_ready(').replace(
             'ua_mkii_layout_ready(', 'insert_layout('),
+        csrc.extract(audio, 'bool ua_audio_plugin_rate_check('),
         csrc.extract(audio, 'bool ua_audio_plugin_rate_ready('),
         csrc.extract(core, 'static const char *ua_mkii_dsp_failure('),
         csrc.extract(core, 'const char *ua_mkii_link_failure('),
@@ -34,6 +36,7 @@ def test_monitor_sequence():
         csrc.extract(core, 'int ua_mixer_write_setting_locked('),
         csrc.extract(core, 'static bool ua_mkii_monitor_fresh('),
         csrc.extract(core, 'void ua_mkii_release_running('),
+        csrc.extract(core, 'static const char *ua_mkii_running_failure('),
         csrc.extract(core, 'static bool ua_mkii_running_locked('),
         csrc.extract(core, 'static bool ua_mkii_hold_running('),
         csrc.extract(core, 'static void ua_mixer_flush_before('),

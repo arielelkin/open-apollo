@@ -1617,19 +1617,35 @@ void ua_mkii_release_running(struct ua_device *ua, unsigned long flags)
 }
 
 /* Called under ua->lock and timer_lock, without reading hardware. */
-static bool ua_mkii_running_locked(struct ua_device *ua, u32 transport, u32 stops,
-				   u32 clock_changes)
+static const char *ua_mkii_running_failure(struct ua_device *ua, u32 transport, u32 stops,
+					   u32 clock_changes)
 {
 	struct ua_audio *a = &ua->audio;
 
-	return !atomic_read(&ua->shutdown) && a->transport_running &&
-		a->transport_gen == transport && a->mkii_stops == stops &&
-		a->running_subs == (BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC)) &&
-		READ_ONCE(a->dsp_service_running) && READ_ONCE(a->period_timer_running) &&
-		a->clock_lock_valid && READ_ONCE(a->clock_locked) &&
-		a->clock_lock_changes == clock_changes &&
-		!a->irq_subs && !a->irq_dead && !a->mkii_staging &&
-		!a->mkii_play_stopped && !a->ax_fault_latch;
+	if (atomic_read(&ua->shutdown) || !a->transport_running || a->transport_gen != transport)
+		return "locked_transport";
+	if (a->mkii_stops != stops)
+		return "locked_stop";
+	if (a->running_subs != (BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC)))
+		return "locked_streams";
+	if (!READ_ONCE(a->dsp_service_running))
+		return "locked_service";
+	if (!READ_ONCE(a->period_timer_running))
+		return "period_timer";
+	if (!a->clock_lock_valid || !READ_ONCE(a->clock_locked) ||
+	    a->clock_lock_changes != clock_changes)
+		return "locked_clock";
+	if (a->irq_subs || a->irq_dead)
+		return "irq";
+	if (a->mkii_staging || a->mkii_play_stopped)
+		return "playback";
+	return a->ax_fault_latch ? "ax_fault" : NULL;
+}
+
+static bool ua_mkii_running_locked(struct ua_device *ua, u32 transport, u32 stops,
+				   u32 clock_changes)
+{
+	return !ua_mkii_running_failure(ua, transport, stops, clock_changes);
 }
 
 static bool ua_mkii_hold_running(struct ua_device *ua, unsigned long *flags)
@@ -5031,17 +5047,19 @@ out:
 }
 
 /* Shared by the normal 48 kHz link check and the idle clock gate. */
-static const char *ua_mkii_dsp_failure(struct ua_device *ua)
+static const char *ua_mkii_dsp_failure(struct ua_device *ua, struct ua_mkii_check *check)
 {
 	static const u32 geometry[] = {
 		0x4000, 0xa9b9, 0x1fff, 0xff51b0, 0xe0000, 0x92800,
 		0xc5000, 0x8008e50, 0x80, 0x80, 0x8000,
 	};
 	unsigned int i, j;
+	u32 value;
 
 	lockdep_assert_held(&ua->lock);
-	if (ua_read(ua, UA_REG_FPGA_REV) != ua->fpga_rev)
-		return "fpga_rev";
+	value = ua_read(ua, UA_REG_FPGA_REV);
+	if (value != ua->fpga_rev)
+		return ua_mkii_bad_reg(check, "fpga_rev", -1, UA_REG_FPGA_REV, value);
 	for (i = 0; i < 2; i++) {
 		u32 win = ua_plugin_dsp_window(i);
 
@@ -5049,18 +5067,21 @@ static const char *ua_mkii_dsp_failure(struct ua_device *ua)
 			return "dsp_admission";
 		if (!ua->dsp[i].cmd.live || !ua->dsp[i].resp.live)
 			return "dsp_rings";
-		if (ua_read(ua, win) & UA_DSP_FAULT_MASK)
-			return "dsp_fault";
-		if (ua_read(ua, win + UA_DSP_WIN_BOOT) != (i ? 0x8000b : 0x81c0b))
-			return "dsp_boot";
+		value = ua_read(ua, win);
+		if (value & UA_DSP_FAULT_MASK)
+			return ua_mkii_bad_reg(check, "dsp_fault", i, win, value);
+		value = ua_read(ua, win + UA_DSP_WIN_BOOT);
+		if (value != (i ? 0x8000b : 0x81c0b))
+			return ua_mkii_bad_reg(check, "dsp_boot", i, win + UA_DSP_WIN_BOOT, value);
 		for (j = 0; j < ARRAY_SIZE(geometry); j++) {
 			u32 off = j < 4 ? UA_DSP_WIN_SIZE + j * 4 :
 					  UA_DSP_WIN_BASE + (j - 4) * 4;
 
 			if (ua->host->dsp[i].regs[j] != geometry[j])
 				return "dsp_cached_geometry";
-			if (ua_read(ua, win + off) != geometry[j])
-				return "dsp_geometry";
+			value = ua_read(ua, win + off);
+			if (value != geometry[j])
+				return ua_mkii_bad_reg(check, "dsp_geometry", i, win + off, value);
 		}
 	}
 	return NULL;
@@ -5069,14 +5090,16 @@ static const char *ua_mkii_dsp_failure(struct ua_device *ua)
 /* Test unit only. Return the first failed check without re-reading the link.
  * The shared rate gate and the exact MkII rate check take separate samples.
  */
-const char *ua_mkii_link_failure(struct ua_device *ua)
+const char *ua_mkii_link_failure(struct ua_device *ua, struct ua_mkii_check *check)
 {
+	u32 value;
+
 	lockdep_assert_held(&ua->lock);
 	if (atomic_read(&ua->shutdown))
 		return "shutdown";
 	if (!ua->dsps_connected)
 		return "dsps_disconnected";
-	if (!ua_audio_plugin_rate_ready(ua))
+	if (!ua_audio_plugin_rate_check(ua, check))
 		return "rate_ready";
 	if (ua->audio.sample_rate != 48000)
 		return "sample_rate";
@@ -5084,14 +5107,15 @@ const char *ua_mkii_link_failure(struct ua_device *ua)
 		return "clock_source";
 	if (ua->audio.rate_index != 2)
 		return "rate_index";
-	if (ua_read(ua, UA_REG_NOTIF_RATE_INFO) != 0x201)
-		return "rate_info";
-	return ua_mkii_dsp_failure(ua);
+	value = ua_read(ua, UA_REG_NOTIF_RATE_INFO);
+	if (value != 0x201)
+		return ua_mkii_bad_reg(check, "rate_info", -1, UA_REG_NOTIF_RATE_INFO, value);
+	return ua_mkii_dsp_failure(ua, check);
 }
 
 static bool ua_mkii_link_ready(struct ua_device *ua)
 {
-	return !ua_mkii_link_failure(ua);
+	return !ua_mkii_link_failure(ua, NULL);
 }
 
 static bool ua_mkii_payload_ready(struct ua_device *ua)
@@ -5227,35 +5251,64 @@ bool ua_mkii_insert_stopped(struct ua_device *ua)
 /* Static profiles stage before PCM. The live desktop profile only admits
  * operations between the first duplex START and the first STOP. Hardware
  * restoration after STOP uses ua_mkii_insert_stopped() independently. */
-bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
+static bool ua_mkii_insert_check(struct ua_device *ua, bool running, bool verify,
+				 struct ua_mkii_check *check)
 {
 	struct ua_plugin_host *h = ua->host;
 	struct ua_audio *a = &ua->audio;
 	int monitor;
 
 	lockdep_assert_held(&ua->lock);
-	if (!ua->mkii_test || !h->mkii_insert_id || !ua_mkii_duplex ||
-	    atomic_read(&ua->shutdown) || h->epoch != 2 || h->mkii_failed ||
-	    h->board_query_failures || h->xact_leaked || h->fence[0] || h->fence[1] ||
-	    !ua->dsps_connected || !a->connected || !READ_ONCE(a->dsp_service_running) ||
-	    a->sample_rate != 48000 || a->rate_acked != 48000 || a->clock_source != 0x0c ||
-	    !ua_plugin_dsp_admitted(ua, 0) || !ua_plugin_dsp_admitted(ua, 1) ||
-	    !ua_pool_owner_idle(h->dsp[0].pools) || !ua_mkii_layout_ready(ua, false))
-		return false;
+	if (!ua->mkii_test || !h->mkii_insert_id || !ua_mkii_duplex)
+		return ua_mkii_refuse(check, "profile");
+	if (atomic_read(&ua->shutdown))
+		return ua_mkii_refuse(check, "shutdown");
+	if (h->epoch != 2)
+		return ua_mkii_refuse(check, "epoch");
+	if (h->mkii_failed)
+		return ua_mkii_refuse(check, "host_failed");
+	if (h->board_query_failures)
+		return ua_mkii_refuse(check, "board_query");
+	if (h->xact_leaked)
+		return ua_mkii_refuse(check, "xact_leaked");
+	if (h->fence[0] || h->fence[1])
+		return ua_mkii_refuse(check, "fence");
+	if (!ua->dsps_connected || !a->connected || !READ_ONCE(a->dsp_service_running))
+		return ua_mkii_refuse(check, "service");
+	if (a->sample_rate != 48000 || a->rate_acked != 48000 || a->clock_source != 0x0c)
+		return ua_mkii_refuse(check, "clock_config");
+	if (!ua_plugin_dsp_admitted(ua, 0) || !ua_plugin_dsp_admitted(ua, 1) ||
+	    !ua_pool_owner_idle(h->dsp[0].pools))
+		return ua_mkii_refuse(check, "admission");
+	if (!ua_mkii_layout_ready(ua, false, check))
+		return ua_mkii_refuse(check, check->reason ?: "layout");
 	monitor = ua_strips_mkii_monitor(ua);
 	if (monitor < 0 || (monitor && !(running && h->mkii_live_insert && h->mkii_live_direct)))
-		return false;
+		return ua_mkii_refuse(check, monitor < 0 ? "strips" : "direct");
 	/* Each lane can be empty, staging, confirmed, routed or retiring.
 	 * Do not infer the health of the shared transport from route state. */
-	if (h->mkii_live_insert)
-		return running && h->mkii_desktop_insert && h->mkii_virtual && h->mkii_record &&
-		       h->mkii_insert_id == 2054 && !h->mkii_classic &&
-		       h->n_instances <= h->mkii_virtual &&
-		       ua->mkii_pcm_open == 3 && a->transport_running && a->transport_gen == 1 &&
-		       !READ_ONCE(a->mkii_stops) && !a->clock_lock_changes &&
-		       a->clock_lock_valid && READ_ONCE(a->clock_locked) &&
-		       READ_ONCE(a->running_subs) == (BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC)) &&
-		       (!verify || !ua_mkii_monitor_failure(ua, false));
+	if (h->mkii_live_insert) {
+		if (!running || !h->mkii_desktop_insert || !h->mkii_virtual || !h->mkii_record ||
+		    h->mkii_insert_id != 2054 || h->mkii_classic || h->n_instances > h->mkii_virtual)
+			return ua_mkii_refuse(check, "profile");
+		if (ua->mkii_pcm_open != 3)
+			return ua_mkii_refuse(check, "pcm_open");
+		if (!a->transport_running || a->transport_gen != 1)
+			return ua_mkii_refuse(check, "transport");
+		if (READ_ONCE(a->mkii_stops))
+			return ua_mkii_refuse(check, "stop");
+		if (a->clock_lock_changes || !a->clock_lock_valid || !READ_ONCE(a->clock_locked))
+			return ua_mkii_refuse(check, "clock_lock");
+		if (READ_ONCE(a->running_subs) != (BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC)))
+			return ua_mkii_refuse(check, "streams");
+		if (verify) {
+			const char *reason = ua_mkii_monitor_failure(ua, false, check);
+
+			if (reason)
+				return ua_mkii_refuse(check, reason);
+		}
+		return true;
+	}
 	/* Static desktop staging is confined to the window before PCM. */
 	if (h->mkii_desktop_insert && a->transport_gen &&
 	    (!running || a->transport_gen != 1 || !a->transport_running ||
@@ -5280,9 +5333,16 @@ bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
 		     READ_ONCE(a->running_subs) != (BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC))))
 			return false;
 		return running && h->mkii_started && ua->mkii_pcm_open == 3 &&
-		       a->transport_running && (!verify || !ua_mkii_monitor_failure(ua, false));
+		       a->transport_running && (!verify || !ua_mkii_monitor_failure(ua, false, NULL));
 	}
 	return !verify || ua_mkii_insert_stopped(ua);
+}
+
+bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
+{
+	struct ua_mkii_check check = {};
+
+	return ua_mkii_insert_check(ua, running, verify, &check);
 }
 
 /* host->mutex serializes lane changes through mapping and ring retries.
@@ -5294,12 +5354,17 @@ bool ua_mkii_insert_hold(struct ua_device *ua, struct ua_xact *x, unsigned long 
 
 	lockdep_assert_held(&ua->lock);
 	lockdep_assert_held(&ua->host->mutex);
-	if (!a->transport_running || !ua_mkii_insert_ready(ua, true, true) ||
-	    !down_read_trylock(&a->dma_sem))
+	x->check = (struct ua_mkii_check){};
+	if (!a->transport_running)
+		return ua_mkii_refuse(&x->check, "transport");
+	if (!ua_mkii_insert_check(ua, true, true, &x->check))
 		return false;
+	if (!down_read_trylock(&a->dma_sem))
+		return ua_mkii_refuse(&x->check, "dma_busy");
 	spin_lock_irqsave(&a->timer_lock, *flags);
-	if (!ua_mkii_running_locked(ua, x->mkii_transport, x->mkii_stops,
-				    x->mkii_clock_changes)) {
+	x->check.reason = ua_mkii_running_failure(ua, x->mkii_transport, x->mkii_stops,
+						 x->mkii_clock_changes);
+	if (x->check.reason) {
 		ua_mkii_release_running(ua, *flags);
 		return false;
 	}
@@ -5363,7 +5428,7 @@ bool ua_mkii_clock_idle(struct ua_device *ua)
 	    UA_RB_PREAMP_48V(ua->mixer_rb_data[0], 0) ||
 	    UA_RB_PREAMP_48V(ua->mixer_rb_data[0], 1) ||
 	    ua_read(ua, UA_REG_AX_CONTROL) || ua_read(ua, UA_REG_DMA_CTRL) != 7 ||
-	    ua_mkii_dsp_failure(ua))
+	    ua_mkii_dsp_failure(ua, NULL))
 		return false;
 	for (i = 0; i < 2; i++)
 		if (!ua->dsp[i].rings_allocated ||
@@ -5417,30 +5482,39 @@ static ssize_t mkii_clock_48k_store(struct device *dev,
 static DEVICE_ATTR_WO(mkii_clock_48k);
 
 /* Cached observations only. Never change panel or clock settings here. */
-bool ua_mkii_virtual_panel_ready(struct ua_device *ua)
+bool ua_mkii_virtual_panel_ready(struct ua_device *ua, struct ua_mkii_check *check)
 {
 	const u32 *rb = ua->mixer_rb_data;
 	struct ua_audio *a = &ua->audio;
+	const char *why = "panel_parked";
 
 	lockdep_assert_held(&ua->lock);
 	if (ua->mkii_clock != UA_MKII_CLOCK_NEW || a->sample_rate != 48000 ||
-	    a->rate_acked != 48000 || a->clock_source != 0x0c ||
-	    !ua->mixer_rb_seen || !ua_mkii_panel_words_valid(rb) ||
+	    a->rate_acked != 48000 || a->clock_source != 0x0c)
+		return ua_mkii_refuse(check, "clock_config");
+	if (!ua->mixer_rb_seen || !ua_mkii_panel_words_valid(rb) ||
 	    UA_RB_ALTMON_SEL(rb[6]) || UA_RB_TALKBACK(rb[6]))
-		return false;
+		return ua_mkii_refuse(check, "panel");
 	if (ua->host->mkii_desktop_insert) {
-		if (!ua_mkii_monitor_fresh(ua) || !a->clock_lock_valid ||
-		    !READ_ONCE(a->clock_locked) || a->clock_lock_changes ||
-		    UA_RB_PREAMP_48V(rb[0], 0) || UA_RB_PREAMP_48V(rb[0], 1))
-			return false;
-		/* Preserve parked startup through strip placement, both PCM
-		 * prepares and joining the transport. Only then allow levels. */
-		if (a->transport_running && a->transport_gen == 1 &&
-		    READ_ONCE(a->running_subs) == (BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC)) &&
-		    !READ_ONCE(a->mkii_stops))
-			return UA_RB_MON_VOLUME(rb[2]) <= 192;
+		if (!ua_mkii_monitor_fresh(ua))
+			return ua_mkii_refuse(check, "panel_freshness");
+		if (!a->clock_lock_valid || !READ_ONCE(a->clock_locked) || a->clock_lock_changes)
+			return ua_mkii_refuse(check, "panel_clock");
+		if (UA_RB_PREAMP_48V(rb[0], 0) || UA_RB_PREAMP_48V(rb[0], 1))
+			return ua_mkii_refuse(check, "phantom");
+		/* Until duplex START the parked panel is sufficient. If the
+		 * running allowance is lost, keep its first failed predicate. */
+		if (!a->transport_running || a->transport_gen != 1)
+			why = "transport";
+		else if (READ_ONCE(a->running_subs) != (BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC)))
+			why = "streams";
+		else if (READ_ONCE(a->mkii_stops))
+			why = "stop";
+		else
+			return UA_RB_MON_VOLUME(rb[2]) <= 192 ||
+			       ua_mkii_refuse(check, "panel_volume");
 	}
-	return ua_mkii_line_parked(rb[2]);
+	return ua_mkii_line_parked(rb[2]) || ua_mkii_refuse(check, why);
 }
 
 /* Root-only, device-specific, and removed before any driver teardown. */
@@ -5454,7 +5528,7 @@ static ssize_t mkii_strips_start_store(struct device *dev,
 	mutex_lock(&ua->lock);
 	if ((ua->mkii_clock != UA_MKII_CLOCK_NEW &&
 	     ua->mkii_clock != UA_MKII_CLOCK_VERIFIED) || !ua_mkii_link_ready(ua) ||
-	    (ua->host->mkii_virtual && !ua_mkii_virtual_panel_ready(ua))) {
+	    (ua->host->mkii_virtual && !ua_mkii_virtual_panel_ready(ua, NULL))) {
 		ret = -EIO;
 	} else {
 		ret = ua_strips_start_mkii(ua, buf, count);

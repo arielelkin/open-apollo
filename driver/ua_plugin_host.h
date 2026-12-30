@@ -34,9 +34,38 @@ struct ua_xact;
 
 #define UA_HOST_DSPS		8	/* UA_MAX_DSPS */
 
+/* Diagnostic only. Save the original failed sample under ua->lock, never
+ * retry a check or sample registers again while reporting a stale receipt.
+ */
+struct ua_mkii_check {
+	const char *reason;
+	int dsp;	/* -1 outside a DSP window */
+	u32 reg, value;
+	bool sampled;
+};
+
+static inline const char *ua_mkii_bad_reg(struct ua_mkii_check *check, const char *why,
+					 int dsp, u32 reg, u32 value)
+{
+	if (check) {
+		check->sampled = true;
+		check->dsp = dsp;
+		check->reg = reg;
+		check->value = value;
+	}
+	return why;
+}
+
+static inline bool ua_mkii_refuse(struct ua_mkii_check *check, const char *reason)
+{
+	if (check)
+		check->reason = reason;
+	return false;
+}
+
 /* ---- module parameters (ua_plugin_host.c) ---- */
 bool ua_mkii_insert_stopped(struct ua_device *ua);
-bool ua_mkii_virtual_panel_ready(struct ua_device *ua);
+bool ua_mkii_virtual_panel_ready(struct ua_device *ua, struct ua_mkii_check *check);
 bool ua_strips_mkii_desktop_config(unsigned int lanes);
 bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify);
 bool ua_mkii_insert_hold(struct ua_device *ua, struct ua_xact *x, unsigned long *flags);
@@ -195,6 +224,7 @@ struct ua_xact {
 	bool waiting;			/* counted in host->xact_waiting */
 	bool detached;			/* ua_xact_fini() took it off the list */
 	bool mkii_service_read;		/* pure SERVICE observation, no writes */
+	struct ua_mkii_check check;	/* first failed poll or live receipt check */
 	u32 mkii_transport, mkii_stops;	/* nonzero transport fences live publication */
 	u32 mkii_clock_changes;		/* lock transitions at admission */
 	/* layout */

@@ -2123,7 +2123,7 @@ static unsigned int transport_reports;
 static u32 regs[] = {15, 7};
 #define ua_read(u, reg) regs[reg]
 #define ua_strips_live(x) live
-#define ua_mkii_link_failure(x) (link ? NULL : "link")
+#define ua_mkii_link_failure(x, check) (link ? NULL : "link")
 typedef unsigned short u16;
 typedef unsigned char u8;
 struct ua_chan_map { int channels, slot[16], ch_id[16]; };
@@ -2139,7 +2139,7 @@ static bool admitted = true;
 static bool dsp0 = true, parked = true;
 static int monitor;
 #define ua_plugin_dsp_admitted(ua, i) ((i) ? admitted : dsp0)
-#define ua_mkii_virtual_panel_ready(ua) parked
+#define ua_mkii_virtual_panel_ready(ua, check) ((void)(check), parked)
 #define ua_strips_mkii_monitor(ua) monitor
 static struct ua_plugin_host {
     u32 mkii_insert_id, epoch, board_query_failures, xact_leaked, n_instances, mkii_taps;
@@ -2152,7 +2152,7 @@ struct ua_device { typeof(host) *host; struct ua_audio audio; u32 mixer_rb_data[
 """ + macros + csrc.extract(hdr, 'static inline int ua_preamp_gain_db_from_code(') +
                        csrc.extract(csrc.source('ua_core.c'), 'bool ua_mkii_desktop(') +
                        csrc.extract(csrc.source('ua_plugin_host.h'), 'static inline bool ua_mkii_insert_confirmed(') +
-                       csrc.extract(audio, 'static bool ua_mkii_virtual_map(') +
+                       csrc.mkii_check() + csrc.extract(audio, 'static bool ua_mkii_virtual_map(') +
                        csrc.extract(audio, 'bool ua_mkii_layout_ready(') +
                        csrc.extract(audio, 'static const char *ua_mkii_io_failure(') +
                        csrc.extract(audio, 'static bool ua_mkii_pcm_ready(') + r"""
@@ -2237,11 +2237,11 @@ int main(void)
     REJECT(mixer_rb_data[0],65 | 0x104);
     REJECT(mixer_rb_data[0],65 | 0x100);
     u.mixer_rb_data[0] = 1;
-    assert(!ua_mkii_io_failure(&u, true));
+    assert(!ua_mkii_io_failure(&u, true, NULL));
     u.mixer_rb_data[0] = 65 | 0x104;
-    assert(!ua_mkii_io_failure(&u, true));
+    assert(!ua_mkii_io_failure(&u, true, NULL));
     u.mixer_rb_data[0] |= BIT(3);
-    assert(ua_mkii_io_failure(&u, true));
+    assert(ua_mkii_io_failure(&u, true, NULL));
     mkii_controls = 3;
     REJECT(mkii_clock, UA_MKII_CLOCK_PENDING);
     REJECT(mkii_clock, UA_MKII_CLOCK_FAILED);
@@ -2250,7 +2250,7 @@ int main(void)
     /* A desktop MIC/LINE change keeps the normal running PCM gate. */
     for (unsigned ch = 0; ch < 2; ch++) {
         u.mixer_rb_data[0] = BIT(27) | (65 ^ BIT(6 * ch));
-        assert(!ua_mkii_io_failure(&u, false));
+        assert(!ua_mkii_io_failure(&u, false, NULL));
     }
     for (int running = 0; running <= 1; running++) {
         u.audio.transport_running = running;

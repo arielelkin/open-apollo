@@ -64,3 +64,9 @@ def build_and_run(code, *, threads=False, extra=()):
             raise AssertionError('test program failed (%d):\n%s%s' %
                                  (ran.returncode, ran.stdout, ran.stderr))
         return ran.stdout
+
+
+def mkii_check():
+    """The live transaction diagnostic fields used by standalone gate tests."""
+    hdr = source('ua_plugin_host.h')
+    return between(hdr, 'struct ua_mkii_check {', '/* ---- module parameters')

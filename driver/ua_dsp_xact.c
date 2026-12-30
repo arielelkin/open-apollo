@@ -445,11 +445,19 @@ int ua_xact_poll(struct ua_device *ua, struct ua_xact *x)
 			continue;
 		if (!ref->ring->capacity)
 			return -ENODEV;
-		if (ref->abandoned || ref->ring->gen != ref->gen)
+		if (ref->abandoned) {
+			x->check.reason = i ? "resp_abandoned" : "cmd_abandoned";
 			return -ESTALE;
+		}
+		if (ref->ring->gen != ref->gen) {
+			x->check.reason = i ? "resp_generation" : "cmd_generation";
+			return -ESTALE;
+		}
 	}
-	if (x->epoch != h->epoch)
+	if (x->epoch != h->epoch) {
+		x->check.reason = "epoch";
 		return -ESTALE;
+	}
 	ua_xact_settle(ua, x);
 	if (x->ref[0].ring || x->ref[1].ring)
 		return 0;
@@ -548,6 +556,20 @@ int ua_xact_wait(struct ua_device *ua, struct ua_xact *x,
 	}
 }
 
+/* The caller still owns x. Only report the failed live MkII check, with
+ * its original register sample if any. Never read a stale SERVICE reply. */
+static void ua_xact_report_stale(struct ua_device *ua, const struct ua_xact *x)
+{
+	dev_warn(&ua->pdev->dev,
+		 "plug-in host: DSP %u stale transaction phase=%s check=%s service_read=%u\n",
+		 x->dsp, x->state == UA_XACT_RETIRED ? "retired" : "poll",
+		 x->check.reason ?: "unknown", x->mkii_service_read);
+	if (x->check.sampled)
+		dev_warn(&ua->pdev->dev,
+			 "plug-in host: %s sample_dsp=%d reg=0x%x value=0x%08x\n",
+			 x->check.reason, x->check.dsp, x->check.reg, x->check.value);
+}
+
 /*
  * What a transaction that ended unproven looked like (ua->lock held): for
  * the hardware sessions, whether the command ring passed it, whether the
@@ -601,11 +623,15 @@ int ua_xact_run(struct ua_device *ua, struct ua_xact *x,
 		 * have changed DSP state. Discard its stale observation and
 		 * block live use in SERVICE, preserving stopped restoration.
 		 * A failed wait or an uncertain mutation still quarantines. */
-		if (ret && x->mkii_service_read)
+		if (ret && x->mkii_service_read) {
+			ua_xact_report_stale(ua, x);
 			return ret;
+		}
 	}
 	if (ret && ret != -ENODEV) {
 		mutex_lock(&ua->lock);
+		if (ret == -ESTALE && ua->host->mkii_live_insert && x->mkii_transport)
+			ua_xact_report_stale(ua, x);
 		ua_xact_report(ua, x, ret);
 		ua->host->dsp[x->dsp].timeouts++;
 		ua_plugin_quarantine(ua, x->dsp, "a transaction ended unproven",

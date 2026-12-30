@@ -232,6 +232,7 @@ static void run(int fault)
             read.reserved[0]=0x0600000e;
             read.reserved[4]=ARRAY_SIZE(values);
             read.privates=(uintptr_t)values;
+            k_log_reset();
             on_tick=stop_in_service;
             if (fault==WRITE_STOP) {
                 u32 batch[24]={};
@@ -257,6 +258,10 @@ static void run(int fault)
             assert(!on_tick && host.mkii_failed && !caps() && in->placed && in->started);
             assert(host.dsp[1].quarantined==(fault!=READ_STOP));
             assert(host.dsp[1].timeouts==(fault!=READ_STOP));
+            if (fault==READ_STOP) {
+                assert(K_HAS("phase=retired check=streams service_read=1"));
+                assert(!K_HAS("reply word") && !K_HAS("quarantined"));
+            }
             assert(SEND(read)==(fault==READ_STOP ? -EBUSY : -ESTALE));
             break;
         }
@@ -1037,6 +1042,115 @@ finish:
 int main(void)
 {
     for (int fault=REPLACE; fault<=RETIRE_STOP; fault++) four(fault);
+    return 0;
+}
+''')
+
+
+def test_live_receipt_diagnostics(monkeypatch):
+    """Same nine commands and no replies, with one guard lost either side of the doorbell."""
+    # Move the epoch only when the lock is reacquired after successful retirement.
+    monkeypatch.setattr(swap.license.fake, 'FPGA', swap.license.fake.FPGA + r'''
+static struct ua_xact *bump_after;
+static void test_lock(struct mutex *lock)
+{
+    mutex_lock(lock);
+    if (lock==&dev.lock && bump_after && bump_after->state==UA_XACT_RETIRED) {
+        host.epoch++;
+        bump_after=NULL;
+    }
+}
+#define mutex_lock(l) test_lock(l)
+''')
+    swap.run(live_source(monkeypatch) + direct_source(monkeypatch) + MULTI_HELPERS + DIRECT_HELPERS + r'''
+static unsigned fault;
+static const char *reasons[] = {
+    "panel_freshness", "panel_clock", "io_layout", "strips", "transport", "stop",
+    "streams", "link", "ax_control", "dma_busy", "locked_stop", "period_timer",
+    "panel_volume", "pcm_failed", "ax_fault", "phantom", "channel_map", "host_failed",
+    "io_geometry", "strips_live", "epoch", "cmd_generation", "epoch"
+};
+static void inject(void)
+{
+    assert(!timer_locked && !dma_locked);
+    switch (fault) {
+    case 0: fresh=false; break;
+    case 1: dev.audio.clock_lock_changes++; break;
+    case 2: dev.audio.io_layout_stale=true; break;
+    case 3: dev.mkii_monitor.direct_busy=true; break;
+    case 4: dev.audio.transport_gen++; break;
+    case 5: dev.audio.mkii_stops++; break;
+    case 6: dev.audio.running_subs=2; break;
+    case 7: insert_link=false; break;
+    case 8: ax_control |= BIT(7); break;
+    case 9: dma_busy=true; break;
+    case 10: late_stop=true; break;
+    case 11: dev.audio.period_timer_running=false; break;
+    case 12: dev.mixer_rb_data[2]=193; break;
+    case 13: dev.mkii_pcm_failed=true; break;
+    case 14: dev.audio.ax_fault_latch=true; break;
+    case 15: dev.mixer_rb_data[0] |= BIT(3); break;
+    case 16: dev.audio.chan_map[0].slot[2]++; break;
+    case 17: host.mkii_failed=true; break;
+    case 18: dev.audio.io_desc_bad[0]=true; break;
+    case 19: plain->state=0; break;
+    case 20: host.epoch++; break;
+    case 21: dev.dsp[1].cmd.gen++; break;
+    }
+    on_tick=NULL;
+}
+static void run(bool posted)
+{
+    struct snd_pcm_runtime runtime[2] = {};
+    struct snd_pcm_substream play = {&dev, 0, runtime}, rec = {&dev, 1, runtime+1};
+    fresh=insert_link=true;
+    dma_busy=late_stop=false;
+    direct_session(4,&rec,&play);
+    assert(!ua_mkii_line_parked(dev.mixer_rb_data[2]));
+    pos[2]=target[2]=dev.dsp[1].cmd.write_ptr=dev.dsp[1].cmd.hw_pos=567;
+    pos[3]=target[3]=dev.dsp[1].resp.write_ptr=dev.dsp[1].resp.hw_pos=310;
+    struct ua_xact *x=ua_xact_alloc(1,0);
+    x->epoch=host.epoch;
+    ua_mkii_bind_live(&host,x);
+    for (unsigned i=0;i<9;i++) ua_xact_inline(x,0,0,0,0);
+    unsigned sent=nbells;
+    k_log_reset();
+    mutex_lock(&host.mutex);
+    if (fault==22) bump_after=x;
+    else if (posted) on_tick=inject;
+    else inject();
+    assert(ua_xact_run(&dev,x,UA_XACT_WAIT_MS)==(posted ? -ESTALE : -EBUSY));
+    assert(!bump_after && !on_tick && !dma_locked && !timer_locked && nbells==sent+posted);
+    assert(host.dsp[1].quarantined==posted && host.dsp[1].timeouts==posted);
+    assert(x->check.reason && !strcmp(x->check.reason,reasons[fault]));
+    if (!posted) {
+        assert(x->state==UA_XACT_MAPPED && !K_HAS("stale transaction"));
+        assert(dev.dsp[1].cmd.write_ptr==567 && pos[2]==567);
+    } else if (fault==20 || fault==21) {
+        assert(x->state==UA_XACT_PUBLISHED && K_HAS("phase=poll check="));
+    } else {
+        assert(x->state==UA_XACT_RETIRED && K_HAS("phase=retired check="));
+        assert(K_HAS("9 entries, 0 replies") && K_HAS("cmd end 576 pos 576, resp end 0 pos 310"));
+        if (fault==8) assert(K_HAS("value=0x0000008f"));
+    }
+    if (posted) assert(K_HAS(reasons[fault]));
+    assert(K_HAS("sample_dsp=")==(posted && fault==8));
+    locked_done(x);
+    assert(host.xact_count==(fault==21) && !host.xact_waiting);
+    if (fault==21) ua_xact_fini(&dev,true); /* Reset made DMA quiet. */
+    mutex_unlock(&host.mutex);
+    mutex_lock(&dev.lock);
+    ua_strips_free(&dev);
+    mutex_unlock(&dev.lock);
+    cleanup();
+    assert(!k_objects && !dma_live && !sleeps_locked);
+}
+int main(void)
+{
+    for (fault=0;fault<ARRAY_SIZE(reasons);fault++) {
+        if (fault<20) run(false);
+        run(true);
+    }
     return 0;
 }
 ''')
