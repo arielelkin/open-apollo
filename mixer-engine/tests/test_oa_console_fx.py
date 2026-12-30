@@ -604,6 +604,20 @@ class TestFx(unittest.TestCase):
         window.buffer += b"\n"
         self.assertTrue(window.buffered_stop())
 
+    def test_bypassed_mode_follows_console_after_physical_source_change(self):
+        self.panel()
+        self.compressor()
+        self.fx.request("input-fx 0 bypass")
+        self.confirm(5, 14)
+        self.panel(preamp_0_micline="mic")
+        for action in ("mode 1 1176-mon rec", "resume 1 1176-mon"):
+            answer = json.loads(self.request(action).recv(8192))
+            self.assertEqual(answer["result"], "declined")
+            self.assertEqual(answer["inputs"][0]["placement_reason"], "Input source changed")
+        cleared = json.loads(self.request("clear 1 1176-mon").recv(8192))
+        self.assertEqual(cleared["result"], "updated")
+        self.assertIsNone(self.fx.pending)
+
     def test_replacing_retained_rec_title_is_local_and_changes_editor_identity(self):
         self.compressor()
         self.fx.request("input-fx 0 bypass")

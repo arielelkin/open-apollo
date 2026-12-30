@@ -405,6 +405,10 @@ class InputFx:
             mode = command[5:]
             if mode == self.mode[index]:
                 return "unchanged"
+            # A retained effect still belongs to the source it was loaded
+            # on. Keep Clear available, but don't arm REC for a different one.
+            if slot.get("placement_reason"):
+                return
             key = current.split("-")[0] + "-" + mode if current else None
             if not current or suspended:
                 self.mode[index] = mode
