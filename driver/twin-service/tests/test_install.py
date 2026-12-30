@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 from hashlib import sha256
 import importlib.util
+import json
 import os
 import shutil
 import stat
 import subprocess as sp
+import sys
 from unittest.mock import Mock, patch
 
 from twin_fakes import HERE, Offline, profile, trusted, worker
@@ -185,25 +187,40 @@ class Install(Offline):
         with self.assertRaisesRegex(RuntimeError, "wrong gray digest"):
             install.payload(21, self.firmware, **opts)
 
-    def test_live_input_package_and_current_grants(self):
+    def live_input_host(self):
         engine = self.base / "mixer-engine"
         engine.mkdir()
         for name in (*install.HOST, *install.CLASSIC_HOST):
             (engine / name).touch()
         self.use(patch.object(install, "insert_assets", return_value={}))
-        inputs = self.base / "inputs"
-        for leaf in ("rec", "mon"):
-            folder = inputs / leaf
-            folder.mkdir(parents=True)
-            (folder / "startup.json").write_bytes(leaf.encode())
-        self.use(patch.object(install, "input_assets", side_effect=lambda key: {
-            "startup.json": sha256(key.removeprefix("1176-").encode()).hexdigest()}))
         self.info.update(mkii_relay_profile="1", mkii_desktop_insert="1", mkii_live_insert="1",
                          mkii_live_four="1", mkii_bx20st="1", mkii_live_direct="1")
         for name in (*profile.INSERT, "mkii_mic_gain", "mkii_preamp_edits", "mkii_live_insert",
                      "mkii_classic", "mkii_live_lanes", "mkii_live_direct"):
             self.info["parm"] += f"\n{name}:option"
         self.simulated_host()
+        return engine
+
+    def live_input_device(self):
+        self.use(patch.multiple(worker, ROOT=self.root, MODULE=install.MODULE, trusted=Mock()))
+        device = worker.Device(21)
+        device.dev = self.root / "0000:01:00.0"
+        device.insert = Mock(dynamic=True, lanes=4, key="live", code=0)
+        _, device.params, device.relay_module_digest = device.verify_files()
+        device.bound = device.private = device.active_seat = Mock()
+        device.raw_id = 1
+        device.phase = "revoke"
+        return device
+
+    def test_live_input_package_and_current_grants(self):
+        engine = self.live_input_host()
+        inputs = self.base / "inputs"
+        for leaf in ("rec", "mon"):
+            folder = inputs / leaf
+            folder.mkdir(parents=True)
+            (folder / "startup.json").write_bytes(leaf.encode())
+        self.use(patch.object(install, "input_assets", side_effect=lambda key, folder: {
+            "startup.json": sha256(key.removeprefix("1176-").encode()).hexdigest()}))
         opts = dict(allow_preamp_relays=True, legacy1176=engine, live_inserts=True,
                     live_lanes=4, live_direct=True, live_inputs=inputs)
         for override in (dict(live_direct=False), dict(live_lanes=2), dict(legacy1176=None),
@@ -217,18 +234,12 @@ class Install(Offline):
         with self.assertRaisesRegex(RuntimeError, "unsupported live input"):
             install.write_tree(21, self.firmware, **opts)
         self.info["mkii_live_inputs"] = "1"
+        self.info["mkii_input_controls"] = "1"
         created = install.write_tree(21, self.firmware, **opts)
         self.assertEqual(created.keys(), install.installed_files(21).keys())
-        self.use(patch.multiple(worker, ROOT=self.root, MODULE=install.MODULE, trusted=Mock()))
-        device = worker.Device(21)
-        device.dev = self.root / "0000:01:00.0"
-        device.insert = Mock(dynamic=True, lanes=4, key="live", code=0)
-        _, device.params, device.relay_module_digest = device.verify_files()
+        device = self.live_input_device()
         self.assertEqual(device.params["mkii_live_inputs"], "Y")
-        device.bound = device.private = device.active_seat = Mock()
-        device.raw_id = 1
-        device.phase = "revoke"
-        for key in profile.INPUT_FX:
+        for key in profile.input_profiles({"1176"}):
             self.assertTrue(device.live_title(key))
             self.assertIn(self.root / ("classic-" + key) / "startup.json", created)
         base = self.root / "desktop-1176"
@@ -247,6 +258,149 @@ class Install(Offline):
         (inputs / "mon" / "startup.json").write_bytes(b"rec")
         with self.assertRaisesRegex(RuntimeError, "wrong 1176-mon"):
             install.payload(21, self.firmware, **opts)
+
+    def neve_input_bundles(self):
+        engine = self.live_input_host()
+        (engine / "neve_table.py").touch()
+        with patch.object(sys, "path", [str(HERE.parents[1] / "mixer-engine"), *sys.path]):
+            import desktop_1176
+            import desktop_classics
+
+        inputs = self.base / "inputs"
+        titles = {"neve88legacy": (15, 2080), "neve88": (16, 2190)}
+        physical_codes = {"neve88legacy-rec": 17, "neve88legacy-mon": 18,
+                          "neve88-rec": 19, "neve88-mon": 20}
+        self.assertEqual({key: profile.INPUT_FX[key] for key in physical_codes}, physical_codes)
+        # Both 1176 modes share the same three effect modules.
+        fet_modules = ("fet", "meter", "bypass")
+        pins = {}
+        for key in ("1176-rec", "1176-mon", *physical_codes):
+            folder = inputs / key.removeprefix("1176-")
+            folder.mkdir(parents=True)
+            resources = ["strip"] * 5
+            for name in fet_modules if key.startswith("1176-") else (key,):
+                data = name.encode()
+                digest = sha256(data).hexdigest()
+                (folder / (digest + ".bill")).write_bytes(data)
+                resources.append(digest)
+            startup = json.dumps([[key, {"resources": resources}]]).encode()
+            (folder / "startup.json").write_bytes(startup)
+            pins[key] = sha256(startup).hexdigest()
+        self.use(patch.dict(desktop_1176.INPUT_STARTUPS, pins))
+        self.use(patch.object(desktop_1176, "MODULES",
+                              tuple(sha256(name.encode()).hexdigest() for name in fet_modules)))
+
+        classic_pins = {}
+        for key, (code, render_id) in titles.items():
+            folder = self.base / key
+            folder.mkdir()
+            startup = json.dumps([[key, {"render_id": render_id, "resources": ["strip"] * 5}]]).encode()
+            (folder / "startup.json").write_bytes(startup)
+            (folder / "controls.bin").write_bytes(key.encode())
+            original = desktop_classics.PROFILES[key]
+            self.assertEqual((original.code, original.render_id), (code, render_id))
+            classic_pins[key] = original._replace(startup=sha256(startup).hexdigest(),
+                                                   controls=sha256(key.encode()).hexdigest())
+        self.use(patch.dict(desktop_classics.PROFILES, classic_pins))
+        self.info["parm"] += "\nmkii_live_inputs:enabled"
+        self.info.update(mkii_live_inputs="1", mkii_input_controls="1", mkii_neve88="1")
+        opts = dict(allow_preamp_relays=True, legacy1176=engine, live_inserts=True,
+                    live_lanes=4, live_direct=True, live_inputs=inputs,
+                    classics=[self.base / key for key in titles])
+        return opts, desktop_1176, physical_codes
+
+    def test_neve_installer_rejects_mismatched_requirements_and_pins(self):
+        opts, desktop, physical_codes = self.neve_input_bundles()
+        for override, error in (
+                (dict(live_inputs=None, live_lanes=2), "neve88legacy requires"),
+                (dict(live_direct=False), "input inserts require"),
+                (dict(allow_preamp_relays=False), "requires --allow-preamp-relays")):
+            with self.subTest(override=override), self.assertRaisesRegex(RuntimeError, error):
+                install.payload(21, self.firmware, **dict(opts, **override))
+        for field, error in (("mkii_input_controls", "unsupported live input insert driver"),
+                             ("mkii_neve88", "mkii_neve88=1")):
+            with self.subTest(field=field), patch.dict(self.info, {field: ""}):
+                with self.assertRaisesRegex(RuntimeError, error):
+                    install.write_tree(21, self.firmware, **opts)
+                self.assertFalse(self.root.exists())
+        with patch.dict(desktop.INPUT_CODES, {"neve88-rec": physical_codes["neve88-mon"]}):
+            with self.assertRaisesRegex(RuntimeError, "inconsistent input profiles"):
+                install.payload(21, self.firmware, **opts)
+        modern = opts["live_inputs"] / "neve88-rec"
+        legacy = opts["live_inputs"] / "neve88legacy-rec"
+        startup = modern / "startup.json"
+        original = startup.read_bytes()
+        startup.write_bytes((legacy / startup.name).read_bytes())
+        with self.assertRaisesRegex(ValueError, "unsupported physical input startup"):
+            install.payload(21, self.firmware, **opts)
+        startup.write_bytes(original)
+        (modern / (sha256(b"neve88-rec").hexdigest() + ".bill")).write_bytes(b"neve88-mon")
+        with self.assertRaisesRegex(RuntimeError, "wrong neve88-rec digest"):
+            install.payload(21, self.firmware, **opts)
+        (self.base / "neve88" / "controls.bin").write_bytes(b"neve88legacy")
+        with self.assertRaisesRegex(RuntimeError, "wrong neve88 digest for controls.bin"):
+            install.payload(21, self.firmware, **dict(opts, live_inputs=None))
+
+    def test_neve_runtime_rechecks_control_and_title_grants(self):
+        opts, _, physical_codes = self.neve_input_bundles()
+        with patch.dict(self.info, {"mkii_input_controls": ""}):
+            virtual = install.write_tree(21, self.firmware, **dict(opts, live_inputs=None))
+        self.assertEqual(virtual.keys(), install.installed_files(21).keys())
+        self.assertNotIn(self.root / "desktop-live-controls", virtual)
+        self.assertNotIn(self.root / "classic-neve88-rec", virtual)
+        marker = self.root / "desktop-neve88"
+        pin = marker.read_bytes()
+        marker.write_bytes(b"0" * 64)
+        with self.assertRaisesRegex(RuntimeError, "changed desktop-neve88 authorization"):
+            install.installed_files(21)
+        marker.write_bytes(pin)
+        install.discard(virtual)
+
+        created = install.write_tree(21, self.firmware, **opts)
+        self.assertEqual(created.keys(), install.installed_files(21).keys())
+        self.assertIn(self.root / "neve_table.py", created)
+        device = self.live_input_device()
+        self.assertIs(device.insert.input_controls, True)
+        for key in (*physical_codes, "neve88legacy", "neve88"):
+            self.assertTrue(device.live_title(key))
+            self.assertIn(self.root / ("classic-" + key) / "startup.json", created)
+
+        marker = self.root / "desktop-live-controls"
+        pin = (self.root / "ua_apollo.ko.sha256").read_bytes()
+        self.assertEqual(marker.read_bytes(), pin)
+        marker.chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, "invalid input controls authorization"):
+            device.live_title("neve88-rec")
+        marker.chmod(0o600)
+        marker.write_bytes(b"0" * 64)
+        with self.assertRaisesRegex(RuntimeError, "invalid input controls authorization"):
+            device.live_title("neve88-rec")
+        marker.write_bytes(pin)
+
+        revoked = self.root / "revoked"
+        marker.rename(revoked)
+        for key in physical_codes:
+            self.assertFalse(device.live_title(key))
+        self.assertTrue(device.live_title("neve88"))
+        self.assertTrue(device.live_title("neve88legacy"))
+        resumed = self.live_input_device()
+        self.assertIs(resumed.insert.input_controls, False)
+        self.assertFalse(resumed.live_title("neve88-rec"))
+        self.assertTrue(resumed.live_title("1176-rec"))
+        revoked.rename(marker)
+        for title, other in (("neve88legacy", "neve88"), ("neve88", "neve88legacy")):
+            with self.subTest(title=title):
+                grant = self.root / ("desktop-" + title)
+                grant.write_bytes(b"0" * 64)
+                with self.assertRaisesRegex(RuntimeError, "invalid desktop insert authorization"):
+                    device.live_title(title + "-rec")
+                grant.write_bytes(pin)
+                grant.rename(revoked)
+                for key in (title, title + "-rec", title + "-mon"):
+                    self.assertFalse(device.live_title(key))
+                self.assertTrue(device.live_title(other))
+                self.assertTrue(device.live_title(other + "-mon"))
+                revoked.rename(grant)
 
     def test_bx20_stereo_requires_two_pinned_pairs_and_driver_support(self):
         self.check_stereo_install("bx20st", "bx20_stereo.py")

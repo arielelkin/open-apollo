@@ -258,7 +258,8 @@ class InsertLease:
 
 FRAME = struct.Struct("=III")
 LOAD, ACTIVATE, RELEASE = 1, 2, 3
-INPUT_LOAD, INPUT_RELEASE = 4, 5
+INPUT_LOAD, INPUT_RELEASE, INPUT_SET, INPUT_METER = 4, 5, 6, 7
+CONFIRMED = 0x10000000
 REPLY = 0x80000000
 
 
@@ -271,6 +272,10 @@ class Lane:
     control: socket.socket | None = None
     modules: frozenset = frozenset()
     shared_uploads: int = 0
+    input_edits: tuple = ()
+    input_refusals: int = 0
+    peak_edit_ms: tuple = ()
+    source: str | None = None
 
     @property
     def label(self):
@@ -320,6 +325,7 @@ class LiveInsertLease(InsertLease):
         self.activated = False
         self.wet_deadline = self.wet_slot = None
         self.paired = frozenset()
+        self.input_controls = False
 
     def peers(self, slot):
         return [s for s in self.owners if s is not slot and s.host is not None]
@@ -349,6 +355,7 @@ class LiveInsertLease(InsertLease):
             return validation.Insert(queries=item.queries, sequence=slot.sequence, key=slot.host.key,
                                      lane=slot.index, quota=True)
         return item._replace(sequence=slot.sequence, key=slot.host.key, lane=slot.index,
+                             input_edits=slot.input_edits, input_refusals=slot.input_refusals,
                              canceled=slot.host.canceled is True, shared_uploads=slot.shared_uploads,
                              shared_releases=self.shared(slot) if item.inserts else 0)
 
@@ -414,11 +421,16 @@ class LiveInsertLease(InsertLease):
               f"queries={receipt.queries} bound={receipt.bound} destroyed={receipt.inserts} "
               f"tx={usage.transactions - receipt.shared_uploads if usage else 0} "
               f"releases={usage.modules - receipt.shared_releases if usage else 0}"
+              + (f" peak_edit_ms={slot.peak_edit_ms} refused={slot.input_refusals}" if slot.peak_edit_ms else "")
               + (" canceled=True" if receipt.canceled else ""), file=sys.stderr)
         slot.host.invalidate()
         slot.host = None
         slot.modules = frozenset()
         slot.shared_uploads = 0
+        slot.input_edits = ()
+        slot.input_refusals = 0
+        slot.peak_edit_ms = ()
+        slot.source = None
 
     def fits(self, slot, code):
         # Each paired effect takes one handle on two aligned strips. Its second
@@ -459,16 +471,24 @@ class LiveInsertLease(InsertLease):
         try:
             bundle = self.load_bundle(key, pair=slot.index // 2) if code in PAIRED_CODES else self.load_bundle(key)
             peers = (lambda: self.peer_occupancy(slot)) if self.lanes > 1 else None
-            host = Host(self.fd, bundle, streaming=True, lane=slot.index, peers=peers, capacity=self.lanes)
+            opts = {}
+            if slot.physical and self.input_controls:
+                opts["input_bank"] = self.load_bundle(key.split("-")[0])
+            host = Host(self.fd, bundle, streaming=True, lane=slot.index, peers=peers,
+                        capacity=self.lanes, **opts)
             need(host.key == key and host.code == code
                  and (key not in PAIRED or host.render_id == PAIRED[key].render_id)
-                 and (not slot.physical or (host.physical is True and host.render_id == 2054)),
+                 and (not slot.physical or (host.physical is True and
+                      host.render_id == validation.INPUT_COST[key.split("-")[0]].startup.render_id)),
                  "unexpected profile identity")
         except (OSError, ValueError, RuntimeError, KeyError) as error:
             print(f"{slot.label} seq={slot.sequence} key={key} bundle rejected: {error}",
                   file=sys.stderr)
             return False
         slot.host = host
+        if slot.physical and self.input_controls:
+            slot.input_edits = (0,) * 5
+            slot.peak_edit_ms = (0,) * 5
         if not host.authorize():
             self.archive(slot)
             return False
@@ -511,11 +531,12 @@ class LiveInsertLease(InsertLease):
                      and seq == slot.sequence and code == slot.host.code, "stale input generation")
             # Avoid any board traffic on a known conflict. Only the kernel
             # can recheck under the routing lock at CREATE/START/DESTROY.
-            if not validation.input_ready((self.device.proc / "mixer_state").read_text(),
-                                          slot.index, loading=op == INPUT_LOAD):
+            panel = (self.device.proc / "mixer_state").read_text()
+            if not validation.input_ready(panel, slot.index, loading=op == INPUT_LOAD):
                 return False
             if op == INPUT_LOAD:
                 slot.sequence = seq
+                slot.source = validation.input_source(panel, slot.index)
                 return self.load(slot, code)
             active = self.snapshot(slot)
             if slot.host.destroy(running=True) is False:
@@ -555,6 +576,55 @@ class LiveInsertLease(InsertLease):
             raise RuntimeError("invalid effect operation")
         return True
 
+    def input_control(self, op, seq, packed):
+        # The broker owns the generation. The desktop supplies a logical
+        # control only, never a DSP address, payload or command length.
+        index, code = (packed >> 19) & 1, packed >> 20
+        knob, raw = (packed >> 16) & 7, packed & 0xffff
+        slot = self.inputs[index]
+        host = slot.host
+        if (not self.input_controls or not slot.input_edits or host is None or not host.bound
+                or seq != slot.sequence or code != host.code or self.device.terminating
+                or not self.device.title_authorized(host.key)):
+            return 1
+        ln = host.render_id == 2054
+        if op == INPUT_METER:
+            if not ln or knob or raw:
+                return 1
+            value = host.input_meter()
+            need(value is None or (type(value) is int and 0 <= value <= 65536), "invalid meter receipt")
+        else:
+            limit = 32768 if knob < 4 else (4 if ln else 1)
+            if knob >= 5 or raw > limit:
+                return 1
+            panel = (self.device.proc / "mixer_state").read_text()
+            if (not validation.input_ready(panel, index, loading=True) or not slot.source
+                    or slot.source != validation.input_source(panel, index)):
+                return 1
+            before = host.edits
+            begin = time.monotonic()
+            try:
+                value = host.input_set(knob, raw)
+            except Exception:
+                elapsed = (time.monotonic() - begin) * 1000
+                print(f"{slot.label} {host.key} control={knob} failed after {elapsed:.1f} ms "
+                      f"peak_edit_ms={slot.peak_edit_ms}", file=sys.stderr)
+                raise
+            if value is None:
+                # The driver explicitly declined this WRITE before publication.
+                # Account for the pre-checks and leave the confirmed bank alone.
+                need(host.edits == before, "conflicting control receipt")
+                slot.input_refusals += 1
+            else:
+                need(type(value) is int and 0 <= value <= limit and host.edits - before in (0, 1),
+                     "invalid control receipt")
+            if host.edits > before:
+                elapsed = round(1000 * (time.monotonic() - begin), 1)
+                slot.peak_edit_ms = tuple(max(n, elapsed) if i == knob else n for i, n in enumerate(slot.peak_edit_ms))
+                slot.input_edits = tuple(n + (i == knob) for i, n in enumerate(slot.input_edits))
+        self.snapshot(slot).check_input(self.lanes)
+        return 1 if value is None else CONFIRMED | value
+
     def packet(self):
         try:
             data, _, flags, _ = self.port.recvmsg(FRAME.size, 0, socket.MSG_DONTWAIT)
@@ -568,6 +638,10 @@ class LiveInsertLease(InsertLease):
              "malformed lifecycle request")
         op, seq, code = FRAME.unpack(data)
         try:
+            if op in (INPUT_SET, INPUT_METER):
+                result = self.input_control(op, seq, code)
+                self.reply(op, seq, result)
+                return
             index, code = divmod(code, 1 << 16)
             targets = self.inputs if op in (INPUT_LOAD, INPUT_RELEASE) else self.slots
             need(index < len(targets), "unsupported lane")

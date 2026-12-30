@@ -35,10 +35,23 @@ PAIRED = MappingProxyType({
 })
 PAIRED_CODES = MappingProxyType({profile.code: key for key, profile in PAIRED.items()})
 
+# These are standard mono Virtual inserts, available only with the
+# four-lane driver. Neither title programs the hardware preamp.
+NEVE88 = frozenset(("neve88legacy", "neve88"))
+
 
 # Physical strip profiles are available only in the live Console session.
-INPUT_FX = MappingProxyType({"1176-rec": 13, "1176-mon": 14})
+INPUT_FX = MappingProxyType({
+    "1176-rec": 13, "1176-mon": 14,
+    "neve88legacy-rec": 17, "neve88legacy-mon": 18,
+    "neve88-rec": 19, "neve88-mon": 20,
+})
 INPUT_FX_CODES = MappingProxyType({code: key for key, code in INPUT_FX.items()})
+
+
+def input_profiles(titles):
+    """Offer both recording modes for each installed bank."""
+    return tuple(key for key in INPUT_FX if key.split("-")[0] in titles)
 
 
 def need(ok, why):

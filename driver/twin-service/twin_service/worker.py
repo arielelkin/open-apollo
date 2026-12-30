@@ -14,7 +14,7 @@ import time
 
 from . import validation
 from .profile import (
-    BDF, DRIVER, FW, GREETING, HOLD, INPUT_FX, MOD, MODULE, PAIRED, PINS, RATE, ROOT, RULE,
+    BDF, DRIVER, FW, GREETING, HOLD, INPUT_FX, MOD, MODULE, NEVE88, PAIRED, PINS, RATE, ROOT, RULE,
     absent, arrival, check_endpoint, discover, isolation_rules, need, parameters,
 )
 from .trusted import (
@@ -134,6 +134,8 @@ class Device:
         live_direct = live_inserts and authorized(ROOT / "desktop-live-direct", "live direct", module_digest)
         live_inputs = live_inserts and authorized(ROOT / "desktop-live-inputs", "live inputs", module_digest)
         if live_inserts:
+            self.insert.input_controls = live_inputs and authorized(
+                ROOT / "desktop-live-controls", "input controls", module_digest)
             self.insert.paired = frozenset(
                 key for key in PAIRED
                 if authorized(ROOT / ("desktop-" + key), key, module_digest))
@@ -369,6 +371,10 @@ class Device:
         need(installed_lanes(self.relay_module_digest) == self.insert.lanes, "changed live lane count")
         need(authorized(ROOT / "desktop-live-direct", "live direct", self.relay_module_digest)
              == (self.params.get("mkii_live_direct") == "Y"), "changed live direct permission")
+        return self.title_authorized(key)
+
+    def title_authorized(self, key):
+        """Check seat and root-owned markers without running ACL tools per knob event."""
         try:
             self.active_seat()
         except (OSError, RuntimeError, UnicodeError):
@@ -378,7 +384,12 @@ class Device:
                     or self.params.get("mkii_live_direct") != "Y"
                     or not authorized(ROOT / "desktop-live-inputs", "live inputs", self.relay_module_digest)):
                 return False
-            key = "1176"
+            key = key.split("-")[0]
+            if self.insert.input_controls:
+                if not authorized(ROOT / "desktop-live-controls", "input controls", self.relay_module_digest):
+                    return False
+            elif key != "1176":
+                return False
         if key in PAIRED and key not in self.insert.paired:
             return False
         return authorized(ROOT / ("desktop-" + key), "desktop insert", self.relay_module_digest)
@@ -629,6 +640,7 @@ class Device:
         if self.phase == "new" and re.fullmatch("prepare-[a-z0-9]{1,12}", op):
             key = op.removeprefix("prepare-")
             need(key not in PAIRED, "stereo insert requires live inserts")
+            need(key not in NEVE88, "88RS requires live inserts")
             need(authorized(ROOT / ("desktop-" + key), "desktop insert"), "insert not installed")
             from .insert import InsertLease, LiveInsertLease
             if key == "live":

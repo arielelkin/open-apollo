@@ -26,6 +26,7 @@ class PhysicalInserts(LiveOwner):
         super().setUp()
         self.multi(4)
         self.owner.params = {"mkii_live_inputs": "Y"}
+        self.owner.title_authorized = self.owner.live_title
         self.owner.proc = self.base
         self.panel = self.base / "mixer_state"
         self.panel.write_text(PANEL)
@@ -153,6 +154,146 @@ class PhysicalInserts(LiveOwner):
         host.destroy.side_effect = retire
         self.exchange(5, 3, code=REC)
         self.exchange(3, 1, code=0)
+
+    def test_input_adjustments_share_the_owner_with_a_running_track(self):
+        self.lease.input_controls = True
+        port = self.exchange(1, 1, code=0)
+        self.exchange(2, 1, code=0)
+        self.exchange(4, 2, code=SECOND | MON)
+        mic = self.hosts[1]
+        self.assertIs(mic.input_bank, self.profiles["1176"])
+        target = MON << 20 | 1 << 19
+        for seq, bad in ((1, target), (2, REC << 20 | 1 << 19), (2, target | 5 << 16),
+                         (2, target | 4 << 16 | 5), (2, target | 32769), (2, MON << 20)):
+            self.exchange(6, seq, code=bad, status=1)
+        self.exchange(7, 2, code=target | 1, status=1)
+        mic.input_meter.assert_not_called()
+        for changed in (PANEL.replace("monitor off", "monitor input2"), PANEL.replace("2 line 0", "2 line 1")):
+            self.panel.write_text(changed)
+            self.exchange(6, 2, code=target | 512, status=1)
+        mic.input_set.assert_not_called()
+        self.panel.write_text(PANEL)
+        self.owner.title_authorized.return_value = False
+        self.exchange(6, 2, code=target | 512, status=1)
+        self.exchange(7, 2, code=target, status=1)
+        self.owner.title_authorized.return_value = True
+        mic.input_meter.assert_not_called()
+        mic.input_set.assert_not_called()
+
+        def edit(knob, value):
+            mic.edits += 1
+            mic.writes += 32
+            mic.tx += 31
+            return value
+
+        def sample():
+            mic.tx += 1
+            mic.polls += 1
+            return 65536
+
+        mic.input_set.side_effect = edit
+        mic.input_meter.side_effect = sample
+        self.exchange(6, 2, code=target | 512, status=insert.CONFIRMED | 512)
+        self.exchange(7, 2, code=target, status=insert.CONFIRMED | 65536)
+        self.assertEqual(self.lease.sequence, 2)
+        self.exchange(5, 2, code=SECOND | MON)
+        item = self.lease.history[-1]
+        self.assertEqual(item.usage(), validation.Charge(2054, 3, 16, 84, 51))
+        with self.assertRaises(RuntimeError):
+            item._replace(polls=0).check_input(4)
+        self.exchange(4, 3, code=SECOND | MON)
+        self.exchange(6, 2, code=target | 512, status=1)
+        self.hosts[-1].input_set.assert_not_called()
+        self.exchange(5, 3, code=SECOND | MON)
+        port.send(b"Q")
+        self.assertEqual(self.lease.slots[0].control.recv(1), b"Q")
+        self.exchange(3, 1, code=0)
+
+    def test_neve_change_counts_and_no_misrouted_gr_read(self):
+        self.lease.input_controls = True
+        for seq, (code, key, family, modules, position, cost, blocks) in enumerate((
+                (17, "neve88legacy-rec", 2080, 8, 4, 23, 41),
+                (18, "neve88legacy-mon", 2080, 8, 3, 18, 4),
+                (19, "neve88-rec", 2190, 14, 0, 54, 16),
+                (20, "neve88-mon", 2190, 14, 4, 37, 7)), start=1):
+            base = key.split("-")[0]
+            self.profiles[base] = SimpleNamespace(key=base)
+            self.profiles[key] = SimpleNamespace(code=code, key=key, modules=dict.fromkeys(range(modules)),
+                                                 allowed=True, render_id=family)
+            self.exchange(4, seq, code=code)
+            host = self.hosts[-1]
+            self.assertIs(host.input_bank, self.profiles[base])
+            self.exchange(7, seq, code=code << 20, status=1)
+            self.exchange(6, seq, code=code << 20 | 4 << 16 | 2, status=1)
+            host.input_meter.assert_not_called()
+            host.input_set.assert_not_called()
+
+            def decline(knob, value):
+                host.tx += 10 if family == 2080 else 29
+                return None
+
+            host.input_set.side_effect = decline
+            self.exchange(6, seq, code=code << 20 | position << 16 | 1, status=1)
+
+            def edit(knob, value):
+                host.edits += 1
+                host.tx += cost
+                host.writes += blocks
+                return value
+
+            host.input_set.side_effect = edit
+            raw = 1 if position == 4 else 16384
+            self.exchange(6, seq, code=code << 20 | position << 16 | raw, status=insert.CONFIRMED | raw)
+            self.exchange(5, seq, code=code)
+            item = self.lease.history[-1]
+            self.assertEqual(item.input_edits[position], 1)
+            self.assertEqual(item.input_refusals, 1)
+            with self.assertRaises(RuntimeError):
+                item._replace(input_refusals=0).check_input(4)
+            with self.assertRaises(RuntimeError):
+                item._replace(charge=item.charge._replace(writes=host.writes - 1)).check_input(4)
+
+    def test_prepublication_conflict_and_missing_needle_keep_the_input_live(self):
+        self.lease.input_controls = True
+        self.exchange(4, 1, code=REC)
+        host = self.hosts[0]
+
+        def decline(knob, value):
+            host.tx += 13
+            return None
+
+        def sample():
+            host.tx += 1
+            host.polls += 1
+            return None if host.polls == 1 else 512
+
+        host.input_set.side_effect = decline
+        host.input_meter.side_effect = sample
+        target = REC << 20
+        self.exchange(6, 1, code=target | 64, status=1)
+        host.input_set.assert_called_once_with(0, 64)
+        self.exchange(7, 1, code=target, status=1)
+        self.exchange(7, 1, code=target, status=insert.CONFIRMED | 512)
+        self.exchange(5, 1, code=REC)
+        item = self.lease.history[-1]
+        self.assertEqual((item.edits, item.input_refusals, item.polls), (0, 1, 2))
+        self.assertEqual(item.usage(), validation.Charge(2054, 3, 16, 67, 18))
+        self.assertEqual(self.lease.inputs[0].input_refusals, 0)
+
+    def test_failed_edit_preserves_ownership_without_retry(self):
+        self.lease.input_controls = True
+        self.exchange(4, 1, code=REC)
+        host = self.hosts[0]
+        host.input_set.side_effect = RuntimeError("unconfirmed coefficients")
+        self.peer.send(insert.FRAME.pack(6, 1, REC << 20 | 64))
+        client, remote = socket.socketpair()
+        with client, remote:
+            self.lease.wait(client)
+        self.assertEqual(self.peer.recv(13), insert.FRAME.pack(6 | insert.REPLY, 1, 2))
+        self.assertTrue(self.lease.failed)
+        self.assertIs(self.lease.inputs[0].host, host)
+        host.input_set.assert_called_once_with(0, 64)
+        host.destroy.assert_not_called()
 
     def test_exact_key_license_quota_and_staged_cancellation(self):
         self.owner.live_title.return_value = False

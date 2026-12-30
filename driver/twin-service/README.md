@@ -334,8 +334,8 @@ sends start off. Stop recording before changing an insert. Turn off
 | Choice | What reaches the recorder | What direct monitoring plays |
 |---|---|---|
 | No Plug-in | Dry input | Dry input |
-| 1176LN Legacy · UAD REC | Compressed input | Compressed input |
-| 1176LN Legacy · UAD MON | Dry input | Compressed input |
+| UAD REC · Print FX | Processed input | Processed input |
+| UAD MON · Record dry | Dry input | Processed input |
 
 Wait for the slot to show **REC** or **MON** before recording. Use
 **Input monitoring** to hear the result. Choose **No Plug-in** to
@@ -343,10 +343,23 @@ remove the insert before changing modes. REC prints to every application
 recording that input. Removing it cannot undo processing in existing takes.
 A standard DAW track insert works on the signal the DAW received.
 
-This first version uses the 1176LN Legacy startup settings. The editable
-VST3 is separate. Each physical insert uses one of four shared processing
-slots. The DAW can still use the remaining slots. Physical placements
-are session-local and require the matching board authorization.
+Click the occupied slot and choose **Edit**. Leave **Input monitoring**
+off while editing. If you change MIC/LINE, remove the effect and insert it
+again on the new source. Closing the editor leaves the effect in place.
+The editor waits for the DSP to confirm a change before showing it as
+applied. A missing meter sample blanks the needle.
+
+| Mono effect | Console controls |
+|---|---|
+| 1176LN Legacy | Input, Output, Attack, Release, Ratio and gain reduction |
+| Neve 88RS Legacy and Neve 88RS | LF, LMF, HMF and HF gain plus EQ In/Out |
+
+Both Neves load with EQ **Out**. Select **In** to hear the bands. The
+other sections retain their startup settings. These are channel inserts
+with no control over the physical preamp or Unison. Each consumes one
+of four shared processing slots, subject to DSP memory and the board's
+authorization for that edition. Input inserts live for the current
+connection. DAW presets and automation belong to the separate VST3s.
 
 To prepare private startup data, run `mixer-engine/tools/build_input_1176.py`
 twice as the desktop user with `--bundle` pointing to the mono mapper JSON,
@@ -356,11 +369,16 @@ strip Bills directory. Use `--mode rec --out "$INPUTS/rec"` and
 1176 resources as the Virtual profile. Keep all generated data private.
 Add `--live-inputs "$INPUTS"` to the service install with `--legacy1176`,
 `--allow-preamp-relays`, `--live-inserts --live-lanes 4` and `--live-direct`.
-Install the matching bridge and Console together.
+To include either 88RS edition, also generate its [mono profile and
+matching input bundles](../../mixer-engine/NATIVE-HOSTING.md#neve-88rs-on-a-twin-input).
+Add `--classic "$WORK/neve88legacy"` or `--classic "$WORK/neve88"`, or
+both. Each selected edition needs both input modes when `--live-inputs`
+is present. Install the matching bridge, service and Console together.
 
 The live placement, tap selection and removal paths have software tests.
 The Twin has recorded a processed 1176 take in a separate fixed profile.
-Dynamic placement alongside DAW effects still needs hardware validation.
+Dynamic placement, live input edits, both 88RS editions and operation
+alongside DAW effects still need hardware validation on the Twin.
 
 #### Stereo effects
 

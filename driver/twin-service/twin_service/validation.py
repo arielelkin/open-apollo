@@ -39,6 +39,22 @@ class Charge(NamedTuple):
     writes: int
 
 
+class PhysicalProfile(NamedTuple):
+    """Pinned startup (REC) and per-control SERVICE costs, including tap checks."""
+    startup: Charge
+    canceled_tx: int
+    before_write: int  # Coefficient reads completed even on a clean refusal.
+    edits: tuple  # (transactions, WRITE blocks) per logical knob
+
+
+INPUT_COST = {
+    "1176": PhysicalProfile(Charge(2054, 3, 16, 52, 18), 31, 13, ((31, 32),) * 5),
+    "neve88legacy": PhysicalProfile(Charge(2080, 8, 13, 53, 18), 35, 10, ((18, 4),) * 4 + ((23, 41),)),
+    "neve88": PhysicalProfile(Charge(2190, 14, 38, 119, 35), 82, 29,
+                              ((54, 16), (38, 3), (38, 3), (53, 16), (37, 7))),
+}
+
+
 class Insert(NamedTuple):
     """One insert attempt and optional history for this desktop session."""
     queries: int = 0
@@ -58,10 +74,13 @@ class Insert(NamedTuple):
     quota: bool = False  # Granted, rolled back before upload, no handle or placement.
     previous: tuple = ()  # Immutable snapshots of retired generations and clean denials.
     canceled: bool = False  # Placed, never started, retired immediately.
+    input_edits: tuple = ()  # Empty for fixed profiles, otherwise one count per control.
+    input_refusals: int = 0
 
     def check_input(self, lanes):
         need(lanes == 4 and self.key in INPUT_FX and self.lane in (0, 1)
-             and self.sequence > 0 and not (self.edits or self.polls),
+             and self.sequence > 0 and self.edits >= 0 and self.polls >= 0
+             and self.input_refusals >= 0 and (self.bound or not (self.edits or self.polls or self.input_refusals)),
              "invalid physical input placement")
         if self.queries == 1 or self.quota:
             need(self.queries == 1 + self.quota and self.handle is None
@@ -70,7 +89,8 @@ class Insert(NamedTuple):
         need(self.queries == 2 and self.handle and self.handle > 0
              and self.inserts in (0, 1) and self.bound == (not self.canceled)
              and (not self.canceled or (self.inserts and self.shared_uploads == self.shared_releases))
-             and 0 <= self.shared_uploads <= 3 and 0 <= self.shared_releases <= 3,
+             and self.charge and 0 <= self.shared_uploads <= self.charge.modules
+             and 0 <= self.shared_releases <= self.charge.modules,
              "unconfirmed input placement")
         self.usage()
 
@@ -153,10 +173,24 @@ class Insert(NamedTuple):
 
     def usage(self):
         if self.key in INPUT_FX:
-            # Pinned mono head, three additional modules, no control port.
-            # A staged cancellation skips START and seven running reads.
-            need(self.charge == Charge(2054, 3, 16, 31 if self.canceled else 39,
-                                       18 if self.key == "1176-rec" else 19),
+            key, mode = self.key.split("-")
+            profile = INPUT_COST[key]
+            start = profile.startup
+            tx = profile.canceled_tx if self.canceled else start.transactions
+            writes = start.writes + (mode == "mon")
+            if self.input_edits:
+                need(len(self.input_edits) == 5 and min(self.input_edits) >= 0
+                     and sum(self.input_edits) == self.edits and (key == "1176" or not self.polls),
+                     "invalid input controls")
+                tx += self.input_refusals * profile.before_write
+                for count, (reads, blocks) in zip(self.input_edits, profile.edits):
+                    tx += count * reads
+                    writes += count * blocks
+            else:
+                need(key == "1176" and not (self.edits or self.polls or self.input_refusals), "unexpected fixed insert")
+                if not self.canceled:
+                    tx -= 13  # Original fixed profile skips coefficient verification.
+            need(self.charge == start._replace(transactions=tx + self.polls, writes=writes),
                  "unexpected input insert charge")
         if self.charge is not None:
             # An unrouted stage sharing every module needs no DSP teardown.
@@ -658,6 +692,11 @@ def preamp_fields(text):
         need(source[2] == "0" or 10 <= int(source[2]) <= 65, "invalid preamp gain")
     need(inputs[0][3] == inputs[1][3], "inconsistent Hi-Z")
     return switches, inputs
+
+
+def input_source(text, index):
+    match = re.findall(rf"^input {index + 1} line ([01]) ", text, re.M)
+    return match[0] if len(match) == 1 else None
 
 
 def input_ready(text, index, *, loading):

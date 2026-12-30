@@ -13,7 +13,10 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from twin_service.profile import FW, HOLD, INPUT_FX, MOD, MODULE, PAIRED, PINS, PROTOCOL, ROOT, RULE, SOCKET, need
+from twin_service.profile import (
+    FW, HOLD, INPUT_FX, MOD, MODULE, NEVE88, PAIRED, PINS, PROTOCOL, ROOT, RULE, SOCKET,
+    input_profiles, need,
+)
 from twin_service.trusted import (
     check_conflicts, check_module, check_tools, clear_staging, locked, run, trusted,
 )
@@ -26,7 +29,8 @@ UNITS = (NAME, "open-apollo-twin@.service")
 CODE = ("__init__.py", "profile.py", "validation.py", "trusted.py", "worker.py")
 SYSTEMCTL = "/usr/bin/systemctl"
 AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays", "desktop-1176", "desktop-live",
-                  "desktop-live-2", "desktop-live-4", "desktop-live-direct", "desktop-live-inputs")
+                  "desktop-live-2", "desktop-live-4", "desktop-live-direct", "desktop-live-inputs",
+                  "desktop-live-controls")
 HOST = ("desktop_1176.py", "hardware.py", "model_features.py", "plugin_driver.py",
         "plugin_license.py", "legacy_1176.py", "legacy_1176_table.py", "vst3_1176.py")
 CLASSIC_HOST = ("desktop_classics.py", "classic_table.py", "bx20_table.py", "eqp_table.py", "fet_table.py")
@@ -60,12 +64,12 @@ def insert_assets():
         sys.path.pop(0)
 
 
-def input_assets(key):
+def input_assets(key, folder):
     sys.path.insert(0, str(HERE.parents[1] / "mixer-engine"))
     try:
-        from desktop_1176 import INPUT_CODES, INPUT_STARTUPS, MODULES
+        from desktop_1176 import INPUT_CODES, input_files
         need(INPUT_FX == INPUT_CODES, "inconsistent input profiles")
-        return {"startup.json": INPUT_STARTUPS[key], **{sha + ".bill": sha for sha in MODULES}}
+        return input_files(key, read_file(folder / "startup.json"))
     finally:
         sys.path.pop(0)
 
@@ -130,10 +134,11 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
     if live_inputs is not None:
         need(live_direct and live_lanes == 4, "input inserts require --live-direct --live-lanes 4")
         need(not live_inputs.is_symlink(), "invalid input directory")
-        for key in INPUT_FX:
+        for key in input_profiles({"1176", *(p.name for p in classics)}):
             folder = live_inputs / key.removeprefix("1176-")
-            assets = input_assets(key)
-            need(not folder.is_symlink() and {p.name for p in folder.iterdir()} == set(assets),
+            need(not folder.is_symlink() and folder.is_dir(), f"missing input profile {key}")
+            assets = input_assets(key, folder)
+            need({p.name for p in folder.iterdir()} == set(assets),
                  f"unexpected {key} files")
             for name, expected in assets.items():
                 contents = read_file(folder / name)
@@ -148,8 +153,11 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
             need(key not in INPUT_FX and not key.startswith("classic-")
                  and ROOT / ("desktop-" + key) not in files,
                  "use one directory named for each class")
-            if key in PAIRED:
+            if key in NEVE88 or key in PAIRED:
                 need(live_inserts and live_lanes == 4, f"{key} requires --live-inserts --live-lanes 4")
+            if key in NEVE88:
+                files[ROOT / "neve_table.py"] = (read_file(HERE.parents[1] / "mixer-engine" / "neve_table.py"), 0o644)
+            if key in PAIRED:
                 need(not folder.is_symlink() and {p.name for p in folder.iterdir()} == {"12", "34"}
                      and all(not p.is_symlink() and p.is_dir() for p in folder.iterdir()),
                      f"expected both {key} pair directories")
@@ -189,7 +197,8 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
     for name in UNITS:
         files[UNIT / name] = (unit_bytes(name, uid, legacy1176 is not None), 0o644)
     if live_inputs is not None:
-        # Publish discovery only after the worker, driver and both bundles.
+        # Publish discovery only after the worker, driver and all bundles.
+        files[ROOT / "desktop-live-controls"] = (pin, 0o600)
         files[ROOT / "desktop-live-inputs"] = (pin, 0o600)
     return files
 
@@ -241,7 +250,8 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
         if legacy1176 is not None:
             directories.append(ROOT / "legacy1176")
         if live_inputs is not None:
-            directories.extend(ROOT / ("classic-" + key) for key in INPUT_FX)
+            directories.extend(ROOT / ("classic-" + key)
+                               for key in input_profiles({"1176", *(p.name for p in classics)}))
         directories.extend(ROOT / ("classic-" + folder.name) for folder in classics)
         paired = {key for key in PAIRED if ROOT / ("desktop-" + key) in files}
         for key in sorted(paired):
@@ -264,7 +274,8 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
                              allow_preamp_relays=allow_preamp_relays, insert=legacy1176 is not None,
                              classics=bool(classics), live_inserts=live_inserts,
                              live_lanes=live_lanes, live_direct=live_direct,
-                             paired=paired, live_inputs=live_inputs is not None)
+                             paired=paired, live_inputs=live_inputs is not None,
+                             neve88=ROOT / "neve_table.py" in files)
             if stage is None:
                 trusted(dest)
     except BaseException:
@@ -322,12 +333,17 @@ def installed_files(uid):
     if "desktop-live" in expected[ROOT]:
         need(insert, "missing base insert installation")
         expected[ROOT].update(CLASSIC_HOST)
+    if "desktop-live-controls" in expected[ROOT]:
+        need("desktop-live-inputs" in expected[ROOT], "unexpected files without live inputs")
     if "desktop-live-inputs" in expected[ROOT]:
         need({"desktop-live-4", "desktop-live-direct", "preamp-relays"} <= expected[ROOT],
              "missing live input installation")
-        for key in INPUT_FX:
-            expected[ROOT].add("classic-" + key)
-            expected[ROOT / ("classic-" + key)] = set(input_assets(key))
+        titles = {"1176", *(key for key in NEVE88 if (ROOT / ("desktop-" + key)).is_file())}
+        for key in input_profiles(titles):
+            folder = ROOT / ("classic-" + key)
+            trusted(folder, directory=True)
+            expected[ROOT].add(folder.name)
+            expected[folder] = set(input_assets(key, folder))
     if insert:
         expected[ROOT].update(HOST, ("legacy1176",))
         expected[ROOT / "twin_service"].add("insert.py")
@@ -339,6 +355,9 @@ def installed_files(uid):
             if key in INPUT_FX:
                 continue
             expected[ROOT].update(CLASSIC_HOST, (folder.name, "desktop-" + key))
+            if key in NEVE88:
+                need("desktop-live-4" in expected[ROOT], f"missing {key} four-lane installation")
+                expected[ROOT].add("neve_table.py")
             if key in PAIRED:
                 need("desktop-live-4" in expected[ROOT], f"missing {key} four-lane installation")
                 expected[ROOT].add(PAIRED[key].adapter)
@@ -362,8 +381,8 @@ def installed_files(uid):
             files[path] = path.lstat()
             need(files[path].st_nlink == 1, f"unsafe file {path}")
     need((ROOT / "uid").read_text() == str(uid), "different service owner")
-    for name in (*AUTHORIZATIONS, *("desktop-" + key for key in PAIRED)):
-        if name in expected[ROOT]:
+    for name in expected[ROOT]:
+        if name in AUTHORIZATIONS or name.startswith("desktop-"):
             need((ROOT / name).read_bytes() == (ROOT / "ua_apollo.ko.sha256").read_bytes(),
                  f"changed {name} authorization")
     for name in UNITS:
@@ -396,7 +415,8 @@ def main():
     parser.add_argument("--live-direct", action="store_true",
                         help="allow physical input monitoring during live inserts")
     parser.add_argument("--live-inputs", type=Path, metavar="DIR",
-                        help="include pinned 1176LN REC and MON bundles from DIR/rec and DIR/mon")
+                        help="load DIR/rec and DIR/mon for 1176LN and DIR/KEY-rec and DIR/KEY-mon "
+                             "for each selected Neve 88RS edition")
     parser.add_argument("--live-lanes", type=int, choices=(1, 2, 4),
                         help="reserve this many Virtual channels with --live-inserts (default one)")
     parser.add_argument("--classic", dest="classics", type=classic_path, action="append", default=[],
