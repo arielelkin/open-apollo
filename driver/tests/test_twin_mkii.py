@@ -106,6 +106,8 @@ def test_mkii_probe_modes_before_pci():
     core = csrc.source('ua_core.c')
     assert 'MODULE_INFO(mkii_live_lanes, "2");' in core
     assert 'MODULE_INFO(mkii_live_four, "1");' in core
+    assert 'MODULE_INFO(mkii_live_direct, "1");' in core
+    assert 'module_param(mkii_live_direct, bool, 0444);' in core
     assert 'module_param(mkii_live_lanes, uint, 0444);' in core
     desktop = ''.join(csrc.extract(core, name) for name in (
         'bool ua_mkii_desktop(', 'bool ua_mkii_relay_profile(', 'static unsigned int ua_mkii_desktop_lanes('))
@@ -129,6 +131,7 @@ static unsigned int mkii_controls;
 static bool mkii_monitor_test, mixer_mailbox, mkii_inventory;
 static bool mkii_source_switch, mkii_mic_controls, mkii_mic_gain, mkii_insert_record;
 static bool mkii_insert_virtual, mkii_preamp_edits, mkii_desktop_insert, mkii_live_insert, config;
+static bool mkii_live_direct;
 static u32 mkii_insert_render_id, mkii_classic, mkii_live_lanes;
 #define UA_BOARD_QUERY_BASE 0x800
 #define UA_BOARD_QUERY_WORDS 768
@@ -213,10 +216,18 @@ int main(void)
 		touched = 0;
 		assert(probe("twin") == (allowed ? (identify_only ? 1 : 2) : -EINVAL));
 		assert(touched == allowed);
+		mkii_live_direct = true;
+		touched = 0;
+		assert(probe("twin") == -EINVAL && !touched);
+		mkii_live_direct = false;
 		mkii_live_insert = true;
 		touched = 0;
 		bool live = allowed && mkii_desktop_insert && effect == 5;
 		assert(probe("twin") == (live ? 2 : -EINVAL) && touched == live);
+		mkii_live_direct = true;
+		touched = 0;
+		assert(probe("twin") == (live ? 2 : -EINVAL) && touched == live);
+		mkii_live_direct = false;
 		profile = 2;
 		touched = 0;
 		assert(probe("twin") == (live ? 2 : -EINVAL) && touched == live);
