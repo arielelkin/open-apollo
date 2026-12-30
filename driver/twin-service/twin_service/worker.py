@@ -154,6 +154,8 @@ class Device:
                                                  live_inserts=live_inserts, live_direct=live_direct,
                                                  live_inputs=live_inputs,
                                                  live_lanes=self.insert.lanes if live_inserts else 1,
+                                                 grid=live_inserts and (ROOT / "grid_table.py").is_file(),
+                                                 neve88=live_inserts and (ROOT / "neve_table.py").is_file(),
                                                  paired=self.insert.paired if live_inserts else ())
         params = parameters(self.dev.name, mic_gain=gain, preamp_edits=edits,
                             preamp_relays=allow_relays, insert=insert)

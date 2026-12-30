@@ -38,8 +38,8 @@ def classic_keys():
     return tuple(classic_catalog())
 
 
-def paired_classic_keys():
-    return {key for key, title in classic_catalog().items() if title.get("channels") == 2}
+def four_lane_keys():
+    return {key for key, title in classic_catalog().items() if title.get("channels") == 2 or title.get("live_only")}
 
 
 def insert_bridge(key):
@@ -727,11 +727,11 @@ def insert_connection(card, lease):
             keys = os.environ.get("OA_LIVE_KEYS", "").split(",")
             lanes = os.environ.get("OA_LIVE_LANES", "1")
             require(lanes in ("1", "2", "4") and (lanes == "1" or "bx20" not in keys) and
-                    (lanes == "4" or paired_classic_keys().isdisjoint(keys)), "invalid live DAW lane setup")
+                    (lanes == "4" or four_lane_keys().isdisjoint(keys)), "invalid live DAW lane setup")
             require(len(keys) == len(set(keys)) and "1176" in keys and
                     set(keys) <= {"1176", *classic_keys()}, "invalid live DAW titles")
         else:
-            require(key in classic_keys() and key not in paired_classic_keys(), "unknown DAW insert")
+            require(key in classic_keys() and key not in four_lane_keys(), "unknown DAW insert")
         fd = int(os.environ.get("OA_INSERT_CONTROL", "-1"))
     require(fd >= 3, "missing DAW insert control connection")
     control = lease.enter_context(socket.socket(fileno=fd))

@@ -173,7 +173,25 @@ class Install(Offline):
                          (self.root / "ua_apollo.ko.sha256").read_bytes())
         self.assertNotIn(self.root / "desktop-live-inputs", four)
         install.discard(four)
+        # Additional replay grids belong only to a matching live owner.
+        (engine / "grid_table.py").touch()
+        extra = self.base / "maag"
+        extra.mkdir()
+        (extra / "processor.bill").write_bytes(b"maag")
+        grid = dict(direct, classics=[extra])
+        with self.assertRaisesRegex(RuntimeError, "maag requires"):
+            install.payload(21, self.firmware, live_lanes=2, **grid)
+        self.info["mkii_grid"] = ""
+        with self.assertRaisesRegex(RuntimeError, "mkii_grid=1"):
+            install.write_tree(21, self.firmware, live_lanes=4, **grid)
+        self.info["mkii_grid"] = "1"
+        installed = install.write_tree(21, self.firmware, live_lanes=4, **grid)
+        self.assertIn(self.root / "grid_table.py", installed)
+        self.assertIn(self.root / "desktop-maag", installed)
+        self.assertEqual(installed.keys(), install.installed_files(21).keys())
+        install.discard(installed)
         created = install.write_tree(21, self.firmware, **opts)
+        self.assertNotIn(self.root / "grid_table.py", created)
         self.assertFalse((self.root / "desktop-live").exists())
         self.assertEqual(created.keys(), install.installed_files(21).keys())
         self.assertIn(self.root / "eqp_table.py", created)

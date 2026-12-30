@@ -11,6 +11,7 @@ import subprocess as sp
 import sys
 
 HERE = Path(__file__).resolve().parent
+ENGINE = HERE.parents[1] / "mixer-engine"
 sys.path.insert(0, str(HERE))
 
 from twin_service.profile import (
@@ -86,6 +87,17 @@ def classic_path(value):
     return Path(value)
 
 
+def grid_titles():
+    # Keep one list of recipes in the host. A basic installation does
+    # not need the additional plug-in runtime.
+    sys.path.insert(0, str(ENGINE))
+    try:
+        from desktop_classics import GRID
+        return GRID
+    finally:
+        sys.path.pop(0)
+
+
 def classic_assets(folder, *, pair=None):
     """Derive the exact file list only after identifying a pinned startup."""
     sys.path.insert(0, str(HERE.parents[1] / "mixer-engine"))
@@ -156,7 +168,10 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
             need(key not in INPUT_FX and not key.startswith("classic-")
                  and ROOT / ("desktop-" + key) not in files,
                  "use one directory named for each class")
-            if key in NEVE88 or key in PAIRED:
+            grid = key in grid_titles()
+            if grid:
+                files[ROOT / "grid_table.py"] = (read_file(HERE.parents[1] / "mixer-engine" / "grid_table.py"), 0o644)
+            if key in NEVE88 or key in PAIRED or grid:
                 need(live_inserts and live_lanes == 4, f"{key} requires --live-inserts --live-lanes 4")
             if key in NEVE88:
                 files[ROOT / "neve_table.py"] = (read_file(HERE.parents[1] / "mixer-engine" / "neve_table.py"), 0o644)
@@ -281,6 +296,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
                              classics=bool(classics), live_inserts=live_inserts,
                              live_lanes=live_lanes, live_direct=live_direct,
                              paired=paired, live_inputs=live_inputs is not None,
+                             grid=ROOT / "grid_table.py" in files,
                              neve88={key for key in NEVE88 if ROOT / ("desktop-" + key) in files})
             if stage is None:
                 trusted(dest)
@@ -364,11 +380,14 @@ def installed_files(uid):
             if key in INPUT_FX:
                 continue
             expected[ROOT].update(CLASSIC_HOST, (folder.name, "desktop-" + key))
-            if key in NEVE88:
+            grid = key in grid_titles()
+            if key in NEVE88 or key in PAIRED or grid:
                 need("desktop-live-4" in expected[ROOT], f"missing {key} four-lane installation")
+            if grid:
+                expected[ROOT].add("grid_table.py")
+            if key in NEVE88:
                 expected[ROOT].add("neve_table.py")
             if key in PAIRED:
-                need("desktop-live-4" in expected[ROOT], f"missing {key} four-lane installation")
                 expected[ROOT].add(PAIRED[key].adapter)
                 expected[folder] = {"12", "34"}
                 for pair, leaf in enumerate(("12", "34")):

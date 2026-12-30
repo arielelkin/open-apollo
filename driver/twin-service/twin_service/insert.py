@@ -122,7 +122,8 @@ class InsertLease:
         self.code, self.render_id = 0, 2054
         if not self.dynamic:
             if key != "1176":
-                from desktop_classics import PROFILES
+                from desktop_classics import LIVE_ONLY, PROFILES
+                need(key not in LIVE_ONLY, "title requires live inserts")
                 profile = PROFILES[key]
                 self.code, self.render_id = profile.code, profile.render_id
             self.bundle = self.load_bundle(key)

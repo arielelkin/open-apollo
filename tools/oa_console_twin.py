@@ -31,7 +31,7 @@ from twin_service import profile, validation
 from twin_service.profile import absent, arrival, need
 from twin_service.trusted import trusted
 from panel_audio import (BRIDGE, INSERT_BRIDGE, SYSTEM_PATH, Transport, classic_catalog, classic_keys, graph_environment,
-                         insert_bridge, paired_classic_keys, require_desktop_runtime, require_runtime)
+                         insert_bridge, four_lane_keys, require_desktop_runtime, require_runtime)
 from panel_control import LINE_PERMISSION, ROUTES
 from panel_readback import ASOUND, SOUND, decode
 
@@ -696,12 +696,11 @@ def insert_options():
     options = ["off"]
     live = (profile.ROOT / "desktop-live").is_file()
     lanes = live_lanes() if live else 0
-    paired = paired_classic_keys()
-    keys = ("1176", *(key for key in classic_keys() if key not in paired or lanes == 4))
+    four = four_lane_keys()
+    keys = ("1176", *(key for key in classic_keys() if key not in four or lanes == 4))
     if (ENGINE / "vst3_1176.py").is_file():
         for key in keys:
-            if ((live and key == "reve") or (lanes > 1 and key == "bx20")
-                    or (key in profile.NEVE88 and lanes != 4)):
+            if (live and key == "reve") or (lanes > 1 and key == "bx20"):
                 continue
             if not (profile.ROOT / ("desktop-" + key)).is_file():
                 continue
