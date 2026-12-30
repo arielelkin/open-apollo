@@ -275,7 +275,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
                              classics=bool(classics), live_inserts=live_inserts,
                              live_lanes=live_lanes, live_direct=live_direct,
                              paired=paired, live_inputs=live_inputs is not None,
-                             neve88=ROOT / "neve_table.py" in files)
+                             neve88={key for key in NEVE88 if ROOT / ("desktop-" + key) in files})
             if stage is None:
                 trusted(dest)
     except BaseException:

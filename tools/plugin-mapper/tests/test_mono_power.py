@@ -29,6 +29,21 @@ class Capture:
 
 
 class TestMonoPower(unittest.TestCase):
+    def test_only_the_affected_dll_invalidates_a_previously_cached_map(self):
+        from plugin_mapper.__main__ import cache_key
+        from unittest.mock import patch
+        from executor import mono_power
+
+        def revision(dll):
+            return cache_key(dll, 'test-sdk', {})['known_good']
+
+        unaffected = revision('another-dll')
+        # An unrelated DLL has the same pre-fix mapper facts as 2190.
+        with patch.object(mono_power, 'DLL', None):
+            previous = revision(power.DLL)
+            self.assertEqual(revision('another-dll'), unaffected)
+        self.assertNotEqual(revision(power.DLL), previous)
+
     def test_only_cold_bypass(self):
         cap = Capture()
         power.settle(cap)
@@ -86,6 +101,11 @@ class TestMonoPower(unittest.TestCase):
         sweep = {44: dict(samples=[sample(0, [*power.BYPASS, *bank[2:]]), sample(1, bank)]),
                  26: dict(samples=[sample(0, bank), sample(1, bank)])}
         power.verify(execution, sweep)
+        for invalid in (0, 0x7f800000, 0x7fc00000, 0xbf800000):
+            startup['shadow'][hex(power.MIX)] = invalid
+            with self.assertRaisesRegex(ValueError, 'invalid mono Power mix'):
+                power.verify(execution, sweep)
+        startup['shadow'][hex(power.MIX)] = bank[0]
         for group in sweep.values():
             for item in group['samples']:
                 payload = item['events'][0][2]

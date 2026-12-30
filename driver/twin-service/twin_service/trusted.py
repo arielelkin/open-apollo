@@ -115,7 +115,7 @@ def check_tools():
 
 def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_preamp_relays=False,
                  insert=False, classics=False, live_inserts=False, live_lanes=1, live_direct=False,
-                 paired=(), live_inputs=False, neve88=False):
+                 paired=(), live_inputs=False, neve88=()):
     """Return dependencies and preamp settings, using None for unsupported options."""
     def info(field):
         return run("/usr/sbin/modinfo", "-F", field, path).strip()
@@ -160,8 +160,11 @@ def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_
     if "eqpst" in paired:
         need(info("mkii_eqpst") == "1", "eqpst requires a driver with mkii_eqpst=1")
     if neve88:
-        need(live_lanes == 4 and info("mkii_neve88") == "1",
-             "Neve 88RS requires a four-lane driver with mkii_neve88=1")
+        revision = info("mkii_neve88")
+        need(live_lanes == 4 and revision in ("1", "2"),
+             "Neve 88RS requires a four-lane driver with mkii_neve88 support")
+        need("neve88" not in neve88 or revision == "2",
+             "modern Neve 88RS requires the powered profile (mkii_neve88=2)")
     if classics or live_inserts:
         need(insert and "mkii_classic" in names, "missing additional Virtual 1 driver profiles")
     depends = info("depends")

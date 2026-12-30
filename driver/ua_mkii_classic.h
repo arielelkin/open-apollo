@@ -69,20 +69,22 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 		{ .id = 2067, .first_sequence = 14, .stereo = true,
 		  .pin = "c2f73802ab8bdc08aa7eace748122002f6fd344fcb1c600797a7503ccf84c620" },
 	};
-	/* Live mono 88RS. Pin Virtual and each ordinary Mic-strip tap separately. */
+	/* Live mono 88RS. Pin Virtual and each ordinary Mic-strip tap separately.
+	 * On 2190 the offline Power On setter consumes sequence 63. EQ
+	 * Enable must republish that same wet mix in ua_neve_preset(). */
 	static const struct ua_mkii_classic neve[] = {
 		{ .id = 2080, .first_sequence = 130,
 		  .pin = "c9f52549c0459221ac04c5b65db8f4053cfab209c83192dbeb9d45ae056ca603" },
-		{ .id = 2190, .first_sequence = 63,
-		  .pin = "96b5fb31487794dc8b61b8c02feb559639ab665c4c99e4b5568d4d780d97f0a1" },
+		{ .id = 2190, .first_sequence = 64,
+		  .pin = "edd147e08a1cf0c44f93ee78fefb0c57ec0fd645b3e11baaabe3fcf39c3fa0f8" },
 		{ .id = 2080, .first_sequence = 130, .input = true, .record = true,
 		  .pin = "15b3f68f04c6b35fc3f412bff0f4ad9724b26d6a710e04369262baf594ddd1bf" },
 		{ .id = 2080, .first_sequence = 130, .input = true,
 		  .pin = "a7b253c891f01e10a809eebbb0ca68ac11e918d4c14b06b26bde179492c7b986" },
-		{ .id = 2190, .first_sequence = 63, .input = true, .record = true,
-		  .pin = "fca86b623ee13b191f4958ffc43b0153ea67be85fe9ccd871c0901eda2dee928" },
-		{ .id = 2190, .first_sequence = 63, .input = true,
-		  .pin = "f6797addd6ad41b6fe37accd9a5cbf108098d41a38394e57b972e31c8a15f4af" },
+		{ .id = 2190, .first_sequence = 64, .input = true, .record = true,
+		  .pin = "7a10adc1206c467094cb592d3c89514ac168a1d18e8c085c27f7706bedd772c5" },
+		{ .id = 2190, .first_sequence = 64, .input = true,
+		  .pin = "713c84da7eded3156a87b19254189d214df1f72fe38cdcf011e58127b4223eb0" },
 	};
 	const struct ua_mkii_classic *p;
 	unsigned int i;
@@ -486,7 +488,7 @@ static bool ua_neve_preset(const u32 *cmd, unsigned int nw, bool legacy)
 {
 	const char *pin = legacy ?
 		"908950ea15a828fd8e46588878c322970bdbf009714993f15d061606642f1b94" :
-		"ff82a85f62405c333a5a617d734c0f5fc7d8a85332dd2934e82a5f08293f9e56";
+		"e6252fe5b9a3048830041a78d933b9538898333f644e0a608688458af89d5b7c";
 	u32 fixed[38];
 	unsigned int i, n = 0;
 	u8 digest[32];

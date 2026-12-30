@@ -2,6 +2,7 @@
 """Synthetic mono 88RS transactions on the existing fake Twin rings."""
 import hashlib
 import re
+import struct
 
 import khost
 import test_mkii_live_insert as live
@@ -46,7 +47,9 @@ def gain(start, seq):
 
 
 def enable(seq):
-    return (block(22, 0, value=33) + block(17, 7, value=seq) + block(17, 8, 10)
+    power = block(17, 8, 10)
+    power[3] = 0x3f800000  # Synthetic wet mix, dry remains zero.
+    return (block(22, 0, value=33) + block(17, 7, value=seq) + power
             + block(17, 18, value=seq) + block(20, 7, value=seq + 1)
             + block(20, 8, 8) + block(20, 16, value=seq + 1))
 
@@ -82,6 +85,9 @@ def test_neve(monkeypatch):
                      0x140008, 0x01000000, 4, 0x40000000, 1, 1, 0 if record else 4, 256,
                      0x140004, 0x01000010, 0, delay,
                      0x140006, 0x0a000001, 2, 1, 1, 4 if record else 0]
+            if rid == 2190:
+                stage += block(21, 8, 2)
+                stage[-2] = 0x3f800000
             pin = live.classic.recipe_pin(dict(
                 render_id=rid, scratch=[512, 288, 0], private_rows=mic_rows, commands=stage,
                 resources=[live.module(64, 0xf00001, 0x02000000, 3), live.module(60, 0xf00002, 1, 2)]))
@@ -90,10 +96,13 @@ def test_neve(monkeypatch):
                                   + r'\s*\.pin = ")[0-9a-f]{64}', rf'\g<1>{pin}', profiles)
             assert n == 1
             name = f'mic_{rid}_{record}'
-            driver += live.strips.c_words(name, stage)
+            driver += live.strips.c_words(name, stage).replace('const ', '')
             physical_calls += (f'mic({rid}, {record}, {name}, ARRAY_SIZE({name}), '
                                f'mic_{rid}, ARRAY_SIZE(mic_{rid}));\n')
-        digest = hashlib.sha256(bytes(4 * nfixed)).hexdigest()
+        fixed = [0] * nfixed
+        if rid == 2190:
+            fixed[0] = 0x3f800000
+        digest = hashlib.sha256(struct.pack(f'<{nfixed}I', *fixed)).hexdigest()
         suffix = ':' if rid == 2080 else ';'
         profiles, n = re.subn(rf'"[0-9a-f]{{64}}" ?{suffix}', f'"{digest}"{suffix}', profiles)
         assert n == 1
@@ -101,7 +110,7 @@ def test_neve(monkeypatch):
     driver += 'static struct ua_plugin_private fx_rows[] = {' + ','.join(
         '{' + ','.join(map(str, r)) + '}' for r in rows) + '};\n'
     edits = [(2080, [legacy_enable(130), legacy_pair(43, 148), legacy_pair(59, 151)]),
-             (2190, [enable(63), *(gain(offset, 69 + 3 * i) for i, offset in enumerate((22, 138, 164, 190)))])]
+             (2190, [enable(64), *(gain(offset, 70 + 3 * i) for i, offset in enumerate((22, 138, 164, 190)))])]
     calls = ''
     for rid, batches in edits:
         calls += f'begin({rid});\n'
@@ -174,8 +183,18 @@ static void edit(u32 *data, unsigned n, unsigned delta)
         assert(!ua_classic_write(p,data,n,true,next,&advance));
         data[79]=0;
     }
+    if (delta==6) {
+        /* Even an in-range bypass mix with current markers must fail before publication. */
+        unsigned sent=nbells;
+        assert(next==64 && data[11]==0x3f800000 && !data[12]);
+        data[11]=0;
+        data[12]=0x3f800000;
+        assert(SEND(req)==-EPERM && nbells==sent && in->mkii_sequence==next);
+        data[11]=0x3f800000;
+        data[12]=0;
+    }
     if (delta>3) {
-        unsigned fixed=delta==18 ? 7 : 11;
+        unsigned fixed=delta==18 ? 7 : 12;
         data[fixed]=1;
         assert(SEND(req)==-EPERM && in->mkii_sequence==next);
         data[fixed]=0;
@@ -211,7 +230,7 @@ static void edit(u32 *data, unsigned n, unsigned delta)
     }
     assert(SEND(req)==-EPERM && in->mkii_sequence==next+delta);
 }
-static void mic(unsigned id, bool record, const u32 *stage, unsigned n,
+static void mic(unsigned id, bool record, u32 *stage, unsigned n,
                 struct ua_plugin_private *layout, unsigned nr)
 {
     unsigned ch=record ? 1 : 0;
@@ -227,6 +246,15 @@ static void mic(unsigned id, bool record, const u32 *stage, unsigned n,
     struct ua_plugin_instance bad=fx;
     bad.reserved[0]=0x00200018;
     assert(SEND(bad)==-EPERM && host.board_queries==queries);
+    if (id==2190) {
+        /* Keep the tap and delay intact but stage the stale dry mix. */
+        assert(stage[n-2]==0x3f800000 && !stage[n-1]);
+        stage[n-2]=0;
+        stage[n-1]=0x3f800000;
+        assert(SEND(fx)==-EPERM && host.board_queries==queries);
+        stage[n-2]=0x3f800000;
+        stage[n-1]=0;
+    }
     assert(!SEND(fx));
     struct ua_plugin_inst *in=owned(&file_a,&fx);
     const struct ua_mkii_classic *p=in->mkii_profile;

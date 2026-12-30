@@ -303,7 +303,7 @@ class Install(Offline):
                                                    controls=sha256(key.encode()).hexdigest())
         self.use(patch.dict(desktop_classics.PROFILES, classic_pins))
         self.info["parm"] += "\nmkii_live_inputs:enabled"
-        self.info.update(mkii_live_inputs="1", mkii_input_controls="1", mkii_neve88="1")
+        self.info.update(mkii_live_inputs="1", mkii_input_controls="1", mkii_neve88="2")
         opts = dict(allow_preamp_relays=True, legacy1176=engine, live_inserts=True,
                     live_lanes=4, live_direct=True, live_inputs=inputs,
                     classics=[self.base / key for key in titles])
@@ -318,11 +318,18 @@ class Install(Offline):
             with self.subTest(override=override), self.assertRaisesRegex(RuntimeError, error):
                 install.payload(21, self.firmware, **dict(opts, **override))
         for field, error in (("mkii_input_controls", "unsupported live input insert driver"),
-                             ("mkii_neve88", "mkii_neve88=1")):
+                             ("mkii_neve88", "mkii_neve88 support")):
             with self.subTest(field=field), patch.dict(self.info, {field: ""}):
                 with self.assertRaisesRegex(RuntimeError, error):
                     install.write_tree(21, self.firmware, **opts)
                 self.assertFalse(self.root.exists())
+        with patch.dict(self.info, mkii_neve88="1"):
+            with self.assertRaisesRegex(RuntimeError, "mkii_neve88=2"):
+                install.write_tree(21, self.firmware, **opts)
+            self.assertFalse(self.root.exists())
+            legacy_only = dict(opts, live_inputs=None, classics=[self.base / "neve88legacy"])
+            install.write_tree(21, self.firmware, **legacy_only)
+            self.assertTrue((self.root / "desktop-neve88legacy").exists())
         with patch.dict(desktop.INPUT_CODES, {"neve88-rec": physical_codes["neve88-mon"]}):
             with self.assertRaisesRegex(RuntimeError, "inconsistent input profiles"):
                 install.payload(21, self.firmware, **opts)

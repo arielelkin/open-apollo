@@ -115,9 +115,9 @@ def test_newer_owner_checks_switch_on_bind_before_and_after():
                 checks.append(memory[row, offset])
             return tuple(memory[row, offset+j] for j in range(n))
         assert len(writes) == 44
-        assert writes[3] == 33 and writes[7] == 63 and writes[-1] == 64
-        memory[17, 7] = memory[17, 18] = 63
-        memory[20, 7] = memory[20, 16] = 64
+        assert writes[3] == 33 and writes[7] == 64 and writes[-1] == 65
+        memory[17, 7] = memory[17, 18] = 64
+        memory[20, 7] = memory[20, 16] = 65
         # An unchanged switch must fail even when both marker pairs advanced.
 
     controls = VirtualControls(service, SimpleNamespace(dsp=1), t)
@@ -143,7 +143,12 @@ def test_private_replay(key):
     if key == "neve88":
         from native_chain_composer import _shadow
 
-        assert _shadow(startup[0][1]["commands"])[22, 0] == 32
+        shadow = _shadow(startup[0][1]["commands"])
+        # A freshly resumed 2190 may advertise Power On while the DSP
+        # matrix still passes dry. Check both the wet and dry assignments.
+        wet = shadow[17, 8]
+        assert 0 < wet < 0x7f800000 and shadow[17, 9] == 0
+        assert shadow[22, 0] == 32
         assert t.observations[-1] == (22, 0, (32,))
     examples = json.loads((folder / "examples.json").read_bytes())
     assert len(examples) == 20
@@ -154,6 +159,8 @@ def test_private_replay(key):
         calls.extend(["read", r, o, list(data)] for r, o, data in edit.after if (r, o) != (22, 0))
         assert calls == example["calls"]
         t.commit(edit, edit.after)
+        if key == "neve88":
+            assert t.observations[0][2][1:3] == (wet, 0)
     assert t.values == table._INITIAL
     t = desktop_classics.load_table(key, startup, raw)
     assert compile_records(key, startup, transactions(t)) == raw

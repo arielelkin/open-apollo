@@ -34,6 +34,8 @@ def verify(execution, sweep):
     if startup['integer_values'][POWER] != 1:
         return
     bank = [startup['shadow'][hex(MIX+i)] for i in range(10)]
+    if type(bank[0]) is not int or not 0 < bank[0] < 0x7f800000 or bank[1] != 0:
+        raise ValueError('invalid mono Power mix')
     for ordinal in (POWER, EQ):
         samples = sweep[ordinal]['samples']
         if [(s['integer'], s['readback']) for s in samples] != [(0, 0), (1, 1)]:
@@ -41,5 +43,5 @@ def verify(execution, sweep):
         for sample in samples:
             blocks = [e[2] for e in sample['events'] if e[0] == 'write' and e[1] == MIX]
             expected = [*BYPASS, *bank[2:]] if ordinal == POWER and not sample['integer'] else bank
-            if blocks != [expected] or not bank[0] or bank[1]:
+            if blocks != [expected]:
                 raise ValueError('mono Power bank differs across startup and EQ sweep')

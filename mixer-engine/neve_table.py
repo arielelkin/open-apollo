@@ -114,7 +114,8 @@ class _Table:
         if key == "neve88legacy":
             self._spans, self._next = _LEGACY, 130
         else:
-            self._spans, self._next = _MODERN, 63
+            # The mapper applies native Power On once after Resume, at 63.
+            self._spans, self._next = _MODERN, 64
             self._memory[22, 0] = 32
         self.observations = self._reads(self._memory, self._spans)
         for i, bank in enumerate(banks):
