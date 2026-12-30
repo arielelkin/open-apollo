@@ -60,12 +60,25 @@ def insert_assets():
         sys.path.pop(0)
 
 
-def classic_assets(folder):
+def classic_path(value):
+    """Allow explicit stereo KEY=PATH and the established named directories."""
+    if value.startswith("bx20st="):
+        path = Path(value.partition("=")[2])
+        if path.name != "bx20st":
+            raise argparse.ArgumentTypeError("expected a directory named bx20st")
+        return path
+    return Path(value)
+
+
+def classic_assets(folder, *, pair=None):
     """Derive the exact file list only after identifying a pinned startup."""
     sys.path.insert(0, str(HERE.parents[1] / "mixer-engine"))
     try:
         import desktop_classics
         key = folder.name.removeprefix("classic-")
+        if key == "bx20st" and pair in (0, 1):
+            import bx20_stereo
+            return bx20_stereo.files(pair, read_file(folder / ("12", "34")[pair] / "startup.json"))
         need(key in desktop_classics.PROFILES, "unsupported insert profile")
         return desktop_classics.files(key, read_file(folder / "startup.json"))
     finally:
@@ -111,10 +124,25 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
             key = folder.name
             need(not key.startswith("classic-") and ROOT / ("desktop-" + key) not in files,
                  "use one directory named for each class")
-            for name, expected in classic_assets(folder).items():
-                contents = read_file(folder / name)
-                need(hashlib.sha256(contents).hexdigest() == expected, f"wrong {key} digest for {name}")
-                files[ROOT / ("classic-" + key) / name] = (contents, 0o600)
+            if key == "bx20st":
+                need(live_inserts and live_lanes == 4, "bx20st requires --live-inserts --live-lanes 4")
+                need(not folder.is_symlink() and {p.name for p in folder.iterdir()} == {"12", "34"}
+                     and all(not p.is_symlink() and p.is_dir() for p in folder.iterdir()),
+                     "expected both BX 20 pair directories")
+                name = "bx20_stereo.py"
+                files[ROOT / name] = (read_file(HERE.parents[1] / "mixer-engine" / name), 0o644)
+                groups = [(leaf, classic_assets(folder, pair=i)) for i, leaf in enumerate(("12", "34"))]
+                # Crash cleanup identifies the staged modules from pair 12.
+                first, second = ({n: pin for n, pin in assets.items() if n.endswith(".bill")}
+                                 for _, assets in groups)
+                need(first == second and len(first) == 7, "unexpected BX 20 pair modules")
+            else:
+                groups = [("", classic_assets(folder))]
+            for leaf, assets in groups:
+                for name, expected in assets.items():
+                    contents = read_file(folder / leaf / name)
+                    need(hashlib.sha256(contents).hexdigest() == expected, f"wrong {key} digest for {name}")
+                    files[ROOT / ("classic-" + key) / leaf / name] = (contents, 0o600)
             files[ROOT / ("desktop-" + key)] = (pin, 0o600)
     if legacy1176 is not None:
         need(allow_preamp_relays, "1176 requires --allow-preamp-relays")
@@ -185,6 +213,8 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
         if legacy1176 is not None:
             directories.append(ROOT / "legacy1176")
         directories.extend(ROOT / ("classic-" + folder.name) for folder in classics)
+        if ROOT / "desktop-bx20st" in files:
+            directories.extend(ROOT / "classic-bx20st" / leaf for leaf in ("12", "34"))
         for directory in directories:
             dest = at(directory)
             dest.mkdir()
@@ -202,7 +232,8 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
                              allow_preamp_edits=allow_preamp_edits,
                              allow_preamp_relays=allow_preamp_relays, insert=legacy1176 is not None,
                              classics=bool(classics), live_inserts=live_inserts,
-                             live_lanes=live_lanes, live_direct=live_direct)
+                             live_lanes=live_lanes, live_direct=live_direct,
+                             bx20st=ROOT / "desktop-bx20st" in files)
             if stage is None:
                 trusted(dest)
     except BaseException:
@@ -268,7 +299,15 @@ def installed_files(uid):
             trusted(folder, directory=True)
             key = folder.name.removeprefix("classic-")
             expected[ROOT].update(CLASSIC_HOST, (folder.name, "desktop-" + key))
-            expected[folder] = set(classic_assets(folder))
+            if key == "bx20st":
+                need("desktop-live-4" in expected[ROOT], "missing BX 20 four-lane installation")
+                expected[ROOT].add("bx20_stereo.py")
+                expected[folder] = {"12", "34"}
+                for pair, leaf in enumerate(("12", "34")):
+                    trusted(folder / leaf, directory=True)
+                    expected[folder / leaf] = set(classic_assets(folder, pair=pair))
+            else:
+                expected[folder] = set(classic_assets(folder))
     files = {}
     for folder, entries in expected.items():
         trusted(folder, directory=True)
@@ -318,7 +357,7 @@ def main():
                         help="allow physical input monitoring during live inserts")
     parser.add_argument("--live-lanes", type=int, choices=(1, 2, 4),
                         help="reserve this many Virtual channels with --live-inserts (default one)")
-    parser.add_argument("--classic", dest="classics", type=Path, action="append", default=[],
+    parser.add_argument("--classic", dest="classics", type=classic_path, action="append", default=[],
                         help="stage one additional insert for hardware validation (repeatable)")
     parser.add_argument("--allow-idle-clock", action="store_true",
                         help="allow one stopped 44.1 to 48 kHz change on a parked cold Twin")

@@ -284,8 +284,10 @@ channels. It requires `mkii_live_four=1` in the module metadata and the
 `desktop-live-4` permission. The service passes `mkii_live_lanes=4` with
 Virtual mask 15. Two analog and four Virtual strips remain present even
 when the DAW releases every effect. Only one placement can be pending.
-A full set leaves the next processor waiting on its latency-aligned dry
-path. Stop transport and wait for admission before exporting.
+A full set leaves the next processor waiting. A pending mono insert
+passes latency-aligned dry audio. A pending fully wet reverb sends
+silence so the dry path stays at its original level. Stop transport
+and wait for admission before exporting.
 
 Four-channel coverage is software-only. The nine mono profiles fit the
 memory pools in the static budget, even with four copies of the largest
@@ -315,6 +317,53 @@ both paths as live until the unit is powered down. An unconfirmed DSP send
 quarantines both DSPs for this profile until a cold start. Follow the
 [interrupted session guidance](#interrupted-sessions) before reconnecting.
 
+For the **paired AKG BX 20** hardware validation profile, build the
+[private stereo data](../../mixer-engine/NATIVE-HOSTING.md#rehearsing-a-paired-bx-20-offline)
+and add `--live-inserts --live-lanes 4 --classic bx20st="$WORK/bx20st"` to
+the installation options. Every four-lane installation requires both
+`mkii_live_four=1` and `mkii_bx20st=1` for allocation rollback, even
+when only mono effects are installed. The service checks both markers before loading
+the module, checks the selected pair's data and requires a fresh board
+grant. The mono BX 20 profile remains separate.
+
+One class 11 instance occupies Virtual 1/2 or 3/4. Use lane index 0 or 2
+respectively for its single lifecycle request and control socket. The
+owner confirms the stereo matrix and prepares dry calibration on both
+channels. After restoring Wet Solo the owner sends `W` on that socket
+and waits for the audio worker to confirm both channels quiet with `Q`.
+Other active inserts can continue submitting edits during this wait.
+The broker serializes LOAD through the final ACTIVATE reply. A DAW
+cancellation during the quiet check completes the W/Q exchange before
+RELEASE. Before ACTIVATE, a LOAD overlapping either reserved channel
+receives a clean refusal. If the pair still carries signal at the
+ten-second limit, the audio worker reports `T` during activation or
+closes the pair's edit socket during drain. The pair stays silent and
+reserved for stopped retirement. Other inserts can keep playing.
+During W/Q, a lifecycle packet, early spring edit, loss of the worker
+or invalid reply ends insert access for the connection. The owner
+retains all DSP handles until stopped retirement. Console quiesce
+takes priority over queued replies.
+
+The audio worker allows ten seconds for both returns to settle. The
+owner must process Q within fifteen seconds of W. This allows two
+other edits, each with a 0.85 second budget and one final one-second
+driver call, plus scheduling time. The broker pauses peer edit deadlines
+during this lifecycle operation and retains its 30 second RPC timeout.
+
+The pinned DSP memory budgets exclude two simultaneous BX 20 instances.
+They also exclude a BX 20 together with both an optical model (Gray,
+Silver or LA-2) and a FET model (Rev A or AE). The service declines the
+last request before a board query, regardless of load order.
+
+A replacement can also run out of contiguous space after the board
+grants CREATE. Only the live four-lane driver signals a complete
+pre-upload rollback with `EDQUOT`. The owner checks that the original
+instance count and capabilities remain intact and retires the failed
+request. The receipt includes two board queries and one admission.
+There is no new handle, placement log entry or DSP 1 transaction.
+Other CREATE errors, including `ENOSPC`, end the session. Physical
+return and tail validation remain outstanding.
+
 In the [two-track Ardour check](../../vst3/README.md#change-effects-with-the-daw-open)
 on one Twin MkII DUO, the board admitted three instances across two
 passes on one transport. Both 1176LN Legacy instances shared modules.
@@ -334,7 +383,7 @@ worker at `grant`. After `revoke` and `activate`, the worker may send
 12-byte packets containing three native-endian unsigned 32-bit integers.
 The fields are operation, sequence and class word. The upper 16 bits
 of the class word contain the zero-based lane index and the lower 16
-contain the title code. Both lanes share one increasing LOAD sequence.
+contain the title code. All lanes share one increasing LOAD sequence.
 ACTIVATE and RELEASE repeat the sequence and class word for that lane.
 When both are active, `ping` lists the keys in lane order, for example
 `active 1176,gray`. A reply to a lifecycle packet sets bit 31

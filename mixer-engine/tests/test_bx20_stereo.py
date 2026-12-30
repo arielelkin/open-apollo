@@ -175,3 +175,76 @@ def test_private_rehearsal(pair):
     check([(33, 10, (one, 0, 0, one)), (33, 18, (0, one) * 2)])
     driver.destroy(instance)
     assert driver.instance is None
+
+
+@pytest.mark.skipif("OA_TEST_BX20ST" not in os.environ, reason="optional local stereo data")
+@pytest.mark.parametrize("pair", (0, 1))
+@pytest.mark.parametrize("monos", (1, 2))
+def test_paired_host_live_authorization_and_accounting(pair, monos, monkeypatch):
+    import socket
+    from unittest.mock import Mock
+    import desktop_1176 as d
+
+    path = Path(os.environ["OA_TEST_BX20ST"]) / build.PAIRS[pair]
+    bundle = d.load_bundle(path, key=stereo.KEY, pair=pair)
+    memory = Transcript()
+    driver = Mock()
+    monkeypatch.setattr(d, "PluginDriver", lambda fd: driver)
+    monkeypatch.setattr(d.hardware.HardwareBackend, "get_version", lambda self: {"features2": d._FEATURES})
+    grants = [0] * d.plugin_license.BOARD_WORDS
+    query = Mock(return_value=(0, 2, grants))
+    monkeypatch.setattr(d.hardware, "board_query", query)
+    caps = [monos, 15]
+
+    def ioctl(fd, request, buf):
+        assert request == d.hardware.UA_IOCTL_GET_PLUGIN_CAPS
+        return d.hardware._PLUGIN_CAPS.pack(len(buf), 0x3A, caps[1], 2, 3, 0, 3, 0, caps[0])
+
+    monkeypatch.setattr(d.fcntl, "ioctl", ioctl)
+
+    def simulate(call, instances, operations):
+        def run(*args, **kwargs):
+            result = call(*args, **kwargs)
+            caps[:] = [instances, operations]
+            return result
+        return run
+
+    driver.create.side_effect = simulate(memory.create, monos + 1, 12)
+    driver.start.side_effect = simulate(memory.start, monos + 1, 12 if monos == 2 else 15)
+    driver.destroy.side_effect = simulate(memory.destroy, monos, 15)
+
+    def lease(lane, capacity):
+        return d.Host(42, bundle, streaming=True, lane=lane, capacity=capacity, peers=lambda: (monos, monos))
+
+    for lane, capacity in ((0, 2), (1, 4), (3, 4), (2 - pair * 2, 4)):
+        with pytest.raises(ValueError):
+            lease(lane, capacity)
+    query.assert_not_called()
+    assert not lease(pair * 2, 4).start()
+    driver.create.assert_not_called()
+    grants[2181 - d.plugin_license.BOARD_BASE] = 0x81000000
+
+    def service(instance, **kwargs):
+        if not memory.live:
+            caps[1] = 268
+        return memory.service(instance, **kwargs)
+
+    driver.service.side_effect = service
+    host = lease(pair * 2, 4)
+    assert host.start()
+    assert query.call_count == 2
+    recipe = driver.create.call_args.kwargs
+    assert recipe["render_id"] == 2181 and recipe["input_pair"] == list(stereo.PAIRS[pair])
+    assert tuple(memory.memory[33, i] for i in range(10, 14)) == (0x3f800000, 0, 0, 0x3f800000)
+    assert tuple(memory.memory[33, i] for i in range(18, 22)) == (0x3f800000, 0) * 2
+    owner, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with owner, client:
+        host.live(owner)
+        assert tuple(memory.memory[33, i] for i in range(18, 22)) == (0, 0x3f800000) * 2
+        assert (host.uploads, host.fills, host.tx, host.writes) == (7, 76, 104, 57)
+        client.send(struct.pack("=9I", 11, 1, 1, 2, 1, 16384, 16384, 0, 16384))
+        assert host.service() == ((1, 1, 2), 0, True, None)
+        assert struct.unpack("=5I", client.recv(21))[:4] == (1, 1, 2, 1)
+    host.destroy(running=True)
+    assert (host.queries, host.inserts, host.edits) == (2, 1, 1)
+    assert memory.instance is None

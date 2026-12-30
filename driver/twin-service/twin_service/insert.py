@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Optional mono effect leases. The device fd never leaves the driver service."""
+"""Optional mono and paired effect leases. The device fd never leaves the driver service."""
 
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -30,12 +30,22 @@ def clear_resources():
         for path in (root, leaf.parent, leaf):
             trusted(path, directory=True)
         names = {path.name for path in leaf.iterdir()}
-        for key in PROFILES:
+        for key in (*PROFILES, "bx20st"):
             if not (ROOT / ("desktop-" + key)).is_file():
                 continue
             start = ROOT / ("classic-" + key) / "startup.json"
-            trusted(start)
-            known = {name: pin for name, pin in files(key, start.read_bytes()).items()
+            if key == "bx20st":
+                # Both pairs use the same seven modules.
+                import bx20_stereo
+                trusted(start.parent, directory=True)
+                trusted(start.parent / "12", directory=True)
+                start = start.parent / "12" / start.name
+                trusted(start)
+                assets = bx20_stereo.files(0, start.read_bytes())
+            else:
+                trusted(start)
+                assets = files(key, start.read_bytes())
+            known = {name: pin for name, pin in assets.items()
                      if name.endswith(".bill")}
             if names == known.keys():
                 pins = {pin: pin for pin in known.values()}
@@ -105,16 +115,21 @@ class InsertLease:
                 self.code, self.render_id = profile.code, profile.render_id
             self.bundle = self.load_bundle(key)
 
-    def load_bundle(self, key):
+    def load_bundle(self, key, *, pair=None):
         # Installed alongside serve only by the explicit plug-in option. Import
         # under isolated Python, never from a desktop path or a user bundle.
         from desktop_1176 import load_bundle
 
         folder = ROOT / ("legacy1176" if key == "1176" else "classic-" + key)
         trusted(folder, directory=True)
+        if key == "bx20st":
+            need(self.dynamic and self.lanes == 4 and pair in (0, 1), "invalid stereo pair")
+            need({p.name for p in folder.iterdir()} == {"12", "34"}, "unexpected stereo data")
+            folder = folder / ("12", "34")[pair]
+            trusted(folder, directory=True)
         for path in folder.iterdir():
             trusted(path)
-        return load_bundle(folder, key=key)
+        return load_bundle(folder, key=key, pair=pair)
 
     def counts(self):
         return self.host_counts(self.host)
@@ -260,6 +275,26 @@ class Lane:
             self.control.close()
             self.control = None
 
+    def pending(self):
+        if self.host.bound:
+            return False
+        if self.host.code != 11:
+            return True
+        # A failed dry probe can stay noisy long enough to be held
+        # before ACTIVATE. The broker closes this pair's socket before
+        # its next LOAD. Keep counting the strips, but stop waiting for
+        # a wet transition that can no longer be requested.
+        if self.control is not None:
+            try:
+                if self.control.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT):
+                    return True
+            except BlockingIOError:
+                return True
+            except ConnectionResetError:
+                pass
+            self.disconnect()
+        return False
+
 
 class LiveInsertLease(InsertLease):
     """One raw owner serializes lifecycle operations on the reserved Virtual channels."""
@@ -275,10 +310,16 @@ class LiveInsertLease(InsertLease):
         self.history = []
         self.sequence = 0
         self.activated = False
-        self.wet_deadline = None
+        self.wet_deadline = self.wet_slot = None
+        self.bx20st = False
 
     def peers(self, slot):
         return [s for s in self.slots if s is not slot and s.host is not None]
+
+    def peer_occupancy(self, slot):
+        # CAPS reports handles, but CREATE depends on free Virtual channels.
+        peers = self.peers(slot)
+        return len(peers), sum(2 if s.host.code == 11 else 1 for s in peers)
 
     def shared(self, slot):
         # A module shared by three or four clients still uploads once and
@@ -296,6 +337,9 @@ class LiveInsertLease(InsertLease):
         item = self.host_counts(slot.host)
         if slot.host is None:
             return item
+        if slot.host.quota is True:
+            return validation.Insert(queries=item.queries, sequence=slot.sequence, key=slot.host.key,
+                                     lane=slot.index, quota=True)
         return item._replace(sequence=slot.sequence, key=slot.host.key, lane=slot.index,
                              shared_uploads=slot.shared_uploads,
                              shared_releases=self.shared(slot) if item.inserts else 0)
@@ -320,8 +364,9 @@ class LiveInsertLease(InsertLease):
         self.disconnect()
 
     def active_key(self):
-        if self.listening and self.wet_deadline is None:
-            return ",".join(s.host.key for s in self.slots if s.control is not None and s.host.bound) or None
+        if self.listening:
+            return ",".join(s.host.key for s in self.slots
+                            if s is not self.wet_slot and s.control is not None and s.host.bound) or None
 
     def inactive(self):
         return self.activated and self.port is None
@@ -329,7 +374,7 @@ class LiveInsertLease(InsertLease):
     def disconnect(self):
         for slot in self.slots:
             slot.disconnect()
-        self.wet_deadline = None
+        self.wet_deadline = self.wet_slot = None
         super().disconnect()
 
     def close(self):
@@ -360,11 +405,30 @@ class LiveInsertLease(InsertLease):
         slot.modules = frozenset()
         slot.shared_uploads = 0
 
+    def fits(self, slot, code):
+        # Class 11 takes one handle on two aligned strips. Its second
+        # channel never gets a separate sequence, control port or receipt.
+        if code == 11 and (self.lanes != 4 or slot.index not in (0, 2)):
+            return False
+        active = [s for s in self.slots if s.host is not None]
+        wanted = {slot.index, slot.index + 1} if code == 11 else {slot.index}
+        if any(s.index in wanted or (s.host.code == 11 and s.index + 1 in wanted) for s in active):
+            return False
+        # Exact exclusions for this pinned four-strip catalog. Two springs
+        # need 8200 words in pool 2 (8188 usable). Spring + optical + FET
+        # needs 16392 words in pool 0 (16382 usable), in any load order.
+        codes = [code, *(s.host.code for s in active)]
+        if 11 not in codes:
+            return True
+        optical = any(c in (2, 3, 4) for c in codes)
+        fet = any(c in (6, 7) for c in codes)
+        return codes.count(11) == 1 and not (optical and fet)
+
     def load(self, slot, code):
         from desktop_1176 import Host
         from desktop_classics import PROFILES
 
-        keys = {0: "1176", **{profile.code: key for key, profile in PROFILES.items()}}
+        keys = {0: "1176", 11: "bx20st", **{profile.code: key for key, profile in PROFILES.items()}}
         need(code in keys, "unsupported live insert class")
         key = keys[code]
         if (self.lanes > 1 and key == "bx20") or not self.device.live_title(key):
@@ -373,8 +437,8 @@ class LiveInsertLease(InsertLease):
         # Only local bundle parsing is recoverable here. Device identity,
         # capabilities and board I/O stay outside the refusal handler.
         try:
-            bundle = self.load_bundle(key)
-            peers = (lambda: len(self.peers(slot))) if self.lanes > 1 else None
+            bundle = self.load_bundle(key, pair=slot.index // 2) if code == 11 else self.load_bundle(key)
+            peers = (lambda: self.peer_occupancy(slot)) if self.lanes > 1 else None
             host = Host(self.fd, bundle, streaming=True, lane=slot.index, peers=peers, capacity=self.lanes)
             need(host.code == code, "unexpected profile identity")
         except (OSError, ValueError, RuntimeError, KeyError) as error:
@@ -389,9 +453,15 @@ class LiveInsertLease(InsertLease):
         slot.shared_uploads = self.shared(slot)
         try:
             with resources(bundle.modules):
-                need(not self.device.terminating and host.start(), "failed to place live effect")
+                need(not self.device.terminating, "failed to place live effect")
+                placed = host.start()
         except StageUnavailable:
             self.archive(slot)  # The successful board query still counts.
+            return False
+        if not placed:
+            need(self.lanes == 4 and host.quota is True and host.queries == 2 and host.handle is None
+                 and not host.inserts and not host.bound, "unconfirmed placement failure")
+            self.archive(slot)
             return False
         if self.lanes > 1:
             self.events.append((slot.sequence, True))
@@ -399,8 +469,14 @@ class LiveInsertLease(InsertLease):
 
     def transition(self, slot, op, seq, code):
         if op == LOAD:
-            need(slot.host is None and seq == self.sequence + 1, "invalid LOAD generation")
-            need(all(s.host.bound for s in self.peers(slot)), "another activation pending")
+            # A request intersecting either strip of a pair is a clean
+            # refusal. Keep the existing mono generation checks otherwise.
+            need(seq == self.sequence + 1 and (slot.host is None or code == 11 or slot.host.code == 11),
+                 "invalid LOAD generation")
+            if not self.fits(slot, code):
+                self.sequence = seq
+                return False
+            need(not any(s.pending() for s in self.peers(slot)), "another activation pending")
             self.sequence = slot.sequence = seq
             return self.load(slot, code)
 
@@ -411,6 +487,7 @@ class LiveInsertLease(InsertLease):
             slot.host.live(slot.control)
         elif op == RELEASE:
             # One owner thread. A queued edit belongs only to the old socket.
+            need(code != 11 or slot.control is not None, "stereo return held until stop")
             slot.disconnect()
             slot.host.destroy(running=True)
             self.archive(slot)
@@ -440,10 +517,14 @@ class LiveInsertLease(InsertLease):
             raise
         # All DSP work is confirmed. Losing the broker now disables the
         # lane and retains any healthy effect for stopped retirement.
-        if op == ACTIVATE and slot.host.key == "bx20":
+        if op == ACTIVATE and slot.host.key in ("bx20", "bx20st"):
+            self.wet_slot = slot
             try:
                 if slot.control.send(b"W", socket.MSG_DONTWAIT) == 1:
-                    self.wet_deadline = time.monotonic() + 11
+                    # Processing deadline. The 10 s audio limit can be
+                    # followed by two peer tickets (0.85 s each plus one
+                    # final 1 s ioctl each) before the next select.
+                    self.wet_deadline = time.monotonic() + (15 if code == 11 else 11)
                     return
             except OSError:
                 pass
@@ -468,15 +549,24 @@ class LiveInsertLease(InsertLease):
 
     def wet_reply(self, readable):
         # The Console connection stays responsive throughout spring decay.
-        control = self.slots[0].control
+        slot = self.wet_slot
+        control = slot.control
+        receipt = None
         try:
-            ok = (control in readable and self.port not in readable
-                  and control.recv(2, socket.MSG_DONTWAIT) == b"Q")
+            if control in readable and self.port not in readable and time.monotonic() < self.wet_deadline:
+                receipt = control.recv(2, socket.MSG_DONTWAIT)
         except OSError:
-            ok = False
-        self.wet_deadline = None
-        self.reply(ACTIVATE, self.sequence, 0 if ok else 2)
-        if not ok:
+            pass
+        self.wet_deadline = self.wet_slot = None
+        if receipt == b"T" and slot.host.code == 11:
+            # Only the PCM owner can report continued signal on the
+            # restored pair. Keep the handle and both strips reserved
+            # without blocking edits or retirement of other processors.
+            slot.disconnect()
+            self.reply(ACTIVATE, slot.sequence, 3)
+            return
+        self.reply(ACTIVATE, slot.sequence, 0 if receipt == b"Q" else 2)
+        if receipt != b"Q":
             print("BX 20 wet return unavailable, stereo continues", file=sys.stderr)
             self.disconnect()
 
@@ -489,7 +579,9 @@ class LiveInsertLease(InsertLease):
             if client in readable or self.device.terminating:
                 return
             try:
-                if self.wet_deadline is not None:
+                if self.wet_slot is not None and (
+                        self.wet_slot.control in readable or self.port in readable
+                        or not readable or time.monotonic() >= self.wet_deadline):
                     self.wet_reply(readable)
                     continue
                 # One ticket per ready lane before any placement. Recheck

@@ -179,6 +179,15 @@ class Checks(Offline):
             "ua_remove: surprise=0",
         ])
         validation.log_check(duplicate, bdf, True, True, insert=dual)
+        # A rolled back allocation has no kernel placement or teardown entry.
+        quota = validation.Insert(queries=2, quota=True, sequence=2, lane=2, key="bx20st")
+        four = dual._replace(lanes=4, previous=(left, quota, right._replace(sequence=3)),
+                             events=((1, True), (3, True), (1, False), (3, False)))
+        after_quota = duplicate.replace("4 stops", "6 stops")
+        validation.log_check(after_quota, bdf, True, True, insert=four)
+        with self.assertRaises(RuntimeError):
+            validation.log_check(after_quota + "\n" + prefix + "plug-in host: instance 3 retired on DSP input 26",
+                                 bdf, True, True, insert=four)
         for bad in (duplicate.replace("input 25", "input 24"),
                     duplicate.replace("0 releases", "3 releases"),
                     duplicate.replace("instance 1 retired", "instance 2 retired"),
@@ -436,6 +445,18 @@ elapsed_hrtimer_play 3
         host = host.replace("allocations 10 holds 10", "allocations 16 holds 16")
         host = host.replace("allocations 14 holds 14", "allocations 26 holds 26")
         validation.state(clock, dsp, host, True, insert=counts)
+        quota = validation.Insert(queries=2, quota=True, sequence=1, key="bx20st", lane=2)
+        rolled = counts._replace(previous=(quota,))
+        granted = host.replace("transactions 0,", "transactions 2,", 1)
+        granted = granted.replace("0 board queries", "2 board queries").replace("0 admitted", "1 admitted")
+        validation.state(clock, dsp, granted, True, insert=rolled)
+        for bad in (host, granted.replace("1 admitted", "0 admitted"),
+                    granted.replace("transactions 11,", "transactions 12,")):
+            with self.assertRaises(RuntimeError):
+                validation.state(clock, dsp, bad, True, insert=rolled)
+        with self.assertRaises(RuntimeError):
+            validation.state(clock, dsp, granted, True,
+                             insert=counts._replace(previous=(quota._replace(handle=1),)))
         for bad in (dsp.replace("12 of 448", "8 of 448"), dsp.replace("input 27", "input 26"),
                     dsp.replace("0x9d096", "0x9d0bc"), dsp.replace("virtual 0xf", "virtual 0x3")):
             with self.assertRaises(RuntimeError):

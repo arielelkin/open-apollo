@@ -55,6 +55,7 @@ class Insert(NamedTuple):
     shared_uploads: int = 0
     shared_releases: int = 0
     events: tuple = ()
+    quota: bool = False  # Granted, rolled back before upload, no handle or placement.
     previous: tuple = ()  # Immutable snapshots of retired generations and clean denials.
 
     def attempts(self):
@@ -65,7 +66,7 @@ class Insert(NamedTuple):
 
     def lane_events(self):
         # Reconstruct the interleaved timeline independently of retirement order.
-        items = {item.sequence: item for item in self.attempts() if item.queries == 2}
+        items = {item.sequence: item for item in self.attempts() if item.queries == 2 and not item.quota}
         active, seen, releases = {}, set(), 0
         last_load = 0
         lines = []
@@ -73,17 +74,22 @@ class Insert(NamedTuple):
             need(seq in items, "unknown insert sequence")
             item = items[seq]
             handle, lane = item.handle, item.lane
+            paired = item.key == "bx20st"
+            if paired:
+                need(self.lanes == 4 and lane in (0, 2) and item.usage().render_id == 2181,
+                     "invalid stereo placement")
+            rails = (lane, lane + 1) if paired else (lane,)
             if placed:
                 need(seq > last_load and handle and handle not in seen and lane in range(self.lanes)
-                     and lane not in active, "duplicate lane placement")
+                     and not active.keys() & set(rails), "duplicate lane placement")
                 last_load = seq
                 seen.add(handle)
-                active[lane] = seq
+                active.update(dict.fromkeys(rails, seq))
                 lines += [f"plug-in host: plug-in {item.usage().render_id:#x} instance {handle} "
                           "placed on DSP 1 (not routed)",
                           f"plug-in host: instance {handle} started on its DSP input"]
             else:
-                need(active.pop(lane, None) == seq and item.inserts, "stale lane retirement")
+                need(all(active.pop(r, None) == seq for r in rails) and item.inserts, "stale lane retirement")
                 releases += item.usage().modules - item.shared_releases
                 lines += [release_receipt(releases),
                           f"plug-in host: instance {handle} retired on DSP input {24 + lane}"]
@@ -449,14 +455,19 @@ def state(clock, dsp, host, live, stopped=False, *, expected=NATIVE, insert=None
         need(insert.lanes in (1, 2, 4), "unsupported lane count")
         queries = admitted = 0
         for item in insert.attempts():
+            if item.quota:
+                need(insert.lanes == 4 and item.sequence > 0 and item.lane in range(4)
+                     and not item.inserts and item.handle is None and item.charge is None
+                     and not item.shared_uploads and not item.shared_releases,
+                     "unexpected allocation refusal")
             need(expected in (NATIVE, COLD) and item.inserts in (0, 1)
-                 and item.queries in ((2,) if item.inserts else (0, 1))
+                 and item.queries in ((2,) if item.inserts or item.quota else (0, 1))
                  and (item.inserts or not item.bound)
                  and item.edits >= 0 and item.polls >= 0
                  and (item.bound or not (item.edits or item.polls))
                  and (live or stopped or not item.queries), "unexpected insert phase")
             queries += item.queries
-            admitted += item.inserts
+            admitted += item.inserts + int(item.quota)
         require(rf"^authorization: {queries} board queries \(0 failed\), "
                 rf"{admitted} admitted, 0 refused$", host)
         cells = 2 * (2 + insert.lanes) if live or stopped else 0

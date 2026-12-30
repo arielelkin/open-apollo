@@ -159,6 +159,10 @@ class Install(Offline):
         with self.assertRaisesRegex(RuntimeError, "unsupported four-lane insert driver"):
             install.write_tree(21, self.firmware, live_inserts=True, live_lanes=4, **opts)
         self.info["parm"] += "\nmkii_live_lanes:virtual channels"
+        self.info["mkii_bx20st"] = ""
+        with self.assertRaisesRegex(RuntimeError, "four-lane inserts require"):
+            install.write_tree(21, self.firmware, live_inserts=True, live_lanes=4, **opts)
+        self.info["mkii_bx20st"] = "1"
         four = install.write_tree(21, self.firmware, live_lanes=4, **direct)
         self.assertEqual(four.keys(), install.installed_files(21).keys())
         self.assertEqual((self.root / "desktop-live-direct").read_bytes(),
@@ -179,6 +183,63 @@ class Install(Offline):
         (folders[1] / "processor.bill").write_bytes(b"silver")
         with self.assertRaisesRegex(RuntimeError, "wrong gray digest"):
             install.payload(21, self.firmware, **opts)
+
+    def test_bx20_stereo_requires_two_pinned_pairs_and_driver_support(self):
+        engine = self.base / "mixer-engine"
+        engine.mkdir()
+        for file in (*install.HOST, *install.CLASSIC_HOST, "bx20_stereo.py"):
+            (engine / file).touch()
+        legacy = self.base / "ln"
+        legacy.mkdir()
+        (legacy / "ln.bill").write_bytes(b"ln")
+        self.use(patch.object(install, "insert_assets", return_value={"ln.bill": sha256(b"ln").hexdigest()}))
+        folder = self.base / "bx20st"
+        self.assertEqual(install.classic_path("bx20st=" + str(folder)), folder)
+        folder.mkdir()
+        for leaf in ("12", "34"):
+            (folder / leaf).mkdir()
+            (folder / leaf / "startup.json").write_bytes(leaf.encode())
+            for i in range(7):
+                (folder / leaf / f"{i}.bill").write_bytes(bytes([i]))
+
+        def assets(path, *, pair):
+            return {"startup.json": sha256((b"12", b"34")[pair]).hexdigest(),
+                    **{f"{i}.bill": sha256(bytes([i])).hexdigest() for i in range(7)}}
+
+        self.use(patch.object(install, "classic_assets", side_effect=assets))
+        self.info.update(mkii_relay_profile="1", mkii_desktop_insert="1", mkii_live_insert="1",
+                         mkii_live_four="1", mkii_bx20st="")
+        for name in (*profile.INSERT, "mkii_mic_gain", "mkii_preamp_edits", "mkii_live_insert",
+                     "mkii_classic", "mkii_live_lanes"):
+            self.info["parm"] += f"\n{name}:option"
+        self.simulated_host()
+        opts = dict(allow_preamp_relays=True, legacy1176=legacy, live_inserts=True, classics=[folder])
+        for count in (1, 2):
+            with self.assertRaisesRegex(RuntimeError, "bx20st requires"):
+                install.payload(21, self.firmware, live_lanes=count, **opts)
+        with self.assertRaisesRegex(RuntimeError, "four-lane inserts require"):
+            install.write_tree(21, self.firmware, live_lanes=4, **opts)
+        self.info["mkii_bx20st"] = "1"
+        installed = install.write_tree(21, self.firmware, live_lanes=4, **opts)
+        self.assertEqual(installed.keys(), install.installed_files(21).keys())
+        self.assertIn(self.root / "bx20_stereo.py", installed)
+        self.assertEqual((self.root / "desktop-bx20st").read_bytes(), sha256(self.module.read_bytes()).hexdigest().encode())
+        for leaf in ("12", "34"):
+            data = self.root / "classic-bx20st" / leaf / "startup.json"
+            self.assertEqual(data.read_bytes(), leaf.encode())
+            self.assertEqual(stat.S_IMODE(data.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(data.parent.stat().st_mode), 0o700)
+        install.discard(installed)
+        with patch.object(install, "classic_assets", side_effect=[
+                assets(folder, pair=0), {**assets(folder, pair=1), "6.bill": "changed"}]):
+            with self.assertRaisesRegex(RuntimeError, "pair modules"):
+                install.payload(21, self.firmware, live_lanes=4, **opts)
+        (folder / "34" / "startup.json").write_bytes(b"12")
+        with self.assertRaisesRegex(RuntimeError, "wrong bx20st digest"):
+            install.payload(21, self.firmware, live_lanes=4, **opts)
+        shutil.rmtree(folder / "34")
+        with self.assertRaisesRegex(RuntimeError, "both BX"):
+            install.payload(21, self.firmware, live_lanes=4, **opts)
 
     def test_1176_requires_a_matching_module_and_installs_only_the_pinned_data(self):
         folder = self.base / "plugin"

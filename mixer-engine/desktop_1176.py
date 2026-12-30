@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Data and ioctl adapter for the isolated Twin MkII DUO mono insert lease."""
+"""Data and ioctl adapter for the isolated Twin MkII DUO insert lease."""
+import errno
 import fcntl
 import hashlib
 import json
@@ -47,10 +48,15 @@ class Bundle:
     key: str = "1176"
 
 
-def load_bundle(directory, *, key="1176"):
+def load_bundle(directory, *, key="1176", pair=None):
     """Read the fixed files from the service's already trusted directory."""
     directory = Path(directory)
-    if key == "1176":
+    if key == "bx20st":
+        import bx20_stereo
+        pins = bx20_stereo.files(pair, _regular(directory / "startup.json"))
+    elif pair is not None:
+        raise ValueError("unexpected mono pair")
+    elif key == "1176":
         pins = FILES
     else:
         import desktop_classics
@@ -96,6 +102,7 @@ class Host:
         self.peers = peers
         self.streaming = streaming
         self.handle = None
+        self.quota = False
         self._thread = threading.current_thread()
         self.fd = fd
         self._driver = PluginDriver(fd)
@@ -109,10 +116,19 @@ class Host:
             self._table = load_table(bundle.table, FILES["legacy1176.bin"])
         else:
             import desktop_classics
-            profile = desktop_classics.PROFILES[self.key]
+            if self.key == "bx20st":
+                import bx20_stereo
+                if capacity != 4 or lane not in (0, 2):
+                    raise ValueError("paired BX 20 requires aligned four-lane transport")
+                pair = lane // 2
+                profile = bx20_stereo.PROFILES[pair]
+                self._calls = bx20_stereo.startup(pair, bundle.startup)
+                self._table = bx20_stereo.load_table(pair, self._calls, bundle.table)
+            else:
+                profile = desktop_classics.PROFILES[self.key]
+                self._calls = desktop_classics.startup(self.key, bundle.startup)
+                self._table = desktop_classics.load_table(self.key, self._calls, bundle.table)
             self.code, self.render_id = profile.code, profile.render_id
-            self._calls = desktop_classics.startup(self.key, bundle.startup)
-            self._table = desktop_classics.load_table(self.key, self._calls, bundle.table)
             recipe = self._calls[0][1]
             self.uploads = len(recipe["resources"]) - 5
             self.fills = len(recipe["private_rows"])
@@ -122,7 +138,8 @@ class Host:
             self.writes = desktop_classics.write_count(recipe["commands"])
         if peers is not None:
             recipe = self._calls[0][1]
-            if (self.key == "bx20" or recipe["input_pair"] != [24, 32]
+            route = [24 + lane, 25 + lane] if self.key == "bx20st" else [24, 32]
+            if (self.key == "bx20" or recipe["input_pair"] != route
                     or set(recipe["resources"][5:]) != set(bundle.modules)
                     or len(recipe["resources"]) != len(bundle.modules) + 5):
                 raise ValueError("unexpected multi-lane recipe")
@@ -144,9 +161,10 @@ class Host:
     def _occupancy(self, present, *, staged=None, stopped=False):
         # The owner serializes all calls. A surviving generation can change
         # while this one is bound, so count peers at each transition.
-        count = int(present)
-        if self.peers is not None:
-            count += self.peers()
+        count, occupied = self.peers() if self.peers is not None else (0, 0)
+        if present:
+            count += 1
+            occupied += 2 if self.key == "bx20st" else 1
         if staged is not None:
             operations = staged
         elif stopped:
@@ -154,7 +172,7 @@ class Host:
         elif not count:
             operations = 3
         else:
-            operations = 15 if count < self.capacity else 12
+            operations = 15 if occupied < self.capacity else 12
         self._caps(count, operations)
 
     def authorize(self):
@@ -190,10 +208,21 @@ class Host:
         self._occupancy(False)
         (_, recipe), *steps = self._calls
         # Override only SYNCH, after validating the original pinned transcript.
-        if self.lane:
+        if self.lane and self.key != "bx20st":
             recipe = dict(recipe, input_pair=(24 + self.lane, 32))
         # The kernel independently queries the board again during CREATE.
-        instance = self._driver.create(**dict(recipe, resources=list(map(bytes.fromhex, recipe["resources"]))))
+        try:
+            instance = self._driver.create(**dict(recipe, resources=list(map(bytes.fromhex, recipe["resources"]))))
+        except OSError as error:
+            # Only the four-lane driver gives this pre-upload, post-grant
+            # rollback receipt. Never reuse this generation's PluginDriver.
+            if self.capacity != 4 or error.errno != errno.EDQUOT:
+                raise
+            self._occupancy(False)
+            self.queries += 1
+            self.quota = True
+            self._phase = "unavailable"
+            return False
         self.queries += 1
         if (instance.dsp, instance.epoch) != (1, 2):
             raise RuntimeError(f"unexpected Virtual {self.lane + 1} instance identity")
@@ -224,7 +253,7 @@ class Host:
                 raise RuntimeError("unexpected startup operation")
         if self.code:
             self._controls = VirtualControls(self.service_instance, instance, self._table)
-            if self.key == "bx20":
+            if self.key in ("bx20", "bx20st"):
                 self._controls.calibration(wet=False, deadline=time.monotonic() + 1)
         else:
             # The final LN edit is one complete batch followed by thirteen reads.
@@ -242,7 +271,7 @@ class Host:
         port = ControlPort(control_socket, self._controls, code=self.code)
         self._occupancy(True, staged=None if self.streaming else 8)
         self._controls.verify(deadline=time.monotonic() + 1)
-        if self.key == "bx20":
+        if self.key in ("bx20", "bx20st"):
             self._controls.calibration(wet=True, deadline=time.monotonic() + 1)
         self._occupancy(True, staged=None if self.streaming else 8)
         self.bound = True

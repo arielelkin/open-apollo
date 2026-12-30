@@ -329,22 +329,26 @@ def test_json_preset_to_live_edit(monkeypatch):
     host.destroy()
 
 
-@pytest.mark.parametrize("lane,capacity", [(1, 2), (1, 4), (2, 4), (3, 4)])
-def test_lane_synch_and_surviving_caps(rig, tmp_path, monkeypatch, lane, capacity):
+@pytest.mark.parametrize("lane,capacity,handles", [
+    (1, 2, 1), (1, 4, 1), (2, 4, 2), (3, 4, 3),
+    (2, 4, 1), (3, 4, 2),  # Stereo peer alone or alongside another mono.
+])
+def test_lane_synch_and_surviving_caps(rig, tmp_path, monkeypatch, lane, capacity, handles):
     bundle = d.load_bundle(tmp_path)
     calls = json.loads(bundle.startup)
     recipe = calls[0][1]
     recipe.update(input_pair=[24, 32], resources=["00"*32]*5 + list(bundle.modules))
     raw = json.dumps(calls).encode()
     monkeypatch.setitem(d.FILES, "startup.json", hashlib.sha256(raw).hexdigest())
+    peers = handles, lane
     host = d.Host(42, d.Bundle(raw, bundle.table, bundle.spec, bundle.modules),
-                  streaming=True, lane=lane, peers=lambda: lane, capacity=capacity)
-    rig.ops, rig.instances = 15, lane
+                  streaming=True, lane=lane, peers=lambda: peers, capacity=capacity)
+    rig.ops, rig.instances = 15, handles
 
     def create(**kwargs):
         assert kwargs["input_pair"] == (24 + lane, 32)
         assert kwargs["resources"] == list(map(bytes.fromhex, recipe["resources"]))
-        rig.ops, rig.instances = 12, lane + 1
+        rig.ops, rig.instances = 12, handles + 1
         return NativeInstance(2, 1, 2)
 
     def service(*args, **kwargs):
@@ -357,10 +361,53 @@ def test_lane_synch_and_surviving_caps(rig, tmp_path, monkeypatch, lane, capacit
 
     rig.driver.create.side_effect = create
     rig.driver.service.side_effect = service
-    rig.driver.start.side_effect = lambda _: transition(12 if lane + 1 == capacity else 15, lane + 1)
-    rig.driver.destroy.side_effect = lambda _: transition(15, lane)
+    rig.driver.start.side_effect = lambda _: transition(12 if lane + 1 == capacity else 15, handles + 1)
+    rig.driver.destroy.side_effect = lambda _: transition(15 if peers[0] else 3, peers[0])
     assert host.start()
     host.live(object())
+    if handles < lane:
+        # The stereo peer retires before this mono host.
+        peers = handles - 1, lane - 2
+        transition(15, handles)
     host.destroy(running=True)
     assert host.inserts == 1
     assert host._calls[0][1]["input_pair"] == [24, 32]
+
+
+@pytest.mark.parametrize("capacity,code,changed", [
+    (4, "EDQUOT", False), (4, "ENOSPC", False), (4, "EIO", False),
+    (4, "EDQUOT", True), (2, "EDQUOT", False),
+])
+def test_create_refusal_only_after_proven_four_lane_rollback(rig, tmp_path, monkeypatch,
+                                                             capacity, code, changed):
+    import errno
+
+    bundle = d.load_bundle(tmp_path)
+    calls = json.loads(bundle.startup)
+    calls[0][1].update(input_pair=[24, 32], resources=["00"*32]*5 + list(bundle.modules))
+    raw = json.dumps(calls).encode()
+    monkeypatch.setitem(d.FILES, "startup.json", hashlib.sha256(raw).hexdigest())
+    host = d.Host(42, d.Bundle(raw, bundle.table, bundle.spec, bundle.modules),
+                  streaming=True, lane=1, peers=lambda: (1, 1), capacity=capacity)
+    rig.ops, rig.instances = 15, 1
+
+    def refuse(**kwargs):
+        if changed:
+            rig.instances += 1
+        raise OSError(getattr(errno, code), code)
+
+    rig.driver.create.side_effect = refuse
+    if changed:
+        with pytest.raises(RuntimeError, match="ownership"):
+            host.start()
+    elif capacity != 4 or code != "EDQUOT":
+        with pytest.raises(OSError, match=code):
+            host.start()
+    else:
+        assert not host.start() and host.quota and host.queries == 2
+        assert host.handle is None and not host.inserts
+    rig.driver.service.assert_not_called()
+    rig.driver.start.assert_not_called()
+    rig.driver.destroy.assert_not_called()
+    with pytest.raises(RuntimeError):
+        host.start()

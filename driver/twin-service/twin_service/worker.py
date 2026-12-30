@@ -133,6 +133,7 @@ class Device:
         live_inserts = bool(insert and self.insert.dynamic)
         live_direct = live_inserts and authorized(ROOT / "desktop-live-direct", "live direct", module_digest)
         if live_inserts:
+            self.insert.bx20st = authorized(ROOT / "desktop-bx20st", "stereo BX 20", module_digest)
             need(installed_lanes(module_digest) == self.insert.lanes, "changed live lane count")
             need(authorized(ROOT / "desktop-1176", "desktop insert", module_digest),
                  "missing base insert installation")
@@ -144,7 +145,8 @@ class Device:
                                                  allow_preamp_relays=allow_relays, insert=insert,
                                                  classics=bool(insert and self.insert.code),
                                                  live_inserts=live_inserts, live_direct=live_direct,
-                                                 live_lanes=self.insert.lanes if live_inserts else 1)
+                                                 live_lanes=self.insert.lanes if live_inserts else 1,
+                                                 bx20st=live_inserts and self.insert.bx20st)
         params = parameters(self.dev.name, mic_gain=gain, preamp_edits=edits,
                             preamp_relays=allow_relays, insert=insert)
         if live_inserts:
@@ -364,6 +366,8 @@ class Device:
         try:
             self.active_seat()
         except (OSError, RuntimeError, UnicodeError):
+            return False
+        if key == "bx20st" and not self.insert.bx20st:
             return False
         return authorized(ROOT / ("desktop-" + key), "desktop insert", self.relay_module_digest)
 
@@ -612,6 +616,7 @@ class Device:
 
         if self.phase == "new" and re.fullmatch("prepare-[a-z0-9]{1,12}", op):
             key = op.removeprefix("prepare-")
+            need(key != "bx20st", "stereo BX 20 requires live inserts")
             need(authorized(ROOT / ("desktop-" + key), "desktop insert"), "insert not installed")
             from .insert import InsertLease, LiveInsertLease
             if key == "live":
