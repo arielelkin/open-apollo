@@ -161,6 +161,30 @@ class Checks(Offline):
         validation.state(*fields, live=False, stopped=True, insert=twice)
         with self.assertRaises(RuntimeError):
             validation.state(*fields, live=False, stopped=True, insert=gray)
+        # Two identical 1176s upload the same three modules once. The first
+        # retirement still has a fence even though it releases no modules.
+        left = insert._replace(handle=1, sequence=1, shared_releases=3)
+        right = insert._replace(handle=2, sequence=2, lane=1, shared_uploads=3)
+        dual = validation.Insert(lanes=2, previous=(left, right),
+                                 events=((1, True), (2, True), (1, False), (2, False)))
+        duplicate = log(virtual[:-4] + [
+            "plug-in host: plug-in 0x806 instance 2 placed on DSP 1 (not routed)",
+            "plug-in host: instance 2 started on its DSP input",
+            "DSP 1 teardown consumed: 0 stops, 0 releases since probe",
+            "plug-in host: instance 1 retired on DSP input 24",
+            "DSP 1 teardown consumed: 0 stops, 3 releases since probe",
+            "plug-in host: instance 2 retired on DSP input 25",
+            "input strips: queued 4 stops and 5 releases (manual stop)",
+            "DSP 1 teardown consumed: 4 stops, 8 releases since probe",
+            "ua_remove: surprise=0",
+        ])
+        validation.log_check(duplicate, bdf, True, True, insert=dual)
+        for bad in (duplicate.replace("input 25", "input 24"),
+                    duplicate.replace("0 releases", "3 releases"),
+                    duplicate.replace("instance 1 retired", "instance 2 retired"),
+                    duplicate.replace("8 releases", "11 releases")):
+            with self.assertRaises(RuntimeError):
+                validation.log_check(bad, bdf, True, True, insert=dual)
         for mismatch in (placed, released.replace("0x852", "0x806"),
                          released.replace("15 releases", "8 releases")):
             with self.assertRaises(RuntimeError):
@@ -334,7 +358,7 @@ elapsed_hrtimer_play 3
                 validation.idle_periods(bad)
 
     def test_desktop_layout_checks_real_slot_references_and_stride(self):
-        def layout(playback_stride=46, record_slot=18, playback_slot=20):
+        def layout(playback_stride=46, record_slot=18, playback_slot=20, dual=False):
             text = [
                 "io_map 1 (descriptor layout)", "model Apollo Twin MkII (device type 0x92)",
                 "public_type 0x12", "rate 48000 Hz",
@@ -344,6 +368,9 @@ elapsed_hrtimer_play 3
                 ("playback", 10, playback_stride, [0, 1, 30, 31, playback_slot],
                  [0x901, 0x902, 0xa03, 0xa04, 0x701]),
             ):
+                if dual:
+                    slots.append(slots[-1] + 1)
+                    ids.append(0x702)
                 descriptor = dict(zip(slots, ids))
                 slots.extend(i for i in range(stride) if i not in descriptor)
                 text += ["", f"{name}: {count} ALSA channels, DMA frame {stride} slots, S/PDIF mode"]
@@ -353,6 +380,11 @@ elapsed_hrtimer_play 3
                 text.extend(f"  slot {i} 0x{descriptor.get(i, 0):04x}" for i in range(stride))
             return "\n".join(text)
 
+        validation.desktop_layout(layout(dual=True), insert=True, lanes=2)
+        for bad in (layout(), layout(dual=True).replace("slot 19", "slot 17"),
+                    layout(dual=True).replace("0x0702", "0x0701")):
+            with self.assertRaises(ValueError):
+                validation.desktop_layout(bad, insert=True, lanes=2)
         validation.desktop_layout(layout())
         validation.desktop_layout(layout(), insert=True)
         for bad in (layout(record_slot=19), layout(playback_slot=21),
@@ -372,6 +404,24 @@ elapsed_hrtimer_play 3
                     dsp.replace("AX faults 0", "AX faults 1"), dsp + "0xffffffff"):
             with self.assertRaises(RuntimeError):
                 validation.healthy_transport(clock, bad)
+
+    def test_two_virtual_strips_require_exact_carrier_allocations(self):
+        clock, dsp, host = dsp_snapshot("live", mixed_sent=(9, 5, 32, 4, 8, 0, 0))
+        dsp = dsp.replace("virtual 0x1", "virtual 0x3").replace("6 of 448", "8 of 448")
+        dsp += "\n  strip 3: Virtual 2 (DSP input 25), instance 0x9d0e2, live (taken)"
+        host = host.replace("used 206", "used 244").replace("used 17440", "used 18464")
+        host = host.replace("allocations 10 holds 10", "allocations 12 holds 12")
+        host = host.replace("allocations 14 holds 14", "allocations 18 holds 18")
+        counts = validation.Insert(lanes=2)
+        validation.state(clock, dsp, host, True, insert=counts)
+        for bad in (dsp.replace("8 of 448", "6 of 448"), dsp.replace("input 25", "input 24"),
+                    dsp.replace("0x9d0e2", "0x9d108"), dsp.replace("virtual 0x3", "virtual 0x1")):
+            with self.assertRaises(RuntimeError):
+                validation.state(clock, bad, host, True, insert=counts)
+        for bad in (host.replace("used 244", "used 206"), host.replace("holds 18", "holds 14"),
+                    host.replace("transactions 9", "transactions 8")):
+            with self.assertRaises(RuntimeError):
+                validation.state(clock, dsp, bad, True, insert=counts)
 
     def test_strip_lifecycle_requires_the_matching_dsp_and_host_state(self):
         for phase in ("idle", "live", "stopped"):

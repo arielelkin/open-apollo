@@ -129,7 +129,8 @@ static u32 mkii_insert_render_id, mkii_classic;
 #define UA_BOARD_QUERY_WORDS 768
 static int touched;
 #define ua_strips_wanted() strips
-#define ua_strips_mkii_desktop_config() config
+#define ua_strips_mkii_desktop_config(dual) (config && dual_profile == (dual))
+static bool dual_profile;
 #define pci_name(pdev) (pdev)
 #define ua_identify_only(pdev) (++touched, 1)
 ''' + csrc.extract(core, 'bool ua_mkii_desktop(') + csrc.extract(core, 'bool ua_mkii_relay_profile(') + r'''
@@ -211,7 +212,15 @@ int main(void)
 		touched = 0;
 		bool live = allowed && mkii_desktop_insert && effect == 5;
 		assert(probe("twin") == (live ? 2 : -EINVAL) && touched == live);
+		dual_profile = true;
+		touched = 0;
+		assert(probe("twin") == (live ? 2 : -EINVAL) && touched == live);
 		mkii_live_insert = false;
+		if (mkii_desktop_insert) {
+			touched = 0;
+			assert(probe("twin") == -EINVAL && !touched);
+		}
+		dual_profile = false;
 		if (mkii_test_bdf) {
 			touched = 0;
 			assert(probe("other") < 0 && !touched);

@@ -327,3 +327,39 @@ def test_json_preset_to_live_edit(monkeypatch):
     assert (memory.writes, memory.reads) == (2, 4 * 13 + 1)
     ops = 4
     host.destroy()
+
+
+def test_dual_lane_synch_and_surviving_caps(rig, tmp_path, monkeypatch):
+    bundle = d.load_bundle(tmp_path)
+    calls = json.loads(bundle.startup)
+    recipe = calls[0][1]
+    recipe.update(input_pair=[24, 32], resources=["00"*32]*5 + list(bundle.modules))
+    raw = json.dumps(calls).encode()
+    monkeypatch.setitem(d.FILES, "startup.json", hashlib.sha256(raw).hexdigest())
+    host = d.Host(42, d.Bundle(raw, bundle.table, bundle.spec, bundle.modules),
+                  streaming=True, lane=1, peers=lambda: 1)
+    rig.ops, rig.instances = 15, 1
+
+    def create(**kwargs):
+        assert kwargs["input_pair"] == (25, 32)
+        assert kwargs["resources"] == list(map(bytes.fromhex, recipe["resources"]))
+        rig.ops, rig.instances = 12, 2
+        return NativeInstance(2, 1, 2)
+
+    def service(*args, **kwargs):
+        if not rig.driver.start.called:
+            rig.ops = 268
+        return (1,)
+
+    def transition(ops, count):
+        rig.ops, rig.instances = ops, count
+
+    rig.driver.create.side_effect = create
+    rig.driver.service.side_effect = service
+    rig.driver.start.side_effect = lambda _: transition(12, 2)
+    rig.driver.destroy.side_effect = lambda _: transition(15, 1)
+    assert host.start()
+    host.live(object())
+    host.destroy(running=True)
+    assert host.inserts == 1
+    assert host._calls[0][1]["input_pair"] == [24, 32]

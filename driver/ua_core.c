@@ -127,13 +127,14 @@ static bool mkii_desktop_insert;
 module_param(mkii_desktop_insert, bool, 0444);
 MODULE_INFO(mkii_desktop_insert, "1");
 MODULE_PARM_DESC(mkii_desktop_insert,
-		 "Twin MkII DUO: one authorized Virtual 1 insert alongside two dry inputs and desktop MON/HP at native 48 kHz, direct sends disabled (default off)");
+		 "Twin MkII DUO: authorized Virtual inserts alongside two dry inputs and desktop MON/HP at native 48 kHz, direct sends disabled (default off)");
 
 static bool mkii_live_insert;
 module_param(mkii_live_insert, bool, 0444);
 MODULE_INFO(mkii_live_insert, "1");
+MODULE_INFO(mkii_live_lanes, "2");
 MODULE_PARM_DESC(mkii_live_insert,
-		 "Twin MkII DUO: allow sequential pinned Virtual 1 effects during the first desktop duplex session (default off)");
+		 "Twin MkII DUO: allow pinned effects during the first desktop duplex session on Virtual 1 (mask 1) or Virtual 1 and 2 (mask 3) (default off)");
 
 bool ua_mkii_relay_profile(void)
 {
@@ -167,7 +168,7 @@ MODULE_PARM_DESC(mkii_insert_record,
 static bool mkii_insert_virtual;
 module_param(mkii_insert_virtual, bool, 0444);
 MODULE_PARM_DESC(mkii_insert_virtual,
-		 "Twin MkII DUO: Virtual 1 with mkii_insert_render_id=2054, isolated 2067 or pinned mkii_classic, mkii_insert_record=1 and strip masks 0/1 (3/1 with mkii_desktop_insert, default off)");
+		 "Twin MkII DUO: Virtual 1 with mkii_insert_render_id=2054, isolated 2067 or pinned mkii_classic, mkii_insert_record=1 and strip masks 0/1 (3/1 with mkii_desktop_insert, also 3/3 with mkii_live_insert, default off)");
 
 static unsigned int mkii_classic;
 module_param(mkii_classic, uint, 0444);
@@ -5219,11 +5220,12 @@ bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
 	    !ua_pool_owner_idle(h->dsp[0].pools) || !ua_mkii_layout_ready(ua, false) ||
 	    ua_strips_mkii_monitor(ua) != 0)
 		return false;
-	/* The lane can be empty, staging, confirmed, routed or retiring.
+	/* Each lane can be empty, staging, confirmed, routed or retiring.
 	 * Do not infer the health of the shared transport from route state. */
 	if (h->mkii_live_insert)
 		return running && h->mkii_desktop_insert && h->mkii_virtual && h->mkii_record &&
-		       h->mkii_insert_id == 2054 && !h->mkii_classic && h->n_instances <= 1 &&
+		       h->mkii_insert_id == 2054 && !h->mkii_classic &&
+		       h->n_instances <= (h->mkii_dual_insert ? 2 : 1) &&
 		       ua->mkii_pcm_open == 3 && a->transport_running && a->transport_gen == 1 &&
 		       !READ_ONCE(a->mkii_stops) && !a->clock_lock_changes &&
 		       a->clock_lock_valid && READ_ONCE(a->clock_locked) &&
@@ -5514,7 +5516,8 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	     (mkii_desktop_insert || mkii_insert_render_id != 2067))))
 		return -EINVAL;
 	if (mkii_desktop_insert && (!mkii_insert_virtual || !ua_mkii_relay_profile() ||
-				    !ua_strips_mkii_desktop_config()))
+				    (!ua_strips_mkii_desktop_config(false) &&
+				     (!mkii_live_insert || !ua_strips_mkii_desktop_config(true)))))
 		return -EINVAL;
 	if (mkii_insert_record && !mkii_insert_render_id)
 		return -EINVAL;
@@ -5587,6 +5590,7 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ua->host->mkii_virtual = mkii_insert_virtual;
 	ua->host->mkii_desktop_insert = mkii_desktop_insert;
 	ua->host->mkii_live_insert = mkii_live_insert;
+	ua->host->mkii_dual_insert = mkii_live_insert && ua_strips_mkii_desktop_config(true);
 
 	/* Enable device */
 	ret = pcim_enable_device(pdev);

@@ -21,17 +21,21 @@ inline constexpr Title liveTitles[] = {
 
 // Keep the measurement out of the mix even when the desktop has music
 // playing. The owner checks the command state of the Virtual send first.
-// Check the returned MON and AUX buses for the two marker bursts as well.
+// Look for both marker bursts on MON, AUX and the other Virtual return.
 // This detects leakage distinguishable above other audio on those buses.
 struct LiveProbe : Calibration {
     static_assert(maxLag % quantum == 0 && frames % quantum == 0);
     static constexpr unsigned returns[] = {2, 3, 10, 11, 12, 13};
-    std::array<std::array<float, frames>, std::size(returns)> buses{};
+    std::array<std::array<float, frames>, std::size(returns) + 1> buses{};
+    unsigned lane = 0;
+    bool dual = false;
 
     int32_t sample(unsigned index, const int32_t* input) {
-        captured[index] = floating(input[4]);
-        for (size_t i = 0; i < buses.size(); ++i)
+        captured[index] = floating(input[4 + lane]);
+        for (size_t i = 0; i < std::size(returns); ++i)
             buses[i][index] = floating(input[returns[i]]);
+        if (dual)
+            buses.back()[index] = floating(input[5 - lane]);
         // 2048 signed 24-bit counts (-72.25 dBFS) before the effect.
         return stimulus(index) / 64;
     }
@@ -54,9 +58,8 @@ struct LiveProbe : Calibration {
 struct LiveSlot {
     enum Phase { cold, idle, probe, captured, measured, quiet, settled, play, drain, drained, failed };
     LiveProbe calibration;
-    std::atomic<char> startup{0};
     unsigned lag = 0;
-    std::atomic<Phase> phase{cold};
+    std::atomic<Phase> phase{idle};
     Channel* client = nullptr;
     const Title* title = nullptr;
     uint32_t sequence = 0;
@@ -80,8 +83,12 @@ class LiveBroker {
         bool attempted = false;
     } peers[16];
     uint64_t next = 0;
-    Peer* active = nullptr;
-    LiveSlot& slot;
+    Peer* owners[2]{};
+    LiveSlot* slots;
+    const unsigned lanes;
+    uint32_t sequence = 0;
+    std::atomic<unsigned> servicing{0};
+    std::atomic<char> startup{0};
     const int service;
     std::atomic<bool> stopping{false};
     std::thread thread;
@@ -94,7 +101,7 @@ class LiveBroker {
     Peer* pollClients() {
         Peer* first = nullptr;
         for (auto& peer : peers) {
-            if (&peer == active || !peer.link.audio)
+            if (&peer == owners[0] || &peer == owners[1] || !peer.link.audio)
                 continue;
             if (peer.link.gone()) {
                 peer.link.close();
@@ -105,7 +112,7 @@ class LiveBroker {
                 continue;
             if (!peer.order)
                 peer.order = ++next;
-            if (active || first)
+            if (owners[0] || owners[1] || first)
                 channel.admission.store(Admission::busy);
             if (!first || peer.order < first->order)
                 first = &peer;
@@ -113,7 +120,12 @@ class LiveBroker {
         return first;
     }
 
-    bool disconnected() const { return active->link.gone(); }
+    bool healthy() const {
+        for (unsigned i = 0; i < lanes; ++i)
+            if (slots[i].phase.load() == LiveSlot::failed)
+                return false;
+        return true;
+    }
 
     bool serviceOpen() const {
         pollfd p{service, 0, 0};
@@ -123,8 +135,16 @@ class LiveBroker {
     // One command in flight. All socket waits are on this thread. Keep
     // polling for demand and cancellation independently of DSP response time.
     bool wait(Peer** first = nullptr) {
-        if (stopping.load() || slot.phase.load() == LiveSlot::failed)
+        if (stopping.load() || !healthy())
             return false;
+        // A disappearing survivor stops feeding the DSP immediately,
+        // even while its peer is waiting on a serialized LOAD.
+        for (unsigned i = 0; i < lanes; ++i) {
+            if (owners[i] && slots[i].phase.load() == LiveSlot::play && owners[i]->link.gone()) {
+                slots[i].client->online.store(0);
+                slots[i].complete(LiveSlot::play, LiveSlot::drain);
+            }
+        }
         auto* candidate = pollClients();
         if (first)
             *first = candidate;
@@ -139,7 +159,8 @@ class LiveBroker {
                 fds[count++] = {listener.fd, POLLIN, 0};
             }
         }
-        const int result = poll(fds, count, first ? (candidate ? 0 : 20) : 2);
+        const bool idle = first && !owners[0] && !owners[1];
+        const int result = poll(fds, count, idle ? (candidate ? 0 : 20) : 2);
         if (stopping.load() || (result < 0 && errno != EINTR) ||
             (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)))
             return false;
@@ -161,7 +182,7 @@ class LiveBroker {
         return true;
     }
 
-    int response(Op op) {
+    int response(LiveSlot& slot, Op op) {
         Packet reply{};
         iovec data{&reply, sizeof(reply)};
         alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
@@ -211,10 +232,18 @@ class LiveBroker {
         return int(reply.value);
     }
 
-    int transact(Op op) {
+    int transact(LiveSlot& slot, Op op) {
         using namespace std::chrono;
-        const Packet request{op, slot.sequence, slot.title->code};
-        if (!serviceOpen() || send(service, &request, sizeof(request), MSG_NOSIGNAL | MSG_DONTWAIT) != sizeof(request))
+        // Only this thread runs a lifecycle operation. Pause the peer's
+        // edit deadline while the shared service is occupied, never the
+        // PCM clock, and retain the independent 30-second RPC deadline.
+        struct Guard {
+            std::atomic<unsigned>& current;
+            ~Guard() { current.store(0); }
+        } guard{servicing};
+        servicing.store(slot.calibration.lane + 1);
+        const Packet request{op, slot.sequence, (slot.calibration.lane << 16) | slot.title->code};
+        if (!healthy() || !serviceOpen() || send(service, &request, sizeof(request), MSG_NOSIGNAL | MSG_DONTWAIT) != sizeof(request))
             return 2;
         auto deadline = steady_clock::now() + seconds(30);
         bool wet = op == activate && slot.title->spring;
@@ -232,39 +261,44 @@ class LiveBroker {
                     return 2;
                 wet = false;
             }
-            int result = response(op);
+            int result = response(slot, op);
             if (result >= 0)
                 return wet ? 2 : result;
         }
         return 2;
     }
 
-    bool measure() {
+    bool measure(LiveSlot& slot) {
         slot.lag = slot.calibration.measure();
-        std::fprintf(stderr, "live seq=%u class=%u lag=%u frames\n", slot.sequence,
-                     slot.title ? slot.title->code : 0, slot.lag);
+        std::fprintf(stderr, "live seq=%u class=%u lag=%u frames lane=%u\n", slot.sequence,
+                     slot.title ? slot.title->code : 0, slot.lag, slot.calibration.lane + 1);
         return slot.lag != 0;
     }
 
-    bool isolated() const {
+    bool isolated(const LiveSlot& slot) const {
         if (!slot.calibration.leaked())
             return true;
-        std::fprintf(stderr, "live seq=%u marker on MON or AUX return, insert disabled\n", slot.sequence);
+        std::fprintf(stderr, "live seq=%u marker on MON, AUX or peer return, insert disabled\n", slot.sequence);
         return false;
     }
 
-    bool lease() {
+    bool lease(unsigned lane, Peer& active) {
+        auto& slot = slots[lane];
+        auto disconnected = [&] { return active.link.gone(); };
         if (disconnected())
             return true;
-        active->attempted = true;
-        auto& channel = *active->link.audio;
+        active.attempted = true;
+        auto& channel = *active.link.audio;
         channel.admission.store(Admission::loading);
         slot.client = &channel;
-        slot.title = active->title;
-        if (++slot.sequence == 0)
+        slot.title = active.title;
+        if (++sequence == 0)
             return false;
-        int result = transact(load);
+        slot.sequence = sequence;
+        owners[lane] = &active;
+        int result = transact(slot, load);
         if (result == 1) {
+            owners[lane] = nullptr;
             channel.admission.store(Admission::denied);
             return true;
         }
@@ -276,17 +310,15 @@ class LiveBroker {
             while (slot.phase.load() == LiveSlot::probe && !disconnected())
                 if (!wait())
                     return false;
-            if (slot.phase.load() == LiveSlot::captured && !isolated())
+            if (slot.phase.load() == LiveSlot::captured && !isolated(slot))
                 return false;
-            if (slot.phase.load() == LiveSlot::captured && !disconnected() && measure() && !disconnected()) {
+            if (slot.phase.load() == LiveSlot::captured && !disconnected() && measure(slot) && !disconnected()) {
                 slot.phase.store(LiveSlot::measured);
-                if (transact(activate))
+                if (transact(slot, activate))
                     return false;
                 if (!disconnected()) {
                     slot.phase.store(LiveSlot::play);
-                    while (!disconnected())
-                        if (!wait())
-                            return false;
+                    return true;
                 }
             }
         }
@@ -298,62 +330,102 @@ class LiveBroker {
             if (phase == LiveSlot::failed)
                 return false;
         } while (!slot.phase.compare_exchange_weak(phase, LiveSlot::drain));
+        return retire(lane);
+    }
+
+    bool retire(unsigned lane) {
+        auto& slot = slots[lane];
         while (slot.phase.load() != LiveSlot::drained)
             if (!wait())
                 return false;
-        if (transact(release))
+        if (transact(slot, release))
             return false;
         ::close(slot.edits);
         slot.edits = -1;
         slot.phase.store(LiveSlot::idle);
         // The only surviving client on this path had an unmeasurable
         // return. Keep it dry without treating that as a license denial.
-        channel.admission.store(Admission::fault);
+        slot.client->admission.store(Admission::fault);
+        owners[lane] = nullptr;
         return true;
     }
 
-    void serve() {
-        // Never run correlation, allocation or lifecycle RPCs at the
-        // realtime priority of a launching audio worker.
+    void run() {
         sched_param normal{};
         if (sched_setscheduler(0, SCHED_OTHER, &normal) < 0)
-            slot.phase.store(LiveSlot::failed);
-        while (slot.phase.load() == LiveSlot::cold && wait()) {}
-        if (slot.phase.load() == LiveSlot::captured && isolated() && measure() && serviceOpen()) {
+            return;
+        // Never overlap cold pilots, so the other return can catch a
+        // crossed route even if both lanes have exactly the same delay.
+        for (unsigned i = 0; i < lanes; ++i) {
+            auto& slot = slots[i];
+            while (slot.phase.load() == LiveSlot::cold)
+                if (!wait())
+                    return;
+            if (slot.phase.load() != LiveSlot::captured || !isolated(slot) ||
+                !measure(slot) || !serviceOpen())
+                return;
             slot.phase.store(LiveSlot::idle);
-            slot.startup.store('R');
+            if (i + 1 < lanes)
+                slots[i + 1].phase.store(LiveSlot::cold);
         }
-        while (slot.phase.load() == LiveSlot::idle && wait(&active)) {
-            if (!active)
+        startup.store('R');
+        Peer* candidate = nullptr;
+        while (wait(&candidate)) {
+            for (unsigned i = 0; i < lanes; ++i) {
+                auto phase = slots[i].phase.load();
+                if (phase == LiveSlot::drain || phase == LiveSlot::drained) {
+                    if (!retire(i))
+                        return;
+                    candidate = nullptr; // poll again after servicing the RPC
+                }
+            }
+            if (!candidate)
                 continue;
-            if (!lease())
-                break;
-            active = nullptr;
+            for (unsigned i = 0; i < lanes; ++i) {
+                if (!owners[i]) {
+                    if (!lease(i, *candidate))
+                        return;
+                    break;
+                }
+            }
         }
+    }
+
+    void serve() {
+        run();
         // An ambiguous operation or owner shutdown permanently closes the
         // insert path for this PCM lifetime. Stereo keeps its own clock.
-        slot.phase.store(LiveSlot::failed);
+        for (unsigned i = 0; i < lanes; ++i) {
+            slots[i].phase.store(LiveSlot::failed);
+            if (slots[i].edits >= 0)
+                shutdown(slots[i].edits, SHUT_RDWR);
+        }
         for (auto& p : peers) {
             if (p.link.audio) {
                 p.link.audio->admission.store(Admission::fault);
                 p.link.audio->online.store(0);
             }
         }
-        if (slot.edits >= 0)
-            shutdown(slot.edits, SHUT_RDWR);
         shutdown(service, SHUT_RDWR);
         for (auto& listener : listeners) {
             if (listener.fd >= 0)
                 ::close(listener.fd);
             listener.fd = -1;
         }
-        slot.startup.store('D');
+        startup.store('D');
     }
 
 public:
-    LiveBroker(int service, LiveSlot& slot) : slot(slot), service(service) {}
+    LiveBroker(int service, LiveSlot* slots, unsigned lanes)
+        : slots(slots), lanes(lanes), service(service) {}
+    char readiness() const { return startup.load(); }
+    bool peerBusy(unsigned lane) const {
+        const auto command = servicing.load();
+        return command && command != lane + 1;
+    }
+    bool failed() const { return !healthy(); }
     bool start(const char* session, const char* keys) {
-        if (!session || !keys || !*keys)
+        if ((lanes != 1 && lanes != 2) || !session || !keys || !*keys)
             return false;
         std::string_view list(keys);
         size_t used = 0;
@@ -364,7 +436,7 @@ public:
             for (const auto& spec : liveTitles)
                 if (key == spec.key)
                     chosen = &spec;
-            if (!chosen || used == std::size(listeners))
+            if (!chosen || (lanes == 2 && chosen->spring) || used == std::size(listeners))
                 return false;
             auto& entry = listeners[used++];
             entry.title = chosen;
@@ -375,6 +447,11 @@ public:
                 break;
             list.remove_prefix(pos + 1);
         }
+        for (unsigned i = 0; i < lanes; ++i) {
+            slots[i].calibration.lane = i;
+            slots[i].calibration.dual = lanes == 2;
+        }
+        slots[0].phase.store(LiveSlot::cold);
         thread = std::thread(&LiveBroker::serve, this);
         return true;
     }
@@ -382,8 +459,9 @@ public:
         stopping.store(true);
         if (thread.joinable())
             thread.join();
-        if (slot.edits >= 0)
-            ::close(slot.edits);
+        for (unsigned i = 0; i < lanes; ++i)
+            if (slots[i].edits >= 0)
+                ::close(slots[i].edits);
     }
 };
 } // namespace oa

@@ -174,10 +174,11 @@ bool ua_strips_wanted(void)
 
 /* Exact desktop service parameters. Check before probing PCI as well
  * as at strip construction. Never infer this profile from the masks. */
-bool ua_strips_mkii_desktop_config(void)
+bool ua_strips_mkii_desktop_config(bool dual)
 {
 	return input_strips && input_strips_dsp == 1 && !input_strips_inputs &&
-	       input_strips_mask == 3 && input_strips_virtual == 1 && !input_strips_phantom &&
+	       input_strips_mask == 3 && input_strips_virtual == (dual ? 3 : 1) &&
+	       !input_strips_phantom &&
 	       input_strips_form == 1 && input_strips_params == 1 && !input_strips_steps &&
 	       input_strips_route == 0x1ffff;
 }
@@ -1010,7 +1011,7 @@ void ua_strips_init(struct ua_device *ua)
 	if (ua->device_type == UA_DEV_APOLLO_TWIN_MKII &&
 	    (input_strips_form != 1 || input_strips_params != 1 ||
 	     input_strips_steps ||
-	     (h->mkii_desktop_insert ? !ua_strips_mkii_desktop_config() :
+	     (h->mkii_desktop_insert ? !ua_strips_mkii_desktop_config(h->mkii_dual_insert) :
 	      h->mkii_virtual ? (input_strips_mask || input_strips_virtual != 1) :
 				(input_strips_mask & 3) != 3) ||
 	     input_strips_inputs == 1 || input_strips_route != 0x1ffff)) {
@@ -1097,7 +1098,10 @@ static bool ua_mkii_strip_count(const struct ua_plugin_host *h, const struct ua_
 {
 	unsigned int mics = h->mkii_virtual && !h->mkii_desktop_insert ? 0 : 2;
 
-	return st->n_mic == mics && st->n == mics + h->mkii_virtual;
+	if (h->mkii_dual_insert &&
+	    (!h->mkii_desktop_insert || !h->mkii_live_insert || !h->mkii_virtual))
+		return false;
+	return st->n_mic == mics && st->n == mics + h->mkii_virtual + h->mkii_dual_insert;
 }
 
 /* Command state, not an analog measurement. Only report a setting after
@@ -1120,11 +1124,12 @@ int ua_strips_mkii_monitor(struct ua_device *ua)
 		return -EINPROGRESS;
 	if (!ua_mkii_strip_count(h, st))
 		return -ENODATA;
-	if (h->mkii_virtual) {
-		const struct ua_strip *strip = &st->strip[st->n_mic];
+	for (i = st->n_mic; i < st->n; i++) {
+		const struct ua_strip *strip = &st->strip[i];
+		unsigned int lane = i - st->n_mic;
 
-		if (strip->kind != UA_STRIP_KIND_INPUT ||
-		    strip->input || strip->synch != 0x18 || strip->state != UA_STRIP_LIVE ||
+		if (strip->kind != UA_STRIP_KIND_INPUT || strip->input != lane ||
+		    strip->synch != 0x18 + lane || strip->state != UA_STRIP_LIVE ||
 		    s->direct_mask || !ua_dsp_cr_matches(ua, strip->synch, 0))
 			return -ENODATA;
 	}

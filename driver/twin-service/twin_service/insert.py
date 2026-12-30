@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""One optional Virtual 1 lease. The device fd never leaves the driver service."""
+"""Optional mono effect leases. The device fd never leaves the driver service."""
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 import os
 import select
 import socket
@@ -90,6 +91,7 @@ class InsertLease:
     """One PCM lifetime, one effect on the Virtual 1 strip, no per-DAW hardware opens."""
 
     dynamic = False
+    lanes = 1
 
     def __init__(self, key="1176"):
         self.fd = self.host = self.port = None
@@ -115,7 +117,10 @@ class InsertLease:
         return load_bundle(folder, key=key)
 
     def counts(self):
-        h = self.host
+        return self.host_counts(self.host)
+
+    @staticmethod
+    def host_counts(h):
         if h is None:
             return validation.Insert()
         charge = (validation.Charge(h.render_id, h.uploads, h.fills, h.tx, h.writes)
@@ -194,7 +199,7 @@ class InsertLease:
         # A DSP operation may have completed. Keep the owner and raw lease
         # alive for verified physical removal, never send a second command.
         self.failed = True
-        print(f"Virtual 1 service stopped: {error}", file=sys.stderr)
+        print(f"Insert service stopped: {error}", file=sys.stderr)
         self.disconnect()
 
     def disconnect(self):
@@ -223,6 +228,10 @@ class InsertLease:
                 return
             self.disconnect()
 
+    def retire(self, started):
+        if self.host is not None:
+            self.host.destroy(transported=started)
+
     def close(self):
         self.disconnect()
         if self.fd is not None:
@@ -237,27 +246,56 @@ LOAD, ACTIVATE, RELEASE = 1, 2, 3
 REPLY = 0x80000000
 
 
+@dataclass
+class Lane:
+    index: int
+    sequence: int = 0
+    host: object = None
+    control: socket.socket | None = None
+    modules: frozenset = frozenset()
+    shared_uploads: int = 0
+
+    def disconnect(self):
+        if self.control is not None:
+            self.control.close()
+            self.control = None
+
+
 class LiveInsertLease(InsertLease):
-    """One raw owner and one lifecycle socket across sequential effect generations."""
+    """One raw owner serializes lifecycle operations for up to two mono lanes."""
 
     dynamic = True
 
-    def __init__(self):
+    def __init__(self, lanes=1):
         super().__init__("live")
+        need(lanes in (1, 2), "unsupported lane count")
+        self.lanes = lanes
+        self.slots = [Lane(i) for i in range(lanes)]
+        self.events = []
         self.history = []
         self.sequence = 0
         self.activated = False
         self.wet_deadline = None
-        self.control = None
+
+    def peers(self, slot):
+        return [s for s in self.slots if s is not slot and s.host is not None]
+
+    def shared(self, slot):
+        return sum(len(slot.modules & other.modules) for other in self.peers(slot))
 
     def counts(self):
-        return self.snapshot()._replace(previous=tuple(self.history))
+        if self.lanes == 1:
+            return self.snapshot(self.slots[0])._replace(previous=tuple(self.history))
+        active = [self.snapshot(s) for s in self.slots if s.host is not None]
+        return validation.Insert(lanes=2, previous=(*self.history, *active), events=tuple(self.events))
 
-    def snapshot(self):
-        item = super().counts()
-        if self.host is None:
+    def snapshot(self, slot):
+        item = self.host_counts(slot.host)
+        if slot.host is None:
             return item
-        return item._replace(sequence=self.sequence, key=self.host.key)
+        return item._replace(sequence=slot.sequence, key=slot.host.key, lane=slot.index,
+                             shared_uploads=slot.shared_uploads,
+                             shared_releases=self.shared(slot) if item.inserts else 0)
 
     def activate(self):
         need(self.port is not None and not self.activated, "invalid live binding")
@@ -279,79 +317,100 @@ class LiveInsertLease(InsertLease):
         self.disconnect()
 
     def active_key(self):
-        if self.listening and self.control is not None and self.host.bound and self.wet_deadline is None:
-            return self.host.key
+        if self.listening and self.wet_deadline is None:
+            return ",".join(s.host.key for s in self.slots if s.control is not None and s.host.bound) or None
 
     def inactive(self):
         return self.activated and self.port is None
 
     def disconnect(self):
-        if self.control is not None:
-            self.control.close()
-            self.control = None
+        for slot in self.slots:
+            slot.disconnect()
         self.wet_deadline = None
         super().disconnect()
 
-    def archive(self):
-        receipt = self.snapshot()
-        self.history.append(receipt)
-        usage = receipt.usage() if receipt.inserts else None
-        print(f"Virtual 1 seq={receipt.sequence} key={receipt.key} handle={receipt.handle} "
-              f"queries={receipt.queries} bound={receipt.bound} destroyed={receipt.inserts} "
-              f"tx={usage.transactions if usage else 0} releases={usage.modules if usage else 0}",
-              file=sys.stderr)
-        self.host.invalidate()
-        self.host = None
+    def close(self):
+        for slot in self.slots:
+            if slot.host is not None:
+                slot.host.invalidate()
+        super().close()
 
-    def load(self, code):
+    def retire(self, started):
+        for slot in reversed(self.slots):
+            if slot.host is not None:
+                slot.host.destroy(transported=started)
+                if self.lanes == 2:
+                    self.archive(slot)
+
+    def archive(self, slot):
+        receipt = self.snapshot(slot)
+        self.history.append(receipt)
+        if self.lanes == 2 and receipt.inserts:
+            self.events.append((slot.sequence, False))
+        usage = receipt.usage() if receipt.inserts else None
+        print(f"Virtual {slot.index + 1} seq={receipt.sequence} key={receipt.key} handle={receipt.handle} "
+              f"queries={receipt.queries} bound={receipt.bound} destroyed={receipt.inserts} "
+              f"tx={usage.transactions - receipt.shared_uploads if usage else 0} "
+              f"releases={usage.modules - receipt.shared_releases if usage else 0}", file=sys.stderr)
+        slot.host.invalidate()
+        slot.host = None
+        slot.modules = frozenset()
+        slot.shared_uploads = 0
+
+    def load(self, slot, code):
         from desktop_1176 import Host
         from desktop_classics import PROFILES
 
         keys = {0: "1176", **{profile.code: key for key, profile in PROFILES.items()}}
         need(code in keys, "unsupported live insert class")
         key = keys[code]
-        if not self.device.live_title(key):
-            print(f"Virtual 1 seq={self.sequence} key={key} unavailable", file=sys.stderr)
+        if (self.lanes == 2 and key == "bx20") or not self.device.live_title(key):
+            print(f"Virtual {slot.index + 1} seq={slot.sequence} key={key} unavailable", file=sys.stderr)
             return False
         # Only local bundle parsing is recoverable here. Device identity,
         # capabilities and board I/O stay outside the refusal handler.
         try:
             bundle = self.load_bundle(key)
-            host = Host(self.fd, bundle, streaming=True)
+            options = dict(lane=slot.index, peers=lambda: len(self.peers(slot))) if self.lanes == 2 else {}
+            host = Host(self.fd, bundle, streaming=True, **options)
             need(host.code == code, "unexpected profile identity")
         except (OSError, ValueError, RuntimeError, KeyError) as error:
-            print(f"Virtual 1 seq={self.sequence} key={key} bundle rejected: {error}", file=sys.stderr)
+            print(f"Virtual {slot.index + 1} seq={slot.sequence} key={key} bundle rejected: {error}",
+                  file=sys.stderr)
             return False
-        self.host = host
-        if not self.host.authorize():
-            self.archive()
+        slot.host = host
+        if not host.authorize():
+            self.archive(slot)
             return False
+        slot.modules = frozenset(bundle.modules)
+        slot.shared_uploads = self.shared(slot)
         try:
             with resources(bundle.modules):
-                need(not self.device.terminating and self.host.start(), "failed to place live effect")
+                need(not self.device.terminating and host.start(), "failed to place live effect")
         except StageUnavailable:
-            self.archive()  # The successful board query still counts.
+            self.archive(slot)  # The successful board query still counts.
             return False
+        if self.lanes == 2:
+            self.events.append((slot.sequence, True))
         return True
 
-    def transition(self, op, seq, code):
+    def transition(self, slot, op, seq, code):
         if op == LOAD:
-            need(self.host is None and seq == self.sequence + 1, "invalid LOAD generation")
-            self.sequence = seq
-            return self.load(code)
+            need(slot.host is None and seq == self.sequence + 1, "invalid LOAD generation")
+            need(all(s.host.bound for s in self.peers(slot)), "another activation pending")
+            self.sequence = slot.sequence = seq
+            return self.load(slot, code)
 
-        need(self.host is not None and seq == self.sequence and code == self.host.code,
+        need(slot.host is not None and seq == slot.sequence and code == slot.host.code,
              "stale effect generation")
         if op == ACTIVATE:
-            need(not self.host.bound and self.control is not None, "invalid live activation")
-            self.host.live(self.control)
+            need(not slot.host.bound and slot.control is not None, "invalid live activation")
+            slot.host.live(slot.control)
         elif op == RELEASE:
             # One owner thread. A queued edit belongs only to the old socket.
-            if self.control is not None:
-                self.control.close()
-                self.control = None
-            self.host.destroy(running=True)
-            self.archive()
+            slot.disconnect()
+            slot.host.destroy(running=True)
+            self.archive(slot)
         else:
             raise RuntimeError("invalid effect operation")
         return True
@@ -369,28 +428,31 @@ class LiveInsertLease(InsertLease):
              "malformed lifecycle request")
         op, seq, code = FRAME.unpack(data)
         try:
-            ok = self.transition(op, seq, code)
+            index, code = divmod(code, 1 << 16)
+            need(index < self.lanes, "unsupported lane")
+            slot = self.slots[index]
+            ok = self.transition(slot, op, seq, code)
         except Exception:
             self.reply(op, seq, 2)
             raise
         # All DSP work is confirmed. Losing the broker now disables the
         # lane and retains any healthy effect for stopped retirement.
-        if op == ACTIVATE and self.host.key == "bx20":
+        if op == ACTIVATE and slot.host.key == "bx20":
             try:
-                if self.control.send(b"W", socket.MSG_DONTWAIT) == 1:
+                if slot.control.send(b"W", socket.MSG_DONTWAIT) == 1:
                     self.wet_deadline = time.monotonic() + 11
                     return
             except OSError:
                 pass
             self.wet_reply([])
             return
-        self.reply(op, seq, int(not ok))
+        self.reply(op, seq, int(not ok), slot)
 
-    def reply(self, op, seq, result):
+    def reply(self, op, seq, result, slot=None):
         reply = FRAME.pack(op | REPLY, seq, result)
         try:
             if not result and op == LOAD:
-                self.control, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                slot.control, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
                 with peer:
                     sent = socket.send_fds(self.port, [reply], [peer.fileno()], socket.MSG_DONTWAIT)
             else:
@@ -403,9 +465,10 @@ class LiveInsertLease(InsertLease):
 
     def wet_reply(self, readable):
         # The Console connection stays responsive throughout spring decay.
+        control = self.slots[0].control
         try:
-            ok = (self.control in readable and self.port not in readable
-                  and self.control.recv(2, socket.MSG_DONTWAIT) == b"Q")
+            ok = (control in readable and self.port not in readable
+                  and control.recv(2, socket.MSG_DONTWAIT) == b"Q")
         except OSError:
             ok = False
         self.wet_deadline = None
@@ -416,9 +479,8 @@ class LiveInsertLease(InsertLease):
 
     def wait(self, client):
         while self.listening:
-            sockets = [client, self.port]
-            if self.control is not None and self.host.bound:
-                sockets.append(self.control)
+            controls = [s for s in self.slots if s.control is not None and s.host.bound]
+            sockets = [client, self.port, *(s.control for s in controls)]
             timeout = None if self.wet_deadline is None else max(0, self.wet_deadline - time.monotonic())
             readable, _, _ = select.select(sockets, [], [], timeout)
             if client in readable or self.device.terminating:
@@ -426,17 +488,23 @@ class LiveInsertLease(InsertLease):
             try:
                 if self.wet_deadline is not None:
                     self.wet_reply(readable)
-                elif self.port in readable:
-                    self.packet()
-                else:
+                    continue
+                # One ticket per ready lane before any placement. Recheck
+                # shutdown between bounded operations, even under automation.
+                for slot in controls:
+                    if slot.control not in readable:
+                        continue
                     try:
-                        packet = self.control.recv(1, socket.MSG_PEEK)
+                        packet = slot.control.recv(1, socket.MSG_PEEK)
                     except ConnectionResetError:
                         packet = b""
                     if packet:
-                        self.host.service()
+                        slot.host.service()
                     else:
-                        self.control.close()
-                        self.control = None
+                        slot.disconnect()
+                    if self.device.terminating or select.select([client], [], [], 0)[0]:
+                        return
+                if self.port in readable:
+                    self.packet()
             except Exception as error:
                 self.fault(error)

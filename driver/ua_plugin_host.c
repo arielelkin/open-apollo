@@ -368,6 +368,8 @@ u64 ua_plugin_host_ops(struct ua_device *ua)
 		      UA_PLUGIN_OP_DESTROY : 0;
 		if (!ua_mkii_insert_ready(ua, h->mkii_live_insert || h->mkii_started, false))
 			return ops;
+		if (h->mkii_dual_insert)
+			return ua_mkii_dual_ops(h);
 		if (!h->n_instances) {
 			if (h->mkii_classic && (h->admitted || h->refused))
 				return 0;

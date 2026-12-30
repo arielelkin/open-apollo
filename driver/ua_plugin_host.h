@@ -37,7 +37,7 @@ struct ua_xact;
 /* ---- module parameters (ua_plugin_host.c) ---- */
 bool ua_mkii_insert_stopped(struct ua_device *ua);
 bool ua_mkii_virtual_panel_ready(struct ua_device *ua);
-bool ua_strips_mkii_desktop_config(void);
+bool ua_strips_mkii_desktop_config(bool dual);
 bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify);
 bool ua_mkii_insert_hold(struct ua_device *ua, struct ua_xact *x, unsigned long *flags);
 void ua_mkii_release_running(struct ua_device *ua, unsigned long flags);
@@ -84,9 +84,10 @@ struct ua_plugin_host {
 	u32 mkii_insert_id;
 	const struct ua_mkii_classic *mkii_classic; /* developer-only Virtual 1 recipe */
 	bool mkii_record;
-	bool mkii_virtual;	/* the sole insert targets Virtual 1 */
+	bool mkii_virtual;	/* use retained Virtual strips */
 	bool mkii_desktop_insert; /* retain two dry Mic strips alongside it */
-	bool mkii_live_insert; /* one replaceable Virtual 1 lease on duplex generation 1 */
+	bool mkii_live_insert; /* replaceable effects on duplex generation 1 */
+	bool mkii_dual_insert; /* live profile with both Virtual 1 and 2 retained */
 	bool mkii_started, mkii_failed, mkii_writing; /* ua->lock */
 	u8 mkii_taps; /* bits 0/1: taps, 2/3: Virtual directory IDs, ua->lock */
 	u32 mkii_service_gen; /* sole Virtual lease's first live transport, ua->lock */
@@ -504,6 +505,8 @@ void ua_plugin_fence_set(struct ua_device *ua, unsigned int dsp,
 			 struct ua_xact *x);			/* ua->lock */
 int ua_plugin_fence_wait(struct ua_device *ua, unsigned int dsp); /* host->mutex */
 void ua_plugin_host_free(struct ua_device *ua);		/* chardev release */
+bool ua_mkii_insert_available(const struct ua_plugin_host *h); /* ua->lock */
+u64 ua_mkii_dual_ops(const struct ua_plugin_host *h);	/* ua->lock */
 u64 ua_plugin_host_ops(struct ua_device *ua);		/* ua->lock */
 void ua_plugin_host_caps(struct ua_device *ua, u32 *state, u32 *owned,
 			 u32 *quarantined, u32 *instances);	/* ua->lock */

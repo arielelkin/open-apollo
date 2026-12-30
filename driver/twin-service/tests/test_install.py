@@ -128,6 +128,17 @@ class Install(Offline):
         self.assertIn(self.root / "desktop_classics.py", legacy_only)
         self.assertFalse((self.root / "desktop-gray").exists())
         install.discard(legacy_only)
+        with self.assertRaisesRegex(RuntimeError, "require --live-inserts"):
+            install.payload(21, self.firmware, live_lanes=2, **opts)
+        self.info["mkii_live_lanes"] = ""
+        with self.assertRaisesRegex(RuntimeError, "unsupported dual insert driver"):
+            install.write_tree(21, self.firmware, live_inserts=True, live_lanes=2, **opts)
+        self.info["mkii_live_lanes"] = "2"
+        dual = install.write_tree(21, self.firmware, live_inserts=True, live_lanes=2, **opts)
+        self.assertEqual(dual.keys(), install.installed_files(21).keys())
+        self.assertEqual((self.root / "desktop-live-2").read_bytes(),
+                         (self.root / "ua_apollo.ko.sha256").read_bytes())
+        install.discard(dual)
         created = install.write_tree(21, self.firmware, **opts)
         self.assertFalse((self.root / "desktop-live").exists())
         self.assertEqual(created.keys(), install.installed_files(21).keys())

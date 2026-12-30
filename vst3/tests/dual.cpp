@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "live_fixture.h"
+
+// Two concurrent mono processors. Distinct signed sequences and nonperiod
+// delays catch a misplaced frame, swapped returns and shared queue state.
+struct Track {
+    Connection endpoint;
+    Insert plugin;
+    unsigned lane, sequence, code, knob, previous = 0, blocks = 0, began = 0, replies = 0;
+    int edits = -1;
+    bool paused = false;
+
+    Track(unsigned lane, unsigned seq, unsigned code, unsigned knob)
+        : lane(lane), sequence(seq), code(code), knob(knob) {
+        check(endpoint.connect(title(code)));
+        plugin.setKnob(0, knob);
+    }
+    Message message(unsigned op) const { return {op, sequence, lane << 16 | code}; }
+    float source(unsigned t) const {
+        return (lane ? -.125f : .25f) + float((t * 13 + sequence) % 257) / 8192.f;
+    }
+    void process() {
+        if (!endpoint.audio)
+            return;
+        auto& channel = *endpoint.audio;
+        plugin.follow(channel, !blocks);
+        if (!began && channel.run.load())
+            began = blocks;
+        for (unsigned i = 0; i < quantum; ++i) {
+            unsigned sample = blocks * quantum + i;
+            float expected = sample < delay ? 0.f : source(sample - delay);
+            if (began && sample >= began * quantum + delay) {
+                unsigned pos = sample - began * quantum - delay;
+                auto wet = expected / (lane ? 4 : 2);
+                expected = pos < quantum ? expected + (wet - expected) * (float(pos + 1) / quantum) : wet;
+            }
+            check(plugin.sample(source(sample), {}) == expected);
+        }
+        check(!channel.pluginFailures.load() && !channel.failed.load());
+        ++blocks;
+    }
+    void controls() {
+        if (edits < 0 || paused)
+            return;
+        uint32_t req[9]{};
+        auto n = recv(edits, req, sizeof(req), MSG_DONTWAIT | MSG_TRUNC);
+        if (n < 0 && errno == EAGAIN)
+            return;
+        check(n == (code ? 36 : 32) && (!code || req[0] == code));
+        auto* ticket = req + bool(code);
+        check(ticket[0] == sequence && ticket[1] == 1 && ticket[2]);
+        check(ticket[3] == knob || (previous && ticket[3] == previous));
+        previous = ticket[3];
+        uint32_t ack[]{ticket[0], ticket[1], ticket[2], 1, sequence * 100};
+        check(send(edits, ack, sizeof(ack), MSG_NOSIGNAL) == sizeof(ack));
+        ++replies;
+    }
+    void verified() {
+        check(began && plugin.state() == live && replies > 1 && previous == knob);
+        check(endpoint.audio->controls.needle.load() == sequence * 100);
+        check(endpoint.audio->controls.confirmed.load() == plugin.revision());
+    }
+    void disconnect() {
+        plugin.stop();
+        endpoint.close();
+    }
+    ~Track() { if (edits >= 0) close(edits); }
+};
+
+int main() {
+    auto name = "test-dual-" + std::to_string(getpid());
+    check(!setenv(OA_ENV "_SESSION", name.c_str(), 1));
+    check(!unsetenv(OA_ENV "_PEER_UID"));
+    int service[2], ready[2], monitor[2], line[2];
+    for (auto pair : {service, ready, monitor})
+        check(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
+    check(!pipe(line));
+    check(dup2(monitor[0], STDIN_FILENO) == STDIN_FILENO);
+    check(dup2(line[1], STDOUT_FILENO) == STDOUT_FILENO);
+    int32_t capture[quantum * INPUTS]{}, sendLane[2 * quantum], packet[quantum * OUTPUTS]{};
+    int32_t output[quantum * OUTPUTS], dry[quantum * 2];
+    constexpr unsigned lag[]{3793, 4139};
+    int32_t cable[2][Calibration::maxLag]{};
+    unsigned period = 0;
+    Track* tracks[2]{};
+    bool crossed = false;
+    bool probing = true;
+    bool liveLeak = false;
+    unsigned pilots = 0;
+    auto step = [&](LiveSession& session) {
+        for (auto* t : tracks)
+            if (t)
+                t->process();
+        for (unsigned i = 0; i < quantum; ++i) {
+            unsigned frame = period * quantum + i;
+            auto* p = capture + i * INPUTS;
+            p[0] = frame;
+            p[1] = -int(frame);
+            p[4] = cable[0][frame % lag[0]];
+            p[5] = cable[1][frame % lag[1]];
+            if (crossed)
+                p[4] = -p[5];
+            if (liveLeak)
+                p[5] = p[4];
+        }
+        check(send(monitor[1], packet, sizeof(packet), 0) == sizeof(packet));
+        std::fill_n(sendLane, 2 * quantum, INT32_MAX);
+        check(session.period(capture, sendLane, output, 3321) == 0);
+        oa_insert_start pull{};
+        check(recv(monitor[1], &pull, sizeof(pull), MSG_TRUNC) == (period ? 8 : 16));
+        check(pull.completed == period && pull.lead == (period ? 0u : 3321u));
+        check(read(line[0], dry, sizeof(dry)) == sizeof(dry));
+        for (unsigned i = 0; i < quantum; ++i) {
+            check(dry[2 * i] == capture[i * INPUTS] && dry[2 * i + 1] == capture[i * INPUTS + 1]);
+            auto frame = period * quantum + i;
+            for (unsigned l = 0; l < 2; ++l) {
+                int32_t value = sendLane[l * quantum + i];
+                cable[l][frame % lag[l]] = value / (l ? 4 : 2);
+                if (probing && value) {
+                    check(pilots / 510 == l);
+                    ++pilots;
+                }
+            }
+        }
+        check(std::equal(std::begin(packet), std::end(packet), output));
+        for (auto* t : tracks)
+            if (t)
+                t->controls();
+        ++period;
+        usleep(200);
+    };
+    auto start = [&](LiveSession& session, char expected) {
+        period = pilots = 0;
+        check(session.start(name.c_str(), "1176,gray"));
+        char result = 0;
+        while (recv(ready[1], &result, 1, MSG_DONTWAIT) < 0) {
+            check(errno == EAGAIN && period < 1500);
+            step(session);
+        }
+        check(result == expected && pilots == 1020);
+    };
+    {
+        LiveSession invalid(service[0], ready[0], 3);
+        check(!invalid.start(name.c_str(), "1176"));
+        LiveSession unsupported(service[0], ready[0], 2);
+        check(!unsupported.start(name.c_str(), "bx20"));
+    }
+    int bad[2];
+    check(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, bad));
+    {
+        LiveSession leak(bad[0], ready[0], 2);
+        // Only cross the second pilot. V1 must first calibrate normally.
+        crossed = false;
+        check(leak.start(name.c_str(), "1176"));
+        char result = 0;
+        while (recv(ready[1], &result, 1, MSG_DONTWAIT) < 0) {
+            check(errno == EAGAIN && period < 1500);
+            crossed = period >= Calibration::frames / quantum;
+            step(leak);
+        }
+        check(result == 'D' && pilots == 1020);
+        crossed = false;
+    }
+    close(bad[0]);
+    close(bad[1]);
+
+    LiveSession session(service[0], ready[0], 2);
+    start(session, 'R');
+    probing = false;
+    packet[0] = INT32_MAX;
+    packet[1] = INT32_MIN;
+    capture[2] = INT32_MAX;
+    auto run = [&](unsigned count) {
+        for (unsigned i = 0; i < count; ++i)
+            step(session);
+    };
+    auto command = [&](Message expected) {
+        Message got{};
+        for (unsigned n = 0;; ++n) {
+            auto bytes = recv(service[1], &got, sizeof(got), MSG_DONTWAIT | MSG_TRUNC);
+            if (bytes >= 0) {
+                check(bytes == sizeof(got) && got == expected);
+                return;
+            }
+            check(errno == EAGAIN && n < 2000);
+            step(session);
+        }
+    };
+    auto activate = [&](Track& t) {
+        t.edits = reply(service[1], t.message(1));
+        command(t.message(2));
+        reply(service[1], t.message(2));
+        for (unsigned i = 0; !t.began; ++i) {
+            check(i < 1000);
+            step(session);
+        }
+        run(100);
+        t.verified();
+    };
+    auto release = [&](Track& t) {
+        t.disconnect();
+        command(t.message(3));
+        tracks[t.lane] = nullptr;
+        close(t.edits);
+        t.edits = -1;
+        reply(service[1], t.message(3));
+    };
+
+    Track left(0, 1, 0, 1024);
+    tracks[0] = &left;
+    command(left.message(1));
+    activate(left);
+    Track right(1, 2, 0, 2048);
+    tracks[1] = &right;
+    command(right.message(1));
+    // The owner can be busy on the second placement for more than
+    // the usual edit timeout. Audio and PDC must continue unchanged.
+    left.paused = true;
+    run(420);
+    left.paused = false;
+    left.verified();
+    activate(right);
+    left.verified();
+    left.plugin.setKnob(0, left.knob = 3072);
+    run(40);
+    left.verified();
+    right.verified();
+    release(left);
+    right.verified();
+    Track denied(0, 3, 2, 4096);
+    tracks[0] = &denied;
+    command(denied.message(1));
+    reply(service[1], denied.message(1), 1);
+    run(100);
+    check(denied.plugin.state() == deniedDSP);
+    denied.disconnect();
+    right.verified();
+    Track gray(0, 4, 2, 8192);
+    tracks[0] = &gray;
+    command(gray.message(1));
+    activate(gray);
+    right.plugin.setKnob(0, right.knob = 1024);
+    run(60);
+    right.verified();
+    gray.verified();
+    release(right);
+    run(100);
+    gray.verified();
+    release(gray);
+    run(50);
+    check(std::all_of(std::begin(sendLane), std::end(sendLane), [](int x) { return !x; }));
+
+    // A cross-route introduced by placement is a session fault. No
+    // ACTIVATE or RELEASE may follow an ambiguous isolation failure.
+    Track fault(0, 5, 0, 512);
+    tracks[0] = &fault;
+    command(fault.message(1));
+    liveLeak = true;
+    fault.paused = true;
+    fault.edits = reply(service[1], fault.message(1));
+    for (unsigned i = 0; fault.plugin.state() != faultDSP; ++i) {
+        check(i < 1000);
+        step(session);
+    }
+    run(50);
+    Message unwanted{};
+    check(recv(service[1], &unwanted, sizeof(unwanted), MSG_DONTWAIT) == 0);
+    check(std::all_of(std::begin(sendLane), std::end(sendLane), [](int x) { return !x; }));
+}

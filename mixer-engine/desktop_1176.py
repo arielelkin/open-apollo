@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Data and ioctl adapter for the isolated Twin MkII DUO Virtual 1 lease."""
+"""Data and ioctl adapter for the isolated Twin MkII DUO mono insert lease."""
 import fcntl
 import hashlib
 import json
@@ -87,7 +87,11 @@ class Host:
     refusal. Exceptions end the session. Invalidate before closing the fd.
     """
 
-    def __init__(self, fd, bundle, *, streaming=False):
+    def __init__(self, fd, bundle, *, streaming=False, lane=0, peers=None):
+        if lane not in (0, 1) or (lane and peers is None) or (peers is not None and not streaming):
+            raise ValueError("invalid desktop lane")
+        self.lane = lane
+        self.peers = peers
         self.streaming = streaming
         self.handle = None
         self._thread = threading.current_thread()
@@ -114,11 +118,17 @@ class Host:
             # START and DESTROY. SERVICE transactions are counted below.
             self.tx = self.uploads + 4
             self.writes = desktop_classics.write_count(recipe["commands"])
+        if peers is not None:
+            recipe = self._calls[0][1]
+            if (self.key == "bx20" or recipe["input_pair"] != [24, 32]
+                    or set(recipe["resources"][5:]) != set(bundle.modules)
+                    or len(recipe["resources"]) != len(bundle.modules) + 5):
+                raise ValueError("unexpected two-lane recipe")
         self._phase = "new"
 
     def _begin(self, *expected):
         if threading.current_thread() is not self._thread or self._phase not in expected:
-            raise RuntimeError("incorrect Virtual 1 lease thread or phase")
+            raise RuntimeError(f"incorrect Virtual {self.lane + 1} lease thread or phase")
         # No operation can be repeated after an uncertain result.
         previous, self._phase = self._phase, "failed"
         return previous
@@ -127,15 +137,31 @@ class Host:
         parser = hardware._PLUGIN_CAPS
         data = fcntl.ioctl(self.fd, hardware.UA_IOCTL_GET_PLUGIN_CAPS, bytes(parser.size))
         if parser.unpack(data) != (parser.size, 0x3A, operations, 2, 3, 0, 3, 0, instances):
-            raise RuntimeError("unexpected Virtual 1 DSP ownership or transport")
+            raise RuntimeError(f"unexpected Virtual {self.lane + 1} DSP ownership or transport")
+
+    def _occupancy(self, present, *, staged=None, stopped=False):
+        # The owner serializes all calls. A surviving generation can change
+        # while this one is bound, so count peers at each transition.
+        count = int(present)
+        if self.peers is not None:
+            count += self.peers()
+        if staged is not None:
+            operations = staged
+        elif stopped:
+            operations = 4 if count else 0
+        elif not count:
+            operations = 3
+        else:
+            operations = 15 if self.peers is not None and count == 1 else 12
+        self._caps(count, operations)
 
     def authorize(self):
         """Check a fresh board answer. Allow the owner to inspect idle state before CREATE."""
         self._begin("new")
         version = hardware.HardwareBackend.get_version(self)
         if not version or version.get("features2") != _FEATURES:
-            raise RuntimeError("unexpected Virtual 1 host capabilities")
-        self._caps(0, 3)
+            raise RuntimeError(f"unexpected Virtual {self.lane + 1} host capabilities")
+        self._occupancy(False)
         _, epoch, words = hardware.board_query(self.fd)
         if epoch != 2 or len(words) != plugin_license.BOARD_WORDS:
             raise RuntimeError("unexpected board response")
@@ -159,17 +185,20 @@ class Host:
         if self._phase == "new" and not self.authorize():
             return False
         self._begin("authorized")
-        self._caps(0, 3)
+        self._occupancy(False)
         (_, recipe), *steps = self._calls
+        # Override only SYNCH, after validating the original pinned transcript.
+        if self.lane:
+            recipe = dict(recipe, input_pair=(25, 32))
         # The kernel independently queries the board again during CREATE.
         instance = self._driver.create(**dict(recipe, resources=list(map(bytes.fromhex, recipe["resources"]))))
         self.queries += 1
         if (instance.dsp, instance.epoch) != (1, 2):
-            raise RuntimeError("unexpected Virtual 1 instance identity")
+            raise RuntimeError(f"unexpected Virtual {self.lane + 1} instance identity")
         self._instance = instance
         self.handle = instance.handle
         if self.streaming:
-            self._caps(1, 12)
+            self._occupancy(True, staged=12)
         phase = "before START"
         for action, *args in steps:
             if action == "read":
@@ -179,15 +208,15 @@ class Host:
                     # Report only the location, never private coefficients.
                     index = next((i for i, (a, b) in enumerate(zip(actual, words)) if a != b),
                                  min(len(actual), len(words)))
-                    raise RuntimeError(f"Virtual 1 startup readback differs {phase} "
+                    raise RuntimeError(f"Virtual {self.lane + 1} startup readback differs {phase} "
                                        f"at row {row} offset {start + index}")
             elif action == "start":
-                self._caps(1, 268)
+                self._occupancy(True, staged=268)
                 self._driver.start(instance)
-                self._caps(1, 12)
+                self._occupancy(True)
                 phase = "after START"
             elif action == "write":
-                self._caps(1, 12)
+                self._occupancy(True)
                 self.service_instance(instance, writes=args[0])
             else:
                 raise RuntimeError("unexpected startup operation")
@@ -201,7 +230,7 @@ class Host:
             observations = [(r, s, tuple(w)) for _, r, s, w in steps[-13:]]
             self._controls = Virtual1176(self._driver, instance, self._table, self._spec,
                                          seed=seed, observations=observations)
-        self._caps(1, 12)
+        self._occupancy(True)
         self._phase = "started"
         return True
 
@@ -209,11 +238,11 @@ class Host:
         """Bind once to the running duplex transport before advertising the worker."""
         self._begin("started")
         port = ControlPort(control_socket, self._controls, code=self.code)
-        self._caps(1, 12 if self.streaming else 8)
+        self._occupancy(True, staged=None if self.streaming else 8)
         self._controls.verify(deadline=time.monotonic() + 1)
         if self.key == "bx20":
             self._controls.calibration(wet=True, deadline=time.monotonic() + 1)
-        self._caps(1, 12 if self.streaming else 8)
+        self._occupancy(True, staged=None if self.streaming else 8)
         self.bound = True
         self._port = port
         self._phase = "live"
@@ -232,9 +261,9 @@ class Host:
         phase = self._begin("started", "live")
         if (running and not self.streaming) or ((phase == "live" or self.streaming) and not transported):
             raise RuntimeError("lost desktop transport generation")
-        self._caps(1, 4 if transported and not running else 12)
+        self._occupancy(True, stopped=transported and not running)
         self._driver.destroy(self._instance)
-        self._caps(0, 3 if running or not (transported or self.code) else 0)
+        self._occupancy(False, stopped=not running and bool(transported or self.code))
         self.inserts = 1
         self._phase = "destroyed"
 

@@ -24,6 +24,10 @@ typedef int oa_desktop_cycle(void *ctx, const int32_t *capture, int32_t *send,
                              int32_t *monitor, unsigned lead);
 int oa_desktop_virtual_run(int card, void *ctx, oa_desktop_cycle *cycle);
 
+/* Explicit live profile only. One or two planar sends, each 256 frames.
+ * Keep the original API fixed to Virtual 1 for every legacy caller. */
+int oa_desktop_virtual_lanes(int card, void *ctx, oa_desktop_cycle *cycle, unsigned lanes);
+
 #ifdef __cplusplus
 }
 #endif

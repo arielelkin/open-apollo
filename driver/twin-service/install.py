@@ -25,7 +25,8 @@ NAME = "open-apollo-twin.socket"
 UNITS = (NAME, "open-apollo-twin@.service")
 CODE = ("__init__.py", "profile.py", "validation.py", "trusted.py", "worker.py")
 SYSTEMCTL = "/usr/bin/systemctl"
-AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays", "desktop-1176", "desktop-live")
+AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays", "desktop-1176", "desktop-live",
+                  "desktop-live-2")
 HOST = ("desktop_1176.py", "hardware.py", "model_features.py", "plugin_driver.py",
         "plugin_license.py", "legacy_1176.py", "legacy_1176_table.py", "vst3_1176.py")
 CLASSIC_HOST = ("desktop_classics.py", "classic_table.py", "bx20_table.py", "eqp_table.py", "fet_table.py")
@@ -73,7 +74,7 @@ def classic_assets(folder):
 
 def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
             allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None, classics=(),
-            live_inserts=False):
+            live_inserts=False, live_lanes=1):
     """Only these files can be installed. The admin trusts the checkout and its build."""
     module = read_file(HERE.parent / MODULE.name)
     pin = hashlib.sha256(module).hexdigest().encode()
@@ -92,6 +93,10 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
         files[ROOT / "preamp-edits"] = (pin, 0o600)
     if allow_preamp_relays:
         files[ROOT / "preamp-relays"] = (pin, 0o600)
+    need(live_lanes in (1, 2) and (live_lanes == 1 or live_inserts),
+         "two lanes require --live-inserts")
+    if live_lanes == 2:
+        files[ROOT / "desktop-live-2"] = (pin, 0o600)
     if live_inserts:
         need(legacy1176 is not None, "live inserts require --legacy1176")
         files[ROOT / "desktop-live"] = (pin, 0o600)
@@ -149,12 +154,12 @@ def discard(created):
 
 def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_gain=False,
                allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None, classics=(),
-               live_inserts=False):
+               live_inserts=False, live_lanes=1):
     """Build the same tree for offline staging and installation. Never overwrite."""
     files = payload(uid, firmware, allow_idle_clock=allow_idle_clock,
                     allow_mic_gain=allow_mic_gain, allow_preamp_edits=allow_preamp_edits,
                     allow_preamp_relays=allow_preamp_relays, legacy1176=legacy1176,
-                    classics=classics, live_inserts=live_inserts)
+                    classics=classics, live_inserts=live_inserts, live_lanes=live_lanes)
 
     def at(path):
         return path if stage is None else stage / path.relative_to("/")
@@ -193,7 +198,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
                 check_module(dest, allow_mic_gain=allow_mic_gain,
                              allow_preamp_edits=allow_preamp_edits,
                              allow_preamp_relays=allow_preamp_relays, insert=legacy1176 is not None,
-                             classics=bool(classics), live_inserts=live_inserts)
+                             classics=bool(classics), live_inserts=live_inserts, live_lanes=live_lanes)
             if stage is None:
                 trusted(dest)
     except BaseException:
@@ -204,7 +209,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
 
 def install(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
             allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None, classics=(),
-            live_inserts=False):
+            live_inserts=False, live_lanes=1):
     check_tools()
     check_conflicts()
     trusted(FW.parent.resolve(strict=True), directory=True)
@@ -218,7 +223,7 @@ def install(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
     created = write_tree(uid, firmware, allow_idle_clock=allow_idle_clock,
                          allow_mic_gain=allow_mic_gain, allow_preamp_edits=allow_preamp_edits,
                          allow_preamp_relays=allow_preamp_relays, legacy1176=legacy1176,
-                         classics=classics, live_inserts=live_inserts)
+                         classics=classics, live_inserts=live_inserts, live_lanes=live_lanes)
     try:
         run(SYSTEMCTL, "daemon-reload")
     except BaseException:
@@ -245,6 +250,8 @@ def installed_files(uid):
         if os.path.lexists(ROOT / name):
             expected[ROOT].add(name)
     insert = "desktop-1176" in expected[ROOT]
+    if "desktop-live-2" in expected[ROOT]:
+        need("desktop-live" in expected[ROOT], "missing live installation")
     if "desktop-live" in expected[ROOT]:
         need(insert, "missing base insert installation")
         expected[ROOT].update(CLASSIC_HOST)
@@ -303,6 +310,8 @@ def main():
                         help="include your generated, licensed 1176LN Legacy desktop bundle")
     parser.add_argument("--live-inserts", action="store_true",
                         help="allow sequential Virtual 1 effects during a single desktop session")
+    parser.add_argument("--live-lanes", type=int, choices=(1, 2),
+                        help="enable a second live mono lane with --live-inserts (default one)")
     parser.add_argument("--classic", dest="classics", type=Path, action="append", default=[],
                         help="stage one additional insert for hardware validation (repeatable)")
     parser.add_argument("--allow-idle-clock", action="store_true",
@@ -322,10 +331,11 @@ def main():
     options = dict(allow_idle_clock=args.allow_idle_clock, allow_mic_gain=args.allow_mic_gain,
                    allow_preamp_edits=args.allow_preamp_edits, allow_preamp_relays=args.allow_preamp_relays,
                    legacy1176=args.legacy1176, classics=args.classics, live_inserts=args.live_inserts)
-    if args.remove and any(options.values()):
+    if args.remove and (any(options.values()) or args.live_lanes is not None):
         parser.error("authorization flags are installation options")
     if args.remove == bool(args.firmware_dir):
         parser.error("specify either --firmware-dir or --remove")
+    options["live_lanes"] = args.live_lanes or 1
     os.umask(0o077)
     if args.stage:
         need(os.geteuid() != 0, "use --stage unprivileged")

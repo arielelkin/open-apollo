@@ -4787,10 +4787,13 @@ bool ua_mkii_layout_ready(struct ua_device *ua, bool bench_input)
 		dev_dbg(&ua->pdev->dev, "MkII PCM: layout or strip state not ready\n");
 		return false;
 	}
-	/* Virtual 1 and both monitor returns must remain observable. */
+	/* Each enabled Virtual lane and both MON returns must remain observable. */
 	if (ua->host->mkii_virtual &&
 	    (!ua_mkii_virtual_panel_ready(ua) || play->slot[4] != 20 || play->ch_id[4] != 0x0701 ||
 	     map->slot[4] != 18 || map->ch_id[4] != 0x0701 ||
+	     (ua->host->mkii_dual_insert &&
+	      (play->slot[5] != 21 || play->ch_id[5] != 0x0702 ||
+	       map->slot[5] != 19 || map->ch_id[5] != 0x0702)) ||
 	     map->slot[2] != 26 || map->ch_id[2] != 0x0901 ||
 	     map->slot[3] != 27 || map->ch_id[3] != 0x0902))
 		return false;
@@ -5220,6 +5223,7 @@ static int ua_pcm_copy_mapped(struct ua_device *ua,
 	struct ua_audio *audio = &ua->audio;
 	bool insert = ua->mkii_test && ua->host->mkii_virtual;
 	bool desktop_insert = insert && ua->host->mkii_desktop_insert;
+	bool dual = desktop_insert && ua->host->mkii_dual_insert;
 	const struct ua_chan_map *map =
 		&audio->chan_map[playback ? UA_DIR_PLAY : UA_DIR_REC];
 	unsigned int hw_ch = hw_frame_sz / UA_SAMPLE_BYTES;
@@ -5240,6 +5244,8 @@ static int ua_pcm_copy_mapped(struct ua_device *ua,
 	 * time too. No fallback to a linear or differently ordered map. */
 	if (desktop_insert && (map->slot[0] != 0 || map->slot[1] != 1 ||
 			       user_ch != map->channels || map->ch_id[4] != 0x0701))
+		return -EPIPE;
+	if (dual && (map->ch_id[5] != 0x0702 || map->slot[5] != (playback ? 21 : 19)))
 		return -EPIPE;
 	if (desktop_insert && playback &&
 	    (map->ch_id[0] != 0x0901 || map->ch_id[1] != 0x0902))
@@ -5271,6 +5277,8 @@ static int ua_pcm_copy_mapped(struct ua_device *ua,
 					hw[1] = tmp[1];
 				}
 				hw[20] = tmp[4];
+				if (dual)
+					hw[21] = tmp[5];
 				continue;
 			}
 			for (c = 0; c < n; c++)

@@ -31,7 +31,8 @@ bool packet(int fd) {
            !getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &type, &len) && type == AF_UNIX;
 }
 
-bool desktop(int card) {
+bool desktop(int card, unsigned& lanes) {
+    lanes = 1;
     namespace fs = std::filesystem;
     const auto* session = std::getenv(OA_SESSION);
 #ifdef OA_LIVE
@@ -49,7 +50,15 @@ bool desktop(int card) {
     std::error_code ec;
     std::string flag;
 #ifdef OA_LIVE
-    if (!std::getline(std::ifstream(module / "parameters/mkii_live_insert"), flag) || flag != "Y")
+    if (auto* configured = std::getenv("OA_LIVE_LANES")) {
+        if (std::strcmp(configured, "2") == 0)
+            lanes = 2;
+        else if (std::strcmp(configured, "1") != 0)
+            return false;
+    }
+    if (!std::getline(std::ifstream(module / "parameters/input_strips_virtual"), flag) ||
+        flag != (lanes == 2 ? "3" : "1") ||
+        !std::getline(std::ifstream(module / "parameters/mkii_live_insert"), flag) || flag != "Y")
         return false;
 #endif
     return fs::equivalent(link, module, ec) &&
@@ -62,25 +71,26 @@ int main(int argc, char** argv) {
         return 2;
     int card = number(argv[1]), control = number(argv[2]), ready = number(argv[3]);
     struct stat s{};
+    unsigned lanes;
     if (control < 3 || ready < 3 || control == ready || !packet(control) || !packet(ready) ||
         !packet(STDIN_FILENO) || fstat(STDOUT_FILENO, &s) || !S_ISFIFO(s.st_mode) ||
-        !desktop(card) || fcntl(STDOUT_FILENO, F_SETFL, O_NONBLOCK) < 0) {
+        !desktop(card, lanes) || fcntl(STDOUT_FILENO, F_SETFL, O_NONBLOCK) < 0) {
         std::fprintf(stderr, "Requires a managed Twin desktop insert session\n");
         return 2;
     }
     std::signal(SIGPIPE, SIG_IGN);
 #ifdef OA_LIVE
-    oa::LiveSession session(control, ready);
+    oa::LiveSession session(control, ready, lanes);
     if (!session.start(std::getenv(OA_SESSION), std::getenv("OA_LIVE_KEYS")))
         return 2;
 #else
     oa::DesktopSession session(control, ready);
 #endif
-    int code = oa_desktop_virtual_run(card, &session, [](void* ctx, const int32_t* in,
+    int code = oa_desktop_virtual_lanes(card, &session, [](void* ctx, const int32_t* in,
                                                         int32_t* mono, int32_t* monitor,
                                                         unsigned lead) {
         return static_cast<decltype(session)*>(ctx)->period(in, mono, monitor, lead);
-    });
+    }, lanes);
     session.finish(code);
     return code ? 1 : 0;
 }

@@ -27,6 +27,19 @@ Use **Bypass** to hear the untrimmed source.
 The plug-in blends into processed audio over one 256-frame block after
 the first confirmed preset arrives.
 
+With the optional `--live-lanes 2` service profile, use Virtual 1 and 2
+on separate mono tracks, including two copies of the same title.
+Each instance has independent controls and delay measurement. Replacing
+one leaves the other loaded. BX 20 is limited to the single-lane profile
+and Rev E remains offline only. A DSP fault or an isolation failure
+disables both lanes. The service can keep ordinary stereo audio running
+when the placement and hardware state are still known.
+
+In an isolated Ardour 8.4 session with simulated DSP and PCM, two tracks
+ran two LA-2A Gray instances, a Gray plus an 1176LN and two 1176LNs.
+The mixed pair reopened with its edited settings. Real-time capacity,
+channel isolation and switching while audio runs still need Twin testing.
+
 For a real-time export wait for **DSP connected** and **Synced**, and
 keep both throughout the pass. A waiting instance can print dry audio.
 A failure before the first wet return leaves the delayed dry signal.

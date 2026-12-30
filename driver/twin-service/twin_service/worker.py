@@ -125,6 +125,8 @@ class Device:
         insert = self.insert is not None
         live_inserts = bool(insert and self.insert.dynamic)
         if live_inserts:
+            need(authorized(ROOT / "desktop-live-2", "dual insert", module_digest)
+                 == (self.insert.lanes == 2), "changed live lane count")
             need(authorized(ROOT / "desktop-1176", "desktop insert", module_digest),
                  "missing base insert installation")
         if insert:
@@ -134,11 +136,13 @@ class Device:
                                                  allow_preamp_edits=allow_edits,
                                                  allow_preamp_relays=allow_relays, insert=insert,
                                                  classics=bool(insert and self.insert.code),
-                                                 live_inserts=live_inserts)
+                                                 live_inserts=live_inserts,
+                                                 live_lanes=self.insert.lanes if live_inserts else 1)
         params = parameters(self.dev.name, mic_gain=gain, preamp_edits=edits,
                             preamp_relays=allow_relays, insert=insert)
         if live_inserts:
-            params = dict(params, mkii_live_insert="Y", mkii_classic=0)
+            params = dict(params, mkii_live_insert="Y", mkii_classic=0,
+                          input_strips_virtual=(1 << self.insert.lanes) - 1)
         elif insert and self.insert.code:
             params = dict(params, mkii_classic=self.insert.code, mkii_insert_render_id=self.insert.render_id)
         return dependencies, params, module_digest if allow_relays else None
@@ -343,6 +347,8 @@ class Device:
         self.insert.idle_refs(self.raw_id)
         need(authorized(ROOT / "desktop-live", "live inserts", self.relay_module_digest),
              "live insert permission removed")
+        need(authorized(ROOT / "desktop-live-2", "dual insert", self.relay_module_digest)
+             == (self.insert.lanes == 2), "changed live lane count")
         try:
             self.active_seat()
         except (OSError, RuntimeError, UnicodeError):
@@ -415,7 +421,8 @@ class Device:
         started = validation.idle_periods((self.proc / "period_irq").read_text(), pristine=parked)
         need(shutdown or not started, "unexpected earlier transport")
         validation.control_count(mixer, started=started)
-        validation.desktop_layout((self.proc / "io_map").read_text(), insert=self.insert is not None)
+        validation.desktop_layout((self.proc / "io_map").read_text(), insert=self.insert is not None,
+                                  lanes=self.insert.lanes if self.insert else 1)
         if shutdown:
             need(live != stopped, "invalid shutdown phase")
         else:
@@ -471,8 +478,7 @@ class Device:
         validation.idle_panel(mixer, True)
         validation.healthy_transport((self.proc / "clock").read_text(),
                                      (self.proc / "dsp_state").read_text())
-        if self.insert.host is not None:
-            self.insert.host.destroy(transported=started)
+        self.insert.retire(started)
         self.insert.close()
 
     def gate(self, command):
@@ -596,7 +602,11 @@ class Device:
             key = op.removeprefix("prepare-")
             need(authorized(ROOT / ("desktop-" + key), "desktop insert"), "insert not installed")
             from .insert import InsertLease, LiveInsertLease
-            self.insert = LiveInsertLease() if key == "live" else InsertLease(key)
+            if key == "live":
+                dual = authorized(ROOT / "desktop-live-2", "dual insert")
+                self.insert = LiveInsertLease(lanes=2 if dual else 1)
+            else:
+                self.insert = InsertLease(key)
             op = "prepare"
         if self.phase == "revoke" and self.insert:
             if op == "abort":

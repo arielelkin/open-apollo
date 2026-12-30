@@ -43,6 +43,8 @@ controls attempted {count} published {count} verified {count} busy 0 invalid 0
 class TestService(unittest.TestCase):
     def test_live_ping_only_accepts_a_short_key(self):
         for reply, key in ((b"active 1176\n", "1176"), (b"active gray\n", "gray"),
+                           (b"active 1176,gray\n", "1176,gray"), (b"active 1176,1176\n", "1176,1176"),
+                           (b"active gray,,1176\n", "invalid"), (b"active gray,gray,1176\n", "invalid"),
                            (b"ok ping\n", None), (b"inactive ping\n", False),
                            (b"active ../gray\n", "invalid")):
             with self.subTest(reply=reply), patch.object(twin.socket, "socket") as sock:
@@ -492,6 +494,7 @@ elapsed_hrtimer_play {self.generation}
             self.assertEqual(self.commands[0], "prepare-live")
             env = twin.sp.Popen.call_args.kwargs["env"]
             self.assertEqual(env["OA_LIVE_KEYS"], "1176,gray")
+            self.assertEqual(env["OA_LIVE_LANES"], "1")
             self.assertEqual(env["OA_INSERT_KEY"], "live")
             self.assertEqual(list(self.root.glob("live.active")), [])
             original = [p.stat().st_ino for p in markers]
@@ -554,6 +557,23 @@ elapsed_hrtimer_play {self.generation}
             self.assertEqual(self.commands[0], "prepare")
             self.assertEqual(audio.daw_status, dict(daw="gray", active=False, unavailable=True))
 
+    def test_dual_session_follows_both_instances_without_republishing(self):
+        self.provision_live()
+        (twin.profile.ROOT / "desktop-live-2").touch()
+        (twin.profile.ROOT / "desktop-bx20").touch()
+        with patch.object(twin, "installed_bundle", return_value=True), self.session() as audio:
+            env = twin.sp.Popen.call_args.kwargs["env"]
+            self.assertEqual(env["OA_LIVE_LANES"], "2")
+            self.assertEqual(env["OA_LIVE_KEYS"], "1176,gray")
+            self.assertEqual(twin.validation.desktop_layout.call_args.kwargs, dict(insert=True, lanes=2))
+            self.assertFalse((self.root / "bx20.active").exists())
+            keys = ("1176", "1176,1176", "1176", "gray,1176", "gray")
+            with patch.object(audio, "request", side_effect=keys):
+                for title in keys:
+                    self.advance(3.1)
+                    audio.check()
+                    self.assertEqual(audio.daw_status, dict(daw=title, active=True, unavailable=False))
+
     def test_named_owner_uses_only_its_session(self):
         session = panel_audio.Supervisor(self.root, Mock(), unity=True, desktop=Mock())
         session.launch = Mock()
@@ -582,6 +602,12 @@ elapsed_hrtimer_play {self.generation}
                     panel_audio.insert_connection(7, lease)
             # Emulate the inherited root-owned lifecycle socket only.
             fd = peer.detach()
+            for lanes in ("0", "2", "3"):
+                with patch.dict(os.environ, OA_LIVE_LANES=lanes), \
+                        self.assertRaisesRegex(ValueError, "invalid live DAW lane"):
+                    panel_audio.insert_connection(7, lease)
+            os.environ["OA_LIVE_LANES"] = "2"
+            os.environ["OA_LIVE_KEYS"] = "1176,gray"
             with patch.object(panel_audio.struct, "unpack", return_value=(999, 0, 0)):
                 binding = panel_audio.insert_connection(7, lease)
             session = panel_audio.Supervisor(self.root, Mock(), unity=True, desktop=Mock())
@@ -592,7 +618,8 @@ elapsed_hrtimer_play {self.generation}
             launch = session.launch.call_args
             self.assertEqual(launch.args[0].name, "oa-live-desktop")
             self.assertEqual(launch.kwargs["env"]["OPEN_APOLLO_LIVE_SESSION"], name)
-            self.assertEqual(launch.kwargs["env"]["OA_LIVE_KEYS"], names)
+            self.assertEqual(launch.kwargs["env"]["OA_LIVE_KEYS"], "1176,gray")
+            self.assertEqual(launch.kwargs["env"]["OA_LIVE_LANES"], "2")
             self.assertNotIn("OA_INSERT_CONTROL", launch.kwargs["env"])
             self.assertEqual(launch.kwargs["pass_fds"][0], fd)
             self.assertIs(session.players["c"], session.players["p"])

@@ -580,6 +580,7 @@ class Supervisor:
             env[f"OPEN_APOLLO_{key.upper()}_SESSION"] = name
             if key == "live":
                 env["OA_LIVE_KEYS"] = os.environ["OA_LIVE_KEYS"]
+                env["OA_LIVE_LANES"] = os.environ.get("OA_LIVE_LANES", "1")
             try:
                 with worker, control:
                     fds = (control.fileno(), worker.fileno())
@@ -702,6 +703,8 @@ def insert_connection(card, lease):
         key = os.environ.get("OA_INSERT_KEY")
         if key == "live":
             keys = os.environ.get("OA_LIVE_KEYS", "").split(",")
+            lanes = os.environ.get("OA_LIVE_LANES", "1")
+            require(lanes == "1" or (lanes == "2" and "bx20" not in keys), "invalid live DAW lane setup")
             require(len(keys) == len(set(keys)) and "1176" in keys and
                     set(keys) <= {"1176", *classic_keys()}, "invalid live DAW titles")
         else:

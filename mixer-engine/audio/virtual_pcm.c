@@ -39,12 +39,12 @@ static bool raw_pcm(snd_pcm_t *pcm, int card)
 }
 
 static int run(const char *device, void *ctx, int (*cycle)(void *, const int32_t *, int32_t *),
-               int card, oa_desktop_cycle *desktop)
+               int card, oa_desktop_cycle *desktop, unsigned lanes)
 {
     const int flags = SND_PCM_NONBLOCK | SND_PCM_NO_AUTO_RESAMPLE | SND_PCM_NO_AUTO_CHANNELS |
                       SND_PCM_NO_AUTO_FORMAT | SND_PCM_NO_SOFTVOL;
     int32_t out[DESKTOP_FRAMES * OUTPUTS] = {0};
-    int32_t in[DESKTOP_FRAMES * INPUTS], send[DESKTOP_FRAMES];
+    int32_t in[DESKTOP_FRAMES * INPUTS], send[2 * DESKTOP_FRAMES];
     const char *stage = NULL;
     snd_pcm_t *play, *rec;
     bool play_ready = false, rec_ready = false, cleanup_failed = false;
@@ -107,8 +107,11 @@ static int run(const char *device, void *ctx, int (*cycle)(void *, const int32_t
                 err = err == 1 ? 0 : -EPROTO;
             break;
         }
-        for (unsigned i = 0; i < DESKTOP_FRAMES; i++)
-            out[i * OUTPUTS + VIRTUAL_ONE] = send[i];
+        /* Only the private planar sends may reach the validated Virtual
+         * slots, never monitor packet data or a caller-provided index. */
+        for (unsigned lane = 0; lane < lanes; lane++)
+            for (unsigned i = 0; i < DESKTOP_FRAMES; i++)
+                out[i * OUTPUTS + VIRTUAL_ONE + lane] = send[lane * DESKTOP_FRAMES + i];
         if ((err = check_lead(play, DESKTOP_FRAMES)) < 0 ||
             (err = oa_pcm_block(play, false, out, DESKTOP_FRAMES, &stage)) < 0)
             break;
@@ -131,12 +134,17 @@ int oa_virtual_run(const char *device, void *ctx,
 {
     if (!hw_device(device) || !cycle)
         return -EINVAL;
-    return run(device, ctx, cycle, -1, NULL);
+    return run(device, ctx, cycle, -1, NULL, 1);
 }
 
 int oa_desktop_virtual_run(int card, void *ctx, oa_desktop_cycle *cycle)
 {
-    if (card < 0 || !cycle)
+    return oa_desktop_virtual_lanes(card, ctx, cycle, 1);
+}
+
+int oa_desktop_virtual_lanes(int card, void *ctx, oa_desktop_cycle *cycle, unsigned lanes)
+{
+    if (card < 0 || !cycle || (lanes != 1 && lanes != 2))
         return -EINVAL;
-    return run(NULL, ctx, NULL, card, cycle);
+    return run(NULL, ctx, NULL, card, cycle, lanes);
 }

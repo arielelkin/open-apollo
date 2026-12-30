@@ -131,7 +131,12 @@ impl Desktop {
         static CLASSICS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
             serde_json::from_str(include_str!("../../../../vst3/classics.json")).unwrap()
         });
-        match self.status["daw"].as_str()? {
+        let selection = self.status["daw"].as_str()?;
+        if let Some((a, b)) = selection.split_once(',') {
+            let known = |key: &str| key == "1176" || CLASSICS.get(key).is_some();
+            return (self.phase() == "ready" && known(a) && known(b)).then_some("2 DAW inserts");
+        }
+        match selection {
             "off" if self.phase() == "absent" => Some("Tracking only"),
             "live" => Some("DAW plug-ins"),
             "1176" => Some("1176LN Legacy"),
@@ -257,6 +262,12 @@ mod tests {
         d.status = json!({"phase":"ready", "daw":"gray", "active":true});
         assert_eq!(d.daw_title(), Some("Teletronix LA-2A Gray"));
         assert!(d.daw_active());
+        for pair in ["1176,1176", "gray,1176"] {
+            d.status["daw"] = json!(pair);
+            assert_eq!(d.daw_title(), Some("2 DAW inserts"));
+        }
+        d.status["daw"] = json!("gray,unsupported");
+        assert_eq!(d.daw_title(), None);
         d.status["unavailable"] = json!(true);
         assert!(d.daw_unavailable() && !d.daw_active());
         d.status = json!({"phase":"ready", "daw":"silver", "active":false});

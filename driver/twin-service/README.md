@@ -258,7 +258,7 @@ uncertain DSP write is terminal and must never be repeated.
 
 This **opt-in, offline-tested** mode targets the Twin MkII DUO at native
 48 kHz. It keeps both dry inputs and stereo playback on the same duplex
-transport. One effect at a time can use the mono Virtual 1 lane. Continuous
+transport. By default one effect uses the mono Virtual 1 lane. Continuous
 audio during changes still requires supervised hardware validation.
 
 Build `oa-live-desktop` alongside the existing VST3 and helper targets in
@@ -271,11 +271,26 @@ preference stays off. Enable DAW inserts while disconnected, then choose
 the VST3 in the DAW. Remove the active instance to free the lane for the
 next one. Bypass leaves the instance loaded.
 
+For **two simultaneous mono instances**, add `--live-lanes 2` alongside
+`--live-inserts`. This option requires driver metadata
+`mkii_live_lanes=2` and binds the extra `desktop-live-2` permission to the
+same module. It reserves both Virtual 1 and Virtual 2 on DSP 1, each
+with its own control socket. It excludes BX 20. Both instances can use
+the same licensed title. The second instance still requires fresh
+authorization. Shared effect modules upload once and release on the last
+reference. A zero-release retirement still requires a confirmed fence.
+Dual routing, DSP load and switch behavior need hardware validation.
+
 Console requests `prepare-live`. The service opens one private raw
 descriptor before PCM starts and passes a lifecycle socket to the audio
 worker at `grant`. After `revoke` and `activate`, the worker may send
 12-byte packets containing three native-endian unsigned 32-bit integers.
-The fields are operation, sequence and class code. A reply sets bit 31
+The fields are operation, sequence and class word. The upper 16 bits
+of the class word contain the zero-based lane index and the lower 16
+contain the title code. Both lanes share one increasing LOAD sequence.
+ACTIVATE and RELEASE repeat the sequence and class word for that lane.
+When both are active, `ping` lists the keys in lane order, for example
+`active 1176,gray`. A reply to a lifecycle packet sets bit 31
 of the operation, echoes the sequence and replaces the code with the
 result. Result 0 confirms success, 1 declines a LOAD before CREATE, and
 2 disables the insert. A lost reply never permits a retry. The service
@@ -339,7 +354,7 @@ accepts arguments. A rejected request closes the connection.
    after the DSPs settle. The worker requires idle streams, confirmed
    controls, healthy transport
    and completion of two stops and five releases before unloading. With
-   Virtual 1 enabled, three strips stop and effect releases are counted
+   one or two Virtual lanes enabled, three or four strips stop and effect releases are counted
    in addition to the five shared modules.
 5. On physical loss after revocation, close all handles and use `detach`
    alone. The worker requires matching registration and surprise removal

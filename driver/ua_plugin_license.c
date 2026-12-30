@@ -138,7 +138,9 @@ int ua_plugin_board_query(struct ua_device *ua, u32 *words, u32 *date,
 	/* A developer profile consumes its one CREATE attempt even on denial. */
 	if ((h->mkii_classic && (h->admitted || h->refused)) ||
 	    (inventory && !ua_mkii_inventory_ready(ua, false)) ||
-	    (h->mkii_insert_id && (h->n_instances || !ua_mkii_insert_ready(ua, h->mkii_live_insert, false)))) {
+	    (h->mkii_insert_id &&
+	     (!ua_mkii_insert_available(h) ||
+	      !ua_mkii_insert_ready(ua, h->mkii_live_insert, false)))) {
 		mutex_unlock(&ua->lock);
 		ua_xact_discard(ua, x);
 		return -EBUSY;

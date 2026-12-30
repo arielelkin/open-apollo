@@ -65,7 +65,9 @@ def test_desktop(tmp_path):
 
 
 def test_desktop_insert(tmp_path):
-    subprocess.run([build_desktop(tmp_path), 'insert'], check=True, timeout=10)
+    exe = build_desktop(tmp_path)
+    for mode in ('insert', 'dual'):
+        subprocess.run([exe, mode], check=True, timeout=10)
 
 
 def test_abandoned_prefill():

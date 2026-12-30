@@ -2,23 +2,31 @@
 #pragma once
 #include "desktop_session.h"
 #include "live_broker.h"
+#include <memory>
 
 namespace oa {
 
 // Reuse the desktop bridge, the calibrated mono Route and the existing
 // preset/meter protocol. The broker owns all connection setup and teardown.
 class LiveSession : private DesktopBridge {
-    LiveSlot slot;
+    const unsigned lanes;
+    // Probe capture storage belongs to the session, allocated before
+    // opening either PCM. Each callback uses only its lane's route state.
+    std::unique_ptr<LiveSlot[]> slots;
     LiveBroker broker;
     const int service;
     bool announced = false;
-    WetReturn wet;
-    unsigned frame = 0;
-    std::optional<Route> route;
-    ControlPort control;
-    LiveSlot::Phase previous = LiveSlot::idle;
+    struct Lane {
+        WetReturn wet;
+        unsigned frame = 0;
+        std::optional<Route> route;
+        ControlPort control;
+        LiveSlot::Phase previous = LiveSlot::idle;
+    } paths[2];
 
-    void exchange(const int32_t* capture, int32_t* mono) {
+    void exchange(unsigned lane, const int32_t* capture, int32_t* mono) {
+        auto& slot = slots[lane];
+        auto& [wet, frame, route, control, previous] = paths[lane];
         const auto phase = slot.phase.load();
         const bool begin = phase != previous;
         previous = phase;
@@ -57,7 +65,7 @@ class LiveSession : private DesktopBridge {
             return;
         Samples in{}, out{};
         for (unsigned i = 0; i < quantum; ++i)
-            in[i] = floating(capture[i * INPUTS + 4]);
+            in[i] = floating(capture[i * INPUTS + 4 + lane]);
         if (phase == LiveSlot::play) {
             if (begin) {
                 route.emplace(slot.lag, !slot.title->spring);
@@ -69,7 +77,8 @@ class LiveSession : private DesktopBridge {
             route->cycle(*slot.client, in, out);
             if (slot.phase.load() != phase)
                 return;
-            if (!control.tick(slot.client, slot.sequence, route->playing(), route->target())) {
+            if (!control.tick(slot.client, slot.sequence, route->playing(), route->target(),
+                              broker.peerBusy(lane))) {
                 slot.complete(phase, LiveSlot::failed);
                 return;
             }
@@ -85,11 +94,12 @@ class LiveSession : private DesktopBridge {
             wet.reset();
         }
         if (phase == LiveSlot::drain && control.outstanding() &&
-            !control.tick(nullptr, 0, 0, {})) {
+            !control.tick(nullptr, 0, 0, {}, broker.peerBusy(lane))) {
             slot.complete(phase, LiveSlot::failed);
             return;
         }
-        wet.waiting += quantum;
+        if (!control.outstanding() || !broker.peerBusy(lane))
+            wet.waiting += quantum;
         const bool settled = wet.observe(in);
         if (!control.outstanding() && (slot.title->spring ? settled : !wet.skip)) {
             route.reset();
@@ -102,16 +112,22 @@ class LiveSession : private DesktopBridge {
     }
 
 public:
-    LiveSession(int controlFd, int readyFd) : DesktopBridge(readyFd), broker(controlFd, slot), service(controlFd) {}
+    LiveSession(int controlFd, int readyFd, unsigned count = 1)
+        : DesktopBridge(readyFd), lanes(count == 1 || count == 2 ? count : 0),
+          slots(std::make_unique<LiveSlot[]>(lanes)), broker(controlFd, slots.get(), lanes),
+          service(controlFd) {}
     bool start(const char* session, const char* keys) { return broker.start(session, keys); }
 
     int period(const int32_t* capture, int32_t* mono, int32_t* monitor, unsigned lead) {
         if (int status = bridge(capture, monitor, lead))
             return status;
-        std::fill_n(mono, quantum, 0);
+        std::fill_n(mono, lanes * quantum, 0);
         ++completed;
         if (!announced) {
-            if (slot.phase.load() == LiveSlot::cold) {
+            for (unsigned lane = 0; lane < lanes; ++lane) {
+                auto& slot = slots[lane];
+                if (slot.phase.load() != LiveSlot::cold)
+                    continue;
                 for (unsigned i = 0; i < quantum; ++i) {
                     const auto* sample = capture + i * INPUTS;
                     if (monitor[i * OUTPUTS] || monitor[i * OUTPUTS + 1] ||
@@ -121,14 +137,17 @@ public:
                     }
                 }
             }
-            char result = slot.startup.load();
+            char result = broker.readiness();
             if (result) {
                 if (send(ready, &result, 1, MSG_DONTWAIT | MSG_NOSIGNAL) != 1)
                     return -EPIPE;
                 announced = true;
             }
         }
-        exchange(capture, mono);
+        for (unsigned i = 0; i < lanes && !broker.failed(); ++i)
+            exchange(i, capture, mono + quantum * i);
+        if (broker.failed())
+            std::fill_n(mono, lanes * quantum, 0);
         return 0;
     }
     void finish(int code) {

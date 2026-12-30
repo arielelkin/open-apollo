@@ -258,7 +258,7 @@ class Session(Offline):
             "parm": "\n".join(sorted(self.module_params)),
             "depends": ",".join(self.dependencies),
             "mkii_relay_profile": self.relay_profile,
-            "mkii_desktop_insert": "1", "mkii_live_insert": "1",
+            "mkii_desktop_insert": "1", "mkii_live_insert": "1", "mkii_live_lanes": "2",
         }[field]
 
     def command(self, program, *args):
@@ -304,6 +304,21 @@ class Session(Offline):
         marker.chmod(0o600)
         with self.assertRaisesRegex(RuntimeError, "invalid desktop insert"):
             self.device.live_title("gray")
+
+    def test_second_lane_permission_must_match_through_load(self):
+        self.module_params.update(profile.INSERT, ("mkii_classic", "mkii_live_insert"))
+        self.relay_profile = "1"
+        for name in ("desktop-1176", "preamp-relays", "desktop-live", "desktop-live-2"):
+            marker = worker.ROOT / name
+            marker.write_text(worker.digest(worker.MODULE))
+            marker.chmod(0o600)
+        self.device.request("prepare-live")
+        self.assertEqual(self.device.params["input_strips_virtual"], 3)
+        self.assertEqual(self.device.insert.lanes, 2)
+        marker.unlink()
+        with self.assertRaisesRegex(RuntimeError, "changed live lane count"):
+            self.device.request("load")
+        self.assertFalse(worker.MOD.exists())
 
     def test_load_rechecks_target_before_insmod(self):
         def replace_before_load(program, *args):
@@ -810,8 +825,8 @@ class Removal(Offline):
         self.check_insert_owner_loss(lease, ())
 
     def test_live_insert_owner_loss_disconnects_before_removal(self):
-        lease = insert.LiveInsertLease()
-        self.check_insert_owner_loss(lease, (lease,))
+        lease = insert.LiveInsertLease(lanes=2)
+        self.check_insert_owner_loss(lease, lease.slots)
 
     def test_owner_eof_waits_for_disappearance_before_exact_detach(self):
         self.device.proc.mkdir()
@@ -965,9 +980,9 @@ class LiveInserts(Offline):
         self.owner.request("activate")
         self.hosts = []
 
-        def host(fd, bundle, *, streaming):
+        def host(fd, bundle, *, streaming, lane=0, peers=None):
             self.assertTrue(streaming)
-            result = Mock(code=bundle.code, key=bundle.key, bound=False, queries=0, inserts=0,
+            result = Mock(lane=lane, peers=peers, code=bundle.code, key=bundle.key, bound=False, queries=0, inserts=0,
                           handle=len(self.hosts)+1, polls=0, edits=0, render_id=2130,
                           uploads=10, fills=14, tx=59, writes=28)
 
@@ -1007,6 +1022,87 @@ class LiveInserts(Offline):
         if fds:
             return self.use(socket.socket(fileno=fds[0]))
 
+    def dual(self):
+        old = self.lease
+        self.lease = self.owner.insert = insert.LiveInsertLease(lanes=2)
+        self.lease.device = self.owner
+        self.lease.port, old.port = old.port, None
+        self.addCleanup(self.lease.close)
+        self.owner.request("activate")
+        self.profiles["1176"] = SimpleNamespace(code=0, key="1176", allowed=True,
+                                                modules=dict.fromkeys(("a", "b", "c")))
+        self.bundle.modules = dict.fromkeys("cdefghijkl")
+        self.lease.load_bundle = Mock(side_effect=self.profiles.__getitem__)
+
+    def test_duplicate_modules_and_peer_replacement(self):
+        self.dual()
+        left = self.exchange(insert.LOAD, 1, code=0)
+        self.exchange(insert.ACTIVATE, 1, code=0)
+        right = self.exchange(insert.LOAD, 2, code=65536)
+        self.exchange(insert.ACTIVATE, 2, code=65536)
+        self.assertEqual(self.lease.active_key(), "1176,1176")
+        self.assertEqual([h.peers() for h in self.hosts], [1, 1])
+        self.exchange(insert.RELEASE, 1, code=0)
+        self.assertEqual(left.recv(1), b"")
+        self.assertEqual(self.lease.counts().releases(), 0)
+        self.assertEqual(self.hosts[-1].peers(), 0)
+        self.exchange(insert.LOAD, 3)
+        self.exchange(insert.ACTIVATE, 3)
+        self.assertEqual(self.lease.active_key(), "gray,1176")
+        self.exchange(insert.RELEASE, 2, code=65536)
+        self.assertEqual(right.recv(1), b"")
+        self.assertEqual(self.lease.counts().releases(), 2)
+        self.assertEqual(self.lease.active_key(), "gray")
+        self.exchange(insert.RELEASE, 3)
+        counts = self.lease.counts()
+        self.assertEqual(counts.sent(0, True, False), (6, 0, 0, 0, 0, 0, 0))
+        self.assertEqual(counts.sent(1, True, False), (276, 17, 70, 7, 192, 0, 12))
+        self.assertEqual(counts.sent(1, False, True), (277, 17, 70, 7, 192, 4, 17))
+        self.assertIn("DSP 1 teardown consumed: 0 stops, 0 releases since probe", counts.dual_events())
+        self.assertEqual(counts.marker(), "plug-in host: instance 3 retired on DSP input 24")
+
+    def test_dual_rejects_pending_peer_load_wrong_lane_and_spring(self):
+        self.dual()
+        self.exchange(insert.LOAD, 1, code=65536+9, status=1)
+        self.assertFalse(self.hosts)
+        self.exchange(insert.LOAD, 2, code=65536+2)
+        self.exchange(insert.LOAD, 3, status=2)
+        self.exchange(insert.ACTIVATE, 2, status=2)
+        self.exchange(insert.RELEASE, 2, status=2)
+        self.hosts[-1].live.assert_not_called()
+        self.hosts[-1].destroy.assert_not_called()
+        self.assertEqual(len(self.hosts), 1)
+
+    def test_dual_control_fairness_and_stopped_retirement(self):
+        self.dual()
+        a = self.exchange(insert.LOAD, 1)
+        self.exchange(insert.ACTIVATE, 1)
+        b = self.exchange(insert.LOAD, 2, code=65536)
+        self.exchange(insert.ACTIVATE, 2, code=65536)
+        order = []
+        supervisor, remote = socket.socketpair()
+
+        def service(slot):
+            order.append(slot.control.recv(1))
+            if len(order) == 2:
+                remote.send(b"q")
+
+        for slot in self.lease.slots:
+            slot.host.service.side_effect = lambda s=slot: service(s)
+        a.send(b"a")
+        a.send(b"c")
+        b.send(b"b")
+        with supervisor, remote:
+            self.lease.wait(supervisor)
+        self.assertEqual(order, [b"a", b"b"])
+        self.lease.quiesce()
+        self.lease.retire(True)
+        self.assertEqual([entry.sequence for entry in self.lease.history], [2, 1])
+        self.assertEqual(self.lease.counts().releases(), 12)
+        for h in self.hosts:
+            h.destroy.assert_called_once_with(transported=True)
+            h.invalidate.assert_called_once()
+
     def test_denial_release_before_activation_and_repeat_load(self):
         self.owner.live_title.return_value = False
         self.exchange(insert.LOAD, 1, status=1)
@@ -1024,7 +1120,7 @@ class LiveInserts(Offline):
         self.assertEqual(old.recv(1), b"")
         active = self.exchange(insert.LOAD, 4)
         self.exchange(insert.ACTIVATE, 4)
-        self.hosts[-1].live.assert_called_once_with(self.lease.control)
+        self.hosts[-1].live.assert_called_once_with(self.lease.slots[0].control)
         active.close()
         self.exchange(insert.RELEASE, 4)
         self.assertEqual(self.lease.counts().sent(0, True, False), (5, 0, 0, 0, 0, 0, 0))
@@ -1103,7 +1199,7 @@ class LiveInserts(Offline):
     def test_spring_reply_only_after_quiet(self):
         port = self.spring()
         port.send(b"Q")
-        self.lease.wet_reply([self.lease.control])
+        self.lease.wet_reply([self.lease.slots[0].control])
         self.assertEqual(self.peer.recv(13), insert.FRAME.pack(insert.ACTIVATE | insert.REPLY, 1, 0))
         self.assertEqual(self.lease.active_key(), "bx20")
 
@@ -1115,7 +1211,7 @@ class LiveInserts(Offline):
         self.assertTrue(self.lease.inactive())
         self.assertFalse(self.lease.failed)
         self.assertIsNone(self.lease.wet_deadline)
-        self.assertTrue(self.lease.host.bound)
+        self.assertTrue(self.lease.slots[0].host.bound)
         self.hosts[-1].destroy.assert_not_called()
 
     def test_quiesce_retains_host_until_final_stopped_release(self):
@@ -1146,7 +1242,7 @@ class LiveInserts(Offline):
         self.stage.side_effect = insert.StageUnavailable("unavailable")
         self.exchange(insert.LOAD, 2, status=1)
         self.hosts[-1].start.assert_not_called()
-        self.assertIsNone(self.lease.host)
+        self.assertIsNone(self.lease.slots[0].host)
         self.stage.side_effect = None
         self.exchange(insert.LOAD, 3)
         self.exchange(insert.RELEASE, 3)
@@ -1182,26 +1278,26 @@ class LiveInserts(Offline):
 
     def test_lost_load_reply_preserves_stopped_retirement(self):
         self.lost_reply(insert.LOAD)
-        self.assertIs(self.lease.host, self.hosts[-1])
-        self.lease.host.destroy.assert_not_called()
+        self.assertIs(self.lease.slots[0].host, self.hosts[-1])
+        self.lease.slots[0].host.destroy.assert_not_called()
 
     def test_lost_activate_reply_preserves_stopped_retirement(self):
         self.exchange(insert.LOAD, 1)
         self.lost_reply(insert.ACTIVATE)
-        self.assertTrue(self.lease.host.bound)
-        self.lease.host.destroy.assert_not_called()
+        self.assertTrue(self.lease.slots[0].host.bound)
+        self.lease.slots[0].host.destroy.assert_not_called()
 
     def test_lost_release_reply_preserves_confirmed_retirement(self):
         self.exchange(insert.LOAD, 1)
         self.lost_reply(insert.RELEASE)
-        self.assertIsNone(self.lease.host)
+        self.assertIsNone(self.lease.slots[0].host)
         self.hosts[-1].destroy.assert_called_once_with(running=True)
         self.assertEqual(self.lease.counts().releases(), 10)
 
     def test_spring_lost_control_peer_after_wet_restore(self):
         port = self.spring()
         port.close()
-        self.lease.wet_reply([self.lease.control])
+        self.lease.wet_reply([self.lease.slots[0].control])
         self.assertTrue(self.lease.inactive())
         self.assertFalse(self.lease.failed)
-        self.assertTrue(self.lease.host.bound)
+        self.assertTrue(self.lease.slots[0].host.bound)

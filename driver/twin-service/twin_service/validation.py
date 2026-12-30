@@ -40,7 +40,7 @@ class Charge(NamedTuple):
 
 
 class Insert(NamedTuple):
-    """Completed operations of the single licensed Virtual 1 instance."""
+    """One insert attempt and optional history for this desktop session."""
     queries: int = 0
     inserts: int = 0
     bound: bool = False
@@ -50,15 +50,52 @@ class Insert(NamedTuple):
     handle: int | None = None
     sequence: int = 0
     key: str = ""
+    lanes: int = 1
+    lane: int = 0
+    shared_uploads: int = 0
+    shared_releases: int = 0
+    events: tuple = ()
     previous: tuple = ()  # Immutable snapshots of retired generations and clean denials.
 
     def attempts(self):
         return (*self.previous, self)
 
     def releases(self):
-        return sum(item.usage().modules for item in self.attempts() if item.inserts)
+        return sum(item.usage().modules - item.shared_releases for item in self.attempts() if item.inserts)
+
+    def dual_events(self):
+        # Reconstruct the interleaved timeline independently of retirement order.
+        items = {item.sequence: item for item in self.attempts() if item.queries == 2}
+        active, seen, releases = {}, set(), 0
+        last_load = 0
+        lines = []
+        for seq, placed in self.events:
+            need(seq in items, "unknown dual insert sequence")
+            item = items[seq]
+            handle, lane = item.handle, item.lane
+            if placed:
+                need(seq > last_load and handle and handle not in seen and lane in (0, 1)
+                     and lane not in active, "duplicate dual placement")
+                last_load = seq
+                seen.add(handle)
+                active[lane] = seq
+                lines += [f"plug-in host: plug-in {item.usage().render_id:#x} instance {handle} "
+                          "placed on DSP 1 (not routed)",
+                          f"plug-in host: instance {handle} started on its DSP input"]
+            else:
+                need(active.pop(lane, None) == seq and item.inserts, "stale dual retirement")
+                releases += item.usage().modules - item.shared_releases
+                lines += [release_receipt(releases),
+                          f"plug-in host: instance {handle} retired on DSP input {24 + lane}"]
+        need(len(seen) == len(items) and releases == self.releases()
+             and set(active.values()) == {s for s, i in items.items() if not i.inserts},
+             "incomplete dual history")
+        return lines
 
     def marker(self):
+        if self.lanes == 2:
+            lines = self.dual_events()
+            return lines[-1] if lines else "registered as "
         for item in reversed(self.attempts()):
             if item.inserts:
                 return insert_receipt(self)
@@ -79,25 +116,25 @@ class Insert(NamedTuple):
             return sum(item.queries for item in self.attempts()), 0, 0, 0, 0, 0, 0
         if not (live or stopped):
             return (0,) * 7
-        # Five shared modules, two analog strips, one Virtual strip.
-        tx, uploads, fills, specs, writes, releases = 8, 5, 26, 3, 6, 0
+        # Five shared modules, two analog strips and one or two Virtual strips.
+        strips = 2 + self.lanes
+        tx, uploads, fills, specs, writes = 5 + strips, 5, 20 + 6 * self.lanes, strips, 2 * strips
         for item in self.attempts():
             if not item.inserts:
                 continue
             effect = item.usage()
-            tx += effect.transactions
-            uploads += effect.modules
+            tx += effect.transactions - item.shared_uploads
+            uploads += effect.modules - item.shared_uploads
             fills += effect.fills
             specs += 1
-            releases += effect.modules
             writes += effect.writes
-        return tx + stopped, uploads, fills, specs, writes, 3 * stopped, releases + 5 * stopped
+        return tx + stopped, uploads, fills, specs, writes, strips * stopped, self.releases() + 5 * stopped
 
 
 def receipt(insert):
     if insert is None:
         return RECEIPT
-    return f"DSP 1 teardown consumed: 3 stops, {5 + insert.releases()} releases since probe"
+    return f"DSP 1 teardown consumed: {2 + insert.lanes} stops, {5 + insert.releases()} releases since probe"
 
 
 def insert_receipt(insert):
@@ -163,7 +200,8 @@ def verify_config(config):
         raise RuntimeError("PCI command or status unsafe")
 
 
-def check_map(text, *, insert=False):
+def check_map(text, *, insert=False, lanes=1):
+    need(lanes == 1 or (insert and lanes == 2), "unsupported lane count")
     for pattern in (
         r"io_map\s+1 \(descriptor layout(?:, auto)?\)",
         r"model\s+Apollo Twin MkII \(device type 0x92\)",
@@ -179,6 +217,9 @@ def check_map(text, *, insert=False):
     if insert:
         capture += (0x701,)
         playback += (0xa03, 0xa04, 0x701)
+        if lanes == 2:
+            capture += (0x702,)
+            playback += (0x702,)
     for direction, ids in [("record", capture), ("playback", playback)]:
         parts = text.split("\n" + direction + ": ")
         if len(parts) != 2:
@@ -208,7 +249,7 @@ def check_map(text, *, insert=False):
                 or pos >= len(slots)
                 or int(slots[pos][1], 16) != wanted
                 or sum(int(v, 16) == wanted for _, v in slots) != 1
-                or (insert and i == 4 and pos != (18 if direction == "record" else 20))
+                or (insert and i >= 4 and pos != i + (14 if direction == "record" else 16))
             ):
                 raise ValueError(f"{direction} channel {i} missing or ambiguous")
 
@@ -218,8 +259,8 @@ def require(pattern, data):
         raise RuntimeError("missing expected status " + pattern)
 
 
-def desktop_layout(text, *, insert=False):
-    check_map(text, insert=insert)
+def desktop_layout(text, *, insert=False, lanes=1):
+    check_map(text, insert=insert, lanes=lanes)
     require("^record: 16 ALSA channels, DMA frame 34 slots, S/PDIF mode$", text)
     require("^playback: 10 ALSA channels, DMA frame 46 slots, S/PDIF mode$", text)
 
@@ -356,16 +397,16 @@ def log_check(log, bdf, stopped=False, finished=False, *, upstream=(), preflight
         "unexpected recovery",
     )
     need(sum("ua_remove:" in line for line in lines) == int(finished), "unexpected remove")
-    queued = f"queued {3 if insert is not None else 2} stops and 5 releases (manual stop)"
+    queued = f"queued {2 + insert.lanes if insert is not None else 2} stops and 5 releases (manual stop)"
     consumed = receipt(insert)
     if insert is not None:
         # A fenced instance removal must precede strip retirement. Count
         # releases cumulatively since the cold probe, including the effect.
         events = [s for s in lines if "teardown" in s or "instance " in s
                   or s.startswith("input strips: queued")]
-        expected = []
+        expected = insert.dual_events() if insert.lanes == 2 else []
         releases = 0
-        for item in insert.attempts():
+        for item in insert.attempts() if insert.lanes == 1 else ():
             if item.queries != 2:
                 continue
             index = len(expected)
@@ -405,8 +446,9 @@ def state(clock, dsp, host, live, stopped=False, *, expected=NATIVE, insert=None
         require(r"^bus_enable\s+mask 0x7f enabled, known 0x00$", dsp)
         require(r"^bus_coef_cache\s+0 of 448 cells, 0 replay\(s\)$", dsp)
 
-    virtual = int(insert is not None)
+    virtual = (1 << insert.lanes) - 1 if insert is not None else 0
     if insert is not None:
+        need(insert.lanes in (1, 2), "unsupported lane count")
         queries = admitted = 0
         for item in insert.attempts():
             need(expected in (NATIVE, COLD) and item.inserts in (0, 1)
@@ -419,10 +461,13 @@ def state(clock, dsp, host, live, stopped=False, *, expected=NATIVE, insert=None
             admitted += item.inserts
         require(rf"^authorization: {queries} board queries \(0 failed\), "
                 rf"{admitted} admitted, 0 refused$", host)
-        require(rf"^bus_coef_cache\s+{6 if live or stopped else 0} of 448 cells, 0 replay\(s\)$", dsp)
+        cells = 2 * (2 + insert.lanes) if live or stopped else 0
+        require(rf"^bus_coef_cache\s+{cells} of 448 cells, 0 replay\(s\)$", dsp)
         if live:
             require(r"^  strip 2: Virtual 1 \(DSP input 24\), instance 0x9d108, live ", dsp)
-    require(rf"^plug-in host\s+plugin_host={virtual}, active, epoch {3 if stopped else 2}$", host)
+            if insert.lanes == 2:
+                require(r"^  strip 3: Virtual 2 \(DSP input 25\), instance 0x9d0e2, live ", dsp)
+    require(rf"^plug-in host\s+plugin_host={int(insert is not None)}, active, epoch {3 if stopped else 2}$", host)
     require(r"^transactions: 0 held \(0 bytes\), 0 awaiting replies, 0 leaked$", host)
     require(r"^catalog: 5 module\(s\)$", host)
     require(r"^instances: 0$", host)
@@ -459,8 +504,10 @@ def state(clock, dsp, host, live, stopped=False, *, expected=NATIVE, insert=None
         transactions(block, i, live, stopped, insert)
         if insert is not None and live:
             used = re.findall(r"^  pool [0-3]: .* used (\d+) .* allocations (\d+) holds \2$", block, re.M)
-            need(used == ([("994", "5"), ("206", "10"), ("32", "2"), ("17440", "14")]
-                          if i else [("0", "0")] * 4), "unexpected carrier allocation")
+            retained = ([("994", "5"), ("206", "10"), ("32", "2"), ("17440", "14")]
+                        if insert.lanes == 1 else
+                        [("994", "5"), ("244", "12"), ("32", "2"), ("18464", "18")])
+            need(used == (retained if i else [("0", "0")] * 4), "unexpected carrier allocation")
         if live:
             require(rf"^dsp {i}: .*rings allocated$", dsp)
             instance = ("9d1b0", "9d15c")[i] if insert is not None else "[0-9a-f]+"

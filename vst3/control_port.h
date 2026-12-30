@@ -46,7 +46,8 @@ public:
     // Called by the PCM helper, never from the VST process callback.
     // The supervisor applies at most one edit per request. While busy,
     // new host targets replace previous ones as the audio is delivered.
-    bool tick(Channel* client, uint32_t connection, uint32_t playing, const ControlPoint& demand) {
+    bool tick(Channel* client, uint32_t connection, uint32_t playing, const ControlPoint& demand,
+              bool serviceBusy = false) {
         if (fd < 0)
             return true;
         auto run = client ? client->run.load() : 0;
@@ -60,7 +61,7 @@ public:
             // owner which has stopped responding must not leave a
             // working-looking meter or accept further requests.
             if (n < 0 && (errno == EAGAIN || errno == EINTR))
-                return ++pendingPeriods * quantum < 2 * rate;
+                return serviceBusy || ++pendingPeriods * quantum < 2 * rate;
             if (n != ssize_t(sizeof(reply)) || !(sent == reply.ticket) || reply.synced > 1 ||
                 (reply.needle != noNeedle && reply.needle > needleScale))
                 return false;

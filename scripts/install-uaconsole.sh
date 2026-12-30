@@ -617,6 +617,10 @@ install_files() {
             exit 1
         fi
         for key in "${VST3_KEYS[@]}"; do
+            if [[ "$key" == bx20 && -n "$LIVE_HELPER" && -f "$SERVICE_ROOT/desktop-live-2" ]]; then
+                info "Skipping BX 20. This build uses two live lanes."
+                continue
+            fi
             if [[ "$key" == reve && -n "$LIVE_HELPER" ]]; then
                 continue  # Rev E is available for offline rehearsal only.
             fi
@@ -773,7 +777,11 @@ main() {
         echo "  Live audio requires the driver service, PyGObject, a PipeWire desktop and pactl."
         if [[ -n "$LEGACY1176" ]]; then
             if [[ -n "$LIVE_HELPER" ]]; then
-                echo "  Choose a plug-in in your DAW. One mono insert can use the Twin at a time."
+                if [[ -f "$SERVICE_ROOT/desktop-live-2" ]]; then
+                    echo "  Choose up to two simultaneous mono inserts in your DAW."
+                else
+                    echo "  Choose a plug-in in your DAW. One mono insert can use the Twin at a time."
+                fi
             else
                 echo "  1176 for DAWs defaults on with the matching service. Your saved choice takes priority."
             fi

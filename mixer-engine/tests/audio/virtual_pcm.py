@@ -79,7 +79,7 @@ def check(run, folder, fault, expected):
     print("PASS", fault or "normal", "lag", lag)
 
 
-def desktop(run, folder, spill):
+def desktop(run, folder, spill, dual=False):
     folder.mkdir()
     os.chdir(folder)
     Path("desktop-pcm").touch()
@@ -88,16 +88,20 @@ def desktop(run, folder, spill):
     leads = []
     monitor = array("i", [-(2**31), 2**31 - 1] + [0] * 8) * FRAMES
     mono = array("i", range(FRAMES))
+    other = array("i", range(-FRAMES, 0))
 
     @DESKTOP
     def cycle(ctx, capture, send, packet, lead):
-        if any(packet[:10 * FRAMES]) or any(send[:FRAMES]):
+        if any(packet[:10 * FRAMES]) or any(send[:FRAMES * (2 if dual else 1)]):
             return -errno.ENOTEMPTY
         leads.append(lead)
         ct.memmove(packet, monitor.buffer_info()[0], len(monitor) * 4)
         ct.memmove(send, mono.buffer_info()[0], len(mono) * 4)
+        if dual:
+            for i, sample in enumerate(other):
+                send[FRAMES + i] = sample
         if spill:
-            packet[10 * (FRAMES - 1) + 4] = 1  # Reject even if overwritten later.
+            packet[10 * (FRAMES - 1) + (5 if dual else 4)] = 1  # Reject even if overwritten later.
         return int(len(leads) > BLOCKS)
 
     assert run(8, None, cycle) == -errno.ENODEV and not leads
@@ -111,9 +115,12 @@ def desktop(run, folder, spill):
     wanted = array("i", [0]) * (RING * 10)
     if not spill:
         monitor[4::10] = mono
+        if dual:
+            monitor[5::10] = other
         wanted.extend(monitor * BLOCKS)
     assert playback == wanted
-    print("PASS desktop", "reject spill" if spill else "MON + Virtual 1", "lead", leads[0])
+    channels = "MON + Virtual 1/2" if dual else "MON + Virtual 1"
+    print("PASS desktop", "reject spill" if spill else channels, "lead", leads[0])
 
 
 if __name__ == "__main__":
@@ -160,3 +167,10 @@ int __wrap_snd_pcm_drop(snd_pcm_t *pcm)
         combined.argtypes = [ct.c_int, ct.c_void_p, DESKTOP]
         desktop(combined, root / "combined", False)
         desktop(combined, root / "spill", True)
+
+        lanes = ct.CDLL(str(lib)).oa_desktop_virtual_lanes
+        lanes.argtypes = [ct.c_int, ct.c_void_p, DESKTOP, ct.c_uint]
+        for n in (0, 3):
+            assert lanes(7, None, DESKTOP(lambda *args: 1), n) == -errno.EINVAL
+        for spill in (False, True):
+            desktop(lambda *args: lanes(*args, 2), root / f"dual-{spill}", spill, dual=True)

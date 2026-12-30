@@ -87,9 +87,10 @@ def insert_options():
     keys = ("1176", *classic_keys())
     options = ["off"]
     live = (profile.ROOT / "desktop-live").is_file()
+    dual = live and (profile.ROOT / "desktop-live-2").is_file()
     if (ENGINE / "vst3_1176.py").is_file():
         for key in keys:
-            if live and key == "reve":
+            if (live and key == "reve") or (dual and key == "bx20"):
                 continue
             if not (profile.ROOT / ("desktop-" + key)).is_file():
                 continue
@@ -205,14 +206,14 @@ def connection(cancelled):
                         peer.sendall(line)
                         if insert and op == "grant":
                             control = lease.enter_context(receive_control(peer))
-                        reply = stream.readline(24)
+                        reply = stream.readline(34)
                     except (BrokenPipeError, EOFError) as error:
                         # The Console pipe closing means quit. A lost
                         # service connection must take the fault path.
                         raise RuntimeError("Twin service lost at " + op) from error
                     if insert and op in ("ping", "activate") and reply == b"inactive " + line:
                         return False
-                    if insert and op == "ping" and re.fullmatch(rb"active [a-z0-9]{1,12}\n", reply):
+                    if insert and op == "ping" and re.fullmatch(rb"active [a-z0-9]{1,12}(?:,[a-z0-9]{1,12})?\n", reply):
                         return reply[7:-1].decode("ascii")
                     need(reply == b"ok " + line, "Twin service failed at " + op)
                     return control
@@ -254,6 +255,7 @@ class Twin:
         self.checked = None
         self.insert = None
         self.insert_key = "off"
+        self.insert_lanes = 1
         self.insert_titles = ()
         self.active_title = None
         self.publication = None
@@ -327,7 +329,8 @@ class Twin:
         self.nodes = (SND / f"controlC{self.card}", SND / f"pcmC{self.card}D0c", SND / f"pcmC{self.card}D0p")
         # The worker checks all three nodes and removes only its user's ACL.
         self.request("isolate")
-        validation.desktop_layout((self.proc / "io_map").read_text(), insert=self.insert is not None)
+        validation.desktop_layout((self.proc / "io_map").read_text(),
+                                  insert=self.insert is not None, lanes=self.insert_lanes)
         self.generation = decode((self.proc / "mixer_state").read_text())[0]
         time.sleep(.25)
         self.idle_panel(False)
@@ -369,6 +372,8 @@ class Twin:
             # this optional profile. The ordinary audio install is unchanged.
             self.insert_key, options = insert_options()
             if self.insert_key != "off" and self.insert_key in options:
+                if self.insert_key == "live" and (profile.ROOT / "desktop-live-2").is_file():
+                    self.insert_lanes = 2
                 self.insert_titles = (tuple(k for k in options if k not in ("live", "off"))
                                       if self.insert_key == "live" else (self.insert_key,))
                 for key in self.insert_titles:
@@ -443,6 +448,7 @@ class Twin:
                                 env.update(OA_INSERT_KEY=self.insert_key, OA_INSERT_CONTROL=str(control.fileno()))
                                 if self.insert_key == "live":
                                     env["OA_LIVE_KEYS"] = ",".join(self.insert_titles)
+                                    env["OA_LIVE_LANES"] = str(self.insert_lanes)
                             env[f"OPEN_APOLLO_{self.insert_key.upper()}_SESSION"] = self.insert
                             inherited += (control.fileno(),)
                         self.daemon = sp.Popen([
@@ -561,7 +567,9 @@ class Twin:
             title = self.request("ping")
             self.active_title = None
             if isinstance(title, str):
-                need(self.insert_key == "live" and title in self.insert_titles, "unknown live insert")
+                keys = title.split(",")
+                need(self.insert_key == "live" and len(keys) <= self.insert_lanes and
+                     all(k in self.insert_titles for k in keys), "unknown live insert")
                 self.active_title = title
             if title is False and self.publication is not None:
                 # The PCM owner dropped the insert, but stereo can continue.
