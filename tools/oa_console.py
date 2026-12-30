@@ -82,6 +82,20 @@ class Window:
             if b"\n" not in self.buffer:
                 return None
         line, _, self.buffer = self.buffer.partition(b"\n")
+        return self.parse(line)
+
+    def buffered_stop(self):
+        # A meter request and Stop may have arrived in the same pipe read.
+        # Discard earlier actions only for a complete Stop from this session.
+        if b" stop\n" in self.buffer:
+            lines = self.buffer.split(b"\n")
+            for i, line in enumerate(lines[:-1]):
+                if line.partition(b" ")[2] == b"stop" and self.parse(line) == "stop":
+                    self.buffer = b"\n".join(lines[i + 1:])
+                    return True
+        return False
+
+    def parse(self, line):
         key, _, action = line.partition(b" ")
         if key == f"desktop-{self.revision}".encode():
             return action.decode("ascii")
@@ -135,7 +149,7 @@ def ready(window, device, rate, insert=None):
 
 def interact(window, device, audio):
     """Drain pending control edits before withdrawing the desktop routes."""
-    with audio.controls():
+    with audio.controls() as endpoint:
         try:
             status = getattr(audio, "daw_status", None)
             ready(window, device, audio.rate, status)
@@ -146,6 +160,10 @@ def interact(window, device, audio):
                 if window.quitting or action == "stop":
                     return
                 if isinstance(status, dict) and "input_fx" in status:
+                    # Stop takes priority over each step of an insert change.
+                    if window.buffered_stop():
+                        return
+                    audio.advance_input()
                     # Reject edits invalidated by a new panel sample or receipt.
                     if action:
                         current = audio.daw_status
@@ -153,6 +171,8 @@ def interact(window, device, audio):
                                 (action.startswith("input-control ") or
                                  without_meter(current) == without_meter(status))):
                             audio.input_action(action)
+                    if endpoint is not None:
+                        endpoint.poll(audio.daw_status.get("active"))
                     updated = audio.daw_status
                     if updated != status:
                         window.show(**{**window.last, **updated})

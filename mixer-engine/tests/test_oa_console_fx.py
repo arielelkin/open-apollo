@@ -1,0 +1,502 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Console FX commands against a fake broker and private user runtime."""
+
+from contextlib import ExitStack, nullcontext
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+import oa_console as console
+import oa_console_twin as twin
+import oa_fx
+
+
+@unittest.skipIf(os.geteuid() == 0, "desktop account only")
+class TestFx(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.runtime = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.directory = self.runtime / "open-apollo"
+        self.directory.mkdir(mode=0o700)
+        self.path = self.directory / oa_fx.NAME
+        stack.enter_context(patch.object(twin.InputFx, "installed", return_value=True))
+        stack.enter_context(patch.object(twin, "input_profile", return_value=True))
+        owner, self.peer = [stack.enter_context(s) for s in socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)]
+        self.peer.setblocking(False)
+        self.fx = twin.InputFx(owner)
+        self.fx.blocked = [None, None]
+        self.endpoint = stack.enter_context(oa_fx.serve(self.directory, self.fx))
+        self.assertIsNotNone(self.endpoint)
+        self.calls = []
+
+    def connect(self):
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(client.close)
+        client.settimeout(.5)
+        client.connect(str(self.path))
+        self.endpoint.poll(True)
+        return client
+
+    def request(self, command):
+        client = self.connect()
+        revision = json.loads(client.recv(8192))["revision"]
+        client.send(f"{revision} {command}".encode())
+        self.endpoint.poll(True)
+        return client
+
+    def test_packaged_commands(self):
+        cli = self.runtime / "oa-daemon-client"
+        subprocess.run(["bash", "-ec", 'source "$1/scripts/oa-cli.sh"; ok() { :; }; info() { :; }; '
+                        'oa_install_cli "$2" "$1"', "test", ROOT, cli], check=True)
+
+        def run(*args, result="confirmed"):
+            with subprocess.Popen([cli, "fx", "--json", *args], cwd=self.runtime,
+                                  env=dict(PATH=os.environ["PATH"], HOME=str(self.runtime),
+                                           XDG_RUNTIME_DIR=str(self.runtime)),
+                                  text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                deadline = time.monotonic() + 4
+                while proc.poll() is None:
+                    if time.monotonic() > deadline:
+                        proc.kill()
+                        self.fail("CLI stalled")
+                    self.fx.poll()
+                    self.fx.advance()
+                    self.endpoint.poll(True)
+                    try:
+                        op, seq, value = self.fx.packet.unpack(self.peer.recv(16))
+                    except BlockingIOError:
+                        time.sleep(.002)
+                        continue
+                    self.calls.append((op, seq, value))
+                    reply = self.fx.confirmed + (value & 65535) if op == 6 else 0
+                    self.peer.send(self.fx.packet.pack(0x80000000 | op, seq, reply))
+                out, err = proc.communicate()
+                self.assertEqual(proc.returncode, int(result not in ("confirmed", "status", "unchanged", "updated")), err)
+                answer = json.loads(out)
+                self.assertEqual(answer["result"], result)
+                return answer
+
+        run("load", "1", "mode-rec", result="invalid")
+        initial = run("list", result="status")
+        self.assertEqual(initial["inputs"][0]["mode"], "mon")
+        self.assertFalse(self.calls)
+        self.assertIn("1176-mon", [c["id"] for c in initial["inputs"][0]["choices"]])
+        loaded = run("--expect", initial["revision"], "load", "1", "1176-mon")
+        self.assertEqual(loaded["inputs"][0]["active"], "1176-mon")
+        run("set", "1", "1176-mon", "output", "16385", result="declined")
+        edited = run("set", "1", "1176-mon", "output", "16384")
+        self.assertEqual(edited["inputs"][0]["editor"]["positions"]["output"], 16384)
+        run("clear", "1", "1176-rec", result="declined")
+        run("clear", "1", "1176-mon")
+        run("load", "1", "1176-mon")
+        run("--expect", edited["revision"], "clear", "1", "1176-mon", result="stale")
+        run("load", "2", "neve88-rec")
+        run("set", "2", "neve88-rec", "lf", "16640")
+        run("set", "2", "neve88-rec", "eq", "1")
+        run("set", "2", "neve88-rec", "eq", "1", result="unchanged")
+        self.assertEqual(self.calls, [(4, 1, 14), (6, 2, 14 << 20 | 1 << 16 | 16384),
+                                      (5, 3, 14), (4, 4, 14), (4, 5, 1 << 16 | 19),
+                                      (6, 6, 19 << 20 | 1 << 19 | 16640),
+                                      (6, 7, 19 << 20 | 1 << 19 | 4 << 16 | 1)])
+
+        before = len(self.calls)
+        bypass = run("bypass", "2", "neve88-rec")["inputs"][1]
+        self.assertTrue(bypass["bypassed"])
+        self.assertEqual(bypass["editor"]["reason"], "Bypassed")
+        run("set", "2", "neve88-rec", "lf", "16896", result="declined")
+        run("mode", "2", "neve88-rec", "mon", result="updated")
+        resumed = run("resume", "2", "neve88-mon")["inputs"][1]
+        self.assertEqual(resumed["editor"]["positions"], bypass["editor"]["positions"])
+        self.assertFalse(resumed["bypassed"])
+        self.assertEqual(self.calls[before:], [(5, 8, 1 << 16 | 19), (4, 9, 1 << 16 | 20),
+                                             (6, 10, 20 << 20 | 1 << 19 | 16640),
+                                             (6, 11, 20 << 20 | 1 << 19 | 4 << 16 | 1)])
+        run("replace", "2", "neve88-mon", "1176-rec", result="declined")
+        run("replace", "2", "neve88-mon", "1176-mon")
+        run("mode", "2", "1176-mon", "rec")
+        run("bypass", "2", "1176-rec")
+        cleared = run("clear", "2", "1176-rec", result="updated")["inputs"][1]
+        self.assertEqual((cleared["active"], cleared["mode"], cleared["bypassed"]), (None, "mon", False))
+        run("mode", "2", "empty", "rec", result="updated")
+        self.assertEqual(self.calls[-5:], [(5, 12, 1 << 16 | 20), (4, 13, 1 << 16 | 14),
+                                           (5, 14, 1 << 16 | 14), (4, 15, 1 << 16 | 13),
+                                           (5, 16, 1 << 16 | 13)])
+
+    def test_competing_gui_edit_and_unconfirmed_receipt(self):
+        client = self.connect()
+        revision = json.loads(client.recv(8192))["revision"]
+        self.fx.request("input-fx 0 1176-mon")
+        client.send(f"{revision} load 2 1176-rec".encode())
+        self.endpoint.poll(True)
+        self.assertEqual(json.loads(client.recv(8192))["result"], "stale")
+        other = self.request("load 2 1176-rec")
+        self.assertEqual(json.loads(other.recv(8192))["result"], "busy")
+        self.assertIsNone(self.fx.queued)
+        self.peer.recv(16)
+        self.peer.send(self.fx.packet.pack(0x80000004, 1, 0))
+        self.fx.poll()
+        self.fx.advance()
+        writer = self.request("set 1 1176-mon output 16384")
+        self.assertEqual(self.fx.packet.unpack(self.peer.recv(16))[:2], (6, 2))
+        writer.setblocking(False)
+        with self.assertRaises(BlockingIOError):
+            writer.recv(8192, socket.MSG_DONTWAIT)
+        self.peer.send(self.fx.packet.pack(0x80000006, 1, self.fx.confirmed + 16384))
+        self.fx.poll()
+        self.endpoint.poll(True)
+        state = json.loads(writer.recv(8192))
+        self.assertEqual(state["result"], "unknown")
+        self.assertTrue(state["inputs"][0]["unknown"])
+        self.assertEqual(self.peer.recv(16), b"")
+
+    def test_unavailable_listener_and_malformed_or_abandoned_requests(self):
+        with oa_fx.serve(self.directory, None) as endpoint:
+            self.assertIsNone(endpoint)
+        wrong = self.directory / "fixture"
+        wrong.mkdir()
+        (wrong / oa_fx.NAME).write_text("keep")
+        with oa_fx.serve(wrong, self.fx) as endpoint:
+            self.assertIsNone(endpoint)
+        self.assertEqual((wrong / oa_fx.NAME).read_text(), "keep")
+        with patch.object(oa_fx, "same_user", return_value=False):
+            self.assertEqual(self.connect().recv(1), b"")
+        for data in (b"\xff", b"stop", b"x" * 129):
+            client = self.connect()
+            client.recv(8192)
+            client.send(data)
+            self.endpoint.poll(True)
+            client.close()
+        idle = self.connect()
+        idle.recv(8192)
+        with patch.object(oa_fx.time, "monotonic", return_value=float("inf")):
+            self.endpoint.poll(True)
+        self.assertEqual(idle.recv(1), b"")
+        self.assertEqual(self.fx.sequence, 0)
+        writer = self.request("load 1 1176-rec")
+        writer.close()
+        self.peer.recv(16)
+        self.peer.send(self.fx.packet.pack(0x80000004, 1, 3))
+        self.fx.poll()
+        self.endpoint.poll(True)
+        self.assertIsNone(self.fx.active[0])
+        self.assertIsNone(self.endpoint.writer)
+
+    def test_passive_meter_preserves_offer_and_declined_edit_keeps_confirmed_value(self):
+        self.fx.request("input-fx 0 1176-mon")
+        self.peer.recv(16)
+        self.peer.send(self.fx.packet.pack(0x80000004, 1, 0))
+        self.fx.poll()
+        self.fx.advance()
+        for command in ("set 1 1176-mon", "set 1 1176-mon output", "clear 1 1176-mon output 0",
+                        "set 1 1176-mon output 0\nstop", "set 1 1176-mon output -1"):
+            self.assertEqual(json.loads(self.request(command).recv(8192))["result"], "invalid")
+        self.fx.request("input-control 0 1 meter")
+        self.peer.recv(16)
+        writer = self.request("set 1 1176-mon output 16384")
+        self.assertIsNone(self.fx.queued)
+        self.assertEqual(self.fx.sequence, 2)
+        self.peer.send(self.fx.packet.pack(0x80000007, 2, self.fx.confirmed + 32))
+        self.fx.poll()
+        self.endpoint.poll(True)
+        self.assertEqual(self.fx.packet.unpack(self.peer.recv(16))[:2], (6, 3))
+        self.peer.send(self.fx.packet.pack(0x80000006, 3, 1))
+        self.fx.poll()
+        self.endpoint.poll(True)
+        state = json.loads(writer.recv(8192))
+        self.assertEqual(state["result"], "declined")
+        self.assertEqual(state["inputs"][0]["editor"]["positions"]["output"], 20480)
+
+    def test_console_serves_snapshot_and_stop_preempts_a_command(self):
+        audio = Mock(rate=48000, daw_status=dict(active=True, input_fx=[]))
+        audio.controls.return_value = nullcontext(self.endpoint)
+        window = Mock(quitting=False)
+        window.buffered_stop.return_value = False
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+            client.settimeout(.5)
+            client.connect(str(self.path))
+
+            def actions():
+                yield None
+                revision = json.loads(client.recv(8192))["revision"]
+                client.send(f"{revision} load 1 1176-rec".encode())
+                yield "stop"
+
+            window.read.side_effect = actions()
+            with patch.object(console, "ready"):
+                console.interact(window, Mock(), audio)
+        self.assertEqual(self.fx.sequence, 0)
+
+    def panel(self, **changes):
+        values = dict(direct_monitor="off", preamp_0_micline="line", preamp_1_micline="line",
+                      preamp_0_link=False, preamp_1_link=False, preamp_0_hiz=False)
+        self.fx.update({**values, **changes}, "controls attempted 0 published 0 verified 0 busy 0 invalid 0")
+
+    def confirm(self, op, value, result=None, *, advance=True):
+        actual, seq, encoded = self.fx.packet.unpack(self.peer.recv(16))
+        self.assertEqual((actual, encoded), (op, value))
+        if result is None:
+            result = self.fx.confirmed + (value & 65535) if op == 6 else 0
+        self.peer.send(self.fx.packet.pack(op | 0x80000000, seq, result))
+        self.fx.poll()
+        if advance:
+            self.fx.advance()
+        self.endpoint.poll(True)
+
+    def compressor(self):
+        self.panel()
+        self.fx.request("input-fx 0 1176-mon")
+        self.confirm(4, 14)
+        for knob, target in [(0, 17408), (1, 16384)]:
+            self.fx.request(f"input-control 0 1 set {knob} {target}")
+            self.confirm(6, 14 << 20 | knob << 16 | target)
+
+    def test_mode_confirmed_only_after_last_position_and_new_generation(self):
+        self.compressor()
+        writer = self.request("mode 1 1176-mon rec")
+        writer.setblocking(False)
+        for op, value in [(5, 14), (4, 13), (6, 13 << 20 | 1 << 16 | 16384)]:
+            self.confirm(op, value)
+            self.assertEqual(self.fx.slot(0, True)["state"], "pending")
+            with self.assertRaises(BlockingIOError):
+                writer.recv(8192)
+            self.fx.request("input-control 0 1 set 1 32768")
+            self.fx.request("input-fx 1 1176-mon")
+            self.assertIsNone(self.fx.queued)
+        self.confirm(6, 13 << 20 | 17408)
+        reply = json.loads(writer.recv(8192))
+        slot = reply["inputs"][0]
+        self.assertEqual((reply["result"], slot["active"], slot["mode"]), ("confirmed", "1176-rec", "rec"))
+        self.assertEqual(slot["editor"]["generation"], 5)
+        self.assertEqual(slot["editor"]["positions"]["output"], 16384)
+        self.fx.request("input-control 0 1 set 1 32768")
+        self.assertIsNone(self.fx.pending)
+
+    def test_release_refusal_leaves_live_instance_and_stops(self):
+        self.compressor()
+        writer = self.request("replace 1 1176-mon neve88-mon")
+        self.confirm(5, 14, 1)
+        reply = json.loads(writer.recv(8192))
+        self.assertEqual(reply["result"], "declined")
+        slot = reply["inputs"][0]
+        self.assertFalse(slot["bypassed"])
+        self.assertEqual(slot["active"], "1176-mon")
+        self.assertEqual(slot["editor"]["generation"], 1)
+        with self.assertRaises(BlockingIOError):
+            self.peer.recv(16)
+
+    def test_failed_placement_retains_bypassed_settings_without_meter(self):
+        self.compressor()
+        writer = self.request("replace 1 1176-mon neve88-mon")
+        self.confirm(5, 14)
+        self.confirm(4, 20, 3)
+        reply = json.loads(writer.recv(8192))
+        self.assertEqual(reply["result"], "partial")
+        slot = reply["inputs"][0]
+        self.assertEqual((slot["bypassed"], slot["active"]), (True, "1176-mon"))
+        self.assertEqual(slot["editor"]["positions"]["input"], 17408)
+        self.fx.declined[0] = (0, None)
+        self.fx.request("input-control 0 1 meter")
+        self.fx.request("input-control 0 1 set 0 32768")
+        self.assertEqual(self.fx.slot(0, True)["editor"]["sample"], 0)
+        with self.assertRaises(BlockingIOError):
+            self.peer.recv(16)
+
+    def test_first_restore_refusal_reports_actual_live_values_and_no_boost(self):
+        self.compressor()
+        writer = self.request("mode 1 1176-mon rec")
+        self.confirm(5, 14)
+        self.confirm(4, 13)
+        self.confirm(6, 13 << 20 | 1 << 16 | 16384, 1)
+        reply = json.loads(writer.recv(8192))
+        self.assertEqual(reply["result"], "partial")
+        slot = reply["inputs"][0]
+        self.assertEqual(slot["active"], "1176-rec")
+        self.assertFalse(slot["bypassed"])
+        self.assertEqual(slot["editor"]["positions"]["input"], 16384)
+        self.assertEqual(slot["editor"]["positions"]["output"], 20480)
+        with self.assertRaises(BlockingIOError):
+            self.peer.recv(16)
+
+    def test_interrupted_change_never_advances_even_if_route_recovers(self):
+        self.compressor()
+        writer = self.request("mode 1 1176-mon rec")
+        self.panel(direct_monitor="input1")
+        self.panel()
+        self.confirm(5, 14)
+        self.assertEqual(json.loads(writer.recv(8192))["result"], "partial")
+        self.assertTrue(self.fx.bypassed[0])
+        self.fx.declined[0] = (0, None)
+        for changes in (dict(preamp_0_micline="mic"), dict(preamp_1_link=True), dict(preamp_0_hiz=True)):
+            self.panel(**changes)
+            self.fx.request("input-fx 0 resume")
+            self.assertIsNone(self.fx.pending)
+        self.fx.request("input-fx 0 off")
+        self.assertIsNone(self.fx.active[0])
+        with self.assertRaises(BlockingIOError):
+            self.peer.recv(16)
+
+    def test_stop_after_release_prevents_reload(self):
+        self.compressor()
+        self.fx.request("input-fx 0 mode-rec")
+        self.confirm(5, 14, advance=False)
+        audio = Mock(rate=48000, daw_status=dict(active=True, input_fx=[]), advance_input=self.fx.advance)
+        audio.controls.return_value = nullcontext(self.endpoint)
+        window = Mock(quitting=False)
+        window.read.return_value = "stop"
+        with patch.object(console, "ready"):
+            console.interact(window, Mock(), audio)
+        with self.assertRaises(BlockingIOError):
+            self.peer.recv(16)
+
+    def test_lost_release_receipt_stops_replacement(self):
+        self.compressor()
+        writer = self.request("replace 1 1176-mon neve88-mon")
+        self.assertEqual(self.fx.packet.unpack(self.peer.recv(16)), (5, 4, 14))
+        self.peer.send(self.fx.packet.pack(0x80000005, 3, 0))
+        self.panel()
+        self.endpoint.poll(True)
+        reply = json.loads(writer.recv(8192))
+        self.assertEqual(reply["result"], "unknown")
+        self.assertTrue(reply["inputs"][0]["unknown"])
+        self.assertEqual(self.peer.recv(16), b"")
+
+    def test_revoked_grant_after_release_prevents_reload(self):
+        self.compressor()
+        writer = self.request("mode 1 1176-mon rec")
+        with patch.object(self.fx, "installed", return_value=False):
+            self.confirm(5, 14)
+        self.panel()
+        reply = json.loads(writer.recv(8192))
+        self.assertEqual(reply["result"], "partial")
+        self.assertTrue(reply["inputs"][0]["bypassed"])
+        with self.assertRaises(BlockingIOError):
+            self.peer.recv(16)
+
+    def test_buffered_stop_after_meter_preempts_reload_and_endpoint(self):
+        self.compressor()
+        self.fx.request("input-fx 0 mode-rec")
+        self.confirm(5, 14, advance=False)
+        endpoint = Mock()
+        audio = Mock(rate=48000, daw_status=dict(active=True, input_fx=[]), advance_input=self.fx.advance)
+        audio.controls.return_value = nullcontext(endpoint)
+        window = console.Window(Mock())
+        window.show("starting")
+        window.show("ready")
+        window.buffer = b"desktop-2 input-control 0 1 meter\ndesktop-1 stop\n"
+        with patch.object(console, "ready"):
+            console.interact(window, Mock(), audio)
+        endpoint.poll.assert_not_called()
+        audio.input_action.assert_not_called()
+        with self.assertRaises(BlockingIOError):
+            self.peer.recv(16)
+        window.show("closed")
+        window.show("starting")
+        window.show("ready")
+        window.buffer = b"desktop-2 stop\ndesktop-6 stop\nother-5 stop\ndesktop-5 stop"
+        self.assertFalse(window.buffered_stop())
+        window.buffer += b"\n"
+        self.assertTrue(window.buffered_stop())
+
+    def test_replacing_retained_rec_title_is_local_and_changes_editor_identity(self):
+        self.compressor()
+        self.fx.request("input-fx 0 bypass")
+        self.confirm(5, 14)
+        self.fx.request("input-fx 0 mode-rec")
+        previous = "1176-rec"
+        generations = [1]
+        for title in ("neve88-rec", "neve88legacy-rec", "neve88-rec"):
+            reply = json.loads(self.request(f"replace 1 {previous} {title}").recv(8192))
+            self.assertEqual(reply["result"], "updated")
+            slot = self.fx.slot(0, True)
+            self.assertTrue(slot["bypassed"])
+            self.assertEqual((slot["active"], slot["mode"]), (title, "rec"))
+            self.assertEqual(slot["editor"]["positions"], [16384] * 4 + [0])
+            self.assertEqual(slot["editor"]["reason"], "Bypassed")
+            generations.append(slot["editor"]["generation"])
+            previous = title
+        self.assertEqual(self.fx.sequence, 4)
+        with self.assertRaises(BlockingIOError):
+            self.peer.recv(16)
+        self.fx.request("input-fx 0 resume")
+        self.confirm(4, 19)
+        self.assertEqual(self.fx.sequence, 5)
+        generations.append(self.fx.slot(0, True)["editor"]["generation"])
+        self.assertEqual(generations, sorted(set(generations)))
+        for stale in generations[:-1]:
+            self.fx.request(f"input-control 0 {stale} set 0 32768")
+        self.assertIsNone(self.fx.pending)
+
+    def test_active_topology_change_blocks_setting_but_allows_queued_rec_removal(self):
+        self.panel()
+        self.fx.request("input-fx 0 1176-rec")
+        self.confirm(4, 13)
+        for changes, reason in ((dict(preamp_1_link=True), "Unlink inputs first"),
+                                (dict(preamp_0_micline="mic"), "Input source changed"),
+                                (dict(preamp_0_hiz=True), "Hi-Z active")):
+            self.panel(**changes)
+            slot = self.fx.slot(0, True)
+            self.assertIsNone(slot["reason"])
+            self.assertEqual(slot["placement_reason"], reason)
+            self.assertEqual(slot["editor"]["reason"], reason)
+            self.fx.request("input-control 0 1 set 0 32768")
+            self.fx.request("input-fx 0 mode-mon")
+            self.assertIsNone(self.fx.pending)
+            reply = json.loads(self.request("set 1 1176-rec output 0").recv(8192))
+            self.assertEqual(reply["result"], "declined")
+        self.fx.request("input-control 0 1 meter")
+        self.assertEqual(self.fx.packet.unpack(self.peer.recv(16)), (7, 2, 13 << 20))
+        self.fx.request("input-fx 0 off")
+        self.peer.send(self.fx.packet.pack(0x80000007, 2, self.fx.confirmed))
+        self.panel(preamp_0_hiz=True, preamp_1_micline="mic")
+        self.confirm(5, 13)
+        self.assertIsNone(self.fx.active[0])
+
+    def test_closed_client_cannot_initiate_load(self):
+        client = self.connect()
+        revision = json.loads(client.recv(8192))["revision"]
+        client.send(f"{revision} load 1 1176-rec".encode())
+        client.close()
+        self.endpoint.poll(True)
+        self.assertEqual(self.fx.sequence, 0)
+        with self.assertRaises(BlockingIOError):
+            self.peer.recv(16)
+
+    def test_source_change_during_factory_load_reports_partial(self):
+        self.panel()
+        self.fx.request("input-fx 0 1176-mon")
+        self.confirm(4, 14)
+        writer = self.request("mode 1 1176-mon rec")
+        self.confirm(5, 14)
+        self.panel(preamp_0_micline="mic")
+        self.confirm(4, 13)
+        reply = json.loads(writer.recv(8192))
+        self.assertEqual(reply["result"], "partial")
+        slot = reply["inputs"][0]
+        self.assertEqual(slot["active"], "1176-rec")
+        self.assertEqual(slot["editor"]["reason"], "Input source changed")
+        self.assertIsNone(self.fx.pending)
+
+    def test_source_change_with_initial_rec_receipt_reports_partial(self):
+        self.panel()
+        writer = self.request("load 1 1176-rec")
+        self.assertEqual(self.fx.packet.unpack(self.peer.recv(16)), (4, 1, 13))
+        self.peer.send(self.fx.packet.pack(0x80000004, 1, 0))
+        self.panel(preamp_0_micline="mic")
+        self.endpoint.poll(True)
+        reply = json.loads(writer.recv(8192))
+        self.assertEqual(reply["result"], "partial")
+        slot = reply["inputs"][0]
+        self.assertEqual((slot["active"], slot["bypassed"]), ("1176-rec", False))
+        self.assertEqual(slot["editor"]["reason"], "Input source changed")
+        with self.assertRaises(BlockingIOError):
+            self.peer.recv(16)

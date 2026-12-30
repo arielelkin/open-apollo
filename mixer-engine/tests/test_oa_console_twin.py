@@ -829,7 +829,7 @@ elapsed_hrtimer_play {self.generation}
                 self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), struct.pack("=III", op, seq, 13))
                 self.assertEqual(fx.slot(0, True)["active"], None if op == 4 else "1176-rec")
                 peer.send(struct.pack("=III", 0x80000000 | op, seq, 0))
-                fx.poll()
+                fx.update(twin.decode(text)[1], text)
                 self.assertEqual(fx.slot(0, True)["active"], "1176-rec" if op == 4 else None)
                 if op == 4:
                     text = panel(2, "input1")
@@ -857,7 +857,7 @@ elapsed_hrtimer_play {self.generation}
             self.assertIsNone(fx.slot(0, True)["active"])
             self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), struct.pack("=III", 4, 1, 13))
             peer.send(struct.pack("=III", 0x80000004, 1, 0))
-            fx.poll()
+            fx.update(twin.decode(text)[1], text)
             self.assertEqual(fx.slot(0, True)["active"], "1176-rec")
             self.assertNotIn("state", fx.slot(0, True))
 
@@ -894,7 +894,7 @@ elapsed_hrtimer_play {self.generation}
                 self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), fx.packet.pack(4, 1, 65536 + code))
                 self.assertNotIn("editor", fx.slot(1, True))
                 peer.send(fx.packet.pack(0x80000004, 1, 0))
-                fx.poll()
+                fx.update(decoded, text)
                 slot = fx.slot(1, True)
                 self.assertEqual(slot["active"], key)
                 self.assertEqual(slot.get("editor", {}).get("positions"), positions)
@@ -925,7 +925,7 @@ elapsed_hrtimer_play {self.generation}
                     fx.request("input-fx 1 " + choice)
                     self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), fx.packet.pack(op, ticket, 65536 + code))
                     peer.send(fx.packet.pack(0x80000000 | op, ticket, 0))
-                    fx.poll()
+                    fx.update(decoded, text)
                 self.assertEqual(fx.slot(1, True)["editor"]["generation"], 4)
                 fx.request("input-control 1 1 set 4 1")
                 with self.assertRaises(BlockingIOError):
@@ -943,7 +943,7 @@ elapsed_hrtimer_play {self.generation}
             fx.request("input-fx 0 1176-rec")
             self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), fx.packet.pack(4, 1, 13))
             peer.send(fx.packet.pack(0x80000004, 1, 0))
-            fx.poll()
+            fx.update(decoded, text)
             before = fx.slot(0, True)["editor"]
             self.assertEqual(before["generation"], 1)
             self.assertIsNone(before["needle"])

@@ -35,6 +35,7 @@ with open(sys.argv[2], "wb") as out:
     with ZipFile(out, "w") as app:
         app.write(tools / "oa-daemon-client.py", "__main__.py")
         app.write(tools / "oa_desktop.py", "oa_desktop.py")
+        app.write(tools / "oa_fx.py", "oa_fx.py")
         app.write(tools / "oa_twin_mkii.py", "oa_twin_mkii.py")
         app.write(tools.parent / "mixer-engine" / "pipewire_dump.py", "pipewire_dump.py")
 PY

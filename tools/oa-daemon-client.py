@@ -16,6 +16,8 @@
     oa-daemon-client.py input 1 link on            attended bench physical input pair
     oa-daemon-client.py monitor --socket PATH level DB   accept a supervised MON level
     oa-daemon-client.py monitor --socket PATH mute on    accept a supervised MON mute
+    oa-daemon-client.py fx status               list physical Console effects and positions
+    oa-daemon-client.py fx set 1 1176-mon output 20480   set the active output position
     oa-daemon-client.py audio [--jack-libdir LIB] DIR PROGRAM [ARGS ...]   private stereo I/O
     oa-daemon-client.py desktop DIR        publish stereo input and output in Sound Settings
     oa-daemon-client.py set PATH VALUE     set a control, print the echo
@@ -52,6 +54,7 @@ import sys
 import textwrap
 import time
 
+import oa_fx
 import oa_twin_mkii as twin
 
 NUL = b"\x00"
@@ -635,6 +638,7 @@ def main(argv=None) -> int:
     direct.add_argument("--socket", help="accept a supervised Twin change over a local socket")
     direct.add_argument("value", choices=("status", "on", "off"), nargs="?", default="status")
     twin.add_controls(sub)
+    oa_fx.arguments(sub)
     audio = sub.add_parser("audio", help="run an app on a local --stereo-session",
                            description="Start a new app instance. For Firefox, use "
                                        "--no-remote --profile DIR with a dedicated profile.")
@@ -665,6 +669,8 @@ def main(argv=None) -> int:
         return 0
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         p.error("--timeout must be positive and finite")
+    if args.verb == "fx":
+        return oa_fx.run(p, args)
     if args.verb in ("get", "set") and (
             not args.path or "?" in args.path or any(c.isspace() for c in args.path)):
         p.error("expected a single control path without query parameters")

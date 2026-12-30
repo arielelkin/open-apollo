@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Desktop owner for one cold Twin MkII DUO connection."""
 
+from __future__ import annotations
+
 from contextlib import contextmanager, ExitStack, nullcontext
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -16,6 +19,7 @@ import sys
 import tempfile
 import time
 
+import oa_fx
 from oa_twin_mkii import DESKTOP_ENDPOINTS, grants
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -98,6 +102,27 @@ def input_profile():
     return True
 
 
+@dataclass
+class Rebind:
+    """One user action may require release, placement and confirmed restores."""
+    ticket: int
+    index: int
+    key: str | None
+    positions: tuple | None
+    interrupted: bool = False
+
+    def next_setting(self, editor):
+        if not self.positions:
+            return None
+        # Lower Output before increasing Input, raise it only at the end.
+        # For the 88RS keep EQ Out until all band gains are confirmed.
+        now = editor["positions"]
+        order = (0, 1, 2, 3, 4)
+        if self.key.startswith("1176-"):
+            order = (1, 2, 3, 4, 0) if self.positions[1] < now[1] else (2, 3, 4, 0, 1)
+        return next(((k, self.positions[k]) for k in order if self.positions[k] != now[k]), None)
+
+
 class InputFx:
     """One outstanding transaction for the two physical strips, never retried."""
 
@@ -118,8 +143,14 @@ class InputFx:
         self.peer = peer
         peer.setblocking(False)
         self.sequence = 0
+        self.last_generation = 0
+        self.receipt = (0, None)
         self.pending = None
         self.active = [None, None]
+        self.mode = ["mon", "mon"]
+        self.bypassed = [False, False]
+        self.rebind = None
+        self.placement = [None, None]
         self.editable = self.installed("live-controls")
         installed = {"1176", *(key for key in profile.NEVE88 if self.editable and self.installed(key))}
         self.keys = profile.input_profiles(installed)
@@ -159,6 +190,8 @@ class InputFx:
             value = result - self.confirmed
             if op == 6 and value == target:
                 editor["positions"][knob] = value
+                if not self.rebind:
+                    self.receipt = (seq, "confirmed")
             elif op == 7 and 0 <= value <= 65536:
                 editor.update(needle=value, sample=seq)
                 self.expires[index] = time.monotonic() + .75
@@ -172,25 +205,60 @@ class InputFx:
             self.peer.close()
             return
         self.pending = None
-        if result == 0:
-            self.active[index] = key
-            self.editors[index] = None
-            self.control_issue[index] = (0., None)
-            if key and self.editable:
-                positions = ([16384, 20480, 16384, 21823, 0] if key.startswith("1176-")
-                             else [16384, 16384, 16384, 16384, 0])
-                self.editors[index] = dict(generation=seq, positions=positions, needle=None, sample=0)
-        elif op == 7:
+        if op == 7:
             self.expires[index] = 0.
-        elif op == 6:
+            return
+        if result:
             self.queued = None
-            self.control_issue[index] = (time.monotonic() + 2, "Change declined")
+            if self.rebind and seq != self.rebind.ticket:
+                self.partial()
+                return
+            self.rebind = None
+            self.receipt = (seq, "declined")
+            if op == 6:
+                self.control_issue[index] = (time.monotonic() + 2, "Change declined")
+            else:
+                message = "DSP slots full" if result == 3 else "Change declined"
+                self.declined[index] = (time.monotonic() + 2, message)
+            return
+        if op == 5 and self.rebind:
+            # Release is confirmed. Keep the saved title dry until a new
+            # placement succeeds, including when that placement is refused.
+            self.bypassed[index] = True
+            if self.editors[index]:
+                self.editors[index].update(needle=None, sample=0)
+            if self.rebind.key is None:
+                self.rebind = None  # bypass alone
         else:
-            self.queued = None
-            message = "DSP slots full" if result == 3 else "Change declined"
-            self.declined[index] = (time.monotonic() + 2, message)
+            self.reset(index, key)
+        if not self.rebind:
+            self.receipt = (seq, "confirmed")
 
-    def update(self, panel, text):
+    def reset(self, index, key, *, bypassed=False):
+        self.active[index] = key
+        self.mode[index] = key.split("-")[1] if key else "mon"
+        self.bypassed[index] = bypassed
+        self.editors[index] = None
+        if key and self.editable:
+            # Local replacements also invalidate old editor gestures. Never
+            # consume a broker sequence or reuse an earlier generation.
+            self.last_generation = max(self.sequence, self.last_generation + 1)
+            positions = ([16384, 20480, 16384, 21823, 0] if key.startswith("1176-")
+                         else [16384, 16384, 16384, 16384, 0])
+            self.editors[index] = dict(generation=self.last_generation, positions=positions, needle=None, sample=0)
+        self.control_issue[index] = (0., None)
+        self.expires[index] = 0.
+
+    def partial(self):
+        index = self.rebind.index
+        message = "Input changed" if self.rebind.interrupted else "Settings incomplete"
+        if self.bypassed[index]:
+            message = "Still bypassed"
+        self.declined[index] = (time.monotonic() + 2, message)
+        self.receipt = (self.rebind.ticket, "partial")
+        self.rebind = None
+
+    def update(self, panel, text, *, drive=True):
         self.poll()
         route = panel["direct_monitor"]
         try:
@@ -204,17 +272,63 @@ class InputFx:
             blocked = reason
             if not blocked and ROUTES.index(route) & (1 << index):
                 blocked = "Turn input monitoring off first"
-            # A changed source should not trap an existing insert. The
-            # owner checks these same placement rules before a board query.
-            if not blocked and self.active[index] is None:
+            # A changed source must not trap a live or retained slot. Apply
+            # the full placement checks separately before each reload.
+            self.blocked[index] = blocked
+            if not blocked:
                 if panel["preamp_0_link"] or panel["preamp_1_link"]:
                     blocked = "Unlink inputs first"
                 elif index == 0 and panel["preamp_0_hiz"]:
                     blocked = "Hi-Z active"
-            self.blocked[index] = blocked
+            self.placement[index] = blocked
+            if self.active[index] is None:
+                self.blocked[index] = blocked
+        if self.queued:
+            (_, index), action, source = self.queued
+            release = action in (f"input-fx {index} off", f"input-fx {index} bypass")
+            if self.blocked[index] or (not release and (source != self.source[index] or self.placement[index])):
+                self.queued = None
+                self.declined[index] = (time.monotonic() + 2, "Input changed")
+        if drive:
+            self.advance()
+
+    def advance(self):
+        """Only after a fresh panel sample, with the window still running."""
+        if self.peer.fileno() < 0:
+            return
         if self.queued and not self.pending:
-            (_, action), self.queued = self.queued, None
+            (_, action, _), self.queued = self.queued, None
             self.request(action)
+            return
+        change = self.rebind
+        if not change or not change.key:
+            return
+        index = change.index
+        if self.placement[index] or self.loaded_source[index] != self.source[index]:
+            change.interrupted = True
+        if self.pending:
+            return
+        if change.interrupted:
+            self.partial()
+            return
+        if self.bypassed[index]:
+            if not self.granted(change.key):
+                self.partial()
+            else:
+                self.place(index, change.key)
+            return
+        setting = change.next_setting(self.editors[index])
+        if setting is None:
+            self.receipt = (change.ticket, "confirmed")
+            self.rebind = None
+        elif not self.granted(change.key) or not self.valid(change.key, *setting):
+            self.partial()
+        else:
+            self.parameter(index, change.key, *setting)
+
+    def granted(self, key):
+        return (self.installed(key.split("-")[0]) and
+                (not self.editable or self.installed("live-controls")))
 
     def slot(self, index, online):
         active = self.active[index]
@@ -223,6 +337,8 @@ class InputFx:
         # A click accepted behind a passive meter read is already a
         # pending operation, even before the broker takes the request.
         change = self.queued[0] if self.queued else self.pending
+        if self.rebind:
+            change = (5, self.rebind.index)
         if self.peer.fileno() < 0 or not online:
             unknown = active is not None or (self.pending is not None and self.pending[1] == index)
             reason = "Insert state unknown" if unknown else "Input inserts unavailable"
@@ -237,28 +353,36 @@ class InputFx:
             reason = "Adjusting effect…"
         else:
             reason = self.blocked[index]
-        slot = dict(active=active, choices=self.choices, reason=reason)
+        slot = dict(active=active, mode=self.mode[index], bypassed=self.bypassed[index],
+                    choices=self.choices, reason=reason)
         if unknown:
             slot["unknown"] = True
         elif state is not None:
             slot["state"] = state
+        placement = self.placement[index]
+        if self.loaded_source[index] != self.source[index]:
+            placement = "Input source changed"
+        if active and placement and not reason:
+            slot["placement_reason"] = placement
         editor = self.editors[index]
         if (editor and not unknown and online and
                 not (change and change[:2] == (5, index))):
             # Keep snapshots independent. Replies never rewrite a revision
             # already displayed by the viewer.
             editing = change is not None and change[:2] == (6, index)
-            why = None if editing else reason
-            if self.loaded_source[index] != self.source[index]:
-                why = "Input source changed"
+            why = placement or (None if editing else reason)
             if time.monotonic() < self.control_issue[index][0]:
                 why = self.control_issue[index][1]
+            if self.bypassed[index]:
+                why = "Bypassed"
             slot["editor"] = dict(editor, positions=editor["positions"].copy(), pending=editing,
                                   needle=editor["needle"] if time.monotonic() < self.expires[index] else None,
                                   reason=why)
         return slot
 
     def request(self, action):
+        if self.rebind:
+            return
         control = re.fullmatch(r"input-control ([01]) ([1-9][0-9]{0,9}) (?:meter|set ([0-4]) ([0-9]{1,5}))", action)
         if control:
             self.control(action, control)
@@ -267,26 +391,71 @@ class InputFx:
         if not match:
             return
         index = int(match[1])
-        key = None if match[2] == "off" else match[2]
-        if key and key not in self.keys:
-            return
+        command = match[2]
         current = self.active[index]
-        if self.slot(index, True)["reason"] or (key is None) == (current is None):
+        slot = self.slot(index, True)
+        if slot["reason"]:
             return
-        op = 4 if key else 5
+        suspended = self.bypassed[index]
+        key = None
+        save = False
+        if command in ("mode-mon", "mode-rec"):
+            mode = command[5:]
+            if mode == self.mode[index]:
+                return "unchanged"
+            key = current.split("-")[0] + "-" + mode if current else None
+            if not current or suspended:
+                self.mode[index] = mode
+                self.active[index] = key
+                return "updated"
+            save = True
+        elif command in ("off", "bypass"):
+            if not current:
+                return
+            if suspended:
+                if command == "off":
+                    self.reset(index, None)
+                    return "updated"
+                return
+        elif command == "resume":
+            if not suspended:
+                return
+            key, save = current, True
+        elif command in self.keys:
+            if current and (current == command or command.split("-")[1] != self.mode[index]):
+                return
+            key = command
+        else:
+            return
+        if key and self.last_generation == 0xffffffff:
+            return
+        if current and key and (slot.get("placement_reason") or not self.granted(key)):
+            return
+        if suspended and command in self.keys:
+            self.reset(index, key, bypassed=True)
+            return "updated"
+        release = current and not suspended
         if self.pending:
             if self.pending[0] == 7 and not self.queued:
-                self.queued = ((op, index), action)
+                self.queued = ((5 if release else 4, index), action, self.source[index])
             return
-        code = self.codes[key or current]
+        # A first load also needs the panel sample accompanying its receipt.
+        if command != "off":
+            editor = self.editors[index]
+            positions = tuple(editor["positions"]) if save and editor else None
+            self.rebind = Rebind(self.sequence + 1, index, key, positions)
+        self.place(index, None if release else key)
+
+    def place(self, index, key):
+        code = self.codes[key or self.active[index]]
         if key:
             self.loaded_source[index] = self.source[index]
-        self.send((op, index, key, None, None), (index << 16) | code)
+        self.send((4 if key else 5, index, key, None, None), (index << 16) | code)
 
     def control(self, action, match):
         index = int(match[1])
         editor = self.slot(index, True).get("editor")
-        if not editor or editor["generation"] != int(match[2]):
+        if self.bypassed[index] or not editor or editor["generation"] != int(match[2]):
             return
         key = self.active[index]
         ln = key.startswith("1176-")
@@ -299,28 +468,30 @@ class InputFx:
                 self.control_issue[index] = (float("inf"), "Controls unavailable")
             return
         if meter:
-            op, knob, target = 7, 0, 0
-        else:
-            knob, target = int(match[3]), int(match[4])
-            if knob == 4:
-                if target > (4 if ln else 1):
-                    return
-            elif target > 32768 or (target % (64 if ln else 256) and
-                                    not (ln and knob == 3 and target == 21823)):
-                return
-            elif ln and knob == 3 and target == 21824:
-                return  # The factory position represents this cell.
-            if editor["reason"] or self.queued:
-                return
-            if self.pending:
-                # Never replace a different gesture behind a meter read.
-                if self.pending[0] == 7 or self.pending[:4] == (6, index, key, knob):
-                    self.queued = ((6, index), action)
-                return
-            if editor["positions"][knob] == target:
-                return
-            op = 6
-        self.send((op, index, key, knob, target),
+            self.send((7, index, key, 0, 0), self.codes[key] << 20 | index << 19)
+            return
+        knob, target = int(match[3]), int(match[4])
+        if editor["reason"] or self.queued or not self.valid(key, knob, target):
+            return
+        if self.pending:
+            # Never replace a different gesture behind a meter read.
+            if self.pending[0] == 7 or self.pending[:4] == (6, index, key, knob):
+                self.queued = ((6, index), action, self.source[index])
+            return
+        if editor["positions"][knob] != target:
+            self.parameter(index, key, knob, target)
+
+    @staticmethod
+    def valid(key, knob, target):
+        ln = key.startswith("1176-")
+        if knob == 4:
+            return 0 <= target <= (4 if ln else 1)
+        if ln and knob == 3 and target in (21823, 21824):
+            return target == 21823  # Factory position represents this cell.
+        return 0 <= knob < 4 and 0 <= target <= 32768 and target % (64 if ln else 256) == 0
+
+    def parameter(self, index, key, knob, target):
+        self.send((6, index, key, knob, target),
                   self.codes[key] << 20 | index << 19 | knob << 16 | target)
 
     def send(self, operation, value):
@@ -552,6 +723,10 @@ class Twin:
             if self.input_fx is not None:
                 status["input_fx"] = [self.input_fx.slot(i, status["active"]) for i in range(2)]
         return status
+
+    def advance_input(self):
+        if self.input_fx is not None and self.publication is not None:
+            self.input_fx.advance()
 
     def input_action(self, action):
         if self.input_fx is not None and self.publication is not None:
@@ -903,7 +1078,7 @@ class Twin:
         if starting:
             need(route == "off", "unexpected startup send")
         if self.input_fx is not None:
-            self.input_fx.update(panel, text)
+            self.input_fx.update(panel, text, drive=False)
         return panel, text
 
     def check_links(self):
@@ -920,7 +1095,8 @@ class Twin:
         need(absent(closing, idle), "control session already closed")
         permission.touch(mode=0o600, exist_ok=False)
         try:
-            yield
+            with oa_fx.serve(self.monitor.parent, self.input_fx) as endpoint:
+                yield endpoint
         except BaseException:
             permission.unlink(missing_ok=True)
             raise

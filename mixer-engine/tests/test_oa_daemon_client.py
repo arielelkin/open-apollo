@@ -1214,3 +1214,36 @@ def test_twin_controls_share_one_physical_output_pair(client, monkeypatch, super
     paths = [p for _, _, group in client.panel_paths(tree) for p in group]
     assert "/devices/0/PanelControls/value" not in paths
     assert "/devices/0/outputs/4/CRMonitorLevel/value" in paths
+
+
+def test_fx_unknown_after_lost_reply_never_resends(client, monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    (tmp_path / "open-apollo").mkdir(mode=0o700)
+    monkeypatch.setattr(client, "Conn", MagicMock(side_effect=AssertionError))
+    sock = MagicMock()
+    monkeypatch.setattr(client.socket, "socket", sock)
+    peer = sock.return_value.__enter__.return_value
+    uid = client.os.geteuid()
+    if not uid:
+        pytest.skip("desktop account only")
+    peer.getsockopt.return_value = client.struct.pack("3i", 1, uid, uid)
+    revision = "f" * 24
+    peer.recv.side_effect = [json.dumps(dict(result="status", revision=revision)).encode(), b""]
+    peer.send.side_effect = len
+    assert client.main(["fx", "--json", "clear", "2", "1176-rec"]) == 1
+    peer.send.assert_called_once_with(f"{revision} clear 2 1176-rec".encode())
+    out, err = capsys.readouterr()
+    assert json.loads(out) == {"result": "unknown"}
+    assert "Do not retry" in err
+
+
+@pytest.mark.parametrize("command", ["fx load 1 1176", "fx clear 2", "fx load 0 neve88-mon",
+                                     "fx set 1 1176-mon", "fx set 1 1176-mon output",
+                                     "fx set 1 1176-mon output -1", "fx --expect invalid clear 1 1176-mon",
+                                     "--host example.org fx status", "--port 4710 fx status"])
+def test_fx_bad_args_before_connection(client, monkeypatch, command):
+    monkeypatch.setattr(client.socket, "socket", MagicMock(side_effect=AssertionError))
+    monkeypatch.setattr(client, "Conn", MagicMock(side_effect=AssertionError))
+    with pytest.raises(SystemExit) as exc:
+        client.main(command.split())
+    assert exc.value.code == 2
