@@ -288,5 +288,123 @@
     "labels": ["Mix", "Subharm.", "Trim 1", "24-36Hz", "Trim 2", "36-56Hz", "Trim 3", "56-80Hz", "SoloMode", "Mode", "Squeeze", "Drive", "Low Cut", "High Cut", "T. Punch", "Low End"],
     "steps": [[], [], [], [], [], [], [], [], ["Inactive", "Solo 1", "Solo 2", "Solo 3"], ["Smooth", "Harsh"], [], [], [], [], [], []],
     "ids": ["blend", "sub", "trim1", "low", "trim2", "mid", "trim3", "high", "solo", "mode", "squeeze", "drive", "lowcut", "highcut", "punch", "lowend"]
+  },
+  "moog": {
+    "title": "UAD Moog Multimode Filter",
+    "id": 2091,
+    "code": 25,
+    "category": "Filter",
+    "live_only": true,
+    "ordinals": [3, 4, 5, 7, 0, 15, 17, 1, 2, 8, 9, 10, 13, 6, 12, 20],
+    "maxima": [32768, 32768, 1, 2, 32768, 32768, 32768, 1, 32768, 32768, 32768, 32768, 32768, 1, 5, 1],
+    "defaults": [32768, 10388, 1, 0, 11652, 32768, 24205, 0, 16384, 16384, 0, 6768, 16384, 1, 0, 0],
+    "strides": [256, 512, 1, 1, 1024, 4096, 4096, 1, 1024, 1024, 1024, 512, 1024, 1, 1, 1],
+    "labels": [
+      "Cutoff", "Resonance", "Slope", "Mode", "Drive", "Mix", "Output", "Env Speed",
+      "Envelope", "Spacing", "LFO Amount", "LFO Rate", "LFO Offset", "Tracking", "LFO Wave", "Boost"
+    ],
+    "steps": [
+      [],
+      [],
+      ["2-Pole", "4-Pole"],
+      ["LowPass", "BandPass", "HighPass"],
+      [],
+      [],
+      [],
+      ["Smooth", "Fast"],
+      [],
+      [],
+      [],
+      [],
+      [],
+      ["Step", "Track"],
+      ["Sin", "Tri", "SawU", "SawD", "Square", "Rand"],
+      ["0 dB", "+20 dB"]
+    ],
+    "ids": [
+      "cutoff", "resonance", "slope", "mode", "drive", "mix", "output", "speed",
+      "envelope", "spacing", "amount", "rate", "offset", "tracking", "wave", "boost"
+    ]
+  },
+  "moogse": {
+    "title": "UAD Moog Multimode Filter SE",
+    "id": 2091,
+    "code": 26,
+    "category": "Filter",
+    "live_only": true,
+    "ordinals": [3, 4, 5, 7, 0, 15, 17, 1, 2, 8, 9, 10, 13, 6, 12],
+    "maxima": [32768, 32768, 1, 2, 32768, 32768, 32768, 1, 32768, 32768, 32768, 32768, 32768, 1, 5],
+    "defaults": [32768, 10460, 1, 0, 16384, 32768, 16384, 0, 16384, 16384, 0, 6534, 16384, 1, 0],
+    "strides": [256, 512, 1, 1, 1024, 4096, 4096, 1, 1024, 1024, 1024, 512, 1024, 1, 1],
+    "labels": [
+      "Cutoff", "Resonance", "Slope", "Mode", "Gain", "Mix", "Output", "Env Speed",
+      "Envelope", "Spacing", "LFO Amount", "LFO Rate", "LFO Offset", "Tracking", "LFO Wave"
+    ],
+    "steps": [
+      [],
+      [],
+      ["2-Pole", "4-Pole"],
+      ["LowPass", "BandPass", "HighPass"],
+      [],
+      [],
+      [],
+      ["Smooth", "Fast"],
+      [],
+      [],
+      [],
+      [],
+      [],
+      ["Step", "Track"],
+      ["Sin", "Tri", "SawU", "SawD", "Square", "Rand"]
+    ],
+    "ids": [
+      "cutoff", "resonance", "slope", "mode", "gain", "mix", "output", "speed",
+      "envelope", "spacing", "amount", "rate", "offset", "tracking", "wave"
+    ]
+  },
+  "moogxl": {
+    "title": "UAD Moog Multimode Filter XL",
+    "id": 2222,
+    "code": 27,
+    "category": "Filter",
+    "live_only": true,
+    "ordinals": [21, 22, 23, 24, 25, 26, 0, 1, 27, 28, 3, 4, 5, 6, 7, 9, 11, 13, 15, 16, 17, 18],
+    "maxima": [32768, 32768, 3, 3, 32768, 1, 32768, 1, 32768, 32768, 32768, 32768, 32768, 32768, 14, 1, 6, 1, 6, 32768, 32768, 32768],
+    "defaults": [32768, 0, 3, 0, 16384, 1, 8617, 0, 23009, 32768, 0, 16258, 0, 0, 2, 0, 1, 0, 5, 16384, 16384, 16384],
+    "strides": [512, 1024, 1, 1, 2048, 1, 1024, 1, 1024, 1024, 2048, 2048, 2048, 2048, 1, 1, 1, 1, 1, 2048, 4096, 4096],
+    "labels": [
+      "Filt Cutoff", "Filt Res", "Filt Slope", "Filt Mode", "Filt Spacing", "Filt Smooth", "Drive", "Drive Boost",
+      "Output Vol", "Output Mix", "Env Sens", "Env Amount", "Env Attack", "Env Release", "Env Dest", "LFO A Hi",
+      "LFO A Wave", "LFO B Hi", "LFO B Wave", "LFO Amount", "LFO Balance", "LFO Width"
+    ],
+    "steps": [
+      [],
+      [],
+      ["1 Pole", "2 Pole", "3 Pole", "4 Pole"],
+      ["LP", "BP", "HP", "Notch"],
+      [],
+      ["Off", "On"],
+      [],
+      ["0 dB", "+20 dB"],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+      ["Amt", "Rate", "Cut", "Res", "AmtRate", "AmtCut", "RateCut", "AmtRateCut", "AmtRes", "RateRes", "AmtRateRes", "CutRes", "AmtCutRes", "RateCutRes", "AmtRateCutRes"],
+      ["Off", "On"],
+      ["Sine", "Tri", "Saw Dn", "Saw Up", "Sq", "Rand", "Slew Rd"],
+      ["Off", "On"],
+      ["Sine", "Tri", "Saw Dn", "Saw Up", "Sq", "Rand", "Slew Rd"],
+      [],
+      [],
+      []
+    ],
+    "ids": [
+      "cutoff", "resonance", "slope", "mode", "spacing", "smooth", "drive", "boost",
+      "output", "mix", "sensitivity", "envelope", "attack", "release", "destination", "higha",
+      "wavea", "highb", "waveb", "amount", "balance", "width"
+    ]
   }
 }

@@ -323,6 +323,34 @@ static void grid_checks(void)
     assert(!GRID(solo,1));
     assert(ua_classic_read(&p,13,11,4,true,true) && !ua_classic_read(&p,14,11,4,true,true));
     assert(ua_classic_read(&p,14,128,4,false,false) && !ua_classic_read(&p,14,128,4,true,true));
+    u32 resonance[] = {W(6,44,0)};
+    u32 se[] = {W(10,7,21), W(10,8,0x3f800000), W(10,9,0x3f800000), W(10,11,21),
+                W(7,7,22), W(7,10,0x3f800000), W(7,8,0), W(7,9,0), W(7,11,0x3f800000),
+                W(7,12,0), W(7,13,0), W(7,14,0), W(7,15,0), W(7,16,0x3f800000),
+                W(7,17,0), W(7,18,22), W(6,44,0)};
+    u32 rate[] = {W(6,69,0), W(6,73,0), W(6,69,0), W(6,73,0)};
+    u32 mode[] = {W(6,343,0), W(6,344,3), W(6,78,0), W(6,79,0x3f800000), W(6,346,0x3f800000)};
+    p.id = 2091;
+    assert(GRID(resonance,21) && !delta && !GRID(se,21));
+    assert(ua_classic_read(&p,13,3,3,false,false));
+    p.moog_se = true;
+    assert(!ua_classic_read(&p,13,3,3,false,false));
+    assert(!GRID(resonance,21) && GRID(se,21) && delta == 6 && !GRID(se,22));
+    se[67] = 0x40866666;
+    assert(!GRID(se,21));
+    se[59] = 0x3a5a399a;
+    assert(GRID(se,21));
+    se[63]--;
+    assert(!GRID(se,21));
+    p.moog_se = false;
+    p.id = 2222;
+    assert(!GRID(resonance,1) && GRID(rate,1) && !delta);
+    rate[11]++;
+    assert(!GRID(rate,1));
+    assert(GRID(mode,1) && !delta);
+    mode[7] = 2;
+    assert(!GRID(mode,1));
+    assert(ua_classic_read(&p,6,341,4,true,true) && !ua_classic_read(&p,6,341,3,true,true));
 #undef GRID
 }
 static void eqp(void)

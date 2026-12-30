@@ -103,6 +103,7 @@ struct ua_mkii_classic {
 	const char *pin;
 	u32 peak_tag; /* fixed row 9 word 28 on the LA-2 collection */
 	bool la2;
+	bool moog_se; /* same render ID as the full filter, different resonance bank */
 	bool stereo; /* live-only recipe on one aligned Virtual pair */
 	bool input;  /* replace a retained mono Mic strip instead */
 	bool record; /* per-input tap, meaningful only with input */

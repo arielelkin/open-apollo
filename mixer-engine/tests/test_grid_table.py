@@ -12,7 +12,7 @@ from tools.compile_grid import compile_records, sweep
 
 
 CATALOG = json.loads((Path(__file__).parents[2] / "vst3/classics.json").read_bytes())
-TITLES = ("maag", "helios", "pultecpro", "ua610b", "inflator", "envolution", "raw", "subsynth")
+TITLES = tuple(grid.LAYOUTS)
 
 
 def fixture(key):
@@ -160,3 +160,40 @@ def test_restored_cell_pin_binds_both_cold_and_returned_values(monkeypatch):
     calls[1][3][1] = 18
     with pytest.raises(ValueError, match="cold"):
         load(key, calls, grid.header(key, calls) + changed[grid._HEADER.size:])
+
+
+def test_moog_resonance_uses_the_variant_bank():
+    calls, raw = fixture("moog")
+    with pytest.raises(ValueError):
+        load("moogse", calls, raw)
+    for key in ("moog", "moogse"):
+        table = load(key, *fixture(key))
+        target = list(table.values)
+        target[1] = 0
+        edit = table.plan(tuple(target))
+        assert len(edit.words) == (68 if key == "moogse" else 4)
+        assert edit.words[-3] == (6 << 24) + 44
+        table.commit(edit, edit.after)
+        target[2] = 0
+        bank = table.plan(tuple(target))
+        first = 27 if key == "moogse" else 21
+        assert bank.words[3] == bank.words[15] == first
+        if key == "moogse":
+            assert bank.words[59] == edit.words[59] != 0
+        assert bank.words[19] == bank.words[63] == first + 1
+
+
+def test_moogxl_republishes_confirmed_output_and_both_rate_copies():
+    table = load("moogxl", *fixture("moogxl"))
+    target = list(table.values)
+    target[8] = 0
+    volume = table.plan(tuple(target))
+    table.commit(volume, volume.after)
+    target[7] = 1
+    boost = table.plan(tuple(target))
+    assert boost.words[8:] == volume.words
+    table.commit(boost, boost.after)
+    target[15] = 1
+    rate = table.plan(tuple(target))
+    assert rate.words[:8] == rate.words[8:]
+    assert [(r, o) for r, o, data in rate.after] == [(6, 69), (6, 73)]

@@ -210,6 +210,12 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 		  .pin = "1c144874b6de3e93a52116c99a417eecdfdb66108f9278d2d15de79d27c33c6a" },
 		{ .id = 2226, .first_sequence = 1,
 		  .pin = "f3af05c1d07bf16cfcff146b72b9a0461f9db7dd67cfa3f5253cadfa0adc8411" },
+		{ .id = 2091, .first_sequence = 21,
+		  .pin = "f6e6caec2d7583f3e973eb8486269bfa99adef36a49a586f8356e42c17039dba" },
+		{ .id = 2091, .first_sequence = 21, .moog_se = true,
+		  .pin = "3c94607bea2e87c8ad5145e88f90651e89fdf95fb2bee3deab31ec87c0ce8e24" },
+		{ .id = 2222, .first_sequence = 1,
+		  .pin = "deb0182353ca7263bbad985a0c45f8a8f5b0f66b8835fb5791a63ca1d2e8b6c5" },
 		{ .id = 2153, .first_sequence = 1,
 		  .pin = "a67723b90f093c6d7bb793004f45391caf437c7551c0aac74a4cf8e61c0846ab" },
 		{ .id = 2077, .first_sequence = 24,
@@ -315,6 +321,29 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 	static const struct ua_classic_span spring[] = {
 		{6,87,2}, {33,4,2}, {33,7,1}, {33,9,16}, {33,25,16}, {33,41,5}, {33,633954,1},
 	};
+	static const struct ua_classic_span moog_init[] = {
+		{6,11,1}, {6,16,16}, {6,32,16}, {6,48,1}, {6,50,1}, {6,58,1}, {6,61,3},
+		{7,3,1}, {7,7,12}, {10,3,1}, {10,7,3}, {10,11,1},
+	};
+	static const struct ua_classic_span moog_live[] = {
+		{6,31,1}, {6,39,1}, {6,39,10}, {6,40,1}, {6,41,1}, {6,42,1}, {6,43,1},
+		{6,44,1}, {6,45,2}, {6,47,2}, {7,7,12}, {10,7,3}, {10,11,1},
+	};
+	static const struct ua_classic_span moogxl_init[] = {
+		{6,5,2}, {6,18,1}, {6,33,7}, {6,61,16}, {6,77,8}, {6,157,16}, {6,173,16},
+		{6,189,16}, {6,205,16}, {6,221,16}, {6,237,8}, {6,315,1}, {6,320,10}, {6,331,1},
+		{6,339,1}, {6,341,4}, {6,346,1}, {6,349,7}, {6,371,4}, {6,529,2}, {6,561,2},
+		{6,564,1}, {7,3,1}, {7,7,2}, {7,10,1}, {10,3,3}, {10,7,1}, {11,3,3},
+		{11,7,1}, {12,3,3}, {12,7,1}, {13,3,3}, {13,7,1}, {14,9,3}, {15,9,3},
+	};
+	static const struct ua_classic_span moogxl_live[] = {
+		{6,33,1}, {6,36,2}, {6,61,2}, {6,61,16}, {6,63,1}, {6,64,1}, {6,65,1},
+		{6,67,2}, {6,69,1}, {6,70,1}, {6,71,1}, {6,72,1}, {6,73,1}, {6,74,1},
+		{6,75,1}, {6,76,1}, {6,77,1}, {6,77,8}, {6,78,2}, {6,80,3}, {6,84,1},
+		{6,157,6}, {6,179,6}, {6,201,6}, {6,223,6}, {6,331,1}, {6,341,1}, {6,341,4},
+		{6,343,2}, {6,346,1}, {6,349,1}, {6,349,7}, {6,350,1}, {6,351,4}, {6,355,1},
+		{6,371,4}, {6,529,2}, {7,7,2}, {7,10,1}, {14,10,2}, {15,10,2},
+	};
 	static const struct ua_classic_span maag_init[] = {
 		{7,3,3}, {7,7,1}, {8,3,1}, {11,3,3}, {11,7,16}, {11,23,4},
 	};
@@ -405,6 +434,13 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 			if (row == 11)
 				return AT(11,96,2);
 			return ((word == 96 || word == 112) && count == 16) || (word == 128 && count == 4);
+		case 2091:
+			ALLOW(moog_init);
+			return !p->moog_se && row >= 13 && row <= 16 &&
+			       ((word == 3 && count == 3) || (word == 7 && count == 1));
+		case 2222:
+			ALLOW(moogxl_init);
+			return false;
 		case 2153:
 			ALLOW(maag_init);
 			return (row == 9 || (row >= 12 && row <= 15)) &&
@@ -469,6 +505,12 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		return row == 13 && count == 1 &&
 		       (word == 4 || word == 5 || (word >= 8 && word <= 10) ||
 			(word >= 110 && word <= 112) || (word >= 128 && word <= 131));
+	case 2091:
+		ALLOW(moog_live);
+		return false;
+	case 2222:
+		ALLOW(moogxl_live);
+		return false;
 	case 2153:
 		return AT(13,25,13) || AT(13,25,5) ||
 		       (row == 13 && word >= 30 && word <= 36 && count == 1);
@@ -1238,6 +1280,142 @@ static bool ua_grid_subsynth(const u32 *cmd, unsigned int nw, u32 next)
 	return false;
 }
 
+/* Each Moog scalar is a separate, unmasked row-six command. */
+static bool ua_moog_scalar(const u32 *cmd, u32 offset, u32 bound)
+{
+	return cmd[0] == 0x140004 && cmd[1] == (0x06000000 | offset) &&
+	       !cmd[2] && (cmd[3] & 0x7fffffff) <= bound;
+}
+
+static bool ua_moog_unit(const u32 *cmd, u32 offset)
+{
+	return ua_moog_scalar(cmd, offset, ONE) && cmd[3] <= ONE;
+}
+
+static bool ua_moogxl_output(const u32 *cmd)
+{
+	static const struct ua_classic_span output[] = {
+		{6,80,1}, {6,81,1}, {6,82,1}, {6,84,1},
+	};
+
+	return ua_classic_batch(cmd, 16, output, ARRAY_SIZE(output), ONE, 0) &&
+	       cmd[3] <= ONE && cmd[7] <= ONE && cmd[11] == 0x3f000000 && !cmd[15];
+}
+
+static bool ua_moogxl_drive(const u32 *cmd)
+{
+	return ua_moog_unit(cmd, 61) &&
+	       ua_moog_scalar(cmd + 4, 62, ONE) && (!cmd[7] || cmd[7] == ONE);
+}
+
+static bool ua_moogxl_write(const u32 *cmd, unsigned int nw)
+{
+	static const u32 thirds[] = { 0, 0x3eaaaaab, 0x3f2aaaab, ONE };
+	static const u32 wave[] = { 0, 0x3e2aaaab, 0x3eaaaaab, 0x3f000000, 0x3f2aaaab, 0x3f555555, ONE };
+	unsigned int i;
+	static const struct ua_classic_span mode[] = {
+		{6,343,1}, {6,344,1}, {6,78,1}, {6,79,1}, {6,346,1},
+	};
+	static const struct ua_classic_span balance[] = {
+		{6,351,1}, {6,352,1}, {6,353,1}, {6,354,1}, {6,67,1}, {6,68,1},
+	};
+	static const struct ua_classic_span dest[] = {
+		{6,371,1}, {6,372,1}, {6,373,1}, {6,374,1},
+	};
+	const u32 next = 0; /* No markers on the XL control grid. */
+
+	switch (nw) {
+	case 4:
+		if (ua_moog_scalar(cmd, 71, ONE) || ua_moog_scalar(cmd, 72, ONE)) {
+			for (i = 0; i < ARRAY_SIZE(wave); i++)
+				if (cmd[3] == wave[i])
+					return true;
+			return false;
+		}
+		return ua_moog_unit(cmd, 63) || ua_moog_unit(cmd, 64) ||
+		       (ua_moog_scalar(cmd, 331, ONE) && (!cmd[3] || cmd[3] == ONE));
+	case 8:
+		return ua_moogxl_drive(cmd) ||
+		       (ua_moog_unit(cmd, 75) && ua_moog_scalar(cmd + 4, 355, 0x41649a78) &&
+			cmd[7] >= 0x408a4d3c && cmd[7] <= 0x41649a78) ||
+		       (ua_moog_unit(cmd, 76) && ua_moog_scalar(cmd + 4, 341, 0x40a2802b) &&
+			cmd[7] >= 0x3e195644 && cmd[7] <= 0x40a2802b) ||
+		       (ua_moog_unit(cmd, 77) && ua_moog_scalar(cmd + 4, 349, 0x3fc00000)) ||
+		       (ua_moog_scalar(cmd, 350, 0x40a00000) && ua_moog_unit(cmd + 4, 65)) ||
+		       (ua_moog_unit(cmd, 529) && ua_moog_unit(cmd + 4, 530) &&
+			cmd[3] >= 0x3637f5e0 && cmd[3] <= 0x3cdd82ef &&
+			cmd[7] >= 0x3f7ffc9f && cmd[7] <= 0x3f7fffda);
+	case 16:
+		if (BATCH(dest, ONE))
+			return (cmd[3] || cmd[7] || cmd[11] || cmd[15]) &&
+			       (!cmd[3] || cmd[3] == ONE) && (!cmd[7] || cmd[7] == ONE) &&
+			       (!cmd[11] || cmd[11] == ONE) && (!cmd[15] || cmd[15] == ONE);
+		if (ua_moogxl_output(cmd))
+			return true;
+		/* Only the LFO range switch is exposed. Verify both identical
+		 * copies including the mapper's exact rate at each range. */
+		return ((!cmd[7] && !cmd[3]) || (cmd[7] == ONE && cmd[3] == 0xb1951b0c)) &&
+		       !memcmp(cmd, cmd + 8, 8 * sizeof(*cmd)) &&
+		       ((ua_moog_scalar(cmd, 69, ONE) && ua_moog_scalar(cmd + 4, 73, ONE)) ||
+			(ua_moog_scalar(cmd, 70, ONE) && ua_moog_scalar(cmd + 4, 74, ONE)));
+	case 20:
+		return BATCH(mode, ONE) && cmd[3] <= 3 && cmd[7] <= 3 &&
+		       cmd[11] == thirds[cmd[3]] && cmd[15] == thirds[cmd[7]] && cmd[19] == ONE;
+	case 24:
+		return BATCH(balance, ONE) ||
+		       (ua_moogxl_drive(cmd) && ua_moogxl_output(cmd + 8));
+	}
+	return false;
+}
+
+static bool ua_moog_write(bool se, const u32 *cmd, unsigned int nw, u32 next, u32 *advance)
+{
+	static const struct ua_classic_span banks[] = {
+		{10,7,MARK}, {10,8,1}, {10,9,1}, {10,11,MARK},
+		{7,7,SECOND_MARK}, {7,10,1}, {7,8,1}, {7,9,1}, {7,11,1}, {7,12,1}, {7,13,1},
+		{7,14,1}, {7,15,1}, {7,16,1}, {7,17,1}, {7,18,SECOND_MARK},
+	};
+
+	*advance = 0;
+	if (nw == 4)
+		return (ua_moog_scalar(cmd, 31, ONE) &&
+			(cmd[3] == (se ? 0x3f7fdde0 : 0x3f7ff778) || cmd[3] == (se ? 0x3f7ff92c : 0x3f7ffe4b))) ||
+		       ua_moog_scalar(cmd, 39, 0x3ee730e8) ||
+		       ua_moog_scalar(cmd, 40, 0x40d00000) || ua_moog_scalar(cmd, 41, 0x3fc00000) ||
+		       ua_moog_scalar(cmd, 42, ONE) || (ua_moog_scalar(cmd, 43, 0x40400000) && cmd[3] <= 0x40400000) ||
+		       (!se && ua_moog_scalar(cmd, 44, 0x40f00000) && cmd[3] <= 0x40f00000);
+	if (nw == 8)
+		return (ua_moog_scalar(cmd, 45, ONE) && (!cmd[3] || cmd[3] == ONE) &&
+			ua_moog_scalar(cmd + 4, 46, 5) && cmd[7] <= 5) ||
+		       (ua_moog_scalar(cmd, 47, 0x222222) && ua_moog_scalar(cmd + 4, 48, 0x4444444) &&
+			cmd[7] >= 0x1179e && cmd[7] <= 0x4444444 && cmd[3] == (cmd[7] + 16) / 32);
+	/* SE clamps high resonance and changes word 17 of the second bank. */
+	if (nw == 68) {
+		if (!se || !ua_moog_scalar(cmd + 64, 44, 0x40866666) ||
+		    cmd[67] > 0x40866666 || cmd[59] != (cmd[67] == 0x40866666 ? 0x3a5a399a : 0))
+			return false;
+	} else if (nw != 64) {
+		return false;
+	}
+	*advance = 6;
+	if (!ua_classic_batch(cmd, 64, banks, ARRAY_SIZE(banks), 0x43df5780, next) ||
+	    cmd[7] != ONE || cmd[11] < 0x3ee4b3b6 || cmd[11] > (se ? 0x4232ac66 : 0x43df5780) ||
+	    cmd[23] != ONE || cmd[27] > 0x404a62c2 || cmd[31] > 0x404a62c2 ||
+	    (cmd[59] && !(se && cmd[59] == 0x3a5a399a)))
+		return false;
+	/* Three modes, two slopes. Only one gain and one pole selector
+	 * may be nonzero. The high-pass bank has its own selector. */
+	if (cmd[35] == ONE && !cmd[39] && !cmd[43])
+		return !cmd[47] && ((cmd[51] == ONE && !cmd[55]) || (!cmd[51] && cmd[55] == ONE));
+	if (cmd[35] || (cmd[39] && cmd[43]))
+		return false;
+	if (cmd[39])
+		return (cmd[39] == 0x404a62c2 && !cmd[47] && cmd[51] == ONE && !cmd[55]) ||
+		       (cmd[39] == 0x40000000 && cmd[47] == ONE && !cmd[51] && !cmd[55]);
+	return (cmd[43] == 0x41200000 && !cmd[47] && !cmd[51] && cmd[55] == ONE) ||
+	       (cmd[43] == 0x40800000 && cmd[47] == ONE && !cmd[51] && !cmd[55]);
+}
+
 /* One native edit. The service validates full pre/post observations.
  * Most banks reserve two additional sequence numbers. Raw uses its
  * own counters, six per distortion edit and nine per gain edit.
@@ -1258,6 +1436,11 @@ static bool ua_classic_write(const struct ua_mkii_classic *p, const u32 *cmd,
 	case 2226:
 		*advance = 0;
 		return ua_grid_subsynth(cmd, nw, next);
+	case 2091:
+		return ua_moog_write(p->moog_se, cmd, nw, next, advance);
+	case 2222:
+		*advance = 0;
+		return ua_moogxl_write(cmd, nw);
 	case 2153:
 	case 2076:
 	case 2077:

@@ -71,6 +71,15 @@ PROFILES = {
     "subsynth": Profile(36, 2226,
                         "d2e41f2d8a8c3887201772964f43d1819ecb71f5eaf46aaf83ef81e6e74b65d2",
                         "287fb3f4db9402288bb28fb45c076d0d4c7d7d3bc8a461f4feb08eb3bcff60cd"),
+    "moog": Profile(25, 2091,
+                    "509f88f0b4db504574539177370597b320fff130ec982bfe67eef55c53470080",
+                    "121f2bac699de58f43b1cf00eb1309ebe4a870346c7f20b92c9704915e96a55f"),
+    "moogse": Profile(26, 2091,
+                      "10f8846f732b5dbace0e23987423a8f2930c6030d0035c1ae7090a2cc2491c40",
+                      "64213d8ac2e99814208a4bc0df7277aa5ce940edcb43cbc4ccf07af79d593fe3"),
+    "moogxl": Profile(27, 2222,
+                      "a49df3551ec7fa72d2d5dacdf431795040279ce0451da2d35bbbd623692270cf",
+                      "7504560795e2dfac98ace6cbb44f4d3ae589e8f3486d57dac7d25ace4a1c5e68"),
     "neve88legacy": Profile(15, 2080,
                             "46adf085c9c84b5de89a532bd5cc1313940352bc9f7c17c162153ecb637bfe93",
                             "bb8f74e22bcb625bd881e9daf4f5be082b8f647b7e77b33723305e66e052d568"),
@@ -82,7 +91,8 @@ PROFILES = {
 # Live-only recipes for the four-lane transport. Never accept these as a
 # fixed cold-session insert on older installations.
 NEVE88 = frozenset(("neve88legacy", "neve88"))
-GRID = frozenset(("maag", "helios", "pultecpro", "ua610b", "inflator", "envolution", "raw", "subsynth"))
+GRID = frozenset(("maag", "helios", "pultecpro", "ua610b", "inflator", "envolution", "raw", "subsynth",
+                  "moog", "moogse", "moogxl"))
 LIVE_ONLY = NEVE88 | GRID
 
 

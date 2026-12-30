@@ -44,6 +44,51 @@ def _scalar(i, row, offset):
     return Group((i,), spans, spans)
 
 
+# The two 2091 variants republish the same pair of marked banks. SE
+# additionally publishes its resonance flag at row 7, word 17 before
+# the scalar. Other bank edits must retain this flag.
+_MOOG_BANKS = ((10, 7, 0), *_scalars(10, 8, 9), (10, 11, 0),
+               (7, 7, -1), *_scalars(7, 10, 8, 9, *range(11, 18)), (7, 18, -1))
+
+
+def _moog(se):
+    return Layout(2091, 21, ((6, 31, 1), (6, 39, 10), (7, 7, 12), (10, 7, 3), (10, 11, 1)), (
+        _scalar(0, 6, 43),
+        Group((1,), ((7, 17, 1), (6, 44, 1)), (*_MOOG_BANKS, (6, 44, 1))) if se else _scalar(1, 6, 44),
+        Group((2, 3, 5, 6), ((7, 8, 9 if se else 10),), _MOOG_BANKS),
+        Group((4,) if se else (4, 15), ((10, 9, 1),), _MOOG_BANKS),
+        _scalar(7, 6, 31), _scalar(8, 6, 40), _scalar(9, 6, 39), _scalar(10, 6, 41),
+        Group((11,), ((6, 47, 2),), _scalars(6, 47, 48)),
+        _scalar(12, 6, 42), Group((13, 14), ((6, 45, 2),), _scalars(6, 45, 46))))
+
+
+def _xl(indices, *offsets):
+    spans = _scalars(6, *offsets)
+    return Group(indices, spans, spans)
+
+
+# The XL range switches emit two identical copies of the rate pair.
+# Boost also republishes the current volume, mix and mono output settings.
+_XL_OUTPUT = _scalars(6, 80, 81, 82, 84)
+_XL_DRIVE = _scalars(6, 61, 62)
+_XL_ENV = _scalars(6, 529, 530)
+_XL = Layout(2222, 1, (
+    (6, 33, 1), (6, 36, 2), (6, 61, 16), (6, 77, 8),
+    *((6, i, 6) for i in (157, 179, 201, 223)), (6, 331, 1), (6, 341, 4), (6, 346, 1),
+    (6, 349, 7), (6, 371, 4), (6, 529, 2), (7, 7, 2), (7, 10, 1), (14, 10, 2), (15, 10, 2)), (
+    _xl((0,), 75, 355), _xl((1,), 76, 341), _xl((2, 3), 343, 344, 78, 79, 346),
+    _xl((4,), 77, 349), _scalar(5, 6, 331),
+    Group((6,), _scalars(6, 61), _XL_DRIVE),
+    Group((7,), _scalars(6, 62), _XL_DRIVE + _XL_OUTPUT),
+    Group((8,), _scalars(6, 80), _XL_OUTPUT), Group((9,), _scalars(6, 81), _XL_OUTPUT),
+    _scalar(10, 6, 63), _scalar(11, 6, 64),
+    Group((12,), _scalars(6, 529), _XL_ENV), Group((13,), _scalars(6, 530), _XL_ENV),
+    _xl((14,), 371, 372, 373, 374),
+    Group((15,), _scalars(6, 69, 73), _scalars(6, 69, 73) * 2), _scalar(16, 6, 71),
+    Group((17,), _scalars(6, 70, 74), _scalars(6, 70, 74) * 2), _scalar(18, 6, 72),
+    _xl((19,), 350, 65), _xl((20, 21), 351, 352, 353, 354, 67, 68)))
+
+
 # Helios republishes EQ and output in every edit. Only the changed group's
 # payload comes from the new cell. The other bank must still match readback.
 _HELIOS = ((13, 7, 0), (13, 8, 23), (13, 40, 0),
@@ -120,6 +165,9 @@ LAYOUTS = {
         _sub(12, (15, 10)), _sub(13, (25, 10)), _sub(14, (35, 15), (131, 1)),
         _sub(15, (10, 1), (113, 5)))),
 
+    "moog": _moog(False),
+    "moogse": _moog(True),
+    "moogxl": _XL,
     "maag": Layout(2153, 1, ((13, 25, 13),),
                    (*(_scalar(i, 13, 30+i) for i in range(5)), Group((5, 6), _AIR, _AIR),
                     _scalar(7, 13, 36))),
