@@ -63,19 +63,19 @@ class Insert(NamedTuple):
     def releases(self):
         return sum(item.usage().modules - item.shared_releases for item in self.attempts() if item.inserts)
 
-    def dual_events(self):
+    def lane_events(self):
         # Reconstruct the interleaved timeline independently of retirement order.
         items = {item.sequence: item for item in self.attempts() if item.queries == 2}
         active, seen, releases = {}, set(), 0
         last_load = 0
         lines = []
         for seq, placed in self.events:
-            need(seq in items, "unknown dual insert sequence")
+            need(seq in items, "unknown insert sequence")
             item = items[seq]
             handle, lane = item.handle, item.lane
             if placed:
-                need(seq > last_load and handle and handle not in seen and lane in (0, 1)
-                     and lane not in active, "duplicate dual placement")
+                need(seq > last_load and handle and handle not in seen and lane in range(self.lanes)
+                     and lane not in active, "duplicate lane placement")
                 last_load = seq
                 seen.add(handle)
                 active[lane] = seq
@@ -83,18 +83,18 @@ class Insert(NamedTuple):
                           "placed on DSP 1 (not routed)",
                           f"plug-in host: instance {handle} started on its DSP input"]
             else:
-                need(active.pop(lane, None) == seq and item.inserts, "stale dual retirement")
+                need(active.pop(lane, None) == seq and item.inserts, "stale lane retirement")
                 releases += item.usage().modules - item.shared_releases
                 lines += [release_receipt(releases),
                           f"plug-in host: instance {handle} retired on DSP input {24 + lane}"]
         need(len(seen) == len(items) and releases == self.releases()
              and set(active.values()) == {s for s, i in items.items() if not i.inserts},
-             "incomplete dual history")
+             "incomplete insert history")
         return lines
 
     def marker(self):
-        if self.lanes == 2:
-            lines = self.dual_events()
+        if self.lanes > 1:
+            lines = self.lane_events()
             return lines[-1] if lines else "registered as "
         for item in reversed(self.attempts()):
             if item.inserts:
@@ -116,7 +116,7 @@ class Insert(NamedTuple):
             return sum(item.queries for item in self.attempts()), 0, 0, 0, 0, 0, 0
         if not (live or stopped):
             return (0,) * 7
-        # Five shared modules, two analog strips and one or two Virtual strips.
+        # Five shared modules, two analog strips and one strip per Virtual channel.
         strips = 2 + self.lanes
         tx, uploads, fills, specs, writes = 5 + strips, 5, 20 + 6 * self.lanes, strips, 2 * strips
         for item in self.attempts():
@@ -201,7 +201,7 @@ def verify_config(config):
 
 
 def check_map(text, *, insert=False, lanes=1):
-    need(lanes == 1 or (insert and lanes == 2), "unsupported lane count")
+    need(lanes == 1 or (insert and lanes in (2, 4)), "unsupported lane count")
     for pattern in (
         r"io_map\s+1 \(descriptor layout(?:, auto)?\)",
         r"model\s+Apollo Twin MkII \(device type 0x92\)",
@@ -215,11 +215,9 @@ def check_map(text, *, insert=False, lanes=1):
     capture = (1, 2, 0x901, 0x902)
     playback = (0x901, 0x902)
     if insert:
-        capture += (0x701,)
-        playback += (0xa03, 0xa04, 0x701)
-        if lanes == 2:
-            capture += (0x702,)
-            playback += (0x702,)
+        virtual = tuple(range(0x701, 0x701 + lanes))
+        capture += virtual
+        playback += (0xa03, 0xa04) + virtual
     for direction, ids in [("record", capture), ("playback", playback)]:
         parts = text.split("\n" + direction + ": ")
         if len(parts) != 2:
@@ -404,7 +402,7 @@ def log_check(log, bdf, stopped=False, finished=False, *, upstream=(), preflight
         # releases cumulatively since the cold probe, including the effect.
         events = [s for s in lines if "teardown" in s or "instance " in s
                   or s.startswith("input strips: queued")]
-        expected = insert.dual_events() if insert.lanes == 2 else []
+        expected = insert.lane_events() if insert.lanes > 1 else []
         releases = 0
         for item in insert.attempts() if insert.lanes == 1 else ():
             if item.queries != 2:
@@ -448,7 +446,7 @@ def state(clock, dsp, host, live, stopped=False, *, expected=NATIVE, insert=None
 
     virtual = (1 << insert.lanes) - 1 if insert is not None else 0
     if insert is not None:
-        need(insert.lanes in (1, 2), "unsupported lane count")
+        need(insert.lanes in (1, 2, 4), "unsupported lane count")
         queries = admitted = 0
         for item in insert.attempts():
             need(expected in (NATIVE, COLD) and item.inserts in (0, 1)
@@ -464,15 +462,15 @@ def state(clock, dsp, host, live, stopped=False, *, expected=NATIVE, insert=None
         cells = 2 * (2 + insert.lanes) if live or stopped else 0
         require(rf"^bus_coef_cache\s+{cells} of 448 cells, 0 replay\(s\)$", dsp)
         if live:
-            require(r"^  strip 2: Virtual 1 \(DSP input 24\), instance 0x9d108, live ", dsp)
-            if insert.lanes == 2:
-                require(r"^  strip 3: Virtual 2 \(DSP input 25\), instance 0x9d0e2, live ", dsp)
+            for lane in range(insert.lanes):
+                require(rf"^  strip {lane + 2}: Virtual {lane + 1} \(DSP input {24 + lane}\), "
+                        rf"instance 0x{0x9d108 - lane * 38:x}, live ", dsp)
     require(rf"^plug-in host\s+plugin_host={int(insert is not None)}, active, epoch {3 if stopped else 2}$", host)
     require(r"^transactions: 0 held \(0 bytes\), 0 awaiting replies, 0 leaked$", host)
     require(r"^catalog: 5 module\(s\)$", host)
     require(r"^instances: 0$", host)
     require(
-        rf"^input strips\s+on \(input_strips=1, mask 0x3, virtual 0x{virtual}, form sdk\), state "
+        rf"^input strips\s+on \(input_strips=1, mask 0x3, virtual 0x{virtual:x}, form sdk\), state "
         + ("live" if live else "idle")
         + "$",
         dsp,
@@ -504,9 +502,11 @@ def state(clock, dsp, host, live, stopped=False, *, expected=NATIVE, insert=None
         transactions(block, i, live, stopped, insert)
         if insert is not None and live:
             used = re.findall(r"^  pool [0-3]: .* used (\d+) .* allocations (\d+) holds \2$", block, re.M)
-            retained = ([("994", "5"), ("206", "10"), ("32", "2"), ("17440", "14")]
-                        if insert.lanes == 1 else
-                        [("994", "5"), ("244", "12"), ("32", "2"), ("18464", "18")])
+            # Each retained Virtual strip adds two allocations in pool 1
+            # (38 words) and four in pool 3 (1,024 words).
+            n = insert.lanes
+            retained = [("994", "5"), (str(168 + 38 * n), str(8 + 2 * n)),
+                        ("32", "2"), (str(16416 + 1024 * n), str(10 + 4 * n))]
             need(used == (retained if i else [("0", "0")] * 4), "unexpected carrier allocation")
         if live:
             require(rf"^dsp {i}: .*rings allocated$", dsp)

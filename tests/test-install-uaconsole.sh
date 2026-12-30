@@ -66,7 +66,12 @@ run --prefix "$prefix" --uninstall
 # Stand in for a checkout with a prebuilt bridge, even on a clean CI runner.
 mkdir -p fixture/{scripts,mixer-engine/audio}
 ln -s "$repo"/{console-rs,tools,driver,devices,vst3} fixture/
-ln -s "$repo"/scripts/{install-uaconsole,oa-log,oa-cli}.sh fixture/scripts/
+ln -s "$repo"/scripts/{oa-log,oa-cli}.sh fixture/scripts/
+# Default-prefix installs must ignore any real system service markers.
+# Only the disposable installer sees a test root when PREFIX is empty.
+sed 's|^SERVICE_ROOT="\${PREFIX}/|SERVICE_ROOT="${PREFIX:-$HOME}/|' \
+    "$repo/scripts/install-uaconsole.sh" > fixture/scripts/install-uaconsole.sh
+grep -Fq 'SERVICE_ROOT="${PREFIX:-$HOME}/' fixture/scripts/install-uaconsole.sh
 ln -s "$repo"/mixer-engine/{*.py,device_maps} fixture/mixer-engine/
 touch fixture/mixer-engine/local_only.py
 repo="$tmp/fixture"
@@ -367,6 +372,12 @@ assert twin.insert_options() == ("off", ["off", "1176", "gray", "live"])
 CHECK
 
 rm "$dual_marker"
+four_marker="${marker%/*}/desktop-live-4"
+touch "$four_marker"
+run --prefix "$prefix" "${live[@]}"
+grep -Fq 'Four Virtual channels reserved.' log
+[[ -x "$live_worker" && -d "$vst3" && -d "$extra" && ! -e "$bx_bundle" && ! -e "$rev_bundle" ]]
+rm "$four_marker"
 run --prefix "$prefix" "${live[@]}"
 diff -qr --exclude=.installed-by-uaconsole -- "$bx_source" "$bx_bundle"
 [[ ! -e "$rev_bundle" ]]

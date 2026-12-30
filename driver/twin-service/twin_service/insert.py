@@ -262,13 +262,13 @@ class Lane:
 
 
 class LiveInsertLease(InsertLease):
-    """One raw owner serializes lifecycle operations for up to two mono lanes."""
+    """One raw owner serializes lifecycle operations on the reserved Virtual channels."""
 
     dynamic = True
 
     def __init__(self, lanes=1):
         super().__init__("live")
-        need(lanes in (1, 2), "unsupported lane count")
+        need(lanes in (1, 2, 4), "unsupported lane count")
         self.lanes = lanes
         self.slots = [Lane(i) for i in range(lanes)]
         self.events = []
@@ -281,13 +281,16 @@ class LiveInsertLease(InsertLease):
         return [s for s in self.slots if s is not slot and s.host is not None]
 
     def shared(self, slot):
-        return sum(len(slot.modules & other.modules) for other in self.peers(slot))
+        # A module shared by three or four clients still uploads once and
+        # is released by its last user, irrespective of retirement order.
+        resident = frozenset().union(*(s.modules for s in self.peers(slot)))
+        return len(slot.modules & resident)
 
     def counts(self):
         if self.lanes == 1:
             return self.snapshot(self.slots[0])._replace(previous=tuple(self.history))
         active = [self.snapshot(s) for s in self.slots if s.host is not None]
-        return validation.Insert(lanes=2, previous=(*self.history, *active), events=tuple(self.events))
+        return validation.Insert(lanes=self.lanes, previous=(*self.history, *active), events=tuple(self.events))
 
     def snapshot(self, slot):
         item = self.host_counts(slot.host)
@@ -339,13 +342,13 @@ class LiveInsertLease(InsertLease):
         for slot in reversed(self.slots):
             if slot.host is not None:
                 slot.host.destroy(transported=started)
-                if self.lanes == 2:
+                if self.lanes > 1:
                     self.archive(slot)
 
     def archive(self, slot):
         receipt = self.snapshot(slot)
         self.history.append(receipt)
-        if self.lanes == 2 and receipt.inserts:
+        if self.lanes > 1 and receipt.inserts:
             self.events.append((slot.sequence, False))
         usage = receipt.usage() if receipt.inserts else None
         print(f"Virtual {slot.index + 1} seq={receipt.sequence} key={receipt.key} handle={receipt.handle} "
@@ -364,15 +367,15 @@ class LiveInsertLease(InsertLease):
         keys = {0: "1176", **{profile.code: key for key, profile in PROFILES.items()}}
         need(code in keys, "unsupported live insert class")
         key = keys[code]
-        if (self.lanes == 2 and key == "bx20") or not self.device.live_title(key):
+        if (self.lanes > 1 and key == "bx20") or not self.device.live_title(key):
             print(f"Virtual {slot.index + 1} seq={slot.sequence} key={key} unavailable", file=sys.stderr)
             return False
         # Only local bundle parsing is recoverable here. Device identity,
         # capabilities and board I/O stay outside the refusal handler.
         try:
             bundle = self.load_bundle(key)
-            options = dict(lane=slot.index, peers=lambda: len(self.peers(slot))) if self.lanes == 2 else {}
-            host = Host(self.fd, bundle, streaming=True, **options)
+            peers = (lambda: len(self.peers(slot))) if self.lanes > 1 else None
+            host = Host(self.fd, bundle, streaming=True, lane=slot.index, peers=peers, capacity=self.lanes)
             need(host.code == code, "unexpected profile identity")
         except (OSError, ValueError, RuntimeError, KeyError) as error:
             print(f"Virtual {slot.index + 1} seq={slot.sequence} key={key} bundle rejected: {error}",
@@ -390,7 +393,7 @@ class LiveInsertLease(InsertLease):
         except StageUnavailable:
             self.archive(slot)  # The successful board query still counts.
             return False
-        if self.lanes == 2:
+        if self.lanes > 1:
             self.events.append((slot.sequence, True))
         return True
 

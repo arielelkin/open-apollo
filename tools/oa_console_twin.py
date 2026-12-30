@@ -82,15 +82,21 @@ def installed_bundle(key):
             and any(p.is_file() for p in contents.glob(f"*-linux/{name}.so")))
 
 
+def live_lanes():
+    counts = [n for n in (2, 4) if (profile.ROOT / f"desktop-live-{n}").is_file()]
+    need(len(counts) <= 1, "conflicting live lane counts")
+    return counts[0] if counts else 1
+
+
 def insert_options():
     """Derive the DAW's choices from matched service profiles and user bundles."""
     keys = ("1176", *classic_keys())
     options = ["off"]
     live = (profile.ROOT / "desktop-live").is_file()
-    dual = live and (profile.ROOT / "desktop-live-2").is_file()
+    multi = live and live_lanes() > 1
     if (ENGINE / "vst3_1176.py").is_file():
         for key in keys:
-            if (live and key == "reve") or (dual and key == "bx20"):
+            if (live and key == "reve") or (multi and key == "bx20"):
                 continue
             if not (profile.ROOT / ("desktop-" + key)).is_file():
                 continue
@@ -206,14 +212,14 @@ def connection(cancelled):
                         peer.sendall(line)
                         if insert and op == "grant":
                             control = lease.enter_context(receive_control(peer))
-                        reply = stream.readline(34)
+                        reply = stream.readline(64)
                     except (BrokenPipeError, EOFError) as error:
                         # The Console pipe closing means quit. A lost
                         # service connection must take the fault path.
                         raise RuntimeError("Twin service lost at " + op) from error
                     if insert and op in ("ping", "activate") and reply == b"inactive " + line:
                         return False
-                    if insert and op == "ping" and re.fullmatch(rb"active [a-z0-9]{1,12}(?:,[a-z0-9]{1,12})?\n", reply):
+                    if insert and op == "ping" and re.fullmatch(rb"active [a-z0-9]{1,12}(?:,[a-z0-9]{1,12}){0,3}\n", reply):
                         return reply[7:-1].decode("ascii")
                     need(reply == b"ok " + line, "Twin service failed at " + op)
                     return control
@@ -372,8 +378,8 @@ class Twin:
             # this optional profile. The ordinary audio install is unchanged.
             self.insert_key, options = insert_options()
             if self.insert_key != "off" and self.insert_key in options:
-                if self.insert_key == "live" and (profile.ROOT / "desktop-live-2").is_file():
-                    self.insert_lanes = 2
+                if self.insert_key == "live":
+                    self.insert_lanes = live_lanes()
                 self.insert_titles = (tuple(k for k in options if k not in ("live", "off"))
                                       if self.insert_key == "live" else (self.insert_key,))
                 for key in self.insert_titles:

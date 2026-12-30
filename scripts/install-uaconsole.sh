@@ -617,8 +617,8 @@ install_files() {
             exit 1
         fi
         for key in "${VST3_KEYS[@]}"; do
-            if [[ "$key" == bx20 && -n "$LIVE_HELPER" && -f "$SERVICE_ROOT/desktop-live-2" ]]; then
-                info "Skipping BX 20. This build uses two live lanes."
+            if [[ "$key" == bx20 && -n "$LIVE_HELPER" && ( -f "$SERVICE_ROOT/desktop-live-2" || -f "$SERVICE_ROOT/desktop-live-4" ) ]]; then
+                info "Skipping the mono BX 20. This build uses multiple live lanes."
                 continue
             fi
             if [[ "$key" == reve && -n "$LIVE_HELPER" ]]; then
@@ -779,7 +779,9 @@ main() {
             if [[ -n "$LIVE_HELPER" ]]; then
                 echo "  DAW plug-ins start enabled unless you previously switched them off."
                 echo "  Console reserves the virtual routes. Effects load only when the DAW uses them."
-                if [[ -f "$SERVICE_ROOT/desktop-live-2" ]]; then
+                if [[ -f "$SERVICE_ROOT/desktop-live-4" ]]; then
+                    echo "  Four Virtual channels reserved. Simultaneous effects depend on DSP capacity."
+                elif [[ -f "$SERVICE_ROOT/desktop-live-2" ]]; then
                     echo "  Choose up to two simultaneous mono inserts in your DAW."
                 else
                     echo "  Choose a plug-in in your DAW. One mono insert can use the Twin at a time."

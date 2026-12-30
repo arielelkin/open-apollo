@@ -2,7 +2,7 @@
 #include "live_fixture.h"
 #include <pthread.h>
 
-// Two concurrent mono processors. Distinct signed sequences and nonperiod
+// Concurrent mono processors. Distinct signed sequences and nonperiod
 // delays catch a misplaced frame, swapped returns and shared queue state.
 struct Track {
     Connection endpoint;
@@ -96,7 +96,9 @@ struct Track {
     ~Track() { if (edits >= 0) close(edits); }
 };
 
-int main() {
+int main(int argc, char** argv) {
+    check(argc == 1 || (argc == 2 && std::string_view(argv[1]) == "four"));
+    const unsigned lanes = argc == 2 ? 4 : 2;
     auto name = "test-dual-" + std::to_string(getpid());
     check(!setenv(OA_ENV "_SESSION", name.c_str(), 1));
     check(!unsetenv(OA_ENV "_PEER_UID"));
@@ -106,12 +108,12 @@ int main() {
     check(!pipe(line));
     check(dup2(monitor[0], STDIN_FILENO) == STDIN_FILENO);
     check(dup2(line[1], STDOUT_FILENO) == STDOUT_FILENO);
-    int32_t capture[quantum * INPUTS]{}, sendLane[2 * quantum], packet[quantum * OUTPUTS]{};
+    int32_t capture[quantum * INPUTS]{}, sendLane[4 * quantum]{}, packet[quantum * OUTPUTS]{};
     int32_t output[quantum * OUTPUTS], dry[quantum * 2];
-    constexpr unsigned lag[]{3793, 4139};
-    int32_t cable[2][Calibration::maxLag]{};
+    constexpr unsigned lag[]{3793, 4139, 3703, 4837};
+    int32_t cable[4][Calibration::maxLag]{};
     unsigned period = 0;
-    Track* tracks[2]{};
+    Track* tracks[4]{};
     bool crossed = false;
     bool probing = true;
     bool liveLeak = false;
@@ -126,15 +128,15 @@ int main() {
             auto* p = capture + i * INPUTS;
             p[0] = frame;
             p[1] = -int(frame);
-            p[4] = cable[0][frame % lag[0]];
-            p[5] = cable[1][frame % lag[1]];
+            for (unsigned l = 0; l < lanes; ++l)
+                p[4 + l] = cable[l][frame % lag[l]];
             if (crossed)
-                p[4] = -p[5];
+                p[4] = -p[3 + lanes];
             if (liveLeak)
                 p[5] = p[4];
         }
         check(send(monitor[1], packet, sizeof(packet), 0) == sizeof(packet));
-        std::fill_n(sendLane, 2 * quantum, INT32_MAX);
+        std::fill_n(sendLane, lanes * quantum, INT32_MAX);
         check(session.period(capture, sendLane, output, 3321) == 0);
         oa_insert_start pull{};
         check(recv(monitor[1], &pull, sizeof(pull), MSG_TRUNC) == (period ? 8 : 16));
@@ -143,7 +145,7 @@ int main() {
         for (unsigned i = 0; i < quantum; ++i) {
             check(dry[2 * i] == capture[i * INPUTS] && dry[2 * i + 1] == capture[i * INPUTS + 1]);
             auto frame = period * quantum + i;
-            for (unsigned l = 0; l < 2; ++l) {
+            for (unsigned l = 0; l < lanes; ++l) {
                 int32_t value = sendLane[l * quantum + i];
                 cable[l][frame % lag[l]] = value / (l ? 4 : 2);
                 if (probing && value) {
@@ -168,7 +170,7 @@ int main() {
             check(errno == EAGAIN && period < 1500);
             step(session);
         }
-        check(result == expected && pilots == 1020);
+        check(result == expected && pilots == lanes * 510);
     };
     {
         LiveSession invalid(service[0], ready[0], 3);
@@ -179,23 +181,23 @@ int main() {
     int bad[2];
     check(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, bad));
     {
-        LiveSession leak(bad[0], ready[0], 2);
-        // Only cross the second pilot. V1 must first calibrate normally.
+        LiveSession leak(bad[0], ready[0], lanes);
+        // Only cross the last pilot. V1 must first calibrate normally.
         crossed = false;
         check(leak.start(name.c_str(), "1176"));
         char result = 0;
         while (recv(ready[1], &result, 1, MSG_DONTWAIT) < 0) {
             check(errno == EAGAIN && period < 1500);
-            crossed = period >= Calibration::frames / quantum;
+            crossed = period >= (lanes - 1) * Calibration::frames / quantum;
             step(leak);
         }
-        check(result == 'D' && pilots == 1020);
+        check(result == 'D' && pilots == lanes * 510);
         crossed = false;
     }
     close(bad[0]);
     close(bad[1]);
 
-    LiveSession session(service[0], ready[0], 2);
+    LiveSession session(service[0], ready[0], lanes);
     start(session, 'R');
     probing = false;
     packet[0] = INT32_MAX;
@@ -260,7 +262,7 @@ int main() {
     // scheduler skew to one quantum. Miss callbacks on just one lane.
     auto concurrent = [&](Track& stalled, unsigned gap, unsigned periods) {
         pthread_barrier_t clock;
-        check(!pthread_barrier_init(&clock, nullptr, 3));
+        check(!pthread_barrier_init(&clock, nullptr, 1 + lanes));
         auto produce = [&](Track* t) {
             for (unsigned i = 0; i < periods; ++i) {
                 pthread_barrier_wait(&clock);
@@ -269,17 +271,68 @@ int main() {
                 pthread_barrier_wait(&clock);
             }
         };
-        std::thread a(produce, tracks[0]), b(produce, tracks[1]);
+        std::array<std::thread, OA_MAX_VIRTUAL_LANES> workers;
+        for (unsigned i = 0; i < lanes; ++i)
+            workers[i] = std::thread(produce, tracks[i]);
         for (unsigned i = 0; i < periods; ++i) {
             pthread_barrier_wait(&clock);
             step(session, true);
             pthread_barrier_wait(&clock);
         }
-        a.join();
-        b.join();
+        for (unsigned i = 0; i < lanes; ++i)
+            workers[i].join();
         check(!pthread_barrier_destroy(&clock));
     };
-    for (auto* stalled : tracks) {
+    if (lanes == 4) {
+        Track third(2, 3, 2, 4096), fourth(3, 4, 0, 5120);
+        for (auto* t : {&third, &fourth}) {
+            tracks[t->lane] = t;
+            command(t->message(1));
+            activate(*t);
+        }
+        for (auto* t : tracks)
+            t->plugin.setKnob(0, t->knob += 64);
+        run(120);
+        for (auto* t : tracks)
+            t->verified();
+
+        // True concurrent callbacks with one processor suspended. Its
+        // peers must retain their PDC, ticket streams and run number.
+        concurrent(fourth, 4, 80);
+        concurrent(fourth, 48, 48);
+        for (auto* t : {&left, &right, &third}) {
+            t->verified();
+            check(t->endpoint.audio->run.load() == 1);
+        }
+        fourth.restartAfterGap();
+        concurrent(fourth, 0, 100);
+        for (auto* t : tracks)
+            t->verified();
+
+        // The fifth client stays delayed dry. Free a middle lane while
+        // the others keep processing, then reuse it with a different title.
+        Track queued(1, 5, 2, 7040);
+        for (unsigned i = 0; i < 100; ++i) {
+            queued.process();
+            step(session);
+        }
+        check(queued.plugin.state() == busyDSP);
+        release(right);
+        tracks[1] = &queued;
+        command(queued.message(1));
+        activate(queued);
+        release(left);
+        release(queued);
+        run(120);
+        third.verified();
+        fourth.verified();
+        release(third);
+        release(fourth);
+        run(50);
+        check(std::all_of(std::begin(sendLane), std::end(sendLane), [](int x) { return !x; }));
+        return 0;
+    }
+    for (auto* stalled : {&left, &right}) {
         Track& peer = *tracks[1 - stalled->lane];
         const auto peerRun = peer.endpoint.audio->run.load();
         const auto replies = peer.replies;
@@ -302,7 +355,7 @@ int main() {
     right.beginDrift();
     constexpr unsigned periods = 18000;
     for (unsigned i = 1; i <= periods; ++i) {
-        for (auto* t : tracks) {
+        for (auto* t : {&left, &right}) {
             if (i % 1000 == 1) {
                 t->verified();
                 t->plugin.setKnob(0, t->knob = 64 * (32 + 48 * t->lane + i / 1000));

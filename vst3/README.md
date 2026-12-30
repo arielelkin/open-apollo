@@ -59,6 +59,12 @@ edited track, sustained load limits or continuity at the analog outputs.
 Two Grays together and recall of the mixed pair have only been exercised
 with a simulated DSP.
 
+The opt-in four-channel profile uses the Twin's remaining Virtual 3/4
+pair. The PCM tests check the captured channel map and reject writes
+outside the selected outputs. Simulated DAW clients check independent
+automation, delay alignment, a stalled client, a fifth waiting processor
+and reuse of a middle slot. Physical validation still covers two lanes.
+
 For a real-time export wait for **DSP connected** and **Synced**, and
 keep both throughout the pass. A waiting instance can print dry audio.
 A failure before the first wet return leaves the delayed dry signal.

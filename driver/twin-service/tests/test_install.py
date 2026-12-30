@@ -139,6 +139,15 @@ class Install(Offline):
         self.assertEqual((self.root / "desktop-live-2").read_bytes(),
                          (self.root / "ua_apollo.ko.sha256").read_bytes())
         install.discard(dual)
+        self.info["mkii_live_four"] = "1"
+        with self.assertRaisesRegex(RuntimeError, "unsupported four-lane insert driver"):
+            install.write_tree(21, self.firmware, live_inserts=True, live_lanes=4, **opts)
+        self.info["parm"] += "\nmkii_live_lanes:virtual channels"
+        four = install.write_tree(21, self.firmware, live_inserts=True, live_lanes=4, **opts)
+        self.assertEqual(four.keys(), install.installed_files(21).keys())
+        self.assertEqual((self.root / "desktop-live-4").read_bytes(),
+                         (self.root / "ua_apollo.ko.sha256").read_bytes())
+        install.discard(four)
         created = install.write_tree(21, self.firmware, **opts)
         self.assertFalse((self.root / "desktop-live").exists())
         self.assertEqual(created.keys(), install.installed_files(21).keys())

@@ -51,13 +51,15 @@ bool desktop(int card, unsigned& lanes) {
     std::string flag;
 #ifdef OA_LIVE
     if (auto* configured = std::getenv("OA_LIVE_LANES")) {
-        if (std::strcmp(configured, "2") == 0)
+        if (std::strcmp(configured, "4") == 0)
+            lanes = 4;
+        else if (std::strcmp(configured, "2") == 0)
             lanes = 2;
         else if (std::strcmp(configured, "1") != 0)
             return false;
     }
     if (!std::getline(std::ifstream(module / "parameters/input_strips_virtual"), flag) ||
-        flag != (lanes == 2 ? "3" : "1") ||
+        flag != std::to_string((1u << lanes) - 1) ||
         !std::getline(std::ifstream(module / "parameters/mkii_live_insert"), flag) || flag != "Y")
         return false;
 #endif

@@ -132,9 +132,17 @@ impl Desktop {
             serde_json::from_str(include_str!("../../../../vst3/classics.json")).unwrap()
         });
         let selection = self.status["daw"].as_str()?;
-        if let Some((a, b)) = selection.split_once(',') {
+        if selection.contains(',') {
             let known = |key: &str| key == "1176" || CLASSICS.get(key).is_some();
-            return (self.phase() == "ready" && known(a) && known(b)).then_some("2 DAW inserts");
+            if self.phase() != "ready" || !selection.split(',').all(known) {
+                return None;
+            }
+            return match selection.split(',').count() {
+                2 => Some("2 DAW inserts"),
+                3 => Some("3 DAW inserts"),
+                4 => Some("4 DAW inserts"),
+                _ => None,
+            };
         }
         match selection {
             "off" if self.phase() == "absent" => Some("Tracking only"),
@@ -266,8 +274,14 @@ mod tests {
             d.status["daw"] = json!(pair);
             assert_eq!(d.daw_title(), Some("2 DAW inserts"));
         }
-        d.status["daw"] = json!("gray,unsupported");
-        assert_eq!(d.daw_title(), None);
+        d.status["daw"] = json!("gray,1176,gray");
+        assert_eq!(d.daw_title(), Some("3 DAW inserts"));
+        d.status["daw"] = json!("gray,1176,gray,eqp");
+        assert_eq!(d.daw_title(), Some("4 DAW inserts"));
+        for invalid in ["gray,unsupported", "1176,,gray", "1176,gray,gray,eqp,eqp"] {
+            d.status["daw"] = json!(invalid);
+            assert_eq!(d.daw_title(), None);
+        }
         d.status["unavailable"] = json!(true);
         assert!(d.daw_unavailable() && !d.daw_active());
         d.status = json!({"phase":"ready", "daw":"silver", "active":false});

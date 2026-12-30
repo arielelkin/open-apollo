@@ -21,14 +21,14 @@ class LiveSession : private DesktopBridge {
         uint64_t clipped = 0, drained = 0, late = 0, invalid = 0;
         double peakPpm = 0, minLead = 0, lastLead = 0;
         int faultAt = -1;
-    } stats[2];
+    } stats[OA_MAX_VIRTUAL_LANES];
     struct Lane {
         WetReturn wet;
         unsigned frame = 0;
         std::optional<Route> route;
         ControlPort control;
         LiveSlot::Phase previous = LiveSlot::idle;
-    } paths[2];
+    } paths[OA_MAX_VIRTUAL_LANES];
 
     void exchange(unsigned lane, const int32_t* capture, int32_t* mono) {
         auto& slot = slots[lane];
@@ -133,7 +133,7 @@ class LiveSession : private DesktopBridge {
 
 public:
     LiveSession(int controlFd, int readyFd, unsigned count = 1)
-        : DesktopBridge(readyFd), lanes(count == 1 || count == 2 ? count : 0),
+        : DesktopBridge(readyFd), lanes(oa_valid_virtual_lanes(count) ? count : 0),
           slots(std::make_unique<LiveSlot[]>(lanes)), broker(controlFd, slots.get(), lanes),
           service(controlFd) {}
     bool start(const char* session, const char* keys) {

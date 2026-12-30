@@ -279,6 +279,20 @@ the same licensed title. The second instance still requires fresh
 authorization. Shared effect modules upload once and release on the last
 reference. A zero-release retirement still requires a confirmed fence.
 
+The separately gated `--live-lanes 4` profile reserves all four Virtual
+channels. It requires `mkii_live_four=1` in the module metadata and the
+`desktop-live-4` permission. The service passes `mkii_live_lanes=4` with
+Virtual mask 15. Two analog and four Virtual strips remain present even
+when the DAW releases every effect. Only one placement can be pending.
+A full set leaves the next processor waiting on its latency-aligned dry
+path. Stop transport and wait for admission before exporting.
+
+Four-channel coverage is software-only. The nine mono profiles fit the
+memory pools in the static budget, even with four copies of the largest
+increment in each pool. This estimate excludes fragmentation and does
+not measure simultaneous processing load. Keep the two-channel profile
+for the hardware-tested desktop workflow.
+
 In the [two-track Ardour check](../../vst3/README.md#change-effects-with-the-daw-open)
 on one Twin MkII DUO, the board admitted three instances across two
 passes on one transport. Both 1176LN Legacy instances shared modules.

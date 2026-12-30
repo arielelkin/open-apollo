@@ -704,7 +704,7 @@ def insert_connection(card, lease):
         if key == "live":
             keys = os.environ.get("OA_LIVE_KEYS", "").split(",")
             lanes = os.environ.get("OA_LIVE_LANES", "1")
-            require(lanes == "1" or (lanes == "2" and "bx20" not in keys), "invalid live DAW lane setup")
+            require(lanes == "1" or (lanes in ("2", "4") and "bx20" not in keys), "invalid live DAW lane setup")
             require(len(keys) == len(set(keys)) and "1176" in keys and
                     set(keys) <= {"1176", *classic_keys()}, "invalid live DAW titles")
         else:

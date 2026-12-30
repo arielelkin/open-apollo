@@ -87,9 +87,11 @@ class Host:
     refusal. Exceptions end the session. Invalidate before closing the fd.
     """
 
-    def __init__(self, fd, bundle, *, streaming=False, lane=0, peers=None):
-        if lane not in (0, 1) or (lane and peers is None) or (peers is not None and not streaming):
+    def __init__(self, fd, bundle, *, streaming=False, lane=0, peers=None, capacity=1):
+        if (capacity not in (1, 2, 4) or lane not in range(capacity)
+                or (capacity > 1) != (peers is not None) or (peers is not None and not streaming)):
             raise ValueError("invalid desktop lane")
+        self.capacity = capacity
         self.lane = lane
         self.peers = peers
         self.streaming = streaming
@@ -123,7 +125,7 @@ class Host:
             if (self.key == "bx20" or recipe["input_pair"] != [24, 32]
                     or set(recipe["resources"][5:]) != set(bundle.modules)
                     or len(recipe["resources"]) != len(bundle.modules) + 5):
-                raise ValueError("unexpected two-lane recipe")
+                raise ValueError("unexpected multi-lane recipe")
         self._phase = "new"
 
     def _begin(self, *expected):
@@ -152,7 +154,7 @@ class Host:
         elif not count:
             operations = 3
         else:
-            operations = 15 if self.peers is not None and count == 1 else 12
+            operations = 15 if count < self.capacity else 12
         self._caps(count, operations)
 
     def authorize(self):
@@ -189,7 +191,7 @@ class Host:
         (_, recipe), *steps = self._calls
         # Override only SYNCH, after validating the original pinned transcript.
         if self.lane:
-            recipe = dict(recipe, input_pair=(25, 32))
+            recipe = dict(recipe, input_pair=(24 + self.lane, 32))
         # The kernel independently queries the board again during CREATE.
         instance = self._driver.create(**dict(recipe, resources=list(map(bytes.fromhex, recipe["resources"]))))
         self.queries += 1

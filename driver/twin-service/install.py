@@ -26,7 +26,7 @@ UNITS = (NAME, "open-apollo-twin@.service")
 CODE = ("__init__.py", "profile.py", "validation.py", "trusted.py", "worker.py")
 SYSTEMCTL = "/usr/bin/systemctl"
 AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays", "desktop-1176", "desktop-live",
-                  "desktop-live-2")
+                  "desktop-live-2", "desktop-live-4")
 HOST = ("desktop_1176.py", "hardware.py", "model_features.py", "plugin_driver.py",
         "plugin_license.py", "legacy_1176.py", "legacy_1176_table.py", "vst3_1176.py")
 CLASSIC_HOST = ("desktop_classics.py", "classic_table.py", "bx20_table.py", "eqp_table.py", "fet_table.py")
@@ -93,10 +93,10 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
         files[ROOT / "preamp-edits"] = (pin, 0o600)
     if allow_preamp_relays:
         files[ROOT / "preamp-relays"] = (pin, 0o600)
-    need(live_lanes in (1, 2) and (live_lanes == 1 or live_inserts),
-         "two lanes require --live-inserts")
-    if live_lanes == 2:
-        files[ROOT / "desktop-live-2"] = (pin, 0o600)
+    need(live_lanes in (1, 2, 4) and (live_lanes == 1 or live_inserts),
+         "multiple lanes require --live-inserts")
+    if live_lanes > 1:
+        files[ROOT / f"desktop-live-{live_lanes}"] = (pin, 0o600)
     if live_inserts:
         need(legacy1176 is not None, "live inserts require --legacy1176")
         files[ROOT / "desktop-live"] = (pin, 0o600)
@@ -250,7 +250,7 @@ def installed_files(uid):
         if os.path.lexists(ROOT / name):
             expected[ROOT].add(name)
     insert = "desktop-1176" in expected[ROOT]
-    if "desktop-live-2" in expected[ROOT]:
+    if expected[ROOT] & {"desktop-live-2", "desktop-live-4"}:
         need("desktop-live" in expected[ROOT], "missing live installation")
     if "desktop-live" in expected[ROOT]:
         need(insert, "missing base insert installation")
@@ -310,8 +310,8 @@ def main():
                         help="include your generated, licensed 1176LN Legacy desktop bundle")
     parser.add_argument("--live-inserts", action="store_true",
                         help="allow sequential Virtual 1 effects during a single desktop session")
-    parser.add_argument("--live-lanes", type=int, choices=(1, 2),
-                        help="enable a second live mono lane with --live-inserts (default one)")
+    parser.add_argument("--live-lanes", type=int, choices=(1, 2, 4),
+                        help="reserve this many Virtual channels with --live-inserts (default one)")
     parser.add_argument("--classic", dest="classics", type=Path, action="append", default=[],
                         help="stage one additional insert for hardware validation (repeatable)")
     parser.add_argument("--allow-idle-clock", action="store_true",

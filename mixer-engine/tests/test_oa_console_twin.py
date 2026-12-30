@@ -44,7 +44,10 @@ class TestService(unittest.TestCase):
     def test_live_ping_only_accepts_a_short_key(self):
         for reply, key in ((b"active 1176\n", "1176"), (b"active gray\n", "gray"),
                            (b"active 1176,gray\n", "1176,gray"), (b"active 1176,1176\n", "1176,1176"),
-                           (b"active gray,,1176\n", "invalid"), (b"active gray,gray,1176\n", "invalid"),
+                           (b"active gray,,1176\n", "invalid"),
+                           (b"active gray,gray,1176\n", "gray,gray,1176"),
+                           (b"active gray,gray,1176,1176\n", "gray,gray,1176,1176"),
+                           (b"active gray,gray,1176,1176,gray\n", "invalid"),
                            (b"ok ping\n", None), (b"inactive ping\n", False),
                            (b"active ../gray\n", "invalid")):
             with self.subTest(reply=reply), patch.object(twin.socket, "socket") as sock:
@@ -556,6 +559,23 @@ elapsed_hrtimer_play {self.generation}
         with self.session() as audio:
             self.assertEqual(self.commands[0], "prepare")
             self.assertEqual(audio.daw_status, dict(daw="gray", active=False, unavailable=True))
+
+    def test_four_session_keeps_all_titles_on_one_desktop(self):
+        self.provision_live()
+        (twin.profile.ROOT / "desktop-live-4").touch()
+        (twin.profile.ROOT / "desktop-bx20").touch()
+        with patch.object(twin, "installed_bundle", return_value=True), self.session() as audio:
+            env = twin.sp.Popen.call_args.kwargs["env"]
+            self.assertEqual(env["OA_LIVE_LANES"], "4")
+            self.assertEqual(env["OA_LIVE_KEYS"], "1176,gray")
+            self.assertEqual(twin.validation.desktop_layout.call_args.kwargs, dict(insert=True, lanes=4))
+            self.assertFalse((self.root / "bx20.active").exists())
+            keys = ("1176,1176,gray", "1176,gray,1176,gray", "1176,1176,gray", None)
+            with patch.object(audio, "request", side_effect=keys):
+                for title in keys:
+                    self.advance(3.1)
+                    audio.check()
+                    self.assertEqual(audio.daw_status, dict(daw=title or "live", active=True, unavailable=False))
 
     def test_dual_session_follows_both_instances_without_republishing(self):
         self.provision_live()

@@ -329,7 +329,8 @@ def test_json_preset_to_live_edit(monkeypatch):
     host.destroy()
 
 
-def test_dual_lane_synch_and_surviving_caps(rig, tmp_path, monkeypatch):
+@pytest.mark.parametrize("lane,capacity", [(1, 2), (1, 4), (2, 4), (3, 4)])
+def test_lane_synch_and_surviving_caps(rig, tmp_path, monkeypatch, lane, capacity):
     bundle = d.load_bundle(tmp_path)
     calls = json.loads(bundle.startup)
     recipe = calls[0][1]
@@ -337,13 +338,13 @@ def test_dual_lane_synch_and_surviving_caps(rig, tmp_path, monkeypatch):
     raw = json.dumps(calls).encode()
     monkeypatch.setitem(d.FILES, "startup.json", hashlib.sha256(raw).hexdigest())
     host = d.Host(42, d.Bundle(raw, bundle.table, bundle.spec, bundle.modules),
-                  streaming=True, lane=1, peers=lambda: 1)
-    rig.ops, rig.instances = 15, 1
+                  streaming=True, lane=lane, peers=lambda: lane, capacity=capacity)
+    rig.ops, rig.instances = 15, lane
 
     def create(**kwargs):
-        assert kwargs["input_pair"] == (25, 32)
+        assert kwargs["input_pair"] == (24 + lane, 32)
         assert kwargs["resources"] == list(map(bytes.fromhex, recipe["resources"]))
-        rig.ops, rig.instances = 12, 2
+        rig.ops, rig.instances = 12, lane + 1
         return NativeInstance(2, 1, 2)
 
     def service(*args, **kwargs):
@@ -356,8 +357,8 @@ def test_dual_lane_synch_and_surviving_caps(rig, tmp_path, monkeypatch):
 
     rig.driver.create.side_effect = create
     rig.driver.service.side_effect = service
-    rig.driver.start.side_effect = lambda _: transition(12, 2)
-    rig.driver.destroy.side_effect = lambda _: transition(15, 1)
+    rig.driver.start.side_effect = lambda _: transition(12 if lane + 1 == capacity else 15, lane + 1)
+    rig.driver.destroy.side_effect = lambda _: transition(15, lane)
     assert host.start()
     host.live(object())
     host.destroy(running=True)

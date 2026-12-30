@@ -358,7 +358,7 @@ elapsed_hrtimer_play 3
                 validation.idle_periods(bad)
 
     def test_desktop_layout_checks_real_slot_references_and_stride(self):
-        def layout(playback_stride=46, record_slot=18, playback_slot=20, dual=False):
+        def layout(playback_stride=46, record_slot=18, playback_slot=20, lanes=1):
             text = [
                 "io_map 1 (descriptor layout)", "model Apollo Twin MkII (device type 0x92)",
                 "public_type 0x12", "rate 48000 Hz",
@@ -368,9 +368,9 @@ elapsed_hrtimer_play 3
                 ("playback", 10, playback_stride, [0, 1, 30, 31, playback_slot],
                  [0x901, 0x902, 0xa03, 0xa04, 0x701]),
             ):
-                if dual:
+                for lane in range(1, lanes):
                     slots.append(slots[-1] + 1)
-                    ids.append(0x702)
+                    ids.append(0x701 + lane)
                 descriptor = dict(zip(slots, ids))
                 slots.extend(i for i in range(stride) if i not in descriptor)
                 text += ["", f"{name}: {count} ALSA channels, DMA frame {stride} slots, S/PDIF mode"]
@@ -380,11 +380,13 @@ elapsed_hrtimer_play 3
                 text.extend(f"  slot {i} 0x{descriptor.get(i, 0):04x}" for i in range(stride))
             return "\n".join(text)
 
-        validation.desktop_layout(layout(dual=True), insert=True, lanes=2)
-        for bad in (layout(), layout(dual=True).replace("slot 19", "slot 17"),
-                    layout(dual=True).replace("0x0702", "0x0701")):
-            with self.assertRaises(ValueError):
-                validation.desktop_layout(bad, insert=True, lanes=2)
+        for lanes in (2, 4):
+            full = layout(lanes=lanes)
+            validation.desktop_layout(full, insert=True, lanes=lanes)
+            for bad in (layout(lanes=lanes - 1), full.replace("slot 19", "slot 17"),
+                        full.replace(f"0x{0x700 + lanes:04x}", "0x0701")):
+                with self.assertRaises(ValueError):
+                    validation.desktop_layout(bad, insert=True, lanes=lanes)
         validation.desktop_layout(layout())
         validation.desktop_layout(layout(), insert=True)
         for bad in (layout(record_slot=19), layout(playback_slot=21),
@@ -422,6 +424,22 @@ elapsed_hrtimer_play 3
                     host.replace("transactions 9", "transactions 8")):
             with self.assertRaises(RuntimeError):
                 validation.state(clock, dsp, bad, True, insert=counts)
+
+    def test_four_virtual_strips_require_exact_carrier_allocations(self):
+        counts = validation.Insert(lanes=4)
+        clock, dsp, host = dsp_snapshot("live", mixed_sent=(11, 5, 44, 6, 12, 0, 0))
+        dsp = dsp.replace("virtual 0x1", "virtual 0xf").replace("6 of 448", "12 of 448")
+        dsp += "\n  strip 3: Virtual 2 (DSP input 25), instance 0x9d0e2, live (taken)"
+        dsp += "\n  strip 4: Virtual 3 (DSP input 26), instance 0x9d0bc, live (taken)"
+        dsp += "\n  strip 5: Virtual 4 (DSP input 27), instance 0x9d096, live (taken)"
+        host = host.replace("used 206", "used 320").replace("used 17440", "used 20512")
+        host = host.replace("allocations 10 holds 10", "allocations 16 holds 16")
+        host = host.replace("allocations 14 holds 14", "allocations 26 holds 26")
+        validation.state(clock, dsp, host, True, insert=counts)
+        for bad in (dsp.replace("12 of 448", "8 of 448"), dsp.replace("input 27", "input 26"),
+                    dsp.replace("0x9d096", "0x9d0bc"), dsp.replace("virtual 0xf", "virtual 0x3")):
+            with self.assertRaises(RuntimeError):
+                validation.state(clock, bad, host, True, insert=counts)
 
     def test_strip_lifecycle_requires_the_matching_dsp_and_host_state(self):
         for phase in ("idle", "live", "stopped"):

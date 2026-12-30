@@ -44,7 +44,7 @@ static int run(const char *device, void *ctx, int (*cycle)(void *, const int32_t
     const int flags = SND_PCM_NONBLOCK | SND_PCM_NO_AUTO_RESAMPLE | SND_PCM_NO_AUTO_CHANNELS |
                       SND_PCM_NO_AUTO_FORMAT | SND_PCM_NO_SOFTVOL;
     int32_t out[DESKTOP_FRAMES * OUTPUTS] = {0};
-    int32_t in[DESKTOP_FRAMES * INPUTS], send[2 * DESKTOP_FRAMES];
+    int32_t in[DESKTOP_FRAMES * INPUTS], send[OA_MAX_VIRTUAL_LANES * DESKTOP_FRAMES];
     const char *stage = NULL;
     snd_pcm_t *play, *rec;
     bool play_ready = false, rec_ready = false, cleanup_failed = false;
@@ -144,7 +144,7 @@ int oa_desktop_virtual_run(int card, void *ctx, oa_desktop_cycle *cycle)
 
 int oa_desktop_virtual_lanes(int card, void *ctx, oa_desktop_cycle *cycle, unsigned lanes)
 {
-    if (card < 0 || !cycle || (lanes != 1 && lanes != 2))
+    if (card < 0 || !cycle || !oa_valid_virtual_lanes(lanes))
         return -EINVAL;
     return run(NULL, ctx, NULL, card, cycle, lanes);
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 #include "calibration.h"
+#include "virtual_pcm.h"
 #include <cstdio>
 #include <cerrno>
 #include <chrono>
@@ -21,21 +22,22 @@ inline constexpr Title liveTitles[] = {
 
 // Keep the measurement out of the mix even when the desktop has music
 // playing. The owner checks the command state of the Virtual send first.
-// Look for both marker bursts on MON, AUX and the other Virtual return.
+// Look for both marker bursts on MON, AUX and the other Virtual returns.
 // This detects leakage distinguishable above other audio on those buses.
 struct LiveProbe : Calibration {
     static_assert(maxLag % quantum == 0 && frames % quantum == 0);
     static constexpr unsigned returns[] = {2, 3, 10, 11, 12, 13};
-    std::array<std::array<float, frames>, std::size(returns) + 1> buses{};
-    unsigned lane = 0;
-    bool dual = false;
+    std::array<std::array<float, frames>, std::size(returns) + OA_MAX_VIRTUAL_LANES - 1> buses{};
+    unsigned lane = 0, lanes = 1;
 
     int32_t sample(unsigned index, const int32_t* input) {
         captured[index] = floating(input[4 + lane]);
         for (size_t i = 0; i < std::size(returns); ++i)
             buses[i][index] = floating(input[returns[i]]);
-        if (dual)
-            buses.back()[index] = floating(input[5 - lane]);
+        size_t bus = std::size(returns);
+        for (unsigned peer = 0; peer < lanes; ++peer)
+            if (peer != lane)
+                buses[bus++][index] = floating(input[4 + peer]);
         // 2048 signed 24-bit counts (-72.25 dBFS) before the effect.
         return stimulus(index) / 64;
     }
@@ -83,7 +85,7 @@ class LiveBroker {
         bool attempted = false;
     } peers[16];
     uint64_t next = 0;
-    Peer* owners[2]{};
+    std::array<Peer*, OA_MAX_VIRTUAL_LANES> owners{};
     LiveSlot* slots;
     const unsigned lanes;
     uint32_t sequence = 0;
@@ -96,12 +98,16 @@ class LiveBroker {
     struct Packet { uint32_t op, seq, value; };
     static_assert(sizeof(Packet) == 12);
 
+    bool occupied() const {
+        return std::any_of(owners.begin(), owners.end(), [](const Peer* p) { return p; });
+    }
+
     // Check lifetime even while the owner is authorizing an effect. A
     // pending client owns no DSP and can disappear at any time.
     Peer* pollClients() {
         Peer* first = nullptr;
         for (auto& peer : peers) {
-            if (&peer == owners[0] || &peer == owners[1] || !peer.link.audio)
+            if (!peer.link.audio || std::find(owners.begin(), owners.end(), &peer) != owners.end())
                 continue;
             if (peer.link.gone()) {
                 peer.link.close();
@@ -112,7 +118,7 @@ class LiveBroker {
                 continue;
             if (!peer.order)
                 peer.order = ++next;
-            if (owners[0] || owners[1] || first)
+            if (occupied() || first)
                 channel.admission.store(Admission::busy);
             if (!first || peer.order < first->order)
                 first = &peer;
@@ -159,7 +165,7 @@ class LiveBroker {
                 fds[count++] = {listener.fd, POLLIN, 0};
             }
         }
-        const bool idle = first && !owners[0] && !owners[1];
+        const bool idle = first && !occupied();
         const int result = poll(fds, count, idle ? (candidate ? 0 : 20) : 2);
         if (stopping.load() || (result < 0 && errno != EINTR) ||
             (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)))
@@ -436,7 +442,7 @@ public:
     }
     bool failed() const { return !healthy(); }
     bool start(const char* session, const char* keys) {
-        if ((lanes != 1 && lanes != 2) || !session || !keys || !*keys)
+        if (!oa_valid_virtual_lanes(lanes) || !session || !keys || !*keys)
             return false;
         std::string_view list(keys);
         size_t used = 0;
@@ -447,7 +453,7 @@ public:
             for (const auto& spec : liveTitles)
                 if (key == spec.key)
                     chosen = &spec;
-            if (!chosen || (lanes == 2 && chosen->spring) || used == std::size(listeners))
+            if (!chosen || (lanes > 1 && chosen->spring) || used == std::size(listeners))
                 return false;
             auto& entry = listeners[used++];
             entry.title = chosen;
@@ -460,7 +466,7 @@ public:
         }
         for (unsigned i = 0; i < lanes; ++i) {
             slots[i].calibration.lane = i;
-            slots[i].calibration.dual = lanes == 2;
+            slots[i].calibration.lanes = lanes;
         }
         slots[0].phase.store(LiveSlot::cold);
         thread = std::thread(&LiveBroker::serve, this);

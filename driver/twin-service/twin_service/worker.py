@@ -44,6 +44,13 @@ def authorized(marker, purpose, module_digest=None):
     return True
 
 
+def installed_lanes(module_digest=None):
+    counts = [n for n in (2, 4)
+              if authorized(ROOT / f"desktop-live-{n}", f"{n}-lane insert", module_digest)]
+    need(len(counts) <= 1, "conflicting live lane counts")
+    return counts[0] if counts else 1
+
+
 def driver_empty():
     """A loaded module with no clients, PCI binding or dependent module."""
     return (
@@ -125,8 +132,7 @@ class Device:
         insert = self.insert is not None
         live_inserts = bool(insert and self.insert.dynamic)
         if live_inserts:
-            need(authorized(ROOT / "desktop-live-2", "dual insert", module_digest)
-                 == (self.insert.lanes == 2), "changed live lane count")
+            need(installed_lanes(module_digest) == self.insert.lanes, "changed live lane count")
             need(authorized(ROOT / "desktop-1176", "desktop insert", module_digest),
                  "missing base insert installation")
         if insert:
@@ -143,6 +149,8 @@ class Device:
         if live_inserts:
             params = dict(params, mkii_live_insert="Y", mkii_classic=0,
                           input_strips_virtual=(1 << self.insert.lanes) - 1)
+            if self.insert.lanes == 4:
+                params["mkii_live_lanes"] = 4
         elif insert and self.insert.code:
             params = dict(params, mkii_classic=self.insert.code, mkii_insert_render_id=self.insert.render_id)
         return dependencies, params, module_digest if allow_relays else None
@@ -347,8 +355,7 @@ class Device:
         self.insert.idle_refs(self.raw_id)
         need(authorized(ROOT / "desktop-live", "live inserts", self.relay_module_digest),
              "live insert permission removed")
-        need(authorized(ROOT / "desktop-live-2", "dual insert", self.relay_module_digest)
-             == (self.insert.lanes == 2), "changed live lane count")
+        need(installed_lanes(self.relay_module_digest) == self.insert.lanes, "changed live lane count")
         try:
             self.active_seat()
         except (OSError, RuntimeError, UnicodeError):
@@ -603,8 +610,7 @@ class Device:
             need(authorized(ROOT / ("desktop-" + key), "desktop insert"), "insert not installed")
             from .insert import InsertLease, LiveInsertLease
             if key == "live":
-                dual = authorized(ROOT / "desktop-live-2", "dual insert")
-                self.insert = LiveInsertLease(lanes=2 if dual else 1)
+                self.insert = LiveInsertLease(lanes=installed_lanes())
             else:
                 self.insert = InsertLease(key)
             op = "prepare"
