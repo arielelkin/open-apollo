@@ -7,7 +7,7 @@ import threading
 from contextlib import nullcontext
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 import pytest
 
@@ -586,6 +586,27 @@ def test_monitor_json_result(client, monkeypatch, capsys, case, result, reads, w
         peer.sendall.assert_called_once_with(f"{offer}\n".encode())
     else:
         sock.assert_not_called()
+
+
+def test_monitor_text_connection_failure_after_dispatch(client, monkeypatch, capsys):
+    requests = []
+
+    def replies(*_):
+        if len(requests) == 1:
+            yield dict(path="/devices/0", parameters=dict(func_id=1), data=control_map("desktop3 mute"))
+        else:
+            raise OSError("observer disconnected")
+
+    conn = SimpleNamespace(sock=nullcontext(), send=requests.append, messages=replies)
+    monkeypatch.setattr(client, "Conn", lambda *_: conn)
+    accept_offer = MagicMock(return_value=0)
+    monkeypatch.setattr(client, "accept_offer", accept_offer)
+    assert client.main("monitor --socket /unused mute off".split()) == 1
+    accept_offer.assert_called_once_with(ANY, f"{TOKEN} mute 0", None)
+    out, err = capsys.readouterr()
+    assert not out
+    assert "observer disconnected" in err
+    assert "Check the hardware. Do not retry." in err
 
 
 @pytest.mark.parametrize("fresh", [True, False])

@@ -1021,6 +1021,51 @@ def test_physical_change_after_target_sample(case):
 
 
 @unprivileged
+@pytest.mark.parametrize("bench,receipt", [(False, b"applied "), (False, b"changed "), (True, b"applied ")])
+@pytest.mark.parametrize("failure", ["write", "drain"])
+def test_disconnected_client_after_confirmed_write(monkeypatch, bench, receipt, failure):
+    async def run():
+        async with running(runtime=True, bench=bench, managed=not bench, desktop3=not bench) as (session, source, _):
+            poll = source.poll
+
+            def physical_turn():
+                if session.moved:
+                    source.applied["preamp_0_gain"] = 37
+                return poll()
+
+            if receipt == b"changed ":
+                source.poll = physical_turn
+            session.write = Mock(wraps=source.write)
+            old = session.nonce
+            line = f"{old} gain1 38\n".encode()
+            reader = asyncio.StreamReader()
+            reader.feed_data(line)
+            reader.feed_eof()
+            writer = Mock(drain=AsyncMock())
+            getattr(writer, failure).side_effect = BrokenPipeError()
+            with monkeypatch.context() as patch:
+                patch.setattr(control, "_peer_uid", lambda writer: control.os.getuid())
+                await session._accept(reader, writer)
+
+            writer.write.assert_called_once_with(receipt + line)
+            session.write.assert_called_once()
+            assert not session.busy and session.idle.is_set()
+            if bench:
+                assert session.invalid and not session.nonce
+                return
+            assert not session.invalid
+            await wait(lambda: session.nonce and session.nonce != old)
+            assert session.previous == source.current
+            assert session.previous["preamp_0_gain"] == (37 if receipt == b"changed " else 38)
+            source.poll = poll
+            assert await request(session.path, line) == b"declined " + line
+            session.write.assert_called_once()
+            next_line = f"{session.nonce} gain1 39\n".encode()
+            assert await request(session.path, next_line) == b"applied " + next_line
+    asyncio.run(run())
+
+
+@unprivileged
 def test_desktop3_cli_reports_physical_turn_without_retry():
     async def run():
         async with running(runtime=True, managed=True, desktop3=True) as (session, source, port):

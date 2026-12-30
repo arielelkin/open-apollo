@@ -714,9 +714,9 @@ class PanelControls(LocalMonitor):
                 # The driver verified this write and we saw its target.
                 # It is no longer authoritative. Publish only the latest
                 # observed state under a fresh token, never retry.
+                confirmed = True
                 writer.write(b"changed " + line)
                 await asyncio.wait_for(writer.drain(), .5)
-                confirmed = True
                 if self._live() and not self.mismatch:
                     self.previous = self.observer.last_panel.copy()
                     self._advertise(self._options(self.previous))
@@ -728,6 +728,10 @@ class PanelControls(LocalMonitor):
             self.confirmed_inputs = connections(target)
             if mix:
                 self.observer._push_to_clients(*mix)
+            # A desktop client can leave after verified readback. The next
+            # sample renews the offer if delivery fails. Other owners still
+            # require a delivered receipt.
+            confirmed = self.desktop
             writer.write(b"applied " + line)
             await asyncio.wait_for(writer.drain(), .5)
             confirmed = True

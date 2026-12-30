@@ -752,7 +752,7 @@ def main(argv=None) -> int:
                     "watch": cmd_watch, "panel": cmd_panel, "monitor": cmd_monitor}[args.verb](conn, args)
         except OSError as error:
             message = f"Connection failed: {error}"
-            if twin.json_control(args) and getattr(args, "panel_dispatched", False):
+            if getattr(args, "panel_dispatched", False):
                 return twin.control_result(args, "unknown", f"{message}. Check the hardware. Do not retry.")
             return twin.control_result(args, "unavailable", message)
 
