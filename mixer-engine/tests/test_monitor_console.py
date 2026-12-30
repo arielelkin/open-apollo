@@ -191,23 +191,32 @@ async def desktop(record, *, interrupted=False):
                 "text Control room", "text 1176", "notext 1176 for DAWs", "echo ready",
                 "await text 1176 stopped", "text Connected", "echo insert-stopped",
                 "await text Audio FX", "notext DAW plug-ins", "hits input-menu- 2",
-                "click @90,400", "text UAD REC · Print FX", "text UAD MON · Record dry",
-                "click @90,336", "await text Changing insert…", "echo staging",
-                "await text 1176LN Legacy", "text REC", "click @300,400",
-                "text No Plug-in", "click @300,368", "await text Change declined", "text REC",
+                "fill @135,369 97,227,181", "fill @355,369 97,227,181",
+                "click @190,369", "await fill @190,369 54,65,77",
+                "click @90,400", "text Search plug-ins…", "text Print effects into the recording",
+                "key text 1176x", "text No matching plug-ins", "key backspace", "text 1176LN Legacy",
+                "hits desktop- 3", "key enter", "await text Changing insert…", "echo staging",
+                "await text 1176LN Legacy", "fill @190,369 194,45,62", "click @300,400",
+                "text Keep the recording dry", "key down", "key enter", "await text Change declined", "text REC",
                 "echo refused", "await text Insert state unknown", "notext 1176LN Legacy",
                 "echo uncertain",
-                "await text Neve 88RS", "click @90,400", "text Edit 1176LN Legacy", "text Neve 88RS Legacy",
-                "click @90,161",
+                "await text Neve 88RS", "click @90,400",
                 "text Input 1 UAD REC · Print FX", "hits panel- 0",
                 "click physical-insert/1176/0/7:PluginStep(4,1)",
                 "await text Waiting for confirmation…", "echo rec-edit-pending",
                 "await text Change declined", "notext Removal declined", "echo rec-edit-refused",
-                "key escape", "click @300,400", "text Edit Neve 88RS", "click @300,161",
+                "key escape", "click @300,400",
                 "text Input 2 UAD MON · Record dry", "text FOUR-BAND EQ", "hits panel- 0",
                 "click physical-insert/eq/1/9:PluginStep(4,1)",
                 "await text Waiting for confirmation…", "echo mon-edit-pending",
                 "await text Insert state unknown", "notext FOUR-BAND EQ", "echo editor-lost",
+                "await text Neve 88RS", "click @54,400", "await text Bypassed",
+                "fill @190,369 54,65,77", "click @90,400", "text Bypassed · Record dry",
+                "hits physical-insert/ 2", "key escape", "click @185,400",
+                "text Bypassed · Recording dry", "key text 88 legacy", "key enter",
+                "await text Neve 88RS Legacy", "text Bypassed", "click @54,400",
+                "await fill @190,369 194,45,62", "click @208,400", "await text Add plug-in",
+                "fill @135,369 97,227,181", "echo returned-dry",
                 "await text App on another output", "notext 1176", "text OS volume 70%", "echo other-sink",
                 "await text App on another input", "echo other-source",
                 "await text OS input muted", "text OS volume · Muted 70%", "echo muted-source",
@@ -303,10 +312,12 @@ async def desktop(record, *, interrupted=False):
                 await expect("ready")
                 await send("ready", volume=70, muted=False, legacy1176=False)
                 await expect("insert-stopped")
-                empty = dict(active=None, choices=INPUT_CHOICES, reason=None)
+                empty = dict(active=None, mode="mon", bypassed=False, choices=INPUT_CHOICES, reason=None)
                 pending = dict(empty, state="pending", reason="Changing insert…")
-                wet = dict(empty, active="1176-rec")
-                await send("ready", "input-fx 0 1176-rec", input_fx=[empty, empty])
+                armed = dict(empty, mode="rec")
+                wet = dict(armed, active="1176-rec")
+                await send("ready", "input-fx 0 mode-rec", input_fx=[empty, empty])
+                await send("ready", "input-fx 0 1176-rec", input_fx=[armed, empty])
                 await send("ready", input_fx=[pending, dict(empty, reason="Changing insert…")])
                 await expect("staging")
                 await send("ready", "input-fx 1 1176-mon", input_fx=[wet, empty])
@@ -339,6 +350,15 @@ async def desktop(record, *, interrupted=False):
                 await expect("mon-edit-pending")
                 await send("ready", input_fx=[rec, dict(mon, unknown=True)])
                 await expect("editor-lost")
+                await send("ready", "input-fx 0 bypass", input_fx=[rec, mon])
+                bypassed = dict(rec, bypassed=True, editor=dict(rec_editor, reason="Bypassed"))
+                await send("ready", "input-fx 0 neve88legacy-rec", input_fx=[bypassed, mon])
+                replacement = dict(rec, active="neve88legacy-rec",
+                                   editor=dict(mon_editor, generation=10))
+                await send("ready", "input-fx 0 resume", input_fx=[dict(replacement, bypassed=True), mon])
+                await send("ready", "input-fx 0 off", input_fx=[replacement, mon])
+                await send("ready", input_fx=[empty, mon])
+                await expect("returned-dry")
                 await send("ready", volume=70, muted=False, detail="other_sink")
                 await expect("other-sink")
                 await send("ready", volume=70, muted=False, detail="other_source")
@@ -403,7 +423,8 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                  "text Stereo link", "text 48V", "notext Mic 48", "notext Lower only",
                  "text Speakers / ALT Main"]
         if desktop:
-            lines += ["notext Mixer ready", "notext Disconnect", "hits desktop- 0"]
+            lines += ["notext Mixer ready", "notext Disconnect",
+                      "hits desktop- 4" if input_fx else "hits desktop- 0"]
         relays = source_switch and mic_controls and preamp_edits
         if relays:
             line = dict(source.current, hp1_level_raw=0, hp1_level_tapered=0.,
@@ -622,8 +643,8 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 # Dismissing it over the second strip must never toggle mute.
                 lines += [
                     "await text 1176LN Legacy", "text REC", "hits input-menu- 2",
-                    "click @300,400", "text UAD MON · Record dry",
-                    "click @350,462", "notext No Plug-in", "fill @350,462 54,65,77",
+                    "click @300,400", "text Keep the recording dry",
+                    "click @350,462", "notext Search plug-ins…", "fill @350,462 54,65,77",
                     "text REC",
                 ]
             lines += [
@@ -815,7 +836,8 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 if input_fx:
                     ready.update(rate=48000, input_selected=True, output_selected=True,
                                  volume=100, muted=False, daw_dynamic=True, active=True,
-                                 input_fx=[dict(active=mode, choices=INPUT_CHOICES, reason=None)
+                                 input_fx=[dict(active=mode, mode="rec" if mode else "mon",
+                                                bypassed=False, choices=INPUT_CHOICES, reason=None)
                                            for mode in ("1176-rec", None)])
                 gui.stdin.write((json.dumps(ready) + "\n").encode())
                 await gui.stdin.drain()

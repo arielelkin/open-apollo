@@ -327,27 +327,30 @@ quarantines both DSPs for this profile until a cold start. Follow the
 #### Console input inserts
 
 The optional Twin MkII DUO profile adds one **Audio FX** slot to each
-unlinked MIC or LINE input. Both slots start empty and both monitoring
-sends start off. Stop recording before changing an insert. Turn off
-**Input monitoring** for the strip, then click its slot.
+unlinked MIC or LINE input. Both slots start empty in **MON**, with input
+monitoring off. Stop recording before changing an insert. Turn off
+**Input monitoring** for the strip, click the empty slot and type to filter
+the list. Pick a title to load it. The [CLI](../../docs/console-fx.md)
+can operate the same slots without opening a window.
 
 | Choice | What reaches the recorder | What direct monitoring plays |
 |---|---|---|
-| No Plug-in | Dry input | Dry input |
+| Empty or bypassed | Dry input | Dry input |
 | UAD REC · Print FX | Processed input | Processed input |
 | UAD MON · Record dry | Dry input | Processed input |
 
-Wait for the slot to show **REC** or **MON** before recording. Use
-**Input monitoring** to hear the result. Choose **No Plug-in** to
-remove the insert before changing modes. REC prints to every application
-recording that input. Removing it cannot undo processing in existing takes.
-A standard DAW track insert works on the signal the DAW received.
+Select **MON** or **REC** above the slot. Active REC is red and prints
+to every application recording that input. Removing the effect later
+cannot undo processing in existing takes. A DAW track insert works on
+the audio the DAW received.
 
-Click the occupied slot and choose **Edit**. Leave **Input monitoring**
-off while editing. If you change MIC/LINE, remove the effect and insert it
-again on the new source. Closing the editor leaves the effect in place.
-The editor waits for the DSP to confirm a change before showing it as
-applied. A missing meter sample blanks the needle.
+Click the name to edit, the power icon to bypass or resume, the arrow to
+replace, or × to remove. A mode change or resume reloads the effect and
+restores its settings. Wait for confirmation before enabling **Input
+monitoring** or starting a take. Changing MIC/LINE requires removing and
+reinserting the effect on the new source. The editor uses locally imported
+artwork when available. It previews gestures until the DSP confirms or
+declines the change. A missing meter sample blanks the needle.
 
 | Mono effect | Console controls |
 |---|---|

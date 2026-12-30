@@ -27,8 +27,13 @@ pub enum InputFxState {
 pub struct InputFx<'a> {
     pub editor: Option<InputEditor<'a>>,
     pub active: Option<&'a str>,
+    /// Only owners with a separate monitor/print selector publish this.
+    pub mode: Option<&'a str>,
+    pub bypassed: bool,
     pub choices: Vec<(&'a str, &'a str)>,
     pub reason: Option<&'a str>,
+    /// Blocks placement or restoration without trapping an existing insert.
+    pub placement_reason: Option<&'a str>,
     pub state: InputFxState,
     /// The last confirmed state no longer describes the live DSP reliably.
     pub unknown: bool,
@@ -79,6 +84,7 @@ impl InputEffect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputEditor<'a> {
     pub effect: InputEffect,
+    pub bypassed: bool,
     pub generation: u32,
     pub positions: [u32; 5],
     pub needle: Option<u32>,
@@ -114,17 +120,17 @@ impl<'a> InputEditor<'a> {
         };
         let needle = number(&editor["needle"]).filter(|n| *n <= 65536);
         let sample = number(&editor["sample"]);
-        Some(Self { effect, generation, positions, needle, sample, pending, reason, mode })
+        Some(Self { effect, generation, positions, needle, sample, pending, reason, mode, bypassed: false })
     }
 
     pub fn enabled(&self) -> bool {
-        !self.pending && self.reason.is_none()
+        !self.bypassed && !self.pending && self.reason.is_none()
     }
 
     /// Read-only monitoring still has live gain reduction. A pending
     /// control transaction takes priority over meter reads.
     pub fn can_meter(&self) -> bool {
-        self.effect == InputEffect::Legacy1176 && !self.pending
+        self.effect == InputEffect::Legacy1176 && !self.pending && !self.bypassed
     }
 
     fn command(&self, index: usize, edit: Option<(usize, u32)>) -> Option<String> {
@@ -138,12 +144,37 @@ impl<'a> InputEditor<'a> {
     }
 }
 
-impl InputFx<'_> {
-    /// Replacing an insert takes two explicit steps. The first is removal.
+impl<'a> InputFx<'a> {
+    /// The owner addresses individual DSP routes. Show the title once
+    /// and send only the route corresponding to this strip's selector.
+    pub fn titles(&self) -> impl Iterator<Item = (&'a str, &'a str)> + '_ {
+        self.choices.iter().filter_map(|&(id, name)| {
+            let Some(mode) = self.mode else { return Some((id, name)) };
+            let (title, label) = name.rsplit_once(" · ")?;
+            (id.rsplit_once('-')?.1 == mode && label.eq_ignore_ascii_case(mode)).then_some((id, title))
+        })
+    }
+
     pub fn allows(&self, key: &str) -> bool {
-        !self.unknown && self.state == InputFxState::Idle && self.reason.is_none() && match self.active {
-            Some(_) => key == "off",
-            None => self.choices.iter().any(|&(id, _)| id == key),
+        if self.unknown || self.state != InputFxState::Idle || self.reason.is_some() {
+            return false;
+        }
+        if self.placement_reason.is_some() && !matches!(key, "off" | "bypass") {
+            return false;
+        }
+        match key {
+            "off" => self.active.is_some(),
+            "bypass" | "resume" => self.mode.is_some() && self.active.is_some()
+                && self.bypassed == (key == "resume"),
+            "mode-rec" | "mode-mon" => {
+                let target = &key[5..];
+                self.mode.is_some_and(|mode| mode != target)
+                    && self.choices.iter().any(|(id, _)| id.rsplit_once('-').is_some_and(|(title, mode)| {
+                        mode == target && self.active.is_none_or(|k| k.rsplit_once('-').is_some_and(|p| p.0 == title))
+                    }))
+            }
+            _ => (self.active.is_none() || self.mode.is_some()) && self.active != Some(key)
+                && self.titles().any(|(id, _)| id == key),
         }
     }
 }
@@ -350,7 +381,8 @@ impl Desktop {
         let mut choices = Vec::with_capacity(offered.len());
         for choice in offered {
             let id = choice["id"].as_str()?;
-            if id.is_empty() || id == "off" || choices.iter().any(|&(k, _)| k == id)
+            if id.is_empty() || matches!(id, "off" | "bypass" | "resume" | "mode-rec" | "mode-mon")
+                || choices.iter().any(|&(k, _)| k == id)
                 || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
             { return None; }
             choices.push((id, caption(&choice["name"])?));
@@ -359,6 +391,24 @@ impl Desktop {
             Value::Null => None,
             key => Some(key.as_str().filter(|&k| choices.iter().any(|&(id, _)| k == id))?),
         };
+        let mode = match slot.get("mode") {
+            None => None,
+            Some(value) => Some(value.as_str().filter(|&m| matches!(m, "rec" | "mon"))?),
+        };
+        let bypassed = match slot.get("bypassed") {
+            None => false,
+            Some(value) => value.as_bool()?,
+        };
+        if bypassed && (active.is_none() || mode.is_none()) { return None; }
+        if let Some(selected) = mode {
+            for &(id, name) in &choices {
+                let (title, route) = id.rsplit_once('-')?;
+                let (caption, label) = name.rsplit_once(" · ")?;
+                if title.is_empty() || caption.trim().is_empty() || !matches!(route, "rec" | "mon")
+                    || !label.eq_ignore_ascii_case(route) || (active == Some(id) && selected != route)
+                { return None; }
+            }
+        }
         let unknown = match slot.get("unknown") {
             None => false,
             Some(value) => value.as_bool()?,
@@ -383,17 +433,23 @@ impl Desktop {
         let editor = active.filter(|_| !unknown && state != InputFxState::Pending)
             .and_then(|key| choices.iter().find(|&&(id, _)| id == key)
                 .and_then(|&(_, name)| name.rsplit_once(" · "))
-                .and_then(|(_, mode)| InputEditor::parse(&slot["editor"], key, mode)));
-        Some(InputFx { active, choices, reason, unknown, state, editor })
+                .and_then(|(_, mode)| InputEditor::parse(&slot["editor"], key, mode)))
+            .map(|editor| InputEditor { bypassed, ..editor });
+        let placement_reason = match &slot["placement_reason"] {
+            Value::Null => None,
+            value => Some(caption(value)?),
+        };
+        Some(InputFx { active, mode, bypassed, choices, reason, placement_reason, unknown, state, editor })
     }
 
-    pub fn request_input_control(&self, index: usize, generation: u32, edit: Option<(usize, u32)>) {
+    pub fn request_input_control(&self, index: usize, generation: u32, edit: Option<(usize, u32)>) -> bool {
         if let Some(editor) = self.input_fx(index).and_then(|fx| fx.editor)
             && editor.generation == generation && !self.recording()
             && let Some(action) = editor.command(index, edit)
         {
-            let _ = writeln!(std::io::stdout().lock(), "{} {action}", self.id());
+            return writeln!(std::io::stdout().lock(), "{} {action}", self.id()).is_ok();
         }
+        false
     }
 
     fn allows_input_fx(&self, action: &str) -> bool {
@@ -459,7 +515,8 @@ fn same_input_menu(a: &Value, b: &Value) -> bool {
     let (Some(a), Some(b)) = (a.as_array(), b.as_array()) else { return a == b };
     a.len() == b.len() && a.iter().zip(b).all(|(old, new)| {
         old.is_object() == new.is_object() && old["editor"]["generation"] == new["editor"]["generation"] &&
-            ["choices", "active", "state", "unknown"].iter().all(|&key| old.get(key) == new.get(key))
+            ["choices", "active", "mode", "bypassed", "state", "unknown"].iter()
+                .all(|&key| old.get(key) == new.get(key))
     })
 }
 
@@ -589,6 +646,49 @@ mod tests {
         tx.send(status).unwrap();
         d.poll();
         assert_ne!(d.input_menu_id(), previous);
+    }
+
+    #[test]
+    fn input_fx_uses_only_the_selected_route_and_never_arms_a_bypassed_editor() {
+        let (_tx, rx) = mpsc::channel();
+        let mut d = Desktop {
+            rx, status: json!({"phase":"ready", "id":12, "input_fx":[{
+                "choices":[{"id":"1176-rec","name":"1176 · REC"},{"id":"1176-mon","name":"1176 · MON"},
+                           {"id":"neve88-rec","name":"88RS · REC"},{"id":"neve88-mon","name":"88RS · MON"}],
+                "mode":"mon", "bypassed":false, "active":null
+            }]}), close_pending: Cell::new(false), session: 0, menu_generation: 0, awaiting_start: false,
+        };
+        let before = d.status["input_fx"].clone();
+        let strip = d.input_fx(0).unwrap();
+        assert_eq!(strip.titles().collect::<Vec<_>>(), [("1176-mon","1176"), ("neve88-mon","88RS")]);
+        assert!(strip.allows("1176-mon") && strip.allows("mode-rec"));
+        for key in ["1176-rec", "mode-mon", "off", "resume", "bypass"] { assert!(!strip.allows(key)); }
+        d.status["input_fx"][0]["mode"] = json!("rec");
+        assert!(!same_input_menu(&before, &d.status["input_fx"]));
+        d.status["input_fx"][0]["active"] = json!("1176-mon");
+        assert!(d.input_fx(0).is_none());
+        d.status["input_fx"][0]["active"] = json!("1176-rec");
+        d.status["input_fx"][0]["editor"] = json!({"generation":2,"positions":[0,0,0,0,0],
+                "pending":false,"sample":0,"reason":null});
+        let fx = d.input_fx(0).unwrap();
+        assert!(fx.allows("bypass") && fx.allows("mode-mon") && fx.allows("neve88-rec"));
+        for key in ["1176-mon", "1176-rec", "neve88-mon", "resume"] { assert!(!fx.allows(key)); }
+        d.status["input_fx"][0]["placement_reason"] = json!("Hi-Z active");
+        let fx = d.input_fx(0).unwrap();
+        assert!(fx.allows("bypass") && fx.allows("off"));
+        assert!(!fx.allows("mode-mon") && !fx.allows("neve88-rec"));
+        d.status["input_fx"][0]["placement_reason"] = Value::Null;
+        let live = d.status["input_fx"].clone();
+        d.status["input_fx"][0]["bypassed"] = json!(true);
+        assert!(!same_input_menu(&live, &d.status["input_fx"]));
+        let bypass = d.input_fx(0).unwrap();
+        assert!(bypass.allows("resume") && !bypass.allows("bypass"));
+        assert!(!bypass.editor.unwrap().can_meter() && !bypass.editor.unwrap().enabled());
+        d.status["input_fx"][0]["active"] = Value::Null;
+        assert!(d.input_fx(0).is_none());
+        d.status["input_fx"][0]["bypassed"] = json!(false);
+        d.status["input_fx"][0]["choices"][0]["name"] = json!("1176 · MON");
+        assert!(d.input_fx(0).is_none());
     }
 
     #[test]

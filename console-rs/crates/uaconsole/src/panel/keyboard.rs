@@ -6,17 +6,35 @@ use winit::keyboard::{NamedKey, PhysicalKey};
 use super::inserts;
 
 fn rows(hits: &[Hit]) -> &[Hit] {
-    if hits.first().is_some_and(|h| inserts::editor::belongs(&h.id)) { &hits[2..] } else { &hits[1..] }
+    // Both overlays start with a backdrop and an inert body. Neither is
+    // a keyboard action or a search result.
+    hits.get(2..).unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Focus {
     Control(PanelControl),
     Insert(usize),
+    Editor(usize),
+    Mode(usize, bool),
+    Power(usize),
+    Remove(usize),
 }
 
 fn target(id: &ControlId) -> Option<Focus> {
-    PanelControl::from_id(id).map(Focus::Control).or_else(|| inserts::index(id).map(Focus::Insert))
+    if let Some(control) = PanelControl::from_id(id) { return Some(Focus::Control(control)); }
+    if let Some(index) = inserts::index(id) { return Some(Focus::Insert(index)); }
+    let rack::Control::Desktop(name) = &id.control else { return None };
+    let mut parts = name.split_whitespace();
+    let command = parts.next()?;
+    let index = parts.next()?.parse().ok()?;
+    match (command, parts.next()?) {
+        ("input-edit", _) => Some(Focus::Editor(index)),
+        ("input-fx", mode @ ("mode-mon" | "mode-rec")) => Some(Focus::Mode(index, mode == "mode-rec")),
+        ("input-fx", "bypass" | "resume") => Some(Focus::Power(index)),
+        ("input-fx", "off") => Some(Focus::Remove(index)),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -25,6 +43,7 @@ pub struct Keyboard {
     focus: Option<Focus>,
     menu_row: Option<usize>,
     modal: Option<ControlId>,
+    editor_rows: usize,
     tabbed: bool,
     held: Option<HeldArrow>,
 }
@@ -50,18 +69,42 @@ pub(super) fn outline(rect: Rect) -> [Rect; 4] {
 }
 
 impl Keyboard {
+    /// The picker takes text immediately, without a second click. None
+    /// is Backspace. Never carry a highlighted row across a changed query.
+    pub fn filter(&mut self, view: &mut rack::ViewState, text: Option<&str>) -> bool {
+        if view.input_menu.as_ref().and_then(inserts::index).is_none() {
+            return false;
+        }
+        let query = &mut view.input_filter;
+        match text {
+            Some(s) => query.extend(s.chars().filter(|c| !c.is_control()).take(64usize.saturating_sub(query.chars().count()))),
+            None => { query.pop(); }
+        }
+        self.modal.clone_from(&view.input_menu);
+        self.menu_row = (!query.trim().is_empty()).then_some(0);
+        true
+    }
+
     /// A menu row is only meaningful while its original menu is visible.
     /// Preserve the underlying strip's Tab stop on dismissal or expiry.
     pub fn sync_menu(&mut self, view: &mut rack::ViewState, hits: &[Hit]) {
         if !hits.first().is_some_and(inserts::dismiss) { view.input_menu = None; }
-        if view.input_menu.is_none() || self.modal != view.input_menu {
+        if view.input_menu.is_none() { view.input_filter.clear(); }
+        // The only keyboard row of a read-only editor is Close. If access
+        // returns, don't let an arrow key turn the knob now in its place.
+        let editor_rows = if hits.first().is_some_and(|h| inserts::editor::belongs(&h.id)) {
+            rows(hits).len()
+        } else { 0 };
+        if view.input_menu.is_none() || self.modal != view.input_menu || self.editor_rows != editor_rows {
             self.menu_row = None;
+            self.editor_rows = editor_rows;
             self.modal.clone_from(&view.input_menu);
         }
     }
 
     pub fn escape(&mut self, view: &mut rack::ViewState) -> bool {
         self.menu_row = None;
+        view.input_filter.clear();
         view.input_menu.take().is_some() || self.clear()
     }
 

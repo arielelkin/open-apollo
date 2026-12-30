@@ -432,6 +432,16 @@ impl Driver {
             "key" => {
                 if crate::panel::observer(&*self.model).is_some() {
                     use winit::keyboard::NamedKey;
+                    let filter = match arg(0)? {
+                        "text" => self.panel_keyboard.filter(&mut self.mixer, Some(&args[1..].join(" "))),
+                        "space" => self.panel_keyboard.filter(&mut self.mixer, Some(" ")),
+                        "backspace" => self.panel_keyboard.filter(&mut self.mixer, None),
+                        _ => false,
+                    };
+                    if filter {
+                        self.rebuild();
+                        return Ok(());
+                    }
                     let key = match arg(0)? {
                         "tab" => NamedKey::Tab,
                         "enter" => NamedKey::Enter,

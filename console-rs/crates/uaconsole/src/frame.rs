@@ -60,7 +60,7 @@ pub fn build_frame(
         // Paint above the live meters without invalidating the cached controls.
         overlays.input_editor.build(&mut ui, observer, view.input_menu.as_ref(), area);
         if let Some(anchor) = &view.input_menu {
-            crate::panel::inserts::popover(&mut ui, observer, anchor, area);
+            crate::panel::inserts::popover(&mut ui, observer, anchor, area, &view.input_filter);
         }
         crate::panel::layout(panel, observer.desktop().is_some())
     } else {

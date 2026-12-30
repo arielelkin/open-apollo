@@ -1580,6 +1580,18 @@ impl App {
                     } else if !self.interaction.is_dragging()
                         && (self.mods.is_empty() || self.mods == ModifiersState::SHIFT)
                     {
+                        if self.mixer.input_menu.as_ref().and_then(crate::panel::inserts::index).is_some() {
+                            let update = match &event.logical_key {
+                                Key::Character(s) => self.panel_keyboard.filter(&mut self.mixer, Some(s)),
+                                Key::Named(NamedKey::Space) => self.panel_keyboard.filter(&mut self.mixer, Some(" ")),
+                                Key::Named(NamedKey::Backspace) => self.panel_keyboard.filter(&mut self.mixer, None),
+                                _ => false,
+                            };
+                            if update {
+                                self.changed();
+                                return;
+                            }
+                        }
                         if let Some(key) = crate::input::panel_key(&event.logical_key, &self.encoder_wheel) {
                             if self.dirty && (self.mixer.input_menu.is_some()
                                 || self.frame.hits.first().is_some_and(crate::panel::inserts::dismiss)) {

@@ -8,7 +8,14 @@ pub(super) fn draw(
     fx: InputEditor,
     positions: [u32; 5],
     active: Option<usize>,
+    artwork: Option<&plugin_ui::neve::NevePanel>,
 ) {
+    if let Some(panel) = artwork {
+        let mut values = positions.map(|v| v as f32 / 32768.);
+        values[4] = positions[4] as f32;
+        panel.build(ui, face, target, values, active.map_or(-1, |i| i as i32));
+        return;
+    }
     let scale = face.w / SIZE.0 as f32;
     let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(face.x + x * scale, face.y + y * scale, w * scale, h * scale);
     ui.fill(face, BASE);

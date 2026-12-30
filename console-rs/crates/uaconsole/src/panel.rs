@@ -202,31 +202,37 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         let (y, h) = if strip.is_stereo() { (234.0 + 21.0 * i as f32, 19.0) } else { (239.0, 24.0) };
         meter(meter_ui, Rect::new(x, y, w, h), meters.read(mixer, path));
     }
+    // Make room for the insert selector without reducing the size of the
+    // slot or moving the gain and meter. Other panels retain their layout.
+    let compact = inserts.is_some();
+    let phantom = if compact { Rect { w: 42., ..row(1) } } else { row(1) };
+    let link = if compact { Rect { x: x + 46., w: 80., ..row(1) } } else { Rect { w: 92., ..row(2) } };
+    let phase = if compact { Rect { x: x + 130., w: 48., ..row(1) } } else { Rect { x: x + 98., w: 80., ..row(2) } };
     // Stored phantom state remains visible when the source is LINE or HI-Z.
     if let Some(p) = strip.preamp.as_ref().filter(|p| mixer.panel_reports(&p.phantom())) {
-        switch(ui, row(1), "48V", flag(&p.phantom()), AMBER, Button::default());
+        switch(ui, phantom, "48V", flag(&p.phantom()), AMBER, Button::default());
     }
-    let cell = |i, j| Rect { x: x + 98.0 * i as f32, w: if i == 0 { 92.0 } else { 80.0 }, ..row(j) };
+    let cell = |i| Rect { x: x + 98.0 * i as f32, w: if i == 0 { 92.0 } else { 80.0 }, ..row(if compact { 2 } else { 3 }) };
     if mixer.panel_reports(&strip.stereo()) {
-        switch(ui, cell(0, 2), "Stereo link", flag(&strip.stereo()), GREEN,
+        switch(ui, link, "Stereo link", flag(&strip.stereo()), GREEN,
                strip.preamp.as_ref().map(|_| Button::new(mixer, PanelControl::Link)).unwrap_or_default());
     }
     if let Some(p) = &strip.preamp {
         if mixer.panel_reports(&p.phase()) {
-            switch(ui, cell(1, 2), "Ø Inv", flag(&p.phase()), GREEN, Button::new(mixer, PanelControl::Phase(index)));
+            switch(ui, phase, "Ø Inv", flag(&p.phase()), GREEN, Button::new(mixer, PanelControl::Phase(index)));
         }
         if mixer.panel_reports(&p.low_cut()) {
-            switch(ui, cell(0, 3), "Low cut", flag(&p.low_cut()), GREEN, Button::new(mixer, PanelControl::LowCut(index)));
+            switch(ui, cell(0), "Low cut", flag(&p.low_cut()), GREEN, Button::new(mixer, PanelControl::LowCut(index)));
         }
         if mixer.panel_reports(&p.pad()) {
             let mic = source == "MIC";
             let pad = mic.then(|| Button::new(mixer, PanelControl::MicPad(index))).unwrap_or_default();
-            switch(ui, cell(1, 3), if mic { "Pad" } else { "Mic pad" }, flag(&p.pad()), GREEN, pad);
+            switch(ui, cell(1), if mic { "Pad" } else { "Mic pad" }, flag(&p.pad()), GREEN, pad);
         }
     }
     let (monitor_row, mute_row) = if let Some(session) = inserts {
         if let Some(fx) = session.input_fx(index) {
-            inserts::slot(ui, Rect::new(x, 387.0, w, 27.0), &session.input_menu_id(), index, &fx);
+            inserts::slot(ui, Rect::new(x, 387.0, w, 27.0), &session.id(), &session.input_menu_id(), index, &fx);
         }
         (Rect::new(x, 421.0, w, 25.0), Rect::new(x, 451.0, w, 25.0))
     } else {

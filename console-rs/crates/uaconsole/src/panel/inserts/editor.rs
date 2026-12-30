@@ -20,8 +20,12 @@ struct Editor {
     target: Arc<str>,
     effect: InputEffect,
     legacy: Option<(LegacyEditor, ParamSnapshot)>,
+    neve: Option<plugin_ui::neve::NevePanel>,
     positions: [u32; 5],
     drag: Option<(usize, u32)>,
+    // Keep an accepted gesture on screen across a stale frame or a meter
+    // update. It must never become the baseline for another DSP command.
+    submitted: Option<(usize, u32, Instant)>,
     enabled: bool,
     can_meter: bool,
     sample: Option<(Option<u32>, u32, Instant)>,
@@ -52,7 +56,7 @@ impl Overlay {
             }
             // The strip must still be physically present, even if a stale
             // desktop status survives longer than the panel's input list.
-            ui.hit_rect(&action(&anchor.strip, &format!("input-menu {i}")))?;
+            ui.hit_rect(anchor)?;
             current(mixer, i, g).map(|fx| (i, fx))
         });
         let Some((input, fx)) = slot else {
@@ -126,8 +130,10 @@ impl Overlay {
             && fx.effect == e.effect
             && e.positions == fx.positions
             && fx.enabled()
+            && desktop.request_input_control(e.input, e.generation, Some(edit))
         {
-            desktop.request_input_control(e.input, e.generation, Some(edit));
+            e.submitted = Some((edit.0, edit.1, Instant::now()));
+            e.enabled = false;
         }
         true
     }
@@ -142,10 +148,15 @@ impl Editor {
             generation: fx.generation,
             effect: fx.effect,
             legacy: (fx.effect == InputEffect::Legacy1176)
-                .then(|| (LegacyEditor::new(target.clone(), None), ParamSnapshot::capture(&LegacyEditor::preview()))),
+                .then(|| (LegacyEditor::for_input(target.clone()), ParamSnapshot::capture(&LegacyEditor::preview()))),
+            neve: match fx.effect {
+                InputEffect::Legacy1176 => None,
+                effect => plugin_ui::neve::NevePanel::locate(effect == InputEffect::Neve88Legacy),
+            },
             target,
             positions: fx.positions,
             drag: None,
+            submitted: None,
             enabled: fx.enabled(),
             can_meter: fx.can_meter(),
             sample: None,
@@ -199,19 +210,31 @@ impl Editor {
         if now.duration_since(self.sample.unwrap().2) < Duration::from_secs(1) { n as f32 / 65536. } else { f32::NAN }
     }
 
-    fn draw(&mut self, ui: &mut Ui, area: Rect, fx: InputEditor) {
+    fn display_positions(&mut self, fx: InputEditor, now: Instant) -> [u32; 5] {
         if self.positions != fx.positions || !fx.enabled() {
             self.drag = None;
         }
-        self.enabled = fx.enabled();
-        self.can_meter = fx.can_meter();
+        // A changed position, refusal or lost authority wins at once. If
+        // a superseded revision never reached the owner, expire the preview.
+        if self.positions != fx.positions || fx.bypassed || fx.reason.is_some()
+            || self.submitted.is_some_and(|(_, _, start)| !fx.pending && now.duration_since(start) >= Duration::from_secs(2)) {
+            self.submitted = None;
+        }
+        self.enabled = fx.enabled() && self.submitted.is_none();
+        self.can_meter = fx.can_meter() && self.submitted.is_none();
         self.positions = fx.positions;
         let mut positions = fx.positions;
-        if let Some((k, value)) = self.drag {
+        if let Some((k, value)) = self.drag.or(self.submitted.map(|(i, v, _)| (i, v))) {
             positions[k] = value;
         }
-        let scale = ((area.w - 24.) / SIZE.0 as f32).min((area.h - 84.) / SIZE.1 as f32).clamp(0., 1.);
-        let (w, h) = (SIZE.0 as f32 * scale, SIZE.1 as f32 * scale);
+        positions
+    }
+
+    fn draw(&mut self, ui: &mut Ui, area: Rect, fx: InputEditor) {
+        let positions = self.display_positions(fx, Instant::now());
+        let (width, height) = self.neve.as_ref().map_or(SIZE, |panel| panel.size());
+        let scale = ((area.w - 24.) / width as f32).min((area.h - 84.) / height as f32).clamp(0., 1.);
+        let (w, h) = (width as f32 * scale, height as f32 * scale);
         let (cx, cy) = area.center();
         let face = Rect::new(cx - w / 2., cy - h / 2., w, h);
         let body = face.inset(-1., -34., -1., -30.);
@@ -224,21 +247,30 @@ impl Editor {
         let header = Rect::new(face.x + 12., body.y, w - 55., 34.);
         label(ui, Rect { w: 72., ..header }, &format!("Input {}", self.input + 1), 15., TEXT, Align::Left);
         let (mode, tint) =
-            if fx.mode == "REC" { ("UAD REC · Print FX", RED) } else { ("UAD MON · Record dry", GREEN) };
+            if fx.bypassed { ("Bypassed · Record dry", AMBER) }
+            else if fx.mode == "REC" { ("UAD REC · Print FX", RED) }
+            else { ("UAD MON · Record dry", GREEN) };
         label(ui, header.inset(74., 0., 0., 0.), mode, 13., tint, Align::Left);
         let needle = self.needle(fx, Instant::now());
+        let chrome = ui.hits.len();
         if let Some((panel, params)) = &mut self.legacy {
             for (i, pos) in positions.into_iter().enumerate() {
                 params.set(i as u16, pos as f64 / if i == 4 { 4. } else { 32768. });
             }
             panel.build_with_needle(ui, face, params, true, needle);
         } else {
-            neve::draw(ui, face, &self.target, fx, positions, self.drag.map(|(i, _)| i));
+            neve::draw(ui, face, &self.target, fx, positions, self.drag.map(|(i, _)| i), self.neve.as_ref());
+        }
+        if fx.bypassed || fx.reason.is_some() {
+            ui.hits.truncate(chrome);
+            ui.fill(face, BASE.with_alpha(0.44));
         }
         let close = Rect::new(face.max_x() - 33., body.y + 3., 29., 27.);
         label(ui, close, "×", 21., TEXT, Align::Center);
         ui.hit(close, action(&self.target, "input-dismiss"), HitKind::Tap);
-        let hint = if fx.pending {
+        let hint = if fx.bypassed {
+            "Bypassed · Resume on the input strip to edit"
+        } else if fx.pending {
             "Waiting for confirmation…"
         } else {
             fx.reason
@@ -284,6 +316,7 @@ mod tests {
     const AREA: Rect = Rect::new(0., 0., 960., 570.);
     const FX: InputEditor<'static> = InputEditor {
         effect: InputEffect::Legacy1176,
+        bypassed: false,
         generation: 17,
         positions: [16384, 20480, 16384, 21823, 0],
         sample: Some(31),
@@ -299,6 +332,7 @@ mod tests {
         for (effect, mode) in [(InputEffect::Neve88Legacy, "REC"), (InputEffect::Neve88, "MON")] {
             let fx = InputEditor { effect, mode, positions: [16384, 16384, 16384, 16384, 0], needle: None, ..FX };
             let mut editor = Editor::new(0, fx);
+            editor.neve = None; // exercise the fallback even with local artwork installed
             assert!(editor.legacy.is_none());
             let mut ui = Ui::new(&assets);
             editor.draw(&mut ui, AREA, fx);
@@ -341,6 +375,41 @@ mod tests {
             editor.draw(&mut Ui::new(&assets), AREA, InputEditor { reason: Some("Read only"), ..fx });
             assert!(editor.edit(&Action::Tap(previous)).is_none());
         }
+    }
+
+    #[test]
+    fn bypassed_or_read_only_panels_only_respond_to_dismissal() {
+        let assets = assets();
+        for effect in [InputEffect::Legacy1176, InputEffect::Neve88, InputEffect::Neve88Legacy] {
+            for fx in [InputEditor { effect, bypassed: true, ..FX },
+                       InputEditor { effect, reason: Some("Source changed"), ..FX }] {
+                let mut editor = Editor::new(0, fx);
+                let mut ui = Ui::new(&assets);
+                editor.draw(&mut ui, AREA, fx);
+                assert_eq!(ui.hits.len(), 3);
+                assert!(dismiss(&ui.hits[0]) && dismiss(&ui.hits[2]));
+                assert!(ui.hits.iter().all(|hit| matches!(hit.id.control, Control::Desktop(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn focus_on_close_never_migrates_to_an_encoder_when_edits_resume() {
+        let assets = assets();
+        let mut editor = Editor::new(0, FX);
+        let mut keyboard = Keyboard::default();
+        let mut view = ViewState::default();
+        view.input_menu = Some(action("input-menu-8", "input-edit 0 17"));
+        let mut locked = Ui::new(&assets);
+        editor.draw(&mut locked, AREA, InputEditor { reason: Some("Change declined"), ..FX });
+        keyboard.sync_menu(&mut view, &locked.hits);
+        keyboard.key(&locked.hits, NamedKey::Tab, false);
+        let mut ready = Ui::new(&assets);
+        editor.draw(&mut ready, AREA, FX);
+        keyboard.sync_menu(&mut view, &ready.hits);
+        assert!(keyboard.key(&ready.hits, NamedKey::ArrowUp, false).is_empty());
+        keyboard.key(&ready.hits, NamedKey::Tab, false);
+        assert!(!keyboard.key(&ready.hits, NamedKey::ArrowUp, false).is_empty());
     }
 
     #[test]
@@ -403,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_menu_opens_locally_and_outside_click_returns_to_the_strip() {
+    fn occupied_title_opens_directly_and_outside_click_returns_to_the_strip() {
         let assets = assets();
         let mut ui = Ui::new(&assets);
         let mut mouse = Interaction::default();
@@ -412,18 +481,20 @@ mod tests {
         let fx = InputFx {
             choices: vec![("1176-mon", "1176LN Legacy · MON")],
             active: Some("1176-mon"),
+            bypassed: false,
+            mode: Some("mon"),
+            placement_reason: None,
             reason: None,
             state: InputFxState::Idle,
             unknown: false,
             editor: Some(FX),
         };
-        menu(&mut ui, Rect::new(200., 420., 190., 27.), AREA, ("desktop-8", "input-menu-7"), 1, &fx);
-        assert!(ui.list.items.iter().any(|d| matches!(d,Draw::Text{text,..} if text == "Edit 1176LN Legacy")));
-        let (x, y) = ui.hits[1].rect.center();
-        view.input_menu = Some(action("input-menu-7", "input-menu 1"));
+        slot(&mut ui, Rect::new(200., 420., 190., 27.), "desktop-8", "input-menu-7", 1, &fx);
+        assert!(ui.list.items.iter().any(|d| matches!(d,Draw::Text{text,..} if text == "1176LN Legacy")));
+        let (x, y) = ui.hit_rect(&action("input-menu-7", "input-edit 1 17")).unwrap().center();
         let mut keyboard = Keyboard::default();
         keyboard.sync_menu(&mut view, &ui.hits);
-        assert!(keyboard.hover(&ui.hits, x, y));
+        assert!(!keyboard.hover(&ui.hits, x, y));
         let open = mouse.pointer_down(&ui.hits, x, y, false);
         assert!(view.route(open[0].clone(), &model).is_empty());
         assert_eq!(view.input_menu.as_ref().and_then(identity), Some((1, 17)));
@@ -439,6 +510,37 @@ mod tests {
         let ordinary = Action::Tap(action("desktop-9", "stop"));
         assert!(!belongs(ordinary.id()));
         assert_eq!(view.route(ordinary.clone(), &model), vec![rack::Effect::Model(ordinary)]);
+    }
+
+    #[test]
+    fn committed_knob_stays_put_across_stale_frame_meter_update_and_delayed_receipt() {
+        let now = Instant::now();
+        for effect in [InputEffect::Legacy1176, InputEffect::Neve88Legacy, InputEffect::Neve88] {
+            let fx = InputEditor { effect, ..FX };
+            let mut editor = Editor::new(0, fx);
+            let changed = 24576;
+            editor.submitted = Some((0, changed, now));
+            for pending in [false, true] {
+                let stale = InputEditor { pending, sample: Some(44), ..fx };
+                assert_eq!(editor.display_positions(stale, now)[0], changed);
+                assert_eq!(editor.positions, fx.positions);
+                assert!(!editor.enabled);
+            }
+            let mut receipt = fx;
+            receipt.positions[0] = changed;
+            assert_eq!(editor.display_positions(receipt, now)[0], changed);
+            assert!(editor.submitted.is_none() && editor.enabled);
+            editor.submitted = Some((1, 0, now));
+            let declined = InputEditor { reason: Some("Change declined"), ..receipt };
+            assert_eq!(editor.display_positions(declined, now), receipt.positions);
+            assert!(editor.submitted.is_none());
+            editor.submitted = Some((0, 0, now));
+            assert_eq!(editor.display_positions(fx, now), fx.positions);
+            assert!(editor.submitted.is_none());
+            editor.submitted = Some((0, 0, now));
+            assert_eq!(editor.display_positions(fx, now + Duration::from_secs(3)), fx.positions);
+            assert!(editor.submitted.is_none() && editor.enabled);
+        }
     }
 
     #[test]

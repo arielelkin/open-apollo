@@ -310,6 +310,7 @@ pub struct ViewState {
     pub popover: Option<PopoverState>,
     /// Desktop panel insert menu, anchored to a revision-bound slot hit.
     pub input_menu: Option<ControlId>,
+    pub input_filter: String,
     pub text_edit: Option<TextEdit>,
     pub sheet: Option<Sheet>,
     pub settings: SettingsView,
@@ -400,6 +401,7 @@ impl Default for ViewState {
             first_strip: 0,
             popover: None,
             input_menu: None,
+            input_filter: String::new(),
             text_edit: None,
             sheet: None,
             settings: SettingsView::default(),
@@ -678,6 +680,8 @@ impl ViewState {
         let id = action.id().clone();
         let press = matches!(action, Action::Tap(_) | Action::Toggle(_));
         if press && let C::Desktop(name) = &id.control {
+            if &**name == "input-search" { return vec![]; }
+            self.input_filter.clear();
             self.input_menu = None;
             if name.starts_with("input-menu ") || name.starts_with("input-edit ") {
                 self.input_menu = Some(id);
