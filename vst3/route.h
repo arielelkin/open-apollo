@@ -2,18 +2,20 @@
 #pragma once
 #include "calibration.h"
 #include "channel.h"
+#include "rate_link.h"
 #include <algorithm>
 #include <cmath>
 
 namespace oa {
 
-// One call per ALSA period. The PCM helper never drops or synthesizes
+// One call per ALSA period. The PCM helper does not discard or duplicate
 // frames on an active run. Give both independently scheduled clients
 // headroom, then use the measured offset down to the individual sample.
 class Route {
     const unsigned lag;
+    RateLink clock;
     const unsigned prebuffer;
-    const bool holdSilence;
+    const bool adaptive;
     unsigned quiet = 0;
     uint32_t run = 0;
     uint64_t sent = 0;
@@ -42,12 +44,16 @@ public:
     // Divide the fixed latency left after the measured DSP round trip
     // between the two queues. Shorter paths can absorb longer DAW stalls
     // without delaying the insert or borrowing from the host block budget.
-    explicit Route(unsigned lag, bool holdSilence = false)
-        : lag(lag), prebuffer(holdSilence ? (delay - lag) / (2 * quantum) : 12),
-          holdSilence(holdSilence) {}
+    explicit Route(unsigned lag, bool adaptive = false)
+        : lag(lag), prebuffer(adaptive ? RateLink::reserve(lag) : 12),
+          adaptive(adaptive) {}
     const ControlPoint& target() const { return demand; }
     uint32_t playing() const { return run; }
+    double ppm() const { return clock.ppm(); }
+    double lead() const { return clock.lead(); }
+    double sendBlocks() const { return clock.buffered(); }
     void reset() {
+        clock.reset();
         run = 0;
         sent = 0;
         quiet = 0;
@@ -80,7 +86,7 @@ public:
         };
         if (!take(client))
             return !started || buffered ? idle : lost(drained);
-        if (head.index != uint32_t(sent / quantum))
+        if (head.index != (adaptive ? clock.index() : uint32_t(sent / quantum)))
             return lost(badQueue);
         demand = head.controls;
         const auto queued = client.send.size() + 1;
@@ -93,7 +99,7 @@ public:
         // Require more than both pipelines' worth of uninterrupted
         // digital zeroes in this run. Keep the actual head and all
         // indices in place while the host rebuilds the normal lead.
-        if (holdSilence) {
+        if (adaptive) {
             if (head.audio != Samples{} || in != Samples{})
                 quiet = 0;
             else if (quiet <= delay + Calibration::maxLag)
@@ -102,14 +108,39 @@ public:
                 return idle;
         }
 
+        bool program = head.audio != Samples{};
+        if (adaptive) {
+            if (!prebuffer)
+                return lost(badQueue);
+            const auto future = clock.lookahead();
+            if (queued <= future)
+                return lost(drained);
+            for (unsigned n = 1; n <= future; ++n) {
+                const auto& ahead = clock.peek(client.send,n);
+                if (ahead.run != run)
+                    return client.run.load() == run ? lost(badQueue) : idle;
+                if (ahead.index != clock.index()+n)
+                    return lost(badQueue);
+                // An interpolated send can touch the first nonzero block
+                // while processing the preceding zero block.
+                if (!program && ahead.audio != Samples{}) {
+                    demand = ahead.controls;
+                    quiet = 0;
+                    program = true;
+                }
+            }
+        }
+
         // Continue processing actual leading silence while a restored
         // preset settles. No program audio has reached the DSP yet. Keep
         // the first nonzero block intact until its own target is confirmed.
-        if (!audible && client.controls.enabled.load() && head.audio != Samples{}) {
+        if (!audible && client.controls.enabled.load() && program) {
             if (!demand.revision || client.controls.confirmed.load() != demand.revision) {
                 // Allow for another host callback plus two periods of
                 // scheduling jitter before the fixed presentation time.
-                if (queued * quantum + lag + maxHostFrames + 2 * quantum >= delay) {
+                const unsigned filter = adaptive && !clock.aligned() ?
+                                        Interpolator::half : 0;
+                if (queued * quantum + lag + filter + maxHostFrames + 2 * quantum >= delay) {
                     client.missedRevision.store(demand.revision);
                     client.controls.missedRun.store(run);
                     return lost(presetLate);
@@ -119,6 +150,13 @@ public:
             audible = true;
         }
         started = true;
+        if (adaptive) {
+            if (!clock.capture(client.reply,reply,run,sent,lag,in))
+                return lost(badQueue);
+            buffered = !clock.render(head,client.send,out,sent,queued,lag);
+            sent += quantum;
+            return exchanged;
+        }
         for (auto i = 0u; i < quantum; ++i) {
             if (sent + i < lag)
                 continue;

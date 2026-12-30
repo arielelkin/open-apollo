@@ -70,11 +70,14 @@ struct Calibration {
     }
 };
 
-inline int32_t fixed(float x) {
+inline int32_t fixed(float x, uint64_t* clipped = nullptr) {
     if (!std::isfinite(x))
         return 0;
     // Signed 24-bit samples in the high bits of each S32_LE word.
-    return int32_t(std::clamp(x, -1.f, 8388607.f / 8388608.f) * 8388608.f) * 256;
+    const float sample = std::clamp(x, -1.f, 8388607.f / 8388608.f);
+    if (clipped && x != sample)
+        ++*clipped;
+    return int32_t(sample * 8388608.f) * 256;
 }
 inline float floating(int32_t x) {
     return float(x) / 2147483648.f;

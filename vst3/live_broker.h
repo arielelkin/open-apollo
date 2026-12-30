@@ -333,6 +333,14 @@ class LiveBroker {
         return retire(lane);
     }
 
+    // Sample the DAW's own missed-return counter while this lease is
+    // still mapped. The PCM consumer alone cannot observe a late reply.
+    void report(unsigned lane) const {
+        const auto& slot = slots[lane];
+        std::fprintf(stderr, "live seq=%u lane=%u phase=%d plugin_failures=%u\n",
+                     slot.sequence, lane + 1, int(slot.phase.load()), slot.client->pluginFailures.load());
+    }
+
     bool retire(unsigned lane) {
         auto& slot = slots[lane];
         while (slot.phase.load() != LiveSlot::drained)
@@ -342,6 +350,7 @@ class LiveBroker {
             return false;
         ::close(slot.edits);
         slot.edits = -1;
+        report(lane);
         slot.phase.store(LiveSlot::idle);
         // The only surviving client on this path had an unmeasurable
         // return. Keep it dry without treating that as a license denial.
@@ -396,6 +405,8 @@ class LiveBroker {
         // An ambiguous operation or owner shutdown permanently closes the
         // insert path for this PCM lifetime. Stereo keeps its own clock.
         for (unsigned i = 0; i < lanes; ++i) {
+            if (owners[i])
+                report(i);
             slots[i].phase.store(LiveSlot::failed);
             if (slots[i].edits >= 0)
                 shutdown(slots[i].edits, SHUT_RDWR);

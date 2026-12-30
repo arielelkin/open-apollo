@@ -69,7 +69,7 @@ public:
     uint32_t revision() const { return current.revision; }
     void checkHostBlock(unsigned frames) {
         // Eight 256-frame periods leave four periods of jitter margin in
-        // the 12-block startup queue. Preserve the delayed dry contribution.
+        // the smallest startup queue. Preserve the delayed dry contribution.
         if (frames > maxHostFrames && link) {
             if (status == live)
                 link->pluginFailures.fetch_add(1, std::memory_order_release);

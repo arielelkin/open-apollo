@@ -440,6 +440,76 @@ static void graphEdit(unsigned lag) {
     check(plugin.state() == live && !client.pluginFailures.load() && !client.failed.load());
 }
 
+// Schedule the DAW independently of the hardware. Accelerate the clock
+// mismatch so both correction directions fit in a short regression.
+// With matched rates, lose 14 periods to a graph edit during training,
+// then require enough lead for a second edit without any catch-up.
+static void independentClocks(int ppm, unsigned burst, unsigned lag = 3793) {
+    // At maximum lag an 8-period edit can leave just the head block.
+    // Preserve exact time, surface the thin queue, and never read ahead.
+    const bool thin = lag == Calibration::maxLag;
+    Channel client{};
+    client.admission.store(Admission::ready);
+    Insert plugin;
+    Route route(lag, true);
+    Cable cable;
+    std::array<float, 240> signal{};
+    for (unsigned i = 0; i < signal.size(); ++i)
+        signal[i] = float(.25 * std::sin(i * 6.283185307179586 * 91 / signal.size()));
+    unsigned host = 0;
+    double minimum = Queue::capacity;
+    for (unsigned p = 0; p < (thin ? 5500u : 20000u); ++p) {
+        unsigned elapsed = p;
+        if (thin) {
+            elapsed -= std::min(p, 127u) - std::min(p, 119u);
+        } else if (ppm == 0) {
+            elapsed -= std::min(p, 133u) - std::min(p, 119u);
+            elapsed -= std::min(p, 18003u) - std::min(p, 17999u);
+        } else if (ppm < 0) {
+            // A second kind of graph edit occurs while the converter
+            // is already reading across adjacent blocks.
+            if (p == 18000)
+                check(route.ppm() < 0.);
+            elapsed -= std::min(p, 18001u) - std::min(p, 17999u);
+        }
+        const auto ticks = uint64_t(elapsed) * quantum * (1000000 + ppm);
+        const auto callbacks = 1 + ticks / (1000000ull * burst);
+        while (host < callbacks * burst) {
+            plugin.follow(client, !host, burst);
+            for (unsigned j = 0; j < burst; ++j, ++host) {
+                Levels levels;
+                levels.bypass = host % 49157 < 1024;
+                const auto actual = plugin.sample(signal[host % signal.size()], levels);
+                if (host < delay) {
+                    check(actual == 0);
+                    continue;
+                }
+                const auto index = host - delay;
+                const auto x = signal[index % signal.size()];
+                if (index % 49157 < 1024)
+                    check(actual == x);
+                else if (thin)
+                    check(actual == gain * x);
+                else
+                    check(std::abs(actual - gain * x) < 1.e-6f);
+            }
+        }
+        cable.read(lag);
+        const auto result = route.cycle(client, cable.in, cable.out);
+        check(result == Route::idle || result == Route::exchanged);
+        cable.write();
+        if (result == Route::exchanged)
+            minimum = std::min(minimum, route.sendBlocks());
+        if (!ppm && p == 17999)
+            check(route.lead() > 5.);
+    }
+    check(plugin.state() == live && !client.pluginFailures.load() && !client.failed.load());
+    if (thin)
+        check(minimum == 1. && route.ppm() == 0.);
+    else
+        check(ppm > 0 ? route.ppm() > 0 : route.ppm() < 0);
+}
+
 enum class Gap { fixed, shortSilence, program, tail };
 
 static void unsafeGap(Gap gap) {
@@ -556,13 +626,14 @@ static void restart() {
     }
 }
 
-static void restore(unsigned lag, unsigned audibleAt, unsigned ackAt, bool misses, unsigned burst = quantum) {
+static void restore(unsigned lag, unsigned audibleAt, unsigned ackAt, bool misses,
+                    unsigned burst = quantum, bool adaptive = false) {
     Channel client{};
     client.controls.enabled.store(1);
     Insert plugin;
     plugin.setKnob(0, 4000);
     plugin.start(&client);
-    Route route(lag);
+    Route route(lag, adaptive);
     Cable cable;
     bool late = false;
     unsigned host = 0;
@@ -747,6 +818,12 @@ int main(int argc, char** argv) {
             unsafeGap(gap);
         graphEdit(3793);
         graphEdit(4139);
+        independentClocks(-300, 512);
+        independentClocks(300, maxHostFrames);
+        independentClocks(0, 512);
+        independentClocks(0, maxHostFrames, Calibration::maxLag);
+        restore(Calibration::maxLag, 0, 8, false, maxHostFrames, true);
+        restore(Calibration::maxLag, 0, 24, true, maxHostFrames, true);
         dynamicBudget();
         for (unsigned lag : {fixtureLag, Calibration::maxLag}) {
             idleClock(lag, false);
@@ -793,6 +870,9 @@ int main(int argc, char** argv) {
             check(!cal.measure());
         }
         check(fixed(1) == 2147483392 && fixed(-1) == INT32_MIN);
+        uint64_t clipped = 0;
+        check(fixed(1.05f, &clipped) == 2147483392 && fixed(-1.05f, &clipped) == INT32_MIN);
+        check(fixed(-1.f, &clipped) == INT32_MIN && fixed(0, &clipped) == 0 && clipped == 2);
         check(fixed(NAN) == 0 && fixed(INFINITY) == 0);
         std::puts("PASS sample positions, gain, mix, bypass, loss, restart and control handoff");
         return 0;

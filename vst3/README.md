@@ -16,7 +16,13 @@ the same stereo playback, dry inputs and Console session. This path has
 been exercised with simulated audio and DSP replies. The measurements
 below cover the fixed 1176LN configuration.
 
-With **DAW plug-ins** enabled, insert a matching mono VST3 on the track.
+Console enables **DAW plug-ins** by default and respects a saved Off
+setting. Enabling this mode reserves the virtual routes at startup and
+disables direct input monitoring. To use direct monitoring, switch the
+option off while disconnected. A previous single-title selection enables
+the new mode and leaves the choice of effect to the DAW.
+
+Insert a matching mono VST3 on the track.
 Remove the plug-in in the DAW to release its lane. You can then insert
 another title without restarting Console or the audio streams. One instance
 uses each mono lane. Neither pausing nor using the plug-in's own Bypass
@@ -360,24 +366,46 @@ close the project, restore the worker, then reopen the project. Changing
 Bypass or stopping the transport alone does not reopen the connection.
 Use matching builds at both ends.
 
-The desktop owner interleaves stereo playback, stereo capture and the mono
-send and return in the same 256-frame hardware periods. The isolated owner
-holds both Apollo PCMs exclusively. In either case a separately clocked DAW can drain
-the nominal 3,072-frame send prebuffer or run ahead of replies. There is no
-continuous drift correction. At 100 ppm the clocks diverge by 4.8 frames
-per second. The live desktop worker splits the delay left after a measured
-round trip between send and return. For non-reverb inserts it can hold a
-zero block to restore the normal queue depth after a silent idle period.
-Missing program audio still interrupts the insert.
-Count the initial **2–3 minutes** from plug-in activation. Ardour can
-keep processing with transport stopped. Watch `QUEUE periods=N send_blocks=N`
-on stderr every 938 active periods (about five seconds). Each queued
-block is 256 frames. Holding an initial block for preset confirmation
-uses some return headroom. With a 2,048-frame host block, a late release
-can leave only about 512 frames, under two minutes at 100 ppm. A sustained
-trend toward empty or rising occupancy can precede a failure. Scheduling
-stalls can also end a run. Longer use needs clock synchronization or
-drift compensation.
+The desktop owner interleaves stereo playback, stereo capture and DAW
+audio in the same 256-frame hardware periods. Even at nominal 48 kHz, a
+100 ppm difference between the DAW and Apollo clocks adds up to 4.8
+frames per second. Ardour can keep processing while transport is stopped.
+
+The **live desktop** worker divides the remaining delay after calibration
+between the send and return queues. On each non-reverb lane it learns
+the normal queue depth, then corrects sustained drift by up to 500 ppm.
+It maps the return through the same timing history so that wet audio,
+dry mix and bypass keep their original delay. The worker can hold an
+established digital silence during a graph change. Missing program audio
+still interrupts the insert. Each release reports DAW-side failures.
+Shutdown reports each lane's peak correction, minimum and final buffered
+blocks, drained queues, late presets and invalid queues across all leases.
+`clipped` counts samples clamped in the final 24-bit conversion. Check the
+DAW meters separately for overload before conversion. A drained queue can
+also mean the DAW stopped calling the plug-in. `fault_phase=-1` means the
+PCM loop saw no slot failure.
+
+Headroom varies with the measured lag and DAW block size. At a 6,144-frame
+lag and 2,048-frame callbacks, losing eight periods to an edit can leave
+just one block. Before correction starts, the worker can keep copying
+that block exactly until a clock difference or another stall exhausts
+it. Active correction needs lookahead and a single block can already
+be too little. The initial
+learning period is about 22 seconds of processed audio. Correction at
+the maximum rate takes about 11 seconds to regain one 256-frame block.
+
+In software, two independently timed streams and simulated DSP replies
+exercised this correction. Single-lane tests covered 30 minutes at matched
+rates and ±100 ppm with 64- and 2,048-frame callbacks. Bypass was exact.
+The tests do not establish drift limits on a real device.
+
+The **fixed desktop** and **isolated** workers and the BX 20 still need
+matched clocks for long sessions. Allow **2–3 minutes** from activation
+for an initial check. The fixed worker logs `QUEUE periods=N send_blocks=N`
+about every five seconds. With 2,048-frame callbacks a late preset can
+leave as little as 512 frames of return headroom, under two minutes at
+100 ppm. A sustained trend toward empty or rising occupancy can precede
+a failure. A scheduling stall can interrupt any configuration.
 
 ## Additional mono inserts
 

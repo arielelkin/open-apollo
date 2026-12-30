@@ -16,6 +16,12 @@ class LiveSession : private DesktopBridge {
     LiveBroker broker;
     const int service;
     bool announced = false;
+    // Keep diagnostics local to the PCM owner. Report only at shutdown.
+    struct Statistics {
+        uint64_t clipped = 0, drained = 0, late = 0, invalid = 0;
+        double peakPpm = 0, minLead = 0, lastLead = 0;
+        int faultAt = -1;
+    } stats[2];
     struct Lane {
         WetReturn wet;
         unsigned frame = 0;
@@ -30,12 +36,17 @@ class LiveSession : private DesktopBridge {
         const auto phase = slot.phase.load();
         const bool begin = phase != previous;
         previous = phase;
+        auto& report = stats[lane];
+        auto fail = [&] {
+            report.faultAt = phase;
+            slot.complete(phase, LiveSlot::failed);
+        };
         if (phase == LiveSlot::cold || phase == LiveSlot::probe || phase == LiveSlot::play) {
             // Do not wait for the broker thread to notice quiesce. Only
             // the broker consumes packets or closes these descriptors.
             pollfd fds[]{{service, 0, 0}, {phase == LiveSlot::cold ? -1 : slot.edits, 0, 0}};
             if (poll(fds, 2, 0) > 0) {
-                slot.complete(phase, LiveSlot::failed);
+                fail();
                 return;
             }
         }
@@ -74,16 +85,25 @@ class LiveSession : private DesktopBridge {
                 auto loading = Admission::loading;
                 slot.client->admission.compare_exchange_strong(loading, Admission::ready);
             }
-            route->cycle(*slot.client, in, out);
+            const auto result = route->cycle(*slot.client, in, out);
+            report.drained += result == Route::drained;
+            report.late += result == Route::presetLate;
+            report.invalid += result == Route::badQueue;
+            report.peakPpm = std::max(report.peakPpm, std::abs(route->ppm()));
+            if (result == Route::exchanged && !slot.title->spring) {
+                report.lastLead = route->sendBlocks();
+                if (!report.minLead || report.lastLead < report.minLead)
+                    report.minLead = report.lastLead;
+            }
             if (slot.phase.load() != phase)
                 return;
             if (!control.tick(slot.client, slot.sequence, route->playing(), route->target(),
                               broker.peerBusy(lane))) {
-                slot.complete(phase, LiveSlot::failed);
+                fail();
                 return;
             }
             for (unsigned i = 0; i < quantum; ++i)
-                mono[i] = fixed(out[i]);
+                mono[i] = fixed(out[i], &report.clipped);
             return;
         }
         // On RELEASE stop submitting edits and wait for the single
@@ -95,7 +115,7 @@ class LiveSession : private DesktopBridge {
         }
         if (phase == LiveSlot::drain && control.outstanding() &&
             !control.tick(nullptr, 0, 0, {}, broker.peerBusy(lane))) {
-            slot.complete(phase, LiveSlot::failed);
+            fail();
             return;
         }
         if (!control.outstanding() || !broker.peerBusy(lane))
@@ -107,7 +127,7 @@ class LiveSession : private DesktopBridge {
             previous = LiveSlot::idle;
             slot.complete(phase, phase == LiveSlot::quiet ? LiveSlot::settled : LiveSlot::drained);
         } else if (wet.waiting >= WetReturn::limit) {
-            slot.complete(phase, LiveSlot::failed);
+            fail();
         }
     }
 
@@ -116,7 +136,11 @@ public:
         : DesktopBridge(readyFd), lanes(count == 1 || count == 2 ? count : 0),
           slots(std::make_unique<LiveSlot[]>(lanes)), broker(controlFd, slots.get(), lanes),
           service(controlFd) {}
-    bool start(const char* session, const char* keys) { return broker.start(session, keys); }
+    bool start(const char* session, const char* keys) {
+        // Force construction of the shared filter bank before opening PCM.
+        (void)&kernels;
+        return broker.start(session, keys);
+    }
 
     int period(const int32_t* capture, int32_t* mono, int32_t* monitor, unsigned lead) {
         if (int status = bridge(capture, monitor, lead))
@@ -132,6 +156,7 @@ public:
                     const auto* sample = capture + i * INPUTS;
                     if (monitor[i * OUTPUTS] || monitor[i * OUTPUTS + 1] ||
                         std::abs(floating(sample[2])) > .001f || std::abs(floating(sample[3])) > .001f) {
+                        stats[lane].faultAt = LiveSlot::cold;
                         slot.phase.store(LiveSlot::failed);
                         break;
                     }
@@ -153,6 +178,15 @@ public:
     void finish(int code) {
         std::fprintf(stderr, "live desktop stop=%d periods=%llu\n", code,
                      static_cast<unsigned long long>(completed));
+        for (unsigned i = 0; i < lanes; ++i) {
+            const auto& s = stats[i];
+            std::fprintf(stderr, "live lane=%u peak_ppm=%.2f min_blocks=%.2f last_blocks=%.2f "
+                                 "fault_phase=%d clipped=%llu drained=%llu late=%llu invalid=%llu\n",
+                         i + 1, s.peakPpm, s.minLead, s.lastLead, s.faultAt,
+                         static_cast<unsigned long long>(s.clipped),
+                         static_cast<unsigned long long>(s.drained), static_cast<unsigned long long>(s.late),
+                         static_cast<unsigned long long>(s.invalid));
+        }
     }
 };
 } // namespace oa

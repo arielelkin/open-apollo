@@ -777,6 +777,8 @@ main() {
         echo "  Live audio requires the driver service, PyGObject, a PipeWire desktop and pactl."
         if [[ -n "$LEGACY1176" ]]; then
             if [[ -n "$LIVE_HELPER" ]]; then
+                echo "  DAW plug-ins start enabled unless you previously switched them off."
+                echo "  Console reserves the virtual routes. Effects load only when the DAW uses them."
                 if [[ -f "$SERVICE_ROOT/desktop-live-2" ]]; then
                     echo "  Choose up to two simultaneous mono inserts in your DAW."
                 else

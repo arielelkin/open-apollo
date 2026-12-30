@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "live_fixture.h"
+#include <pthread.h>
 
 // Two concurrent mono processors. Distinct signed sequences and nonperiod
 // delays catch a misplaced frame, swapped returns and shared queue state.
@@ -7,8 +8,18 @@ struct Track {
     Connection endpoint;
     Insert plugin;
     unsigned lane, sequence, code, knob, previous = 0, blocks = 0, began = 0, replies = 0;
+    unsigned run = 1;
     int edits = -1;
     bool paused = false;
+    unsigned toneStart = UINT32_MAX;
+    std::array<float, 64> tone{};
+
+    void beginDrift() {
+        toneStart = blocks * quantum;
+        const double step = (lane + 3) * 6.283185307179586 / tone.size();
+        for (unsigned i = 0; i < tone.size(); ++i)
+            tone[i] = float((lane ? -.125 : .25) + .0625 * std::sin(i * step));
+    }
 
     Track(unsigned lane, unsigned seq, unsigned code, unsigned knob)
         : lane(lane), sequence(seq), code(code), knob(knob) {
@@ -17,6 +28,8 @@ struct Track {
     }
     Message message(unsigned op) const { return {op, sequence, lane << 16 | code}; }
     float source(unsigned t) const {
+        if (t >= toneStart)
+            return tone[t % tone.size()];
         return (lane ? -.125f : .25f) + float((t * 13 + sequence) % 257) / 8192.f;
     }
     void process() {
@@ -29,14 +42,18 @@ struct Track {
         for (unsigned i = 0; i < quantum; ++i) {
             unsigned sample = blocks * quantum + i;
             float expected = sample < delay ? 0.f : source(sample - delay);
+            if (run > 1 && sample < began * quantum + delay)
+                expected = 0.f; // setProcessing(false) cleared the dry delay.
             if (began && sample >= began * quantum + delay) {
                 unsigned pos = sample - began * quantum - delay;
                 auto wet = expected / (lane ? 4 : 2);
-                expected = pos < quantum ? expected + (wet - expected) * (float(pos + 1) / quantum) : wet;
+                expected = run == 1 && pos < quantum ?
+                    expected + (wet - expected) * (float(pos + 1) / quantum) : wet;
             }
-            check(plugin.sample(source(sample), {}) == expected);
+            const float actual = plugin.sample(source(sample), {});
+            check(sample >= toneStart ? std::abs(actual - expected) < 1e-6f : actual == expected);
         }
-        check(!channel.pluginFailures.load() && !channel.failed.load());
+        check(channel.pluginFailures.load() == run - 1 && channel.failed.load() != run);
         ++blocks;
     }
     void controls() {
@@ -48,7 +65,7 @@ struct Track {
             return;
         check(n == (code ? 36 : 32) && (!code || req[0] == code));
         auto* ticket = req + bool(code);
-        check(ticket[0] == sequence && ticket[1] == 1 && ticket[2]);
+        check(ticket[0] == sequence && ticket[1] == run && ticket[2]);
         check(ticket[3] == knob || (previous && ticket[3] == previous));
         previous = ticket[3];
         uint32_t ack[]{ticket[0], ticket[1], ticket[2], 1, sequence * 100};
@@ -59,6 +76,18 @@ struct Track {
         check(began && plugin.state() == live && replies > 1 && previous == knob);
         check(endpoint.audio->controls.needle.load() == sequence * 100);
         check(endpoint.audio->controls.confirmed.load() == plugin.revision());
+    }
+    void restartAfterGap() {
+        auto& channel = *endpoint.audio;
+        check(channel.failed.load() == run && channel.run.load() == run);
+        plugin.follow(channel, false);
+        check(plugin.sample(.25f, {}) == 0.f && plugin.state() == interrupted);
+        check(!channel.run.load() && channel.pluginFailures.load() == run);
+        plugin.stop();
+        plugin.follow(channel, true);
+        began = blocks;
+        ++run;
+        check(channel.run.load() == run);
     }
     void disconnect() {
         plugin.stop();
@@ -87,10 +116,11 @@ int main() {
     bool probing = true;
     bool liveLeak = false;
     unsigned pilots = 0;
-    auto step = [&](LiveSession& session) {
-        for (auto* t : tracks)
-            if (t)
-                t->process();
+    auto step = [&](LiveSession& session, bool threaded = false) {
+        if (!threaded)
+            for (auto* t : tracks)
+                if (t)
+                    t->process();
         for (unsigned i = 0; i < quantum; ++i) {
             unsigned frame = period * quantum + i;
             auto* p = capture + i * INPUTS;
@@ -127,7 +157,8 @@ int main() {
             if (t)
                 t->controls();
         ++period;
-        usleep(200);
+        if (!threaded)
+            usleep(200);
     };
     auto start = [&](LiveSession& session, char expected) {
         period = pilots = 0;
@@ -225,6 +256,71 @@ int main() {
     run(40);
     left.verified();
     right.verified();
+    // Race each DAW callback against the PCM period, bounding the
+    // scheduler skew to one quantum. Miss callbacks on just one lane.
+    auto concurrent = [&](Track& stalled, unsigned gap, unsigned periods) {
+        pthread_barrier_t clock;
+        check(!pthread_barrier_init(&clock, nullptr, 3));
+        auto produce = [&](Track* t) {
+            for (unsigned i = 0; i < periods; ++i) {
+                pthread_barrier_wait(&clock);
+                if (t != &stalled || i >= gap)
+                    t->process();
+                pthread_barrier_wait(&clock);
+            }
+        };
+        std::thread a(produce, tracks[0]), b(produce, tracks[1]);
+        for (unsigned i = 0; i < periods; ++i) {
+            pthread_barrier_wait(&clock);
+            step(session, true);
+            pthread_barrier_wait(&clock);
+        }
+        a.join();
+        b.join();
+        check(!pthread_barrier_destroy(&clock));
+    };
+    for (auto* stalled : tracks) {
+        Track& peer = *tracks[1 - stalled->lane];
+        const auto peerRun = peer.endpoint.audio->run.load();
+        const auto replies = peer.replies;
+        concurrent(*stalled, 4, 80); // Buffered gap, same run and exact PDC.
+        stalled->verified();
+        concurrent(*stalled, 48, 48); // Longer than either send reserve.
+        peer.verified();
+        stalled->restartAfterGap();
+        concurrent(*stalled, 0, 100);
+        stalled->verified();
+        peer.verified();
+        check(peer.endpoint.audio->run.load() == peerRun && peer.replies > replies);
+    }
+    // Independent DAW clocks are a stress case. Supply one extra block
+    // on V1 and omit one on V2 every 2500 periods (+/-400 ppm). A smooth
+    // tone keeps the expected delayed sample valid across interpolation.
+    const auto read1 = left.endpoint.audio->send.read.load();
+    const auto read2 = right.endpoint.audio->send.read.load();
+    left.beginDrift();
+    right.beginDrift();
+    constexpr unsigned periods = 18000;
+    for (unsigned i = 1; i <= periods; ++i) {
+        for (auto* t : tracks) {
+            if (i % 1000 == 1) {
+                t->verified();
+                t->plugin.setKnob(0, t->knob = 64 * (32 + 48 * t->lane + i / 1000));
+            }
+            // Stagger the two owner replies by up to three PCM periods.
+            t->paused = i % 4 != t->lane;
+            const unsigned due = i % 2500 ? 1 : (t->lane ? 0 : 2);
+            for (unsigned n = 0; n < due; ++n)
+                t->process();
+        }
+        step(session, true);
+    }
+    // Prove both corrections engaged before replacing V1 with Gray.
+    check(left.endpoint.audio->send.read.load() - read1 > periods);
+    check(right.endpoint.audio->send.read.load() - read2 < periods);
+    left.paused = right.paused = false;
+    left.verified();
+    const auto survivor = right.endpoint.audio->run.load();
     release(left);
     right.verified();
     Track denied(0, 3, 2, 4096);
@@ -239,6 +335,7 @@ int main() {
     tracks[0] = &gray;
     command(gray.message(1));
     activate(gray);
+    check(right.endpoint.audio->run.load() == survivor);
     right.plugin.setKnob(0, right.knob = 1024);
     run(60);
     right.verified();
