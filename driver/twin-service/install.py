@@ -30,7 +30,7 @@ CODE = ("__init__.py", "profile.py", "validation.py", "trusted.py", "worker.py")
 SYSTEMCTL = "/usr/bin/systemctl"
 AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays", "desktop-1176", "desktop-live",
                   "desktop-live-2", "desktop-live-4", "desktop-live-direct", "desktop-live-inputs",
-                  "desktop-live-controls", "desktop-live-chains")
+                  "desktop-live-controls", "desktop-live-chains", "desktop-live-neve")
 HOST = ("desktop_1176.py", "hardware.py", "model_features.py", "plugin_driver.py",
         "plugin_license.py", "legacy_1176.py", "legacy_1176_table.py", "vst3_1176.py")
 CLASSIC_HOST = ("desktop_classics.py", "classic_table.py", "bx20_table.py", "eqp_table.py", "fet_table.py")
@@ -198,6 +198,8 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
         files[UNIT / name] = (unit_bytes(name, uid, legacy1176 is not None), 0o644)
     if live_inputs is not None:
         # Publish discovery only after the worker, driver and all bundles.
+        if any(folder.name in NEVE88 for folder in classics):
+            files[ROOT / "desktop-live-neve"] = (pin, 0o600)
         files[ROOT / "desktop-live-chains"] = (pin, 0o600)
         files[ROOT / "desktop-live-controls"] = (pin, 0o600)
         files[ROOT / "desktop-live-inputs"] = (pin, 0o600)
@@ -370,6 +372,9 @@ def installed_files(uid):
                     expected[folder / leaf] = set(classic_assets(folder, pair=pair))
             else:
                 expected[folder] = set(classic_assets(folder))
+    if "desktop-live-neve" in expected[ROOT]:
+        need("desktop-live-controls" in expected[ROOT] and
+             any("desktop-" + k in expected[ROOT] for k in NEVE88), "unexpected Neve controls")
     files = {}
     for folder, entries in expected.items():
         trusted(folder, directory=True)

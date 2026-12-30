@@ -813,10 +813,10 @@ elapsed_hrtimer_play {self.generation}
             fx.update(twin.decode(jack)[1], jack)
             self.assertTrue(fx.slot(0, True)["reason"])
             self.assertIsNone(fx.slot(1, True)["reason"])
-            fx.active[0] = "1176-rec"
+            fx.chains[0] = [twin.oa_strip.Insert("1176-rec", False, None)]
             fx.update(twin.decode(jack)[1], jack)
             self.assertIsNone(fx.slot(0, True)["reason"])  # Removal still available.
-            fx.active[0] = None
+            fx.chains[0] = []
             for blocked in (text.replace("link 0", "link 1"),
                             text.replace("busy 0", "busy 1"), panel(1, "changing"), panel(1, "on")):
                 fx.update(twin.decode(blocked)[1], blocked)

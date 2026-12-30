@@ -359,6 +359,7 @@ class Install(Offline):
         self.assertEqual(virtual.keys(), install.installed_files(21).keys())
         self.assertNotIn(self.root / "desktop-live-controls", virtual)
         self.assertNotIn(self.root / "classic-neve88-rec", virtual)
+        self.assertNotIn(self.root / "desktop-live-neve", virtual)
         marker = self.root / "desktop-neve88"
         pin = marker.read_bytes()
         marker.write_bytes(b"0" * 64)
@@ -370,6 +371,7 @@ class Install(Offline):
         created = install.write_tree(21, self.firmware, **opts)
         self.assertEqual(created.keys(), install.installed_files(21).keys())
         self.assertIn(self.root / "neve_table.py", created)
+        self.assertIn(self.root / "desktop-live-neve", created)
         device = self.live_input_device()
         self.assertIs(device.insert.input_controls, True)
         for key in (*physical_codes, "neve88legacy", "neve88"):

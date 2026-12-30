@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -20,6 +20,7 @@ import tempfile
 import time
 
 import oa_fx
+import oa_strip
 from oa_twin_mkii import DESKTOP_ENDPOINTS, grants
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,7 +30,7 @@ sys.path[:0] = [str(ROOT / "driver/twin-service"), str(ENGINE)]
 from twin_service import profile, validation
 from twin_service.profile import absent, arrival, need
 from twin_service.trusted import trusted
-from panel_audio import (BRIDGE, INSERT_BRIDGE, SYSTEM_PATH, Transport, classic_keys, graph_environment,
+from panel_audio import (BRIDGE, INSERT_BRIDGE, SYSTEM_PATH, Transport, classic_catalog, classic_keys, graph_environment,
                          insert_bridge, paired_classic_keys, require_desktop_runtime, require_runtime)
 from panel_control import LINE_PERMISSION, ROUTES
 from panel_readback import ASOUND, SOUND, decode
@@ -107,8 +108,9 @@ class Rebind:
     """One user action may require release, placement and confirmed restores."""
     ticket: int
     index: int
-    key: str | None
-    positions: tuple | None
+    target: tuple[oa_strip.Setting, ...]
+    step: str
+    changed: bool = False
     interrupted: bool = False
     idle_generation: int | None = None
     busy_deadline: float | None = None
@@ -138,16 +140,22 @@ class Rebind:
                     return
             self.interrupted = True
 
-    def next_setting(self, editor):
-        if not self.positions:
-            return None
-        # Lower Output before increasing Input, raise it only at the end.
-        # For the 88RS keep EQ Out until all band gains are confirmed.
-        now = editor["positions"]
-        order = (0, 1, 2, 3, 4)
-        if self.key.startswith("1176-"):
-            order = (1, 2, 3, 4, 0) if self.positions[1] < now[1] else (2, 3, 4, 0, 1)
-        return next(((k, self.positions[k]) for k in order if self.positions[k] != now[k]), None)
+    def next_setting(self, chain):
+        for slot, (item, target) in enumerate(zip(chain, self.target, strict=True)):
+            if target.bypassed or not target.positions:
+                continue
+            # Lower Output before increasing Input, raise it only at the end.
+            # Leave each 88RS section disabled until its settings are restored.
+            now = item.editor["positions"]
+            if target.title == "1176":
+                order = (1, 2, 3, 4, 0) if target.positions[1] < now[1] else (2, 3, 4, 0, 1)
+            else:
+                enables = (4, 5, 12, 20, 22)
+                order = sorted(range(len(now)), key=lambda k: k in enables)
+            for k in order:
+                if target.positions[k] != now[k]:
+                    return slot, k, target.positions[k]
+        return None
 
 
 class InputFx:
@@ -173,9 +181,9 @@ class InputFx:
         self.last_generation = 0
         self.receipt = (0, None)
         self.pending = None
-        self.active = [None, None]
+        self.chains = [[], []]
+        self.incomplete = [None, None]
         self.mode = ["mon", "mon"]
-        self.bypassed = [False, False]
         self.rebind = None
         self.placement = [None, None]
         self.editable = self.installed("live-controls")
@@ -183,13 +191,13 @@ class InputFx:
         self.keys = profile.input_profiles(installed)
         self.choices = [dict(id=key, name=f"{self.names[title]} · {mode.upper()}")
                         for key in self.keys for title, mode in [key.split("-")]]
-        self.editors = [None, None]
+        self.limit = 4 if self.editable and self.installed("live-chains") else 1
+        catalog = classic_catalog()
+        extended = self.installed("live-neve")
+        self.specs = {k: oa_strip.controls(k, catalog, extended) for k in installed}
+        self.saved = [oa_strip.read(i, self.specs, self.limit) if self.editable else () for i in range(2)]
         self.source = [None, None]
         self.loaded_source = [None, None]
-        self.expires = [0., 0.]
-        self.next_meter = [0., 0.]
-        self.shared_until = [0., 0.]
-        self.control_issue = [(0., None)] * 2
         self.queued = None
         self.blocked = ["Waiting for panel"] * 2
         self.declined = [(0, None)] * 2
@@ -209,82 +217,122 @@ class InputFx:
         if not self.pending or len(data) != self.packet.size or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
             self.peer.close()
             return
-        op, index, key, knob, target = self.pending
+        op, index, slot, knob, target = self.pending
         response, seq, result = self.packet.unpack(data)
         if response != op | 0x80000000 or seq != self.sequence:
             self.peer.close()
             return
         if op in (6, 7) and result != 1:
-            editor = self.editors[index]
+            editor = self.chains[index][slot].editor
             value = result - self.confirmed
             if op == 6 and value == target:
                 editor["positions"][knob] = value
                 if not self.rebind:
+                    if self.incomplete[index]:
+                        # Editing a different knob must not accept factory
+                        # values left behind by a partial restore.
+                        desired = list(self.incomplete[index])
+                        positions = list(desired[slot].positions)
+                        positions[knob] = value
+                        desired[slot] = replace(desired[slot], positions=tuple(positions))
+                        self.remember_missing(index, tuple(desired))
                     self.receipt = (seq, "confirmed")
             elif op == 7 and 0 <= value <= 65536:
                 editor.update(needle=value, sample=seq)
-                self.expires[index] = time.monotonic() + .75
+                self.chains[index][slot].expires = time.monotonic() + .75
             else:
                 self.peer.close()
                 return
             self.pending = None
             return
-        if result not in (0, 1) and not (op == 4 and result == 3):
+        if result not in (0, 1) and not (op in (4, 8) and result == 3):
             # Keep the outstanding target so the UI cannot claim a dry input.
             self.peer.close()
             return
         self.pending = None
+        change = self.rebind
         if op == 7:
-            self.expires[index] = 0.
+            self.chains[index][slot].expires = 0.
             return
         if result:
             self.queued = None
-            if self.rebind and seq != self.rebind.ticket:
+            if change and change.changed:
                 self.partial()
                 return
             self.rebind = None
-            self.receipt = (seq, "declined")
+            self.receipt = (change.ticket if change else seq, "declined")
             if op == 6:
-                self.control_issue[index] = (time.monotonic() + 2, "Change declined")
+                self.chains[index][slot].issue = (time.monotonic() + 2, "Change declined")
             else:
                 message = "DSP slots full" if result == 3 else "Change declined"
                 self.declined[index] = (time.monotonic() + 2, message)
             return
-        if op == 5 and self.rebind:
-            # Release is confirmed. Keep the saved title dry until a new
-            # placement succeeds, including when that placement is refused.
-            self.bypassed[index] = True
-            if self.editors[index]:
-                self.editors[index].update(needle=None, sample=0)
-            if self.rebind.key is None:
-                self.rebind = None  # bypass alone
-        else:
-            self.reset(index, key)
-        if not self.rebind:
-            self.receipt = (seq, "confirmed")
+        if op == 8:
+            change.step = "release"
+        elif op == 5:
+            # Release alone cannot prove a replacement is active. Retain the
+            # previous settings dry until the new placement is acknowledged.
+            change.changed = True
+            for pos, effect in enumerate(self.chains[index]):
+                if self.incomplete[index] and effect.editor:
+                    effect.editor["positions"] = list(self.incomplete[index][pos].positions)
+                effect.bypassed = True
+                effect.clear_meter()
+            self.incomplete[index] = None
+            if self.live(change.target):
+                change.step = "place"
+            else:
+                self.local(index, change.target)
+                self.finish()
+        elif op == 4:
+            change.changed = True
+            self.chains[index] = [self.new_insert(s, factory=not s.bypassed) for s in change.target]
+            self.mode[index] = change.target[0].key.split("-")[1]
+            change.step = "restore"
 
-    def reset(self, index, key, *, bypassed=False):
-        self.active[index] = key
-        self.mode[index] = key.split("-")[1] if key else "mon"
-        self.bypassed[index] = bypassed
-        self.editors[index] = None
-        if key and self.editable:
-            # Local replacements also invalidate old editor gestures. Never
-            # consume a broker sequence or reuse an earlier generation.
+    def finish(self):
+        self.incomplete[self.rebind.index] = None
+        self.receipt = (self.rebind.ticket, "confirmed")
+        self.rebind = None
+
+    @staticmethod
+    def live(settings):
+        return tuple(s for s in settings if not s.bypassed)
+
+    def settings(self, index):
+        return tuple(effect.setting() for effect in self.chains[index])
+
+    def new_insert(self, setting, *, factory=False):
+        editor = None
+        if self.editable:
+            # Even local changes must invalidate gestures from earlier editors.
             self.last_generation = max(self.sequence, self.last_generation + 1)
-            positions = ([16384, 20480, 16384, 21823, 0] if key.startswith("1176-")
-                         else [16384, 16384, 16384, 16384, 0])
-            self.editors[index] = dict(generation=self.last_generation, positions=positions, needle=None, sample=0)
-        self.control_issue[index] = (0., None)
-        self.expires[index] = self.next_meter[index] = self.shared_until[index] = 0.
+            positions = self.specs[setting.title].defaults if factory else setting.positions
+            editor = dict(generation=self.last_generation, positions=list(positions), needle=None, sample=0)
+        return oa_strip.Insert(setting.key, setting.bypassed, editor)
+
+    def local(self, index, target):
+        # The ordered live subsequence is unchanged. Keep those editors
+        # and their meter state, including for two instances of one title.
+        live = iter(self.live(self.chains[index]))
+        self.chains[index] = [self.new_insert(s) if s.bypassed else next(live) for s in target]
+        self.mode[index] = target[0].key.split("-")[1] if target else "mon"
+        if not target:
+            self.loaded_source[index] = None
+
+    def remember_missing(self, index, target):
+        self.incomplete[index] = target if self.settings(index) != target else None
 
     def partial(self):
-        index = self.rebind.index
-        message = "Input changed" if self.rebind.interrupted else "Settings incomplete"
-        if self.bypassed[index]:
+        change = self.rebind
+        index = change.index
+        message = "Input changed" if change.interrupted else "Settings incomplete"
+        if self.chains[index] and not self.live(self.chains[index]):
             message = "Still bypassed"
         self.declined[index] = (time.monotonic() + 2, message)
-        self.receipt = (self.rebind.ticket, "partial")
+        if change.step == "restore":
+            self.remember_missing(index, change.target)
+        self.receipt = (change.ticket, "partial" if change.changed else "declined")
         self.rebind = None
 
     def update(self, panel, text, *, generation=None, drive=True):
@@ -310,10 +358,10 @@ class InputFx:
                 elif index == 0 and panel["preamp_0_hiz"]:
                     blocked = "Hi-Z active"
             self.placement[index] = busy or blocked
-            if self.active[index] is None:
+            if not self.chains[index]:
                 self.blocked[index] = self.placement[index]
             change = self.rebind
-            if change and change.key and change.index == index:
+            if change and change.index == index and self.live(change.target):
                 # The mailbox can be busy while the input itself changes.
                 # Latch that even if the DSP receipt hasn't arrived yet.
                 if blocked or self.loaded_source[index] != self.source[index]:
@@ -321,8 +369,8 @@ class InputFx:
                 elif busy or change.busy_deadline is not None:
                     change.observe_panel(text if busy else None, generation)
         if self.queued:
-            (_, index), action, source = self.queued
-            release = action in (f"input-fx {index} off", f"input-fx {index} bypass")
+            (_, index, *_), action, source = self.queued
+            release = action.endswith((" off", " bypass"))
             if self.blocked[index] or (not release and (source != self.source[index] or self.placement[index])):
                 self.queued = None
                 self.declined[index] = (time.monotonic() + 2, busy or "Input changed")
@@ -330,7 +378,7 @@ class InputFx:
             self.advance()
 
     def advance(self):
-        """Only after a fresh panel sample, with the window still running."""
+        """Continue one confirmed step at a time after a fresh panel sample."""
         if self.peer.fileno() < 0:
             return
         if self.queued and not self.pending:
@@ -338,50 +386,50 @@ class InputFx:
             self.request(action)
             return
         change = self.rebind
-        if not change or not change.key:
+        if not change or self.pending:
             return
         if change.busy_deadline is not None and not change.interrupted:
             return
         index = change.index
-        if self.placement[index] or self.loaded_source[index] != self.source[index]:
+        live = self.live(change.target)
+        if live and (self.placement[index] or self.loaded_source[index] != self.source[index]):
             change.interrupted = True
-        if self.pending:
-            return
-        if change.interrupted:
+        if change.interrupted or (change.step != "restore" and not self.granted(live)):
             self.partial()
-            return
-        if self.bypassed[index]:
-            if not self.granted(change.key):
+        elif change.step == "release":
+            self.topology(5, index, self.live(self.settings(index)))
+        elif change.step == "place":
+            self.topology(4, index, live)
+        else:
+            setting = change.next_setting(self.chains[index])
+            if setting is None:
+                self.finish()
+                return
+            slot, knob, value = setting
+            if (not self.granted(live)
+                    or not self.specs[change.target[slot].title].valid(knob, value)):
                 self.partial()
             else:
-                self.place(index, change.key)
-            return
-        setting = change.next_setting(self.editors[index])
-        if setting is None:
-            self.receipt = (change.ticket, "confirmed")
-            self.rebind = None
-        elif not self.granted(change.key) or not self.valid(change.key, *setting):
-            self.partial()
-        else:
-            self.parameter(index, change.key, *setting)
+                self.parameter(index, slot, knob, value)
 
-    def granted(self, key):
-        return (self.installed(key.split("-")[0]) and
-                (not self.editable or self.installed("live-controls")))
+    def granted(self, live):
+        return ((len(live) <= 1 or self.installed("live-chains"))
+                and (not self.editable or self.installed("live-controls"))
+                and all(self.installed(s.title) for s in live))
 
     def slot(self, index, online):
-        active = self.active[index]
+        """The top level keeps the original first-insert projection for clients."""
+        chain = self.chains[index]
         unknown = False
         state = None
-        # A click accepted behind a passive meter read is already a
-        # pending operation, even before the broker takes the request.
+        # A click accepted behind a passive meter read is already pending.
         change = self.queued[0] if self.queued else self.pending
         if self.rebind:
             change = (5, self.rebind.index)
         if self.peer.fileno() < 0 or not online:
-            unknown = active is not None or (self.pending is not None and self.pending[1] == index)
+            unknown = bool(chain) or (self.pending is not None and self.pending[1] == index)
             reason = "Insert state unknown" if unknown else "Input inserts unavailable"
-        elif change and change[0] in (4, 5):
+        elif change and change[0] in (4, 5, 8):
             reason = "Changing insert…"
             if change[1] == index:
                 state = "pending"
@@ -392,166 +440,220 @@ class InputFx:
             reason = "Adjusting effect…"
         else:
             reason = self.blocked[index]
-        slot = dict(active=active, mode=self.mode[index], bypassed=self.bypassed[index],
-                    choices=self.choices, reason=reason)
+        strip = dict(active=None, mode=self.mode[index], bypassed=False, choices=self.choices, reason=reason)
         if unknown:
-            slot["unknown"] = True
+            strip["unknown"] = True
         elif state is not None:
-            slot["state"] = state
+            strip["state"] = state
         placement = self.placement[index]
-        if self.loaded_source[index] != self.source[index]:
+        if chain and self.loaded_source[index] != self.source[index]:
             placement = "Input source changed"
-        if active and placement and not reason:
-            slot["placement_reason"] = placement
-        editor = self.editors[index]
-        if (editor and not unknown and online and
-                not (change and change[:2] == (5, index))):
-            # Keep snapshots independent. Replies never rewrite a revision
-            # already displayed by the viewer.
-            editing = change is not None and change[:2] == (6, index)
-            why = placement or (None if editing else reason)
-            if time.monotonic() < self.control_issue[index][0]:
-                why = self.control_issue[index][1]
-            if self.bypassed[index]:
-                why = "Bypassed"
-            slot["editor"] = dict(editor, positions=editor["positions"].copy(), pending=editing,
-                                  needle=editor["needle"] if time.monotonic() < self.expires[index] else None,
-                                  reason=why)
-        return slot
+        if chain and placement and not reason:
+            strip["placement_reason"] = placement
+        slots = []
+        for pos, item in enumerate(chain):
+            view = dict(active=item.key, bypassed=item.bypassed)
+            editor = item.editor
+            if editor and not unknown and online and state != "pending":
+                editing = change is not None and change[:3] == (6, index, pos)
+                why = placement or (None if editing else reason)
+                if time.monotonic() < item.issue[0]:
+                    why = item.issue[1]
+                if item.bypassed:
+                    why = "Bypassed"
+                view["editor"] = dict(editor, positions=editor["positions"].copy(), pending=editing,
+                                      needle=editor["needle"] if time.monotonic() < item.expires else None,
+                                      reason=why)
+            slots.append(view)
+        if slots:
+            strip.update(slots[0])
+        if self.limit > 1:
+            strip.update(limit=self.limit, slots=slots)
+        if self.incomplete[index]:
+            strip["incomplete"] = True
+        if self.saved[index]:
+            strip["saved"] = self.saved[index][0].key.split("-")[1]
+        return strip
 
     def request(self, action):
         if self.rebind:
             return
-        control = re.fullmatch(r"input-control ([01]) ([1-9][0-9]{0,9}) (?:meter|set ([0-4]) ([0-9]{1,5}))", action)
+        control = re.fullmatch(r"input-control ([01]) ([1-9][0-9]{0,9}) (?:meter|set ([0-9]{1,2}) ([0-9]{1,5}))", action)
         if control:
             self.control(action, control)
             return
-        match = re.fullmatch(r"input-fx ([01]) ([a-z0-9-]+)", action)
+        match = re.fullmatch(r"input-fx ([01]) (?:([0-3]) )?([a-z0-9-]+)", action)
         if not match:
             return
-        index = int(match[1])
-        command = match[2]
-        current = self.active[index]
-        slot = self.slot(index, True)
-        if slot["reason"]:
+        index, pos, command = int(match[1]), int(match[2] or 0), match[3]
+        strip = self.slot(index, True)
+        if strip["reason"]:
             return
-        suspended = self.bypassed[index]
-        key = None
-        save = False
-        if command in ("mode-mon", "mode-rec"):
+        original = self.incomplete[index] or self.settings(index)
+        current = original[pos] if pos < len(original) else None
+        target = list(original)
+        if pos > len(target) or pos >= self.limit:
+            return
+        if command in ("save", "restore", "recall", "recall-rec", "mode-mon", "mode-rec") and pos:
+            return
+        if command == "save":
+            if not original or not self.editable or self.incomplete[index]:
+                return
+            try:
+                oa_strip.save(index, original, self.specs)
+            except OSError:
+                self.declined[index] = (time.monotonic() + 2, "Could not save effects")
+                return "declined"
+            self.saved[index] = original
+            return "updated"
+        if command == "restore":
+            desired = self.incomplete[index]
+            if not desired or self.pending or strip.get("placement_reason") or not self.granted(self.live(desired)):
+                return
+            # Explicitly finish only the edits still missing from a confirmed
+            # placement. Never issue another load or automatically retry.
+            self.rebind = Rebind(self.sequence + 1, index, desired, "restore", changed=True)
+            self.advance()
+            return
+        if command in ("recall", "recall-rec"):
+            saved = self.saved[index]
+            if not saved or strip.get("placement_reason"):
+                return
+            if command == "recall-rec" and not saved[0].key.endswith("-rec"):
+                return
+            target = [s.mode("mon") for s in saved] if command == "recall" else list(saved)
+        elif command in ("mode-mon", "mode-rec"):
             mode = command[5:]
             if mode == self.mode[index]:
                 return "unchanged"
-            # A retained effect still belongs to the source it was loaded
-            # on. Keep Clear available, but don't arm REC for a different one.
-            if slot.get("placement_reason"):
+            if strip.get("placement_reason"):
                 return
-            key = current.split("-")[0] + "-" + mode if current else None
-            if not current or suspended:
+            if not original:
                 self.mode[index] = mode
-                self.active[index] = key
                 return "updated"
-            save = True
-        elif command in ("off", "bypass"):
+            target = [s.mode(mode) for s in original]
+        elif command == "off":
             if not current:
                 return
-            if suspended:
-                if command == "off":
-                    self.reset(index, None)
-                    return "updated"
+            target.pop(pos)
+        elif command in ("bypass", "resume"):
+            if not current or current.bypassed == (command == "bypass"):
                 return
-        elif command == "resume":
-            if not suspended:
+            target[pos] = replace(current, bypassed=not current.bypassed)
+        elif re.fullmatch("move-[0-3]", command):
+            dest = int(command[-1])
+            if not current or dest >= len(target):
                 return
-            key, save = current, True
-        elif command in self.keys:
-            if current and (current == command or command.split("-")[1] != self.mode[index]):
-                return
-            key = command
+            target.insert(dest, target.pop(pos))
         else:
+            key = command.removeprefix("insert-")
+            insert = key != command or not current
+            if (key not in self.keys or (original and key.split("-")[1] != self.mode[index])
+                    or (insert and len(target) >= self.limit) or (not insert and current.key == key)):
+                return
+            positions = self.specs[key.split("-")[0]].defaults if self.editable else ()
+            if insert:
+                target.insert(pos, oa_strip.Setting(key, positions))
+            else:
+                target[pos] = oa_strip.Setting(key, positions, current.bypassed)
+
+        target = tuple(target)
+        if target == original:
+            return "unchanged"
+        before, after = self.live(original), self.live(target)
+        if strip.get("placement_reason"):
+            if command not in ("off", "bypass"):
+                return
+            # The physical handle cannot shed just one live insert without a
+            # new placement. Release it and keep all remaining settings dry.
+            if before != after:
+                target = tuple(replace(s, bypassed=True) for s in target)
+                after = ()
+        if target and self.last_generation > 0xffffffff - len(target):
             return
-        if key and self.last_generation == 0xffffffff:
+        if after and not profile.valid_chain(tuple(self.codes[s.key] for s in after)):
+            self.declined[index] = (time.monotonic() + 2, "Effects do not fit")
             return
-        if current and key and (slot.get("placement_reason") or not self.granted(key)):
-            return
-        if suspended and command in self.keys:
-            self.reset(index, key, bypassed=True)
-            return "updated"
-        release = current and not suspended
         if self.pending:
             if self.pending[0] == 7 and not self.queued:
-                self.queued = ((5 if release else 4, index), action, self.source[index])
+                self.queued = ((5 if before else 4, index), action, self.source[index])
             return
-        # A first load also needs the panel sample accompanying its receipt.
-        if command != "off":
-            editor = self.editors[index]
-            positions = tuple(editor["positions"]) if save and editor else None
-            self.rebind = Rebind(self.sequence + 1, index, key, positions)
-        self.place(index, None if release else key)
-
-    def place(self, index, key):
-        code = self.codes[key or self.active[index]]
-        if key:
+        if before == after:
+            self.local(index, target)
+            self.remember_missing(index, target)
+            if not original and target:
+                self.loaded_source[index] = self.source[index]
+            return "updated"
+        if after and (before or self.editable) and not self.granted(after):
+            return
+        # One DSP handle owns the entire ordered signal path. Ask the broker
+        # before tearing down a working multi-effect strip.
+        check = before and after and max(len(before), len(after)) > 1
+        op = 8 if check else (5 if before else 4)
+        self.rebind = Rebind(self.sequence + 1, index, target, "check" if check else ("release" if before else "place"))
+        if not before:
             self.loaded_source[index] = self.source[index]
-        self.send((4 if key else 5, index, key, None, None), (index << 16) | code)
+        self.topology(op, index, before if op == 5 else after)
+
+    def topology(self, op, index, live):
+        value = profile.pack_input(index, tuple(self.codes[s.key] for s in live))
+        self.send((op, index, None, None, None), value)
 
     def watch_meter(self):
-        """Share GUI reads and give the least recently polled strip priority."""
+        """Share GUI reads and give the least recently polled insert priority."""
         if self.pending or self.rebind or self.queued:
             return
         now = time.monotonic()
-        for index in sorted(range(2), key=self.next_meter.__getitem__):
-            editor = self.editors[index]
-            if (editor and not self.bypassed[index] and self.active[index].startswith("1176-")
-                    and now >= self.next_meter[index]):
-                self.request(f"input-control {index} {editor['generation']} meter")
-                self.shared_until[index] = self.next_meter[index]
-                return
+        ready = [(s.next_meter, i, p, s) for i, chain in enumerate(self.chains)
+                 for p, s in enumerate(chain) if s.editor and not s.bypassed
+                 and s.key.startswith("1176-") and now >= s.next_meter]
+        if ready:
+            _, index, _, effect = min(ready)
+            self.request(f"input-control {index} {effect.editor['generation']} meter")
+            effect.shared_until = effect.next_meter
 
     def control(self, action, match):
         index = int(match[1])
-        editor = self.slot(index, True).get("editor")
-        if self.bypassed[index] or not editor or editor["generation"] != int(match[2]):
+        gen = int(match[2])
+        chain = self.chains[index]
+        pos = next((p for p, s in enumerate(chain) if s.editor and s.editor["generation"] == gen), None)
+        if pos is None or chain[pos].bypassed:
             return
-        key = self.active[index]
-        ln = key.startswith("1176-")
+        item = chain[pos]
+        strip = self.slot(index, True)
+        editor = (strip["slots"][pos] if "slots" in strip else strip).get("editor")
+        if not editor:
+            return
+        key = item.key
         meter = match[3] is None
         if meter:
             now = time.monotonic()
-            if self.pending or not ln or now < self.shared_until[index]:
+            if self.pending or not key.startswith("1176-") or now < item.shared_until:
                 return
-            self.next_meter[index] = now + .2
+            item.next_meter = now + .2
         if not (self.installed("live-controls") and self.installed(key.split("-")[0])):
-            self.expires[index] = 0.
+            item.expires = 0.
             if not meter:
-                self.control_issue[index] = (float("inf"), "Controls unavailable")
+                item.issue = (float("inf"), "Controls unavailable")
             return
         if meter:
-            self.send((7, index, key, 0, 0), self.codes[key] << 20 | index << 19)
+            self.parameter(index, pos, 0, 0, op=7)
             return
         knob, target = int(match[3]), int(match[4])
-        if editor["reason"] or self.queued or not self.valid(key, knob, target):
+        if editor["reason"] or self.queued or not self.specs[key.split("-")[0]].valid(knob, target):
             return
         if self.pending:
-            # Never replace a different gesture behind a meter read.
-            if self.pending[0] == 7 or self.pending[:4] == (6, index, key, knob):
-                self.queued = ((6, index), action, self.source[index])
+            if self.pending[0] == 7 or self.pending[:4] == (6, index, pos, knob):
+                self.queued = ((6, index, pos), action, self.source[index])
             return
         if editor["positions"][knob] != target:
-            self.parameter(index, key, knob, target)
+            self.parameter(index, pos, knob, target)
 
-    @staticmethod
-    def valid(key, knob, target):
-        ln = key.startswith("1176-")
-        if knob == 4:
-            return 0 <= target <= (4 if ln else 1)
-        if ln and knob == 3 and target in (21823, 21824):
-            return target == 21823  # Factory position represents this cell.
-        return 0 <= knob < 4 and 0 <= target <= 32768 and target % (64 if ln else 256) == 0
-
-    def parameter(self, index, key, knob, target):
-        self.send((6, index, key, knob, target),
-                  self.codes[key] << 20 | index << 19 | knob << 16 | target)
+    def parameter(self, index, pos, knob, target, *, op=6):
+        chain = self.chains[index]
+        ordinal = len(self.live(chain[:pos]))
+        value = profile.pack_control(index, self.codes[chain[pos].key], ordinal, knob, target)
+        self.send((op, index, pos, knob, target), value)
 
     def send(self, operation, value):
         if self.sequence == 0xffffffff:
@@ -559,7 +661,7 @@ class InputFx:
             return
         if not input_profile():
             if operation[0] == 7:
-                self.expires[operation[1]] = 0.
+                self.chains[operation[1]][operation[2]].expires = 0.
             else:
                 self.peer.close()
             return

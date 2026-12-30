@@ -561,7 +561,7 @@ install_audio() (
     stage="$folder/new"
     cd -- "$REPO"
     install -Dm644 -t "$stage/tools" \
-        tools/{oa_console,oa_console_twin,oa_fx,oa_desktop,oa_twin_mkii,oa-daemon-client}.py \
+        tools/{oa_console,oa_console_twin,oa_fx,oa_strip,oa_desktop,oa_twin_mkii,oa-daemon-client}.py \
         tools/{gen-device-map,gen-driver-models}.py
     install -Dm644 -t "$stage/driver/twin-service/twin_service" \
         driver/twin-service/twin_service/{__init__,profile,validation,trusted}.py

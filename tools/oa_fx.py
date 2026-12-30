@@ -18,12 +18,8 @@ from oa_twin_mkii import control_diagnostic
 
 NAME = "fx.sock"
 SESSION = "session.sock"
-PARAMS = ("input", "output", "attack", "release", "ratio")
-EQ = ("lf", "lmf", "hmf", "hf", "eq")
-
-
-def parameters(key):
-    return PARAMS if key.startswith("1176-") else EQ
+# Extended Neve control banks and the four positions can exceed 8 KiB.
+MAX_STATUS = 128 * 1024
 
 
 def capabilities(fx):
@@ -35,16 +31,9 @@ def capabilities(fx):
         info["modes"].append(mode)
         if not fx.editable or info["parameters"]:
             continue
-        compressor = title == "1176"
-        controls = info["parameters"]
-        for name in parameters(key)[:4]:
-            controls[name] = dict(unit="position", min=0, max=32768, step=64 if compressor else 256)
-        if compressor:
-            controls["release"]["substitutions"] = {"21824": 21823}
-            controls["ratio"] = dict(unit="index", labels=["4", "8", "12", "20", "ALL"])
+        info["parameters"] = fx.specs[title].parameters()
+        if title == "1176":
             info["meters"].append("gain_reduction")
-        else:
-            controls["eq"] = dict(unit="index", labels=["OUT", "IN"])
     return titles
 
 
@@ -74,11 +63,11 @@ def local_events(peer, duration):
     deadline = None
     while True:
         try:
-            packet = peer.recv(8192)
+            packet = peer.recv(MAX_STATUS)
         except ConnectionResetError:
             # Linux reports ECONNRESET first when the owner closed with an
             # unread ack. Only consume data it had already sent before close.
-            packet = peer.recv(8192, socket.MSG_DONTWAIT)
+            packet = peer.recv(MAX_STATUS, socket.MSG_DONTWAIT)
         except socket.timeout:
             if deadline is None:
                 raise
@@ -163,7 +152,7 @@ class Watcher:
                 raise OSError("closed or invalid FX subscription")
             self.waiting = False
         if self.meters:
-            state = dict(state, meters=meters)
+            state = dict(state, **meters)
         if state != self.last:
             send(peer, state, "status")
             self.waiting = True
@@ -200,24 +189,29 @@ class Endpoint:
 
     def snapshot(self, online):
         fx = self.fx
-        slots = [fx.slot(i, online) for i in range(2)]
-        self.meters = [None, None]
-        for index, slot in enumerate(slots):
-            if "editor" in slot:
-                editor = slot["editor"]
-                needle = editor.pop("needle")
-                sample = editor.pop("sample")
-                if needle is not None:
-                    self.meters[index] = dict(gain_reduction=needle / 65536, unit="needle_travel",
-                                              sample=sample, expires_monotonic=fx.expires[index])
-                editor["positions"] = dict(zip(parameters(slot["active"]), editor["positions"]))
+        strips = [fx.slot(i, online) for i in range(2)]
+        meters = [[], []]
+        for index, strip in enumerate(strips):
+            for pos, slot in enumerate(strip.get("slots", [strip])):
+                meter = None
+                if "editor" in slot:
+                    editor = slot["editor"]
+                    needle = editor.pop("needle")
+                    sample = editor.pop("sample")
+                    if needle is not None:
+                        meter = dict(gain_reduction=needle / 65536, unit="needle_travel",
+                                     sample=sample, expires_monotonic=fx.chains[index][pos].expires)
+                    names = fx.specs[slot["active"].split("-")[0]].names
+                    editor["positions"] = dict(zip(names, editor["positions"], strict=True))
+                meters[index].append(meter)
+        self.meters = dict(meters=[m[0] if m else None for m in meters], slot_meters=meters)
         # A fresh session, even with identical slots, starts with a new token.
         # Meter traffic alone must not invalidate an edit.
-        identity = (online, slots, tuple(fx.source), fx.receipt)
+        identity = (online, strips, tuple(fx.source), fx.receipt)
         if identity != self.previous:
             self.previous = identity
             self.revision = secrets.token_hex(12)
-        return dict(revision=self.revision, inputs=slots, capabilities=self.capabilities)
+        return dict(revision=self.revision, inputs=strips, capabilities=self.capabilities)
 
     def poll(self, active):
         fx = self.fx
@@ -300,17 +294,21 @@ class Endpoint:
             self.reader = None
 
     def dispatch(self, command, state, *, expired):
-        match = re.fullmatch(r"([0-9a-f]{24}) (load|clear|set|mode|bypass|resume|replace) ([12]) "
-                             r"(empty|[a-z0-9]+-(?:mon|rec))(?: ([a-z0-9-]+)(?: ([0-9]{1,5}))?)?", command)
+        match = re.fullmatch(r"([0-9a-f]{24}) (load|insert|move|clear|set|mode|bypass|resume|replace|save|restore|recall|recall-rec)"
+                             r" ([12])(?:\.([1-4]))? (empty|strip|[a-z0-9]+-(?:mon|rec))"
+                             r"(?: ([a-z0-9-]+)(?: ([0-9]{1,5}))?)?", command)
         if not match:
             return "invalid"
-        revision, op, channel, key, param, value = match.groups()
+        revision, op, channel, number, key, param, value = match.groups()
+        strip_op = op in ("save", "restore", "recall", "recall-rec")
         if ((op == "set") != (value is not None)
-                or (op in ("set", "mode", "replace")) != (param is not None)
+                or (op in ("set", "mode", "replace", "move")) != (param is not None)
+                or (op == "move" and param not in ("1", "2", "3", "4"))
+                or (op == "mode" and param not in ("mon", "rec"))
+                or (strip_op != (key == "strip"))
+                or ((strip_op or op == "mode") and number)
                 or (key == "empty" and op != "mode")):
             return "invalid"
-        # A readable edit can expire while waiting for a meter reply. Report
-        # that it was refused even if the meter completes before this poll.
         if expired:
             return "busy"
         fx = self.fx
@@ -318,10 +316,14 @@ class Endpoint:
             return "stale"
         if self.writer or fx.pending or fx.queued or fx.rebind:
             return "busy"
-        index = int(channel) - 1
-        slot = state["inputs"][index]
+        index, pos = int(channel) - 1, int(number or "1") - 1
+        strip = state["inputs"][index]
+        chain = strip.get("slots", [strip] if strip["active"] else [])
+        if strip["reason"] or pos >= fx.limit or pos > len(chain):
+            return "declined"
+        slot = chain[pos] if pos < len(chain) else {}
         expected = None if op == "load" or key == "empty" else key
-        if slot["active"] != expected or slot["reason"]:
+        if not strip_op and op != "insert" and slot.get("active") != expected:
             return "declined"
         if op == "set":
             editor = slot.get("editor")
@@ -329,15 +331,16 @@ class Endpoint:
                 return "declined"
             if editor["positions"][param] == int(value):
                 return "unchanged"
-            knob = parameters(key).index(param)
+            knob = fx.specs[key.split("-")[0]].names.index(param)
             action = f"input-control {index} {editor['generation']} set {knob} {value}"
         else:
-            if op == "mode" and param not in ("mon", "rec"):
+            if (op in ("load", "insert") and key not in fx.keys) or (op == "replace" and param not in fx.keys):
                 return "invalid"
-            if (op == "load" and key not in fx.keys) or (op == "replace" and param not in fx.keys):
-                return "invalid"
-            target = {"mode": f"mode-{param}", "replace": param, "clear": "off", "load": key}.get(op, op)
-            action = f"input-fx {index} {target}"
+            target = {"mode": f"mode-{param}", "replace": param, "clear": "off", "load": key,
+                      "insert": f"insert-{key}"}.get(op, op)
+            if op == "move":
+                target = f"move-{int(param)-1}"
+            action = f"input-fx {index} {pos} {target}"
         local = fx.request(action)
         if local:
             return local
@@ -356,24 +359,37 @@ def arguments(sub):
     watch = verbs.add_parser("watch", help="stream initial state and changes (JSON Lines with --json)")
     watch.add_argument("--meters", action="store_true", help="include live 1176 gain reduction")
     watch.add_argument("--for", dest="duration", type=float, metavar="SECONDS", help="stop after this long")
-    for verb, help_text in (("load", "load an effect in an empty slot"),
+    for op, description in (("save", "save this input's confirmed chain"),
+                            ("restore", "finish restoring settings after an interrupted edit"),
+                            ("recall", "recall the saved chain on this input, recording dry")):
+        p = verbs.add_parser(op, help=description)
+        p.add_argument("channel", choices=("1", "2"))
+        if op == "recall":
+            p.add_argument("--print", action="store_true", dest="print_fx",
+                           help="explicitly restore REC on a chain saved in REC")
+    for verb, help_text in (("load", "load in slot 1 or specify the next empty position using --slot"),
+                            ("insert", "insert before this position"),
+                            ("move", "move an effect to another position"),
                             ("clear", "remove the named effect"),
                             ("bypass", "release the effect and retain its settings"),
                             ("resume", "reload the bypassed effect and restore its settings"),
-                            ("mode", "switch MON or REC for a named effect or empty slot"),
+                            ("mode", "switch the entire strip between MON and REC"),
                             ("replace", "load a different title in the same mode"),
                             ("set", "set a position on the named effect")):
         parser = verbs.add_parser(verb, help=help_text)
         parser.add_argument("channel", choices=("1", "2"))
         parser.add_argument("effect", help="effect ID ending in -mon or -rec")
+        if verb != "mode":
+            parser.add_argument("--slot", choices=("1", "2", "3", "4"), help="position in signal order (default 1)")
         if verb == "mode":
-            parser.add_argument("target", choices=("mon", "rec"), help="use 'empty' for an unoccupied input")
+            parser.add_argument("target", choices=("mon", "rec"), help="name the first effect or use empty")
+        if verb == "move":
+            parser.add_argument("target", choices=("1", "2", "3", "4"), help="new slot number")
         if verb == "replace":
             parser.add_argument("target", help="new effect ID with the same mode")
         if verb == "set":
-            parser.add_argument("parameter", choices=PARAMS + EQ)
-            parser.add_argument("position", type=int, help="0..32768 in steps of 64 (1176) or 256 (EQ). "
-                                "1176 release uses 21823 for 21824. Ratio 0..4 = 4, 8, 12, 20, ALL. EQ 0 out, 1 in.")
+            parser.add_argument("parameter", help="parameter ID from fx --json status")
+            parser.add_argument("position", type=int, help="exact position or index from the parameter description")
 
 
 def emit_event(state, *, sort_keys=False):
@@ -390,6 +406,18 @@ def emit_event(state, *, sort_keys=False):
 
 
 def report(args, state):
+    try:
+        return display(args, state)
+    except BrokenPipeError:
+        # A text consumer disappearing cannot change an owner receipt.
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+        if state["result"] in ("confirmed", "updated", "unchanged"):
+            control_diagnostic(f"FX {state['result']}, but the output reader closed. Do not retry.")
+        return 1
+
+
+def display(args, state):
     result = state["result"]
     hints = {
         "busy": "Wait for pending edits to finish or close an unused subscription.",
@@ -412,23 +440,28 @@ def report(args, state):
             return 1
     else:
         print("FX", result, state.get("revision", ""))
-        for channel, slot in enumerate(state.get("inputs", []), 1):
-            name = slot["active"] or "empty"
-            if slot.get("unknown") or result == "unknown":
-                name = "unknown"
-            elif slot.get("state") == "pending":
-                name = "pending"
-            elif slot["bypassed"]:
-                name += " (bypassed)"
-            elif name == "empty":
-                name += " " + slot["mode"].upper()
-            print(f"Input {channel}  {name}", slot["reason"] or slot.get("placement_reason", ""))
-            if name not in ("unknown", "pending") and "editor" in slot:
-                editor = slot["editor"]
-                print(" ", *(f"{k}={v}" for k, v in editor["positions"].items()), editor["reason"] or "")
-            if "meters" in state:
-                meter = state["meters"][channel - 1]
-                print("  GR needle", f"{meter['gain_reduction']:.1%}" if meter else "unavailable")
+        for channel, strip in enumerate(state.get("inputs", []), 1):
+            if strip.get("incomplete"):
+                print(f"Input {channel} settings incomplete. Use fx restore {channel} to finish.")
+            for pos, slot in enumerate(strip.get("slots") or [strip], 1):
+                name = slot["active"] or "empty"
+                if strip.get("unknown") or result == "unknown":
+                    name = "unknown"
+                elif strip.get("state") == "pending":
+                    name = "pending"
+                elif slot["bypassed"]:
+                    name += " (bypassed)"
+                elif name == "empty":
+                    name += " " + strip["mode"].upper()
+                label = f"Input {channel}" if pos == 1 else f"  Slot {pos}"
+                print(f"{label}  {name}", strip["reason"] or strip.get("placement_reason", ""))
+                if name not in ("unknown", "pending") and "editor" in slot:
+                    editor = slot["editor"]
+                    print(" ", *(f"{k}={v}" for k, v in editor["positions"].items()), editor["reason"] or "")
+                if "meters" in state and slot["active"]:
+                    meter = (state["slot_meters"][channel - 1][pos - 1] if "slot_meters" in state
+                             else state["meters"][channel - 1])
+                    print("  GR needle", f"{meter['gain_reduction']:.1%}" if meter else "unavailable")
         if result == "status" and args.operation != "watch":
             for title, info in state["capabilities"].items():
                 ids = "  ".join(f"{title}-{mode}" for mode in sorted(info["modes"]))
@@ -440,9 +473,10 @@ def report(args, state):
 def watch(peer, args):
     peer.sendall(b"watch meters" if args.meters else b"watch")
     for state in local_events(peer, args.duration):
-        for i, meter in enumerate(state.get("meters", [])):
-            if meter and time.monotonic() >= meter["expires_monotonic"]:
-                state["meters"][i] = None
+        for series in (state.get("meters", []), *state.get("slot_meters", [])):
+            for i, meter in enumerate(series):
+                if meter and time.monotonic() >= meter["expires_monotonic"]:
+                    series[i] = None
         if state["result"] == "closed":
             return report(args, state)
         if report(args, state):
@@ -452,7 +486,7 @@ def watch(peer, args):
         try:
             peer.sendall(b"ack")
         except (BrokenPipeError, ConnectionResetError):
-            terminal = json.loads(peer.recv(8192, socket.MSG_DONTWAIT))
+            terminal = json.loads(peer.recv(MAX_STATUS, socket.MSG_DONTWAIT))
             if terminal != {"result": "closed"}:
                 raise
             return report(args, terminal)
@@ -469,16 +503,19 @@ def run(parser, args):
     if args.expect is not None and (not write or not re.fullmatch(r"[a-f0-9]{24}", args.expect)):
         parser.error("--expect requires a revision from status and a write command")
     effect_id = r"[a-z0-9]{1,24}-(?:mon|rec)"
-    if write and not (args.operation == "mode" and args.effect == "empty") and not re.fullmatch(effect_id, args.effect):
+    strip_op = args.operation in ("save", "restore", "recall")
+    if write and not strip_op and not (args.operation == "mode" and args.effect == "empty") and not re.fullmatch(effect_id, args.effect):
         parser.error("use the full effect ID ending in -mon or -rec")
     if args.operation == "replace" and not re.fullmatch(effect_id, args.target):
         parser.error("use the replacement effect ID ending in -mon or -rec")
+    if args.operation == "set" and not re.fullmatch(r"[a-z0-9-]{1,32}", args.parameter):
+        parser.error("use the parameter ID from fx --json status")
     if args.operation == "set" and not 0 <= args.position <= 32768:
         parser.error("expected a position in 0..32768")
     attempted = False
     try:
         with local_client(NAME, args.timeout) as peer:
-            state = json.loads(peer.recv(8192))
+            state = json.loads(peer.recv(MAX_STATUS))
             if state["result"] not in ("status", "unknown"):
                 raise ValueError("missing Console FX snapshot")
             if state["result"] == "status" and watching:
@@ -488,17 +525,20 @@ def run(parser, args):
                 except KeyboardInterrupt:
                     return 0
             if state["result"] == "status" and write:
-                command = f"{args.expect or state['revision']} {args.operation} {args.channel} {args.effect}"
+                op = "recall-rec" if getattr(args, "print_fx", False) else args.operation
+                effect = "strip" if strip_op else args.effect
+                address = args.channel + (f".{args.slot}" if getattr(args, "slot", None) else "")
+                command = f"{args.expect or state['revision']} {op} {address} {effect}"
                 if args.operation == "set":
                     command += f" {args.parameter} {args.position}"
-                elif args.operation in ("mode", "replace"):
+                elif args.operation in ("mode", "replace", "move"):
                     command += f" {args.target}"
                 attempted = True
                 packet = command.encode("ascii")
                 if peer.send(packet) != len(packet):
                     raise OSError("short FX command")
                 peer.settimeout(15)
-                state = json.loads(peer.recv(8192))
+                state = json.loads(peer.recv(MAX_STATUS))
                 if state["result"] in ("status", "closed"):
                     raise ValueError("missing receipt")
             return report(args, state)

@@ -39,11 +39,17 @@ def without_meter(state):
     if "input_fx" not in state:
         return state
     strips = []
-    for slot in state["input_fx"]:
+    def controls(slot):
         if "editor" in slot:
             editor = {k: v for k, v in slot["editor"].items() if k not in ("needle", "sample")}
-            slot = dict(slot, editor=editor)
-        strips.append(slot)
+            return dict(slot, editor=editor)
+        return slot
+
+    for strip in state["input_fx"]:
+        strip = controls(strip)
+        if "slots" in strip:
+            strip = dict(strip, slots=[controls(slot) for slot in strip["slots"]])
+        strips.append(strip)
     return dict(state, input_fx=strips)
 
 

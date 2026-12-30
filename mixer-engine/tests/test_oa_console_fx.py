@@ -34,7 +34,8 @@ class TestFx(unittest.TestCase):
         self.directory = self.runtime / "open-apollo"
         self.directory.mkdir(mode=0o700)
         self.path = self.directory / oa_fx.NAME
-        stack.enter_context(patch.object(twin.InputFx, "installed", return_value=True))
+        stack.enter_context(patch.dict(os.environ, XDG_CONFIG_HOME=str(self.runtime / "config")))
+        stack.enter_context(patch.object(twin.InputFx, "installed", side_effect=lambda name: name != "live-neve"))
         stack.enter_context(patch.object(twin, "input_profile", return_value=True))
         owner, self.peer = [stack.enter_context(s) for s in socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)]
         self.peer.setblocking(False)
@@ -230,6 +231,33 @@ class TestFx(unittest.TestCase):
         self.assertEqual(frames[1]["meters"][0]["gain_reduction"], .5)
         self.assertEqual(frames[1]["meters"][0]["unit"], "needle_travel")
         self.assertEqual(frames[0]["revision"], frames[1]["revision"])
+        run("load", "1", "neve88legacy-mon", "--slot", "2")
+        run("set", "1", "neve88legacy-mon", "eq", "1", "--slot", "2")
+        run("set", "1", "neve88legacy-mon", "lf", "8192", "--slot", "2")
+        run("insert", "1", "1176-mon", "--slot", "2")
+        run("set", "1", "1176-mon", "output", "16384", "--slot", "2")
+        stale = run("bypass", "1", "1176-mon")
+        chain = run("move", "1", "neve88legacy-mon", "1", "--slot", "3")["inputs"][0]["slots"]
+        self.assertEqual([s["active"] for s in chain], ["neve88legacy-mon", "1176-mon", "1176-mon"])
+        self.assertEqual([s["bypassed"] for s in chain], [False, True, False])
+        self.assertEqual(chain[0]["editor"]["positions"]["lf"], 8192)
+        self.assertEqual(chain[2]["editor"]["positions"]["output"], 16384)
+        run("--expect", stale["revision"], "resume", "1", "1176-mon", "--slot", "2", result="stale")
+        run("mode", "1", "neve88legacy-mon", "rec")
+        run("save", "1", result="updated")
+        run("clear", "1", "1176-rec", "--slot", "2", result="updated")
+        run("clear", "1", "neve88legacy-rec")
+        run("clear", "1", "1176-rec")
+        dry = run("recall", "1")["inputs"][0]
+        self.assertEqual(dry["saved"], "rec")
+        self.assertEqual([s["active"] for s in dry["slots"]], [s["active"] for s in chain])
+        self.assertTrue(dry["slots"][1]["bypassed"])
+        self.assertEqual(dry["slots"][2]["editor"]["positions"]["output"], 16384)
+        wet = run("recall", "1", "--print")["inputs"][0]
+        self.assertEqual([s["active"] for s in wet["slots"]], ["neve88legacy-rec", "1176-rec", "1176-rec"])
+        frames = run("watch", "--meters", "--for", ".12", result="status")
+        self.assertEqual(frames[1]["slot_meters"][0][:2], [None, None])
+        self.assertEqual(frames[1]["slot_meters"][0][2]["gain_reduction"], .5)
         frames = run("watch", result="closed")
         self.assertEqual([frame["result"] for frame in frames], ["status", "closed"])
         frames = run("watch", result="unknown")
@@ -605,7 +633,7 @@ class TestFx(unittest.TestCase):
         self.peer.send(self.fx.packet.pack(0x80000004, 1, 3))
         self.fx.poll()
         self.endpoint.poll(True)
-        self.assertIsNone(self.fx.active[0])
+        self.assertIsNone(self.fx.slot(0, True)["active"])
         self.assertIsNone(self.endpoint.writer)
 
     def test_passive_meter_preserves_offer_and_declined_edit_keeps_confirmed_value(self):
@@ -705,6 +733,206 @@ class TestFx(unittest.TestCase):
         for knob, target in [(0, 17408), (1, 16384)]:
             self.fx.request(f"input-control 0 1 set {knob} {target}")
             self.confirm(6, 14 << 20 | knob << 16 | target)
+
+    def test_full_neve_banks_and_extended_position_receipts(self):
+        with patch.object(twin.InputFx, "installed", return_value=True):
+            owner, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with owner, peer:
+                fx = twin.InputFx(owner)
+                fx.blocked = [None, None]
+                endpoint = oa_fx.Endpoint(None, fx)
+                for index, key in enumerate(("neve88legacy", "neve88")):
+                    fx.request(f"input-fx {index} {key}-mon")
+                    op, seq, _ = fx.packet.unpack(peer.recv(16, socket.MSG_DONTWAIT))
+                    peer.send(fx.packet.pack(0x80000000 | op, seq, 0))
+                    fx.poll()
+                    fx.advance()
+                    spec = fx.specs[key]
+                    self.assertGreater(len(spec.names), 15)
+                    for i, p in enumerate(spec.defaults):
+                        self.assertTrue(spec.valid(i, p))
+                    info = endpoint.snapshot(True)["inputs"][index]["editor"]
+                    self.assertIn("gate", info["positions"])
+                    self.assertIn("comp", info["positions"])
+                    identity = info["generation"]
+                    for knob in [spec.names.index("comp"), len(spec.names) - 1]:
+                        value = 0 if spec.defaults[knob] else spec.steps[knob]
+                        fx.request(f"input-control {index} {identity} set {knob} {value}")
+                        op, seq, packed = fx.packet.unpack(peer.recv(16, socket.MSG_DONTWAIT))
+                        self.assertEqual(op, 6)
+                        self.assertEqual(twin.profile.unpack_control(packed),
+                                         (index, fx.codes[key + "-mon"], 0, knob, value))
+                        peer.send(fx.packet.pack(0x80000006, seq, fx.confirmed + value))
+                        fx.poll()
+                        new = endpoint.snapshot(True)["inputs"][index]["editor"]
+                        self.assertEqual(new["positions"][spec.names[knob]], value)
+                oa_fx.send(owner, endpoint.snapshot(True), "status")
+                state = json.loads(peer.recv(oa_fx.MAX_STATUS, socket.MSG_DONTWAIT))
+                self.assertEqual(len(state["inputs"]), 2)
+
+    def test_second_compressor_targets_dense_ordinal_and_first_bypass_preserves_it(self):
+        self.panel()
+        self.fx.request("input-fx 0 1176-mon")
+        self.confirm(4, 14)
+        old = self.fx.slot(0, True)["editor"]["generation"]
+        packed = twin.profile.pack_input(0, [14, 14])
+        writer = self.request("load 1.2 1176-mon")
+        self.confirm(8, packed)
+        self.confirm(5, 14)
+        self.confirm(4, packed)
+        slots = json.loads(writer.recv(8192))["inputs"][0]["slots"]
+        self.assertEqual(len(slots), 2)
+        self.assertEqual(len({old, *(s["editor"]["generation"] for s in slots)}), 3)
+        self.fx.request(f"input-control 0 {old} set 0 64")
+        self.assertIsNone(self.fx.pending)
+        write = self.request("set 1.2 1176-mon output 16384")
+        self.confirm(6, (1 << 27) | (14 << 20) | (1 << 16) | 16384)
+        slots = json.loads(write.recv(8192))["inputs"][0]["slots"]
+        self.assertEqual([s["editor"]["positions"]["output"] for s in slots], [20480, 16384])
+        self.fx.request("input-fx 0 0 bypass")
+        self.confirm(8, 14)
+        self.confirm(5, packed)
+        self.confirm(4, 14)
+        self.confirm(6, (14 << 20) | (1 << 16) | 16384)
+        self.fx.watch_meter()
+        self.confirm(7, 14 << 20, self.fx.confirmed + 448)
+        slots = self.fx.slot(0, True)["slots"]
+        self.assertTrue(slots[0]["bypassed"])
+        self.assertIsNone(slots[0]["editor"]["needle"])
+        self.assertEqual(slots[1]["editor"]["needle"], 448)
+
+    def test_chain_budget_and_preflight_refusal_preserve_working_effect(self):
+        self.panel()
+        self.fx.request("input-fx 0 neve88-mon")
+        self.confirm(4, 20)
+        writer = self.request("load 1.2 1176-mon")
+        self.confirm(8, twin.profile.pack_input(0, (20, 14)), 3)
+        declined = json.loads(writer.recv(8192))
+        self.assertEqual(declined["result"], "declined")
+        self.assertEqual(declined["inputs"][0]["reason"], "DSP slots full")
+        self.fx.declined[0] = (0, None)
+        invalid = self.request("load 1.2 neve88-mon")
+        self.assertEqual(json.loads(invalid.recv(8192))["result"], "declined")
+        self.assertEqual(self.fx.settings(0)[0].key, "neve88-mon")
+        self.assertFalse(self.fx.settings(0)[0].bypassed)
+        with self.assertRaises(BlockingIOError):
+            self.peer.recv(16)
+
+    def test_interrupted_preflight_and_declined_release_never_start_new_chain(self):
+        self.panel()
+        self.fx.request("input-fx 0 1176-mon")
+        self.confirm(4, 14)
+        for inter in (False, True):
+            with self.subTest(inter=inter):
+                self.fx.declined[0] = (0, None)
+                writer = self.request("load 1.2 1176-mon")
+                if inter:
+                    self.panel(preamp_0_micline="mic")
+                self.confirm(8, twin.profile.pack_input(0, (14, 14)))
+                if not inter:
+                    self.confirm(5, 14, 1)
+                result = json.loads(writer.recv(8192))
+                self.assertEqual(result["result"], "declined")
+                self.assertFalse(result["inputs"][0]["bypassed"])
+                self.assertEqual(len(result["inputs"][0]["slots"]), 1)
+                with self.assertRaises(BlockingIOError):
+                    self.peer.recv(16)
+
+    def test_recall_from_disk_requires_explicit_rec_and_rejects_malformed_optional_state(self):
+        self.panel()
+        self.fx.request("input-fx 0 1176-rec")
+        self.confirm(4, 13)
+        self.fx.request("input-control 0 1 set 0 32768")
+        self.confirm(6, 13 << 20 | 32768)
+        self.assertEqual(self.fx.request("input-fx 0 save"), "updated")
+        new, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with new, peer:
+            restored = twin.InputFx(new)
+            restored.blocked = [None, None]
+            view = restored.slot(0, True)
+            self.assertEqual((view["active"], view["mode"], view["saved"]), (None, "mon", "rec"))
+            with self.assertRaises(BlockingIOError):
+                peer.recv(16, socket.MSG_DONTWAIT)
+            restored.request("input-fx 0 recall")
+            self.assertEqual(restored.packet.unpack(peer.recv(16, socket.MSG_DONTWAIT)), (4, 1, 14))
+        path = twin.oa_strip.preset_path(0)
+        data = json.loads(path.read_text())
+        data["slots"][0]["parameters"]["output"] = 123
+        path.write_text(json.dumps(data))
+        self.assertFalse(twin.oa_strip.read(0, self.fx.specs, 4))
+        path.write_text("not a preset")
+        self.assertFalse(twin.oa_strip.read(0, self.fx.specs, 4))
+
+    def test_releasing_a_stale_chain_retains_other_slots_dry(self):
+        for changed in (dict(preamp_0_micline="mic"), dict(preamp_0_link=True), dict(preamp_0_hiz=True)):
+            for pos in (0, 1):
+                for command in ("off", "bypass"):
+                    with self.subTest(changed=changed, pos=pos, command=command):
+                        self.panel()
+                        self.fx.request("input-fx 0 1176-rec")
+                        self.confirm(4, 13)
+                        packed = twin.profile.pack_input(0, [13, 17])
+                        self.fx.request("input-fx 0 1 neve88legacy-rec")
+                        self.confirm(8, packed)
+                        self.confirm(5, 13)
+                        self.confirm(4, packed)
+                        self.panel(**changed)
+                        self.fx.request(f"input-fx 0 {pos} {command}")
+                        self.confirm(5, packed)
+                        retained = self.fx.settings(0)
+                        self.assertEqual(len(retained), 1 if command == "off" else 2)
+                        self.assertTrue(all(s.bypassed for s in retained))
+                        with self.assertRaises(BlockingIOError):
+                            self.peer.recv(16)
+                        for _ in retained:
+                            self.assertEqual(self.fx.request("input-fx 0 off"), "updated")
+
+    def test_partial_restore_is_visible_until_explicit_completion(self):
+        self.compressor()
+        self.assertEqual(self.fx.request("input-fx 0 save"), "updated")
+        writer = self.request("load 1.2 1176-mon")
+        packed = twin.profile.pack_input(0, [14, 14])
+        self.confirm(8, packed)
+        self.confirm(5, 14)
+        self.confirm(4, packed)
+        self.confirm(6, 14 << 20 | 1 << 16 | 16384)
+        self.confirm(6, 14 << 20 | 17408, 1)
+        self.assertEqual(json.loads(writer.recv(8192))["result"], "partial")
+        self.fx.declined[0] = (0, None)
+        self.assertTrue(self.fx.slot(0, True)["incomplete"])
+        self.assertEqual(json.loads(self.request("save 1 strip").recv(8192))["result"], "declined")
+        self.assertEqual(len(self.fx.saved[0]), 1)
+        unrelated = self.request("set 1.1 1176-mon attack 1024")
+        self.confirm(6, 14 << 20 | 2 << 16 | 1024)
+        after = json.loads(unrelated.recv(8192))
+        self.assertTrue(after["inputs"][0]["incomplete"])
+        self.assertEqual(json.loads(self.request("save 1 strip").recv(8192))["result"], "declined")
+        resume = self.request("restore 1 strip")
+        self.confirm(6, 14 << 20 | 17408)
+        reply = json.loads(resume.recv(8192))
+        self.assertEqual(reply["result"], "confirmed")
+        self.assertNotIn("incomplete", reply["inputs"][0])
+        self.assertEqual(reply["inputs"][0]["editor"]["positions"]["input"], 17408)
+        self.assertEqual(reply["inputs"][0]["editor"]["positions"]["attack"], 1024)
+        self.assertIsNone(self.fx.pending)
+
+    def test_interrupted_settings_follow_a_bypass_and_resume(self):
+        self.compressor()
+        self.fx.request("input-fx 0 mode-rec")
+        self.confirm(5, 14)
+        self.confirm(4, 13)
+        self.confirm(6, 13 << 20 | 1 << 16 | 16384, 1)
+        self.fx.declined[0] = (0, None)
+        self.panel(preamp_0_micline="mic")
+        self.fx.request("input-fx 0 bypass")
+        self.confirm(5, 13)
+        self.assertEqual(self.fx.settings(0)[0].positions[:2], (17408, 16384))
+        self.panel()
+        self.fx.request("input-fx 0 resume")
+        self.confirm(4, 13)
+        self.confirm(6, 13 << 20 | 1 << 16 | 16384)
+        self.confirm(6, 13 << 20 | 17408)
+        self.assertIsNone(self.fx.incomplete[0])
 
     def test_mode_confirmed_only_after_last_position_and_new_generation(self):
         self.compressor()
@@ -840,7 +1068,7 @@ class TestFx(unittest.TestCase):
                 (busy, dict(direct_monitor="changing")), (busy.replace("invalid 0", "invalid 1"), {}),
                 (busy.replace("published 1", "published 2"), {}), (busy + "\n" + busy, {})):
             with self.subTest(controls=controls, changes=changes):
-                self.fx.rebind = twin.Rebind(999, 0, "1176-mon", (17408, 16384, 16384, 21823, 0))
+                self.fx.rebind = twin.Rebind(999, 0, self.fx.settings(0), "restore", changed=True)
                 self.fx.receipt = (0, "")
                 self.panel(controls, generation=70, **changes)
                 self.panel(generation=71)
@@ -859,7 +1087,7 @@ class TestFx(unittest.TestCase):
             self.panel("controls attempted 1 published 1 verified 1 busy 0 invalid 0", generation=72)
         self.endpoint.poll(True)
         self.assertEqual(json.loads(writer.recv(8192))["result"], "partial")
-        self.assertTrue(self.fx.bypassed[0])
+        self.assertTrue(self.fx.slot(0, True)["bypassed"])
         with self.assertRaises(BlockingIOError):
             self.peer.recv(16)
 
@@ -870,14 +1098,14 @@ class TestFx(unittest.TestCase):
         self.panel()
         self.confirm(5, 14)
         self.assertEqual(json.loads(writer.recv(8192))["result"], "partial")
-        self.assertTrue(self.fx.bypassed[0])
+        self.assertTrue(self.fx.slot(0, True)["bypassed"])
         self.fx.declined[0] = (0, None)
         for changes in (dict(preamp_0_micline="mic"), dict(preamp_1_link=True), dict(preamp_0_hiz=True)):
             self.panel(**changes)
             self.fx.request("input-fx 0 resume")
             self.assertIsNone(self.fx.pending)
         self.fx.request("input-fx 0 off")
-        self.assertIsNone(self.fx.active[0])
+        self.assertIsNone(self.fx.slot(0, True)["active"])
         with self.assertRaises(BlockingIOError):
             self.peer.recv(16)
 
@@ -965,7 +1193,7 @@ class TestFx(unittest.TestCase):
         self.assertEqual(json.loads(writer.recv(8192))["result"], "confirmed")
         display(60)
         self.assertIsNone(window.parse(gesture))
-        self.assertEqual(self.fx.editors[0]["positions"][1], 20480)
+        self.assertEqual(self.fx.slot(0, True)["editor"]["positions"][1], 20480)
         with self.assertRaises(BlockingIOError):
             self.peer.recv(16)
 
@@ -1056,7 +1284,7 @@ class TestFx(unittest.TestCase):
         self.peer.send(self.fx.packet.pack(0x80000007, 2, self.fx.confirmed))
         self.panel(preamp_0_hiz=True, preamp_1_micline="mic")
         self.confirm(5, 13)
-        self.assertIsNone(self.fx.active[0])
+        self.assertIsNone(self.fx.slot(0, True)["active"])
 
     def test_closed_client_cannot_initiate_load(self):
         client = self.connect()
