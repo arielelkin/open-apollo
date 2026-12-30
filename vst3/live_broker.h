@@ -95,14 +95,17 @@ class LiveBroker {
     std::atomic<bool> stopping{false};
     std::thread thread;
     enum Op : uint32_t { load = 1, activate = 2, release = 3, inputLoad = 4, inputRelease = 5,
-                         inputSet = 6, inputMeter = 7 };
+                         inputSet = 6, inputMeter = 7, inputCheck = 8 };
     static constexpr uint32_t confirmed = 0x10000000;
     struct Packet { uint32_t op, seq, value; };
     static_assert(sizeof(Packet) == 12);
 
     // Physical strips share the owner's generations and budget, but never
     // a Virtual channel, PCM pilot, or processor connection.
-    struct Input { uint32_t code, generation; } inputs[2]{};
+    struct Input {
+        uint32_t codes, generation, count;
+        unsigned code(unsigned position) const { return (codes >> (7 * position)) & 127; }
+    } inputs[2]{};
     pollfd console;
     uint32_t inputTicket = 0;
     unsigned usedCapacity() const {
@@ -111,7 +114,7 @@ class LiveBroker {
             if (peer)
                 count += peer->title->stereo ? 2 : 1;
         for (auto& strip : inputs)
-            count += strip.generation != 0;
+            count += strip.count;
         return count;
     }
 
@@ -337,29 +340,45 @@ class LiveBroker {
 
     int changeInput(const Packet& command) {
         if (command.op == inputSet || command.op == inputMeter) {
-            // Same packet as LOAD. Edits carry class:12, input:1, knob:3,
-            // value:16. Never accept a generation from the UI.
+            // A dense position selects an effect on the confirmed handle.
+            // Never accept a generation from the UI.
             const auto& strip = inputs[(command.value >> 19) & 1];
-            const auto ordinal = (command.value >> 16) & 7;
+            const unsigned position = (command.value >> 27) & 3;
+            const auto code = (command.value >> 20) & 127;
+            const auto knob = ((command.value >> 29) << 3) | ((command.value >> 16) & 7);
             const auto value = command.value & 0xffff;
-            const bool ln = strip.code == 13 || strip.code == 14;
-            if (!strip.generation || (command.value >> 20) != strip.code || ordinal > 4 ||
-                value > (ordinal < 4 ? 32768u : ln ? 4u : 1u) ||
-                (command.op == inputMeter && (!ln || ordinal || value)))
+            const bool ln = code == 13 || code == 14;
+            if (position >= strip.count || strip.code(position) != code ||
+                (ln && knob > 4) || value > (knob == 4 ? (ln ? 4u : 1u) : 32768u) ||
+                (command.op == inputMeter && (!ln || knob || value)))
                 return 1;
             return transact({command.op, strip.generation, command.value});
         }
-        const auto index = command.value >> 16;
-        const auto code = command.value & 0xffff;
-        if (index >= std::size(inputs) || (code != 13 && code != 14 && (code < 17 || code > 20)))
+        const bool chain = command.value >> 31;
+        const unsigned index = (chain ? command.value >> 28 : command.value >> 16) & 1;
+        const auto codes = command.value & (chain ? 0x0fffffffu : 0x7fu);
+        if (!codes || (chain ? ((command.value & 0x60000000u) || codes < 128)
+                             : (command.value & ~0x1007fu) != 0))
+            return 1;
+        unsigned count = 0, words = (codes & 1) ? 79 : 83;
+        for (auto rest = codes; rest; rest >>= 7) {
+            unsigned code = rest & 127;
+            if (((code ^ codes) & 1) || (code != 13 && code != 14 && (code < 17 || code > 20)))
+                return 1;
+            words += code <= 14 ? 217 : code <= 18 ? 253 : 639;
+            ++count;
+        }
+        if (words + count - 1 > 1016)
             return 1;
         auto& strip = inputs[index];
+        // Preflight may credit this input's previous generation only.
+        // Recheck the live budget on LOAD after any intervening DAW work.
+        if (command.op == inputCheck)
+            return usedCapacity() - strip.count + count > lanes ? 3 : 0;
         const bool adding = command.op == inputLoad;
-        if (adding ? strip.generation != 0 : strip.code != code)
+        if (adding ? strip.generation != 0 : strip.codes != codes)
             return 1;
-        // A full budget is a local refusal. It never advances the service
-        // generation or touches the board. Distinguish it for the slot menu.
-        if (adding && usedCapacity() >= lanes)
+        if (adding && usedCapacity() + count > lanes)
             return 3;
         // A service refusal still consumes a LOAD generation. RELEASE
         // always addresses the confirmed generation, even on a retry.
@@ -368,7 +387,7 @@ class LiveBroker {
         auto generation = adding ? sequence : strip.generation;
         int result = transact({command.op, generation, command.value});
         if (!result)
-            strip = adding ? Input{code, generation} : Input{};
+            strip = adding ? Input{codes, generation, count} : Input{};
         return result;
     }
 
@@ -391,7 +410,7 @@ class LiveBroker {
         // Recheck after dequeue, before allocating a hardware generation.
         pollfd peer{console.fd, POLLRDHUP, 0};
         if (n != sizeof(command) || (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) ||
-            (command.op < inputLoad || command.op > inputMeter) ||
+            (command.op < inputLoad || command.op > inputCheck) ||
             !command.seq || command.seq != inputTicket + 1 || poll(&peer, 1, 0) != 0) {
             disconnect();
             return true;

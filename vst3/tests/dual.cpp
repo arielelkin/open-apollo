@@ -433,49 +433,65 @@ int main(int argc, char** argv) {
         constexpr unsigned rec = 13, mon2 = 1u << 16 | 14;
         input(4, 12, 0, 1);
         input(4, 2u << 16 | rec, 0, 1);
+        constexpr unsigned chain = 0x80000000u | rec | (17u << 7) | (rec << 14);
+        input(8, chain, 0, 0);
+        input(8, chain | rec << 21, 0, 3);
+        input(4, chain | 0x20000000u, 0, 1);
+        input(4, chain | 18u << 21, 0, 1); // mixed taps
+        input(4, 0x80000000u | 19u | 19u << 7, 0, 1); // too large for CREATE
         input(4, rec, 2, 1);
-        input(4, rec, 3, 0);
+        input(4, chain, 3, 0);
+        input(8, chain, 0, 0);
+        input(8, mon2, 0, 3);
+        input(4, mon2, 0, 3);
+        input(6, 1u << 27 | 17u << 20 | 1u << 29 | 1024, 3, 0x10000400);
+        input(7, 2u << 27 | rec << 20, 3, 0x10008000);
+        input(7, 1u << 27 | rec << 20, 0, 1);
+        input(7, 3u << 27 | rec << 20, 0, 1);
+        input(5, rec, 0, 1);
+        input(5, chain, 3, 0);
+        input(4, rec, 4, 0);
         input(4, 14, 0, 1);
-        input(4, mon2, 4, 0);
+        input(4, mon2, 5, 0);
         constexpr unsigned ack = 0x10000000;
-        input(6, rec << 20 | 6144, 3, ack | 6144);
-        input(7, 14u << 20 | 1u << 19, 4, ack | 65536);
+        input(6, rec << 20 | 6144, 4, ack | 6144);
+        input(7, 14u << 20 | 1u << 19, 5, ack | 65536);
         input(6, rec << 20 | 4u << 16 | 5, 0, 1); // invalid ratio
         input(6, rec << 20 | 1u << 19, 0, 1); // wrong strip
         input(7, rec << 20 | 1, 0, 1);
         left.verified();
         // A stereo processor needs two capacity units even though the
         // physical strips left V3 and V4 entirely untouched.
-        Track bus(2, 5, 12, 1024);
+        Track bus(2, 6, 12, 1024);
         tracks[2] = &bus;
         run(100);
         check(bus.plugin.state() == busyDSP);
-        input(5, rec, 3, 1);
+        input(5, rec, 4, 1);
         input(5, 14, 0, 1);
         input(4, rec, 0, 1);
         check(bus.plugin.state() == busyDSP);
-        input(5, rec, 3, 0);
+        input(5, rec, 4, 0);
         command(bus.message(1));
         activate(bus);
         input(4, rec, 0, 3);
-        input(5, mon2, 4, 0);
-        input(4, 17, 6, 0);
-        input(6, 17u << 20 | 4u << 16 | 1, 6, ack | 1);
+        input(5, mon2, 5, 0);
+        input(4, 17, 7, 0);
+        input(6, 17u << 20 | 4u << 16 | 1, 7, ack | 1);
         input(7, 17u << 20, 0, 1);
-        input(5, 17, 6, 0);
-        input(4, 20, 7, 0);
+        input(5, 17, 7, 0);
+        input(4, 20, 8, 0);
         input(6, 17u << 20 | 16384, 0, 1); // stale edition after replacement
-        input(6, 20u << 20 | 24576, 7, ack | 24576);
-        input(5, 20, 7, 0);
+        input(6, 20u << 20 | 24576, 8, ack | 24576);
+        input(5, 20, 8, 0);
 
         // Lose Console during a successful LOAD. No implicit RELEASE
         // and no new DAW admission until the stereo pair retires.
         Message request{4, ++ticket, rec};
         check(send(console[1], &request, sizeof(request), MSG_NOSIGNAL) == sizeof(request));
-        command({4, 8, rec});
+        command({4, 9, rec});
         close(console[1]);
-        reply(service[1], {4, 8, rec});
-        Track queued(1, 9, 2, 1024);
+        reply(service[1], {4, 9, rec});
+        Track queued(1, 10, 2, 1024);
         tracks[1] = &queued;
         run(100);
         check(queued.plugin.state() == busyDSP);
