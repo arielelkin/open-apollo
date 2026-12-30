@@ -299,12 +299,20 @@ static void run_pair(unsigned first,enum scenario fault)
     right->render_id=2130;
     sent=nbells;
     assert(SEND(q)==-ENOSPC && nbells==sent && host.board_queries==queries);
-    assert(ua_mkii_mix_fits(&host,2054));
+    assert(ua_mkii_mix_fits(&host,(u32[]){2054},1));
     left->render_id=2181;
-    assert(!ua_mkii_mix_fits(&host,2120));
+    assert(!ua_mkii_mix_fits(&host,(u32[]){2120},1));
     right->render_id=2120;
-    assert(!ua_mkii_mix_fits(&host,2130));
-    left->render_id=right->render_id=2075;
+    assert(!ua_mkii_mix_fits(&host,(u32[]){2130},1));
+    right->render_id=2075;
+    assert(!ua_mkii_mix_fits(&host,(u32[]){2054,2130,2120},3));
+    right->mkii_chain.count=2;
+    right->mkii_chain.effect[0].id=2075;
+    right->mkii_chain.effect[1].id=2130;
+    assert(!ua_mkii_mix_fits(&host,(u32[]){2054,2120},2));
+    assert(ua_mkii_mix_fits(&host,(u32[]){2054,2130},2));
+    right->mkii_chain.count=0;
+    left->render_id=2075;
     const u32 invalid[]={0x00180019,0x001a0019,0x001b0018,0x001d001c,0x00200018};
     for (unsigned i=0;i<ARRAY_SIZE(invalid);i++) {
         bad=q;

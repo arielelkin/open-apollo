@@ -1189,16 +1189,28 @@ static bool ua_inst_inputs_overlap(u32 a, u32 b)
  * in these combinations. Two BX 20s need 8200 pool-2 words including
  * scratch. BX 20 + LA-2 collection + 1176 collection need 16392 code
  * words. The normal ledger still checks all actual placements. */
-static bool ua_mkii_mix_fits(const struct ua_plugin_host *h, u32 id)
+static bool ua_mkii_mix_fits(const struct ua_plugin_host *h, const u32 *ids, unsigned int nids)
 {
 	const struct ua_plugin_inst *in;
-	unsigned int springs = id == 2181;
-	bool optical = id == 2130, fet = id == 2120;
+	unsigned int i, springs = 0;
+	bool optical = false, fet = false;
 
+	for (i = 0; i < nids; i++) {
+		springs += ids[i] == 2181;
+		optical |= ids[i] == 2130;
+		fet |= ids[i] == 2120;
+	}
 	list_for_each_entry(in, &h->instances, node) {
-		springs += in->render_id == 2181;
-		optical |= in->render_id == 2130;
-		fet |= in->render_id == 2120;
+		const struct ua_mkii_chain *chain = &in->mkii_chain;
+
+		/* Count a stereo pair once and every serial effect once. */
+		for (i = 0; i < (chain->count ? chain->count : 1); i++) {
+			u32 id = chain->count ? chain->effect[i].id : in->render_id;
+
+			springs += id == 2181;
+			optical |= id == 2130;
+			fet |= id == 2120;
+		}
 	}
 	return springs < 2 && !(springs && optical && fet);
 }
@@ -1254,7 +1266,7 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 		}
 		if (!ret && units > h->mkii_virtual)
 			ret = -EBUSY;
-		if (!ret && h->mkii_virtual == 4 && !ua_mkii_mix_fits(h, req->render_id))
+		if (!ret && h->mkii_virtual == 4 && !ua_mkii_mix_fits(h, ids, nids))
 			ret = -ENOSPC;
 		mutex_unlock(&ua->lock);
 		if (ret) {
