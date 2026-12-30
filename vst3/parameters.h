@@ -44,7 +44,7 @@ inline double normalized(uint32_t id, double value) {
         const auto index = knobIndex(id);
         const double maximum = maxima[index];
         // Same bin edges as Steinberg StringListParameter::toPlain.
-        if (maximum != 32768)
+        if (!continuousControl(maxima[index]))
             return std::min(maximum, std::floor(x * (maximum + 1))) / maximum;
         return quantize(index, uint32_t(std::lround(x * maximum))) / maximum;
     }

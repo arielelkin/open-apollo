@@ -232,5 +232,61 @@
       []
     ],
     "ids": ["gain", "low", "high", "polarity", "output"]
+  },
+  "inflator": {
+    "title": "UAD Oxford Inflator",
+    "id": 2121,
+    "code": 33,
+    "category": "Dynamics",
+    "live_only": true,
+    "ordinals": [0, 1, 2, 3, 4, 5, 6],
+    "maxima": [32768, 32768, 32768, 32768, 1, 1, 1],
+    "defaults": [10923, 0, 16384, 32768, 1, 0, 1],
+    "strides": [128, 128, 128, 128, 1, 1, 1],
+    "labels": ["Input Gain", "Effect", "Curve", "Output Gain", "In", "Band Split", "Clip 0dB"],
+    "steps": [[], [], [], [], ["OUT", "IN"], ["Off", "On"], ["Off", "On"]],
+    "ids": ["input", "effect", "curve", "output", "in", "split", "clip"]
+  },
+  "envolution": {
+    "title": "UAD Oxford Envolution",
+    "id": 2204,
+    "code": 34,
+    "category": "Dynamics",
+    "live_only": true,
+    "ordinals": [0, 1, 2, 3, 4, 7, 8, 12, 13, 14, 15, 16, 19, 20, 24, 25, 26, 27, 28],
+    "maxima": [32768, 32768, 32768, 32768, 32768, 1, 32768, 1, 32768, 32768, 32768, 32768, 1, 32768, 1, 1, 32768, 32768, 32768],
+    "defaults": [16384, 0, 0, 16219, 22838, 0, 16384, 0, 16384, 6289, 0, 9599, 0, 16384, 0, 0, 21845, 0, 32768],
+    "strides": [512, 512, 512, 512, 512, 1, 512, 1, 512, 512, 512, 512, 1, 512, 1, 1, 512, 512, 512],
+    "labels": ["Trn Level", "Trn Attack", "Trn Hold", "Trn Release", "Trn Sensitivity", "Trn Tilt Slope", "Trn Tilt", "Trn Bypass", "Sus Level", "Sus Attack", "Sus Hold", "Sus Release", "Sus Tilt Slope", "Sus Tilt", "Sus Bypass", "Diff Listen", "Output Gain", "Warmth", "Wet/Dry Mix"],
+    "steps": [[], [], [], [], [], ["6 dB/oct", "12 dB/oct"], [], ["IN", "Bypassed"], [], [], [], [], ["6 dB/oct", "12 dB/oct"], [], ["IN", "Bypassed"], ["HearNorm", "HearDiff"], [], [], []],
+    "ids": ["transient", "trattack", "trhold", "trrelease", "sensitivity", "trslope", "trtilt", "trbypass", "sustain", "suattack", "suhold", "surelease", "suslope", "sutilt", "subypass", "diff", "output", "warmth", "blend"]
+  },
+  "raw": {
+    "title": "UAD Raw",
+    "id": 2169,
+    "code": 35,
+    "category": "Distortion",
+    "live_only": true,
+    "ordinals": [0, 1, 2, 3, 4],
+    "maxima": [32768, 32768, 32768, 32768, 1],
+    "defaults": [13107, 21135, 25066, 16384, 1],
+    "strides": [256, 256, 1024, 1024, 1],
+    "labels": ["Distortion", "Filter", "Volume", "Output", "Power"],
+    "steps": [[], [], [], [], ["Off", "On"]],
+    "ids": ["distortion", "filter", "volume", "output", "power"]
+  },
+  "subsynth": {
+    "title": "UAD bx_subsynth",
+    "id": 2226,
+    "code": 36,
+    "category": "Filter",
+    "live_only": true,
+    "ordinals": [5, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
+    "maxima": [10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 3, 1, 10000, 10000, 10000, 10000, 10000, 10000],
+    "defaults": [10000, 5000, 0, 0, 0, 0, 0, 0, 0, 0, 5000, 0, 0, 10000, 0, 5000],
+    "strides": [100, 100, 100, 100, 100, 100, 100, 100, 1, 1, 100, 100, 100, 100, 100, 100],
+    "labels": ["Mix", "Subharm.", "Trim 1", "24-36Hz", "Trim 2", "36-56Hz", "Trim 3", "56-80Hz", "SoloMode", "Mode", "Squeeze", "Drive", "Low Cut", "High Cut", "T. Punch", "Low End"],
+    "steps": [[], [], [], [], [], [], [], [], ["Inactive", "Solo 1", "Solo 2", "Solo 3"], ["Smooth", "Harsh"], [], [], [], [], [], []],
+    "ids": ["blend", "sub", "trim1", "low", "trim2", "mid", "trim3", "high", "solo", "mode", "squeeze", "drive", "lowcut", "highcut", "punch", "lowend"]
   }
 }

@@ -12,7 +12,7 @@ from tools.compile_grid import compile_records, sweep
 
 
 CATALOG = json.loads((Path(__file__).parents[2] / "vst3/classics.json").read_bytes())
-TITLES = ("maag", "helios", "pultecpro", "ua610b")
+TITLES = ("maag", "helios", "pultecpro", "ua610b", "inflator", "envolution", "raw", "subsynth")
 
 
 def fixture(key):
@@ -120,3 +120,43 @@ def test_double_bank_keeps_companion_and_off_grid_factory_position():
     eq = table.plan(tuple(target))
     assert eq.words[3] == 30 and eq.words[37] == 31
     assert eq.words[41:46] == level.words[41:46]
+
+
+def test_raw_distortion_and_volume_advance_independently():
+    table = load("raw", *fixture("raw"))
+    for index, value, tags in ((2, 0, (14, 15)), (0, 0, (6,)), (1, 0, ()),
+                               (0, 32768, (12,)), (3, 0, (23, 24))):
+        target = list(table.values)
+        target[index] = value
+        edit = table.plan(tuple(target))
+        if index == 0:
+            assert edit.words[39] == edit.words[94] == tags[0]
+        elif index == 1:
+            assert len(edit.words) == 4
+        else:
+            assert (edit.words[3], edit.words[15]) == (edit.words[11], edit.words[23]) == tags
+        table.commit(edit, edit.after)
+
+
+def test_restored_cell_pin_binds_both_cold_and_returned_values(monkeypatch):
+    key = "raw"
+    calls, raw = fixture(key)
+    table = load(key, calls, raw)
+    group = table.group(0)
+    cell = group.cell()
+    start = grid._HEADER.size + len(table.axes) * grid._AXIS.size + table.index(group, table.initial) * cell.size
+    warm = struct.pack("<I", 17) + bytes(cell.size - 4)
+    changed = raw[:start] + warm + raw[start+cell.size:]
+    with pytest.raises(ValueError, match="cold"):
+        load(key, calls, changed)
+    pin = hashlib.sha256(bytes(cell.size) + warm).hexdigest()
+    monkeypatch.setitem(grid._RESTORES, (2169, (0,)), pin)
+    table = load(key, calls, changed)
+    initial = table.initial
+    drive = table.plan((0, *initial[1:]))
+    table.commit(drive, drive.after)
+    restore = table.plan(initial)
+    assert restore.words[3] == 17
+    calls[1][3][1] = 18
+    with pytest.raises(ValueError, match="cold"):
+        load(key, calls, grid.header(key, calls) + changed[grid._HEADER.size:])

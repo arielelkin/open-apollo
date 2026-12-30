@@ -272,6 +272,10 @@ static void grid_checks(void)
                     W(10,7,25), W(10,8,0), W(10,9,0x3f800000), W(10,10,25)};
     u32 eqp[] = {W(13,7,42), 0x140017, 0x0d00001c, 0, 0, 0x3f800000, [27]=W(13,54,42)};
     u32 tube[] = {W(10,7,68), W(10,10,0x409665a5), W(10,8,0), W(10,9,0), W(10,20,68)};
+    u32 inflate[] = {W(7,7,2), W(7,9,0), W(7,13,0), W(7,12,0), W(7,10,0x3f800000),
+                     W(7,11,0x3f800000), W(7,15,0), W(7,14,0), W(7,8,0), W(7,16,2)};
+    u32 raw[] = {W(14,7,14), W(14,8,0), W(14,10,14), W(17,7,15), W(17,8,0), W(17,10,15)};
+    u32 solo[] = {0x140007, 0x0d00000b, 0, 0, 0, 0, 0x3f800000};
 #define GRID(c,s) ua_classic_write(&p,c,ARRAY_SIZE(c),true,s,&delta)
     assert(!ua_mkii_classic_lookup(21,p.id) && GRID(air,1) && !delta);
     air[2] = 1;
@@ -298,6 +302,27 @@ static void grid_checks(void)
     assert(!GRID(tube,68));
     assert(ua_classic_read(&p,6,349,16,false,false) && !ua_classic_read(&p,6,349,16,true,true));
     assert(ua_classic_read(&p,6,340,16,true,true) && !ua_classic_read(&p,6,340,16,false,false));
+    p.id = 2121;
+    assert(GRID(inflate,2) && delta == 3 && !GRID(inflate,5));
+    inflate[7] = 1;
+    assert(!GRID(inflate,2));
+    p.id = 2204;
+    assert(!GRID(inflate,2) && !ua_classic_read(&p,7,7,10,true,true));
+    assert(ua_classic_read(&p,7,39,12,true,true) && !ua_classic_read(&p,7,39,13,true,true));
+    assert(ua_classic_read(&p,6,905,16,false,false) && !ua_classic_read(&p,6,905,16,true,true));
+    p.id = 2169;
+    assert(GRID(raw,14) && delta == 9 && !GRID(raw,6));
+    raw[19] = 1;
+    assert(!GRID(raw,14));
+    raw[7] = 1;
+    raw[15] = 14;
+    assert(!GRID(raw,14));
+    p.id = 2226;
+    assert(GRID(solo,1) && !delta);
+    solo[4] = 0x3f800000;
+    assert(!GRID(solo,1));
+    assert(ua_classic_read(&p,13,11,4,true,true) && !ua_classic_read(&p,14,11,4,true,true));
+    assert(ua_classic_read(&p,14,128,4,false,false) && !ua_classic_read(&p,14,128,4,true,true));
 #undef GRID
 }
 static void eqp(void)

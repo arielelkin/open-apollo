@@ -66,6 +66,7 @@ struct ua_plugin_inst {
 	struct ua_mkii_chain mkii_chain;
 	u16 mkii_taps; /* per-handle taps, directory IDs and paired channel counts */
 	u16 mkii_post_taps; /* physical route rechecked after START, before Direct */
+	u32 mkii_raw_output; /* Raw advances its two gain banks separately from Distortion */
 	u8 mkii_source; /* 1 MIC, 2 LINE, otherwise a non-input instance */
 	u8 mkii_widths; /* post-START directory and effect widths */
 	u8 mkii_bx_ack; /* BX 20 matrix and per-mix confirmations */
@@ -1350,9 +1351,11 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 					goto fail;
 				}
 			}
-			if (profile)
+			if (profile) {
 				in->mkii_sequence = profile->first_sequence;
-			else if (h->mkii_virtual && h->mkii_insert_id == 2067)
+				if (profile->id == 2169)
+					in->mkii_raw_output = 14;
+			} else if (h->mkii_virtual && h->mkii_insert_id == 2067)
 				in->mkii_sequence = 14;
 			memcpy(in->mkii_tap_words, taps, sizeof(in->mkii_tap_words));
 			if (h->mkii_virtual <= 1)
@@ -1876,6 +1879,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	u32 word = req->reserved[0] & 0xffffff, probe[4];
 	const struct ua_mkii_classic *classic;
 	u32 advance = 0, bit = 0, expected = 0, *sequence = NULL;
+	bool raw_output = false;
 	bool resync = false, live, pultec;
 	u32 stops = 0, clock_changes = 0;
 	unsigned int dsp = 0;
@@ -1974,11 +1978,15 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 					   (stereo ? (in->mkii_sequence == 26 || in->mkii_sequence == 29) :
 						     in->mkii_sequence < 29);
 
+			/* Raw's 24-word dual gain edit has a separate sequence.
+			 * The validator below checks both markers and the complete shape. */
+			raw_output = classic && classic->id == 2169 && nw == 24;
 			if (!in->started || (stereo && !ua_mkii_pair_ready(in)) ||
 			    !ua_mkii_effect_write(cmd, nw, effect) ||
 			    (pultec && !classic && !ua_mkii_pultec_write(cmd, nw, in->mkii_sequence)) ||
 			    (!sequence && classic && !ua_classic_write(classic, cmd, nw, live && !initial_mix,
-							   in->mkii_sequence, &advance)) ||
+							   raw_output ? in->mkii_raw_output : in->mkii_sequence,
+							   &advance)) ||
 			    (!sequence && live && !classic && !pultec &&
 			     (!ua_mkii_1176_write(cmd, nw, effect) ||
 			      (in->mkii_source && (cmd[161] != in->mkii_sequence ||
@@ -2082,6 +2090,8 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			in->mkii_bx_ack = 0;
 		if (sequence)
 			*sequence += advance;
+		else if (raw_output)
+			in->mkii_raw_output += advance;
 		else
 			in->mkii_sequence += classic ? advance : 3;
 	}

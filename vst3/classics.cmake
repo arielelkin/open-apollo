@@ -86,7 +86,8 @@ function(add_classic key)
         endif()
         math(EXPR limit "${steps} - 1")
         if(value LESS 0 OR value GREATER maximum OR
-           (steps AND NOT maximum EQUAL limit) OR (NOT steps AND NOT maximum EQUAL 32768))
+           (steps AND NOT maximum EQUAL limit) OR
+           (NOT steps AND NOT maximum EQUAL 32768 AND NOT maximum EQUAL 10000))
             message(FATAL_ERROR "Invalid ${key} control ${name}")
         endif()
         # Match the owner's banks. Factory cells can be off-grid, so a

@@ -59,6 +59,18 @@ PROFILES = {
     "ua610b": Profile(24, 2122,
                       "5b5822cf93f5bf6ad9c59981ee5b09749372cbdb0d8e5e32b328b4cfd7e1bd1d",
                       "233f2e277cc90f1fbf96f80adf3c0da429319cf5ce175d6901a94a77384fd3cf"),
+    "inflator": Profile(33, 2121,
+                        "02ee972ff8fb1c6b34cf6d4c3e18df467799fe9ca3d0ac7f1fa58599993c11c8",
+                        "2a609a3e2c3db6826482930364a6ae3111415b60cc79a9faa80ac8675c63cc1e"),
+    "envolution": Profile(34, 2204,
+                          "3e76048b0cc851d5684c8be36ea89c53621d99f8fb3689a71fe95bb0176a0d0b",
+                          "529e23326fa76586b2fdcf1144ee2a2b2a1562a3c6603c8a26886c9168801ac0"),
+    "raw": Profile(35, 2169,
+                   "e382fd2964015ff2caa8c894329608eebeaeabc912b06505164f061375e5afc8",
+                   "ee3dee48141373ef1e7d134486e70eff49a214d98d3f893109ff155f573f7028"),
+    "subsynth": Profile(36, 2226,
+                        "d2e41f2d8a8c3887201772964f43d1819ecb71f5eaf46aaf83ef81e6e74b65d2",
+                        "287fb3f4db9402288bb28fb45c076d0d4c7d7d3bc8a461f4feb08eb3bcff60cd"),
     "neve88legacy": Profile(15, 2080,
                             "46adf085c9c84b5de89a532bd5cc1313940352bc9f7c17c162153ecb637bfe93",
                             "bb8f74e22bcb625bd881e9daf4f5be082b8f647b7e77b33723305e66e052d568"),
@@ -70,7 +82,7 @@ PROFILES = {
 # Live-only recipes for the four-lane transport. Never accept these as a
 # fixed cold-session insert on older installations.
 NEVE88 = frozenset(("neve88legacy", "neve88"))
-GRID = frozenset(("maag", "helios", "pultecpro", "ua610b"))
+GRID = frozenset(("maag", "helios", "pultecpro", "ua610b", "inflator", "envolution", "raw", "subsynth"))
 LIVE_ONLY = NEVE88 | GRID
 
 

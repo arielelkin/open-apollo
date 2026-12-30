@@ -202,6 +202,14 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 	 * On 2190 the offline Power On setter consumes sequence 63. EQ
 	 * Enable must republish that same wet mix in ua_neve_preset(). */
 	static const struct ua_mkii_classic mono[] = {
+		{ .id = 2121, .first_sequence = 2,
+		  .pin = "07ff1d19925de7e91b6cc769e35c7219d1450fe96adc5d6caed1acd7203e5621" },
+		{ .id = 2204, .first_sequence = 2,
+		  .pin = "e21a22a4ddf4aa36b026d001208c5c83d8171b21249950a450db0951d2727111" },
+		{ .id = 2169, .first_sequence = 6,
+		  .pin = "1c144874b6de3e93a52116c99a417eecdfdb66108f9278d2d15de79d27c33c6a" },
+		{ .id = 2226, .first_sequence = 1,
+		  .pin = "f3af05c1d07bf16cfcff146b72b9a0461f9db7dd67cfa3f5253cadfa0adc8411" },
 		{ .id = 2153, .first_sequence = 1,
 		  .pin = "a67723b90f093c6d7bb793004f45391caf437c7551c0aac74a4cf8e61c0846ab" },
 		{ .id = 2077, .first_sequence = 24,
@@ -320,6 +328,14 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		{7,7,2}, {7,7,1}, {7,10,16}, {7,26,16}, {7,42,2}, {7,50,1},
 		{10,7,12}, {10,7,4}, {10,20,1},
 	};
+	static const struct ua_classic_span raw[] = {
+		{7,7,16}, {7,23,16}, {7,39,6}, {14,7,2}, {14,10,1}, {17,7,2}, {17,10,1},
+	};
+	static const struct ua_classic_span sub_live[] = {
+		{13,3,3}, {13,7,16}, {13,23,16}, {13,39,11}, {13,65,15},
+		{13,100,5}, {13,110,16}, {13,126,6}, {13,11,4}, {13,15,10}, {13,25,10},
+		{13,35,15}, {13,65,5}, {13,70,5}, {13,75,5}, {13,113,5},
+	};
 	static const struct ua_classic_span eqp_init[] = {
 		{6,19,4}, {6,24,2}, {10,3,1}, {10,7,4}, {13,3,1}, {13,7,16}, {13,23,8}, {13,32,1},
 	};
@@ -368,6 +384,27 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		if ((p->id == 2130 || p->id == 2120) && row >= 10 && row <= 13)
 			return (word == 3 && count == 3) || (word == 7 && count == 1);
 		switch (p->id) {
+		case 2121:
+			return AT(6,5,16) || AT(6,21,7) || AT(6,43,1) || AT(7,3,1) || AT(7,7,10);
+		case 2204:
+			return AT(6,905,16) || AT(7,3,1) || AT(7,7,16) || AT(7,23,16) || AT(7,39,12);
+		case 2169:
+			ALLOW(raw);
+			return AT(6,2529,4) || AT(6,2534,16) || AT(6,2550,1) ||
+			       AT(7,3,1) || AT(14,3,1) || AT(17,3,1);
+		case 2226:
+			if (row < 9 || row > 15)
+				return AT(7,3,3) || AT(7,7,1) || AT(8,3,1);
+			if ((word == 3 && count == 3) || (word == 7 && count == 16))
+				return true;
+			if (row == 10)
+				return AT(10,23,3);
+			if ((count == 16 && (word == 23 || word == 39 || word == 64 || word == 80)) ||
+			    (word == 55 && count == 9))
+				return true;
+			if (row == 11)
+				return AT(11,96,2);
+			return ((word == 96 || word == 112) && count == 16) || (word == 128 && count == 4);
 		case 2153:
 			ALLOW(maag_init);
 			return (row == 9 || (row >= 12 && row <= 15)) &&
@@ -419,6 +456,19 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 	if (!live && p->id != 2181)
 		return false;
 	switch (p->id) {
+	case 2121:
+		return AT(7,7,10);
+	case 2204:
+		return AT(7,7,16) || AT(7,23,16) || AT(7,39,12);
+	case 2169:
+		ALLOW(raw);
+		return AT(6,2531,2) || AT(6,2531,1) ||
+		       (row == 6 && count == 1 && word >= 2532 && word <= 2550 && !(word & 1));
+	case 2226:
+		ALLOW(sub_live);
+		return row == 13 && count == 1 &&
+		       (word == 4 || word == 5 || (word >= 8 && word <= 10) ||
+			(word >= 110 && word <= 112) || (word >= 128 && word <= 131));
 	case 2153:
 		return AT(13,25,13) || AT(13,25,5) ||
 		       (row == 13 && word >= 30 && word <= 36 && count == 1);
@@ -959,10 +1009,7 @@ static bool ua_grid_eq(u32 id, const u32 *cmd, unsigned int nw, u32 next, u32 *a
 	return false;
 }
 
-/* The five 610-B gain positions have large, highly nonuniform coefficient
- * vectors. Pin every complete LE32 write between markers, including headers.
- * EQ edits also republish one of the same five sequenced tails. */
-static bool ua_tube_pin(const u32 *cmd, unsigned int n, const char *pin)
+static bool ua_grid_pin(const u32 *cmd, unsigned int n, const char *pin)
 {
 	u8 digest[32];
 	char hex[65];
@@ -972,6 +1019,9 @@ static bool ua_tube_pin(const u32 *cmd, unsigned int n, const char *pin)
 	return !strcmp(pin, hex);
 }
 
+/* The five 610-B gain positions have large, highly nonuniform coefficient
+ * vectors. Pin every complete LE32 write between markers, including headers.
+ * EQ edits also republish one of the same five sequenced tails. */
 static bool ua_grid_tube(const u32 *cmd, unsigned int nw, u32 next, u32 *advance)
 {
 	static const char * const curves[] = {
@@ -1007,8 +1057,8 @@ static bool ua_grid_tube(const u32 *cmd, unsigned int nw, u32 next, u32 *advance
 		first = cmd[377];
 		end = first + 1;
 		if (first >= ARRAY_SIZE(curves) || !TAGS(cmd, 24, next) || !TAGS(cmd + 28, 350, next + 1) ||
-		    !ua_tube_pin(cmd + 4, 20, "c614a242771a89232f49c516ec117b06283ec278ab53caad85e375e859806e86") ||
-		    !ua_tube_pin(cmd + 32, 346, curves[first]))
+		    !ua_grid_pin(cmd + 4, 20, "c614a242771a89232f49c516ec117b06283ec278ab53caad85e375e859806e86") ||
+		    !ua_grid_pin(cmd + 32, 346, curves[first]))
 			return false;
 		cmd += 382;
 		next += 2;
@@ -1018,7 +1068,7 @@ static bool ua_grid_tube(const u32 *cmd, unsigned int nw, u32 next, u32 *advance
 		 * are invariant at the pinned low/high frequency selections. */
 		if (!ua_classic_batch(cmd, 57, bands, ARRAY_SIZE(bands), 0x43000000, next) ||
 		    cmd[7] || cmd[16] || cmd[17] != ONE || cmd[25] || cmd[26] != ONE ||
-		    !ua_tube_pin(cmd + 31, 22, "e038e8dcc6216e8d013293bf978b7b04e0f3cb14b8a67ac04843a83b6b916178"))
+		    !ua_grid_pin(cmd + 31, 22, "e038e8dcc6216e8d013293bf978b7b04e0f3cb14b8a67ac04843a83b6b916178"))
 			return false;
 		for (i = 9; i < 31; i++)
 			if ((cmd[i] & 0x7fffffff) > 0x40000000)
@@ -1030,17 +1080,167 @@ static bool ua_grid_tube(const u32 *cmd, unsigned int nw, u32 next, u32 *advance
 		return false;
 	}
 	if (!TAGS(cmd, 60, next) ||
-	    !ua_tube_pin(cmd + 64, 7, "6a1ffc61149d340c5dd70e8d6b0de5d2fa01669317d8d48488157a352b080d20"))
+	    !ua_grid_pin(cmd + 64, 7, "6a1ffc61149d340c5dd70e8d6b0de5d2fa01669317d8d48488157a352b080d20"))
 		return false;
 #undef TAGS
 	for (i = first; i < end; i++)
-		if (ua_tube_pin(cmd + 4, 56, tails[i]))
+		if (ua_grid_pin(cmd + 4, 56, tails[i]))
 			return true;
 	return false;
 }
 
+static bool ua_grid_switch(u32 value)
+{
+	return !value || value == ONE;
+}
+
+static bool ua_grid_inflator(const u32 *cmd, unsigned int nw, u32 next)
+{
+	static const struct ua_classic_span bank[] = {
+		{7,7,MARK}, {7,9,1}, {7,13,1}, {7,12,1}, {7,10,1},
+		{7,11,1}, {7,15,1}, {7,14,1}, {7,8,1}, {7,16,MARK},
+	};
+
+	return BATCH(bank, 0x40000000) && !cmd[35] &&
+	       ua_grid_switch(cmd[7]) && ua_grid_switch(cmd[11]) && ua_grid_switch(cmd[15]) &&
+	       cmd[19] >= 0x3e800000 && cmd[19] <= 0x40000000 &&
+	       cmd[23] >= 0x3e800000 && cmd[23] <= ONE && cmd[27] <= ONE && cmd[31] <= 0x3f000000;
+}
+
+/* Envolution republishes both tilt filters and both envelopes. Keep the
+ * unexposed envelope settings at their pinned factory values. */
+static bool ua_grid_envolution(const u32 *cmd, unsigned int nw, u32 next)
+{
+	static const struct ua_classic_span bank[] = {
+		{7,7,MARK}, {7,8,1}, {7,10,1}, {7,9,1}, {7,11,1}, {7,12,1}, {7,13,1}, {7,14,1}, {7,15,1},
+		{7,16,7}, {7,23,7}, {7,30,1}, {7,31,1}, {7,32,1}, {7,33,1}, {7,34,1}, {7,35,1},
+		{7,42,1}, {7,43,1}, {7,44,1}, {7,45,1}, {7,36,1}, {7,37,1}, {7,38,1}, {7,39,1},
+		{7,40,1}, {7,41,1}, {7,46,1}, {7,47,1}, {7,48,1}, {7,49,1}, {7,50,MARK},
+	};
+	static const u8 offsets[] = {71,87,99,103,107,111,115,119};
+	u32 fixed[ARRAY_SIZE(offsets)];
+	unsigned int i;
+
+	if (!BATCH(bank, 0x42400000) || cmd[7] != ONE || cmd[15] != ONE ||
+	    cmd[11] > 0x40800000 || cmd[19] > ONE || cmd[23] > ONE ||
+	    !ua_grid_switch(cmd[27]) || !ua_grid_switch(cmd[31]) || !ua_grid_switch(cmd[35]))
+		return false;
+	for (i = 39; i <= 45; i++)
+		if ((cmd[i] & 0x7fffffff) > ONE || (cmd[i + 10] & 0x7fffffff) > ONE)
+			return false;
+	for (i = 0; i < ARRAY_SIZE(fixed); i++)
+		fixed[i] = cmd[offsets[i]];
+	return cmd[59] <= ONE && cmd[63] <= 0x41400000 && cmd[67] <= ONE && cmd[75] <= ONE &&
+	       (cmd[79] & 0x7fffffff) <= ONE && (cmd[83] & 0x7fffffff) <= 0x41c00000 &&
+	       (cmd[91] & 0x7fffffff) <= ONE && cmd[95] <= ONE && cmd[127] <= ONE &&
+	       (cmd[131] & 0x7fffffff) <= ONE && cmd[135] <= ONE &&
+	       ua_grid_pin(fixed, ARRAY_SIZE(fixed),
+			   "c78d4628e9bc854028dd60de0a59dc119594d029d025bec58883c79aef36e8ce");
+}
+
+static bool ua_grid_raw(const u32 *cmd, unsigned int nw, u32 next, u32 *advance)
+{
+	static const struct ua_classic_span output[] = {
+		{14,7,MARK}, {14,8,1}, {14,10,MARK}, {17,7,SECOND_MARK}, {17,8,1}, {17,10,SECOND_MARK},
+	};
+	static const struct ua_classic_span drive[] = {
+		{6,2532,1}, {6,2536,1}, {6,2538,1}, {6,2540,1}, {6,2534,1}, {6,2544,1},
+		{6,2546,1}, {6,2548,1}, {6,2542,1}, {7,7,MARK}, {7,8,6}, {7,14,6},
+		{7,20,6}, {7,26,9}, {7,35,9}, {7,44,MARK},
+	};
+	static const u8 offsets[] = {70,71,72,74,75,76,77,78,82,83,84,86,87,88,89,90};
+	u32 fixed[ARRAY_SIZE(offsets)];
+	unsigned int i;
+
+	if (nw == 4) {
+		*advance = 0;
+		return cmd[0] == 0x00140004 && !cmd[2] &&
+		       ((cmd[1] == 0x060009e3 && ua_grid_switch(cmd[3])) ||
+			(cmd[1] == 0x060009f6 && cmd[3] >= 0x44c80000 && cmd[3] <= 0x47c67000));
+	}
+	if (nw == 24) {
+		*advance = 9;
+		return BATCH(output, 0x40800000) && cmd[7] == cmd[19] && cmd[7] <= 0x40800000;
+	}
+	*advance = 6;
+	if (!BATCH(drive, 0x474d9fe6) || cmd[3] < 0x409ccccd || cmd[3] > 0x474d9fe6 ||
+	    cmd[48] != ONE || cmd[57] != ONE || cmd[66] != ONE ||
+	    (cmd[73] & 0x7fffffff) > 0x41e80000 || cmd[85] > 0x41400000)
+		return false;
+	for (i = 7; i <= 35; i += 4)
+		if (cmd[i] > (i == 23 || i == 27 ? 0x3fc00000 : ONE))
+			return false;
+	for (i = 43; i <= 65; i++)
+		if ((cmd[i] & 0x7fffffff) > 0x40000000)
+			return false;
+	for (i = 0; i < ARRAY_SIZE(fixed); i++)
+		fixed[i] = cmd[offsets[i]];
+	return ua_grid_pin(fixed, ARRAY_SIZE(fixed),
+			   "d61eb61cc007e31d52c7249b0aca139c9c0eb6e6fb32d16858a60523df5140b0");
+}
+
+/* bx_subsynth uses unsequenced writes on row 13 only. A trim always
+ * carries its matching band's gain. Solo selects exactly one of four paths. */
+static bool ua_grid_subsynth(const u32 *cmd, unsigned int nw, u32 next)
+{
+	static const struct ua_classic_span solo[] = { {13,11,4} };
+	static const struct ua_classic_span sub[] = { {13,100,5} };
+	static const struct ua_classic_span trim[][2] = {
+		{ {13,65,5}, {13,110,1} }, { {13,70,5}, {13,111,1} }, { {13,75,5}, {13,112,1} },
+	};
+	static const struct ua_classic_span low[] = { {13,15,10} };
+	static const struct ua_classic_span high[] = { {13,25,10} };
+	static const struct ua_classic_span punch[] = { {13,35,15}, {13,131,1} };
+	static const struct ua_classic_span bass[] = { {13,10,1}, {13,113,5} };
+	unsigned int i, selected = 0;
+
+	switch (nw) {
+	case 4:
+		if (cmd[0] != 0x00140004 || cmd[2] || cmd[3] > ONE)
+			return false;
+		if (cmd[1] == 0x0d000005)
+			return ua_grid_switch(cmd[3]);
+		return cmd[1] == 0x0d000004 || cmd[1] == 0x0d000008 || cmd[1] == 0x0d000009 ||
+		       (cmd[1] >= 0x0d000080 && cmd[1] <= 0x0d000082);
+	case 7:
+		if (!BATCH(solo, ONE))
+			return false;
+		for (i = 3; i <= 6; i++) {
+			if (!ua_grid_switch(cmd[i]))
+				return false;
+			selected += cmd[i] == ONE;
+		}
+		return selected == 1;
+	case 8:
+		return BATCH(sub, ONE) && cmd[3] <= 0x39800000 && cmd[4] <= 0x38800000 &&
+		       (cmd[6] & 0x7fffffff) <= 0x37000000;
+	case 12:
+		if (BATCH(bass, 0x41a00000))
+			return ua_grid_switch(cmd[3]) && cmd[7] <= 0x3c800000 && cmd[8] <= 0x41a00000 &&
+			       !cmd[9] && (cmd[10] & 0x7fffffff) <= 0x40800000 && !cmd[11];
+		for (i = 0; i < ARRAY_SIZE(trim); i++)
+			if (BATCH(trim[i], 0x41200000))
+				return (cmd[3] & 0x7fffffff) <= 0x38000000 && cmd[4] <= 0x3d800000 &&
+				       (cmd[5] & 0x7fffffff) <= ONE && cmd[6] <= 0x3d000000 &&
+				       cmd[7] <= ONE && cmd[11] >= ONE && cmd[11] <= 0x41200000;
+		return false;
+	case 13:
+		if (BATCH(low, ONE))
+			return !cmd[4] && !cmd[11] && cmd[3] == cmd[6] && cmd[3] == cmd[7] && cmd[3] == cmd[12] &&
+			       cmd[5] == cmd[8] && cmd[5] == cmd[9] && cmd[5] == cmd[10];
+		return BATCH(high, ONE) && !cmd[6] && !cmd[9] && cmd[3] == cmd[4] && cmd[3] == cmd[5] &&
+		       cmd[3] == cmd[10] && cmd[7] == cmd[8] && cmd[7] == cmd[11] && cmd[7] == cmd[12];
+	case 22:
+		return BATCH(punch, ONE) && cmd[3] <= 0x3c000000 && !cmd[5] && !cmd[6] && cmd[7] == ONE &&
+		       !memcmp(cmd + 3, cmd + 8, 5 * sizeof(*cmd)) &&
+		       !memcmp(cmd + 3, cmd + 13, 5 * sizeof(*cmd)) && ua_grid_switch(cmd[21]);
+	}
+	return false;
+}
+
 /* One native edit. The service validates full pre/post observations.
- * The offline mapper reserves two unused sequences for each bank.
+ * Most banks reserve two additional sequence numbers. Raw uses its
+ * own counters, six per distortion edit and nine per gain edit.
  * Advance only on a successful, epoch-checked publication. */
 static bool ua_classic_write(const struct ua_mkii_classic *p, const u32 *cmd,
 			     unsigned int nw, bool live, u32 next, u32 *advance)
@@ -1049,6 +1249,15 @@ static bool ua_classic_write(const struct ua_mkii_classic *p, const u32 *cmd,
 		return false;
 	*advance = 3;
 	switch (p->id) {
+	case 2121:
+		return ua_grid_inflator(cmd, nw, next);
+	case 2204:
+		return ua_grid_envolution(cmd, nw, next);
+	case 2169:
+		return ua_grid_raw(cmd, nw, next, advance);
+	case 2226:
+		*advance = 0;
+		return ua_grid_subsynth(cmd, nw, next);
 	case 2153:
 	case 2076:
 	case 2077:

@@ -14,6 +14,9 @@ class Group(NamedTuple):
     payload: tuple  # (row, offset, width) retained per joint position
     writes: tuple   # same format, widths 0, -1, ... denote successive sequence tags
 
+    # Independent mapper sequence (first tag and increment), where present.
+    counter: tuple = ()
+
     def addresses(self):
         return tuple((r, o + i) for r, o, n in self.payload for i in range(n))
 
@@ -65,7 +68,58 @@ _INPUT = _scalars(6, 39, 41, 40, 42, 44)
 _CURVE = (*_runs(6, 53, 365, 33), (6, 52, 1))
 _BANDS = ((7, 10, 6), (7, 16, 6), (7, 22, 6), (7, 28, 8), (7, 36, 8))
 _OUTPUT = _scalars(10, 10, 8, 9)
+
+# The two Oxford processors republish a complete block for every knob.
+# Replay unchanged values from the last readback, including the cold preset.
+_INFLATOR = ((7, 7, 0), *_scalars(7, 9, 13, 12, 10, 11, 15, 14, 8), (7, 16, 0))
+_ENVO = ((7, 7, 0), *_scalars(7, 8, 10, 9, 11, 12, 13, 14, 15), (7, 16, 7), (7, 23, 7),
+         *_scalars(7, *range(30, 36), *range(42, 46), *range(36, 42), *range(46, 50)), (7, 50, 0))
+
+
+def _envelope(index, *offsets):
+    return Group((index,), _scalars(7, *offsets), _ENVO)
+
+
+# Raw uses two independent counters. A distortion edit sends nine scalars
+# before the filter bank. Volume and output send the same joint gain twice.
+_RAW_DRIVE = _scalars(6, 2532, 2536, 2538, 2540, 2534, 2544, 2546, 2548, 2542)
+_RAW_FILTERS = ((7, 8, 6), (7, 14, 6), (7, 20, 6), (7, 26, 9), (7, 35, 9))
+
+
+def _sub(index, *spans):
+    payload = tuple((13, offset, width) for offset, width in spans)
+    return Group((index,), payload, payload)
+
+
 LAYOUTS = {
+    "inflator": Layout(2121, 2, ((7, 7, 10),), tuple(
+        Group((i,), _scalars(7, o), _INFLATOR) for i, o in enumerate((10, 15, 14, 11, 9, 12, 13)))),
+    "envolution": Layout(2204, 2, _runs(7, 7, 51), (
+        _envelope(0, 42), _envelope(1, 30, 32), _envelope(2, 45), _envelope(3, 44),
+        _envelope(4, 31, 34, 35), Group((5, 6), ((7, 16, 7),), _ENVO), _envelope(7, 14),
+        _envelope(8, 46), _envelope(9, 47), _envelope(10, 49), _envelope(11, 48),
+        Group((12, 13), ((7, 23, 7),), _ENVO), _envelope(14, 15), _envelope(15, 13),
+        _envelope(16, 10), _envelope(17, 11), _envelope(18, 12))),
+    "raw": Layout(2169, 6, (
+        (6, 2531, 2), *_scalars(6, *range(2534, 2551, 2)), *_runs(7, 7, 45),
+        (14, 7, 2), (14, 10, 1), (17, 7, 2), (17, 10, 1)), (
+        Group((0,), (*_RAW_DRIVE, *_RAW_FILTERS),
+              (*_RAW_DRIVE, (7, 7, 0), *_RAW_FILTERS, (7, 44, 0)), (6, 6)),
+        _scalar(1, 6, 2550),
+        Group((2, 3), ((14, 8, 1), (17, 8, 1)),
+              ((14, 7, 0), (14, 8, 1), (14, 10, 0), (17, 7, -1), (17, 8, 1), (17, 10, -1)),
+              (14, 9)),
+        _scalar(4, 6, 2531))),
+    "subsynth": Layout(2226, 1, (
+        (13, 3, 3), *_runs(13, 7, 50), (13, 65, 15), (13, 100, 5), *_runs(13, 110, 132)), (
+        _scalar(0, 13, 9), _sub(1, (100, 5)),
+        _sub(2, (65, 5), (110, 1)), _scalar(3, 13, 128),
+        _sub(4, (70, 5), (111, 1)), _scalar(5, 13, 129),
+        _sub(6, (75, 5), (112, 1)), _scalar(7, 13, 130),
+        _sub(8, (11, 4)), _scalar(9, 13, 5), _scalar(10, 13, 8), _scalar(11, 13, 4),
+        _sub(12, (15, 10)), _sub(13, (25, 10)), _sub(14, (35, 15), (131, 1)),
+        _sub(15, (10, 1), (113, 5)))),
+
     "maag": Layout(2153, 1, ((13, 25, 13),),
                    (*(_scalar(i, 13, 30+i) for i in range(5)), Group((5, 6), _AIR, _AIR),
                     _scalar(7, 13, 36))),
@@ -81,6 +135,20 @@ LAYOUTS = {
               ((6, 29, 0), *_INPUT, (6, 365, 0), (6, 29, -1), *_CURVE, (6, 365, -1), *_tail(-2))),
         Group((1, 2), _BANDS, ((7, 7, 0), *_BANDS, (7, 50, 0), *_tail(-1))),
         Group((3, 4), _OUTPUT, ((10, 7, 0), *_OUTPUT, (10, 20, 0))))),
+}
+
+
+# Some factory values cannot be reproduced by a normalized setter. Raw
+# emits a different filter bank after a distortion change. Envolution
+# rounds certain defaults to its 32768-unit grid. Only allow the observed
+# LE32 cold cell concatenated with the exact returned cell, per group.
+_RESTORES = {
+    (2204, (3,)): "c05c38f956f0014258396663625cb6d8056452340a544a25260623b9c78378e9",
+    (2204, (4,)): "b053a19d9cef0258db2d4094900146fc9539c62f466429a2ab35c53426aa50c2",
+    (2204, (9,)): "4e42402aad6404115e35e4b13bbdd474c30a5fa93d7ad5202cbe4c5e9934e486",
+    (2204, (11,)): "3af7065f2b549a62374eaed748f2fdc34e9e0b7b24d385d21391c654f98f674a",
+    (2204, (16,)): "e6b60dac0b251ed768512ec0f5669689dc889a0527bf272d5dde2325bd10f16a",
+    (2169, (0,)): "cda55d16582e9f40fca9a5117b9192275bab23cdaaa60c45e36a776fea5e44c6",
 }
 
 
@@ -151,7 +219,8 @@ class _Table(Grid):
         count = sum(len(group.indices) for group in layout.groups)
         offset = count * _AXIS.size
         super().__init__(layout, _AXIS.iter_unpack(data[:offset]))
-        self._next, self.values = layout.first, self.initial
+        self._next = {None: layout.first}
+        self.values = self.initial
         self._memory = {(r, o+i): word for call in startup if call[0] == "read"
                         for _, r, o, data_words in (call,) for i, word in enumerate(data_words)}
         self.observations = _observe(self._memory, layout.before)
@@ -159,15 +228,21 @@ class _Table(Grid):
         self._pending = None
         self._retired = False
         for group in layout.groups:
+            if group.counter:
+                self._next[group] = group.counter[0]
             cell = group.cell()
             end = offset + self.size(group) * cell.size
             if end > len(data):
                 raise ValueError("truncated grid")
             bank = tuple(cell.iter_unpack(data[offset:end]))
             cold = tuple(self._memory[a] for a in group.addresses())
-            if (bank[self.index(group, self.initial)] != cold
-                    or any((w & 0x7fffffff) >= 0x7f800000 for entry in bank for w in entry)):
-                raise ValueError("nonfinite grid or wrong cold preset")
+            restored = bank[self.index(group, self.initial)]
+            if restored != cold:
+                pin = hashlib.sha256(cell.pack(*cold) + cell.pack(*restored)).hexdigest()
+                if pin != _RESTORES.get((layout.render_id, group.indices)):
+                    raise ValueError("wrong cold preset or restored cell")
+            if any((w & 0x7fffffff) >= 0x7f800000 for entry in bank for w in entry):
+                raise ValueError("nonfinite grid")
             self._banks[group] = bank, _post(group.writes)
             offset = end
         if offset != len(data):
@@ -186,17 +261,21 @@ class _Table(Grid):
         bank, post = self._banks[group]
         memory = self._memory.copy()
         memory.update(zip(group.addresses(), bank[self.index(group, target)], strict=True))
+        counter = group if group.counter else None
+        sequence = self._next[counter]
         words, advance = [], 0
         for row, offset, n in group.writes:
             if n <= 0:
-                memory[row, offset] = self._next - n
+                memory[row, offset] = sequence - n
                 advance = max(advance, 3 * (1-n))
             data = tuple(memory[row, offset+j] for j in range(max(n, 1)))
             words.extend(_encode(row, offset, data))
-        if self._next + advance >= 0x7f800000:
+        if group.counter:
+            advance = group.counter[1]
+        if sequence + advance >= 0x7f800000:
             raise RuntimeError("grid sequence exhausted")
         self._pending = Edit(target, tuple(words), self.observations, _observe(memory, post))
-        self._proposed = memory, self._next + advance
+        self._proposed = memory, counter, sequence + advance
         return self._pending
 
     def commit(self, edit, observed):
@@ -206,7 +285,8 @@ class _Table(Grid):
             self._retired = True
             self._pending = None
             raise ValueError("unconfirmed grid edit, table retired")
-        self._memory, self._next = self._proposed
+        self._memory, counter, sequence = self._proposed
+        self._next[counter] = sequence
         self.observations = _observe(self._memory, self.layout.before)
         self.values = edit.values
         self._pending = None

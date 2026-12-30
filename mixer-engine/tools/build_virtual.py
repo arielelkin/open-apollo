@@ -30,6 +30,10 @@ DLLS = {
     "helios": "f59f059081167c60fcac42d7077333eef0e65cfddd37548928297b701dc48ece",
     "pultecpro": "25f70a28888c1a6ba8a30d311e1bcfcf9dace27fc05f510d1a7eb0c4a05b4eb0",
     "ua610b": "a44944c6bdedf2cf7bb8f9ea52db66f5ab080bf368bcb7109cd3021f934eedf2",
+    "inflator": "057f210b445db767f099aab737d9d97c331a96aa1e37bbb9d4a7d08d0f4ebdcd",
+    "envolution": "8c3373eec3704c56cd05a141b9d7f73e41af3f0929d4f303893cf380e8510095",
+    "raw": "ff12f57b8d2a9d195a1dfb2f63377264ad7b81775207db944ba605ac0bf29b47",
+    "subsynth": "1baf60ed91b741f0c4e446864797dbaf2b3620419e5524cd787b93d0c27b46d1",
     "neve88legacy": "9c5a906846b0e41bf8e28ad300d9672ff39cdd479b7a6a084fb919bb9f90f224",
     "neve88": "bfb4373da20b3cb4aa34338c504088c9728ad3d9fafcf39cdbe0c50db0221db9",
     "eqp": "66f80bb7a4bbd6a5e0aab3b746b68db69c69503f96b4dbeebaf8af3f973d2cb9",
@@ -64,8 +68,8 @@ class Rehearsal(TwinMonoInsert):
         super().__init__(publisher, driver, provider, render_id=render_id, **kwargs)
         if render_id == 2181:
             self.compensation_setting = "Long"
-        elif render_id in (2190, 2122):
-            # Keep the 88RS and 610-B initializers, taps and active geometry intact.
+        elif render_id in (2190, 2122, 2226):
+            # Keep the 88RS, 610-B and bx_subsynth initializers, taps and active geometry intact.
             # Omit redundant preset restores to fit one inline CREATE.
             self.composer = partial(self.composer, compact_startup=True)
 

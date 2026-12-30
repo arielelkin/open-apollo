@@ -27,8 +27,11 @@ constexpr Positions maxima{32768, 32768, 32768, 32768, 4};
 constexpr Positions initialPositions{16384, 20480, 16384, 21823, 0};
 #endif
 
-// Reserve the nearest cell for the exact factory value, including
-// LN Release and the coarser Rev A / AE gain and timing banks.
+// bx_subsynth uses 10000 normalized units. Smaller maxima are named choices.
+constexpr bool continuousControl(uint32_t maximum) {
+    return maximum == 32768 || maximum == 10000;
+}
+
 struct Title {
     const char* key;
     uint32_t code;
@@ -46,8 +49,9 @@ struct Title {
 
     constexpr bool stereoInsert() const { return stereo && !spring; }
 
+    // Reserve the nearest cell for the exact factory value.
     constexpr uint32_t quantize(size_t index, uint32_t raw) const {
-        if (limits[index] != 32768)
+        if (!continuousControl(limits[index]))
             return raw;
         const auto stride = steps[index];
         const auto cell = (raw + stride / 2) / stride;

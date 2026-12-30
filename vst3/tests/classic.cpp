@@ -139,16 +139,16 @@ int main(int argc, char** argv) {
         check(info.defaultNormalizedValue == double(initialPositions[k]) / maxima[k]);
         check(controller->getParamNormalized(info.id) == info.defaultNormalizedValue);
         if (!info.stepCount) {
-            check(controller->setParamNormalized(info.id, 701. / 32768.) == kResultOk);
+            check(controller->setParamNormalized(info.id, 701. / double(maxima[k])) == kResultOk);
             const auto stride = spacing(k);
-            const double snapped = quantize(k, 701) / 32768.;
+            const double snapped = quantize(k, 701) / double(maxima[k]);
             if (spacing(k) > 64) {
                 const auto ascii = " (" + std::to_string(1 + maxima[k] / stride) + " positions)";
                 const std::u16string suffix(ascii.begin(), ascii.end());
                 check(std::u16string_view(info.title).find(suffix) != std::u16string_view::npos);
             }
             check(controller->getParamNormalized(info.id) == snapped);
-            check(controller->normalizedParamToPlain(info.id, 701. / 32768.) ==
+            check(controller->normalizedParamToPlain(info.id, 701. / double(maxima[k])) ==
                   ((legacy || neve) && k < 4 ? 200 * snapped - 100 : 100 * snapped));
             check(controller->setParamNormalized(info.id, info.defaultNormalizedValue) == kResultOk);
         }
@@ -180,7 +180,7 @@ int main(int argc, char** argv) {
     // Check both sides of every continuous boundary and the exceptional
     // factory cells independently of the processor's normalized conversion.
     for (unsigned i = 0; i < knobCount; ++i) {
-        if (maxima[i] != 32768)
+        if (knobs[i].steps[0])
             continue;
         const unsigned step = spacing(i);
         for (unsigned raw = 0; raw <= maxima[i]; ++raw) {
@@ -365,7 +365,7 @@ int main(int argc, char** argv) {
         int32 index;
         auto* queue = edits.addParameterData(knobId(i), index);
         double requested;
-        if (maxima[i] == 32768) {
+        if (!knobs[i].steps[0]) {
             // A request just below the first nonzero cell must snap up.
             const auto raw = spacing(i) - std::min(3u, spacing(i) / 2);
             changed[i] = quantize(i, raw);
