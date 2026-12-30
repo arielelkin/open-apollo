@@ -561,10 +561,53 @@ class Desktop:
         clean = clean and not self.detached
         failed_launch = starting and bool(self.children)
         failure = None
+        removing = pending = False
+        player = relinked = None
+        restored = set()
+
+        def handoff(inputs, nodes):
+            # Policy can report PA_INVALID_INDEX between removing our sink
+            # and relinking its paused player. Follow only one known player.
+            nonlocal player, relinked
+            stream = inputs[0] if len(inputs) == 1 and inputs[0]["corked"] else {}
+            serial = stream.get("properties", {}).get("object.serial")
+            token = (stream["index"], serial) if serial and "index" in stream else None
+            target = stream.get("sink")
+            if not removing:
+                if "sink" in self.published and target == self.published["sink"][0]:
+                    player = token
+                return False
+            if player is None:
+                return False
+            removed = ("sink", self.names["sink"]) not in nodes
+            if relinked is None and token == player and removed and target == 4294967295:
+                return True
+            if pending:
+                relinked = next((k for k, old in self.original.items()
+                                 if k[0] == "sink" and old["index"] == target), None)
+                if relinked is None or time.monotonic() >= deadline:
+                    active.add("sink")
+                    return False
+            if relinked is not None:
+                # The source may linger, or another device may be restored
+                # first. Verify the same player and route on every snapshot.
+                node = nodes.get(relinked)
+                if (token != player or not removed or not node or node["index"] != target
+                        or identity(node) != identity(self.original[relinked])
+                        or (not node["mute"] and relinked not in restored)):
+                    active.add("sink")
+            elif token != player or target != self.published["sink"][0]:
+                player = None
+            return False
 
         def inspect(*, guard=False):
+            nonlocal pending
             state, nodes, writes = self._graph(guard=guard)
+            if (guard or relinked is not None) and clean and not starting and "sink" not in active:
+                pending = handoff(state["sink_inputs"], nodes)
             for kind, key in STREAMS.items():
+                if kind == "sink" and pending and guard and clean:
+                    continue
                 # During a failed launch we cannot tell whether even a
                 # paused stream briefly attached to a disappearing tunnel.
                 targets = {node["index"] for node in state[kind + "s"]}
@@ -611,12 +654,17 @@ class Desktop:
         # Exiting pw-cli closes its socket. Desktop graph removal is
         # asynchronous, so wait for the removal before restoring mutes.
         try:
+            removing = True
             deadline = time.monotonic() + 2
             while True:
                 current = guarded(deadline)
                 if not current.keys() & self.names.items():
-                    break
-                if time.monotonic() >= deadline:
+                    if not pending or not clean:
+                        break
+                    if time.monotonic() >= deadline:
+                        active.add("sink")
+                        break
+                elif time.monotonic() >= deadline:
                     raise RuntimeError("Apollo desktop devices still present, leaving fallbacks muted")
                 time.sleep(.05)
         except BaseException as exc:
@@ -635,6 +683,7 @@ class Desktop:
                 print(f"Check {name} in Sound Settings before unmuting.", file=sys.stderr)
             elif now["mute"]:
                 self.pact(f"set-{kind}-mute", now["index"], 0)
+                restored.add(key)
 
     def stop_feeds(self):
         if self.native is not None and self.native.fileno() >= 0:

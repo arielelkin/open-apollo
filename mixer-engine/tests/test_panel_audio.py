@@ -627,6 +627,61 @@ def test_desktop_fallback_mute(tmp_path, monkeypatch, case, remember):
     assert session.left_muted == (case != "paused")
 
 
+@pytest.mark.parametrize("case", ["paused", "resumed", "replaced", "gone", "timeout", "elsewhere",
+                                  "ambiguous", "unknown", "different-sink", "already-active",
+                                  "late", "replacement-after-link", "replacement-between-restores"])
+def test_desktop_paused_sink_handoff(tmp_path, monkeypatch, case):
+    """The retiring sink can disappear before policy relinks its paused player."""
+    session, state, stream, fallback = desktop_stream(tmp_path, monkeypatch, "sink")
+    import oa_desktop as desktop
+
+    session.check()
+    session.keep_defaults = True
+    session.changed = list(session.original)
+    session.original["sink", "builtin"]["volume"] = fallback["volume"] = {}
+    if case != "elsewhere":
+        stream["sink"] = session.published["sink"][0]
+    stream.update(index=12, properties={} if case == "unknown" else {"object.serial": "32"})
+    if case == "already-active":
+        stream["corked"] = False
+    unlinked = dict(state, sinks=[fallback], sources=[], sink_inputs=[dict(stream, sink=4294967295, corked=True)])
+    linked = dict(stream, sink=fallback["index"], corked=case != "resumed")
+    if case == "replaced":
+        linked["properties"] = {"object.serial": "33"}
+    after = dict(unlinked, sink_inputs=[] if case == "gone" else [linked])
+    if case == "ambiguous":
+        after["sink_inputs"].append(dict(linked, index=13))
+    if case == "different-sink":
+        linked["sink"] = 9
+        after["sinks"] = [fallback, dict(fallback, index=9, name="usb", properties={"object.serial": "9"})]
+    snapshots = [state, unlinked, after]
+    if case.startswith("replacement-"):
+        snapshots.append(dict(after, sink_inputs=[dict(linked, properties={"object.serial": "33"})]))
+        if case == "replacement-after-link":
+            unlinked["sources"] = after["sources"] = state["sources"]
+        else:
+            mic = dict(fallback, index=8, name="mic", properties={"object.serial": "8"})
+            session.original["source", "mic"] = dict(mic, mute=False)
+            session.changed.insert(0, ("source", "mic"))
+            for snapshot in snapshots:
+                snapshot["sources"] = snapshot["sources"] + [mic]
+    times = [0, 0, 2 if case == "timeout" else .1, 2.04 if case == "late" else .15, .2, .25]
+    clock = SimpleNamespace(monotonic=Mock(side_effect=times), sleep=Mock())
+    monkeypatch.setattr(desktop, "time", clock)
+    session.snapshot = Mock(side_effect=snapshots)
+    session.pact = Mock()
+    session.close()
+    if case == "paused":
+        session.pact.assert_called_once_with("set-sink-mute", fallback["index"], 0)
+    elif case == "replacement-between-restores":
+        session.pact.assert_called_once_with("set-source-mute", mic["index"], 0)
+    else:
+        session.pact.assert_not_called()
+    waited = case not in ("timeout", "elsewhere", "unknown", "already-active")
+    assert session.snapshot.call_count == (len(snapshots) if waited else 2)
+    assert session.left_muted == (case != "paused")
+
+
 @pytest.mark.parametrize("fault", ["duplicate", "timeout"])
 def test_desktop_fallback_fault_still_guards_removal(tmp_path, monkeypatch, fault):
     session, state, _, fallback = desktop_stream(tmp_path, monkeypatch, "source")
