@@ -916,6 +916,45 @@ class TestFx(unittest.TestCase):
         self.assertEqual(reply["inputs"][0]["editor"]["positions"]["attack"], 1024)
         self.assertIsNone(self.fx.pending)
 
+    def partial_compressor(self):
+        self.compressor()
+        self.assertEqual(self.fx.request("input-fx 0 save"), "updated")
+        self.fx.request("input-fx 0 bypass")
+        self.confirm(5, 14)
+        self.fx.request("input-fx 0 resume")
+        self.confirm(4, 14)
+        self.confirm(6, 14 << 20 | 1 << 16 | 16384)
+        self.confirm(6, 14 << 20 | 17408, 1)
+        self.fx.declined[0] = (0, None)
+        self.assertIsNotNone(self.fx.incomplete[0])
+
+    def test_repeat_recall_finishes_missing_edit_only(self):
+        self.partial_compressor()
+        writer = self.request("recall 1 strip")
+        self.confirm(6, 14 << 20 | 17408)
+        self.assertEqual(json.loads(writer.recv(8192))["result"], "confirmed")
+        self.assertIsNone(self.fx.incomplete[0])
+
+    def test_keep_actual_value_during_partial_recall(self):
+        self.partial_compressor()
+        level = self.fx.settings(0)[0].positions[0]
+        self.assertNotEqual(level, 17408)
+        for expected in ("updated", "unchanged"):
+            reply = json.loads(self.request(f"set 1 1176-mon input {level}").recv(8192))
+            self.assertEqual(reply["result"], expected)
+            self.assertNotIn("incomplete", reply["inputs"][0])
+            self.assertIsNone(self.fx.pending)
+
+    def test_restore_survives_meter_read(self):
+        self.partial_compressor()
+        generation = self.fx.chains[0][0].editor["generation"]
+        self.fx.request(f"input-control 0 {generation} meter")
+        self.fx.request("input-fx 0 restore")
+        self.assertIsNotNone(self.fx.queued)
+        self.confirm(7, 14 << 20, self.fx.confirmed)
+        self.confirm(6, 14 << 20 | 17408)
+        self.assertIsNone(self.fx.incomplete[0])
+
     def test_interrupted_settings_follow_a_bypass_and_resume(self):
         self.compressor()
         self.fx.request("input-fx 0 mode-rec")

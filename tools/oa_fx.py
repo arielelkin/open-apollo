@@ -329,8 +329,6 @@ class Endpoint:
             editor = slot.get("editor")
             if not editor or param not in editor["positions"] or editor["reason"]:
                 return "declined"
-            if editor["positions"][param] == int(value):
-                return "unchanged"
             knob = fx.specs[key.split("-")[0]].names.index(param)
             action = f"input-control {index} {editor['generation']} set {knob} {value}"
         else:

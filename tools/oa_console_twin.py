@@ -228,14 +228,7 @@ class InputFx:
             if op == 6 and value == target:
                 editor["positions"][knob] = value
                 if not self.rebind:
-                    if self.incomplete[index]:
-                        # Editing a different knob must not accept factory
-                        # values left behind by a partial restore.
-                        desired = list(self.incomplete[index])
-                        positions = list(desired[slot].positions)
-                        positions[knob] = value
-                        desired[slot] = replace(desired[slot], positions=tuple(positions))
-                        self.remember_missing(index, tuple(desired))
+                    self.accept_edit(index, slot, knob, value)
                     self.receipt = (seq, "confirmed")
             elif op == 7 and 0 <= value <= 65536:
                 editor.update(needle=value, sample=seq)
@@ -322,6 +315,19 @@ class InputFx:
 
     def remember_missing(self, index, target):
         self.incomplete[index] = target if self.settings(index) != target else None
+
+    def accept_edit(self, index, slot, knob, value):
+        # A subsequent explicit edit replaces the saved intention for
+        # only this control, even if it matches the current DSP value.
+        missing = self.incomplete[index]
+        if not missing or missing[slot].positions[knob] == value:
+            return "unchanged"
+        desired = list(missing)
+        positions = list(desired[slot].positions)
+        positions[knob] = value
+        desired[slot] = replace(desired[slot], positions=tuple(positions))
+        self.remember_missing(index, tuple(desired))
+        return "updated"
 
     def partial(self):
         change = self.rebind
@@ -480,8 +486,7 @@ class InputFx:
             return
         control = re.fullmatch(r"input-control ([01]) ([1-9][0-9]{0,9}) (?:meter|set ([0-9]{1,2}) ([0-9]{1,5}))", action)
         if control:
-            self.control(action, control)
-            return
+            return self.control(action, control)
         match = re.fullmatch(r"input-fx ([01]) (?:([0-3]) )?([a-z0-9-]+)", action)
         if not match:
             return
@@ -507,14 +512,7 @@ class InputFx:
             self.saved[index] = original
             return "updated"
         if command == "restore":
-            desired = self.incomplete[index]
-            if not desired or self.pending or strip.get("placement_reason") or not self.granted(self.live(desired)):
-                return
-            # Explicitly finish only the edits still missing from a confirmed
-            # placement. Never issue another load or automatically retry.
-            self.rebind = Rebind(self.sequence + 1, index, desired, "restore", changed=True)
-            self.advance()
-            return
+            return self.restore(index, strip)
         if command in ("recall", "recall-rec"):
             saved = self.saved[index]
             if not saved or strip.get("placement_reason"):
@@ -559,6 +557,8 @@ class InputFx:
 
         target = tuple(target)
         if target == original:
+            if self.incomplete[index] and command in ("recall", "recall-rec"):
+                return self.restore(index, strip)
             return "unchanged"
         before, after = self.live(original), self.live(target)
         if strip.get("placement_reason"):
@@ -612,6 +612,19 @@ class InputFx:
             self.request(f"input-control {index} {effect.editor['generation']} meter")
             effect.shared_until = effect.next_meter
 
+    def restore(self, index, strip):
+        desired = self.incomplete[index]
+        if not desired or strip.get("placement_reason") or not self.granted(self.live(desired)):
+            return
+        if self.pending:
+            if self.pending[0] == 7 and not self.queued:
+                self.queued = ((5, index), f"input-fx {index} restore", self.source[index])
+            return
+        # Explicitly finish only the edits still missing from a confirmed
+        # placement. Never issue another load or automatically retry.
+        self.rebind = Rebind(self.sequence + 1, index, desired, "restore", changed=True)
+        self.advance()
+
     def control(self, action, match):
         index = int(match[1])
         gen = int(match[2])
@@ -646,8 +659,9 @@ class InputFx:
             if self.pending[0] == 7 or self.pending[:4] == (6, index, pos, knob):
                 self.queued = ((6, index, pos), action, self.source[index])
             return
-        if editor["positions"][knob] != target:
-            self.parameter(index, pos, knob, target)
+        if editor["positions"][knob] == target:
+            return self.accept_edit(index, pos, knob, target)
+        self.parameter(index, pos, knob, target)
 
     def parameter(self, index, pos, knob, target, *, op=6):
         chain = self.chains[index]
