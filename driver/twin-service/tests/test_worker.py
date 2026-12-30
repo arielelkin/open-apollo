@@ -1471,6 +1471,21 @@ class LiveInserts(LiveOwner):
         self.assertEqual(port.recv(2), b"W")
         return port
 
+    def test_mono_tails_require_quiet_or_stopped_cleanup(self):
+        self.multi(4)
+        for seq, key, code, receipt in ((1, "cs1", 28, b"Q"), (2, "realverb", 37, b"T")):
+            self.profiles[key] = SimpleNamespace(code=code, key=key, modules={}, allowed=True)
+            port = self.exchange(insert.LOAD, seq, code=code)
+            self.peer.send(insert.FRAME.pack(insert.ACTIVATE, seq, code))
+            self.lease.packet()
+            self.assertEqual(port.recv(2, socket.MSG_DONTWAIT), b"W")
+            port.send(receipt)
+            self.lease.wet_reply([self.lease.slots[0].control])
+            status = 0 if receipt == b"Q" else 3
+            self.assertEqual(self.peer.recv(13), insert.FRAME.pack(insert.ACTIVATE | insert.REPLY, seq, status))
+            self.exchange(insert.RELEASE, seq, code=code, status=0 if receipt == b"Q" else 2)
+        self.hosts[-1].destroy.assert_not_called()
+
     def test_two_eqp_pairs_share_modules_until_last_release(self):
         self.paired()
         for seq, lane in ((1, 2), (2, 0)):

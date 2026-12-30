@@ -294,7 +294,7 @@ public:
                in[0] == layout && out[0] == layout ? kResultTrue : kResultFalse;
     }
     uint32 PLUGIN_API getLatencySamples() override { return delay; }
-    uint32 PLUGIN_API getTailSamples() override { return reverb ? kInfiniteTail : delay; }
+    uint32 PLUGIN_API getTailSamples() override { return compiledTitle.hasTail() ? kInfiniteTail : delay; }
 
     tresult PLUGIN_API setActive(TBool active) override {
         stop();

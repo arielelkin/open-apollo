@@ -269,6 +269,9 @@ class InsertLease:
             self.fd = None
 
 
+# Stereo BX 20, CS-1 and RealVerb-Pro may keep a decaying lane
+# reserved until stopped cleanup. Only BX 20 needs calibration edits.
+HOLD_TAIL = frozenset((11, 28, 37))
 FRAME = struct.Struct("=III")
 LOAD, ACTIVATE, RELEASE = 1, 2, 3
 INPUT_LOAD, INPUT_RELEASE, INPUT_SET, INPUT_METER = 4, 5, 6, 7
@@ -304,10 +307,10 @@ class Lane:
     def pending(self):
         if self.host.bound:
             return False
-        if self.host.code != 11:
+        if self.host.code not in HOLD_TAIL:
             return True
-        # A failed dry probe can stay noisy long enough to be held
-        # before ACTIVATE. The broker closes this pair's socket before
+        # A failed probe can stay noisy long enough to be held
+        # before ACTIVATE. The broker closes the effect socket before
         # its next LOAD. Keep counting the strips, but stop waiting for
         # a wet transition that can no longer be requested.
         if self.control is not None:
@@ -598,7 +601,7 @@ class LiveInsertLease(InsertLease):
             slot.host.live(slot.control)
         elif op == RELEASE:
             # One owner thread. A queued edit belongs only to the old socket.
-            need(code != 11 or slot.control is not None, "stereo return held until stop")
+            need(code not in HOLD_TAIL or slot.control is not None, "effect return held until stop")
             slot.disconnect()
             slot.host.destroy(running=True)
             self.archive(slot)
@@ -702,14 +705,14 @@ class LiveInsertLease(InsertLease):
             raise
         # All DSP work is confirmed. Losing the broker now disables the
         # lane and retains any healthy effect for stopped retirement.
-        if op == ACTIVATE and slot.host.key in ("bx20", "bx20st"):
+        if op == ACTIVATE and (code in HOLD_TAIL or slot.host.key == "bx20"):
             self.wet_slot = slot
             try:
                 if slot.control.send(b"W", socket.MSG_DONTWAIT) == 1:
                     # Processing deadline. The 10 s audio limit can be
                     # followed by two peer tickets (0.85 s each plus one
                     # final 1 s ioctl each) before the next select.
-                    self.wet_deadline = time.monotonic() + (15 if code == 11 else 11)
+                    self.wet_deadline = time.monotonic() + (15 if code in HOLD_TAIL else 11)
                     return
             except OSError:
                 pass
@@ -733,7 +736,7 @@ class LiveInsertLease(InsertLease):
         self.disconnect()
 
     def wet_reply(self, readable):
-        # The Console connection stays responsive throughout spring decay.
+        # The Console connection stays responsive throughout effect decay.
         slot = self.wet_slot
         control = slot.control
         receipt = None
@@ -743,9 +746,9 @@ class LiveInsertLease(InsertLease):
         except OSError:
             pass
         self.wet_deadline = self.wet_slot = None
-        if receipt == b"T" and slot.host.code == 11:
+        if receipt == b"T" and slot.host.code in HOLD_TAIL:
             # Only the PCM owner can report continued signal on the
-            # restored pair. Keep the handle and both strips reserved
+            # effect. Keep the handle and its strips reserved
             # without blocking edits or retirement of other processors.
             slot.disconnect()
             self.reply(ACTIVATE, slot.sequence, 3)

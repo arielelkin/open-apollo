@@ -40,7 +40,7 @@ def test_preset_and_retirement(key):
     spec = CATALOG[key]
     calls, raw = fixture(key)
     table = load(key, calls, raw)
-    assert table.values == tuple(spec["defaults"])
+    assert table.values == grid.Grid.padded(tuple(spec["defaults"]))
     assert table.plan(table.values) is None
     for target in ((True, *table.values[1:]), (-1, *table.values[1:]), table.values[:-1],
                    (spec["maxima"][0] + 1, *table.values[1:])):
@@ -197,3 +197,32 @@ def test_moogxl_republishes_confirmed_output_and_both_rate_copies():
     rate = table.plan(tuple(target))
     assert rate.words[:8] == rate.words[8:]
     assert [(r, o) for r, o, data in rate.after] == [(6, 69), (6, 73)]
+
+
+def test_realverb_triplet_and_cs1_unsequenced_modulation():
+    table = load("realverb", *fixture("realverb"))
+    edit = table.plan((0, *table.values[1:]))
+    assert edit.words[3::15] == (397, 398, 399)
+    table.commit(edit, edit.after)
+    assert table.plan(table.initial).words[3] == 406
+
+    table = load("cs1", *fixture("cs1"))
+    edit = table.plan((*table.values[:3], 0, 0))
+    assert len(edit.words) == 16
+    table.commit(edit, edit.after)
+    assert table.plan((0, *table.values[1:])).words[3] == 28
+
+
+def test_cs1_delay_readouts_only_follow_modulation():
+    from tools.build_virtual import check_change
+
+    before = [0] * 54
+    before[30:34] = [11531, 11777, 15506, 3276]
+    after = before.copy()
+    after[30:33] = [11530, 11776, 8192]
+    check_change("cs1", before, after, 32, 8192)
+    for i in (0, 30, 31, 33):
+        altered = after.copy()
+        altered[i] += 10
+        with pytest.raises(ValueError, match="coupling"):
+            check_change("cs1", before, altered, 32, 8192)

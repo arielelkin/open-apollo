@@ -310,7 +310,7 @@ class LiveBroker {
         if (!healthy() || !serviceOpen() || send(service, &request, sizeof(request), MSG_NOSIGNAL | MSG_DONTWAIT) != sizeof(request))
             return 2;
         auto deadline = steady_clock::now() + seconds(30);
-        bool wet = slot && request.op == activate && slot->title->spring;
+        bool wet = slot && request.op == activate && slot->title->hasTail();
         while (wait() && steady_clock::now() < deadline) {
             if (wet && slot->phase.load() == LiveSlot::measured) {
                 char command;
@@ -527,16 +527,16 @@ class LiveBroker {
     }
 
     bool hold(unsigned lane) {
-        // No release or reassignment without quiet on both channels.
+        // No release or reassignment without quiet on every affected channel.
         // The PCM side has stopped using the socket and the client.
         auto& slot = slots[lane];
-        if (slot.edits < 0 || !slot.title->stereo || !slot.title->spring)
+        if (slot.edits < 0 || !slot.title->holdTail())
             return false;
         slot.client->online.store(0);
         slot.client->admission.store(Admission::fault);
         ::close(slot.edits);
         slot.edits = -1;
-        std::fprintf(stderr, "live seq=%u lane=%u stereo tail still active, held until stop\n",
+        std::fprintf(stderr, "live seq=%u lane=%u effect tail still active, held until stop\n",
                      slot.sequence, lane + 1);
         return true;
     }

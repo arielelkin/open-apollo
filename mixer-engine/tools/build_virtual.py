@@ -29,6 +29,8 @@ DLLS = {
     "moog": "45111b1215db7e36d2f60991a20580e5aaea77ebb866fb499b0e23d67c31bb40",
     "moogse": "04fa41a6c79650557a0f836987fa4afe0476b0215006f26cc6b756a685b4c298",
     "moogxl": "8d0cc4bef63c9dae16b9802f935447dbb97a71e8c4cd316dc70840207bfab6c5",
+    "cs1": "d1321b09228fc8ebcd0b2bf988dadce808ea975be5be0a1e2bd920b0a5c1740c",
+    "realverb": "b9c21491fb778282ce9193bbcab092be5fc5460d200d9ced882c3c1fc83e2723",
     "maag": "8719608652aa82f971c49bc59ae7d5f2f860809273a94668177855557041f61a",
     "helios": "f59f059081167c60fcac42d7077333eef0e65cfddd37548928297b701dc48ece",
     "pultecpro": "25f70a28888c1a6ba8a30d311e1bcfcf9dace27fc05f510d1a7eb0c4a05b4eb0",
@@ -71,8 +73,8 @@ class Rehearsal(TwinMonoInsert):
         super().__init__(publisher, driver, provider, render_id=render_id, **kwargs)
         if render_id == 2181:
             self.compensation_setting = "Long"
-        elif render_id in (2190, 2122, 2226):
-            # Keep the 88RS, 610-B and bx_subsynth initializers, taps and active geometry intact.
+        elif render_id in (2190, 2122, 2226, 2066):
+            # Keep the 88RS, 610-B, bx_subsynth and RealVerb-Pro initializers, taps and active geometry intact.
             # Omit redundant preset restores to fit one inline CREATE.
             self.composer = partial(self.composer, compact_startup=True)
 
@@ -148,6 +150,12 @@ def check_change(key, before, after, ordinal, target):
     # to the same position while Link is on. No other movement is expected.
     if key == "bx20" and ordinal == 9 and before[15] == 1:
         expected[10] = target
+    # CS-1 rate/depth setters also round both hidden delay readouts.
+    # Limit the movement to the captured range. The full preset,
+    # including both readouts, must be restored by each sweep.
+    if (key == "cs1" and ordinal in (32, 33)
+            and 11528 <= after[30] <= 11533 and 11774 <= after[31] <= 11779):
+        expected[30:32] = after[30:32]
     if list(after) != expected:
         raise ValueError("unexpected control position or coupling")
 

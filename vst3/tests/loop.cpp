@@ -356,15 +356,17 @@ static void dynamicInterruption(bool wet, bool bypass) {
 
 // Keep the dry clock running across an exhausted send. No other fault
 // qualifies, and exhausting the new run before its first reply is final.
-enum class Stall { repeat, corrupt, offline, spring, stereo, oversized, stale, legacy, burst, missing };
+enum class Stall { repeat, corrupt, offline, spring, monoTail, stereo, oversized, stale, legacy, burst, missing };
 static void dynamicStall(Stall mode) {
     Channel client{};
     client.admission.store(Admission::ready);
     auto title = compiledTitle;
     title.spring = mode == Stall::spring;
+    if (mode == Stall::monoTail)
+        title.code = 37;
     title.stereo = mode == Stall::stereo;
     Insert plugin(title);
-    Route route(fixtureLag, !title.spring, title.spring ? rate / 4 : 0);
+    Route route(fixtureLag, !title.spring, title.hasTail() ? rate / 4 : 0);
     Samples in{}, out{};
     unsigned frame = 0;
     auto host = [&] {
@@ -967,7 +969,7 @@ int main(int argc, char** argv) {
         independentClocks(0, maxHostFrames, Calibration::maxLag);
         restore(Calibration::maxLag, 0, 8, false, maxHostFrames, true);
         restore(Calibration::maxLag, 0, 24, true, maxHostFrames, true);
-        for (auto mode : {Stall::repeat, Stall::corrupt, Stall::offline, Stall::spring,
+        for (auto mode : {Stall::repeat, Stall::corrupt, Stall::offline, Stall::spring, Stall::monoTail,
                           Stall::stereo, Stall::oversized, Stall::stale, Stall::legacy, Stall::burst, Stall::missing})
             dynamicStall(mode);
         dynamicRearm();

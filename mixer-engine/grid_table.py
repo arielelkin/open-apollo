@@ -113,6 +113,10 @@ _INPUT = _scalars(6, 39, 41, 40, 42, 44)
 _CURVE = (*_runs(6, 53, 365, 33), (6, 52, 1))
 _BANDS = ((7, 10, 6), (7, 16, 6), (7, 22, 6), (7, 28, 8), (7, 36, 8))
 _OUTPUT = _scalars(10, 10, 8, 9)
+_CS1_MIX = ((6, 116, 4), *_scalars(6, 120, 121))
+_CS1_MOD = _scalars(6, 128, 129, 127, 125)
+_RV_MIX = ((6, 163, 4), (6, 155, 4), (6, 159, 4))
+_RV_DIFFUSE = ((6, 405, 8), (6, 47, 32))
 
 # The two Oxford processors republish a complete block for every knob.
 # Replay unchanged values from the last readback, including the cold preset.
@@ -168,6 +172,23 @@ LAYOUTS = {
     "moog": _moog(False),
     "moogse": _moog(True),
     "moogxl": _XL,
+
+    "realverb": Layout(2066, 397, (
+        *_runs(6, 16, 79), (6, 155, 13), *_runs(6, 244, 413), (6, 415, 1),
+        *((r, o, n) for r in (18, 21) for o, n in ((3, 3), (7, 16), (23, 11)))), (
+        Group((0, 1), _RV_MIX, tuple(span for i, block in enumerate(_RV_MIX)
+                                   for span in ((6, 16, -i), block, (6, 167, -i)))),
+        Group((2,), _RV_DIFFUSE, ((6, 244, 0), (6, 405, 8), (6, 415, 0),
+                                  (6, 16, -1), (6, 47, 32), (6, 167, -1))),
+        Group((3, 4), ((6, 17, 30),), ((6, 16, 0), (6, 17, 30), (6, 167, 0))))),
+
+    "cs1": Layout(2064, 28, (
+        (6, 12, 10), *_runs(6, 23, 74), (6, 105, 16), (6, 121, 2), (6, 125, 6),
+        (6, 158, 16), (6, 174, 4),
+        *((r, o, n) for r in (22, 23, 26, 29) for o, n in ((3, 3), (7, 16), (23, 9)))), (
+        Group((0, 1), _CS1_MIX, ((6, 105, 0), *_CS1_MIX, (6, 122, 0))),
+        Group((2, 3), _CS1_MOD, _CS1_MOD))),
+
     "maag": Layout(2153, 1, ((13, 25, 13),),
                    (*(_scalar(i, 13, 30+i) for i in range(5)), Group((5, 6), _AIR, _AIR),
                     _scalar(7, 13, 36))),

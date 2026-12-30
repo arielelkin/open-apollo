@@ -210,7 +210,7 @@ int main(int argc, char** argv) {
     check(initial.getSize() == 4 + 8 * (4 + knobCount));
     FUnknownPtr<IAudioProcessor> processor(component);
     check(processor && processor->getLatencySamples() == delay);
-    check(processor->getTailSamples() == (reverb ? kInfiniteTail : delay));
+    check(processor->getTailSamples() == ((reverb || classCode == 28 || classCode == 37) ? kInfiniteTail : delay));
     SpeakerArrangement layout = stereo ? SpeakerArr::kStereo : SpeakerArr::kMono;
     SpeakerArrangement wrongLayout = stereo ? SpeakerArr::kMono : SpeakerArr::kStereo;
     check(processor->setBusArrangements(&layout, 1, &layout, 1) == kResultTrue);

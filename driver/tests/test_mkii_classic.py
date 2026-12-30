@@ -351,6 +351,21 @@ static void grid_checks(void)
     mode[7] = 2;
     assert(!GRID(mode,1));
     assert(ua_classic_read(&p,6,341,4,true,true) && !ua_classic_read(&p,6,341,3,true,true));
+    p.id = 2064;
+    u32 mix[] = {W(6,105,28), 0x140007, 0x06000074, 0, 0, 0, 0, 0,
+                 W(6,120,0x3f800000), W(6,121,0), W(6,122,28)};
+    assert(GRID(mix,28) && delta == 3 && !GRID(mix,29));
+    mix[14] = 0;
+    assert(!GRID(mix,28));
+    assert(ua_classic_read(&p,6,127,3,true,true) && !ua_classic_read(&p,6,127,4,true,true));
+    p.id = 2066;
+    u32 levels[] = {W(6,16,397), 0x140007, 0x060000a3, [11]=W(6,167,397),
+                    W(6,16,398), 0x140007, 0x0600009b, [26]=W(6,167,398),
+                    W(6,16,399), 0x140007, 0x0600009f, [41]=W(6,167,399)};
+    assert(GRID(levels,397) && delta == 9 && !GRID(levels,398));
+    levels[29] = 397;
+    assert(!GRID(levels,397));
+    assert(ua_classic_read(&p,6,405,8,true,true) && !ua_classic_read(&p,6,405,9,true,true));
 #undef GRID
 }
 static void eqp(void)

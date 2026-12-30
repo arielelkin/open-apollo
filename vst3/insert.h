@@ -63,7 +63,7 @@ class Insert {
 
 public:
     explicit Insert(const Title& title = compiledTitle)
-        : stereoInsert(title.stereoInsert()), resumeMono(!title.stereo && !title.spring) {}
+        : stereoInsert(title.stereoInsert()), resumeMono(!title.stereo && !title.hasTail()) {}
 
     void setKnob(unsigned k, uint32_t value) {
         if (current.positions[k] == value)
@@ -181,7 +181,7 @@ private:
                 status = presetMiss;
             } else if (lost || !link->online.load(std::memory_order_acquire)) {
                 // Only an established wet run can arm another recovery.
-                // A missing reply, bad queue or spring tail stays latched.
+                // A missing reply, bad queue or effect tail stays latched.
                 if (lost && dynamic && resumeMono && status == live && link->online.load() == Channel::starved)
                     drained = link;
                 fail();

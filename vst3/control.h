@@ -47,6 +47,11 @@ struct Title {
         return n;
     }
 
+    // CS-1 and RealVerb-Pro retain their factory mix during the probe.
+    // They need a quiet return without BX 20's dry/wet control edits.
+    constexpr bool hasTail() const { return spring || code == 28 || code == 37; }
+    constexpr bool holdTail() const { return hasTail() && (stereo || !spring); }
+
     constexpr bool stereoInsert() const { return stereo && !spring; }
 
     // Reserve the nearest cell for the exact factory value.

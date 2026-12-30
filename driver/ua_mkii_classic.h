@@ -216,6 +216,10 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 		  .pin = "3c94607bea2e87c8ad5145e88f90651e89fdf95fb2bee3deab31ec87c0ce8e24" },
 		{ .id = 2222, .first_sequence = 1,
 		  .pin = "deb0182353ca7263bbad985a0c45f8a8f5b0f66b8835fb5791a63ca1d2e8b6c5" },
+		{ .id = 2066, .first_sequence = 397,
+		  .pin = "63eb2552ae8bdeeec51a186653a721408a64f5a4cf1e0fe016effff630074c73" },
+		{ .id = 2064, .first_sequence = 28,
+		  .pin = "53d919d0014bb00f7872b1b5811f0fde01790450ac1e1c57235ba27505f83ea4" },
 		{ .id = 2153, .first_sequence = 1,
 		  .pin = "a67723b90f093c6d7bb793004f45391caf437c7551c0aac74a4cf8e61c0846ab" },
 		{ .id = 2077, .first_sequence = 24,
@@ -344,6 +348,34 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		{6,343,2}, {6,346,1}, {6,349,1}, {6,349,7}, {6,350,1}, {6,351,4}, {6,355,1},
 		{6,371,4}, {6,529,2}, {7,7,2}, {7,10,1}, {14,10,2}, {15,10,2},
 	};
+	static const struct ua_classic_span cs1_init[] = {
+		{6,12,10}, {6,23,16}, {6,39,16}, {6,55,16}, {6,71,3}, {6,98,4}, {6,105,16},
+		{6,121,3}, {6,125,6}, {6,136,1}, {6,139,2}, {6,158,16}, {6,174,4}, {22,3,3},
+		{22,7,16}, {22,23,9}, {23,3,3}, {23,7,16}, {23,23,9}, {26,3,3}, {26,7,16},
+		{26,23,9}, {29,3,3}, {29,7,16}, {29,23,9},
+	};
+	static const struct ua_classic_span cs1_live[] = {
+		{6,12,10}, {6,23,16}, {6,39,16}, {6,55,16}, {6,71,3}, {6,105,1}, {6,105,16},
+		{6,116,7}, {6,121,2}, {6,125,1}, {6,125,6}, {6,127,3}, {6,158,16}, {6,174,4},
+		{22,3,3}, {22,7,16}, {22,23,9}, {23,3,3}, {23,7,16}, {23,23,9}, {26,3,3},
+		{26,7,16}, {26,23,9}, {29,3,3}, {29,7,16}, {29,23,9},
+	};
+	static const struct ua_classic_span realverb_init[] = {
+		{6,9,4}, {6,16,16}, {6,32,16}, {6,48,16}, {6,64,15}, {6,155,13}, {6,171,2},
+		{6,174,3}, {6,193,2}, {6,200,4}, {6,237,4}, {6,244,16}, {6,260,16}, {6,276,16},
+		{6,292,15}, {6,307,16}, {6,323,16}, {6,339,16}, {6,355,16}, {6,371,16},
+		{6,387,16}, {6,403,11}, {6,415,1}, {6,423,2}, {6,428,1}, {14,3,3}, {14,7,16},
+		{14,23,11}, {15,3,3}, {15,7,16}, {15,23,11}, {18,3,3}, {18,7,16}, {18,23,11},
+		{21,3,3}, {21,7,16}, {21,23,11}, {31,3,3}, {31,7,9}, {32,3,3}, {32,7,9},
+		{34,3,3}, {34,7,9},
+	};
+	static const struct ua_classic_span realverb_live[] = {
+		{6,16,1}, {6,16,16}, {6,32,15}, {6,32,16}, {6,47,16}, {6,48,16}, {6,63,16},
+		{6,64,15}, {6,155,13}, {6,167,1}, {6,244,1}, {6,244,16}, {6,260,16},
+		{6,276,16}, {6,292,16}, {6,308,16}, {6,324,16}, {6,340,16}, {6,356,16},
+		{6,372,16}, {6,388,16}, {6,404,9}, {6,405,8}, {6,415,1}, {18,3,3}, {18,7,16},
+		{18,23,11}, {21,3,3}, {21,7,16}, {21,23,11},
+	};
 	static const struct ua_classic_span maag_init[] = {
 		{7,3,3}, {7,7,1}, {8,3,1}, {11,3,3}, {11,7,16}, {11,23,4},
 	};
@@ -441,6 +473,12 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		case 2222:
 			ALLOW(moogxl_init);
 			return false;
+		case 2064:
+			ALLOW(cs1_init);
+			return false;
+		case 2066:
+			ALLOW(realverb_init);
+			return false;
 		case 2153:
 			ALLOW(maag_init);
 			return (row == 9 || (row >= 12 && row <= 15)) &&
@@ -510,6 +548,12 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		return false;
 	case 2222:
 		ALLOW(moogxl_live);
+		return false;
+	case 2064:
+		ALLOW(cs1_live);
+		return false;
+	case 2066:
+		ALLOW(realverb_live);
 		return false;
 	case 2153:
 		return AT(13,25,13) || AT(13,25,5) ||
@@ -1416,6 +1460,58 @@ static bool ua_moog_write(bool se, const u32 *cmd, unsigned int nw, u32 next, u3
 	       (cmd[43] == 0x40800000 && cmd[47] == ONE && !cmd[51] && !cmd[55]);
 }
 
+/* Only the Delay Mod section of CS-1. Rate/depth updates have no tags.
+ * The delay taps carry sample positions, not ordinary gain coefficients. */
+static bool ua_grid_cs1(const u32 *cmd, unsigned int nw, u32 next, u32 *advance)
+{
+	static const struct ua_classic_span mix[] = {
+		{6,105,MARK}, {6,116,4}, {6,120,1}, {6,121,1}, {6,122,MARK},
+	};
+	static const struct ua_classic_span mod[] = {
+		{6,128,1}, {6,129,1}, {6,127,1}, {6,125,1},
+	};
+
+	if (BATCH(mix, 0x40b3f300))
+		return cmd[7] == cmd[8] && !(cmd[9] & 0x7fffffff) && cmd[9] == cmd[10] &&
+		       cmd[14] == ONE && cmd[18] <= 0x40b3f300;
+	*advance = 0;
+	return BATCH(mod, 0x460ed800) && cmd[3] >= 0x4503f000 && cmd[3] < cmd[7] &&
+	       cmd[7] <= 0x460ed800 && cmd[11] <= 0x45da5000 && cmd[15] >= 0x6fd9 && cmd[15] <= 0x51eb851;
+}
+
+static bool ua_grid_realverb(const u32 *cmd, unsigned int nw, u32 next, u32 *advance)
+{
+	static const struct ua_classic_span direct[] = { {6,16,MARK}, {6,163,4}, {6,167,MARK} };
+	static const struct ua_classic_span early[] = { {6,16,MARK}, {6,155,4}, {6,167,MARK} };
+	static const struct ua_classic_span late[] = { {6,16,MARK}, {6,159,4}, {6,167,MARK} };
+	static const struct ua_classic_span diffuse[] = {
+		{6,244,MARK}, {6,405,8}, {6,415,MARK},
+		{6,16,SECOND_MARK}, {6,47,32}, {6,167,SECOND_MARK},
+	};
+	static const struct ua_classic_span eq[] = { {6,16,MARK}, {6,17,30}, {6,167,MARK} };
+	unsigned int i;
+
+	if (nw == 45) {
+		/* Direct, early and late levels always move in one transaction. */
+		*advance = 9;
+		return ua_classic_batch(cmd, 15, direct, ARRAY_SIZE(direct), ONE, next) &&
+		       !cmd[8] && !cmd[9] && cmd[7] == cmd[10] &&
+		       ua_classic_batch(cmd + 15, 15, early, ARRAY_SIZE(early), 0x3e800000, next + 1) &&
+		       ua_classic_batch(cmd + 30, 15, late, ARRAY_SIZE(late), 0x3f3504f3, next + 2);
+	}
+	if (BATCH(diffuse, ONE)) {
+		*advance = 6;
+		return true;
+	}
+	if (!BATCH(eq, 0x4185a996))
+		return false;
+	for (i = 0; i < 30; i++)
+		if (i != 14 && i != 15 && i != 18 && i != 19 &&
+		    (cmd[7 + i] & 0x7fffffff) > 0x40000000)
+			return false;
+	return true;
+}
+
 /* One native edit. The service validates full pre/post observations.
  * Most banks reserve two additional sequence numbers. Raw uses its
  * own counters, six per distortion edit and nine per gain edit.
@@ -1441,6 +1537,10 @@ static bool ua_classic_write(const struct ua_mkii_classic *p, const u32 *cmd,
 	case 2222:
 		*advance = 0;
 		return ua_moogxl_write(cmd, nw);
+	case 2064:
+		return ua_grid_cs1(cmd, nw, next, advance);
+	case 2066:
+		return ua_grid_realverb(cmd, nw, next, advance);
 	case 2153:
 	case 2076:
 	case 2077:

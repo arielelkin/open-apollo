@@ -47,6 +47,12 @@ PROFILES = {
     "eqp": Profile(10, 2067,
                    "8e4306269eeda9c1c50a93bc07a8d816a884c0ef1db4b84d928119af57e79f9c",
                    "2c678a4717a34e61297f31d469cad5dd64b9e0a3a249f7b75b845b26531eced7"),
+    "cs1": Profile(28, 2064,
+                   "da2585fd057ca426a799b5a2effd7be3c5d4caa58308dccdf05da334ea382022",
+                   "aa8ab4aec39b9bb4dd076f38af788c27d9099004eeb21d67063357fd0141f7cc"),
+    "realverb": Profile(37, 2066,
+                        "882730ccd85af7cf0c4507a263c8440968c0839043dba18030f1734b61576f5f",
+                        "c8fda413f3836c2abae18470589ddfdc546d0d5fedec94a241432559131401e4"),
     "maag": Profile(21, 2153,
                     "581ea715322294d6bed667018e9cf3079e68c1c51eddf6e1777d30a8b2bf9e18",
                     "c53a8ab10deededdb836bc71737f69e48e3abbaa01e72b655fd3a6cd2efb2374"),
@@ -92,7 +98,7 @@ PROFILES = {
 # fixed cold-session insert on older installations.
 NEVE88 = frozenset(("neve88legacy", "neve88"))
 GRID = frozenset(("maag", "helios", "pultecpro", "ua610b", "inflator", "envolution", "raw", "subsynth",
-                  "moog", "moogse", "moogxl"))
+                  "moog", "moogse", "moogxl", "cs1", "realverb"))
 LIVE_ONLY = NEVE88 | GRID
 
 

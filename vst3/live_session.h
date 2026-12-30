@@ -91,11 +91,11 @@ class LiveSession : private DesktopBridge {
         }
         if (phase == LiveSlot::play) {
             if (begin) {
-                // Include the full 250 ms BX 20 predelay before interpreting
+                // Include the full 250 ms quiet margin before interpreting
                 // digital silence as a stopped host. Never advance an echo
                 // to compensate for a missing host callback.
                 route.emplace(slot.lag, pair || !slot.title->spring,
-                              slot.title->spring ? rate / 4 : 0u);
+                              slot.title->hasTail() ? rate / 4 : 0u);
                 control = ControlPort(slot.edits, *slot.title);
                 slot.client->controls.enabled.store(1);
                 auto loading = Admission::loading;
@@ -141,16 +141,16 @@ class LiveSession : private DesktopBridge {
         if (!control.outstanding() || !broker.peerBusy(lane))
             wet.waiting += quantum;
         const bool settled = wet.observe(in, pair ? &rightIn : nullptr);
-        if (!control.outstanding() && (slot.title->spring ? settled : !wet.skip)) {
+        if (!control.outstanding() && (slot.title->hasTail() ? settled : !wet.skip)) {
             route.reset();
             control = ControlPort();
             previous = LiveSlot::idle;
             slot.complete(phase, phase == LiveSlot::quiet ? LiveSlot::settled : LiveSlot::drained);
         } else if (wet.waiting >= WetReturn::limit) {
             // A non-decaying return alone doesn't implicate peer commands.
-            // Stop producing audio on this pair. Keep the DSP and its
+            // Stop producing audio. Keep the DSP and its
             // strips leased until stopped cleanup rather than reusing it.
-            if (pair && slot.title->spring && !control.outstanding())
+            if (slot.title->holdTail() && !control.outstanding())
                 slot.complete(phase, LiveSlot::held);
             else
                 fail();

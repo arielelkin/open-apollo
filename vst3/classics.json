@@ -430,5 +430,33 @@
       "output", "mix", "sensitivity", "envelope", "attack", "release", "destination", "higha",
       "wavea", "highb", "waveb", "amount", "balance", "width"
     ]
+  },
+  "cs1": {
+    "title": "UAD CS-1",
+    "id": 2064,
+    "code": 28,
+    "category": "Delay",
+    "live_only": true,
+    "ordinals": [37, 41, 32, 33],
+    "maxima": [32768, 32768, 32768, 32768],
+    "defaults": [20480, 20480, 15506, 3276],
+    "strides": [4096, 4096, 8192, 4096],
+    "labels": ["DM W/D Mix", "DM Output", "DM Rate", "DM Depth"],
+    "steps": [[], [], [], []],
+    "ids": ["mix", "output", "rate", "depth"]
+  },
+  "realverb": {
+    "title": "UAD RealVerb-Pro",
+    "id": 2066,
+    "code": 37,
+    "category": "Reverb",
+    "live_only": true,
+    "ordinals": [27, 28, 21, 11, 13],
+    "maxima": [32768, 32768, 32768, 32768, 32768],
+    "defaults": [3332, 0, 32768, 32768, 32768],
+    "strides": [4096, 4096, 1024, 4096, 4096],
+    "labels": ["Wet/Dry Mix", "Distance", "Diffusion", "LF Gain", "HF Gain"],
+    "steps": [[], [], [], [], []],
+    "ids": ["mix", "distance", "diffusion", "low", "high"]
   }
 }
