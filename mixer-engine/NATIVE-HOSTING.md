@@ -363,6 +363,7 @@ case "$key" in
   la2a|gray|silver|la2) compiler=compile_classic ;;
   1176se|reva|ae|reve) compiler=compile_fet ;;
   bx20) compiler=compile_bx20 ;;
+  eqp) compiler=compile_eqp ;;
 esac
 python3 -B "mixer-engine/tools/$compiler.py" "${inputs[@]}" --plan "$WORK/$key"
 )
@@ -380,6 +381,13 @@ driver check board authorization at cold start.
 Rev E (`reve`) builds for offline rehearsal only. Its control compiler
 requires the full nine-word readback. A previous x4 load failed
 readback. The outcome on the Twin is unknown.
+
+Pultec EQP-1A Legacy (`eqp`) also builds offline only. LF Boost, Low
+Freq and HF Boost change one shared set of 16 coefficients. The compiler
+checks all 4,356 combinations against the user's mapper and replays
+mixed changes and restoration. The other seven settings stay at their
+startup values, including the 4 kHz high boost frequency. The desktop
+service has no EQP profile. A hardware wet return remains unverified.
 
 Follow the [additional VST3 staging instructions](../vst3/README.md#additional-mono-inserts)
 to build the matching desktop worker and DAW module.

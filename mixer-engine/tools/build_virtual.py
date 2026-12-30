@@ -25,6 +25,7 @@ import native_carrier as carrier
 # Original Windows inputs for UAD 12.0.0.602. Family IDs do not identify
 # individual variants. The class contract supplies title, ID and controls.
 DLLS = {
+    "eqp": "66f80bb7a4bbd6a5e0aab3b746b68db69c69503f96b4dbeebaf8af3f973d2cb9",
     "la2a": "7de7eceb327910d303a7e96ae5516a6f711a307c92334d8efc8980524a5b5418",
     "gray": "c9882026773cce3fe7955024cf09a8120430ba5cd277919f9b6ef5bffa6809a3",
     "silver": "7ced89e5821d35c86d8e75e5b5ca7f18e702f5708920ab077efa3b1f98cd5157",

@@ -34,7 +34,7 @@ static unsigned spacing(unsigned i) {
     const std::string_view title(OA_KEY);
     if (title == "ae" || title == "reva" || title == "reve")
         return i < 2 ? 1024 : 8192;
-    return title == "bx20" && (i == 1 || i == 2) ? 1024 : 64;
+    return title == "eqp" || (title == "bx20" && (i == 1 || i == 2)) ? 1024 : 64;
 }
 
 int main(int argc, char** argv) {
@@ -45,10 +45,20 @@ int main(int argc, char** argv) {
     check(bool(module));
     const auto& factory = module->getFactory();
     const VST3::UID effect(0x7DF193AA, 0xD8694D4B, 0x80DFBC46, 0x27175500 | classCode);
+    const VST3::UID controllerClass(0xAB3D4CAE, 0x6E834738, 0xB71C04A0, 0xB0F42200 | classCode);
+    if (std::string_view(OA_KEY) == "eqp") {
+        const auto info = factory.classInfos();
+        const auto found = std::find_if(info.begin(), info.end(),
+                                        [&](const auto& entry) { return entry.ID() == effect; });
+        check(found != info.end());
+        check(found->name() == "Open Apollo Pultec EQP-1A Legacy");
+        check(found->subCategoriesString() == "Fx|EQ|Mono");
+    }
     auto component = factory.createInstance<IComponent>(effect);
     check(component && component->initialize(nullptr) == kResultOk);
     TUID cid;
     check(component->getControllerClassId(cid) == kResultOk);
+    check(VST3::UID(cid) == controllerClass);
     auto controller = factory.createInstance<IEditController>(cid);
     check(controller && controller->initialize(nullptr) == kResultOk);
     check(!controller->createView(ViewType::kEditor));
@@ -61,6 +71,7 @@ int main(int argc, char** argv) {
             continue;
         const auto k = info.id - 5;
         check((info.flags & ParameterInfo::kCanAutomate) != 0);
+        check(std::u16string_view(info.title) == knobs[k].label);
         check(info.stepCount == (knobs[k].steps[0] ? int32(maxima[k]) : 0));
         check(info.defaultNormalizedValue == double(initialPositions[k]) / maxima[k]);
         check(controller->getParamNormalized(info.id) == info.defaultNormalizedValue);
@@ -215,10 +226,17 @@ int main(int argc, char** argv) {
     for (unsigned i = 0; i < knobCount; ++i) {
         int32 index;
         auto* queue = edits.addParameterData(5 + i, index);
-        // A request just below the first nonzero cell must snap up.
-        changed[i] = maxima[i] == 32768 ? spacing(i) : maxima[i];
-        const auto requested = maxima[i] == 32768 ? changed[i] - 3 : maxima[i];
-        check(queue && queue->addPoint(quantum, double(requested) / maxima[i], index) == kResultOk);
+        double requested;
+        if (maxima[i] == 32768) {
+            // A request just below the first nonzero cell must snap up.
+            changed[i] = spacing(i);
+            requested = double(changed[i] - 3) / maxima[i];
+        } else {
+            // Test a point inside a discrete bin whose value differs from the factory setting.
+            changed[i] = maxima[i] == initialPositions[i] ? maxima[i] - 1 : maxima[i];
+            requested = (changed[i] + .25) / (maxima[i] + 1);
+        }
+        check(queue && queue->addPoint(quantum, requested, index) == kResultOk);
     }
     process(&edits);
     sent(initialPositions);

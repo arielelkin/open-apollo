@@ -88,5 +88,15 @@
     "defaults": [0, 16384, 16384, 0, 16384],
     "labels": ["Low Cut", "Bass", "Treble", "Predelay", "Decay 1"],
     "steps": [["Off", "80 Hz"], [], [], [], []]
+  },
+  "eqp": {
+    "title": "UAD Pultec EQP-1A Legacy",
+    "id": 2067,
+    "code": 10,
+    "ordinals": [0, 2, 4],
+    "maxima": [32768, 3, 32768],
+    "defaults": [0, 3, 0],
+    "labels": ["LF Boost", "Low Freq", "HF Boost"],
+    "steps": [[], ["20 Hz", "30 Hz", "60 Hz", "100 Hz"], []]
   }
 }

@@ -18,6 +18,7 @@ using Positions = std::array<uint32_t, 5>;
 #define OA_ENV "OPEN_APOLLO_1176"
 #define OA_NAME "Open Apollo 1176LN"
 constexpr uint32_t classCode = 0;
+constexpr char effectCategory[] = "Fx|Dynamics|Mono";
 constexpr bool reverb = false;
 constexpr size_t knobCount = 5;
 constexpr Positions strides{64, 64, 64, 64, 1};

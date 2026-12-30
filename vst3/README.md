@@ -343,7 +343,8 @@ has the graphical editor and is the only title with a physically verified
 live Twin desktop session. The additional desktop profiles await hardware
 qualification. Rev E is available for offline rehearsal only, with strict
 nine-word control readback. A prior x4 startup readback failure remains
-unresolved, so the Twin service excludes this title.
+unresolved, so the Twin service excludes this title. The Pultec EQP-1A
+Legacy class is available for offline development and testing only.
 
 | Class key | Effect | Hardware controls and positions |
 |---|---|---|
@@ -354,6 +355,7 @@ unresolved, so the Twin service excludes this title.
 | `reva`, `ae` | 1176 Rev A and 1176AE | Input and Output at 33 positions each, Attack and Release at five each, plus 11 Ratio settings |
 | `reve` | 1176LN Rev E | Offline grid of 33 Input and Output positions each, five Attack and Release positions each, and 11 Ratio settings |
 | `bx20` | AKG BX 20 | Low Cut (Off or 80 Hz), Bass and Treble at 33 positions each, Predelay and Decay 1 at 513 each |
+| `eqp` | Pultec EQP-1A Legacy | Offline LF Boost and HF Boost at 33 positions each, with Low Freq at 20, 30, 60 or 100 Hz |
 
 These classes share Send, Return, Mix and aligned Bypass. They have no
 gain-reduction meter. One selected title can own Virtual 1 per cold

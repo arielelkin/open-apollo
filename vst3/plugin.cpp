@@ -398,7 +398,7 @@ public:
 
 BEGIN_FACTORY_DEF("Open Apollo", "https://github.com/rolotrealanis98/open-apollo", "")
 DEF_CLASS2(INLINE_UID_FROM_FUID(oa::effectId), Steinberg::PClassInfo::kManyInstances,
-           kVstAudioEffectClass, OA_NAME, 0, oa::reverb ? "Fx|Reverb|Mono" : "Fx|Dynamics|Mono",
+           kVstAudioEffectClass, OA_NAME, 0, oa::effectCategory,
            "0.4.0", kVstVersionString, oa::Processor::make)
 DEF_CLASS2(INLINE_UID_FROM_FUID(oa::controllerId), Steinberg::PClassInfo::kManyInstances,
            kVstComponentControllerClass, OA_NAME " Controller", 0, "",
