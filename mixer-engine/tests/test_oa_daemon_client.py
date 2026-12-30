@@ -224,6 +224,52 @@ def test_watch_subscribes_to_every_path_and_prints_pushes(client, capsys):
     assert '"path":"/x"' in out and '"path":"/y"' in out
 
 
+def test_watch_json_preserves_initial_values_and_changes(client, capsys):
+    events = [{"path": "/x", "data": None}, {"path": "/x", "data": False},
+              {"path": "/y", "data": {"name": "a\nb"}, "parameters": {"id": 3}}]
+    srv = Server(lambda cmd: events[:2] if cmd == "subscribe /x" else events[2:])
+    assert run(client, srv, "watch", "--json", "--for", ".3", "/x", "/y?recursive=1") == 0
+    assert srv.commands == ["subscribe /x", "subscribe /y?recursive=1"]
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == events
+
+
+@pytest.mark.parametrize("event", ["bad frame", {"path": "/x", "data": float("nan")},
+                                   {"path": "/x", "error": "refused"}])
+def test_watch_json_errors(client, capsys, event):
+    assert run(client, Server(lambda cmd: [event]), "watch", "--json", "--for", "1", "/x") == 1
+    out = capsys.readouterr().out
+    if isinstance(event, dict) and "error" in event:
+        assert json.loads(out) == event
+    else:
+        assert not out
+
+
+def test_watch_json_disconnect(client, capsys):
+    class EndAfterPush(Server):
+        def run(self):
+            with self.sock:
+                conn, _ = self.sock.accept()
+                with conn:
+                    while conn.recv(1) not in (b"", b"\0"):
+                        pass
+                    conn.sendall(b'{"path":"/x","data":1}\0')
+
+    assert run(client, EndAfterPush(None), "watch", "--json", "--for", "2", "/x") == 1
+    output = capsys.readouterr()
+    assert json.loads(output.out) == {"path": "/x", "data": 1}
+    assert "disconnected" in output.err
+
+
+@pytest.mark.parametrize("args", [("",), ("relative",), ("/a", "/bad path"),
+                                  ("--for", "0", "/x"), ("--for", "-1", "/x"),
+                                  ("--for", "nan", "/x"), ("--for", "inf", "/x")])
+def test_bad_json_watch_options(client, args, monkeypatch):
+    monkeypatch.setattr(client, "Conn", lambda *_: pytest.fail("unexpected connection"))
+    with pytest.raises(SystemExit) as exc:
+        client.main(["watch", "--json", *args])
+    assert exc.value.code == 2
+
+
 def test_connection_refused_exits_2(client, capsys):
     s = socket.socket()
     s.bind(("127.0.0.1", 0))

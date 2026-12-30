@@ -72,6 +72,8 @@ class TestFx(unittest.TestCase):
                     self.fx.poll()
                     self.fx.advance()
                     self.endpoint.poll(True)
+                    if result == "unknown" and self.endpoint.watchers:
+                        self.endpoint.close()
                     try:
                         op, seq, value = self.fx.packet.unpack(self.peer.recv(16))
                     except BlockingIOError:
@@ -79,9 +81,15 @@ class TestFx(unittest.TestCase):
                         continue
                     self.calls.append((op, seq, value))
                     reply = self.fx.confirmed + (value & 65535) if op == 6 else 0
+                    if op == 7:
+                        reply = self.fx.confirmed + 32768
                     self.peer.send(self.fx.packet.pack(0x80000000 | op, seq, reply))
                 out, err = proc.communicate()
                 self.assertEqual(proc.returncode, int(result not in ("confirmed", "status", "unchanged", "updated")), err)
+                if args[0] == "watch":
+                    frames = [json.loads(line) for line in out.splitlines()]
+                    self.assertEqual(frames[-1]["result"], result)
+                    return frames
                 answer = json.loads(out)
                 self.assertEqual(answer["result"], result)
                 return answer
@@ -89,11 +97,18 @@ class TestFx(unittest.TestCase):
         run("load", "1", "mode-rec", result="invalid")
         initial = run("list", result="status")
         self.assertEqual(initial["inputs"][0]["mode"], "mon")
+        specs = initial["capabilities"]
+        self.assertEqual(specs["1176"]["parameters"]["release"]["substitutions"], {"21824": 21823})
+        self.assertEqual(specs["1176"]["parameters"]["ratio"]["labels"][-1], "ALL")
+        self.assertEqual(specs["neve88"]["parameters"]["lf"]["step"], 256)
+        self.assertEqual(specs["neve88"]["meters"], [])
+        self.assertEqual(run("watch", "--for", ".05", result="status"), [initial])
         self.assertFalse(self.calls)
         self.assertIn("1176-mon", [c["id"] for c in initial["inputs"][0]["choices"]])
         loaded = run("--expect", initial["revision"], "load", "1", "1176-mon")
         self.assertEqual(loaded["inputs"][0]["active"], "1176-mon")
-        run("set", "1", "1176-mon", "output", "16385", result="declined")
+        invalid = run("set", "1", "1176-mon", "output", "16385", result="declined")
+        self.assertIn("parameter", invalid["message"])
         edited = run("set", "1", "1176-mon", "output", "16384")
         self.assertEqual(edited["inputs"][0]["editor"]["positions"]["output"], 16384)
         run("clear", "1", "1176-rec", result="declined")
@@ -131,6 +146,108 @@ class TestFx(unittest.TestCase):
         self.assertEqual(self.calls[-5:], [(5, 12, 1 << 16 | 20), (4, 13, 1 << 16 | 14),
                                            (5, 14, 1 << 16 | 14), (4, 15, 1 << 16 | 13),
                                            (5, 16, 1 << 16 | 13)])
+
+        run("clear", "1", "1176-mon")
+        run("load", "1", "1176-mon")
+        frames = run("watch", "--meters", "--for", ".12", result="status")
+        self.assertEqual(frames[0]["meters"], [None, None])
+        self.assertEqual(frames[1]["meters"][0]["gain_reduction"], .5)
+        self.assertEqual(frames[1]["meters"][0]["unit"], "needle_travel")
+        self.assertEqual(frames[0]["revision"], frames[1]["revision"])
+        frames = run("watch", result="unknown")
+        self.assertEqual([frame["result"] for frame in frames], ["status", "unknown"])
+        self.assertIn("message", frames[-1])
+
+    def subscribe(self, meters=False):
+        client = self.connect()
+        client.recv(8192)
+        client.send(b"watch meters" if meters else b"watch")
+        self.endpoint.poll(True)
+        initial = json.loads(client.recv(8192))
+        client.send(b"ack")
+        self.endpoint.poll(True)
+        return client, initial
+
+    def test_watch_coalesces_gui_changes_without_blocking_writes_and_ends_on_disconnect(self):
+        slow, initial = self.subscribe()
+        self.assertNotIn("meters", initial)
+        self.fx.request("input-fx 0 mode-rec")
+        self.endpoint.poll(True)
+        self.assertEqual(json.loads(slow.recv(8192))["inputs"][0]["mode"], "rec")
+        self.fx.request("input-fx 0 mode-mon")
+        self.endpoint.poll(True)
+        writer = self.request("load 1 1176-mon")
+        self.confirm(4, 14)
+        final = json.loads(writer.recv(8192))
+        slow.send(b"ack")
+        self.endpoint.poll(True)
+        self.assertEqual(json.loads(slow.recv(8192)), dict(final, result="status"))
+        slow.send(b"ack")
+        self.endpoint.poll(True)
+        self.assertIsNone(self.fx.pending)
+        self.endpoint.poll(False)
+        self.assertEqual(json.loads(slow.recv(8192))["result"], "unknown")
+        self.assertEqual(slow.recv(1), b"")
+        self.assertFalse(self.endpoint.watchers)
+
+    def test_new_watch_receives_snapshot_while_dsp_meter_read_is_outstanding(self):
+        self.compressor()
+        self.fx.watch_meter()
+        self.assertEqual(self.fx.pending[0], 7)
+        _, plain = self.subscribe()
+        _, metered = self.subscribe(meters=True)
+        self.assertEqual(plain["revision"], metered["revision"])
+        self.assertEqual(metered["meters"], [None, None])
+        self.assertEqual(self.fx.pending[0], 7)
+
+    def test_watch_shares_meter_with_gui_preserves_revision_and_yields_to_writer(self):
+        self.compressor()
+        plain, _ = self.subscribe()
+        with patch.object(oa_fx.time, "monotonic", return_value=100.) as clock:
+            stream, initial = self.subscribe(meters=True)
+            self.confirm(7, 14 << 20, self.fx.confirmed + 65536)
+            frame = json.loads(stream.recv(8192))
+            self.assertEqual(frame["revision"], initial["revision"])
+            self.assertEqual(frame["meters"][0]["gain_reduction"], 1.)
+            self.assertIsNone(frame["meters"][1])
+            plain.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                plain.recv(8192)
+            stream.send(b"ack")
+            self.fx.request("input-control 0 1 meter")
+            self.endpoint.poll(True)
+            self.assertIsNone(self.fx.pending)
+            clock.return_value += .21
+            self.fx.request("input-control 0 1 meter")
+            self.confirm(7, 14 << 20, self.fx.confirmed)
+            self.assertEqual(json.loads(stream.recv(8192))["meters"][0]["gain_reduction"], 0.)
+            self.assertIsNone(self.fx.pending)
+            clock.return_value += .76
+            self.endpoint.poll(True)
+            self.assertIsNone(self.fx.pending)  # stalled subscriber
+            stream.send(b"ack")
+            self.endpoint.poll(True)
+            expired = json.loads(stream.recv(8192))
+            self.assertEqual(expired["meters"], [None, None])
+            self.assertEqual(expired["revision"], initial["revision"])
+            writer = self.request("set 1 1176-mon output 16448")
+            self.confirm(7, 14 << 20, 1)
+            self.confirm(6, 14 << 20 | 1 << 16 | 16448)
+            self.assertEqual(json.loads(writer.recv(8192))["result"], "confirmed")
+            stream.close()
+            clock.return_value += 1
+            self.endpoint.poll(True)
+            self.assertIsNone(self.fx.pending)
+
+    def test_meter_skips_bypassed_and_eq_slots(self):
+        self.compressor()
+        self.fx.request("input-fx 0 bypass")
+        self.confirm(5, 14)
+        self.fx.request("input-fx 1 neve88-rec")
+        self.confirm(4, 1 << 16 | 19)
+        _, initial = self.subscribe(meters=True)
+        self.assertEqual(initial["meters"], [None, None])
+        self.assertIsNone(self.fx.pending)
 
     def test_competing_gui_edit_and_unconfirmed_receipt(self):
         client = self.connect()

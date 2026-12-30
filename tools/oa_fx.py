@@ -3,6 +3,7 @@
 
 from contextlib import contextmanager, suppress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -20,6 +21,28 @@ EQ = ("lf", "lmf", "hmf", "hf", "eq")
 
 def parameters(key):
     return PARAMS if key.startswith("1176-") else EQ
+
+
+def capabilities(fx):
+    """Describe installed titles even before a slot has been loaded."""
+    titles = {}
+    for key in fx.keys:
+        title, mode = key.split("-")
+        info = titles.setdefault(title, dict(modes=[], parameters={}, meters=[]))
+        info["modes"].append(mode)
+        if not fx.editable or info["parameters"]:
+            continue
+        compressor = title == "1176"
+        controls = info["parameters"]
+        for name in parameters(key)[:4]:
+            controls[name] = dict(unit="position", min=0, max=32768, step=64 if compressor else 256)
+        if compressor:
+            controls["release"]["substitutions"] = {"21824": 21823}
+            controls["ratio"] = dict(unit="index", labels=["4", "8", "12", "20", "ALL"])
+            info["meters"].append("gain_reduction")
+        else:
+            controls["eq"] = dict(unit="index", labels=["OUT", "IN"])
+    return titles
 
 
 def same_user(peer):
@@ -66,27 +89,61 @@ def serve(directory, fx):
                 path.unlink()
 
 
+class Watcher:
+    """Only one unacknowledged snapshot. Coalesce changes for slow readers."""
+
+    def __init__(self, meters):
+        self.meters = meters
+        self.last = None
+        self.waiting = False
+
+    def publish(self, peer, state, meters):
+        try:
+            packet = peer.recv(4)
+        except BlockingIOError:
+            if self.waiting:
+                return False
+        else:
+            if not self.waiting or packet != b"ack":
+                raise OSError("closed or invalid FX subscription")
+            self.waiting = False
+        if self.meters:
+            state = dict(state, meters=meters)
+        if state != self.last:
+            send(peer, state, "status")
+            self.waiting = True
+            self.last = state
+        return self.meters
+
+
 class Endpoint:
-    """One snapshot and at most one guarded command per connection."""
+    """One guarded command or a read-only subscription per connection."""
 
     def __init__(self, listener, fx):
         self.listener = listener
         self.fx = fx
         self.reader = self.writer = None
         self.previous = None
+        self.watchers = {}
+        self.capabilities = capabilities(fx)
 
     def close(self):
-        for peer in (self.reader, self.writer):
+        for peer in (self.reader, self.writer, *self.watchers):
             if peer:
                 peer.close()
 
     def snapshot(self, online):
         fx = self.fx
         slots = [fx.slot(i, online) for i in range(2)]
-        for slot in slots:
+        self.meters = [None, None]
+        for index, slot in enumerate(slots):
             if "editor" in slot:
                 editor = slot["editor"]
-                del editor["needle"], editor["sample"]
+                needle = editor.pop("needle")
+                sample = editor.pop("sample")
+                if needle is not None:
+                    self.meters[index] = dict(gain_reduction=needle / 65536, unit="needle_travel",
+                                              sample=sample, expires_monotonic=fx.expires[index])
                 editor["positions"] = dict(zip(parameters(slot["active"]), editor["positions"]))
         # A fresh session, even with identical slots, starts with a new token.
         # Meter traffic alone must not invalidate an edit.
@@ -94,11 +151,32 @@ class Endpoint:
         if identity != self.previous:
             self.previous = identity
             self.revision = secrets.token_hex(12)
-        return dict(revision=self.revision, inputs=slots)
+        return dict(revision=self.revision, inputs=slots, capabilities=self.capabilities)
 
     def poll(self, active):
         fx = self.fx
         online = active and fx.peer.fileno() >= 0
+        self.commands(online)
+        if not self.watchers:
+            return
+        online = online and fx.peer.fileno() >= 0
+        state = self.snapshot(online)
+        demand = False
+        for peer, watcher in list(self.watchers.items()):
+            try:
+                if online:
+                    demand |= watcher.publish(peer, state, self.meters)
+                    continue
+                send(peer, state, "unknown")
+            except OSError:
+                pass
+            peer.close()
+            del self.watchers[peer]
+        if demand and not self.reader and not self.writer:
+            fx.watch_meter()
+
+    def commands(self, online):
+        fx = self.fx
         state = self.snapshot(online)
         if self.writer and (not online or fx.receipt[0] == self.ticket):
             peer, self.writer = self.writer, None
@@ -116,11 +194,12 @@ class Endpoint:
                 return
             if time.monotonic() >= self.deadline:
                 raise OSError("expired FX request")
-            # A visible compressor polls at 5 Hz. Let a passive read finish
-            # before taking the command, then check the original offer again.
-            if fx.pending and fx.pending[0] == 7 and not fx.queued:
-                return
             try:
+                # Defer edits until the passive meter read completes. A watch
+                # can start immediately, including during DAW activation.
+                if fx.pending and fx.pending[0] == 7 and not fx.queued:
+                    if self.reader.recv(128, socket.MSG_PEEK) not in (b"", b"watch", b"watch meters"):
+                        return
                 packet, _, flags, _ = self.reader.recvmsg(128)
             except BlockingIOError:
                 return
@@ -134,7 +213,14 @@ class Endpoint:
                 pass
             else:
                 raise OSError("closed or pipelined FX request")
-            result = self.dispatch(packet.decode("ascii"), state) if online else "unknown"
+            if online and packet in (b"watch", b"watch meters"):
+                if len(self.watchers) < 16:
+                    self.watchers[self.reader] = Watcher(packet == b"watch meters")
+                    self.reader = None
+                    return
+                result = "busy"
+            else:
+                result = self.dispatch(packet.decode("ascii"), state) if online else "unknown"
             if result is None:
                 self.writer, self.reader = self.reader, None
                 self.ticket = fx.sequence
@@ -196,6 +282,9 @@ def arguments(sub):
     fx.add_argument("--expect", metavar="REVISION", help="require the revision from a previous status")
     verbs = fx.add_subparsers(dest="operation", required=True)
     verbs.add_parser("status", aliases=["list"], help="list installed effects and confirmed controls")
+    watch = verbs.add_parser("watch", help="stream initial state and changes (JSON Lines with --json)")
+    watch.add_argument("--meters", action="store_true", help="include live 1176 gain reduction")
+    watch.add_argument("--for", dest="duration", type=float, metavar="SECONDS", help="stop after this long")
     for verb, help_text in (("load", "load an effect in an empty slot"),
                             ("clear", "remove the named effect"),
                             ("bypass", "release the effect and retain its settings"),
@@ -218,8 +307,22 @@ def arguments(sub):
 
 def report(args, state):
     result = state["result"]
+    hints = {
+        "busy": "Wait for pending edits to finish or close an unused subscription.",
+        "invalid": "Use installed effect IDs and parameters from fx --json status.",
+        "stale": "Read fx --json status again and review the changed inputs before editing.",
+        "declined": "Check the active ID, mode, bypass, input reasons and supported parameter positions.",
+        "unavailable": "Check that the local Console session has physical input effects enabled.",
+        "unknown": "FX state unknown. Check the session before continuing. Do not retry automatically.",
+        "partial": "FX change incomplete. Check the current effect and settings before recording.",
+    }
+    if result in hints:
+        # A lost write receipt retains the original minimal unknown result.
+        if "inputs" in state or args.operation == "watch" or result == "unavailable":
+            state["message"] = hints[result]
+        print(hints[result], file=sys.stderr)
     if args.json:
-        print(json.dumps(state, separators=(",", ":")))
+        print(json.dumps(state, separators=(",", ":")), flush=True)
     else:
         print("FX", result, state.get("revision", ""))
         for channel, slot in enumerate(state.get("inputs", []), 1):
@@ -236,19 +339,46 @@ def report(args, state):
             if name not in ("unknown", "pending") and "editor" in slot:
                 editor = slot["editor"]
                 print(" ", *(f"{k}={v}" for k, v in editor["positions"].items()), editor["reason"] or "")
+            if "meters" in state:
+                meter = state["meters"][channel - 1]
+                print("  GR needle", f"{meter['gain_reduction']:.1%}" if meter else "unavailable")
         if result == "status":
             print("Installed", " ".join(c["id"] for c in state["inputs"][0]["choices"]))
-    if result == "unknown":
-        print("FX result unknown. Check Console. Do not retry.", file=sys.stderr)
-    if result == "partial":
-        print("FX change incomplete. Check the current effect and settings before recording.", file=sys.stderr)
+        sys.stdout.flush()
     return 0 if result in ("status", "confirmed", "updated", "unchanged") else 1
+
+
+def watch(peer, args):
+    peer.sendall(b"watch meters" if args.meters else b"watch")
+    state = json.loads(peer.recv(8192))
+    deadline = None if args.duration is None else time.monotonic() + args.duration
+    while True:
+        for i, meter in enumerate(state.get("meters", [])):
+            if meter and time.monotonic() >= meter["expires_monotonic"]:
+                state["meters"][i] = None
+        if report(args, state):
+            return 1
+        peer.sendall(b"ack")
+        while True:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                return 0
+            # Bound each system wait even for very long subscriptions.
+            peer.settimeout(None if remaining is None else min(remaining, 86400))
+            try:
+                state = json.loads(peer.recv(8192))
+                break
+            except socket.timeout:
+                continue
 
 
 def run(parser, args):
     if args.host != "127.0.0.1" or args.port is not None:
         parser.error("fx only uses the current local Console, without a daemon port")
-    write = args.operation not in ("status", "list")
+    watching = args.operation == "watch"
+    if watching and args.duration is not None and (not math.isfinite(args.duration) or args.duration <= 0):
+        parser.error("--for requires a positive finite duration")
+    write = args.operation not in ("status", "list", "watch")
     if args.expect is not None and (not write or not re.fullmatch(r"[a-f0-9]{24}", args.expect)):
         parser.error("--expect requires a revision from status and a write command")
     effect_id = r"[a-z0-9]{1,24}-(?:mon|rec)"
@@ -274,6 +404,12 @@ def run(parser, args):
             state = json.loads(peer.recv(8192))
             if state["result"] not in ("status", "unknown"):
                 raise ValueError("missing Console FX snapshot")
+            if state["result"] == "status" and watching:
+                attempted = True
+                try:
+                    return watch(peer, args)
+                except KeyboardInterrupt:
+                    return 0
             if state["result"] == "status" and write:
                 command = f"{args.expect or state['revision']} {args.operation} {args.channel} {args.effect}"
                 if args.operation == "set":

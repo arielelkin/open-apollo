@@ -22,7 +22,7 @@
     oa-daemon-client.py desktop DIR        publish stereo input and output in Sound Settings
     oa-daemon-client.py set PATH VALUE     set a control, print the echo
     oa-daemon-client.py get PATH           print the value at PATH
-    oa-daemon-client.py watch [--for SECONDS] PATH...   subscribe, print pushes
+    oa-daemon-client.py watch [--json] [--for SECONDS] PATH...   subscribe, print pushes
 
 Examples:
     oa-daemon-client.py set /devices/0/inputs/0/FaderLevel/value -6
@@ -149,7 +149,22 @@ def cmd_watch(conn: Conn, args) -> int:
     t0 = time.monotonic()
     try:
         for msg in conn.messages(None, args.duration):
-            print(f"{time.monotonic() - t0:8.3f} {show(msg)}", flush=True)
+            if not args.json:
+                print(f"{time.monotonic() - t0:8.3f} {show(msg)}", flush=True)
+                continue
+            if not isinstance(msg, dict):
+                print("Expected a mixer event object", file=sys.stderr)
+                return 1
+            try:
+                print(json.dumps(msg, separators=(",", ":"), allow_nan=False), flush=True)
+            except ValueError:
+                print("Invalid JSON in mixer event", file=sys.stderr)
+                return 1
+            if "error" in msg:
+                return 1
+        if args.json and conn.eof:
+            print("Mixer disconnected", file=sys.stderr)
+            return 1
     except KeyboardInterrupt:
         pass
     return 0
@@ -622,6 +637,8 @@ def main(argv=None) -> int:
     g.add_argument("path")
     w = sub.add_parser("watch", help="watch PATH... (Ctrl-C to stop)")
     w.add_argument("paths", nargs="+")
+    w.add_argument("--json", action="store_true",
+                   help="emit one native JSON object per line, fail on error or disconnect")
     w.add_argument("--for", dest="duration", type=float, default=None,
                    metavar="SECONDS", help="stop after this long")
     panel = sub.add_parser("panel", help="discover preamps, outputs and meter levels")
@@ -674,6 +691,12 @@ def main(argv=None) -> int:
     if args.verb in ("get", "set") and (
             not args.path or "?" in args.path or any(c.isspace() for c in args.path)):
         p.error("expected a single control path without query parameters")
+    if args.verb == "watch":
+        if args.duration is not None and (not math.isfinite(args.duration) or args.duration <= 0):
+            p.error("watch --for requires a finite positive duration")
+        if args.json and any(not path.startswith("/") or any(c.isspace() for c in path)
+                             for path in args.paths):
+            p.error("watch --json expects absolute paths without whitespace")
     if args.verb == "panel" and args.observer and args.host != "127.0.0.1":
         p.error("--observer expects --host 127.0.0.1")
     if args.verb == "direct" and args.input is not None:

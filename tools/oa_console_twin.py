@@ -160,6 +160,8 @@ class InputFx:
         self.source = [None, None]
         self.loaded_source = [None, None]
         self.expires = [0., 0.]
+        self.next_meter = [0., 0.]
+        self.shared_until = [0., 0.]
         self.control_issue = [(0., None)] * 2
         self.queued = None
         self.blocked = ["Waiting for panel"] * 2
@@ -247,7 +249,7 @@ class InputFx:
                          else [16384, 16384, 16384, 16384, 0])
             self.editors[index] = dict(generation=self.last_generation, positions=positions, needle=None, sample=0)
         self.control_issue[index] = (0., None)
-        self.expires[index] = 0.
+        self.expires[index] = self.next_meter[index] = self.shared_until[index] = 0.
 
     def partial(self):
         index = self.rebind.index
@@ -452,6 +454,19 @@ class InputFx:
             self.loaded_source[index] = self.source[index]
         self.send((4 if key else 5, index, key, None, None), (index << 16) | code)
 
+    def watch_meter(self):
+        """Share GUI reads and give the least recently polled strip priority."""
+        if self.pending or self.rebind or self.queued:
+            return
+        now = time.monotonic()
+        for index in sorted(range(2), key=self.next_meter.__getitem__):
+            editor = self.editors[index]
+            if (editor and not self.bypassed[index] and self.active[index].startswith("1176-")
+                    and now >= self.next_meter[index]):
+                self.request(f"input-control {index} {editor['generation']} meter")
+                self.shared_until[index] = self.next_meter[index]
+                return
+
     def control(self, action, match):
         index = int(match[1])
         editor = self.slot(index, True).get("editor")
@@ -460,8 +475,11 @@ class InputFx:
         key = self.active[index]
         ln = key.startswith("1176-")
         meter = match[3] is None
-        if meter and (self.pending or not ln):
-            return
+        if meter:
+            now = time.monotonic()
+            if self.pending or not ln or now < self.shared_until[index]:
+                return
+            self.next_meter[index] = now + .2
         if not (self.installed("live-controls") and self.installed(key.split("-")[0])):
             self.expires[index] = 0.
             if not meter:
