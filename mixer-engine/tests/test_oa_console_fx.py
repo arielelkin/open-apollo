@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Console FX commands against a fake broker and private user runtime."""
 
+import asyncio
 from contextlib import ExitStack, nullcontext
 import json
 import os
@@ -13,7 +14,10 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+from panel_fixture import running, wait
+
 ROOT = Path(__file__).resolve().parents[2]
+CONSOLE = os.environ.get("OA_TEST_UACONSOLE")
 sys.path.insert(0, str(ROOT / "tools"))
 import oa_console as console
 import oa_console_twin as twin
@@ -54,10 +58,15 @@ class TestFx(unittest.TestCase):
         self.endpoint.poll(True)
         return client
 
-    def test_packaged_commands(self):
+    def packaged_cli(self):
         cli = self.runtime / "oa-daemon-client"
         subprocess.run(["bash", "-ec", 'source "$1/scripts/oa-cli.sh"; ok() { :; }; info() { :; }; '
-                        'oa_install_cli "$2" "$1"', "test", ROOT, cli], check=True)
+                        'oa_install_cli "$2" "$1"', "test", ROOT, cli], check=True,
+                       env=dict(PATH=os.environ["PATH"], HOME=str(self.runtime), XDG_RUNTIME_DIR=str(self.runtime)))
+        return cli
+
+    def test_packaged_commands(self):
+        cli = self.packaged_cli()
 
         def run(*args, result="confirmed"):
             with subprocess.Popen([cli, "fx", "--json", *args], cwd=self.runtime,
@@ -159,6 +168,75 @@ class TestFx(unittest.TestCase):
         frames = run("watch", result="unknown")
         self.assertEqual([frame["result"] for frame in frames], ["status", "unknown"])
         self.assertIn("message", frames[-1])
+
+    @unittest.skipUnless(CONSOLE and sys.platform == "linux", "set OA_TEST_UACONSOLE to the built Linux Console")
+    def test_packaged_cli_and_open_editor_share_dsp_owner(self):
+        self.panel()
+        cli = self.packaged_cli()
+        effect = "neve88legacy-mon"
+        env = dict(PATH=os.environ["PATH"], HOME=str(self.runtime), XDG_RUNTIME_DIR=str(self.runtime),
+                   OA_PLUGIN_SPECS=str(ROOT / "console-rs/tools/drive/fixtures/specs"),
+                   CONSOLE_RESOURCES=str(self.runtime / "absent"))
+        script = self.runtime / "fx.drive"
+        script.write_text("\n".join([
+            "await text Neve 88RS Legacy", "click @90,400", "text Input 1 UAD MON · Record dry",
+            "text 0%", "click physical-insert/eq/0/1:PluginStep(4,1)",
+            "await text +12.5%", "close",
+        ]) + "\n")
+
+        def broker_check():
+            try:
+                op, seq, value = self.fx.packet.unpack(self.peer.recv(16))
+            except BlockingIOError:
+                return
+            reply = self.fx.confirmed + (value & 65535) if op == 6 else 0
+            self.peer.send(self.fx.packet.pack(0x80000000 | op, seq, reply))
+            self.fx.poll()
+            self.calls.append((op, seq, value))
+
+        async def run_cli(*args):
+            result = await asyncio.to_thread(subprocess.run, [cli, "fx", "--json", *args],
+                                             cwd=self.runtime, env=env, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+            return json.loads(result.stdout)
+
+        async def exercise():
+            with patch.object(twin, "identity", return_value=None):
+                audio = twin.Twin(None)
+            audio.insert_key, audio.input_fx, audio.publication = "live", self.fx, object()
+            audio.check = broker_check
+            audio.controls = lambda: nullcontext(self.endpoint)
+            route = dict(volume=[65536, 65536], elsewhere=False, selected=True, muted=False)
+            device = Mock()
+            device.check.return_value = dict(source=route, sink=route)
+            async with running() as (session, _, port):
+                with subprocess.Popen([Path(CONSOLE).resolve(strict=True), "--panel", "--desktop-session",
+                                       "--engine", f"127.0.0.1:{port}", "--monitor-socket", session.path,
+                                       "--drive", script],
+                                      cwd=self.runtime, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE) as gui:
+                    owner = asyncio.create_task(asyncio.to_thread(console.interact, console.Window(gui), device, audio))
+                    try:
+                        loaded = await run_cli("load", "1", effect)
+                        self.assertEqual(loaded["inputs"][0]["active"], effect)
+                        await wait(lambda: len(self.calls) >= 2 or gui.poll() is not None)
+                        if gui.poll() is not None:
+                            self.fail(gui.stderr.read().decode())
+                        positions = (await run_cli("list"))["inputs"][0]["editor"]["positions"]
+                        self.assertEqual((positions["eq"], positions["lf"]), (1, 16384))
+                        edited = await run_cli("set", "1", effect, "lf", "18432")
+                        self.assertEqual(edited["result"], "confirmed")
+                        await asyncio.wait_for(asyncio.shield(owner), 8)
+                        self.assertEqual(await asyncio.to_thread(gui.wait, 1), 0, gui.stderr.read())
+                    finally:
+                        if gui.poll() is None:
+                            gui.kill()
+                        await owner
+            code = self.fx.codes[effect]
+            self.assertEqual(self.calls, [(4, 1, code), (6, 2, code << 20 | 4 << 16 | 1),
+                                          (6, 3, code << 20 | 18432)])
+
+        asyncio.run(exercise())
 
     def subscribe(self, meters=False):
         client = self.connect()
