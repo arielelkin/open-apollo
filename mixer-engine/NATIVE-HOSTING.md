@@ -392,3 +392,60 @@ desktop audio and wet response remain untested on hardware.
 
 Follow the [additional VST3 staging instructions](../vst3/README.md#additional-mono-inserts)
 to build the matching desktop worker and DAW module.
+
+### Rehearsing a paired BX 20 offline
+
+Use the same mapper environment, licensed Windows installation, panel
+specs and private extraction directories as above. Keep the two outputs
+outside the checkout. Run these commands from the repository root.
+
+```bash
+(
+  set -e
+  umask 077
+  (
+    cd tools/plugin-mapper
+    python3 -m plugin_mapper --from "$WIN" --specs "$SPECS" \
+      --module-store "$WORK/plugins" --work "$WORK/work-bx20st" \
+      --out "$WORK/maps-bx20st" --only "UAD AKG BX 20"
+  )
+  python3 -B mixer-engine/tools/build_bx20_stereo.py --key bx20st \
+    --bundle "$WORK/maps-bx20st/akg-bx-20-stereo-runtime-bundle.json" \
+    --sdk "$WIN/Windows/System32/UAD2SDK.dll" --dsp "$WORK/firmware/dsp" \
+    --module-store "$WORK/plugins" --out "$WORK/bx20st"
+  cd mixer-engine
+  OA_TEST_BX20ST="$WORK/bx20st" python3 -B -m pytest -q tests/test_bx20_stereo.py
+)
+```
+
+Each directory contains one staged startup, one matching control bank
+and seven additional DSP modules. The caller selects the pair before
+validating the data. A pair uses one instance, with one control state
+and a shared sample clock for the two channels.
+
+| Directory | Pair index | Virtual inputs | DSP inputs |
+| --- | --- | --- | --- |
+| `12` | 0 | 1/2 | 24, 25 |
+| `34` | 1 | 3/4 | 26, 27 |
+
+The 48 kHz stereo descriptor starts with Input Sel set to Mono. The
+compiler selects Stereo and verifies the identity matrix after START.
+It keeps the factory tank B and linked decays. It sweeps Low Cut, all
+33 × 33 Bass and Treble combinations, and 513 positions each for
+Predelay and Decay 1. It repeats calibration and the first edits through
+the second pair's mapper, then checks every edit against both startups.
+Class 11 (`bx20st`) and mono class 9 (`bx20`) require different data.
+Both require a fresh board grant for render ID 2181 on each CREATE.
+
+This rehearsal uses sparse memory. It cannot establish real return
+routing, DSP capacity or acoustic behavior. Before audio admission,
+isolate both channels and confirm Wet Solo off and Dry/Wet zero.
+Probe left and right separately. Require matched dry transport lag,
+correct polarity and no marker on the opposite channel or other buses.
+The descriptor's 974 samples describe the effect alone. Restore the
+original Dry/Wet setting and Wet Solo, then discard the measured lag.
+Require both returns simultaneously quiet for 500 ms at approximately
+−120 dBFS peak. A late reflection on either channel restarts the window.
+Keep both channels unavailable if they fail to settle within ten seconds.
+Drain both before reuse and verify separate wet impulses and tails on
+hardware. Predelay and spring decay remain part of the wet signal.

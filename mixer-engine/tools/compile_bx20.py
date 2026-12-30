@@ -61,13 +61,14 @@ def learn(key, path, module_store, dsp, startup):
     return spec, records
 
 
-def compile_records(startup, records):
+def compile_records(startup, records, *, key="bx20"):
     import struct
     import bx20_table as table
     from tools.compile_classic import _readback
 
     banks = [[None] * n for n, _ in table._LAYOUT]
-    raw = table._HEADER.pack(table._MAGIC, table._startup_hash(startup))
+    magic = table._STEREO_MAGIC if key == "bx20st" else table._MAGIC
+    raw = table._HEADER.pack(magic, table._startup_hash(startup))
     trajectory = []
     for n, (i, values, calls) in enumerate(records):
         split, = (p for p, call in enumerate(calls) if call[0] == "write")
@@ -92,7 +93,7 @@ def compile_records(startup, records):
         if any(cell is None or len(cell) != width for cell in bank):
             raise ValueError("incomplete BX 20 sweep")
         raw += b"".join(struct.pack(f"<{width}I", *cell) for cell in bank)
-    replay = table.load_table(raw, v.digest(raw), key="bx20", startup=startup)
+    replay = table.load_table(raw, v.digest(raw), key=key, startup=startup)
 
     def verify(n, edit):
         expected = trajectory[n]

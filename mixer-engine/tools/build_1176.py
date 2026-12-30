@@ -67,19 +67,21 @@ class Transcript:
 
 
 def offline_session(provider, render_id, backend_type):
-    """Load one mono Virtual 1 slot against a new in-memory transcript."""
+    """Load the selected Virtual slot against a new in-memory transcript."""
     from helper_tree import HelperTree
     from plugin_publication import Publisher
     from plugin_transactions import PluginTransactions
-    from plugin_twin_mkii import VIRTUAL_INPUT, VIRTUAL_SLOT
     from state_tree import StateTree
 
+    slot = provider.slot
+    stereo = len(getattr(provider, "channels", (0,))) == 2
     state = StateTree()
     for field in ("Stereo", "RecordPreEffects"):
-        state.add_runtime_property(VIRTUAL_INPUT + "/" + field, {"type": "bool", "value": False})
+        state.add_runtime_property(slot.rsplit("/effects/", 1)[0] + "/" + field,
+                                   {"type": "bool", "value": field == "Stereo" and stereo})
     for field, kind, value in (("EffectName", "string", ""), ("EffectInstance", "pointer", 0),
                                ("Power", "bool", False), ("Latency", "int", 0), ("Status", "string", "")):
-        state.add_runtime_property(VIRTUAL_SLOT + "/" + field, {"type": kind, "value": value})
+        state.add_runtime_property(slot + "/" + field, {"type": kind, "value": value})
     pub = Publisher(state, HelperTree(), owner="offline-plan")
     driver = Transcript()
     backend = backend_type(pub, driver, provider, render_id=render_id, record=True,
@@ -90,7 +92,7 @@ def offline_session(provider, render_id, backend_type):
         if not result.committed or result.quarantined or not driver.valid:
             raise ValueError(result.detail or "offline transaction failed")
 
-    confirm(tx.load(VIRTUAL_SLOT, provider.name))
+    confirm(tx.load(slot, provider.name))
     return state, driver, tx, confirm
 
 

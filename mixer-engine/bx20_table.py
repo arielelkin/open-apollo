@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""BX 20 Virtual 1 data and two-step dry / wet calibration transitions.
+"""BX 20 mono and paired Virtual data and two-step dry / wet calibration transitions.
 
 Only private data from the pinned offline mapper fills the fixed payloads.
 The owner must confirm both calibration transitions on this same lease.
@@ -11,6 +11,7 @@ from classic_table import Edit, _encode, _observe, _startup_hash
 
 
 _MAGIC = b"OABX20V1"
+_STEREO_MAGIC = b"OABX20S1"
 _HEADER = struct.Struct("<8s32s")
 _LAYOUT = ((4, 4), (2, 1), (33, 1), (33, 1), (33 * 33, 17), (513, 2), (513, 2))
 _INITIAL = (0, 16384, 16384, 0, 16384)
@@ -33,12 +34,12 @@ def quantize(values):
 class _Table:
     quantize = staticmethod(quantize)
 
-    def __init__(self, startup, banks):
+    def __init__(self, startup, banks, *, stereo):
         if startup[0][0] != "create" or startup[0][1]["render_id"] != 2181:
             raise ValueError("wrong BX 20 startup family")
         self._banks = banks
         self.values = _INITIAL
-        self._sequence = 23
+        self._sequence = 26 if stereo else 23
         self._phase = 0
         self._retired = False
         self._pending = None
@@ -126,11 +127,33 @@ class _Table:
             self._sequence += 3
 
 
+def stereo_pair(startup):
+    """Require the mapped Stereo setter and its full post-START confirmation."""
+    action, recipe = startup[0]
+    pair = tuple(recipe["input_pair"])
+    if (action != "create" or recipe["render_id"] != 2181 or recipe["dsp"] != 1
+            or recipe["stage"] is not True or recipe["chain"] is not True
+            or pair not in ((24, 25), (26, 27))):
+        raise ValueError("unexpected BX 20 stereo route")
+    marker = 23
+    identity = [0x3f800000, 0, 0, 0x3f800000]
+    values = [marker, marker, *identity, marker, marker]
+    offsets = (1, 9, 10, 11, 12, 13, 26, 633954)
+    edit = [w for offset, value in zip(offsets, values) for w in _encode(33, offset, (value,))]
+    if ([call[0] for call in startup if call[0] != "read"] != ["create", "start", "write"]
+            or startup[-4:] != [["write", edit], ["read", 33, 9, [marker, *identity]],
+                                ["read", 33, 26, [marker]], ["read", 33, 633954, [marker]]]):
+        raise ValueError("unconfirmed BX 20 stereo input")
+    return pair
+
+
 def load_table(raw_bytes, expected_sha256, *, key, startup):
     size = _HEADER.size + 4 * sum(n * width for n, width in _LAYOUT)
-    if (key != "bx20" or type(raw_bytes) is not bytes or len(raw_bytes) != size
+    stereo = key == "bx20st"
+    magic = _STEREO_MAGIC if stereo else _MAGIC
+    if (key not in ("bx20", "bx20st") or type(raw_bytes) is not bytes or len(raw_bytes) != size
             or hashlib.sha256(raw_bytes).hexdigest() != expected_sha256
-            or _HEADER.unpack_from(raw_bytes) != (_MAGIC, _startup_hash(startup))):
+            or _HEADER.unpack_from(raw_bytes) != (magic, _startup_hash(startup))):
         raise ValueError("unexpected BX 20 table or startup")
     banks = []
     pos = _HEADER.size
@@ -141,4 +164,6 @@ def load_table(raw_bytes, expected_sha256, *, key, startup):
             raise ValueError("nonfinite BX 20 data")
         banks.append(bank)
         pos = end
-    return _Table(startup, banks)
+    if stereo:
+        stereo_pair(startup)
+    return _Table(startup, banks, stereo=stereo)

@@ -70,13 +70,13 @@ def checked_entry(manifest, key, spec):
     return entry
 
 
-def check_inputs(path, entry, module_store, dsp):
+def check_inputs(path, entry, module_store, dsp, *, mapper=_mapped_mono, index=VIRTUAL_INDEX):
     raw = path.read_bytes()
     data = json.loads(raw)
     if data["dll"] != data["profile"]["dll"] or data["profile"]["name"] != entry["name"]:
         raise ValueError("control emulator DLL differs from runtime bundle")
     carrier.DSPDIR = str(dsp)
-    provider = _mapped_mono(path, digest(raw), entry, module_store / "modules", VIRTUAL_INDEX)
+    provider = mapper(path, digest(raw), entry, module_store / "modules", index)
     # Verify resources against both the pinned DLL and the extracted Bill store.
     # Only the modules actually selected by the composer are exported.
     dll = Path(data["dll"]["path"]).read_bytes()

@@ -45,19 +45,25 @@ def mono_provider(bundle, bundle_sha256, entry, module_store, *, virtual=False):
 
 def _mapped_mono(bundle, bundle_sha256, entry, module_store, input_index):
     """Check mapper identity for both the supported host and the offline transcript."""
+    data = _checked_bundle(bundle, bundle_sha256, entry, 'mono', 1)
+    return ProfiledCarrierProvider(Path(bundle), input_index,
+                                   data=data, module_store=Path(module_store))
+
+
+def _checked_bundle(bundle, bundle_sha256, entry, layout, channels):
     raw = Path(bundle).read_bytes()
     if hashlib.sha256(raw).hexdigest() != bundle_sha256:
         raise ValueError('runtime bundle changed')
     data = json.loads(raw)
     desc, dll = data['descriptor'], data['dll']
     if (data.get('schema') != 'openapollo-profiled-runtime-bundle/1'
-            or data.get('status') != 'pass' or data.get('layout') != 'mono'
-            or data.get('carrier_channels') != 1 or desc.get('sample_rate') != 48000
+            or data.get('status') != 'pass' or data.get('layout') != layout
+            or data.get('carrier_channels') != channels or desc.get('sample_rate') != 48000
             or data['name'] != entry['name'] or desc['plugin'] != entry['name']
             or desc['render_id'] != _licence_id(entry)
             or desc['render_id'] != entry['render_id']
             or desc['plugin_sha256'] != entry['sha256'] or dll['sha256'] != entry['sha256']):
-        raise ValueError('runtime bundle does not match the selected mono effect')
+        raise ValueError(f'runtime bundle does not match the selected {layout} effect')
     hashes = {item['sha256'] for item in entry['modules']}
     if not desc['resources'] or any(item['sha256'] not in hashes for item in desc['resources']):
         raise ValueError('descriptor resources differ from the installed effect')
@@ -65,11 +71,26 @@ def _mapped_mono(bundle, bundle_sha256, entry, module_store, input_index):
         if hashlib.file_digest(handle, 'sha256').hexdigest() != entry['sha256']:
             raise ValueError('installed effect changed')
     data['_sha256'] = bundle_sha256
-    return ProfiledCarrierProvider(Path(bundle), input_index,
-                                   data=data, module_store=Path(module_store))
+    return data
 
 
-class TwinMonoInsert(NativeChainBackend):
+class _VerifiedInsert(NativeChainBackend):
+    def activate(self, prepared):
+        result = super().activate(prepared)
+        if result.status is Outcome.CONFIRMED:
+            chain = prepared.token.candidate
+            # Headers are immutable here. Do not learn a different routing
+            # word as a dynamic parameter or publish an unconfirmed lease.
+            watches = self._live_observations(chain.composed)
+            words = self._read_spans(chain.native, watches)
+            if any(words[row, offset + i] != word for row, offset, expected in watches
+                   for i, word in enumerate(expected)):
+                return ActivateOutcome(Outcome.FAILED, previous_retained=True)
+            self._session()
+        return result
+
+
+class TwinMonoInsert(_VerifiedInsert):
     """One route per session. Virtual 1 requires an isolated driver and a wet record tap.
 
     The caller keeps both PCMs closed during transitions and control transactions.
@@ -130,17 +151,3 @@ class TwinMonoInsert(NativeChainBackend):
         observations = tuple(dict.fromkeys((*chain.observations, *taps, *strip)))
         args['stage'] = True
         return replace(chain, observations=observations), args, order
-
-    def activate(self, prepared):
-        result = super().activate(prepared)
-        if result.status is Outcome.CONFIRMED:
-            chain = prepared.token.candidate
-            # Headers are immutable here. Do not learn a different routing
-            # word as a dynamic parameter or publish an unconfirmed lease.
-            watches = self._live_observations(chain.composed)
-            words = self._read_spans(chain.native, watches)
-            if any(words[row, offset + i] != word for row, offset, expected in watches
-                   for i, word in enumerate(expected)):
-                return ActivateOutcome(Outcome.FAILED, previous_retained=True)
-            self._session()
-        return result
