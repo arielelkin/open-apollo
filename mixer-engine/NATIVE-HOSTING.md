@@ -320,3 +320,66 @@ The service loads its installed copy with `desktop_1176.load_bundle`.
 The lease thread checks the board for render ID 2054 on every cold start.
 CREATE independently checks authorization again. Demo or unknown status
 cannot start the insert. No board answer is saved in the bundle.
+
+### Building additional mono profiles offline
+
+Use the same licensed UAD 12.0.0.602 installation, mapper environment
+and absolute `WIN`, `SPECS` and `WORK` paths as above. The example
+reuses the extracted `$WORK/plugins` and `$WORK/firmware/dsp`. Run
+from the repository root as the desktop user. The mapper's explicit
+`--only` selection runs offline.
+
+```bash
+(
+set -e
+key=gray
+title=$(python3 -c 'import json, sys
+print(json.load(open("vst3/classics.json"))[sys.argv[1]]["title"])' "$key")
+maps="$WORK/maps-$key"
+(
+  cd tools/plugin-mapper
+  python3 -m plugin_mapper --from "$WIN" --specs "$SPECS" \
+    --module-store "$WORK/plugins" --work "$WORK/work-$key" --out "$maps" \
+    --only "$title"
+)
+bundle=$(python3 - "$maps" "$title" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+directory = Path(sys.argv[1])
+index = json.loads((directory / "index.json").read_text())
+matches = [entry["file"] for entry in index["bundles"]
+           if entry["name"] == sys.argv[2] and entry["layout"] == "mono"]
+if len(matches) != 1:
+    sys.exit(f"Expected one mono bundle for {sys.argv[2]}. Check index.json.")
+print(directory / matches[0])
+PY
+)
+inputs=(--key "$key" --bundle "$bundle" --module-store "$WORK/plugins"
+        --sdk "$WIN/Windows/System32/UAD2SDK.dll" --dsp "$WORK/firmware/dsp")
+python3 -B mixer-engine/tools/build_virtual.py "${inputs[@]}" --out "$WORK/$key"
+case "$key" in
+  la2a|gray|silver|la2) compiler=compile_classic ;;
+  1176se|reva|ae|reve) compiler=compile_fet ;;
+  bx20) compiler=compile_bx20 ;;
+esac
+python3 -B "mixer-engine/tools/$compiler.py" "${inputs[@]}" --plan "$WORK/$key"
+)
+```
+
+For Gray, the catalog title is `UAD Teletronix LA-2A Gray` and the
+indexed file is `teletronix-la-2a-gray-mono-runtime-bundle.json`.
+Change `key` to build another class. Choose a fresh profile directory
+for each build. The compiler verifies the ordered startup and control
+transactions offline and adds `controls.bin`. Keep the generated files
+outside the checkout. The installer checks the pinned startup, control
+table and selected effect modules for the exact class. The service and
+driver check board authorization at cold start.
+
+Rev E (`reve`) builds for offline rehearsal only. Its control compiler
+requires the full nine-word readback. A previous x4 load failed
+readback. The outcome on the Twin is unknown.
+
+Follow the [additional VST3 staging instructions](../vst3/README.md#additional-mono-inserts)
+to build the matching desktop worker and DAW module.

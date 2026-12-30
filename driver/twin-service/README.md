@@ -221,6 +221,33 @@ meter work, then drains the duplex process before releasing the DSP
 instance and strips. Leave the hardware connected if teardown cannot
 be verified and follow the [interrupted session guidance](#interrupted-sessions).
 
+### Additional DAW inserts
+
+The [mono profiles](../../vst3/README.md#additional-mono-inserts) use the
+same transport and service. Each requires a matching worker, VST3 and
+private directory generated from a licensed installation. Pass one
+`--classic "$WORK/gray"` per additional directory to the service installer
+alongside the Legacy options above. Only recompiled, pinned data goes
+into the system service. Keep the mapper and vendor libraries outside it.
+The Console installer automatically pairs the additional service markers
+with complete builds. A marker alone never grants authorization.
+
+Select one installed title in Console while disconnected. On connection,
+the service checks the board for that title's family and the driver checks
+again before creating the exact selected program. The cold probe admits
+one instance. A second title needs another probe. To remove an installation
+with `--remove`, use the matching checkout before changing the profile pins.
+Recovery can identify a complete staged set of modules. If an interruption
+left only a subset, preserve it for inspection and follow the interrupted
+session guidance. Never force release of a live instance.
+
+These extra profiles are for attended validation. On the BX 20, START is
+followed by dry sequences 23 and 26 with PCM closed. Delay measurement
+then uses the normal audio path. Sequences 29 and 32 restore the wet mix
+while streaming. The DAW locator is published only when the return has
+settled. Failure to settle disables the insert for that session. An
+uncertain DSP write is terminal and must never be repeated.
+
 ## Session contract
 
 The worker discovers the single UA PCI function from its kernel events. It

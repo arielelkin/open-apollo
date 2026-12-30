@@ -338,35 +338,73 @@ drift compensation.
 
 ## Additional mono inserts
 
-These are opt-in developer builds. **Only the 1176LN Legacy has passed a
-desktop session on the Twin.** Passing the VST3 validator covers the
-DAW interface, not hardware placement, calibration or audio. A DAW scan
-does not check ownership. The service and driver check the board when
-loading the exact effect.
+These opt-in VST3 classes use the host's generic editor. The 1176LN Legacy
+has the graphical editor and is the only title with a physically verified
+live Twin desktop session. The additional desktop profiles await hardware
+qualification. Rev E is available for offline rehearsal only, with strict
+nine-word control readback. A prior x4 startup readback failure remains
+unresolved, so the Twin service excludes this title.
 
-Add `'-DOPEN_APOLLO_CLASSICS=la2a;gray;silver;la2'` to the CMake command
-above to build the Teletronix group, or use `-DOPEN_APOLLO_CLASSICS=ON`
-for all [defined classes](classics.json). Build the default targets and
-run CTest. Each key gets a distinct VST3 module and companion desktop
-worker. For example, `gray` builds `OpenApolloGRAY.vst3` and
-`oa-gray-desktop`. The catalog's class codes and control order are
-persistent identifiers for projects and automation.
+| Class key | Effect | Hardware controls and positions |
+|---|---|---|
+| `la2a` | Teletronix LA-2A Legacy | Peak Reduction and Gain at 513 positions each, plus Compress/Limit |
+| `gray`, `silver` | Teletronix LA-2A Gray and Silver | Peak Reduction, Gain and Emphasis at 513 positions each, plus Compress/Limit |
+| `la2` | Teletronix LA-2 | Peak Reduction, Gain and Emphasis at 513 positions each |
+| `1176se` | 1176SE Legacy | Input, Output, Attack and Release at 513 positions each, plus five Ratio settings |
+| `reva`, `ae` | 1176 Rev A and 1176AE | Input and Output at 33 positions each, Attack and Release at five each, plus 11 Ratio settings |
+| `reve` | 1176LN Rev E | Offline grid of 33 Input and Output positions each, five Attack and Release positions each, and 11 Ratio settings |
+| `bx20` | AKG BX 20 | Low Cut (Off or 80 Hz), Bass and Treble at 33 positions each, Predelay and Decay 1 at 513 each |
 
-| Class keys | Hardware controls in the DAW's generic editor |
-|---|---|
-| `la2a` | Peak Reduction, Gain, Compress/Limit |
-| `gray`, `silver` | Peak Reduction, Gain, Compress/Limit, Emphasis |
-| `la2` | Peak Reduction, Gain, Emphasis |
-| `1176se`, `reva`, `ae`, `reve` | Input, Output, Attack, Release, Ratio |
-| `bx20` | Low Cut, Bass, Treble, Predelay, Decay |
+These classes share Send, Return, Mix and aligned Bypass. They have no
+gain-reduction meter. One selected title can own Virtual 1 per cold
+connection. Each VST3 looks for its own
+`$XDG_RUNTIME_DIR/open-apollo/<key>.active` when activated. Titles with
+a shared board licence still require their own matching owner and profile.
 
-These classes share the original processor's aligned bypass, trims and
-wet mix. They have no gain-reduction meter yet. Only one selected effect
-can own Virtual 1 per cold session. An instance looks for its own
-`$XDG_RUNTIME_DIR/open-apollo/<key>.active` on activation. A different
-title cannot supply the return, even if both use the same board licence.
-Rev E remains excluded from device admission pending a resolution to its
-load readback failure. BX 20 still needs a measured wet return and tail.
+### Build and stage the desktop packages
+
+First [generate the private profile offline](../mixer-engine/NATIVE-HOSTING.md#building-additional-mono-profiles-offline).
+For Gray, use the SDK and prerequisites from [Build and test offline](#build-and-test-offline).
+Build the Legacy pair and the matching Gray pair in the same directory
+and configuration.
+
+```sh
+cmake -S vst3 -B build-vst3 -DCMAKE_BUILD_TYPE=Release \
+  -DVST3_SDK_ROOT="$PWD/../vst3sdk" -DOPEN_APOLLO_CLASSICS=gray
+cmake --build build-vst3 --target OpenApollo1176 oa-1176-desktop OpenApolloGRAY oa-gray-desktop
+```
+
+Set `OPEN_APOLLO_CLASSICS` to a quoted semicolon-separated list of keys
+for multiple titles, or `ON` for every class in the catalog. The catalog
+codes and control order are persistent project and automation identifiers.
+Use the [service installation steps](../driver/twin-service/README.md#optional-1176-for-daws)
+with one `--classic "$WORK/gray"` per additional profile directory.
+Then run the existing desktop installer.
+
+```sh
+scripts/install-uaconsole.sh --desktop-audio --legacy1176 build-vst3/bin/Release/oa-1176-desktop
+```
+
+It stages each marked title's matching helper and VST3. Select the title
+in Console while disconnected. Board authorization is checked when the
+service and driver start the selected profile.
+
+### BX 20 startup and tails
+
+The worker measures transport lag while the effect is dry. After wet
+restoration and control readback, the service sends `W` to start the
+quiet-return check. The worker clears the measured lag and requires
+500 ms of consecutive quiet on Virtual 1 at about −120 dBFS peak.
+Only after the worker replies `Q` does the DAW locator become available.
+If the return fails to settle within ten seconds of measured audio, the
+insert stays unavailable for that connection and stereo desktop audio
+can continue. Keep the DAW stopped until the insert is ready.
+
+Hardware wet mix, audio response and spring decay remain unverified.
+The host sees 12,288 frames of transport latency at 48 kHz and an
+infinite tail. Predelay and the spring response add wet timing beyond
+transport compensation. Allow the return to decay before closing the
+DAW or ending a real-time print.
 
 ## Supervised hardware protocol
 
