@@ -360,8 +360,12 @@ impl App {
         let dirty = self.dirty;
         let previous = std::mem::take(&mut self.frame.list.items);
         let base = std::mem::take(&mut self.frame.panel_base);
+        let revision = self.overlays.input_editor.revision;
         self.rebuild();
-        if dirty || self.frame.list.items != previous || self.frame.panel_base != base {
+        self.overlays.input_editor.poll(&*self.model, Instant::now());
+        if dirty || self.overlays.input_editor.revision != revision
+            || self.frame.list.items != previous || self.frame.panel_base != base
+        {
             self.request_redraw();
         }
     }
@@ -413,7 +417,14 @@ impl App {
             &mut self.panel_meters,
         );
         if matches!(self.source, ModelSource::Panel(..)) {
+            let was_open = self.mixer.input_menu.is_some();
             self.panel_keyboard.sync_menu(&mut self.mixer, &self.frame.hits);
+            if self.encoder_wheel.editing_insert() && !self.overlays.input_editor.turning() {
+                self.encoder_wheel.finish();
+            }
+            if was_open && self.mixer.input_menu.is_none() && self.interaction.is_dragging() {
+                self.cancel_panel_drag();
+            }
             if !crate::panel::observer(&*self.model).is_some_and(|m| m.panel_live()) {
                 if self.panel_keyboard.holding() { self.cancel_panel_drag(); }
                 self.panel_keyboard.clear();
@@ -562,8 +573,11 @@ impl App {
         if actions.is_empty() {
             return;
         }
-        self.panel_keyboard.follow_gesture(&actions);
+        if self.mixer.input_menu.is_none() {
+            self.panel_keyboard.follow_gesture(&actions);
+        }
         for a in actions {
+            if self.overlays.input_editor.route(&mut *self.model, self.mixer.input_menu.as_ref(), &a) { continue; }
             for effect in self.mixer.route(a, &*self.model) {
                 match effect {
                     Effect::Model(Action::Tap(ControlId {
@@ -597,6 +611,7 @@ impl App {
     /// Right click / long press: insert context menu, browser assign mode.
     fn context_click(&mut self) {
         if self.mixer.input_menu.take().is_some() {
+            self.cancel_panel_drag();
             self.panel_keyboard.clear();
             self.changed();
             return;
@@ -658,7 +673,7 @@ impl App {
     }
 
     fn pointer_down(&mut self) {
-        if self.panel_keyboard.holding() || self.encoder_wheel.deadline().is_some() { self.cancel_panel_drag(); }
+        if self.panel_keyboard.holding() || self.encoder_wheel.active() { self.cancel_panel_drag(); }
         if self.panel_keyboard.clear() { self.changed(); }
         let double = self
             .clicks
@@ -737,6 +752,10 @@ impl App {
     }
 
     fn cancel_panel_drag(&mut self) {
+        if self.overlays.input_editor.turning() {
+            self.overlays.input_editor.cancel();
+            self.changed();
+        }
         self.panel_keyboard.cancel_hold();
         self.encoder_wheel.finish();
         if crate::panel::cancel_drag(&mut *self.model, &mut self.interaction) {
@@ -769,7 +788,7 @@ impl App {
     /// The pointer moved in the active window: overlays, drags, menu hover.
     fn pointer_motion(&mut self) {
         let (x, y) = self.cursor_pt();
-        if self.mixer.input_menu.is_some() {
+        if self.mixer.input_menu.is_some() && !self.interaction.is_dragging() {
             if self.panel_keyboard.hover(&self.frame.hits, x, y) { self.changed(); }
             return;
         }
@@ -841,14 +860,17 @@ impl App {
         }
         if lines.1 != 0.0 && !self.interaction.is_dragging() {
             if self.panel_keyboard.holding() { self.cancel_panel_drag(); }
+            let menu_open = self.mixer.input_menu.is_some();
             if self.dirty {
                 self.rebuild();
             }
+            if menu_open && self.mixer.input_menu.is_none() { return; }
             let hits = active_hits!(self);
             if let Some(actions) = self.encoder_wheel.scroll(hits, (x, y), lines.1, fine, self.mods.alt_key()) {
                 self.apply(actions);
                 return;
             }
+            if self.mixer.input_menu.is_some() { return; }
             // Independent knobs may still preview. Ignore notches over a
             // busy knob instead of panning a different one into view.
             if crate::panel::observer(&*self.model).is_some_and(|m| m.panel_change_pending()) {
@@ -1537,9 +1559,11 @@ impl App {
             // Synthetic releases on focus loss must leave cancellation to
             // Focused(false), which discards the unsent target.
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
-                if event.state == ElementState::Released && self.panel_keyboard.holding() =>
+                if event.state == ElementState::Released =>
             {
-                if let Some(end) = self.panel_keyboard.release(event.physical_key) {
+                if let Some(end) = self.encoder_wheel.release_arrow(event.physical_key)
+                    .or_else(|| self.panel_keyboard.release(event.physical_key))
+                {
                     self.apply(vec![end]);
                 }
             }
@@ -1557,6 +1581,22 @@ impl App {
                         && (self.mods.is_empty() || self.mods == ModifiersState::SHIFT)
                     {
                         if let Some(key) = crate::input::panel_key(&event.logical_key, &self.encoder_wheel) {
+                            if self.dirty && (self.mixer.input_menu.is_some()
+                                || self.frame.hits.first().is_some_and(crate::panel::inserts::dismiss)) {
+                                let menu = self.mixer.input_menu.is_some();
+                                self.rebuild();
+                                if menu && self.mixer.input_menu.is_none() { return; }
+                            }
+                            if let Some(actions) = self.panel_keyboard.editor_arrow(
+                                &self.frame.hits,
+                                key,
+                                self.mods.shift_key(),
+                                Some((event.physical_key, event.repeat)),
+                                &mut self.encoder_wheel,
+                            ) {
+                                self.apply(actions);
+                                return;
+                            }
                             // Dispatch only with the token the user saw. If a
                             // newer sample is pending, the owner rejects the old id.
                             let desktop = crate::panel::observer(&*self.model)
@@ -1603,7 +1643,7 @@ impl App {
                 _ => {}
             },
             WindowEvent::MouseWheel { phase: winit::event::TouchPhase::Cancelled, .. }
-                if self.encoder_wheel.deadline().is_some() => self.cancel_panel_drag(),
+                if self.encoder_wheel.active() => self.cancel_panel_drag(),
             WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             // Separate windows are placed relative to the mixer: follow it.

@@ -102,9 +102,17 @@ class InputFx:
     """One outstanding transaction for the two physical strips, never retried."""
 
     packet = struct.Struct("=III")
-    codes = {"1176-rec": 13, "1176-mon": 14}
-    choices = [{"id": "1176-rec", "name": "1176LN Legacy · REC"},
-               {"id": "1176-mon", "name": "1176LN Legacy · MON"}]
+    codes = profile.INPUT_FX
+    names = {"1176": "1176LN Legacy", "neve88legacy": "Neve 88RS Legacy", "neve88": "Neve 88RS"}
+    confirmed = 0x10000000
+
+    @staticmethod
+    def installed(marker):
+        try:
+            trusted(profile.ROOT / ("desktop-" + marker))
+        except (OSError, RuntimeError):
+            return False
+        return True
 
     def __init__(self, peer):
         self.peer = peer
@@ -112,6 +120,17 @@ class InputFx:
         self.sequence = 0
         self.pending = None
         self.active = [None, None]
+        self.editable = self.installed("live-controls")
+        installed = {"1176", *(key for key in profile.NEVE88 if self.editable and self.installed(key))}
+        self.keys = profile.input_profiles(installed)
+        self.choices = [dict(id=key, name=f"{self.names[title]} · {mode.upper()}")
+                        for key in self.keys for title, mode in [key.split("-")]]
+        self.editors = [None, None]
+        self.source = [None, None]
+        self.loaded_source = [None, None]
+        self.expires = [0., 0.]
+        self.control_issue = [(0., None)] * 2
+        self.queued = None
         self.blocked = ["Waiting for panel"] * 2
         self.declined = [(0, None)] * 2
 
@@ -130,17 +149,44 @@ class InputFx:
         if not self.pending or len(data) != self.packet.size or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
             self.peer.close()
             return
-        op, index, key = self.pending
+        op, index, key, knob, target = self.pending
         response, seq, result = self.packet.unpack(data)
-        if (response != op | 0x80000000 or seq != self.sequence
-                or not (result in (0, 1) or (op == 4 and result == 3))):
+        if response != op | 0x80000000 or seq != self.sequence:
+            self.peer.close()
+            return
+        if op in (6, 7) and result != 1:
+            editor = self.editors[index]
+            value = result - self.confirmed
+            if op == 6 and value == target:
+                editor["positions"][knob] = value
+            elif op == 7 and 0 <= value <= 65536:
+                editor.update(needle=value, sample=seq)
+                self.expires[index] = time.monotonic() + .75
+            else:
+                self.peer.close()
+                return
+            self.pending = None
+            return
+        if result not in (0, 1) and not (op == 4 and result == 3):
             # Keep the outstanding target so the UI cannot claim a dry input.
             self.peer.close()
             return
         self.pending = None
         if result == 0:
             self.active[index] = key
+            self.editors[index] = None
+            self.control_issue[index] = (0., None)
+            if key and self.editable:
+                positions = ([16384, 20480, 16384, 21823, 0] if key.startswith("1176-")
+                             else [16384, 16384, 16384, 16384, 0])
+                self.editors[index] = dict(generation=seq, positions=positions, needle=None, sample=0)
+        elif op == 7:
+            self.expires[index] = 0.
+        elif op == 6:
+            self.queued = None
+            self.control_issue[index] = (time.monotonic() + 2, "Change declined")
         else:
+            self.queued = None
             message = "DSP slots full" if result == 3 else "Change declined"
             self.declined[index] = (time.monotonic() + 2, message)
 
@@ -154,6 +200,7 @@ class InputFx:
         else:
             reason = "Direct changing" if route not in ROUTES else None
         for index in range(2):
+            self.source[index] = panel[f"preamp_{index}_micline"]
             blocked = reason
             if not blocked and ROUTES.index(route) & (1 << index):
                 blocked = "Turn input monitoring off first"
@@ -165,21 +212,29 @@ class InputFx:
                 elif index == 0 and panel["preamp_0_hiz"]:
                     blocked = "Hi-Z active"
             self.blocked[index] = blocked
+        if self.queued and not self.pending:
+            (_, action), self.queued = self.queued, None
+            self.request(action)
 
     def slot(self, index, online):
         active = self.active[index]
         unknown = False
         state = None
+        # A click accepted behind a passive meter read is already a
+        # pending operation, even before the broker takes the request.
+        change = self.queued[0] if self.queued else self.pending
         if self.peer.fileno() < 0 or not online:
             unknown = active is not None or (self.pending is not None and self.pending[1] == index)
             reason = "Insert state unknown" if unknown else "Input inserts unavailable"
-        elif self.pending:
+        elif change and change[0] in (4, 5):
             reason = "Changing insert…"
-            if self.pending[1] == index:
+            if change[1] == index:
                 state = "pending"
         elif time.monotonic() < self.declined[index][0]:
             reason = self.declined[index][1]
             state = "declined"
+        elif change and change[0] == 6:
+            reason = "Adjusting effect…"
         else:
             reason = self.blocked[index]
         slot = dict(active=active, choices=self.choices, reason=reason)
@@ -187,23 +242,98 @@ class InputFx:
             slot["unknown"] = True
         elif state is not None:
             slot["state"] = state
+        editor = self.editors[index]
+        if (editor and not unknown and online and
+                not (change and change[:2] == (5, index))):
+            # Keep snapshots independent. Replies never rewrite a revision
+            # already displayed by the viewer.
+            editing = change is not None and change[:2] == (6, index)
+            why = None if editing else reason
+            if self.loaded_source[index] != self.source[index]:
+                why = "Input source changed"
+            if time.monotonic() < self.control_issue[index][0]:
+                why = self.control_issue[index][1]
+            slot["editor"] = dict(editor, positions=editor["positions"].copy(), pending=editing,
+                                  needle=editor["needle"] if time.monotonic() < self.expires[index] else None,
+                                  reason=why)
         return slot
 
     def request(self, action):
-        match = re.fullmatch(r"input-fx ([01]) (1176-rec|1176-mon|off)", action)
+        control = re.fullmatch(r"input-control ([01]) ([1-9][0-9]{0,9}) (?:meter|set ([0-4]) ([0-9]{1,5}))", action)
+        if control:
+            self.control(action, control)
+            return
+        match = re.fullmatch(r"input-fx ([01]) ([a-z0-9-]+)", action)
         if not match:
             return
         index = int(match[1])
         key = None if match[2] == "off" else match[2]
+        if key and key not in self.keys:
+            return
         current = self.active[index]
         if self.slot(index, True)["reason"] or (key is None) == (current is None):
             return
-        if self.sequence == 0xffffffff or not input_profile():
+        op = 4 if key else 5
+        if self.pending:
+            if self.pending[0] == 7 and not self.queued:
+                self.queued = ((op, index), action)
+            return
+        code = self.codes[key or current]
+        if key:
+            self.loaded_source[index] = self.source[index]
+        self.send((op, index, key, None, None), (index << 16) | code)
+
+    def control(self, action, match):
+        index = int(match[1])
+        editor = self.slot(index, True).get("editor")
+        if not editor or editor["generation"] != int(match[2]):
+            return
+        key = self.active[index]
+        ln = key.startswith("1176-")
+        meter = match[3] is None
+        if meter and (self.pending or not ln):
+            return
+        if not (self.installed("live-controls") and self.installed(key.split("-")[0])):
+            self.expires[index] = 0.
+            if not meter:
+                self.control_issue[index] = (float("inf"), "Controls unavailable")
+            return
+        if meter:
+            op, knob, target = 7, 0, 0
+        else:
+            knob, target = int(match[3]), int(match[4])
+            if knob == 4:
+                if target > (4 if ln else 1):
+                    return
+            elif target > 32768 or (target % (64 if ln else 256) and
+                                    not (ln and knob == 3 and target == 21823)):
+                return
+            elif ln and knob == 3 and target == 21824:
+                return  # The factory position represents this cell.
+            if editor["reason"] or self.queued:
+                return
+            if self.pending:
+                # Never replace a different gesture behind a meter read.
+                if self.pending[0] == 7 or self.pending[:4] == (6, index, key, knob):
+                    self.queued = ((6, index), action)
+                return
+            if editor["positions"][knob] == target:
+                return
+            op = 6
+        self.send((op, index, key, knob, target),
+                  self.codes[key] << 20 | index << 19 | knob << 16 | target)
+
+    def send(self, operation, value):
+        if self.sequence == 0xffffffff:
             self.peer.close()
             return
-        op = 4 if key else 5
-        code = self.codes[key or current]
-        message = self.packet.pack(op, self.sequence + 1, (index << 16) | code)
+        if not input_profile():
+            if operation[0] == 7:
+                self.expires[operation[1]] = 0.
+            else:
+                self.peer.close()
+            return
+        message = self.packet.pack(operation[0], self.sequence + 1, value)
         try:
             if self.peer.send(message) != len(message):
                 self.peer.close()
@@ -212,7 +342,7 @@ class InputFx:
             self.peer.close()
             return
         self.sequence += 1
-        self.pending = op, index, key
+        self.pending = operation
 
 
 def insert_options():
@@ -224,7 +354,8 @@ def insert_options():
     keys = ("1176", *(key for key in classic_keys() if key not in paired or lanes == 4))
     if (ENGINE / "vst3_1176.py").is_file():
         for key in keys:
-            if (live and key == "reve") or (lanes > 1 and key == "bx20"):
+            if ((live and key == "reve") or (lanes > 1 and key == "bx20")
+                    or (key in profile.NEVE88 and lanes != 4)):
                 continue
             if not (profile.ROOT / ("desktop-" + key)).is_file():
                 continue

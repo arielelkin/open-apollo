@@ -188,8 +188,11 @@ impl Driver {
     // MARK: pointer (as App does it)
 
     fn apply(&mut self, actions: Vec<Action>) {
-        self.panel_keyboard.follow_gesture(&actions);
+        if self.mixer.input_menu.is_none() {
+            self.panel_keyboard.follow_gesture(&actions);
+        }
         for a in actions {
+            if self.overlays.input_editor.route(&mut *self.model, self.mixer.input_menu.as_ref(), &a) { continue; }
             for effect in self.mixer.route(a, &*self.model) {
                 match effect {
                     Effect::Model(Action::Tap(ControlId { strip, control: Control::Insert(slot) })) => {

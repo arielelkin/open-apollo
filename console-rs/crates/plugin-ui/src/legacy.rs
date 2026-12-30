@@ -334,7 +334,18 @@ impl LegacyEditor {
         params.normalized(5) == Some(1.) && params.normalized(6) == Some(1.)
     }
 
-    pub fn build(&self, ui: &mut Ui, mut rect: Rect, params: &dyn ParamSource, slot_power: bool) {
+    pub fn build(&self, ui: &mut Ui, rect: Rect, params: &dyn ParamSource, slot_power: bool) {
+        let needle = self
+            .reading
+            .filter(|(when, _)| slot_power && when.elapsed() < Duration::from_secs(1) && Self::gr_active(params))
+            .map_or(f32::NAN, |(_, n)| n);
+        self.build_with_needle(ui, rect, params, slot_power, needle);
+    }
+
+    /// The physical insert owner supplies calibrated travel directly. NaN hides the needle.
+    pub fn build_with_needle(
+        &self, ui: &mut Ui, mut rect: Rect, params: &dyn ParamSource, slot_power: bool, needle: f32,
+    ) {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let extra = self.extra(params);
         rect.h -= extra;
@@ -343,10 +354,6 @@ impl LegacyEditor {
             params.normalized(5).unwrap_or(1.) as f32,
             if slot_power { params.normalized(6).unwrap_or(1.) as f32 } else { 0. },
         ];
-        let needle = self
-            .reading
-            .filter(|(when, _)| slot_power && when.elapsed() < Duration::from_secs(1) && Self::gr_active(params))
-            .map_or(f32::NAN, |(_, n)| n);
         let mut hash = DefaultHasher::new();
         values.map(f32::to_bits).hash(&mut hash);
         needle.to_bits().hash(&mut hash);

@@ -4,7 +4,7 @@ use super::*;
 use houston::ImageData;
 use std::f32::consts::PI;
 
-fn face(size: u32, position: Option<f64>, focus: bool, enabled: bool, muted: bool) -> ImageData {
+pub(super) fn face(size: u32, position: Option<f64>, focus: bool, enabled: bool, muted: bool) -> ImageData {
     let n = size * 2;
     let r = size as f32;
     let sweep = 0.75 * PI;

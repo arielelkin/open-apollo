@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use rack::{Action, ControlId, Hit, HitKind};
+use crate::panel::inserts::editor;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
 pub const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -44,6 +45,9 @@ pub struct Wheel {
 }
 
 struct Turn {
+    // Repeats belong to this turn only. Release, cancellation and receipts
+    // retire the binding even if a new turn starts on the same knob.
+    arrow: Option<(NamedKey, PhysicalKey)>,
     id: ControlId,
     rect: houston::Rect,
     origin: f64,
@@ -54,8 +58,24 @@ struct Turn {
 }
 
 impl Wheel {
+    pub fn editing_insert(&self) -> bool {
+        self.turn.as_ref().is_some_and(|t| editor::belongs(&t.id))
+    }
+
+    pub fn active(&self) -> bool {
+        self.turn.is_some()
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
-        self.turn.as_ref().map(|t| t.end)
+        // The first OS repeat can arrive well after wheel momentum stops.
+        // A held arrow has a physical release, so it needs no idle timer.
+        self.turn.as_ref().filter(|t| t.arrow.is_none()).map(|t| t.end)
+    }
+
+    pub fn release_arrow(&mut self, physical: PhysicalKey) -> Option<Action> {
+        let (_, held) = self.turn.as_ref()?.arrow?;
+        if held != physical { return None; }
+        self.finish()
     }
 
     pub fn finish(&mut self) -> Option<Action> {
@@ -67,12 +87,38 @@ impl Wheel {
         self.finish()
     }
 
+    pub fn editor_arrow(
+        &mut self,
+        hit: &Hit,
+        key: NamedKey,
+        shift: bool,
+        press: Option<(PhysicalKey, bool)>,
+    ) -> Option<Vec<Action>> {
+        let arrow = press.map(|(physical, _)| (key, physical));
+        if matches!(press, Some((_, true))) && !self.turn.as_ref().is_some_and(|t| t.id == hit.id && t.arrow == arrow) {
+            return Some(vec![]);
+        }
+        let delta = if matches!(key, NamedKey::ArrowUp | NamedKey::ArrowRight) { 1. } else { -1. };
+        let actions = self.scroll(std::slice::from_ref(hit), hit.rect.center(), delta, shift, false)?;
+        if let Some(turn) = self.turn.as_mut().filter(|t| t.id == hit.id) {
+            turn.arrow = arrow;
+        }
+        Some(actions)
+    }
+
     /// The front-panel encoders accept plain wheel. Preserve the mixer's
     /// existing Alt gesture for faders and other controls over scroll areas.
     pub fn scroll(&mut self, hits: &[Hit], pos: (f32, f32), lines: f64, fine: bool, alt: bool) -> Option<Vec<Action>> {
         if !lines.is_finite() || lines == 0.0 { return None; }
         let hit = hits.iter().rev().find(|h| h.rect.contains(pos.0, pos.1));
+        // Preserve the original knob hit for double-click and drag. For a
+        // wheel burst use the same fractional accumulator as panel encoders.
+        let encoder = hit.and_then(editor::encoder);
+        let hit = encoder.as_ref().or(hit);
         let end = Instant::now() + Duration::from_millis(120);
+        if self.editing_insert() && self.turn.as_ref().is_some_and(|t| !hit.is_some_and(|h| h.id == t.id)) {
+            return Some(vec![]);
+        }
         // After a physical override or a decline, wait for the wheel to
         // stop before using the replacement grant. The hit may disappear
         // temporarily. Even fractional input or motion against an end
@@ -95,6 +141,7 @@ impl Wheel {
                 let mut actions = Vec::new();
                 if self.turn.as_ref().is_none_or(|t| t.id != *id) {
                     self.turn = Some(Turn {
+                        arrow: None,
                         id: id.clone(), rect: hit.rect, origin: *value, position: *value,
                         steps: *steps, residual: 0.0, end,
                     });
@@ -119,7 +166,8 @@ impl Wheel {
                     let low = f64::from(turn.steps.saturating_sub(*steps));
                     turn.position = turn.position.max(low / scale);
                     let current = (turn.position * scale).round();
-                    (turn.residual + lines).clamp(low - current, scale - current)
+                    let ticks = if editor::belongs(id) && !fine { lines * scale / 64. } else { lines };
+                    (turn.residual + ticks).clamp(low - current, scale - current)
                 };
                 turn.residual = distance.fract();
                 if distance.abs() >= 1.0 {
@@ -128,6 +176,9 @@ impl Wheel {
                 }
                 Some(actions)
             }
+            // Consume scroll momentum over the editor without activating
+            // ratio, EQ In/Out, or dismiss buttons.
+            HitKind::Tap if editor::belongs(id) => Some(vec![]),
             HitKind::Drag { value, .. } | HitKind::Knob { value, .. } if alt => {
                 let step = if fine { WHEEL_STEP_FINE } else { WHEEL_STEP };
                 Some(vec![
@@ -154,8 +205,9 @@ pub fn wheel_actions(hits: &[Hit], x: f32, y: f32, lines: f64, fine: bool, alt: 
 pub fn panel_key(key: &Key, wheel: &Wheel) -> Option<NamedKey> {
     use NamedKey::*;
     match key {
+        Key::Named(k @ (ArrowUp | ArrowDown | ArrowLeft | ArrowRight)) if wheel.editing_insert() => Some(*k),
         Key::Named(k @ (Tab | Enter | Space | ArrowUp | ArrowDown | ArrowLeft | ArrowRight))
-            if wheel.deadline().is_none() => Some(*k),
+            if !wheel.active() => Some(*k),
         _ => None,
     }
 }

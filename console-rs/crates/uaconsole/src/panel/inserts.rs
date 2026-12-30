@@ -1,6 +1,7 @@
 //! A single owner-backed insert per physical strip. Only the local menu
 //! anchor persists across volume updates. Its actions use the current ID.
 use super::*;
+pub mod editor;
 use engine_model::{InputFx, InputFxState};
 use rack::{Control, ControlId, Hit};
 
@@ -50,15 +51,15 @@ pub fn popover(ui: &mut Ui, mixer: &EngineMixer, anchor: &ControlId, area: Rect)
     let Some(slot) = ui.hit_rect(anchor) else { return };
     let Some(session) = mixer.desktop() else { return };
     let Some(fx) = session.input_fx(input) else { return };
-    menu(ui, slot, area, &session.id(), input, &fx);
+    menu(ui, slot, area, (&session.id(), &anchor.strip), input, &fx);
 }
 
-fn menu(ui: &mut Ui, slot: Rect, area: Rect, revision: &str, input: usize, fx: &InputFx) {
-    let reason = fx.reason.or(fx.active.map(|_| "Remove current insert first"));
+fn menu(ui: &mut Ui, slot: Rect, area: Rect, (revision, anchor): (&str, &str), input: usize, fx: &InputFx) {
+    let reason = fx.reason.or(fx.active.filter(|_| fx.editor.is_none()).map(|_| "Remove current insert first"));
     // Keep each choice under the pointer if a panel edit changes its availability.
-    let count = fx.choices.len() + 2;
+    let count = fx.choices.len() + 2 + usize::from(fx.editor.is_some());
     let step = ((area.h - 16.0) / count as f32).clamp(18.0, 29.0);
-    let w = 312.0_f32.min(area.w - 8.0).max(0.0);
+    let w = 350.0_f32.min(area.w - 8.0).max(0.0);
     let h = count as f32 * step + 8.0;
     let x = slot.x.min(area.max_x() - w - 4.0).max(area.x + 4.0);
     let y = (slot.y - h - 4.0).max(area.y + 4.0).min(area.max_y() - h - 4.0);
@@ -76,9 +77,14 @@ fn menu(ui: &mut Ui, slot: Rect, area: Rect, revision: &str, input: usize, fx: &
     label(ui, header.inset(8.0, 0.0, 8.0, 0.0), reason.unwrap_or(&caption), 13.0,
           if reason.is_some() { AMBER } else { DIM }, Align::Left);
     ui.fill(Rect { y: header.max_y() - 1.0, h: 1.0, ..header }, LINE);
+    if let Some(editor) = fx.editor {
+        let r = row(1);
+        label(ui, r.inset(27.0, 0.0, 8.0, 0.0), &format!("Edit {}", editor.effect.title()), 14.0, AMBER, Align::Left);
+        ui.hit(r, action(anchor, &format!("input-edit {input} {}", editor.generation)), HitKind::Tap);
+    }
     let choices = std::iter::once(("off", "No Plug-in")).chain(fx.choices.iter().copied());
     for (i, (key, title)) in choices.enumerate() {
-        let r = row(i + 1);
+        let r = row(i + 1 + usize::from(fx.editor.is_some()));
         let selected = !fx.unknown && fx.state != InputFxState::Pending && fx.active.unwrap_or("off") == key;
         let tint = if selected { GREEN } else if fx.allows(key) { TEXT } else { DIM };
         if selected {
@@ -117,7 +123,7 @@ mod tests {
     fn insert() -> InputFx<'static> {
         InputFx {
             choices: vec![("1176-rec", "1176LN Legacy · REC"), ("1176-mon", "1176LN Legacy · MON")],
-            active: None, reason: None, unknown: false, state: InputFxState::Idle,
+            editor: None, active: None, reason: None, unknown: false, state: InputFxState::Idle,
         }
     }
 
@@ -137,7 +143,7 @@ mod tests {
         assert!(view.route(open[0].clone(), &model).is_empty());
         assert_eq!(view.input_menu, Some(action(REV, "input-menu 1")));
         ui.hit(AREA, action(REV, "stop"), HitKind::Tap);
-        menu(&mut ui, SLOT, AREA, REV, 1, &fx);
+        menu(&mut ui, SLOT, AREA, (REV, REV), 1, &fx);
         assert_eq!(ui.hits.len(), 3);
         let outside = mouse.pointer_down(&ui.hits, 300.0, 456.0, false);
         assert!(view.route(outside[0].clone(), &model).is_empty());
@@ -166,7 +172,7 @@ mod tests {
         keyboard.key(&ui.hits, NamedKey::Tab, false);
         let open = keyboard.key(&ui.hits, NamedKey::Enter, false);
         view.route(open[0].clone(), &model);
-        menu(&mut ui, SLOT, AREA, REV, 1, &fx);
+        menu(&mut ui, SLOT, AREA, (REV, REV), 1, &fx);
         let (x, y) = ui.hits[1].rect.center();
         assert!(keyboard.hover(&ui.hits, x, y));
         let click = Interaction::default().pointer_down(&ui.hits, x, y, false);
@@ -180,7 +186,7 @@ mod tests {
         assert_eq!(reopen, [Action::Tap(action("new", "input-menu 1"))]);
         view.route(reopen[0].clone(), &model);
         let mut popup = Ui::new(&assets);
-        menu(&mut popup, SLOT, AREA, "desktop-13", 1, &fx);
+        menu(&mut popup, SLOT, AREA, ("desktop-13", REV), 1, &fx);
         for key in [NamedKey::Enter, NamedKey::Space] {
             assert_eq!(keyboard.key(&popup.hits, key, false), [Action::Tap(action("desktop-13", "input-dismiss"))]);
         }
@@ -204,7 +210,7 @@ mod tests {
             let fx = InputFx { active, state, ..insert() };
             let mut ui = Ui::new(&assets);
             slot(&mut ui, SLOT, REV, 1, &fx);
-            menu(&mut ui, SLOT, AREA, REV, 1, &fx);
+            menu(&mut ui, SLOT, AREA, (REV, REV), 1, &fx);
             let labels: Vec<_> = ui.list.items.iter().filter_map(|draw| match draw {
                 Draw::Text { text, .. } => Some(text.as_str()),
                 _ => None,
@@ -227,7 +233,7 @@ mod tests {
             fx.active = last;
             let mut ui = Ui::new(&assets);
             slot(&mut ui, SLOT, REV, 1, &fx);
-            menu(&mut ui, SLOT, AREA, REV, 1, &fx);
+            menu(&mut ui, SLOT, AREA, (REV, REV), 1, &fx);
             assert_eq!(ui.hits.len(), 1);
             assert!(dismiss(&ui.hits[0]));
             for draw in &ui.list.items {
@@ -248,7 +254,7 @@ mod tests {
             let mut ui = Ui::new(&assets);
             slot(&mut ui, SLOT, REV, 1, &fx);
             let area = Rect::new(150.25, 82.5, 308.5, 345.25);
-            menu(&mut ui, SLOT, area, REV, 1, &fx);
+            menu(&mut ui, SLOT, area, (REV, REV), 1, &fx);
             assert!(dismiss(&ui.hits[0]));
             assert_eq!(ui.hits.len(), if reason.is_some() { 1 } else { 2 });
             if reason.is_none() { assert_eq!(ui.hits[1].id, action(REV, "input-fx 1 off")); }

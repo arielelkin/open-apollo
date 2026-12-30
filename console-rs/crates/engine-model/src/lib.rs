@@ -39,7 +39,7 @@ pub use panel::{PanelOutput, PanelSurface};
 mod panel_monitor;
 pub use panel_monitor::PanelControl;
 mod desktop;
-pub use desktop::{Desktop, DesktopInput, InputFx, InputFxState};
+pub use desktop::{Desktop, DesktopInput, InputEditor, InputEffect, InputFx, InputFxState};
 
 pub use slots::{SlotInfo, SlotSource};
 

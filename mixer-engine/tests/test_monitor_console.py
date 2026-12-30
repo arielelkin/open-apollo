@@ -197,6 +197,17 @@ async def desktop(record, *, interrupted=False):
                 "text No Plug-in", "click @300,368", "await text Change declined", "text REC",
                 "echo refused", "await text Insert state unknown", "notext 1176LN Legacy",
                 "echo uncertain",
+                "await text Neve 88RS", "click @90,400", "text Edit 1176LN Legacy", "text Neve 88RS Legacy",
+                "click @90,161",
+                "text Input 1 UAD REC · Print FX", "hits panel- 0",
+                "click physical-insert/1176/0/7:PluginStep(4,1)",
+                "await text Waiting for confirmation…", "echo rec-edit-pending",
+                "await text Change declined", "notext Removal declined", "echo rec-edit-refused",
+                "key escape", "click @300,400", "text Edit Neve 88RS", "click @300,161",
+                "text Input 2 UAD MON · Record dry", "text FOUR-BAND EQ", "hits panel- 0",
+                "click physical-insert/eq/1/9:PluginStep(4,1)",
+                "await text Waiting for confirmation…", "echo mon-edit-pending",
+                "await text Insert state unknown", "notext FOUR-BAND EQ", "echo editor-lost",
                 "await text App on another output", "notext 1176", "text OS volume 70%", "echo other-sink",
                 "await text App on another input", "echo other-source",
                 "await text OS input muted", "text OS volume · Muted 70%", "echo muted-source",
@@ -303,6 +314,31 @@ async def desktop(record, *, interrupted=False):
                 await expect("refused")
                 await send("ready", input_fx=[dict(wet, unknown=True), empty])
                 await expect("uncertain")
+                choices = INPUT_CHOICES + [
+                    dict(id="neve88legacy-rec", name="Neve 88RS Legacy · REC"),
+                    dict(id="neve88legacy-mon", name="Neve 88RS Legacy · MON"),
+                    dict(id="neve88-rec", name="Neve 88RS · REC"),
+                    dict(id="neve88-mon", name="Neve 88RS · MON"),
+                ]
+                rec_editor = dict(generation=7, positions=[16384, 20480, 16384, 21823, 0],
+                                  sample=8, needle=32768, pending=False, reason=None)
+                mon_editor = dict(generation=9, positions=[16384, 16384, 16384, 16384, 0],
+                                  sample=0, needle=None, pending=False, reason=None)
+                rec = dict(wet, choices=choices, editor=rec_editor)
+                mon = dict(empty, choices=choices, active="neve88-mon", editor=mon_editor)
+                await send("ready", "input-control 0 7 set 4 1", input_fx=[rec, mon])
+                rec_pending = dict(rec, reason="Adjusting effect…", editor=dict(rec_editor, pending=True))
+                await send("ready", input_fx=[rec_pending, mon])
+                await expect("rec-edit-pending")
+                rec_refused = dict(rec, editor=dict(rec_editor, reason="Change declined"))
+                await send("ready", input_fx=[rec_refused, mon])
+                await expect("rec-edit-refused")
+                await expect(f"desktop-{revision} input-control 1 9 set 4 1")
+                mon_pending = dict(mon, reason="Adjusting effect…", editor=dict(mon_editor, pending=True))
+                await send("ready", input_fx=[rec, mon_pending])
+                await expect("mon-edit-pending")
+                await send("ready", input_fx=[rec, dict(mon, unknown=True)])
+                await expect("editor-lost")
                 await send("ready", volume=70, muted=False, detail="other_sink")
                 await expect("other-sink")
                 await send("ready", volume=70, muted=False, detail="other_source")

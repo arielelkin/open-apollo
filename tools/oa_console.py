@@ -29,6 +29,19 @@ def require(ok, reason):
         raise RuntimeError(reason)
 
 
+def without_meter(state):
+    """Meter frames can overtake a menu click without changing its target."""
+    if "input_fx" not in state:
+        return state
+    strips = []
+    for slot in state["input_fx"]:
+        if "editor" in slot:
+            editor = {k: v for k, v in slot["editor"].items() if k not in ("needle", "sample")}
+            slot = dict(slot, editor=editor)
+        strips.append(slot)
+    return dict(state, input_fx=strips)
+
+
 class Window:
     """Bind edits to the displayed revision, and Stop to this connection."""
 
@@ -36,6 +49,7 @@ class Window:
         self.process = process
         self.revision = 0
         self.start_revision = 0
+        self.menu_revision = 0
         self.last = {}
         self.buffer = b""
         self.quitting = False
@@ -48,6 +62,8 @@ class Window:
         if self.last == state:
             return
         self.revision += 1
+        if without_meter(self.last) != without_meter(state):
+            self.menu_revision = self.revision
         if phase == "starting":
             self.start_revision = self.revision
         self.process.stdin.write((json.dumps(dict(id=self.revision, **state)) + "\n").encode())
@@ -69,11 +85,16 @@ class Window:
         key, _, action = line.partition(b" ")
         if key == f"desktop-{self.revision}".encode():
             return action.decode("ascii")
-        if action == b"stop" and self.last.get("phase") in ("starting", "ready"):
+        # Meter frames can overtake a drag. Edits also carry their own
+        # generation, scoped to this device connection and this insert.
+        menu = action.startswith(b"input-fx ") and self.last.get("phase") == "ready"
+        if ((menu or action == b"stop" or action.startswith(b"input-control "))
+                and self.last.get("phase") in ("starting", "ready")):
             revision = key.removeprefix(b"desktop-")
+            earliest = self.menu_revision if menu else self.start_revision
             if (key.startswith(b"desktop-") and revision.isdigit() and len(revision) <= 16
-                    and self.start_revision <= int(revision) < self.revision):
-                return "stop"
+                    and earliest <= int(revision) < self.revision):
+                return action.decode("ascii")
 
     def stopping(self):
         return self.quitting or self.read() == "stop"
@@ -128,8 +149,9 @@ def interact(window, device, audio):
                     # Reject edits invalidated by a new panel sample or receipt.
                     if action:
                         current = audio.daw_status
-                        if (current.get("input_fx") == status["input_fx"]
-                                and current.get("active") == status.get("active")):
+                        if (current.get("active") and
+                                (action.startswith("input-control ") or
+                                 without_meter(current) == without_meter(status))):
                             audio.input_action(action)
                     updated = audio.daw_status
                     if updated != status:

@@ -278,6 +278,7 @@ impl Panel for PlaceholderPanel {
 
 /// Panels above the mixer, topmost last.
 pub struct OverlayStack {
+    pub input_editor: crate::panel::inserts::editor::Overlay,
     panels: Vec<Box<dyn Panel>>,
     hook: Box<dyn PluginHook>,
     /// Visible window area (points) at the last build; panels are centred in it.
@@ -298,6 +299,7 @@ pub const DIM: Rgba = Rgba {
 impl OverlayStack {
     pub fn new(hook: Box<dyn PluginHook>) -> Self {
         Self {
+            input_editor: Default::default(),
             panels: Vec::new(),
             hook,
             area: Rect::default(),

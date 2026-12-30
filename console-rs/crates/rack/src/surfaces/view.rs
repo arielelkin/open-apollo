@@ -679,7 +679,7 @@ impl ViewState {
         let press = matches!(action, Action::Tap(_) | Action::Toggle(_));
         if press && let C::Desktop(name) = &id.control {
             self.input_menu = None;
-            if name.starts_with("input-menu ") {
+            if name.starts_with("input-menu ") || name.starts_with("input-edit ") {
                 self.input_menu = Some(id);
                 return vec![];
             }

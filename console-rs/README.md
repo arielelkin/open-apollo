@@ -248,8 +248,13 @@ With the optional [live host](../driver/twin-service/README.md#change-the-daw-in
 choose an effect directly in your DAW. Standard track inserts leave the
 recorded file unchanged. On the [input insert profile](../driver/twin-service/README.md#console-input-inserts),
 click **Audio FX** on a MIC or LINE strip. **UAD REC** prints the effect
-into new takes. **UAD MON** keeps the recording dry. Input monitoring
-starts off and can be enabled separately.
+into new takes. **UAD MON** keeps the recording dry. Click the occupied
+slot and choose **Edit** to adjust the 1176LN Legacy or the four EQ
+bands on either Neve 88RS edition. Both EQs start **Out**. Select
+**In** to hear a change. Use the wheel or arrow keys for knobs, Shift
+for fine changes, and click a button to select a ratio or switch EQ.
+**Input monitoring** starts off. Enable it separately after editing.
+Closing the editor keeps the effect active. **No Plug-in** removes it.
 
 The older [fixed 1176 profile](../driver/twin-service/README.md#optional-1176-for-daws)
 retains its disconnected **1176 for DAWs** switch.

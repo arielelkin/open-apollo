@@ -1,0 +1,676 @@
+//! A single modal editor for the owner's confirmed physical input insert.
+use super::*;
+use engine_model::{InputEditor, InputEffect};
+mod neve;
+use plugin_ui::legacy::{LegacyEditor, SIZE};
+use plugin_ui::{ParamSnapshot, ParamSource};
+use rack::{Action, Draw};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub struct Overlay {
+    editor: Option<Editor>,
+    last_poll: Option<Instant>,
+    pub revision: u64,
+}
+
+struct Editor {
+    input: usize,
+    generation: u32,
+    target: Arc<str>,
+    effect: InputEffect,
+    legacy: Option<(LegacyEditor, ParamSnapshot)>,
+    positions: [u32; 5],
+    drag: Option<(usize, u32)>,
+    enabled: bool,
+    can_meter: bool,
+    sample: Option<(Option<u32>, u32, Instant)>,
+}
+
+pub fn belongs(id: &ControlId) -> bool {
+    id.strip.starts_with("physical-insert/")
+}
+
+fn identity(anchor: &ControlId) -> Option<(usize, u32)> {
+    let Control::Desktop(name) = &anchor.control else { return None };
+    let (input, generation) = name.strip_prefix("input-edit ")?.split_once(' ')?;
+    Some((input.parse().ok()?, generation.parse().ok()?))
+}
+
+fn current(mixer: &EngineMixer, input: usize, generation: u32) -> Option<InputEditor<'_>> {
+    let desktop = mixer.desktop()?;
+    let fx = desktop.input_fx(input)?.editor?;
+    (mixer.panel_live() && !desktop.recording() && fx.generation == generation).then_some(fx)
+}
+
+impl Overlay {
+    pub fn build(&mut self, ui: &mut Ui, mixer: &EngineMixer, anchor: Option<&ControlId>, area: Rect) {
+        let slot = anchor.and_then(|anchor| {
+            let (i, g) = identity(anchor)?;
+            if *anchor.strip != mixer.desktop()?.input_menu_id() {
+                return None;
+            }
+            // The strip must still be physically present, even if a stale
+            // desktop status survives longer than the panel's input list.
+            ui.hit_rect(&action(&anchor.strip, &format!("input-menu {i}")))?;
+            current(mixer, i, g).map(|fx| (i, fx))
+        });
+        let Some((input, fx)) = slot else {
+            self.editor = None;
+            self.revision = 0;
+            return;
+        };
+        if self.editor.as_ref().is_none_or(|e| (e.input, e.generation, e.effect) != (input, fx.generation, fx.effect)) {
+            self.editor = Some(Editor::new(input, fx));
+        }
+        let editor = self.editor.as_mut().unwrap();
+        editor.draw(ui, area, fx);
+        // Runtime images keep the same key. Wake the renderer on pixel changes
+        // without including the overlay in the front panel's cached texture.
+        self.revision = ui
+            .list
+            .items
+            .iter()
+            .rev()
+            .find_map(|d| match d {
+                Draw::Image { key, .. } => Some(ui.assets.images.runtime_revision(key)),
+                _ => None,
+            })
+            .unwrap_or(0);
+    }
+
+    pub fn turning(&self) -> bool {
+        self.editor.as_ref().is_some_and(|e| e.drag.is_some())
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some(e) = &mut self.editor {
+            e.drag = None;
+        }
+    }
+
+    fn meter_due(&self, now: Instant) -> Option<(usize, u32)> {
+        let e = self.editor.as_ref()?;
+        let due = self.last_poll.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(200));
+        (due && e.can_meter).then_some((e.input, e.generation))
+    }
+
+    pub fn poll(&mut self, model: &dyn MixerModel, now: Instant) {
+        let Some((input, generation)) = self.meter_due(now) else { return };
+        let Some(mixer) = observer(model) else { return };
+        if current(mixer, input, generation).is_some_and(|fx| fx.can_meter()) {
+            self.last_poll = Some(now);
+            mixer.desktop().unwrap().request_input_control(input, generation, None);
+        }
+    }
+
+    pub fn route(&mut self, model: &mut dyn MixerModel, anchor: Option<&ControlId>, action: &Action) -> bool {
+        if !belongs(action.id()) {
+            return false;
+        }
+        if matches!(&action.id().control, Control::Desktop(name) if &**name == "input-dismiss") {
+            return false;
+        }
+        let Some(e) = &mut self.editor else { return true };
+        if e.target != action.id().strip || anchor.and_then(identity) != Some((e.input, e.generation)) {
+            return true;
+        }
+        let Some(edit) = e.edit(action) else { return true };
+        // Drain queued receipts before committing. A newer meter/volume revision
+        // is harmless, but never rebase the gesture on a changed position.
+        model.pump();
+        if let Some(mixer) = observer(model)
+            && let Some(desktop) = mixer.desktop()
+            && anchor.is_some_and(|id| *id.strip == desktop.input_menu_id())
+            && let Some(fx) = current(mixer, e.input, e.generation)
+            && fx.effect == e.effect
+            && e.positions == fx.positions
+            && fx.enabled()
+        {
+            desktop.request_input_control(e.input, e.generation, Some(edit));
+        }
+        true
+    }
+}
+
+impl Editor {
+    fn new(input: usize, fx: InputEditor) -> Self {
+        let panel = if fx.effect == InputEffect::Legacy1176 { "1176" } else { "eq" };
+        let target: Arc<str> = format!("physical-insert/{panel}/{input}/{}", fx.generation).into();
+        Self {
+            input,
+            generation: fx.generation,
+            effect: fx.effect,
+            legacy: (fx.effect == InputEffect::Legacy1176)
+                .then(|| (LegacyEditor::new(target.clone(), None), ParamSnapshot::capture(&LegacyEditor::preview()))),
+            target,
+            positions: fx.positions,
+            drag: None,
+            enabled: fx.enabled(),
+            can_meter: fx.can_meter(),
+            sample: None,
+        }
+    }
+
+    fn edit(&mut self, action: &Action) -> Option<(usize, u32)> {
+        if !self.enabled {
+            return None;
+        }
+        if let Action::Tap(ControlId { control: Control::Desktop(name), .. }) = action {
+            let step = self.positions[4];
+            return match &**name {
+                "step-up" if step < self.effect.last_step() => Some((4, step + 1)),
+                "step-down" if step > 0 => Some((4, step - 1)),
+                _ => None,
+            };
+        }
+        if let Action::Tap(ControlId { control: Control::PluginStep(4, step @ 0..=4), .. }) = action {
+            return (u32::from(*step) <= self.effect.last_step()).then_some((4, u32::from(*step)));
+        }
+        let Control::PluginParam(k @ 0..=3) = action.id().control else { return None };
+        let k = k as usize;
+        match action {
+            Action::GestureBegin(_) => self.drag = Some((k, self.positions[k])),
+            Action::Reset(_, value) if self.drag.is_none() && value.is_finite() => {
+                let target = self.effect.quantize(k, *value);
+                return (target != self.positions[k]).then_some((k, target));
+            }
+            Action::Set(_, value) | Action::Reset(_, value) if value.is_finite() => {
+                if let Some((i, pos)) = &mut self.drag
+                    && *i == k
+                {
+                    *pos = self.effect.quantize(k, *value);
+                }
+            }
+            Action::GestureEnd(_) => return self.drag.take().filter(|&(i, pos)| i == k && pos != self.positions[i]),
+            _ => (),
+        }
+        None
+    }
+
+    fn needle(&mut self, fx: InputEditor, now: Instant) -> f32 {
+        let Some(n) = fx.needle else {
+            self.sample = None;
+            return f32::NAN;
+        };
+        if self.sample.is_none_or(|(s, v, _)| (s, v) != (fx.sample, n)) {
+            self.sample = Some((fx.sample, n, now));
+        }
+        if now.duration_since(self.sample.unwrap().2) < Duration::from_secs(1) { n as f32 / 65536. } else { f32::NAN }
+    }
+
+    fn draw(&mut self, ui: &mut Ui, area: Rect, fx: InputEditor) {
+        if self.positions != fx.positions || !fx.enabled() {
+            self.drag = None;
+        }
+        self.enabled = fx.enabled();
+        self.can_meter = fx.can_meter();
+        self.positions = fx.positions;
+        let mut positions = fx.positions;
+        if let Some((k, value)) = self.drag {
+            positions[k] = value;
+        }
+        let scale = ((area.w - 24.) / SIZE.0 as f32).min((area.h - 84.) / SIZE.1 as f32).clamp(0., 1.);
+        let (w, h) = (SIZE.0 as f32 * scale, SIZE.1 as f32 * scale);
+        let (cx, cy) = area.center();
+        let face = Rect::new(cx - w / 2., cy - h / 2., w, h);
+        let body = face.inset(-1., -34., -1., -30.);
+        ui.hits.clear();
+        ui.fill(area, crate::overlay::DIM);
+        ui.hit(area, action(&self.target, "input-dismiss"), HitKind::Tap);
+        ui.fill(body, LINE);
+        ui.fill(body.inset(1., 1., 1., 1.), CARD);
+        ui.hit(body, action(&self.target, "input-body"), HitKind::Tap);
+        let header = Rect::new(face.x + 12., body.y, w - 55., 34.);
+        label(ui, Rect { w: 72., ..header }, &format!("Input {}", self.input + 1), 15., TEXT, Align::Left);
+        let (mode, tint) =
+            if fx.mode == "REC" { ("UAD REC · Print FX", RED) } else { ("UAD MON · Record dry", GREEN) };
+        label(ui, header.inset(74., 0., 0., 0.), mode, 13., tint, Align::Left);
+        let needle = self.needle(fx, Instant::now());
+        if let Some((panel, params)) = &mut self.legacy {
+            for (i, pos) in positions.into_iter().enumerate() {
+                params.set(i as u16, pos as f64 / if i == 4 { 4. } else { 32768. });
+            }
+            panel.build_with_needle(ui, face, params, true, needle);
+        } else {
+            neve::draw(ui, face, &self.target, fx, positions, self.drag.map(|(i, _)| i));
+        }
+        let close = Rect::new(face.max_x() - 33., body.y + 3., 29., 27.);
+        label(ui, close, "×", 21., TEXT, Align::Center);
+        ui.hit(close, action(&self.target, "input-dismiss"), HitKind::Tap);
+        let hint = if fx.pending {
+            "Waiting for confirmation…"
+        } else {
+            fx.reason
+                .unwrap_or("Drag or scroll    ·    Tab and arrows    ·    Shift for fine control    ·    Esc to close")
+        };
+        label(
+            ui,
+            Rect::new(face.x + 10., face.max_y(), w - 20., 29.),
+            hint,
+            12.,
+            if fx.enabled() { DIM } else { AMBER },
+            Align::Center,
+        );
+    }
+}
+
+pub fn encoder(hit: &Hit) -> Option<Hit> {
+    let HitKind::Knob { value, span, .. } = hit.kind else { return None };
+    if !belongs(&hit.id) {
+        return None;
+    }
+    let stride = if hit.id.strip.starts_with("physical-insert/eq/") {
+        InputEffect::Neve88.stride()
+    } else {
+        InputEffect::Legacy1176.stride()
+    };
+    Some(Hit { kind: HitKind::Encoder { value, span, steps: (32768 / stride) as u16 }, ..hit.clone() })
+}
+
+pub fn step_button(hit: &Hit, up: bool) -> Vec<Action> {
+    if !matches!(hit.id.control, Control::PluginStep(4, _)) {
+        return vec![];
+    }
+    vec![Action::Tap(action(&hit.id.strip, if up { "step-up" } else { "step-down" }))]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rack::Interaction;
+    use winit::keyboard::NamedKey;
+
+    const AREA: Rect = Rect::new(0., 0., 960., 570.);
+    const FX: InputEditor<'static> = InputEditor {
+        effect: InputEffect::Legacy1176,
+        generation: 17,
+        positions: [16384, 20480, 16384, 21823, 0],
+        sample: Some(31),
+        needle: Some(49152),
+        pending: false,
+        reason: None,
+        mode: "MON",
+    };
+
+    #[test]
+    fn both_88rs_editions_use_the_same_eq_controls_and_keep_print_mode_visible() {
+        let assets = assets();
+        for (effect, mode) in [(InputEffect::Neve88Legacy, "REC"), (InputEffect::Neve88, "MON")] {
+            let fx = InputEditor { effect, mode, positions: [16384, 16384, 16384, 16384, 0], needle: None, ..FX };
+            let mut editor = Editor::new(0, fx);
+            assert!(editor.legacy.is_none());
+            let mut ui = Ui::new(&assets);
+            editor.draw(&mut ui, AREA, fx);
+            let titles: Vec<_> = ui
+                .list
+                .items
+                .iter()
+                .filter_map(|d| match d {
+                    Draw::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            for label in [
+                effect.title(),
+                "LF",
+                "147 Hz",
+                "LMF",
+                "691 Hz",
+                "HMF",
+                "2.90 kHz",
+                "HF",
+                "6.98 kHz",
+                "OUT",
+                "IN",
+                "0%",
+                if mode == "REC" { "UAD REC · Print FX" } else { "UAD MON · Record dry" },
+            ] {
+                assert!(titles.contains(&label));
+            }
+            assert_eq!(ui.hits.len(), 9);
+            for k in 0..4 {
+                let (x, y) = ui.hits[k + 2].rect.center();
+                let one = crate::input::wheel_actions(&ui.hits, x, y, 1., true, false).unwrap();
+                assert_eq!(one.iter().filter_map(|a| editor.edit(a)).collect::<Vec<_>>(), [(k, 16640)]);
+            }
+            let mut mouse = Interaction::default();
+            let (x, y) = ui.hits[7].rect.center();
+            assert_eq!(editor.edit(&mouse.pointer_down(&ui.hits, x, y, false)[0]), Some((4, 1)));
+            let previous = ui.hits[7].id.clone();
+            editor.draw(&mut Ui::new(&assets), AREA, InputEditor { reason: Some("Read only"), ..fx });
+            assert!(editor.edit(&Action::Tap(previous)).is_none());
+        }
+    }
+
+    #[test]
+    fn swipe_momentum_never_activates_buttons_even_across_receipts() {
+        let assets = assets();
+        for effect in [InputEffect::Legacy1176, InputEffect::Neve88, InputEffect::Neve88Legacy] {
+            let mut fx = InputEditor { effect, mode: "REC", positions: [16384, 16384, 16384, 16384, 0], ..FX };
+            let mut editor = Editor::new(1, fx);
+            let mut wheel = crate::input::Wheel::default();
+            for (pending, selected) in [(false, 0), (true, 0), (false, 1)] {
+                fx.pending = pending;
+                fx.positions[4] = selected;
+                let mut ui = Ui::new(&assets);
+                editor.draw(&mut ui, AREA, fx);
+                for button in ui.hits.iter().filter(|h| matches!(h.id.control, Control::PluginStep(4, _))) {
+                    for lines in [0.0625, 0.0625, -0.0625, -1., 2., 0.0625] {
+                        assert!(wheel.scroll(&ui.hits, button.rect.center(), lines, false, false).unwrap().is_empty());
+                    }
+                }
+                assert!(wheel.finish().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn neve_out_retains_focus_while_pending_and_arrows_require_a_fresh_press() {
+        use winit::keyboard::{KeyCode, PhysicalKey};
+        let assets = assets();
+        let mut fx = InputEditor { effect: InputEffect::Neve88, positions: [16384, 16384, 16384, 16384, 1], ..FX };
+        let mut editor = Editor::new(0, fx);
+        let mut ui = Ui::new(&assets);
+        editor.draw(&mut ui, AREA, fx);
+        let mut keyboard = Keyboard::default();
+        let mut view = ViewState::default();
+        view.input_menu = Some(action("input-menu-8", "input-edit 0 17"));
+        keyboard.sync_menu(&mut view, &ui.hits);
+        for _ in 0..5 {
+            keyboard.key(&ui.hits, NamedKey::Tab, false);
+        }
+        let out = keyboard.key(&ui.hits, NamedKey::Enter, false);
+        assert_eq!(editor.edit(&out[0]), Some((4, 0)));
+        fx.pending = true;
+        let mut busy = Ui::new(&assets);
+        editor.draw(&mut busy, AREA, fx);
+        keyboard.sync_menu(&mut view, &busy.hits);
+        assert_eq!(keyboard.key(&busy.hits, NamedKey::Enter, false), out);
+        assert_eq!(keyboard.key(&busy.hits, NamedKey::Space, false), out);
+        assert!(editor.edit(&out[0]).is_none());
+        fx.pending = false;
+        fx.positions[4] = 0;
+        let mut confirmed = Ui::new(&assets);
+        editor.draw(&mut confirmed, AREA, fx);
+        keyboard.sync_menu(&mut view, &confirmed.hits);
+        let mut arrow = |repeat| {
+            keyboard.press(&confirmed.hits, NamedKey::ArrowUp, PhysicalKey::Code(KeyCode::ArrowUp), false, repeat, true)
+        };
+        assert!(arrow(true).is_empty());
+        assert_eq!(editor.edit(&arrow(false)[0]), Some((4, 1)));
+        assert!(view.input_menu.is_some());
+    }
+
+    #[test]
+    fn edit_menu_opens_locally_and_outside_click_returns_to_the_strip() {
+        let assets = assets();
+        let mut ui = Ui::new(&assets);
+        let mut mouse = Interaction::default();
+        let mut view = ViewState::default();
+        let model = rack::PreviewMixer::default();
+        let fx = InputFx {
+            choices: vec![("1176-mon", "1176LN Legacy · MON")],
+            active: Some("1176-mon"),
+            reason: None,
+            state: InputFxState::Idle,
+            unknown: false,
+            editor: Some(FX),
+        };
+        menu(&mut ui, Rect::new(200., 420., 190., 27.), AREA, ("desktop-8", "input-menu-7"), 1, &fx);
+        assert!(ui.list.items.iter().any(|d| matches!(d,Draw::Text{text,..} if text == "Edit 1176LN Legacy")));
+        let (x, y) = ui.hits[1].rect.center();
+        view.input_menu = Some(action("input-menu-7", "input-menu 1"));
+        let mut keyboard = Keyboard::default();
+        keyboard.sync_menu(&mut view, &ui.hits);
+        assert!(keyboard.hover(&ui.hits, x, y));
+        let open = mouse.pointer_down(&ui.hits, x, y, false);
+        assert!(view.route(open[0].clone(), &model).is_empty());
+        assert_eq!(view.input_menu.as_ref().and_then(identity), Some((1, 17)));
+        let mut editor = Editor::new(1, FX);
+        editor.draw(&mut ui, AREA, FX);
+        keyboard.sync_menu(&mut view, &ui.hits);
+        assert!(keyboard.key(&ui.hits, NamedKey::ArrowUp, false).is_empty());
+        keyboard.key(&ui.hits, NamedKey::Tab, false);
+        assert!(!keyboard.key(&ui.hits, NamedKey::ArrowUp, false).is_empty());
+        let close = mouse.pointer_down(&ui.hits, 5., 5., false);
+        assert!(view.route(close[0].clone(), &model).is_empty());
+        assert!(view.input_menu.is_none());
+        let ordinary = Action::Tap(action("desktop-9", "stop"));
+        assert!(!belongs(ordinary.id()));
+        assert_eq!(view.route(ordinary.clone(), &model), vec![rack::Effect::Model(ordinary)]);
+    }
+
+    #[test]
+    fn double_click_and_standalone_reset_commit_each_factory_cell_once() {
+        let assets = assets();
+        let mut mouse = Interaction::default();
+        for (effect, expected) in [(InputEffect::Legacy1176, 21823), (InputEffect::Neve88, 16384)] {
+            let fx = InputEditor { effect, positions: [16384, 16384, 16384, 0, 0], ..FX };
+            let mut editor = Editor::new(0, fx);
+            let mut ui = Ui::new(&assets);
+            editor.draw(&mut ui, AREA, fx);
+            let (x, y) = ui.hits[5].rect.center();
+            let reset = mouse.pointer_down(&ui.hits, x, y, true);
+            assert!(matches!(reset.as_slice(), [Action::GestureBegin(_), Action::Reset(_, _), Action::GestureEnd(_)]));
+            assert_eq!(reset.iter().filter_map(|a| editor.edit(a)).collect::<Vec<_>>(), [(3, expected)]);
+            assert_eq!(editor.edit(&reset[1]), Some((3, expected)));
+            assert!(mouse.pointer_up().is_empty());
+        }
+    }
+
+    #[test]
+    fn rec_eq_arrow_repeats_cannot_start_or_switch_turns() {
+        use crate::input::Wheel;
+        use winit::keyboard::{KeyCode, PhysicalKey};
+        let assets = assets();
+        let mut fx = InputEditor {
+            effect: InputEffect::Neve88,
+            mode: "REC",
+            positions: [16384, 16384, 16384, 16384, 1],
+            ..FX
+        };
+        let mut editor = Editor::new(0, fx);
+        let mut ui = Ui::new(&assets);
+        editor.draw(&mut ui, AREA, fx);
+        let mut keyboard = Keyboard::default();
+        let mut wheel = Wheel::default();
+        let up = PhysicalKey::Code(KeyCode::ArrowUp);
+        let arrow = |keyboard: &Keyboard, hits: &[Hit], wheel: &mut Wheel, physical, repeat| {
+            keyboard.editor_arrow(hits, NamedKey::ArrowUp, false, Some((physical, repeat)), wheel).unwrap()
+        };
+        // A press in empty space cannot acquire a target by hovering later.
+        assert!(arrow(&keyboard, &ui.hits, &mut wheel, up, false).is_empty());
+        let (x, y) = ui.hits[2].rect.center();
+        assert!(keyboard.hover(&ui.hits, x, y));
+        assert!(arrow(&keyboard, &ui.hits, &mut wheel, up, true).is_empty());
+        for repeat in [false, true, true] {
+            assert!(wheel.finish_if_due(Instant::now() + Duration::from_millis(500)).is_none());
+            let actions = arrow(&keyboard, &ui.hits, &mut wheel, up, repeat);
+            assert!(matches!(actions.last(), Some(Action::Set(..))));
+            for a in actions {
+                assert!(editor.edit(&a).is_none());
+            }
+        }
+        assert!(arrow(&keyboard, &ui.hits, &mut wheel, PhysicalKey::Code(KeyCode::ArrowRight), true).is_empty());
+        let (x, y) = ui.hits[3].rect.center();
+        assert!(keyboard.hover(&ui.hits, x, y));
+        assert!(arrow(&keyboard, &ui.hits, &mut wheel, up, true).is_empty());
+        assert!(wheel.deadline().is_none());
+        assert!(crate::input::panel_key(&winit::keyboard::Key::Named(NamedKey::Tab), &wheel).is_none());
+        assert!(wheel.release_arrow(PhysicalKey::Code(KeyCode::ArrowRight)).is_none());
+        let end = wheel.release_arrow(up).unwrap();
+        assert!(wheel.release_arrow(up).is_none());
+        let (index, value) = editor.edit(&end).unwrap();
+        assert_eq!((index, value), (0, 16384 + 3 * 512));
+        assert!(arrow(&keyboard, &ui.hits, &mut wheel, up, true).is_empty());
+        fx.positions[index] = value;
+        editor.draw(&mut ui, AREA, fx);
+        assert!(arrow(&keyboard, &ui.hits, &mut wheel, up, true).is_empty());
+        assert!(!wheel.active());
+        for a in wheel.scroll(&ui.hits, (x, y), 1., false, false).unwrap() {
+            assert!(editor.edit(&a).is_none());
+        }
+        assert!(arrow(&keyboard, &ui.hits, &mut wheel, up, true).is_empty());
+        let fresh = arrow(&keyboard, &ui.hits, &mut wheel, up, false);
+        assert!(matches!(fresh.as_slice(), [Action::Set(id, _)] if id == &ui.hits[3].id));
+        // A receipt that invalidates a turn cannot revive it on the same control.
+        assert!(editor.edit(&fresh[0]).is_none());
+        assert!(editor.drag.is_some());
+        fx.positions[1] += 256;
+        editor.draw(&mut ui, AREA, fx);
+        assert!(editor.drag.is_none());
+        wheel.finish();
+        assert!(arrow(&keyboard, &ui.hits, &mut wheel, up, true).is_empty());
+        assert!(wheel.release_arrow(up).is_none());
+        let fresh = arrow(&keyboard, &ui.hits, &mut wheel, up, false);
+        assert!(matches!(fresh.as_slice(), [Action::GestureBegin(_), Action::Set(_, _)]));
+        assert_eq!(wheel.release_arrow(up), Some(Action::GestureEnd(ui.hits[3].id.clone())));
+    }
+
+    #[test]
+    fn wheel_and_arrows_share_one_idle_commit_and_drop_invalidated_previews() {
+        use crate::input::Wheel;
+        let assets = assets();
+        let mut editor = Editor::new(0, FX);
+        let mut ui = Ui::new(&assets);
+        editor.draw(&mut ui, AREA, FX);
+        let pos = ui.hits[2].rect.center();
+        let mut wheel = Wheel::default();
+        let mut keyboard = Keyboard::default();
+        keyboard.key(&ui.hits, NamedKey::Tab, false);
+        for amount in [2., 0.0625, 0.4375] {
+            for a in wheel.scroll(&ui.hits, pos, amount, false, false).unwrap() {
+                assert!(editor.edit(&a).is_none());
+            }
+        }
+        assert!(wheel.editing_insert());
+        for (key, fine) in [(NamedKey::ArrowUp, false), (NamedKey::ArrowDown, true)] {
+            for a in keyboard.editor_arrow(&ui.hits, key, fine, None, &mut wheel).unwrap() {
+                assert!(editor.edit(&a).is_none());
+            }
+        }
+        let deadline = wheel.deadline().unwrap();
+        assert!(wheel.finish_if_due(deadline - Duration::from_millis(1)).is_none());
+        assert_eq!(editor.edit(&wheel.finish_if_due(deadline).unwrap()), Some((0, 18112)));
+        assert!(wheel.finish().is_none());
+        for blocked in [InputEditor { pending: true, ..FX }, InputEditor { reason: Some("Busy"), ..FX }] {
+            for a in wheel.scroll(&ui.hits, pos, 1., false, false).unwrap() {
+                editor.edit(&a);
+            }
+            editor.draw(&mut Ui::new(&assets), AREA, blocked);
+            editor.draw(&mut Ui::new(&assets), AREA, FX);
+            assert!(editor.edit(&wheel.finish().unwrap()).is_none());
+        }
+        let mut overlay = Overlay { editor: Some(editor), ..Default::default() };
+        let mut model = rack::PreviewMixer::default();
+        let anchor = action("input-menu-7", "input-edit 0 17");
+        for a in wheel.scroll(&ui.hits, pos, 1., false, false).unwrap() {
+            assert!(overlay.route(&mut model, Some(&anchor), &a));
+        }
+        assert!(overlay.turning());
+        overlay.cancel();
+        assert!(!overlay.turning());
+        let end = wheel.finish().unwrap();
+        assert!(overlay.route(&mut model, None, &end));
+        overlay.editor = Some(Editor::new(0, InputEditor { generation: 18, ..FX }));
+        assert!(overlay.route(&mut model, Some(&action("input-menu-8", "input-edit 0 18")), &end));
+        assert!(!overlay.turning());
+    }
+
+    #[test]
+    fn drag_commits_once_even_as_the_needle_changes_and_busy_cancels_the_preview() {
+        let assets = assets();
+        let mut editor = Editor::new(1, FX);
+        let mut ui = Ui::new(&assets);
+        editor.draw(&mut ui, AREA, FX);
+        let mut mouse = Interaction::default();
+        let (x, y) = ui.hits[2].rect.center();
+        for a in mouse.pointer_down(&ui.hits, x, y, false).into_iter().chain(mouse.pointer_move(x, y - 22., false)) {
+            assert!(editor.edit(&a).is_none());
+        }
+        let mut updated = Ui::new(&assets);
+        editor.draw(&mut updated, AREA, InputEditor { needle: Some(42000), ..FX });
+        let preview = editor.drag.unwrap();
+        assert_eq!(preview.0, 0);
+        assert!(preview.1 > 16384);
+        assert_eq!(preview.1 % 64, 0);
+        let release = &mouse.pointer_up()[0];
+        assert_eq!(editor.edit(release), Some(preview));
+        assert_eq!(editor.edit(release), None);
+        assert_eq!(editor.positions, FX.positions);
+        for a in mouse.pointer_down(&ui.hits, x, y, false).into_iter().chain(mouse.pointer_move(x, y + 15., false)) {
+            assert!(editor.edit(&a).is_none());
+        }
+        editor.draw(&mut Ui::new(&assets), AREA, InputEditor { pending: true, ..FX });
+        assert_eq!(editor.edit(&mouse.pointer_up()[0]), None);
+        assert!(editor.drag.is_none());
+    }
+
+    #[test]
+    fn editor_focus_wheel_ratio_and_dismissal_use_shared_hits() {
+        let assets = assets();
+        let mut editor = Editor::new(1, FX);
+        let mut ui = Ui::new(&assets);
+        editor.draw(&mut ui, AREA, FX);
+        assert!(dismiss(&ui.hits[0]));
+        assert!(dismiss(ui.hits.last().unwrap()));
+        assert!(ui.list.items.iter().any(|d| matches!(d,Draw::Text{text,..} if text == "UAD MON · Record dry")));
+        let mut keyboard = Keyboard::default();
+        keyboard.key(&ui.hits, NamedKey::Tab, false);
+        let up = keyboard.key(&ui.hits, NamedKey::ArrowUp, false);
+        let (x, y) = ui.hits[2].rect.center();
+        assert_eq!(crate::input::wheel_actions(&ui.hits, x, y, 1., false, false).unwrap(), up);
+        assert_eq!(up.iter().filter_map(|a| editor.edit(a)).collect::<Vec<_>>(), [(0, 16896)]);
+        for _ in 0..8 {
+            keyboard.key(&ui.hits, NamedKey::Tab, false);
+        }
+        let all = keyboard.key(&ui.hits, NamedKey::Enter, false);
+        assert_eq!(editor.edit(&all[0]), Some((4, 4)));
+        assert_eq!(editor.edit(&keyboard.key(&ui.hits, NamedKey::ArrowUp, false)[0]), Some((4, 1)));
+        assert_eq!(FX.effect.quantize(3, 21824. / 32768.), 21823);
+        let mut view = ViewState::default();
+        view.input_menu = Some(action("desktop-14", "input-edit 1 17"));
+        assert!(keyboard.escape(&mut view));
+        assert!(view.input_menu.is_none());
+        assert!(keyboard.key(&[], NamedKey::ArrowUp, false).is_empty());
+    }
+
+    #[test]
+    fn only_a_visible_ready_compressor_polls_and_only_five_times_per_second() {
+        let now = Instant::now();
+        let mut overlay = Overlay::default();
+        assert_eq!(overlay.meter_due(now), None);
+        overlay.editor = Some(Editor::new(1, FX));
+        assert_eq!(overlay.meter_due(now), Some((1, 17)));
+        overlay.last_poll = Some(now);
+        assert_eq!(overlay.meter_due(now + Duration::from_millis(199)), None);
+        let later = now + Duration::from_millis(200);
+        assert_eq!(overlay.meter_due(later), Some((1, 17)));
+        let assets = assets();
+        let read_only = InputEditor { reason: Some("Turn input monitoring off first"), ..FX };
+        let editor = overlay.editor.as_mut().unwrap();
+        editor.draw(&mut Ui::new(&assets), AREA, read_only);
+        assert!(!editor.enabled);
+        assert_eq!(overlay.meter_due(later), Some((1, 17)));
+        overlay.editor.as_mut().unwrap().draw(&mut Ui::new(&assets), AREA, InputEditor { pending: true, ..FX });
+        assert_eq!(overlay.meter_due(later), None);
+        for effect in [InputEffect::Neve88, InputEffect::Neve88Legacy] {
+            overlay.editor = Some(Editor::new(1, InputEditor { effect, ..FX }));
+            assert_eq!(overlay.meter_due(later), None);
+        }
+        overlay.editor = None;
+        assert_eq!(overlay.meter_due(later), None);
+    }
+
+    #[test]
+    fn meter_uses_calibrated_travel_and_expires_without_a_fresh_sample() {
+        let now = Instant::now();
+        let mut editor = Editor::new(1, FX);
+        assert_eq!(editor.needle(FX, now), 0.75);
+        let later = now + Duration::from_secs(1);
+        assert!(editor.needle(FX, later).is_nan());
+        assert_eq!(editor.needle(InputEditor { sample: Some(32), ..FX }, later), 0.75);
+        assert!(editor.needle(InputEditor { needle: None, ..FX }, later).is_nan());
+    }
+}

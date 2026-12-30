@@ -861,6 +861,206 @@ elapsed_hrtimer_play {self.generation}
             self.assertEqual(fx.slot(0, True)["active"], "1176-rec")
             self.assertNotIn("state", fx.slot(0, True))
 
+    def test_physical_editors_require_their_installation_and_confirmed_input(self):
+        self.replace(twin, "trusted", lambda path: path.lstat())
+        self.replace(twin, "input_profile", Mock(return_value=True))
+        markers = twin.profile.ROOT
+        markers.mkdir()
+        (markers / "desktop-1176").touch()
+        text = panel(1)
+        decoded = twin.decode(text)[1]
+        for marker, key, code, name, positions in (
+            (None, "1176-rec", 13, "1176LN Legacy · REC", None),
+            ("live-controls", "1176-mon", 14, "1176LN Legacy · MON",
+             [16384, 20480, 16384, 21823, 0]),
+            ("neve88legacy", "neve88legacy-rec", 17, "Neve 88RS Legacy · REC",
+             [16384, 16384, 16384, 16384, 0]),
+            ("neve88", "neve88-mon", 20, "Neve 88RS · MON",
+             [16384, 16384, 16384, 16384, 0]),
+        ):
+            if marker:
+                (markers / ("desktop-" + marker)).touch()
+            owner, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with self.subTest(key=key), owner, peer:
+                fx = twin.InputFx(owner)
+                fx.update(decoded, text)
+                initial = fx.slot(1, True)
+                self.assertIsNone(initial["active"])
+                self.assertNotIn("editor", initial)
+                self.assertIn(dict(id=key, name=name), initial["choices"])
+                if marker in (None, "live-controls"):
+                    self.assertFalse(any(c["id"].startswith("neve") for c in initial["choices"]))
+                fx.request("input-fx 1 " + key)
+                self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), fx.packet.pack(4, 1, 65536 + code))
+                self.assertNotIn("editor", fx.slot(1, True))
+                peer.send(fx.packet.pack(0x80000004, 1, 0))
+                fx.poll()
+                slot = fx.slot(1, True)
+                self.assertEqual(slot["active"], key)
+                self.assertEqual(slot.get("editor", {}).get("positions"), positions)
+                self.assertNotIn("editor", fx.slot(1, False))
+                if marker not in ("neve88legacy", "neve88"):
+                    continue
+                fx.request("input-control 1 1 meter")
+                fx.request("input-control 1 1 set 0 16512")
+                with self.assertRaises(BlockingIOError):
+                    peer.recv(16, socket.MSG_DONTWAIT)
+                fx.request("input-control 1 1 set 4 1")
+                self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT),
+                                 fx.packet.pack(6, 2, code << 20 | 1 << 19 | 4 << 16 | 1))
+                peer.send(fx.packet.pack(0x80000006, 2, fx.confirmed | 1))
+                fx.poll()
+                self.assertEqual(fx.slot(1, True)["editor"]["positions"][4], 1)
+                permission = markers / ("desktop-" + marker)
+                permission.unlink()
+                fx.request("input-control 1 1 set 4 0")
+                with self.assertRaises(BlockingIOError):
+                    peer.recv(16, socket.MSG_DONTWAIT)
+                blocked = fx.slot(1, True)
+                self.assertEqual(blocked["editor"]["reason"], "Controls unavailable")
+                self.assertEqual(blocked["active"], key)
+                self.assertIsNone(blocked["reason"])
+                permission.touch()
+                for op, ticket, choice in ((5, 3, "off"), (4, 4, key)):
+                    fx.request("input-fx 1 " + choice)
+                    self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), fx.packet.pack(op, ticket, 65536 + code))
+                    peer.send(fx.packet.pack(0x80000000 | op, ticket, 0))
+                    fx.poll()
+                self.assertEqual(fx.slot(1, True)["editor"]["generation"], 4)
+                fx.request("input-control 1 1 set 4 1")
+                with self.assertRaises(BlockingIOError):
+                    peer.recv(16, socket.MSG_DONTWAIT)
+
+    def test_physical_1176_meter_expiry_and_queued_set_receipts(self):
+        self.replace(twin.InputFx, "installed", Mock(side_effect=lambda marker: marker in ("live-controls", "1176")))
+        self.replace(twin, "input_profile", Mock(return_value=True))
+        owner, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with owner, peer:
+            fx = twin.InputFx(owner)
+            text = panel(1)
+            decoded = twin.decode(text)[1]
+            fx.update(decoded, text)
+            fx.request("input-fx 0 1176-rec")
+            self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), fx.packet.pack(4, 1, 13))
+            peer.send(fx.packet.pack(0x80000004, 1, 0))
+            fx.poll()
+            before = fx.slot(0, True)["editor"]
+            self.assertEqual(before["generation"], 1)
+            self.assertIsNone(before["needle"])
+
+            fx.request("input-control 0 2 set 0 16448")
+            fx.request("input-control 0 1 meter")
+            self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), fx.packet.pack(7, 2, 13 << 20))
+            fx.request("input-control 0 1 set 0 16448")
+            self.assertTrue(fx.slot(0, True)["editor"]["pending"])
+            fx.request("input-control 0 1 set 1 16512")
+            fx.request("input-fx 0 off")
+            with self.assertRaises(BlockingIOError):
+                peer.recv(16, socket.MSG_DONTWAIT)
+            peer.send(fx.packet.pack(0x80000007, 2, fx.confirmed | 32768))
+            fx.update(decoded, text)
+            self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), fx.packet.pack(6, 3, 13 << 20 | 16448))
+            waiting = fx.slot(0, True)["editor"]
+            self.assertEqual((waiting["needle"], waiting["sample"]), (32768, 2))
+            self.assertNotIn("state", fx.slot(0, True))
+            self.assertTrue(waiting["pending"])
+            self.assertEqual(waiting["positions"], before["positions"])
+            self.advance(.76)
+            self.assertIsNone(fx.slot(0, True)["editor"]["needle"])
+
+            fx.request("input-control 0 1 set 0 16512")
+            peer.send(fx.packet.pack(0x80000006, 3, fx.confirmed | 16448))
+            fx.update(decoded, text)
+            self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), fx.packet.pack(6, 4, 13 << 20 | 16512))
+            peer.send(fx.packet.pack(0x80000006, 4, 1))
+            fx.update(decoded, text)
+            refused = fx.slot(0, True)
+            self.assertEqual(refused["active"], "1176-rec")
+            self.assertFalse(refused["editor"]["pending"])
+            self.assertEqual(refused["editor"]["positions"][0], 16448)
+            self.assertEqual(refused["editor"]["reason"], "Change declined")
+            self.assertIsNone(refused["reason"])
+            self.assertNotIn("state", refused)
+            self.assertEqual(before["positions"][0], 16384)
+
+            self.advance(3)
+            for ticket, result in ((5, fx.confirmed | 12345), (6, 1)):
+                fx.request("input-control 0 1 meter")
+                self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), fx.packet.pack(7, ticket, 13 << 20))
+                peer.send(fx.packet.pack(0x80000007, ticket, result))
+                fx.update(decoded, text)
+                editor = fx.slot(0, True)["editor"]
+                self.assertEqual(editor["needle"], 12345 if ticket == 5 else None)
+                self.assertIsNone(editor["reason"])
+            fx.request("input-control 0 1 set 0 16512")
+            self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), fx.packet.pack(6, 7, 13 << 20 | 16512))
+            peer.shutdown(socket.SHUT_WR)
+            fx.update(decoded, text)
+            self.assertTrue(fx.slot(0, True)["unknown"])
+            self.assertNotIn("editor", fx.slot(0, True))
+            self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), b"")
+
+    def test_failed_grant_check_on_a_meter_tick_does_not_drop_the_insert(self):
+        grants = Mock(return_value=True)
+        profile = Mock(return_value=True)
+        self.replace(twin.InputFx, "installed", grants)
+        self.replace(twin, "input_profile", profile)
+        owner, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with owner, peer:
+            fx = twin.InputFx(owner)
+            text = panel(1)
+            decoded = twin.decode(text)[1]
+            fx.update(decoded, text)
+            fx.request("input-fx 0 1176-rec")
+            peer.recv(16, socket.MSG_DONTWAIT)
+            peer.send(fx.packet.pack(0x80000004, 1, 0))
+            fx.update(decoded, text)
+            for ticket, denied in enumerate((profile, grants), start=2):
+                fx.request("input-control 0 1 meter")
+                self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), fx.packet.pack(7, ticket, 13 << 20))
+                peer.send(fx.packet.pack(0x80000007, ticket, fx.confirmed | 1024))
+                fx.update(decoded, text)
+                self.assertEqual(fx.slot(0, True)["editor"]["needle"], 1024)
+                denied.return_value = False
+                fx.request("input-control 0 1 meter")
+                denied.return_value = True
+                editor = fx.slot(0, True)["editor"]
+                self.assertIsNone(editor["needle"])
+                self.assertIsNone(editor["reason"])
+                self.assertEqual(fx.sequence, ticket)
+                with self.assertRaises(BlockingIOError):
+                    peer.recv(16, socket.MSG_DONTWAIT)
+            fx.request("input-fx 0 off")
+            self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), fx.packet.pack(5, 4, 13))
+
+    def test_meter_frames_do_not_discard_a_menu_click_or_retarget_it(self):
+        window = console.Window(SimpleNamespace(stdin=io.BytesIO()))
+        window.show("starting")
+        for sample, needle in ((0, None), (2, 20000), (2, None)):
+            editor = dict(generation=1, sample=sample, needle=needle)
+            window.show("ready", input_fx=[dict(active="1176-rec", editor=editor)])
+        window.buffer = b"desktop-2 input-fx 0 off\n"
+        self.assertEqual(window.read(), "input-fx 0 off")
+        window.show("ready", input_fx=[dict(active="1176-rec", editor=dict(editor, generation=2))])
+        window.buffer = b"desktop-2 input-fx 0 off\n"
+        self.assertIsNone(window.read())
+
+    def test_window_rejects_revisions_from_an_earlier_input_session(self):
+        window = console.Window(SimpleNamespace(stdin=io.BytesIO()))
+        action = "input-control 0 1 set 0 16448"
+        window.show("starting")
+        window.show("ready")
+        window.show("ready", volume=75)
+        window.buffer = f"desktop-2 {action}\ndesktop-2 input-fx 0 off\n".encode()
+        self.assertEqual(window.read(), action)
+        self.assertIsNone(window.read())
+        window.show("closed")
+        window.show("starting")
+        window.show("ready")
+        window.buffer = f"desktop-3 {action}\ndesktop-6 {action}\n".encode()
+        self.assertIsNone(window.read())
+        self.assertEqual(window.read(), action)
+
     def test_input_fx_ambiguous_malformed_or_lost_reply_never_retries(self):
         self.replace(twin, "input_profile", Mock(return_value=True))
         for reply in (struct.pack("=III", 0x80000004, 1, 2), struct.pack("=III", 0x80000005, 1, 0),

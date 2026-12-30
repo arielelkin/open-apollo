@@ -5,6 +5,10 @@ use rack::{Action, ControlId, Draw, DrawList, Hit, HitKind};
 use winit::keyboard::{NamedKey, PhysicalKey};
 use super::inserts;
 
+fn rows(hits: &[Hit]) -> &[Hit] {
+    if hits.first().is_some_and(|h| inserts::editor::belongs(&h.id)) { &hits[2..] } else { &hits[1..] }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Focus {
     Control(PanelControl),
@@ -20,6 +24,7 @@ pub struct Keyboard {
     // Persistent focus stores only the control kind.
     focus: Option<Focus>,
     menu_row: Option<usize>,
+    modal: Option<ControlId>,
     tabbed: bool,
     held: Option<HeldArrow>,
 }
@@ -49,7 +54,10 @@ impl Keyboard {
     /// Preserve the underlying strip's Tab stop on dismissal or expiry.
     pub fn sync_menu(&mut self, view: &mut rack::ViewState, hits: &[Hit]) {
         if !hits.first().is_some_and(inserts::dismiss) { view.input_menu = None; }
-        if view.input_menu.is_none() { self.menu_row = None; }
+        if view.input_menu.is_none() || self.modal != view.input_menu {
+            self.menu_row = None;
+            self.modal.clone_from(&view.input_menu);
+        }
     }
 
     pub fn escape(&mut self, view: &mut rack::ViewState) -> bool {
@@ -99,7 +107,7 @@ impl Keyboard {
     pub fn hover(&mut self, hits: &[Hit], x: f32, y: f32) -> bool {
         // The opening press can be followed by motion before the next frame.
         if !hits.first().is_some_and(inserts::dismiss) { return false; }
-        let next = hits.iter().skip(1).position(|h| h.rect.contains(x, y));
+        let next = rows(hits).iter().position(|h| h.rect.contains(x, y));
         std::mem::replace(&mut self.menu_row, next) != next
     }
 
@@ -139,12 +147,45 @@ impl Keyboard {
         actions
     }
 
+    /// Repeated arrows and wheel notches share a single pending turn.
+    pub fn editor_arrow(
+        &self,
+        hits: &[Hit],
+        key: NamedKey,
+        shift: bool,
+        press: Option<(PhysicalKey, bool)>,
+        wheel: &mut crate::input::Wheel,
+    ) -> Option<Vec<Action>> {
+        use NamedKey::*;
+        if !matches!(key, ArrowDown | ArrowLeft | ArrowUp | ArrowRight)
+            || !hits.first().is_some_and(|h| inserts::editor::belongs(&h.id)) {
+            return None;
+        }
+        let Some(hit) = self.menu_row.and_then(|i| rows(hits).get(i)) else { return Some(vec![]) };
+        // Leave discrete buttons to key(), where auto-repeat is suppressed.
+        if !matches!(hit.kind, HitKind::Knob { .. }) { return wheel.editing_insert().then(Vec::new); }
+        wheel.editor_arrow(hit, key, shift, press)
+    }
+
     pub fn key(&mut self, hits: &[Hit], key: NamedKey, shift: bool) -> Vec<Action> {
         use NamedKey::*;
         if let Some(dismiss) = hits.first().filter(|h| inserts::dismiss(h)) {
-            let rows = &hits[1..];
+            let rows = rows(hits);
+            let editor = inserts::editor::belongs(&dismiss.id);
+            // The headless driver treats each scripted key as one complete gesture.
+            let mut wheel = crate::input::Wheel::default();
+            if let Some(mut actions) = self.editor_arrow(hits, key, shift, None, &mut wheel) {
+                actions.extend(wheel.finish());
+                return actions;
+            }
+            if editor && matches!(key, ArrowDown | ArrowLeft | ArrowUp | ArrowRight) {
+                let Some(hit) = self.menu_row.and_then(|i| rows.get(i)) else { return vec![] };
+                return inserts::editor::step_button(hit, matches!(key, ArrowUp | ArrowRight));
+            }
             if matches!(key, Enter | Space) {
-                let hit = self.menu_row.take().and_then(|i| rows.get(i)).unwrap_or(dismiss);
+                let hit = self.menu_row.and_then(|i| rows.get(i)).unwrap_or(dismiss);
+                if !editor || inserts::dismiss(hit) { self.menu_row = None; }
+                if !matches!(hit.kind, HitKind::Tap) { return vec![]; }
                 return vec![Action::Tap(hit.id.clone())];
             }
             if !rows.is_empty() && matches!(key, Tab | ArrowDown | ArrowUp) {
@@ -188,7 +229,7 @@ impl Keyboard {
 
     pub fn draw(&self, hits: &[Hit], list: &mut DrawList) {
         if hits.first().is_some_and(inserts::dismiss) {
-            if let Some(hit) = self.menu_row.and_then(|i| hits.get(i + 1)) {
+            if let Some(hit) = self.menu_row.and_then(|i| rows(hits).get(i)) {
                 let rect = hit.rect;
                 list.push(Draw::Fill { rect, color: houston::Rgba { a: 0.14, ..super::GREEN } });
                 list.push(Draw::Fill { rect: Rect { w: 2.0, ..rect }, color: super::GREEN });

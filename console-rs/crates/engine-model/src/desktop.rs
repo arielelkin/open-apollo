@@ -25,12 +25,117 @@ pub enum InputFxState {
 /// One physical input's confirmed insert and the choices offered by its owner.
 #[derive(Debug, PartialEq)]
 pub struct InputFx<'a> {
+    pub editor: Option<InputEditor<'a>>,
     pub active: Option<&'a str>,
     pub choices: Vec<(&'a str, &'a str)>,
     pub reason: Option<&'a str>,
     pub state: InputFxState,
     /// The last confirmed state no longer describes the live DSP reliably.
     pub unknown: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputEffect {
+    Legacy1176,
+    Neve88Legacy,
+    Neve88,
+}
+
+impl InputEffect {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Legacy1176 => "1176LN Legacy",
+            Self::Neve88Legacy => "Neve 88RS Legacy",
+            Self::Neve88 => "Neve 88RS",
+        }
+    }
+
+    pub fn stride(self) -> u32 {
+        if self == Self::Legacy1176 { 64 } else { 256 }
+    }
+
+    pub fn last_step(self) -> u32 {
+        if self == Self::Legacy1176 { 4 } else { 1 }
+    }
+
+    pub fn quantize(self, k: usize, value: f64) -> u32 {
+        if k == 4 { return (value.clamp(0., 1.) * self.last_step() as f64).round() as u32; }
+        let raw = (value.clamp(0., 1.) * 32768.).round() as u32;
+        let stride = self.stride();
+        let cell = (raw + stride/2) / stride * stride;
+        if self == Self::Legacy1176 && k == 3 && cell == 21824 { 21823 } else { cell }
+    }
+
+    fn valid(self, k: usize, target: u32) -> bool {
+        match k {
+            0..=3 => self.quantize(k, target as f64 / 32768.) == target,
+            4 => target <= self.last_step(),
+            _ => false,
+        }
+    }
+}
+
+/// Confirmed positions on the physical insert, in wire order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputEditor<'a> {
+    pub effect: InputEffect,
+    pub generation: u32,
+    pub positions: [u32; 5],
+    pub needle: Option<u32>,
+    pub sample: Option<u32>,
+    pub pending: bool,
+    pub reason: Option<&'a str>,
+    pub mode: &'a str,
+}
+
+impl<'a> InputEditor<'a> {
+    fn parse(editor: &'a Value, key: &str, mode: &'a str) -> Option<Self> {
+        let (name, suffix) = key.rsplit_once('-')?;
+        if !matches!((suffix, mode), ("rec","REC") | ("mon","MON")) { return None; }
+        let effect = match name {
+            "1176" => InputEffect::Legacy1176,
+            "neve88legacy" => InputEffect::Neve88Legacy,
+            "neve88" => InputEffect::Neve88,
+            _ => return None,
+        };
+        let number = |v: &Value| u32::try_from(v.as_u64()?).ok();
+        let generation = number(&editor["generation"])?;
+        let mut positions = [0; 5];
+        let values = editor["positions"].as_array()?;
+        if generation == 0 || values.len() != positions.len() { return None; }
+        for (k, pos) in positions.iter_mut().enumerate() {
+            *pos = number(&values[k])?;
+            if !effect.valid(k, *pos) { return None; }
+        }
+        let pending = editor["pending"].as_bool()?;
+        let reason = match editor.get("reason")? {
+            Value::Null => None,
+            value => Some(caption(value)?),
+        };
+        let needle = number(&editor["needle"]).filter(|n| *n <= 65536);
+        let sample = number(&editor["sample"]);
+        Some(Self { effect, generation, positions, needle, sample, pending, reason, mode })
+    }
+
+    pub fn enabled(&self) -> bool {
+        !self.pending && self.reason.is_none()
+    }
+
+    /// Read-only monitoring still has live gain reduction. A pending
+    /// control transaction takes priority over meter reads.
+    pub fn can_meter(&self) -> bool {
+        self.effect == InputEffect::Legacy1176 && !self.pending
+    }
+
+    fn command(&self, index: usize, edit: Option<(usize, u32)>) -> Option<String> {
+        let suffix = match edit {
+            Some((k, target)) if self.enabled() && self.effect.valid(k, target) && self.positions[k] != target =>
+                format!("set {k} {target}"),
+            None if self.can_meter() => "meter".to_owned(),
+            _ => return None,
+        };
+        Some(format!("input-control {index} {} {suffix}", self.generation))
+    }
 }
 
 impl InputFx<'_> {
@@ -275,7 +380,20 @@ impl Desktop {
             Value::Null => None,
             value => Some(caption(value)?),
         };
-        Some(InputFx { active, choices, reason, unknown, state })
+        let editor = active.filter(|_| !unknown && state != InputFxState::Pending)
+            .and_then(|key| choices.iter().find(|&&(id, _)| id == key)
+                .and_then(|&(_, name)| name.rsplit_once(" · "))
+                .and_then(|(_, mode)| InputEditor::parse(&slot["editor"], key, mode)));
+        Some(InputFx { active, choices, reason, unknown, state, editor })
+    }
+
+    pub fn request_input_control(&self, index: usize, generation: u32, edit: Option<(usize, u32)>) {
+        if let Some(editor) = self.input_fx(index).and_then(|fx| fx.editor)
+            && editor.generation == generation && !self.recording()
+            && let Some(action) = editor.command(index, edit)
+        {
+            let _ = writeln!(std::io::stdout().lock(), "{} {action}", self.id());
+        }
     }
 
     fn allows_input_fx(&self, action: &str) -> bool {
@@ -340,7 +458,7 @@ impl EngineMixer {
 fn same_input_menu(a: &Value, b: &Value) -> bool {
     let (Some(a), Some(b)) = (a.as_array(), b.as_array()) else { return a == b };
     a.len() == b.len() && a.iter().zip(b).all(|(old, new)| {
-        old.is_object() == new.is_object() &&
+        old.is_object() == new.is_object() && old["editor"]["generation"] == new["editor"]["generation"] &&
             ["choices", "active", "state", "unknown"].iter().all(|&key| old.get(key) == new.get(key))
     })
 }
@@ -349,6 +467,88 @@ fn same_input_menu(a: &Value, b: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn input_editor_neve_accepts_only_eq_cells_and_no_meter_or_unison() {
+        let editor = json!({"generation":3,"positions":[16384,16384,16384,16384,0],"pending":false,"reason":null});
+        for key in ["neve88","neve88legacy"] {
+            for (mode, suffix) in [("REC","rec"), ("MON","mon")] {
+                let fx = InputEditor::parse(&editor,&format!("{key}-{suffix}"),mode).unwrap();
+                assert!(fx.command(0, None).is_none());
+                assert_eq!(fx.command(1,Some((4,1))).unwrap(),"input-control 1 3 set 4 1");
+                assert!(fx.command(1,Some((4,2))).is_none());
+                assert!(fx.command(1,Some((3,21823))).is_none());
+                assert!(fx.command(1,Some((0,64))).is_none());
+                assert_eq!(fx.command(0,Some((0,256))).unwrap(),"input-control 0 3 set 0 256");
+            }
+        }
+        assert!(InputEditor::parse(&editor,"neve88-rec","MON").is_none());
+        assert!(InputEditor::parse(&editor,"neve88-unison-rec","REC").is_none());
+    }
+
+    #[test]
+    fn input_editor_accepts_only_live_confirmed_positions_and_keeps_meter_out_of_menu_identity() {
+        let (tx, rx) = mpsc::channel();
+        let mut d = Desktop {
+            rx, status: Value::Null, close_pending: Cell::new(false), session: 0, menu_generation: 0, awaiting_start: false,
+        };
+        let mut status = json!({"phase":"ready","id":9,"input_fx":[null,{
+            "active":"1176-mon","choices":[{"id":"1176-mon","name":"1176LN Legacy · MON"}],
+            "editor":{"generation":12,"positions":[16384,20480,16384,21823,0],
+                      "needle":null,"reason":null,"pending":false}
+        }]});
+        tx.send(status.clone()).unwrap();
+        d.poll();
+        let anchor = d.input_menu_id();
+        let fx = d.input_fx(1).unwrap().editor.unwrap();
+        assert_eq!(fx.command(1, None).unwrap(), "input-control 1 12 meter");
+        assert_eq!(fx.command(1, Some((4,4))).unwrap(), "input-control 1 12 set 4 4");
+        assert_eq!(fx.command(1, Some((0,16448))).unwrap(), "input-control 1 12 set 0 16448");
+        for invalid in [(0,16384),(0,16447),(1,32769),(3,21824),(4,5),(5,0)] {
+            assert!(fx.command(1, Some(invalid)).is_none());
+        }
+        let reason = json!("Turn input monitoring off first");
+        status["input_fx"][1]["reason"] = reason.clone();
+        status["input_fx"][1]["editor"]["reason"] = reason;
+        tx.send(status.clone()).unwrap();
+        d.poll();
+        let monitor = d.input_fx(1).unwrap().editor.unwrap();
+        assert_eq!(monitor.command(1, None).unwrap(), "input-control 1 12 meter");
+        assert!(monitor.command(1, Some((4,4))).is_none());
+        status["input_fx"][1]["reason"] = Value::Null;
+        let editor = &mut status["input_fx"][1]["editor"];
+        editor["reason"] = Value::Null;
+        editor["sample"] = json!(17);
+        editor["needle"] = json!(65536);
+        editor["pending"] = json!(true);
+        tx.send(status.clone()).unwrap();
+        d.poll();
+        let busy = d.input_fx(1).unwrap().editor.unwrap();
+        assert_eq!(busy.needle, Some(65536));
+        assert!(busy.command(1,None).is_none());
+        assert!(busy.command(1, Some((0,64))).is_none());
+        assert_eq!(d.input_menu_id(), anchor);
+        status["input_fx"][1]["editor"]["generation"] = json!(13);
+        tx.send(status).unwrap();
+        d.poll();
+        assert_ne!(d.input_menu_id(), anchor);
+        let baseline = d.status.clone();
+        for (key, bad) in [("generation",json!(0)),("generation",json!(4294967296u64)),
+                           ("positions",json!([0,0,0,21824,0])),("positions",json!([0,0])),
+                           ("pending",json!(0)),("reason",json!(""))] {
+            d.status = baseline.clone();
+            d.status["input_fx"][1]["editor"][key] = bad;
+            assert!(d.input_fx(1).unwrap().editor.is_none());
+        }
+        for (key,bad) in [("unknown",json!(true)),("state",json!("pending")),("active",Value::Null)] {
+            d.status = baseline.clone();
+            d.status["input_fx"][1][key] = bad;
+            assert!(d.input_fx(1).unwrap().editor.is_none());
+        }
+        drop(tx);
+        d.poll();
+        assert!(d.input_fx(1).is_none());
+    }
 
     #[test]
     fn input_fx_menu_survives_volume_and_hints_but_expires_on_slot_or_phase_change() {
