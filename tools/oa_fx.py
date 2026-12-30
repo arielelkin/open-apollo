@@ -28,7 +28,7 @@ def capabilities(fx):
     titles = {}
     for key in fx.keys:
         title, mode = key.split("-")
-        info = titles.setdefault(title, dict(modes=[], parameters={}, meters=[]))
+        info = titles.setdefault(title, dict(name=fx.names[title], modes=[], parameters={}, meters=[]))
         info["modes"].append(mode)
         if not fx.editable or info["parameters"]:
             continue
@@ -342,8 +342,10 @@ def report(args, state):
             if "meters" in state:
                 meter = state["meters"][channel - 1]
                 print("  GR needle", f"{meter['gain_reduction']:.1%}" if meter else "unavailable")
-        if result == "status":
-            print("Installed", " ".join(c["id"] for c in state["inputs"][0]["choices"]))
+        if result == "status" and args.operation != "watch":
+            for title, info in state["capabilities"].items():
+                ids = "  ".join(f"{title}-{mode}" for mode in sorted(info["modes"]))
+                print(f"  {info['name']}  {ids}")
         sys.stdout.flush()
     return 0 if result in ("status", "confirmed", "updated", "unchanged") else 1
 

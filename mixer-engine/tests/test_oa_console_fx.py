@@ -102,6 +102,8 @@ class TestFx(unittest.TestCase):
         self.assertEqual(specs["1176"]["parameters"]["ratio"]["labels"][-1], "ALL")
         self.assertEqual(specs["neve88"]["parameters"]["lf"]["step"], 256)
         self.assertEqual(specs["neve88"]["meters"], [])
+        self.assertEqual(specs["neve88"]["name"], "Neve 88RS")
+        self.assertEqual(specs["neve88legacy"]["name"], "Neve 88RS Legacy")
         self.assertEqual(run("watch", "--for", ".05", result="status"), [initial])
         self.assertFalse(self.calls)
         self.assertIn("1176-mon", [c["id"] for c in initial["inputs"][0]["choices"]])
