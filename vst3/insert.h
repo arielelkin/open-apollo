@@ -32,6 +32,7 @@ class Insert {
     uint32_t run = 0;
     Channel* link = nullptr;
     Status status = disconnected;
+    const bool stereoInsert;
     bool dynamic = false;
     bool hadWet = false;
     bool firstWet = false;
@@ -59,6 +60,8 @@ class Insert {
     }
 
 public:
+    explicit Insert(const Title& title = compiledTitle) : stereoInsert(title.stereoInsert()) {}
+
     void setKnob(unsigned k, uint32_t value) {
         if (current.positions[k] == value)
             return;
@@ -171,10 +174,10 @@ private:
         auto& pending = history[dryFrame % delay];
         const bool active = link && status != presetMiss;
         const float mix = levels.bypass ? 0.f : levels.mix;
-        // A mono insert passes raw audio until its first wet return.
-        // On a stereo FX bus the dry path already exists upstream.
-        // Respect Mix throughout admission and fade in only the wet leg.
-        const bool passRaw = N == 1 && dynamic && !hadWet &&
+        // A newly requested insert passes delayed dry until its first
+        // return. Never replace a lost, possibly attenuated return with
+        // full-level audio. A stereo FX send already has dry upstream.
+        const bool passRaw = (N == 1 || stereoInsert) && dynamic && !hadWet &&
             (status == loadingDSP || status == busyDSP || status == deniedDSP ||
              status == filling || status == presetMiss || status == faultDSP ||
              status == interrupted || status == oversized);
@@ -192,7 +195,7 @@ private:
             if (passRaw)
                 y = raw;
             else if (dynamic && status == live && firstWet && past.wet != 0.f) {
-                const float from = N == 1 ? raw : dry;
+                const float from = N == 1 || stereoInsert ? raw : dry;
                 y = from + (y - from) * (float(i + 1) / quantum);
             }
             past = {x, x * (1.f - mix), levels.receive * mix};

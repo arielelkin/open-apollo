@@ -116,13 +116,17 @@ AUDIO_ROOT="${PREFIX:-$HOME/.local}/lib/open-apollo/console"
 VST3_DIR="${PREFIX:-$HOME}/.vst3"
 SERVICE_ROOT="${PREFIX}/usr/lib/open-apollo/twin-service"
 VST3_KEYS=(1176)
+declare -A VST3_PAIRED=()
 VST3_INSTALL=()
 LIVE_HELPER=
 if [[ -n "$LEGACY1176" && "$UNINSTALL" == 0 ]]; then
-    keys="$(python3 -I -c 'import json,sys; print(*json.load(open(sys.argv[1])), sep="\n")' "$REPO/vst3/classics.json")"
-    while IFS= read -r key; do
+    keys="$(python3 -I -c 'import json,sys
+for key, title in json.load(open(sys.argv[1])).items():
+    print(key, int(title.get("channels") == 2))' "$REPO/vst3/classics.json")"
+    while IFS=' ' read -r key paired; do
         [[ "$key" =~ ^[a-z0-9]{1,12}$ ]] || exit 1
         VST3_KEYS+=("$key")
+        if [[ "$paired" == 1 ]]; then VST3_PAIRED[$key]=1; fi
     done <<< "$keys"
 fi
 BRIDGE="$REPO/mixer-engine/audio/oa-pw-duplex"
@@ -617,8 +621,8 @@ install_files() {
             exit 1
         fi
         for key in "${VST3_KEYS[@]}"; do
-            if [[ "$key" == bx20st && ( -z "$LIVE_HELPER" || ! -f "$SERVICE_ROOT/desktop-live-4" || -f "$SERVICE_ROOT/desktop-live-2" ) ]]; then
-                continue  # The stereo BX 20 needs the four-lane live worker.
+            if [[ -n "${VST3_PAIRED[$key]:-}" && ( -z "$LIVE_HELPER" || ! -f "$SERVICE_ROOT/desktop-live-4" || -f "$SERVICE_ROOT/desktop-live-2" ) ]]; then
+                continue  # Paired inserts need the four-lane live worker.
             fi
             if [[ "$key" == bx20 && -n "$LIVE_HELPER" && ( -f "$SERVICE_ROOT/desktop-live-2" || -f "$SERVICE_ROOT/desktop-live-4" ) ]]; then
                 info "Skipping the mono BX 20. This build uses multiple live lanes."

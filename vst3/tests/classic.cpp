@@ -70,7 +70,8 @@ static unsigned spacing(unsigned i) {
     const std::string_view title(OA_KEY);
     if (title == "ae" || title == "reva" || title == "reve")
         return i < 2 ? 1024 : 8192;
-    return title == "eqp" || ((title == "bx20" || title == "bx20st") && (i == 1 || i == 2)) ? 1024 : 64;
+    return title == "eqp" || title == "eqpst" ||
+           ((title == "bx20" || title == "bx20st") && (i == 1 || i == 2)) ? 1024 : 64;
 }
 
 int main(int argc, char** argv) {
@@ -82,15 +83,18 @@ int main(int argc, char** argv) {
     const auto& factory = module->getFactory();
     const VST3::UID effect(0x7DF193AA, 0xD8694D4B, 0x80DFBC46, 0x27175500 | classCode);
     const VST3::UID controllerClass(0xAB3D4CAE, 0x6E834738, 0xB71C04A0, 0xB0F42200 | classCode);
-    constexpr bool stereo = std::string_view(OA_KEY) == "bx20st";
+    constexpr bool eqpst = std::string_view(OA_KEY) == "eqpst";
+    constexpr bool stereo = eqpst || std::string_view(OA_KEY) == "bx20st";
+    static_assert(compiledTitle.stereoInsert() == eqpst);
     static_assert(compiledTitle.stereo == stereo);
     if (stereo || std::string_view(OA_KEY) == "eqp") {
         const auto info = factory.classInfos();
         const auto found = std::find_if(info.begin(), info.end(),
                                         [&](const auto& entry) { return entry.ID() == effect; });
         check(found != info.end());
-        check(found->name() == (stereo ? "Open Apollo AKG BX 20 Stereo" : "Open Apollo Pultec EQP-1A Legacy"));
-        check(found->subCategoriesString() == (stereo ? "Fx|Reverb|Stereo" : "Fx|EQ|Mono"));
+        check(found->name() == (eqpst ? "Open Apollo Pultec EQP-1A Legacy Stereo" :
+                                stereo ? "Open Apollo AKG BX 20 Stereo" : "Open Apollo Pultec EQP-1A Legacy"));
+        check(found->subCategoriesString() == (eqpst ? "Fx|EQ|Stereo" : stereo ? "Fx|Reverb|Stereo" : "Fx|EQ|Mono"));
     }
     auto component = factory.createInstance<IComponent>(effect);
     check(component && component->initialize(nullptr) == kResultOk);
@@ -300,12 +304,24 @@ int main(int argc, char** argv) {
         right = savedRight;
         for (unsigned i = 0; i <= delay; i += quantum) {
             process();
-            check(data.outputs[0].silenceFlags == 3);
+            const bool dry = eqpst && i == delay;
+            check(data.outputs[0].silenceFlags == (dry ? 0u : 3u));
             for (int side : {0, 1})
                 for (unsigned j = 0; j < quantum; ++j)
-                    check(data.outputs[0].channelBuffers32[side][j] == 0.f);
+                    check(data.outputs[0].channelBuffers32[side][j] == (dry ? (side ? -.25f : .5f) : 0.f));
         }
         check(owner.audio->demand.load() && !owner.audio->send.size());
+        if (eqpst) {
+            // Offline mode can begin before the first admission. Even a
+            // pending insert must not turn a dry preview into a wet print.
+            data.processMode = kOffline;
+            for (unsigned i = 0; i <= delay; i += quantum) {
+                process();
+                check(data.outputs[0].silenceFlags == 3u);
+            }
+            data.processMode = kRealtime;
+            check(!owner.audio->send.size());
+        }
         owner.audio->admission.store(Admission::ready);
     }
     int pair[2];
@@ -389,12 +405,13 @@ int main(int argc, char** argv) {
             std::fill_n(input[1], quantum, -.25f);
             process();
             check(owner.audio->send.pop(block) && block.index == n);
-            check(data.outputs[0].silenceFlags == (n == latency ? 2u : n == latency + 1 ? 1u : 3u));
+            check(data.outputs[0].silenceFlags == (n == latency ? (eqpst ? 0u : 2u) : n == latency + 1 ? 1u : 3u));
             for (unsigned i = 0; i < quantum; ++i) {
                 check(block.audio[i] == (n == 1 ? .5f : 0.f));
                 check(block.right[i] == (n == 0 ? -.25f : 0.f));
                 check(input[0][i] == (n == latency ? -.25f * (i + 1) / quantum : 0.f));
-                check(input[1][i] == (n == latency + 1 ? .5f : 0.f));
+                const float dry = eqpst && n == latency ? -.25f * (1.f - float(i + 1) / quantum) : 0.f;
+                check(input[1][i] == (n == latency + 1 ? .5f : dry));
             }
             std::swap(block.audio, block.right);
             check(owner.audio->reply.push(block));
@@ -403,6 +420,17 @@ int main(int argc, char** argv) {
         data.inputs[0].silenceFlags = 0;
         std::fill_n(input[0], quantum, .5f);
         std::fill_n(input[1], quantum, -.25f);
+        // An established full-wet insert cannot silently jump to the
+        // untrimmed source after a lost lease. Bypass stays available.
+        owner.audio->admission.store(Admission::fault);
+        for (unsigned n = 0; n <= latency; ++n) {
+            process();
+            check(data.outputs[0].silenceFlags == 3u);
+            for (unsigned i = 0; i < quantum; ++i) {
+                check(output[0][i] == 0.f);
+                check(output[1][i] == 0.f);
+            }
+        }
     }
     processor->setProcessing(false);
     check(component->setActive(false) == kResultOk);
@@ -419,6 +447,23 @@ int main(int argc, char** argv) {
     processor->setProcessing(true);
     ParameterChanges bypass;
     int32 index;
+    if (eqpst) {
+        // Full Mix stays silent when the processor cannot reach the DSP.
+        for (auto mode : {kRealtime, kOffline}) {
+            data.processMode = mode;
+            for (unsigned i = 0; i <= delay; i += quantum) {
+                process();
+                check(data.outputs[0].silenceFlags == 3u);
+                for (unsigned j = 0; j < quantum; ++j) {
+                    check(data.outputs[0].channelBuffers32[0][j] == 0.f);
+                    check(data.outputs[0].channelBuffers32[1][j] == 0.f);
+                }
+            }
+        }
+        data.processMode = kRealtime;
+        processor->setProcessing(false);
+        processor->setProcessing(true);
+    }
     check(bypass.addParameterData(0, index)->addPoint(0, 1., index) == kResultOk);
     for (unsigned i = 0; i <= delay; i += quantum) {
         process(i ? nullptr : &bypass);

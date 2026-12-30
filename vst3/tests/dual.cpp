@@ -25,7 +25,7 @@ struct Track {
     }
 
     Track(unsigned lane, unsigned seq, unsigned code, unsigned knob)
-        : lane(lane), sequence(seq), code(code), knob(knob) {
+        : plugin(title(code)), lane(lane), sequence(seq), code(code), knob(knob) {
         check(endpoint.connect(title(code)));
         plugin.setKnob(0, knob);
     }
@@ -42,7 +42,7 @@ struct Track {
     }
     void stereoSample(unsigned sample) {
         auto left = [&](unsigned t) {
-            return t < began * quantum + 3 * quantum || t >= silence ? 0.f : source(t);
+            return (code == 11 && t < began * quantum + 3 * quantum) || t >= silence ? 0.f : source(t);
         };
         auto right = [&](unsigned t) { return t >= silence ? 0.f : rightInput(t); };
         Levels levels;
@@ -53,8 +53,9 @@ struct Track {
         // A pending fully wet send must never double the original mix.
         const bool wet = began && sample >= began * quantum + delay;
         const float ramp = wet ? std::min(1.f, float(due - began * quantum + 1) / quantum) : 0.f;
-        const float a = dry ? 1.f : ramp / (lane ? 4 : 2);
-        const float b = dry ? 1.f : ramp / 4;
+        const float fallback = code == 12 && sample >= delay ? 1.f - ramp : 0.f;
+        const float a = dry ? 1.f : fallback + ramp / (lane ? 4 : 2);
+        const float b = dry ? 1.f : fallback + ramp / 4;
         check(std::abs(output[0] - a * left(due)) < 1e-6f);
         if (sample >= delay && due >= silence && output[1] != 0.f) {
             check(output[1] == floating(1 << 20));
@@ -73,7 +74,7 @@ struct Track {
             began = blocks;
         for (unsigned i = 0; i < quantum; ++i) {
             unsigned sample = blocks * quantum + i;
-            if (code == 11) {
+            if (code == 11 || code == 12) {
                 stereoSample(sample);
                 continue;
             }
@@ -103,6 +104,8 @@ struct Track {
         auto* ticket = req + bool(code);
         check(ticket[0] == sequence && ticket[1] == run && ticket[2]);
         check(ticket[3] == knob || (previous && ticket[3] == previous));
+        if (code == 12 && ticket[3] == 4096)
+            check(ticket[4] == 2 && ticket[5] == 8192 && !ticket[6] && !ticket[7]);
         previous = ticket[3];
         uint32_t ack[]{ticket[0], ticket[1], ticket[2], 1, sequence * 100};
         check(send(edits, ack, sizeof(ack), MSG_NOSIGNAL) == sizeof(ack));
@@ -135,7 +138,8 @@ struct Track {
 int main(int argc, char** argv) {
     const std::string_view mode = argc == 2 ? argv[1] : "";
     const bool dryHold = mode == "dry-tail" || mode == "cancel-tail";
-    const bool stereo = dryHold || mode == "tail" || mode == "stereo";
+    const bool eqpst = mode == "eqpst";
+    const bool stereo = eqpst || dryHold || mode == "tail" || mode == "stereo";
     check(argc == 1 || (argc == 2 && (stereo || mode == "four")));
     const unsigned lanes = argc == 2 ? 4 : 2;
     auto name = "test-dual-" + std::to_string(getpid());
@@ -218,7 +222,7 @@ int main(int argc, char** argv) {
     };
     auto start = [&](LiveSession& session, char expected) {
         period = pilots = 0;
-        check(session.start(name.c_str(), stereo ? "1176,gray,bx20st" : "1176,gray"));
+        check(session.start(name.c_str(), eqpst ? "1176,gray,eqpst" : stereo ? "1176,gray,bx20st" : "1176,gray"));
         char result = 0;
         while (recv(ready[1], &result, 1, MSG_DONTWAIT) < 0) {
             check(errno == EAGAIN && period < 1500);
@@ -230,7 +234,7 @@ int main(int argc, char** argv) {
         LiveSession invalid(service[0], ready[0], 3);
         check(!invalid.start(name.c_str(), "1176"));
         LiveSession unsupported(service[0], ready[0], 2);
-        check(!unsupported.start(name.c_str(), "bx20"));
+        check(!unsupported.start(name.c_str(), eqpst ? "eqpst" : "bx20"));
     }
     int bad[2];
     check(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, bad));
@@ -446,7 +450,7 @@ int main(int argc, char** argv) {
             // retire the pair before ACTIVATE. Neither affects the monos.
             lag[3] = lag[2] + (seq == 3);
             silentLane = seq == 4 ? 3 : 4;
-            Track rejected(2, seq, 11, 1);
+            Track rejected(2, seq, eqpst ? 12 : 11, eqpst ? 1024 : 1);
             tracks[2] = &rejected;
             command(rejected.message(1));
             rejected.edits = reply(service[1], rejected.message(1));
@@ -460,6 +464,25 @@ int main(int argc, char** argv) {
             right.verified();
         }
         silentLane = 4;
+        if (eqpst) {
+            Track master(2, 5, 12, 1024);
+            tracks[2] = &master;
+            command(master.message(1));
+            activate(master);
+            master.plugin.setKnob(0, master.knob = 4096);
+            master.plugin.setKnob(1, 2);
+            master.plugin.setKnob(2, 8192);
+            run(120);
+            master.verified();
+            master.bypass = master.blocks * quantum;
+            run(delay / quantum + 2);
+            release(master);
+            left.verified();
+            right.verified();
+            release(left);
+            release(right);
+            return 0;
+        }
         Track bus(2, 5, 11, 1);
         tracks[2] = &bus;
         command(bus.message(1));

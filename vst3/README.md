@@ -92,6 +92,25 @@ if it cannot confirm silence. Adjacent mono instances can keep working.
 The four-channel, stereo and concurrent monitoring paths have software
 coverage. Their combined use still needs a Twin hardware check.
 
+For an Ardour mix, route each track to Master and add a post-fader
+internal aux send to Spring. In Ardour 8.4 with simulated DSP returns,
+a 48 kHz real-time stereo Master export after reopening matched the
+recorded master sample for sample. The same test with external JACK
+sends exported 12,288 samples late. Leave automatic compensation on.
+
+### Stereo EQ
+
+The optional [stereo Pultec profile](../mixer-engine/NATIVE-HOSTING.md#rehearsing-a-paired-pultec-eqp-1a-legacy-offline)
+uses one paired instance on a stereo track, bus or Master. **LF Boost**,
+**Low Freq** and **HF Boost** act on both channels. The mono Pultec
+remains a separate plug-in so existing tracks keep their layout.
+Two pair slots fit in the four-channel transport. For example, two
+mono compressors with a stereo spring fill all four channels. Print
+and remove an effect to free capacity before adding a stereo EQ.
+The stereo EQ has software coverage only.
+
+### Printing the mix
+
 For a real-time export wait for **DSP connected** and **Synced**, and
 keep both throughout the pass. A waiting instance can print dry audio.
 A failure before the first wet return leaves the delayed dry signal.

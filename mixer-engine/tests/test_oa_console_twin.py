@@ -476,12 +476,11 @@ elapsed_hrtimer_play {self.generation}
         with patch.object(twin, "installed_bundle", return_value=True):
             self.assertEqual(twin.insert_options(), ("live", ["off", "1176", "gray", "live"]))
 
-    def test_stereo_reverb_is_hidden_without_four_lane_live_profile(self):
+    def test_stereo_inserts_are_hidden_without_four_lane_live_profile(self):
         self.provision_classic()
-        (twin.profile.ROOT / "desktop-bx20st").touch()
-        (twin.profile.ROOT / "desktop-bx20").touch()
         (twin.profile.ROOT / "desktop-live-4").touch()
-        for key in ("bx20st", "bx20"):
+        for key in ("bx20st", "eqpst", "bx20"):
+            (twin.profile.ROOT / f"desktop-{key}").touch()
             panel_audio.insert_bridge(key).touch(mode=0o700)
         with patch.object(twin, "installed_bundle", return_value=True):
             self.assertEqual(twin.insert_options(), ("1176", ["off", "1176", "gray", "bx20"]))
@@ -579,27 +578,30 @@ elapsed_hrtimer_play {self.generation}
         (twin.profile.ROOT / "desktop-live-4").touch()
         (twin.profile.ROOT / "desktop-bx20").touch()
         (twin.profile.ROOT / "desktop-bx20st").touch()
+        (twin.profile.ROOT / "desktop-eqpst").touch()
         with patch.object(twin, "installed_bundle", return_value=True), self.session() as audio:
             env = twin.sp.Popen.call_args.kwargs["env"]
             self.assertEqual(env["OA_LIVE_LANES"], "4")
-            self.assertEqual(env["OA_LIVE_KEYS"], "1176,gray,bx20st")
+            self.assertEqual(env["OA_LIVE_KEYS"], "1176,gray,bx20st,eqpst")
             self.assertEqual(twin.validation.desktop_layout.call_args.kwargs, dict(insert=True, lanes=4))
             self.assertFalse((self.root / "bx20.active").exists())
-            stereo = self.root / "bx20st.active"
-            self.assertEqual(stereo.read_text(), f"{os.geteuid()} {audio.insert}\n")
-            keys = ("1176,1176,gray", "1176,gray,bx20st", "bx20st", None)
+            stereo = [self.root / f"{key}.active" for key in ("bx20st", "eqpst")]
+            for locator in stereo:
+                self.assertEqual(locator.read_text(), f"{os.geteuid()} {audio.insert}\n")
+            keys = ("1176,1176,gray", "1176,gray,bx20st", "bx20st,eqpst", "eqpst", None)
             with patch.object(audio, "request", side_effect=keys):
                 for title in keys:
                     self.advance(3.1)
                     audio.check()
                     self.assertEqual(audio.daw_status, dict(daw=title or "live", active=True, unavailable=False))
-        self.assertFalse(stereo.exists())
+        self.assertFalse(any(locator.exists() for locator in stereo))
 
     def test_dual_session_follows_both_instances_without_republishing(self):
         self.provision_live()
         (twin.profile.ROOT / "desktop-live-2").touch()
         (twin.profile.ROOT / "desktop-bx20").touch()
         (twin.profile.ROOT / "desktop-bx20st").touch()
+        (twin.profile.ROOT / "desktop-eqpst").touch()
         with patch.object(twin, "installed_bundle", return_value=True), self.session() as audio:
             env = twin.sp.Popen.call_args.kwargs["env"]
             self.assertEqual(env["OA_LIVE_LANES"], "2")
@@ -607,6 +609,7 @@ elapsed_hrtimer_play {self.generation}
             self.assertEqual(twin.validation.desktop_layout.call_args.kwargs, dict(insert=True, lanes=2))
             self.assertFalse((self.root / "bx20.active").exists())
             self.assertFalse((self.root / "bx20st.active").exists())
+            self.assertFalse((self.root / "eqpst.active").exists())
             keys = ("1176", "1176,1176", "1176", "gray,1176", "gray")
             with patch.object(audio, "request", side_effect=keys):
                 for title in keys:

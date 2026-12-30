@@ -36,6 +36,8 @@ struct Title {
     Positions limits, steps, preset;
     bool stereo = false;
 
+    constexpr bool stereoInsert() const { return stereo && !spring; }
+
     constexpr uint32_t quantize(size_t index, uint32_t raw) const {
         if (limits[index] != 32768)
             return raw;

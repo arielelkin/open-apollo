@@ -16,7 +16,7 @@ constexpr double center(size_t i) { return 20 + (i + .5) * pitch; }
 constexpr int axis = 164, halfWidth = 64;
 constexpr double pi = 3.141592653589793;
 constexpr unsigned paper = 0xf1efe7, steel = 0xb5bfc4, ink = 0x101518;
-constexpr bool equalizer = std::string_view(effectCategory) == "Fx|EQ|Mono";
+constexpr bool equalizer = std::string_view(effectCategory).find("Fx|EQ|") == 0;
 constexpr unsigned accent = reverb ? 0x89dfca : equalizer ? 0x90ccff : 0xffc46e;
 
 // The generated catalogue uses ASCII legends in VST's UTF-16 strings.
@@ -208,7 +208,7 @@ inline void draw(cairo_t* c, const double* values, int active) {
     cairo_move_to(c, 64, 36);
     cairo_show_text(c, std::string_view(OA_NAME).substr(sizeof("Open Apollo ") - 1).data());
     caption(c, 734, 24, "OPEN APOLLO", 15, accent);
-    caption(c, 734, 41, compiledTitle.stereo ? "REVERB  ·  STEREO" :
+    caption(c, 734, 41, compiledTitle.stereo ? (equalizer ? "EQ  ·  STEREO" : "REVERB  ·  STEREO") :
             reverb ? "REVERB  ·  MONO" : equalizer ? "EQ  ·  MONO" : "DYNAMICS  ·  MONO",
             11, steel);
     for (size_t i = 0; i < knobCount; ++i) {
