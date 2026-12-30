@@ -673,7 +673,7 @@ install_files() {
         strip --strip-debug -- "$BINDIR/uaconsole" 2>/dev/null || true
     fi
     ok "$BINDIR/uaconsole"
-    oa_install_cli "$CLI" "$REPO"
+    oa_install_cli "$CLI" "$REPO" "${AUDIO_ARGS[@]}"
     # open-apollo-console (the tray's launcher with a Wine fallback) is gone;
     # remove a copy an older install left behind.
     rm -f -- "$BINDIR/open-apollo-console"

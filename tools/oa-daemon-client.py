@@ -18,6 +18,8 @@
     oa-daemon-client.py monitor --socket PATH mute on    accept a supervised MON mute
     oa-daemon-client.py fx status               list physical Console effects and positions
     oa-daemon-client.py fx set 1 1176-mon output 20480   set the active output position
+    oa-daemon-client.py fx --json watch --meters        follow input insert changes
+    oa-daemon-client.py session                 own the desktop session without a GUI
     oa-daemon-client.py audio [--jack-libdir LIB] DIR PROGRAM [ARGS ...]   private stereo I/O
     oa-daemon-client.py desktop DIR        publish stereo input and output in Sound Settings
     oa-daemon-client.py set PATH VALUE     set a control, print the echo
@@ -621,6 +623,29 @@ def launch_audio(folder, program, jack_libdir=None):
         signal.signal(signal.SIGPIPE, saved)
 
 
+def cmd_session(parser, args):
+    """Exec the desktop owner so interrupt and termination reach it directly."""
+    from pathlib import Path
+    from zipfile import ZipFile
+
+    if args.host != "127.0.0.1" or args.port is not None:
+        parser.error("session only runs on the local desktop, without a daemon port")
+    archive = getattr(__loader__, "archive", None)
+    if archive:
+        root = Path(archive).resolve().parents[1] / "lib/open-apollo/console"
+        owner = root / "tools/oa_console.py"
+        if not (root / ".installed-by-uaconsole").is_file() or not owner.is_file():
+            parser.error("install Console with --desktop-audio to run a session")
+        with ZipFile(archive) as app:
+            options = json.loads(app.read("desktop.json"))
+    else:
+        owner = Path(__file__).resolve().with_name("oa_console.py")
+        options = []
+    if args.check:
+        options.append("--check")
+    os.execv(sys.executable, [sys.executable, "-BEs", str(owner), "--headless", *options])
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(
         description="open-apollo mixer daemon client (set / get / watch)")
@@ -656,6 +681,11 @@ def main(argv=None) -> int:
     direct.add_argument("value", choices=("status", "on", "off"), nargs="?", default="status")
     twin.add_controls(sub)
     oa_fx.arguments(sub)
+    session = sub.add_parser("session", help="run desktop audio in the foreground without a GUI",
+                             description="Run the same desktop owner as Console. Prints JSON Lines "
+                                         "on lifecycle or route changes. Stop with Ctrl+C or SIGTERM. "
+                                         "If Console is already open, use panel and fx directly.")
+    session.add_argument("--check", action="store_true", help="check the installation without starting audio")
     audio = sub.add_parser("audio", help="run an app on a local --stereo-session",
                            description="Start a new app instance. For Firefox, use "
                                        "--no-remote --profile DIR with a dedicated profile.")
@@ -668,6 +698,8 @@ def main(argv=None) -> int:
                                          "outputs and inputs are muted while this command runs.")
     desktop.add_argument("directory")
     args = p.parse_args(argv)
+    if args.verb == "session":
+        return cmd_session(p, args)
     if args.verb == "desktop":
         from oa_desktop import serve
         import subprocess

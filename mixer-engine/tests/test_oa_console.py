@@ -3,6 +3,8 @@
 
 from contextlib import nullcontext
 import io
+import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -18,6 +20,45 @@ from oa_desktop import Desktop, DesktopBusy, DesktopOffline
 def routes(output=True, input_=True, level=32768):
     return {kind: dict(selected=selected, volume=[level, level], muted=False, elsewhere=0)
             for kind, selected in (("sink", output), ("source", input_))}
+
+
+class TestHeadless(unittest.TestCase):
+    def setUp(self):
+        self.reader, self.writer = os.pipe()
+        self.addCleanup(os.close, self.reader)
+        self.addCleanup(os.close, self.writer)
+        self.window = console.Headless(self.writer)
+
+    def events(self):
+        return [json.loads(line) for line in os.read(self.reader, 8192).splitlines()]
+
+    def test_route_changes_and_disconnect_share_the_gui_lifecycle_without_meter_spam(self):
+        self.window.show("starting", rate=48000)
+        for value in (0, 1, 2):
+            self.window.show("ready", input_selected=True, input_fx=[dict(needle=value)])
+        self.window.show("ready", input_selected=False, input_fx=[])
+        self.window.show("absent", detail="direct")
+        self.window.show("absent")
+        self.assertEqual(self.events(), [
+            dict(phase="starting", rate=48000), dict(phase="ready", input_selected=True),
+            dict(phase="ready", input_selected=False), dict(phase="absent", detail="direct")])
+        self.assertFalse(self.window.quitting)
+        self.assertFalse(self.window.failed)
+
+    def test_slow_reader_does_not_hold_up_shutdown_or_replay_stale_status(self):
+        with patch.object(console.select, "select", return_value=([], [], [])):
+            self.window.show("ready")
+            self.window.show("stopping")
+            self.assertFalse(self.window.stopping())
+        self.window.show("closed")
+        self.assertEqual(self.events(), [dict(phase="closed")])
+
+    def test_existing_owner_and_failed_start_are_terminal(self):
+        for phase in ("observer", "error", "hold", "detected"):
+            window = console.Headless(self.writer)
+            window.show(phase)
+            self.assertTrue(window.stopping())
+            self.assertTrue(window.failed)
 
 
 class TestOwner(unittest.TestCase):
@@ -59,6 +100,29 @@ class TestOwner(unittest.TestCase):
             call("starting", rate=48000), call("closed", detail=None)])
         self.backend.open.assert_called_once_with(
             self.runtime, None, console.PORT, self.window.stopping, self.options.monitor)
+
+    def test_headless_stop_releases_sends_and_desktop_before_owned_audio(self):
+        events = []
+        with open(os.devnull, "wb") as stream:
+            self.window = console.Headless(stream.fileno())
+            self.backend.daw_status = {"active": True, "input_fx": []}
+            endpoint = Mock()
+            self.backend.controls.return_value = nullcontext(endpoint)
+            def poll(active):
+                self.assertTrue(active)
+                events.append("fx")
+                self.window.quitting = True  # as on SIGINT or SIGTERM
+            endpoint.poll.side_effect = poll
+            self.backend.clear_sends.side_effect = lambda: events.append("sends")
+            self.device.__exit__.side_effect = lambda *_: events.append("desktop")
+            lease = MagicMock()
+            lease.__enter__.return_value = self.backend
+            lease.__exit__.side_effect = lambda *_: events.append("audio")
+            self.backend.open.return_value = lease
+            self.watch(2)
+        self.assertEqual(events, ["fx", "sends", "desktop", "audio"])
+        self.assertEqual(self.window.last["phase"], "closed")
+        self.assertFalse(self.window.failed)
 
     def test_unconfirmed_monitoring_is_visible_after_driver_hold(self):
         self.backend.monitor_uncertain = True

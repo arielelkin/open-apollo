@@ -1,13 +1,38 @@
 # Console input effects from the terminal
 
-Run the installed `oa-daemon-client` as the same user as the local Console session with physical input effects enabled. The command uses the session’s existing owner over a private Unix socket. No editor window or GUI action is required. It cannot start audio, change monitoring, or control DAW plug-ins.
+Console and `oa-daemon-client` share one desktop session, including plug-in settings, meter samples and hardware confirmations. Run the commands as the desktop user. The optional [Twin input profiles](../driver/twin-service/README.md#console-input-inserts) determine which titles are available. These commands affect the **physical inputs**. Ardour owns its track inserts.
+
+## Starting audio
+
+If Console is already running, go straight to the commands below. Changes in either client appear in the other, even with the plug-in editor closed.
+
+For a session without any windows, install Console with `--desktop-audio` and run the following in a terminal in your PipeWire desktop session.
 
 ```sh
+oa-daemon-client session --check
+oa-daemon-client session
+```
+
+The check opens no device. The second command runs in the foreground and prints JSON Lines on connection and routing changes. Wait for `"phase":"ready"` before sending commands from another terminal or process. To end audio, stop recording and playback, turn off powered speakers, then send Ctrl+C or SIGTERM to the foreground process. Let it exit before disconnecting cables.
+
+Only one process can own audio. Starting the CLI owner while Console owns the device reports `observer` and exits. A window cannot take over a running headless session. Start Console first if you want to use both clients together.
+
+## Reading the mixer
+
+```sh
+oa-daemon-client panel --json --meters
+oa-daemon-client panel --json --meters --watch
+oa-daemon-client watch --json --for 10 /devices/0/inputs/0/preamps/0/Gain/value
+oa-daemon-client input 1 --help
 oa-daemon-client fx status
 oa-daemon-client fx --json list
 ```
 
-Both commands report the two physical inputs and installed IDs. Use the complete ID in every edit. **MON records dry. REC prints the effect into the recording.** For example, on an empty input 1 with the Legacy 1176 installed, these commands load a monitor-only effect, set its output position and remove it.
+Panel snapshots group input, output and meter values from the same update. `watch --json` emits individual events on the native paths listed in a snapshot. Paths use zero-based indices. The `input` and `fx` commands number inputs from 1.
+
+## Loading and editing an effect
+
+Use the complete effect ID in every edit. **MON records dry. REC prints the effect into the recording.** For example, on an empty input 1 with the Legacy 1176 installed, these commands load a monitor-only effect, set its output position and remove it.
 
 ```sh
 oa-daemon-client fx load 1 1176-mon

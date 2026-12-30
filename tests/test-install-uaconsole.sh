@@ -47,6 +47,8 @@ rc=0
 env -i PATH="$tmp/bin" HOME="$tmp/home" "$cli" desktop relative >error 2>&1 || rc=$?
 [[ "$rc" = 2 ]]
 grep -q 'use the private directory' error
+if "$cli" session --check 2>error; then exit 1; fi
+grep -q 'install Console with --desktop-audio' error
 
 # The standalone CLI gets its desktop decoder from inside the archive.
 env -i PATH="$tmp/bin" HOME="$tmp/home" python3 -IB - "$cli" <<'PY'
@@ -94,6 +96,17 @@ grep -Fxq "Exec=python3 -BEs \"$audio/tools/oa_console.py\" --console \"$prefix/
 [[ -z "$(find "$audio" \( -name 'test_*' -o -name '*.bill' -o -name '*.ko' -o -type l \) -print)" ]]
 [[ "$(find "$prefix/share/applications" -name '*.desktop' -print)" == "$app" ]]
 if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$app"; fi
+
+# Test exec of the packaged CLI from outside the checkout. The fake owner
+# proves both desktop paths survive spaces and no display is required.
+(
+    cd "$audio/tools"
+    mv oa_console.py oa_console.real
+    trap 'mv -f oa_console.real oa_console.py' EXIT
+    printf 'import sys\nprint(*sys.argv[1:], sep="\\n")\n' > oa_console.py
+    env -i HOME="$tmp/home" PATH="$tmp/bin" "$cli" session --check > "$tmp/cli-args"
+    diff -u <(printf '%s\n' --headless --pipewire-prefix "$tmp/private PW" --pactl "$tmp/custom pactl" --check) "$tmp/cli-args"
+)
 
 # While the owner holds its lock, all three paths must leave the live
 # files in place. Check inodes too, since the bridge verifies its executable.

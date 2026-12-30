@@ -85,6 +85,11 @@ measured a 6 dB level change, mute, unmute and restore.
 
 ### Installed desktop
 
+For the same desktop audio session without a window, run
+[`oa-daemon-client session`](../docs/console-fx.md#starting-audio).
+With Console open, the CLI can already control the mixer, subscribe to
+meters and edit input effects.
+
 The [optional Console desktop setup](../console-rs/README.md#desktop-audio-on-linux)
 ran on one Twin MkII DUO at 48 kHz over native Thunderbolt 2. Ubuntu's
 PipeWire 1.0.5 served regular desktop applications.

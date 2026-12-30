@@ -16,6 +16,7 @@ import select
 import signal
 import stat
 import subprocess as sp
+import sys
 import time
 import traceback
 
@@ -66,9 +67,12 @@ class Window:
             self.menu_revision = self.revision
         if phase == "starting":
             self.start_revision = self.revision
+        self.publish(state)
+        self.last = state
+
+    def publish(self, state):
         self.process.stdin.write((json.dumps(dict(id=self.revision, **state)) + "\n").encode())
         self.process.stdin.flush()
-        self.last = state
 
     def read(self, timeout=0):
         if b"\n" not in self.buffer:
@@ -112,6 +116,41 @@ class Window:
 
     def stopping(self):
         return self.quitting or self.read() == "stop"
+
+
+class Headless(Window):
+    """Run the same desktop owner in the foreground, without a renderer."""
+
+    def __init__(self, fd):
+        super().__init__(None)
+        self.fd = fd
+        self.failed = False
+        self.pending = None
+
+    def publish(self, state):
+        # Subscribe through panel/fx for high-rate data. Don't let a slow
+        # status consumer block DSP receipts, route checks or shutdown.
+        status = {k: v for k, v in state.items() if k != "input_fx"}
+        if status != {k: v for k, v in self.last.items() if k != "input_fx"}:
+            self.pending = (json.dumps(status, separators=(",", ":")) + "\n").encode()
+            self.flush()
+        if state["phase"] in ("observer", "error", "hold", "detected"):
+            self.failed = self.quitting = True
+
+    def flush(self):
+        if self.pending and select.select([], [self.fd], [], 0)[1]:
+            try:
+                # Lifecycle and route snapshots fit in one atomic pipe write.
+                if os.write(self.fd, self.pending) != len(self.pending):
+                    raise OSError("incomplete session status")
+            except OSError:
+                self.failed = self.quitting = True
+            self.pending = None
+
+    def read(self, timeout=0):
+        self.flush()
+        if timeout and not self.quitting:
+            time.sleep(timeout)
 
 
 def route_detail(state):
@@ -348,6 +387,7 @@ def main(argv=None):
     p.add_argument("--pipewire-prefix", type=Path, help="PipeWire runtime for the audio bridge")
     p.add_argument("--pactl", default="pactl")
     p.add_argument("--check", action="store_true", help="check desktop tools without starting audio")
+    p.add_argument("--headless", action="store_true", help="run in the foreground without a window")
     options = p.parse_args(argv)
     from oa_console_twin import choose_insert, discover
     options.choose_insert = choose_insert
@@ -368,8 +408,17 @@ def main(argv=None):
     options.monitor = runtime / f"m-{secrets.token_hex(6)}.sock"
     args = [options.console, "--panel", "--desktop-session", "--engine", f"127.0.0.1:{PORT}",
             "--monitor-socket", options.monitor]
-    with sp.Popen(args, stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0) as gui, ExitStack() as cleanup:
-        window = Window(gui)
+    with ExitStack() as cleanup:
+        if options.headless:
+            # Keep child logs and cleanup messages out of the JSON stream.
+            events = os.dup(sys.stdout.fileno())
+            cleanup.callback(os.close, events)
+            cleanup.callback(os.dup2, events, sys.stdout.fileno())
+            os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+            window = Headless(events)
+        else:
+            gui = cleanup.enter_context(sp.Popen(args, stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0))
+            window = Window(gui)
 
         def stop(*_):
             window.quitting = True
@@ -381,8 +430,10 @@ def main(argv=None):
         except (BrokenPipeError, EOFError):
             pass
         finally:
-            if gui.poll() is None:
+            if not options.headless and gui.poll() is None:
                 gui.terminate()
+        if options.headless and window.failed:
+            p.exit(1)
 
 
 if __name__ == "__main__":

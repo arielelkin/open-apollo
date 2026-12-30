@@ -24,7 +24,8 @@ oa_install_cli() (
     local tmp
     tmp="$(mktemp "${CLI%/*}/.oa-daemon-client.XXXXXX")"
     trap 'rm -f -- "$tmp"' EXIT
-    python3 -I - "$REPO/tools" "$tmp" "$OA_CLI_HEADER" <<'PY'
+    python3 -I - "$REPO/tools" "$tmp" "$OA_CLI_HEADER" "${@:3}" <<'PY'
+import json
 from pathlib import Path
 import sys
 from zipfile import ZipFile
@@ -33,6 +34,8 @@ tools = Path(sys.argv[1])
 with open(sys.argv[2], "wb") as out:
     out.write(sys.argv[3].encode("ascii"))
     with ZipFile(out, "w") as app:
+        # Match the desktop entry, including custom PipeWire installations.
+        app.writestr("desktop.json", json.dumps(sys.argv[4:]))
         app.write(tools / "oa-daemon-client.py", "__main__.py")
         app.write(tools / "oa_desktop.py", "oa_desktop.py")
         app.write(tools / "oa_fx.py", "oa_fx.py")
