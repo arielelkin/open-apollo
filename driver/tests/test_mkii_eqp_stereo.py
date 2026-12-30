@@ -60,16 +60,26 @@ static struct ua_plugin_instance eqp(unsigned first)
     return q;
 }
 static const u32 width[]={2,2}, mono[]={1,1};
-static void start_pair(struct ua_plugin_instance *q)
+static struct ua_plugin_instance prepare_pair(struct ua_plugin_instance *q)
 {
     assert(!read_bx(q,0,1,width,2) && !read_bx(q,1,1,width,2) && !read_bx(q,6,1,width,2));
-    struct ua_plugin_instance start=checked_start(q);
+    return checked_start(q);
+}
+static void start_pair(struct ua_plugin_instance *q)
+{
+    struct ua_plugin_instance start=prepare_pair(q);
     unsigned c=dev.dsp[1].cmd.write_ptr;
     assert(!SEND(start) && slots[2][c+2][1]==q->reserved[0]);
     assert(slots[2][c+2][2]==owned(&file_a,q)->lease[q->n_resources].base);
 }
 #define W(r,w,v) 0x140004, ((r)<<24)|(w), 0, v
-enum scenario { TWO_EQ, WITH_BX, BAD_PRE, BAD_POST };
+static void lose_receipt(void)
+{
+    assert(!dma_locked && !timer_locked && pos[2]!=target[2]);
+    dma_busy=true;
+    on_tick=NULL;
+}
+enum scenario { TWO_EQ, WITH_BX, BAD_PRE, BAD_POST, STALE_WITH_PEER };
 static void run_eqp(unsigned first,enum scenario fault)
 {
     const bool desktop=true;
@@ -113,6 +123,28 @@ static void run_eqp(unsigned first,enum scenario fault)
     bad=q;
     assert(SEND(bad)==-EACCES && !bad.handle && !host.n_instances && caps()==3);
     bq_table[2067-0x800]=bq_table[2181-0x800]=0x81000000;
+    unsigned sent=0;
+    if (fault==STALE_WITH_PEER) {
+        /* A host can drop both clients when stereo START fails. Even if
+         * the mono client closes first, no more commands can go to DSP 1. */
+        struct ua_plugin_instance peer=lane_stage(first^2,2075);
+        bq_table[2075-0x800]=0x81000000;
+        assert(!SEND(peer));
+        confirm(&peer);
+        assert(owned(&file_a,&peer)->started);
+        assert(!SEND(q) && host.n_instances==2);
+        assert(!read_bx(&q,6,19,(u32[]){128,0,0,0},4));
+        struct ua_plugin_instance start=prepare_pair(&q);
+        sent=nbells;
+        on_tick=lose_receipt;
+        assert(SEND(start)==-ESTALE && dma_busy && !on_tick);
+        dma_busy=false;
+        assert(pos[2]==target[2] && host.dsp[1].quarantined && host.mkii_failed && !caps());
+        assert(destroy(&file_a,peer.handle)==-EBUSY && destroy(&file_a,q.handle)==-EBUSY);
+        ua_plugin_file_release(&file_a);
+        assert(host.n_instances==2 && nbells==sent+1);
+        goto close;
+    }
     assert(!SEND(q) && host.board_queries==2 && caps()==12);
     struct ua_plugin_inst *in=owned(&file_a,&q);
     assert(in && in->mkii_profile->stereo && in->mkii_sequence==14);
@@ -173,7 +205,13 @@ close:
     dev.audio.running_subs=2;
     assert(!ua_pcm_close(&rec) && !caps());
     dev.audio.running_subs=ax_control=0;
-    assert(!ua_pcm_close(&play) && !host.n_instances && host.dsp[1].releases==2);
+    assert(!ua_pcm_close(&play) && !host.n_instances);
+    if (fault==STALE_WITH_PEER) {
+        assert(nbells==sent+1 && !host.dsp[1].releases && !host.dsp[1].stops);
+        assert(host.dsp[1].quarantined && !caps());
+        goto done;
+    }
+    assert(host.dsp[1].releases==2);
     assert(!ua_pool_read_usage(host.dsp[1].pools,after) && !memcmp(baseline,after,sizeof(after)));
     mutex_lock(&host.mutex);
     mutex_lock(&dev.lock);
@@ -181,6 +219,7 @@ close:
     mutex_unlock(&dev.lock);
     assert(!ua_plugin_fence_wait(&dev,1));
     mutex_unlock(&host.mutex);
+done:
     mutex_lock(&dev.lock);
     ua_strips_free(&dev);
     mutex_unlock(&dev.lock);
@@ -190,7 +229,7 @@ close:
 int main(void)
 {
     for (unsigned first=0;first<=2;first+=2)
-        for (int fault=TWO_EQ;fault<=BAD_POST;fault++) run_eqp(first,fault);
+        for (int fault=TWO_EQ;fault<=STALE_WITH_PEER;fault++) run_eqp(first,fault);
     return 0;
 }
 ''')

@@ -424,8 +424,9 @@ ACTIVATE and RELEASE repeat the sequence and class word for that lane.
 When both are active, `ping` lists the keys in lane order, for example
 `active 1176,gray`. A reply to a lifecycle packet sets bit 31
 of the operation, echoes the sequence and replaces the code with the
-result. Result 0 confirms success, 1 declines a LOAD before CREATE, and
-2 disables the insert. A lost reply never permits a retry. The service
+result. Result 0 confirms success, 1 declines a LOAD with no remaining
+ownership for that request, and 2 disables the insert. A lost reply
+never permits a retry. The service
 declines a LOAD if the local seat is inactive, the title is absent or
 unauthorized, its bundle fails validation, or staging fails and cleans
 up successfully. Any completed board query still counts.

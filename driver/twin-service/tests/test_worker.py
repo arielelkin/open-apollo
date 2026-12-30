@@ -1309,6 +1309,46 @@ class LiveInserts(Offline):
         self.assertEqual(self.lease.load_bundle.call_count, 3)
         self.assertTrue(all(h.invalidate.call_count == 1 for h in self.hosts))
 
+    def test_eqpst_start_estale_closes_both_clients_without_another_command(self):
+        import errno
+
+        self.paired()
+        mono = self.exchange(insert.LOAD, 1, code=0)
+        self.exchange(insert.ACTIVATE, 1, code=0)
+        self.assertEqual(self.lease.active_key(), "1176")
+        control = self.lease.slots[0].control
+        desktop = sys.modules["desktop_1176"]
+        build = desktop.Host
+
+        def stale_pair(*args, **kwargs):
+            pair = build(*args, **kwargs)
+            pair.start.side_effect = OSError(errno.ESTALE, "uncertain EQPST START")
+            return pair
+
+        self.peer.send(insert.FRAME.pack(insert.LOAD, 2, 2 << 16 | 12))
+        supervisor, remote = socket.socketpair()
+        with supervisor, remote, patch.object(desktop, "Host", stale_pair):
+            self.lease.wait(supervisor)
+        self.assertTrue(self.lease.failed)
+        self.assertFalse(self.lease.listening)
+        self.assertEqual(self.peer.recv(13, socket.MSG_DONTWAIT), insert.FRAME.pack(insert.LOAD | insert.REPLY, 2, 2))
+        self.assertEqual(self.peer.recv(1, socket.MSG_DONTWAIT), b"")
+        self.assertEqual(mono.recv(1, socket.MSG_DONTWAIT), b"")
+        self.peer.close()
+        mono.close()
+
+        # Even a pending shutdown request must not retire an uncertain route.
+        stream = Stream(b"quiesce\nstop\n")
+        with patch.object(self.owner, "request") as request:
+            self.owner.serve(stream)
+        request.assert_not_called()
+        self.assertEqual(stream.replies, [profile.GREETING, b"ok quiesce\n", b"fault stop\n"])
+        first, pair = self.hosts
+        self.assertEqual((pair.key, pair.lane), ("eqpst", 2))
+        self.assertEqual(self.lease.events, [(1, True)])
+        self.assertEqual(first.method_calls, [call.authorize(), call.start(), call.live(control), call.invalidate()])
+        self.assertEqual(pair.method_calls, [call.authorize(), call.start(), call.invalidate()])
+
     def test_failed_operation_latches_and_blocks_queued_requests(self):
         self.exchange(insert.LOAD, 1)
         self.hosts[-1].live.side_effect = RuntimeError("unconfirmed")

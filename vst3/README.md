@@ -113,7 +113,14 @@ remains a separate plug-in so existing tracks keep their layout.
 Two pair slots fit in the four-channel transport. For example, two
 mono compressors with a stereo spring fill all four channels. Print
 and remove an effect to free capacity before adding a stereo EQ.
-The stereo EQ has software coverage only.
+
+On one Twin MkII DUO at 48 kHz, Ardour 8.4 loaded 1176LN Legacy on
+Virtual 1 and the stereo EQ on Virtual 3/4. Both inserts synchronized.
+The internal pilots measured 3,827 frames on both EQ channels. Both
+inserts retired and the pools returned to their initial usage while
+the same desktop streams continued. Transport stayed stopped. The
+test covered routing and release. EQ response on program material,
+automation and stereo export still need hardware verification.
 
 ### Printing the mix
 
