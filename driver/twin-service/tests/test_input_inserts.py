@@ -155,6 +155,46 @@ class PhysicalInserts(LiveOwner):
         self.exchange(5, 3, code=REC)
         self.exchange(3, 1, code=0)
 
+    def test_three_effect_chain_uses_one_handle_and_tracks_repeated_positions(self):
+        from twin_service.profile import pack_input, pack_control
+
+        self.lease.input_controls = True
+        value = pack_input(1, (MON, MON, MON))
+        self.exchange(4, 1, code=value, status=1)  # No chain grant.
+        self.lease.input_chains = True
+        self.exchange(4, 2, code=value)
+        mic = self.hosts[0]
+        self.assertEqual(len(mic.additional), 2)
+        track = self.exchange(1, 3, code=0)
+        self.exchange(2, 3, code=0)
+        self.assertEqual(self.hosts[-1].peers(), (1, 3))
+        self.exchange(4, 4, code=MON, status=1)
+        self.exchange(1, 5, code=1 << 16, status=1)
+        self.exchange(6, 2, code=pack_control(1, MON, 3, 0, 0), status=1)
+        self.exchange(6, 2, code=pack_control(1, MON, 1, 8, 0), status=1)
+        self.exchange(6, 2, code=pack_control(1, REC, 2, 0, 0), status=1)
+        mic.input_set.assert_not_called()
+
+        def edit(knob, value, *, effect):
+            self.assertEqual((effect, knob), (2, 1))
+            mic.edits += 1
+            mic.writes += 32
+            mic.tx += 35
+            return value
+
+        mic.input_set.side_effect = edit
+        self.exchange(6, 2, code=pack_control(1, MON, 2, 1, 512), status=insert.CONFIRMED | 512)
+        self.exchange(5, 2, code=SECOND | MON, status=2)
+        mic.destroy.assert_not_called()
+        self.exchange(5, 2, code=value)
+        receipt = self.lease.history[-1]
+        self.assertEqual(receipt.input_edits[11], 1)
+        self.assertEqual(receipt.usage(), validation.Charge(2054, 3, 28, 153, 73))
+        self.assertTrue(self.lease.counts().marker().endswith("retired on DSP input 1"))
+        self.exchange(3, 3, code=0)
+        self.assertEqual(self.lease.counts().releases(), 3)
+        track.close()
+
     def test_input_adjustments_share_the_owner_with_a_running_track(self):
         self.lease.input_controls = True
         port = self.exchange(1, 1, code=0)

@@ -183,7 +183,7 @@ def test_refused_live_destroy_keeps_instance_for_later_release(rig, tmp_path, mo
     assert host.inserts == 1
 
 
-def editable_lease(rig, bundle, bank, lane=1):
+def editable_lease(rig, bundle, bank, lane=1, additional=()):
     """Drive the existing sparse offline transcript through the physical host."""
     from tools.build_1176 import Transcript
 
@@ -197,7 +197,7 @@ def editable_lease(rig, bundle, bank, lane=1):
 
     def start(current):
         memory.start(current)
-        rig.ops = 15
+        rig.ops = 12 if len(additional) == 3 else 15
 
     def service(current, **kwargs):
         assert kwargs.pop("live_input", False) is ("writes" in kwargs)
@@ -214,7 +214,8 @@ def editable_lease(rig, bundle, bank, lane=1):
     rig.driver.start.side_effect = start
     rig.driver.service.side_effect = service
     rig.driver.destroy.side_effect = destroy
-    host = d.Host(42, bundle, streaming=True, capacity=4, lane=lane, peers=lambda: (0, 0), input_bank=bank)
+    host = d.Host(42, bundle, streaming=True, capacity=4, lane=lane, peers=lambda: (0, 0), input_bank=bank,
+                  additional=additional)
     rig.words[host.render_id - d.plugin_license.BOARD_BASE] = 0x81000000
     return host, memory
 

@@ -126,7 +126,8 @@ class Host:
     refusal. Exceptions end the session. Invalidate before closing the fd.
     """
 
-    def __init__(self, fd, bundle, *, streaming=False, lane=0, peers=None, capacity=1, input_bank=None):
+    def __init__(self, fd, bundle, *, streaming=False, lane=0, peers=None, capacity=1, input_bank=None,
+                 additional=()):
         if (capacity not in (1, 2, 4) or lane not in range(capacity)
                 or (capacity > 1) != (peers is not None) or (peers is not None and not streaming)):
             raise ValueError("invalid desktop lane")
@@ -180,13 +181,6 @@ class Host:
                 self._calls = catalog.startup(index, bundle.startup)
                 self._table = catalog.load_table(index, self._calls, bundle.table)
                 self.code, self.render_id = profile.code, profile.render_id
-            recipe = self._calls[0][1]
-            self.uploads = len(recipe["resources"]) - 5
-            self.fills = len(recipe["private_rows"])
-            # One transaction per extra module plus memspec, staging,
-            # START and DESTROY. SERVICE transactions are counted below.
-            self.tx = self.uploads + 4
-            self.writes = desktop_classics.write_count(recipe["commands"])
         if peers is not None:
             recipe = self._calls[0][1]
             route = [24 + lane, 25 + lane] if self.paired else [0 if self.physical else 24, 32]
@@ -194,6 +188,29 @@ class Host:
                     or set(recipe["resources"][5:]) != set(bundle.modules)
                     or len(recipe["resources"]) != len(bundle.modules) + 5):
                 raise ValueError("unexpected multi-lane recipe")
+        self.render_ids = (self.render_id,)
+        self._banks = ()
+        if additional:
+            from desktop_chain import compose
+            if (not self._editable or len(additional) > 3 or
+                    any(b.key.rsplit("-", 1)[-1] != self.key.rsplit("-", 1)[-1] or bank is None
+                        for b, bank in additional)):
+                raise ValueError("invalid input chain")
+            members = [self, *(Host(fd, b, streaming=streaming, lane=lane, peers=peers, capacity=capacity,
+                                    input_bank=bank) for b, bank in additional)]
+            self._calls, placement, self._route = compose([m._calls for m in members],
+                                                          record=self.key.endswith("-rec"))
+            self._banks = tuple((pos, m._table, getattr(m, "_spec", None))
+                                for m, pos in zip(members, placement))
+            self.render_ids = tuple(m.render_id for m in members)
+        if self.code:
+            recipe = self._calls[0][1]
+            self.uploads = len(recipe["resources"]) - 5
+            self.fills = len(recipe["private_rows"])
+            # One transaction per extra module plus memspec, staging,
+            # START and DESTROY. SERVICE transactions are counted below.
+            self.tx = self.uploads + 4
+            self.writes = desktop_classics.write_count(recipe["commands"])
         self._phase = "new"
 
     def _input_bank(self, bundle, bank):
@@ -245,7 +262,7 @@ class Host:
         count, occupied = peers
         if present:
             count += 1
-            occupied += 2 if self.paired else 1
+            occupied += 2 if self.paired else len(self.render_ids)
         if staged is not None:
             operations = staged
         elif stopped:
@@ -268,7 +285,7 @@ class Host:
         if epoch != 2 or len(words) != plugin_license.BOARD_WORDS:
             raise RuntimeError("unexpected board response")
         self.queries = 1
-        allowed = plugin_license.decide(words, self.render_id)[0] == plugin_license.AUTHORIZED
+        allowed = all(plugin_license.decide(words, rid)[0] == plugin_license.AUTHORIZED for rid in self.render_ids)
         self._phase = "authorized" if allowed else "unavailable"
         return allowed
 
@@ -333,7 +350,7 @@ class Host:
         phase = "before START"
         if self._editable:
             # Keep Direct interlocked until the entire factory bank matches.
-            # The pinned final MIC carrier read completes the four route bits.
+            # The pinned final MIC carrier read completes the route checks.
             _, carrier_row, carrier_offset, carrier_words = steps.pop()
         for action, *args in steps:
             if action == "read":
@@ -375,13 +392,19 @@ class Host:
         if self.physical:
             # No input socket. Verify factory state before admitting an edit.
             if self._editable:
-                if self.render_id == 2054:
-                    from legacy_1176 import Input1176
+                from legacy_1176 import Input1176
 
-                    self._controls = Input1176(self._service, instance, self._table, self._spec)
-                else:
-                    self._controls = VirtualControls(self._service, instance, self._table)
-                self._controls.verify(deadline=time.monotonic() + 1)
+                self._input_controls = []
+                for placement, table, spec in self._banks or ((None, self._table, getattr(self, "_spec", None)),):
+                    service = self._service
+                    if placement is not None:
+                        from desktop_chain import service_at
+                        service = service_at(service, *placement)
+                    control = (Input1176(service, instance, table, spec) if spec is not None
+                               else VirtualControls(service, instance, table))
+                    control.verify(deadline=time.monotonic() + 1)
+                    self._input_controls.append(control)
+                self._controls = self._input_controls[0]
                 if self._service(instance, read=(carrier_row, carrier_offset, 1)) != tuple(carrier_words):
                     raise RuntimeError(f"{self.label} final MIC carrier differs")
             self._occupancy(True)
@@ -402,29 +425,32 @@ class Host:
         self._phase = "started"
         return True
 
-    def input_set(self, ordinal, value):
+    def input_set(self, ordinal, value, *, effect=0):
         """One UI slot and raw host position. Never retry an uncertain input edit."""
-        if not self._editable or not self.bound:
+        if (not self._editable or not self.bound or type(effect) is not int
+                or not 0 <= effect < len(self.render_ids)):
             raise RuntimeError("unbound physical input controls")
-        if type(ordinal) is not int or not 0 <= ordinal < 5:
-            raise ValueError("expected physical control slot 0..4")
-        target = list(self._controls.values)
+        control = self._input_controls[effect]
+        if type(ordinal) is not int or not 0 <= ordinal < len(control.values):
+            raise ValueError("unknown physical control slot")
+        target = list(control.values)
         target[ordinal] = value
-        target = self._table.quantize(tuple(target))
+        table = self._banks[effect][1] if self._banks else self._table
+        target = table.quantize(tuple(target))
         self._begin("bound")
         self.bound = False
         deadline = time.monotonic() + 0.85
-        edited, complete = self._controls.service(target, deadline=deadline)
+        edited, complete = control.service(target, deadline=deadline)
         if edited is None and not complete:
             # Only the pre-checks were sent. The owner charges their cost
             # and declines this request without retrying it.
             self.bound = True
             self._phase = "bound"
             return None
-        if not complete or self._controls.values != target or edited not in (None, ordinal):
+        if not complete or control.values != target or edited not in (None, ordinal):
             raise RuntimeError("unexpected physical edit receipt")
         if edited is not None:
-            # The kernel holds Direct off until all four routing words have
+            # The kernel holds Direct off until all routing words have
             # been observed again. Do not publish a partial receipt.
             for row, offset, expected in self._route:
                 if time.monotonic() >= deadline:
@@ -434,15 +460,16 @@ class Host:
             self.edits += 1
         self.bound = True
         self._phase = "bound"
-        return self._controls.values[ordinal]
+        return control.values[ordinal]
 
-    def input_meter(self):
+    def input_meter(self, *, effect=0):
         """Read the calibrated Legacy GR needle as integer travel 0..65536."""
-        if not self._editable or not self.bound or self.render_id != 2054:
+        if (not self._editable or not self.bound or type(effect) is not int
+                or not 0 <= effect < len(self.render_ids) or self.render_ids[effect] != 2054):
             raise RuntimeError("no bound physical 1176 meter")
         self._begin("bound")
         self.bound = False
-        _, travel = self._controls.meter(deadline=time.monotonic() + 0.85)
+        _, travel = self._input_controls[effect].meter(deadline=time.monotonic() + 0.85)
         if travel is not None and not 0 <= travel <= 1:
             raise RuntimeError("invalid physical 1176 meter")
         self.polls += 1

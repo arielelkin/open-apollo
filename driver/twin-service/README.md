@@ -326,8 +326,8 @@ quarantines both DSPs for this profile until a cold start. Follow the
 
 #### Console input inserts
 
-The optional Twin MkII DUO profile adds one **Audio FX** slot to each
-unlinked MIC or LINE input. Both slots start empty in **MON**, with input
+The optional Twin MkII DUO profile supports up to four serial **Audio FX**
+on each unlinked MIC or LINE input. Both inputs start empty in **MON**, with input
 monitoring off. Stop recording before changing an insert. Turn off
 **Input monitoring** for the strip, click the empty slot and type to filter
 the list. Pick a title to load it. The [CLI](../../docs/console-fx.md)
@@ -339,14 +339,18 @@ can operate the same slots without opening a window.
 | UAD REC · Print FX | Processed input | Processed input |
 | UAD MON · Record dry | Dry input | Processed input |
 
-Select **MON** or **REC** above the slot. Active REC is red and prints
-to every application recording that input. Removing the effect later
+The **MON** or **REC** setting applies to the whole strip. MON records
+before the first effect. REC prints after the last active effect
+to every application recording that input. Removing an effect later
 cannot undo processing in existing takes. A DAW track insert works on
 the audio the DAW received.
 
 Click the name to edit, the arrow to replace, or × to remove. The power
 icon bypasses the slot by releasing the effect and retaining its settings.
-Resume or a live mode change reloads the effect and restores its settings.
+Changing the order, adding, removing, bypassing, resuming or changing
+the recording mode rebuilds the active chain on that strip. This can
+briefly expose the dry input and restarts the processors. Check the
+reported active effects and restored settings after a refusal.
 Wait for confirmation before enabling **Input
 monitoring** or starting a take. Changing MIC/LINE requires removing and
 reinserting the effect on the new source. The editor uses locally imported
@@ -365,6 +369,23 @@ of four shared processing slots, subject to DSP memory and the board's
 authorization for that edition. Input inserts live for the current
 connection. DAW presets and automation belong to the separate VST3s.
 
+The four processing slots are shared across both inputs and the DAW.
+For example, two active mono effects on input 1 leave room for one
+stereo DAW insert. Bypassed Console effects use no DSP capacity.
+A chain must also fit one 1,016-word startup command. These are the
+supported combinations in either order, subject to available capacity.
+
+| Active effects per strip | Combinations |
+|---|---|
+| Two | Any two of the three input titles except two modern 88RS |
+| Three | Any mix of 1176LN Legacy and 88RS Legacy |
+| Four | Four 1176LN Legacy, or three 1176LN Legacy and one 88RS Legacy |
+
+Each chain uses one driver handle. The service checks every title's
+authorization and confirms the recording taps and directory IDs before
+and after starting the chain, then again after each edit. Multi-effect
+chains have been tested offline. Hardware validation is still pending.
+
 To prepare private startup data, run `mixer-engine/tools/build_input_1176.py`
 twice as the desktop user with `--bundle` pointing to the mono mapper JSON,
 `--module-store` to the extracted DSP module store and `--dsp` to the
@@ -378,6 +399,8 @@ matching input bundles](../../mixer-engine/NATIVE-HOSTING.md#neve-88rs-on-a-twin
 Add `--classic "$WORK/neve88legacy"` or `--classic "$WORK/neve88"`, or
 both. Each selected edition needs both input modes when `--live-inputs`
 is present. Install the matching bridge, service and Console together.
+The service requires a driver with `mkii_input_chains=1` for live inputs.
+The installer publishes `desktop-live-chains` after staging the input data.
 
 On a Twin MkII DUO at 48 kHz we measured 1176LN Legacy and 88RS Legacy
 on LINE 1. In MON the recorder captured dry audio while an external

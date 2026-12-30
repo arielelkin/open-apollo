@@ -33,6 +33,7 @@ AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays", "de
                   "desktop-live-controls", "desktop-live-chains", "desktop-live-neve")
 HOST = ("desktop_1176.py", "hardware.py", "model_features.py", "plugin_driver.py",
         "plugin_license.py", "legacy_1176.py", "legacy_1176_table.py", "vst3_1176.py")
+CHAIN_HOST = ("desktop_chain.py", "native_carrier.py")
 CLASSIC_HOST = ("desktop_classics.py", "classic_table.py", "bx20_table.py", "eqp_table.py", "fet_table.py")
 
 
@@ -133,6 +134,8 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
         files[ROOT / "desktop-live"] = (pin, 0o600)
     if live_inputs is not None:
         need(live_direct and live_lanes == 4, "input inserts require --live-direct --live-lanes 4")
+        for name in CHAIN_HOST:
+            files[ROOT / name] = (read_file(HERE.parents[1] / "mixer-engine" / name), 0o644)
         need(not live_inputs.is_symlink(), "invalid input directory")
         for key in input_profiles({"1176", *(p.name for p in classics)}):
             folder = live_inputs / key.removeprefix("1176-")
@@ -337,6 +340,7 @@ def installed_files(uid):
         need(insert, "missing base insert installation")
         expected[ROOT].update(CLASSIC_HOST)
     if "desktop-live-chains" in expected[ROOT]:
+        expected[ROOT].update(CHAIN_HOST)
         need("desktop-live-controls" in expected[ROOT], "unexpected chains without controls")
     if "desktop-live-controls" in expected[ROOT]:
         need("desktop-live-inputs" in expected[ROOT], "unexpected files without live inputs")

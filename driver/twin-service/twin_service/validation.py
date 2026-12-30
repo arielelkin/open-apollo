@@ -5,7 +5,7 @@ import re
 import struct
 from typing import NamedTuple
 
-from .profile import INPUT_FX, PAIRED, PINS, RATE, need
+from .profile import INPUT_FX, INPUT_FX_CODES, PAIRED, PINS, RATE, need, valid_chain
 
 GEOM = (
     "registers: size 00004000 0000a9b9 00001fff 00ff51b0 "
@@ -76,12 +76,15 @@ class Insert(NamedTuple):
     canceled: bool = False  # Placed, never started, retired immediately.
     input_edits: tuple = ()  # Empty for fixed profiles, otherwise one count per control.
     input_refusals: int = 0
+    additional: tuple = ()
+    other_refusals: tuple = ()
 
     def check_input(self, lanes):
         need(lanes == 4 and self.key in INPUT_FX and self.lane in (0, 1)
              and self.sequence > 0 and self.edits >= 0 and self.polls >= 0
              and self.input_refusals >= 0 and (self.bound or not (self.edits or self.polls or self.input_refusals)),
              "invalid physical input placement")
+        need(valid_chain((INPUT_FX[self.key], *self.additional)), "invalid physical chain")
         if self.queries == 1 or self.quota:
             need(self.queries == 1 + self.quota and self.handle is None
                  and not (self.inserts or self.bound or self.canceled), "invalid input denial")
@@ -136,7 +139,8 @@ class Insert(NamedTuple):
             if placed:
                 need(seq > last_load and handle and handle not in seen and lane in range(self.lanes)
                      and not active.keys() & set(rails), "duplicate lane placement")
-                need(len(active) + len(rails) <= self.lanes, "insert capacity exceeded")
+                used = len(active) + sum(len(items[s].additional) for s in set(active.values()))
+                need(used + len(rails) + len(item.additional) <= self.lanes, "insert capacity exceeded")
                 last_load = seq
                 seen.add(handle)
                 active.update(dict.fromkeys(rails, seq))
@@ -171,8 +175,42 @@ class Insert(NamedTuple):
                 return "plug-in host: instance " + (str(item.handle) + " " if item.handle else "")
         return "registered as "
 
+    def chain_usage(self):
+        """Check total work independently of the owner's command stream."""
+        codes = (INPUT_FX[self.key], *self.additional)
+        need(valid_chain(codes) and len(self.other_refusals) == len(self.additional), "invalid chain receipt")
+        names = [INPUT_FX_CODES[c].split("-")[0] for c in codes]
+        profiles = [INPUT_COST[name] for name in names]
+        # Distinct effects share one module with the LN or five between
+        # 88RS versions. Repeated titles share their entire module set.
+        distinct = set(names)
+        modules = sum(INPUT_COST[name].startup.modules for name in distinct)
+        if len(distinct) == 2:
+            modules -= 1 if "1176" in distinct else 5
+        # One carrier (10 rows, 7 writes plus MON), one CREATE and
+        # one teardown. Omit repeated head/strip reads (8 pre, 4 post).
+        extra = len(self.additional)
+        fills = sum(p.startup.fills for p in profiles) - 10 * extra
+        writes = sum(p.startup.writes for p in profiles) - 7 * extra + self.key.endswith("-mon")
+        tx = modules - (11 if self.canceled else 16) * extra
+        need(sum(self.input_edits) == self.edits and min(self.input_edits, default=-1) >= 0
+             and ("1176" in names or not self.polls), "invalid chain controls")
+        offset = 0
+        for p, refused in zip(profiles, (self.input_refusals, *self.other_refusals)):
+            need(refused >= 0, "invalid chain refusal")
+            tx += (p.canceled_tx if self.canceled else p.startup.transactions) - p.startup.modules
+            tx += refused * p.before_write
+            for count, (reads, blocks) in zip(self.input_edits[offset:], p.edits):
+                tx += count * (reads + 2 * extra)  # Verify all IDs and taps.
+                writes += count * blocks
+            offset += len(p.edits)
+        need(offset == len(self.input_edits), "invalid chain edit counts")
+        return Charge(profiles[0].startup.render_id, modules, fills, tx + self.polls, writes)
+
     def usage(self):
-        if self.key in INPUT_FX:
+        if self.additional:
+            need(self.charge == self.chain_usage(), "unexpected input chain charge")
+        elif self.key in INPUT_FX:
             key, mode = self.key.split("-")
             profile = INPUT_COST[key]
             start = profile.startup

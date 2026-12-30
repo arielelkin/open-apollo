@@ -390,6 +390,9 @@ class Device:
             if self.insert.input_controls:
                 if not authorized(ROOT / "desktop-live-controls", "input controls", self.relay_module_digest):
                     return False
+                if self.insert.input_chains and not authorized(
+                        ROOT / "desktop-live-chains", "input chains", self.relay_module_digest):
+                    return False
             elif key != "1176":
                 return False
         if key in PAIRED and key not in self.insert.paired:

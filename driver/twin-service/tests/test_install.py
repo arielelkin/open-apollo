@@ -190,7 +190,7 @@ class Install(Offline):
     def live_input_host(self):
         engine = self.base / "mixer-engine"
         engine.mkdir()
-        for name in (*install.HOST, *install.CLASSIC_HOST):
+        for name in (*install.HOST, *install.CLASSIC_HOST, *install.CHAIN_HOST):
             (engine / name).touch()
         self.use(patch.object(install, "insert_assets", return_value={}))
         self.info.update(mkii_relay_profile="1", mkii_desktop_insert="1", mkii_live_insert="1",

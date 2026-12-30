@@ -1086,7 +1086,7 @@ class LiveOwner(Offline):
         self.owner.request("activate")
         self.hosts = []
 
-        def host(fd, bundle, *, streaming, lane=0, peers=None, capacity=1, input_bank=None):
+        def host(fd, bundle, *, streaming, lane=0, peers=None, capacity=1, input_bank=None, additional=()):
             self.assertTrue(streaming)
             result = Mock(lane=lane, peers=peers, code=bundle.code, key=bundle.key, bound=False, queries=0, inserts=0,
                           handle=len(self.hosts)+1, polls=0, edits=0, canceled=False, quota=False,
@@ -1094,6 +1094,7 @@ class LiveOwner(Offline):
                           uploads=10, fills=14, tx=59, writes=28)
             result.physical = bundle.key in profile.INPUT_FX
             result.input_bank = input_bank
+            result.additional = additional
             if result.physical:
                 self.assertEqual(capacity, 4)
                 result.handle = None
@@ -1129,6 +1130,9 @@ class LiveOwner(Offline):
                         if bundle.render_id == 2190:
                             result.tx, result.fills, result.uploads = 119, 38, 14
                         result.writes = (35 if bundle.render_id == 2190 else 18) + bundle.key.endswith("-mon")
+                    if additional:
+                        self.assertEqual([b.key for b, _ in additional], ["1176-mon"] * 2)
+                        result.tx, result.fills, result.writes = 118, 28, 41
                 return True
 
             result.authorize.side_effect = authorize
