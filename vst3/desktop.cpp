@@ -96,8 +96,8 @@ int main(int argc, char** argv) {
 #endif
     int code = oa_desktop_virtual_lanes(card, &session, [](void* ctx, const int32_t* in,
                                                         int32_t* mono, int32_t* monitor,
-                                                        unsigned lead) {
-        return static_cast<decltype(session)*>(ctx)->period(in, mono, monitor, lead);
+                                                        const oa_playback_window* window) {
+        return static_cast<decltype(session)*>(ctx)->period(in, mono, monitor, *window);
     }, lanes);
     session.finish(code);
     return code ? 1 : 0;

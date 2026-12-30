@@ -195,7 +195,7 @@ int main(int argc, char** argv) {
         }
         check(send(monitor[1], packet, sizeof(packet), 0) == sizeof(packet));
         std::fill_n(sendLane, lanes * quantum, INT32_MAX);
-        check(session.period(capture, sendLane, output, 3321) == 0);
+        check(session.period(capture, sendLane, output, {3321, 3065, oa_monotonic_ns()}) == 0);
         oa_insert_start pull{};
         check(recv(monitor[1], &pull, sizeof(pull), MSG_TRUNC) == (period ? 8 : 16));
         check(pull.completed == period && pull.lead == (period ? 0u : 3321u));
@@ -384,7 +384,7 @@ int main(int argc, char** argv) {
         run(100);
         if (mode == "input-stop") {
             check(send(ready[1], "S", 1, MSG_NOSIGNAL) == 1);
-            check(session.period(capture, sendLane, output, 3321) == 1);
+            check(session.period(capture, sendLane, output, {3321, 3065, oa_monotonic_ns()}) == 1);
             // Stop cancels queued work before ALSA teardown or destruction.
             pollfd closed{console[1], POLLIN, 0};
             check(poll(&closed, 1, 500) == 1);

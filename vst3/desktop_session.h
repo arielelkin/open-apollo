@@ -4,10 +4,21 @@
 #include "control_port.h"
 #include "owner.h"
 #include "pcm.h"
+#include "virtual_pcm.h"
 #include <optional>
 #include <poll.h>
 
 namespace oa {
+
+// Leave one full hardware period for submission. LINE and MON both
+// spend the same remaining queue. Never restart this clock for MON.
+inline uint64_t remainingNs(const oa_playback_window& w, uint64_t now) {
+    if (!w.measured_ns || now < w.measured_ns || w.queued <= DESKTOP_FRAMES)
+        return 0;
+    const auto budget = (w.queued - DESKTOP_FRAMES) * 1000000000ULL / RATE;
+    const auto elapsed = now - w.measured_ns;
+    return elapsed < budget ? budget - elapsed : 0;
+}
 
 // The desktop bridge speaks stereo only. The mono insert is clocked
 // directly by this same pair of ALSA handles, including during startup.
@@ -61,9 +72,16 @@ protected:
 
     // One pull outstanding. MON may need to wait a full graph quantum.
     // The PCM loop rechecks actual hardware lead before each submission.
-    int waitFor(int fd, short events) const {
+    int waitFor(int fd, short events, const oa_playback_window& window) const {
         pollfd fds[]{{ready, POLLIN, 0}, {fd, events, 0}};
-        int n = poll(fds, 2, 1000 * PLAYBACK_LEAD / RATE);
+        const timespec timeout{0, long(remainingNs(window, oa_monotonic_ns()))};
+        int n = ppoll(fds, 2, &timeout, nullptr);
+        if (!n) {
+            std::fprintf(stderr, "Desktop %s timed out period=%llu lead=%u queued=%u elapsed_ns=%llu\n",
+                         events == POLLIN ? "MON" : "LINE", static_cast<unsigned long long>(completed),
+                         window.lead, window.queued,
+                         static_cast<unsigned long long>(oa_monotonic_ns() - window.measured_ns));
+        }
         if (n <= 0)
             return n ? -errno : -ETIMEDOUT;
         if (fds[0].revents)
@@ -71,7 +89,7 @@ protected:
         return fds[1].revents == events ? 0 : -EPIPE;
     }
 
-    int stereo(const int32_t* capture, int32_t* monitor, unsigned lead) const {
+    int stereo(const int32_t* capture, int32_t* monitor, const oa_playback_window& window) const {
         int32_t line[quantum * 2];
         for (unsigned i = 0; i < quantum; ++i) {
             line[2 * i] = capture[i * INPUTS];
@@ -80,25 +98,25 @@ protected:
         // One atomic nonblocking pipe write. Never lose part of a period.
         auto n = write(STDOUT_FILENO, line, sizeof(line));
         if (n < 0 && errno == EAGAIN) {
-            if (int status = waitFor(STDOUT_FILENO, POLLOUT))
+            if (int status = waitFor(STDOUT_FILENO, POLLOUT, window))
                 return status;
             n = write(STDOUT_FILENO, line, sizeof(line));
         }
-        const oa_insert_start pull{completed, lead};
+        const oa_insert_start pull{completed, window.lead};
         const auto size = completed ? sizeof(completed) : sizeof(pull);
         if (n != sizeof(line) ||
             send(STDIN_FILENO, &pull, size, MSG_DONTWAIT | MSG_NOSIGNAL) != ssize_t(size))
             return -EPIPE;
-        if (int status = waitFor(STDIN_FILENO, POLLIN))
+        if (int status = waitFor(STDIN_FILENO, POLLIN, window))
             return status;
         constexpr auto bytes = quantum * OUTPUTS * sizeof(*monitor);
         return recv(STDIN_FILENO, monitor, bytes, MSG_DONTWAIT | MSG_TRUNC) == bytes ? 0 : -EPROTO;
     }
 
-    int bridge(const int32_t* capture, int32_t* monitor, unsigned lead) {
+    int bridge(const int32_t* capture, int32_t* monitor, const oa_playback_window& window) {
         if (int status = stop())
             return status;
-        return stereo(capture, monitor, lead);
+        return stereo(capture, monitor, window);
     }
 };
 
@@ -214,8 +232,8 @@ class DesktopSession : private DesktopBridge {
 public:
     DesktopSession(int controlFd, int readyFd) : DesktopBridge(readyFd), controlFd(controlFd), control(controlFd) {}
 
-    int period(const int32_t* capture, int32_t* mono, int32_t* monitor, unsigned lead) {
-        if (int status = bridge(capture, monitor, lead))
+    int period(const int32_t* capture, int32_t* mono, int32_t* monitor, const oa_playback_window& window) {
+        if (int status = bridge(capture, monitor, window))
             return status;
         auto frame = completed++ * quantum;
         if (frame < Calibration::frames) {
@@ -232,7 +250,7 @@ public:
         } else {
             if (frame == Calibration::frames) {
                 unsigned lag = calibration.measure();
-                std::fprintf(stderr, OA_KEY " desktop lag=%u frames lead=%u\n", lag, lead);
+                std::fprintf(stderr, OA_KEY " desktop lag=%u frames lead=%u\n", lag, window.lead);
                 if (!lag)
                     return -ENODATA;
                 if constexpr (reverb) {

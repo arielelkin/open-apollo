@@ -75,14 +75,6 @@ int oa_validate_playback(const int32_t *data, unsigned period, bool unity)
     return 1;
 }
 
-static uint64_t monotonic_ns(void)
-{
-    struct timespec t;
-    if (clock_gettime(CLOCK_MONOTONIC, &t))
-        return 0;
-    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
-}
-
 /* Nonblocking readi() can return every few samples even with avail_min
  * set. Return the observed availability at the watermark. */
 int oa_pcm_wait(snd_pcm_t *pcm, unsigned watermark)
@@ -167,7 +159,7 @@ int run_pcm(bool capture, bool unity, bool desktop)
             for (unsigned i = 0; err >= 0 && i < RING; i += period)
                 err = oa_pcm_block(pcm, false, block, period, &stage);
             if (err >= 0)
-                previous_write = monotonic_ns();
+                previous_write = oa_monotonic_ns();
         }
         while (err >= 0) {
             /* The first capture read starts the PCM. */
@@ -187,9 +179,9 @@ int run_pcm(bool capture, bool unity, bool desktop)
             if (!capture) {
                 stage = desktop ? "playback-handoff" : "stdin";
                 if (desktop) {
-                    request = monotonic_ns();
+                    request = oa_monotonic_ns();
                     err = desktop_block(completed, block);
-                    reply = monotonic_ns();
+                    reply = oa_monotonic_ns();
                 } else {
                     err = pipe_block(false, block, period * OUTPUTS * sizeof(*block));
                 }
@@ -205,7 +197,7 @@ int run_pcm(bool capture, bool unity, bool desktop)
             }
             stage = capture ? "alsa-read" : "alsa-write";
             if (desktop && !capture)
-                submit = monotonic_ns();
+                submit = oa_monotonic_ns();
             err = oa_pcm_block(pcm, capture, block, period, &stage);
             if (err < 0) {
                 if (err == -EPIPE)
@@ -213,7 +205,7 @@ int run_pcm(bool capture, bool unity, bool desktop)
                 break;
             }
             if (desktop && !capture)
-                previous_write = monotonic_ns();
+                previous_write = oa_monotonic_ns();
             if (capture) {
                 /* Read the complete hardware frame, but only pass LINE
                  * 1/2 to the desktop, in one small pipe transfer. */
@@ -233,7 +225,7 @@ int run_pcm(bool capture, bool unity, bool desktop)
     }
     /* Record when we first observed the failure. EOF can follow an earlier
      * underrun while blocked on stdin. Sample state before drop changes it. */
-    uint64_t mono_ns = monotonic_ns();
+    uint64_t mono_ns = oa_monotonic_ns();
     const char *state = opened ? snd_pcm_state_name(snd_pcm_state(pcm)) : "unopened";
     if (opened) {
         snd_pcm_drop(pcm);

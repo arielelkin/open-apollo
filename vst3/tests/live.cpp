@@ -30,7 +30,7 @@ int main() {
         }
         check(send(monitor[1], packet, sizeof(packet), 0) == sizeof(packet));
         std::fill_n(mono, quantum, INT32_MAX);
-        check(!session.period(capture, mono, output, 3321));
+        check(!session.period(capture, mono, output, {3321, 3065, oa_monotonic_ns()}));
         oa_insert_start pull{};
         check(recv(monitor[1], &pull, sizeof(pull), MSG_TRUNC) == (period ? 8 : 16));
         check(pull.completed == period && pull.lead == (period ? 0u : 3321u));

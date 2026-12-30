@@ -101,6 +101,7 @@ if(BUILD_TESTING)
 
     function(add_desktop_test target name channel)
         add_executable(${target} tests/desktop.cpp)
+        target_link_options(${target} PRIVATE -Wl,--wrap=clock_gettime,--wrap=ppoll)
         target_include_directories(${target} PRIVATE . ${audio})
         target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
         target_link_libraries(${target} PRIVATE ${channel})

@@ -96,7 +96,12 @@ static int run(const char *device, void *ctx, int (*cycle)(void *, const int32_t
         memset(send, 0, sizeof(send));
         if (desktop) {
             memset(out, 0, sizeof(out));
-            err = desktop(ctx, in, send, out, lead);
+            struct oa_playback_window window = { .lead = lead, .measured_ns = oa_monotonic_ns() };
+            err = check_lead(play, DESKTOP_FRAMES);
+            if (err < 0)
+                break;
+            window.queued = (unsigned)err;
+            err = desktop(ctx, in, send, out, &window);
             if (!err && oa_validate_playback(out, DESKTOP_FRAMES, true) < 0)
                 err = -ERANGE;
         } else {

@@ -8,6 +8,7 @@ from pathlib import Path
 import shlex
 import subprocess as sp
 import tempfile
+import time
 
 from run import build_clock, ENGINE, PCM
 
@@ -23,7 +24,13 @@ pcm.hw {
 """
 PTR = ct.POINTER(ct.c_int32)
 CYCLE = ct.CFUNCTYPE(ct.c_int, ct.c_void_p, PTR, PTR)
-DESKTOP = ct.CFUNCTYPE(ct.c_int, ct.c_void_p, PTR, PTR, PTR, ct.c_uint)
+
+
+class PlaybackWindow(ct.Structure):
+    _fields_ = [("lead", ct.c_uint), ("queued", ct.c_uint), ("measured_ns", ct.c_uint64)]
+
+
+DESKTOP = ct.CFUNCTYPE(ct.c_int, ct.c_void_p, PTR, PTR, PTR, ct.POINTER(PlaybackWindow))
 FRAMES = 256
 RING = 8192
 BLOCKS = 80
@@ -79,7 +86,7 @@ def check(run, folder, fault, expected):
     print("PASS", fault or "normal", "lag", lag)
 
 
-def desktop(run, folder, spill, count=1):
+def desktop(run, folder, spill, count=1, late=False):
     folder.mkdir()
     os.chdir(folder)
     Path("desktop-pcm").touch()
@@ -91,34 +98,39 @@ def desktop(run, folder, spill, count=1):
                for lane in range(count)]
 
     @DESKTOP
-    def cycle(ctx, capture, send, packet, lead):
+    def cycle(ctx, capture, send, packet, timing):
+        w = timing.contents
+        if not (FRAMES <= w.queued <= 3584 and 0 < w.measured_ns <= time.monotonic_ns()):
+            return -errno.ERANGE
         if any(packet[:10 * FRAMES]) or any(send[:FRAMES * count]):
             return -errno.ENOTEMPTY
-        leads.append(lead)
+        leads.append(w.lead)
         ct.memmove(packet, monitor.buffer_info()[0], len(monitor) * 4)
         for lane, samples in enumerate(signals):
             for i, sample in enumerate(samples):
                 send[lane * FRAMES + i] = sample
+        if late:
+            Path("late-dsp").touch()
         if spill:
             packet[10 * (FRAMES - 1) + 3 + count] = 1  # Reject even if overwritten later.
         return int(len(leads) > BLOCKS)
 
     assert run(8, None, cycle) == -errno.ENODEV and not leads
     assert "prepare" not in Path("pcm.calls").read_text()
-    assert run(7, None, cycle) == (-errno.ERANGE if spill else 0)
+    assert run(7, None, cycle) == (-errno.ERANGE if spill else -errno.EPIPE if late else 0)
     # The fixture also calls stop during close. Check explicit DROPs only.
     assert Path("drops").read_text() == "PC"
-    assert len(leads) == (1 if spill else BLOCKS + 1)
+    assert len(leads) == (1 if spill or late else BLOCKS + 1)
     assert len(set(leads)) == 1 and 2048 <= leads[0] <= 3584
     playback = array("i", Path("monitor.raw").read_bytes())
     wanted = array("i", [0]) * (RING * 10)
-    if not spill:
+    if not spill and not late:
         for lane, samples in enumerate(signals):
             monitor[4 + lane::10] = samples
         wanted.extend(monitor * BLOCKS)
     assert playback == wanted
     channels = f"MON + {count} Virtual"
-    print("PASS desktop", "reject spill" if spill else channels, "lead", leads[0])
+    print("PASS desktop", "reject spill" if spill else "late DSP" if late else channels, "lead", leads[0])
 
 
 if __name__ == "__main__":
@@ -132,7 +144,7 @@ if __name__ == "__main__":
         lib = root / "test.so"
         sp.run(["cc", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
                 ENGINE / "audio/pcm.c", ENGINE / "audio/virtual_pcm.c",
-                "-Wl,--wrap=snd_pcm_drop,--wrap=snd_pcm_type,--wrap=snd_pcm_info",
+                "-Wl,--wrap=snd_pcm_drop,--wrap=snd_pcm_type,--wrap=snd_pcm_info,--wrap=snd_pcm_avail",
                 "-Wl,--wrap=snd_pcm_info_get_card,--wrap=snd_pcm_info_get_device",
                 "-x", "c", "-", *flags, "-o", lib],
                check=True, text=True, input="""
@@ -143,6 +155,14 @@ snd_pcm_type_t __wrap_snd_pcm_type(snd_pcm_t *pcm) { (void)pcm; return SND_PCM_T
 int __wrap_snd_pcm_info(snd_pcm_t *pcm, snd_pcm_info_t *info) { (void)pcm; (void)info; return 0; }
 int __wrap_snd_pcm_info_get_card(const snd_pcm_info_t *info) { (void)info; return 7; }
 unsigned __wrap_snd_pcm_info_get_device(const snd_pcm_info_t *info) { (void)info; return 0; }
+/* A late DSP finishes after the queue falls below one period. */
+snd_pcm_sframes_t __real_snd_pcm_avail(snd_pcm_t *pcm);
+snd_pcm_sframes_t __wrap_snd_pcm_avail(snd_pcm_t *pcm)
+{
+    if (snd_pcm_stream(pcm) == SND_PCM_STREAM_PLAYBACK && !unlink("late-dsp"))
+        return 8192 - 255;
+    return __real_snd_pcm_avail(pcm);
+}
 int __real_snd_pcm_drop(snd_pcm_t *pcm);
 int __wrap_snd_pcm_drop(snd_pcm_t *pcm)
 {
@@ -165,6 +185,7 @@ int __wrap_snd_pcm_drop(snd_pcm_t *pcm)
         combined.argtypes = [ct.c_int, ct.c_void_p, DESKTOP]
         desktop(combined, root / "combined", False)
         desktop(combined, root / "spill", True)
+        desktop(combined, root / "late", False, late=True)
 
         lanes = ct.CDLL(str(lib)).oa_desktop_virtual_lanes
         lanes.argtypes = [ct.c_int, ct.c_void_p, DESKTOP, ct.c_uint]

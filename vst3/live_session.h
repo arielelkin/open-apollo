@@ -168,8 +168,8 @@ public:
         return broker.start(session, keys);
     }
 
-    int period(const int32_t* capture, int32_t* mono, int32_t* monitor, unsigned lead) {
-        if (int status = bridge(capture, monitor, lead)) {
+    int period(const int32_t* capture, int32_t* mono, int32_t* monitor, const oa_playback_window& window) {
+        if (int status = bridge(capture, monitor, window)) {
             broker.requestStop();
             return status;
         }

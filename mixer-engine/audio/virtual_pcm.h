@@ -16,12 +16,20 @@ extern "C" {
 int oa_virtual_run(const char *device, void *ctx,
                    int (*cycle)(void *ctx, const int32_t *capture, int32_t *send));
 
+/* PREPARE alignment stays constant. The queue remaining at a pull depends
+ * on when capture actually woke and can be much smaller after a stall. */
+struct oa_playback_window {
+    unsigned lead;
+    unsigned queued;
+    uint64_t measured_ns;
+};
+
 /* The combined desktop profile uses the supervisor's private ALSA
  * configuration. Verify both raw device identities before PREPARE.
  * The callback fills only MON 0/1 of a 10-channel playback packet and
  * the independent mono Virtual 1 send. Other nonzero lanes are fatal. */
 typedef int oa_desktop_cycle(void *ctx, const int32_t *capture, int32_t *send,
-                             int32_t *monitor, unsigned lead);
+                             int32_t *monitor, const struct oa_playback_window *window);
 int oa_desktop_virtual_run(int card, void *ctx, oa_desktop_cycle *cycle);
 
 /* The Twin has four Virtual channels between CUE2 and CUE1 in its

@@ -3,6 +3,7 @@
 #include "desktop_session.h"
 #include "insert.h"
 #include <cstdlib>
+#include <fcntl.h>
 #include <string>
 #include <thread>
 
@@ -15,7 +16,72 @@ static void check(bool result, int line = __builtin_LINE()) {
     }
 }
 
+// Run the actual period handoff on a deterministic clock. Keep all other
+// socket tests on the system clock so a slow CI host cannot hide a reset
+// of the MON deadline after a blocked LINE write.
+static uint64_t fakeNow;
+static int drainLine = -1;
+extern "C" int __real_clock_gettime(clockid_t, timespec*);
+extern "C" int __real_ppoll(pollfd*, nfds_t, const timespec*, const sigset_t*);
+
+extern "C" int __wrap_clock_gettime(clockid_t clock, timespec* t) {
+    if (!fakeNow || clock != CLOCK_MONOTONIC)
+        return __real_clock_gettime(clock, t);
+    *t = timespec{time_t(fakeNow / 1000000000), long(fakeNow % 1000000000)};
+    return 0;
+}
+
+extern "C" int __wrap_ppoll(pollfd* fds, nfds_t n, const timespec* timeout, const sigset_t* mask) {
+    if (fakeNow) {
+        check(n == 2 && timeout && timeout->tv_sec == 0);
+        if (fds[1].events == POLLOUT) {
+            check(timeout->tv_nsec == 64000000 && drainLine >= 0);
+            char page[4096];
+            const auto capacity = fcntl(drainLine, F_GETPIPE_SZ);
+            check(capacity > 0);
+            for (int drained = 0; drained < capacity; drained += sizeof(page))
+                check(read(drainLine, page, sizeof(page)) == sizeof(page));
+            fakeNow += 40000000;
+        } else {
+            check(fds[1].events == POLLIN);
+            if (drainLine >= 0) {
+                check(timeout->tv_nsec == 24000000);
+                return 0;
+            }
+            check(timeout->tv_nsec == 64000000);
+            fakeNow += 35083674;
+        }
+    }
+    return __real_ppoll(fds, n, timeout, mask);
+}
+
+static void pullBudget() {
+    // At nominal alignment one capture period has already elapsed.
+    // The final submission guard reserves a second one. A blocked LINE
+    // and a late MON consume a single budget at the measured queue.
+    constexpr uint64_t start = 1000000000, late = 35083674;
+    auto window = [](unsigned lead) {
+        return oa_playback_window{lead, oa_insert_pull_lead(lead), start};
+    };
+    auto low = window(2048), high = window(3584);
+    check(remainingNs(low, start) == 32000000);
+    check(remainingNs(low, start + 31999999) == 1);
+    check(!remainingNs(low, start + late));
+    check(!remainingNs(window(2196), start + late));
+    check(remainingNs(window(2197), start + late) > 0);
+    check(remainingNs(high, start + late) == 64000000 - late);
+    check(!remainingNs(high, start + 64000000));
+    high.queued = low.queued;  // late capture wake
+    check(remainingNs(high, start + 8000000) == 24000000);
+    check(!remainingNs(high, start + 32000000));
+    high.queued = DESKTOP_FRAMES;
+    check(!remainingNs(high, start));
+    high.queued = 0;
+    check(!remainingNs(high, start));
+}
+
 int main() {
+    pullBudget();
     // Private abstract address, even when run inside a desktop environment.
     auto name = "test-desktop-" + std::to_string(getpid());
     check(!setenv(OA_ENV "_SESSION", name.c_str(), 1));
@@ -33,6 +99,47 @@ int main() {
     Calibration ref;
     int32_t captured[quantum * INPUTS]{}, mono[quantum]{}, packet[quantum * OUTPUTS]{};
     int32_t output[quantum * OUTPUTS], dry[quantum * 2];
+    // With only the guard left, never wait for a missing packet or
+    // manufacture another period. An already available short packet
+    // is still a protocol error. Neither path advances the timeline.
+    for (bool shortPacket : {false, true}) {
+        DesktopSession late(control[0], ready[0]);
+        if (shortPacket)
+            check(send(monitor[1], packet, 1, 0) == 1);
+        check(late.period(captured, mono, output, {3321, quantum, oa_monotonic_ns()})
+              == (shortPacket ? -EPROTO : -ETIMEDOUT));
+        oa_insert_start start{};
+        check(recv(monitor[1], &start, sizeof(start), MSG_TRUNC) == sizeof(start));
+        check(!start.completed && start.lead == 3321);
+        check(read(line[0], dry, sizeof(dry)) == sizeof(dry));
+    }
+    for (bool blocked : {false, true}) {
+        DesktopSession playback(control[0], ready[0]);
+        int flags = fcntl(STDOUT_FILENO, F_GETFL);
+        size_t filled = 0;
+        if (blocked) {
+            drainLine = line[0];
+            check(fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) == 0);
+            char page[4096]{};
+            while (write(STDOUT_FILENO, page, sizeof(page)) == sizeof(page))
+                filled += sizeof(page);
+            check(errno == EAGAIN && filled >= sizeof(page));
+            check(filled == size_t(fcntl(drainLine, F_GETPIPE_SZ)));
+        } else {
+            check(send(monitor[1], packet, sizeof(packet), 0) == sizeof(packet));
+        }
+        fakeNow = 5000000000;
+        int result = playback.period(captured, mono, output, {3584, 3328, fakeNow});
+        check(result == (blocked ? -ETIMEDOUT : 0));
+        check(fakeNow == 5000000000 + (blocked ? 40000000 : 35083674));
+        fakeNow = 0;
+        drainLine = -1;
+        check(fcntl(STDOUT_FILENO, F_SETFL, flags) == 0);
+        oa_insert_start start{};
+        check(recv(monitor[1], &start, sizeof(start), MSG_TRUNC) == sizeof(start));
+        check(!start.completed && start.lead == 3584);
+        check(read(line[0], dry, sizeof(dry)) == sizeof(dry));
+    }
     DesktopSession session(control[0], ready[0]);
     uint64_t period = 0;
     int32_t cable[lag]{};
@@ -48,7 +155,7 @@ int main() {
         }
         check(send(monitor[1], packet, sizeof(packet), 0) == sizeof(packet));
         std::fill_n(mono, quantum, 0);
-        check(s.period(captured, mono, output, 3321) == expected);
+        check(s.period(captured, mono, output, {3321, 3065, oa_monotonic_ns()}) == expected);
         oa_insert_start pull{};
         auto size = recv(monitor[1], &pull, sizeof(pull), MSG_TRUNC);
         check(size == (period ? 8 : 16) && pull.completed == period);
@@ -69,7 +176,7 @@ int main() {
     {
         DesktopSession early(control[0], ready[0]);
         step(early);
-        check(send(ready[1], "S", 1, 0) == 1 && early.period(captured, mono, output, 3321) == 1);
+        check(send(ready[1], "S", 1, 0) == 1 && early.period(captured, mono, output, {3321, 3065, oa_monotonic_ns()}) == 1);
         period = 0;
         DesktopSession leak(control[0], ready[0]);
         captured[2] = INT32_MAX;
@@ -242,6 +349,6 @@ int main() {
     step(session);
     check(!processor.audio->online.load());
     step(session);
-    check(send(ready[1], "S", 1, 0) == 1 && session.period(captured, mono, output, 3321) == 1);
+    check(send(ready[1], "S", 1, 0) == 1 && session.period(captured, mono, output, {3321, 3065, oa_monotonic_ns()}) == 1);
     session.finish(0);
 }

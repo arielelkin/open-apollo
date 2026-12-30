@@ -4,6 +4,15 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <time.h>
+
+static inline uint64_t oa_monotonic_ns(void)
+{
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t))
+        return 0;
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
 
 enum { FRAMES = 2048, RATE = 48000, RING = 8192, OUTPUTS = 10, INPUTS = 16 };
 /* The hardware ring stays fixed. Leave a full graph request in ALSA
