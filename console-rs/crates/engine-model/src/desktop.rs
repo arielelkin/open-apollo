@@ -218,7 +218,11 @@ impl Desktop {
         let mut changed = false;
         loop {
             match self.rx.try_recv() {
-                Ok(status) => {
+                Ok(mut status) => {
+                    // A later revision cannot transfer ownership to this window.
+                    if self.attached() && status["attached"] != true {
+                        status["attached"] = Value::Bool(true);
+                    }
                     // A change in the availability hint rechecks the hit targets
                     // in place. A different assignment or menu cancels the click.
                     if ["phase", "record"].iter().any(|&key| self.status[key] != status[key])
@@ -237,7 +241,13 @@ impl Desktop {
                     changed = true;
                 }
                 Err(TryRecvError::Disconnected) if !matches!(self.phase(), "lost" | "closed") => {
-                    self.status = serde_json::json!({"phase": "lost"});
+                    // A final hold and EOF can arrive together. Revoke
+                    // controls without losing uncertainty about a live send.
+                    let direct = self.direct_warning();
+                    self.status = serde_json::json!({"phase": "lost", "attached": self.attached()});
+                    if direct {
+                        self.status["detail"] = Value::String("direct".into());
+                    }
                     changed = true;
                     break;
                 }
@@ -246,7 +256,7 @@ impl Desktop {
         }
         // The owner ignores stale requests. A routing or volume update can
         // supersede our stop, so request it again for the latest revision.
-        if changed && self.close_pending.get() {
+        if changed && self.close_pending.get() && !self.attached() {
             if self.phase() != "closed" && self.idle() {
                 self.close_pending.set(false);
             } else {
@@ -261,6 +271,10 @@ impl Desktop {
             .then_some(self.session)
     }
 
+    pub fn attached(&self) -> bool {
+        self.status["attached"] == true
+    }
+
     pub fn phase(&self) -> &str {
         self.status["phase"].as_str().unwrap_or("waiting")
     }
@@ -270,7 +284,7 @@ impl Desktop {
     }
 
     pub fn direct_warning(&self) -> bool {
-        matches!(self.phase(), "hold" | "error" | "absent") && self.detail() == Some("direct")
+        matches!(self.phase(), "hold" | "error" | "absent" | "lost") && self.detail() == Some("direct")
     }
 
     pub fn id(&self) -> String {
@@ -461,6 +475,9 @@ impl Desktop {
     }
 
     pub fn request(&self, action: &str) {
+        if self.phase() == "lost" || (self.attached() && (self.close_pending() || action == "stop")) {
+            return;
+        }
         if matches!(action, "stop" | "off" | "down" | "up" | "mute" | "unmute")
             || self.allows_input_fx(action)
             || (matches!(action, "insert-prev" | "insert-next") && self.phase() == "absent"
@@ -487,7 +504,13 @@ impl Desktop {
 
     /// An ordinary window close asks the owner to stop before exiting.
     /// The separate on-screen confirmation is the only source of "off".
-    pub fn request_close(&self) -> bool {
+    pub fn request_close(&self, panel_pending: bool) -> bool {
+        // A CLI session outlives this window. Drain the panel socket before
+        // dropping it, without requesting or waiting for owner shutdown.
+        if self.attached() {
+            self.close_pending.set(true);
+            return !panel_pending;
+        }
         if self.idle() {
             return true;
         }
@@ -842,14 +865,68 @@ mod tests {
     }
 
     #[test]
+    fn attached_close_waits_only_for_a_panel_receipt() {
+        let (tx, rx) = mpsc::channel();
+        let mut desktop = Desktop {
+            rx, status: Value::Null, close_pending: Cell::new(false), session: 0, menu_generation: 0, awaiting_start: false,
+        };
+        tx.send(json!({"phase":"ready", "id":1, "attached":true})).unwrap();
+        assert!(desktop.poll());
+        assert_eq!(desktop.control_session(), Some(0));
+        assert!(!desktop.request_close(true));
+        assert_eq!(desktop.control_session(), None);
+        tx.send(json!({"phase":"ready", "id":2})).unwrap();
+        assert!(desktop.poll());
+        assert!(desktop.close_pending());
+        assert!(desktop.request_close(false));
+        assert_eq!(desktop.phase(), "ready");
+        assert_eq!(desktop.control_session(), None);
+    }
+
+    #[test]
+    fn attached_owner_eof_revokes_controls_and_preserves_a_pending_close() {
+        for closing in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let mut desktop = Desktop {
+                rx, status: json!({"phase":"ready", "id":1, "attached":true, "rate":48000}),
+                close_pending: Cell::new(false), session: 0, menu_generation: 0, awaiting_start: false,
+            };
+            if closing { assert!(!desktop.request_close(true)); }
+            drop(tx);
+            assert!(desktop.poll());
+            assert_eq!(desktop.phase(), "lost");
+            assert_eq!(desktop.sample_rate(), None);
+            assert_eq!(desktop.close_pending(), closing);
+            assert_eq!(desktop.control_session(), None);
+            assert!(desktop.request_close(false));
+        }
+    }
+
+    #[test]
+    fn terminal_monitor_uncertainty_survives_attached_owner_eof() {
+        for phase in ["hold", "error", "absent"] {
+            let (tx, rx) = mpsc::channel();
+            let mut desktop = Desktop {
+                rx, status: Value::Null, close_pending: Cell::new(false), session: 0, menu_generation: 0, awaiting_start: false,
+            };
+            tx.send(json!({"phase":phase, "attached":true, "detail":"direct"})).unwrap();
+            drop(tx);
+            assert!(desktop.poll());
+            assert!(desktop.direct_warning());
+            assert_eq!(desktop.phase(), "lost");
+            assert_eq!(desktop.control_session(), None);
+        }
+    }
+
+    #[test]
     fn close_waits_for_the_owner_even_when_parked() {
         let (tx, rx) = mpsc::channel();
         let mut desktop = Desktop { rx, status: Value::Null, close_pending: Cell::new(false), session: 0, menu_generation: 0, awaiting_start: false };
         for phase in ["finish", "interrupt", "stopping"] {
             tx.send(json!({"phase": phase, "parked": true})).unwrap();
             assert!(desktop.poll());
-            assert!(!desktop.request_close());
-            assert!(!desktop.request_close());
+            assert!(!desktop.request_close(false));
+            assert!(!desktop.request_close(false));
             assert!(desktop.close_pending());
         }
         tx.send(json!({"phase": "closed"})).unwrap();
@@ -857,7 +934,7 @@ mod tests {
         assert!(desktop.poll());
         assert_eq!(desktop.phase(), "closed");
         assert!(desktop.close_pending());
-        assert!(desktop.request_close());
+        assert!(desktop.request_close(false));
     }
 
     #[test]
@@ -867,7 +944,7 @@ mod tests {
         for phase in ["absent", "detected", "observer", "closed", "error", "lost", "hold"] {
             tx.send(json!({"phase": phase})).unwrap();
             assert!(desktop.poll());
-            assert!(desktop.request_close());
+            assert!(desktop.request_close(false));
             assert!(!desktop.close_pending());
         }
     }

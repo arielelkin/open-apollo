@@ -15,7 +15,9 @@ oa-daemon-client session
 
 The check opens no device. The second command runs in the foreground and prints JSON Lines on connection and routing changes. Wait for `"phase":"ready"` before sending commands from another terminal or process. To end audio, stop recording and playback, turn off powered speakers, then send Ctrl+C or SIGTERM to the foreground process. Let it exit before disconnecting cables.
 
-Only one process can own audio. Starting the CLI owner while Console owns the device reports `observer` and exits. A window cannot take over a running headless session. Start Console first if you want to use both clients together.
+You can open or reopen Console from the applications menu while the CLI reports `ready`. The **CLI session** label means that closing the window leaves the foreground process and audio running. If the interface is unplugged, reconnect it and wait for `ready` before reopening the window.
+
+When Console starts audio first, quitting Console ends audio as usual. Use CLI commands directly. Starting a second `session` reports `observer` and exits.
 
 ## Reading the mixer
 

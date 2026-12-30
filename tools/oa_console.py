@@ -11,9 +11,11 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import select
 import signal
+import socket
 import stat
 import subprocess as sp
 import sys
@@ -21,8 +23,10 @@ import time
 import traceback
 
 from oa_desktop import Desktop, DesktopBusy, DesktopOffline, DesktopPortsUnavailable
+from oa_fx import local_listener, same_user
 
 PORT = 4710
+VIEW = "console.sock"
 
 
 def require(ok, reason):
@@ -76,15 +80,20 @@ class Window:
         self.publish(state)
         self.last = state
 
+    def frame(self, state):
+        return (json.dumps(dict(id=self.revision, **state), separators=(",", ":")) + "\n").encode()
+
     def publish(self, state):
-        self.process.stdin.write((json.dumps(dict(id=self.revision, **state)) + "\n").encode())
+        self.process.stdin.write(self.frame(state))
         self.process.stdin.flush()
 
-    def read(self, timeout=0):
+    def read(self, timeout=0, *, reader=None):
         if b"\n" not in self.buffer:
-            if not select.select([self.process.stdout], [], [], timeout)[0]:
+            if reader is None:
+                reader = self.process.stdout
+            if not select.select([reader], [], [], timeout)[0]:
                 return None
-            data = os.read(self.process.stdout.fileno(), 4096)
+            data = os.read(reader.fileno(), 4096)
             if not data:
                 raise EOFError("Console closed")
             self.buffer += data
@@ -127,15 +136,42 @@ class Window:
 
 
 class Headless(Window):
-    """Run the same desktop owner in the foreground, without a renderer."""
+    """Foreground session. An optional renderer never owns the audio."""
 
     def __init__(self, fd):
         super().__init__(None)
         self.fd = fd
         self.failed = False
         self.pending = None
+        self.listener = self.viewer = None
+
+    @contextmanager
+    def listening(self, monitor):
+        with local_listener(monitor.parent / VIEW, socket.SOCK_STREAM, "Console attachment") as listener:
+            self.listener = listener
+            self.greeting = monitor.name.encode("ascii") + b"\n"
+            try:
+                yield
+            finally:
+                # Keep an attached window across normal unplug and reconnect.
+                self.listener = None
+
+    def detach(self):
+        if self.viewer:
+            self.viewer.close()
+            self.viewer = None
+        self.buffer = b""
+
+    def show_viewer(self, state, greeting=b""):
+        if self.viewer:
+            try:
+                self.viewer.sendall(greeting + self.frame(dict(state, attached=True)))
+            except OSError:
+                # A stalled or closed viewer must not stall device checks.
+                self.detach()
 
     def publish(self, state):
+        self.show_viewer(state)
         # Subscribe through panel/fx for high-rate data. Don't let a slow
         # status consumer block DSP receipts, route checks or shutdown.
         status = {k: v for k, v in state.items() if k != "input_fx"}
@@ -155,10 +191,56 @@ class Headless(Window):
                 self.failed = self.quitting = True
             self.pending = None
 
+    def buffered_stop(self):
+        # Only the foreground session's signals can stop this owner.
+        return False
+
     def read(self, timeout=0):
         self.flush()
+        if self.listener and not self.viewer:
+            try:
+                self.viewer, _ = self.listener.accept()
+                self.viewer.setblocking(False)
+                if same_user(self.viewer):
+                    self.start_revision = self.menu_revision = self.fx_revision = self.revision
+                    self.show_viewer(self.last, self.greeting)
+                else:
+                    self.detach()
+            except OSError:
+                self.detach()
+        if self.viewer:
+            try:
+                action = super().read(timeout, reader=self.viewer)
+                if action == "stop" or super().buffered_stop():
+                    self.detach()
+                elif (self.last.get("phase") == "absent"
+                      and action in ("legacy1176", "insert-prev", "insert-next")):
+                    return action
+                elif action and action.startswith(("input-fx ", "input-control ")):
+                    return action
+            except (EOFError, OSError, UnicodeError, RuntimeError):
+                self.detach()
+            return
         if timeout and not self.quitting:
             time.sleep(timeout)
+
+
+def attach(directory):
+    """Return a live renderer stream and its private panel socket, if offered."""
+    peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        peer.settimeout(1)
+        peer.connect(str(directory / VIEW))
+        if same_user(peer):
+            # Don't consume any of the renderer's first JSON frame.
+            with peer.makefile("rb", buffering=0) as stream:
+                name = stream.readline(24)
+            if re.fullmatch(rb"m-[0-9a-f]{12}\.sock\n", name):
+                peer.setblocking(True)
+                return peer, directory / name[:-1].decode("ascii")
+    except OSError:
+        pass
+    peer.close()
 
 
 def route_detail(state):
@@ -286,7 +368,7 @@ def runtime_directory():
 
 def connect(window, backend, runtime, options):
     """Return True only for a transient wait before any driver request."""
-    with (runtime / "desktop.lock").open("a") as owner:
+    with (runtime / "desktop.lock").open("a") as owner, ExitStack() as views:
         try:
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -317,6 +399,8 @@ def connect(window, backend, runtime, options):
             if not window.stopping():
                 with backend.open(runtime, options.pipewire_prefix, PORT, window.stopping, options.monitor) as audio:
                     if audio is not None:
+                        if isinstance(window, Headless):
+                            views.enter_context(window.listening(options.monitor))
                         device.folder = audio.folder
                         device.native = getattr(audio, "native", None)
                         if device.native is not None:
@@ -413,7 +497,7 @@ def main(argv=None):
     runtime = runtime_directory()
     options.monitor = runtime / f"m-{secrets.token_hex(6)}.sock"
     args = [options.console, "--panel", "--desktop-session", "--engine", f"127.0.0.1:{PORT}",
-            "--monitor-socket", options.monitor]
+            "--monitor-socket"]
     with ExitStack() as cleanup:
         if options.headless:
             # Keep child logs and cleanup messages out of the JSON stream.
@@ -422,8 +506,17 @@ def main(argv=None):
             cleanup.callback(os.dup2, events, sys.stdout.fileno())
             os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
             window = Headless(events)
+            cleanup.callback(window.detach)
         else:
-            gui = cleanup.enter_context(sp.Popen(args, stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0))
+            attachment = attach(runtime)
+            if attachment:
+                peer, monitor = attachment
+                with peer:
+                    # Hand the existing renderer protocol straight to Console.
+                    os.dup2(peer.fileno(), 0)
+                    os.dup2(peer.fileno(), 1)
+                    os.execvp(str(options.console), [*args, monitor])
+            gui = cleanup.enter_context(sp.Popen([*args, options.monitor], stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0))
             window = Window(gui)
 
         def stop(*_):

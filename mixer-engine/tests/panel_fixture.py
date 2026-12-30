@@ -70,14 +70,14 @@ async def wait(fn):
 @asynccontextmanager
 async def running(*, direct=False, runtime=False, bench=False, bench_inputs=False, managed=False,
                   desktop3=False, source_switch=False, mic_controls=False, mic_gain=False,
-                  preamp_edits=False):
+                  preamp_edits=False, socket_path=None):
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp).resolve()
         source = Panel()
         if direct or runtime:
             source.state = (0, True)
         observer = PanelObserver(source, 0, folder)
-        path = folder / "mon.sock"
+        path = socket_path if socket_path is not None else folder / "mon.sock"
         control = (PanelControls(observer, path, bench=bench, bench_inputs=bench_inputs,
                                  desktop=managed, desktop3=desktop3) if runtime else
                    mon.MonitorSession(observer, path, direct=direct))

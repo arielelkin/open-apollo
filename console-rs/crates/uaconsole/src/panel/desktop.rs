@@ -24,12 +24,14 @@ pub fn status(s: &Desktop, live: bool) -> &'static str {
         return "Input monitoring may still be on";
     }
     match s.phase() {
+        _ if s.attached() && s.close_pending() => "Closing Console…",
         "ready" | "select" | "starting" if s.close_pending() => "Closing audio…",
         "detected" if s.detail() == Some("inactive") => "Apollo detected · Audio inactive",
         "detected" if s.detail() == Some("power") => "Waiting for Apollo power cycle",
         "detected" => "Apollo detected",
         "starting" => "Starting audio…",
         "select" => "Audio routing",
+        "ready" if live && s.attached() => "CLI session",
         "ready" if live => "Connected",
         "observer" if live => "Connected · Read only",
         "ready" | "observer" => "Waiting for audio data",

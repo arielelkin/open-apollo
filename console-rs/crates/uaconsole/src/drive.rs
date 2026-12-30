@@ -25,7 +25,7 @@
 //! menu LABEL          click the row LABEL of the open menu (opens submenus on the way)
 //! key TEXT|enter|escape|backspace   text to the focused field
 //! command ID          a Console command id (`show_browser`, `undo`, …)
-//! close               request shutdown from the desktop owner
+//! close               detach from a CLI session or request desktop shutdown
 //! controls ready|idle|pending   check write readiness or pending readback
 //! wait MS             pump the model for MS milliseconds
 //! await text TEXT / await monitor MUTE MONO READOUT   pump until matched (≤ 5 s)
@@ -498,9 +498,15 @@ impl Driver {
             "close" => {
                 crate::panel::cancel_drag(&mut *self.model, &mut self.interaction);
                 self.model.pump();
-                let session = crate::panel::observer(&*self.model).and_then(|m| m.desktop())
-                    .ok_or("close requires a desktop session")?;
-                session.request_close();
+                loop {
+                    let panel = crate::panel::observer(&*self.model).ok_or("close requires a desktop session")?;
+                    let session = panel.desktop().ok_or("close requires a desktop session")?;
+                    if session.request_close(panel.panel_change_pending()) || !session.attached() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                    self.model.pump();
+                }
                 self.rebuild();
             }
             "controls" => {

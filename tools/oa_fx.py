@@ -59,36 +59,44 @@ def send(peer, state, result):
 
 
 @contextmanager
-def serve(directory, fx):
+def local_listener(path, kind, label):
     """Called under desktop.lock. Failure of this optional listener is local."""
-    if fx is None:
-        yield None
-        return
-    path = directory / NAME
     listener = None
     bound = False
-    endpoint = None
     try:
         try:
-            listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            listener = socket.socket(socket.AF_UNIX, kind)
             listener.setblocking(False)
             if path.exists() and stat.S_ISSOCK(path.lstat().st_mode):
                 path.unlink()  # left by an interrupted session
             listener.bind(str(path))
             bound = True
             listener.listen(2)
-            endpoint = Endpoint(listener, fx)
         except OSError as error:
-            control_diagnostic(f"Console FX commands unavailable ({error})")
-        yield endpoint
+            control_diagnostic(f"{label} unavailable ({error})")
+            yield None
+        else:
+            yield listener
     finally:
-        if endpoint:
-            endpoint.close()
         if listener is not None:
             listener.close()
         if bound:
             with suppress(OSError):
                 path.unlink()
+
+
+@contextmanager
+def serve(directory, fx):
+    if fx is None:
+        yield None
+        return
+    with local_listener(directory / NAME, socket.SOCK_SEQPACKET, "Console FX commands") as listener:
+        endpoint = Endpoint(listener, fx) if listener else None
+        try:
+            yield endpoint
+        finally:
+            if endpoint:
+                endpoint.close()
 
 
 class Watcher:

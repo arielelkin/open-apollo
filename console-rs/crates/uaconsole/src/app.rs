@@ -1090,8 +1090,10 @@ impl App {
         if matches!(self.source, ModelSource::Panel(_, _, true)) {
             self.model.pump();
         }
-        if crate::panel::observer(&*self.model).and_then(|m| m.desktop())
-            .is_some_and(|s| !s.request_close()) {
+        if let Some(m) = crate::panel::observer(&*self.model)
+            && let Some(s) = m.desktop()
+            && !s.request_close(m.panel_change_pending())
+        {
             // The pump above may have consumed the confirmation prompt.
             self.changed();
             return;
@@ -1398,9 +1400,9 @@ impl ApplicationHandler for App {
             .flatten()
             .min();
         // A pending handoff needs its own wakeups, even with no meters or a minimized window.
-        let closing = crate::panel::observer(&*self.model).and_then(|m| m.desktop())
-            .filter(|s| s.close_pending());
-        if closing.is_some_and(|s| s.phase() == "closed") {
+        let closing = crate::panel::observer(&*self.model)
+            .and_then(|m| m.desktop().filter(|s| s.close_pending()).map(|s| (m, s)));
+        if closing.is_some_and(|(m, s)| s.request_close(m.panel_change_pending())) {
             self.quit(event_loop);
             return;
         }

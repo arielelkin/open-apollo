@@ -171,6 +171,13 @@ class TestFx(unittest.TestCase):
 
     @unittest.skipUnless(CONSOLE and sys.platform == "linux", "set OA_TEST_UACONSOLE to the built Linux Console")
     def test_packaged_cli_and_open_editor_share_dsp_owner(self):
+        self.check_cli_and_editor(headless=False)
+
+    @unittest.skipUnless(CONSOLE and sys.platform == "linux", "set OA_TEST_UACONSOLE to the built Linux Console")
+    def test_packaged_cli_and_attached_editor_share_dsp_owner(self):
+        self.check_cli_and_editor(headless=True)
+
+    def check_cli_and_editor(self, *, headless):
         self.panel()
         cli = self.packaged_cli()
         effect = "neve88legacy-mon"
@@ -178,11 +185,21 @@ class TestFx(unittest.TestCase):
                    OA_PLUGIN_SPECS=str(ROOT / "console-rs/tools/drive/fixtures/specs"),
                    CONSOLE_RESOURCES=str(self.runtime / "absent"))
         script = self.runtime / "fx.drive"
-        script.write_text("\n".join([
+        lines = ["await text CLI session"] if headless else []
+        lines += [
             "await text Neve 88RS Legacy", "click @90,400", "text Input 1 UAD MON · Record dry",
             "text 0%", "click physical-insert/eq/0/1:PluginStep(4,1)",
-            "await text +12.5%", "close",
-        ]) + "\n")
+            "await text +12.5%",
+        ]
+        if headless:
+            lines += [
+                'click physical-insert/eq/0/1:Desktop("input-dismiss")',
+                "await controls ready", "click @700,321", "controls pending",
+                "close", "controls idle", "monitor false false -INF",
+            ]
+        else:
+            lines.append("close")
+        script.write_text("\n".join(lines) + "\n")
 
         def broker_check():
             try:
@@ -200,6 +217,10 @@ class TestFx(unittest.TestCase):
             self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
             return json.loads(result.stdout)
 
+        async def load():
+            loaded = await run_cli("load", "1", effect)
+            self.assertEqual(loaded["inputs"][0]["active"], effect)
+
         async def exercise():
             with patch.object(twin, "identity", return_value=None):
                 audio = twin.Twin(None)
@@ -209,16 +230,41 @@ class TestFx(unittest.TestCase):
             route = dict(volume=[65536, 65536], elsewhere=False, selected=True, muted=False)
             device = Mock()
             device.check.return_value = dict(source=route, sink=route)
-            async with running() as (session, _, port):
-                with subprocess.Popen([Path(CONSOLE).resolve(strict=True), "--panel", "--desktop-session",
-                                       "--engine", f"127.0.0.1:{port}", "--monitor-socket", session.path,
-                                       "--drive", script],
-                                      cwd=self.runtime, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=subprocess.PIPE) as gui:
-                    owner = asyncio.create_task(asyncio.to_thread(console.interact, console.Window(gui), device, audio))
+            monitor_path = self.directory / "m-123456789abc.sock" if headless else None
+            async with running(runtime=headless, managed=headless, desktop3=headless,
+                               socket_path=monitor_path) as (session, panel, port):
+                if headless:
+                    def delayed_write(change):
+                        time.sleep(.25)
+                        panel.write(change)
+
+                    session.write = delayed_write
+                with ExitStack() as cleanup:
+                    gui = owner = window = None
+                    peer = subprocess.PIPE
+                    monitor = session.path
                     try:
-                        loaded = await run_cli("load", "1", effect)
-                        self.assertEqual(loaded["inputs"][0]["active"], effect)
+                        if headless:
+                            events = cleanup.enter_context(tempfile.TemporaryFile())
+                            window = console.Headless(events.fileno())
+                            cleanup.enter_context(window.listening(session.path))
+                            owner = asyncio.create_task(asyncio.to_thread(console.interact, window, device, audio))
+                            await load()
+                            attachment = await asyncio.to_thread(console.attach, self.directory)
+                            self.assertIsNotNone(attachment)
+                            peer, monitor = attachment
+                            cleanup.enter_context(peer)
+                            self.assertEqual(monitor, session.path)
+                        gui = cleanup.enter_context(subprocess.Popen(
+                            [Path(CONSOLE).resolve(strict=True), "--panel", "--desktop-session",
+                             "--engine", f"127.0.0.1:{port}", "--monitor-socket", monitor, "--drive", script],
+                            cwd=self.runtime, env=env, stdin=peer, stdout=peer, stderr=subprocess.PIPE))
+                        if headless:
+                            peer.close()
+                        else:
+                            window = console.Window(gui)
+                            owner = asyncio.create_task(asyncio.to_thread(console.interact, window, device, audio))
+                            await load()
                         await wait(lambda: len(self.calls) >= 2 or gui.poll() is not None)
                         if gui.poll() is not None:
                             self.fail(gui.stderr.read().decode())
@@ -226,15 +272,29 @@ class TestFx(unittest.TestCase):
                         self.assertEqual((positions["eq"], positions["lf"]), (1, 16384))
                         edited = await run_cli("set", "1", effect, "lf", "18432")
                         self.assertEqual(edited["result"], "confirmed")
-                        await asyncio.wait_for(asyncio.shield(owner), 8)
-                        self.assertEqual(await asyncio.to_thread(gui.wait, 1), 0, gui.stderr.read())
+                        if not headless:
+                            await asyncio.wait_for(asyncio.shield(owner), 8)
+                        self.assertEqual(await asyncio.to_thread(gui.wait, 8), 0, gui.stderr.read())
+                        if headless:
+                            self.assertEqual(panel.state, (0, False))
+                            self.assertFalse(session.invalid)
+                            self.assertFalse(owner.done())
+                            edited = await run_cli("set", "1", effect, "lf", "16384")
+                            self.assertEqual(edited["result"], "confirmed")
+                            positions = edited["inputs"][0]["editor"]["positions"]
+                            self.assertEqual((positions["eq"], positions["lf"]), (1, 16384))
                     finally:
-                        if gui.poll() is None:
+                        if window is not None:
+                            window.quitting = True
+                        if gui is not None and gui.poll() is None:
                             gui.kill()
-                        await owner
+                        if owner is not None:
+                            await owner
             code = self.fx.codes[effect]
-            self.assertEqual(self.calls, [(4, 1, code), (6, 2, code << 20 | 4 << 16 | 1),
-                                          (6, 3, code << 20 | 18432)])
+            expected = [(4, 1, code), (6, 2, code << 20 | 4 << 16 | 1), (6, 3, code << 20 | 18432)]
+            if headless:
+                expected.append((6, 4, code << 20 | 16384))
+            self.assertEqual(self.calls, expected)
 
         asyncio.run(exercise())
 
@@ -458,6 +518,34 @@ class TestFx(unittest.TestCase):
         state = json.loads(writer.recv(8192))
         self.assertEqual(state["result"], "declined")
         self.assertEqual(state["inputs"][0]["editor"]["positions"]["output"], 20480)
+
+    def test_complete_invalid_viewer_edits_do_not_reach_the_broker_or_end_audio(self):
+        self.panel()
+        with patch.object(twin, "identity", return_value=None):
+            audio = twin.Twin(None)
+        audio.insert_key, audio.input_fx, audio.publication = "live", self.fx, object()
+        audio.controls = lambda: nullcontext(self.endpoint)
+        audio.input_action = Mock(wraps=audio.input_action)
+        device = Mock()
+        route = dict(volume=[65536, 65536], elsewhere=False, selected=True, muted=False)
+        device.check.return_value = dict(source=route, sink=route)
+        with tempfile.TemporaryFile() as events:
+            owner = console.Headless(events.fileno())
+            owner.viewer, renderer = socket.socketpair()
+            self.addCleanup(owner.detach)
+            with renderer:
+                renderer.sendall(b"desktop-1 input-fx 99 x\ndesktop-1 input-control 0\n"
+                                 b"desktop-1 input-control 0 1 set 0 bad\n\n")
+
+                def check():
+                    if audio.check.call_count == 4:
+                        self.assertFalse(owner.quitting)
+                        owner.quitting = True
+
+                audio.check = Mock(side_effect=check)
+                console.interact(owner, device, audio)
+        self.assertEqual(audio.input_action.call_count, 3)
+        self.assertEqual(self.fx.sequence, 0)
 
     def test_console_serves_snapshot_and_stop_preempts_a_command(self):
         audio = Mock(rate=48000, daw_status=dict(active=True, input_fx=[]))

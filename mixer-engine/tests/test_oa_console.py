@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise the desktop owner without calling a service or desktop command."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import io
 import json
 import os
 from pathlib import Path
+import socket
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -15,6 +18,8 @@ from unittest.mock import MagicMock, Mock, call, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import oa_console as console
 from oa_desktop import Desktop, DesktopBusy, DesktopOffline
+
+desktop_user = unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Linux desktop account only")
 
 
 def routes(output=True, input_=True, level=32768):
@@ -28,6 +33,7 @@ class TestHeadless(unittest.TestCase):
         self.addCleanup(os.close, self.reader)
         self.addCleanup(os.close, self.writer)
         self.window = console.Headless(self.writer)
+        self.addCleanup(self.window.detach)
 
     def events(self):
         return [json.loads(line) for line in os.read(self.reader, 8192).splitlines()]
@@ -59,6 +65,116 @@ class TestHeadless(unittest.TestCase):
             window.show(phase)
             self.assertTrue(window.stopping())
             self.assertTrue(window.failed)
+
+    @desktop_user
+    def test_attached_windows_cannot_stop_audio_or_reuse_buffered_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            monitor = Path(tmp) / "m-123456789abc.sock"
+            view = monitor.parent / console.VIEW
+            with self.window.listening(monitor):
+                self.window.show("ready", rate=48000, input_fx=[])
+                for payload in (b"desktop-1 input-fx 0 off\ndesktop-1 stop\n",
+                                b"desktop-1 input-control 0 ", b"desktop-1 \xff\n"):
+                    with socket.socket(socket.AF_UNIX) as peer:
+                        peer.settimeout(.5)
+                        peer.connect(str(view))
+                        self.assertIsNone(self.window.read())
+                        greeting, frame = peer.recv(8192).split(b"\n", 1)
+                        self.assertEqual(greeting, monitor.name.encode())
+                        self.assertEqual(json.loads(frame), dict(id=1, phase="ready", rate=48000,
+                                                               input_fx=[], attached=True))
+                        peer.sendall(payload)
+                        self.assertIsNone(self.window.read())
+                    self.assertFalse(self.window.stopping())
+                    self.assertIsNone(self.window.viewer)
+                    self.assertFalse(self.window.buffered_stop())
+                    self.assertEqual(self.window.buffer, b"")
+            self.assertFalse(view.exists())
+            self.assertEqual(self.events(), [dict(phase="ready", rate=48000)])
+
+    def test_slow_viewer_is_detached_without_losing_foreground_output(self):
+        self.window.viewer, peer = socket.socketpair()
+        with peer:
+            self.window.viewer.setblocking(False)
+            self.window.viewer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            for value in range(256):
+                self.window.show("ready", input_fx=[dict(needle=value)])
+                if self.window.viewer is None:
+                    break
+            self.assertIsNone(self.window.viewer)
+            self.assertFalse(self.window.stopping())
+            self.assertEqual(self.events(), [dict(phase="ready")])
+
+    @desktop_user
+    def test_renderer_reuses_panel_path_and_reads_first_frame_unmodified(self):
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as listener:
+            folder = Path(tmp)
+            self.assertIsNone(console.attach(folder))
+            listener.bind(str(folder / console.VIEW))
+            listener.listen(1)
+            listener.settimeout(4)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                for name in (b"../m-123456789abc.sock", b"m-123456789abc.sock"):
+                    query = pool.submit(console.attach, folder)
+                    with listener.accept()[0] as conn:
+                        conn.sendall(name + b'\n{"phase":"ready"}\n')
+                    if name.startswith(b"."):
+                        self.assertIsNone(query.result(1))
+                        continue
+                    peer, monitor = query.result(1)
+                    with peer:
+                        self.assertIsNone(peer.gettimeout())
+                        self.assertEqual(monitor, folder / name.decode())
+                        self.assertEqual(peer.recv(512), b'{"phase":"ready"}\n')
+
+    @desktop_user
+    def test_attached_menu_launch_hands_both_streams_to_the_renderer(self):
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as listener:
+            root = Path(tmp)
+            runtime = root / "open-apollo"
+            runtime.mkdir(mode=0o700)
+            monitor = runtime / "m-123456789abc.sock"
+            listener.bind(str(runtime / console.VIEW))
+            listener.listen(1)
+            listener.settimeout(4)
+            stub = root / "renderer"
+            stub.write_text(f"#!{sys.executable}\n"
+                            "import json, sys\n"
+                            f"assert sys.argv[-2:] == ['--monitor-socket', {str(monitor)!r}]\n"
+                            "frame = json.loads(input())\n"
+                            "assert frame['attached']\n"
+                            "print('desktop-%d input-fx 0 off' % frame['id'])\n")
+            stub.chmod(0o700)
+            # A failed attachment must never start actual discovery in this test.
+            entry = "import oa_console as c; c.watch=lambda *_:exit(8); c.main()"
+            env = dict(PATH=os.environ["PATH"], HOME=tmp, XDG_RUNTIME_DIR=tmp)
+            with subprocess.Popen([sys.executable, "-B", "-c", entry, "--console", stub],
+                                  cwd=Path(console.__file__).parent, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                try:
+                    with listener.accept()[0] as peer:
+                        peer.settimeout(4)
+                        peer.sendall(monitor.name.encode() + b'\n{"id":37,"attached":true,"phase":"ready"}\n')
+                        self.assertEqual(peer.recv(128), b"desktop-37 input-fx 0 off\n")
+                    out, err = child.communicate(timeout=4)
+                    self.assertEqual((child.returncode, out), (0, b""), err)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+
+    def test_attached_disconnected_preferences_only_accept_the_displayed_revision(self):
+        self.window.viewer, peer = socket.socketpair()
+        with peer:
+            self.window.show("ready")
+            peer.sendall(b"desktop-1 insert-next\n")
+            self.assertIsNone(self.window.read())
+            self.window.show("absent", daw="eqp")
+            peer.sendall(b"desktop-1 insert-next\ndesktop-2 insert-next\n")
+            self.assertIsNone(self.window.read())
+            self.assertEqual(self.window.read(), "insert-next")
+            self.window.show("absent", legacy1176=False)
+            peer.sendall(b"desktop-3 legacy1176\n")
+            self.assertEqual(self.window.read(), "legacy1176")
 
 
 class TestOwner(unittest.TestCase):
