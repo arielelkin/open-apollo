@@ -20,12 +20,13 @@ from pathlib import Path
 
 
 _REQUEST = struct.Struct('=8I')
+_NAMED_REQUEST = struct.Struct('=9I')
 _REPLY = struct.Struct('=5I')
 NO_NEEDLE = 0xffffffff
 
 
 @contextmanager
-def published_session(runtime, session, peer_uid):
+def published_session(runtime, session, peer_uid, *, key='1176'):
     """Publish a ready worker's locator for the lifetime of the context.
 
     Enter as the desktop user after verifying readiness of the worker
@@ -43,7 +44,9 @@ def published_session(runtime, session, peer_uid):
 
     runtime = Path(runtime)
     folder = 'open-apollo'
-    marker = '1176.active'
+    if not isinstance(key, str) or not re.fullmatch('[a-z0-9]{1,12}', key):
+        raise ValueError('invalid insert key')
+    marker = key + '.active'
     if not runtime.is_absolute():
         raise ValueError('XDG runtime directory must be absolute')
     path = runtime / folder / marker
@@ -91,11 +94,13 @@ def published_session(runtime, session, peer_uid):
 class ControlPort:
     """Five requested positions in, one confirmed change at most per turn."""
 
-    def __init__(self, sock, controls):
+    def __init__(self, sock, controls, *, code=0):
         if sock.family != socket.AF_UNIX or sock.type != socket.SOCK_SEQPACKET:
             raise ValueError('expected an inherited Unix seqpacket socket')
         self.sock = sock
         self.controls = controls
+        self._code = code
+        self._request = _NAMED_REQUEST if code else _REQUEST
         self._meter_due = 0
         self._stream = None
         self._needle = NO_NEEDLE
@@ -106,10 +111,15 @@ class ControlPort:
         A sample is (vendor float, calibrated travel), or None between
         polls. Never hold a second request or schedule work after teardown.
         """
-        data = self.sock.recv(_REQUEST.size + 1, socket.MSG_DONTWAIT)
-        if len(data) != _REQUEST.size:
-            raise ValueError('missing or malformed 1176 control request')
-        fields = _REQUEST.unpack(data)
+        data = self.sock.recv(self._request.size + 1, socket.MSG_DONTWAIT)
+        if len(data) != self._request.size:
+            raise ValueError('missing or malformed insert control request')
+        fields = self._request.unpack(data)
+        if self._code:
+            # A family licence can cover several incompatible DSP programs.
+            if fields[0] != self._code:
+                raise ValueError('wrong insert class')
+            fields = fields[1:]
         ticket = fields[:3]
         if not all(ticket):
             raise ValueError('inactive 1176 control ticket')
@@ -123,7 +133,8 @@ class ControlPort:
         now = time.monotonic()
         if self._stream != ticket[:2]:
             self._needle = NO_NEEDLE
-        if now < deadline and (now >= self._meter_due or self._stream != ticket[:2]):
+        if (self.controls.meter is not None and now < deadline
+                and (now >= self._meter_due or self._stream != ticket[:2])):
             sample = self.controls.meter(deadline=deadline)
             travel = sample[1]
             self._needle = NO_NEEDLE if travel is None else round(travel * 65536)

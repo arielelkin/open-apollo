@@ -20,7 +20,7 @@
 namespace oa {
 namespace {
 constexpr int seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
-constexpr uint32_t protocol = 0x4f413105;
+constexpr uint32_t protocol = classCode ? 0x4f414300 | classCode : 0x4f413105;
 constexpr int backlog = 16;
 
 bool sizedAndSealed(int fd) {
@@ -32,7 +32,7 @@ bool sizedAndSealed(int fd) {
 // Normally both processes run as the desktop user. The supervised PCM
 // worker can instead run under a dedicated, unprivileged account.
 uid_t peerUid() {
-    const char* text = std::getenv("OPEN_APOLLO_1176_PEER_UID");
+    const char* text = std::getenv(OA_ENV "_PEER_UID");
     if (!text)
         return getuid();
     uid_t id = 0;
@@ -47,7 +47,7 @@ const char* activeSession(uid_t& uid, char (&line)[64]) {
     if (!runtime || !*runtime)
         return "default";
     char path[PATH_MAX];
-    int n = std::snprintf(path, sizeof(path), "%s/open-apollo/1176.active", runtime);
+    int n = std::snprintf(path, sizeof(path), "%s/open-apollo/" OA_KEY ".active", runtime);
     if (*runtime != '/' || n <= 0 || size_t(n) >= sizeof(path))
         return nullptr;
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
@@ -82,7 +82,7 @@ int endpoint(bool server, uid_t uid, const char* name) {
     // session without changing a host's normal plug-in search path.
     sockaddr_un a{};
     a.sun_family = AF_UNIX;
-    int n = std::snprintf(a.sun_path + 1, sizeof(a.sun_path) - 1, "oa.1176.1.%u.%s",
+    int n = std::snprintf(a.sun_path + 1, sizeof(a.sun_path) - 1, "oa." OA_KEY ".1.%u.%s",
                           uid, name ? name : "default");
     if (n <= 0 || size_t(n) >= sizeof(a.sun_path) - 1)
         return -1;
@@ -146,15 +146,15 @@ Channel* map(int fd) {
 } // namespace
 
 int listenForProcessor() {
-    return endpoint(true, getuid(), std::getenv("OPEN_APOLLO_1176_SESSION"));
+    return endpoint(true, getuid(), std::getenv(OA_ENV "_SESSION"));
 }
 
 bool Connection::connect() {
     close();
     uid_t uid = peerUid();
-    const char* name = std::getenv("OPEN_APOLLO_1176_SESSION");
+    const char* name = std::getenv(OA_ENV "_SESSION");
     char line[64];
-    if (!name && !std::getenv("OPEN_APOLLO_1176_PEER_UID")) {
+    if (!name && !std::getenv(OA_ENV "_PEER_UID")) {
         name = activeSession(uid, line);
         if (!name)
             return false;

@@ -1,0 +1,92 @@
+{
+  "la2a": {
+    "title": "UAD Teletronix LA-2A Legacy",
+    "id": 2075,
+    "code": 1,
+    "ordinals": [0, 1, 2],
+    "maxima": [32768, 32768, 1],
+    "defaults": [11468, 13107, 0],
+    "labels": ["Peak Reduction", "Gain", "Comp/Limit"],
+    "steps": [[], [], ["Comp", "Limit"]]
+  },
+  "gray": {
+    "title": "UAD Teletronix LA-2A Gray",
+    "id": 2130,
+    "code": 2,
+    "ordinals": [0, 1, 2, 3],
+    "maxima": [32768, 32768, 1, 32768],
+    "defaults": [7602, 9380, 0, 32768],
+    "labels": ["Peak Reduction", "Gain", "Comp/Limit", "Emphasis"],
+    "steps": [[], [], ["Comp", "Limit"], []]
+  },
+  "silver": {
+    "title": "UAD Teletronix LA-2A Silver",
+    "id": 2130,
+    "code": 3,
+    "ordinals": [0, 1, 2, 3],
+    "maxima": [32768, 32768, 1, 32768],
+    "defaults": [9092, 10547, 0, 32768],
+    "labels": ["Peak Reduction", "Gain", "Comp/Limit", "Emphasis"],
+    "steps": [[], [], ["Comp", "Limit"], []]
+  },
+  "la2": {
+    "title": "UAD Teletronix LA-2",
+    "id": 2130,
+    "code": 4,
+    "ordinals": [0, 1, 2],
+    "maxima": [32768, 32768, 32768],
+    "defaults": [11005, 9246, 32768],
+    "labels": ["Peak Reduction", "Gain", "Emphasis"],
+    "steps": [[], [], []]
+  },
+  "1176se": {
+    "title": "UAD UA 1176SE Legacy",
+    "id": 2070,
+    "code": 5,
+    "ordinals": [0, 1, 2, 3, 4],
+    "maxima": [32768, 32768, 32768, 32768, 4],
+    "defaults": [16384, 20480, 16384, 21823, 0],
+    "labels": ["Input", "Output", "Attack", "Release", "Ratio"],
+    "steps": [[], [], [], [], ["4:1", "8:1", "12:1", "20:1", "ALL"]]
+  },
+  "reva": {
+    "title": "UAD UA 1176 Rev A",
+    "id": 2120,
+    "code": 6,
+    "ordinals": [0, 1, 2, 3, 4],
+    "maxima": [32768, 32768, 32768, 32768, 10],
+    "defaults": [4424, 22667, 16384, 21822, 1],
+    "labels": ["Input", "Output", "Attack", "Release", "Ratio"],
+    "steps": [[], [], [], [], ["None", "4:1", "8:1", "12:1", "20:1", "4:1+8:1", "8:1+12:1", "12:1+20:1", "4:1+12:1", "8:1+20:1", "4:1+20:1"]]
+  },
+  "ae": {
+    "title": "UAD UA 1176AE",
+    "id": 2120,
+    "code": 7,
+    "ordinals": [0, 1, 2, 3, 4],
+    "maxima": [32768, 32768, 32768, 32768, 10],
+    "defaults": [3769, 26527, 16384, 21822, 1],
+    "labels": ["Input", "Output", "Attack", "Release", "Ratio"],
+    "steps": [[], [], [], [], ["None", "2:1", "4:1", "8:1", "20:1", "2:1+4:1", "4:1+8:1", "8:1+20:1", "2:1+8:1", "4:1+20:1", "2:1+20:1"]]
+  },
+  "reve": {
+    "title": "UAD UA 1176LN Rev E",
+    "id": 2120,
+    "code": 8,
+    "ordinals": [0, 1, 2, 3, 4],
+    "maxima": [32768, 32768, 32768, 32768, 10],
+    "defaults": [6553, 20510, 16384, 21822, 1],
+    "labels": ["Input", "Output", "Attack", "Release", "Ratio"],
+    "steps": [[], [], [], [], ["None", "4:1", "8:1", "12:1", "20:1", "4:1+8:1", "8:1+12:1", "12:1+20:1", "4:1+12:1", "8:1+20:1", "4:1+20:1"]]
+  },
+  "bx20": {
+    "title": "UAD AKG BX 20",
+    "id": 2181,
+    "code": 9,
+    "ordinals": [3, 4, 5, 8, 9],
+    "maxima": [1, 32768, 32768, 32768, 32768],
+    "defaults": [0, 16384, 16384, 0, 16384],
+    "labels": ["Low Cut", "Bass", "Treble", "Predelay", "Decay 1"],
+    "steps": [["Off", "80 Hz"], [], [], [], []]
+  }
+}

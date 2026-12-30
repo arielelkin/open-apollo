@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "control_port.h"
+#include "base/source/fstreamer.h"
+#include "pluginterfaces/vst/ivsteditcontroller.h"
+#include "public.sdk/source/common/memorystream.h"
+#include "public.sdk/source/vst/hosting/module.h"
+#include "public.sdk/source/vst/hosting/parameterchanges.h"
+#include "public.sdk/source/vst/hosting/processdata.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <limits.h>
+#include <poll.h>
+#include <string>
+#include <string_view>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <thread>
+#include <unistd.h>
+
+using namespace Steinberg;
+using namespace Steinberg::Vst;
+using namespace oa;
+
+static void check(bool ok, int line = __builtin_LINE()) {
+    if (!ok) {
+        std::fprintf(stderr, OA_KEY " classic.cpp:%d failed\n", line);
+        std::abort();
+    }
+}
+
+static unsigned spacing(unsigned i) {
+    return std::string_view(OA_KEY) == "bx20" && (i == 1 || i == 2) ? 1024 : 64;
+}
+
+int main(int argc, char** argv) {
+    check(argc == 4);
+    check(!access((std::string(argv[1]) + "/Contents/Resources/VST3-SDK-LICENSE.txt").c_str(), R_OK));
+    std::string error;
+    auto module = VST3::Hosting::Module::create(argv[1], error);
+    check(bool(module));
+    const auto& factory = module->getFactory();
+    const VST3::UID effect(0x7DF193AA, 0xD8694D4B, 0x80DFBC46, 0x27175500 | classCode);
+    auto component = factory.createInstance<IComponent>(effect);
+    check(component && component->initialize(nullptr) == kResultOk);
+    TUID cid;
+    check(component->getControllerClassId(cid) == kResultOk);
+    auto controller = factory.createInstance<IEditController>(cid);
+    check(controller && controller->initialize(nullptr) == kResultOk);
+    check(!controller->createView(ViewType::kEditor));
+    check(controller->getParameterCount() == int32(knobCount + 6));
+    for (int32 i = 0; i < controller->getParameterCount(); ++i) {
+        ParameterInfo info{};
+        check(controller->getParameterInfo(i, info) == kResultOk);
+        check(info.id == (i == controller->getParameterCount() - 1 ? 11u : uint32(i)));
+        if (info.id < 5 || info.id == 11)
+            continue;
+        const auto k = info.id - 5;
+        check((info.flags & ParameterInfo::kCanAutomate) != 0);
+        check(info.stepCount == (knobs[k].steps[0] ? int32(maxima[k]) : 0));
+        check(info.defaultNormalizedValue == double(initialPositions[k]) / maxima[k]);
+        check(controller->getParamNormalized(info.id) == info.defaultNormalizedValue);
+        if (!info.stepCount) {
+            check(controller->setParamNormalized(info.id, 701. / 32768.) == kResultOk);
+            const double snapped = (spacing(k) == 64 ? 704. : 1024.) / 32768.;
+            check(controller->getParamNormalized(info.id) == snapped);
+            check(controller->normalizedParamToPlain(info.id, 701. / 32768.) == 100 * snapped);
+            check(controller->setParamNormalized(info.id, info.defaultNormalizedValue) == kResultOk);
+        }
+        for (int j = 0; info.stepCount && j <= info.stepCount; ++j) {
+            String128 label{};
+            check(controller->getParamStringByValue(info.id, double(j) / info.stepCount, label) == kResultOk);
+            check(std::u16string(label) == knobs[k].steps[j]);
+        }
+    }
+
+    // Check both sides of every continuous boundary and the exceptional
+    // factory cells independently of the processor's normalized conversion.
+    for (unsigned i = 0; i < knobCount; ++i) {
+        if (maxima[i] != 32768)
+            continue;
+        const unsigned step = spacing(i);
+        for (unsigned raw = 0; raw <= maxima[i]; ++raw) {
+            unsigned bin = raw / step + (raw % step >= step / 2);
+            unsigned expected = bin * step;
+            if (initialPositions[i] + step / 2 >= expected && initialPositions[i] < expected + step / 2)
+                expected = initialPositions[i];
+            check(quantize(i, raw) == expected);
+        }
+    }
+
+    MemoryStream initial;
+    check(component->getState(&initial) == kResultOk);
+    check(initial.getSize() == 4 + 8 * (4 + knobCount));
+    FUnknownPtr<IAudioProcessor> processor(component);
+    check(processor && processor->getLatencySamples() == delay);
+    check(processor->getTailSamples() == (reverb ? kInfiniteTail : delay));
+    ProcessSetup setup{kRealtime, kSample32, quantum, rate};
+    check(processor->setupProcessing(setup) == kResultOk);
+    HostProcessData data;
+    check(data.prepare(*component, quantum, kSample32));
+    data.numSamples = quantum;
+    data.processMode = kRealtime;
+    std::fill_n(data.inputs[0].channelBuffers32[0], quantum, .5f);
+    ParameterChanges reports;
+    data.outputParameterChanges = &reports;
+    auto process = [&](IParameterChanges* edits = nullptr) {
+        reports.clearQueue();
+        data.inputParameterChanges = edits;
+        check(processor->process(data) == kResultOk);
+        for (int i = 0; i < reports.getParameterCount(); ++i)
+            check(reports.getParameterData(i)->getParameterId() != 10); // No GR.
+    };
+
+    // Isolate both ends, including from the real desktop locator and the LN.
+    char name[32];
+    std::snprintf(name, sizeof(name), "test-%024x", unsigned(getpid()));
+    check(!setenv(OA_ENV "_SESSION", name, 1));
+    check(!unsetenv(OA_ENV "_PEER_UID"));
+    check(!setenv("OPEN_APOLLO_1176_PEER_UID", "invalid", 1));
+    int listener = listenForProcessor();
+    sockaddr_un address{};
+    socklen_t size = sizeof(address);
+    check(listener >= 0 && !getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size));
+    check(std::string(address.sun_path + 1) == "oa." OA_KEY ".1." + std::to_string(getuid()) + "." + name);
+    // A different VST3 must reject this preset and never reach our owner
+    // even if both use the same test session and peer UID.
+    {
+        auto other = VST3::Hosting::Module::create(argv[2], error);
+        check(bool(other));
+        const auto& peer = other->getFactory();
+        check(!peer.createInstance<IComponent>(effect));
+        auto wrong = peer.createInstance<IComponent>(peer.classInfos().front().ID());
+        check(wrong && wrong->initialize(nullptr) == kResultOk);
+        MemoryStream view(initial.getData(), initial.getSize());
+        check(wrong->setState(&view) == kResultFalse);
+        FUnknownPtr<IAudioProcessor> audio(wrong);
+        check(audio && audio->setupProcessing(setup) == kResultOk);
+        const auto prefix = std::string("OPEN_APOLLO_") + argv[3];
+        check(!setenv((prefix + "_SESSION").c_str(), name, 1));
+        check(!unsetenv((prefix + "_PEER_UID").c_str()));
+        check(wrong->setActive(true) == kResultOk);
+        pollfd fd{listener, POLLIN, 0};
+        check(!poll(&fd, 1, 0));
+        check(wrong->setActive(false) == kResultOk);
+        check(wrong->terminate() == kResultOk);
+    }
+    // Exercise normal DAW discovery, with no environment overrides.
+    // The locator intentionally never accepts a root-owned file.
+    char runtime[] = "runtime-XXXXXX";
+    if (getuid()) {
+        char absolute[PATH_MAX];
+        check(mkdtemp(runtime) && realpath(runtime, absolute) && !setenv("XDG_RUNTIME_DIR", absolute, 1));
+        std::string dir = std::string(runtime) + "/open-apollo";
+        check(!mkdir(dir.c_str(), 0700));
+        auto* file = std::fopen((dir + "/" OA_KEY ".active").c_str(), "w");
+        check(file && !fchmod(fileno(file), 0600));
+        check(std::fprintf(file, "%u %s\n", getuid(), name) > 0 && !std::fclose(file));
+        check(!unsetenv(OA_ENV "_SESSION"));
+    }
+    Connection owner;
+    std::thread accept([&] {
+        pollfd fd{listener, POLLIN, 0};
+        check(poll(&fd, 1, 2000) == 1 && owner.offer(listener));
+    });
+    check(component->setActive(true) == kResultOk);
+    accept.join();
+    if (getuid()) {
+        std::string dir = std::string(runtime) + "/open-apollo";
+        check(!unlink((dir + "/" OA_KEY ".active").c_str()) && !rmdir(dir.c_str()) && !rmdir(runtime));
+        check(!setenv(OA_ENV "_SESSION", name, 1));
+    }
+    processor->setProcessing(true);
+    int pair[2];
+    check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+    ControlPort control(pair[0]);
+    Block block;
+    auto sent = [&](Positions expected) {
+        check(owner.audio->send.pop(block));
+        check(block.controls.positions == expected);
+        auto tick = [&] { return control.tick(owner.audio, 1, block.run, block.controls); };
+        check(tick());
+        std::array<uint32_t, 9> req{};
+        check(recv(pair[1], &req, sizeof(req), MSG_DONTWAIT | MSG_TRUNC) == sizeof(req));
+        check(req[0] == classCode && req[1] == 1 && req[2] == block.run && req[3] == block.controls.revision);
+        check(std::equal(expected.begin(), expected.end(), req.begin() + 4));
+        uint32_t reply[]{1, block.run, req[3], 1, noNeedle};
+        check(send(pair[1], reply, sizeof(reply), MSG_NOSIGNAL) == sizeof(reply));
+        check(tick() && owner.audio->controls.confirmed.load() == req[3]);
+    };
+
+    // Ardour's end-of-cycle point applies to the next hardware block.
+    Positions changed{};
+    ParameterChanges edits;
+    for (unsigned i = 0; i < knobCount; ++i) {
+        int32 index;
+        auto* queue = edits.addParameterData(5 + i, index);
+        changed[i] = maxima[i] == 32768 ? (spacing(i) == 64 ? 704 : 1024) : maxima[i];
+        const auto requested = maxima[i] == 32768 ? 701 + i : maxima[i];
+        check(queue && queue->addPoint(quantum, double(requested) / maxima[i], index) == kResultOk);
+    }
+    process(&edits);
+    sent(initialPositions);
+    process();
+    sent(changed);
+    MemoryStream saved;
+    check(component->getState(&saved) == kResultOk);
+    auto restore = [&](MemoryStream& state, bool valid) {
+        MemoryStream a(state.getData(), state.getSize()), b(state.getData(), state.getSize());
+        check((component->setState(&a) == kResultOk) == valid);
+        check((controller->setComponentState(&b) == kResultOk) == valid);
+    };
+    restore(initial, true);
+    process();
+    sent(initialPositions);
+    restore(saved, true);
+    // Even an otherwise compatible state with a different tag is rejected.
+    IBStreamer writer(&initial, kLittleEndian);
+    check(initial.seek(0, IBStream::kIBSeekSet, nullptr) == kResultOk);
+    check(writer.writeInt32(0x4f410001 | ((classCode == 1 ? 2 : 1) << 8)));
+    restore(initial, false);
+    MemoryStream truncated(saved.getData(), saved.getSize() - 1);
+    restore(truncated, false);
+    process();
+    sent(changed);
+    for (unsigned i = 0; i < knobCount; ++i)
+        check(controller->getParamNormalized(5 + i) == double(changed[i]) / maxima[i]);
+    processor->setProcessing(false);
+    check(component->setActive(false) == kResultOk);
+    owner.close();
+    close(pair[0]);
+    close(pair[1]);
+
+    // An invalid peer excludes a live listener. Explicit bypass still aligns.
+    check(!setenv(OA_ENV "_PEER_UID", "invalid", 1));
+    check(component->setActive(true) == kResultOk);
+    pollfd fd{listener, POLLIN, 0};
+    check(!poll(&fd, 1, 0));
+    close(listener);
+    processor->setProcessing(true);
+    ParameterChanges bypass;
+    int32 index;
+    check(bypass.addParameterData(0, index)->addPoint(0, 1., index) == kResultOk);
+    for (unsigned i = 0; i <= delay; i += quantum) {
+        process(i ? nullptr : &bypass);
+        for (unsigned j = 0; j < quantum; ++j)
+            check(data.outputs[0].channelBuffers32[0][j] == (i == delay ? .5f : 0.f));
+    }
+    processor->setProcessing(false);
+    check(component->setActive(false) == kResultOk);
+    check(controller->terminate() == kResultOk);
+    check(component->terminate() == kResultOk);
+}

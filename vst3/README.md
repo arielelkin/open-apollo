@@ -336,6 +336,38 @@ trend toward empty or rising occupancy can precede a failure. Scheduling
 stalls can also end a run. Longer use needs clock synchronization or
 drift compensation.
 
+## Additional mono inserts
+
+These are opt-in developer builds. **Only the 1176LN Legacy has passed a
+desktop session on the Twin.** Passing the VST3 validator covers the
+DAW interface, not hardware placement, calibration or audio. A DAW scan
+does not check ownership. The service and driver check the board when
+loading the exact effect.
+
+Add `'-DOPEN_APOLLO_CLASSICS=la2a;gray;silver;la2'` to the CMake command
+above to build the Teletronix group, or use `-DOPEN_APOLLO_CLASSICS=ON`
+for all [defined classes](classics.json). Build the default targets and
+run CTest. Each key gets a distinct VST3 module and companion desktop
+worker. For example, `gray` builds `OpenApolloGRAY.vst3` and
+`oa-gray-desktop`. The catalog's class codes and control order are
+persistent identifiers for projects and automation.
+
+| Class keys | Hardware controls in the DAW's generic editor |
+|---|---|
+| `la2a` | Peak Reduction, Gain, Compress/Limit |
+| `gray`, `silver` | Peak Reduction, Gain, Compress/Limit, Emphasis |
+| `la2` | Peak Reduction, Gain, Emphasis |
+| `1176se`, `reva`, `ae`, `reve` | Input, Output, Attack, Release, Ratio |
+| `bx20` | Low Cut, Bass, Treble, Predelay, Decay |
+
+These classes share the original processor's aligned bypass, trims and
+wet mix. They have no gain-reduction meter yet. Only one selected effect
+can own Virtual 1 per cold session. An instance looks for its own
+`$XDG_RUNTIME_DIR/open-apollo/<key>.active` on activation. A different
+title cannot supply the return, even if both use the same board licence.
+Rev E remains excluded from device admission pending a resolution to its
+load readback failure. BX 20 still needs a measured wet return and tail.
+
 ## Supervised hardware protocol
 
 These steps apply only to `oa-1176-owner`. The desktop path manages

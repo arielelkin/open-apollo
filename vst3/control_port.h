@@ -18,6 +18,11 @@ class ControlPort {
         }
     };
     struct Request {
+#ifdef OA_CLASSIC
+        // Confirm the selected title with the supervisor before any edit.
+        // Several product variants share a render ID and control layout.
+        uint32_t code = classCode;
+#endif
         Ticket ticket;
         Positions targets;
     };
@@ -25,7 +30,7 @@ class ControlPort {
         Ticket ticket;
         uint32_t synced, needle;
     };
-    static_assert(sizeof(Request) == 32 && sizeof(Reply) == 20);
+    static_assert(sizeof(Request) == (classCode ? 36 : 32) && sizeof(Reply) == 20);
     Ticket sent{};
     bool waiting = false;
     unsigned meterPeriods = 0, pendingPeriods = 0;
@@ -81,7 +86,7 @@ public:
         if (sent == req.ticket && controls.confirmed.load() == rev && ++meterPeriods < 8)
             return true;
         for (std::size_t i = 0; i < maxima.size(); ++i)
-            if (req.targets[i] > maxima[i])
+            if (req.targets[i] > maxima[i] || (classCode && quantize(i, req.targets[i]) != req.targets[i]))
                 return false;
         auto n = send(fd, &req, sizeof(req), MSG_DONTWAIT | MSG_NOSIGNAL);
         if (n < 0 && (errno == EAGAIN || errno == EINTR))

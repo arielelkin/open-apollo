@@ -27,8 +27,8 @@ bool packet(int fd) {
 
 bool desktop(int card) {
     namespace fs = std::filesystem;
-    const auto* session = std::getenv("OPEN_APOLLO_1176_SESSION");
-    const auto* uid = std::getenv("OPEN_APOLLO_1176_PEER_UID");
+    const auto* session = std::getenv(OA_ENV "_SESSION");
+    const auto* uid = std::getenv(OA_ENV "_PEER_UID");
     if (!session || std::strncmp(session, "insert-", 7) || std::strlen(session) != 31 ||
         std::strspn(session + 7, "0123456789abcdef") != 24 ||
         !getuid() || getuid() != geteuid() || (uid && uid_t(number(uid)) != getuid()) ||

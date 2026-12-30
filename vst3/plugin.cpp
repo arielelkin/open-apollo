@@ -14,8 +14,13 @@ namespace oa {
 using namespace Steinberg;
 using namespace Steinberg::Vst;
 
+#ifdef OA_CLASSIC
+static const FUID effectId(0x7DF193AA, 0xD8694D4B, 0x80DFBC46, 0x27175500 | classCode);
+static const FUID controllerId(0xAB3D4CAE, 0x6E834738, 0xB71C04A0, 0xB0F42200 | classCode);
+#else
 static const FUID effectId(0x26157F4B, 0xD6B4461A, 0x9E9B8567, 0x4AFB9B2A);
 static const FUID controllerId(0x608F6773, 0x17E346A1, 0xACBC85EE, 0x504DDD89);
+#endif
 
 // Persist normalized controls only. DSP handles and authorization belong
 // to the external owner and never become part of a project.
@@ -24,7 +29,7 @@ static bool readSettings(IBStream* stream, Settings& state) {
         return false;
     IBStreamer reader(stream, kLittleEndian);
     int32 v;
-    if (!reader.readInt32(v) || (v != 1 && v != version))
+    if (!reader.readInt32(v) || (v != version && (classCode || v != 1)))
         return false;
     state = defaults;
     if (v == 1) {
@@ -75,6 +80,26 @@ public:
                            STR16("Preset too late")})
             activity->appendString(name);
         parameters.addParameter(activity);
+#ifdef OA_CLASSIC
+        for (size_t i = 0; i < knobCount; ++i) {
+            const ParamID id = drive + i;
+            const auto& spec = knobs[i];
+            if (spec.steps[0]) {
+                auto* choices = new StringListParameter(spec.label, id, nullptr,
+                                    ParameterInfo::kCanAutomate | ParameterInfo::kIsList);
+                for (uint32_t j = 0; j <= maxima[i]; ++j)
+                    choices->appendString(spec.steps[j]);
+                choices->getInfo().defaultNormalizedValue = defaults[id];
+                choices->setNormalized(defaults[id]);
+                parameters.addParameter(choices);
+            } else {
+                // Normalized range only. Physical scales differ across titles.
+                auto* knob = new RangeParameter(spec.label, id, STR16("%"), 0, 100, 100 * defaults[id]);
+                knob->setPrecision(3);
+                parameters.addParameter(knob);
+            }
+        }
+#else
         auto knob = [&](const TChar* name, ParamID id, double lo, double hi) {
             auto* p = new RangeParameter(name, id, nullptr, lo, hi, lo + (hi - lo) * defaults[id]);
             p->setPrecision(2);
@@ -91,6 +116,7 @@ public:
         parameters.addParameter(choices);
         parameters.addParameter(STR16("Gain Reduction"), nullptr, 0, 0.,
                                 ParameterInfo::kIsReadOnly, reduction);
+#endif
         auto* sync = new StringListParameter(STR16("Controls"), synchronization, nullptr,
                                 ParameterInfo::kIsReadOnly | ParameterInfo::kIsList);
         for (auto* name : {STR16("Unavailable"), STR16("Fixed preset"), STR16("Applying"),
@@ -102,22 +128,34 @@ public:
     tresult PLUGIN_API notify(IMessage* message) override {
         if (message && message->getMessageID() && !std::strcmp(message->getMessageID(), "inactive")) {
             for (auto id : {status, reduction, synchronization})
-                setParamNormalized(id, 0.);
+                if (!classCode || id != reduction)
+                    setParamNormalized(id, 0.);
             return kResultOk;
         }
         return EditController::notify(message);
     }
+#ifdef OA_CLASSIC
+    // Generic host editors may display either plain or formatted values.
+    tresult PLUGIN_API setParamNormalized(ParamID id, ParamValue x) override {
+        if (!std::isfinite(x))
+            return kResultFalse;
+        return EditController::setParamNormalized(id, normalized(id, x));
+    }
+    ParamValue PLUGIN_API normalizedParamToPlain(ParamID id, ParamValue x) override {
+        return EditController::normalizedParamToPlain(id, std::isfinite(x) ? normalized(id, x) : 0.);
+    }
+#endif
     tresult PLUGIN_API getParamStringByValue(ParamID id, ParamValue x, String128 text) override {
         if (id >= drive && id <= ratio && std::isfinite(x))
             x = normalized(id, x);
-        if ((id == drive || id == outputLevel) && x == 0. && text) {
+        if (!classCode && (id == drive || id == outputLevel) && x == 0. && text) {
             UString(text, 128).fromAscii("-Inf");
             return kResultOk;
         }
         return EditController::getParamStringByValue(id, x, text);
     }
     tresult PLUGIN_API getParamValueByString(ParamID id, TChar* text, ParamValue& x) override {
-        if ((id == drive || id == outputLevel) && text &&
+        if (!classCode && (id == drive || id == outputLevel) && text &&
             text[0] == '-' && text[1] == 'I' && text[2] == 'n' && text[3] == 'f' && !text[4]) {
             x = 0.;
             return kResultOk;
@@ -207,7 +245,8 @@ class Processor final : public AudioEffect, public IPrefetchableSupport {
         }
         notify(0, status, double(shown) / (count - 1));
         // The panel calibration reserves zero for a missing reading.
-        notify(1, reduction, needle <= needleScale ? double(needle) / needleScale : 0.);
+        if (!classCode)
+            notify(1, reduction, needle <= needleScale ? double(needle) / needleScale : 0.);
         notify(2, synchronization, double(controls) / (controlStateCount - 1));
     }
 
@@ -240,7 +279,7 @@ public:
                in[0] == SpeakerArr::kMono && out[0] == SpeakerArr::kMono ? kResultTrue : kResultFalse;
     }
     uint32 PLUGIN_API getLatencySamples() override { return delay; }
-    uint32 PLUGIN_API getTailSamples() override { return delay; }
+    uint32 PLUGIN_API getTailSamples() override { return reverb ? kInfiniteTail : delay; }
 
     tresult PLUGIN_API setActive(TBool active) override {
         stop();
@@ -284,7 +323,7 @@ public:
         auto* params = data.inputParameterChanges;
         for (int32 i = 0; params && i < params->getParameterCount(); ++i) {
             auto* queue = params->getParameterData(i);
-            if (queue && queue->getParameterId() < reduction && queue->getParameterId() != status) {
+            if (queue && queue->getParameterId() < drive + knobCount && queue->getParameterId() != status) {
                 auto& e = changes[queue->getParameterId()];
                 e.queue = queue;
                 e.advance();
@@ -349,9 +388,9 @@ public:
 
 BEGIN_FACTORY_DEF("Open Apollo", "https://github.com/rolotrealanis98/open-apollo", "")
 DEF_CLASS2(INLINE_UID_FROM_FUID(oa::effectId), Steinberg::PClassInfo::kManyInstances,
-           kVstAudioEffectClass, "Open Apollo 1176LN", 0, "Fx|Dynamics|Mono",
+           kVstAudioEffectClass, OA_NAME, 0, oa::reverb ? "Fx|Reverb|Mono" : "Fx|Dynamics|Mono",
            "0.4.0", kVstVersionString, oa::Processor::make)
 DEF_CLASS2(INLINE_UID_FROM_FUID(oa::controllerId), Steinberg::PClassInfo::kManyInstances,
-           kVstComponentControllerClass, "Open Apollo 1176LN Controller", 0, "",
+           kVstComponentControllerClass, OA_NAME " Controller", 0, "",
            "0.4.0", kVstVersionString, oa::Controls::make)
 END_FACTORY

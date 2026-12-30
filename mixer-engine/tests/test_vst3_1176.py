@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 import os
+import socket
 import stat
+import struct
+from unittest.mock import Mock
 
 import pytest
 
-from vst3_1176 import published_session
+from vst3_1176 import ControlPort, NO_NEEDLE, published_session
 
 
 SESSION = 'insert-0123456789abcdef01234567'
@@ -19,6 +22,35 @@ def runtime(tmp_path):
     path = tmp_path / 'runtime'
     path.mkdir(mode=0o700)
     return path
+
+
+def test_title_specific_locator(runtime):
+    with published_session(runtime, SESSION, PEER_UID, key="gray"):
+        folder = runtime / "open-apollo"
+        assert (folder / "gray.active").read_text() == f"{PEER_UID} {SESSION}\n"
+        assert not (folder / "1176.active").exists()
+    assert not (folder / "gray.active").exists()
+    with pytest.raises(ValueError), published_session(runtime, SESSION, PEER_UID, key="../bad"):
+        pytest.fail("accepted a path as a title")
+
+
+def test_title_stamp_precedes_all_device_work():
+    controls = Mock(meter=None)
+    controls.service.return_value = (1, True)
+    ticket, values = (2, 4, 8), (7602, 9380, 0, 32768, 0)
+    app, owner = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with app, owner:
+        port = ControlPort(owner, controls, code=2)
+        body = struct.pack('=8I', *ticket, *values)
+        for invalid in (body, struct.pack('=I', 3) + body, struct.pack('=I', 2) + body + b'x'):
+            app.send(invalid)
+            with pytest.raises(ValueError):
+                port.service()
+        controls.service.assert_not_called()
+        app.send(struct.pack('=I', 2) + body)
+        assert port.service() == (ticket, 1, True, None)
+        assert controls.service.call_args.args == (values,)
+        assert app.recv(32) == struct.pack('=5I', *ticket, 1, NO_NEEDLE)
 
 
 @pytest.mark.parametrize('session, peer_uid', [(SESSION, PEER_UID), (TEST_SESSION, 0xfffffffe)])

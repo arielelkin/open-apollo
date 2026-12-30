@@ -74,14 +74,14 @@ class DesktopSession {
         o.exchange(in, out);
         if (faults != o.faults || failures != o.pluginFailures() || misses != o.presetMisses) {
             failures = o.pluginFailures();
-            std::fprintf(stderr, "1176 insert interrupted (queue faults=%llu processor failures=%llu "
+            std::fprintf(stderr, OA_KEY " insert interrupted (queue faults=%llu processor failures=%llu "
                                  "late presets=%llu), stereo continues\n",
                          static_cast<unsigned long long>(o.faults),
                          static_cast<unsigned long long>(failures),
                          static_cast<unsigned long long>(o.presetMisses));
         }
         if (!control.tick(o.client.audio, uint32_t(o.connections), o.route.playing(), o.route.target())) {
-            std::fprintf(stderr, "1176 control connection failed, disabling insert in PCM worker\n");
+            std::fprintf(stderr, OA_KEY " control connection failed, disabling insert in PCM worker\n");
             control.disconnect();
             o.drop();
             o.summary();
@@ -115,7 +115,7 @@ public:
         } else {
             if (frame == Calibration::frames) {
                 unsigned lag = calibration.measure();
-                std::fprintf(stderr, "1176 desktop lag=%u frames lead=%u\n", lag, lead);
+                std::fprintf(stderr, OA_KEY " desktop lag=%u frames lead=%u\n", lag, lead);
                 if (!lag)
                     return -ENODATA;
                 owner.emplace(lag, true);
@@ -135,7 +135,7 @@ public:
             owner->drop();
             owner->summary();
         }
-        std::fprintf(stderr, "1176 desktop stop=%d periods=%llu\n", code,
+        std::fprintf(stderr, OA_KEY " desktop stop=%d periods=%llu\n", code,
                      static_cast<unsigned long long>(completed));
     }
 };
