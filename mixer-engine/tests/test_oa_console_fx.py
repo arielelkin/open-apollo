@@ -604,6 +604,53 @@ class TestFx(unittest.TestCase):
         window.buffer += b"\n"
         self.assertTrue(window.buffered_stop())
 
+    def test_delayed_gui_knob_cannot_replace_a_cli_edit(self):
+        self.compressor()
+        window = console.Window(Mock())
+        window.show("starting")
+
+        def display(volume):
+            window.show("ready", volume=volume, input_fx=[self.fx.slot(i, True) for i in range(2)])
+
+        display(50)
+        gesture = f"desktop-{window.revision} input-control 0 1 set 1 16448".encode()
+        # Meter traffic and OS volume changes do not invalidate a drag.
+        self.fx.request("input-control 0 1 meter")
+        self.confirm(7, 14 << 20, self.fx.confirmed + 10)
+        display(60)
+        self.assertEqual(window.parse(gesture), "input-control 0 1 set 1 16448")
+        writer = self.request("set 1 1176-mon output 20480")
+        display(60)
+        self.assertIsNone(window.parse(gesture))
+        self.confirm(6, 14 << 20 | 1 << 16 | 20480)
+        self.assertEqual(json.loads(writer.recv(8192))["result"], "confirmed")
+        display(60)
+        self.assertIsNone(window.parse(gesture))
+        self.assertEqual(self.fx.editors[0]["positions"][1], 20480)
+        with self.assertRaises(BlockingIOError):
+            self.peer.recv(16)
+
+    def test_cli_receipt_between_gui_read_and_dispatch_wins(self):
+        self.compressor()
+        writer = self.request("set 1 1176-mon output 20480")
+        audio = Mock(rate=48000, advance_input=self.fx.advance)
+        audio.controls.return_value = nullcontext(self.endpoint)
+        audio.daw_status = dict(active=True, input_fx=[self.fx.slot(0, True)])
+
+        def finish():
+            if self.fx.pending:
+                self.confirm(6, 14 << 20 | 1 << 16 | 20480)
+                audio.daw_status = dict(active=True, input_fx=[self.fx.slot(0, True)])
+
+        audio.check.side_effect = finish
+        window = console.Window(Mock())
+        window.show("ready", **audio.daw_status)
+        window.read = Mock(side_effect=["input-control 0 1 set 1 16448", "stop"])
+        with patch.object(console, "ready"):
+            console.interact(window, Mock(), audio)
+        self.assertEqual(json.loads(writer.recv(8192))["result"], "confirmed")
+        audio.input_action.assert_not_called()
+
     def test_bypassed_mode_follows_console_after_physical_source_change(self):
         self.panel()
         self.compressor()

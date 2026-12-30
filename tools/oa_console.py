@@ -51,6 +51,7 @@ class Window:
         self.revision = 0
         self.start_revision = 0
         self.menu_revision = 0
+        self.fx_revision = 0
         self.last = {}
         self.buffer = b""
         self.quitting = False
@@ -63,8 +64,13 @@ class Window:
         if self.last == state:
             return
         self.revision += 1
-        if without_meter(self.last) != without_meter(state):
+        before, after = without_meter(self.last), without_meter(state)
+        if before != after:
             self.menu_revision = self.revision
+        # A CLI edit can move a control without replacing the insert.
+        # A queued gesture based on the old position must not overwrite it.
+        if before.get("input_fx") != after.get("input_fx"):
+            self.fx_revision = self.revision
         if phase == "starting":
             self.start_revision = self.revision
         self.publish(state)
@@ -103,13 +109,15 @@ class Window:
         key, _, action = line.partition(b" ")
         if key == f"desktop-{self.revision}".encode():
             return action.decode("ascii")
-        # Meter frames can overtake a drag. Edits also carry their own
-        # generation, scoped to this device connection and this insert.
+        # OS volume and meter frames can overtake a drag. Stop remains
+        # valid for the whole connection, even across an insert change.
         menu = action.startswith(b"input-fx ") and self.last.get("phase") == "ready"
         if ((menu or action == b"stop" or action.startswith(b"input-control "))
                 and self.last.get("phase") in ("starting", "ready")):
             revision = key.removeprefix(b"desktop-")
             earliest = self.menu_revision if menu else self.start_revision
+            if action.startswith(b"input-control "):
+                earliest = max(earliest, self.fx_revision)
             if (key.startswith(b"desktop-") and revision.isdigit() and len(revision) <= 16
                     and earliest <= int(revision) < self.revision):
                 return action.decode("ascii")
@@ -206,9 +214,7 @@ def interact(window, device, audio):
                     # Reject edits invalidated by a new panel sample or receipt.
                     if action:
                         current = audio.daw_status
-                        if (current.get("active") and
-                                (action.startswith("input-control ") or
-                                 without_meter(current) == without_meter(status))):
+                        if current.get("active") and without_meter(current) == without_meter(status):
                             audio.input_action(action)
                     if endpoint is not None:
                         endpoint.poll(audio.daw_status.get("active"))
