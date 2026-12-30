@@ -1006,13 +1006,23 @@ struct ua_event {
  * START. Record is pre-effect unless mkii_insert_record is set at probe.
  *
  * mkii_insert_virtual=1 advertises UA_FEAT2_PLUGIN_VIRTUAL_INPUTS and
- * requires wet recording with render ID 2054 or 2067 on Virtual 1 (mono input
+ * requires wet recording with render ID 2054, 2067 or an explicitly
+ * selected mkii_classic developer profile on Virtual 1 (mono input
  * 24). SERVICE must observe row 0 words 7 and 9 (0x83e and the ID) and
  * word 4 of rows 1 and 6 before START. Only this profile also allows
  * plain-strip PCM when no instance exists.
  *
  * START precedes insert PCM. Only the Virtual 1 profile permits live
- * writes, with both PCM streams running. Each SERVICE is one unmasked
+ * writes, with both PCM streams running. mkii_classic requires desktop
+ * insert and a pinned STAGE recipe. A CREATE authorization decision,
+ * including a refusal, consumes the cold probe. Invalid recipes rejected
+ * before authorization do not consume it.
+ * SERVICE is limited to the selected title's observation spans and native
+ * coefficient batches. Only BX20 calibration may write while stopped.
+ * After START it sends sequences 23 and 26 with PCM closed for dry
+ * calibration, then 29 and 32 while streaming to restore the wet mix.
+ *
+ * With mkii_classic=0, each live SERVICE is one unmasked
  * 178-word 1176LN update, one Pultec EQ (28 words) or Power (16 words)
  * update, one coefficient readback, or a 1176LN meter read (row 6
  * word 45). Pultec EQ and Power share a sequence starting at 14 and

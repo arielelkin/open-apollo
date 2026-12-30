@@ -135,7 +135,9 @@ int ua_plugin_board_query(struct ua_device *ua, u32 *words, u32 *date,
 	if (!x)
 		return -ENOMEM;
 	mutex_lock(&ua->lock);
-	if ((inventory && !ua_mkii_inventory_ready(ua, false)) ||
+	/* A developer profile consumes its one CREATE attempt even on denial. */
+	if ((h->mkii_classic && (h->admitted || h->refused)) ||
+	    (inventory && !ua_mkii_inventory_ready(ua, false)) ||
 	    (h->mkii_insert_id && (h->n_instances || !ua_mkii_insert_ready(ua, false, false)))) {
 		mutex_unlock(&ua->lock);
 		ua_xact_discard(ua, x);

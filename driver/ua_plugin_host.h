@@ -69,11 +69,20 @@ struct ua_unison_image {
 	bool valid;
 };
 
+struct ua_mkii_classic {
+	u32 id, first_sequence;
+	const char *pin;
+	u32 peak_tag; /* fixed row 9 word 28 on the LA-2 collection */
+	bool la2;
+};
+const struct ua_mkii_classic *ua_mkii_classic_lookup(u32 code, u32 id);
+
 struct ua_plugin_host {
 	bool (*payload_ready)(struct ua_device *ua);
 	unsigned long payload_until;
 	/* Cold MkII only. The profile is immutable for this probe. */
 	u32 mkii_insert_id;
+	const struct ua_mkii_classic *mkii_classic; /* developer-only Virtual 1 recipe */
 	bool mkii_record;
 	bool mkii_virtual;	/* the sole insert targets Virtual 1 */
 	bool mkii_desktop_insert; /* retain two dry Mic strips alongside it */

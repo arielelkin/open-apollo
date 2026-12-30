@@ -366,8 +366,11 @@ u64 ua_plugin_host_ops(struct ua_device *ua)
 		      UA_PLUGIN_OP_DESTROY : 0;
 		if (!ua_mkii_insert_ready(ua, h->mkii_started, false))
 			return ops;
-		if (!h->n_instances)
+		if (!h->n_instances) {
+			if (h->mkii_classic && (h->admitted || h->refused))
+				return 0;
 			return UA_PLUGIN_OP_BOARD_QUERY | UA_PLUGIN_OP_CREATE;
+		}
 		if (!h->mkii_started && ua_mkii_insert_confirmed(h))
 			ops |= UA_PLUGIN_OP_START;
 		return ops | UA_PLUGIN_OP_SERVICE;

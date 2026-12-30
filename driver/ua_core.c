@@ -161,7 +161,12 @@ MODULE_PARM_DESC(mkii_insert_record,
 static bool mkii_insert_virtual;
 module_param(mkii_insert_virtual, bool, 0444);
 MODULE_PARM_DESC(mkii_insert_virtual,
-		 "Twin MkII DUO: Virtual 1 with mkii_insert_render_id=2054 or 2067, mkii_insert_record=1 and strip masks 0/1 (3/1 with mkii_desktop_insert, default off)");
+		 "Twin MkII DUO: Virtual 1 with mkii_insert_render_id=2054, 2067 or pinned mkii_classic, mkii_insert_record=1 and strip masks 0/1 (3/1 with mkii_desktop_insert, default off)");
+
+static unsigned int mkii_classic;
+module_param(mkii_classic, uint, 0444);
+MODULE_PARM_DESC(mkii_classic,
+		 "Twin MkII DUO: developer validation code for a pinned mono Virtual 1 recipe, requires matching render ID and desktop insert (0 off)");
 
 static bool mkii_inventory;
 module_param(mkii_inventory, bool, 0444);
@@ -5219,9 +5224,12 @@ bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
 	if (h->mkii_virtual && h->mkii_service_gen &&
 	    (!a->transport_running || a->transport_gen != h->mkii_service_gen))
 		return false;
+	if (h->mkii_classic && (!h->mkii_desktop_insert || !h->mkii_virtual ||
+				h->mkii_insert_id != h->mkii_classic->id))
+		return false;
 	if (ua->mkii_pcm_open || a->transport_running) {
 		if (h->mkii_virtual &&
-		    ((h->mkii_insert_id != 2054 && h->mkii_insert_id != 2067) ||
+		    ((!h->mkii_classic && h->mkii_insert_id != 2054 && h->mkii_insert_id != 2067) ||
 		     !h->mkii_record || h->n_instances != 1 ||
 		     !ua_mkii_insert_confirmed(h) || !a->transport_gen ||
 		     !a->clock_lock_valid || !READ_ONCE(a->clock_locked) ||
@@ -5468,6 +5476,7 @@ static bool ua_mkii_claim_cold_probe(struct ua_device *ua)
 static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct ua_device *ua;
+	const struct ua_mkii_classic *classic;
 	u64 irq_req_ns;
 	bool intx;
 	int ret, devno;
@@ -5478,8 +5487,11 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if ((mkii_capture_once || ua_mkii_duplex || ua_mkii_panel_test) &&
 	    (!mkii_test_bdf || !ua_strips_wanted() || identify_only))
 		return -EINVAL;
+	classic = ua_mkii_classic_lookup(mkii_classic, mkii_insert_render_id);
+	if (mkii_classic && (!classic || !mkii_desktop_insert))
+		return -EINVAL;
 	if (mkii_insert_virtual && (!mkii_insert_record ||
-				    (mkii_insert_render_id != 2054 && mkii_insert_render_id != 2067)))
+	    (!classic && mkii_insert_render_id != 2054 && mkii_insert_render_id != 2067)))
 		return -EINVAL;
 	if (mkii_desktop_insert && (!mkii_insert_virtual || !ua_mkii_relay_profile() ||
 				    !ua_strips_mkii_desktop_config()))
@@ -5550,6 +5562,7 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		goto err_put;
 
 	ua->host->mkii_insert_id = mkii_insert_render_id;
+	ua->host->mkii_classic = classic;
 	ua->host->mkii_record = mkii_insert_record;
 	ua->host->mkii_virtual = mkii_insert_virtual;
 	ua->host->mkii_desktop_insert = mkii_desktop_insert;

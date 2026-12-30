@@ -108,19 +108,23 @@ def test_mkii_probe_modes_before_pci():
     state = csrc.between(core, 'enum ua_mkii_probe_state {', 'bool ua_mkii_panel_test;')
     # Replace the first allocation and everything beyond it with a sentinel.
     guards = csrc.between(probe, 'if (', 'ua = kzalloc(')
+    profiles = (csrc.between(csrc.source('ua_plugin_host.h'), 'struct ua_mkii_classic {',
+                             'struct ua_plugin_host {') +
+                csrc.extract(csrc.source('ua_mkii_classic.h'),
+                             'const struct ua_mkii_classic *ua_mkii_classic_lookup('))
     csrc.build_and_run(PREFIX + r'''
 #include <errno.h>
 typedef int atomic_t;
 #define ATOMIC_INIT(v) (v)
 #define atomic_read(p) (*(p))
-''' + state + r'''
+''' + state + profiles + r'''
 static const char *mkii_test_bdf, *identify_only;
 static bool strips, ua_mkii_panel_test, ua_mkii_duplex, mkii_capture_once;
 static unsigned int mkii_controls;
 static bool mkii_monitor_test, mixer_mailbox, mkii_inventory;
 static bool mkii_source_switch, mkii_mic_controls, mkii_mic_gain, mkii_insert_record;
 static bool mkii_insert_virtual, mkii_preamp_edits, mkii_desktop_insert, config;
-static u32 mkii_insert_render_id;
+static u32 mkii_insert_render_id, mkii_classic;
 #define UA_BOARD_QUERY_BASE 0x800
 #define UA_BOARD_QUERY_WORDS 768
 static int touched;
@@ -131,6 +135,7 @@ static int touched;
 ''' + csrc.extract(core, 'bool ua_mkii_desktop(') + csrc.extract(core, 'bool ua_mkii_relay_profile(') + r'''
 static int probe(const char *pdev)
 {
+	const struct ua_mkii_classic *classic;
 ''' + guards + r'''
 	touched++;
 	return 2;
@@ -140,7 +145,7 @@ int main(void)
 {
 	enum { PANEL = 16, ONCE = 32, DUPLEX = 64, MONITOR = 128 };
 	for (int desktop = 0; desktop < 8; desktop++)
-	for (int effect = 0; effect < 10; effect++)
+	for (int effect = 0; effect < 14; effect++)
 	for (int mode = 0; mode < 16; mode++)
 	for (int flags = 0; flags < 1280; flags++) {
 		mkii_insert_virtual = effect >= 5;
@@ -151,6 +156,13 @@ int main(void)
 		mkii_insert_render_id = effect == 4 ? 0xb00 : effect == 1 || effect == 2 ? 2067 : 0;
 		if (mkii_insert_virtual)
 			mkii_insert_render_id = effect == 9 ? 2068 : effect >= 7 ? 2067 : 2054;
+		/* Add matching, disabled, wrong-family and unreviewed developer codes. */
+		mkii_classic = 0;
+		if (effect >= 10) {
+			mkii_insert_record = true;
+			mkii_insert_render_id = effect == 13 ? 2120 : 2075;
+			mkii_classic = effect == 10 ? 1 : effect == 11 ? 0 : effect == 12 ? 2 : 8;
+		}
 		mkii_inventory = mode & 1;
 		mkii_source_switch = mode & 2;
 		mkii_mic_controls = mode & 4;
@@ -184,7 +196,7 @@ int main(void)
 		if (mkii_inventory)
 			allowed &= mode == 1 && (flags & ~8) == 5;
 		if (mkii_desktop_insert)
-			allowed &= desktop == 7 && (effect == 5 || effect == 7) && mode == 6 &&
+			allowed &= desktop == 7 && (effect == 5 || effect == 7 || effect == 10) && mode == 6 &&
 				   flags == (5 | 8 | DUPLEX | (3 << 8));
 		else if (effect)
 			allowed &= (effect <= 2 || effect == 5 || effect == 7) && !mode && (flags & ~8) == (5 | DUPLEX);

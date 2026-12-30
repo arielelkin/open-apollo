@@ -30,7 +30,9 @@
 #include <linux/uaccess.h>
 
 #include "ua_apollo.h"
+#include "ua_compat.h"
 #include "ua_plugin_host.h"
+#include "ua_mkii_classic.h"
 
 /* UA_INSTANCE_BEGIN: the host tests build everything up to the end mark */
 
@@ -59,7 +61,7 @@ struct ua_plugin_inst {
 	struct ua_unison_image analog_base, analog_current, analog_rollback;
 	bool strip_override;		/* reserves the retained plain strip */
 	u32 strip_generation;
-	u32 mkii_pultec_next; /* shared by EQ and Power on one Virtual 1 lease */
+	u32 mkii_sequence; /* Virtual 1 sequence advances on confirmed writes only */
 	u32 mkii_tap_words[2]; /* immutable full words from the staged command list */
 	u32 scratch_base[UA_POOLS];	/* baseline shared by this DSP's claims */
 	u32 scratch_need[UA_POOLS];	/* this chain's minimum scratch */
@@ -689,7 +691,8 @@ static bool ua_mkii_mono_recipe(const struct ua_memspec_row *rows, unsigned int 
 			return false;
 	if (h->mkii_virtual &&
 	    (fields[0][4] != 0x22 || fields[1][0] != 0x40000000 ||
-	     fields[1][5] != 256 || fields[1][8] || fields[1][16] > 200))
+	     fields[1][5] != (h->mkii_classic && h->mkii_insert_id == 2181 ? 2048 : 256) ||
+	     fields[1][8] || fields[1][16] > 200))
 		return false;
 	taps[0] = fields[1][4];
 	taps[1] = fields[2][4];
@@ -1092,7 +1095,9 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 			}
 			initial_tx = h->dsp[1].tx_xacts;
 			if (h->mkii_virtual && h->mkii_insert_id == 2067)
-				in->mkii_pultec_next = 14;
+				in->mkii_sequence = 14;
+			if (h->mkii_classic)
+				in->mkii_sequence = h->mkii_classic->first_sequence;
 			memcpy(in->mkii_tap_words, taps, sizeof(in->mkii_tap_words));
 			h->mkii_taps = 0;
 			h->payload_until = jiffies + msecs_to_jiffies(2000);
@@ -1328,6 +1333,8 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	unsigned int row = req->reserved[0] >> 24, i, ncmd = 0;
 	unsigned int effect = ua_mkii_effect_row(h);
 	u32 word = req->reserved[0] & 0xffffff, probe[4];
+	const struct ua_mkii_classic *classic = h->mkii_classic;
+	u32 advance = 0;
 	bool resync = false, live, pultec;
 	u32 stops = 0, clock_changes = 0;
 	unsigned int dsp = 0;
@@ -1365,7 +1372,14 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		goto unlock;
 	}
 	pultec = h->mkii_virtual && h->mkii_insert_id == 2067;
-	if (pultec && (live || nw)) {
+	if (classic) {
+		if (in->render_id != classic->id || in->dsp != 1 || !in->strip_override ||
+		    in->synch != 0x00200018 || ((live || nw) && !in->started) ||
+		    (nr && (nw || !ua_classic_read(classic, row, word, nr, live, in->started)))) {
+			ret = -EPERM;
+			goto unlock;
+		}
+	} else if (pultec && (live || nw)) {
 		if (in->render_id != 2067 || in->dsp != 1 || !in->strip_override ||
 		    !in->started || in->synch != 0x00200018 ||
 		    !ua_mkii_pultec_rows(in->rows, in->n_priv) ||
@@ -1384,8 +1398,10 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			goto unlock;
 		if (h->mkii_insert_id) {
 			if (!in->started || !ua_mkii_effect_write(cmd, nw, effect) ||
-			    (pultec && !ua_mkii_pultec_write(cmd, nw, in->mkii_pultec_next)) ||
-			    (live && !pultec && !ua_mkii_1176_write(cmd, nw))) {
+			    (pultec && !ua_mkii_pultec_write(cmd, nw, in->mkii_sequence)) ||
+			    (classic && !ua_classic_write(classic, cmd, nw, live,
+							   in->mkii_sequence, &advance)) ||
+			    (live && !classic && !pultec && !ua_mkii_1176_write(cmd, nw))) {
 				ret = -EPERM;
 				goto unlock;
 			}
@@ -1439,8 +1455,15 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		h->dsp[in->dsp].writes += ncmd;
 	if (!ret && (in->lost || h->epoch != in->epoch))
 		ret = -ESTALE;
-	if (!ret && pultec && nw)
-		in->mkii_pultec_next += 3;
+	/* A STOP or clock transition after the doorbell makes a developer
+	 * edit uncertain even if the command ring passed the descriptor. */
+	if (!ret && classic && live &&
+	    (READ_ONCE(ua->audio.mkii_stops) != x->mkii_stops ||
+	     ua->audio.transport_gen != x->mkii_transport ||
+	     ua->audio.clock_lock_changes != x->mkii_clock_changes))
+		ret = -ESTALE;
+	if (!ret && (classic || pultec) && nw)
+		in->mkii_sequence += pultec ? 3 : advance;
 	if (!ret && nr) {
 		reply = ua_xact_reply(x, 0);
 		if (!reply || le32_to_cpu(reply[0]) != (0x80010000u | (nr + 2)) ||
@@ -1464,7 +1487,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		} else {
 			for (i = 0; i < nr; i++) {
 				values[i] = le32_to_cpu(reply[i + 2]);
-				if (live && values[i] == x->rx_fill)
+				if ((live || classic) && values[i] == x->rx_fill)
 					ret = -EPROTO;
 			}
 			if (h->mkii_insert_id && (row == 1 || row == effect) &&
@@ -2072,7 +2095,9 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 
 	if (ua->host->mkii_insert_id &&
 	    (carrier != (ua->host->mkii_virtual ? 0x83e : 0x846) || nids != 1 ||
-	     !ua_mkii_mono_recipe(rows, req.n_private, cmd, nw, ua->host, taps))) {
+	     !ua_mkii_mono_recipe(rows, req.n_private, cmd, nw, ua->host, taps) ||
+	     (ua->host->mkii_classic &&
+	      !ua_classic_recipe(ua->host->mkii_classic, &req, sha, rows, cmd)))) {
 		ret = -EPERM;
 		goto out;
 	}

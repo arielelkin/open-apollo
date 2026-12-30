@@ -204,7 +204,8 @@ def build_license(main, *, real_strips=False):
             khost.body('ua_resource_pool.c') + khost.body('ua_dsp_xact.c') +
             khost.body('ua_plugin_catalog.c') + khost.body('ua_plugin_upload.c') +
             khost.body('ua_plugin_place.c') + host_fns +
-            khost.body('ua_plugin_license.c') + khost.body('ua_plugin_instance.c') +
+            khost.body('ua_plugin_license.c') + khost.body('ua_mkii_classic.h') +
+            khost.body('ua_plugin_instance.c') +
             (khost.body('ua_strips.c') if real_strips else '') + GLUE + main)
     code = code.replace('#define offsetof_ok 1', '')
     return csrc.build_and_run(code, extra=('-Wno-unused-const-variable',

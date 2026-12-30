@@ -251,7 +251,7 @@ static void pultec_controls(struct ua_plugin_instance *q, bool live)
     dev.audio.running_subs = 3;
     dev.audio.mkii_stops = 0;
     assert(!SEND(update) && SEND(update) == -EPERM);
-    assert(in->mkii_pultec_next == 20);
+    assert(in->mkii_sequence == 20);
     /* Power on follows a live EQ change on the same sequence. */
     power[3] = power[15] = 20;
     power[7] = 0;
@@ -261,7 +261,7 @@ static void pultec_controls(struct ua_plugin_instance *q, bool live)
     update.reserved[2] = (u32)p;
     update.reserved[3] = (u64)p >> 32;
     assert(!SEND(update) && SEND(update) == -EPERM);
-    assert(in->mkii_pultec_next == 23);
+    assert(in->mkii_sequence == 23);
 #undef REJECT
 #undef SEND
 }

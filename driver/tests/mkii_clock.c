@@ -66,7 +66,9 @@ static int direct;
 #define ua_mkii_monitor_failure(ua, bench) (!running_ok)
 #define ua_plugin_dsp_admitted(u, i) owned[i]
 #define ua_pool_owner_idle(pool) pools_idle
+struct ua_mkii_classic { u32 id; };
 static struct ua_plugin_host {
+	const struct ua_mkii_classic *mkii_classic;
 	struct mutex mutex;
 	u32 board_queries, n_instances, xact_count, xact_leaked, mkii_insert_id, board_query_failures;
 	bool mkii_started, mkii_failed, mkii_virtual, mkii_record, mkii_desktop_insert;
