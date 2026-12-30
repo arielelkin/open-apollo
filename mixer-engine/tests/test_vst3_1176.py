@@ -34,14 +34,15 @@ def test_title_specific_locator(runtime):
         pytest.fail("accepted a path as a title")
 
 
-def test_title_stamp_precedes_all_device_work():
-    controls = Mock(meter=None)
+@pytest.mark.parametrize("width", (5, 38, 39, 64))
+def test_title_stamp_precedes_all_device_work(width):
+    controls = Mock(meter=None, values=(0,) * width)
     controls.service.return_value = (1, True)
-    ticket, values = (2, 4, 8), (7602, 9380, 0, 32768, 0)
+    ticket, values = (2, 4, 8), (7602, 9380, 0, 32768, 0) + (1,) * (width - 5)
     app, owner = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     with app, owner:
         port = ControlPort(owner, controls, code=2)
-        body = struct.pack('=8I', *ticket, *values)
+        body = struct.pack(f'={3 + width}I', *ticket, *values)
         for invalid in (body, struct.pack('=I', 3) + body, struct.pack('=I', 2) + body + b'x'):
             app.send(invalid)
             with pytest.raises(ValueError):

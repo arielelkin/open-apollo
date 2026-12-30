@@ -114,21 +114,25 @@
     "title": "UAD Neve 88RS Legacy",
     "id": 2080,
     "code": 15,
-    "ordinals": [16, 20, 23, 26, 15],
-    "maxima": [32768, 32768, 32768, 32768, 1],
-    "defaults": [16384, 16384, 16384, 16384, 0],
-    "labels": ["LF Gain 147 Hz", "LMF Gain 691 Hz", "HMF Gain 2.90 kHz", "HF Gain 6.98 kHz", "EQ"],
-    "steps": [[], [], [], [], ["Out", "In"]]
+    "ids": ["lf", "lmf", "hmf", "hf", "eq", "gate", "gate-hyst", "gate-thr", "gate-40", "gate-range", "gate-fast", "gate-rel", "comp", "comp-gain", "comp-hard", "comp-thr", "comp-20", "comp-ratio", "comp-fast", "comp-rel", "hp", "hp-freq", "lp", "lp-freq", "sc-eq", "pre-dyn", "phase", "output", "lf-freq", "lf-shelf", "lf-hi-q", "lmf-freq", "lmf-q", "hmf-freq", "hmf-q", "hf-freq", "hf-shelf", "hf-hi-q"],
+    "ordinals": [16, 20, 23, 26, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 30, 31, 32, 33, 34, 35, 36, 37, 17, 18, 19, 21, 22, 24, 25, 27, 28, 29],
+    "maxima": [32768, 32768, 32768, 32768, 1, 1, 32768, 32768, 1, 32768, 1, 32768, 1, 32768, 1, 32768, 1, 32768, 1, 32768, 1, 32768, 1, 32768, 1, 1, 1, 32768, 32768, 1, 1, 32768, 32768, 32768, 32768, 32768, 1, 1],
+    "defaults": [16384, 16384, 16384, 16384, 0, 0, 2816, 32768, 0, 32768, 0, 0, 0, 0, 0, 264, 0, 16194, 0, 15043, 0, 0, 0, 0, 0, 0, 0, 16384, 16384, 0, 0, 16384, 16384, 16384, 16384, 16384, 0, 0],
+    "labels": ["LF Gain", "LMF Gain", "HMF Gain", "HF Gain", "EQ", "Gate", "Gate Hysteresis", "Gate Threshold", "Gate -40 dB", "Gate Range", "Gate Fast", "Gate Release", "Compressor", "Comp Gain", "Comp Hard", "Comp Threshold", "Comp -20 dB", "Comp Ratio", "Comp Fast", "Comp Release", "HP Filter", "HP Freq", "LP Filter", "LP Freq", "EQ Sidechain", "EQ Pre-Dyn", "Phase", "Output", "LF Freq", "LF Shelf", "LF High Q", "LMF Freq", "LMF Q", "HMF Freq", "HMF Q", "HF Freq", "HF Shelf", "HF High Q"],
+    "steps": [[], [], [], [], ["Out", "In"], ["Off", "On"], [], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], ["Off", "On"], ["Normal", "Inverted"], [], [], ["Off", "On"], ["Off", "On"], [], [], [], [], [], ["Off", "On"], ["Off", "On"]],
+    "strides": [256, 256, 256, 256, 1, 1, 512, 512, 1, 512, 1, 512, 1, 1024, 1, 512, 1, 512, 1, 512, 1, 512, 1, 512, 1, 1, 1, 1024, 4096, 1, 1, 4096, 8192, 4096, 8192, 4096, 1, 1]
   },
   "neve88": {
     "title": "UAD Neve 88RS",
     "id": 2190,
     "code": 16,
-    "ordinals": [37, 34, 31, 27, 26],
-    "maxima": [32768, 32768, 32768, 32768, 1],
-    "defaults": [16384, 16384, 16384, 16384, 0],
-    "labels": ["LF Gain 147 Hz", "LMF Gain 691 Hz", "HMF Gain 2.90 kHz", "HF Gain 6.98 kHz", "EQ"],
-    "steps": [[], [], [], [], ["Out", "In"]]
+    "ids": ["lf", "lmf", "hmf", "hf", "eq", "gate", "gate-hyst", "gate-thr", "gate-40", "gate-range", "gate-fast", "gate-rel", "comp", "comp-gain", "comp-hard", "comp-thr", "comp-20", "comp-ratio", "comp-fast", "comp-rel", "hp", "hp-freq", "lp", "lp-freq", "sc-eq", "pre-dyn", "phase", "output", "lf-freq", "lf-shelf", "lf-hi-q", "lmf-freq", "lmf-q", "hmf-freq", "hmf-q", "hf-freq", "hf-shelf", "hf-hi-q", "level"],
+    "ordinals": [37, 34, 31, 27, 26, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 7, 8, 5, 6, 24, 41, 3, 43, 38, 39, 40, 35, 36, 32, 33, 28, 29, 30, 42],
+    "maxima": [32768, 32768, 32768, 32768, 1, 1, 32768, 32768, 1, 32768, 1, 32768, 1, 32768, 1, 32768, 1, 32768, 1, 32768, 1, 32768, 1, 32768, 1, 1, 1, 32768, 32768, 1, 1, 32768, 32768, 32768, 32768, 32768, 1, 1, 32768],
+    "defaults": [16384, 16384, 16384, 16384, 0, 0, 2816, 32768, 0, 32768, 0, 0, 0, 0, 0, 264, 0, 16416, 0, 16474, 0, 0, 0, 0, 0, 0, 0, 16384, 16384, 0, 0, 16384, 16384, 16384, 16384, 16384, 0, 0, 24479],
+    "labels": ["LF Gain", "LMF Gain", "HMF Gain", "HF Gain", "EQ", "Gate", "Gate Hysteresis", "Gate Threshold", "Gate -40 dB", "Gate Range", "Gate Fast", "Gate Release", "Compressor", "Comp Gain", "Comp Hard", "Comp Threshold", "Comp -20 dB", "Comp Ratio", "Comp Fast", "Comp Release", "HP Filter", "HP Freq", "LP Filter", "LP Freq", "EQ Sidechain", "EQ Pre-Dyn", "Phase", "Output", "LF Freq", "LF Shelf", "LF High Q", "LMF Freq", "LMF Q", "HMF Freq", "HMF Q", "HF Freq", "HF Shelf", "HF High Q", "Level"],
+    "steps": [[], [], [], [], ["Out", "In"], ["Off", "On"], [], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], ["Off", "On"], ["Normal", "Inverted"], [], [], ["Off", "On"], ["Off", "On"], [], [], [], [], [], ["Off", "On"], ["Off", "On"], []],
+    "strides": [256, 256, 256, 256, 1, 1, 512, 512, 1, 512, 1, 512, 1, 512, 1, 512, 1, 512, 1, 512, 1, 512, 1, 512, 1, 1, 1, 512, 4096, 1, 1, 4096, 8192, 4096, 8192, 4096, 1, 1, 512]
   },
   "eqpst": {
     "title": "UAD Pultec EQP-1A Legacy",

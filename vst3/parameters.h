@@ -13,28 +13,35 @@ enum ParameterId : uint32_t {
     drive, outputLevel, attack, releaseTime, ratio, reduction, synchronization
 };
 enum ControlState { unavailable, fixedPreset, pending, applied, controlStateCount };
+// IDs 10 and 11 are reserved for the meter and synchronization in old sessions.
+constexpr uint32_t knobId(size_t index) { return drive + index + (index >= 5 ? 2 : 0); }
+constexpr uint32_t knobIndex(uint32_t id) { return id - drive - (id > synchronization ? 2 : 0); }
+constexpr bool isKnob(uint32_t id) {
+    return id >= drive && id != reduction && id != synchronization && knobIndex(id) < knobCount;
+}
 constexpr auto writable = [] {
     std::array<uint32_t, 4 + knobCount> ids{bypass, sendTrim, returnTrim, mix};
     for (size_t i = 0; i < knobCount; ++i)
-        ids[4 + i] = drive + i;
+        ids[4 + i] = knobId(i);
     return ids;
 }();
-using Settings = std::array<double, reduction>;
+using Settings = std::array<double, knobId(knobCount > 5 ? knobCount : 5)>;
 constexpr Settings defaults = [] {
     Settings values{0., 1., .75, 1.};
     for (size_t i = 0; i < knobCount; ++i)
-        values[drive + i] = double(initialPositions[i]) / maxima[i];
+        values[knobId(i)] = double(initialPositions[i]) / maxima[i];
     return values;
 }();
 // OA, class code, format revision. LN retains its original v2 format.
-constexpr int32_t version = classCode ? 0x4f410001 | (classCode << 8) : 2;
+constexpr int32_t originalVersion = classCode ? 0x4f410001 | (classCode << 8) : 2;
+constexpr int32_t version = originalVersion + (knobCount > 5);
 
 inline double normalized(uint32_t id, double value) {
     double x = std::clamp(value, 0., 1.);
     if (id == bypass)
         return x >= .5 ? 1. : 0.;
-    if (id >= drive && id < drive + knobCount) {
-        const auto index = id - drive;
+    if (isKnob(id)) {
+        const auto index = knobIndex(id);
         const double maximum = maxima[index];
         // Same bin edges as Steinberg StringListParameter::toPlain.
         if (maximum != 32768)

@@ -36,8 +36,8 @@ constexpr unsigned amber = 0xffc46e, label = 0xe9e9e3, gray = 0xa9b3b8;
 // Only dials, sliders and scrolling banks respond to the wheel. The face
 // reports a nonnegative step when it hit a row of discrete choices.
 constexpr bool wheelTarget(int id, float step) {
-    if (id >= int(drive) && id < int(drive + knobCount))
-        return step < 0 || maxima[id - drive] >= 5;
+    if (isKnob(id))
+        return step < 0 || maxima[knobIndex(id)] >= 5;
     return id >= int(sendTrim) && id <= int(mix);
 }
 static_assert(wheelTarget(drive, -1) && !wheelTarget(bypass, -1));
@@ -76,7 +76,7 @@ void button(cairo_t* c, int x, int w, const char* s, bool on) {
     text(c, x + (w - ext.x_advance) * .5, 317, s, on ? 0x111518 : label, 11);
 }
 
-using Values = std::array<double, synchronization + 1>;
+using Values = Settings;
 
 // Host notifications for status, meter and sync can arrive separately.
 // A retained reading is meaningful only while the return is in the mix.
@@ -174,6 +174,9 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
     void* face = nullptr;
     std::vector<uint32_t> pixels = std::vector<uint32_t>(width * faceHeight);
 #endif
+#ifdef OA_CLASSIC
+    size_t page = 0;
+#endif
     int changing = noEdit;
     int lastX = 0, lastY = 0;
     double dragValue = 0., maxZoom = 3.;
@@ -243,11 +246,13 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
     bool drawFace(cairo_t* c, const Values& v, int active) {
 #ifdef OA_CLASSIC
 #ifdef OA_NEVE
-        if (face)
+        if (face && !page)
             return drawPanel(c, v, active);
 #endif
-        cairo_scale(c, scale(), double(facePixels()) / faceHeight);
-        classicface::draw(c, v.data() + drive, active);
+        cairo_scale(c, scale(), scale());
+        box(c, 0, 0, width, faceHeight, 0x20262b);
+        cairo_translate(c, 0, (faceHeight - footerY) / 2);
+        classicface::draw(c, knobValues(v).data(), active, page);
         return true;
 #else
         return drawPanel(c, v, active);
@@ -259,7 +264,7 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         if (!dirty && previous == v)
             return;
         const Signal signal(v);
-        const int active = changing >= int(drive) ? changing - int(drive) : noEdit;
+        const int active = changing >= int(drive) ? int(knobIndex(changing)) : noEdit;
         auto* c = cairo_create(surface);
         cairo_save(c);
         if (!drawFace(c, v, active)) {
@@ -271,6 +276,13 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         cairo_scale(c, scale(), footerScale());
         cairo_translate(c, 0, -footerY);
         footer(c, v, signal, changing, art, missing, scale());
+#ifdef OA_CLASSIC
+        if constexpr (classicface::pages > 1) {
+            char name[24];
+            std::snprintf(name, sizeof(name), "%u / %u  ›", unsigned(page + 1), unsigned(classicface::pages));
+            button(c, 610, 84, name, page != 0);
+        }
+#endif
         cairo_destroy(c);
         cairo_surface_flush(surface);
         xcb_flush(x);
@@ -297,20 +309,27 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         }
     }
 
+    static std::array<double, knobCount> knobValues(const Values& v) {
+        std::array<double, knobCount> values{};
+        for (size_t i = 0; i < knobCount; ++i)
+            values[i] = v[knobId(i)];
+        return values;
+    }
+
     int hit(int xPixel, int yPixel, float& step) {
         const int px = int(xPixel / scale());
         if (yPixel < facePixels()) {
             const int py = yPixel * faceHeight / facePixels();
 #ifdef OA_NEVE
             const auto v = readValues();
-            auto index = face ? oa_neve_hit(face.get(), px, py, v[drive + 4] >= .5, &step)
-                              : classicface::hit(px, py, v.data() + drive, step);
+            auto index = face && !page ? oa_neve_hit(face.get(), px, py, v[drive + 4] >= .5, &step)
+                              : classicface::hit(px, py - (faceHeight - footerY) / 2, knobValues(v).data(), step, page);
 #elif defined(OA_CLASSIC)
-            auto index = classicface::hit(px, py, readValues().data() + drive, step);
+            auto index = classicface::hit(px, py, knobValues(readValues()).data(), step, page);
 #else
             auto index = oa_legacy_hit(face, px, py, &step);
 #endif
-            return index < 0 ? noEdit : int(drive) + index;
+            return index < 0 ? noEdit : int(knobId(index));
         }
         const int py = footerY + int((yPixel - facePixels()) / footerScale());
         if (py < 292 || py > 333)
@@ -319,7 +338,7 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
             return zoomButton;
         if (px >= 706 && px < 800)
             return bypass;
-        if (!classCode && px >= 610 && px < 694)
+        if ((!classCode || knobCount > 5) && px >= 610 && px < 694)
             return artworkButton;
         for (int i = 0; i < 3; ++i) {
             int dx = px - firstFader - i * faderSpacing;
@@ -344,7 +363,14 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
             zoom(e.state & XCB_MOD_MASK_SHIFT);
             return;
         }
-#ifndef OA_CLASSIC
+#ifdef OA_CLASSIC
+        if (id == artworkButton) {
+            const auto count = classicface::pages;
+            page = (page + (e.state & XCB_MOD_MASK_SHIFT ? count - 1 : 1)) % count;
+            dirty = true;
+            return;
+        }
+#else
         if (id == artworkButton) {
             bool enable = !art;
             art = oa_legacy_artwork(face, enable) != 0;
@@ -371,9 +397,9 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
             const double amount = (e.state & XCB_MOD_MASK_SHIFT) ? .002 : .02;
             const int direction = e.detail == 4 ? 1 : -1;
 #ifdef OA_CLASSIC
-            if (id >= int(drive) && knobs[id - drive].steps[0]) {
+            if (id >= int(drive) && knobs[knobIndex(id)].steps[0]) {
                 // Wheel up selects the row above the current one.
-                const int last = maxima[id - drive];
+                const int last = maxima[knobIndex(id)];
                 const int index = int(std::lround(current * last));
                 update(double(classicface::choice(last + 1, index, -direction)) / last);
             } else
@@ -381,7 +407,7 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
             if (id >= int(drive)) {
                 // Step from the cell center even when its factory value is off-grid.
                 // update() maps the destination cell back to the exact preset.
-                const auto k = id - drive;
+                const auto k = knobIndex(id);
                 const double cells = double(maxima[k]) / strides[k];
                 const double jump = std::max(1., std::round(amount * cells));
                 update((std::round(current * cells) + direction * jump) / cells);
@@ -444,7 +470,7 @@ public:
 #ifdef OA_NEVE
         // Hosts query getSize before attachment. Keep this layout until the
         // view dies, including any detach/reattach cycle on the same view.
-        static_assert(knobCount == 5);
+        static_assert(knobCount >= 5);
         uint32_t logicalHeight = 0;
         face.reset(oa_neve_create(std::string_view(OA_KEY) == "neve88legacy", &logicalHeight));
         if (face) {

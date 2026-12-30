@@ -20,8 +20,8 @@
 namespace oa {
 namespace {
 constexpr int seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
-constexpr uint32_t protocol = classCode ? 0x4f414400 | classCode : 0x4f413106;
-constexpr uint32_t liveStamp(const Title& title) { return 0x4f414d00 | title.code; }
+constexpr uint32_t protocol = classCode ? 0x4f414500 | classCode : 0x4f413107;
+constexpr uint32_t liveStamp(const Title& title) { return 0x4f414e00 | title.code; }
 constexpr int backlog = 16;
 
 bool sizedAndSealed(int fd) {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "control_port.h"
+#include "parameters.h"
 #ifdef OA_EDITOR
 #include "classic_face.h"
 #endif
@@ -42,7 +43,7 @@ static void checkFace() {
     for (size_t i = 0; i < knobCount; ++i) {
         auto click = [&](int y) {
             float step = -1;
-            check(face::hit(int(face::center(i)), y, values, step) == int(i));
+            check(face::hit(int(face::center(i)), y, values, step, i / face::columns) == int(i));
             return step;
         };
         if (!knobs[i].steps[0]) {
@@ -124,10 +125,10 @@ int main(int argc, char** argv) {
     for (int32 i = 0; i < controller->getParameterCount(); ++i) {
         ParameterInfo info{};
         check(controller->getParameterInfo(i, info) == kResultOk);
-        check(info.id == (i == controller->getParameterCount() - 1 ? 11u : uint32(i)));
+        check(info.id == (i == controller->getParameterCount() - 1 ? 11u : uint32(i < 10 ? i : i + 2)));
         if (info.id < 5 || info.id == 11)
             continue;
-        const auto k = info.id - 5;
+        const auto k = knobIndex(info.id);
         check((info.flags & ParameterInfo::kCanAutomate) != 0);
         check(std::u16string_view(info.title) == knobs[k].label);
         check(info.stepCount == (knobs[k].steps[0] ? int32(maxima[k]) : 0));
@@ -144,7 +145,7 @@ int main(int argc, char** argv) {
             }
             check(controller->getParamNormalized(info.id) == snapped);
             check(controller->normalizedParamToPlain(info.id, 701. / 32768.) ==
-                  (legacy || neve ? 200 * snapped - 100 : 100 * snapped));
+                  ((legacy || neve) && k < 4 ? 200 * snapped - 100 : 100 * snapped));
             check(controller->setParamNormalized(info.id, info.defaultNormalizedValue) == kResultOk);
         }
         for (int j = 0; info.stepCount && j <= info.stepCount; ++j) {
@@ -164,7 +165,7 @@ int main(int argc, char** argv) {
             const int count = info.stepCount + 1;
             const int row = count > 5 ? face::rowY(3, 1) : face::rowY(count, j);
             float selected = -1;
-            check(face::hit(int(face::center(k)), row, values, selected) == int(k));
+            check(face::hit(int(face::center(k)), row, values, selected, k / face::columns) == int(k));
             check(selected == float(snapped));
 #endif
         }
@@ -184,9 +185,9 @@ int main(int argc, char** argv) {
             if (initialPositions[i] + step / 2 >= expected && initialPositions[i] < expected + (step + 1) / 2)
                 expected = initialPositions[i];
             check(quantize(i, raw) == expected);
-            const auto param = 5 + i;
+            const auto param = knobId(i);
             const auto snapped = double(expected) / maxima[i];
-            const double plain = legacy || neve ? 200. * raw / maxima[i] - 100. : 100. * raw / maxima[i];
+            const double plain = (legacy || neve) && i < 4 ? 200. * raw / maxima[i] - 100. : 100. * raw / maxima[i];
             check(controller->plainParamToNormalized(param, plain) == snapped);
             if (raw % step == 0 || raw % step == step / 2) {
                 String128 text{}, intended{};
@@ -344,10 +345,10 @@ int main(int argc, char** argv) {
         }
         auto tick = [&] { return control.tick(owner.audio, 1, block.run, block.controls); };
         check(tick());
-        std::array<uint32_t, 9> req{};
+        std::array<uint32_t, 4 + compiledTitle.wireCount()> req{};
         check(recv(pair[1], &req, sizeof(req), MSG_DONTWAIT | MSG_TRUNC) == sizeof(req));
         check(req[0] == classCode && req[1] == 1 && req[2] == block.run && req[3] == block.controls.revision);
-        check(std::equal(expected.begin(), expected.end(), req.begin() + 4));
+        check(std::equal(req.begin() + 4, req.end(), expected.begin()));
         uint32_t reply[]{1, block.run, req[3], 1, noNeedle};
         check(send(pair[1], reply, sizeof(reply), MSG_NOSIGNAL) == sizeof(reply));
         check(tick() && owner.audio->controls.confirmed.load() == req[3]);
@@ -358,7 +359,7 @@ int main(int argc, char** argv) {
     ParameterChanges edits;
     for (unsigned i = 0; i < knobCount; ++i) {
         int32 index;
-        auto* queue = edits.addParameterData(5 + i, index);
+        auto* queue = edits.addParameterData(knobId(i), index);
         double requested;
         if (maxima[i] == 32768) {
             // A request just below the first nonzero cell must snap up.
@@ -383,6 +384,20 @@ int main(int argc, char** argv) {
         check((component->setState(&a) == kResultOk) == valid);
         check((controller->setComponentState(&b) == kResultOk) == valid);
     };
+    if (legacy || neve) {
+        MemoryStream old;
+        IBStreamer oldPreset(&old, kLittleEndian);
+        check(oldPreset.writeInt32(originalVersion));
+        for (auto id : writable) {
+            if (id > synchronization)
+                break;
+            check(oldPreset.writeDouble(id == ratio ? 1. : defaults[id]));
+        }
+        restore(old, true);
+        check(controller->getParamNormalized(ratio) == 1.);
+        for (size_t i = 5; i < knobCount; ++i)
+            check(controller->getParamNormalized(knobId(i)) == defaults[knobId(i)]);
+    }
     restore(initial, true);
     process();
     sent(initialPositions);
@@ -397,7 +412,7 @@ int main(int argc, char** argv) {
     process();
     sent(changed);
     for (unsigned i = 0; i < knobCount; ++i)
-        check(controller->getParamNormalized(5 + i) == double(changed[i]) / maxima[i]);
+        check(controller->getParamNormalized(knobId(i)) == double(changed[i]) / maxima[i]);
     if (stereo) {
         processor->setProcessing(false);
         processor->setProcessing(true);

@@ -29,7 +29,7 @@ static bool readSettings(IBStream* stream, Settings& state) {
         return false;
     IBStreamer reader(stream, kLittleEndian);
     int32 v;
-    if (!reader.readInt32(v) || (v != version && (classCode || v != 1)))
+    if (!reader.readInt32(v) || (v != version && v != originalVersion && (classCode || v != 1)))
         return false;
     state = defaults;
     if (v == 1) {
@@ -38,7 +38,7 @@ static bool readSettings(IBStream* stream, Settings& state) {
         state[outputLevel] = .25;
     }
     for (auto id : writable) {
-        if (v == 1 && id >= drive)
+        if ((v == 1 && id >= drive) || (v == originalVersion && id > synchronization))
             break;
         double s;
         if (!reader.readDouble(s) || !std::isfinite(s) || s < 0 || s > 1)
@@ -84,7 +84,7 @@ public:
         parameters.addParameter(activity);
 #ifdef OA_CLASSIC
         for (size_t i = 0; i < knobCount; ++i) {
-            const ParamID id = drive + i;
+            const ParamID id = knobId(i);
             const auto& spec = knobs[i];
             if (spec.steps[0]) {
                 auto* choices = new StringListParameter(spec.label, id, nullptr,
@@ -97,7 +97,7 @@ public:
             } else {
                 // Normalized range only. Physical scales differ across titles.
                 auto* knob = new RangeParameter(spec.label, id, STR16("%"),
-                                                knobPercent(0.), 100, knobPercent(defaults[id]));
+                                                knobPercent(i, 0.), 100, knobPercent(i, defaults[id]));
                 knob->setPrecision(3);
                 parameters.addParameter(knob);
             }
@@ -153,7 +153,7 @@ public:
     }
 #endif
     tresult PLUGIN_API getParamStringByValue(ParamID id, ParamValue x, String128 text) override {
-        if (id >= drive && id <= ratio && std::isfinite(x))
+        if (isKnob(id) && std::isfinite(x))
             x = normalized(id, x);
         if (!classCode && (id == drive || id == outputLevel) && x == 0. && text) {
             UString(text, 128).fromAscii("-Inf");
@@ -168,7 +168,7 @@ public:
             return kResultOk;
         }
         auto result = EditController::getParamValueByString(id, text, x);
-        if (classCode && result == kResultOk && id >= drive && id < drive + knobCount) {
+        if (classCode && result == kResultOk && isKnob(id)) {
             if (!std::isfinite(x))
                 return kResultFalse;
             x = normalized(id, x);
@@ -205,7 +205,7 @@ class Processor final : public AudioEffect, public IPrefetchableSupport {
     Insert insert;
     Levels levels; // Only the processing thread updates the derived gains.
     std::atomic<bool> restore{false};
-    std::array<std::atomic<double>, reduction> settings{};
+    std::array<std::atomic<double>, defaults.size()> settings{};
     static_assert(std::atomic<double>::is_always_lock_free);
     bool started = false;
     bool offline = false, rendering = false;
@@ -225,8 +225,8 @@ class Processor final : public AudioEffect, public IPrefetchableSupport {
             levels.receive = float(std::pow(10., (48 * x - 36) / 20));
         else if (id == sendTrim)
             levels.send = float(std::pow(10., (48 * x - 48) / 20));
-        else if (id >= drive && id <= ratio) {
-            auto k = id - drive;
+        else if (isKnob(id)) {
+            auto k = knobIndex(id);
             insert.setKnob(k, uint32_t(std::lround(x * maxima[k])));
         }
     }
@@ -334,11 +334,11 @@ public:
         if (restore.exchange(false, std::memory_order_acquire))
             for (auto id : writable)
                 setLevel(id, settings[id].load(std::memory_order_relaxed));
-        std::array<Events, reduction> changes{};
+        std::array<Events, defaults.size()> changes{};
         auto* params = data.inputParameterChanges;
         for (int32 i = 0; params && i < params->getParameterCount(); ++i) {
             auto* queue = params->getParameterData(i);
-            if (queue && queue->getParameterId() < drive + knobCount && queue->getParameterId() != status) {
+            if (queue && (queue->getParameterId() < status || isKnob(queue->getParameterId()))) {
                 auto& e = changes[queue->getParameterId()];
                 e.queue = queue;
                 e.advance();

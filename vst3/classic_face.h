@@ -11,8 +11,10 @@
 
 namespace oa::classicface {
 
-constexpr double pitch = 780. / knobCount;
-constexpr double center(size_t i) { return 20 + (i + .5) * pitch; }
+constexpr size_t columns = knobCount < 5 ? knobCount : 5;
+constexpr size_t pages = (knobCount + columns - 1) / columns;
+constexpr double pitch = 780. / columns;
+constexpr double center(size_t i) { return 20 + (i % columns + .5) * pitch; }
 constexpr int axis = 164, halfWidth = 64;
 constexpr double pi = 3.141592653589793;
 constexpr unsigned paper = 0xf1efe7, steel = 0xb5bfc4, ink = 0x101518;
@@ -114,7 +116,7 @@ inline void dial(cairo_t* c, size_t i, double value, bool active) {
     cairo_restore(c);
 
     char percent[16];
-    std::snprintf(percent, sizeof(percent), "%.1f%%", knobPercent(value));
+    std::snprintf(percent, sizeof(percent), "%.1f%%", knobPercent(i, value));
     caption(c, center(i), 249, percent, 17, highlight);
 }
 
@@ -158,9 +160,9 @@ inline void selector(cairo_t* c, size_t i, double value) {
     }
 }
 
-inline int hit(int x, int y, const double* values, float& step) {
+inline int hit(int x, int y, const double* values, float& step, size_t page = 0) {
     step = -1;
-    for (size_t i = 0; i < knobCount; ++i) {
+    for (size_t i = page * columns; i < std::min(knobCount, (page + 1) * columns); ++i) {
         const double dx = x - center(i);
         const int dy = y - axis;
         if (!knobs[i].steps[0]) {
@@ -188,7 +190,7 @@ inline int hit(int x, int y, const double* values, float& step) {
     return -1;
 }
 
-inline void draw(cairo_t* c, const double* values, int active) {
+inline void draw(cairo_t* c, const double* values, int active, size_t page = 0) {
     cairo_save(c);
     gradient(c, 0, 280, 0x384146, 0x20262b);
     cairo_rectangle(c, 0, 0, 820, 280);
@@ -211,7 +213,7 @@ inline void draw(cairo_t* c, const double* values, int active) {
     caption(c, 734, 41, compiledTitle.stereo ? (equalizer ? "EQ  ·  STEREO" : "REVERB  ·  STEREO") :
             reverb ? "REVERB  ·  MONO" : equalizer ? "EQ  ·  MONO" : "DYNAMICS  ·  MONO",
             11, steel);
-    for (size_t i = 0; i < knobCount; ++i) {
+    for (size_t i = page * columns; i < std::min(knobCount, (page + 1) * columns); ++i) {
         const bool editing = int(i) == active;
         caption(c, center(i), 85, legend(knobs[i].label).c_str(), 16, editing ? accent : paper);
         if (knobs[i].steps[0])

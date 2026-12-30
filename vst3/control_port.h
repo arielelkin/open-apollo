@@ -29,7 +29,7 @@ class ControlPort {
         Ticket ticket;
         uint32_t synced, needle;
     };
-    static_assert(sizeof(Request) == 36 && sizeof(Reply) == 20);
+    static_assert(sizeof(Request) == 16 + sizeof(Positions) && sizeof(Reply) == 20);
     Ticket sent{};
     bool waiting = false;
     unsigned meterPeriods = 0, pendingPeriods = 0;
@@ -93,7 +93,7 @@ public:
                 return false;
         // The original 1176 wire format omits the class prefix.
         const auto skip = req.code ? 0u : sizeof(req.code);
-        const auto length = sizeof(req) - skip;
+        const auto length = offsetof(Request, targets) + title->wireCount() * sizeof(uint32_t) - skip;
         auto n = send(fd, reinterpret_cast<const char*>(&req) + skip, length, MSG_DONTWAIT | MSG_NOSIGNAL);
         if (n < 0 && (errno == EAGAIN || errno == EINTR))
             return true;

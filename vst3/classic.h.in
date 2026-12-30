@@ -9,8 +9,8 @@ constexpr char effectCategory[] = "@category@";
 constexpr bool reverb = @reverb@;
 constexpr bool stereoBus = @stereo@;
 // Gain position on the two sides of the centre detent. The dB taper is nonlinear.
-constexpr double knobPercent(double normalized) {
-    return @bipolar@ ? (normalized - 0.5) * 200. : normalized * 100.;
+constexpr double knobPercent(size_t index, double normalized) {
+    return @bipolar@ && index < 4 ? (normalized - 0.5) * 200. : normalized * 100.;
 }
 constexpr Positions strides{@strides@};
 constexpr Positions maxima{@maximums@};

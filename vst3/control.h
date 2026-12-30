@@ -10,7 +10,7 @@ namespace oa {
 
 // Shared controls in wire order, in the original control's normalized units.
 // The DAW can request positions only. It never sees a lease or DSP words.
-using Positions = std::array<uint32_t, 5>;
+using Positions = std::array<uint32_t, 64>;
 #ifdef OA_CLASSIC
 #include "classic.h"
 #else
@@ -35,6 +35,14 @@ struct Title {
     bool spring;
     Positions limits, steps, preset;
     bool stereo = false;
+
+    // Short classes keep the five original wire positions including zero padding.
+    constexpr size_t wireCount() const {
+        size_t n = 5;
+        while (n < limits.size() && limits[n])
+            ++n;
+        return n;
+    }
 
     constexpr bool stereoInsert() const { return stereo && !spring; }
 

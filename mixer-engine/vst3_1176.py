@@ -92,7 +92,7 @@ def published_session(runtime, session, peer_uid, *, key='1176'):
 
 
 class ControlPort:
-    """Five requested positions in, one confirmed change at most per turn."""
+    """Validated positions in, one confirmed change at most per turn."""
 
     def __init__(self, sock, controls, *, code=0):
         if sock.family != socket.AF_UNIX or sock.type != socket.SOCK_SEQPACKET:
@@ -101,6 +101,12 @@ class ControlPort:
         self.controls = controls
         self._code = code
         self._request = _NAMED_REQUEST if code else _REQUEST
+        if code:
+            width = len(controls.values)
+            if width > 64:
+                raise ValueError("unsupported insert position count")
+            if width > 5:
+                self._request = struct.Struct(f"={4 + width}I")
         self._meter_due = 0
         self._stream = None
         self._needle = NO_NEEDLE
@@ -123,7 +129,7 @@ class ControlPort:
         ticket = fields[:3]
         if not all(ticket):
             raise ValueError('inactive 1176 control ticket')
-        # Virtual1176 validates all five targets before the first I/O.
+        # The owner validates all targets before the first I/O.
         # Bound the *whole* sequence, not each read and write separately.
         # Leave the final one-second ioctl and a scheduling margin inside
         # the PCM peer's two-second limit.
