@@ -50,6 +50,26 @@ def digest(chain):
     return hashlib.sha256(repr((sorted(chain.arguments.items()), chain.observations)).encode()).hexdigest()[:16]
 
 
+@pytest.mark.parametrize('pre', [False, True])
+def test_compact_startup_skips_only_equal_observations(providers, pre):
+    pair = providers(2, 14)
+
+    def build(compact):
+        return ncc.compose(pair, channels=(14,), record_pre_effects=pre, compact_startup=compact)
+
+    original, short = build(False), build(True)
+    assert len(short.arguments['commands']) < len(original.arguments['commands'])
+    assert ncc._shadow(short.arguments['commands']) == ncc._shadow(original.arguments['commands'])
+    assert short.observations == original.observations
+    assert short.taps == original.taps
+    # Even a single changed word must restore the whole saved group.
+    pair[1].observations = lambda: ((10, 5, (7, 17)),)
+    edited, compact = build(False), build(True)
+    assert ncc._shadow(compact.arguments['commands']) == ncc._shadow(edited.arguments['commands'])
+    assert ncc._shadow(edited.arguments['commands']) != ncc._shadow(original.arguments['commands'])
+    assert len(short.arguments['commands']) < len(compact.arguments['commands']) < len(edited.arguments['commands'])
+
+
 # Today's recipe (UAD REC), recorded before the record tap became a parameter.
 GOLDEN = ['3d7bf4ffe95125e5', '0c49ecbcc64d7234', 'cd48208029ab71d1', '448561a19991857b',
           '0c49ecbcc64d7234', '4e6e5af21882912d', 'ab79678d05b363e1', 'f6a146fac3bb922f']

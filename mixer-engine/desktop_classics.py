@@ -47,7 +47,17 @@ PROFILES = {
     "eqp": Profile(10, 2067,
                    "8e4306269eeda9c1c50a93bc07a8d816a884c0ef1db4b84d928119af57e79f9c",
                    "2c678a4717a34e61297f31d469cad5dd64b9e0a3a249f7b75b845b26531eced7"),
+    "neve88legacy": Profile(15, 2080,
+                            "46adf085c9c84b5de89a532bd5cc1313940352bc9f7c17c162153ecb637bfe93",
+                            "0c4daa2e7530bf54637a631206f973b8d351627d08d769daea85ae76ac8a8057"),
+    "neve88": Profile(16, 2190,
+                      "698e9ecc48ae38d252e84c8eb5b64f4d2242c75204098642b13350be1f37ac08",
+                      "c6ada6f4cd800654e68857f97cfedd27ecf036ac9749f77b242bb75f0b96b6af"),
 }
+
+# Live-only recipes for the four-lane transport. Never accept these as a
+# fixed cold-session insert on older installations.
+LIVE_ONLY = frozenset(("neve88legacy", "neve88"))
 
 
 def startup(key, data):
@@ -72,6 +82,8 @@ def load_table(key, calls, bank):
         from bx20_table import load_table
     elif key == "eqp":
         from eqp_table import load_table
+    elif key in LIVE_ONLY:
+        from neve_table import load_table
     elif key in ("1176se", "reva", "ae"):
         from fet_table import load_table
     else:

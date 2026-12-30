@@ -7,6 +7,7 @@ Desktop staging requires a separately pinned startup and control bank.
 Every actual CREATE needs fresh authorization for the selected title on the device.
 """
 import argparse
+from functools import partial
 import hashlib
 import json
 import os
@@ -25,6 +26,8 @@ import native_carrier as carrier
 # Original Windows inputs for UAD 12.0.0.602. Family IDs do not identify
 # individual variants. The class contract supplies title, ID and controls.
 DLLS = {
+    "neve88legacy": "9c5a906846b0e41bf8e28ad300d9672ff39cdd479b7a6a084fb919bb9f90f224",
+    "neve88": "bfb4373da20b3cb4aa34338c504088c9728ad3d9fafcf39cdbe0c50db0221db9",
     "eqp": "66f80bb7a4bbd6a5e0aab3b746b68db69c69503f96b4dbeebaf8af3f973d2cb9",
     "la2a": "7de7eceb327910d303a7e96ae5516a6f711a307c92334d8efc8980524a5b5418",
     "gray": "c9882026773cce3fe7955024cf09a8120430ba5cd277919f9b6ef5bffa6809a3",
@@ -57,6 +60,10 @@ class Rehearsal(TwinMonoInsert):
         super().__init__(publisher, driver, provider, render_id=render_id, **kwargs)
         if render_id == 2181:
             self.compensation_setting = "Long"
+        elif render_id == 2190:
+            # Keep the 88RS initializer, tap and active geometry intact.
+            # Its repeated factory observations alone take 568 words.
+            self.composer = partial(self.composer, compact_startup=True)
 
 
 def checked_entry(manifest, key, spec):

@@ -119,7 +119,9 @@ def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False, pair=None):
         profile = d.paired_profile(key).PROFILES[pair]
     else:
         profile = profiles.PROFILES[key]
-    live_ops = 15 if pair is not None else 12
+        if key in profiles.LIVE_ONLY:
+            options.update(capacity=4, peers=lambda: (0, 0))
+    live_ops = 15 if pair is not None or key in profiles.LIVE_ONLY else 12
     monkeypatch.setattr(d, "ControlPort", ControlPort)
     rig.driver.service.side_effect = memory.service
 
@@ -162,10 +164,14 @@ def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False, pair=None):
             # A combined automation target takes three confirmed setter calls.
             values[1:3] = [1, 16384]
             edits = 3
+        if key in profiles.LIVE_ONLY:
+            values[4] = 1  # Enable EQ as well as changing LF gain.
+            edits = 2
         for ordinal in range(edits):
             reached = ordinal == edits - 1
             client.send(struct.pack("=9I", profile.code, 1, 1, 2, *values))
-            assert host.service() == ((1, 1, 2), ordinal, reached, None)
+            changed = 4 if key in profiles.LIVE_ONLY and ordinal == 1 else ordinal
+            assert host.service() == ((1, 1, 2), changed, reached, None)
             assert struct.unpack("=5I", client.recv(21))[:4] == (1, 1, 2, reached)
         assert host._controls.values == tuple(values)
         assert host.tx == rig.driver.service.call_count + 4 + host.uploads
@@ -196,7 +202,7 @@ def test_collection_family_does_not_select_an_arbitrary_member(rig, monkeypatch)
 
 
 @pytest.mark.skipif("OA_TEST_CLASSICS" not in os.environ, reason="optional local mapper data")
-@pytest.mark.parametrize("key", profiles.PROFILES)
+@pytest.mark.parametrize("key", sorted(profiles.PROFILES.keys() - profiles.LIVE_ONLY))
 @pytest.mark.parametrize("streaming", [False, True])
 def test_generated_named_lease(key, rig, monkeypatch, tmp_path, streaming):
     origin = Path(os.environ["OA_TEST_CLASSICS"]) / key
@@ -205,6 +211,26 @@ def test_generated_named_lease(key, rig, monkeypatch, tmp_path, streaming):
     for name in profiles.files(key, (origin / "startup.json").read_bytes()):
         (stage / name).write_bytes((origin / name).read_bytes())
     _named_lease(rig, monkeypatch, key, d.load_bundle(stage, key=key), streaming=streaming)
+
+
+@pytest.mark.parametrize("key", sorted(profiles.LIVE_ONLY))
+def test_88rs_requires_live_four_lane_owner(key, rig):
+    for streaming, capacity in ((False, 1), (True, 1), (True, 2)):
+        with pytest.raises(ValueError, match="live four-lane"):
+            d.Host(42, d.Bundle(b"", b"", b"", {}, key), streaming=streaming,
+                   peers=(lambda: (0, 0)) if capacity > 1 else None, capacity=capacity)
+    rig.driver.create.assert_not_called()
+
+
+@pytest.mark.skipif("OA_TEST_NEVE" not in os.environ, reason="optional local 88RS profiles")
+@pytest.mark.parametrize("key", sorted(profiles.LIVE_ONLY))
+def test_88rs_lease(key, rig, monkeypatch, tmp_path):
+    folder = Path(os.environ["OA_TEST_NEVE"]) / key
+    stage = tmp_path / key
+    stage.mkdir()
+    for name in profiles.files(key, (folder / "startup.json").read_bytes()):
+        (stage / name).write_bytes((folder / name).read_bytes())
+    _named_lease(rig, monkeypatch, key, d.load_bundle(stage, key=key), streaming=True)
 
 
 @pytest.mark.parametrize("lane, capacity", [(0, 1), (0, 2), (1, 4), (3, 4)])

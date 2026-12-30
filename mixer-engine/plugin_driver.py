@@ -2,7 +2,7 @@
 
 No plugin recipes, routing recovery, publication or device discovery live here.
 Call invalidate before the fd is closed, replaced or its device session changes.
-Any ioctl failure invalidates this client: the owner must reconcile/close the fd,
+An uncertain ioctl failure invalidates this client: the owner must reconcile/close the fd,
 not retry an operation whose hardware outcome may be unknown.
 """
 
@@ -288,9 +288,11 @@ class PluginDriver:
                 raise OSError(errno.EPROTO, 'unconfirmed Unison journal provenance')
             return UnisonReceipt(reply[17], reply[18])
 
-    def service(self, instance, *, writes=(), read=None):
-        """Write then optionally read (private row, word offset, count)."""
+    def service(self, instance, *, writes=(), read=None, live_input=False):
+        """Only explicit input-only writes can receive a proven pre-send conflict."""
         words = _words(writes)
+        if type(live_input) is not bool or (live_input and (not len(words) or read is not None)):
+            raise ValueError('expected a standalone live input write')
         fields = _request(3)
         _commands(fields, words)
         count = 0
@@ -312,7 +314,8 @@ class PluginDriver:
         with self._lock:
             self._check(instance)
             fields[3], fields[10] = instance.handle, instance.epoch
-            self._call(fields, READ_REFUSALS if not len(words) else ())
+            refusals = READ_REFUSALS if not len(words) else ()
+            self._call(fields, (errno.EADDRINUSE,) if live_input else refusals)
             return tuple(values)
 
     def destroy(self, instance, *, live_input=False):

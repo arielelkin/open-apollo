@@ -318,3 +318,77 @@ def test_all_corners_and_build_identity():
     controls = SimpleNamespace(_slot=slot, _tx=SimpleNamespace(backend=backend))
     with pytest.raises(ValueError):
         t.build_table(controls, transcript)
+
+
+def input_controller(blob):
+    from legacy_1176 import Input1176
+
+    table = t.load_input_table(*blob)
+    driver = ActiveLease(table.words)
+    driver.memory[10, 45] = driver.memory.pop((6, 45))
+    spec = {'effectName': EFFECT, 'meterSources': {'meter0': {
+        'vendorSpecificFloat': 45, 'calibration': [[0., .1], [1., .9]]}}}
+    return driver, table, Input1176(driver.service, driver.lease, table, spec)
+
+
+def test_input_factory_read_only_then_output_first(blob):
+    driver, table, live = input_controller(blob)
+    assert live.values == t.INPUT_INITIAL == (16384, 20480, 16384, 21823, 0)
+    assert table.words[161] == table.words[177] == 16
+    assert {r for r, _, _ in table.observations} == {10, 13, 14, 15}
+    assert (driver.reads, driver.writes) == (0, 0)
+    live.verify()
+    assert live.service(t.INPUT_INITIAL) == (None, True)
+    assert (driver.reads, driver.writes) == (13, 0)
+    assert live.meter() == pytest.approx((.75, .7))
+    virtual = t.load_table(*blob)
+    desired = (16320, 20416, 16448, 21760, 1)
+    for k, counter in zip((1, 2, 3, 4, 0), (17, 20, 23, 26, 29)):
+        assert live.service(desired) == (k, k == 0)
+        expected = list(virtual._batch(live.values, counter))
+        for j in t._headers(virtual.words)[1::3]:
+            expected[j] += 4 << 24
+        assert table.words == tuple(expected)
+        assert table.observations == tuple((r + 4, o, w) for r, o, w in virtual._observe(expected))
+    assert (driver.reads, driver.writes) == (14 + 5 * 26, 5)
+    assert live.meter() == pytest.approx((.75, .7))
+
+
+@pytest.mark.parametrize('bad_read,writes', [(13, 0), (26, 0), (39, 1)])
+def test_input_read_error_retires_lease(blob, bad_read, writes):
+    driver, table, live = input_controller(blob)
+    driver.damage_at = bad_read
+    with pytest.raises((ValueError, RuntimeError)):
+        live.verify()
+        live.service((*t.INPUT_INITIAL[:4], 1))
+    with pytest.raises(RuntimeError, match='retired'):
+        live.meter()
+    assert driver.writes == writes and table.values == t.INPUT_INITIAL
+
+
+def test_input_rejects_virtual_or_pending_table(blob):
+    from legacy_1176 import Input1176
+
+    driver, table, _ = input_controller(blob)
+    table.plan((*t.INPUT_INITIAL[:4], 1))
+    for wrong in (t.load_table(*blob), table):
+        with pytest.raises(ValueError, match='factory'):
+            Input1176(driver.service, driver.lease, wrong, {})
+    assert driver.writes == driver.reads == 0
+
+
+def test_input_pins_layout_even_if_digest_recomputed(blob):
+    data, pin = blob
+    with pytest.raises(ValueError):
+        t.load_input_table(data[:-1] + bytes([data[-1] ^ 1]), pin)
+    # Reordering entire spans preserves coverage. It must still be rejected.
+    p = len(t._MAGIC)
+    bad = data[:p] + data[p + 3:p + 6] + data[p:p + 3] + data[p + 6:]
+    with pytest.raises(ValueError, match='coverage'):
+        t.load_input_table(bad, hashlib.sha256(bad).hexdigest())
+    # Exchange two complete writes in every template, preserving destinations.
+    raw = bytearray(data)
+    for p in range(len(data) - 5 * 513 * t._BATCH.size, len(data), t._BATCH.size):
+        raw[p:p + 32] = raw[p + 16:p + 32] + raw[p:p + 16]
+    with pytest.raises(ValueError, match='layout'):
+        t.load_input_table(bytes(raw), hashlib.sha256(raw).hexdigest())

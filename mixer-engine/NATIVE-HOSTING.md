@@ -364,6 +364,7 @@ case "$key" in
   1176se|reva|ae|reve) compiler=compile_fet ;;
   bx20) compiler=compile_bx20 ;;
   eqp) compiler=compile_eqp ;;
+  neve88|neve88legacy) compiler=compile_neve ;;
 esac
 python3 -B "mixer-engine/tools/$compiler.py" "${inputs[@]}" --plan "$WORK/$key"
 )
@@ -392,6 +393,47 @@ desktop audio and wet response remain untested on hardware.
 
 Follow the [additional VST3 staging instructions](../vst3/README.md#additional-mono-inserts)
 to build the matching desktop worker and DAW module.
+
+### Neve 88RS on a Twin input
+
+The 88RS Legacy (`neve88legacy`, 2080) and 88RS (`neve88`, 2190) are
+separately licensed mono effects. Each uses the four-lane live host.
+The [mono build](#building-additional-mono-profiles-offline) above is
+sufficient for a DAW insert. Both editions expose the four EQ gains
+and EQ In/Out. The factory band frequencies are 147 Hz, 691 Hz,
+2.90 kHz and 6.98 kHz. EQ loads **Out**.
+
+For [Console input inserts](../driver/twin-service/README.md#console-input-inserts),
+use the same private `INPUTS` directory that contains the 1176LN Legacy
+`rec` and `mon` folders. Inside the subshell above, immediately after
+the control compiler, run the following for each selected 88RS key.
+
+```bash
+mkdir -p "$INPUTS"
+for mode in rec mon; do
+  python3 -B mixer-engine/tools/build_input_1176.py --key "$key" \
+    --bundle "$bundle" --module-store "$WORK/plugins" --dsp "$WORK/firmware/dsp" \
+    --virtual "$WORK/$key" --mode "$mode" --out "$INPUTS/$key-$mode"
+done
+```
+
+The input and Virtual instances use different DSP addresses. The input
+adapter checks the relocated startup and reuses the same control bank.
+For 2190 the composer skips a duplicate restore only if every target
+word already holds its expected value. This fits the startup into the
+existing command limit. The effect's 55 samples and the remaining 145
+samples of record delay add up to the strip's 200 samples in REC.
+The owner also checks the EQ switch directly after a change.
+
+For independent offline verification, use a private directory with
+`profiles/$key` for the mono builds, `inputs/$key-$mode` for the input
+builds and a sibling `captures` directory. Pass
+`--sdk "$WIN/Windows/System32/UAD2SDK.dll" --capture "$captures/$key-$mode.jsonl"`
+to the input builder for both modes and both editions, with `captures`
+set to that directory. Set `OA_TEST_NEVE` to the absolute `profiles`
+path and run `python3 -m pytest mixer-engine/tests/test_neve_table.py`.
+It checks the private control examples and both physical address
+layouts against the mapper. The check does not access the device.
 
 ### Rehearsing a paired BX 20 offline
 

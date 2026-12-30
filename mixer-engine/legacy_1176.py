@@ -134,6 +134,10 @@ class Legacy1176:
         return _needle(self._curve, self.meter_raw())
 
 
+class InputWriteDeclined(Exception):
+    """The owner confirmed a physical input WRITE was never submitted."""
+
+
 class VirtualControls:
     """Consume compiled transactions on the owner thread of one active mono lease.
 
@@ -181,8 +185,13 @@ class VirtualControls:
     def _apply(self, edit, deadline):
         if self._readback(edit.before, deadline) != edit.before:
             raise RuntimeError('Virtual 1 prior coefficients differ')
-        self._io(deadline, writes=edit.words)
+        try:
+            self._io(deadline, writes=edit.words)
+        except InputWriteDeclined:
+            self._table.cancel_unpublished(edit)
+            return False
         self._table.commit(edit, self._readback(edit.after, deadline))
+        return True
 
     def calibration(self, *, wet, deadline):
         """Only for an effect with a separate dry delay-measurement preset."""
@@ -207,7 +216,9 @@ class VirtualControls:
         values = list(self.values)
         values[k] = target[k]
         self._retired = True
-        self._apply(self._table.plan(tuple(values)), deadline)
+        if not self._apply(self._table.plan(tuple(values)), deadline):
+            self._retired = False
+            return None, False
         self._next = (k + 1) % len(target)
         self._retired = False
         return k, self.values == target
@@ -215,13 +226,11 @@ class VirtualControls:
     meter = None
 
 
-class Virtual1176(VirtualControls):
-    """The driven 1176LN preset has its own GR observation and output-first edit order."""
+class _LegacyControls(VirtualControls):
+    """The Legacy panel uses output-first edits and a separate GR read."""
 
-    def __init__(self, driver, instance, table, spec, *, seed, observations):
-        if table.words != tuple(seed) or table.observations != tuple(observations):
-            raise ValueError('Legacy controls do not match the loaded preset')
-        super().__init__(driver.service, instance, table, first=1)
+    def __init__(self, service, instance, table, spec):
+        super().__init__(service, instance, table, first=1)
         self._curve = _curve(spec)
 
     def meter(self, *, deadline=None):
@@ -229,7 +238,31 @@ class Virtual1176(VirtualControls):
         if self._retired:
             raise RuntimeError('retired 1176LN Legacy controls')
         self._retired = True
-        word, = self._io(deadline, read=(6, _METER, 1))
+        word, = self._io(deadline, read=(self._meter_row, _METER, 1))
         value, = struct.unpack('<f', struct.pack('<I', word))
         self._retired = False
         return (value, _needle(self._curve, value)) if math.isfinite(value) else (None, None)
+
+
+class Virtual1176(_LegacyControls):
+    """The driven 1176LN preset has its own GR observation and output-first edit order."""
+
+    _meter_row = 6
+
+    def __init__(self, driver, instance, table, spec, *, seed, observations):
+        if table.words != tuple(seed) or table.observations != tuple(observations):
+            raise ValueError('Legacy controls do not match the loaded preset')
+        super().__init__(driver.service, instance, table, spec)
+
+
+class Input1176(_LegacyControls):
+    """The owner admits a pinned REC or MON CREATE, then calls verify()."""
+
+    _meter_row = 10
+
+    def __init__(self, service, instance, table, spec):
+        from legacy_1176_table import is_factory_input
+
+        if not is_factory_input(table):
+            raise ValueError('expected factory input Legacy table')
+        super().__init__(service, instance, table, spec)

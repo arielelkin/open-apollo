@@ -99,6 +99,7 @@ class TwinMonoInsert(_VerifiedInsert):
 
     mono_only = True
     virtual_effects = VIRTUAL_EFFECTS
+    console_effects = (LEGACY_1176LN,)
 
     def __init__(self, publisher, driver, provider, *, render_id, session_valid,
                  record=False, virtual=False, console_input=None):
@@ -109,7 +110,7 @@ class TwinMonoInsert(_VerifiedInsert):
         self.console_input = console_input
         if console_input is not None:
             if (type(console_input) is not int or console_input not in (0, 1)
-                    or virtual or render_id != LEGACY_1176LN):
+                    or virtual or render_id not in self.console_effects):
                 raise ValueError('expected 1176LN Legacy on mono input 1 or 2')
             self.input = f'/devices/0/inputs/{console_input}'
             self.slot = self.input + '/effects/0'

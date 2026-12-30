@@ -221,3 +221,27 @@ def test_only_opted_in_input_conflict_retains_exact_lease(live, error):
         with pytest.raises(OSError) as exc:
             client.destroy(instance)
         assert exc.value.errno == errno.ESTALE and len(ioctl.calls) == 2
+
+
+@pytest.mark.parametrize("live,error", [(False, errno.EADDRINUSE), (True, errno.EADDRINUSE),
+                                        (True, errno.EBUSY), (True, errno.ESTALE)])
+def test_only_unpublished_input_write_can_keep_lease(live, error):
+    ioctl = Ioctl()
+    client = PluginDriver(19, ioctl=ioctl)
+    instance = create(client)
+    words = (0x00140004, 0, 0, 42)
+    for writes in ((), words):
+        with pytest.raises(ValueError):
+            client.service(instance, writes=writes, read=(0, 0, 1), live_input=True)
+    ioctl.fail = OSError(error, "SERVICE")
+    with pytest.raises(OSError) as exc:
+        client.service(instance, writes=words, live_input=live)
+    assert exc.value.errno == error and len(ioctl.calls) == 2
+    ioctl.fail = None
+    if live and error == errno.EADDRINUSE:
+        assert client.service(instance, read=(0, 0, 1)) == (0x12340000,)
+        client.destroy(instance)
+    else:
+        with pytest.raises(OSError) as exc:
+            client.service(instance, read=(0, 0, 1))
+        assert exc.value.errno == errno.ESTALE and len(ioctl.calls) == 2

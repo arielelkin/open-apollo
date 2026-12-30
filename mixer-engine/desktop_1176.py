@@ -11,7 +11,7 @@ import threading
 import time
 
 import hardware
-from legacy_1176 import Virtual1176, VirtualControls
+from legacy_1176 import InputWriteDeclined, Virtual1176, VirtualControls
 from legacy_1176_table import load_table
 from plugin_driver import PluginDriver
 import plugin_license
@@ -25,8 +25,13 @@ MODULES = (
     "9f6c7d7f5628aae490494c8ca60896dbc8f1eb911418150bc1c2237413f5e6a6",
     "ed3228beb03982495f11d75069bce767a17e710a4e5e9319e09899eb584f22d9",
 )
-INPUT_CODES = {"1176-rec": 13, "1176-mon": 14}
+INPUT_CODES = {"1176-rec": 13, "1176-mon": 14, "neve88legacy-rec": 17,
+               "neve88legacy-mon": 18, "neve88-rec": 19, "neve88-mon": 20}
 INPUT_STARTUPS = {
+    "neve88legacy-rec": "bd91a4b3abb2e1ca21ab9d7328941db41e634c2d5959fbb0ec433cea2538f776",
+    "neve88legacy-mon": "c676a355e32a0ef3a55087d40203a0edd927c27b88c187b68b679ec847a5ac6b",
+    "neve88-rec": "1f643e2231d62530b34b185e198b3db3048cdc3729f9a92527388b5d4eb06e26",
+    "neve88-mon": "69df24a8653a72b0bb3ba096624a4e6aa95a05ccbe6ac2198190e452cb8818b6",
     "1176-rec": "58bf1794d9a64bc7e6536c1184008f40fde0fd6427b8a2a63093444b913fcefd",
     "1176-mon": "e26d1483036d9e7c48aacf01717284b3d54686bd952c3f9e02f50de065d7afc5",
 }
@@ -62,6 +67,16 @@ def paired_profile(key):
     return import_module(PAIRED_MODULES[key])
 
 
+def input_files(key, data):
+    """Only the physical startup and its additional modules belong in this directory."""
+    if key not in INPUT_CODES or hashlib.sha256(data).hexdigest() != INPUT_STARTUPS[key]:
+        raise ValueError("unsupported physical input startup")
+    resources = json.loads(data)[0][1]["resources"][5:]
+    if key.startswith("1176-") and tuple(resources) != tuple(MODULES):
+        raise ValueError("unexpected physical 1176 modules")
+    return {"startup.json": INPUT_STARTUPS[key], **{sha + ".bill": sha for sha in resources}}
+
+
 def load_bundle(directory, *, key="1176", pair=None):
     """Read the fixed files from the service's already trusted directory."""
     directory = Path(directory)
@@ -70,7 +85,7 @@ def load_bundle(directory, *, key="1176", pair=None):
     elif pair is not None:
         raise ValueError("unexpected mono pair")
     elif key in INPUT_CODES:
-        pins = {"startup.json": INPUT_STARTUPS[key], **{sha + ".bill": sha for sha in MODULES}}
+        pins = input_files(key, _regular(directory / "startup.json"))
     elif key == "1176":
         pins = FILES
     else:
@@ -84,7 +99,8 @@ def load_bundle(directory, *, key="1176", pair=None):
         if hashlib.sha256(data[name]).hexdigest() != pin:
             raise ValueError(f"unsupported insert data: {name}")
     if key in INPUT_CODES:
-        return Bundle(data["startup.json"], b"", b"", {sha: data[sha + ".bill"] for sha in MODULES}, key)
+        return Bundle(data["startup.json"], b"", b"",
+                      {name[:-5]: raw for name, raw in data.items() if name.endswith(".bill")}, key)
     if key != "1176":
         return Bundle(data["startup.json"], data["controls.bin"], b"",
                       {name[:-5]: raw for name, raw in data.items() if name.endswith(".bill")}, key)
@@ -110,7 +126,7 @@ class Host:
     refusal. Exceptions end the session. Invalidate before closing the fd.
     """
 
-    def __init__(self, fd, bundle, *, streaming=False, lane=0, peers=None, capacity=1):
+    def __init__(self, fd, bundle, *, streaming=False, lane=0, peers=None, capacity=1, input_bank=None):
         if (capacity not in (1, 2, 4) or lane not in range(capacity)
                 or (capacity > 1) != (peers is not None) or (peers is not None and not streaming)):
             raise ValueError("invalid desktop lane")
@@ -130,6 +146,9 @@ class Host:
         self.key = bundle.key
         self.paired = self.key in PAIRED_MODULES
         self.physical = self.key in INPUT_CODES
+        self._editable = input_bank is not None
+        if self._editable and not self.physical:
+            raise ValueError("input bank requires a physical insert")
         self.label = f"{'Input' if self.physical else 'Virtual'} {lane + 1}"
         self.code, self.render_id = 0, 2054
         if self.key == "1176":
@@ -142,17 +161,20 @@ class Host:
                 if (capacity != 4 or type(lane) is not int or lane not in (0, 1)
                         or streaming is not True or not callable(peers)):
                     raise ValueError("input insert requires physical input 1 or 2 on four-lane transport")
-                if (hashlib.sha256(bundle.startup).hexdigest() != INPUT_STARTUPS[self.key]
-                        or bundle.table or bundle.spec or set(bundle.modules) != set(MODULES)):
+                input_files(self.key, bundle.startup)
+                if bundle.table or bundle.spec:
                     raise ValueError("unexpected physical input bundle")
                 self._calls = json.loads(bundle.startup)
                 self.code = INPUT_CODES[self.key]
+                self._input_bank(bundle, input_bank)
             else:
                 if self.paired:
                     if capacity != 4 or lane not in (0, 2):
                         raise ValueError("paired insert requires aligned four-lane transport")
                     catalog, index = paired_profile(self.key), lane // 2
                 else:
+                    if self.key in desktop_classics.LIVE_ONLY and (capacity != 4 or streaming is not True):
+                        raise ValueError("this insert requires live four-lane transport")
                     catalog, index = desktop_classics, self.key
                 profile = catalog.PROFILES[index]
                 self._calls = catalog.startup(index, bundle.startup)
@@ -173,6 +195,35 @@ class Host:
                     or len(recipe["resources"]) != len(bundle.modules) + 5):
                 raise ValueError("unexpected multi-lane recipe")
         self._phase = "new"
+
+    def _input_bank(self, bundle, bank):
+        base, mode = self.key.rsplit("-", 1)
+        if bank is None:
+            if base != "1176":
+                raise ValueError("88RS input requires its matching mono bank")
+            return
+        if bank.key != base or bank.modules != bundle.modules:
+            raise ValueError("physical input and control bank differ")
+        if base == "1176":
+            from legacy_1176_table import load_input_table
+
+            checked("startup.json", bank.startup)
+            self._spec = json.loads(checked(SPEC, bank.spec))
+            self._table = load_input_table(bank.table, FILES["legacy1176.bin"])
+        else:
+            import desktop_classics
+            from neve_table import load_input_table
+
+            profile = desktop_classics.PROFILES[base]
+            self.render_id = profile.render_id
+            source = desktop_classics.startup(base, bank.startup)
+            self._table = load_input_table(bank.table, profile.controls, key=base,
+                                           startup=source, physical=self._calls)
+        self._route = ((0, 7, 2118), (0, 9, self.render_id),
+                       (1, 4, 4 if mode == "mon" else 0), (10, 4, 4 if mode == "rec" else 0))
+        if (self._calls[-8] != ["start"] or self._calls[-1] != ["read", 0, 7, [2118]]
+                or any(["read", r, o, [w]] not in self._calls[-7:] for r, o, w in self._route)):
+            raise ValueError("missing physical input route confirmation")
 
     def _begin(self, *expected):
         if threading.current_thread() is not self._thread or self._phase not in expected:
@@ -225,7 +276,18 @@ class Host:
         """One confirmed transaction. A failed operation never becomes a receipt."""
         if self.physical and "writes" in kwargs:
             raise RuntimeError("physical input controls are unavailable")
-        reply = self._driver.service(instance, **kwargs)
+        return self._service(instance, **kwargs)
+
+    def _service(self, instance, **kwargs):
+        if self._editable and "writes" in kwargs:
+            try:
+                reply = self._driver.service(instance, live_input=True, **kwargs)
+            except OSError as error:
+                if error.errno == errno.EADDRINUSE:
+                    raise InputWriteDeclined from error
+                raise
+        else:
+            reply = self._driver.service(instance, **kwargs)
         if self.code:
             self.tx += 1
             if "writes" in kwargs:
@@ -269,6 +331,10 @@ class Host:
         if self.streaming:
             self._occupancy(True, staged=12)
         phase = "before START"
+        if self._editable:
+            # Keep Direct interlocked until the entire factory bank matches.
+            # The pinned final MIC carrier read completes the four route bits.
+            _, carrier_row, carrier_offset, carrier_words = steps.pop()
         for action, *args in steps:
             if action == "read":
                 row, start, words = args
@@ -307,8 +373,17 @@ class Host:
             else:
                 raise RuntimeError("unexpected startup operation")
         if self.physical:
-            # The input has no control port. Publish only after every running
-            # readback and the final ownership check have succeeded.
+            # No input socket. Verify factory state before admitting an edit.
+            if self._editable:
+                if self.render_id == 2054:
+                    from legacy_1176 import Input1176
+
+                    self._controls = Input1176(self._service, instance, self._table, self._spec)
+                else:
+                    self._controls = VirtualControls(self._service, instance, self._table)
+                self._controls.verify(deadline=time.monotonic() + 1)
+                if self._service(instance, read=(carrier_row, carrier_offset, 1)) != tuple(carrier_words):
+                    raise RuntimeError(f"{self.label} final MIC carrier differs")
             self._occupancy(True)
             self.bound = True
             self._phase = "bound"
@@ -326,6 +401,54 @@ class Host:
         self._occupancy(True)
         self._phase = "started"
         return True
+
+    def input_set(self, ordinal, value):
+        """One UI slot and raw host position. Never retry an uncertain input edit."""
+        if not self._editable or not self.bound:
+            raise RuntimeError("unbound physical input controls")
+        if type(ordinal) is not int or not 0 <= ordinal < 5:
+            raise ValueError("expected physical control slot 0..4")
+        target = list(self._controls.values)
+        target[ordinal] = value
+        target = self._table.quantize(tuple(target))
+        self._begin("bound")
+        self.bound = False
+        deadline = time.monotonic() + 0.85
+        edited, complete = self._controls.service(target, deadline=deadline)
+        if edited is None and not complete:
+            # Only the pre-checks were sent. The owner charges their cost
+            # and declines this request without retrying it.
+            self.bound = True
+            self._phase = "bound"
+            return None
+        if not complete or self._controls.values != target or edited not in (None, ordinal):
+            raise RuntimeError("unexpected physical edit receipt")
+        if edited is not None:
+            # The kernel holds Direct off until all four routing words have
+            # been observed again. Do not publish a partial receipt.
+            for row, offset, expected in self._route:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("stale physical route confirmation")
+                if self._service(self._instance, read=(row, offset, 1)) != (expected,):
+                    raise RuntimeError(f"{self.label} route changed after edit")
+            self.edits += 1
+        self.bound = True
+        self._phase = "bound"
+        return self._controls.values[ordinal]
+
+    def input_meter(self):
+        """Read the calibrated Legacy GR needle as integer travel 0..65536."""
+        if not self._editable or not self.bound or self.render_id != 2054:
+            raise RuntimeError("no bound physical 1176 meter")
+        self._begin("bound")
+        self.bound = False
+        _, travel = self._controls.meter(deadline=time.monotonic() + 0.85)
+        if travel is not None and not 0 <= travel <= 1:
+            raise RuntimeError("invalid physical 1176 meter")
+        self.polls += 1
+        self.bound = True
+        self._phase = "bound"
+        return None if travel is None else round(travel * 65536)
 
     def live(self, control_socket):
         """Bind once to the running duplex transport before advertising the worker."""

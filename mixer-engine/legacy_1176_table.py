@@ -1,8 +1,8 @@
-"""Private offline compilation and bounded playback for one Virtual mono recipe.
+"""Private offline compilation and bounded playback for one mono recipe.
 
 Build on the ordinary user's offline Transcript after the two drive edits.
 Pin the resulting bytes alongside the recipe. A fresh table belongs to one
-admitted 48 kHz Virtual 1 lease. The owner must compare its current batch
+admitted 48 kHz Virtual 1 or physical input lease. The owner must compare its current batch
 and observed spans before use, check every read and retire on uncertainty.
 The owner binds the approved digest to the recipe and clock, serializes
 exclusive edits from table.values, checks edit.before before each write,
@@ -20,6 +20,7 @@ import struct
 from typing import NamedTuple
 
 
+INPUT_INITIAL = (16384, 20480, 16384, 21823, 0)
 INITIAL = (28672, 8192, 16384, 21823, 0)
 _MAX = (32768, 32768, 32768, 32768, 4)
 _SINGLE = ((0, 165), (1, 169), (3, 55))
@@ -43,9 +44,24 @@ def quantize(values):
     return (*(_position(i, (values[i] + 32) // 64) for i in range(4)), values[4])
 
 
+# The input variant moves this entire effect by four rows. Check the
+# ordered command boundaries too, including destinations outside readback.
+_BLOCKS = (
+    *((6, o, 1) for o in (24, *range(29, 42), *range(46, 51), 53, 54, 55, 58, 59)),
+    (9, 0, 5), (10, 0, 30), (11, 0, 18),
+    *((6, o, 1) for o in (14, 15, 16, 17, 19)),
+)
+_READS = (
+    (6, 14, 4), (6, 19, 1), (6, 24, 1), (6, 29, 13), (6, 46, 5),
+    (6, 53, 3), (6, 58, 2), (9, 3, 2), (10, 3, 3), (10, 7, 16),
+    (10, 23, 7), (11, 3, 3), (11, 7, 11),
+)
+
+
 def _layout(words, spans):
     # Never reduce a command batch to last-write-wins memory. Reject aliases.
     positions = {}
+    blocks = []
     p = 0
     while p < len(words):
         length = words[p] & 65535
@@ -53,6 +69,7 @@ def _layout(words, spans):
                 or words[p + 2] != 0):
             raise ValueError('unexpected Legacy write')
         row, start = divmod(words[p + 1], 1 << 24)
+        blocks.append((row, start, length - 3))
         if start + length - 3 > 1 << 24:
             raise ValueError('Legacy write crosses a row boundary')
         for j in range(length - 3):
@@ -60,15 +77,15 @@ def _layout(words, spans):
                 raise ValueError('duplicate Legacy write')
             positions[row, start + j] = p + 3 + j
         p += length
-    if (len(positions) != 82 or (6, 45) in positions or positions.get((6, 14)) != 161
-            or positions.get((6, 19)) != 177
+    if (tuple(blocks) != _BLOCKS or len(positions) != 82 or (6, 45) in positions
+            or (positions.get((6, 14)), positions.get((6, 19))) != _COUNTERS
             or tuple(positions.get((6, i)) for i in (15, 16, 41)) != (165, 169, 55)):
         raise ValueError('unexpected Virtual Legacy layout')
     try:
         reads = tuple((r, o, tuple(positions[r, o + i] for i in range(n))) for r, o, n in spans)
     except KeyError as exc:
         raise ValueError('observation outside the batch') from exc
-    if (len(reads) != 13 or any(not ids for _, _, ids in reads)
+    if (tuple(spans) != _READS or len(reads) != 13 or any(not ids for _, _, ids in reads)
             or sum(len(ids) for _, _, ids in reads) != 71
             or len({i for _, _, ids in reads for i in ids}) != 71):
         raise ValueError('unexpected Legacy read coverage')
@@ -100,25 +117,30 @@ class Edit(NamedTuple):
 
 class _Table:
     quantize = staticmethod(quantize)
+    _initial = INITIAL
+    _row_delta = 0
 
     def __init__(self, data, counter):
         self._data = data
         self._counter = counter
         self._retired = False
         self._pending = None
-        self._values = INITIAL
+        self._values = self._initial
         header = _SPANS.unpack_from(data, len(_MAGIC))
         spans = tuple(zip(header[::3], header[1::3], header[2::3]))
         p = len(_MAGIC) + _SPANS.size
         self._knobs = tuple(_KNOB.unpack_from(data, p + i * _KNOB.size) for i in range(3))
         self._offset = p + 3 * _KNOB.size
-        self.words = self._batch(INITIAL, counter)
-        self._reads = _layout(self.words, spans)
-        headers = _headers(self.words)
+        seed = self._batch(self._values, counter)
+        reads = _layout(seed, spans)
+        headers = _headers(seed)
         if any(word & 0x7f800000 == 0x7f800000 for knob in self._knobs for word in knob):
             raise ValueError('nonfinite Legacy control')
         for words in _BATCH.iter_unpack(memoryview(data)[self._offset:]):
-            _validate_batch(words, self.words, headers)
+            _validate_batch(words, seed, headers)
+        self._addresses = headers[1::3]
+        self._reads = tuple((r + self._row_delta, o, ids) for r, o, ids in reads)
+        self.words = self._relocate(seed)
         self.observations = self._observe(self.words)
 
     @property
@@ -134,6 +156,14 @@ class _Table:
             words[col] = counter
         return tuple(words)
 
+    def _relocate(self, words):
+        if not self._row_delta:
+            return words
+        moved = list(words)
+        for column in self._addresses:
+            moved[column] += self._row_delta << 24
+        return tuple(moved)
+
     def _observe(self, words):
         return tuple((r, o, tuple(words[i] for i in ids)) for r, o, ids in self._reads)
 
@@ -148,9 +178,12 @@ class _Table:
         if sum(a != b for a, b in zip(target, self._values)) != 1:
             raise ValueError('exactly one control per setter call')
         # The live driver's finite-word guard applies to both counters too.
-        if self._counter + 3 >= 0x7f800000:
+        # Factory CREATE holds 16. The first setter produces 17, then
+        # subsequent confirmed edits advance both sequence words by three.
+        counter = 17 if self._counter == 16 else self._counter + 3
+        if counter >= 0x7f800000:
             raise RuntimeError('Legacy sequence exhausted')
-        words = self._batch(target, self._counter + 3)
+        words = self._relocate(self._batch(target, counter))
         self._pending = Edit(target, words, self.observations, self._observe(words))
         return self._pending
 
@@ -167,16 +200,46 @@ class _Table:
             self._retired = True
             raise ValueError('Legacy edit or observed spans differ, table retired')
         self._values, self.words, self.observations = edit.values, edit.words, edit.after
-        self._counter += 3
+        self._counter = edit.words[_COUNTERS[0]]
         self._pending = None
+
+
+class _InputTable(_Table):
+    _initial = INPUT_INITIAL
+    _row_delta = 4
+
+    def cancel_unpublished(self, edit):
+        """The kernel confirmed that this exact factory input proposal was never sent."""
+        if self._retired or edit is None or self._pending is not edit:
+            self._pending = None
+            self._retired = True
+            raise ValueError('unexpected unpublished input edit')
+        self._pending = None
+
+
+def _check_data(raw_bytes, expected_sha256):
+    if (type(raw_bytes) is not bytes or len(raw_bytes) != _SIZE
+            or not raw_bytes.startswith(_MAGIC)
+            or hashlib.sha256(raw_bytes).hexdigest() != expected_sha256):
+        raise ValueError('unexpected Legacy table')
+
+
+def load_input_table(raw_bytes, expected_sha256):
+    """For the pinned factory REC or MON input CREATE. No drive writes."""
+    _check_data(raw_bytes, expected_sha256)
+    return _InputTable(raw_bytes, 16)
+
+
+def is_factory_input(table):
+    """Only a fresh input table can bind to a new physical instance."""
+    return (type(table) is _InputTable and not table._retired and table._pending is None
+            and table.values == INPUT_INITIAL and table._counter == 16)
 
 
 def load_table(raw_bytes, expected_sha256, *, initial_counter=20):
     """The owner supplies a trusted digest and checks words against its pinned startup."""
-    if (type(raw_bytes) is not bytes or len(raw_bytes) != _SIZE
-            or not raw_bytes.startswith(_MAGIC)
-            or hashlib.sha256(raw_bytes).hexdigest() != expected_sha256
-            or type(initial_counter) is not int or initial_counter not in (20, 32)):
+    _check_data(raw_bytes, expected_sha256)
+    if type(initial_counter) is not int or initial_counter not in (20, 32):
         raise ValueError('unexpected Legacy table or startup sequence')
     return _Table(raw_bytes, initial_counter)
 

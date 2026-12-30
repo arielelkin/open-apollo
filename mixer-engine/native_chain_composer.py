@@ -189,12 +189,15 @@ class ComposedChain:
 
 
 def compose(providers, *, channels, record_delay_samples=200,
-            monitor_delay_samples=0, active_capacity=256, slots=None, record_pre_effects=False):
+            monitor_delay_samples=0, active_capacity=256, slots=None, record_pre_effects=False,
+            compact_startup=False):
     """Compose ordered logical slots; the caller supplies already computed delay.
 
     All source providers are distinct retained state owners. No reset occurs.
     `slots` allows gaps while preserving the physical processing order.
     `record_pre_effects` is UAD MON: the record taps the Mic strip, the monitor stays wet.
+    `compact_startup` omits an entire redundant restore on a fresh instance.
+    The default preserves the byte stream of previously qualified recipes.
     """
     if type(providers) not in (tuple, list) or not 1 <= len(providers) <= 4:
         raise ValueError('one to four effects required')
@@ -271,8 +274,9 @@ def compose(providers, *, channels, record_delay_samples=200,
         # preserves knobs when a neighboring insert causes chain reconstruction.
         current = {(row, word+i): v for row, word, values in provider.observations() if row >= 10
                    for i, v in enumerate(values)}
-        commands.extend(view._commands(_writes(current)))
         shadow = _shadow(a['commands'])
+        if not compact_startup or any(shadow.get(k) != v for k, v in current.items()):
+            commands.extend(view._commands(_writes(current)))
         old_flags = shadow.get((10, 4), 0)
         taps.append((base, old_flags & ~RECORD_TAP))
         commands.extend(_write(base, {1: count, 2: count, 4: _tap(old_flags, index == len(providers)-1,
