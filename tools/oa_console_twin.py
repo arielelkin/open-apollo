@@ -110,6 +110,33 @@ class Rebind:
     key: str | None
     positions: tuple | None
     interrupted: bool = False
+    idle_generation: int | None = None
+    busy_deadline: float | None = None
+
+    def observe_panel(self, busy_text, generation):
+        """Only defer the next step for a healthy in-flight panel write."""
+        now = time.clock_gettime(time.CLOCK_BOOTTIME)
+        if generation is None or (self.busy_deadline is not None and now >= self.busy_deadline):
+            self.interrupted = True
+        elif busy_text is None:
+            # Wait through one readback after idle, even if the cached
+            # generation advanced before the mailbox was released.
+            if self.idle_generation is None:
+                self.idle_generation = generation
+            elif generation > self.idle_generation:
+                self.busy_deadline = self.idle_generation = None
+        else:
+            rows = [s for s in busy_text.splitlines() if s.startswith("controls ")]
+            match = len(rows) == 1 and re.fullmatch(
+                r"controls attempted (\d{1,10}) published (\d{1,10}) verified (\d{1,10}) busy 1 invalid 0", rows[0])
+            if match:
+                attempted, published, verified = map(int, match.groups())
+                if attempted == verified + 1 and published in (verified, attempted):
+                    self.idle_generation = None
+                    # Match the panel transaction deadline. Never extend it.
+                    self.busy_deadline = self.busy_deadline or now + 3
+                    return
+            self.interrupted = True
 
     def next_setting(self, editor):
         if not self.positions:
@@ -260,37 +287,45 @@ class InputFx:
         self.receipt = (self.rebind.ticket, "partial")
         self.rebind = None
 
-    def update(self, panel, text, *, drive=True):
+    def update(self, panel, text, *, generation=None, drive=True):
         self.poll()
         route = panel["direct_monitor"]
         try:
             validation.control_count(text)
         except RuntimeError:
-            reason = "Panel busy"
+            busy = "Panel busy"
         else:
-            reason = "Direct changing" if route not in ROUTES else None
+            busy = None
         for index in range(2):
             self.source[index] = panel[f"preamp_{index}_micline"]
-            blocked = reason
+            blocked = "Direct changing" if route not in ROUTES else None
             if not blocked and ROUTES.index(route) & (1 << index):
                 blocked = "Turn input monitoring off first"
             # A changed source must not trap a live or retained slot. Apply
             # the full placement checks separately before each reload.
-            self.blocked[index] = blocked
+            self.blocked[index] = busy or blocked
             if not blocked:
                 if panel["preamp_0_link"] or panel["preamp_1_link"]:
                     blocked = "Unlink inputs first"
                 elif index == 0 and panel["preamp_0_hiz"]:
                     blocked = "Hi-Z active"
-            self.placement[index] = blocked
+            self.placement[index] = busy or blocked
             if self.active[index] is None:
-                self.blocked[index] = blocked
+                self.blocked[index] = self.placement[index]
+            change = self.rebind
+            if change and change.key and change.index == index:
+                # The mailbox can be busy while the input itself changes.
+                # Latch that even if the DSP receipt hasn't arrived yet.
+                if blocked or self.loaded_source[index] != self.source[index]:
+                    change.interrupted = True
+                elif busy or change.busy_deadline is not None:
+                    change.observe_panel(text if busy else None, generation)
         if self.queued:
             (_, index), action, source = self.queued
             release = action in (f"input-fx {index} off", f"input-fx {index} bypass")
             if self.blocked[index] or (not release and (source != self.source[index] or self.placement[index])):
                 self.queued = None
-                self.declined[index] = (time.monotonic() + 2, "Input changed")
+                self.declined[index] = (time.monotonic() + 2, busy or "Input changed")
         if drive:
             self.advance()
 
@@ -304,6 +339,8 @@ class InputFx:
             return
         change = self.rebind
         if not change or not change.key:
+            return
+        if change.busy_deadline is not None and not change.interrupted:
             return
         index = change.index
         if self.placement[index] or self.loaded_source[index] != self.source[index]:
@@ -1100,7 +1137,7 @@ class Twin:
         if starting:
             need(route == "off", "unexpected startup send")
         if self.input_fx is not None:
-            self.input_fx.update(panel, text, drive=False)
+            self.input_fx.update(panel, text, generation=generation, drive=False)
         return panel, text
 
     def check_links(self):

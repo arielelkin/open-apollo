@@ -344,9 +344,10 @@ to every application recording that input. Removing the effect later
 cannot undo processing in existing takes. A DAW track insert works on
 the audio the DAW received.
 
-Click the name to edit, the power icon to bypass or resume, the arrow to
-replace, or × to remove. A mode change or resume reloads the effect and
-restores its settings. Wait for confirmation before enabling **Input
+Click the name to edit, the arrow to replace, or × to remove. The power
+icon bypasses the slot by releasing the effect and retaining its settings.
+Resume or a live mode change reloads the effect and restores its settings.
+Wait for confirmation before enabling **Input
 monitoring** or starting a take. Changing MIC/LINE requires removing and
 reinserting the effect on the new source. The editor uses locally imported
 artwork when available. It previews gestures until the DSP confirms or
@@ -378,10 +379,13 @@ Add `--classic "$WORK/neve88legacy"` or `--classic "$WORK/neve88"`, or
 both. Each selected edition needs both input modes when `--live-inputs`
 is present. Install the matching bridge, service and Console together.
 
-The live placement, tap selection and removal paths have software tests.
-The Twin has recorded a processed 1176 take in a separate fixed profile.
-Dynamic placement, live input edits, both 88RS editions and operation
-alongside DAW effects still need hardware validation on the Twin.
+On a Twin MkII DUO at 48 kHz we measured 1176LN Legacy and 88RS Legacy
+on LINE 1. In MON the recorder captured dry audio while an external
+recorder measured the processed monitor signal. In REC the input recording
+included the effect. Removal restored the dry path. With the earlier
+88RS (2190) profile, accepted EQ edits left the signal unchanged. The
+corrected 2190 startup and simultaneous DAW and input effects still need
+hardware validation.
 
 #### Stereo effects
 

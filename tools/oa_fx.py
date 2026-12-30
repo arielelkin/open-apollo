@@ -194,16 +194,17 @@ class Endpoint:
                 self.offer = state["revision"]
                 send(self.reader, state, "status" if online else "unknown")
                 return
-            if time.monotonic() >= self.deadline:
-                raise OSError("expired FX request")
+            expired = time.monotonic() >= self.deadline
             try:
                 # Defer edits until the passive meter read completes. A watch
                 # can start immediately, including during DAW activation.
-                if fx.pending and fx.pending[0] == 7 and not fx.queued:
+                if not expired and fx.pending and fx.pending[0] == 7 and not fx.queued:
                     if self.reader.recv(128, socket.MSG_PEEK) not in (b"", b"watch", b"watch meters"):
                         return
                 packet, _, flags, _ = self.reader.recvmsg(128)
             except BlockingIOError:
+                if expired:
+                    raise
                 return
             if flags or not packet:
                 raise OSError("invalid FX request")
@@ -222,7 +223,7 @@ class Endpoint:
                     return
                 result = "busy"
             else:
-                result = self.dispatch(packet.decode("ascii"), state) if online else "unknown"
+                result = self.dispatch(packet.decode("ascii"), state, expired=expired) if online else "unknown"
             if result is None:
                 self.writer, self.reader = self.reader, None
                 self.ticket = fx.sequence
@@ -234,7 +235,7 @@ class Endpoint:
             self.reader.close()
             self.reader = None
 
-    def dispatch(self, command, state):
+    def dispatch(self, command, state, *, expired):
         match = re.fullmatch(r"([0-9a-f]{24}) (load|clear|set|mode|bypass|resume|replace) ([12]) "
                              r"(empty|[a-z0-9]+-(?:mon|rec))(?: ([a-z0-9-]+)(?: ([0-9]{1,5}))?)?", command)
         if not match:
@@ -244,6 +245,10 @@ class Endpoint:
                 or (op in ("set", "mode", "replace")) != (param is not None)
                 or (key == "empty" and op != "mode")):
             return "invalid"
+        # A readable edit can expire while waiting for a meter reply. Report
+        # that it was refused even if the meter completes before this poll.
+        if expired:
+            return "busy"
         fx = self.fx
         if revision != self.offer or revision != state["revision"]:
             return "stale"

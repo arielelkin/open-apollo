@@ -104,5 +104,7 @@ The following values are integer control positions. For `set`, the slot must exp
 
 Results `status`, `confirmed`, `updated` and `unchanged` exit successfully. `updated` covers a local change such as clearing a bypassed slot. A nonzero exit means stop and inspect the result.
 
+* `busy` means another operation held the slot or the request expired before dispatch. `stale` means the revision changed. Neither sent an edit. Read `fx --json status` again before deciding what to do.
+* `declined` means the slot or DSP refused the change. Check the current effect ID and the slot and editor reasons. `invalid` means the command was malformed. `unavailable` means the client could not reach a session.
 * `partial` means a release or load succeeded but a later step failed. A failed reload leaves the prior effect bypassed. If a setting failed to restore, the new effect is live with only the confirmed positions shown. Check levels before recording.
-* `unknown` means the operation may have taken effect. Check Console and do not retry automatically.
+* `unknown` means the operation may have taken effect. Read the current state from the active owner and do not retry automatically.

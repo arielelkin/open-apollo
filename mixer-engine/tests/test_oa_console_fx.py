@@ -280,6 +280,52 @@ class TestFx(unittest.TestCase):
         self.assertEqual(metered["meters"], [None, None])
         self.assertEqual(self.fx.pending[0], 7)
 
+    def test_expired_reader_allows_watch_and_drops_abandoned_edit(self):
+        self.compressor()
+        with patch.object(oa_fx.time, "monotonic", return_value=100.) as clock:
+            self.fx.watch_meter()
+            client = self.request("set 1 1176-mon output 16448")
+            client.close()
+            clock.return_value += 1
+            self.endpoint.poll(True)
+            self.assertIsNone(self.endpoint.reader)
+            self.assertIsNone(self.endpoint.writer)
+            watch = self.connect()
+            watch.recv(8192)
+            watch.send(b"watch")
+            clock.return_value += 1
+            self.endpoint.poll(True)
+            self.assertEqual(json.loads(watch.recv(8192))["result"], "status")
+            self.confirm(7, 14 << 20, self.fx.confirmed)
+            with self.assertRaises(BlockingIOError):
+                self.peer.recv(16)
+
+    def test_edit_waiting_for_meter_expires_with_busy_receipt(self):
+        self.compressor()
+        with patch.object(oa_fx.time, "monotonic", return_value=100.) as clock:
+            for meter_still_pending in (True, False):
+                with self.subTest(meter_still_pending=meter_still_pending):
+                    self.fx.watch_meter()
+                    self.assertEqual(self.fx.pending[0], 7)
+                    sequence = self.fx.sequence
+                    client = self.request("set 1 1176-mon output 16448")
+                    client.setblocking(False)
+                    with self.assertRaises(BlockingIOError):
+                        client.recv(8192)
+                    clock.return_value += 1
+                    if not meter_still_pending:
+                        self.confirm(7, 14 << 20, self.fx.confirmed)
+                    else:
+                        self.endpoint.poll(True)
+                    self.assertEqual(json.loads(client.recv(8192))["result"], "busy")
+                    self.assertEqual(client.recv(1), b"")
+                    if meter_still_pending:
+                        self.confirm(7, 14 << 20, self.fx.confirmed)
+                    self.assertIsNone(self.fx.queued)
+                    self.assertEqual(self.fx.sequence, sequence)
+                    with self.assertRaises(BlockingIOError):
+                        self.peer.recv(16)
+
     def test_watch_shares_meter_with_gui_preserves_revision_and_yields_to_writer(self):
         self.compressor()
         plain, _ = self.subscribe()
@@ -433,10 +479,11 @@ class TestFx(unittest.TestCase):
                 console.interact(window, Mock(), audio)
         self.assertEqual(self.fx.sequence, 0)
 
-    def panel(self, **changes):
+    def panel(self, controls="controls attempted 0 published 0 verified 0 busy 0 invalid 0", *,
+              generation=None, **changes):
         values = dict(direct_monitor="off", preamp_0_micline="line", preamp_1_micline="line",
                       preamp_0_link=False, preamp_1_link=False, preamp_0_hiz=False)
-        self.fx.update({**values, **changes}, "controls attempted 0 published 0 verified 0 busy 0 invalid 0")
+        self.fx.update({**values, **changes}, controls, generation=generation)
 
     def confirm(self, op, value, result=None, *, advance=True):
         actual, seq, encoded = self.fx.packet.unpack(self.peer.recv(16))
@@ -521,6 +568,96 @@ class TestFx(unittest.TestCase):
         self.assertFalse(slot["bypassed"])
         self.assertEqual(slot["editor"]["positions"]["input"], 16384)
         self.assertEqual(slot["editor"]["positions"]["output"], 20480)
+        with self.assertRaises(BlockingIOError):
+            self.peer.recv(16)
+
+    def test_busy_panel_holds_restore_until_fresh_idle_readback(self):
+        self.compressor()
+        writer = self.request("mode 1 1176-mon rec")
+        self.confirm(5, 14)
+        self.confirm(4, 13, advance=False)
+        for published in (0, 1):
+            self.panel(f"controls attempted 1 published {published} verified 0 busy 1 invalid 0",
+                       generation=75 + published)
+            self.assertEqual(self.fx.slot(0, True)["state"], "pending")
+            with self.assertRaises(BlockingIOError):
+                self.peer.recv(16)
+        idle = "controls attempted 1 published 1 verified 1 busy 0 invalid 0"
+        self.panel(idle, generation=77)
+        self.panel(idle, generation=77)
+        with self.assertRaises(BlockingIOError):
+            self.peer.recv(16)
+        self.panel(idle, generation=78)
+        self.confirm(6, 13 << 20 | 1 << 16 | 16384)
+        self.confirm(6, 13 << 20 | 17408)
+        reply = json.loads(writer.recv(8192))
+        self.assertEqual(reply["result"], "confirmed")
+        self.assertEqual(reply["inputs"][0]["editor"]["positions"]["output"], 16384)
+
+    def test_load_replace_and_mode_wait_for_busy_panel(self):
+        self.panel()
+        for action, op, value, following in (("load 1 1176-mon", 4, 14, None),
+                                             ("replace 1 1176-mon neve88-mon", 5, 14, 20),
+                                             ("mode 1 neve88-mon rec", 5, 20, 19)):
+            with self.subTest(action=action):
+                writer = self.request(action)
+                self.confirm(op, value, advance=False)
+                self.panel("controls attempted 1 published 0 verified 0 busy 1 invalid 0", generation=20)
+                self.panel(generation=21)
+                self.assertEqual(self.fx.slot(0, True)["state"], "pending")
+                with self.assertRaises(BlockingIOError):
+                    self.peer.recv(16)
+                self.panel(generation=22)
+                if following:
+                    self.confirm(4, following)
+                self.endpoint.poll(True)
+                self.assertEqual(json.loads(writer.recv(8192))["result"], "confirmed")
+
+    def test_busy_mode_without_live_controls(self):
+        self.fx.editable = False
+        self.panel()
+        self.fx.request("input-fx 0 1176-mon")
+        self.confirm(4, 14)
+        writer = self.request("mode 1 1176-mon rec")
+        self.confirm(5, 14, advance=False)
+        self.panel("controls attempted 1 published 1 verified 0 busy 1 invalid 0", generation=3)
+        idle = "controls attempted 1 published 1 verified 1 busy 0 invalid 0"
+        self.panel(idle, generation=4)
+        with self.assertRaises(BlockingIOError):
+            self.peer.recv(16)
+        self.panel(idle, generation=5)
+        self.confirm(4, 13)
+        self.assertEqual(json.loads(writer.recv(8192))["result"], "confirmed")
+
+    def test_busy_panel_does_not_hide_changes_or_unhealthy_counters(self):
+        self.compressor()
+        busy = "controls attempted 1 published 1 verified 0 busy 1 invalid 0"
+        for controls, changes in (
+                (busy, dict(preamp_0_micline="mic")), (busy, dict(preamp_0_link=True)),
+                (busy, dict(preamp_0_hiz=True)), (busy, dict(direct_monitor="input1")),
+                (busy, dict(direct_monitor="changing")), (busy.replace("invalid 0", "invalid 1"), {}),
+                (busy.replace("published 1", "published 2"), {}), (busy + "\n" + busy, {})):
+            with self.subTest(controls=controls, changes=changes):
+                self.fx.rebind = twin.Rebind(999, 0, "1176-mon", (17408, 16384, 16384, 21823, 0))
+                self.fx.receipt = (0, "")
+                self.panel(controls, generation=70, **changes)
+                self.panel(generation=71)
+                self.assertEqual(self.fx.receipt, (999, "partial"))
+                with self.assertRaises(BlockingIOError):
+                    self.peer.recv(16)
+
+    def test_busy_deadline_does_not_slide_or_dispatch_on_late_idle(self):
+        self.compressor()
+        writer = self.request("mode 1 1176-mon rec")
+        self.confirm(5, 14, advance=False)
+        busy = "controls attempted 1 published 1 verified 0 busy 1 invalid 0"
+        with patch.object(twin.time, "clock_gettime", side_effect=[10., 12., 13.]):
+            self.panel(busy, generation=70)
+            self.panel(busy, generation=71)
+            self.panel("controls attempted 1 published 1 verified 1 busy 0 invalid 0", generation=72)
+        self.endpoint.poll(True)
+        self.assertEqual(json.loads(writer.recv(8192))["result"], "partial")
+        self.assertTrue(self.fx.bypassed[0])
         with self.assertRaises(BlockingIOError):
             self.peer.recv(16)
 
