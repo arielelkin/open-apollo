@@ -264,6 +264,42 @@ static void fet(void)
         }
     }
 }
+static void grid_checks(void)
+{
+    struct ua_mkii_classic p = {.id = 2153};
+    u32 delta = 0, air[] = {0x140008, 0x0d000019, 0, 0, 0, 0, 0, 0, W(13,35,0x3f800000)};
+    u32 helios[] = {W(13,7,24), 0x14001a, 0x0d000008, 0, [30]=W(13,40,24),
+                    W(10,7,25), W(10,8,0), W(10,9,0x3f800000), W(10,10,25)};
+    u32 eqp[] = {W(13,7,42), 0x140017, 0x0d00001c, 0, 0, 0x3f800000, [27]=W(13,54,42)};
+    u32 tube[] = {W(10,7,68), W(10,10,0x409665a5), W(10,8,0), W(10,9,0), W(10,20,68)};
+#define GRID(c,s) ua_classic_write(&p,c,ARRAY_SIZE(c),true,s,&delta)
+    assert(!ua_mkii_classic_lookup(21,p.id) && GRID(air,1) && !delta);
+    air[2] = 1;
+    assert(!GRID(air,1));
+    assert(ua_classic_read(&p,13,25,13,true,true) && !ua_classic_read(&p,13,25,12,true,true));
+    p.id = 2077;
+    assert(GRID(helios,24) && delta == 6 && !GRID(helios,25));
+    helios[9] = 0x40000000;
+    assert(!GRID(helios,24));
+    helios[9] = 0;
+    helios[49] = 24;
+    assert(!GRID(helios,24));
+    p.id = 2076;
+    assert(GRID(eqp,42) && delta == 3 && !GRID(eqp,43));
+    eqp[8] = 0;
+    assert(!GRID(eqp,42));
+    eqp[5] = 0x0d000008;
+    assert(GRID(eqp,42));
+    eqp[12] = 0xff800000;
+    assert(!GRID(eqp,42));
+    p.id = 2122;
+    assert(GRID(tube,68) && delta == 3 && !GRID(tube,69));
+    tube[7] ^= 1;
+    assert(!GRID(tube,68));
+    assert(ua_classic_read(&p,6,349,16,false,false) && !ua_classic_read(&p,6,349,16,true,true));
+    assert(ua_classic_read(&p,6,340,16,true,true) && !ua_classic_read(&p,6,340,16,false,false));
+#undef GRID
+}
 static void eqp(void)
 {
     const struct ua_mkii_classic *p = ua_mkii_classic_lookup(10,2067);
@@ -392,6 +428,7 @@ int main(void)
 {
     fet();
     eqp();
+    grid_checks();
     batches();
     lease(true,BQ_OK);
     for (int board=BQ_BAD_HEADER; board<=BQ_SILENT; board++)

@@ -26,6 +26,10 @@ import native_carrier as carrier
 # Original Windows inputs for UAD 12.0.0.602. Family IDs do not identify
 # individual variants. The class contract supplies title, ID and controls.
 DLLS = {
+    "maag": "8719608652aa82f971c49bc59ae7d5f2f860809273a94668177855557041f61a",
+    "helios": "f59f059081167c60fcac42d7077333eef0e65cfddd37548928297b701dc48ece",
+    "pultecpro": "25f70a28888c1a6ba8a30d311e1bcfcf9dace27fc05f510d1a7eb0c4a05b4eb0",
+    "ua610b": "a44944c6bdedf2cf7bb8f9ea52db66f5ab080bf368bcb7109cd3021f934eedf2",
     "neve88legacy": "9c5a906846b0e41bf8e28ad300d9672ff39cdd479b7a6a084fb919bb9f90f224",
     "neve88": "bfb4373da20b3cb4aa34338c504088c9728ad3d9fafcf39cdbe0c50db0221db9",
     "eqp": "66f80bb7a4bbd6a5e0aab3b746b68db69c69503f96b4dbeebaf8af3f973d2cb9",
@@ -60,9 +64,9 @@ class Rehearsal(TwinMonoInsert):
         super().__init__(publisher, driver, provider, render_id=render_id, **kwargs)
         if render_id == 2181:
             self.compensation_setting = "Long"
-        elif render_id == 2190:
-            # Keep the 88RS initializer, tap and active geometry intact.
-            # Its repeated factory observations alone take 568 words.
+        elif render_id in (2190, 2122):
+            # Keep the 88RS and 610-B initializers, taps and active geometry intact.
+            # Omit redundant preset restores to fit one inline CREATE.
             self.composer = partial(self.composer, compact_startup=True)
 
 

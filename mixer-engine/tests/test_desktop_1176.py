@@ -158,19 +158,22 @@ def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False, pair=None):
     with owner, client:
         host.live(owner)
         values = list(host._controls.values)
-        values[0] = 0 if values[0] else (1 if key == "bx20" else 32768)
-        edits = 1
-        if key in ("eqp", "eqpst"):
-            # A combined automation target takes three confirmed setter calls.
-            values[1:3] = [1, 16384]
-            edits = 3
-        if key in profiles.LIVE_ONLY:
-            values[4] = 1  # Enable EQ as well as changing LF gain.
-            edits = 2
-        for ordinal in range(edits):
+        spec = json.loads((Path(__file__).parents[2] / "vst3/classics.json").read_bytes())[key]
+        # Drive the entire new grid from a single automation request, including
+        # controls on later editor pages. One setter is confirmed per turn.
+        indices = (0,)
+        if key in profiles.GRID:
+            indices = range(len(spec["ordinals"]))
+        elif key in profiles.NEVE88:
+            indices = (0, 4)
+        elif key in ("eqp", "eqpst"):
+            indices = (0, 1, 2)
+        for i in indices:
+            values[i] = 0 if values[i] else spec["maxima"][i]
+        edits = len(indices)
+        for ordinal, changed in enumerate(indices):
             reached = ordinal == edits - 1
-            client.send(struct.pack("=9I", profile.code, 1, 1, 2, *values))
-            changed = 4 if key in profiles.LIVE_ONLY and ordinal == 1 else ordinal
+            client.send(struct.pack(f"={4 + len(values)}I", profile.code, 1, 1, 2, *values))
             assert host.service() == ((1, 1, 2), changed, reached, None)
             assert struct.unpack("=5I", client.recv(21))[:4] == (1, 1, 2, reached)
         assert host._controls.values == tuple(values)
@@ -214,7 +217,7 @@ def test_generated_named_lease(key, rig, monkeypatch, tmp_path, streaming):
 
 
 @pytest.mark.parametrize("key", sorted(profiles.LIVE_ONLY))
-def test_88rs_requires_live_four_lane_owner(key, rig):
+def test_requires_live_four_lane_owner(key, rig):
     for streaming, capacity in ((False, 1), (True, 1), (True, 2)):
         with pytest.raises(ValueError, match="live four-lane"):
             d.Host(42, d.Bundle(b"", b"", b"", {}, key), streaming=streaming,
@@ -222,10 +225,12 @@ def test_88rs_requires_live_four_lane_owner(key, rig):
     rig.driver.create.assert_not_called()
 
 
-@pytest.mark.skipif("OA_TEST_NEVE" not in os.environ, reason="optional local 88RS profiles")
 @pytest.mark.parametrize("key", sorted(profiles.LIVE_ONLY))
-def test_88rs_lease(key, rig, monkeypatch, tmp_path):
-    folder = Path(os.environ["OA_TEST_NEVE"]) / key
+def test_four_lane_lease(key, rig, monkeypatch, tmp_path):
+    variable = "OA_TEST_GRID" if key in profiles.GRID else "OA_TEST_NEVE"
+    if variable not in os.environ:
+        pytest.skip(f"optional local {variable} profiles")
+    folder = Path(os.environ[variable]) / key
     stage = tmp_path / key
     stage.mkdir()
     for name in profiles.files(key, (folder / "startup.json").read_bytes()):

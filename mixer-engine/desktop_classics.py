@@ -47,6 +47,18 @@ PROFILES = {
     "eqp": Profile(10, 2067,
                    "8e4306269eeda9c1c50a93bc07a8d816a884c0ef1db4b84d928119af57e79f9c",
                    "2c678a4717a34e61297f31d469cad5dd64b9e0a3a249f7b75b845b26531eced7"),
+    "maag": Profile(21, 2153,
+                    "581ea715322294d6bed667018e9cf3079e68c1c51eddf6e1777d30a8b2bf9e18",
+                    "c53a8ab10deededdb836bc71737f69e48e3abbaa01e72b655fd3a6cd2efb2374"),
+    "helios": Profile(22, 2077,
+                      "a19b1c1ab8c0960c8d173c6de8d64e24d7fe08e2268e8eca3134cbfdf0bb55bf",
+                      "77d4a99c69d3ce14ffa82539dd4eb91e327fc6690e16a9b7bee7c16ca53d8cb6"),
+    "pultecpro": Profile(23, 2076,
+                         "bbe00430970e05d06935197208471f57ad8a4900d7c5dcc7dc9fafdf047a6269",
+                         "2ddb49e42226fe80830c5d06fe0c9a73069dcf25d5ba4173783fdb78a2e9daa1"),
+    "ua610b": Profile(24, 2122,
+                      "5b5822cf93f5bf6ad9c59981ee5b09749372cbdb0d8e5e32b328b4cfd7e1bd1d",
+                      "233f2e277cc90f1fbf96f80adf3c0da429319cf5ce175d6901a94a77384fd3cf"),
     "neve88legacy": Profile(15, 2080,
                             "46adf085c9c84b5de89a532bd5cc1313940352bc9f7c17c162153ecb637bfe93",
                             "bb8f74e22bcb625bd881e9daf4f5be082b8f647b7e77b33723305e66e052d568"),
@@ -57,7 +69,9 @@ PROFILES = {
 
 # Live-only recipes for the four-lane transport. Never accept these as a
 # fixed cold-session insert on older installations.
-LIVE_ONLY = frozenset(("neve88legacy", "neve88"))
+NEVE88 = frozenset(("neve88legacy", "neve88"))
+GRID = frozenset(("maag", "helios", "pultecpro", "ua610b"))
+LIVE_ONLY = NEVE88 | GRID
 
 
 def startup(key, data):
@@ -82,7 +96,9 @@ def load_table(key, calls, bank):
         from bx20_table import load_table
     elif key == "eqp":
         from eqp_table import load_table
-    elif key in LIVE_ONLY:
+    elif key in GRID:
+        from grid_table import load_table
+    elif key in NEVE88:
         from neve_table import load_table
     elif key in ("1176se", "reva", "ae"):
         from fet_table import load_table

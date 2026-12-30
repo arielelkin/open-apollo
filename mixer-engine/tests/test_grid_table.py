@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Synthetic data only. Private owner sweeps run separately in compile_grid."""
+import hashlib
+import json
+from pathlib import Path
+import struct
+
+import pytest
+
+import grid_table as grid
+from tools.compile_grid import compile_records, sweep
+
+
+CATALOG = json.loads((Path(__file__).parents[2] / "vst3/classics.json").read_bytes())
+TITLES = ("maag", "helios", "pultecpro", "ua610b")
+
+
+def fixture(key):
+    spec = CATALOG[key]
+    layout = grid.LAYOUTS[key]
+    axes = tuple(zip(spec["maxima"], spec["strides"], spec["defaults"], strict=True))
+    plan = grid.Grid(layout, axes)
+    calls = [["create", {"render_id": spec["id"], "input_pair": [24, 32]}],
+             *(["read", r, o, [0]*n] for r, o, n in layout.before), ["start"]]
+    data = grid.header(key, calls) + b"".join(grid._AXIS.pack(*axis) for axis in axes)
+    for group in layout.groups:
+        cell = group.cell()
+        initial = plan.index(group, plan.initial)
+        data += b"".join(cell.pack(*([0 if n == initial else n+1] * (cell.size//4)))
+                         for n in range(plan.size(group)))
+    return calls, data
+
+
+def load(key, calls, raw):
+    return grid.load_table(raw, hashlib.sha256(raw).hexdigest(), key=key, startup=calls)
+
+
+@pytest.mark.parametrize("key", TITLES)
+def test_preset_and_retirement(key):
+    spec = CATALOG[key]
+    calls, raw = fixture(key)
+    table = load(key, calls, raw)
+    assert table.values == tuple(spec["defaults"])
+    assert table.plan(table.values) is None
+    for target in ((True, *table.values[1:]), (-1, *table.values[1:]), table.values[:-1],
+                   (spec["maxima"][0] + 1, *table.values[1:])):
+        with pytest.raises(ValueError):
+            table.plan(target)
+    target = list(table.values)
+    for i in [0, 1]:
+        target[i] = 0 if target[i] else spec["maxima"][i]
+    with pytest.raises(ValueError):
+        table.plan(tuple(target))
+    target[1] = table.values[1]
+    edit = table.plan(tuple(target))
+    assert edit.before == table.observations and edit.values != table.values
+    with pytest.raises(RuntimeError):
+        table.plan(tuple(target))
+    with pytest.raises(ValueError):
+        table.commit(edit, edit.after[:-1])
+    with pytest.raises(RuntimeError):
+        table.plan(tuple(target))
+
+
+@pytest.mark.parametrize("key", TITLES)
+def test_title_bound_exact_extent_and_cold_cells(key):
+    calls, raw = fixture(key)
+    for bad in (raw[:-1], raw + bytes(4), raw[:-4] + struct.pack("<I", 0x7f800000)):
+        with pytest.raises(ValueError):
+            load(key, calls, bad)
+    with pytest.raises(ValueError):
+        grid.load_table(raw, "0"*64, key=key, startup=calls)
+    calls[0][1]["input_pair"] = [0, 32]
+    with pytest.raises(ValueError):
+        load(key, calls, grid.header(key, calls) + raw[grid._HEADER.size:])
+    calls[0][1]["input_pair"] = [24, 32]
+    row, offset = grid.LAYOUTS[key].groups[0].addresses()[0]
+    span, = (c for c in calls if c[0] == "read" and c[1] == row and c[2] <= offset < c[2] + len(c[3]))
+    span[3][offset-span[2]] = 42
+    with pytest.raises(ValueError, match="cold"):
+        load(key, calls, grid.header(key, calls) + raw[grid._HEADER.size:])
+
+
+def test_compile_preserves_full_setters_and_rejects_reordered_writes():
+    key = "maag"
+    calls, raw = fixture(key)
+    table = load(key, calls, raw)
+    groups = tuple(g.indices for g in table.layout.groups)
+    records = []
+    for index, value in sweep(CATALOG[key], groups):
+        target = list(table.values)
+        target[index] = value
+        edit = table.plan(tuple(target))
+        if edit is None:
+            continue
+        service = [*(["read", *span] for span in edit.before), ["write", list(edit.words)],
+                   *(["read", *span] for span in edit.after)]
+        records.append((index, tuple(target), service))
+        table.commit(edit, edit.after)
+    assert compile_records(key, CATALOG[key], calls, records) == raw
+    with pytest.raises(ValueError):
+        compile_records(key, CATALOG[key], calls, records[:15])
+    air = next(record for record in records if record[0] == 5)
+    batch = air[2][1][1]
+    batch[:] = batch[8:] + batch[:8]
+    with pytest.raises(ValueError, match="transaction differs"):
+        compile_records(key, CATALOG[key], calls, records)
+
+
+def test_double_bank_keeps_companion_and_off_grid_factory_position():
+    table = load("helios", *fixture("helios"))
+    target = list(table.values)
+    target[5] = 21 * 1024
+    assert table.quantize(tuple(target))[5] == 21846
+    target[5] = 32768
+    level = table.plan(tuple(target))
+    assert level.words[3] == 24 and level.words[37] == 25
+    table.commit(level, level.after)
+    target[0] = 2
+    eq = table.plan(tuple(target))
+    assert eq.words[3] == 30 and eq.words[37] == 31
+    assert eq.words[41:46] == level.words[41:46]

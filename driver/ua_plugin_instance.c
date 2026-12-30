@@ -2757,11 +2757,10 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 					goto out;
 				profile = chain.effect;
 			} else {
-				profile = ua_mkii_live_recipe(&req, sha, rows, cmd);
+				profile = ua_mkii_live_recipe(&req, sha, rows, cmd,
+							      ua->host->mkii_virtual == 4);
 			}
 			if (!profile || profile->input != input ||
-			    ((profile->id == 2080 || profile->id == 2190) &&
-			     ua->host->mkii_virtual != 4) ||
 			    profile->stereo != ua_mkii_stereo_synch(ua->host, req.reserved[0]) ||
 			    (ua->host->mkii_virtual > 1 && profile->id == 2181 && !profile->stereo))
 				goto out;

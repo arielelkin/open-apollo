@@ -177,7 +177,7 @@ static bool ua_mkii_input_chain(struct ua_mkii_chain *chain,
  * board ID must still match one complete, pinned implementation. */
 static const struct ua_mkii_classic *ua_mkii_live_recipe(
 	const struct ua_plugin_instance *req, const u8 (*sha)[32],
-	const struct ua_memspec_row *rows, const u32 *cmd)
+	const struct ua_memspec_row *rows, const u32 *cmd, bool four_lane)
 {
 	static const struct ua_mkii_classic ln = {
 		.id = 2054, .pin = "1ddd004850257c1eb4cd10f3b6fbebf14071e462a5016dcc4f5cb7f0f97ad7f5"
@@ -198,10 +198,18 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 		{ .id = 2067, .first_sequence = 14, .stereo = true,
 		  .pin = "c2f73802ab8bdc08aa7eace748122002f6fd344fcb1c600797a7503ccf84c620" },
 	};
-	/* Live mono 88RS. Pin Virtual and each ordinary Mic-strip tap separately.
+	/* Four-lane mono. Pin Virtual and ordinary Mic-strip taps separately.
 	 * On 2190 the offline Power On setter consumes sequence 63. EQ
 	 * Enable must republish that same wet mix in ua_neve_preset(). */
-	static const struct ua_mkii_classic neve[] = {
+	static const struct ua_mkii_classic mono[] = {
+		{ .id = 2153, .first_sequence = 1,
+		  .pin = "a67723b90f093c6d7bb793004f45391caf437c7551c0aac74a4cf8e61c0846ab" },
+		{ .id = 2077, .first_sequence = 24,
+		  .pin = "3cb63db30180cbf12c09911f3333ea070d620ec883bc1d15f16576ef1b184d0c" },
+		{ .id = 2076, .first_sequence = 42,
+		  .pin = "c4587047e6d2ae5841b604fc399faa5cc38818d226e8f4b62117e1ab9bf5d855" },
+		{ .id = 2122, .first_sequence = 68,
+		  .pin = "1dcbee940940acc14f9beaaac13bf851c9599fe929e791cba454f1154190ef46" },
 		{ .id = 2080, .first_sequence = 130,
 		  .pin = "c9f52549c0459221ac04c5b65db8f4053cfab209c83192dbeb9d45ae056ca603" },
 		{ .id = 2190, .first_sequence = 64,
@@ -218,10 +226,10 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 	const struct ua_mkii_classic *p;
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(neve); i++)
-		if (req->render_id == neve[i].id && neve[i].input == ((req->reserved[0] & 0xffff) < 2) &&
-		    ua_classic_recipe(&neve[i], req, sha, rows, cmd))
-			return &neve[i];
+	for (i = 0; four_lane && i < ARRAY_SIZE(mono); i++)
+		if (req->render_id == mono[i].id && mono[i].input == ((req->reserved[0] & 0xffff) < 2) &&
+		    ua_classic_recipe(&mono[i], req, sha, rows, cmd))
+			return &mono[i];
 	for (i = 0; i < ARRAY_SIZE(paired); i++)
 		if (req->render_id == paired[i].id && ua_classic_recipe(&paired[i], req, sha, rows, cmd))
 			return &paired[i];
@@ -299,6 +307,19 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 	static const struct ua_classic_span spring[] = {
 		{6,87,2}, {33,4,2}, {33,7,1}, {33,9,16}, {33,25,16}, {33,41,5}, {33,633954,1},
 	};
+	static const struct ua_classic_span maag_init[] = {
+		{7,3,3}, {7,7,1}, {8,3,1}, {11,3,3}, {11,7,16}, {11,23,4},
+	};
+	static const struct ua_classic_span tube_init[] = {
+		{6,365,1}, {6,371,16}, {6,387,2}, {6,390,8}, {6,431,1}, {6,790,3},
+		{7,3,1}, {7,7,2}, {7,10,16}, {7,26,16}, {7,42,9}, {10,3,1}, {10,7,12}, {10,20,1},
+		{13,3,1}, {13,5,1}, {13,7,1}, {13,12,1},
+	};
+	static const struct ua_classic_span tube_live[] = {
+		{6,29,1}, {6,39,4}, {6,44,1}, {6,356,10}, {6,365,1}, {6,371,16}, {6,387,2},
+		{7,7,2}, {7,7,1}, {7,10,16}, {7,26,16}, {7,42,2}, {7,50,1},
+		{10,7,12}, {10,7,4}, {10,20,1},
+	};
 	static const struct ua_classic_span eqp_init[] = {
 		{6,19,4}, {6,24,2}, {10,3,1}, {10,7,4}, {13,3,1}, {13,7,16}, {13,23,8}, {13,32,1},
 	};
@@ -347,6 +368,21 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		if ((p->id == 2130 || p->id == 2120) && row >= 10 && row <= 13)
 			return (word == 3 && count == 3) || (word == 7 && count == 1);
 		switch (p->id) {
+		case 2153:
+			ALLOW(maag_init);
+			return (row == 9 || (row >= 12 && row <= 15)) &&
+			       ((word == 3 && count == 3) || (word == 7 && count == 16) ||
+				(word == 23 && count == 15));
+		case 2076:
+		case 2077:
+			return AT(6,24,2) || AT(10,3,1) || AT(10,7,4) || AT(13,3,1) ||
+			       AT(13,7,16) || AT(13,23,16) ||
+			       (p->id == 2076 ? AT(6,17,6) || AT(13,39,16) : AT(6,19,4) || AT(13,40,1));
+		case 2122:
+			ALLOW(tube_init);
+			if (row >= 17 && row <= 19)
+				return (word == 3 && count == 3) || (word == 7 && count == 1);
+			return row == 6 && count == 16 && word >= 29 && word <= 349 && (word - 29) % 16 == 0;
 		case 2080:
 			ALLOW(neve_legacy);
 			return AT(6,7,4) || AT(6,124,10) || AT(6,150,2) || AT(6,155,1) ||
@@ -383,6 +419,17 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 	if (!live && p->id != 2181)
 		return false;
 	switch (p->id) {
+	case 2153:
+		return AT(13,25,13) || AT(13,25,5) ||
+		       (row == 13 && word >= 30 && word <= 36 && count == 1);
+	case 2076:
+		return AT(10,7,4) || AT(13,7,16) || AT(13,23,16) || AT(13,39,9) || AT(13,54,1) ||
+		       AT(13,7,1) || AT(13,28,16) || AT(13,44,4) || AT(13,23,5);
+	case 2077:
+		return AT(10,7,4) || AT(13,7,16) || AT(13,23,8) || AT(13,40,1);
+	case 2122:
+		ALLOW(tube_live);
+		return row == 6 && count == 16 && word >= 52 && word <= 340 && (word - 52) % 16 == 0;
 	case 2080:
 		ALLOW(neve_legacy);
 		return AT(6,163,3) || AT(6,175,4) || AT(6,181,1) || AT(6,163,1) || AT(6,177,1) ||
@@ -866,6 +913,132 @@ static bool ua_neve_write(const u32 *cmd, unsigned int nw, u32 next, u32 *advanc
 }
 #undef NEVE_BATCH
 
+/* EQP and MEQ on the Pro have separate 20-word coefficient banks.
+ * Helios always republishes its phase and level in a second atomic group. */
+static bool ua_grid_eq(u32 id, const u32 *cmd, unsigned int nw, u32 next, u32 *advance)
+{
+	static const struct ua_classic_span eqp[] = {
+		{13,7,MARK}, {13,28,20}, {13,54,MARK},
+	};
+	static const struct ua_classic_span meq[] = {
+		{13,7,MARK}, {13,8,20}, {13,54,MARK},
+	};
+	static const struct ua_classic_span helios[] = {
+		{13,7,MARK}, {13,8,23}, {13,40,MARK},
+		{10,7,SECOND_MARK}, {10,8,1}, {10,9,1}, {10,10,SECOND_MARK},
+	};
+	static const struct ua_classic_span air[] = { {13,25,5}, {13,35,1} };
+	unsigned int i;
+
+	switch (id) {
+	case 2153:
+		*advance = 0;
+		if (nw == 4 && cmd[0] == 0x00140004 && !cmd[2]) {
+			if (cmd[1] == 0x0d000024)
+				return !cmd[3] || cmd[3] == ONE;
+			return cmd[1] >= 0x0d00001e && cmd[1] <= 0x0d000022 &&
+			       cmd[3] && cmd[3] <= 0x40000000;
+		}
+		return BATCH(air, 0x41200000) && !cmd[6] && !cmd[7] && cmd[11] <= ONE;
+	case 2076:
+		return nw == 31 && !cmd[7] &&
+		       (BATCH(meq, 0x40000000) ||
+			(BATCH(eqp, 0x40000000) && cmd[8] == ONE && !cmd[9] && !cmd[10]));
+	case 2077:
+		*advance = 6;
+		if (!BATCH(helios, 0x40a00000) || cmd[7] || cmd[41] ||
+		    (cmd[45] & 0x7fffffff) > 0x40800000)
+			return false;
+		/* Only the third coefficient of the first five triples can
+		 * exceed unity. The third section reaches 4.34 at high boost. */
+		for (i = 1; i < 23; i++)
+			if ((i > 15 || i % 3) && (cmd[7 + i] & 0x7fffffff) > ONE)
+				return false;
+		return true;
+	}
+	return false;
+}
+
+/* The five 610-B gain positions have large, highly nonuniform coefficient
+ * vectors. Pin every complete LE32 write between markers, including headers.
+ * EQ edits also republish one of the same five sequenced tails. */
+static bool ua_tube_pin(const u32 *cmd, unsigned int n, const char *pin)
+{
+	u8 digest[32];
+	char hex[65];
+
+	sha256((const u8 *)cmd, n * sizeof(*cmd), digest);
+	*bin2hex(hex, digest, sizeof(digest)) = 0;
+	return !strcmp(pin, hex);
+}
+
+static bool ua_grid_tube(const u32 *cmd, unsigned int nw, u32 next, u32 *advance)
+{
+	static const char * const curves[] = {
+		"a33deb9360599402500caeab28aab3ca582e3a6e72d9886155cb4e6f56427505",
+		"ad8f5a61cae500df45933e2b90db9d074563e1a0f4ab5721a3cf79965fcfadd6",
+		"aabb3bc5188f420716cf90b14ae18c6e01a24097ed0fc3f5669c705259746167",
+		"3b27d1a855ac61fc643784b9a17a5ab3487828c3c0886b7fd09c28b0ac660c54",
+		"f8bad714886e1a8e9e3e609d734b21f311695b723e1fdedabd526b22b04963aa",
+	};
+	static const char * const tails[] = {
+		"1d4599386dd59661ea4eda0ced6bc1c738f73db6bb34a996c04fe54da5d658f2",
+		"509c830e2cb43d868c05331b306e3782ac1a12d9e62f9220d6b49be509ca107b",
+		"2a085d410eae8832d29bc52e585949d51653207130e86f9637575128adf6ea66",
+		"15c03fb2a4cc03323f0b69f5c0f185954ad96dd55f3b4fd2053a595972ee4bea",
+		"07e5785929a373354462fe925f3ca1e679603fbfbfce53329991c2f9eef140e9",
+	};
+	static const struct ua_classic_span gain[] = { {6,29,MARK}, {6,365,MARK} };
+	static const struct ua_classic_span bands[] = {
+		{7,7,MARK}, {7,10,6}, {7,16,6}, {7,22,6}, {7,28,8}, {7,36,8}, {7,50,MARK},
+	};
+	static const struct ua_classic_span output[] = {
+		{10,7,MARK}, {10,10,1}, {10,8,1}, {10,9,1}, {10,20,MARK},
+	};
+	unsigned int first = 0, end = ARRAY_SIZE(tails), i;
+
+#define TAGS(c,offset,seq) (ua_classic_batch(c, 4, gain, 1, 0, seq) && \
+			    ua_classic_batch(c + offset, 4, gain + 1, 1, 0, seq))
+	if (nw == 20)
+		return BATCH(output, 0x41000000) && cmd[7] == 0x409665a5 &&
+		       (cmd[11] & 0x7fffffff) <= 0x40000000 &&
+		       (!cmd[15] || (cmd[15] == ONE && !cmd[11]));
+	if (nw == 453) {
+		first = cmd[377];
+		end = first + 1;
+		if (first >= ARRAY_SIZE(curves) || !TAGS(cmd, 24, next) || !TAGS(cmd + 28, 350, next + 1) ||
+		    !ua_tube_pin(cmd + 4, 20, "c614a242771a89232f49c516ec117b06283ec278ab53caad85e375e859806e86") ||
+		    !ua_tube_pin(cmd + 32, 346, curves[first]))
+			return false;
+		cmd += 382;
+		next += 2;
+		*advance = 9;
+	} else if (nw == 128) {
+		/* Only the first filter gain exceeds two. The last two sections
+		 * are invariant at the pinned low/high frequency selections. */
+		if (!ua_classic_batch(cmd, 57, bands, ARRAY_SIZE(bands), 0x43000000, next) ||
+		    cmd[7] || cmd[16] || cmd[17] != ONE || cmd[25] || cmd[26] != ONE ||
+		    !ua_tube_pin(cmd + 31, 22, "e038e8dcc6216e8d013293bf978b7b04e0f3cb14b8a67ac04843a83b6b916178"))
+			return false;
+		for (i = 9; i < 31; i++)
+			if ((cmd[i] & 0x7fffffff) > 0x40000000)
+				return false;
+		cmd += 57;
+		next++;
+		*advance = 6;
+	} else {
+		return false;
+	}
+	if (!TAGS(cmd, 60, next) ||
+	    !ua_tube_pin(cmd + 64, 7, "6a1ffc61149d340c5dd70e8d6b0de5d2fa01669317d8d48488157a352b080d20"))
+		return false;
+#undef TAGS
+	for (i = first; i < end; i++)
+		if (ua_tube_pin(cmd + 4, 56, tails[i]))
+			return true;
+	return false;
+}
+
 /* One native edit. The service validates full pre/post observations.
  * The offline mapper reserves two unused sequences for each bank.
  * Advance only on a successful, epoch-checked publication. */
@@ -876,6 +1049,12 @@ static bool ua_classic_write(const struct ua_mkii_classic *p, const u32 *cmd,
 		return false;
 	*advance = 3;
 	switch (p->id) {
+	case 2153:
+	case 2076:
+	case 2077:
+		return ua_grid_eq(p->id, cmd, nw, next, advance);
+	case 2122:
+		return ua_grid_tube(cmd, nw, next, advance);
 	case 2080:
 		return ua_neve_legacy_write(cmd, nw, next, advance, p->base ? p->base - 6 : p->input ? 4 : 0);
 	case 2190:

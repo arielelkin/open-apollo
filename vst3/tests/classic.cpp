@@ -86,16 +86,20 @@ int main(int argc, char** argv) {
     static_assert(compiledTitle.stereo == stereo);
     constexpr bool legacy = std::string_view(OA_KEY) == "neve88legacy";
     constexpr bool neve = std::string_view(OA_KEY) == "neve88";
-    if (stereo || std::string_view(OA_KEY) == "eqp" || legacy || neve) {
+    {
         const auto info = factory.classInfos();
         const auto found = std::find_if(info.begin(), info.end(),
                                         [&](const auto& entry) { return entry.ID() == effect; });
         check(found != info.end());
-        check(found->name() == (legacy ? "Open Apollo Neve 88RS Legacy" :
-                                neve ? "Open Apollo Neve 88RS" :
-                                eqpst ? "Open Apollo Pultec EQP-1A Legacy Stereo" :
-                                stereo ? "Open Apollo AKG BX 20 Stereo" : "Open Apollo Pultec EQP-1A Legacy"));
-        check(found->subCategoriesString() == (eqpst ? "Fx|EQ|Stereo" : stereo ? "Fx|Reverb|Stereo" : "Fx|EQ|Mono"));
+        check(found->name() == OA_NAME);
+        check(found->subCategoriesString() == effectCategory);
+        if (stereo || std::string_view(OA_KEY) == "eqp" || legacy || neve) {
+            check(found->name() == (legacy ? "Open Apollo Neve 88RS Legacy" :
+                                    neve ? "Open Apollo Neve 88RS" :
+                                    eqpst ? "Open Apollo Pultec EQP-1A Legacy Stereo" :
+                                    stereo ? "Open Apollo AKG BX 20 Stereo" : "Open Apollo Pultec EQP-1A Legacy"));
+            check(found->subCategoriesString() == (eqpst ? "Fx|EQ|Stereo" : stereo ? "Fx|Reverb|Stereo" : "Fx|EQ|Mono"));
+        }
     }
     auto component = factory.createInstance<IComponent>(effect);
     check(component && component->initialize(nullptr) == kResultOk);

@@ -561,6 +561,10 @@ response on Virtual 1 remain unverified on hardware.
 | `reve` | 1176LN Rev E | Offline grid of 33 Input and Output positions each, five Attack and Release positions each, and 11 Ratio settings |
 | `bx20` | AKG BX 20 | Low Cut (Off or 80 Hz), Bass and Treble at 33 positions each, Predelay and Decay 1 at 513 each |
 | `eqp` | Pultec EQP-1A Legacy | LF Boost and HF Boost at 33 positions each, with Low Freq at 20, 30, 60 or 100 Hz |
+| `maag` | Maag EQ4 | Sub, 40 Hz, 160 Hz, 650 Hz, 2.5 kHz and Air Gain at 21 positions each, Air Band and In/Out |
+| `helios` | Helios Type 69 Legacy | Mid Freq, Mid Gain at nine positions, Mid Type, Hi Shelf Gain, Phase and Level at 33 positions |
+| `pultecpro` | Pultec-Pro Legacy | LF Boost, HF Boost, Mid Dip and HM Peak at nine positions each, Low Freq, High Freq and Mid Freq |
+| `ua610b` | UA 610-B | Input Gain, Lo and Hi EQ Gain, Polarity and Output at 33 positions |
 | `neve88legacy`, `neve88` | Neve 88RS Legacy, Neve 88RS | 38 Legacy or 39 modern controls, including gate, compressor, filters and four-band EQ |
 
 These classes share Send, Return, Mix and aligned Bypass. They have no
@@ -602,6 +606,13 @@ scripts/install-uaconsole.sh --desktop-audio --legacy1176 build-vst3/bin/Release
 It stages each marked title's matching helper and VST3. On a fixed
 profile, select the title in Console while disconnected. On a live
 profile, add the insert from the DAW's plug-in browser.
+
+For the four mono classes `maag`, `helios`, `pultecpro` and `ua610b`,
+use the live four-lane service. Each class occupies one Virtual lane.
+The 610-B Input Gain adjusts the plug-in, leaving the physical preamp
+unchanged. The remaining controls on each effect stay at their factory
+settings. These profiles have offline checks only. Wet processing and
+timing still require verification on a Twin.
 
 For both Neves use `-DOPEN_APOLLO_CLASSICS='neve88legacy;neve88'` and
 build the 1176 pair plus `OpenApolloNEVE88LEGACY`, `oa-neve88legacy-desktop`,

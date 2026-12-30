@@ -70,10 +70,10 @@ LAYOUTS = {
                    (*(_scalar(i, 13, 30+i) for i in range(5)), Group((5, 6), _AIR, _AIR),
                     _scalar(7, 13, 36))),
     "helios": Layout(2077, 24, _HELIOS_READ, (
-        Group((0, 1, 2), ((13, 8, 23),), _HELIOS),
-        Group((3, 4), ((10, 8, 2),), _HELIOS))),
+        Group((0, 1, 2, 3), ((13, 8, 23),), _HELIOS),
+        Group((4, 5), ((10, 8, 2),), _HELIOS))),
     "pultecpro": Layout(2076, 42, ((10, 7, 4), *_runs(13, 7, 48), (13, 54, 1)),
-                        (_pultec((0, 1, 2), 28), _pultec((3, 4), 8))),
+                        (_pultec((0, 1, 2, 3), 28), _pultec((4, 5, 6), 8))),
     "ua610b": Layout(2122, 68, (
         (6, 29, 1), (6, 39, 4), (6, 44, 1), *_runs(6, 52, 366), *_runs(6, 371, 389),
         (7, 7, 2), *_runs(7, 10, 44), (7, 50, 1), (10, 7, 12), (10, 20, 1)), (
@@ -97,8 +97,8 @@ class Grid:
         self.layout = layout
         self.axes = tuple(axes)
         indices = [i for group in layout.groups for i in group.indices]
-        if (sorted(indices) != list(range(len(self.axes)))
-                or any(not 0 <= value <= high <= 32768 or not step or high % step
+        if (not self.axes or sorted(indices) != list(range(len(self.axes)))
+                or any(not 0 <= value <= high <= 32768 or high == 0 or step <= 0 or high % step
                        for high, step, value in self.axes)):
             raise ValueError("invalid control grid")
         self.initial = self.padded(tuple(value for _, _, value in self.axes))
@@ -137,10 +137,12 @@ def _post(writes):
     """Read back touched addresses once, sorted in contiguous runs of up to 16."""
     spans = []
     for r, w in sorted({(r, o+j) for r, o, n in writes for j in range(max(n, 1))}):
-        if spans and spans[-1][0] == r and sum(spans[-1][1:]) == w and spans[-1][2] < 16:
-            spans[-1] = r, spans[-1][1], spans[-1][2] + 1
-        else:
-            spans.append((r, w, 1))
+        if spans:
+            row, start, count = spans[-1]
+            if row == r and start + count == w and count < 16:
+                spans[-1] = row, start, count + 1
+                continue
+        spans.append((r, w, 1))
     return tuple(spans)
 
 
@@ -177,8 +179,10 @@ class _Table(Grid):
         target = self.quantize(requested)
         if target == self.values:
             return None
-        index, = (i for i, x in enumerate(target) if x != self.values[i])
-        group = self.group(index)
+        changed = [i for i, x in enumerate(target) if x != self.values[i]]
+        if len(changed) != 1:
+            raise ValueError("one grid control per edit")
+        group = self.group(changed[0])
         bank, post = self._banks[group]
         memory = self._memory.copy()
         memory.update(zip(group.addresses(), bank[self.index(group, target)], strict=True))
@@ -209,10 +213,10 @@ class _Table(Grid):
 
 
 def load_table(raw_bytes, expected_sha256, *, key, startup):
-    layout = LAYOUTS[key]
-    if (type(raw_bytes) is not bytes or hashlib.sha256(raw_bytes).hexdigest() != expected_sha256
+    layout = LAYOUTS.get(key)
+    if (layout is None or type(raw_bytes) is not bytes or hashlib.sha256(raw_bytes).hexdigest() != expected_sha256
             or not startup or startup[0][0] != "create" or startup[0][1]["render_id"] != layout.render_id
-            or startup[0][1]["input_pair"] != [24, 32] or not raw_bytes.startswith(header(key, startup))):
+            or startup[0][1].get("input_pair") != [24, 32] or not raw_bytes.startswith(header(key, startup))):
         raise ValueError("unexpected grid or startup")
     try:
         return _Table(layout, startup, raw_bytes[_HEADER.size:])

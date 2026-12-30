@@ -144,5 +144,91 @@
     "defaults": [0, 3, 0],
     "labels": ["LF Boost", "Low Freq", "HF Boost"],
     "steps": [[], ["20 Hz", "30 Hz", "60 Hz", "100 Hz"], []]
+  },
+  "maag": {
+    "title": "UAD Maag EQ4",
+    "id": 2153,
+    "code": 21,
+    "category": "EQ",
+    "live_only": true,
+    "ordinals": [1, 2, 3, 4, 5, 6, 7, 0],
+    "maxima": [20, 20, 20, 20, 20, 20, 5, 1],
+    "defaults": [10, 10, 10, 10, 10, 0, 0, 1],
+    "strides": [1, 1, 1, 1, 1, 1, 1, 1],
+    "labels": ["Sub", "40 Hz", "160 Hz", "650 Hz", "2.5 kHz", "Air Gain", "Air Band", "In/Out"],
+    "steps": [
+      ["-5.0", "-4.5", "-4.0", "-3.5", "-3.0", "-2.5", "-2.0", "-1.5", "-1.0", "-0.5", "0.0", "0.5", "1.0", "1.5", "2.0", "2.5", "3.0", "3.5", "4.0", "4.5", "5.0"],
+      ["-5.0", "-4.5", "-4.0", "-3.5", "-3.0", "-2.5", "-2.0", "-1.5", "-1.0", "-0.5", "0.0", "0.5", "1.0", "1.5", "2.0", "2.5", "3.0", "3.5", "4.0", "4.5", "5.0"],
+      ["-5.0", "-4.5", "-4.0", "-3.5", "-3.0", "-2.5", "-2.0", "-1.5", "-1.0", "-0.5", "0.0", "0.5", "1.0", "1.5", "2.0", "2.5", "3.0", "3.5", "4.0", "4.5", "5.0"],
+      ["-5.0", "-4.5", "-4.0", "-3.5", "-3.0", "-2.5", "-2.0", "-1.5", "-1.0", "-0.5", "0.0", "0.5", "1.0", "1.5", "2.0", "2.5", "3.0", "3.5", "4.0", "4.5", "5.0"],
+      ["-5.0", "-4.5", "-4.0", "-3.5", "-3.0", "-2.5", "-2.0", "-1.5", "-1.0", "-0.5", "0.0", "0.5", "1.0", "1.5", "2.0", "2.5", "3.0", "3.5", "4.0", "4.5", "5.0"],
+      ["0.0", "0.5", "1.0", "1.5", "2.0", "2.5", "3.0", "3.5", "4.0", "4.5", "5.0", "5.5", "6.0", "6.5", "7.0", "7.5", "8.0", "8.5", "9.0", "9.5", "10.0"],
+      ["Off", "2.5 kHz", "5 kHz", "10 kHz", "20 kHz", "40 kHz"],
+      ["Out", "In"]
+    ],
+    "ids": ["sub", "low", "lowmid", "mid", "high", "airgain", "airband", "eq"]
+  },
+  "helios": {
+    "title": "UAD Helios Type 69 Legacy",
+    "id": 2077,
+    "code": 22,
+    "category": "EQ",
+    "live_only": true,
+    "ordinals": [2, 3, 4, 5, 7, 8],
+    "maxima": [7, 32768, 1, 10, 1, 32768],
+    "defaults": [4, 0, 1, 2, 0, 21846],
+    "strides": [1, 4096, 1, 1, 1, 1024],
+    "labels": ["Mid Freq", "Mid Gain", "Mid Type", "Hi Shelf Gain", "Phase", "Level"],
+    "steps": [
+      [".7 kHz", "1 kHz", "1.4 kHz", "2 kHz", "2.8 kHz", "3.5 kHz", "4.5 kHz", "6 kHz"],
+      [],
+      ["Trough", "Peak"],
+      ["-6 dB", "-3 dB", "0 dB", "2 dB", "4 dB", "6 dB", "8 dB", "10 dB", "12 dB", "14 dB", "16 dB"],
+      ["Normal", "Inverted"],
+      []
+    ],
+    "ids": ["midfreq", "midgain", "midtype", "shelf", "phase", "level"]
+  },
+  "pultecpro": {
+    "title": "UAD Pultec-Pro Legacy",
+    "id": 2076,
+    "code": 23,
+    "category": "EQ",
+    "live_only": true,
+    "ordinals": [0, 2, 4, 5, 12, 13, 15],
+    "maxima": [32768, 3, 32768, 6, 10, 32768, 32768],
+    "defaults": [0, 1, 0, 3, 0, 0, 0],
+    "strides": [4096, 1, 4096, 1, 1, 4096, 4096],
+    "labels": ["LF Boost", "Low Freq", "HF Boost", "High Freq", "Mid Freq", "Mid Dip", "HM Peak"],
+    "steps": [
+      [],
+      ["20 Hz", "30 Hz", "60 Hz", "100 Hz"],
+      [],
+      ["3 kHz", "4 kHz", "5 kHz", "8 kHz", "10 kHz", "12 kHz", "16 kHz"],
+      ["200 Hz", "300 Hz", "500 Hz", "700 Hz", "1 kHz", "1.5 kHz", "2 kHz", "3 kHz", "4 kHz", "5 kHz", "7 kHz"],
+      [],
+      []
+    ],
+    "ids": ["lfboost", "lowfreq", "hfboost", "highfreq", "midfreq", "middip", "hmpeak"]
+  },
+  "ua610b": {
+    "title": "UAD UA 610-B",
+    "id": 2122,
+    "code": 24,
+    "category": "EQ",
+    "live_only": true,
+    "ordinals": [2, 5, 7, 3, 9],
+    "maxima": [4, 10, 10, 1, 32768],
+    "defaults": [2, 5, 5, 0, 16384],
+    "strides": [1, 1, 1, 1, 1024],
+    "labels": ["Input Gain", "Lo EQ Gain", "Hi EQ Gain", "Polarity", "Output"],
+    "steps": [
+      ["-10 dB", "-5 dB", "0 dB", "+5 dB", "+10 dB"],
+      ["-9 dB", "-6 dB", "-4.5 dB", "-3 dB", "-1.5 dB", "0 dB", "+1.5 dB", "+3 dB", "+4.5 dB", "+6 dB", "+9 dB"],
+      ["-9 dB", "-6 dB", "-4.5 dB", "-3 dB", "-1.5 dB", "0 dB", "+1.5 dB", "+3 dB", "+4.5 dB", "+6 dB", "+9 dB"],
+      ["In 0", "Out 180"],
+      []
+    ],
+    "ids": ["gain", "low", "high", "polarity", "output"]
   }
 }

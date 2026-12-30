@@ -364,6 +364,7 @@ case "$key" in
   1176se|reva|ae|reve) compiler=compile_fet ;;
   bx20) compiler=compile_bx20 ;;
   eqp) compiler=compile_eqp ;;
+  maag|helios|pultecpro|ua610b) compiler=compile_grid ;;
   neve88|neve88legacy) compiler=compile_neve ;;
 esac
 python3 -B "mixer-engine/tools/$compiler.py" "${inputs[@]}" --plan "$WORK/$key"
@@ -390,6 +391,15 @@ mixed changes and restoration. The other seven settings stay at their
 startup values, including the 4 kHz high boost frequency. The service
 accepts the pinned mono startup and bank for attended validation. Twin
 desktop audio and wet response remain untested on hardware.
+
+The mono `maag`, `helios`, `pultecpro` and `ua610b` profiles require the
+four-lane live owner. The grid compiler sweeps every combination within
+each group of interacting controls. It then mixes changes across groups,
+restores the factory preset and compares the complete ordered edits and
+readbacks to the mapper. For example, Pultec-Pro Legacy uses 2,268 EQP
+combinations and 891 MEQ combinations. Each section retains its last
+confirmed coefficients while the other changes. These checks use a
+memory transcript. They provide no measurement of audio on the device.
 
 Follow the [additional VST3 staging instructions](../vst3/README.md#additional-mono-inserts)
 to build the matching desktop worker and DAW module.
