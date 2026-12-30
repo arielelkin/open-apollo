@@ -2,6 +2,7 @@
 from itertools import product
 import unittest
 
+from twin_fakes import HERE  # noqa: F401  import the checkout's service package
 from twin_service.profile import INPUT_FX_CODES, pack_control, pack_input, unpack_control, unpack_input, valid_chain
 
 
@@ -14,7 +15,7 @@ class Packets(unittest.TestCase):
                     mixed = len({c % 2 for c in codes}) > 1
                     modern = sum(c in (19, 20) for c in codes)
                     legacy = sum(c in (17, 18) for c in codes)
-                    fits = not mixed and modern + n <= 4 and (not modern or n <= 2) and modern <= 1
+                    fits = not mixed and (not modern or n <= 2) and modern <= 1
                     self.assertEqual(valid_chain(codes), fits and (n < 4 or legacy < 2))
                     if valid_chain(codes):
                         self.assertEqual(unpack_input(pack_input(index, codes)), (index, codes))

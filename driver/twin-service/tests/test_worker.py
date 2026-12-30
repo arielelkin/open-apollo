@@ -500,6 +500,37 @@ class Session(Offline):
         insert.clear_resources()
         self.assertFalse(folder.exists())
 
+    def test_recover_complete_chain_only_with_installed_profiles(self):
+        modules = {sha256(bytes([i])).hexdigest(): bytes([i]) for i in range(10)}
+        first = tuple(modules)[:3]
+        second = tuple(modules)[2:]
+        folder = worker.FW.parent / "universal-audio"
+        self.use(patch.multiple(insert, FW=worker.FW, ROOT=worker.ROOT, check_conflicts=Mock(), trusted=Mock()))
+        self.use(patch.object(trusted, "trusted"))
+        (worker.ROOT / "desktop_classics.py").touch()
+        (worker.ROOT / "desktop-neve88legacy").touch()
+        bank = worker.ROOT / "classic-neve88legacy"
+        bank.mkdir()
+        (bank / "startup.json").write_bytes(b"synthetic")
+        files = Mock(return_value={pin + ".bill": pin for pin in second})
+        self.use(patch.dict(sys.modules, desktop_1176=SimpleNamespace(MODULES=first),
+                            desktop_classics=SimpleNamespace(PROFILES={"neve88legacy": None}, files=files)))
+        saved = self.base / "copy"
+        with insert.resources(modules):
+            shutil.copytree(folder, saved)
+        saved.rename(folder)
+        with self.assertRaisesRegex(RuntimeError, "unrecognized"):
+            insert.clear_resources()
+        (worker.ROOT / "desktop-live-chains").touch()
+        missing = folder / "plugins/modules" / (first[0] + ".bill")
+        missing.unlink()
+        with self.assertRaisesRegex(RuntimeError, "unrecognized"):
+            insert.clear_resources()
+        missing.write_bytes(modules[first[0]])
+        missing.chmod(0o600)
+        insert.clear_resources()
+        self.assertFalse(folder.exists())
+
     def test_staged_eqp_recovery_matches_the_installed_pair(self):
         modules = {sha256(bytes([i])).hexdigest(): bytes([i]) for i in range(7)}
         folder = worker.FW.parent / "universal-audio"

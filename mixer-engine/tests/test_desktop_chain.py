@@ -129,3 +129,38 @@ def test_local_staged_chain_and_independent_controls(rig, monkeypatch, tmp_path,
             assert 0 <= host.input_meter(effect=i) <= 65536
     host.destroy(running=True)
     assert host.inserts == 1 and host.edits == len(codes)
+
+
+def test_local_conflict_keeps_both_banks_and_lost_route_stops_chain(rig, monkeypatch):
+    import errno
+
+    if "OA_TEST_INPUT_BANK" not in os.environ:
+        pytest.skip("optional 1176 bank")
+    bundle = local_inputs()[14]
+    monkeypatch.setattr(d, "FILES", _PINNED_FILES)
+    bank = d.load_bundle(os.environ["OA_TEST_INPUT_BANK"])
+    host, memory = editable_lease(rig, bundle, bank, additional=[(bundle, bank)])
+    assert host.start()
+    original = [c.values for c in host._input_controls]
+    service = rig.driver.service.side_effect
+
+    def conflict(instance, **kwargs):
+        if "writes" in kwargs:
+            raise OSError(errno.EADDRINUSE, "Direct enabled")
+        return service(instance, **kwargs)
+
+    rig.driver.service.side_effect = conflict
+    assert host.input_set(1, 8192, effect=1) is None
+    assert host.bound and [c.values for c in host._input_controls] == original
+    assert not any(step[0] == "write" for step in memory.calls)
+    rig.driver.service.side_effect = service
+    assert host.input_set(1, 8192, effect=1) == 8192
+    assert host._input_controls[0].values == original[0]
+    # The second title's tap must still match after a first-title edit.
+    memory.memory[16, 4] = 4
+    with pytest.raises(RuntimeError, match="route changed"):
+        host.input_set(0, 8192)
+    assert not host.bound and host.edits == 1
+    with pytest.raises(RuntimeError):
+        host.input_set(1, 8192, effect=1)
+    assert sum(step[0] == "write" for step in memory.calls) == 2
