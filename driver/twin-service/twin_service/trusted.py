@@ -162,10 +162,10 @@ def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_
         need(info("mkii_eqpst") == "1", "eqpst requires a driver with mkii_eqpst=1")
     if neve88:
         revision = info("mkii_neve88")
-        need(live_lanes == 4 and revision in ("1", "2"),
+        need(live_lanes == 4 and revision in ("1", "2", "3"),
              "Neve 88RS requires a four-lane driver with mkii_neve88 support")
-        need("neve88" not in neve88 or revision == "2",
-             "modern Neve 88RS requires the powered profile (mkii_neve88=2)")
+        need(revision == "3",
+             "88RS controls require the full mono profile (mkii_neve88=3)")
     if classics or live_inserts:
         need(insert and "mkii_classic" in names, "missing additional Virtual 1 driver profiles")
     depends = info("depends")

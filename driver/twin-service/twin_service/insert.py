@@ -631,7 +631,7 @@ class LiveInsertLease(InsertLease):
             if ln:
                 limit = 4 if knob == 4 else 32768
             else:
-                limit = 1 if knob == 4 else 32768
+                limit = 1 if knob in (4, 5, 8, 10, 12, 14, 16, 18, 20, 22, 24, 25, 26, 29, 30, 36, 37) else 32768
             if raw > limit:
                 return 1
             panel = (self.device.proc / "mixer_state").read_text()

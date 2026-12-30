@@ -538,9 +538,10 @@ the 1176LN Legacy.
 
 Neve 88RS and 88RS Legacy automatically use their original artwork with the matching
 specs and imported images. Include `--spec neve_88rs --spec neve_88rs_legacy` in the
-[artwork import](#editor-and-artwork) to build them. The four highlighted gain knobs
-and EQ switch accept edits. The dimmed controls are unavailable. Without the matching
-resources, the compact five-control editor still works.
+[artwork import](#editor-and-artwork) to build them. On the first page, edit
+the four highlighted gain knobs and the EQ switch. Use the page button
+next to Bypass to reach the other controls. Shift-click to go back.
+The compact editor provides all pages without any artwork.
 
 The live Twin desktop has run 1176LN Legacy and LA-2A Gray on hardware.
 Other titles await desktop qualification. Rev E is available for offline
@@ -560,7 +561,7 @@ response on Virtual 1 remain unverified on hardware.
 | `reve` | 1176LN Rev E | Offline grid of 33 Input and Output positions each, five Attack and Release positions each, and 11 Ratio settings |
 | `bx20` | AKG BX 20 | Low Cut (Off or 80 Hz), Bass and Treble at 33 positions each, Predelay and Decay 1 at 513 each |
 | `eqp` | Pultec EQP-1A Legacy | LF Boost and HF Boost at 33 positions each, with Low Freq at 20, 30, 60 or 100 Hz |
-| `neve88legacy`, `neve88` | Neve 88RS Legacy, Neve 88RS | Four band gains at 129 positions each and EQ In/Out |
+| `neve88legacy`, `neve88` | Neve 88RS Legacy, Neve 88RS | 38 Legacy or 39 modern controls, including gate, compressor, filters and four-band EQ |
 
 These classes share Send, Return, Mix and aligned Bypass. They have no
 gain-reduction meter. The fixed profile selects one title per cold
@@ -607,12 +608,33 @@ build the 1176 pair plus `OpenApolloNEVE88LEGACY`, `oa-neve88legacy-desktop`,
 `OpenApolloNEVE88` and `oa-neve88-desktop`. Use the live four-lane
 service with a separate `--classic` for each private profile. Each mono
 class requires its own board authorization. EQ starts **Out**. Select
-**In** to hear the four gain controls. Both editors show the fixed
-frequencies and use 0% for the centre of each nonlinear gain knob.
-Negative positions cut and positive positions boost. Frequency, bandwidth, dynamics
-and other channel-strip settings remain at their startup values. EQ Out
-only disables the EQ section. Use VST3 Bypass for a dry comparison.
-The 88RS paths have software tests and await Twin hardware validation.
+**In** to hear the four gain controls. Each has 129 positions with
+0% at the centre. Negative positions cut and positive positions boost.
+The other dials show 0–100% of knob travel. The four frequency selectors
+have nine positions and the two mid-band Q controls have five. Most
+remaining dials have 65 positions. Legacy Output and compressor Gain
+have 33 each. The factory cell always restores the original position.
+
+Enable Gate or Compressor separately. Gate hysteresis at minimum selects
+expansion. Compressor release at maximum selects Auto. HP and LP have
+independent switches. EQ Sidechain and EQ Pre-Dyn select the native
+dynamics routing. Both editions have Phase and Output. The newer class
+also exposes Level. These mono presets keep native Power on. Use VST3
+Bypass for a dry comparison. Input Select, Line Gain, Mic Gain, Pad and
+SC-Link are unavailable in the newer class. No Unison relay control,
+stereo linking or dynamics meter is implied.
+
+Regenerate both private banks using `mixer-engine/tools/compile_neve.py`
+after `build_virtual.py`. Use a matching owner, service and driver with
+`mkii_neve88=3`. Rebuild all VST3 bundles with the PCM worker because the
+shared audio queues now carry up to 64 positions. The original Neve host
+parameter IDs and five-control presets remain readable. Expanding a preset
+applies factory values for the additional controls.
+
+Offline sweeps compare the emitted words, marker order, readbacks and
+position vectors to the native mono setters. The additional controls
+still need hardware validation, including the gate's expander latch and
+wet/dry comparisons on each route.
 
 ### BX 20 startup and tails
 

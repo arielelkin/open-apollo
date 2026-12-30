@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Synthetic mono EQ transactions and optional local pin verification."""
+"""Synthetic mono strip transactions and optional local pin verification."""
 import hashlib
 import json
 import os
@@ -11,7 +11,7 @@ import pytest
 
 import neve_table as table
 from legacy_1176 import VirtualControls
-from tools.compile_neve import ORDINALS, compile_records, sweep, verify_input_records
+from tools.compile_neve import ORDINALS, _visible, sweep, verify_records
 
 
 def synthetic(key):
@@ -20,8 +20,19 @@ def synthetic(key):
     startup.extend(["read", r, o, [0] * n] for r, o, n in spans)
     startup.append(["start"])
     raw = table._HEADER.pack(table._MAGIC, key.encode(), table._startup_hash(startup))
-    for width in table._widths(key):
-        raw += b"".join(bytes(4) + struct.pack("<I", i ^ 64) * (width-1) for i in range(129))
+    sizes = tuple(map(len, table.grid(key)))
+    preset = tuple(table._position(v, s) for v, s in zip(table.defaults(key), table.strides(key)))
+    for axes, refs in table._layout(key):
+        neutral = table._index(axes, sizes, preset)
+        count = table.prod(sizes[i] for i in axes)
+        pack = struct.Struct(f"<{len(refs)}I").pack
+        def row(cell):
+            if key == "neve88" and axes == table._ROUTES:
+                return pack(32 + cell // 16, 0)
+            if key == "neve88legacy" and axes == table._ROUTES:
+                return pack(0, (cell // 16) * 0x3f800000, 0, 0)
+            return pack(*([cell ^ neutral] * len(refs)))
+        raw += b"".join(map(row, range(count)))
     return raw, startup
 
 
@@ -30,7 +41,7 @@ def load(key, raw, startup):
 
 
 def transactions(t):
-    for i, value in sweep():
+    for i, value in sweep(t._key):
         target = list(t.values)
         target[i] = value
         edit = t.plan(tuple(target))
@@ -46,13 +57,59 @@ def transactions(t):
 
 
 @pytest.mark.parametrize("key", table._IDS)
-def test_complete_replay_and_corrupt_readback(key):
-    raw, startup = synthetic(key)
-    records = list(transactions(load(key, raw, startup)))
-    assert compile_records(key, startup, records) == raw
-    records[-1][2][-1][2] += 1
-    with pytest.raises(ValueError, match="transaction differs"):
-        compile_records(key, startup, records)
+def test_all_positions_and_charges(key):
+    import sys
+    from unittest.mock import patch
+
+    root = Path(__file__).parents[2]
+    with patch.object(sys, "path", [str(root / "driver/twin-service"), *sys.path]):
+        from twin_service.validation import INPUT_COST
+    spec = json.loads((root / "vst3/classics.json").read_bytes())[key]
+    assert tuple(spec["ordinals"]) == ORDINALS[key]
+    assert tuple(spec["defaults"]) == table.defaults(key)
+    assert tuple(spec["maxima"]) == table.maxima(key)
+    assert tuple(spec["strides"]) == table.strides(key)
+    assert len(set(spec["ids"])) == len(spec["labels"]) == len(spec["ordinals"])
+    t = load(key, *synthetic(key))
+    costs = INPUT_COST[key]
+    assert len(costs.edits) == len(t.values)
+    seen = set()
+    for i, values, calls in transactions(t):
+        seen.add(i)
+        before = next(j for j, c in enumerate(calls) if c[0] == "write")
+        words = calls[before][1]
+        cursor = count = 0
+        while cursor < len(words):
+            count += 1
+            cursor += words[cursor] & 0xffff
+        supplemental = 0 if key == "neve88legacy" else 1 + (i in table._ROUTES)
+        assert before + (key == "neve88") == costs.before_write
+        assert (len(calls) + 4 + supplemental, count) == costs.edits[i]
+    assert seen == set(range(len(t.values)))
+    assert t.values == table.defaults(key)
+
+
+@pytest.mark.parametrize("key", table._IDS)
+def test_independent_grids_and_gate_switch(key):
+    t = load(key, *synthetic(key))
+    for i, stride in enumerate(table.strides(key)):
+        for raw in tuple(table.grid(key))[i]:
+            target = list(t.values)
+            target[i] = raw
+            assert t.quantize(tuple(target)) == tuple(target)
+        if stride > 1:
+            raw = table.defaults(key)[i]
+            target = list(t.values)
+            target[i] = table._position(raw, stride) * stride
+            assert t.quantize(tuple(target)) == t.values
+    for i in (5, 12, 14, 15, 17, 26, 27, 24, 25, 28, 29, 30, 0, 4):
+        target = list(t.values)
+        target[i] = table.maxima(key)[i]
+        edit = t.plan(tuple(target))
+        assert edit and edit.values == tuple(target)
+        t.commit(edit, edit.after)
+    assert t.values[5] == t.values[12] == t.values[4] == 1
+    assert t.values[0] == t.values[28] == 32768
 
 
 @pytest.mark.parametrize("key", table._IDS)
@@ -80,7 +137,7 @@ def test_bank_binding_and_retirement(key):
         t.plan(t.values)
     with pytest.raises(ValueError):
         t.commit(edit, edit.after[:-1])
-    assert t.values == table._INITIAL
+    assert t.values == table.defaults(key)
     with pytest.raises(RuntimeError):
         t.plan(t.values)
 
@@ -94,12 +151,12 @@ def test_legacy_retains_partner_and_sequence_order():
     second = t.plan((0, 32768, *t.values[2:]))
     assert second.words[7:15] == first.words[7:15]
     t.commit(second, second.after)
-    switch = t.plan((*t.values[:4], 1))
+    switch = t.plan((*t.values[:4], 1, *t.values[5:]))
     assert len(switch.words) == 206
     assert switch.words[3] == 136 and switch.words[-1] == 141
     assert switch.after[0][2][6] == 0x3f800000
     t.commit(switch, switch.after)
-    assert t.plan(table._INITIAL[:1] + t.values[1:]).words[3] == 154
+    assert t.plan(table.defaults(key)[:1] + t.values[1:]).words[3] == 154
 
 
 def test_newer_owner_checks_switch_on_bind_before_and_after():
@@ -123,7 +180,7 @@ def test_newer_owner_checks_switch_on_bind_before_and_after():
     controls = VirtualControls(service, SimpleNamespace(dsp=1), t)
     controls.verify()
     with pytest.raises(ValueError, match="unconfirmed"):
-        controls.service((*t.values[:4], 1))
+        controls.service((*t.values[:4], 1, *t.values[5:]))
     assert checks == [32, 32, 32]
     with pytest.raises(RuntimeError, match="retired"):
         controls.verify()
@@ -151,28 +208,33 @@ def test_private_replay(key):
         assert shadow[22, 0] == 32
         assert t.observations[-1] == (22, 0, (32,))
     examples = json.loads((folder / "examples.json").read_bytes())
-    assert len(examples) == 20
+    assert len(examples) == 4 * len(t.values)
     for example in examples:
         edit = t.plan(tuple(example["values"][i] for i in ORDINALS[key]))
-        calls = [["read", r, o, list(data)] for r, o, data in edit.before if (r, o) != (22, 0)]
+        calls = [["read", r, o, list(data)] for r, o, data in _visible(edit.before, (22, 0))]
         calls.append(["write", list(edit.words)])
-        calls.extend(["read", r, o, list(data)] for r, o, data in edit.after if (r, o) != (22, 0))
+        calls.extend(["read", r, o, list(data)] for r, o, data in _visible(edit.after, (22, 0)))
         assert calls == example["calls"]
         t.commit(edit, edit.after)
         if key == "neve88":
-            assert t.observations[0][2][1:3] == (wet, 0)
-    assert t.values == table._INITIAL
-    t = desktop_classics.load_table(key, startup, raw)
-    assert compile_records(key, startup, transactions(t)) == raw
-    assert t.values == table._INITIAL
+            assert t.observations[0][2][1] > 0 and t.observations[0][2][2] == 0
+    assert t.values == table.defaults(key)
+    if key == "neve88":
+        assert t.observations[0][2][1:3] == (wet, 0)
 
 
 def physical_fixture(key, tap):
     raw, startup = synthetic(key)
     rid = table._IDS[key]
     mask = (0x140006, (6 << 24) | 1, 2, 1, 1, 4)
+    def blocks(shift):
+        for _, r, o, values in startup[1:-1]:
+            yield from table._encode(r + shift, o, values)
+
+    initial = tuple(blocks(0))
+    moved = tuple(blocks(4))
     startup[0][1].update(resources=["stub"], scratch=[0, 0, 0],
-                         commands=[*table._encode(6, 8, (1,)), *table._encode(22, 0, (32,)), *mask])
+                         commands=[*initial, *table._encode(6, 8, (1,)), *table._encode(22, 0, (32,)), *mask])
     startup[1:1] = [["read", 6, 1, [1, 1]], ["read", 6, 4, [4]]]
     startup.extend([["read", 6, 1, [1, 1]], ["read", 6, 4, [4]]])
     raw = table._HEADER.pack(table._MAGIC, key.encode(), table._startup_hash(startup)) + raw[table._HEADER.size:]
@@ -180,7 +242,7 @@ def physical_fixture(key, tap):
              ["read", 10, 1, [1, 1]], ["read", 10, 4, [tap]]]
     delay = 145 if key == "neve88" and tap == 4 else 200
     recipe = dict(startup[0][1], input_pair=[1, 32], chain=True, stage=True, dsp=1,
-                  commands=[*table._encode(10, 8, (1,)), *table._encode(26, 0, (32,)),
+                  commands=[*moved, *table._encode(10, 8, (1,)), *table._encode(26, 0, (32,)),
                             0x140006, (10 << 24) | 1, 2, 1, 1, tap])
     data = [["read", r+4, o, values] for _, r, o, values in startup[3:-3]]
     return raw, startup, [["create", recipe], ["read", 1, 16, [delay]], *route, *data, ["start"], *route]
@@ -197,7 +259,7 @@ def test_physical_binding(key, tap):
 
     t = bind()
     assert t.observations[0][0] == (10 if key == "neve88legacy" else 21)
-    assert t.plan((*t.values[:4], 1)).words[1] >> 24 == (10 if key == "neve88legacy" else 26)
+    assert t.plan((*t.values[:4], 1, *t.values[5:])).words[1] >> 24 == (10 if key == "neve88legacy" else 26)
     physical[0][1]["commands"][3] ^= 1
     with pytest.raises(ValueError, match="initializer"):
         bind()
@@ -228,8 +290,8 @@ def test_private_input_transactions(key, mode):
                                    startup=startup, physical=physical)
     evidence = Path(root).parent / "captures" / f"{key}-{mode}.jsonl"
     with evidence.open() as stream:
-        verify_input_records(key, moved, physical, map(json.loads, stream))
-    assert moved.values == table._INITIAL
+        verify_records(key, moved, physical, map(json.loads, stream))
+    assert moved.values == table.defaults(key)
 
 
 def test_reject_incomplete_or_different_physical_mapper_transaction():
@@ -241,13 +303,13 @@ def test_reject_incomplete_or_different_physical_mapper_transaction():
                                       key=key, startup=startup, physical=physical)
 
     records = list(transactions(bind()))
-    verify_input_records(key, bind(), physical, records)
+    verify_records(key, bind(), physical, records)
     with pytest.raises(ValueError, match="missing"):
-        verify_input_records(key, bind(), physical, records[:-1])
+        verify_records(key, bind(), physical, records[:-1])
     first_write = next(call for call in records[0][2] if call[0] == "write")
     first_write[1] = (*first_write[1][:-1], 17)
     with pytest.raises(ValueError, match="mapper transaction"):
-        verify_input_records(key, bind(), physical, records)
+        verify_records(key, bind(), physical, records)
 
 
 @pytest.mark.parametrize("key", table._IDS)
@@ -256,10 +318,10 @@ def test_cancel_only_exact_unpublished_input_proposal(key):
     t = table.load_input_table(raw, hashlib.sha256(raw).hexdigest(),
                                key=key, startup=startup, physical=physical)
     before = t.observations
-    target = (*t.values[:4], 1)
+    target = (*t.values[:4], 1, *t.values[5:])
     first = t.plan(target)
     t.cancel_unpublished(first)
-    assert t.values == table._INITIAL and t.observations == before
+    assert t.values == table.defaults(key) and t.observations == before
     second = t.plan(target)
     assert first == second and first is not second
     with pytest.raises(ValueError):

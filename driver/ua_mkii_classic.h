@@ -320,6 +320,7 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		{21,7,1}, {21,134,4}, {21,138,16}, {21,154,10}, {21,164,16}, {21,180,10},
 		{21,302,2}, {21,311,14}, {21,323,2}, {21,324,1},
 		{22,0,1}, {22,21,10}, {22,45,6}, {22,53,1},
+		{19,7,1}, {19,28,1}, {21,7,15}, {22,45,2}, {22,47,1}, {22,48,2}, {22,50,1},
 	};
 	unsigned int i;
 
@@ -385,6 +386,8 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 	case 2080:
 		ALLOW(neve_legacy);
 		return AT(6,163,3) || AT(6,175,4) || AT(6,181,1) || AT(6,163,1) || AT(6,177,1) ||
+		       AT(6,14,8) || AT(6,14,13) || AT(6,22,1) || AT(6,23,4) || AT(6,27,16) ||
+		       AT(6,164,2) || AT(6,175,1) || AT(6,176,2) || AT(6,178,1) ||
 		       AT(6,14,1) || AT(6,43,16) || AT(6,59,16) || AT(6,75,1);
 	case 2190:
 		ALLOW(neve);
@@ -610,80 +613,129 @@ static bool ua_classic_spring(const u32 *cmd, unsigned int nw, bool live, u32 ne
 	       ((BATCH(predelay, ONE) && cmd[3] <= 12000) || (BATCH(decay, ONE) && cmd[3] <= ONE));
 }
 
-/* EQ Enable also republishes unrelated strip settings. Hash their ordered
- * LE32 payloads from the verified factory preset, excluding markers, the
- * switch itself and the four variable Legacy EQ bands. Shape checked first. */
-static bool ua_neve_preset(const u32 *cmd, unsigned int nw, bool legacy)
+/* Each native setter has a fixed ordered shape. Pin the non-editable
+ * portions of the output banks, including both Power On dry assignments.
+ * The service additionally pins the complete multidimensional tables. */
+static bool ua_neve_preset(const u32 *cmd, bool legacy)
 {
 	const char *pin = legacy ?
-		"908950ea15a828fd8e46588878c322970bdbf009714993f15d061606642f1b94" :
-		"e6252fe5b9a3048830041a78d933b9538898333f644e0a608688458af89d5b7c";
-	u32 fixed[38];
-	unsigned int i, n = 0;
+		"6b6dafd6d9f621f1ed0ddfa97b454795640a418694d92c222b67c791ef2ddf86" :
+		"fe014f5db6b25ef2ca98d57dfaf6c4e3c00168ff2966a56c391659a2ed2fb127";
+	u32 fixed[7];
 	u8 digest[32];
 	char hex[65];
 
-	for (i = 0; i < nw; i += cmd[i] & 0xffff) {
-		u32 word = cmd[i + 1] & 0xffffff;
-		u32 width = (cmd[i] & 0xffff) - 3;
-
-		if (legacy ? (word == 14 || word == 75 || word == 79 || word == 88 ||
-			      word == 20 || (word >= 43 && word <= 67)) : word != 8)
-			continue;
-		if (width > ARRAY_SIZE(fixed) - n)
-			return false;
-		memcpy(fixed + n, cmd + i + 3, width * sizeof(u32));
-		n += width;
+	if (legacy) {
+		fixed[0] = cmd[3];  /* 163 */
+		fixed[1] = cmd[43]; /* dry */
+	} else {
+		/* First word of the variable 17:8 bank is the wet level. */
+		memcpy(fixed, cmd + 1, 3 * sizeof(u32));
+		memcpy(fixed + 3, cmd + 6, 4 * sizeof(u32));
 	}
-	sha256((const u8 *)fixed, n * sizeof(u32), digest);
+	sha256((const u8 *)fixed, (legacy ? 2 : 7) * sizeof(u32), digest);
 	*bin2hex(hex, digest, sizeof(digest)) = 0;
 	return !strcmp(pin, hex);
 }
 
-/* Low/low-mid and high-mid/high are always published in pairs. Each
- * filter starts with a zero word. The owner checks the exact companion
- * bank against the last committed table before the next setter. */
-static bool ua_neve_pair(const u32 *cmd, u32 next, bool high, unsigned int shift)
+/* Only the expander latch uses the all-ones value. It is an integer,
+ * never an exception to the float bounds on any coefficient. */
+static bool ua_neve_latch(const u32 *cmd, u32 row, u32 word, unsigned int shift)
 {
-	static const struct ua_classic_span low[] = {
-		{6,14,MARK}, {6,43,8}, {6,51,8}, {6,75,MARK},
-	};
-	static const struct ua_classic_span upper[] = {
-		{6,14,MARK}, {6,59,8}, {6,67,8}, {6,75,MARK},
-	};
-
-	return !cmd[7] && !cmd[18] &&
-	       ua_classic_batch_at(cmd, 30, high ? upper : low, ARRAY_SIZE(low),
-				high ? 0x40a00000 : 0x40000000, next, shift);
+	return cmd[0] == 0x00140004 && cmd[1] == (((row + shift) << 24) | word) &&
+	       !cmd[2] && (!cmd[3] || cmd[3] == U32_MAX);
 }
 
-static bool ua_neve_legacy_write(const u32 *cmd, unsigned int nw, u32 next, u32 *advance,
-			      unsigned int shift)
+static bool ua_neve_pair(const u32 *cmd, u32 next, unsigned int band, unsigned int shift)
 {
-	static const struct ua_classic_span filters[] = {
-		{6,14,MARK}, {6,27,8}, {6,35,8}, {6,75,MARK},
+	static const struct ua_classic_span pairs[][4] = {
+		{{6,14,MARK}, {6,27,8}, {6,35,8}, {6,75,MARK}},
+		{{6,14,MARK}, {6,43,8}, {6,51,8}, {6,75,MARK}},
+		{{6,14,MARK}, {6,59,8}, {6,67,8}, {6,75,MARK}},
 	};
+	static const u32 limits[] = { ONE, 0x40a00000, 0x41100000 };
+
+	return !cmd[7] && !cmd[18] &&
+	       ua_classic_batch_at(cmd, 30, pairs[band], 4, limits[band], next, shift);
+}
+
+static bool ua_neve_route(const u32 *cmd, u32 next, unsigned int shift)
+{
 	static const struct ua_classic_span route[] = {
-		{6,177,1}, {6,14,MARK}, {6,22,1}, {6,75,MARK}, {6,93,1},
+		{6,14,MARK}, {6,22,1}, {6,75,MARK}, {6,93,1},
 		{6,79,SECOND_MARK}, {6,80,1}, {6,84,1}, {6,85,1}, {6,86,1},
 		{6,87,1}, {6,81,1}, {6,82,1}, {6,83,1}, {6,88,SECOND_MARK},
 	};
+
+	return ua_neve_latch(cmd, 6, 177, shift) && (!cmd[11] || cmd[11] == ONE) &&
+	       cmd[19] <= 1 && cmd[27] <= 1 &&
+	       ua_classic_batch_at(cmd + 4, 56, route, ARRAY_SIZE(route), 0x41a80000, next, shift);
+}
+
+static bool ua_neve_output(const u32 *cmd, u32 next, unsigned int shift)
+{
 	static const struct ua_classic_span output[] = {
 		{6,163,1}, {6,14,MARK}, {6,23,1}, {6,24,1}, {6,25,1}, {6,17,1}, {6,18,1},
 		{6,21,1}, {6,26,1}, {6,19,1}, {6,16,1}, {6,15,1}, {6,20,1}, {6,75,MARK},
 	};
+	static const u32 bounds[] = {
+		0x30000000, 0x41400000, 0x41200000, ONE, ONE, ONE, 0x40c00000, ONE,
+	};
+	unsigned int i;
 
-	if (nw == 30)
-		return ua_neve_pair(cmd, next, false, shift) || ua_neve_pair(cmd, next, true, shift);
-	/* Six consecutive sequence tags, with two more reserved per tag. */
-	*advance = 18;
-	return nw == 206 && (cmd[201] == 0 || cmd[201] == ONE) &&
-	       ua_classic_batch_at(cmd, 30, filters, ARRAY_SIZE(filters), ONE, next, shift) &&
-	       ua_neve_pair(cmd + 30, next + 1, false, shift) &&
-	       ua_neve_pair(cmd + 60, next + 2, true, shift) &&
-	       ua_classic_batch_at(cmd + 90, 60, route, ARRAY_SIZE(route), 0x41000000, next + 3, shift) &&
-	       ua_classic_batch_at(cmd + 150, 56, output, ARRAY_SIZE(output), 0x42000000, next + 5, shift) &&
-	       ua_neve_preset(cmd, nw, true);
+	if (!ua_classic_batch_at(cmd, 56, output, ARRAY_SIZE(output), 0x43a00000, next, shift))
+		return false;
+	for (i = 0; i < ARRAY_SIZE(bounds); i++)
+		if ((cmd[11 + i * 4] & 0x7fffffff) > bounds[i])
+			return false;
+	return (!cmd[51] || cmd[51] == ONE) && (cmd[47] & 0x7fffffff) >= 0x3dcccccd &&
+	       ua_neve_preset(cmd, true);
+}
+
+#define NEVE_BATCH(list,limit) ua_classic_batch_at(cmd, nw, list, ARRAY_SIZE(list), limit, next, shift)
+static bool ua_neve_legacy_write(const u32 *cmd, unsigned int nw, u32 next, u32 *advance,
+				 unsigned int shift)
+{
+	static const struct ua_classic_span fast[] = { {6,164,1}, {6,165,1} };
+	static const struct ua_classic_span gate[] = { {6,178,1} };
+	static const struct ua_classic_span release[] = { {6,181,1} };
+	static const struct ua_classic_span hysteresis[] = { {6,176,1} };
+	static const struct ua_classic_span timing[] = { {6,153,1} };
+	static const struct ua_classic_span range[] = { {6,175,1} };
+
+	switch (nw) {
+	case 4:
+		*advance = 0;
+		return NEVE_BATCH(gate, 0x3d000000) || NEVE_BATCH(release, 0x3a000000);
+	case 8:
+		*advance = 0;
+		return NEVE_BATCH(fast, 0x3d800000);
+	case 30:
+		return ua_neve_pair(cmd, next, 0, shift) || ua_neve_pair(cmd, next, 1, shift) ||
+		       ua_neve_pair(cmd, next, 2, shift);
+	case 56:
+		return ua_neve_output(cmd, next, shift);
+	case 64:
+		*advance = 6;
+		return ua_neve_route(cmd, next, shift) &&
+		       (ua_classic_batch_at(cmd + 60, 4, hysteresis, 1, 0x40400000, next, shift) ||
+			ua_classic_batch_at(cmd + 60, 4, timing, 1, 0x3a800000, next, shift));
+	case 116:
+		*advance = 9;
+		return ua_neve_route(cmd, next, shift) && ua_neve_output(cmd + 60, next + 2, shift);
+	case 120:
+		*advance = 9;
+		return ua_neve_output(cmd, next, shift) && ua_neve_route(cmd + 56, next + 1, shift) &&
+		       ua_classic_batch_at(cmd + 116, 4, range, 1, 0x3a800000, next, shift);
+	case 206:
+		*advance = 18;
+		return ua_neve_pair(cmd, next, 0, shift) &&
+		       ua_neve_pair(cmd + 30, next + 1, 1, shift) &&
+		       ua_neve_pair(cmd + 60, next + 2, 2, shift) &&
+		       ua_neve_route(cmd + 90, next + 3, shift) &&
+		       ua_neve_output(cmd + 150, next + 5, shift);
+	}
+	return false;
 }
 
 /* The two outer bands interleave scalar writes after four coefficient
@@ -692,10 +744,10 @@ static bool ua_neve_legacy_write(const u32 *cmd, unsigned int nw, u32 next, u32 
 static bool ua_neve_outer(const u32 *cmd, bool high)
 {
 	static const u32 bounds[][14] = {
-		{0x45000000, 0x49800000, ONE, ONE, 0x45800000, 0x45800000, 0x46200000,
-		 0x41200000, 0x49200000, 0x47000000, 0x48000000, 0x49000000, 0x49200000, 0x47000000},
-		{0x48000000, 0x49800000, ONE, ONE, 0x45800000, 0x45800000, 0x46200000,
-		 0x40a00000, 0x4c800000, 0x47000000, 0, 0x49200000, 0x4c800000, 0x47000000},
+		{0x46000000, 0x49800000, ONE, ONE, 0x45800000, 0x45800000, 0x46200000,
+		 0x41200000, 0x4a000000, 0x47000000, 0x48000000, 0x49000000, 0x4a000000, 0x47000000},
+		{0x49000000, 0x49800000, ONE, ONE, 0x45800000, 0x45800000, 0x46200000,
+		 0x40a00000, 0x4e000000, 0x47000000, 0, 0x49200000, 0x4e000000, 0x47000000},
 	};
 	unsigned int i, j, pos = 4;
 
@@ -711,13 +763,50 @@ static bool ua_neve_outer(const u32 *cmd, bool high)
 	return true;
 }
 
-#define NEVE_BATCH(list,limit) ua_classic_batch_at(cmd, nw, list, ARRAY_SIZE(list), limit, next, shift)
-static bool ua_neve_write(const u32 *cmd, unsigned int nw, u32 next, u32 *advance,
-			      unsigned int shift)
+static bool ua_neve_main(const u32 *cmd, u32 next, unsigned int shift)
 {
-	static const struct ua_classic_span enable[] = {
-		{22,0,1}, {17,7,MARK}, {17,8,10}, {17,18,MARK},
-		{20,7,SECOND_MARK}, {20,8,8}, {20,16,SECOND_MARK},
+	static const struct ua_classic_span main[] = {
+		{17,7,MARK}, {17,8,10}, {17,18,MARK},
+	};
+
+	return ua_classic_batch_at(cmd, 21, main, ARRAY_SIZE(main), 0x41800000, next, shift) &&
+	       cmd[7] >= 0x3c9fe1c5 && cmd[7] <= 0x40000000 && !cmd[8] &&
+	       (cmd[11] & 0x7fffffff) == ONE && cmd[12] <= 0x40400000 &&
+	       ua_neve_preset(cmd + 7, false);
+}
+
+static bool ua_neve_dynamics(const u32 *cmd, u32 next, unsigned int shift)
+{
+	static const struct ua_classic_span dynamics[] = {
+		{20,7,MARK}, {20,8,8}, {20,16,MARK},
+	};
+	static const u32 bounds[] = {
+		ONE, ONE, 0x30000000, 0x41400000, 0x41200000, 0x40c00000, ONE, 0x40000000,
+	};
+	unsigned int i;
+
+	if (!ua_classic_batch_at(cmd, 19, dynamics, ARRAY_SIZE(dynamics), 0x41400000, next, shift))
+		return false;
+	for (i = 0; i < ARRAY_SIZE(bounds); i++)
+		if ((cmd[i + 7] & 0x7fffffff) > bounds[i])
+			return false;
+	return true;
+}
+
+static bool ua_neve_write(const u32 *cmd, unsigned int nw, u32 next, u32 *advance,
+			  unsigned int shift)
+{
+	static const struct ua_classic_span enable[] = { {22,0,1} };
+	static const struct ua_classic_span lp[] = { {19,7,MARK}, {19,8,11}, {19,28,MARK} };
+	static const struct ua_classic_span hp[] = { {21,7,MARK}, {21,8,14}, {21,324,MARK} };
+	static const struct ua_classic_span gate_pad[] = { {19,7,MARK}, {19,20,8}, {19,28,MARK} };
+	static const struct ua_classic_span fast[] = { {22,45,1}, {22,46,1} };
+	static const struct ua_classic_span range[] = { {22,47,1} };
+	static const struct ua_classic_span hyst[] = { {22,48,1} };
+	static const struct ua_classic_span gate[] = { {22,50,1} };
+	static const struct ua_classic_span release[] = { {22,53,1} };
+	static const struct ua_classic_span timing[] = {
+		{22,37,1}, {22,21,10}, {22,37,1}, {22,21,10},
 	};
 	static const struct ua_classic_span lmf[] = { {21,7,MARK}, {21,138,26}, {21,324,MARK} };
 	static const struct ua_classic_span hmf[] = { {21,7,MARK}, {21,164,26}, {21,324,MARK} };
@@ -733,16 +822,45 @@ static bool ua_neve_write(const u32 *cmd, unsigned int nw, u32 next, u32 *advanc
 	};
 
 	switch (nw) {
+	case 4:
+		*advance = 0;
+		return NEVE_BATCH(gate, 0x3d000000) || NEVE_BATCH(release, 0x3a000000);
+	case 8:
+		*advance = 0;
+		return NEVE_BATCH(fast, 0x3d000000);
+	case 16:
+		*advance = 0;
+		return ua_classic_batch_at(cmd, 4, hyst, 1, 0x40400000, next, shift) &&
+		       ua_neve_latch(cmd + 4, 22, 49, shift) &&
+		       ua_classic_batch_at(cmd + 8, 4, hyst, 1, 0x40400000, next, shift) &&
+		       ua_neve_latch(cmd + 12, 22, 49, shift) && cmd[7] == cmd[15];
+	case 19:
+		return ua_neve_dynamics(cmd, next, shift) || NEVE_BATCH(gate_pad, ONE);
+	case 21:
+		return ua_neve_main(cmd, next, shift);
+	case 22:
+		return NEVE_BATCH(lp, ONE);
+	case 23:
+		return ua_classic_batch_at(cmd, 4, range, 1, 0x39800000, next, shift) &&
+		       ua_neve_dynamics(cmd + 4, next, shift);
+	case 25:
+		return NEVE_BATCH(hp, ONE);
+	case 34:
+		*advance = 6;
+		return NEVE_BATCH(timing, 0x40c00000) && cmd[3] <= 0x3a800000 && cmd[20] <= 0x3a800000 &&
+		       cmd[7] == next && cmd[16] == next && cmd[24] == next + 1 && cmd[33] == next + 1 &&
+		       cmd[8] <= 1 && !memcmp(cmd + 8, cmd + 25, 8 * sizeof(u32));
 	case 44:
 		*advance = 6;
-		return (cmd[3] == 32 || cmd[3] == 33) && NEVE_BATCH(enable, 0x41800000) &&
-		       ua_neve_preset(cmd, nw, false);
+		return cmd[3] >= 32 && cmd[3] <= 63 &&
+		       ua_classic_batch_at(cmd, 4, enable, 1, 63, next, shift) &&
+		       ua_neve_main(cmd + 4, next, shift) && ua_neve_dynamics(cmd + 25, next + 1, shift);
 	case 37:
 		return NEVE_BATCH(lmf, 0x44800000) || NEVE_BATCH(hmf, 0x44800000);
 	case 176:
-		return NEVE_BATCH(lf, 0x49800000) && ua_neve_outer(cmd, false);
+		return NEVE_BATCH(lf, 0x4a000000) && ua_neve_outer(cmd, false);
 	case 174:
-		return NEVE_BATCH(hf, 0x4c800000) && ua_neve_outer(cmd, true);
+		return NEVE_BATCH(hf, 0x4e000000) && ua_neve_outer(cmd, true);
 	}
 	return false;
 }

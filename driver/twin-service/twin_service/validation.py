@@ -49,9 +49,19 @@ class PhysicalProfile(NamedTuple):
 
 INPUT_COST = {
     "1176": PhysicalProfile(Charge(2054, 3, 16, 52, 18), 31, 13, ((31, 32),) * 5),
-    "neve88legacy": PhysicalProfile(Charge(2080, 8, 13, 53, 18), 35, 10, ((18, 4),) * 4 + ((23, 41),)),
-    "neve88": PhysicalProfile(Charge(2190, 14, 38, 119, 35), 82, 29,
-                              ((54, 16), (38, 3), (38, 3), (53, 16), (37, 7))),
+    # Per-index pre-checks, one submission, post-checks and four tap checks.
+    # Preserve the same logical order as the independently pinned class and bank.
+    "neve88legacy": PhysicalProfile(Charge(2080, 8, 13, 53, 18), 35, 10, (
+        *((18, 4),) * 4, (23, 41),
+        (21, 29), (21, 16), (19, 14), (19, 14), (22, 30), (16, 1), (16, 1),
+        (21, 29), *((19, 14),) * 5, (16, 2), (22, 16),
+        *((18, 4),) * 4, (21, 29), (21, 29), (19, 14), (19, 14), *((18, 4),) * 10)),
+    "neve88": PhysicalProfile(Charge(2190, 14, 38, 119, 35), 82, 29, (
+        (54, 16), (38, 3), (38, 3), (53, 16), (37, 7),
+        (37, 7), (35, 4), (35, 3), (36, 3), (36, 4), (35, 1), (35, 1),
+        (37, 7), *((35, 3),) * 5, (35, 2), (36, 4),
+        *((36, 3),) * 4, (37, 7), (37, 7), (35, 3), (35, 3),
+        *((54, 16),) * 3, *((38, 3),) * 4, *((53, 16),) * 3, (35, 3))),
 }
 
 
@@ -217,7 +227,7 @@ class Insert(NamedTuple):
             tx = profile.canceled_tx if self.canceled else start.transactions
             writes = start.writes + (mode == "mon")
             if self.input_edits:
-                need(len(self.input_edits) == 5 and min(self.input_edits) >= 0
+                need(len(self.input_edits) == len(profile.edits) and min(self.input_edits) >= 0
                      and sum(self.input_edits) == self.edits and (key == "1176" or not self.polls),
                      "invalid input controls")
                 tx += self.input_refusals * profile.before_write

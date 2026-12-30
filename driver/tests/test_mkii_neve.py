@@ -27,7 +27,7 @@ def legacy_enable(seq):
             value = seq + (3 if len(words) < 150 else 5)
         elif offset in (79, 88):
             value = seq + 4
-        elif offset == 20:
+        elif offset in (15, 20):
             value = 0x3f800000
         words += block(6, offset, value=value)
     return words
@@ -48,10 +48,49 @@ def gain(start, seq):
 
 def enable(seq):
     power = block(17, 8, 10)
-    power[3] = 0x3f800000  # Synthetic wet mix, dry remains zero.
+    power[7] = power[3] = 0x3f800000  # Synthetic wet mix, dry remains zero.
     return (block(22, 0, value=33) + block(17, 7, value=seq) + power
             + block(17, 18, value=seq) + block(20, 7, value=seq + 1)
             + block(20, 8, 8) + block(20, 16, value=seq + 1))
+
+
+def setters(rid):
+    """Synthetic complete extra banks, including both repeated modern latches."""
+    seq = 800
+    if rid == 2080:
+        route = legacy_enable(seq - 3)[90:150]
+        output = legacy_enable(seq - 5)[150:]
+        yield route + legacy_enable(seq - 3)[150:], 9
+        yield output + legacy_enable(seq - 2)[90:150] + block(6, 175), 9
+        yield output, 3
+        yield route + block(6, 153), 6
+        route[3] = 0xffffffff
+        yield route + block(6, 176), 6
+        yield legacy_pair(27, seq), 3
+        yield block(6, 164) + block(6, 165), 0
+        yield block(6, 178), 0
+        yield block(6, 181), 0
+    else:
+        switch = enable(seq)
+        switch[3] = 63
+        yield switch, 6
+        main = switch[4:25]
+        yield main, 3
+        dynamics = enable(seq - 1)[25:]
+        yield dynamics, 3
+        yield block(22, 47) + dynamics, 3
+        yield block(22, 45) + block(22, 46), 0
+        yield block(22, 50), 0
+        yield block(22, 53), 0
+        yield (block(22, 48) + block(22, 49, value=0xffffffff)) * 2, 0
+        for row, start, count, end in ((19, 20, 8, 28), (19, 8, 11, 28), (21, 8, 14, 324)):
+            yield block(row, 7, value=seq) + block(row, start, count) + block(row, end, value=seq), 3
+        timing = []
+        for n in (seq, seq + 1):
+            part = block(22, 21, 10)
+            part[3] = part[-1] = n
+            timing += block(22, 37) + part
+        yield timing, 6
 
 
 def test_neve(monkeypatch):
@@ -63,7 +102,7 @@ def test_neve(monkeypatch):
             *[[3, 2048, 0x01000000 + k, 2] for k in (14, 15, 6, 7)], [1, 185, 8, 0],
             *[[2, 325 if i == 21 else 32, 0x06000000 + i + 100, 0] for i in range(7, 23)]]
     physical_calls = ''
-    for rid, nfixed in ((2080, 38), (2190, 18)):
+    for rid, nfixed in ((2080, 2), (2190, 7)):
         cmd = [0x14000a, 0, 0xa4, 0x40000000, 1, 1, 0x22, 2, 0x83e, rid,
                0x140007, 0x01000000, 0xc, 0x40000000, 1, 1, 256,
                0x140006, 0x06000001, 2, 1, 1, 4]
@@ -100,8 +139,6 @@ def test_neve(monkeypatch):
             physical_calls += (f'mic({rid}, {record}, {name}, ARRAY_SIZE({name}), '
                                f'mic_{rid}, ARRAY_SIZE(mic_{rid}));\n')
         fixed = [0] * nfixed
-        if rid == 2190:
-            fixed[0] = 0x3f800000
         digest = hashlib.sha256(struct.pack(f'<{nfixed}I', *fixed)).hexdigest()
         suffix = ':' if rid == 2080 else ';'
         profiles, n = re.subn(rf'"[0-9a-f]{{64}}" ?{suffix}', f'"{digest}"{suffix}', profiles)
@@ -119,6 +156,10 @@ def test_neve(monkeypatch):
             driver += live.strips.c_words(name, words).replace('const ', '')
             delta = 3 if i else (18 if rid == 2080 else 6)
             calls += f'edit({name}, ARRAY_SIZE({name}), {delta});\n'
+        for i, (words, delta) in enumerate(setters(rid)):
+            name = f'extra_{rid}_{i}'
+            driver += live.strips.c_words(name, words).replace('const ', '')
+            calls += f'check_setter({name}, ARRAY_SIZE({name}), {delta});\n'
         calls += 'assert(!destroy(&file_a,fx.handle));\n'
     live.swap.run(driver + r'''
 static struct ua_plugin_instance fx;
@@ -229,6 +270,28 @@ static void edit(u32 *data, unsigned n, unsigned delta)
         check_mode(ch,p->record ? "rec" : "mon");
     }
     assert(SEND(req)==-EPERM && in->mkii_sequence==next+delta);
+}
+static void check_setter(u32 *data, unsigned n, unsigned delta)
+{
+    struct ua_mkii_classic p=*owned(&file_a,&fx)->mkii_profile;
+    u32 advance;
+    for (unsigned shift=0; shift<=4; shift+=4) {
+        p.input=!!shift;
+        if (shift) {
+            assert(!ua_classic_write(&p,data,n,true,800,&advance));
+            for (unsigned k=0;k<n;k+=data[k]&0xffff)
+                data[k+1]+=shift<<24;
+        }
+        assert(ua_classic_write(&p,data,n,true,800,&advance) && advance==delta);
+        if (delta)
+            assert(!ua_classic_write(&p,data,n,true,801,&advance));
+        for (unsigned j=0;j<n;j++) {
+            u32 saved=data[j];
+            data[j]=0x7f800000;
+            assert(!ua_classic_write(&p,data,n,true,800,&advance));
+            data[j]=saved;
+        }
+    }
 }
 static void mic(unsigned id, bool record, u32 *stage, unsigned n,
                 struct ua_plugin_private *layout, unsigned nr)

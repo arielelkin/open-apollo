@@ -49,10 +49,10 @@ PROFILES = {
                    "2c678a4717a34e61297f31d469cad5dd64b9e0a3a249f7b75b845b26531eced7"),
     "neve88legacy": Profile(15, 2080,
                             "46adf085c9c84b5de89a532bd5cc1313940352bc9f7c17c162153ecb637bfe93",
-                            "0c4daa2e7530bf54637a631206f973b8d351627d08d769daea85ae76ac8a8057"),
+                            "bb8f74e22bcb625bd881e9daf4f5be082b8f647b7e77b33723305e66e052d568"),
     "neve88": Profile(16, 2190,
                       "addb34b02e8c1452bb7f780bc1c962ea2d02565e0e07e6bd4ee269c459e76afd",
-                      "d4abd471c8e9499efa136b35e15e15616e251e750197253e5393467c319e5b1f"),
+                      "283a2ef3751108864e60632eef02c0c84c7fbf438124077d5923ea753708fc7e"),
 }
 
 # Live-only recipes for the four-lane transport. Never accept these as a

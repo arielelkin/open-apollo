@@ -116,7 +116,7 @@ def compile_neve(key, path, module_store, dsp, mode, virtual, *, capture_path=No
     if v.digest(files["startup.json"]) != INPUT_STARTUPS[f"{key}-{mode}"]:
         raise ValueError("unsupported physical 88RS startup")
     if capture_path is not None:
-        from tools.compile_neve import capture, verify_input_records
+        from tools.compile_neve import capture, verify_records
 
         # Use the full provider, including a fresh emulator and the physical
         # channel's real parameter metadata. Keep sidecar caches private.
@@ -135,7 +135,7 @@ def compile_neve(key, path, module_store, dsp, mode, virtual, *, capture_path=No
                 raise ValueError("physical mapper startup differs")
             records = list(capture(key, provider, state, driver, tx, confirm, switch_row=26))
             confirm(tx.unload(provider.slot))
-            verify_input_records(key, table, physical, records)
+            verify_records(key, table, physical, records)
         with capture_path.open("xb") as output:
             for record in records:
                 output.write(v.encoded(record) + b"\n")
