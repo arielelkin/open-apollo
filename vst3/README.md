@@ -118,6 +118,16 @@ After that, an interruption loses the wet contribution, which can mean
 silence at 100% Mix. Stop the export if the connection changes.
 The plug-in's Bypass always delays the original by the same amount.
 
+To free both reverb channels, save a snapshot and print the effect alone.
+Select **Spring** as the only source under **Channels**, select **RT**
+for the range and export a stereo WAV from the session start through
+the end of the tail. With simulated DSP in Ardour 8.4 this export matched
+the captured stereo return sample for sample. Import it at the same
+start on a stereo track feeding Master, mute the original bus and compare.
+After verifying the print, take the live insert out of the bus while
+stopped. Wait for the pair to drain before assigning another effect.
+Keep the original tracks feeding Master, with their sends to Spring off.
+
 **Earlier fixed-profile validation.** In Ardour 8.4 on a Twin MkII DUO at
 48 kHz, the desktop recorded a dry mono vocal with Console open. Inserting
 the authorized 1176LN Legacy on that track allowed live edits and playback
@@ -170,12 +180,18 @@ source at zero sample offset. Fast export lost the wet signal.
    Alternatively, [print to a second audio track](#print-a-processed-copy)
    in real time, then export that recording.
 5. Close the Ardour session first. Switch any powered speakers off before
-   quitting Console. For direct input monitoring on the next connection,
-   switch the DAW option off or select **Tracking only** while disconnected.
+   quitting Console.
 
-This is a playback insert with 256 ms of compensated delay. Direct input
-monitoring is disabled in this profile. Use the ordinary desktop profile
-for direct tracking. Keep Console open while the project uses the effect.
+Each playback insert has 256 ms of compensated delay. For direct tracking
+with the default profile, switch the DAW option off or select **Tracking
+only** while disconnected. A matching `--live-direct` service can also
+provide dry input monitoring during DAW use. Enable **Input monitoring**
+on the input strip in Console and turn off software monitoring for that
+input in Ardour. The insert processes disk playback. See the [direct
+monitoring setup](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session)
+before enabling the send.
+
+Keep Console open while the project uses the effect.
 If Console shows the DAW service as stopped or unavailable, stereo can
 continue without DSP inserts. Stop the export, save and close the project, switch any
 speakers off and quit Console. After clean shutdown, start a fresh cold
@@ -360,7 +376,9 @@ worker, engage **Bypass** and save the project. In a separate Ardour
 check without a worker, saving and reopening this way preserved all
 72,000 dry samples exactly.
 
-Avoid fast export.
+Avoid fast export and ordinary offline Freeze. Ardour 8.4 can freeze
+tracks in 8,192-frame blocks, beyond the processor's 2,048-frame limit.
+The physical DSP also needs a running real-time clock.
 If the host requests offline processing at startup, the plug-in reports
 state 4 and produces no wet signal.
 

@@ -796,8 +796,16 @@ main() {
             else
                 echo "  1176 for DAWs defaults on with the matching service. Your saved choice takes priority."
             fi
-            echo "  The insert needs native 48 kHz and board authorization. Switch it off while disconnected"
-            echo "  for direct input monitoring or to recover ordinary audio after a failed start."
+            if [[ -n "$LIVE_HELPER" && -f "$SERVICE_ROOT/desktop-live-direct" ]]; then
+                echo "  DAW inserts need native 48 kHz and board authorization."
+                echo "  With a matching driver and live inserts enabled, use Input monitoring on the desired physical input."
+                echo "  Start with outputs isolated and headphones at minimum."
+                echo "  Keep DAW software monitoring off for that input."
+                echo "  If audio fails to start, switch DAW plug-ins off while disconnected to recover ordinary audio."
+            else
+                echo "  The insert needs native 48 kHz and board authorization. Switch it off while disconnected"
+                echo "  for direct input monitoring or to recover ordinary audio after a failed start."
+            fi
             if [[ "$VST3_DIR" != "$HOME/.vst3" ]]; then
                 echo "  Include $VST3_DIR in your DAW's plug-in search path."
             fi

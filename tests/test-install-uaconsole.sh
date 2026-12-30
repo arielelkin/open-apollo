@@ -322,6 +322,7 @@ diff -qr --exclude=.installed-by-uaconsole -- "$extra_source" "$extra"
 live_marker="${marker%/*}/desktop-live"
 dual_marker="${marker%/*}/desktop-live-2"
 four_marker="${marker%/*}/desktop-live-4"
+direct_marker="${marker%/*}/desktop-live-direct"
 ln_marker="${marker%/*}/desktop-1176"
 bx_marker="${marker%/*}/desktop-bx20"
 bx_stereo_marker="${marker%/*}/desktop-bx20st"
@@ -340,13 +341,15 @@ for key in BX20 BX20ST EQPST REVE; do
     cp -a -- "$source_bundle" "$built"
     mv "$built/Contents/x86_64-linux/"{OpenApollo1176,"OpenApollo$key"}.so
 done
-# Neither a complete stereo bundle nor a stray four-lane marker enables stereo in a static install.
-touch "$bx_stereo_marker" "$eqp_stereo_marker" "$four_marker"
+# Stray live markers do not enable paired inserts or live direct monitoring in a fixed install.
+touch "$bx_stereo_marker" "$eqp_stereo_marker" "$four_marker" "$direct_marker"
 for key in bx20st eqpst; do cp "$helper" "${helper%/*}/oa-$key-desktop"; done
 run --prefix "$prefix" "${legacy[@]}"
 [[ ! -e "$bx_stereo_bundle" && ! -e "$audio/mixer-engine/audio/oa-bx20st-desktop" ]]
 [[ ! -e "$eqp_stereo_bundle" && ! -e "$audio/mixer-engine/audio/oa-eqpst-desktop" ]]
-rm "$four_marker" "${helper%/*}/oa-"{bx20st,eqpst}-desktop
+grep -Fq 'for direct input monitoring or to recover ordinary audio after a failed start.' log
+if grep -Fq 'use Input monitoring on the desired physical input' log; then exit 1; fi
+rm "$four_marker" "$direct_marker" "${helper%/*}/oa-"{bx20st,eqpst}-desktop
 touch "$live_marker" "$ln_marker"
 if run --prefix "$prefix" "${legacy[@]}" 2>error; then exit 1; fi
 grep -q 'oa-live-desktop' error
@@ -375,6 +378,8 @@ CHECK
 touch "$dual_marker"
 run --prefix "$prefix" "${live[@]}"
 grep -Fq 'Choose up to two simultaneous mono inserts in your DAW.' log
+grep -Fq 'for direct input monitoring or to recover ordinary audio after a failed start.' log
+if grep -Fq 'use Input monitoring on the desired physical input' log; then exit 1; fi
 [[ -x "$live_worker" && -d "$vst3" && -d "$extra" && ! -e "$bx_bundle" && ! -e "$rev_bundle" ]]
 [[ ! -e "$bx_stereo_bundle" && -f "$dual_marker" && -f "$bx_marker" && -f "$bx_stereo_marker" && -f "$rev_marker" ]]
 [[ ! -e "$eqp_stereo_bundle" && -f "$eqp_stereo_marker" ]]
@@ -394,8 +399,12 @@ run --prefix "$prefix" "${live[@]}"
 grep -Fq 'Four Virtual channels reserved.' log
 [[ -x "$live_worker" && -d "$vst3" && -d "$extra" && ! -e "$bx_bundle" && ! -e "$rev_bundle" ]]
 [[ ! -e "$bx_stereo_bundle" && ! -e "$eqp_stereo_bundle" ]]
-touch "$bx_stereo_marker"
+touch "$bx_stereo_marker" "$direct_marker"
 run --prefix "$prefix" "${live[@]}"
+grep -Fq 'With a matching driver and live inserts enabled, use Input monitoring on the desired physical input.' log
+grep -Fq 'Keep DAW software monitoring off for that input.' log
+grep -Fq 'If audio fails to start, switch DAW plug-ins off while disconnected to recover ordinary audio.' log
+if grep -Fq 'for direct input monitoring or to recover ordinary audio after a failed start.' log; then exit 1; fi
 diff -qr --exclude=.installed-by-uaconsole -- "$bx_stereo_source" "$bx_stereo_bundle"
 [[ -f "$bx_stereo_bundle/Contents/.installed-by-uaconsole" && ! -e "$audio/mixer-engine/audio/oa-bx20st-desktop" ]]
 [[ ! -e "$eqp_stereo_bundle" ]]
@@ -411,7 +420,7 @@ import oa_console_twin as twin
 twin.profile.ROOT = Path(sys.argv[2]) / "usr/lib/open-apollo/twin-service"
 assert twin.insert_options() == ("off", ["off", "1176", "gray", "bx20st", "eqpst", "live"])
 CHECK
-rm "$four_marker"
+rm "$four_marker" "$direct_marker"
 run --prefix "$prefix" "${live[@]}"
 diff -qr --exclude=.installed-by-uaconsole -- "$bx_source" "$bx_bundle"
 [[ ! -e "$bx_stereo_bundle" && ! -e "$eqp_stereo_bundle" && ! -e "$rev_bundle" ]]
