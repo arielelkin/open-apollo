@@ -140,17 +140,17 @@ int main(void)
 {
 	enum { PANEL = 16, ONCE = 32, DUPLEX = 64, MONITOR = 128 };
 	for (int desktop = 0; desktop < 8; desktop++)
-	for (int effect = 0; effect < 8; effect++)
+	for (int effect = 0; effect < 10; effect++)
 	for (int mode = 0; mode < 16; mode++)
 	for (int flags = 0; flags < 1280; flags++) {
 		mkii_insert_virtual = effect >= 5;
 		mkii_desktop_insert = desktop & 1;
 		mkii_preamp_edits = desktop & 2;
 		config = desktop & 4;
-		mkii_insert_record = effect == 2 || effect == 3 || effect == 5 || effect == 7;
+		mkii_insert_record = effect == 2 || effect == 3 || effect == 5 || effect == 7 || effect == 9;
 		mkii_insert_render_id = effect == 4 ? 0xb00 : effect == 1 || effect == 2 ? 2067 : 0;
 		if (mkii_insert_virtual)
-			mkii_insert_render_id = effect == 7 ? 2067 : 2054;
+			mkii_insert_render_id = effect == 9 ? 2068 : effect >= 7 ? 2067 : 2054;
 		mkii_inventory = mode & 1;
 		mkii_source_switch = mode & 2;
 		mkii_mic_controls = mode & 4;
@@ -184,10 +184,10 @@ int main(void)
 		if (mkii_inventory)
 			allowed &= mode == 1 && (flags & ~8) == 5;
 		if (mkii_desktop_insert)
-			allowed &= desktop == 7 && effect == 5 && mode == 6 &&
+			allowed &= desktop == 7 && (effect == 5 || effect == 7) && mode == 6 &&
 				   flags == (5 | 8 | DUPLEX | (3 << 8));
 		else if (effect)
-			allowed &= (effect <= 2 || effect == 5) && !mode && (flags & ~8) == (5 | DUPLEX);
+			allowed &= (effect <= 2 || effect == 5 || effect == 7) && !mode && (flags & ~8) == (5 | DUPLEX);
 		touched = 0;
 		assert(probe("twin") == (allowed ? (identify_only ? 1 : 2) : -EINVAL));
 		assert(touched == allowed);

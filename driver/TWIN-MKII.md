@@ -877,6 +877,10 @@ The opt-in `mkii_insert_virtual=1` variant for the
 requirements still apply. The unit must already be on its internal
 clock at 48 kHz at cold startup. Do not use `mkii_clock_48k` for this
 profile. Even a verified clock change prevents Virtual strip startup.
+The driver also accepts an explicit `mkii_insert_render_id=2067` for a
+single mono Pultec EQP-1A Legacy. This path has only been checked offline.
+Its wet response on Virtual 1 remains unverified.
+
 The [48 kHz hardware results](../vst3/README.md#measured-on-one-twin-mkii-duo)
 cover one authorized mono 1176LN Legacy per run across two fixed-preset
 and two [live control sessions](../vst3/README.md#live-controls-in-ardour).
@@ -895,8 +899,8 @@ before CREATE and after confirmed DESTROY. Close both streams for the
 entire authorization, staging and activation sequence.
 
 GET_VERSION adds `UA_FEAT2_PLUGIN_VIRTUAL_INPUTS`. Stage a mono chain on
-DSP input 24, read row 0 words 7 and 9 (Input Strip 0x83e and 1176LN
-Legacy 2054), then verify the record taps at row 1 word 4 and row 6
+DSP input 24, read row 0 words 7 and 9 (Input Strip 0x83e and the selected
+render ID), then verify the record taps at row 1 word 4 and row 6
 word 4. START requires all four readbacks. DESTROY restores the retained
 plain strip. Manual stop then retires one strip and five modules.
 
@@ -910,9 +914,19 @@ the exact private layout, command order, destinations and finite data.
 It rejects partial updates and combined reads and writes. The owner
 remains responsible for mapping controls to valid coefficient values.
 
+For Pultec, the four live read spans are row 10 words 7–10, then row
+13 words 7–22, 23–24 and 32. It has no meter. Power takes four unmasked
+single-word writes to row 10 words 7–10, enclosing a complementary dry
+and wet pair. EQ takes three unmasked writes to row 13 words 7, 8–24
+and 32. Both use matching sequence words at the ends. Following factory
+sequences 12 (EQ) and 13 (Power), the next update uses 14 and each
+subsequent update advances by three across both banks. These write
+rules also apply with both streams closed. Check all four spans before
+editing and verify the updated bank afterwards.
+
 The first admitted live SERVICE, including a read, binds the lease to
 that transport even if publication then fails. Before that admission,
-stopped edits remain available. Read the 13 coefficient spans live and
+stopped edits remain available. Read the effect’s coefficient spans live and
 confirm SERVICE alone (mask 8) before submitting an update.
 
 If either PCM closes or the transport changes after live admission,

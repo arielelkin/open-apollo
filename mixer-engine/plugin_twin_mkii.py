@@ -28,6 +28,8 @@ VIRTUAL_INDEX = 14
 VIRTUAL_INPUT = f'/devices/0/inputs/{VIRTUAL_INDEX}'
 VIRTUAL_SLOT = VIRTUAL_INPUT + '/effects/0'
 LEGACY_1176LN = 2054
+LEGACY_PULTEC_EQP1A = 2067
+VIRTUAL_EFFECTS = (LEGACY_1176LN, LEGACY_PULTEC_EQP1A)
 
 
 def mono_provider(bundle, bundle_sha256, entry, module_store, *, virtual=False):
@@ -36,8 +38,8 @@ def mono_provider(bundle, bundle_sha256, entry, module_store, *, virtual=False):
     Run as the ordinary user. A family ID differing from the descriptor
     requires a separate mapping and cannot use this one-ID profile.
     """
-    if type(virtual) is not bool or (virtual and entry['render_id'] != LEGACY_1176LN):
-        raise ValueError('Virtual 1 requires 1176LN Legacy')
+    if type(virtual) is not bool or (virtual and entry['render_id'] not in VIRTUAL_EFFECTS):
+        raise ValueError('Virtual 1 requires 1176LN Legacy or Pultec EQP-1A Legacy')
     raw = Path(bundle).read_bytes()
     if hashlib.sha256(raw).hexdigest() != bundle_sha256:
         raise ValueError('runtime bundle changed')
@@ -73,8 +75,8 @@ class TwinMonoInsert(NativeChainBackend):
 
     def __init__(self, publisher, driver, provider, *, render_id, session_valid,
                  record=False, virtual=False):
-        if type(virtual) is not bool or (virtual and (record is not True or render_id != LEGACY_1176LN)):
-            raise ValueError('Virtual 1 requires wet 1176LN Legacy')
+        if type(virtual) is not bool or (virtual and (record is not True or render_id not in VIRTUAL_EFFECTS)):
+            raise ValueError('Virtual 1 requires wet 1176LN Legacy or Pultec EQP-1A Legacy')
         self.input = VIRTUAL_INPUT if virtual else INPUT
         self.slot = VIRTUAL_SLOT if virtual else SLOT
         self.channels = (VIRTUAL_INDEX,) if virtual else (0,)

@@ -46,7 +46,7 @@ class Memory(Driver):
         self.calls.append(('write', native.handle, tuple(writes)))
 
 
-def fixture(providers, *, record=False, virtual=False):
+def fixture(providers, *, record=False, virtual=False, render_id=2054):
     if virtual:
         state, _, original, _ = virtual_model()
     else:
@@ -55,12 +55,12 @@ def fixture(providers, *, record=False, virtual=False):
     state.add_runtime_property(source + '/RecordPreEffects', {'type': 'bool', 'value': not record})
     recipe = providers(1, 14 if virtual else 0)[0].carrier
     # The shared fake carrier normally uses 0x456, outside the board table.
-    recipe._arguments['render_id'] = 0x806
+    recipe._arguments['render_id'] = render_id
     fx = Effect(recipe, 'Test')
     if virtual:
         fx.slot = VIRTUAL_SLOT
     driver = Memory()
-    backend = TwinMonoInsert(original.publisher, driver, fx, render_id=0x806,
+    backend = TwinMonoInsert(original.publisher, driver, fx, render_id=render_id,
                              session_valid=lambda: True, virtual=virtual, record=record)
     return driver, backend, PluginTransactions(original.publisher, backend)
 
@@ -216,15 +216,16 @@ def test_board_refusal_cannot_become_a_lease(providers, virtual):
     assert not backend.publisher.connected
 
 
-def test_mapper_identity_checked_before_provider_creation(tmp_path, monkeypatch):
+@pytest.mark.parametrize('render_id', [2054, 2067])
+def test_mapper_identity_checked_before_provider_creation(tmp_path, monkeypatch, render_id):
     effect = tmp_path / 'effect'
     effect.write_bytes(b'synthetic effect')
     sha = hashlib.sha256(effect.read_bytes()).hexdigest()
-    entry = dict(name='Test', render_id=0x806, sha256=sha, modules=[dict(sha256=sha)])
+    entry = dict(name='Test', render_id=render_id, sha256=sha, modules=[dict(sha256=sha)])
     data = dict(schema='openapollo-profiled-runtime-bundle/1', status='pass', name='Test',
                 carrier_channels=1, layout='mono', dll=dict(path=str(effect), sha256=sha),
                 descriptor=dict(plugin='Test', sample_rate=48000, plugin_sha256=sha,
-                                render_id=0x806, resources=entry['modules']))
+                                render_id=render_id, resources=entry['modules']))
     path = tmp_path / 'bundle'
     path.write_text(json.dumps(data))
     pin = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -235,7 +236,7 @@ def test_mapper_identity_checked_before_provider_creation(tmp_path, monkeypatch)
     with pytest.raises(ValueError, match='resources differ'):
         mono_provider(path, pin, dict(entry, modules=[]), tmp_path)
     with pytest.raises(ValueError, match='Virtual 1'):
-        mono_provider(path, pin, dict(entry, render_id=2067), tmp_path, virtual=True)
+        mono_provider(path, pin, dict(entry, render_id=2068), tmp_path, virtual=True)
     monkeypatch.setattr('plugin_twin_mkii.ProfiledCarrierProvider',
                         lambda bundle, index, **kwargs: index)
     assert mono_provider(path, pin, entry, tmp_path) == 0
@@ -245,8 +246,9 @@ def test_mapper_identity_checked_before_provider_creation(tmp_path, monkeypatch)
         mono_provider(path, pin, entry, tmp_path)
 
 
-def test_virtual_wet_chain_and_reload(providers):
-    driver, backend, tx = fixture(providers, record=True, virtual=True)
+@pytest.mark.parametrize('render_id', [2054, 2067])
+def test_virtual_wet_chain_and_reload(providers, render_id):
+    driver, backend, tx = fixture(providers, record=True, virtual=True, render_id=render_id)
     state = backend.publisher.state
     assert not tx.load(SLOT, 'Test').committed
     assert not driver.calls
@@ -261,7 +263,7 @@ def test_virtual_wet_chain_and_reload(providers):
         for calls in (driver.calls[:start], driver.calls[start+1:]):
             for word in ((0, 7), (1, 4), (6, 4)):
                 assert ('read', handle, (*word, 1)) in calls
-        assert words[0, 7] == 0x83e and words[0, 9] == 2054
+        assert words[0, 7] == 0x83e and words[0, 9] == render_id
         assert words.get((1, 4), 0) == 0 and words[6, 4] & 4
         assert (words[1, 8], words[1, 16]) == (0, 169)
         assert backend.set_record_tap(14, True).status is Outcome.FAILED
@@ -274,7 +276,7 @@ def test_virtual_wet_chain_and_reload(providers):
 
 
 @pytest.mark.parametrize('virtual,record,render', [
-    (True, False, 2054), (True, True, 2067), (False, True, 2054), (1, True, 2054)])
+    (True, False, 2054), (True, False, 2067), (True, True, 2068), (False, True, 2054), (1, True, 2054)])
 def test_virtual_provider_requires_explicit_wet_legacy_session(providers, virtual, record, render):
     driver, backend, _ = fixture(providers, record=True, virtual=True)
     provider, = backend.providers.values()

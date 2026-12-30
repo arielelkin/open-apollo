@@ -85,7 +85,7 @@ static unsigned ax_control;
     monkeypatch.setattr(swap.license, 'LIC_STUBS', stubs.replace(before, real))
     monkeypatch.setattr(swap.service, 'READ_FAKE', swap.service.READ_FAKE.replace(
         '0x12340000u + k', 'service_mode == 6 ? 0xffcccccc : service_mode == 5 ? k + 8 : '
-        'e[3] == 7 ? 0x83e : e[3] == 9 ? 0x806 : k'))
+        'e[3] == 7 ? 0x83e : e[3] == 9 ? host.mkii_insert_id : k'))
     swap.run(pcm_gates() + strips.blob_arrays() + csrc.extract(strips.GLUE, 'static void all_blobs(') + r'''
 static u32 commands[] = {
     0x0014000a,0,0xa4,0x40000000,1,1,0x22,2,0x846,0x806,
@@ -181,6 +181,90 @@ static bool relock_before_payload(struct ua_device *ua)
     ua->audio.clock_lock_changes += 2;
     return ua_mkii_payload_ready(ua);
 }
+static void pultec_controls(struct ua_plugin_instance *q, bool live)
+{
+    struct ua_plugin_inst *in = owned(&file_a, q);
+    u32 eq[28] = {
+        0x00140004,0x0d000007,0,17, 0x00140014,0x0d000008,0,0,
+        [8]=0xbf800000, [23]=0x3f800000, [24]=0x00140004,0x0d000020,0,17
+    };
+    u32 power[] = {
+        0x00140004,0x0a000007,0,14, 0x00140004,0x0a000008,0,0x3f800000,
+        0x00140004,0x0a000009,0,0, 0x00140004,0x0a00000a,0,14
+    };
+    uintptr_t p = (uintptr_t)(live ? eq : power);
+    struct ua_plugin_instance update = {
+        .struct_size=sizeof(update), .op=UA_PLUGIN_INST_SERVICE,
+        .handle=q->handle, .epoch=q->epoch,
+        .reserved={0, live ? ARRAY_SIZE(eq) : ARRAY_SIZE(power),(u32)p,(u64)p>>32}
+    };
+    unsigned sent = nputs;
+#define SEND(req) ua_plugin_ioctl_instance(&dev,&file_a,(unsigned long)&(req))
+#define REJECT(field, value) do { typeof(field) was = field; field = value; \
+    assert(SEND(update) < 0); field = was; } while (0)
+    assert(ua_plugin_ioctl_instance(&dev,&file_b,(unsigned long)&update) == -ENOENT);
+    REJECT(in->render_id,2054);
+    REJECT(in->synch,0x00200019);
+    REJECT(in->rows[13].flags,2);
+    REJECT(update.epoch,3);
+    REJECT(update.reserved[1],12);
+    if (!live) {
+        REJECT(power[3],15);
+        REJECT(power[15],15);
+        REJECT(power[7],0);
+        REJECT(power[11],0x3f800000);
+        REJECT(power[5],0x0a000009);
+        REJECT(power[6],1);
+        assert(nputs == sent && !SEND(update));
+        assert(SEND(update) == -EPERM);
+        return;
+    }
+    const u8 spans[][3] = {{10,7,4},{13,7,16},{13,23,2},{13,32,1}};
+    u32 values[16];
+    struct ua_plugin_instance read = {
+        .struct_size=sizeof(read), .op=UA_PLUGIN_INST_SERVICE,
+        .handle=q->handle, .epoch=q->epoch, .reserved={0x0600002d,0,0,0,1},
+        .privates=(uintptr_t)values
+    };
+    assert(SEND(read) == -EPERM); /* no 1176 meter */
+    REJECT(host.mkii_insert_id,2054);
+    REJECT(eq[3],20);
+    REJECT(eq[27],20);
+    REJECT(eq[7],1);
+    REJECT(eq[8],0x7fc00000);
+    REJECT(eq[23],0xbf800001);
+    for (unsigned i = 0; i < ARRAY_SIZE(eq); i += eq[i] & 0xffff) {
+        REJECT(eq[i+1],0x0e000000);
+        REJECT(eq[i+2],1);
+    }
+    assert(nputs == sent);
+    for (unsigned j = 0; j < ARRAY_SIZE(spans); j++) {
+        read.reserved[0] = (spans[j][0] << 24) | spans[j][1];
+        read.reserved[4] = spans[j][2];
+        assert(!SEND(read));
+        read.reserved[4]++;
+        assert(SEND(read) == -EPERM);
+    }
+    host.payload_ready = stop_before_payload;
+    assert(SEND(update) == -EBUSY);
+    host.payload_ready = ua_mkii_payload_ready;
+    dev.audio.running_subs = 3;
+    dev.audio.mkii_stops = 0;
+    assert(!SEND(update) && SEND(update) == -EPERM);
+    assert(in->mkii_pultec_next == 20);
+    /* Power on follows a live EQ change on the same sequence. */
+    power[3] = power[15] = 20;
+    power[7] = 0;
+    power[11] = 0x3f800000;
+    p = (uintptr_t)power;
+    update.reserved[1] = ARRAY_SIZE(power);
+    update.reserved[2] = (u32)p;
+    update.reserved[3] = (u64)p >> 32;
+    assert(!SEND(update) && SEND(update) == -EPERM);
+    assert(in->mkii_pultec_next == 23);
+#undef REJECT
+#undef SEND
+}
 /* Synthetic native update and gain-reduction read on the leased instance. */
 static void live_controls(struct ua_plugin_instance *q, struct snd_pcm_substream *rec,
                           struct snd_pcm_substream *play, bool reads_only)
@@ -244,6 +328,12 @@ static void live_controls(struct ua_plugin_instance *q, struct snd_pcm_substream
     dev.audio.running_subs = 3;
     assert(caps() == UA_PLUGIN_OP_SERVICE);
     assert(!host.mkii_service_gen);
+    if (q->render_id == 2067) {
+        if (host.mkii_desktop_insert)
+            dev.mixer_rb_data[2] = 12 | (18 << 8);
+        pultec_controls(q, true);
+        goto close_worker;
+    }
     /* The worker can exit after the initial reads, before the first setter. */
     const u8 spans[][3] = {
         {6,14,4}, {6,19,1}, {6,24,1}, {6,29,13}, {6,46,5}, {6,53,3}, {6,58,2},
@@ -403,27 +493,37 @@ close_worker:
 /* One complete cold pass. Use the composer's Input rows and masked
  * commands, with synthetic effect rows and modules. Keep a row 10 to
  * prove it cannot be mistaken for the analog carrier's effect tap. */
-static void virtual_pass(bool desktop)
+static void virtual_pass(bool desktop, bool pultec)
 {
-    struct ua_plugin_private rows[] = {
+    struct ua_plugin_private rows[15] = {
         {1,10,0xffffffff,0}, {1,30,6,0}, {3,2048,0x0100000e,2},
         {3,2048,0x0100000f,2}, {3,2048,0x01000006,2}, {3,2048,0x01000007,2},
         {1,66,8,0}, {2,4,0x06000014,2}, {1,4,0x06000015,2},
         {1,5,0x0600003c,0}, {1,30,0x06000040,0}, {1,18,0x06000041,0}
     };
+    const struct ua_plugin_private eq_rows[] = {
+        {1,26,8,0}, {1,14,0x06000009,2}, {1,2,0x0600000a,2}, {2,2,0x0600000b,2},
+        {1,11,0x0600000c,0}, {1,24,0x0600000d,2}, {2,24,0x0600000e,2},
+        {1,33,0x0600000f,0}, {1,66,0x06000010,2}
+    };
+    if (pultec)
+        memcpy(rows+6, eq_rows, sizeof(eq_rows));
     u32 cmd[] = {
-        0x0014000a,0,0xa4,0x40000000,1,1,0x22,2,0x83e,0x806,
+        0x0014000a,0,0xa4,0x40000000,1,1,0x22,2,0x83e,pultec ? 2067 : 2054,
         0x00140009,0x01000000,0xdfffec,0x40000000,1,1,256,0x3a888889,0x3b83126f,
         0x00140008,0x01000001,0x3fb6,1,1,256,0,200,
         0x00140006,0x06000001,2,1,1,4,
+        0x00140007,0x0a000007,0,13,0,0x3f800000,13,
+        0x00140005,0x0d000007,0xffffff,12,12,
+        0x00140005,0x0d000008,0,0,0xbf800000,
     };
     uintptr_t p = (uintptr_t)cmd;
     struct ua_plugin_instance q = {
         .struct_size=sizeof(q), .op=UA_PLUGIN_INST_CREATE,
         .flags=UA_PLUGIN_CREATE_F_STAGE | UA_PLUGIN_CREATE_F_CHAIN,
-        .render_id=0x806, .dsp=1, .n_resources=2, .n_private=ARRAY_SIZE(rows),
+        .render_id=cmd[9], .dsp=1, .n_resources=2, .n_private=pultec ? 15 : 12,
         .resources=(uintptr_t)res, .privates=(uintptr_t)rows,
-        .reserved={0x00200018,ARRAY_SIZE(cmd),(u32)p,(u64)p>>32}
+        .reserved={0x00200018,pultec ? ARRAY_SIZE(cmd) : 33,(u32)p,(u64)p>>32}
     };
     char pins[321];
     struct snd_pcm_runtime runtime[2] = {};
@@ -436,7 +536,7 @@ static void virtual_pass(bool desktop)
     dev.audio.rate_acked = 48000;
     dev.audio.clock_source = 12;
     host.epoch = 2;
-    host.mkii_insert_id = 2054;
+    host.mkii_insert_id = q.render_id;
     host.mkii_record = host.mkii_virtual = true;
     host.mkii_desktop_insert = desktop;
     dev.mixer_rb_seen = dev.aceface_done = dev.audio.io_ready = dev.audio.io_map_active = true;
@@ -519,6 +619,16 @@ static void virtual_pass(bool desktop)
 #define CREATE_VIRTUAL() ua_plugin_ioctl_instance(&dev,&file_a,(unsigned long)&q)
 #define DENY(field, val) do { typeof(field) saved = field; field = val; \
     assert(CREATE_VIRTUAL() == -EPERM); field = saved; } while (0)
+    if (pultec) {
+        DENY(cmd[36],12);
+        DENY(cmd[37],0x3f800000);
+        DENY(cmd[38],0);
+        DENY(cmd[44],13);
+        DENY(cmd[48],1);
+        DENY(cmd[49],0x7fc00000);
+        DENY(cmd[49],0xbf800001);
+        DENY(rows[13].dwords,34);
+    }
     DENY(q.reserved[0],0x00200000);
     DENY(q.reserved[0],0x00200001);
     DENY(q.reserved[0],0x00200019);
@@ -547,10 +657,10 @@ static void virtual_pass(bool desktop)
         assert(!ua_pcm_close(&play) && !ua_pcm_close(&rec));
     }
     assert(!dev.mkii_pcm_open && !dev.audio.transport_running);
-    bq_table[6] = 1;
+    bq_table[q.render_id - 0x800] = 1;
     assert(CREATE_VIRTUAL() == -EACCES && !host.n_instances && uploads() == 5);
     q.epoch = q.license_word = q.license_state = 0;
-    bq_table[6] = 0x81000000;
+    bq_table[q.render_id - 0x800] = 0x81000000;
     const struct ua_plugin_instance request = q;
     enum { READS_ONLY, EDIT, FIXED };
     dev.audio.transport_gen = desktop ? 0 : 1;
@@ -590,7 +700,9 @@ static void virtual_pass(bool desktop)
         }
         assert(action(&q,service,0,false,0x05000005) == -EPERM);
         assert(action(&q,service,0,false,0x06000004) == -EPERM);
-        assert(!action(&q,service,0,false,0x06000005));
+        assert(action(&q,service,0,false,0x06000005) == (pultec ? -EPERM : 0));
+        if (pultec)
+            pultec_controls(&q, false);
         assert(!ua_pcm_open(&rec) && !ua_pcm_open(&play) && dev.mkii_pcm_open == 3);
         dev.audio.transport_gen++;
         dev.audio.transport_running = true;
@@ -604,7 +716,7 @@ static void virtual_pass(bool desktop)
             dev.audio.running_subs = ax_control = 0;
             assert(!ua_pcm_close(&rec) && !ua_pcm_close(&play));
             assert(caps() == (UA_PLUGIN_OP_DESTROY | UA_PLUGIN_OP_SERVICE));
-            assert(!action(&q,service,0,false,0x06000005));
+            assert(action(&q,service,0,false,0x06000005) == (pultec ? -EPERM : 0));
         } else {
             live_controls(&q, &rec, &play, !desktop && pass == READS_ONLY);
         }
@@ -654,8 +766,10 @@ int main(void)
     struct ua_plugin_instance q, other;
     const unsigned service = UA_PLUGIN_INST_SERVICE;
     const unsigned activate = UA_PLUGIN_INST_START;
-    virtual_pass(false);
-    virtual_pass(true);
+    virtual_pass(false, false);
+    virtual_pass(true, false);
+    virtual_pass(false, true);
+    virtual_pass(true, true);
     bench();
     insert_link = false;
     assert(!caps() && create_mono(&q) == -EBUSY);

@@ -59,6 +59,7 @@ struct ua_plugin_inst {
 	struct ua_unison_image analog_base, analog_current, analog_rollback;
 	bool strip_override;		/* reserves the retained plain strip */
 	u32 strip_generation;
+	u32 mkii_pultec_next; /* shared by EQ and Power on one Virtual 1 lease */
 	u32 mkii_tap_words[2]; /* immutable full words from the staged command list */
 	u32 scratch_base[UA_POOLS];	/* baseline shared by this DSP's claims */
 	u32 scratch_need[UA_POOLS];	/* this chain's minimum scratch */
@@ -572,6 +573,56 @@ static bool ua_mkii_virtual_rows(const struct ua_memspec_row *rows, unsigned int
 	return true;
 }
 
+/* Pultec EQP-1A Legacy, mono. Rows 10 and 13 are the only control
+ * banks. State and delay rows are never SERVICE destinations. */
+static bool ua_mkii_pultec_rows(const struct ua_memspec_row *rows, unsigned int nr)
+{
+	static const struct ua_memspec_row effect[] = {
+		{ 1, 26, 8, 0 }, { 1, 14, 0x06000009, 2 },
+		{ 1, 2, 0x0600000a, 2 }, { 2, 2, 0x0600000b, 2 },
+		{ 1, 11, 0x0600000c, 0 }, { 1, 24, 0x0600000d, 2 },
+		{ 2, 24, 0x0600000e, 2 }, { 1, 33, 0x0600000f, 0 },
+		{ 1, 66, 0x06000010, 2 },
+	};
+
+	return nr == 6 + ARRAY_SIZE(effect) && !memcmp(rows + 6, effect, sizeof(effect));
+}
+
+static bool ua_mkii_pultec_read(unsigned int row, u32 word, unsigned int nr)
+{
+	return (row == 10 && word == 7 && nr == 4) ||
+	       (row == 13 && ((word == 7 && nr == 16) || (word == 23 && nr == 2) ||
+			      (word == 32 && nr == 1)));
+}
+
+/* After ua_inst_check_cmds(), require the native unmasked batch in order.
+ * Equal sequence words surround a single update. Power is a dry/wet pair,
+ * EQ is a reserved zero and sixteen finite coefficients of magnitude <= 1. */
+static bool ua_mkii_pultec_write(const u32 *cmd, unsigned int nw, u32 next)
+{
+	unsigned int i;
+
+	if ((nw != 16 && nw != 28) || next >= 0x7f800000 ||
+	    cmd[3] != next || cmd[nw - 1] != next)
+		return false;
+	if (nw == 16) {
+		for (i = 0; i < 4; i++)
+			if (cmd[4 * i] != 0x00140004 || cmd[4 * i + 1] != 0x0a000007 + i ||
+			    cmd[4 * i + 2])
+				return false;
+		return (!cmd[7] && cmd[11] == 0x3f800000) ||
+		       (cmd[7] == 0x3f800000 && !cmd[11]);
+	}
+	if (cmd[0] != 0x00140004 || cmd[1] != 0x0d000007 || cmd[2] ||
+	    cmd[4] != 0x00140014 || cmd[5] != 0x0d000008 || cmd[6] || cmd[7] ||
+	    cmd[24] != 0x00140004 || cmd[25] != 0x0d000020 || cmd[26])
+		return false;
+	for (i = 8; i < 24; i++)
+		if ((cmd[i] & 0x7fffffff) > 0x3f800000)
+			return false;
+	return true;
+}
+
 static unsigned int ua_mkii_effect_row(const struct ua_plugin_host *h)
 {
 	return h->mkii_virtual ? 6 : 10;
@@ -579,34 +630,59 @@ static unsigned int ua_mkii_effect_row(const struct ua_plugin_host *h)
 
 /* The bench accepts a complete staged mono recipe. ua_inst_check_cmds()
  * already checked bounds and links. Apply the masked writes in order just
- * to channel counts and record taps. The private rows start zero-filled.
+ * to channel counts, record taps and the Pultec control banks.
+ * The private rows start zero-filled.
  * The effect follows the Mic (row 10) or Input (row 6) strip. */
 static bool ua_mkii_mono_recipe(const struct ua_memspec_row *rows, unsigned int nr,
 				const u32 *cmd, unsigned int nw,
 				const struct ua_plugin_host *h, u32 taps[2])
 {
 	u32 fields[3][17] = {};
+	bool pultec = h->mkii_virtual && h->mkii_insert_id == 2067;
+	u32 power[4] = {}, eq[26] = {};
 	unsigned int effect = ua_mkii_effect_row(h);
 	unsigned int i, len;
 
 	if (nr <= effect || rows[1].link != 6 || rows[effect].link != 8 ||
-	    (h->mkii_virtual && !ua_mkii_virtual_rows(rows, nr)))
+	    (h->mkii_virtual && !ua_mkii_virtual_rows(rows, nr)) ||
+	    (pultec && !ua_mkii_pultec_rows(rows, nr)))
 		return false;
 	for (i = 0; i < nw; i += len) {
 		u32 row = cmd[i + 1] >> 24, pos = cmd[i + 1] & 0xffffff;
 		u32 k, mask = cmd[i + 2];
 
 		len = cmd[i] & 0xffff;
-		if (row != 0 && row != 1 && row != effect)
+		if (row != 0 && row != 1 && row != effect &&
+		    !(pultec && (row == 10 || row == 13)))
 			continue;
-		for (k = 3; k < len && pos < ARRAY_SIZE(fields[0]); k++) {
-			fields[row == effect ? 2 : row][pos++] = cmd[i + k];
+		for (k = 3; k < len; k++) {
+			if (pultec && (row == 10 || row == 13)) {
+				if (row == 10 && pos >= 7 && pos <= 10)
+					power[pos - 7] = cmd[i + k];
+				if (row == 13 && pos >= 7 && pos <= 32)
+					eq[pos - 7] = cmd[i + k];
+			} else if (pos < ARRAY_SIZE(fields[0])) {
+				fields[row == effect ? 2 : row][pos] = cmd[i + k];
+			} else {
+				break;
+			}
+			pos++;
 			while (mask & 1) {
 				pos++;
 				mask >>= 1;
 			}
 			mask >>= 1;
 		}
+	}
+	if (pultec) {
+		/* Factory Power is on. Validate the update fields (Power 7–10,
+		 * EQ 7–24 and 32) against the later SERVICE bounds. */
+		if (power[0] != 13 || power[1] || power[2] != 0x3f800000 ||
+		    power[3] != 13 || eq[0] != 12 || eq[1] || eq[25] != 12)
+			return false;
+		for (i = 2; i < 18; i++)
+			if ((eq[i] & 0x7fffffff) > 0x3f800000)
+				return false;
 	}
 	for (i = 0; i < 3; i++)
 		if (fields[i][1] != 1 || fields[i][2] != 1)
@@ -1015,6 +1091,8 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 				goto fail;
 			}
 			initial_tx = h->dsp[1].tx_xacts;
+			if (h->mkii_virtual && h->mkii_insert_id == 2067)
+				in->mkii_pultec_next = 14;
 			memcpy(in->mkii_tap_words, taps, sizeof(in->mkii_tap_words));
 			h->mkii_taps = 0;
 			h->payload_until = jiffies + msecs_to_jiffies(2000);
@@ -1250,7 +1328,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	unsigned int row = req->reserved[0] >> 24, i, ncmd = 0;
 	unsigned int effect = ua_mkii_effect_row(h);
 	u32 word = req->reserved[0] & 0xffffff, probe[4];
-	bool resync = false, live;
+	bool resync = false, live, pultec;
 	u32 stops = 0, clock_changes = 0;
 	unsigned int dsp = 0;
 	u64 epoch = 0;
@@ -1286,8 +1364,17 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		ret = -EINVAL;
 		goto unlock;
 	}
-	if (live && (!ua_mkii_1176_live(in) ||
-		     (nr && (nw || !ua_mkii_1176_read(row, word, nr))))) {
+	pultec = h->mkii_virtual && h->mkii_insert_id == 2067;
+	if (pultec && (live || nw)) {
+		if (in->render_id != 2067 || in->dsp != 1 || !in->strip_override ||
+		    !in->started || in->synch != 0x00200018 ||
+		    !ua_mkii_pultec_rows(in->rows, in->n_priv) ||
+		    (nr && (nw || !ua_mkii_pultec_read(row, word, nr)))) {
+			ret = -EPERM;
+			goto unlock;
+		}
+	} else if (live && (!ua_mkii_1176_live(in) ||
+			    (nr && (nw || !ua_mkii_1176_read(row, word, nr))))) {
 		ret = -EPERM;
 		goto unlock;
 	}
@@ -1297,7 +1384,8 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			goto unlock;
 		if (h->mkii_insert_id) {
 			if (!in->started || !ua_mkii_effect_write(cmd, nw, effect) ||
-			    (live && !ua_mkii_1176_write(cmd, nw))) {
+			    (pultec && !ua_mkii_pultec_write(cmd, nw, in->mkii_pultec_next)) ||
+			    (live && !pultec && !ua_mkii_1176_write(cmd, nw))) {
 				ret = -EPERM;
 				goto unlock;
 			}
@@ -1351,6 +1439,8 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		h->dsp[in->dsp].writes += ncmd;
 	if (!ret && (in->lost || h->epoch != in->epoch))
 		ret = -ESTALE;
+	if (!ret && pultec && nw)
+		in->mkii_pultec_next += 3;
 	if (!ret && nr) {
 		reply = ua_xact_reply(x, 0);
 		if (!reply || le32_to_cpu(reply[0]) != (0x80010000u | (nr + 2)) ||
