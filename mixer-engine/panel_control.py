@@ -333,7 +333,8 @@ class PanelControls(LocalMonitor):
         _require(not (bench and desktop), "conflicting control owners")
         self.desktop = desktop
         self.desktop3 = desktop and desktop3
-        self.virtual_insert = False
+        self.insert_key = None
+        self.live_direct = False
         self.source_switch = self.mic_controls = self.mic_gain = self.preamp_edits = False
         self.source_change = self.preamp_change = None
         self.closing = False
@@ -403,9 +404,7 @@ class PanelControls(LocalMonitor):
             return tuple(k for k in options if k.startswith("direct") and
                          values["direct_monitor"] in ("on", "input" + k[-1]))
         if self.desktop and values["direct_monitor"] == self.route:
-            if self.virtual_insert:
-                # The combined profile reserves Virtual 1 for the DAW and
-                # keeps every DSP direct send silent, including both inputs.
+            if self.insert_key is not None and not self.live_direct:
                 return tuple(k for k in options if not k.startswith("direct"))
             # A choice which leaves the send silent needs no hardware
             # permission. A change to the send needs the usual grant.
@@ -454,7 +453,7 @@ class PanelControls(LocalMonitor):
 
     def permitted(self, change):
         """Check again immediately before dispatch, including queued work."""
-        if self.virtual_insert and change.operation.startswith("direct"):
+        if self.insert_key is not None and not self.live_direct and change.operation.startswith("direct"):
             return False
         if change.desktop3 != self.desktop3 or change.generation < self._generation_floor:
             return False

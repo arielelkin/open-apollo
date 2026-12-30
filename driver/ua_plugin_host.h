@@ -86,6 +86,7 @@ struct ua_plugin_host {
 	bool mkii_record;
 	u8 mkii_virtual;	/* retained Virtual strips, 0, 1, 2 or 4 */
 	bool mkii_desktop_insert; /* retain two dry Mic strips alongside it */
+	bool mkii_live_direct; /* allow physical CR sends during live inserts */
 	bool mkii_live_insert; /* replaceable effects on duplex generation 1 */
 	bool mkii_started, mkii_failed, mkii_writing; /* ua->lock */
 	u8 mkii_taps; /* bits 0/1: taps, 2/3: Virtual directory IDs, ua->lock */

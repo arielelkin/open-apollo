@@ -259,7 +259,7 @@ class Session(Offline):
             "depends": ",".join(self.dependencies),
             "mkii_relay_profile": self.relay_profile,
             "mkii_desktop_insert": "1", "mkii_live_insert": "1", "mkii_live_lanes": "2",
-            "mkii_live_four": "1",
+            "mkii_live_four": "1", "mkii_live_direct": "1",
         }[field]
 
     def command(self, program, *args):
@@ -285,6 +285,7 @@ class Session(Offline):
         self.device.request("prepare-live")
         self.device.request("load")
         self.assertEqual(self.device.params["mkii_live_insert"], "Y")
+        self.assertNotIn("mkii_live_direct", self.device.params)
         self.assertEqual(self.device.params["mkii_classic"], 0)
         self.assertEqual(self.device.params["mkii_insert_render_id"], 2054)
         self.device.phase = "revoke"
@@ -294,6 +295,12 @@ class Session(Offline):
         self.device.insert.refs = "1"
         self.addCleanup(self.device.insert.close)
         self.assertTrue(self.device.live_title("1176"))
+        direct = worker.ROOT / "desktop-live-direct"
+        direct.write_text(worker.digest(worker.MODULE))
+        direct.chmod(0o600)
+        with self.assertRaisesRegex(RuntimeError, "changed live direct permission"):
+            self.device.live_title("1176")
+        direct.unlink()
         with patch.object(self.device, "active_seat", side_effect=RuntimeError("inactive")):
             self.assertFalse(self.device.live_title("1176"))
         with patch.object(self.device, "bound", side_effect=RuntimeError("driver changed")):
@@ -305,6 +312,23 @@ class Session(Offline):
         marker.chmod(0o600)
         with self.assertRaisesRegex(RuntimeError, "invalid desktop insert"):
             self.device.live_title("gray")
+
+    def test_live_direct_requires_separate_unchanged_module_pin(self):
+        self.module_params.update(profile.INSERT, ("mkii_classic", "mkii_live_insert", "mkii_live_direct"))
+        self.relay_profile = "1"
+        for name in ("desktop-1176", "preamp-relays", "desktop-live", "desktop-live-direct"):
+            marker = worker.ROOT / name
+            marker.write_text(worker.digest(worker.MODULE))
+            marker.chmod(0o600)
+        self.device.request("prepare-live")
+        self.assertEqual(self.device.params["mkii_live_direct"], "Y")
+        marker.write_text("changed")
+        with self.assertRaisesRegex(RuntimeError, "invalid live direct"):
+            self.device.request("load")
+        marker.unlink()
+        with self.assertRaisesRegex(RuntimeError, "driver profile changed"):
+            self.device.request("load")
+        self.assertFalse(worker.MOD.exists())
 
     def test_second_lane_permission_must_match_through_load(self):
         self.module_params.update(profile.INSERT, ("mkii_classic", "mkii_live_insert"))
@@ -322,15 +346,17 @@ class Session(Offline):
         self.assertFalse(worker.MOD.exists())
 
     def test_four_live_profile_requires_matching_mask_and_unique_permission(self):
-        self.module_params.update(profile.INSERT, ("mkii_classic", "mkii_live_insert", "mkii_live_lanes"))
+        self.module_params.update(profile.INSERT, ("mkii_classic", "mkii_live_insert",
+                                                   "mkii_live_lanes", "mkii_live_direct"))
         self.relay_profile = "1"
-        for name in ("desktop-1176", "preamp-relays", "desktop-live", "desktop-live-4"):
+        for name in ("desktop-1176", "preamp-relays", "desktop-live", "desktop-live-4", "desktop-live-direct"):
             marker = worker.ROOT / name
             marker.write_text(worker.digest(worker.MODULE))
             marker.chmod(0o600)
         self.device.request("prepare-live")
         self.assertEqual(self.device.params["input_strips_virtual"], 15)
         self.assertEqual(self.device.params["mkii_live_lanes"], 4)
+        self.assertEqual(self.device.params["mkii_live_direct"], "Y")
         self.assertEqual(self.device.insert.lanes, 4)
         second = worker.ROOT / "desktop-live-2"
         second.write_bytes(marker.read_bytes())

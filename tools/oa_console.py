@@ -41,6 +41,9 @@ class Window:
         self.quitting = False
 
     def show(self, phase, **fields):
+        if phase == "absent" and self.last.get("detail") == "direct":
+            # A preference refresh while disconnected cannot confirm a send.
+            fields["detail"] = "direct"
         state = dict(phase=phase, **fields)
         if self.last == state:
             return
@@ -237,7 +240,10 @@ def connect(window, backend, runtime, options):
                             with suppress(BrokenPipeError):
                                 window.show("stopping")
         if backend.detached:
-            window.show("absent")
+            if getattr(backend, "monitor_uncertain", False) is True:
+                window.show("absent", detail="direct")
+            else:
+                window.show("absent")
         elif cancelled:
             window.show("detected", detail="power")
         else:
@@ -268,7 +274,11 @@ def watch(window, discover, runtime, options):
                 return
             except Exception:
                 traceback.print_exc()
-                window.show("hold" if backend.in_use() else "error")
+                phase = "hold" if backend.in_use() else "error"
+                if getattr(backend, "monitor_uncertain", False) is True:
+                    window.show(phase, detail="direct")
+                else:
+                    window.show(phase)
             if backend.detached:
                 previous = None
         elif window.last.get("phase") == "observer" and not backend.in_use():

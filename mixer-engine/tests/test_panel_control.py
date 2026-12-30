@@ -67,10 +67,11 @@ def test_desktop3_parked_relays_with_preamp_selected(selected):
 
 
 @unprivileged
-def test_virtual_insert_keeps_dry_inputs_without_monitor_offers():
+@pytest.mark.parametrize("key", ("1176", "live", ""))
+def test_virtual_insert_keeps_dry_inputs_without_monitor_offers(key):
     async def run():
         async with running(runtime=True, managed=True, desktop3=True) as (session, source, port):
-            session.virtual_insert = True
+            session.insert_key = key
             session.observer.refresh_panel()
             options = set(session._options(source.current))
             assert {"level", "mute", "hp", "gain1", "gain2"} <= options
@@ -526,9 +527,13 @@ def test_desktop3_preamp_keeps_original_source_through_confirmation(case, gain_o
 
 
 @unprivileged
-def test_desktop3_live_session_and_withdrawal():
+@pytest.mark.parametrize("live_direct", (False, True))
+def test_desktop3_live_session_and_withdrawal(live_direct):
     async def run():
         async with running(runtime=True, managed=True, desktop3=True) as (session, source, port):
+            if live_direct:
+                session.insert_key = "live"
+                session.live_direct = True
             observer = session.observer
             observer.audio_guard = lambda state: panel_audio.validate_panel(
                 state, controls=session, desktop=True)

@@ -274,6 +274,10 @@ pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         mark(ui, width * 0.5 - 27.0, center - 44.0, 2.0, GREEN);
         label(ui, Rect::new(28.0, center + 14.0, width - 56.0, 45.0), state, 23.0, TEXT, Align::Center);
         if let Some(s) = session {
+            if s.direct_warning() {
+                label(ui, Rect::new(28.0, center + 65.0, width - 56.0, 30.0),
+                      "Lower headphone and monitor levels on the Apollo.", 16.0, AMBER, Align::Center);
+            }
             desktop::preference(ui, s, width, center);
             // Keep route status and orderly shutdown available if telemetry stops.
             desktop::system_audio(ui, s, width);

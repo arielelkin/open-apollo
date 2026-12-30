@@ -20,6 +20,9 @@ fn disabled(ui: &mut Ui, r: Rect, text: &str) {
 }
 
 pub fn status(s: &Desktop, live: bool) -> &'static str {
+    if s.direct_warning() {
+        return "Input monitoring may still be on";
+    }
     match s.phase() {
         "ready" | "select" | "starting" if s.close_pending() => "Closing audio…",
         "detected" if s.detail() == Some("inactive") => "Apollo detected · Audio inactive",
@@ -53,6 +56,7 @@ pub fn status(s: &Desktop, live: bool) -> &'static str {
 
 pub fn preference(ui: &mut Ui, s: &Desktop, width: f32, center: f32) {
     if s.phase() != "absent" { return; }
+    let center = if s.direct_warning() { center + 40.0 } else { center };
     if let Some(title) = s.daw_title() {
         let x = width * 0.5;
         let y = center + 78.0;

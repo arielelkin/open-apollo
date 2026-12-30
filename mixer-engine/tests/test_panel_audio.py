@@ -872,6 +872,17 @@ def test_device_checks(tmp_path, monkeypatch):
         audio.device_config(observer, 5, controls=normal)
     modes.write_text("3")
     observer.last_panel.update(monitor_level_raw=192, monitor_mute=False, monitor_dim=True)
+    normal.insert_key = "live"
+    direct = tmp_path / "mkii_live_direct"
+    for flag in (None, b"N", b"Y Y", b"Y\nN", b"Y", b"Y\n"):
+        if flag is not None:
+            direct.write_bytes(flag)
+        assert audio.device_config(observer, 5, controls=normal) == config
+        assert normal.live_direct is (flag in (b"Y", b"Y\n"))
+    normal.insert_key = "1176"
+    assert audio.device_config(observer, 5, controls=normal) == config
+    assert not normal.live_direct
+    normal.insert_key = None
     for option in options.values():
         option.unlink()
     for name, option in options.items():

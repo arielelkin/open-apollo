@@ -94,7 +94,8 @@ static struct ua_plugin_host {
 	u64 epoch;
 	struct { u32 regs[11]; bool quarantined; } dsp[2];
 	u8 mkii_virtual;
-	bool mkii_desktop_insert, mkii_live_insert;
+	bool mkii_desktop_insert, mkii_live_insert, mkii_live_direct;
+	bool mkii_failed, xact_leaked, fence[2];
 	struct ua_strips *strips;
 } host;
 struct ua_device {
@@ -164,10 +165,21 @@ static bool down_read_trylock(int *lock)
 static int insert_monitor(struct ua_device *);
 static bool insert_layout(struct ua_device *, bool);
 bool ua_mkii_virtual_panel_ready(struct ua_device *);
+static u32 routed;
+static void ua_plugin_quarantine(struct ua_device *u, unsigned int dsp, const char *why, int ret)
+{
+	assert(u->lock && dsp < 2 && why && ret);
+	u->host->dsp[dsp].quarantined = true;
+}
+static bool ua_mkii_insert_ready(struct ua_device *u, bool running, bool verify)
+{
+	assert(u->lock && u->host->mutex && running && verify);
+	return u->host->mkii_live_insert && u->host->mkii_live_direct;
+}
 static bool ua_dsp_cr_matches(struct ua_device *u, u32 bus, u32 gain)
 {
 	assert(u->lock && (bus == 0 || bus == 1 || bus == 24));
-	return !gain;
+	return gain == ((routed & BIT(bus)) ? UA_MKII_CENTER_GAIN : 0);
 }
 static bool ua_mkii_layout_ready(struct ua_device *u, bool bench_input)
 {
@@ -284,13 +296,13 @@ static void ua_write(struct ua_device *u, u32 reg, u32 value)
 		posted[index][((reg - 100) / 4) % 2] = value;
 	}
 }
+static int send_waits;
 static void msleep(int ms);
 static int sends;
 static int ua_dsp_ring_update_pos(struct ua_device *u, struct ua_dsp_ring *r)
 { assert(u->lock && !u->audio.timer_lock && r->live); return 0; }
 static unsigned int ua_dsp_ring_pending(struct ua_dsp_ring *r) { return r->pending; }
 static unsigned int ua_dsp_ring_free_slots(struct ua_dsp_ring *r) { return r->capacity - 1; }
-static u32 routed;
 static int ua_strips_mkii_monitor(struct ua_device *u)
 {
 	assert(u->lock);
@@ -349,6 +361,13 @@ static void msleep(int ms)
 	struct ua_mkii_monitor_state *s = &u->mkii_monitor;
 	u32 *rb = &u->mixer_rb_data[2];
 	u32 mask, value;
+	if (ms == 1) {
+		assert(host.mutex && !u->lock && !s->busy && !u->audio.timer_lock);
+		now += NSEC_PER_MSEC;
+		if (++send_waits == 2)
+			host.mutex = 0;
+		return;
+	}
 	assert(ms == 20 && !u->lock && !u->audio.timer_lock && !u->audio.dma_sem);
 	assert(s->busy && s->attempted > s->verified);
 	now += 20000000;
@@ -1368,6 +1387,26 @@ static void desktop_insert_controls(void)
 	assert(change(UA_MKII_DIRECT1, 1) == -EPERM);
 	assert(change(UA_MKII_DIRECT2, 1) == -EPERM);
 	assert(!sends && !writes && !s->invalid && !s->direct_failed);
+	host.mkii_live_insert = true;
+	assert(change(UA_MKII_DIRECT1, 1) == -EPERM);
+	host.mkii_live_direct = true;
+	host.mutex = 1;
+	assert(change(UA_MKII_DIRECT1, 1) == -ESTALE && !sends && !s->invalid);
+	host.mutex = 0;
+	assert(!change(UA_MKII_DIRECT1, 1) && routed == 1 && s->direct_mask == 1);
+	readback();
+	assert(!change(UA_MKII_DIRECT2, 1) && routed == 3 && s->direct_mask == 3);
+	readback();
+	assert(change(UA_MKII_MICLINE1, 0) < 0 && !writes);
+	host.mutex = 1;
+	send_waits = 2;
+	assert(change(UA_MKII_DIRECT1, 0) == -ESTALE && send_waits == 22 && sends == 2);
+	send_waits = 0;
+	assert(!change(UA_MKII_DIRECT1, 0) && routed == 2 && s->direct_mask == 2);
+	assert(send_waits == 2 && !host.mutex);
+	readback();
+	assert(!change(UA_MKII_DIRECT2, 0) && !routed && !s->direct_mask && sends == 4);
+	readback();
 	assert(!change(UA_MKII_MICLINE1, 0) && !UA_RB_PREAMP_MICLINE(rb[0], 0));
 	assert(!change(UA_MKII_GAIN1, 55) && UA_RB_PREAMP_GAIN_DB(rb[3], 0) == 55);
 	assert(!change(UA_MKII_MUTE, 0) && !UA_RB_MON_MUTE(rb[2]));

@@ -127,7 +127,7 @@ static bool mkii_desktop_insert;
 module_param(mkii_desktop_insert, bool, 0444);
 MODULE_INFO(mkii_desktop_insert, "1");
 MODULE_PARM_DESC(mkii_desktop_insert,
-		 "Twin MkII DUO: authorized Virtual inserts alongside two dry inputs and desktop MON/HP at native 48 kHz, direct sends disabled (default off)");
+		 "Twin MkII DUO: authorized Virtual inserts alongside two dry inputs and desktop MON/HP at native 48 kHz, direct sends separately gated (default off)");
 
 static bool mkii_live_insert;
 module_param(mkii_live_insert, bool, 0444);
@@ -142,6 +142,12 @@ MODULE_PARM_DESC(mkii_live_lanes,
 		 "Twin MkII DUO: 0 preserves one/two-lane profiles, 4 opts in to experimental live mono Virtual 1-4 with mask 15");
 MODULE_PARM_DESC(mkii_live_insert,
 		 "Twin MkII DUO: allow pinned effects during the first desktop duplex session on Virtual 1 (mask 1) or Virtual 1 and 2 (mask 3), or with explicit mkii_live_lanes=4 (default off)");
+
+static bool mkii_live_direct;
+module_param(mkii_live_direct, bool, 0444);
+MODULE_INFO(mkii_live_direct, "1");
+MODULE_PARM_DESC(mkii_live_direct,
+		 "Twin MkII DUO: allow per-input physical monitoring with mkii_live_insert (default off)");
 
 bool ua_mkii_relay_profile(void)
 {
@@ -1246,10 +1252,15 @@ static long ua_ioctl_get_pause_info(struct ua_device *ua, unsigned long arg)
 static long ua_ioctl_get_plugin_caps(struct ua_device *ua, unsigned long arg)
 {
 	struct ua_plugin_caps caps = { .struct_size = sizeof(caps) };
+	bool shared = ua->host && ua->host->mkii_live_direct;
 	unsigned int i;
 
 	BUILD_BUG_ON(sizeof(struct ua_plugin_caps) != 64);
 
+	/* The live owner verifies occupancy between plug-in ioctls. Wait for
+	 * any direct send receipt before sampling the cached operations. */
+	if (shared && mutex_lock_killable(&ua->host->mutex))
+		return -EINTR;
 	mutex_lock(&ua->lock);
 	if (ua->fw_loaded)
 		caps.state |= UA_PLUGIN_STATE_FW_LOADED;
@@ -1268,6 +1279,8 @@ static long ua_ioctl_get_plugin_caps(struct ua_device *ua, unsigned long arg)
 			    &caps.quarantined_dsps, &caps.instances);
 	caps.operations = ua_plugin_host_ops(ua);
 	mutex_unlock(&ua->lock);
+	if (shared)
+		mutex_unlock(&ua->host->mutex);
 
 	if (copy_to_user((void __user *)arg, &caps, sizeof(caps)))
 		return -EFAULT;
@@ -5216,6 +5229,7 @@ bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
 {
 	struct ua_plugin_host *h = ua->host;
 	struct ua_audio *a = &ua->audio;
+	int monitor;
 
 	lockdep_assert_held(&ua->lock);
 	if (!ua->mkii_test || !h->mkii_insert_id || !ua_mkii_duplex ||
@@ -5224,8 +5238,10 @@ bool ua_mkii_insert_ready(struct ua_device *ua, bool running, bool verify)
 	    !ua->dsps_connected || !a->connected || !READ_ONCE(a->dsp_service_running) ||
 	    a->sample_rate != 48000 || a->rate_acked != 48000 || a->clock_source != 0x0c ||
 	    !ua_plugin_dsp_admitted(ua, 0) || !ua_plugin_dsp_admitted(ua, 1) ||
-	    !ua_pool_owner_idle(h->dsp[0].pools) || !ua_mkii_layout_ready(ua, false) ||
-	    ua_strips_mkii_monitor(ua) != 0)
+	    !ua_pool_owner_idle(h->dsp[0].pools) || !ua_mkii_layout_ready(ua, false))
+		return false;
+	monitor = ua_strips_mkii_monitor(ua);
+	if (monitor < 0 || (monitor && !(running && h->mkii_live_insert && h->mkii_live_direct)))
 		return false;
 	/* Each lane can be empty, staging, confirmed, routed or retiring.
 	 * Do not infer the health of the shared transport from route state. */
@@ -5526,7 +5542,7 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	    (!mkii_test_bdf || !ua_strips_wanted() || identify_only))
 		return -EINVAL;
 	classic = ua_mkii_classic_lookup(mkii_classic, mkii_insert_render_id);
-	if (mkii_live_lanes && !mkii_live_insert)
+	if ((mkii_live_direct || mkii_live_lanes) && !mkii_live_insert)
 		return -EINVAL;
 	if (mkii_live_insert && (!mkii_desktop_insert || mkii_classic || mkii_insert_render_id != 2054))
 		return -EINVAL;
@@ -5610,6 +5626,7 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ua->host->mkii_virtual = mkii_desktop_insert ? ua_mkii_desktop_lanes() : mkii_insert_virtual;
 	ua->host->mkii_desktop_insert = mkii_desktop_insert;
 	ua->host->mkii_live_insert = mkii_live_insert;
+	ua->host->mkii_live_direct = mkii_live_direct;
 
 	/* Enable device */
 	ret = pcim_enable_device(pdev);

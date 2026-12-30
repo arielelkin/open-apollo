@@ -265,6 +265,8 @@ class Twin:
         self.insert_titles = ()
         self.active_title = None
         self.publication = None
+        self.monitor_uncertain = False
+        self.last_send = False
 
     @property
     def legacy1176_active(self):
@@ -354,6 +356,8 @@ class Twin:
 
     @contextmanager
     def open(self, runtime, prefix, port, stopping, monitor):
+        self.quiescing = False
+
         def cancelled():
             try:
                 return stopping()
@@ -423,6 +427,10 @@ class Twin:
                         raise
                     self.request("detach")
                     self.detached = True
+                    # The bus can disappear with the Apollo still powered.
+                    # Preserve a known active or changing send, but a missing
+                    # proc file alone is normal on a clean power-off.
+                    self.monitor_uncertain = self.last_send
                     if not entered:
                         yield None
                     return
@@ -491,7 +499,8 @@ class Twin:
                             yield
                     finally:
                         self.publication = None
-                        self.request("quiesce")
+                        if not self.quiescing:
+                            self.request("quiesce")
                 else:
                     yield
                 self.check()
@@ -566,6 +575,10 @@ class Twin:
         return False
 
     def check(self, starting=False):
+        # A send may have changed since the last off sample. Only fresh
+        # telemetry can establish silence if the live owner disappears.
+        if self.insert and self.insert_key == "live":
+            self.monitor_uncertain = True
         need(self.daemon.poll() is None and (self.folder / "ready").is_file(), "lost stereo session")
         if self.checked is None or time.monotonic() - self.checked >= 3:
             need(self.present() and self.pcm_owners() == self.owners, "lost Twin or PCM owner")
@@ -590,6 +603,8 @@ class Twin:
         if generation > self.generation:
             self.generation, self.changed = generation, now
         route = panel["direct_monitor"]
+        self.monitor_uncertain = route != "off"
+        self.last_send = self.monitor_uncertain
         need(panel["front_panel_input"] in (0, 1) and route in (*ROUTES, "changing"), "unknown panel state")
         if route == "changing":
             self.changing = self.changing or now
@@ -618,6 +633,12 @@ class Twin:
         except BaseException:
             permission.unlink(missing_ok=True)
             raise
+        finally:
+            # A send could have been enabled between the last poll and
+            # an exception in the window or desktop audio policy. The
+            # idle readback below resolves this on ordinary shutdown.
+            if self.insert and self.insert_key == "live":
+                self.monitor_uncertain = True
         # Withdraw all app edits atomically, even for an immediate stop.
         # Wait for the daemon to finish any previously accepted operation.
         permission.rename(closing)
@@ -630,9 +651,27 @@ class Twin:
 
     def clear_sends(self):
         """After withdrawing edits, clear each confirmed send exactly once."""
+        try:
+            self._clear_sends()
+        except Exception as error:
+            if self.insert and self.insert_key == "live" and (self.monitor_uncertain or self.quiescing):
+                self.monitor_uncertain = True
+                raise RuntimeError("Physical monitoring may still be on. Lower headphone and "
+                                   "monitor levels on the Apollo.") from error
+            raise
+
+    def _clear_sends(self):
         panel, text = self.check()
         route = panel["direct_monitor"]
         need(route in ROUTES, "send change still in progress")
+        if route != "off" and self.insert and self.insert_key == "live":
+            # Stop the service from submitting another DSP transaction
+            # while we clear the sends. Keep both PCM owners running.
+            if self.publication is not None:
+                self.publication.close()
+                self.publication = None
+            self.quiescing = True
+            self.request("quiesce")
         count = validation.control_count(text)
 
         def confirm():

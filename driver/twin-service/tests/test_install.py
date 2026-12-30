@@ -130,11 +130,27 @@ class Install(Offline):
         install.discard(legacy_only)
         with self.assertRaisesRegex(RuntimeError, "require --live-inserts"):
             install.payload(21, self.firmware, live_lanes=2, **opts)
+        with self.assertRaisesRegex(RuntimeError, "require --live-inserts"):
+            install.payload(21, self.firmware, live_direct=True, **opts)
+        direct = dict(opts, live_inserts=True, live_direct=True)
+        with self.assertRaisesRegex(RuntimeError, "unsupported live direct driver"):
+            install.write_tree(21, self.firmware, **direct)
+        self.info["parm"] += "\nmkii_live_direct:enabled"
+        self.info["mkii_live_direct"] = "0"
+        with self.assertRaisesRegex(RuntimeError, "unsupported live direct driver"):
+            install.write_tree(21, self.firmware, **direct)
+        self.info["mkii_live_direct"] = "1"
+        installed = install.write_tree(21, self.firmware, **direct)
+        self.assertEqual(installed.keys(), install.installed_files(21).keys())
+        self.assertEqual((self.root / "desktop-live-direct").read_bytes(),
+                         (self.root / "ua_apollo.ko.sha256").read_bytes())
+        install.discard(installed)
         self.info["mkii_live_lanes"] = ""
         with self.assertRaisesRegex(RuntimeError, "unsupported dual insert driver"):
             install.write_tree(21, self.firmware, live_inserts=True, live_lanes=2, **opts)
         self.info["mkii_live_lanes"] = "2"
         dual = install.write_tree(21, self.firmware, live_inserts=True, live_lanes=2, **opts)
+        self.assertFalse((self.root / "desktop-live-direct").exists())
         self.assertEqual(dual.keys(), install.installed_files(21).keys())
         self.assertEqual((self.root / "desktop-live-2").read_bytes(),
                          (self.root / "ua_apollo.ko.sha256").read_bytes())
@@ -143,8 +159,10 @@ class Install(Offline):
         with self.assertRaisesRegex(RuntimeError, "unsupported four-lane insert driver"):
             install.write_tree(21, self.firmware, live_inserts=True, live_lanes=4, **opts)
         self.info["parm"] += "\nmkii_live_lanes:virtual channels"
-        four = install.write_tree(21, self.firmware, live_inserts=True, live_lanes=4, **opts)
+        four = install.write_tree(21, self.firmware, live_lanes=4, **direct)
         self.assertEqual(four.keys(), install.installed_files(21).keys())
+        self.assertEqual((self.root / "desktop-live-direct").read_bytes(),
+                         (self.root / "ua_apollo.ko.sha256").read_bytes())
         self.assertEqual((self.root / "desktop-live-4").read_bytes(),
                          (self.root / "ua_apollo.ko.sha256").read_bytes())
         install.discard(four)

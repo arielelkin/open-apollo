@@ -1099,6 +1099,8 @@ static bool ua_mkii_strip_count(const struct ua_plugin_host *h, const struct ua_
 {
 	unsigned int mics = h->mkii_virtual && !h->mkii_desktop_insert ? 0 : 2;
 
+	if (h->mkii_live_direct && (!h->mkii_desktop_insert || !h->mkii_live_insert || !h->mkii_virtual))
+		return false;
 	if (h->mkii_virtual > 1 &&
 	    (!h->mkii_desktop_insert || !h->mkii_live_insert ||
 	     (h->mkii_virtual != 2 && h->mkii_virtual != 4)))
@@ -1124,7 +1126,10 @@ int ua_strips_mkii_monitor(struct ua_device *ua)
 		return -ENODATA;
 	if (s->direct_busy)
 		return -EINPROGRESS;
-	if (!ua_mkii_strip_count(h, st))
+	/* Only physical strips may contribute to the monitor mix.
+	 * Validate every retained Virtual send even when recording dry. */
+	if (!ua_mkii_strip_count(h, st) ||
+	    (h->mkii_virtual && s->direct_mask && !h->mkii_live_direct))
 		return -ENODATA;
 	for (i = st->n_mic; i < st->n; i++) {
 		const struct ua_strip *strip = &st->strip[i];
@@ -1132,7 +1137,7 @@ int ua_strips_mkii_monitor(struct ua_device *ua)
 
 		if (strip->kind != UA_STRIP_KIND_INPUT || strip->input != lane ||
 		    strip->synch != 0x18 + lane || strip->state != UA_STRIP_LIVE ||
-		    s->direct_mask || !ua_dsp_cr_matches(ua, strip->synch, 0))
+		    !ua_dsp_cr_matches(ua, strip->synch, 0))
 			return -ENODATA;
 	}
 	for (i = 0; i < st->n_mic; i++) {
@@ -1675,6 +1680,14 @@ static void ua_strips_forget(struct ua_device *ua, struct ua_strips *st)
 {
 	unsigned int k, j;
 
+	/* Strip STOP is not a zero-gain command. Once the first duplex
+	 * session ends we can no longer clear or verify physical sends. */
+	if (ua->host->mkii_live_direct &&
+	    (ua->mkii_monitor.direct_mask || ua->mkii_monitor.direct_busy ||
+	     ua->mkii_monitor.direct_failed))
+		dev_warn(&ua->pdev->dev,
+			 "Twin MkII: physical monitoring may still be on. Lower headphone and monitor levels on the Apollo.\n");
+
 	ua_strips_unhold(ua, st, NULL);
 	for (k = 0; k < st->n; k++) {
 		/* A live direct mix is never a saved preference. Do not
@@ -1822,7 +1835,9 @@ int ua_strips_mkii_set_direct(struct ua_device *ua, unsigned int input, bool on)
 	u32 gain = on ? UA_MKII_CENTER_GAIN : 0;
 
 	lockdep_assert_held(&ua->lock);
-	if (input >= 2 || ua->host->mkii_virtual)
+	if (input >= 2 || (ua->host->mkii_virtual && !ua->host->mkii_live_direct) ||
+	    st->n_mic != 2 || st->strip[input].kind != UA_STRIP_KIND_MIC ||
+	    st->strip[input].input != input || st->strip[input].synch != input)
 		return -EINVAL;
 	return ua_mkii_direct_gain(ua, st->strip[input].synch, gain, false);
 }

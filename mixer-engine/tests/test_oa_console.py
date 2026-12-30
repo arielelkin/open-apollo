@@ -60,6 +60,23 @@ class TestOwner(unittest.TestCase):
         self.backend.open.assert_called_once_with(
             self.runtime, None, console.PORT, self.window.stopping, self.options.monitor)
 
+    def test_unconfirmed_monitoring_is_visible_after_driver_hold(self):
+        self.backend.monitor_uncertain = True
+        self.backend.in_use.side_effect = [False, True]
+        self.backend.open.side_effect = RuntimeError("unconfirmed direct send")
+        with patch.object(console.traceback, "print_exc"):
+            self.watch(1)
+        self.window.show.assert_called_with("hold", detail="direct")
+
+    def test_disconnect_warning_survives_preferences_until_next_session(self):
+        window = console.Window(Mock(stdin=io.BytesIO()))
+        window.show("absent", detail="direct")
+        window.show("absent", live_inserts=True)
+        self.assertEqual(window.last["detail"], "direct")
+        window.show("starting")
+        window.show("absent")
+        self.assertNotIn("detail", window.last)
+
     def test_busy_before_publication_closes_in_order_and_never_reloads(self):
         manager = MagicMock()
         manager.__enter__.return_value = self.backend

@@ -520,10 +520,24 @@ static int ua_mkii_direct_change(struct ua_device *ua, unsigned int input,
 	if ((!mkii_monitor_test && !mkii_controls) || !ua->mkii_test || !ua_mkii_duplex ||
 	    !ua->host || ua_mkii_panel_test || mkii_capture_once)
 		return -EPERM;
-	if (!mutex_trylock(&ua->host->mutex))
-		return -EBUSY;
+	/* Give an off request a bounded chance to outlast a plug-in
+	 * transaction. No send has been submitted. Revalidate below. */
+	for (i = 0; !mutex_trylock(&ua->host->mutex); i++) {
+		if (!ua->host->mkii_live_direct)
+			return -EBUSY;
+		if (on || i == 20 || signal_pending(current) || !ua_mkii_monitor_current(expires))
+			return -ESTALE;
+		msleep(1);
+	}
 	mutex_lock(&ua->lock);
 	before = ua_strips_mkii_monitor(ua);
+	/* Silencing a confirmed physical send needs no plug-in allocation
+	 * or board query. Never write through an uncertain transaction.
+	 * Both directions still require the complete duplex and DSP checks. */
+	if (ua->host->mkii_virtual &&
+	    (ua->host->mkii_failed || ua->host->xact_leaked || ua->host->fence[0] ||
+	     ua->host->fence[1] || (on && !ua_mkii_insert_ready(ua, true, true))))
+		goto out;
 	if (s->busy || (mkii_monitor_test && s->attempted) || s->invalid || before < 0)
 		goto out;
 	/* A stale click has not submitted a ring command. Only these
@@ -603,6 +617,14 @@ static int ua_mkii_direct_change(struct ua_device *ua, unsigned int input,
 	}
 	if (ret) {
 		s->direct_failed = s->invalid = true;
+		if (ua->host->mkii_live_direct) {
+			/* Both DSPs receive each side. A partial write can leave one
+			 * side audible despite a zero cache. No subsequent insert
+			 * retirement may send commands through these rings. */
+			ua->host->mkii_failed = true;
+			for (i = 0; i < 2; i++)
+				ua_plugin_quarantine(ua, i, "unconfirmed physical monitor send", ret);
+		}
 		if (mkii_controls)
 			ret = -EIO;
 	}

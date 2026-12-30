@@ -704,6 +704,7 @@ static u32 raw[4096][5];
 static unsigned int nraw;
 static int raw_error;
 static unsigned int direct_calls, fail_direct;
+static int (*live_send)(struct ua_device *, u32, u32, u32);
 static bool ua_dsp_cr_matches(struct ua_device *ua, u32 bus, u32 gain)
 {
 	assert(ua->lock.held && (bus < 2 || (bus >= 24 && bus - 24 < ua->host->mkii_virtual)));
@@ -715,6 +716,12 @@ static int ua_dsp_set_bus_param(struct ua_device *ua, u32 bus, u32 param,
 {
 	assert(ua->lock.held && ua->device_type == UA_DEV_APOLLO_TWIN_MKII);
 	assert(bus_owner[bus] == 1 && param == 0 && side == direct_calls % 2);
+	if (live_send) {
+		assert(!value || (bus < 2 && value == 0x3f3504f3U));
+		direct_calls++;
+		ua->dspx.bus_coef[bus][0][side] = value;
+		return live_send(ua, bus, side, value);
+	}
 	if (ua->host->mkii_desktop_insert)
 		assert(bus == (direct_calls < 4 ? direct_calls / 2 : 22 + direct_calls / 2) &&
 		       direct_calls < (4u + 2 * ua->host->mkii_virtual) && !value);

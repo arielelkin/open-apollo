@@ -131,6 +131,7 @@ class Device:
         allow_relays = authorized(ROOT / "preamp-relays", "preamp relays", module_digest)
         insert = self.insert is not None
         live_inserts = bool(insert and self.insert.dynamic)
+        live_direct = live_inserts and authorized(ROOT / "desktop-live-direct", "live direct", module_digest)
         if live_inserts:
             need(installed_lanes(module_digest) == self.insert.lanes, "changed live lane count")
             need(authorized(ROOT / "desktop-1176", "desktop insert", module_digest),
@@ -142,7 +143,7 @@ class Device:
                                                  allow_preamp_edits=allow_edits,
                                                  allow_preamp_relays=allow_relays, insert=insert,
                                                  classics=bool(insert and self.insert.code),
-                                                 live_inserts=live_inserts,
+                                                 live_inserts=live_inserts, live_direct=live_direct,
                                                  live_lanes=self.insert.lanes if live_inserts else 1)
         params = parameters(self.dev.name, mic_gain=gain, preamp_edits=edits,
                             preamp_relays=allow_relays, insert=insert)
@@ -151,6 +152,8 @@ class Device:
                           input_strips_virtual=(1 << self.insert.lanes) - 1)
             if self.insert.lanes == 4:
                 params["mkii_live_lanes"] = 4
+            if live_direct:
+                params["mkii_live_direct"] = "Y"
         elif insert and self.insert.code:
             params = dict(params, mkii_classic=self.insert.code, mkii_insert_render_id=self.insert.render_id)
         return dependencies, params, module_digest if allow_relays else None
@@ -356,6 +359,8 @@ class Device:
         need(authorized(ROOT / "desktop-live", "live inserts", self.relay_module_digest),
              "live insert permission removed")
         need(installed_lanes(self.relay_module_digest) == self.insert.lanes, "changed live lane count")
+        need(authorized(ROOT / "desktop-live-direct", "live direct", self.relay_module_digest)
+             == (self.params.get("mkii_live_direct") == "Y"), "changed live direct permission")
         try:
             self.active_seat()
         except (OSError, RuntimeError, UnicodeError):

@@ -6,6 +6,7 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+import time
 
 ENGINE_DIR = Path(__file__).resolve().parents[1]
 if str(ENGINE_DIR) not in sys.path:
@@ -38,6 +39,7 @@ class Panel:
         if self.stalled:
             return None
         self.generation += 1
+        self.last = time.monotonic()
         raw, mute = self.state
         _, sample, meters = decode(f"""headphone_focus monitor
 selected_input 0

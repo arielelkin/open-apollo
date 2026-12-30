@@ -114,7 +114,7 @@ def check_tools():
 
 
 def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_preamp_relays=False,
-                 insert=False, classics=False, live_inserts=False, live_lanes=1):
+                 insert=False, classics=False, live_inserts=False, live_lanes=1, live_direct=False):
     """Return dependencies and preamp settings, using None for unsupported options."""
     def info(field):
         return run("/usr/sbin/modinfo", "-F", field, path).strip()
@@ -138,6 +138,9 @@ def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_
     if live_inserts:
         need(insert and "mkii_live_insert" in names and info("mkii_live_insert") == "1",
              "unsupported live insert driver")
+    if live_direct:
+        need(live_inserts and "mkii_live_direct" in names and info("mkii_live_direct") == "1",
+             "unsupported live direct driver")
     if live_lanes == 4:
         need(live_inserts and "mkii_live_lanes" in names and info("mkii_live_four") == "1",
              "unsupported four-lane insert driver")

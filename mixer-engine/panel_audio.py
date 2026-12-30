@@ -185,6 +185,14 @@ def device_config(observer, card, h5=False, controls=None):
     require_fresh(observer.source)
     validate_panel(observer.last_panel, initial=True, desktop=desktop3, controls=controls if desktop3 else None)
     if desktop3:
+        # Only a managed live session and an explicit, immutable module
+        # capability may expose the existing physical monitor controls.
+        controls.live_direct = False
+        if getattr(controls, "insert_key", None) == "live":
+            try:
+                controls.live_direct = PARAMETER.with_name("mkii_live_direct").read_bytes() in (b"Y", b"Y\n")
+            except OSError:
+                pass
         # Older mode 3 drivers may omit newer opt-ins. An unreadable flag
         # must never downgrade a guarded PAD to legacy independent PAD.
         flags = {}
@@ -827,7 +835,7 @@ async def _run(observer, card, pipewire_prefix, owner, controls=None, lease=None
     if any(name in os.environ for name in ("OA_1176_CONTROL", "OA_INSERT_CONTROL", "OA_INSERT_KEY")):
         require(desktop is not None, "DAW insert needs the managed desktop session")
         insert = insert_connection(card, lease)
-        controls.virtual_insert = True
+        controls.insert_key = insert[3]
     observer.audio_guard = guard
     task = asyncio.create_task(observer.observe())
     try:

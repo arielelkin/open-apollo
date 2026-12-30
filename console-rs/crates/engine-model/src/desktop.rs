@@ -94,6 +94,10 @@ impl Desktop {
         self.status["detail"].as_str()
     }
 
+    pub fn direct_warning(&self) -> bool {
+        matches!(self.phase(), "hold" | "error" | "absent") && self.detail() == Some("direct")
+    }
+
     pub fn id(&self) -> String {
         format!("desktop-{}", self.status["id"].as_u64().unwrap_or_default())
     }
@@ -289,6 +293,23 @@ mod tests {
         assert!(!d.daw_active());
         d.status["daw"] = json!("unknown");
         assert_eq!(d.daw_title(), None);
+    }
+
+    #[test]
+    fn direct_warning_only_survives_an_unconfirmed_shutdown() {
+        let (tx, rx) = mpsc::channel();
+        let mut desktop = Desktop {
+            rx, status: Value::Null, close_pending: Cell::new(false), session: 0, awaiting_start: false,
+        };
+        for (phase, detail, expected) in [
+            ("hold", "direct", true), ("error", "direct", true), ("error", "busy", false),
+            ("absent", "direct", true),
+            ("ready", "direct", false), ("closed", "direct", false),
+        ] {
+            tx.send(json!({"phase":phase, "detail":detail})).unwrap();
+            assert!(desktop.poll());
+            assert_eq!(desktop.direct_warning(), expected);
+        }
     }
 
     #[test]

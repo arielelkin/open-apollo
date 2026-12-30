@@ -293,6 +293,28 @@ increment in each pool. This estimate excludes fragmentation and does
 not measure simultaneous processing load. Keep the two-channel profile
 for the hardware-tested desktop workflow.
 
+**Direct monitoring during live inserts** is disabled by
+default and has only been tested offline. Add `--live-direct` alongside
+`--live-inserts` for attended testing with a matching driver and Console.
+The installer pins `desktop-live-direct` to the module digest. The worker
+sets `mkii_live_direct=Y` only for a live session. Fixed inserts retain
+their existing restrictions.
+
+Both sends start off. With outputs isolated and headphones at minimum,
+enable **Input monitoring** on the desired physical input in Console.
+Leave DAW software monitoring off for that input to avoid an echo.
+The physical sends are centered, feed MON and headphones, and leave the
+recording dry. MON mute alone does not silence headphones. All Virtual
+monitor sends must stay at zero. Console withdraws plug-in access before
+clearing active sends and requires confirmation before stopping audio.
+If shutdown cannot confirm silence, lower the headphone and monitor
+levels on the Apollo immediately. A partial write can leave one side
+audible even if the cached gain reads zero. PCM stop and strip removal
+do not issue direct gain writes. After an interrupted shutdown, treat
+both paths as live until the unit is powered down. An unconfirmed DSP send
+quarantines both DSPs for this profile until a cold start. Follow the
+[interrupted session guidance](#interrupted-sessions) before reconnecting.
+
 In the [two-track Ardour check](../../vst3/README.md#change-effects-with-the-daw-open)
 on one Twin MkII DUO, the board admitted three instances across two
 passes on one transport. Both 1176LN Legacy instances shared modules.

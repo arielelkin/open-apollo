@@ -39,14 +39,17 @@ typedef uint64_t u64;
 #define __user
 #define BIT(n) (1UL << (n))
 #define BUILD_BUG_ON(c) _Static_assert(!(c), "size")
-static int locked, copies, fail_copy;
+static int locked, copies, fail_copy, interrupted;
+static int mutex_lock_killable(int *l)
+{ assert(!locked && !*l); if (!interrupted) *l = 1; return interrupted; }
 static void mutex_lock(int *l) { assert(!*l); *l = 1; locked = 1; }
 static void mutex_unlock(int *l) { assert(*l); *l = 0; locked = 0; }
 static unsigned long copy_to_user(void *to, const void *from, size_t n)
 { assert(!locked); copies++; if (fail_copy) return n; memcpy(to, from, n); return 0; }
 struct ua_dsp_state { bool rings_allocated; };
 struct ua_audio { bool connected; };
-struct ua_device { int lock; bool fw_loaded, dsps_connected, plugins_activated;
+struct ua_plugin_host { int mutex; bool mkii_live_direct; };
+struct ua_device { int lock; struct ua_plugin_host *host; bool fw_loaded, dsps_connected, plugins_activated;
 		   struct ua_audio audio; unsigned int num_dsps;
 		   struct ua_dsp_state dsp[UA_MAX_DSPS];
 		   unsigned int dma_orphan_count; };
@@ -54,7 +57,7 @@ struct ua_device { int lock; bool fw_loaded, dsps_connected, plugins_activated;
 static u64 host_ops;
 static u32 host_state, host_owned, host_quar, host_inst;
 static u64 ua_plugin_host_ops(struct ua_device *ua)
-{ assert(ua->lock); return host_ops; }
+{ assert(ua->lock && (!ua->host || ua->host->mutex == ua->host->mkii_live_direct)); return host_ops; }
 static void ua_plugin_host_caps(struct ua_device *ua, u32 *state, u32 *owned,
 				u32 *quar, u32 *inst)
 { assert(ua->lock); *state |= host_state; *owned = host_owned;
@@ -118,9 +121,17 @@ int main(void)
 	assert(ua_ioctl_get_plugin_caps(&ua, (unsigned long)&c) == 0);
 	assert(c.num_dsps == 100 && c.dsp_rings == 0x9);
 
+	struct ua_plugin_host host = {};
+	ua.host = &host;
+	interrupted = 1;
+	assert(ua_ioctl_get_plugin_caps(&ua, (unsigned long)&c) == 0);
+	host.mkii_live_direct = true;
+	assert(ua_ioctl_get_plugin_caps(&ua, (unsigned long)&c) == -EINTR && !host.mutex);
+	interrupted = 0;
+	assert(ua_ioctl_get_plugin_caps(&ua, (unsigned long)&c) == 0 && !host.mutex);
 	fail_copy = 1;
 	assert(ua_ioctl_get_plugin_caps(&ua, (unsigned long)&c) == -EFAULT);
-	assert(!locked);
+	assert(!locked && !host.mutex);
 	return 0;
 }
 '''

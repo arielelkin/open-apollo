@@ -344,6 +344,53 @@ int main(void)
 ''')
 
 
+def direct_source(monkeypatch):
+    # Exercise the actual direct transaction and insert gate together.
+    # Only the panel snapshot, deadline and hardware remain synthetic.
+    state = csrc.extract(csrc.source('ua_apollo.h'), 'struct ua_mkii_monitor_state {')
+    fake = strips.HOST_FAKE
+    fake = fake.replace(csrc.extract(fake, 'struct ua_mkii_monitor_state {'), state)
+    monkeypatch.setattr(strips, 'HOST_FAKE', fake.replace(
+        'u32 mixer_rb_data[40]', 'u64 mixer_rb_generation; u32 mixer_rb_data[40]'))
+    # Observe the command that actually reached each simulated DSP.
+    # This state is independent of the driver's requested-gain cache.
+    fpga = swap.license.fake.FPGA
+    consume = 'u32 *e = slots[c][pos[c]];'
+    assert fpga.count(consume) == 1
+    monkeypatch.setattr(swap.license.fake, 'FPGA', 'static u32 delivered[2][UA_BUS_COEF_BUSES][2];\n' +
+                        fpga.replace(consume, consume + """
+        if (e[0] == 0x001d0004) {
+            assert(d < 2 && e[1] < UA_BUS_COEF_BUSES && (e[2] == 0 || e[2] == (1u << 24)));
+            assert(e[1] < 2 || (e[1] >= 24 && e[1] - 24 < dev.host->mkii_virtual && !e[3]));
+            delivered[d][e[1]][e[2] >> 24] = e[3];
+        }"""))
+    monitor = csrc.source('ua_mkii_monitor.h')
+    return (csrc.extract(csrc.source('ua_mkii_panel.h'), 'struct ua_mkii_observation {') + ';\n' +
+            csrc.extract(csrc.source('ua_core.c'), 'static bool ua_mkii_hold_running(') + r'''
+#define mkii_controls 3
+#define mkii_monitor_test false
+#define ua_mkii_panel_test false
+#define signal_pending(t) false
+#define ua_mkii_monitor_current(expiry) ((expiry)==1)
+#define UA_MKII_MON_FIELDS (BIT(16) | 0xffU)
+#define ua_mkii_line_ready(u) false
+#define ua_mkii_preamp_failed(...) ((void)0)
+enum ua_mkii_panel_scope { UA_MKII_MONITOR, UA_MKII_BENCH_INPUT, UA_MKII_LINE };
+static int ua_mkii_panel_snapshot(struct ua_device *u, struct ua_mkii_observation *o,
+                                  enum ua_mkii_panel_scope scope)
+{
+    assert(scope == UA_MKII_MONITOR && u->lock.held && u->host->mutex.held);
+    *o=(struct ua_mkii_observation){.monitor=u->mixer_rb_data[2]};
+    return 0;
+}
+''' + '\n'.join(csrc.extract(monitor, sig + '(') for sig in (
+        'static bool ua_mkii_fields_match', 'static bool ua_mkii_matches',
+        'static bool ua_mkii_current_panel', 'static void ua_mkii_hp_reset',
+        'static void ua_mkii_line_reset', 'static int ua_mkii_monitor_sample',
+        'static void ua_mkii_monitor_begin', 'static void ua_mkii_monitor_baseline',
+        'static int ua_mkii_direct_change')))
+
+
 MULTI_HELPERS = r'''
 static struct ua_plugin_instance lane_stage(unsigned int lane, unsigned int id)
 {
@@ -403,8 +450,168 @@ static void check_tap(struct ua_plugin_instance *q)
 '''
 
 
+DIRECT_HELPERS = r'''
+/* Model all CR publication on both fake command rings. The
+ * driver caches each requested gain even if the second side fails. */
+static int send_side(struct ua_device *u, u32 bus, u32 side, u32 gain)
+{
+    int ret=0;
+    if (u->audio.transport_running) {
+        assert(host.mutex.held && dma_locked && timer_locked);
+        assert(ua_strips_mkii_monitor(u)==-EINPROGRESS);
+    }
+    for (unsigned i=0;i<2;i++) {
+        struct ua_dsp_ring *r=&u->dsp[1-i].cmd;
+        if (ua_dsp_ring_put_words(u,r,0x001d0004,bus,side<<24,gain))
+            ret=-ENOSPC;
+        else
+            ua_dsp_ring_doorbell(u,r,r->reg_base);
+    }
+    return ret;
+}
+static void check_gains(unsigned mask)
+{
+    assert(pos[0]==target[0] && pos[2]==target[2]);
+    for (unsigned d=0;d<2;d++)
+        for (unsigned side=0;side<2;side++) {
+            for (unsigned i=0;i<2;i++)
+                assert(delivered[d][i][side]==((mask & BIT(i)) ? UA_MKII_CENTER_GAIN : 0));
+            for (unsigned i=0;i<host.mkii_virtual;i++)
+                assert(!delivered[d][24+i][side]);
+        }
+}
+static void direct(unsigned input, bool on)
+{
+    unsigned before=direct_calls, mask=dev.mkii_monitor.direct_mask, sent=nbells;
+    assert(!ua_mkii_direct_change(&dev,input,on,1,++dev.mixer_rb_generation));
+    assert(direct_calls==before+2 && !dev.mkii_monitor.direct_busy && nbells==sent+4);
+    check_gains(mask ^ BIT(input));
+    mutex_lock(&dev.lock);
+    assert(ua_strips_mkii_monitor(&dev)==(int)(mask ^ BIT(input)));
+    mutex_unlock(&dev.lock);
+}
+static void direct_session(unsigned lanes, struct snd_pcm_substream *rec, struct snd_pcm_substream *play)
+{
+    const bool desktop=true;
+    char pins[321];
+    struct ua_plugin_instance q={.render_id=2054};
+    setup();
+    live_send=send_side;
+    /* Require both rings to deliver cold zeros for every retained strip. */
+    memset(delivered,0xff,sizeof(delivered));
+    host.mkii_live_insert=true;
+    host.mkii_virtual=lanes;
+    host.mkii_live_direct=true;
+''' + insert.VIRTUAL_SETUP + r'''
+    assert(!caps() && !ua_pcm_open(rec) && !ua_pcm_open(play));
+    dev.audio.transport_gen=1;
+    dev.audio.transport_running=dev.audio.period_timer_running=dev.mkii_prepared=true;
+    ax_control=UA_AX_CTRL_START;
+    dev.audio.running_subs=3;
+    dev.mixer_rb_data[2]=12 | (18 << 8);
+    assert(caps()==3);
+    dev.mkii_monitor.runtime_started=true;
+    check_gains(0);
+}
+'''
+
+
+def test_direct_with_running_inserts(monkeypatch):
+    swap.run(live_source(monkeypatch) + direct_source(monkeypatch) + MULTI_HELPERS + DIRECT_HELPERS + r'''
+static void relock_during_send(void)
+{
+    assert(host.mutex.held && !dev.lock.held && !timer_locked && !dma_locked);
+    assert(dev.mkii_monitor.direct_busy && pos[2]!=target[2]);
+    dev.audio.clock_lock_changes+=2;
+    on_tick=NULL;
+}
+enum fault { CLEAN, PARTIAL, RELOCK, STOP };
+static void run(unsigned count, enum fault fault)
+{
+    struct snd_pcm_runtime runtime[2] = {};
+    struct snd_pcm_substream play = {&dev, 0, runtime}, rec = {&dev, 1, runtime+1};
+    struct ua_plugin_instance lane[4];
+    direct_session(count,&rec,&play);
+    bq_table[2075-0x800]=0x81000000;
+    for (unsigned i=0;i<count;i++) {
+        lane[i]=lane_stage(i,2075);
+        assert(!SEND(lane[i]));
+        confirm(&lane[i]);
+    }
+    for (unsigned i=0;i<count;i++) {
+        unsigned sent=nbells;
+        dev.dspx.bus_coef[24+i][0][1]=1;
+        assert(!caps() && ua_mkii_direct_change(&dev,0,true,1,++dev.mixer_rb_generation)<0);
+        assert(nbells==sent && !dev.mkii_monitor.invalid);
+        dev.dspx.bus_coef[24+i][0][1]=0;
+    }
+    for (unsigned i=0;i<2;i++) {
+        direct(i,true);
+        assert(caps()==12 && host.n_instances==count);
+        for (unsigned j=0;j<count;j++) check_tap(&lane[j]);
+        direct(i,false);
+    }
+    k_log_reset();
+    unsigned sent=nbells;
+    if (fault!=CLEAN) {
+        /* Start from off. Even a failed enable can produce sound while
+         * the confirmed software mask remains zero. */
+        if (fault==RELOCK) on_tick=relock_during_send;
+        if (fault==STOP) on_tick=stop_in_service;
+        if (fault==PARTIAL) fail_put_at=nputs+1;
+        assert(ua_mkii_direct_change(&dev,0,true,1,++dev.mixer_rb_generation)==-EIO);
+        fail_put_at=~0u;
+        fpga_tick();
+        assert(!on_tick && !dev.mkii_monitor.direct_mask && dev.mkii_monitor.direct_failed);
+        assert(!caps() && host.mkii_failed && host.dsp[0].quarantined && host.dsp[1].quarantined);
+        assert(nbells==sent+(fault==PARTIAL ? 1 : 4));
+        if (fault==PARTIAL) {
+            assert(delivered[1][0][0]==UA_MKII_CENTER_GAIN && !delivered[1][0][1]);
+            assert(!delivered[0][0][0] && !delivered[0][0][1]);
+        } else {
+            check_gains(1);
+        }
+        sent=nbells;
+    }
+    dev.audio.mkii_stops++;
+    dev.audio.running_subs=2;
+    assert(!ua_pcm_close(&rec));
+    dev.audio.running_subs=ax_control=0;
+    assert(!ua_pcm_close(&play));
+    ua_plugin_file_release(&file_a);
+    assert(!host.n_instances);
+    if (fault==CLEAN) {
+        mutex_lock(&host.mutex);
+        mutex_lock(&dev.lock);
+        assert(!ua_strips_stop_mkii(&dev));
+        mutex_unlock(&dev.lock);
+        assert(!ua_plugin_fence_wait(&dev,1));
+        mutex_unlock(&host.mutex);
+        check_gains(0);
+        assert(!K_HAS("physical monitoring may still be on"));
+    } else {
+        dev.shutdown.counter=1;
+        ua_plugin_device_lost(&dev,"test physical removal");
+        assert(nbells==sent && !host.dsp[1].releases && K_HAS("physical monitoring may still be on"));
+    }
+    mutex_lock(&dev.lock);
+    ua_strips_free(&dev);
+    mutex_unlock(&dev.lock);
+    cleanup();
+    assert(!k_objects && !dma_live && !sleeps_locked);
+}
+int main(void)
+{
+    for (unsigned n=1;n<=4;n*=2)
+        for (int fault=CLEAN;fault<=STOP;fault++)
+            run(n,fault);
+    return 0;
+}
+''')
+
+
 def test_dual_virtual_lanes(monkeypatch):
-    swap.run(live_source(monkeypatch) + MULTI_HELPERS + r'''
+    swap.run(live_source(monkeypatch) + direct_source(monkeypatch) + MULTI_HELPERS + DIRECT_HELPERS + r'''
 /* Even without a last module hold, restoring a routed strip needs
  * a real command and must keep both owners until POSITION advances. */
 static void check_dual_restore(void)
@@ -416,27 +623,29 @@ static void check_dual_restore(void)
         assert(in->placed && in->started && in->owner==&file_a && in->mkii_taps==15);
     on_tick=NULL;
 }
-static void exercise_dual(unsigned int first, bool stopped, bool orphan)
+enum finish { RETIRE_LIVE, QUIESCE, STOP_IN_SERVICE, OWNER_LOST, SEND_FAILED };
+static void exercise_dual(unsigned int first, enum finish finish)
 {
-    const bool desktop=true;
-    char pins[321];
     struct snd_pcm_runtime runtime[2] = {};
     struct snd_pcm_substream play = {&dev, 0, runtime}, rec = {&dev, 1, runtime+1};
-    struct ua_plugin_instance q={.render_id=2054};
-    setup();
-    host.mkii_live_insert=true;
-    host.mkii_virtual=2;
-''' + insert.VIRTUAL_SETUP + r'''
+    direct_session(2,&rec,&play);
     struct ua_pool_usage baseline[4], one[4], after[4];
     assert(!ua_pool_read_usage(host.dsp[1].pools,baseline));
     const unsigned counts[]={5,12,2,18};
     for (unsigned i=0;i<4;i++) assert(baseline[i].unique_allocations==counts[i]);
-    assert(!caps() && !ua_pcm_open(&rec) && !ua_pcm_open(&play));
-    dev.audio.transport_gen=1;
-    dev.audio.transport_running=dev.audio.period_timer_running=dev.mkii_prepared=true;
-    ax_control=UA_AX_CTRL_START;
-    dev.audio.running_subs=3;
-    dev.mixer_rb_data[2]=12 | (18 << 8);
+    unsigned baseline_calls=direct_calls, initial_bells=nbells;
+    host.board_query_failures++;
+    assert(ua_mkii_direct_change(&dev,first,true,1,++dev.mixer_rb_generation)<0);
+    assert(direct_calls==baseline_calls && initial_bells==nbells && !dev.mkii_monitor.invalid);
+    host.board_query_failures--;
+    direct(first,true);
+    assert(caps()==3);
+    dev.mkii_monitor.direct_busy=true;
+    assert(!caps());
+    dev.mkii_monitor.direct_busy=false;
+    dev.dspx.bus_coef[first][0][0]=0;
+    assert(!caps());
+    dev.dspx.bus_coef[first][0][0]=UA_MKII_CENTER_GAIN;
     assert(caps()==3);
     for (unsigned i=0;i<2;i++) {
         dev.audio.chan_map[i].slot[5]^=1;
@@ -452,6 +661,11 @@ static void exercise_dual(unsigned int first, bool stopped, bool orphan)
     assert(!SEND(a) && host.board_queries==1 && caps()==12);
     assert(SEND(b)==-EBUSY && host.board_queries==1);
     confirm(&a);
+    direct(first^1,true);
+    assert(dev.mkii_monitor.direct_mask==3 && caps()==15);
+    dev.dspx.bus_coef[24][0][1]=1;
+    assert(!caps());
+    dev.dspx.bus_coef[24][0][1]=0;
     struct ua_plugin_inst *left=owned(&file_a,&a);
     assert(!ua_pool_read_usage(host.dsp[1].pools,one));
     bad=lane_stage(first,2075);
@@ -487,14 +701,41 @@ static void exercise_dual(unsigned int first, bool stopped, bool orphan)
     check_tap(&b);
     bad=lane_stage(first,2075);
     assert(SEND(bad)==-EBUSY && host.board_queries==5);
-    if (orphan) {
+    if (finish==QUIESCE) {
+        /* The worker has ended parameter service but still owns both
+         * plug-ins and running streams while Console clears the sends. */
+        direct(0,false);
+        direct(1,false);
+        assert(caps()==12 && !dev.mkii_monitor.direct_mask);
+    } else if (finish==SEND_FAILED) {
+        sent=nbells;
+        fail_put_at=nputs+2;
+        assert(ua_mkii_direct_change(&dev,first,false,1,++dev.mixer_rb_generation)==-EIO);
+        assert(dev.mkii_monitor.direct_failed && dev.mkii_monitor.invalid && !caps());
+        assert(!dev.dspx.bus_coef[first][0][0] && !dev.dspx.bus_coef[first][0][1]);
+        assert(nbells==sent+2 && dev.mkii_monitor.direct_mask==3);
+        fail_put_at=~0u;
+        fpga_tick();
+        assert(host.mkii_failed && host.dsp[0].quarantined && host.dsp[1].quarantined);
+        for (unsigned d=0;d<2;d++) {
+            assert(!delivered[d][first][0]);
+            assert(delivered[d][first][1]==UA_MKII_CENTER_GAIN);
+        }
+        assert(ua_mkii_direct_change(&dev,first,false,1,++dev.mixer_rb_generation)<0);
+        assert(nbells==sent+2 && !host.dsp[1].releases);
+    } else if (finish==OWNER_LOST) {
         sent=nbells;
         ua_plugin_file_release(&file_a);
         assert(!caps() && nbells==sent && !left->owner && !right->owner);
-    } else if (stopped) {
+        assert(host.mkii_failed && dev.audio.running_subs==3);
+        assert(ua_mkii_direct_change(&dev,first,false,1,++dev.mixer_rb_generation)<0);
+        assert(nbells==sent && dev.mkii_monitor.direct_mask==3);
+        for (unsigned d=0;d<2;d++)
+            assert(delivered[d][first][0] && delivered[d][first][1]);
+    } else if (finish==STOP_IN_SERVICE) {
         u32 value=0;
         struct ua_plugin_instance read={
-            .struct_size=sizeof(q), .op=UA_PLUGIN_INST_SERVICE, .handle=b.handle, .epoch=b.epoch,
+            .struct_size=sizeof(read), .op=UA_PLUGIN_INST_SERVICE, .handle=b.handle, .epoch=b.epoch,
             .reserved={0x06000004,0,0,0,1}, .privates=(uintptr_t)&value
         };
         on_tick=stop_in_service;
@@ -518,6 +759,8 @@ static void exercise_dual(unsigned int first, bool stopped, bool orphan)
         assert(right->started && right->mkii_taps==15 && !host.dsp[1].releases);
         assert(destroy(&file_a,a.handle)==-ENOENT);
         check_tap(&b);
+        direct(first,false);
+        assert(caps()==15);
         a=lane_stage(first,2070);
         bq_table[2070-0x800]=0x81000000;
         assert(!SEND(a) && caps()==12);
@@ -527,14 +770,39 @@ static void exercise_dual(unsigned int first, bool stopped, bool orphan)
         check_tap(&a);
         assert(!destroy(&file_a,b.handle) && caps()==15 && !host.dsp[1].releases);
         assert(!destroy(&file_a,a.handle) && caps()==3 && host.dsp[1].releases==2);
+        /* Service quiescent, both PCMs still running. No board query
+         * or allocation is necessary to silence the last physical send. */
+        host.board_query_failures++;
+        assert(!caps());
+        direct(first^1,false);
+        host.board_query_failures--;
+        assert(!dev.mkii_monitor.direct_mask && caps()==3);
         assert(!ua_pool_read_usage(host.dsp[1].pools,after) && !memcmp(baseline,after,sizeof(after)));
+    }
+    k_log_reset();
+    if (finish!=RETIRE_LIVE) {
+        assert(dev.mkii_monitor.direct_mask==(finish==QUIESCE ? 0u : 3u) && !host.dsp[1].releases);
+        assert(host.n_instances==2 && host.dsp[1].quarantined==(finish==SEND_FAILED));
     }
     dev.audio.mkii_stops++;
     dev.audio.running_subs=2;
     assert(!ua_pcm_close(&rec) && !caps());
     dev.audio.running_subs=ax_control=0;
     assert(!ua_pcm_close(&play));
-    if (stopped && !orphan) {
+    if (finish==SEND_FAILED) {
+        /* Neither PCM close nor a file release proves physical silence.
+         * The quarantined host must not issue a restore or a release. */
+        ua_plugin_file_release(&file_a);
+        assert(!host.n_instances && nbells==sent+2 && !host.dsp[1].releases);
+        assert(delivered[0][first][1] && delivered[1][first][1]);
+        dev.shutdown.counter=1;
+        ua_plugin_device_lost(&dev,"test physical removal");
+        assert(nbells==sent+2 && !dev.mkii_monitor.direct_mask);
+        assert(delivered[0][first][1] && delivered[1][first][1]);
+        assert(K_HAS("physical monitoring may still be on"));
+        goto finish;
+    }
+    if (finish!=RETIRE_LIVE && finish!=OWNER_LOST) {
         unsigned c=dev.dsp[1].cmd.write_ptr;
         assert(caps()==4 && !destroy(&file_a,b.handle) && caps()==4 && !host.dsp[1].releases);
         assert(slots[2][c+1][2]==plain->strip[2+(first^1)].header);
@@ -549,7 +817,16 @@ static void exercise_dual(unsigned int first, bool stopped, bool orphan)
     mutex_unlock(&dev.lock);
     assert(!ua_plugin_fence_wait(&dev,1));
     mutex_unlock(&host.mutex);
-    assert(host.dsp[1].stops==4 && host.dsp[1].releases==7);
+    assert(host.dsp[1].stops==4 && host.dsp[1].releases==7 && !host.fence[1]);
+    assert(!dev.mkii_monitor.direct_mask);
+    for (unsigned i=0;i<2;i++)
+        assert(!dev.dspx.bus_coef[i][0][0] && !dev.dspx.bus_coef[i][0][1]);
+    /* PCM close, insert retirement and consumed strip stops cannot
+     * substitute for an explicit off transaction during duplex. */
+    bool interrupted=finish==STOP_IN_SERVICE || finish==OWNER_LOST;
+    check_gains(interrupted ? 3 : 0);
+    assert(K_HAS("physical monitoring may still be on")==interrupted);
+finish:
     mutex_lock(&dev.lock);
     ua_strips_free(&dev);
     mutex_unlock(&dev.lock);
@@ -558,10 +835,12 @@ static void exercise_dual(unsigned int first, bool stopped, bool orphan)
 }
 int main(void)
 {
-    exercise_dual(0,false,false);
-    exercise_dual(1,false,false);
-    exercise_dual(1,true,false);
-    exercise_dual(0,true,true);
+    exercise_dual(0,RETIRE_LIVE);
+    exercise_dual(1,RETIRE_LIVE);
+    exercise_dual(1,QUIESCE);
+    exercise_dual(1,STOP_IN_SERVICE);
+    exercise_dual(0,OWNER_LOST);
+    exercise_dual(0,SEND_FAILED);
     return 0;
 }
 ''')

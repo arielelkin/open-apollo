@@ -942,6 +942,25 @@ elapsed_hrtimer_play {self.generation}
         self.assertEqual(self.commands[-2:], ["revoke", "detach"])
         self.assertTrue(self.backend.detached)
 
+    def test_confirmed_detach_preserves_last_active_send(self):
+        self.provision_live()
+        with self.session() as audio:
+            self.route = "input1"
+            self.advance(.1)
+            audio.check()
+            self.unplug()
+            audio.check()
+        self.assertTrue(self.backend.detached)
+        self.assertTrue(self.backend.monitor_uncertain)
+
+    def test_confirmed_detach_of_idle_session_has_no_monitor_warning(self):
+        self.provision_live()
+        with self.session() as audio:
+            self.unplug()
+            audio.check()
+        self.assertTrue(self.backend.detached)
+        self.assertFalse(self.backend.monitor_uncertain)
+
     def test_missing_idle_confirmation_prevents_shutdown(self):
         with self.assertRaisesRegex(RuntimeError, "still in progress"), self.session() as audio, audio.controls():
             pass
@@ -976,6 +995,84 @@ elapsed_hrtimer_play {self.generation}
             twin.sp.run.side_effect = clear
             audio.clear_sends()
             self.assertEqual(calls, ["1", "2"])
+
+    def test_live_sends_clear_after_quiesce_before_pcm_stop(self):
+        self.provision_live()
+        with self.session() as audio:
+            self.route = "input2"
+            self.advance(.1)
+            twin.output.return_value = json.dumps("a" * 32 + " desktop3 direct2")
+
+            def clear(args, **kwargs):
+                self.assertEqual(self.commands[-1], "quiesce")
+                self.assertIsNone(audio.publication)
+                self.assertTrue(audio.daemon.poll() is None)
+                self.assertEqual(args[-5:], ["2", "direct", "off", "--socket", audio.monitor])
+                self.route = "off"
+                self.advance(.1)
+
+            twin.sp.run.side_effect = clear
+            audio.clear_sends()
+            twin.sp.run.assert_called_once()
+        self.assertEqual(self.commands[-3:], ["quiesce", "stop", "remove"])
+        self.assertEqual(self.commands.count("quiesce"), 1)
+
+    def test_failed_live_quiesce_never_clears_or_retries(self):
+        self.provision_live()
+        with self.assertRaisesRegex(RuntimeError, "monitoring may still be on.*Lower headphone") as failure, \
+                self.session() as audio:
+            self.route = "input1"
+            self.advance(.1)
+            request = audio.request
+
+            def refuse(command):
+                if command == "quiesce":
+                    raise RuntimeError("uncertain quiesce")
+                return request(command)
+
+            audio.request = Mock(side_effect=refuse)
+            audio.clear_sends()
+        self.assertEqual(str(failure.exception.__cause__), "uncertain quiesce")
+        self.assertTrue(audio.monitor_uncertain)
+        audio.request.assert_called_once_with("quiesce")
+        twin.sp.run.assert_not_called()
+        self.assertNotIn("stop", self.commands)
+
+    def test_send_enabled_between_last_off_and_lost_telemetry_warns(self):
+        self.provision_live()
+        with self.assertRaisesRegex(RuntimeError, "monitoring may still be on"), self.session() as audio:
+            self.assertEqual(audio.check()[0]["direct_monitor"], "off")
+            self.assertFalse(audio.monitor_uncertain)
+            self.route = "input1"
+            self.advance(.1)
+            self.mixer.unlink()
+            audio.clear_sends()
+        twin.sp.run.assert_not_called()
+        self.assertTrue(audio.monitor_uncertain)
+        self.assertNotIn("stop", self.commands)
+
+    def test_window_failure_between_off_poll_and_send_warns(self):
+        self.provision_live()
+        with self.assertRaisesRegex(RuntimeError, "window failed"), self.session() as audio, audio.controls():
+            self.assertEqual(audio.check()[0]["direct_monitor"], "off")
+            self.route = "input2"
+            raise RuntimeError("window failed")
+        self.assertTrue(self.backend.monitor_uncertain)
+        twin.sp.run.assert_not_called()
+        self.assertNotIn("stop", self.commands)
+
+    def test_lost_live_off_receipt_warns_and_never_retries(self):
+        self.provision_live()
+        with self.assertRaisesRegex(RuntimeError, "monitoring may still be on"), self.session() as audio:
+            self.route = "input2"
+            self.advance(.1)
+            twin.output.return_value = json.dumps("a" * 32 + " desktop3 direct2")
+            twin.sp.run.side_effect = OSError("lost receipt")
+            audio.clear_sends()
+        twin.sp.run.assert_called_once()
+        self.assertTrue(audio.monitor_uncertain)
+        self.assertEqual(self.commands.count("quiesce"), 1)
+        self.assertNotIn("stop", self.commands)
 
     def test_uncertain_clear_never_retries(self):
         with self.assertRaisesRegex(OSError, "lost receipt"), self.session() as audio:
