@@ -383,13 +383,21 @@ static bool ua_xact_ref_done(struct ua_device *ua, struct ua_xact_ref *ref)
 {
 	struct ua_dsp_ring *ring = ref->ring;
 	unsigned int mask, d_end;
+	int ret;
 
 	if (!ring)
 		return true;
 	if (!ring->capacity || ring->gen != ref->gen)
 		return false;		/* held until fini */
-	if (ua_dsp_ring_update_pos(ua, ring))
+	ret = ua_dsp_ring_update_pos(ua, ring);
+	if (ret) {
+		if (!ref->pos_failed)
+			ref->first_pos_err = ret;
+		ref->pos_failed++;
 		return false;
+	}
+	ref->pos_ok++;
+	ref->last_pos = ring->hw_pos;
 	mask = ring->capacity - 1;
 	if (ref->abandoned)
 		return ((ring->hw_pos - ref->start) & mask) >= ref->need;
@@ -578,6 +586,7 @@ static void ua_xact_report_stale(struct ua_device *ua, const struct ua_xact *x)
 static void ua_xact_report(struct ua_device *ua, struct ua_xact *x, int ret)
 {
 	struct ua_dsp_state *ds = &ua->dsp[x->dsp];
+	unsigned int i;
 	u32 w0 = 0;
 
 	if (x->n_rx && x->cpu)
@@ -588,6 +597,23 @@ static void ua_xact_report(struct ua_device *ua, struct ua_xact *x, int ret)
 		 jiffies_to_msecs(jiffies - x->published),
 		 x->ref[0].end, ds->cmd.hw_pos, x->ref[1].end, ds->resp.hw_pos,
 		 w0);
+
+	/* Only the Twin live profile needs these samples. Other boards
+	 * may retain a cached position on a successful out-of-range read. */
+	if (!ua->host->mkii_live_insert)
+		return;
+
+	for (i = 0; i < 2; i++) {
+		const struct ua_xact_ref *ref = &x->ref[i];
+
+		if (!(i ? x->n_rx : x->n))
+			continue;
+		dev_warn(&ua->pdev->dev,
+			 "plug-in host: DSP %u %s POSITION after publication ok=%u failed=%u first_err=%d last_ok=%d cached=%u\n",
+			 x->dsp, i ? "resp" : "cmd", ref->pos_ok, ref->pos_failed,
+			 ref->first_pos_err, ref->pos_ok ? (int)ref->last_pos : -1,
+			 i ? ds->resp.hw_pos : ds->cmd.hw_pos);
+	}
 }
 
 /**

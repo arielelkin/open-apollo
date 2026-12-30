@@ -118,11 +118,18 @@ unsigned int ua_dsp_ring_pending(const struct ua_dsp_ring *r)
 {
 	return (r->write_ptr - r->hw_pos) & (r->capacity - 1);
 }
-static unsigned int pos[8];
+static unsigned int pos[8], pos_reads[8];
+static int (*pos_error)(int ring);
 int ua_dsp_ring_update_pos(struct ua_device *ua, struct ua_dsp_ring *r)
 {
-	assert(ua->lock.held);
-	r->hw_pos = pos[ringi(r)];
+	int i = ringi(r), err;
+
+	assert(ua->lock.held && i >= 0);
+	pos_reads[i]++;
+	err = pos_error ? pos_error(i) : 0;
+	if (err)
+		return err;
+	r->hw_pos = pos[i];
 	return 0;
 }
 int ua_dsp_ring_put_words(struct ua_device *ua, struct ua_dsp_ring *r,
@@ -288,6 +295,8 @@ static void reset(void)
 	dev.dsp[0].resp = (struct ua_dsp_ring){ .capacity = 1024, .reg_base = 0x60,
 						.live = true, .write_ptr = 7, .hw_pos = 7 };
 	memset(pos, 0, sizeof(pos));
+	memset(pos_reads, 0, sizeof(pos_reads));
+	pos_error = NULL;
 	memset(target, 0, sizeof(target));
 	pos[0] = target[0] = 1000;
 	pos[1] = target[1] = 7;
@@ -365,6 +374,8 @@ int main(void)
 	host.mutex.held = 1;		/* the caller's host->mutex */
 	assert(ua_xact_run(&dev, x, UA_XACT_WAIT_MS) == 0);
 	assert(!sleeps_locked && !dev.lock.held);
+	assert(pos_reads[0] == 3 && pos_reads[1] == 3); /* preflight + two polls */
+	assert(!K_HAS("POSITION after publication"));
 	/* the reply descriptor was doorbelled before the command */
 	assert(nbells == 2 && bells[0] == 1 && bells[1] == 0);
 	/* reply descriptor: 4 dwords at the reply page, after the payload */
@@ -421,6 +432,55 @@ int main(void)
 	locked_done(y);
 	locked_reclaim();
 	assert(!host.xact_count && !dma_live && !k_objects);
+	return 0;
+}
+''')
+
+
+def test_timeout_distinguishes_cached_and_observed_positions():
+    run(r'''
+static int fail_response(int ring)
+{
+	if (!nbells || ring != 1)
+		return 0;
+	return pos_reads[1] == 2 ? -EIO : -ENODEV;
+}
+
+int main(void)
+{
+	for (int fail = 0; fail <= 1; fail++) {
+		struct ua_xact *x;
+		u32 words[5] = {0};
+
+		reset();
+		k_log_reset();
+		host.mutex.held = 1;
+		host.mkii_live_insert = true;
+		pos[0] = target[0] = dev.dsp[0].cmd.write_ptr = 249;
+		pos[1] = target[1] = dev.dsp[0].resp.write_ptr = 31;
+		if (fail)
+			pos_error = fail_response;
+		x = ua_xact_alloc(0, 0);
+		x->epoch = host.epoch;
+		/* The simulator consumes this command without replying. */
+		ua_xact_inline(x, 0x001f0004, 0x00200000, 0x9d1b0, 0);
+		assert(ua_xact_rx(x, 5) == 0);
+		assert(ua_xact_run(&dev, x, 2) == -ETIMEDOUT);
+		assert(pos_reads[0] == 3 && pos_reads[1] == 5);
+		assert(K_HAS("cmd end 250 pos 250, resp end 32 pos 31"));
+		assert(K_HAS("cmd POSITION after publication ok=2 failed=0 first_err=0 last_ok=250 cached=250"));
+		if (fail)
+			assert(K_HAS("resp POSITION after publication ok=0 failed=4 first_err=-5 last_ok=-1 cached=31"));
+		else
+			assert(K_HAS("resp POSITION after publication ok=4 failed=0 first_err=0 last_ok=31 cached=31"));
+		assert(quarantined[0] == 1 && quarantine_err == -ETIMEDOUT);
+		locked_done(x);
+		assert(host.xact_count == 1 && dma_live == 1);
+		pos_error = NULL;
+		reply_on(0, words, 5);
+		locked_reclaim();
+		assert(!host.xact_count && !dma_live && !k_objects);
+	}
 	return 0;
 }
 ''')

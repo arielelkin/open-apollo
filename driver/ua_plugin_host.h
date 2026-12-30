@@ -214,6 +214,9 @@ struct ua_xact_ref {
 	u32 gen;
 	unsigned int end;		/* producer index just past our entries */
 	unsigned int start, need;	/* abandoned by a resync */
+	/* POSITION refreshes for this reference after publication */
+	unsigned int pos_ok, pos_failed, last_pos;
+	int first_pos_err;
 	bool abandoned;
 };
 
