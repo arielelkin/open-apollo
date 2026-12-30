@@ -158,9 +158,9 @@ class LiveSession : private DesktopBridge {
     }
 
 public:
-    LiveSession(int controlFd, int readyFd, unsigned count = 1)
+    LiveSession(int controlFd, int readyFd, unsigned count = 1, int inputFd = -1)
         : DesktopBridge(readyFd), lanes(oa_valid_virtual_lanes(count) ? count : 0),
-          slots(std::make_unique<LiveSlot[]>(lanes)), broker(controlFd, slots.get(), lanes),
+          slots(std::make_unique<LiveSlot[]>(lanes)), broker(controlFd, slots.get(), lanes, inputFd),
           service(controlFd) {}
     bool start(const char* session, const char* keys) {
         // Force construction of the shared filter bank before opening PCM.
@@ -169,8 +169,10 @@ public:
     }
 
     int period(const int32_t* capture, int32_t* mono, int32_t* monitor, unsigned lead) {
-        if (int status = bridge(capture, monitor, lead))
+        if (int status = bridge(capture, monitor, lead)) {
+            broker.requestStop();
             return status;
+        }
         std::fill_n(mono, lanes * quantum, 0);
         ++completed;
         if (!announced) {
@@ -190,8 +192,10 @@ public:
             }
             char result = broker.readiness();
             if (result) {
-                if (send(ready, &result, 1, MSG_DONTWAIT | MSG_NOSIGNAL) != 1)
+                if (send(ready, &result, 1, MSG_DONTWAIT | MSG_NOSIGNAL) != 1) {
+                    broker.requestStop();
                     return -EPIPE;
+                }
                 announced = true;
             }
         }
@@ -202,6 +206,7 @@ public:
         return 0;
     }
     void finish(int code) {
+        broker.requestStop();
         std::fprintf(stderr, "live desktop stop=%d periods=%llu\n", code,
                      static_cast<unsigned long long>(completed));
         for (unsigned i = 0; i < lanes; ++i) {

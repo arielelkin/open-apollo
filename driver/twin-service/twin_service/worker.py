@@ -14,7 +14,7 @@ import time
 
 from . import validation
 from .profile import (
-    BDF, DRIVER, FW, GREETING, HOLD, MOD, MODULE, PAIRED, PINS, RATE, ROOT, RULE,
+    BDF, DRIVER, FW, GREETING, HOLD, INPUT_FX, MOD, MODULE, PAIRED, PINS, RATE, ROOT, RULE,
     absent, arrival, check_endpoint, discover, isolation_rules, need, parameters,
 )
 from .trusted import (
@@ -132,6 +132,7 @@ class Device:
         insert = self.insert is not None
         live_inserts = bool(insert and self.insert.dynamic)
         live_direct = live_inserts and authorized(ROOT / "desktop-live-direct", "live direct", module_digest)
+        live_inputs = live_inserts and authorized(ROOT / "desktop-live-inputs", "live inputs", module_digest)
         if live_inserts:
             self.insert.paired = frozenset(
                 key for key in PAIRED
@@ -147,6 +148,7 @@ class Device:
                                                  allow_preamp_relays=allow_relays, insert=insert,
                                                  classics=bool(insert and self.insert.code),
                                                  live_inserts=live_inserts, live_direct=live_direct,
+                                                 live_inputs=live_inputs,
                                                  live_lanes=self.insert.lanes if live_inserts else 1,
                                                  paired=self.insert.paired if live_inserts else ())
         params = parameters(self.dev.name, mic_gain=gain, preamp_edits=edits,
@@ -158,6 +160,8 @@ class Device:
                 params["mkii_live_lanes"] = 4
             if live_direct:
                 params["mkii_live_direct"] = "Y"
+            if live_inputs:
+                params["mkii_live_inputs"] = "Y"
         elif insert and self.insert.code:
             params = dict(params, mkii_classic=self.insert.code, mkii_insert_render_id=self.insert.render_id)
         return dependencies, params, module_digest if allow_relays else None
@@ -369,6 +373,12 @@ class Device:
             self.active_seat()
         except (OSError, RuntimeError, UnicodeError):
             return False
+        if key in INPUT_FX:
+            if (self.params.get("mkii_live_inputs") != "Y" or self.insert.lanes != 4
+                    or self.params.get("mkii_live_direct") != "Y"
+                    or not authorized(ROOT / "desktop-live-inputs", "live inputs", self.relay_module_digest)):
+                return False
+            key = "1176"
         if key in PAIRED and key not in self.insert.paired:
             return False
         return authorized(ROOT / ("desktop-" + key), "desktop insert", self.relay_module_digest)

@@ -5,9 +5,9 @@ import os
 import shutil
 import stat
 import subprocess as sp
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from twin_fakes import HERE, Offline, profile, trusted
+from twin_fakes import HERE, Offline, profile, trusted, worker
 
 spec = importlib.util.spec_from_file_location("twin_install", HERE / "install.py")
 install = importlib.util.module_from_spec(spec)
@@ -169,6 +169,7 @@ class Install(Offline):
                          (self.root / "ua_apollo.ko.sha256").read_bytes())
         self.assertEqual((self.root / "desktop-live-4").read_bytes(),
                          (self.root / "ua_apollo.ko.sha256").read_bytes())
+        self.assertNotIn(self.root / "desktop-live-inputs", four)
         install.discard(four)
         created = install.write_tree(21, self.firmware, **opts)
         self.assertFalse((self.root / "desktop-live").exists())
@@ -182,6 +183,69 @@ class Install(Offline):
                              (self.root / "ua_apollo.ko.sha256").read_bytes())
         (folders[1] / "processor.bill").write_bytes(b"silver")
         with self.assertRaisesRegex(RuntimeError, "wrong gray digest"):
+            install.payload(21, self.firmware, **opts)
+
+    def test_live_input_package_and_current_grants(self):
+        engine = self.base / "mixer-engine"
+        engine.mkdir()
+        for name in (*install.HOST, *install.CLASSIC_HOST):
+            (engine / name).touch()
+        self.use(patch.object(install, "insert_assets", return_value={}))
+        inputs = self.base / "inputs"
+        for leaf in ("rec", "mon"):
+            folder = inputs / leaf
+            folder.mkdir(parents=True)
+            (folder / "startup.json").write_bytes(leaf.encode())
+        self.use(patch.object(install, "input_assets", side_effect=lambda key: {
+            "startup.json": sha256(key.removeprefix("1176-").encode()).hexdigest()}))
+        self.info.update(mkii_relay_profile="1", mkii_desktop_insert="1", mkii_live_insert="1",
+                         mkii_live_four="1", mkii_bx20st="1", mkii_live_direct="1")
+        for name in (*profile.INSERT, "mkii_mic_gain", "mkii_preamp_edits", "mkii_live_insert",
+                     "mkii_classic", "mkii_live_lanes", "mkii_live_direct"):
+            self.info["parm"] += f"\n{name}:option"
+        self.simulated_host()
+        opts = dict(allow_preamp_relays=True, legacy1176=engine, live_inserts=True,
+                    live_lanes=4, live_direct=True, live_inputs=inputs)
+        for override in (dict(live_direct=False), dict(live_lanes=2), dict(legacy1176=None),
+                         dict(allow_preamp_relays=False)):
+            with self.assertRaises(RuntimeError):
+                install.payload(21, self.firmware, **dict(opts, **override))
+        with self.assertRaisesRegex(RuntimeError, "unsupported live input"):
+            install.write_tree(21, self.firmware, **opts)
+        self.info["parm"] += "\nmkii_live_inputs:enabled"
+        self.info["mkii_live_inputs"] = "0"
+        with self.assertRaisesRegex(RuntimeError, "unsupported live input"):
+            install.write_tree(21, self.firmware, **opts)
+        self.info["mkii_live_inputs"] = "1"
+        created = install.write_tree(21, self.firmware, **opts)
+        self.assertEqual(created.keys(), install.installed_files(21).keys())
+        self.use(patch.multiple(worker, ROOT=self.root, MODULE=install.MODULE, trusted=Mock()))
+        device = worker.Device(21)
+        device.dev = self.root / "0000:01:00.0"
+        device.insert = Mock(dynamic=True, lanes=4, key="live", code=0)
+        _, device.params, device.relay_module_digest = device.verify_files()
+        self.assertEqual(device.params["mkii_live_inputs"], "Y")
+        device.bound = device.private = device.active_seat = Mock()
+        device.raw_id = 1
+        device.phase = "revoke"
+        for key in profile.INPUT_FX:
+            self.assertTrue(device.live_title(key))
+            self.assertIn(self.root / ("classic-" + key) / "startup.json", created)
+        base = self.root / "desktop-1176"
+        base.rename(self.root / "temp")
+        self.assertFalse(device.live_title("1176-rec"))
+        (self.root / "temp").rename(base)
+        marker = self.root / "desktop-live-inputs"
+        marker.write_text("changed")
+        with self.assertRaisesRegex(RuntimeError, "invalid live inputs"):
+            device.live_title("1176-mon")
+        marker.unlink()
+        self.assertFalse(device.live_title("1176-mon"))
+        self.assertNotIn("mkii_live_inputs", device.verify_files()[1])
+        with self.assertRaisesRegex(RuntimeError, "unexpected files"):
+            install.installed_files(21)
+        (inputs / "mon" / "startup.json").write_bytes(b"rec")
+        with self.assertRaisesRegex(RuntimeError, "wrong 1176-mon"):
             install.payload(21, self.firmware, **opts)
 
     def test_bx20_stereo_requires_two_pinned_pairs_and_driver_support(self):

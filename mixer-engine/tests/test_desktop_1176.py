@@ -402,7 +402,7 @@ def test_lane_synch_and_surviving_caps(rig, tmp_path, monkeypatch, lane, capacit
 
 
 @pytest.mark.parametrize("capacity,code,changed", [
-    (4, "EDQUOT", False), (4, "ENOSPC", False), (4, "EIO", False),
+    (4, "EDQUOT", False), (4, "ENOSPC", False), (4, "EIO", False), (4, "EADDRINUSE", False),
     (4, "EDQUOT", True), (2, "EDQUOT", False),
 ])
 def test_create_refusal_only_after_proven_four_lane_rollback(rig, tmp_path, monkeypatch,

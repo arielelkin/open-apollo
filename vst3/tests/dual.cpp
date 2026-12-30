@@ -140,9 +140,11 @@ struct Track {
 int main(int argc, char** argv) {
     const std::string_view mode = argc == 2 ? argv[1] : "";
     const bool dryHold = mode == "dry-tail" || mode == "cancel-tail";
-    const bool eqpst = mode == "eqpst";
+    const bool queuedInput = mode == "input-queue" || mode == "input-stop";
+    const bool inputs = mode == "input" || mode == "input-fault" || queuedInput;
+    const bool eqpst = mode == "eqpst" || mode == "input";
     const bool stereo = eqpst || dryHold || mode == "tail" || mode == "stereo";
-    check(argc == 1 || (argc == 2 && (stereo || mode == "four")));
+    check(argc == 1 || (argc == 2 && (stereo || mode == "four" || inputs)));
     const unsigned lanes = argc == 2 ? 4 : 2;
     auto name = "test-dual-" + std::to_string(getpid());
     check(!setenv(OA_ENV "_SESSION", name.c_str(), 1));
@@ -203,6 +205,8 @@ int main(int argc, char** argv) {
             auto frame = period * quantum + i;
             for (unsigned l = 0; l < lanes; ++l) {
                 int32_t value = sendLane[l * quantum + i];
+                if (inputs && !probing && !tracks[l] && !(l == 3 && tracks[2]))
+                    check(!value); // Physical operations never inject a pilot.
                 if (armEcho && l == echoLane && !value) {
                     echoFrame = frame + lag[l] + Track::echoOffset;
                     armEcho = false;
@@ -257,7 +261,13 @@ int main(int argc, char** argv) {
     close(bad[0]);
     close(bad[1]);
 
-    LiveSession session(service[0], ready[0], lanes);
+    int console[2]{-1, -1};
+    if (inputs) {
+        check(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, console));
+        LiveSession unsupported(service[0], ready[0], 2, console[0]);
+        check(!unsupported.start(name.c_str(), "1176"));
+    }
+    LiveSession session(service[0], ready[0], lanes, console[0]);
     start(session, 'R');
     probing = false;
     packet[0] = INT32_MAX;
@@ -267,10 +277,10 @@ int main(int argc, char** argv) {
         for (unsigned i = 0; i < count; ++i)
             step(session);
     };
-    auto command = [&](Message expected) {
+    auto command = [&](Message expected, int fd = -1) {
         Message got{};
         for (unsigned n = 0;; ++n) {
-            auto bytes = recv(service[1], &got, sizeof(got), MSG_DONTWAIT | MSG_TRUNC);
+            auto bytes = recv(fd < 0 ? service[1] : fd, &got, sizeof(got), MSG_DONTWAIT | MSG_TRUNC);
             if (bytes >= 0) {
                 check(bytes == sizeof(got) && got == expected);
                 return;
@@ -345,10 +355,128 @@ int main(int argc, char** argv) {
             workers[i].join();
         check(!pthread_barrier_destroy(&clock));
     };
+    if (mode == "input-fault") {
+        Message request{4, 1, 13};
+        check(send(console[1], &request, sizeof(request), MSG_NOSIGNAL) == sizeof(request));
+        command(request);
+        // The first processor must see the busy owner even with no
+        // Virtual lane assigned yet.
+        Track first(0, 2, 0, 1024);
+        tracks[0] = &first;
+        run(100);
+        check(first.plugin.state() == busyDSP);
+        first.disconnect();
+        tracks[0] = nullptr;
+        reply(service[1], request, 2);
+        command({0x80000004, 1, 2}, console[1]);
+        run(50); // No retry or release. Stereo monitor and capture continue.
+        check(recv(service[1], &request, sizeof(request), MSG_DONTWAIT) == 0);
+        check(std::all_of(std::begin(sendLane), std::end(sendLane), [](int x) { return !x; }));
+        return 0;
+    }
     Track left(0, 1, 0, 1024);
     tracks[0] = &left;
     command(left.message(1));
+    if (queuedInput) {
+        // A request queued behind a DAW LOAD must wait through ACTIVATE.
+        Message request{4, 1, 13};
+        check(send(console[1], &request, sizeof(request), MSG_NOSIGNAL) == sizeof(request));
+        run(100);
+        if (mode == "input-stop") {
+            check(send(ready[1], "S", 1, MSG_NOSIGNAL) == 1);
+            check(session.period(capture, sendLane, output, 3321) == 1);
+            // Stop cancels queued work before ALSA teardown or destruction.
+            pollfd closed{console[1], POLLIN, 0};
+            check(poll(&closed, 1, 500) == 1);
+            check(recv(console[1], &request, sizeof(request), MSG_DONTWAIT) == 0);
+            check(recv(service[1], &request, sizeof(request), MSG_DONTWAIT) == 0);
+            return 0;
+        }
+        activate(left);
+        command({4, 2, 13});
+        reply(service[1], {4, 2, 13}, 1);
+        command({0x80000004, 1, 1}, console[1]);
+
+        // A withdrawn command must not take effect when the owner frees up.
+        Track right(1, 3, 0, 2048);
+        tracks[1] = &right;
+        command(right.message(1));
+        ++request[1];
+        check(send(console[1], &request, sizeof(request), MSG_NOSIGNAL) == sizeof(request));
+        check(!shutdown(console[1], SHUT_WR));
+        activate(right);
+        check(recv(console[1], &request, sizeof(request), MSG_DONTWAIT) == 0);
+        left.verified();
+        release(right);
+        release(left);
+        return 0;
+    }
     activate(left);
+    if (inputs) {
+        unsigned ticket = 0;
+        auto input = [&](unsigned op, unsigned value, unsigned generation, unsigned result) {
+            Message request{op, ++ticket, value};
+            check(send(console[1], &request, sizeof(request), MSG_NOSIGNAL) == sizeof(request));
+            if (generation) {
+                request[1] = generation;
+                command(request);
+                if (generation == 2) {
+                    // Even input 1 must pause V1's edit deadline.
+                    left.paused = true;
+                    run(420);
+                    left.paused = false;
+                }
+                reply(service[1], request, result);
+            }
+            command({op | 0x80000000u, ticket, result}, console[1]);
+        };
+        constexpr unsigned rec = 13, mon2 = 1u << 16 | 14;
+        input(4, 12, 0, 1);
+        input(4, 2u << 16 | rec, 0, 1);
+        input(4, rec, 2, 1);
+        input(4, rec, 3, 0);
+        input(4, 14, 0, 1);
+        input(4, mon2, 4, 0);
+        left.verified();
+        // A stereo processor needs two capacity units even though the
+        // physical strips left V3 and V4 entirely untouched.
+        Track bus(2, 5, 12, 1024);
+        tracks[2] = &bus;
+        run(100);
+        check(bus.plugin.state() == busyDSP);
+        input(5, rec, 3, 1);
+        input(5, 14, 0, 1);
+        input(4, rec, 0, 1);
+        check(bus.plugin.state() == busyDSP);
+        input(5, rec, 3, 0);
+        command(bus.message(1));
+        activate(bus);
+        input(4, rec, 0, 3);
+        input(5, mon2, 4, 0);
+
+        // Lose Console during a successful LOAD. No implicit RELEASE
+        // and no new DAW admission until the stereo pair retires.
+        Message request{4, ++ticket, rec};
+        check(send(console[1], &request, sizeof(request), MSG_NOSIGNAL) == sizeof(request));
+        command({4, 6, rec});
+        close(console[1]);
+        reply(service[1], {4, 6, rec});
+        Track queued(1, 7, 2, 1024);
+        tracks[1] = &queued;
+        run(100);
+        check(queued.plugin.state() == busyDSP);
+        bus.verified();
+        left.verified();
+        release(bus);
+        command(queued.message(1));
+        activate(queued);
+        left.verified();
+        release(queued);
+        release(left);
+        run(50);
+        check(recv(service[1], &request, sizeof(request), MSG_DONTWAIT) < 0 && errno == EAGAIN);
+        return 0;
+    }
     Track right(1, 2, stereo ? 2 : 0, 2048);
     tracks[1] = &right;
     command(right.message(1));

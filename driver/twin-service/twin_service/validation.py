@@ -5,7 +5,7 @@ import re
 import struct
 from typing import NamedTuple
 
-from .profile import PAIRED, PINS, RATE, need
+from .profile import INPUT_FX, PAIRED, PINS, RATE, need
 
 GEOM = (
     "registers: size 00004000 0000a9b9 00001fff 00ff51b0 "
@@ -59,7 +59,26 @@ class Insert(NamedTuple):
     previous: tuple = ()  # Immutable snapshots of retired generations and clean denials.
     canceled: bool = False  # Placed, never started, retired immediately.
 
+    def check_input(self, lanes):
+        need(lanes == 4 and self.key in INPUT_FX and self.lane in (0, 1)
+             and self.sequence > 0 and not (self.edits or self.polls),
+             "invalid physical input placement")
+        if self.queries == 1 or self.quota:
+            need(self.queries == 1 + self.quota and self.handle is None
+                 and not (self.inserts or self.bound or self.canceled), "invalid input denial")
+            return
+        need(self.queries == 2 and self.handle and self.handle > 0
+             and self.inserts in (0, 1) and self.bound == (not self.canceled)
+             and (not self.canceled or (self.inserts and self.shared_uploads == self.shared_releases))
+             and 0 <= self.shared_uploads <= 3 and 0 <= self.shared_releases <= 3,
+             "unconfirmed input placement")
+        self.usage()
+
     def check_cancellation(self, lanes):
+        if self.key in INPUT_FX:
+            need(self.canceled, "unconfirmed input cancellation")
+            self.check_input(lanes)
+            return
         need(lanes == 4 and self.key == "bx20st" and self.lane in (0, 2)
              and self.sequence > 0 and self.handle is not None and self.handle > 0 and not self.quota
              and self.queries == 2 and self.inserts == 1 and not (self.bound or self.edits or self.polls)
@@ -88,10 +107,16 @@ class Insert(NamedTuple):
                 need(self.lanes == 4 and lane in (0, 2)
                      and item.usage().render_id == PAIRED[item.key].render_id,
                      "invalid stereo placement")
-            rails = (lane, lane + 1) if paired else (lane,)
+            # Physical overlays share the four-unit budget but never own a
+            # Virtual channel. Reconstruct occupancy by actual DSP input.
+            dsp_input = lane if item.key in INPUT_FX else 24 + lane
+            if item.key in INPUT_FX:
+                item.check_input(self.lanes)
+            rails = (dsp_input, dsp_input + 1) if paired else (dsp_input,)
             if placed:
                 need(seq > last_load and handle and handle not in seen and lane in range(self.lanes)
                      and not active.keys() & set(rails), "duplicate lane placement")
+                need(len(active) + len(rails) <= self.lanes, "insert capacity exceeded")
                 last_load = seq
                 seen.add(handle)
                 active.update(dict.fromkeys(rails, seq))
@@ -109,7 +134,7 @@ class Insert(NamedTuple):
                 releases += released
                 if released or not item.canceled:
                     lines.append(release_receipt(releases))
-                lines.append(f"plug-in host: instance {handle} retired on DSP input {24 + lane}")
+                lines.append(f"plug-in host: instance {handle} retired on DSP input {dsp_input}")
         need(len(seen) == len(items) and releases == self.releases()
              and set(active.values()) == {s for s, i in items.items() if not i.inserts},
              "incomplete insert history")
@@ -127,6 +152,12 @@ class Insert(NamedTuple):
         return "registered as "
 
     def usage(self):
+        if self.key in INPUT_FX:
+            # Pinned mono head, three additional modules, no control port.
+            # A staged cancellation skips START and seven running reads.
+            need(self.charge == Charge(2054, 3, 16, 31 if self.canceled else 39,
+                                       18 if self.key == "1176-rec" else 19),
+                 "unexpected input insert charge")
         if self.charge is not None:
             # An unrouted stage sharing every module needs no DSP teardown.
             if self.canceled and self.shared_releases == self.charge.modules:
@@ -475,6 +506,8 @@ def state(clock, dsp, host, live, stopped=False, *, expected=NATIVE, insert=None
         need(insert.lanes in (1, 2, 4), "unsupported lane count")
         queries = admitted = 0
         for item in insert.attempts():
+            if item.key in INPUT_FX:
+                item.check_input(insert.lanes)
             if item.canceled:
                 item.check_cancellation(insert.lanes)
             if item.quota:
@@ -609,32 +642,52 @@ def idle_periods(text, *, pristine=False):
     return generation == "1"
 
 
-def idle_panel(text, live, *, parked=False):
-    """Validate cached panel readings and idle sends, preserving physical settings."""
+def panel_fields(text, name, pattern, count=1):
+    # Count all rows for the field, including malformed duplicates.
+    rows = re.findall(rf"^[ \t]*{name}\b.*$", text, re.M)
+    matches = [re.fullmatch(name + r"[ \t]+" + pattern, row) for row in rows]
+    need(len(rows) == count and all(matches), "invalid or ambiguous " + name)
+    return matches
 
-    def fields(name, pattern, count=1):
-        # Count all rows for the field, including malformed duplicates.
-        rows = re.findall(rf"^[ \t]*{name}\b.*$", text, re.M)
-        matches = [re.fullmatch(name + r"[ \t]+" + pattern, row) for row in rows]
-        need(len(rows) == count and all(matches), "invalid or ambiguous " + name)
-        return matches
 
-    need("invalid mixer readback" not in text and "no mixer readback" not in text, "bad readback")
-    fields("readback", r"generation [1-9][0-9]*")
-    fields("headphone_focus", "(?:monitor|headphone|unset)")
-    fields("selected_input", "[01]")
-    fields("altmon_select", "[0-3]")
-    fields("direct", "monitor off" if live else "monitor unknown")
-    (mon,) = fields(r"monitor[ \t]+raw", r"([0-9]{1,3}) mute [01] dim [01] mono [01]")
-    (hp,) = fields("headphone", r"raw ([0-9]{1,3}) talk [01]")
-    need(max(int(mon[1]), int(hp[1])) <= 192, "invalid output level")
-    fields("meter words", r"[0-9a-f]{8} [0-9a-f]{8}")
-    switches = fields("switches", r"([12]) pad [01] lowcut [01] phase [01] link [01]", 2)
-    inputs = fields("input", r"([12]) line [01] phantom [01] gain ([0-9]{1,2}) hiz1 ([01])", 2)
+def preamp_fields(text):
+    switches = panel_fields(text, "switches", r"([12]) pad [01] lowcut [01] phase [01] link ([01])", 2)
+    inputs = panel_fields(text, "input", r"([12]) line [01] phantom [01] gain ([0-9]{1,2}) hiz1 ([01])", 2)
     for channel, (switch, source) in enumerate(zip(switches, inputs), 1):
         need(switch[1] == source[1] == str(channel), "ambiguous preamp")
         need(source[2] == "0" or 10 <= int(source[2]) <= 65, "invalid preamp gain")
     need(inputs[0][3] == inputs[1][3], "inconsistent Hi-Z")
+    return switches, inputs
+
+
+def input_ready(text, index, *, loading):
+    """Cached preflight only. The driver must repeat the checks under lock."""
+    need(index in (0, 1), "unsupported input")
+    try:
+        panel_fields(text, "readback", r"generation [1-9][0-9]*")
+        panel_fields(text, "direct", rf"monitor (?:off|input{2 - index})")
+        if not loading:
+            return True
+        switches, inputs = preamp_fields(text)
+    except RuntimeError:
+        return False
+    return all(s[2] == "0" for s in switches) and (index == 1 or inputs[0][3] == "0")
+
+
+def idle_panel(text, live, *, parked=False):
+    """Validate cached panel readings and idle sends, preserving physical settings."""
+
+    need("invalid mixer readback" not in text and "no mixer readback" not in text, "bad readback")
+    panel_fields(text, "readback", r"generation [1-9][0-9]*")
+    panel_fields(text, "headphone_focus", "(?:monitor|headphone|unset)")
+    panel_fields(text, "selected_input", "[01]")
+    panel_fields(text, "altmon_select", "[0-3]")
+    panel_fields(text, "direct", "monitor off" if live else "monitor unknown")
+    (mon,) = panel_fields(text, r"monitor[ \t]+raw", r"([0-9]{1,3}) mute [01] dim [01] mono [01]")
+    (hp,) = panel_fields(text, "headphone", r"raw ([0-9]{1,3}) talk [01]")
+    need(max(int(mon[1]), int(hp[1])) <= 192, "invalid output level")
+    panel_fields(text, "meter words", r"[0-9a-f]{8} [0-9a-f]{8}")
+    _, inputs = preamp_fields(text)
     if parked:
         need("raw 0 mute 1 dim 0 mono 0" in mon[0] and "raw 0 talk 0" in hp[0]
              and all("phantom 0" in source[0] for source in inputs),

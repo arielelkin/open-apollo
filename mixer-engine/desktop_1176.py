@@ -25,6 +25,11 @@ MODULES = (
     "9f6c7d7f5628aae490494c8ca60896dbc8f1eb911418150bc1c2237413f5e6a6",
     "ed3228beb03982495f11d75069bce767a17e710a4e5e9319e09899eb584f22d9",
 )
+INPUT_CODES = {"1176-rec": 13, "1176-mon": 14}
+INPUT_STARTUPS = {
+    "1176-rec": "58bf1794d9a64bc7e6536c1184008f40fde0fd6427b8a2a63093444b913fcefd",
+    "1176-mon": "e26d1483036d9e7c48aacf01717284b3d54686bd952c3f9e02f50de065d7afc5",
+}
 SPEC = "PluginSpec_ua_1176ln_legacy.json"
 FILES = {
     "startup.json": "7e3e8a56e550a246aa677bfb392bb68bf33bbf2a67a064f21080932d1092648a",
@@ -64,6 +69,8 @@ def load_bundle(directory, *, key="1176", pair=None):
         pins = paired_profile(key).files(pair, _regular(directory / "startup.json"))
     elif pair is not None:
         raise ValueError("unexpected mono pair")
+    elif key in INPUT_CODES:
+        pins = {"startup.json": INPUT_STARTUPS[key], **{sha + ".bill": sha for sha in MODULES}}
     elif key == "1176":
         pins = FILES
     else:
@@ -76,6 +83,8 @@ def load_bundle(directory, *, key="1176", pair=None):
         data[name] = _regular(directory / name)
         if hashlib.sha256(data[name]).hexdigest() != pin:
             raise ValueError(f"unsupported insert data: {name}")
+    if key in INPUT_CODES:
+        return Bundle(data["startup.json"], b"", b"", {sha: data[sha + ".bill"] for sha in MODULES}, key)
     if key != "1176":
         return Bundle(data["startup.json"], data["controls.bin"], b"",
                       {name[:-5]: raw for name, raw in data.items() if name.endswith(".bill")}, key)
@@ -111,6 +120,7 @@ class Host:
         self.streaming = streaming
         self.handle = None
         self.quota = False
+        self.conflict = False
         self.canceled = False
         self._thread = threading.current_thread()
         self.fd = fd
@@ -119,6 +129,8 @@ class Host:
         self.bound = False
         self.key = bundle.key
         self.paired = self.key in PAIRED_MODULES
+        self.physical = self.key in INPUT_CODES
+        self.label = f"{'Input' if self.physical else 'Virtual'} {lane + 1}"
         self.code, self.render_id = 0, 2054
         if self.key == "1176":
             self._calls = json.loads(checked("startup.json", bundle.startup))
@@ -126,16 +138,26 @@ class Host:
             self._table = load_table(bundle.table, FILES["legacy1176.bin"])
         else:
             import desktop_classics
-            if self.paired:
-                if capacity != 4 or lane not in (0, 2):
-                    raise ValueError("paired insert requires aligned four-lane transport")
-                catalog, index = paired_profile(self.key), lane // 2
+            if self.physical:
+                if (capacity != 4 or type(lane) is not int or lane not in (0, 1)
+                        or streaming is not True or not callable(peers)):
+                    raise ValueError("input insert requires physical input 1 or 2 on four-lane transport")
+                if (hashlib.sha256(bundle.startup).hexdigest() != INPUT_STARTUPS[self.key]
+                        or bundle.table or bundle.spec or set(bundle.modules) != set(MODULES)):
+                    raise ValueError("unexpected physical input bundle")
+                self._calls = json.loads(bundle.startup)
+                self.code = INPUT_CODES[self.key]
             else:
-                catalog, index = desktop_classics, self.key
-            profile = catalog.PROFILES[index]
-            self._calls = catalog.startup(index, bundle.startup)
-            self._table = catalog.load_table(index, self._calls, bundle.table)
-            self.code, self.render_id = profile.code, profile.render_id
+                if self.paired:
+                    if capacity != 4 or lane not in (0, 2):
+                        raise ValueError("paired insert requires aligned four-lane transport")
+                    catalog, index = paired_profile(self.key), lane // 2
+                else:
+                    catalog, index = desktop_classics, self.key
+                profile = catalog.PROFILES[index]
+                self._calls = catalog.startup(index, bundle.startup)
+                self._table = catalog.load_table(index, self._calls, bundle.table)
+                self.code, self.render_id = profile.code, profile.render_id
             recipe = self._calls[0][1]
             self.uploads = len(recipe["resources"]) - 5
             self.fills = len(recipe["private_rows"])
@@ -145,7 +167,7 @@ class Host:
             self.writes = desktop_classics.write_count(recipe["commands"])
         if peers is not None:
             recipe = self._calls[0][1]
-            route = [24 + lane, 25 + lane] if self.paired else [24, 32]
+            route = [24 + lane, 25 + lane] if self.paired else [0 if self.physical else 24, 32]
             if (self.key == "bx20" or recipe["input_pair"] != route
                     or set(recipe["resources"][5:]) != set(bundle.modules)
                     or len(recipe["resources"]) != len(bundle.modules) + 5):
@@ -154,7 +176,7 @@ class Host:
 
     def _begin(self, *expected):
         if threading.current_thread() is not self._thread or self._phase not in expected:
-            raise RuntimeError(f"incorrect Virtual {self.lane + 1} lease thread or phase")
+            raise RuntimeError(f"incorrect {self.label} lease thread or phase")
         # No operation can be repeated after an uncertain result.
         previous, self._phase = self._phase, "failed"
         return previous
@@ -163,7 +185,7 @@ class Host:
         parser = hardware._PLUGIN_CAPS
         data = fcntl.ioctl(self.fd, hardware.UA_IOCTL_GET_PLUGIN_CAPS, bytes(parser.size))
         if parser.unpack(data) != (parser.size, 0x3A, operations, 2, 3, 0, 3, 0, instances):
-            raise RuntimeError(f"unexpected Virtual {self.lane + 1} DSP ownership or transport")
+            raise RuntimeError(f"unexpected {self.label} DSP ownership or transport")
 
     def _occupancy(self, present, *, staged=None, stopped=False):
         # The owner serializes all calls. A surviving generation can change
@@ -189,7 +211,7 @@ class Host:
         self._begin("new")
         version = hardware.HardwareBackend.get_version(self)
         if not version or version.get("features2") != _FEATURES:
-            raise RuntimeError(f"unexpected Virtual {self.lane + 1} host capabilities")
+            raise RuntimeError(f"unexpected {self.label} host capabilities")
         self._occupancy(False)
         _, epoch, words = hardware.board_query(self.fd)
         if epoch != 2 or len(words) != plugin_license.BOARD_WORDS:
@@ -201,6 +223,8 @@ class Host:
 
     def service_instance(self, instance, **kwargs):
         """One confirmed transaction. A failed operation never becomes a receipt."""
+        if self.physical and "writes" in kwargs:
+            raise RuntimeError("physical input controls are unavailable")
         reply = self._driver.service(instance, **kwargs)
         if self.code:
             self.tx += 1
@@ -214,27 +238,32 @@ class Host:
         if self._phase == "new" and not self.authorize():
             return False
         self._begin("authorized")
-        self._occupancy(False)
+        peers = self._occupancy(False)
         (_, recipe), *steps = self._calls
         # Override only SYNCH, after validating the original pinned transcript.
         if self.lane and not self.paired:
-            recipe = dict(recipe, input_pair=(24 + self.lane, 32))
+            recipe = dict(recipe, input_pair=(recipe["input_pair"][0] + self.lane, 32))
         # The kernel independently queries the board again during CREATE.
         try:
             instance = self._driver.create(**dict(recipe, resources=list(map(bytes.fromhex, recipe["resources"]))))
         except OSError as error:
-            # Only the four-lane driver gives this pre-upload, post-grant
-            # rollback receipt. Never reuse this generation's PluginDriver.
-            if self.capacity != 4 or error.errno != errno.EDQUOT:
+            # A physical route conflict before the kernel board query costs
+            # only the authorization query. EDQUOT follows a second grant.
+            # Both consume this generation and require unchanged occupancy.
+            conflict = self.physical and error.errno == errno.EADDRINUSE
+            if self.capacity != 4 or not (conflict or error.errno == errno.EDQUOT):
                 raise
-            self._occupancy(False)
-            self.queries += 1
-            self.quota = True
+            after = self._occupancy(False)
+            if self.physical and after != peers:
+                raise RuntimeError("changed peers after CREATE refusal")
+            self.conflict = conflict
+            self.quota = not conflict
+            self.queries += int(self.quota)
             self._phase = "unavailable"
             return False
         self.queries += 1
         if (instance.dsp, instance.epoch) != (1, 2):
-            raise RuntimeError(f"unexpected Virtual {self.lane + 1} instance identity")
+            raise RuntimeError(f"unexpected {self.label} instance identity")
         self._instance = instance
         self.handle = instance.handle
         if self.streaming:
@@ -248,14 +277,14 @@ class Host:
                     # Report only the location, never private coefficients.
                     index = next((i for i, (a, b) in enumerate(zip(actual, words)) if a != b),
                                  min(len(actual), len(words)))
-                    raise RuntimeError(f"Virtual {self.lane + 1} startup readback differs {phase} "
+                    raise RuntimeError(f"{self.label} startup readback differs {phase} "
                                        f"at row {row} offset {start + index}")
             elif action == "start":
                 peers = self._occupancy(True, staged=268)
                 try:
                     self._driver.start(instance)
                 except OSError as error:
-                    if (error.errno != errno.EBUSY or self.key != "bx20st"
+                    if (error.errno != errno.EBUSY or (self.key != "bx20st" and not self.physical)
                             or not self.streaming or self.capacity != 4):
                         raise
                     # START is advertised only for the single confirmed,
@@ -277,6 +306,13 @@ class Host:
                 self.service_instance(instance, writes=args[0])
             else:
                 raise RuntimeError("unexpected startup operation")
+        if self.physical:
+            # The input has no control port. Publish only after every running
+            # readback and the final ownership check have succeeded.
+            self._occupancy(True)
+            self.bound = True
+            self._phase = "bound"
+            return True
         if self.code:
             self._controls = VirtualControls(self.service_instance, instance, self._table)
             if self.key in ("bx20", "bx20st"):
@@ -314,12 +350,23 @@ class Host:
         return result
 
     def destroy(self, *, transported=True, running=False):
-        """Release a silenced live lane or retire after both streams are closed."""
-        phase = self._begin("started", "live")
+        """Retire the lane. False means a live input remains bound after a confirmed conflict."""
+        phase = self._begin("started", "live", "bound")
         if (running and not self.streaming) or ((phase == "live" or self.streaming) and not transported):
             raise RuntimeError("lost desktop transport generation")
-        self._occupancy(True, stopped=transported and not running)
-        self._driver.destroy(self._instance)
+        peers = self._occupancy(True, stopped=transported and not running)
+        if self.physical and running:
+            try:
+                self._driver.destroy(self._instance, live_input=True)
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE:
+                    raise
+                if self._occupancy(True) != peers:
+                    raise RuntimeError("changed peers after DESTROY refusal")
+                self._phase = phase
+                return False
+        else:
+            self._driver.destroy(self._instance)
         self._occupancy(False, stopped=not running and bool(transported or self.code))
         self.inserts = 1
         self._phase = "destroyed"

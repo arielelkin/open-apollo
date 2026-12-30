@@ -1072,7 +1072,7 @@ class Removal(Offline):
         self.assertTrue(worker.HOLD.exists())
 
 
-class LiveInserts(Offline):
+class LiveOwner(Offline):
     def setUp(self):
         super().setUp()
         self.owner = worker.Device(42)
@@ -1092,6 +1092,12 @@ class LiveInserts(Offline):
                           handle=len(self.hosts)+1, polls=0, edits=0, canceled=False, quota=False,
                           render_id=getattr(bundle, "render_id", 2130),
                           uploads=10, fills=14, tx=59, writes=28)
+            result.physical = bundle.key in profile.INPUT_FX
+            if result.physical:
+                self.assertEqual(capacity, 4)
+                result.handle = None
+                result.uploads, result.fills = 3, 16
+                result.writes = 18 if bundle.key == "1176-rec" else 19
 
             def authorize():
                 result.queries = 1
@@ -1099,16 +1105,22 @@ class LiveInserts(Offline):
 
             def start():
                 result.queries = 2
+                if result.physical:
+                    result.handle = len(self.hosts)
                 if getattr(bundle, "canceled", False):
                     result.canceled = True
                     result.inserts = 1
                     result.uploads = len(bundle.modules)
                     result.tx = result.uploads + 3 + 2  # Two pre-START SERVICE reads.
+                    if result.physical:
+                        result.tx = 31
                     return False
                 if getattr(bundle, "quota", False):
                     result.quota = True
                     result.handle = None
                     return False
+                if result.physical:
+                    result.tx, result.bound = 39, True
                 return True
 
             result.authorize.side_effect = authorize
@@ -1151,6 +1163,8 @@ class LiveInserts(Offline):
         self.bundle.modules = dict.fromkeys("cdefghijkl")
         self.lease.load_bundle = Mock(side_effect=self.profiles.__getitem__)
 
+
+class LiveInserts(LiveOwner):
     def test_four_shared_copies_release_only_once(self):
         self.multi(4)
         for lane in range(4):

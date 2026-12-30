@@ -94,9 +94,24 @@ class LiveBroker {
     const int service;
     std::atomic<bool> stopping{false};
     std::thread thread;
-    enum Op : uint32_t { load = 1, activate = 2, release = 3 };
+    enum Op : uint32_t { load = 1, activate = 2, release = 3, inputLoad = 4, inputRelease = 5 };
     struct Packet { uint32_t op, seq, value; };
     static_assert(sizeof(Packet) == 12);
+
+    // Physical strips share the owner's generations and budget, but never
+    // a Virtual channel, PCM pilot, or processor connection.
+    struct Input { uint32_t code, generation; } inputs[2]{};
+    pollfd console;
+    uint32_t inputTicket = 0;
+    unsigned usedCapacity() const {
+        unsigned count = 0;
+        for (auto* peer : owners)
+            if (peer)
+                count += peer->title->stereo ? 2 : 1;
+        for (auto& strip : inputs)
+            count += strip.generation != 0;
+        return count;
+    }
 
     bool occupied() const {
         return std::any_of(owners.begin(), owners.end(), [](const Peer* p) { return p; });
@@ -106,6 +121,8 @@ class LiveBroker {
     // Keep an aligned pair together and pack mono work into half-used pairs
     // first. Never move a processor that's already playing.
     unsigned placement(const Title& title) const {
+        if (usedCapacity() + (title.stereo ? 2 : 1) > lanes)
+            return lanes;
         unsigned empty = lanes;
         for (unsigned i = 0; i < lanes; ++i) {
             if (owners[i])
@@ -139,7 +156,7 @@ class LiveBroker {
                 continue;
             if (!peer.order)
                 peer.order = ++next;
-            if (occupied() || first)
+            if (occupied() || servicing.load() || first)
                 channel.admission.store(Admission::busy);
             // A waiting stereo bus cannot block a mono track that fits.
             if ((!first || peer.order < first->order) && placement(*peer.title) < lanes)
@@ -178,7 +195,7 @@ class LiveBroker {
             *first = candidate;
         // Use one wait for all installed titles. An idle Console needn't
         // attempt accept on every socket a few hundred times per second.
-        pollfd fds[1 + std::size(listeners)]{{service, POLLIN, 0}};
+        pollfd fds[2 + std::size(listeners)]{{service, POLLIN, 0}};
         size_t count = 1;
         if (std::any_of(std::begin(peers), std::end(peers), [](const Peer& p) { return !p.link.audio; })) {
             for (auto& listener : listeners) {
@@ -188,7 +205,12 @@ class LiveBroker {
             }
         }
         const bool idle = first && !occupied();
-        const int result = poll(fds, count, idle ? (candidate ? 0 : 20) : 2);
+        // Poll Console only between operations, never inside a transaction.
+        const bool available = first && console.fd >= 0;
+        if (available)
+            fds[count] = console;
+        const int result = poll(fds, count + available, idle ? (candidate ? 0 : 20) : 2);
+        console.revents = available && result > 0 ? fds[count].revents : 0;
         if (stopping.load() || (result < 0 && errno != EINTR) ||
             (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)))
             return false;
@@ -210,7 +232,8 @@ class LiveBroker {
         return true;
     }
 
-    int response(LiveSlot& slot, Op op) {
+    int response(const Packet& request, LiveSlot* slot) {
+        const auto op = request.op;
         Packet reply{};
         iovec data{&reply, sizeof(reply)};
         alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
@@ -226,7 +249,7 @@ class LiveBroker {
             return 2;
         int fd = -1;
         bool valid = n == sizeof(reply) && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) &&
-                     reply.op == (op | 0x80000000u) && reply.seq == slot.sequence;
+                     reply.op == (op | 0x80000000u) && reply.seq == request.seq;
         for (auto* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
             if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) {
                 valid = false;
@@ -246,23 +269,25 @@ class LiveBroker {
         if (fd >= 0) {
             int type = 0, domain = 0;
             socklen_t len = sizeof(type);
-            if (!valid || op != load || reply.value ||
+            if (!valid || !slot || op != load || reply.value ||
                 getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_SEQPACKET ||
                 getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) || domain != AF_UNIX) {
                 ::close(fd);
                 return 2;
             }
-            slot.edits = fd;
+            slot->edits = fd;
             return 0;
         }
-        if (valid && op == activate && slot.phase.load() == LiveSlot::held)
+        if (!slot)
+            return valid && reply.value <= 1 ? int(reply.value) : 2;
+        if (valid && op == activate && slot->phase.load() == LiveSlot::held)
             return reply.value == 3 ? 0 : 2;
         if (!valid || (op == load && reply.value != 1) || (op != load && reply.value))
             return 2;
         return int(reply.value);
     }
 
-    int transact(LiveSlot& slot, Op op) {
+    int transact(const Packet& request, LiveSlot* slot = nullptr) {
         using namespace std::chrono;
         // Only this thread runs a lifecycle operation. Pause the peer's
         // edit deadline while the shared service is occupied, never the
@@ -271,33 +296,93 @@ class LiveBroker {
             std::atomic<unsigned>& current;
             ~Guard() { current.store(0); }
         } guard{servicing};
-        servicing.store(slot.calibration.lane + 1);
-        const Packet request{op, slot.sequence, (slot.calibration.lane << 16) | slot.title->code};
+        servicing.store(slot ? slot->calibration.lane + 1 : lanes + 1);
         if (!healthy() || !serviceOpen() || send(service, &request, sizeof(request), MSG_NOSIGNAL | MSG_DONTWAIT) != sizeof(request))
             return 2;
         auto deadline = steady_clock::now() + seconds(30);
-        bool wet = op == activate && slot.title->spring;
+        bool wet = slot && request.op == activate && slot->title->spring;
         while (wait() && steady_clock::now() < deadline) {
-            if (wet && slot.phase.load() == LiveSlot::measured) {
+            if (wet && slot->phase.load() == LiveSlot::measured) {
                 char command;
-                auto n = recv(slot.edits, &command, 1, MSG_DONTWAIT | MSG_TRUNC);
+                auto n = recv(slot->edits, &command, 1, MSG_DONTWAIT | MSG_TRUNC);
                 if (n == 1 && command == 'W')
-                    slot.phase.store(LiveSlot::quiet);
+                    slot->phase.store(LiveSlot::quiet);
                 else if (n >= 0 || (errno != EAGAIN && errno != EINTR))
                     return 2;
             }
-            const auto phase = slot.phase.load();
+            const auto phase = wet ? slot->phase.load() : LiveSlot::idle;
             if (wet && (phase == LiveSlot::settled || phase == LiveSlot::held)) {
                 const char receipt = phase == LiveSlot::settled ? 'Q' : 'T';
-                if (send(slot.edits, &receipt, 1, MSG_DONTWAIT | MSG_NOSIGNAL) != 1)
+                if (send(slot->edits, &receipt, 1, MSG_DONTWAIT | MSG_NOSIGNAL) != 1)
                     return 2;
                 wet = false;
             }
-            int result = response(slot, op);
+            int result = response(request, slot);
             if (result >= 0)
                 return wet ? 2 : result;
         }
         return 2;
+    }
+
+    int transact(LiveSlot& slot, Op op) {
+        return transact({op, slot.sequence, (slot.calibration.lane << 16) | slot.title->code}, &slot);
+    }
+
+    int changeInput(const Packet& command) {
+        constexpr unsigned rec1176 = 13, mon1176 = 14;
+        const auto index = command.value >> 16;
+        const auto code = command.value & 0xffff;
+        if (index >= std::size(inputs) || (code != rec1176 && code != mon1176))
+            return 1;
+        auto& strip = inputs[index];
+        const bool adding = command.op == inputLoad;
+        if (adding ? strip.generation != 0 : strip.code != code)
+            return 1;
+        // A full budget is a local refusal. It never advances the service
+        // generation or touches the board. Distinguish it for the slot menu.
+        if (adding && usedCapacity() >= lanes)
+            return 3;
+        // A service refusal still consumes a LOAD generation. RELEASE
+        // always addresses the confirmed generation, even on a retry.
+        if (adding && ++sequence == 0)
+            return 2;
+        auto generation = adding ? sequence : strip.generation;
+        int result = transact({command.op, generation, command.value});
+        if (!result)
+            strip = adding ? Input{code, generation} : Input{};
+        return result;
+    }
+
+    bool consoleRequest() {
+        // Losing the UI never authorizes a hardware release. The owner
+        // retains all confirmed strips through normal stopped cleanup.
+        auto disconnect = [&] {
+            shutdown(console.fd, SHUT_RDWR);
+            console.fd = -1;
+        };
+        Packet command{};
+        iovec data{&command, sizeof(command)};
+        msghdr msg{};
+        msg.msg_iov = &data;
+        msg.msg_iovlen = 1;
+        auto n = console.revents == POLLIN ? recvmsg(console.fd, &msg, MSG_DONTWAIT | MSG_TRUNC) : 0;
+        if (n < 0 && (errno == EAGAIN || errno == EINTR))
+            return true;
+        // A queued packet can outlive its sender, including a half-close.
+        // Recheck after dequeue, before allocating a hardware generation.
+        pollfd peer{console.fd, POLLRDHUP, 0};
+        if (n != sizeof(command) || (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) ||
+            (command.op != inputLoad && command.op != inputRelease) ||
+            !command.seq || command.seq != inputTicket + 1 || poll(&peer, 1, 0) != 0) {
+            disconnect();
+            return true;
+        }
+        inputTicket = command.seq;
+        const auto result = changeInput(command);
+        const Packet reply{command.op | 0x80000000u, inputTicket, uint32_t(result)};
+        if (send(console.fd, &reply, sizeof(reply), MSG_NOSIGNAL | MSG_DONTWAIT) != sizeof(reply))
+            disconnect();
+        return result != 2;
     }
 
     bool measure(LiveSlot& slot) {
@@ -448,6 +533,11 @@ class LiveBroker {
                     candidate = nullptr; // poll again after servicing the RPC
                 }
             }
+            if (console.revents) {
+                if (!consoleRequest())
+                    return;
+                candidate = pollClients();
+            }
             if (!candidate)
                 continue;
             const auto lane = placement(*candidate->title);
@@ -474,6 +564,8 @@ class LiveBroker {
             }
         }
         shutdown(service, SHUT_RDWR);
+        if (console.fd >= 0)
+            shutdown(console.fd, SHUT_RDWR);
         for (auto& listener : listeners) {
             if (listener.fd >= 0)
                 ::close(listener.fd);
@@ -483,8 +575,8 @@ class LiveBroker {
     }
 
 public:
-    LiveBroker(int service, LiveSlot* slots, unsigned lanes)
-        : slots(slots), lanes(lanes), service(service) {}
+    LiveBroker(int service, LiveSlot* slots, unsigned lanes, int input = -1)
+        : slots(slots), lanes(lanes), service(service), console{input, POLLIN, 0} {}
     char readiness() const { return startup.load(); }
     bool peerBusy(unsigned lane) const {
         const auto command = servicing.load();
@@ -492,7 +584,7 @@ public:
     }
     bool failed() const { return !healthy(); }
     bool start(const char* session, const char* keys) {
-        if (!oa_valid_virtual_lanes(lanes) || !session || !keys || !*keys)
+        if (!oa_valid_virtual_lanes(lanes) || (console.fd >= 0 && lanes != 4) || !session || !keys || !*keys)
             return false;
         std::string_view list(keys);
         size_t used = 0;
@@ -523,8 +615,9 @@ public:
         thread = std::thread(&LiveBroker::serve, this);
         return true;
     }
+    void requestStop() { stopping.store(true); }
     ~LiveBroker() {
-        stopping.store(true);
+        requestStop();
         if (thread.joinable())
             thread.join();
         for (unsigned i = 0; i < lanes; ++i)

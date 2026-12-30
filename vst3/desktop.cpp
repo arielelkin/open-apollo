@@ -82,7 +82,13 @@ int main(int argc, char** argv) {
     }
     std::signal(SIGPIPE, SIG_IGN);
 #ifdef OA_LIVE
-    oa::LiveSession session(control, ready, lanes);
+    int input = -1;
+    if (const char* fd = std::getenv("OA_INPUT_FX_FD")) {
+        input = number(fd);
+        if (input < 3 || input == control || input == ready || !packet(input))
+            return 2;
+    }
+    oa::LiveSession session(control, ready, lanes, input);
     if (!session.start(std::getenv(OA_SESSION), std::getenv("OA_LIVE_KEYS")))
         return 2;
 #else

@@ -36,6 +36,11 @@ PAIRED = MappingProxyType({
 PAIRED_CODES = MappingProxyType({profile.code: key for key, profile in PAIRED.items()})
 
 
+# Physical strip profiles are available only in the live Console session.
+INPUT_FX = MappingProxyType({"1176-rec": 13, "1176-mon": 14})
+INPUT_FX_CODES = MappingProxyType({code: key for key, code in INPUT_FX.items()})
+
+
 def need(ok, why):
     if not ok:
         raise RuntimeError(why)

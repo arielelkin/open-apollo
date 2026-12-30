@@ -66,8 +66,8 @@ class Transcript:
         self.instance = None
 
 
-def offline_session(provider, render_id, backend_type):
-    """Load the selected Virtual slot against a new in-memory transcript."""
+def offline_session(provider, render_id, backend_type, *, console_input=None, record=None):
+    """Load the selected slot against a new in-memory transcript."""
     from helper_tree import HelperTree
     from plugin_publication import Publisher
     from plugin_transactions import PluginTransactions
@@ -76,16 +76,23 @@ def offline_session(provider, render_id, backend_type):
     slot = provider.slot
     stereo = len(getattr(provider, "channels", (0,))) == 2
     state = StateTree()
-    for field in ("Stereo", "RecordPreEffects"):
+    virtual = console_input is None
+    if virtual:
+        record = True
+    elif type(record) is not bool:
+        raise ValueError("select the physical record tap explicitly")
+    for field, value in (("Stereo", stereo), ("RecordPreEffects", not record)):
         state.add_runtime_property(slot.rsplit("/effects/", 1)[0] + "/" + field,
-                                   {"type": "bool", "value": field == "Stereo" and stereo})
+                                   {"type": "bool", "value": value})
     for field, kind, value in (("EffectName", "string", ""), ("EffectInstance", "pointer", 0),
                                ("Power", "bool", False), ("Latency", "int", 0), ("Status", "string", "")):
         state.add_runtime_property(slot + "/" + field, {"type": kind, "value": value})
     pub = Publisher(state, HelperTree(), owner="offline-plan")
     driver = Transcript()
-    backend = backend_type(pub, driver, provider, render_id=render_id, record=True,
-                           session_valid=lambda: driver.valid, virtual=True)
+    driver.virtual = virtual
+    route = dict(record=True, virtual=True) if virtual else dict(console_input=console_input, record=record)
+    backend = backend_type(pub, driver, provider, render_id=render_id,
+                           session_valid=lambda: driver.valid, **route)
     tx = PluginTransactions(pub, backend)
 
     def confirm(result):
@@ -96,15 +103,20 @@ def offline_session(provider, render_id, backend_type):
     return state, driver, tx, confirm
 
 
+def legacy_entry(module_store):
+    entries = json.loads((module_store / "manifest.json").read_bytes())["plugins"]
+    entry, = (e for e in entries if e["render_id"] == 2054)
+    if entry["sha256"] != "c3bfd937c0224d9c4c4ee04516951d06462c50f0bd47df1afc6bce48e0703001":
+        raise ValueError("unsupported Legacy DLL")
+    return entry
+
+
 def compile_data(path, module_store, dsp):
     import native_carrier
     from plugin_twin_mkii import VIRTUAL_SLOT, TwinMonoInsert, mono_provider
 
     native_carrier.DSPDIR = str(dsp)
-    entries = json.loads((module_store / "manifest.json").read_bytes())["plugins"]
-    entry, = (e for e in entries if e["render_id"] == 2054)
-    if entry["sha256"] != "c3bfd937c0224d9c4c4ee04516951d06462c50f0bd47df1afc6bce48e0703001":
-        raise ValueError("unsupported Legacy DLL")
+    entry = legacy_entry(module_store)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     provider = mono_provider(path, digest, entry, module_store / "modules", virtual=True)
     _, driver, tx, confirm = offline_session(provider, 2054, TwinMonoInsert)

@@ -10,7 +10,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from native_carrier import INPUT_CARRIER
+from native_carrier import INPUT_CARRIER, MIC_CARRIER
 from native_chain_composer import compose, MON_TAP, RECORD_TAP
 from native_profiled_carrier_provider import ProfiledCarrierProvider
 from plugin_delay import InputLatency, plan_compensation
@@ -101,12 +101,23 @@ class TwinMonoInsert(_VerifiedInsert):
     virtual_effects = VIRTUAL_EFFECTS
 
     def __init__(self, publisher, driver, provider, *, render_id, session_valid,
-                 record=False, virtual=False):
+                 record=False, virtual=False, console_input=None):
         if type(virtual) is not bool or (virtual and (record is not True or render_id not in self.virtual_effects)):
             raise ValueError('Virtual 1 requires wet 1176LN Legacy or Pultec EQP-1A Legacy')
-        self.input = VIRTUAL_INPUT if virtual else INPUT
-        self.slot = VIRTUAL_SLOT if virtual else SLOT
-        self.channels = (VIRTUAL_INDEX,) if virtual else (0,)
+        # Keep the original analog qualification transcript unchanged. The
+        # Console profile also confirms the Mic carrier at both stages.
+        self.console_input = console_input
+        if console_input is not None:
+            if (type(console_input) is not int or console_input not in (0, 1)
+                    or virtual or render_id != LEGACY_1176LN):
+                raise ValueError('expected 1176LN Legacy on mono input 1 or 2')
+            self.input = f'/devices/0/inputs/{console_input}'
+            self.slot = self.input + '/effects/0'
+            self.channels = (console_input,)
+        else:
+            self.input = VIRTUAL_INPUT if virtual else INPUT
+            self.slot = VIRTUAL_SLOT if virtual else SLOT
+            self.channels = (VIRTUAL_INDEX,) if virtual else (0,)
         if (type(record) is not bool or type(render_id) is not int
                 or not BOARD_BASE <= render_id < BOARD_BASE + BOARD_WORDS
                 or provider.slot != self.slot or self._provider_channels(provider) != self.channels
@@ -148,6 +159,8 @@ class TwinMonoInsert(_VerifiedInsert):
                 or bool(taps[1][2][0] & RECORD_TAP) != self.record):
             raise ValueError('inconsistent record taps')
         strip = ((0, 7, (INPUT_CARRIER,)),) if self.virtual_inputs else ()
+        if self.console_input is not None:
+            strip = ((0, 7, (MIC_CARRIER,)),)
         observations = tuple(dict.fromkeys((*chain.observations, *taps, *strip)))
         args['stage'] = True
         return replace(chain, observations=observations), args, order

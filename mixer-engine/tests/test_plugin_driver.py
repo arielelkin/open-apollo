@@ -201,3 +201,23 @@ def test_refused_read_keeps_the_session_and_write_failures_do_not():
     with pytest.raises(OSError) as caught:
         client.service(instance, read=(0, 0, 1))
     assert caught.value.errno == errno.ESTALE
+
+
+@pytest.mark.parametrize("live,error", [(False, errno.EADDRINUSE), (True, errno.EADDRINUSE),
+                                        (True, errno.EBUSY), (True, errno.ESTALE)])
+def test_only_opted_in_input_conflict_retains_exact_lease(live, error):
+    ioctl = Ioctl()
+    client = PluginDriver(19, ioctl=ioctl)
+    instance = create(client)
+    ioctl.fail = OSError(error, "DESTROY")
+    with pytest.raises(OSError) as exc:
+        client.destroy(instance, live_input=live)
+    assert exc.value.errno == error
+    ioctl.fail = None
+    if live and error == errno.EADDRINUSE:
+        client.destroy(instance)
+        assert len(ioctl.calls) == 3
+    else:
+        with pytest.raises(OSError) as exc:
+            client.destroy(instance)
+        assert exc.value.errno == errno.ESTALE and len(ioctl.calls) == 2

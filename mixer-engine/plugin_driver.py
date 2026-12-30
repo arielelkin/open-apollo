@@ -315,11 +315,14 @@ class PluginDriver:
             self._call(fields, READ_REFUSALS if not len(words) else ())
             return tuple(values)
 
-    def destroy(self, instance):
-        """Retire an exact lease. Failure disables all further client I/O."""
+    def destroy(self, instance, *, live_input=False):
+        """Retire an exact lease. Only the live Twin input path can receive
+        a pre-command direct-monitor conflict and keep the same instance."""
+        if type(live_input) is not bool:
+            raise ValueError("explicit live input selection required")
         with self._lock:
             self._check(instance)
             fields = _request(2)
             fields[3] = instance.handle
-            self._call(fields)
+            self._call(fields, refusals=(errno.EADDRINUSE,) if live_input else ())
             del self._instances[instance.handle]

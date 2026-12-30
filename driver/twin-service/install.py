@@ -13,7 +13,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from twin_service.profile import FW, HOLD, MOD, MODULE, PAIRED, PINS, PROTOCOL, ROOT, RULE, SOCKET, need
+from twin_service.profile import FW, HOLD, INPUT_FX, MOD, MODULE, PAIRED, PINS, PROTOCOL, ROOT, RULE, SOCKET, need
 from twin_service.trusted import (
     check_conflicts, check_module, check_tools, clear_staging, locked, run, trusted,
 )
@@ -26,7 +26,7 @@ UNITS = (NAME, "open-apollo-twin@.service")
 CODE = ("__init__.py", "profile.py", "validation.py", "trusted.py", "worker.py")
 SYSTEMCTL = "/usr/bin/systemctl"
 AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays", "desktop-1176", "desktop-live",
-                  "desktop-live-2", "desktop-live-4", "desktop-live-direct")
+                  "desktop-live-2", "desktop-live-4", "desktop-live-direct", "desktop-live-inputs")
 HOST = ("desktop_1176.py", "hardware.py", "model_features.py", "plugin_driver.py",
         "plugin_license.py", "legacy_1176.py", "legacy_1176_table.py", "vst3_1176.py")
 CLASSIC_HOST = ("desktop_classics.py", "classic_table.py", "bx20_table.py", "eqp_table.py", "fet_table.py")
@@ -60,6 +60,16 @@ def insert_assets():
         sys.path.pop(0)
 
 
+def input_assets(key):
+    sys.path.insert(0, str(HERE.parents[1] / "mixer-engine"))
+    try:
+        from desktop_1176 import INPUT_CODES, INPUT_STARTUPS, MODULES
+        need(INPUT_FX == INPUT_CODES, "inconsistent input profiles")
+        return {"startup.json": INPUT_STARTUPS[key], **{sha + ".bill": sha for sha in MODULES}}
+    finally:
+        sys.path.pop(0)
+
+
 def classic_path(value):
     """Allow explicit stereo KEY=PATH and the established named directories."""
     key, sep, folder = value.partition("=")
@@ -88,7 +98,7 @@ def classic_assets(folder, *, pair=None):
 
 def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
             allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None, classics=(),
-            live_inserts=False, live_lanes=1, live_direct=False):
+            live_inserts=False, live_lanes=1, live_direct=False, live_inputs=None):
     """Only these files can be installed. The admin trusts the checkout and its build."""
     module = read_file(HERE.parent / MODULE.name)
     pin = hashlib.sha256(module).hexdigest().encode()
@@ -117,13 +127,26 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
     if live_inserts:
         need(legacy1176 is not None, "live inserts require --legacy1176")
         files[ROOT / "desktop-live"] = (pin, 0o600)
+    if live_inputs is not None:
+        need(live_direct and live_lanes == 4, "input inserts require --live-direct --live-lanes 4")
+        need(not live_inputs.is_symlink(), "invalid input directory")
+        for key in INPUT_FX:
+            folder = live_inputs / key.removeprefix("1176-")
+            assets = input_assets(key)
+            need(not folder.is_symlink() and {p.name for p in folder.iterdir()} == set(assets),
+                 f"unexpected {key} files")
+            for name, expected in assets.items():
+                contents = read_file(folder / name)
+                need(hashlib.sha256(contents).hexdigest() == expected, f"wrong {key} digest for {name}")
+                files[ROOT / ("classic-" + key) / name] = (contents, 0o600)
     if classics or live_inserts:
         need(legacy1176 is not None, "additional inserts require --legacy1176")
         for name in CLASSIC_HOST:
             files[ROOT / name] = (read_file(HERE.parents[1] / "mixer-engine" / name), 0o644)
         for folder in classics:
             key = folder.name
-            need(not key.startswith("classic-") and ROOT / ("desktop-" + key) not in files,
+            need(key not in INPUT_FX and not key.startswith("classic-")
+                 and ROOT / ("desktop-" + key) not in files,
                  "use one directory named for each class")
             if key in PAIRED:
                 need(live_inserts and live_lanes == 4, f"{key} requires --live-inserts --live-lanes 4")
@@ -158,13 +181,16 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
             files[ROOT / "legacy1176" / name] = (contents, 0o600)
     for name in CODE:
         files[ROOT / "twin_service" / name] = (read_file(HERE / "twin_service" / name), 0o644)
-    for key, pin in PINS.items():
+    for key, expected in PINS.items():
         name = key + ".bill"
         data = read_file(firmware / name)
-        need(hashlib.sha256(data).hexdigest() == pin, f"wrong firmware digest for {name}")
+        need(hashlib.sha256(data).hexdigest() == expected, f"wrong firmware digest for {name}")
         files[ROOT / "dsp" / name] = (data, 0o600)
     for name in UNITS:
         files[UNIT / name] = (unit_bytes(name, uid, legacy1176 is not None), 0o644)
+    if live_inputs is not None:
+        # Publish discovery only after the worker, driver and both bundles.
+        files[ROOT / "desktop-live-inputs"] = (pin, 0o600)
     return files
 
 
@@ -186,12 +212,13 @@ def discard(created):
 
 def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_gain=False,
                allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None, classics=(),
-               live_inserts=False, live_lanes=1, live_direct=False):
+               live_inserts=False, live_lanes=1, live_direct=False, live_inputs=None):
     """Build the same tree for offline staging and installation. Never overwrite."""
     files = payload(uid, firmware, allow_idle_clock=allow_idle_clock,
                     allow_mic_gain=allow_mic_gain, allow_preamp_edits=allow_preamp_edits,
                     allow_preamp_relays=allow_preamp_relays, legacy1176=legacy1176,
-                    classics=classics, live_inserts=live_inserts, live_lanes=live_lanes, live_direct=live_direct)
+                    classics=classics, live_inserts=live_inserts, live_lanes=live_lanes,
+                    live_direct=live_direct, live_inputs=live_inputs)
 
     def at(path):
         return path if stage is None else stage / path.relative_to("/")
@@ -213,6 +240,8 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
         directories = [ROOT, ROOT / "twin_service", ROOT / "dsp"]
         if legacy1176 is not None:
             directories.append(ROOT / "legacy1176")
+        if live_inputs is not None:
+            directories.extend(ROOT / ("classic-" + key) for key in INPUT_FX)
         directories.extend(ROOT / ("classic-" + folder.name) for folder in classics)
         paired = {key for key in PAIRED if ROOT / ("desktop-" + key) in files}
         for key in sorted(paired):
@@ -235,7 +264,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
                              allow_preamp_relays=allow_preamp_relays, insert=legacy1176 is not None,
                              classics=bool(classics), live_inserts=live_inserts,
                              live_lanes=live_lanes, live_direct=live_direct,
-                             paired=paired)
+                             paired=paired, live_inputs=live_inputs is not None)
             if stage is None:
                 trusted(dest)
     except BaseException:
@@ -246,7 +275,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
 
 def install(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
             allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None, classics=(),
-            live_inserts=False, live_lanes=1, live_direct=False):
+            live_inserts=False, live_lanes=1, live_direct=False, live_inputs=None):
     check_tools()
     check_conflicts()
     trusted(FW.parent.resolve(strict=True), directory=True)
@@ -260,7 +289,8 @@ def install(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
     created = write_tree(uid, firmware, allow_idle_clock=allow_idle_clock,
                          allow_mic_gain=allow_mic_gain, allow_preamp_edits=allow_preamp_edits,
                          allow_preamp_relays=allow_preamp_relays, legacy1176=legacy1176,
-                         classics=classics, live_inserts=live_inserts, live_lanes=live_lanes, live_direct=live_direct)
+                         classics=classics, live_inserts=live_inserts, live_lanes=live_lanes,
+                         live_direct=live_direct, live_inputs=live_inputs)
     try:
         run(SYSTEMCTL, "daemon-reload")
     except BaseException:
@@ -292,6 +322,12 @@ def installed_files(uid):
     if "desktop-live" in expected[ROOT]:
         need(insert, "missing base insert installation")
         expected[ROOT].update(CLASSIC_HOST)
+    if "desktop-live-inputs" in expected[ROOT]:
+        need({"desktop-live-4", "desktop-live-direct", "preamp-relays"} <= expected[ROOT],
+             "missing live input installation")
+        for key in INPUT_FX:
+            expected[ROOT].add("classic-" + key)
+            expected[ROOT / ("classic-" + key)] = set(input_assets(key))
     if insert:
         expected[ROOT].update(HOST, ("legacy1176",))
         expected[ROOT / "twin_service"].add("insert.py")
@@ -300,6 +336,8 @@ def installed_files(uid):
         for folder in ROOT.glob("classic-*"):
             trusted(folder, directory=True)
             key = folder.name.removeprefix("classic-")
+            if key in INPUT_FX:
+                continue
             expected[ROOT].update(CLASSIC_HOST, (folder.name, "desktop-" + key))
             if key in PAIRED:
                 need("desktop-live-4" in expected[ROOT], f"missing {key} four-lane installation")
@@ -357,6 +395,8 @@ def main():
                         help="allow sequential Virtual 1 effects during a single desktop session")
     parser.add_argument("--live-direct", action="store_true",
                         help="allow physical input monitoring during live inserts")
+    parser.add_argument("--live-inputs", type=Path, metavar="DIR",
+                        help="include pinned 1176LN REC and MON bundles from DIR/rec and DIR/mon")
     parser.add_argument("--live-lanes", type=int, choices=(1, 2, 4),
                         help="reserve this many Virtual channels with --live-inserts (default one)")
     parser.add_argument("--classic", dest="classics", type=classic_path, action="append", default=[],
@@ -378,7 +418,7 @@ def main():
     options = dict(allow_idle_clock=args.allow_idle_clock, allow_mic_gain=args.allow_mic_gain,
                    allow_preamp_edits=args.allow_preamp_edits, allow_preamp_relays=args.allow_preamp_relays,
                    legacy1176=args.legacy1176, classics=args.classics, live_inserts=args.live_inserts,
-                   live_direct=args.live_direct)
+                   live_direct=args.live_direct, live_inputs=args.live_inputs)
     if args.remove and (any(options.values()) or args.live_lanes is not None):
         parser.error("authorization flags are installation options")
     if args.remove == bool(args.firmware_dir):

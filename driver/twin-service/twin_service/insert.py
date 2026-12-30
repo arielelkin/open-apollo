@@ -12,7 +12,7 @@ import sys
 import time
 
 from . import validation
-from .profile import FW, MOD, PAIRED, PAIRED_CODES, ROOT, need
+from .profile import FW, INPUT_FX_CODES, MOD, PAIRED, PAIRED_CODES, ROOT, need
 from .trusted import STAGE_MARKER, check_conflicts, clear_bills, trusted
 
 
@@ -258,17 +258,23 @@ class InsertLease:
 
 FRAME = struct.Struct("=III")
 LOAD, ACTIVATE, RELEASE = 1, 2, 3
+INPUT_LOAD, INPUT_RELEASE = 4, 5
 REPLY = 0x80000000
 
 
 @dataclass
 class Lane:
     index: int
+    physical: bool = False
     sequence: int = 0
     host: object = None
     control: socket.socket | None = None
     modules: frozenset = frozenset()
     shared_uploads: int = 0
+
+    @property
+    def label(self):
+        return f"{'Input' if self.physical else 'Virtual'} {self.index + 1}"
 
     def disconnect(self):
         if self.control is not None:
@@ -297,7 +303,7 @@ class Lane:
 
 
 class LiveInsertLease(InsertLease):
-    """One raw owner serializes lifecycle operations on the reserved Virtual channels."""
+    """One raw owner for Virtual channels and optional physical input overlays."""
 
     dynamic = True
 
@@ -306,6 +312,8 @@ class LiveInsertLease(InsertLease):
         need(lanes in (1, 2, 4), "unsupported lane count")
         self.lanes = lanes
         self.slots = [Lane(i) for i in range(lanes)]
+        self.inputs = [Lane(i, physical=True) for i in range(2)]
+        self.owners = (*self.slots, *self.inputs)
         self.events = []
         self.history = []
         self.sequence = 0
@@ -314,10 +322,10 @@ class LiveInsertLease(InsertLease):
         self.paired = frozenset()
 
     def peers(self, slot):
-        return [s for s in self.slots if s is not slot and s.host is not None]
+        return [s for s in self.owners if s is not slot and s.host is not None]
 
     def peer_occupancy(self, slot):
-        # CAPS reports handles, but CREATE depends on free Virtual channels.
+        # CAPS reports handles. CREATE also counts the second unit of a pair.
         peers = self.peers(slot)
         return len(peers), sum(2 if s.host.code in PAIRED_CODES else 1 for s in peers)
 
@@ -330,7 +338,7 @@ class LiveInsertLease(InsertLease):
     def counts(self):
         if self.lanes == 1:
             return self.snapshot(self.slots[0])._replace(previous=tuple(self.history))
-        active = [self.snapshot(s) for s in self.slots if s.host is not None]
+        active = [self.snapshot(s) for s in self.owners if s.host is not None]
         return validation.Insert(lanes=self.lanes, previous=(*self.history, *active), events=tuple(self.events))
 
     def snapshot(self, slot):
@@ -372,19 +380,19 @@ class LiveInsertLease(InsertLease):
         return self.activated and self.port is None
 
     def disconnect(self):
-        for slot in self.slots:
+        for slot in self.owners:
             slot.disconnect()
         self.wet_deadline = self.wet_slot = None
         super().disconnect()
 
     def close(self):
-        for slot in self.slots:
+        for slot in self.owners:
             if slot.host is not None:
                 slot.host.invalidate()
         super().close()
 
     def retire(self, started):
-        for slot in reversed(self.slots):
+        for slot in reversed(self.owners):
             if slot.host is not None:
                 slot.host.destroy(transported=started)
                 if self.lanes > 1:
@@ -392,6 +400,9 @@ class LiveInsertLease(InsertLease):
 
     def archive(self, slot):
         receipt = self.snapshot(slot)
+        if slot.physical:
+            receipt.check_input(self.lanes)
+            need(not receipt.bound or receipt.inserts == 1, "unconfirmed input retirement")
         if receipt.canceled:
             receipt.check_cancellation(self.lanes)
             self.events.append((slot.sequence, True))
@@ -399,7 +410,7 @@ class LiveInsertLease(InsertLease):
         if self.lanes > 1 and receipt.inserts:
             self.events.append((slot.sequence, False))
         usage = receipt.usage() if receipt.inserts else None
-        print(f"Virtual {slot.index + 1} seq={receipt.sequence} key={receipt.key} handle={receipt.handle} "
+        print(f"{slot.label} seq={receipt.sequence} key={receipt.key} handle={receipt.handle} "
               f"queries={receipt.queries} bound={receipt.bound} destroyed={receipt.inserts} "
               f"tx={usage.transactions - receipt.shared_uploads if usage else 0} "
               f"releases={usage.modules - receipt.shared_releases if usage else 0}"
@@ -414,10 +425,14 @@ class LiveInsertLease(InsertLease):
         # channel never gets a separate sequence, control port or receipt.
         if code in PAIRED_CODES and (self.lanes != 4 or slot.index not in (0, 2)):
             return False
-        active = [s for s in self.slots if s.host is not None]
-        wanted = {slot.index, slot.index + 1} if code in PAIRED_CODES else {slot.index}
-        if any(s.index in wanted or (s.host.code in PAIRED_CODES and s.index + 1 in wanted) for s in active):
+        if slot.host is not None or self.peer_occupancy(slot)[1] + (2 if code in PAIRED_CODES else 1) > self.lanes:
             return False
+        active = self.peers(slot)
+        if not slot.physical:
+            wanted = {slot.index, slot.index + 1} if code in PAIRED_CODES else {slot.index}
+            if any(s.index in wanted or (s.host.code in PAIRED_CODES and s.index + 1 in wanted)
+                   for s in active if not s.physical):
+                return False
         # Exact exclusions for this pinned four-strip catalog. Two springs
         # need 8200 words in pool 2 (8188 usable). Spring + optical + FET
         # needs 16392 words in pool 0 (16382 usable), in any load order.
@@ -432,11 +447,12 @@ class LiveInsertLease(InsertLease):
         from desktop_1176 import Host
         from desktop_classics import PROFILES
 
-        keys = {0: "1176", **PAIRED_CODES, **{profile.code: key for key, profile in PROFILES.items()}}
+        keys = INPUT_FX_CODES if slot.physical else {
+            0: "1176", **PAIRED_CODES, **{profile.code: key for key, profile in PROFILES.items()}}
         need(code in keys, "unsupported live insert class")
         key = keys[code]
         if (self.lanes > 1 and key == "bx20") or not self.device.live_title(key):
-            print(f"Virtual {slot.index + 1} seq={slot.sequence} key={key} unavailable", file=sys.stderr)
+            print(f"{slot.label} seq={slot.sequence} key={key} unavailable", file=sys.stderr)
             return False
         # Only local bundle parsing is recoverable here. Device identity,
         # capabilities and board I/O stay outside the refusal handler.
@@ -444,10 +460,12 @@ class LiveInsertLease(InsertLease):
             bundle = self.load_bundle(key, pair=slot.index // 2) if code in PAIRED_CODES else self.load_bundle(key)
             peers = (lambda: self.peer_occupancy(slot)) if self.lanes > 1 else None
             host = Host(self.fd, bundle, streaming=True, lane=slot.index, peers=peers, capacity=self.lanes)
-            need(host.code == code and (key not in PAIRED or host.render_id == PAIRED[key].render_id),
+            need(host.key == key and host.code == code
+                 and (key not in PAIRED or host.render_id == PAIRED[key].render_id)
+                 and (not slot.physical or (host.physical is True and host.render_id == 2054)),
                  "unexpected profile identity")
         except (OSError, ValueError, RuntimeError, KeyError) as error:
-            print(f"Virtual {slot.index + 1} seq={slot.sequence} key={key} bundle rejected: {error}",
+            print(f"{slot.label} seq={slot.sequence} key={key} bundle rejected: {error}",
                   file=sys.stderr)
             return False
         slot.host = host
@@ -464,16 +482,51 @@ class LiveInsertLease(InsertLease):
             self.archive(slot)  # The successful board query still counts.
             return False
         if not placed:
-            need((host.canceled is True and host.quota is False)
+            need((slot.physical and self.lanes == 4 and host.conflict is True and host.queries == 1
+                  and host.handle is None and not (host.quota or host.canceled or host.inserts or host.bound))
+                 or (host.canceled is True and host.quota is False)
                  or (self.lanes == 4 and host.quota is True and host.queries == 2 and host.handle is None
                      and not host.inserts and not host.bound), "unconfirmed placement failure")
             self.archive(slot)
             return False
+        if slot.physical:
+            need(host.bound and not host.inserts, "unconfirmed input activation")
+            self.snapshot(slot).check_input(self.lanes)
         if self.lanes > 1:
             self.events.append((slot.sequence, True))
         return True
 
     def transition(self, slot, op, seq, code):
+        need((code in INPUT_FX_CODES) == slot.physical, "wrong insert target")
+        if slot.physical:
+            if op == INPUT_LOAD:
+                need(seq == self.sequence + 1, "invalid input LOAD generation")
+                self.sequence = seq
+                if (self.lanes != 4 or self.device.params.get("mkii_live_inputs") != "Y"
+                        or not self.fits(slot, code)
+                        or any(s.pending() for s in self.peers(slot))):
+                    return False
+            else:
+                need(op == INPUT_RELEASE and slot.host is not None and slot.host.bound
+                     and seq == slot.sequence and code == slot.host.code, "stale input generation")
+            # Avoid any board traffic on a known conflict. Only the kernel
+            # can recheck under the routing lock at CREATE/START/DESTROY.
+            if not validation.input_ready((self.device.proc / "mixer_state").read_text(),
+                                          slot.index, loading=op == INPUT_LOAD):
+                return False
+            if op == INPUT_LOAD:
+                slot.sequence = seq
+                return self.load(slot, code)
+            active = self.snapshot(slot)
+            if slot.host.destroy(running=True) is False:
+                # The direct send became active before the first command.
+                # Preserve the assignment and all accounting for this generation.
+                active.check_input(self.lanes)
+                need(self.snapshot(slot) == active, "changed input after refused retirement")
+                return False
+            self.archive(slot)
+            return True
+
         if op == LOAD:
             # A request intersecting either strip of a pair is a clean
             # refusal. Keep the existing mono generation checks otherwise.
@@ -516,8 +569,9 @@ class LiveInsertLease(InsertLease):
         op, seq, code = FRAME.unpack(data)
         try:
             index, code = divmod(code, 1 << 16)
-            need(index < self.lanes, "unsupported lane")
-            slot = self.slots[index]
+            targets = self.inputs if op in (INPUT_LOAD, INPUT_RELEASE) else self.slots
+            need(index < len(targets), "unsupported lane")
+            slot = targets[index]
             ok = self.transition(slot, op, seq, code)
         except Exception:
             self.reply(op, seq, 2)
