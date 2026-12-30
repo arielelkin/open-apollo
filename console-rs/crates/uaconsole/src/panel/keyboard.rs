@@ -1,7 +1,7 @@
 //! Keyboard navigation uses the same live hit regions as the pointer.
 use engine_model::PanelControl;
 use houston::Rect;
-use rack::{Action, ControlId, Draw, DrawList, Hit, HitKind};
+use rack::{Action, Control, ControlId, Draw, DrawList, Hit, HitKind};
 use winit::keyboard::{NamedKey, PhysicalKey};
 use super::inserts;
 
@@ -43,11 +43,17 @@ fn target(id: &ControlId) -> Option<Focus> {
 pub struct Keyboard {
     // Persistent focus stores only the control kind.
     focus: Option<Focus>,
-    menu_row: Option<usize>,
+    menu_focus: Option<MenuFocus>,
     modal: Option<ControlId>,
     editor_rows: usize,
     tabbed: bool,
     held: Option<HeldArrow>,
+}
+
+enum MenuFocus {
+    Search,
+    Hover(usize, Control),
+    Navigation(usize, Control),
 }
 
 // The engine preserves the original hit and scale throughout an accepted
@@ -83,8 +89,18 @@ impl Keyboard {
             None => { query.pop(); }
         }
         self.modal.clone_from(&view.input_menu);
-        self.menu_row = (!query.trim().is_empty()).then_some(0);
+        self.menu_focus = (!query.trim().is_empty()).then_some(MenuFocus::Search);
         true
+    }
+
+    fn menu_index(&self, rows: &[Hit]) -> Option<usize> {
+        match self.menu_focus.as_ref()? {
+            MenuFocus::Search => rows.iter().position(|hit| !inserts::explicit_choice(hit)),
+            MenuFocus::Hover(index, control) | MenuFocus::Navigation(index, control) => {
+                // Available actions can change without closing the menu.
+                rows.get(*index).filter(|hit| hit.id.control == *control).map(|_| *index)
+            }
+        }
     }
 
     /// A menu row is only meaningful while its original menu is visible.
@@ -98,14 +114,14 @@ impl Keyboard {
             rows(hits).len()
         } else { 0 };
         if view.input_menu.is_none() || self.modal != view.input_menu || self.editor_rows != editor_rows {
-            self.menu_row = None;
+            self.menu_focus = None;
             self.editor_rows = editor_rows;
             self.modal.clone_from(&view.input_menu);
         }
     }
 
     pub fn escape(&mut self, view: &mut rack::ViewState) -> bool {
-        self.menu_row = None;
+        self.menu_focus = None;
         view.input_filter.clear();
         view.input_menu.take().is_some() || self.clear()
     }
@@ -113,7 +129,7 @@ impl Keyboard {
     pub fn clear(&mut self) -> bool {
         self.held = None;
         self.tabbed = false;
-        self.menu_row = None;
+        self.menu_focus = None;
         self.focus.take().is_some()
     }
 
@@ -152,8 +168,11 @@ impl Keyboard {
     pub fn hover(&mut self, hits: &[Hit], x: f32, y: f32) -> bool {
         // The opening press can be followed by motion before the next frame.
         if !hits.first().is_some_and(inserts::dismiss) { return false; }
-        let next = rows(hits).iter().position(|h| h.rect.contains(x, y));
-        std::mem::replace(&mut self.menu_row, next) != next
+        let rows = rows(hits);
+        let next = rows.iter().position(|h| h.rect.contains(x, y));
+        if self.menu_index(rows) == next { return false; }
+        self.menu_focus = next.map(|i| MenuFocus::Hover(i, rows[i].id.control.clone()));
+        true
     }
 
     pub fn press(
@@ -206,7 +225,8 @@ impl Keyboard {
             || !hits.first().is_some_and(|h| inserts::editor::belongs(&h.id)) {
             return None;
         }
-        let Some(hit) = self.menu_row.and_then(|i| rows(hits).get(i)) else { return Some(vec![]) };
+        let rows = rows(hits);
+        let Some(hit) = self.menu_index(rows).map(|i| &rows[i]) else { return Some(vec![]) };
         // Leave discrete buttons to key(), where auto-repeat is suppressed.
         if !matches!(hit.kind, HitKind::Knob { .. }) { return wheel.editing_insert().then(Vec::new); }
         wheel.editor_arrow(hit, key, shift, press)
@@ -224,12 +244,16 @@ impl Keyboard {
                 return actions;
             }
             if editor && matches!(key, ArrowDown | ArrowLeft | ArrowUp | ArrowRight) {
-                let Some(hit) = self.menu_row.and_then(|i| rows.get(i)) else { return vec![] };
+                let Some(hit) = self.menu_index(rows).map(|i| &rows[i]) else { return vec![] };
                 return inserts::editor::step_button(hit, matches!(key, ArrowUp | ArrowRight));
             }
             if matches!(key, Enter | Space) {
-                let hit = self.menu_row.and_then(|i| rows.get(i)).unwrap_or(dismiss);
-                if !editor || inserts::dismiss(hit) { self.menu_row = None; }
+                let hit = self.menu_index(rows).map_or(dismiss, |i| &rows[i]);
+                if inserts::explicit_choice(hit)
+                    && !matches!(self.menu_focus, Some(MenuFocus::Navigation(..))) {
+                    return vec![];
+                }
+                if !editor || inserts::dismiss(hit) { self.menu_focus = None; }
                 if !matches!(hit.kind, HitKind::Tap) { return vec![]; }
                 return vec![Action::Tap(hit.id.clone())];
             }
@@ -237,7 +261,7 @@ impl Keyboard {
                 let n = rows.len();
                 let reverse = key == ArrowUp || (key == Tab && shift);
                 let advance = |i| if reverse { (i + n - 1) % n } else { (i + 1) % n };
-                let mut next = advance(self.menu_row.unwrap_or(if reverse { 0 } else { n - 1 }));
+                let mut next = advance(self.menu_index(rows).unwrap_or(if reverse { 0 } else { n - 1 }));
                 // Full strips have both artwork and larger named controls.
                 // Tab through each parameter once, in the named controls' order.
                 if editor {
@@ -245,7 +269,7 @@ impl Keyboard {
                         next = advance(next);
                     }
                 }
-                self.menu_row = Some(next);
+                self.menu_focus = Some(MenuFocus::Navigation(next, rows[next].id.control.clone()));
             }
             return vec![];
         }
@@ -280,7 +304,8 @@ impl Keyboard {
 
     pub fn draw(&self, hits: &[Hit], list: &mut DrawList) {
         if hits.first().is_some_and(inserts::dismiss) {
-            if let Some(hit) = self.menu_row.and_then(|i| rows(hits).get(i)) {
+            let rows = rows(hits);
+            if let Some(hit) = self.menu_index(rows).map(|i| &rows[i]) {
                 let rect = hit.rect;
                 list.push(Draw::Fill { rect, color: houston::Rgba { a: 0.14, ..super::GREEN } });
                 list.push(Draw::Fill { rect: Rect { w: 2.0, ..rect }, color: super::GREEN });

@@ -37,6 +37,14 @@ pub fn dismiss(hit: &Hit) -> bool {
     matches!(&hit.id.control, Control::Desktop(name) if &**name == "input-dismiss")
 }
 
+pub(super) fn explicit_choice(hit: &Hit) -> bool {
+    let Control::Desktop(name) = &hit.id.control else { return false };
+    let Some((_, command)) = name.strip_prefix("input-fx ").and_then(|action| action.split_once(' '))
+        else { return false };
+    let command = command.split_once(' ').map_or(command, |(_, command)| command);
+    command == "off" || command.starts_with("insert-") || command.starts_with("move-")
+}
+
 // Presses carry the current desktop ID. Only the picker and editor use
 // a stable anchor so unrelated meter updates don't close an open panel.
 pub(super) fn slot(ui: &mut Ui, r: Rect, revision: &str, anchor: &str, input: usize, fx: &InputFx) {
@@ -405,6 +413,9 @@ mod tests {
             assert!(has(&ui, cmd));
         }
         assert!(!has(&ui, "1 neve88-rec"));
+        let (x, y) = ui.hit_rect(&action(REV, "input-fx 1 1 off")).unwrap().center();
+        assert!(keyboard.hover(&ui.hits, x, y));
+        assert!(keyboard.key(&ui.hits, NamedKey::Enter, false).is_empty());
         chain_menu(&mut ui, start, AREA, REV, 1, &fx, Picker::Slot(1), "Unknown");
         assert_eq!(ui.hits.len(), 2);
         chain_menu(&mut ui, start, AREA, REV, 1, &fx, Picker::Slot(2), "legacy neve");
@@ -414,9 +425,20 @@ mod tests {
         assert!(has(&ui, "save") && has(&ui, "recall") && has(&ui, "recall-rec"));
         fx.saved = Some("mon");
         fx.incomplete = true;
-        chain_menu(&mut ui, start, AREA, REV, 1, &fx, Picker::Chain, "");
-        assert!(has(&ui, "restore") && has(&ui, "recall"));
-        assert!(!has(&ui, "save") && !has(&ui, "recall-rec"));
+        let mut chain_ui = Ui::new(&assets);
+        chain_menu(&mut chain_ui, start, AREA, REV, 1, &fx, Picker::Chain, "");
+        assert!(has(&chain_ui, "restore") && has(&chain_ui, "recall"));
+        assert!(!has(&chain_ui, "save") && !has(&chain_ui, "recall-rec"));
+        let mut view = ViewState::default();
+        view.route(Action::Tap(action(ANCHOR, "input-menu 1 chain")), &PreviewMixer::default());
+        keyboard.sync_menu(&mut view, &chain_ui.hits);
+        assert!(!keyboard.filter(&mut view, Some("1176")));
+        assert!(!keyboard.filter(&mut view, None));
+        assert!(view.input_filter.is_empty());
+        assert!(!labels(&chain_ui).contains(&"Search plug-ins…"));
+        assert_eq!(keyboard.key(&chain_ui.hits, NamedKey::Enter, false), [Action::Tap(action(REV, "input-dismiss"))]);
+        keyboard.key(&chain_ui.hits, NamedKey::ArrowDown, false);
+        assert_eq!(keyboard.key(&chain_ui.hits, NamedKey::Enter, false), [Action::Tap(action(REV, "input-fx 1 restore"))]);
         fx.saved = None;
         fx.incomplete = false;
         fx.slots = Some(vec![InputSlot { active: "1176-rec", bypassed: true, editor: None }; 4]);
@@ -428,6 +450,57 @@ mod tests {
         chain_menu(&mut full, start, AREA, REV, 1, &fx, Picker::Slot(3), "");
         assert!(!has(&full, "3 insert-neve88-rec"));
         assert!(has(&full, "3 move-0"));
+    }
+
+    #[test]
+    fn slot_search_requires_explicit_navigation_or_click_to_insert_before() {
+        use engine_model::InputSlot;
+        use NamedKey::*;
+
+        let assets = assets();
+        let mut view = ViewState::default();
+        let model = PreviewMixer::default();
+        let mut keyboard = Keyboard::default();
+        let mut fx = insert();
+        fx.slots = Some(vec![InputSlot { active: "1176-mon", bypassed: false, editor: None }]);
+        let build = |fx: &InputFx<'_>, kind, query: &str| {
+            let mut ui = Ui::new(&assets);
+            chain_menu(&mut ui, SLOT, AREA, REV, 1, fx, kind, query);
+            ui
+        };
+        view.route(Action::Tap(action(ANCHOR, "input-menu 1 0")), &model);
+        let before = action(REV, "input-fx 1 0 insert-1176-mon");
+        let dismiss = Action::Tap(action(REV, "input-dismiss"));
+        assert!(keyboard.filter(&mut view, Some("1176")));
+        let ui = build(&fx, Picker::Slot(0), &view.input_filter);
+        keyboard.sync_menu(&mut view, &ui.hits);
+        assert_eq!(keyboard.key(&ui.hits, Enter, false), [dismiss.clone()]);
+
+        let (x, y) = ui.hit_rect(&before).unwrap().center();
+        assert_eq!(Interaction::default().pointer_down(&ui.hits, x, y, false), [Action::Tap(before.clone())]);
+        keyboard.hover(&ui.hits, x, y);
+        assert!(keyboard.key(&ui.hits, Enter, false).is_empty());
+        for key in [Tab, ArrowDown, ArrowUp] {
+            keyboard.filter(&mut view, None);
+            keyboard.filter(&mut view, Some("6"));
+            keyboard.key(&ui.hits, key, false);
+            assert_eq!(keyboard.key(&ui.hits, Enter, false), [Action::Tap(before.clone())]);
+        }
+        keyboard.key(&ui.hits, Tab, false);
+        fx.slots.as_mut().unwrap()[0].active = "neve88-mon";
+        let changed = build(&fx, Picker::Slot(0), &view.input_filter);
+        keyboard.sync_menu(&mut view, &changed.hits);
+        assert_eq!(keyboard.key(&changed.hits, Enter, false), [dismiss]);
+
+        view.input_filter.clear();
+        keyboard.filter(&mut view, Some("neve 88rs legacy"));
+        let ui = build(&fx, Picker::Slot(0), &view.input_filter);
+        assert_eq!(keyboard.key(&ui.hits, Enter, false), [Action::Tap(action(REV, "input-fx 1 0 neve88legacy-mon"))]);
+
+        view.route(Action::Tap(action(ANCHOR, "input-menu 1 1")), &model);
+        keyboard.filter(&mut view, Some("1176"));
+        let ui = build(&fx, Picker::Slot(1), &view.input_filter);
+        assert_eq!(keyboard.key(&ui.hits, Enter, false), [Action::Tap(action(REV, "input-fx 1 1 1176-mon"))]);
     }
 
     #[test]
