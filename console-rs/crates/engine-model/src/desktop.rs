@@ -22,6 +22,17 @@ pub enum InputFxState {
     Declined,
 }
 
+static CLASSICS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../../vst3/classics.json")).unwrap()
+});
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InputSlot<'a> {
+    pub active: &'a str,
+    pub bypassed: bool,
+    pub editor: Option<InputEditor<'a>>,
+}
+
 /// One physical input's confirmed insert and the choices offered by its owner.
 #[derive(Debug, PartialEq)]
 pub struct InputFx<'a> {
@@ -37,6 +48,10 @@ pub struct InputFx<'a> {
     pub state: InputFxState,
     /// The last confirmed state no longer describes the live DSP reliably.
     pub unknown: bool,
+    /// Absent on single-insert owners. The first slot must match the legacy fields above.
+    pub slots: Option<Vec<InputSlot<'a>>>,
+    pub saved: Option<&'a str>,
+    pub incomplete: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,29 +70,70 @@ impl InputEffect {
         }
     }
 
-    pub fn stride(self) -> u32 {
-        if self == Self::Legacy1176 { 64 } else { 256 }
+    pub fn catalog(self) -> &'static Value {
+        match self {
+            Self::Legacy1176 => &Value::Null,
+            Self::Neve88Legacy => &CLASSICS["neve88legacy"],
+            Self::Neve88 => &CLASSICS["neve88"],
+        }
     }
 
-    pub fn last_step(self) -> u32 {
-        if self == Self::Legacy1176 { 4 } else { 1 }
+    pub fn count(self) -> usize {
+        self.catalog()["ids"].as_array().map_or(5, Vec::len)
     }
 
+    pub fn stride(self, k: usize) -> u32 {
+        if self == Self::Legacy1176 { return if k == 4 { 1 } else { 64 }; }
+        self.catalog()["strides"][k].as_u64().unwrap() as u32
+    }
+
+    pub fn maximum(self, k: usize) -> u32 {
+        if self == Self::Legacy1176 { return if k == 4 { 4 } else { 32768 }; }
+        self.catalog()["maxima"][k].as_u64().unwrap() as u32
+    }
+
+    pub fn default_position(self, k: usize) -> u32 {
+        if self == Self::Legacy1176 { return [16384, 20480, 16384, 21823, 0][k]; }
+        self.catalog()["defaults"][k].as_u64().unwrap() as u32
+    }
+
+    /// The factory position replaces the nearest cell, including for
+    /// thresholds, release times and level controls between grid lines.
     pub fn quantize(self, k: usize, value: f64) -> u32 {
-        if k == 4 { return (value.clamp(0., 1.) * self.last_step() as f64).round() as u32; }
-        let raw = (value.clamp(0., 1.) * 32768.).round() as u32;
-        let stride = self.stride();
-        let cell = (raw + stride/2) / stride * stride;
-        if self == Self::Legacy1176 && k == 3 && cell == 21824 { 21823 } else { cell }
+        let raw = (value.clamp(0., 1.) * self.maximum(k) as f64).round() as u32;
+        let stride = self.stride(k);
+        let cell = |v| (v + stride / 2) / stride;
+        let default = self.default_position(k);
+        if cell(raw) == cell(default) { default } else { cell(raw) * stride }
     }
 
     fn valid(self, k: usize, target: u32) -> bool {
-        match k {
-            0..=3 => self.quantize(k, target as f64 / 32768.) == target,
-            4 => target <= self.last_step(),
-            _ => false,
-        }
+        k < self.count() && self.quantize(k, target as f64 / self.maximum(k) as f64) == target
     }
+}
+
+/// A bounded snapshot. Never expose the unreported tail to an older owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputPositions {
+    values: [u32; 39],
+    len: usize,
+}
+
+impl InputPositions {
+    pub const fn new<const N: usize>(values: [u32; N]) -> Self {
+        let mut positions = Self { values: [0; 39], len: N };
+        positions.values.split_at_mut(N).0.copy_from_slice(&values);
+        positions
+    }
+}
+
+impl std::ops::Deref for InputPositions {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] { &self.values[..self.len] }
+}
+
+impl std::ops::DerefMut for InputPositions {
+    fn deref_mut(&mut self) -> &mut [u32] { &mut self.values[..self.len] }
 }
 
 /// Confirmed positions on the physical insert, in wire order.
@@ -86,7 +142,8 @@ pub struct InputEditor<'a> {
     pub effect: InputEffect,
     pub bypassed: bool,
     pub generation: u32,
-    pub positions: [u32; 5],
+    pub slot: Option<usize>,
+    pub positions: InputPositions,
     pub needle: Option<u32>,
     pub sample: Option<u32>,
     pub pending: bool,
@@ -106,9 +163,10 @@ impl<'a> InputEditor<'a> {
         };
         let number = |v: &Value| u32::try_from(v.as_u64()?).ok();
         let generation = number(&editor["generation"])?;
-        let mut positions = [0; 5];
         let values = editor["positions"].as_array()?;
-        if generation == 0 || values.len() != positions.len() { return None; }
+        if generation == 0 || (values.len() != 5 && values.len() != effect.count()) { return None; }
+        let mut positions = InputPositions { values: [0; 39], len: values.len() };
+        if positions.len > positions.values.len() { return None; }
         for (k, pos) in positions.iter_mut().enumerate() {
             *pos = number(&values[k])?;
             if !effect.valid(k, *pos) { return None; }
@@ -120,7 +178,7 @@ impl<'a> InputEditor<'a> {
         };
         let needle = number(&editor["needle"]).filter(|n| *n <= 65536);
         let sample = number(&editor["sample"]);
-        Some(Self { effect, generation, positions, needle, sample, pending, reason, mode, bypassed: false })
+        Some(Self { effect, generation, slot: None, positions, needle, sample, pending, reason, mode, bypassed: false })
     }
 
     pub fn enabled(&self) -> bool {
@@ -135,7 +193,7 @@ impl<'a> InputEditor<'a> {
 
     fn command(&self, index: usize, edit: Option<(usize, u32)>) -> Option<String> {
         let suffix = match edit {
-            Some((k, target)) if self.enabled() && self.effect.valid(k, target) && self.positions[k] != target =>
+            Some((k, target)) if self.enabled() && k < self.positions.len() && self.effect.valid(k, target) && self.positions[k] != target =>
                 format!("set {k} {target}"),
             None if self.can_meter() => "meter".to_owned(),
             _ => return None,
@@ -155,28 +213,72 @@ impl<'a> InputFx<'a> {
         })
     }
 
+    pub fn editor_for(&self, generation: u32) -> Option<InputEditor<'a>> {
+        match &self.slots {
+            None => self.editor.filter(|e| e.generation == generation),
+            Some(slots) => slots.iter().filter_map(|s| s.editor).find(|e| e.generation == generation),
+        }
+    }
+
     pub fn allows(&self, key: &str) -> bool {
         if self.unknown || self.state != InputFxState::Idle || self.reason.is_some() {
             return false;
         }
-        if self.placement_reason.is_some() && !matches!(key, "off" | "bypass") {
-            return false;
+        let place = self.placement_reason.is_none();
+        if let Some(slots) = &self.slots {
+            match key {
+                "save" => return !self.incomplete && !slots.is_empty(),
+                "restore" => return place && self.incomplete && !slots.is_empty(),
+                "recall" => return place && self.saved.is_some(),
+                "recall-rec" => return place && self.saved == Some("rec"),
+                _ => (),
+            }
+            if let Some((pos, command)) = key.split_once(' ') {
+                let Some(pos) = canonical_index(pos) else { return false };
+                if pos > slots.len() || pos >= 4 { return false; }
+                let current = slots.get(pos);
+                match command {
+                    "off" => return current.is_some(),
+                    "bypass" => return current.is_some_and(|s| !s.bypassed),
+                    "resume" => return place && current.is_some_and(|s| s.bypassed),
+                    _ if !place => return false,
+                    _ => (),
+                }
+                if let Some(dest) = command.strip_prefix("move-").and_then(canonical_index) {
+                    return current.is_some() && dest != pos && dest < slots.len();
+                }
+                let title = command.strip_prefix("insert-");
+                if title.is_some() {
+                    if current.is_none() || slots.len() >= 4 { return false; }
+                } else if current.is_some_and(|s| s.active == command) {
+                    return false;
+                }
+                return self.titles().any(|(id, _)| id == title.unwrap_or(command));
+            }
         }
+        if !place && !matches!(key, "off" | "bypass") { return false; }
         match key {
             "off" => self.active.is_some(),
             "bypass" | "resume" => self.mode.is_some() && self.active.is_some()
                 && self.bypassed == (key == "resume"),
             "mode-rec" | "mode-mon" => {
                 let target = &key[5..];
-                self.mode.is_some_and(|mode| mode != target)
-                    && self.choices.iter().any(|(id, _)| id.rsplit_once('-').is_some_and(|(title, mode)| {
-                        mode == target && self.active.is_none_or(|k| k.rsplit_once('-').is_some_and(|p| p.0 == title))
-                    }))
+                let available = |active: Option<&str>| self.choices.iter().any(|(id, _)| {
+                    id.rsplit_once('-').is_some_and(|(title, mode)| {
+                        mode == target && active.is_none_or(|k| k.rsplit_once('-').is_some_and(|p| p.0 == title))
+                    })
+                });
+                self.mode.is_some_and(|mode| mode != target) && available(self.active)
+                    && self.slots.iter().flatten().all(|slot| available(Some(slot.active)))
             }
             _ => (self.active.is_none() || self.mode.is_some()) && self.active != Some(key)
                 && self.titles().any(|(id, _)| id == key),
         }
     }
+}
+
+fn canonical_index(value: &str) -> Option<usize> {
+    value.parse().ok().filter(|i: &usize| i.to_string() == value)
 }
 
 fn caption(value: &Value) -> Option<&str> {
@@ -317,9 +419,6 @@ impl Desktop {
 
     /// Only fixed profiles get a label. The parent cannot supply display text.
     pub fn daw_title(&self) -> Option<&'static str> {
-        static CLASSICS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
-            serde_json::from_str(include_str!("../../../../vst3/classics.json")).unwrap()
-        });
         if self.status["daw_dynamic"] == true {
             return None;
         }
@@ -387,7 +486,7 @@ impl Desktop {
             && self.status["input_fx"].as_array().is_some_and(|slots| slots.iter().any(Value::is_object))
     }
 
-    pub fn input_fx(&self, index: usize) -> Option<InputFx<'_>> {
+    pub fn input_fx<'a>(&'a self, index: usize) -> Option<InputFx<'a>> {
         if !self.has_input_fx() { return None; }
         let slot = self.status.get("input_fx")?.get(index)?;
         let offered = slot.get("choices")?.as_array()?;
@@ -395,7 +494,8 @@ impl Desktop {
         let mut choices = Vec::with_capacity(offered.len());
         for choice in offered {
             let id = choice["id"].as_str()?;
-            if id.is_empty() || matches!(id, "off" | "bypass" | "resume" | "mode-rec" | "mode-mon")
+            if id.is_empty() || matches!(id, "off" | "bypass" | "resume" | "mode-rec" | "mode-mon"
+                | "save" | "restore" | "recall" | "recall-rec") || id.starts_with("move-") || id.starts_with("insert-")
                 || choices.iter().any(|&(k, _)| k == id)
                 || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
             { return None; }
@@ -444,21 +544,60 @@ impl Desktop {
             Value::Null => None,
             value => Some(caption(value)?),
         };
-        let editor = active.filter(|_| !unknown && state != InputFxState::Pending)
-            .and_then(|key| choices.iter().find(|&&(id, _)| id == key)
-                .and_then(|&(_, name)| name.rsplit_once(" · "))
-                .and_then(|(_, mode)| InputEditor::parse(&slot["editor"], key, mode)))
-            .map(|editor| InputEditor { bypassed, ..editor });
         let placement_reason = match &slot["placement_reason"] {
             Value::Null => None,
             value => Some(caption(value)?),
         };
-        Some(InputFx { active, mode, bypassed, choices, reason, placement_reason, unknown, state, editor })
+        let parse = |value: &'a Value, key: &str, bypassed| {
+            if unknown || state == InputFxState::Pending { return None; }
+            let (_, name) = choices.iter().find(|&&(id, _)| id == key)?;
+            let (_, mode) = name.rsplit_once(" · ")?;
+            let editor = InputEditor::parse(&value["editor"], key, mode)?;
+            let reason = editor.reason.or(placement_reason).or(if editor.pending { None } else { reason });
+            Some(InputEditor { bypassed, reason, ..editor })
+        };
+        let editor = active.and_then(|key| parse(slot, key, bypassed));
+        let slots = match (slot.get("limit"), slot.get("slots")) {
+            (None, None) => None,
+            (Some(limit), Some(values)) if limit.as_u64() == Some(4) => {
+                let values = values.as_array()?;
+                if values.len() > 4 || mode.is_none() { return None; }
+                if values.first().and_then(|v| v["active"].as_str()) != active
+                    || values.first().is_some_and(|v| v["bypassed"] != bypassed || v["editor"] != slot["editor"])
+                { return None; }
+                let mut slots = Vec::new();
+                for value in values {
+                    let active = value["active"].as_str()?;
+                    if !choices.iter().any(|&(id, _)| id == active) || Some(active.rsplit_once('-')?.1) != mode {
+                        return None;
+                    }
+                    let bypassed = value["bypassed"].as_bool()?;
+                    let editor = parse(value, active, bypassed)
+                        .map(|e| InputEditor { slot: Some(slots.len()), ..e });
+                    if let Some(generation) = value["editor"]["generation"].as_u64()
+                        && values[..slots.len()].iter().any(|s| s["editor"]["generation"] == generation)
+                    { return None; }
+                    slots.push(InputSlot { active, bypassed, editor });
+                }
+                Some(slots)
+            }
+            _ => return None,
+        };
+        let saved = match slot.get("saved") {
+            Some(m) => Some(m.as_str().filter(|&m| matches!(m, "mon" | "rec"))?),
+            None => None,
+        };
+        let incomplete = match slot.get("incomplete") {
+            Some(v) => v.as_bool()?,
+            None => false,
+        };
+        Some(InputFx { active, mode, bypassed, choices, reason, placement_reason, unknown, state, editor,
+                       slots, saved, incomplete })
     }
 
     pub fn request_input_control(&self, index: usize, generation: u32, edit: Option<(usize, u32)>) -> bool {
-        if let Some(editor) = self.input_fx(index).and_then(|fx| fx.editor)
-            && editor.generation == generation && !self.recording()
+        if let Some(editor) = self.input_fx(index).and_then(|fx| fx.editor_for(generation))
+            && !self.recording()
             && let Some(action) = editor.command(index, edit)
         {
             return writeln!(std::io::stdout().lock(), "{} {action}", self.id()).is_ok();
@@ -470,7 +609,7 @@ impl Desktop {
         let Some((index, key)) = action.strip_prefix("input-fx ").and_then(|s| s.split_once(' ')) else {
             return false;
         };
-        index.parse::<usize>().ok().filter(|i| i.to_string() == index)
+        canonical_index(index)
             .and_then(|i| self.input_fx(i)).is_some_and(|slot| slot.allows(key))
     }
 
@@ -537,8 +676,19 @@ impl EngineMixer {
 fn same_input_menu(a: &Value, b: &Value) -> bool {
     let (Some(a), Some(b)) = (a.as_array(), b.as_array()) else { return a == b };
     a.len() == b.len() && a.iter().zip(b).all(|(old, new)| {
-        old.is_object() == new.is_object() && old["editor"]["generation"] == new["editor"]["generation"] &&
-            ["choices", "active", "mode", "bypassed", "state", "unknown"].iter()
+        let same_slot = |a: &Value, b: &Value| {
+            a["active"] == b["active"] && a["bypassed"] == b["bypassed"]
+                && a["editor"]["generation"] == b["editor"]["generation"]
+                && a["editor"]["positions"].as_array().map(Vec::len) == b["editor"]["positions"].as_array().map(Vec::len)
+        };
+        let same_chain = match (old.get("slots"), new.get("slots")) {
+            (None, None) => true,
+            (Some(Value::Array(a)), Some(Value::Array(b))) =>
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_slot(a, b)),
+            _ => false,
+        };
+        old.is_object() == new.is_object() && same_slot(old, new) && same_chain &&
+            ["choices", "mode", "state", "unknown", "saved", "limit", "incomplete"].iter()
                 .all(|&key| old.get(key) == new.get(key))
     })
 }
@@ -547,6 +697,96 @@ fn same_input_menu(a: &Value, b: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn extended_banks_accept_only_complete_confirmed_catalog_cells() {
+        for (key, count) in [("neve88", 39), ("neve88legacy", 38)] {
+            let route = format!("{key}-mon");
+            let mut editor = json!({"generation":9,"positions":CLASSICS[key]["defaults"],"pending":false,"reason":null});
+            let fx = InputEditor::parse(&editor, &route, "MON").unwrap();
+            assert_eq!(fx.positions.len(), count);
+            assert!(fx.command(0, None).is_none());
+            for k in 0..count {
+                let max = fx.effect.maximum(k);
+                let stride = fx.effect.stride(k);
+                let default = fx.positions[k];
+                assert_eq!(fx.effect.quantize(k, default as f64 / max as f64), default);
+                for target in [0, max] {
+                    assert_eq!(fx.command(0, Some((k, target))).is_some(), target != default);
+                }
+                assert!(fx.command(0, Some((k, max + 1))).is_none());
+                let nearest = (default + stride / 2) / stride * stride;
+                if default != nearest {
+                    assert!(fx.command(0, Some((k, nearest))).is_none());
+                    let mut editor = editor.clone();
+                    editor["positions"][k] = json!(nearest);
+                    assert!(InputEditor::parse(&editor, &route, "MON").is_none());
+                }
+            }
+            assert!(fx.command(0, Some((count, 1))).is_none());
+            editor["positions"].as_array_mut().unwrap().pop();
+            assert!(InputEditor::parse(&editor, &route, "MON").is_none());
+            editor["positions"].as_array_mut().unwrap().truncate(5);
+            let short = InputEditor::parse(&editor, &route, "MON").unwrap();
+            assert!(short.command(0, Some((5, 1))).is_none());
+        }
+    }
+
+    #[test]
+    fn ordered_slots_validate_route_position_generation_and_explicit_recall() {
+        let (_, rx) = mpsc::channel();
+        let make = |generation, bypassed| json!({"active":"1176-mon","bypassed":bypassed,
+            "editor":{"generation":generation,"positions":[0,0,0,0,0],"pending":false,"reason":null}});
+        let first = make(7, true);
+        let mut d = Desktop { rx, status: json!({"phase":"ready","input_fx":[{
+            "active":"1176-mon","editor":first["editor"],"mode":"mon","bypassed":true,
+            "choices":[{"id":"1176-mon","name":"1176 · MON"},{"id":"1176-rec","name":"1176 · REC"},
+                       {"id":"neve88-mon","name":"88RS · MON"}],
+            "slots":[first,make(8,false)],"limit":4,"saved":"mon"
+        }]}), close_pending: Cell::new(false), session:1, menu_generation:0, awaiting_start:false };
+        let fx = d.input_fx(0).unwrap();
+        assert!(!fx.editor_for(7).unwrap().enabled());
+        assert!(fx.editor_for(6).is_none());
+        assert_eq!(fx.editor_for(8).unwrap().command(0, Some((4, 1))).unwrap(), "input-control 0 8 set 4 1");
+        for key in ["0 resume", "1 bypass", "1 off", "1 move-0", "0 move-1", "1 neve88-mon",
+                    "0 insert-1176-mon", "2 1176-mon", "mode-rec", "save", "recall"] {
+            assert!(d.allows_input_fx(&format!("input-fx 0 {key}")), "{key}");
+        }
+        for key in ["0 bypass", "1 resume", "2 off", "1 move-1", "2 move-0", "1 move-2", "1 move-00",
+                    "1 1176-mon", "1 1176-rec", "2 insert-1176-mon", "3 1176-mon", "2 1176-mon\nstop",
+                    "01 off", "1 save", "1 mode-rec", "recall-rec", "restore"] {
+            assert!(!d.allows_input_fx(&format!("input-fx 0 {key}")), "{key}");
+        }
+        let baseline = d.status.clone();
+        let slot = &mut d.status["input_fx"][0];
+        slot["slots"][1]["editor"]["positions"][0] = json!(64);
+        assert!(same_input_menu(&baseline["input_fx"], &d.status["input_fx"]));
+        d.status["input_fx"][0]["slots"][1]["editor"]["generation"] = json!(9);
+        assert!(!same_input_menu(&baseline["input_fx"], &d.status["input_fx"]));
+        assert!(d.input_fx(0).unwrap().editor_for(8).is_none());
+        d.status["input_fx"][0]["saved"] = json!("rec");
+        assert!(d.allows_input_fx("input-fx 0 recall-rec"));
+        d.status["input_fx"][0]["incomplete"] = json!(true);
+        assert!(d.allows_input_fx("input-fx 0 restore"));
+        assert!(!d.allows_input_fx("input-fx 0 save"));
+        d.status["input_fx"][0]["placement_reason"] = json!("Source changed");
+        assert!(d.allows_input_fx("input-fx 0 1 bypass"));
+        for key in ["restore", "recall", "recall-rec", "0 resume", "0 move-1", "2 1176-mon"] {
+            assert!(!d.allows_input_fx(&format!("input-fx 0 {key}")));
+        }
+        for bad in [Value::Null, json!({"active":"1176-rec","bypassed":true}), make(7, false)] {
+            d.status = baseline.clone();
+            d.status["input_fx"][0]["slots"][1] = bad;
+            assert!(d.input_fx(0).is_none());
+        }
+        d.status = baseline;
+        let slots = d.status["input_fx"][0]["slots"].as_array_mut().unwrap();
+        slots.extend([make(9, false), make(10, true)]);
+        assert!(!d.allows_input_fx("input-fx 0 3 insert-1176-mon"));
+        assert!(!d.allows_input_fx("input-fx 0 4 1176-mon"));
+        d.status["input_fx"][0]["bypassed"] = json!(false);
+        assert!(d.input_fx(0).is_none());
+    }
 
     #[test]
     fn input_editor_neve_accepts_only_eq_cells_and_no_meter_or_unison() {

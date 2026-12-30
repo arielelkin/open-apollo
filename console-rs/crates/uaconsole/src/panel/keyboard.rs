@@ -14,24 +14,26 @@ fn rows(hits: &[Hit]) -> &[Hit] {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Focus {
     Control(PanelControl),
-    Insert(usize),
-    Editor(usize),
+    Insert(usize, inserts::Picker),
+    Editor(usize, u32),
     Mode(usize, bool),
-    Power(usize),
+    Power(usize, usize),
     Remove(usize),
 }
 
 fn target(id: &ControlId) -> Option<Focus> {
     if let Some(control) = PanelControl::from_id(id) { return Some(Focus::Control(control)); }
-    if let Some(index) = inserts::index(id) { return Some(Focus::Insert(index)); }
+    if let Some((index, kind)) = inserts::picker(id) { return Some(Focus::Insert(index, kind)); }
     let rack::Control::Desktop(name) = &id.control else { return None };
     let mut parts = name.split_whitespace();
     let command = parts.next()?;
     let index = parts.next()?.parse().ok()?;
     match (command, parts.next()?) {
-        ("input-edit", _) => Some(Focus::Editor(index)),
+        ("input-edit", generation) => Some(Focus::Editor(index, generation.parse().ok()?)),
         ("input-fx", mode @ ("mode-mon" | "mode-rec")) => Some(Focus::Mode(index, mode == "mode-rec")),
-        ("input-fx", "bypass" | "resume") => Some(Focus::Power(index)),
+        ("input-fx", "bypass" | "resume") => Some(Focus::Power(index, 0)),
+        ("input-fx", pos) if matches!(parts.next(), Some("bypass" | "resume")) =>
+            Some(Focus::Power(index, pos.parse().ok()?)),
         ("input-fx", "off") => Some(Focus::Remove(index)),
         _ => None,
     }
@@ -233,11 +235,17 @@ impl Keyboard {
             }
             if !rows.is_empty() && matches!(key, Tab | ArrowDown | ArrowUp) {
                 let n = rows.len();
-                self.menu_row = Some(if key == ArrowUp || (key == Tab && shift) {
-                    (self.menu_row.unwrap_or(0) + n - 1) % n
-                } else {
-                    self.menu_row.map_or(0, |i| i + 1) % n
-                });
+                let reverse = key == ArrowUp || (key == Tab && shift);
+                let advance = |i| if reverse { (i + n - 1) % n } else { (i + 1) % n };
+                let mut next = advance(self.menu_row.unwrap_or(if reverse { 0 } else { n - 1 }));
+                // Full strips have both artwork and larger named controls.
+                // Tab through each parameter once, in the named controls' order.
+                if editor {
+                    while rows[next + 1..].iter().any(|other| other.id == rows[next].id) {
+                        next = advance(next);
+                    }
+                }
+                self.menu_row = Some(next);
             }
             return vec![];
         }

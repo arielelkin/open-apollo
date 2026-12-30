@@ -1,4 +1,5 @@
-//! Only the four confirmed band gains and EQ In/Out are exposed here.
+//! Older owners report five positions. Only a complete extended snapshot
+//! enables the channel strip, including its dynamics and routing controls.
 use super::*;
 
 pub(super) fn draw(
@@ -58,5 +59,100 @@ pub(super) fn draw(
             if step == 1 { GREEN } else { DIM },
             Button { id: Some(id), available: fx.enabled() },
         );
+    }
+}
+
+pub(super) const STRIP_SIZE: (u32, u32) = (934, 424);
+
+// Keep the host order independent of the two editions' artwork ordinals.
+// Each column has a real text hit target even on a small or artwork-free display.
+const GROUPS: [(&str, &[usize]); 3] = [
+    ("DYNAMICS", &[5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]),
+    ("EQUALIZER", &[4, 0, 28, 29, 30, 1, 31, 32, 2, 33, 34, 3, 35, 36, 37]),
+    ("FILTERS & ROUTING", &[20, 21, 22, 23, 24, 25, 26, 27, 38]),
+];
+
+pub(super) fn strip(
+    ui: &mut Ui,
+    face: Rect,
+    target: &Arc<str>,
+    fx: InputEditor,
+    positions: InputPositions,
+    active: Option<usize>,
+    artwork: Option<&plugin_ui::neve::NeveStripPanel>,
+) {
+    ui.fill(face, BASE);
+    let scale = face.w / STRIP_SIZE.0 as f32;
+    let catalog = fx.effect.catalog();
+    let control = |i: usize| {
+        let max = fx.effect.maximum(i);
+        let value = positions[i] as f64 / max as f64;
+        let (control, kind) = if max == 1 {
+            (Control::PluginStep(i as u16, 1 - positions[i] as u16), HitKind::Tap)
+        } else {
+            let reset = Some(fx.effect.default_position(i) as f64 / max as f64);
+            (Control::PluginParam(i as u16), HitKind::Knob { value, span: 300., reset })
+        };
+        (ControlId { strip: target.clone(), control }, kind)
+    };
+
+    let mut left = face.x;
+    if let Some(panel) = artwork {
+        let art = Rect { w: 277. * scale, ..face };
+        let values = positions
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (catalog["ordinals"][i].as_u64().unwrap() as u16, v as f64 / fx.effect.maximum(i) as f64))
+            .collect::<Vec<_>>();
+        if let Some(regions) = panel.build(ui, art, &values) {
+            for (rect, i) in regions {
+                let (id, kind) = control(i);
+                ui.hit(rect, id, kind);
+            }
+            left = art.max_x();
+        }
+    }
+
+    let col = (face.max_x() - left) / 3.;
+    for (column, (title, indices)) in GROUPS.iter().enumerate() {
+        let x = left + col * column as f32 + 5. * scale;
+        let w = col - 10. * scale;
+        let row = |j| Rect::new(x, face.y + (4. + 26. * j as f32) * scale, w, 24. * scale);
+        label(ui, row(0).inset(7., 0., 0., 0.), title, 12. * scale, GREEN, Align::Left);
+        for (j, &i) in indices.iter().enumerate() {
+            let Some(&v) = positions.get(i) else { continue };
+            let cell = row(j + 1);
+            let name = catalog["labels"][i].as_str().unwrap();
+            let switch = fx.effect.maximum(i) == 1;
+            let highlight = switch && v == 1;
+            let color = if active == Some(i) {
+                AMBER
+            } else if highlight {
+                GREEN
+            } else {
+                TEXT
+            };
+            ui.fill(cell, if highlight { LINE } else { CARD });
+            label(ui, cell.inset(7. * scale, 0., 68. * scale, 0.), name, 13. * scale, TEXT, Align::Left);
+            let text = if switch {
+                catalog["steps"][i][v as usize].as_str().unwrap().to_string()
+            } else {
+                let value = v as f32 / 32768.;
+                let track = Rect::new(cell.x, cell.max_y() - 2. * scale, cell.w * value, 2. * scale);
+                ui.fill(track, if active == Some(i) { AMBER } else { GREEN.with_alpha(0.65) });
+                format!("{:.1}%", value * 100.)
+            };
+            label(ui, cell.inset(0., 0., 7. * scale, 0.), &text, 13. * scale, color, Align::Right);
+            let (id, kind) = control(i);
+            ui.hit(cell, id, kind);
+        }
+        if column == 2 {
+            for (j, hint) in ["Values show knob positions.", "Drag up or down to adjust.", "Double-click to reset."]
+                .iter()
+                .enumerate()
+            {
+                label(ui, row(12 + j), hint, 13. * scale, DIM, Align::Center);
+            }
+        }
     }
 }

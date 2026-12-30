@@ -166,7 +166,7 @@ impl Wheel {
                     let low = f64::from(turn.steps.saturating_sub(*steps));
                     turn.position = turn.position.max(low / scale);
                     let current = (turn.position * scale).round();
-                    let ticks = if editor::belongs(id) && !fine { lines * scale / 64. } else { lines };
+                    let ticks = if editor::belongs(id) && !fine { lines * (scale / 64.).max(1.) } else { lines };
                     (turn.residual + ticks).clamp(low - current, scale - current)
                 };
                 turn.residual = distance.fract();

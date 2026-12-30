@@ -247,14 +247,30 @@ not establish hardware support.
 With the optional [live host](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session),
 choose an effect directly in your DAW. Standard track inserts leave the
 recorded file unchanged. On the [input insert profile](../driver/twin-service/README.md#console-input-inserts),
-click **Audio FX** on a MIC or LINE strip. **UAD REC** prints the effect
-into new takes. **UAD MON** keeps the recording dry. Click the occupied
-slot and choose **Edit** to adjust the 1176LN Legacy or the four EQ
-bands on either Neve 88RS edition. Both EQs start **Out**. Select
-**In** to hear a change. Use the wheel or arrow keys for knobs, Shift
-for fine changes, and click a button to select a ratio or switch EQ.
-**Input monitoring** starts off. Enable it separately after editing.
-Closing the editor keeps the effect active. **No Plug-in** removes it.
+choose **MON** to keep the recording dry or **REC** to print enabled
+effects into new takes. This choice applies to the whole input strip.
+Enable input monitoring separately to listen.
+
+On a MIC or LINE strip, click **+ Add plug-in** and type to filter the
+list. Click an occupied slot’s name to open its editor. Closing the
+editor leaves the effect in place. The power button bypasses or resumes
+one effect. When the session offers a chain, fill up to four slots in
+order from top to bottom. Open a slot’s arrow to replace, insert before,
+move or remove a plug-in. Single-slot sessions retain the **×** button.
+
+Open **Audio FX** above the chain to **Save chain** for that input.
+Recall replaces the current chain. **Recall in MON** keeps new takes dry
+even if you saved in REC. **Recall in REC** is available only for chains
+saved in REC. Reconnecting never recalls effects automatically. If
+**Restore** appears after an interruption, open it and choose **Finish
+restoring settings** to complete the remaining edits.
+
+Both Neve 88RS editions start with EQ **Out**. Select **In** to hear
+the EQ. Older sessions expose four band gains and EQ In/Out. Extended
+sessions also offer dynamics, filters, routing and further EQ controls.
+Percentages indicate knob positions. Drag or scroll to adjust, hold Shift
+for fine changes, or double-click to reset a knob. Use Tab and the arrow
+keys to edit from the keyboard. Escape closes the editor.
 
 The older [fixed 1176 profile](../driver/twin-service/README.md#optional-1176-for-daws)
 retains its disconnected **1176 for DAWs** switch.

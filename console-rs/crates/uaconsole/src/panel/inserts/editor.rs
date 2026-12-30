@@ -1,6 +1,6 @@
 //! A single modal editor for the owner's confirmed physical input insert.
 use super::*;
-use engine_model::{InputEditor, InputEffect};
+use engine_model::{InputEditor, InputEffect, InputPositions};
 mod neve;
 use plugin_ui::legacy::{LegacyEditor, SIZE};
 use plugin_ui::{ParamSnapshot, ParamSource};
@@ -21,7 +21,8 @@ struct Editor {
     effect: InputEffect,
     legacy: Option<(LegacyEditor, ParamSnapshot)>,
     neve: Option<plugin_ui::neve::NevePanel>,
-    positions: [u32; 5],
+    strip: Option<plugin_ui::neve::NeveStripPanel>,
+    positions: InputPositions,
     drag: Option<(usize, u32)>,
     // Keep an accepted gesture on screen across a stale frame or a meter
     // update. It must never become the baseline for another DSP command.
@@ -43,8 +44,8 @@ fn identity(anchor: &ControlId) -> Option<(usize, u32)> {
 
 fn current(mixer: &EngineMixer, input: usize, generation: u32) -> Option<InputEditor<'_>> {
     let desktop = mixer.desktop()?;
-    let fx = desktop.input_fx(input)?.editor?;
-    (mixer.panel_live() && !desktop.recording() && fx.generation == generation).then_some(fx)
+    if !mixer.panel_live() || desktop.recording() { return None; }
+    desktop.input_fx(input)?.editor_for(generation)
 }
 
 impl Overlay {
@@ -141,7 +142,11 @@ impl Overlay {
 
 impl Editor {
     fn new(input: usize, fx: InputEditor) -> Self {
-        let panel = if fx.effect == InputEffect::Legacy1176 { "1176" } else { "eq" };
+        let panel = match fx.effect {
+            InputEffect::Legacy1176 => "1176",
+            InputEffect::Neve88 => "eq",
+            InputEffect::Neve88Legacy => "eq-legacy",
+        };
         let target: Arc<str> = format!("physical-insert/{panel}/{input}/{}", fx.generation).into();
         Self {
             input,
@@ -149,10 +154,12 @@ impl Editor {
             effect: fx.effect,
             legacy: (fx.effect == InputEffect::Legacy1176)
                 .then(|| (LegacyEditor::for_input(target.clone()), ParamSnapshot::capture(&LegacyEditor::preview()))),
-            neve: match fx.effect {
-                InputEffect::Legacy1176 => None,
-                effect => plugin_ui::neve::NevePanel::locate(effect == InputEffect::Neve88Legacy),
-            },
+            neve: if fx.effect != InputEffect::Legacy1176 && fx.positions.len() == 5 {
+                plugin_ui::neve::NevePanel::locate(fx.effect == InputEffect::Neve88Legacy)
+            } else { None },
+            strip: if fx.positions.len() > 5 {
+                plugin_ui::neve::NeveStripPanel::locate(fx.effect == InputEffect::Neve88Legacy)
+            } else { None },
             target,
             positions: fx.positions,
             drag: None,
@@ -168,18 +175,25 @@ impl Editor {
             return None;
         }
         if let Action::Tap(ControlId { control: Control::Desktop(name), .. }) = action {
-            let step = self.positions[4];
-            return match &**name {
-                "step-up" if step < self.effect.last_step() => Some((4, step + 1)),
-                "step-down" if step > 0 => Some((4, step - 1)),
+            let (direction, param) = name.split_once(' ')?;
+            let k = param.parse::<usize>().ok()?;
+            let step = *self.positions.get(k)?;
+            let last = self.effect.maximum(k);
+            return match direction {
+                "step-up" if last < 32768 && step < last => Some((k, step + 1)),
+                "step-down" if last < 32768 && step > 0 => Some((k, step - 1)),
                 _ => None,
             };
         }
-        if let Action::Tap(ControlId { control: Control::PluginStep(4, step @ 0..=4), .. }) = action {
-            return (u32::from(*step) <= self.effect.last_step()).then_some((4, u32::from(*step)));
+        if let Action::Tap(ControlId { control: Control::PluginStep(k, step), .. }) = action {
+            let (k, step) = (*k as usize, u32::from(*step));
+            let current = *self.positions.get(k)?;
+            let last = self.effect.maximum(k);
+            return (last < 32768 && step <= last && step != current).then_some((k, step));
         }
-        let Control::PluginParam(k @ 0..=3) = action.id().control else { return None };
+        let Control::PluginParam(k) = action.id().control else { return None };
         let k = k as usize;
+        if k >= self.positions.len() || self.effect.maximum(k) != 32768 { return None; }
         match action {
             Action::GestureBegin(_) => self.drag = Some((k, self.positions[k])),
             Action::Reset(_, value) if self.drag.is_none() && value.is_finite() => {
@@ -210,7 +224,7 @@ impl Editor {
         if now.duration_since(self.sample.unwrap().2) < Duration::from_secs(1) { n as f32 / 65536. } else { f32::NAN }
     }
 
-    fn display_positions(&mut self, fx: InputEditor, now: Instant) -> [u32; 5] {
+    fn display_positions(&mut self, fx: InputEditor, now: Instant) -> InputPositions {
         if self.positions != fx.positions || !fx.enabled() {
             self.drag = None;
         }
@@ -232,7 +246,9 @@ impl Editor {
 
     fn draw(&mut self, ui: &mut Ui, area: Rect, fx: InputEditor) {
         let positions = self.display_positions(fx, Instant::now());
-        let (width, height) = self.neve.as_ref().map_or(SIZE, |panel| panel.size());
+        let extended = positions.len() > 5;
+        let (width, height) = if extended { neve::STRIP_SIZE }
+            else { self.neve.as_ref().map_or(SIZE, |panel| panel.size()) };
         let scale = ((area.w - 24.) / width as f32).min((area.h - 84.) / height as f32).clamp(0., 1.);
         let (w, h) = (width as f32 * scale, height as f32 * scale);
         let (cx, cy) = area.center();
@@ -245,21 +261,32 @@ impl Editor {
         ui.fill(body.inset(1., 1., 1., 1.), CARD);
         ui.hit(body, action(&self.target, "input-body"), HitKind::Tap);
         let header = Rect::new(face.x + 12., body.y, w - 55., 34.);
-        label(ui, Rect { w: 72., ..header }, &format!("Input {}", self.input + 1), 15., TEXT, Align::Left);
+        let input = match fx.slot {
+            Some(pos) => format!("Input {}  ·  Slot {}", self.input + 1, pos + 1),
+            None => format!("Input {}", self.input + 1),
+        };
+        let offset = if fx.slot.is_some() { 142. } else { 74. };
+        label(ui, Rect { w: offset, ..header }, &input, 15., TEXT, Align::Left);
         let (mode, tint) =
-            if fx.bypassed { ("Bypassed · Record dry", AMBER) }
+            if fx.bypassed && fx.mode == "REC" && fx.slot.is_some() { ("Bypassed · Strip in REC", AMBER) }
+            else if fx.bypassed { ("Bypassed · Record dry", AMBER) }
             else if fx.mode == "REC" { ("UAD REC · Print FX", RED) }
             else { ("UAD MON · Record dry", GREEN) };
-        label(ui, header.inset(74., 0., 0., 0.), mode, 13., tint, Align::Left);
+        label(ui, header.inset(offset, 0., 0., 0.), mode, 13., tint, Align::Left);
+        if extended {
+            label(ui, header, fx.effect.title(), 16., TEXT, Align::Right);
+        }
         let needle = self.needle(fx, Instant::now());
         let chrome = ui.hits.len();
         if let Some((panel, params)) = &mut self.legacy {
-            for (i, pos) in positions.into_iter().enumerate() {
+            for (i, pos) in positions.iter().copied().enumerate() {
                 params.set(i as u16, pos as f64 / if i == 4 { 4. } else { 32768. });
             }
             panel.build_with_needle(ui, face, params, true, needle);
+        } else if extended {
+            neve::strip(ui, face, &self.target, fx, positions, self.drag.map(|(i, _)| i), self.strip.as_ref());
         } else {
-            neve::draw(ui, face, &self.target, fx, positions, self.drag.map(|(i, _)| i), self.neve.as_ref());
+            neve::draw(ui, face, &self.target, fx, positions[..].try_into().unwrap(), self.drag.map(|(i, _)| i), self.neve.as_ref());
         }
         if fx.bypassed || fx.reason.is_some() {
             ui.hits.truncate(chrome);
@@ -270,7 +297,7 @@ impl Editor {
         ui.hit(close, action(&self.target, "input-dismiss"), HitKind::Tap);
         let hint = if fx.bypassed {
             "Bypassed · Resume on the input strip to edit"
-        } else if fx.pending {
+        } else if fx.pending || self.submitted.is_some() {
             "Waiting for confirmation…"
         } else {
             fx.reason
@@ -292,19 +319,25 @@ pub fn encoder(hit: &Hit) -> Option<Hit> {
     if !belongs(&hit.id) {
         return None;
     }
-    let stride = if hit.id.strip.starts_with("physical-insert/eq/") {
-        InputEffect::Neve88.stride()
-    } else {
-        InputEffect::Legacy1176.stride()
+    let Control::PluginParam(k) = hit.id.control else { return None };
+    let effect = match hit.id.strip.split('/').nth(1)? {
+        "eq" => InputEffect::Neve88,
+        "eq-legacy" => InputEffect::Neve88Legacy,
+        "1176" => InputEffect::Legacy1176,
+        _ => return None,
     };
-    Some(Hit { kind: HitKind::Encoder { value, span, steps: (32768 / stride) as u16 }, ..hit.clone() })
+    let k = k as usize;
+    if k >= effect.count() || effect.maximum(k) != 32768 { return None; }
+    let steps = (32768 / effect.stride(k)) as u16;
+    // Wheel ticks move between grid cells, even from a substituted factory default.
+    let value = (value * f64::from(steps)).round() / f64::from(steps);
+    Some(Hit { kind: HitKind::Encoder { value, span, steps }, ..hit.clone() })
 }
 
 pub fn step_button(hit: &Hit, up: bool) -> Vec<Action> {
-    if !matches!(hit.id.control, Control::PluginStep(4, _)) {
-        return vec![];
-    }
-    vec![Action::Tap(action(&hit.id.strip, if up { "step-up" } else { "step-down" }))]
+    let Control::PluginStep(k, _) = hit.id.control else { return vec![] };
+    let direction = if up { "step-up" } else { "step-down" };
+    vec![Action::Tap(action(&hit.id.strip, &format!("{direction} {k}")))]
 }
 
 #[cfg(test)]
@@ -318,7 +351,8 @@ mod tests {
         effect: InputEffect::Legacy1176,
         bypassed: false,
         generation: 17,
-        positions: [16384, 20480, 16384, 21823, 0],
+        slot: None,
+        positions: InputPositions::new([16384, 20480, 16384, 21823, 0]),
         sample: Some(31),
         needle: Some(49152),
         pending: false,
@@ -326,11 +360,110 @@ mod tests {
         mode: "MON",
     };
 
+    fn extended(effect: InputEffect) -> InputEditor<'static> {
+        let mut positions = match effect {
+            InputEffect::Neve88 => InputPositions::new([0; 39]),
+            InputEffect::Neve88Legacy => InputPositions::new([0; 38]),
+            _ => unreachable!(),
+        };
+        for (k, pos) in positions.iter_mut().enumerate() {
+            *pos = effect.default_position(k);
+        }
+        InputEditor { effect, slot: Some(2), positions, mode: "REC", ..FX }
+    }
+
+    #[test]
+    fn both_extended_strips_offer_every_confirmed_control_and_reset_to_exact_defaults() {
+        let assets = assets();
+        for effect in [InputEffect::Neve88Legacy, InputEffect::Neve88] {
+            let fx = extended(effect);
+            let mut editor = Editor::new(0, fx);
+            editor.strip = None;
+            let mut ui = Ui::new(&assets);
+            editor.draw(&mut ui, Rect::new(0., 0., 960., 508.), fx);
+            assert_eq!(ui.hits.len(), fx.positions.len() + 3);
+            let titles = super::super::tests::labels(&ui);
+            assert!(titles.contains(&"Input 1  ·  Slot 3"));
+            for (i, &v) in fx.positions.iter().enumerate() {
+                let name = effect.catalog()["labels"][i].as_str().unwrap();
+                assert!(titles.contains(&name), "{name}");
+                let hit = ui.hits.iter().find(|h| matches!(h.id.control,
+                    Control::PluginStep(k, _) | Control::PluginParam(k) if k as usize == i)).unwrap();
+                let (x, y) = hit.rect.center();
+                assert!(x > 0. && x < 960. && y > 0. && y < 508.);
+                if effect.maximum(i) == 1 {
+                    let click = Interaction::default().pointer_down(&ui.hits, x, y, false);
+                    assert_eq!(editor.edit(&click[0]), Some((i, 1 - v)));
+                    assert_eq!(editor.edit(&step_button(hit, v == 0)[0]), Some((i, 1 - v)));
+                    assert!(editor.edit(&step_button(hit, v == 1)[0]).is_none());
+                } else {
+                    let sign = if v == 32768 { -1. } else { 1. };
+                    let wheel = crate::input::wheel_actions(&ui.hits, x, y, sign, true, false).unwrap();
+                    let changes = wheel.iter().filter_map(|a| editor.edit(a)).collect::<Vec<_>>();
+                    let stride = effect.stride(i);
+                    let cell = (v + stride / 2) / stride;
+                    let next = if sign < 0. { cell - 1 } else { cell + 1 };
+                    assert_eq!(changes, [(i, next * stride)], "{name}");
+                    editor.positions[i] = next * stride;
+                    let reset = Interaction::default().pointer_down(&ui.hits, x, y, true);
+                    assert_eq!(reset.iter().filter_map(|a| editor.edit(a)).collect::<Vec<_>>(), [(i, v)]);
+                    editor.positions[i] = v;
+                }
+            }
+            let mut locked = Ui::new(&assets);
+            editor.draw(&mut locked, AREA, InputEditor { bypassed: true, ..fx });
+            assert_eq!(locked.hits.len(), 3);
+            assert!(super::super::tests::labels(&locked).contains(&"Bypassed · Strip in REC"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires both locally imported Neve editions"]
+    fn installed_extended_neve_maps_only_the_catalog_and_tracks_visible_controls() {
+        let assets = assets();
+        for effect in [InputEffect::Neve88Legacy, InputEffect::Neve88] {
+            let fx = extended(effect);
+            let mut editor = Editor::new(0, fx);
+            assert!(editor.strip.is_some());
+            let mut ui = Ui::new(&assets);
+            editor.draw(&mut ui, AREA, fx);
+            let mut private = vec![false; effect.count()];
+            for hit in &ui.hits[2..ui.hits.len() - 1] {
+                assert_eq!(hit.id.strip, editor.target);
+                let k = match hit.id.control {
+                    Control::PluginParam(k) | Control::PluginStep(k, _) => k as usize,
+                    _ => panic!("unexpected vendor action"),
+                };
+                if hit.rect.center().0 < 290. {
+                    private[k] = true;
+                }
+            }
+            let missing: Vec<_> = (0..effect.count()).filter(|&k| !private[k]).collect();
+            assert!(missing.is_empty(), "{effect:?}: {missing:?}");
+            let mut keyboard = Keyboard::default();
+            for _ in 0..=effect.count() {
+                keyboard.key(&ui.hits, NamedKey::Tab, false);
+            }
+            assert_eq!(keyboard.key(&ui.hits, NamedKey::Enter, false),
+                       [Action::Tap(ui.hits.last().unwrap().id.clone())]);
+            let old = ui.list.items;
+            let mut changed = fx;
+            changed.positions[12] = 1;
+            changed.positions[15] = 32768;
+            let mut updated = Ui::new(&assets);
+            editor.draw(&mut updated, AREA, changed);
+            let frames = |items: &[Draw]| items.iter().filter_map(|d| {
+                if let Draw::Image { frame: Some(f), .. } = d { Some(f.index) } else { None }
+            }).collect::<Vec<_>>();
+            assert_ne!(frames(&old), frames(&updated.list.items));
+        }
+    }
+
     #[test]
     fn both_88rs_editions_use_the_same_eq_controls_and_keep_print_mode_visible() {
         let assets = assets();
         for (effect, mode) in [(InputEffect::Neve88Legacy, "REC"), (InputEffect::Neve88, "MON")] {
-            let fx = InputEditor { effect, mode, positions: [16384, 16384, 16384, 16384, 0], needle: None, ..FX };
+            let fx = InputEditor { effect, mode, positions: InputPositions::new([16384, 16384, 16384, 16384, 0]), needle: None, ..FX };
             let mut editor = Editor::new(0, fx);
             editor.neve = None; // exercise the fallback even with local artwork installed
             assert!(editor.legacy.is_none());
@@ -416,7 +549,7 @@ mod tests {
     fn swipe_momentum_never_activates_buttons_even_across_receipts() {
         let assets = assets();
         for effect in [InputEffect::Legacy1176, InputEffect::Neve88, InputEffect::Neve88Legacy] {
-            let mut fx = InputEditor { effect, mode: "REC", positions: [16384, 16384, 16384, 16384, 0], ..FX };
+            let mut fx = InputEditor { effect, mode: "REC", positions: InputPositions::new([16384, 16384, 16384, 16384, 0]), ..FX };
             let mut editor = Editor::new(1, fx);
             let mut wheel = crate::input::Wheel::default();
             for (pending, selected) in [(false, 0), (true, 0), (false, 1)] {
@@ -438,7 +571,7 @@ mod tests {
     fn neve_out_retains_focus_while_pending_and_arrows_require_a_fresh_press() {
         use winit::keyboard::{KeyCode, PhysicalKey};
         let assets = assets();
-        let mut fx = InputEditor { effect: InputEffect::Neve88, positions: [16384, 16384, 16384, 16384, 1], ..FX };
+        let mut fx = InputEditor { effect: InputEffect::Neve88, positions: InputPositions::new([16384, 16384, 16384, 16384, 1]), ..FX };
         let mut editor = Editor::new(0, fx);
         let mut ui = Ui::new(&assets);
         editor.draw(&mut ui, AREA, fx);
@@ -488,6 +621,7 @@ mod tests {
             state: InputFxState::Idle,
             unknown: false,
             editor: Some(FX),
+            slots: None, saved: None, incomplete: false,
         };
         slot(&mut ui, Rect::new(200., 420., 190., 27.), "desktop-8", "input-menu-7", 1, &fx);
         assert!(ui.list.items.iter().any(|d| matches!(d,Draw::Text{text,..} if text == "1176LN Legacy")));
@@ -548,7 +682,7 @@ mod tests {
         let assets = assets();
         let mut mouse = Interaction::default();
         for (effect, expected) in [(InputEffect::Legacy1176, 21823), (InputEffect::Neve88, 16384)] {
-            let fx = InputEditor { effect, positions: [16384, 16384, 16384, 0, 0], ..FX };
+            let fx = InputEditor { effect, positions: InputPositions::new([16384, 16384, 16384, 0, 0]), ..FX };
             let mut editor = Editor::new(0, fx);
             let mut ui = Ui::new(&assets);
             editor.draw(&mut ui, AREA, fx);
@@ -569,7 +703,7 @@ mod tests {
         let mut fx = InputEditor {
             effect: InputEffect::Neve88,
             mode: "REC",
-            positions: [16384, 16384, 16384, 16384, 1],
+            positions: InputPositions::new([16384, 16384, 16384, 16384, 1]),
             ..FX
         };
         let mut editor = Editor::new(0, fx);

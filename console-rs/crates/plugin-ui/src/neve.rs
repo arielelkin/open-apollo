@@ -1,5 +1,5 @@
-//! The physical insert and VST3 host expose four band gains and EQ In/Out.
-//! Keep all other 88RS controls on the dimmed backplate, outside the host hit map.
+//! Preserve the five-control host face. An extended physical insert can
+//! separately render the full strip against its confirmed control bank.
 use crate::artwork::{assets, blit, fonts};
 use crate::params::clamp01;
 use crate::spec::ElementKind;
@@ -23,6 +23,80 @@ struct Binding {
     sprite: Arc<ImageData>,
 }
 
+fn strip_spec(lib: &PluginSpecLibrary, legacy: bool) -> Option<Arc<crate::PluginSpec>> {
+    // Host order is LF to HF on both models. The modern spec numbers the
+    // bands in the opposite direction and has an additional input stage.
+    let (effect, width, height) = if legacy { ("UAD Neve 88RS Legacy", 450, 545) } else { ("UAD Neve 88RS", 451, 700) };
+    let mut spec = lib.spec_for_effect(effect)?;
+    if spec.effect_name != effect || (spec.size.w, spec.size.h) != (width as f32, height as f32) {
+        return None;
+    }
+    // Some modern specs put optional Input Select animation strips over
+    // static images of the same buttons. Only the static images are used.
+    if !legacy {
+        let images: Vec<_> = spec.elements.iter().filter(|e| e.kind == ElementKind::Image).map(|e| e.rect()).collect();
+        Arc::make_mut(&mut spec)
+            .elements
+            .retain(|e| !(e.kind == ElementKind::Switch && e.param == Some(0) && images.contains(&e.rect())));
+    }
+    if !lib.availability(&spec).is_ready() {
+        return None;
+    }
+    Some(spec)
+}
+
+/// The full insert draws live frames into the Console image cache. Avoid
+/// flattening or decoding a second copy of the five-control host image.
+pub struct NeveStripPanel {
+    panel: PluginPanel,
+    library: PluginSpecLibrary,
+}
+
+impl NeveStripPanel {
+    pub fn locate(legacy: bool) -> Option<Self> {
+        let library = PluginSpecLibrary::locate()?;
+        let spec = strip_spec(&library, legacy)?;
+        let panel = PluginPanel::new(spec, &library, "88rs");
+        Some(Self { panel, library })
+    }
+
+    /// Draw only from a complete, locally installed specification. Map
+    /// visible controls to indices in the caller's allowlist and discard
+    /// every raw panel hit, including power and the modern preamp section.
+    pub fn build(&self, ui: &mut Ui, area: Rect, values: &[(u16, f64)]) -> Option<Vec<(Rect, usize)>> {
+        let mut params = MockParams::from_spec(&self.panel.spec);
+        for &(ordinal, value) in values {
+            self.panel.spec.parameter(ordinal)?;
+            params.set(ordinal, value);
+        }
+        self.library.attach(&ui.assets.images);
+        let (w, h) = self.panel.size();
+        let scale = (area.w / w).min(area.h / h);
+        let start = ui.hits.len();
+        self.panel.build(ui, area.centered(w * scale, h * scale), &params);
+        let mut regions = Vec::new();
+        for hit in ui.hits.split_off(start) {
+            let ordinal = match hit.id.control {
+                Control::PluginParam(k) => Some(k),
+                Control::PluginElement(i) => self
+                    .panel
+                    .spec
+                    .elements
+                    .get(i as usize)
+                    .filter(|e| e.kind == ElementKind::Switch)
+                    .and_then(|e| e.param),
+                _ => None,
+            };
+            if let Some(i) = values.iter().position(|&(k, _)| Some(k) == ordinal) {
+                regions.push((hit.rect, i));
+            } else {
+                ui.fill(hit.rect, houston::Rgba::rgb8(7, 14, 20).with_alpha(0.55));
+            }
+        }
+        Some(regions)
+    }
+}
+
 pub struct NevePanel {
     panel: PluginPanel,
     bindings: [Binding; 5],
@@ -36,29 +110,9 @@ impl NevePanel {
 
     /// Load from an explicit library, with the same checks as installation discovery.
     pub fn load(lib: &PluginSpecLibrary, legacy: bool) -> Option<Self> {
-        // Host order is LF to HF on both models. The modern spec numbers the
-        // bands in the opposite direction and has an additional input stage.
-        let (effect, ordinals, width, height) = if legacy {
-            ("UAD Neve 88RS Legacy", [16, 20, 23, 26, 15], 450, 545)
-        } else {
-            ("UAD Neve 88RS", [37, 34, 31, 27, 26], 451, 700)
-        };
-        let mut spec = lib.spec_for_effect(effect)?;
-        if spec.effect_name != effect || (spec.size.w, spec.size.h) != (width as f32, height as f32) {
-            return None;
-        }
-        // Some modern specs put optional Input Select animation strips over
-        // static images of the same buttons. Only the static images are used.
-        if !legacy {
-            let images: Vec<_> =
-                spec.elements.iter().filter(|e| e.kind == ElementKind::Image).map(|e| e.rect()).collect();
-            Arc::make_mut(&mut spec)
-                .elements
-                .retain(|e| !(e.kind == ElementKind::Switch && e.param == Some(0) && images.contains(&e.rect())));
-        }
-        if !lib.availability(&spec).is_ready() {
-            return None;
-        }
+        let spec = strip_spec(lib, legacy)?;
+        let (width, height) = (spec.size.w as u32, spec.size.h as u32);
+        let ordinals = if legacy { [16, 20, 23, 26, 15] } else { [37, 34, 31, 27, 26] };
         let assets = assets(lib);
         let image = |name: &str| assets.images.get(&lib.sprite_key(name)?);
         let background = image(spec.background.as_ref()?)?;

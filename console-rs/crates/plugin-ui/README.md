@@ -42,11 +42,13 @@ It reuses the spec panel's draw list and hit regions. The extra ALL button selec
 ratio. The VST3 and physical insert views display Meter at GR and Power at On. The mixer
 editor shows the actual settings and uses the rows below the panel to edit them.
 
-The [88RS insert editor](src/neve.rs) highlights the four gain dials and EQ switch. Dimmed
-controls show static artwork and accept no input. The readouts give gain knob positions
-as percentages. The host order is LF, LMF, HMF, HF and EQ In/Out for both editions.
-The two specs have different parameter ordinals. The modern spec can use its static
-input selector images without the optional animation strips.
+The [88RS insert editor](src/neve.rs) keeps the first five host controls in the same
+order for both editions, LF, LMF, HMF, HF and EQ In/Out. The five-control view dims
+the remaining artwork. When a physical insert reports a complete extended bank,
+Console draws the strip alongside named controls. Both views use the same positions
+and [catalog](../../../vst3/classics.json) mapping for that edition. Only parameters
+in the bank accept edits. The modern spec can use its static input selector images
+without the optional animation strips.
 
 Keep all rendering, resource loading and meter polling off the audio thread. To import the
 artwork from your own installation and check these panels without opening a window, run
@@ -55,6 +57,7 @@ artwork from your own installation and check these panels without opening a wind
 oa-assets plugins --from "$UA_ROOT" --spec ua_1176ln_legacy --spec neve_88rs --spec neve_88rs_legacy --verify
 cargo test -p plugin-ui --test legacy --test neve installed_ -- --ignored
 cargo test -p legacy-panel-ffi installed_neve -- --ignored
+cargo test -p uaconsole --bin uaconsole installed_extended_neve -- --ignored
 ```
 
 | module | what |

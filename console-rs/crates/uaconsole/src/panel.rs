@@ -170,8 +170,11 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     // Reserve the same rows across strips, even when a switch is absent.
     // Register the source before gain to preserve the keyboard tab order.
     let inserts = mixer.desktop().filter(|s| s.has_input_fx());
-    let (step, height) = if inserts.is_some() { (27.0, 23.0) } else { (32.0, 27.0) };
-    let row = |j| Rect::new(x, 277.0 + step * j as f32, w, height);
+    let effects = inserts.and_then(|s| s.input_fx(index));
+    let chain = effects.as_ref().is_some_and(|fx| fx.slots.is_some());
+    let (start, step, height) = if chain { (239., 26., 23.) }
+        else if inserts.is_some() { (277., 27., 23.) } else { (277., 32., 27.) };
+    let row = |j| Rect::new(x, start + step * j as f32, w, height);
     if strip.preamp.as_ref().is_some_and(|p| p.has_hi_z) || mixer.panel_reports(&strip.io_type_path()) {
         let selector = row(0);
         let mic_line = strip.preamp.is_some() && ["Mic", "Line"].into_iter()
@@ -193,17 +196,18 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     }
     if let Some(p) = strip.preamp.as_ref().filter(|p| mixer.panel_reports(&p.gain_db())) {
         let gain = mixer.panel_number(&p.gain_db());
-        knob::draw(ui, mixer, PanelControl::Gain(index), Rect::new(x + 33.0, 120.0, 112.0, 112.0), gain, focus);
+        let dial = if chain { Rect::new(x + 47., 112., 84., 84.) } else { Rect::new(x + 33., 120., 112., 112.) };
+        knob::draw(ui, mixer, PanelControl::Gain(index), dial, gain, focus);
     } else {
         label(ui, Rect::new(x, 155.0, w, 34.0), &strip.name, 17.0, TEXT, Align::Center);
     }
     let meter_ui = bars.unwrap_or(ui);
     for (i, path) in strip.meters.iter().enumerate() {
         let (y, h) = if strip.is_stereo() { (234.0 + 21.0 * i as f32, 19.0) } else { (239.0, 24.0) };
+        let y = if chain { y - 37. } else { y };
         meter(meter_ui, Rect::new(x, y, w, h), meters.read(mixer, path));
     }
-    // Make room for the insert selector without reducing the size of the
-    // slot or moving the gain and meter. Other panels retain their layout.
+    // Compact the input switches only for owners offering inserts.
     let compact = inserts.is_some();
     let phantom = if compact { Rect { w: 42., ..row(1) } } else { row(1) };
     let link = if compact { Rect { x: x + 46., w: 80., ..row(1) } } else { Rect { w: 92., ..row(2) } };
@@ -231,16 +235,21 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         }
     }
     let (monitor_row, mute_row) = if let Some(session) = inserts {
-        if let Some(fx) = session.input_fx(index) {
-            inserts::slot(ui, Rect::new(x, 387.0, w, 27.0), &session.id(), &session.input_menu_id(), index, &fx);
+        if let Some(fx) = effects {
+            let slot = if chain { Rect::new(x, 344., w, 24.) } else { Rect::new(x, 387., w, 27.) };
+            inserts::slot(ui, slot, &session.id(), &session.input_menu_id(), index, &fx);
         }
-        (Rect::new(x, 421.0, w, 25.0), Rect::new(x, 451.0, w, 25.0))
+        if chain {
+            (Rect::new(x, 453., 102., 23.), Rect::new(x + 106., 453., 72., 23.))
+        } else {
+            (Rect::new(x, 421., w, 25.), Rect::new(x, 451., w, 25.))
+        }
     } else {
         (Rect::new(x, 406.0, w, 32.0), Rect::new(x, 444.0, w, 32.0))
     };
     if !mixer.panel_reports(&format!("{}/DirectMonitor", strip.base)) { return; }
     if let Some((monitor, muted)) = mixer.panel_input_mix(index) {
-        switch(ui, monitor_row, "Input monitoring", Some(monitor), GREEN,
+        switch(ui, monitor_row, if chain { "Monitor" } else { "Input monitoring" }, Some(monitor), GREEN,
                Button::new(mixer, PanelControl::InputMonitoring(index)));
         mute_button(ui, mute_row, 0.0, Some(muted),
                     Button::new(mixer, PanelControl::InputMute(index)));
@@ -248,7 +257,8 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     }
     let active = mixer.panel_input_monitor(index);
     let id = mixer.panel_input_action(index);
-    switch(ui, Rect::new(x, 422.0, w, 42.0), "Input monitoring", active, GREEN,
+    let row = if chain { Rect { w, ..monitor_row } } else { Rect::new(x, 422., w, 42.) };
+    switch(ui, row, "Input monitoring", active, GREEN,
            Button { available: id.is_some() || mixer.panel_was_enabled(PanelControl::Direct(index)), id });
 }
 
