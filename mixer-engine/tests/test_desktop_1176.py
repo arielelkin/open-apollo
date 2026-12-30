@@ -196,11 +196,24 @@ def test_lost_transport_during_first_read_never_admits_controls(rig):
 
 def test_readback_failure_consumes_start(rig):
     rig.driver.service.return_value = (2,)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="^Virtual 1 startup readback differs before START at row 0 offset 7$"):
         rig.host.start()
     with pytest.raises(RuntimeError):
         rig.host.start()
     rig.driver.start.assert_not_called()
+
+
+@pytest.mark.parametrize("reply", [(1, 1, 42, 43), (1, 1)])
+def test_post_start_failure_reports_first_differing_word(rig, reply):
+    rig.host._calls[4] = ["read", 6, 153, [1, 1, 1, 1]]
+    rig.driver.service.side_effect = [(1,), (), reply]
+    with pytest.raises(RuntimeError, match="^Virtual 1 startup readback differs after START at row 6 offset 155$"):
+        rig.host.start()
+    rig.driver.start.assert_called_once()
+    assert rig.driver.service.call_count == 3
+    with pytest.raises(RuntimeError):
+        rig.host.live(object())
+    rig.controls.verify.assert_not_called()
 
 
 def test_refuse_changed_data(rig, tmp_path):

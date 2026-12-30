@@ -165,15 +165,22 @@ class Host:
         if (instance.dsp, instance.epoch) != (1, 2):
             raise RuntimeError("unexpected Virtual 1 instance identity")
         self._instance = instance
+        phase = "before START"
         for action, *args in steps:
             if action == "read":
                 row, start, words = args
-                if self.service_instance(instance, read=(row, start, len(words))) != tuple(words):
-                    raise RuntimeError("Virtual 1 startup readback differs")
+                actual = self.service_instance(instance, read=(row, start, len(words)))
+                if actual != tuple(words):
+                    # Report only the location, never private coefficients.
+                    index = next((i for i, (a, b) in enumerate(zip(actual, words)) if a != b),
+                                 min(len(actual), len(words)))
+                    raise RuntimeError(f"Virtual 1 startup readback differs {phase} "
+                                       f"at row {row} offset {start + index}")
             elif action == "start":
                 self._caps(1, 268)
                 self._driver.start(instance)
                 self._caps(1, 12)
+                phase = "after START"
             elif action == "write":
                 self._caps(1, 12)
                 self.service_instance(instance, writes=args[0])
