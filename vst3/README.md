@@ -1,7 +1,7 @@
 # Open Apollo 1176LN for Linux
 
-Insert **Open Apollo 1176LN** on one mono track. The licensed 1176LN Legacy
-runs on the Twin MkII DUO via Virtual 1. The plug-in contains no compressor
+Insert **Open Apollo 1176LN** on a mono track. The licensed 1176LN Legacy
+runs on a Virtual channel of the Twin MkII DUO. The plug-in contains no compressor
 or vendor binaries. The [optional desktop owner](../driver/twin-service/README.md#optional-1176-for-daws)
 starts with Console and shares one pair of PCMs with normal desktop audio.
 The [isolated owner](#supervised-hardware-protocol) is for development.
@@ -12,9 +12,7 @@ the latency-compensated source.
 
 The [live desktop option](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session)
 loads an authorized effect when the DAW starts processing it. It keeps
-the same stereo playback, dry inputs and Console session. This path has
-been exercised with simulated audio and DSP replies. The measurements
-below cover the fixed 1176LN configuration.
+the same stereo playback, dry inputs and Console session.
 
 Console enables **DAW plug-ins** by default and respects a saved Off
 setting. Enabling this mode reserves the virtual routes at startup and
@@ -41,10 +39,25 @@ and Rev E remains offline only. A DSP fault or an isolation failure
 disables both lanes. The service can keep ordinary stereo audio running
 when the placement and hardware state are still known.
 
-In an isolated Ardour 8.4 session with simulated DSP and PCM, two tracks
-ran two LA-2A Gray instances, a Gray plus an 1176LN and two 1176LNs.
-The mixed pair reopened with its edited settings. Real-time capacity,
-channel isolation and switching while audio runs still need Twin testing.
+**For a clean edit, stop the transport before inserting or deleting an effect.**
+Use the plug-in's **Bypass** to compare wet and dry during playback.
+Ardour 8.4 recorded 96 ms of silence on the edited track when the insert
+was deleted during playback. Its dry source then resumed at the correct
+sample. The other track showed no interruption in the 5 ms windows
+measured across both removals. The same edited-track gap appeared
+with a simulated DSP.
+
+On a Twin MkII DUO at 48 kHz, Ardour ran two licensed 1176LN Legacy
+instances. Each Output edit changed only its own return by about −7.5 dB.
+After removing the first during playback, we inserted LA-2A Gray between
+passes while the second 1176 stayed loaded. Gray's Gain edit changed its
+return by about −3.4 dB. Removing the second 1176 during playback left Gray
+playing. All four recorded onsets aligned with the sources after delay
+compensation. The same desktop streams ran throughout. These measurements
+use internal mono tracks. They do not establish gapless replacement on an
+edited track, sustained load limits or continuity at the analog outputs.
+Two Grays together and recall of the mixed pair have only been exercised
+with a simulated DSP.
 
 For a real-time export wait for **DSP connected** and **Synced**, and
 keep both throughout the pass. A waiting instance can print dry audio.
@@ -53,8 +66,8 @@ After that, an interruption loses the wet contribution, which can mean
 silence at 100% Mix. Stop the export if the connection changes.
 The plug-in's Bypass always delays the original by the same amount.
 
-**Validation.** In Ardour 8.4 on a Twin MkII DUO at 48 kHz, the combined
-desktop profile recorded a dry mono vocal while Console was open. Inserting
+**Earlier fixed-profile validation.** In Ardour 8.4 on a Twin MkII DUO at
+48 kHz, the desktop recorded a dry mono vocal with Console open. Inserting
 the authorized 1176LN Legacy on that track allowed live edits and playback
 through headphones. Bypass aligned with the dry take to the sample. With
 levels matched, the RMS difference between two vocal phrases fell from
@@ -71,13 +84,13 @@ source at zero sample offset. Fast export lost the wet signal.
 
 ## Record, compress and export in Ardour
 
-1. With the Twin off, open Console. **1176 for DAWs** starts enabled
-   with the [matching desktop install](../driver/twin-service/README.md#optional-1176-for-daws)
-   unless you previously switched it off.
+1. With the Twin off, open Console. Check that **DAW plug-ins** on a live
+   installation or **1176 for DAWs** on the [fixed 1176 installation](../driver/twin-service/README.md#optional-1176-for-daws)
+   is on. If Console lists fixed titles, select **1176LN Legacy**.
    The next cold start needs the internal clock already at 48 kHz, MON
    muted at minimum, HP at minimum, phantom and alternate outputs off.
-   Keep speakers off until the mixer and routes are ready. The Console
-   header should show **1176**.
+   Keep speakers off until the mixer and routes are ready. Check the
+   Console header for the sample rate and DAW status.
 2. Select the Apollo input and output in the OS. Start Ardour normally
    with JACK on PipeWire, a 48 kHz session and a 512-frame buffer.
    Feed a mono audio track from Apollo capture 1, select MIC on input 1
@@ -105,14 +118,14 @@ source at zero sample offset. Fast export lost the wet signal.
    Alternatively, [print to a second audio track](#print-a-processed-copy)
    in real time, then export that recording.
 5. Close the Ardour session first. Switch any powered speakers off before
-   quitting Console. To recover the ordinary desktop profile, turn
-   **1176 for DAWs** off while disconnected before the next cold start.
+   quitting Console. For direct input monitoring on the next connection,
+   switch the DAW option off or select **Tracking only** while disconnected.
 
 This is a playback insert with 256 ms of compensated delay. Direct input
 monitoring is disabled in this profile. Use the ordinary desktop profile
 for direct tracking. Keep Console open while the project uses the effect.
-If Console shows **1176 stopped**, stereo can continue but the insert
-owner is gone. Stop the export, save and close the project, switch any
+If Console shows the DAW service as stopped or unavailable, stereo can
+continue without DSP inserts. Stop the export, save and close the project, switch any
 speakers off and quit Console. After clean shutdown, start a fresh cold
 session before reopening the project. A single plug-in interruption with
 the owner still available only requires reopening the project.
@@ -416,10 +429,10 @@ scroll over it. Shift makes finer changes where the control allows them.
 Ctrl-click restores the factory setting. **UA PANEL** is exclusive to the
 1176LN Legacy.
 
-The 1176LN Legacy is the only title with a physically verified
-live Twin desktop session. The additional desktop profiles await hardware
-qualification. Rev E is available for offline rehearsal only, with strict
-nine-word control readback. A prior x4 startup readback failure remains
+The live Twin desktop has run 1176LN Legacy and LA-2A Gray on hardware.
+Other titles await desktop qualification. Rev E is available for offline
+rehearsal only, with strict nine-word control readback. A prior x4
+startup readback failure remains
 unresolved, so the Twin service excludes this title. The Pultec EQP-1A
 Legacy desktop path has passed offline tests only. Its wet return and EQ
 response on Virtual 1 remain unverified on hardware.
@@ -436,8 +449,9 @@ response on Virtual 1 remain unverified on hardware.
 | `eqp` | Pultec EQP-1A Legacy | LF Boost and HF Boost at 33 positions each, with Low Freq at 20, 30, 60 or 100 Hz |
 
 These classes share Send, Return, Mix and aligned Bypass. They have no
-gain-reduction meter. One selected title can own Virtual 1 per cold
-connection. Each VST3 looks for its own
+gain-reduction meter. The fixed profile selects one title per cold
+connection. The [live profile](#change-effects-with-the-daw-open) allocates
+up to two mono instances on demand. Each VST3 looks for its own
 `$XDG_RUNTIME_DIR/open-apollo/<key>.active` when activated. Titles with
 a shared board licence still require their own matching owner and profile.
 

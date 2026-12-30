@@ -256,10 +256,9 @@ uncertain DSP write is terminal and must never be repeated.
 
 ### Change the DAW insert during one desktop session
 
-This **opt-in, offline-tested** mode targets the Twin MkII DUO at native
-48 kHz. It keeps both dry inputs and stereo playback on the same duplex
-transport. By default one effect uses the mono Virtual 1 lane. Continuous
-audio during changes still requires supervised hardware validation.
+This opt-in mode targets the Twin MkII DUO at native 48 kHz. It keeps both
+dry inputs and stereo playback on the same duplex transport. By default
+one effect uses the mono Virtual 1 lane.
 
 Build `oa-live-desktop` alongside the existing VST3 and helper targets in
 the same configuration. Add `--live-inserts` to the service installation
@@ -279,7 +278,19 @@ with its own control socket. It excludes BX 20. Both instances can use
 the same licensed title. The second instance still requires fresh
 authorization. Shared effect modules upload once and release on the last
 reference. A zero-release retirement still requires a confirmed fence.
-Dual routing, DSP load and switch behavior need hardware validation.
+
+In the [two-track Ardour check](../../vst3/README.md#change-effects-with-the-daw-open)
+on one Twin MkII DUO, the board admitted three instances across two
+passes on one transport. Both 1176LN Legacy instances shared modules.
+After the first retired, LA-2A Gray took its place. The three retirements
+freed 0, 2 and 10 modules respectively. After the last retirement, with
+both streams still running, the DSP memory pools and resident modules
+matched the snapshot taken before the first insert. DSP 1 load
+samples were 8.97% with the four strips alone, 16.72% with both 1176s
+and 28.14% with Gray and an 1176. These samples describe this run only.
+The other track showed no gap in the 5 ms windows measured across the
+two removals during playback. Stop transport before editing the chain
+to avoid a gap on the edited track.
 
 Console requests `prepare-live`. The service opens one private raw
 descriptor before PCM starts and passes a lifecycle socket to the audio
