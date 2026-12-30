@@ -438,3 +438,120 @@ def test_create_refusal_only_after_proven_four_lane_rollback(rig, tmp_path, monk
     rig.driver.destroy.assert_not_called()
     with pytest.raises(RuntimeError):
         host.start()
+
+
+@pytest.mark.parametrize("case", ["clean", "other profile", "service", "stale", "permission", "invalid",
+                                  "lost", "published", "changed count", "peer", "destroy", "bad retirement"])
+def test_only_confirmed_bx20st_start_busy_can_cancel(rig, monkeypatch, case):
+    import errno
+
+    key = "eqpst" if case == "other profile" else "bx20st"
+    profile = d.paired_profile(key)
+    recipe = dict(resources=["00"*32]*5 + ["ab"*32], input_pair=[26, 27], commands=[], private_rows=[])
+    calls = [["create", recipe], ["read", 0, 7, [1]], ["start"], ["write", [2]]]
+    monkeypatch.setattr(profile, "startup", lambda pair, data: calls)
+    monkeypatch.setattr(profile, "load_table", Mock())
+    bundle = d.Bundle(b"", b"", b"", {"ab"*32: b"M"}, key)
+    peers = (1, 1)
+    host = d.Host(42, bundle, streaming=True, capacity=4, lane=2, peers=lambda: peers)
+    rig.words[host.render_id - d.plugin_license.BOARD_BASE] = 0x81000000
+    rig.instances, rig.ops = 1, 15
+    instance = NativeInstance(7, 1, 2)
+
+    def create(**kwargs):
+        rig.instances, rig.ops = 2, 12
+        return instance
+
+    def service(*args, **kwargs):
+        rig.ops = 268
+        if case == "service":
+            raise OSError(errno.EBUSY, case)
+        return (1,)
+
+    def start(current):
+        nonlocal peers
+        assert current is instance
+        if case == "peer":
+            peers = (1, 2)
+        if case == "published":
+            rig.ops = 15  # One mono peer plus this started pair leaves a free lane.
+        if case == "changed count":
+            rig.instances = 1
+        errors = {"stale": errno.ESTALE, "permission": errno.EPERM, "invalid": errno.EINVAL, "lost": errno.ENOENT}
+        raise OSError(errors.get(case, errno.EBUSY), case)
+
+    def destroy(current):
+        assert current is instance
+        if case == "destroy":
+            raise OSError(errno.EBUSY, case)
+        rig.instances, rig.ops = 1, 3 if case == "bad retirement" else 15
+
+    rig.driver.create.side_effect = create
+    rig.driver.service.side_effect = service
+    rig.driver.start.side_effect = start
+    rig.driver.destroy.side_effect = destroy
+    if case == "clean":
+        assert host.start() is False and host.canceled
+        assert (host.handle, host.queries, host.inserts, host.tx) == (7, 2, 1, 5)
+    else:
+        expected = RuntimeError if case in ("published", "changed count", "peer", "bad retirement") else OSError
+        with pytest.raises(expected):
+            host.start()
+        assert not host.canceled and not host.inserts
+    for operation in (host.start, host.destroy, host.service):
+        with pytest.raises(RuntimeError):
+            operation()
+    assert not (host.bound or host.edits or host.polls)
+    assert rig.driver.service.call_count == 1
+    assert rig.driver.start.call_count == int(case != "service")
+    assert rig.driver.destroy.call_count == int(case in ("clean", "destroy", "bad retirement"))
+
+
+@pytest.mark.parametrize("error", ["EBUSY", "ESTALE"])
+def test_staged_pair_real_driver_refusal_without_peers(rig, monkeypatch, error):
+    import errno
+    from plugin_driver import INSTANCE, PLUGIN_INSTANCE, PluginDriver
+
+    profile = d.paired_profile("bx20st")
+    recipe = dict(render_id=2181, dsp=1, stage=True, chain=True, input_pair=[24, 25],
+                  resources=["00"*32]*5 + ["ab"*32], private_rows=[[1, 16, 0, 0]],
+                  commands=[0x140004, 0, 0, 42])
+    calls = [["create", recipe], ["read", 0, 7, [0]], ["start"]]
+    monkeypatch.setattr(profile, "startup", lambda pair, data: calls)
+    monkeypatch.setattr(profile, "load_table", Mock())
+    rig.words[2181 - d.plugin_license.BOARD_BASE] = 0x81000000
+    requests = []
+
+    def ioctl(fd, request, buf, mutate):
+        assert fd == 42 and request == PLUGIN_INSTANCE and mutate
+        fields = list(INSTANCE.unpack(buf))
+        op = fields[1]
+        requests.append((op, fields[3], fields[10]))
+        if op == 1:
+            fields[3], fields[5], fields[10] = 37, 1, 2
+            INSTANCE.pack_into(buf, 0, *fields)
+            rig.instances, rig.ops = 1, 12
+        elif op == 3:
+            assert fields[17] == 1  # The zero-initialized read buffer matches the recipe.
+            rig.ops = 268
+        elif op == 8:
+            raise OSError(getattr(errno, error), error)
+        else:
+            assert fields == [INSTANCE.size, 2, 0, 37] + [0] * 15
+            rig.instances, rig.ops = 0, 3
+        return 0
+
+    monkeypatch.setattr(d, "PluginDriver", lambda fd: PluginDriver(fd, ioctl=ioctl))
+    bundle = d.Bundle(b"", b"", b"", {"ab"*32: b"M"}, "bx20st")
+    host = d.Host(42, bundle, streaming=True, capacity=4, lane=0, peers=lambda: (0, 0))
+    expected = [(1, 0, 0), (3, 37, 2), (8, 37, 2)]
+    if error == "EBUSY":
+        assert host.start() is False and host.canceled
+        expected.append((2, 37, 0))
+        assert (rig.instances, rig.ops) == (0, 3)
+    else:
+        with pytest.raises(OSError) as exc:
+            host.start()
+        assert exc.value.errno == errno.ESTALE
+        assert not host.canceled
+    assert requests == expected

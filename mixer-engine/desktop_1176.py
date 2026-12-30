@@ -111,6 +111,7 @@ class Host:
         self.streaming = streaming
         self.handle = None
         self.quota = False
+        self.canceled = False
         self._thread = threading.current_thread()
         self.fd = fd
         self._driver = PluginDriver(fd)
@@ -167,7 +168,8 @@ class Host:
     def _occupancy(self, present, *, staged=None, stopped=False):
         # The owner serializes all calls. A surviving generation can change
         # while this one is bound, so count peers at each transition.
-        count, occupied = self.peers() if self.peers is not None else (0, 0)
+        peers = self.peers() if self.peers is not None else (0, 0)
+        count, occupied = peers
         if present:
             count += 1
             occupied += 2 if self.paired else 1
@@ -180,6 +182,7 @@ class Host:
         else:
             operations = 15 if occupied < self.capacity else 12
         self._caps(count, operations)
+        return peers
 
     def authorize(self):
         """Check a fresh board answer. Allow the owner to inspect idle state before CREATE."""
@@ -248,8 +251,25 @@ class Host:
                     raise RuntimeError(f"Virtual {self.lane + 1} startup readback differs {phase} "
                                        f"at row {row} offset {start + index}")
             elif action == "start":
-                self._occupancy(True, staged=268)
-                self._driver.start(instance)
+                peers = self._occupancy(True, staged=268)
+                try:
+                    self._driver.start(instance)
+                except OSError as error:
+                    if (error.errno != errno.EBUSY or self.key != "bx20st"
+                            or not self.streaming or self.capacity != 4):
+                        raise
+                    # START is advertised only for the single confirmed,
+                    # unrouted stage. Retire that exact owner-held instance.
+                    if self._occupancy(True, staged=268) != peers:
+                        raise RuntimeError("changed peers before staged retirement")
+                    self._driver.destroy(instance)
+                    if self._occupancy(False) != peers:
+                        raise RuntimeError("changed peers after staged retirement")
+                    self.tx -= 1  # No START. The owner accounts for shared releases.
+                    self.inserts = 1
+                    self.canceled = True
+                    self._phase = "destroyed"
+                    return False
                 self._occupancy(True)
                 phase = "after START"
             elif action == "write":

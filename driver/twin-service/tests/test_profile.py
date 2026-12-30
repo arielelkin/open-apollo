@@ -450,6 +450,19 @@ elapsed_hrtimer_play 3
         granted = host.replace("transactions 0,", "transactions 2,", 1)
         granted = granted.replace("0 board queries", "2 board queries").replace("0 admitted", "1 admitted")
         validation.state(clock, dsp, granted, True, insert=rolled)
+        # A canceled stage has the same authorization but also a completed
+        # placement and retirement, with no route or control transactions.
+        stage = quota._replace(quota=False, canceled=True, handle=1, inserts=1,
+                               charge=validation.Charge(2181, 7, 14, 12, 28))
+        canceled = counts._replace(previous=(stage,), events=((1, True), (1, False)))
+        retired = granted.replace("transactions 11, uploads 5 (replies ok 5", "transactions 23, uploads 12 (replies ok 12")
+        retired = retired.replace("zero-fills 44, memspecs 6, writes 12, stops 0, releases 0",
+                                  "zero-fills 58, memspecs 7, writes 40, stops 0, releases 7")
+        validation.state(clock, dsp, retired, True, insert=canceled)
+        for bad in (granted, retired.replace("1 admitted", "0 admitted"),
+                    retired.replace("transactions 23,", "transactions 24,")):
+            with self.assertRaises(RuntimeError):
+                validation.state(clock, dsp, bad, True, insert=canceled)
         for bad in (host, granted.replace("1 admitted", "0 admitted"),
                     granted.replace("transactions 11,", "transactions 12,")):
             with self.assertRaises(RuntimeError):

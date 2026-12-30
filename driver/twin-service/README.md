@@ -344,6 +344,13 @@ cannot verify a prior route change. Keep the affected DSP quarantined
 after an uncertain write. A refused, unpublished START still owns its
 staged resources until verified retirement.
 
+On the four-channel profile, if the stereo BX 20 START returns `EBUSY`,
+the owner checks that the same pair is still staged and that its peers
+are unchanged. Only then can it retire the pair once, confirm the
+remaining occupancy and report the insert as denied. It never retries
+START. This local cancellation has been tested with simulated failures
+only. Any uncertain outcome still stops live use.
+
 For **paired Pultec EQP-1A Legacy**, use
 `--live-inserts --live-lanes 4 --classic eqpst="$WORK/eqpst"`.
 The installer and service additionally require `mkii_eqpst=1` for this

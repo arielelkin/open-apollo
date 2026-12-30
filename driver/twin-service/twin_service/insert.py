@@ -341,7 +341,7 @@ class LiveInsertLease(InsertLease):
             return validation.Insert(queries=item.queries, sequence=slot.sequence, key=slot.host.key,
                                      lane=slot.index, quota=True)
         return item._replace(sequence=slot.sequence, key=slot.host.key, lane=slot.index,
-                             shared_uploads=slot.shared_uploads,
+                             canceled=slot.host.canceled is True, shared_uploads=slot.shared_uploads,
                              shared_releases=self.shared(slot) if item.inserts else 0)
 
     def activate(self):
@@ -392,6 +392,9 @@ class LiveInsertLease(InsertLease):
 
     def archive(self, slot):
         receipt = self.snapshot(slot)
+        if receipt.canceled:
+            receipt.check_cancellation(self.lanes)
+            self.events.append((slot.sequence, True))
         self.history.append(receipt)
         if self.lanes > 1 and receipt.inserts:
             self.events.append((slot.sequence, False))
@@ -399,7 +402,8 @@ class LiveInsertLease(InsertLease):
         print(f"Virtual {slot.index + 1} seq={receipt.sequence} key={receipt.key} handle={receipt.handle} "
               f"queries={receipt.queries} bound={receipt.bound} destroyed={receipt.inserts} "
               f"tx={usage.transactions - receipt.shared_uploads if usage else 0} "
-              f"releases={usage.modules - receipt.shared_releases if usage else 0}", file=sys.stderr)
+              f"releases={usage.modules - receipt.shared_releases if usage else 0}"
+              + (" canceled=True" if receipt.canceled else ""), file=sys.stderr)
         slot.host.invalidate()
         slot.host = None
         slot.modules = frozenset()
@@ -460,8 +464,9 @@ class LiveInsertLease(InsertLease):
             self.archive(slot)  # The successful board query still counts.
             return False
         if not placed:
-            need(self.lanes == 4 and host.quota is True and host.queries == 2 and host.handle is None
-                 and not host.inserts and not host.bound, "unconfirmed placement failure")
+            need((host.canceled is True and host.quota is False)
+                 or (self.lanes == 4 and host.quota is True and host.queries == 2 and host.handle is None
+                     and not host.inserts and not host.bound), "unconfirmed placement failure")
             self.archive(slot)
             return False
         if self.lanes > 1:

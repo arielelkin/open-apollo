@@ -57,6 +57,15 @@ class Insert(NamedTuple):
     events: tuple = ()
     quota: bool = False  # Granted, rolled back before upload, no handle or placement.
     previous: tuple = ()  # Immutable snapshots of retired generations and clean denials.
+    canceled: bool = False  # Placed, never started, retired immediately.
+
+    def check_cancellation(self, lanes):
+        need(lanes == 4 and self.key == "bx20st" and self.lane in (0, 2)
+             and self.sequence > 0 and self.handle is not None and self.handle > 0 and not self.quota
+             and self.queries == 2 and self.inserts == 1 and not (self.bound or self.edits or self.polls)
+             and self.charge and self.charge.render_id == PAIRED[self.key].render_id
+             and 0 <= self.shared_uploads == self.shared_releases <= self.charge.modules,
+             "unconfirmed staged cancellation")
 
     def attempts(self):
         return (*self.previous, self)
@@ -70,7 +79,7 @@ class Insert(NamedTuple):
         active, seen, releases = {}, set(), 0
         last_load = 0
         lines = []
-        for seq, placed in self.events:
+        for index, (seq, placed) in enumerate(self.events):
             need(seq in items, "unknown insert sequence")
             item = items[seq]
             handle, lane = item.handle, item.lane
@@ -86,14 +95,21 @@ class Insert(NamedTuple):
                 last_load = seq
                 seen.add(handle)
                 active.update(dict.fromkeys(rails, seq))
-                lines += [f"plug-in host: plug-in {item.usage().render_id:#x} instance {handle} "
-                          "placed on DSP 1 (not routed)",
-                          f"plug-in host: instance {handle} started on its DSP input"]
+                lines.append(f"plug-in host: plug-in {item.usage().render_id:#x} instance {handle} "
+                             "placed on DSP 1 (not routed)")
+                if item.canceled:
+                    item.check_cancellation(self.lanes)
+                    need(index + 1 < len(self.events) and self.events[index + 1] == (seq, False),
+                         "delayed staged retirement")
+                else:
+                    lines.append(f"plug-in host: instance {handle} started on its DSP input")
             else:
                 need(all(active.pop(r, None) == seq for r in rails) and item.inserts, "stale lane retirement")
-                releases += item.usage().modules - item.shared_releases
-                lines += [release_receipt(releases),
-                          f"plug-in host: instance {handle} retired on DSP input {24 + lane}"]
+                released = item.usage().modules - item.shared_releases
+                releases += released
+                if released or not item.canceled:
+                    lines.append(release_receipt(releases))
+                lines.append(f"plug-in host: instance {handle} retired on DSP input {24 + lane}")
         need(len(seen) == len(items) and releases == self.releases()
              and set(active.values()) == {s for s, i in items.items() if not i.inserts},
              "incomplete insert history")
@@ -112,6 +128,9 @@ class Insert(NamedTuple):
 
     def usage(self):
         if self.charge is not None:
+            # An unrouted stage sharing every module needs no DSP teardown.
+            if self.canceled and self.shared_releases == self.charge.modules:
+                return self.charge._replace(transactions=self.charge.transactions - 1)
             return self.charge
         # Fixed 1176LN startup and DESTROY. Binding reads 13 regions.
         # A change reads these regions before and after the batch.
@@ -456,6 +475,8 @@ def state(clock, dsp, host, live, stopped=False, *, expected=NATIVE, insert=None
         need(insert.lanes in (1, 2, 4), "unsupported lane count")
         queries = admitted = 0
         for item in insert.attempts():
+            if item.canceled:
+                item.check_cancellation(insert.lanes)
             if item.quota:
                 need(insert.lanes == 4 and item.sequence > 0 and item.lane in range(4)
                      and not item.inserts and item.handle is None and item.charge is None

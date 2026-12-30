@@ -1089,7 +1089,7 @@ class LiveInserts(Offline):
         def host(fd, bundle, *, streaming, lane=0, peers=None, capacity=1):
             self.assertTrue(streaming)
             result = Mock(lane=lane, peers=peers, code=bundle.code, key=bundle.key, bound=False, queries=0, inserts=0,
-                          handle=len(self.hosts)+1, polls=0, edits=0,
+                          handle=len(self.hosts)+1, polls=0, edits=0, canceled=False, quota=False,
                           render_id=getattr(bundle, "render_id", 2130),
                           uploads=10, fills=14, tx=59, writes=28)
 
@@ -1099,6 +1099,12 @@ class LiveInserts(Offline):
 
             def start():
                 result.queries = 2
+                if getattr(bundle, "canceled", False):
+                    result.canceled = True
+                    result.inserts = 1
+                    result.uploads = len(bundle.modules)
+                    result.tx = result.uploads + 3 + 2  # Two pre-START SERVICE reads.
+                    return False
                 if getattr(bundle, "quota", False):
                     result.quota = True
                     result.handle = None
@@ -1477,6 +1483,49 @@ class LiveInserts(Offline):
         self.owner.live_title.assert_not_called()
         self.stage.assert_not_called()
         self.assertFalse(self.hosts)
+
+    def test_staged_cancellation_preserves_peer_and_accounts_only_last_holds(self):
+        self.paired()
+        port = self.exchange(insert.LOAD, 1)
+        self.exchange(insert.ACTIVATE, 1)
+        peer = self.lease.slots[0].control
+        spring = self.profiles["bx20st"]
+        spring.canceled = True
+        for seq, modules in enumerate(("ab", "ac", "cd"), 2):
+            spring.modules = dict.fromkeys(modules)
+            before = self.lease.counts()
+            self.exchange(insert.LOAD, seq, code=2 << 16 | 11, status=1)
+            self.hosts[-1].invalidate.assert_called_once()
+            self.hosts[-1].destroy.assert_not_called()
+            self.assertIsNone(self.lease.slots[2].host)
+            self.assertIs(self.lease.slots[0].control, peer)
+            self.assertEqual(self.lease.active_key(), "gray")
+            port.send(b"Q")
+            self.assertEqual(peer.recv(1), b"Q")
+            counts = self.lease.counts()
+            item = self.lease.history[-1]
+            self.assertTrue(item.canceled)
+            shared = seq - 2
+            self.assertEqual((item.shared_uploads, item.shared_releases), (shared, shared))
+            expected = [f"plug-in host: plug-in 0x885 instance {seq} placed on DSP 1 (not routed)"]
+            if shared < 2:
+                expected.append(validation.release_receipt(before.releases() + 2 - shared))
+            expected.append(f"plug-in host: instance {seq} retired on DSP input 26")
+            self.assertEqual(counts.lane_events(), before.lane_events() + expected)
+            delta = tuple(a - b for a, b in zip(counts.sent(1, True, False), before.sent(1, True, False)))
+            self.assertEqual(delta, (7 - shared - int(shared == 2), 2 - shared, 14, 1, 28, 0, 2 - shared))
+            self.assertEqual(counts.sent(0, True, False)[0], seq * 2)
+        self.exchange(insert.RELEASE, 1)
+        counts = self.lease.counts()
+        self.assertEqual(counts.releases(), 13)
+        self.assertEqual(counts.sent(1, False, True)[-2:], (6, 18))
+        for changes in (dict(shared_uploads=1), dict(shared_uploads=3, shared_releases=3),
+                        dict(shared_uploads=-1, shared_releases=-1), dict(bound=True), dict(edits=1)):
+            with self.assertRaises(RuntimeError):
+                counts._replace(previous=(*counts.previous[:2], item._replace(**changes),
+                                          counts.previous[-1])).lane_events()
+        with self.assertRaisesRegex(RuntimeError, "delayed"):
+            counts._replace(events=(*counts.events[:-2], (1, False), (4, False))).lane_events()
 
     def test_clean_allocation_refusal_then_reload_preserves_peer(self):
         self.paired()
