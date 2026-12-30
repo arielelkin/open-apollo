@@ -3,6 +3,7 @@
 #include "control.h"
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 namespace oa {
@@ -62,7 +63,10 @@ struct Channel {
     std::atomic<uint32_t> run{0};
     std::atomic<uint32_t> failed{0};
     std::atomic<uint32_t> pluginFailures{0};
-    std::atomic<uint32_t> online{1};
+    // Older workers publish only 0/1. Older plug-ins treat any nonzero
+    // value as connected. Only the PCM owner marks a starved live run.
+    static constexpr uint32_t connected = 1, starved = 2;
+    std::atomic<uint32_t> online{connected};
     ControlBank controls;
     std::atomic<Admission> admission{Admission::fixed};
     std::atomic<uint32_t> demand{0};
@@ -70,6 +74,7 @@ struct Channel {
     Queue send;
     Queue reply;
 };
+static_assert(offsetof(Channel, send) == 64);
 
 // The socket stays open as a lifetime notification. All fd work happens
 // outside the DAW's process() and setProcessing() callbacks.

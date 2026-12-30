@@ -83,6 +83,12 @@ public:
             reset();
             run = current;
             buffered = keep;
+            // Keep the cause through run zero until the plug-in restarts.
+            // Neither transition can undo the broker's disconnect.
+            if (current) {
+                auto from = Channel::starved;
+                client.online.compare_exchange_strong(from, Channel::connected);
+            }
             client.controls.confirmed.store(0);
             client.controls.needle.store(noNeedle);
             client.controls.missedRun.store(0);
@@ -90,6 +96,10 @@ public:
         if (!run || client.failed.load(std::memory_order_relaxed) == run)
             return 0;
         auto lost = [&](Result reason) {
+            if (reason == drained && client.admission.load() == Admission::ready) {
+                auto from = Channel::connected;
+                client.online.compare_exchange_strong(from, Channel::starved);
+            }
             client.failed.store(run, std::memory_order_release);
             return reason;
         };

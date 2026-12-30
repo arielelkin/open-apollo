@@ -32,7 +32,9 @@ class Insert {
     uint32_t run = 0;
     Channel* link = nullptr;
     Status status = disconnected;
-    const bool stereoInsert;
+    const bool stereoInsert, resumeMono;
+    Channel* drained = nullptr;
+    bool recovering = false;
     bool dynamic = false;
     bool hadWet = false;
     bool firstWet = false;
@@ -49,7 +51,7 @@ class Insert {
                 continue;
             if (returned.index == uint32_t((frame - delay) / quantum)) {
                 status = live;
-                firstWet = !hadWet;
+                firstWet = !hadWet || (recovering && frame == delay);
                 hadWet = true;
                 return;
             }
@@ -60,7 +62,8 @@ class Insert {
     }
 
 public:
-    explicit Insert(const Title& title = compiledTitle) : stereoInsert(title.stereoInsert()) {}
+    explicit Insert(const Title& title = compiledTitle)
+        : stereoInsert(title.stereoInsert()), resumeMono(!title.stereo && !title.spring) {}
 
     void setKnob(unsigned k, uint32_t value) {
         if (current.positions[k] == value)
@@ -82,6 +85,8 @@ public:
         }
     }
     void endRun() {
+        recovering = false;
+        drained = nullptr;
         if (link)
             link->run.store(0, std::memory_order_release);
         link = nullptr;
@@ -112,6 +117,11 @@ public:
     // activation must not consume any of the fixed wet latency budget.
     // start() keeps the delayed dry history across the admission boundary.
     void follow(Channel& channel, bool first, unsigned samples = quantum) {
+        // Consume a single restart on the next callback. start() preserves
+        // dry timing and discards queued replies from the interrupted run.
+        const bool resume = drained == &channel && !channel.run.load() &&
+                            channel.failed.load() == run && channel.online.load() == Channel::starved;
+        drained = nullptr;
         auto admission = channel.admission.load(std::memory_order_acquire);
         dynamic = admission != Admission::fixed;
         if (samples > maxHostFrames) {
@@ -136,8 +146,11 @@ public:
             const auto target = channel.missedRevision.load();
             const bool settled = status == presetMiss && controls.missedRun.load() == run &&
                                  target && controls.confirmed.load() == target;
-            if (first || status == loadingDSP || status == busyDSP || settled)
+            if (first || status == loadingDSP || status == busyDSP || settled || resume) {
+                const bool fade = resume || (settled && recovering);
                 start(&channel);
+                recovering = fade;
+            }
             return;
         }
         endRun();
@@ -166,9 +179,13 @@ private:
                 // Keep the connection alive so the pending preset can
                 // settle. Refuse all wet audio until the next start.
                 status = presetMiss;
-            } else if (lost || !link->online.load(std::memory_order_acquire))
+            } else if (lost || !link->online.load(std::memory_order_acquire)) {
+                // Only an established wet run can arm another recovery.
+                // A missing reply, bad queue or spring tail stays latched.
+                if (lost && dynamic && resumeMono && status == live && link->online.load() == Channel::starved)
+                    drained = link;
                 fail();
-            else if (frame >= delay)
+            } else if (frame >= delay)
                 receive();
         }
         auto& pending = history[dryFrame % delay];
@@ -195,7 +212,8 @@ private:
             if (passRaw)
                 y = raw;
             else if (dynamic && status == live && firstWet && past.wet != 0.f) {
-                const float from = N == 1 || stereoInsert ? raw : dry;
+                // After starvation fade only the restored contribution.
+                const float from = !recovering && (N == 1 || stereoInsert) ? raw : dry;
                 y = from + (y - from) * (float(i + 1) / quantum);
             }
             past = {x, x * (1.f - mix), levels.receive * mix};

@@ -201,8 +201,8 @@ Keep Console open while the project uses the effect.
 If Console shows the DAW service as stopped or unavailable, stereo can
 continue without DSP inserts. Stop the export, save and close the project, switch any
 speakers off and quit Console. After clean shutdown, start a fresh cold
-session before reopening the project. A single plug-in interruption with
-the owner still available only requires reopening the project.
+session before reopening the project. If one insert stays interrupted
+while the owner remains available, reopen the project.
 
 ## Measured on one Twin MkII DUO
 
@@ -467,6 +467,21 @@ It maps the return through the same timing history so that wet audio,
 dry mix and bypass keep their original delay. The worker can hold an
 established digital silence during a graph change. Missing program audio
 still interrupts the insert. Each release reports DAW-side failures.
+
+If a DAW callback gap exhausts an established mono insert's send queue,
+the plug-in counts the interruption and tries one fresh run on its next
+callback. This requires the same live lease and excludes reverb. The
+wet path stays silent while the processor refills its queues and checks
+the preset. The wet signal fades back over 256 frames. Dry mix and
+bypass keep their original delay. Another such restart requires a fresh
+wet return. A missing reply or invalid queue leaves the insert interrupted.
+This includes a burst of catch-up callbacks that outruns the new return.
+Repeat any export affected by a gap.
+
+Recovery has been tested with simulated audio only. It requires both
+an updated live worker and an updated plug-in. With either older component
+the connection still works, but an exhausted send remains interrupted.
+
 Shutdown reports each lane's peak correction, minimum and final buffered
 blocks, drained queues, late presets and invalid queues across all leases.
 `clipped` counts samples clamped in the final 24-bit conversion. Check the

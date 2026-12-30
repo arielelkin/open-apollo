@@ -354,6 +354,149 @@ static void dynamicInterruption(bool wet, bool bypass) {
     check(!client.run.load() && client.pluginFailures.load() == 1);
 }
 
+// Keep the dry clock running across an exhausted send. No other fault
+// qualifies, and exhausting the new run before its first reply is final.
+enum class Stall { repeat, corrupt, offline, spring, stereo, oversized, stale, legacy, burst, missing };
+static void dynamicStall(Stall mode) {
+    Channel client{};
+    client.admission.store(Admission::ready);
+    auto title = compiledTitle;
+    title.spring = mode == Stall::spring;
+    title.stereo = mode == Stall::stereo;
+    Insert plugin(title);
+    Route route(fixtureLag, !title.spring, title.spring ? rate / 4 : 0);
+    Samples in{}, out{};
+    unsigned frame = 0;
+    auto host = [&] {
+        plugin.follow(client, !frame);
+        auto source = [](unsigned f) { return float(f % 251 + 1) / 512.f; };
+        for (unsigned i = 0; i < quantum; ++i, ++frame) {
+            const float expected = frame < delay ? 0.f : source(frame - delay);
+            check(plugin.sample(source(frame), {1.f, 1.f, 1.f, true}) == expected);
+        }
+    };
+    auto exhaust = [&](unsigned run) {
+        if (mode == Stall::corrupt)
+            for (unsigned i = 0; i < 8; ++i)
+                check(client.send.push({run, 900 + i, {}, {}}));
+        int result = Route::exchanged;
+        for (unsigned i = 0; i < 64 && result == Route::exchanged; ++i)
+            result = route.cycle(client, in, out);
+        check(result == (mode == Stall::corrupt ? Route::badQueue : Route::drained));
+        check(client.failed.load() == run);
+        check((client.online.load() == Channel::starved) == (mode != Stall::corrupt));
+        host();
+        check(plugin.state() == interrupted && !client.run.load() && client.pluginFailures.load() == run);
+    };
+    for (unsigned i = 0; i < 100; ++i) {
+        host();
+        check(route.cycle(client, in, out) >= 0);
+    }
+    check(plugin.state() == live);
+    if (mode == Stall::legacy) {
+        client.failed.store(1); // Old worker reports no cause.
+        host();
+    } else if (mode == Stall::missing) {
+        Block discarded{};
+        check(client.reply.pop(discarded) && client.reply.size() && client.send.size());
+        host();
+        check(!client.failed.load() && plugin.state() == interrupted);
+    } else {
+        exhaust(1);
+    }
+    if (mode == Stall::stale)
+        client.failed.store(2);
+    if (mode == Stall::burst) {
+        for (unsigned i = 0; i <= delay / quantum; ++i)
+            host(); // Catch-up callbacks arrive before the next PCM period.
+        check(plugin.state() == interrupted && client.failed.load() == 1);
+    }
+    if (mode == Stall::offline)
+        client.online.store(0);
+    if (mode == Stall::oversized)
+        plugin.follow(client, false, maxHostFrames + 1);
+    if (mode == Stall::repeat) {
+        for (unsigned i = 0; i < 40; ++i) {
+            host();
+            check(client.run.load() == 2 && plugin.state() == filling);
+            if (!i)
+                check(!client.reply.size());
+            check(route.cycle(client, in, out) >= 0);
+        }
+        exhaust(2);
+    }
+    const unsigned failures = mode == Stall::repeat || mode == Stall::burst ? 2 : 1;
+    for (unsigned i = 0; i < 64; ++i) {
+        host();
+        check(!client.run.load() && client.pluginFailures.load() == failures);
+    }
+}
+
+// Two gaps on one live lease. The second run misses its preset deadline.
+// Keep partial dry mix sample-aligned throughout, including both fades.
+static void dynamicRearm() {
+    Channel client{};
+    client.admission.store(Admission::ready);
+    client.controls.enabled.store(1);
+    Insert plugin;
+    Route route(fixtureLag, true);
+    Cable cable;
+    unsigned frame = 0;
+    auto host = [&](unsigned run, unsigned block) {
+        plugin.follow(client, !frame);
+        auto source = [](unsigned f) { return float(f % 251 + 1) / 512.f; };
+        for (unsigned i = 0; i < quantum; ++i, ++frame) {
+            const float raw = frame < delay ? 0.f : source(frame - delay);
+            const float dry = raw * .5f;
+            const float from = run == 1 ? raw : dry;
+            const float wet = dry + raw * gain * .5f;
+            const float ramp = !run || block < delay / quantum ? 0.f :
+                               block == delay / quantum ? float(i + 1) / quantum : 1.f;
+            const float y = plugin.sample(source(frame), {1.f, 1.f, .5f, false});
+            check(std::abs(y - (from + (wet - from) * ramp)) < 1e-6f);
+        }
+    };
+    auto period = [&] {
+        cable.read(fixtureLag);
+        int result = route.cycle(client, cable.in, cable.out);
+        cable.write();
+        return result;
+    };
+    for (unsigned run : {1u, 3u, 4u}) {
+        for (unsigned b = 0; b < 100; ++b) {
+            host(run, b);
+            check(client.run.load() == run && period() >= 0);
+            check(client.online.load() == Channel::connected);
+            if (!b) {
+                check(!client.controls.confirmed.load());
+                client.controls.confirmed.store(plugin.revision());
+            }
+        }
+        check(plugin.state() == live);
+        if (run == 4)
+            break;
+        for (unsigned i = 0; i < 64; ++i)
+            period();
+        check(client.online.load() == Channel::starved);
+        host(0, 0);
+        check(plugin.state() == interrupted && !client.run.load());
+        check(period() == Route::idle && client.online.load() == Channel::starved);
+        if (run == 1) {
+            plugin.setKnob(0, 1024);
+            for (unsigned i = 0; i < 80; ++i) {
+                host(0, 0);
+                check(client.run.load() == 2 && period() >= 0 && cable.out == Samples{});
+            }
+            check(client.controls.missedRun.load() == 2 && plugin.state() == settlingDSP);
+            client.controls.confirmed.store(plugin.revision() - 1);
+            host(0, 0);
+            check(client.run.load() == 2 && plugin.state() == settlingDSP);
+            client.controls.confirmed.store(plugin.revision());
+        }
+    }
+    check(client.pluginFailures.load() == 2);
+}
+
 // Reject an oversized callback without changing the level that was
 // already audible. A later transport restart must not replay an
 // unattenuated block just because the first wet reply is fading in.
@@ -824,6 +967,10 @@ int main(int argc, char** argv) {
         independentClocks(0, maxHostFrames, Calibration::maxLag);
         restore(Calibration::maxLag, 0, 8, false, maxHostFrames, true);
         restore(Calibration::maxLag, 0, 24, true, maxHostFrames, true);
+        for (auto mode : {Stall::repeat, Stall::corrupt, Stall::offline, Stall::spring,
+                          Stall::stereo, Stall::oversized, Stall::stale, Stall::legacy, Stall::burst, Stall::missing})
+            dynamicStall(mode);
+        dynamicRearm();
         dynamicBudget();
         for (unsigned lag : {fixtureLag, Calibration::maxLag}) {
             idleClock(lag, false);

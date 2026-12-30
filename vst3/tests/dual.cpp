@@ -80,12 +80,12 @@ struct Track {
             }
             float expected = sample < delay ? 0.f : source(sample - delay);
             if (run > 1 && sample < began * quantum + delay)
-                expected = 0.f; // setProcessing(false) cleared the dry delay.
+                expected = 0.f; // No full-level substitute for missing wet audio.
             if (began && sample >= began * quantum + delay) {
                 unsigned pos = sample - began * quantum - delay;
                 auto wet = expected / (lane ? 4 : 2);
-                expected = run == 1 && pos < quantum ?
-                    expected + (wet - expected) * (float(pos + 1) / quantum) : wet;
+                const float from = run == 1 ? expected : 0.f;
+                expected = pos < quantum ? from + (wet - from) * (float(pos + 1) / quantum) : wet;
             }
             const float actual = plugin.sample(source(sample), {});
             check(sample >= toneStart ? std::abs(actual - expected) < 1e-6f : actual == expected);
@@ -120,11 +120,13 @@ struct Track {
         auto& channel = *endpoint.audio;
         check(channel.failed.load() == run && channel.run.load() == run);
         plugin.follow(channel, false);
-        check(plugin.sample(.25f, {}) == 0.f && plugin.state() == interrupted);
+        for (unsigned i = 0; i < quantum; ++i)
+            check(plugin.sample(source(blocks * quantum + i), {}) == 0.f);
+        check(plugin.state() == interrupted && channel.online.load() == Channel::starved);
         check(!channel.run.load() && channel.pluginFailures.load() == run);
-        plugin.stop();
-        plugin.follow(channel, true);
-        began = blocks;
+        plugin.setKnob(0, knob += 64);
+        plugin.follow(channel, false);
+        began = ++blocks;
         ++run;
         check(channel.run.load() == run);
     }
