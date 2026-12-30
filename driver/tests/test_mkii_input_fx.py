@@ -16,7 +16,8 @@ def input_source(monkeypatch):
     profiles = body('ua_mkii_classic.h')
     rows = [[1, 10, 0xffffffff, 0], [1, 56, 6, 0],
             *[[1, 4, 0x01000000 + k, 0] for k in range(20, 28)],
-            [1, 66, 8, 0], *[[1, 4, 0x0a000000 + k, 0] for k in range(21, 26)]]
+            [1, 66, 8, 0], [2, 4, 0x0a000014, 2], [1, 4, 0x0a000015, 2],
+            [1, 5, 0x0a00003c, 0], [1, 30, 0x0a000040, 0], [1, 18, 0x0a000041, 0]]
     source += ('static struct ua_plugin_private phys_rows[] = {' +
                ','.join('{' + ','.join(map(str, r)) + '}' for r in rows) + '};\n')
     for mode, record in [('rec', True), ('mon', False)]:
@@ -73,7 +74,7 @@ static struct ua_plugin_instance route_reads(struct ua_plugin_instance q, unsign
     struct ua_plugin_instance start={
         .struct_size=sizeof(q), .op=UA_PLUGIN_INST_START, .handle=q.handle, .epoch=q.epoch
     };
-    const u32 addresses[]={7,9,0x01000004,0x0a000004}, expected[]={0x846,2054,rec?0:4,rec?4:0};
+    const u32 addresses[]={7,9,0x01000004,0x0a000004}, expected[]={0x846,q.render_id,rec?0:4,rec?4:0};
     unsigned sent=nbells;
     read.reserved[0]=0x06000004;
     assert(SEND(read)==-EPERM && nbells==sent);
@@ -447,6 +448,169 @@ int main(void)
 {
     for (int fault=QUIET;fault<=READ_TIMEOUT;fault++)
         run(fault);
+    return 0;
+}
+''')
+
+
+def test_physical_ln_controls(monkeypatch):
+    # Synthetic 178-word edit. Use all 32 blocks, including the three
+    # coefficient arrays and the two sequence markers, on the Mic strip.
+    scalar = (24, *range(29, 42), *range(46, 51), 53, 54, 55, 58, 59)
+    blocks = ([(10, i, 1) for i in scalar] + [(13, 0, 5), (14, 0, 30), (15, 0, 18)]
+              + [(10, i, 1) for i in (14, 15, 16, 17, 19)])
+    data = []
+    for row, word, count in blocks:
+        data.extend([0x140003 + count, (row << 24) | word, 0, *([0] * count)])
+    assert len(data) == 178
+    live.swap.run(input_source(monkeypatch) + INPUT_HELPERS +
+                  live.strips.c_words('ln_batch', data).replace('const ', '') + r'''
+static int read_ln(struct ua_plugin_instance q, unsigned row, unsigned word, unsigned n)
+{
+    u32 out[16]={};
+    struct ua_plugin_instance read={
+        .struct_size=sizeof(q), .op=UA_PLUGIN_INST_SERVICE, .handle=q.handle, .epoch=q.epoch,
+        .reserved={(row<<24)|word,0,0,0,n}, .privates=(uintptr_t)out
+    };
+    assert(n<=ARRAY_SIZE(out));
+    observed=0x3f000000;
+    int ret=SEND(read);
+    if (!ret) {
+        struct ua_plugin_inst *in=owned(&file_a,&q);
+        assert(service_addr==in->lease[in->n_res+row].base+word);
+        for (unsigned i=0;i<n;i++) assert(out[i]==observed);
+    }
+    return ret;
+}
+static void observe_ln(struct ua_plugin_instance q)
+{
+    const unsigned spans[][3]={
+        {10,14,4},{10,19,1},{10,24,1},{10,29,13},{10,46,5},{10,53,3},{10,58,2},
+        {13,3,2},{14,3,3},{14,7,16},{14,23,7},{15,3,3},{15,7,11}
+    };
+    for (unsigned i=0;i<ARRAY_SIZE(spans);i++)
+        assert(!read_ln(q,spans[i][0],spans[i][1],spans[i][2]));
+}
+static unsigned during_source_change;
+static void race_before_publish(void)
+{
+    assert(!dev.lock.held && host.mkii_writing && nputs==fail_put_at+1);
+    on_tick=NULL;
+    fail_put_at=~0u;
+    dev.mixer_rb_data[0]^=during_source_change;
+    dev.mixer_rb_generation++;
+}
+static void relock_after_publish(void)
+{
+    assert(!dev.lock.held && host.mkii_writing && host.xact_count);
+    on_tick=NULL;
+    dev.audio.clock_lock_changes+=2;
+}
+static void source_after_publish(void)
+{
+    assert(!dev.lock.held && host.mkii_writing && host.xact_count);
+    on_tick=NULL;
+    dev.mixer_rb_data[0]^=during_source_change;
+    dev.mixer_rb_generation++;
+}
+static void controls(unsigned ch, bool record, void (*lost_receipt)(void))
+{
+    struct snd_pcm_runtime runtime[2] = {};
+    struct snd_pcm_substream play={&dev,0,runtime}, rec={&dev,1,runtime+1};
+    direct_session(4,&rec,&play);
+    host.mkii_live_inputs=true;
+    bq_table[2054-0x800]=0x81000000;
+    struct ua_plugin_instance q=physical(ch,record);
+    assert(!SEND(q));
+    check_route(q,ch,record);
+    struct ua_plugin_inst *in=owned(&file_a,&q);
+    assert(in->mkii_sequence==17 && in->mkii_post_taps==15);
+    assert(!read_ln(q,10,45,1));
+    unsigned sent=nbells;
+    assert(read_ln(q,6,45,1)==-EPERM && read_ln(q,10,45,2)==-EPERM);
+    assert(read_ln(q,11,0,4)==-EPERM && read_ln(q,12,0,4)==-EPERM && nbells==sent);
+    uintptr_t ptr=(uintptr_t)ln_batch;
+    struct ua_plugin_instance write={
+        .struct_size=sizeof(q), .op=UA_PLUGIN_INST_SERVICE, .handle=q.handle, .epoch=q.epoch,
+        .reserved={0,ARRAY_SIZE(ln_batch),(u32)ptr,(u64)ptr>>32}
+    };
+    for (unsigned seq=17;seq<=20;seq+=3) {
+        observe_ln(q);
+        ln_batch[161]=ln_batch[177]=seq;
+        sent=nbells;
+        const u32 bad[]={0x06000000,0x0a000004,0x0a00002d,0x0b000000,0x0c000000};
+        for (unsigned i=0;i<ARRAY_SIZE(bad);i++) {
+            ln_batch[1]=bad[i];
+            assert(SEND(write)==-EPERM);
+        }
+        ln_batch[1]=0x0a000018;
+        ln_batch[161]++;
+        assert(SEND(write)==-EPERM);
+        ln_batch[177]++;
+        assert(SEND(write)==-EPERM);
+        ln_batch[161]=ln_batch[177]=seq;
+        ln_batch[3]=0x7f800000;
+        assert(SEND(write)==-EPERM && in->mkii_sequence==seq && nbells==sent);
+        ln_batch[3]=0;
+        direct(ch,true);
+        sent=nbells;
+        assert(SEND(write)==-EADDRINUSE && nbells==sent && in->mkii_sequence==seq);
+        direct(ch,false);
+        if (seq==17) {
+            unsigned cursor=dev.dsp[1].cmd.write_ptr;
+            sent=nbells;
+            during_source_change=BIT(6*ch);
+            fail_put_at=nputs;
+            on_tick=race_before_publish;
+            assert(SEND(write)==-EADDRINUSE && !on_tick && nbells==sent);
+            assert(in->mkii_sequence==seq && in->mkii_post_taps==15);
+            assert(!host.mkii_failed && !host.mkii_writing && !host.xact_count);
+            assert(dev.dsp[1].cmd.write_ptr==cursor && input_busy(ch,true));
+            dev.mixer_rb_data[0]^=during_source_change;
+            dev.mixer_rb_generation++;
+            assert(!input_busy(ch,true));
+        }
+        if (lost_receipt) {
+            /* A source change after publication is as ambiguous as a
+             * relock. Neither can be reported as a clean refusal. */
+            sent=nbells;
+            on_tick=lost_receipt;
+            assert(SEND(write)==-ESTALE && !on_tick && nbells>sent);
+            assert(host.mkii_failed && !caps() && !in->mkii_post_taps);
+            assert(in->mkii_sequence==seq && input_busy(ch,true));
+            check_mode(ch,"unknown");
+            sent=nbells;
+            assert(SEND(write)<0 && read_ln(q,10,4,1)<0 && nbells==sent);
+            ua_plugin_file_release(&file_a);
+            stop_pcm(&rec,&play);
+            dev.shutdown.counter=1;
+            ua_plugin_device_lost(&dev,"test unconfirmed physical edit");
+            assert(nbells==sent);
+            finish();
+            return;
+        }
+        assert(!SEND(write) && in->mkii_sequence==seq+3 && !in->mkii_post_taps);
+        observe_ln(q);
+        ln_batch[161]=ln_batch[177]=seq+3;
+        sent=nbells;
+        assert(SEND(write)==-EBUSY && nbells==sent);
+        route_reads(q,ch,record,true);
+        assert(in->mkii_post_taps==15 && !input_busy(ch,true));
+        check_mode(ch,record ? "rec" : "mon");
+        ln_batch[161]=ln_batch[177]=seq;
+        assert(SEND(write)==-EPERM && in->mkii_sequence==seq+3);
+    }
+    assert(!destroy(&file_a,q.handle));
+    stop_pcm(&rec,&play);
+    stop_strips();
+    finish();
+}
+int main(void)
+{
+    controls(0,false,NULL);
+    controls(1,true,NULL);
+    controls(1,true,relock_after_publish);
+    controls(0,false,source_after_publish);
     return 0;
 }
 ''')

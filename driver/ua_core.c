@@ -138,6 +138,7 @@ MODULE_INFO(mkii_live_lanes, "2");
 MODULE_INFO(mkii_live_four, "1");
 MODULE_INFO(mkii_bx20st, "1");
 MODULE_INFO(mkii_eqpst, "1");
+MODULE_INFO(mkii_neve88, "1");
 static unsigned int mkii_live_lanes;
 module_param(mkii_live_lanes, uint, 0444);
 MODULE_PARM_DESC(mkii_live_lanes,
@@ -154,6 +155,7 @@ MODULE_PARM_DESC(mkii_live_direct,
 static bool mkii_live_inputs;
 module_param(mkii_live_inputs, bool, 0444);
 MODULE_INFO(mkii_live_inputs, "1");
+MODULE_INFO(mkii_input_controls, "1");
 MODULE_PARM_DESC(mkii_live_inputs,
 		 "Twin MkII DUO: pinned physical input effects with four live lanes and direct monitoring (default off)");
 

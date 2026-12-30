@@ -781,7 +781,8 @@ static bool ua_mkii_insert_recipe(const struct ua_memspec_row *rows, unsigned in
 	unsigned int i, len;
 
 	if (nr <= effect || rows[1].link != 6 || rows[effect].link != 8 ||
-	    (input && (id != 2054 || width != 1 || nr != 16 || !h->mkii_live_inputs)) ||
+	    (input && (!h->mkii_live_inputs || width != 1 ||
+		       nr != (id == 2054 ? 16 : id == 2080 ? 13 : id == 2190 ? 38 : 0))) ||
 	    (!input && h->mkii_virtual && !ua_mkii_virtual_rows(rows, nr)) ||
 	    (pultec && !ua_mkii_pultec_rows(rows, nr, width == 2)))
 		return false;
@@ -842,7 +843,9 @@ static bool ua_mkii_insert_recipe(const struct ua_memspec_row *rows, unsigned in
 		return false;
 	taps[0] = fields[1][4];
 	taps[1] = fields[2][4];
-	if (input && (fields[1][16] != 200 || taps[1] != (record ? 4 : 0)))
+	/* The newer 88RS contributes 55 samples on its printed path. */
+	if (input && (fields[1][16] != (id == 2190 && record ? 145 : 200) ||
+		      taps[1] != (record ? 4 : 0)))
 		return false;
 	return taps[0] == (record ? 0 : 4) && taps[1] != 0xffcccccc &&
 	       !!(taps[1] & 4) == record;
@@ -860,8 +863,8 @@ static bool ua_mkii_effect_write(const u32 *cmd, unsigned int nw, unsigned int e
 	return true;
 }
 
-/* The authorized mono 1176LN Legacy on Virtual has one known private
- * layout. CREATE already checked the first six rows and the mono recipe.
+/* The authorized mono 1176LN Legacy has one known private layout.
+ * The physical carrier has four more rows than a Virtual strip.
  * The two four-word buffers are state, never control destinations. */
 static bool ua_mkii_1176_live(const struct ua_plugin_host *h, const struct ua_plugin_inst *in)
 {
@@ -872,10 +875,21 @@ static bool ua_mkii_1176_live(const struct ua_plugin_host *h, const struct ua_pl
 		{ 1, 18, 0x06000041, 0 },
 	};
 
-	return in->render_id == 2054 && in->dsp == 1 && in->strip_override &&
-	       in->started && ua_mkii_virtual_synch(h, in->synch) &&
-	       in->n_priv == 6 + ARRAY_SIZE(effect) &&
-	       !memcmp(in->rows + 6, effect, sizeof(effect));
+	unsigned int i, base = in->mkii_source ? 10 : 6;
+
+	if (in->render_id != 2054 || in->dsp != 1 || !in->strip_override ||
+	    !in->started || !ua_mkii_instance_synch(h, in) ||
+	    in->n_priv != base + ARRAY_SIZE(effect))
+		return false;
+	for (i = 0; i < ARRAY_SIZE(effect); i++) {
+		struct ua_memspec_row expected = effect[i];
+
+		if (i)
+			expected.link += (base - 6) << 24;
+		if (memcmp(in->rows + base + i, &expected, sizeof(expected)))
+			return false;
+	}
+	return true;
 }
 
 struct ua_1176_span {
@@ -904,7 +918,7 @@ static bool ua_mkii_1176_read(unsigned int row, u32 word, unsigned int nr)
 /* After ua_inst_check_cmds() has checked all bounds and links, accept only
  * the complete native coefficient update, in order, without skips. No
  * header, pointer, tap, meter, carrier or signal buffer is writable. */
-static bool ua_mkii_1176_write(const u32 *cmd, unsigned int nw)
+static bool ua_mkii_1176_write(const u32 *cmd, unsigned int nw, unsigned int base)
 {
 	static const struct ua_1176_span update[] = {
 		{ 6, 24, 1 }, { 6, 29, 1 }, { 6, 30, 1 }, { 6, 31, 1 },
@@ -922,7 +936,7 @@ static bool ua_mkii_1176_write(const u32 *cmd, unsigned int nw)
 		unsigned int len = update[i].count + 3;
 
 		if (len > nw - pos || (cmd[pos] & 0xffff) != len || cmd[pos + 2] ||
-		    cmd[pos + 1] != (((u32)update[i].row << 24) | update[i].word))
+		    cmd[pos + 1] != (((update[i].row + base - 6) << 24) | update[i].word))
 			return false;
 		for (k = 3; k < len; k++)
 			if ((cmd[pos + k] & 0x7f800000) == 0x7f800000)
@@ -1823,7 +1837,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		goto unlock;
 	}
 	if (h->mkii_live_insert &&
-	    (in->mkii_source || !in->started || (nr && ua_mkii_route_read(row, word, nr)))) {
+	    (!in->started || (nr && ua_mkii_route_read(row == effect ? 6 : row, word, nr)))) {
 		if (nw || !nr || !ua_classic_read(classic, row, word, nr, false, in->started)) {
 			ret = -EPERM;
 			goto unlock;
@@ -1845,7 +1859,8 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			goto unlock;
 		}
 	} else if (live && (!ua_mkii_1176_live(h, in) ||
-			    (nr && (nw || !ua_mkii_1176_read(row, word, nr))))) {
+			    (nr && (nw || row < effect ||
+				    !ua_mkii_1176_read(row - effect + 6, word, nr))))) {
 		ret = -EPERM;
 		goto unlock;
 	}
@@ -1869,8 +1884,22 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			    (pultec && !classic && !ua_mkii_pultec_write(cmd, nw, in->mkii_sequence)) ||
 			    (classic && !ua_classic_write(classic, cmd, nw, live && !initial_mix,
 							   in->mkii_sequence, &advance)) ||
-			    (live && !classic && !pultec && !ua_mkii_1176_write(cmd, nw))) {
+			    (live && !classic && !pultec &&
+			     (!ua_mkii_1176_write(cmd, nw, effect) ||
+			      (in->mkii_source && (cmd[161] != in->mkii_sequence ||
+						   cmd[177] != in->mkii_sequence))))) {
 				ret = -EPERM;
+				goto unlock;
+			}
+			if (in->mkii_source && in->mkii_post_taps != 15) {
+				ret = -EBUSY;
+				goto unlock;
+			}
+			/* EADDRINUSE tells the owner this edit never reached the
+			 * ring. Missing acknowledgements are never a clean refusal. */
+			if (in->mkii_source &&
+			    ua_mkii_input_source(ua, in->synch & 1) != in->mkii_source) {
+				ret = -EADDRINUSE;
 				goto unlock;
 			}
 			h->payload_until = jiffies + msecs_to_jiffies(250);
@@ -1898,6 +1927,14 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			h->mkii_service_gen = ua->audio.transport_gen;
 		if (h->mkii_live_insert) {
 			ua_mkii_bind_live(h, x);
+			/* Interlock Direct-on before dropping the device lock. The
+			 * owner confirms coefficients before rechecking all four
+			 * route words. No edit may change the carrier itself. */
+			if (nw && in->mkii_source) {
+				x->mkii_source = in->mkii_source;
+				x->mkii_input = in->synch & 1;
+				in->mkii_post_taps = 0;
+			}
 		} else {
 			x->mkii_transport = h->mkii_service_gen;
 			x->mkii_stops = stops;
@@ -1935,7 +1972,17 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	     ua->audio.transport_gen != x->mkii_transport ||
 	     ua->audio.clock_lock_changes != x->mkii_clock_changes))
 		ret = -ESTALE;
-	if (!ret && (classic || pultec) && nw) {
+	if (ret && nw && in->mkii_source) {
+		if (ret == -EADDRINUSE)
+			ret = -EIO;
+		if (x->state < UA_XACT_PUBLISHED) {
+			in->mkii_post_taps = 15;
+			if (ret == -EBUSY && x->check.reason &&
+			    !strcmp(x->check.reason, "input_changed"))
+				ret = -EADDRINUSE;
+		}
+	}
+	if (!ret && (classic || pultec || in->mkii_source) && nw) {
 		if (classic && classic->stereo && classic->id == 2181 && in->mkii_sequence < 38)
 			in->mkii_bx_ack = 0;
 		in->mkii_sequence += classic ? advance : 3;
@@ -2458,7 +2505,8 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 			    req.flags != (UA_PLUGIN_CREATE_F_STAGE | UA_PLUGIN_CREATE_F_CHAIN) ||
 			    (ua->host->mkii_virtual ?
 			     (!ua_mkii_virtual_synch(ua->host, req.reserved[0]) &&
-			      !(req.render_id == 2054 && ua_mkii_input_synch(ua->host, req.reserved[0])) &&
+			      !((req.render_id == 2054 || req.render_id == 2080 || req.render_id == 2190) &&
+				ua_mkii_input_synch(ua->host, req.reserved[0])) &&
 			      !((req.render_id == 2181 || req.render_id == 2067) &&
 				ua_mkii_stereo_synch(ua->host, req.reserved[0]))) :
 			     req.reserved[0] != (UA_INST_SPAN_NONE << 16)))
@@ -2600,6 +2648,8 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 		if (ua->host->mkii_live_insert) {
 			profile = ua_mkii_live_recipe(&req, sha, rows, cmd);
 			if (!profile || profile->input != input ||
+			    ((profile->id == 2080 || profile->id == 2190) &&
+			     ua->host->mkii_virtual != 4) ||
 			    profile->stereo != ua_mkii_stereo_synch(ua->host, req.reserved[0]) ||
 			    (ua->host->mkii_virtual > 1 && profile->id == 2181 && !profile->stereo))
 				goto out;

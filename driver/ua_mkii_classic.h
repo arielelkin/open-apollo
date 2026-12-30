@@ -57,9 +57,9 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 	 * The immutable recipe binds the choice. Never use a global REC bit. */
 	static const struct ua_mkii_classic inputs[] = {
 		{ .id = 2054, .input = true, .record = true,
-		  .pin = "e2cd0c51ece8644cb1db6c22d8c72cb1d19539bff6ed74cf16fbbae0bdf06b56" },
+		  .pin = "e2cd0c51ece8644cb1db6c22d8c72cb1d19539bff6ed74cf16fbbae0bdf06b56", .first_sequence = 17 },
 		{ .id = 2054, .input = true,
-		  .pin = "670c28d0f4525a679a6bf14e51f7d91ed0e41b1c2d7246e41bfccbd3d50bf990" },
+		  .pin = "670c28d0f4525a679a6bf14e51f7d91ed0e41b1c2d7246e41bfccbd3d50bf990", .first_sequence = 17 },
 	};
 	/* Classes 11 and 12 are live only. Both aligned pairs share the
 	 * same recipe per effect. Check SYNCH separately. */
@@ -69,9 +69,28 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 		{ .id = 2067, .first_sequence = 14, .stereo = true,
 		  .pin = "c2f73802ab8bdc08aa7eace748122002f6fd344fcb1c600797a7503ccf84c620" },
 	};
+	/* Live mono 88RS. Pin Virtual and each ordinary Mic-strip tap separately. */
+	static const struct ua_mkii_classic neve[] = {
+		{ .id = 2080, .first_sequence = 130,
+		  .pin = "c9f52549c0459221ac04c5b65db8f4053cfab209c83192dbeb9d45ae056ca603" },
+		{ .id = 2190, .first_sequence = 63,
+		  .pin = "96b5fb31487794dc8b61b8c02feb559639ab665c4c99e4b5568d4d780d97f0a1" },
+		{ .id = 2080, .first_sequence = 130, .input = true, .record = true,
+		  .pin = "15b3f68f04c6b35fc3f412bff0f4ad9724b26d6a710e04369262baf594ddd1bf" },
+		{ .id = 2080, .first_sequence = 130, .input = true,
+		  .pin = "a7b253c891f01e10a809eebbb0ca68ac11e918d4c14b06b26bde179492c7b986" },
+		{ .id = 2190, .first_sequence = 63, .input = true, .record = true,
+		  .pin = "fca86b623ee13b191f4958ffc43b0153ea67be85fe9ccd871c0901eda2dee928" },
+		{ .id = 2190, .first_sequence = 63, .input = true,
+		  .pin = "f6797addd6ad41b6fe37accd9a5cbf108098d41a38394e57b972e31c8a15f4af" },
+	};
 	const struct ua_mkii_classic *p;
 	unsigned int i;
 
+	for (i = 0; i < ARRAY_SIZE(neve); i++)
+		if (req->render_id == neve[i].id && neve[i].input == ((req->reserved[0] & 0xffff) < 2) &&
+		    ua_classic_recipe(&neve[i], req, sha, rows, cmd))
+			return &neve[i];
 	for (i = 0; i < ARRAY_SIZE(paired); i++)
 		if (req->render_id == paired[i].id && ua_classic_recipe(&paired[i], req, sha, rows, cmd))
 			return &paired[i];
@@ -152,6 +171,25 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 	static const struct ua_classic_span eqp_init[] = {
 		{6,19,4}, {6,24,2}, {10,3,1}, {10,7,4}, {13,3,1}, {13,7,16}, {13,23,8}, {13,32,1},
 	};
+	/* Legacy dynamic offsets 5, 79 and 88 are never observations. */
+	static const struct ua_classic_span neve_legacy[] = {
+		{6,14,16}, {6,30,16}, {6,46,16}, {6,62,14}, {6,80,8}, {6,93,1}, {6,153,1},
+	};
+	static const struct ua_classic_span neve_init[] = {
+		{6,135,1}, {6,171,3}, {6,176,5}, {6,192,12},
+		{17,3,1}, {18,3,1}, {19,3,1}, {20,3,1}, {21,3,1}, {21,55,15}, {21,310,15},
+		{22,3,3}, {22,7,16}, {22,23,8}, {22,34,2}, {22,39,1}, {22,43,1},
+		{22,45,16}, {22,61,15}, {23,3,3}, {23,7,1}, {24,3,3}, {24,7,1},
+		{25,3,3}, {25,7,1}, {26,3,3}, {26,7,10}, {29,3,1}, {30,3,3}, {30,7,10}, {33,3,1},
+	};
+	static const struct ua_classic_span neve[] = {
+		{17,7,12}, {19,7,12}, {19,20,9}, {20,7,10}, {21,7,16}, {21,23,16}, {21,39,16}, {22,37,1},
+	};
+	static const struct ua_classic_span neve_live[] = {
+		{21,7,1}, {21,134,4}, {21,138,16}, {21,154,10}, {21,164,16}, {21,180,10},
+		{21,302,2}, {21,311,14}, {21,323,2}, {21,324,1},
+		{22,0,1}, {22,21,10}, {22,45,6}, {22,53,1},
+	};
 	unsigned int i;
 
 #define AT(r,w,n) (row == (r) && word == (w) && count == (n))
@@ -161,19 +199,12 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 			return true; \
 } while (0)
 	if (p->input) {
-		/* The 1176 follows ten Mic rows instead of six Input rows.
-		 * Only the corresponding staged spans and route checks move. */
-		if (live || (row >= 2 && row < 10))
+		/* The Mic strip occupies four more rows than the Virtual strip.
+		 * Never map a Mic row onto an effect or allow live LN edits. */
+		if ((row >= 2 && row < 10) || (live && p->id == 2054))
 			return false;
 		if (row >= 10)
 			row -= 4;
-		if (ua_mkii_route_read(row, word, count))
-			return true;
-		if (!started) {
-			ALLOW(input);
-			ALLOW(ln_init);
-		}
-		return false;
 	}
 	if (p->stereo && (AT(0,1,2) || (p->id == 2181 && started && live && AT(33,9,5))))
 		return true;
@@ -184,6 +215,14 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		if ((p->id == 2130 || p->id == 2120) && row >= 10 && row <= 13)
 			return (word == 3 && count == 3) || (word == 7 && count == 1);
 		switch (p->id) {
+		case 2080:
+			ALLOW(neve_legacy);
+			return AT(6,7,4) || AT(6,124,10) || AT(6,150,2) || AT(6,155,1) ||
+			       AT(6,159,7) || AT(6,175,8);
+		case 2190:
+			ALLOW(neve);
+			ALLOW(neve_init);
+			return row == 21 && count == 16 && word >= 70 && word <= 294 && (word - 70) % 16 == 0;
 		case 2054:
 			ALLOW(ln_init);
 			break;
@@ -212,6 +251,20 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 	if (!live && p->id != 2181)
 		return false;
 	switch (p->id) {
+	case 2080:
+		ALLOW(neve_legacy);
+		return AT(6,163,3) || AT(6,175,4) || AT(6,181,1) || AT(6,163,1) || AT(6,177,1) ||
+		       AT(6,14,1) || AT(6,43,16) || AT(6,59,16) || AT(6,75,1);
+	case 2190:
+		ALLOW(neve);
+		ALLOW(neve_live);
+		if (row != 21)
+			return false;
+		if (count == 1)
+			return word >= 304 && word <= 322;
+		return count == 16 && ((word >= 55 && word <= 295 && (word - 55) % 16 == 0) ||
+				       (word >= 22 && word <= 118 && (word - 22) % 16 == 0) ||
+				       (word >= 190 && word <= 286 && (word - 190) % 16 == 0));
 	case 2067:
 		return ua_mkii_pultec_read(row, word, count);
 	case 2075:
@@ -244,9 +297,9 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
  * number, independent of the magnitude limit for coefficients. */
 #define MARK 0u
 #define SECOND_MARK U32_MAX
-static bool ua_classic_batch(const u32 *cmd, unsigned int nw,
+static bool ua_classic_batch_at(const u32 *cmd, unsigned int nw,
 			     const struct ua_classic_span *spans, unsigned int n,
-			     u32 limit, u32 next)
+			     u32 limit, u32 next, unsigned int shift)
 {
 	unsigned int i, j, pos = 0;
 
@@ -256,7 +309,7 @@ static bool ua_classic_batch(const u32 *cmd, unsigned int nw,
 		u32 len = marker ? 4 : count + 3;
 
 		if (len > nw - pos || cmd[pos] != (0x00140000 | len) ||
-		    cmd[pos + 1] != ((spans[i].row << 24) | spans[i].word) || cmd[pos + 2])
+		    cmd[pos + 1] != (((spans[i].row + shift) << 24) | spans[i].word) || cmd[pos + 2])
 			return false;
 		if (marker) {
 			u32 seq = next + (count == SECOND_MARK);
@@ -271,6 +324,13 @@ static bool ua_classic_batch(const u32 *cmd, unsigned int nw,
 		pos += len;
 	}
 	return pos == nw;
+}
+
+static bool ua_classic_batch(const u32 *cmd, unsigned int nw,
+			     const struct ua_classic_span *spans, unsigned int n,
+			     u32 limit, u32 next)
+{
+	return ua_classic_batch_at(cmd, nw, spans, n, limit, next, 0);
 }
 
 #define BATCH(list,limit) ua_classic_batch(cmd, nw, list, ARRAY_SIZE(list), limit, next)
@@ -419,6 +479,144 @@ static bool ua_classic_spring(const u32 *cmd, unsigned int nw, bool live, u32 ne
 	       ((BATCH(predelay, ONE) && cmd[3] <= 12000) || (BATCH(decay, ONE) && cmd[3] <= ONE));
 }
 
+/* EQ Enable also republishes unrelated strip settings. Hash their ordered
+ * LE32 payloads from the verified factory preset, excluding markers, the
+ * switch itself and the four variable Legacy EQ bands. Shape checked first. */
+static bool ua_neve_preset(const u32 *cmd, unsigned int nw, bool legacy)
+{
+	const char *pin = legacy ?
+		"908950ea15a828fd8e46588878c322970bdbf009714993f15d061606642f1b94" :
+		"ff82a85f62405c333a5a617d734c0f5fc7d8a85332dd2934e82a5f08293f9e56";
+	u32 fixed[38];
+	unsigned int i, n = 0;
+	u8 digest[32];
+	char hex[65];
+
+	for (i = 0; i < nw; i += cmd[i] & 0xffff) {
+		u32 word = cmd[i + 1] & 0xffffff;
+		u32 width = (cmd[i] & 0xffff) - 3;
+
+		if (legacy ? (word == 14 || word == 75 || word == 79 || word == 88 ||
+			      word == 20 || (word >= 43 && word <= 67)) : word != 8)
+			continue;
+		if (width > ARRAY_SIZE(fixed) - n)
+			return false;
+		memcpy(fixed + n, cmd + i + 3, width * sizeof(u32));
+		n += width;
+	}
+	sha256((const u8 *)fixed, n * sizeof(u32), digest);
+	*bin2hex(hex, digest, sizeof(digest)) = 0;
+	return !strcmp(pin, hex);
+}
+
+/* Low/low-mid and high-mid/high are always published in pairs. Each
+ * filter starts with a zero word. The owner checks the exact companion
+ * bank against the last committed table before the next setter. */
+static bool ua_neve_pair(const u32 *cmd, u32 next, bool high, unsigned int shift)
+{
+	static const struct ua_classic_span low[] = {
+		{6,14,MARK}, {6,43,8}, {6,51,8}, {6,75,MARK},
+	};
+	static const struct ua_classic_span upper[] = {
+		{6,14,MARK}, {6,59,8}, {6,67,8}, {6,75,MARK},
+	};
+
+	return !cmd[7] && !cmd[18] &&
+	       ua_classic_batch_at(cmd, 30, high ? upper : low, ARRAY_SIZE(low),
+				high ? 0x40a00000 : 0x40000000, next, shift);
+}
+
+static bool ua_neve_legacy_write(const u32 *cmd, unsigned int nw, u32 next, u32 *advance,
+			      unsigned int shift)
+{
+	static const struct ua_classic_span filters[] = {
+		{6,14,MARK}, {6,27,8}, {6,35,8}, {6,75,MARK},
+	};
+	static const struct ua_classic_span route[] = {
+		{6,177,1}, {6,14,MARK}, {6,22,1}, {6,75,MARK}, {6,93,1},
+		{6,79,SECOND_MARK}, {6,80,1}, {6,84,1}, {6,85,1}, {6,86,1},
+		{6,87,1}, {6,81,1}, {6,82,1}, {6,83,1}, {6,88,SECOND_MARK},
+	};
+	static const struct ua_classic_span output[] = {
+		{6,163,1}, {6,14,MARK}, {6,23,1}, {6,24,1}, {6,25,1}, {6,17,1}, {6,18,1},
+		{6,21,1}, {6,26,1}, {6,19,1}, {6,16,1}, {6,15,1}, {6,20,1}, {6,75,MARK},
+	};
+
+	if (nw == 30)
+		return ua_neve_pair(cmd, next, false, shift) || ua_neve_pair(cmd, next, true, shift);
+	/* Six consecutive sequence tags, with two more reserved per tag. */
+	*advance = 18;
+	return nw == 206 && (cmd[201] == 0 || cmd[201] == ONE) &&
+	       ua_classic_batch_at(cmd, 30, filters, ARRAY_SIZE(filters), ONE, next, shift) &&
+	       ua_neve_pair(cmd + 30, next + 1, false, shift) &&
+	       ua_neve_pair(cmd + 60, next + 2, true, shift) &&
+	       ua_classic_batch_at(cmd + 90, 60, route, ARRAY_SIZE(route), 0x41000000, next + 3, shift) &&
+	       ua_classic_batch_at(cmd + 150, 56, output, ARRAY_SIZE(output), 0x42000000, next + 5, shift) &&
+	       ua_neve_preset(cmd, nw, true);
+}
+
+/* The two outer bands interleave scalar writes after four coefficient
+ * vectors. Bound each section separately. The large HF scalar magnitudes
+ * at 313 and 321 must never be accepted in the normalized vectors. */
+static bool ua_neve_outer(const u32 *cmd, bool high)
+{
+	static const u32 bounds[][14] = {
+		{0x45000000, 0x49800000, ONE, ONE, 0x45800000, 0x45800000, 0x46200000,
+		 0x41200000, 0x49200000, 0x47000000, 0x48000000, 0x49000000, 0x49200000, 0x47000000},
+		{0x48000000, 0x49800000, ONE, ONE, 0x45800000, 0x45800000, 0x46200000,
+		 0x40a00000, 0x4c800000, 0x47000000, 0, 0x49200000, 0x4c800000, 0x47000000},
+	};
+	unsigned int i, j, pos = 4;
+
+	/* Called only after ua_classic_batch verifies the entire shape. */
+	for (i = 0; i < ARRAY_SIZE(bounds[0]); i++) {
+		u32 len = cmd[pos] & 0xffff;
+
+		for (j = 3; j < len; j++)
+			if ((cmd[pos + j] & 0x7fffffff) > bounds[high][i])
+				return false;
+		pos += len;
+	}
+	return true;
+}
+
+#define NEVE_BATCH(list,limit) ua_classic_batch_at(cmd, nw, list, ARRAY_SIZE(list), limit, next, shift)
+static bool ua_neve_write(const u32 *cmd, unsigned int nw, u32 next, u32 *advance,
+			      unsigned int shift)
+{
+	static const struct ua_classic_span enable[] = {
+		{22,0,1}, {17,7,MARK}, {17,8,10}, {17,18,MARK},
+		{20,7,SECOND_MARK}, {20,8,8}, {20,16,SECOND_MARK},
+	};
+	static const struct ua_classic_span lmf[] = { {21,7,MARK}, {21,138,26}, {21,324,MARK} };
+	static const struct ua_classic_span hmf[] = { {21,7,MARK}, {21,164,26}, {21,324,MARK} };
+	static const struct ua_classic_span lf[] = {
+		{21,7,MARK}, {21,22,33}, {21,55,33}, {21,88,33}, {21,121,17},
+		{21,304,1}, {21,306,1}, {21,308,1}, {21,310,1}, {21,312,1},
+		{21,314,1}, {21,316,1}, {21,318,1}, {21,320,1}, {21,322,1}, {21,324,MARK},
+	};
+	static const struct ua_classic_span hf[] = {
+		{21,7,MARK}, {21,190,33}, {21,223,33}, {21,256,33}, {21,289,15},
+		{21,305,1}, {21,307,1}, {21,309,1}, {21,311,1}, {21,313,1},
+		{21,315,1}, {21,317,1}, {21,319,1}, {21,321,1}, {21,323,1}, {21,324,MARK},
+	};
+
+	switch (nw) {
+	case 44:
+		*advance = 6;
+		return (cmd[3] == 32 || cmd[3] == 33) && NEVE_BATCH(enable, 0x41800000) &&
+		       ua_neve_preset(cmd, nw, false);
+	case 37:
+		return NEVE_BATCH(lmf, 0x44800000) || NEVE_BATCH(hmf, 0x44800000);
+	case 176:
+		return NEVE_BATCH(lf, 0x49800000) && ua_neve_outer(cmd, false);
+	case 174:
+		return NEVE_BATCH(hf, 0x4c800000) && ua_neve_outer(cmd, true);
+	}
+	return false;
+}
+#undef NEVE_BATCH
+
 /* One native edit. The service validates full pre/post observations.
  * The offline mapper reserves two unused sequences for each bank.
  * Advance only on a successful, epoch-checked publication. */
@@ -429,6 +627,10 @@ static bool ua_classic_write(const struct ua_mkii_classic *p, const u32 *cmd,
 		return false;
 	*advance = 3;
 	switch (p->id) {
+	case 2080:
+		return ua_neve_legacy_write(cmd, nw, next, advance, p->input ? 4 : 0);
+	case 2190:
+		return ua_neve_write(cmd, nw, next, advance, p->input ? 4 : 0);
 	case 2067:
 		/* The three DAW controls update EQ only. Power stays on. */
 		return nw == 28 && ua_mkii_pultec_write(cmd, nw, next);
