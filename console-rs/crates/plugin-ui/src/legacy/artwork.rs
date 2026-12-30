@@ -12,18 +12,20 @@ pub(super) struct Artwork {
     panel: PluginPanel,
     assets: Assets,
     background: Arc<str>,
+    backing: Arc<ImageData>,
     meter: (Arc<ImageData>, Rect, u32),
     hits: Vec<(Rect, i32, f32)>,
 }
 
 fn blit(out: &mut Pixmap, img: &ImageData, dst: Rect, frame: Option<Frame>) {
     let (y, h) = frame.map_or((0, img.height), |f| (f.index * f.height, f.height));
-    let (w, h_out) = (dst.w.round() as u32, dst.h.round() as u32);
+    let scale = transform(out);
+    let (w, h_out) = ((dst.w * scale.sx).round() as u32, (dst.h * scale.sy).round() as u32);
     let bytes = img.resample_area_premul((0, y, img.width, h), w, h_out);
     if let Some(px) = PixmapRef::from_bytes(&bytes, w, h_out) {
         out.draw_pixmap(
-            dst.x.round() as i32,
-            dst.y.round() as i32,
+            (dst.x * scale.sx).round() as i32,
+            (dst.y * scale.sy).round() as i32,
             px,
             &Default::default(),
             Transform::identity(),
@@ -33,7 +35,7 @@ fn blit(out: &mut Pixmap, img: &ImageData, dst: Rect, frame: Option<Frame>) {
 }
 
 impl Artwork {
-    pub fn load(lib: &PluginSpecLibrary, base: &mut Pixmap, options: &usvg::Options) -> Option<Self> {
+    pub fn load(lib: &PluginSpecLibrary) -> Option<Self> {
         let spec = lib.spec_for_effect(EFFECT)?;
         if spec.effect_name != EFFECT || !lib.availability(&spec).is_ready() || spec.parameters.len() != 7 {
             return None;
@@ -95,14 +97,17 @@ impl Artwork {
             return None;
         }
         hits.push((ALL, 4, 1.));
+        Some(Self { panel, assets, background, backing: bg, meter, hits })
+    }
+
+    pub fn background(&self, base: &mut Pixmap, options: &usvg::Options) {
         let shell = usvg::Options {
             fontdb: options.fontdb.clone(),
             style_sheet: Some("#native-meter {display:none}".into()),
             ..Default::default()
         };
         draw_svg(base, include_str!("../legacy.svg"), &shell);
-        blit(base, &bg, PANEL, None);
-        Some(Self { panel, assets, background, meter, hits })
+        blit(base, &self.backing, PANEL, None);
     }
 
     pub fn regions(&self) -> impl Iterator<Item = (Rect, u16, Option<u16>)> + '_ {
@@ -161,4 +166,20 @@ impl Artwork {
         let frame = Frame { index: step_index(value as f64, *n as usize) as u32, height: img.height / n };
         blit(out, img, *dst, Some(frame));
     }
+}
+
+#[test]
+fn scaled_frame_keeps_source_detail_and_logical_position() {
+    // Two stacked 2x2 frames. At 200%, each source pixel of the chosen frame
+    // must survive independently within a single logical point.
+    let mut image = ImageData { width: 2, height: 4, rgba: vec![0; 16] };
+    for red in [10, 20, 30, 40] {
+        image.rgba.extend_from_slice(&[red, 0, 0, 255]);
+    }
+    let mut out = Pixmap::new(SIZE.0 * 2, SIZE.1 * 2).unwrap();
+    blit(&mut out, &image, Rect::new(10., 52., 1., 1.), Some(Frame { index: 1, height: 2 }));
+    for (x, y, red) in [(20, 104, 10), (21, 104, 20), (20, 105, 30), (21, 105, 40)] {
+        assert_eq!(out.pixel(x, y).unwrap().red(), red);
+    }
+    assert_eq!(out.pixel(22, 105).unwrap().alpha(), 0);
 }

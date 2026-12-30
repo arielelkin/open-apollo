@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "base/source/fstreamer.h"
+#include "pluginterfaces/gui/iplugview.h"
+#include "pluginterfaces/gui/iplugviewcontentscalesupport.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
 #include "pluginterfaces/vst/ivstprefetchablesupport.h"
 #include "public.sdk/source/common/memorystream.h"
@@ -62,6 +64,29 @@ int main(int argc, char** argv) {
     check(component->getControllerClassId(cid) == kResultOk);
     auto controller = factory.createInstance<IEditController>(cid);
     check(controller && controller->initialize(nullptr) == kResultOk);
+#ifdef OA_EDITOR
+    // A host may set its DPI before attaching an X11 window or supplying a frame.
+    {
+        auto view = owned(controller->createView(ViewType::kEditor));
+        FUnknownPtr<IPlugViewContentScaleSupport> scale(view);
+        check(view && scale);
+        auto dimensions = [&](int width, int height) {
+            ViewRect size;
+            check(view->getSize(&size) == kResultOk && size.getWidth() == width && size.getHeight() == height);
+        };
+        dimensions(820, 346);
+        check(scale->setContentScaleFactor(2.f) == kResultTrue);
+        dimensions(1640, 692);
+        check(scale->setContentScaleFactor(0.f) != kResultTrue);
+        dimensions(1640, 692);
+        check(scale->setContentScaleFactor(4.f) == kResultTrue);
+        dimensions(2460, 1038);
+        check(scale->setContentScaleFactor(1.25f) == kResultTrue);
+        dimensions(1025, 433);
+        check(scale->setContentScaleFactor(1.f) == kResultTrue);
+        dimensions(820, 346);
+    }
+#endif
     FUnknownPtr<IAudioProcessor> processor(component);
     FUnknownPtr<IPrefetchableSupport> prefetch(component);
     PrefetchableSupport preference = kIsYetPrefetchable;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // The DAW owns the UI thread, undo, automation and presets. Its controller
 // is the only link between this X11 child and the processor.
+#include "pluginterfaces/gui/iplugviewcontentscalesupport.h"
 #include "public.sdk/source/vst/vsteditcontroller.h"
 #include "parameters.h"
 #include "insert.h"
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <vector>
 
 namespace oa {
@@ -17,9 +19,10 @@ using namespace Steinberg::Vst;
 namespace {
 
 constexpr int width = 820, faceHeight = 280, height = faceHeight + 66;
-constexpr int firstFader = 196, faderSpacing = 136, faderWidth = 116;
+constexpr int zoomX = 174, zoomWidth = 52;
+constexpr int firstFader = 242, faderSpacing = 122, faderWidth = 108;
 constexpr int noEdit = -1;
-constexpr int artworkButton = -2;
+constexpr int artworkButton = -2, zoomButton = -3;
 constexpr unsigned amber = 0xffc46e, label = 0xe9e9e3, gray = 0xa9b3b8;
 
 void color(cairo_t* c, unsigned rgb) {
@@ -74,7 +77,7 @@ struct Signal {
     }
 };
 
-void footer(cairo_t* c, const Values& v, const Signal& signal, int current, bool art, bool missing) {
+void footer(cairo_t* c, const Values& v, const Signal& signal, int current, bool art, bool missing, double scale) {
     constexpr const char* states[count] = {"Disconnected", "Awaiting return", "DSP connected",
         "Interrupted", "Real time only", "Use 48 kHz", "Simulation", "Block too large", "Preset too late"};
     constexpr const char* sync[controlStateCount] = {"", "Fixed preset", "Applying", "Synced"};
@@ -123,11 +126,14 @@ void footer(cairo_t* c, const Values& v, const Signal& signal, int current, bool
         box(c, x + offset - 4, 313, 8, 16, 0x080c10);
         box(c, x + offset - 3, 314, 6, 14, label);
     }
+    char zoom[12];
+    std::snprintf(zoom, sizeof(zoom), "%.0f%%", scale * 100.);
+    button(c, zoomX, zoomWidth, zoom, false);
     button(c, 610, 84, missing ? "NO ART" : "UA PANEL", art);
     button(c, 706, 94, signal.bypassed ? "BYPASSED" : "BYPASS", signal.bypassed);
 }
 
-class View final : public EditorView, public Linux::ITimerHandler {
+class View final : public EditorView, public IPlugViewContentScaleSupport, public Linux::ITimerHandler {
     FUnknownPtr<Linux::IRunLoop> loop;
     xcb_connection_t* x = nullptr;
     xcb_window_t window = 0;
@@ -136,9 +142,24 @@ class View final : public EditorView, public Linux::ITimerHandler {
     std::vector<uint32_t> pixels;
     int changing = noEdit;
     int lastX = 0, lastY = 0;
-    double dragValue = 0.;
+    double dragValue = 0., maxZoom = 3.;
     bool dirty = true, art = false, missing = false, ticking = false;
     Values previous{};
+
+    double scale() const { return rect.getWidth() / double(width); }
+    int facePixels() const { return int(std::lround(faceHeight * scale())); }
+    double footerScale() const { return (rect.getHeight() - facePixels()) / double(height - faceHeight); }
+
+    void zoom(bool backwards) {
+        // Keep the size button accessible even on smaller displays.
+        constexpr double levels[] = {.75, 1., 1.25, 1.5, 1.75, 2., 2.5, 3.};
+        const auto first = std::begin(levels), last = std::end(levels);
+        const auto next = std::upper_bound(first, last, scale());
+        const auto current = std::lower_bound(first, last, scale());
+        const auto target = backwards ? (current == first ? first : current - 1)
+                                      : (next == last || *next > maxZoom ? first : next);
+        setContentScaleFactor(float(*target));
+    }
 
     void draw() {
         Values v{};
@@ -153,20 +174,24 @@ class View final : public EditorView, public Linux::ITimerHandler {
             knobs[i] = float(normalized(drive + i, v[drive + i]));
         const Signal signal(v);
         auto* rgba = reinterpret_cast<uint8_t*>(pixels.data());
-        if (!oa_legacy_render(face, rgba, knobs.data(), signal.meter(v[reduction]),
-                              changing >= int(drive) ? changing - int(drive) : noEdit))
+        if (!oa_legacy_render_sized(face, rgba, pixels.size() * sizeof(uint32_t), rect.getWidth(), facePixels(),
+                                    knobs.data(), signal.meter(v[reduction]),
+                                    changing >= int(drive) ? changing - int(drive) : noEdit))
             return;
         // The shared renderer is opaque RGBA. Cairo RGB24 is native 0x00RRGGBB.
         for (std::size_t i = 0; i < pixels.size(); ++i) {
             auto* p = rgba + 4 * i;
             pixels[i] = (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | p[2];
         }
-        auto* image = cairo_image_surface_create_for_data(rgba, CAIRO_FORMAT_RGB24, width,
-                                                         faceHeight, width * 4);
+        auto* image = cairo_image_surface_create_for_data(rgba, CAIRO_FORMAT_RGB24, rect.getWidth(),
+                                                         facePixels(), rect.getWidth() * 4);
         auto* c = cairo_create(surface);
         cairo_set_source_surface(c, image, 0, 0);
         cairo_paint(c);
-        footer(c, v, signal, changing, art, missing);
+        cairo_translate(c, 0, facePixels());
+        cairo_scale(c, scale(), footerScale());
+        cairo_translate(c, 0, -faceHeight);
+        footer(c, v, signal, changing, art, missing, scale());
         cairo_destroy(c);
         cairo_surface_destroy(image);
         cairo_surface_flush(surface);
@@ -194,13 +219,18 @@ class View final : public EditorView, public Linux::ITimerHandler {
         }
     }
 
-    int hit(int px, int py, float& step) {
-        if (py < faceHeight) {
+    int hit(int xPixel, int yPixel, float& step) {
+        const int px = int(xPixel / scale());
+        if (yPixel < facePixels()) {
+            const int py = yPixel * faceHeight / facePixels();
             auto index = oa_legacy_hit(face, px, py, &step);
             return index < 0 ? noEdit : int(drive) + index;
         }
+        const int py = faceHeight + int((yPixel - facePixels()) / footerScale());
         if (py < 292 || py > 333)
             return noEdit;
+        if (px >= zoomX && px < zoomX + zoomWidth)
+            return zoomButton;
         if (px >= 706 && px < 800)
             return bypass;
         if (px >= 610 && px < 694)
@@ -222,8 +252,13 @@ class View final : public EditorView, public Linux::ITimerHandler {
         bool wheel = e.detail != 1;
         float step = -1;
         int id = hit(e.event_x, e.event_y, step);
-        if (id == noEdit || (wheel && (id == artworkButton || id == bypass)))
+        // A resize can move a knob under the pointer during a wheel gesture.
+        if (id == noEdit || (wheel && (id == artworkButton || id == bypass || id == zoomButton)))
             return;
+        if (id == zoomButton) {
+            zoom(e.state & XCB_MOD_MASK_SHIFT);
+            return;
+        }
         if (id == artworkButton) {
             bool enable = !art;
             art = oa_legacy_artwork(face, enable) != 0;
@@ -256,7 +291,8 @@ class View final : public EditorView, public Linux::ITimerHandler {
     void move(const xcb_motion_notify_event_t& e) {
         if (changing == noEdit)
             return;
-        int dx = e.event_x - lastX, dy = lastY - e.event_y;
+        double dx = (e.event_x - lastX) / scale();
+        double dy = (lastY - e.event_y) * double(faceHeight) / facePixels();
         lastX = e.event_x;
         lastY = e.event_y;
         // Match rack's linear knob gesture and plugin-ui's 200 point span.
@@ -302,8 +338,42 @@ public:
     ~View() override { cleanup(); }
     DEFINE_INTERFACES
         DEF_INTERFACE(Linux::ITimerHandler)
+        DEF_INTERFACE(IPlugViewContentScaleSupport)
     END_DEFINE_INTERFACES(EditorView)
     REFCOUNT_METHODS(EditorView)
+
+    tresult PLUGIN_API setContentScaleFactor(ScaleFactor factor) override {
+        if (!std::isfinite(factor) || factor <= 0.f)
+            return kInvalidArgument;
+        factor = std::clamp(factor, .5f, 3.f);
+        ViewRect wanted(0, 0, int(std::lround(width * factor)), int(std::lround(height * factor)));
+        if (wanted.getWidth() == rect.getWidth() && wanted.getHeight() == rect.getHeight())
+            return kResultTrue;
+        // Hosts can set the initial scale even before setFrame. Once there is a
+        // frame, only commit the new dimensions in the host's onSize callback.
+        return plugFrame ? plugFrame->resizeView(this, &wanted) : onSize(&wanted);
+    }
+
+    tresult PLUGIN_API onSize(ViewRect* size) override {
+        if (!size)
+            return kInvalidArgument;
+        const auto w = int64_t(size->right) - size->left;
+        const auto h = int64_t(size->bottom) - size->top;
+        if (w < width / 2 || w > width * 3 || std::abs(h - w * double(height) / width) > 1.)
+            return kInvalidArgument;
+        if (w != rect.getWidth() || h != rect.getHeight()) {
+            end();
+            pixels.resize(w * std::lround(faceHeight * double(w) / width));
+            if (surface) {
+                const uint32_t dimensions[] = {uint32_t(w), uint32_t(h)};
+                xcb_configure_window(x, window, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, dimensions);
+                cairo_xcb_surface_set_size(surface, w, h);
+                xcb_flush(x);
+            }
+            dirty = true;
+        }
+        return EditorView::onSize(size);
+    }
 
     tresult PLUGIN_API isPlatformTypeSupported(FIDString type) override {
         return type && !std::strcmp(type, kPlatformTypeX11EmbedWindowID) ? kResultTrue : kResultFalse;
@@ -329,8 +399,11 @@ public:
         for (auto s = xcb_setup_roots_iterator(xcb_get_setup(x)); s.rem; xcb_screen_next(&s))
             for (auto d = xcb_screen_allowed_depths_iterator(s.data); d.rem; xcb_depth_next(&d))
                 for (auto v = xcb_depth_visuals_iterator(d.data); v.rem; xcb_visualtype_next(&v))
-                    if (v.data->visual_id == attrs->visual)
+                    if (v.data->visual_id == attrs->visual) {
                         visual = v.data;
+                        maxZoom = std::min(.95 * s.data->width_in_pixels / width,
+                                           .8 * s.data->height_in_pixels / height);
+                    }
         std::free(attrs);
         if (!visual || !(face = oa_legacy_create()))
             return failed();
@@ -339,13 +412,13 @@ public:
                               XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_BUTTON_1_MOTION |
                               XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_VISIBILITY_CHANGE;
         auto create = xcb_create_window_checked(x, XCB_COPY_FROM_PARENT, window, parentId,
-            0, 0, width, height, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, visual->visual_id,
+            0, 0, rect.getWidth(), rect.getHeight(), 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, visual->visual_id,
             XCB_CW_EVENT_MASK, &mask);
         if (auto* error = xcb_request_check(x, create)) {
             std::free(error);
             return failed();
         }
-        surface = cairo_xcb_surface_create(x, window, visual, width, height);
+        surface = cairo_xcb_surface_create(x, window, visual, rect.getWidth(), rect.getHeight());
         if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS ||
             loop->registerTimer(this, 24) != kResultOk)
             return failed();

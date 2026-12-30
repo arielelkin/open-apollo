@@ -33,17 +33,25 @@ fn regions() -> impl Iterator<Item = (Rect, u16, Option<u16>)> {
     knobs.chain(bank)
 }
 
+fn transform(pixmap: &Pixmap) -> Transform {
+    Transform::from_scale(pixmap.width() as f32 / SIZE.0 as f32, pixmap.height() as f32 / SIZE.1 as f32)
+}
+
 fn draw_svg(pixmap: &mut Pixmap, svg: &str, options: &usvg::Options) {
     let tree = usvg::Tree::from_str(svg, options).expect("internal vector drawing");
-    resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
+    resvg::render(&tree, transform(pixmap), &mut pixmap.as_mut());
 }
 
 fn overlay() -> String {
     r#"<svg xmlns="http://www.w3.org/2000/svg" width="820" height="280" font-family="DejaVu Sans, sans-serif" font-weight="bold" font-size="12" text-anchor="middle" fill="ivory">"#.to_owned()
 }
 
-fn face(options: &usvg::Options) -> Pixmap {
-    let mut surface = Pixmap::new(SIZE.0, SIZE.1).unwrap();
+fn face(options: &usvg::Options, size: (u32, u32), art: Option<&artwork::Artwork>) -> Pixmap {
+    let mut surface = Pixmap::new(size.0, size.1).unwrap();
+    if let Some(art) = art {
+        art.background(&mut surface, options);
+        return surface;
+    }
     draw_svg(&mut surface, include_str!("legacy.svg"), options);
     let mut marks = overlay();
     marks.push_str(r##"<defs>
@@ -135,8 +143,21 @@ impl LegacyPanel {
                 Arc::new(fonts)
             })
             .clone();
-        Self { base: face(&options), options, art: None, controls: Mutex::default() }
+        Self { base: face(&options, SIZE, None), options, art: None, controls: Mutex::default() }
     }
+
+    /// Raster resolution only. Control regions remain in the logical SIZE coordinate space.
+    pub fn resize(&mut self, size: (u32, u32)) -> bool {
+        if !(SIZE.0 / 2..=SIZE.0 * 3).contains(&size.0) || !(SIZE.1 / 2..=SIZE.1 * 3).contains(&size.1) {
+            return false;
+        }
+        if (self.base.width(), self.base.height()) != size {
+            self.base = face(&self.options, size, self.art.as_deref());
+            *self.controls.get_mut() = None;
+        }
+        true
+    }
+
     pub fn set_artwork(&mut self, enabled: bool) -> bool {
         let lib = if enabled && self.art.is_none() { PluginSpecLibrary::locate() } else { None };
         self.select_artwork(enabled, lib.as_ref())
@@ -144,17 +165,14 @@ impl LegacyPanel {
 
     fn select_artwork(&mut self, enabled: bool, lib: Option<&PluginSpecLibrary>) -> bool {
         if enabled != self.art.is_some() {
-            if enabled {
-                let mut base = self.base.clone();
-                let Some(art) = lib.and_then(|lib| artwork::Artwork::load(lib, &mut base, &self.options)) else {
-                    return false;
-                };
-                self.base = base;
-                self.art = Some(Box::new(art));
+            let art = if enabled {
+                let Some(art) = lib.and_then(artwork::Artwork::load) else { return false };
+                Some(Box::new(art))
             } else {
-                self.art = None;
-                self.base = face(&self.options);
-            }
+                None
+            };
+            self.base = face(&self.options, (self.base.width(), self.base.height()), art.as_deref());
+            self.art = art;
             *self.controls.get_mut() = None;
         }
         self.art.is_some()
@@ -203,15 +221,9 @@ impl LegacyPanel {
             path.close();
             let mut paint = Paint::default();
             paint.set_color_rgba8(161, 49, 28, 255);
-            out.fill_path(
-                &path.finish().unwrap(),
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+            out.fill_path(&path.finish().unwrap(), &paint, FillRule::Winding, transform(&out), None);
         }
-        ImageData { width: SIZE.0, height: SIZE.1, rgba: out.take() }
+        ImageData { width: out.width(), height: out.height(), rgba: out.take() }
     }
 
     fn draw_controls(&self, values: [f32; 5], active: i32, metering: bool, mode: [f32; 2]) -> Pixmap {
@@ -228,9 +240,13 @@ impl LegacyPanel {
             let color = if active == i as i32 { "#fff" } else { "#ffcb78" };
             // The arc follows the dial's 270° sweep, inside the engraved ticks.
             let travel = (270. * v).to_radians() * 46.;
-            write!(layer,r##"<g transform="translate({x} {Y}) scale({scale})" stroke="{color}" fill="none">
+            write!(
+                layer,
+                r##"<g transform="translate({x} {Y}) scale({scale})" stroke="{color}" fill="none">
                 <circle r="46" transform="rotate(135)" stroke-dasharray="{travel} 300" stroke-width="2"/>
-                <path transform="rotate({angle})" d="M0 -35v16" stroke-width="4" stroke-linecap="round"/></g>"##).unwrap();
+                <path transform="rotate({angle})" d="M0 -35v16" stroke-width="4" stroke-linecap="round"/></g>"##
+            )
+            .unwrap();
             let value = readout(i, v);
             write!(layer, r#"<text x="{x}" y="226" font-size="14" fill="{color}">{value}</text>"#).unwrap();
         }

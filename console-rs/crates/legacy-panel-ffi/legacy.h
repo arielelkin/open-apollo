@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -15,6 +16,10 @@ int oa_legacy_artwork(void* panel, int enabled);
 // Ratio (4,8,12,20,ALL), normalized needle or NaN, active parameter or -1.
 // Returns 1 on success.
 int oa_legacy_render(void* panel, uint8_t* rgba, const float* values, float needle, int active);
+// Same contract at a requested resolution, with capacity in bytes. Hit coordinates
+// stay in the 820 x 280 design space, independent of output resolution.
+int oa_legacy_render_sized(void* panel, uint8_t* rgba, size_t capacity, uint32_t width,
+                           uint32_t height, const float* values, float needle, int active);
 // Returns the parameter index or -1. Writes -1 for drag, normalized step for tap.
 int oa_legacy_hit(void* panel, int x, int y, float* choice);
 

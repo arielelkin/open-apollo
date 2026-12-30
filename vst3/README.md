@@ -8,9 +8,13 @@ The [isolated owner](#supervised-hardware-protocol) is for development.
 Without an owner a fully wet instance is silent. **Bypass** still returns
 the latency-compensated source.
 
-**Validation.** Ardour 8.4 played a saved mono track through an authorized
-1176LN Legacy on a physical Twin MkII DUO at 48 kHz using the isolated
-owner. The combined desktop profile still needs a hardware trial.
+**Validation.** In Ardour 8.4 on a Twin MkII DUO at 48 kHz, the combined
+desktop profile recorded a dry mono vocal while Console was open. Inserting
+the authorized 1176LN Legacy on that track allowed live edits and playback
+through headphones. Bypass aligned with the dry take to the sample. With
+levels matched, the RMS difference between two vocal phrases fell from
+8.1 dB to 1.8 dB. The saved project reopened with the same settings.
+The wet render differed by 0.03% RMS after reopening in this run.
 
 The [live measurements](#live-controls-in-ardour) cover all five
 settings before playback, Output automation and gain-reduction readings.
@@ -46,8 +50,9 @@ source at zero sample offset. Fast export lost the wet signal.
    Leave the original take in place. Save the session.
 4. Confirm **DSP connected** and **Synced** again, with **Bypass** off.
    Use **Session → Export → Export to Audio File(s)…** (Alt+E).
-   Under **Time Span**, check **RT** for each selected range on every
-   export. Choose only the Master under **Channels** and export WAV at
+   Under **Time Span**, click **RT** in each selected range's row on every
+   export. In Ardour 8.4 the global check alone left a silent wet render
+   in this test. Choose only the Master under **Channels** and export WAV at
    48 kHz. Check the entire file before sharing. **Quick Export**, region export
    and other offline renders cannot produce the hardware return.
    Alternatively, [print to a second audio track](#print-a-processed-copy)
@@ -183,8 +188,10 @@ the level by 3.00–3.18 dB while the compressor was still responding.
 
 The default editor uses [Console's artwork-independent
 panel](../console-rs/crates/plugin-ui/README.md). It works without the UA
-images. Hosts without X11 embedding and a VST3 Linux run loop can use
-their generic editor. To enable **UA PANEL**, use the matching
+images. The editor follows the host's VST3 scale when supplied. Click the
+percentage in the footer to zoom in or Shift-click to zoom out. The same
+scale applies to both panels. Hosts without X11 embedding and a VST3
+Linux run loop can use their generic editor. To enable **UA PANEL**, use the matching
 `PluginSpec_ua_1176ln_legacy.json` and recipes from the open-apollo panel
 data, then run the importer against your own installation.
 
