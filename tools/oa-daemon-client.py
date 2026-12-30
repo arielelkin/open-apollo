@@ -373,7 +373,7 @@ def cmd_panel(conn: Conn, args) -> int:
     if observer:
         conn.send(f"subscribe {pulse}")
         hint = "48V and Pad are MIC settings. " if stored_mic else ""
-        print(f"Read-only TCP panel. {hint}Null means unavailable.", file=sys.stderr)
+        twin.control_diagnostic(f"Read-only TCP panel. {hint}Null means unavailable.")
     online = "/devices/0/DeviceOnline/value"
     paths = {path for _, _, group in rows for path in group} | {online}
     for path in sorted(paths):
@@ -516,8 +516,7 @@ def cmd_monitor(conn: Conn, args) -> int:
         if layout.owner == "PanelControls":
             return twin.runtime_request(conn, tree, layout, args, accept_offer, direct_label)
         return twin.supervised_request(args, props[layout.owner].get("value"), accept_offer, direct_label)
-    print("No matching local panel backend available", file=sys.stderr)
-    return 1
+    return twin.control_result(args, "unavailable", "No matching local panel backend available")
 
 
 def accept_offer(args, offer, confirmation):
@@ -526,8 +525,7 @@ def accept_offer(args, offer, confirmation):
         channel.connect(args.socket)
         _, uid, _ = struct.unpack("3i", channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         if uid != os.getuid() or uid == 0:
-            print("Wrong local monitor owner", file=sys.stderr)
-            return 1
+            return twin.control_result(args, "declined", "Wrong local monitor owner")
         runtime = confirmation is None
         expected = f"{'applied' if runtime else 'verified'} {offer}\n".encode()
         declined = f"declined {offer}\n".encode()
@@ -544,26 +542,23 @@ def accept_offer(args, offer, confirmation):
                 data = channel.recv(len(declined) + 1 - len(reply))
                 if not data:
                     if runtime and reply == declined:
-                        print("Panel change declined before dispatch", file=sys.stderr)
-                        return 1
+                        return twin.control_result(args, "declined", "Panel change declined before dispatch")
                     if runtime and getattr(args, "allow_changed", False) and reply == changed:
-                        print("Panel changed again after the write. Check the current setting. Do not retry.",
-                              file=sys.stderr)
-                        return 1
+                        return twin.control_result(
+                            args, "changed", "Panel changed again after the write. Check the current setting. Do not retry.")
                     if reply == expected:
                         if confirmation:
-                            print(confirmation)
+                            return twin.control_result(args, "confirmed", confirmation)
                         return 0
                     break
                 reply += data
         except (OSError, KeyboardInterrupt):
             pass
     if args.verb == "direct" or (args.verb == "input" and args.operation in ("direct", "monitor", "mute")):
-        print("Direct monitoring may still be on. Mute MON and lower HP to minimum. Do not retry.",
-              file=sys.stderr)
+        message = "Direct monitoring may still be on. Mute MON and lower HP to minimum. Do not retry."
     else:
-        print("Panel result unknown. Stop and check the hardware. Do not retry.", file=sys.stderr)
-    return 1
+        message = "Panel result unknown. Stop and check the hardware. Do not retry."
+    return twin.control_result(args, "unknown", message)
 
 
 def audio_session(folder):
@@ -748,9 +743,7 @@ def main(argv=None) -> int:
     try:
         conn = Conn(args.host, args.port, args.timeout)
     except OSError as e:
-        print(f"cannot connect to {args.host}:{args.port}: {e}",
-              file=sys.stderr)
-        return 2
+        return twin.control_result(args, "unavailable", f"cannot connect to {args.host}:{args.port}: {e}", status=2)
     with conn.sock:
         try:
             if args.verb == "input" or (args.verb == "direct" and args.socket is not None):
@@ -758,8 +751,10 @@ def main(argv=None) -> int:
             return {"set": cmd_request, "get": cmd_request, "direct": cmd_request,
                     "watch": cmd_watch, "panel": cmd_panel, "monitor": cmd_monitor}[args.verb](conn, args)
         except OSError as error:
-            print(f"Connection failed: {error}", file=sys.stderr)
-            return 1
+            message = f"Connection failed: {error}"
+            if twin.json_control(args) and getattr(args, "panel_dispatched", False):
+                return twin.control_result(args, "unknown", f"{message}. Check the hardware. Do not retry.")
+            return twin.control_result(args, "unavailable", message)
 
 
 if __name__ == "__main__":

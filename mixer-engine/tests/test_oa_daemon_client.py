@@ -526,6 +526,91 @@ def control_command(client, monkeypatch, tree, command, result=None):
     return status, writes, requests
 
 
+@pytest.mark.parametrize("case,result,reads,writes", [
+    ("matched", "confirmed", 2, 1),
+    ("supervised", "confirmed", 1, 1),
+    ("wrong_tag", "unknown", 2, 1),
+    ("wrong_value", "unknown", 2, 1),
+    ("read_error", "unknown", 2, 1),
+    ("lost_receipt", "unknown", 1, 1),
+    ("superseded", "changed", 1, 1),
+    ("closed_stderr", "changed", 1, 1),
+    ("owner_declined", "declined", 1, 1),
+    ("unoffered", "declined", 1, 0),
+    ("offline", "unavailable", 1, 0),
+])
+def test_monitor_json_result(client, monkeypatch, capsys, case, result, reads, writes):
+    tree = control_map("desktop3 mute" if case != "unoffered" else "desktop3 mono")
+    offer = f"{TOKEN} mute 0"
+    if case == "offline":
+        tree["properties"]["DeviceOnline"]["value"] = False
+    elif case == "supervised":
+        offer = f"{TOKEN} 0 1 0 0"
+        props = tree["properties"]
+        props["PanelMonitorOffer"] = props.pop("PanelControls")
+        props["PanelMonitorOffer"]["value"] = offer
+    requests = []
+
+    def replies(*_):
+        if len(requests) == 1:
+            yield dict(path="/devices/0", parameters=dict(func_id=1), data=tree)
+        else:
+            if case == "read_error":
+                raise OSError("observer disconnected")
+            yield dict(path="/devices/0/outputs/4/Mute/value",
+                       parameters=dict(func_id=1 if case == "wrong_tag" else 2),
+                       data=case == "wrong_value")
+
+    conn = SimpleNamespace(sock=nullcontext(), send=requests.append, messages=replies)
+    monkeypatch.setattr(client, "Conn", lambda *_: conn)
+    monkeypatch.setattr(client.os, "getuid", lambda: 1000)
+    sock = MagicMock()
+    peer = sock.return_value.__enter__.return_value
+    peer.getsockopt.return_value = client.struct.pack("3i", 1, 1000, 1000)
+    receipt = {"supervised": "verified", "superseded": "changed", "closed_stderr": "changed",
+               "owner_declined": "declined"}.get(case, "applied")
+    peer.recv.side_effect = [b""] if case == "lost_receipt" else [f"{receipt} {offer}\n".encode(), b""]
+    monkeypatch.setattr(client.socket, "socket", sock)
+    if case == "closed_stderr":
+        stream = MagicMock()
+        stream.write.side_effect = BrokenPipeError()
+        monkeypatch.setattr(client.sys, "stderr", stream)
+    assert client.main("monitor --json --socket /unused mute off".split()) == (result != "confirmed")
+    out, err = capsys.readouterr()
+    assert json.loads(out) == dict(result=result, control="monitor", operation="mute", requested="off")
+    assert bool(err) == (result != "confirmed" and case != "closed_stderr")
+    if result in ("unknown", "changed") and case != "closed_stderr":
+        assert "Do not retry" in err
+    assert len(requests) == reads
+    if writes:
+        peer.sendall.assert_called_once_with(f"{offer}\n".encode())
+    else:
+        sock.assert_not_called()
+
+
+@pytest.mark.parametrize("fresh", [True, False])
+def test_input_json_result_requires_fresh_readback(client, monkeypatch, capsys, fresh):
+    tree = control_map("desktop3 gain1")
+    after = deepcopy(tree)
+    first_input_and_monitor_fields(after)["Gain"]["value"] = 40
+    if fresh:
+        after["properties"]["PanelControls"]["value"] = "b" * 32 + " desktop3 gain1"
+    result = "confirmed" if fresh else "unknown"
+    status, writes, reads = control_command(client, monkeypatch, tree, "input --json 1 gain 40", after)
+    assert (status, writes, len(reads)) == (int(not fresh), [f"{TOKEN} gain1 40"], 2)
+    out, err = capsys.readouterr()
+    assert json.loads(out) == dict(result=result, control="input", input=1, operation="gain", requested=40)
+    assert bool(err) == (not fresh)
+
+
+def test_input_json_connection_failure(client, monkeypatch, capsys):
+    monkeypatch.setattr(client, "Conn", MagicMock(side_effect=OSError("offline")))
+    assert client.main("input --json --socket /unused 2 phase on".split()) == 2
+    out, err = capsys.readouterr()
+    assert json.loads(out) == dict(result="unavailable", control="input", input=2, operation="phase", requested="on")
+    assert "cannot connect" in err
+
+
 def test_cli_discovers_only_desktop_socket_basenames(client, monkeypatch):
     tree = control_map("mute")
     prop = tree["properties"]["PanelControls"]
@@ -1262,7 +1347,8 @@ def test_twin_controls_share_one_physical_output_pair(client, monkeypatch, super
     assert "/devices/0/outputs/4/CRMonitorLevel/value" in paths
 
 
-def test_fx_unknown_after_lost_reply_never_resends(client, monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("closed_stderr", [False, True])
+def test_fx_unknown_after_lost_reply_never_resends(client, monkeypatch, tmp_path, capsys, closed_stderr):
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     (tmp_path / "open-apollo").mkdir(mode=0o700)
     monkeypatch.setattr(client, "Conn", MagicMock(side_effect=AssertionError))
@@ -1276,11 +1362,15 @@ def test_fx_unknown_after_lost_reply_never_resends(client, monkeypatch, tmp_path
     revision = "f" * 24
     peer.recv.side_effect = [json.dumps(dict(result="status", revision=revision)).encode(), b""]
     peer.send.side_effect = len
+    if closed_stderr:
+        stream = MagicMock()
+        stream.write.side_effect = BrokenPipeError()
+        monkeypatch.setattr(client.sys, "stderr", stream)
     assert client.main(["fx", "--json", "clear", "2", "1176-rec"]) == 1
     peer.send.assert_called_once_with(f"{revision} clear 2 1176-rec".encode())
     out, err = capsys.readouterr()
     assert json.loads(out) == {"result": "unknown"}
-    assert "Do not retry" in err
+    assert ("Do not retry" in err) != closed_stderr
 
 
 @pytest.mark.parametrize("command", ["fx load 1 1176", "fx clear 2", "fx load 0 neve88-mon",

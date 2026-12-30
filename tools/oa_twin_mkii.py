@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Apollo Twin MkII DUO desktop endpoints and local panel control protocol."""
+import json
 import math
 import os
 import re
@@ -402,6 +403,35 @@ def panel_target(tree, layout, args, hp_max=0, line_max=None, names=(), desktop3
     return key, target, path + "/value", expected
 
 
+def json_control(args):
+    return args.verb in ("input", "monitor") and getattr(args, "json", False)
+
+
+def control_diagnostic(message):
+    # A closed diagnostics pipe must not be mistaken for a transport
+    # error and replace or duplicate a hardware receipt on stdout.
+    if sys.stderr is not None:
+        try:
+            print(message, file=sys.stderr)
+        except OSError:
+            pass
+
+
+def control_result(args, result, message, *, status=1):
+    confirmed = result == "confirmed"
+    as_json = json_control(args)
+    if as_json:
+        response = dict(result=result, control=args.verb, operation=args.operation, requested=args.value)
+        if args.verb == "input":
+            response["input"] = args.input
+        print(json.dumps(response, separators=(",", ":"), allow_nan=False), flush=True)
+    if not confirmed:
+        control_diagnostic(message)
+    elif not as_json:
+        print(message)
+    return 0 if confirmed else status
+
+
 def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
     try:
         prop = tree["properties"]["PanelControls"]
@@ -432,10 +462,10 @@ def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
                     raise ValueError("expected a MIC input")
                 settings[args.input - 1]["Pad"] = expected
     except (ValueError, KeyError, TypeError, AttributeError) as error:
-        print(f"No change sent ({error})", file=sys.stderr)
-        return 1
+        return control_result(args, "declined", f"No change sent ({error})")
     if accept_offer(args, f"{nonce} {key} {target}", None):
         return 1
+    args.panel_dispatched = True
     # The receipt is bound to the exact local operation. Also require a
     # tagged native readback from the same observer connection.
     if source or preamp or link:
@@ -462,12 +492,10 @@ def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
                 value = readback(after, path.removesuffix("/value"))
                 confirmed = value == expected and isinstance(value, bool) == isinstance(expected, bool)
             if confirmed:
-                print(f"Panel confirmed {key} {args.value}")
-                return 0
+                return control_result(args, "confirmed", f"Panel confirmed {key} {args.value}")
         except (KeyError, ValueError, TypeError, AttributeError):
             pass
-        print("Panel readback changed or missing. Check the hardware. Do not retry.", file=sys.stderr)
-        return 1
+        return control_result(args, "unknown", "Panel readback changed or missing. Check the hardware. Do not retry.")
     if key in MIX_KEYS:
         conn.send(f"get {path}?recursive=1&func_id=2&propfilter=InputMonitoring,MonitorMute,DirectMonitor")
     elif key == "link":
@@ -490,8 +518,7 @@ def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
                     break
             except (KeyError, ValueError, TypeError, AttributeError):
                 break
-            print(f"Input {args.input} {args.operation} {args.value.upper()}")
-            return 0
+            return control_result(args, "confirmed", f"Input {args.input} {args.operation} {args.value.upper()}")
         if key == "link":
             try:
                 if not all(readback(value, base + "/Stereo") is expected for base in PAIR):
@@ -502,34 +529,29 @@ def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
         if ("error" not in msg and value == expected and
                 isinstance(value, bool) == isinstance(expected, bool)):
             if key.startswith("direct"):
-                print(direct_label(value, args.input))
+                message = direct_label(value, args.input)
             else:
-                print(f"Panel confirmed {key} {args.value}")
-            return 0
+                message = f"Panel confirmed {key} {args.value}"
+            return control_result(args, "confirmed", message)
         break
-    print("Panel readback changed or missing. Check the hardware. Do not retry.", file=sys.stderr)
-    return 1
+    return control_result(args, "unknown", "Panel readback changed or missing. Check the hardware. Do not retry.")
 
 
 def supervised_request(args, offer, accept_offer, direct_label):
     if args.verb == "input" or (args.verb == "monitor" and args.operation not in ("level", "mute")):
-        print("No local panel control available", file=sys.stderr)
-        return 1
+        return control_result(args, "declined", "No local panel control available")
     if args.verb == "direct":
         requested = f"direct {args.input} {args.value}"
         if not isinstance(offer, str) or not re.fullmatch(r"[a-f0-9]{32} " + requested, offer):
-            print("No matching direct monitor change offered", file=sys.stderr)
-            return 1
+            return control_result(args, "declined", "No matching direct monitor change offered")
         return accept_offer(args, offer, direct_label(args.value, args.input))
     if not isinstance(offer, str) or not re.fullmatch(r"[a-f0-9]{32} [0-9]{1,3} [01] [0-9]{1,3} [01]", offer):
-        print("No supervised monitor change available", file=sys.stderr)
-        return 1
+        return control_result(args, "declined", "No supervised monitor change available")
     old, muted, new, target = map(int, offer.split()[1:])
     if (max(old, new) > 192 or
             (args.operation == "level" and (old == new or muted != target or args.value != (new-192)/2)) or
             (args.operation == "mute" and (old != new or muted == target or args.value != ("on" if target else "off")))):
-        print("Requested change does not match the offered MON transition", file=sys.stderr)
-        return 1
+        return control_result(args, "declined", "Requested change does not match the offered MON transition")
     return accept_offer(args, offer, f"Verified MON {(new-192)/2:.1f} dB, mute {'on' if target else 'off'}")
 
 
@@ -561,6 +583,7 @@ def add_controls(sub):
             (mon, OUTPUTS, "absolute dB for level or hp, otherwise on or off"),
             (inp, INPUTS | MIX, "mic or line for source, whole dB for gain, otherwise on or off")):
         control.add_argument("--socket", help="private session socket (default current desktop session or monitor.sock)")
+        control.add_argument("--json", action="store_true", help="print one JSON control result")
         control.add_argument("operation", choices=tuple(options))
         control.add_argument("value", help=value_help)
 

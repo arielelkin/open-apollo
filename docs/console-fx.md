@@ -30,6 +30,25 @@ oa-daemon-client fx --json list
 
 Panel snapshots group input, output and meter values from the same update. `watch --json` emits individual events on the native paths listed in a snapshot. Paths use zero-based indices. The `input` and `fx` commands number inputs from 1.
 
+## Confirming input and monitor changes
+
+```sh
+oa-daemon-client input --json 1 hpf on
+oa-daemon-client monitor --json mute on
+```
+
+Each command prints one JSON object with `result`, `control`, `operation`, `requested` and, for an input command, the one-based `input` number. The requested value is a number for dB settings and a string for switches and source settings. Diagnostics go to stderr. Argument errors use the usual CLI usage output.
+
+| Result | Meaning |
+| --- | --- |
+| `confirmed` | The session verified the requested setting. Desktop edits also passed the tagged observer readback. Exit status 0. |
+| `declined` | The request was refused before dispatch. |
+| `unavailable` | The client could not reach a matching local session before sending an edit. |
+| `changed` | The session verified the edit and observed another change afterward. Check the current setting. |
+| `unknown` | A receipt or matching readback was missing. The edit may have taken effect. |
+
+Every result other than `confirmed` exits with a nonzero status. Check the panel before continuing after `changed` or `unknown`. Do not retry automatically.
+
 ## Loading and editing an effect
 
 Use the complete effect ID in every edit. **MON records dry. REC prints the effect into the recording.** For example, on an empty input 1 with the Legacy 1176 installed, these commands load a monitor-only effect, set its output position and remove it.

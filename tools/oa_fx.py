@@ -14,6 +14,8 @@ import struct
 import sys
 import time
 
+from oa_twin_mkii import control_diagnostic
+
 NAME = "fx.sock"
 PARAMS = ("input", "output", "attack", "release", "ratio")
 EQ = ("lf", "lmf", "hmf", "hf", "eq")
@@ -77,7 +79,7 @@ def serve(directory, fx):
             listener.listen(2)
             endpoint = Endpoint(listener, fx)
         except OSError as error:
-            print(f"Console FX commands unavailable ({error})", file=sys.stderr)
+            control_diagnostic(f"Console FX commands unavailable ({error})")
         yield endpoint
     finally:
         if endpoint:
@@ -320,7 +322,7 @@ def report(args, state):
         # A lost write receipt retains the original minimal unknown result.
         if "inputs" in state or args.operation == "watch" or result == "unavailable":
             state["message"] = hints[result]
-        print(hints[result], file=sys.stderr)
+        control_diagnostic(hints[result])
     if args.json:
         print(json.dumps(state, separators=(",", ":")), flush=True)
     else:
@@ -429,5 +431,5 @@ def run(parser, args):
             return report(args, state)
     except (OSError, ValueError, TypeError, KeyError, IndexError, KeyboardInterrupt) as error:
         if not attempted:
-            print(f"Console FX unavailable ({error})", file=sys.stderr)
+            control_diagnostic(f"Console FX unavailable ({error})")
         return report(args, dict(result="unknown" if attempted else "unavailable"))
