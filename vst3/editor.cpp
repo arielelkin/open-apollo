@@ -29,6 +29,19 @@ constexpr int noEdit = -1;
 constexpr int artworkButton = -2, zoomButton = -3;
 constexpr unsigned amber = 0xffc46e, label = 0xe9e9e3, gray = 0xa9b3b8;
 
+// A trackpad can still send scroll events after the pointer has moved.
+// Only dials, sliders and scrolling banks respond to the wheel. The face
+// reports a nonnegative step when it hit a row of discrete choices.
+constexpr bool wheelTarget(int id, float step) {
+    if (id >= int(drive) && id < int(drive + knobCount))
+        return step < 0 || maxima[id - drive] >= 5;
+    return id >= int(sendTrim) && id <= int(mix);
+}
+static_assert(wheelTarget(drive, -1) && !wheelTarget(bypass, -1));
+// Both the LN Ratio and the 88RS EQ switch occupy the fifth control.
+static_assert(knobCount < 5 || maxima[4] >= 5 ||
+              (!wheelTarget(drive + 4, 0.75f) && !wheelTarget(drive + 4, 1)));
+
 void color(cairo_t* c, unsigned rgb) {
     cairo_set_source_rgb(c, ((rgb >> 16) & 255) / 255., ((rgb >> 8) & 255) / 255., (rgb & 255) / 255.);
 }
@@ -288,8 +301,7 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         bool wheel = e.detail != 1;
         float step = -1;
         int id = hit(e.event_x, e.event_y, step);
-        // A resize can move a knob under the pointer during a wheel gesture.
-        if (id == noEdit || (wheel && (id == artworkButton || id == bypass || id == zoomButton)))
+        if (id == noEdit || (wheel && !wheelTarget(id, step)))
             return;
         if (id == zoomButton) {
             zoom(e.state & XCB_MOD_MASK_SHIFT);

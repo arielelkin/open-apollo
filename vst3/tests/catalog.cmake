@@ -22,6 +22,8 @@ check_title(bx20   9 3 4 5 8 9)
 check_title(eqp   10 0 2 4)
 check_title(bx20st 11 3 4 5 8 9)
 check_title(eqpst 12 0 2 4)
+check_title(neve88legacy 15 16 20 23 26 15)
+check_title(neve88 16 37 34 31 27 26)
 
 function(check_pair key id)
     string(JSON width GET "${catalog}" ${key}st channels)

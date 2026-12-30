@@ -96,7 +96,8 @@ public:
                 parameters.addParameter(choices);
             } else {
                 // Normalized range only. Physical scales differ across titles.
-                auto* knob = new RangeParameter(spec.label, id, STR16("%"), 0, 100, 100 * defaults[id]);
+                auto* knob = new RangeParameter(spec.label, id, STR16("%"),
+                                                knobPercent(0.), 100, knobPercent(defaults[id]));
                 knob->setPrecision(3);
                 parameters.addParameter(knob);
             }

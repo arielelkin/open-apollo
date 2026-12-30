@@ -94,7 +94,9 @@ class LiveBroker {
     const int service;
     std::atomic<bool> stopping{false};
     std::thread thread;
-    enum Op : uint32_t { load = 1, activate = 2, release = 3, inputLoad = 4, inputRelease = 5 };
+    enum Op : uint32_t { load = 1, activate = 2, release = 3, inputLoad = 4, inputRelease = 5,
+                         inputSet = 6, inputMeter = 7 };
+    static constexpr uint32_t confirmed = 0x10000000;
     struct Packet { uint32_t op, seq, value; };
     static_assert(sizeof(Packet) == 12);
 
@@ -278,6 +280,11 @@ class LiveBroker {
             slot->edits = fd;
             return 0;
         }
+        if (!slot && (op == inputSet || op == inputMeter)) {
+            const auto maximum = op == inputMeter ? 65536u : 32768u;
+            return valid && (reply.value == 1 || (reply.value >= confirmed &&
+                             reply.value <= confirmed + maximum)) ? int(reply.value) : 2;
+        }
         if (!slot)
             return valid && reply.value <= 1 ? int(reply.value) : 2;
         if (valid && op == activate && slot->phase.load() == LiveSlot::held)
@@ -329,10 +336,22 @@ class LiveBroker {
     }
 
     int changeInput(const Packet& command) {
-        constexpr unsigned rec1176 = 13, mon1176 = 14;
+        if (command.op == inputSet || command.op == inputMeter) {
+            // Same packet as LOAD. Edits carry class:12, input:1, knob:3,
+            // value:16. Never accept a generation from the UI.
+            const auto& strip = inputs[(command.value >> 19) & 1];
+            const auto ordinal = (command.value >> 16) & 7;
+            const auto value = command.value & 0xffff;
+            const bool ln = strip.code == 13 || strip.code == 14;
+            if (!strip.generation || (command.value >> 20) != strip.code || ordinal > 4 ||
+                value > (ordinal < 4 ? 32768u : ln ? 4u : 1u) ||
+                (command.op == inputMeter && (!ln || ordinal || value)))
+                return 1;
+            return transact({command.op, strip.generation, command.value});
+        }
         const auto index = command.value >> 16;
         const auto code = command.value & 0xffff;
-        if (index >= std::size(inputs) || (code != rec1176 && code != mon1176))
+        if (index >= std::size(inputs) || (code != 13 && code != 14 && (code < 17 || code > 20)))
             return 1;
         auto& strip = inputs[index];
         const bool adding = command.op == inputLoad;
@@ -372,7 +391,7 @@ class LiveBroker {
         // Recheck after dequeue, before allocating a hardware generation.
         pollfd peer{console.fd, POLLRDHUP, 0};
         if (n != sizeof(command) || (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) ||
-            (command.op != inputLoad && command.op != inputRelease) ||
+            (command.op < inputLoad || command.op > inputMeter) ||
             !command.seq || command.seq != inputTicket + 1 || poll(&peer, 1, 0) != 0) {
             disconnect();
             return true;

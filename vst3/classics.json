@@ -110,6 +110,26 @@
     "labels": ["LF Boost", "Low Freq", "HF Boost"],
     "steps": [[], ["20 Hz", "30 Hz", "60 Hz", "100 Hz"], []]
   },
+  "neve88legacy": {
+    "title": "UAD Neve 88RS Legacy",
+    "id": 2080,
+    "code": 15,
+    "ordinals": [16, 20, 23, 26, 15],
+    "maxima": [32768, 32768, 32768, 32768, 1],
+    "defaults": [16384, 16384, 16384, 16384, 0],
+    "labels": ["LF Gain 147 Hz", "LMF Gain 691 Hz", "HMF Gain 2.90 kHz", "HF Gain 6.98 kHz", "EQ"],
+    "steps": [[], [], [], [], ["Out", "In"]]
+  },
+  "neve88": {
+    "title": "UAD Neve 88RS",
+    "id": 2190,
+    "code": 16,
+    "ordinals": [37, 34, 31, 27, 26],
+    "maxima": [32768, 32768, 32768, 32768, 1],
+    "defaults": [16384, 16384, 16384, 16384, 0],
+    "labels": ["LF Gain 147 Hz", "LMF Gain 691 Hz", "HMF Gain 2.90 kHz", "HF Gain 6.98 kHz", "EQ"],
+    "steps": [[], [], [], [], ["Out", "In"]]
+  },
   "eqpst": {
     "title": "UAD Pultec EQP-1A Legacy",
     "id": 2067,

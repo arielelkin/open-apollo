@@ -114,7 +114,7 @@ inline void dial(cairo_t* c, size_t i, double value, bool active) {
     cairo_restore(c);
 
     char percent[16];
-    std::snprintf(percent, sizeof(percent), "%.1f%%", value * 100);
+    std::snprintf(percent, sizeof(percent), "%.1f%%", knobPercent(value));
     caption(c, center(i), 249, percent, 17, highlight);
 }
 

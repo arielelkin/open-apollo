@@ -68,6 +68,7 @@ static void checkFace() {
 
 static unsigned spacing(unsigned i) {
     const std::string_view title(OA_KEY);
+    if (title == "neve88" || title == "neve88legacy") return 256;
     if (title == "ae" || title == "reva" || title == "reve")
         return i < 2 ? 1024 : 8192;
     return title == "eqp" || title == "eqpst" ||
@@ -87,12 +88,16 @@ int main(int argc, char** argv) {
     constexpr bool stereo = eqpst || std::string_view(OA_KEY) == "bx20st";
     static_assert(compiledTitle.stereoInsert() == eqpst);
     static_assert(compiledTitle.stereo == stereo);
-    if (stereo || std::string_view(OA_KEY) == "eqp") {
+    constexpr bool legacy = std::string_view(OA_KEY) == "neve88legacy";
+    constexpr bool neve = std::string_view(OA_KEY) == "neve88";
+    if (stereo || std::string_view(OA_KEY) == "eqp" || legacy || neve) {
         const auto info = factory.classInfos();
         const auto found = std::find_if(info.begin(), info.end(),
                                         [&](const auto& entry) { return entry.ID() == effect; });
         check(found != info.end());
-        check(found->name() == (eqpst ? "Open Apollo Pultec EQP-1A Legacy Stereo" :
+        check(found->name() == (legacy ? "Open Apollo Neve 88RS Legacy" :
+                                neve ? "Open Apollo Neve 88RS" :
+                                eqpst ? "Open Apollo Pultec EQP-1A Legacy Stereo" :
                                 stereo ? "Open Apollo AKG BX 20 Stereo" : "Open Apollo Pultec EQP-1A Legacy"));
         check(found->subCategoriesString() == (eqpst ? "Fx|EQ|Stereo" : stereo ? "Fx|Reverb|Stereo" : "Fx|EQ|Mono"));
     }
@@ -132,13 +137,16 @@ int main(int argc, char** argv) {
         check(controller->getParamNormalized(info.id) == info.defaultNormalizedValue);
         if (!info.stepCount) {
             check(controller->setParamNormalized(info.id, 701. / 32768.) == kResultOk);
-            const double snapped = (spacing(k) == 64 ? 704. : spacing(k) == 1024 ? 1024. : 0.) / 32768.;
+            const auto stride = spacing(k);
+            const double snapped = ((701 + stride / 2) / stride * stride) / 32768.;
             if (spacing(k) > 64) {
-                const auto suffix = spacing(k) == 1024 ? u" (33 positions)" : u" (5 positions)";
+                const auto suffix = stride == 256 ? u" (129 positions)" :
+                                    stride == 1024 ? u" (33 positions)" : u" (5 positions)";
                 check(std::u16string_view(info.title).find(suffix) != std::u16string_view::npos);
             }
             check(controller->getParamNormalized(info.id) == snapped);
-            check(controller->normalizedParamToPlain(info.id, 701. / 32768.) == 100 * snapped);
+            check(controller->normalizedParamToPlain(info.id, 701. / 32768.) ==
+                  (legacy || neve ? 200 * snapped - 100 : 100 * snapped));
             check(controller->setParamNormalized(info.id, info.defaultNormalizedValue) == kResultOk);
         }
         for (int j = 0; info.stepCount && j <= info.stepCount; ++j) {
@@ -180,7 +188,8 @@ int main(int argc, char** argv) {
             check(quantize(i, raw) == expected);
             const auto param = 5 + i;
             const auto snapped = double(expected) / maxima[i];
-            check(controller->plainParamToNormalized(param, 100. * raw / maxima[i]) == snapped);
+            const double plain = legacy || neve ? 200. * raw / maxima[i] - 100. : 100. * raw / maxima[i];
+            check(controller->plainParamToNormalized(param, plain) == snapped);
             if (raw % step == 0 || raw % step == step / 2) {
                 String128 text{}, intended{};
                 ParamValue parsed = -1.;

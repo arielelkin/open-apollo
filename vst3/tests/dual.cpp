@@ -437,6 +437,12 @@ int main(int argc, char** argv) {
         input(4, rec, 3, 0);
         input(4, 14, 0, 1);
         input(4, mon2, 4, 0);
+        constexpr unsigned ack = 0x10000000;
+        input(6, rec << 20 | 6144, 3, ack | 6144);
+        input(7, 14u << 20 | 1u << 19, 4, ack | 65536);
+        input(6, rec << 20 | 4u << 16 | 5, 0, 1); // invalid ratio
+        input(6, rec << 20 | 1u << 19, 0, 1); // wrong strip
+        input(7, rec << 20 | 1, 0, 1);
         left.verified();
         // A stereo processor needs two capacity units even though the
         // physical strips left V3 and V4 entirely untouched.
@@ -453,15 +459,23 @@ int main(int argc, char** argv) {
         activate(bus);
         input(4, rec, 0, 3);
         input(5, mon2, 4, 0);
+        input(4, 17, 6, 0);
+        input(6, 17u << 20 | 4u << 16 | 1, 6, ack | 1);
+        input(7, 17u << 20, 0, 1);
+        input(5, 17, 6, 0);
+        input(4, 20, 7, 0);
+        input(6, 17u << 20 | 16384, 0, 1); // stale edition after replacement
+        input(6, 20u << 20 | 24576, 7, ack | 24576);
+        input(5, 20, 7, 0);
 
         // Lose Console during a successful LOAD. No implicit RELEASE
         // and no new DAW admission until the stereo pair retires.
         Message request{4, ++ticket, rec};
         check(send(console[1], &request, sizeof(request), MSG_NOSIGNAL) == sizeof(request));
-        command({4, 6, rec});
+        command({4, 8, rec});
         close(console[1]);
-        reply(service[1], {4, 6, rec});
-        Track queued(1, 7, 2, 1024);
+        reply(service[1], {4, 8, rec});
+        Track queued(1, 9, 2, 1024);
         tracks[1] = &queued;
         run(100);
         check(queued.plugin.state() == busyDSP);

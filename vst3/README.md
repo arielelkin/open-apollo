@@ -530,6 +530,8 @@ These opt-in VST3 classes have their own X11 panels and share the 1176LN
 Legacy footer. It shows the DSP connection and control sync in words even
 when a host's generic editor displays numbers. Drag a knob vertically or
 scroll over it. Shift makes finer changes where the control allows them.
+Click a switch such as **EQ In** to change it. Scrolling over a bank of
+buttons only changes the selection when the list is too long to fit.
 Ctrl-click restores the factory setting. **UA PANEL** is exclusive to the
 1176LN Legacy.
 
@@ -551,11 +553,12 @@ response on Virtual 1 remain unverified on hardware.
 | `reve` | 1176LN Rev E | Offline grid of 33 Input and Output positions each, five Attack and Release positions each, and 11 Ratio settings |
 | `bx20` | AKG BX 20 | Low Cut (Off or 80 Hz), Bass and Treble at 33 positions each, Predelay and Decay 1 at 513 each |
 | `eqp` | Pultec EQP-1A Legacy | LF Boost and HF Boost at 33 positions each, with Low Freq at 20, 30, 60 or 100 Hz |
+| `neve88legacy`, `neve88` | Neve 88RS Legacy, Neve 88RS | Four band gains at 129 positions each and EQ In/Out |
 
 These classes share Send, Return, Mix and aligned Bypass. They have no
 gain-reduction meter. The fixed profile selects one title per cold
 connection. The [live profile](#change-effects-with-the-daw-open) allocates
-up to two mono instances on demand. Each VST3 looks for its own
+mono instances on demand within its configured lane and DSP limits. Each VST3 looks for its own
 `$XDG_RUNTIME_DIR/open-apollo/<key>.active` when activated. Titles with
 a shared board licence still require their own matching owner and profile.
 
@@ -588,9 +591,21 @@ for all staged titles.
 scripts/install-uaconsole.sh --desktop-audio --legacy1176 build-vst3/bin/Release/oa-1176-desktop
 ```
 
-It stages each marked title's matching helper and VST3. Select the title
-in Console while disconnected. Board authorization is checked when the
-service and driver start the selected profile.
+It stages each marked title's matching helper and VST3. On a fixed
+profile, select the title in Console while disconnected. On a live
+profile, add the insert from the DAW's plug-in browser.
+
+For both Neves use `-DOPEN_APOLLO_CLASSICS='neve88legacy;neve88'` and
+build the 1176 pair plus `OpenApolloNEVE88LEGACY`, `oa-neve88legacy-desktop`,
+`OpenApolloNEVE88` and `oa-neve88-desktop`. Use the live four-lane
+service with a separate `--classic` for each private profile. Each mono
+class requires its own board authorization. EQ starts **Out**. Select
+**In** to hear the four gain controls. Both editors show the fixed
+frequencies and use 0% for the centre of each nonlinear gain knob.
+Negative positions cut and positive positions boost. Frequency, bandwidth, dynamics
+and other channel-strip settings remain at their startup values. EQ Out
+only disables the EQ section. Use VST3 Bypass for a dry comparison.
+The 88RS paths have software tests and await Twin hardware validation.
 
 ### BX 20 startup and tails
 

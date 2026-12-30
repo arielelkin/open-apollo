@@ -621,8 +621,8 @@ install_files() {
             exit 1
         fi
         for key in "${VST3_KEYS[@]}"; do
-            if [[ -n "${VST3_PAIRED[$key]:-}" && ( -z "$LIVE_HELPER" || ! -f "$SERVICE_ROOT/desktop-live-4" || -f "$SERVICE_ROOT/desktop-live-2" ) ]]; then
-                continue  # Paired inserts need the four-lane live worker.
+            if [[ ( -n "${VST3_PAIRED[$key]:-}" || "$key" == neve88 || "$key" == neve88legacy ) && ( -z "$LIVE_HELPER" || ! -f "$SERVICE_ROOT/desktop-live-4" || -f "$SERVICE_ROOT/desktop-live-2" ) ]]; then
+                continue  # These inserts need the four-lane live worker.
             fi
             if [[ "$key" == bx20 && -n "$LIVE_HELPER" && ( -f "$SERVICE_ROOT/desktop-live-2" || -f "$SERVICE_ROOT/desktop-live-4" ) ]]; then
                 info "Skipping the mono BX 20. This build uses multiple live lanes."
