@@ -40,10 +40,13 @@ static int line_reserve(unsigned n)
 /* One writer and one reader per ring. PipeWire runs each stream on a
  * data thread. The main loop services the hardware pipes and owner.
  * Publish whole blocks and never lock or wait in the RT callbacks. */
+enum phase { LIVE, FREEWHEEL, REPRIME };
 struct fifo {
     struct desktop *owner;
     struct pw_stream *stream;
     struct spa_io_rate_match *rate;
+    _Atomic enum phase phase;
+    unsigned preroll;
     struct spa_ringbuffer ring;
     struct spa_dll dll;
     int32_t samples[CAPACITY][2];
@@ -53,12 +56,15 @@ struct desktop {
     struct pw_loop *loop;
     struct spa_source *owner, *data_ready;
     struct fifo line, monitor;
+    struct pw_proxy *clock;
+    struct spa_hook clock_listener;
+    char group[64];
     _Atomic(const char *) error;
     atomic_bool enabled;
     uint64_t last_capture, missed_at;
     unsigned requested, available;
     char detail[160];
-    unsigned preroll, playback_lead;
+    unsigned discard_mon, playback_lead;
     bool closed;
 };
 
@@ -71,6 +77,46 @@ static void io_changed(void *data, uint32_t id, void *io, uint32_t size)
     struct fifo *f = data;
     if (id == SPA_IO_RateMatch)
         f->rate = size >= sizeof(*f->rate) ? io : NULL;
+    if (id == SPA_IO_Position && io && size >= sizeof(struct spa_io_position)) {
+        const struct spa_io_position *position = io;
+        /* JACK can switch the whole graph to freewheel just to encode a
+         * real-time export. Stop the PCM side here on the main loop, as
+         * the first process callback can be several seconds away. */
+        if (position->clock.flags & SPA_IO_CLOCK_FLAG_FREEWHEEL) {
+            f->preroll = 0;
+            f->phase = FREEWHEEL;
+            struct desktop *d = f->owner;
+            /* A MON pull may already be waiting for graph data. */
+            if (f == &d->monitor && pw_loop_signal_event(d->loop, d->data_ready) < 0)
+                d->error = "cannot signal desktop MON";
+        } else if (f->phase == FREEWHEEL)
+            f->phase = REPRIME;
+    }
+}
+
+/* Only the stream thread touches this FIFO while the main loop is
+ * servicing PCM with silence. Discard old data before resuming, even
+ * for an export shorter than one hardware period. */
+static bool realtime(struct fifo *f)
+{
+    enum phase phase = f->phase;
+    if (phase == FREEWHEEL)
+        return false;
+    if (phase == REPRIME) {
+        spa_ringbuffer_init(&f->ring);
+        f->primed = false;
+        if (f == &f->owner->monitor) {
+            memset(f->samples, 0, MON_PAD * STRIDE);
+            spa_ringbuffer_write_update(&f->ring, MON_PAD);
+            /* A final offline block and the adaptive resampler's tail
+             * can arrive after PipeWire has switched the clock back. */
+            f->owner->discard_mon = DESKTOP_QUANTUM + MON_PAD;
+        }
+        spa_dll_init(&f->dll);
+        spa_dll_set_bw(&f->dll, SPA_DLL_BW_MIN, DESKTOP_QUANTUM, RATE);
+        return atomic_compare_exchange_strong(&f->phase, &phase, LIVE);
+    }
+    return true;
 }
 
 /* The Apollo and desktop graph run from independent oscillators.
@@ -156,6 +202,7 @@ static void on_monitor(void *data)
 {
     struct fifo *f = data;
     struct desktop *d = f->owner;
+    bool live = realtime(f);
     struct pw_buffer *b;
     while (!d->error && (b = pw_stream_dequeue_buffer(f->stream))) {
         struct spa_data *s = buffer(b);
@@ -168,8 +215,12 @@ static void on_monitor(void *data)
         unsigned n = s->chunk->size / STRIDE;
         if (n)
             f->running = true;
-        if (n && d->enabled) {
+        if (live && n && d->enabled) {
             const int32_t *in = SPA_MEMBER(s->data, s->chunk->offset, const int32_t);
+            if (d->discard_mon) {
+                d->discard_mon -= SPA_MIN(n, d->discard_mon);
+                in = NULL;
+            }
             int fill = push(f, s->chunk->flags & SPA_CHUNK_FLAG_EMPTY ? NULL : in, n, 2);
             if (fill < 0) {
                 d->error = "desktop MON overflow";
@@ -203,7 +254,7 @@ static void on_line(void *data)
     }
     f->running = true;
     unsigned n = b->requested;
-    if (!d->enabled)
+    if (!realtime(f) || !d->enabled)
         memset(s->data, 0, n * STRIDE);
     else {
         int fill = pop(f, s->data, n, 2);
@@ -249,13 +300,10 @@ static struct pw_stream *endpoint(struct desktop *d, struct pw_loop *loop, bool 
     spa_dll_set_bw(&f->dll, SPA_DLL_BW_MIN, DESKTOP_QUANTUM, RATE);
     snprintf(name, sizeof(name), "oa_%s_%ld", source ? "line" : "monitor", (long)getpid());
     snprintf(latency, sizeof(latency), "%d/%d", DESKTOP_QUANTUM, RATE);
-    /* Share the desktop timer so the virtual sink can forward MON in
-     * the same cycle. A sink driving the graph costs another quantum.
-     * Group membership schedules nodes, it creates no audio links. */
     struct pw_properties *props = pw_properties_new(
         PW_KEY_NODE_NAME, name, PW_KEY_MEDIA_CLASS,
         source ? "Stream/Output/Audio/Internal" : "Stream/Input/Audio/Internal",
-        PW_KEY_NODE_GROUP, "pipewire.dummy", PW_KEY_NODE_AUTOCONNECT, "false",
+        PW_KEY_NODE_GROUP, d->group, PW_KEY_NODE_AUTOCONNECT, "false",
         PW_KEY_NODE_ALWAYS_PROCESS, "true",
         PW_KEY_NODE_LATENCY, latency, PW_KEY_NODE_RATE, "1/48000",
         "state.restore-props", "false", "state.restore-target", "false",
@@ -339,6 +387,16 @@ static void owner_ready(void *data, int fd, uint32_t mask)
     }
 }
 
+static void clock_removed(void *data)
+{
+    struct desktop *d = data;
+    if (!d->closed)
+        d->error = "lost desktop clock";
+}
+
+static const struct pw_proxy_events clock_events = {
+    PW_VERSION_PROXY_EVENTS, .removed = clock_removed};
+
 struct desktop *desktop_open(struct pw_loop *loop, int owner, struct spa_source *data_ready)
 {
     static struct desktop d;
@@ -348,11 +406,25 @@ struct desktop *desktop_open(struct pw_loop *loop, int owner, struct spa_source 
     /* The ring starts zeroed. No PCM pull can consume this reserve
      * until the first complete MON block has been published. */
     spa_ringbuffer_write_update(&d.monitor.ring, MON_PAD);
+    snprintf(d.group, sizeof(d.group), "oa_clock_%ld", (long)getpid());
     d.line.stream = endpoint(&d, loop, true);
     d.monitor.stream = endpoint(&d, loop, false);
     d.owner = pw_loop_add_io(loop, owner, SPA_IO_IN, false, owner_ready, &d);
     if (!d.line.stream || !d.monitor.stream || !d.owner)
         return NULL;
+    /* A timer lets the virtual sink forward MON in the same cycle. The
+     * stock Dummy-Driver outranks Freewheel-Driver, so give the pair its
+     * own lower-priority timer tied to this connection. No audio links. */
+    const struct spa_dict_item props[] = {
+        {PW_KEY_FACTORY_NAME, "support.node.driver"}, {PW_KEY_NODE_NAME, d.group},
+        {PW_KEY_NODE_GROUP, d.group}, {PW_KEY_PRIORITY_DRIVER, "18000"},
+        {PW_KEY_OBJECT_LINGER, "false"}};
+    d.clock = pw_core_create_object(pw_stream_get_core(d.line.stream), "spa-node-factory",
+                                    PW_TYPE_INTERFACE_Node, PW_VERSION_NODE,
+                                    &SPA_DICT_INIT_ARRAY(props), 0);
+    if (!d.clock)
+        return NULL;
+    pw_proxy_add_listener(d.clock, &d.clock_listener, &clock_events, &d);
     return &d;
 }
 
@@ -382,13 +454,27 @@ bool desktop_insert_lead(struct desktop *d, uint64_t lead)
 
 const char *desktop_check(struct desktop *d, bool *ready)
 {
-    *ready = d->line.running && d->monitor.running;
+    *ready = d->line.running && d->monitor.running && pw_proxy_get_bound_id(d->clock) != PW_ID_ANY;
     return status(d);
+}
+
+/* Only freewheel may suspend the graph indefinitely. Count the same
+ * half-second startup allowance through a missing callback on resume. */
+static bool pcm_ready(struct desktop *d, struct fifo *f)
+{
+    enum phase phase = f->phase;
+    if (!d->enabled || d->error || phase == FREEWHEEL)
+        return false;
+    if (phase == LIVE && (f == &d->line || f->primed))
+        return true;
+    if ((f->preroll += DESKTOP_FRAMES) > RATE / 2)
+        d->error = f == &d->line ? "desktop LINE did not resume" : "no initial desktop MON samples";
+    return false;
 }
 
 const char *desktop_capture(struct desktop *d, const int32_t *capture, uint64_t boot_ns)
 {
-    if (!d->enabled || d->error)
+    if (!pcm_ready(d, &d->line))
         return status(d);
     if (push(&d->line, capture, DESKTOP_FRAMES, 2) < 0)
         return "desktop LINE overflow";
@@ -398,15 +484,9 @@ const char *desktop_capture(struct desktop *d, const int32_t *capture, uint64_t 
 
 int desktop_playback(struct desktop *d, int32_t playback[][OUTPUTS])
 {
-    if (d->error)
-        return -EIO;
-    if (!d->enabled || !d->monitor.primed) {
-        /* Once enabled, don't let an empty stream manufacture progress
-         * past the same half-second allowance as the capture clock. */
-        if (d->enabled && (d->preroll += DESKTOP_FRAMES) > RATE / 2) {
-            d->error = "no initial desktop MON samples";
+    if (!pcm_ready(d, &d->monitor)) {
+        if (d->error)
             return -EIO;
-        }
         memset(playback, 0, DESKTOP_FRAMES * OUTPUTS * sizeof(int32_t));
         return 0;
     }

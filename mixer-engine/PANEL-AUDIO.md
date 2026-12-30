@@ -235,6 +235,12 @@ app plays silence at a smaller quantum and exits. Check that the graph
 runs at both sizes, the initial ring is silent, both channels are
 continuous between markers and the other eight lanes stay silent.
 Compare the measured delays with the latency published to JACK.
+The fourth pass switches JACK into freewheel between two stereo marker
+trains. It checks that all routes stay connected, that neither the offline
+signal nor capture from the pause reaches MON, and that both trains meet
+the same latency and continuity checks.
+The test also withholds the process callbacks after a simulated clock
+switch and checks that both directions report a timeout.
 
 ```sh
 python3 mixer-engine/tests/audio/run.py --desktop-latency --desktop-jack "$JACK_DIR"
@@ -393,16 +399,25 @@ to MON in 104–107 ms. One run exercised the driver's PCM callbacks with
 a simulated DMA ring. The tests omit converter, DSP and plug-in delay. See
 [the latency tests](#build-and-test-without-hardware).
 
-Both internal streams join the stock `pipewire.dummy` clock group.
-This lets the virtual sink forward MON in the same graph cycle. It
-adds no routes and leaves the server's clock settings alone. The
-devices share scheduling when an app connects both Apollo and another
-sound card. That card may follow the timer and resample its audio.
-The playback latency estimate assumes this scheduling. With a custom
-server lacking that timer group a virtual adapter can drive the
-graph itself, adding a block to playback. A jump to a larger block
-can then exhaust the MON reserve. Keep the stock timer group for
-this path.
+The two internal streams share a timer created for the life of the
+bridge. It lets the virtual sink forward MON in the same graph cycle
+without changing routes or server settings. The devices share scheduling
+when an app connects both Apollo and another sound card. That card may
+follow the timer and resample its audio.
+
+Ardour can request JACK freewheel to finish encoding a real-time export.
+The bridge timer has priority 18000, below the stock PipeWire 1.0.5
+Freewheel-Driver at 19000. The stock Dummy-Driver at 20000 would prevent
+the switch. During freewheel the PCM clock keeps running, MON plays
+silence and the desktop LINE source delivers silence. The bridge discards
+audio from the pause and refills its queues when real time resumes. It
+silences the first MON blocks to clear any delayed offline samples and
+resampler tail (about 43 ms at 1,024 frames). If either stream fails
+to resume within half a second, the bridge stops with an error.
+Leave the routes connected. Pause other players before export because
+apps sharing the graph can advance during the silence. Avoid recording
+another take until audio returns. On PipeWire 1.0.5 the first freewheel cycle can take about
+10 seconds to arrive. Use real-time export for hardware inserts.
 
 Leave Ardour at the negotiated buffer size. A forced buffer change
 can suspend the entire graph and interrupt an active take. PipeWire

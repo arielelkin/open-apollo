@@ -40,6 +40,14 @@ static _Atomic unsigned xruns;
 static unsigned discontinuities;
 static jack_nframes_t smallest = UINT32_MAX, largest;
 static uint64_t worst_ns;
+static atomic_int freewheel, probe, unexpected_input;
+static atomic_uint probe_frames;
+
+static void switched(int active, void *arg)
+{
+    (void)arg;
+    atomic_store(&freewheel, active);
+}
 
 static int xrun(void *arg)
 {
@@ -53,6 +61,23 @@ static int echo(jack_nframes_t n, void *arg)
     static uint64_t last;
     static jack_nframes_t next;
     const jack_default_audio_sample_t *left = jack_port_get_buffer(capture[0], n);
+    const jack_default_audio_sample_t *right = jack_port_get_buffer(capture[1], n);
+    if (atomic_load(&freewheel)) {
+        /* Drive opposite polarity through the last freewheel cycle,
+         * so a stale callback reaching MON is unambiguous. */
+        float value = atomic_load(&probe) ? -1.0f / 128 : 0;
+        float *l = jack_port_get_buffer(ports[0], n);
+        float *r = jack_port_get_buffer(ports[1], n);
+        for (jack_nframes_t i = 0; i < n; i++) {
+            if (value && (left[i] != 0 || right[i] != 0))
+                atomic_store(&unexpected_input, 1);
+            l[i] = value;
+            r[i] = -value;
+        }
+        atomic_fetch_add(&probe_frames, n);
+        last = 0;
+        return 0;
+    }
     /* The fixture keeps both channels active between markers. Ignore
      * the silent graph negotiation before the first marker. */
     if (left[0] != 0) {
@@ -72,7 +97,7 @@ static int echo(jack_nframes_t n, void *arg)
         last = 0;
     }
     memcpy(jack_port_get_buffer(ports[0], n), left, n * sizeof(*left));
-    memcpy(jack_port_get_buffer(ports[1], n), jack_port_get_buffer(capture[1], n), n * sizeof(*left));
+    memcpy(jack_port_get_buffer(ports[1], n), right, n * sizeof(*right));
     return 0;
 }
 
@@ -88,14 +113,32 @@ static int roundtrip(const char *playback[])
         ports[i] = jack_port_register(c, i ? "R out" : "L out", JACK_DEFAULT_AUDIO_TYPE, JackPortIsOutput, 0);
         if (!capture[i] || !ports[i]) return 4;
     }
-    if (jack_set_xrun_callback(c, xrun, NULL) ||
+    if (jack_set_xrun_callback(c, xrun, NULL) || jack_set_freewheel_callback(c, switched, NULL) ||
         jack_set_process_callback(c, echo, c) || jack_activate(c)) return 5;
     for (int i = 0; i < 2; i++)
         if (jack_connect(c, input[i], jack_port_name(capture[i])) ||
             jack_connect(c, jack_port_name(ports[i]), playback[i])) return 6;
     puts("ready");
     fflush(stdout);
-    if (getchar() != 'q') return 7;
+    int op;
+    while ((op = getchar()) == 'f') {
+        atomic_store(&probe_frames, 0);
+        if (jack_set_freewheel(c, 1)) return 11;
+        while (atomic_load(&probe_frames) < 8192) usleep(1000);
+        atomic_store(&probe, 1);
+        unsigned begin = atomic_load(&probe_frames);
+        while (atomic_load(&probe_frames) - begin < 48000) usleep(1000);
+        puts("freewheel");
+        fflush(stdout);
+        if (getchar() != 'r') return 12;
+        if (jack_set_freewheel(c, 0)) return 13;
+        while (atomic_load(&freewheel)) usleep(1000);
+        atomic_store(&probe, 0);
+        if (atomic_load(&unexpected_input)) return 14;
+        puts("realtime");
+        fflush(stdout);
+    }
+    if (op != 'q') return 7;
     printf("%u", jack_get_buffer_size(c));
     for (int i = 0; i < 2; i++) {
         jack_latency_range_t in, out;

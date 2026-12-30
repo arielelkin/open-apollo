@@ -627,6 +627,15 @@ def build(root, *, worker_lag=None):
     build_clock(root, worker_lag=worker_lag)
 
 
+def desktop_resume(root):
+    flags = shlex.split(sp.check_output(
+        ["pkg-config", "--cflags", "--libs", "libpipewire-0.3"], text=True))
+    test = root / "desktop-freewheel"
+    sp.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-std=gnu11",
+            HERE / "desktop_freewheel.c", *flags, "-lm", "-o", test], check=True)
+    sp.run([test], env=client_env(root), timeout=5, check=True)
+
+
 def desktop_server():
     """Use the stock timer group and let clients negotiate the quantum."""
     server = audio.SERVER.replace("clock.quantum = 2048", "clock.quantum = 1024")
@@ -634,7 +643,12 @@ def desktop_server():
     server = server.replace("node.name = Dummy-Driver",
                             "node.name = Dummy-Driver node.group = pipewire.dummy")
     assert server.count("node.group = pipewire.dummy") == 1
-    return server
+    return server.replace("context.objects = [", """context.objects = [
+    { factory = spa-node-factory args = {
+        factory.name = support.node.driver
+        node.name = Freewheel-Driver node.group = pipewire.freewheel
+        priority.driver = 19000 node.freewheel = true
+    } }""")
 
 
 async def desktop_latency(root, mode, prefix, jack=None):
@@ -650,7 +664,8 @@ async def desktop_latency(root, mode, prefix, jack=None):
     user = audio.Supervisor(backend if direct else backend / "desktop", lambda: None)
     owner, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     resize = mode == "native-resize"
-    native = mode in ("native", "native-late", "native-resize")
+    freewheel = mode == "native-freewheel"
+    native = mode in ("native", "native-late", "native-resize", "native-freewheel")
     if native:
         (backend / "desktop-pcm").touch()
         if mode == "native-late":
@@ -703,18 +718,52 @@ async def desktop_latency(root, mode, prefix, jack=None):
             for i in range(128):
                 peak = base + round(2 * base * math.sin(math.pi * i / 128)**2)
                 pulse[i * 16], pulse[i * 16 + 1] = peak, -peak
-            with line.open("r+b") as f:
-                for frame in sent:
-                    f.seek(frame * 64)
-                    pulse.tofile(f)
+
+            def schedule(frames):
+                with line.open("r+b") as f:
+                    for frame in frames:
+                        f.seek(frame * 64)
+                        pulse.tofile(f)
+
+            schedule(sent)
             output = backend / "monitor.raw"
             deadline = time.monotonic() + len(sent) + 4
-            if native and jack:
-                # Inject the event well inside the continuous stereo signal.
-                while output.stat().st_size < (sent[0] + RATE // 2) * 40:
+
+            def wait_until(frame):
+                while output.stat().st_size < frame * 40:
                     assert (backend / "ready").exists() and time.monotonic() < deadline
                     time.sleep(.025)
-                if resize:
+
+            if native and jack:
+                # Switch clocks in a quiet gap. Inject other events
+                # well inside the continuous stereo signal.
+                wait_until(start + (3 * RATE + RATE // 4 if freewheel else RATE // 2))
+                if freewheel:
+                    # Preserve every connection through the JACK clock switch.
+                    def switch(op, expected):
+                        client.stdin.write(op)
+                        client.stdin.flush()
+                        # PipeWire 1.0 can wait for its 10-second freewheel
+                        # timer before completing the first cycle.
+                        assert select.select([client.stdout], [], [], 13)[0], expected
+                        assert client.stdout.readline().strip() == expected
+
+                    links = set(session.desktop_links())
+                    switch(b"f", b"freewheel")
+                    assert set(session.desktop_links()) == links
+                    # Supply real PCM data during the pause. It must not be
+                    # queued for playback after returning to wall time.
+                    during = output.stat().st_size // 40 + RATE // 2
+                    schedule([during])
+                    deadline = time.monotonic() + 4
+                    wait_until(during + RATE + RATE // 4)
+                    switch(b"r", b"realtime")
+                    assert set(session.desktop_links()) == links
+                    after = output.stat().st_size // 40 + RATE
+                    sent.extend(after + n * RATE for n in range(3))
+                    schedule(sent[3:])
+                    deadline = time.monotonic() + 7
+                elif resize:
                     # A second app plays silence and exits. Forcing the
                     # server quantum would instead restart the whole graph.
                     sp.run(["pw-play", "--latency", "512", "--target", desktop.NAMES["sink"],
@@ -723,12 +772,10 @@ async def desktop_latency(root, mode, prefix, jack=None):
                            timeout=10, check=True)
                 else:
                     (backend / ("delay-active" if mode == "native-late" else "delay-output")).touch()
-            while output.stat().st_size < (sent[-1] + 2 * RATE) * 40:
-                assert (backend / "ready").exists() and time.monotonic() < deadline
-                time.sleep(.05)
+            wait_until(sent[-1] + 2 * RATE)
             if not direct:
                 session.check()
-            if native and jack and not resize:
+            if native and jack and not resize and not freewheel:
                 marker = "C late-active" if mode == "native-late" else "P late-output"
                 assert (backend / "pcm.calls").read_text().splitlines().count(marker) == 1
             if native and jack:
@@ -745,6 +792,10 @@ async def desktop_latency(root, mode, prefix, jack=None):
                 data = array("i", f.read((sent[-1] + 2 * RATE) * 40))
             assert not any(data[:8192 * 10]), "audible startup ring"
             assert all(not any(data[lane::10]) for lane in range(2, 10)), "unexpected output"
+            if freewheel:
+                quiet = start + 3 * RATE + RATE // 5
+                assert not any(data[quiet * 10:sent[3] * 10]), (
+                    "freewheel output or stale input reached MON")
             received = []
             for i, sample in enumerate(data[::10]):
                 if sample > 2 * base and (not received or i - received[-1] > 2048):
@@ -754,7 +805,8 @@ async def desktop_latency(root, mode, prefix, jack=None):
             rising = next(i for i, sample in enumerate(pulse[::16]) if sample > 2 * base)
             delay = [b + origin["P"] - a - rising - origin["C"] for a, b in zip(sent, received)]
             assert min(delay) > 0
-            gaps = [i for i in range(received[0] * 10, received[-1] * 10, 10)
+            trains = [received[:3], received[3:]] if freewheel else [received]
+            gaps = [i for train in trains for i in range(train[0] * 10, train[-1] * 10, 10)
                     if data[i] < base // 8 or data[i + 1] > -(base // 8)]
             silent = sum(data[i] == data[i + 1] == 0 for i in gaps)
             print(mode, delay, "frames", [round(n * 1000 / RATE, 1) for n in delay], "ms",
@@ -823,7 +875,8 @@ def main():
                 sys.path.insert(0, str(ENGINE.parent / "driver/tests"))
                 from ardour_roundtrip import pipewire_jack
                 args.desktop_jack = pipewire_jack(args.desktop_jack)
-                modes = ("native", "native-late", "native-resize")
+                desktop_resume(root)
+                modes = ("native", "native-late", "native-resize", "native-freewheel")
                 args.pipewire_prefix = args.pipewire_prefix or Path("/usr")
             else:
                 modes = ("direct", "desktop")
