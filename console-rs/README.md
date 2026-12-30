@@ -246,9 +246,9 @@ not establish hardware support.
 
 For the optional mono 1176LN Legacy VST3, follow the
 [desktop insert setup](../driver/twin-service/README.md#optional-1176-for-daws).
-The **1176 for DAWs** switch appears while disconnected with a matching
-service and audio companion installed. It takes effect on the next cold
-start and defaults to off.
+Installing the matching service and audio companion enables **1176 for
+DAWs** on the next cold start. Console remembers an explicit choice.
+Turn it off while disconnected to use direct input monitoring instead.
 
 Use the Rust prerequisites below, a C compiler, ALSA and PipeWire
 development files, Python 3.10+ with PyGObject, systemd/logind, udev,

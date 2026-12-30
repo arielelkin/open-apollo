@@ -8,7 +8,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
 mkdir -p home bin target/release art/appearance
 touch art/appearance/Appearance.json
-for cmd in bash chmod dirname flock install mkdir mktemp mv rm sed python3; do
+for cmd in bash chmod cp diff dirname flock install mkdir mktemp mv realpath rm sed python3; do
     ln -s "$(command -v "$cmd")" "bin/$cmd"
 done
 cat > bin/cargo <<'SH'
@@ -151,6 +151,98 @@ with patch.object(oa_console_twin, "discover", return_value=None), \
     sent = launch.return_value.__enter__.return_value.stdin.write.call_args.args[0]
     assert json.loads(sent)["phase"] == "absent"
 PY
+
+# The companion and DAW bundle come from the same CMake build and configuration.
+build="$tmp/build directory"
+helper="$build/bin/Release/oa-1176-desktop"
+source_bundle="$build/VST3/Release/OpenApollo1176.vst3"
+resources="$source_bundle/Contents/Resources"
+module="$source_bundle/Contents/x86_64-linux/OpenApollo1176.so"
+vst3_dir="$prefix/.vst3"
+vst3="$vst3_dir/OpenApollo1176.vst3"
+companion="$audio/mixer-engine/audio/oa-1176-desktop"
+legacy=(--desktop-audio --legacy1176 "$helper")
+mkdir -p "${helper%/*}"
+cp target/release/uaconsole "$helper"
+if run --prefix "$prefix" "${legacy[@]}" 2>error; then exit 1; fi
+grep -Fq "No complete OpenApollo1176 VST3 bundle at $source_bundle" error
+[[ ! -e "$companion" && ! -e "$vst3_dir" ]]
+mkdir -p "$resources" "${module%/*}"
+printf 'fake native module\n' > "$module"
+printf '{}\n' > "$resources/moduleinfo.json"
+if run --prefix "$prefix" "${legacy[@]}" 2>error; then exit 1; fi
+grep -q 'No complete OpenApollo1176 VST3 bundle' error
+[[ ! -e "$vst3_dir" ]]
+printf 'SDK notice\n' > "$resources/VST3-SDK-LICENSE.txt"
+printf 'additional resource\n' > "$resources/extra"
+mkdir -p "$vst3_dir/Unrelated.vst3"
+touch "$vst3_dir/Unrelated.vst3/personal"
+
+# A different bundle or a symlink at the same path belongs to the user.
+cp -a "$source_bundle" "$vst3"
+printf 'personal\n' > "$vst3/Contents/Resources/extra"
+if run --prefix "$prefix" "${legacy[@]}" 2>error; then exit 1; fi
+grep -q 'Keeping existing' error
+[[ ! -e "$companion" ]]
+run --prefix "$prefix" --uninstall
+grep -Fxq personal "$vst3/Contents/Resources/extra"
+rm -rf -- "$vst3"
+ln -s missing "$vst3"
+if run --prefix "$prefix" "${legacy[@]}" 2>error; then exit 1; fi
+grep -q 'Keeping existing' error
+run --prefix "$prefix" --uninstall
+[[ "$(readlink "$vst3")" == missing ]]
+rm -- "$vst3"
+
+# A failed first install must not introduce an auto-starting helper.
+mv bin/mv bin/real-mv
+cat > bin/failing-mv <<'SH'
+#!/bin/sh
+for arg do
+    case "$arg" in
+        */.openapollo-1176.*/new) exit 1 ;;
+    esac
+done
+exec "${0%/*}/real-mv" "$@"
+SH
+chmod +x bin/failing-mv
+ln -s failing-mv bin/mv
+if run --prefix "$prefix" "${legacy[@]}" 2>error; then exit 1; fi
+grep -q 'Could not install' error
+[[ ! -e "$vst3" && ! -e "$companion" ]]
+ln -sf real-mv bin/mv
+run --prefix "$prefix" "${legacy[@]}"
+grep -Fq 'native 48 kHz' log
+grep -Fq "$vst3_dir in your DAW" log
+[[ -x "$companion" && ! -e home/.vst3 ]]
+diff -qr --exclude=.installed-by-uaconsole -- "$source_bundle" "$vst3"
+run --prefix "$prefix" --uninstall
+[[ ! -e "$vst3" && -e "$vst3_dir/Unrelated.vst3/personal" ]]
+
+# Adopt an identical manual copy in place, then replace the entire bundle on upgrade.
+cp -a "$source_bundle" "$vst3"
+before="$(stat -c '%i' "$vst3")"
+run --prefix "$prefix" "${legacy[@]}"
+[[ "$(stat -c '%i' "$vst3")" == "$before" && -x "$companion" ]]
+printf 'updated native module\n' > "$module"
+rm -- "$resources/extra"
+ln -sf failing-mv bin/mv
+if run --prefix "$prefix" "${legacy[@]}" 2>error; then exit 1; fi
+grep -q 'Could not install' error
+[[ "$(stat -c '%i' "$vst3")" == "$before" && -f "$vst3/Contents/Resources/extra" ]]
+[[ -z "$(find "$vst3_dir" -maxdepth 1 -name '.openapollo-1176.*' -print)" ]]
+ln -sf real-mv bin/mv
+run --prefix "$prefix" "${legacy[@]}"
+diff -qr --exclude=.installed-by-uaconsole -- "$source_bundle" "$vst3"
+run --prefix "$prefix" --desktop-audio
+[[ ! -e "$vst3" && ! -e "$companion" && -e "$vst3_dir/Unrelated.vst3/personal" ]]
+
+if (( EUID != 0 )); then
+    run "${legacy[@]}"
+    diff -qr --exclude=.installed-by-uaconsole -- "$source_bundle" "home/.vst3/OpenApollo1176.vst3"
+    run --uninstall
+    [[ ! -e home/.vst3/OpenApollo1176.vst3 ]]
+fi
 
 # A reinstall without options restores the ordinary menu entry. Only the
 # installer-owned runtime is removed, even in a shared prefix.

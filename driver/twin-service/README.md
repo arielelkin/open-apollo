@@ -177,8 +177,9 @@ The [desktop insert](../TWIN-MKII.md#desktop-virtual-1-with-dry-inputs)
 keeps normal stereo playback and dry recording alongside one mono
 1176LN Legacy. It needs an authorized board, the matching VST3,
 Python 3.10+ and the [private runtime bundle](../../mixer-engine/NATIVE-HOSTING.md#building-the-private-1176ln-bundle).
-The combined profile still needs physical validation. Keep physical
-outputs unplugged for the first check.
+On a Twin MkII DUO the combined profile recorded a dry vocal in Ardour
+while hosting the licensed insert, then played the track through headphones.
+See the [export and recall results](../../vst3/README.md#record-compress-and-export-in-ardour).
 
 On a fresh system, follow the [Console prerequisites](../../console-rs/README.md#desktop-audio-on-linux)
 and [build the VST3 and desktop worker](../../vst3/README.md#build-and-test-offline).
@@ -191,8 +192,6 @@ make -C driver
 sudo scripts/install-twin-service.sh --uid "$(id -u)" --firmware-dir "$WORK/firmware/dsp" \
     --allow-preamp-relays --legacy1176 "$WORK/plugin"
 scripts/install-uaconsole.sh --desktop-audio --legacy1176 build-vst3/bin/Release/oa-1176-desktop
-mkdir -p "$HOME/.vst3"
-cp -a build-vst3/VST3/Release/OpenApollo1176.vst3 "$HOME/.vst3/"
 ```
 
 This installation adds `CAP_SYS_ADMIN` to the service's capability
@@ -204,10 +203,16 @@ five Legacy controls and meter. Neither Console nor the DAW receives the
 raw descriptor. Keep the bundle, extracted artwork and packages containing
 them private.
 
-The feature starts off. Enable **1176 for DAWs** in Console while
-disconnected to request `prepare-1176` on the next cold connection. The
-ordinary `prepare` path is unchanged. The preference persists across
-launches. Even with `--allow-idle-clock` installed, the insert requires
+The Console installer copies the matching VST3 into `~/.vst3` (or
+`DIR/.vst3` for `--prefix DIR`). Move a different manually installed
+copy outside that search path first. Rerun the same command after
+an interrupted installation. Reinstalling without `--legacy1176`
+removes the managed VST3 and helper, so keep that option for projects
+using the insert. With both packages provisioned, Console requests
+`prepare-1176` by default.
+An explicit **1176 for DAWs** choice persists across launches. Turn it
+off while disconnected for ordinary tracking with direct input monitoring.
+Even with `--allow-idle-clock` installed, the insert requires
 native 48 kHz. A failed clock, licensing or placement check cannot fall
 back to an unprocessed signal. See the [Ardour workflow](../../vst3/README.md#record-compress-and-export-in-ardour).
 

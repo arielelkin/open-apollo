@@ -389,8 +389,29 @@ elapsed_hrtimer_play {self.generation}
         patcher = patch.dict(os.environ, XDG_CONFIG_HOME=str(self.root / "preferences"))
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.assertTrue(twin.legacy1176())
+
+    def test_installed_insert_defaults_on_without_overriding_tracking_choice(self):
+        self.enable_insert()
+        preference = self.root / "preferences/open-apollo/desktop-1176"
+        self.assertFalse(preference.exists())
+        self.assertFalse(twin.legacy1176(False))
+        with self.session() as audio:
+            self.assertIsNone(audio.legacy1176_active)
+            self.assertEqual(self.commands[0], "prepare")
         self.assertFalse(twin.legacy1176())
         self.assertTrue(twin.legacy1176(True))
+        # A stale preference cannot opt in an ordinary service installation.
+        (twin.profile.ROOT / "desktop-1176").unlink()
+        self.assertIsNone(twin.legacy1176())
+
+    def test_incomplete_or_unrecognized_profile_does_not_opt_in(self):
+        self.enable_insert()
+        with patch.object(twin, "INSERT_BRIDGE", self.root / "missing"):
+            self.assertIsNone(twin.legacy1176())
+        twin.legacy1176(False)
+        (self.root / "preferences/open-apollo/desktop-1176").write_text("corrupt")
+        self.assertFalse(twin.legacy1176())
 
     def test_integrated_insert_lifetime(self):
         self.enable_insert()
@@ -404,6 +425,20 @@ elapsed_hrtimer_play {self.generation}
             audio.clear_sends()
         self.assertFalse(locator.exists())
         self.assertEqual(self.commands[-3:], ["quiesce", "stop", "remove"])
+
+    def test_default_insert_cold_clock_refusal_never_retries_as_stereo(self):
+        self.enable_insert()
+
+        def refuse_clock(name):
+            self.command(name)
+            if name == "start":
+                raise RuntimeError("44.1 kHz change disabled, idle driver removed")
+
+        with patch.object(twin, "connection", lambda cancelled: nullcontext(refuse_clock)):
+            with self.assertRaisesRegex(RuntimeError, "idle driver removed"), self.session():
+                self.fail("unexpected launch")
+        self.assertEqual(self.commands, ["prepare-1176", "load", "isolate", "start"])
+        self.assertFalse((self.root / "1176.active").exists())
 
     def test_inactive_insert_removes_locator_but_keeps_stereo(self):
         self.enable_insert()

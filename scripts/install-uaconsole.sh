@@ -10,7 +10,8 @@
 #   --prefix DIR      install into DIR/bin, DIR/share and DIR/lib (default: ~/.local)
 #   --desktop-audio   open the local audio session from the same Console menu entry
 #                     (Python 3.10+, separate driver service for live audio)
-#   --legacy1176 FILE  optional companion oa-1176-desktop built with the VST3
+#   --legacy1176 FILE  install the oa-1176-desktop helper and its matching VST3
+#                     bundle into ~/.vst3 (DIR/.vst3 with --prefix)
 #   --pipewire-prefix DIR  PipeWire client runtime for --desktop-audio (default: /usr)
 #   --pactl FILE      pactl for --desktop-audio (default: pactl on PATH)
 #   --no-build        use the existing release binary and, for desktop audio,
@@ -107,6 +108,9 @@ APPS_DIR="$DATADIR/applications"
 ICON_DIR="$DATADIR/icons/hicolor/scalable/apps"
 CLI="$BINDIR/oa-daemon-client"
 AUDIO_ROOT="${PREFIX:-$HOME/.local}/lib/open-apollo/console"
+VST3_DIR="${PREFIX:-$HOME}/.vst3"
+VST3_BUNDLE="$VST3_DIR/OpenApollo1176.vst3"
+VST3_SOURCE=""
 BRIDGE="$REPO/mixer-engine/audio/oa-pw-duplex"
 # shellcheck source=scripts/oa-cli.sh
 . "$REPO/scripts/oa-cli.sh"
@@ -298,9 +302,89 @@ remove_audio() {
     fi
 }
 
+managed_vst3() {
+    local marker="$VST3_BUNDLE/Contents/.installed-by-uaconsole"
+    [[ ! -L "$VST3_BUNDLE" && ! -L "$VST3_BUNDLE/Contents" && -f "$marker" && ! -L "$marker" ]]
+}
+
+remove_vst3() {
+    if managed_vst3; then
+        rm -rf -- "$VST3_BUNDLE"
+        ok "Removed $VST3_BUNDLE"
+    fi
+}
+
+find_vst3() {
+    local config_dir="${LEGACY1176%/*}" module
+    VST3_SOURCE="${config_dir%/*/*}/VST3/${config_dir##*/}/OpenApollo1176.vst3"
+    for module in "$VST3_SOURCE"/Contents/*-linux/OpenApollo1176.so; do
+        if [[ ! -L "$VST3_SOURCE/Contents" && -f "$module" &&
+              ! -e "$VST3_SOURCE/Contents/.installed-by-uaconsole" &&
+              ! -L "$VST3_SOURCE/Contents/.installed-by-uaconsole" &&
+              -f "$VST3_SOURCE/Contents/Resources/moduleinfo.json" &&
+              -f "$VST3_SOURCE/Contents/Resources/VST3-SDK-LICENSE.txt" ]]; then
+            return 0
+        fi
+    done
+    fail "No complete OpenApollo1176 VST3 bundle at $VST3_SOURCE. Build OpenApollo1176 in the same build configuration as oa-1176-desktop."
+    return 1
+}
+
+# Serialize plugin changes without placing lock files in the host's scan path.
+lock_vst3() {
+    if [[ -d "$VST3_DIR" ]]; then
+        exec 10<"$VST3_DIR"
+        flock 10
+    fi
+}
+
+check_vst3_destination() {
+    if [[ ( -e "$VST3_BUNDLE" || -L "$VST3_BUNDLE" ) ]] && ! managed_vst3; then
+        if [[ -L "$VST3_BUNDLE" || ! -d "$VST3_BUNDLE" ]] ||
+           ! diff -qr --no-dereference -- "$VST3_SOURCE" "$VST3_BUNDLE" >/dev/null; then
+            fail "Keeping existing $VST3_BUNDLE. Move it outside $VST3_DIR and rerun the installer."
+            return 1
+        fi
+    fi
+}
+
+finish_vst3_stage() {
+    local stage="$1"
+    if [[ -d "$stage/new" && -d "$stage/previous" ]]; then
+        mv -nT -- "$stage/previous" "$VST3_BUNDLE" || true
+        if [[ -d "$stage/previous" ]]; then
+            warn "The previous bundle is at $stage/previous"
+            return
+        fi
+    fi
+    rm -rf -- "$stage"
+}
+
+install_vst3() (
+    if [[ -d "$VST3_BUNDLE" ]] && ! managed_vst3; then
+        # Adopt a manually installed copy only after comparing the complete bundle.
+        check_vst3_destination
+        : > "$VST3_BUNDLE/Contents/.installed-by-uaconsole"
+    else
+        local stage
+        stage="$(mktemp -d "$VST3_DIR/.openapollo-1176.XXXXXX")"
+        trap 'finish_vst3_stage "$stage"' EXIT
+        cp -a -- "$VST3_SOURCE/." "$stage/new"
+        : > "$stage/new/Contents/.installed-by-uaconsole"
+        if managed_vst3; then mv -T -- "$VST3_BUNDLE" "$stage/previous"; fi
+        if ! mv -nT -- "$stage/new" "$VST3_BUNDLE" || [[ -d "$stage/new" ]]; then
+            fail "Could not install $VST3_BUNDLE"
+            exit 1
+        fi
+    fi
+    ok "$VST3_BUNDLE"
+)
+
 do_uninstall() {
     header "Removing uaconsole"
     lock_audio
+    lock_vst3
+    remove_vst3
     remove_audio
     if oa_managed_cli "$CLI"; then
         rm -f -- "$CLI"
@@ -423,6 +507,9 @@ install_audio() (
         strip --strip-debug -- "$stage/mixer-engine/audio/oa-pw-duplex" 2>/dev/null || true
     fi
     : > "$stage/.installed-by-uaconsole"
+    # Finish preparing the bridge and bundle before replacing the current
+    # helper. A failed VST3 copy must leave ordinary stereo selected.
+    if [[ -n "$LEGACY1176" ]]; then install_vst3; fi
     remove_audio
     mv -T -- "$stage" "$AUDIO_ROOT"
     ok "$AUDIO_ROOT"
@@ -439,6 +526,12 @@ install_files() {
 
     header "Installing"
     lock_audio
+    if [[ -n "$LEGACY1176" ]]; then
+        find_vst3
+        mkdir -p -- "$VST3_DIR"
+    fi
+    lock_vst3
+    if [[ -n "$LEGACY1176" ]]; then check_vst3_destination; fi
     local exec_value icon_value line
     if [[ "$DESKTOP_AUDIO" == 1 ]]; then
         if ! exec_value="$(audio_exec)"; then
@@ -479,6 +572,7 @@ install_files() {
     chmod 644 -- "$APPS_DIR/uaconsole.desktop.tmp"
     mv -- "$APPS_DIR/uaconsole.desktop.tmp" "$APPS_DIR/uaconsole.desktop"
     if [[ "$DESKTOP_AUDIO" == 0 ]]; then remove_audio; fi
+    if [[ -z "$LEGACY1176" ]]; then remove_vst3; fi
     ok "$APPS_DIR/uaconsole.desktop"
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q "$APPS_DIR" 2>/dev/null || true
@@ -566,6 +660,14 @@ main() {
     if [[ "$DESKTOP_AUDIO" == 1 ]]; then
         echo "  Open 'Open Apollo Console' in your menu. Without a supported device it opens disconnected."
         echo "  Live audio requires the driver service, PyGObject, a PipeWire desktop and pactl."
+        if [[ -n "$LEGACY1176" ]]; then
+            echo "  1176 for DAWs defaults on with the matching service. Your saved choice takes priority."
+            echo "  The insert needs native 48 kHz and board authorization. Switch it off while disconnected"
+            echo "  for direct input monitoring or to recover ordinary audio after a failed start."
+            if [[ "$VST3_DIR" != "$HOME/.vst3" ]]; then
+                echo "  Include $VST3_DIR in your DAW's plug-in search path."
+            fi
+        fi
     else
         echo "  Start the mixer daemon:  python3 $REPO/mixer-engine/ua_mixer_daemon.py"
         echo "  Open the console:        uaconsole   (or 'Open Apollo Console' in your menu)"

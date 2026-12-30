@@ -56,7 +56,7 @@ def check_tools():
 
 
 def legacy1176(enable=None):
-    """Remember the disconnected Console's DAW choice, without altering the service."""
+    """Use the installed DAW profile unless the owner chose ordinary tracking."""
     config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     file = config / "open-apollo" / "desktop-1176"
     capable = ((profile.ROOT / "desktop-1176").is_file() and os.access(INSERT_BRIDGE, os.X_OK)
@@ -71,7 +71,9 @@ def legacy1176(enable=None):
     try:
         return file.read_bytes() == b"on\n"
     except FileNotFoundError:
-        return False
+        # Both packages opt into this capability at install time. The
+        # service still requires fresh board authorization on each load.
+        return True
 
 
 def receive_control(peer):

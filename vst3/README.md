@@ -26,8 +26,9 @@ source at zero sample offset. Fast export lost the wet signal.
 
 ## Record, compress and export in Ardour
 
-1. With the Twin off, open Console and enable **1176 for DAWs**. This
-   preference is available with the matching desktop install and persists.
+1. With the Twin off, open Console. **1176 for DAWs** starts enabled
+   with the [matching desktop install](../driver/twin-service/README.md#optional-1176-for-daws)
+   unless you previously switched it off.
    The next cold start needs the internal clock already at 48 kHz, MON
    muted at minimum, HP at minimum, phantom and alternate outputs off.
    Keep speakers off until the mixer and routes are ready. The Console
@@ -51,7 +52,8 @@ source at zero sample offset. Fast export lost the wet signal.
 4. Confirm **DSP connected** and **Synced** again, with **Bypass** off.
    Use **Session → Export → Export to Audio File(s)…** (Alt+E).
    Under **Time Span**, click **RT** in each selected range's row on every
-   export. In Ardour 8.4 the global check alone left a silent wet render
+   export. Pause other players and wait for encoding to finish. In
+   Ardour 8.4 the global check alone left a silent wet render
    in this test. Choose only the Master under **Channels** and export WAV at
    48 kHz. Check the entire file before sharing. **Quick Export**, region export
    and other offline renders cannot produce the hardware return.
