@@ -14,6 +14,7 @@ const struct ua_mkii_classic *ua_mkii_classic_lookup(u32 code, u32 id)
 		[7] = { 2120, 12, "eacbeca2086926b6fc4229ea130f686e42f94a5e6e3d88b15e86d25d3e3d4bca" },
 		/* No Rev E (8). Its readback has not been qualified. */
 		[9] = { 2181, 23, "ccba25c7e94be5d54421099f8e3dddf2309ad6392f2bc62596fbc16a8c49d8c5" },
+		[10] = { 2067, 14, "963a31f35cfdbbdc6bf7664be4b934ca8a634493bd3fbd908549286fea6af128" },
 	};
 
 	if (!id || code >= ARRAY_SIZE(profiles) || profiles[code].id != id)
@@ -46,6 +47,10 @@ static bool ua_classic_recipe(const struct ua_mkii_classic *p,
 struct ua_classic_span {
 	u32 row, word, count; /* word can exceed 16 bits */
 };
+
+/* Share the isolated Virtual 1 bench's exact Pultec control banks. */
+static bool ua_mkii_pultec_read(unsigned int row, u32 word, unsigned int nr);
+static bool ua_mkii_pultec_write(const u32 *cmd, unsigned int nw, u32 next);
 
 static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, u32 count,
 			    bool live, bool started)
@@ -83,6 +88,9 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 	static const struct ua_classic_span spring[] = {
 		{6,87,2}, {33,4,2}, {33,7,1}, {33,9,16}, {33,25,16}, {33,41,5}, {33,633954,1},
 	};
+	static const struct ua_classic_span eqp_init[] = {
+		{6,19,4}, {6,24,2}, {10,3,1}, {10,7,4}, {13,3,1}, {13,7,16}, {13,23,8}, {13,32,1},
+	};
 	unsigned int i;
 
 #define AT(r,w,n) (row == (r) && word == (w) && count == (n))
@@ -114,12 +122,17 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		case 2181:
 			ALLOW(spring);
 			break;
+		case 2067:
+			ALLOW(eqp_init);
+			break;
 		}
 		return false;
 	}
 	if (!live && p->id != 2181)
 		return false;
 	switch (p->id) {
+	case 2067:
+		return ua_mkii_pultec_read(row, word, count);
 	case 2075:
 		return AT(6,14,6) || AT(9,45,1);
 	case 2130:
@@ -326,6 +339,9 @@ static bool ua_classic_write(const struct ua_mkii_classic *p, const u32 *cmd,
 		return false;
 	*advance = 3;
 	switch (p->id) {
+	case 2067:
+		/* The three DAW controls update EQ only. Power stays on. */
+		return nw == 28 && ua_mkii_pultec_write(cmd, nw, next);
 	case 2075:
 	case 2130:
 		return ua_classic_optical(p, cmd, nw, next);

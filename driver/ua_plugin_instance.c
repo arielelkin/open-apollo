@@ -1094,10 +1094,10 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 				goto fail;
 			}
 			initial_tx = h->dsp[1].tx_xacts;
-			if (h->mkii_virtual && h->mkii_insert_id == 2067)
-				in->mkii_sequence = 14;
 			if (h->mkii_classic)
 				in->mkii_sequence = h->mkii_classic->first_sequence;
+			else if (h->mkii_virtual && h->mkii_insert_id == 2067)
+				in->mkii_sequence = 14;
 			memcpy(in->mkii_tap_words, taps, sizeof(in->mkii_tap_words));
 			h->mkii_taps = 0;
 			h->payload_until = jiffies + msecs_to_jiffies(2000);
@@ -1375,6 +1375,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	if (classic) {
 		if (in->render_id != classic->id || in->dsp != 1 || !in->strip_override ||
 		    in->synch != 0x00200018 || ((live || nw) && !in->started) ||
+		    (pultec && !ua_mkii_pultec_rows(in->rows, in->n_priv)) ||
 		    (nr && (nw || !ua_classic_read(classic, row, word, nr, live, in->started)))) {
 			ret = -EPERM;
 			goto unlock;
@@ -1398,7 +1399,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			goto unlock;
 		if (h->mkii_insert_id) {
 			if (!in->started || !ua_mkii_effect_write(cmd, nw, effect) ||
-			    (pultec && !ua_mkii_pultec_write(cmd, nw, in->mkii_sequence)) ||
+			    (pultec && !classic && !ua_mkii_pultec_write(cmd, nw, in->mkii_sequence)) ||
 			    (classic && !ua_classic_write(classic, cmd, nw, live,
 							   in->mkii_sequence, &advance)) ||
 			    (live && !classic && !pultec && !ua_mkii_1176_write(cmd, nw))) {
@@ -1463,7 +1464,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	     ua->audio.clock_lock_changes != x->mkii_clock_changes))
 		ret = -ESTALE;
 	if (!ret && (classic || pultec) && nw)
-		in->mkii_sequence += pultec ? 3 : advance;
+		in->mkii_sequence += classic ? advance : 3;
 	if (!ret && nr) {
 		reply = ua_xact_reply(x, 0);
 		if (!reply || le32_to_cpu(reply[0]) != (0x80010000u | (nr + 2)) ||

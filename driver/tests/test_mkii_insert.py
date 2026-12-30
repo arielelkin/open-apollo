@@ -640,6 +640,17 @@ static void virtual_pass(bool desktop, bool pultec)
     DENY(rows[2].dwords,256);
     DENY(rows[7].link,0x01000009);
     assert(!host.board_queries);
+    if (desktop && pultec) {
+        /* A bench recipe cannot opt into the desktop, even with the right ID.
+         * Selecting code 10 still requires the exact pinned CREATE. */
+        assert(!caps());
+        host.mkii_classic = ua_mkii_classic_lookup(10,2067);
+        assert(caps() == (UA_PLUGIN_OP_BOARD_QUERY | UA_PLUGIN_OP_CREATE));
+        assert(CREATE_VIRTUAL() == -EPERM && !host.board_queries && uploads() == 5);
+        host.mkii_classic = NULL;
+        assert(CREATE_VIRTUAL() == -EBUSY && !host.board_queries);
+        goto stop_strips;
+    }
     dev.mixer_rb_data[2] = 0;
     if (desktop)
         assert(!caps() && CREATE_VIRTUAL() == -EBUSY && !host.board_queries);
@@ -742,6 +753,7 @@ static void virtual_pass(bool desktop, bool pultec)
         assert(!ua_pcm_open(&play) && !ua_pcm_open(&rec) && dev.mkii_pcm_open == 3);
         assert(!ua_pcm_close(&play) && !ua_pcm_close(&rec));
     }
+stop_strips:
     mutex_lock(&host.mutex);
     mutex_lock(&dev.lock);
     unsigned strip_count = plain->n;
@@ -750,9 +762,9 @@ static void virtual_pass(bool desktop, bool pultec)
     mutex_unlock(&dev.lock);
     assert(!ua_plugin_fence_wait(&dev, 1));
     mutex_unlock(&host.mutex);
-    /* Two synthetic resources per instance plus five shared strip modules. */
+    /* Two synthetic resources per admitted instance plus five shared strip modules. */
     assert(host.dsp[1].stops == (desktop ? 3u : 1u) &&
-           host.dsp[1].releases == (desktop ? 7u : 11u) && all_idle());
+           host.dsp[1].releases == (desktop ? (pultec ? 5u : 7u) : 11u) && all_idle());
     mutex_lock(&dev.lock);
     ua_strips_free(&dev);
     mutex_unlock(&dev.lock);

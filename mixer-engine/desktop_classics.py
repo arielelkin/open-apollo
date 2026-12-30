@@ -44,6 +44,9 @@ PROFILES = {
     "bx20": Profile(9, 2181,
                     "6e919854414c5322f4e8a1323ff259c095900ba53fd938814a18edb235b28ee5",
                     "a997fa2b87d92ace560959f6ce34241e73f109e35c7768fc1f5cf78028642e2a"),
+    "eqp": Profile(10, 2067,
+                   "8e4306269eeda9c1c50a93bc07a8d816a884c0ef1db4b84d928119af57e79f9c",
+                   "2c678a4717a34e61297f31d469cad5dd64b9e0a3a249f7b75b845b26531eced7"),
 }
 
 
@@ -67,6 +70,8 @@ def files(key, data):
 def load_table(key, calls, bank):
     if key == "bx20":
         from bx20_table import load_table
+    elif key == "eqp":
+        from eqp_table import load_table
     elif key in ("1176se", "reva", "ae"):
         from fet_table import load_table
     else:

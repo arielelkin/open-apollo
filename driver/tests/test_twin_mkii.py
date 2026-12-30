@@ -145,7 +145,7 @@ int main(void)
 {
 	enum { PANEL = 16, ONCE = 32, DUPLEX = 64, MONITOR = 128 };
 	for (int desktop = 0; desktop < 8; desktop++)
-	for (int effect = 0; effect < 14; effect++)
+	for (int effect = 0; effect < 16; effect++)
 	for (int mode = 0; mode < 16; mode++)
 	for (int flags = 0; flags < 1280; flags++) {
 		mkii_insert_virtual = effect >= 5;
@@ -158,7 +158,11 @@ int main(void)
 			mkii_insert_render_id = effect == 9 ? 2068 : effect >= 7 ? 2067 : 2054;
 		/* Add matching, disabled, wrong-family and unreviewed developer codes. */
 		mkii_classic = 0;
-		if (effect >= 10) {
+		if (effect >= 14) {
+			mkii_insert_record = true;
+			mkii_insert_render_id = effect == 14 ? 2067 : 2054;
+			mkii_classic = 10;
+		} else if (effect >= 10) {
 			mkii_insert_record = true;
 			mkii_insert_render_id = effect == 13 ? 2120 : 2075;
 			mkii_classic = effect == 10 ? 1 : effect == 11 ? 0 : effect == 12 ? 2 : 8;
@@ -196,7 +200,7 @@ int main(void)
 		if (mkii_inventory)
 			allowed &= mode == 1 && (flags & ~8) == 5;
 		if (mkii_desktop_insert)
-			allowed &= desktop == 7 && (effect == 5 || effect == 7 || effect == 10) && mode == 6 &&
+			allowed &= desktop == 7 && (effect == 5 || effect == 10 || effect == 14) && mode == 6 &&
 				   flags == (5 | 8 | DUPLEX | (3 << 8));
 		else if (effect)
 			allowed &= (effect <= 2 || effect == 5 || effect == 7) && !mode && (flags & ~8) == (5 | DUPLEX);

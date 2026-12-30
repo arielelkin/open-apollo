@@ -232,6 +232,12 @@ into the system service. Keep the mapper and vendor libraries outside it.
 The Console installer automatically pairs the additional service markers
 with complete builds. A marker alone never grants authorization.
 
+For Pultec EQP-1A Legacy, add `--classic "$WORK/eqp"`. The installer
+selects the pinned startup, control bank and seven additional modules.
+When EQP is selected, the service supplies both `mkii_classic=10` and
+`mkii_insert_render_id=2067` to the matching driver. The mono Virtual 1
+path has only been tested offline. Hardware wet response is unverified.
+
 Select one installed title in Console while disconnected. On connection,
 the service checks the board for that title's family and the driver checks
 again before creating the exact selected program. The cold probe admits

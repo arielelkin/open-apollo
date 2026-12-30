@@ -3,8 +3,8 @@
 
 Use as a normal user with --key, --bundle, --module-store (oa-assets dsp
 directory including registry metadata), --sdk, --dsp (strip Bills), --out.
-Only the offline transcript accepts these profiles. Every actual CREATE
-still needs fresh authorization for the selected title on the device.
+Desktop staging requires a separately pinned startup and control bank.
+Every actual CREATE needs fresh authorization for the selected title on the device.
 """
 import argparse
 import hashlib

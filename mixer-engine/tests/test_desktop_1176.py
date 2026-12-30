@@ -117,14 +117,22 @@ def _named_lease(rig, monkeypatch, key, bundle):
         host.live(owner)
         values = list(host._controls.values)
         values[0] = 0 if values[0] else (1 if key == "bx20" else 32768)
-        client.send(struct.pack("=9I", profile.code, 1, 1, 2, *values))
-        assert host.service() == ((1, 1, 2), 0, True, None)
-        assert struct.unpack("=5I", client.recv(21))[:4] == (1, 1, 2, 1)
+        edits = 1
+        if key == "eqp":
+            # A combined automation target takes three confirmed setter calls.
+            values[1:3] = [1, 16384]
+            edits = 3
+        for ordinal in range(edits):
+            reached = ordinal == edits - 1
+            client.send(struct.pack("=9I", profile.code, 1, 1, 2, *values))
+            assert host.service() == ((1, 1, 2), ordinal, reached, None)
+            assert struct.unpack("=5I", client.recv(21))[:4] == (1, 1, 2, reached)
+        assert host._controls.values == tuple(values)
         assert host.tx == rig.driver.service.call_count + 4 + host.uploads
         assert host.writes > profiles.write_count(memory.calls[0][1]["commands"])
     rig.ops = 4
     host.destroy()
-    assert (host.bound, host.queries, host.inserts, host.edits) == (True, 2, 1, 1)
+    assert (host.bound, host.queries, host.inserts, host.edits) == (True, 2, 1, edits)
     assert memory.instance is None
 
 

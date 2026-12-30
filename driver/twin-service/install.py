@@ -28,7 +28,7 @@ SYSTEMCTL = "/usr/bin/systemctl"
 AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays", "desktop-1176")
 HOST = ("desktop_1176.py", "hardware.py", "model_features.py", "plugin_driver.py",
         "plugin_license.py", "legacy_1176.py", "legacy_1176_table.py", "vst3_1176.py")
-CLASSIC_HOST = ("desktop_classics.py", "classic_table.py", "bx20_table.py", "fet_table.py")
+CLASSIC_HOST = ("desktop_classics.py", "classic_table.py", "bx20_table.py", "eqp_table.py", "fet_table.py")
 
 
 def read_file(path):

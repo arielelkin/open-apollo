@@ -86,7 +86,7 @@ class Install(Offline):
         engine.mkdir()
         for file in (*install.HOST, *install.CLASSIC_HOST):
             (engine / file).touch()
-        folders = [self.base / name for name in ("ln", "gray", "silver")]
+        folders = [self.base / name for name in ("ln", "gray", "silver", "eqp")]
         for folder in folders:
             folder.mkdir()
             (folder / "processor.bill").write_bytes(folder.name.encode())
@@ -110,7 +110,8 @@ class Install(Offline):
             install.payload(21, self.firmware, **dict(opts, classics=folders[1:]*2))
         created = install.write_tree(21, self.firmware, **opts)
         self.assertEqual(created.keys(), install.installed_files(21).keys())
-        for key in ("gray", "silver"):
+        self.assertIn(self.root / "eqp_table.py", created)
+        for key in ("gray", "silver", "eqp"):
             folder = self.root / ("classic-" + key)
             self.assertEqual({p.name for p in folder.iterdir()}, {"processor.bill"})
             self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)

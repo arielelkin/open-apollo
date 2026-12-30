@@ -2,6 +2,7 @@
 """Synthetic EQP startup, complete joint grid and failed readback tests."""
 import hashlib
 import struct
+from unittest.mock import Mock
 
 import pytest
 
@@ -84,7 +85,30 @@ def test_eqp_digest_cold_preset_and_retirement():
         load(raw[:8] + table._startup_hash(startup) + raw[40:], startup)
 
 
-def test_eqp_rehearsal_has_no_desktop_profile():
-    from desktop_classics import PROFILES
+def test_eqp_desktop_rejects_unpinned_data_and_retires_on_bad_readback(monkeypatch):
+    import desktop_classics as profiles
+    from legacy_1176 import VirtualControls
+    from plugin_driver import NativeInstance
 
-    assert "eqp" not in PROFILES
+    raw, startup = fixture()
+    profile = profiles.PROFILES["eqp"]
+    assert (profile.code, profile.render_id) == (10, 2067)
+    with pytest.raises(ValueError, match="startup digest"):
+        profiles.startup("eqp", b"[]")
+    with pytest.raises(ValueError, match="unexpected EQP"):
+        profiles.load_table("eqp", startup, raw)
+
+    pinned = profile._replace(controls=hashlib.sha256(raw).hexdigest())
+    monkeypatch.setitem(profiles.PROFILES, "eqp", pinned)
+    bank = profiles.load_table("eqp", startup, raw)
+    # Live verification and prior state match. The setter returns stale data.
+    cold = [words for _, _, words in bank.observations]
+    service = Mock(side_effect=[*cold, *cold, (), *cold[1:]])
+    controls = VirtualControls(service, NativeInstance(1, 1, 2), bank)
+    controls.verify()
+    with pytest.raises(ValueError, match="unconfirmed EQP"):
+        controls.service((1024, 1, 2048, 0, 0))
+    with pytest.raises(RuntimeError, match="retired"):
+        controls.service((1024, 1, 2048, 0, 0))
+    assert sum("writes" in c.kwargs for c in service.call_args_list) == 1
+    assert controls.values == (0, 3, 0, 0, 0)

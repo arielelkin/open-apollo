@@ -857,9 +857,20 @@ The [optional desktop service](twin-service/README.md#optional-1176-for-daws)
 adds `mkii_desktop_insert=1` to a Virtual 1 session with both analog
 strips (`input_strips_mask=3`) and guarded hardware controls. The
 driver checks native internal 48 kHz, the mixed strip placement and one
-authorized 1176LN Legacy on DSP 1. This variant needs its own physical
-trial. Measurements for the isolated profile below cover a different
-allocation.
+authorized insert on DSP 1. The [desktop trial](../vst3/README.md)
+at `627c157` used 1176LN Legacy. With Console open, graphical Ardour 8.4
+recorded a dry vocal. The trial checked bypass and compared wet real-time
+exports before and after reopening the project. This evidence covers only
+the 1176LN Legacy desktop profile.
+
+The developer profile for mono Pultec EQP-1A Legacy requires both
+`mkii_classic=10` and `mkii_insert_render_id=2067`. CREATE checks the
+pinned mono recipe before asking the board for authorization. A refusal
+consumes the cold probe. Only the four live read spans described below
+and complete 28-word EQ updates are allowed during duplex streaming.
+LF Boost, Low Freq and HF Boost share a sequence starting at 14 and
+advancing by three per completed edit. Power stays on. Stopped edits
+are rejected. This profile has only been checked offline.
 
 One process holds both PCMs throughout calibration and playback. ALSA
 playback channels 1 and 2 go to MON L/R. Channel 5 sends to Virtual 1

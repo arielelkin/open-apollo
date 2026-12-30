@@ -344,7 +344,8 @@ live Twin desktop session. The additional desktop profiles await hardware
 qualification. Rev E is available for offline rehearsal only, with strict
 nine-word control readback. A prior x4 startup readback failure remains
 unresolved, so the Twin service excludes this title. The Pultec EQP-1A
-Legacy class is available for offline development and testing only.
+Legacy desktop path has passed offline tests only. Its wet return and EQ
+response on Virtual 1 remain unverified on hardware.
 
 | Class key | Effect | Hardware controls and positions |
 |---|---|---|
@@ -355,7 +356,7 @@ Legacy class is available for offline development and testing only.
 | `reva`, `ae` | 1176 Rev A and 1176AE | Input and Output at 33 positions each, Attack and Release at five each, plus 11 Ratio settings |
 | `reve` | 1176LN Rev E | Offline grid of 33 Input and Output positions each, five Attack and Release positions each, and 11 Ratio settings |
 | `bx20` | AKG BX 20 | Low Cut (Off or 80 Hz), Bass and Treble at 33 positions each, Predelay and Decay 1 at 513 each |
-| `eqp` | Pultec EQP-1A Legacy | Offline LF Boost and HF Boost at 33 positions each, with Low Freq at 20, 30, 60 or 100 Hz |
+| `eqp` | Pultec EQP-1A Legacy | LF Boost and HF Boost at 33 positions each, with Low Freq at 20, 30, 60 or 100 Hz |
 
 These classes share Send, Return, Mix and aligned Bypass. They have no
 gain-reduction meter. One selected title can own Virtual 1 per cold
@@ -380,8 +381,13 @@ Set `OPEN_APOLLO_CLASSICS` to a quoted semicolon-separated list of keys
 for multiple titles, or `ON` for every class in the catalog. The catalog
 codes and control order are persistent project and automation identifiers.
 Use the [service installation steps](../driver/twin-service/README.md#optional-1176-for-daws)
-with one `--classic "$WORK/gray"` per additional profile directory.
-Then run the existing desktop installer.
+with one `--classic` option per additional profile directory.
+
+For EQP-1A Legacy, use `-DOPEN_APOLLO_CLASSICS=eqp` and build
+`OpenApolloEQP` and `oa-eqp-desktop` alongside the Legacy 1176 pair.
+Pass `--classic "$WORK/eqp"` to the service installer alongside
+`--legacy1176 "$WORK/plugin"`. Then run the same desktop installer
+for all staged titles.
 
 ```sh
 scripts/install-uaconsole.sh --desktop-audio --legacy1176 build-vst3/bin/Release/oa-1176-desktop
