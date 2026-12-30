@@ -973,6 +973,20 @@ elapsed_hrtimer_play {self.generation}
         self.assertTrue(self.backend.detached)
         self.assertTrue(self.backend.monitor_uncertain)
 
+    def test_detach_preserves_changing_send_despite_stale_mixer_generation(self):
+        self.provision_live()
+        with self.session() as audio:
+            self.assertEqual(audio.check()[0]["direct_monitor"], "off")
+            self.clock += .6
+            self.mixer.write_text(panel(self.generation, "changing"))
+            with self.assertRaisesRegex(RuntimeError, "stale Twin") as failure:
+                audio.check()
+            self.assertTrue(audio.last_send)
+            self.unplug()
+            raise failure.exception
+        self.assertTrue(self.backend.detached)
+        self.assertTrue(self.backend.monitor_uncertain)
+
     def test_confirmed_detach_of_idle_session_has_no_monitor_warning(self):
         self.provision_live()
         with self.session() as audio:

@@ -597,14 +597,18 @@ class Twin:
             self.checked = time.monotonic()
         text = (self.proc / "mixer_state").read_text()
         generation, panel, _ = decode(text)
+        route = panel["direct_monitor"]
+        # The driver reports DSP send state independently of the cached
+        # mixer generation. A stale sample can raise a warning, never clear it.
+        if route != "off":
+            self.last_send = self.monitor_uncertain = True
         now = time.monotonic()
         need(generation > self.generation or (generation == self.generation and now - self.changed < .5),
              "stale Twin readback")
         if generation > self.generation:
             self.generation, self.changed = generation, now
-        route = panel["direct_monitor"]
-        self.monitor_uncertain = route != "off"
-        self.last_send = self.monitor_uncertain
+        if route == "off":
+            self.last_send = self.monitor_uncertain = False
         need(panel["front_panel_input"] in (0, 1) and route in (*ROUTES, "changing"), "unknown panel state")
         if route == "changing":
             self.changing = self.changing or now
