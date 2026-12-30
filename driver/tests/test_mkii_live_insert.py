@@ -14,6 +14,11 @@ import test_plugin_catalog as catalog
 import test_plugin_swap as swap
 
 
+def module(n, ident, w2, size):
+    header = struct.pack('<5I', 0x6c6c6942, ident, w2, n - 20, size)
+    return hashlib.sha256(header + bytes((i * 17 + 3) & 255 for i in range(20, n))).hexdigest()
+
+
 def live_source(monkeypatch):
     driver = insert.configure_mkii(monkeypatch)
     stubs = strips.HOST_STUBS
@@ -27,10 +32,6 @@ def live_source(monkeypatch):
         if (dev.audio.transport_running)
             assert(dma_locked && timer_locked);
         target[ringi(r)] = r->write_ptr;'''))
-
-    def module(n, ident, w2, size):
-        header = struct.pack('<5I', 0x6c6c6942, ident, w2, n - 20, size)
-        return hashlib.sha256(header + bytes((i * 17 + 3) & 255 for i in range(20, n))).hexdigest()
 
     # Build the fake driver's table with synthetic recipe fingerprints.
     # All production validation code runs, including the independent board query.
@@ -895,7 +896,7 @@ static void four(enum four_case fault)
         q.reserved[0]=invalid[i];
         assert(SEND(q)==-EPERM && !host.board_queries);
     }
-    /* Even a matching BX 20 profile does not admit a multi-lane reverb. */
+    /* A mono BX 20 profile cannot run on the four-lane desktop. */
     q=lane_stage(3,2181);
     cmd[16]=2048;
     bq_table[2181-0x800]=0x81000000;
@@ -913,7 +914,9 @@ static void four(enum four_case fault)
             assert(!ua_pool_reserve(pools,3,before[3].largest_request_words,&filler,false,&filler));
             unsigned tx=host.dsp[1].tx_xacts;
             q=lane_stage(lane,2075);
-            assert(SEND(q)==-ENOSPC && host.dsp[1].tx_xacts==tx && caps()==15);
+            unsigned admitted=host.admitted, queries=host.board_queries;
+            assert(SEND(q)==-EDQUOT && host.dsp[1].tx_xacts==tx && caps()==15);
+            assert(host.admitted==admitted+1 && host.board_queries==queries+1 && !q.handle);
             assert(!ua_pool_release(pools,&filler));
             assert(!ua_pool_read_usage(pools,after) && !memcmp(before,after,sizeof(before)));
         }

@@ -136,10 +136,11 @@ MODULE_INFO(mkii_live_insert, "1");
  * client must check the additional marker and the explicit parameter. */
 MODULE_INFO(mkii_live_lanes, "2");
 MODULE_INFO(mkii_live_four, "1");
+MODULE_INFO(mkii_bx20st, "1");
 static unsigned int mkii_live_lanes;
 module_param(mkii_live_lanes, uint, 0444);
 MODULE_PARM_DESC(mkii_live_lanes,
-		 "Twin MkII DUO: 0 preserves one/two-lane profiles, 4 opts in to experimental live mono Virtual 1-4 with mask 15");
+		 "Twin MkII DUO: 0 preserves one/two-lane profiles, 4 opts in to experimental live Virtual 1-4 with mono inserts or paired BX 20, mask 15");
 MODULE_PARM_DESC(mkii_live_insert,
 		 "Twin MkII DUO: allow pinned effects during the first desktop duplex session on Virtual 1 (mask 1) or Virtual 1 and 2 (mask 3), or with explicit mkii_live_lanes=4 (default off)");
 

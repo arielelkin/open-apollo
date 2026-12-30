@@ -63,7 +63,8 @@ struct ua_plugin_inst {
 	u32 strip_generation;
 	const struct ua_mkii_classic *mkii_profile; /* exact pinned CREATE, immutable */
 	u32 mkii_sequence; /* advances on confirmed writes only */
-	u8 mkii_taps; /* dual: both taps and directory IDs belong to this handle */
+	u8 mkii_taps; /* per-handle taps, directory IDs and paired channel counts */
+	u8 mkii_bx_ack; /* post-START stereo widths, then per-mix confirmations */
 	u32 mkii_tap_words[2]; /* immutable full words from the staged command list */
 	u32 scratch_base[UA_POOLS];	/* baseline shared by this DSP's claims */
 	u32 scratch_need[UA_POOLS];	/* this chain's minimum scratch */
@@ -75,6 +76,17 @@ struct ua_plugin_inst {
 	struct ua_memspec_row *rows;	/* immutable bounds and link ownership */
 };
 
+static bool ua_mkii_stereo_synch(const struct ua_plugin_host *h, u32 synch)
+{
+	return h->mkii_live_insert && h->mkii_virtual == 4 &&
+	       (synch == 0x00190018 || synch == 0x001b001a);
+}
+
+static bool ua_mkii_route_confirmed(const struct ua_plugin_inst *in)
+{
+	return in->mkii_taps == (in->mkii_profile && in->mkii_profile->stereo ? 127 : 15);
+}
+
 /* Only one staged instance may exist, even with multiple lanes free.
  * Derive capacity and START from the live handles under ua->lock. Never
  * let the survivor's readbacks confirm a replacement. */
@@ -82,6 +94,7 @@ u64 ua_mkii_multi_ops(const struct ua_plugin_host *h)
 {
 	const struct ua_plugin_inst *in;
 	u64 ops = h->n_instances ? UA_PLUGIN_OP_SERVICE | UA_PLUGIN_OP_DESTROY : 0;
+	unsigned int occupied = 0;
 	bool staged = false;
 
 	if ((h->mkii_virtual != 2 && h->mkii_virtual != 4) ||
@@ -89,22 +102,25 @@ u64 ua_mkii_multi_ops(const struct ua_plugin_host *h)
 		return 0;
 	list_for_each_entry(in, &h->instances, node) {
 		if (!in->placed || !in->loaded || !in->owner || in->lost ||
-		    in->epoch != h->epoch || (in->started && in->mkii_taps != 15))
+		    in->epoch != h->epoch || (in->started && !ua_mkii_route_confirmed(in)))
 			return 0;
+		occupied += in->mkii_profile && in->mkii_profile->stereo ? 2 : 1;
 		if (in->started)
 			continue;
 		if (staged)
 			return 0;
 		staged = true;
-		if (in->mkii_taps == 15)
+		if (ua_mkii_route_confirmed(in))
 			ops |= UA_PLUGIN_OP_START;
 	}
-	if (!staged && h->n_instances < h->mkii_virtual)
+	if (occupied > h->mkii_virtual)
+		return 0;
+	if (!staged && occupied < h->mkii_virtual)
 		ops |= UA_PLUGIN_OP_BOARD_QUERY | UA_PLUGIN_OP_CREATE;
 	return ops;
 }
 
-/* Both the independent board query and CREATE require a free lane. */
+/* Both operations need a free channel. CREATE also checks the requested inputs. */
 bool ua_mkii_insert_available(const struct ua_plugin_host *h)
 {
 	return h->mkii_virtual > 1 ? !!(ua_mkii_multi_ops(h) & UA_PLUGIN_OP_CREATE) :
@@ -113,15 +129,22 @@ bool ua_mkii_insert_available(const struct ua_plugin_host *h)
 
 static bool ua_mkii_virtual_synch(const struct ua_plugin_host *h, u32 synch)
 {
-	/* The high half stays the mono sentinel. Never admit a linked pair. */
+	/* Only the separately pinned stereo profile may override the mono sentinel. */
 	return (h->mkii_virtual == 1 || h->mkii_virtual == 2 || h->mkii_virtual == 4) &&
 	       synch >= 0x00200018 && synch < 0x00200018U + h->mkii_virtual;
+}
+
+static bool ua_mkii_instance_synch(const struct ua_plugin_host *h,
+				    const struct ua_plugin_inst *in)
+{
+	return in->mkii_profile && in->mkii_profile->stereo ?
+		ua_mkii_stereo_synch(h, in->synch) : ua_mkii_virtual_synch(h, in->synch);
 }
 
 static bool ua_mkii_instance_confirmed(const struct ua_plugin_host *h,
 				       const struct ua_plugin_inst *in)
 {
-	return h->mkii_virtual > 1 ? in->mkii_taps == 15 : ua_mkii_insert_confirmed(h);
+	return h->mkii_virtual > 1 ? ua_mkii_route_confirmed(in) : ua_mkii_insert_confirmed(h);
 }
 
 /* ua->lock held; generic ALSA/ioctl/raw writes cannot cross an owned lane. */
@@ -210,7 +233,7 @@ static void ua_inst_free(struct ua_device *ua, struct ua_plugin_inst *in)
 {
 	unsigned int i;
 
-	for (i = 0; i < in->n_res; i++)
+	for (i = 0; in->res && i < in->n_res; i++)
 		if (in->res[i])
 			ua_catalog_put(ua, in->res[i]);
 	kfree(in->res);
@@ -687,12 +710,12 @@ static unsigned int ua_mkii_effect_row(const struct ua_plugin_host *h)
 	return h->mkii_virtual ? 6 : 10;
 }
 
-/* The bench accepts a complete staged mono recipe. ua_inst_check_cmds()
+/* The bench accepts a complete staged recipe. ua_inst_check_cmds()
  * already checked bounds and links. Apply the masked writes in order just
  * to channel counts, record taps and the Pultec control banks.
  * The private rows start zero-filled.
  * The effect follows the Mic (row 10) or Input (row 6) strip. */
-static bool ua_mkii_mono_recipe(const struct ua_memspec_row *rows, unsigned int nr,
+static bool ua_mkii_insert_recipe(const struct ua_memspec_row *rows, unsigned int nr,
 				const u32 *cmd, unsigned int nw,
 				const struct ua_plugin_host *h,
 				const struct ua_mkii_classic *profile, u32 taps[2])
@@ -700,6 +723,7 @@ static bool ua_mkii_mono_recipe(const struct ua_memspec_row *rows, unsigned int 
 	u32 fields[3][17] = {};
 	u32 id = profile ? profile->id : h->mkii_insert_id;
 	bool pultec = h->mkii_virtual && id == 2067;
+	u32 width = profile && profile->stereo ? 2 : 1;
 	u32 power[4] = {}, eq[26] = {};
 	unsigned int effect = ua_mkii_effect_row(h);
 	unsigned int i, len;
@@ -746,8 +770,10 @@ static bool ua_mkii_mono_recipe(const struct ua_memspec_row *rows, unsigned int 
 				return false;
 	}
 	for (i = 0; i < 3; i++)
-		if (fields[i][1] != 1 || fields[i][2] != 1)
+		if (fields[i][1] != width || fields[i][2] != width)
 			return false;
+	if (width == 2 && (id != 2181 || fields[1][16] != 26 || fields[2][4] != 4))
+		return false;
 	if (h->mkii_virtual &&
 	    (fields[0][4] != 0x22 || fields[1][0] != 0x40000000 ||
 	     fields[1][5] != (profile && id == 2181 ? 2048 : 256) ||
@@ -1062,6 +1088,24 @@ static bool ua_inst_inputs_overlap(u32 a, u32 b)
 	       (a2 != UA_INST_SPAN_NONE && a2 == b2);
 }
 
+/* The pinned recipes exceed even a completely unfragmented DSP 1
+ * in these combinations. Two BX 20s need 8200 pool-2 words including
+ * scratch. BX 20 + LA-2 collection + 1176 collection need 16392 code
+ * words. The normal ledger still checks all actual placements. */
+static bool ua_mkii_mix_fits(const struct ua_plugin_host *h, u32 id)
+{
+	const struct ua_plugin_inst *in;
+	unsigned int springs = id == 2181;
+	bool optical = id == 2130, fet = id == 2120;
+
+	list_for_each_entry(in, &h->instances, node) {
+		springs += in->render_id == 2181;
+		optical |= in->render_id == 2130;
+		fet |= in->render_id == 2120;
+	}
+	return springs < 2 && !(springs && optical && fet);
+}
+
 /**
  * ua_plugin_create - UA_PLUGIN_INST_CREATE
  * @ua: device (no lock held)
@@ -1070,8 +1114,8 @@ static bool ua_inst_inputs_overlap(u32 a, u32 b)
  * @sha: n_resources module hashes
  * @rows: n_private rows (memspec rows: pool, dwords, link, flags)
  *
- * The authorization answer comes first and decides alone whether anything
- * else happens.
+ * Check admission and occupancy before querying the board. No modules or
+ * placements are touched until the device authorizes this request.
  */
 static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 			    struct ua_plugin_instance *req, const u8 (*sha)[32],
@@ -1084,6 +1128,8 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 	struct ua_plugin_inst *in = NULL;
 	unsigned int i, n, dsp = 0;
 	u32 initial_tx = 0;
+	bool four = h->mkii_live_insert && h->mkii_virtual == 4;
+	bool quota = false;
 	u64 epoch;
 	int ret, retired;
 
@@ -1099,11 +1145,15 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 		mutex_lock(&ua->lock);
 		ret = ua_mkii_insert_available(h) ? 0 : -EBUSY;
 		list_for_each_entry(other, &h->instances, node)
-			if (other->owner != uf || other->synch == req->reserved[0])
+			if (other->owner != uf || ua_inst_inputs_overlap(other->synch, req->reserved[0]))
 				ret = -EBUSY;
+		if (!ret && h->mkii_virtual == 4 && !ua_mkii_mix_fits(h, req->render_id))
+			ret = -ENOSPC;
 		mutex_unlock(&ua->lock);
-		if (ret)
-			goto unlock;
+		if (ret) {
+			mutex_unlock(&h->mutex);
+			return ret;
+		}
 	}
 
 	/* 1. The device's answer, fresh: nothing else unless it admits */
@@ -1187,7 +1237,8 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 			memcpy(in->mkii_tap_words, taps, sizeof(in->mkii_tap_words));
 			if (h->mkii_virtual <= 1)
 				h->mkii_taps = 0;
-			h->payload_until = jiffies + msecs_to_jiffies(2000);
+			if (!four)
+				h->payload_until = jiffies + msecs_to_jiffies(2000);
 		}
 		if (req->flags & (UA_PLUGIN_CREATE_F_START | UA_PLUGIN_CREATE_F_STAGE)) {
 			struct ua_plugin_inst *other;
@@ -1208,13 +1259,29 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 			}
 		}
 		in->dsp = req->dsp;
-		if (!ret && (need[1] || need[2] || need[3]))
-			ret = ua_inst_scratch_raise(h, in, need);
-		if (!ret)
-			ret = ua_plugin_place(ua, req->dsp, rq, n, &dsp, in->lease);
-		if (ret && in->scratch_claim)
-			ua_inst_scratch_restore(h, in);
 		if (!ret) {
+			struct ua_pool_usage before[UA_POOLS], after[UA_POOLS];
+
+			/* Fragmentation can defeat even a mix that fits in total.
+			 * Report a clean capacity refusal only before upload, after
+			 * the atomic batch and scratch have both rolled back. */
+			if (four)
+				ret = ua_pool_read_usage(h->dsp[1].pools, before);
+			if (!ret && (need[1] || need[2] || need[3]))
+				ret = ua_inst_scratch_raise(h, in, need);
+			if (!ret)
+				ret = ua_plugin_place(ua, req->dsp, rq, n, &dsp, in->lease);
+			if (ret && in->scratch_claim)
+				ua_inst_scratch_restore(h, in);
+			if (four && ret == -ENOSPC &&
+			    !ua_pool_read_usage(h->dsp[1].pools, after) &&
+			    !memcmp(before, after, sizeof(before)) &&
+			    h->dsp[1].tx_xacts == initial_tx && ua_mkii_insert_ready(ua, true, true))
+				quota = true;
+		}
+		if (!ret) {
+			if (four)
+				h->payload_until = jiffies + msecs_to_jiffies(2000);
 			in->dsp = dsp;
 			in->placed = true;
 			in->handle = h->next_handle++;
@@ -1319,6 +1386,14 @@ fail:
 unlock:
 	kfree(rq);
 	mutex_unlock(&h->mutex);
+	/* Only the pre-query mix check can return ENOSPC. Neither a
+	 * firmware error nor an unproven rollback is a clean refusal. */
+	if (four) {
+		if (quota)
+			return -EDQUOT;
+		if (ret == -ENOSPC || ret == -EDQUOT)
+			return -EIO;
+	}
 	return ret;
 }
 
@@ -1339,7 +1414,7 @@ static int ua_mkii_retire_live(struct ua_device *ua, struct ua_plugin_inst *in)
 	lockdep_assert_held(&ua->lock);
 	if (!ua_mkii_insert_ready(ua, true, true) || !h->n_instances ||
 	    !in->placed || !in->loaded || !in->strip_override || in->analog_owned ||
-	    in->epoch != h->epoch || in->dsp != 1 || !ua_mkii_virtual_synch(h, in->synch) ||
+	    in->epoch != h->epoch || in->dsp != 1 || !ua_mkii_instance_synch(h, in) ||
 	    (h->mkii_virtual <= 1 && in->started != h->mkii_started) ||
 	    (in->started && !ua_mkii_instance_confirmed(h, in)))
 		return -EBUSY;
@@ -1519,6 +1594,61 @@ void ua_mkii_retire_orphan(struct ua_device *ua)
 	mutex_unlock(&h->mutex);
 }
 
+/* A ring receipt alone cannot confirm the paired route. The stereo
+ * startup reads back both channel counts at each of the three heads
+ * before START, then the directory and effect widths again afterwards.
+ * Each subsequent mix transition has its own readback set. */
+static bool ua_mkii_bx_ready(const struct ua_plugin_inst *in)
+{
+	if (in->mkii_sequence == 23)
+		return in->mkii_bx_ack == 3; /* post-START widths */
+	if (in->mkii_sequence == 26)
+		return in->mkii_bx_ack == 7; /* matrix plus both trailing markers */
+	return in->mkii_sequence > 38 || in->mkii_bx_ack == 15;
+}
+
+static bool ua_mkii_bx_observe(struct ua_plugin_inst *in, u32 row, u32 word,
+			       unsigned int nr, const u32 *values)
+{
+	u32 seq = in->mkii_sequence - 3;
+
+	if (word == 1 && nr == 2 && (row == 0 || row == 1 || row == 6)) {
+		if (values[0] != 2 || values[1] != 2)
+			return false;
+		if (!in->started)
+			in->mkii_taps |= row == 0 ? 16 : row == 1 ? 32 : 64;
+		else if (in->mkii_sequence == 23 && row != 1)
+			in->mkii_bx_ack |= row == 0 ? 1 : 2;
+		return true;
+	}
+	if (!row && !word && nr == 3)
+		return values[0] == 0x40000000 && values[1] == 2 && values[2] == 2;
+	if (!in->started || row != 33 || seq < 23 || seq > 35)
+		return true;
+	if (nr == 1 && (word == 26 || word == 633954)) {
+		if (*values != seq)
+			return false;
+		in->mkii_bx_ack |= word == 26 ? 2 : 4;
+	} else if (seq == 23 && word == 9 && nr == 5) {
+		if (values[0] != seq || values[1] != 0x3f800000 || values[2] ||
+		    values[3] || values[4] != 0x3f800000)
+			return false;
+		in->mkii_bx_ack |= 1;
+	} else if (seq > 23 && word == 9 && nr == 1) {
+		if (*values != seq)
+			return false;
+		in->mkii_bx_ack |= 1;
+	} else if (seq > 23 && word == 18 && nr == 4) {
+		u32 dry = seq == 29 ? 0x3f800000 : seq == 35 ? 0 : 0x3f6c0535;
+		u32 wet = seq == 29 ? 0 : seq == 35 ? 0x3f800000 : 0x3ec64bf8;
+
+		if (values[0] != dry || values[1] != wet || values[2] != dry || values[3] != wet)
+			return false;
+		in->mkii_bx_ack |= 8;
+	}
+	return true;
+}
+
 /* SERVICE uses the CREATE layout, never caller-supplied DSP addresses. */
 static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 				      const struct ua_plugin_instance *req,
@@ -1577,7 +1707,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	 * has its own live coefficient and meter validator below. */
 	if (h->mkii_live_insert &&
 	    (!live || !classic || classic->id != in->render_id || in->dsp != 1 ||
-	     !ua_mkii_virtual_synch(h, in->synch) || !in->strip_override)) {
+	     !ua_mkii_instance_synch(h, in) || !in->strip_override)) {
 		ret = -EPERM;
 		goto unlock;
 	}
@@ -1588,7 +1718,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		}
 	} else if (classic && classic->id != 2054) {
 		if (in->render_id != classic->id || in->dsp != 1 || !in->strip_override ||
-		    !ua_mkii_virtual_synch(h, in->synch) || ((live || nw) && !in->started) ||
+		    !ua_mkii_instance_synch(h, in) || ((live || nw) && !in->started) ||
 		    (pultec && !ua_mkii_pultec_rows(in->rows, in->n_priv)) ||
 		    (nr && (nw || !ua_classic_read(classic, row, word, nr, live, in->started)))) {
 			ret = -EPERM;
@@ -1596,7 +1726,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		}
 	} else if (pultec && (live || nw)) {
 		if (in->render_id != 2067 || in->dsp != 1 || !in->strip_override ||
-		    !in->started || !ua_mkii_virtual_synch(h, in->synch) ||
+		    !in->started || !ua_mkii_instance_synch(h, in) ||
 		    !ua_mkii_pultec_rows(in->rows, in->n_priv) ||
 		    (nr && (nw || !ua_mkii_pultec_read(row, word, nr)))) {
 			ret = -EPERM;
@@ -1617,10 +1747,13 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			/* The driver checks the two BX20 calibration mixes in order.
 			 * Userspace must send silence and discard the Virtual return
 			 * through setup. The driver cannot verify PCM silence. */
+			bool stereo = classic && classic->stereo;
 			bool initial_mix = h->mkii_live_insert && in->render_id == 2181 &&
-					   in->mkii_sequence < 29;
+					   (stereo ? (in->mkii_sequence == 26 || in->mkii_sequence == 29) :
+						     in->mkii_sequence < 29);
 
-			if (!in->started || !ua_mkii_effect_write(cmd, nw, effect) ||
+			if (!in->started || (stereo && !ua_mkii_bx_ready(in)) ||
+			    !ua_mkii_effect_write(cmd, nw, effect) ||
 			    (pultec && !classic && !ua_mkii_pultec_write(cmd, nw, in->mkii_sequence)) ||
 			    (classic && !ua_classic_write(classic, cmd, nw, live && !initial_mix,
 							   in->mkii_sequence, &advance)) ||
@@ -1690,8 +1823,11 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	     ua->audio.transport_gen != x->mkii_transport ||
 	     ua->audio.clock_lock_changes != x->mkii_clock_changes))
 		ret = -ESTALE;
-	if (!ret && (classic || pultec) && nw)
+	if (!ret && (classic || pultec) && nw) {
+		if (classic && classic->stereo && in->mkii_sequence < 38)
+			in->mkii_bx_ack = 0;
 		in->mkii_sequence += classic ? advance : 3;
+	}
 	if (!ret && nr) {
 		reply = ua_xact_reply(x, 0);
 		if (!reply || le32_to_cpu(reply[0]) != (0x80010000u | (nr + 2)) ||
@@ -1720,6 +1856,9 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 				if ((live || classic) && values[i] == x->rx_fill)
 					ret = -EPROTO;
 			}
+			if (!ret && classic && classic->stereo &&
+			    !ua_mkii_bx_observe(in, row, word, nr, values))
+				ret = -EPROTO;
 			if (h->mkii_insert_id && (row == 1 || row == effect) &&
 			    word <= 4 && word + nr > 4) {
 				u32 tap = values[4 - word];
@@ -2201,7 +2340,8 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 			    req.dsp != 1 ||
 			    req.flags != (UA_PLUGIN_CREATE_F_STAGE | UA_PLUGIN_CREATE_F_CHAIN) ||
 			    (ua->host->mkii_virtual ?
-			     !ua_mkii_virtual_synch(ua->host, req.reserved[0]) :
+			     (!ua_mkii_virtual_synch(ua->host, req.reserved[0]) &&
+			      !(req.render_id == 2181 && ua_mkii_stereo_synch(ua->host, req.reserved[0]))) :
 			     req.reserved[0] != (UA_INST_SPAN_NONE << 16)))
 				return -EPERM;
 			break;
@@ -2338,14 +2478,15 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 			goto out;
 		if (ua->host->mkii_live_insert) {
 			profile = ua_mkii_live_recipe(&req, sha, rows, cmd);
-			if (!profile || (ua->host->mkii_virtual > 1 && profile->id == 2181))
+			if (!profile || profile->stereo != ua_mkii_stereo_synch(ua->host, req.reserved[0]) ||
+			    (ua->host->mkii_virtual > 1 && profile->id == 2181 && !profile->stereo))
 				goto out;
 		} else {
 			profile = ua->host->mkii_classic;
 			if (profile && !ua_classic_recipe(profile, &req, sha, rows, cmd))
 				goto out;
 		}
-		if (!ua_mkii_mono_recipe(rows, req.n_private, cmd, nw, ua->host, profile, taps))
+		if (!ua_mkii_insert_recipe(rows, req.n_private, cmd, nw, ua->host, profile, taps))
 			goto out;
 	}
 	ret = ua_plugin_create(ua, uf, &req, (const u8 (*)[32])sha, rows, cmd, ids, nids,

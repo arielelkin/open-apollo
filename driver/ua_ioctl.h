@@ -1188,7 +1188,14 @@ struct ua_plugin_private {
  * for the retirement fence. Epoch/loss teardown never restores a strip.
  */
 #define UA_PLUGIN_CREATE_F_START	(1u << 1)
-/* Same layout as START, but initialize without stopping or routing inputs. */
+/* Same layout as START, but initialize without stopping or routing inputs.
+ * With mkii_bx20st=1 and the four-lane live Twin profile, mono and paired
+ * CREATE reserve ENOSPC for a known over-budget mix before the board query.
+ * EDQUOT means placement failed after one successful query and admission.
+ * Pool usage was restored, no DSP 1 command or handle was issued and existing
+ * routes are unchanged. Recheck CAPS before continuing. An unproven capacity
+ * refusal after admission begins returns EIO. A pair counts as one instance
+ * but occupies two channels for the BOARD_QUERY and CREATE operation bits. */
 #define UA_PLUGIN_CREATE_F_STAGE	(1u << 2)
 /* START/STAGE chain: Mic carrier followed by one to four licensed effects. */
 #define UA_PLUGIN_CREATE_F_CHAIN	(1u << 3)

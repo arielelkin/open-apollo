@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Included by ua_plugin_instance.c. Developer validation only, native
- * 48 kHz mono Virtual 1. Code is the class code in vst3/classics.json.
+ * 48 kHz Virtual inserts. Code is the class code in vst3/classics.json.
  * A family authorization never selects a particular implementation. */
 const struct ua_mkii_classic *ua_mkii_classic_lookup(u32 code, u32 id)
 {
@@ -53,9 +53,17 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 	static const struct ua_mkii_classic ln = {
 		.id = 2054, .pin = "1ddd004850257c1eb4cd10f3b6fbebf14071e462a5016dcc4f5cb7f0f97ad7f5"
 	};
+	/* Class 11 is deliberately absent from the static mono selector.
+	 * The two stereo pairs share the same recipe. Check SYNCH separately. */
+	static const struct ua_mkii_classic bx20st = {
+		.id = 2181, .first_sequence = 23, .stereo = true,
+		.pin = "38bf012ad638dd4eebe9e7926ef607ccbccde08dfb68523d765011a9efea48e6"
+	};
 	const struct ua_mkii_classic *p;
 	unsigned int i;
 
+	if (req->render_id == bx20st.id && ua_classic_recipe(&bx20st, req, sha, rows, cmd))
+		return &bx20st;
 	if (req->render_id == ln.id)
 		return ua_classic_recipe(&ln, req, sha, rows, cmd) ? &ln : NULL;
 	for (i = 1; i <= 10; i++) {
@@ -135,6 +143,8 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		if (AT(list[i].row, list[i].word, list[i].count)) \
 			return true; \
 } while (0)
+	if (p->stereo && (AT(0,1,2) || (started && live && AT(33,9,5))))
+		return true;
 	if (!live && ua_mkii_route_read(row, word, count))
 		return true;
 	if (!started) {
@@ -323,8 +333,13 @@ static bool ua_classic_fet(const u32 *cmd, u32 next)
 	       cmd[189] == 1 && cmd[245] == ONE;
 }
 
-static bool ua_classic_spring(const u32 *cmd, unsigned int nw, bool live, u32 next, u32 *advance)
+static bool ua_classic_spring(const u32 *cmd, unsigned int nw, bool live, u32 next,
+			      u32 *advance, bool stereo)
 {
+	static const struct ua_classic_span matrix[] = {
+		{33,1,MARK}, {33,9,MARK}, {33,10,1}, {33,11,1}, {33,12,1}, {33,13,1},
+		{33,26,MARK}, {33,633954,MARK},
+	};
 	static const struct ua_classic_span calibration[] = {
 		{33,1,MARK}, {33,9,MARK}, {33,18,1}, {33,20,1}, {33,19,1}, {33,21,1},
 		{33,26,MARK}, {33,633954,MARK},
@@ -337,13 +352,17 @@ static bool ua_classic_spring(const u32 *cmd, unsigned int nw, bool live, u32 ne
 	};
 	unsigned int i;
 
-	/* Four fixed mix transitions, dry while stopped then wet on PCM.
-	 * No subsequent mix writes or accesses to the delay line itself. */
-	if (next < 35) {
-		u32 dry = next == 26 ? ONE : next == 32 ? 0 : 0x3f6c0535;
-		u32 wet = next == 26 ? 0 : next == 32 ? ONE : 0x3ec64bf8;
+	/* Stereo starts with a single identity-matrix setter. The same
+	 * four dry/wet transitions then run one sequence step later. */
+	if (stereo && next == 23)
+		return live && BATCH(matrix, ONE) && cmd[11] == ONE && !cmd[15] &&
+		       !cmd[19] && cmd[23] == ONE;
+	if (next < (stereo ? 38 : 35)) {
+		u32 phase = next - (stereo ? 3 : 0);
+		u32 dry = phase == 26 ? ONE : phase == 32 ? 0 : 0x3f6c0535;
+		u32 wet = phase == 26 ? 0 : phase == 32 ? ONE : 0x3ec64bf8;
 
-		return live == (next >= 29) && BATCH(calibration, ONE) &&
+		return live == (phase >= 29) && BATCH(calibration, ONE) &&
 		       cmd[11] == dry && cmd[15] == dry && cmd[19] == wet && cmd[23] == wet;
 	}
 	if (!live)
@@ -396,7 +415,7 @@ static bool ua_classic_write(const struct ua_mkii_classic *p, const u32 *cmd,
 		}
 		return ua_classic_fet(cmd, next);
 	case 2181:
-		return ua_classic_spring(cmd, nw, live, next, advance);
+		return ua_classic_spring(cmd, nw, live, next, advance, p->stereo);
 	}
 	return false;
 }
