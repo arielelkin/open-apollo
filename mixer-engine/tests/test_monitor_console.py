@@ -14,6 +14,8 @@ from hardware import monitor_hw_to_tapered
 from panel_monitor import DIRECT_STEPS
 
 CONSOLE = os.environ.get("OA_TEST_UACONSOLE")
+INPUT_CHOICES = [dict(id="1176-rec", name="1176LN Legacy · REC"),
+                 dict(id="1176-mon", name="1176LN Legacy · MON")]
 CONTROLS = [
     ("Set MON to −28 dB", False, -28),
     ("Mute MON", True, -28),
@@ -175,6 +177,7 @@ async def desktop(record, *, interrupted=False):
             *(["text HI-Z", "text LINE", "notext MIC"] if record else ["text MIC LINE"]),
             "notext Beta", "hits desktop- 0", "hits panel- 0", "echo observing",
             "await text No Apollo connected", "notext Twin", "notext MUTE", "echo unplugged",
+            "await text Starting audio…", "echo starting",
             "await text System input unassigned", "text OS input Not selected OS output Apollo", "notext Sound Settings", "echo selecting",
             "await text System output above 100%", "echo above",
             *(["await text System input muted", "echo input-muted",
@@ -187,6 +190,13 @@ async def desktop(record, *, interrupted=False):
             *(["notext OS volume"] if record else [
                 "text Control room", "text 1176", "notext 1176 for DAWs", "echo ready",
                 "await text 1176 stopped", "text Connected", "echo insert-stopped",
+                "await text Audio FX", "notext DAW plug-ins", "hits input-menu- 2",
+                "click @90,400", "text UAD REC · Print FX", "text UAD MON · Record dry",
+                "click @90,336", "await text Changing insert…", "echo staging",
+                "await text 1176LN Legacy", "text REC", "click @300,400",
+                "text No Plug-in", "click @300,368", "await text Change declined", "text REC",
+                "echo refused", "await text Insert state unknown", "notext 1176LN Legacy",
+                "echo uncertain",
                 "await text App on another output", "notext 1176", "text OS volume 70%", "echo other-sink",
                 "await text App on another input", "echo other-source",
                 "await text OS input muted", "text OS volume · Muted 70%", "echo muted-source",
@@ -265,6 +275,8 @@ async def desktop(record, *, interrupted=False):
             await expect("observing")
             await send("absent")
             await expect("unplugged")
+            await send("starting")
+            await expect("starting")
             await send("select", input_selected=False, output_selected=True)
             await expect("selecting")
             await send("select", input_selected=True, output_selected=True, detail="sink_above")
@@ -280,6 +292,17 @@ async def desktop(record, *, interrupted=False):
                 await expect("ready")
                 await send("ready", volume=70, muted=False, legacy1176=False)
                 await expect("insert-stopped")
+                empty = dict(active=None, choices=INPUT_CHOICES, reason=None)
+                pending = dict(empty, state="pending", reason="Changing insert…")
+                wet = dict(empty, active="1176-rec")
+                await send("ready", "input-fx 0 1176-rec", input_fx=[empty, empty])
+                await send("ready", input_fx=[pending, dict(empty, reason="Changing insert…")])
+                await expect("staging")
+                await send("ready", "input-fx 1 1176-mon", input_fx=[wet, empty])
+                await send("ready", input_fx=[wet, dict(empty, state="declined", reason="Change declined")])
+                await expect("refused")
+                await send("ready", input_fx=[dict(wet, unknown=True), empty])
+                await expect("uncertain")
                 await send("ready", volume=70, muted=False, detail="other_sink")
                 await expect("other-sink")
                 await send("ready", volume=70, muted=False, detail="other_source")
@@ -332,7 +355,7 @@ async def desktop(record, *, interrupted=False):
 
 async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                           source_switch=False, mic_controls=False, mic_gain=False, preamp_edits=False,
-                          preamp_focus=None):
+                          preamp_focus=None, input_fx=False):
     """Use the same panel and local socket as a session owner, without hardware."""
     async with running(runtime=True, bench=bench, bench_inputs=bench, managed=managed,
                        desktop3=desktop3, source_switch=source_switch,
@@ -558,6 +581,15 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
         elif managed:
             source.applied = dict(hp1_level_raw=0, hp1_level_tapered=0.)
             session.observer.refresh_panel()
+            if input_fx:
+                # The menu sits above the shorter monitoring and mute rows.
+                # Dismissing it over the second strip must never toggle mute.
+                lines += [
+                    "await text 1176LN Legacy", "text REC", "hits input-menu- 2",
+                    "click @300,400", "text UAD MON · Record dry",
+                    "click @350,462", "notext No Plug-in", "fill @350,462 54,65,77",
+                    "text REC",
+                ]
             lines += [
                 "await controls ready", "text Input monitoring MUTE", "fill @130,422 54,65,77",
                 "click @130,462", "await text Input monitoring UNMUTE", "fill @130,462 194,45,62",
@@ -743,7 +775,13 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
             cwd=folder, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
         try:
             if desktop:
-                gui.stdin.write(b'{"phase":"ready","id":1}\n')
+                ready = dict(phase="ready", id=1)
+                if input_fx:
+                    ready.update(rate=48000, input_selected=True, output_selected=True,
+                                 volume=100, muted=False, daw_dynamic=True, active=True,
+                                 input_fx=[dict(active=mode, choices=INPUT_CHOICES, reason=None)
+                                           for mode in ("1176-rec", None)])
+                gui.stdin.write((json.dumps(ready) + "\n").encode())
                 await gui.stdin.drain()
                 if mic_gain:
                     await asyncio.wait_for(gui.stdout.readuntil(b"moved\n"), 10)
@@ -905,6 +943,9 @@ class MonitorConsole(unittest.TestCase):
 
     def test_independent_input_monitoring_and_mute(self):
         asyncio.run(runtime_console(desktop=True, bench=False, managed=True))
+
+    def test_insert_menu_keeps_monitoring_and_mute_independent(self):
+        asyncio.run(runtime_console(desktop=True, bench=False, managed=True, input_fx=True))
 
     def test_runtime_desktop_controls(self):
         asyncio.run(runtime_console(desktop=True, bench=False))

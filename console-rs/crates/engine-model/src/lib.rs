@@ -39,7 +39,7 @@ pub use panel::{PanelOutput, PanelSurface};
 mod panel_monitor;
 pub use panel_monitor::PanelControl;
 mod desktop;
-pub use desktop::{Desktop, DesktopInput};
+pub use desktop::{Desktop, DesktopInput, InputFx, InputFxState};
 
 pub use slots::{SlotInfo, SlotSource};
 
@@ -989,6 +989,10 @@ impl MixerModel for EngineMixer {
     fn apply(&mut self, action: &Action) {
         if self.panel_only {
             if let Action::Tap(ControlId { control: Control::Desktop(name), strip }) = action {
+                if name.starts_with("input-fx ") {
+                    self.pump();
+                    if !self.panel_live() { return; }
+                }
                 if let Some(session) = &self.desktop && **strip == session.id() {
                     session.request(name);
                 }

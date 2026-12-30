@@ -143,14 +143,19 @@ def _desktop_link(values, *, unlinking=False):
 
 
 def desktop_options(values, *, source_switch=False, mic_controls=False, mic_gain=False,
-                    preamp_edits=False):
+                    preamp_edits=False, input_fx=None):
     """Mode 3 permits independent preamp edits and separately guarded relays."""
     if not valid_focus(values) or values["direct_monitor"] not in ROUTES:
         return ()
     for level in (values["monitor_level_raw"], values["hp1_level_raw"]):
         if type(level) is not int or not 0 <= level <= 192:
             return ()
-    options = ["level", "mute", "hp", "dim", "mono", "direct1", "direct2"]
+    if input_fx is None:  # Older drivers have no physical insert ownership.
+        input_fx = ("none", "none")
+    options = ["level", "mute", "hp", "dim", "mono"]
+    for n, state in enumerate(input_fx, 1):
+        if state in ("none", "rec", "mon") or values["direct_monitor"] in ("on", f"input{n}"):
+            options.append(f"direct{n}")
     sources = _desktop_sources(values) if source_switch is True else ()
     guarded = preamp_edits is True and source_switch is True
     for i in range(2):
@@ -170,9 +175,10 @@ def desktop_options(values, *, source_switch=False, mic_controls=False, mic_gain
         options.extend((f"gain{i+1}", f"hpf{i+1}", f"phase{i+1}"))
         if mic:
             options.append(f"micpad{i+1}")
-    if preamp_edits is True and _desktop_link(values):
+    if preamp_edits is True and input_fx == ("none", "none") and _desktop_link(values):
         options.append("link")
-    options.extend(sources)
+    # Keep parked PAD eligibility independent of source ownership.
+    options.extend(key for key, state in zip(SOURCE_KEYS, input_fx) if key in sources and state == "none")
     return tuple(options)
 
 
@@ -382,7 +388,8 @@ class PanelControls(LocalMonitor):
 
     def _desktop_options(self, values):
         return desktop_options(values, source_switch=self.source_switch, preamp_edits=self.preamp_edits,
-                               mic_controls=self.mic_controls, mic_gain=self.mic_gain)
+                               mic_controls=self.mic_controls, mic_gain=self.mic_gain,
+                               input_fx=getattr(self.observer.source, "input_fx", None))
 
     def _relay(self, key):
         return self.desktop3 and (key in SOURCE_KEYS or
@@ -463,6 +470,9 @@ class PanelControls(LocalMonitor):
             return (self.closing and change.operation in ("direct1", "direct2") and change.target == 0
                     and self.route in ("on", "input" + change.operation[-1]))
         if self.desktop3:
+            if (change.operation.startswith("direct") and change.target and
+                    change.operation not in self._desktop_options(self.observer.last_panel)):
+                return False
             if change.operation in SOURCE_KEYS or change.operation in PREAMP_KEYS or change.operation == "link":
                 # Reuse the published policy. A panel move can withdraw a
                 # relay and leave MIC gain, low cut and polarity available.

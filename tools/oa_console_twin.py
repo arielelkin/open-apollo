@@ -88,6 +88,133 @@ def live_lanes():
     return counts[0] if counts else 1
 
 
+def input_profile():
+    # The worker separately verifies the private module pins and active seat.
+    try:
+        for marker in ("live-inputs", "live-direct", "live-4", "live", "1176"):
+            trusted(profile.ROOT / ("desktop-" + marker))
+    except (OSError, RuntimeError):
+        return False
+    return True
+
+
+class InputFx:
+    """One outstanding transaction for the two physical strips, never retried."""
+
+    packet = struct.Struct("=III")
+    codes = {"1176-rec": 13, "1176-mon": 14}
+    choices = [{"id": "1176-rec", "name": "1176LN Legacy · REC"},
+               {"id": "1176-mon", "name": "1176LN Legacy · MON"}]
+
+    def __init__(self, peer):
+        self.peer = peer
+        peer.setblocking(False)
+        self.sequence = 0
+        self.pending = None
+        self.active = [None, None]
+        self.blocked = ["Waiting for panel"] * 2
+        self.declined = [(0, None)] * 2
+
+    def poll(self):
+        if self.peer.fileno() < 0:
+            return
+        try:
+            data, _, flags, _ = self.peer.recvmsg(self.packet.size)
+        except BlockingIOError:
+            # A request can still be waiting behind a DAW activation.
+            # The broker owns the per-command timeout and closes on fault.
+            return
+        except OSError:
+            self.peer.close()
+            return
+        if not self.pending or len(data) != self.packet.size or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+            self.peer.close()
+            return
+        op, index, key = self.pending
+        response, seq, result = self.packet.unpack(data)
+        if (response != op | 0x80000000 or seq != self.sequence
+                or not (result in (0, 1) or (op == 4 and result == 3))):
+            # Keep the outstanding target so the UI cannot claim a dry input.
+            self.peer.close()
+            return
+        self.pending = None
+        if result == 0:
+            self.active[index] = key
+        else:
+            message = "DSP slots full" if result == 3 else "Change declined"
+            self.declined[index] = (time.monotonic() + 2, message)
+
+    def update(self, panel, text):
+        self.poll()
+        route = panel["direct_monitor"]
+        try:
+            validation.control_count(text)
+        except RuntimeError:
+            reason = "Panel busy"
+        else:
+            reason = "Direct changing" if route not in ROUTES else None
+        for index in range(2):
+            blocked = reason
+            if not blocked and ROUTES.index(route) & (1 << index):
+                blocked = "Turn input monitoring off first"
+            # A changed source should not trap an existing insert. The
+            # owner checks these same placement rules before a board query.
+            if not blocked and self.active[index] is None:
+                if panel["preamp_0_link"] or panel["preamp_1_link"]:
+                    blocked = "Unlink inputs first"
+                elif index == 0 and panel["preamp_0_hiz"]:
+                    blocked = "Hi-Z active"
+            self.blocked[index] = blocked
+
+    def slot(self, index, online):
+        active = self.active[index]
+        unknown = False
+        state = None
+        if self.peer.fileno() < 0 or not online:
+            unknown = active is not None or (self.pending is not None and self.pending[1] == index)
+            reason = "Insert state unknown" if unknown else "Input inserts unavailable"
+        elif self.pending:
+            reason = "Changing insert…"
+            if self.pending[1] == index:
+                state = "pending"
+        elif time.monotonic() < self.declined[index][0]:
+            reason = self.declined[index][1]
+            state = "declined"
+        else:
+            reason = self.blocked[index]
+        slot = dict(active=active, choices=self.choices, reason=reason)
+        if unknown:
+            slot["unknown"] = True
+        elif state is not None:
+            slot["state"] = state
+        return slot
+
+    def request(self, action):
+        match = re.fullmatch(r"input-fx ([01]) (1176-rec|1176-mon|off)", action)
+        if not match:
+            return
+        index = int(match[1])
+        key = None if match[2] == "off" else match[2]
+        current = self.active[index]
+        if self.slot(index, True)["reason"] or (key is None) == (current is None):
+            return
+        if self.sequence == 0xffffffff or not input_profile():
+            self.peer.close()
+            return
+        op = 4 if key else 5
+        code = self.codes[key or current]
+        message = self.packet.pack(op, self.sequence + 1, (index << 16) | code)
+        try:
+            if self.peer.send(message) != len(message):
+                self.peer.close()
+                return
+        except OSError:
+            self.peer.close()
+            return
+        self.sequence += 1
+        self.pending = op, index, key
+
+
 def insert_options():
     """Derive the DAW's choices from matched service profiles and user bundles."""
     options = ["off"]
@@ -108,10 +235,15 @@ def insert_options():
     try:
         raw = preference().read_bytes()
     except FileNotFoundError:
-        selected = "1176" if "1176" in options else "off"
+        selected = "live" if live else ("1176" if "1176" in options else "off")
     else:
-        selected = "1176" if raw == b"on\n" else next(
-            (key for key in keys[1:] if raw == (key + "\n").encode()), "off")
+        # A previous fixed title can be absent from the current lane layout.
+        # Only the explicit diagnostic preference opts out of a live install.
+        if live:
+            selected = "off" if raw.strip() == b"off" else "live"
+        else:
+            selected = "1176" if raw == b"on\n" else next(
+                (key for key in keys[1:] if raw == (key + "\n").encode()), "off")
     if live:
         if "1176" not in options:
             return ("off" if selected == "off" else "live"), ["off"]
@@ -134,12 +266,12 @@ def legacy1176(enable=None):
 
 
 def choose_insert(window):
+    if (profile.ROOT / "desktop-live").is_file():
+        window.show("absent")
+        window.read(.5)
+        return
     selected, options = insert_options()
-    if "live" in options:
-        window.show("absent", live_inserts=selected == "live")
-        if window.read(.5) == "toggle-inserts":
-            save_insert("off" if selected == "live" else "1176")
-    elif options == ["off", "1176"] and selected in options:
+    if options == ["off", "1176"] and selected in options:
         window.show("absent", legacy1176=selected == "1176")
         if window.read(.5) == "legacy1176":
             save_insert("off" if selected == "1176" else "1176")
@@ -265,6 +397,7 @@ class Twin:
         self.insert_lanes = 1
         self.insert_titles = ()
         self.active_title = None
+        self.input_fx = None
         self.publication = None
         self.monitor_uncertain = False
         self.last_send = False
@@ -281,8 +414,17 @@ class Twin:
             return {}
         if self.insert_key == "1176" and self.insert:
             return {"legacy1176": self.legacy1176_active}
-        return {"daw": self.active_title or self.insert_key, "active": self.publication is not None,
-                "unavailable": self.insert is None}
+        status = {"daw": self.active_title or self.insert_key, "active": self.publication is not None,
+                  "unavailable": self.insert is None}
+        if self.insert_key == "live":
+            status["daw_dynamic"] = True
+            if self.input_fx is not None:
+                status["input_fx"] = [self.input_fx.slot(i, status["active"]) for i in range(2)]
+        return status
+
+    def input_action(self, action):
+        if self.input_fx is not None and self.publication is not None:
+            self.input_fx.request(action)
 
     def present(self):
         try:
@@ -382,6 +524,8 @@ class Twin:
             # Only a paired, explicitly provisioned service and app advertise
             # this optional profile. The ordinary audio install is unchanged.
             self.insert_key, options = insert_options()
+            if self.insert_key == "off" and "live" in options:
+                print("Insert host disabled by desktop-1176 preference", file=sys.stderr)
             if self.insert_key != "off" and self.insert_key in options:
                 if self.insert_key == "live":
                     self.insert_lanes = live_lanes()
@@ -453,7 +597,7 @@ class Twin:
                 try:
                     self.native, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
                     lease.enter_context(self.native)
-                    with peer, control if self.insert else nullcontext():
+                    with peer, control if self.insert else nullcontext(), ExitStack() as launch:
                         env.update(OA_DESKTOP_FD=str(peer.fileno()), OA_DESKTOP_RUNTIME=str(runtime.parent))
                         inherited = (peer.fileno(),)
                         if self.insert:
@@ -466,6 +610,13 @@ class Twin:
                                     env["OA_LIVE_LANES"] = str(self.insert_lanes)
                             env[f"OPEN_APOLLO_{self.insert_key.upper()}_SESSION"] = self.insert
                             inherited += (control.fileno(),)
+                            if (self.insert_key == "live" and self.insert_lanes == 4
+                                    and "1176" in self.insert_titles and input_profile()):
+                                owner, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                                launch.enter_context(child)
+                                self.input_fx = InputFx(lease.enter_context(owner))
+                                env["OA_INPUT_FX_FD"] = str(child.fileno())
+                                inherited += (child.fileno(),)
                         self.daemon = sp.Popen([
                             "setpriv", "--pdeathsig=TERM", "--no-new-privs", "--", sys.executable, "-Bu", DAEMON,
                             "--stereo-session", self.card, "--stereo-owner", "desktop", "--desktop-controls",
@@ -500,6 +651,8 @@ class Twin:
                             yield
                     finally:
                         self.publication = None
+                        if self.input_fx is not None:
+                            self.input_fx.peer.close()
                         if not self.quiescing:
                             self.request("quiesce")
                 else:
@@ -618,6 +771,8 @@ class Twin:
             self.changing = None
         if starting:
             need(route == "off", "unexpected startup send")
+        if self.input_fx is not None:
+            self.input_fx.update(panel, text)
         return panel, text
 
     def check_links(self):
@@ -639,6 +794,10 @@ class Twin:
             permission.unlink(missing_ok=True)
             raise
         finally:
+            if self.input_fx is not None:
+                # Close before draining panel edits so an insert still
+                # queued behind a DAW client can be abandoned on quit.
+                self.input_fx.peer.close()
             # A send could have been enabled between the last poll and
             # an exception in the window or desktop audio policy. The
             # idle readback below resolves this on ordinary shutdown.

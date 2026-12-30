@@ -62,6 +62,25 @@ def test_lifetime(source):
         source.poll()
 
 
+def test_input_fx_is_independent_of_physical_readback(source):
+    assert source.poll() is None and source.input_fx is None
+    stamp = source.last
+    source.path.write_text(TEXT + "input_fx 1 rec\ninput_fx 2 mon\n")
+    assert source.poll() is None and source.input_fx == ("rec", "mon")
+    assert source.last == stamp
+    for generation, (rows, expected) in enumerate((
+        ("input_fx 1 pending\ninput_fx 2 none\n", ("pending", "none")),
+        ("input_fx 2 none\n", ("unknown", "none")),
+        ("input_fx 1 none\ninput_fx 1 rec\ninput_fx 2 mon\n", ("unknown", "mon")),
+        ("input_fx 1 none\ninput_fx 2 bad\n", ("none", "unknown")),
+        ("", ("unknown", "unknown")),
+        ("input_fx 1 none\ninput_fx 2 none\n", ("none", "none")),
+    ), 42):
+        source.path.write_text(TEXT.replace("41", str(generation)) + rows)
+        assert source.poll() == panel.decode(TEXT)[1:]
+        assert source.input_fx == expected
+
+
 def test_panel_generation_floor_is_separate_from_fresh_readback(source):
     assert source.poll() is None and source.generation_floor == 0  # Older driver.
     row = TEXT.replace("41", "42") + "panel changed generation 39\n"

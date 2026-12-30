@@ -96,6 +96,7 @@ class Panel:
         self.unmuted_at_zero = False
         self.hp_ceiling = 0
         self.line_ceiling = None
+        self.input_fx = None
         self.last = time.monotonic()
 
     def binding(self):
@@ -123,6 +124,17 @@ class Panel:
                      if len(rows) == 1 else None)
             floor = int(match[1]) if match else generation + 1
             self.generation_floor = max(self.generation_floor, min(floor, generation + 1))
+        # Insert ownership can change between panel samples. Keep it out
+        # of physical relay receipts and never refresh the heartbeat here.
+        rows = [s for s in lines if s.lstrip().startswith("input_fx")]
+        if rows or self.input_fx is not None:
+            def ownership(n):
+                matches = [row for row in rows if re.match(rf"^[ \t]*input_fx[ \t]+{n}\b", row)]
+                match = len(matches) == 1 and re.fullmatch(
+                    rf"input_fx {n} (none|pending|rec|mon|unknown)", matches[0])
+                return match[1] if match else "unknown"
+
+            self.input_fx = (ownership(1), ownership(2))
         now = time.monotonic()
         if generation == self.generation:
             if now - self.last > 1:

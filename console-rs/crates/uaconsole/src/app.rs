@@ -413,6 +413,7 @@ impl App {
             &mut self.panel_meters,
         );
         if matches!(self.source, ModelSource::Panel(..)) {
+            self.panel_keyboard.sync_menu(&mut self.mixer, &self.frame.hits);
             if !crate::panel::observer(&*self.model).is_some_and(|m| m.panel_live()) {
                 if self.panel_keyboard.holding() { self.cancel_panel_drag(); }
                 self.panel_keyboard.clear();
@@ -595,6 +596,11 @@ impl App {
 
     /// Right click / long press: insert context menu, browser assign mode.
     fn context_click(&mut self) {
+        if self.mixer.input_menu.take().is_some() {
+            self.panel_keyboard.clear();
+            self.changed();
+            return;
+        }
         let (x, y) = self.cursor_pt();
         if self.dirty {
             self.rebuild();
@@ -661,8 +667,15 @@ impl App {
         if self.route(PointerEvent::Down { x, y, double }) {
             return;
         }
+        let menu_open = self.mixer.input_menu.is_some();
         if self.dirty {
             self.rebuild(); // hit values must match what the model holds now
+        }
+        // Consume a click in the letterbox or on a menu that just expired.
+        if menu_open && !self.frame.hits.first().is_some_and(|h| crate::panel::inserts::dismiss(h) && h.rect.contains(x, y)) {
+            self.mixer.input_menu = None;
+            self.changed();
+            return;
         }
         // A loaded insert or a browser row: the tap waits for the release (it may be a drag);
         // a double-click still activates the row now (as the FFI host does).
@@ -712,7 +725,7 @@ impl App {
         let icon = if self.interaction.is_dragging() || hit.is_some_and(|h| matches!(h.kind,
             rack::HitKind::Knob { .. } | rack::HitKind::Encoder { .. })) {
             CursorIcon::NsResize
-        } else if hit.is_some() {
+        } else if hit.is_some_and(|h| !crate::panel::inserts::dismiss(h)) {
             CursorIcon::Pointer
         } else {
             CursorIcon::Default
@@ -756,6 +769,10 @@ impl App {
     /// The pointer moved in the active window: overlays, drags, menu hover.
     fn pointer_motion(&mut self) {
         let (x, y) = self.cursor_pt();
+        if self.mixer.input_menu.is_some() {
+            if self.panel_keyboard.hover(&self.frame.hits, x, y) { self.changed(); }
+            return;
+        }
         if self.route(PointerEvent::Move {
             x,
             y,
@@ -1507,6 +1524,7 @@ impl App {
                 // initial unfocused state, which is not a change.
                 self.focus_check |= self.main_focused && self.mixer.menu.is_some();
                 self.main_focused = false;
+                if self.mixer.input_menu.take().is_some() { self.changed(); }
                 if self.panel_keyboard.clear() { self.changed(); }
                 // Discard any unsent positions before pointer_up(). The
                 // compositor may deliver the real release elsewhere.
@@ -1534,7 +1552,7 @@ impl App {
                     if event.logical_key == Key::Named(NamedKey::Escape) {
                         if event.repeat { return; }
                         self.cancel_panel_drag();
-                        if self.panel_keyboard.clear() { self.changed(); }
+                        if self.panel_keyboard.escape(&mut self.mixer) { self.changed(); }
                     } else if !self.interaction.is_dragging()
                         && (self.mods.is_empty() || self.mods == ModifiersState::SHIFT)
                     {
@@ -1550,7 +1568,7 @@ impl App {
                             let actions = self.panel_keyboard.press(
                                 &self.frame.hits, key, event.physical_key, self.mods.shift_key(), event.repeat, desktop,
                             );
-                            if key == NamedKey::Tab && !event.repeat { self.changed(); }
+                            if self.mixer.input_menu.is_some() || (key == NamedKey::Tab && !event.repeat) { self.changed(); }
                             self.apply(actions);
                             return;
                         }

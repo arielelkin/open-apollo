@@ -136,6 +136,7 @@ impl Driver {
         self.frame = build_frame(&self.assets, &*self.model, &self.mixer, &mut self.overlays,
                                  Rect::new(0.0, 0.0, w, h), None, &mut self.panel_meters);
         if let Some(panel) = crate::panel::observer(&*self.model) {
+            self.panel_keyboard.sync_menu(&mut self.mixer, &self.frame.hits);
             if !panel.panel_live() { self.panel_keyboard.clear(); }
             self.panel_keyboard.draw(&self.frame.hits, &mut self.frame.list);
         }
@@ -438,7 +439,7 @@ impl Driver {
                         "right" => NamedKey::ArrowRight,
                         "escape" => {
                             crate::panel::cancel_drag(&mut *self.model, &mut self.interaction);
-                            self.panel_keyboard.clear();
+                            self.panel_keyboard.escape(&mut self.mixer);
                             self.rebuild();
                             return Ok(());
                         }

@@ -12,6 +12,7 @@ use ua_engine::Value;
 use crate::overlay::{OverlayStack, PlaceholderHook};
 mod cache;
 mod desktop;
+pub(crate) mod inserts;
 mod keyboard;
 mod knob;
 mod meters;
@@ -168,7 +169,9 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     let source = mixer.panel_source(strip).unwrap_or_else(|| "—".into());
     // Reserve the same rows across strips, even when a switch is absent.
     // Register the source before gain to preserve the keyboard tab order.
-    let row = |j| Rect::new(x, 277.0 + 32.0 * j as f32, w, 27.0);
+    let inserts = mixer.desktop().filter(|s| s.has_input_fx());
+    let (step, height) = if inserts.is_some() { (27.0, 23.0) } else { (32.0, 27.0) };
+    let row = |j| Rect::new(x, 277.0 + step * j as f32, w, height);
     if strip.preamp.as_ref().is_some_and(|p| p.has_hi_z) || mixer.panel_reports(&strip.io_type_path()) {
         let selector = row(0);
         let mic_line = strip.preamp.is_some() && ["Mic", "Line"].into_iter()
@@ -221,11 +224,19 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
             switch(ui, cell(1, 3), if mic { "Pad" } else { "Mic pad" }, flag(&p.pad()), GREEN, pad);
         }
     }
+    let (monitor_row, mute_row) = if let Some(session) = inserts {
+        if let Some(fx) = session.input_fx(index) {
+            inserts::slot(ui, Rect::new(x, 387.0, w, 27.0), &session.input_menu_id(), index, &fx);
+        }
+        (Rect::new(x, 421.0, w, 25.0), Rect::new(x, 451.0, w, 25.0))
+    } else {
+        (Rect::new(x, 406.0, w, 32.0), Rect::new(x, 444.0, w, 32.0))
+    };
     if !mixer.panel_reports(&format!("{}/DirectMonitor", strip.base)) { return; }
     if let Some((monitor, muted)) = mixer.panel_input_mix(index) {
-        switch(ui, Rect::new(x, 406.0, w, 32.0), "Input monitoring", Some(monitor), GREEN,
+        switch(ui, monitor_row, "Input monitoring", Some(monitor), GREEN,
                Button::new(mixer, PanelControl::InputMonitoring(index)));
-        mute_button(ui, Rect::new(x, 444.0, w, 32.0), 0.0, Some(muted),
+        mute_button(ui, mute_row, 0.0, Some(muted),
                     Button::new(mixer, PanelControl::InputMute(index)));
         return;
     }

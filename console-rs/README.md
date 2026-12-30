@@ -244,11 +244,15 @@ backend for one **Apollo Twin MkII DUO at 48 kHz**. Other models can use the
 ordinary mixer installation below. A layout visible in a simulation does
 not establish hardware support.
 
-For the optional mono 1176LN Legacy VST3, follow the
-[desktop insert setup](../driver/twin-service/README.md#optional-1176-for-daws).
-Installing the matching service and audio companion enables **1176 for
-DAWs** on the next cold start. Console remembers an explicit choice.
-Turn it off while disconnected to use direct input monitoring instead.
+With the optional [live host](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session),
+choose an effect directly in your DAW. Standard track inserts leave the
+recorded file unchanged. On the [input insert profile](../driver/twin-service/README.md#console-input-inserts),
+click **Audio FX** on a MIC or LINE strip. **UAD REC** prints the effect
+into new takes. **UAD MON** keeps the recording dry. Input monitoring
+starts off and can be enabled separately.
+
+The older [fixed 1176 profile](../driver/twin-service/README.md#optional-1176-for-daws)
+retains its disconnected **1176 for DAWs** switch.
 
 Use the Rust prerequisites below, a C compiler, ALSA and PipeWire
 development files, Python 3.10+ with PyGObject, systemd/logind, udev,

@@ -590,7 +590,7 @@ class Supervisor:
             env["ALSA_PLUGIN_DIR"] = str(plugins)
         self.players = {}
         if insert is not None:
-            card, control, name, key = insert
+            card, control, name, key, *input_fx = insert
             require(self.desktop and self.playback_args and plugins is None, "invalid insert owner")
             status, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             env[f"OPEN_APOLLO_{key.upper()}_SESSION"] = name
@@ -598,9 +598,15 @@ class Supervisor:
                 env["OA_LIVE_KEYS"] = os.environ["OA_LIVE_KEYS"]
                 env["OA_LIVE_LANES"] = os.environ.get("OA_LIVE_LANES", "1")
             try:
-                with worker, control:
-                    fds = (control.fileno(), worker.fileno())
-                    self.insert_worker = self.launch(insert_bridge(key), str(card), *map(str, fds),
+                with worker, control, ExitStack() as launch:
+                    args = (control.fileno(), worker.fileno())
+                    fds = args
+                    if input_fx:
+                        endpoint, = input_fx
+                        launch.enter_context(endpoint)
+                        env["OA_INPUT_FX_FD"] = str(endpoint.fileno())
+                        fds += (endpoint.fileno(),)
+                    self.insert_worker = self.launch(insert_bridge(key), str(card), *map(str, args),
                                                      env=env, stdin=reader, stdout=writer, pass_fds=fds)
             except BaseException:
                 status.close()
@@ -735,7 +741,20 @@ def insert_connection(card, lease):
     require(uid == 0, "unexpected DAW insert service")
     name = os.environ.get(f"OPEN_APOLLO_{key.upper()}_SESSION", "")
     require(re.fullmatch(r"insert-[0-9a-f]{24}", name), "invalid DAW insert session")
-    return card, control, name, key
+    binding = card, control, name, key
+    raw = os.environ.pop("OA_INPUT_FX_FD", None)
+    if raw is None:
+        return binding
+    require(key == "live" and lanes == "4", "input inserts require four live lanes")
+    number = int(raw)
+    require(number >= 3 and number not in (fd, int(os.environ.get("OA_DESKTOP_FD", "-1"))),
+            "invalid input insert descriptor")
+    endpoint = lease.enter_context(socket.socket(fileno=number))
+    require(endpoint.family == socket.AF_UNIX and endpoint.type == socket.SOCK_SEQPACKET,
+            "invalid input insert socket")
+    pid, uid, _ = struct.unpack("3i", endpoint.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    require(pid == os.getppid() and uid == os.geteuid(), "unexpected input insert owner")
+    return (*binding, endpoint)
 
 
 async def run(observer, card, pipewire_prefix=None, owner="terminal", monitor_socket=None,

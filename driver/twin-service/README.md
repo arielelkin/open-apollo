@@ -257,7 +257,7 @@ uncertain DSP write is terminal and must never be repeated.
 ### Change the DAW insert during one desktop session
 
 This opt-in mode targets the Twin MkII DUO at native 48 kHz. It keeps both
-dry inputs and stereo playback on the same duplex transport. By default
+inputs and stereo playback on the same duplex transport. By default
 one effect uses the mono Virtual 1 lane.
 
 Build `oa-live-desktop` alongside the existing VST3 and helper targets in
@@ -265,10 +265,16 @@ the same configuration. Add `--live-inserts` to the service installation
 above, keeping `--legacy1176` and `--allow-preamp-relays`. Include each
 additional licensed profile with `--classic`. Use the same Console installer
 command as above. The installer checks the driver's live feature and
-binds the `desktop-live` permission to that exact module. A saved Off
-preference stays off. Enable DAW inserts while disconnected, then choose
-the VST3 in the DAW. Remove the active instance to free the lane for the
-next one. Bypass leaves the instance loaded.
+binds the `desktop-live` permission to that exact module. Console starts the
+live host automatically. Choose the VST3 in the DAW. Remove the instance to
+free its lane. Bypass leaves the instance loaded.
+
+The live profile has no plug-in switch in the mixer. For diagnostics the
+existing `open-apollo/desktop-1176` file in the user's XDG configuration
+directory still accepts `off` followed by a newline. This also disables
+Console input inserts for the next connection. Remove that preference, or
+set it to `on` with a newline, to restore automatic loading. A previous
+fixed-title selection also enables the live host.
 
 For **two simultaneous mono instances**, add `--live-lanes 2` alongside
 `--live-inserts`. This option requires driver metadata
@@ -305,8 +311,9 @@ their existing restrictions.
 Both sends start off. With outputs isolated and headphones at minimum,
 enable **Input monitoring** on the desired physical input in Console.
 Leave DAW software monitoring off for that input to avoid an echo.
-The physical sends are centered, feed MON and headphones, and leave the
-recording dry. MON mute alone does not silence headphones. All Virtual
+The physical sends are centered and feed MON and headphones. Switching
+a send on or off leaves the recording tap unchanged. MON mute alone
+does not silence headphones. All Virtual
 monitor sends must stay at zero. Console withdraws plug-in access before
 clearing active sends and requires confirmation before stopping audio.
 If shutdown cannot confirm silence, lower the headphone and monitor
@@ -316,6 +323,46 @@ do not issue direct gain writes. After an interrupted shutdown, treat
 both paths as live until the unit is powered down. An unconfirmed DSP send
 quarantines both DSPs for this profile until a cold start. Follow the
 [interrupted session guidance](#interrupted-sessions) before reconnecting.
+
+#### Console input inserts
+
+The optional Twin MkII DUO profile adds one **Audio FX** slot to each
+unlinked MIC or LINE input. Both slots start empty and both monitoring
+sends start off. Stop recording before changing an insert. Turn off
+**Input monitoring** for the strip, then click its slot.
+
+| Choice | What reaches the recorder | What direct monitoring plays |
+|---|---|---|
+| No Plug-in | Dry input | Dry input |
+| 1176LN Legacy · UAD REC | Compressed input | Compressed input |
+| 1176LN Legacy · UAD MON | Dry input | Compressed input |
+
+Wait for the slot to show **REC** or **MON** before recording. Use
+**Input monitoring** to hear the result. Choose **No Plug-in** to
+remove the insert before changing modes. REC prints to every application
+recording that input. Removing it cannot undo processing in existing takes.
+A standard DAW track insert works on the signal the DAW received.
+
+This first version uses the 1176LN Legacy startup settings. The editable
+VST3 is separate. Each physical insert uses one of four shared processing
+slots. The DAW can still use the remaining slots. Physical placements
+are session-local and require the matching board authorization.
+
+To prepare private startup data, run `mixer-engine/tools/build_input_1176.py`
+twice as the desktop user with `--bundle` pointing to the mono mapper JSON,
+`--module-store` to the extracted DSP module store and `--dsp` to the
+strip Bills directory. Use `--mode rec --out "$INPUTS/rec"` and
+`--mode mon --out "$INPUTS/mon"` in separate runs. Use the same licensed
+1176 resources as the Virtual profile. Keep all generated data private.
+Add `--live-inputs "$INPUTS"` to the service install with `--legacy1176`,
+`--allow-preamp-relays`, `--live-inserts --live-lanes 4` and `--live-direct`.
+Install the matching bridge and Console together.
+
+The live placement, tap selection and removal paths have software tests.
+The Twin has recorded a processed 1176 take in a separate fixed profile.
+Dynamic placement alongside DAW effects still needs hardware validation.
+
+#### Stereo effects
 
 For the **paired AKG BX 20** hardware validation profile, build the
 [private stereo data](../../mixer-engine/NATIVE-HOSTING.md#rehearsing-a-paired-bx-20-offline)
@@ -333,6 +380,11 @@ START requests no reply, so the queue position alone cannot identify
 the active input routes. DSP 1 owns both analog strips, all four
 Virtual strips and the inserts. Resetting that DSP would interrupt
 all of them.
+
+A second run with only the stereo BX 20 on Virtual 1/2 completed the
+staged checks and submitted START. The first running route read timed
+out. Neither run established a working stereo spring. Keep the paired
+BX 20 profile out of everyday installations.
 
 An "unproven" transaction and quarantine identify an uncertain write.
 Neither `-ESTALE` alone nor a missing log proves nonpublication. The

@@ -161,7 +161,8 @@ class TestTwin(unittest.TestCase):
         (self.dev / "uevent").touch()
         self.backend = twin.Twin(self.dev)
         self.replace(twin, "socket", Mock(wraps=socket, socket=MagicMock(), AF_UNIX=socket.AF_UNIX,
-                                         SOCK_SEQPACKET=socket.SOCK_SEQPACKET))
+                                         SOCK_SEQPACKET=socket.SOCK_SEQPACKET,
+                                         MSG_TRUNC=socket.MSG_TRUNC, MSG_CTRUNC=socket.MSG_CTRUNC))
         self.replace(Path, "is_socket", lambda path: path == root.parent / "pipewire-0")
         self.replace(twin, "graph_environment", Mock(return_value=("pipewire", {"PATH": twin.SYSTEM_PATH})))
         self.replace(twin.shutil, "which", Mock(return_value="tool"))
@@ -489,19 +490,45 @@ elapsed_hrtimer_play {self.generation}
             panel_audio.insert_bridge("live").touch(mode=0o700)
             self.assertEqual(twin.insert_options(), ("live", ["off", "1176", "gray", "bx20", "live"]))
 
-    def test_live_mode_preserves_off_and_removes_title_selection(self):
+    def test_live_mode_uses_saved_diagnostic_preference_without_window_actions(self):
         self.provision_live()
-        twin.save_insert("off")
         window = Mock()
         window.read.side_effect = ["insert-next", "toggle-inserts", "toggle-inserts"]
+        twin.save_insert("off")
         twin.choose_insert(window)
-        window.show.assert_called_with("absent", live_inserts=False)
+        window.show.assert_called_with("absent")
+        twin.choose_insert(window)
         self.assertEqual(twin.insert_options()[0], "off")
-        twin.choose_insert(window)
+        with self.session() as audio:
+            self.assertEqual(self.commands[0], "prepare")
+            self.assertEqual(audio.daw_status, {})
+            self.assertFalse((self.root / "1176.active").exists())
+        for value in (b"off", b"off\r\n"):
+            twin.preference().write_bytes(value)
+            self.assertEqual(twin.insert_options()[0], "off")
+        twin.save_insert("1176")
         self.assertEqual(twin.insert_options()[0], "live")
         twin.choose_insert(window)
-        window.show.assert_called_with("absent", live_inserts=True)
-        self.assertEqual(twin.insert_options()[0], "off")
+        window.show.assert_called_with("absent")
+        self.assertEqual(twin.insert_options()[0], "live")
+
+    def test_past_fixed_preference_does_not_disable_live_host(self):
+        self.provision_live()
+        twin.save_insert("bx20st")
+        self.assertEqual(twin.insert_options()[0], "live")
+
+    def test_incomplete_live_install_does_not_show_a_fixed_profile_picker(self):
+        self.provision_live()
+        twin.save_insert("gray")
+        self.assertEqual(twin.insert_options()[0], "live")
+        panel_audio.insert_bridge("live").unlink()
+        window = Mock()
+        window.read.return_value = "insert-next"
+        twin.choose_insert(window)
+        window.show.assert_called_once_with("absent")
+        self.assertEqual(twin.insert_options(), ("live", ["off"]))
+        twin.preference().unlink()
+        self.assertEqual(twin.insert_options(), ("live", ["off"]))
 
     def test_live_titles_follow_one_worker_across_multiple_pings(self):
         self.provision_live()
@@ -519,7 +546,8 @@ elapsed_hrtimer_play {self.generation}
                 for title in ("1176", "live", "gray", "live"):
                     self.advance(3.1)
                     audio.check()
-                    self.assertEqual(audio.daw_status, dict(daw=title, active=True, unavailable=False))
+                    self.assertEqual(audio.daw_status,
+                                     dict(daw=title, active=True, unavailable=False, daw_dynamic=True))
                     self.assertEqual([p.stat().st_ino for p in markers], original)
                 self.advance(3.1)
                 audio.check()
@@ -593,7 +621,8 @@ elapsed_hrtimer_play {self.generation}
                 for title in keys:
                     self.advance(3.1)
                     audio.check()
-                    self.assertEqual(audio.daw_status, dict(daw=title or "live", active=True, unavailable=False))
+                    self.assertEqual(audio.daw_status,
+                                     dict(daw=title or "live", active=True, unavailable=False, daw_dynamic=True))
         self.assertFalse(any(locator.exists() for locator in stereo))
 
     def test_dual_session_follows_both_instances_without_republishing(self):
@@ -615,7 +644,8 @@ elapsed_hrtimer_play {self.generation}
                 for title in keys:
                     self.advance(3.1)
                     audio.check()
-                    self.assertEqual(audio.daw_status, dict(daw=title, active=True, unavailable=False))
+                    self.assertEqual(audio.daw_status,
+                                     dict(daw=title, active=True, unavailable=False, daw_dynamic=True))
 
     def test_named_owner_uses_only_its_session(self):
         session = panel_audio.Supervisor(self.root, Mock(), unity=True, desktop=Mock())
@@ -631,6 +661,225 @@ elapsed_hrtimer_play {self.generation}
             self.assertNotIn("OPEN_APOLLO_1176_SESSION", launch.kwargs["env"])
         with self.assertRaises(ValueError):
             panel_audio.insert_bridge("../unknown")
+
+    def test_input_fx_only_in_live_pcm_worker(self):
+        with ExitStack() as lease:
+            def pair():
+                a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                lease.enter_context(a)
+                lease.enter_context(b)
+                return a, b.detach()
+
+            _, control = pair()
+            owner, fx = pair()
+            env = dict(OA_INSERT_KEY="live", OA_INSERT_CONTROL=str(control), OA_INPUT_FX_FD=str(fx),
+                       OA_LIVE_LANES="4", OA_LIVE_KEYS="1176", OPEN_APOLLO_LIVE_SESSION="insert-" + "7" * 24)
+            lease.enter_context(patch.dict(os.environ, env, clear=True))
+            with patch.object(panel_audio.struct, "unpack",
+                              side_effect=[(999, 0, 0), (os.getppid(), os.geteuid(), 0)]):
+                binding = panel_audio.insert_connection(7, lease)
+            self.assertNotIn("OA_INPUT_FX_FD", os.environ)
+            session = panel_audio.Supervisor(self.root, Mock(), unity=True, desktop=Mock())
+            self.assertNotIn("OA_INPUT_FX_FD", session.graph_env)
+            session.launch = Mock()
+            session.start_pcm("test", Mock(), Mock(), insert=binding)
+            lease.enter_context(session.insert_status)
+            launch = session.launch.call_args
+            self.assertEqual(len(launch.args), 4)
+            self.assertEqual(launch.kwargs["pass_fds"], (control, int(launch.args[3]), fx))
+            self.assertEqual(launch.kwargs["env"]["OA_INPUT_FX_FD"], str(fx))
+            self.assertEqual(owner.recv(1, socket.MSG_DONTWAIT), b"")
+
+    def test_physical_insert_actions_follow_displayed_revision_and_receipts(self):
+        self.provision_live()
+        for suffix in ("live-4", "live-direct", "live-inputs"):
+            (twin.profile.ROOT / ("desktop-" + suffix)).touch()
+        self.assertFalse(twin.input_profile())  # user-owned installation
+        self.replace(twin, "trusted", lambda path: path.lstat())
+
+        def spawn(*args, env, pass_fds, **kwargs):
+            self.assertEqual(pass_fds[-1], int(env["OA_INPUT_FX_FD"]))
+            self.fx = socket.socket(fileno=os.dup(pass_fds[-1]))
+            self.fx.setblocking(False)
+            self.addCleanup(self.fx.close)
+            return self.spawn(*args, env=env, pass_fds=pass_fds[:-1], **kwargs)
+
+        twin.sp.Popen.side_effect = spawn
+        window = console.Window(SimpleNamespace(stdin=io.BytesIO()))
+        device = Mock()
+        device.check.return_value = {k: dict(selected=True, volume=[65536]*2, muted=False, elsewhere=0)
+                                     for k in ("sink", "source")}
+
+        def actions():
+            self.assertEqual(window.revision, 1)
+            yield "desktop-0 input-fx 0 1176-rec"
+            self.route = "input1"
+            self.advance(.1)
+            yield "desktop-1 input-fx 0 1176-rec"
+            with self.assertRaises(BlockingIOError):
+                self.fx.recv(16)
+            self.assertEqual(window.revision, 2)
+            yield "desktop-2 input-fx 1 1176-mon"
+            self.assertEqual(self.fx.recv(16), struct.pack("=III", 4, 1, 65536 + 14))
+            self.assertIsNone(window.last["input_fx"][1]["active"])
+            self.assertTrue(window.last["input_fx"][1]["reason"])
+            self.assertEqual(window.last["input_fx"][1]["state"], "pending")
+            self.assertNotIn("state", window.last["input_fx"][0])
+            self.fx.send(struct.pack("=III", 0x80000004, 1, 0))
+            yield "desktop-3 input-fx 1 off"
+            self.assertEqual(window.last["input_fx"][1]["active"], "1176-mon")
+            yield "desktop-4 input-fx 1 1176-rec"
+            with self.assertRaises(BlockingIOError):
+                self.fx.recv(16)
+            self.assertEqual(window.revision, 4)
+            yield "desktop-4 input-fx 1 off"
+            self.assertEqual(self.fx.recv(16), struct.pack("=III", 5, 2, 65536 + 14))
+            self.fx.close()
+            self.route = "off"
+            self.advance(.1)
+            yield "desktop-5 input-fx 0 1176-rec"
+            self.assertTrue(window.last["input_fx"][1]["unknown"])
+            self.assertEqual(window.last["input_fx"][1]["active"], "1176-mon")
+            yield "desktop-1 stop"
+
+        steps = actions()
+
+        def read(timeout):
+            window.buffer = (next(steps) + "\n").encode()
+            return console.Window.read(window, timeout)
+
+        def drain(seconds):
+            (self.folder / "controls-idle").touch()
+            self.advance(seconds)
+
+        window.read = read
+        with self.session() as audio:
+            with patch.object(console, "time", twin.time), patch.object(twin.time, "sleep", drain):
+                console.interact(window, device, audio)
+            self.assertEqual(device.check.call_count, 1)
+            audio.clear_sends()
+        twin.sp.run.assert_not_called()
+
+    def test_input_fx_interlocks_and_lost_receipt(self):
+        self.replace(twin, "input_profile", Mock(return_value=True))
+        owner, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with owner, peer:
+            fx = twin.InputFx(owner)
+            text = panel(1)
+            jack = text.replace("hiz1 0", "hiz1 1")
+            fx.update(twin.decode(jack)[1], jack)
+            self.assertTrue(fx.slot(0, True)["reason"])
+            self.assertIsNone(fx.slot(1, True)["reason"])
+            fx.active[0] = "1176-rec"
+            fx.update(twin.decode(jack)[1], jack)
+            self.assertIsNone(fx.slot(0, True)["reason"])  # Removal still available.
+            fx.active[0] = None
+            for blocked in (text.replace("link 0", "link 1"),
+                            text.replace("busy 0", "busy 1"), panel(1, "changing"), panel(1, "on")):
+                fx.update(twin.decode(blocked)[1], blocked)
+                for i in range(2):
+                    fx.request(f"input-fx {i} 1176-rec")
+                    self.assertTrue(fx.slot(i, True)["reason"])
+            fx.update(twin.decode(text)[1], text)
+            for action in ("input-fx 0 off", "input-fx 2 1176-rec", "input-fx 0 1176", "input-fx 00 1176-mon"):
+                fx.request(action)
+            fx.request("input-fx 0 1176-rec")
+            fx.request("input-fx 1 1176-mon")
+            self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), struct.pack("=III", 4, 1, 13))
+            with self.assertRaises(BlockingIOError):
+                peer.recv(16, socket.MSG_DONTWAIT)
+            peer.send(struct.pack("=III", 0x80000004, 1, 1))
+            fx.poll()
+            self.assertIsNone(fx.slot(0, True)["active"])
+            self.assertIn("declined", fx.slot(0, True)["reason"])
+            self.assertEqual(fx.slot(0, True)["state"], "declined")
+            self.advance(3)
+            fx.request("input-fx 0 1176-rec")
+            self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), struct.pack("=III", 4, 2, 13))
+            peer.send(struct.pack("=III", 0x80000004, 1, 0))
+            fx.poll()
+            self.assertTrue(fx.slot(0, True)["unknown"])
+            self.assertEqual(owner.fileno(), -1)
+
+    def test_input_fx_full_capacity_keeps_channel_and_other_input_available(self):
+        self.replace(twin, "input_profile", Mock(return_value=True))
+        owner, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with owner, peer:
+            fx = twin.InputFx(owner)
+            text = panel(1)
+            fx.update(twin.decode(text)[1], text)
+            fx.request("input-fx 0 1176-rec")
+            self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), struct.pack("=III", 4, 1, 13))
+            peer.send(struct.pack("=III", 0x80000004, 1, 3))
+            fx.poll()
+            self.assertEqual(fx.slot(0, True)["reason"], "DSP slots full")
+            self.assertIsNone(fx.slot(0, True)["active"])
+            self.assertIsNone(fx.slot(1, True)["reason"])
+            self.assertGreaterEqual(fx.peer.fileno(), 0)
+
+    def test_input_fx_confirmed_removal_and_revoked_permission(self):
+        authorize = self.replace(twin, "input_profile", Mock(return_value=True))
+        owner, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with owner, peer:
+            fx = twin.InputFx(owner)
+            text = panel(1)
+            fx.update(twin.decode(text)[1], text)
+            for seq, op, key in [(1, 4, "1176-rec"), (2, 5, "off")]:
+                fx.request("input-fx 0 " + key)
+                self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), struct.pack("=III", op, seq, 13))
+                self.assertEqual(fx.slot(0, True)["active"], None if op == 4 else "1176-rec")
+                peer.send(struct.pack("=III", 0x80000000 | op, seq, 0))
+                fx.poll()
+                self.assertEqual(fx.slot(0, True)["active"], "1176-rec" if op == 4 else None)
+                if op == 4:
+                    text = panel(2, "input1")
+                    fx.update(twin.decode(text)[1], text)
+                    fx.request("input-fx 0 off")
+                    with self.assertRaises(BlockingIOError):
+                        peer.recv(16, socket.MSG_DONTWAIT)
+                    text = panel(3)
+                    fx.update(twin.decode(text)[1], text)
+            authorize.return_value = False
+            fx.request("input-fx 0 1176-mon")
+            self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), b"")
+
+    def test_input_fx_queued_behind_a_daw_load_waits_for_the_broker(self):
+        self.replace(twin, "input_profile", Mock(return_value=True))
+        owner, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with owner, peer:
+            fx = twin.InputFx(owner)
+            text = panel(1)
+            fx.update(twin.decode(text)[1], text)
+            fx.request("input-fx 0 1176-rec")
+            self.advance(60)
+            fx.poll()
+            self.assertEqual(fx.slot(0, True)["state"], "pending")
+            self.assertIsNone(fx.slot(0, True)["active"])
+            self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), struct.pack("=III", 4, 1, 13))
+            peer.send(struct.pack("=III", 0x80000004, 1, 0))
+            fx.poll()
+            self.assertEqual(fx.slot(0, True)["active"], "1176-rec")
+            self.assertNotIn("state", fx.slot(0, True))
+
+    def test_input_fx_ambiguous_malformed_or_lost_reply_never_retries(self):
+        self.replace(twin, "input_profile", Mock(return_value=True))
+        for reply in (struct.pack("=III", 0x80000004, 1, 2), struct.pack("=III", 0x80000005, 1, 0),
+                      struct.pack("=III", 0x80000004, 1, 0) + b"!", b"short", None):
+            owner, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with self.subTest(reply=reply), owner, peer:
+                fx = twin.InputFx(owner)
+                text = panel(1)
+                fx.update(twin.decode(text)[1], text)
+                fx.request("input-fx 1 1176-rec")
+                self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), struct.pack("=III", 4, 1, 65536 + 13))
+                if reply is None:
+                    peer.shutdown(socket.SHUT_WR)
+                else:
+                    peer.send(reply)
+                fx.poll()
+                self.assertTrue(fx.slot(1, True)["unknown"])
+                fx.request("input-fx 1 1176-rec")
+                self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), b"")
 
     def test_one_live_worker_gets_only_the_matched_titles_and_lifecycle_fd(self):
         names = "1176,gray,bx20"

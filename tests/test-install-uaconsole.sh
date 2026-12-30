@@ -378,7 +378,8 @@ CHECK
 touch "$dual_marker"
 run --prefix "$prefix" "${live[@]}"
 grep -Fq 'Choose up to two simultaneous mono inserts in your DAW.' log
-grep -Fq 'for direct input monitoring or to recover ordinary audio after a failed start.' log
+grep -Fq "For diagnostics, write off to $tmp/home/.config/open-apollo/desktop-1176" log
+if grep -Fq 'Switch it off while disconnected' log; then exit 1; fi
 if grep -Fq 'use Input monitoring on the desired physical input' log; then exit 1; fi
 [[ -x "$live_worker" && -d "$vst3" && -d "$extra" && ! -e "$bx_bundle" && ! -e "$rev_bundle" ]]
 [[ ! -e "$bx_stereo_bundle" && -f "$dual_marker" && -f "$bx_marker" && -f "$bx_stereo_marker" && -f "$rev_marker" ]]
@@ -399,11 +400,18 @@ run --prefix "$prefix" "${live[@]}"
 grep -Fq 'Four Virtual channels reserved.' log
 [[ -x "$live_worker" && -d "$vst3" && -d "$extra" && ! -e "$bx_bundle" && ! -e "$rev_bundle" ]]
 [[ ! -e "$bx_stereo_bundle" && ! -e "$eqp_stereo_bundle" ]]
-touch "$bx_stereo_marker" "$direct_marker"
+touch "$bx_stereo_marker" "$direct_marker" "${direct_marker%/*}/desktop-live-inputs"
+mkdir -p "$tmp/home/.config/open-apollo"
+printf 'off\r\n' > "$tmp/home/.config/open-apollo/desktop-1176"
 run --prefix "$prefix" "${live[@]}"
 grep -Fq 'With a matching driver and live inserts enabled, use Input monitoring on the desired physical input.' log
 grep -Fq 'Keep DAW software monitoring off for that input.' log
-grep -Fq 'If audio fails to start, switch DAW plug-ins off while disconnected to recover ordinary audio.' log
+grep -Fq 'UAD REC prints effects. UAD MON records dry.' log
+grep -Fq 'desktop-1176 diagnostic preference currently disables all inserts' log
+grep -Fq 'Remove this preference file to restore automatic loading' log
+printf 'off\n' > "$tmp/home/.config/open-apollo/desktop-1176"
+if grep -Fq 'switch DAW plug-ins off' log; then exit 1; fi
+rm "${direct_marker%/*}/desktop-live-inputs"
 if grep -Fq 'for direct input monitoring or to recover ordinary audio after a failed start.' log; then exit 1; fi
 diff -qr --exclude=.installed-by-uaconsole -- "$bx_stereo_source" "$bx_stereo_bundle"
 [[ -f "$bx_stereo_bundle/Contents/.installed-by-uaconsole" && ! -e "$audio/mixer-engine/audio/oa-bx20st-desktop" ]]

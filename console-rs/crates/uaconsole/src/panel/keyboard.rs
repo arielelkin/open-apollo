@@ -3,11 +3,23 @@ use engine_model::PanelControl;
 use houston::Rect;
 use rack::{Action, ControlId, Draw, DrawList, Hit, HitKind};
 use winit::keyboard::{NamedKey, PhysicalKey};
+use super::inserts;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Focus {
+    Control(PanelControl),
+    Insert(usize),
+}
+
+fn target(id: &ControlId) -> Option<Focus> {
+    PanelControl::from_id(id).map(Focus::Control).or_else(|| inserts::index(id).map(Focus::Insert))
+}
 
 #[derive(Default)]
 pub struct Keyboard {
     // Persistent focus stores only the control kind.
-    focus: Option<PanelControl>,
+    focus: Option<Focus>,
+    menu_row: Option<usize>,
     tabbed: bool,
     held: Option<HeldArrow>,
 }
@@ -33,9 +45,22 @@ pub(super) fn outline(rect: Rect) -> [Rect; 4] {
 }
 
 impl Keyboard {
+    /// A menu row is only meaningful while its original menu is visible.
+    /// Preserve the underlying strip's Tab stop on dismissal or expiry.
+    pub fn sync_menu(&mut self, view: &mut rack::ViewState, hits: &[Hit]) {
+        if !hits.first().is_some_and(inserts::dismiss) { view.input_menu = None; }
+        if view.input_menu.is_none() { self.menu_row = None; }
+    }
+
+    pub fn escape(&mut self, view: &mut rack::ViewState) -> bool {
+        self.menu_row = None;
+        view.input_menu.take().is_some() || self.clear()
+    }
+
     pub fn clear(&mut self) -> bool {
         self.held = None;
         self.tabbed = false;
+        self.menu_row = None;
         self.focus.take().is_some()
     }
 
@@ -43,7 +68,7 @@ impl Keyboard {
     /// This selects a local arrow-key target, never the physical selector.
     pub fn follow_gesture(&mut self, actions: &[Action]) {
         if let Some(Action::GestureBegin(id)) = actions.first() {
-            let next = PanelControl::from_id(id);
+            let next = target(id);
             // A keyboard gesture can span multiple key events. Preserve
             // its Tab indicator, but never leave a box after pointer input.
             self.tabbed &= self.focus == next
@@ -71,6 +96,13 @@ impl Keyboard {
         self.held.take_if(|h| h.physical == physical).map(|h| Action::GestureEnd(h.id))
     }
 
+    pub fn hover(&mut self, hits: &[Hit], x: f32, y: f32) -> bool {
+        // The opening press can be followed by motion before the next frame.
+        if !hits.first().is_some_and(inserts::dismiss) { return false; }
+        let next = hits.iter().skip(1).position(|h| h.rect.contains(x, y));
+        std::mem::replace(&mut self.menu_row, next) != next
+    }
+
     pub fn press(
         &mut self, hits: &[Hit], key: NamedKey, physical: PhysicalKey, shift: bool, repeat: bool, desktop: bool,
     ) -> Vec<Action> {
@@ -78,14 +110,14 @@ impl Keyboard {
         // Starting another gesture here could rebase an upward step on a
         // louder reading while the owner's downward edit is still pending.
         if self.holding() && !repeat { return vec![]; }
-        if !desktop || !matches!(key, ArrowUp | ArrowDown) {
+        if !desktop || !matches!(key, ArrowUp | ArrowDown) || hits.first().is_some_and(inserts::dismiss) {
             return if repeat { vec![] } else { self.key(hits, key, shift) };
         }
         if repeat {
             self.drop_missing_hold(hits);
         } else {
             let Some(focus) = self.focus else { return vec![] };
-            let Some(hit) = hits.iter().find(|h| PanelControl::from_id(&h.id) == Some(focus)) else { return vec![] };
+            let Some(hit) = hits.iter().find(|h| target(&h.id) == Some(focus)) else { return vec![] };
             let HitKind::Encoder { value, steps, .. } = hit.kind else { return vec![] };
             if steps == 0 || hit.id.strip.starts_with("panel-~") { return vec![]; }
             self.held = Some(HeldArrow {
@@ -109,10 +141,26 @@ impl Keyboard {
 
     pub fn key(&mut self, hits: &[Hit], key: NamedKey, shift: bool) -> Vec<Action> {
         use NamedKey::*;
+        if let Some(dismiss) = hits.first().filter(|h| inserts::dismiss(h)) {
+            let rows = &hits[1..];
+            if matches!(key, Enter | Space) {
+                let hit = self.menu_row.take().and_then(|i| rows.get(i)).unwrap_or(dismiss);
+                return vec![Action::Tap(hit.id.clone())];
+            }
+            if !rows.is_empty() && matches!(key, Tab | ArrowDown | ArrowUp) {
+                let n = rows.len();
+                self.menu_row = Some(if key == ArrowUp || (key == Tab && shift) {
+                    (self.menu_row.unwrap_or(0) + n - 1) % n
+                } else {
+                    self.menu_row.map_or(0, |i| i + 1) % n
+                });
+            }
+            return vec![];
+        }
         if key == Tab {
             // The two link indicators share one operation and one tab stop.
             let mut order = Vec::new();
-            for kind in hits.iter().filter_map(|h| PanelControl::from_id(&h.id)) {
+            for kind in hits.iter().filter_map(|h| target(&h.id)) {
                 if !order.contains(&kind) { order.push(kind); }
             }
             if shift { order.reverse(); }
@@ -122,7 +170,7 @@ impl Keyboard {
             return vec![];
         }
         let Some(focus) = self.focus else { return vec![] };
-        let Some(hit) = hits.iter().find(|h| PanelControl::from_id(&h.id) == Some(focus)) else {
+        let Some(hit) = hits.iter().find(|h| target(&h.id) == Some(focus)) else {
             return vec![];
         };
         match (&hit.kind, key) {
@@ -139,9 +187,17 @@ impl Keyboard {
     }
 
     pub fn draw(&self, hits: &[Hit], list: &mut DrawList) {
+        if hits.first().is_some_and(inserts::dismiss) {
+            if let Some(hit) = self.menu_row.and_then(|i| hits.get(i + 1)) {
+                let rect = hit.rect;
+                list.push(Draw::Fill { rect, color: houston::Rgba { a: 0.14, ..super::GREEN } });
+                list.push(Draw::Fill { rect: Rect { w: 2.0, ..rect }, color: super::GREEN });
+            }
+            return;
+        }
         if !self.tabbed { return; }
         let Some(focus) = self.focus else { return };
-        for hit in hits.iter().filter(|h| PanelControl::from_id(&h.id) == Some(focus)) {
+        for hit in hits.iter().filter(|h| target(&h.id) == Some(focus)) {
             if matches!(hit.kind, HitKind::Encoder { .. }) {
                 let r = hit.rect;
                 let rect = Rect::new(r.x + r.w * 0.35, r.y + r.h - 3.0, r.w * 0.3, 2.0);
@@ -255,7 +311,7 @@ mod tests {
         keyboard.follow_gesture(&[Action::GestureBegin(first.id.clone())]);
         keyboard.follow_gesture(&[Action::Set(first.id.clone(), 0.5)]);
         keyboard.follow_gesture(&[Action::GestureEnd(first.id)]);
-        assert_eq!(keyboard.focus, Some(PanelControl::Gain(1)));
+        assert_eq!(keyboard.focus, Some(Focus::Control(PanelControl::Gain(1))));
         let mut list = DrawList::default();
         keyboard.draw(std::slice::from_ref(&next), &mut list);
         assert_eq!(list.len(), 0);
@@ -296,9 +352,9 @@ mod tests {
                  Action::GestureEnd(id)]);
         }
         keyboard.key(&hits, Tab, true);
-        assert_eq!(keyboard.focus, Some(PanelControl::Link));
+        assert_eq!(keyboard.focus, Some(Focus::Control(PanelControl::Link)));
         keyboard.key(&hits, Tab, true);
-        assert_eq!(keyboard.focus, Some(PanelControl::Headphones(1)));
+        assert_eq!(keyboard.focus, Some(Focus::Control(PanelControl::Headphones(1))));
         assert!(keyboard.clear());
         assert!(keyboard.key(&hits, ArrowUp, false).is_empty());
     }

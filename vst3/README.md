@@ -12,14 +12,18 @@ the latency-compensated source.
 
 The [live desktop option](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session)
 loads an authorized effect when the DAW starts processing it. It keeps
-the same stereo playback, dry inputs and Console session.
+the same stereo playback, inputs and Console session.
 
-Console enables **DAW plug-ins** by default and respects a saved Off
-setting. Enabling this mode reserves the virtual routes at startup. The
-default profile disables direct input monitoring during DAW use. The
-opt-in `--live-direct` profile keeps the two input sends available,
-initially off, and leaves recording dry. A previous single-title selection enables
-the new mode and leaves the choice of effect to the DAW.
+Console starts the live host automatically and reserves the virtual
+routes at startup. A saved diagnostic Off preference stays off.
+The opt-in `--live-direct` profile makes both input monitoring sends
+available, initially off.
+
+A standard Ardour track insert leaves the recorded file unchanged.
+To keep a dry original, leave the Console input slot empty or choose
+**UAD MON**. A [Console input insert](../driver/twin-service/README.md#console-input-inserts)
+in **UAD REC** mode processes the signal on the Twin before it reaches
+Ardour. Bypassing the VST3 cannot undo processing recorded that way.
 
 Insert a matching mono VST3 on the track.
 Remove the plug-in in the DAW to release its lane. You can then insert
@@ -73,7 +77,9 @@ verified simultaneous effect audio.
 **Hardware validation blocked.** The first Twin MkII DUO trial could
 not verify [stereo START](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session).
 The command queue advanced through all nine entries. The resulting
-routes and audio state are unknown. Both the workflow below and direct
+routes and audio state are unknown. With the spring alone, the first
+running read after START timed out. Leave this profile out of an
+everyday installation. Both the workflow below and direct
 monitoring alongside four Virtual channels have software coverage only.
 
 The [paired service profile](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session)
@@ -159,9 +165,9 @@ source at zero sample offset. Fast export lost the wet signal.
 
 ## Record, compress and export in Ardour
 
-1. With the Twin off, open Console. Check that **DAW plug-ins** on a live
-   installation or **1176 for DAWs** on the [fixed 1176 installation](../driver/twin-service/README.md#optional-1176-for-daws)
-   is on. If Console lists fixed titles, select **1176LN Legacy**.
+1. With the Twin off, open Console. Live installations enable DAW effects
+   automatically. On a [fixed 1176 installation](../driver/twin-service/README.md#optional-1176-for-daws),
+   enable **1176 for DAWs** or select **1176LN Legacy** from the fixed titles.
    The next cold start needs the internal clock already at 48 kHz, MON
    muted at minimum, HP at minimum, phantom and alternate outputs off.
    Keep speakers off until the mixer and routes are ready. Check the
@@ -171,7 +177,7 @@ source at zero sample offset. Fast export lost the wet signal.
    Feed a mono audio track from Apollo capture 1, select MIC on input 1
    for a dynamic XLR microphone and record a phrase with a second of quiet at
    each end. Leave the master clear of other sources. Keep live microphone
-   monitoring out of speakers. The physical inputs record dry.
+   monitoring out of speakers. Leave the Console input slot empty for this take.
 3. Stop, disarm and switch the track to **Disk**. Leave outputs unplugged
    for the first check and inspect the exports afterward. On a verified
    listening setup, start at minimum and raise the listening level slowly.
@@ -195,10 +201,10 @@ source at zero sample offset. Fast export lost the wet signal.
 5. Close the Ardour session first. Switch any powered speakers off before
    quitting Console.
 
-Each playback insert has 256 ms of compensated delay. For direct tracking
-with the default profile, switch the DAW option off or select **Tracking
-only** while disconnected. A matching `--live-direct` service can also
-provide dry input monitoring during DAW use. Enable **Input monitoring**
+Each playback insert has 256 ms of compensated delay. In the fixed-title
+profile, switch the DAW option off or select **Tracking only** while
+disconnected to track directly. A matching `--live-direct` service
+provides direct monitoring during DAW use. Enable **Input monitoring**
 on the input strip in Console and turn off software monitoring for that
 input in Ardour. The insert processes disk playback. See the [direct
 monitoring setup](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session)

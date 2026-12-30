@@ -317,6 +317,67 @@ def test_desktop3_non_relay_mic_edits_and_matched_line_link():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("state", ["rec", "mon", "pending", "unknown"])
+@pytest.mark.parametrize("n", [1, 2])
+def test_input_fx_restricts_only_owned_source_and_unsettled_send(state, n):
+    panel = dict(Panel().poll()[0], monitor_level_raw=0, monitor_mute=True,
+                 hp1_level_raw=0, preamp_1_lowcut=False, preamp_1_phase=False)
+    guarded = dict(source_switch=True, mic_controls=True, preamp_edits=True)
+    fx = ("none", state) if n == 2 else (state, "none")
+    original = set(control.desktop_options(panel, **guarded))
+    assert {"link", "micline1", "micline2", "direct1", "direct2"} <= original
+    blocked = {"link", f"micline{n}"}
+    if state in ("pending", "unknown"):
+        blocked.add(f"direct{n}")
+    assert set(control.desktop_options(panel, input_fx=fx, **guarded)) == original - blocked
+    panel[f"preamp_{n-1}_micline"] = False
+    options = control.desktop_options(panel, input_fx=fx, **guarded)
+    assert f"micline{n}" not in options
+    assert {f"micpad{n}", f"micgain{n}", f"hpf{n}", f"phase{n}"} <= set(options)
+
+
+@unprivileged
+def test_input_fx_changes_during_independent_panel_commands():
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=True, source_switch=True,
+                           mic_controls=True, preamp_edits=True) as (session, source, port):
+            session.insert_key, session.live_direct = "live", True
+            source.applied = dict(source.current, hp1_level_raw=0, hp1_level_tapered=0.,
+                                  preamp_1_lowcut=False, preamp_1_phase=False)
+            observer = session.observer
+            observer.audio_guard = lambda state: panel_audio.validate_panel(
+                state, controls=session, desktop=True)
+            observer.refresh_panel()
+            original = session.nonce
+            source.input_fx = ("pending", "none")
+            # A worker can see updated ownership before the next panel frame.
+            for key, target in (("micline1", 0), ("link", 1), ("direct1", 1)):
+                assert not session.permitted(control.Change(key, target, source.generation, 1,
+                                                            desktop3=True, source_switch=True))
+            observer.refresh_panel()
+            assert original != session.nonce and "monitor1" not in session.options
+            assert {"monitor2", "gain1", "micline2"} <= set(session.options)
+
+            async def apply(command, state):
+                def write(change):
+                    source.input_fx = (state, "none")
+                    source.write(change)
+
+                session.write = write
+                line = f"{session.nonce} {command}\n".encode()
+                assert await request(session.path, line) == b"applied " + line
+                assert not session.invalid and session.nonce and "gain1" in session.options
+
+            await apply("micline2 0", "rec")
+            await apply("micpad2 1", "unknown")
+            await apply("gain1 38", "mon")
+            await apply("monitor1 1", "pending")
+            assert {"monitor1", "direct1", "imute1"} <= set(session.options)
+            await apply("monitor1 0", "unknown")
+            assert session.route == "off" and "direct1" not in session.options
+    asyncio.run(run())
+
+
 @unprivileged
 def test_desktop3_guarded_preamp_relays():
     async def run():

@@ -57,6 +57,10 @@ pub fn build_frame(
         let panel = observer.panel_surface();
         crate::panel::draw(&mut ui, meters.as_mut(), observer, panel, panel_meters);
         panel_base = crate::panel::PanelBase::finish(&mut ui, meters);
+        // Paint above the live meters without invalidating the cached controls.
+        if let Some(anchor) = &view.input_menu {
+            crate::panel::inserts::popover(&mut ui, observer, anchor, area);
+        }
         crate::panel::layout(panel, observer.desktop().is_some())
     } else {
         let layout = build_window_with(&mut ui, model, view);

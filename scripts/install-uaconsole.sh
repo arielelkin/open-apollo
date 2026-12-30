@@ -784,8 +784,16 @@ main() {
         echo "  Live audio requires the driver service, PyGObject, a PipeWire desktop and pactl."
         if [[ -n "$LEGACY1176" ]]; then
             if [[ -n "$LIVE_HELPER" ]]; then
-                echo "  DAW plug-ins start enabled unless you previously switched them off."
-                echo "  Console reserves the virtual routes. Effects load only when the DAW uses them."
+                echo "  Console reserves Virtual routes automatically. Choose an insert in the DAW."
+                local pref="${XDG_CONFIG_HOME:-$HOME/.config}/open-apollo/desktop-1176"
+                if [[ -f "$pref" ]] && python3 -I -c 'import sys; sys.exit(open(sys.argv[1],"rb").read().strip() != b"off")' "$pref"; then
+                    echo "  Your desktop-1176 diagnostic preference currently disables all inserts."
+                fi
+                echo "  For diagnostics, write off to $pref to disable inserts on the next connection."
+                echo "  Remove this preference file to restore automatic loading."
+                if [[ -f "$SERVICE_ROOT/desktop-live-inputs" ]]; then
+                    echo "  On each Console input choose Audio FX. UAD REC prints effects. UAD MON records dry."
+                fi
                 if [[ -f "$SERVICE_ROOT/desktop-live-4" ]]; then
                     echo "  Four Virtual channels reserved. Simultaneous effects depend on DSP capacity."
                 elif [[ -f "$SERVICE_ROOT/desktop-live-2" ]]; then
@@ -796,12 +804,13 @@ main() {
             else
                 echo "  1176 for DAWs defaults on with the matching service. Your saved choice takes priority."
             fi
-            if [[ -n "$LIVE_HELPER" && -f "$SERVICE_ROOT/desktop-live-direct" ]]; then
+            if [[ -n "$LIVE_HELPER" ]]; then
                 echo "  DAW inserts need native 48 kHz and board authorization."
-                echo "  With a matching driver and live inserts enabled, use Input monitoring on the desired physical input."
-                echo "  Start with outputs isolated and headphones at minimum."
-                echo "  Keep DAW software monitoring off for that input."
-                echo "  If audio fails to start, switch DAW plug-ins off while disconnected to recover ordinary audio."
+                if [[ -f "$SERVICE_ROOT/desktop-live-direct" ]]; then
+                    echo "  With a matching driver and live inserts enabled, use Input monitoring on the desired physical input."
+                    echo "  Start with outputs isolated and headphones at minimum."
+                    echo "  Keep DAW software monitoring off for that input."
+                fi
             else
                 echo "  The insert needs native 48 kHz and board authorization. Switch it off while disconnected"
                 echo "  for direct input monitoring or to recover ordinary audio after a failed start."

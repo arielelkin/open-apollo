@@ -116,15 +116,28 @@ def interact(window, device, audio):
     """Drain pending control edits before withdrawing the desktop routes."""
     with audio.controls():
         try:
-            ready(window, device, audio.rate, getattr(audio, "daw_status", None))
+            status = getattr(audio, "daw_status", None)
+            ready(window, device, audio.rate, status)
             checked = time.monotonic()
             while True:
                 action = window.read(.08)
                 audio.check()
                 if window.quitting or action == "stop":
                     return
+                if isinstance(status, dict) and "input_fx" in status:
+                    # Reject edits invalidated by a new panel sample or receipt.
+                    if action:
+                        current = audio.daw_status
+                        if (current.get("input_fx") == status["input_fx"]
+                                and current.get("active") == status.get("active")):
+                            audio.input_action(action)
+                    updated = audio.daw_status
+                    if updated != status:
+                        window.show(**{**window.last, **updated})
+                        status = updated
                 if time.monotonic() - checked >= 1:
-                    ready(window, device, audio.rate, getattr(audio, "daw_status", None))
+                    status = getattr(audio, "daw_status", None)
+                    ready(window, device, audio.rate, status)
                     checked = time.monotonic()
         except (BrokenPipeError, EOFError):
             # A closed GUI is an ordinary request to stop. Audio and driver
@@ -287,6 +300,7 @@ def watch(window, discover, runtime, options):
 
 
 def main(argv=None):
+    os.environ.pop("OA_INPUT_FX_FD", None)
     p = argparse.ArgumentParser(description="Open Apollo Console on a supported local desktop backend")
     p.add_argument("--console", type=Path, default=Path("uaconsole"))
     p.add_argument("--pipewire-prefix", type=Path, help="PipeWire runtime for the audio bridge")

@@ -308,6 +308,8 @@ pub struct ViewState {
     /// First visible input strip (session navigator); clamped when drawn.
     pub first_strip: usize,
     pub popover: Option<PopoverState>,
+    /// Desktop panel insert menu, anchored to a revision-bound slot hit.
+    pub input_menu: Option<ControlId>,
     pub text_edit: Option<TextEdit>,
     pub sheet: Option<Sheet>,
     pub settings: SettingsView,
@@ -397,6 +399,7 @@ impl Default for ViewState {
             aux_scroll: 0.0,
             first_strip: 0,
             popover: None,
+            input_menu: None,
             text_edit: None,
             sheet: None,
             settings: SettingsView::default(),
@@ -674,6 +677,14 @@ impl ViewState {
         use Control as C;
         let id = action.id().clone();
         let press = matches!(action, Action::Tap(_) | Action::Toggle(_));
+        if press && let C::Desktop(name) = &id.control {
+            self.input_menu = None;
+            if name.starts_with("input-menu ") {
+                self.input_menu = Some(id);
+                return vec![];
+            }
+            if &**name == "input-dismiss" { return vec![]; }
+        }
         if (press || matches!(action, Action::GestureBegin(_))) && find_strip(model, &id.strip).is_some() {
             self.selected_channel = Some(id.strip.clone());
         }
