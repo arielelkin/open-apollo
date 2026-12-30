@@ -11,6 +11,7 @@ from offline_host import OfflineHost,BASE,HEAP,STACK,STUBS,STOP,_ARGUMENTS
 from capture_pultec import CapturePultec
 from prove_sdk_constructor import OriginalSdkConstructor,SDK,SDKBASE
 from probe_transactions import Replay
+from mono_power import settle as settle_mono_power
 import pefile
 import pe_cache
 from unicorn import UcError,UC_HOOK_BLOCK,UC_HOOK_CODE,UC_HOOK_MEM_READ
@@ -1104,6 +1105,8 @@ class GenericCapture(OriginalSdkConstructor,CapturePultec):
         if getattr(self,'vfs',None) is not None:self.handler_startup()
         from base_init import settle_commit_state
         settle_commit_state(self)
+        if self.profile.get('settle_mono_power'):
+            settle_mono_power(self)
         self.phase='startup_readback';self.defaults_values=self.read_values()
         self.defaults=dict(self.shadow);self.startup_events=list(self.events)
         self.startup_formatted=[self.format_parameter(i)for i in range(len(self.maxima))]

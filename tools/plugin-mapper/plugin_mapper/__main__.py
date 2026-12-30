@@ -29,6 +29,7 @@ from pathlib import Path
 PKG = Path(__file__).resolve().parent
 sys.path[:0] = [str(PKG), str(PKG / 'carrier')]
 from build_bundle import build, choose_latency  # noqa: E402
+from executor import mono_power  # noqa: E402
 
 REPO = PKG.parents[2]
 # Bumped whenever a change here, in discovery, execution or the carrier changes what a map holds.
@@ -176,6 +177,8 @@ def cache_key(dll_sha256, sdk_sha256, known_entry):
     """What a plug-in's maps depend on besides the mapper's own code: its DLL, UAD2SDK.dll and the
     known-good facts built into the bundle (family, latency, DSP-owned word positions)."""
     facts = {k: known_entry.get(k) for k in ('family', 'latency_samples', 'dynamic_refs')}
+    if dll_sha256 == mono_power.DLL:
+        facts['mono_power'] = 1
     digest = hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()[:16]
     return dict(dll_sha256=dll_sha256, uad_sdk_sha256=sdk_sha256, mapper=MAPPER_VERSION, known_good=digest)
 
@@ -363,6 +366,12 @@ class Mapper:
         # host for its channel count (parent 0x518/0x520) and builds a different state for a stereo
         # insert, so mono and stereo are separate maps.
         profiles = [dict(p, stereo_channel_request=stereo) for p in profiles for stereo in (False, True)]
+        if key['dll_sha256'] == mono_power.DLL:
+            if item['record']['render_id_manifest'] != 2190:
+                raise ValueError('unexpected mono Power manifest')
+            for profile in profiles:
+                if not profile['stereo_channel_request']:
+                    profile['settle_mono_power'] = True
         save(work / 'profiles.json', dict(profiles=profiles))
         run([sys.executable, str(PKG / 'execution/run_catalog.py'), '--profiles', str(work / 'profiles.json'),
              '--workers', '1', '--timeout', str(args.timeout)], env, log=work / 'execution.log')
@@ -392,6 +401,10 @@ class Mapper:
                 result.setdefault('latency_disagreements', {})[layout] = dict(plugin=reported, known_good=listed)
             try:
                 bundle = build(execution, profile, metadata, latency, layout, source)
+                if layout == 'mono' and key['dll_sha256'] == mono_power.DLL:
+                    if not profile.get('settle_mono_power'):
+                        raise ValueError('missing mono Power profile')
+                    mono_power.verify(execution, bundle['control_sweep'])
             except ValueError as error:
                 result['failures'][layout] = str(error)
                 continue
