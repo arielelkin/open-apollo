@@ -136,6 +136,8 @@ class Device:
         if live_inserts:
             self.insert.input_controls = live_inputs and authorized(
                 ROOT / "desktop-live-controls", "input controls", module_digest)
+            self.insert.input_chains = self.insert.input_controls and authorized(
+                ROOT / "desktop-live-chains", "input chains", module_digest)
             self.insert.paired = frozenset(
                 key for key in PAIRED
                 if authorized(ROOT / ("desktop-" + key), key, module_digest))

@@ -235,6 +235,10 @@ class Install(Offline):
             install.write_tree(21, self.firmware, **opts)
         self.info["mkii_live_inputs"] = "1"
         self.info["mkii_input_controls"] = "1"
+        with patch.dict(self.info, mkii_input_chains=""):
+            with self.assertRaisesRegex(RuntimeError, "unsupported live input"):
+                install.write_tree(21, self.firmware, **opts)
+        self.info["mkii_input_chains"] = "1"
         created = install.write_tree(21, self.firmware, **opts)
         self.assertEqual(created.keys(), install.installed_files(21).keys())
         device = self.live_input_device()
@@ -303,7 +307,7 @@ class Install(Offline):
                                                    controls=sha256(key.encode()).hexdigest())
         self.use(patch.dict(desktop_classics.PROFILES, classic_pins))
         self.info["parm"] += "\nmkii_live_inputs:enabled"
-        self.info.update(mkii_live_inputs="1", mkii_input_controls="1", mkii_neve88="2")
+        self.info.update(mkii_input_chains="1", mkii_live_inputs="1", mkii_input_controls="1", mkii_neve88="2")
         opts = dict(allow_preamp_relays=True, legacy1176=engine, live_inserts=True,
                     live_lanes=4, live_direct=True, live_inputs=inputs,
                     classics=[self.base / key for key in titles])

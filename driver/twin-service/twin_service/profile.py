@@ -49,6 +49,55 @@ INPUT_FX = MappingProxyType({
 INPUT_FX_CODES = MappingProxyType({code: key for key, code in INPUT_FX.items()})
 
 
+# Physical and DAW operations have separate namespaces. The original
+# single-title packets remain byte-identical. Additional positions refer
+# to the ordered active effects, skipping empty or bypassed slots.
+def valid_chain(codes):
+    if not 1 <= len(codes) <= 4 or any(type(c) is not int or c not in INPUT_FX_CODES for c in codes):
+        return False
+    keys = [INPUT_FX_CODES[c].split("-") for c in codes]
+    if len({mode for _, mode in keys}) != 1:
+        return False
+    # One Mic initializer (79 words for REC, 83 for MON), an extra
+    # directory ID per additional title and the intact effect blocks.
+    sizes = {"1176": 217, "neve88legacy": 253, "neve88": 639}
+    words = (79 if keys[0][1] == "rec" else 83) + len(keys) - 1
+    return words + sum(sizes[key] for key, _ in keys) <= 1016
+
+
+def pack_input(index, codes):
+    if type(index) is not int or index not in (0, 1) or not valid_chain(codes):
+        raise ValueError("invalid input chain")
+    if len(codes) == 1:
+        return index << 16 | codes[0]
+    return 1 << 31 | index << 28 | sum(c << (7 * i) for i, c in enumerate(codes))
+
+
+def unpack_input(value):
+    if value & (1 << 31):
+        index = (value >> 28) & 1
+        codes = tuple(c for i in range(4) if (c := (value >> (7 * i)) & 127))
+    else:
+        index, code = divmod(value, 1 << 16)
+        codes = (code,)
+    if pack_input(index, codes) != value:
+        raise ValueError("noncanonical input chain")
+    return index, codes
+
+
+def pack_control(index, code, ordinal, knob, raw):
+    if (type(index) is not int or index not in (0, 1) or type(code) is not int or code not in INPUT_FX_CODES
+            or type(ordinal) is not int or not 0 <= ordinal < 4 or type(knob) is not int or not 0 <= knob < 64
+            or type(raw) is not int or not 0 <= raw <= 32768):
+        raise ValueError("invalid input control")
+    return (knob >> 3) << 29 | ordinal << 27 | code << 20 | index << 19 | (knob & 7) << 16 | raw
+
+
+def unpack_control(value):
+    return ((value >> 19) & 1, (value >> 20) & 127, (value >> 27) & 3,
+            (value >> 29) << 3 | (value >> 16) & 7, value & 0xffff)
+
+
 def input_profiles(titles):
     """Offer both recording modes for each installed bank."""
     return tuple(key for key in INPUT_FX if key.split("-")[0] in titles)

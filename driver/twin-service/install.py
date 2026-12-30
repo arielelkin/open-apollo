@@ -30,7 +30,7 @@ CODE = ("__init__.py", "profile.py", "validation.py", "trusted.py", "worker.py")
 SYSTEMCTL = "/usr/bin/systemctl"
 AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays", "desktop-1176", "desktop-live",
                   "desktop-live-2", "desktop-live-4", "desktop-live-direct", "desktop-live-inputs",
-                  "desktop-live-controls")
+                  "desktop-live-controls", "desktop-live-chains")
 HOST = ("desktop_1176.py", "hardware.py", "model_features.py", "plugin_driver.py",
         "plugin_license.py", "legacy_1176.py", "legacy_1176_table.py", "vst3_1176.py")
 CLASSIC_HOST = ("desktop_classics.py", "classic_table.py", "bx20_table.py", "eqp_table.py", "fet_table.py")
@@ -198,6 +198,7 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
         files[UNIT / name] = (unit_bytes(name, uid, legacy1176 is not None), 0o644)
     if live_inputs is not None:
         # Publish discovery only after the worker, driver and all bundles.
+        files[ROOT / "desktop-live-chains"] = (pin, 0o600)
         files[ROOT / "desktop-live-controls"] = (pin, 0o600)
         files[ROOT / "desktop-live-inputs"] = (pin, 0o600)
     return files
@@ -333,6 +334,8 @@ def installed_files(uid):
     if "desktop-live" in expected[ROOT]:
         need(insert, "missing base insert installation")
         expected[ROOT].update(CLASSIC_HOST)
+    if "desktop-live-chains" in expected[ROOT]:
+        need("desktop-live-controls" in expected[ROOT], "unexpected chains without controls")
     if "desktop-live-controls" in expected[ROOT]:
         need("desktop-live-inputs" in expected[ROOT], "unexpected files without live inputs")
     if "desktop-live-inputs" in expected[ROOT]:

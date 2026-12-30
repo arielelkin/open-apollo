@@ -157,6 +157,7 @@ static bool mkii_live_inputs;
 module_param(mkii_live_inputs, bool, 0444);
 MODULE_INFO(mkii_live_inputs, "1");
 MODULE_INFO(mkii_input_controls, "1");
+MODULE_INFO(mkii_input_chains, "1");
 MODULE_PARM_DESC(mkii_live_inputs,
 		 "Twin MkII DUO: pinned physical input effects with four live lanes and direct monitoring (default off)");
 

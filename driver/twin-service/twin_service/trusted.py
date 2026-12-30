@@ -155,7 +155,8 @@ def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_
              "four-lane inserts require a driver with mkii_bx20st=1")
     if live_inputs:
         need(live_direct and live_lanes == 4 and "mkii_live_inputs" in names
-             and info("mkii_live_inputs") == "1" and info("mkii_input_controls") == "1",
+             and info("mkii_live_inputs") == "1" and info("mkii_input_controls") == "1"
+             and info("mkii_input_chains") == "1",
              "unsupported live input insert driver")
     if "eqpst" in paired:
         need(info("mkii_eqpst") == "1", "eqpst requires a driver with mkii_eqpst=1")
