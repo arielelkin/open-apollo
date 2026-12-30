@@ -239,6 +239,15 @@ class TestOwner(unittest.TestCase):
         self.backend.removed.assert_called_once_with(wait=True)
         self.assertTrue(self.device.detached)
 
+    def test_insert_arrows_only_dispatch_for_the_displayed_revision(self):
+        window = console.Window(Mock(stdin=io.BytesIO()))
+        window.show("absent", daw="gray")
+        window.buffer = b"desktop-1 insert-next\ndesktop-1 insert-next\ndesktop-2 insert-prev\n"
+        self.assertEqual(window.read(), "insert-next")
+        window.show("absent", daw="silver")
+        self.assertIsNone(window.read())
+        self.assertEqual(window.read(), "insert-prev")
+
     def test_stop_survives_volume_updates_but_not_reconnection(self):
         window = console.Window(Mock(stdin=io.BytesIO()))
         window.show("starting")

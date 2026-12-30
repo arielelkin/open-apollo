@@ -220,8 +220,16 @@ elapsed_hrtimer_play {self.generation}
         self.assertEqual(env["OA_DESKTOP_RUNTIME"], str(self.root.parent))
         expected = (int(env["OA_DESKTOP_FD"]),)
         if self.backend.insert:
-            self.assertEqual(env["OPEN_APOLLO_1176_SESSION"], self.backend.insert)
-            expected += (int(env["OA_1176_CONTROL"]),)
+            key = self.backend.insert_key
+            self.assertEqual(env[f"OPEN_APOLLO_{key.upper()}_SESSION"], self.backend.insert)
+            if key == "1176":
+                self.assertNotIn("OA_INSERT_KEY", env)
+                expected += (int(env["OA_1176_CONTROL"]),)
+            else:
+                self.assertNotIn("OPEN_APOLLO_1176_SESSION", env)
+                self.assertNotIn("OA_1176_CONTROL", env)
+                self.assertEqual(env["OA_INSERT_KEY"], key)
+                expected += (int(env["OA_INSERT_CONTROL"]),)
             sock = socket.socket(fileno=os.dup(expected[1]))
             self.addCleanup(sock.close)
             sock.sendall(b"owned")
@@ -390,6 +398,81 @@ elapsed_hrtimer_play {self.generation}
         patcher.start()
         self.addCleanup(patcher.stop)
         self.assertTrue(twin.legacy1176())
+
+    def provision_classic(self):
+        self.enable_insert()
+        self.replace(twin, "ROOT", self.root)
+        store = self.root / "vst3"
+        store.mkdir()
+        (store / "directory").write_text(str(store))
+        self.replace(panel_audio, "INSERT_BRIDGE", self.root / "oa-1176-desktop")
+        for key in ("1176", "gray"):
+            name = "OpenApollo" + key.upper()
+            bundle = store / (name + ".vst3") / "Contents"
+            (bundle / "Resources").mkdir(parents=True)
+            (bundle / "x86_64-linux").mkdir()
+            (bundle / ".installed-by-uaconsole").touch()
+            (bundle / "Resources/moduleinfo.json").touch()
+            (bundle / "Resources/VST3-SDK-LICENSE.txt").touch()
+            (bundle / "x86_64-linux" / (name + ".so")).touch()
+        helper = panel_audio.insert_bridge("gray")
+        helper.touch(mode=0o700)
+        self.assertEqual(twin.insert_options(), ("1176", ["off", "1176"]))
+        (twin.profile.ROOT / "desktop-gray").touch()
+        self.assertEqual(twin.insert_options(), ("1176", ["off", "1176", "gray"]))
+
+    def test_choose_only_installed_profiles_before_cold_launch(self):
+        self.provision_classic()
+        window = Mock()
+        window.read.side_effect = ["insert-prev", "insert-prev", "legacy1176"]
+        twin.choose_insert(window)
+        self.assertEqual(twin.insert_options()[0], "off")
+        twin.choose_insert(window)
+        twin.choose_insert(window)
+        window.show.assert_called_with("absent", daw="gray", unavailable=False)
+        self.assertEqual(twin.insert_options()[0], "gray")
+        with self.session() as audio:
+            self.assertEqual(self.commands[0], "prepare-gray")
+            self.assertTrue((self.root / "gray.active").is_file())
+            self.assertFalse((self.root / "1176.active").exists())
+            self.assertEqual(audio.daw_status, dict(daw="gray", active=True, unavailable=False))
+            with patch.object(audio, "publication", None):
+                self.assertFalse(audio.daw_status["active"])
+            self.advance(.1)
+            audio.clear_sends()
+        self.assertFalse((self.root / "gray.active").exists())
+
+    def test_missing_selected_insert_stays_unavailable_instead_of_switching_to_ln(self):
+        self.provision_classic()
+        twin.save_insert("gray")
+        for path in (twin.profile.ROOT / "desktop-gray", panel_audio.insert_bridge("gray"),
+                     self.root / "vst3/OpenApolloGRAY.vst3/Contents/x86_64-linux/OpenApolloGRAY.so"):
+            with self.subTest(path=path):
+                path.unlink()
+                self.assertEqual(twin.insert_options(), ("gray", ["off", "1176"]))
+                path.touch(mode=0o700)
+        panel_audio.insert_bridge("gray").unlink()
+        window = Mock()
+        twin.choose_insert(window)
+        window.show.assert_called_once_with("absent", daw="gray", unavailable=True)
+        with self.session() as audio:
+            self.assertEqual(self.commands[0], "prepare")
+            self.assertEqual(audio.daw_status, dict(daw="gray", active=False, unavailable=True))
+
+    def test_named_owner_uses_only_its_session(self):
+        session = panel_audio.Supervisor(self.root, Mock(), unity=True, desktop=Mock())
+        session.launch = Mock()
+        name = "insert-" + "0" * 24
+        owner, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with owner, peer:
+            session.start_pcm("test", Mock(), Mock(), insert=(7, peer, name, "gray"))
+            self.addCleanup(session.insert_status.close)
+            launch = session.launch.call_args
+            self.assertEqual(launch.args[0].name, "oa-gray-desktop")
+            self.assertEqual(launch.kwargs["env"]["OPEN_APOLLO_GRAY_SESSION"], name)
+            self.assertNotIn("OPEN_APOLLO_1176_SESSION", launch.kwargs["env"])
+        with self.assertRaises(ValueError):
+            panel_audio.insert_bridge("../unknown")
 
     def test_installed_insert_defaults_on_without_overriding_tracking_choice(self):
         self.enable_insert()

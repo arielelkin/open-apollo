@@ -11,7 +11,10 @@
 #   --desktop-audio   open the local audio session from the same Console menu entry
 #                     (Python 3.10+, separate driver service for live audio)
 #   --legacy1176 FILE  install the oa-1176-desktop helper and its matching VST3
-#                     bundle into ~/.vst3 (DIR/.vst3 with --prefix)
+#                     bundle into ~/.vst3 (DIR/.vst3 with --prefix), plus any
+#                     paired builds provisioned by the installed service.
+#                     --prefix reads markers in DIR/usr/lib/open-apollo/twin-service
+#                     for packaging. The running app uses the system service.
 #   --pipewire-prefix DIR  PipeWire client runtime for --desktop-audio (default: /usr)
 #   --pactl FILE      pactl for --desktop-audio (default: pactl on PATH)
 #   --no-build        use the existing release binary and, for desktop audio,
@@ -109,8 +112,16 @@ ICON_DIR="$DATADIR/icons/hicolor/scalable/apps"
 CLI="$BINDIR/oa-daemon-client"
 AUDIO_ROOT="${PREFIX:-$HOME/.local}/lib/open-apollo/console"
 VST3_DIR="${PREFIX:-$HOME}/.vst3"
-VST3_BUNDLE="$VST3_DIR/OpenApollo1176.vst3"
-VST3_SOURCE=""
+SERVICE_ROOT="${PREFIX}/usr/lib/open-apollo/twin-service"
+VST3_KEYS=(1176)
+VST3_INSTALL=()
+if [[ -n "$LEGACY1176" && "$UNINSTALL" == 0 ]]; then
+    keys="$(python3 -I -c 'import json,sys; print(*json.load(open(sys.argv[1])), sep="\n")' "$REPO/vst3/classics.json")"
+    while IFS= read -r key; do
+        [[ "$key" =~ ^[a-z0-9]{1,12}$ ]] || exit 1
+        VST3_KEYS+=("$key")
+    done <<< "$keys"
+fi
 BRIDGE="$REPO/mixer-engine/audio/oa-pw-duplex"
 # shellcheck source=scripts/oa-cli.sh
 . "$REPO/scripts/oa-cli.sh"
@@ -302,22 +313,38 @@ remove_audio() {
     fi
 }
 
+vst3_paths() {
+    local config_dir="${LEGACY1176%/*}"
+    VST3_NAME="OpenApollo${1^^}"
+    VST3_BUNDLE="$VST3_DIR/$VST3_NAME.vst3"
+    VST3_SOURCE="${config_dir%/*/*}/VST3/${config_dir##*/}/$VST3_NAME.vst3"
+    VST3_HELPER="$config_dir/oa-$1-desktop"
+    if [[ "$1" == 1176 ]]; then VST3_HELPER="$LEGACY1176"; fi
+}
+
 managed_vst3() {
     local marker="$VST3_BUNDLE/Contents/.installed-by-uaconsole"
     [[ ! -L "$VST3_BUNDLE" && ! -L "$VST3_BUNDLE/Contents" && -f "$marker" && ! -L "$marker" ]]
 }
 
-remove_vst3() {
-    if managed_vst3; then
-        rm -rf -- "$VST3_BUNDLE"
-        ok "Removed $VST3_BUNDLE"
-    fi
+remove_unused_vst3() {
+    # Uninstall also works after a title has left the build catalog.
+    local key VST3_BUNDLE
+    for VST3_BUNDLE in "$VST3_DIR"/OpenApollo*.vst3; do
+        key="${VST3_BUNDLE##*/OpenApollo}"
+        key="${key%.vst3}"
+        [[ "$key" =~ ^[A-Z0-9]{1,12}$ ]] || continue
+        [[ " ${VST3_INSTALL[*]} " != *" ${key,,} "* ]] || continue
+        if managed_vst3; then
+            rm -rf -- "$VST3_BUNDLE"
+            ok "Removed $VST3_BUNDLE"
+        fi
+    done
 }
 
 find_vst3() {
-    local config_dir="${LEGACY1176%/*}" module
-    VST3_SOURCE="${config_dir%/*/*}/VST3/${config_dir##*/}/OpenApollo1176.vst3"
-    for module in "$VST3_SOURCE"/Contents/*-linux/OpenApollo1176.so; do
+    local module
+    for module in "$VST3_SOURCE"/Contents/*-linux/"$VST3_NAME.so"; do
         if [[ ! -L "$VST3_SOURCE/Contents" && -f "$module" &&
               ! -e "$VST3_SOURCE/Contents/.installed-by-uaconsole" &&
               ! -L "$VST3_SOURCE/Contents/.installed-by-uaconsole" &&
@@ -326,7 +353,7 @@ find_vst3() {
             return 0
         fi
     done
-    fail "No complete OpenApollo1176 VST3 bundle at $VST3_SOURCE. Build OpenApollo1176 in the same build configuration as oa-1176-desktop."
+    fail "No complete $VST3_NAME VST3 bundle at $VST3_SOURCE. Build $VST3_NAME in the same build configuration as $VST3_HELPER."
     return 1
 }
 
@@ -348,43 +375,70 @@ check_vst3_destination() {
     fi
 }
 
-finish_vst3_stage() {
-    local stage="$1"
-    if [[ -d "$stage/new" && -d "$stage/previous" ]]; then
-        mv -nT -- "$stage/previous" "$VST3_BUNDLE" || true
-        if [[ -d "$stage/previous" ]]; then
-            warn "The previous bundle is at $stage/previous"
-            return
+# The helper tree and VST3 directory can be on different filesystems.
+# Stage siblings of each destination, retaining the old copies until
+# every rename succeeds. An identical manual bundle stays in place.
+finish_audio_install() {
+    local i folder dest
+    for ((i=${#folders[@]}-1; i>=0; i--)); do
+        folder="${folders[i]}"
+        dest="${destinations[i]}"
+        if (( ! committed )); then
+            if (( i < published )); then
+                if [[ -f "$folder/adopt" ]]; then
+                    rm -- "$dest/Contents/.installed-by-uaconsole" || warn "Could not undo adoption of $dest"
+                else
+                    mv -T -- "$dest" "$folder/new" || warn "Could not withdraw $dest"
+                fi
+            fi
+            if [[ -d "$folder/previous" ]]; then
+                mv -nT -- "$folder/previous" "$dest" || true
+                if [[ -d "$folder/previous" ]]; then
+                    warn "The previous installation is at $folder/previous"
+                    continue
+                fi
+            fi
         fi
-    fi
-    rm -rf -- "$stage"
+        rm -rf -- "$folder" || warn "Could not remove staging directory $folder"
+    done
 }
 
-install_vst3() (
-    if [[ -d "$VST3_BUNDLE" ]] && ! managed_vst3; then
-        # Adopt a manually installed copy only after comparing the complete bundle.
-        check_vst3_destination
-        : > "$VST3_BUNDLE/Contents/.installed-by-uaconsole"
-    else
-        local stage
-        stage="$(mktemp -d "$VST3_DIR/.openapollo-1176.XXXXXX")"
-        trap 'finish_vst3_stage "$stage"' EXIT
-        cp -a -- "$VST3_SOURCE/." "$stage/new"
-        : > "$stage/new/Contents/.installed-by-uaconsole"
-        if managed_vst3; then mv -T -- "$VST3_BUNDLE" "$stage/previous"; fi
-        if ! mv -nT -- "$stage/new" "$VST3_BUNDLE" || [[ -d "$stage/new" ]]; then
-            fail "Could not install $VST3_BUNDLE"
-            exit 1
+publish_audio_install() {
+    local i folder dest
+    for i in "${!folders[@]}"; do
+        folder="${folders[i]}"
+        dest="${destinations[i]}"
+        if [[ -f "$folder/adopt" ]]; then
+            vst3_paths "${VST3_INSTALL[i]}"
+            check_vst3_destination
+            (set -C; : > "$dest/Contents/.installed-by-uaconsole")
+        else
+            # Recheck after the potentially slow copies. A user may have
+            # installed a different bundle in the meantime.
+            if [[ -d "$dest" ]]; then
+                if [[ "$dest" == "$AUDIO_ROOT" ]]; then
+                    managed_audio || { fail "Keeping existing $dest"; exit 1; }
+                else
+                    VST3_BUNDLE="$dest" managed_vst3 || { fail "Keeping existing $dest"; exit 1; }
+                fi
+                mv -T -- "$dest" "$folder/previous"
+            fi
+            if ! mv -nT -- "$folder/new" "$dest" || [[ -d "$folder/new" ]]; then
+                fail "Could not install $dest"
+                exit 1
+            fi
         fi
-    fi
-    ok "$VST3_BUNDLE"
-)
+        published=$((i + 1))
+    done
+    committed=1
+    for dest in "${destinations[@]}"; do ok "$dest"; done
+}
 
 do_uninstall() {
     header "Removing uaconsole"
     lock_audio
     lock_vst3
-    remove_vst3
+    remove_unused_vst3
     remove_audio
     if oa_managed_cli "$CLI"; then
         rm -f -- "$CLI"
@@ -477,10 +531,27 @@ install_audio() (
         fail "Keeping existing $AUDIO_ROOT. Move it aside to install desktop audio."
         exit 1
     fi
-    local stage
+    local folder stage key committed=0 published=0
+    local -a folders=() destinations=()
+    trap finish_audio_install EXIT
+    for key in "${VST3_INSTALL[@]}"; do
+        vst3_paths "$key"
+        folder="$(mktemp -d "$VST3_DIR/.openapollo-${VST3_NAME#OpenApollo}.XXXXXX")"
+        folders+=("$folder")
+        destinations+=("$VST3_BUNDLE")
+        if [[ -d "$VST3_BUNDLE" ]] && ! managed_vst3; then
+            check_vst3_destination
+            : > "$folder/adopt"
+        else
+            cp -a -- "$VST3_SOURCE/." "$folder/new"
+            : > "$folder/new/Contents/.installed-by-uaconsole"
+        fi
+    done
     mkdir -p -- "${AUDIO_ROOT%/*}"
-    stage="$(mktemp -d "${AUDIO_ROOT%/*}/.console.XXXXXX")"
-    trap 'rm -rf -- "$stage"' EXIT
+    folder="$(mktemp -d "${AUDIO_ROOT%/*}/.console.XXXXXX")"
+    folders+=("$folder")
+    destinations+=("$AUDIO_ROOT")
+    stage="$folder/new"
     cd -- "$REPO"
     install -Dm644 -t "$stage/tools" \
         tools/{oa_console,oa_console_twin,oa_desktop,oa_twin_mkii,oa-daemon-client}.py \
@@ -499,20 +570,20 @@ install_audio() (
         mixer-engine/{pipewire_dump,pipewire_state,protocol,session_dirty,session_xml,state_tree}.py \
         mixer-engine/{ua_catalogue,ua_mixer_daemon,ubjson_codec,wire_command_framer}.py
     install -Dm755 -- "$BRIDGE" "$stage/mixer-engine/audio/oa-pw-duplex"
+    install -Dm644 -- vst3/classics.json "$stage/vst3/classics.json"
+    printf %s "$VST3_DIR" > "$stage/vst3/directory"
     if [[ -n "$LEGACY1176" ]]; then
         install -Dm644 -- mixer-engine/vst3_1176.py "$stage/mixer-engine/vst3_1176.py"
-        install -Dm755 -- "$LEGACY1176" "$stage/mixer-engine/audio/oa-1176-desktop"
+        for key in "${VST3_INSTALL[@]}"; do
+            vst3_paths "$key"
+            install -Dm755 -- "$VST3_HELPER" "$stage/mixer-engine/audio/oa-$key-desktop"
+        done
     fi
     if command -v strip >/dev/null 2>&1; then
         strip --strip-debug -- "$stage/mixer-engine/audio/oa-pw-duplex" 2>/dev/null || true
     fi
     : > "$stage/.installed-by-uaconsole"
-    # Finish preparing the bridge and bundle before replacing the current
-    # helper. A failed VST3 copy must leave ordinary stereo selected.
-    if [[ -n "$LEGACY1176" ]]; then install_vst3; fi
-    remove_audio
-    mv -T -- "$stage" "$AUDIO_ROOT"
-    ok "$AUDIO_ROOT"
+    publish_audio_install
 )
 
 install_files() {
@@ -527,11 +598,31 @@ install_files() {
     header "Installing"
     lock_audio
     if [[ -n "$LEGACY1176" ]]; then
-        find_vst3
+        local key
+        for key in "${VST3_KEYS[@]}"; do
+            vst3_paths "$key"
+            if [[ "$key" != 1176 ]]; then
+                if [[ ! -f "$SERVICE_ROOT/desktop-$key" ]]; then
+                    if [[ -d "$VST3_SOURCE" ]]; then
+                        info "Skipping $VST3_NAME. No service marker at $SERVICE_ROOT/desktop-$key."
+                    fi
+                    continue
+                fi
+                if [[ ! -x "$VST3_HELPER" || ! -f "$VST3_HELPER" || ! -d "$VST3_SOURCE" ]]; then
+                    warn "Skipping $VST3_NAME. Build its matching helper and VST3 together."
+                    continue
+                fi
+            fi
+            find_vst3
+            VST3_INSTALL+=("$key")
+        done
         mkdir -p -- "$VST3_DIR"
     fi
     lock_vst3
-    if [[ -n "$LEGACY1176" ]]; then check_vst3_destination; fi
+    for key in "${VST3_INSTALL[@]}"; do
+        vst3_paths "$key"
+        check_vst3_destination
+    done
     local exec_value icon_value line
     if [[ "$DESKTOP_AUDIO" == 1 ]]; then
         if ! exec_value="$(audio_exec)"; then
@@ -572,7 +663,7 @@ install_files() {
     chmod 644 -- "$APPS_DIR/uaconsole.desktop.tmp"
     mv -- "$APPS_DIR/uaconsole.desktop.tmp" "$APPS_DIR/uaconsole.desktop"
     if [[ "$DESKTOP_AUDIO" == 0 ]]; then remove_audio; fi
-    if [[ -z "$LEGACY1176" ]]; then remove_vst3; fi
+    remove_unused_vst3
     ok "$APPS_DIR/uaconsole.desktop"
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q "$APPS_DIR" 2>/dev/null || true

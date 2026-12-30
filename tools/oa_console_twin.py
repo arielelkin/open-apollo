@@ -26,7 +26,7 @@ from twin_service import profile, validation
 from twin_service.profile import absent, arrival, need
 from twin_service.trusted import trusted
 from panel_audio import (BRIDGE, INSERT_BRIDGE, SYSTEM_PATH, Transport, graph_environment, require_runtime,
-                         require_desktop_runtime)
+                         require_desktop_runtime, classic_keys, insert_bridge)
 from panel_control import LINE_PERMISSION, ROUTES
 from panel_readback import ASOUND, SOUND, decode
 
@@ -55,32 +55,88 @@ def check_tools():
         need(shutil.which(name, path=SYSTEM_PATH), f"missing {name}")
 
 
-def legacy1176(enable=None):
-    """Use the installed DAW profile unless the owner chose ordinary tracking."""
+def preference():
     config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    file = config / "open-apollo" / "desktop-1176"
-    capable = ((profile.ROOT / "desktop-1176").is_file() and os.access(INSERT_BRIDGE, os.X_OK)
-               and (ENGINE / "vst3_1176.py").is_file())
-    if not capable:
+    return config / "open-apollo" / "desktop-1176"
+
+
+def save_insert(key):
+    file = preference()
+    file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=file.parent, delete=False) as pending:
+        pending.write((("on" if key == "1176" else key) + "\n").encode("ascii"))
+    os.replace(pending.name, file)
+
+
+def installed_bundle(key):
+    # The installer records its DAW directory, including custom prefixes.
+    directory = ROOT / "vst3" / "directory"
+    if not directory.is_file():
+        return key == "1176"  # Earlier installations.
+    base = Path(os.fsdecode(directory.read_bytes()))
+    name = "OpenApollo" + key.upper()
+    contents = base / (name + ".vst3") / "Contents"
+    return (base.is_absolute() and (contents / ".installed-by-uaconsole").is_file()
+            and (contents / "Resources/moduleinfo.json").is_file()
+            and (contents / "Resources/VST3-SDK-LICENSE.txt").is_file()
+            and any(p.is_file() for p in contents.glob(f"*-linux/{name}.so")))
+
+
+def insert_options():
+    """Only matched installations are selectable. Never replace a missing title."""
+    keys = ("1176", *classic_keys())
+    options = ["off"]
+    if (ENGINE / "vst3_1176.py").is_file():
+        for key in keys:
+            if not (profile.ROOT / ("desktop-" + key)).is_file():
+                continue
+            helper = INSERT_BRIDGE if key == "1176" else insert_bridge(key)
+            if helper.is_file() and os.access(helper, os.X_OK) and installed_bundle(key):
+                options.append(key)
+    try:
+        raw = preference().read_bytes()
+    except FileNotFoundError:
+        selected = "1176" if "1176" in options else "off"
+    else:
+        selected = "1176" if raw == b"on\n" else next(
+            (key for key in keys[1:] if raw == (key + "\n").encode()), "off")
+    return selected, options
+
+
+def legacy1176(enable=None):
+    """Compatibility for the original two-position preference."""
+    selected, options = insert_options()
+    if "1176" not in options:
         return None
     if enable is not None:
-        file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=file.parent, delete=False) as pending:
-            pending.write(b"on\n" if enable else b"off\n")
-        os.replace(pending.name, file)
-    try:
-        return file.read_bytes() == b"on\n"
-    except FileNotFoundError:
-        # Both packages opt into this capability at install time. The
-        # service still requires fresh board authorization on each load.
-        return True
+        save_insert("1176" if enable else "off")
+        return enable
+    return selected == "1176"
+
+
+def choose_insert(window):
+    selected, options = insert_options()
+    if options == ["off", "1176"] and selected in options:
+        window.show("absent", legacy1176=selected == "1176")
+        if window.read(.5) == "legacy1176":
+            save_insert("off" if selected == "1176" else "1176")
+    elif len(options) > 1 or selected not in options:
+        window.show("absent", daw=selected, unavailable=selected not in options)
+        action = window.read(.5)
+        if action in ("insert-prev", "insert-next"):
+            step = 1 if action == "insert-next" else -1
+            index = (options.index(selected) + step) % len(options) if selected in options else 0
+            save_insert(options[index])
+    else:
+        window.show("absent")
+        window.read(.5)
 
 
 def receive_control(peer):
     marker, fds, flags, _ = socket.recv_fds(peer, 1, 1)
     try:
         need(marker == b"+" and len(fds) == 1 and not (flags & socket.MSG_CTRUNC),
-             "missing 1176 control connection")
+             "missing DAW insert control connection")
         control = socket.socket(fileno=fds[0])
         fds.clear()
         control.set_inheritable(False)
@@ -126,7 +182,7 @@ def connection(cancelled):
 
                 def request(op):
                     nonlocal insert
-                    if op == "prepare-1176":
+                    if op.startswith("prepare-"):
                         insert = True
                     control = None
                     line = op.encode("ascii") + b"\n"
@@ -180,6 +236,7 @@ class Twin:
         self.changing = None
         self.checked = None
         self.insert = None
+        self.insert_key = "off"
         self.publication = None
 
     @property
@@ -187,6 +244,15 @@ class Twin:
         # A stopped insert and an ordinary stereo session look identical
         # at the PCM level. Only report an outage when the user opted in.
         return None if self.insert is None else self.publication is not None
+
+    @property
+    def daw_status(self):
+        if self.insert_key == "off":
+            return {}
+        if self.insert_key == "1176" and self.insert:
+            return {"legacy1176": self.legacy1176_active}
+        return {"daw": self.insert_key, "active": self.publication is not None,
+                "unavailable": self.insert is None}
 
     def present(self):
         try:
@@ -282,11 +348,12 @@ class Twin:
                 return
             # Only a paired, explicitly provisioned service and app advertise
             # this optional profile. The ordinary audio install is unchanged.
-            if legacy1176():
-                locator = runtime / "1176.active"
-                need(not os.path.lexists(locator), f"existing 1176 locator at {locator}")
+            self.insert_key, options = insert_options()
+            if self.insert_key != "off" and self.insert_key in options:
+                locator = runtime / f"{self.insert_key}.active"
+                need(not os.path.lexists(locator), f"existing {self.insert_key} locator at {locator}")
                 self.insert = "insert-" + secrets.token_hex(12)
-            self.request("prepare-1176" if self.insert else "prepare")
+            self.request(f"prepare-{self.insert_key}" if self.insert else "prepare")
             if cancelled():
                 yield None
                 return
@@ -348,8 +415,11 @@ class Twin:
                         env.update(OA_DESKTOP_FD=str(peer.fileno()), OA_DESKTOP_RUNTIME=str(runtime.parent))
                         inherited = (peer.fileno(),)
                         if self.insert:
-                            env.update(OA_1176_CONTROL=str(control.fileno()),
-                                       OPEN_APOLLO_1176_SESSION=self.insert)
+                            if self.insert_key == "1176":
+                                env["OA_1176_CONTROL"] = str(control.fileno())
+                            else:
+                                env.update(OA_INSERT_KEY=self.insert_key, OA_INSERT_CONTROL=str(control.fileno()))
+                            env[f"OPEN_APOLLO_{self.insert_key.upper()}_SESSION"] = self.insert
                             inherited += (control.fileno(),)
                         self.daemon = sp.Popen([
                             "setpriv", "--pdeathsig=TERM", "--no-new-privs", "--", sys.executable, "-Bu", DAEMON,
@@ -377,7 +447,8 @@ class Twin:
                     self.request("activate")
                     try:
                         with ExitStack() as publication:
-                            publication.enter_context(published_session(runtime.parent, self.insert, os.geteuid()))
+                            publication.enter_context(published_session(
+                                runtime.parent, self.insert, os.geteuid(), key=self.insert_key))
                             self.publication = publication
                             yield
                     finally:
@@ -409,12 +480,12 @@ class Twin:
         for side, arg in (("c", b"--desktop-capture"), ("p", b"--desktop-playback")):
             text = (self.proc / f"pcm0{side}/sub0/status").read_text()
             pid, = re.findall(r"^owner_pid\s*:\s*([1-9][0-9]*)$", text, re.M)
-            process, args = worker(pid, INSERT_BRIDGE if self.insert else BRIDGE)
+            process, args = worker(pid, insert_bridge(self.insert_key) if self.insert else BRIDGE)
             need(re.search(r"^state:\s+RUNNING$", text, re.M), "PCM not running")
             if self.insert:
                 need(len(args) == 4 and args[0] == self.card.encode() and args[-1] == b""
                      and args[1] != args[2] and all(x.isdigit() and int(x) >= 3 for x in args[1:3])
-                     and (not owners or owners[0] == process), "unexpected 1176 PCM owner")
+                     and (not owners or owners[0] == process), "unexpected DAW insert PCM owner")
             else:
                 need(args == [arg, b""], "unexpected PCM worker")
             owners.append(process)

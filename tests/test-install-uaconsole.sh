@@ -65,7 +65,7 @@ run --prefix "$prefix" --uninstall
 
 # Stand in for a checkout with a prebuilt bridge, even on a clean CI runner.
 mkdir -p fixture/{scripts,mixer-engine/audio}
-ln -s "$repo"/{console-rs,tools,driver,devices} fixture/
+ln -s "$repo"/{console-rs,tools,driver,devices,vst3} fixture/
 ln -s "$repo"/scripts/{install-uaconsole,oa-log,oa-cli}.sh fixture/scripts/
 ln -s "$repo"/mixer-engine/{*.py,device_maps} fixture/mixer-engine/
 touch fixture/mixer-engine/local_only.py
@@ -243,6 +243,86 @@ if (( EUID != 0 )); then
     run --uninstall
     [[ ! -e home/.vst3/OpenApollo1176.vst3 ]]
 fi
+
+# Candidate builds alone never opt in. A staged service marker selects
+# its matching helper and bundle only, preserving unmanaged user files.
+marker="$prefix/usr/lib/open-apollo/twin-service/desktop-gray"
+extra="$vst3_dir/OpenApolloGRAY.vst3"
+extra_helper="$audio/mixer-engine/audio/oa-gray-desktop"
+extra_source="${source_bundle%/*}/OpenApolloGRAY.vst3"
+mkdir -p "${marker%/*}"
+cp -a -- "$source_bundle" "$extra_source"
+mv "$extra_source/Contents/x86_64-linux/"{OpenApollo1176,OpenApolloGRAY}.so
+cp "$helper" "${helper%/*}/oa-gray-desktop"
+run --prefix "$prefix" "${legacy[@]}"
+[[ ! -e "$extra" && ! -e "$extra_helper" ]]
+grep -Fq "No service marker at $marker" log
+touch "$marker"
+mkdir "$extra"
+touch "$extra/personal"
+if run --prefix "$prefix" "${legacy[@]}" 2>error; then exit 1; fi
+grep -Fq "Keeping existing $extra" error
+[[ -e "$extra/personal" && ! -e "$extra_helper" ]]
+rm -r -- "$extra"
+run --prefix "$prefix" "${legacy[@]}"
+[[ -x "$extra_helper" && -f "$audio/vst3/classics.json" && -f "$vst3/Contents/.installed-by-uaconsole" ]]
+diff -qr --exclude=.installed-by-uaconsole -- "$extra_source" "$extra"
+env -i HOME="$tmp/home" PATH="$tmp/bin" python3 -BEs - "$audio" "$prefix" <<'CHECK'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1] + "/tools")
+import oa_console_twin as twin
+twin.profile.ROOT = Path(sys.argv[2]) / "usr/lib/open-apollo/twin-service"
+assert twin.insert_options() == ("off", ["off", "gray"])
+twin.save_insert("gray")
+assert twin.insert_options() == ("gray", ["off", "gray"])
+assert twin.insert_bridge("gray").name == "oa-gray-desktop"
+CHECK
+# A failed second copy, second rename or final helper swap must leave
+# both old modules and their matching audio tree intact.
+old=("$vst3" "$extra" "$companion" "$extra_helper")
+before="$(stat -c '%i %s' "${old[@]}")"
+printf 'new release\n' > "$module"
+printf 'new classic\n' > "$extra_source/Contents/x86_64-linux/OpenApolloGRAY.so"
+mv bin/cp bin/real-cp
+for step in copy classic helper; do
+    cmd=mv
+    case "$step" in
+        copy) cmd=cp; pattern='*/OpenApolloGRAY.vst3/.' ;;
+        classic) pattern='*/.openapollo-GRAY.*/new' ;;
+        helper) pattern='*/.console.*/new' ;;
+    esac
+    cat > bin/fail-step <<SH
+#!/bin/sh
+for arg do
+    case "\$arg" in
+        $pattern) echo "failure at $step" >&2; exit 1 ;;
+    esac
+done
+exec "\${0%/*}/real-$cmd" "\$@"
+SH
+    chmod +x bin/fail-step
+    ln -sf fail-step "bin/$cmd"
+    if run --prefix "$prefix" "${legacy[@]}" 2>error; then exit 1; fi
+    grep -Fq "failure at $step" error
+    ln -sf "real-$cmd" "bin/$cmd"
+    [[ "$(stat -c '%i %s' "${old[@]}")" == "$before" ]]
+    [[ -z "$(find "$vst3_dir" -maxdepth 1 -name '.openapollo-*' -print)" ]]
+done
+run --prefix "$prefix" "${legacy[@]}"
+diff -qr --exclude=.installed-by-uaconsole -- "$source_bundle" "$vst3"
+diff -qr --exclude=.installed-by-uaconsole -- "$extra_source" "$extra"
+rm "$marker"
+run --prefix "$prefix" "${legacy[@]}"
+[[ ! -e "$extra" && ! -e "$extra_helper" && -x "$companion" ]]
+touch "$marker"
+run --prefix "$prefix" "${legacy[@]}"
+retired="$vst3_dir/OpenApolloRETIRED.vst3"
+mkdir -p "$retired/Contents"
+touch "$retired/Contents/.installed-by-uaconsole"
+run --prefix "$prefix" --uninstall
+[[ ! -e "$retired" ]]
+[[ ! -e "$extra" && ! -e "$extra_helper" && -e "$marker" && -e "$vst3_dir/Unrelated.vst3/personal" ]]
 
 # A reinstall without options restores the ordinary menu entry. Only the
 # installer-owned runtime is removed, even in a shared prefix.

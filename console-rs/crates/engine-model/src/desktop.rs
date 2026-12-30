@@ -122,6 +122,26 @@ impl Desktop {
         self.status["legacy1176"].as_bool()
     }
 
+    /// Only known keys get a label. The parent cannot supply display text.
+    pub fn daw_title(&self) -> Option<&'static str> {
+        static CLASSICS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+            serde_json::from_str(include_str!("../../../../vst3/classics.json")).unwrap()
+        });
+        match self.status["daw"].as_str()? {
+            "off" if self.phase() == "absent" => Some("Tracking only"),
+            "1176" => Some("1176LN Legacy"),
+            key => CLASSICS.get(key)?["title"].as_str()?.strip_prefix("UAD "),
+        }
+    }
+
+    pub fn daw_unavailable(&self) -> bool {
+        self.status["unavailable"].as_bool() == Some(true)
+    }
+
+    pub fn daw_active(&self) -> bool {
+        self.phase() == "ready" && !self.daw_unavailable() && self.status["active"].as_bool() == Some(true)
+    }
+
     pub fn recording(&self) -> bool {
         self.status["record"].as_bool().unwrap_or(false)
     }
@@ -162,6 +182,8 @@ impl Desktop {
 
     pub fn request(&self, action: &str) {
         if matches!(action, "stop" | "off" | "down" | "up" | "mute" | "unmute")
+            || (matches!(action, "insert-prev" | "insert-next") && self.phase() == "absent"
+                && self.daw_title().is_some())
             || (action == "legacy1176" && self.phase() == "absent" && self.legacy_1176().is_some())
         {
             let _ = writeln!(std::io::stdout().lock(), "{} {action}", self.id());
@@ -212,6 +234,26 @@ impl EngineMixer {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn daw_title_follows_the_selected_key_and_explicit_activity() {
+        let (_tx, rx) = mpsc::channel();
+        let mut d = Desktop {
+            rx, status: Value::Null, close_pending: Cell::new(false), session: 0, awaiting_start: false,
+        };
+        d.status = json!({"phase":"absent", "daw":"off"});
+        assert_eq!(d.daw_title(), Some("Tracking only"));
+        d.status = json!({"phase":"ready", "daw":"gray", "active":true});
+        assert_eq!(d.daw_title(), Some("Teletronix LA-2A Gray"));
+        assert!(d.daw_active());
+        d.status["unavailable"] = json!(true);
+        assert!(d.daw_unavailable() && !d.daw_active());
+        d.status = json!({"phase":"ready", "daw":"silver", "active":false});
+        assert_eq!(d.daw_title(), Some("Teletronix LA-2A Silver"));
+        assert!(!d.daw_active());
+        d.status["daw"] = json!("unknown");
+        assert_eq!(d.daw_title(), None);
+    }
 
     #[test]
     fn desktop_reports_each_default_even_if_muted_or_unselected() {

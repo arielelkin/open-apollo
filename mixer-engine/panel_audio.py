@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import ExitStack
 import errno
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,23 @@ SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 BRIDGE = Path(__file__).resolve().parent / "audio" / "oa-pw-duplex"
 INSERT_BRIDGE = BRIDGE.with_name("oa-1176-desktop")
 DESKTOP_FRAMES = 256  # pcm.h, verified against the negotiated ALSA parameters
+
+
+@lru_cache(maxsize=1)
+def classic_keys():
+    path = Path(__file__).resolve().parents[1] / "vst3" / "classics.json"
+    try:
+        catalog = json.loads(path.read_text())
+    except FileNotFoundError:
+        return ()
+    return tuple(key for key in catalog if re.fullmatch("[a-z0-9]{1,12}", key))
+
+
+def insert_bridge(key):
+    if key == "1176":
+        return INSERT_BRIDGE
+    require(key in classic_keys(), "unknown DAW insert")
+    return INSERT_BRIDGE.with_name(f"oa-{key}-desktop")
 
 
 def alsa_config(card_id):
@@ -381,9 +399,9 @@ class Supervisor:
             try:
                 self.insert_status.sendall(b"S")
                 if self.insert_worker.wait(timeout=2) != 0:
-                    insert_error = "1176 audio owner failed"
+                    insert_error = "DAW insert audio owner failed"
             except (OSError, subprocess.TimeoutExpired) as error:
-                insert_error = f"1176 audio owner lost: {error}"
+                insert_error = f"DAW insert audio owner lost: {error}"
             finally:
                 self.insert_status.close()
         # Revoke the bridge first. A blocked PCM must never prevent the
@@ -556,14 +574,14 @@ class Supervisor:
             env["ALSA_PLUGIN_DIR"] = str(plugins)
         self.players = {}
         if insert is not None:
-            card, control, name = insert
+            card, control, name, key = insert
             require(self.desktop and self.playback_args and plugins is None, "invalid insert owner")
             status, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-            env["OPEN_APOLLO_1176_SESSION"] = name
+            env[f"OPEN_APOLLO_{key.upper()}_SESSION"] = name
             try:
                 with worker, control:
                     fds = (control.fileno(), worker.fileno())
-                    self.insert_worker = self.launch(INSERT_BRIDGE, str(card), *map(str, fds),
+                    self.insert_worker = self.launch(insert_bridge(key), str(card), *map(str, fds),
                                                      env=env, stdin=reader, stdout=writer, pass_fds=fds)
             except BaseException:
                 status.close()
@@ -612,7 +630,7 @@ async def serve(folder, config, check, announce, *, card=None, plugins=None, pip
         await supervisor.wait(lambda: supervisor.periods * period >= 24 * 2048, "duplex startup", timeout=4)
         if insert is not None:
             require(supervisor.insert_status.recv(2, socket.MSG_DONTWAIT) == b"R",
-                    "1176 calibration incomplete")
+                    "DAW insert calibration incomplete")
         if card is not None:
             require_running(card, supervisor.players, period)
             transport.advance()
@@ -665,16 +683,23 @@ def desktop_connection(runtime, lease):
 
 def insert_connection(card, lease):
     """Receive a bounded parameter channel, never a hardware fd."""
-    fd = int(os.environ["OA_1176_CONTROL"])
-    require(fd >= 3, "missing 1176 control connection")
+    if "OA_1176_CONTROL" in os.environ:
+        require("OA_INSERT_KEY" not in os.environ and "OA_INSERT_CONTROL" not in os.environ,
+                "conflicting DAW insert owners")
+        key, fd = "1176", int(os.environ["OA_1176_CONTROL"])
+    else:
+        key = os.environ.get("OA_INSERT_KEY")
+        require(key in classic_keys(), "unknown DAW insert")
+        fd = int(os.environ.get("OA_INSERT_CONTROL", "-1"))
+    require(fd >= 3, "missing DAW insert control connection")
     control = lease.enter_context(socket.socket(fileno=fd))
     require(control.family == socket.AF_UNIX and control.type == socket.SOCK_SEQPACKET,
-            "invalid 1176 control socket")
+            "invalid DAW insert control socket")
     _, uid, _ = struct.unpack("3i", control.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-    require(uid == 0, "unexpected 1176 service")
-    name = os.environ.get("OPEN_APOLLO_1176_SESSION", "")
-    require(re.fullmatch(r"insert-[0-9a-f]{24}", name), "invalid 1176 session")
-    return card, control, name
+    require(uid == 0, "unexpected DAW insert service")
+    name = os.environ.get(f"OPEN_APOLLO_{key.upper()}_SESSION", "")
+    require(re.fullmatch(r"insert-[0-9a-f]{24}", name), "invalid DAW insert session")
+    return card, control, name, key
 
 
 async def run(observer, card, pipewire_prefix=None, owner="terminal", monitor_socket=None,
@@ -780,8 +805,8 @@ async def _run(observer, card, pipewire_prefix, owner, controls=None, lease=None
         require(owner == "desktop" and unity, "native audio needs the managed desktop session")
         desktop = desktop_connection(runtime, lease)
     insert = None
-    if "OA_1176_CONTROL" in os.environ:
-        require(desktop is not None, "1176 needs the managed desktop session")
+    if any(name in os.environ for name in ("OA_1176_CONTROL", "OA_INSERT_CONTROL", "OA_INSERT_KEY")):
+        require(desktop is not None, "DAW insert needs the managed desktop session")
         insert = insert_connection(card, lease)
         controls.virtual_insert = True
     observer.audio_guard = guard

@@ -53,6 +53,20 @@ pub fn status(s: &Desktop, live: bool) -> &'static str {
 
 pub fn preference(ui: &mut Ui, s: &Desktop, width: f32, center: f32) {
     if s.phase() != "absent" { return; }
+    if let Some(title) = s.daw_title() {
+        let x = width * 0.5;
+        let y = center + 78.0;
+        let (hint, tint) = if s.daw_unavailable() {
+            ("Unavailable · Tracking only", AMBER)
+        } else {
+            ("DAW insert on next connection", DIM)
+        };
+        label(ui, Rect::new(x - 135.0, y - 10.0, 270.0, 20.0), hint, 13.0, tint, Align::Center);
+        label(ui, Rect::new(x - 135.0, y + 11.0, 270.0, 24.0), title, 16.0, TEXT, Align::Center);
+        button(ui, s, Rect::new(x - 211.0, y - 5.0, 76.0, 36.0), "insert-prev", "Previous");
+        button(ui, s, Rect::new(x + 135.0, y - 5.0, 76.0, 36.0), "insert-next", "Next");
+        return;
+    }
     let Some(enabled) = s.legacy_1176() else { return };
     let r = Rect::new(width * 0.5 - 76.0, center + 76.0, 152.0, 36.0);
     let id = desktop_action(s, "legacy1176");
@@ -72,13 +86,22 @@ pub fn header(ui: &mut Ui, s: &Desktop, controls: Option<&str>) {
         None => state.into(),
     };
     if s.phase() == "ready" {
-        match s.legacy_1176() {
-            Some(true) => summary.push_str("   ·   1176"),
-            Some(false) => {
-                summary.push_str("   ·   1176 stopped");
+        if let Some(title) = s.daw_title() {
+            summary.push_str("   ·   ");
+            summary.push_str(title.strip_prefix("Teletronix ").unwrap_or(title));
+            if !s.daw_active() {
+                summary.push_str(if s.daw_unavailable() { " unavailable" } else { " stopped" });
                 tint = AMBER;
             }
-            None => {}
+        } else {
+            match s.legacy_1176() {
+                Some(true) => summary.push_str("   ·   1176"),
+                Some(false) => {
+                    summary.push_str("   ·   1176 stopped");
+                    tint = AMBER;
+                }
+                None => {}
+            }
         }
     }
     label(ui, Rect::new(73.0, 42.0, 380.0, 21.0), &summary, 14.0, tint, Align::Left);
