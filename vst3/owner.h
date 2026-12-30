@@ -38,7 +38,7 @@ struct Owner {
         if (listener >= 0)
             ::close(listener);
     }
-    void exchange(const Samples& in, Samples& out) {
+    void updateClient() {
         if (client.audio && client.gone())
             drop();
         // A new connection can wait in the listener while the previous
@@ -47,6 +47,12 @@ struct Owner {
             ++connections;
             client.audio->controls.enabled.store(controlled);
         }
+    }
+    void exchange(const Samples& in, Samples& out) {
+        updateClient();
+        cycle(in, out);
+    }
+    void cycle(const Samples& in, Samples& out) {
         if (!client.audio) {
             out.fill(0);
             return;

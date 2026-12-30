@@ -13,7 +13,6 @@ GEOM = (
 )
 BOOT = "Twin MkII boot words before ring setup: 0x00001c03 0x00000003"
 RECEIPT = "DSP 1 teardown consumed: 2 stops, 5 releases since probe"
-INSERT_RECEIPT = "DSP 1 teardown consumed: 0 stops, 3 releases since probe"
 VERIFIED = "MkII idle clock verified at 48000 Hz"
 
 
@@ -31,6 +30,15 @@ NATIVE = Clock(RATE)
 COLD = Clock(44100)
 
 
+class Charge(NamedTuple):
+    """Extra DSP 1 work, including the final release, from the pinned recipe."""
+    render_id: int
+    modules: int
+    fills: int
+    transactions: int
+    writes: int
+
+
 class Insert(NamedTuple):
     """Completed operations of the single licensed Virtual 1 instance."""
     queries: int = 0
@@ -38,6 +46,15 @@ class Insert(NamedTuple):
     bound: bool = False
     edits: int = 0
     polls: int = 0
+    charge: Charge | None = None
+
+    def usage(self):
+        if self.charge is not None:
+            return self.charge
+        # Fixed 1176LN startup and DESTROY. Binding reads 13 regions.
+        # A change reads these regions before and after the batch.
+        return Charge(2054, 3, 12, 93 + 13 * self.bound + 27 * self.edits + self.polls,
+                      78 + 32 * self.edits)
 
     def sent(self, dsp, live, stopped):
         if not dsp:
@@ -47,19 +64,24 @@ class Insert(NamedTuple):
         # Five shared modules, two analog strips, one Virtual strip.
         tx, uploads, fills, specs, writes, releases = 8, 5, 26, 3, 6, 0
         if self.inserts:
-            # The fixed startup and DESTROY add 93 transactions. The live
-            # bind reads 13 regions. A change reads, writes once, then reads
-            # back the same regions. Meter samples are single reads.
-            tx += 93 + 13 * self.bound + 27 * self.edits + self.polls
-            uploads, fills, specs, releases = 8, 38, 4, 3
-            writes += 78 + 32 * self.edits
+            effect = self.usage()
+            tx += effect.transactions
+            uploads += effect.modules
+            fills += effect.fills
+            specs += 1
+            releases += effect.modules
+            writes += effect.writes
         return tx + stopped, uploads, fills, specs, writes, 3 * stopped, releases + 5 * stopped
 
 
 def receipt(insert):
     if insert is None:
         return RECEIPT
-    return f"DSP 1 teardown consumed: 3 stops, {5 + 3 * insert.inserts} releases since probe"
+    return f"DSP 1 teardown consumed: 3 stops, {5 + insert.usage().modules * insert.inserts} releases since probe"
+
+
+def insert_receipt(insert):
+    return f"DSP 1 teardown consumed: 0 stops, {insert.usage().modules} releases since probe"
 
 
 def surprise_removal(messages, bdf, raw_name=None):
@@ -320,12 +342,12 @@ def log_check(log, bdf, stopped=False, finished=False, *, upstream=(), preflight
         expected = []
         if insert.queries == 2:
             placed = events and re.fullmatch(
-                r"plug-in host: plug-in 0x806 instance ([1-9]\d*) placed on DSP 1 \(not routed\)",
+                rf"plug-in host: plug-in {insert.usage().render_id:#x} instance ([1-9]\d*) placed on DSP 1 \(not routed\)",
                 events[0])
-            need(placed, "missing 1176 placement")
+            need(placed, "missing insert placement")
             expected += [events[0], f"plug-in host: instance {placed[1]} started on its DSP input"]
         if insert.inserts:
-            expected.append(INSERT_RECEIPT)
+            expected.append(insert_receipt(insert))
         if stopped:
             expected += ["input strips: " + queued, consumed]
         need(events == expected, "unexpected instance or teardown order")

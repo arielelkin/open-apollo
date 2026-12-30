@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Optional 1176LN Legacy lease. The device fd never leaves the driver service."""
+"""One optional Virtual 1 lease. The device fd never leaves the driver service."""
 
 from contextlib import contextmanager
 import os
@@ -16,8 +16,27 @@ def clear_resources():
     """Recover a complete effect stage after power loss, never adopt UA's tree."""
     from desktop_1176 import MODULES
 
-    clear_bills(FW.parent / "universal-audio", ("plugins", "modules"),
-                {pin: pin for pin in MODULES})
+    root = FW.parent / "universal-audio"
+    leaf = root / "plugins" / "modules"
+    pins = {pin: pin for pin in MODULES}
+    if leaf.is_dir() and (ROOT / "desktop_classics.py").is_file():
+        from desktop_classics import PROFILES, files
+        # Match the entire staged set against an installed profile.
+        # clear_bills checks identity, permissions and contents before removal.
+        for path in (root, leaf.parent, leaf):
+            trusted(path, directory=True)
+        names = {path.name for path in leaf.iterdir()}
+        for key in PROFILES:
+            if not (ROOT / ("desktop-" + key)).is_file():
+                continue
+            start = ROOT / ("classic-" + key) / "startup.json"
+            trusted(start)
+            known = {name: pin for name, pin in files(key, start.read_bytes()).items()
+                     if name.endswith(".bill")}
+            if names == known.keys():
+                pins = {pin: pin for pin in known.values()}
+                break
+    clear_bills(root, ("plugins", "modules"), pins)
 
 
 @contextmanager
@@ -51,16 +70,22 @@ def resources(modules):
 class InsertLease:
     """One PCM lifetime, one effect on the Virtual 1 strip, no per-DAW hardware opens."""
 
-    def __init__(self):
+    def __init__(self, key="1176"):
         # Installed alongside serve only by the explicit plug-in option. Import
         # under isolated Python, never from a desktop path or a user bundle.
-        from desktop_1176 import FILES, load_bundle
+        from desktop_1176 import load_bundle
 
-        folder = ROOT / "legacy1176"
+        self.key = key
+        self.code, self.render_id = 0, 2054
+        if key != "1176":
+            from desktop_classics import PROFILES
+            profile = PROFILES[key]
+            self.code, self.render_id = profile.code, profile.render_id
+        folder = ROOT / ("legacy1176" if not self.code else "classic-" + key)
         trusted(folder, directory=True)
-        for name in FILES:
-            trusted(folder / name)
-        self.bundle = load_bundle(folder)
+        for path in folder.iterdir():
+            trusted(path)
+        self.bundle = load_bundle(folder, key=key)
         self.fd = self.host = self.port = None
         self.listening = False
         self.failed = False
@@ -69,7 +94,9 @@ class InsertLease:
         h = self.host
         if h is None:
             return validation.Insert()
-        return validation.Insert(h.queries, h.inserts, h.bound, h.edits, h.polls)
+        charge = (validation.Charge(h.render_id, h.uploads, h.fills, h.tx, h.writes)
+                  if h.code else None)
+        return validation.Insert(h.queries, h.inserts, h.bound, h.edits, h.polls, charge)
 
     def idle_refs(self, raw_id):
         if self.fd is None:
@@ -93,7 +120,7 @@ class InsertLease:
             self.close()
             return False
         with resources(self.bundle.modules):
-            need(self.host.start(), "failed to place 1176")
+            need(self.host.start(), "failed to place Virtual 1 insert")
         return True
 
     def offer(self, client):
@@ -110,13 +137,31 @@ class InsertLease:
         except Exception as error:
             self.fault(error)
             return
+        if self.key == "bx20" and not self.quiet_return():
+            # Wet state was confirmed. A missing audio acknowledgement
+            # affects this insert only. Keep the healthy DSP lease for
+            # normal teardown, with no second activation or locator.
+            print("BX 20 wet return unavailable, stereo continues", file=sys.stderr)
+            self.disconnect()
+            return
         self.listening = True
+
+    def quiet_return(self):
+        """Only the PCM owner can observe the tail after wet restoration."""
+        try:
+            if self.port.send(b"W", socket.MSG_DONTWAIT) != 1:
+                return False
+            # The PCM owner measures at most 10 seconds of actual samples.
+            ready, _, _ = select.select([self.port], [], [], 11)
+            return bool(ready) and self.port.recv(2, socket.MSG_DONTWAIT) == b"Q"
+        except OSError:
+            return False
 
     def fault(self, error):
         # A DSP operation may have completed. Keep the owner and raw lease
         # alive for verified physical removal, never send a second command.
         self.failed = True
-        print(f"1176 service stopped: {error}", file=sys.stderr)
+        print(f"Virtual 1 service stopped: {error}", file=sys.stderr)
         self.disconnect()
 
     def disconnect(self):

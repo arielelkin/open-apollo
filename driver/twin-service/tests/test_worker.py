@@ -131,6 +131,74 @@ class Protocol(Offline):
         self.calls.gate.assert_not_called()
         self.calls.detach.assert_called_once_with()
 
+    def test_lost_fault_reply_holds_lease_until_device_disappears(self):
+        for already_failed in (False, True):
+            d = self.device
+            d.phase = "revoke"
+            d.proc = self.base / "proc"
+            d.proc.mkdir()
+            d.raw = self.base / "raw"
+            d.nodes = {self.base / name: None for name in ("p", "c", "ctl")}
+            lease = d.insert = object.__new__(insert.InsertLease)
+            lease.port, lease.listening, lease.failed = Mock(), False, already_failed
+            lease.host = Mock(bound=False)
+            lease.host.live.side_effect = RuntimeError("unconfirmed coefficients")
+            lease.fd = os.open(os.devnull, os.O_RDONLY)
+            identity = os.fstat(lease.fd)
+            stream = Stream(b"ping\n" if already_failed else b"activate\n")
+            stream.sendall = Mock(side_effect=[None, BrokenPipeError()])
+
+            def unplug(_):
+                self.assertTrue(lease.failed)
+                self.assertTrue(os.path.samestat(identity, os.fstat(lease.fd)))
+                d.proc.rmdir()
+
+            with patch.object(worker.time, "sleep", side_effect=unplug) as wait:
+                d.serve(stream)
+            wait.assert_called_once()
+            self.assertIsNone(lease.fd)
+            stream.sendall.assert_called_with(b"fault ping\n" if already_failed else b"fault activate\n")
+            self.assertEqual(lease.host.live.call_count, int(not already_failed))
+        self.assertEqual(self.calls.detach.call_count, 2)
+
+    def test_spring_requires_measured_quiet_after_wet_restore(self):
+        for ack in (b"Q", b"QQ", b"x", None):
+            lease = object.__new__(insert.InsertLease)
+            lease.host = Mock()
+            lease.key = "bx20"
+            lease.host.bound = lease.failed = lease.listening = False
+            lease.port, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with peer, lease.port:
+                if ack is None:
+                    peer.close()
+                else:
+                    peer.send(ack)
+                lease.activate()
+                lease.host.live.assert_called_once()
+                if ack is not None:
+                    self.assertEqual(peer.recv(2, socket.MSG_DONTWAIT), b"W")
+                self.assertEqual(lease.listening, ack == b"Q")
+                self.assertEqual(lease.port is None, ack != b"Q")
+                self.assertFalse(lease.failed)
+
+    def test_spring_timeout_disables_only_the_insert(self):
+        lease = object.__new__(insert.InsertLease)
+        lease.key, lease.failed, lease.listening = "bx20", False, False
+        lease.fd = None
+        lease.host = Mock(bound=False)
+        lease.host.live.side_effect = lambda port: setattr(lease.host, "bound", True)
+        lease.port, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.device.insert = lease
+        self.device.phase = "revoke"
+        request = Stream(b"activate\nping\nquiesce\ndetach\n")
+        with peer, lease.port, patch.object(insert.select, "select", return_value=([], [], [])):
+            self.device.serve(request)
+        self.assertEqual(request.replies, [profile.GREETING, b"inactive activate\n", b"inactive ping\n",
+                                           b"ok quiesce\n", b"ok detach\n"])
+        self.assertFalse(lease.failed or lease.listening)
+        self.assertIsNone(lease.port)
+        lease.host.service.assert_not_called()
+
     def test_insert_peer_close_and_fault_are_distinct(self):
         for fault in (False, True):
             lease = object.__new__(insert.InsertLease)

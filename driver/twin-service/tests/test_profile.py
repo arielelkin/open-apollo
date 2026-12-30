@@ -138,6 +138,16 @@ class Checks(Offline):
         validation.log_check(log(virtual[:-3]), bdf, insert=insert)
         validation.log_check(log(virtual[:-1]), bdf, True, insert=insert)
         validation.log_check(log(virtual), bdf, True, True, insert=insert)
+        gray = insert._replace(charge=validation.Charge(2130, 10, 14, 59, 28))
+        placed = log(virtual).replace("0x806", "0x852")
+        released = placed.replace("3 releases", "10 releases").replace("8 releases", "15 releases")
+        validation.log_check(released, bdf, True, True, insert=gray)
+        for mismatch in (placed, released.replace("0x852", "0x806"),
+                         released.replace("15 releases", "8 releases")):
+            with self.assertRaises(RuntimeError):
+                validation.log_check(mismatch, bdf, True, True, insert=gray)
+        self.assertEqual(gray.sent(1, True, False), (67, 15, 40, 4, 34, 0, 10))
+        self.assertEqual(gray.sent(1, False, True), (68, 15, 40, 4, 34, 3, 15))
         for entries, counts in (
             (virtual[:-3], validation.Insert(queries=2)),  # premature destroy
             (virtual[:-4], insert),  # no destroy fence

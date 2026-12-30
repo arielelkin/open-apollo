@@ -9,7 +9,7 @@ import threading
 import time
 
 import hardware
-from legacy_1176 import Virtual1176
+from legacy_1176 import Virtual1176, VirtualControls
 from legacy_1176_table import load_table
 from plugin_driver import PluginDriver
 import plugin_license
@@ -44,21 +44,35 @@ class Bundle:
     table: bytes
     spec: bytes
     modules: dict
+    key: str = "1176"
 
 
-def load_bundle(directory):
+def load_bundle(directory, *, key="1176"):
     """Read the fixed files from the service's already trusted directory."""
     directory = Path(directory)
-    if {p.name for p in directory.iterdir()} != set(FILES):
-        raise ValueError("unexpected Legacy data directory")
+    if key == "1176":
+        pins = FILES
+    else:
+        import desktop_classics
+        pins = desktop_classics.files(key, _regular(directory / "startup.json"))
+    if {p.name for p in directory.iterdir()} != set(pins):
+        raise ValueError("unexpected insert data directory")
     data = {}
-    for name in FILES:
-        path = directory / name
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > 2_000_000:
-            raise ValueError("expected a regular 1176LN Legacy file")
-        data[name] = checked(name, path.read_bytes())
+    for name, pin in pins.items():
+        data[name] = _regular(directory / name)
+        if hashlib.sha256(data[name]).hexdigest() != pin:
+            raise ValueError(f"unsupported insert data: {name}")
+    if key != "1176":
+        return Bundle(data["startup.json"], data["controls.bin"], b"",
+                      {name[:-5]: raw for name, raw in data.items() if name.endswith(".bill")}, key)
     return Bundle(data["startup.json"], data["legacy1176.bin"], data[SPEC],
                   {digest: data[digest + ".bill"] for digest in MODULES})
+
+
+def _regular(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 2_000_000:
+        raise ValueError("expected a regular insert file")
+    return path.read_bytes()
 
 
 _FEATURES = (hardware.UA_FEAT2_PLUGIN_HOST | hardware.UA_FEAT2_PLUGIN_CHAIN |
@@ -79,14 +93,30 @@ class Host:
         self._driver = PluginDriver(fd)
         self.queries = self.inserts = self.edits = self.polls = 0
         self.bound = False
-        self._calls = json.loads(checked("startup.json", bundle.startup))
-        self._spec = json.loads(checked(SPEC, bundle.spec))
-        self._table = load_table(bundle.table, FILES["legacy1176.bin"])
+        self.key = bundle.key
+        self.code, self.render_id = 0, 2054
+        if self.key == "1176":
+            self._calls = json.loads(checked("startup.json", bundle.startup))
+            self._spec = json.loads(checked(SPEC, bundle.spec))
+            self._table = load_table(bundle.table, FILES["legacy1176.bin"])
+        else:
+            import desktop_classics
+            profile = desktop_classics.PROFILES[self.key]
+            self.code, self.render_id = profile.code, profile.render_id
+            self._calls = desktop_classics.startup(self.key, bundle.startup)
+            self._table = desktop_classics.load_table(self.key, self._calls, bundle.table)
+            recipe = self._calls[0][1]
+            self.uploads = len(recipe["resources"]) - 5
+            self.fills = len(recipe["private_rows"])
+            # One transaction per extra module plus memspec, staging,
+            # START and DESTROY. SERVICE transactions are counted below.
+            self.tx = self.uploads + 4
+            self.writes = desktop_classics.write_count(recipe["commands"])
         self._phase = "new"
 
     def _begin(self, *expected):
         if threading.current_thread() is not self._thread or self._phase not in expected:
-            raise RuntimeError("incorrect 1176LN lease thread or phase")
+            raise RuntimeError("incorrect Virtual 1 lease thread or phase")
         # No operation can be repeated after an uncertain result.
         previous, self._phase = self._phase, "failed"
         return previous
@@ -108,9 +138,19 @@ class Host:
         if epoch != 2 or len(words) != plugin_license.BOARD_WORDS:
             raise RuntimeError("unexpected board response")
         self.queries = 1
-        allowed = plugin_license.decide(words, 2054)[0] == plugin_license.AUTHORIZED
+        allowed = plugin_license.decide(words, self.render_id)[0] == plugin_license.AUTHORIZED
         self._phase = "authorized" if allowed else "unavailable"
         return allowed
+
+    def service_instance(self, instance, **kwargs):
+        """One confirmed transaction. A failed operation never becomes a receipt."""
+        reply = self._driver.service(instance, **kwargs)
+        if self.code:
+            self.tx += 1
+            if "writes" in kwargs:
+                from desktop_classics import write_count
+                self.writes += write_count(kwargs["writes"])
+        return reply
 
     def start(self):
         """Both PCM devices must remain closed until the complete preset is confirmed."""
@@ -123,27 +163,32 @@ class Host:
         instance = self._driver.create(**dict(recipe, resources=list(map(bytes.fromhex, recipe["resources"]))))
         self.queries += 1
         if (instance.dsp, instance.epoch) != (1, 2):
-            raise RuntimeError("unexpected 1176LN instance identity")
+            raise RuntimeError("unexpected Virtual 1 instance identity")
         self._instance = instance
         for action, *args in steps:
             if action == "read":
                 row, start, words = args
-                if self._driver.service(instance, read=(row, start, len(words))) != tuple(words):
-                    raise RuntimeError("1176LN startup readback differs")
+                if self.service_instance(instance, read=(row, start, len(words))) != tuple(words):
+                    raise RuntimeError("Virtual 1 startup readback differs")
             elif action == "start":
                 self._caps(1, 268)
                 self._driver.start(instance)
                 self._caps(1, 12)
             elif action == "write":
                 self._caps(1, 12)
-                self._driver.service(instance, writes=args[0])
+                self.service_instance(instance, writes=args[0])
             else:
                 raise RuntimeError("unexpected startup operation")
-        # The final edit is one complete batch followed by thirteen reads.
-        seed = steps[-14][1]
-        observations = [(r, s, tuple(w)) for _, r, s, w in steps[-13:]]
-        self._controls = Virtual1176(self._driver, instance, self._table, self._spec,
-                                     seed=seed, observations=observations)
+        if self.code:
+            self._controls = VirtualControls(self.service_instance, instance, self._table)
+            if self.key == "bx20":
+                self._controls.calibration(wet=False, deadline=time.monotonic() + 1)
+        else:
+            # The final LN edit is one complete batch followed by thirteen reads.
+            seed = steps[-14][1]
+            observations = [(r, s, tuple(w)) for _, r, s, w in steps[-13:]]
+            self._controls = Virtual1176(self._driver, instance, self._table, self._spec,
+                                         seed=seed, observations=observations)
         self._caps(1, 12)
         self._phase = "started"
         return True
@@ -151,9 +196,11 @@ class Host:
     def live(self, control_socket):
         """Bind once to the running duplex transport before advertising the worker."""
         self._begin("started")
-        port = ControlPort(control_socket, self._controls)
+        port = ControlPort(control_socket, self._controls, code=self.code)
         self._caps(1, 8)
         self._controls.verify(deadline=time.monotonic() + 1)
+        if self.key == "bx20":
+            self._controls.calibration(wet=True, deadline=time.monotonic() + 1)
         self._caps(1, 8)
         self.bound = True
         self._port = port
@@ -177,7 +224,7 @@ class Host:
         # permits DESTROY only, and no new board query or CREATE afterwards.
         self._caps(1, 4 if transported else 12)
         self._driver.destroy(self._instance)
-        self._caps(0, 0 if transported else 3)
+        self._caps(0, 0 if transported or self.code else 3)
         self.inserts = 1
         self._phase = "destroyed"
 

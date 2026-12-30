@@ -114,7 +114,7 @@ def check_tools():
 
 
 def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_preamp_relays=False,
-                 insert=False):
+                 insert=False, classics=False):
     """Return dependencies and preamp settings, using None for unsupported options."""
     def info(field):
         return run("/usr/sbin/modinfo", "-F", field, path).strip()
@@ -135,6 +135,8 @@ def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_
     if insert:
         need(allow_preamp_relays and INSERT.keys() <= names and info("mkii_desktop_insert") == "1",
              "unsupported desktop insert driver")
+    if classics:
+        need(insert and "mkii_classic" in names, "missing additional Virtual 1 driver profiles")
     depends = info("depends")
     modules = depends.split(",") if depends else []
     for name in modules:

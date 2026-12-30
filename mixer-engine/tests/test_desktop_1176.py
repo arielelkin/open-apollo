@@ -2,11 +2,16 @@
 """Lease transitions using synthetic data, with no actual device or vendor files."""
 import hashlib
 import json
+import os
+from pathlib import Path
+import socket
+import struct
 from unittest.mock import Mock
 
 import pytest
 
 import desktop_1176 as d
+import desktop_classics as profiles
 from plugin_driver import NativeInstance
 
 
@@ -76,6 +81,88 @@ def test_single_live_binding(rig):
     for operation in (host.service, host.start, host.destroy):
         with pytest.raises(RuntimeError):
             operation()
+
+
+def _named_lease(rig, monkeypatch, key, bundle):
+    """Run the actual owner and its sequenced socket against the offline mapper."""
+    from tools.build_1176 import Transcript
+    from vst3_1176 import ControlPort
+    memory = Transcript()
+    monkeypatch.setattr(d, "ControlPort", ControlPort)
+    rig.driver.service.side_effect = memory.service
+
+    def operation(op, next_ops):
+        def run(*args, **kwargs):
+            result = op(*args, **kwargs)
+            rig.ops = next_ops
+            rig.instances = int(memory.instance is not None)
+            return result
+        return run
+
+    rig.driver.create.side_effect = operation(memory.create, 268)
+    rig.driver.start.side_effect = operation(memory.start, 12)
+    rig.driver.destroy.side_effect = operation(memory.destroy, 0)
+    # A legacy-only license must not satisfy another family.
+    assert not d.Host(42, bundle).start()
+    rig.driver.create.assert_not_called()
+    profile = profiles.PROFILES[key]
+    rig.words[profile.render_id - d.plugin_license.BOARD_BASE] = 0x81000000
+    host = d.Host(42, bundle)
+    assert host.start()
+    assert rig.driver.create.call_args.kwargs["render_id"] == profile.render_id
+    assert host.uploads == len(bundle.modules)
+    rig.ops = 8
+    owner, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with owner, client:
+        host.live(owner)
+        values = list(host._controls.values)
+        values[0] = 0 if values[0] else (1 if key == "bx20" else 32768)
+        client.send(struct.pack("=9I", profile.code, 1, 1, 2, *values))
+        assert host.service() == ((1, 1, 2), 0, True, None)
+        assert struct.unpack("=5I", client.recv(21))[:4] == (1, 1, 2, 1)
+        assert host.tx == rig.driver.service.call_count + 4 + host.uploads
+        assert host.writes > profiles.write_count(memory.calls[0][1]["commands"])
+    rig.ops = 4
+    host.destroy()
+    assert (host.bound, host.queries, host.inserts, host.edits) == (True, 2, 1, 1)
+    assert memory.instance is None
+
+
+def test_collection_family_does_not_select_an_arbitrary_member(rig, monkeypatch):
+    from classic_table import _encode, _startup_hash
+    from test_classic_table import fixture
+    key = "gray"
+    bank, calls = fixture(key)
+    original = _startup_hash(calls)
+    commands = [w for op, *row in calls if op == "read" for w in _encode(*row)]
+    calls[0][1].update(commands=commands, resources=["ab"*32]*5 + ["cd"*32], private_rows=[])
+    startup = json.dumps(calls).encode()
+    bank = bank.replace(original, _startup_hash(calls))
+    data = profiles.Profile(2, 2130, hashlib.sha256(startup).hexdigest(), hashlib.sha256(bank).hexdigest())
+    monkeypatch.setitem(profiles.PROFILES, key, data)
+    with pytest.raises(ValueError):
+        d.Host(42, d.Bundle(startup, bank, b"", {}, "silver"))
+    with pytest.raises(ValueError):
+        d.Host(42, d.Bundle(startup, bank[:-1], b"", {}, key))
+    _named_lease(rig, monkeypatch, key, d.Bundle(startup, bank, b"", {"cd"*32: b"x"}, key))
+
+
+@pytest.mark.skipif("OA_TEST_CLASSICS" not in os.environ, reason="optional local mapper data")
+@pytest.mark.parametrize("key", profiles.PROFILES)
+def test_generated_named_lease(key, rig, monkeypatch, tmp_path):
+    origin = Path(os.environ["OA_TEST_CLASSICS"]) / key
+    stage = tmp_path / key
+    stage.mkdir()
+    for name in profiles.files(key, (origin / "startup.json").read_bytes()):
+        (stage / name).write_bytes((origin / name).read_bytes())
+    _named_lease(rig, monkeypatch, key, d.load_bundle(stage, key=key))
+
+
+def test_admitted_family_codes_match_the_published_processor():
+    specs = json.loads((Path(__file__).parents[2] / "vst3/classics.json").read_bytes())
+    assert "reve" not in profiles.PROFILES  # Strict offline readback only.
+    for name, profile in profiles.PROFILES.items():
+        assert (profile.code, profile.render_id) == (specs[name]["code"], specs[name]["id"])
 
 
 @pytest.mark.parametrize("transported", [True, False])

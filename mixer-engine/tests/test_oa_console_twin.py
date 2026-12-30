@@ -523,6 +523,20 @@ elapsed_hrtimer_play {self.generation}
         self.assertEqual(self.commands, ["prepare-1176", "load", "isolate", "start"])
         self.assertFalse((self.root / "1176.active").exists())
 
+    def test_inactive_at_activation_never_advertises_the_insert(self):
+        self.enable_insert()
+
+        def decline(name):
+            result = self.command(name)
+            return False if name == "activate" else result
+
+        with patch.object(twin, "connection", lambda cancelled: nullcontext(decline)), self.session() as audio:
+            self.assertFalse((self.root / "1176.active").exists())
+            self.assertIsNone(audio.publication)
+            self.advance(.1)
+            audio.clear_sends()
+        self.assertEqual(self.commands[-3:], ["quiesce", "stop", "remove"])
+
     def test_inactive_insert_removes_locator_but_keeps_stereo(self):
         self.enable_insert()
         window, device = Mock(quitting=False), Mock()

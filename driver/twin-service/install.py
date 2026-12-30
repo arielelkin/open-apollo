@@ -28,6 +28,7 @@ SYSTEMCTL = "/usr/bin/systemctl"
 AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays", "desktop-1176")
 HOST = ("desktop_1176.py", "hardware.py", "model_features.py", "plugin_driver.py",
         "plugin_license.py", "legacy_1176.py", "legacy_1176_table.py", "vst3_1176.py")
+CLASSIC_HOST = ("desktop_classics.py", "classic_table.py", "bx20_table.py", "fet_table.py")
 
 
 def read_file(path):
@@ -58,8 +59,20 @@ def insert_assets():
         sys.path.pop(0)
 
 
+def classic_assets(folder):
+    """Derive the exact file list only after identifying a pinned startup."""
+    sys.path.insert(0, str(HERE.parents[1] / "mixer-engine"))
+    try:
+        import desktop_classics
+        key = folder.name.removeprefix("classic-")
+        need(key in desktop_classics.PROFILES, "unsupported insert profile")
+        return desktop_classics.files(key, read_file(folder / "startup.json"))
+    finally:
+        sys.path.pop(0)
+
+
 def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
-            allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None):
+            allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None, classics=()):
     """Only these files can be installed. The admin trusts the checkout and its build."""
     module = read_file(HERE.parent / MODULE.name)
     pin = hashlib.sha256(module).hexdigest().encode()
@@ -78,6 +91,19 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
         files[ROOT / "preamp-edits"] = (pin, 0o600)
     if allow_preamp_relays:
         files[ROOT / "preamp-relays"] = (pin, 0o600)
+    if classics:
+        need(legacy1176 is not None, "additional inserts require --legacy1176")
+        for name in CLASSIC_HOST:
+            files[ROOT / name] = (read_file(HERE.parents[1] / "mixer-engine" / name), 0o644)
+        for folder in classics:
+            key = folder.name
+            need(not key.startswith("classic-") and ROOT / ("desktop-" + key) not in files,
+                 "use one directory named for each class")
+            for name, expected in classic_assets(folder).items():
+                contents = read_file(folder / name)
+                need(hashlib.sha256(contents).hexdigest() == expected, f"wrong {key} digest for {name}")
+                files[ROOT / ("classic-" + key) / name] = (contents, 0o600)
+            files[ROOT / ("desktop-" + key)] = (pin, 0o600)
     if legacy1176 is not None:
         need(allow_preamp_relays, "1176 requires --allow-preamp-relays")
         files[ROOT / "desktop-1176"] = (pin, 0o600)
@@ -118,11 +144,11 @@ def discard(created):
 
 
 def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_gain=False,
-               allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None):
+               allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None, classics=()):
     """Build the same tree for offline staging and installation. Never overwrite."""
     files = payload(uid, firmware, allow_idle_clock=allow_idle_clock,
                     allow_mic_gain=allow_mic_gain, allow_preamp_edits=allow_preamp_edits,
-                    allow_preamp_relays=allow_preamp_relays, legacy1176=legacy1176)
+                    allow_preamp_relays=allow_preamp_relays, legacy1176=legacy1176, classics=classics)
 
     def at(path):
         return path if stage is None else stage / path.relative_to("/")
@@ -144,11 +170,12 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
         directories = [ROOT, ROOT / "twin_service", ROOT / "dsp"]
         if legacy1176 is not None:
             directories.append(ROOT / "legacy1176")
+        directories.extend(ROOT / ("classic-" + folder.name) for folder in classics)
         for directory in directories:
             dest = at(directory)
             dest.mkdir()
             created[dest] = dest.lstat()
-            dest.chmod(0o700 if directory.name in ("dsp", "legacy1176") else 0o755)
+            dest.chmod(0o755 if directory in (ROOT, ROOT / "twin_service") else 0o700)
         for path, (data, mode) in files.items():
             dest = at(path)
             with dest.open("xb") as output:
@@ -159,7 +186,8 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
                 # Check the copied bytes, never execute a user-supplied program.
                 check_module(dest, allow_mic_gain=allow_mic_gain,
                              allow_preamp_edits=allow_preamp_edits,
-                             allow_preamp_relays=allow_preamp_relays, insert=legacy1176 is not None)
+                             allow_preamp_relays=allow_preamp_relays, insert=legacy1176 is not None,
+                             classics=bool(classics))
             if stage is None:
                 trusted(dest)
     except BaseException:
@@ -169,7 +197,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
 
 
 def install(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
-            allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None):
+            allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None, classics=()):
     check_tools()
     check_conflicts()
     trusted(FW.parent.resolve(strict=True), directory=True)
@@ -182,7 +210,7 @@ def install(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
     pwd.getpwuid(uid)
     created = write_tree(uid, firmware, allow_idle_clock=allow_idle_clock,
                          allow_mic_gain=allow_mic_gain, allow_preamp_edits=allow_preamp_edits,
-                         allow_preamp_relays=allow_preamp_relays, legacy1176=legacy1176)
+                         allow_preamp_relays=allow_preamp_relays, legacy1176=legacy1176, classics=classics)
     try:
         run(SYSTEMCTL, "daemon-reload")
     except BaseException:
@@ -213,6 +241,12 @@ def installed_files(uid):
         expected[ROOT].update(HOST, ("legacy1176",))
         expected[ROOT / "twin_service"].add("insert.py")
         expected[ROOT / "legacy1176"] = set(insert_assets())
+        trusted(ROOT, directory=True)
+        for folder in ROOT.glob("classic-*"):
+            trusted(folder, directory=True)
+            key = folder.name.removeprefix("classic-")
+            expected[ROOT].update(CLASSIC_HOST, (folder.name, "desktop-" + key))
+            expected[folder] = set(classic_assets(folder))
     files = {}
     for folder, entries in expected.items():
         trusted(folder, directory=True)
@@ -256,6 +290,8 @@ def main():
     parser.add_argument("--firmware-dir", type=Path, help="directory containing your five .bill files")
     parser.add_argument("--legacy1176", type=Path,
                         help="include your generated, licensed 1176LN Legacy desktop bundle")
+    parser.add_argument("--classic", dest="classics", type=Path, action="append", default=[],
+                        help="stage one additional cold insert for hardware validation (repeatable)")
     parser.add_argument("--allow-idle-clock", action="store_true",
                         help="allow one stopped 44.1 to 48 kHz change on a parked cold Twin")
     preamp = parser.add_mutually_exclusive_group()
@@ -272,7 +308,7 @@ def main():
     need(0 < args.uid < 2**32 - 1, "expected a non-root desktop UID")
     options = dict(allow_idle_clock=args.allow_idle_clock, allow_mic_gain=args.allow_mic_gain,
                    allow_preamp_edits=args.allow_preamp_edits, allow_preamp_relays=args.allow_preamp_relays,
-                   legacy1176=args.legacy1176)
+                   legacy1176=args.legacy1176, classics=args.classics)
     if args.remove and any(options.values()):
         parser.error("authorization flags are installation options")
     if args.remove == bool(args.firmware_dir):

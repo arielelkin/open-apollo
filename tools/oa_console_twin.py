@@ -195,7 +195,7 @@ def connection(cancelled):
                         # The Console pipe closing means quit. A lost
                         # service connection must take the fault path.
                         raise RuntimeError("Twin service lost at " + op) from error
-                    if insert and op == "ping" and reply == b"inactive ping\n":
+                    if insert and op in ("ping", "activate") and reply == b"inactive " + line:
                         return False
                     need(reply == b"ok " + line, "Twin service failed at " + op)
                     return control
@@ -444,12 +444,13 @@ class Twin:
                 if self.insert:
                     from vst3_1176 import published_session
 
-                    self.request("activate")
+                    active = self.request("activate") is not False
                     try:
                         with ExitStack() as publication:
-                            publication.enter_context(published_session(
-                                runtime.parent, self.insert, os.geteuid(), key=self.insert_key))
-                            self.publication = publication
+                            if active:
+                                publication.enter_context(published_session(
+                                    runtime.parent, self.insert, os.geteuid(), key=self.insert_key))
+                                self.publication = publication
                             yield
                     finally:
                         self.publication = None

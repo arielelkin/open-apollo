@@ -134,29 +134,27 @@ class Legacy1176:
         return _needle(self._curve, self.meter_raw())
 
 
-class Virtual1176:
+class VirtualControls:
     """Consume compiled transactions on the owner thread of one active mono lease.
 
-    The supervisor owns authorization, admits the exact driven Virtual 1
-    recipe and keeps PCM running. Only the five host ordinals can vary.
+    The supervisor owns authorization, admits the exact Virtual 1
+    recipe and keeps PCM running. Only the declared host ordinals can vary.
     The existing mapper defines the observation spans. A discrepancy ends
     this session's edits even if the driver would still accept a command.
     """
-    def __init__(self, driver, instance, table, spec, *, seed, observations):
-        if (table.words != tuple(seed) or table.observations != tuple(observations)
-                or instance.dsp != 1):
-            raise ValueError('Legacy controls do not match the loaded preset')
-        self._driver = driver
+    def __init__(self, service, instance, table, *, first=0):
+        if instance.dsp != 1 or not table.observations:
+            raise ValueError('missing Virtual 1 preset or DSP')
+        self._service = service
         self._instance = instance
         self._table = table
-        self._curve = _curve(spec)
-        self._next = 1  # Output first for a paired change to the driven preset.
+        self._next = first
         self._retired = False
 
     def _io(self, deadline, **args):
         if deadline is not None and time.monotonic() >= deadline:
-            raise TimeoutError('stale Legacy control request')
-        return self._driver.service(self._instance, **args)
+            raise TimeoutError('stale Virtual 1 control request')
+        return self._service(self._instance, **args)
 
     def _readback(self, spans, deadline):
         return tuple((row, start, self._io(deadline, read=(row, start, len(wanted))))
@@ -173,17 +171,32 @@ class Virtual1176:
         after this returns, before opening the control port to any edits.
         """
         if self._retired:
-            raise RuntimeError('retired 1176LN Legacy controls')
+            raise RuntimeError('retired Virtual 1 controls')
         self._retired = True
         expected = self._table.observations
         if self._readback(expected, deadline) != expected:
-            raise RuntimeError('1176LN Legacy live preset differs')
+            raise RuntimeError('Virtual 1 live preset differs')
+        self._retired = False
+
+    def _apply(self, edit, deadline):
+        if self._readback(edit.before, deadline) != edit.before:
+            raise RuntimeError('Virtual 1 prior coefficients differ')
+        self._io(deadline, writes=edit.words)
+        self._table.commit(edit, self._readback(edit.after, deadline))
+
+    def calibration(self, *, wet, deadline):
+        """Only for an effect with a separate dry delay-measurement preset."""
+        if self._retired:
+            raise RuntimeError('retired Virtual 1 controls')
+        self._retired = True
+        for edit in self._table.calibration(wet=wet):
+            self._apply(edit, deadline)
         self._retired = False
 
     def service(self, positions, *, deadline=None):
         """One confirmed edit per turn. Return (changed ordinal or None, caught up)."""
         if self._retired:
-            raise RuntimeError('retired 1176LN Legacy controls')
+            raise RuntimeError('retired Virtual 1 controls')
         target = self._table.quantize(positions)
         for offset in range(len(target)):
             k = (self._next + offset) % len(target)
@@ -194,14 +207,22 @@ class Virtual1176:
         values = list(self.values)
         values[k] = target[k]
         self._retired = True
-        edit = self._table.plan(tuple(values))
-        if self._readback(edit.before, deadline) != edit.before:
-            raise RuntimeError('1176LN Legacy prior coefficients differ')
-        self._io(deadline, writes=edit.words)
-        self._table.commit(edit, self._readback(edit.after, deadline))
+        self._apply(self._table.plan(tuple(values)), deadline)
         self._next = (k + 1) % len(target)
         self._retired = False
         return k, self.values == target
+
+    meter = None
+
+
+class Virtual1176(VirtualControls):
+    """The driven 1176LN preset has its own GR observation and output-first edit order."""
+
+    def __init__(self, driver, instance, table, spec, *, seed, observations):
+        if table.words != tuple(seed) or table.observations != tuple(observations):
+            raise ValueError('Legacy controls do not match the loaded preset')
+        super().__init__(driver.service, instance, table, first=1)
+        self._curve = _curve(spec)
 
     def meter(self, *, deadline=None):
         """Return the raw vendor float and calibrated needle travel, never a dB estimate."""

@@ -14,11 +14,42 @@ namespace oa {
 class DesktopSession {
     static_assert(quantum == DESKTOP_FRAMES && rate == RATE && Calibration::frames % quantum == 0);
     int ready;
+    int controlFd;
     ControlPort control;
     Calibration calibration;
     std::optional<Owner> owner;
     uint64_t completed = 0;
     uint64_t failures = 0;
+
+    // At 48 kHz, require two complete 250 ms predelay spans below
+    // -120 dBFS peak on the *digital* Virtual 1 lane. A late reflection
+    // restarts the window. Never declare a tail over merely by age.
+    struct WetReturn {
+        static constexpr unsigned window = rate / 2, limit = 10 * rate;
+        static constexpr float threshold = 8.f / 8388608.f;
+        unsigned lag = 0, skip = 0, quiet = 0, waiting = 0;
+        uint64_t source = 0;
+        bool restored = false;
+        float lastPeak = 0;
+
+        void reset() {
+            skip = lag;
+            quiet = 0;
+        }
+        bool observe(const Samples& in) {
+            float peak = 0;
+            for (float x : in)
+                peak = std::max(peak, std::abs(x));
+            if (peak > threshold) {
+                lastPeak = peak;
+                quiet = 0;
+            } else if (!skip && quiet < window) {
+                quiet += quantum;
+            }
+            skip -= std::min(skip, quantum);
+            return quiet >= window;
+        }
+    } wet;
 
     int stop() const {
         char command;
@@ -64,14 +95,84 @@ class DesktopSession {
         return recv(STDIN_FILENO, monitor, bytes, MSG_DONTWAIT | MSG_TRUNC) == bytes ? 0 : -EPROTO;
     }
 
+    void disable(const char* reason) {
+        std::fprintf(stderr, OA_KEY " %s, disabling insert in PCM worker\n", reason);
+        control.disconnect();
+        if (owner) {
+            owner->drop();
+            owner->summary();
+            owner.reset();
+        }
+        wet.lag = 0;
+    }
+
+    bool waitingForTail(bool quiet) {
+        wet.waiting += quantum;
+        if (quiet) {
+            if (wet.waiting > quantum)
+                std::fprintf(stderr, OA_KEY " wet settled after %u frames (quiet=%u)\n",
+                             wet.waiting, wet.quiet);
+            wet.waiting = 0;
+            return false;
+        }
+        if (wet.waiting >= WetReturn::limit) {
+            std::fprintf(stderr, OA_KEY " last wet peak above limit=%.9g quiet=%u frames\n",
+                         wet.lastPeak, wet.quiet);
+            disable("wet return did not settle");
+        }
+        return true;
+    }
+
+    void startWet(const Samples& in) {
+        // R confirms dry lag only. W comes from the supervisor after
+        // both wet edits. Ignore all earlier (possibly dry) silence.
+        if (!wet.restored) {
+            char command;
+            auto n = recv(controlFd, &command, 1, MSG_DONTWAIT | MSG_TRUNC);
+            if (n < 0 && (errno == EAGAIN || errno == EINTR))
+                return;
+            if (n != 1 || command != 'W') {
+                disable("invalid wet confirmation");
+                return;
+            }
+            wet.restored = true;
+            wet.reset();
+            return;
+        }
+        if (waitingForTail(wet.observe(in)))
+            return;
+        owner.emplace(wet.lag, true);
+        if (owner->listener < 0 || send(controlFd, "Q", 1, MSG_DONTWAIT | MSG_NOSIGNAL) != 1)
+            disable("wet startup failed");
+    }
+
     void exchange(const int32_t* capture, int32_t* send) {
         Samples in{}, out{};
         for (unsigned i = 0; i < quantum; ++i)
             in[i] = floating(capture[i * INPUTS + 4]);
+        if (!owner)
+            return startWet(in);
+        owner->updateClient();
+        bool gated = false;
+        if constexpr (reverb) {
+            const bool quiet = wet.observe(in);
+            // A new project can reuse run 1. Conversely, graph restarts
+            // within a single connection must preserve real spring tails.
+            if (owner->client.audio && owner->connections != wet.source) {
+                in.fill(0);
+                gated = waitingForTail(quiet);
+                if (!owner)
+                    return;
+                // Keep clocking leading silence, withholding confirmation
+                // so Route holds first sound to its usual preset deadline.
+                if (gated)
+                    owner->client.audio->controls.confirmed.store(0);
+            }
+        }
         auto& o = *owner;
         auto faults = o.faults;
         auto misses = o.presetMisses;
-        o.exchange(in, out);
+        o.cycle(in, out);
         if (faults != o.faults || failures != o.pluginFailures() || misses != o.presetMisses) {
             failures = o.pluginFailures();
             std::fprintf(stderr, OA_KEY " insert interrupted (queue faults=%llu processor failures=%llu "
@@ -80,20 +181,23 @@ class DesktopSession {
                          static_cast<unsigned long long>(failures),
                          static_cast<unsigned long long>(o.presetMisses));
         }
-        if (!control.tick(o.client.audio, uint32_t(o.connections), o.route.playing(), o.route.target())) {
-            std::fprintf(stderr, OA_KEY " control connection failed, disabling insert in PCM worker\n");
-            control.disconnect();
-            o.drop();
-            o.summary();
-            owner.reset();
+        if (!control.tick(gated ? nullptr : o.client.audio, uint32_t(o.connections),
+                          o.route.playing(), o.route.target())) {
+            disable("control connection failed");
             return;
+        }
+        if constexpr (reverb) {
+            if (out != Samples{}) {
+                wet.source = o.connections;
+                wet.reset();
+            }
         }
         for (unsigned i = 0; i < quantum; ++i)
             send[i] = fixed(out[i]);
     }
 
 public:
-    DesktopSession(int controlFd, int readyFd) : ready(readyFd), control(controlFd) {}
+    DesktopSession(int controlFd, int readyFd) : ready(readyFd), controlFd(controlFd), control(controlFd) {}
 
     int period(const int32_t* capture, int32_t* mono, int32_t* monitor, unsigned lead) {
         if (int status = stop())
@@ -118,13 +222,17 @@ public:
                 std::fprintf(stderr, OA_KEY " desktop lag=%u frames lead=%u\n", lag, lead);
                 if (!lag)
                     return -ENODATA;
-                owner.emplace(lag, true);
-                if (owner->listener < 0)
-                    return -EADDRINUSE;
+                if constexpr (reverb) {
+                    wet.lag = lag;
+                } else {
+                    owner.emplace(lag, true);
+                    if (owner->listener < 0)
+                        return -EADDRINUSE;
+                }
                 if (send(ready, "R", 1, MSG_DONTWAIT | MSG_NOSIGNAL) != 1)
                     return -EPIPE;
             }
-            if (owner)
+            if (owner || (reverb && wet.lag))
                 exchange(capture, mono);
         }
         return 0;

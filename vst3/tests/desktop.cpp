@@ -8,16 +8,18 @@
 
 using namespace oa;
 
-static void check(bool result) {
-    if (!result)
+static void check(bool result, int line = __builtin_LINE()) {
+    if (!result) {
+        std::fprintf(stderr, OA_KEY " desktop.cpp:%d failed\n", line);
         std::abort();
+    }
 }
 
 int main() {
     // Private abstract address, even when run inside a desktop environment.
     auto name = "test-desktop-" + std::to_string(getpid());
-    check(!setenv("OPEN_APOLLO_1176_SESSION", name.c_str(), 1));
-    check(!unsetenv("OPEN_APOLLO_1176_PEER_UID"));
+    check(!setenv(OA_ENV "_SESSION", name.c_str(), 1));
+    check(!unsetenv(OA_ENV "_PEER_UID"));
     int control[2], ready[2], monitor[2], line[2];
     for (auto pair : {control, ready, monitor})
         check(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
@@ -34,13 +36,14 @@ int main() {
     DesktopSession session(control[0], ready[0]);
     uint64_t period = 0;
     int32_t cable[lag]{};
+    int32_t tail = 0;
     bool program = false;
     auto step = [&](DesktopSession& s, int expected = 0) {
         for (unsigned i = 0; i < quantum; ++i) {
             unsigned frame = period * quantum + i;
             captured[i * INPUTS] = frame;
             captured[i * INPUTS + 1] = -int(frame);
-            captured[i * INPUTS + 4] = cable[frame % lag];
+            captured[i * INPUTS + 4] = tail ? tail : cable[frame % lag];
             captured[i * INPUTS + 8] = 123456;
         }
         check(send(monitor[1], packet, sizeof(packet), 0) == sizeof(packet));
@@ -75,15 +78,65 @@ int main() {
         period = 0;
     }
     char reply;
-    while (period * quantum < ref.frames)
-        step(session);
-    check(recv(ready[1], &reply, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
-    step(session);
-    check(recv(ready[1], &reply, 1, MSG_DONTWAIT) == 1 && reply == 'R');
+    auto calibrate = [&](DesktopSession& s) {
+        period = 0;
+        tail = 0;
+        while (period * quantum < ref.frames)
+            step(s);
+        check(recv(ready[1], &reply, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+        step(s);
+        check(recv(ready[1], &reply, 1, MSG_DONTWAIT) == 1 && reply == 'R');
+    };
+    if constexpr (reverb) {
+        for (int length : {2, 1}) {
+            int other[2];
+            check(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, other));
+            DesktopSession refused(other[0], ready[0]);
+            calibrate(refused);
+            check(send(other[1], "WW", length, 0) == length);
+            step(refused);
+            if (length == 1) {
+                tail = 9 * 256; // One 24-bit count over the peak limit.
+                for (unsigned f = 0; f < rate * 10; f += quantum) {
+                    check(recv(other[1], &reply, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+                    step(refused);
+                }
+            }
+            check(!recv(other[1], &reply, 1, MSG_DONTWAIT));
+            step(refused); // Stereo survives both failures.
+            close(other[0]);
+            close(other[1]);
+        }
+    }
+    calibrate(session);
     packet[0] = INT32_MIN;
     packet[1] = INT32_MAX;
     captured[2] = INT32_MAX; // MON no longer needs to be silent.
     Connection processor;
+    if constexpr (reverb) {
+        auto noAck = [&] {
+            check(recv(control[1], &reply, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+        };
+        for (unsigned i = 0; i < rate; i += quantum)
+            step(session);
+        check(!processor.connect()); // No listener while still dry.
+        noAck();
+        check(send(control[1], "W", 1, 0) == 1);
+        step(session);
+        constexpr unsigned span = (rate / 2 + quantum - 1) / quantum;
+        for (unsigned i = 1; i < (lag + quantum - 1) / quantum + span; ++i)
+            step(session);
+        noAck();
+        tail = -9 * 256;
+        step(session); // Late negative excursion restarts the full window.
+        tail = 8 * 256;
+        for (unsigned i = 1; i < span; ++i)
+            step(session);
+        noAck();
+        step(session);
+        check(recv(control[1], &reply, 1, MSG_DONTWAIT) == 1 && reply == 'Q');
+        tail = 0;
+    }
     auto connectHost = [&] {
         std::atomic<bool> connected{false};
         std::thread client([&] {
@@ -97,6 +150,16 @@ int main() {
         client.join();
     };
     connectHost();
+    auto answer = [&] {
+        uint32_t req[8 + bool(classCode)];
+        auto n = recv(control[1], req, sizeof(req), MSG_DONTWAIT | MSG_TRUNC);
+        if (n >= 0) {
+            check(n == sizeof(req) && (!classCode || req[0] == classCode));
+            auto* ticket = req + bool(classCode);
+            uint32_t ack[]{ticket[0], ticket[1], ticket[2], 1, 0};
+            check(send(control[1], ack, sizeof(ack), 0) == sizeof(ack));
+        }
+    };
     // A synthetic half-gain return must reach the host precisely at PDC,
     // with an unmodified monitor packet and independent dry capture.
     program = true;
@@ -109,22 +172,62 @@ int main() {
             check(plugin.sample(x, {}) == y);
         }
         step(session);
-        uint32_t req[8];
-        auto n = recv(control[1], req, sizeof(req), MSG_DONTWAIT | MSG_TRUNC);
-        if (n >= 0) {
-            check(n == sizeof(req));
-            uint32_t ack[]{req[0], req[1], req[2], 1, 0};
-            check(send(control[1], ack, sizeof(ack), 0) == sizeof(ack));
-        }
+        answer();
     }
     plugin.stop();
     program = false;
+    if constexpr (reverb) {
+        // A graph restart keeps the socket. Its long tail must reach
+        // the real-time bounce even after several seconds of silence.
+        tail = 1 << 29;
+        plugin.start(processor.audio);
+        for (unsigned frame = 0; frame < 5 * rate; frame += quantum) {
+            for (unsigned i = 0; i < quantum; ++i)
+                check(plugin.sample(0.f, {}) == (frame < delay ? 0.f : .25f));
+            step(session);
+            answer();
+        }
+        plugin.stop();
+    }
     // Closing a project retires only that endpoint, even if an old
     // meter reply is still in flight. The next project can reuse run 1.
     processor.close();
     step(session);
     connectHost();
     check(processor.audio->online.load() && !processor.audio->failed.load());
+    if constexpr (reverb) {
+        Insert reopened;
+        reopened.start(processor.audio);
+        // Immediate sound during the old tail cannot be shifted or mixed.
+        for (unsigned frame = 0; frame < 2 * delay; frame += quantum) {
+            for (unsigned i = 0; i < quantum; ++i)
+                check(reopened.sample(.25f, {}) == 0.f);
+            step(session);
+        }
+        check(reopened.state() == presetMiss && !processor.audio->pluginFailures.load());
+        reopened.stop();
+        reopened.start(processor.audio);
+        // A fresh run with leading silence keeps the normal delay. The
+        // old tail continues for a second, then the return goes quiet.
+        constexpr unsigned first = 400 * quantum;
+        for (unsigned frame = 0; frame < first + 2 * delay; frame += quantum) {
+            if (frame >= rate)
+                tail = 0;
+            program = frame >= first;
+            for (unsigned i = 0; i < quantum; ++i)
+                check(reopened.sample(program ? .25f : 0.f, {}) ==
+                      (frame < first + delay ? 0.f : .125f));
+            step(session);
+            answer();
+        }
+        check(reopened.state() == live && !processor.audio->pluginFailures.load());
+        reopened.stop();
+        program = false;
+        processor.close();
+        for (unsigned frame = 0; frame < rate; frame += quantum)
+            step(session);
+        connectHost();
+    }
     // A bad index interrupts just this run. A broken control socket
     // disables the insert altogether. Both leave MON and LINE working.
     processor.audio->run.store(1);

@@ -124,13 +124,16 @@ class Device:
         allow_relays = authorized(ROOT / "preamp-relays", "preamp relays", module_digest)
         insert = self.insert is not None
         if insert:
-            need(authorized(ROOT / "desktop-1176", "desktop insert", module_digest),
+            need(authorized(ROOT / ("desktop-" + self.insert.key), "desktop insert", module_digest),
                  "desktop insert not installed")
         dependencies, gain, edits = check_module(MODULE, allow_mic_gain=allow_gain,
                                                  allow_preamp_edits=allow_edits,
-                                                 allow_preamp_relays=allow_relays, insert=insert)
+                                                 allow_preamp_relays=allow_relays, insert=insert,
+                                                 classics=bool(insert and self.insert.code))
         params = parameters(self.dev.name, mic_gain=gain, preamp_edits=edits,
                             preamp_relays=allow_relays, insert=insert)
+        if insert and self.insert.code:
+            params = dict(params, mkii_classic=self.insert.code, mkii_insert_render_id=self.insert.render_id)
         return dependencies, params, module_digest if allow_relays else None
 
     def prepare(self):
@@ -313,7 +316,7 @@ class Device:
                 # A definite negative license response made no instance.
                 self.gate("stop")
                 self.remove()
-                raise RuntimeError("1176LN Legacy not authorized on this Twin")
+                raise RuntimeError("selected insert not authorized on this Twin")
             self.bound()
             self.idle()
             self.active_seat()
@@ -363,7 +366,7 @@ class Device:
         counts = self.insert.counts() if self.insert else None
         marker = "ua_remove:" if finished else validation.receipt(counts) if stopped else "registered as "
         if counts and counts.queries == 2 and not (stopped or finished):
-            marker = validation.INSERT_RECEIPT if counts.inserts else "plug-in host: instance "
+            marker = validation.insert_receipt(counts) if counts.inserts else "plug-in host: instance "
         if priming:
             marker = validation.VERIFIED
         log = self.messages(marker, time.monotonic() + 2)
@@ -434,7 +437,7 @@ class Device:
     def retire_insert(self):
         # The daemon has drained its workers and closed both PCMs. No live
         # control call may race the final idle check or the destroy fence.
-        need(not self.insert.listening, "1176 controls still active")
+        need(not self.insert.listening, "insert controls still active")
         self.bound()
         self.private()
         self.idle()
@@ -565,10 +568,11 @@ class Device:
         def stop():
             self.gate("stop")
 
-        if self.phase == "new" and op == "prepare-1176":
+        if self.phase == "new" and re.fullmatch("prepare-[a-z0-9]{1,12}", op):
+            key = op.removeprefix("prepare-")
+            need(authorized(ROOT / ("desktop-" + key), "desktop insert"), "insert not installed")
             from .insert import InsertLease
-            need(authorized(ROOT / "desktop-1176", "desktop insert"), "1176 not installed")
-            self.insert = InsertLease()
+            self.insert = InsertLease(key)
             op = "prepare"
         if self.phase == "revoke" and self.insert:
             if op == "abort":
@@ -584,7 +588,7 @@ class Device:
                 self.insert.activate()
                 return
             if op == "quiesce":
-                need(self.insert.host.bound, "1176 not active")
+                need(self.insert.host.bound, "insert not active")
                 self.insert.listening = False
                 return
         allowed = {
@@ -659,22 +663,19 @@ class Device:
                     return
                 if line is None:
                     return self.owner_lost()
-                if self.insert and self.insert.failed and line != b"detach\n":
-                    if line == b"quiesce\n":
-                        sock.sendall(b"ok " + line)
-                    else:
-                        sock.sendall(b"fault " + line)
-                    continue
-                self.request(line[:-1].decode("ascii"))
-                if self.insert and self.insert.failed and line == b"activate\n":
-                    sock.sendall(b"fault " + line)
-                    continue
+                if not (self.insert and self.insert.failed) or line == b"detach\n":
+                    self.request(line[:-1].decode("ascii"))
                 deadline = time.monotonic() + 15 if self.phase == "grant" else None
                 sock.settimeout(15 if deadline is not None else None)
                 try:
+                    # A failed bind can outlive its client. Treat a broken
+                    # fault reply like any other loss of the desktop owner.
+                    if self.insert and self.insert.failed and line != b"detach\n":
+                        sock.sendall((b"ok " if line == b"quiesce\n" else b"fault ") + line)
+                        continue
                     if self.insert and self.phase == "grant":
                         self.insert.offer(sock)
-                    inactive = (line == b"ping\n" and self.insert and self.insert.host.bound
+                    inactive = (line in (b"ping\n", b"activate\n") and self.insert and self.insert.host.bound
                                 and self.insert.port is None)
                     sock.sendall((b"inactive " if inactive else b"ok ") + line)
                 except ConnectionError:

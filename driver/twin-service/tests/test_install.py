@@ -81,6 +81,45 @@ class Install(Offline):
 
         self.use(patch.object(install, "run", side_effect=systemctl))
 
+    def test_named_profiles_are_individually_provisioned(self):
+        engine = self.base / "mixer-engine"
+        engine.mkdir()
+        for file in (*install.HOST, *install.CLASSIC_HOST):
+            (engine / file).touch()
+        folders = [self.base / name for name in ("ln", "gray", "silver")]
+        for folder in folders:
+            folder.mkdir()
+            (folder / "processor.bill").write_bytes(folder.name.encode())
+            (folder / "other.dll").write_bytes(b"private")
+
+        def assets(path):
+            key = path.name.removeprefix("classic-")
+            return {"processor.bill": sha256(key.encode()).hexdigest()}
+
+        self.use(patch.object(install, "insert_assets", return_value=assets(folders[0])))
+        self.use(patch.object(install, "classic_assets", side_effect=assets))
+        self.info.update(mkii_relay_profile="1", mkii_desktop_insert="1")
+        for name in (*profile.INSERT, "mkii_mic_gain", "mkii_preamp_edits"):
+            self.info["parm"] += f"\n{name}:option"
+        self.simulated_host()
+        opts = dict(allow_preamp_relays=True, legacy1176=folders[0], classics=folders[1:])
+        with self.assertRaisesRegex(RuntimeError, "missing additional"):
+            install.write_tree(21, self.firmware, **opts)
+        self.info["parm"] += "\nmkii_classic:selector"
+        with self.assertRaisesRegex(RuntimeError, "one directory"):
+            install.payload(21, self.firmware, **dict(opts, classics=folders[1:]*2))
+        created = install.write_tree(21, self.firmware, **opts)
+        self.assertEqual(created.keys(), install.installed_files(21).keys())
+        for key in ("gray", "silver"):
+            folder = self.root / ("classic-" + key)
+            self.assertEqual({p.name for p in folder.iterdir()}, {"processor.bill"})
+            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+            self.assertEqual((self.root / ("desktop-" + key)).read_bytes(),
+                             (self.root / "ua_apollo.ko.sha256").read_bytes())
+        (folders[1] / "processor.bill").write_bytes(b"silver")
+        with self.assertRaisesRegex(RuntimeError, "wrong gray digest"):
+            install.payload(21, self.firmware, **opts)
+
     def test_1176_requires_a_matching_module_and_installs_only_the_pinned_data(self):
         folder = self.base / "plugin"
         folder.mkdir()
