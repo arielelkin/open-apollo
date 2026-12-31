@@ -707,6 +707,7 @@ impl App {
                 return;
             }
         }
+        self.panel_keyboard.follow_editor_click(&self.frame.hits, &actions, x, y);
         self.apply(actions);
     }
 

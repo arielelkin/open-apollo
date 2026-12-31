@@ -56,7 +56,7 @@ pub(super) fn explicit_choice(hit: &Hit) -> bool {
     let Some((_, command)) = name.strip_prefix("input-fx ").and_then(|action| action.split_once(' '))
         else { return false };
     let command = command.split_once(' ').map_or(command, |(_, command)| command);
-    command == "off" || command.starts_with("insert-") || command.starts_with("move-")
+    matches!(command, "off" | "recall-rec") || command.starts_with("insert-") || command.starts_with("move-")
 }
 
 // Presses carry the current desktop ID. Only the picker and editor use
@@ -462,11 +462,12 @@ mod tests {
         for area in [AREA, Rect::new(75., 58., 308., 245.)] {
             let mut pages = Pages { anchor: Some(anchor.clone()), ..Pages::default() };
             let mut seen = std::collections::HashSet::new();
+            let mut keyboard = Keyboard::default();
             for page in 0..34 {
                 assert_eq!(pages.page, page);
                 let mut ui = Ui::new(&assets);
                 menu(&mut ui, SLOT, area, REV, 1, &fx, Picker::Slot(0), "", pages.page);
-                let mut keyboard = Keyboard::default();
+                assert!(keyboard.key(&ui.hits, NamedKey::Enter, false).is_empty());
                 let mut next = None;
                 for hit in &ui.hits[2..] {
                     let r = hit.rect;
@@ -544,6 +545,14 @@ mod tests {
         assert!(has(&ui, "2 neve88legacy-rec"));
         menu(&mut ui, start, AREA, REV, 1, &fx, Picker::Chain, "", 0);
         assert!(has(&ui, "save") && has(&ui, "recall") && has(&ui, "recall-rec"));
+        let rec = action(REV, "input-fx 1 recall-rec");
+        let (x, y) = ui.hit_rect(&rec).unwrap().center();
+        assert!(keyboard.hover(&ui.hits, x, y));
+        assert!(keyboard.key(&ui.hits, NamedKey::Enter, false).is_empty());
+        keyboard.key(&ui.hits, NamedKey::Tab, true);
+        assert_eq!(keyboard.key(&ui.hits, NamedKey::Enter, false), [Action::Tap(action(REV, "input-fx 1 recall"))]);
+        keyboard.key(&ui.hits, NamedKey::Tab, true);
+        assert_eq!(keyboard.key(&ui.hits, NamedKey::Enter, false), [Action::Tap(rec)]);
         fx.saved = Some("mon");
         fx.incomplete = true;
         let mut chain_ui = Ui::new(&assets);
@@ -557,7 +566,7 @@ mod tests {
         assert!(!keyboard.filter(&mut view, None));
         assert!(view.input_filter.is_empty());
         assert!(!labels(&chain_ui).contains(&"Search plug-ins…"));
-        assert_eq!(keyboard.key(&chain_ui.hits, NamedKey::Enter, false), [Action::Tap(action(REV, "input-dismiss"))]);
+        assert!(keyboard.key(&chain_ui.hits, NamedKey::Enter, false).is_empty());
         keyboard.key(&chain_ui.hits, NamedKey::ArrowDown, false);
         assert_eq!(keyboard.key(&chain_ui.hits, NamedKey::Enter, false), [Action::Tap(action(REV, "input-fx 1 restore"))]);
         fx.saved = None;
@@ -591,11 +600,10 @@ mod tests {
         };
         view.route(Action::Tap(action(ANCHOR, "input-menu 1 0")), &model);
         let before = action(REV, "input-fx 1 0 insert-1176-mon");
-        let dismiss = Action::Tap(action(REV, "input-dismiss"));
         assert!(keyboard.filter(&mut view, Some("1176")));
         let ui = build(&fx, Picker::Slot(0), &view.input_filter);
         keyboard.sync_menu(&mut view, &ui.hits);
-        assert_eq!(keyboard.key(&ui.hits, Enter, false), [dismiss.clone()]);
+        assert!(keyboard.key(&ui.hits, Enter, false).is_empty());
 
         let (x, y) = ui.hit_rect(&before).unwrap().center();
         assert_eq!(Interaction::default().pointer_down(&ui.hits, x, y, false), [Action::Tap(before.clone())]);
@@ -611,22 +619,33 @@ mod tests {
         fx.slots.as_mut().unwrap()[0].active = "neve88-mon";
         let changed = build(&fx, Picker::Slot(0), &view.input_filter);
         keyboard.sync_menu(&mut view, &changed.hits);
-        assert_eq!(keyboard.key(&changed.hits, Enter, false), [dismiss]);
+        assert!(keyboard.key(&changed.hits, Enter, false).is_empty());
 
         view.input_filter.clear();
         keyboard.filter(&mut view, Some("legacy"));
         let wide = build(&fx, Picker::Slot(0), &view.input_filter);
-        assert_eq!(keyboard.key(&wide.hits, Enter, false), [Action::Tap(action(REV, "input-dismiss"))]);
+        assert!(keyboard.key(&wide.hits, Enter, false).is_empty());
         let (x, y) = wide.hit_rect(&action(REV, "input-fx 1 0 1176-mon")).unwrap().center();
         keyboard.hover(&wide.hits, x, y);
         assert!(keyboard.key(&wide.hits, Enter, false).is_empty());
+        let mut marks = rack::DrawList::default();
+        keyboard.draw(&wide.hits, &mut marks);
+        assert_eq!(marks.len(), 1);
 
         let mut full = insert();
         full.slots = Some(vec![engine_model::InputSlot { active: "1176-mon", bypassed: false, editor: None }; 4]);
         let ambiguous = build(&full, Picker::Slot(0), &view.input_filter);
         assert_eq!(ambiguous.hits.len(), 3);
         keyboard.filter(&mut view, Some(" "));
-        assert_eq!(keyboard.key(&ambiguous.hits, Enter, false), [Action::Tap(action(REV, "input-dismiss"))]);
+        assert!(keyboard.key(&ambiguous.hits, Enter, false).is_empty());
+
+        view.input_filter.clear();
+        keyboard.filter(&mut view, Some("Neve 88RS"));
+        let ambiguous = build(&fx, Picker::Slot(1), &view.input_filter);
+        assert!(keyboard.key(&ambiguous.hits, Enter, false).is_empty());
+        assert_eq!(view.input_filter, "Neve 88RS");
+        keyboard.key(&ambiguous.hits, Tab, false);
+        assert_eq!(keyboard.key(&ambiguous.hits, Enter, false), [Action::Tap(action(REV, "input-fx 1 1 neve88-mon"))]);
 
         view.input_filter.clear();
         keyboard.filter(&mut view, Some("neve 88rs legacy"));
@@ -699,6 +718,8 @@ mod tests {
         let none = build(&view.input_filter);
         assert!(labels(&none).contains(&"No matching plug-ins"));
         assert_eq!(none.hits.len(), 2);
+        assert!(keyboard.key(&none.hits, NamedKey::Enter, false).is_empty());
+        assert_eq!(view.input_filter, "88rS LegX");
         assert!(keyboard.filter(&mut view, None));
         let legacy = build(&view.input_filter);
         assert_eq!(legacy.hits.len(), 3);
@@ -710,7 +731,7 @@ mod tests {
         assert!(!keyboard.filter(&mut view, Some("x")));
         view.route(open, &model);
         keyboard.sync_menu(&mut view, &full.hits);
-        assert_eq!(keyboard.key(&full.hits, NamedKey::Enter, false), [Action::Tap(action(REV, "input-dismiss"))]);
+        assert!(keyboard.key(&full.hits, NamedKey::Enter, false).is_empty());
         assert!(keyboard.filter(&mut view, Some("irrelevant")));
         assert!(keyboard.escape(&mut view));
         assert!(view.input_filter.is_empty());

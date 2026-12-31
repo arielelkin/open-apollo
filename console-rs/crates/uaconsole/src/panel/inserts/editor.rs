@@ -448,6 +448,61 @@ mod tests {
     }
 
     #[test]
+    fn catalog_toggle_retains_keyboard_focus_through_pending_and_confirmed_redraws() {
+        use NamedKey::*;
+        let assets = assets();
+        let effect = InputEffect::lookup("maag").unwrap();
+        let positions = InputPositions::new(std::array::from_fn::<_, 8, _>(|i| effect.default_position(i)));
+        let i = (0..positions.len()).find(|&i| effect.maximum(i) == 1).unwrap();
+        let initial = positions[i];
+        let next = 1 - initial;
+        for pointer in [false, true] {
+            let mut fx = InputEditor { effect, positions, ..FX };
+            let mut editor = Editor::new(0, fx);
+            let mut ui = Ui::new(&assets);
+            editor.draw(&mut ui, AREA, fx);
+            let mut keyboard = Keyboard::default();
+            let mut view = ViewState::default();
+            view.input_menu = Some(action("input-menu-8", "input-edit 0 17"));
+            keyboard.sync_menu(&mut view, &ui.hits);
+            let first = if pointer {
+                let (x, y) = ui.hits[i + 2].rect.center();
+                keyboard.hover(&ui.hits, x, y);
+                keyboard.clear();
+                let click = Interaction::default().pointer_down(&ui.hits, x, y, false);
+                keyboard.follow_editor_click(&ui.hits, &click, x, y);
+                click
+            } else {
+                for _ in 0..=i {
+                    keyboard.key(&ui.hits, Tab, false);
+                }
+                keyboard.key(&ui.hits, Enter, false)
+            };
+            assert_eq!(editor.edit(&first[0]), Some((i, next)));
+            editor.submitted = Some((i, next, Instant::now()));
+            fx.pending = true;
+            editor.draw(&mut ui, AREA, fx);
+            keyboard.sync_menu(&mut view, &ui.hits);
+            let reverse = Action::Tap(ui.hits[i + 2].id.clone());
+            assert_ne!(first, [reverse.clone()]);
+            assert_eq!(keyboard.key(&ui.hits, Enter, false), [reverse.clone()]);
+            assert!(editor.edit(&reverse).is_none());
+            fx.pending = false;
+            fx.positions[i] = next;
+            editor.draw(&mut ui, AREA, fx);
+            keyboard.sync_menu(&mut view, &ui.hits);
+            let mut marks = rack::DrawList::default();
+            keyboard.draw(&ui.hits, &mut marks);
+            assert_eq!(marks.len(), 2);
+            let arrow = if initial == 1 { ArrowUp } else { ArrowDown };
+            let steps = keyboard.key(&ui.hits, arrow, false);
+            assert_eq!(editor.edit(&steps[0]), Some((i, initial)));
+            assert_eq!(keyboard.key(&ui.hits, Space, false), [reverse.clone()]);
+            assert_eq!(editor.edit(&reverse), Some((i, initial)));
+        }
+    }
+
+    #[test]
     fn both_extended_strips_offer_every_confirmed_control_and_reset_to_exact_defaults() {
         let assets = assets();
         for effect in [InputEffect::Neve88Legacy, InputEffect::Neve88] {

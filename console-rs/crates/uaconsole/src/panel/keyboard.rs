@@ -101,8 +101,11 @@ impl Keyboard {
                 rows.iter().position(|hit| !inserts::explicit_choice(hit))
             }
             MenuFocus::Hover(index, control) | MenuFocus::Navigation(index, control) => {
-                // Available actions can change without closing the menu.
-                rows.get(*index).filter(|hit| hit.id.control == *control).map(|_| *index)
+                // Keep focus on the same toggle parameter as its next value changes.
+                rows.get(*index).filter(|hit| match (&hit.id.control, control) {
+                    (Control::PluginStep(a, _), Control::PluginStep(b, _)) => a == b,
+                    (current, focused) => current == focused,
+                }).map(|_| *index)
             }
         }
     }
@@ -179,6 +182,15 @@ impl Keyboard {
         true
     }
 
+    pub fn follow_editor_click(&mut self, hits: &[Hit], actions: &[Action], x: f32, y: f32) {
+        let [Action::Tap(id)] = actions else { return };
+        if !matches!(id.control, Control::PluginStep(..)) || !inserts::editor::belongs(id) { return; }
+        // Use the clicked row even when artwork and named controls share an ID.
+        if let Some(index) = rows(hits).iter().rposition(|hit| hit.id == *id && hit.rect.contains(x, y)) {
+            self.menu_focus = Some(MenuFocus::Hover(index, id.control.clone()));
+        }
+    }
+
     pub fn press(
         &mut self, hits: &[Hit], key: NamedKey, physical: PhysicalKey, shift: bool, repeat: bool, desktop: bool,
     ) -> Vec<Action> {
@@ -252,11 +264,14 @@ impl Keyboard {
                 return inserts::editor::step_button(hit, matches!(key, ArrowUp | ArrowRight));
             }
             if matches!(key, Enter | Space) {
-                let hit = self.menu_index(hits).map_or(dismiss, |i| &rows[i]);
-                if (!editor && matches!(self.menu_focus, Some(MenuFocus::Hover(..))))
-                    || (inserts::explicit_choice(hit) && !matches!(self.menu_focus, Some(MenuFocus::Navigation(..)))) {
-                    return vec![];
-                }
+                let hit = match self.menu_index(hits) {
+                    Some(i) => &rows[i],
+                    None if editor => dismiss,
+                    None => return vec![],
+                };
+                let navigated = matches!(self.menu_focus, Some(MenuFocus::Navigation(..)));
+                if !editor && !navigated && (matches!(self.menu_focus, Some(MenuFocus::Hover(..)))
+                    || inserts::explicit_choice(hit)) { return vec![]; }
                 if !editor || inserts::dismiss(hit) { self.menu_focus = None; }
                 if !matches!(hit.kind, HitKind::Tap) { return vec![]; }
                 return vec![Action::Tap(hit.id.clone())];
@@ -307,12 +322,14 @@ impl Keyboard {
     }
 
     pub fn draw(&self, hits: &[Hit], list: &mut DrawList) {
-        if hits.first().is_some_and(inserts::dismiss) {
+        if let Some(dismiss) = hits.first().filter(|h| inserts::dismiss(h)) {
             let rows = rows(hits);
             if let Some(hit) = self.menu_index(hits).map(|i| &rows[i]) {
                 let rect = hit.rect;
                 list.push(Draw::Fill { rect, color: houston::Rgba { a: 0.14, ..super::GREEN } });
-                list.push(Draw::Fill { rect: Rect { w: 2.0, ..rect }, color: super::GREEN });
+                if !matches!(self.menu_focus, Some(MenuFocus::Hover(..))) || inserts::editor::belongs(&dismiss.id) {
+                    list.push(Draw::Fill { rect: Rect { w: 2.0, ..rect }, color: super::GREEN });
+                }
             }
             return;
         }
