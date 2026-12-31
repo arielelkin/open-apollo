@@ -20,7 +20,8 @@ def synthetic(ident, record):
             *[[1, 4, 0x01000000 + k, 0] for k in range(20, 28)],
             [1, 18, 8, 0], [1, 12, 0x0a000010, 0]]
     delay = 145 if record and ident == 2190 else 200
-    commands = write(1, {4: 0 if record else 4, 16: delay}) + write(11, {7: 42})
+    commands = write(1, {4: 0 if record else 4}) + write(1, {16: delay})
+    commands += write(1, {1: 1, 2: 1, 5: 256, 8: 0, 16: delay}) + write(11, {7: 42})
     commands += write(10, {1: 1, 2: 1, 4: 4 if record else 0})
     recipe = dict(private_rows=rows, commands=commands, render_id=ident, scratch=[ident, 1, 0],
                   resources=[*range(5), ident])
@@ -58,7 +59,7 @@ def local_inputs():
     if not root or not (Path(root) / "neve88-rec").exists():
         pytest.skip("optional combined input transcripts")
     return {code: d.load_bundle(Path(root) / key.removeprefix("1176-"), key=key)
-            for key, code in d.INPUT_CODES.items()}
+            for key, code in d.INPUT_CODES.items() if code <= 20}
 
 
 def test_local_pins_and_costs(monkeypatch):
@@ -70,6 +71,8 @@ def test_local_pins_and_costs(monkeypatch):
     from twin_service import profile, validation
 
     kernel = (driver / "ua_mkii_classic.h").read_text()
+    for bundle in inputs.values():
+        assert recipe_pin(json.loads(bundle.startup)[0][1]) in kernel
     seen = set()
     for length in range(2, 5):
         for codes in product(inputs, repeat=length):
@@ -79,7 +82,7 @@ def test_local_pins_and_costs(monkeypatch):
             steps, _, _ = chain.compose(calls, record=inputs[codes[0]].key.endswith("-rec"))
             recipe = steps[0][1]
             pin = recipe_pin(recipe)
-            assert pin in kernel and pin not in seen
+            assert pin not in seen
             seen.add(pin)
             for canceled in (False, True):
                 modules = len(recipe["resources"]) - 5
@@ -164,3 +167,126 @@ def test_local_conflict_keeps_both_banks_and_lost_route_stops_chain(rig, monkeyp
     with pytest.raises(RuntimeError):
         host.input_set(1, 8192, effect=1)
     assert sum(step[0] == "write" for step in memory.calls) == 2
+
+
+def test_physical_adapter_preserves_sequence_and_isolates_failed_reads():
+    from legacy_1176_table import Edit
+
+    class Virtual:
+        values = (0,)
+        observations = ((7, 11, (0,)),)
+
+        def plan(self, target):
+            assert self.values == (0,)
+            self.pending = Edit(target, tuple(write(7, {11: 42})), self.observations, ((7, 11, (42,)),))
+            return self.pending
+
+        def commit(self, edit, observed):
+            assert self.pending is edit and observed == edit.after
+            self.values = edit.values
+
+    table = chain._InputTable(Virtual(), 2)
+    assert table.observations == ((11, 11, (0,)),)
+    first = table.plan((1,))
+    assert first.words == tuple(write(11, {11: 42}))
+    assert first.before == table.observations and first.after == ((11, 11, (42,)),)
+    table.cancel_unpublished(first)
+    assert table.values == (0,)
+    repeat = table.plan((1,))
+    assert repeat == first
+    with pytest.raises(ValueError):
+        table.commit(repeat, ((7, 11, (42,)),))
+    with pytest.raises(RuntimeError):
+        table.plan((1,))
+    with pytest.raises(ValueError, match="observation"):
+        _ = chain._InputTable(Virtual(), 1).observations
+
+
+@pytest.mark.parametrize("record", [False, True])
+def test_summed_print_delay_and_final_tap(record):
+    ids = (2130, 2054, 2067)
+    steps, positions, route = chain.compose([synthetic(i, record) for i in ids], record=record)
+    memory = _shadow(steps[0][1]["commands"])
+    assert memory[1, 16] == (113 if record else 200)
+    assert ["read", 1, 16, [memory[1, 16]]] in steps
+    assert [memory[i, 4] for i, _ in positions] == [0, 0, 4 if record else 0]
+    assert all(memory[r, w] == value for r, w, value in route)
+
+
+@pytest.mark.parametrize("key", [key for key, code in d.INPUT_CODES.items() if code >= 65])
+def test_local_physical_classic(rig, monkeypatch, key):
+    """OA_TEST_INPUT_CLASSICS holds physical startups and banks/<title>."""
+    root = os.environ.get("OA_TEST_INPUT_CLASSICS")
+    if not root:
+        pytest.skip("optional local mono profiles and physical startups")
+    driver = Path(__file__).resolve().parents[2] / "driver"
+    monkeypatch.syspath_prepend(str(driver / "twin-service"))
+    monkeypatch.syspath_prepend(str(driver / "tests"))
+    from test_mkii_classic import recipe_pin
+    from twin_service import validation
+
+    base, mode = key.split("-")
+    cost = validation.INPUT_COST[base]
+    bundle = d.load_bundle(Path(root) / key, key=key)
+    bank = d.load_bundle(Path(root) / "banks" / base, key=base)
+    assert recipe_pin(json.loads(bundle.startup)[0][1]) in (driver / "ua_mkii_classic.h").read_text()
+    host, memory = editable_lease(rig, bundle, bank, int(mode == "mon"))
+    assert host.start()
+    assert (host.render_id, host.uploads, host.fills, host.tx, host.writes) == (
+        *cost.startup[:-1], cost.startup.writes + (mode == "mon"))
+    initial = host._controls.values
+    for i, top in enumerate(validation.INPUT_MAXIMA[base]):
+        tx, writes = host.tx, host.writes
+        target = 0 if initial[i] else top
+        assert host.input_set(i, target) == target
+        assert (host.tx - tx, host.writes - writes) == cost.edits[i]
+        assert memory.calls[-4:] == [["read", r, w, (v,)] for r, w, v in host._route]
+    for i in reversed(range(len(cost.edits))):
+        assert host.input_set(i, initial[i]) == initial[i]
+    assert host._controls.values == initial
+    host.destroy(running=True)
+    capture = Path(root) / (key + ".jsonl")
+    if capture.is_file():
+        from tools.build_input_1176 import verify_classic
+        table = chain.input_table(base, json.loads(bank.startup), json.loads(bundle.startup), bank.table)
+        verify_classic(table, map(json.loads, capture.read_bytes().splitlines()))
+        assert table.values == initial
+
+
+@pytest.mark.parametrize("names", [
+    ("gray", "1176", "eqp"), ("maag", "1176se", "helios"), ("ae", "la2"),
+    ("eqp", "ua610b", "pultecpro"), ("silver", "gray"), ("la2a", "1176se", "eqp", "helios")])
+@pytest.mark.parametrize("mode", ["rec", "mon"])
+def test_local_mixed_chain_accounting(rig, monkeypatch, names, mode):
+    if not {"OA_TEST_INPUT_CLASSICS", "OA_TEST_INPUT_BANK", "OA_TEST_INPUT_1176"} <= os.environ.keys():
+        pytest.skip("optional mixed physical profiles")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "driver/twin-service"))
+    from twin_service import validation
+
+    monkeypatch.setattr(d, "FILES", _PINNED_FILES)
+    root = Path(os.environ["OA_TEST_INPUT_CLASSICS"])
+    members = []
+    for name in names:
+        key = name + "-" + mode
+        if name == "1176":
+            bundle = d.load_bundle(Path(os.environ["OA_TEST_INPUT_1176"]) / mode, key=key)
+            bank = d.load_bundle(os.environ["OA_TEST_INPUT_BANK"])
+        else:
+            bundle = d.load_bundle(root / key, key=key)
+            bank = d.load_bundle(root / "banks" / name, key=name)
+        members.append((bundle, bank))
+    host, memory = editable_lease(rig, *members[0], additional=members[1:])
+    for ident in host.render_ids:
+        rig.words[ident - d.plugin_license.BOARD_BASE] = 0x81000000
+    assert host.start()
+    edits = []
+    for index, name in enumerate(names):
+        for knob, top in enumerate(validation.INPUT_MAXIMA[name]):
+            target = 0 if host._input_controls[index].values[knob] else top
+            assert host.input_set(knob, target, effect=index) == target
+            edits.append(1)
+    item = validation.Insert(key=host.key, additional=tuple(d.INPUT_CODES[b.key] for b, _ in members[1:]),
+                             input_edits=tuple(edits), edits=len(edits), other_refusals=(0,) * (len(names) - 1))
+    assert item.chain_usage() == (host.render_id, host.uploads, host.fills, host.tx, host.writes)
+    assert memory.calls[-len(host._route):] == [["read", r, w, (v,)] for r, w, v in host._route]
+    host.destroy(running=True)

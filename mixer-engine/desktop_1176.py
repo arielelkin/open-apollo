@@ -26,8 +26,44 @@ MODULES = (
     "ed3228beb03982495f11d75069bce767a17e710a4e5e9319e09899eb584f22d9",
 )
 INPUT_CODES = {"1176-rec": 13, "1176-mon": 14, "neve88legacy-rec": 17,
-               "neve88legacy-mon": 18, "neve88-rec": 19, "neve88-mon": 20}
+               "neve88legacy-mon": 18, "neve88-rec": 19, "neve88-mon": 20,
+               "gray-rec": 65, "gray-mon": 66,
+               "maag-rec": 67, "maag-mon": 68,
+               "eqp-rec": 69, "eqp-mon": 70,
+               "silver-rec": 71, "silver-mon": 72,
+               "la2-rec": 73, "la2-mon": 74,
+               "la2a-rec": 75, "la2a-mon": 76,
+               "1176se-rec": 77, "1176se-mon": 78,
+               "reva-rec": 79, "reva-mon": 80,
+               "ae-rec": 81, "ae-mon": 82,
+               "helios-rec": 83, "helios-mon": 84,
+               "pultecpro-rec": 85, "pultecpro-mon": 86,
+               "ua610b-rec": 87, "ua610b-mon": 88}
 INPUT_STARTUPS = {
+    "gray-rec": "7d3e376fb6571025b8677f8a3bf7a1b76f6e5dc00eb63e78ae9c07f7f67628c1",
+    "gray-mon": "8676886eae3cc4a2a080f5aa7d9ac163d843ef296ba1689e69e2c7c7e7978d21",
+    "maag-rec": "e811ef0a49117f79d1e4ecb2ae4f398af2b3af1b1990868e41f075ec2aa203ab",
+    "maag-mon": "4e28b6db3bdc235ea824184e62e0625a3c5a50835f97ee0c62d27ef194113592",
+    "eqp-rec": "81c7a6be344c64c57805d2be12e8dc317a2d9ffa94ee46aaf291e65d206bc412",
+    "eqp-mon": "736ad8444458c16960876c3159e5c6adb26fdeade718e419087164783eb1af94",
+    "silver-rec": "8782e8b3f8523e76363092f009dafa88cbc477345e6d36f34326514fd65bf6bd",
+    "silver-mon": "bf23a9c86f9a0bb7a48d8275b5cbb259036a2268fe8b55b169b38ce3da7844b8",
+    "la2-rec": "6da7019be3848387b70a386eed8bb74c2abef26e4370db3e95aa74a6f91ff289",
+    "la2-mon": "0104f650b62d4ec9ad55b75d8fd125f6b8e0a4c63f8c12a341ff093befbac503",
+    "la2a-rec": "da428c3c3700373bb89b388c12d9d0548f02df423d97c7740251286d6ae2236f",
+    "la2a-mon": "5e84e48f4a71988104bb6976e9f42e7a605fdf64dd4092f5cd77d68f1c6a5c02",
+    "1176se-rec": "0075e5e49782a65198698689075b8f168dba0af0260f202530911658138a155b",
+    "1176se-mon": "cdc617c0aaa8ac8891709644e969f52b51c8a41ad56e4bc2e07117fae218795b",
+    "reva-rec": "3b8ce8ee40c42473c6a62fefc2d4f0ab67a26acf36db84e78bf299a85f51925b",
+    "reva-mon": "4c533ebbba106a04a018e851ad9492d949d98e9c48ee57b37b60e7bf8b4518fe",
+    "ae-rec": "6df054977fe8380f2465452b7e13573f57d870db20ff6a419db5969bbfaac9d3",
+    "ae-mon": "35ebac8056fe63cc7439bc6b71e9df151c7fe106ada17e153093d4b908d63c74",
+    "helios-rec": "7a3d10ad72e41534019d59187491441958877606e7af67571d56e826273779fd",
+    "helios-mon": "665a15e224d8cbe1fcc497d570d92d56be1aee6936331ac4a14ea0dca1d3a3f9",
+    "pultecpro-rec": "5dd6da588e536e330b1ccf5956258b13a8adc3198a40ab3acde9cc84c4035949",
+    "pultecpro-mon": "b3c66a222312e0e89ee1075bb3823d723b1fbc09d8aad477408b4ed847ea907a",
+    "ua610b-rec": "a8d87ef4c91c5c3fb3540ef4972ee57a282e3e6dcd6328a435bd6309cab6b607",
+    "ua610b-mon": "000526aef015f6b72a6a655a431872400afd599c5adf7281882bf7dd71ede1b0",
     "neve88legacy-rec": "bd91a4b3abb2e1ca21ab9d7328941db41e634c2d5959fbb0ec433cea2538f776",
     "neve88legacy-mon": "c676a355e32a0ef3a55087d40203a0edd927c27b88c187b68b679ec847a5ac6b",
     "neve88-rec": "a939c1b26f30d04fbce775684b4f68319ac4764b18d6124c928f72ab78fe97a1",
@@ -217,7 +253,7 @@ class Host:
         base, mode = self.key.rsplit("-", 1)
         if bank is None:
             if base != "1176":
-                raise ValueError("88RS input requires its matching mono bank")
+                raise ValueError("physical input requires its matching mono bank")
             return
         if bank.key != base or bank.modules != bundle.modules:
             raise ValueError("physical input and control bank differ")
@@ -229,13 +265,17 @@ class Host:
             self._table = load_input_table(bank.table, FILES["legacy1176.bin"])
         else:
             import desktop_classics
-            from neve_table import load_input_table
 
             profile = desktop_classics.PROFILES[base]
             self.render_id = profile.render_id
             source = desktop_classics.startup(base, bank.startup)
-            self._table = load_input_table(bank.table, profile.controls, key=base,
-                                           startup=source, physical=self._calls)
+            if base in desktop_classics.NEVE88:
+                from neve_table import load_input_table
+                self._table = load_input_table(bank.table, profile.controls, key=base,
+                                               startup=source, physical=self._calls)
+            else:
+                from desktop_chain import input_table
+                self._table = input_table(base, source, self._calls, bank.table)
         self._route = ((0, 7, 2118), (0, 9, self.render_id),
                        (1, 4, 4 if mode == "mon" else 0), (10, 4, 4 if mode == "rec" else 0))
         if (self._calls[-8] != ["start"] or self._calls[-1] != ["read", 0, 7, [2118]]

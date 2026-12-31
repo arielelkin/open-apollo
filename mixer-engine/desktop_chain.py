@@ -5,16 +5,87 @@ Like native_chain_composer.compose, share the carrier and module references,
 rebase each effect's private rows, and tap only the Mic strip or the last
 effect. No mapper, plug-in code or extra source data in the service.
 """
+from copy import copy
+
+import desktop_classics
+from legacy_1176_table import Edit
 from native_carrier import MAX_COMMAND_WORDS, MIC_CARRIER, blocks, check, write
 
 
-def _shift(commands, base, size):
+def _shift(commands, base, size, *, source=10):
     result = []
     for header, addr, *body in blocks(commands):
-        if not 10 <= addr >> 24 < 10 + size:
+        if not source <= addr >> 24 < source + size:
             raise ValueError("control leaves its source effect")
-        result.extend((header, addr + ((base - 10) << 24), *body))
+        result.extend((header, addr + ((base - source) << 24), *body))
     return result
+
+
+class _InputTable:
+    """Expose a pinned Virtual bank at Mic row 10, preserving transaction identity."""
+
+    def __init__(self, table, size):
+        self._table = table
+        self._size = size
+        self._pending = self._candidate = None
+        self._retired = False
+
+    def _move(self, reads):
+        if any(not 6 <= row < 6 + self._size for row, _, _ in reads):
+            raise ValueError("observation leaves its source effect")
+        return tuple((row + 4, offset, data) for row, offset, data in reads)
+
+    @property
+    def values(self):
+        return self._table.values
+
+    @property
+    def observations(self):
+        return self._move(self._table.observations)
+
+    def quantize(self, target):
+        return self._table.quantize(target)
+
+    def plan(self, target):
+        if self._retired or self._pending is not None:
+            raise RuntimeError("retired or unconfirmed physical edit")
+        # These tables plan against a copy of the proposed memory and
+        # only replace their current state on commit. Keep the original
+        # bank (including its sequence) until the driver accepts the edit.
+        candidate = copy(self._table)
+        plan = candidate.plan(target)
+        if plan is None:
+            return None
+        words = tuple(_shift(plan.words, 10, self._size, source=6))
+        self._candidate = candidate, plan
+        self._pending = Edit(plan.values, words, self._move(plan.before), self._move(plan.after))
+        return self._pending
+
+    def _take(self, edit):
+        if self._retired or edit is None or edit is not self._pending:
+            self._retired = True
+            raise ValueError("unexpected physical edit")
+        candidate = self._candidate
+        self._candidate = self._pending = None
+        return candidate
+
+    def cancel_unpublished(self, edit):
+        self._take(edit)
+
+    def commit(self, edit, observed):
+        candidate, plan = self._take(edit)
+        self._retired = True
+        if type(observed) is not tuple or observed != edit.after or any(type(r) is not int for r, _, _ in observed):
+            raise ValueError("unconfirmed physical edit")
+        candidate.commit(plan, tuple((r - 4, o, data) for r, o, data in observed))
+        self._table = candidate
+        self._retired = False
+
+
+def input_table(key, source, physical, bank):
+    desktop_classics.check_input(key, source, physical)
+    size = len(physical[0][1]["private_rows"]) - 10
+    return _InputTable(desktop_classics.load_table(key, source, bank), size)
 
 
 def service_at(service, base, size):
@@ -34,17 +105,29 @@ def compose(calls, *, record):
         raise ValueError("invalid physical chain")
     recipes = [steps[0][1] for steps in calls]
     ids = [r["render_id"] for r in recipes]
-    # One newer 88RS contributes 55 samples when printed. Two already
-    # exceed CREATE. Take the matching carrier, including its delay writes.
-    source = ids.index(2190) if 2190 in ids else 0
+    if any(ident not in desktop_classics.INPUT_LATENCY for ident in ids):
+        raise ValueError("unsupported physical title")
+    # Preserve the original 88RS chains byte for byte. Otherwise use the
+    # first provider's own Mic initializer as native_chain_composer does.
+    source = ids.index(2190) if 2190 in ids and set(ids) <= {2054, 2080, 2190} else 0
     carrier = recipes[source]
+    delay = 200 - (sum(desktop_classics.INPUT_LATENCY[i] for i in ids) if record else 0)
+    if delay < 0:
+        raise ValueError("physical chain exceeds record delay")
     length = 1 + len(ids)
     head = {0: 0x40000000, 1: 1, 2: 1, 4: 0x22, 5: length, 7: MIC_CARRIER}
     head.update({9 + 2*i: ident for i, ident in enumerate(ids)})
     commands = write(0, head)
-    for block in blocks(carrier["commands"]):
-        if 1 <= block[1] >> 24 < 10:
-            commands.extend(block)
+    strip = [block for block in blocks(carrier["commands"]) if 1 <= block[1] >> 24 < 10]
+    # Only the last active geometry sets the chain's printed delay.
+    # Preserve the source's earlier, title-specific Mic delay override.
+    if record:
+        if (strip[-2][:3] != (0x140004, 0x01000010, 0)
+                or strip[-1] != tuple(write(1, {1: 1, 2: 1, 5: 256, 8: 0, 16: strip[-2][-1]}))):
+            raise ValueError("unexpected physical delay blocks")
+        strip[-1] = (*strip[-1][:-1], delay)
+    for block in strip:
+        commands.extend(block)
     rows = [[1, 6 + 2*length, 0xffffffff, 0], *carrier["private_rows"][1:10]]
     resources = []
     before, after = [], []
@@ -52,14 +135,15 @@ def compose(calls, *, record):
         if step == ["start"]:
             break
         if step[1] < 10 and step[1:3] not in ([0, 7], [0, 9], [1, 4]):
+            if step[1:3] == [1, 16]:
+                step = ["read", 1, 16, [delay]]
             before.append(["read", 0, 4, [0x22, length]] if step[1:3] == [0, 4] else step)
     after.extend(before[:2])
     route = [(1, 4, 0 if record else 4)]
     placement = []
     for i, (recipe, steps) in enumerate(zip(recipes, calls)):
         private = recipe["private_rows"]
-        if (private[:10] != carrier["private_rows"][:10] or recipe["resources"][:5] != carrier["resources"][:5]
-                or recipe["render_id"] not in (2054, 2080, 2190)):
+        if private[:10] != carrier["private_rows"][:10] or recipe["resources"][:5] != carrier["resources"][:5]:
             raise ValueError("different physical carriers")
         base, size = len(rows), len(private) - 10
         placement.append((base, size))

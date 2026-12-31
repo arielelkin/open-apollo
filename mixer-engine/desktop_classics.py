@@ -145,3 +145,61 @@ def write_count(commands):
         count += 1
         i += length
     return count
+
+
+# Confirmed by the physical MON and REC startup transcripts. In REC the
+# printed path consumes this many samples of the 200-sample carrier delay.
+INPUT_LATENCY = {
+    2054: 0, 2080: 0, 2190: 55, 2130: 56, 2153: 0, 2067: 31,
+    2075: 0, 2070: 0, 2120: 55, 2077: 31, 2076: 31, 2122: 55,
+}
+
+
+def _effect_blocks(words, base):
+    """Compare every initializer in order, preserving repeated addresses and masks."""
+    cursor = 0
+    effect = []
+    while cursor < len(words):
+        length = words[cursor] & 0xffff
+        if words[cursor] >> 16 != 0x14 or not 4 <= length <= len(words)-cursor:
+            raise ValueError("invalid initializer")
+        row, offset = divmod(words[cursor+1], 1 << 24)
+        if row >= base:
+            effect.append((row-base, offset, *words[cursor+2:cursor+length]))
+        cursor += length
+    return effect
+
+
+def check_input(key, startup, physical):
+    """Both transcripts are independently pinned by the owner before binding."""
+    action, recipe = physical[0]
+    source = startup[0][1]
+    if (action != "create" or recipe["render_id"] != PROFILES[key].render_id
+            or tuple(recipe["input_pair"]) not in ((0, 32), (1, 32))
+            or recipe["stage"] is not True or recipe["chain"] is not True or recipe["dsp"] != 1
+            or recipe.get("unison") or recipe["resources"] != source["resources"]
+            or recipe["scratch"] != source["scratch"]
+            or [call[0] for call in physical if call[0] != "read"] != ["create", "start"]):
+        raise ValueError("unexpected mono input route")
+    original = _effect_blocks(source["commands"], 6)
+    moved = _effect_blocks(recipe["commands"], 10)
+    if (not original or not moved or original[-1] != (0, 1, 2, 1, 1, 4)
+            or moved[-1] not in ((0, 1, 2, 1, 1, 0), (0, 1, 2, 1, 1, 4))
+            or moved[:-1] != original[:-1]):
+        raise ValueError("input initializer differs")
+    tap = moved[-1][-1]
+    split = physical.index(["start"])
+    delay = 200 - (INPUT_LATENCY[recipe["render_id"]] if tap else 0)
+    if ["read", 1, 16, [delay]] not in physical[1:split]:
+        raise ValueError("unexpected input delay")
+    for segment in (physical[1:split], physical[split+1:]):
+        if any(["read", r, o, data] not in segment for r, o, data in (
+                (0, 7, [2118]), (0, 9, [PROFILES[key].render_id]), (1, 4, [4-tap]),
+                (10, 1, [1, 1]), (10, 4, [tap]))):
+            raise ValueError("unconfirmed input taps or carrier")
+    expected = [(r+4, o, data) for call in startup if call[0] == "read"
+                for _, r, o, data in (call,) if r >= 6 and (r, o) != (6, 4)]
+    actual = [(r, o, data) for call in physical if call[0] == "read"
+              for _, r, o, data in (call,) if r >= 10 and (r, o) != (10, 4)]
+    if actual != expected:
+        raise ValueError("relocated startup observations differ")

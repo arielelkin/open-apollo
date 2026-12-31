@@ -343,61 +343,12 @@ def load_table(raw_bytes, expected_sha256, *, key, startup):
         raise ValueError("incomplete 88RS startup observations") from error
 
 
-def _effect_blocks(words, base):
-    """Compare every initializer in order, preserving repeated addresses and masks."""
-    cursor = 0
-    effect = []
-    while cursor < len(words):
-        length = words[cursor] & 0xffff
-        if words[cursor] >> 16 != 0x14 or not 4 <= length <= len(words)-cursor:
-            raise ValueError("invalid 88RS initializer")
-        row, offset = divmod(words[cursor+1], 1 << 24)
-        if row >= base:
-            effect.append((row-base, offset, *words[cursor+2:cursor+length]))
-        cursor += length
-    return effect
-
-
-def _check_input(key, startup, physical):
-    """Both transcripts are independently pinned by the owner before binding."""
-    action, recipe = physical[0]
-    source = startup[0][1]
-    if (action != "create" or recipe["render_id"] != _IDS[key]
-            or tuple(recipe["input_pair"]) not in ((0, 32), (1, 32))
-            or recipe["stage"] is not True or recipe["chain"] is not True or recipe["dsp"] != 1
-            or recipe.get("unison") or recipe["resources"] != source["resources"]
-            or recipe["scratch"] != source["scratch"]
-            or [call[0] for call in physical if call[0] != "read"] != ["create", "start"]):
-        raise ValueError("unexpected 88RS mono input route")
-    original = _effect_blocks(source["commands"], 6)
-    moved = _effect_blocks(recipe["commands"], 10)
-    if (not original or not moved or original[-1] != (0, 1, 2, 1, 1, 4)
-            or moved[-1] not in ((0, 1, 2, 1, 1, 0), (0, 1, 2, 1, 1, 4))
-            or moved[:-1] != original[:-1]):
-        raise ValueError("88RS input initializer differs")
-    tap = moved[-1][-1]
-    split = physical.index(["start"])
-    delay = 145 if key == "neve88" and tap == 4 else 200
-    if ["read", 1, 16, [delay]] not in physical[1:split]:
-        raise ValueError("unexpected 88RS input delay")
-    for segment in (physical[1:split], physical[split+1:]):
-        if any(["read", r, o, data] not in segment for r, o, data in (
-                (0, 7, [2118]), (0, 9, [_IDS[key]]), (1, 4, [4-tap]),
-                (10, 1, [1, 1]), (10, 4, [tap]))):
-            raise ValueError("unconfirmed 88RS input taps or carrier")
-    expected = [(r+4, o, data) for call in startup if call[0] == "read"
-                for _, r, o, data in (call,) if r >= 6 and (r, o) != (6, 4)]
-    actual = [(r, o, data) for call in physical if call[0] == "read"
-              for _, r, o, data in (call,) if r >= 10 and (r, o) != (10, 4)]
-    if actual != expected:
-        raise ValueError("relocated 88RS startup observations differ")
-
-
 def load_input_table(raw_bytes, expected_sha256, *, key, startup, physical):
     """Reuse the pinned Virtual bank for a fresh ordinary Mic strip REC or MON lease."""
     table = load_table(raw_bytes, expected_sha256, key=key, startup=startup)
+    from desktop_classics import check_input
     try:
-        _check_input(key, startup, physical)
+        check_input(key, startup, physical)
     except (IndexError, KeyError, TypeError) as error:
         raise ValueError("incomplete 88RS input startup") from error
     table._delta = 4

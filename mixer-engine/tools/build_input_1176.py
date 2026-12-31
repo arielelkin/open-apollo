@@ -3,8 +3,8 @@
 
 Run offline with --bundle (mono mapper JSON), --module-store (oa-assets DSP
 directory), --dsp (strip Bills), --mode (mon or rec) and --out (new directory).
-By default this builds 1176LN Legacy. For an ordinary 88RS insert supply
---key neve88 or neve88legacy and --virtual pointing at the matching pinned
+By default this builds 1176LN Legacy. For another pinned mono title supply
+--key and --virtual pointing at the matching pinned
 mono profile (startup.json and controls.bin). To verify all physical edits
 also supply --sdk and --capture (new private JSONL file). No device access.
 """
@@ -24,6 +24,7 @@ from plugin_twin_mkii import LEGACY_1176LN, TwinMonoInsert, _checked_bundle
 from tools.build_1176 import legacy_entry, offline_session
 
 
+KEYS = tuple(k.removesuffix("-rec") for k in INPUT_STARTUPS if k.endswith("-rec"))
 MODES = tuple(key.removeprefix("1176-") for key in INPUT_STARTUPS if key.startswith("1176-"))
 
 
@@ -71,24 +72,69 @@ def compile_data(path, module_store, dsp, mode):
     return files
 
 
-def compile_neve(key, path, module_store, dsp, mode, virtual, *, capture_path=None):
-    import desktop_classics
-    import neve_table
+def capture_classic(key, spec, provider, state, driver, tx, confirm):
+    """Exercise all native setters alone, then against other edited values."""
     from tools import build_virtual as v
 
-    class InputRehearsal(v.Rehearsal):
-        console_effects = (2080, 2190)
+    def positions():
+        return [round(state.get_value(f"{provider.slot}/parameters/{i}/NormalizedValue") * top)
+                for i, top in enumerate(provider.maxima)]
+
+    ids = spec["ordinals"]
+    initial = before = positions()
+    if ([initial[i] for i in ids] != spec["defaults"]
+            or [provider.maxima[i] for i in ids] != spec["maxima"]):
+        raise ValueError("unexpected physical class positions")
+    changes = [(i, 0 if default else top) for i, (default, top)
+               in enumerate(zip(spec["defaults"], spec["maxima"]))]
+    restore = list(enumerate(spec["defaults"]))
+    isolated = [step for pair in zip(changes, restore) for step in pair]
+    for index, value in (*isolated, *changes, *reversed(restore)):
+        ordinal = ids[index]
+        driver.calls.clear()
+        field = f"parameters/{ordinal}/NormalizedValue"
+        confirm(tx.control(provider.slot, field, value / provider.maxima[ordinal]))
+        after = positions()
+        v.check_change(key, before, after, ordinal, value)
+        yield index, tuple(after[j] for j in ids), driver.calls.copy()
+        before = after
+    if initial != before:
+        raise ValueError("incomplete physical factory restore")
+
+
+def verify_classic(table, records):
+    from tools.compile_classic import _readback
+
+    for index, values, calls in records:
+        target = (*values, *([0] * (len(table.values) - len(values))))
+        if [i for i, x in enumerate(target) if x != table.values[i]] != [index]:
+            raise ValueError("unexpected physical knob")
+        split, = (i for i, call in enumerate(calls) if call[0] == "write")
+        edit = table.plan(target)
+        if (edit is None or edit.words != tuple(calls[split][1])
+                or edit.before != _readback(calls[:split])):
+            raise ValueError(f"physical mapper transaction differs at {index}")
+        table.commit(edit, _readback(calls[split+1:]))
+
+
+def compile_mono(key, path, module_store, dsp, mode, virtual, *, capture_path=None):
+    import desktop_classics
+    from tools import build_virtual as v
 
     def mapper(bundle, digest, entry, modules, index):
         data = _checked_bundle(bundle, digest, entry, "mono", 1)
         return StartupOnly(bundle, index, data=data, module_store=modules)
 
-    if key not in ("neve88legacy", "neve88") or mode not in MODES:
-        raise ValueError("expected a mono 88RS and mon or rec")
+    if key not in KEYS or key == "1176" or mode not in MODES:
+        raise ValueError("expected a mono title and mon or rec")
     calls = desktop_classics.startup(key, (virtual / "startup.json").read_bytes())
     bank = (virtual / "controls.bin").read_bytes()
     spec = json.loads((v.ROOT / "vst3/classics.json").read_bytes())[key]
     entry = v.checked_entry(json.loads((module_store / "manifest.json").read_bytes()), key, spec)
+
+    class InputRehearsal(v.Rehearsal):
+        console_effects = (spec["id"],)
+
     first = None
     for index in (0, 1):
         provider = v.check_inputs(path, entry, module_store, dsp, mapper=mapper, index=index)
@@ -98,26 +144,29 @@ def compile_neve(key, path, module_store, dsp, mode, virtual, *, capture_path=No
         recipe = driver.calls[0][1]
         if driver.instance is not None or recipe["input_pair"] != (index, 32):
             raise ValueError("unexpected mono input or release")
-        table = neve_table.load_input_table(
-            bank, desktop_classics.PROFILES[key].controls, key=key, startup=calls,
-            physical=json.loads(v.encoded(driver.calls)))
+        physical = json.loads(v.encoded(driver.calls))
+        if key in desktop_classics.NEVE88:
+            from neve_table import load_input_table
+            table = load_input_table(bank, desktop_classics.PROFILES[key].controls,
+                                     key=key, startup=calls, physical=physical)
+        else:
+            from desktop_chain import input_table
+            table = input_table(key, calls, physical, bank)
         if (driver.memory.get((1, 4), 0) != (4 if mode == "mon" else 0)
                 or any(driver.memory.get((r, o+i)) != w for r, o, data in table.observations
                        for i, w in enumerate(data))):
-            raise ValueError("relocated 88RS observations or tap differ")
+            raise ValueError("relocated physical observations or tap differ")
         if first is None:
             first = driver.calls
         else:
             recipe["input_pair"] = first[0][1]["input_pair"]
             if driver.calls != first:
-                raise ValueError("88RS inputs differ beyond SYNCH")
+                raise ValueError("physical inputs differ beyond SYNCH")
     files = v.module_files(first[0][1], provider, module_store)
     files["startup.json"] = v.encoded(first)
     if v.digest(files["startup.json"]) != INPUT_STARTUPS[f"{key}-{mode}"]:
-        raise ValueError("unsupported physical 88RS startup")
+        raise ValueError("unsupported physical mono startup")
     if capture_path is not None:
-        from tools.compile_neve import capture, verify_records
-
         # Use the full provider, including a fresh emulator and the physical
         # channel's real parameter metadata. Keep sidecar caches private.
         index = 0 if mode == "rec" else 1
@@ -133,13 +182,22 @@ def compile_neve(key, path, module_store, dsp, mode, virtual, *, capture_path=No
             physical[0][1]["input_pair"][0] = 0
             if v.encoded(physical) != files["startup.json"]:
                 raise ValueError("physical mapper startup differs")
-            records = list(capture(key, provider, state, driver, tx, confirm, switch_row=26))
+            if key in desktop_classics.NEVE88:
+                from tools.compile_neve import capture, verify_records
+                records = list(capture(key, provider, state, driver, tx, confirm, switch_row=26))
+                verify_records(key, table, physical, records)
+            else:
+                records = list(capture_classic(key, spec, provider, state, driver, tx, confirm))
+                verify_classic(table, records)
             confirm(tx.unload(provider.slot))
-            verify_records(key, table, physical, records)
         with capture_path.open("xb") as output:
             for record in records:
                 output.write(v.encoded(record) + b"\n")
     return files
+
+
+# Preserve the original offline entry point.
+compile_neve = compile_mono
 
 
 def main():
@@ -150,7 +208,7 @@ def main():
     for name in ("bundle", "module-store", "dsp", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--mode", required=True, choices=MODES)
-    parser.add_argument("--key", choices=("1176", "neve88", "neve88legacy"), default="1176")
+    parser.add_argument("--key", choices=KEYS, default="1176")
     parser.add_argument("--virtual", type=Path)
     parser.add_argument("--capture", type=Path)
     parser.add_argument("--sdk", type=Path)
@@ -159,19 +217,19 @@ def main():
         from tools import build_virtual as v
 
         if args.key == "1176" or args.capture is None or args.sdk is None:
-            parser.error("--capture and --sdk together require an 88RS key")
+            parser.error("supply both --capture and --sdk with a mono key other than 1176")
         if v.digest(args.sdk.read_bytes()) != v.SDK or "prove_sdk_constructor" in sys.modules:
             raise ValueError("expected the pinned SDK in a fresh compiler process")
         os.environ["OA_UAD_SDK"] = str(args.sdk.resolve())
         os.environ["OA_MODULE_STORE"] = str(args.module_store.resolve() / "modules")
     if args.key == "1176":
         if args.virtual is not None:
-            parser.error("--virtual applies only to the 88RS")
+            parser.error("--virtual applies only to additional mono titles")
         files = compile_data(args.bundle, args.module_store, args.dsp, args.mode)
     else:
         if args.virtual is None:
-            parser.error("--virtual must name the matching 88RS profile")
-        files = compile_neve(args.key, args.bundle, args.module_store, args.dsp, args.mode, args.virtual,
+            parser.error("--virtual must name the matching mono profile")
+        files = compile_mono(args.key, args.bundle, args.module_store, args.dsp, args.mode, args.virtual,
                              capture_path=args.capture)
     args.out.mkdir(mode=0o700)
     for name, data in files.items():
