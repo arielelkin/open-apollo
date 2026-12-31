@@ -176,6 +176,7 @@ jobs:
           cmake -P vst3/tests/catalog.cmake
       - name: Tool unit tests
         run: |
+          python tools/test-plugin-audio.py
           python tools/test-apollo-wavcheck.py
           python tools/test-virtual-loopback.py
           python tools/test-extract-ua-dsp-modules.py

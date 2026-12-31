@@ -8,7 +8,7 @@ The [acceptance criteria](README.md) and [edition matrix](coverage.md) define th
 | --- | --- | --- |
 | Fast regression | [Source and SDK checks](README.md#running-the-checks) with desktop sessions and hardware inaccessible. Include the mixer, CLI and Console monitor-session tests. | Control mapping, parameter ranges, state serialization, editor fallback, routing, artificial audio and failure handling |
 | Full application | Installed Console on a private display with a simulated observer. Ardour 9 with the installed VST3 classes, isolated user folders, a private audio graph and the production transport connected to a synthetic peer. | Application and host behavior, including the recorded samples from a known return |
-| Hardware acceptance | One attended session on the target device, using its normal desktop owner and licensed DSP. Use an external recorder only for signals that cannot be observed digitally. | Board admission, command confirmation, measured processing, physical paths where recorded and clean retirement |
+| Hardware acceptance | One attended session with the Apollo alone. Print the [deterministic source and digital returns](digital.md) through the licensed DSP. | Board admission, confirmed edits, signal response, channel separation, timing, bypass, recall and resource recovery |
 
 ## Common rules
 
@@ -44,8 +44,10 @@ On hardware apply the edition-specific [dynamics](dynamics.md), [strip and EQ](s
 
 ## Hardware acceptance
 
-Start from an observed idle state. Confirm the attached device, routing, clock, input sends, levels, host identity and available resources. Keep listening outputs disconnected for first loads. Use a known, one-way test signal for the physical strip. In MON, compare the dry recording and the processed monitor return independently. Print a new REC take only with explicit consent. Verify the unaffected input, bypass and dry restoration.
+The default test needs only the target Apollo, its licensed software and the DAW. Start from idle. Confirm the attached device, routing, clock, input sends, levels, host identity and available resources. Leave physical audio ports disconnected for first loads. Route a fresh test track to the insert and record the digital return on the DAW timeline. Use the same [signals, control positions and numerical limits](digital.md) for each edition on every machine. Do not select an analog input, listening output or other audio interface as part of this path.
 
 For DAW trials, require a real board admission, active DSP readback and recorded signal for each layout. Confirm that retiring the instance restores the original memory pools, modules and other running work. Allow for normal tail drain and status publication. Stop on lost ownership, a transport fault, an unresolved command or uncertain release. A failed numerical comparison can be preserved and followed by another independent case only after verified clean retirement and idle.
 
-Finish with a [change record](README.md#minimum-change-record) that separates software passes, measured hardware passes, failures, blocked cases and untested behavior.
+**Analog verification is separate and optional.** Reserve it for consequential changes to physical output, routing, initialization or teardown and for suspected analog defects. Where relevant, compare dry input and processed monitor return independently, verify the unaffected channel and check dry restoration. Print a new REC take only with explicit consent. A digital pass leaves these analog claims open. The routine suites have no dependency on external measurement equipment, recordings from earlier runs or a particular host configuration.
+
+Finish with a [change record](README.md#minimum-change-record) that separates simulations, measured digital DSP results, analog measurements, failures, blocked cases and untested behavior.

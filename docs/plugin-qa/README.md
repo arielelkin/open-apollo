@@ -14,7 +14,7 @@ A change is ready for its stated scope when all affected checks pass, deviations
 2. Before testing, link each manual section to an expected result and choose tolerances from its specification, measurement resolution or observed repeatability of a trusted reference. Keep original failures. Do not widen a threshold to accommodate a failed run.
 3. Add a reproducible regression for a defect whenever practical. Show the failing behavior and that the fix catches it. If a proprietary asset or physical return is indispensable, include a repeatable local recipe and a synthetic test of the public boundary where possible.
 4. Run the affected tests after the last edit. Record the results and any regression or limitation in the change description and [coverage record](coverage.md). Invalidate earlier conclusions affected by the change. Unrelated evidence keeps its original date and scope.
-5. For each case record **software pass**, **hardware pass**, **fail**, **blocked**, **untested**, or **not applicable** with a reason. Keep software and physical results in separate fields. Missing implementations count as deviations. A failed result cannot be replaced by an unmeasured success.
+5. For each case record **pass**, **fail**, **blocked**, **untested**, or **not applicable** with a reason. Keep simulated results, [digital DSP measurements](digital.md) and analog verification in separate fields. Missing implementations count as deviations. A failed result cannot be replaced by an unmeasured success.
 
 ## Required cases
 
@@ -37,6 +37,7 @@ Run from the repository root in an isolated test environment. Keep the current u
 
 ```sh
 python3 tools/test-plugin-qualify.py
+python3 tools/test-plugin-audio.py
 python3 tools/test-gen-status-graph.py
 python3 tools/gen-status-graph.py --check
 cmake -P vst3/tests/catalog.cmake
