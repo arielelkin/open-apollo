@@ -25,12 +25,12 @@ To keep a dry original, leave the Console input slot empty or choose
 in **UAD REC** mode processes the signal on the Twin before it reaches
 Ardour. Bypassing the VST3 cannot undo processing recorded that way.
 
-Insert a matching mono VST3 on the track.
-Remove the plug-in in the DAW to release its lane. You can then insert
-another title without restarting Console or the audio streams. One instance
-uses each mono lane. Neither pausing nor using the plug-in's own Bypass
-button releases it. A new waiting instance plays latency-compensated dry
-audio and takes the lane when it becomes free. If the DAW reconnects a
+Insert a matching mono VST3 on the track. Use **Release DSP** in its
+editor or remove the plug-in to free its lane. You can then insert
+another title without restarting Console or the audio streams. Each
+mono instance uses one lane. Pausing and **Bypass** keep the lane.
+A new waiting instance plays latency-compensated dry audio and takes
+the lane when it becomes free. If the DAW reconnects a
 previously wet processor, its wet part stays silent until the DSP returns.
 Use **Bypass** to hear the untrimmed source.
 The plug-in blends into processed audio over one 256-frame block after
@@ -171,14 +171,40 @@ After that, an interruption loses the wet contribution, which can mean
 silence at 100% Mix. Stop the export if the connection changes.
 The plug-in's Bypass always delays the original by the same amount.
 
-To free both reverb channels, save a snapshot and print the effect alone.
+To print a vocal chain, export just the processed track in real time.
+Reimport the WAV at the same session position, routed to the original
+destination and without doubling any gain, sends or effects included
+in the print. Compare the two tracks one at a time.
+
+**Free DSP after printing**
+
+1. Mute the source track and start playing the print. Open each original
+   insert and choose **Release DSP**. Keep the track muted while the
+   return drains. A host that suspends the track needs to process another
+   block before the request can complete.
+2. Wait for **DSP released** before reusing the capacity. Save the project.
+   The insert stays in place with its settings, automation and latency.
+   Its wet contribution is silent. **Bypass** still returns delayed dry
+   audio. A released editor keeps one of the broker's 16 connections.
+3. To edit again, mute the print. While the source is still muted, choose
+   **Resume DSP** on its inserts. Wait for **DSP connected** and
+   **Synced** on each one before listening. An unconfirmed release or
+   stalled tail can keep the lane reserved.
+
+This workflow needs the matching live broker and native editor. It has
+been exercised with software endpoints. Host recall, physical release
+and reloading during a real mixing session still need a Twin check.
+Use inserts matching the track width. Some hosts replicate a mono
+plug-in on stereo tracks and show only one instance's editor.
+
+For a reverb bus, save a snapshot and print the effect alone.
 Select **Spring** as the only source under **Channels**, select **RT**
 for the range and export a stereo WAV from the session start through
 the end of the tail. With simulated DSP in Ardour 8.4 this export matched
 the captured stereo return sample for sample. Import it at the same
 start on a stereo track feeding Master, mute the original bus and compare.
-After verifying the print, take the live insert out of the bus while
-stopped. Wait for the pair to drain before assigning another effect.
+After verifying the print, release the bus insert as above. Wait for
+both channels to drain before assigning another effect.
 Keep the original tracks feeding Master, with their sends to Spring off.
 
 **Earlier fixed-profile validation.** In Ardour 8.4 on a Twin MkII DUO at
@@ -450,6 +476,13 @@ alone does not demonstrate hardware processing.
 | 6 | Simulation, connected to a test fixture |
 | 7 | Host block exceeds 2,048 frames |
 | 8 | Initial preset missed its audio deadline |
+| 9 | Loading DSP |
+| 10 | DSP busy, waiting for a slot |
+| 11 | DSP denied |
+| 12 | DSP fault |
+| 13 | Applying preset |
+| 14 | Releasing DSP |
+| 15 | DSP released |
 
 **Controls** is separate from **DSP**. Its values are 0 unavailable,
 1 fixed preset, 2 applying and 3 synced.

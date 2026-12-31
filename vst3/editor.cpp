@@ -23,13 +23,52 @@
 namespace oa {
 using namespace Steinberg;
 using namespace Steinberg::Vst;
+
+bool dspSuspended(EditController*);
+bool setDspSuspended(EditController*, bool);
+
 namespace {
 
 constexpr int width = 820, footerY = 280, footerHeight = 66;
 constexpr int zoomX = 174, zoomWidth = 52;
 constexpr int firstFader = 242, faderSpacing = 122, faderWidth = 108;
 constexpr int noEdit = -1;
-constexpr int artworkButton = -2, zoomButton = -3;
+constexpr int artworkButton = -2, zoomButton = -3, dspButton = -4;
+
+// Share the same geometry for painting and hit testing. Leave the old
+// page button's center inert so a familiar click cannot release the DSP.
+struct Button {
+    int x, w, top = 296, bottom = 330;
+    constexpr bool contains(int px, int py) const {
+        return px >= x && px < x + w && py >= top && py < bottom;
+    }
+};
+constexpr Button pageArea{608, 90, 287, 310}, dspArea{608, 90, 316, 339};
+static_assert(firstFader + 2 * faderSpacing + faderWidth + 4 < dspArea.x &&
+              dspArea.x + dspArea.w < 706 && pageArea.bottom < dspArea.top);
+constexpr int footerHit(int px, int py) {
+    if (dspArea.contains(px, py))
+        return dspButton;
+    if ((!classCode || knobCount > 5) && pageArea.contains(px, py))
+        return artworkButton;
+    if (py < 292 || py > 333)
+        return noEdit;
+    if (px >= zoomX && px < zoomX + zoomWidth)
+        return zoomButton;
+    if (px >= 706 && px < 800)
+        return bypass;
+    for (int i = 0; i < 3; ++i) {
+        int dx = px - firstFader - i * faderSpacing;
+        if (dx >= -4 && dx <= faderWidth + 4)
+            return int(sendTrim) + i;
+    }
+    return noEdit;
+}
+static_assert(footerHit(653, 327) == dspButton && footerHit(653, 313) == noEdit);
+static_assert(footerHit(653, 300) == ((!classCode || knobCount > 5) ? artworkButton : noEdit));
+static_assert(footerHit(598, 321) == mix && footerHit(753, 321) == bypass &&
+              footerHit(200, 313) == zoomButton);
+
 constexpr unsigned amber = 0xffc46e, label = 0xe9e9e3, gray = 0xa9b3b8;
 
 // A trackpad can still send scroll events after the pointer has moved.
@@ -40,6 +79,7 @@ constexpr bool wheelTarget(int id, float step) {
         return step < 0 || maxima[knobIndex(id)] >= 5;
     return id >= int(sendTrim) && id <= int(mix);
 }
+static_assert(!wheelTarget(dspButton, -1) && !wheelTarget(dspButton, 0));
 static_assert(wheelTarget(drive, -1) && !wheelTarget(bypass, -1));
 // Both the LN Ratio and the 88RS EQ switch occupy the fifth control.
 static_assert(knobCount < 5 || maxima[4] >= 5 ||
@@ -62,18 +102,19 @@ void text(cairo_t* c, double x, int y, const char* s, unsigned rgb, int size = 1
     cairo_show_text(c, s);
 }
 
-void button(cairo_t* c, int x, int w, const char* s, bool on) {
+void button(cairo_t* c, Button area, const char* s, bool on) {
+    const auto [x, w, top, bottom] = area;
     color(c, on ? amber : 0x313a41);
     cairo_new_sub_path(c);
-    cairo_arc(c, x + w - 4, 300, 4, -1.571, 0);
-    cairo_arc(c, x + w - 4, 326, 4, 0, 1.571);
-    cairo_arc(c, x + 4, 326, 4, 1.571, 3.142);
-    cairo_arc(c, x + 4, 300, 4, 3.142, 4.713);
+    cairo_arc(c, x + w - 4, top + 4, 4, -1.571, 0);
+    cairo_arc(c, x + w - 4, bottom - 4, 4, 0, 1.571);
+    cairo_arc(c, x + 4, bottom - 4, 4, 1.571, 3.142);
+    cairo_arc(c, x + 4, top + 4, 4, 3.142, 4.713);
     cairo_fill(c);
     cairo_text_extents_t ext{};
     cairo_set_font_size(c, 11);
     cairo_text_extents(c, s, &ext);
-    text(c, x + (w - ext.x_advance) * .5, 317, s, on ? 0x111518 : label, 11);
+    text(c, x + (w - ext.x_advance) * .5, (top + bottom) / 2 + 4, s, on ? 0x111518 : label, 11);
 }
 
 using Values = Settings;
@@ -97,10 +138,13 @@ struct Signal {
     }
 };
 
-void footer(cairo_t* c, const Values& v, const Signal& signal, int current, bool art, bool missing, double scale) {
-    constexpr const char* states[count] = {"Disconnected", "Awaiting return", "DSP connected",
+void footer(cairo_t* c, const Values& v, const Signal& signal, int current, bool art, bool missing,
+            double scale, bool suspended, bool sendFailed) {
+    constexpr const char* states[] = {"Disconnected", "Awaiting return", "DSP connected",
         "Interrupted", "Real time only", "Use 48 kHz", "Simulation", "Block too large", "Preset too late",
-        "Loading DSP", "DSP busy", "DSP denied", "DSP fault", "Applying preset"};
+        "Loading DSP", "DSP busy", "DSP denied", "DSP fault", "Applying preset",
+        "Releasing DSP", "DSP released"};
+    static_assert(std::size(states) == count);
     constexpr const char* sync[controlStateCount] = {"", "Fixed preset", "Applying", "Synced"};
     const auto state = signal.state;
     box(c, 0, footerY, width, footerHeight, 0x11161a);
@@ -113,7 +157,15 @@ void footer(cairo_t* c, const Values& v, const Signal& signal, int current, bool
     text(c, 37, 310, states[state], label, 13);
     const char* detail;
     char path[48];
-    if (signal.receiving()) {
+    // The preference changes before the processor can drain its return.
+    // Only its status report can confirm that the slot has been released.
+    if (sendFailed)
+        detail = "Request not sent";
+    else if (suspended && state != releasingDSP && state != parkedDSP && !fault)
+        detail = "Release requested";
+    else if (!suspended && (state == releasingDSP || state == parkedDSP))
+        detail = "Resume requested";
+    else if (signal.receiving()) {
         const char* route = signal.bypassed ? "Bypass" : signal.dry ? "Dry" : v[mix] == 1. ? "Wet" : "Blend";
         const char* controls = sync[signal.control];
         std::snprintf(path, sizeof(path), "%s%s%s", route, *controls ? " · " : "", controls);
@@ -154,10 +206,11 @@ void footer(cairo_t* c, const Values& v, const Signal& signal, int current, bool
     }
     char zoom[12];
     std::snprintf(zoom, sizeof(zoom), "%.0f%%", scale * 100.);
-    button(c, zoomX, zoomWidth, zoom, false);
+    button(c, {zoomX, zoomWidth}, zoom, false);
     if constexpr (!classCode)
-        button(c, 610, 84, missing ? "NO ART" : "UA PANEL", art);
-    button(c, 706, 94, signal.bypassed ? "BYPASSED" : "BYPASS", signal.bypassed);
+        button(c, pageArea, missing ? "NO ART" : "UA PANEL", art);
+    button(c, dspArea, suspended ? "Resume DSP" : "Release DSP", suspended && state == parkedDSP);
+    button(c, {706, 94}, signal.bypassed ? "BYPASSED" : "BYPASS", signal.bypassed);
 }
 
 class View final : public EditorView, public IPlugViewContentScaleSupport, public Linux::ITimerHandler {
@@ -181,6 +234,7 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
     int lastX = 0, lastY = 0;
     double dragValue = 0., maxZoom = 3.;
     bool dirty = true, art = false, missing = false, ticking = false;
+    bool previousSuspended = false, sendFailed = false;
     Values previous{};
 
     double scale() const { return rect.getWidth() / double(width); }
@@ -261,7 +315,10 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
 
     void draw() {
         const auto v = readValues();
-        if (!dirty && previous == v)
+        const bool suspended = dspSuspended(controller);
+        if (previousSuspended != suspended)
+            sendFailed = false;
+        if (!dirty && previous == v && previousSuspended == suspended)
             return;
         const Signal signal(v);
         const int active = changing >= int(drive) ? int(knobIndex(changing)) : noEdit;
@@ -275,18 +332,19 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         cairo_translate(c, 0, facePixels());
         cairo_scale(c, scale(), footerScale());
         cairo_translate(c, 0, -footerY);
-        footer(c, v, signal, changing, art, missing, scale());
+        footer(c, v, signal, changing, art, missing, scale(), suspended, sendFailed);
 #ifdef OA_CLASSIC
         if constexpr (classicface::pages > 1) {
             char name[24];
             std::snprintf(name, sizeof(name), "%u / %u  ›", unsigned(page + 1), unsigned(classicface::pages));
-            button(c, 610, 84, name, page != 0);
+            button(c, pageArea, name, page != 0);
         }
 #endif
         cairo_destroy(c);
         cairo_surface_flush(surface);
         xcb_flush(x);
         previous = v;
+        previousSuspended = suspended;
         dirty = false;
     }
 
@@ -332,20 +390,7 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
             return index < 0 ? noEdit : int(knobId(index));
         }
         const int py = footerY + int((yPixel - facePixels()) / footerScale());
-        if (py < 292 || py > 333)
-            return noEdit;
-        if (px >= zoomX && px < zoomX + zoomWidth)
-            return zoomButton;
-        if (px >= 706 && px < 800)
-            return bypass;
-        if ((!classCode || knobCount > 5) && px >= 610 && px < 694)
-            return artworkButton;
-        for (int i = 0; i < 3; ++i) {
-            int dx = px - firstFader - i * faderSpacing;
-            if (dx >= -4 && dx <= faderWidth + 4)
-                return int(sendTrim) + i;
-        }
-        return noEdit;
+        return footerHit(px, py);
     }
 
     void press(const xcb_button_press_event_t& e) {
@@ -359,6 +404,11 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         int id = hit(e.event_x, e.event_y, step);
         if (id == noEdit || (wheel && !wheelTarget(id, step)))
             return;
+        if (id == dspButton) {
+            sendFailed = !setDspSuspended(controller, !dspSuspended(controller));
+            dirty = true;
+            return;
+        }
         if (id == zoomButton) {
             zoom(e.state & XCB_MOD_MASK_SHIFT);
             return;

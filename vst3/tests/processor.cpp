@@ -7,6 +7,7 @@
 #include "pluginterfaces/vst/ivstprefetchablesupport.h"
 #include "public.sdk/source/common/memorystream.h"
 #include "public.sdk/source/vst/hosting/module.h"
+#include "public.sdk/source/vst/hosting/hostclasses.h"
 #include "public.sdk/source/vst/hosting/parameterchanges.h"
 #include "public.sdk/source/vst/hosting/processdata.h"
 #include <algorithm>
@@ -304,7 +305,7 @@ int main(int argc, char** argv) {
         double status = -1;
         auto* queue = reports.getParameterData(0);
         check(queue && queue->getParameterId() == 4 && queue->getPoint(0, offset, status) == kResultOk);
-        check(status == (mode == kRealtime ? 0. : 4. / 13.));
+        check(status == (mode == kRealtime ? 0. : 4. / 15.));
     }
     data.outputParameterChanges = nullptr;
     processor->setProcessing(false);
@@ -351,7 +352,7 @@ int main(int argc, char** argv) {
             int32 offset;
             auto* queue = reports.getParameterData(0);
             check(queue && queue->getParameterId() == 4 && queue->getPoint(0, offset, status) == kResultOk);
-            check(status == (i ? 10. : 9.) / 13.);
+            check(status == (i ? 10. : 9.) / 15.);
         }
         check(owner.audio->demand.load() && !owner.audio->run.load() && !owner.audio->send.size());
         for (int j = 0; j < frames; ++j)
@@ -365,9 +366,152 @@ int main(int argc, char** argv) {
     owner.audio->admission.store(oa::Admission::ready);
     process();
     check(owner.audio->run.load() && owner.audio->send.size() == 1);
+    // Release is an explicit project edit. A host control flush can retire
+    // a stopped track but must never allocate or resume a DSP route.
+    FUnknownPtr<IConnectionPoint> peer(component);
+    auto request = [&](const char* command) {
+        HostMessage message;
+        message.setMessageID(command);
+        check(peer && peer->notify(&message) == kResultOk);
+    };
+    auto expectStatus = [&](int expected) {
+        int32 offset;
+        double status;
+        auto* queue = reports.getParameterData(0);
+        check(queue && queue->getParameterId() == 4 && queue->getPoint(0, offset, status) == kResultOk);
+        check(status == double(expected) / 15.);
+    };
+    auto getVersion = [&] {
+        MemoryStream project;
+        check(component->getState(&project) == kResultOk && project.getSize() == saved.getSize());
+        check(project.seek(0, IBStream::kIBSeekSet, nullptr) == kResultOk);
+        IBStreamer reader(&project, kLittleEndian);
+        int32 version;
+        check(reader.readInt32(version));
+        return version;
+    };
+    auto& link = *owner.audio;
+    const auto oldRun = link.run.load();
+    request("oa.release");
+    check(link.run.load() == oldRun && link.lifetime.load() == oa::Lifetime::attached);
+    check(getVersion() == 0x20000002);
+    MemoryStream parked;
+    check(component->getState(&parked) == kResultOk);
+    reports.clearQueue();
+    data.numSamples = 0;
+    process();
+    expectStatus(14);
+    check(!link.run.load() && !link.demand.load() && link.lifetime.load() == oa::Lifetime::releaseRequested);
+    request("oa.resume");
+    check(getVersion() == 2);
+    data.numSamples = frames;
+    process();
+    check(link.send.size() == 1 && !link.run.load() && !link.demand.load());
+    // Simulate the broker's checked reply. An offline bounce is not a request.
+    link.send.read.store(link.send.written.load());
+    link.admission.store(oa::Admission::waiting);
+    link.lifetime.store(oa::Lifetime::released);
+    data.processMode = kOffline;
+    reports.clearQueue();
+    process();
+    expectStatus(15);
+    check(link.lifetime.load() == oa::Lifetime::released && !link.demand.load());
+    data.processMode = kRealtime;
+    data.numSamples = 0;
+    process();
+    check(link.lifetime.load() == oa::Lifetime::released && !link.demand.load());
+    data.numSamples = frames;
+    process();
+    check(link.lifetime.load() == oa::Lifetime::attached && link.demand.load());
+    link.admission.store(oa::Admission::ready);
+    process();
+    check(link.run.load() && link.run.load() != oldRun && link.send.size() == 1);
+    processor->setProcessing(false);
+    check(component->setActive(false) == kResultOk && owner.gone());
+
+    // A project reopened while the live insert is released must not
+    // compete with the track that took its place. Explicit bypass still
+    // plays its dry material at the original compensated latency.
+    check(parked.seek(0, IBStream::kIBSeekSet, nullptr) == kResultOk);
+    check(component->setState(&parked) == kResultOk && getVersion() == 0x20000002);
+    check(parked.seek(0, IBStream::kIBSeekSet, nullptr) == kResultOk);
+    check(controller->setComponentState(&parked) == kResultOk);
+    MemoryStream partial(saved.getData(), saved.getSize() - 1);
+    check(component->setState(&partial) == kResultFalse && getVersion() == 0x20000002);
+    owner.close();
+    activate(*component, owner, listener);
+    processor->setProcessing(true);
+    process();
+    check(owner.audio->lifetime.load() == oa::Lifetime::releaseRequested && !owner.audio->demand.load());
+    owner.audio->lifetime.store(oa::Lifetime::released);
+    ParameterChanges dry;
+    int32 point = 0;
+    auto* bypass = dry.addParameterData(0, point);
+    check(bypass && bypass->addPoint(0, 1., point) == kResultOk);
+    for (unsigned n = 0; n <= latency / frames; ++n) {
+        process(n ? nullptr : &dry);
+        check(!owner.audio->send.size() && !owner.audio->demand.load());
+        for (int j = 0; j < frames; ++j)
+            check(data.outputs[0].channelBuffers32[0][j] == (n == latency / frames ? .25f : 0.f));
+    }
+    // A fault stays latched even if the user requests DSP again.
+    owner.audio->admission.store(oa::Admission::fault);
+    request("oa.resume");
+    reports.clearQueue();
+    process();
+    expectStatus(12);
+    check(!owner.audio->run.load() && !owner.audio->demand.load());
     processor->setProcessing(false);
     check(!owner.audio->run.load() && !owner.gone());
     check(component->setActive(false) == kResultOk && owner.gone());
+    // Reopen a muted print in a fresh instance. Resume before the first
+    // audio callback cannot expose the raw source at unity while DSP is
+    // busy, denied or loading. Only the requested dry portion may pass.
+    {
+        auto reopened = factory.createInstance<IComponent>(effect);
+        check(reopened && reopened->initialize(nullptr) == kResultOk);
+        check(parked.seek(0, IBStream::kIBSeekSet, nullptr) == kResultOk);
+        check(reopened->setState(&parked) == kResultOk);
+        FUnknownPtr<IAudioProcessor> audio(reopened);
+        check(audio && audio->setupProcessing(setup) == kResultOk);
+        owner.close();
+        activate(*reopened, owner, listener);
+        audio->setProcessing(true);
+        FUnknownPtr<IConnectionPoint> connection(reopened);
+        HostMessage message;
+        message.setMessageID("oa.resume");
+        check(connection && connection->notify(&message) == kResultOk);
+        ParameterChanges half;
+        auto* mix = half.addParameterData(3, point);
+        check(mix && mix->addPoint(0, .5, point) == kResultOk);
+        data.outputParameterChanges = nullptr;
+        for (unsigned n = 0; n < latency / frames + 3; ++n) {
+            data.inputParameterChanges = n == 1 ? &half : n == 2 ? &dry : nullptr;
+            if (n == 1)
+                owner.audio->admission.store(oa::Admission::busy);
+            if (n == latency / frames + 1)
+                owner.audio->admission.store(oa::Admission::denied);
+            check(audio->process(data) == kResultOk);
+            check(owner.audio->demand.load() && !owner.audio->send.size());
+            const float expected = n <= latency / frames ? 0.f :
+                                   n == latency / frames + 1 ? .125f : .25f;
+            for (int j = 0; j < frames; ++j)
+                check(data.outputs[0].channelBuffers32[0][j] == expected);
+        }
+        // A pre-release broker has no acknowledgement protocol.
+        owner.audio->admission.store(oa::Admission::busy);
+        owner.audio->lifetime.store(oa::Lifetime::fixed);
+        message.setMessageID("oa.release");
+        check(connection->notify(&message) == kResultOk);
+        reports.clearQueue();
+        data.outputParameterChanges = &reports;
+        check(audio->process(data) == kResultOk);
+        expectStatus(12);
+        check(owner.audio->lifetime.load() == oa::Lifetime::fixed && !owner.audio->demand.load());
+        audio->setProcessing(false);
+        check(reopened->setActive(false) == kResultOk && owner.gone());
+        check(reopened->terminate() == kResultOk);
+    }
     serial(factory, effect, listener);
     close(listener);
     check(controller->terminate() == kResultOk);

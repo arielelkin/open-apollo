@@ -16,7 +16,8 @@ struct Levels {
 };
 
 enum Status { disconnected, filling, live, interrupted, realtimeOnly, need48k, simulation,
-              oversized, presetMiss, loadingDSP, busyDSP, deniedDSP, faultDSP, settlingDSP, count };
+              oversized, presetMiss, loadingDSP, busyDSP, deniedDSP, faultDSP, settlingDSP,
+              releasingDSP, parkedDSP, count };
 
 class Insert {
     struct Frame {
@@ -37,6 +38,7 @@ class Insert {
     bool recovering = false;
     bool dynamic = false;
     bool hadWet = false;
+    bool allowInitialDry = true;
     bool firstWet = false;
 
     void fail() {
@@ -96,6 +98,15 @@ public:
     void stop() {
         endRun();
         dryFrame = 0;
+    }
+    // A printed track can still be bypassed. Preserve the dry delay, and
+    // never substitute a pending insert's initial dry feed for a muted return.
+    void suppressInitialDry() { allowInitialDry = false; }
+    void suspend(Status reason) {
+        endRun();
+        hadWet = false;
+        dynamic = false;
+        status = reason;
     }
     void start(Channel* channel, Status unavailable = disconnected) {
         endRun();
@@ -194,7 +205,7 @@ private:
         // A newly requested insert passes delayed dry until its first
         // return. Never replace a lost, possibly attenuated return with
         // full-level audio. A stereo FX send already has dry upstream.
-        const bool passRaw = (N == 1 || stereoInsert) && dynamic && !hadWet &&
+        const bool passRaw = (N == 1 || stereoInsert) && dynamic && allowInitialDry && !hadWet &&
             (status == loadingDSP || status == busyDSP || status == deniedDSP ||
              status == filling || status == presetMiss || status == faultDSP ||
              status == interrupted || status == oversized);
@@ -212,8 +223,8 @@ private:
             if (passRaw)
                 y = raw;
             else if (dynamic && status == live && firstWet && past.wet != 0.f) {
-                // After starvation fade only the restored contribution.
-                const float from = !recovering && (N == 1 || stereoInsert) ? raw : dry;
+                // After a release or starvation fade only the restored contribution.
+                const float from = allowInitialDry && !recovering && (N == 1 || stereoInsert) ? raw : dry;
                 y = from + (y - from) * (float(i + 1) / quantum);
             }
             past = {x, x * (1.f - mix), levels.receive * mix};

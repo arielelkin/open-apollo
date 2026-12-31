@@ -22,14 +22,21 @@ static const FUID effectId(0x26157F4B, 0xD6B4461A, 0x9E9B8567, 0x4AFB9B2A);
 static const FUID controllerId(0x608F6773, 0x17E346A1, 0xACBC85EE, 0x504DDD89);
 #endif
 
-// Persist normalized controls only. DSP handles and authorization belong
-// to the external owner and never become part of a project.
-static bool readSettings(IBStream* stream, Settings& state) {
+// Preserve the original active stream byte for byte. Only a deliberately
+// released insert carries this flag. No handles or grants enter the project.
+constexpr int32 releasedBit = 0x20000000;
+static_assert(!(version & releasedBit));
+static bool readSettings(IBStream* stream, Settings& state, bool& released) {
     if (!stream)
         return false;
     IBStreamer reader(stream, kLittleEndian);
     int32 v;
-    if (!reader.readInt32(v) || (v != version && v != originalVersion && (classCode || v != 1)))
+    if (!reader.readInt32(v))
+        return false;
+    released = v == (version | releasedBit);
+    if (released)
+        v = version;
+    if (v != version && v != originalVersion && (classCode || v != 1))
         return false;
     state = defaults;
     if (v == 1) {
@@ -54,6 +61,7 @@ IPlugView* makePanel(EditController*);
 
 class Controls final : public EditController {
 public:
+    bool suspended = false;
     static FUnknown* make(void*) { return static_cast<IEditController*>(new Controls); }
 #if OA_EDITOR
     IPlugView* PLUGIN_API createView(FIDString name) override {
@@ -79,7 +87,7 @@ public:
                            STR16("Simulation"), STR16("Use at most 2048 frames"),
                            STR16("Preset too late"), STR16("Loading DSP"),
                            STR16("DSP busy"), STR16("DSP denied"), STR16("DSP fault"),
-                           STR16("Applying preset")})
+                           STR16("Applying preset"), STR16("Releasing DSP"), STR16("DSP released")})
             activity->appendString(name);
         parameters.addParameter(activity);
 #ifdef OA_CLASSIC
@@ -177,13 +185,30 @@ public:
     }
     tresult PLUGIN_API setComponentState(IBStream* stream) override {
         Settings state;
-        if (!readSettings(stream, state))
+        bool released;
+        if (!readSettings(stream, state, released))
             return kResultFalse;
+        suspended = released;
         for (auto id : writable)
             setParamNormalized(id, state[id]);
         return kResultOk;
     }
 };
+
+// Releasing an insert is a project edit, never a parameter lane that
+// automation or a control surface could toggle on every audio callback.
+bool dspSuspended(EditController* controller) {
+    return static_cast<Controls*>(controller)->suspended;
+}
+
+bool setDspSuspended(EditController* controller, bool suspend) {
+    auto* controls = static_cast<Controls*>(controller);
+    if (controls->sendMessageID(suspend ? "oa.release" : "oa.resume") != kResultOk)
+        return false;
+    controls->suspended = suspend;
+    controls->setDirty(true);
+    return true;
+}
 
 struct Events {
     IParamValueQueue* queue = nullptr;
@@ -205,6 +230,8 @@ class Processor final : public AudioEffect, public IPrefetchableSupport {
     Insert insert;
     Levels levels; // Only the processing thread updates the derived gains.
     std::atomic<bool> restore{false};
+    enum class Request { initial, release, resume };
+    std::atomic<Request> request{Request::initial};
     std::array<std::atomic<double>, defaults.size()> settings{};
     static_assert(std::atomic<double>::is_always_lock_free);
     bool started = false;
@@ -234,6 +261,43 @@ class Processor final : public AudioEffect, public IPrefetchableSupport {
         insert.stop();
         started = false;
         announced.fill(-1.);
+    }
+    // The audio thread owns this endpoint. Hand the queues to the broker
+    // exactly once and keep them untouched until release is acknowledged,
+    // including across a rapid Resume or a zero-sample control flush.
+    bool suspendIfRequested(Request intent, bool canResume) {
+        auto* channel = endpoint.audio;
+        if (!channel)
+            return false;
+        const bool requested = intent == Request::release;
+        // Even a Resume before the first callback of a reopened project
+        // must never turn a silent printed track into full-level dry audio.
+        if (intent != Request::initial)
+            insert.suppressInitialDry();
+        auto life = channel->lifetime.load();
+        if (!requested && (life == Lifetime::attached || life == Lifetime::fixed))
+            return false;
+        if (life == Lifetime::attached) {
+            insert.endRun();
+            channel->demand.store(0);
+            life = Lifetime::releaseRequested;
+            channel->lifetime.store(life);
+        }
+        const auto admission = channel->admission.load();
+        started = false;
+        if (life == Lifetime::released && !requested && canResume && admission == Admission::waiting) {
+            channel->lifetime.store(Lifetime::attached);
+            return false;
+        }
+        if (life == Lifetime::fixed && admission != Admission::fixed)
+            channel->demand.store(0); // Old owner. Withdraw pending work but do not claim release.
+        if (life == Lifetime::fixed || admission == Admission::fault)
+            insert.suspend(faultDSP);
+        else if (admission == Admission::denied)
+            insert.suspend(deniedDSP);
+        else
+            insert.suspend(life == Lifetime::released ? parkedDSP : releasingDSP);
+        return true;
     }
     void report(IParameterChanges* dest) {
         if (!dest)
@@ -309,20 +373,33 @@ public:
         stop();
         return AudioEffect::setProcessing(processing);
     }
+    tresult PLUGIN_API notify(IMessage* message) override {
+        const auto id = message ? message->getMessageID() : nullptr;
+        if (id && (!std::strcmp(id, "oa.release") || !std::strcmp(id, "oa.resume"))) {
+            request.store(!std::strcmp(id, "oa.release") ? Request::release : Request::resume);
+            return kResultOk;
+        }
+        return AudioEffect::notify(message);
+    }
     tresult PLUGIN_API setState(IBStream* stream) override {
         Settings state;
-        if (!readSettings(stream, state))
+        bool released;
+        if (!readSettings(stream, state, released))
             return kResultFalse;
+        if (released)
+            request.store(Request::release);
         for (auto id : writable)
             settings[id].store(state[id], std::memory_order_relaxed);
         restore.store(true, std::memory_order_release);
+        if (!released && request.load() == Request::release)
+            request.store(Request::resume);
         return kResultOk;
     }
     tresult PLUGIN_API getState(IBStream* stream) override {
         if (!stream)
             return kResultFalse;
         IBStreamer writer(stream, kLittleEndian);
-        if (!writer.writeInt32(version))
+        if (!writer.writeInt32(request.load() == Request::release ? version | releasedBit : version))
             return kResultFalse;
         for (auto id : writable)
             if (!writer.writeDouble(settings[id].load(std::memory_order_relaxed)))
@@ -331,6 +408,8 @@ public:
     }
 
     tresult PLUGIN_API process(ProcessData& data) override {
+        // A recalled Resume must see the settings published with it.
+        const auto intent = request.load();
         if (restore.exchange(false, std::memory_order_acquire))
             for (auto id : writable)
                 setLevel(id, settings[id].load(std::memory_order_relaxed));
@@ -370,6 +449,8 @@ public:
         }
         if (data.numSamples == 0 || !data.numInputs || !data.numOutputs) {
             apply(INT32_MAX);
+            if (suspendIfRequested(intent, false))
+                report(data.outputParameterChanges);
             return kResultOk;
         }
         if (data.symbolicSampleSize != kSample32 || data.numSamples < 0 ||
@@ -382,12 +463,14 @@ public:
         for (int32 side = 0; side < channels; ++side)
             if (!input[side] || !output[side])
                 return kResultFalse;
-        if (endpoint.audio && processSetup.sampleRate == rate && !offline) {
+        const bool realtime = !offline && processSetup.sampleRate == rate;
+        const bool suspendedNow = suspendIfRequested(intent, realtime && unsigned(data.numSamples) <= maxHostFrames);
+        if (!suspendedNow && endpoint.audio && realtime) {
             insert.follow(*endpoint.audio, !started, unsigned(data.numSamples));
             // An unsupported first callback has not requested a lease.
             // A previously active run still latches its interruption.
             started = started || unsigned(data.numSamples) <= maxHostFrames;
-        } else if (!started) {
+        } else if (!suspendedNow && !started) {
             if (processSetup.sampleRate != rate)
                 insert.start(nullptr, need48k);
             else if (offline)
