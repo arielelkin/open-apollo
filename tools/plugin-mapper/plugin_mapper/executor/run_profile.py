@@ -172,6 +172,10 @@ def execute(profile,descriptor_extractor=None):
         if descriptor_extractor is not None:
             cap.phase='post_resume_descriptor';result['post_resume_descriptor']=descriptor_extractor(cap,profile)
         cap.phase='reported_latency';result['reported_latency']=reported_latency(cap,profile)
+        if profile.get('bx20_startup') and descriptor_extractor is not None:
+            from bx20_startup import check_descriptor
+            check_descriptor(cap, result['descriptor'], result['post_resume_descriptor'])
+            result['startup']['initialization_policy'] += '_handler_startup'
         write_refs=set();atomic_refs=set(cap.atomic_refs);fresh_cache={};last_writer={}
         for index,maximum in enumerate(cap.maxima):
             original=cap.defaults_values[index]

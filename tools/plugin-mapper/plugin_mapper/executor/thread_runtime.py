@@ -91,8 +91,9 @@ class ThreadRuntime:
     def LoadLibraryExW(self):
         name=self._string(self.cap.arg(0),True).lower()
         if self.cap.arg(1)!=0 or self.cap.arg(2)not in(0,0x800):raise ValueError('unexpected virtual module flags')
-        if name=='api-ms-win-core-sysinfo-l1-2-1' and getattr(self.cap,'vfs',None) is not None:
-            # The CRT asks for GetSystemTimePreciseAsFileTime while a data file is read: absent (ERROR_MOD_NOT_FOUND),
+        if name=='api-ms-win-core-sysinfo-l1-2-1' and (getattr(self.cap,'vfs',None) is not None
+                or getattr(self.cap, 'phase', None) == 'bx20_cold_start'):
+            # The CRT asks for GetSystemTimePreciseAsFileTime during tank or data file setup: absent (ERROR_MOD_NOT_FOUND),
             # so it falls back to GetSystemTimeAsFileTime, which this runtime answers from its emulated clock.
             self.cap.last_error=126;self.events.append(('LoadLibraryExW',name,0));return 0
         if name not in ('kernel32','kernel32.dll','api-ms-win-core-synch-l1-2-0','api-ms-win-core-localization-l1-2-1'):

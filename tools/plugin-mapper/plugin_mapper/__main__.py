@@ -29,7 +29,7 @@ from pathlib import Path
 PKG = Path(__file__).resolve().parent
 sys.path[:0] = [str(PKG), str(PKG / 'carrier')]
 from build_bundle import build, choose_latency  # noqa: E402
-from executor import mono_power  # noqa: E402
+from executor import bx20_startup, mono_power  # noqa: E402
 
 REPO = PKG.parents[2]
 # Bumped whenever a change here, in discovery, execution or the carrier changes what a map holds.
@@ -173,10 +173,14 @@ def facts_family(name):
     return 'vstmain' if name in KNOWN else None
 
 
-def cache_key(dll_sha256, sdk_sha256, known_entry):
+def cache_key(dll_sha256, sdk_sha256, known_entry, *, render_id=None):
     """What a plug-in's maps depend on besides the mapper's own code: its DLL, UAD2SDK.dll and the
     known-good facts built into the bundle (family, latency, DSP-owned word positions)."""
     facts = {k: known_entry.get(k) for k in ('family', 'latency_samples', 'dynamic_refs')}
+    if bx20_startup.applies(dll_sha256, render_id):
+        # A changed DLL or manifest must never reuse a Resume-only map.
+        facts['bx20_startup'] = 1
+        facts['render_id_manifest'] = render_id
     if dll_sha256 == mono_power.DLL:
         facts['mono_power'] = 1
         facts['stereo_power'] = 1
@@ -334,6 +338,11 @@ class Mapper:
         save(work / 'families/inventory.json', dict(schema='openapollo-local-inventory/1',
                                                     plugins=[i['record'] for i in members]))
         result = dict(name=name, key=key, built=[], failures={}, mono_only=False)
+        render_id = item['record']['render_id_manifest']
+        bx20 = bx20_startup.applies(key['dll_sha256'], render_id)
+        if bx20 and (render_id != 2181 or key['dll_sha256'] != bx20_startup.DLL):
+            result['failures']['mapper'] = 'unsupported BX 20 DLL or manifest'
+            return result
         if family == 'generic':
             save(work / 'cohort.json', dict(cohort=[item['cohort']]))
             run([sys.executable, str(PKG / 'discovery/run_catalog.py'), '--cohort', str(work / 'cohort.json'),
@@ -367,6 +376,9 @@ class Mapper:
         # host for its channel count (parent 0x518/0x520) and builds a different state for a stereo
         # insert, so mono and stereo are separate maps.
         profiles = [dict(p, stereo_channel_request=stereo) for p in profiles for stereo in (False, True)]
+        if bx20:
+            for profile in profiles:
+                bx20_startup.configure(profile, render_id)
         if key['dll_sha256'] == mono_power.DLL:
             if item['record']['render_id_manifest'] != 2190:
                 raise ValueError('unexpected 88RS Power manifest')
@@ -649,7 +661,7 @@ def main(argv=None):
             save(meta_path, metadata)
         entry = known.get(name, {})
         family = entry.get('family') or facts_family(name) or structural_family(dll) or 'generic'
-        key = keys[name] = cache_key(digest, sdk_sha256, dict(entry, family=family))
+        key = keys[name] = cache_key(digest, sdk_sha256, dict(entry, family=family), render_id=render_ids.get(name))
         state = None if args.force else cached(index, args.out, name, key, args.retry_failures)
         if state is None or family in WHOLE_SET:
             # Whole-set families need every member's facts even when only one is mapped.

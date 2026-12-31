@@ -14,6 +14,7 @@ from probe_transactions import Replay
 from mono_power import settle as settle_88rs_power
 import pefile
 import pe_cache
+import bx20_startup
 from unicorn import UcError,UC_HOOK_BLOCK,UC_HOOK_CODE,UC_HOOK_MEM_READ
 from unicorn.x86_const import *
 
@@ -415,6 +416,8 @@ class GenericCapture(OriginalSdkConstructor,CapturePultec):
                 raise ValueError('secondary descriptor member pointer differs after constructor')
             self.wq(secondary,integer(descriptor['secondary_vtable']))
             if storage is not None:self.wq(storage,secondary)
+        if profile.get('bx20_startup'):
+            bx20_startup.prepare(self)
         from base_init import apply as base_init_prefix
         self.base_init_prefix=base_init_prefix(self,profile)
         self.phase='original_setup'
@@ -1103,6 +1106,8 @@ class GenericCapture(OriginalSdkConstructor,CapturePultec):
         if self.parent_bound is not None:self.call(self.rq(self.rq(self.parent_bound)+0x38),self.parent_bound)
         self.vcall(0x38)
         if getattr(self,'vfs',None) is not None:self.handler_startup()
+        if self.profile.get('bx20_startup'):
+            bx20_startup.start(self)
         from base_init import settle_commit_state
         settle_commit_state(self)
         if self.profile.get('settle_mono_power'):
@@ -1304,6 +1309,8 @@ class GenericCapture(OriginalSdkConstructor,CapturePultec):
     def begin(self):
         start,end=self.arg(1),self.arg(2)
         if not (0<=start<end<=0x80000000 and (start & 0xff000000)==((end-1) & 0xff000000)):raise ValueError(f'bounded source atomic range required start={start:#x} end={end:#x}')
+        if self.atomic is not None and self.phase == 'bx20_cold_start':
+            bx20_startup.restart(self)
         self.sequence_counters.add(self.arg(3))
         result=super().begin();self.atomic_refs.update(range(start,end+1))
         self.events.append(['begin',start,end,self.shadow[start]])
@@ -1425,9 +1432,12 @@ class GenericCapture(OriginalSdkConstructor,CapturePultec):
     def set_array(self):
         ref,ptr,count,stride,flags=[self.arg(i)for i in range(1,6)]
         count&=0xffffffff;stride&=0xffffffff;flags&=0xffffffff
-        if not (0<=ref<0x80000000 and 0<count and stride==1 and flags==0 and (ref&0xffffff)+count<=0x1000000):
+        if flags == 1 and getattr(self, 'phase', None) == 'bx20_cold_start' and bx20_startup.forced_array(ref,count,stride,flags):
+            values = list(struct.unpack('<512I', self.uc.mem_read(ptr, 4*count)))
+        elif 0<=ref<0x80000000 and 0<count and stride==1 and flags==0 and (ref&0xffffff)+count<=0x1000000:
+            values=[self.rd(ptr+4*i)for i in range(count)]
+        else:
             raise ValueError('unsupported shared array ABI '+repr((ref,count,stride,flags)))
-        values=[self.rd(ptr+4*i)for i in range(count)]
         self.shadow.update({ref+i:v for i,v in enumerate(values)})
         live={self.rd(c) for c in self.sequence_counters}
         self.sequence_words.update({ref+i:(v if v in live else None) for i,v in enumerate(values)})
