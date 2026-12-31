@@ -115,7 +115,7 @@ def check_tools():
 
 def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_preamp_relays=False,
                  insert=False, classics=False, live_inserts=False, live_lanes=1, live_direct=False,
-                 paired=(), live_inputs=False, neve88=(), grid=False, input_classics=False):
+                 paired=(), live_inputs=False, neve88=(), grid=False, input_classics=False, ampeg=False):
     """Return dependencies and preamp settings, using None for unsupported options."""
     def info(field):
         return run("/usr/sbin/modinfo", "-F", field, path).strip()
@@ -166,6 +166,9 @@ def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_
     if grid:
         need(live_lanes == 4 and info("mkii_grid") == "1",
              "parameter grids require a four-lane driver with mkii_grid=1")
+    if ampeg:
+        need(grid and live_inserts and info("mkii_ampeg") == "1",
+             "staged Ampeg requires a live grid driver with mkii_ampeg=1")
     if neve88:
         revision = info("mkii_neve88")
         need(live_lanes == 4 and revision in ("1", "2", "3"),

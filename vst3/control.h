@@ -27,7 +27,7 @@ constexpr Positions maxima{32768, 32768, 32768, 32768, 4};
 constexpr Positions initialPositions{16384, 20480, 16384, 21823, 0};
 #endif
 
-// bx_subsynth uses 10000 normalized units. Smaller maxima are named choices.
+// bx_subsynth and Ampeg use 10000 normalized units. Smaller maxima are named choices.
 constexpr bool continuousControl(uint32_t maximum) {
     return maximum == 32768 || maximum == 10000;
 }

@@ -370,6 +370,7 @@ class LiveInsertLease(InsertLease):
         self.activated = False
         self.wet_deadline = self.wet_slot = None
         self.paired = frozenset()
+        self.ampeg = False
         self.input_controls = False
         self.input_chains = False
 

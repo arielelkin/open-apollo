@@ -147,6 +147,7 @@ class Device:
         if insert:
             need(authorized(ROOT / ("desktop-" + self.insert.key), "desktop insert", module_digest),
                  "desktop insert not installed")
+        ampeg = live_inserts and authorized(ROOT / "desktop-ampeg", "Ampeg insert", module_digest)
         dependencies, gain, edits = check_module(MODULE, allow_mic_gain=allow_gain,
                                                  allow_preamp_edits=allow_edits,
                                                  allow_preamp_relays=allow_relays, insert=insert,
@@ -157,12 +158,14 @@ class Device:
                                                      (ROOT / ("desktop-input-" + k)).is_file()
                                                      for k in PHYSICAL_CLASSICS),
                                                  live_lanes=self.insert.lanes if live_inserts else 1,
+                                                 ampeg=ampeg,
                                                  grid=live_inserts and (ROOT / "grid_table.py").is_file(),
                                                  neve88=live_inserts and (ROOT / "neve_table.py").is_file(),
                                                  paired=self.insert.paired if live_inserts else ())
         params = parameters(self.dev.name, mic_gain=gain, preamp_edits=edits,
                             preamp_relays=allow_relays, insert=insert)
         if live_inserts:
+            self.insert.ampeg = ampeg
             params = dict(params, mkii_live_insert="Y", mkii_classic=0,
                           input_strips_virtual=(1 << self.insert.lanes) - 1)
             if self.insert.lanes == 4:
@@ -404,6 +407,9 @@ class Device:
                     return False
             elif key != "1176":
                 return False
+        # A newly added marker cannot enable staging on a running driver.
+        if key == "ampeg" and not self.insert.ampeg:
+            return False
         if key in PAIRED and key not in self.insert.paired:
             return False
         return authorized(ROOT / ("desktop-" + key), "desktop insert", self.relay_module_digest)

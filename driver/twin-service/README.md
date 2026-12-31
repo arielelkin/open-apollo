@@ -232,6 +232,15 @@ into the system service. Keep the mapper and vendor libraries outside it.
 The Console installer automatically pairs the additional service markers
 with complete builds. A marker alone never grants authorization.
 
+Ampeg SVTVR Classic is a staged mono DAW profile for offline validation.
+It requires an explicitly supplied, reviewed `ampeg` directory, the
+four-lane live service and a driver reporting both `mkii_grid=1` and
+`mkii_ampeg=1`. The service checks the driver when copying it and again
+before loading it. Each placement still requires the matching
+`desktop-ampeg` pin and board authorization. There is no fixed session
+or physical input profile for this title. Wet audio and latency remain
+unverified.
+
 For Pultec EQP-1A Legacy, add `--classic "$WORK/eqp"`. The installer
 selects the pinned startup, control bank and seven additional modules.
 For a fixed EQP session, the service supplies both `mkii_classic=10` and

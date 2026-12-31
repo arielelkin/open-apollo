@@ -261,6 +261,7 @@ class Session(Offline):
             "mkii_desktop_insert": "1", "mkii_live_insert": "1", "mkii_live_lanes": "2",
             "mkii_live_four": "1", "mkii_live_direct": "1",
             "mkii_eqpst": getattr(self, "eqp_marker", ""),
+            "mkii_grid": "1", "mkii_ampeg": getattr(self, "ampeg_marker", ""),
             "mkii_bx20st": getattr(self, "stereo_marker", ""),
         }[field]
 
@@ -297,6 +298,10 @@ class Session(Offline):
         self.device.insert.refs = "1"
         self.addCleanup(self.device.insert.close)
         self.assertTrue(self.device.live_title("1176"))
+        late = worker.ROOT / "desktop-ampeg"
+        late.write_text(worker.digest(worker.MODULE))
+        late.chmod(0o600)
+        self.assertFalse(self.device.live_title("ampeg"))
         direct = worker.ROOT / "desktop-live-direct"
         direct.write_text(worker.digest(worker.MODULE))
         direct.chmod(0o600)
@@ -377,6 +382,25 @@ class Session(Offline):
         self.assertEqual(self.device.insert.paired, {"eqpst"})
         self.eqp_marker = ""
         with self.assertRaisesRegex(RuntimeError, "mkii_eqpst=1"):
+            self.device.request("load")
+        self.assertFalse(worker.MOD.exists())
+
+    def test_ampeg_requires_capability_at_load_and_current_pin_before_query(self):
+        self.module_params.update(profile.INSERT, ("mkii_classic", "mkii_live_insert", "mkii_live_lanes"))
+        self.relay_profile = self.stereo_marker = self.ampeg_marker = "1"
+        for name in ("desktop-1176", "preamp-relays", "desktop-live", "desktop-live-4", "desktop-ampeg"):
+            marker = worker.ROOT / name
+            marker.write_text(worker.digest(worker.MODULE))
+            marker.chmod(0o600)
+        (worker.ROOT / "grid_table.py").touch()
+        self.device.request("prepare-live")
+        self.assertTrue(self.device.title_authorized("ampeg"))
+        marker.unlink()
+        self.assertFalse(self.device.title_authorized("ampeg"))
+        marker.write_text(worker.digest(worker.MODULE))
+        marker.chmod(0o600)
+        self.ampeg_marker = ""
+        with self.assertRaisesRegex(RuntimeError, "mkii_ampeg=1"):
             self.device.request("load")
         self.assertFalse(worker.MOD.exists())
 

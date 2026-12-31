@@ -120,12 +120,12 @@ declare -A VST3_FOUR_LANES=()
 VST3_INSTALL=()
 LIVE_HELPER=
 if [[ -n "$LEGACY1176" && "$UNINSTALL" == 0 ]]; then
-    keys="$(python3 -IB -c 'import json,sys
+    keys="$(python3 -IB -c 'import sys
 sys.path.insert(0, sys.argv[1])
-from panel_audio import OFFLINE_INSERTS
-for key, title in json.load(open(sys.argv[2])).items():
-    if key not in OFFLINE_INSERTS:
-        print(key, int(title.get("channels") == 2 or title.get("live_only", False)))' "$REPO/mixer-engine" "$REPO/vst3/classics.json")"
+from panel_audio import classic_keys, four_lane_keys
+four = four_lane_keys()
+for key in classic_keys():
+    print(key, int(key in four))' "$REPO/mixer-engine")"
     while IFS=' ' read -r key four; do
         [[ "$key" =~ ^[a-z0-9]{1,12}$ ]] || exit 1
         VST3_KEYS+=("$key")

@@ -520,6 +520,19 @@ elapsed_hrtimer_play {self.generation}
         with patch.object(twin, "installed_bundle", return_value=True):
             self.assertEqual(twin.insert_options(), ("live", ["off", "1176", "gray", "live"]))
 
+    def test_ampeg_requires_live_four_lanes_and_installed_bundle(self):
+        self.provision_live()
+        marker = twin.profile.ROOT / "desktop-ampeg"
+        marker.touch()
+        with patch.object(twin, "installed_bundle", return_value=True):
+            self.assertNotIn("ampeg", twin.insert_options()[1])
+            (twin.profile.ROOT / "desktop-live-4").touch()
+            self.assertIn("ampeg", twin.insert_options()[1])
+            marker.unlink()
+            self.assertNotIn("ampeg", twin.insert_options()[1])
+        marker.touch()
+        self.assertNotIn("ampeg", twin.insert_options()[1])
+
     def test_stereo_inserts_are_hidden_without_four_lane_live_profile(self):
         self.provision_classic()
         (twin.profile.ROOT / "desktop-live-4").touch()

@@ -306,6 +306,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
                              live_lanes=live_lanes, live_direct=live_direct,
                              paired=paired, live_inputs=live_inputs is not None,
                              grid=ROOT / "grid_table.py" in files,
+                             ampeg=ROOT / "desktop-ampeg" in files,
                              input_classics=any(ROOT / ("desktop-input-" + k) in files for k in PHYSICAL_CLASSICS),
                              neve88={key for key in NEVE88 if ROOT / ("desktop-" + key) in files})
             if stage is None:

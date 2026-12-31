@@ -189,6 +189,26 @@ class Install(Offline):
         self.assertIn(self.root / "grid_table.py", installed)
         self.assertIn(self.root / "desktop-maag", installed)
         self.assertEqual(installed.keys(), install.installed_files(21).keys())
+        self.assertNotIn(self.root / "desktop-ampeg", installed)
+        install.discard(installed)
+
+        amp = self.base / "ampeg"
+        amp.mkdir()
+        (amp / "processor.bill").write_bytes(b"ampeg")
+        staged = dict(opts, classics=[amp], live_inserts=True)
+        with self.assertRaisesRegex(RuntimeError, "ampeg requires"):
+            install.payload(21, self.firmware, live_lanes=2, **staged)
+        self.info["mkii_ampeg"] = ""
+        with self.assertRaisesRegex(RuntimeError, "mkii_ampeg=1"):
+            install.write_tree(21, self.firmware, live_lanes=4, **staged)
+        self.assertFalse(self.root.exists())
+        self.info["mkii_ampeg"] = "1"
+        installed = install.write_tree(21, self.firmware, live_lanes=4, **staged)
+        self.assertEqual(installed.keys(), install.installed_files(21).keys())
+        self.assertEqual((self.root / "desktop-ampeg").read_bytes(),
+                         (self.root / "ua_apollo.ko.sha256").read_bytes())
+        self.assertNotIn("ampeg", profile.PHYSICAL_CLASSICS)
+        self.assertNotIn(self.root / "desktop-input-ampeg", installed)
         install.discard(installed)
         created = install.write_tree(21, self.firmware, **opts)
         self.assertNotIn(self.root / "grid_table.py", created)

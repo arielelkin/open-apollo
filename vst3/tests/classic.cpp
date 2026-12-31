@@ -93,6 +93,14 @@ int main(int argc, char** argv) {
         check(found != info.end());
         check(found->name() == OA_NAME);
         check(found->subCategoriesString() == effectCategory);
+        if (std::string_view(OA_KEY) == "ampeg") {
+            check(found->name() == "Open Apollo Ampeg SVTVR Classic");
+            check(found->subCategoriesString() == "Fx|Distortion|Mono");
+            check(!stereo && knobCount == 10 && compiledTitle.wireCount() == 10);
+            check(std::u16string_view(knobs[knobCount - 1].label) == u"Amp Bypass");
+            check(strides == Positions{500, 500, 1, 1, 1, 1, 500, 1000, 1000, 1});
+            check(initialPositions == Positions{5000, 9500, 0, 0, 0, 1, 5000, 5000, 5000, 0});
+        }
         if (stereo || std::string_view(OA_KEY) == "eqp" || legacy || neve) {
             check(found->name() == (legacy ? "Open Apollo Neve 88RS Legacy" :
                                     neve ? "Open Apollo Neve 88RS" :

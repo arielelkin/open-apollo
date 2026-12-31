@@ -353,7 +353,9 @@ bx_stereo_bundle="$vst3_dir/OpenApolloBX20ST.vst3"
 eqp_stereo_source="${source_bundle%/*}/OpenApolloEQPST.vst3"
 eqp_stereo_bundle="$vst3_dir/OpenApolloEQPST.vst3"
 rev_bundle="$vst3_dir/OpenApolloREVE.vst3"
-for key in BX20 BX20ST EQPST REVE; do
+amp_marker="${marker%/*}/desktop-ampeg"
+amp_bundle="$vst3_dir/OpenApolloAMPEG.vst3"
+for key in BX20 BX20ST EQPST REVE AMPEG; do
     built="${source_bundle%/*}/OpenApollo$key.vst3"
     cp -a -- "$source_bundle" "$built"
     mv "$built/Contents/x86_64-linux/"{OpenApollo1176,"OpenApollo$key"}.so
@@ -396,8 +398,10 @@ assert twin.insert_options()[0] == "off"
 CHECK
 
 # Two lanes keep the eligible mono titles.
-touch "$dual_marker"
+touch "$dual_marker" "$amp_marker"
 run --prefix "$prefix" "${live[@]}"
+[[ ! -e "$amp_bundle" ]]
+rm "$amp_marker"
 grep -Fq 'Choose up to two simultaneous mono inserts in your DAW.' log
 grep -Fq "For diagnostics, write off to $tmp/home/.config/open-apollo/desktop-1176" log
 if grep -Fq 'Switch it off while disconnected' log; then exit 1; fi
@@ -436,8 +440,10 @@ rm "${direct_marker%/*}/desktop-live-inputs"
 if grep -Fq 'for direct input monitoring or to recover ordinary audio after a failed start.' log; then exit 1; fi
 [[ ! -e "$bx_stereo_bundle" && ! -e "$audio/mixer-engine/audio/oa-bx20st-desktop" ]]
 [[ ! -e "$eqp_stereo_bundle" ]]
-touch "$eqp_stereo_marker"
+[[ ! -e "$amp_bundle" ]]
+touch "$eqp_stereo_marker" "$amp_marker"
 run --prefix "$prefix" "${live[@]}"
+[[ -f "$amp_bundle/Contents/.installed-by-uaconsole" && ! -e "$audio/mixer-engine/audio/oa-ampeg-desktop" ]]
 diff -qr --exclude=.installed-by-uaconsole -- "$eqp_stereo_source" "$eqp_stereo_bundle"
 [[ -f "$eqp_stereo_bundle/Contents/.installed-by-uaconsole" && ! -e "$audio/mixer-engine/audio/oa-eqpst-desktop" ]]
 env -i HOME="$tmp/home" PATH="$tmp/bin" python3 -BEs - "$audio" "$prefix" <<'CHECK'
@@ -446,10 +452,12 @@ import sys
 sys.path.insert(0, sys.argv[1] + "/tools")
 import oa_console_twin as twin
 twin.profile.ROOT = Path(sys.argv[2]) / "usr/lib/open-apollo/twin-service"
-assert twin.insert_options() == ("off", ["off", "1176", "gray", "eqpst", "live"])
+assert twin.insert_options() == ("off", ["off", "1176", "gray", "eqpst", "ampeg", "live"])
 CHECK
 rm "$four_marker" "$direct_marker"
 run --prefix "$prefix" "${live[@]}"
+[[ ! -e "$amp_bundle" ]]
+rm "$amp_marker"
 [[ ! -e "$bx_bundle" ]]
 [[ ! -e "$bx_stereo_bundle" && ! -e "$eqp_stereo_bundle" && ! -e "$rev_bundle" ]]
 rm "$ln_marker" "$live_marker" "$bx_marker" "$rev_marker"

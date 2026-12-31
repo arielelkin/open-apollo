@@ -588,6 +588,7 @@ response on Virtual 1 remain unverified on hardware.
 | `helios` | Helios Type 69 Legacy | Mid Freq, Mid Gain at nine positions, Mid Type, Hi Shelf Gain, Phase and Level at 33 positions |
 | `pultecpro` | Pultec-Pro Legacy | LF Boost, HF Boost, Mid Dip and HM Peak at nine positions each, Low Freq, High Freq and Mid Freq |
 | `ua610b` | UA 610-B | Input Gain, Lo and Hi EQ Gain, Polarity and Output at 33 positions |
+| `ampeg` | Ampeg SVTVR Classic | Input, Power Soak and Volume at 21 positions each, Treble and Bass at 11 each, Recording Chain, Input Type, Ultra High, Ultra Low and Amp Bypass |
 | `neve88legacy`, `neve88` | Neve 88RS Legacy, Neve 88RS | 38 Legacy or 39 modern controls, including gate, compressor, filters and four-band EQ |
 
 These classes share Send, Return, Mix and aligned Bypass. They have no
@@ -636,6 +637,13 @@ The 610-B Input Gain adjusts the plug-in, leaving the physical preamp
 unchanged. The remaining controls on each effect stay at their factory
 settings. These profiles have offline checks only. Wet processing and
 timing still require verification on a Twin.
+
+The `ampeg` class uses the compact editor. The first page covers Input
+through Ultra High. The second page includes Amp Bypass, which controls
+the amp separately from the DAW's aligned Bypass. Build `OpenApolloAMPEG`
+and `oa-live-desktop` together. Discovery requires the
+[matching four-lane service profile](../driver/twin-service/README.md#additional-daw-inserts).
+Only offline tests have run for this title.
 
 For both Neves use `-DOPEN_APOLLO_CLASSICS='neve88legacy;neve88'` and
 build the 1176 pair plus `OpenApolloNEVE88LEGACY`, `oa-neve88legacy-desktop`,
