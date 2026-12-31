@@ -168,7 +168,7 @@ class VirtualControls:
     def values(self):
         return self._table.values
 
-    def verify(self, *, deadline=None):
+    def verify(self, *, deadline=None, label='Virtual 1'):
         """Bind the first online transaction by reading the approved idle preset.
 
         Check that both streams remain live and only SERVICE is available
@@ -178,8 +178,18 @@ class VirtualControls:
             raise RuntimeError('retired Virtual 1 controls')
         self._retired = True
         expected = self._table.observations
-        if self._readback(expected, deadline) != expected:
-            raise RuntimeError('Virtual 1 live preset differs')
+        actual = self._readback(expected, deadline)
+        if actual != expected:
+            # Report only the first differing location, never coefficient values.
+            reason = f'{label} live preset differs'
+            for (row, start, wanted), (_, _, reply) in zip(expected, actual):
+                if reply != wanted:
+                    if isinstance(reply, tuple):
+                        index = next((i for i, (a, b) in enumerate(zip(reply, wanted)) if a != b),
+                                     min(len(reply), len(wanted)))
+                        reason += f' at row {row} offset {start + index}'
+                    break
+            raise RuntimeError(reason)
         self._retired = False
 
     def _apply(self, edit, deadline):

@@ -134,6 +134,27 @@ def test_local_staged_chain_and_independent_controls(rig, monkeypatch, tmp_path,
     assert host.inserts == 1 and host.edits == len(codes)
 
 
+def test_local_second_bank_failure_reports_effect_and_local_word(rig, monkeypatch):
+    if "OA_TEST_INPUT_BANK" not in os.environ:
+        pytest.skip("optional 1176 bank")
+    bundle = local_inputs()[14]
+    monkeypatch.setattr(d, "FILES", _PINNED_FILES)
+    bank = d.load_bundle(os.environ["OA_TEST_INPUT_BANK"])
+    host, memory = editable_lease(rig, bundle, bank, additional=[(bundle, bank)])
+    service = rig.driver.service.side_effect
+
+    def corrupt_second(instance, **kwargs):
+        reply = service(instance, **kwargs)
+        if memory.live and kwargs.get("read") == (16, 14, 4):
+            return (*reply[:2], reply[2] ^ 1, reply[3])
+        return reply
+
+    rig.driver.service.side_effect = corrupt_second
+    with pytest.raises(RuntimeError, match="^Input 2 effect 2 render 2054 live preset differs at row 10 offset 16$"):
+        host.start()
+    assert not host.bound and not any(step[0] == "write" for step in memory.calls)
+
+
 def test_local_conflict_keeps_both_banks_and_lost_route_stops_chain(rig, monkeypatch):
     import errno
 

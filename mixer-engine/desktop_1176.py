@@ -510,14 +510,17 @@ class Host:
                 from legacy_1176 import Input1176
 
                 self._input_controls = []
-                for placement, table, spec in self._banks or ((None, self._table, getattr(self, "_spec", None)),):
+                banks = self._banks or ((None, self._table, getattr(self, "_spec", None)),)
+                for i, (placement, table, spec) in enumerate(banks):
                     service = self._service
+                    label = f"{self.label} {self.key}"
                     if placement is not None:
                         from desktop_chain import service_at
                         service = service_at(service, *placement)
+                        label = f"{self.label} effect {i + 1} render {self.render_ids[i]}"
                     control = (Input1176(service, instance, table, spec) if spec is not None
                                else VirtualControls(service, instance, table))
-                    control.verify(deadline=time.monotonic() + 1)
+                    control.verify(deadline=time.monotonic() + 1, label=label)
                     self._input_controls.append(control)
                 self._controls = self._input_controls[0]
                 if self._service(instance, read=(carrier_row, carrier_offset, 1)) != tuple(carrier_words):
@@ -597,7 +600,7 @@ class Host:
         self._begin("started")
         port = ControlPort(control_socket, self._controls, code=self.code)
         self._occupancy(True, staged=None if self.streaming else 8)
-        self._controls.verify(deadline=time.monotonic() + 1)
+        self._controls.verify(deadline=time.monotonic() + 1, label=f"{self.label} {self.key}")
         if self.key in ("bx20", "bx20st"):
             self._controls.calibration(wet=True, deadline=time.monotonic() + 1)
         self._occupancy(True, staged=None if self.streaming else 8)

@@ -345,7 +345,7 @@ def test_failed_edit_never_retries_or_publishes(editable_1176, rig, fault, monke
 
     rig.driver.service.side_effect = inject
     if fault == "bind":
-        with pytest.raises(RuntimeError, match="preset differs"):
+        with pytest.raises(RuntimeError, match="^Input 2 1176-rec live preset differs at row 10 offset 14$"):
             host.start()
         assert not any(c[:3] == ["read", 0, 7] for c in memory.calls[memory.calls.index(["start"]):])
     else:

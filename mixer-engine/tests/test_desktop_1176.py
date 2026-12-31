@@ -347,6 +347,40 @@ def test_post_start_failure_reports_first_differing_word(rig, reply):
     rig.controls.verify.assert_not_called()
 
 
+@pytest.mark.parametrize("reply", [(12, 13, 99, 98), (12, 13)])
+def test_live_preset_mismatch_names_pair_and_first_offset_without_values(rig, monkeypatch, reply):
+    profile = Mock(PROFILES=d.paired_profile("moogxlst").PROFILES)
+    recipe = dict(resources=["00"*32]*5, input_pair=[26, 27], commands=[], private_rows=[])
+    profile.startup.return_value = [["create", recipe], ["read", 0, 7, [1]], ["start"]]
+    profile.load_table.return_value.observations = (
+        (6, 33, (11,)), (6, 341, (12, 13, 14, 15)), (7, 7, (16, 17)))
+    monkeypatch.setattr(d, "paired_profile", lambda key: profile)
+    host = d.Host(42, d.Bundle(b"", b"", b"", {}, "moogxlst"), streaming=True,
+                  capacity=4, lane=2, peers=lambda: (0, 0))
+    rig.words[host.render_id - d.plugin_license.BOARD_BASE] = 0x81000000
+
+    def create(**kwargs):
+        rig.instances, rig.ops = 1, 12
+        return NativeInstance(7, 1, 2)
+
+    def staged_read(instance, *, read):
+        rig.ops = 268
+        return (1,)
+
+    rig.driver.create.side_effect = create
+    rig.driver.service.side_effect = staged_read
+    rig.driver.start.side_effect = lambda instance: setattr(rig, "ops", 15)
+    assert host.start()
+    rig.driver.service.side_effect = [(11,), reply, (99, 98)]
+    with pytest.raises(RuntimeError, match="^Virtual 3 moogxlst live preset differs at row 6 offset 343$"):
+        host.live(object())
+    with pytest.raises(RuntimeError):
+        host.live(object())
+    assert not host.bound and not host.edits
+    assert rig.driver.service.call_count == 4  # One staged read and all three live spans, once.
+    rig.port.service.assert_not_called()
+
+
 def test_refuse_changed_data(rig, tmp_path):
     (tmp_path / "legacy1176.bin").write_bytes(b"X")
     with pytest.raises(ValueError):
