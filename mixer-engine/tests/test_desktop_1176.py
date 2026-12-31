@@ -185,6 +185,25 @@ def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False, pair=None):
     assert memory.instance is None
 
 
+def test_pool_request_uses_final_create_and_only_extra_modules(rig):
+    def module(kind, words):
+        payload = bytes(32 + 4 * words)
+        return struct.pack("<5I", 0x6c6c6942, 7, kind, len(payload), words) + payload
+
+    host = rig.host
+    recipe = host._calls[0][1]
+    recipe.update(resources=list("abcde") + ["code", "data"], scratch=[20, 30, 40],
+                  private_rows=[[3, 7, 0, 0]])
+    modules = {"code": module(0, 9), "data": module(4, 5)}
+    assert host.pool_request(modules) == ({"code": (0, 6), "data": (1, 5)},
+                                          recipe["private_rows"], recipe["scratch"])
+    for bad in ({}, dict(modules, data=b""), dict(modules, data=module(5, 1)),
+                dict(modules, code=module(0, 5))):
+        with pytest.raises(ValueError):
+            host.pool_request(bad)
+    rig.driver.create.assert_not_called()
+
+
 def test_collection_family_does_not_select_an_arbitrary_member(rig, monkeypatch):
     from classic_table import _encode, _startup_hash
     from test_classic_table import fixture

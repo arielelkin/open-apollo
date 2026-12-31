@@ -294,6 +294,7 @@ class Lane:
     host: object = None
     control: socket.socket | None = None
     modules: frozenset = frozenset()
+    pool_request: tuple | None = None
     shared_uploads: int = 0
     input_edits: tuple = ()
     input_refusals: int = 0
@@ -330,6 +331,25 @@ class Lane:
                 pass
             self.disconnect()
         return False
+
+
+def pools_fit(requests):
+    """Necessary totals for DSP 1. Only the kernel can prove contiguous placement."""
+    # Both Mic and all four Virtual strips remain resident. Include their
+    # scratch floor and preserve the terminal two words of each even pool.
+    used = [994, 320, 32, 20512]
+    scratch = [448, 128, 32768]
+    limit = (16382, 43446, 8188, 16732590)
+    shared = {}
+    for modules, rows, claim in requests:
+        shared.update(modules)
+        for pool, words, _, _ in rows:
+            used[pool] += words + (words & 1)
+        for i, words in enumerate(claim):
+            scratch[i] = max(scratch[i], words + (words & 1))
+    for pool, words in shared.values():
+        used[pool] += words + (words & 1)
+    return all(u + s <= cap for u, s, cap in zip(used, (0, *scratch), limit))
 
 
 class LiveInsertLease(InsertLease):
@@ -454,6 +474,7 @@ class LiveInsertLease(InsertLease):
         slot.host.invalidate()
         slot.host = None
         slot.modules = frozenset()
+        slot.pool_request = None
         slot.shared_uploads = 0
         slot.input_edits = ()
         slot.input_refusals = 0
@@ -475,7 +496,8 @@ class LiveInsertLease(InsertLease):
             if any(s.index in wanted or (s.host.code in PAIRED_CODES and s.index + 1 in wanted)
                    for s in active if not s.physical):
                 return False
-        # Exact exclusions for this pinned four-strip catalog. Two springs
+        # Mirror the kernel's pre-query BX exclusions. Other totals are
+        # checked from the actual recipes before authorization. Two springs
         # need 8200 words in pool 2 (8188 usable). Spring + optical + FET
         # needs 16392 words in pool 0 (16382 usable), in any load order.
         codes = [code, *additional, *(c for s in active for c in (s.host.code, *s.additional))]
@@ -519,10 +541,16 @@ class LiveInsertLease(InsertLease):
                  and (not slot.physical or (host.physical is True and
                       host.render_id == validation.INPUT_COST[key.split("-")[0]].startup.render_id)),
                  "unexpected profile identity")
+            request = host.pool_request(modules) if self.lanes == 4 else None
         except (OSError, ValueError, RuntimeError, KeyError) as error:
             print(f"{slot.label} seq={slot.sequence} key={key} bundle rejected: {error}",
                   file=sys.stderr)
             return False
+        if self.lanes == 4 and not pools_fit([request, *(s.pool_request for s in self.peers(slot))]):
+            host.invalidate()
+            print(f"{slot.label} seq={slot.sequence} key={key} exceeds DSP memory", file=sys.stderr)
+            return False
+        slot.pool_request = request
         slot.host = host
         slot.additional = additional
         slot.other_refusals = (0,) * len(additional)

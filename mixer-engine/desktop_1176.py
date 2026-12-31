@@ -7,6 +7,7 @@ from importlib import import_module
 import json
 from dataclasses import dataclass
 from pathlib import Path
+import struct
 import threading
 import time
 
@@ -334,6 +335,29 @@ class Host:
             operations = 15 if occupied < self.capacity else 12
         self._caps(count, operations)
         return peers
+
+    def pool_request(self, modules):
+        """DSP words from the assembled CREATE and the digest-checked extra modules."""
+        recipe = self._calls[0][1]
+        if set(recipe["resources"][5:]) != modules.keys() or len(recipe["scratch"]) != 3:
+            raise ValueError("incomplete placement data")
+        allocations = {}
+        for pin, data in modules.items():
+            # ua_bill_check maps kind 4 to pool 1. Code is packed in
+            # 48-bit instructions. The kernel checks the full record.
+            if len(data) < 56 or len(data) % 4:
+                raise ValueError("invalid module length")
+            magic, _, flags, size, words = struct.unpack_from("<5I", data)
+            kind = flags & 255
+            if (magic != 0x6c6c6942 or size != len(data) - 20 or kind > 4
+                    or not 0 < words <= len(data) // 4 - 13):
+                raise ValueError("invalid module allocation")
+            if not kind:
+                words = words * 2 // 3
+                if not words or words % 2:
+                    raise ValueError("invalid code allocation")
+            allocations[pin] = (1 if kind == 4 else kind, words)
+        return allocations, recipe["private_rows"], recipe["scratch"]
 
     def authorize(self):
         """Check a fresh board answer. Allow the owner to inspect idle state before CREATE."""

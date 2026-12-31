@@ -1123,6 +1123,7 @@ class LiveOwner(Offline):
                           handle=len(self.hosts)+1, polls=0, edits=0, canceled=False, quota=False,
                           render_id=getattr(bundle, "render_id", 2130),
                           uploads=10, fills=14, tx=59, writes=28)
+            result.pool_request.return_value = getattr(bundle, "request", ({}, [], [0, 0, 0]))
             result.physical = bundle.key in profile.INPUT_FX
             result.input_bank = input_bank
             result.additional = additional
@@ -1208,6 +1209,42 @@ class LiveOwner(Offline):
 
 
 class LiveInserts(LiveOwner):
+    def test_four_units_can_overflow_code_before_authorization(self):
+        self.multi(4)
+        # Exact pool-0 totals. Aggregate the three common modules shared
+        # by 88RS and Moog XL, and the remaining code of each title.
+        for key, code, words, shared in (("neve88", 16, 4500, True), ("moogxl", 27, 4460, True),
+                                          ("raw", 35, 4098, False), ("subsynth", 36, 4610, False)):
+            modules = {key: (0, words)}
+            if shared:
+                modules["common"] = (0, 574)
+            self.profiles[key] = SimpleNamespace(key=key, code=code, modules=modules, allowed=True,
+                                                 request=(modules, [], [0, 0, 0]))
+        for lane, code in enumerate((16, 27, 35)):
+            self.exchange(insert.LOAD, lane + 1, code=lane << 16 | code)
+            self.exchange(insert.ACTIVATE, lane + 1, code=lane << 16 | code)
+        counts = self.lease.counts()
+        self.exchange(insert.LOAD, 4, code=3 << 16 | 36, status=1)  # 19,236 > 16,382
+        self.hosts[3].authorize.assert_not_called()
+        self.hosts[3].start.assert_not_called()
+        self.assertEqual(self.stage.call_count, 3)
+        self.assertEqual(self.lease.counts(), counts)
+        self.assertEqual(self.lease.active_key(), "neve88,moogxl,raw")
+        for host in self.hosts[:3]:
+            host.destroy.assert_not_called()
+            host.invalidate.assert_not_called()
+        # A second Raw shares code, but still consumes a fourth unit.
+        self.exchange(insert.LOAD, 5, code=3 << 16 | 35)
+        self.exchange(insert.ACTIVATE, 5, code=3 << 16 | 35)
+        self.assertEqual(self.lease.active_key(), "neve88,moogxl,raw,raw")
+
+    def test_pool_boundaries_round_per_row_and_take_maximum_scratch(self):
+        # 32 retained + 6 shared + 2 * (2 + 3728) private + 690 scratch.
+        request = ({"a": (2, 5)}, [(2, 1, 0, 0), (2, 3727, 0, 0)], [0, 689, 0])
+        self.assertTrue(insert.pools_fit([request, request]))
+        self.assertFalse(insert.pools_fit([request, request, ({}, [], [0, 691, 0])]))
+        self.assertFalse(insert.pools_fit([request, request, ({"b": (2, 1)}, [], [0, 0, 0])]))
+
     def test_four_shared_copies_release_only_once(self):
         self.multi(4)
         for lane in range(4):
@@ -1403,8 +1440,10 @@ class LiveInserts(LiveOwner):
         first, pair = self.hosts
         self.assertEqual((pair.key, pair.lane), ("eqpst", 2))
         self.assertEqual(self.lease.events, [(1, True)])
-        self.assertEqual(first.method_calls, [call.authorize(), call.start(), call.live(control), call.invalidate()])
-        self.assertEqual(pair.method_calls, [call.authorize(), call.start(), call.invalidate()])
+        self.assertEqual(first.method_calls, [call.pool_request(self.profiles["1176"].modules),
+                                              call.authorize(), call.start(), call.live(control), call.invalidate()])
+        self.assertEqual(pair.method_calls, [call.pool_request(self.profiles["eqpst"].modules),
+                                             call.authorize(), call.start(), call.invalidate()])
 
     def test_failed_operation_latches_and_blocks_queued_requests(self):
         self.exchange(insert.LOAD, 1)
