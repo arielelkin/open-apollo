@@ -52,6 +52,122 @@ static void verify(IComponent& component, IEditController& controller, const Val
         check(controller.getParamNormalized(ids[i]) == expected[i]);
 }
 
+static void activate(IComponent& component, oa::Connection& owner, int listener) {
+    std::thread accept([&] {
+        pollfd p{listener, POLLIN, 0};
+        check(poll(&p, 1, 1000) == 1 && owner.offer(listener, &oa::compiledTitle));
+    });
+    check(component.setActive(true) == kResultOk);
+    accept.join();
+    check(!owner.audio->demand.load());
+}
+
+// Run the real bundle twice on one mono stream. The private endpoints
+// halve and square samples so swapping the inserts changes the result.
+// Neither operation models the hardware compressor.
+static void serial(const VST3::Hosting::PluginFactory& factory, const VST3::UID& effect, int listener) {
+    constexpr int frames = oa::quantum;
+    ProcessSetup setup{kRealtime, kSample32, frames, 48000.};
+    MemoryStream saved[2];
+    for (unsigned first : {0u, 1u}) {
+        IPtr<IComponent> components[2];
+        FUnknownPtr<IAudioProcessor> processors[2];
+        oa::Connection owners[2];
+        int latency = 0;
+        for (unsigned n : {0u, 1u}) {
+            auto& component = components[n];
+            component = factory.createInstance<IComponent>(effect);
+            check(component && component->initialize(nullptr) == kResultOk);
+            if (first) {
+                check(saved[n].seek(0, IBStream::kIBSeekSet, nullptr) == kResultOk);
+                check(component->setState(&saved[n]) == kResultOk);
+            }
+            processors[n] = component;
+            check(processors[n] && processors[n]->setupProcessing(setup) == kResultOk);
+            check(processors[n]->getLatencySamples() == oa::delay);
+            latency += processors[n]->getLatencySamples();
+            activate(*component, owners[n], listener);
+            owners[n].audio->admission.store(oa::Admission::ready);
+            processors[n]->setProcessing(true);
+        }
+        HostProcessData data;
+        check(data.prepare(*components[0], frames, kSample32));
+        data.processMode = kRealtime;
+        data.numSamples = frames;
+        auto* input = data.inputs[0].channelBuffers32[0];
+        auto* output = data.outputs[0].channelBuffers32[0];
+        // Move each bypass point with its source sample through the
+        // preceding latency. Exercise all four combinations mid-block.
+        constexpr int offset = 17, start = frames + offset;
+        // Both wet, square alone, half alone, both bypassed.
+        const float expected[] = {first ? .03125f : .015625f, .0625f, .125f, .25f};
+        for (int t = 0; t < latency + 6 * frames; t += frames) {
+            for (int i = 0; i < frames; ++i)
+                input[i] = t + i >= start && t + i < start + 4 * frames ? .25f : 0.f;
+            data.inputs[0].silenceFlags = 0;
+            for (unsigned n : {first, 1 - first}) {
+                ParameterChanges edits;
+                auto set = [&](ParamID id, int offset, double value) {
+                    int32 index;
+                    auto* q = edits.addParameterData(id, index);
+                    check(q && q->addPoint(offset, value, index) == kResultOk);
+                };
+                if (!first && !t)
+                    set(5, 0, n ? .75 : .25);
+                const int source = t - (n == first ? 0 : int(oa::delay));
+                if (source >= frames && source <= 5 * frames) {
+                    const unsigned bypassMask = source / frames - 1;
+                    set(0, offset, (bypassMask >> n) & 1);
+                }
+                data.inputParameterChanges = &edits;
+                check(processors[n]->process(data) == kResultOk);
+                if (!first && !t)
+                    check(components[n]->getState(&saved[n]) == kResultOk);
+                auto& channel = *owners[n].audio;
+                oa::Block block{};
+                check(channel.send.pop(block) && block.index == unsigned(t / frames));
+                check(block.controls.positions[0] == (n ? 24576u : 8192u));
+                for (auto& x : block.audio)
+                    x = n ? x * x : x * .5f;
+                check(channel.reply.push(block));
+                std::copy_n(output, frames, input);
+                data.inputs[0].silenceFlags = data.outputs[0].silenceFlags;
+            }
+            for (int i = 0; i < frames; ++i) {
+                const int pos = t + i - latency - start;
+                check(output[i] == (pos >= 0 && pos < 4 * frames ? expected[pos / frames] : 0.f));
+            }
+        }
+        // An offline pass with automation must leave both queues alone.
+        ParameterChanges offline;
+        int32 index;
+        auto* drive = offline.addParameterData(5, index);
+        check(drive && drive->addPoint(0, .5, index) == kResultOk);
+        data.inputParameterChanges = &offline;
+        data.processMode = kOffline;
+        data.inputs[0].silenceFlags = 0;
+        std::fill_n(input, frames, .5f);
+        for (unsigned n : {first, 1 - first}) {
+            auto& channel = *owners[n].audio;
+            check(channel.run.load() && !channel.pluginFailures.load());
+            const auto sent = channel.send.written.load();
+            const auto received = channel.reply.read.load();
+            for (int t = 0; t <= latency; t += frames) {
+                check(processors[n]->process(data) == kResultOk);
+                check(data.outputs[0].silenceFlags == 1);
+                check(std::all_of(output, output + frames, [](float x) { return x == 0.f; }));
+            }
+            check(!channel.run.load() && channel.send.written.load() == sent);
+            check(channel.reply.read.load() == received);
+            processors[n]->setProcessing(false);
+            check(components[n]->setActive(false) == kResultOk && owners[n].gone());
+            if (n == first)
+                check(!owners[1 - first].gone());
+            check(components[n]->terminate() == kResultOk);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     check(argc == 2);
     std::string error;
@@ -202,15 +318,11 @@ int main(int argc, char** argv) {
     int listener = oa::listenLive(oa::compiledTitle, name.c_str());
     check(listener >= 0);
     oa::Connection owner;
-    std::thread accept([&] {
-        pollfd p{listener, POLLIN, 0};
-        check(poll(&p, 1, 1000) == 1 && owner.offer(listener, &oa::compiledTitle));
-    });
-    check(component->setActive(true) == kResultOk);
-    accept.join();
-    close(listener);
-    check(!owner.audio->demand.load());
+    activate(*component, owner, listener);
     processor->setProcessing(true);
+    data.processMode = kOffline;
+    process();
+    check(!owner.audio->demand.load() && !owner.audio->run.load());
     data.processMode = kRealtime;
     data.outputParameterChanges = &reports;
     {
@@ -256,6 +368,8 @@ int main(int argc, char** argv) {
     processor->setProcessing(false);
     check(!owner.audio->run.load() && !owner.gone());
     check(component->setActive(false) == kResultOk && owner.gone());
+    serial(factory, effect, listener);
+    close(listener);
     check(controller->terminate() == kResultOk);
     check(component->terminate() == kResultOk);
 }
