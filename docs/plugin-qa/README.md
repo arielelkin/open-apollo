@@ -1,5 +1,7 @@
 # Plug-in acceptance
 
+Use the [three-suite protocol](protocol.md) for fast regression, actual application workflows and attended DSP acceptance. Record each result against the [edition and layout matrix](coverage.md).
+
 Every substantive plug-in change requires a fresh QA pass on the final revision. This applies to every title, including shared code used by Console, CLI and VST3. The reference is the **official UA manual for the exact DSP edition**, including UA's linked developer manuals. Use the same licensed version in a supported host to resolve ambiguities. A similar product, a UADx edition or a model of the original hardware can behave differently.
 
 ## What qualifies
