@@ -66,7 +66,8 @@ def compile_records(startup, records, *, key="bx20"):
     import bx20_table as table
     from tools.compile_classic import _readback
 
-    banks = [[None] * n for n, _ in table._LAYOUT]
+    layout = table._STEREO_LAYOUT if key == "bx20st" else table._LAYOUT
+    banks = [[None] * n for n, _ in layout]
     magic = table._STEREO_MAGIC if key == "bx20st" else table._MAGIC
     raw = table._HEADER.pack(magic, table._startup_hash(startup))
     trajectory = []
@@ -87,9 +88,11 @@ def compile_records(startup, records, *, key="bx20"):
             banks[4][33 * bass + treble] = data[3:-2]
         elif i in (8, 9):
             banks[i-3][values[i-5] // 64] = data
+        elif i == 13 and key == "bx20st":
+            banks[7][values[5]] = data[2:6] + data[10:14]
         else:
             raise ValueError("unexpected BX 20 control")
-    for (_, width), bank in zip(table._LAYOUT, banks):
+    for (_, width), bank in zip(layout, banks):
         if any(cell is None or len(cell) != width for cell in bank):
             raise ValueError("incomplete BX 20 sweep")
         raw += b"".join(struct.pack(f"<{width}I", *cell) for cell in bank)

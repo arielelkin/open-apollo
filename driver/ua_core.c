@@ -139,6 +139,7 @@ MODULE_INFO(mkii_live_four, "1");
 MODULE_INFO(mkii_bx20st, "1");
 #ifdef UA_BX20_DIAGNOSTIC
 MODULE_INFO(mkii_bx20_cold, "1");
+MODULE_INFO(mkii_bx20_pan, "1");
 #endif
 #ifdef UA_REVE_DIAGNOSTIC
 MODULE_INFO(mkii_reve, "1");
@@ -147,7 +148,8 @@ MODULE_INFO(mkii_input_reve, "1");
 #endif
 #endif
 #ifdef UA_PRECISION_DIAGNOSTIC
-MODULE_INFO(mkii_precision, "1");
+/* Revision 2 pins the resumed Channel Strip EQ and first sequence 112. */
+MODULE_INFO(mkii_precision, "2");
 #endif
 MODULE_INFO(mkii_eqpst, "1");
 MODULE_INFO(mkii_grayst, "1");

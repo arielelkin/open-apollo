@@ -262,7 +262,8 @@ session guidance. Never force release of a live instance.
 
 The Console installer and desktop catalog hold both AKG BX 20 layouts,
 1176LN Rev E and all Precision Mix Rack layouts out of ordinary user
-staging, even when service markers are present. See the [isolated
+staging. A matched opt-in can add the three measured mono time effects
+to the DAW catalog. See the [isolated
 diagnostic profiles](#isolated-diagnostic-profiles) and the [paired BX 20
 diagnosis](#bx-20-diagnosis).
 
@@ -474,7 +475,9 @@ physical input. The service requires `mkii_reve=1` and additionally
 Precision Channel Strip, Delay Mod, Delay Mod L and Reflection Engine
 each have mono Virtual 1, stereo Virtual 1/2 and mono physical REC and
 MON diagnostic profiles. The service installer uses `--precision` to
-bind the opt-in to a driver with `mkii_precision=1` and grid support.
+bind the opt-in to a driver with `mkii_precision=2` and grid support.
+Revision 2 pins the Channel Strip startup with EQ active and first edit
+sequence 112. Revision 1 drivers reject those plans at CREATE.
 Admission also requires the matching profile marker. Physical use needs
 its own marker and the matching mono bank. The service and driver query the
 board independently for a current Precision Mix Rack grant (2064)
@@ -482,14 +485,27 @@ after checking the selected profile. The DSP directory and placement
 receipt keep the selected effect's render ID. Delay Mod and Delay Mod L
 share a render ID and require distinct pinned startups and banks.
 
+To offer the three measured mono effects to DAWs, stage only the
+desired subset of `pdelay`, `pdelayl` and `preflect` from the Precision
+family. Use `--precision --live-inserts --live-lanes 4`, adding
+`--classic "$WORK/precision/pdelay"` and the corresponding
+arguments for other titles. Keep physical Precision profiles out of
+this installation. Other families can stay installed. The installer
+writes `desktop-precision-daw-v2` for discovery only. A matching
+`oa-live-desktop --list-titles` must include every selected VST3.
+Rebuild the VST3s and helper together before updating. An older
+diagnostic marker cannot enroll titles on its own.
+
 Admission checks the pinned startup and readbacks. Parameter changes
 require a matching readback before the service confirms them. A physical
 edit also rechecks the recording and monitoring routes. The Precision
 DAW delay and reflection returns require a quiet return at activation
 and before lane reuse. A return that stays active holds its lane or pair
 until stopped retirement. Software tests check denial, edit and release
-paths. Twin wet response and control behavior remain unverified for
-both diagnostics. See the [offline plan checks](../../mixer-engine/NATIVE-HOSTING.md#precision-mix-rack-diagnostic-plans).
+paths. On the Twin the [three mono time effects](../../docs/plugin-qa/coverage.md#isolated-daw-results-31-december-2026)
+responded to DSP Mix, passed aligned host bypass and released cleanly.
+Other parameters, repeated load, recall, stereo and physical input use
+remain unverified. Channel Strip and Rev E need a new hardware pass. See the [offline plan checks](../../mixer-engine/NATIVE-HOSTING.md#precision-mix-rack-diagnostic-plans).
 
 #### Stereo effects
 
@@ -564,6 +580,16 @@ page and sampled reply before START. The manager refuses that bank if
 the diagnostic module marker is absent. A normal build contains no
 private bank or digest table.
 
+Use the same revision of the VST3, helper, service and driver for the
+linked pan check. Both `mkii_bx20_cold=1` and `mkii_bx20_pan=1` must be
+present. The sixth control switches between Center and Wide. The helper
+identifies this layout on LOAD with class field `0x060b` (six settings,
+class 11). ACTIVATE and RELEASE still use 11. The new owner declines
+the old untagged LOAD. An old owner can end the connection on the new
+tag. Neither combination should stage an incompatible effect. Confirm
+separate wet channels and a fresh session recall before considering a
+shared arrangement.
+
 An "unproven" transaction and quarantine identify an uncertain write.
 Neither `-ESTALE` alone nor a missing log proves nonpublication. The
 owner can also lose its epoch after a successful transaction. For a live
@@ -581,12 +607,11 @@ remaining occupancy and report the insert as denied. It never retries
 START. This local cancellation has been tested with simulated failures
 only. Any uncertain outcome still stops live use.
 
-One class 11 instance occupies Virtual 1/2 or 3/4. Use lane index 0 or 2
-respectively for its single lifecycle request and control socket. The
-owner confirms the stereo matrix and prepares dry calibration on both
+One class 11 instance occupies Virtual 1/2 at lane index 0 in an empty
+four-lane session. Virtual 3/4 and peer placement tests run offline only.
+The owner confirms the stereo matrix and prepares dry calibration on both
 channels. After restoring Wet Solo the owner sends `W` on that socket
 and waits for the audio worker to confirm both channels quiet with `Q`.
-Other active inserts can continue submitting edits during this wait.
 The broker serializes LOAD through the final ACTIVATE reply. A DAW
 cancellation during the quiet check completes the W/Q exchange before
 RELEASE. Before ACTIVATE, a LOAD overlapping either reserved channel
@@ -600,15 +625,13 @@ retains all DSP handles until stopped retirement. Console quiesce
 takes priority over queued replies.
 
 The audio worker allows ten seconds for both returns to settle. The
-owner must process Q within fifteen seconds of W. This allows two
-other edits, each with a 0.85 second budget and one final one-second
-driver call, plus scheduling time. The broker pauses peer edit deadlines
-during this lifecycle operation and retains its 30 second RPC timeout.
+owner must process Q within fifteen seconds of W. The broker retains
+its 30 second RPC timeout.
 
-The pinned DSP memory budgets exclude two simultaneous BX 20 instances.
-They also exclude a BX 20 together with both an optical model (Gray,
-Silver or LA-2) and a FET model (Rev A or AE). The service declines the
-last request before a board query, regardless of load order.
+Separately, offline memory calculations exclude two simultaneous BX 20
+instances and a BX 20 together with both an optical model (Gray, Silver
+or LA-2) and a FET model (Rev A or AE). Fitting that budget does not
+grant a second insert on the diagnostic profile.
 
 ##### Placement and release
 

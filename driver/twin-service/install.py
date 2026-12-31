@@ -29,10 +29,11 @@ NAME = "open-apollo-twin.socket"
 UNITS = (NAME, "open-apollo-twin@.service")
 CODE = ("__init__.py", "profile.py", "validation.py", "trusted.py", "worker.py")
 SYSTEMCTL = "/usr/bin/systemctl"
+PRECISION_DAW_MARKER = "desktop-precision-daw-v2"
 AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays", "desktop-1176", "desktop-live",
                   "desktop-live-2", "desktop-live-4", "desktop-live-direct", "desktop-live-inputs",
                   "desktop-live-controls", "desktop-live-chains", "desktop-live-neve", "desktop-precision",
-                  *("desktop-input-" + key for key in sorted(PHYSICAL_CLASSICS)))
+                  PRECISION_DAW_MARKER, *("desktop-input-" + key for key in sorted(PHYSICAL_CLASSICS)))
 HOST = ("desktop_1176.py", "hardware.py", "model_features.py", "plugin_driver.py",
         "plugin_license.py", "legacy_1176.py", "legacy_1176_table.py", "vst3_1176.py")
 CHAIN_HOST = ("desktop_chain.py", "native_carrier.py")
@@ -116,6 +117,13 @@ def classic_assets(folder, *, pair=None):
         return desktop_classics.files(key, read_file(folder / "startup.json"))
     finally:
         sys.path.pop(0)
+
+
+def precision_daw_eligible(markers):
+    """Keep general diagnostic installations out of desktop discovery."""
+    titles = {key for key in PRECISION if "desktop-" + key in markers}
+    return (bool(titles) and titles <= {"pdelay", "pdelayl", "preflect"}
+            and not any("desktop-input-" + key in markers for key in PRECISION))
 
 
 def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
@@ -238,6 +246,10 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
         files[ROOT / "desktop-live-inputs"] = (pin, 0o600)
     if precision:
         files[ROOT / "desktop-precision"] = (pin, 0o600)
+        # Discovery only. write_tree checks the copied module's mkii_precision=2
+        # and four-lane grid support before writing this final marker.
+        if precision_daw_eligible({path.name for path in files if path.parent == ROOT}):
+            files[ROOT / PRECISION_DAW_MARKER] = (pin, 0o600)
     return files
 
 
@@ -315,6 +327,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
                              paired=paired, live_inputs=live_inputs is not None,
                              grid=ROOT / "grid_table.py" in files,
                              ampeg=ROOT / "desktop-ampeg" in files,
+                             bx20_mono=ROOT / "desktop-bx20" in files,
                              reve=ROOT / "desktop-reve" in files,
                              input_reve=ROOT / "desktop-input-reve" in files,
                              precision=ROOT / "desktop-precision" in files,
@@ -421,6 +434,9 @@ def installed_files(uid):
                 expected[folder] = set(classic_assets(folder))
     need(("desktop-precision" in expected[ROOT]) == any("desktop-" + k in expected[ROOT] for k in PRECISION),
          "incomplete Precision diagnostic installation")
+    # Older diagnostic installs lack the discovery marker and remain removable.
+    if PRECISION_DAW_MARKER in expected[ROOT]:
+        need(precision_daw_eligible(expected[ROOT]), "unexpected Precision DAW discovery marker")
     if "desktop-live-neve" in expected[ROOT]:
         need("desktop-live-controls" in expected[ROOT] and
              any("desktop-" + k in expected[ROOT] for k in NEVE88), "unexpected Neve controls")

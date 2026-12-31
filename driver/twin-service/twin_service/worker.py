@@ -161,6 +161,9 @@ class Device:
             need(all(k[6:] in self.insert.precision for k in self.insert.precision if k.startswith("input-")),
                  "missing matching Precision mono bank")
         ampeg = live_inserts and authorized(ROOT / "desktop-ampeg", "Ampeg insert", module_digest)
+        bx20_mono = insert and self.insert.key == "bx20"
+        if live_inserts and self.insert.lanes == 1:
+            bx20_mono = authorized(ROOT / "desktop-bx20", "mono BX 20", module_digest)
         dependencies, gain, edits = check_module(MODULE, allow_mic_gain=allow_gain,
                                                  allow_preamp_edits=allow_edits,
                                                  allow_preamp_relays=allow_relays, insert=insert,
@@ -172,6 +175,7 @@ class Device:
                                                      for k in PHYSICAL_CLASSICS),
                                                  live_lanes=self.insert.lanes if live_inserts else 1,
                                                  ampeg=ampeg, reve=reve, input_reve=input_reve,
+                                                 bx20_mono=bx20_mono,
                                                  precision=precision,
                                                  grid=live_inserts and (ROOT / "grid_table.py").is_file(),
                                                  neve88=live_inserts and (ROOT / "neve_table.py").is_file(),
@@ -180,6 +184,7 @@ class Device:
                             preamp_relays=allow_relays, insert=insert)
         if live_inserts:
             self.insert.ampeg = ampeg
+            self.insert.bx20_mono = bx20_mono
             self.insert.reve = reve
             self.insert.input_reve = input_reve
             params = dict(params, mkii_live_insert="Y", mkii_classic=0,
@@ -435,6 +440,8 @@ class Device:
         if key == "reve" and not self.insert.reve:
             return False
         if key == "ampeg" and not self.insert.ampeg:
+            return False
+        if key == "bx20" and not self.insert.bx20_mono:
             return False
         if key in PAIRED and key not in self.insert.paired:
             return False

@@ -121,11 +121,13 @@ VST3_INSTALL=()
 LIVE_HELPER=
 if [[ -n "$LEGACY1176" && "$UNINSTALL" == 0 ]]; then
     keys="$(python3 -IB -c 'import sys
+from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from panel_audio import classic_keys, four_lane_keys
+from panel_audio import classic_keys, four_lane_keys, precision_daw_enabled
 four = four_lane_keys()
-for key in classic_keys():
-    print(key, int(key in four))' "$REPO/mixer-engine")"
+precision = precision_daw_enabled(Path(sys.argv[2]))
+for key in classic_keys(precision=precision):
+    print(key, int(key in four))' "$REPO/mixer-engine" "$SERVICE_ROOT")"
     while IFS=' ' read -r key four; do
         [[ "$key" =~ ^[a-z0-9]{1,12}$ ]] || exit 1
         VST3_KEYS+=("$key")
@@ -367,6 +369,29 @@ find_vst3() {
     return 1
 }
 
+# The live owner opens the whole catalog before PCM. Check the exact
+# staged executable even when rolling back to ordinary service markers.
+check_live_titles() {
+    local owner="$1" titles key rc=0
+    titles="$("$owner" --list-titles </dev/null)" || rc=$?
+    if (( rc != 0 )); then
+        # Older owners reject argc != 4 before checking any descriptor or
+        # device. Keep that compatibility only for ordinary installations.
+        if [[ "$rc" == 2 && -z "$titles" && ! -f "$SERVICE_ROOT/desktop-precision-daw-v2" ]]; then
+            warn "This older oa-live-desktop cannot list titles. Check that it matches the VST3 build."
+            return 0
+        fi
+        fail "Rebuild oa-live-desktop with the full set of VST3 titles."
+        return 1
+    fi
+    for key in "${VST3_INSTALL[@]}"; do
+        if [[ $'\n'$titles$'\n' != *$'\n'"$key"$'\n'* ]]; then
+            fail "Rebuild oa-live-desktop with support for $key."
+            return 1
+        fi
+    done
+}
+
 # Serialize plugin changes without placing lock files in the host's scan path.
 lock_vst3() {
     if [[ -d "$VST3_DIR" ]]; then
@@ -586,6 +611,7 @@ install_audio() (
         install -Dm644 -- mixer-engine/vst3_1176.py "$stage/mixer-engine/vst3_1176.py"
         if [[ -n "$LIVE_HELPER" ]]; then
             install -Dm755 -- "$LIVE_HELPER" "$stage/mixer-engine/audio/oa-live-desktop"
+            check_live_titles "$stage/mixer-engine/audio/oa-live-desktop"
         else
             for key in "${VST3_INSTALL[@]}"; do
                 vst3_paths "$key"
@@ -636,6 +662,12 @@ install_files() {
                     continue
                 fi
                 if [[ ! -d "$VST3_SOURCE" || ( -z "$LIVE_HELPER" && ( ! -x "$VST3_HELPER" || ! -f "$VST3_HELPER" ) ) ]]; then
+                    # A clean subset build can omit uninstalled titles. Never
+                    # let remove_unused_vst3 drop a still-provisioned bundle.
+                    if [[ -n "$LIVE_HELPER" ]] && managed_vst3; then
+                        fail "Build $VST3_NAME alongside oa-live-desktop to keep the current installation."
+                        exit 1
+                    fi
                     warn "Skipping $VST3_NAME. Build its matching worker and VST3 together."
                     continue
                 fi
@@ -792,6 +824,9 @@ main() {
                 fi
                 if [[ -f "$SERVICE_ROOT/desktop-live-4" ]]; then
                     echo "  Four Virtual channels reserved. Simultaneous effects depend on DSP capacity."
+                    if [[ -f "$SERVICE_ROOT/desktop-precision" && -f "$SERVICE_ROOT/desktop-precision-daw-v2" ]]; then
+                        echo "  Precision Mix Rack effects use Virtual 1 in mono. Clear all other DAW and input inserts first."
+                    fi
                 elif [[ -f "$SERVICE_ROOT/desktop-live-2" ]]; then
                     echo "  Choose up to two simultaneous mono inserts in your DAW."
                 else

@@ -39,7 +39,10 @@ struct Track {
             for (unsigned i = 1; i < spec.wireCount(); ++i)
                 plugin.setKnob(i, spec.preset[i]);
     }
-    Message message(unsigned op) const { return {op, sequence, lane << 16 | code}; }
+    Message message(unsigned op) const {
+        const auto wireCode = op == 1 && code == 11 ? 0x060bu : code;
+        return {op, sequence, lane << 16 | wireCode};
+    }
     float source(unsigned t) const {
         if (t >= toneStart)
             return tone[t % tone.size()];
@@ -181,22 +184,49 @@ int main(int argc, char** argv) {
     const bool dryHold = mode == "dry-tail" || mode == "cancel-tail";
     const bool queuedInput = mode == "input-queue" || mode == "input-stop";
     const bool monoTail = mode == "mono-tail";
-    const bool inputs = monoTail || mode == "input" || mode == "input-fault" || queuedInput;
     const Title* busTitle = nullptr;
-    for (const auto& spec : liveTitles)
+    const Title* precision = nullptr;
+    for (const auto& spec : liveTitles) {
         if (spec.stereoInsert() && mode == spec.key)
             busTitle = &spec;
+        if (!spec.stereo && spec.precisionTimeEffect() && mode == spec.key)
+            precision = &spec;
+    }
+    const bool inputs = precision || monoTail || mode == "input" || mode == "input-fault" || queuedInput;
     const bool paired = busTitle || mode == "input";
     const unsigned pairCode = busTitle ? busTitle->code : 12;
     const bool grid = busTitle && Track::gridPair(*busTitle);
     const unsigned firstCell = grid ? busTitle->quantize(0, busTitle->steps[0]) : 1024;
     const auto pairKeys = std::string("1176,gray,") + (busTitle ? busTitle->key : "eqpst");
+    const auto precisionKeys = std::string("1176,gray,") + (precision ? precision->key : "");
     const bool stereo = paired || dryHold || mode == "tail" || mode == "stereo";
     check(argc == 1 || (argc == 2 && (stereo || mode == "four" || inputs)));
     const unsigned lanes = argc == 2 ? 4 : 2;
     auto name = "test-dual-" + std::to_string(getpid());
     check(!setenv(OA_ENV "_SESSION", name.c_str(), 1));
     check(!unsetenv(OA_ENV "_PEER_UID"));
+    if (mode == "stereo") {
+        const auto& current = title(11);
+        auto legacy = current;
+        legacy.limits[5] = 0;
+        check(current.wireCount() == 6 && legacy.wireCount() == 5);
+        int listener = listenLive(current, name.c_str());
+        check(listener >= 0);
+        auto reject = [&](const Title& worker, const Title& plugin) {
+            Connection owner, client;
+            std::thread server([&] {
+                pollfd ready{listener, POLLIN, 0};
+                check(poll(&ready, 1, 1000) == 1 && owner.offer(listener, &worker));
+            });
+            check(!client.connect(plugin));
+            server.join();
+            check(!client.audio && client.socket == -1 && owner.gone());
+            check(!owner.audio->demand.load() && !owner.audio->run.load());
+        };
+        reject(legacy, current);
+        reject(current, legacy);
+        close(listener);
+    }
     int service[2], ready[2], monitor[2], line[2];
     for (auto pair : {service, ready, monitor})
         check(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
@@ -277,7 +307,7 @@ int main(int argc, char** argv) {
     auto start = [&](LiveSession& session, char expected) {
         period = pilots = 0;
         check(session.start(name.c_str(), monoTail ? "1176,cs1,realverb,gray" :
-                            paired ? pairKeys.c_str() :
+                            precision ? precisionKeys.c_str() : paired ? pairKeys.c_str() :
                             stereo ? "1176,gray,bx20st" : "1176,gray"));
         char result = 0;
         while (recv(ready[1], &result, 1, MSG_DONTWAIT) < 0) {
@@ -341,8 +371,8 @@ int main(int argc, char** argv) {
     };
     auto tail = [&](Track& t, unsigned offset) {
         echoLane = t.lane + t.spec.stereo;
-        if (t.code == 135) {
-            // Seven right-only echoes at 1.5 s plus block rounding.
+        if (t.spec.precisionLongDelay()) {
+            // Seven echoes at 1.5 s plus block rounding.
             // The final quiet interval passes the 12 s decay mark.
             constexpr auto interval = (3 * rate / 2 + quantum - 1) / quantum + 1;
             for (unsigned i = 0; i < 7; ++i) {
@@ -579,6 +609,41 @@ int main(int argc, char** argv) {
             command({op | 0x80000000u, ticket, result}, console[1]);
         };
         constexpr unsigned rec = 13, mon2 = 1u << 16 | 14;
+        if (precision) {
+            Track effect(0, 3, precision->code, 8192);
+            tracks[1] = &effect; // Process the waiting client while V1 is occupied.
+            run(100);
+            check(effect.plugin.state() == busyDSP);
+            left.verified();
+
+            // The waiting client owns no capacity. A physical chain can
+            // still fit, and must keep the effect queued after V1 retires.
+            constexpr unsigned pair = 0x80000000u | rec | (17u << 7);
+            input(4, pair, 2, 0);
+            release(left);
+            tracks[1] = nullptr;
+            tracks[0] = &effect;
+            run(100);
+            check(effect.plugin.state() == busyDSP);
+            input(5, pair, 2, 0);
+            command(effect.message(1));
+            activate(effect);
+
+            input(8, pair, 0, 3);
+            input(4, pair, 0, 3);
+            Track next(0, 4, 2, 2048);
+            tracks[1] = &next;
+            run(100);
+            check(next.plugin.state() == busyDSP);
+            effect.verified();
+            release(effect);
+            tracks[1] = nullptr;
+            tracks[0] = &next;
+            command(next.message(1));
+            activate(next);
+            release(next);
+            return 0;
+        }
         input(4, 12, 0, 1);
         input(4, 2u << 16 | rec, 0, 1);
         constexpr unsigned chain = 0x80000000u | rec | (17u << 7) | (rec << 14);

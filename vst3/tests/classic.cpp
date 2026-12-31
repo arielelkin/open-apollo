@@ -543,6 +543,33 @@ int main(int argc, char** argv) {
         check((component->setState(&a) == kResultOk) == valid);
         check((controller->setComponentState(&b) == kResultOk) == valid);
     };
+    if (key == "bx20st") {
+        check(knobCount == 6 && compiledTitle.wireCount() == 6 && knobId(5) == 12);
+        check(maxima[5] == 1 && initialPositions[5] == 0 && strides[5] == 1);
+        check(std::u16string_view(knobs[5].steps[0]) == u"Center");
+        check(std::u16string_view(knobs[5].steps[1]) == u"Wide");
+        // Project state before linked pan had only the first five knobs.
+        for (auto flag : {0, 0x20000000}) {
+            MemoryStream old;
+            IBStreamer preset(&old, kLittleEndian);
+            check(preset.writeInt32(originalVersion | flag));
+            for (auto id : writable) {
+                if (id > synchronization)
+                    break;
+                check(preset.writeDouble(id == ratio ? 1. : defaults[id]));
+            }
+            restore(old, true);
+            check(controller->getParamNormalized(ratio) == 1.);
+            check(controller->getParamNormalized(knobId(5)) == 0.);
+            MemoryStream upgraded;
+            check(component->getState(&upgraded) == kResultOk);
+            check(upgraded.seek(0, IBStream::kIBSeekSet, nullptr) == kResultOk);
+            IBStreamer reader(&upgraded, kLittleEndian);
+            int32 tag = 0;
+            check(reader.readInt32(tag) && tag == (version | flag));
+            check(upgraded.getSize() == initial.getSize());
+        }
+    }
     if (legacy || neve) {
         MemoryStream old;
         IBStreamer oldPreset(&old, kLittleEndian);

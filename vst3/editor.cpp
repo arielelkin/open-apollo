@@ -772,6 +772,9 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
     void press(const xcb_button_press_event_t& e) {
         if (e.detail != 1 && e.detail != 4 && e.detail != 5)
             return;
+        // A momentum packet must not end a held drag or its automation.
+        if (e.detail != 1 && (e.state & XCB_BUTTON_MASK_1))
+            return;
         // A host can hide its parent without detaching this view, losing
         // the matching release. Never carry the old gesture into a new one.
         end();

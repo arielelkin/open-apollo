@@ -139,11 +139,19 @@ class LiveBroker {
     } inputs[2]{};
     pollfd console;
     uint32_t inputTicket = 0;
+    // Mono Precision time effects require the entire budget. Admission
+    // starts on an empty Virtual 1 and remains exclusive through RELEASE.
+    unsigned capacity(const Title& title) const {
+        if (!title.stereo && title.precisionTimeEffect())
+            return lanes;
+        return title.stereo ? 2 : 1;
+    }
+
     unsigned usedCapacity() const {
         unsigned count = 0;
         for (auto* peer : owners)
             if (peer)
-                count += peer->title->stereo ? 2 : 1;
+                count += capacity(*peer->title);
         for (auto& strip : inputs)
             count += strip.count;
         return count;
@@ -157,7 +165,7 @@ class LiveBroker {
     // Keep an aligned pair together and pack mono work into half-used pairs
     // first. Never move a processor that's already playing.
     unsigned placement(const Title& title) const {
-        if (usedCapacity() + (title.stereo ? 2 : 1) > lanes)
+        if (usedCapacity() + capacity(title) > lanes)
             return lanes;
         unsigned empty = lanes;
         bool closingMate = false;
@@ -205,10 +213,11 @@ class LiveBroker {
                 continue;
             if (!peer.order)
                 peer.order = ++next;
-            if (occupied() || servicing.load() || first)
+            const bool fits = placement(*peer.title) < lanes;
+            if (!fits || occupied() || servicing.load() || first)
                 channel.admission.store(Admission::busy);
             // A waiting stereo bus cannot block a mono track that fits.
-            if ((!first || peer.order < first->order) && placement(*peer.title) < lanes)
+            if (fits && (!first || peer.order < first->order))
                 first = &peer;
         }
         return first;
@@ -381,7 +390,12 @@ class LiveBroker {
     }
 
     int transact(LiveSlot& slot, Op op) {
-        return transact({op, slot.sequence, (slot.calibration.lane << 16) | slot.title->code}, &slot);
+        auto code = slot.title->code;
+        // The helper and service must agree on linked pan before staging.
+        // Only LOAD carries the control count in the high byte of class 11.
+        if (op == load && code == 11 && slot.title->stereo)
+            code |= static_cast<uint32_t>(slot.title->wireCount()) << 8;
+        return transact({op, slot.sequence, (slot.calibration.lane << 16) | code}, &slot);
     }
 
     int changeInput(const Packet& command) {

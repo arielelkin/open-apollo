@@ -146,10 +146,10 @@ static const struct ua_mkii_classic ua_mkii_inputs[] = {
 	{ .id = 2091, .first_sequence = 21, .input = true,
 	  .pin = "c8c306c9d0a602e872174a6f5bc1b8bd40d18ae2214e90316a8aa1a84a4f7196" },
 #ifdef UA_PRECISION_DIAGNOSTIC
-	{ .id = 2062, .first_sequence = 102, .input = true, .record = true,
-	  .pin = "7aa20f709c96f326ac2f4997b057c6acb9ffaa696fa826aab0990cefbb7f69c9" },
-	{ .id = 2062, .first_sequence = 102, .input = true,
-	  .pin = "dac98357f57e2d56db6f35a4e525cbee2f03709b0e30a6d81030057cc35a0c7f" },
+	{ .id = 2062, .first_sequence = 112, .input = true, .record = true,
+	  .pin = "8c97197824eaf1a053a60d99ef45073b4fca98e99c184f7ea91ad1ba9d434273" },
+	{ .id = 2062, .first_sequence = 112, .input = true,
+	  .pin = "34194766079be854eb6261e3fb320581edc366d3813c7b000cf909c13c16e456" },
 	{ .id = 2063, .first_sequence = 32, .input = true, .record = true,
 	  .pin = "8ba07eba93a0de065a75ef9ba3bd8cc0d829281cb062e32bb230c44b3cf17477" },
 	{ .id = 2063, .first_sequence = 32, .input = true,
@@ -415,8 +415,8 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 	 * same recipe per effect. Check SYNCH separately. */
 	static const struct ua_mkii_classic paired[] = {
 #ifdef UA_PRECISION_DIAGNOSTIC
-		{ .id = 2062, .first_sequence = 102, .stereo = true,
-		  .pin = "142f98747a45987f57258879d4f45a0b39f1405791fa867a101fc4bd06777d0a" },
+		{ .id = 2062, .first_sequence = 112, .stereo = true,
+		  .pin = "bc21fc980f2988f6d7ab66e29fd6c4a8a540721145c9226ff1e68065c56576c3" },
 		{ .id = 2063, .first_sequence = 32, .stereo = true,
 		  .pin = "8b018f5d26ab13633f09e6cc69abd02d8734f02042e433da72e8d20e5ab4fa0e" },
 		{ .id = 2063, .first_sequence = 26, .stereo = true,
@@ -487,8 +487,8 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 	 * Enable must republish that same wet mix in ua_neve_preset(). */
 	static const struct ua_mkii_classic mono[] = {
 #ifdef UA_PRECISION_DIAGNOSTIC
-		{ .id = 2062, .first_sequence = 102,
-		  .pin = "6dc7362796fa3ec32335b3b66a92ba2aed729e1b8f084724d08888ea4295c12a" },
+		{ .id = 2062, .first_sequence = 112,
+		  .pin = "6579c1cc870a71f787c61c9700e55bc8c153c3d8c2e5fc36f394868bdb21a6f2" },
 		{ .id = 2063, .first_sequence = 32,
 		  .pin = "aaf3e92e14ff84723782aa08cfe71473d8c764628455492b32c58fe879d37e34" },
 		{ .id = 2063, .first_sequence = 26,
@@ -996,6 +996,10 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		return AT(6,51,1) || AT(6,107,16) || AT(6,123,9) || AT(6,143,6) || AT(6,170,3);
 	case 2181:
 		ALLOW(spring);
+#ifdef UA_BX20_DIAGNOSTIC
+		if (p->stereo && started && live && AT(33,22,5))
+			return true;
+#endif
 		return AT(33,9,1) || AT(33,18,4) || AT(33,26,1) ||
 		       (live && (AT(6,87,1) || AT(6,88,1) || AT(19,2,1) || AT(20,2,1) ||
 				 AT(33,6,1) || AT(33,27,16) || AT(33,43,3)));
@@ -1176,6 +1180,28 @@ static bool ua_classic_spring(const u32 *cmd, unsigned int nw, bool live, u32 ne
 	}
 	if (!live)
 		return false;
+#ifdef UA_BX20_DIAGNOSTIC
+	/* The linked setter publishes both pan matrices in a single batch.
+	 * Only allow the native Center -> Wide and Wide -> Center transitions. */
+	if (stereo && nw == 64) {
+		static const struct ua_classic_span pan[] = {
+			{33,1,MARK}, {33,9,MARK}, {33,22,1}, {33,23,1}, {33,24,1}, {33,25,1},
+			{33,26,MARK}, {33,633954,MARK},
+			{33,1,SECOND_MARK}, {33,9,SECOND_MARK}, {33,22,1}, {33,23,1},
+			{33,24,1}, {33,25,1}, {33,26,SECOND_MARK}, {33,633954,SECOND_MARK},
+		};
+		const u32 half = 0x3f000000;
+		bool wide = cmd[11] == ONE;
+		u32 same = wide ? ONE : half, cross = wide ? 0 : half;
+
+		if (!BATCH(pan, ONE) || cmd[11] != same || cmd[15] != (wide ? half : 0) ||
+		    cmd[19] != cross || cmd[23] != (wide ? half : ONE) ||
+		    cmd[43] != same || cmd[47] != cross || cmd[51] != cross || cmd[55] != same)
+			return false;
+		*advance = 6;
+		return true;
+	}
+#endif
 	if (nw == 40) {
 		if (!BATCH(tone, 0x41200000) || cmd[15])
 			return false;

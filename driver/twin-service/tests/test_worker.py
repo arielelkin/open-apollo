@@ -369,12 +369,32 @@ class Session(Offline):
             self.device.request("prepare-live")
         self.assertFalse(worker.MOD.exists())
         self.pair_markers["mkii_bx20_cold"] = "1"
+        self.pair_markers["mkii_bx20_pan"] = ""
+        with self.assertRaisesRegex(RuntimeError, "linked pan support"):
+            self.device.request("prepare-live")
+        self.assertFalse(worker.MOD.exists())
+        self.pair_markers["mkii_bx20_pan"] = "1"
         self.device.request("prepare-live")
         self.assertEqual(self.device.insert.paired, {"bx20st"})
         self.stereo_marker = ""
         with self.assertRaisesRegex(RuntimeError, "four-lane inserts require"):
             self.device.request("load")
         self.assertFalse(worker.MOD.exists())
+
+    def test_mono_bx20_refused_on_cold_diagnostic_driver(self):
+        self.module_params.update(profile.INSERT, ("mkii_classic", "mkii_live_insert"))
+        self.relay_profile = "1"
+        for name in ("desktop-1176", "preamp-relays", "desktop-live", "desktop-bx20"):
+            marker = worker.ROOT / name
+            marker.write_text(worker.digest(worker.MODULE))
+            marker.chmod(0o600)
+        self.pair_markers = {"mkii_bx20_cold": "1"}
+        with self.assertRaisesRegex(RuntimeError, "excludes mono"):
+            self.device.request("prepare-live")
+        self.assertFalse(worker.MOD.exists())
+        self.pair_markers["mkii_bx20_cold"] = ""
+        self.device.request("prepare-live")
+        self.assertTrue(self.device.title_authorized("bx20"))
 
     def test_eqp_pair_requires_additional_driver_support_at_load(self):
         self.check_pair_driver("eqpst")
@@ -425,7 +445,8 @@ class Session(Offline):
 
     def test_precision_markers_are_pinned_to_the_running_diagnostic(self):
         self.module_params.update(profile.INSERT, ("mkii_classic", "mkii_live_insert", "mkii_live_lanes"))
-        self.relay_profile = self.stereo_marker = self.precision_marker = "1"
+        self.relay_profile = self.stereo_marker = "1"
+        self.precision_marker = "2"
 
         def add(name):
             marker = worker.ROOT / name
@@ -445,10 +466,12 @@ class Session(Offline):
         gate.unlink()
         self.assertFalse(self.device.title_authorized("pdelay"))
         add("desktop-precision")
-        self.precision_marker = ""
-        with self.assertRaisesRegex(RuntimeError, "mkii_precision=1"):
-            self.device.request("load")
-        self.assertFalse(worker.MOD.exists())
+        for version in ("", "1", "3"):
+            with self.subTest(version=version):
+                self.precision_marker = version
+                with self.assertRaisesRegex(RuntimeError, "mkii_precision=2"):
+                    self.device.request("load")
+                self.assertFalse(worker.MOD.exists())
 
     def test_reve_requires_capability_at_load_and_current_pin_before_query(self):
         self.module_params.update(profile.INSERT, ("mkii_classic", "mkii_live_insert", "mkii_live_lanes"))
@@ -1274,6 +1297,11 @@ class LiveOwner(Offline):
         self.stage = self.use(patch.object(insert, "resources"))
 
     def exchange(self, op, seq, *, code=2, status=0):
+        if op == insert.LOAD and code & 0xffff == 11:
+            code |= 6 << 8
+        return self.exchange_wire(op, seq, code=code, status=status)
+
+    def exchange_wire(self, op, seq, *, code, status):
         self.peer.send(insert.FRAME.pack(op, seq, code))
         if status == 2:
             with self.assertRaises(RuntimeError):
@@ -1696,7 +1724,7 @@ class LiveInserts(LiveOwner):
         self.assertEqual([(i.shared_uploads, i.shared_releases) for i in counts.previous],
                          [(0, 1), (1, 0)])
 
-    def test_eqp_and_spring_share_four_lanes_with_independent_activation(self):
+    def test_eqp_and_realverb_share_four_lanes_with_independent_activation(self):
         self.paired()
         self.exchange(insert.LOAD, 1, code=1 << 16 | 12, status=1)
         self.owner.live_title.assert_not_called()
@@ -1706,51 +1734,103 @@ class LiveInserts(LiveOwner):
         self.assertIsNone(self.lease.wet_slot)
         for seq, code in enumerate((0, 1 << 16, 11, 12), 3):
             self.exchange(insert.LOAD, seq, code=code, status=1)
-        port = self.start_pair(2, 7)
+        port = self.start_pair(2, 7, "realverbst")
         port.send(b"Q")
         self.lease.wet_reply([self.lease.slots[2].control])
         self.assertEqual(self.peer.recv(13), insert.FRAME.pack(insert.ACTIVATE | insert.REPLY, 7, 0))
-        self.assertEqual(self.lease.active_key(), "eqpst,bx20st")
+        self.assertEqual(self.lease.active_key(), "eqpst,realverbst")
         self.assertEqual([h.peers() for h in self.hosts], [(1, 2), (1, 2)])
         self.exchange(insert.RELEASE, 2, code=12)
         self.assertEqual(self.hosts[-1].peers(), (0, 0))
-        self.exchange(insert.RELEASE, 7, code=2 << 16 | 11)
+        self.exchange(insert.RELEASE, 7, code=2 << 16 | 57)
         counts = self.lease.counts()
         self.assertIn("retired on DSP input 26", counts.marker())
         wrong = counts.previous[0]._replace(charge=counts.previous[1].charge)
         with self.assertRaisesRegex(RuntimeError, "invalid stereo placement"):
             counts._replace(previous=(wrong, counts.previous[1])).marker()
 
-    def test_pair_conflicts_are_clean_and_release_both_channels(self):
+    def test_legacy_spring_load_consumes_only_its_generation(self):
         self.paired()
-        self.exchange(insert.LOAD, 1, code=1 << 16 | 11, status=1)
-        self.exchange(insert.LOAD, 2, code=3 << 16 | 11, status=1)
+        before = self.lease.counts()
+        self.exchange_wire(insert.LOAD, 1, code=11, status=1)
+        self.assertEqual(self.lease.sequence, 1)
+        self.assertEqual(self.lease.slots[0].sequence, 0)
+        self.assertEqual(self.lease.counts(), before)
         self.owner.live_title.assert_not_called()
-        port = self.start_pair(2, 3)
+        self.lease.load_bundle.assert_not_called()
+        self.stage.assert_not_called()
+        self.assertFalse(self.hosts)
+
+        self.exchange_wire(insert.LOAD, 2, code=0x060b, status=0)
+        self.assertEqual(self.lease.slots[0].host.code, 11)
+        self.lease.load_bundle.assert_called_once_with("bx20st", pair=0)
+        self.exchange_wire(insert.LOAD, 3, code=11, status=1)
+        self.assertEqual(self.lease.slots[0].sequence, 2)
+        self.exchange_wire(insert.RELEASE, 2, code=11, status=0)
+        self.exchange_wire(insert.LOAD, 4, code=2, status=0)
+        self.exchange_wire(insert.ACTIVATE, 4, code=2, status=0)
+        self.exchange_wire(insert.RELEASE, 4, code=2, status=0)
+        self.assertEqual(self.lease.events, [(2, True), (2, False), (4, True), (4, False)])
+
+    def test_spring_load_tag_is_specific_to_class_width_and_operation(self):
+        self.paired()
+        for code in (0x050b, 0x070b, 0x060c, 0x0609, 4 << 16 | 0x060b):
+            self.exchange_wire(insert.LOAD, 1, code=code, status=2)
+        self.exchange_wire(insert.LOAD, 2, code=11, status=2)
+        self.assertEqual(self.lease.sequence, 0)
+        self.owner.live_title.assert_not_called()
+        self.lease.load_bundle.assert_not_called()
+        self.stage.assert_not_called()
+        self.exchange_wire(insert.LOAD, 1, code=0x060b, status=0)
+        self.exchange_wire(insert.ACTIVATE, 1, code=0x060b, status=2)
+        self.exchange_wire(insert.RELEASE, 1, code=0x060b, status=2)
+        self.hosts[0].live.assert_not_called()
+        self.hosts[0].destroy.assert_not_called()
+        self.exchange_wire(insert.RELEASE, 1, code=11, status=0)
+
+    def test_spring_exclusive_on_first_pair_in_both_load_orders(self):
+        self.paired()
+        for seq, lane in enumerate((1, 2, 3), 1):
+            self.exchange(insert.LOAD, seq, code=lane << 16 | 11, status=1)
+        self.owner.live_title.assert_not_called()
+        self.lease.load_bundle.assert_not_called()
+        port = self.start_pair(0, 4)
         port.send(b"Q")
-        self.lease.wet_reply([self.lease.slots[2].control])
-        self.assertEqual(self.peer.recv(13), insert.FRAME.pack(insert.ACTIVATE | insert.REPLY, 3, 0))
-        self.assertEqual(self.lease.active_key(), "bx20st")
-        for seq, code in enumerate((2 << 16, 3 << 16, 11), 4):
+        self.lease.wet_reply([self.lease.slots[0].control])
+        self.assertEqual(self.peer.recv(13), insert.FRAME.pack(insert.ACTIVATE | insert.REPLY, 4, 0))
+        before = self.lease.counts()
+        for seq, code in enumerate((0, 1 << 16, 2 << 16, 3 << 16, 11, 2 << 16 | 12), 5):
             self.exchange(insert.LOAD, seq, code=code, status=1)
+        self.assertEqual(self.lease.counts(), before)
+        self.assertEqual(self.lease.active_key(), "bx20st")
         self.assertEqual(self.owner.live_title.call_count, 1)
         self.assertEqual(self.stage.call_count, 1)
-        self.exchange(insert.RELEASE, 3, code=2 << 16 | 11)
-        self.assertIn("retired on DSP input 26", self.lease.counts().marker())
-        self.exchange(insert.LOAD, 7, code=3 << 16)
-        self.exchange(insert.ACTIVATE, 7, code=3 << 16)
-        self.exchange(insert.LOAD, 8, code=2 << 16 | 11, status=1)
+        self.exchange(insert.RELEASE, 4, code=11)
+        self.assertIn("retired on DSP input 24", self.lease.counts().marker())
+        self.exchange(insert.LOAD, 11, code=3 << 16)
+        self.exchange(insert.ACTIVATE, 11, code=3 << 16)
+        before = self.lease.counts()
+        self.exchange(insert.LOAD, 12, code=11, status=1)
+        self.assertEqual(self.lease.counts(), before)
         self.assertEqual(self.lease.active_key(), "1176")
         self.assertEqual(len(self.hosts), 2)
+        self.assertEqual(self.owner.live_title.call_count, 2)
+        self.assertEqual(self.stage.call_count, 2)
+        self.exchange(insert.RELEASE, 11, code=3 << 16)
+        counts = self.lease.counts()
+        for events in (((4, True), (11, True), (4, False), (11, False)),
+                       ((11, True), (4, True), (4, False), (11, False))):
+            with self.assertRaisesRegex(RuntimeError, "isolated insert"):
+                counts._replace(events=events).lane_events()
 
     def test_pair_and_two_monos_refresh_peer_occupancy_in_both_release_orders(self):
         self.paired()
-        spring = 2 << 16 | 11
+        reverb = 2 << 16 | 57
         gray = 1 << 16 | 2
-        for seq, first, last in ((1, spring, gray), (4, gray, spring)):
+        for seq, first, last in ((1, reverb, gray), (4, gray, reverb)):
             self.exchange(insert.LOAD, seq, code=0)
             self.exchange(insert.ACTIVATE, seq, code=0)
-            port = self.start_pair(2, seq + 1)
+            port = self.start_pair(2, seq + 1, "realverbst")
             port.send(b"Q")
             self.lease.wet_reply([self.lease.slots[2].control])
             self.assertEqual(self.peer.recv(13), insert.FRAME.pack(insert.ACTIVATE | insert.REPLY, seq + 1, 0))
@@ -1759,9 +1839,9 @@ class LiveInserts(LiveOwner):
             self.exchange(insert.LOAD, seq + 2, code=gray)
             self.exchange(insert.ACTIVATE, seq + 2, code=gray)
             self.assertEqual([h.peers() for h in self.hosts[-3:]], [(2, 3), (2, 2), (2, 3)])
-            ids = {spring: seq + 1, gray: seq + 2}
+            ids = {reverb: seq + 1, gray: seq + 2}
             self.exchange(insert.RELEASE, ids[first], code=first)
-            self.assertEqual(mono.peers(), (1, 2 if last == spring else 1))
+            self.assertEqual(mono.peers(), (1, 2 if last == reverb else 1))
             self.exchange(insert.RELEASE, ids[last], code=last)
             self.assertEqual(mono.peers(), (0, 0))
             self.exchange(insert.RELEASE, seq, code=0)
@@ -1791,71 +1871,67 @@ class LiveInserts(LiveOwner):
         self.stage.assert_not_called()
         self.assertFalse(self.hosts)
 
-    def test_staged_cancellation_preserves_peer_and_accounts_only_last_holds(self):
+    def test_held_spring_stays_exclusive_until_stopped_retirement(self):
         self.paired()
-        port = self.exchange(insert.LOAD, 1)
-        self.exchange(insert.ACTIVATE, 1)
-        peer = self.lease.slots[0].control
+        port = self.start_pair(0, 1)
+        port.send(b"T")
+        self.lease.wet_reply([self.lease.slots[0].control])
+        self.assertEqual(self.peer.recv(13), insert.FRAME.pack(insert.ACTIVATE | insert.REPLY, 1, 3))
+        self.assertIsNone(self.lease.slots[0].control)
+        self.exchange(insert.LOAD, 2, code=2 << 16 | 12, status=1)
+        self.assertEqual(self.owner.live_title.call_count, 1)
+        self.assertEqual(self.stage.call_count, 1)
+        self.hosts[0].destroy.assert_not_called()
+        self.lease.quiesce()
+        self.lease.retire(started=True)
+        self.hosts[0].destroy.assert_called_once_with(transported=True)
+
+    def test_isolated_spring_cancellation_is_fully_accounted(self):
+        self.paired()
         spring = self.profiles["bx20st"]
         spring.canceled = True
-        for seq, modules in enumerate(("ab", "ac", "cd"), 2):
-            spring.modules = dict.fromkeys(modules)
-            before = self.lease.counts()
-            self.exchange(insert.LOAD, seq, code=2 << 16 | 11, status=1)
-            self.hosts[-1].invalidate.assert_called_once()
-            self.hosts[-1].destroy.assert_not_called()
-            self.assertIsNone(self.lease.slots[2].host)
-            self.assertIs(self.lease.slots[0].control, peer)
-            self.assertEqual(self.lease.active_key(), "gray")
-            port.send(b"Q")
-            self.assertEqual(peer.recv(1), b"Q")
-            counts = self.lease.counts()
-            item = self.lease.history[-1]
-            self.assertTrue(item.canceled)
-            shared = seq - 2
-            self.assertEqual((item.shared_uploads, item.shared_releases), (shared, shared))
-            expected = [f"plug-in host: plug-in 0x885 instance {seq} placed on DSP 1 (not routed)"]
-            if shared < 2:
-                expected.append(validation.release_receipt(before.releases() + 2 - shared))
-            expected.append(f"plug-in host: instance {seq} retired on DSP input 26")
-            self.assertEqual(counts.lane_events(), before.lane_events() + expected)
-            delta = tuple(a - b for a, b in zip(counts.sent(1, True, False), before.sent(1, True, False)))
-            self.assertEqual(delta, (7 - shared - int(shared == 2), 2 - shared, 14, 1, 28, 0, 2 - shared))
-            self.assertEqual(counts.sent(0, True, False)[0], seq * 2)
-        self.exchange(insert.RELEASE, 1)
+        spring.modules = dict.fromkeys("ab")
+        self.exchange(insert.LOAD, 1, code=11, status=1)
+        self.hosts[0].invalidate.assert_called_once()
+        self.hosts[0].destroy.assert_not_called()
+        self.assertIsNone(self.lease.slots[0].host)
         counts = self.lease.counts()
-        self.assertEqual(counts.releases(), 13)
-        self.assertEqual(counts.sent(1, False, True)[-2:], (6, 18))
-        for changes in (dict(shared_uploads=1), dict(shared_uploads=3, shared_releases=3),
+        item, = counts.previous
+        self.assertTrue(item.canceled)
+        self.assertEqual((item.shared_uploads, item.shared_releases), (0, 0))
+        self.assertEqual(counts.lane_events(), [
+            "plug-in host: plug-in 0x885 instance 1 placed on DSP 1 (not routed)",
+            validation.release_receipt(2), "plug-in host: instance 1 retired on DSP input 24"])
+        for changes in (dict(shared_uploads=1, shared_releases=1), dict(lane=2),
                         dict(shared_uploads=-1, shared_releases=-1), dict(bound=True), dict(edits=1)):
             with self.assertRaises(RuntimeError):
-                counts._replace(previous=(*counts.previous[:2], item._replace(**changes),
-                                          counts.previous[-1])).lane_events()
+                counts._replace(previous=(item._replace(**changes),)).lane_events()
         with self.assertRaisesRegex(RuntimeError, "delayed"):
-            counts._replace(events=(*counts.events[:-2], (1, False), (4, False))).lane_events()
+            counts._replace(events=((1, True),)).lane_events()
 
     def test_clean_allocation_refusal_then_reload_preserves_peer(self):
         self.paired()
+        self.delay_pair("realverbst")
         self.exchange(insert.LOAD, 1)
         self.exchange(insert.ACTIVATE, 1)
         before = self.lease.counts()
-        self.profiles["bx20st"].quota = True
-        self.exchange(insert.LOAD, 2, code=2 << 16 | 11, status=1)
+        self.profiles["realverbst"].quota = True
+        self.exchange(insert.LOAD, 2, code=2 << 16 | 57, status=1)
         self.hosts[1].invalidate.assert_called_once()
         self.hosts[1].destroy.assert_not_called()
         after = self.lease.counts()
         self.assertEqual(after.lane_events(), before.lane_events())
         self.assertEqual(after.sent(1, True, False), before.sent(1, True, False))
         self.assertEqual(after.sent(0, True, False), (4, 0, 0, 0, 0, 0, 0))
-        self.assertEqual(self.lease.history, [validation.Insert(queries=2, key="bx20st",
+        self.assertEqual(self.lease.history, [validation.Insert(queries=2, key="realverbst",
                                                               lane=2, sequence=2, quota=True)])
         self.assertEqual(self.lease.active_key(), "gray")
-        self.profiles["bx20st"].quota = False
-        port = self.start_pair(2, 3)
+        self.profiles["realverbst"].quota = False
+        port = self.start_pair(2, 3, "realverbst")
         port.send(b"Q")
         self.lease.wet_reply([self.lease.slots[2].control])
         self.assertEqual(self.peer.recv(13), insert.FRAME.pack(insert.ACTIVATE | insert.REPLY, 3, 0))
-        self.exchange(insert.RELEASE, 3, code=2 << 16 | 11)
+        self.exchange(insert.RELEASE, 3, code=2 << 16 | 57)
         self.assertEqual(self.lease.active_key(), "gray")
         self.exchange(insert.RELEASE, 1)
         self.assertEqual(self.lease.events, [(1, True), (3, True), (3, False), (1, False)])
@@ -1864,7 +1940,7 @@ class LiveInserts(LiveOwner):
 
     def test_overlap_before_activation_preserves_both_reservations(self):
         self.paired()
-        code = 2 << 16 | 11
+        code = 11
         self.exchange(insert.LOAD, 1, code=code)
         for seq, lane in enumerate((2, 3), 2):
             self.exchange(insert.LOAD, seq, code=lane << 16, status=1)
@@ -1872,7 +1948,7 @@ class LiveInserts(LiveOwner):
         self.exchange(insert.RELEASE, 1, code=code)
         self.exchange(insert.LOAD, 4, code=3 << 16)
 
-    def settling_with_peer(self, key="bx20st"):
+    def settling_with_peer(self, key="realverbst"):
         self.paired()
         compressor = self.exchange(insert.LOAD, 1)
         self.exchange(insert.ACTIVATE, 1)
@@ -1884,14 +1960,14 @@ class LiveInserts(LiveOwner):
     def test_realverb_pair_before_activation_allows_unrelated_replacement(self):
         self.check_held_pair("realverbst")
 
-    def test_held_dry_pair_before_activation_allows_unrelated_replacement(self):
-        self.check_held_pair("bx20st")
+    def test_cs1_pair_before_activation_allows_unrelated_replacement(self):
+        self.check_held_pair("cs1st")
 
     def check_held_pair(self, key):
         self.paired()
         self.exchange(insert.LOAD, 1)
         self.exchange(insert.ACTIVATE, 1)
-        code = 11 if key == "bx20st" else self.delay_pair(key)
+        code = self.delay_pair(key)
         port = self.exchange(insert.LOAD, 2, code=2 << 16 | code)
         pair = self.lease.slots[2]
         self.assertTrue(pair.pending())
@@ -1921,12 +1997,12 @@ class LiveInserts(LiveOwner):
             self.lease.wait(client)
         self.assertEqual(self.hosts[0].service.call_count, 2)
         self.assertEqual(self.peer.recv(13), insert.FRAME.pack(insert.ACTIVATE | insert.REPLY, 2, 0))
-        self.exchange(insert.RELEASE, 2, code=2 << 16 | 11)
+        self.exchange(insert.RELEASE, 2, code=2 << 16 | 57)
         self.assertEqual(self.lease.active_key(), "gray")
         self.hosts[0].destroy.assert_not_called()
         self.assertEqual(edit.recv(1), b"a")
 
-    def test_persistent_spring_signal_keeps_both_channels_until_stopped_retirement(self):
+    def test_persistent_reverb_signal_keeps_both_channels_until_stopped_retirement(self):
         compressor, port, edit, wet = self.settling_with_peer()
         port.send(b"T")
         self.lease.wet_reply([wet])
@@ -1935,7 +2011,7 @@ class LiveInserts(LiveOwner):
         self.assertIsNone(pair.control)
         self.assertEqual(self.lease.active_key(), "gray")
         with self.assertRaisesRegex(RuntimeError, "held until stop"):
-            self.lease.transition(pair, insert.RELEASE, 2, 11)
+            self.lease.transition(pair, insert.RELEASE, 2, 57)
         self.exchange(insert.LOAD, 3, code=3 << 16, status=1)
         compressor.send(b"e")
         client = object()
@@ -2013,7 +2089,7 @@ class LiveInserts(LiveOwner):
 
     def test_lifecycle_during_wet_is_protocol_error(self):
         self.settling_with_peer()
-        self.peer.send(insert.FRAME.pack(insert.RELEASE, 2, 2 << 16 | 11))
+        self.peer.send(insert.FRAME.pack(insert.RELEASE, 2, 2 << 16 | 57))
         with patch.object(insert.select, "select", return_value=([self.lease.port], [], [])):
             self.lease.wait(object())
         self.assert_wet_failure(unread_lifecycle=True)
@@ -2022,7 +2098,7 @@ class LiveInserts(LiveOwner):
         self.paired()
         compressor = self.exchange(insert.LOAD, 1)
         self.exchange(insert.ACTIVATE, 1)
-        port = self.start_pair(2, 2)
+        port = self.start_pair(2, 2, "realverbst")
         self.assertEqual(self.lease.active_key(), "gray")
         client = object()
         edit = self.lease.slots[0].control
@@ -2169,6 +2245,16 @@ class LiveInserts(LiveOwner):
         self.assertTrue(self.lease.inactive())
         self.assertFalse(self.lease.failed)
         self.assertTrue(self.lease.slots[0].host.bound)
+
+
+def test_spring_layout_and_lane_policy():
+    for lanes in (1, 2, 4):
+        lease = insert.LiveInsertLease(lanes)
+        for slot in lease.owners:
+            assert lease.fits(slot, 11) == (lanes == 4 and slot is lease.slots[0])
+            assert lease.fits(slot, 9) == (lanes == 1 and slot is lease.slots[0])
+            assert not lease.fits(slot, 11, (13,))
+            assert not lease.fits(slot, 13, (11,))
 
 
 def test_reve_diagnostic_isolation():

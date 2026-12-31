@@ -190,7 +190,7 @@ class Checks(Offline):
         ])
         validation.log_check(duplicate, bdf, True, True, insert=dual)
         # A rolled back allocation has no kernel placement or teardown entry.
-        quota = validation.Insert(queries=2, quota=True, sequence=2, lane=2, key="bx20st")
+        quota = validation.Insert(queries=2, quota=True, sequence=2, lane=2, key="realverbst")
         four = dual._replace(lanes=4, previous=(left, quota, right._replace(sequence=3)),
                              events=((1, True), (3, True), (1, False), (3, False)))
         after_quota = duplicate.replace("4 stops", "6 stops")
@@ -455,7 +455,7 @@ elapsed_hrtimer_play 3
         host = host.replace("allocations 10 holds 10", "allocations 16 holds 16")
         host = host.replace("allocations 14 holds 14", "allocations 26 holds 26")
         validation.state(clock, dsp, host, True, insert=counts)
-        quota = validation.Insert(queries=2, quota=True, sequence=1, key="bx20st", lane=2)
+        quota = validation.Insert(queries=2, quota=True, sequence=1, key="bx20st", lane=0)
         rolled = counts._replace(previous=(quota,))
         granted = host.replace("transactions 0,", "transactions 2,", 1)
         granted = granted.replace("0 board queries", "2 board queries").replace("0 admitted", "1 admitted")

@@ -248,7 +248,7 @@ _PRECISION_DELAY = Layout(2063, 32, (*_runs(6, 12, 42), (6, 44, 6)), (
     _precision((2,), 41, (6, 33, 8)), _precision((3,), 41, (6, 13, 6))))
 
 PRECISION = {
-    "pchannel": Layout(2062, 102, ((6, 12, 12), *_runs(6, 75, 116), (6, 341, 1)), (
+    "pchannel": Layout(2062, 112, ((6, 12, 12), *_runs(6, 75, 116), (6, 341, 1)), (
         *(_precision((i,), 115, (6, 75+8*i, 8)) for i in range(4)),
         _precision((4,), 115, (6, 107, 8), *_scalars(6, 13, 14)),
         _precision((5,), 115, (6, 17, 1)), _precision((6,), 115, (6, 18, 1)),
@@ -283,13 +283,6 @@ def layout_for(key):
 # rounds certain defaults to its 32768-unit grid. Only allow the observed
 # LE32 cold cell concatenated with the exact returned cell, per group.
 _RESTORES = {
-    # Channel Strip starts each flat band as identity. The native gain
-    # setter restores zero dB using its filter state after the first edit.
-    (2062, (0,)): "5db3719c732f7b5169227f8fc7503ac1bcd15cbc6e11a2d4d9f51b5e6fc96da0",
-    (2062, (1,)): "c65463ac8e68871121b041321cf8cede867485cf432b72685a0ca39db904ec53",
-    (2062, (2,)): "b64d37842f46e89cfe3fe2f6729d81a752b785ec055a3822c378cdd29f227318",
-    (2062, (3,)): "4db85197f217626b14fc58489df3fc9b0db4c691a7d2473052179ce38e338c3b",
-    (2062, (4,)): "18353f27082737d0f8346c2c3021a4ad3cd943b164386e109c27fe0db1df4886",
     (2204, (3,)): "c05c38f956f0014258396663625cb6d8056452340a544a25260623b9c78378e9",
     (2204, (4,)): "b053a19d9cef0258db2d4094900146fc9539c62f466429a2ab35c53426aa50c2",
     (2204, (9,)): "4e42402aad6404115e35e4b13bbdd474c30a5fa93d7ad5202cbe4c5e9934e486",

@@ -61,18 +61,22 @@ class PhysicalInserts(LiveOwner):
                 self.assertFalse(permitted("gray-mon"))
                 grants.add(name)
 
-    def test_serial_optical_and_fet_preflight_with_paired_spring(self):
+    def test_paired_spring_rejects_physical_peers_before_authorization(self):
         slot = self.lease.inputs[0]
         self.lease.slots[0].host = SimpleNamespace(code=11)
-        self.assertTrue(self.lease.fits(slot, 65, (69,)))
+        self.assertFalse(self.lease.fits(slot, 65, (69,)))
         self.assertFalse(self.lease.fits(slot, 65, (79,)))
         self.assertFalse(self.lease.fits(slot, 81, (71,)))
+        self.exchange(4, 1, code=REC, status=1)
         self.lease.slots[0].host = None
         slot.host = SimpleNamespace(code=73)
+        self.exchange(1, 2, code=11, status=1)
         slot.additional = (79,)
         self.assertFalse(self.lease.fits(self.lease.slots[0], 11))
         slot.host = None
         slot.additional = ()
+        self.owner.live_title.assert_not_called()
+        self.lease.load_bundle.assert_not_called()
 
     def test_virtual_and_analog_share_uploads_but_keep_their_own_routes(self):
         self.exchange(4, 1, code=REC)

@@ -16,6 +16,24 @@ from tools import compile_bx20 as bx
 from tools import build_stereo as paired
 
 PAIRS = paired.PAIRS
+_PAN = 13
+_PAN_POSITIONS = (16384, 0)  # Host Center/Wide selects Ch1 Pan 0/100L with Link on.
+
+
+def _positions(raw):
+    if raw[15] != 1 or raw[14] != 32768 - raw[_PAN]:
+        raise ValueError("unexpected BX 20 linked pan")
+    return tuple(raw[i] for i in bx.ORDINALS) + (_PAN_POSITIONS.index(raw[_PAN]),)
+
+
+def _sweep():
+    moves = bx.sweep()
+    yield from islice(moves, 4)
+    yield _PAN, 0
+    yield 4, 17408
+    yield _PAN, 16384
+    yield 4, 16384
+    yield from moves
 
 
 class _ColdProvider(StereoProfiledCarrierProvider):
@@ -138,8 +156,7 @@ class Rehearsal(paired.Rehearsal):
 
 def learn(path, store, dsp, pair):
     index = (14, 16)[pair]
-    spec = json.loads((v.ROOT / "vst3/classics.json").read_bytes())["bx20"]
-    spec["code"] = stereo.CODE
+    spec = json.loads((v.ROOT / "vst3/classics.json").read_bytes())[stereo.KEY]
     entry = v.checked_entry(json.loads((store / "manifest.json").read_bytes()), "bx20", spec)
     provider = v.check_inputs(path, entry, store, dsp, mapper=mapped, index=index)
     state, driver, tx, confirm = v.offline_session(provider, 2181, Rehearsal)
@@ -153,15 +170,21 @@ def learn(path, store, dsp, pair):
         before = positions()
         confirm(tx.control(slot, f"parameters/{i}/NormalizedValue", target / provider.maxima[i]))
         after = positions()
-        v.check_change("bx20", before, after, i, target)
-        return tuple(after[j] for j in bx.ORDINALS)
+        if i == _PAN:
+            if target not in _PAN_POSITIONS or after != before[:13] + [target, 32768 - target] + before[15:]:
+                raise ValueError("unexpected BX 20 linked pan movement")
+        else:
+            v.check_change("bx20", before, after, i, target)
+        return _positions(after)
 
     initial = positions()
     if (initial != [0, 1, 0, 0, 16384, 16384, 16384, 1, 0, 16384, 16384,
                     16384, 16384, 16384, 16384, 1, 1]
-            or tuple(spec["ordinals"]) != bx.ORDINALS
-            or [provider.maxima[i] for i in bx.ORDINALS] != spec["maxima"]
-            or [initial[i] for i in bx.ORDINALS] != spec["defaults"]):
+            or spec["code"] != stereo.CODE or spec["channels"] != 2
+            or tuple(spec["ordinals"]) != (*bx.ORDINALS, _PAN)
+            or provider.maxima[13:15] != (32768, 32768)
+            or [provider.maxima[i] for i in bx.ORDINALS] + [1] != spec["maxima"]
+            or list(_positions(initial)) != spec["defaults"]):
         raise ValueError("unexpected BX 20 stereo preset or control grid")
     # The 2-in/2-out constructor defaults to summed input. Confirm the
     # original Input Sel setter before taking the dry calibration reference.
@@ -175,7 +198,7 @@ def learn(path, store, dsp, pair):
     # Both chains run identical code and edits. Repeat calibration and the
     # first edits independently on 3/4, then verify every transaction against
     # both confirmed startup states before emitting either bank.
-    moves = bx.sweep() if pair == 0 else islice(bx.sweep(), 7)
+    moves = _sweep() if pair == 0 else islice(_sweep(), 11)
     for i, raw in moves:
         if positions()[i] == raw:
             continue
@@ -191,7 +214,7 @@ def learn(path, store, dsp, pair):
 def compile_plans(first, second):
     left, records = first
     right, check = second
-    if len(check) != 7 or records[:7] != check:
+    if len(check) != 11 or records[:11] != check:
         raise ValueError("BX 20 paired calibration or first edits differ")
     return paired.replay(stereo, bx.compile_records, left, right, records)
 

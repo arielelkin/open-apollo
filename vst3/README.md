@@ -108,21 +108,25 @@ reserved until stopped retirement.
 confirmed a stopped stereo load, equal dry pilot delay on both channels
 and clean release after restoring cold tank initialization. A separate
 Ardour 9.8 run produced a spring tail and a 50 ms predelay shift, but the
-wet outputs were identical at the captured pan settings. The ordinary
-installer holds both BX 20 layouts, 1176LN Rev E and the Precision family.
+wet outputs were identical at the captured pan settings. The default
+installation excludes both BX 20 layouts, 1176LN Rev E and the Precision family.
+There is a [separate opt-in for three mono time effects](#precision-mix-rack-diagnostic-classes).
 A fixed preference for an excluded title stays unavailable. Use the
 spring workflow below only for offline rehearsal.
 
 The [paired service profile](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session)
 adds a distinct stereo BX 20 VST3 with one set of parameters. Use the
-matching service, bridge and plug-in build together. The paired audio
-transport changes the shared memory layout. Older mono class IDs and
-saved parameter values are unchanged.
+matching service, bridge and plug-in build together. The stereo control
+protocol now includes a sixth parameter. The bridge and VST3 must agree
+on the message length. The receiver rejects a mismatched version.
+Older five-parameter sessions reopen at **Linked Pan → Center**,
+including those that had released their DSP. The mono class is unchanged.
 
 On a stereo bus send both tracks to **Spring**, insert the stereo BX 20,
-and set **Wet Mix** to 100%. Keep each track's dry path to Master. The
-plug-in occupies Virtual 1/2 or 3/4 and the service calibrates both
-channels before admitting audio. The return respects the wet mix while
+set **Wet Mix** in **Options** to 100% and select **Linked Pan → Wide**
+on the second page. Keep each track's dry path to Master. This diagnostic
+requires a four-lane session with no other inserts. It occupies Virtual 1/2
+and the service calibrates both channels before admitting audio. The return respects the wet mix while
 waiting, so a fully wet bus starts silent. Mute the bus to compare with
 the dry mix. The insert's own Bypass passes delayed dry audio and would
 add a second copy of the source.
@@ -132,14 +136,15 @@ decays. Include that time in real-time exports. The VST3 reports an open
 tail and continues receiving both channels through digital silence.
 Deleting the plug-in removes its audible return. The service drains
 both channels before reuse and keeps the pair reserved until shutdown
-if it cannot confirm silence. Adjacent mono instances can keep working
-after a tail timeout, provided the driver still confirms their DSP state.
+if it cannot confirm silence.
 
 For an Ardour mix, route each track to Master and add a post-fader
-internal aux send to Spring. In Ardour 8.4 with simulated DSP returns,
-a 48 kHz real-time stereo Master export after reopening matched the
-recorded master sample for sample. The same test with external JACK
-sends exported 12,288 samples late. Leave automatic compensation on.
+internal aux send to Spring. Leave automatic compensation on. In Ardour
+9.8 a stereo bus with a disconnected Master could be 12,288 frames
+late even with the correct VST3 latency. Internal sends to a shared bus
+or routing Master to a real sink restored alignment. With a simulated
+stereo 1176 return, bypass, processing and real-time Master export
+after reopening all aligned. The BX 20 still needs a stereo recall test.
 
 ### Stereo DAW inserts
 
@@ -685,6 +690,7 @@ for current holds and measured subsets.
 | `reva`, `ae` | 1176 Rev A and 1176AE | Input and Output at 33 positions each, Attack and Release at five each, plus 11 Ratio settings |
 | `reve` | 1176LN Rev E | Offline grid of 33 Input and Output positions each, five Attack and Release positions each, and 11 Ratio settings |
 | `bx20` | AKG BX 20 | Low Cut (Off or 80 Hz), Bass and Treble at 33 positions each, Predelay and Decay 1 at 513 each |
+| `bx20st` | AKG BX 20 stereo | The five mono controls plus Linked Pan at Center or Wide |
 | `eqp` | Pultec EQP-1A Legacy | LF Boost and HF Boost at 33 positions each, with Low Freq at 20, 30, 60 or 100 Hz |
 | `maag` | Maag EQ4 | Sub, 40 Hz, 160 Hz, 650 Hz, 2.5 kHz and Air Gain at 21 positions each, Air Band and In/Out |
 | `helios` | Helios Type 69 Legacy | Mid Freq, Mid Gain at nine positions, Mid Type, Hi Shelf Gain, Phase and Level at 33 positions |
@@ -703,8 +709,12 @@ a shared board licence still require their own matching owner and profile.
 ### Precision Mix Rack diagnostic classes
 
 These four DSP editions have separate browser entries for mono and stereo.
-**Keep all eight bundles out of ordinary sessions** while testing the new
-profiles. The separate diagnostic profile admits one effect at a time. See [manual checks and known gaps](../docs/plugin-qa/time-and-filters.md#precision-mix-rack).
+The [opt-in DAW profile](../driver/twin-service/README.md#isolated-diagnostic-profiles)
+exposes mono Delay Mod, Delay Mod L and Reflection Engine. One effect
+runs at a time. Each occupies Virtual 1 and reserves all lanes until
+release. The Twin tests covered DSP Mix, effect response, host bypass
+and release. Level, filters, Recirc and recall remain unverified. Channel
+Strip, all stereo editions and Console input inserts remain held. See [manual checks and known gaps](../docs/plugin-qa/time-and-filters.md#precision-mix-rack).
 
 | Effect | Mono | Stereo | Built-in control bank |
 |---|---|---|---|

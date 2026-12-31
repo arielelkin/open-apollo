@@ -21,7 +21,12 @@ namespace oa {
 namespace {
 constexpr int seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
 constexpr uint32_t protocol = classCode ? 0x4f414500 | classCode : 0x4f413107;
-constexpr uint32_t liveStamp(const Title& title) { return 0x4f414e00 | title.code; }
+constexpr uint32_t liveStamp(const Title& title) {
+    // Linked pan changes the stereo BX 20 control packet without changing
+    // sizeof(Channel). Reject five/six-control peers before mapping the ring.
+    const bool linkedPan = title.code == 11 && title.wireCount() == 6;
+    return (linkedPan ? 0x4f414f00 : 0x4f414e00) | title.code;
+}
 constexpr int backlog = 16;
 
 bool sizedAndSealed(int fd) {

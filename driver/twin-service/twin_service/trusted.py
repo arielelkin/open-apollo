@@ -116,7 +116,7 @@ def check_tools():
 def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_preamp_relays=False,
                  insert=False, classics=False, live_inserts=False, live_lanes=1, live_direct=False,
                  paired=(), live_inputs=False, neve88=(), grid=False, input_classics=False, ampeg=False, reve=False,
-                 input_reve=False, precision=False):
+                 input_reve=False, precision=False, bx20_mono=False):
     """Return dependencies and preamp settings, using None for unsupported options."""
     def info(field):
         return run("/usr/sbin/modinfo", "-F", field, path).strip()
@@ -157,16 +157,19 @@ def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_
     if any(key in PRECISION for key in paired):
         need(precision, "missing Precision diagnostic authorization")
     if precision:
-        need(live_inserts and live_lanes == 4 and grid and info("mkii_precision") == "1",
-             "Precision requires four live lanes, grids and mkii_precision=1")
+        need(live_inserts and live_lanes == 4 and grid and info("mkii_precision") == "2",
+             "Precision requires four live lanes, grids and mkii_precision=2")
     if input_reve:
         need(live_inputs and input_classics and reve and info("mkii_input_reve") == "1",
              "Rev E physical inputs require mkii_input_reve=1")
     if reve:
         need(live_lanes == 4 and info("mkii_reve") == "1",
              "Rev E requires four live lanes and mkii_reve=1")
+    if bx20_mono:
+        need(not info("mkii_bx20_cold"), "the BX 20 cold tank driver excludes mono")
     if "bx20st" in paired:
         need(info("mkii_bx20_cold") == "1", "BX 20 requires the cold tank driver")
+        need(info("mkii_bx20_pan") == "1", "BX 20 requires linked pan support")
     if live_inputs:
         need(live_direct and live_lanes == 4 and "mkii_live_inputs" in names
              and info("mkii_live_inputs") == "1" and info("mkii_input_controls") == "1"

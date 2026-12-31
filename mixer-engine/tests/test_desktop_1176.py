@@ -759,11 +759,11 @@ def test_ampeg_incomplete_stage_never_starts(rig, monkeypatch, fail):
     rig.driver.start.assert_not_called()
 
 
-@pytest.mark.parametrize("bad,delta,short", [(7, 0, False), (8, 1, False), (7, 1, True)])
+@pytest.mark.parametrize("bad,delta,short", [(6, 0, False), (7, 0, False), (8, 1, False), (7, 1, True)])
 def test_reve_repeated_read_never_accepts_motion_or_truncation(rig, bad, delta, short):
     host = rig.host
     host.key = "reve"
-    expected = tuple(range(9))
+    expected = (*range(7), 64, 0x3c800000)
     host._calls = [["create", host._calls[0][1]], ["read", 6, 153, list(expected)], ["start"]]
     host._table.observations = ((6, 153, expected),)
     wrong = tuple(v ^ (i == bad) for i, v in enumerate(expected))
@@ -783,10 +783,63 @@ def test_reve_repeated_read_never_accepts_motion_or_truncation(rig, bad, delta, 
 def test_reve_transport_failure_stops_before_second_read(rig):
     host = rig.host
     host.key = "reve"
-    expected = tuple(range(9))
+    expected = (*range(7), 64, 0x3c800000)
     host._calls = [["create", host._calls[0][1]], ["read", 6, 153, list(expected)], ["start"]]
     host._table.observations = ((6, 153, expected),)
     rig.driver.service.side_effect = [expected, TimeoutError()]
     with pytest.raises(TimeoutError):
         host.start()
     assert rig.driver.service.call_count == 2 and not host.bound
+
+
+@pytest.mark.parametrize("key,row", [("reve", 6), ("reve-rec", 10), ("reve-mon", 10)])
+@pytest.mark.parametrize("pair", [(32, 0x3d000000), (64, 0x3c800000)])
+def test_reve_binds_only_two_identical_running_reads(rig, key, row, pair, capsys):
+    host = rig.host
+    host.key = key
+    host.physical = key != "reve"
+    host.code = 8 if not host.physical else d.INPUT_CODES[key]
+    host.tx = 0
+    expected = (*range(7), 64, 0x3c800000)
+    running = (*expected[:7], *pair)
+    host._calls = [["create", host._calls[0][1]], ["read", row, 153, list(expected)], ["start"]]
+    host._table.observations = ((row, 153, expected),)
+    rig.driver.service.side_effect = [expected, running, running]
+    assert host.start()
+    host._table.bind_reve.assert_called_once_with(pair)
+    assert [c.kwargs["read"] for c in rig.driver.service.call_args_list] == [(row, 153, 9)] * 3
+    assert f"frames={pair[0]} reciprocal=match" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("first,second,reason", [
+    ((32, 0x3d000000), (64, 0x3c800000), "changed between reads at \\[160, 161\\]"),
+    ((16, 0x3d800000), (16, 0x3d800000), "frames=16 reciprocal=match"),
+    ((32, 0x3c800000), (32, 0x3c800000), "frames=32 reciprocal=mismatch"),
+    ((0x41234567, 0x41234567), (0x41234567, 0x41234567), "frames=unknown reciprocal=unknown"),
+    ((64.0, 0x3c800000), (64, 0x3c800000), "invalid Rev E readback"),
+])
+def test_reve_unverified_or_changing_block_never_binds(rig, first, second, reason):
+    host = rig.host
+    host.key = "reve"
+    expected = (*range(7), 64, 0x3c800000)
+    host._calls = [["create", host._calls[0][1]], ["read", 6, 153, list(expected)], ["start"]]
+    host._table.observations = ((6, 153, expected),)
+    rig.driver.service.side_effect = [expected, (*expected[:7], *first), (*expected[:7], *second)]
+    with pytest.raises(RuntimeError, match=reason) as failure:
+        host.start()
+    assert str(0x41234567) not in str(failure.value)
+    host._table.bind_reve.assert_not_called()
+    assert not host.bound
+
+
+def test_reve_synch_pair_cannot_satisfy_inactive_read(rig):
+    host = rig.host
+    host.key = "reve"
+    expected = (*range(7), 64, 0x3c800000)
+    host._calls = [["create", host._calls[0][1]], ["read", 6, 153, list(expected)], ["start"]]
+    host._table.observations = ((6, 153, expected),)
+    rig.driver.service.return_value = (*expected[:7], 32, 0x3d000000)
+    with pytest.raises(RuntimeError, match="before START"):
+        host.start()
+    rig.driver.start.assert_not_called()
+    assert not host.bound

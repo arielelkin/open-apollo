@@ -11,9 +11,10 @@ from classic_table import Edit, _encode, _observe, _startup_hash
 
 
 _MAGIC = b"OABX20V1"
-_STEREO_MAGIC = b"OABX20S1"
+_STEREO_MAGIC = b"OABX20S2"
 _HEADER = struct.Struct("<8s32s")
 _LAYOUT = ((4, 4), (2, 1), (33, 1), (33, 1), (33 * 33, 17), (513, 2), (513, 2))
+_STEREO_LAYOUT = _LAYOUT + ((2, 8),)  # Center and Wide, both linked matrices in order
 SENTINELS = (94, 317026, 632929)
 _STAGE_PAGES = 1145
 _SELECTOR = 37
@@ -35,13 +36,12 @@ def quantize(values):
 
 
 class _Table:
-    quantize = staticmethod(quantize)
-
     def __init__(self, startup, banks, *, stereo):
         if startup[0][0] != "create" or startup[0][1]["render_id"] != 2181:
             raise ValueError("wrong BX 20 startup family")
         self._banks = banks
-        self.values = _INITIAL
+        self._stereo = stereo
+        self.values = (*_INITIAL, 0) if stereo else _INITIAL
         self._sequence = _SELECTOR + 3 if stereo else 23
         self._phase = 0
         self._retired = False
@@ -49,14 +49,24 @@ class _Table:
         self._memory = {(r, o + i): w for call in startup if call[0] == "read"
                         for _, r, o, words in (call,) for i, w in enumerate(words)}
         self.observations = _observe(self._memory, _SPANS)
+        if stereo and tuple(self._memory[33, i] for i in range(22, 26)) != banks[7][0][4:]:
+            raise ValueError("BX 20 centered pan differs from cold preset")
+
+    def quantize(self, values):
+        if not self._stereo:
+            return quantize(values)
+        if (type(values) is not tuple or len(values) != 6
+                or type(values[5]) is not int or values[5] not in (0, 1)):
+            raise ValueError("expected five BX 20 positions and a linked pan choice")
+        return (*quantize(values[:5]), values[5])
 
     def _available(self):
         if self._retired or self._pending is not None:
             raise RuntimeError("retired or unconfirmed BX 20 table")
 
-    def _prepare(self, values, blocks, reads, sequence=False):
+    def _prepare(self, values, blocks, reads, groups=0):
         self._available()
-        if sequence and self._sequence >= 0x7f800000:
+        if groups and self._sequence + groups - 1 >= 0x7f800000:
             raise RuntimeError("BX 20 sequence exhausted")
         words = []
         memory = self._memory.copy()
@@ -65,7 +75,7 @@ class _Table:
             memory.update(((row, offset + i), w) for i, w in enumerate(data))
         self._pending = Edit(values, tuple(words), self.observations, _observe(memory, reads))
         self._proposed = memory
-        self._advance = sequence
+        self._advance = 3 * groups
         return self._pending
 
     def calibration(self, *, wet):
@@ -82,7 +92,7 @@ class _Table:
             blocks.extend((33, offset, (w,)) for offset, w in zip((18, 20, 19, 21), mix))
             blocks.extend(((33, 26, seq), (33, 633954, seq)))
             reads = ((33, 9, 1), (33, 18, 4), (33, 26, 1), (33, 633954, 1))
-            yield self._prepare(self.values, blocks, reads, sequence=True)
+            yield self._prepare(self.values, blocks, reads, groups=1)
             if self._phase != phase + 1:
                 raise RuntimeError("unconfirmed BX 20 transition")
 
@@ -90,10 +100,10 @@ class _Table:
         self._available()
         if self._phase != 4:
             raise RuntimeError("BX 20 calibration incomplete")
-        target = quantize(requested)
+        target = self.quantize(requested)
         if target == self.values:
             return None
-        changed = [i for i in range(5) if self.values[i] != target[i]]
+        changed = [i for i, value in enumerate(target) if self.values[i] != value]
         if len(changed) != 1:
             raise ValueError("exactly one control per setter call")
         index, = changed
@@ -107,7 +117,18 @@ class _Table:
             blocks = ((6, offset, tone), (33, 1, seq), (33, 27, seq), (33, 28, joint),
                       (33, 45, seq), (33, 633954, seq))
             reads = ((6, offset, 1), (33, 27, 16), (33, 43, 3), (33, 633954, 1))
-            return self._prepare(target, blocks, reads, sequence=True)
+            return self._prepare(target, blocks, reads, groups=1)
+        if index == 5:
+            # Linked Ch1 Pan sets the first channel, then mirrors Ch2. Keep
+            # both native groups in one publication and confirm the final one.
+            pan = self._banks[7][target[5]]
+            blocks = []
+            for seq, matrix in enumerate((pan[:4], pan[4:]), self._sequence):
+                offsets = (1, 9, 22, 23, 24, 25, 26, 633954)
+                data = (seq, seq, *matrix, seq, seq)
+                blocks.extend((33, offset, (w,)) for offset, w in zip(offsets, data))
+            reads = ((33, 9, 1), (33, 22, 5), (33, 633954, 1))
+            return self._prepare(target, blocks, reads, groups=2)
         a, b = self._banks[index + 2][target[index] // 64]
         if index == 3:
             return self._prepare(target, [(19, 2, (a,)), (20, 2, (b,))], ((19, 2, 1), (20, 2, 1)))
@@ -126,8 +147,7 @@ class _Table:
         self._pending = None
         if self._phase < 4:
             self._phase += 1
-        if self._advance:
-            self._sequence += 3
+        self._sequence += self._advance
 
 
 def _cold_checks(pages):
@@ -210,8 +230,9 @@ def stereo_pair(startup):
 
 
 def load_table(raw_bytes, expected_sha256, *, key, startup):
-    size = _HEADER.size + 4 * sum(n * width for n, width in _LAYOUT)
     stereo = key == "bx20st"
+    layout = _STEREO_LAYOUT if stereo else _LAYOUT
+    size = _HEADER.size + 4 * sum(n * width for n, width in layout)
     magic = _STEREO_MAGIC if stereo else _MAGIC
     if (key not in ("bx20", "bx20st") or type(raw_bytes) is not bytes or len(raw_bytes) != size
             or hashlib.sha256(raw_bytes).hexdigest() != expected_sha256
@@ -219,7 +240,7 @@ def load_table(raw_bytes, expected_sha256, *, key, startup):
         raise ValueError("unexpected BX 20 table or startup")
     banks = []
     pos = _HEADER.size
-    for n, width in _LAYOUT:
+    for n, width in layout:
         end = pos + 4 * n * width
         bank = tuple(struct.iter_unpack(f"<{width}I", raw_bytes[pos:end]))
         if any(w & 0x7f800000 == 0x7f800000 for cell in bank for w in cell):

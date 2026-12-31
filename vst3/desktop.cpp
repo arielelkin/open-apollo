@@ -69,6 +69,14 @@ bool desktop(int card, unsigned& lanes) {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef OA_LIVE
+    // Offline installer query. No session, sockets or hardware are needed.
+    if (argc == 2 && std::strcmp(argv[1], "--list-titles") == 0) {
+        for (const auto& title : oa::liveTitles)
+            std::puts(title.key);
+        return 0;
+    }
+#endif
     if (argc != 4)
         return 2;
     int card = number(argv[1]), control = number(argv[2]), ready = number(argv[3]);

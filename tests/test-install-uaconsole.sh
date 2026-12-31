@@ -376,7 +376,13 @@ touch "$live_marker" "$ln_marker"
 if run --prefix "$prefix" "${legacy[@]}" 2>error; then exit 1; fi
 grep -q 'oa-live-desktop' error
 [[ -x "$companion" && -x "$extra_helper" && ! -e "$live_worker" ]]
-cp "$helper" "${helper%/*}/oa-live-desktop"
+# Legacy desktop.cpp rejects the one-argument query with exit 2.
+cat > "${helper%/*}/oa-live-desktop" <<'SH'
+#!/bin/sh
+[ "$#" = 1 ] && [ "$1" = --list-titles ] || exit 99
+exit 2
+SH
+chmod +x "${helper%/*}/oa-live-desktop"
 rm "${helper%/*}/oa-gray-desktop"
 live=(--desktop-audio --legacy1176 "${helper%/*}/oa-live-desktop")
 # A previous managed installation can still have produced these bundles.
@@ -384,6 +390,7 @@ cp -a -- "$bx_source" "$bx_bundle"
 cp -a -- "$bx_stereo_source" "$bx_stereo_bundle"
 touch "$bx_bundle/Contents/.installed-by-uaconsole" "$bx_stereo_bundle/Contents/.installed-by-uaconsole"
 run --prefix "$prefix" "${live[@]}"
+grep -Fq 'older oa-live-desktop cannot list titles' log
 grep -Fq 'One mono insert can use the Twin at a time.' log
 [[ -x "$live_worker" && ! -e "$companion" && ! -e "$extra_helper" ]]
 [[ ! -e "$bx_bundle" && ! -e "$bx_stereo_bundle" && ! -e "$rev_bundle" ]]
@@ -458,6 +465,102 @@ import oa_console_twin as twin
 twin.profile.ROOT = Path(sys.argv[2]) / "usr/lib/open-apollo/twin-service"
 assert twin.insert_options() == ("off", ["off", "1176", "gray", "eqpst", "grayst", "ampeg", "live"])
 CHECK
+
+# Give every class a build and marker, including the offline diagnostics.
+# A family opt-in adds just the three mono Virtual titles to the full install.
+catalog="$tmp/catalog"
+service="$catalog/usr/lib/open-apollo/twin-service"
+mkdir -p "$service"
+touch "$service"/desktop-{live,live-4,1176}
+python3 -IB - "$repo/vst3/classics.json" "$source_bundle" "$service" <<'PY'
+import json, shutil, sys
+from pathlib import Path
+catalog, source, service = map(Path, sys.argv[1:])
+for key in json.loads(catalog.read_bytes()):
+    (service / ("desktop-" + key)).touch()
+    name = "OpenApollo" + key.upper()
+    dest = source.with_name(name + ".vst3")
+    if not dest.exists():
+        shutil.copytree(source, dest)
+        module = dest / "Contents/x86_64-linux/OpenApollo1176.so"
+        module.rename(module.with_name(name + ".so"))
+PY
+# The fake live owner publishes the list compiled into its build. A
+# missing key must be detected before replacing the working app.
+mock_live_titles() {
+    python3 -IB - "$repo/vst3/classics.json" "$1" > "${helper%/*}/oa-live-desktop" <<'PY'
+import json, sys
+from pathlib import Path
+print('#!/bin/sh')
+print('[ "$1" = --list-titles ] || exit 1')
+for key in ["1176", *json.loads(Path(sys.argv[1]).read_bytes())]:
+    if key != sys.argv[2]:
+        print("echo", key)
+PY
+}
+for mode in ordinary legacy precision rollback; do
+    case "$mode" in
+        legacy) touch "$service/desktop-precision" ;;
+        precision)
+            touch "$service/desktop-precision-daw-v2"
+            if run --prefix "$catalog" "${live[@]}" 2>error; then exit 1; fi
+            grep -Fq 'Rebuild oa-live-desktop with the full set' error
+            mock_live_titles pdelay
+            if run --prefix "$catalog" "${live[@]}" 2>error; then exit 1; fi
+            grep -Fq 'Rebuild oa-live-desktop with support for pdelay.' error
+            mock_live_titles ""
+            saved="${source_bundle%/*}/OpenApolloEQPST.vst3"
+            mv "$saved" "$saved.parked"
+            if run --prefix "$catalog" "${live[@]}" 2>error; then exit 1; fi
+            grep -Fq 'Build OpenApolloEQPST alongside oa-live-desktop' error
+            [[ -d "$catalog/.vst3/OpenApolloEQPST.vst3" && ! -e "$catalog/.vst3/OpenApolloPDELAY.vst3" ]]
+            mv "$saved.parked" "$saved"
+            ;;
+        rollback)
+            rm "$service/desktop-precision-daw-v2"
+            previous=("$catalog/lib/open-apollo/console/mixer-engine/audio/oa-live-desktop"
+                      "$catalog"/.vst3/OpenApollo*.vst3)
+            before="$(stat -c '%i %n' "${previous[@]}")"
+            # Reconfiguring in place can leave an old EQPST bundle beside
+            # a new helper that no longer includes the title.
+            mock_live_titles eqpst
+            if run --prefix "$catalog" "${live[@]}" 2>error; then exit 1; fi
+            grep -Fq 'Rebuild oa-live-desktop with support for eqpst.' error
+            [[ "$(stat -c '%i %n' "${previous[@]}")" == "$before" ]]
+            # A clean subset build also lacks the bundle itself. Keep
+            # the previous installation while its service marker remains.
+            mv "$saved" "$saved.parked"
+            if run --prefix "$catalog" "${live[@]}" 2>error; then exit 1; fi
+            grep -Fq 'Build OpenApolloEQPST alongside oa-live-desktop' error
+            [[ "$(stat -c '%i %n' "${previous[@]}")" == "$before" ]]
+            # First-time installs may select a smaller set of built titles.
+            subset="$tmp/subset"
+            subset_service="$subset/usr/lib/open-apollo/twin-service"
+            mkdir -p "$subset_service"
+            touch "$subset_service"/desktop-{live,live-4,1176,gray,eqpst}
+            run --prefix "$subset" "${live[@]}"
+            [[ -d "$subset/.vst3/OpenApolloGRAY.vst3" && ! -e "$subset/.vst3/OpenApolloEQPST.vst3" ]]
+            mv "$saved.parked" "$saved"
+            mock_live_titles ""
+            ;;
+    esac
+    run --prefix "$catalog" "${live[@]}"
+    if [[ "$mode" == precision ]]; then grep -Fq 'Precision Mix Rack effects use Virtual 1 in mono.' log; fi
+    env -i HOME="$tmp/home" PATH="$tmp/bin" python3 -IB - "$catalog" "$service" "$mode" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root / "lib/open-apollo/console/tools"))
+import oa_console_twin as twin
+twin.profile.ROOT = Path(sys.argv[2])
+expected = {"1176", *twin.classic_catalog()} - {"bx20", "bx20st", "reve", *twin.profile.PRECISION}
+if sys.argv[3] == "precision":
+    expected.update(("pdelay", "pdelayl", "preflect"))
+assert {p.name for p in (root / ".vst3").iterdir()} == {"OpenApollo" + k.upper() + ".vst3" for k in expected}
+assert set(twin.insert_options()[1]) == {"off", "live", *expected}
+PY
+done
+
 rm "$four_marker" "$direct_marker"
 run --prefix "$prefix" "${live[@]}"
 [[ ! -e "$amp_bundle" && ! -e "$gray_stereo_bundle" ]]

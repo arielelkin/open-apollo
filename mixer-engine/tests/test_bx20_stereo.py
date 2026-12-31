@@ -22,7 +22,8 @@ def sample(pair):
     page = []
     controls = []
     for row, offset, count in table._SPANS:
-        values = [0] * count
+        values = [0x3f000000 if row == 33 and 22 <= i <= 25 else 0
+                  for i in range(offset, offset + count)]
         if offset == 633954:
             values = [36]
         else:
@@ -54,6 +55,9 @@ def sample(pair):
                   ["read", 33, 26, [37]], ["read", 33, 633954, [37]]])
     raw = table._HEADER.pack(table._STEREO_MAGIC, table._startup_hash(calls))
     raw += bytes(4 * sum(n * width for n, width in table._LAYOUT))
+    half = 0x3f000000
+    raw += struct.pack("<16I", half, 0, half, one, half, half, half, half,
+                       one, half, 0, half, one, 0, 0, one)
     return calls, raw
 
 
@@ -77,7 +81,72 @@ def test_stereo_requires_complete_matrix_before_dry(pair):
             seq.append(edit.words[3])
             t.commit(edit, edit.after)
     assert seq == [40, 43, 46, 49]
-    assert t.plan((0, 0, 16384, 0, 16384)).words[-1] == 52
+    assert t.plan((0, 0, 16384, 0, 16384, 0)).words[-1] == 52
+
+
+def test_linked_pan_round_trip_and_mixed_replay():
+    calls, raw = sample(stereo.PAIRS[0])
+    old = b"OABX20S1" + raw[8:-64]
+    with pytest.raises(ValueError, match="unexpected BX 20 table"):
+        table.load_table(old, hashlib.sha256(old).hexdigest(), key=stereo.KEY, startup=calls)
+    mismatch = raw[:-48] + bytes(16) + raw[-32:]
+    with pytest.raises(ValueError, match="centered pan"):
+        table.load_table(mismatch, hashlib.sha256(mismatch).hexdigest(), key=stereo.KEY, startup=calls)
+    t = table.load_table(raw, hashlib.sha256(raw).hexdigest(), key=stereo.KEY, startup=calls)
+    assert t.values == (*table._INITIAL, 0)
+    for bad in (table._INITIAL, (*table._INITIAL, 2), (*table._INITIAL, True)):
+        with pytest.raises(ValueError):
+            t.quantize(bad)
+    with pytest.raises(RuntimeError, match="calibration"):
+        t.plan((*table._INITIAL, 1))
+    records = []
+
+    def record(i, edit):
+        tx = [["read", *span] for span in edit.before] + [["write", edit.words]]
+        tx.extend(["read", *span] for span in edit.after)
+        records.append((i, edit.values, tx))
+        t.commit(edit, edit.after)
+
+    moves = build._sweep()
+    for wet in (False, True):
+        for edit in t.calibration(wet=wet):
+            record(next(moves)[0], edit)
+    for i, value in moves:
+        target = list(t.values)
+        target[(*build.bx.ORDINALS, 13).index(i)] = build._PAN_POSITIONS.index(value) if i == 13 else value
+        edit = t.plan(tuple(target))
+        if edit is not None:
+            record(i, edit)
+    assert build.bx.compile_records(calls, records, key=stereo.KEY) == raw
+    for idx, seq in ((4, 52), (6, 61)):
+        tx = records[idx][2]
+        words = tx[-4][1]
+        assert len(words) == 64 and words[3] == seq and words[-1] == seq + 1
+        assert words[1::4] == tuple(0x21000000 + o for o in (1, 9, 22, 23, 24, 25, 26, 633954)) * 2
+        assert tx[-3:] == [["read", 33, 9, (seq+1,)], ["read", 33, 22, words[43:60:4]],
+                           ["read", 33, 633954, (seq+1,)]]
+    assert records[5][2][-5][1][7] == 58
+    assert records[7][2][-5][1][7] == 67
+    t._sequence = 0x7f7fffff
+    with pytest.raises(RuntimeError, match="exhausted"):
+        t.plan((*t.values[:5], 1))
+    t._sequence = 100
+    edit = t.plan((*t.values[:5], 1))
+    with pytest.raises(ValueError, match="retired"):
+        t.commit(edit, edit.after[:-1])
+    with pytest.raises(RuntimeError, match="retired"):
+        t.plan((*t.values[:5], 1))
+
+
+def test_stereo_linked_pan_rejects_unpaired_controls():
+    values = [0] * 17
+    for left, right, link in ((0, 0, 1), (16384, 16384, 0), (32768, 0, 1), (8192, 24576, 1)):
+        values[13:16] = [left, right, link]
+        with pytest.raises(ValueError):
+            build._positions(values)
+    for left, right, choice in ((16384, 16384, 0), (0, 32768, 1)):
+        values[13:16] = [left, right, 1]
+        assert build._positions(values)[5] == choice
 
 
 def test_only_ordered_cold_uploads_and_exact_checks():
@@ -183,7 +252,7 @@ def test_pinned_startup_and_bank_integrity(monkeypatch):
 
 def test_refuse_different_preset_or_pair():
     with pytest.raises(ValueError, match="calibration"):
-        build.compile_plans(({}, [1] * 7), ({}, [2] * 7))
+        build.compile_plans(({}, [1] * 11), ({}, [2] * 11))
     for pair in (-1, True, 2):
         with pytest.raises(ValueError, match="pair"):
             stereo.startup(pair, b"")
@@ -267,7 +336,10 @@ def test_private_rehearsal(pair):
         values[i] = top
         controls.service(tuple(values))
         assert controls.values == tuple(values)
-    check([(33, 10, (one, 0, 0, one)), (33, 18, (0, one) * 2)])
+    for wide in (1, 0):
+        assert controls.service((*t.values[:5], wide)) == (5, True)
+        check([(33, 10, (one, 0, 0, one)), (33, 18, (0, one) * 2),
+               (33, 22, (one, 0, 0, one) if wide else (0x3f000000,) * 4)])
     driver.destroy(instance)
     assert driver.instance is None
 
@@ -340,9 +412,13 @@ def test_paired_host_live_authorization_and_accounting(pair, monos, monkeypatch)
         host.live(owner)
         assert tuple(memory.memory[33, i] for i in range(18, 22)) == (0, 0x3f800000) * 2
         assert (host.uploads, host.fills, host.tx, host.writes) == (7, 76, 1252, 6244)
-        client.send(struct.pack("=9I", 11, 1, 1, 2, 1, 16384, 16384, 0, 16384))
+        client.send(struct.pack("=10I", 11, 1, 1, 2, 1, 16384, 16384, 0, 16384, 0))
         assert host.service() == ((1, 1, 2), 0, True, None)
         assert struct.unpack("=5I", client.recv(21))[:4] == (1, 1, 2, 1)
+        client.send(struct.pack("=10I", 11, 2, 1, 3, 1, 16384, 16384, 0, 16384, 1))
+        assert host.service() == ((2, 1, 3), 5, True, None)
+        assert struct.unpack("=5I", client.recv(21))[:4] == (2, 1, 3, 1)
+        assert tuple(memory.memory[33, i] for i in range(22, 26)) == (0x3f800000, 0, 0, 0x3f800000)
     host.destroy(running=True)
-    assert (host.queries, host.inserts, host.edits) == (2, 1, 1)
+    assert (host.queries, host.inserts, host.edits) == (2, 1, 2)
     assert memory.instance is None

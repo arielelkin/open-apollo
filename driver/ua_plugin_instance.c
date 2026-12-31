@@ -72,6 +72,8 @@ struct ua_plugin_inst {
 	u8 mkii_ampeg_pages; /* acknowledged pre-START SERVICE pages on this handle */
 #ifdef UA_BX20_DIAGNOSTIC
 	u16 mkii_bx_step; /* completed staged writes and verified reads, owned by this handle */
+	bool mkii_bx_wide; /* cold state is Center */
+	bool mkii_bx_pan_pending; /* both markers and the final linked matrix are required */
 #endif
 	u8 mkii_bx_ack; /* BX 20 matrix and per-mix confirmations */
 	u32 mkii_tap_words[2]; /* immutable full words from the staged command list */
@@ -1894,6 +1896,10 @@ static bool ua_mkii_pair_ready(const struct ua_plugin_inst *in)
 		return false;
 	if (in->render_id != 2181)
 		return ua_mkii_stereo_delay(in->render_id) >= 0;
+#ifdef UA_BX20_DIAGNOSTIC
+	if (in->mkii_bx_pan_pending)
+		return false;
+#endif
 	if (in->mkii_sequence == UA_BX20_MATRIX)
 		return true;
 	if (in->mkii_sequence == UA_BX20_MATRIX + 3)
@@ -1906,6 +1912,29 @@ static bool ua_mkii_pair_observe(struct ua_plugin_inst *in, u32 row, u32 word,
 {
 	u32 seq = in->mkii_sequence - 3;
 
+#ifdef UA_BX20_DIAGNOSTIC
+	if (in->mkii_bx_pan_pending) {
+		/* Two adjacent markers, then the original setter advances by six. */
+		u32 final = in->mkii_sequence - 5;
+		u32 same = in->mkii_bx_wide ? 0x3f800000 : 0x3f000000;
+		u32 cross = in->mkii_bx_wide ? 0 : 0x3f000000;
+
+		if (row != 33)
+			return false;
+		if (word == 9 && nr == 1 && *values == final)
+			in->mkii_bx_ack |= 1;
+		else if (word == 22 && nr == 5 && values[0] == same && values[1] == cross &&
+			 values[2] == cross && values[3] == same && values[4] == final)
+			in->mkii_bx_ack |= 2;
+		else if (word == 633954 && nr == 1 && *values == final)
+			in->mkii_bx_ack |= 4;
+		else
+			return false;
+		if (in->mkii_bx_ack == 7)
+			in->mkii_bx_pan_pending = false;
+		return true;
+	}
+#endif
 	if (word == 1 && nr == 2 && (row == 0 || row == 1 || row == 6)) {
 		if (values[0] != 2 || values[1] != 2)
 			return false;
@@ -2099,6 +2128,12 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		goto unlock;
 	}
 #ifdef UA_BX20_DIAGNOSTIC
+	/* Only the linked setter needs this additional live confirmation. */
+	if (in->render_id == 2181 && in->started && row == 33 && word == 22 &&
+	    nr == 5 && !in->mkii_bx_pan_pending) {
+		ret = -EPERM;
+		goto unlock;
+	}
 	/* No early read, combined request, or repeat after the final check. */
 	if (h->mkii_live_insert && in->render_id == 2181 && !in->started) {
 		bx_step = &in->mkii_bx_step;
@@ -2191,6 +2226,13 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 						      in->mkii_sequence == UA_BX20_MATRIX + 6) :
 						     in->mkii_sequence < 29);
 
+#ifdef UA_BX20_DIAGNOSTIC
+			if (stereo && in->render_id == 2181 && nw == 64 &&
+			    in->mkii_bx_wide == (cmd[11] == 0x3f800000)) {
+				ret = -EPERM;
+				goto unlock;
+			}
+#endif
 			/* Raw's 24-word dual gain edit has a separate sequence.
 			 * The validator below checks both markers and the complete shape. */
 			raw_output = classic && classic->id == 2169 && nw == 24;
@@ -2306,6 +2348,13 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	} else if (!ret && (classic || pultec || in->mkii_source) && nw) {
 		if (classic && classic->stereo && classic->id == 2181 && in->mkii_sequence < UA_BX20_MATRIX + 15)
 			in->mkii_bx_ack = 0;
+#ifdef UA_BX20_DIAGNOSTIC
+		if (classic && classic->stereo && classic->id == 2181 && nw == 64) {
+			in->mkii_bx_ack = 0;
+			in->mkii_bx_wide = !in->mkii_bx_wide;
+			in->mkii_bx_pan_pending = true;
+		}
+#endif
 		if (sequence)
 			*sequence += advance;
 		else if (raw_output)

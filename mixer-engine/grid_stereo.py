@@ -16,11 +16,11 @@ def for_key(key):
 _PINS = {
     "pchannelst": (
         Profile(133, 2062,
-                "63147baec60d54ad3b513b71b2c639723c2e2a6c6a3251fcb68368d56f700ba8",
-                "293871628f52a0f572eeebf359de9f67f07db9bd2c8dfe72e2d4f54088bd2e45"),
+                "a8386121a09a1f197aa6f4143b06effcc6a345f04121b43bab31f00d2bd48f02",
+                "c6cad6e9a2d8f1da8c0980b14c5c5ab10a7873dc89b67e3f1dc3ed7cac421eb5"),
         Profile(133, 2062,
-                "da33117f347b7906c7de8f62f84529e803bdc06576f5e90bf836610e47cab3b3",
-                "306c0d1b799cf106775382e0832a819ffffc85f4d79e4e5f6371615d5d4052b1"),
+                "48f3fe7a7caf8bea6bbd8db290baea2cd83caed96b050acb6f3801f8a329d487",
+                "932b87c31bc758254ab8f6637914d3081c884fd72ed434f626e1ea762d656da8"),
     ),
     "pdelaylst": (
         Profile(135, 2063,

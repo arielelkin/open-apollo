@@ -813,7 +813,11 @@ class TestFx(unittest.TestCase):
     @patch.object(twin.InputFx, "installed", return_value=True)
     def test_diagnostic_release_and_exclusive_routes(self, installed):
         codes = {"reve": 103, "pchannel": 105, "pdelay": 107, "pdelayl": 109, "preflect": 111}
-        self.assertTrue(codes.keys().isdisjoint(oa_fx.capabilities(twin.InputFx(self.fx.peer))))
+        # A complete diagnostic installation never opts physical slots into DAW titles.
+        current = twin.InputFx(self.fx.peer)
+        self.assertTrue(codes.keys().isdisjoint(oa_fx.capabilities(current)))
+        self.assertFalse(any(key.split("-")[0] in codes for key in current.keys))
+        self.assertTrue(all(not current.title_enabled(title) for title in codes))
         with patch.object(twin, "classic_keys", return_value=tuple(codes)):
             installed.side_effect = lambda marker: marker != "precision"
             self.assertEqual(codes.keys() & oa_fx.capabilities(twin.InputFx(self.fx.peer)).keys(), {"reve"})

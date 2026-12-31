@@ -40,9 +40,10 @@ static bool readSettings(IBStream* stream, Settings& state, bool& released) {
     int32 v;
     if (!reader.readInt32(v))
         return false;
-    released = v == (version | releasedBit);
+    // Extending a control bank must not reactivate an insert the user released.
+    released = v == (version | releasedBit) || v == (originalVersion | releasedBit);
     if (released)
-        v = version;
+        v &= ~releasedBit;
     if (v != version && v != originalVersion && (classCode || v != 1))
         return false;
     state = defaults;

@@ -514,21 +514,28 @@ elapsed_hrtimer_play {self.generation}
         panel_audio.insert_bridge("gray").unlink()
         self.assertEqual(twin.insert_options(), ("live", ["off", "1176", "gray", "live"]))
 
-    def test_live_mode_ignores_offline_only_marker(self):
+    def test_live_precision_requires_family_title_four_lanes_and_bundle(self):
         self.provision_live()
         keys = {"reve", *twin.profile.PRECISION}
+        mono = {"pdelay", "pdelayl", "preflect"}
         for key in keys:
             (twin.profile.ROOT / ("desktop-" + key)).touch()
-        with patch.object(twin, "installed_bundle", return_value=True):
+        precision = twin.profile.ROOT / "desktop-precision"
+        precision.touch()
+        marker = twin.profile.ROOT / "desktop-precision-daw-v2"
+        marker.touch()
+        with patch.object(twin, "installed_bundle", return_value=True) as installed:
             self.assertEqual(twin.insert_options(), ("live", ["off", "1176", "gray", "live"]))
             (twin.profile.ROOT / "desktop-live-4").touch()
-            precision = twin.profile.ROOT / "desktop-precision"
-            precision.touch()
+            marker.unlink()
             self.assertTrue(keys.isdisjoint(twin.insert_options()[1]))
-            with patch.object(twin, "classic_keys", return_value=(*panel_audio.classic_keys(), *keys)):
-                self.assertTrue(keys.issubset(twin.insert_options()[1]))
-                precision.unlink()
-                self.assertEqual(keys.intersection(twin.insert_options()[1]), {"reve"})
+            marker.touch()
+            self.assertEqual(keys.intersection(twin.insert_options()[1]), mono)
+            (twin.profile.ROOT / "desktop-pdelayl").unlink()
+            installed.side_effect = lambda key: key != "preflect"
+            self.assertEqual(keys.intersection(twin.insert_options()[1]), {"pdelay"})
+            precision.unlink()
+            self.assertTrue(keys.isdisjoint(twin.insert_options()[1]))
 
     def test_ampeg_requires_live_four_lanes_and_installed_bundle(self):
         self.provision_live()

@@ -109,17 +109,17 @@
     "steps": [["Off", "80 Hz"], [], [], [], []]
   },
   "bx20st": {
-    "ids": ["low-cut", "bass", "treble", "predelay", "decay-1"],
-    "strides": [1, 1024, 1024, 64, 64],
+    "ids": ["low-cut", "bass", "treble", "predelay", "decay-1", "linked-pan"],
+    "strides": [1, 1024, 1024, 64, 64, 1],
     "title": "UAD AKG BX 20",
     "id": 2181,
     "code": 11,
     "channels": 2,
-    "ordinals": [3, 4, 5, 8, 9],
-    "maxima": [1, 32768, 32768, 32768, 32768],
-    "defaults": [0, 16384, 16384, 0, 16384],
-    "labels": ["Low Cut", "Bass", "Treble", "Predelay", "Decay 1"],
-    "steps": [["Off", "80 Hz"], [], [], [], []]
+    "ordinals": [3, 4, 5, 8, 9, 13],
+    "maxima": [1, 32768, 32768, 32768, 32768, 1],
+    "defaults": [0, 16384, 16384, 0, 16384, 0],
+    "labels": ["Low Cut", "Bass", "Treble", "Predelay", "Decay 1", "Linked Pan"],
+    "steps": [["Off", "80 Hz"], [], [], [], [], ["Center", "Wide"]]
   },
   "eqp": {
     "ids": ["lf", "freq", "hf"],

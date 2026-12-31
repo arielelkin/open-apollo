@@ -116,3 +116,101 @@ def test_wrong_delay_startup_or_control_bank_fails_before_board_query(rig, monke
         with pytest.raises(ValueError):
             d.Host(42, bad, streaming=True, capacity=4, lane=2 * (pair or 0), peers=lambda: (0, 0))
     rig.driver.create.assert_not_called()
+
+
+def test_channel_equivalent_factory_state_requires_all_five_eq_resumes():
+    class Capture:
+        parent = 0x10000
+        this = parent + 0xcc8
+        defaults_values = build.TITLES["pchannel"].defaults
+
+        def __init__(self):
+            self.shadow = {12: 101, 115: 101}
+            self.bands = [self.parent + 0x550 + 0x148*i for i in range(5)]
+            self.routes = {4*i+j: (band, j) for i, band in enumerate(self.bands)
+                           for j in range(6 if i == 4 else 4)}
+            self.routes.update({22+i: (self.this, i) for i in range(10)})
+            self.resumed = []
+
+        def rq(self, addr):
+            if addr in self.bands:
+                return 0x1802d4bf8
+            assert addr == 0x1802d4bf8 + 0x38
+            return 0x1800d98e0
+
+        def call(self, fn, receiver):
+            assert fn == 0x1800d98e0 and self.phase == "original_resume"
+            self.resumed.append(receiver)
+
+        def set_control(self, index, value):
+            assert (index, value) == (20, 1)
+            assert self.resumed == self.bands
+            result = {12: 111, 115: 111, 13: 0x3f800000, 14: 0, **dict.fromkeys(range(75, 115, 8), 0)}
+            return value, result | getattr(self, "bad", {})
+
+        def read_values(self):
+            return self.defaults_values
+
+    build.resume_eq(Capture())
+    bad = Capture()
+    bad.routes[20] = bad.routes[21]
+    with pytest.raises(ValueError, match="routing"):
+        build.resume_eq(bad)
+    assert not bad.resumed
+    for changes in ({13: 0, 14: 0x3f800000}, {75: 0x3f800000}, {115: 110}):
+        bad = Capture()
+        bad.bad = changes
+        with pytest.raises(ValueError, match="did not resume"):
+            build.resume_eq(bad)
+
+
+@LOCAL
+@pytest.mark.parametrize("key,pair", [("pchannel", None), ("pchannelst", 0), ("pchannelst", 1)])
+def test_channel_strip_wet_eq_from_first_lf1_to_hf2_and_restore(key, pair):
+    folder = Path(os.environ["OA_TEST_PRECISION"]) / key
+    catalog, index = desktop_classics, key
+    if pair is not None:
+        folder /= ("12", "34")[pair]
+        catalog, index = d.paired_profile(key), pair
+    calls = catalog.startup(index, (folder / "startup.json").read_bytes())
+    table = catalog.load_table(index, calls, (folder / "controls.bin").read_bytes())
+
+    def state():
+        return {offset+i: word for row, offset, data in table.observations if row == 6
+                for i, word in enumerate(data)}
+
+    initial = state()
+    assert initial[12] == initial[115] == 111
+    assert (initial[13], initial[14]) == (0x3f800000, 0)
+    assert all(initial[base] == 0 for base in range(75, 115, 8))
+    seq = 112
+    for i in range(5):
+        for value in (8192, 24576, 16384):
+            target = list(table.values)
+            target[i] = value
+            before = state()
+            edit = table.plan(tuple(target))
+            assert edit.words[3] == edit.words[-1] == seq
+            assert edit.words[5] == (6 << 24) + 75 + 8*i
+            table.commit(edit, edit.after)
+            after = state()
+            assert (after[13], after[14]) == (0x3f800000, 0)
+            changes = {a for a in after if after[a] != before[a]} - {12, 115}
+            assert changes and changes <= set(range(75 + 8*i, 83 + 8*i))
+            seq += 3
+        assert state() == initial | {12: seq - 3, 115: seq - 3}
+
+
+def test_channel_mapper_requires_verified_sdk_before_startup(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "generic_capture", SimpleNamespace(
+        GenericCapture=lambda *args, **kwargs: pytest.fail("unverified SDK passed to emulator")))
+    sdk = tmp_path / "UAD2SDK.dll"
+    monkeypatch.setitem(sys.modules, "prove_sdk_constructor", SimpleNamespace(SDK=sdk))
+    for present in (False, True):
+        if present:
+            sdk.write_bytes(b"wrong SDK")
+        with pytest.raises(ValueError, match="pinned Channel Strip SDK"):
+            build.channel_capture({})

@@ -10,6 +10,7 @@ import test_mkii_live_insert as live
 
 
 def test_precision_diagnostic(monkeypatch):
+    assert 'MODULE_INFO(mkii_precision, "2");' in csrc.source('ua_core.c')
     source = physical.input_source(monkeypatch) + physical.INPUT_HELPERS
     # Observe the directory as consumed by the simulated DSP after relocation.
     fpga = live.swap.license.fake.FPGA
@@ -25,7 +26,7 @@ def test_precision_diagnostic(monkeypatch):
     monkeypatch.syspath_prepend(str(csrc.DRIVER))
     import precision_pins
     digests, calls = set(), []
-    for rid, first, end, size in ((2061, 20, 31, 24), (2062, 102, 115, 1),
+    for rid, first, end, size in ((2061, 20, 31, 24), (2062, 112, 115, 1),
                                   (2063, 32, 41, 3), (2063, 26, 41, 3)):
         for mode in ('mono', 'stereo', 'rec', 'mon'):
             stereo, mic, record = mode == 'stereo', mode in ('rec', 'mon'), mode == 'rec'

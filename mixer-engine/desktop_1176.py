@@ -8,6 +8,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 import struct
+import sys
 import threading
 import time
 
@@ -17,6 +18,18 @@ from legacy_1176_table import load_table
 from plugin_driver import PluginDriver
 import plugin_license
 from vst3_1176 import ControlPort
+
+
+_REVE_ROWS = {"reve": 6, "reve-rec": 10, "reve-mon": 10}
+
+
+def _reve_block_status(words):
+    """Report only a plausible frame count and whether its reciprocal matched."""
+    frames, reciprocal = words[-2:]
+    if not 1 <= frames <= 4096:
+        return "frames=unknown reciprocal=unknown"
+    expected, = struct.unpack("<I", struct.pack("<f", 1.0 / frames))
+    return f"frames={frames} reciprocal={'match' if reciprocal == expected else 'mismatch'}"
 
 
 # Only the three effect modules. The service separately checks the five
@@ -53,8 +66,8 @@ INPUT_CODES = {"1176-rec": 13, "1176-mon": 14, "neve88legacy-rec": 17,
                "pdelayl-rec": 109, "pdelayl-mon": 110,
                "preflect-rec": 111, "preflect-mon": 112}
 INPUT_STARTUPS = {
-    "pchannel-rec": "2ceb036cd0cbd578faf58167f117c6ae428771892ca06036cf275c9c7cc281e0",
-    "pchannel-mon": "99897d97727e96d675293f043ea86a94ac80f7a4e8d2370749bd840c4606ad9e",
+    "pchannel-rec": "2d483da7d14b5ef4bd64e5b05f3abdffce2df6bdbcd5b2909d16ca91846569cb",
+    "pchannel-mon": "7fc02139da908e0fe222e266753463489ce91b3b586c5e45039969c714c29aae",
     "pdelay-rec": "d868a0d7f9db41ec2af733929ca6e4b0884ec1bf2f26307bf19ac88ad0ce680f",
     "pdelay-mon": "8c70824ea505779639b4349247cd814a33fa73bec1b47036f27d16231eb4a143",
     "pdelayl-rec": "23c675eed8fa56768341ca048b3b65e40717ad36cab8a284cb284dfc2587aefc",
@@ -295,6 +308,8 @@ class Host:
         self._banks = ()
         if additional:
             from desktop_chain import compose
+            if self.key in _REVE_ROWS or any(b.key in _REVE_ROWS for b, _ in additional):
+                raise ValueError("Rev E requires an isolated input")
             if (not self._editable or len(additional) > 3 or
                     any(b.key.rsplit("-", 1)[-1] != self.key.rsplit("-", 1)[-1] or bank is None
                         for b, bank in additional)):
@@ -437,6 +452,11 @@ class Host:
                 raise
         else:
             reply = self._driver.service(instance, **kwargs)
+        if self.key in _REVE_ROWS and kwargs.get("read") == (_REVE_ROWS[self.key], 153, 9):
+            if type(reply) is not tuple or len(reply) != 9:
+                raise RuntimeError("short Rev E readback")
+            if any(type(w) is not int or not 0 <= w <= 0xffffffff for w in reply):
+                raise RuntimeError("invalid Rev E readback")
         if self.code:
             self.tx += 1
             if "writes" in kwargs:
@@ -451,6 +471,13 @@ class Host:
         self._begin("authorized")
         peers = self._occupancy(False)
         (_, recipe), *steps = self._calls
+        reve_row = _REVE_ROWS.get(self.key)
+        if reve_row is not None:
+            from fet_table import REVE_SETUP
+            expected, = (w for r, o, w in self._table.observations if (r, o) == (reve_row, 153))
+            if (len(expected) != 9 or expected[-2:] != REVE_SETUP or
+                    ["read", reve_row, 153, list(expected)] not in steps[:steps.index(["start"])]):
+                raise RuntimeError("invalid Rev E staged block")
         # Override only SYNCH, after validating the original pinned transcript.
         if self.lane and not self.paired:
             recipe = dict(recipe, input_pair=(recipe["input_pair"][0] + self.lane, 32))
@@ -529,6 +556,10 @@ class Host:
                 self.service_instance(instance, writes=args[0])
             else:
                 raise RuntimeError("unexpected startup operation")
+        if reve_row is not None:
+            if not started:
+                raise RuntimeError("Rev E missing START")
+            self._verify_reve(instance, reve_row, expected)
         if self.physical:
             # No input socket. Verify factory state before admitting an edit.
             if self._editable:
@@ -554,13 +585,6 @@ class Host:
             self.bound = True
             self._phase = "bound"
             return True
-        if self.key == "reve":
-            if not started:
-                raise RuntimeError("Rev E missing START")
-            # The pinned inactive plan verified all nine words. Take two
-            # independent readings before publishing the running lease.
-            # No retry on service errors and no waiver for moving cells.
-            self._verify_reve(instance)
         if self.code:
             self._controls = VirtualControls(self.service_instance, instance, self._table)
             if self.key in ("bx20", "bx20st"):
@@ -575,24 +599,26 @@ class Host:
         self._phase = "started"
         return True
 
-    def _verify_reve(self, instance):
-        expected, = (w for r, o, w in self._table.observations if (r, o) == (6, 153))
-        expected = tuple(expected)
-        if len(expected) != 9:
-            raise RuntimeError("Rev E requires the full nine-word readback")
+    def _verify_reve(self, instance, row, expected):
+        from fet_table import REVE_SETUP, REVE_SYNCH
+        # Both routes use the pinned 48 kHz four-lane synchronous transport.
+        # Only the two block words may transition at START. All later reads
+        # must match the selected pair, even immediately after each edit.
         reads = []
         for _ in range(2):
             self._occupancy(True)
-            words = self.service_instance(instance, read=(6, 153, 9))
-            if type(words) is not tuple or len(words) != 9:
-                raise RuntimeError("short Rev E readback")
-            reads.append(words)
-        if reads != [expected, expected]:
-            first, second = reads
+            reads.append(self.service_instance(instance, read=(row, 153, 9)))
+        first, second = reads
+        status = _reve_block_status(first)
+        if first != second or first[:7] != expected[:7] or first[-2:] not in (REVE_SETUP, REVE_SYNCH):
+            if first[-2:] != second[-2:]:
+                status += f", second {_reve_block_status(second)}"
             changed = [153 + i for i in range(9) if first[i] != expected[i] or second[i] != expected[i]]
             moving = [153 + i for i in range(9) if first[i] != second[i]]
-            raise RuntimeError(f"Rev E handle {instance.handle} row 6 after START differs at {changed}, "
+            raise RuntimeError(f"Rev E handle {instance.handle} row {row} {status} after START differs at {changed}, "
                                f"changed between reads at {moving}")
+        self._table.bind_reve(first[-2:])
+        print(f"Rev E {self.label} after START {status}", file=sys.stderr)
 
     def input_set(self, ordinal, value, *, effect=0):
         """One UI slot and raw host position. Never retry an uncertain input edit."""

@@ -166,7 +166,7 @@ if(BUILD_TESTING AND TARGET oa_channel_gray)
         set_tests_properties(desktop-mono-tail PROPERTIES TIMEOUT 10)
     endif()
     foreach(key grayst silverst la2st la2ast 1176sest revast aest lnst inflatorst envolutionst neve88legst neve88st maagst pultecprost heliosst realverbst cs1st rawst subsynthst ua610bst moogst moogsest moogxlst ampegst
-                pchannelst pdelayst pdelaylst preflectst)
+                pchannelst pdelayst pdelaylst preflectst pdelay pdelayl preflect)
         if(TARGET oa_channel_${key})
             add_test(NAME desktop-${key} COMMAND oa-dual-test ${key})
             set_tests_properties(desktop-${key} PROPERTIES TIMEOUT 10)

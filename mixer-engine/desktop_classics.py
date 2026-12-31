@@ -64,8 +64,8 @@ class Paired(NamedTuple):
 # validation. Inclusion here alone neither installs nor activates an effect.
 PROFILES = {
     "pchannel": Profile(129, 2062,
-                "e4e4a22eb4205537ccd93f4cff02e13baf344451774aeff4e1e49e4c9e13f510",
-                "05fd2f25eb6cc808835674959fb35032c1ae282ab0a4d4f747e7f7bba8049d04"),
+                "a660556df9dd700ed015ffef8cdfb4be8f696c71e5d841b8b9ab72646eaee716",
+                "33ad67d73af70e75595c4cb1f1922f5eae0d41611c99c9b6bc7a453840848f8e"),
     "pdelayl": Profile(131, 2063,
                 "c504d6dae095eff18735c96c50160041a13f11de1fe0dbb87344eebcccd0f98a",
                 "1f59b59920a881a4d80089ce2673cbddd10eef841bdc56d91ad59ac8a63eade3"),

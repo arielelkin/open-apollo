@@ -19,9 +19,19 @@ def fixture(key):
     spans = table._SE_SPANS if key == "1176se" else table._modern_spans(key)
     startup = [["create", {"render_id": spec["id"]}], ["start"]]
     startup.extend(["read", r, o, [1] * n] for r, o, n in spans)
+    if key == "reve":
+        block, = (w for _, r, o, w in startup[2:] if (r, o) == (6, 153))
+        block[-2:] = [64, 0x3c800000]
     raw = table._HEADER.pack(table._MAGIC, key.encode(), table._startup_hash(startup), *spec["defaults"])
-    for n, width in table._layout(key):
-        raw += b"".join(struct.pack("<I", i+2) * width for i in range(n))
+    for bank, (n, width) in enumerate(table._layout(key)):
+        if key == "reve" and bank == 0:
+            for i in range(n):
+                cell = [i + 2] * width
+                index = table._TIMING.index((6, 160))
+                cell[index:index+2] = [64, 0x3c800000]
+                raw += struct.pack(f"<{width}I", *cell)
+        else:
+            raw += b"".join(struct.pack("<I", i+2) * width for i in range(n))
     return raw, startup
 
 
@@ -151,3 +161,69 @@ def test_mapped_readback_width_and_retirement(key, width):
         t.commit(edit, changed)
     with pytest.raises(RuntimeError, match="retired"):
         t.plan(t.values)
+
+
+@pytest.mark.parametrize("physical", [False, True])
+@pytest.mark.parametrize("pair", [(64, 0x3c800000), (32, 0x3d000000)])
+def test_reve_running_pair_changes_only_expectations(physical, pair):
+    from desktop_chain import _InputTable
+    data = fixture("reve")
+    original, running = (load("reve", *data) for _ in range(2))
+    row = 10 if physical else 6
+    if physical:
+        original, running = _InputTable(original, 8), _InputTable(running, 8)
+    running.bind_reve(pair)
+    with pytest.raises(RuntimeError):
+        running.bind_reve(pair)
+    for i in range(5):
+        target = list(original.values)
+        target[i] = 0 if target[i] else 1
+        mapped = original.plan(tuple(target))
+        live = running.plan(tuple(target))
+        assert live.words == mapped.words
+        for start in range(0, len(live.words), 250):
+            assert (live.words[start+59], live.words[start+63]) == (64, 0x3c800000)
+        for reference, observed in ((mapped.before, live.before), (mapped.after, live.after)):
+            assert observed == tuple((r, o, (*w[:7], *pair) if (r, o) == (row, 153) else w)
+                                     for r, o, w in reference)
+        running.commit(live, live.after)
+        original.commit(mapped, mapped.after)
+        assert running.observations == live.after
+
+
+@pytest.mark.parametrize("physical", [False, True])
+@pytest.mark.parametrize("after", [False, True])
+def test_reve_drift_to_other_valid_pair_retires_control(physical, after):
+    from desktop_chain import _InputTable
+    from legacy_1176 import VirtualControls
+    from native_chain_composer import _shadow
+    from plugin_driver import NativeInstance
+
+    bank = load("reve", *fixture("reve"))
+    if physical:
+        bank = _InputTable(bank, 8)
+    bank.bind_reve((32, 0x3d000000))
+    memory = {(r, o+i): w for r, o, data in bank.observations for i, w in enumerate(data)}
+    row = 10 if physical else 6
+    count = 0
+
+    def service(instance, *, read=None, writes=None):
+        nonlocal count
+        if writes:
+            count += 1
+            memory.update(_shadow(writes))
+            return ()
+        r, o, n = read
+        return tuple(memory[r, o+i] for i in range(n))
+
+    controls = VirtualControls(service, NativeInstance(1, 1, 2), bank)
+    controls.verify()
+    initial = bank.values
+    if not after:
+        memory[row, 160], memory[row, 161] = 64, 0x3c800000
+    # In the post-write case the mock DSP leaves the outgoing 64/1/64 intact.
+    with pytest.raises((RuntimeError, ValueError), match="prior coefficients|unconfirmed"):
+        controls.service((0, *initial[1:]))
+    assert count == int(after) and bank.values == initial
+    with pytest.raises(RuntimeError, match="retired"):
+        controls.verify()

@@ -39,13 +39,22 @@ def classic_catalog():
 # Keep the offline classes for rehearsal and recognizing saved preferences.
 # Never offer them to the desktop worker, including after a package rollback.
 OFFLINE_INSERTS = frozenset((
-    "reve", "bx20", "bx20st", "pchannel", "pdelay", "pdelayl", "preflect",
+    "reve", "bx20", "bx20st", "pchannel",
     "pchannelst", "pdelayst", "pdelaylst", "preflectst",
 ))
+# Only the live DAW path can opt in. Console's physical input catalog
+# and fixed helpers keep the ordinary set even with diagnostic markers.
+PRECISION_MONO = frozenset(("pdelay", "pdelayl", "preflect"))
 
 
-def classic_keys():
-    return tuple(key for key in classic_catalog() if key not in OFFLINE_INSERTS)
+def precision_daw_enabled(root):
+    # The original diagnostic family marker alone also exists on older services.
+    return all((root / marker).is_file() for marker in ("desktop-precision", "desktop-precision-daw-v2"))
+
+
+def classic_keys(*, precision=False):
+    excluded = OFFLINE_INSERTS if precision else OFFLINE_INSERTS | PRECISION_MONO
+    return tuple(key for key in classic_catalog() if key not in excluded)
 
 
 def four_lane_keys():
@@ -741,7 +750,7 @@ def insert_connection(card, lease):
             require(lanes in ("1", "2", "4") and (lanes == "1" or "bx20" not in keys) and
                     (lanes == "4" or four_lane_keys().isdisjoint(keys)), "invalid live DAW lane setup")
             require(len(keys) == len(set(keys)) and "1176" in keys and
-                    set(keys) <= {"1176", *classic_keys()}, "invalid live DAW titles")
+                    set(keys) <= {"1176", *classic_keys(precision=lanes == "4")}, "invalid live DAW titles")
         else:
             require(key in classic_keys() and key not in four_lane_keys(), "unknown DAW insert")
         fd = int(os.environ.get("OA_INSERT_CONTROL", "-1"))

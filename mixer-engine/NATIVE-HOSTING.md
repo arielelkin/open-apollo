@@ -386,10 +386,16 @@ driver check board authorization at cold start.
 Rev E (`reve`) stays out of ordinary user staging. The isolated Twin
 diagnostic uses a pinned Virtual 1 startup and separate physical REC
 and MON startups. The mono DAW plan checks the full nine-word readback
-before START and requires two independent matches after START. The physical
+before START. After START it requires two identical reads. The seven
+preset words stay exact. The last two words must hold either the mapped
+64-frame block and reciprocal or their 32-frame synchronous equivalents.
+The host pins that pair for later reads on the same lease. This rule
+changes no command data. The physical
 plans verify their own factory observations and route, using the
 matching mono control bank at relocated addresses. A previous x4
-load failed readback. Twin audio and control behavior remain unverified.
+load failed readback. The first Twin load matched before START but
+changed the last two words. Neither raw value was recorded. Confirm
+the actual pair before inferring the cause. Twin processing remains open.
 
 For Ampeg SVTVR Classic, use `key=ampeg` and the mono Virtual profile
 (code 38, board ID 2248). This is an opt-in four-lane DAW profile for
@@ -441,13 +447,53 @@ plans and checks the relocated observations. Delay Mod and Delay Mod L
 share a DSP render ID and use different initial states and setter
 sequences.
 
+The Channel Strip's main parameter block resumes dynamics. Its five EQ
+blocks need their own Resume calls, followed by the original EQ Ena setter
+at its stored On value. The compiler checks the original getter routes and
+replays those calls without changing the preset. Sequence 111 closes startup.
+The first live gain edit uses sequence 112. Rebuild all Channel Strip
+startups and banks together, including both physical taps.
+
+Use the [offline mapper setup](#building-additional-mono-profiles-offline)
+above with `key=pchannel` through the mapper command. Given both layouts
+in `$WORK/maps-pchannel`, generate private plans in a fresh directory.
+
+```bash
+(
+set -e
+umask 077
+plans="$WORK/precision"
+mkdir -p "$plans"
+base="$WORK/maps-pchannel/precision-channel-strip"
+inputs=(--module-store "$WORK/plugins" --dsp "$WORK/firmware/dsp"
+        --sdk "$WIN/Windows/System32/UAD2SDK.dll")
+python3 -B mixer-engine/tools/build_precision.py "${inputs[@]}" --key pchannel \
+  --bundle "$base-mono-runtime-bundle.json" --out "$plans/pchannel"
+python3 -B mixer-engine/tools/build_precision.py "${inputs[@]}" --key pchannelst \
+  --bundle "$base-stereo-runtime-bundle.json" --out "$plans/pchannelst"
+for tap in rec mon; do
+  python3 -B mixer-engine/tools/build_input_1176.py "${inputs[@]}" --key pchannel \
+    --bundle "$base-mono-runtime-bundle.json" --virtual "$plans/pchannel" \
+    --mode "$tap" --capture "$plans/pchannel-$tap.jsonl" --out "$plans/pchannel-$tap"
+done
+)
+```
+
+With the other three mono and stereo plans in the same private directory,
+run `mkdir -p "$WORK/precision-include"` and
+`python3 -B driver/precision_pins.py "$WORK/precision" "$WORK/precision-include"`.
+Compare the printed digest with `UA_PRECISION_TABLE_SHA256` in
+`driver/ua_mkii_precision.h` before using that private include.
+
 The host and driver validate a fresh board grant for the collection
 (2064) while preserving the individual effect's DSP directory ID.
 The driver checks the exact ordered setter and its sequence. The host
 confirms readback before publishing the new parameter state and checks
 occupancy after release. Software replay exercises edits, factory
-restoration and resource cleanup. It leaves Twin wet audio, control
-response, timing and tail behavior unverified. The [manual checks and
+restoration and resource cleanup. The [Twin trial](../docs/plugin-qa/coverage.md#isolated-daw-results-31-december-2026)
+measured mono DSP Mix and aligned bypass on both delays and the
+reflection effect. The original Channel Strip EQ test failed. The new
+initialization still needs the two-tone comparison. The [manual checks and
 known control gaps](../docs/plugin-qa/time-and-filters.md#precision-mix-rack)
 describe the exposed parameter subset.
 
@@ -530,10 +576,9 @@ grant before loading one instance across its two channels.
 
 Use the builder for the title group below. [Stage the matching VST3,
 live helper and service](../driver/twin-service/README.md#stereo-effects)
-together. Ordinary user staging excludes Rev E, both BX 20 layouts
-and all Precision Mix Rack layouts. The [isolated service
-diagnostics](../driver/twin-service/README.md#isolated-diagnostic-profiles)
-have separate eligibility checks.
+together. Default staging excludes Rev E, both BX 20 layouts
+and all Precision Mix Rack layouts. The [opt-in profile](../driver/twin-service/README.md#isolated-diagnostic-profiles)
+can publish three mono Precision time effects for DAWs.
 
 ### Rehearsing a paired Neve 88RS offline
 
@@ -616,7 +661,11 @@ It keeps the factory tank B and linked decays. It sweeps Low Cut, all
 33 × 33 Bass and Treble combinations, and 513 positions each for
 Predelay and Decay 1. It repeats calibration and the first edits through
 the second pair's mapper, then checks every edit against both startups.
-Class 11 (`bx20st`) and mono class 9 (`bx20`) require different data.
+The stereo bank adds two linked output pan positions. Center preserves
+the original four equal coefficients. Wide sets pan 1 hard left and pan 2
+hard right using the linked setter. Read all four coefficients back on
+each change. This output matrix is independent of the Stereo input
+selector. Class 11 (`bx20st`) and mono class 9 (`bx20`) require different data.
 Both require a fresh board grant for render ID 2181 on each CREATE.
 
 Rebuild the map from the installed DLL if it predates the cold capture.

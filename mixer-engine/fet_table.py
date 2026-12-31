@@ -22,6 +22,12 @@ _STEPS = {"1176se": (64, 64, 64, 64, 1),
 _SE_SPANS = ((6, 12, 4), (6, 17, 1), (6, 20, 16), (6, 36, 11), (6, 50, 3), (6, 54, 2))
 _SE_GAIN = (54, 55, 52, 12, 13, 14, 15, 17)
 
+# Original Rev E setup, resume and every setter supply 64 frames and 1/64.
+# The Twin's 48 kHz low-latency synchronous strip uses a 32-frame block
+# (driver/ua_strips.c). Only the running DSP can select that second pair.
+REVE_SETUP = (64, 0x3c800000)
+REVE_SYNCH = (32, 0x3d000000)
+
 
 def _modern_spans(key):
     # Rev E observes two additional words at 6:160..161 on every edit.
@@ -93,6 +99,8 @@ def _modern_words(banks, index, values, memory, sequence):
 class _Table:
     def __init__(self, key, startup, initial, banks):
         self._steps = _STEPS[key]
+        self._reve = key == "reve"
+        self._running_pair = None
         self._legacy = key == "1176se"
         self._maxima = (32768,) * 4 + (4 if self._legacy else 10,)
         if startup[0][0] != "create" or startup[0][1]["render_id"] != (2070 if self._legacy else 2120):
@@ -107,6 +115,25 @@ class _Table:
                         for _, r, o, words in (call,) for i, w in enumerate(words)}
         self.observations = _observe(self._memory, self._spans)
         self.quantize(initial)
+
+    def bind_reve(self, pair):
+        """Bind once, following two matching full-span reads on this lease."""
+        if (not self._reve or self._running_pair is not None or self._retired
+                or self._pending is not None or self._next != 12
+                or type(pair) is not tuple or any(type(v) is not int for v in pair)
+                or pair not in (REVE_SETUP, REVE_SYNCH)):
+            raise RuntimeError("invalid Rev E running block")
+        self._running_pair = pair
+        self.observations = self._expected(self._memory, self._spans)
+
+    def _expected(self, memory, spans):
+        # Model only the expected readback. The mapper shadow and all outgoing
+        # frames retain the original pair. Never transform a SERVICE response.
+        if self._running_pair is not None:
+            if (memory[6, 160], memory[6, 161]) != REVE_SETUP:
+                raise RuntimeError("unexpected Rev E mapped block")
+            memory = {**memory, (6, 160): self._running_pair[0], (6, 161): self._running_pair[1]}
+        return _observe(memory, spans)
 
     def quantize(self, values):
         if (type(values) is not tuple or len(values) != 5
@@ -164,7 +191,7 @@ class _Table:
         build = self._se if self._legacy else self._modern
         words, reads, delta = build(changed[0], target, memory)
         self._proposed = memory, self._next + delta
-        self._pending = Edit(target, words, self.observations, _observe(memory, reads))
+        self._pending = Edit(target, words, self.observations, self._expected(memory, reads))
         return self._pending
 
     def commit(self, edit, observed):
@@ -175,7 +202,7 @@ class _Table:
             self._pending = None
             raise ValueError("unconfirmed FET edit, table retired")
         self._memory, self._next = self._proposed
-        self.observations = _observe(self._memory, self._spans)
+        self.observations = self._expected(self._memory, self._spans)
         self.values = edit.values
         self._pending = None
 

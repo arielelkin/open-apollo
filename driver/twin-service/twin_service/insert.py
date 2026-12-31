@@ -281,6 +281,7 @@ class InsertLease:
 HOLD_TAIL = frozenset((11, 28, 37, 130, 131, 132, 134, 135, 136, PAIRED["realverbst"].code, PAIRED["cs1st"].code))
 FRAME = struct.Struct("=III")
 LOAD, ACTIVATE, RELEASE = 1, 2, 3
+BX20ST_LOAD = (6 << 8) | 11  # Six positions including Linked Pan. Other operations keep class 11.
 INPUT_LOAD, INPUT_RELEASE, INPUT_SET, INPUT_METER, INPUT_CHECK = 4, 5, 6, 7, 8
 CONFIRMED = 0x10000000
 REPLY = 0x80000000
@@ -371,6 +372,7 @@ class LiveInsertLease(InsertLease):
         self.wet_deadline = self.wet_slot = None
         self.paired = frozenset()
         self.ampeg = False
+        self.bx20_mono = False
         self.reve = False
         self.input_reve = False
         self.precision = frozenset()
@@ -500,11 +502,13 @@ class LiveInsertLease(InsertLease):
             if any(s.index in wanted or (s.host.code in PAIRED_CODES and s.index + 1 in wanted)
                    for s in active if not s.physical):
                 return False
-        # Mirror the kernel's pre-query BX exclusions. Other totals are
-        # checked from the actual recipes before authorization. Two springs
-        # need 8200 words in pool 2 (8188 usable). Spring + optical + FET
-        # needs 16392 words in pool 0 (16382 usable), in any load order.
+        # Match the diagnostic driver's pre-query exclusions in either
+        # load order, including physical overlays and held wet returns.
         codes = [code, *additional, *(c for s in active for c in (s.host.code, *s.additional))]
+        if 11 in codes:
+            return codes == [11] and self.lanes == 4 and slot is self.slots[0]
+        if 9 in codes:
+            return codes == [9] and self.lanes == 1 and slot is self.slots[0]
         if any(c in PRECISION_DAW or c in PRECISION_INPUT for c in codes):
             if len(codes) != 1 or self.lanes != 4:
                 return False
@@ -515,14 +519,7 @@ class LiveInsertLease(InsertLease):
             return len(codes) == 1 and self.lanes == 4 and slot.physical and slot.index in (0, 1)
         if 8 in codes:
             return codes == [8] and self.lanes == 4 and slot.index == 0 and not slot.physical
-        if 11 not in codes:
-            return True
-        ids = {validation.INPUT_COST[INPUT_FX_CODES[c].split("-")[0]].startup.render_id
-               for c in codes if c in INPUT_FX_CODES}
-        ids.update(PAIRED[PAIRED_CODES[c]].render_id for c in codes if c in PAIRED_CODES)
-        optical = 2130 in ids or any(c in (2, 3, 4) for c in codes)
-        fet = 2120 in ids or any(c in (6, 7) for c in codes)
-        return codes.count(11) == 1 and not (optical and fet)
+        return True
 
     def prepare_load(self, slot, code, additional, permitted):
         from desktop_1176 import Host
@@ -665,12 +662,18 @@ class LiveInsertLease(InsertLease):
             return True
 
         if op == LOAD:
+            # Deny a five-control helper before staging. Consume its request
+            # generation without changing the generation of any active lane.
+            legacy_bx20 = code == 11
+            if code == BX20ST_LOAD:
+                code = 11
+            need(code <= 0xff, "unsupported LOAD class")
             # A request intersecting either strip of a pair is a clean
             # refusal. Keep the existing mono generation checks otherwise.
             need(seq == self.sequence + 1 and (slot.host is None or code in PAIRED_CODES
                                               or slot.host.code in PAIRED_CODES),
                  "invalid LOAD generation")
-            if not self.fits(slot, code):
+            if legacy_bx20 or not self.fits(slot, code):
                 self.sequence = seq
                 return False
             need(not any(s.pending() for s in self.peers(slot)), "another activation pending")

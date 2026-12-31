@@ -160,12 +160,13 @@ INPUT_COST = {
 INPUT_COST["pdelayl"] = INPUT_COST["pdelay"]
 INPUT_COST["silver"] = INPUT_COST["gray"]
 INPUT_COST["ae"] = INPUT_COST["reva"]
-INPUT_COST["reve"] = INPUT_COST["reva"]
+# Two independent reads of the running block size before factory verification.
+INPUT_COST["reve"] = INPUT_COST["reva"]._replace(startup=Charge(2120, 11, 18, 73, 31))
 
 
 # The diagnostic classes require an empty host and use their exact DSP
 # identity in the placement receipt, even for a collection license.
-_ISOLATED = {"reve": 2120, **{key: render for key, (_, render) in PRECISION.items()}}
+_ISOLATED = {"bx20st": 2181, "reve": 2120, **{key: render for key, (_, render) in PRECISION.items()}}
 
 
 class Insert(NamedTuple):
@@ -215,11 +216,11 @@ class Insert(NamedTuple):
             need(self.canceled, "unconfirmed input cancellation")
             self.check_input(lanes)
             return
-        need(lanes == 4 and self.key == "bx20st" and self.lane in (0, 2)
+        need(lanes == 4 and self.key == "bx20st" and self.lane == 0
              and self.sequence > 0 and self.handle is not None and self.handle > 0 and not self.quota
              and self.queries == 2 and self.inserts == 1 and not (self.bound or self.edits or self.polls)
              and self.charge and self.charge.render_id == PAIRED[self.key].render_id
-             and 0 <= self.shared_uploads == self.shared_releases <= self.charge.modules,
+             and self.shared_uploads == self.shared_releases == 0,
              "unconfirmed staged cancellation")
 
     def attempts(self):

@@ -46,6 +46,9 @@ class _InputTable:
     def quantize(self, target):
         return self._table.quantize(target)
 
+    def bind_reve(self, pair):
+        self._table.bind_reve(pair)
+
     def plan(self, target):
         if self._retired or self._pending is not None:
             raise RuntimeError("retired or unconfirmed physical edit")

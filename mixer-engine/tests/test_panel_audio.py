@@ -29,6 +29,8 @@ MAP = ENGINE_DIR.parent / "configs/pipewire/tests/twin-mkii-io_map-48k.txt"
 @pytest.mark.parametrize("lanes,title", [
     ("1", "bx20st"), ("2", "bx20st"), ("1", "eqpst"), ("2", "eqpst"),
     ("1", "grayst"), ("2", "grayst"), ("4", "bx20"),
+    ("1", "pdelay"), ("1", "pdelayl"), ("1", "preflect"),
+    ("2", "pdelay"), ("2", "pdelayl"), ("2", "preflect"),
 ])
 def test_insert_connection_rejects_title_on_wrong_live_lanes(monkeypatch, lanes, title):
     monkeypatch.delenv("OA_1176_CONTROL", raising=False)
@@ -40,7 +42,7 @@ def test_insert_connection_rejects_title_on_wrong_live_lanes(monkeypatch, lanes,
 
 
 @pytest.mark.parametrize("title", [
-    "bx20", "bx20st", "reve", "pchannel", "pdelay", "pdelayl", "preflect",
+    "bx20", "bx20st", "reve", "pchannel",
     "pchannelst", "pdelayst", "pdelaylst", "preflectst",
 ])
 @pytest.mark.parametrize("lanes", ["1", "2", "4"])
@@ -53,7 +55,7 @@ def test_insert_connection_rejects_offline_titles_before_taking_socket(monkeypat
         audio.insert_connection(7, lease)
 
 
-@pytest.mark.parametrize("title", ["bx20", "bx20st", "reve", "eqpst", "grayst"])
+@pytest.mark.parametrize("title", ["bx20", "bx20st", "reve", "eqpst", "grayst", "pdelay", "pdelayl", "preflect"])
 def test_insert_connection_rejects_unavailable_static_insert(monkeypatch, title):
     monkeypatch.delenv("OA_1176_CONTROL", raising=False)
     monkeypatch.setenv("OA_INSERT_KEY", title)
@@ -61,11 +63,11 @@ def test_insert_connection_rejects_unavailable_static_insert(monkeypatch, title)
         audio.insert_connection(7, lease)
 
 
-def test_insert_connection_accepts_four_lane_stereo_inserts(monkeypatch):
+def test_insert_connection_accepts_four_lane_live_inserts(monkeypatch):
     name = "insert-" + "7" * 24
     monkeypatch.delenv("OA_1176_CONTROL", raising=False)
     monkeypatch.setenv("OA_INSERT_KEY", "live")
-    monkeypatch.setenv("OA_LIVE_KEYS", "1176,gray,eqpst,grayst")
+    monkeypatch.setenv("OA_LIVE_KEYS", "1176,gray,eqpst,grayst,pdelay,pdelayl,preflect")
     monkeypatch.setenv("OA_LIVE_LANES", "4")
     monkeypatch.setenv("OPEN_APOLLO_LIVE_SESSION", name)
     monkeypatch.setattr(audio.struct, "unpack", Mock(return_value=(123, 0, 0)))

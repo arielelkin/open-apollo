@@ -3,7 +3,7 @@
  * private setter digest table at CREATE, after matching the recipe. No
  * table entry selects a title or supplies a board authorization.
  */
-#define UA_PRECISION_TABLE_SHA256 "abe4183a2d220875a7e80564a61b500a0d81d0528c340b276a5e1b4edf698bf1"
+#define UA_PRECISION_TABLE_SHA256 "8f51fb0f4382d57f853f0002418c1c7e836956fa690a3ff6cce866709659596c"
 
 static const u8 ua_precision_pins[][32] = {
 #include <ua_precision_pins.inc>

@@ -33,7 +33,8 @@
 | Ampeg SVTVR Classic | `ampeg` | `ampegst` | 10 | [Amps](amps.md) | DAW only. Return unverified |
 | Raw | `raw` | `rawst` | 5 | [Amps](amps.md) | Return unverified |
 | bx_subsynth | `subsynth` | `subsynthst` | 16 | [Amps](amps.md) | Return unverified |
-| AKG BX 20 | `bx20` | `bx20st` | 5 | [Reverb](time-and-filters.md) | Held. Spring response, predelay, aligned bypass and release measured. Both wet outputs matched at center. No separation or recall pass. |
+| AKG BX 20 | `bx20` | — | 5 | [Reverb](time-and-filters.md) | Held. No validated mono response. |
+| AKG BX 20 | — | `bx20st` | 6 | [Reverb](time-and-filters.md) | Held. Spring response, predelay, aligned bypass and release measured at center. Identical wet outputs. Wide and stereo recall unverified. |
 | Moog Multimode Filter | `moog` | `moogst` | 16 | [Filters](time-and-filters.md) | Return unverified |
 | Moog Multimode Filter SE | `moogse` | `moogsest` | 15 | [Filters](time-and-filters.md) | Return unverified |
 | Moog Multimode Filter XL | `moogxl` | `moogxlst` | 22 | [Filters](time-and-filters.md) | Preset verification failed in a multi-insert session just after XL-family START. The original error did not identify the failing instance. Return unverified. |
@@ -45,6 +46,15 @@
 | Precision Reflection Engine | `preflect` | `preflectst` | 4 | [Ambience](time-and-filters.md#precision-reflection-engine) | Mono Mix, reflections, aligned bypass and release measured. Stereo and decay open. |
 
 For amps without a class see the [remaining titles](amps.md#titles-outside-the-twin-vst3-catalog). Other unlisted titles have no Twin VST3 support here. Unison, licensed UADx host execution and proprietary preset browsers are outside this integration.
+
+## Software changes after the isolated trials
+
+The following changes need fresh audio checks on the Twin. Keep the failed results below as the baseline.
+
+- **BX 20 stereo** adds a two-position Linked Pan control. The original setter changes the four output matrix coefficients together. Older states load at Center. Repeat the isolated impulses at Wide, verify a distinct response on each side, then reopen and repeat without resending the edit.
+- **1176LN Rev E** now identifies the two changing words as block size and its reciprocal. The mapped setup uses 64 frames. The alternative 32-frame value comes from the synchronous path and is a hypothesis. Confirm both raw words after START before counting a single audio test.
+- **Precision Channel Strip** now runs all five EQ initializers and restores EQ In. Offline readback changes from the bypass route to the active one. Repeat the same LF1 Gain comparison, including the dry bypass print.
+- **The three mono Precision time effects** can be enrolled together for DAW discovery in a [matching opt-in installation](../../driver/twin-service/README.md#isolated-diagnostic-profiles). Only one runs at a time. Enrollment does not extend the Mix measurements to other controls or to Console input strips.
 
 ## Precision software checks, 31 December 2026
 

@@ -274,18 +274,71 @@ class Install(Offline):
             install.payload(21, self.firmware, **dict(options, classics=[]))
         with self.assertRaisesRegex(RuntimeError, "live-lanes 4"):
             install.payload(21, self.firmware, **dict(options, live_lanes=2))
-        with self.assertRaisesRegex(RuntimeError, "mkii_precision=1"):
-            install.write_tree(21, self.firmware, **options)
-        self.assertFalse(self.root.exists())
-        self.info["mkii_precision"] = "1"
-        installed = install.write_tree(21, self.firmware, **options)
-        self.assertEqual(installed.keys(), install.installed_files(21).keys())
+        for version in ("", "1", "3"):
+            with self.subTest(version=version):
+                self.info["mkii_precision"] = version
+                with self.assertRaisesRegex(RuntimeError, "mkii_precision=2"):
+                    install.write_tree(21, self.firmware, **options)
+                self.assertFalse(self.root.exists())
+        self.info["mkii_precision"] = "2"
+        install.install(21, self.firmware, **options)
+        installed = install.installed_files(21)
         self.assertEqual((self.root / "desktop-precision").read_bytes(),
                          (self.root / "ua_apollo.ko.sha256").read_bytes())
         self.assertIn(self.root / "desktop-pdelay", installed)
         self.assertNotIn(self.root / "desktop-input-pdelay", installed)
         self.assertNotIn(self.root / "desktop-pdelayl", installed)
-        install.discard(installed)
+        marker = self.root / "desktop-precision-daw-v2"
+        pin = (self.root / "ua_apollo.ko.sha256").read_bytes()
+        self.assertEqual(marker.read_bytes(), pin)
+        self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
+        marker.write_bytes(b"changed")
+        with self.assertRaisesRegex(RuntimeError, "changed desktop-precision-daw-v2"):
+            install.remove(21)
+        # A previous installation had only the diagnostic and title markers.
+        marker.unlink()
+        old = {p: p.read_bytes() for p in install.installed_files(21) if p.is_file()}
+        install.remove(21)
+        self.assertFalse(self.root.exists())
+        install.install(21, self.firmware, **options)
+        upgraded = install.installed_files(21)
+        self.assertEqual({p: p.read_bytes() for p in upgraded if p.is_file()}, {**old, marker: pin})
+        install.remove(21)
+        self.assertFalse(self.root.exists())
+
+    def test_precision_daw_discovery_excludes_other_layouts_and_physical_precision(self):
+        engine = self.live_input_host()
+        (engine / "grid_table.py").touch()
+        self.info.update(mkii_grid="1", mkii_precision="2", mkii_live_inputs="1",
+                         mkii_input_controls="1", mkii_input_chains="1", mkii_input_classics="1")
+        self.info["parm"] += "\nmkii_live_inputs:enabled"
+        inputs = self.base / "inputs"
+        self.use(patch.object(install, "classic_assets", return_value={}))
+        self.use(patch.object(install, "input_assets", side_effect=lambda key, folder: {
+            "startup.json": sha256(key.encode()).hexdigest()}))
+        titles = {"pdelay", "pdelayl", "preflect", "gray"}
+        opts = dict(allow_preamp_relays=True, legacy1176=engine, live_inserts=True, precision=True,
+                    live_lanes=4, live_direct=True, live_inputs=inputs)
+        marker = self.root / "desktop-precision-daw-v2"
+        for key in ("pchannel", "pdelayst", "pdelaylst", "preflectst", "pchannelst"):
+            self.assertFalse(install.precision_daw_eligible({"desktop-pdelay", "desktop-" + key}))
+        for physical in ({"1176", "gray"}, {"1176", "gray", "preflect"}):
+            for key in profile.input_profiles(physical):
+                folder = inputs / key.removeprefix("1176-")
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / "startup.json").write_bytes(key.encode())
+            install.install(21, self.firmware, classics=[self.base / k for k in titles], **opts)
+            created = install.installed_files(21)
+            self.assertIn(self.root / "desktop-precision", created)
+            self.assertIn(self.root / "desktop-input-gray", created)
+            self.assertEqual(marker in created, "preflect" not in physical)
+            if "preflect" in physical:
+                self.assertIn(self.root / "desktop-input-preflect", created)
+                marker.write_bytes((self.root / "ua_apollo.ko.sha256").read_bytes())
+                with self.assertRaisesRegex(RuntimeError, "unexpected Precision DAW"):
+                    install.installed_files(21)
+                marker.unlink()
+            install.remove(21)
 
     def live_input_device(self):
         self.use(patch.multiple(worker, ROOT=self.root, MODULE=install.MODULE, trusted=Mock()))
@@ -642,6 +695,10 @@ class Install(Offline):
             with self.assertRaisesRegex(RuntimeError, "cold tank driver"):
                 install.write_tree(21, self.firmware, live_lanes=4, **opts)
             self.info["mkii_bx20_cold"] = "1"
+            self.info["mkii_bx20_pan"] = ""
+            with self.assertRaisesRegex(RuntimeError, "linked pan support"):
+                install.write_tree(21, self.firmware, live_lanes=4, **opts)
+            self.info["mkii_bx20_pan"] = "1"
         else:
             self.info["mkii_" + key] = ""
             with self.assertRaisesRegex(RuntimeError, f"mkii_{key}=1"):

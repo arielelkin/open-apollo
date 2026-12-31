@@ -71,6 +71,65 @@ def checked_entry(manifest, key, spec):
     return entry
 
 
+def resume_eq(cap):
+    """Resume the five EQ blocks omitted by the generic DynamicsParamBlock startup."""
+    defaults = TITLES["pchannel"].defaults
+    # The original public getter routes the four controls per band to
+    # distinct embedded blocks. The last one also owns EQ Ena and EQ Lvl.
+    bands = tuple(cap.parent + offset for offset in (0x550, 0x698, 0x7e0, 0x928, 0xa70))
+    routes = {i: (bands[min(i // 4, 4)], i - min(i // 4, 4) * 4) for i in range(22)}
+    routes.update({i: (cap.this, i - 22) for i in range(22, 32)})
+    if (cap.routes != routes or cap.this != cap.parent + 0xcc8
+            or cap.defaults_values != defaults or cap.shadow[12] != 101 or cap.shadow[115] != 101
+            or any(cap.rq(band) != 0x1802d4bf8 for band in bands)
+            or cap.rq(cap.rq(bands[0]) + 0x38) != 0x1800d98e0):
+        raise ValueError("unexpected Precision Channel Strip EQ routing or startup")
+    cap.phase = "original_resume"
+    for band in bands:
+        cap.call(cap.rq(cap.rq(band) + 0x38), band)
+    # Resume leaves the section dry until the original setter republishes
+    # the loaded EQ Ena value. Never supply coefficients or change a preset.
+    actual, shadow = cap.set_control(20, defaults[20])
+    if (actual != defaults[20] or tuple(cap.read_values()) != defaults
+            or (shadow[12], shadow[115]) != (111, 111)
+            or (shadow[13], shadow[14]) != (0x3f800000, 0)
+            or any(shadow[i] != 0 for i in range(75, 115, 8))):
+        raise ValueError("Precision Channel Strip EQ did not resume at the factory setting")
+
+
+def channel_capture(profile):
+    from generic_capture import GenericCapture
+    from prove_sdk_constructor import SDK
+
+    # Physical startup also executes original code, even without an edit sweep.
+    if not SDK.is_file() or v.digest(SDK.read_bytes()) != v.SDK:
+        raise ValueError("use the pinned Channel Strip SDK (--sdk and --capture on physical inputs)")
+    cap = GenericCapture(profile, auto_start=False)
+    cap.start()
+    resume_eq(cap)
+    return cap
+
+
+class ChannelControls:
+    """Keep live mapper rehearsals and any rebuilt emulator on the same EQ startup."""
+
+    def _capture(self, values=None):
+        cap = self.__dict__.pop("_initial_capture", None) or channel_capture(self.profile)
+        if values is not None:
+            for index, (default, value) in enumerate(zip(cap.defaults_values, values, strict=True)):
+                if value != default:
+                    cap.set_control(index, value)
+        return cap
+
+
+class MonoChannel(ChannelControls, ProfiledCarrierProvider):
+    pass
+
+
+class StereoChannel(ChannelControls, StereoProfiledCarrierProvider):
+    pass
+
+
 def mapped(path, digest, entry, modules, index, *, key, startup_only=False):
     """Use only the original runtime descriptor, including the 2/2 DSP on mono."""
     stereo = key in grid_table.PRECISION_STEREO
@@ -103,12 +162,25 @@ def mapped(path, digest, entry, modules, index, *, key, startup_only=False):
             raise ValueError("wrong Delay Mod edition")
     data["_sha256"] = digest
     provider = StereoProfiledCarrierProvider if stereo else ProfiledCarrierProvider
+    if base == "pchannel":
+        # Derive the new carrier from the verified original event stream.
+        cap = channel_capture(profile)
+        source = data["startup"]
+        if (cap.defaults != {int(k, 0): w for k, w in source["shadow"].items()}
+                or v.encoded(cap.startup_events) != v.encoded(source["events"])):
+            raise ValueError("Precision Channel Strip source startup differs")
+        data["startup"] = dict(source, events=cap.events.copy(),
+                               shadow={hex(k): w for k, w in cap.shadow.items()})
+        provider = StereoChannel if stereo else MonoChannel
     if startup_only:
         from tools.build_input_1176 import StartupOnly
         if stereo:
             raise ValueError("physical rehearsal requires mono")
         provider = StartupOnly
-    return provider(path, index, data=data, module_store=modules)
+    result = provider(path, index, data=data, module_store=modules)
+    if base == "pchannel" and not startup_only:
+        result._initial_capture = cap
+    return result
 
 
 def learn(key, path, store, dsp, pair=None):

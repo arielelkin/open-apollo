@@ -45,7 +45,20 @@ def test_pinned_stage(monkeypatch):
     monkeypatch.setattr(khost, 'body', lambda src: profiles if src == 'ua_mkii_classic.h' else body(src))
     source += 'static u32 replies[][16] = ' + json.dumps(reads).replace('[', '{').replace(']', '}') + ';\n'
     live.swap.run(source + bx.PAIR_IO + r'''
-enum fault { OK, CANCEL, STOP, TIMEOUT, READ_STOP, READ_TIMEOUT, WRONG_VALUE, MIX_STOP, MIX_TIMEOUT };
+enum fault { OK, CANCEL, STOP, TIMEOUT, READ_STOP, READ_TIMEOUT, WRONG_VALUE, MIX_STOP, MIX_TIMEOUT, BAD_PAN };
+static void pan(u32 *data, u32 seq, bool wide)
+{
+    const u32 half=0x3f000000, offsets[]={1,9,22,23,24,25,26,633954};
+    const u32 open[]={ONE,half,0,half, ONE,0,0,ONE};
+    const u32 close[]={half,0,half,ONE, half,half,half,half};
+    for (unsigned j=0;j<16;j++) {
+        unsigned k=j%8;
+        data[4*j]=0x140004;
+        data[4*j+1]=0x21000000+offsets[k];
+        data[4*j+2]=0;
+        data[4*j+3]=k<2 || k>=6 ? seq+j/8 : (wide ? open : close)[4*(j/8)+k-2];
+    }
+}
 static void run(enum fault mode)
 {
     const bool desktop=true;
@@ -188,8 +201,10 @@ static void run(enum fault mode)
     assert(SEND(other)==-EBUSY);
     assert(edit_bx(&q,page,515)==-EPERM && read_bx(&q,33,94,replies[18],1)==-EPERM);
     assert(!read_bx(&q,0,1,width,2) && !read_bx(&q,6,1,width,2));
-    u32 edit[32], cut[]={0x140004,0x21000006,0,1};
+    u32 edit[32], cut[]={0x140004,0x21000006,0,1}, linked[64];
     for (u32 seq=37;seq<=49;seq+=3) {
+        pan(linked,seq,true);
+        assert(edit_bx(&q,linked,64)==-EPERM);
         const u32 matrix[]={1,9,10,11,12,13,26,633954};
         const u32 mix[]={1,9,18,20,19,21,26,633954};
         u32 dry=seq==43 ? ONE : seq==49 ? 0 : 0x3f6c0535;
@@ -235,7 +250,40 @@ static void run(enum fault mode)
             assert(!read_bx(&q,33,18,(u32[]){dry,wet,dry,wet},4));
         }
         assert(!read_bx(&q,33,26,&seq,1) && edit_bx(&q,cut,4)==-EPERM);
+        pan(linked,seq+3,true);
+        assert(edit_bx(&q,linked,64)==-EPERM);
         assert(!read_bx(&q,33,633954,&seq,1));
+    }
+    u32 advance=0, half=0x3f000000;
+    pan(linked,0x7f7fffff,true);
+    assert(!ua_classic_write(in->mkii_profile,linked,64,true,0x7f7fffff,&advance));
+    for (u32 seq=52;seq<=58;seq+=6) {
+        bool wide=seq==52;
+        u32 last=seq+1, same=wide ? ONE : half, cross=wide ? 0 : half;
+        u32 reply[]={same,cross,cross,same,last};
+        pan(linked,seq,!wide);
+        assert(edit_bx(&q,linked,64)==-EPERM);
+        pan(linked,seq,wide);
+        assert(!ua_classic_spring(linked,64,true,seq,&advance,false));
+        assert(!ua_classic_spring(linked,64,false,seq,&advance,true));
+        assert(!ua_classic_spring(linked,32,true,seq,&advance,true));
+        assert(read_bx(&q,33,22,reply,5)==-EPERM);
+        for (unsigned j=0;j<64;j++) {
+            linked[j]^=1;
+            assert(!ua_classic_write(in->mkii_profile,linked,64,true,seq,&advance));
+            linked[j]^=1;
+        }
+        assert(!edit_bx(&q,linked,64) && in->mkii_sequence==seq+6 && in->mkii_bx_pan_pending);
+        assert(edit_bx(&q,cut,4)==-EPERM && !read_bx(&q,33,9,&last,1));
+        if (mode==BAD_PAN) {
+            reply[1]^=1;
+            assert(read_bx(&q,33,22,reply,5)==-EPROTO);
+            assert(host.mkii_failed && !caps() && in->mkii_bx_pan_pending);
+            goto close;
+        }
+        assert(!read_bx(&q,33,22,reply,5) && edit_bx(&q,cut,4)==-EPERM);
+        assert(!read_bx(&q,33,633954,&last,1) && !in->mkii_bx_pan_pending);
+        assert(in->mkii_bx_wide==wide && !edit_bx(&q,cut,4));
     }
     assert(!edit_bx(&q,cut,4) && !destroy(&file_a,q.handle));
 close:
@@ -261,7 +309,7 @@ close:
 }
 int main(void)
 {
-    for (unsigned mode=OK;mode<=MIX_TIMEOUT;mode++) run(mode);
+    for (unsigned mode=OK;mode<=BAD_PAN;mode++) run(mode);
     return 0;
 }
 ''')
