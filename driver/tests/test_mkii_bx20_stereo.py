@@ -69,6 +69,7 @@ static int read_bx(struct ua_plugin_instance *q,u32 row,u32 word,const u32 *repl
     int ret=SEND(req);
     bx_reply=NULL;
     if (!ret) assert(!memcmp(out,reply,n*sizeof(u32)));
+    else for (unsigned i=0;i<n;i++) assert(!out[i]);
     return ret;
 }
 static int edit_bx(struct ua_plugin_instance *q,u32 *data,unsigned count)
@@ -86,7 +87,25 @@ static int edit_bx(struct ua_plugin_instance *q,u32 *data,unsigned count)
 
 def test_stereo_lifecycle(monkeypatch):
     assert 'MODULE_INFO(mkii_bx20st, "1");' in csrc.source('ua_core.c')
-    live.swap.run(stereo_source(monkeypatch) + PAIR_IO + r'''
+    driver = stereo_source(monkeypatch)
+    # The monitor tests check the hardware sample order. Stand in for the
+    # link gate here, changing its sample on a late DMA refusal.
+    driver = driver.replace('#define ua_mkii_link_failure(u,c) (insert_link ? NULL : "link")', r'''
+static unsigned link_checks;
+static bool reply_position_delayed;
+static const char *ua_mkii_link_failure(struct ua_device *u, struct ua_mkii_check *check)
+{
+    assert(u->lock.held);
+    link_checks++;
+    if (check) {
+        check->dsp1_sampled = true;
+        check->dsp1_status = dma_busy ? 0x9600 : reply_position_delayed ? 0x20000000 : 0x10000000;
+    }
+    return insert_link ? NULL : "link";
+}''')
+    monkeypatch.setattr(live.swap.service, 'READ_FAKE', live.swap.service.READ_FAKE.replace(
+        'deliver(d, r, e[2] + 2);', 'if (service_mode != 7) deliver(d, r, e[2] + 2);'))
+    live.swap.run(driver + PAIR_IO + r'''
 static void mix(u32 *data,u32 seq)
 {
     const u32 matrix[]={1,9,10,11,12,13,26,633954};
@@ -195,7 +214,8 @@ static void add_mono_peers(struct ua_plugin_instance *q,unsigned peer)
 }
 enum scenario { OK, ORPHAN, BAD_WIDTH, BAD_POST_WIDTH, BAD_MATRIX, BAD_MIX, STALE_MARKER,
                 SECOND_PAIR, PAIR_FIRST, CANCEL_STAGE, PARTIAL, LOST_PLACEMENT, RETIRE_STOP,
-                START_REFUSED_SOLO, START_EPOCH, START_REFUSED, START_UNPROVEN };
+                START_REFUSED_SOLO, READ_TIMEOUT, READ_TIMEOUT_SOLO, START_EPOCH,
+                START_REFUSED, START_UNPROVEN };
 static unsigned prefix;
 static void lose_epoch(void)
 {
@@ -209,9 +229,30 @@ static void lose_dma_check(void)
     dma_busy=true;
     on_tick=NULL;
 }
+static int fail_reply_position(int ring)
+{
+    assert(ring==2 || ring==3);
+    if (ring==2)
+        return 0;
+    assert(dev.dsp[1].cmd.hw_pos==target[2] && pos[3]!=target[3]);
+    if (!reply_position_delayed) {
+        /* Time passes during response POSITION, after command POSITION
+         * has already reported retirement in this same poll. */
+        jiffies+=UA_XACT_WAIT_MS;
+        reply_position_delayed=true;
+    }
+    return -EIO;
+}
+static void stall_reply_position(void)
+{
+    assert(!dev.lock.held && pos[2]!=target[2] && pos[3]!=target[3]);
+    pos_error=fail_reply_position;
+    on_tick=NULL;
+}
 static void run_pair(unsigned first,enum scenario fault)
 {
     const bool desktop=true;
+    const bool read_timeout=fault==READ_TIMEOUT || fault==READ_TIMEOUT_SOLO;
     char pins[321];
     struct snd_pcm_runtime runtime[2] = {};
     struct snd_pcm_substream play = {&dev, 0, runtime}, rec = {&dev, 1, runtime+1};
@@ -250,7 +291,7 @@ static void run_pair(unsigned first,enum scenario fault)
         ua_plugin_file_release(&file_a);
         goto close;
     }
-    if (fault==PAIR_FIRST || fault==CANCEL_STAGE || fault==START_REFUSED_SOLO)
+    if (fault==PAIR_FIRST || fault==CANCEL_STAGE || fault==START_REFUSED_SOLO || fault==READ_TIMEOUT_SOLO)
         goto stage;
     if (fault==OK) {
         bad=pair(first);
@@ -351,7 +392,9 @@ stage:
         assert(!read_bx(&q,1,4,(u32[]){0},1) && !read_bx(&q,6,4,(u32[]){4},1));
         assert(!read_bx(&q,0,1,width,2) && !read_bx(&q,6,1,width,2));
         assert(caps()==12 && SEND(early)==-EPERM && !in->started);
+        k_log_reset();
         assert(read_bx(&q,1,1,mono,2)==-EPROTO);
+        assert(K_HAS("render=2181 SERVICE read staged row=1 word=1 count=2 cmd_elapsed_ms=1 err="));
         goto failed;
     }
     assert(!read_bx(&q,0,1,width,2) && !read_bx(&q,1,1,width,2));
@@ -365,7 +408,9 @@ stage:
         unsigned before=nputs;
         if (prefix==9 || fault==START_REFUSED_SOLO) dma_busy=true;
         else fail_put_at=nputs+prefix;
+        k_log_reset();
         assert(SEND(start)==-EBUSY && nbells==sent && !in->started);
+        assert(!K_HAS("cmd_elapsed_ms="));
         if (dma_busy) assert(nputs==before+9);
         dma_busy=false;
         fail_put_at=~0u;
@@ -395,6 +440,10 @@ stage:
         consume_limit=consumed+progress;
         if (progress==9) on_tick=fault==START_EPOCH ? lose_epoch : lose_dma_check;
         assert(SEND(start)==(progress==9 ? -ESTALE : -ETIMEDOUT));
+        assert(K_HAS(first ? "render=2181 START synch=0x001b001a" : "render=2181 START synch=0x00190018"));
+        bool retired=progress==9 && fault!=START_EPOCH;
+        assert(K_HAS(retired ? "cmd_elapsed_ms=1 err=" : "cmd_elapsed_ms=-1 err="));
+        assert(K_HAS(retired ? "status completion=0x00009600" : "status before_publish=0x10000000"));
         if (fault==START_EPOCH) assert(K_HAS("phase=poll check=epoch"));
         else if (progress==9) assert(dma_busy && K_HAS("phase=retired check=dma_busy"));
         assert(!on_tick);
@@ -413,7 +462,38 @@ stage:
         assert(!ua_pool_read_usage(host.dsp[1].pools,after) && !memcmp(held,after,sizeof(held)));
         goto failed;
     }
-    assert(!SEND(start) && in->started);
+    k_log_reset();
+    assert(!SEND(start) && in->started && !K_HAS("cmd_elapsed_ms="));
+    if (read_timeout) {
+        /* First running directory read with or without the mono peers. */
+        const unsigned checks=link_checks, puts=nputs, replies=replies_made;
+        const unsigned resp=pos[3];
+        unsigned positions[ARRAY_SIZE(pos_reads)];
+        memcpy(positions,pos_reads,sizeof(positions));
+        sent=nbells;
+        service_mode=7;
+        on_tick=stall_reply_position;
+        assert(read_bx(&q,0,0,(u32[]){0x40000000,2,2},3)==-ETIMEDOUT);
+        assert(!on_tick && reply_position_delayed);
+        pos_error=NULL;
+        reply_position_delayed=false;
+        assert(K_HAS("render=2181 SERVICE read running row=0 word=0 count=3 cmd_elapsed_ms=1 err=-110"));
+        assert(K_HAS("status before_publish=0x10000000") && !K_HAS("status completion="));
+        assert(K_HAS("ended -110 after 1001 ms") && K_HAS("resp POSITION after publication ok=1 failed=1 first_err=-5"));
+        assert(link_checks==checks+1 && nputs==puts+2 && replies_made==replies);
+        assert(bells[sent&15]==3 && bells[(sent+1)&15]==2);
+        positions[2]+=3;
+        positions[3]+=4;
+        assert(!memcmp(positions,pos_reads,sizeof(positions)));
+        assert(nbells==sent+2 && pos[2]==target[2] && pos[3]!=target[3]);
+        assert(service_addr==in->lease[in->n_res].base && pos[3]==resp);
+        locked_reclaim();
+        assert(host.xact_count==1 && host.xact_bytes==4096 && !host.xact_waiting && host.dsp[1].quarantined);
+        reply_on(1,(u32[]){0x80010005,0,0x40000000,2,2},5);
+        locked_reclaim();
+        assert(!host.xact_count && !host.xact_bytes && host.dsp[1].quarantined && nbells==sent+2);
+        goto failed;
+    }
     if (fault==PAIR_FIRST) {
         assert(host.n_instances==1 && caps()==15);
     } else {
@@ -519,8 +599,10 @@ stage:
     }
     goto close;
 failed:
-    assert(host.mkii_failed && !caps() && !host.dsp[1].releases && host.n_instances==3);
-    assert(owned(&file_a,&a)->started && owned(&file_a,&b)->started && in->placed);
+    assert(host.mkii_failed && !caps() && !host.dsp[1].releases && in->placed);
+    assert(host.n_instances==(fault==READ_TIMEOUT_SOLO ? 1 : 3));
+    if (fault!=READ_TIMEOUT_SOLO)
+        assert(owned(&file_a,&a)->started && owned(&file_a,&b)->started);
     assert(destroy(&file_a,q.handle)==-EBUSY);
     ua_plugin_file_release(&file_a);
 close:
@@ -538,9 +620,9 @@ close:
         assert_no_routes(initial);
         check_strips(&q);
     }
-    if (fault==RETIRE_STOP || fault==START_UNPROVEN || fault==START_EPOCH) {
+    if (fault==RETIRE_STOP || fault==START_UNPROVEN || fault==START_EPOCH || read_timeout) {
         assert(host.dsp[1].quarantined && !host.dsp[1].releases);
-        assert(nbells==sent+1);
+        assert(nbells==sent+(read_timeout ? 2 : 1));
         mutex_lock(&dev.lock);
         assert(!ua_plugin_dsp_admitted(&dev,1));
         mutex_unlock(&dev.lock);

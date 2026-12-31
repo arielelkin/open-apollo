@@ -220,16 +220,16 @@ static const struct {
 	{ UA_REG_NOTIF_RATE_INFO, 0x201, "rate_ready" },
 	{ UA_REG_NOTIF_RATE_INFO, 0x201, "rate_info" },
 	{ UA_REG_FPGA_REV, 1, "fpga_rev" },
-#define DSP_READS(win, boot) \
-	{ win, 0, "dsp_fault" }, { win + 0x1a4, boot, "dsp_boot" }, \
+#define DSP_READS(win, status, boot) \
+	{ win, status, "dsp_fault" }, { win + 0x1a4, boot, "dsp_boot" }, \
 	{ win + 0x010, 0x4000, "dsp_geometry" }, { win + 0x014, 0xa9b9, "dsp_geometry" }, \
 	{ win + 0x018, 0x1fff, "dsp_geometry" }, { win + 0x01c, 0xff51b0, "dsp_geometry" }, \
 	{ win + 0x184, 0xe0000, "dsp_geometry" }, { win + 0x188, 0x92800, "dsp_geometry" }, \
 	{ win + 0x18c, 0xc5000, "dsp_geometry" }, { win + 0x190, 0x8008e50, "dsp_geometry" }, \
 	{ win + 0x194, 0x80, "dsp_geometry" }, { win + 0x198, 0x80, "dsp_geometry" }, \
 	{ win + 0x19c, 0x8000, "dsp_geometry" }
-	DSP_READS(0x800, 0x81c0b),
-	DSP_READS(0x1000, 0x8000b),
+	DSP_READS(0x800, 0, 0x81c0b),
+	DSP_READS(0x1000, 0x10000000, 0x8000b),
 #undef DSP_READS
 	{ UA_REG_AX_CONTROL, 15, "ax_unreadable" },
 	{ UA_REG_DMA_CTRL, 7, "dma_ctrl" },
@@ -1577,6 +1577,8 @@ static void desktop_relays(void)
  * original sample, including the two separate reads of RATE_INFO. */
 static void receipt_samples(void)
 {
+	bool saw_dsp1 = false;
+
 	for (unsigned int i = 0; i < ARRAY_SIZE(readiness); i++) {
 		struct ua_mkii_check check = { .dsp = -1 };
 		const char *reason;
@@ -1591,8 +1593,20 @@ static void receipt_samples(void)
 		assert(reason && !strcmp(reason, readiness[i].reason));
 		assert(check.sampled && check.reg == reg && check.value == fail_value);
 		assert(check.dsp == (reg >= 0x1000 ? 1 : reg >= 0x800 ? 0 : -1));
+		saw_dsp1 |= reg == 0x1000;
+		assert(check.dsp1_sampled == saw_dsp1);
+		if (saw_dsp1)
+			assert(check.dsp1_status == (reg == 0x1000 ? fail_value : 0x10000000));
 		assert(reads == fail_read && !writes && !sends);
 	}
+
+	struct ua_mkii_check check = { .dsp = -1 };
+	source_runtime(3);
+	mutex_lock(&unit.lock);
+	assert(!ua_mkii_monitor_failure(&unit, false, &check));
+	mutex_unlock(&unit.lock);
+	assert(!check.sampled && check.dsp1_sampled && check.dsp1_status == 0x10000000);
+	assert(reads == ARRAY_SIZE(readiness) && !writes && !sends);
 }
 
 static void source_readiness(void)

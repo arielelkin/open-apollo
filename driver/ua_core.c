@@ -5105,6 +5105,10 @@ static const char *ua_mkii_dsp_failure(struct ua_device *ua, struct ua_mkii_chec
 		if (!ua->dsp[i].cmd.live || !ua->dsp[i].resp.live)
 			return "dsp_rings";
 		value = ua_read(ua, win);
+		if (check && i == 1) {
+			check->dsp1_status = value;
+			check->dsp1_sampled = true;
+		}
 		if (value & UA_DSP_FAULT_MASK)
 			return ua_mkii_bad_reg(check, "dsp_fault", i, win, value);
 		value = ua_read(ua, win + UA_DSP_WIN_BOOT);

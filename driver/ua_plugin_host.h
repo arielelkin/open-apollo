@@ -34,14 +34,15 @@ struct ua_xact;
 
 #define UA_HOST_DSPS		8	/* UA_MAX_DSPS */
 
-/* Diagnostic only. Save the original failed sample under ua->lock, never
- * retry a check or sample registers again while reporting a stale receipt.
+/* Diagnostic only. Preserve the existing DSP 1 status sample and the first
+ * failed check under ua->lock. Never read a register again for reporting.
  */
 struct ua_mkii_check {
 	const char *reason;
 	int dsp;	/* -1 outside a DSP window */
 	u32 reg, value;
-	bool sampled;
+	u32 dsp1_status;
+	bool sampled, dsp1_sampled;
 };
 
 static inline const char *ua_mkii_bad_reg(struct ua_mkii_check *check, const char *why,
@@ -253,6 +254,7 @@ struct ua_xact {
 	/* publication */
 	struct ua_xact_ref ref[2];	/* [0] command ring, [1] response ring */
 	unsigned long published;	/* jiffies */
+	int cmd_elapsed_ms;		/* first observed live command drain, -1 if unseen */
 };
 
 /* No restart or lock transition is valid during a live desktop lease.

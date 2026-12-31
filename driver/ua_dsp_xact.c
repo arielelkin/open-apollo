@@ -361,6 +361,7 @@ int ua_xact_submit(struct ua_device *ua, struct ua_xact *x)
 		ua_mkii_release_running(ua, flags);
 	x->state = UA_XACT_PUBLISHED;
 	x->published = jiffies;
+	x->cmd_elapsed_ms = -1;
 	list_add_tail(&x->node, &h->xacts);
 	h->xact_count++;
 	h->xact_bytes += x->size;
@@ -409,9 +410,14 @@ static void ua_xact_settle(struct ua_device *ua, struct ua_xact *x)
 {
 	unsigned int i;
 
-	for (i = 0; i < 2; i++)
-		if (ua_xact_ref_done(ua, &x->ref[i]))
-			x->ref[i].ring = NULL;
+	for (i = 0; i < 2; i++) {
+		if (!x->ref[i].ring || !ua_xact_ref_done(ua, &x->ref[i]))
+			continue;
+		/* Record the first command observation before polling the response. */
+		if (!i && x->mkii_transport && !x->released)
+			x->cmd_elapsed_ms = jiffies_to_msecs(jiffies - x->published);
+		x->ref[i].ring = NULL;
+	}
 }
 
 /* The reply wait is over (retired, given up or released) */

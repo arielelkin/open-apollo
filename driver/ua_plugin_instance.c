@@ -1154,6 +1154,31 @@ static unsigned int ua_inst_cmd_copy(__le32 *d, const u32 *cmd,
 	return n;
 }
 
+/* Only failed, published Twin STARTs and pure SERVICE reads. The live
+ * gate clears its samples before each check, including at completion.
+ * A timeout therefore has only the sample taken before publication.
+ */
+static void ua_mkii_report_activation(struct ua_device *ua, const struct ua_plugin_inst *in,
+				      const struct ua_xact *x, int ret, bool running,
+				      unsigned int row, u32 word, unsigned int nr)
+{
+	if (x->state < UA_XACT_PUBLISHED)
+		return;
+	if (x->mkii_service_read)
+		dev_warn(&ua->pdev->dev,
+			 "plug-in host: DSP %u instance %u render=%u SERVICE read %s row=%u word=%u count=%u cmd_elapsed_ms=%d err=%d\n",
+			 in->dsp, in->handle, in->render_id, running ? "running" : "staged",
+			 row, word, nr, x->cmd_elapsed_ms, ret);
+	else
+		dev_warn(&ua->pdev->dev,
+			 "plug-in host: DSP %u instance %u render=%u START synch=0x%08x cmd_elapsed_ms=%d err=%d\n",
+			 in->dsp, in->handle, in->render_id, in->synch, x->cmd_elapsed_ms, ret);
+	if (x->check.dsp1_sampled)
+		dev_warn(&ua->pdev->dev, "plug-in host: DSP 1 status %s=0x%08x\n",
+			 x->state == UA_XACT_RETIRED ? "completion" : "before_publish",
+			 x->check.dsp1_status);
+}
+
 /*
  * UA_PLUGIN_CREATE_F_START: stop what runs on the input, send the
  * parameter WRITEs (UA's blocks, checked by ua_inst_check_cmds(), word 1
@@ -1219,6 +1244,8 @@ static int ua_inst_start(struct ua_device *ua, struct ua_plugin_inst *in, const 
 		if (h->mkii_live_insert && start)
 			in->started = true;
 	}
+	if (ret && h->mkii_live_insert && start)
+		ua_mkii_report_activation(ua, in, x, ret, false, 0, 0, 0);
 	ua_xact_done(ua, x);
 	mutex_unlock(&ua->lock);
 	return ret;
@@ -1962,7 +1989,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	const struct ua_mkii_classic *classic;
 	u32 advance = 0, bit = 0, expected = 0, *sequence = NULL;
 	bool raw_output = false, initializing = false;
-	bool resync = false, live, pultec;
+	bool resync = false, live, pultec, running;
 	u32 stops = 0, clock_changes = 0;
 	unsigned int dsp = 0;
 	u64 epoch = 0;
@@ -2158,6 +2185,8 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		ua_xact_inline(x, 0x000c0004,
 			       in->lease[in->n_res + row].base + word, nr, word);
 	}
+	/* Teardown can clear started while this request is in flight. */
+	running = in->started;
 	/* Keep PCM open excluded through publication, retries and completion. */
 	if (h->mkii_insert_id && nw)
 		h->mkii_writing = true;
@@ -2260,6 +2289,8 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			}
 		}
 	}
+	if (ret && x->mkii_service_read)
+		ua_mkii_report_activation(ua, in, x, ret, running, row, word, nr);
 	/* A pre-publication STOP leaves both rings untouched. */
 	if (h->mkii_insert_id && ret &&
 	    !(live && (ret == -EBUSY || h->mkii_live_insert) && x->state < UA_XACT_PUBLISHED)) {
