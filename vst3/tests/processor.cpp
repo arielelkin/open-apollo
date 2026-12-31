@@ -5,6 +5,7 @@
 #include "pluginterfaces/gui/iplugviewcontentscalesupport.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
 #include "pluginterfaces/vst/ivstprefetchablesupport.h"
+#include "pluginterfaces/vst/vstpresetkeys.h"
 #include "public.sdk/source/common/memorystream.h"
 #include "public.sdk/source/vst/hosting/module.h"
 #include "public.sdk/source/vst/hosting/hostclasses.h"
@@ -28,6 +29,21 @@ static void check(bool ok, int line = __builtin_LINE()) {
         std::abort();
     }
 }
+
+struct TaggedState final : MemoryStream, IStreamAttributes {
+    IPtr<IAttributeList> attributes = HostAttributeList::make();
+    explicit TaggedState(const TChar* type) {
+        check(attributes->setString(PresetAttributes::kStateType, type) == kResultOk);
+    }
+    tresult PLUGIN_API queryInterface(const TUID id, void** obj) override {
+        QUERY_INTERFACE(id, obj, IStreamAttributes::iid, IStreamAttributes)
+        return MemoryStream::queryInterface(id, obj);
+    }
+    uint32 PLUGIN_API addRef() override { return MemoryStream::addRef(); }
+    uint32 PLUGIN_API release() override { return MemoryStream::release(); }
+    IAttributeList* PLUGIN_API getAttributes() override { return attributes; }
+    tresult PLUGIN_API getFileName(String128) override { return kNotImplemented; }
+};
 
 // Pin the public IDs and stream order independently of the implementation.
 constexpr ParamID ids[] = {0, 1, 2, 3, 5, 6, 7, 8, 9};
@@ -436,6 +452,30 @@ int main(int argc, char** argv) {
     check(component->setState(&parked) == kResultOk && getVersion() == 0x20000002);
     check(parked.seek(0, IBStream::kIBSeekSet, nullptr) == kResultOk);
     check(controller->setComponentState(&parked) == kResultOk);
+    // A project preserves the allocation choice. A preset only swaps controls.
+    TaggedState project(u"Project"), preset(u"Default");
+    check(component->getState(&project) == kResultOk);
+    check(component->getState(&preset) == kResultOk);
+    auto versionOf = [](TaggedState& stream) {
+        check(stream.seek(0, IBStream::kIBSeekSet, nullptr) == kResultOk);
+        IBStreamer reader(&stream, kLittleEndian);
+        int32 v;
+        check(reader.readInt32(v));
+        return v;
+    };
+    check(versionOf(project) == 0x20000002 && versionOf(preset) == 2);
+    auto loadTagged = [&](TaggedState& stream, int32 expected) {
+        check(stream.seek(0, IBStream::kIBSeekSet, nullptr) == kResultOk);
+        check(component->setState(&stream) == kResultOk && getVersion() == expected);
+        check(stream.seek(0, IBStream::kIBSeekSet, nullptr) == kResultOk);
+        check(controller->setComponentState(&stream) == kResultOk);
+    };
+    loadTagged(preset, 0x20000002);
+    request("oa.resume");
+    check(project.attributes->setString(PresetAttributes::kStateType, u"TrackPreset") == kResultOk);
+    loadTagged(project, 2);
+    check(project.attributes->setString(PresetAttributes::kStateType, u"Project") == kResultOk);
+    loadTagged(project, 0x20000002);
     MemoryStream partial(saved.getData(), saved.getSize() - 1);
     check(component->setState(&partial) == kResultFalse && getVersion() == 0x20000002);
     owner.close();

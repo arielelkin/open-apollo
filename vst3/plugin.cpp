@@ -8,6 +8,7 @@
 #include "public.sdk/source/main/pluginfactory.h"
 #include "public.sdk/source/vst/vstaudioeffect.h"
 #include "public.sdk/source/vst/vsteditcontroller.h"
+#include "public.sdk/source/vst/vsthelpers.h"
 #include <cstring>
 
 namespace oa {
@@ -26,6 +27,12 @@ static const FUID controllerId(0x608F6773, 0x17E346A1, 0xACBC85EE, 0x504DDD89);
 // released insert carries this flag. No handles or grants enter the project.
 constexpr int32 releasedBit = 0x20000000;
 static_assert(!(version & releasedBit));
+// Hosts may omit state attributes on project recall. Honor our saved flag
+// in that case, but never let a tagged preset allocate or retire a lane.
+static bool savesOwnership(IBStream* stream) {
+    return Helpers::isProjectState(stream) != kResultFalse;
+}
+
 static bool readSettings(IBStream* stream, Settings& state, bool& released) {
     if (!stream)
         return false;
@@ -188,7 +195,8 @@ public:
         bool released;
         if (!readSettings(stream, state, released))
             return kResultFalse;
-        suspended = released;
+        if (savesOwnership(stream))
+            suspended = released;
         for (auto id : writable)
             setParamNormalized(id, state[id]);
         return kResultOk;
@@ -386,12 +394,13 @@ public:
         bool released;
         if (!readSettings(stream, state, released))
             return kResultFalse;
-        if (released)
+        const bool project = savesOwnership(stream);
+        if (project && released)
             request.store(Request::release);
         for (auto id : writable)
             settings[id].store(state[id], std::memory_order_relaxed);
         restore.store(true, std::memory_order_release);
-        if (!released && request.load() == Request::release)
+        if (project && !released && request.load() == Request::release)
             request.store(Request::resume);
         return kResultOk;
     }
@@ -399,7 +408,8 @@ public:
         if (!stream)
             return kResultFalse;
         IBStreamer writer(stream, kLittleEndian);
-        if (!writer.writeInt32(request.load() == Request::release ? version | releasedBit : version))
+        const bool released = request.load() == Request::release && savesOwnership(stream);
+        if (!writer.writeInt32(released ? version | releasedBit : version))
             return kResultFalse;
         for (auto id : writable)
             if (!writer.writeDouble(settings[id].load(std::memory_order_relaxed)))

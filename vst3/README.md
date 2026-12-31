@@ -196,6 +196,11 @@ in the print. Compare the two tracks one at a time.
    **Synced** on each one before listening. An unconfirmed release or
    stalled tail can keep the lane reserved.
 
+A host that identifies a VST3 preset can change the controls without
+taking or returning DSP capacity. Project snapshots remember the release
+choice. Hosts that omit the stream type also recall that choice when
+loading presets.
+
 This workflow needs the matching live broker and native editor. It has
 been exercised with software endpoints. Host recall, physical release
 and reloading during a real mixing session still need a Twin check.
