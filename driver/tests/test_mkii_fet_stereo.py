@@ -16,7 +16,7 @@ def paired_source(monkeypatch):
     # Keep synthetic link words above the editable 1176 control ranges.
     rows = [[1, 10, 0xffffffff, 0], [1, 30, 6, 0],
             *[[3, 2048, 0x01000000 + k, 2] for k in (14, 15, 6, 7)],
-            [1, 220, 8, 0], *[[1, 51, 0x06000000 + k, 0] for k in range(200, 209)]]
+            [1, 220, 8, 0], *[[1, 51, 0x06000000 + k, 0] for k in range(200, 213)]]
     code = driver + stereo.PAIR_IO + 'static struct ua_plugin_private test_rows[] = {' + ','.join(
         '{' + ','.join(map(str, r)) + '}' for r in rows) + '};\n'
     ln_rows = rows[:6] + [
@@ -27,7 +27,7 @@ def paired_source(monkeypatch):
     # Give the two 2120 test recipes distinct bodies under the same board ID.
     pins = {}
     for index, (rid, delay) in enumerate(((2070, 200), (2120, 145), (2120, 145), (2121, 200), (2204, 178),
-                                          (2054, 200), (2080, 200), (2153, 200))):
+                                          (2054, 200), (2080, 200), (2153, 200), (2190, 145))):
         cmd = [0x14000a, 0, 0xa4, 0x40000000, 2, 2, 0x22, 2, 0x83e, rid,
                0x140007, 0x01000000, 0xc, 0x40000000, 2, 2, 256,
                0x140004, 0x01000010, 0, delay,
@@ -36,9 +36,9 @@ def paired_source(monkeypatch):
             render_id=rid, scratch=[512, 288, 0], private_rows=ln_rows if rid == 2054 else rows, commands=cmd,
             resources=[live.module(64, 0xf00001, 0x02000000, 3), live.module(60, 0xf00002, 1, 2)])))
         code += live.strips.c_words(f"recipe{index}", cmd).replace("const ", "")
-    profiles, n = re.subn(r'(\.id = (2070|2120|2121|2204|2054|2080|2153), .*\.stereo = true,\s*\.pin = ")[0-9a-f]{64}',
+    profiles, n = re.subn(r'(\.id = (2070|2120|2121|2204|2054|2080|2153|2190), .*\.stereo = true,\s*\.pin = ")[0-9a-f]{64}',
                           lambda match: match[1] + pins[match[2]].pop(0), profiles)
-    assert n == 8
+    assert n == 9
     # Compare Envolution's locked envelope words to synthetic zeros.
     profiles = profiles.replace("c78d4628e9bc854028dd60de0a59dc119594d029d025bec58883c79aef36e8ce",
                                 hashlib.sha256(bytes(8 * 4)).hexdigest())
@@ -74,13 +74,15 @@ def paired_source(monkeypatch):
 
 
 def test_paired_inserts(monkeypatch):
-    for key in ("1176sest", "revast", "aest", "inflatorst", "envolutionst", "lnst", "neve88legst", "maagst"):
+    for key in ("1176sest", "revast", "aest", "inflatorst", "envolutionst", "lnst", "neve88legst", "maagst", "neve88st"):
         assert f'MODULE_INFO(mkii_{key}, "1");' in csrc.source("ua_core.c")
     live.swap.run(paired_source(monkeypatch) + r'''
 #define W(w,v) 0x140004, 0x06000000|(w), 0, v
 static u32 gain[]={W(54,1),W(55,1),W(52,3),W(12,14),W(13,1),W(14,1),W(15,0),W(17,14)};
 static u32 eq[]={W(14,130),0x14000b,0x0600002b,0,0,0,0,0,0,0,0,0,
                  0x14000b,0x06000033,0,0,0,0,0,0,0,0,0,W(75,130)};
+static u32 gate[]={0x140004,0x13000007,0,64,0x14000b,0x13000014,0,0,0,0,0,0,0,0,0,
+                   0x140004,0x1300001c,0,64};
 struct test_recipe {
     u32 *cmd, *edit;
     unsigned words, code, initial, next, fixed;
@@ -94,6 +96,7 @@ static const struct test_recipe recipes[]={
     {recipe5, ln_frame, ARRAY_SIZE(ln_frame), 49, 17, 20, 161},
     {recipe6, eq, ARRAY_SIZE(eq), 52, 130, 133, 7},
     {recipe7, maag, ARRAY_SIZE(maag), 54, 1, 1, 7},
+    {recipe8, gate, ARRAY_SIZE(gate), 53, 64, 67, 18},
 };
 static struct ua_plugin_instance request(const struct test_recipe *profile, unsigned first)
 {
@@ -215,6 +218,8 @@ static void run(const struct test_recipe *profile)
             assert(!read_bx(&q,6,14,width,1));
         } else if (data==gain || data==timing) {
             assert(!read_bx(&q,6,data==timing ? 133 : 17,width,1));
+        } else if (data==gate) {
+            assert(!read_bx(&q,19,7,width,1) && read_bx(&q,19,7,width,2)==-EPERM);
         } else if (data==maag) {
             const u32 zeros[13]={};
             assert(!read_bx(&q,13,25,zeros,13) && read_bx(&q,13,25,zeros,12)==-EPERM);
@@ -254,6 +259,8 @@ static void run(const struct test_recipe *profile)
 }
 int main(void)
 {
+    assert(ua_mkii_stereo_delay(0)==-1 && ua_mkii_stereo_delay(2048)==-1);
+    assert(ua_mkii_stereo_delay(0xffffffffu)==-1);
     for (unsigned i=0;i<ARRAY_SIZE(recipes);i++)
         run(&recipes[i]);
     return 0;

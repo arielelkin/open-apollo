@@ -68,8 +68,8 @@ class LiveSession : private DesktopBridge {
                 frame += quantum;
                 return;
             }
-            // Probe one side at a time with the effect dry. Each probe
-            // checks leakage onto its sibling as well as other returns.
+            // Probe one side at a time and check leakage onto its sibling
+            // and other returns. Only BX 20 has a dedicated dry probe mode.
             auto& detector = slots[lane + side].calibration;
             for (unsigned i = 0; i < quantum; ++i) {
                 const auto* sample = capture + i * INPUTS;

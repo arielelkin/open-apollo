@@ -158,7 +158,7 @@ LA-2 name. Each uses one DSP instance on Virtual 1/2 or 3/4. Peak Reduction
 and Gain act on both channels. The LA-2A variants also expose Comp/Limit.
 Gray, Silver and LA-2 have Emphasis.
 
-The **1176SE Legacy Stereo**, **1176 Rev A Stereo** and **1176AE Stereo**
+The **1176LN Legacy Stereo**, **1176SE Legacy Stereo**, **1176 Rev A Stereo** and **1176AE Stereo**
 inserts use a single instance per pair. Input, Output, Attack, Release
 and Ratio follow the corresponding mono edition's automation grid.
 Earlier mono projects keep their own class IDs. Stereo requires the optional
@@ -166,6 +166,15 @@ Earlier mono projects keep their own class IDs. Stereo requires the optional
 The owner checks both returns for matching latency before activation.
 Software tests cover routing, control messages and delayed bypass.
 Hardware operation and the stereo compression response remain unverified.
+
+### Stereo channel strips and EQ
+
+Both **Neve 88RS** editions, **Maag EQ4**, **Oxford Inflator** and
+**Oxford Envolution** have optional stereo versions. Their parameters
+and automation points match their mono versions. Choose the **Stereo**
+entry for a stereo track or bus. Click the Neve page button to move
+from EQ to filters and dynamics. Shift-click to go back. Both return channels need to pass calibration at the
+same latency. These stereo layouts have passed software checks only.
 
 ### Printing the mix
 

@@ -1209,6 +1209,11 @@ struct ua_plugin_private {
  * Rev A and AE stereo recipes with the same width checks. SE starts
  * at 14 and advances by 0/3/6 for timing/gain/ratio. Rev A and AE
  * start at 12 and advance by six for timing, three otherwise.
+ * mkii_lnst=1 adds stereo 1176LN Legacy. Read the control bank first.
+ * Start at 17 and advance by three after each confirmed edit.
+ * mkii_neve88legst=1 and mkii_neve88st=1 use the same width checks
+ * for 88RS Legacy and 88RS. Start at 130 and 64 respectively and
+ * advance by three. The latter requires a powered stereo startup.
  * mkii_inflatorst=1 and mkii_envolutionst=1 add the stereo Oxford
  * recipes. Both use the same width checks and republish the full
  * control bank per edit, starting at 2 and advancing by three.
