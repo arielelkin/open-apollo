@@ -84,14 +84,14 @@ pub unsafe extern "C" fn oa_legacy_hit(panel: *const LegacyPanel, x: i32, y: i32
 
 pub enum ClassicPanel {
     Neve(NevePanel),
-    Compressor(OpticalPanel),
+    Catalog(OpticalPanel),
 }
 
 impl ClassicPanel {
     fn size(&self) -> (u32, u32) {
         match self {
             Self::Neve(panel) => panel.size(),
-            Self::Compressor(panel) => panel.size(),
+            Self::Catalog(panel) => panel.size(),
         }
     }
 }
@@ -108,7 +108,7 @@ pub unsafe extern "C" fn oa_classic_create(key: *const c_char, width: *mut u32, 
         let panel = match key {
             "neve88" | "neve88st" => ClassicPanel::Neve(NevePanel::locate(false)?),
             "neve88legacy" | "neve88legst" => ClassicPanel::Neve(NevePanel::locate(true)?),
-            _ => ClassicPanel::Compressor(OpticalPanel::locate(key)?),
+            _ => ClassicPanel::Catalog(OpticalPanel::locate(key)?),
         };
         unsafe { (*width, *height) = panel.size() };
         Some(Box::into_raw(Box::new(panel)))
@@ -128,16 +128,25 @@ pub unsafe extern "C" fn oa_classic_destroy(panel: *mut ClassicPanel) {
 }
 
 /// # Safety
-/// Use an exclusive live handle and disjoint buffers for five input floats and capacity output bytes.
+/// Use a live handle and disjoint buffers for count input floats and capacity output bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn oa_classic_render(
+pub unsafe extern "C" fn oa_classic_render_values(
     panel: *const ClassicPanel,
     rgba: *mut u8,
     capacity: usize,
-    values: *const [f32; 5],
+    values: *const f32,
+    count: usize,
     active: i32,
 ) -> i32 {
-    let (Some(panel), Some(values)) = (unsafe { (panel.as_ref(), values.as_ref()) }) else { return 0 };
+    let Some(panel) = (unsafe { panel.as_ref() }) else { return 0 };
+    let needed = match panel {
+        ClassicPanel::Neve(_) => 5,
+        ClassicPanel::Catalog(face) => face.control_count(),
+    };
+    if values.is_null() || count < needed {
+        return 0;
+    }
+    let values = unsafe { std::slice::from_raw_parts(values, needed) };
     let (width, height) = panel.size();
     let bytes = (width * height * 16) as usize;
     if rgba.is_null() || capacity < bytes {
@@ -145,8 +154,8 @@ pub unsafe extern "C" fn oa_classic_render(
     }
     catch_unwind(AssertUnwindSafe(|| {
         let image = match panel {
-            ClassicPanel::Neve(face) => face.render(*values, active),
-            ClassicPanel::Compressor(face) => face.render(values, active),
+            ClassicPanel::Neve(face) => face.render(*values.first_chunk::<5>().unwrap(), active),
+            ClassicPanel::Catalog(face) => face.render(values, active),
         };
         if image.rgba.len() != bytes {
             return 0;
@@ -173,7 +182,7 @@ pub unsafe extern "C" fn oa_classic_hit(
     };
     let hit = match panel {
         ClassicPanel::Neve(face) => face.hit(x, y, values[4] >= 0.5),
-        ClassicPanel::Compressor(face) => face.hit(x, y, values[2] >= 0.5),
+        ClassicPanel::Catalog(face) => face.hit(x, y, values[2] >= 0.5),
     };
     let (index, step) = hit.unwrap_or((-1, -1.));
     *choice = step;
@@ -185,15 +194,18 @@ mod tests {
     use super::*;
     use plugin_ui::legacy::{DEFAULTS, SIZE};
 
+    unsafe fn draw_classic(panel: *const ClassicPanel, pixels: &mut [u8], values: &[f32], active: i32) -> i32 {
+        unsafe {
+            oa_classic_render_values(panel, pixels.as_mut_ptr(), pixels.len(), values.as_ptr(), values.len(), active)
+        }
+    }
+
     #[test]
     #[ignore = "requires both 88RS specs and their imported artwork"]
     fn installed_neve_host_round_trip() {
-        for (key, expected, eq_y) in [
-            (c"neve88", 700, 22.),
-            (c"neve88st", 700, 22.),
-            (c"neve88legacy", 545, 44.),
-            (c"neve88legst", 545, 44.),
-        ] {
+        for (key, expected, eq_y) in
+            [(c"neve88", 700, 22.), (c"neve88st", 700, 22.), (c"neve88legacy", 545, 44.), (c"neve88legst", 545, 44.)]
+        {
             let mut width = 0;
             let mut height = 0;
             let mut step = -1.;
@@ -203,8 +215,9 @@ mod tests {
                 assert_eq!((width, height), (820, expected));
                 let mut pixels = vec![0; 820 * height as usize * 16];
                 let mut values = [0.5, 0.5, 0.5, 0.5, 0.];
-                assert_eq!(oa_classic_render(panel, pixels.as_mut_ptr(), pixels.len() - 1, &values, -1), 0);
-                assert_eq!(oa_classic_render(panel, pixels.as_mut_ptr(), pixels.len(), &values, -1), 1);
+                let short = pixels.len() - 1;
+                assert_eq!(draw_classic(panel, &mut pixels[..short], &values, -1), 0);
+                assert_eq!(draw_classic(panel, &mut pixels, &values, -1), 1);
                 assert!(pixels.chunks_exact(4).all(|p| p[3] == 255));
                 assert_eq!(oa_classic_hit(panel, 254., 490., &values, &mut step), 0);
                 assert_eq!(step, -1.);
@@ -215,6 +228,37 @@ mod tests {
                 assert_eq!(step, 0.);
                 assert_eq!(oa_classic_hit(panel, 40., 100., &values, &mut step), -1);
                 oa_classic_destroy(panel);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires imported Maag, Helios and Pultec artwork"]
+    fn installed_equalizer_last_control_and_buffer_bounds() {
+        for (mono, stereo, count, x, y) in [
+            (c"maag", c"maagst", 8, 69.5, 105.),
+            (c"helios", c"heliosst", 6, 449., 54.5),
+            (c"eqp", c"eqpst", 3, 560.5, 72.5),
+            (c"pultecpro", c"pultecprost", 7, 768.5, 96.5),
+        ] {
+            for key in [mono, stereo] {
+                let (mut width, mut height) = (0, 0);
+                unsafe {
+                    let panel = oa_classic_create(key.as_ptr(), &mut width, &mut height);
+                    assert!(!panel.is_null(), "{key:?}");
+                    let mut pixels = vec![0; (width * height * 16) as usize];
+                    let mut values = [0.; 8];
+                    let mut step = 0.;
+                    assert_eq!(draw_classic(panel, &mut pixels, &values[..count - 1], -1), 0);
+                    assert_eq!(draw_classic(panel, &mut pixels, &values[..count], -1), 1);
+                    assert_eq!(oa_classic_hit(panel, x, y, values.first_chunk().unwrap(), &mut step), count as i32 - 1);
+                    assert_eq!(step, -1.);
+                    values[count - 1] = 1.;
+                    let before = pixels.clone();
+                    assert_eq!(draw_classic(panel, &mut pixels, &values[..count], -1), 1);
+                    assert!(pixels != before, "{key:?}");
+                    oa_classic_destroy(panel);
+                }
             }
         }
     }
@@ -241,8 +285,9 @@ mod tests {
                 assert_eq!((width, height), (950, 263));
                 let mut pixels = vec![0; (width * height * 16) as usize];
                 let mut values = [0.; 5];
-                assert_eq!(oa_classic_render(panel, pixels.as_mut_ptr(), pixels.len() - 1, &values, -1), 0);
-                assert_eq!(oa_classic_render(panel, pixels.as_mut_ptr(), pixels.len(), &values, -1), 1);
+                let short = pixels.len() - 1;
+                assert_eq!(draw_classic(panel, &mut pixels[..short], &values, -1), 0);
+                assert_eq!(draw_classic(panel, &mut pixels, &values, -1), 1);
                 assert!(pixels.chunks_exact(4).all(|p| p[3] == 255));
                 let mut step = 0.;
                 let la2 = key == c"la2" || key == c"la2st";
@@ -289,7 +334,7 @@ mod tests {
                 assert_eq!((width, height), (950, if legacy { 172 } else { 175 }));
                 let mut pixels = vec![0; (width * height * 16) as usize];
                 let values = [0.5; 5];
-                assert_eq!(oa_classic_render(panel, pixels.as_mut_ptr(), pixels.len(), &values, 4), 1);
+                assert_eq!(draw_classic(panel, &mut pixels, &values, 4), 1);
                 let mut step = 0.;
                 for (i, (x, y)) in [(136., 87.), (323., 87.), (475., 49.), (475., 125.)].into_iter().enumerate() {
                     assert_eq!(oa_classic_hit(panel, x, y, &values, &mut step), i as i32);

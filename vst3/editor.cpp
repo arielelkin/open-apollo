@@ -214,7 +214,14 @@ void footer(cairo_t* c, const Values& v, const Signal& signal, int current, bool
     button(c, {706, 94}, signal.bypassed ? "BYPASSED" : "BYPASS", signal.bypassed);
 }
 
+#if !defined(OA_CLASSIC) || defined(OA_CLASSIC_PANEL)
+// The legacy renderer expects five positions even for shorter banks.
+using PanelValues = std::array<float, std::max<size_t>(5, knobCount)>;
+#endif
+
 #ifdef OA_CLASSIC_PANEL
+// Neve supplies its own EQ readout strip. Other faces use our value row.
+constexpr bool stripPanel = std::string_view(OA_KEY).find("neve88") == 0;
 // Four physical buttons omit ALL on the SE and combined ratios on Rev A and AE.
 constexpr bool seRatios = knobCount == 5 && maxima[4] == 4;
 constexpr int lastRatio = seRatios ? 4 : 10;
@@ -233,20 +240,21 @@ static_assert(ratioArea(lastRatio).x + ratioArea(lastRatio).w < width);
 static_assert(ratioHit(49, 239) == 0 && ratioHit(409, 239) == lastRatio / 2 && ratioHit(769, 239) == lastRatio);
 static_assert(ratioHit(ratioArea(1).x - 1, 239) == noEdit && ratioHit(49, 255) == noEdit);
 
-void readouts(cairo_t* c, double scale, const std::array<float, 5>& values, int active) {
+void readouts(cairo_t* c, double scale, const PanelValues& values, int active, int height) {
     cairo_save(c);
     cairo_scale(c, scale, scale);
-    box(c, 0, 0, width, footerY, 0x20262b);
+    box(c, 0, 0, width, height, 0x20262b);
     cairo_select_font_face(c, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-    constexpr int y = ratioBank ? 178 : 247;
-    for (size_t i = 0; i < classicface::columns; ++i) {
-        const auto x = classicface::center(i);
-        classicface::caption(c, x, y, classicface::legend(knobs[i].label).c_str(), 12, gray);
+    const int y = ratioBank ? 178 : height - 33;
+    constexpr double pitch = (width - 40.) / knobCount;
+    for (size_t i = 0; i < knobCount; ++i) {
+        const auto x = 20 + (i + .5) * pitch;
+        classicface::caption(c, x, y, classicface::legend(knobs[i].label).c_str(), 12, gray, pitch - 8);
         char percent[16];
         std::snprintf(percent, sizeof(percent), "%.1f%%", knobPercent(i, values[i]));
         const int index = int(std::lround(values[i] * maxima[i]));
         const auto value = knobs[i].steps[0] ? classicface::legend(knobs[i].steps[index]) : std::string(percent);
-        classicface::caption(c, x, y + 20, value.c_str(), 15, int(i) == active ? amber : label);
+        classicface::caption(c, x, y + 20, value.c_str(), 15, int(i) == active ? amber : label, pitch - 8);
     }
     if constexpr (ratioBank) {
         const int current = int(std::lround(values[4] * maxima[4]));
@@ -318,9 +326,9 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
     }
 
 #if !defined(OA_CLASSIC) || defined(OA_CLASSIC_PANEL)
-    static std::array<float, 5> panelValues(const Values& v) {
-        std::array<float, 5> values{};
-        for (size_t i = 0; i < std::min(values.size(), size_t(knobCount)); ++i)
+    static PanelValues panelValues(const Values& v) {
+        PanelValues values{};
+        for (size_t i = 0; i < knobCount; ++i)
             values[i] = float(normalized(knobId(i), v[knobId(i)]));
         return values;
     }
@@ -331,10 +339,10 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         const auto capacity = pixels.size() * sizeof(uint32_t);
 #ifdef OA_CLASSIC_PANEL
         const int w = panelWidth * 2, h = panelHeight * 2, targetHeight = panelPixels();
-        if (!oa_classic_render(face.get(), rgba, capacity, knobs.data(), active))
+        if (!oa_classic_render_values(face.get(), rgba, capacity, knobs.data(), knobs.size(), active))
             return false;
-        if constexpr (classicface::pages == 1)
-            readouts(c, scale(), knobs, active);
+        if constexpr (!stripPanel)
+            readouts(c, scale(), knobs, active, faceHeight);
 #else
         const int w = rect.getWidth(), h = facePixels(), targetHeight = h;
         if (!oa_legacy_render_sized(face, rgba, capacity, w, h, knobs.data(), Signal(v).meter(v[reduction]), active))
@@ -395,8 +403,9 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         footer(c, v, signal, changing, art, missing, scale(), suspended, sendFailed);
 #ifdef OA_CLASSIC
 #ifdef OA_CLASSIC_PANEL
-        if (face && classicface::pages == 1)
+        if (face && (classicface::pages == 1 || (art && !stripPanel)))
             button(c, pageArea, "UA PANEL", art);
+        else
 #endif
         if constexpr (classicface::pages > 1) {
             char name[24];
@@ -455,7 +464,11 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
                     return noEdit;
                 const auto index = oa_classic_hit(face.get(), float(xPixel) * panelWidth / rect.getWidth(),
                     float(yPixel) * panelHeight / panelPixels(), panelValues(v).data(), &step);
-                return index < 0 || size_t(index) >= knobCount ? noEdit : int(knobId(index));
+                if (index < 0 || size_t(index) >= knobCount)
+                    return noEdit;
+                if (step < 0 && maxima[index] == 1)
+                    step = v[knobId(index)] < 0.5 ? 1.f : 0.f;
+                return int(knobId(index));
             }
             auto index = classicface::hit(px, py - (faceHeight - footerY) / 2, knobValues(v).data(), step, page);
 #elif defined(OA_CLASSIC)
@@ -495,11 +508,19 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         }
 #ifdef OA_CLASSIC
         if (id == artworkButton) {
-            constexpr auto count = classicface::pages;
-            if constexpr (count == 1)
-                art = !art;
-            else
-                page = (page + (e.state & XCB_MOD_MASK_SHIFT ? count - 1 : 1)) % count;
+            const bool backwards = e.state & XCB_MOD_MASK_SHIFT;
+            size_t extra = 0;
+#ifdef OA_CLASSIC_PANEL
+            // The compact Neve face already has all the controls of page 1.
+            // Full panels instead have one extra page before the built-in bank.
+            extra = face && !stripPanel;
+#endif
+            const auto count = classicface::pages + extra;
+            const auto current = extra && art ? 0 : page + extra;
+            const auto next = (current + (backwards ? count - 1 : 1)) % count;
+            if (extra)
+                art = !next;
+            page = next ? next - extra : 0;
             dirty = true;
             return;
         }
@@ -606,8 +627,10 @@ public:
         face.reset(oa_classic_create(OA_KEY, &panelWidth, &panelHeight));
         if (face) {
             art = true;
-            if constexpr (classicface::pages > 1)
+            if constexpr (stripPanel)
                 faceHeight = int(panelHeight);
+            else
+                faceHeight = std::max(footerY, int(std::lround(width * double(panelHeight) / panelWidth)) + 52);
             pixels.resize(panelWidth * panelHeight * 4);
         }
 #endif

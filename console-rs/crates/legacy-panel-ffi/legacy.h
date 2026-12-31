@@ -27,10 +27,11 @@ int oa_legacy_hit(void* panel, int x, int y, float* choice);
 // key is the NUL-terminated catalog key. Width and height are logical points.
 void* oa_classic_create(const char* key, uint32_t* width, uint32_t* height);
 void oa_classic_destroy(void* panel);
-// Render at 2x into width * height * 16 bytes of packed RGBA8. Both calls
-// take five normalized controls in catalog order, zero-padded if shorter.
-// Hit coordinates are logical points. Choice follows oa_legacy_hit.
-int oa_classic_render(void* panel, uint8_t* rgba, size_t capacity, const float* values, int active);
+// Render normalized catalog controls at 2x into width * height * 16 packed RGBA8 bytes.
+int oa_classic_render_values(void* panel, uint8_t* rgba, size_t capacity,
+                             const float* values, size_t count, int active);
+// Hit coordinates are logical points. Supply at least five values, padding short
+// banks with zeros. Choice follows oa_legacy_hit.
 int oa_classic_hit(void* panel, float x, float y, const float* values, float* choice);
 
 #ifdef __cplusplus
