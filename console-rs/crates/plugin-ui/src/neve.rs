@@ -1,6 +1,7 @@
-//! Preserve the five-control host face. An extended physical insert can
-//! separately render the full strip against its confirmed control bank.
-use crate::artwork::{assets, blit, fonts};
+//! VST3 and extended physical inserts share the full 88RS control bank.
+//! Keep the five-control face for owners reporting only EQ positions.
+use crate::artwork::{Sprite, SpriteCache, assets, blit, fonts};
+use crate::native_switch::NativeSwitch;
 use crate::params::clamp01;
 use crate::spec::ElementKind;
 use crate::{MockParams, ParamSource, PluginPanel, PluginSpecLibrary};
@@ -45,11 +46,123 @@ fn strip_spec(lib: &PluginSpecLibrary, legacy: bool) -> Option<Arc<crate::Plugin
     Some(spec)
 }
 
-/// The full insert draws live frames into the Console image cache. Avoid
-/// flattening or decoding a second copy of the five-control host image.
+fn placed(rect: Rect, face: Rect, size: (u32, u32)) -> Rect {
+    let (sx, sy) = (face.w / size.0 as f32, face.h / size.1 as f32);
+    Rect::new(face.x + rect.x * sx, face.y + rect.y * sy, rect.w * sx, rect.h * sy)
+}
+
+struct StripControl {
+    ordinal: u16,
+    rect: Rect,
+    toggle: bool,
+}
+
+// Names in the host are expanded for readability. Check the original name
+// as well as the ordinal before making any part of the strip interactive.
+fn imported_name(label: &str, legacy: bool) -> &str {
+    match label {
+        "EQ" => "EQ Enable",
+        "Gate" => "Gate Enable",
+        "Gate Hysteresis" => "G/E Hyst",
+        "Gate Threshold" => "G/E THR",
+        "Gate -40 dB" => "G/E -40dB",
+        "Gate Range" => "G/E RGE",
+        "Gate Fast" => "G/E FAST",
+        "Gate Release" => "G/E REL",
+        "Compressor" => "L/C Enable",
+        "Comp Gain" => "L/C Gain",
+        "Comp Hard" => "L/C HARD",
+        "Comp Threshold" => "L/C THR",
+        "Comp -20 dB" => "L/C -20dB",
+        "Comp Ratio" => "L/C RAT",
+        "Comp Fast" => "L/C FAST",
+        "Comp Release" => "L/C REL",
+        "HP Filter" if legacy => "LC Enable",
+        "HP Freq" if legacy => "LC Freq",
+        "LP Filter" if legacy => "HC Enable",
+        "LP Freq" if legacy => "HC Freq",
+        "HP Filter" => "HP Enable",
+        "LP Filter" => "LP Enable",
+        "EQ Sidechain" => "SC-EQ",
+        "EQ Pre-Dyn" => "PRE-DYN",
+        "LF High Q" => "LF HI-Q",
+        "HF High Q" => "HF Hi-Q",
+        _ => label,
+    }
+}
+
+fn strip_controls(panel: &PluginPanel, legacy: bool) -> Option<Vec<StripControl>> {
+    #[derive(serde::Deserialize, PartialEq)]
+    struct Bank {
+        title: String,
+        ordinals: Vec<u16>,
+        maxima: Vec<u32>,
+        labels: Vec<String>,
+    }
+    let catalog: serde_json::Value = serde_json::from_str(include_str!("../../../../vst3/classics.json")).ok()?;
+    let (mono, stereo) = if legacy { ("neve88legacy", "neve88legst") } else { ("neve88", "neve88st") };
+    let bank: Bank = serde_json::from_value(catalog[mono].clone()).ok()?;
+    let spec = &panel.spec;
+    let count = if legacy { 38 } else { 39 };
+    if bank != serde_json::from_value::<Bank>(catalog[stereo].clone()).ok()?
+        || bank.title != spec.effect_name
+        || [bank.ordinals.len(), bank.labels.len(), bank.maxima.len()] != [count; 3]
+    {
+        return None;
+    }
+    let mut controls = Vec::with_capacity(count);
+    let params = MockParams::from_spec(spec);
+    for (i, &ordinal) in bank.ordinals.iter().enumerate() {
+        let p = spec.parameter(ordinal)?;
+        if p.name != imported_name(&bank.labels[i], legacy)
+            || p.name == "Power"
+            || bank.ordinals[..i].contains(&ordinal)
+        {
+            return None;
+        }
+        let kind = match (bank.maxima[i], p.name.as_str()) {
+            (1, _) => ElementKind::Switch,
+            (32768, "Level") => ElementKind::Zone,
+            (32768, _) => ElementKind::Knob,
+            _ => return None,
+        };
+        let toggle = kind == ElementKind::Switch;
+        if toggle {
+            let steps = if p.name == "Phase" { ["Normal", "Inverted"] } else { ["Off", "On"] };
+            if panel.step_labels(ordinal, &params) != steps || panel.steps(ordinal, &params) != 2 {
+                return None;
+            }
+        }
+        // Alternate knob strips have identical geometry and complementary visibility.
+        let mut elements = spec.elements.iter().filter(|e| e.param == Some(ordinal));
+        let rect = elements.clone().next()?.rect();
+        if !(rect.x >= 0.
+            && rect.y >= 0.
+            && rect.w > 0.
+            && rect.h > 0.
+            && rect.max_x() <= spec.size.w
+            && rect.max_y() <= spec.size.h)
+            || elements.any(|e| {
+                e.kind != kind
+                    || e.rect() != rect
+                    || match kind {
+                        ElementKind::Zone => e.gesture.as_deref() != Some("drag"),
+                        _ => e.frame_count() < 2,
+                    }
+            })
+        {
+            return None;
+        }
+        controls.push(StripControl { ordinal, rect, toggle });
+    }
+    Some(controls)
+}
+
 pub struct NeveStripPanel {
     panel: PluginPanel,
     library: PluginSpecLibrary,
+    controls: Vec<StripControl>,
+    power: Option<NativeSwitch>,
 }
 
 impl NeveStripPanel {
@@ -57,34 +170,62 @@ impl NeveStripPanel {
         let library = PluginSpecLibrary::locate()?;
         let spec = strip_spec(&library, legacy)?;
         let panel = PluginPanel::new(spec, &library, "88rs");
-        Some(Self { panel, library })
+        let controls = strip_controls(&panel, legacy)?;
+        let power = NativeSwitch::load(&panel, &library, &assets(&library));
+        Some(Self { panel, library, controls, power })
     }
 
-    /// Draw only from a complete, locally installed specification. Map
-    /// visible controls to indices in the caller's allowlist and discard
-    /// every raw panel hit, including power and the modern preamp section.
-    pub fn build(&self, ui: &mut Ui, area: Rect, values: &[(u16, f64)]) -> Option<Vec<(Rect, usize)>> {
-        let mut params = MockParams::from_spec(&self.panel.spec);
-        for &(ordinal, value) in values {
-            self.panel.spec.parameter(ordinal)?;
-            params.set(ordinal, value);
-        }
-        self.library.attach(&ui.assets.images);
+    pub fn size(&self) -> (u32, u32) {
+        let (w, h) = self.panel.size();
+        (w as u32, h as u32)
+    }
+
+    fn face(&self, area: Rect) -> Rect {
         let (w, h) = self.panel.size();
         let scale = (area.w / w).min(area.h / h);
+        area.centered(w * scale, h * scale)
+    }
+
+    pub fn power_rect(&self, area: Rect) -> Option<Rect> {
+        Some(placed(self.power.as_ref()?.rect(), self.face(area), self.size()))
+    }
+
+    pub fn build(&self, ui: &mut Ui, area: Rect, values: &[(u16, f64)]) -> Option<Vec<(Rect, usize)>> {
+        self.build_power(ui, area, values, true)
+    }
+
+    /// Keep Console's native GPU images, discarding the vendor's raw actions.
+    pub fn build_power(
+        &self,
+        ui: &mut Ui,
+        area: Rect,
+        values: &[(u16, f64)],
+        powered: bool,
+    ) -> Option<Vec<(Rect, usize)>> {
+        let mut params = MockParams::from_spec(&self.panel.spec);
+        for &(ordinal, value) in values {
+            if !self.controls.iter().any(|c| c.ordinal == ordinal) {
+                return None;
+            }
+            params.set(ordinal, value);
+        }
+        if let Some(power) = &self.power {
+            power.set(&mut params, powered);
+        }
+        self.library.attach(&ui.assets.images);
         let start = ui.hits.len();
-        self.panel.build(ui, area.centered(w * scale, h * scale), &params);
+        self.panel.build(ui, self.face(area), &params);
         let mut regions = Vec::new();
         for hit in ui.hits.split_off(start) {
             let ordinal = match hit.id.control {
                 Control::PluginParam(k) => Some(k),
-                Control::PluginElement(i) => self
-                    .panel
-                    .spec
-                    .elements
-                    .get(i as usize)
-                    .filter(|e| e.kind == ElementKind::Switch)
-                    .and_then(|e| e.param),
+                Control::PluginElement(i) => {
+                    let Some(e) = self.panel.spec.elements.get(i as usize) else { continue };
+                    if self.power.as_ref().is_some_and(|power| power.owns(e.rect())) {
+                        continue;
+                    }
+                    e.param
+                }
                 _ => None,
             };
             if let Some(i) = values.iter().position(|&(k, _)| Some(k) == ordinal) {
@@ -99,6 +240,7 @@ impl NeveStripPanel {
 
 pub struct NevePanel {
     panel: PluginPanel,
+    power: Option<NativeSwitch>,
     bindings: [Binding; 5],
     base: Pixmap,
 }
@@ -148,6 +290,7 @@ impl NevePanel {
         }
         let panel = PluginPanel::new(spec, lib, "88rs");
         let params = MockParams::from_spec(&panel.spec);
+        let power = NativeSwitch::load(&panel, lib, &assets);
         if params.steps(ordinals[4]) != ["Off", "On"] {
             return None;
         }
@@ -165,7 +308,10 @@ impl NevePanel {
                 clip = rect;
             }
             let Draw::Image { key, mut dst, mut frame, .. } = cmd else { continue };
-            if key.starts_with("runtime:") || controls.iter().any(|b| b.rect == dst) {
+            if key.starts_with("runtime:")
+                || controls.iter().any(|b| b.rect == dst)
+                || power.as_ref().is_some_and(|p| p.owns(dst))
+            {
                 continue;
             }
             let sprite = assets.images.get(&key)?;
@@ -185,7 +331,7 @@ impl NevePanel {
         let mut shade = Paint::default();
         shade.set_color_rgba8(7, 14, 20, 116);
         base.fill_rect(tiny_skia::Rect::from_xywh(0., 0., bounds.w, bounds.h)?, &shade, scale, None);
-        Some(Self { panel, bindings: controls.try_into().ok()?, base })
+        Some(Self { panel, power, bindings: controls.try_into().ok()?, base })
     }
 
     /// Logical points. The raster uses two pixels per point.
@@ -209,17 +355,36 @@ impl NevePanel {
     }
 
     pub fn build(&self, ui: &mut Ui, face: Rect, target: &Arc<str>, values: [f32; 5], active: i32) {
+        self.build_power(ui, face, target, values, active, true);
+    }
+
+    pub fn power_rect(&self, face: Rect) -> Option<Rect> {
+        Some(placed(self.power.as_ref()?.rect(), face, self.size()))
+    }
+
+    pub fn build_power(
+        &self,
+        ui: &mut Ui,
+        face: Rect,
+        target: &Arc<str>,
+        values: [f32; 5],
+        active: i32,
+        powered: bool,
+    ) {
         let mut hash = DefaultHasher::new();
+        powered.hash(&mut hash);
         self.panel.spec.effect_name.hash(&mut hash);
         values.map(f32::to_bits).hash(&mut hash);
         active.hash(&mut hash);
         // Only one physical input editor is visible at a time.
-        if let Some(key) =
-            ui.assets.images.put_raster("panel/88rs/art", hash.finish(), || Some(self.render(values, active)))
+        if let Some(key) = ui
+            .assets
+            .images
+            .put_raster("panel/88rs/art", hash.finish(), || Some(self.render_power(values, active, powered)))
         {
             ui.image(&key, face, None, None, 1.);
         }
-        let scale = face.w / WIDTH as f32;
+
         for (r, k, step) in self.regions(values[4] >= 0.5) {
             let (control, kind) = match step {
                 Some(step) => (Control::PluginStep(k, step), HitKind::Tap),
@@ -228,15 +393,22 @@ impl NevePanel {
                     HitKind::Knob { value: values[k as usize].into(), span: 300., reset: Some(0.5) },
                 ),
             };
-            let hit = Rect::new(face.x + r.x * scale, face.y + r.y * scale, r.w * scale, r.h * scale);
+            let hit = placed(r, face, self.size());
             ui.hit(hit, ControlId { strip: target.clone(), control }, kind);
         }
     }
 
     pub fn render(&self, values: [f32; 5], active: i32) -> ImageData {
+        self.render_power(values, active, true)
+    }
+
+    fn render_power(&self, values: [f32; 5], active: i32, powered: bool) -> ImageData {
         let mut out = self.base.clone();
         let scale = Transform::from_scale(2., 2.);
         let mut params = MockParams::from_spec(&self.panel.spec);
+        if let Some(power) = &self.power {
+            power.draw(&mut out, powered, scale);
+        }
         let values = values.map(|v| clamp01(v as f64));
         let title = self.panel.spec.effect_name.trim_start_matches("UAD ");
         let mut layer = format!(
@@ -301,6 +473,122 @@ impl NevePanel {
         layer.push_str("</svg>");
         let tree = resvg::usvg::Tree::from_str(&layer, &fonts()).expect("internal vector drawing");
         resvg::render(&tree, scale, &mut out.as_mut());
+        ImageData { width: out.width(), height: out.height(), rgba: out.take() }
+    }
+}
+
+/// CPU presentation of the full strip. Keep the decoded filmstrips out of
+/// the Console instance, which already uses the shared GPU image cache.
+pub struct NeveHostPanel {
+    strip: NeveStripPanel,
+    base: Pixmap,
+    layers: Vec<(usize, Arc<ImageData>)>,
+    cache: SpriteCache,
+}
+
+impl NeveStripPanel {
+    pub fn locate_host(legacy: bool) -> Option<NeveHostPanel> {
+        let strip = Self::locate(legacy)?;
+        let panel = &strip.panel;
+        let spec = &panel.spec;
+        let assets = assets(&strip.library);
+        let image = |name: &str| assets.images.get(&strip.library.sprite_key(name)?);
+        let bg = image(spec.background.as_ref()?)?;
+        let (w, h) = strip.size();
+        if (bg.width, bg.height) != (2 * w, 2 * h) {
+            return None;
+        }
+        let mut base = Pixmap::new(bg.width, bg.height)?;
+        base.fill(Color::from_rgba8(25, 32, 38, 255));
+        let scale = Transform::from_scale(2., 2.);
+        blit(&mut base, &bg, Rect::new(0., 0., w as f32, h as f32), None, scale);
+        let defaults = MockParams::from_spec(spec);
+        let mut layers = Vec::new();
+        for (i, el) in spec.elements.iter().enumerate() {
+            if el.kind == ElementKind::Zone {
+                continue;
+            }
+            let r = el.rect();
+            let sprite = image(el.sprite.as_ref()?)?;
+            let height = (r.h * 2.) as u32;
+            let expected = height.checked_mul(el.frame_count())?;
+            // Two static input selector images are clipped to their first cell.
+            let clipped = el.kind == ElementKind::Image && el.visibility.is_none() && sprite.height > expected;
+            if sprite.width != (2. * r.w) as u32 || (!clipped && sprite.height != expected) {
+                return None;
+            }
+            let host = strip.controls.iter().any(|c| {
+                el.param == Some(c.ordinal) || el.visibility.as_ref().is_some_and(|v| v.params.contains(&c.ordinal))
+            });
+            if host || strip.power.as_ref().is_some_and(|p| p.owns(r)) {
+                layers.push((i, sprite));
+            } else if panel.opacity(el, &defaults) > 0. {
+                let (index, _) = panel.display_frame(i, &defaults);
+                blit(&mut base, &sprite, r, Some(Frame { index, height }), scale);
+            }
+        }
+        Some(NeveHostPanel { strip, base, layers, cache: SpriteCache::default() })
+    }
+}
+
+impl NeveHostPanel {
+    pub fn size(&self) -> (u32, u32) {
+        self.strip.size()
+    }
+
+    pub fn power_rect(&self, face: Rect) -> Option<Rect> {
+        self.strip.power_rect(face)
+    }
+
+    pub fn power_bounds(&self) -> Option<Rect> {
+        let (w, h) = self.size();
+        self.power_rect(Rect::new(0., 0., w as f32, h as f32))
+    }
+
+    pub fn control_count(&self) -> usize {
+        self.strip.controls.len()
+    }
+
+    pub fn hit_values(&self, x: f32, y: f32, values: &[f32]) -> Option<(i32, f32)> {
+        if values.len() != self.control_count() {
+            return None;
+        }
+        let (i, control) = self.strip.controls.iter().enumerate().find(|(_, c)| c.rect.contains(x, y))?;
+        let step = if !control.toggle {
+            -1.
+        } else if values[i] >= 0.5 {
+            0.
+        } else {
+            1.
+        };
+        Some((i as i32, step))
+    }
+
+    pub fn render_power(&self, values: &[f32], _active: i32, powered: bool) -> ImageData {
+        let panel = &self.strip.panel;
+        let mut params = MockParams::from_spec(&panel.spec);
+        for (control, &v) in self.strip.controls.iter().zip(values) {
+            params.set(control.ordinal, clamp01(v.into()));
+        }
+        if let Some(power) = &self.strip.power {
+            power.set(&mut params, powered);
+        }
+        // Visibility selects the alternate dynamics knobs and exactly one
+        // position of the modern Level fader. Preserve panel composition order.
+        let layers = self
+            .layers
+            .iter()
+            .filter_map(|(i, sprite)| {
+                let el = &panel.spec.elements[*i];
+                if panel.opacity(el, &params) <= 0. {
+                    return None;
+                }
+                let (index, n) = panel.display_frame(*i, &params);
+                let frame = Frame { index, height: sprite.height / n };
+                Some(Sprite::new(sprite.clone(), el.rect(), Some(frame)))
+            })
+            .collect();
+        let out = self.cache.render(&self.base, layers, Transform::from_scale(2., 2.));
         ImageData { width: out.width(), height: out.height(), rgba: out.take() }
     }
 }

@@ -3,6 +3,8 @@ use super::*;
 use engine_model::{InputEditor, InputEffect, InputPositions};
 mod catalog;
 mod neve;
+mod options;
+mod power;
 use plugin_ui::legacy::{LegacyEditor, SIZE};
 use plugin_ui::catalog_panel::CatalogPanel;
 use plugin_ui::{ParamSnapshot, ParamSource};
@@ -13,11 +15,13 @@ use std::time::{Duration, Instant};
 pub struct Overlay {
     pub pages: Pages,
     editor: Option<Editor>,
+    power: Option<power::Change>,
     last_poll: Option<Instant>,
     pub revision: u64,
 }
 
 struct Editor {
+    options: options::Options,
     input: usize,
     generation: u32,
     target: Arc<str>,
@@ -55,6 +59,7 @@ fn current(mixer: &EngineMixer, input: usize, generation: u32) -> Option<InputEd
 impl Overlay {
     pub fn build(&mut self, ui: &mut Ui, mixer: &EngineMixer, anchor: Option<&ControlId>, area: Rect) {
         let slot = anchor.and_then(|anchor| {
+            if let Some(preview) = self.preview(anchor) { return Some(preview); }
             let (i, g) = identity(anchor)?;
             if *anchor.strip != mixer.desktop()?.input_menu_id() {
                 return None;
@@ -73,19 +78,22 @@ impl Overlay {
             self.editor = Some(Editor::new(input, fx));
         }
         let editor = self.editor.as_mut().unwrap();
-        editor.draw(ui, area, fx);
-        // Runtime images keep the same key. Wake the renderer on pixel changes
-        // without including the overlay in the front panel's cached texture.
-        self.revision = ui
-            .list
-            .items
-            .iter()
-            .rev()
-            .find_map(|d| match d {
-                Draw::Image { key, .. } => Some(ui.assets.images.runtime_revision(key)),
-                _ => None,
-            })
-            .unwrap_or(0);
+        editor.options.bind_power(&ui.hits, input, fx);
+        let start = ui.list.len();
+        editor.draw_state(ui, area, fx, self.power.is_some());
+        if self.power.is_some() {
+            ui.hits.retain(|hit| matches!(hit.id.control, Control::Desktop(_)));
+        }
+        self.revision = Self::revision(ui, start);
+    }
+
+    fn revision(ui: &Ui, start: usize) -> u64 {
+        // All runtime rasters share a monotonic revision counter. A changed
+        // knob can precede many unchanged images, including static artwork.
+        ui.list.items[start..].iter().filter_map(|d| match d {
+            Draw::Image { key, .. } => Some(ui.assets.images.runtime_revision(key)),
+            _ => None,
+        }).max().unwrap_or(0)
     }
 
     pub fn turning(&self) -> bool {
@@ -125,6 +133,23 @@ impl Overlay {
         if e.target != action.id().strip || anchor.and_then(identity) != Some((e.input, e.generation)) {
             return true;
         }
+        if let Action::Tap(id) = action
+            && let Some(power) = e.options.power.as_ref()
+            && *id == options::power_id(&e.target, power)
+            && let Some(anchor) = anchor
+        {
+            model.pump();
+            self.power = power::Change::begin(model, e, power, anchor);
+            if self.power.is_some() {
+                model.apply(&Action::Tap(power.clone()));
+                e.options.open = false;
+                e.options.power = None;
+                e.enabled = false;
+                e.drag = None;
+            }
+            return true;
+        }
+        if e.option(action) || e.options.open { return true; }
         let Some(edit) = e.edit(action) else { return true };
         // Drain queued receipts before committing. A newer meter/volume revision
         // is harmless, but never rebase the gesture on a changed position.
@@ -155,6 +180,7 @@ impl Editor {
         };
         let target: Arc<str> = format!("physical-insert/{panel}/{input}/{}", fx.generation).into();
         Self {
+            options: Default::default(),
             input,
             generation: fx.generation,
             effect: fx.effect,
@@ -265,15 +291,39 @@ impl Editor {
         positions
     }
 
+    #[cfg(test)]
     fn draw(&mut self, ui: &mut Ui, area: Rect, fx: InputEditor) {
+        self.draw_state(ui, area, fx, false);
+    }
+
+    fn draw_state(&mut self, ui: &mut Ui, area: Rect, fx: InputEditor, switching: bool) {
         let positions = self.display_positions(fx, Instant::now());
         let needle = self.needle(fx, Instant::now());
         let extended = fx.effect.is_neve() && positions.len() > 5;
         let generic = matches!(fx.effect, InputEffect::Catalog(_));
-        let artwork = self.artwork.as_ref().and_then(|panel| catalog::artwork_size(panel, fx, area).map(|size| (panel, size)));
+        let native = !self.options.custom;
+        let art_only = native && !self.options.supplemental;
+        let strip = self.strip.as_ref().filter(|_| native);
+        let neve = self.neve.as_ref().filter(|_| native);
+        let art = self.artwork.as_ref().filter(|_| native);
+        let artwork = art.and_then(|panel| {
+            if art_only {
+                let (w, h) = panel.size();
+                let width = (area.w - 24.).clamp(0., w as f32);
+                let height = (area.h - 84.).clamp(0., h as f32 * width / w as f32);
+                Some((panel, (width, height)))
+            } else {
+                catalog::artwork_size(panel, fx, area).map(|size| (panel, size))
+            }
+        });
+        if !power::editable(fx) || self.submitted.is_some() {
+            self.options.power = None;
+        }
+        let options = self.available_art() || self.options.show_power;
+        self.options.open &= options;
         let (width, height) = if generic { catalog::size(positions.len(), area) }
-            else if extended { neve::STRIP_SIZE }
-            else { self.neve.as_ref().map_or(SIZE, |panel| panel.size()) };
+            else if extended { strip.filter(|_| art_only).map_or(neve::STRIP_SIZE, |p| p.size()) }
+            else { neve.map_or(SIZE, |panel| panel.size()) };
         // The channel strip has text rows which can use the full height of
         // a narrow window. Its optional artwork handles its own aspect ratio.
         let (w, h) = if let Some((_, size)) = artwork {
@@ -293,7 +343,7 @@ impl Editor {
         ui.fill(body, LINE);
         ui.fill(body.inset(1., 1., 1., 1.), CARD);
         ui.hit(body, action(&self.target, "input-body"), HitKind::Tap);
-        let header = Rect::new(face.x + 12., body.y, w - 55., 34.);
+        let header = Rect::new(face.x + 12., body.y, w - if options { 140. } else { 55. }, 34.);
         let input = match fx.slot {
             Some(pos) => format!("Input {}  ·  Slot {}", self.input + 1, pos + 1),
             None => format!("Input {}", self.input + 1),
@@ -308,7 +358,8 @@ impl Editor {
         let offset = if narrow { header.w * 0.47 } else if fx.slot.is_some() { 142. } else { 74. };
         fit_label(ui, Rect { w: offset, ..header }, &input, 15., TEXT, Align::Left);
         let (mode, tint) =
-            if fx.bypassed && fx.mode == "REC" && fx.slot.is_some() { ("Bypassed · Strip in REC", AMBER) }
+            if switching { ("Changing insert…", AMBER) }
+            else if fx.bypassed && fx.mode == "REC" && fx.slot.is_some() { ("Bypassed · Strip in REC", AMBER) }
             else if fx.bypassed { ("Bypassed · Record dry", AMBER) }
             else if fx.mode == "REC" { ("UAD REC · Print FX", RED) }
             else { ("UAD MON · Record dry", GREEN) };
@@ -317,28 +368,37 @@ impl Editor {
             fit_label(ui, header.inset(offset + 160., 0., 0., 0.), fx.effect.title(), 16., TEXT, Align::Right);
         }
         let chrome = ui.hits.len();
+        let power;
         if let Some((panel, params)) = &mut self.legacy {
             for (i, pos) in positions.iter().copied().enumerate() {
                 params.set(i as u16, pos as f64 / if i == 4 { 4. } else { 32768. });
             }
-            panel.build_with_needle(ui, face, params, true, needle);
+            panel.build_with_needle(ui, face, params, !fx.bypassed, needle);
+            power = panel.power_rect(face, !fx.bypassed);
         } else if generic {
-            catalog::draw(ui, face, &self.target, fx, positions, self.drag.map(|(i, _)| i), artwork.map(|(panel, _)| panel));
+            power = catalog::draw(ui, face, &self.target, fx, positions, self.drag.map(|(i, _)| i), artwork.map(|(panel, _)| panel), art_only);
         } else if extended {
-            neve::strip(ui, face, &self.target, fx, positions, self.drag.map(|(i, _)| i), self.strip.as_ref());
+            power = neve::strip(ui, face, &self.target, fx, positions, self.drag.map(|(i, _)| i), strip, art_only);
         } else {
-            neve::draw(ui, face, &self.target, fx, positions[..].try_into().unwrap(), self.drag.map(|(i, _)| i), self.neve.as_ref());
+            neve::draw(ui, face, &self.target, fx, positions[..].try_into().unwrap(), self.drag.map(|(i, _)| i), neve);
+            power = neve.and_then(|p| p.power_rect(face));
         }
         if fx.bypassed || fx.reason.is_some() {
             ui.hits.truncate(chrome);
             ui.fill(face, BASE.with_alpha(0.44));
         }
+        if let (Some(rect), Some(id)) = (power, &self.options.power) {
+            ui.hit(rect, options::power_id(&self.target, id), HitKind::Tap);
+        }
         let close = Rect::new(face.max_x() - 33., body.y + 3., 29., 27.);
         label(ui, close, "×", 21., TEXT, Align::Center);
-        ui.hit(close, action(&self.target, "input-dismiss"), HitKind::Tap);
-        let hint = if fx.bypassed {
-            "Bypassed · Resume on the input strip to edit"
-        } else if fx.pending || self.submitted.is_some() {
+
+        let hint = if switching {
+            "Waiting for confirmation…"
+        } else if fx.bypassed {
+            if self.options.power.is_some() { "Bypassed · Enable in Options or on the input strip" }
+            else { "Bypassed · Resume on the input strip to edit" }
+        } else if self.submitted.map_or(fx.pending, |(_, _, start)| start.elapsed() >= Duration::from_millis(250)) {
             "Waiting for confirmation…"
         } else {
             fx.reason
@@ -349,9 +409,11 @@ impl Editor {
             Rect::new(face.x + 10., face.max_y(), w - 20., 29.),
             hint,
             12.,
-            if fx.enabled() { DIM } else { AMBER },
+            if fx.reason.is_some() || fx.bypassed { AMBER } else { DIM },
             Align::Center,
         );
+        if options { self.draw_options(ui, close, face, fx); }
+        ui.hit(close, action(&self.target, "input-dismiss"), HitKind::Tap);
     }
 }
 
@@ -389,7 +451,7 @@ mod tests {
     use winit::keyboard::NamedKey;
 
     const AREA: Rect = Rect::new(0., 0., 960., 570.);
-    const FX: InputEditor<'static> = InputEditor {
+    pub(super) const FX: InputEditor<'static> = InputEditor {
         effect: InputEffect::Legacy1176,
         bypassed: false,
         generation: 17,
@@ -419,6 +481,131 @@ mod tests {
         assert_eq!(effect.count(), N);
         let positions = InputPositions::new(std::array::from_fn::<_, N, _>(|i| effect.default_position(i)));
         InputEditor { effect, positions, slot: Some(1), ..FX }
+    }
+
+    #[test]
+    fn only_a_changed_knob_gets_a_new_revision_even_before_other_images() {
+        let assets = assets();
+        let mut fx = bank::<5>("1176se");
+        let mut editor = Editor::new(0, fx);
+        editor.artwork = None;
+        let mut draw = |fx| {
+            let mut ui = Ui::new(&assets);
+            editor.draw(&mut ui, AREA, fx);
+            let images = ui.list.items.iter().filter_map(|draw| match draw {
+                Draw::Image { key, .. } => Some(assets.images.runtime_revision(key)),
+                _ => None,
+            }).collect::<Vec<_>>();
+            (Overlay::revision(&ui, 0), images)
+        };
+        let old = draw(fx);
+        assert!(old.1.len() > 1);
+        assert_eq!(draw(fx), old);
+        fx.positions[0] = if fx.positions[0] == 0 { 32768 } else { 0 };
+        let new = draw(fx);
+        assert!(new.0 > old.0);
+        assert_ne!(old.1[0], new.1[0]);
+        assert_eq!(old.1[1..], new.1[1..]);
+        assert_eq!(draw(InputEditor { pending: true, ..fx }), new);
+    }
+
+    #[test]
+    fn options_use_only_the_current_slots_power_hit_and_block_covered_knobs() {
+        let assets = assets();
+        let fx = bank::<5>("1176se");
+        let mut editor = Editor::new(0, fx);
+        editor.artwork = None;
+        let mut ui = Ui::new(&assets);
+        let id = action("desktop-17", "input-fx 0 1 bypass");
+        for hit in [action("desktop-17", "input-fx 0 0 bypass"), id.clone()] {
+            ui.hit(AREA, hit, HitKind::Tap);
+        }
+        editor.options.bind_power(&ui.hits, 0, fx);
+        assert_eq!(editor.options.power.as_ref(), Some(&id));
+        editor.draw(&mut ui, AREA, fx);
+        assert!(!super::super::tests::labels(&ui).contains(&"Bypass"));
+        let (x, y) = ui.hit_rect(&action(&editor.target, "options")).unwrap().center();
+        let open = Interaction::default().pointer_down(&ui.hits, x, y, false);
+        assert!(editor.option(&open[0]));
+        let mut menu = Ui::new(&assets);
+        editor.draw(&mut menu, AREA, fx);
+        assert!(menu.hits.iter().all(|h| matches!(h.id.control, Control::Desktop(_))));
+        let power = options::power_id(&editor.target, &id);
+        let (x, y) = menu.hit_rect(&power).unwrap().center();
+        assert_eq!(crate::input::wheel_actions(&menu.hits, x, y, 1., false, false), Some(vec![]));
+        let mut busy = Ui::new(&assets);
+        editor.draw(&mut busy, AREA, InputEditor { pending: true, ..fx });
+        assert!(busy.hit_rect(&power).is_none());
+        let mut overlay = Overlay { editor: Some(editor), ..Default::default() };
+        assert!(overlay.close_options());
+        assert!(!overlay.close_options());
+    }
+
+    #[test]
+    fn bypass_reason_allows_only_the_current_strips_resume_hit() {
+        let assets = assets();
+        let fx = InputEditor { bypassed: true, reason: Some("Bypassed"), slot: Some(1), ..FX };
+        let mut editor = Editor::new(0, fx);
+        let id = action("desktop-17", "input-fx 0 1 resume");
+        let hit = options::power_id(&editor.target, &id);
+        for allowed in [true, false] {
+            let mut ui = Ui::new(&assets);
+            ui.hit(AREA, action("desktop-17", "input-fx 0 0 resume"), HitKind::Tap);
+            if allowed { ui.hit(AREA, id.clone(), HitKind::Tap); }
+            editor.options.bind_power(&ui.hits, 0, fx);
+            editor.options.open = true;
+            editor.draw(&mut ui, AREA, fx);
+            assert_eq!(ui.hit_rect(&hit).is_some(), allowed);
+            assert!(!editor.enabled);
+            assert!(ui.hits.iter().all(|h| matches!(h.id.control, Control::Desktop(_))));
+        }
+        assert!(!power::editable(InputEditor { bypassed: false, ..fx }));
+        assert!(!power::editable(InputEditor { pending: true, ..fx }));
+        assert!(!power::editable(InputEditor { reason: Some("Read only"), ..fx }));
+    }
+
+    #[test]
+    fn pending_power_never_promises_a_dry_or_processed_recording() {
+        let assets = assets();
+        for bypassed in [false, true] {
+            let fx = InputEditor { mode: "REC", pending: true, bypassed, ..FX };
+            let mut editor = Editor::new(0, fx);
+            let mut ui = Ui::new(&assets);
+            editor.draw_state(&mut ui, AREA, fx, true);
+            let labels = super::super::tests::labels(&ui);
+            assert!(labels.contains(&"Changing insert…"));
+            assert!(labels.contains(&"Waiting for confirmation…"));
+            assert!(!labels.iter().any(|label| label.contains("Record dry") || label.contains("Print FX")));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires locally imported 1176 artwork"]
+    fn installed_1176_meter_off_and_gr_use_only_confirmed_strip_actions() {
+        let assets = assets();
+        let mut editor = Editor::new(0, FX);
+        assert!(editor.available_art());
+        let mut previous = None;
+        for (bypassed, command) in [(false, "bypass"), (true, "resume")] {
+            let fx = InputEditor { bypassed, reason: bypassed.then_some("Bypassed"), ..FX };
+            let mut ui = Ui::new(&assets);
+            let strip = action("desktop-17", &format!("input-fx 0 {command}"));
+            ui.hit(AREA, strip.clone(), HitKind::Tap);
+            editor.options.bind_power(&ui.hits, 0, fx);
+            editor.draw(&mut ui, AREA, fx);
+            let power = options::power_id(&editor.target, &strip);
+            let rect = ui.hit_rect(&power).unwrap();
+            assert_ne!(previous, Some(rect));
+            previous = Some(rect);
+            let (x, y) = rect.center();
+            assert_eq!(Interaction::default().pointer_down(&ui.hits, x, y, false), [Action::Tap(power.clone())]);
+            if bypassed {
+                assert!(ui.hits.iter().all(|h| matches!(h.id.control, Control::Desktop(_))));
+            }
+            let mut locked = Ui::new(&assets);
+            editor.draw(&mut locked, AREA, InputEditor { reason: Some("Read only"), ..fx });
+            assert!(locked.hit_rect(&power).is_none());
+        }
     }
 
     #[test]
@@ -459,11 +646,12 @@ mod tests {
         for mut fx in [bank::<16>("moog"), bank::<15>("moogse"), bank::<5>("ua610b"), bank::<16>("subsynth")] {
             let effect = fx.effect;
             let mut editor = Editor::new(1, fx);
+            editor.options.supplemental = true;
             assert!(editor.artwork.is_some(), "{effect:?}");
             for area in [AREA, Rect::new(42., 15., 480., 340.)] {
                 let mut ui = Ui::new(&assets);
                 editor.draw(&mut ui, area, fx);
-                let hits = &ui.hits[2..ui.hits.len() - 1];
+                let hits = &ui.hits[2..ui.hits.len() - 2];
                 let (regions, cells) = hits.split_at(hits.len() - effect.count());
                 assert!(!regions.is_empty(), "{effect:?}");
                 let mut seen = vec![false; cells.len()];
@@ -524,12 +712,27 @@ mod tests {
         assert!(!editor.can_meter);
         let InputEffect::Catalog(key) = effect else { unreachable!() };
         assert_eq!(&*editor.target, format!("physical-insert/{key}/1/17"));
+        let mut native = Ui::new(&assets);
+        editor.draw(&mut native, AREA, fx);
+        let labels = super::super::tests::labels(&native);
+        assert!(labels.contains(&"Options ▾") && !labels.contains(&"Show controls"));
+        assert!(!labels.contains(&effect.catalog()["labels"][0].as_str().unwrap()));
+        let mut keyboard = Keyboard::default();
+        keyboard.key(&native.hits, NamedKey::Tab, true);
+        keyboard.key(&native.hits, NamedKey::Tab, true);
+        assert!(editor.option(&keyboard.key(&native.hits, NamedKey::Enter, false)[0]));
+        let mut menu = Ui::new(&assets);
+        editor.draw(&mut menu, AREA, fx);
+        assert!(super::super::tests::labels(&menu).contains(&"Show controls"));
+        assert!(menu.hits.iter().all(|hit| matches!(hit.id.control, Control::Desktop(_))));
+        assert!(editor.option(&Action::Tap(action(&editor.target, "supplemental"))));
+        assert!(editor.options.supplemental && !editor.options.open);
         for area in [AREA, Rect::new(42., 15., 480., 340.), Rect::new(75., 58., 308., 245.)] {
             let mut ui = Ui::new(&assets);
             editor.draw(&mut ui, area, fx);
             let labels = super::super::tests::labels(&ui);
             assert!(labels.contains(&effect.title()) && labels.contains(&"Input 2  ·  Slot 2"));
-            let hits = &ui.hits[2..ui.hits.len() - 1];
+            let hits = &ui.hits[2..ui.hits.len() - 2];
             let (regions, cells) = hits.split_at(hits.len() - effect.count());
             let art = ui.list.items.iter().find_map(|draw| match draw {
                 Draw::Image { dst, .. } => Some(*dst),
@@ -558,6 +761,7 @@ mod tests {
                 assert_eq!(changes.len(), 1);
                 assert_eq!(changes[0].0, i);
             }
+            keyboard.key(&ui.hits, NamedKey::Tab, false);
             keyboard.key(&ui.hits, NamedKey::Tab, false);
             assert_eq!(keyboard.key(&ui.hits, NamedKey::Enter, false)[0].id(), &ui.hits.last().unwrap().id);
             if matches!(key, "reva" | "revast" | "ae" | "aest" | "1176se" | "1176sest") {
@@ -627,11 +831,11 @@ mod tests {
         }
         let mut short = Ui::new(&assets);
         editor.draw(&mut short, Rect::new(42., 15., 480., 172.), fx);
-        assert_eq!(short.hits.len(), effect.count() + 3);
+        assert_eq!(short.hits.len(), effect.count() + 4);
         fx.bypassed = true;
         let mut ui = Ui::new(&assets);
         editor.draw(&mut ui, AREA, fx);
-        assert_eq!(ui.hits.len(), 3);
+        assert_eq!(ui.hits.len(), 4);
     }
 
     #[test]
@@ -815,6 +1019,11 @@ mod tests {
             let fx = extended(effect);
             let mut editor = Editor::new(0, fx);
             assert!(editor.strip.is_some());
+            let mut native = Ui::new(&assets);
+            editor.draw(&mut native, AREA, fx);
+            assert!(!super::super::tests::labels(&native).contains(&"DYNAMICS"));
+            assert!(native.hits.len() >= effect.count() + 4);
+            editor.options.supplemental = true;
             for (area, min_text_size, min_row_height) in [
                 (AREA, 11., 23.),
                 (Rect::new(75., 58., 308., 245.), 6., 9.),
@@ -840,7 +1049,7 @@ mod tests {
                         rect.x
                     });
                     assert!(columns.windows(2).all(|pair| pair[0] < pair[1]));
-                    let hits = &ui.hits[2..ui.hits.len() - 1];
+                    let hits = &ui.hits[2..ui.hits.len() - 2];
                     let art_count = hits.len() - effect.count();
                     let mut mapped = vec![false; effect.count()];
                     let mut rows = vec![false; effect.count()];
@@ -890,7 +1099,7 @@ mod tests {
                     let missing: Vec<_> = (0..effect.count()).filter(|&k| !mapped[k] || !rows[k]).collect();
                     assert!(missing.is_empty(), "{effect:?} {area:?}: {missing:?}");
                     let mut keyboard = Keyboard::default();
-                    for _ in 0..=effect.count() {
+                    for _ in 0..=effect.count() + 1 {
                         keyboard.key(&ui.hits, NamedKey::Tab, false);
                     }
                     assert_eq!(keyboard.key(&ui.hits, NamedKey::Enter, false),
@@ -903,7 +1112,7 @@ mod tests {
                 let labels = super::super::tests::labels(&bypassed);
                 assert!(labels.contains(&"Bypassed · Strip in REC"));
                 assert!(!labels.contains(&"UAD REC · Print FX"));
-                assert_eq!(bypassed.hits.len(), 3);
+                assert_eq!(bypassed.hits.len(), 4);
             }
         }
     }
@@ -960,7 +1169,7 @@ mod tests {
     }
 
     #[test]
-    fn bypassed_or_read_only_panels_only_respond_to_dismissal() {
+    fn bypassed_or_read_only_panels_have_no_parameter_actions() {
         let assets = assets();
         for effect in [InputEffect::Legacy1176, InputEffect::Neve88, InputEffect::Neve88Legacy] {
             for fx in [InputEditor { effect, bypassed: true, ..FX },
@@ -968,8 +1177,8 @@ mod tests {
                 let mut editor = Editor::new(0, fx);
                 let mut ui = Ui::new(&assets);
                 editor.draw(&mut ui, AREA, fx);
-                assert_eq!(ui.hits.len(), 3);
-                assert!(dismiss(&ui.hits[0]) && dismiss(&ui.hits[2]));
+                assert_eq!(ui.hits.len(), 3 + usize::from(editor.available_art()));
+                assert!(dismiss(&ui.hits[0]) && dismiss(ui.hits.last().unwrap()));
                 assert!(ui.hits.iter().all(|hit| matches!(hit.id.control, Control::Desktop(_))));
             }
         }

@@ -17,6 +17,7 @@
 #include <cstring>
 #include <iterator>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -29,46 +30,61 @@ bool setDspSuspended(EditController*, bool);
 
 namespace {
 
-constexpr int width = 820, footerY = 280, footerHeight = 66;
-constexpr int zoomX = 174, zoomWidth = 52;
+constexpr int width = 820, compactHeight = 280, headerHeight = 24, menuHeight = 66;
 constexpr int firstFader = 242, faderSpacing = 122, faderWidth = 108;
 constexpr int noEdit = -1;
-constexpr int artworkButton = -2, zoomButton = -3, dspButton = -4;
+constexpr int artworkButton = -2, zoomButton = -3, dspButton = -4, optionsButton = -5, pageButton = -6;
 
-// Share the same geometry for painting and hit testing. Leave the old
-// page button's center inert so a familiar click cannot release the DSP.
+// The menu overlays the face. Its rectangles use coordinates relative to
+// the bottom of the header, so closing it never asks the host for a resize.
 struct Button {
-    int x, w, top = 296, bottom = 330;
+    int x, w, top = 16, bottom = 50;
     constexpr bool contains(int px, int py) const {
         return px >= x && px < x + w && py >= top && py < bottom;
     }
 };
-constexpr Button pageArea{608, 90, 287, 310}, dspArea{608, 90, 316, 339};
-static_assert(firstFader + 2 * faderSpacing + faderWidth + 4 < dspArea.x &&
-              dspArea.x + dspArea.w < 706 && pageArea.bottom < dspArea.top);
-constexpr int footerHit(int px, int py, bool hasPanel = false) {
-    if (dspArea.contains(px, py))
-        return dspButton;
-    if ((!classCode || knobCount > 5 || hasPanel) && pageArea.contains(px, py))
-        return artworkButton;
-    if (py < 292 || py > 333)
-        return noEdit;
-    if (px >= zoomX && px < zoomX + zoomWidth)
-        return zoomButton;
-    if (px >= 706 && px < 800)
-        return bypass;
-    for (int i = 0; i < 3; ++i) {
-        int dx = px - firstFader - i * faderSpacing;
-        if (dx >= -4 && dx <= faderWidth + 4)
-            return int(sendTrim) + i;
+constexpr Button zoomArea{174, 52, 7, 30}, pageArea{174, 52, 36, 59};
+
+struct Layout {
+    int w = width;
+    constexpr int faderY() const { return w < width ? menuHeight : 0; }
+    constexpr int height() const { return menuHeight + faderY(); }
+    constexpr int faderX(int i) const {
+        return (w < width ? (w - 2 * faderSpacing - faderWidth) / 2 : firstFader) + i * faderSpacing;
     }
-    return noEdit;
-}
-static_assert(footerHit(653, 300, true) == artworkButton);
-static_assert(footerHit(653, 327) == dspButton && footerHit(653, 313) == noEdit);
-static_assert(footerHit(653, 300) == ((!classCode || knobCount > 5) ? artworkButton : noEdit));
-static_assert(footerHit(598, 321) == mix && footerHit(753, 321) == bypass &&
-              footerHit(200, 313) == zoomButton);
+    constexpr Button options() const { return {w - 110, 94, 1, 23}; }
+    constexpr Button art() const { return {w - 212, 90, 7, 30}; }
+    constexpr Button dsp() const { return {w - 212, 90, 36, 59}; }
+    constexpr Button bypassButton() const { return {w - 114, 94}; }
+
+    constexpr int menuHit(int px, int py, bool hasPanel) const {
+        if (dsp().contains(px, py))
+            return dspButton;
+        if (hasPanel && art().contains(px, py))
+            return artworkButton;
+        if (knobCount > 5 && pageArea.contains(px, py))
+            return pageButton;
+        if (zoomArea.contains(px, py))
+            return zoomButton;
+        if (bypassButton().contains(px, py))
+            return bypass;
+        if (py < faderY() + 12 || py > faderY() + 53)
+            return noEdit;
+        for (int i = 0; i < 3; ++i) {
+            int dx = px - faderX(i);
+            if (dx >= -4 && dx <= faderWidth + 4)
+                return int(sendTrim) + i;
+        }
+        return noEdit;
+    }
+};
+static_assert(Layout{}.menuHit(653, 20, true) == artworkButton && Layout{}.menuHit(653, 20, false) == noEdit);
+static_assert(Layout{}.menuHit(653, 47, true) == dspButton && Layout{}.menuHit(653, 33, true) == noEdit);
+static_assert(Layout{}.menuHit(200, 47, true) == (knobCount > 5 ? pageButton : noEdit));
+static_assert(Layout{}.menuHit(598, 41, true) == mix && Layout{}.menuHit(753, 41, true) == bypass &&
+              Layout{}.menuHit(200, 19, true) == zoomButton);
+static_assert(Layout{450}.menuHit(280, 47, true) == dspButton && Layout{451}.menuHit(380, 106, true) == mix);
+static_assert(Layout{450}.menuHit(380, 41, true) == bypass && Layout{451}.menuHit(280, 20, true) == artworkButton);
 
 constexpr unsigned amber = 0xffc46e, label = 0xe9e9e3, gray = 0xa9b3b8;
 
@@ -139,8 +155,9 @@ struct Signal {
     }
 };
 
-void footer(cairo_t* c, const Values& v, const Signal& signal, int current, bool art, bool missing,
-            double scale, bool suspended, bool sendFailed) {
+void menu(cairo_t* c, Layout layout, const Values& v, int current, bool art, bool missing,
+          bool hasPanel, size_t page, double scale, bool suspended, bool sendFailed) {
+    const Signal signal(v);
     constexpr const char* states[] = {"Disconnected", "Awaiting return", "DSP connected",
         "Interrupted", "Real time only", "Use 48 kHz", "Simulation", "Block too large", "Preset too late",
         "Loading DSP", "DSP busy", "DSP denied", "DSP fault", "Applying preset",
@@ -148,14 +165,14 @@ void footer(cairo_t* c, const Values& v, const Signal& signal, int current, bool
     static_assert(std::size(states) == count);
     constexpr const char* sync[controlStateCount] = {"", "Fixed preset", "Applying", "Synced"};
     const auto state = signal.state;
-    box(c, 0, footerY, width, footerHeight, 0x11161a);
+    box(c, 0, 0, layout.w, layout.height(), 0x11161a);
     cairo_select_font_face(c, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
     const bool fault = state == interrupted || state == presetMiss || state == oversized ||
                        state == deniedDSP || state == faultDSP;
     color(c, fault ? 0xff8278 : signal.dry || state == disconnected ? gray : state == live ? 0x83dbc0 : amber);
-    cairo_arc(c, 25, 305, 4., 0, 6.29);
+    cairo_arc(c, 25, 25, 4., 0, 6.29);
     cairo_fill(c);
-    text(c, 37, 310, states[state], label, 13);
+    text(c, 37, 30, states[state], label, 13);
     const char* detail;
     char path[48];
     // The preference changes before the processor can drain its return.
@@ -181,37 +198,45 @@ void footer(cairo_t* c, const Values& v, const Signal& signal, int current, bool
         detail = "Buffering";
     else
         detail = v[mix] == 1. ? "Bypass for dry audio" : "Wet unavailable";
-    text(c, 37, 328, detail, gray, 11);
+    text(c, 37, 48, detail, gray, 11);
+    cairo_save(c);
+    cairo_translate(c, 0, layout.faderY());
     constexpr const char* titles[] = {"SEND", "RETURN", "WET MIX"};
     for (int i = 0; i < 3; ++i) {
         auto id = sendTrim + i;
         double level = v[id];
-        int x = firstFader + i * faderSpacing;
+        int x = layout.faderX(i);
         char value[32];
         if (id == mix)
             std::snprintf(value, sizeof(value), "%.0f%%", level * 100.);
         else
             std::snprintf(value, sizeof(value), "%+.1f dB", 48 * level - (i == 0 ? 48 : 36));
-        text(c, x, 308, titles[i], gray, 11);
+        text(c, x, 28, titles[i], gray, 11);
         cairo_text_extents_t ext{};
         cairo_text_extents(c, value, &ext);
-        text(c, x + faderWidth - ext.x_advance, 308, value, label, 11);
+        text(c, x + faderWidth - ext.x_advance, 28, value, label, 11);
         const int offset = int(std::lround(level * faderWidth));
         const auto fill = int(id) == current ? label : signal.bypassed ? gray : amber;
-        box(c, x, 319, faderWidth, 4, 0x3c474d);
-        box(c, x, 319, offset, 4, fill);
+        box(c, x, 39, faderWidth, 4, 0x3c474d);
+        box(c, x, 39, offset, 4, fill);
         if (id == returnTrim) // Unity is inside this trim's range.
-            box(c, x + int(defaults[id] * faderWidth), 316, 1, 10, gray);
-        box(c, x + offset - 4, 313, 8, 16, 0x080c10);
-        box(c, x + offset - 3, 314, 6, 14, label);
+            box(c, x + int(defaults[id] * faderWidth), 36, 1, 10, gray);
+        box(c, x + offset - 4, 33, 8, 16, 0x080c10);
+        box(c, x + offset - 3, 34, 6, 14, label);
     }
+    cairo_restore(c);
     char zoom[12];
     std::snprintf(zoom, sizeof(zoom), "%.0f%%", scale * 100.);
-    button(c, {zoomX, zoomWidth}, zoom, false);
-    if constexpr (!classCode)
-        button(c, pageArea, missing ? "NO ART" : "UA PANEL", art);
-    button(c, dspArea, suspended ? "Resume DSP" : "Release DSP", suspended && state == parkedDSP);
-    button(c, {706, 94}, signal.bypassed ? "BYPASSED" : "BYPASS", signal.bypassed);
+    button(c, zoomArea, zoom, false);
+    if (hasPanel)
+        button(c, layout.art(), missing ? "NO ART" : "UA PANEL", art);
+    if constexpr (knobCount > 5) {
+        char name[24];
+        std::snprintf(name, sizeof(name), "%u/%u  ›", unsigned(page + 1), unsigned((knobCount + 4) / 5));
+        button(c, pageArea, art ? "Pages" : name, false);
+    }
+    button(c, layout.dsp(), suspended ? "Resume DSP" : "Release DSP", suspended && state == parkedDSP);
+    button(c, layout.bypassButton(), signal.bypassed ? "BYPASSED" : "BYPASS", signal.bypassed);
 }
 
 #if !defined(OA_CLASSIC) || defined(OA_CLASSIC_PANEL)
@@ -220,15 +245,16 @@ using PanelValues = std::array<float, std::max<size_t>(5, knobCount)>;
 #endif
 
 #ifdef OA_CLASSIC_PANEL
-// Neve supplies its own EQ readout strip. Other faces use our value row.
-constexpr bool stripPanel = std::string_view(OA_KEY).find("neve88") == 0;
+// The full-height 88RS artwork already includes the complete control bank.
+constexpr bool nativeStrip = std::string_view(OA_KEY).find("neve88") == 0;
 // Four physical buttons omit ALL on the SE and combined ratios on Rev A and AE.
 constexpr bool seRatios = knobCount == 5 && maxima[4] == 4;
 constexpr int lastRatio = seRatios ? 4 : 10;
 constexpr bool ratioBank = knobCount == 5 && maxima[4] == lastRatio;
+constexpr int ratioHeight = ratioBank ? 44 : 0;
 constexpr Button ratioArea(int i) {
     constexpr int stride = seRatios ? 158 : 72;
-    return {15 + stride * i, stride - 3, 222, 255};
+    return {15 + stride * i, stride - 3, 6, 39};
 }
 constexpr int ratioHit(int px, int py) {
     for (int i = 0; i <= lastRatio; ++i)
@@ -237,8 +263,8 @@ constexpr int ratioHit(int px, int py) {
     return noEdit;
 }
 static_assert(ratioArea(lastRatio).x + ratioArea(lastRatio).w < width);
-static_assert(ratioHit(49, 239) == 0 && ratioHit(409, 239) == lastRatio / 2 && ratioHit(769, 239) == lastRatio);
-static_assert(ratioHit(ratioArea(1).x - 1, 239) == noEdit && ratioHit(49, 255) == noEdit);
+static_assert(ratioHit(49, 22) == 0 && ratioHit(409, 22) == lastRatio / 2 && ratioHit(769, 22) == lastRatio);
+static_assert(ratioHit(ratioArea(1).x - 1, 22) == noEdit && ratioHit(49, 39) == noEdit);
 
 // Fit portrait preamps into the same usable height as a full channel strip.
 // Draw and hit-test the exact same pixel rectangle even at fractional host zoom.
@@ -253,74 +279,120 @@ PanelFit fitPanel(int available, int w, int h) {
     return {(available - pixels) / 2, pixels, int(std::lround(h * scale))};
 }
 
-constexpr size_t readoutRows = knobCount > 10 ? 2 : 1;
-constexpr int readoutHeight = int(readoutRows) * 52;
-
-void readouts(cairo_t* c, double scale, const PanelValues& values, int active, int height) {
-    cairo_save(c);
-    cairo_scale(c, scale, scale);
-    box(c, 0, 0, width, height, 0x20262b);
-    cairo_select_font_face(c, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-    constexpr size_t columns = (knobCount + readoutRows - 1) / readoutRows;
-    for (size_t i = 0; i < knobCount; ++i) {
-        const auto row = i / columns;
-        const double pitch = (width - 40.) / std::min(columns, knobCount - row * columns);
-        const auto x = 20 + (i % columns + .5) * pitch;
-        const int y = ratioBank ? 178 : height - readoutHeight + int(row) * 52 + 19;
-        classicface::caption(c, x, y, classicface::legend(knobs[i].label).c_str(), 12, gray, pitch - 8);
-        char percent[16];
-        std::snprintf(percent, sizeof(percent), "%.1f%%", knobPercent(i, values[i]));
-        const int index = int(std::lround(values[i] * maxima[i]));
-        const auto value = knobs[i].steps[0] ? classicface::legend(knobs[i].steps[index]) : std::string(percent);
-        classicface::caption(c, x, y + 20, value.c_str(), 15, int(i) == active ? amber : label, pitch - 8);
-    }
-    if constexpr (ratioBank) {
-        const int current = int(std::lround(values[4] * maxima[4]));
-        for (int i = 0; i <= lastRatio; ++i)
-            button(c, ratioArea(i), classicface::legend(knobs[4].steps[i]).c_str(), i == current);
-    }
-    cairo_restore(c);
-}
 #endif
+
+// Build the frame on an X pixmap. One clipped CopyArea publishes all changed
+// rectangles together, even when Cairo splits a large image into many requests.
+class Damage {
+    std::unique_ptr<cairo_region_t, decltype(&cairo_region_destroy)> region{cairo_region_create(), cairo_region_destroy};
+
+public:
+    bool empty() const { return cairo_region_is_empty(region.get()); }
+
+    void add(int x, int y, int w, int h) {
+        const cairo_rectangle_int_t rect{x, y, w, h};
+        cairo_region_union_rectangle(region.get(), &rect);
+    }
+
+    void clip(cairo_t* c) const {
+        for (int i = 0; i < cairo_region_num_rectangles(region.get()); ++i) {
+            cairo_rectangle_int_t r;
+            cairo_region_get_rectangle(region.get(), i, &r);
+            cairo_rectangle(c, r.x, r.y, r.width, r.height);
+        }
+        cairo_clip(c);
+    }
+
+    void present(xcb_connection_t* x, xcb_pixmap_t pixmap, xcb_window_t window, xcb_gcontext_t gc) {
+        if (empty())
+            return;
+        std::vector<xcb_rectangle_t> rects(cairo_region_num_rectangles(region.get()));
+        for (size_t i = 0; i < rects.size(); ++i) {
+            cairo_rectangle_int_t r;
+            cairo_region_get_rectangle(region.get(), i, &r);
+            rects[i] = {int16_t(r.x), int16_t(r.y), uint16_t(r.width), uint16_t(r.height)};
+        }
+        cairo_rectangle_int_t bounds;
+        cairo_region_get_extents(region.get(), &bounds);
+        xcb_set_clip_rectangles(x, XCB_CLIP_ORDERING_UNSORTED, gc, 0, 0, rects.size(), rects.data());
+        xcb_copy_area(x, pixmap, window, gc, bounds.x, bounds.y, bounds.x, bounds.y, bounds.width, bounds.height);
+        xcb_flush(x);
+        cairo_region_subtract_rectangle(region.get(), &bounds);
+    }
+};
 
 class View final : public EditorView, public IPlugViewContentScaleSupport, public Linux::ITimerHandler {
     FUnknownPtr<Linux::IRunLoop> loop;
     xcb_connection_t* x = nullptr;
     xcb_window_t window = 0;
+    xcb_pixmap_t pixmap = 0;
+    xcb_gcontext_t gc = 0;
+    uint8_t depth = 0;
     cairo_surface_t* surface = nullptr;
-    int faceHeight = footerY;
-    int height() const { return faceHeight + footerHeight; }
+    Damage damage;
+    Layout layout;
+    int faceHeight = compactHeight;
+    int height() const { return faceHeight + headerHeight; }
 #ifdef OA_CLASSIC_PANEL
     std::unique_ptr<void, decltype(&oa_classic_destroy)> face{nullptr, oa_classic_destroy};
     uint32_t panelWidth = 0, panelHeight = 0;
-    std::vector<uint32_t> pixels;
 
-    PanelFit panelFit() const { return fitPanel(rect.getWidth(), panelWidth, panelHeight); }
+    PanelFit panelFit() const {
+        const int h = facePixels() - int(std::lround(ratioHeight * scale()));
+        if constexpr (nativeStrip)
+            return {0, rect.getWidth(), h};
+        auto fit = fitPanel(rect.getWidth(), panelWidth, panelHeight);
+        fit.h = h;
+        return fit;
+    }
 
 #elif !defined(OA_CLASSIC)
     void* face = nullptr;
-    std::vector<uint32_t> pixels = std::vector<uint32_t>(width * faceHeight);
 #endif
-#ifdef OA_CLASSIC
+#if !defined(OA_CLASSIC) || defined(OA_CLASSIC_PANEL)
+    std::vector<uint32_t> pixels, rgb;
+#endif
     size_t page = 0;
-#endif
     int changing = noEdit;
     int lastX = 0, lastY = 0;
     double dragValue = 0., maxZoom = 3.;
-    bool dirty = true, art = false, missing = false, ticking = false;
-    bool previousSuspended = false, sendFailed = false;
+    bool rebuild = true, art = false, missing = false, ticking = false;
+    bool options = false, previousOptions = false;
+    bool previousSuspended = false, sendFailed = false, previousFailure = false;
+    int previousEdit = noEdit;
+    int hover = noEdit, previousReadout = noEdit;
     Values previous{};
 
-    double scale() const { return rect.getWidth() / double(width); }
+    double scale() const { return rect.getWidth() / double(layout.w); }
+    double compactScale() const {
+        return std::min(rect.getWidth() / double(width), facePixels() / double(compactHeight));
+    }
+    double compactLeft() const { return (rect.getWidth() - width * compactScale()) / 2; }
+    double compactTop() const { return (facePixels() - compactHeight * compactScale()) / 2; }
     int facePixels() const { return int(std::lround(faceHeight * scale())); }
-    double footerScale() const { return (rect.getHeight() - facePixels()) / double(footerHeight); }
+    int headerPixels() const { return rect.getHeight() - facePixels(); }
+    int menuPixels() const { return int(std::lround(layout.height() * scale())); }
+
+    bool hasPanel() const {
+#ifdef OA_CLASSIC_PANEL
+        return bool(face);
+#else
+        return !classCode;
+#endif
+    }
 
     void zoom(bool backwards) {
         // Keep the size button accessible even on smaller displays.
         constexpr double levels[] = {.75, 1., 1.25, 1.5, 1.75, 2., 2.5, 3.};
         const auto first = std::begin(levels), last = std::end(levels);
-        const auto next = std::upper_bound(first, last, scale());
-        const auto current = std::lower_bound(first, last, scale());
+        // The odd-width 88RS rounds at fractional scales. Compare pixels so
+        // repeated zoom clicks never get stuck on the same rounded size.
+        const auto current = std::find_if(first, last, [&](double level) {
+            return std::lround(level * layout.w) >= rect.getWidth();
+        });
+        const auto next = std::find_if(current, last, [&](double level) {
+            return std::lround(level * layout.w) > rect.getWidth();
+        });
         const auto target = backwards ? (current == first ? first : current - 1)
                                       : (next == last || *next > maxZoom ? first : next);
         setContentScaleFactor(float(*target));
@@ -349,103 +421,285 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         return values;
     }
 
-    bool drawPanel(cairo_t* c, const Values& v, int active) {
-        const auto knobs = panelValues(v);
-        auto* rgba = reinterpret_cast<uint8_t*>(pixels.data());
-        const auto capacity = pixels.size() * sizeof(uint32_t);
+    // Keep an RGB24 backing image in panel coordinates. Compare while
+    // unpacking RGBA so even the needle and linked switches can invalidate
+    // independent tiles without hard-coding artwork-specific rectangles.
+    bool preparePanel(const Values& v, int active) {
+        const auto values = panelValues(v);
 #ifdef OA_CLASSIC_PANEL
         const int w = panelWidth * 2, h = panelHeight * 2;
         const auto fit = panelFit();
-        if (!oa_classic_render_values(face.get(), rgba, capacity, knobs.data(), knobs.size(), active))
-            return false;
-        if constexpr (!stripPanel)
-            readouts(c, scale(), knobs, active, faceHeight);
+        const int left = fit.left;
+        const double sx = double(fit.w) / w, sy = double(fit.h) / h;
 #else
         const int w = rect.getWidth(), h = facePixels();
-        if (!oa_legacy_render_sized(face, rgba, capacity, w, h, knobs.data(), Signal(v).meter(v[reduction]), active))
+        constexpr int left = 0;
+        constexpr double sx = 1., sy = 1.;
+#endif
+        pixels.resize(w * h);
+        rgb.resize(w * h);
+        auto* rgba = reinterpret_cast<uint8_t*>(pixels.data());
+        const auto capacity = pixels.size() * sizeof(uint32_t);
+        const Signal signal(v);
+#ifdef OA_CLASSIC_PANEL
+        if (!oa_classic_render_values(face.get(), rgba, capacity, values.data(), values.size(), active, signal.bypassed))
+            return false;
+#else
+        if (!oa_legacy_render_sized(face, rgba, capacity, w, h, values.data(), signal.meter(v[reduction]),
+                                    active, signal.bypassed))
             return false;
 #endif
-        // The shared renderer is opaque RGBA. Cairo RGB24 is native 0x00RRGGBB.
-        for (std::size_t i = 0; i < pixels.size(); ++i) {
-            auto* p = rgba + 4 * i;
-            pixels[i] = (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | p[2];
+        constexpr int tile = 32;
+        for (int y = 0; y < h; y += tile) {
+            for (int x = 0; x < w; x += tile) {
+                const int right = std::min(x + tile, w), bottom = std::min(y + tile, h);
+                bool changed = false;
+                for (int j = y; j < bottom; ++j) {
+                    for (int i = j * w + x; i < j * w + right; ++i) {
+                        const auto* p = rgba + 4 * i;
+                        const uint32_t color = (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | p[2];
+                        if (rgb[i] != color) {
+                            rgb[i] = color;
+                            changed = true;
+                        }
+                    }
+                }
+                if (!rebuild && changed) {
+                    // Include the bilinear filter's one source pixel footprint.
+                    const int x0 = int(std::floor(std::max(0, x - 1) * sx));
+                    const int y0 = int(std::floor(std::max(0, y - 1) * sy));
+                    const int x1 = int(std::ceil(std::min(w, right + 1) * sx));
+                    const int y1 = int(std::ceil(std::min(h, bottom + 1) * sy));
+                    damage.add(left + x0, headerPixels() + y0, x1 - x0, y1 - y0);
+                }
+            }
         }
-        auto* image = cairo_image_surface_create_for_data(rgba, CAIRO_FORMAT_RGB24, w, h, w * 4);
+        return true;
+    }
+
+    void drawPanel(cairo_t* c, const Values& v) {
 #ifdef OA_CLASSIC_PANEL
+        const int w = panelWidth * 2, h = panelHeight * 2;
+        const auto fit = panelFit();
+        if (fit.left || fit.w != rect.getWidth() || ratioBank)
+            box(c, 0, 0, rect.getWidth(), facePixels(), 0x20262b);
+        if constexpr (ratioBank) {
+            cairo_save(c);
+            cairo_translate(c, 0, fit.h);
+            cairo_scale(c, scale(), double(facePixels() - fit.h) / ratioHeight);
+            cairo_select_font_face(c, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+            const int current = int(std::lround(normalized(ratio, v[ratio]) * lastRatio));
+            for (int i = 0; i <= lastRatio; ++i)
+                button(c, ratioArea(i), classicface::legend(knobs[4].steps[i]).c_str(), i == current);
+            cairo_restore(c);
+        }
         cairo_translate(c, fit.left, 0);
+        cairo_rectangle(c, 0, 0, fit.w, fit.h);
+        cairo_clip(c);
         cairo_scale(c, double(fit.w) / w, double(fit.h) / h);
+#else
+        (void)v;
+        const int w = rect.getWidth(), h = facePixels();
 #endif
+        auto* image = cairo_image_surface_create_for_data(reinterpret_cast<uint8_t*>(rgb.data()),
+                                                          CAIRO_FORMAT_RGB24, w, h, w * 4);
         cairo_set_source_surface(c, image, 0, 0);
+        cairo_pattern_set_filter(cairo_get_source(c), CAIRO_FILTER_BILINEAR);
+        cairo_pattern_set_extend(cairo_get_source(c), CAIRO_EXTEND_PAD);
         cairo_paint(c);
         cairo_surface_destroy(image);
-        return true;
     }
 #endif
 
-    bool drawFace(cairo_t* c, const Values& v, int active) {
-#ifdef OA_CLASSIC
+    bool changed(size_t i, const Values& v) const {
+        const int id = int(knobId(i));
+        return v[id] != previous[id] || (id == changing) != (id == previousEdit);
+    }
+
+    bool invalidateFace(const Values& v, int active) {
+#if !defined(OA_CLASSIC) || defined(OA_CLASSIC_PANEL)
+        if (!classCode || art) {
+            bool redraw = rebuild || Signal(v).bypassed != Signal(previous).bypassed;
+#ifndef OA_CLASSIC
+            const float now = Signal(v).meter(v[reduction]), before = Signal(previous).meter(previous[reduction]);
+            redraw |= now != before && (std::isfinite(now) || std::isfinite(before));
+#endif
+            for (size_t i = 0; i < knobCount; ++i) {
+                if (!changed(i, v))
+                    continue;
+                redraw = true;
 #ifdef OA_CLASSIC_PANEL
-        if (art && !page) {
-            if (drawPanel(c, v, active))
+                if constexpr (ratioBank) {
+                    if (i == 4) {
+                        const int y = panelFit().h;
+                        damage.add(0, headerPixels() + y, rect.getWidth(), facePixels() - y);
+                    }
+                }
+#endif
+            }
+            if (!redraw)
                 return true;
+            if (preparePanel(v, active)) {
+                if (art)
+                    missing = false;
+                return true;
+            }
+            missing = true;
+#ifdef OA_CLASSIC_PANEL
             art = false;
+            rebuild = true;
+#else
+            // Never replace a complete frame with a failed render.
+            if (!art)
+                return false;
+            oa_legacy_artwork(face, 0);
+            art = false;
+            rebuild = true;
+            return preparePanel(v, active);
+#endif
+        }
+#else
+        (void)active;
+#endif
+#ifdef OA_CLASSIC
+        if (rebuild)
+            return true;
+        for (size_t i = page * classicface::columns; i < std::min(knobCount, (page + 1) * classicface::columns); ++i) {
+            if (!changed(i, v))
+                continue;
+            const auto x = classicface::center(i) - classicface::pitch / 2;
+            const auto s = compactScale();
+            damage.add(int(compactLeft() + x * s), headerPixels() + int(compactTop() + 56 * s),
+                       int(std::ceil(classicface::pitch * s)) + 1, int(212 * s) + 1);
         }
 #endif
-        cairo_scale(c, scale(), scale());
-        box(c, 0, 0, width, faceHeight, 0x20262b);
-        cairo_translate(c, 0, (faceHeight - footerY) / 2);
-        classicface::draw(c, knobValues(v).data(), active, page);
         return true;
-#else
-        return drawPanel(c, v, active);
+    }
+
+    void drawFace(cairo_t* c, const Values& v, [[maybe_unused]] int active) {
+#if !defined(OA_CLASSIC) || defined(OA_CLASSIC_PANEL)
+        if (!classCode || art) {
+            drawPanel(c, v);
+            return;
+        }
 #endif
+#ifdef OA_CLASSIC
+        box(c, 0, 0, rect.getWidth(), facePixels(), 0x20262b);
+        cairo_translate(c, compactLeft(), compactTop());
+        cairo_scale(c, compactScale(), compactScale());
+        classicface::draw(c, knobValues(v).data(), active, page);
+#endif
+    }
+
+    void readout(cairo_t* c, int id, const Values& v) const {
+        if (!isKnob(id))
+            return;
+        auto* parameter = controller->getParameterObject(id);
+        String128 value{};
+        if (!parameter || controller->getParamStringByValue(id, v[id], value) != kResultOk)
+            return;
+        // The catalogue's ASCII labels, choices and units match the host.
+        const auto& info = parameter->getInfo();
+        std::u16string title(info.title);
+        title = title.substr(0, title.find(u" (")) + u"   " + value + info.units;
+        text(c, 14, 16, std::string(title.begin(), title.end()).c_str(), label);
+    }
+
+    void invalidateMenu(const Values& v, bool suspended) {
+        const int top = headerPixels();
+        if (previousSuspended != suspended || previousFailure != sendFailed ||
+            v[bypass] != previous[bypass] || v[status] != previous[status] ||
+            v[synchronization] != previous[synchronization]) {
+            damage.add(0, top, rect.getWidth(), menuPixels());
+            return;
+        }
+        // Only the route label changes when crossing either mix endpoint.
+        if ((v[mix] == 0.) != (previous[mix] == 0.) || (v[mix] == 1.) != (previous[mix] == 1.))
+            damage.add(0, top, int(172 * scale()), menuHeight * menuPixels() / layout.height());
+        for (int i = 0; i < 3; ++i) {
+            const int id = int(sendTrim) + i;
+            if (v[id] == previous[id] && (id == changing) == (id == previousEdit))
+                continue;
+            const int y = layout.faderY() * menuPixels() / layout.height();
+            damage.add(int((layout.faderX(i) - 6) * scale()), top + y,
+                       int(std::ceil((faderWidth + 12) * scale())) + 1, menuPixels() - y);
+        }
     }
 
     void draw() {
         const auto v = readValues();
+        const int shown = options ? noEdit : isKnob(changing) ? changing : hover;
         const bool suspended = dspSuspended(controller);
         if (previousSuspended != suspended)
             sendFailed = false;
-        if (!dirty && previous == v && previousSuspended == suspended)
+        if (!rebuild && damage.empty() && previous == v && previousSuspended == suspended &&
+            previousEdit == changing && previousReadout == shown && previousOptions == options &&
+            previousFailure == sendFailed)
             return;
-        const Signal signal(v);
-        const int active = changing >= int(drive) ? int(knobIndex(changing)) : noEdit;
-        auto* c = cairo_create(surface);
-        cairo_save(c);
-        if (!drawFace(c, v, active)) {
-            cairo_destroy(c);
+        const int active = isKnob(changing) ? int(knobIndex(changing)) : noEdit;
+        if (!invalidateFace(v, active))
             return;
-        }
-        cairo_restore(c);
-        cairo_translate(c, 0, facePixels());
-        cairo_scale(c, scale(), footerScale());
-        cairo_translate(c, 0, -footerY);
-        footer(c, v, signal, changing, art, missing, scale(), suspended, sendFailed);
+        const int top = headerPixels();
+        if (rebuild)
+            damage.add(0, 0, rect.getWidth(), rect.getHeight());
+        else if (options != previousOptions) {
+            int covered = menuPixels();
 #ifdef OA_CLASSIC
-#ifdef OA_CLASSIC_PANEL
-        if (face && (classicface::pages == 1 || (art && !stripPanel)))
-            button(c, pageArea, "UA PANEL", art);
-        else
+            // Restore complete glyphs if the tray cuts through compact legends.
+            if (!art && compactTop() + 56 * compactScale() < covered)
+                covered = std::max(covered, int(std::ceil(compactTop() + 96 * compactScale())));
 #endif
-        if constexpr (classicface::pages > 1) {
-            char name[24];
-            std::snprintf(name, sizeof(name), "%u / %u  ›", unsigned(page + 1), unsigned(classicface::pages));
-            button(c, pageArea, name, page != 0);
+            damage.add(0, 0, rect.getWidth(), top + covered);
+        } else if (options)
+            invalidateMenu(v, suspended);
+
+        if (shown != previousReadout || (isKnob(shown) && previous[shown] != v[shown]))
+            damage.add(0, 0, rect.getWidth(), top);
+        if (!damage.empty()) {
+            auto* c = cairo_create(surface);
+            damage.clip(c);
+            cairo_save(c);
+            cairo_rectangle(c, 0, top, rect.getWidth(), facePixels());
+            cairo_clip(c);
+            cairo_translate(c, 0, top);
+            double left, y, right, bottom;
+            cairo_clip_extents(c, &left, &y, &right, &bottom);
+            if (bottom > (options ? menuPixels() : 0))
+                drawFace(c, v, active);
+            cairo_restore(c);
+
+            cairo_clip_extents(c, &left, &y, &right, &bottom);
+            if (y < top) {
+                cairo_save(c);
+                cairo_scale(c, scale(), double(top) / headerHeight);
+                box(c, 0, 0, layout.w, headerHeight, 0x11161a);
+                cairo_select_font_face(c, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+                readout(c, shown, v);
+                button(c, layout.options(), options ? "Options  ▴" : "Options  ▾", options);
+                cairo_restore(c);
+            }
+            if (options && y < top + menuPixels() && bottom > top) {
+                cairo_translate(c, 0, top);
+                cairo_scale(c, scale(), double(menuPixels()) / layout.height());
+                menu(c, layout, v, changing, art, missing, hasPanel(), page, scale(), suspended, sendFailed);
+            }
+            cairo_destroy(c);
+            cairo_surface_flush(surface);
+            damage.present(x, pixmap, window, gc);
         }
-#endif
-        cairo_destroy(c);
-        cairo_surface_flush(surface);
-        xcb_flush(x);
         previous = v;
+        previousEdit = changing;
+        previousReadout = shown;
         previousSuspended = suspended;
-        dirty = false;
+        previousOptions = options;
+        previousFailure = sendFailed;
+        rebuild = false;
     }
 
     void end() {
         if (changing != noEdit) {
             auto id = changing;
             changing = noEdit;
-            dirty = true;
             controller->endEdit(id);
         }
     }
@@ -454,10 +708,8 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         value = normalized(changing, value);
         if (controller->getParamNormalized(changing) == value)
             return;
-        if (controller->setParamNormalized(changing, value) == kResultOk) {
+        if (controller->setParamNormalized(changing, value) == kResultOk)
             controller->performEdit(changing, value);
-            dirty = true;
-        }
     }
 
     static std::array<double, knobCount> knobValues(const Values& v) {
@@ -469,44 +721,52 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
 
     int hit(int xPixel, int yPixel, float& step) {
         const int px = int(xPixel / scale());
-        if (yPixel < facePixels()) {
-            const int py = yPixel * faceHeight / facePixels();
-#ifdef OA_CLASSIC_PANEL
-            const auto v = readValues();
-            if (art && !page) {
-                if constexpr (ratioBank) {
-                    if (const int i = ratioHit(px, py); i != noEdit) {
-                        step = float(i) / lastRatio;
-                        return knobId(4);
-                    }
-                }
-                const auto fit = panelFit();
-                if (!fit.contains(xPixel, yPixel))
-                    return noEdit;
-                const auto values = panelValues(v);
-                const auto index = oa_classic_hit_values(face.get(),
-                    float(xPixel - fit.left) * panelWidth / fit.w, float(yPixel) * panelHeight / fit.h,
-                    values.data(), values.size(), &step);
-                if (index < 0 || size_t(index) >= knobCount)
-                    return noEdit;
-                if (step < 0 && maxima[index] == 1)
-                    step = v[knobId(index)] < 0.5 ? 1.f : 0.f;
-                return int(knobId(index));
-            }
-            auto index = classicface::hit(px, py - (faceHeight - footerY) / 2, knobValues(v).data(), step, page);
-#elif defined(OA_CLASSIC)
-            auto index = classicface::hit(px, py, knobValues(readValues()).data(), step, page);
-#else
-            auto index = oa_legacy_hit(face, px, py, &step);
-#endif
-            return index < 0 ? noEdit : int(knobId(index));
+        if (yPixel < headerPixels()) {
+            const int py = yPixel * headerHeight / headerPixels();
+            return options || layout.options().contains(px, py) ? optionsButton : noEdit;
         }
-        const int py = footerY + int((yPixel - facePixels()) / footerScale());
+        yPixel -= headerPixels();
+        if (options) {
+            // Consume a dismissing click. Never edit a control behind the menu.
+            if (yPixel >= menuPixels())
+                return optionsButton;
+            return layout.menuHit(px, yPixel * layout.height() / menuPixels(), hasPanel());
+        }
 #ifdef OA_CLASSIC_PANEL
-        return footerHit(px, py, bool(face));
+        const auto v = readValues();
+        if (art) {
+            const auto fit = panelFit();
+            if constexpr (ratioBank) {
+                const int y = int(std::floor(double(yPixel - fit.h) * ratioHeight / (facePixels() - fit.h)));
+                if (const int i = ratioHit(px, y); i != noEdit) {
+                    step = float(i) / lastRatio;
+                    return knobId(4);
+                }
+            }
+            if (!fit.contains(xPixel, yPixel))
+                return noEdit;
+            const auto values = panelValues(v);
+            const auto index = oa_classic_hit_values(face.get(),
+                float(xPixel - fit.left) * panelWidth / fit.w, float(yPixel) * panelHeight / fit.h,
+                values.data(), values.size(), &step);
+            if (index == -2)
+                return bypass;
+            if (index < 0 || size_t(index) >= knobCount)
+                return noEdit;
+            if (step < 0 && maxima[index] == 1)
+                step = v[knobId(index)] < 0.5 ? 1.f : 0.f;
+            return int(knobId(index));
+        }
+        auto index = classicface::hit(int((xPixel - compactLeft()) / compactScale()),
+                                      int((yPixel - compactTop()) / compactScale()), knobValues(v).data(), step, page);
+#elif defined(OA_CLASSIC)
+        auto index = classicface::hit(px, yPixel * faceHeight / facePixels(), knobValues(readValues()).data(), step, page);
 #else
-        return footerHit(px, py);
+        auto index = oa_legacy_hit(face, px, yPixel * faceHeight / facePixels(), &step);
+        if (index == -2)
+            return bypass;
 #endif
+        return index < 0 || size_t(index) >= knobCount ? noEdit : int(knobId(index));
     }
 
     void press(const xcb_button_press_event_t& e) {
@@ -520,9 +780,13 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         int id = hit(e.event_x, e.event_y, step);
         if (id == noEdit || (wheel && !wheelTarget(id, step)))
             return;
+        if (id == optionsButton) {
+            hover = noEdit;
+            options = !options;
+            return;
+        }
         if (id == dspButton) {
             sendFailed = !setDspSuspended(controller, !dspSuspended(controller));
-            dirty = true;
             return;
         }
         if (id == zoomButton) {
@@ -530,44 +794,43 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
             return;
         }
 #ifdef OA_CLASSIC
-        if (id == artworkButton) {
+        if (id == pageButton) {
             const bool backwards = e.state & XCB_MOD_MASK_SHIFT;
-            size_t extra = 0;
-#ifdef OA_CLASSIC_PANEL
-            // The compact Neve face already has all the controls of page 1.
-            // Full panels instead have one extra page before the built-in bank.
-            extra = face && !stripPanel;
-#endif
-            const auto count = classicface::pages + extra;
-            const auto current = extra && art ? 0 : page + extra;
-            const auto next = (current + (backwards ? count - 1 : 1)) % count;
-            if (extra)
-                art = !next;
-            page = next ? next - extra : 0;
-            dirty = true;
+            constexpr auto pages = classicface::pages;
+            page = art ? (backwards ? pages - 1 : 0)
+                       : (page + (backwards ? pages - 1 : 1)) % pages;
+            art = false;
+            rebuild = true;
             return;
         }
-#else
+#endif
         if (id == artworkButton) {
-            bool enable = !art;
+#ifdef OA_CLASSIC
+            art = !art;
+#else
+            const bool enable = !art;
             art = oa_legacy_artwork(face, enable) != 0;
             missing = enable && !art;
-            dirty = true;
+#endif
+            rebuild = true;
             return;
         }
-#endif
+        hover = isKnob(id) ? id : noEdit;
+        // The LN host may supply an intermediate automation value. Start a
+        // gesture from the same cell the panel displays and the DSP uses.
+        const double current = normalized(id, controller->getParamNormalized(id));
+        // Native OFF and GR buttons select explicit states. Generic power
+        // switches and the menu button toggle the same VST3 bypass parameter.
+        if (id == bypass && step == current)
+            return;
         // Notification only. Some hosts don't implement gesture bracketing.
         controller->beginEdit(id);
         changing = id;
         lastX = e.event_x;
         lastY = e.event_y;
-        dirty = true;
-        // The LN host may supply an intermediate automation value. Start a
-        // gesture from the same cell the panel displays and the DSP uses.
-        const double current = normalized(id, controller->getParamNormalized(id));
         dragValue = current;
         if (id == bypass)
-            update(current >= .5 ? 0. : 1.);
+            update(step >= 0 ? step : 1. - current);
         else if (!wheel && (e.state & XCB_MOD_MASK_CONTROL))
             update(defaults[id]);
         else if (wheel) {
@@ -575,10 +838,9 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
             const int direction = e.detail == 4 ? 1 : -1;
 #ifdef OA_CLASSIC
             if (id >= int(drive) && knobs[knobIndex(id)].steps[0]) {
-                // Wheel up selects the row above the current one.
                 const int last = maxima[knobIndex(id)];
                 const int index = int(std::lround(current * last));
-                update(double(classicface::choice(last + 1, index, -direction)) / last);
+                update(double(classicface::wheelChoice(last + 1, index, direction, art)) / last);
             } else
 #endif
             if (id >= int(drive)) {
@@ -598,8 +860,12 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
     }
 
     void move(const xcb_motion_notify_event_t& e) {
-        if (changing == noEdit)
+        if (changing == noEdit) {
+            float step = -1;
+            const int id = options ? noEdit : hit(e.event_x, e.event_y, step);
+            hover = isKnob(id) ? id : noEdit;
             return;
+        }
         double dx = (e.event_x - lastX) / scale();
         double dy = (lastY - e.event_y) * double(faceHeight) / facePixels();
         lastX = e.event_x;
@@ -610,6 +876,21 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
             delta *= .1;
         dragValue = std::clamp(dragValue + delta, 0., 1.);
         update(dragValue);
+    }
+
+    bool allocatePixmap(int w, int h) {
+        const auto next = xcb_generate_id(x);
+        auto request = xcb_create_pixmap_checked(x, depth, next, window, w, h);
+        if (auto* error = xcb_request_check(x, request)) {
+            std::free(error);
+            return false;
+        }
+        if (surface) {
+            cairo_xcb_surface_set_drawable(surface, next, w, h);
+            xcb_free_pixmap(x, pixmap);
+        }
+        pixmap = next;
+        return true;
     }
 
     void cleanup() {
@@ -634,7 +915,9 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         if (x)
             xcb_disconnect(x);
         x = nullptr;
-        window = 0;
+        window = pixmap = gc = 0;
+        options = false;
+        hover = noEdit;
 #ifndef OA_CLASSIC
         oa_legacy_destroy(face);
         face = nullptr;
@@ -650,14 +933,14 @@ public:
         face.reset(oa_classic_create(OA_KEY, &panelWidth, &panelHeight));
         if (face) {
             art = true;
-            if constexpr (stripPanel)
+            if constexpr (nativeStrip) {
+                layout.w = int(panelWidth);
                 faceHeight = int(panelHeight);
-            else
-                faceHeight = std::max(footerY, fitPanel(width, panelWidth, panelHeight).h + readoutHeight);
-            pixels.resize(panelWidth * panelHeight * 4);
+            } else
+                faceHeight = fitPanel(width, panelWidth, panelHeight).h + ratioHeight;
         }
 #endif
-        rect = ViewRect(0, 0, width, height());
+        rect = ViewRect(0, 0, layout.w, height());
     }
     ~View() override { cleanup(); }
     DEFINE_INTERFACES
@@ -670,7 +953,7 @@ public:
         if (!std::isfinite(factor) || factor <= 0.f)
             return kInvalidArgument;
         factor = std::clamp(factor, .5f, 3.f);
-        ViewRect wanted(0, 0, int(std::lround(width * factor)), int(std::lround(height() * factor)));
+        ViewRect wanted(0, 0, int(std::lround(layout.w * factor)), int(std::lround(height() * factor)));
         if (wanted.getWidth() == rect.getWidth() && wanted.getHeight() == rect.getHeight())
             return kResultTrue;
         // Hosts can set the initial scale even before setFrame. Once there is a
@@ -683,20 +966,20 @@ public:
             return kInvalidArgument;
         const auto w = int64_t(size->right) - size->left;
         const auto h = int64_t(size->bottom) - size->top;
-        if (w < width / 2 || w > width * 3 || std::abs(h - w * double(height()) / width) > 1.)
+        // Both dimensions round independently at fractional host scales.
+        const auto aspect = double(height()) / layout.w;
+        if (w < (layout.w + 1) / 2 || w > layout.w * 3 || std::abs(h - w * aspect) > (1. + aspect) / 2)
             return kInvalidArgument;
         if (w != rect.getWidth() || h != rect.getHeight()) {
             end();
-#ifndef OA_CLASSIC
-            pixels.resize(w * std::lround(faceHeight * double(w) / width));
-#endif
             if (surface) {
+                if (!allocatePixmap(w, h))
+                    return kResultFalse;
                 const uint32_t dimensions[] = {uint32_t(w), uint32_t(h)};
                 xcb_configure_window(x, window, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, dimensions);
-                cairo_xcb_surface_set_size(surface, w, h);
                 xcb_flush(x);
             }
-            dirty = true;
+            rebuild = true;
         }
         return EditorView::onSize(size);
     }
@@ -727,7 +1010,8 @@ public:
                 for (auto v = xcb_depth_visuals_iterator(d.data); v.rem; xcb_visualtype_next(&v))
                     if (v.data->visual_id == attrs->visual) {
                         visual = v.data;
-                        maxZoom = std::min(.95 * s.data->width_in_pixels / width,
+                        depth = d.data->depth;
+                        maxZoom = std::min(.95 * s.data->width_in_pixels / layout.w,
                                            .8 * s.data->height_in_pixels / height());
                     }
         std::free(attrs);
@@ -737,10 +1021,11 @@ public:
         if (!(face = oa_legacy_create()))
             return failed();
         art = oa_legacy_artwork(face, 1) != 0;
+        missing = !art;
 #endif
         window = xcb_generate_id(x);
         const uint32_t mask = XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_BUTTON_PRESS |
-                              XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_BUTTON_1_MOTION |
+                              XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_LEAVE_WINDOW |
                               XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_VISIBILITY_CHANGE;
         auto create = xcb_create_window_checked(x, XCB_COPY_FROM_PARENT, window, parentId,
             0, 0, rect.getWidth(), rect.getHeight(), 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, visual->visual_id,
@@ -749,13 +1034,18 @@ public:
             std::free(error);
             return failed();
         }
-        surface = cairo_xcb_surface_create(x, window, visual, rect.getWidth(), rect.getHeight());
+        if (!allocatePixmap(rect.getWidth(), rect.getHeight()))
+            return failed();
+        gc = xcb_generate_id(x);
+        const uint32_t exposures = 0;
+        xcb_create_gc(x, gc, window, XCB_GC_GRAPHICS_EXPOSURES, &exposures);
+        surface = cairo_xcb_surface_create(x, pixmap, visual, rect.getWidth(), rect.getHeight());
         if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS ||
             loop->registerTimer(this, 24) != kResultOk)
             return failed();
         ticking = true;
         xcb_map_window(x, window);
-        dirty = true;
+        rebuild = true;
         draw();
         return EditorView::attached(parent, type);
     }
@@ -773,7 +1063,12 @@ public:
             if (!e)
                 break;
             switch (e->response_type & 0x7f) {
-            case XCB_EXPOSE: dirty = true; break;
+            case XCB_EXPOSE: {
+                const auto* area = reinterpret_cast<xcb_expose_event_t*>(e);
+                damage.add(area->x, area->y, area->width, area->height);
+                break;
+            }
+            case XCB_LEAVE_NOTIFY: hover = noEdit; break;
             case XCB_UNMAP_NOTIFY: end(); break;
             case XCB_VISIBILITY_NOTIFY:
                 if (reinterpret_cast<xcb_visibility_notify_event_t*>(e)->state == XCB_VISIBILITY_FULLY_OBSCURED)

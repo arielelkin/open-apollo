@@ -25,10 +25,10 @@ To keep a dry original, leave the Console input slot empty or choose
 in **UAD REC** mode processes the signal on the Twin before it reaches
 Ardour. Bypassing the VST3 cannot undo processing recorded that way.
 
-Insert a VST3 that matches the track width. Use **Release DSP** in its
-editor or remove the plug-in to free its lane. You can then insert
-another title without restarting Console or the audio streams. Each
-mono instance uses one lane. A stereo instance uses two aligned lanes.
+Insert a VST3 that matches the track width. Open **Options** in the
+editor and choose **Release DSP**, or remove the plug-in to free its lane.
+You can then insert another title without restarting Console or the audio
+streams. Each mono instance uses one lane. A stereo instance uses two aligned lanes.
 Pausing and **Bypass** keep the allocation.
 A new waiting instance plays latency-compensated dry audio and takes
 the lane when it becomes free. If the DAW reconnects a
@@ -169,8 +169,9 @@ existing IDs and automation mappings.
 | Moog Multimode Filter, SE and XL | `moogst`, `moogsest`, `moogxlst` |
 | Ampeg SVTVR Classic | `ampegst` |
 
-For either stereo Neve, use the page button to reach filters and
-dynamics. Shift-click to go back. For RealVerb-Pro or CS-1 on a stereo
+Either stereo Neve exposes filters and dynamics directly on the imported
+strip. In the built-in editor, use the page button in **Options** to
+reach them. Shift-click to go back. For RealVerb-Pro or CS-1 on a stereo
 bus, allow the tail to decay before stopping a real-time print. Both
 channels must settle before the service can reuse the pair.
 
@@ -228,16 +229,16 @@ in the print. Compare the two tracks one at a time.
 **Free DSP after printing**
 
 1. Mute the source track and start playing the print. Open each original
-   insert and choose **Release DSP**. Keep the track muted while the
-   return drains. A host that suspends the track needs to process another
-   block before the request can complete.
+   insert and choose **Release DSP** in **Options**. Keep the track muted
+   while the return drains. A host that suspends the track needs to process
+   another block before the request can complete.
 2. Wait for **DSP released** before reusing the capacity. Save the project.
    The insert stays in place with its settings, automation and latency.
    Its wet contribution is silent. **Bypass** still returns delayed dry
    audio. A released editor keeps one of the broker's 16 connections.
 3. To edit again, mute the print. While the source is still muted, choose
-   **Resume DSP** on its inserts. Wait for **DSP connected** and
-   **Synced** on each one before listening. An unconfirmed release or
+   **Resume DSP** in **Options** on its inserts. Wait for **DSP connected**
+   and **Synced** on each one before listening. An unconfirmed release or
    stalled tail can keep the lane reserved.
 
 A host that identifies a VST3 preset can change the controls without
@@ -426,19 +427,19 @@ the digital return only.
 2. In the mixer, double-click the empty processor area on a mono track.
    Search for `1176`, double-click **Open Apollo 1176LN** (VST3, 1/1),
    then choose **Insert Plugin(s)**.
-3. Double-click the inserted processor. With a live control owner, wait
-   for **DSP connected** and **Synced**. **Applying** means the device
-   is catching up. **Fixed preset** means the current owner supports audio
-   only. In that case the five dial settings can be edited in the project
-   but will have no effect on the hardware.
-4. Drag **Input**, **Output**, **Attack** or **Release** or scroll over
-   them. Hold Shift for fine changes. Click a ratio from 4:1 through
-   **ALL**. Ctrl-click resets a control. The GR needle uses the installed
+3. Double-click the inserted processor and open **Options**. With a live
+   control owner, wait for **DSP connected** and **Synced**. **Applying** means
+   the device is catching up. **Fixed preset** means the owner can process
+   audio with a fixed set of hardware settings. The five face controls still
+   save their values in the project.
+4. Close **Options** to edit the face. Drag **Input**, **Output**, **Attack**
+   or **Release** or scroll over them. Hold Shift for fine changes. Click a
+   ratio from 4:1 through **ALL**. Ctrl-click resets a dial. The GR needle uses the installed
    panel's calibration. It shows needle travel, with no numerical dB
    estimate. Missing data hides the needle.
-5. **Send** trims the signal before processing. **Return** trims the
-   processed signal. **Mix** sets the wet percentage. **Bypass** selects
-   the time-aligned original. Use the DAW's preset, project and automation
+5. In **Options**, **Send** trims the signal before processing. **Return**
+   trims the processed signal. **Mix** sets the wet percentage. **Bypass**
+   selects the time-aligned original. Use the DAW's preset, project and automation
    controls. Edits leave the original recording untouched.
 
 **Input** and **Output** show Legacy dial positions. **Send** and
@@ -448,13 +449,23 @@ the level by 3.00–3.18 dB while the compressor was still responding.
 
 ### Editor and artwork
 
-The 1176LN Legacy editor opens with the original artwork when the panel spec
-and imported images are available. Otherwise it uses [Console's built-in
-panel](../console-rs/crates/plugin-ui/README.md). Click **UA PANEL** to
-switch between them. The editor follows the host's VST3 scale when supplied. Click the
-percentage in the footer to zoom in or Shift-click to zoom out. The same
-scale applies to both panels. Hosts without X11 embedding and a VST3
-Linux run loop can use their generic editor. To import the artwork, use the matching
+The editor opens on the imported face for supported titles when the matching spec
+and images are usable. Otherwise it uses the [built-in editor](../console-rs/crates/plugin-ui/README.md).
+**Options** starts closed. Open it for DSP connection and sync status, **Send**,
+**Return**, **Mix**, aligned **Bypass**, and **Release DSP** or **Resume DSP**.
+Where available, **UA PANEL** switches between the imported face and the
+built-in editor. Switching preserves the instance, its settings and automation.
+
+Drag or scroll a dial and hold Shift for finer changes. Click switches and
+visible choices. The wheel also moves through scrolling selectors. On supported
+faces, the panel's Power or Bypass switch operates the same aligned VST3 Bypass
+as **Options**. On supported 1176 panels, **OFF** engages Bypass and **GR**
+re-enables processing.
+
+The host can supply the initial VST3 scale. In **Options**, click the percentage
+to zoom in or Shift-click to zoom out. Both presentations use the same scale.
+Hosts without X11 embedding and a VST3 Linux run loop can use their generic editor.
+To import the 1176LN Legacy artwork, use the matching
 `PluginSpec_ua_1176ln_legacy.json` and recipes from the open-apollo panel
 data, then run the importer against your own installation.
 
@@ -467,8 +478,7 @@ The standard locations under `$XDG_DATA_HOME/open-apollo` are
 For another location, set `OA_PLUGIN_SPECS` to the spec directory and
 `OA_PLUGIN_ART` to the directory containing `Images` before launching
 the host. The current Legacy recipe uses resized and composed artwork
-from the user's plug-in. Keep those files private. Switching presentation
-preserves the instance, its parameter values and automation.
+from the user's plug-in. Keep those files private.
 
 ### Automation and recall
 
@@ -649,22 +659,17 @@ a failure. A scheduling stall can interrupt any configuration.
 
 ## Additional mono inserts
 
-These opt-in VST3 classes have their own X11 panels and share the 1176LN
-Legacy footer. It shows the DSP connection and control sync in words even
-when a host's generic editor displays numbers. Drag a knob vertically or
-scroll over it. Shift makes finer changes where the control allows them.
-Click a switch such as **EQ In** to change it. Scrolling over a bank of
-buttons only changes the selection when the list is too long to fit.
-Ctrl-click restores the factory setting. Where offered, **UA PANEL**
-switches between imported artwork and the built-in editor. See the
-[artwork import and supported faces](../console-rs/crates/plugin-ui/README.md).
+These opt-in VST3 classes have their own X11 panels and share the
+[editor options](#editor-and-artwork) with 1176LN Legacy. For titles with more
+than five controls, choose **Pages** in **Options** to enter the built-in
+parameter pages from the imported face. Click the page number to advance
+or Shift-click to go back.
 
 Neve 88RS and 88RS Legacy automatically use their original artwork with the matching
 specs and imported images. Include `--spec neve_88rs --spec neve_88rs_legacy` in the
-[artwork import](#editor-and-artwork) to build them. On the first page, edit
-the four highlighted gain knobs and the EQ switch. Use the page button
-next to Bypass to reach the other controls. Shift-click to go back.
-The compact editor provides all pages without any artwork.
+[artwork import](#editor-and-artwork). The full imported strip gives direct
+access to the class's control bank, including gate, compressor, filters,
+EQ and routing. The built-in pages provide the same controls.
 
 The live Twin desktop has run 1176LN Legacy and LA-2A Gray on hardware.
 The mono Pultec EQP-1A Legacy Virtual 1 path has passed offline tests.

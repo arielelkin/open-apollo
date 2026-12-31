@@ -14,7 +14,7 @@ pub(super) fn draw(
     if let Some(panel) = artwork {
         let mut values = positions.map(|v| v as f32 / 32768.);
         values[4] = positions[4] as f32;
-        panel.build(ui, face, target, values, active.map_or(-1, |i| i as i32));
+        panel.build_power(ui, face, target, values, active.map_or(-1, |i| i as i32), !fx.bypassed);
         return;
     }
     let scale = face.w / SIZE.0 as f32;
@@ -32,10 +32,10 @@ pub(super) fn draw(
         ui.fill(r(x, 70., 148., 193.), CARD);
         label(ui, r(x, 76., 148., 25.), band, 17. * scale, TEXT, Align::Center);
         let ring = r(x + 15., 102., 118., 118.);
-        let fingerprint = u64::from(positions[i]) * 4 + u64::from(fx.enabled()) * 2 + u64::from(positions[4]);
+        let fingerprint = u64::from(positions[i]) * 4 + u64::from(fx.reason.is_none() && !fx.bypassed) * 2 + u64::from(positions[4]);
         // A fixed bank of four shared encoder images across all channels and editions.
         if let Some(key) = ui.assets.images.put_raster(&format!("panel/88rs/{i}"), fingerprint, || {
-            Some(knob::face(118, Some(value), positions[4] == 1, fx.enabled(), false))
+            Some(knob::face(118, Some(value), positions[4] == 1, fx.reason.is_none() && !fx.bypassed, false))
         }) {
             ui.image(&key, ring, None, None, 1.);
         }
@@ -80,7 +80,9 @@ pub(super) fn strip(
     positions: InputPositions,
     active: Option<usize>,
     artwork: Option<&plugin_ui::neve::NeveStripPanel>,
-) {
+    art_only: bool,
+) -> Option<Rect> {
+    let mut power = None;
     ui.fill(face, BASE);
     let scale = face.h / STRIP_SIZE.1 as f32;
     let catalog = fx.effect.catalog();
@@ -99,7 +101,7 @@ pub(super) fn strip(
     let mut left = face.x;
     // Reserve room for the three named columns before sizing the artwork.
     let text_width = 82. * GROUPS.len() as f32;
-    let art_width = (277. * scale).min(face.w * 0.3).min(face.w - text_width);
+    let art_width = if art_only { face.w } else { (277. * scale).min(face.w * 0.3).min(face.w - text_width) };
     if let Some(panel) = artwork.filter(|_| art_width > 0.) {
         let art = Rect { w: art_width, ..face };
         let values = positions
@@ -107,11 +109,13 @@ pub(super) fn strip(
             .enumerate()
             .map(|(i, &v)| (catalog["ordinals"][i].as_u64().unwrap() as u16, v as f64 / fx.effect.maximum(i) as f64))
             .collect::<Vec<_>>();
-        if let Some(regions) = panel.build(ui, art, &values) {
+        if let Some(regions) = panel.build_power(ui, art, &values, !fx.bypassed) {
+            power = panel.power_rect(art);
             for (rect, i) in regions {
                 let (id, kind) = control(i);
                 ui.hit(rect, id, kind);
             }
+            if art_only { return power; }
             left = art.max_x();
         }
     }
@@ -161,4 +165,5 @@ pub(super) fn strip(
             }
         }
     }
+    power
 }

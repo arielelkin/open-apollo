@@ -407,6 +407,7 @@ impl App {
             }
         }
         self.overlays.sync(&mut *self.model);
+        self.overlays.input_editor.sync_power(&*self.model, &mut self.mixer.input_menu);
         self.frame = build_frame(
             &self.assets,
             &*self.model,
@@ -1579,7 +1580,7 @@ impl App {
                     if event.logical_key == Key::Named(NamedKey::Escape) {
                         if event.repeat { return; }
                         self.cancel_panel_drag();
-                        if self.panel_keyboard.escape(&mut self.mixer) { self.changed(); }
+                        if self.overlays.input_editor.close_options() || self.panel_keyboard.escape(&mut self.mixer) { self.changed(); }
                     } else if !self.interaction.is_dragging()
                         && (self.mods.is_empty() || self.mods == ModifiersState::SHIFT)
                     {

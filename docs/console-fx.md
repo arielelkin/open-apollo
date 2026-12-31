@@ -86,6 +86,19 @@ A chain-capable service exposes up to four slots per physical input. Each active
 
 Click an empty Audio FX slot to search by name. Click the title of a loaded effect to edit it. Use the slot menu to insert, replace, move or remove. The strip's MON or REC selection applies to **all** its active effects. Input monitoring controls whether you hear them directly.
 
+Supported editors open on the imported face when their matching
+[local artwork](../console-rs/crates/plugin-ui/README.md) is usable. The built-in
+editor opens otherwise. Drag or scroll a dial, or use Tab and the arrow keys
+to edit. Hold Shift for finer changes and click switches to select them. With
+a complete 88RS profile, the editor exposes the gate, compressor, filters, EQ
+and routing. Earlier profiles expose only the five EQ controls.
+
+**Options** starts closed. Open it for **UA PANEL**, **Show controls** or the
+slot's **Bypass** or **Enable** action where available. A supported switch on
+the imported face can also bypass or enable the slot when the owner allows it.
+The editor header shows the strip's recording mode. Wait for any pending
+confirmation before making another edit.
+
 The following example assumes an empty first strip with the 1176 and Neve profiles available. Keep input monitoring off while rearranging the strip. Run each command separately and check its result.
 
 ```sh

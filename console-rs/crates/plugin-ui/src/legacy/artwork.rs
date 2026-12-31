@@ -1,7 +1,8 @@
 //! CPU output for the Legacy spec's image-only draw list. PluginPanel owns the layout,
 //! actions and frame tables. Only its five external controls are exposed to the host.
 use super::*;
-use crate::artwork::{assets, blit};
+use crate::artwork::{Sprite, SpriteCache, assets, blit};
+use crate::native_switch::NativeSwitch;
 use crate::{PluginPanel, PluginSpecLibrary};
 use rack::{Assets, Draw, Frame};
 
@@ -15,6 +16,8 @@ pub(super) struct Artwork {
     backing: Arc<ImageData>,
     meter: (Arc<ImageData>, Rect, u32),
     meter_bank: Arc<str>,
+    power: Option<NativeSwitch>,
+    cache: SpriteCache,
     hits: Vec<(Rect, i32, f32)>,
 }
 
@@ -81,7 +84,18 @@ impl Artwork {
             return None;
         }
         hits.push((ALL, 4, 1.));
-        Some(Self { panel, assets, background, backing: bg, meter, meter_bank: meter_bank?, hits })
+        let power = NativeSwitch::load(&panel, lib, &assets);
+        Some(Self {
+            panel,
+            assets,
+            background,
+            backing: bg,
+            meter,
+            meter_bank: meter_bank?,
+            hits,
+            power,
+            cache: SpriteCache::default(),
+        })
     }
 
     pub fn background(&self, base: &mut Pixmap, options: &usvg::Options) {
@@ -100,7 +114,23 @@ impl Artwork {
             .map(|&(rect, k, v)| (rect, k as u16, (v >= 0.).then(|| step_index(v as f64, RATIOS.len()) as u16)))
     }
 
+    fn scale(&self) -> f32 {
+        let (w, h) = self.panel.size();
+        (PANEL.w / w).min(PANEL.h / h)
+    }
+
+    pub fn power_rect(&self, powered: bool) -> Option<Rect> {
+        let r = self.power.as_ref()?.rect_for(powered);
+        let s = self.scale();
+        Some(Rect::new(PANEL.x + s * r.x, PANEL.y + s * r.y, s * r.w, s * r.h))
+    }
+
     pub fn hit(&self, x: f32, y: f32) -> Option<(i32, f32)> {
+        if let Some(power) = &self.power
+            && let Some(step) = power.hit((x - PANEL.x) / self.scale(), (y - PANEL.y) / self.scale())
+        {
+            return Some((-2, step));
+        }
         self.hits.iter().find(|(rect, _, _)| rect.contains(x, y)).map(|(_, i, v)| (*i, *v))
     }
 
@@ -119,6 +149,8 @@ impl Artwork {
         }
         let mut ui = Ui::new(&self.assets);
         self.panel.build(&mut ui, PANEL, &params);
+        let mut sprites = Vec::new();
+        let mut meter_rect = None;
         for cmd in &ui.list.items {
             if let Draw::Image { key, frame, dst, .. } = cmd {
                 if key == &self.background {
@@ -126,17 +158,27 @@ impl Artwork {
                 }
                 if let Some(img) = self.assets.images.get(key) {
                     if !Arc::ptr_eq(&img, &self.meter.0) {
-                        blit(out, &img, *dst, *frame, transform(out));
-                        // The meter selector is display-only on the imported face.
+                        sprites.push(Sprite::new(img, *dst, *frame));
                         if key == &self.meter_bank {
-                            let mut paint = Paint::default();
-                            paint.set_color_rgba8(10, 14, 18, 145);
-                            if let Some(rect) = tiny_skia::Rect::from_xywh(dst.x, dst.y, dst.w, dst.h) {
-                                out.fill_rect(rect, &paint, transform(out), None);
-                            }
+                            meter_rect = Some(*dst);
                         }
                     }
                 }
+            }
+        }
+        *out = self.cache.render(out, sprites, transform(out));
+        // Only GR and OFF map to host processing. The two output meter
+        // modes are unavailable without an output level feed.
+        if let Some(r) = meter_rect {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(10, 14, 18, 145);
+            let area = if let (Some(gr), Some(off)) = (self.power_rect(false), self.power_rect(true)) {
+                Rect::new(r.x, gr.max_y(), r.w, off.y - gr.max_y())
+            } else {
+                r
+            };
+            if let Some(rect) = tiny_skia::Rect::from_xywh(area.x, area.y, area.w, area.h) {
+                out.fill_rect(rect, &paint, transform(out), None);
             }
         }
         let mut layer = overlay();

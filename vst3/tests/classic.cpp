@@ -52,7 +52,11 @@ static void checkFace() {
         }
         const int count = int(maxima[i]) + 1;
         for (int j = 0; j < count; ++j) {
+            check(face::wheelChoice(count, j, 1, true) == std::min(j + 1, count - 1));
+            check(face::wheelChoice(count, j, -1, true) == std::max(j - 1, 0));
             if (count > 5) {
+                check(face::wheelChoice(count, j, 1, false) == (j + count - 1) % count);
+                check(face::wheelChoice(count, j, -1, false) == (j + 1) % count);
                 values[i] = double(j) / maxima[i];
                 check(click(face::rowY(3, 0)) == float((j + count - 1) % count) / maxima[i]);
                 check(click(face::rowY(3, 1)) == float(j) / maxima[i]);
@@ -162,24 +166,32 @@ int main(int argc, char** argv) {
         auto view = owned(controller->createView(ViewType::kEditor));
         check(view && view->isPlatformTypeSupported(kPlatformTypeX11EmbedWindowID) == kResultTrue);
         ViewRect size;
-        check(view->getSize(&size) == kResultOk && size.getWidth() == 820);
-        const auto height = size.getHeight();
-        const bool pro = key == "pultecpro" || key == "pultecprost";
-        const bool pedal = key == "raw" || key == "rawst";
-        const bool rack = key == "ampeg" || key == "ampegst";
-        const bool preamp = key == "ua610b" || key == "ua610bst";
-        const bool filter = key == "moog" || key == "moogst" || key == "moogse" || key == "moogsest";
-        const bool bass = key == "subsynth" || key == "subsynthst";
-        const bool delayMod = key == "cs1" || key == "cs1st";
-        check(height == 346 || (legacy && height == 545 + 66) || (neve && height == 700 + 66)
-              || (pro && height == 392 + 52 + 66) || (pedal && height == 694 + 52 + 66)
-              || (rack && height == 400 + 52 + 66) || (preamp && height == 700 + 52 + 66)
-              || (filter && height == 308 + 104 + 66) || (bass && height == 663 + 104 + 66)
-              || (delayMod && height == 246 + 52 + 66));
+        check(view->getSize(&size) == kResultOk);
+        const auto width = size.getWidth(), height = size.getHeight();
+        constexpr int header = 24;
+        const int face = height - header;
+        // A missing installation always selects the complete built-in bank.
+        // Imported plates have no footer. FETs need the combined ratios row.
+        struct Plate { std::string_view key; int height; };
+        constexpr Plate plates[] = {
+            {"gray", 227}, {"silver", 227}, {"la2", 227}, {"la2a", 227},
+            {"ln", 148 + 44}, {"1176se", 148 + 44}, {"reva", 151 + 44}, {"ae", 151 + 44},
+            {"eqp", 228}, {"maag", 205}, {"helios", 166}, {"pultecpro", 392},
+            {"raw", 694}, {"ampeg", 400}, {"ua610b", 700}, {"moog", 308},
+            {"moogse", 308}, {"subsynth", 663}, {"cs1", 246},
+        };
+        bool fits = width == 820 && face == 280;
+        for (const auto& plate : plates)
+            if (key == plate.key || key == std::string(plate.key) + "st")
+                fits |= width == 820 && face == plate.height;
+        check(fits || (legacy && width == 450 && face == 545) || (neve && width == 451 && face == 700));
         FUnknownPtr<IPlugViewContentScaleSupport> scale(view);
-        check(scale && scale->setContentScaleFactor(1.25f) == kResultTrue);
-        check(view->getSize(&size) == kResultOk && size.getWidth() == 1025 &&
-              size.getHeight() == std::lround(1.25 * height));
+        check(bool(scale));
+        for (const float factor : {.5f, 1.25f, 1.37f, 2.f, 3.f, 1.f}) {
+            check(scale->setContentScaleFactor(factor) == kResultTrue);
+            check(view->getSize(&size) == kResultOk && size.getWidth() == std::lround(float(width) * factor) &&
+                  size.getHeight() == std::lround(float(height) * factor));
+        }
     }
 #else
     check(!controller->createView(ViewType::kEditor));

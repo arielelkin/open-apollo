@@ -653,6 +653,12 @@ impl PluginWindow {
                     m.push(PopupItem::new(name, self.id(Control::PluginWindow(*b))));
                 }
                 m.separator();
+                if let Content::Legacy(p) = &self.content
+                    && p.offers_artwork()
+                {
+                    m.push(PopupItem::new("UA Panel", self.id(Control::PluginElement(0))).ticked(p.has_artwork()));
+                    m.separator();
+                }
                 m.header("Resize Plug-In");
                 for pct in [75u16, 100, 125, 150, 175, 200] {
                     m.push(
@@ -808,7 +814,11 @@ impl PluginWindow {
         }
         let handled = match &mut self.content {
             Content::Spec(p) => p.apply(action, params),
-            Content::Legacy(p) => p.apply(action, params),
+            Content::Legacy(p) => {
+                let handled = p.apply(action, params);
+                if handled { self.popover = None; }
+                handled
+            }
             Content::Generic(g) => g.apply(action, params),
             Content::Web(_) => false,
         };

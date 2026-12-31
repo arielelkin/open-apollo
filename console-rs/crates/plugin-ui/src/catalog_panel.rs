@@ -1,6 +1,7 @@
 //! Optional owner-imported faces for the shared plug-in catalog. The host
 //! keeps its own controls and parameter handling even when artwork is present.
-use crate::artwork::{assets, blit};
+use crate::artwork::{Sprite, SpriteCache, assets, blit};
+use crate::native_switch::NativeSwitch;
 use crate::params::clamp01;
 use crate::spec::ElementKind::{Button, Filmstrip, Image, Knob, Menu, Shape, Switch, Zone};
 use crate::spec::{ActionKind, ElementKind, FrameSourceKind};
@@ -495,6 +496,9 @@ pub struct CatalogPanel {
     assets: Assets,
     controls: Vec<Control>,
     base: Pixmap,
+    cache: SpriteCache,
+    off_plate: Option<(Pixmap, SpriteCache)>,
+    power: Option<NativeSwitch>,
     buttons: Vec<(Rect, usize, Option<f32>)>,
     bounds: Rect,
 }
@@ -578,6 +582,20 @@ impl CatalogPanel {
         base.fill(Color::from_rgba8(25, 32, 38, 255));
         let scale = Transform::from_scale(2., 2.);
         blit(&mut base, &bg, backing, None, scale);
+        // Moog replaces the entire backing when powered off. Keep a separate
+        // cache so incremental redraws always restore the correct background.
+        let mut off_plate = if matches!(effect, MOOG | MOOG_SE) {
+            let off = spec.elements.iter().find(|e| e.id == "P-panel-power-off")?;
+            let sprite = image(off.sprite.as_deref()?)?;
+            if off.kind != Image || off.rect() != bounds || (sprite.width, sprite.height) != (bg.width, bg.height) {
+                return None;
+            }
+            let mut plate = base.clone();
+            blit(&mut plate, &sprite, bounds, None, scale);
+            Some((plate, SpriteCache::default()))
+        } else {
+            None
+        };
 
         // Omit the needle without a meter feed. Leave unbound controls
         // and lamp housings dimmed at their spec defaults on the backing plate.
@@ -612,6 +630,7 @@ impl CatalogPanel {
             }
         }
         let panel = PluginPanel::new(spec, lib, "optical");
+        let power = NativeSwitch::load(&panel, lib, &assets);
         let mut ui = Ui::new(&assets);
         let defaults = MockParams::from_spec(&panel.spec);
         if effect == SUBSYNTH
@@ -628,10 +647,15 @@ impl CatalogPanel {
             if let Draw::Image { key, dst, frame, .. } = cmd
                 && !key.starts_with("runtime:")
                 && !controls.iter().any(|c| c.rect == dst)
+                && !power.as_ref().is_some_and(|p| p.owns(dst))
                 && !(effect == SUBSYNTH && SOLO.contains(&dst))
                 && !(effect == AMPEG && panel.spec.elements.iter().any(|e| e.kind == Filmstrip && e.rect() == dst))
             {
-                blit(&mut base, assets.images.get(&key)?.as_ref(), dst, frame, scale);
+                let sprite = assets.images.get(&key)?;
+                blit(&mut base, &sprite, dst, frame, scale);
+                if let Some((plate, _)) = &mut off_plate {
+                    blit(plate, &sprite, dst, frame, scale);
+                }
             }
         }
         // CS-1 sprites include an opaque rectangular patch of the plate.
@@ -639,9 +663,13 @@ impl CatalogPanel {
         if effect != CS1 {
             let mut shade = Paint::default();
             shade.set_color_rgba8(7, 14, 20, 76);
-            base.fill_rect(tiny_skia::Rect::from_xywh(0., 0., bounds.w, bounds.h)?, &shade, scale, None);
+            let rect = tiny_skia::Rect::from_xywh(0., 0., bounds.w, bounds.h)?;
+            base.fill_rect(rect, &shade, scale, None);
+            if let Some((plate, _)) = &mut off_plate {
+                plate.fill_rect(rect, &shade, scale, None);
+            }
         }
-        Some(Self { panel, assets, controls, base, buttons, bounds })
+        Some(Self { panel, assets, controls, base, off_plate, buttons, bounds, power, cache: SpriteCache::default() })
     }
 
     /// Logical points. The raster uses two pixels per point.
@@ -709,9 +737,27 @@ impl CatalogPanel {
         Some((i as i32, step.unwrap_or(-1.)))
     }
 
+    pub fn power_hit(&self, x: f32, y: f32) -> Option<f32> {
+        self.power.as_ref()?.hit(x, y)
+    }
+
+    pub fn power_rect(&self, area: Rect, powered: bool) -> Option<Rect> {
+        let r = self.power.as_ref()?.rect_for(powered);
+        let s = (area.w / self.bounds.w).min(area.h / self.bounds.h);
+        let face = area.centered(self.bounds.w * s, self.bounds.h * s);
+        Some(Rect::new(face.x + r.x * s, face.y + r.y * s, r.w * s, r.h * s))
+    }
+
     pub fn render(&self, values: &[f32], active: i32) -> ImageData {
-        let mut out = self.base.clone();
+        self.render_power(values, active, true)
+    }
+
+    pub fn render_power(&self, values: &[f32], active: i32, powered: bool) -> ImageData {
+        let mut layers = Vec::with_capacity(self.controls.len() + 2);
         let mut params = MockParams::from_spec(&self.panel.spec);
+        if let Some(power) = &self.power {
+            power.set(&mut params, powered);
+        }
         for (control, &v) in self.controls.iter().zip(values) {
             params.set(control.ordinal, clamp01(v.into()));
         }
@@ -728,9 +774,16 @@ impl CatalogPanel {
                 || (amp && self.panel.spec.elements.iter().any(|e| e.kind == Filmstrip && e.rect() == dst)))
                 && let Some(img) = self.assets.images.get(&key)
             {
-                blit(&mut out, &img, dst, frame, scale);
+                layers.push(Sprite::new(img, dst, frame));
             }
         }
+        if let Some(power) = &self.power {
+            layers.extend(power.sprites(powered));
+        }
+        let mut out = match &self.off_plate {
+            Some((plate, cache)) if !powered => cache.render(plate, layers, scale),
+            _ => self.cache.render(&self.base, layers, scale),
+        };
         if amp {
             let labels = self.panel.spec.step_labels(4).unwrap();
             let chain = &labels[crate::params::step_index(params.value(4).unwrap(), labels.len())];
@@ -760,10 +813,11 @@ impl CatalogPanel {
             }
         }
         for (i, control) in self.controls.iter().enumerate() {
+            if active != i as i32 { continue; }
             let r = control.rect;
             let (x, y) = r.center();
             let mut paint = Paint::default();
-            paint.set_color(if active == i as i32 { Color::WHITE } else { Color::from_rgba8(255, 202, 120, 255) });
+            paint.set_color(Color::WHITE);
             // The sprite bounds include shadows and sometimes the printed
             // scale. Keep focus outlines inside the surrounding labels.
             let path = if self.panel.spec.effect_name == SUBSYNTH && control.kind == Filmstrip {
@@ -814,9 +868,10 @@ impl CatalogPanel {
             }
         }
         for &(r, i, _) in &self.buttons {
+            if active != i as i32 { continue; }
             if amp || matches!(self.panel.spec.effect_name.as_str(), RAW | SUBSYNTH) {
                 let mut paint = Paint::default();
-                paint.set_color(if active == i as i32 { Color::WHITE } else { Color::from_rgba8(255, 202, 120, 255) });
+                paint.set_color(Color::WHITE);
                 let (x, y, radius) = if amp {
                     (r.x + 22., r.y + 12., 13.)
                 } else if self.panel.spec.effect_name == SUBSYNTH {
@@ -842,16 +897,28 @@ impl CatalogPanel {
         values: &[f32],
         active: i32,
     ) -> Vec<(Rect, usize, Option<f32>)> {
+        self.build_with_steps_power(ui, area, values, active, true)
+    }
+
+    pub fn build_with_steps_power(
+        &self,
+        ui: &mut Ui,
+        area: Rect,
+        values: &[f32],
+        active: i32,
+        powered: bool,
+    ) -> Vec<(Rect, usize, Option<f32>)> {
         let s = (area.w / self.bounds.w).min(area.h / self.bounds.h);
         let face = area.centered(self.bounds.w * s, self.bounds.h * s);
         let mut hash = DefaultHasher::new();
         self.panel.spec.effect_name.hash(&mut hash);
         active.hash(&mut hash);
+        powered.hash(&mut hash);
         for v in values {
             v.to_bits().hash(&mut hash);
         }
         if let Some(key) =
-            ui.assets.images.put_raster("panel/optical/art", hash.finish(), || Some(self.render(values, active)))
+            ui.assets.images.put_raster("panel/optical/art", hash.finish(), || Some(self.render_power(values, active, powered)))
         {
             ui.image(&key, face, None, None, 1.);
         }

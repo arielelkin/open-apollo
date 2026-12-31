@@ -1,11 +1,11 @@
 use houston::{Appearance, ImageCache, Rect, Resources};
-use plugin_ui::neve::NevePanel;
+use plugin_ui::neve::{NevePanel, NeveStripPanel};
 use rack::{Assets, Control, Ui};
 use std::sync::Arc;
 
 #[test]
 #[ignore = "requires both 88RS specs and their imported artwork"]
-fn installed_neve_console_and_vst3_only_edit_five_controls() {
+fn installed_neve_five_control_console_keeps_its_eq_bank() {
     let resources = Resources { root: "/nonexistent".into(), console_version: None };
     let assets = Assets::from_parts(resources.clone(), Appearance::default(), Arc::new(ImageCache::new(resources)));
     for (legacy, height, y, eq_y) in
@@ -32,8 +32,16 @@ fn installed_neve_console_and_vst3_only_edit_five_controls() {
                 idle.rgba[p..p + 240] != changed.rgba[p..p + 240]
             }));
         }
-        for (i, step) in [0, 1, 1].into_iter().enumerate() {
-            assert_eq!(ui.hits[4 + i].id.control, Control::PluginStep(4, step));
+        // The small artwork toggle and the two named EQ buttons share
+        // actions. Check the actual click positions, not insertion order.
+        for (x, y, step) in [(227., eq_y, 1), (693., 35., 0), (764., 35., 1)] {
+            let hit = ui
+                .hits
+                .iter()
+                .rev()
+                .find(|h| h.rect.contains(face.x + x * 0.5, face.y + y * 0.5))
+                .expect("clickable EQ switch");
+            assert_eq!(hit.id.control, Control::PluginStep(4, step));
         }
         assert_eq!(panel.hit(227., eq_y, false), Some((4, 1.)));
         assert_eq!(panel.hit(227., eq_y, true), Some((4, 0.)));
@@ -97,4 +105,64 @@ fn no_five_control_face_with_missing_art_or_incompatible_bindings() {
     fs::write(&file, spec.to_string()).unwrap();
     assert!(load().is_none());
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+#[ignore = "requires both 88RS specs and their imported artwork"]
+fn installed_neve_full_strip_console_and_host_agree_on_every_control() {
+    let catalog: serde_json::Value = serde_json::from_str(include_str!("../../../../vst3/classics.json")).unwrap();
+    let resources = Resources { root: "/nonexistent".into(), console_version: None };
+    let assets = Assets::from_parts(resources.clone(), Appearance::default(), Arc::new(ImageCache::new(resources)));
+    for (legacy, key, size, count) in [(false, "neve88", (451, 700), 39), (true, "neve88legacy", (450, 545), 38)] {
+        let console = NeveStripPanel::locate(legacy).expect("extended Console strip");
+        let host = NeveStripPanel::locate_host(legacy).expect("VST3 strip");
+        assert_eq!(host.control_count(), count);
+        assert_eq!(host.size(), size);
+        assert_eq!(console.size(), size);
+        let face = Rect::new(0., 0., size.0 as f32, size.1 as f32);
+        let power = host.power_rect(face).unwrap();
+        assert_eq!(console.power_rect(face), Some(power));
+        let mut values = vec![0.; count];
+        let (x, y) = power.center();
+        assert_eq!(host.hit_values(x, y, &values), None);
+        if !legacy {
+            for (x, y) in [(42., 21.), (48., 74.), (103., 109.), (107., 330.)] {
+                assert_eq!(host.hit_values(x, y, &values), None);
+            }
+        }
+        let bank = &catalog[key];
+        let ordinals =
+            bank["ordinals"].as_array().unwrap().iter().map(|k| (k.as_u64().unwrap() as u16, 0.)).collect::<Vec<_>>();
+        let mut ui = Ui::new(&assets);
+        let hits = console.build_power(&mut ui, face, &ordinals, true).unwrap();
+        assert!(ui.hits.is_empty());
+        assert_eq!(hits.len(), count);
+        let idle = host.render_power(&values, -1, true);
+        assert_eq!((idle.width, idle.height), (2 * size.0, 2 * size.1));
+        let changed = |r: Rect, next: &houston::ImageData| {
+            (2 * r.y as usize..2 * r.max_y() as usize).any(|row| {
+                let start = 4 * (row * idle.width as usize + 2 * r.x as usize);
+                let end = start + 8 * r.w as usize;
+                idle.rgba[start..end] != next.rgba[start..end]
+            })
+        };
+        let bypassed = host.render_power(&values, -1, false);
+        assert!(changed(power, &bypassed));
+        for i in 0..count {
+            let rect = hits.iter().find(|(_, k)| *k == i).unwrap().0;
+            let (x, y) = rect.center();
+            let toggle = bank["maxima"][i] == 1;
+            assert_eq!(host.hit_values(x, y, &values), Some((i as i32, if toggle { 1. } else { -1. })));
+            assert!(!changed(rect, &bypassed), "{key} bypass changed control {i}");
+            values[i] = 1.;
+            assert_eq!(host.hit_values(x, y, &values), Some((i as i32, if toggle { 0. } else { -1. })));
+            let edited = host.render_power(&values, -1, true);
+            assert!(changed(rect, &edited), "{key} unchanged control {i}");
+            assert!(!changed(power, &edited), "{key} control {i} changed power");
+            values[i] = 0.;
+        }
+        assert!(idle.rgba == host.render_power(&values, -1, true).rgba);
+        assert!(host.hit_values(254., 130., &values[..5]).is_none());
+        assert!(console.build_power(&mut ui, face, &[(if legacy { 38 } else { 44 }, 1.)], true).is_none());
+    }
 }

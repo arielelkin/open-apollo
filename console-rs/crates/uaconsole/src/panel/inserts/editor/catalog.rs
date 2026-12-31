@@ -47,7 +47,9 @@ pub(super) fn draw(
     positions: InputPositions,
     active: Option<usize>,
     artwork: Option<&CatalogPanel>,
-) {
+    art_only: bool,
+) -> Option<Rect> {
+    let mut power = None;
     ui.fill(face, BASE);
     let control = |i: usize, step: Option<f32>| {
         let maximum = fx.effect.maximum(i);
@@ -64,17 +66,19 @@ pub(super) fn draw(
     };
     let (grid, cols) = if let Some(panel) = artwork {
         let (cols, readout) = readout(fx, face.w);
-        let art = face.inset(0., 0., 0., readout);
+        let art = if art_only { face } else { face.inset(0., 0., 0., readout) };
         let values = positions.iter().enumerate()
             .map(|(i, &v)| v as f32 / fx.effect.maximum(i) as f32)
             .collect::<Vec<_>>();
-        let regions = panel.build_with_steps(ui, art, &values, active.map_or(-1, |i| i as i32));
+        let regions = panel.build_with_steps_power(ui, art, &values, active.map_or(-1, |i| i as i32), !fx.bypassed);
+        power = panel.power_rect(art, !fx.bypassed);
         for (rect, i, step) in regions {
             if i < positions.len() {
                 let (id, kind) = control(i, step);
                 ui.hit(rect, id, kind);
             }
         }
+        if art_only { return power; }
         // Keep all confirmed choices available, including combinations
         // without a dedicated button on the face.
         let mut row = face.inset(3., art.h, 3., 0.);
@@ -142,4 +146,5 @@ pub(super) fn draw(
         let (id, kind) = control(i, None);
         ui.hit(cell, id, kind);
     }
+    power
 }

@@ -120,6 +120,8 @@ fn installed_legacy() {
         assert_eq!(panel.hit(x, y), Some((4, i as f32 / 4.)));
     }
     assert_eq!(panel.hit(712., 100.), None);
+    assert_eq!(panel.hit(712., 85.), Some((-2, 0.)));
+    assert_eq!(panel.hit(712., 161.), Some((-2, 1.)));
     assert_eq!(panel.hit(610., 115.), None);
     let idle = panel.render(DEFAULTS, f32::NAN, -1);
     let left = panel.render(DEFAULTS, 0., -1);
@@ -148,6 +150,9 @@ fn installed_legacy_console() {
     let button = id(Control::PluginElement(0));
     let mut ui = Ui::new(&assets);
     let rect = win.build(&mut ui, (10., 20.), &params).editor;
+    assert!(ui.hit_rect(&button).is_none());
+    win.apply(&Action::Tap(id(Control::PluginWindow(rack::PluginWindowButton::More))), &mut params);
+    win.build_popover(&mut ui, (10., 20.), &params);
     assert!(ui.hit_rect(&button).is_some());
     let raster = || assets.images.get("runtime:plugin//slot/legacy/").unwrap();
     let imported = raster();
@@ -180,6 +185,24 @@ fn installed_legacy_console() {
     assert!(params.events.is_empty());
     win.apply(&Action::Tap(id(Control::PluginElement(0))), &mut params);
     assert!(imported.rgba == draw(&win, &params).rgba);
+
+    // GR must restore the row that disabled processing, not toggle
+    // the already live slot. The generic mixer has both independent rows.
+    for (row, step) in [(5, 3), (6, 1)] {
+        params.params[row].value = 0.;
+        let mut frame = Ui::new(&assets);
+        let face = win.build(&mut frame, (10., 20.), &params).editor;
+        let gr = frame
+            .hits
+            .iter()
+            .rev()
+            .find(|h| h.rect.contains(face.x + 0.75 * 712., face.y + 0.75 * 85.))
+            .expect("clickable GR");
+        assert_eq!(gr.id, id(Control::PluginStep(row as u16, step)));
+        win.apply(&Action::Tap(gr.id.clone()), &mut params);
+        assert!(win.chrome.power);
+        assert_eq!(params.params[row].value, 1.);
+    }
     let physical = LegacyEditor::for_input("/input".into());
     let mut ui = Ui::new(&assets);
     physical.build_with_needle(&mut ui, rect, &LegacyEditor::preview(), true, f32::NAN);

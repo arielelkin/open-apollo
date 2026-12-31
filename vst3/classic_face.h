@@ -133,6 +133,13 @@ constexpr int choice(int count, int current, int delta) {
     return std::clamp(current + delta, 0, count - 1);
 }
 
+// On the compact vertical list, wheel up moves to the row above. On
+// artwork, wheel up increases a dial or advances along the ratio strip.
+constexpr int wheelChoice(int count, int current, int direction, bool artwork) {
+    return artwork ? std::clamp(current + direction, 0, count - 1)
+                   : choice(count, current, -direction);
+}
+
 inline void selector(cairo_t* c, size_t i, double value) {
     const int count = int(maxima[i]) + 1;
     const int current = int(std::lround(value * maxima[i]));
@@ -191,6 +198,10 @@ inline int hit(int x, int y, const double* values, float& step, size_t page = 0)
 }
 
 inline void draw(cairo_t* c, const double* values, int active, size_t page = 0) {
+    double left, top, right, bottom;
+    cairo_clip_extents(c, &left, &top, &right, &bottom);
+    if (bottom <= 0 || top >= 280 || right <= 0 || left >= 820)
+        return;
     cairo_save(c);
     gradient(c, 0, 280, 0x384146, 0x20262b);
     cairo_rectangle(c, 0, 0, 820, 280);
@@ -215,6 +226,10 @@ inline void draw(cairo_t* c, const double* values, int active, size_t page = 0) 
             reverb ? "REVERB  ·  MONO" : equalizer ? "EQ  ·  MONO" : "DYNAMICS  ·  MONO",
             11, steel);
     for (size_t i = page * columns; i < std::min(knobCount, (page + 1) * columns); ++i) {
+        // The editor invalidates one column at a time during a drag.
+        if (right <= center(i) - pitch / 2 || left >= center(i) + pitch / 2 ||
+            bottom <= 56 || top >= 268)
+            continue;
         const bool editing = int(i) == active;
         caption(c, center(i), 85, legend(knobs[i].label).c_str(), 16, editing ? accent : paper);
         if (knobs[i].steps[0])

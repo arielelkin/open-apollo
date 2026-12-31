@@ -104,6 +104,7 @@ impl Keyboard {
                 // Keep focus on the same toggle parameter as its next value changes.
                 rows.get(*index).filter(|hit| match (&hit.id.control, control) {
                     (Control::PluginStep(a, _), Control::PluginStep(b, _)) => a == b,
+                    (Control::Desktop(a), Control::Desktop(b)) if a.starts_with("power ") && b.starts_with("power ") => true,
                     (current, focused) => current == focused,
                 }).map(|_| *index)
             }
@@ -115,10 +116,11 @@ impl Keyboard {
     pub fn sync_menu(&mut self, view: &mut rack::ViewState, hits: &[Hit]) {
         if !hits.first().is_some_and(inserts::dismiss) { view.input_menu = None; }
         if view.input_menu.is_none() { view.input_filter.clear(); }
-        // The only keyboard row of a read-only editor is Close. If access
-        // returns, don't let an arrow key turn the knob now in its place.
+        // If access returns, don't let a focused dismissal turn the knob
+        // now in its place. A momentary loss of the separate power action
+        // while a parameter write settles must not clear parameter focus.
         let editor_rows = if hits.first().is_some_and(|h| inserts::editor::belongs(&h.id)) {
-            rows(hits).len()
+            rows(hits).iter().filter(|h| matches!(h.id.control, Control::PluginParam(_) | Control::PluginStep(..))).count()
         } else { 0 };
         if view.input_menu.is_none() || self.modal != view.input_menu || self.editor_rows != editor_rows {
             self.menu_focus = None;

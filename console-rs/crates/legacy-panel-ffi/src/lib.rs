@@ -1,7 +1,7 @@
 //! Single-threaded host adapter. See legacy.h for the buffer sizes and ownership contract.
 use plugin_ui::catalog_panel::CatalogPanel;
 use plugin_ui::legacy::{LegacyPanel, SIZE};
-use plugin_ui::neve::NevePanel;
+use plugin_ui::neve::{NeveHostPanel, NeveStripPanel};
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -38,7 +38,7 @@ pub unsafe extern "C" fn oa_legacy_render(
     active: i32,
 ) -> i32 {
     unsafe {
-        oa_legacy_render_sized(panel, rgba, (SIZE.0 * SIZE.1 * 4) as usize, SIZE.0, SIZE.1, values, needle, active)
+        oa_legacy_render_sized(panel, rgba, (SIZE.0 * SIZE.1 * 4) as usize, SIZE.0, SIZE.1, values, needle, active, 0)
     }
 }
 
@@ -54,6 +54,7 @@ pub unsafe extern "C" fn oa_legacy_render_sized(
     values: *const [f32; 5],
     needle: f32,
     active: i32,
+    bypassed: i32,
 ) -> i32 {
     let (Some(panel), Some(values)) = (unsafe { (panel.as_mut(), values.as_ref()) }) else { return 0 };
     if rgba.is_null() || u64::from(width) * u64::from(height) > (capacity / 4) as u64 {
@@ -63,7 +64,7 @@ pub unsafe extern "C" fn oa_legacy_render_sized(
         if !panel.resize((width, height)) {
             return 0;
         }
-        let image = panel.render(*values, needle, active);
+        let image = panel.render_power(*values, needle, active, bypassed == 0);
         unsafe { std::ptr::copy_nonoverlapping(image.rgba.as_ptr(), rgba, image.rgba.len()) };
         1
     }))
@@ -83,14 +84,14 @@ pub unsafe extern "C" fn oa_legacy_hit(panel: *const LegacyPanel, x: i32, y: i32
 }
 
 pub enum ClassicPanel {
-    Neve(NevePanel),
+    Neve(NeveHostPanel),
     Catalog(CatalogPanel),
 }
 
 impl ClassicPanel {
     fn control_count(&self) -> usize {
         match self {
-            Self::Neve(_) => 5,
+            Self::Neve(face) => face.control_count(),
             Self::Catalog(face) => face.control_count(),
         }
     }
@@ -113,8 +114,8 @@ pub unsafe extern "C" fn oa_classic_create(key: *const c_char, width: *mut u32, 
     catch_unwind(|| {
         let key = unsafe { CStr::from_ptr(key) }.to_str().ok()?;
         let panel = match key {
-            "neve88" | "neve88st" => ClassicPanel::Neve(NevePanel::locate(false)?),
-            "neve88legacy" | "neve88legst" => ClassicPanel::Neve(NevePanel::locate(true)?),
+            "neve88" | "neve88st" => ClassicPanel::Neve(NeveStripPanel::locate_host(false)?),
+            "neve88legacy" | "neve88legst" => ClassicPanel::Neve(NeveStripPanel::locate_host(true)?),
             _ => ClassicPanel::Catalog(CatalogPanel::locate(key)?),
         };
         unsafe { (*width, *height) = panel.size() };
@@ -144,6 +145,7 @@ pub unsafe extern "C" fn oa_classic_render_values(
     values: *const f32,
     count: usize,
     active: i32,
+    bypassed: i32,
 ) -> i32 {
     let Some(panel) = (unsafe { panel.as_ref() }) else { return 0 };
     let needed = panel.control_count();
@@ -158,8 +160,8 @@ pub unsafe extern "C" fn oa_classic_render_values(
     }
     catch_unwind(AssertUnwindSafe(|| {
         let image = match panel {
-            ClassicPanel::Neve(face) => face.render(*values.first_chunk::<5>().unwrap(), active),
-            ClassicPanel::Catalog(face) => face.render(values, active),
+            ClassicPanel::Neve(face) => face.render_power(values, active, bypassed == 0),
+            ClassicPanel::Catalog(face) => face.render_power(values, active, bypassed == 0),
         };
         if image.rgba.len() != bytes {
             return 0;
@@ -188,8 +190,16 @@ pub unsafe extern "C" fn oa_classic_hit_values(
         return -1;
     }
     let values = unsafe { std::slice::from_raw_parts(values, needed) };
+    let power = match panel {
+        ClassicPanel::Neve(face) => face.power_bounds().filter(|r| r.contains(x, y)).map(|_| -1.),
+        ClassicPanel::Catalog(face) => face.power_hit(x, y),
+    };
+    if let Some(value) = power {
+        *choice = value;
+        return -2;
+    }
     let hit = match panel {
-        ClassicPanel::Neve(face) => face.hit(x, y, values[4] >= 0.5),
+        ClassicPanel::Neve(face) => face.hit_values(x, y, values),
         ClassicPanel::Catalog(face) => face.hit_values(x, y, values),
     };
     let (index, step) = hit.unwrap_or((-1, -1.));
@@ -208,7 +218,7 @@ mod tests {
 
     unsafe fn draw_classic(panel: *const ClassicPanel, pixels: &mut [u8], values: &[f32], active: i32) -> i32 {
         unsafe {
-            oa_classic_render_values(panel, pixels.as_mut_ptr(), pixels.len(), values.as_ptr(), values.len(), active)
+            oa_classic_render_values(panel, pixels.as_mut_ptr(), pixels.len(), values.as_ptr(), values.len(), active, 0)
         }
     }
 
@@ -224,9 +234,10 @@ mod tests {
             unsafe {
                 let panel = oa_classic_create(key.as_ptr(), &mut width, &mut height);
                 assert!(!panel.is_null());
-                assert_eq!((width, height), (820, expected));
-                let mut pixels = vec![0; 820 * height as usize * 16];
-                let mut values = [0.5, 0.5, 0.5, 0.5, 0.];
+                assert_eq!((width, height), (if expected == 700 { 451 } else { 450 }, expected));
+                let mut pixels = vec![0; (width * height * 16) as usize];
+                let mut values = vec![0.; if expected == 700 { 39 } else { 38 }];
+                values[..4].fill(0.5);
                 let short = pixels.len() - 1;
                 assert_eq!(draw_classic(panel, &mut pixels[..short], &values, -1), 0);
                 assert_eq!(draw_classic(panel, &mut pixels, &values, -1), 1);
@@ -238,7 +249,14 @@ mod tests {
                 values[4] = 1.;
                 assert_eq!(hit_classic(panel, 227., eq_y, &values, &mut step), 4);
                 assert_eq!(step, 0.);
-                assert_eq!(hit_classic(panel, 40., 100., &values, &mut step), -1);
+                // The same point is Gate Hysteresis in Legacy, and the
+                // unsupported Line Gain on the modern 88RS.
+                let at_input = hit_classic(panel, 40., 100., &values, &mut step);
+                assert_eq!(at_input, if expected == 700 { -1 } else { 6 }, "{key:?}");
+                if expected == 545 {
+                    assert_eq!(step, -1.);
+                }
+                assert_eq!(hit_classic(panel, 0., 0., &values, &mut step), -1);
                 oa_classic_destroy(panel);
             }
         }
@@ -376,7 +394,9 @@ mod tests {
                         assert_eq!(step, 1. - mode);
                     }
                 }
-                for (x, y) in [(475., 110.), (475., 197.), (800., 175.), (800., 80.)] {
+                assert_eq!(hit_classic(panel, 800., 175., &values, &mut step), -2);
+                assert_eq!(step, -1.);
+                for (x, y) in [(475., 110.), (475., 197.), (800., 80.)] {
                     assert_eq!(hit_classic(panel, x, y, &values, &mut step), -1);
                 }
                 oa_classic_destroy(panel);
@@ -406,9 +426,96 @@ mod tests {
                     assert_eq!(hit_classic(panel, 597., y, &values, &mut step), 4);
                     assert_eq!(step, if legacy { i as f32 / 4. } else { (i + 1) as f32 / 10. });
                 }
-                for (x, y) in [(231., 49.), (231., 125.), (834., 40.)] {
+                for (y, desired) in [(40., 0.), (129., 1.)] {
+                    assert_eq!(hit_classic(panel, 834., y, &values, &mut step), -2, "{key:?}");
+                    assert_eq!(step, desired);
+                }
+                for (x, y) in [(231., 49.), (231., 125.), (834., 72.), (834., 100.)] {
                     assert_eq!(hit_classic(panel, x, y, &values, &mut step), -1);
                 }
+                oa_classic_destroy(panel);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires imported Moog artwork for both power states"]
+    fn moog_power_toggles_the_panel_and_filter_bypass_is_inert() {
+        for (key, bypass_x) in [(c"moog", 399.), (c"moogst", 399.), (c"moogse", 361.), (c"moogsest", 361.)] {
+            let (mut width, mut height, mut step) = (0, 0, 0.);
+            unsafe {
+                let panel = oa_classic_create(key.as_ptr(), &mut width, &mut height);
+                assert!(!panel.is_null(), "{key:?}");
+                let values = vec![0.5; (*panel).control_count()];
+                assert_eq!(hit_classic(panel, bypass_x, 154., &values, &mut step), -1);
+                assert_eq!(hit_classic(panel, 361., 243., &values, &mut step), -2);
+                assert_eq!(step, -1.);
+                let mut pixels = vec![0; (width * height * 16) as usize];
+                assert_eq!(draw_classic(panel, &mut pixels, &values, -1), 1);
+                let original = pixels.clone();
+                assert_eq!(
+                    oa_classic_render_values(
+                        panel,
+                        pixels.as_mut_ptr(),
+                        pixels.len(),
+                        values.as_ptr(),
+                        values.len(),
+                        -1,
+                        1
+                    ),
+                    1
+                );
+                let changed = pixels.chunks_exact(4).zip(original.chunks_exact(4)).filter(|(a, b)| a != b).count();
+                assert!(changed > 49 * 27 * 4, "{key:?}: expected dimmed backing");
+                assert_eq!(draw_classic(panel, &mut pixels, &values, -1), 1);
+                assert!(pixels == original, "{key:?}: stale redraw after re-enable");
+                oa_classic_destroy(panel);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires imported artwork for both switch states"]
+    fn native_bypass_only_changes_the_host_switch_and_lamp() {
+        for (key, x, y) in [
+            (c"la2", 801., 178.),
+            (c"gray", 801., 178.),
+            (c"silver", 801., 178.),
+            (c"la2a", 800., 178.),
+            (c"helios", 508., 44.),
+            (c"eqp", 815., 198.),
+            (c"neve88", 225., 652.),
+            (c"neve88legacy", 376., 499.),
+            (c"ae", 834., 129.),
+            (c"reva", 834., 129.),
+            (c"lnst", 834., 129.),
+            (c"1176se", 834., 129.),
+        ] {
+            let (mut width, mut height, mut step) = (0, 0, 0.);
+            unsafe {
+                let panel = oa_classic_create(key.as_ptr(), &mut width, &mut height);
+                assert!(!panel.is_null(), "{key:?}");
+                let values = vec![0.5; (*panel).control_count()];
+                assert_eq!(hit_classic(panel, x, y, &values, &mut step), -2, "{key:?}");
+                let mut pixels = vec![0; (width * height * 16) as usize];
+                assert_eq!(draw_classic(panel, &mut pixels, &values, -1), 1);
+                let original = pixels.clone();
+                assert_eq!(
+                    oa_classic_render_values(
+                        panel,
+                        pixels.as_mut_ptr(),
+                        pixels.len(),
+                        values.as_ptr(),
+                        values.len(),
+                        -1,
+                        1
+                    ),
+                    1
+                );
+                let changed = pixels.chunks_exact(4).zip(original.chunks_exact(4)).filter(|(a, b)| a != b).count();
+                assert!(changed > 0 && changed < pixels.len() / 16, "{key:?} {changed}");
+                assert_eq!(draw_classic(panel, &mut pixels, &values, -1), 1);
+                assert!(pixels == original, "{key:?}: stale redraw after re-enable");
                 oa_classic_destroy(panel);
             }
         }
@@ -432,7 +539,7 @@ mod tests {
             let original = pixels.clone();
             pixels.resize(4 * original.len(), 0);
             let mut draw =
-                |len, w, h| oa_legacy_render_sized(panel, pixels.as_mut_ptr(), len, w, h, &DEFAULTS, f32::NAN, -1);
+                |len, w, h| oa_legacy_render_sized(panel, pixels.as_mut_ptr(), len, w, h, &DEFAULTS, f32::NAN, -1, 0);
             assert_eq!(draw(original.len(), 1640, 560), 0);
             assert_eq!(draw(4 * original.len(), u32::MAX, u32::MAX), 0);
             assert_eq!(draw(4 * original.len(), 1640, 560), 1);

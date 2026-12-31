@@ -211,17 +211,17 @@ int main(int argc, char** argv) {
             ViewRect size;
             check(view->getSize(&size) == kResultOk && size.getWidth() == width && size.getHeight() == height);
         };
-        dimensions(820, 346);
+        dimensions(820, 304);
         check(scale->setContentScaleFactor(2.f) == kResultTrue);
-        dimensions(1640, 692);
+        dimensions(1640, 608);
         check(scale->setContentScaleFactor(0.f) != kResultTrue);
-        dimensions(1640, 692);
+        dimensions(1640, 608);
         check(scale->setContentScaleFactor(4.f) == kResultTrue);
-        dimensions(2460, 1038);
+        dimensions(2460, 912);
         check(scale->setContentScaleFactor(1.25f) == kResultTrue);
-        dimensions(1025, 433);
+        dimensions(1025, 380);
         check(scale->setContentScaleFactor(1.f) == kResultTrue);
-        dimensions(820, 346);
+        dimensions(820, 304);
     }
 #endif
     FUnknownPtr<IAudioProcessor> processor(component);

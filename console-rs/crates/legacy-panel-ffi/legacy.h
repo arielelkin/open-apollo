@@ -19,8 +19,10 @@ int oa_legacy_render(void* panel, uint8_t* rgba, const float* values, float need
 // Same contract at a requested resolution, with capacity in bytes. Hit coordinates
 // stay in the 820 x 280 design space, independent of output resolution.
 int oa_legacy_render_sized(void* panel, uint8_t* rgba, size_t capacity, uint32_t width,
-                           uint32_t height, const float* values, float needle, int active);
-// Returns the parameter index or -1. Writes -1 for drag, normalized step for tap.
+                           uint32_t height, const float* values, float needle, int active, int bypassed);
+// Returns the parameter index, -1 for no hit or -2 for host bypass.
+// Writes -1 for drag or toggle, normalized step for tap. A bypass hit
+// with an explicit step means engage (0) or bypass (1).
 int oa_legacy_hit(void* panel, int x, int y, float* choice);
 
 // Optional locally installed classic artwork. Null selects the built-in face.
@@ -29,9 +31,9 @@ void* oa_classic_create(const char* key, uint32_t* width, uint32_t* height);
 void oa_classic_destroy(void* panel);
 // Render normalized catalog controls at 2x into width * height * 16 packed RGBA8 bytes.
 int oa_classic_render_values(void* panel, uint8_t* rgba, size_t capacity,
-                             const float* values, size_t count, int active);
+                             const float* values, size_t count, int active, int bypassed);
 // Use the same value bank as render_values. Coordinates are logical points.
-// Choice follows oa_legacy_hit.
+// Return value and choice follow oa_legacy_hit.
 int oa_classic_hit_values(void* panel, float x, float y, const float* values,
                           size_t count, float* choice);
 

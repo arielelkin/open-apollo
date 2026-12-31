@@ -385,7 +385,7 @@ impl Desktop {
         changed
     }
 
-    pub(crate) fn control_session(&self) -> Option<u64> {
+    pub fn control_session(&self) -> Option<u64> {
         (self.phase() == "ready" && !self.awaiting_start && !self.close_pending() && !self.recording())
             .then_some(self.session)
     }
@@ -797,7 +797,8 @@ mod tests {
         let (_, rx) = mpsc::channel();
         let make = |generation, bypassed| json!({"active":"1176-mon","bypassed":bypassed,
             "editor":{"generation":generation,"positions":[0,0,0,0,0],"pending":false,"reason":null}});
-        let first = make(7, true);
+        let mut first = make(7, true);
+        first["editor"]["reason"] = json!("Bypassed");
         let mut d = Desktop { rx, status: json!({"phase":"ready","input_fx":[{
             "active":"1176-mon","editor":first["editor"],"mode":"mon","bypassed":true,
             "choices":[{"id":"1176-mon","name":"1176 · MON"},{"id":"1176-rec","name":"1176 · REC"},
@@ -805,6 +806,7 @@ mod tests {
             "slots":[first,make(8,false)],"limit":4,"saved":"mon","saved_generation":0
         }]}), close_pending: Cell::new(false), session:1, menu_generation:0, awaiting_start:false };
         let fx = d.input_fx(0).unwrap();
+        assert_eq!(fx.editor_for(7).unwrap().reason, Some("Bypassed"));
         assert!(!fx.editor_for(7).unwrap().enabled());
         assert!(fx.editor_for(6).is_none());
         assert_eq!(fx.editor_for(8).unwrap().command(0, Some((4, 1))).unwrap(), "input-control 0 8 set 4 1");

@@ -133,6 +133,7 @@ impl Driver {
     fn rebuild(&mut self) {
         let (w, h) = layout_for(&*self.model, &self.mixer).size();
         self.overlays.sync(&mut *self.model);
+        self.overlays.input_editor.sync_power(&*self.model, &mut self.mixer.input_menu);
         self.frame = build_frame(&self.assets, &*self.model, &self.mixer, &mut self.overlays,
                                  Rect::new(0.0, 0.0, w, h), None, &mut self.panel_meters);
         if let Some(panel) = crate::panel::observer(&*self.model) {
@@ -453,7 +454,11 @@ impl Driver {
                         "right" => NamedKey::ArrowRight,
                         "escape" => {
                             crate::panel::cancel_drag(&mut *self.model, &mut self.interaction);
-                            self.panel_keyboard.escape(&mut self.mixer);
+                            self.overlays.input_editor.cancel();
+                            self.panel_keyboard.cancel_hold();
+                            if !self.overlays.input_editor.close_options() {
+                                self.panel_keyboard.escape(&mut self.mixer);
+                            }
                             self.rebuild();
                             return Ok(());
                         }

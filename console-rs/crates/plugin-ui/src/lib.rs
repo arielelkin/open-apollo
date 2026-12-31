@@ -28,6 +28,7 @@ pub mod library;
 pub mod legacy;
 pub mod meters;
 pub mod neve;
+mod native_switch;
 pub mod catalog_panel;
 pub mod panel;
 pub mod params;

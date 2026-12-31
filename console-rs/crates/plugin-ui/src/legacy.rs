@@ -6,9 +6,9 @@ use std::fmt::Write;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use houston::{ImageCache, ImageData, Rect, Rgba};
+use houston::{ImageCache, ImageData, Rect};
 use parking_lot::Mutex;
-use rack::{Action, Align, Control, ControlId, HitKind, Ui};
+use rack::{Action, Control, ControlId, HitKind, Ui};
 use resvg::usvg;
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
@@ -173,7 +173,11 @@ impl LegacyPanel {
 
     /// The needle uses the calibrated 0..1 travel. NaN means unavailable, including offline.
     pub fn render(&self, values: [f32; 5], needle: f32, active: i32) -> ImageData {
-        self.render_mode(values, needle, active, [1., 1.])
+        self.render_power(values, needle, active, true)
+    }
+
+    pub fn render_power(&self, values: [f32; 5], needle: f32, active: i32, powered: bool) -> ImageData {
+        self.render_mode(values, if powered { needle } else { f32::NAN }, active, [u8::from(powered) as f32; 2])
     }
 
     fn render_mode(&self, values: [f32; 5], needle: f32, active: i32, mode: [f32; 2]) -> ImageData {
@@ -289,7 +293,25 @@ impl LegacyEditor {
         }
     }
 
-    /// The physical insert has no artwork toggle or extra parameter rows.
+    pub fn has_artwork(&self) -> bool {
+        self.panel.art.is_some()
+    }
+
+    pub fn set_artwork(&mut self, enabled: bool) -> bool {
+        self.panel.set_artwork(enabled)
+    }
+
+    pub fn power_rect(&self, face: Rect, powered: bool) -> Option<Rect> {
+        let r = self.panel.art.as_ref()?.power_rect(powered)?;
+        let (sx, sy) = (face.w / SIZE.0 as f32, face.h / SIZE.1 as f32);
+        Some(Rect::new(face.x + sx * r.x, face.y + sy * r.y, sx * r.w, sy * r.h))
+    }
+
+    pub(crate) fn offers_artwork(&self) -> bool {
+        self.art_roots.is_some() && !self.art_failed
+    }
+
+    /// The physical insert uses its host's Options menu.
     pub fn for_input(target: Arc<str>) -> Self {
         let mut editor = Self::new(target, None);
         // Only one physical strip editor is visible. Keep instance
@@ -351,10 +373,9 @@ impl LegacyEditor {
         let extra = self.extra(params);
         rect.h -= extra;
         let values = std::array::from_fn(|i| params.normalized(i as u16).map_or(DEFAULTS[i], |v| v as f32));
-        let mode = [
-            params.normalized(5).unwrap_or(1.) as f32,
-            if slot_power { params.normalized(6).unwrap_or(1.) as f32 } else { 0. },
-        ];
+        let powered = slot_power && params.normalized(6).unwrap_or(1.) >= 0.5;
+        let mode = if powered { [params.normalized(5).unwrap_or(1.) as f32, 1.] } else { [0.; 2] };
+        let needle = if powered { needle } else { f32::NAN };
         let mut hash = DefaultHasher::new();
         values.map(f32::to_bits).hash(&mut hash);
         needle.to_bits().hash(&mut hash);
@@ -368,23 +389,6 @@ impl LegacyEditor {
             ui.image(&key, rect, None, None, 1.);
         }
         let (sx, sy) = (rect.w / SIZE.0 as f32, rect.h / SIZE.1 as f32);
-        if self.art_roots.is_some() {
-            let button = Rect::new(rect.x + 350. * sx, rect.y + 11. * sy, 120. * sx, 29. * sy);
-            let on = self.panel.art.is_some();
-            let label = if self.art_failed { "NO UA ART" } else { "UA PANEL" };
-            ui.fill(button, if on { Rgba::rgb8(250, 194, 114) } else { Rgba::rgb8(23, 28, 32) });
-            ui.text(
-                label,
-                Ui::plain_style("Helvetica", 12. * sy, true, if on { Rgba::BLACK } else { Rgba::WHITE }),
-                button,
-                Align::Center,
-            );
-            ui.hit(
-                button,
-                ControlId { strip: self.rows.target().clone(), control: Control::PluginElement(0) },
-                HitKind::Tap,
-            );
-        }
         let native = self.panel.art.is_none();
         let imported = self.panel.art.iter().flat_map(|art| art.regions());
         for (r, k, step) in regions().filter(|_| native).chain(imported) {
@@ -399,6 +403,22 @@ impl LegacyEditor {
             };
             let hit = Rect::new(rect.x + r.x * sx, rect.y + r.y * sy, r.w * sx, r.h * sy);
             ui.hit(hit, ControlId { strip: self.rows.target().clone(), control }, kind);
+        }
+        // In the generic mixer the native Meter and Power rows can each
+        // show OFF independently of the insert. Restore the actual off
+        // control, one action per click. Physical strips own their bypass.
+        if self.art_roots.is_some() {
+            let switch = if slot_power && !powered && params.steps(6) == ["Off", "On"] {
+                Control::PluginStep(6, 1)
+            } else if powered && params.steps(5) == ["OFF", "+4", "+8", "GR"] && step_index(mode[0] as f64, 4) == 0 {
+                Control::PluginStep(5, 3)
+            } else {
+                Control::PluginWindow(rack::PluginWindowButton::Power)
+            };
+            let on = slot_power && matches!(switch, Control::PluginWindow(_));
+            if let Some(hit) = self.power_rect(rect, on) {
+                ui.hit(hit, ControlId { strip: self.rows.target().clone(), control: switch }, HitKind::Tap);
+            }
         }
         if extra > 0. {
             self.rows.build(ui, Rect::new(rect.x, rect.max_y(), rect.w, extra), params);
