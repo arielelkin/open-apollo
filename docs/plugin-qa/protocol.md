@@ -1,12 +1,14 @@
 # Console and plug-in test protocol
 
-Run the fast suite after each substantive change. Run the application suite on the candidate build before release. Repeat the affected hardware checks when the audio path, controls, DSP recipe, routing or resource ownership changes. An editor-only change can reuse earlier DSP evidence if the DSP and its control path are unchanged. Keep the date, hashes and scope of the earlier evidence.
+During development, select only the suites, cases and plug-in layouts affected by each substantive change. Use focused application checks when a fix affects an installed Console or DAW workflow. Repeat the affected hardware checks when the audio path, controls, DSP recipe, routing or resource ownership changes. A change to editor drawing alone can reuse earlier DSP evidence when the DSP and its control path are unchanged.
+
+Run full application QA on release candidates before release. Reserve other full application runs for overnight QA and changes whose impact genuinely spans application workflows. Record the reason when a development change needs a full run. For an isolated failure, preserve its evidence, fix the cause and resume with the failing case and the other checks affected by the fix.
 
 The [acceptance criteria](README.md) and [edition matrix](coverage.md) define the required behavior. Passing a regression screen establishes only the checks actually run. **No suite here grants automatic manual parity.**
 
 | Suite | Execute | Evidence |
 | --- | --- | --- |
-| Fast regression | [Source and SDK checks](README.md#running-the-checks) with desktop sessions and hardware inaccessible. Include the mixer, CLI and Console monitor-session tests. | Control mapping, parameter ranges, state serialization, editor fallback, routing, artificial audio and failure handling |
+| Fast regression | Affected [source and SDK checks](README.md#running-the-checks) with desktop sessions and hardware inaccessible. Select mixer, CLI and Console monitor-session tests by the paths affected. | Control mapping, parameter ranges, state serialization, editor fallback, routing, artificial audio and failure handling |
 | Full application | Installed Console on a private display with a simulated observer. Ardour 9 with the installed VST3 classes, isolated user folders, a private audio graph and the production transport connected to a synthetic peer. | Application and host behavior, including the recorded samples from a known return |
 | Hardware acceptance | One attended session with the Apollo alone. Print the [deterministic source and digital returns](digital.md) through the licensed DSP. | Board admission, confirmed edits, signal response, channel separation, timing, bypass, recall and resource recovery |
 
@@ -14,8 +16,9 @@ The [acceptance criteria](README.md) and [edition matrix](coverage.md) define th
 
 - Derive the inventory from the desktop capabilities and the VST3 catalog, including the separate mono 1176LN Legacy class. Report each **edition × host path × channel layout** individually. A held class may have software results. Keep it out of ordinary live enumeration.
 - Record hashes of the tested binaries, the revision and local modifications, host version, rate, block size, signal definition, parameter values, declared delay, route, measurements and logs. Keep private captures, licensed resources and art out of the repository.
-- Select the exact manual and expected response before running. Include a negative case, such as a channel swap, late block, stale readback, duplicate channel, dropped automation event or unreleased allocation. A silent pass after a skipped test, rerun or unmeasured change is invalid.
-- Keep the first failure. Fix the cause and run the affected tests with the original criteria. Report omissions, interrupted runs and intentionally blocked cases separately. A focused rerun can pass its own scope only.
+- Carry forward a result only when the change leaves the tested behavior, its dependencies, the test and its acceptance criteria valid and the relevant conditions match. Check the exact edition, host path and layout, as well as the relevant host version, rate, buffer, route and DSP or device identity. Cite the original date, revision, binary hashes and scope and record why the evidence applies. Rerun cases whose evidence the change invalidates. Carried-forward results retain their original scope, status and evidence type.
+- Select the exact manual and expected response before running. Include a relevant negative case, such as a channel swap, late block, stale readback, duplicate channel, dropped automation event or unreleased allocation. Apply the same acceptance criteria to each case in a focused run. Track the remaining required cases in the coverage record.
+- Keep the first failure, including the command, logs and measurements needed to reproduce it. Record the fix and rerun alongside that failure using the original criteria. Report omissions, interrupted runs and intentionally blocked cases separately. A focused rerun can pass its own scope only. Keep software, digital DSP and analog evidence distinct.
 
 ## Fast regression
 
