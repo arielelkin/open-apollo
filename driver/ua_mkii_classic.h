@@ -358,6 +358,8 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 		  .peak_tag = 0x63a46f37, .la2 = true }, /* LA-2 */
 		{ .id = 2075, .first_sequence = 8, .stereo = true,
 		  .pin = "af12dd1577e110dd7daa281ffec23db524bcf582fbe5d2d21ca4dce2074a8240" }, /* LA-2A Legacy */
+		{ .id = 2054, .first_sequence = 17, .stereo = true,
+		  .pin = "e54b169e0315f7fc95b19033aef2d531d61a8d75855b8b479e2e8172d772a4e1" }, /* LN */
 		{ .id = 2070, .first_sequence = 14, .stereo = true,
 		  .pin = "c2dbe675f4d08ab1ad1208ebaa0ddfd61a6ea79be74d907c5afa75efac1405f9" }, /* SE */
 		{ .id = 2120, .first_sequence = 12, .stereo = true,
@@ -473,7 +475,9 @@ struct ua_classic_span {
 	u32 row, word, count; /* word can exceed 16 bits */
 };
 
-/* Share the isolated Virtual 1 bench's exact Pultec control banks. */
+/* Share the mono benches' exact control destinations. */
+static bool ua_mkii_1176_read(unsigned int row, u32 word, unsigned int nr, bool meter);
+static bool ua_mkii_1176_write(const u32 *cmd, unsigned int nw, unsigned int base);
 static bool ua_mkii_pultec_read(unsigned int row, u32 word, unsigned int nr);
 static bool ua_mkii_pultec_write(const u32 *cmd, unsigned int nw, u32 next);
 
@@ -807,6 +811,8 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		return count == 16 && ((word >= 55 && word <= 295 && (word - 55) % 16 == 0) ||
 				       (word >= 22 && word <= 118 && (word - 22) % 16 == 0) ||
 				       (word >= 190 && word <= 286 && (word - 190) % 16 == 0));
+	case 2054:
+		return p->stereo && ua_mkii_1176_read(row, word, count, false);
 	case 2067:
 		return ua_mkii_pultec_read(row, word, count);
 	case 2075:
@@ -1825,6 +1831,10 @@ static bool ua_classic_write(const struct ua_mkii_classic *p, const u32 *cmd,
 		return ua_neve_legacy_write(cmd, nw, next, advance, p->base ? p->base - 6 : p->input ? 4 : 0);
 	case 2190:
 		return ua_neve_write(cmd, nw, next, advance, p->base ? p->base - 6 : p->input ? 4 : 0);
+	case 2054:
+		/* Factory markers are 16. The first paired edit is 17, then steps of three. */
+		return p->stereo && ua_mkii_1176_write(cmd, nw, 6) &&
+		       cmd[161] == next && cmd[177] == next;
 	case 2067:
 		/* The three DAW controls update EQ only. Power stays on. */
 		return nw == 28 && ua_mkii_pultec_write(cmd, nw, next);

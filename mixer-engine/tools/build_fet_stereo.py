@@ -48,7 +48,15 @@ def learn(stereo, path, store, dsp, pair):
     session = LegacySE if key == "1176se" else Collection
     spec = json.loads((v.ROOT / "vst3/classics.json").read_bytes())[key]
     entry = v.checked_entry(json.loads((store / "manifest.json").read_bytes()), key, spec)
-    mapper = partial(paired.mapped, latency=session.latency, load=LOAD[key])
+    if spec["strides"] != list(fet_table._STEPS[key]):
+        raise ValueError(f"unexpected {key} stereo control grid")
+    return collect(stereo, path, store, dsp, pair, session, entry, LOAD[key], spec)
+
+
+def collect(stereo, path, store, dsp, pair, session, entry, load, spec):
+    """Compare native factory settings and capture complete edits on one pair."""
+    key = stereo.KEY
+    mapper = partial(paired.mapped, latency=session.latency, load=load)
     provider = v.check_inputs(path, entry, store, dsp, mapper=mapper, index=(14, 16)[pair])
     state, driver, tx, confirm = v.offline_session(provider, session.effect_id, session)
     maxima = tuple(provider.maxima)
@@ -59,7 +67,7 @@ def learn(stereo, path, store, dsp, pair):
 
     before = positions()
     if (spec["ordinals"] != list(range(5)) or list(maxima[:5]) != spec["maxima"]
-            or before[:5] != spec["defaults"] or spec["strides"] != list(fet_table._STEPS[key])
+            or before[:5] != spec["defaults"]
             or tuple(zip(maxima[5:], before[5:])) != session.hidden):
         raise ValueError(f"unexpected {key} stereo preset or control grid")
     startup = v.encoded(driver.calls)

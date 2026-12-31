@@ -567,7 +567,40 @@ HF Boost combinations against each plan. These checks cover staging and
 parameter mapping. Stereo separation, audible response and the DSP load
 still need measurement on a Twin.
 
-### Rehearsing a paired 1176 offline
+### Rehearsing a paired 1176LN Legacy offline
+
+Use the stereo map and private `$WORK/plugin/legacy1176.bin` from the
+1176LN Legacy build above. Run from the repository root as the same
+desktop user. The compiler checks the bank digest and both 48 kHz
+stereo startup transcripts before writing `12` and `34` directories.
+
+```bash
+(
+  set -e
+  umask 077
+  python3 -B mixer-engine/tools/build_ln_stereo.py --key lnst \
+    --mono "$WORK/plugin" --bundle "$WORK/maps/ua-1176ln-legacy-stereo-runtime-bundle.json" \
+    --sdk "$WIN/Windows/System32/UAD2SDK.dll" --dsp "$WORK/firmware/dsp" \
+    --module-store "$WORK/plugins" --out "$WORK/lnst"
+  cd mixer-engine
+  OA_TEST_LNST="$WORK/lnst" python3 -B -m pytest -q tests/test_ln_stereo.py
+)
+```
+
+Class 49 uses board ID 2054, a 200-sample recording delay and the
+factory preset. The paired startup omits both mono drive edits.
+Each pair has its own startup digest and shares the same coefficient
+bank. Both sequence words start at 16, change to 17 on the first edit
+and then advance by three. Stereo metering is unavailable.
+
+The compiler compares 20 native setter transactions per pair, including
+all 178 write words and the 13 read spans before and after each change.
+Those spans cover 71 of the 82 destinations. The optional test replays
+4,540 edits per pair in sparse memory. Keep the outputs private. Each
+device CREATE still requires a fresh board grant. Audio, detector
+linking, timing and DSP capacity need hardware verification.
+
+### Rehearsing a paired 1176SE Legacy, Rev A or AE offline
 
 Run the mono compiler above for each title you want to test, including
 the `compile_fet` step. Keep that title's stereo runtime bundle from

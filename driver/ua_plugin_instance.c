@@ -86,7 +86,7 @@ struct ua_plugin_inst {
 static bool ua_mkii_stereo_family(u32 id)
 {
 	return id == 2181 || id == 2067 || id == 2130 ||
-	       id == 2075 || id == 2070 || id == 2120;
+	       id == 2075 || id == 2070 || id == 2120 || id == 2054;
 }
 
 static bool ua_mkii_stereo_synch(const struct ua_plugin_host *h, u32 synch)
@@ -862,7 +862,7 @@ static bool ua_mkii_insert_recipe(const struct ua_memspec_row *rows, unsigned in
 			/* The LA-2A Collection consumes 56 recording delay samples. */
 			if (fields[1][16] != 144)
 				return false;
-		} else if (id == 2075 || id == 2070) {
+		} else if (id == 2075 || id == 2070 || id == 2054) {
 			if (fields[1][16] != 200)
 				return false;
 		} else if (id == 2120) {
@@ -900,7 +900,7 @@ static bool ua_mkii_effect_write(const u32 *cmd, unsigned int nw, unsigned int e
 	return true;
 }
 
-/* The authorized mono 1176LN Legacy has one known private layout.
+/* Both pinned 1176LN Legacy widths use the same private layout.
  * The physical carrier has four more rows than a Virtual strip.
  * The two four-word buffers are state, never control destinations. */
 static bool ua_mkii_1176_live(const struct ua_plugin_host *h, const struct ua_plugin_inst *in)
@@ -935,10 +935,9 @@ struct ua_1176_span {
 
 /* The meter is row 6 word 45. The remaining reads are the native
  * coefficient checks before and after each update. */
-static bool ua_mkii_1176_read(unsigned int row, u32 word, unsigned int nr)
+static bool ua_mkii_1176_read(unsigned int row, u32 word, unsigned int nr, bool meter)
 {
 	static const struct ua_1176_span reads[] = {
-		{ 6, 45, 1 },
 		{ 6, 14, 4 }, { 6, 19, 1 }, { 6, 24, 1 }, { 6, 29, 13 },
 		{ 6, 46, 5 }, { 6, 53, 3 }, { 6, 58, 2 }, { 9, 3, 2 },
 		{ 10, 3, 3 }, { 10, 7, 16 }, { 10, 23, 7 },
@@ -946,6 +945,8 @@ static bool ua_mkii_1176_read(unsigned int row, u32 word, unsigned int nr)
 	};
 	unsigned int i;
 
+	if (meter && row == 6 && word == 45 && nr == 1)
+		return true;
 	for (i = 0; i < ARRAY_SIZE(reads); i++)
 		if (row == reads[i].row && word == reads[i].word && nr == reads[i].count)
 			return true;
@@ -1899,7 +1900,7 @@ static bool ua_mkii_chain_service(struct ua_plugin_inst *in, unsigned int row,
 		}
 		if (in->started && !(row == p->base && word == 1 && nr == 2)) {
 			if (p->id == 2054)
-				return ua_mkii_1176_read(row - p->base + 6, word, nr);
+				return ua_mkii_1176_read(row - p->base + 6, word, nr, true);
 			return ua_classic_read(p, row - p->base + 10, word, nr, true, true);
 		}
 		return ua_classic_read(p, row - p->base + 10, word, nr, false, in->started);
@@ -1974,8 +1975,8 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		effect = 10;
 	pultec = !in->mkii_source && h->mkii_virtual && (classic ? classic->id : h->mkii_insert_id) == 2067;
 	/* All live desktop recipes use the same staged readback protocol.
-	 * START does not authorize edits to the carrier or directory. The LN
-	 * has its own live coefficient and meter validator below. */
+	 * START does not authorize edits to the carrier or directory. The
+	 * mono LN has its own live coefficient and meter validator below. */
 	if (h->mkii_live_insert &&
 	    (!live || !classic || classic->id != in->render_id || in->dsp != 1 ||
 	     !ua_mkii_instance_synch(h, in) || !in->strip_override)) {
@@ -2006,9 +2007,10 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			ret = -EPERM;
 			goto unlock;
 		}
-	} else if (classic && classic->id != 2054) {
+	} else if (classic && (classic->id != 2054 || classic->stereo)) {
 		if (in->render_id != classic->id || in->dsp != 1 || !in->strip_override ||
 		    !ua_mkii_instance_synch(h, in) || ((live || nw) && !in->started) ||
+		    (classic->id == 2054 && !ua_mkii_1176_live(h, in)) ||
 		    (pultec && !ua_mkii_pultec_rows(in->rows, in->n_priv, classic->stereo)) ||
 		    (nr && (nw || !ua_classic_read(classic, row, word, nr, live, in->started)))) {
 			ret = -EPERM;
@@ -2024,12 +2026,14 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		}
 	} else if (live && (!ua_mkii_1176_live(h, in) ||
 			    (nr && (nw || row < effect ||
-				    !ua_mkii_1176_read(row - effect + 6, word, nr))))) {
+				    !ua_mkii_1176_read(row - effect + 6, word, nr, true))))) {
 		ret = -EPERM;
 		goto unlock;
 	}
-	if (classic && classic->id == 2054)
-		classic = NULL; /* The LN has no sequence bank. */
+	/* Only the paired LN uses classic width receipts and the live sequence
+	 * validator. Physical and mono Virtual LN keep their own write path. */
+	if (classic && classic->id == 2054 && !classic->stereo)
+		classic = NULL;
 	if (nw) {
 		ret = sequence ? 0 : ua_inst_check_cmds(in->rows, in->n_priv, cmd, nw);
 		if (ret < 0)
