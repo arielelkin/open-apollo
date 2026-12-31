@@ -26,7 +26,7 @@ in **UAD REC** mode processes the signal on the Twin before it reaches
 Ardour. Bypassing the VST3 cannot undo processing recorded that way.
 
 Insert a VST3 that matches the track width. Open **Options** in the
-editor and choose **Release DSP**, or remove the plug-in to free its lane.
+editor and choose **Deactivate** beneath the DSP status, or remove the plug-in to free its lane.
 You can then insert another title without restarting Console or the audio
 streams. Each mono instance uses one lane. A stereo instance uses two aligned lanes.
 Pausing and **Bypass** keep the allocation.
@@ -233,15 +233,15 @@ in the print. Compare the two tracks one at a time.
 **Free DSP after printing**
 
 1. Mute the source track and start playing the print. Open each original
-   insert and choose **Release DSP** in **Options**. Keep the track muted
+   insert and choose **Deactivate** in **Options**. Keep the track muted
    while the return drains. A host that suspends the track needs to process
    another block before the request can complete.
-2. Wait for **DSP released** before reusing the capacity. Save the project.
+2. Wait for **DSP inactive** before reusing the capacity. Save the project.
    The insert stays in place with its settings, automation and latency.
    Its wet contribution is silent. **Bypass** still returns delayed dry
    audio. A released editor keeps one of the broker's 16 connections.
 3. To edit again, mute the print. While the source is still muted, choose
-   **Resume DSP** in **Options** on its inserts. Wait for **DSP connected**
+   **Activate** in **Options** on its inserts. Wait for **DSP connected**
    and **Synced** on each one before listening. An unconfirmed release or
    stalled tail can keep the lane reserved.
 
@@ -251,7 +251,7 @@ choice. Hosts that omit the stream type also recall that choice when
 loading presets.
 
 This workflow needs the matching live broker and native editor.
-**Release DSP** and **Resume DSP** have software coverage. The hardware
+**Deactivate** and **Activate** have software coverage. The hardware
 recall test above reopened active inserts. Saving a released insert and
 resuming it after reopening still needs a Twin check.
 Use inserts matching the track width. Some hosts replicate a mono
@@ -455,10 +455,14 @@ the level by 3.00–3.18 dB while the compressor was still responding.
 
 The editor opens on the imported face for supported titles when the matching spec
 and images are usable. Otherwise it uses the [built-in editor](../console-rs/crates/plugin-ui/README.md).
-**Options** starts closed. Open it for DSP connection and sync status, **Send**,
-**Return**, **Mix**, aligned **Bypass**, and **Release DSP** or **Resume DSP**.
-Where available, **UA PANEL** switches between the imported face and the
-built-in editor. Switching preserves the instance, its settings and automation.
+Click **Options** at the bottom left to open the drawer below the face.
+**Appearance** switches between **Original** and **Open Apollo** without
+changing the plug-in, parameters, automation or DSP allocation. **Original**
+is unavailable if the matching local assets cannot be loaded.
+
+The drawer shows DSP connection and sync status. Use **Deactivate** or
+**Activate** just below the status to [manage the DSP allocation](#printing-the-mix).
+**Send**, **Return**, **Wet Mix** and aligned **Bypass** stay in the drawer.
 
 Drag or scroll a dial and hold Shift for finer changes. Click switches and
 visible choices. The wheel also moves through scrolling selectors. On supported
@@ -481,7 +485,8 @@ The standard locations under `$XDG_DATA_HOME/open-apollo` are
 `plugin-specs` and `generated/Images`. The defaults use `~/.local/share`.
 For another location, set `OA_PLUGIN_SPECS` to the spec directory and
 `OA_PLUGIN_ART` to the directory containing `Images` before launching
-the host. The current Legacy recipe uses resized and composed artwork
+the host. See the [artwork notes](../console-rs/crates/plugin-ui/README.md#local-panel-coverage)
+for title-specific limits. The current Legacy recipe uses resized and composed artwork
 from the user's plug-in. Keep those files private.
 
 ### Automation and recall

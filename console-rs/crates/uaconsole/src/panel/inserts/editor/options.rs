@@ -2,6 +2,9 @@
 //! the exact action the owner made available on this strip in this frame.
 use super::*;
 
+pub(super) const FOOTER: f32 = 26.;
+const ROW: f32 = 32.;
+
 #[derive(Default)]
 pub(super) struct Options {
     pub open: bool,
@@ -46,21 +49,40 @@ impl Editor {
             || self.legacy.as_ref().is_some_and(|(panel, _)| panel.has_artwork() || self.options.custom)
     }
 
+    pub(super) fn original(&self) -> bool {
+        !self.options.custom && self.available_art()
+    }
+
+    fn offers_controls(&self) -> bool {
+        self.original() && (self.artwork.is_some() || self.strip.is_some())
+    }
+
+    pub(super) fn options_height(&self) -> f32 {
+        if !self.options.open {
+            0.
+        } else if self.offers_controls() || self.options.show_power {
+            ROW * 2.
+        } else {
+            ROW
+        }
+    }
+
     pub(super) fn option(&mut self, event: &Action) -> bool {
         let Action::Tap(ControlId { control: Control::Desktop(name), .. }) = event else { return false };
         match &**name {
             "options" => self.options.open = !self.options.open,
             "input-body" if self.options.open => self.options.open = false,
-            "artwork" if self.options.open && self.available_art() => {
-                self.options.custom = if let Some((panel, _)) = &mut self.legacy {
-                    panel.set_artwork(self.options.custom);
-                    !panel.has_artwork()
-                } else {
-                    !self.options.custom
-                };
-                self.options.open = false;
+            "original" | "open-apollo" if self.options.open => {
+                let custom = &**name == "open-apollo";
+                if !self.available_art() || self.options.custom == custom {
+                    return true;
+                }
+                if let Some((panel, _)) = &mut self.legacy {
+                    panel.set_artwork(!custom);
+                }
+                self.options.custom = custom;
             }
-            "supplemental" if self.options.open => {
+            "supplemental" if self.options.open && self.offers_controls() => {
                 self.options.supplemental = !self.options.supplemental;
                 self.options.open = false;
             }
@@ -69,53 +91,68 @@ impl Editor {
         self.drag = None;
         true
     }
-    pub(super) fn draw_options(&self, ui: &mut Ui, close: Rect, face: Rect, fx: InputEditor) {
-        let button = Rect::new(close.x - 85., close.y, 81., close.h);
+
+    pub(super) fn draw_options(&self, ui: &mut Ui, area: Rect, footer: Rect, fx: InputEditor) {
         let open = self.options.open;
-        // Keep the backdrop and body. A press on a covered control
-        // dismisses the menu without starting a gesture.
-        if open {
-            ui.hits.truncate(2);
-        }
+        let button = Rect::new(footer.x + 4., footer.y + 2., 86_f32.min(footer.w - 8.), FOOTER - 4.);
         ui.fill(button, if open { LINE } else { BASE });
         fit_label(ui, button, if open { "Options ▴" } else { "Options ▾" }, 13., TEXT, Align::Center);
         ui.hit(button, action(&self.target, "options"), HitKind::Tap);
         if !open {
             return;
         }
-        let art = self.available_art();
-        let supplemental = !self.options.custom && (self.artwork.is_some() || self.strip.is_some());
-        let count = usize::from(art) + usize::from(supplemental) + usize::from(self.options.show_power);
-        let w = 192_f32.min(face.w);
-        let height = 30_f32.min((face.h + 24.) / count.max(1) as f32);
-        let mut row = Rect::new(face.max_x() - w, face.y, w, height);
-        let mut item = |name: &str, selected, id| {
-            ui.fill(row, LINE);
-            ui.fill(row.inset(1., 1., 1., 1.), if selected { CARD } else { BASE });
-            fit_label(ui, row.inset(10., 0., 8., 0.), name, 13., if selected { GREEN } else { TEXT }, Align::Left);
-            ui.hit(row, id, HitKind::Tap);
-            row.y += height;
-        };
-        if art {
-            item(
-                if self.options.custom { "UA PANEL   Off" } else { "UA PANEL   On" },
-                !self.options.custom,
-                action(&self.target, "artwork"),
-            );
+
+        let panel = footer.inset(0., FOOTER, 0., 0.);
+        ui.fill(panel, BASE);
+        let row = Rect { h: ROW, ..panel }.inset(8., 3., 8., 3.);
+        let caption = Rect { w: 88_f32.min(row.w * 0.34), ..row };
+        fit_label(ui, caption, "Appearance", 13., TEXT, Align::Left);
+        let w = ((row.w - caption.w) / 2.).min(106.);
+        let original = self.original();
+        for (i, label, name, selected, enabled) in [
+            (0., "Original", "original", original, self.available_art()),
+            (1., "Open Apollo", "open-apollo", !original, true),
+        ] {
+            let rect = Rect::new(caption.max_x() + i * w, row.y, w, row.h);
+            ui.fill(rect, LINE);
+            ui.fill(rect.inset(1., 1., 1., 1.), if selected { GREEN } else { CARD });
+            let tint = if selected {
+                BASE
+            } else if enabled {
+                TEXT
+            } else {
+                DIM
+            };
+            fit_label(ui, rect, label, 13., tint, Align::Center);
+            if enabled {
+                ui.hit(rect, action(&self.target, name), HitKind::Tap);
+            }
         }
-        if supplemental {
-            item(
-                if self.options.supplemental { "Hide controls" } else { "Show controls" },
-                self.options.supplemental,
-                action(&self.target, "supplemental"),
-            );
+
+        let mut item = row.offset(0., ROW);
+        item.w = (row.w * 0.5 - 3.).min(122.);
+        if self.offers_controls() {
+            let label = if self.options.supplemental { "Hide controls" } else { "Show controls" };
+            ui.fill(item, LINE);
+            // This action closes the drawer. Test the space it will leave.
+            let fits = self.options.supplemental
+                || self.artwork.as_ref().is_none_or(|p| catalog::artwork_size(p, fx, area).is_some());
+            fit_label(ui, item, label, 13., if fits { TEXT } else { DIM }, Align::Center);
+            if fits {
+                ui.hit(item, action(&self.target, "supplemental"), HitKind::Tap);
+            }
+            item.x += item.w + 6.;
         }
-        let caption = if fx.bypassed { "Enable" } else { "Bypass" };
-        if let Some(id) = &self.options.power {
-            item(caption, false, power_id(&self.target, id));
-        } else if self.options.show_power {
-            ui.fill(row, BASE);
-            fit_label(ui, row.inset(10., 0., 8., 0.), caption, 13., DIM, Align::Left);
+        if self.options.show_power {
+            let label = if fx.bypassed { "Enable" } else { "Bypass" };
+            let tint = if let Some(id) = &self.options.power {
+                ui.hit(item, power_id(&self.target, id), HitKind::Tap);
+                TEXT
+            } else {
+                DIM
+            };
+            ui.fill(item, LINE);
+            fit_label(ui, item, label, 13., tint, Align::Center);
         }
     }
 }

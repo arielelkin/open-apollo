@@ -63,6 +63,7 @@
     "blob": {
       "type": "object", "required": ["in", "sha", "dec"],
       "properties": {"op": {"const": "load"}, "in": {"$ref": "#/$defs/inputId"},
+        "also": {"type": "array", "items": {"$ref": "#/$defs/inputId"}, "description": "Alternate DLLs containing the same blob. If the primary DLL is absent, use the first available alternate and verify the same blob hash."},
         "res": {"type": "string", "pattern": "^[^/]+/[^/]+/[0-9]+$", "description": "PE resource TYPE/NAME/LANG (numeric ids in decimal)"},
         "carve": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2, "description": "[file offset, length]; when the bytes there differ, the blob is searched for by length and hash"},
         "sha": {"$ref": "#/$defs/sha256", "description": "SHA-256 of the blob bytes"},

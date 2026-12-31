@@ -153,6 +153,7 @@ impl<'a> Runner<'a> {
         }
         Ok(Blob {
             input: input.clone().ok_or("load needs in")?,
+            also: Vec::new(),
             res: res.clone(),
             carve: *carve,
             sha: sha.clone().ok_or("load needs sha")?,
@@ -166,8 +167,8 @@ impl<'a> Runner<'a> {
         let (first, rest) = ops.split_first().ok_or("empty pipeline")?;
         let mut im: Rgba = match first {
             Op::Load { .. } => {
-                let Blob { input, res, carve, sha, inflate, size, dec } = self.resolve(first, fi)?;
-                let key = format!("{input}|{res:?}|{carve:?}|{inflate:?}|{dec}");
+                let Blob { input, res, carve, sha, inflate, size, dec, .. } = self.resolve(first, fi)?;
+                let key = format!("{input}|{res:?}|{carve:?}|{sha}|{inflate:?}|{dec}");
                 if let Some(b) = self.blobs.get(&key) {
                     (**b).clone()
                 } else {

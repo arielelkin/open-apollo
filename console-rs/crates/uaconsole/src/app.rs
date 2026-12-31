@@ -739,7 +739,10 @@ impl App {
         let Some(gpu) = &self.gpu else { return };
         let (x, y) = self.cursor_pt();
         let hit = self.frame.hits.iter().rev().find(|h| h.rect.contains(x, y));
-        let icon = if self.interaction.is_dragging() || hit.is_some_and(|h| matches!(h.kind,
+        let icon = if self.interaction.is_dragging_horizontal()
+            || (!self.interaction.is_dragging() && hit.is_some_and(|h| matches!(h.kind, rack::HitKind::Horizontal { .. }))) {
+            CursorIcon::EwResize
+        } else if self.interaction.is_dragging() || hit.is_some_and(|h| matches!(h.kind,
             rack::HitKind::Knob { .. } | rack::HitKind::Encoder { .. })) {
             CursorIcon::NsResize
         } else if hit.is_some_and(|h| !crate::panel::inserts::dismiss(h)) {

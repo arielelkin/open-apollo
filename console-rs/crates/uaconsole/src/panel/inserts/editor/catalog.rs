@@ -72,9 +72,18 @@ pub(super) fn draw(
             .collect::<Vec<_>>();
         let regions = panel.build_with_steps_power(ui, art, &values, active.map_or(-1, |i| i as i32), !fx.bypassed);
         power = panel.power_rect(art, !fx.bypassed);
+        let (w, h) = panel.size();
+        let scale = (art.w / w as f32).min(art.h / h as f32);
+        let plate = art.centered(w as f32 * scale, h as f32 * scale);
         for (rect, i, step) in regions {
             if i < positions.len() {
-                let (id, kind) = control(i, step);
+                let (id, mut kind) = control(i, step);
+                let (x, y) = rect.center();
+                if let HitKind::Knob { value, reset, .. } = kind
+                    && let Some(span) = panel.horizontal_span((x - plate.x) / scale, (y - plate.y) / scale)
+                {
+                    kind = HitKind::Horizontal { value, span: span * scale, reset };
+                }
                 ui.hit(rect, id, kind);
             }
         }

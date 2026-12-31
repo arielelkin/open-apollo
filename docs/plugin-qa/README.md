@@ -19,6 +19,7 @@ A change is ready for its stated scope when all affected checks pass, deviations
 | Area | Acceptance test |
 |---|---|
 | Controls and ranges | Inventory every manual control, display, reset and shortcut, including hidden and alternate modes. Compare names, units, defaults, endpoints, midpoint, intermediate detents, taper, fine adjustment, value text, recall and out-of-range behavior. Compare imported and built-in editors, generic host automation, Console and CLI wherever offered. Check an in-flight edit against delayed readback. A disabled control must send nothing. |
+| Editor appearance | Start with Options closed. Open it below the face and switch between Original and Open Apollo while keeping the same parameter values and bypass state. Confirm Original is disabled when its resources are unavailable. At compact sizes and multiple scales, verify the disclosure, Appearance choices and host actions leave face controls reachable. Check that overlays and unavailable functions receive no edits. |
 | Interactions | Exercise both transition orders for linked channels, switches, sidechains, mutually exclusive banks, tempo sync, mode-dependent ranges and disabled controls. Check the actual target and rule out edits to neighboring controls or another instance. Verify automation playback, gesture boundaries and changes during transport. |
 | Meters | Compare input, output, gain reduction and status indicators where specified. Use silence, known steady levels, overload, pulses and release. Measure scale, units, calibration, channel assignment, ballistics, peak hold, clearing and bypass. Check stale or missing data. Compare against an independent audio measurement. |
 | Bypass and power | Test native power, section bypasses, host bypass, wet blend and DSP release separately. Compare the correct dry or partially processed signal at non-unity trim. Check timing, residual audio, tails, dropouts, transitions and return to the saved settings. Verify reported allocation before and after release. |
@@ -61,6 +62,30 @@ ctest --test-dir build-vst3 --output-on-failure --no-tests=error
 
 For artwork changes run the [local resource tests](../../console-rs/crates/plugin-ui/README.md) with the matching private assets and repeat without assets. Verify both switch frames, hit geometry at multiple scales and a partial repaint against a full redraw. For a driver, recipe or ownership change also run the [driver regressions](../../CONTRIBUTING.md#before-you-open-a-pr). CTest, the SDK validator, the synthetic daemon and locally imported panel tests are **software** evidence, including tests named `live` that use a simulated peer.
 
+For Moog XL, Oxford Envolution, Oxford Inflator and RealVerb-Pro, point `OA_PLUGIN_SPECS` at the matching local specs and `OA_PLUGIN_ART` at a fresh private output directory. With those variables and `UA_ROOT` set in the isolated environment, verify the import and exercise the panel adapters independently of a desktop audio owner.
+
+```sh
+oa-assets plugins --from "$UA_ROOT" --out "$OA_PLUGIN_ART" --verify \
+  --spec moog_multimode_filter_xl --spec oxford_envolution \
+  --spec oxford_inflator --spec realverb_pro
+(
+cd console-rs
+cargo test --locked -p oa-assets
+cargo test --locked -p plugin-ui --lib catalog_panel::moog_xl::tests::installed_ -- --ignored
+cargo test --locked -p plugin-ui --lib catalog_panel::oxford::tests::oxford_ -- --ignored
+cargo test --locked -p plugin-ui --lib catalog_panel::realverb::tests::installed_ -- --ignored
+cargo test --locked -p legacy-panel-ffi installed_native_artwork_host_round_trip -- --ignored
+cargo test --locked -p uaconsole --bin uaconsole installed_filter_oxford_and_reverb_faces -- --ignored
+cargo test --locked -p uaconsole --bin uaconsole installed_compact_xl -- --ignored
+cargo test --locked -p uaconsole --bin uaconsole appearance_without_artwork
+cargo test --locked -p uaconsole --bin uaconsole options_use_only_the_current_slots_power_hit
+)
+OA_TEST_APPEARANCE=original ctest --test-dir build-vst3 --output-on-failure --no-tests=error \
+  -R '^(classic-identities|processor-(moogxl|envolution|inflator|realverb)(st)?)$'
+```
+
+The importer tests cover selective dependencies, fallback DLL provenance and RealVerb-Pro's diffusion sprite geometry. The ignored cases require the private import. The Console tests use synthetic slot state, including both RealVerb-Pro layouts. Repeat the VST3 processor selection using `OA_TEST_APPEARANCE=open-apollo` in an isolated environment with neither imported images nor installed panel resources available, then confirm Open Apollo exposes the same bank. For a shared Options change, run the full suite above as well.
+
 Only use [attended mapping checks](../plugin-mapping.md) on the supported device and path. Live writes can change audio. Preserve authorization and stop on an unresolved operation. Never use a real user's session as an unattended test fixture.
 
 ## Minimum change record
@@ -76,4 +101,4 @@ Hardware result and evidence
 Observed deviation / impact / next check
 ```
 
-Include the date, layout and enough numerical detail for a second person to evaluate the claim. Keep raw takes, licenses, serials, extracted images, binaries and proprietary resources private. Commit only synthetic fixtures, reproducible procedures and sanitized observations.
+Include the date, layout and enough numerical detail for a second person to evaluate the claim. Keep raw takes, licenses, serials, host session data, extracted or derived artwork, binaries and proprietary resources private. Commit only synthetic fixtures, reproducible procedures and sanitized observations.

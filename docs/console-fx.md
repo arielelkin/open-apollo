@@ -93,8 +93,11 @@ to edit. Hold Shift for finer changes and click switches to select them. With
 a complete 88RS profile, the editor exposes the gate, compressor, filters, EQ
 and routing. Earlier profiles expose only the five EQ controls.
 
-**Options** starts closed. Open it for **UA PANEL**, **Show controls** or the
-slot's **Bypass** or **Enable** action where available. A supported switch on
+**Options** at the bottom left opens a drawer below the face. Under
+**Appearance**, choose **Original** or **Open Apollo**. Changing the appearance
+keeps the active insert, parameter values and recording mode. Use **Show
+controls** for supplemental controls where available. Use **Bypass** or
+**Enable** to change the slot's processing. A supported switch on
 the imported face can also bypass or enable the slot when the owner allows it.
 The editor header shows the strip's recording mode. Wait for any pending
 confirmation before making another edit.

@@ -328,6 +328,8 @@ pub enum HitKind {
     /// Vertical drag over `span` points covers 0…1; `value` is the current value; double-click
     /// resets to `reset`.
     Drag { value: f64, span: f32, reset: Option<f64> },
+    /// A horizontal slider. Only travel along the track contributes to the value.
+    Horizontal { value: f64, span: f32, reset: Option<f64> },
     /// A rotary knob: a [`HitKind::Drag`] that follows Settings › CONTROLS MODE
     /// ([`Interaction::controls_mode`]); the hit rect is centred on the knob.
     Knob { value: f64, span: f32, reset: Option<f64> },
@@ -464,12 +466,17 @@ impl Action {
     }
 }
 
+enum Motion {
+    Linear,
+    Encoder(f64),
+    Horizontal(f64),
+}
+
 struct Active {
     id: ControlId,
     start_y: f32,
     start_x: f32,
-    /// Fractional motion accumulated using the Shift state of each event.
-    encoder_delta: Option<f64>,
+    motion: Motion,
     span: f32,
     /// A knob under a circular CONTROLS MODE.
     circular: Option<KnobTurn>,
@@ -555,7 +562,7 @@ impl Interaction {
                 if let Control::ValueEntry(target) = &id.control {
                     // The readout opens the entry on a double-click, showing its control's value.
                     let value = hits.iter().rev().find(|h| h.id.strip == id.strip && h.id.control == **target).and_then(|h| match h.kind {
-                        HitKind::Drag { value, .. } | HitKind::Knob { value, .. } => Some(value),
+                        HitKind::Drag { value, .. } | HitKind::Knob { value, .. } | HitKind::Horizontal { value, .. } => Some(value),
                         _ => None,
                     });
                     return match value {
@@ -576,19 +583,19 @@ impl Interaction {
                 if mods.alt || !y.is_finite() { return vec![]; }
                 self.active = Some(Active {
                     id: hit.id.clone(), start_x: x, start_y: y, span: *span,
-                    encoder_delta: Some(0.0), circular: None, origin: *value,
+                    motion: Motion::Encoder(0.0), circular: None, origin: *value,
                     group: vec![(hit.id.clone(), *value)],
                 });
                 vec![Action::GestureBegin(hit.id.clone())]
             }
-            HitKind::Drag { value, span, reset } | HitKind::Knob { value, span, reset } => {
+            HitKind::Drag { value, span, reset } | HitKind::Knob { value, span, reset } | HitKind::Horizontal { value, span, reset } => {
                 if mods.alt || (self.set_default && hit.id.control != Control::MonitorLevel) {
                     // Back to the default (the engine resolves `"default"`; a control without a
                     // known UI default shows its value until the engine's echo).
                     let group = if mods.cmd { peers(hits, hit) } else { vec![hit] };
                     let mut out = vec![Action::GestureBegin(hit.id.clone())];
                     for h in group {
-                        if let HitKind::Drag { value, reset, .. } | HitKind::Knob { value, reset, .. } = &h.kind {
+                        if let HitKind::Drag { value, reset, .. } | HitKind::Knob { value, reset, .. } | HitKind::Horizontal { value, reset, .. } = &h.kind {
                             out.push(Action::Reset(h.id.clone(), reset.unwrap_or(*value)));
                         }
                     }
@@ -613,11 +620,15 @@ impl Interaction {
                 let group = group
                     .into_iter()
                     .filter_map(|h| match h.kind {
-                        HitKind::Drag { value, .. } | HitKind::Knob { value, .. } => Some((h.id.clone(), value)),
+                        HitKind::Drag { value, .. } | HitKind::Knob { value, .. } | HitKind::Horizontal { value, .. } => Some((h.id.clone(), value)),
                         _ => None,
                     })
                     .collect();
-                let a = Active { id: hit.id.clone(), start_y: y, start_x: x, encoder_delta: None, span: *span, circular, origin: *value, group };
+                let a = Active {
+                    id: hit.id.clone(), start_y: y, start_x: x,
+                    motion: if matches!(hit.kind, HitKind::Horizontal { .. }) { Motion::Horizontal(0.) } else { Motion::Linear },
+                    span: *span, circular, origin: *value, group,
+                };
                 let mut out = vec![Action::GestureBegin(hit.id.clone())];
                 // Circular: the press itself moves the knob to the pointer.
                 if let Some(v) = circular.and_then(|t| t.press_value()) {
@@ -636,18 +647,25 @@ impl Interaction {
         if let Some(v) = a.circular.as_mut().map(|t| t.move_to(x, y, fine)) {
             return a.sets(v);
         }
-        let delta = if let Some(distance) = &mut a.encoder_delta {
-            if !y.is_finite() { return vec![]; }
-            let span = f64::from(a.span.max(1.0));
-            *distance += (f64::from(a.start_y) - f64::from(y)) / scale;
-            a.start_y = y;
-            // Let attenuation start immediately at the top. Keep travel
-            // below minimum so a cut and return at the same sensitivity
-            // cannot raise the level above where the gesture started.
-            *distance = distance.min((1.0 - a.origin) * span);
-            *distance / span
-        } else {
-            ((a.start_y - y) as f64 + (x - a.start_x) as f64 * 0.25) / (a.span.max(1.0) as f64 * scale)
+        let span = f64::from(a.span.max(1.0));
+        let delta = match &mut a.motion {
+            Motion::Encoder(distance) => {
+                if !y.is_finite() { return vec![]; }
+                *distance += (f64::from(a.start_y) - f64::from(y)) / scale;
+                a.start_y = y;
+                // Let attenuation start immediately at the top. Keep travel
+                // below minimum so a cut and return at the same sensitivity
+                // cannot raise the level above where the gesture started.
+                *distance = distance.min((1.0 - a.origin) * span);
+                *distance / span
+            }
+            Motion::Horizontal(distance) => {
+                if !x.is_finite() { return vec![]; }
+                *distance += (f64::from(x) - f64::from(a.start_x)) / scale;
+                a.start_x = x;
+                *distance / span
+            }
+            Motion::Linear => ((a.start_y - y) as f64 + (x - a.start_x) as f64 * 0.25) / (span * scale),
         };
         a.sets((a.origin + delta).clamp(0.0, 1.0))
     }
@@ -669,6 +687,10 @@ impl Interaction {
             out.push(Action::Set(id, 0.0));
         }
         out
+    }
+
+    pub fn is_dragging_horizontal(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| matches!(a.motion, Motion::Horizontal(_)))
     }
 
     pub fn is_dragging(&self) -> bool {

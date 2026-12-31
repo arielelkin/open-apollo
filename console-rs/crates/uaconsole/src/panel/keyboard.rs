@@ -246,7 +246,9 @@ impl Keyboard {
         let rows = rows(hits);
         let Some(hit) = self.menu_index(hits).map(|i| &rows[i]) else { return Some(vec![]) };
         // Leave discrete buttons to key(), where auto-repeat is suppressed.
-        if !matches!(hit.kind, HitKind::Knob { .. }) { return wheel.editing_insert().then(Vec::new); }
+        if !matches!(hit.kind, HitKind::Knob { .. } | HitKind::Horizontal { .. }) {
+            return wheel.editing_insert().then(Vec::new);
+        }
         wheel.editor_arrow(hit, key, shift, press)
     }
 

@@ -8,9 +8,9 @@ to the UA Mixer Engine through ua-engine's gated writer.
 Console input editors and VST3 views use locally imported artwork when the
 matching spec and images are ready. Each falls back to its built-in editor
 when resources are missing or incompatible. Edits use the control bank supplied
-by the host. **Options** starts closed. In Console's physical input editor, open
-it to switch faces with **UA PANEL**, add named controls with **Show controls** where
-offered, or bypass and enable the slot when the owner allows it. The [VST3
+by the host. Click **Options** at the bottom left to open the drawer below the face.
+**Appearance** offers **Original** and **Open Apollo**. In Console, use **Show controls**
+where offered, or bypass and enable the slot when the owner allows it. The [VST3
 Options](../../../vst3/README.md#editor-and-artwork) also contain the DAW's
 trim, mix, DSP status, zoom and page controls.
 
@@ -155,6 +155,38 @@ has only `Powered Plugins` and a stub `UAMixerEngine.exe`). Copy them from a Mac
 (`/Library/Application Support/Universal Audio/Plug-Ins/*.lunacomponent`; `gui.bundle` and
 `algo.bundle/Contents/Resources` are enough) into `~/.local/share/open-apollo/lunacomponents`.
 Specs come from ConsoleLink's `PluginSpecs` folder.
+
+## Local panel coverage
+
+**Original** combines images extracted from the owner's installation with
+locally composed strips, masks, scaled images and runtime labels. Keep the
+specs, images and text in the owner's data directory. An artwork import
+does not authorize a plug-in or change which DSP controls a host offers.
+
+After updating the importer, regenerate artwork from the matching Windows
+installation. With panel specs installed, select the titles to refresh.
+Include Ampeg and Neve when upgrading a collection that lacks the shared
+toolbar and channel strip images. Omit any title you have not installed.
+
+```sh
+oa-assets plugins --from "$UA_ROOT" --verify \
+  --spec moog_multimode_filter_xl --spec oxford_envolution \
+  --spec oxford_inflator --spec realverb_pro \
+  --spec ampeg_svtvr_classic --spec neve_88rs
+```
+
+| Panel | Original appearance and limits |
+|---|---|
+| Moog Multimode Filter XL | The filter page exposes the 22 mapped controls, destination indicators and global power. Sequencer operations and the separate filter bypass are unavailable. |
+| Oxford Inflator | Seven controls plus the power switch. The host draws the legends and normalized readouts. |
+| Oxford Envolution | The 19 mapped controls and power use the imported layers. Both Tilt sections fit in the aperture. The full spec still has 23 deferred sprites for Focus, page backgrounds and display selection. |
+| RealVerb-Pro | The DAW insert exposes Mix, Distance, Diffusion and the low and high frequency values. Drag the two tracks horizontally. The other room and preset controls remain inactive. |
+
+The full-spec report counts every referenced layer. The shared catalog editor
+checks just the layers used by its supported controls. It can therefore show
+Envolution while the full-spec window falls back to a parameter list. No
+meter activity is synthesized. See the [QA notes](../../../docs/plugin-qa/coverage.md)
+for the status of each host and hardware path.
 
 ## App integration (uaconsole)
 

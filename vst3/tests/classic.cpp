@@ -248,29 +248,50 @@ int main(int argc, char** argv) {
         ViewRect size;
         check(view->getSize(&size) == kResultOk);
         const auto width = size.getWidth(), height = size.getHeight();
-        constexpr int header = 24;
-        const int face = height - header;
+        constexpr int footer = 24;
+        const int face = height - footer;
         // A missing installation always selects the complete built-in bank.
-        // Imported plates have no footer. FETs need the combined ratios row.
+        // All styles share the disclosure row. FETs need the combined ratios row.
         struct Plate { std::string_view key; int height; };
         constexpr Plate plates[] = {
             {"gray", 227}, {"silver", 227}, {"la2", 227}, {"la2a", 227},
             {"ln", 148 + 44}, {"1176se", 148 + 44}, {"reva", 151 + 44}, {"ae", 151 + 44},
             {"eqp", 228}, {"maag", 205}, {"helios", 166}, {"pultecpro", 392},
             {"raw", 694}, {"ampeg", 400}, {"ua610b", 700}, {"moog", 308},
-            {"moogse", 308}, {"subsynth", 663}, {"cs1", 246},
+            {"moogse", 308}, {"subsynth", 663}, {"cs1", 246}, {"moogxl", 452},
+            {"inflator", 679}, {"envolution", 612}, {"realverb", 700},
         };
-        bool fits = width == 820 && face == 280;
+        const bool builtin = width == 820 && face == 280;
+        int original = legacy ? 545 : neve ? 700 : 0;
         for (const auto& plate : plates)
             if (key == plate.key || key == std::string(plate.key) + "st")
-                fits |= width == 820 && face == plate.height;
-        check(fits || (legacy && width == 450 && face == 545) || (neve && width == 451 && face == 700));
+                original = plate.height;
+        const int panelWidth = legacy ? 450 : neve ? 451 : 820;
+        check(builtin || (original && width == panelWidth && face == original));
+        // Default CI works with any subset of local imports. A controlled
+        // run must fail if even one requested adapter silently falls back.
+        if (const char* style = std::getenv("OA_TEST_APPEARANCE")) {
+            const std::string_view expected(style);
+            check(expected == "original" || expected == "open-apollo");
+            check(builtin == (!original || expected == "open-apollo"));
+        }
         FUnknownPtr<IPlugViewContentScaleSupport> scale(view);
         check(bool(scale));
         for (const float factor : {.5f, 1.25f, 1.37f, 2.f, 3.f, 1.f}) {
             check(scale->setContentScaleFactor(factor) == kResultTrue);
             check(view->getSize(&size) == kResultOk && size.getWidth() == std::lround(float(width) * factor) &&
                   size.getHeight() == std::lround(float(height) * factor));
+            // Late callback for an expanded drawer after it was closed.
+            // Accept both design heights, never an arbitrary aspect ratio.
+            const auto drawer = width < 820 ? 156 : 78;
+            ViewRect expanded(0, 0, size.getWidth(), int32(std::lround(float(height + drawer) * factor)));
+            check(view->onSize(&expanded) == kResultOk);
+            ViewRect actual;
+            check(view->getSize(&actual) == kResultOk && actual.getHeight() == expanded.getHeight());
+            ViewRect invalid(0, 0, size.getWidth(), size.getHeight() + 8);
+            check(view->onSize(&invalid) == kInvalidArgument);
+            check(view->getSize(&actual) == kResultOk && actual.getHeight() == expanded.getHeight());
+            check(view->onSize(&size) == kResultOk);
         }
     }
 #else

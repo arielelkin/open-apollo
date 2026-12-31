@@ -49,6 +49,10 @@ pub struct Blob {
     pub res: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carve: Option<[u64; 2]>,
+    /// Other DLLs containing the same bytes. Only used if the primary DLL
+    /// is absent. The blob and rendered image hashes are unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<String>,
     /// SHA-256 of the blob bytes.
     pub sha: String,
     /// "deflate-raw": the bytes are a raw DEFLATE stream (a ZIP member) that

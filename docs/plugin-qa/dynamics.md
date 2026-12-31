@@ -42,16 +42,18 @@ Use UA's [LA-2A Leveler Collection Manual](https://help.uaudio.com/hc/en-us/arti
 
 ## Sonnox Oxford Envolution
 
-Use the UA-hosted [Oxford Envolution guide](https://media.uaudio.com/support/manuals/dd/Oxford%20Envolution%20Manual.pdf), 26-page edition, overview figure and §§2–9. `envolution` and `envolutionst` expose 19 controls, with 65 positions per continuous control. Both Oxford mono entries carry `live_only`. The built-in pages expose no envelope scope or live effect and output meters.
+Use the UA-hosted [Oxford Envolution guide](https://media.uaudio.com/support/manuals/dd/Oxford%20Envolution%20Manual.pdf), 26-page edition, overview figure and §§2–9. `envolution` and `envolutionst` expose 19 controls, with 65 positions per continuous control. Both Oxford mono entries carry `live_only`. Original shows both Tilt banks together. Eleven Focus strips, eight page backgrounds and four display-selection strips remain deferred. Live scope and meter feeds are unavailable in these host editors.
 
 - [ ] Calibrate Transient (−24 to +24 dB), Sustain (−48 to +24 dB) and Output (−24 to +12 dB) independently. Verify each neutral point. Alternate loud and quiet hits with tails, bypass each section separately, then vary Sensitivity and each Attack, Hold and Release. Timing is adaptive. Sustain Release returns toward unity on a new hit.
 - [ ] Check each Tilt at −100%, zero and +100% with low and high bursts. Compare the exposed 6 and 12 dB/octave choices with the installed edition. The guide identifies 6 as default. Focus band-pass and notch controls are absent.
 - [ ] Compare master Mix at dry, half and wet. Compare DIFF with the aligned difference between input and processed signal. Changing Warmth should leave DIFF unchanged. In normal mode test peak handling with Warmth at 100%. Record reference envelope traces, freeze and bar sync as missing display functions.
+- [ ] In Original, check the Transient and Sustain masks separately and together at dry Mix. Check the global Power frame and overlay through host bypass. Confirm the inactive page and Focus regions send no edit.
 
 ## Sonnox Oxford Inflator
 
-Use the UA-hosted [Oxford Inflator User Guide](https://media.uaudio.com/support/manuals/dd/Oxford%20Inflator%20Manual.pdf), 16-page edition, §§2–3. `inflator` and `inflatorst` expose seven controls, with 257 positions per fader. Input and Output lack dB readouts on the built-in pages. Verify their limits and Curve scale against the same edition. The input meter's upper scale is not a fader limit.
+Use the UA-hosted [Oxford Inflator User Guide](https://media.uaudio.com/support/manuals/dd/Oxford%20Inflator%20Manual.pdf), 16-page edition, §§2–3. `inflator` and `inflatorst` expose seven controls, with 257 positions per fader. Both editor appearances report normalized values. Verify the Input and Output limits and Curve scale against the same edition. The input meter's upper scale is not a fader limit.
 
 - [ ] Start with Clip 0dB on, Band Split off and IN active. Sweep Effect from 0 to 100% and compare Curve extremes at matched output loudness. Compare IN/OUT with wrapper bypass while trims differ from unity.
 - [ ] Increase drive through full scale with output attenuated. Compare the 0 dB input ceiling with Clip on and the additional drive range up to +6 dBr with Clip off. Compare full-band and three-band processing on a bass-heavy transient. Check for higher output peaks with Band Split.
 - [ ] Compare input drive, average effect activity and channel output meters, including overload hold (2 s, 5 s or indefinite). These displays and hold settings are absent from the VST3 bank and pages. Log host overs separately because the thresholds may differ.
+- [ ] In Original, toggle Effect IN/OUT and global Power in both orders. Verify each switch follows its own state and redraws its own mask. The Power edit must target host bypass. Confirm the fader positions survive both changes.

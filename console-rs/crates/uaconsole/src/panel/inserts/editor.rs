@@ -13,9 +13,13 @@ use std::time::{Duration, Instant};
 
 const HEADER: f32 = 34.;
 
-// Keep the editor centred with a twelve-pixel margin and a one-pixel frame.
+// Reclaim vertical space for the controls on short displays.
+fn margin(area: Rect) -> f32 {
+    ((area.h - 200.) * 0.1).clamp(4., 12.)
+}
+
 fn face_height(area: Rect) -> f32 {
-    (area.h - 24. - HEADER - 1.).max(0.)
+    (area.h - 2. * margin(area) - HEADER - options::FOOTER - 1.).max(0.)
 }
 
 #[derive(Default)]
@@ -156,7 +160,9 @@ impl Overlay {
             }
             return true;
         }
-        if e.option(action) || e.options.open { return true; }
+        if e.option(action) {
+            return true;
+        }
         let Some(edit) = e.edit(action) else { return true };
         // Drain queued receipts before committing. A newer meter/volume revision
         // is harmless, but never rebase the gesture on a changed position.
@@ -308,49 +314,63 @@ impl Editor {
         let needle = self.needle(fx, Instant::now());
         let extended = fx.effect.is_neve() && positions.len() > 5;
         let generic = matches!(fx.effect, InputEffect::Catalog(_));
-        let native = !self.options.custom;
-        let art_only = native && !self.options.supplemental;
+        let native = self.original();
+        let extra = self.options_height();
+        let bounds = area.inset(0., 0., 0., extra);
         let strip = self.strip.as_ref().filter(|_| native);
         let neve = self.neve.as_ref().filter(|_| native);
         let art = self.artwork.as_ref().filter(|_| native);
+        let supplemental = art.filter(|_| self.options.supplemental)
+            .and_then(|panel| catalog::artwork_size(panel, fx, bounds));
+        // A resize or the drawer can temporarily crowd out the extra rows.
+        // Keep the selected appearance and restore the rows once they fit.
+        let art_only = native && (!self.options.supplemental || (art.is_some() && supplemental.is_none()));
         let artwork = art.and_then(|panel| {
             if art_only {
                 let (w, h) = panel.size();
-                let width = (area.w - 24.).clamp(0., w as f32);
-                let height = face_height(area).min(h as f32 * width / w as f32);
+                let width = (bounds.w - 24.).clamp(0., w as f32);
+                let height = face_height(bounds).min(h as f32 * width / w as f32);
                 Some((panel, (width, height)))
             } else {
-                catalog::artwork_size(panel, fx, area).map(|size| (panel, size))
+                supplemental.map(|size| (panel, size))
             }
         });
-        if !power::editable(fx) || self.submitted.is_some() {
+        if switching || !power::editable(fx) || self.submitted.is_some() {
             self.options.power = None;
         }
-        let options = self.available_art() || self.options.show_power;
-        self.options.open &= options;
-        let (width, height) = if generic { catalog::size(positions.len(), area) }
-            else if extended { strip.filter(|_| art_only).map_or(neve::STRIP_SIZE, |p| p.size()) }
-            else { neve.map_or(SIZE, |panel| panel.size()) };
+        let (width, height) = if generic {
+            catalog::size(positions.len(), bounds)
+        } else if extended {
+            strip.filter(|_| art_only).map_or(neve::STRIP_SIZE, |p| p.size())
+        } else {
+            neve.map_or(SIZE, |panel| panel.size())
+        };
         // The channel strip has text rows which can use the full height of
         // a narrow window. Its optional artwork handles its own aspect ratio.
         let (w, h) = if let Some((_, size)) = artwork {
             size
         } else if extended {
-            ((area.w - 24.).clamp(0., width as f32), face_height(area).min(height as f32))
+            ((bounds.w - 24.).clamp(0., width as f32), face_height(bounds).min(height as f32))
         } else {
-            let scale = ((area.w - 24.) / width as f32).min(face_height(area) / height as f32).clamp(0., 1.);
+            let scale = ((bounds.w - 24.) / width as f32).min(face_height(bounds) / height as f32).clamp(0., 1.);
             (width as f32 * scale, height as f32 * scale)
         };
         let (cx, cy) = area.center();
-        let face = Rect::new(cx - w / 2., cy + (HEADER - 1. - h) / 2., w, h);
-        let body = face.inset(-1., -HEADER, -1., -1.);
+        // Grow down from the disclosure. Move the face only if the
+        // expanded panel would otherwise run past the bottom margin.
+        let bottom = options::FOOTER + 1.;
+        let y = (cy + (HEADER - bottom - h) / 2.).min(bounds.max_y() - margin(bounds) - h - bottom);
+        let face = Rect::new(cx - w / 2., y, w, h);
+        let frame_w = w.max(284_f32.min((area.w - 24.).max(0.)));
+        let footer = Rect::new(cx - frame_w / 2., face.max_y(), frame_w, options::FOOTER + extra);
+        let body = footer.inset(-1., -HEADER - h, -1., -1.);
         ui.hits.clear();
         ui.fill(area, crate::overlay::DIM);
         ui.hit(area, action(&self.target, "input-dismiss"), HitKind::Tap);
         ui.fill(body, LINE);
         ui.fill(body.inset(1., 1., 1., 1.), CARD);
         ui.hit(body, action(&self.target, "input-body"), HitKind::Tap);
-        let header = Rect::new(face.x + 12., body.y, w - if options { 140. } else { 55. }, HEADER);
+        let header = Rect::new(footer.x + 12., body.y, frame_w - 55., HEADER);
         let input = match fx.slot {
             Some(pos) => format!("Input {}  ·  Slot {}", self.input + 1, pos + 1),
             None => format!("Input {}", self.input + 1),
@@ -397,7 +417,7 @@ impl Editor {
         if let (Some(rect), Some(id)) = (power, &self.options.power) {
             ui.hit(rect, options::power_id(&self.target, id), HitKind::Tap);
         }
-        let close = Rect::new(face.max_x() - 33., body.y + 3., 29., 27.);
+        let close = Rect::new(footer.max_x() - 33., body.y + 3., 29., 27.);
         label(ui, close, "×", 21., TEXT, Align::Center);
 
         if !fx.bypassed && !switching && let Some(reason) = fx.reason {
@@ -406,13 +426,13 @@ impl Editor {
             ui.fill(banner, BASE);
             fit_label(ui, banner.inset(6., 0., 6., 0.), reason, 13., AMBER, Align::Center);
         }
-        if options { self.draw_options(ui, close, face, fx); }
+        self.draw_options(ui, area, footer, fx);
         ui.hit(close, action(&self.target, "input-dismiss"), HitKind::Tap);
     }
 }
 
 pub fn encoder(hit: &Hit) -> Option<Hit> {
-    let HitKind::Knob { value, span, .. } = hit.kind else { return None };
+    let (HitKind::Knob { value, span, .. } | HitKind::Horizontal { value, span, .. }) = hit.kind else { return None };
     if !belongs(&hit.id) {
         return None;
     }
@@ -504,7 +524,53 @@ mod tests {
     }
 
     #[test]
-    fn options_use_only_the_current_slots_power_hit_and_block_covered_knobs() {
+    fn appearance_without_artwork_stays_on_open_apollo_below_the_face() {
+        let assets = assets();
+        let fx = bank::<22>("moogxl");
+        let mut editor = Editor::new(0, fx);
+        editor.artwork = None;
+        for area in [AREA, Rect::new(75., 58., 308., 245.)] {
+            let mut closed = Ui::new(&assets);
+            editor.draw(&mut closed, area, fx);
+            let mut keyboard = Keyboard::default();
+            keyboard.key(&closed.hits, NamedKey::Tab, true);
+            keyboard.key(&closed.hits, NamedKey::Tab, true);
+            assert!(editor.option(&keyboard.key(&closed.hits, NamedKey::Enter, false)[0]));
+            let mut ui = Ui::new(&assets);
+            editor.draw(&mut ui, area, fx);
+            let labels = super::super::tests::labels(&ui);
+            for name in ["Appearance", "Original", "Open Apollo"] {
+                assert!(labels.contains(&name));
+            }
+            let rect = |name| ui.hit_rect(&action(&editor.target, name));
+            let body = rect("input-body").unwrap();
+            let button = rect("options").unwrap();
+            let selected = rect("open-apollo").unwrap();
+            assert!(rect("original").is_none());
+            assert!(body.y >= area.y && body.max_y() <= area.max_y());
+            assert!(button.x < body.x + 10. && button.max_y() <= selected.y);
+            assert!(selected.max_y() <= body.max_y() && selected.max_x() <= body.max_x());
+            assert!(ui.list.items.iter().any(|d| matches!(d,
+                Draw::Fill { rect, color } if *color == GREEN && *rect == selected.inset(1., 1., 1., 1.)
+            )));
+            for hit in &ui.hits[2..2 + fx.positions.len()] {
+                assert!(hit.rect.max_y() <= button.y);
+                let (x, y) = hit.rect.center();
+                let click = Interaction::default().pointer_down(&ui.hits, x, y, false);
+                assert_eq!(click[0].id(), &hit.id);
+            }
+            keyboard.key(&ui.hits, NamedKey::Tab, false);
+            let select = keyboard.key(&ui.hits, NamedKey::Space, false);
+            assert_eq!(select[0].id(), &action(&editor.target, "open-apollo"));
+            assert!(editor.option(&select[0]));
+            assert!(editor.options.open && !editor.original());
+            assert!(editor.option(&Action::Tap(action(&editor.target, "input-body"))));
+            assert!(!editor.options.open);
+        }
+    }
+
+    #[test]
+    fn options_use_only_the_current_slots_power_hit_and_leave_knobs_accessible() {
         let assets = assets();
         let fx = bank::<5>("1176se");
         let mut editor = Editor::new(0, fx);
@@ -523,14 +589,20 @@ mod tests {
         assert!(editor.option(&open[0]));
         let mut menu = Ui::new(&assets);
         editor.draw(&mut menu, AREA, fx);
-        assert!(menu.hits.iter().all(|h| matches!(h.id.control, Control::Desktop(_))));
+        let knob = menu.hits.iter().find(|h| matches!(h.id.control, Control::PluginParam(_))).unwrap();
         let power = options::power_id(&editor.target, &id);
         let (x, y) = menu.hit_rect(&power).unwrap().center();
         assert_eq!(crate::input::wheel_actions(&menu.hits, x, y, 1., false, false), Some(vec![]));
-        let mut busy = Ui::new(&assets);
-        editor.draw(&mut busy, AREA, InputEditor { pending: true, ..fx });
-        assert!(busy.hit_rect(&power).is_none());
+
         let mut overlay = Overlay { editor: Some(editor), ..Default::default() };
+        let mut model = rack::PreviewMixer::default();
+        let anchor = action("input-menu-7", "input-edit 0 17");
+        assert!(overlay.route(&mut model, Some(&anchor), &Action::GestureBegin(knob.id.clone())));
+        assert!(overlay.turning());
+        let mut busy = Ui::new(&assets);
+        overlay.editor.as_mut().unwrap().draw(&mut busy, AREA, InputEditor { pending: true, ..fx });
+        assert!(!overlay.turning());
+        assert!(busy.hit_rect(&power).is_none());
         assert!(overlay.close_options());
         assert!(!overlay.close_options());
     }
@@ -721,6 +793,137 @@ mod tests {
         }
     }
 
+    fn check_reverb_slider(editor: &mut Editor, hits: &[Hit], hit: &Hit, i: usize, span: f32) {
+        let (x, y) = hit.rect.center();
+        let mut mouse = Interaction::default();
+        let mut actions = mouse.pointer_down(hits, x, y, false);
+        assert!(mouse.is_dragging_horizontal());
+        actions.extend(mouse.pointer_move(x, y - 100., false));
+        actions.extend(mouse.pointer_up());
+        assert!(actions.iter().all(|a| editor.edit(a).is_none()));
+
+        // Shift affects only the second quarter-track, even with vertical drift.
+        let mut actions = mouse.pointer_down(hits, x, y, false);
+        actions.extend(mouse.pointer_move(x + span * 0.25, y, false));
+        actions.extend(mouse.pointer_move(x + span * 0.50, y + 100., true));
+        actions.extend(mouse.pointer_up());
+        assert_eq!(actions.iter().filter_map(|a| editor.edit(a)).collect::<Vec<_>>(), [(i, [12288, 8192][i])]);
+
+        mouse.mods.alt = true;
+        let reset = mouse.pointer_down(hits, x, y, false);
+        assert!(matches!(&reset[..], [Action::GestureBegin(_), Action::Reset(id, value), Action::GestureEnd(_)]
+            if *id == hit.id && *value == editor.positions[i] as f64 / 32768.));
+
+        let mut keyboard = Keyboard::default();
+        assert!(keyboard.hover(hits, x, y));
+        for fine in [false, true] {
+            let wheel = crate::input::wheel_actions(hits, x, y, 1., fine, false).unwrap();
+            let arrow = keyboard.key(hits, NamedKey::ArrowRight, fine);
+            assert_eq!(arrow, wheel);
+            assert_eq!(wheel.iter().filter_map(|a| editor.edit(a)).collect::<Vec<_>>(), [(i, [8192, 4096][i])]);
+        }
+    }
+
+    // Exercise the common editor on synthetic host banks. A bank here
+    // doesn't imply that a physical input route is available for that title.
+    #[test]
+    #[ignore = "requires imported XL, Oxford and RealVerb-Pro panels"]
+    fn installed_filter_oxford_and_reverb_faces_edit_only_their_host_bank() {
+        let assets = assets();
+        for fx in [
+            bank::<22>("moogxl"), bank::<22>("moogxlst"), bank::<7>("inflator"), bank::<7>("inflatorst"),
+            bank::<19>("envolution"), bank::<19>("envolutionst"), bank::<5>("realverb"), bank::<5>("realverbst"),
+        ] {
+            let effect = fx.effect;
+            let mut editor = Editor::new(1, fx);
+            assert!(editor.original(), "{effect:?}");
+            for area in [AREA, Rect::new(20., 15., 480., 340.)] {
+                editor.options.open = true;
+                let mut ui = Ui::new(&assets);
+                editor.draw(&mut ui, area, fx);
+                let mut seen = vec![false; effect.count()];
+                let mut sliders = Vec::new();
+                let footer = ui.hit_rect(&action(&editor.target, "options")).unwrap();
+                for hit in &ui.hits {
+                    let i = match hit.id.control {
+                        Control::PluginStep(i, _) | Control::PluginParam(i) => i as usize,
+                        _ => continue,
+                    };
+                    let (x, y) = hit.rect.center();
+                    assert!(area.contains(x, y) && hit.rect.max_y() <= footer.y);
+                    let mut mouse = Interaction::default();
+                    let mut actions = mouse.pointer_down(&ui.hits, x, y, false);
+                    assert_eq!(actions[0].id(), &hit.id, "{effect:?} {i}");
+                    let current = fx.positions[i];
+                    let direction = if current < effect.maximum(i) / 2 { 1. } else { -1. };
+                    if let HitKind::Horizontal { span, .. } = hit.kind {
+                        sliders.push(i);
+                        check_reverb_slider(&mut editor, &ui.hits, hit, i, span);
+                        actions.extend(mouse.pointer_move(x + hit.rect.w * 0.25 * direction, y, false));
+                    } else {
+                        actions.extend(mouse.pointer_move(x, y - 100. * direction, false));
+                    }
+                    actions.extend(mouse.pointer_up());
+                    let edits = actions.iter().filter_map(|a| editor.edit(a)).collect::<Vec<_>>();
+                    if let Control::PluginStep(_, step) = hit.id.control && u32::from(step) == current {
+                        assert!(edits.is_empty());
+                    } else {
+                        assert_eq!(edits.len(), 1, "{effect:?} {i} {actions:?}");
+                        assert_eq!(edits[0].0, i);
+                        assert_ne!(edits[0].1, current);
+                        if matches!(hit.kind, HitKind::Horizontal { .. }) {
+                            assert!(edits[0].1.abs_diff(current) > effect.maximum(i) / 5);
+                        }
+                        seen[i] = true;
+                    }
+                }
+                assert!(seen.iter().all(|v| *v), "{effect:?} {seen:?}");
+                if matches!(effect, InputEffect::Catalog("realverb" | "realverbst")) {
+                    assert_eq!(sliders, [0, 1]);
+                }
+                for name in ["open-apollo", "original"] {
+                    let id = action(&editor.target, name);
+                    let (x, y) = ui.hit_rect(&id).unwrap().center();
+                    let disclosure = ui.hit_rect(&action(&editor.target, "options")).unwrap();
+                    assert!(y > disclosure.max_y());
+                    let press = Interaction::default().pointer_down(&ui.hits, x, y, false);
+                    assert!(editor.option(&press[0]));
+                    assert_eq!(editor.original(), name == "original");
+                    assert_eq!(editor.positions, fx.positions);
+                    ui = Ui::new(&assets);
+                    editor.draw(&mut ui, area, fx);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires imported Moog XL artwork"]
+    fn installed_compact_xl_keeps_original_artwork_while_options_hide_the_extra_rows() {
+        let assets = assets();
+        let area = Rect::new(20., 15., 480., 340.);
+        for fx in [bank::<22>("moogxl"), bank::<22>("moogxlst")] {
+            let mut editor = Editor::new(1, fx);
+            let tiny = Rect::new(0., 0., 320., 200.);
+            editor.options.open = true;
+            let mut menu = Ui::new(&assets);
+            editor.draw(&mut menu, tiny, fx);
+            assert!(menu.hit_rect(&action(&editor.target, "supplemental")).is_none());
+            assert!(menu.hit_rect(&action(&editor.target, "open-apollo")).is_some());
+            editor.options.open = false;
+            editor.options.supplemental = true;
+            for (bounds, rows) in [(tiny, false), (tiny, false), (area, true), (area, false), (area, true)] {
+                let mut ui = Ui::new(&assets);
+                editor.draw(&mut ui, bounds, fx);
+                assert!(ui.list.items.iter().any(|draw| matches!(draw, Draw::Image { .. })));
+                assert_eq!(super::super::tests::labels(&ui).contains(&"Filt Cutoff"), rows);
+                let (x, y) = ui.hit_rect(&action(&editor.target, "options")).unwrap().center();
+                let click = Interaction::default().pointer_down(&ui.hits, x, y, false);
+                assert!(editor.option(&click[0]));
+            }
+        }
+    }
+
     fn check_installed_controls(mut fx: InputEditor, size: Option<(u32, u32)>) {
         let assets = assets();
         let effect = fx.effect;
@@ -744,7 +947,19 @@ mod tests {
         let mut menu = Ui::new(&assets);
         editor.draw(&mut menu, AREA, fx);
         assert!(super::super::tests::labels(&menu).contains(&"Show controls"));
-        assert!(menu.hits.iter().all(|hit| matches!(hit.id.control, Control::Desktop(_))));
+        assert!(menu.hits.iter().any(|hit| matches!(hit.id.control, Control::PluginParam(_))));
+        for name in ["original", "open-apollo", "open-apollo", "original"] {
+            let id = action(&editor.target, name);
+            let (x, y) = menu.hit_rect(&id).unwrap().center();
+            let click = Interaction::default().pointer_down(&menu.hits, x, y, false);
+            assert_eq!(click[0].id(), &id);
+            assert!(editor.option(&click[0]));
+            assert_eq!(editor.original(), name == "original");
+            assert!(editor.options.open);
+            menu = Ui::new(&assets);
+            editor.draw(&mut menu, AREA, fx);
+            assert_eq!(menu.hit_rect(&action(&editor.target, "supplemental")).is_some(), editor.original());
+        }
         assert!(editor.option(&Action::Tap(action(&editor.target, "supplemental"))));
         assert!(editor.options.supplemental && !editor.options.open);
         for area in [AREA, Rect::new(42., 15., 480., 340.), Rect::new(75., 58., 308., 245.)] {
@@ -850,22 +1065,25 @@ mod tests {
             }
         }
         // One 64px readout and the minimum 48px artwork now fit at
-        // 171px. Taller readouts still need the compact fallback.
-        for height in [170., 172.] {
+        // 181px. Taller readouts wait for more space, keeping the face.
+        for height in [180., 182.] {
             let area = Rect::new(42., 15., 480., height);
             let mut short = Ui::new(&assets);
             editor.draw(&mut short, area, fx);
             let art = short.list.items.iter().find_map(|draw| match draw {
                 Draw::Image { dst, .. } => Some(*dst),
                 _ => None,
-            });
-            if key == "eqp" { assert_eq!(art.is_some(), height == 172.); }
-            if let Some(art) = art {
-                assert_eq!(height, 172.);
+            }).expect("Original must survive a short window");
+            let rows = super::super::tests::labels(&short).contains(&effect.catalog()["labels"][0].as_str().unwrap());
+            assert!(art.y >= area.y && art.max_y() <= area.max_y());
+            if key == "eqp" {
+                assert_eq!(rows, height == 182.);
+            }
+            if rows {
+                assert_eq!(height, 182.);
                 assert!(short.hits.len() > effect.count() + 4);
-                assert!(art.y >= area.y && art.max_y() <= area.max_y());
             } else {
-                assert_eq!(short.hits.len(), effect.count() + 4);
+                assert_eq!(short.hits.len(), native.hits.len());
             }
         }
         fx.bypassed = true;
@@ -895,7 +1113,7 @@ mod tests {
                 editor.draw(&mut ui, area, fx);
                 let labels = super::super::tests::labels(&ui);
                 assert!(labels.contains(&effect.title()));
-                assert_eq!(ui.hits.len(), fx.positions.len() + 3);
+                assert_eq!(ui.hits.len(), fx.positions.len() + 4);
                 let mut keyboard = Keyboard::default();
                 for (i, &v) in fx.positions.iter().enumerate() {
                     let hit = &ui.hits[i + 2];
@@ -998,7 +1216,7 @@ mod tests {
             editor.strip = None;
             let mut ui = Ui::new(&assets);
             editor.draw(&mut ui, Rect::new(0., 0., 960., 508.), fx);
-            assert_eq!(ui.hits.len(), fx.positions.len() + 3);
+            assert_eq!(ui.hits.len(), fx.positions.len() + 4);
             let titles = super::super::tests::labels(&ui);
             assert!(titles.contains(&"Input 1  ·  Slot 3"));
             for (i, &v) in fx.positions.iter().enumerate() {
@@ -1031,8 +1249,8 @@ mod tests {
             editor.draw(&mut small, Rect::new(75., 58., 308., 245.), fx);
             let labels = super::super::tests::labels(&small);
             assert!(labels.contains(&effect.title()) && labels.contains(&"UAD REC · Print FX"));
-            assert_eq!(small.hits.len(), fx.positions.len() + 3);
-            for hit in &small.hits[2..small.hits.len() - 1] {
+            assert_eq!(small.hits.len(), fx.positions.len() + 4);
+            for hit in &small.hits[2..small.hits.len() - 2] {
                 assert!(hit.rect.h >= 9.);
                 let (x, y) = hit.rect.center();
                 let click = Interaction::default().pointer_down(&small.hits, x, y, false);
@@ -1040,7 +1258,7 @@ mod tests {
             }
             let mut locked = Ui::new(&assets);
             editor.draw(&mut locked, AREA, InputEditor { bypassed: true, ..fx });
-            assert_eq!(locked.hits.len(), 3);
+            assert_eq!(locked.hits.len(), 4);
             assert!(super::super::tests::labels(&locked).contains(&"Bypassed · Strip in REC"));
         }
     }
@@ -1190,7 +1408,7 @@ mod tests {
             ] {
                 assert!(titles.contains(&label));
             }
-            assert_eq!(ui.hits.len(), 9);
+            assert_eq!(ui.hits.len(), 10);
             for k in 0..4 {
                 let (x, y) = ui.hits[k + 2].rect.center();
                 let one = crate::input::wheel_actions(&ui.hits, x, y, 1., true, false).unwrap();
@@ -1214,7 +1432,7 @@ mod tests {
                 let mut editor = Editor::new(0, fx);
                 let mut ui = Ui::new(&assets);
                 editor.draw(&mut ui, AREA, fx);
-                assert_eq!(ui.hits.len(), 3 + usize::from(editor.available_art()));
+                assert_eq!(ui.hits.len(), 4);
                 assert!(dismiss(&ui.hits[0]) && dismiss(ui.hits.last().unwrap()));
                 assert!(ui.hits.iter().all(|hit| matches!(hit.id.control, Control::Desktop(_))));
             }

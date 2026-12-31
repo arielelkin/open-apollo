@@ -329,8 +329,11 @@ impl PluginWindow {
         let slot: Arc<str> = slot.into();
         let web =
             luna.filter(|_| prefer_web).and_then(|l| l.component_for_effect(effect_name)).filter(|c| c.has_images);
-        let found =
-            specs.and_then(|l| l.spec_for_effect(effect_name).map(|s| (l, s))).filter(|(_, s)| !s.elements.is_empty());
+        let found = specs.and_then(|lib| {
+            let spec = lib.spec_for_effect(effect_name).filter(|s| !s.elements.is_empty())?;
+            // Include any restored switches in the artwork availability check.
+            Some((lib, crate::catalog_panel::window_spec(spec)))
+        });
         let availability = found.as_ref().map(|(lib, spec)| lib.availability(spec));
         let ready = availability.as_ref().is_some_and(Availability::is_ready);
         let full = std::env::var("OA_LEGACY_EDITOR").as_deref() == Ok("full");

@@ -287,8 +287,8 @@ impl PluginSpecLibrary {
         if let Some(hit) = self.sprite_keys.lock().get(name) {
             return hit.clone();
         }
-        let blocked =
-            self.recipes.status(name).is_some_and(|s| matches!(s, RecipeStatus::NoRecipe | RecipeStatus::Deferred));
+        let blocked = self.recipes.status(name).is_some_and(|s| matches!(s, RecipeStatus::NoRecipe | RecipeStatus::Deferred))
+            || self.stale_sprite(name);
         let files = [format!("{name}@2x.png"), format!("{name}.png")];
         let mut key = None;
         if !blocked && valid_id(name) {
@@ -307,6 +307,24 @@ impl PluginSpecLibrary {
         }
         self.sprite_keys.lock().insert(name.to_string(), key.clone());
         key
+    }
+
+    // A previous import can have the same ids and frame dimensions, but
+    // different pixels. Use the same decoded RGBA pin as oa-assets.
+    fn stale_sprite(&self, name: &str) -> bool {
+        if self.legacy {
+            return false;
+        }
+        let Some(sprite) = self.manifest.as_ref().and_then(|m| m.sprites.get(name)) else { return false };
+        if let Some(expected) = self.recipes.sprites.get(name).and_then(|r| r.output.as_ref()) {
+            return expected.rgba.as_ref().is_some_and(|hash| Some(hash) != sprite.rgba.as_ref());
+        }
+        // Specs-only releases leave recipe data in the importer. Recognize
+        // the earlier placeholder layers until the user regenerates them.
+        matches!((name, sprite.rgba.as_deref()),
+            ("P_realverb_pro_diffusion_box", Some("dfcc91b2d84dc941ec2e3b26a98507b2c1899eb4b939150d87a0125b769493c3"))
+            | ("moog_multimode_filter_xl_8165_4", Some("f7c59e2a049af6abb1c18d2dd6ce28b3fda5031517a25d68b0d6faae2b2e4586"))
+        )
     }
 
     /// A text the importer extracted (`Text/<id>.txt` or `Text/<id>.json` under the art root).

@@ -11,6 +11,7 @@ use tiny_skia::{Pixmap, Transform};
 
 pub(crate) struct NativeSwitch {
     ordinal: u16,
+    inverted: bool,
     switch: Layer,
     lamp: Option<Layer>,
     buttons: Option<MeterButtons>,
@@ -84,6 +85,8 @@ impl NativeSwitch {
             "UAD UA 1176LN Legacy" | "UAD UA 1176SE Legacy" => ("filmstrip-12-meter-bank", None),
             "UAD UA 1176 Rev A" => ("meter_buttons-film", Some("power_led-film")),
             "UAD UA 1176AE" => ("meter_buttons-film", None),
+            "UAD Moog Multimode Filter XL" => ("switch-24-power", None),
+            "UAD Oxford Envolution" | "UAD Oxford Inflator" => ("power", None),
             "UAD Helios Type 69 Legacy" => ("switch-10-power", None),
             "UAD Neve 88RS" => ("switch-45-power", None),
             "UAD Neve 88RS Legacy" => ("switch-41-power", None),
@@ -101,7 +104,24 @@ impl NativeSwitch {
         };
         let (index, el) = find(id)?;
         let mut params = MockParams::from_spec(spec);
+        // Oxford stores a bypass bit. Its zero state is powered.
+        let inverted = id == "power";
         let (ordinal, buttons) = match id {
+            "power" => {
+                let (ordinal, labels) = match spec.effect_name.as_str() {
+                    "UAD Oxford Inflator" => (7, ["OUT", "IN"]),
+                    "UAD Oxford Envolution" => (30, ["IN", "Bypassed"]),
+                    _ => return None,
+                };
+                if el.kind != Switch
+                    || el.param != Some(ordinal)
+                    || spec.parameter(ordinal)?.name != "Power Bypass"
+                    || panel.step_labels(ordinal, &params) != labels
+                {
+                    return None;
+                }
+                (ordinal, None)
+            }
             "filmstrip-12-meter-bank" | "meter_buttons-film" => {
                 (5, Some(meter_buttons(panel, index, id == "filmstrip-12-meter-bank")?))
             }
@@ -139,7 +159,7 @@ impl NativeSwitch {
             // and lamps whose frame source follows the power switch.
             let mut frames = [0; 2];
             for (state, frame) in frames.iter_mut().enumerate() {
-                params.set(ordinal, state as f64);
+                params.set(ordinal, (state ^ usize::from(inverted)) as f64);
                 if panel.opacity(e, &params) != 1. {
                     return None;
                 }
@@ -172,7 +192,7 @@ impl NativeSwitch {
             Some(id) => Some(layer(find(id)?.0)?),
             None => None,
         };
-        Some(Self { ordinal, switch, lamp, buttons })
+        Some(Self { ordinal, inverted, switch, lamp, buttons })
     }
 
     pub(crate) fn rect(&self) -> Rect {
@@ -203,7 +223,7 @@ impl NativeSwitch {
     }
 
     pub(crate) fn set(&self, params: &mut MockParams, powered: bool) {
-        params.set(self.ordinal, u8::from(powered) as f64);
+        params.set(self.ordinal, u8::from(powered ^ self.inverted) as f64);
     }
 
     pub(crate) fn sprites(&self, powered: bool) -> impl Iterator<Item = Sprite> + '_ {

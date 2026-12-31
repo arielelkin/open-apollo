@@ -12,6 +12,14 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, LazyLock};
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
+mod moog_xl;
+mod oxford;
+mod realverb;
+use moog_xl::MOOG_XL;
+use oxford::{ENVOLUTION, INFLATOR};
+pub(crate) use oxford::window_spec;
+use realverb::REALVERB;
+
 const OPTICAL: Rect = Rect::new(0., 0., 950., 263.);
 const FET: Rect = Rect::new(0., 0., 950., 175.);
 const FET_LEGACY: Rect = Rect::new(0., 0., 950., 172.);
@@ -51,10 +59,26 @@ struct HostBank {
 fn host_bank(effect: &str) -> Option<&'static HostBank> {
     static BANKS: LazyLock<Vec<HostBank>> = LazyLock::new(|| {
         let catalog: serde_json::Value = serde_json::from_str(include_str!("../../../../vst3/classics.json")).unwrap();
-        ["eqp", "pultecpro", "maag", "helios", "raw", "ampeg", "ua610b", "subsynth", "moog", "moogse", "cs1"]
-            .into_iter()
-            .map(|key| serde_json::from_value(catalog[key].clone()).unwrap())
-            .collect()
+        [
+            "eqp",
+            "pultecpro",
+            "maag",
+            "helios",
+            "raw",
+            "ampeg",
+            "ua610b",
+            "subsynth",
+            "moog",
+            "moogse",
+            "moogxl",
+            "envolution",
+            "inflator",
+            "realverb",
+            "cs1",
+        ]
+        .into_iter()
+        .map(|key| serde_json::from_value(catalog[key].clone()).unwrap())
+        .collect()
     });
     BANKS.iter().find(|bank| bank.title == effect)
 }
@@ -65,6 +89,10 @@ fn title(key: &str) -> Option<&'static str> {
         "subsynth" | "subsynthst" => Some(SUBSYNTH),
         "moog" | "moogst" => Some(MOOG),
         "moogse" | "moogsest" => Some(MOOG_SE),
+        "moogxl" | "moogxlst" => Some(MOOG_XL),
+        "envolution" | "envolutionst" => Some(ENVOLUTION),
+        "inflator" | "inflatorst" => Some(INFLATOR),
+        "realverb" | "realverbst" => Some(REALVERB),
         "cs1" | "cs1st" => Some(CS1),
         "raw" | "rawst" => Some(RAW),
         "ampeg" | "ampegst" => Some(AMPEG),
@@ -90,6 +118,10 @@ fn bounds(effect: &str) -> Rect {
         UA610B => Rect::new(0., 0., 284., 700.),
         SUBSYNTH => Rect::new(0., 0., 595., 481.),
         MOOG | MOOG_SE => Rect::new(0., 0., 720., 270.),
+        MOOG_XL => Rect::new(0., 0., 912., 503.),
+        ENVOLUTION => Rect::new(0., 0., 602., 449.),
+        INFLATOR => Rect::new(0., 0., 447., 370.),
+        REALVERB => Rect::new(0., 0., 525., 523.),
         CS1 => Rect::new(0., 0., 540., 162.),
         RAW => Rect::new(0., 0., 520., 440.),
         AMPEG => Rect::new(0., 0., 940., 458.),
@@ -275,6 +307,10 @@ fn delay_dial(control: &Control) -> (f32, f32, f32) {
 fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Control>> {
     let bounds = bounds(effect);
     let background = match effect {
+        // These layouts also validate and adapt the plate in prepare().
+        MOOG_XL => return moog_xl::bindings(spec),
+        ENVOLUTION | INFLATOR => return oxford::bindings(spec, effect),
+        REALVERB => return realverb::bindings(spec),
         UA610B => "UA_610-B_PANEL",
         SUBSYNTH => "bx_subsynth__BACKGROUND",
         MOOG => "moog_multimode_filter_6000",
@@ -491,6 +527,20 @@ fn input_jack(spec: &PluginSpec, value: f64) -> Option<Rect> {
         .then_some(rect)
 }
 
+// A changing layer must never be flattened into the cached plate, or its
+// old position remains visible when the new frame includes transparency.
+fn dynamic_layer(spec: &PluginSpec, controls: &[Control], dst: Rect) -> bool {
+    let (x, y) = dst.center();
+    controls.iter().any(|c| c.rect == dst || (c.kind == Zone && c.rect.contains(x, y)))
+        || match spec.effect_name.as_str() {
+            SUBSYNTH => SOLO.contains(&dst),
+            AMPEG => spec.elements.iter().any(|e| e.kind == Filmstrip && e.rect() == dst),
+            MOOG_XL => moog_xl::dynamic(dst),
+            REALVERB => realverb::dynamic(dst),
+            _ => false,
+        }
+}
+
 pub struct CatalogPanel {
     panel: PluginPanel,
     assets: Assets,
@@ -509,19 +559,26 @@ impl CatalogPanel {
     }
 
     pub fn load(lib: &PluginSpecLibrary, effect: &str) -> Option<Self> {
+        let stereo_reverb = effect == "realverbst";
         let effect = title(effect)?;
         let mut spec = lib.spec_for_effect(effect)?;
-        if effect == AMPEG {
-            amp_controls(Arc::make_mut(&mut spec))?;
-        } else if matches!(effect, UA610B | SUBSYNTH) {
-            backing_plate(Arc::make_mut(&mut spec), effect)?;
-        } else if effect == CS1 {
-            delay_module(Arc::make_mut(&mut spec))?;
+        match effect {
+            AMPEG => amp_controls(Arc::make_mut(&mut spec))?,
+            UA610B | SUBSYNTH => backing_plate(Arc::make_mut(&mut spec), effect)?,
+            CS1 => delay_module(Arc::make_mut(&mut spec))?,
+            MOOG_XL => moog_xl::prepare(Arc::make_mut(&mut spec))?,
+            ENVOLUTION | INFLATOR => oxford::prepare(Arc::make_mut(&mut spec))?,
+            REALVERB => realverb::prepare(Arc::make_mut(&mut spec), stereo_reverb)?,
+            _ => {}
         }
         let controls = bindings(&spec, effect)?;
         let bounds = bounds(effect);
         let mut buttons = Vec::new();
-        if effect == AMPEG {
+        if effect == MOOG_XL {
+            moog_xl::buttons(&spec, &mut buttons)?;
+        } else if effect == REALVERB {
+            realverb::readouts(&spec, &mut buttons)?;
+        } else if effect == AMPEG {
             for value in [0., 1.] {
                 buttons.push((input_jack(&spec, value)?, 3, Some(value as f32)));
             }
@@ -566,8 +623,11 @@ impl CatalogPanel {
         }
         // The full manifest also requires unrelated toolbar artwork.
         // Check the retained sprites against the manifest separately.
-        let available =
-            if matches!(effect, AMPEG | SUBSYNTH) { lib.availability_of("", &spec) } else { lib.availability(&spec) };
+        let available = if matches!(effect, AMPEG | SUBSYNTH | MOOG_XL | REALVERB | ENVOLUTION | INFLATOR) {
+            lib.availability_of("", &spec)
+        } else {
+            lib.availability(&spec)
+        };
         if !available.is_ready() {
             return None;
         }
@@ -603,6 +663,8 @@ impl CatalogPanel {
         face.background = None;
         face.elements.retain(|e| {
             (effect == AMPEG && matches!(e.kind, Image | Filmstrip | Button | Menu))
+                || (matches!(effect, REALVERB | ENVOLUTION | INFLATOR) && e.kind == Image)
+                || (effect == MOOG_XL && e.kind == Filmstrip)
                 || (effect == UA610B && e.id == "pad-switch-off")
                 || (effect == RAW && e.kind == Button)
                 || matches!(e.kind, Knob | Switch | Zone | Shape)
@@ -646,10 +708,11 @@ impl CatalogPanel {
         for cmd in ui.list.items {
             if let Draw::Image { key, dst, frame, .. } = cmd
                 && !key.starts_with("runtime:")
-                && !controls.iter().any(|c| c.rect == dst)
+                // Oxford images are conditional tints drawn around the
+                // runtime labels, including any visible at the defaults.
+                && !(matches!(effect, INFLATOR | ENVOLUTION) && frame.is_none())
+                && !dynamic_layer(&panel.spec, &controls, dst)
                 && !power.as_ref().is_some_and(|p| p.owns(dst))
-                && !(effect == SUBSYNTH && SOLO.contains(&dst))
-                && !(effect == AMPEG && panel.spec.elements.iter().any(|e| e.kind == Filmstrip && e.rect() == dst))
             {
                 let sprite = assets.images.get(&key)?;
                 blit(&mut base, &sprite, dst, frame, scale);
@@ -687,7 +750,15 @@ impl CatalogPanel {
             .iter()
             .enumerate()
             .filter(|(_, c)| c.kind != Filmstrip && !(c.kind == Zone && self.panel.spec.effect_name == AMPEG))
-            .map(|(i, c)| {
+            .filter_map(|(i, c)| {
+                if self.panel.spec.effect_name == MOOG_XL && c.kind == Zone {
+                    // Cycle only from a known current selection. The slope
+                    // lamps below also provide four absolute destinations.
+                    let current = values.get(i).filter(|v| v.is_finite())?;
+                    let count = self.panel.spec.step_labels(c.ordinal)?.len();
+                    let next = (crate::params::step_index((*current).into(), count) + 1) % count;
+                    return Some((c.rect, i, Some(next as f32 / (count - 1) as f32)));
+                }
                 // The trim and band sprites include overlapping transparent
                 // margins. Leave the neighboring solo buttons unobstructed.
                 let r = match (self.panel.spec.effect_name.as_str(), c.ordinal) {
@@ -695,7 +766,7 @@ impl CatalogPanel {
                     (SUBSYNTH, 10 | 12 | 14) => c.rect.inset(12., 12., 12., 18.),
                     _ => c.rect,
                 };
-                (r, i, None)
+                Some((r, i, None))
             })
             .chain(self.buttons.iter().copied().filter_map(move |(r, i, step)| {
                 if self.panel.spec.effect_name != SUBSYNTH {
@@ -708,6 +779,18 @@ impl CatalogPanel {
                 let target = if active == (band * 3.).round() as usize { 0. } else { band };
                 Some((r, i, Some(target)))
             }))
+    }
+
+    /// Horizontal travel in panel points, excluding the handle width.
+    /// The two RealVerb-Pro strips advance one point per frame.
+    pub fn horizontal_span(&self, x: f32, y: f32) -> Option<f32> {
+        if self.panel.spec.effect_name != REALVERB {
+            return None;
+        }
+        let e = self.panel.spec.elements.iter().find(|e| {
+            e.kind == Knob && e.drag.as_deref() == Some("horizontal") && e.rect().contains(x, y)
+        })?;
+        Some((e.frame_count() - 1) as f32)
     }
 
     /// Returns host index and either a normalized step or -1 for host handling.
@@ -730,7 +813,7 @@ impl CatalogPanel {
         if values.len() != self.control_count() {
             return None;
         }
-        if self.panel.spec.effect_name != SUBSYNTH {
+        if !matches!(self.panel.spec.effect_name.as_str(), SUBSYNTH | MOOG_XL) {
             return self.hit(x, y, values.get(2).is_some_and(|v| *v >= 0.5));
         }
         let (_, i, step) = self.regions(values).find(|(r, _, _)| r.contains(x, y))?;
@@ -765,16 +848,13 @@ impl CatalogPanel {
         self.panel.build(&mut ui, self.bounds, &params);
         let scale = Transform::from_scale(2., 2.);
         let amp = self.panel.spec.effect_name == AMPEG;
-        for cmd in ui.list.items {
+        for cmd in &ui.list.items {
             let Draw::Image { key, dst, frame, .. } = cmd else { continue };
-            // The Gray/Silver screw consists of runtime shapes inside a drag zone.
-            let (x, y) = dst.center();
-            if (self.controls.iter().any(|c| c.rect == dst || (c.kind == Zone && c.rect.contains(x, y)))
-                || (self.panel.spec.effect_name == SUBSYNTH && SOLO.contains(&dst))
-                || (amp && self.panel.spec.elements.iter().any(|e| e.kind == Filmstrip && e.rect() == dst)))
-                && let Some(img) = self.assets.images.get(&key)
+            if !(matches!(self.panel.spec.effect_name.as_str(), INFLATOR | ENVOLUTION) && frame.is_none())
+                && dynamic_layer(&self.panel.spec, &self.controls, *dst)
+                && let Some(img) = self.assets.images.get(key)
             {
-                layers.push(Sprite::new(img, dst, frame));
+                layers.push(Sprite::new(img, *dst, *frame));
             }
         }
         if let Some(power) = &self.power {
@@ -784,6 +864,11 @@ impl CatalogPanel {
             Some((plate, cache)) if !powered => cache.render(plate, layers, scale),
             _ => self.cache.render(&self.base, layers, scale),
         };
+        match self.panel.spec.effect_name.as_str() {
+            ENVOLUTION | INFLATOR => oxford::paint(&mut out, &self.panel.spec, &params, &ui),
+            REALVERB => realverb::paint(&mut out, &self.panel.spec, &params, powered),
+            _ => {}
+        }
         if amp {
             let labels = self.panel.spec.step_labels(4).unwrap();
             let chain = &labels[crate::params::step_index(params.value(4).unwrap(), labels.len())];
@@ -813,7 +898,9 @@ impl CatalogPanel {
             }
         }
         for (i, control) in self.controls.iter().enumerate() {
-            if active != i as i32 { continue; }
+            if active != i as i32 {
+                continue;
+            }
             let r = control.rect;
             let (x, y) = r.center();
             let mut paint = Paint::default();
@@ -836,12 +923,17 @@ impl CatalogPanel {
                 PathBuilder::from_circle(x, y, radius)
             } else if self.panel.spec.effect_name == RAW && control.kind == Knob {
                 if i == 3 { PathBuilder::from_circle(x, y, 20.) } else { PathBuilder::from_circle(x - 3., y - 8., 31.) }
+            } else if matches!(self.panel.spec.effect_name.as_str(), REALVERB | INFLATOR)
+                || (self.panel.spec.effect_name == ENVOLUTION && control.ordinal == 26)
+                || (self.panel.spec.effect_name == MOOG_XL && control.kind == Zone)
+            {
+                tiny_skia::Rect::from_xywh(r.x - 1., r.y - 1., r.w + 2., r.h + 2.).map(PathBuilder::from_rect)
             } else if control.kind == Menu {
                 tiny_skia::Rect::from_xywh(r.x - 3., r.y - 2., r.w + 6., r.h + 4.).map(PathBuilder::from_rect)
             } else if control.kind == Switch
                 && matches!(
                     self.panel.spec.effect_name.as_str(),
-                    MAAG | HELIOS | AMPEG | RAW | UA610B | SUBSYNTH | MOOG | MOOG_SE
+                    MAAG | HELIOS | AMPEG | RAW | UA610B | SUBSYNTH | MOOG | MOOG_SE | MOOG_XL | ENVOLUTION | INFLATOR
                 )
             {
                 let b = match self.panel.spec.effect_name.as_str() {
@@ -868,7 +960,9 @@ impl CatalogPanel {
             }
         }
         for &(r, i, _) in &self.buttons {
-            if active != i as i32 { continue; }
+            if active != i as i32 {
+                continue;
+            }
             if amp || matches!(self.panel.spec.effect_name.as_str(), RAW | SUBSYNTH) {
                 let mut paint = Paint::default();
                 paint.set_color(Color::WHITE);
@@ -912,13 +1006,19 @@ impl CatalogPanel {
         let face = area.centered(self.bounds.w * s, self.bounds.h * s);
         let mut hash = DefaultHasher::new();
         self.panel.spec.effect_name.hash(&mut hash);
+        if self.panel.spec.effect_name == REALVERB {
+            // The mono and stereo plates share all control values.
+            self.panel.spec.states.as_ref().and_then(|s| s.get("channels")).map(|c| c.to_bits()).hash(&mut hash);
+        }
         active.hash(&mut hash);
         powered.hash(&mut hash);
         for v in values {
             v.to_bits().hash(&mut hash);
         }
-        if let Some(key) =
-            ui.assets.images.put_raster("panel/optical/art", hash.finish(), || Some(self.render_power(values, active, powered)))
+        if let Some(key) = ui
+            .assets
+            .images
+            .put_raster("panel/optical/art", hash.finish(), || Some(self.render_power(values, active, powered)))
         {
             ui.image(&key, face, None, None, 1.);
         }

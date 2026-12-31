@@ -47,7 +47,18 @@
 
 For amps without a class see the [remaining titles](amps.md#titles-outside-the-twin-vst3-catalog). Other unlisted titles have no Twin VST3 support here. Unison, licensed UADx host execution and proprietary preset browsers are outside this integration.
 
-## Software changes after the isolated trials
+## Original editor coverage
+
+All 25 titles in the local panel inventory have Original adapters in the VST3 and Console editor code. The local import recipes cover complete raw-spec sprite sets for 24 titles. Oxford Envolution displays the exposed 19 controls with 23 raw-spec sprites deferred. The deferred set contains 11 Focus strips, eight page backgrounds and four display-selection strips. Compatible specs and artwork are required for Original. The importer takes artwork from the owner's DLLs, including sprites resized or derived from that source. The adapters draw runtime labels and readouts.
+
+- **Moog Multimode Filter XL** The main filter face binds 22 controls, including slope and envelope destination lamps. The sequencer footer is inactive. Power uses host bypass.
+- **Oxford Envolution** Transient and Sustain Tilt and slope controls are both visible. Section bypass, Mix and global host bypass drive distinct visual states. Live meter and scope feeds remain unavailable.
+- **Oxford Inflator** Four faders and three effect switches retain the seven-control bank. Effect IN/OUT and global host bypass use separate overlays. The shared input and VST3 adapters have no live meter feed.
+- **RealVerb-Pro** Uses separate mono and stereo plates for five controls. Mix and Distance have horizontal sliders and draggable readouts. Diffusion moves one marker along the original scale. RealVerb-Pro has no native power hit and is DAW-only.
+
+Both editor paths place **Appearance** in the **Options** area below the face. The same host bank backs **Original** and **Open Apollo**. The [isolated checks](README.md#running-the-checks) cover both layouts, private import and fallback, hit routing, controls and visual states. The hardware observations in this record predate these editor changes.
+
+## DSP changes after the isolated trials
 
 The following changes need fresh audio checks on the Twin. Keep the failed results below as the baseline.
 
@@ -84,5 +95,5 @@ On a Twin MkII DUO at 48 kHz, Ardour 9.8 ran one insert at a time with all analo
 - In the earlier stereo test, dry tracks feeding a dedicated bus with a disconnected Master arrived 12,288 frames late. The internal-send route through a common Master aligned both channels. A stock Ardour 9.8 run with a simulated return also checked bypass, re-open and real-time export. The 9.8 export still needs a Twin comparison.
 - Two 1176 input slots in MON lowered both monitor channels while the LINE recordings stayed within 0.01 dB of one another. Bypassing either slot retained the other cut. In REC the relative cuts were 8.87 and 8.73 dB. Console recall deliberately returns to MON until printing is explicitly requested. Test this separately from DAW session recall.
 - The [CLI](../console-fx.md) and Console share physical input state. Controls can be unavailable during an input reconfiguration or recording. Only provisioned titles can be inserted. The gain-reduction display reports needle travel where supplied. It cannot replace a calibrated dB reading.
-- Authentic panels depend on compatible, privately imported assets. Missing artwork falls back to the built-in editor. Moog XL, RealVerb-Pro, Oxford Envolution and Oxford Inflator lack a complete imported face here. Edition-specific gaps are listed in the case sheets. Generic percentages and reduced grids do not establish original physical units or fine resolution.
+- Missing or incompatible artwork falls back to Open Apollo. Edition-specific control and meter gaps are listed in the case sheets. Generic percentages and reduced grids do not establish original physical units or fine resolution.
 - The [DAW path](../../vst3/README.md) requires real-time playback and export. Verify tails and PDC separately. Faster-than-real-time processing, independent headphone cue content, arbitrary sample rates and unlimited simultaneous instances are unsupported.

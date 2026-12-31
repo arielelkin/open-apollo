@@ -173,6 +173,16 @@ pub unsafe extern "C" fn oa_classic_render_values(
 }
 
 /// # Safety
+/// Supply a live handle or null. Returns zero outside horizontal sliders.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oa_classic_horizontal_span(panel: *const ClassicPanel, x: f32, y: f32) -> f32 {
+    match unsafe { panel.as_ref() } {
+        Some(ClassicPanel::Catalog(face)) => face.horizontal_span(x, y).unwrap_or_default(),
+        _ => 0.,
+    }
+}
+
+/// # Safety
 /// Supply a live handle, count input floats and a separate writable output float.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oa_classic_hit_values(
@@ -470,6 +480,73 @@ mod tests {
                 assert_eq!(draw_classic(panel, &mut pixels, &values, -1), 1);
                 assert!(pixels == original, "{key:?}: stale redraw after re-enable");
                 oa_classic_destroy(panel);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires imported Moog XL, Oxford and RealVerb-Pro artwork"]
+    fn installed_native_artwork_host_round_trip() {
+        for (mono, stereo, size, count, (x, y, index), power) in [
+            (c"moogxl", c"moogxlst", (912, 503), 22, (656., 284., 2), Some((82., 361.))),
+            (c"inflator", c"inflatorst", (447, 370), 7, (223., 338., 4), Some((356., 40.))),
+            (c"envolution", c"envolutionst", (602, 449), 19, (495., 347., 18), Some((511., 38.))),
+            (c"realverb", c"realverbst", (525, 523), 5, (405., 243., 0), None),
+        ] {
+            for key in [mono, stereo] {
+                let (mut width, mut height) = (0, 0);
+                unsafe {
+                    let panel = oa_classic_create(key.as_ptr(), &mut width, &mut height);
+                    assert!(!panel.is_null(), "{key:?}");
+                    assert_eq!((width, height), size, "{key:?}");
+                    let mut values = vec![0.; count];
+                    let mut step = 0.;
+                    let mut before = vec![0; (width * height * 16) as usize];
+                    let mut after = vec![0; before.len()];
+                    assert_eq!(draw_classic(panel, &mut before, &values[..count - 1], -1), 0, "{key:?}");
+                    assert_eq!(draw_classic(panel, &mut before, &values, -1), 1, "{key:?}");
+                    assert_eq!(hit_classic(panel, x, y, &values, &mut step), index as i32, "{key:?}");
+                    if mono == c"moogxl" {
+                        assert_eq!(step, 1. / 3., "{key:?}");
+                        values[index] = step;
+                        assert_eq!(hit_classic(panel, x, y, &values, &mut step), index as i32, "{key:?}");
+                        assert_eq!(step, 2. / 3., "{key:?}");
+                    } else {
+                        assert_eq!(step, -1., "{key:?}");
+                        values[index] = 1.;
+                    }
+                    assert_eq!(draw_classic(panel, &mut after, &values, -1), 1, "{key:?}");
+                    assert!(before != after, "{key:?} parameter edit did not redraw the face");
+
+                    if let Some((x, y)) = power {
+                        assert_eq!(hit_classic(panel, x, y, &values, &mut step), -2, "{key:?}");
+                        assert_eq!(step, -1., "{key:?}");
+                        assert_eq!(
+                            oa_classic_render_values(
+                                panel,
+                                before.as_mut_ptr(),
+                                before.len(),
+                                values.as_ptr(),
+                                values.len(),
+                                -1,
+                                1,
+                            ),
+                            1,
+                            "{key:?}"
+                        );
+                        assert!(before != after, "{key:?} bypass did not redraw the face");
+                    } else {
+                        for (index, y, span) in [(0, 243., 118.), (1, 279., 170.)] {
+                            assert_eq!(oa_classic_horizontal_span(panel, 405., y), span, "{key:?} track {index}");
+                            assert_eq!(hit_classic(panel, 405., y, &values, &mut step), index, "{key:?}");
+                            assert_eq!(step, -1., "{key:?}");
+                            assert_eq!(oa_classic_horizontal_span(panel, 476., y - 15.), 0., "{key:?} readout {index}");
+                            assert_eq!(hit_classic(panel, 476., y - 15., &values, &mut step), index, "{key:?}");
+                            assert_eq!(step, -1., "{key:?}");
+                        }
+                    }
+                    oa_classic_destroy(panel);
+                }
             }
         }
     }

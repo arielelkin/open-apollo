@@ -460,6 +460,20 @@ fn manifest_release(tag: &str, spec_entry: &str, built: &[&str]) -> (PathBuf, Pa
 const ALL: &[&str] = &["v2_panel", "chrome.bx.power", "chrome.bx.undo", "chrome.bx.bank"];
 
 #[test]
+fn same_sized_sprites_from_an_older_recipe_need_reimport() {
+    let (specs, art) = manifest_release("m-revision", r#""v2_test": {"ready": true}"#, ALL);
+    let mut lib = PluginSpecLibrary::open_with_art(&specs, &art).unwrap();
+    lib.recipes.sprites.insert(
+        "v2_panel".into(),
+        serde_json::from_str(r#"{"status":"verified","output":{"w":600,"h":200,"rgba":"12"}}"#).unwrap(),
+    );
+    let s = lib.spec_for_effect("UAD V2 Test").unwrap();
+    assert_eq!(lib.availability(&s), Availability::Pending(vec!["v2_panel".into()]));
+    assert!(lib.sprite_key("v2_panel").is_none());
+    std::fs::remove_dir_all(specs.parent().unwrap()).ok();
+}
+
+#[test]
 fn manifest_readiness_gates_the_panel() {
     // Ready: the importer says so and every sprite the (patched) spec draws is built.
     let ready =
