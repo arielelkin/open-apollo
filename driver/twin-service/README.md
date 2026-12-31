@@ -360,26 +360,27 @@ declines the change. A missing meter sample blanks the needle.
 | Mono effect | Console controls |
 |---|---|
 | 1176LN Legacy | Input, Output, Attack, Release, Ratio and gain reduction |
-| Neve 88RS Legacy and Neve 88RS | LF, LMF, HMF and HF gain plus EQ In/Out |
+| Neve 88RS Legacy and Neve 88RS | EQ, gate, compressor, filters, polarity, routing and output on the extended banks |
+| Other explicitly provisioned input effects | The installed parameter bank, listed by `oa-daemon-client fx --json status` |
 
-Both Neves load with EQ **Out**. Select **In** to hear the bands. The
-other sections retain their startup settings. These are channel inserts
-with no control over the physical preamp or Unison. Each consumes one
-of four shared processing slots, subject to DSP memory and the board's
-authorization for that edition. Input inserts live for the current
-connection. DAW presets and automation belong to the separate VST3s.
+Both Neves load with EQ **Out**. Select **In** to hear the bands.
+The extended bank has 38 parameters on Legacy and 39 on the newer
+edition. An older installation can still expose just the five EQ
+controls. An insert leaves the physical preamp and Unison alone.
 
-The four processing slots are shared across both inputs and the DAW.
-For example, two active mono effects on input 1 leave room for one
-stereo DAW insert. Bypassed Console effects use no DSP capacity.
-A chain must also fit one 1,016-word startup command. These are the
-supported combinations in either order, subject to available capacity.
+Use Save to retain the order, bypass states and confirmed parameters for
+an input. Recall starts in MON, even for a saved REC strip. Printing that
+strip again requires an explicit choice. DAW presets and automation
+belong to the separate VST3s.
 
-| Active effects per strip | Combinations |
-|---|---|
-| Two | Any two of the three input titles except two modern 88RS |
-| Three | Any mix of 1176LN Legacy and 88RS Legacy |
-| Four | Four 1176LN Legacy, or three 1176LN Legacy and one 88RS Legacy |
+The four processing units are shared across both inputs and the DAW.
+Two active mono effects on input 1 leave at most two units for the DAW.
+A stereo DAW insert needs an aligned pair of free lanes. Bypassed
+Console effects use no DSP capacity. A chain must also fit a single
+1,016-word startup, the record tap delay and available DSP memory.
+For example, four 1176LN Legacy inserts fit the startup limit. Two
+modern 88RS inserts on one strip exceed it. Check the actual receipt
+after changing a chain. A preflight does not reserve capacity.
 
 Each chain uses one driver handle. The service checks every title's
 authorization and confirms the recording taps and directory IDs before
@@ -402,13 +403,27 @@ is present. Install the matching bridge, service and Console together.
 The service requires a driver with `mkii_input_chains=1` for live inputs.
 The installer publishes `desktop-live-chains` after staging the input data.
 
+Additional input titles require a matching driver with
+`mkii_input_classics=1`. Build the authorized mono Virtual profile first.
+For a title listed in `build_input_1176.py --help`, use the same source
+bundle, module store and DSP directory as for its Virtual profile.
+Supply `--key "$KEY" --virtual "$WORK/$KEY"` and generate both
+`--mode mon --out "$INPUTS/$KEY-mon"` and
+`--mode rec --out "$INPUTS/$KEY-rec"` in separate runs. Add
+`--classic "$WORK/$KEY"` to the service install. Both filesets must
+match the approved start and parameter bank. Omitting both input
+directories keeps the title DAW-only. Presence of an authorization
+alone does not qualify a title on either path.
+
 On a Twin MkII DUO at 48 kHz we measured 1176LN Legacy and 88RS Legacy
 on LINE 1. In MON the recorder captured dry audio while an external
 recorder measured the processed monitor signal. In REC the input recording
-included the effect. Removal restored the dry path. With the earlier
-88RS (2190) profile, accepted EQ edits left the signal unchanged. The
-corrected 2190 startup and simultaneous DAW and input effects still need
-hardware validation.
+included the effect. Removal restored the dry path. An older 88RS (2190) startup accepted edits with no
+measurable change. The corrected profile subsequently printed the EQ
+on the selected LINE channel and bypass restored dry audio. These
+measurements cover single inserts. The extended control banks,
+additional input titles, serial chains and simultaneous input and
+DAW processing still need hardware validation.
 
 #### Stereo effects
 

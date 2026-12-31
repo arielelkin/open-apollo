@@ -80,6 +80,29 @@ oa-daemon-client fx clear 1 1176-mon
 
 Check each result before continuing. For scripts, use `fx --json --expect "$revision" set 1 1176-mon output 16384` with the `revision` from the last successful JSON response. A changed strip or reconnected session invalidates the revision, even when the same title was loaded again. Without `--expect`, a command uses a new snapshot when it connects.
 
+## Ordering and recalling a strip
+
+A chain-capable service exposes up to four slots per physical input. Each active effect consumes one of the shared DSP units. Some combinations also exceed the command, delay or DSP memory budget. Loading a DAW plug-in uses the same budget. Creating a slot does not turn on input monitoring.
+
+Click an empty Audio FX slot to search by name. Click the title of a loaded effect to edit it. Use the slot menu to insert, replace, move or remove. The strip's MON or REC selection applies to **all** its active effects. Input monitoring controls whether you hear them directly.
+
+The following example assumes an empty first strip with the 1176 and Neve profiles available. Keep input monitoring off while rearranging the strip. Run each command separately and check its result.
+
+```sh
+oa-daemon-client fx load 1 1176-mon
+oa-daemon-client fx load 1 neve88legacy-mon --slot 2
+oa-daemon-client fx set 1 neve88legacy-mon eq 1 --slot 2
+oa-daemon-client fx move 1 neve88legacy-mon 1 --slot 2
+oa-daemon-client fx bypass 1 1176-mon --slot 2
+oa-daemon-client fx save 1
+```
+
+Slot numbers start at 1 in signal order. Omitting `--slot` selects the first effect. Use `insert` instead of `load` to push an occupied slot and the following effects down one place. `clear` closes the gap. A bypassed effect keeps its settings and place in the chain, freeing its DSP unit.
+
+`save 1` replaces that input's personal snapshot. Nothing is reactivated on startup. `recall 1` loads it in MON even if it was saved in REC. Use `recall 1 --print` to allow a saved REC chain to print again. `restore 1` finishes the remaining parameter changes of an interrupted recall or edit, using the confirmed state. Check any partial result before recording.
+
+These are desktop settings. DAW insert order, bypass and parameters are stored by the DAW in its own project.
+
 ## Following both inputs
 
 ```sh
@@ -90,6 +113,8 @@ oa-daemon-client fx --json watch --meters --for 10
 Each `status` line is a complete JSON snapshot. The first gives the current state. Later lines follow changes from either client. A slow reader receives the latest state when it catches up, so use the command’s own response to confirm an edit. A quiet session can produce just one line. An optional positive `--for` duration starts with the first snapshot. Expiration and Ctrl-C stop normally. Discard previous state before subscribing again.
 
 Use `inputs[0]` for input 1 and `inputs[1]` for input 2. `capabilities` is keyed by title, for example `1176` for `1176-mon`. Each entry lists modes, meters and parameters. Position controls give inclusive bounds, step size and any substitutions. Index controls give labels in zero-based order. An empty parameter map means live controls are unavailable. Check the current slot and editor reasons before editing.
+
+The `slots` list within each input follows signal order. Use the effect ID and slot number together, particularly for repeated titles. The top-level effect fields on each input describe its first slot for older clients. `slot_meters` follows the same input and slot order.
 
 With `--meters`, the matching `meters` array reports the 1176 gain-reduction needle. A reading includes `sample`, the broker sequence, and `gain_reduction` in normalized `needle_travel` units from 0 to 1. This is the calibrated display position. There is no dB conversion. A missing, bypassed, unsupported or expired reading is `null`. Readings expire after 750 ms at `expires_monotonic` in local monotonic seconds. Meter-only updates preserve the edit revision.
 
@@ -123,9 +148,11 @@ The following values are integer control positions. For `set`, the slot must exp
 | 88RS and 88RS Legacy | `lf`, `lmf`, `hmf`, `hf` | 0 through 32768 by 256. The center is 16384. |
 | 88RS and 88RS Legacy | `eq` | 0 selects OUT and 1 selects IN. |
 
+For the full set of available parameters, read `fx --json status` and use the exact IDs and positions under `capabilities`. Newer 88RS profiles include the gate, compressor, filters and routing. Earlier profiles expose only the five EQ controls. The additional banks have been tested with recorded setter sequences offline. They still need confirmation on the Twin.
+
 Results `status`, `confirmed`, `updated` and `unchanged` exit successfully, as does `closed` for a subscription. `updated` covers a local change such as clearing a bypassed slot. A nonzero exit means stop and inspect the result.
 
 * `busy` means another operation held the slot or the request expired before dispatch. `stale` means the revision changed. Neither sent an edit. Read `fx --json status` again before deciding what to do.
 * `declined` means the slot or DSP refused the change. Check the current effect ID and the slot and editor reasons. `invalid` means the command was malformed. `unavailable` means the client could not reach a session.
-* `partial` means a release or load succeeded but a later step failed. A failed reload leaves the prior effect bypassed. If a setting failed to restore, the new effect is live with only the confirmed positions shown. Check levels before recording.
+* `partial` means a release or load succeeded but a later step failed. A refused replacement after release leaves the prior chain bypassed. Another DAW insert can take capacity between the initial check and placement. If a setting failed to restore, the new effect is live with only the confirmed positions shown. Check levels before recording.
 * `unknown` means the operation may have taken effect. Read the current state from the active owner and do not retry automatically.

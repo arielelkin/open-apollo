@@ -753,6 +753,24 @@ class TestFx(unittest.TestCase):
             order.append(specs[target[slot].title].names[knob])
         self.assertEqual(order, ["level", "eq", "sub", "shelf"])
 
+    def test_restore_cuts_input_drive_before_other_strips_gain_or_enables(self):
+        for neve in ("neve88", "neve88legacy"):
+            specs = {k: twin.oa_strip.controls(k, twin.classic_catalog(), True)
+                     for k in (neve, "1176", "maag")}
+            names = specs[neve].names
+            self.assertEqual([names[i] for i in (4, 5, 12, 20, 22)], ["eq", "gate", "comp", "hp", "lp"])
+            for neighbor, pos in (((neve, 4, 1), 1), (("maag", 0, 20), 0)):
+                chain, saved = [], []
+                actions = [neighbor]
+                actions.insert(pos, ("1176", 0, 8192))
+                for key, knob, value in actions:
+                    now = list(specs[key].defaults)
+                    chain.append(twin.oa_strip.Insert(key + "-mon", False, {"positions": now.copy()}))
+                    now[knob] = value
+                    saved.append(twin.oa_strip.Setting(key + "-mon", tuple(now)))
+                restore = twin.Rebind(1, 0, tuple(saved), "restore")
+                self.assertEqual(restore.next_setting(chain, specs), (pos, 0, 8192))
+
     def test_non_binary_grid_uses_catalog_range_in_cli_and_stored_state(self):
         spec = twin.oa_strip.controls("subsynth", twin.classic_catalog(), False)
         self.assertEqual(spec.parameters()["blend"]["max"], 10000)

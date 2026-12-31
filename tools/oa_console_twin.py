@@ -149,7 +149,9 @@ class Rebind:
                 return 0 if value < current else 4
             if name in ("eq", "in", "gate", "comp", "hp", "lp", "power"):
                 return 3 if value else 1
-            return 3 if name == "input" else 2
+            if name == "input":
+                return 0 if value < current else 3
+            return 2
 
         pending = []
         for slot, (item, target) in enumerate(zip(chain, self.target, strict=True)):
