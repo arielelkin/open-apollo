@@ -284,7 +284,10 @@ impl Keyboard {
                 // Full strips have both artwork and larger named controls.
                 // Tab through each parameter once, in the named controls' order.
                 if editor {
-                    while rows[next + 1..].iter().any(|other| other.id == rows[next].id) {
+                    while rows[next + 1..].iter().any(|other| {
+                        other.id == rows[next].id || matches!((&rows[next].id.control, &other.id.control),
+                            (rack::Control::PluginStep(i, _), rack::Control::PluginParam(j)) if i == j)
+                    }) {
                         next = advance(next);
                     }
                 }

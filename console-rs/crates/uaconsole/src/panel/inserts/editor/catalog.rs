@@ -18,6 +18,8 @@ fn columns(count: usize, width: f32) -> usize {
     count.div_ceil(rows)
 }
 
+pub(super) const READOUT: f32 = 64.;
+
 pub(super) fn draw(
     ui: &mut Ui,
     face: Rect,
@@ -25,13 +27,43 @@ pub(super) fn draw(
     fx: InputEditor,
     positions: InputPositions,
     active: Option<usize>,
+    artwork: Option<&OpticalPanel>,
 ) {
     ui.fill(face, BASE);
-    let heading_height = if face.h < 210. { 24. } else { 40. };
-    let heading = Rect { h: heading_height, ..face }.inset(12., 0., 12., 0.);
-    fit_label(ui, heading, fx.effect.title(), 18., TEXT, Align::Left);
-    let grid = face.inset(6., heading_height, 6., 6.);
-    let cols = columns(positions.len(), face.w);
+    let control = |i: usize, step: Option<f32>| {
+        let maximum = fx.effect.maximum(i);
+        let value = positions[i] as f64 / maximum as f64;
+        let (control, kind) = if let Some(step) = step {
+            (Control::PluginStep(i as u16, fx.effect.quantize(i, step.into()) as u16), HitKind::Tap)
+        } else if maximum == 1 {
+            (Control::PluginStep(i as u16, 1 - positions[i] as u16), HitKind::Tap)
+        } else {
+            let reset = Some(fx.effect.default_position(i) as f64 / maximum as f64);
+            (Control::PluginParam(i as u16), HitKind::Knob { value, span: 300., reset })
+        };
+        (ControlId { strip: target.clone(), control }, kind)
+    };
+    let (grid, cols) = if let Some(panel) = artwork {
+        let art = face.inset(0., 0., 0., READOUT);
+        let values = positions.iter().enumerate()
+            .map(|(i, &v)| v as f32 / fx.effect.maximum(i) as f32)
+            .collect::<Vec<_>>();
+        let regions = panel.build_with_steps(ui, art, &values, active.map_or(-1, |i| i as i32));
+        for (rect, i, step) in regions {
+            if i < positions.len() {
+                let (id, kind) = control(i, step);
+                ui.hit(rect, id, kind);
+            }
+        }
+        // Keep all confirmed choices available, including combinations
+        // without a dedicated button on the face.
+        (face.inset(3., art.h, 3., 0.), positions.len())
+    } else {
+        let heading_height = if face.h < 210. { 24. } else { 40. };
+        let heading = Rect { h: heading_height, ..face }.inset(12., 0., 12., 0.);
+        fit_label(ui, heading, fx.effect.title(), 18., TEXT, Align::Left);
+        (face.inset(6., heading_height, 6., 6.), columns(positions.len(), face.w))
+    };
     let rows = positions.len().div_ceil(cols);
     let w = grid.w / cols as f32;
     let h = grid.h / rows as f32;
@@ -75,12 +107,7 @@ pub(super) fn draw(
         } else {
             ui.fill(Rect::new(cell.x, cell.max_y() - gap, cell.w * value as f32, gap), accent);
         }
-        let (control, kind) = if toggle {
-            (Control::PluginStep(i as u16, 1 - v as u16), HitKind::Tap)
-        } else {
-            let reset = Some(fx.effect.default_position(i) as f64 / maximum as f64);
-            (Control::PluginParam(i as u16), HitKind::Knob { value, span: 300., reset })
-        };
-        ui.hit(cell, ControlId { strip: target.clone(), control }, kind);
+        let (id, kind) = control(i, None);
+        ui.hit(cell, id, kind);
     }
 }
