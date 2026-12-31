@@ -852,8 +852,11 @@ static bool ua_mkii_insert_recipe(const struct ua_memspec_row *rows, unsigned in
 			if (fields[1][16] != 169 || fields[2][19] != 128)
 				return false;
 		} else if (id == 2130) {
-			/* Gray consumes 56 of the 200 recording delay samples. */
+			/* The LA-2A Collection consumes 56 recording delay samples. */
 			if (fields[1][16] != 144)
+				return false;
+		} else if (id == 2075) {
+			if (fields[1][16] != 200)
 				return false;
 		} else if (id != 2181 || fields[1][16] != 26) {
 			return false;
@@ -1768,7 +1771,7 @@ static bool ua_mkii_pair_ready(const struct ua_plugin_inst *in)
 	if (in->mkii_widths != 3)
 		return false;
 	if (in->render_id != 2181)
-		return in->render_id == 2067 || in->render_id == 2130;
+		return in->render_id == 2067 || in->render_id == 2130 || in->render_id == 2075;
 	if (in->mkii_sequence == 23)
 		return true;
 	if (in->mkii_sequence == 26)
@@ -2681,7 +2684,8 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 			     (!ua_mkii_virtual_synch(ua->host, req.reserved[0]) &&
 			      !(ua_mkii_member(req.render_id, 0) &&
 				ua_mkii_input_synch(ua->host, req.reserved[0])) &&
-			      !((req.render_id == 2181 || req.render_id == 2067 || req.render_id == 2130) &&
+			      !((req.render_id == 2181 || req.render_id == 2067 ||
+				 req.render_id == 2130 || req.render_id == 2075) &&
 				ua_mkii_stereo_synch(ua->host, req.reserved[0]))) :
 			     req.reserved[0] != (UA_INST_SPAN_NONE << 16)))
 				return -EPERM;

@@ -350,6 +350,14 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 		{ .id = 2130, .first_sequence = 1, .stereo = true,
 		  .pin = "600a3f9d64abd5c439edf204b844bf1561a2049265dca8398a8ef72705d04c61",
 		  .peak_tag = 0x5f3d6db0 }, /* LA-2A Gray */
+		{ .id = 2130, .first_sequence = 1, .stereo = true,
+		  .pin = "40c5ab4be7f06f1dc0bffba1ad026cbf417b77a7ab26bdfba169ead46bff2754",
+		  .peak_tag = 0x5f935550 }, /* LA-2A Silver */
+		{ .id = 2130, .first_sequence = 1, .stereo = true,
+		  .pin = "395ad9e24aa811bca34e5d3f8a691cbb9e58bb67e4e6ac1938e429d14558b195",
+		  .peak_tag = 0x63a46f37, .la2 = true }, /* LA-2 */
+		{ .id = 2075, .first_sequence = 8, .stereo = true,
+		  .pin = "af12dd1577e110dd7daa281ffec23db524bcf582fbe5d2d21ca4dce2074a8240" }, /* LA-2A Legacy */
 	};
 	/* Four-lane mono. Pin Virtual and ordinary Mic-strip taps separately.
 	 * On 2190 the offline Power On setter consumes sequence 63. EQ

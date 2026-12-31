@@ -28,7 +28,7 @@ def sweep(key, spec):
             yield from knob(i)
         else:
             yield i, 1
-            if key == "la2a":
+            if key in ("la2a", "la2ast"):
                 yield from knob(0)
             yield i, 0
     rng = random.Random(2075)
@@ -98,7 +98,7 @@ def compile_records(key, spec, startup, records):
         words = tuple(calls[split][1])
         trajectory.append(table.Edit(tuple(values), words, _readback(calls[:split]), _readback(calls[split+1:])))
         data = tuple(w for block in v.carrier.blocks(words) for w in block[3:])[1:-1]
-        if key == "la2a":
+        if key in ("la2a", "la2ast"):
             banks[0][values[2] * 513 + (values[0] + 32) // 64] = data[:2]
             banks[1][(values[1] + 32) // 64] = data[2:3]
         elif spec["maxima"][i] == 1:

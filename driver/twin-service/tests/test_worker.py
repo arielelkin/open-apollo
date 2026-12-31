@@ -378,7 +378,7 @@ class Session(Offline):
     def check_pair_driver(self, key):
         self.module_params.update(profile.INSERT, ("mkii_classic", "mkii_live_insert", "mkii_live_lanes"))
         self.relay_profile = self.stereo_marker = "1"
-        self.pair_markers = {"mkii_eqpst": "1", "mkii_grayst": "1"}
+        self.pair_markers = {"mkii_" + name: "1" for name in profile.PAIRED if name != "bx20st"}
         for name in ("desktop-1176", "preamp-relays", "desktop-live", "desktop-live-4", "desktop-" + key):
             marker = worker.ROOT / name
             marker.write_text(worker.digest(worker.MODULE))
@@ -1560,6 +1560,21 @@ class LiveInserts(LiveOwner):
             self.assertEqual(self.peer.recv(13), insert.FRAME.pack(insert.ACTIVATE | insert.REPLY, seq, status))
             self.exchange(insert.RELEASE, seq, code=code, status=0 if receipt == b"Q" else 2)
         self.hosts[-1].destroy.assert_not_called()
+
+    def test_same_license_family_does_not_substitute_paired_profiles(self):
+        self.paired()
+        for index, key in enumerate(("silverst", "la2st")):
+            code = profile.PAIRED[key].code
+            self.profiles[key] = SimpleNamespace(code=code, key=key, render_id=2130,
+                                                 modules=self.bundle.modules, allowed=True)
+            request = (2 * index << 16) | code
+            self.exchange(insert.LOAD, index + 1, code=request)
+            self.lease.load_bundle.assert_called_with(key, pair=index)
+            self.exchange(insert.ACTIVATE, index + 1, code=request)
+        self.assertEqual(self.lease.active_key(), "silverst,la2st")
+        self.exchange(insert.RELEASE, 1, code=43)
+        self.assertEqual(self.lease.active_key(), "la2st")
+        self.exchange(insert.RELEASE, 2, code=2 << 16 | 44)
 
     def test_gray_pair_uses_one_handle_and_blocks_both_rails(self):
         self.paired()

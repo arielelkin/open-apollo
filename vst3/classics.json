@@ -184,6 +184,45 @@
     "labels": ["Peak Reduction", "Gain", "Comp/Limit", "Emphasis"],
     "steps": [[], [], ["Comp", "Limit"], []]
   },
+  "silverst": {
+    "ids": ["peak", "gain", "mode", "emphasis"],
+    "strides": [64, 64, 1, 64],
+    "title": "UAD Teletronix LA-2A Silver",
+    "id": 2130,
+    "code": 43,
+    "channels": 2,
+    "ordinals": [0, 1, 2, 3],
+    "maxima": [32768, 32768, 1, 32768],
+    "defaults": [9092, 10547, 0, 32768],
+    "labels": ["Peak Reduction", "Gain", "Comp/Limit", "Emphasis"],
+    "steps": [[], [], ["Comp", "Limit"], []]
+  },
+  "la2st": {
+    "ids": ["peak", "gain", "emphasis"],
+    "strides": [64, 64, 64],
+    "title": "UAD Teletronix LA-2",
+    "id": 2130,
+    "code": 44,
+    "channels": 2,
+    "ordinals": [0, 1, 2],
+    "maxima": [32768, 32768, 32768],
+    "defaults": [11005, 9246, 32768],
+    "labels": ["Peak Reduction", "Gain", "Emphasis"],
+    "steps": [[], [], []]
+  },
+  "la2ast": {
+    "ids": ["peak", "gain", "mode"],
+    "strides": [64, 64, 1],
+    "title": "UAD Teletronix LA-2A Legacy",
+    "id": 2075,
+    "code": 45,
+    "channels": 2,
+    "ordinals": [0, 1, 2],
+    "maxima": [32768, 32768, 1],
+    "defaults": [11468, 13107, 0],
+    "labels": ["Peak Reduction", "Gain", "Comp/Limit"],
+    "steps": [[], [], ["Comp", "Limit"]]
+  },
   "maag": {
     "title": "UAD Maag EQ4",
     "id": 2153,

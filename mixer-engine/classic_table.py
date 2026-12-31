@@ -20,6 +20,7 @@ _MAXIMA = {
     "silver": (32768, 32768, 1, 32768, 0),
     "la2": (32768, 32768, 32768, 0, 0),
 }
+STEREO = {"grayst": "gray", "silverst": "silver", "la2st": "la2", "la2ast": "la2a"}
 # In order: WRITE payload spans excluding the enclosing sequence words,
 # then the precise post-write SERVICE observations (offset, word count).
 _PEAK = (((26, 1), (27, 1), (28, 1), (32, 1), (10, 16)),
@@ -52,9 +53,10 @@ def stereo_pair(calls, render_id):
 
 def _layout(key):
     """Bank lengths and widths for the exact mapper data in controls.bin."""
+    key = STEREO.get(key, key)
     if key == "la2a":
         return ((2 * 513, 2), (513, 1))  # Peak × mode, independent Gain
-    if key not in _MAXIMA and key != "grayst":
+    if key not in _MAXIMA:
         raise ValueError("unsupported Teletronix class")
     return ((513, 20), (513, 1), (513, 7)) + (() if key == "la2" else ((2, 2),))
 
@@ -75,13 +77,14 @@ def _encode(row, start, payload):
 
 class _Table:
     def __init__(self, key, startup, initial, banks):
-        self._legacy = key == "la2a"
-        if startup[0][0] != "create" or startup[0][1]["render_id"] != (2075 if self._legacy else 2130):
+        title = STEREO.get(key, key)
+        self._legacy = title == "la2a"
+        render_id = 2075 if self._legacy else 2130
+        if key in STEREO:
+            stereo_pair(startup, render_id)
+        elif startup[0][0] != "create" or startup[0][1]["render_id"] != render_id:
             raise ValueError("unexpected startup family")
-        if key == "grayst":
-            stereo_pair(startup, 2130)
-            key = "gray"
-        self._maxima = _MAXIMA[key]
+        self._maxima = _MAXIMA[title]
         self._initial = self.values = initial
         if self.quantize(initial) != initial:
             raise ValueError("bad default positions")
@@ -94,9 +97,9 @@ class _Table:
         if self._legacy:
             self._spans = ((6, 14, 6), (9, 45, 1))
         else:
-            tail = ((9, 23, 6), (9, 31, 10)) if key == "la2" else ((9, 23, 16), (9, 39, 2))
+            tail = ((9, 23, 6), (9, 31, 10)) if title == "la2" else ((9, 23, 16), (9, 39, 2))
             self._spans = ((6, 65, 1), (7, 141, 1), (9, 7, 16), *tail)
-            self._shapes = (_PEAK, _GAIN, _EMPHASIS) if key == "la2" else (_PEAK, _GAIN, _MODE, _EMPHASIS)
+            self._shapes = (_PEAK, _GAIN, _EMPHASIS) if title == "la2" else (_PEAK, _GAIN, _MODE, _EMPHASIS)
         self.observations = _observe(self._memory, self._spans)
 
     def quantize(self, values):

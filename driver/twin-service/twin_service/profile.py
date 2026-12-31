@@ -34,6 +34,9 @@ PAIRED = MappingProxyType({
     "bx20st": PairedProfile(11, 2181, "bx20_stereo.py", 7),
     "eqpst": PairedProfile(12, 2067, "eqp_stereo.py", 7),
     "grayst": PairedProfile(42, 2130, "gray_stereo.py", 10),
+    "silverst": PairedProfile(43, 2130, "gray_stereo.py", 10),
+    "la2st": PairedProfile(44, 2130, "gray_stereo.py", 10),
+    "la2ast": PairedProfile(45, 2075, "gray_stereo.py", 3),
 })
 PAIRED_CODES = MappingProxyType({profile.code: key for key, profile in PAIRED.items()})
 

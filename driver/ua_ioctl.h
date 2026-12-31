@@ -1200,9 +1200,11 @@ struct ua_plugin_private {
  * Legacy recipe on Virtual 1/2 or 3/4. Confirm both widths on rows 0, 1, 6
  * before START and rows 0, 6 again before the first 28-word EQ edit.
  * Power stays on. Sequence numbers start at 14 and advance by three.
- * mkii_grayst=1 adds one stereo LA-2A Gray on either aligned Virtual pair
- * under the same width checks. Its controls use the Gray optical protocol,
- * starting at sequence 1 and advancing by three per confirmed edit. */
+ * The mkii_grayst, mkii_silverst, mkii_la2st and mkii_la2ast markers
+ * (value 1) admit stereo LA-2A Gray, Silver, LA-2 and LA-2A Legacy
+ * respectively under the same width checks. Each pinned optical recipe
+ * advances by three per confirmed edit, starting at 8 for Legacy and 1
+ * for the Collection. LA-2 has no Comp/Limit control. */
 #define UA_PLUGIN_CREATE_F_STAGE	(1u << 2)
 /* START/STAGE chain: Mic carrier followed by one to four licensed effects. */
 #define UA_PLUGIN_CREATE_F_CHAIN	(1u << 3)

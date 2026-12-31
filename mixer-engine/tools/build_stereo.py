@@ -72,6 +72,10 @@ def replay(stereo, compile_records, left, right, records):
 
 def build(stereo, description, learn, compile_plans):
     args = v.arguments(description, (stereo.KEY,), "out")
+    publish(args, stereo, learn, compile_plans)
+
+
+def publish(args, stereo, learn, compile_plans):
     store, dsp = args.module_store.resolve(), args.dsp.resolve()
     with tempfile.TemporaryDirectory() as work:
         path = Path(work) / args.bundle.name

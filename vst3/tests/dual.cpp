@@ -107,8 +107,10 @@ struct Track {
         check(ticket[3] == knob || (previous && ticket[3] == previous));
         if (code == 12 && ticket[3] == 4096)
             check(ticket[4] == 2 && ticket[5] == 8192 && !ticket[6] && !ticket[7]);
-        if (code == 42 && ticket[3] == 4096)
-            check(ticket[4] == 8192 && ticket[5] == 1 && ticket[6] == 16384 && !ticket[7]);
+        if (code >= 42 && code <= 45 && ticket[3] == 4096) {
+            check(ticket[4] == 8192 && ticket[5] == (code == 44 ? 16384u : 1u));
+            check(ticket[6] == (code <= 43 ? 16384u : 0u) && !ticket[7]);
+        }
         previous = ticket[3];
         uint32_t ack[]{ticket[0], ticket[1], ticket[2], 1, sequence * 100};
         check(send(edits, ack, sizeof(ack), MSG_NOSIGNAL) == sizeof(ack));
@@ -151,9 +153,13 @@ int main(int argc, char** argv) {
     const bool queuedInput = mode == "input-queue" || mode == "input-stop";
     const bool monoTail = mode == "mono-tail";
     const bool inputs = monoTail || mode == "input" || mode == "input-fault" || queuedInput;
-    const bool grayst = mode == "grayst";
-    const bool paired = grayst || mode == "eqpst" || mode == "input";
-    const unsigned pairCode = grayst ? 42 : 12;
+    const Title* busTitle = nullptr;
+    for (const auto& spec : liveTitles)
+        if (spec.stereoInsert() && mode == spec.key)
+            busTitle = &spec;
+    const bool paired = busTitle || mode == "input";
+    const unsigned pairCode = busTitle ? busTitle->code : 12;
+    const auto pairKeys = std::string("1176,gray,") + (busTitle ? busTitle->key : "eqpst");
     const bool stereo = paired || dryHold || mode == "tail" || mode == "stereo";
     check(argc == 1 || (argc == 2 && (stereo || mode == "four" || inputs)));
     const unsigned lanes = argc == 2 ? 4 : 2;
@@ -240,7 +246,7 @@ int main(int argc, char** argv) {
     auto start = [&](LiveSession& session, char expected) {
         period = pilots = 0;
         check(session.start(name.c_str(), monoTail ? "1176,cs1,realverb,gray" :
-                            grayst ? "1176,gray,grayst" : paired ? "1176,gray,eqpst" :
+                            paired ? pairKeys.c_str() :
                             stereo ? "1176,gray,bx20st" : "1176,gray"));
         char result = 0;
         while (recv(ready[1], &result, 1, MSG_DONTWAIT) < 0) {
@@ -253,7 +259,7 @@ int main(int argc, char** argv) {
         LiveSession invalid(service[0], ready[0], 3);
         check(!invalid.start(name.c_str(), "1176"));
         LiveSession unsupported(service[0], ready[0], 2);
-        check(!unsupported.start(name.c_str(), grayst ? "grayst" : paired ? "eqpst" : "bx20"));
+        check(!unsupported.start(name.c_str(), busTitle ? busTitle->key : paired ? "eqpst" : "bx20"));
     }
     int bad[2];
     check(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, bad));
@@ -746,10 +752,11 @@ int main(int argc, char** argv) {
             command(master.message(1));
             activate(master);
             master.plugin.setKnob(0, master.knob = 4096);
-            if (grayst) {
+            if (pairCode != 12) {
                 master.plugin.setKnob(1, 8192);
-                master.plugin.setKnob(2, 1);
-                master.plugin.setKnob(3, 16384);
+                master.plugin.setKnob(2, pairCode == 44 ? 16384 : 1);
+                if (master.spec.limits[3])
+                    master.plugin.setKnob(3, 16384);
             } else {
                 master.plugin.setKnob(1, 2);
                 master.plugin.setKnob(2, 8192);

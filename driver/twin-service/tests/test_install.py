@@ -506,8 +506,11 @@ class Install(Offline):
     def test_gray_stereo_requires_two_pinned_pairs_and_driver_support(self):
         self.check_stereo_install("grayst", "gray_stereo.py")
 
+    def test_legacy_optical_pair_uses_its_own_smaller_module_set(self):
+        self.check_stereo_install("la2ast", "gray_stereo.py")
+
     def check_stereo_install(self, key, adapter):
-        modules = 10 if key == "grayst" else 7
+        modules = profile.PAIRED[key].modules
         engine = self.base / "mixer-engine"
         engine.mkdir()
         for file in (*install.HOST, *install.CLASSIC_HOST, adapter):

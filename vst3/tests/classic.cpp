@@ -81,8 +81,8 @@ int main(int argc, char** argv) {
     const VST3::UID effect(0x7DF193AA, 0xD8694D4B, 0x80DFBC46, 0x27175500 | classCode);
     const VST3::UID controllerClass(0xAB3D4CAE, 0x6E834738, 0xB71C04A0, 0xB0F42200 | classCode);
     constexpr bool eqpst = std::string_view(OA_KEY) == "eqpst";
-    constexpr bool grayst = std::string_view(OA_KEY) == "grayst";
-    constexpr bool paired = eqpst || grayst;
+    constexpr bool optical = classCode >= 42 && classCode <= 45;
+    constexpr bool paired = eqpst || optical;
     constexpr bool stereo = paired || std::string_view(OA_KEY) == "bx20st";
     static_assert(compiledTitle.stereoInsert() == paired);
     static_assert(compiledTitle.stereo == stereo);
@@ -106,10 +106,13 @@ int main(int argc, char** argv) {
         if (stereo || std::string_view(OA_KEY) == "eqp" || legacy || neve) {
             check(found->name() == (legacy ? "Open Apollo Neve 88RS Legacy" :
                                     neve ? "Open Apollo Neve 88RS" :
-                                    grayst ? "Open Apollo Teletronix LA-2A Gray Stereo" :
+                                    classCode == 42 ? "Open Apollo Teletronix LA-2A Gray Stereo" :
+                                    classCode == 43 ? "Open Apollo Teletronix LA-2A Silver Stereo" :
+                                    classCode == 44 ? "Open Apollo Teletronix LA-2 Stereo" :
+                                    classCode == 45 ? "Open Apollo Teletronix LA-2A Legacy Stereo" :
                                     eqpst ? "Open Apollo Pultec EQP-1A Legacy Stereo" :
                                     stereo ? "Open Apollo AKG BX 20 Stereo" : "Open Apollo Pultec EQP-1A Legacy"));
-            check(found->subCategoriesString() == (grayst ? "Fx|Dynamics|Stereo" :
+            check(found->subCategoriesString() == (optical ? "Fx|Dynamics|Stereo" :
                                                     eqpst ? "Fx|EQ|Stereo" : stereo ? "Fx|Reverb|Stereo" : "Fx|EQ|Mono"));
         }
     }

@@ -118,11 +118,15 @@ class Bundle:
 
 
 # Import only the paired adapters explicitly installed with the service.
-PAIRED_MODULES = {"bx20st": "bx20_stereo", "eqpst": "eqp_stereo", "grayst": "gray_stereo"}
+PAIRED_MODULES = {
+    "bx20st": "bx20_stereo", "eqpst": "eqp_stereo",
+    **dict.fromkeys(("grayst", "silverst", "la2st", "la2ast"), "gray_stereo"),
+}
 
 
 def paired_profile(key):
-    return import_module(PAIRED_MODULES[key])
+    module = import_module(PAIRED_MODULES[key])
+    return module.for_key(key) if PAIRED_MODULES[key] == "gray_stereo" else module
 
 
 def input_files(key, data):
