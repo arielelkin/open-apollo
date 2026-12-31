@@ -179,12 +179,14 @@ Apollo x4 at 48 kHz:
   bypass response on input 3. One/four-instance captures verify approximately
   31/124 samples with compensation Off; Short leaves about 24 samples for four
   instances, and Medium aligns the record paths. The real daemon warning suggests
-  Medium and clears after adjustment. Pultec stereo remains unavailable.
+  Medium and clears after adjustment. This is mono Console input coverage.
+  See the [paired DAW profile](#rehearsing-a-paired-pultec-eqp-1a-legacy-offline)
+  for stereo Virtual-pair coverage.
 - Resource selection includes every required architecture-0/2 entry. Kind-2 data
   uses pool 2 and the original DATA upload/release contract; omitting those data
   dependencies caused the first Pultec recipe to be incomplete.
 
-Pultec-Pro Legacy also passes mono input-3 hosting at 48 kHz: all 17 controls, measured EQ and both plugin power responses, four-insert control retention, overload warnings and physical record-delay compensation. Original-backed pure runtime math and pinned finite scalar data require no DLL/Wine runtime. Its private panel renders with all 17 parameter ordinals. Pro stereo and other inputs/rates remain unavailable.
+Pultec-Pro Legacy also passes mono input-3 hosting at 48 kHz: all 17 controls, measured EQ and both plugin power responses, four-insert control retention, overload warnings and physical record-delay compensation. Original-backed pure runtime math and pinned finite scalar data require no DLL/Wine runtime. Its private panel renders with all 17 parameter ordinals. The [stereo DAW profile](#rehearsing-stereo-grid-profiles-offline) uses its own Virtual startup and control bank. Physical input measurements are limited to input 3 at 48 kHz.
 
 These results do not qualify all catalog plugins, other sample rates, absolute
 analog voltage calibration, transient meter ballistics, automatic reconnect or
@@ -364,7 +366,8 @@ case "$key" in
   1176se|reva|ae|reve) compiler=compile_fet ;;
   bx20) compiler=compile_bx20 ;;
   eqp) compiler=compile_eqp ;;
-  maag|helios|pultecpro|ua610b|ampeg|inflator|envolution) compiler=compile_grid ;;
+  maag|helios|pultecpro|ua610b|ampeg|inflator|envolution|realverb|cs1|raw|subsynth|moog|moogse|moogxl)
+    compiler=compile_grid ;;
   neve88|neve88legacy) compiler=compile_neve ;;
 esac
 python3 -B "mixer-engine/tools/$compiler.py" "${inputs[@]}" --plan "$WORK/$key"
@@ -485,6 +488,23 @@ OA_TEST_NEVE="$WORK/profiles" python3 -m pytest mixer-engine/tests/test_neve_tab
 
 The check does not access the device.
 
+## Building stereo DAW profiles offline
+
+The Twin MkII DUO desktop catalog has 25 eligible layouts at each DAW
+width. The 44 Console input profiles are separate mono REC and MON
+recipes. For the DAW, generate a title's 2-in/2-out runtime bundle from
+your licensed installation at 48 kHz. Keep the matching mono profile
+where the builder uses its verified bank. Each stereo output contains two
+private directories, `12` and `34`, for Virtual 1/2 and Virtual 3/4.
+Each contains an independent startup and control bank. Use a fresh
+output directory for every build. The service checks the pair and board
+grant before loading one instance across its two channels.
+
+Use the builder for the title group below. [Stage the matching VST3,
+live helper and service](../driver/twin-service/README.md#stereo-effects)
+together. The service's ordinary catalog excludes Rev E and both
+BX 20 layouts. Keep those builds for offline rehearsal.
+
 ### Rehearsing a paired Neve 88RS offline
 
 Build the [extended mono profiles](#neve-88rs-on-a-twin-input) first.
@@ -603,9 +623,10 @@ recipes. The stereo version requires an aligned pair of Virtual channels.
 
 The compiler checks both startups, compares the initial 35 setter
 transactions across pairs, and replays all 4,356 LF Boost, Low Freq and
-HF Boost combinations against each plan. These checks cover staging and
-parameter mapping. Stereo separation, audible response and the DSP load
-still need measurement on a Twin.
+HF Boost combinations against each plan. These checks cover staging and parameter mapping. The [Twin trial](../vst3/README.md#stereo-daw-inserts)
+also verified routing, delay and release with transport stopped. Stereo
+separation on program material, audible response, automation and DSP
+load still need device tests.
 
 ### Rehearsing a paired 1176LN Legacy offline
 
@@ -688,48 +709,68 @@ replay. Neither check measures audio, hardware capacity or timing.
 Confirm channel separation, linked gain reduction and return delay
 on the device before relying on these profiles.
 
-### Rehearsing Oxford processors and Maag EQ4 in stereo offline
+### Rehearsing stereo grid profiles offline
 
-Use the stereo runtime bundle from the [mapping step](#building-additional-mono-profiles-offline)
-for each selected title. The stereo compiler reads the native 48 kHz map
-directly. It requires the same DLL, SDK, DSP store and strip modules as
-the mono compiler. Each output directory must be new.
+Use the stereo runtime bundle from the [mapping step](#building-additional-mono-profiles-offline).
+The grid builder takes the exact mapped title, SDK and DSP files from that
+same installation. Select a row below and set `key` and `paired` in the
+example. The mapper's `index.json` supplies the filename.
 
-| Title | Key | Class | Board ID | Effect latency | Recording delay | Edits per pair |
-| --- | --- | --- | --- | --- | --- | --- |
-| Oxford Inflator | `inflatorst` | 50 | 2121 | 0 samples | 200 samples | 1,114 |
-| Oxford Envolution | `envolutionst` | 51 | 2204 | 22 samples | 178 samples | 1,159 |
-| Maag EQ4 | `maagst` | 54 | 2153 | 0 samples | 200 samples | 353 |
+| Title | Mono mapping key | Paired key | Effect latency (samples) |
+| --- | --- | --- | ---: |
+| Oxford Inflator | `inflator` | `inflatorst` | 0 |
+| Oxford Envolution | `envolution` | `envolutionst` | 22 |
+| Maag EQ4 | `maag` | `maagst` | 0 |
+| Pultec-Pro Legacy | `pultecpro` | `pultecprost` | 31 |
+| Helios Type 69 Legacy | `helios` | `heliosst` | 31 |
+| RealVerb-Pro | `realverb` | `realverbst` | 0 |
+| CS-1 | `cs1` | `cs1st` | 0 |
+| Raw | `raw` | `rawst` | 44 |
+| bx_subsynth | `subsynth` | `subsynthst` | 0 |
+| UA 610-B | `ua610b` | `ua610bst` | 55 |
+| Moog Multimode Filter | `moog` | `moogst` | 55 |
+| Moog Multimode Filter SE | `moogse` | `moogsest` | 0 |
+| Moog Multimode Filter XL | `moogxl` | `moogxlst` | 55 |
+| Ampeg SVTVR Classic | `ampeg` | `ampegst` | 0 |
 
 ```bash
 (
   set -e
   umask 077
-  for key in inflator envolution maag; do
-    case "$key" in
-      maag) title=maag-eq4 ;;
-      *) title=oxford-$key ;;
-    esac
-    python3 -B mixer-engine/tools/build_grid_stereo.py --key "${key}st" \
-      --bundle "$WORK/maps-$key/$title-stereo-runtime-bundle.json" \
-      --sdk "$WIN/Windows/System32/UAD2SDK.dll" --dsp "$WORK/firmware/dsp" \
-      --module-store "$WORK/plugins" --out "$WORK/${key}st"
-  done
+  key=pultecpro
+  paired=pultecprost
+  bundle=$(python3 - "$WORK/maps-$key" "$key" <<'PYCODE'
+import json
+from pathlib import Path
+import sys
+
+directory = Path(sys.argv[1])
+title = json.loads(Path("vst3/classics.json").read_text())[sys.argv[2]]["title"]
+index = json.loads((directory / "index.json").read_text())
+matches = [entry["file"] for entry in index["bundles"]
+           if entry["name"] == title and entry["layout"] == "stereo"]
+if len(matches) != 1:
+    sys.exit(f"Expected one stereo bundle for {title}. Check index.json.")
+print(directory / matches[0])
+PYCODE
+)
+  python3 -B mixer-engine/tools/build_grid_stereo.py --key "$paired" \
+    --bundle "$bundle" --sdk "$WIN/Windows/System32/UAD2SDK.dll" \
+    --dsp "$WORK/firmware/dsp" --module-store "$WORK/plugins" --out "$WORK/$paired"
   cd mixer-engine
-  OA_TEST_INFLATORST="$WORK/inflatorst" OA_TEST_ENVOLUTIONST="$WORK/envolutionst" \
-    OA_TEST_MAAGST="$WORK/maagst" python3 -B -m pytest -q tests/test_grid_stereo.py
+  env "OA_TEST_${paired^^}=$WORK/$paired" python3 -B -m pytest -q tests/test_grid_stereo.py
 )
 ```
 
-The compiler checks all seven Inflator controls and 19 Envolution controls,
-including each envelope’s paired tilt and slope settings. On Maag EQ4
-it checks eight controls, including all 126 combinations of Air Gain
-and Air Band. The compiler compares every ordered write and readback
-on Virtual 1/2 and 3/4. The startup and control bank in each directory
-(`12` or `34`) are pinned to one title and one pair.
-Keep both plans private. Each CREATE requires a fresh board grant.
-These tests use sparse memory. Audio separation, linked processing,
-available DSP capacity and measured delay still require device tests.
+The compiler checks ordered writes and readbacks on both pairs. Maag EQ4
+includes the joint Air Gain and Air Band grid. Pultec-Pro Legacy
+checks the EQP and MEQ sections separately, including the stereo EQP
+read spans. The Moog profiles set Stereo before START, with separate
+delay values for the standard, SE and XL editions. Ampeg requires both
+ordered setup pages before START. Software tests cover these routes and
+tail handling for RealVerb-Pro and CS-1. Audio separation, linked
+processing, actual device delay and DSP capacity still need hardware
+verification.
 
 ### Stereo Teletronix optical compressors
 

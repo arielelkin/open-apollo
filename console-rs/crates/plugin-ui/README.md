@@ -5,15 +5,16 @@ plug-in window, rebuilt from Rack.dll ([WINDOW.md](WINDOW.md)): the 22-pt title 
 toolbar (`Rack_NewPlugInHeader`) and the status footer, around the plug-in's editor. Edits go
 to the UA Mixer Engine through ua-engine's gated writer.
 
-The physical input editors and VST3 views for 1176LN Legacy, Neve 88RS and Neve 88RS Legacy
-open with the original artwork when the corresponding panel spec and imported images are ready.
-Each falls back to its built-in editor when resources are missing or incompatible.
+Console input editors and VST3 views use locally imported artwork when the
+matching spec and images are ready. Each falls back to its built-in editor
+when resources are missing or incompatible. The artwork uses the host's
+existing parameter bank, so only controls backed by that bank accept edits.
 
 The [Legacy editor](src/legacy.rs) also opens with imported artwork for the exact mixer effect
 `UAD UA 1176LN Legacy`. Click **UA PANEL** in the mixer or VST3 editor to switch artwork on or off.
 Start Console with `OA_LEGACY_EDITOR=full` to prefer the original web or full spec mixer editor.
 
-For other effects, Console selects the first available editor in this order.
+For the general Mixer Engine plug-in window, Console selects the first available editor in this order.
 
 1. **UA's own HTML/JS GUI** (a LUNA "lunacomponent", feature `webview`): hosted in WebKitGTK via
    wry, loaded as Console 1.3.1 loads it (`ua-content://gui/index.html?host=…&port=…&path=…&plugin_id=…`),
@@ -50,6 +51,20 @@ and [catalog](../../../vst3/classics.json) mapping for that edition. Only parame
 in the bank accept edits. The modern spec can use its static input selector images
 without the optional animation strips.
 
+The [shared catalog renderer](src/catalog_panel.rs) supplies artwork
+for the supported Teletronix and 1176 variants, Pultec EQP-1A Legacy,
+Pultec-Pro Legacy, Maag EQ4, Helios Type 69 Legacy, Raw and Ampeg SVTVR
+Classic. Mono and stereo VST3 editors share these faces. A provisioned
+physical input insert uses the same face when the editor has the matching
+bank. Ampeg is a DAW-only title on the Twin. Console keeps named controls
+available beneath the artwork. The built-in VST3 view keeps the complete
+parameter pages.
+
+Raw's pedal switch and power button operate the same effect control.
+The Ampeg face shows the open rack and lets you select Input Type by
+clicking the corresponding jack. Amp Bypass controls the amp. Use the
+VST3 footer's **Bypass** for an aligned dry comparison.
+
 Keep all rendering, resource loading and meter polling off the audio thread. To import the
 artwork from your own installation and check these panels without opening a window, run
 
@@ -60,9 +75,22 @@ cargo test -p legacy-panel-ffi installed_neve -- --ignored
 cargo test -p uaconsole --bin uaconsole installed_extended_neve -- --ignored
 ```
 
+For the EQ, pedal and amp faces, import the relevant specs and run the
+installed-artwork tests from `console-rs`.
+
+```sh
+oa-assets plugins --from "$UA_ROOT" --verify \
+  --spec pultec_eqp_1a_legacy --spec pultec_pro_legacy \
+  --spec maag_eq4 --spec helios_type_69_legacy --spec raw --spec ampeg_svtvr_classic
+cargo test -p plugin-ui catalog_panel::tests::installed_ -- --ignored
+cargo test -p legacy-panel-ffi installed_equalizer -- --ignored
+cargo test -p legacy-panel-ffi installed_pedal_and_amp -- --ignored
+```
+
 | module | what |
 |---|---|
 | `spec`, `library` | the full spec contract as typed, `Serialize`-able fields (PIPELINE.md's base schema and every runtime addition; all 223 staged specs decode with no key dropped) and the spec folder index |
+| `catalog_panel` | shared artwork faces, host control bindings, and rendering for Console and the VST3 adapter |
 | `panel`, `generic` | spec panel (a port of the Swift runtime: values, UI states, actions, frames, visibility, readouts, modifiers, gestures, pop-ups, the "more" panel) and the parameter list: draw + hit regions + `apply(Action)` / own pointer gestures |
 | `graph` | GraphValue evaluation, laws and their inverses, analog EQ/pass/shelf magnitudes, dynamics transfer, axes, and the graph scene (EQ, polar, transfer, spectrum, polylines, ranges, peak marker) |
 | `raster` | tiny-skia rasters of graph scenes, rotated (`rotate`/`spin`) sprites and the "more" button, stored as `runtime:` images in houston's image cache |

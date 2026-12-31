@@ -25,10 +25,11 @@ To keep a dry original, leave the Console input slot empty or choose
 in **UAD REC** mode processes the signal on the Twin before it reaches
 Ardour. Bypassing the VST3 cannot undo processing recorded that way.
 
-Insert a matching mono VST3 on the track. Use **Release DSP** in its
+Insert a VST3 that matches the track width. Use **Release DSP** in its
 editor or remove the plug-in to free its lane. You can then insert
 another title without restarting Console or the audio streams. Each
-mono instance uses one lane. Pausing and **Bypass** keep the lane.
+mono instance uses one lane. A stereo instance uses two aligned lanes.
+Pausing and **Bypass** keep the allocation.
 A new waiting instance plays latency-compensated dry audio and takes
 the lane when it becomes free. If the DAW reconnects a
 previously wet processor, its wet part stays silent until the DSP returns.
@@ -87,12 +88,12 @@ combined delay is 512 ms. Leave DAW delay compensation on for playback
 and use direct monitoring for tracking. The serial case still needs a
 Twin and DAW check.
 
-CS-1 and RealVerb-Pro require a quiet return before lane reuse. Removing
+CS-1 and RealVerb-Pro require a quiet return before reuse. Removing
 an insert disconnects its audible return immediately. The service keeps
-that lane charged until the tail settles, while other strips can still
+the lane or pair reserved until the tail settles. Other strips can still
 be edited. A mono replacement can wait to reuse the same pair and
-preserve an empty stereo pair. If the return never settles, the lane
-stays out of use for the session.
+preserve an empty stereo pair. A return that fails to settle stays
+reserved until stopped retirement.
 
 ### Stereo spring return
 
@@ -133,48 +134,47 @@ a 48 kHz real-time stereo Master export after reopening matched the
 recorded master sample for sample. The same test with external JACK
 sends exported 12,288 samples late. Leave automatic compensation on.
 
-### Stereo EQ
+### Stereo DAW inserts
 
-The optional [stereo Pultec profile](../mixer-engine/NATIVE-HOSTING.md#rehearsing-a-paired-pultec-eqp-1a-legacy-offline)
-uses one paired instance on a stereo track, bus or Master. **LF Boost**,
-**Low Freq** and **HF Boost** act on both channels. The mono Pultec
-remains a separate plug-in so existing tracks keep their layout.
-Two pair slots fit in the four-channel transport. For example, two
-mono compressors with a stereo spring fill all four channels. Print
-and remove an effect to free capacity before adding a stereo EQ.
+Choose the **Stereo** entry for a stereo track, bus or Master. Each
+uses one DSP instance with one set of parameters on Virtual 1/2 or 3/4.
+With the [four-lane service](../driver/twin-service/README.md#stereo-effects),
+two stereo instances can request the two pairs. A stereo and up to two
+mono instances can share the four lanes, subject to DSP capacity and
+other active inserts. The owner calibrates both returns and checks that
+their delays match before activation. Stop transport and wait for
+**DSP connected** and **Synced** before playback or printing.
 
-On one Twin MkII DUO at 48 kHz, Ardour 8.4 loaded 1176LN Legacy on
-Virtual 1 and the stereo EQ on Virtual 3/4. Both inserts synchronized.
-The internal pilots measured 3,827 frames on both EQ channels. Both
-inserts retired and the pools returned to their initial usage while
-the same desktop streams continued. Transport stayed stopped. The
-test covered routing and release. EQ response on program material,
-automation and stereo export still need hardware verification.
+The current catalog has 25 eligible titles with both mono and stereo DAW
+layouts. Use the stereo key to [generate its private profile](../mixer-engine/NATIVE-HOSTING.md#building-stereo-daw-profiles-offline).
+Each width has its own VST3 class ID. The mono projects keep their
+existing IDs and automation mappings.
 
-### Stereo compressors
+| Effects | Stereo keys |
+|---|---|
+| 1176LN Legacy, 1176SE Legacy, 1176 Rev A, 1176AE | `lnst`, `1176sest`, `revast`, `aest` |
+| Teletronix LA-2A Gray, Silver, Legacy and LA-2 | `grayst`, `silverst`, `la2ast`, `la2st` |
+| Neve 88RS Legacy and Neve 88RS | `neve88legst`, `neve88st` |
+| Pultec EQP-1A Legacy, Pultec-Pro Legacy, Helios Type 69 Legacy, Maag EQ4 | `eqpst`, `pultecprost`, `heliosst`, `maagst` |
+| Oxford Inflator and Envolution | `inflatorst`, `envolutionst` |
+| RealVerb-Pro and CS-1 | `realverbst`, `cs1st` |
+| Raw, bx_subsynth, UA 610-B | `rawst`, `subsynthst`, `ua610bst` |
+| Moog Multimode Filter, SE and XL | `moogst`, `moogsest`, `moogxlst` |
+| Ampeg SVTVR Classic | `ampegst` |
 
-Look for **Stereo** after the Teletronix LA-2A Gray, Silver, Legacy or
-LA-2 name. Each uses one DSP instance on Virtual 1/2 or 3/4. Peak Reduction
-and Gain act on both channels. The LA-2A variants also expose Comp/Limit.
-Gray, Silver and LA-2 have Emphasis.
+For either stereo Neve, use the page button to reach filters and
+dynamics. Shift-click to go back. For RealVerb-Pro or CS-1 on a stereo
+bus, allow the tail to decay before stopping a real-time print. Both
+channels must settle before the service can reuse the pair.
 
-The **1176LN Legacy Stereo**, **1176SE Legacy Stereo**, **1176 Rev A Stereo** and **1176AE Stereo**
-inserts use a single instance per pair. Input, Output, Attack, Release
-and Ratio follow the corresponding mono edition's automation grid.
-Earlier mono projects keep their own class IDs. Stereo requires the optional
-[four-lane service profile](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session).
-The owner checks both returns for matching latency before activation.
-Software tests cover routing, control messages and delayed bypass.
-Hardware operation and the stereo compression response remain unverified.
-
-### Stereo channel strips and EQ
-
-Both **Neve 88RS** editions, **Maag EQ4**, **Oxford Inflator** and
-**Oxford Envolution** have optional stereo versions. Their parameters
-and automation points match their mono versions. Choose the **Stereo**
-entry for a stereo track or bus. Click the Neve page button to move
-from EQ to filters and dynamics. Shift-click to go back. Both return channels need to pass calibration at the
-same latency. These stereo layouts have passed software checks only.
+On one Twin MkII DUO at 48 kHz, Ardour 8.4 synchronized mono 1176LN
+Legacy on Virtual 1 and stereo Pultec EQP-1A Legacy on Virtual 3/4.
+Internal pilots measured 3,827 frames on both EQ channels. Both
+inserts retired and the pools returned to their initial usage while the
+same desktop streams continued. Transport stayed stopped. This trial
+covered routing, calibration and release. EQ response on program
+material, automation and stereo export still need device tests. The
+other eligible stereo profiles have software coverage.
 
 ### Printing the mix
 
@@ -217,14 +217,14 @@ Use inserts matching the track width. Some hosts replicate a mono
 plug-in on stereo tracks and show only one instance's editor.
 
 For a reverb bus, save a snapshot and print the effect alone.
-Select **Spring** as the only source under **Channels**, select **RT**
+Select the reverb bus as the only source under **Channels**, select **RT**
 for the range and export a stereo WAV from the session start through
-the end of the tail. With simulated DSP in Ardour 8.4 this export matched
-the captured stereo return sample for sample. Import it at the same
+the end of the tail. In the offline BX 20 rehearsal in Ardour 8.4 this export matched
+the captured simulated stereo return sample for sample. Import it at the same
 start on a stereo track feeding Master, mute the original bus and compare.
 After verifying the print, release the bus insert as above. Wait for
 both channels to drain before assigning another effect.
-Keep the original tracks feeding Master, with their sends to Spring off.
+Keep the original tracks feeding Master, with their sends to the reverb bus off.
 
 **Earlier fixed-profile validation.** In Ardour 8.4 on a Twin MkII DUO at
 48 kHz, the desktop recorded a dry mono vocal with Console open. Inserting
@@ -619,8 +619,9 @@ when a host's generic editor displays numbers. Drag a knob vertically or
 scroll over it. Shift makes finer changes where the control allows them.
 Click a switch such as **EQ In** to change it. Scrolling over a bank of
 buttons only changes the selection when the list is too long to fit.
-Ctrl-click restores the factory setting. The **UA PANEL** toggle is exclusive to
-the 1176LN Legacy.
+Ctrl-click restores the factory setting. Where offered, **UA PANEL**
+switches between imported artwork and the built-in editor. See the
+[artwork import and supported faces](../console-rs/crates/plugin-ui/README.md).
 
 Neve 88RS and 88RS Legacy automatically use their original artwork with the matching
 specs and imported images. Include `--spec neve_88rs --spec neve_88rs_legacy` in the
@@ -630,12 +631,10 @@ next to Bypass to reach the other controls. Shift-click to go back.
 The compact editor provides all pages without any artwork.
 
 The live Twin desktop has run 1176LN Legacy and LA-2A Gray on hardware.
-Other titles await desktop qualification. Rev E is available for offline
-rehearsal only, with strict nine-word control readback. A prior x4
-startup readback failure remains
-unresolved, so the Twin service excludes this title. The Pultec EQP-1A
-Legacy desktop path has passed offline tests only. Its wet return and EQ
-response on Virtual 1 remain unverified on hardware.
+The mono Pultec EQP-1A Legacy Virtual 1 path has passed offline tests.
+Its wet return and EQ response still need hardware verification. Rev E
+and both BX 20 classes are available for offline rehearsal only. The
+Console installer and desktop worker exclude these classes.
 
 | Class key | Effect | Hardware controls and positions |
 |---|---|---|
@@ -680,6 +679,14 @@ codes and control order are persistent project and automation identifiers.
 Use the [service installation steps](../driver/twin-service/README.md#optional-1176-for-daws)
 with one `--classic` option per additional profile directory.
 
+For a stereo example, configure with `-DOPEN_APOLLO_CLASSICS=eqpst`
+and build `OpenApolloEQPST`, `oa-live-desktop`, `OpenApollo1176` and
+`oa-1176-desktop` together. Stage the matching service with
+`--live-inserts --live-lanes 4 --classic eqpst="$WORK/eqpst"` before
+running the Console installer below. Stereo classes use the shared live
+helper. A broad `ON` build includes the offline classes for testing.
+The Console installer skips those classes.
+
 For EQP-1A Legacy, use `-DOPEN_APOLLO_CLASSICS=eqp` and build
 `OpenApolloEQP` and `oa-eqp-desktop` alongside the Legacy 1176 pair.
 Pass `--classic "$WORK/eqp"` to the service installer alongside
@@ -701,10 +708,11 @@ unchanged. The remaining controls on each effect stay at their factory
 settings. These profiles have offline checks only. Wet processing and
 timing still require verification on a Twin.
 
-The `ampeg` class uses the compact editor. The first page covers Input
-through Ultra High. The second page includes Amp Bypass, which controls
-the amp separately from the DAW's aligned Bypass. Build `OpenApolloAMPEG`
-and `oa-live-desktop` together. Discovery requires the
+Both Ampeg layouts use imported artwork when available. In the compact
+editor, the first page covers Input through Ultra High and the second
+includes Amp Bypass. Amp Bypass controls the amp separately from the
+DAW's aligned Bypass. Build `OpenApolloAMPEG` or `OpenApolloAMPEGST`
+with `oa-live-desktop`. Discovery requires the
 [matching four-lane service profile](../driver/twin-service/README.md#additional-daw-inserts).
 Only offline tests have run for this title.
 

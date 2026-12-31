@@ -260,12 +260,9 @@ Recovery can identify a complete staged set of modules. If an interruption
 left only a subset, preserve it for inspection and follow the interrupted
 session guidance. Never force release of a live instance.
 
-These extra profiles are for attended validation. In fixed BX 20 mode, START is
-followed by dry sequences 23 and 26 with PCM closed. Delay measurement
-then uses the normal audio path. Sequences 29 and 32 restore the wet mix
-while streaming. The DAW locator is published only when the return has
-settled. Failure to settle disables the insert for that session. An
-uncertain DSP write is terminal and must never be repeated.
+The desktop installer and worker hold AKG BX 20 and 1176LN Rev E for
+offline rehearsal. See [Stereo effects](#stereo-effects) for the paired
+BX 20 diagnosis.
 
 ### Change the DAW insert during one desktop session
 
@@ -308,11 +305,12 @@ passes latency-aligned dry audio. A pending fully wet reverb sends
 silence so the dry path stays at its original level. Stop transport
 and wait for admission before exporting.
 
-Four-channel coverage is software-only. The nine mono profiles fit the
-memory pools in the static budget, even with four copies of the largest
-increment in each pool. This estimate excludes fragmentation and does
-not measure simultaneous processing load. Keep the two-channel profile
-for the hardware-tested desktop workflow.
+The four-lane profile supports mono and [stereo DAW inserts](#stereo-effects).
+Placement depends on aligned free lanes, available DSP memory and board
+authorization. Software tests cover allocation, reuse and simulated
+audio. A Twin trial also verified one stereo Pultec alongside a mono
+1176LN Legacy with transport stopped. The two-lane session has measured
+simultaneous mono effect audio during playback.
 
 **Direct monitoring during live inserts** is disabled by
 default and has only been tested offline. Add `--live-direct` alongside
@@ -340,8 +338,9 @@ quarantines both DSPs for this profile until a cold start. Follow the
 #### Console input inserts
 
 The optional Twin MkII DUO profile supports up to four serial **Audio FX**
-on each unlinked MIC or LINE input. Both inputs start empty in **MON**, with input
-monitoring off. Stop recording before changing an insert. Turn off
+on each unlinked MIC or LINE input. The catalog defines 44 physical input
+profiles for 22 mono titles, one REC and one MON profile per title. Both
+inputs start empty in **MON**, with input monitoring off. Stop recording before changing an insert. Turn off
 **Input monitoring** for the strip, click the empty slot and type to filter
 the list. Pick a title to load it. The [CLI](../../docs/console-fx.md)
 can operate the same slots without opening a window.
@@ -444,15 +443,37 @@ DAW processing still need hardware validation.
 
 #### Stereo effects
 
+The [DAW catalog](../../vst3/README.md#stereo-daw-inserts) has 25 eligible
+mono layouts and 25 eligible stereo layouts. For each stereo title, generate
+the [private paired profile](../../mixer-engine/NATIVE-HOSTING.md#building-stereo-daw-profiles-offline).
+Build the matching VST3 and shared live helper. Add
+`--live-inserts --live-lanes 4 --classic eqpst="$WORK/eqpst"` to the service
+installation, substituting the selected stereo key and its directory.
+Repeat `--classic` for additional titles. Each directory must have both
+`12` and `34`, with the startup and control bank for that pair and
+identical effect module files across the two directories.
+
+Every four-lane installation needs driver metadata `mkii_live_four=1`
+and `mkii_bx20st=1`. The latter covers allocation rollback. Each stereo
+title also needs its own driver marker, such as `mkii_eqpst=1` for
+`eqpst`. Grid-based profiles need `mkii_grid=1`. Each CREATE checks a
+current board grant for the exact title.
+
+A stereo instance has one handle and one set of controls across Virtual
+1/2 or 3/4. Both channels must calibrate at matching delay before
+activation. RealVerb-Pro and CS-1 also wait for a quiet return at startup
+and before lane reuse, on both channels for a stereo instance. If a tail
+fails to settle, the affected pair stays reserved until stopped retirement.
+The [stereo EQP-1A Legacy trial](../../vst3/README.md#stereo-daw-inserts)
+verified routing, calibration and release on a Twin with transport stopped.
+Other eligible stereo profiles have software coverage.
+
+##### BX 20 diagnosis
+
 The Console installer and desktop owner exclude both AKG BX 20 classes
 and 1176LN Rev E, even if a service marker remains from an earlier test.
-The [private stereo data](../../mixer-engine/NATIVE-HOSTING.md#rehearsing-a-paired-bx-20-offline)
-and explicit paired service profile remain available for diagnosis.
-Every four-lane installation requires both
-`mkii_live_four=1` and `mkii_bx20st=1` for allocation rollback, even
-when only mono effects are installed. The service checks both markers before loading
-the module, checks the selected pair's data and requires a fresh board
-grant. The mono BX 20 profile remains separate.
+The [paired BX 20 data](../../mixer-engine/NATIVE-HOSTING.md#rehearsing-a-paired-bx-20-offline)
+remain available for offline diagnosis.
 
 On the Twin MkII DUO the first paired BX 20 START on Virtual 3/4 ended
 with `-ESTALE` after the two mono inserts had started. Do not retry
@@ -484,43 +505,6 @@ remaining occupancy and report the insert as denied. It never retries
 START. This local cancellation has been tested with simulated failures
 only. Any uncertain outcome still stops live use.
 
-For **paired Pultec EQP-1A Legacy**, use
-`--live-inserts --live-lanes 4 --classic eqpst="$WORK/eqpst"`.
-The installer and service additionally require `mkii_eqpst=1` for this
-profile. The private directory must contain both `12` and `34` with
-their respective pinned startup and control data. Class 12 takes one
-handle on Virtual 1/2 or 3/4 (lane index 0 or 2). The service checks a
-fresh grant for render ID 2067 and confirms both channels before accepting
-LF Boost, Low Freq and HF Boost edits over one control socket. ACTIVATE
-completes after readback. The wet-return exchange below applies only to
-BX 20.
-
-The optional **Teletronix stereo** profiles use the same four-lane checks.
-Add `--live-inserts --live-lanes 4 --classic grayst="$WORK/grayst"` for
-Gray. For another edition use the corresponding key and directory name.
-Each requires its driver marker (`mkii_grayst=1` for Gray), a current board
-grant, and private `12` and `34` directories with separate startup and
-control digests. Both pairs must use identical module files within a title.
-
-| Edition | Key | Class | Render ID | Extra modules |
-|---|---|---:|---:|---:|
-| LA-2A Gray | `grayst` | 42 | 2130 | 10 |
-| LA-2A Silver | `silverst` | 43 | 2130 | 10 |
-| LA-2 | `la2st` | 44 | 2130 | 10 |
-| LA-2A Legacy | `la2ast` | 45 | 2075 | 3 |
-
-The optional **1176 stereo** profiles use the same paired layout.
-
-| Edition | Key | Class | Render ID | Extra modules |
-|---|---|---:|---:|---:|
-| 1176SE Legacy | `1176sest` | 46 | 2070 | 7 |
-| 1176 Rev A | `revast` | 47 | 2120 | 11 |
-| 1176AE | `aest` | 48 | 2120 | 11 |
-
-All seven use title-specific startup and control banks for both pairs.
-Each class selects only its installed stereo profile. Mono and Console
-input processing have separate profiles. Stereo testing so far is offline.
-
 One class 11 instance occupies Virtual 1/2 or 3/4. Use lane index 0 or 2
 respectively for its single lifecycle request and control socket. The
 owner confirms the stereo matrix and prepares dry calibration on both
@@ -550,7 +534,9 @@ They also exclude a BX 20 together with both an optical model (Gray,
 Silver or LA-2) and a FET model (Rev A or AE). The service declines the
 last request before a board query, regardless of load order.
 
-A replacement can also run out of contiguous space after the board
+##### Placement and release
+
+A replacement can run out of contiguous space after the board
 grants CREATE. Only the live four-lane driver signals a complete
 pre-upload rollback with `EDQUOT`. The owner checks that the original
 instance count and capabilities remain intact and retires the failed
