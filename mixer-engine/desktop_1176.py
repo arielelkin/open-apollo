@@ -126,6 +126,8 @@ PAIRED_MODULES = {
     "inflatorst": "grid_stereo",
     "envolutionst": "grid_stereo",
     "neve88legst": "neve_stereo",
+    "neve88st": "neve_stereo",
+    "maagst": "grid_stereo",
 }
 
 

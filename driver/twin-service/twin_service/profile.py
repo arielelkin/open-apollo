@@ -47,6 +47,8 @@ PAIRED = MappingProxyType({
     "inflatorst": PairedProfile(50, 2121, "grid_stereo.py", 1, "grid_table.py"),
     "envolutionst": PairedProfile(51, 2204, "grid_stereo.py", 1, "grid_table.py"),
     "neve88legst": PairedProfile(52, 2080, "neve_stereo.py", 8, "neve_table.py"),
+    "neve88st": PairedProfile(53, 2190, "neve_stereo.py", 14, "neve_table.py"),
+    "maagst": PairedProfile(54, 2153, "grid_stereo.py", 1, "grid_table.py"),
 })
 PAIRED_CODES = MappingProxyType({profile.code: key for key, profile in PAIRED.items()})
 

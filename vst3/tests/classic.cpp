@@ -82,12 +82,12 @@ int main(int argc, char** argv) {
     const VST3::UID controllerClass(0xAB3D4CAE, 0x6E834738, 0xB71C04A0, 0xB0F42200 | classCode);
     constexpr bool eqpst = std::string_view(OA_KEY) == "eqpst";
     constexpr bool dynamics = classCode >= 42 && classCode <= 51;
-    constexpr bool paired = eqpst || dynamics || classCode == 52;
+    constexpr bool paired = eqpst || dynamics || (classCode >= 52 && classCode <= 54);
     constexpr bool stereo = paired || std::string_view(OA_KEY) == "bx20st";
     static_assert(compiledTitle.stereoInsert() == paired);
     static_assert(compiledTitle.stereo == stereo);
     constexpr bool legacy = std::string_view(OA_KEY) == "neve88legacy" || classCode == 52;
-    constexpr bool neve = std::string_view(OA_KEY) == "neve88";
+    constexpr bool neve = std::string_view(OA_KEY) == "neve88" || classCode == 53;
     {
         const auto info = factory.classInfos();
         const auto found = std::find_if(info.begin(), info.end(),
@@ -105,6 +105,8 @@ int main(int argc, char** argv) {
         }
         if (stereo || std::string_view(OA_KEY) == "eqp" || legacy || neve) {
             check(found->name() == (classCode == 52 ? "Open Apollo Neve 88RS Legacy Stereo" :
+                                    classCode == 53 ? "Open Apollo Neve 88RS Stereo" :
+                                    classCode == 54 ? "Open Apollo Maag EQ4 Stereo" :
                                     legacy ? "Open Apollo Neve 88RS Legacy" :
                                     neve ? "Open Apollo Neve 88RS" :
                                     classCode == 42 ? "Open Apollo Teletronix LA-2A Gray Stereo" :

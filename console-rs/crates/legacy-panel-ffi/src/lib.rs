@@ -106,7 +106,8 @@ pub unsafe extern "C" fn oa_classic_create(key: *const c_char, width: *mut u32, 
     catch_unwind(|| {
         let key = unsafe { CStr::from_ptr(key) }.to_str().ok()?;
         let panel = match key {
-            "neve88" | "neve88legacy" | "neve88legst" => ClassicPanel::Neve(NevePanel::locate(key != "neve88")?),
+            "neve88" | "neve88st" => ClassicPanel::Neve(NevePanel::locate(false)?),
+            "neve88legacy" | "neve88legst" => ClassicPanel::Neve(NevePanel::locate(true)?),
             _ => ClassicPanel::Compressor(OpticalPanel::locate(key)?),
         };
         unsafe { (*width, *height) = panel.size() };
@@ -187,7 +188,12 @@ mod tests {
     #[test]
     #[ignore = "requires both 88RS specs and their imported artwork"]
     fn installed_neve_host_round_trip() {
-        for (key, expected, eq_y) in [(c"neve88", 700, 22.), (c"neve88legacy", 545, 44.)] {
+        for (key, expected, eq_y) in [
+            (c"neve88", 700, 22.),
+            (c"neve88st", 700, 22.),
+            (c"neve88legacy", 545, 44.),
+            (c"neve88legst", 545, 44.),
+        ] {
             let mut width = 0;
             let mut height = 0;
             let mut step = -1.;
