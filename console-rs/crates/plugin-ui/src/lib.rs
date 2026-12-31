@@ -28,6 +28,7 @@ pub mod library;
 pub mod legacy;
 pub mod meters;
 pub mod neve;
+pub mod optical;
 pub mod panel;
 pub mod params;
 pub mod paths;
