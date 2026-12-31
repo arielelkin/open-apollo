@@ -48,7 +48,11 @@ The installer pins the local `driver/ua_apollo.ko` and checks its name,
 running kernel release and required parameters. The module and firmware stay
 in root-only files under `/usr/lib/open-apollo/twin-service`. The two system
 units go into `/etc/systemd/system`. Only `open-apollo-twin.socket` is enabled.
-The public `protocol` file in the service directory identifies version 2.
+The public `protocol` file in the service directory identifies version 3.
+Install the matching app, broker and service together while idle. The app
+checks both the installed version and the worker greeting before loading.
+A version 2 worker cannot check the shared memory budget for a proposed
+input chain and would close the insert control channel on that request.
 The default desktop profile keeps software MIC/LINE switching and MIC preamp
 edits disabled. Select MIC or LINE and set MIC gain on the front panel.
 Recording and playback remain available in the same session.
@@ -618,7 +622,7 @@ slot and fixed desktop options, including `mkii_controls=3`. The kernel
 checks the precise model, DSP ownership, firmware and cold boot words.
 
 One authenticated connection to `/run/open-apollo-twin.sock` receives
-`ready 2` and keeps the lease until teardown. Each line contains a single
+`ready 3` and keeps the lease until teardown. Each line contains a single
 verb and normally receives `ok` followed by a space and that verb. Insert
 status replies can also report `active <key>`, `inactive` or `fault`. No operation
 accepts arguments. A rejected request closes the connection.

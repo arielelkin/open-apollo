@@ -82,7 +82,7 @@ class TestService(unittest.TestCase):
                 twin.receive_control(b)
 
     def test_require_root_peer_and_version_before_any_request(self):
-        for uid, greeting in ((1234, twin.profile.GREETING), (0, b"ready\n")):
+        for uid, greeting in ((1234, twin.profile.GREETING), (0, b"ready\n"), (0, b"ready 2\n")):
             with self.subTest(uid=uid, greeting=greeting), patch.object(twin.socket, "socket") as sock:
                 peer = sock.return_value.__enter__.return_value
                 peer.getsockopt.return_value = struct.pack("3i", 1, uid, 0)
@@ -1405,7 +1405,7 @@ elapsed_hrtimer_play {self.generation}
         (self.root / "uid").write_text("1234")
         protocol = self.root / "protocol"
         self.assertFalse(self.backend.available())
-        protocol.write_text("obsolete")
+        protocol.write_text("2")
         self.assertFalse(self.backend.available())
         protocol.write_text(twin.profile.PROTOCOL)
         self.assertTrue(self.backend.available())

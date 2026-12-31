@@ -17,7 +17,9 @@ DRIVER = Path("/sys/bus/pci/drivers/ua_apollo")
 FW = Path("/lib/firmware/ua_apollo")
 MODULE = ROOT / "ua_apollo.ko"
 RATE = 48000
-PROTOCOL = "2"
+# The broker forwards inputCheck (8) to the owner before it replaces a strip.
+# A version 2 owner treats that as a bad Virtual-lane operation.
+PROTOCOL = "3"
 GREETING = f"ready {PROTOCOL}\n".encode("ascii")
 BDF = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
 
