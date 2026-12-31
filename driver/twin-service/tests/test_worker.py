@@ -1537,10 +1537,16 @@ class LiveInserts(LiveOwner):
                                                        modules={"spring": None}, allowed=True)
         self.lease.load_bundle.side_effect = lambda key, **kwargs: self.profiles[key]
 
-    def start_pair(self, lane, seq):
-        code = lane << 16 | 11
+    def delay_pair(self, key):
+        p = profile.PAIRED[key]
+        self.profiles[key] = SimpleNamespace(code=p.code, key=key, modules={key: None},
+                                             render_id=p.render_id, allowed=True)
+        return p.code
+
+    def start_pair(self, lane, seq, key="bx20st"):
+        code = lane << 16 | (11 if key == "bx20st" else self.delay_pair(key))
         port = self.exchange(insert.LOAD, seq, code=code)
-        self.lease.load_bundle.assert_called_with("bx20st", pair=lane // 2)
+        self.lease.load_bundle.assert_called_with(key, pair=lane // 2)
         self.peer.send(insert.FRAME.pack(insert.ACTIVATE, seq, code))
         self.lease.packet()
         self.assertEqual(port.recv(2), b"W")
@@ -1548,8 +1554,15 @@ class LiveInserts(LiveOwner):
 
     def test_mono_tails_require_quiet_or_stopped_cleanup(self):
         self.multi(4)
-        for seq, key, code, receipt in ((1, "cs1", 28, b"Q"), (2, "realverb", 37, b"T")):
-            self.profiles[key] = SimpleNamespace(code=code, key=key, modules={}, allowed=True)
+        self.check_tails(("cs1", 28, 2064), ("realverb", 37, 2066))
+
+    def test_stereo_tails_require_quiet_or_stopped_cleanup(self):
+        self.paired()
+        self.check_tails(("realverbst", 57, 2066), ("cs1st", 58, 2064))
+
+    def check_tails(self, quiet, held):
+        for seq, (key, code, render_id), receipt in ((1, quiet, b"Q"), (2, held, b"T")):
+            self.profiles[key] = SimpleNamespace(code=code, key=key, modules={}, allowed=True, render_id=render_id)
             port = self.exchange(insert.LOAD, seq, code=code)
             self.peer.send(insert.FRAME.pack(insert.ACTIVATE, seq, code))
             self.lease.packet()
@@ -1791,20 +1804,27 @@ class LiveInserts(LiveOwner):
         self.exchange(insert.RELEASE, 1, code=code)
         self.exchange(insert.LOAD, 4, code=3 << 16)
 
-    def settling_with_peer(self):
+    def settling_with_peer(self, key="bx20st"):
         self.paired()
         compressor = self.exchange(insert.LOAD, 1)
         self.exchange(insert.ACTIVATE, 1)
-        port = self.start_pair(2, 2)
+        port = self.start_pair(2, 2, key)
         edit = self.lease.slots[0].control
         self.hosts[0].service.side_effect = lambda: edit.recv(1)
         return compressor, port, edit, self.lease.slots[2].control
 
+    def test_realverb_pair_before_activation_allows_unrelated_replacement(self):
+        self.check_held_pair("realverbst")
+
     def test_held_dry_pair_before_activation_allows_unrelated_replacement(self):
+        self.check_held_pair("bx20st")
+
+    def check_held_pair(self, key):
         self.paired()
         self.exchange(insert.LOAD, 1)
         self.exchange(insert.ACTIVATE, 1)
-        port = self.exchange(insert.LOAD, 2, code=2 << 16 | 11)
+        code = 11 if key == "bx20st" else self.delay_pair(key)
+        port = self.exchange(insert.LOAD, 2, code=2 << 16 | code)
         pair = self.lease.slots[2]
         self.assertTrue(pair.pending())
         port.close()
@@ -1894,6 +1914,19 @@ class LiveInserts(LiveOwner):
                     ([edit], [], []), ([], [], []), ([edit], [], [])]):
                 self.lease.wait(object())
         self.assertEqual(self.hosts[0].service.call_count, 1)
+        self.assert_wet_failure()
+
+    def test_realverb_late_receipt_cannot_override_timeout(self):
+        _, port, _, wet = self.settling_with_peer("realverbst")
+        port.send(b"Q")
+        with patch.object(insert.time, "monotonic", return_value=self.lease.wet_deadline):
+            self.lease.wet_reply([wet])
+        self.assert_wet_failure()
+
+    def test_delay_pair_disappears_during_wet(self):
+        _, port, _, wet = self.settling_with_peer("cs1st")
+        port.close()
+        self.lease.wet_reply([wet])
         self.assert_wet_failure()
 
     def test_worker_closes_pair_socket_during_wet(self):

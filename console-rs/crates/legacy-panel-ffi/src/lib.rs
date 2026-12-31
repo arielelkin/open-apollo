@@ -264,6 +264,31 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires imported Raw and Ampeg artwork"]
+    fn installed_pedal_and_amp_switches() {
+        for (key, count, hits) in [
+            (c"raw", 5, &[(260., 290., 4, -1.), (480., 410., 4, -1.)][..]),
+            (c"ampeg", 10, &[(156., 108., 3, 1.), (150., 148., 3, 0.), (790., 130., 9, -1.)][..]),
+        ] {
+            let (mut width, mut height) = (0, 0);
+            unsafe {
+                let panel = oa_classic_create(key.as_ptr(), &mut width, &mut height);
+                assert!(!panel.is_null(), "{key:?}");
+                let mut pixels = vec![0; (width * height * 16) as usize];
+                let values = [0.; 10];
+                assert_eq!(draw_classic(panel, &mut pixels, &values[..count - 1], -1), 0);
+                assert_eq!(draw_classic(panel, &mut pixels, &values[..count], -1), 1);
+                for &(x, y, expected, target) in hits {
+                    let mut step = 0.;
+                    assert_eq!(oa_classic_hit(panel, x, y, values.first_chunk().unwrap(), &mut step), expected);
+                    assert_eq!(step, target);
+                }
+                oa_classic_destroy(panel);
+            }
+        }
+    }
+
+    #[test]
     fn unavailable_classic_uses_builtin_face() {
         let (mut width, mut height) = (0, 0);
         unsafe {

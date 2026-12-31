@@ -96,17 +96,26 @@ static int ua_mkii_stereo_delay(u32 id)
 		return 169;
 	case 2130: /* LA-2A Collection */
 		return 144;
+	case 2091: /* Moog and SE share a title. SE overrides the delay below. */
 	case 2120: /* 1176 Collection */
+	case 2122: /* UA 610-B */
 	case 2190: /* 88RS */
+	case 2222: /* Moog XL */
 		return 145;
+	case 2169: /* Raw */
+		return 156;
 	case 2204: /* Envolution */
 		return 178;
 	case 2054: /* 1176LN Legacy */
+	case 2064: /* CS-1 */
+	case 2066: /* RealVerb-Pro */
 	case 2070: /* 1176SE Legacy */
 	case 2075: /* LA-2A Legacy */
 	case 2080: /* 88RS Legacy */
 	case 2121: /* Inflator */
 	case 2153: /* Maag EQ4 */
+	case 2226: /* bx_subsynth */
+	case 2248: /* Ampeg SVTVR Classic */
 		return 200;
 	default:
 		return -1;
@@ -873,12 +882,20 @@ static bool ua_mkii_insert_recipe(const struct ua_memspec_row *rows, unsigned in
 			if ((eq[i] & 0x7fffffff) > 0x3f800000)
 				return false;
 	}
-	for (i = 0; i < 3; i++)
-		if (fields[i][1] != width || fields[i][2] != width)
+	for (i = 0; i < 3; i++) {
+		/* The last pinned Ampeg page sets the effect width. The
+		 * carrier rows already have their final widths at CREATE. */
+		u32 initial = id == 2248 && i == 2 ? 1 : width;
+
+		if (fields[i][1] != initial || fields[i][2] != initial)
 			return false;
+	}
 	if (width == 2) {
 		int delay = ua_mkii_stereo_delay(id);
 
+		/* Only the exact SE recipe has no filter latency. */
+		if (id == 2091 && profile && profile->moog_se)
+			delay = 200;
 		if (delay < 0 || fields[1][16] != (u32)delay || fields[2][4] != 4 ||
 		    (id == 2067 && (!pultec || fields[2][19] != 128)))
 			return false;
@@ -1997,7 +2014,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	 * Reads cannot confirm the handle until both have completed. */
 	if (h->mkii_live_insert && in->render_id == 2248 && !in->started &&
 	    in->mkii_ampeg_pages < UA_AMPEG_PAGES) {
-		if (!nw || nr || h->mkii_virtual != 4 || classic->input || classic->stereo ||
+		if (!nw || nr || h->mkii_virtual != 4 || classic->input ||
 		    in->mkii_chain.count || in->mkii_taps || in->mkii_tap_words[0] ||
 		    in->mkii_tap_words[1] != 4) {
 			ret = -EPERM;
@@ -2049,7 +2066,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		if (ret < 0)
 			goto unlock;
 		if (initializing) {
-			if (!ua_ampeg_initialize(in->mkii_ampeg_pages, cmd, nw)) {
+			if (!ua_ampeg_initialize(in->mkii_ampeg_pages, cmd, nw, classic->stereo)) {
 				ret = -EPERM;
 				goto unlock;
 			}

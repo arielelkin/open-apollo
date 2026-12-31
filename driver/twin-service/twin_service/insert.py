@@ -278,7 +278,7 @@ class InsertLease:
 
 # Stereo BX 20, CS-1 and RealVerb-Pro may keep a decaying lane
 # reserved until stopped cleanup. Only BX 20 needs calibration edits.
-HOLD_TAIL = frozenset((11, 28, 37))
+HOLD_TAIL = frozenset((11, 28, 37, PAIRED["realverbst"].code, PAIRED["cs1st"].code))
 FRAME = struct.Struct("=III")
 LOAD, ACTIVATE, RELEASE = 1, 2, 3
 INPUT_LOAD, INPUT_RELEASE, INPUT_SET, INPUT_METER, INPUT_CHECK = 4, 5, 6, 7, 8
@@ -824,7 +824,7 @@ class LiveInsertLease(InsertLease):
             return
         self.reply(ACTIVATE, slot.sequence, 0 if receipt == b"Q" else 2)
         if receipt != b"Q":
-            print("BX 20 wet return unavailable, stereo continues", file=sys.stderr)
+            print(f"{slot.host.key} wet return unavailable, stereo continues", file=sys.stderr)
             self.disconnect()
 
     def wait(self, client):

@@ -130,6 +130,15 @@ PAIRED_MODULES = {
     "maagst": "grid_stereo",
     "pultecprost": "grid_stereo",
     "heliosst": "grid_stereo",
+    "realverbst": "grid_stereo",
+    "cs1st": "grid_stereo",
+    "rawst": "grid_stereo",
+    "subsynthst": "grid_stereo",
+    "ua610bst": "grid_stereo",
+    "moogst": "grid_stereo",
+    "moogsest": "grid_stereo",
+    "moogxlst": "grid_stereo",
+    "ampegst": "grid_stereo",
 }
 
 
@@ -485,10 +494,10 @@ class Host:
                 started = True
             elif action == "write":
                 if not started:
-                    if self.key != "ampeg":
+                    if self.key not in ("ampeg", "ampegst"):
                         raise RuntimeError("unexpected staged write")
-                    # An unrouted stage occupies one lane. No START until
-                    # both pages and all four route words are confirmed.
+                    # The staged amp occupies its lane or pair. START requires
+                    # both pages and confirmation of the selected route.
                     self._occupancy(True, staged=12)
                 else:
                     self._occupancy(True)

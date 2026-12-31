@@ -1,8 +1,8 @@
-//! Optional shared face for optical and FET compressors and selected EQs. The host
+//! Optional shared faces for compressors, EQs, amps and pedals. The host
 //! keeps its own controls and parameter handling even when artwork is present.
 use crate::artwork::{assets, blit};
 use crate::params::clamp01;
-use crate::spec::ElementKind::{Filmstrip, Knob, Shape, Switch, Zone};
+use crate::spec::ElementKind::{Button, Filmstrip, Image, Knob, Menu, Shape, Switch, Zone};
 use crate::spec::{ActionKind, ElementKind, FrameSourceKind};
 use crate::{MockParams, ParamSource, PluginPanel, PluginSpec, PluginSpecLibrary};
 use houston::{ImageData, Rect};
@@ -28,8 +28,11 @@ const PRO: &str = "UAD Pultec-Pro Legacy";
 const MAAG: &str = "UAD Maag EQ4";
 const HELIOS: &str = "UAD Helios Type 69 Legacy";
 
+const RAW: &str = "UAD Raw";
+const AMPEG: &str = "UAD Ampeg SVTVR Classic";
+
 #[derive(serde::Deserialize)]
-struct Equalizer {
+struct HostBank {
     title: String,
     labels: Vec<String>,
     ordinals: Vec<u16>,
@@ -37,20 +40,22 @@ struct Equalizer {
     maxima: Vec<u32>,
 }
 
-// Both channel layouts expose the same bank in host order.
-fn equalizer(effect: &str) -> Option<&'static Equalizer> {
-    static BANKS: LazyLock<Vec<Equalizer>> = LazyLock::new(|| {
+// Read the same host order used by the desktop and DAW editors.
+fn host_bank(effect: &str) -> Option<&'static HostBank> {
+    static BANKS: LazyLock<Vec<HostBank>> = LazyLock::new(|| {
         let catalog: serde_json::Value = serde_json::from_str(include_str!("../../../../vst3/classics.json")).unwrap();
-        ["eqp", "pultecpro", "maag", "helios"]
+        ["eqp", "pultecpro", "maag", "helios", "raw", "ampeg"]
             .into_iter()
             .map(|key| serde_json::from_value(catalog[key].clone()).unwrap())
             .collect()
     });
-    BANKS.iter().find(|eq| eq.title == effect)
+    BANKS.iter().find(|bank| bank.title == effect)
 }
 
 fn title(key: &str) -> Option<&'static str> {
     match key {
+        "raw" | "rawst" => Some(RAW),
+        "ampeg" | "ampegst" => Some(AMPEG),
         "eqp" | "eqpst" => Some(EQP),
         "pultecpro" | "pultecprost" => Some(PRO),
         "maag" | "maagst" => Some(MAAG),
@@ -70,6 +75,8 @@ fn title(key: &str) -> Option<&'static str> {
 
 fn bounds(effect: &str) -> Rect {
     match effect {
+        RAW => Rect::new(0., 0., 520., 440.),
+        AMPEG => Rect::new(0., 0., 940., 458.),
         EQP => Rect::new(0., 0., 950., 264.),
         PRO => Rect::new(0., 0., 950., 454.),
         MAAG => Rect::new(0., 0., 545., 136.),
@@ -86,9 +93,62 @@ struct Control {
     kind: ElementKind,
 }
 
+// Only the amp and the open rack are used. The optional toolbar, bank,
+// rack state actions and preset controls are outside the host bank.
+fn open_rack(spec: &mut PluginSpec) -> Option<()> {
+    let bg = spec.elements.iter().find(|e| e.id == "chrome-panel")?;
+    let rack = spec.elements.iter().find(|e| e.id == "img-cviewcontainer")?;
+    if spec.background.is_some()
+        || spec.size.h != 482.
+        || bg.kind != Image
+        || bg.rect() != Rect::new(0., 24., 940., 458.)
+        || rack.kind != Image
+        || rack.rect() != Rect::new(0., 332., 940., 150.)
+        || rack.sprite.as_deref() != Some("ampeg_svtvr_classic__HEADRACKCLASSIC")
+    {
+        return None;
+    }
+    spec.background = bg.sprite.clone();
+    spec.size.h -= 24.;
+    *spec.states.as_mut()?.get_mut("rack")? = 1.;
+    spec.elements.retain(|e| e.y >= 24. && !matches!(e.id.as_str(), "chrome-panel" | "j-rack-open" | "j-rack-close"));
+    for e in &mut spec.elements {
+        e.y -= 24.;
+    }
+    Some(())
+}
+
+// The amp uses abbreviated native names and two explicit jack actions.
+// Require the host's exact ordinal order, including Bypass after Bass.
+fn amp_controls(spec: &mut PluginSpec) -> Option<()> {
+    let bank = host_bank(AMPEG)?;
+    if bank.ordinals != [2, 3, 4, 5, 6, 7, 8, 9, 10, 0] {
+        return None;
+    }
+    for (id, param, frames) in
+        [("bypass-switch", 0, [1, 0]), ("cmoviebitmap-led", 5, [0, 1]), ("cmoviebitmap-led-1", 5, [1, 0])]
+    {
+        let e = spec.elements.iter().find(|e| e.id == id)?;
+        let src = e.frame_source.as_ref()?;
+        let rows = src.table.as_ref()?;
+        if src.kind != FrameSourceKind::Table
+            || src.params.as_deref() != Some(&[param])
+            || rows.len() != 2
+            || e.frame_count() != 2
+            || e.reverse == Some(true)
+            || rows.iter().enumerate().any(|(i, r)| r.key != [i as f64] || r.frame != Some(frames[i]))
+        {
+            return None;
+        }
+    }
+    open_rack(spec)
+}
+
 fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Control>> {
     let bounds = bounds(effect);
     let background = match effect {
+        RAW => "raw_7858",
+        AMPEG => "ampeg_svtvr_classic__BACKGROUNDCLASSIC",
         EQP => "pultec_eqp_1a_legacy_1400",
         PRO => "pultec_pro_legacy_2000",
         MAAG => "maag_eq4__BACKGROUND",
@@ -110,13 +170,13 @@ fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Control>> {
     {
         return None;
     }
-    let eq = equalizer(effect);
+    let bank = host_bank(effect);
     let mut expected = vec![("Peak Reduct", Knob), ("Gain", Knob)];
-    if let Some(eq) = eq {
+    if let Some(bank) = bank {
         expected.clear();
-        for (i, label) in eq.labels.iter().enumerate() {
-            let steps = eq.steps.get(i)?;
-            let ordinal = *eq.ordinals.get(i)?;
+        for (i, label) in bank.labels.iter().enumerate() {
+            let steps = bank.steps.get(i)?;
+            let ordinal = *bank.ordinals.get(i)?;
             let actual = spec.step_labels(ordinal).unwrap_or_default();
             // The six Maag gain selectors encode their detents in the sprite alone.
             if !(effect == MAAG && (1..=6).contains(&ordinal) && actual.is_empty()) {
@@ -132,7 +192,19 @@ fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Control>> {
                     return None;
                 }
             }
-            expected.push((label.as_str(), if steps.len() == 2 { Switch } else { Knob }));
+            let kind = match (effect, ordinal) {
+                (AMPEG, 4) => Menu,
+                (AMPEG, 5) => Zone,
+                _ if steps.len() == 2 => Switch,
+                _ => Knob,
+            };
+            let name = if effect == AMPEG {
+                ["Input", "PwrSk", "RecChain", "InpType", "Ch2UlHi", "Ch2UlLo", "Ch2Vol", "Ch2Tr", "Ch2Bass", "Bypass"]
+                    [i]
+            } else {
+                label.as_str()
+            };
+            expected.push((name, kind));
         }
     } else if matches!(effect, REVA | AE | SE | LN) {
         expected = vec![("Input", Knob), ("Output", Knob), ("Attack", Knob), ("Release", Knob)];
@@ -152,9 +224,15 @@ fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Control>> {
     }
     let mut controls = Vec::new();
     for (i, (name, kind)) in expected.into_iter().enumerate() {
-        let k = eq.map_or(i as u16, |eq| eq.ordinals[i]);
+        let k = bank.map_or(i as u16, |bank| bank.ordinals[i]);
         if spec.parameter(k)?.name != name {
             return None;
+        }
+        if effect == AMPEG && k == 5 {
+            let r = input_jack(spec, 0.)?;
+            input_jack(spec, 1.)?;
+            controls.push(Control { rect: r, ordinal: k, kind });
+            continue;
         }
         let mut matches = spec.elements.iter().filter(|e| {
             e.param == Some(k)
@@ -170,14 +248,15 @@ fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Control>> {
             || r.max_y() > bounds.h
             || r.w < 1.
             || r.h < 1.
-            || (kind != Zone && (e.sprite.is_none() || e.frame_count() < 2))
+            || (!matches!(kind, Zone | Menu) && (e.sprite.is_none() || e.frame_count() < 2))
             || (kind == Switch && e.frame_count() != 2)
         {
             return None;
         }
-        if let Some(eq) = eq
-            && !eq.steps[i].is_empty()
-            && (e.frame_count() as usize != eq.steps[i].len() || *eq.maxima.get(i)? != e.frame_count() - 1)
+        if let Some(bank) = bank
+            && !bank.steps[i].is_empty()
+            && (*bank.maxima.get(i)? as usize + 1 != bank.steps[i].len()
+                || (kind != Menu && e.frame_count() as usize != bank.steps[i].len()))
         {
             return None;
         }
@@ -232,12 +311,21 @@ fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Control>> {
     Some(controls)
 }
 
+fn input_jack(spec: &PluginSpec, value: f64) -> Option<Rect> {
+    let id = if value == 1. { "ckickbutton-kick" } else { "ckickbutton-kick-1" };
+    let e = spec.elements.iter().find(|e| e.id == id)?;
+    let a = e.action.as_ref()?;
+    let rect = if value == 1. { Rect::new(130., 92., 45., 32.) } else { Rect::new(126., 128., 45., 38.) };
+    (e.kind == Zone && e.rect() == rect && a.kind == ActionKind::Set && a.param == Some(5) && a.value == Some(value))
+        .then_some(rect)
+}
+
 pub struct CatalogPanel {
     panel: PluginPanel,
     assets: Assets,
     controls: Vec<Control>,
     base: Pixmap,
-    ratio_buttons: Vec<(Rect, f32)>,
+    buttons: Vec<(Rect, usize, Option<f32>)>,
     bounds: Rect,
 }
 
@@ -249,9 +337,30 @@ impl CatalogPanel {
     pub fn load(lib: &PluginSpecLibrary, effect: &str) -> Option<Self> {
         let effect = title(effect)?;
         let mut spec = lib.spec_for_effect(effect)?;
+        if effect == AMPEG {
+            amp_controls(Arc::make_mut(&mut spec))?;
+        }
         let controls = bindings(&spec, effect)?;
         let bounds = bounds(effect);
-        let mut ratio_buttons = Vec::new();
+        let mut buttons = Vec::new();
+        if effect == AMPEG {
+            for value in [0., 1.] {
+                buttons.push((input_jack(&spec, value)?, 3, Some(value as f32)));
+            }
+        } else if effect == RAW {
+            let pedal = spec.elements.iter().find(|e| e.id == "image-1-internal6")?;
+            let action = pedal.action.as_ref()?;
+            if pedal.kind != Button
+                || pedal.sprite.as_deref() != Some("raw_7859_1")
+                || pedal.frame_count() != 2
+                || pedal.rect() != Rect::new(231., 261., 80., 80.)
+                || action.kind != ActionKind::Toggle
+                || action.param != Some(4)
+            {
+                return None;
+            }
+            buttons.push((pedal.rect(), 4, None));
+        }
         if matches!(effect, REVA | AE | SE | LN) {
             let singles = if matches!(effect, SE | LN) { [0., 0.25, 0.5, 0.75] } else { [0.1, 0.2, 0.3, 0.4] };
             for e in spec.elements.iter().filter(|e| e.kind == Zone && e.param == Some(4)) {
@@ -262,17 +371,20 @@ impl CatalogPanel {
                     || action.param != Some(4)
                     || !controls[4].rect.contains(x, y)
                     || !singles.contains(&value)
-                    || ratio_buttons.iter().any(|&(_, v)| v == value)
+                    || buttons.iter().any(|&(_, _, v)| v == Some(value))
                 {
                     return None;
                 }
-                ratio_buttons.push((e.rect(), value));
+                buttons.push((e.rect(), 4, Some(value)));
             }
-            if ratio_buttons.len() != 4 {
+            if buttons.len() != 4 {
                 return None;
             }
         }
-        if !lib.availability(&spec).is_ready() {
+        // The complete amp manifest also requires unrelated toolbar artwork.
+        // Check the retained sprites against the manifest separately.
+        let available = if effect == AMPEG { lib.availability_of("", &spec) } else { lib.availability(&spec) };
+        if !available.is_ready() {
             return None;
         }
         let assets = assets(lib);
@@ -291,7 +403,9 @@ impl CatalogPanel {
         let face = Arc::make_mut(&mut spec);
         face.background = None;
         face.elements.retain(|e| {
-            matches!(e.kind, Knob | Switch | Zone | Shape)
+            (effect == AMPEG && matches!(e.kind, Image | Filmstrip | Button | Menu))
+                || (effect == RAW && e.kind == Button)
+                || matches!(e.kind, Knob | Switch | Zone | Shape)
                 || matches!(
                     e.id.as_str(),
                     "filmstrip-7-ratio-bank"
@@ -303,7 +417,7 @@ impl CatalogPanel {
                 )
         });
         for e in &face.elements {
-            if matches!(e.kind, Knob | Switch | Filmstrip) {
+            if matches!(e.kind, Knob | Switch | Filmstrip | Button | Image) {
                 let sprite = image(e.sprite.as_ref()?)?;
                 let r = e.rect();
                 if sprite.width != (2. * r.w) as u32
@@ -317,11 +431,16 @@ impl CatalogPanel {
         }
         let panel = PluginPanel::new(spec, lib, "optical");
         let mut ui = Ui::new(&assets);
-        panel.build(&mut ui, bounds, &MockParams::from_spec(&panel.spec));
+        let defaults = MockParams::from_spec(&panel.spec);
+        if matches!(effect, AMPEG | RAW) && panel.spec.elements.iter().any(|e| panel.opacity(e, &defaults) != 1.) {
+            return None;
+        }
+        panel.build(&mut ui, bounds, &defaults);
         for cmd in ui.list.items {
             if let Draw::Image { key, dst, frame, .. } = cmd
                 && !key.starts_with("runtime:")
                 && !controls.iter().any(|c| c.rect == dst)
+                && !(effect == AMPEG && panel.spec.elements.iter().any(|e| e.kind == Filmstrip && e.rect() == dst))
             {
                 blit(&mut base, assets.images.get(&key)?.as_ref(), dst, frame, scale);
             }
@@ -329,7 +448,7 @@ impl CatalogPanel {
         let mut shade = Paint::default();
         shade.set_color_rgba8(7, 14, 20, 76);
         base.fill_rect(tiny_skia::Rect::from_xywh(0., 0., bounds.w, bounds.h)?, &shade, scale, None);
-        Some(Self { panel, assets, controls, base, ratio_buttons, bounds })
+        Some(Self { panel, assets, controls, base, buttons, bounds })
     }
 
     /// Logical points. The raster uses two pixels per point.
@@ -346,13 +465,13 @@ impl CatalogPanel {
         self.controls
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.kind != Filmstrip)
+            .filter(|(_, c)| c.kind != Filmstrip && !(c.kind == Zone && self.panel.spec.effect_name == AMPEG))
             .map(|(i, c)| (c.rect, i, None))
-            .chain(self.ratio_buttons.iter().map(|&(r, v)| (r, 4, Some(v))))
+            .chain(self.buttons.iter().copied())
     }
 
     /// Returns host index and either a normalized step or -1 for host handling.
-    /// Only Comp/Limit receives its current state here. Hosts toggle EQ switches
+    /// Only Comp/Limit receives its current state here. Hosts toggle other switches
     /// using the current value at the returned index.
     pub fn hit(&self, x: f32, y: f32, limit: bool) -> Option<(i32, f32)> {
         let (_, i, step) = self.regions().find(|(r, _, _)| r.contains(x, y))?;
@@ -375,14 +494,31 @@ impl CatalogPanel {
         let mut ui = Ui::new(&self.assets);
         self.panel.build(&mut ui, self.bounds, &params);
         let scale = Transform::from_scale(2., 2.);
+        let amp = self.panel.spec.effect_name == AMPEG;
         for cmd in ui.list.items {
             let Draw::Image { key, dst, frame, .. } = cmd else { continue };
             // The Gray/Silver screw consists of runtime shapes inside a drag zone.
             let (x, y) = dst.center();
-            if self.controls.iter().any(|c| c.rect == dst || (c.kind == Zone && c.rect.contains(x, y)))
+            if (self.controls.iter().any(|c| c.rect == dst || (c.kind == Zone && c.rect.contains(x, y)))
+                || (amp && self.panel.spec.elements.iter().any(|e| e.kind == Filmstrip && e.rect() == dst)))
                 && let Some(img) = self.assets.images.get(&key)
             {
                 blit(&mut out, &img, dst, frame, scale);
+            }
+        }
+        if amp {
+            let labels = self.panel.spec.step_labels(4).unwrap();
+            let chain = &labels[crate::params::step_index(params.value(4).unwrap(), labels.len())];
+            let input = params.value(2).unwrap() * 100.;
+            let soak = params.value(3).unwrap() * 100.;
+            let layer = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="940" height="458" font-family="sans-serif" font-size="12" fill="#70d0ff">
+                <text x="620" y="354">{chain}</text>
+                <g text-anchor="middle" font-size="9" fill="#ebebeb">
+                <text x="480" y="395">{input:.0}%</text><text x="553" y="395">{soak:.0}%</text></g></svg>"##
+            );
+            if let Ok(tree) = resvg::usvg::Tree::from_str(&layer, &crate::artwork::fonts()) {
+                resvg::render(&tree, scale, &mut out.as_mut());
             }
         }
         for (i, control) in self.controls.iter().enumerate() {
@@ -392,14 +528,26 @@ impl CatalogPanel {
             paint.set_color(if active == i as i32 { Color::WHITE } else { Color::from_rgba8(255, 202, 120, 255) });
             // The sprite bounds include shadows and sometimes the printed
             // scale. Keep focus outlines inside the surrounding labels.
-            let path = if control.kind == Switch && matches!(self.panel.spec.effect_name.as_str(), MAAG | HELIOS) {
+            let path = if amp && control.kind == Zone {
+                continue;
+            } else if amp && control.ordinal == 0 {
+                tiny_skia::Rect::from_xywh(r.x + 7., r.y + 11., r.w - 14., r.h - 14.).map(PathBuilder::from_rect)
+            } else if amp && matches!(control.ordinal, 2 | 3) {
+                PathBuilder::from_circle(x - 1., y + 2., 21.)
+            } else if self.panel.spec.effect_name == RAW && control.kind == Knob {
+                if i == 3 { PathBuilder::from_circle(x, y, 20.) } else { PathBuilder::from_circle(x - 3., y - 8., 31.) }
+            } else if control.kind == Menu {
+                tiny_skia::Rect::from_xywh(r.x - 3., r.y - 2., r.w + 6., r.h + 4.).map(PathBuilder::from_rect)
+            } else if control.kind == Switch
+                && matches!(self.panel.spec.effect_name.as_str(), MAAG | HELIOS | AMPEG | RAW)
+            {
                 let b = r.inset(3., 3., 3., 3.);
                 tiny_skia::Rect::from_xywh(b.x, b.y, b.w, b.h).map(PathBuilder::from_rect)
             } else if control.kind == Filmstrip {
                 let b = r.inset(9., 9., 9., 9.);
                 tiny_skia::Rect::from_xywh(b.x, b.y, b.w, b.h).map(PathBuilder::from_rect)
             } else {
-                let radius = if !self.ratio_buttons.is_empty() && i < 2 {
+                let radius = if matches!(self.panel.spec.effect_name.as_str(), REVA | AE | SE | LN) && i < 2 {
                     0.44
                 } else if r.w < 40. {
                     0.46
@@ -410,6 +558,16 @@ impl CatalogPanel {
             };
             if let Some(path) = path {
                 out.stroke_path(&path, &paint, &Stroke { width: 2., ..Default::default() }, scale, None);
+            }
+        }
+        for &(r, i, _) in &self.buttons {
+            if amp || self.panel.spec.effect_name == RAW {
+                let mut paint = Paint::default();
+                paint.set_color(if active == i as i32 { Color::WHITE } else { Color::from_rgba8(255, 202, 120, 255) });
+                let (x, y, radius) = if amp { (r.x + 22., r.y + 12., 13.) } else { (r.x + 29., r.y + 30., 26.) };
+                if let Some(path) = PathBuilder::from_circle(x, y, radius) {
+                    out.stroke_path(&path, &paint, &Stroke { width: 2., ..Default::default() }, scale, None);
+                }
             }
         }
         ImageData { width: out.width(), height: out.height(), rgba: out.take() }
@@ -440,7 +598,7 @@ impl CatalogPanel {
         }
         self.regions()
             .map(|(r, i, step)| {
-                let step = if self.controls[i].kind == Switch {
+                let step = if self.controls[i].kind == Switch && step.is_none() {
                     Some(u8::from(!values.get(i).is_some_and(|v| *v >= 0.5)) as f32)
                 } else {
                     step
@@ -468,7 +626,7 @@ mod tests {
             assert_eq!(title(stereo), Some(name));
             assert_eq!(title(name), None);
             assert_eq!(title(&format!("{stereo}st")), None);
-            assert!(equalizer(name).is_some());
+            assert!(host_bank(name).is_some());
         }
         let mut spec = json!({"schema":2, "effectName":EQP, "namePattern":"EQP", "background":"pultec_eqp_1a_legacy_1400",
             "size":{"w":950,"h":264}, "parameters":[], "elements":[]});
@@ -494,11 +652,11 @@ mod tests {
         let cache = assets(&lib);
         for key in ["eqp", "eqpst", "maag", "maagst", "helios", "heliosst", "pultecpro", "pultecprost"] {
             let panel = CatalogPanel::load(&lib, key).expect(key);
-            let eq = equalizer(title(key).unwrap()).unwrap();
+            let bank = host_bank(title(key).unwrap()).unwrap();
             let (w, h) = panel.size();
             let area = Rect::new(31., 13., w as f32 / 2., h as f32 / 2.);
             let mut ui = Ui::new(&cache);
-            let n = eq.labels.len();
+            let n = bank.labels.len();
             assert_eq!(panel.control_count(), n);
             let regions = panel.build_with_steps(&mut ui, area, &vec![0.; n], -1);
             let high = panel.build_with_steps(&mut ui, area, &vec![1.; n], -1);
@@ -513,36 +671,114 @@ mod tests {
                         "{key} {i}"
                     );
                 }
-                let binary = eq.maxima[i] == 1;
+                let binary = bank.maxima[i] == 1;
                 assert_eq!(step, binary.then_some(1.));
                 assert_eq!(high[i].2, binary.then_some(0.));
                 if key.ends_with("st") {
                     continue;
                 }
-                let mut frames = std::collections::HashSet::new();
-                let last = eq.steps[i].len().max(2) - 1;
-                for step in 0..=last {
-                    let mut values = vec![0.; n];
-                    values[i] = step as f32 / last as f32;
-                    let image = panel.render(&values, -1);
-                    assert_eq!((image.width, image.height), (w * 2, h * 2));
-                    let mut hash = DefaultHasher::new();
-                    let rect = panel.controls[i].rect;
-                    for row in (rect.y * 2.) as usize..(rect.max_y() * 2.) as usize {
-                        let p = (row * image.width as usize + (2. * rect.x) as usize) * 4;
-                        image.rgba[p..p + (8. * rect.w) as usize].hash(&mut hash);
-                    }
-                    frames.insert(hash.finish());
-                }
-                assert_eq!(frames.len(), last + 1, "{key} {}", eq.labels[i]);
+                assert_frames(&panel, key, i);
             }
             for e in &panel.panel.spec.elements {
-                if e.param.is_some_and(|k| !eq.ordinals.contains(&k)) {
+                if e.param.is_some_and(|k| !bank.ordinals.contains(&k)) {
                     let (x, y) = e.rect().center();
                     assert_eq!(panel.hit(x, y, false), None, "{key} {}", e.id);
                 }
             }
         }
+    }
+
+    fn assert_frames(panel: &CatalogPanel, key: &str, i: usize) {
+        let bank = host_bank(title(key).unwrap()).unwrap();
+        let n = bank.labels.len();
+        let (w, h) = panel.size();
+        let mut frames = std::collections::HashSet::new();
+        let last = bank.steps[i].len().max(2) - 1;
+        for step in 0..=last {
+            let mut values = vec![0.; n];
+            values[i] = step as f32 / last as f32;
+            let image = panel.render(&values, -1);
+            assert_eq!((image.width, image.height), (w * 2, h * 2));
+            let mut hash = DefaultHasher::new();
+            let rect = if key == "ampeg" && i == 3 { Rect::new(122., 105., 25., 25.) } else { panel.controls[i].rect };
+            for row in (rect.y * 2.) as usize..(rect.max_y() * 2.) as usize {
+                let p = (row * image.width as usize + (2. * rect.x) as usize) * 4;
+                image.rgba[p..p + (8. * rect.w) as usize].hash(&mut hash);
+            }
+            frames.insert(hash.finish());
+        }
+        assert_eq!(frames.len(), last + 1, "{key} {}", bank.labels[i]);
+    }
+
+    #[test]
+    fn pedal_and_amp_require_exact_keys() {
+        for (key, name) in [("raw", RAW), ("ampeg", AMPEG)] {
+            assert_eq!(title(key), Some(name));
+            assert_eq!(title(&format!("{key}st")), Some(name));
+            assert_eq!(title(&format!("{key}mono")), None);
+            assert_eq!(title(name), None);
+        }
+        assert_eq!(host_bank(RAW).unwrap().ordinals, [0, 1, 2, 3, 4]);
+        assert_eq!(host_bank(AMPEG).unwrap().ordinals, [2, 3, 4, 5, 6, 7, 8, 9, 10, 0]);
+    }
+
+    #[test]
+    #[ignore = "requires local Raw and Ampeg specs and generated artwork"]
+    fn installed_pedal_and_amp_expose_only_host_controls() {
+        let lib = PluginSpecLibrary::locate().unwrap();
+        let cache = assets(&lib);
+        for key in ["raw", "ampeg"] {
+            let panel = CatalogPanel::load(&lib, key).expect(key);
+            let bank = host_bank(title(key).unwrap()).unwrap();
+            let n = bank.labels.len();
+            assert_eq!(panel.control_count(), n);
+            let (w, h) = panel.size();
+            let mut ui = Ui::new(&cache);
+            let area = Rect::new(13., 31., w as f32 / 2., h as f32 / 2.);
+            for v in [0., 1.] {
+                let hits = panel.build_with_steps(&mut ui, area, &vec![v; n], -1);
+                assert!(ui.hits.is_empty());
+                assert_eq!(hits.len(), n + 1);
+                for (r, i, target) in hits {
+                    let (x, y) = r.center();
+                    let x = (x - area.x) * 2.;
+                    let y = (y - area.y) * 2.;
+                    let jack = key == "ampeg" && i == 3;
+                    let step = if jack { Some(if y < 128. { 1. } else { 0. }) } else { None };
+                    assert_eq!(panel.hit(x, y, false), Some((i as i32, step.unwrap_or(-1.))));
+                    assert_eq!(target, step.or_else(|| (bank.maxima[i] == 1).then_some(1. - v)));
+                }
+            }
+            for (i, c) in panel.controls.iter().enumerate() {
+                assert_eq!(c.ordinal, bank.ordinals[i]);
+                assert_frames(&panel, key, i);
+            }
+            if key == "ampeg" {
+                assert_eq!(panel.hit(156., 108., false), Some((3, 1.)));
+                assert_eq!(panel.hit(150., 148., false), Some((3, 0.)));
+                assert_eq!(panel.hit(790., 130., false), Some((9, -1.)));
+                for (x, y) in [(12., 12.), (310., 134.), (615., 372.), (644., 372.), (280., 364.)] {
+                    assert_eq!(panel.hit(x, y, false), None);
+                }
+            } else {
+                assert_eq!(panel.hit(260., 290., false), Some((4, -1.)));
+                assert_eq!(panel.hit(480., 410., false), Some((4, -1.)));
+                assert_eq!(panel.hit(260., 216., false), None);
+            }
+        }
+        let mut spec = (*lib.spec_for_effect(AMPEG).unwrap()).clone();
+        spec.elements
+            .iter_mut()
+            .find(|e| e.id == "bypass-switch")
+            .unwrap()
+            .frame_source
+            .as_mut()
+            .unwrap()
+            .table
+            .as_mut()
+            .unwrap()[0]
+            .frame = Some(0);
+        assert!(amp_controls(&mut spec).is_none());
     }
 
     #[test]

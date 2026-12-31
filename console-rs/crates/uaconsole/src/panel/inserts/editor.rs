@@ -445,6 +445,14 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires locally imported Raw artwork"]
+    fn installed_pedal_uses_the_same_power_control_at_both_switches() {
+        for key in ["raw", "rawst"] {
+            check_installed_controls(bank::<5>(key), Some((520, 440)));
+        }
+    }
+
+    #[test]
     #[ignore = "requires locally imported EQ artwork"]
     fn installed_eq_controls_follow_the_selected_slot() {
         for (fx, size) in [
@@ -504,7 +512,7 @@ mod tests {
             }
             keyboard.key(&ui.hits, NamedKey::Tab, false);
             assert_eq!(keyboard.key(&ui.hits, NamedKey::Enter, false)[0].id(), &ui.hits.last().unwrap().id);
-            if effect.count() == 5 {
+            if matches!(key, "reva" | "revast" | "ae" | "aest" | "1176se" | "1176sest") {
                 let last = effect.maximum(4);
                 let se = last == 4;
                 assert_eq!(regions.len(), if se { 9 } else { 8 });
@@ -520,9 +528,11 @@ mod tests {
                     assert_eq!(edit, (step != fx.positions[4]).then_some((4, step)));
                 }
             } else {
-                assert_eq!(regions.len(), effect.count());
+                assert_eq!(regions.len(), effect.count() + usize::from(matches!(key, "raw" | "rawst")));
             }
             for (index, hit) in regions.iter().enumerate() {
+                // Raw's momentary footswitch and its power toggle share one parameter.
+                let index = if matches!(key, "raw" | "rawst") && index == 5 { 4 } else { index };
                 assert_eq!(hit.id.strip, editor.target);
                 let (x, y) = hit.rect.center();
                 assert!(area.contains(x, y));
@@ -583,7 +593,7 @@ mod tests {
             bank::<3>("eqp"), bank::<3>("la2"), bank::<3>("la2st"),
             bank::<4>("gray"), bank::<4>("grayst"), bank::<4>("silver"), bank::<4>("silverst"),
             bank::<5>("1176se"), bank::<5>("reva"), bank::<5>("revast"), bank::<5>("ae"), bank::<5>("aest"),
-            bank::<6>("helios"), bank::<7>("pultecpro"), bank::<8>("maag"),
+            bank::<5>("raw"), bank::<6>("helios"), bank::<7>("pultecpro"), bank::<8>("maag"),
             bank::<16>("subsynth"), bank::<22>("moogxl"),
         ] {
             let effect = fx.effect;

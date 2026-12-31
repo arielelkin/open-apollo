@@ -1223,7 +1223,19 @@ struct ua_plugin_private {
  * and Helios Type 69 Legacy under the same width checks. Pultec-Pro
  * advances by three from 42. EQP edits use 17 coefficients and MEQ
  * edits use 20. Helios updates both banks on every edit
- * and advances by six from 24. */
+ * and advances by six from 24.
+ * mkii_realverbst=1 and mkii_cs1st=1 admit paired RealVerb-Pro and
+ * CS-1 with a 200-sample record delay. The live owner must wait for
+ * both returns to go quiet before releasing either lane.
+ * mkii_rawst=1, mkii_subsynthst=1 and mkii_ua610bst=1 add paired
+ * Raw, bx_subsynth and UA 610-B. Each stereo recipe pins the carrier
+ * and delay independently of the mono variant.
+ * mkii_moogst=1, mkii_moogsest=1 and mkii_moogxlst=1 support two-channel
+ * Moog Multimode Filter, SE and XL routing. The standard and SE profiles
+ * share a render ID. The exact initializer selects the required delay.
+ * mkii_ampegst=1 adds stereo Ampeg SVTVR Classic. Both carrier rows
+ * must be stereo at CREATE. The final pre-START page changes the
+ * effect width to stereo. START still requires fresh readback. */
 #define UA_PLUGIN_CREATE_F_STAGE	(1u << 2)
 /* START/STAGE chain: Mic carrier followed by one to four licensed effects. */
 #define UA_PLUGIN_CREATE_F_CHAIN	(1u << 3)

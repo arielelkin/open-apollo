@@ -80,15 +80,20 @@ class Rehearsal(TwinMonoInsert):
             self.composer = partial(self.composer, compact_startup=True)
 
     def _staged_observations(self, chain):
-        from native_chain_composer import _shadow
-
-        if (self.render_id != 2248 or not self.virtual_inputs or not self.record
-                or chain.record_tap_plan(False).observations != ((1, 4, (0,)), (6, 4, (4,)))):
+        if self.render_id != 2248 or not self.virtual_inputs or not self.record:
             raise ValueError("unexpected staged rehearsal")
-        # Mapper observations skip these three scalar setter destinations.
-        # Verify their initial values from the complete composed startup.
-        shadow = _shadow(chain.arguments["commands"])
-        return ((13, 0, tuple(shadow[13, i] for i in range(3))),)
+        return ampeg_observations(chain)
+
+
+def ampeg_observations(chain):
+    from native_chain_composer import _shadow
+
+    if chain.record_tap_plan(False).observations != ((1, 4, (0,)), (6, 4, (4,))):
+        raise ValueError("unexpected Ampeg taps")
+    # Mapper observations skip these three scalar setter destinations.
+    # Verify their initial values from the complete composed startup.
+    shadow = _shadow(chain.arguments["commands"])
+    return ((13, 0, tuple(shadow[13, i] for i in range(3))),)
 
 
 def checked_entry(manifest, key, spec):

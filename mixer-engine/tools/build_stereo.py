@@ -44,12 +44,14 @@ class Rehearsal(_VerifiedInsert):
             raise ValueError("unexpected delay or tap")
         chain, args, order = super()._compose(sources, channels, delay, False)
         taps = chain.record_tap_plan(False).observations
-        if (chain.render_ids != (self.effect_id,) or args["dsp"] != 1 or chain.needs_staging
+        if (chain.render_ids != (self.effect_id,) or args["dsp"] != 1
+                or chain.needs_staging != (self.effect_id == 2248)
                 or taps[0] != (*MON_TAP, (0,)) or taps[1][:2] != (6, 4)
                 or not taps[1][2][0] & RECORD_TAP):
             raise ValueError("expected one wet effect on DSP 1")
         strip = (0, 7, (v.carrier.INPUT_CARRIER,))
-        observations = tuple(dict.fromkeys((*chain.observations, *taps, strip)))
+        extra = v.ampeg_observations(chain) if chain.needs_staging else ()
+        observations = tuple(dict.fromkeys((*chain.observations, *extra, *taps, strip)))
         args["stage"] = True
         return replace(chain, observations=observations), args, order
 

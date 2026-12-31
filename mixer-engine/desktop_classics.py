@@ -145,14 +145,32 @@ _AMPEG_PAGES = (
     (1008, "285f92578d3f561da740305fc9d41869ca4e8543ac15dea43622307c86fd68c9"),
     (557, "4dcc3eeb0f4dbd9db0989686202097ef927ffa0fcee952e51cd6acacf0676c9c"),
 )
+# Stereo CREATE sets both carrier heads to 2/2. The effect head stays
+# at 1/1 until the final page sets both widths and reasserts the wet tap.
+_AMPEG_STEREO_PAGES = (
+    (994, "04614d07f6eb14f21d63257630bd8e4f672653ebec838198b9c852944e7c18f9"),
+    _AMPEG_PAGES[1],
+    (562, "539a90f9470beff35ccc93813aee7d617f8bffdc193a33fa69a75ee58767bafc"),
+)
 
 
-def check_ampeg_page(index, words):
-    if index not in range(len(_AMPEG_PAGES)):
+def check_ampeg_page(index, words, *, stereo=False):
+    pages = _AMPEG_STEREO_PAGES if stereo else _AMPEG_PAGES
+    if index not in range(len(pages)):
         raise ValueError("unexpected Ampeg initializer")
-    count, pin = _AMPEG_PAGES[index]
+    count, pin = pages[index]
     if len(words) != count or hashlib.sha256(struct.pack(f"<{count}I", *words)).hexdigest() != pin:
         raise ValueError("Ampeg initializer differs")
+
+
+def check_ampeg_startup(calls, *, stereo):
+    if ([call[0] for call in calls[:3]] != ["create", "write", "write"]
+            or [call for call in calls[3:] if call[0] != "read"] != [["start"]]):
+        raise ValueError("unexpected staged startup")
+    for index, words in enumerate((calls[0][1]["commands"], calls[1][1], calls[2][1])):
+        check_ampeg_page(index, words, stereo=stereo)
+    if stereo and ["read", 1, 16, [200]] not in calls[3:calls.index(["start"])]:
+        raise ValueError("unexpected stereo Ampeg delay")
 
 
 def startup(key, data):
@@ -163,11 +181,7 @@ def startup(key, data):
     if calls[0][1]["render_id"] != profile.render_id:
         raise ValueError("wrong board family")
     if key == "ampeg":
-        if ([call[0] for call in calls[:3]] != ["create", "write", "write"]
-                or [call for call in calls[3:] if call[0] != "read"] != [["start"]]):
-            raise ValueError("unexpected staged startup")
-        for index, words in enumerate((calls[0][1]["commands"], calls[1][1], calls[2][1])):
-            check_ampeg_page(index, words)
+        check_ampeg_startup(calls, stereo=False)
     return calls
 
 

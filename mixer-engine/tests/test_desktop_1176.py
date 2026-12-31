@@ -154,13 +154,19 @@ def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False, pair=None):
     assert host.start()
     if key == "ampeg" and len(host._calls[0][1]["commands"]) == 994:
         assert (host.uploads, host.fills, host.tx, host.writes) == (1, 16, 181, 80)
+    if key == "ampegst" and len(host._calls[0][1]["commands"]) == 994:
+        assert (host.uploads, host.fills, host.tx, host.writes) == (1, 16, 183, 81)
     assert rig.driver.create.call_args.kwargs["render_id"] == profile.render_id
     assert host.uploads == len(bundle.modules)
     if pair is not None:
         modules, rows, scratch = host.pool_request(bundle.modules)
         counts = {"eqpst": 7, "la2ast": 3, "1176sest": 7, "revast": 11, "aest": 11,
                   "lnst": 3, "inflatorst": 1, "envolutionst": 1, "neve88legst": 8,
-                  "neve88st": 14, "maagst": 1, "pultecprost": 7, "heliosst": 7}
+                  "neve88st": 14, "maagst": 1, "pultecprost": 7, "heliosst": 7,
+                  "realverbst": 10, "cs1st": 15,
+                  "rawst": 2, "subsynthst": 1, "ua610bst": 10,
+                  "moogst": 11, "moogsest": 7, "moogxlst": 10,
+                  "ampegst": 1}
         assert len(modules) == counts.get(key, 10)
         assert len(rows) == host.fills and len(scratch) == 3
         assert rig.driver.create.call_args.kwargs["input_pair"] == [24 + 2 * pair, 25 + 2 * pair]

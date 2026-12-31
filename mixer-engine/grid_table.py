@@ -11,8 +11,12 @@ from classic_table import Edit, _encode, _observe, _startup_hash, stereo_pair
 # Keep stereo routes, starts and banks separate even when the coefficient
 # cells are identical. Pultec-Pro also has a shorter stereo EQP block.
 STEREO = {
+    "ampegst": "ampeg",
     "inflatorst": "inflator", "envolutionst": "envolution", "maagst": "maag",
     "pultecprost": "pultecpro", "heliosst": "helios",
+    "realverbst": "realverb", "cs1st": "cs1",
+    "rawst": "raw", "subsynthst": "subsynth", "ua610bst": "ua610b",
+    "moogst": "moog", "moogsest": "moogse", "moogxlst": "moogxl",
 }
 
 
@@ -76,7 +80,7 @@ def _xl(indices, *offsets):
 
 
 # The XL range switches emit two identical copies of the rate pair.
-# Boost also republishes the current volume, mix and mono output settings.
+# Boost republishes the volume, mix and balance, leaving Output Sum (word 83) alone.
 _XL_OUTPUT = _scalars(6, 80, 81, 82, 84)
 _XL_DRIVE = _scalars(6, 61, 62)
 _XL_ENV = _scalars(6, 529, 530)
@@ -236,6 +240,9 @@ _PULTEC_STEREO = Layout(2076, 42, ((10, 7, 4), *_runs(13, 7, 28), *_runs(13, 31,
 def layout_for(key):
     if key == "pultecprost":
         return _PULTEC_STEREO
+    if key in ("moogst", "moogsest"):
+        # The Stereo setter runs during CREATE and consumes sequence tags.
+        return LAYOUTS[STEREO[key]]._replace(first=25)
     return LAYOUTS.get(STEREO.get(key, key))
 
 

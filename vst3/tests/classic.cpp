@@ -80,9 +80,7 @@ int main(int argc, char** argv) {
     const auto& factory = module->getFactory();
     const VST3::UID effect(0x7DF193AA, 0xD8694D4B, 0x80DFBC46, 0x27175500 | classCode);
     const VST3::UID controllerClass(0xAB3D4CAE, 0x6E834738, 0xB71C04A0, 0xB0F42200 | classCode);
-    constexpr bool eqpst = std::string_view(OA_KEY) == "eqpst";
-    constexpr bool dynamics = classCode >= 42 && classCode <= 51;
-    constexpr bool paired = eqpst || (classCode >= 42 && classCode <= 56);
+    constexpr bool paired = classCode == 12 || (classCode >= 42 && classCode <= 64) || classCode == 128;
     constexpr bool stereo = paired || std::string_view(OA_KEY) == "bx20st";
     static_assert(compiledTitle.stereoInsert() == paired);
     static_assert(compiledTitle.stereo == stereo);
@@ -95,36 +93,59 @@ int main(int argc, char** argv) {
         check(found != info.end());
         check(found->name() == OA_NAME);
         check(found->subCategoriesString() == effectCategory);
-        if (std::string_view(OA_KEY) == "ampeg") {
-            check(found->name() == "Open Apollo Ampeg SVTVR Classic");
-            check(found->subCategoriesString() == "Fx|Distortion|Mono");
-            check(!stereo && knobCount == 10 && compiledTitle.wireCount() == 10);
+        if (std::string_view(OA_KEY) == "ampeg" || std::string_view(OA_KEY) == "ampegst") {
+            check(found->name() == (stereo ? "Open Apollo Ampeg SVTVR Classic Stereo" : "Open Apollo Ampeg SVTVR Classic"));
+            check(found->subCategoriesString() == (stereo ? "Fx|Distortion|Stereo" : "Fx|Distortion|Mono"));
+            check(knobCount == 10 && compiledTitle.wireCount() == 10);
             check(std::u16string_view(knobs[knobCount - 1].label) == u"Amp Bypass");
             check(strides == Positions{500, 500, 1, 1, 1, 1, 500, 1000, 1000, 1});
             check(initialPositions == Positions{5000, 9500, 0, 0, 0, 1, 5000, 5000, 5000, 0});
         }
+        // Independently pin the browser name and category, including all
+        // paired processors. Session identity uses the numeric class code.
+        struct Listing {
+            unsigned code;
+            const char* name;
+            const char* category;
+        };
+        constexpr Listing expected[] = {
+            {10, "Pultec EQP-1A Legacy", "EQ"},
+            {11, "AKG BX 20", "Reverb"},
+            {12, "Pultec EQP-1A Legacy", "EQ"},
+            {15, "Neve 88RS Legacy", "EQ"},
+            {16, "Neve 88RS", "EQ"},
+            {42, "Teletronix LA-2A Gray", "Dynamics"},
+            {43, "Teletronix LA-2A Silver", "Dynamics"},
+            {44, "Teletronix LA-2", "Dynamics"},
+            {45, "Teletronix LA-2A Legacy", "Dynamics"},
+            {46, "1176SE Legacy", "Dynamics"},
+            {47, "1176 Rev A", "Dynamics"},
+            {48, "1176AE", "Dynamics"},
+            {49, "1176LN Legacy", "Dynamics"},
+            {50, "Oxford Inflator", "Dynamics"},
+            {51, "Oxford Envolution", "Dynamics"},
+            {52, "Neve 88RS Legacy", "EQ"},
+            {53, "Neve 88RS", "EQ"},
+            {54, "Maag EQ4", "EQ"},
+            {55, "Pultec-Pro Legacy", "EQ"},
+            {56, "Helios Type 69 Legacy", "EQ"},
+            {57, "RealVerb-Pro", "Reverb"},
+            {58, "CS-1", "Delay"},
+            {59, "Raw", "Distortion"},
+            {60, "bx_subsynth", "Filter"},
+            {61, "610-B", "EQ"},
+            {62, "Moog Multimode Filter", "Filter"},
+            {63, "Moog Multimode Filter SE", "Filter"},
+            {64, "Moog Multimode Filter XL", "Filter"},
+            {128, "Ampeg SVTVR Classic", "Distortion"},
+        };
+        auto listing = std::find_if(std::begin(expected), std::end(expected),
+                                    [](const Listing& item) { return item.code == classCode; });
         if (stereo || std::string_view(OA_KEY) == "eqp" || legacy || neve) {
-            check(found->name() == (classCode == 52 ? "Open Apollo Neve 88RS Legacy Stereo" :
-                                    classCode == 53 ? "Open Apollo Neve 88RS Stereo" :
-                                    classCode == 54 ? "Open Apollo Maag EQ4 Stereo" :
-                                    classCode == 55 ? "Open Apollo Pultec-Pro Legacy Stereo" :
-                                    classCode == 56 ? "Open Apollo Helios Type 69 Legacy Stereo" :
-                                    legacy ? "Open Apollo Neve 88RS Legacy" :
-                                    neve ? "Open Apollo Neve 88RS" :
-                                    classCode == 42 ? "Open Apollo Teletronix LA-2A Gray Stereo" :
-                                    classCode == 43 ? "Open Apollo Teletronix LA-2A Silver Stereo" :
-                                    classCode == 44 ? "Open Apollo Teletronix LA-2 Stereo" :
-                                    classCode == 45 ? "Open Apollo Teletronix LA-2A Legacy Stereo" :
-                                    classCode == 46 ? "Open Apollo 1176SE Legacy Stereo" :
-                                    classCode == 47 ? "Open Apollo 1176 Rev A Stereo" :
-                                    classCode == 48 ? "Open Apollo 1176AE Stereo" :
-                                    classCode == 49 ? "Open Apollo 1176LN Legacy Stereo" :
-                                    classCode == 50 ? "Open Apollo Oxford Inflator Stereo" :
-                                    classCode == 51 ? "Open Apollo Oxford Envolution Stereo" :
-                                    eqpst ? "Open Apollo Pultec EQP-1A Legacy Stereo" :
-                                    stereo ? "Open Apollo AKG BX 20 Stereo" : "Open Apollo Pultec EQP-1A Legacy"));
-            check(found->subCategoriesString() == (dynamics ? "Fx|Dynamics|Stereo" :
-                                                    paired ? "Fx|EQ|Stereo" : stereo ? "Fx|Reverb|Stereo" : "Fx|EQ|Mono"));
+            check(listing != std::end(expected));
+            check(found->name() == std::string("Open Apollo ") + listing->name + (stereo ? " Stereo" : ""));
+            check(found->subCategoriesString() == std::string("Fx|") + listing->category +
+                                                (stereo ? "|Stereo" : "|Mono"));
         }
     }
     auto component = factory.createInstance<IComponent>(effect);
@@ -142,9 +163,13 @@ int main(int argc, char** argv) {
         ViewRect size;
         check(view->getSize(&size) == kResultOk && size.getWidth() == 820);
         const auto height = size.getHeight();
-        const auto pro = std::string_view(OA_KEY) == "pultecpro" || std::string_view(OA_KEY) == "pultecprost";
+        const std::string_view key{OA_KEY};
+        const bool pro = key == "pultecpro" || key == "pultecprost";
+        const bool pedal = key == "raw" || key == "rawst";
+        const bool rack = key == "ampeg" || key == "ampegst";
         check(height == 346 || (legacy && height == 545 + 66) || (neve && height == 700 + 66)
-              || (pro && height == 392 + 52 + 66));
+              || (pro && height == 392 + 52 + 66) || (pedal && height == 694 + 52 + 66)
+              || (rack && height == 400 + 52 + 66));
         FUnknownPtr<IPlugViewContentScaleSupport> scale(view);
         check(scale && scale->setContentScaleFactor(1.25f) == kResultTrue);
         check(view->getSize(&size) == kResultOk && size.getWidth() == 1025 &&
@@ -238,7 +263,10 @@ int main(int argc, char** argv) {
     check(initial.getSize() == 4 + 8 * (4 + knobCount));
     FUnknownPtr<IAudioProcessor> processor(component);
     check(processor && processor->getLatencySamples() == delay);
-    check(processor->getTailSamples() == ((reverb || classCode == 28 || classCode == 37) ? kInfiniteTail : delay));
+    constexpr auto name = std::string_view(OA_KEY);
+    constexpr bool tail = reverb || name == "cs1" || name == "cs1st" ||
+                          name == "realverb" || name == "realverbst";
+    check(processor->getTailSamples() == (tail ? kInfiniteTail : delay));
     SpeakerArrangement layout = stereo ? SpeakerArr::kStereo : SpeakerArr::kMono;
     SpeakerArrangement wrongLayout = stereo ? SpeakerArr::kMono : SpeakerArr::kStereo;
     check(processor->setBusArrangements(&layout, 1, &layout, 1) == kResultTrue);

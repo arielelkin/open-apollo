@@ -51,6 +51,15 @@ PAIRED = MappingProxyType({
     "maagst": PairedProfile(54, 2153, "grid_stereo.py", 1, "grid_table.py"),
     "pultecprost": PairedProfile(55, 2076, "grid_stereo.py", 7, "grid_table.py"),
     "heliosst": PairedProfile(56, 2077, "grid_stereo.py", 7, "grid_table.py"),
+    "realverbst": PairedProfile(57, 2066, "grid_stereo.py", 10, "grid_table.py"),
+    "cs1st": PairedProfile(58, 2064, "grid_stereo.py", 15, "grid_table.py"),
+    "rawst": PairedProfile(59, 2169, "grid_stereo.py", 2, "grid_table.py"),
+    "subsynthst": PairedProfile(60, 2226, "grid_stereo.py", 1, "grid_table.py"),
+    "ua610bst": PairedProfile(61, 2122, "grid_stereo.py", 10, "grid_table.py"),
+    "moogst": PairedProfile(62, 2091, "grid_stereo.py", 11, "grid_table.py"),
+    "moogsest": PairedProfile(63, 2091, "grid_stereo.py", 7, "grid_table.py"),
+    "moogxlst": PairedProfile(64, 2222, "grid_stereo.py", 10, "grid_table.py"),
+    "ampegst": PairedProfile(128, 2248, "grid_stereo.py", 1, "grid_table.py"),
 })
 PAIRED_CODES = MappingProxyType({profile.code: key for key, profile in PAIRED.items()})
 

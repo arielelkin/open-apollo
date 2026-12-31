@@ -152,6 +152,15 @@ MODULE_INFO(mkii_envolutionst, "1");
 MODULE_INFO(mkii_maagst, "1");
 MODULE_INFO(mkii_pultecprost, "1");
 MODULE_INFO(mkii_heliosst, "1");
+MODULE_INFO(mkii_realverbst, "1");
+MODULE_INFO(mkii_cs1st, "1");
+MODULE_INFO(mkii_rawst, "1");
+MODULE_INFO(mkii_subsynthst, "1");
+MODULE_INFO(mkii_ua610bst, "1");
+MODULE_INFO(mkii_moogst, "1");
+MODULE_INFO(mkii_moogsest, "1");
+MODULE_INFO(mkii_moogxlst, "1");
+MODULE_INFO(mkii_ampegst, "1");
 MODULE_INFO(mkii_neve88st, "1");
 /* Revision 2 pins the powered 2190 mix and starts EQ edits at 64. */
 MODULE_INFO(mkii_neve88, "3");

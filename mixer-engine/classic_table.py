@@ -37,8 +37,13 @@ def stereo_pair(calls, render_id):
     pair = tuple(recipe["input_pair"])
     if (action != "create" or recipe["render_id"] != render_id or recipe["dsp"] != 1
             or recipe["stage"] is not True or recipe["chain"] is not True
-            or pair not in ((24, 25), (26, 27))
-            or [call[0] for call in calls if call[0] != "read"] != ["create", "start"]):
+            or pair not in ((24, 25), (26, 27))):
+        raise ValueError("unexpected stereo route")
+    if render_id == 2248:
+        from desktop_classics import check_ampeg_startup
+
+        check_ampeg_startup(calls, stereo=True)
+    elif [call[0] for call in calls if call[0] != "read"] != ["create", "start"]:
         raise ValueError("unexpected stereo route")
     split = calls.index(["start"])
     for segment in (calls[1:split], calls[split+1:]):

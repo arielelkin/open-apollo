@@ -34,11 +34,13 @@ class Transcript:
             raise ValueError("unexpected offline CREATE")
         self.remaining = 0
         if args.get("render_id") == 2248:
-            from desktop_classics import check_ampeg_page
+            from desktop_classics import Paired, check_ampeg_page
 
-            if not self.virtual or not args.get("stage") or tuple(args["input_pair"]) != (24, 32):
+            route = tuple(args["input_pair"])
+            self.ampeg_stereo = route in Paired.PAIRS
+            if not self.virtual or not args.get("stage") or (not self.ampeg_stereo and route != (24, 32)):
                 raise ValueError("unexpected Ampeg route")
-            check_ampeg_page(0, args["commands"])
+            check_ampeg_page(0, args["commands"], stereo=self.ampeg_stereo)
             self.remaining = 2
             self.rows = args["private_rows"]
         self.instance = NativeInstance(1, 1, 2)
@@ -59,7 +61,7 @@ class Transcript:
                 from desktop_classics import check_ampeg_page
                 from native_carrier import check
 
-                check_ampeg_page(3 - self.remaining, writes)
+                check_ampeg_page(3 - self.remaining, writes, stereo=self.ampeg_stereo)
                 check(self.rows, writes)
                 self.remaining -= 1
             self.memory.update(_shadow(writes))

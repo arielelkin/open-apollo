@@ -25,11 +25,17 @@ struct Track {
             tone[i] = float((lane ? -.125 : .25) + .0625 * std::sin(i * step));
     }
 
+    // EQs, strips and time effects have title-specific grids, including
+    // short banks and discrete selectors. Padding stays zero on the wire.
+    static bool gridPair(const Title& effect) {
+        return effect.stereoInsert() && effect.code >= 50;
+    }
+
     Track(unsigned lane, unsigned seq, unsigned code, unsigned knob)
         : spec(title(code)), plugin(spec), lane(lane), sequence(seq), code(code), knob(knob) {
         check(endpoint.connect(spec));
         plugin.setKnob(0, knob);
-        if (spec.stereoInsert() && spec.wireCount() > 5)
+        if (gridPair(spec))
             for (unsigned i = 1; i < spec.wireCount(); ++i)
                 plugin.setKnob(i, spec.preset[i]);
     }
@@ -117,7 +123,7 @@ struct Track {
         }
         if (code >= 46 && code <= 49 && ticket[3] == 8192)
             check(ticket[4] == 16384 && ticket[5] == 8192 && ticket[6] == 8192 && ticket[7] == 3);
-        if (spec.stereoInsert() && spec.wireCount() > 5) {
+        if (gridPair(spec)) {
             for (unsigned i = 0; i < spec.wireCount(); ++i) {
                 check(ticket[3 + i] <= spec.limits[i]);
                 check(ticket[3 + i] == spec.quantize(i, ticket[3 + i]));
@@ -176,10 +182,8 @@ int main(int argc, char** argv) {
             busTitle = &spec;
     const bool paired = busTitle || mode == "input";
     const unsigned pairCode = busTitle ? busTitle->code : 12;
-    // Use real host cells. Helios and Maag begin with selectors and
-    // Pultec-Pro only accepts the coarser gain grid.
-    const bool widePair = busTitle && busTitle->wireCount() > 5;
-    const unsigned firstCell = widePair ? busTitle->steps[0] : 1024;
+    const bool grid = busTitle && Track::gridPair(*busTitle);
+    const unsigned firstCell = grid ? busTitle->quantize(0, busTitle->steps[0]) : 1024;
     const auto pairKeys = std::string("1176,gray,") + (busTitle ? busTitle->key : "eqpst");
     const bool stereo = paired || dryHold || mode == "tail" || mode == "stereo";
     check(argc == 1 || (argc == 2 && (stereo || mode == "four" || inputs)));
@@ -775,13 +779,13 @@ int main(int argc, char** argv) {
             // A 4096 FET input maps to the exact factory value on two
             // Collection variants. Send a distinct representable edit.
             const bool fet = pairCode >= 46 && pairCode <= 49;
-            master.plugin.setKnob(0, master.knob = widePair ? master.spec.limits[0] : fet ? 8192 : 4096);
+            master.plugin.setKnob(0, master.knob = grid ? master.spec.limits[0] : fet ? 8192 : 4096);
             if (fet) {
                 master.plugin.setKnob(1, 16384);
                 master.plugin.setKnob(2, 8192);
                 master.plugin.setKnob(3, 8192);
                 master.plugin.setKnob(4, 3);
-            } else if (master.spec.wireCount() > 5) {
+            } else if (grid) {
                 for (unsigned i = 1; i < master.spec.wireCount(); ++i)
                     master.plugin.setKnob(i, master.alternate(i));
             } else if (pairCode != 12) {

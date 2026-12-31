@@ -2,8 +2,30 @@
 // Real broker, sockets, fd transfers and processor queues. Synthetic PCM and
 // supervisor. The monitor packet and dry capture must survive every period.
 #include "live_fixture.h"
+#include <memory>
+
+// Exercise the second half of a stereo probe with a tail still audible on
+// the left. A repeated marker on the left must still fail isolation.
+static void probeAfterTail() {
+    auto probe = std::make_unique<LiveProbe>();
+    probe->lane = 1;
+    probe->lanes = 2;
+    constexpr unsigned lag = 3827;
+    int32_t in[INPUTS]{};
+    for (bool crossed : {false, true}) {
+        for (unsigned i = 0; i < Calibration::frames; ++i) {
+            in[5] = i < lag ? 0 : probe->stimulus(i - lag) / 64;
+            const auto tail = 32768. * std::exp(-double(i) / 15000.) * std::sin(i * .123);
+            in[4] = crossed ? -in[5] / 8 : int32_t(tail);
+            probe->sample(i, in);
+        }
+        check(probe->measure() == lag);
+        check(probe->leaked() == crossed);
+    }
+}
 
 int main() {
+    probeAfterTail();
     auto name = "test-live-" + std::to_string(getpid());
     check(!setenv(OA_ENV "_SESSION", name.c_str(), 1));
     check(!unsetenv(OA_ENV "_PEER_UID"));

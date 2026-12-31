@@ -343,6 +343,8 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 	/* Paired titles are live only. Both aligned pairs share the
 	 * same recipe per effect. Check SYNCH separately. */
 	static const struct ua_mkii_classic paired[] = {
+		{ .id = 2248, .first_sequence = 1, .stereo = true,
+		  .pin = "43924f243c609eac3060a3ede2c22ec6ba29c821ef43dc830a127656876a15ee" },
 		{ .id = 2181, .first_sequence = 23, .stereo = true,
 		  .pin = "38bf012ad638dd4eebe9e7926ef607ccbccde08dfb68523d765011a9efea48e6" },
 		{ .id = 2067, .first_sequence = 14, .stereo = true,
@@ -378,6 +380,24 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 		  .pin = "c4bb4e1d19bde883617a7995c3716a20321dd74326b1393973415970984b4c5f" },
 		{ .id = 2077, .first_sequence = 24, .stereo = true,
 		  .pin = "95a6cd5165d0ef8deea3821ea44ddeca86e790177df6c038d9b5ac1edad152fa" },
+		{ .id = 2066, .first_sequence = 397, .stereo = true,
+		  .pin = "06da0805789e263a83d3edfa6904627fdb56157e37560d0d29a7840a14c8c07e" },
+		{ .id = 2064, .first_sequence = 28, .stereo = true,
+		  .pin = "37d9ca62e73dd8b648a969b80d09e2ea0bc313d80c88b69c1086cfdf1776b9f9" },
+		{ .id = 2169, .first_sequence = 6, .stereo = true,
+		  .pin = "85306b28ee3f8d89eaa81e852bfd247a18de7cf36780d468256c386d520adfa7" },
+		{ .id = 2122, .first_sequence = 68, .stereo = true,
+		  .pin = "e4567dbb105c4e2e1cb96695eae80eebe626192ac4684baa44f9529476bf1608" },
+		{ .id = 2226, .first_sequence = 1, .stereo = true,
+		  .pin = "9454b3c688d527940e6d6717fb4e520f968f03575153cb46a7fa3f4b9837ba38" },
+		/* Both 2091 variants initialize Stereo in CREATE. The first
+		 * editable bank starts at 25. SE has a separate delay. */
+		{ .id = 2091, .first_sequence = 25, .stereo = true,
+		  .pin = "81c41dd572c0548a36a8a4790f3ca4813d25797f91c514eb2ba81561fd3cefff" },
+		{ .id = 2091, .first_sequence = 25, .moog_se = true, .stereo = true,
+		  .pin = "701cabac540b2535bed402bb7c8b4c6533e3d91e1ef4be76ed643f58debbf33d" },
+		{ .id = 2222, .first_sequence = 1, .stereo = true,
+		  .pin = "c6bee5156772826532b9356c26df648c84f13fb3e340c3ac4d9ed4f521ecf62e" },
 		{ .id = 2190, .first_sequence = 64, .stereo = true,
 		  .pin = "513b6c0f96031f9e83c79eef55ef35e393e51ec491f3a56069ab454640c94550" },
 	};
@@ -446,7 +466,8 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 
 /* Ampeg SVTVR Classic has two extra pages before route observations.
  * Hash the checked, unrelocated LE32 words, including addresses and masks.
- * The final block repeats the mono widths and wet tap already in CREATE. */
+ * Only the stereo tail changes the staged effect widths from 1/1 to 2/2.
+ * Both tails retain the wet tap in CREATE. */
 #define UA_AMPEG_PAGES 2
 static bool ua_ampeg_pinned(const u32 *cmd, unsigned int nw, const char * const *pins,
 			     unsigned int count)
@@ -463,26 +484,33 @@ static bool ua_ampeg_pinned(const u32 *cmd, unsigned int nw, const char * const 
 	return false;
 }
 
-static bool ua_ampeg_initialize(unsigned int page, const u32 *cmd, unsigned int nw)
+static bool ua_ampeg_initialize(unsigned int page, const u32 *cmd, unsigned int nw, bool stereo)
 {
 	static const char * const pins[UA_AMPEG_PAGES] = {
 		"285f92578d3f561da740305fc9d41869ca4e8543ac15dea43622307c86fd68c9",
 		"4dcc3eeb0f4dbd9db0989686202097ef927ffa0fcee952e51cd6acacf0676c9c",
 	};
-	static const u32 route[] = { 0x00140006, 0x06000001, 2, 1, 1, 4 };
-	unsigned int i, end;
+	static const char * const stereo_pin =
+		"539a90f9470beff35ccc93813aee7d617f8bffdc193a33fa69a75ee58767bafc";
+	static const u32 mono_tail[] = { 0x00140006, 0x06000001, 2, 1, 1, 4 };
+	static const u32 stereo_tail[] = {
+		0x00140005, 0x06000001, 0, 2, 2,
+		0x00140006, 0x06000001, 2, 2, 2, 4,
+	};
+	const u32 *tail = stereo ? stereo_tail : mono_tail;
+	unsigned int count = stereo ? ARRAY_SIZE(stereo_tail) : ARRAY_SIZE(mono_tail);
+	unsigned int i, end = page ? 551 : 1008;
 
-	if (page >= ARRAY_SIZE(pins) || nw != (page ? 557 : 1008))
+	if (page >= ARRAY_SIZE(pins) || nw != end + (page ? count : 0))
 		return false;
-	end = page ? nw - ARRAY_SIZE(route) : nw;
-	if (page && memcmp(cmd + end, route, sizeof(route)))
+	if (page && memcmp(cmd + end, tail, count * sizeof(*cmd)))
 		return false;
 	/* ua_inst_check_cmds already established block boundaries and links.
-	 * Apart from that final repeat, only rows 11 through 15 are touched. */
+	 * Apart from the exact route tail, only rows 11 through 15 are touched. */
 	for (i = 0; i < end; i += cmd[i] & 0xffff)
 		if (cmd[i + 1] >> 24 < 11 || cmd[i + 1] >> 24 > 15 || cmd[i + 2])
 			return false;
-	return i == end && ua_ampeg_pinned(cmd, nw, pins + page, 1);
+	return i == end && ua_ampeg_pinned(cmd, nw, stereo && page ? &stereo_pin : pins + page, 1);
 }
 
 struct ua_classic_span {
@@ -1367,7 +1395,7 @@ static bool ua_grid_pin(const u32 *cmd, unsigned int n, const char *pin)
 /* The five 610-B gain positions have large, highly nonuniform coefficient
  * vectors. Pin every complete LE32 write between markers, including headers.
  * EQ edits also republish one of the same five sequenced tails. */
-static bool ua_grid_tube(const u32 *cmd, unsigned int nw, u32 next, u32 *advance)
+static bool ua_grid_tube(const u32 *cmd, unsigned int nw, u32 next, u32 *advance, bool stereo)
 {
 	static const char * const curves[] = {
 		"a33deb9360599402500caeab28aab3ca582e3a6e72d9886155cb4e6f56427505",
@@ -1424,8 +1452,12 @@ static bool ua_grid_tube(const u32 *cmd, unsigned int nw, u32 next, u32 *advance
 	} else {
 		return false;
 	}
+	/* Gain and EQ both end with row 6 words 385–388. Stereo repeats
+	 * each value for the second channel where mono writes zero. */
 	if (!TAGS(cmd, 60, next) ||
-	    !ua_grid_pin(cmd + 64, 7, "6a1ffc61149d340c5dd70e8d6b0de5d2fa01669317d8d48488157a352b080d20"))
+	    !ua_grid_pin(cmd + 64, 7, stereo ?
+			 "1145264efccd08b849a5a077695af037fff9ec6af093582c94de66714dae3d42" :
+			 "6a1ffc61149d340c5dd70e8d6b0de5d2fa01669317d8d48488157a352b080d20"))
 		return false;
 #undef TAGS
 	for (i = first; i < end; i++)
@@ -1671,13 +1703,16 @@ static bool ua_moogxl_write(const u32 *cmd, unsigned int nw)
 	return false;
 }
 
-static bool ua_moog_write(bool se, const u32 *cmd, unsigned int nw, u32 next, u32 *advance)
+static bool ua_moog_write(const struct ua_mkii_classic *p, const u32 *cmd, unsigned int nw,
+			  u32 next, u32 *advance)
 {
 	static const struct ua_classic_span banks[] = {
 		{10,7,MARK}, {10,8,1}, {10,9,1}, {10,11,MARK},
 		{7,7,SECOND_MARK}, {7,10,1}, {7,8,1}, {7,9,1}, {7,11,1}, {7,12,1}, {7,13,1},
 		{7,14,1}, {7,15,1}, {7,16,1}, {7,17,1}, {7,18,SECOND_MARK},
 	};
+	const bool se = p->moog_se;
+	const u32 mono = p->stereo ? 0 : ONE; /* row 7, word 10 */
 
 	*advance = 0;
 	if (nw == 4)
@@ -1703,7 +1738,7 @@ static bool ua_moog_write(bool se, const u32 *cmd, unsigned int nw, u32 next, u3
 	*advance = 6;
 	if (!ua_classic_batch(cmd, 64, banks, ARRAY_SIZE(banks), 0x43df5780, next) ||
 	    cmd[7] != ONE || cmd[11] < 0x3ee4b3b6 || cmd[11] > (se ? 0x4232ac66 : 0x43df5780) ||
-	    cmd[23] != ONE || cmd[27] > 0x404a62c2 || cmd[31] > 0x404a62c2 ||
+	    cmd[23] != mono || cmd[27] > 0x404a62c2 || cmd[31] > 0x404a62c2 ||
 	    (cmd[59] && !(se && cmd[59] == 0x3a5a399a)))
 		return false;
 	/* Three modes, two slopes. Only one gain and one pole selector
@@ -1738,7 +1773,8 @@ static bool ua_grid_cs1(const u32 *cmd, unsigned int nw, u32 next, u32 *advance)
 	       cmd[7] <= 0x460ed800 && cmd[11] <= 0x45da5000 && cmd[15] >= 0x6fd9 && cmd[15] <= 0x51eb851;
 }
 
-static bool ua_grid_realverb(const u32 *cmd, unsigned int nw, u32 next, u32 *advance)
+static bool ua_grid_realverb(const u32 *cmd, unsigned int nw, u32 next, u32 *advance,
+			     bool stereo)
 {
 	static const struct ua_classic_span direct[] = { {6,16,MARK}, {6,163,4}, {6,167,MARK} };
 	static const struct ua_classic_span early[] = { {6,16,MARK}, {6,155,4}, {6,167,MARK} };
@@ -1753,10 +1789,17 @@ static bool ua_grid_realverb(const u32 *cmd, unsigned int nw, u32 next, u32 *adv
 	if (nw == 45) {
 		/* Direct, early and late levels always move in one transaction. */
 		*advance = 9;
+		/* Direct is diagonal in both layouts. Stereo also uses diagonal
+		 * early and late matrices with higher maximum gains. */
+		for (i = 7; i < (stereo ? nw : 15); i += 15)
+			if (cmd[i + 1] || cmd[i + 2] || cmd[i] != cmd[i + 3] ||
+			    (stereo && cmd[i] > ONE))
+				return false;
 		return ua_classic_batch(cmd, 15, direct, ARRAY_SIZE(direct), ONE, next) &&
-		       !cmd[8] && !cmd[9] && cmd[7] == cmd[10] &&
-		       ua_classic_batch(cmd + 15, 15, early, ARRAY_SIZE(early), 0x3e800000, next + 1) &&
-		       ua_classic_batch(cmd + 30, 15, late, ARRAY_SIZE(late), 0x3f3504f3, next + 2);
+		       ua_classic_batch(cmd + 15, 15, early, ARRAY_SIZE(early),
+					stereo ? 0x3eb3c46c : 0x3e800000, next + 1) &&
+		       ua_classic_batch(cmd + 30, 15, late, ARRAY_SIZE(late),
+					stereo ? ONE : 0x3f3504f3, next + 2);
 	}
 	if (BATCH(diffuse, ONE)) {
 		*advance = 6;
@@ -1841,20 +1884,20 @@ static bool ua_classic_write(const struct ua_mkii_classic *p, const u32 *cmd,
 		*advance = 0;
 		return ua_grid_subsynth(cmd, nw, next);
 	case 2091:
-		return ua_moog_write(p->moog_se, cmd, nw, next, advance);
+		return ua_moog_write(p, cmd, nw, next, advance);
 	case 2222:
 		*advance = 0;
 		return ua_moogxl_write(cmd, nw);
 	case 2064:
 		return ua_grid_cs1(cmd, nw, next, advance);
 	case 2066:
-		return ua_grid_realverb(cmd, nw, next, advance);
+		return ua_grid_realverb(cmd, nw, next, advance, p->stereo);
 	case 2153:
 	case 2076:
 	case 2077:
 		return ua_grid_eq(p, cmd, nw, next, advance);
 	case 2122:
-		return ua_grid_tube(cmd, nw, next, advance);
+		return ua_grid_tube(cmd, nw, next, advance, p->stereo);
 	case 2080:
 		return ua_neve_legacy_write(cmd, nw, next, advance, p->base ? p->base - 6 : p->input ? 4 : 0);
 	case 2190:
