@@ -81,11 +81,12 @@ int main(int argc, char** argv) {
     const VST3::UID effect(0x7DF193AA, 0xD8694D4B, 0x80DFBC46, 0x27175500 | classCode);
     const VST3::UID controllerClass(0xAB3D4CAE, 0x6E834738, 0xB71C04A0, 0xB0F42200 | classCode);
     constexpr bool paired = classCode == 12 || (classCode >= 42 && classCode <= 64) || classCode == 128;
-    constexpr bool stereo = paired || std::string_view(OA_KEY) == "bx20st";
+    constexpr std::string_view key{OA_KEY};
+    constexpr bool stereo = paired || key == "bx20st";
     static_assert(compiledTitle.stereoInsert() == paired);
     static_assert(compiledTitle.stereo == stereo);
-    constexpr bool legacy = std::string_view(OA_KEY) == "neve88legacy" || classCode == 52;
-    constexpr bool neve = std::string_view(OA_KEY) == "neve88" || classCode == 53;
+    constexpr bool legacy = key == "neve88legacy" || classCode == 52;
+    constexpr bool neve = key == "neve88" || classCode == 53;
     {
         const auto info = factory.classInfos();
         const auto found = std::find_if(info.begin(), info.end(),
@@ -163,7 +164,6 @@ int main(int argc, char** argv) {
         ViewRect size;
         check(view->getSize(&size) == kResultOk && size.getWidth() == 820);
         const auto height = size.getHeight();
-        const std::string_view key{OA_KEY};
         const bool pro = key == "pultecpro" || key == "pultecprost";
         const bool pedal = key == "raw" || key == "rawst";
         const bool rack = key == "ampeg" || key == "ampegst";
@@ -263,9 +263,8 @@ int main(int argc, char** argv) {
     check(initial.getSize() == 4 + 8 * (4 + knobCount));
     FUnknownPtr<IAudioProcessor> processor(component);
     check(processor && processor->getLatencySamples() == delay);
-    constexpr auto name = std::string_view(OA_KEY);
-    constexpr bool tail = reverb || name == "cs1" || name == "cs1st" ||
-                          name == "realverb" || name == "realverbst";
+    constexpr bool tail = reverb || key == "cs1" || key == "cs1st" ||
+                          key == "realverb" || key == "realverbst";
     check(processor->getTailSamples() == (tail ? kInfiniteTail : delay));
     SpeakerArrangement layout = stereo ? SpeakerArr::kStereo : SpeakerArr::kMono;
     SpeakerArrangement wrongLayout = stereo ? SpeakerArr::kMono : SpeakerArr::kStereo;
