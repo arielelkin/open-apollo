@@ -55,6 +55,18 @@ class TestMonoPower(unittest.TestCase):
         power.settle(cap)
         self.assertEqual(cap.calls, [])
 
+    def test_stereo_requires_a_matching_host_and_request(self):
+        cap = Capture()
+        with self.assertRaises(ValueError):
+            power.settle(cap, stereo=True)
+        cap.host_channels = 2
+        with self.assertRaises(ValueError):
+            power.settle(cap, stereo=True)
+        cap.profile['stereo_channel_request'] = True
+        power.settle(cap, stereo=True)
+        power.settle(cap, stereo=True)
+        self.assertEqual(cap.calls, [(44, 1)])
+
     def test_wrong_profile(self):
         for change in ('dll', 'stereo', 'name'):
             cap = Capture()
@@ -101,6 +113,11 @@ class TestMonoPower(unittest.TestCase):
         sweep = {44: dict(samples=[sample(0, [*power.BYPASS, *bank[2:]]), sample(1, bank)]),
                  26: dict(samples=[sample(0, bank), sample(1, bank)])}
         power.verify(execution, sweep)
+        with self.assertRaisesRegex(ValueError, 'unexpected stereo Power startup'):
+            power.verify(execution, sweep, stereo=True)
+        for i in (-1, 10):
+            startup['shadow'][hex(power.MIX+i)] = 63
+        power.verify(execution, sweep, stereo=True)
         for invalid in (0, 0x7f800000, 0x7fc00000, 0xbf800000):
             startup['shadow'][hex(power.MIX)] = invalid
             with self.assertRaisesRegex(ValueError, 'invalid mono Power mix'):

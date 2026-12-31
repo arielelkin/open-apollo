@@ -485,35 +485,45 @@ OA_TEST_NEVE="$WORK/profiles" python3 -m pytest mixer-engine/tests/test_neve_tab
 
 The check does not access the device.
 
-### Rehearsing a paired Neve 88RS Legacy offline
+### Rehearsing a paired Neve 88RS offline
 
-Build the [extended Legacy mono profile](#neve-88rs-on-a-twin-input)
-first. Use its verified coefficient bank and the **stereo** map from
-the same licensed installation. If you used the optional verification
-layout, set `--mono` to `"$WORK/profiles/neve88legacy"`.
+Build the [extended mono profiles](#neve-88rs-on-a-twin-input) first.
+Use each verified coefficient bank with the **stereo** map from the
+same licensed installation. For 2190, rerun the mapper to include the
+original Power On setter after Resume. Older stereo maps can report
+Power On while the mix still passes dry. The compiler rejects those
+maps. If you used the optional verification layout, change the mono
+path below to `"$WORK/profiles/$key"`.
 
 ```bash
 (
   set -e
   umask 077
-  python3 -B mixer-engine/tools/build_neve_stereo.py --key neve88legst \
-    --mono "$WORK/neve88legacy" \
-    --bundle "$WORK/maps-neve88legacy/neve-88rs-legacy-stereo-runtime-bundle.json" \
-    --module-store "$WORK/plugins" --dsp "$WORK/firmware/dsp" \
-    --sdk "$WIN/Windows/System32/UAD2SDK.dll" --out "$WORK/neve88legst"
+  for key in neve88legacy neve88; do
+    case "$key" in
+      neve88legacy) paired=neve88legst; title=neve-88rs-legacy ;;
+      neve88) paired=neve88st; title=neve-88rs ;;
+    esac
+    python3 -B mixer-engine/tools/build_neve_stereo.py --key "$paired" \
+      --mono "$WORK/$key" --bundle "$WORK/maps-$key/$title-stereo-runtime-bundle.json" \
+      --module-store "$WORK/plugins" --dsp "$WORK/firmware/dsp" \
+      --sdk "$WIN/Windows/System32/UAD2SDK.dll" --out "$WORK/$paired"
+  done
   cd mixer-engine
-  OA_TEST_NEVEST="$WORK/neve88legst" python3 -B -m pytest -q tests/test_neve_stereo.py
+  OA_TEST_NEVEST="$WORK" python3 -B -m pytest -q tests/test_neve_stereo.py
 )
 ```
 
-The compiler checks all 38 controls across 230 native edits per pair,
-including ordered writes, observations and preset recall. Keep the
-resulting `12` and `34` directories private. Each contains a separate
-startup and control bank for one aligned Virtual pair. Class 52 requires
-a board grant for 2080 on each CREATE. The Medium plan assigns all 200
-samples to record delay. Offline replay cannot verify linked dynamics,
-audio routing or actual timing. The newer 88RS (2190) has a different
-startup mix and remains outside this paired profile.
+| Edition | Class | Board ID | Controls | Edits per pair | Latency / record delay |
+| --- | --- | --- | --- | --- | --- |
+| 88RS Legacy | 52 | 2080 | 38 | 230 | 0 / 200 samples |
+| 88RS | 53 | 2190 | 39 | 234 | 55 / 145 samples |
+
+The compiler checks ordered writes, observations and preset recall.
+Keep the resulting `12` and `34` directories private. Each contains
+a separate startup and control bank for one aligned Virtual pair.
+Each CREATE requires a fresh board grant. Offline replay cannot verify
+linked dynamics, audio routing or actual timing.
 
 ### Rehearsing a paired BX 20 offline
 

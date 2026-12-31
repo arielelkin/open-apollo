@@ -374,6 +374,8 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 		  .pin = "6ff0d2d3f93f0ac9bff320c4b78f798ee4983b6b2f5d032f532d8f79db1a02aa" }, /* Envolution */
 		{ .id = 2153, .first_sequence = 1, .stereo = true,
 		  .pin = "fe29e65e619755fee79ff320458e8149debc3985f7e67ff64a35b63c2f3c440b" }, /* Maag EQ4 */
+		{ .id = 2190, .first_sequence = 64, .stereo = true,
+		  .pin = "513b6c0f96031f9e83c79eef55ef35e393e51ec491f3a56069ab454640c94550" },
 	};
 	/* Four-lane mono. Pin Virtual and ordinary Mic-strip taps separately.
 	 * On 2190 the offline Power On setter consumes sequence 63. EQ
