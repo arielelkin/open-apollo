@@ -22,6 +22,8 @@ def fixture(key):
     plan = grid.Grid(layout, axes)
     calls = [["create", {"render_id": spec["id"], "input_pair": [24, 32]}],
              *(["read", r, o, [0]*n] for r, o, n in layout.before), ["start"]]
+    if key == "ampeg":
+        calls.insert(-1, ["read", 13, 0, [0, 0, 0]])
     data = grid.header(key, calls) + b"".join(grid._AXIS.pack(*axis) for axis in axes)
     for group in layout.groups:
         cell = group.cell()
@@ -226,3 +228,23 @@ def test_cs1_delay_readouts_only_follow_modulation():
         altered[i] += 10
         with pytest.raises(ValueError, match="coupling"):
             check_change("cs1", before, altered, 32, 8192)
+
+
+def test_ampeg_cabinet_sentinel_is_written_only_at_the_end_of_the_last_block():
+    from native_carrier import blocks
+
+    table = load("ampeg", *fixture("ampeg"))
+    values = list(table.values)
+    values[2] = 1
+    edit = table.plan(tuple(values))
+    commands = tuple(blocks(edit.words))
+    assert len(edit.words) == 220 and len(commands) == 8
+    assert commands[5][1] == (10 << 24) + 186 and len(commands[5]) == 31
+    assert commands[5][-1] == 0xffffffff and edit.words.count(0xffffffff) == 1
+    assert not any(row == 10 and offset <= 213 < offset + len(data)
+                   for row, offset, data in (*edit.before, *edit.after))
+    table.commit(edit, edit.after)
+    values[9] = 1
+    edit = table.plan(tuple(values))
+    assert len(edit.words) == 4 and edit.words[1] == 13 << 24
+    assert edit.after == ((13, 0, (edit.words[3],)),)

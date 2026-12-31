@@ -32,6 +32,15 @@ class Transcript:
 
         if self.instance or not self.valid:
             raise ValueError("unexpected offline CREATE")
+        self.remaining = 0
+        if args.get("render_id") == 2248:
+            from desktop_classics import check_ampeg_page
+
+            if not self.virtual or not args.get("stage") or tuple(args["input_pair"]) != (24, 32):
+                raise ValueError("unexpected Ampeg route")
+            check_ampeg_page(0, args["commands"])
+            self.remaining = 2
+            self.rows = args["private_rows"]
         self.instance = NativeInstance(1, 1, 2)
         self.live = False
         self.memory = _shadow(args["commands"])
@@ -44,18 +53,27 @@ class Transcript:
         if not self.valid or instance is not self.instance:
             raise ValueError("unexpected offline SERVICE")
         if writes:
-            if not self.live or read is not None:
+            if read is not None or (not self.live and not self.remaining):
                 raise ValueError("unexpected offline edit")
+            if self.remaining:
+                from desktop_classics import check_ampeg_page
+                from native_carrier import check
+
+                check_ampeg_page(3 - self.remaining, writes)
+                check(self.rows, writes)
+                self.remaining -= 1
             self.memory.update(_shadow(writes))
             self.calls.append(["write", writes])
             return ()
+        if self.remaining:
+            raise ValueError("incomplete offline initialization")
         row, start, count = read
         words = tuple(self.memory.get((row, i), 0) for i in range(start, start + count))
         self.calls.append(["read", row, start, words])
         return words
 
     def start(self, instance):
-        if instance is not self.instance or self.live:
+        if instance is not self.instance or self.live or self.remaining:
             raise ValueError("unexpected offline START")
         self.live = True
         self.calls.append(["start"])

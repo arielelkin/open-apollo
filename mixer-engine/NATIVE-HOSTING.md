@@ -364,7 +364,7 @@ case "$key" in
   1176se|reva|ae|reve) compiler=compile_fet ;;
   bx20) compiler=compile_bx20 ;;
   eqp) compiler=compile_eqp ;;
-  maag|helios|pultecpro|ua610b) compiler=compile_grid ;;
+  maag|helios|pultecpro|ua610b|ampeg) compiler=compile_grid ;;
   neve88|neve88legacy) compiler=compile_neve ;;
 esac
 python3 -B "mixer-engine/tools/$compiler.py" "${inputs[@]}" --plan "$WORK/$key"
@@ -383,6 +383,22 @@ driver check board authorization at cold start.
 Rev E (`reve`) builds for offline rehearsal only. Its control compiler
 requires the full nine-word readback. A previous x4 load failed
 readback. The outcome on the Twin is unknown.
+
+For Ampeg SVTVR Classic, use `key=ampeg` and the mono Virtual profile
+(code 38, board ID 2248). This is an opt-in four-lane DAW profile for
+hardware qualification. The descriptor reports zero latency. Round-trip
+delay, readback and audio on the Twin still need physical verification.
+
+The offline builder preserves all 2,559 initializer words. The owner
+replays a 994-word CREATE and two SERVICE pages of 1,008 and 557 words.
+The driver pins CREATE and both pages independently and accepts the two
+pages in order on the same unrouted handle. The last block repeats the
+mono widths and wet tap. Only then can readbacks confirm the route for
+START. The owner checks the startup observations, including the three
+scalar destinations at row 13, and checks both taps and IDs again after
+START. The control grid covers ten setters. The recording chain's fixed
+all-ones word at row 10 offset 213 is part of the pinned write and is
+excluded from the floating-point grid and readback.
 
 For Pultec EQP-1A Legacy, set `key=eqp` to generate `$WORK/eqp`.
 LF Boost, Low Freq and HF Boost change one shared set of 16 coefficients.

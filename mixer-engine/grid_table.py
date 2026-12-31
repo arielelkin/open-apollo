@@ -140,7 +140,20 @@ def _sub(index, *spans):
     return Group((index,), payload, payload)
 
 
+# The last 10:186 write also carries a fixed all-ones sentinel, filtered
+# by the mapper from floating-point observations and kept out of the bank.
+_AMPEG_CAB = (*_runs(10, 21, 213, 33), (10, 216, 1), (11, 38, 2))
+_AMPEG_INPUT = ((13, 28, 5),)
+_AMPEG_VOLUME = ((10, 421, 5), (10, 436, 5), (10, 471, 1))
+_AMPEG_TONE = ((10, 497, 5), (10, 512, 5), (10, 527, 5), (10, 547, 1))
+
+
 LAYOUTS = {
+    "ampeg": Layout(2248, 1, (
+        *_runs(10, 21, 213), (10, 216, 1), *_AMPEG_VOLUME, *_AMPEG_TONE, (11, 38, 2), *_AMPEG_INPUT), (
+        _scalar(0, 13, 1), _scalar(1, 13, 2), Group((2,), _AMPEG_CAB, _AMPEG_CAB),
+        Group((3,), _AMPEG_INPUT, _AMPEG_INPUT), Group((4, 5, 6), _AMPEG_VOLUME, _AMPEG_VOLUME),
+        Group((7, 8), _AMPEG_TONE, _AMPEG_TONE), _scalar(9, 13, 0))),
     "inflator": Layout(2121, 2, ((7, 7, 10),), tuple(
         Group((i,), _scalars(7, o), _INFLATOR) for i, o in enumerate((10, 15, 14, 11, 9, 12, 13)))),
     "envolution": Layout(2204, 2, _runs(7, 7, 51), (
@@ -338,6 +351,8 @@ class _Table(Grid):
                 memory[row, offset] = sequence - n
                 advance = max(advance, 3 * (1-n))
             data = tuple(memory[row, offset+j] for j in range(max(n, 1)))
+            if self.layout.render_id == 2248 and (row, offset, n) == (10, 186, 27):
+                data += (0xffffffff,)
             words.extend(_encode(row, offset, data))
         if group.counter:
             advance = group.counter[1]

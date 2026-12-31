@@ -139,7 +139,7 @@ def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False, pair=None):
     if streaming:
         def staged_service(instance, **kwargs):
             result = memory.service(instance, **kwargs)
-            if not memory.live:
+            if not memory.live and "read" in kwargs:
                 rig.ops = 268
             return result
         rig.driver.service.side_effect = staged_service
@@ -149,6 +149,8 @@ def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False, pair=None):
     rig.words[profile.render_id - d.plugin_license.BOARD_BASE] = 0x81000000
     host = d.Host(42, bundle, **options)
     assert host.start()
+    if key == "ampeg" and len(host._calls[0][1]["commands"]) == 994:
+        assert (host.uploads, host.fills, host.tx, host.writes) == (1, 16, 181, 80)
     assert rig.driver.create.call_args.kwargs["render_id"] == profile.render_id
     assert host.uploads == len(bundle.modules)
     if pair is not None:
@@ -605,3 +607,56 @@ def test_staged_pair_real_driver_refusal_without_peers(rig, monkeypatch, error):
         assert exc.value.errno == errno.ESTALE
         assert not host.canceled
     assert requests == expected
+
+
+def _ampeg_bundle(monkeypatch, *, reverse=False):
+    from classic_table import _encode, _startup_hash
+    from test_grid_table import fixture
+
+    calls, bank = fixture("ampeg")
+    original = _startup_hash(calls)
+    pages = [_encode(10, 0, (1,)), _encode(11, 0, (2,)), _encode(12, 0, (3,))]
+    calls[0][1].update(commands=pages[0], resources=["ab"*32]*5 + ["cd"*32], private_rows=[
+        [1, 650, 0xffffffff, 0] for _ in range(14)], stage=True, chain=True, dsp=1)
+    monkeypatch.setattr(profiles, "_AMPEG_PAGES", tuple(
+        (len(p), hashlib.sha256(struct.pack(f"<{len(p)}I", *p)).hexdigest()) for p in pages))
+    calls[1:1] = [["write", p] for p in (pages[:0:-1] if reverse else pages[1:])]
+    # The fixture's initial state is all zeros. Page zero touches no observed word.
+    startup = json.dumps(calls).encode()
+    bank = bank.replace(original, _startup_hash(calls))
+    profile = profiles.Profile(38, 2248, hashlib.sha256(startup).hexdigest(), hashlib.sha256(bank).hexdigest())
+    monkeypatch.setitem(profiles.PROFILES, "ampeg", profile)
+    return d.Bundle(startup, bank, b"", {"cd"*32: b"x"}, "ampeg")
+
+
+def test_ampeg_four_lane_lease_and_page_order(rig, monkeypatch):
+    with pytest.raises(ValueError, match="initializer"):
+        d.Host(42, _ampeg_bundle(monkeypatch, reverse=True), streaming=True, capacity=4, peers=lambda: (0, 0))
+    _named_lease(rig, monkeypatch, "ampeg", _ampeg_bundle(monkeypatch), streaming=True)
+
+
+@pytest.mark.parametrize("fail", [1, 2])
+def test_ampeg_incomplete_stage_never_starts(rig, monkeypatch, fail):
+    host = d.Host(42, _ampeg_bundle(monkeypatch), lane=3, capacity=4, streaming=True, peers=lambda: (1, 1))
+    rig.words[2248 - d.plugin_license.BOARD_BASE] = 0x81000000
+    rig.instances, rig.ops = 1, 15
+
+    def create(**kwargs):
+        assert kwargs["input_pair"] == (27, 32)
+        rig.instances, rig.ops = 2, 12
+        return NativeInstance(7, 1, 2)
+
+    def write(instance, *, writes):
+        assert writes[1] == (10 + rig.driver.service.call_count) << 24
+        if rig.driver.service.call_count == fail:
+            raise OSError("unconfirmed page")
+        return ()
+
+    rig.driver.create.side_effect = create
+    rig.driver.service.side_effect = write
+    with pytest.raises(OSError, match="unconfirmed"):
+        host.start()
+    assert not host.bound and host.writes == fail and host.tx == 4 + fail
+    with pytest.raises(RuntimeError):
+        host.start()
+    rig.driver.start.assert_not_called()

@@ -133,6 +133,11 @@ class TwinMonoInsert(_VerifiedInsert):
         return CompensationOutcome(Outcome.FAILED, self.compensation_setting,
                                    detail='The record tap is fixed for this device session')
 
+    def _staged_observations(self, chain):
+        # The isolated bench only accepts inline profiles. The offline
+        # compiler overrides this for the pinned four-lane rehearsal.
+        raise ValueError('one inline mono effect on DSP 1 required')
+
     def _compose(self, sources, channels, compensation=None, record_pre=None):
         dry = not self.record
         state = self.publisher.state
@@ -149,7 +154,7 @@ class TwinMonoInsert(_VerifiedInsert):
             raise ValueError('effect exceeds the existing record delay budget')
         chain, args, order = super()._compose(sources, channels, delay, dry)
         if (chain.render_ids != (self.render_id,) or args['render_id'] != self.render_id
-                or args['dsp'] != 1 or chain.needs_staging):
+                or args['dsp'] != 1):
             raise ValueError('one inline mono effect on DSP 1 required')
         # The unset input tap in REC comes from zero-filled strip storage.
         # Request both words explicitly before allowing START in either mode.
@@ -162,6 +167,7 @@ class TwinMonoInsert(_VerifiedInsert):
         strip = ((0, 7, (INPUT_CARRIER,)),) if self.virtual_inputs else ()
         if self.console_input is not None:
             strip = ((0, 7, (MIC_CARRIER,)),)
-        observations = tuple(dict.fromkeys((*chain.observations, *taps, *strip)))
+        extra = self._staged_observations(chain) if chain.needs_staging else ()
+        observations = tuple(dict.fromkeys((*chain.observations, *extra, *taps, *strip)))
         args['stage'] = True
         return replace(chain, observations=observations), args, order

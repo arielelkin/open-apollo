@@ -458,5 +458,19 @@
     "labels": ["Wet/Dry Mix", "Distance", "Diffusion", "LF Gain", "HF Gain"],
     "steps": [[], [], [], [], []],
     "ids": ["mix", "distance", "diffusion", "low", "high"]
+  },
+  "ampeg": {
+    "ids": ["input", "soak", "recording", "type", "ultrahi", "ultralo", "volume", "treble", "bass", "bypass"],
+    "strides": [500, 500, 1, 1, 1, 1, 500, 1000, 1000, 1],
+    "title": "UAD Ampeg SVTVR Classic",
+    "id": 2248,
+    "code": 38,
+    "category": "Distortion",
+    "live_only": true,
+    "ordinals": [2, 3, 4, 5, 6, 7, 8, 9, 10, 0],
+    "maxima": [10000, 10000, 2, 1, 1, 1, 10000, 10000, 10000, 1],
+    "defaults": [5000, 9500, 0, 0, 0, 1, 5000, 5000, 5000, 0],
+    "labels": ["Input", "Power Soak", "Recording Chain", "Input Type", "Ultra High", "Ultra Low", "Volume", "Treble", "Bass", "Amp Bypass"],
+    "steps": [[], [], ["01Rec", "02Rec", "EMPTY"], ["Normal", "Bright"], ["Off", "On"], ["Off", "On"], [], [], [], ["Off", "On"]]
   }
 }

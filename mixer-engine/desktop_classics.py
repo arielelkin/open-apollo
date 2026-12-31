@@ -7,6 +7,7 @@ owner's installation is read here. The mapper runs outside the service.
 """
 import hashlib
 import json
+import struct
 from typing import NamedTuple
 
 
@@ -50,6 +51,9 @@ PROFILES = {
     "cs1": Profile(28, 2064,
                    "da2585fd057ca426a799b5a2effd7be3c5d4caa58308dccdf05da334ea382022",
                    "aa8ab4aec39b9bb4dd076f38af788c27d9099004eeb21d67063357fd0141f7cc"),
+    "ampeg": Profile(38, 2248,
+                     "db39588e05b8160f99f60df8ac3fd939482b559b819e50139b8ca9ef3dcd5e0a",
+                     "76a46646900b248ee4ce8a54d077ea3df543e23205857b5f57cc23911394a4f2"),
     "realverb": Profile(37, 2066,
                         "882730ccd85af7cf0c4507a263c8440968c0839043dba18030f1734b61576f5f",
                         "c8fda413f3836c2abae18470589ddfdc546d0d5fedec94a241432559131401e4"),
@@ -98,8 +102,25 @@ PROFILES = {
 # fixed cold-session insert on older installations.
 NEVE88 = frozenset(("neve88legacy", "neve88"))
 GRID = frozenset(("maag", "helios", "pultecpro", "ua610b", "inflator", "envolution", "raw", "subsynth",
-                  "moog", "moogse", "moogxl", "cs1", "realverb"))
+                  "moog", "moogse", "moogxl", "cs1", "realverb", "ampeg"))
 LIVE_ONLY = NEVE88 | GRID
+
+
+# The full transcript pin also covers all observations, modules and scratch.
+# These separate pins are shared by the compiler and sparse offline driver.
+_AMPEG_PAGES = (
+    (994, "2fd627edbd84943215dc046213f882b6cd3d77628257d3633edc360532819a5c"),
+    (1008, "285f92578d3f561da740305fc9d41869ca4e8543ac15dea43622307c86fd68c9"),
+    (557, "4dcc3eeb0f4dbd9db0989686202097ef927ffa0fcee952e51cd6acacf0676c9c"),
+)
+
+
+def check_ampeg_page(index, words):
+    if index not in range(len(_AMPEG_PAGES)):
+        raise ValueError("unexpected Ampeg initializer")
+    count, pin = _AMPEG_PAGES[index]
+    if len(words) != count or hashlib.sha256(struct.pack(f"<{count}I", *words)).hexdigest() != pin:
+        raise ValueError("Ampeg initializer differs")
 
 
 def startup(key, data):
@@ -109,6 +130,12 @@ def startup(key, data):
     calls = json.loads(data)
     if calls[0][1]["render_id"] != profile.render_id:
         raise ValueError("wrong board family")
+    if key == "ampeg":
+        if ([call[0] for call in calls[:3]] != ["create", "write", "write"]
+                or [call for call in calls[3:] if call[0] != "read"] != [["start"]]):
+            raise ValueError("unexpected staged startup")
+        for index, words in enumerate((calls[0][1]["commands"], calls[1][1], calls[2][1])):
+            check_ampeg_page(index, words)
     return calls
 
 

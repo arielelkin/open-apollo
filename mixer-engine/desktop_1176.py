@@ -432,7 +432,7 @@ class Host:
         self.handle = instance.handle
         if self.streaming:
             self._occupancy(True, staged=12)
-        phase = "before START"
+        started = False
         if self._editable:
             # Keep Direct interlocked until the entire factory bank matches.
             # The pinned final MIC carrier read completes the route checks.
@@ -445,6 +445,7 @@ class Host:
                     # Report only the location, never private coefficients.
                     index = next((i for i, (a, b) in enumerate(zip(actual, words)) if a != b),
                                  min(len(actual), len(words)))
+                    phase = "after START" if started else "before START"
                     raise RuntimeError(f"{self.label} startup readback differs {phase} "
                                        f"at row {row} offset {start + index}")
             elif action == "start":
@@ -468,9 +469,16 @@ class Host:
                     self._phase = "destroyed"
                     return False
                 self._occupancy(True)
-                phase = "after START"
+                started = True
             elif action == "write":
-                self._occupancy(True)
+                if not started:
+                    if self.key != "ampeg":
+                        raise RuntimeError("unexpected staged write")
+                    # An unrouted stage occupies one lane. No START until
+                    # both pages and all four route words are confirmed.
+                    self._occupancy(True, staged=12)
+                else:
+                    self._occupancy(True)
                 self.service_instance(instance, writes=args[0])
             else:
                 raise RuntimeError("unexpected startup operation")

@@ -352,6 +352,8 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 	 * On 2190 the offline Power On setter consumes sequence 63. EQ
 	 * Enable must republish that same wet mix in ua_neve_preset(). */
 	static const struct ua_mkii_classic mono[] = {
+		{ .id = 2248, .first_sequence = 1,
+		  .pin = "4a44e30234648a0151984a2ca98a1ecc0f6c3730769a1ebf6bca6a2edd0f4986" },
 		{ .id = 2121, .first_sequence = 2,
 		  .pin = "07ff1d19925de7e91b6cc769e35c7219d1450fe96adc5d6caed1acd7203e5621" },
 		{ .id = 2204, .first_sequence = 2,
@@ -407,6 +409,47 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 			return p;
 	}
 	return NULL;
+}
+
+/* Ampeg SVTVR Classic has two extra pages before route observations.
+ * Hash the checked, unrelocated LE32 words, including addresses and masks.
+ * The final block repeats the mono widths and wet tap already in CREATE. */
+#define UA_AMPEG_PAGES 2
+static bool ua_ampeg_pinned(const u32 *cmd, unsigned int nw, const char * const *pins,
+			     unsigned int count)
+{
+	u8 digest[32];
+	char hex[65];
+	unsigned int i;
+
+	sha256((const u8 *)cmd, nw * sizeof(*cmd), digest);
+	*bin2hex(hex, digest, sizeof(digest)) = 0;
+	for (i = 0; i < count; i++)
+		if (!strcmp(hex, pins[i]))
+			return true;
+	return false;
+}
+
+static bool ua_ampeg_initialize(unsigned int page, const u32 *cmd, unsigned int nw)
+{
+	static const char * const pins[UA_AMPEG_PAGES] = {
+		"285f92578d3f561da740305fc9d41869ca4e8543ac15dea43622307c86fd68c9",
+		"4dcc3eeb0f4dbd9db0989686202097ef927ffa0fcee952e51cd6acacf0676c9c",
+	};
+	static const u32 route[] = { 0x00140006, 0x06000001, 2, 1, 1, 4 };
+	unsigned int i, end;
+
+	if (page >= ARRAY_SIZE(pins) || nw != (page ? 557 : 1008))
+		return false;
+	end = page ? nw - ARRAY_SIZE(route) : nw;
+	if (page && memcmp(cmd + end, route, sizeof(route)))
+		return false;
+	/* ua_inst_check_cmds already established block boundaries and links.
+	 * Apart from that final repeat, only rows 11 through 15 are touched. */
+	for (i = 0; i < end; i += cmd[i] & 0xffff)
+		if (cmd[i + 1] >> 24 < 11 || cmd[i + 1] >> 24 > 15 || cmd[i + 2])
+			return false;
+	return i == end && ua_ampeg_pinned(cmd, nw, pins + page, 1);
 }
 
 struct ua_classic_span {
@@ -587,6 +630,24 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		if ((p->id == 2130 || p->id == 2120) && row >= 10 && row <= 13)
 			return (word == 3 && count == 3) || (word == 7 && count == 1);
 		switch (p->id) {
+		case 2248:
+			if (row < 9 || row > 15)
+				return AT(7,3,3) || AT(7,7,1) || AT(8,3,1);
+			if (AT(13,0,3) || (word == 3 && count == 3) ||
+			    ((word == 7 || word == 23) && count == 16))
+				return true;
+			if (row != 10 && row != 11)
+				return word == 39 && count == 9;
+			if ((word == 55 && count == 9) || (word == 39 && count == 16))
+				return true;
+			if (row == 11)
+				return AT(11,1392,2) ||
+				       (word >= 64 && word < 1392 && !(word % 16) && count == 16);
+			/* Skip the fixed cabinet sentinel at 213. */
+			return AT(10,208,5) || AT(10,214,16) || AT(10,230,16) ||
+			       AT(10,246,10) || AT(10,640,8) ||
+			       (count == 16 && !(word % 16) &&
+				((word >= 64 && word < 208) || (word >= 256 && word < 640)));
 		case 2121:
 			return AT(6,5,16) || AT(6,21,7) || AT(6,43,1) || AT(7,3,1) || AT(7,7,10);
 		case 2204:
@@ -672,6 +733,11 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 	if (!live && p->id != 2181)
 		return false;
 	switch (p->id) {
+	case 2248:
+		return (row == 10 && count == 16 && word >= 21 && word <= 197 && (word - 21) % 16 == 0) ||
+		       AT(10,216,1) || AT(10,421,5) || AT(10,436,5) || AT(10,471,1) ||
+		       AT(10,497,5) || AT(10,512,5) || AT(10,527,5) || AT(10,547,1) ||
+		       AT(11,38,2) || (row == 13 && word <= 2 && count == 1) || AT(13,28,5);
 	case 2121:
 		return AT(7,7,10);
 	case 2204:
@@ -1654,6 +1720,52 @@ static bool ua_grid_realverb(const u32 *cmd, unsigned int nw, u32 next, u32 *adv
 	return true;
 }
 
+/* Unsequenced native setters. Pin the complete three recording chains
+ * including their all-ones sentinel, and both input type batches. */
+static bool ua_ampeg_write(const u32 *cmd, unsigned int nw, u32 next)
+{
+	static const char * const cab[] = {
+		"636b043963fda4282372540d41b54a1e1009a3f6b537be5d31bed39c5f04d54a",
+		"47ceb304df2396a7688fe7dc2e21ae4616afff0ae0aad1474a365b8c333e7aec",
+		"b24d0b05f420700878517dad48f0bcf1264e5db3b4107f01f7f987844297ca8f",
+	};
+	static const char * const type[] = {
+		"940fbd3444dfa723b51cc19640ae08f1212a575e4f19423e6205fc4ea424c641",
+		"334f6d0c1acb19962ccd80709f4d2ba2235dbef57029823bd1e90bfd0eb44c73",
+	};
+	static const struct ua_classic_span volume[] = { {10,421,5}, {10,436,5}, {10,471,1} };
+	static const struct ua_classic_span tone[] = { {10,497,5}, {10,512,5}, {10,527,5}, {10,547,1} };
+
+	switch (nw) {
+	case 4:
+		if (cmd[0] != 0x00140004 || cmd[2])
+			return false;
+		switch (cmd[1]) {
+		case 0x0d000000:
+			return !cmd[3] || cmd[3] == ONE;
+		case 0x0d000001:
+			return cmd[3] >= 0x3dcccccd && cmd[3] <= 0x41200000;
+		case 0x0d000002:
+			return cmd[3] >= 0x3c23d70a && cmd[3] <= ONE;
+		}
+		return false;
+	case 8:
+		return ua_ampeg_pinned(cmd, nw, type, ARRAY_SIZE(type));
+	case 20:
+		return BATCH(volume, ONE) && !cmd[14] && !cmd[15] && cmd[19] == ONE;
+	case 28:
+		/* Only two terms in the first tone block may exceed unity. */
+		return ua_classic_batch(cmd, 8, tone, 1, 0x43800000, next) &&
+		       (cmd[3] & 0x7fffffff) <= ONE && (cmd[4] & 0x7fffffff) <= 0x42900000 &&
+		       (cmd[5] & 0x7fffffff) <= ONE && (cmd[7] & 0x7fffffff) <= ONE &&
+		       ua_classic_batch(cmd + 8, 20, tone + 1, 3, ONE, next) &&
+		       cmd[19] == ONE && !memchr_inv(cmd + 20, 0, 4 * sizeof(*cmd)) && cmd[27] == ONE;
+	case 220:
+		return ua_ampeg_pinned(cmd, nw, cab, ARRAY_SIZE(cab));
+	}
+	return false;
+}
+
 /* One native edit. The service validates full pre/post observations.
  * Most banks reserve two additional sequence numbers. Raw uses its
  * own counters, six per distortion edit and nine per gain edit.
@@ -1665,6 +1777,9 @@ static bool ua_classic_write(const struct ua_mkii_classic *p, const u32 *cmd,
 		return false;
 	*advance = 3;
 	switch (p->id) {
+	case 2248:
+		*advance = 0;
+		return ua_ampeg_write(cmd, nw, next);
 	case 2121:
 		return ua_grid_inflator(cmd, nw, next);
 	case 2204:

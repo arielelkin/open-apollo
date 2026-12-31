@@ -69,6 +69,7 @@ struct ua_plugin_inst {
 	u32 mkii_raw_output; /* Raw advances its two gain banks separately from Distortion */
 	u8 mkii_source; /* 1 MIC, 2 LINE, otherwise a non-input instance */
 	u8 mkii_widths; /* post-START directory and effect widths */
+	u8 mkii_ampeg_pages; /* acknowledged pre-START SERVICE pages on this handle */
 	u8 mkii_bx_ack; /* BX 20 matrix and per-mix confirmations */
 	u32 mkii_tap_words[2]; /* immutable full words from the staged command list */
 	u32 scratch_base[UA_POOLS];	/* baseline shared by this DSP's claims */
@@ -103,7 +104,8 @@ static unsigned int ua_mkii_route_mask(const struct ua_plugin_inst *in)
 
 static bool ua_mkii_route_confirmed(const struct ua_plugin_inst *in)
 {
-	return in->mkii_taps == ua_mkii_route_mask(in);
+	return in->mkii_taps == ua_mkii_route_mask(in) &&
+	       (in->render_id != 2248 || in->mkii_ampeg_pages == UA_AMPEG_PAGES);
 }
 
 /* One authoritative owner per physical strip, under ua->lock. */
@@ -1913,7 +1915,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	u32 word = req->reserved[0] & 0xffffff, probe[4];
 	const struct ua_mkii_classic *classic;
 	u32 advance = 0, bit = 0, expected = 0, *sequence = NULL;
-	bool raw_output = false;
+	bool raw_output = false, initializing = false;
 	bool resync = false, live, pultec;
 	u32 stops = 0, clock_changes = 0;
 	unsigned int dsp = 0;
@@ -1962,7 +1964,18 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		ret = -EPERM;
 		goto unlock;
 	}
-	if (in->mkii_chain.count) {
+	/* A single pinned Virtual CREATE needs two additional pages.
+	 * Reads cannot confirm the handle until both have completed. */
+	if (h->mkii_live_insert && in->render_id == 2248 && !in->started &&
+	    in->mkii_ampeg_pages < UA_AMPEG_PAGES) {
+		if (!nw || nr || h->mkii_virtual != 4 || classic->input || classic->stereo ||
+		    in->mkii_chain.count || in->mkii_taps || in->mkii_tap_words[0] ||
+		    in->mkii_tap_words[1] != 4) {
+			ret = -EPERM;
+			goto unlock;
+		}
+		initializing = true;
+	} else if (in->mkii_chain.count) {
 		if ((nw && ua_inst_check_cmds(in->rows, in->n_priv, cmd, nw) < 0) ||
 		    !ua_mkii_chain_service(in, row, word, nr, cmd, nw, &sequence,
 					   &advance, &bit, &expected)) {
@@ -2003,7 +2016,13 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		ret = sequence ? 0 : ua_inst_check_cmds(in->rows, in->n_priv, cmd, nw);
 		if (ret < 0)
 			goto unlock;
-		if (h->mkii_insert_id) {
+		if (initializing) {
+			if (!ua_ampeg_initialize(in->mkii_ampeg_pages, cmd, nw)) {
+				ret = -EPERM;
+				goto unlock;
+			}
+			h->payload_until = jiffies + msecs_to_jiffies(250);
+		} else if (h->mkii_insert_id) {
 			/* The driver checks the two BX20 calibration mixes in order.
 			 * Userspace must send silence and discard the Virtual return
 			 * through setup. The driver cannot verify PCM silence. */
@@ -2119,7 +2138,9 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 				ret = -EADDRINUSE;
 		}
 	}
-	if (!ret && (classic || pultec || in->mkii_source) && nw) {
+	if (!ret && initializing) {
+		in->mkii_ampeg_pages++;
+	} else if (!ret && (classic || pultec || in->mkii_source) && nw) {
 		if (classic && classic->stereo && classic->id == 2181 && in->mkii_sequence < 38)
 			in->mkii_bx_ack = 0;
 		if (sequence)

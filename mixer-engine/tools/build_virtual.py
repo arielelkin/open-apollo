@@ -26,6 +26,7 @@ import native_carrier as carrier
 # Original Windows inputs for UAD 12.0.0.602. Family IDs do not identify
 # individual variants. The class contract supplies title, ID and controls.
 DLLS = {
+    "ampeg": "76266b793d9d6892bd256ce22aed6ea05ea388e9f4eee630b98f42c19147ad1d",
     "moog": "45111b1215db7e36d2f60991a20580e5aaea77ebb866fb499b0e23d67c31bb40",
     "moogse": "04fa41a6c79650557a0f836987fa4afe0476b0215006f26cc6b756a685b4c298",
     "moogxl": "8d0cc4bef63c9dae16b9802f935447dbb97a71e8c4cd316dc70840207bfab6c5",
@@ -73,10 +74,21 @@ class Rehearsal(TwinMonoInsert):
         super().__init__(publisher, driver, provider, render_id=render_id, **kwargs)
         if render_id == 2181:
             self.compensation_setting = "Long"
-        elif render_id in (2190, 2122, 2226, 2066):
-            # Keep the 88RS, 610-B, bx_subsynth and RealVerb-Pro initializers, taps and active geometry intact.
-            # Omit redundant preset restores to fit one inline CREATE.
+        elif render_id in (2190, 2122, 2226, 2066, 2248):
+            # Preserve initializers, taps and active geometry. Omit only
+            # redundant restores. The Ampeg still needs two more pages.
             self.composer = partial(self.composer, compact_startup=True)
+
+    def _staged_observations(self, chain):
+        from native_chain_composer import _shadow
+
+        if (self.render_id != 2248 or not self.virtual_inputs or not self.record
+                or chain.record_tap_plan(False).observations != ((1, 4, (0,)), (6, 4, (4,)))):
+            raise ValueError("unexpected staged rehearsal")
+        # Mapper observations skip these three scalar setter destinations.
+        # Verify their initial values from the complete composed startup.
+        shadow = _shadow(chain.arguments["commands"])
+        return ((13, 0, tuple(shadow[13, i] for i in range(3))),)
 
 
 def checked_entry(manifest, key, spec):
