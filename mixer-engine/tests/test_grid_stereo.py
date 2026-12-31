@@ -16,7 +16,9 @@ from tools import build_grid_stereo as build
 from tools.build_virtual import Transcript, digest, encoded
 
 
-@pytest.mark.parametrize("key,code", (("inflatorst", 50), ("envolutionst", 51), ("maagst", 54)))
+@pytest.mark.parametrize("key,code", (
+    ("inflatorst", 50), ("envolutionst", 51), ("maagst", 54), ("pultecprost", 55), ("heliosst", 56),
+))
 def test_native_grid_requires_stereo_route_and_matching_title_and_pair(key, code):
     variant = grid.STEREO[key]
     spec = CATALOG[variant]
@@ -24,8 +26,9 @@ def test_native_grid_requires_stereo_route_and_matching_title_and_pair(key, code
     assert stereo.CODE == code and key not in desktop_classics.PROFILES
     with pytest.raises(KeyError):
         grid_stereo.for_key(variant)
-    source, mono = fixture(variant)
-    body = mono[grid._HEADER.size:]
+    source, template = fixture(key)
+    _, mono = fixture(variant)
+    body = template[grid._HEADER.size:]
     profiles, plans = [], []
     for pair, inputs in enumerate(stereo.PAIRS):
         calls = sample(inputs, spec["id"])
@@ -33,6 +36,9 @@ def test_native_grid_requires_stereo_route_and_matching_title_and_pair(key, code
         calls[1:1] = source[1:-1]
         data = encoded(calls)
         raw = grid.header(key, calls) + body
+        if key == "pultecprost":
+            with pytest.raises(ValueError):
+                load(key, calls, grid.header(key, calls) + mono[grid._HEADER.size:])
         profiles.append(stereo.PROFILES[pair]._replace(startup=digest(data), controls=digest(raw)))
         table = load(key, calls, raw)
         records = []
@@ -46,6 +52,14 @@ def test_native_grid_requires_stereo_route_and_matching_title_and_pair(key, code
                 assert len(edit.words) == (12 if index in (5, 6) else 4)
                 offsets = [25, 35] if index in (5, 6) else [36 if index == 7 else 30 + index]
                 assert [o for _, o, _ in edit.after] == offsets
+            elif key == "pultecprost":
+                assert len(edit.words) == (28 if index < 4 else 31)
+                assert edit.words[3] == edit.words[-1] == 42 + 3 * len(records)
+                assert edit.words[5] == (0x0d00001f if index < 4 else 0x0d000008)
+            elif key == "heliosst":
+                assert len(edit.words) == 50
+                assert edit.words[3] == edit.words[33] == 24 + 6 * len(records)
+                assert edit.words[37] == edit.words[-1] == edit.words[3] + 1
             else:
                 assert len(edit.words) == (40 if key == "inflatorst" else 140)
                 assert edit.words[3] == edit.words[-1] == 2 + 3 * len(records)
@@ -83,6 +97,7 @@ def test_native_grid_requires_stereo_route_and_matching_title_and_pair(key, code
 
 @pytest.mark.parametrize("key,session", (
     ("inflator", build.Inflator), ("envolution", build.Envolution), ("maag", build.Maag),
+    ("pultecpro", build.PultecPro), ("helios", build.Helios),
 ))
 def test_unexposed_controls_must_match_the_factory_preset(key, session):
     spec = CATALOG[key]
@@ -104,6 +119,7 @@ def test_unexposed_controls_must_match_the_factory_preset(key, session):
 
 @pytest.mark.parametrize("key,count,delay", (
     ("inflatorst", 1114, 200), ("envolutionst", 1159, 178), ("maagst", 353, 200),
+    ("pultecprost", 3729, 169), ("heliosst", 1949, 169),
 ))
 @pytest.mark.parametrize("pair", (0, 1))
 def test_private_rehearsal(key, count, delay, pair):
@@ -152,7 +168,7 @@ def test_private_rehearsal(key, count, delay, pair):
     assert build.grid.compile_records(key, spec, calls, records) == raw
     driver.memory[table.observations[0][:2]] ^= 1
     with pytest.raises(RuntimeError, match="prior coefficients"):
-        controls.service((0, *table.values[1:]))
+        controls.service((0 if table.values[0] else spec["maxima"][0], *table.values[1:]))
     with pytest.raises(RuntimeError, match="retired"):
         controls.verify()
     driver.destroy(instance)

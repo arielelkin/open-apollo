@@ -1218,7 +1218,12 @@ struct ua_plugin_private {
  * recipes. Both use the same width checks and republish the full
  * control bank per edit, starting at 2 and advancing by three.
  * mkii_maagst=1 adds stereo Maag EQ4 with the same width checks,
- * unsequenced scalar edits and a combined Air Gain and Band update. */
+ * unsequenced scalar edits and a combined Air Gain and Band update.
+ * mkii_pultecprost=1 and mkii_heliosst=1 admit stereo Pultec-Pro Legacy
+ * and Helios Type 69 Legacy under the same width checks. Pultec-Pro
+ * advances by three from 42. EQP edits use 17 coefficients and MEQ
+ * edits use 20. Helios updates both banks on every edit
+ * and advances by six from 24. */
 #define UA_PLUGIN_CREATE_F_STAGE	(1u << 2)
 /* START/STAGE chain: Mic carrier followed by one to four licensed effects. */
 #define UA_PLUGIN_CREATE_F_CHAIN	(1u << 3)

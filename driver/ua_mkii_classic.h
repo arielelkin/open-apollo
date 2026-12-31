@@ -374,6 +374,10 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 		  .pin = "6ff0d2d3f93f0ac9bff320c4b78f798ee4983b6b2f5d032f532d8f79db1a02aa" }, /* Envolution */
 		{ .id = 2153, .first_sequence = 1, .stereo = true,
 		  .pin = "fe29e65e619755fee79ff320458e8149debc3985f7e67ff64a35b63c2f3c440b" }, /* Maag EQ4 */
+		{ .id = 2076, .first_sequence = 42, .stereo = true,
+		  .pin = "c4bb4e1d19bde883617a7995c3716a20321dd74326b1393973415970984b4c5f" },
+		{ .id = 2077, .first_sequence = 24, .stereo = true,
+		  .pin = "95a6cd5165d0ef8deea3821ea44ddeca86e790177df6c038d9b5ac1edad152fa" },
 		{ .id = 2190, .first_sequence = 64, .stereo = true,
 		  .pin = "513b6c0f96031f9e83c79eef55ef35e393e51ec491f3a56069ab454640c94550" },
 	};
@@ -720,6 +724,10 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 				(word == 23 && count == 15));
 		case 2076:
 		case 2077:
+			if (p->id == 2076 && p->stereo)
+				return AT(6,17,6) || AT(6,24,2) || AT(10,3,1) || AT(10,7,4) ||
+				       AT(13,3,1) || AT(13,7,16) || AT(13,23,5) ||
+				       AT(13,31,16) || AT(13,47,8);
 			return AT(6,24,2) || AT(10,3,1) || AT(10,7,4) || AT(13,3,1) ||
 			       AT(13,7,16) || AT(13,23,16) ||
 			       (p->id == 2076 ? AT(6,17,6) || AT(13,39,16) : AT(6,19,4) || AT(13,40,1));
@@ -798,6 +806,9 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		return AT(13,25,13) || AT(13,25,5) ||
 		       (row == 13 && word >= 30 && word <= 36 && count == 1);
 	case 2076:
+		if (p->stereo)
+			return AT(10,7,4) || AT(13,7,16) || AT(13,23,5) || AT(13,31,16) ||
+			       AT(13,47,1) || AT(13,54,1) || AT(13,7,1);
 		return AT(10,7,4) || AT(13,7,16) || AT(13,23,16) || AT(13,39,9) || AT(13,54,1) ||
 		       AT(13,7,1) || AT(13,28,16) || AT(13,44,4) || AT(13,23,5);
 	case 2077:
@@ -1290,10 +1301,15 @@ static bool ua_neve_write(const u32 *cmd, unsigned int nw, u32 next, u32 *advanc
 }
 #undef NEVE_BATCH
 
-/* EQP and MEQ on the Pro have separate 20-word coefficient banks.
+/* Pultec-Pro EQP edits omit the first three words in stereo.
+ * MEQ edits retain the same 20 words for both widths.
  * Helios always republishes its phase and level in a second atomic group. */
-static bool ua_grid_eq(u32 id, const u32 *cmd, unsigned int nw, u32 next, u32 *advance)
+static bool ua_grid_eq(const struct ua_mkii_classic *p, const u32 *cmd, unsigned int nw,
+		       u32 next, u32 *advance)
 {
+	static const struct ua_classic_span eqp_stereo[] = {
+		{13,7,MARK}, {13,31,17}, {13,54,MARK},
+	};
 	static const struct ua_classic_span eqp[] = {
 		{13,7,MARK}, {13,28,20}, {13,54,MARK},
 	};
@@ -1307,7 +1323,7 @@ static bool ua_grid_eq(u32 id, const u32 *cmd, unsigned int nw, u32 next, u32 *a
 	static const struct ua_classic_span air[] = { {13,25,5}, {13,35,1} };
 	unsigned int i;
 
-	switch (id) {
+	switch (p->id) {
 	case 2153:
 		*advance = 0;
 		if (nw == 4 && cmd[0] == 0x00140004 && !cmd[2]) {
@@ -1318,9 +1334,11 @@ static bool ua_grid_eq(u32 id, const u32 *cmd, unsigned int nw, u32 next, u32 *a
 		}
 		return BATCH(air, 0x41200000) && !cmd[6] && !cmd[7] && cmd[11] <= ONE;
 	case 2076:
+		if (p->stereo && nw == 28)
+			return !cmd[7] && BATCH(eqp_stereo, 0x40000000);
 		return nw == 31 && !cmd[7] &&
 		       (BATCH(meq, 0x40000000) ||
-			(BATCH(eqp, 0x40000000) && cmd[8] == ONE && !cmd[9] && !cmd[10]));
+			(!p->stereo && BATCH(eqp, 0x40000000) && cmd[8] == ONE && !cmd[9] && !cmd[10]));
 	case 2077:
 		*advance = 6;
 		if (!BATCH(helios, 0x40a00000) || cmd[7] || cmd[41] ||
@@ -1834,7 +1852,7 @@ static bool ua_classic_write(const struct ua_mkii_classic *p, const u32 *cmd,
 	case 2153:
 	case 2076:
 	case 2077:
-		return ua_grid_eq(p->id, cmd, nw, next, advance);
+		return ua_grid_eq(p, cmd, nw, next, advance);
 	case 2122:
 		return ua_grid_tube(cmd, nw, next, advance);
 	case 2080:

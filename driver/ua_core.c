@@ -150,6 +150,8 @@ MODULE_INFO(mkii_neve88legst, "1");
 MODULE_INFO(mkii_inflatorst, "1");
 MODULE_INFO(mkii_envolutionst, "1");
 MODULE_INFO(mkii_maagst, "1");
+MODULE_INFO(mkii_pultecprost, "1");
+MODULE_INFO(mkii_heliosst, "1");
 MODULE_INFO(mkii_neve88st, "1");
 /* Revision 2 pins the powered 2190 mix and starts EQ edits at 64. */
 MODULE_INFO(mkii_neve88, "3");

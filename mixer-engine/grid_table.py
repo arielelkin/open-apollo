@@ -8,9 +8,12 @@ from typing import NamedTuple
 from classic_table import Edit, _encode, _observe, _startup_hash, stereo_pair
 
 
-# These stereo setters share the mono geometry. Keep their routes,
-# starts and banks separate, even when the coefficient cells are identical.
-STEREO = {"inflatorst": "inflator", "envolutionst": "envolution", "maagst": "maag"}
+# Keep stereo routes, starts and banks separate even when the coefficient
+# cells are identical. Pultec-Pro also has a shorter stereo EQP block.
+STEREO = {
+    "inflatorst": "inflator", "envolutionst": "envolution", "maagst": "maag",
+    "pultecprost": "pultecpro", "heliosst": "helios",
+}
 
 
 class Group(NamedTuple):
@@ -102,8 +105,8 @@ _HELIOS_READ = ((10, 7, 4), (13, 7, 16), (13, 23, 8), (13, 40, 1))
 _AIR = ((13, 25, 5), (13, 35, 1))
 
 
-def _pultec(indices, offset):
-    payload = ((13, offset, 20),)
+def _pultec(indices, offset, count=20):
+    payload = ((13, offset, count),)
     return Group(indices, payload, ((13, 7, 0), *payload, (13, 54, 0)))
 
 
@@ -223,6 +226,17 @@ LAYOUTS = {
         Group((1, 2), _BANDS, ((7, 7, 0), *_BANDS, (7, 50, 0), *_tail(-1))),
         Group((3, 4), _OUTPUT, ((10, 7, 0), *_OUTPUT, (10, 20, 0))))),
 }
+
+
+# The stereo EQP setter skips row 13 words 28 through 30 on reads and writes.
+_PULTEC_STEREO = Layout(2076, 42, ((10, 7, 4), *_runs(13, 7, 28), *_runs(13, 31, 48), (13, 54, 1)),
+                        (_pultec((0, 1, 2, 3), 31, 17), _pultec((4, 5, 6), 8)))
+
+
+def layout_for(key):
+    if key == "pultecprost":
+        return _PULTEC_STEREO
+    return LAYOUTS.get(STEREO.get(key, key))
 
 
 # Some factory values cannot be reproduced by a normalized setter. Raw
@@ -382,7 +396,7 @@ class _Table(Grid):
 
 
 def load_table(raw_bytes, expected_sha256, *, key, startup):
-    layout = LAYOUTS.get(STEREO.get(key, key))
+    layout = layout_for(key)
     if (layout is None or type(raw_bytes) is not bytes or hashlib.sha256(raw_bytes).hexdigest() != expected_sha256
             or not startup or startup[0][0] != "create" or startup[0][1]["render_id"] != layout.render_id
             or not raw_bytes.startswith(header(key, startup))):

@@ -91,6 +91,8 @@ static int ua_mkii_stereo_delay(u32 id)
 	case 2181: /* BX 20 */
 		return 26;
 	case 2067: /* EQP-1A Legacy */
+	case 2076: /* Pultec-Pro Legacy */
+	case 2077: /* Helios Type 69 Legacy */
 		return 169;
 	case 2130: /* LA-2A Collection */
 		return 144;

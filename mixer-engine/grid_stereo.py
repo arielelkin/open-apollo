@@ -38,4 +38,20 @@ _PINS = {
                 "49cd6463f0d706cd2a3b850d7b9af235cd098f429a4fd22d87c838f79852a6fd",
                 "b96b04d5a50bf60656855231d4a7770ed55c487ad503024e860796a178c2a0dd"),
     ),
+    "heliosst": (
+        Profile(56, 2077,
+                "97c6033d1cc76c81c46a5239d8a9688f593f4ace00928ff559c161844c38ad88",
+                "a9741f72225eab1e6ed515d3ee4cc134c7908d344930cd8ae515ccf3d359bcd6"),
+        Profile(56, 2077,
+                "aaecea80aafd9e38c89a64fb884fc45025a351fd8e53aa2d8c62895b47cc8859",
+                "7e622dc51293ea632409c64822efeab4f2a20676f3c076352ec5179cc833d9ce"),
+    ),
+    "pultecprost": (
+        Profile(55, 2076,
+                "63167518262fa5f0f65c72d133031accd05d194c3681c07ea83929a901d5fa9b",
+                "34091ba968431a99b3c2b086073ae27c139dee3d6f92434c7c6c64f9ebbfedda"),
+        Profile(55, 2076,
+                "779dc50f67a28cad742cdfe749305ace2919b0eb27f11e4a3bfa1bbb815a1532",
+                "df40605152fbe20afb5624a325704bfb46a308fca307bccd12b6c431362f1e29"),
+    ),
 }

@@ -74,7 +74,7 @@ def capture_session(key, spec, groups, startup, provider, state, driver, tx, con
 def compile_records(key, spec, startup, records):
     import grid_table as table
 
-    layout = table.LAYOUTS[table.STEREO.get(key, key)]
+    layout = table.layout_for(key)
     axes = tuple(zip(spec["maxima"], spec["strides"], spec["defaults"], strict=True))
     grid = table.Grid(layout, axes)
     banks = {g: [None] * grid.size(g) for g in layout.groups}

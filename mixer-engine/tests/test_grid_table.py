@@ -16,8 +16,8 @@ TITLES = tuple(grid.LAYOUTS)
 
 
 def fixture(key):
-    spec = CATALOG[key]
-    layout = grid.LAYOUTS[key]
+    spec = CATALOG[grid.STEREO.get(key, key)]
+    layout = grid.layout_for(key)
     axes = tuple(zip(spec["maxima"], spec["strides"], spec["defaults"], strict=True))
     plan = grid.Grid(layout, axes)
     calls = [["create", {"render_id": spec["id"], "input_pair": [24, 32]}],

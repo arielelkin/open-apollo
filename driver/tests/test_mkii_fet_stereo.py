@@ -16,7 +16,7 @@ def paired_source(monkeypatch):
     # Keep synthetic link words above the editable 1176 control ranges.
     rows = [[1, 10, 0xffffffff, 0], [1, 30, 6, 0],
             *[[3, 2048, 0x01000000 + k, 2] for k in (14, 15, 6, 7)],
-            [1, 220, 8, 0], *[[1, 51, 0x06000000 + k, 0] for k in range(200, 213)]]
+            [1, 220, 8, 0], *[[1, 55, 0x06000000 + k, 0] for k in range(200, 213)]]
     code = driver + stereo.PAIR_IO + 'static struct ua_plugin_private test_rows[] = {' + ','.join(
         '{' + ','.join(map(str, r)) + '}' for r in rows) + '};\n'
     ln_rows = rows[:6] + [
@@ -27,7 +27,8 @@ def paired_source(monkeypatch):
     # Give the two 2120 test recipes distinct bodies under the same board ID.
     pins = {}
     for index, (rid, delay) in enumerate(((2070, 200), (2120, 145), (2120, 145), (2121, 200), (2204, 178),
-                                          (2054, 200), (2080, 200), (2153, 200), (2190, 145))):
+                                          (2054, 200), (2080, 200), (2153, 200), (2190, 145),
+                                          (2076, 169), (2077, 169))):
         cmd = [0x14000a, 0, 0xa4, 0x40000000, 2, 2, 0x22, 2, 0x83e, rid,
                0x140007, 0x01000000, 0xc, 0x40000000, 2, 2, 256,
                0x140004, 0x01000010, 0, delay,
@@ -36,9 +37,10 @@ def paired_source(monkeypatch):
             render_id=rid, scratch=[512, 288, 0], private_rows=ln_rows if rid == 2054 else rows, commands=cmd,
             resources=[live.module(64, 0xf00001, 0x02000000, 3), live.module(60, 0xf00002, 1, 2)])))
         code += live.strips.c_words(f"recipe{index}", cmd).replace("const ", "")
-    profiles, n = re.subn(r'(\.id = (2070|2120|2121|2204|2054|2080|2153|2190), .*\.stereo = true,\s*\.pin = ")[0-9a-f]{64}',
-                          lambda match: match[1] + pins[match[2]].pop(0), profiles)
-    assert n == 9
+    titles = "|".join(pins)
+    pattern = rf'(\.id = ({titles}), .*\.stereo = true,\s*\.pin = ")[0-9a-f]{{64}}'
+    profiles, n = re.subn(pattern, lambda match: match[1] + pins[match[2]].pop(0), profiles)
+    assert n == 11
     # Compare Envolution's locked envelope words to synthetic zeros.
     profiles = profiles.replace("c78d4628e9bc854028dd60de0a59dc119594d029d025bec58883c79aef36e8ce",
                                 hashlib.sha256(bytes(8 * 4)).hexdigest())
@@ -61,12 +63,15 @@ def paired_source(monkeypatch):
             words.extend(_encode(row, offset, [fixed.get(offset + j, 0) for j in range(count)]))
     assert len(words) == 500
     code += live.strips.c_words("timing", words).replace("const ", "")
-    from grid_table import LAYOUTS
+    from grid_table import layout_for
     for key, group, ones, size in (("inflator", 0, (10, 11), 40), ("envolution", 0, (8, 9), 140),
-                                   ("maag", 5, (35,), 12)):
+                                   ("maag", 5, (35,), 12), ("helios", 0, (), 50),
+                                   ("pultecpro", 0, (29,), 31), ("pultecprost", 0, (), 28)):
         words = []
-        for row, offset, count in LAYOUTS[key].groups[group].writes:
-            data = [2] if not count else [0x3f800000 if offset + i in ones else 0 for i in range(count)]
+        layout = layout_for(key)
+        for row, offset, count in layout.groups[group].writes:
+            data = ([layout.first - count] if count <= 0 else
+                    [0x3f800000 if offset + i in ones else 0 for i in range(count)])
             words.extend(_encode(row, offset, data))
         assert len(words) == size
         code += live.strips.c_words(key, words).replace("const ", "")
@@ -74,7 +79,8 @@ def paired_source(monkeypatch):
 
 
 def test_paired_inserts(monkeypatch):
-    for key in ("1176sest", "revast", "aest", "inflatorst", "envolutionst", "lnst", "neve88legst", "maagst", "neve88st"):
+    for key in ("1176sest", "revast", "aest", "inflatorst", "envolutionst", "lnst", "neve88legst", "maagst",
+                "neve88st", "pultecprost", "heliosst"):
         assert f'MODULE_INFO(mkii_{key}, "1");' in csrc.source("ua_core.c")
     live.swap.run(paired_source(monkeypatch) + r'''
 #define W(w,v) 0x140004, 0x06000000|(w), 0, v
@@ -97,6 +103,8 @@ static const struct test_recipe recipes[]={
     {recipe6, eq, ARRAY_SIZE(eq), 52, 130, 133, 7},
     {recipe7, maag, ARRAY_SIZE(maag), 54, 1, 1, 7},
     {recipe8, gate, ARRAY_SIZE(gate), 53, 64, 67, 18},
+    {recipe9, pultecprost, ARRAY_SIZE(pultecprost), 55, 42, 45, 7},
+    {recipe10, helios, ARRAY_SIZE(helios), 56, 24, 30, 41},
 };
 static struct ua_plugin_instance request(const struct test_recipe *profile, unsigned first)
 {
@@ -183,6 +191,14 @@ static void run(const struct test_recipe *profile)
         assert(edit_bx(&q,data,n)==-EPERM);
         assert(!read_bx(&q,0,1,width,2) && edit_bx(&q,data,n)==-EPERM);
         assert(!read_bx(&q,6,1,width,2));
+        if (data==pultecprost) {
+            /* The stereo EQP bank starts three words later. */
+            struct ua_mkii_classic mono={.id=2076};
+            u32 advance=0;
+            assert(ua_grid_eq(&mono,pultecpro,ARRAY_SIZE(pultecpro),42,&advance));
+            assert(!ua_grid_eq(&mono,data,n,42,&advance));
+            assert(edit_bx(&q,pultecpro,ARRAY_SIZE(pultecpro))==-EPERM);
+        }
         if (data==inflator)
             assert(edit_bx(&q,envolution,ARRAY_SIZE(envolution))==-EPERM);
         if (data==envolution)
@@ -227,6 +243,10 @@ static void run(const struct test_recipe *profile)
             assert(!edit_bx(&q,scalar,4) && in->mkii_sequence==1);
             scalar[3]=0;
             assert(edit_bx(&q,scalar,4)==-EPERM);
+        } else if (data==pultecprost || data==helios) {
+            const u32 zeros[16]={};
+            unsigned len=data==pultecprost ? 5 : 8, other=data==pultecprost ? 8 : 5;
+            assert(!read_bx(&q,13,23,zeros,len) && read_bx(&q,13,23,zeros,other)==-EPERM);
         } else if (!ln) {
             const u32 zeros[16]={};
             unsigned len=data==inflator ? 10 : 16;

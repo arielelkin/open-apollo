@@ -42,9 +42,31 @@ class Maag(paired.Rehearsal):
     hidden = {8: (10000, 10000)}
 
 
+class PultecPro(paired.Rehearsal):
+    effect_id = 2076
+    latency = 31
+    load = 675
+    setting = "Medium"
+    hidden = {
+        1: (32768, 0), 3: (32768, 0), 6: (32768, 0), 7: (2, 1), 8: (1, 1),
+        9: (1, 1), 10: (4, 0), 11: (32768, 0), 14: (4, 0), 16: (1, 1),
+    }
+
+
+class Helios(paired.Rehearsal):
+    effect_id = 2077
+    latency = 31
+    load = 601
+    setting = "Medium"
+    hidden = {0: (9, 4), 1: (32768, 0), 6: (1, 1), 9: (1, 1)}
+
+
 def learn(stereo, path, store, dsp, pair):
     key = grid_table.STEREO[stereo.KEY]
-    session = {"inflator": Inflator, "envolution": Envolution, "maag": Maag}[key]
+    session = {
+        "inflator": Inflator, "envolution": Envolution, "maag": Maag,
+        "pultecpro": PultecPro, "helios": Helios,
+    }[key]
     spec = json.loads((v.ROOT / "vst3/classics.json").read_bytes())[key]
     entry = v.checked_entry(json.loads((store / "manifest.json").read_bytes()), key, spec)
     mapper = partial(paired.mapped, latency=session.latency, load=session.load)
@@ -54,7 +76,7 @@ def learn(stereo, path, store, dsp, pair):
     recipe = stereo.startup(pair, startup)[0][1]
     files = v.module_files(recipe, provider, store)
     files["startup.json"] = startup
-    groups = tuple(g.indices for g in grid_table.LAYOUTS[key].groups)
+    groups = tuple(g.indices for g in grid_table.layout_for(stereo.KEY).groups)
     records = list(grid.capture_session(key, spec, groups, startup, provider, state, driver, tx, confirm,
                                         hidden=session.hidden))
     return files, records, spec
