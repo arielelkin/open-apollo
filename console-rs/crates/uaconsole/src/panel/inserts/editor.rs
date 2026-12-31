@@ -4,7 +4,7 @@ use engine_model::{InputEditor, InputEffect, InputPositions};
 mod catalog;
 mod neve;
 use plugin_ui::legacy::{LegacyEditor, SIZE};
-use plugin_ui::optical::OpticalPanel;
+use plugin_ui::catalog_panel::CatalogPanel;
 use plugin_ui::{ParamSnapshot, ParamSource};
 use rack::{Action, Draw};
 use std::time::{Duration, Instant};
@@ -24,7 +24,7 @@ struct Editor {
     effect: InputEffect,
     legacy: Option<(LegacyEditor, ParamSnapshot)>,
     neve: Option<plugin_ui::neve::NevePanel>,
-    artwork: Option<OpticalPanel>,
+    artwork: Option<CatalogPanel>,
     strip: Option<plugin_ui::neve::NeveStripPanel>,
     positions: InputPositions,
     drag: Option<(usize, u32)>,
@@ -167,7 +167,7 @@ impl Editor {
                 plugin_ui::neve::NeveStripPanel::locate(fx.effect == InputEffect::Neve88Legacy)
             } else { None },
             artwork: match fx.effect {
-                InputEffect::Catalog(key) => OpticalPanel::locate(key).filter(|panel| panel.control_count() == fx.positions.len()),
+                InputEffect::Catalog(key) => CatalogPanel::locate(key).filter(|panel| panel.control_count() == fx.positions.len()),
                 _ => None,
             },
             target,

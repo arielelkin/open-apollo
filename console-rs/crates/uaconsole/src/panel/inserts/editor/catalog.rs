@@ -30,7 +30,7 @@ fn readout(fx: InputEditor, width: f32) -> (usize, f32) {
     (cols, height)
 }
 
-pub(super) fn artwork_size(panel: &OpticalPanel, fx: InputEditor, area: Rect) -> Option<(f32, f32)> {
+pub(super) fn artwork_size(panel: &CatalogPanel, fx: InputEditor, area: Rect) -> Option<(f32, f32)> {
     let (native_w, native_h) = panel.size();
     let w = (area.w - 24.).clamp(0., native_w as f32);
     let (_, readout) = readout(fx, w);
@@ -46,7 +46,7 @@ pub(super) fn draw(
     fx: InputEditor,
     positions: InputPositions,
     active: Option<usize>,
-    artwork: Option<&OpticalPanel>,
+    artwork: Option<&CatalogPanel>,
 ) {
     ui.fill(face, BASE);
     let control = |i: usize, step: Option<f32>| {

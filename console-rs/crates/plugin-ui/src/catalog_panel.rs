@@ -232,7 +232,7 @@ fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Control>> {
     Some(controls)
 }
 
-pub struct OpticalPanel {
+pub struct CatalogPanel {
     panel: PluginPanel,
     assets: Assets,
     controls: Vec<Control>,
@@ -241,7 +241,7 @@ pub struct OpticalPanel {
     bounds: Rect,
 }
 
-impl OpticalPanel {
+impl CatalogPanel {
     pub fn locate(effect: &str) -> Option<Self> {
         Self::load(&PluginSpecLibrary::locate()?, effect)
     }
@@ -493,7 +493,7 @@ mod tests {
         let lib = PluginSpecLibrary::locate().unwrap();
         let cache = assets(&lib);
         for key in ["eqp", "eqpst", "maag", "maagst", "helios", "heliosst", "pultecpro", "pultecprost"] {
-            let panel = OpticalPanel::load(&lib, key).expect(key);
+            let panel = CatalogPanel::load(&lib, key).expect(key);
             let eq = equalizer(title(key).unwrap()).unwrap();
             let (w, h) = panel.size();
             let area = Rect::new(31., 13., w as f32 / 2., h as f32 / 2.);
@@ -588,7 +588,7 @@ mod tests {
         let lib = PluginSpecLibrary::locate().unwrap();
         let cache = assets(&lib);
         for (name, count) in [("grayst", 4), ("silver", 4), ("la2st", 3), ("la2ast", 3)] {
-            let panel = OpticalPanel::load(&lib, name).expect(name);
+            let panel = CatalogPanel::load(&lib, name).expect(name);
             let area = Rect::new(27., 10., 475., 160.);
             let mut ui = Ui::new(&cache);
             let regions = panel.build_with_steps(&mut ui, area, &[0.; 4], -1);
@@ -629,7 +629,7 @@ mod tests {
         let lib = PluginSpecLibrary::locate().unwrap();
         let cache = assets(&lib);
         for name in ["reva", "ae", "1176se", "lnst"] {
-            let panel = OpticalPanel::load(&lib, name).expect(name);
+            let panel = CatalogPanel::load(&lib, name).expect(name);
             let mut ui = Ui::new(&cache);
             let regions = panel.build_with_steps(&mut ui, panel.bounds, &[0.; 5], -1);
             assert!(ui.hits.is_empty());

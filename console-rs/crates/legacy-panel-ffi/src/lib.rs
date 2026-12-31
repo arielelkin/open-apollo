@@ -1,7 +1,7 @@
 //! Single-threaded host adapter. See legacy.h for the buffer sizes and ownership contract.
 use plugin_ui::legacy::{LegacyPanel, SIZE};
 use plugin_ui::neve::NevePanel;
-use plugin_ui::optical::OpticalPanel;
+use plugin_ui::catalog_panel::CatalogPanel;
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -84,7 +84,7 @@ pub unsafe extern "C" fn oa_legacy_hit(panel: *const LegacyPanel, x: i32, y: i32
 
 pub enum ClassicPanel {
     Neve(NevePanel),
-    Catalog(OpticalPanel),
+    Catalog(CatalogPanel),
 }
 
 impl ClassicPanel {
@@ -108,7 +108,7 @@ pub unsafe extern "C" fn oa_classic_create(key: *const c_char, width: *mut u32, 
         let panel = match key {
             "neve88" | "neve88st" => ClassicPanel::Neve(NevePanel::locate(false)?),
             "neve88legacy" | "neve88legst" => ClassicPanel::Neve(NevePanel::locate(true)?),
-            _ => ClassicPanel::Catalog(OpticalPanel::locate(key)?),
+            _ => ClassicPanel::Catalog(CatalogPanel::locate(key)?),
         };
         unsafe { (*width, *height) = panel.size() };
         Some(Box::into_raw(Box::new(panel)))
