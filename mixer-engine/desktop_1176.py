@@ -118,7 +118,7 @@ class Bundle:
 
 
 # Import only the paired adapters explicitly installed with the service.
-PAIRED_MODULES = {"bx20st": "bx20_stereo", "eqpst": "eqp_stereo"}
+PAIRED_MODULES = {"bx20st": "bx20_stereo", "eqpst": "eqp_stereo", "grayst": "gray_stereo"}
 
 
 def paired_profile(key):

@@ -6,6 +6,7 @@
 // delays catch a misplaced frame, swapped returns and shared queue state.
 struct Track {
     Connection endpoint;
+    const Title& spec;
     Insert plugin;
     unsigned lane, sequence, code, knob, previous = 0, blocks = 0, began = 0, replies = 0;
     unsigned run = 1;
@@ -25,8 +26,8 @@ struct Track {
     }
 
     Track(unsigned lane, unsigned seq, unsigned code, unsigned knob)
-        : plugin(title(code)), lane(lane), sequence(seq), code(code), knob(knob) {
-        check(endpoint.connect(title(code)));
+        : spec(title(code)), plugin(spec), lane(lane), sequence(seq), code(code), knob(knob) {
+        check(endpoint.connect(spec));
         plugin.setKnob(0, knob);
     }
     Message message(unsigned op) const { return {op, sequence, lane << 16 | code}; }
@@ -53,7 +54,7 @@ struct Track {
         // A pending fully wet send must never double the original mix.
         const bool wet = began && sample >= began * quantum + delay;
         const float ramp = wet ? std::min(1.f, float(due - began * quantum + 1) / quantum) : 0.f;
-        const float fallback = code == 12 && sample >= delay ? 1.f - ramp : 0.f;
+        const float fallback = spec.stereoInsert() && sample >= delay ? 1.f - ramp : 0.f;
         const float a = dry ? 1.f : fallback + ramp / (lane ? 4 : 2);
         const float b = dry ? 1.f : fallback + ramp / 4;
         check(std::abs(output[0] - a * left(due)) < 1e-6f);
@@ -74,7 +75,7 @@ struct Track {
             began = blocks;
         for (unsigned i = 0; i < quantum; ++i) {
             unsigned sample = blocks * quantum + i;
-            if (code == 11 || code == 12) {
+            if (spec.stereo) {
                 stereoSample(sample);
                 continue;
             }
@@ -106,6 +107,8 @@ struct Track {
         check(ticket[3] == knob || (previous && ticket[3] == previous));
         if (code == 12 && ticket[3] == 4096)
             check(ticket[4] == 2 && ticket[5] == 8192 && !ticket[6] && !ticket[7]);
+        if (code == 42 && ticket[3] == 4096)
+            check(ticket[4] == 8192 && ticket[5] == 1 && ticket[6] == 16384 && !ticket[7]);
         previous = ticket[3];
         uint32_t ack[]{ticket[0], ticket[1], ticket[2], 1, sequence * 100};
         check(send(edits, ack, sizeof(ack), MSG_NOSIGNAL) == sizeof(ack));
@@ -143,8 +146,10 @@ int main(int argc, char** argv) {
     const bool queuedInput = mode == "input-queue" || mode == "input-stop";
     const bool monoTail = mode == "mono-tail";
     const bool inputs = monoTail || mode == "input" || mode == "input-fault" || queuedInput;
-    const bool eqpst = mode == "eqpst" || mode == "input";
-    const bool stereo = eqpst || dryHold || mode == "tail" || mode == "stereo";
+    const bool grayst = mode == "grayst";
+    const bool paired = grayst || mode == "eqpst" || mode == "input";
+    const unsigned pairCode = grayst ? 42 : 12;
+    const bool stereo = paired || dryHold || mode == "tail" || mode == "stereo";
     check(argc == 1 || (argc == 2 && (stereo || mode == "four" || inputs)));
     const unsigned lanes = argc == 2 ? 4 : 2;
     auto name = "test-dual-" + std::to_string(getpid());
@@ -229,7 +234,9 @@ int main(int argc, char** argv) {
     };
     auto start = [&](LiveSession& session, char expected) {
         period = pilots = 0;
-        check(session.start(name.c_str(), monoTail ? "1176,cs1,realverb,gray" : eqpst ? "1176,gray,eqpst" : stereo ? "1176,gray,bx20st" : "1176,gray"));
+        check(session.start(name.c_str(), monoTail ? "1176,cs1,realverb,gray" :
+                            grayst ? "1176,gray,grayst" : paired ? "1176,gray,eqpst" :
+                            stereo ? "1176,gray,bx20st" : "1176,gray"));
         char result = 0;
         while (recv(ready[1], &result, 1, MSG_DONTWAIT) < 0) {
             check(errno == EAGAIN && period < 1500);
@@ -241,7 +248,7 @@ int main(int argc, char** argv) {
         LiveSession invalid(service[0], ready[0], 3);
         check(!invalid.start(name.c_str(), "1176"));
         LiveSession unsupported(service[0], ready[0], 2);
-        check(!unsupported.start(name.c_str(), eqpst ? "eqpst" : "bx20"));
+        check(!unsupported.start(name.c_str(), grayst ? "grayst" : paired ? "eqpst" : "bx20"));
     }
     int bad[2];
     check(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, bad));
@@ -700,7 +707,7 @@ int main(int argc, char** argv) {
             // retire the pair before ACTIVATE. Neither affects the monos.
             lag[3] = lag[2] + (seq == 3);
             silentLane = seq == 4 ? 3 : 4;
-            Track rejected(2, seq, eqpst ? 12 : 11, eqpst ? 1024 : 1);
+            Track rejected(2, seq, paired ? pairCode : 11, paired ? 1024 : 1);
             tracks[2] = &rejected;
             command(rejected.message(1));
             rejected.edits = reply(service[1], rejected.message(1));
@@ -714,14 +721,20 @@ int main(int argc, char** argv) {
             right.verified();
         }
         silentLane = 4;
-        if (eqpst) {
-            Track master(2, 5, 12, 1024);
+        if (paired) {
+            Track master(2, 5, pairCode, 1024);
             tracks[2] = &master;
             command(master.message(1));
             activate(master);
             master.plugin.setKnob(0, master.knob = 4096);
-            master.plugin.setKnob(1, 2);
-            master.plugin.setKnob(2, 8192);
+            if (grayst) {
+                master.plugin.setKnob(1, 8192);
+                master.plugin.setKnob(2, 1);
+                master.plugin.setKnob(3, 16384);
+            } else {
+                master.plugin.setKnob(1, 2);
+                master.plugin.setKnob(2, 8192);
+            }
             run(120);
             master.verified();
             master.bypass = master.blocks * quantum;

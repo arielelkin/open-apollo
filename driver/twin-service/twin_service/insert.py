@@ -37,7 +37,7 @@ def clear_resources():
                 continue
             start = ROOT / ("classic-" + key) / "startup.json"
             if key in PAIRED:
-                # Both pairs use the same seven modules.
+                # Both pairs use the same set of modules.
                 from desktop_1176 import paired_profile
                 trusted(start.parent, directory=True)
                 trusted(start.parent / "12", directory=True)
@@ -506,6 +506,7 @@ class LiveInsertLease(InsertLease):
             return True
         ids = {validation.INPUT_COST[INPUT_FX_CODES[c].split("-")[0]].startup.render_id
                for c in codes if c in INPUT_FX_CODES}
+        ids.update(PAIRED[PAIRED_CODES[c]].render_id for c in codes if c in PAIRED_CODES)
         optical = 2130 in ids or any(c in (2, 3, 4) for c in codes)
         fet = 2120 in ids or any(c in (6, 7) for c in codes)
         return codes.count(11) == 1 and not (optical and fet)

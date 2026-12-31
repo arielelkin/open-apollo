@@ -26,12 +26,14 @@ class PairedProfile(NamedTuple):
     code: int
     render_id: int
     adapter: str
+    modules: int
 
 
 # Paired inserts are live-only and never enter the fixed mono catalog.
 PAIRED = MappingProxyType({
-    "bx20st": PairedProfile(11, 2181, "bx20_stereo.py"),
-    "eqpst": PairedProfile(12, 2067, "eqp_stereo.py"),
+    "bx20st": PairedProfile(11, 2181, "bx20_stereo.py", 7),
+    "eqpst": PairedProfile(12, 2067, "eqp_stereo.py", 7),
+    "grayst": PairedProfile(42, 2130, "gray_stereo.py", 10),
 })
 PAIRED_CODES = MappingProxyType({profile.code: key for key, profile in PAIRED.items()})
 

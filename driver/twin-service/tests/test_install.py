@@ -503,7 +503,11 @@ class Install(Offline):
     def test_eqp_stereo_requires_two_pinned_pairs_and_driver_support(self):
         self.check_stereo_install("eqpst", "eqp_stereo.py")
 
+    def test_gray_stereo_requires_two_pinned_pairs_and_driver_support(self):
+        self.check_stereo_install("grayst", "gray_stereo.py")
+
     def check_stereo_install(self, key, adapter):
+        modules = 10 if key == "grayst" else 7
         engine = self.base / "mixer-engine"
         engine.mkdir()
         for file in (*install.HOST, *install.CLASSIC_HOST, adapter):
@@ -518,12 +522,12 @@ class Install(Offline):
         for leaf in ("12", "34"):
             (folder / leaf).mkdir()
             (folder / leaf / "startup.json").write_bytes(leaf.encode())
-            for i in range(7):
+            for i in range(modules):
                 (folder / leaf / f"{i}.bill").write_bytes(bytes([i]))
 
         def assets(path, *, pair):
             return {"startup.json": sha256((b"12", b"34")[pair]).hexdigest(),
-                    **{f"{i}.bill": sha256(bytes([i])).hexdigest() for i in range(7)}}
+                    **{f"{i}.bill": sha256(bytes([i])).hexdigest() for i in range(modules)}}
 
         self.use(patch.object(install, "classic_assets", side_effect=assets))
         self.info.update(mkii_relay_profile="1", mkii_desktop_insert="1", mkii_live_insert="1",
@@ -539,11 +543,11 @@ class Install(Offline):
         with self.assertRaisesRegex(RuntimeError, "four-lane inserts require"):
             install.write_tree(21, self.firmware, live_lanes=4, **opts)
         self.info["mkii_bx20st"] = "1"
-        if key == "eqpst":
-            self.info["mkii_eqpst"] = ""
-            with self.assertRaisesRegex(RuntimeError, "mkii_eqpst=1"):
+        if key != "bx20st":
+            self.info["mkii_" + key] = ""
+            with self.assertRaisesRegex(RuntimeError, f"mkii_{key}=1"):
                 install.write_tree(21, self.firmware, live_lanes=4, **opts)
-            self.info["mkii_eqpst"] = "1"
+            self.info["mkii_" + key] = "1"
         installed = install.write_tree(21, self.firmware, live_lanes=4, **opts)
         self.assertEqual(installed.keys(), install.installed_files(21).keys())
         self.assertIn(self.root / adapter, installed)

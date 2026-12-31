@@ -663,23 +663,26 @@ elapsed_hrtimer_play {self.generation}
             self.assertEqual(self.commands[0], "prepare")
             self.assertEqual(audio.daw_status, dict(daw="gray", active=False, unavailable=True))
 
-    def test_four_session_ignores_quarantined_titles_and_keeps_stereo_eq(self):
+    def test_four_session_ignores_quarantined_titles_and_keeps_paired_inserts(self):
         self.provision_live()
         (twin.profile.ROOT / "desktop-live-4").touch()
         (twin.profile.ROOT / "desktop-reve").touch()
         (twin.profile.ROOT / "desktop-bx20").touch()
         (twin.profile.ROOT / "desktop-bx20st").touch()
         (twin.profile.ROOT / "desktop-eqpst").touch()
+        (twin.profile.ROOT / "desktop-grayst").touch()
         with patch.object(twin, "installed_bundle", return_value=True), self.session() as audio:
             env = twin.sp.Popen.call_args.kwargs["env"]
             self.assertEqual(env["OA_LIVE_LANES"], "4")
-            self.assertEqual(env["OA_LIVE_KEYS"], "1176,gray,eqpst")
+            self.assertEqual(env["OA_LIVE_KEYS"], "1176,gray,eqpst,grayst")
             self.assertEqual(twin.validation.desktop_layout.call_args.kwargs, dict(insert=True, lanes=4))
             for key in ("bx20", "bx20st", "reve"):
                 self.assertFalse((self.root / f"{key}.active").exists())
             locator = self.root / "eqpst.active"
+            stereo = self.root / "grayst.active"
+            self.assertEqual(stereo.read_text(), locator.read_text())
             self.assertEqual(locator.read_text(), f"{os.geteuid()} {audio.insert}\n")
-            keys = ("1176,1176,gray", "1176,gray,eqpst", "eqpst,eqpst", "eqpst", None)
+            keys = ("1176,1176,gray", "1176,gray,eqpst", "eqpst,eqpst", "grayst,eqpst", "grayst", "eqpst", None)
             with patch.object(audio, "request", side_effect=keys):
                 for title in keys:
                     self.advance(3.1)
@@ -687,6 +690,7 @@ elapsed_hrtimer_play {self.generation}
                     self.assertEqual(audio.daw_status,
                                      dict(daw=title or "live", active=True, unavailable=False, daw_dynamic=True))
         self.assertFalse(locator.exists())
+        self.assertFalse(stereo.exists())
 
     def test_dual_session_follows_both_instances_without_republishing(self):
         self.provision_live()
@@ -694,6 +698,7 @@ elapsed_hrtimer_play {self.generation}
         (twin.profile.ROOT / "desktop-bx20").touch()
         (twin.profile.ROOT / "desktop-bx20st").touch()
         (twin.profile.ROOT / "desktop-eqpst").touch()
+        (twin.profile.ROOT / "desktop-grayst").touch()
         with patch.object(twin, "installed_bundle", return_value=True), self.session() as audio:
             env = twin.sp.Popen.call_args.kwargs["env"]
             self.assertEqual(env["OA_LIVE_LANES"], "2")
@@ -702,6 +707,7 @@ elapsed_hrtimer_play {self.generation}
             self.assertFalse((self.root / "bx20.active").exists())
             self.assertFalse((self.root / "bx20st.active").exists())
             self.assertFalse((self.root / "eqpst.active").exists())
+            self.assertFalse((self.root / "grayst.active").exists())
             keys = ("1176", "1176,1176", "1176", "gray,1176", "gray")
             with patch.object(audio, "request", side_effect=keys):
                 for title in keys:

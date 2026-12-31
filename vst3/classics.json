@@ -171,6 +171,19 @@
     "labels": ["LF Boost", "Low Freq", "HF Boost"],
     "steps": [[], ["20 Hz", "30 Hz", "60 Hz", "100 Hz"], []]
   },
+  "grayst": {
+    "ids": ["peak", "gain", "mode", "emphasis"],
+    "strides": [64, 64, 1, 64],
+    "title": "UAD Teletronix LA-2A Gray",
+    "id": 2130,
+    "code": 42,
+    "channels": 2,
+    "ordinals": [0, 1, 2, 3],
+    "maxima": [32768, 32768, 1, 32768],
+    "defaults": [7602, 9380, 0, 32768],
+    "labels": ["Peak Reduction", "Gain", "Comp/Limit", "Emphasis"],
+    "steps": [[], [], ["Comp", "Limit"], []]
+  },
   "maag": {
     "title": "UAD Maag EQ4",
     "id": 2153,

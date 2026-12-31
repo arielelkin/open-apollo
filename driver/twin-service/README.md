@@ -491,6 +491,14 @@ LF Boost, Low Freq and HF Boost edits over one control socket. ACTIVATE
 completes after readback. The wet-return exchange below applies only to
 BX 20.
 
+The optional **Teletronix LA-2A Gray Stereo** profile (`grayst`, class 42)
+uses the same four-lane placement and activation checks. It requires
+`--live-inserts --live-lanes 4 --classic grayst="$WORK/grayst"`,
+`mkii_grayst=1`, and private `12` and `34` directories with pair-specific
+startup and control digests and the same ten extra modules. One handle
+needs a current grant for render ID 2130. Installing stereo Gray grants
+no mono or physical input route. This profile has only been tested offline.
+
 One class 11 instance occupies Virtual 1/2 or 3/4. Use lane index 0 or 2
 respectively for its single lifecycle request and control socket. The
 owner confirms the stereo matrix and prepares dry calibration on both

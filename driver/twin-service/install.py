@@ -192,7 +192,7 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
                 # Crash cleanup identifies the staged modules from pair 12.
                 first, second = ({n: pin for n, pin in assets.items() if n.endswith(".bill")}
                                  for _, assets in groups)
-                need(first == second and len(first) == 7, f"unexpected {key} pair modules")
+                need(first == second and len(first) == PAIRED[key].modules, f"unexpected {key} pair modules")
             else:
                 groups = [("", classic_assets(folder))]
             for leaf, assets in groups:

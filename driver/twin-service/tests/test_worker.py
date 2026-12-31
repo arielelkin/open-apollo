@@ -260,7 +260,7 @@ class Session(Offline):
             "mkii_relay_profile": self.relay_profile,
             "mkii_desktop_insert": "1", "mkii_live_insert": "1", "mkii_live_lanes": "2",
             "mkii_live_four": "1", "mkii_live_direct": "1",
-            "mkii_eqpst": getattr(self, "eqp_marker", ""),
+            **getattr(self, "pair_markers", {}),
             "mkii_grid": "1", "mkii_ampeg": getattr(self, "ampeg_marker", ""),
             "mkii_bx20st": getattr(self, "stereo_marker", ""),
         }[field]
@@ -370,18 +370,30 @@ class Session(Offline):
         self.assertFalse(worker.MOD.exists())
 
     def test_eqp_pair_requires_additional_driver_support_at_load(self):
+        self.check_pair_driver("eqpst")
+
+    def test_gray_pair_requires_additional_driver_support_at_load(self):
+        self.check_pair_driver("grayst")
+
+    def check_pair_driver(self, key):
         self.module_params.update(profile.INSERT, ("mkii_classic", "mkii_live_insert", "mkii_live_lanes"))
-        self.relay_profile = self.stereo_marker = self.eqp_marker = "1"
-        for name in ("desktop-1176", "preamp-relays", "desktop-live", "desktop-live-4", "desktop-eqpst"):
+        self.relay_profile = self.stereo_marker = "1"
+        self.pair_markers = {"mkii_eqpst": "1", "mkii_grayst": "1"}
+        for name in ("desktop-1176", "preamp-relays", "desktop-live", "desktop-live-4", "desktop-" + key):
             marker = worker.ROOT / name
             marker.write_text(worker.digest(worker.MODULE))
             marker.chmod(0o600)
         with self.assertRaisesRegex(RuntimeError, "requires live inserts"):
-            self.device.request("prepare-eqpst")
+            self.device.request("prepare-" + key)
         self.device.request("prepare-live")
-        self.assertEqual(self.device.insert.paired, {"eqpst"})
-        self.eqp_marker = ""
-        with self.assertRaisesRegex(RuntimeError, "mkii_eqpst=1"):
+        self.assertEqual(self.device.insert.paired, {key})
+        self.assertTrue(self.device.title_authorized(key))
+        marker.unlink()
+        self.assertFalse(self.device.title_authorized(key))
+        marker.write_text(worker.digest(worker.MODULE))
+        marker.chmod(0o600)
+        self.pair_markers["mkii_" + key] = ""
+        with self.assertRaisesRegex(RuntimeError, f"mkii_{key}=1"):
             self.device.request("load")
         self.assertFalse(worker.MOD.exists())
 
@@ -1548,6 +1560,30 @@ class LiveInserts(LiveOwner):
             self.assertEqual(self.peer.recv(13), insert.FRAME.pack(insert.ACTIVATE | insert.REPLY, seq, status))
             self.exchange(insert.RELEASE, seq, code=code, status=0 if receipt == b"Q" else 2)
         self.hosts[-1].destroy.assert_not_called()
+
+    def test_gray_pair_uses_one_handle_and_blocks_both_rails(self):
+        self.paired()
+        self.profiles["grayst"] = SimpleNamespace(code=42, key="grayst", render_id=2130,
+                                                  modules=self.bundle.modules, allowed=True)
+        self.exchange(insert.LOAD, 1, code=1 << 16 | 42, status=1)
+        self.owner.live_title.assert_not_called()
+        self.exchange(insert.LOAD, 2, code=42)
+        self.lease.load_bundle.assert_called_with("grayst", pair=0)
+        self.exchange(insert.ACTIVATE, 2, code=42)
+        for seq, code in enumerate((2, 1 << 16 | 2, 12), 3):
+            self.exchange(insert.LOAD, seq, code=code, status=1)
+        self.assertEqual(len(self.hosts), 1)
+        self.exchange(insert.LOAD, 6, code=2 << 16 | 42)
+        self.lease.load_bundle.assert_called_with("grayst", pair=1)
+        self.exchange(insert.ACTIVATE, 6, code=2 << 16 | 42)
+        self.assertEqual(self.lease.active_key(), "grayst,grayst")
+        self.assertEqual([h.peers() for h in self.hosts], [(1, 2), (1, 2)])
+        self.exchange(insert.RELEASE, 2, code=42)
+        self.assertEqual(self.lease.active_key(), "grayst")
+        self.exchange(insert.RELEASE, 6, code=2 << 16 | 42)
+        counts = self.lease.counts()
+        self.assertEqual(counts.releases(), 10)
+        self.assertIn("retired on DSP input 26", counts.marker())
 
     def test_two_eqp_pairs_share_modules_until_last_release(self):
         self.paired()

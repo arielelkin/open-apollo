@@ -81,8 +81,10 @@ int main(int argc, char** argv) {
     const VST3::UID effect(0x7DF193AA, 0xD8694D4B, 0x80DFBC46, 0x27175500 | classCode);
     const VST3::UID controllerClass(0xAB3D4CAE, 0x6E834738, 0xB71C04A0, 0xB0F42200 | classCode);
     constexpr bool eqpst = std::string_view(OA_KEY) == "eqpst";
-    constexpr bool stereo = eqpst || std::string_view(OA_KEY) == "bx20st";
-    static_assert(compiledTitle.stereoInsert() == eqpst);
+    constexpr bool grayst = std::string_view(OA_KEY) == "grayst";
+    constexpr bool paired = eqpst || grayst;
+    constexpr bool stereo = paired || std::string_view(OA_KEY) == "bx20st";
+    static_assert(compiledTitle.stereoInsert() == paired);
     static_assert(compiledTitle.stereo == stereo);
     constexpr bool legacy = std::string_view(OA_KEY) == "neve88legacy";
     constexpr bool neve = std::string_view(OA_KEY) == "neve88";
@@ -104,9 +106,11 @@ int main(int argc, char** argv) {
         if (stereo || std::string_view(OA_KEY) == "eqp" || legacy || neve) {
             check(found->name() == (legacy ? "Open Apollo Neve 88RS Legacy" :
                                     neve ? "Open Apollo Neve 88RS" :
+                                    grayst ? "Open Apollo Teletronix LA-2A Gray Stereo" :
                                     eqpst ? "Open Apollo Pultec EQP-1A Legacy Stereo" :
                                     stereo ? "Open Apollo AKG BX 20 Stereo" : "Open Apollo Pultec EQP-1A Legacy"));
-            check(found->subCategoriesString() == (eqpst ? "Fx|EQ|Stereo" : stereo ? "Fx|Reverb|Stereo" : "Fx|EQ|Mono"));
+            check(found->subCategoriesString() == (grayst ? "Fx|Dynamics|Stereo" :
+                                                    eqpst ? "Fx|EQ|Stereo" : stereo ? "Fx|Reverb|Stereo" : "Fx|EQ|Mono"));
         }
     }
     auto component = factory.createInstance<IComponent>(effect);
@@ -324,14 +328,14 @@ int main(int argc, char** argv) {
         right = savedRight;
         for (unsigned i = 0; i <= delay; i += quantum) {
             process();
-            const bool dry = eqpst && i == delay;
+            const bool dry = paired && i == delay;
             check(data.outputs[0].silenceFlags == (dry ? 0u : 3u));
             for (int side : {0, 1})
                 for (unsigned j = 0; j < quantum; ++j)
                     check(data.outputs[0].channelBuffers32[side][j] == (dry ? (side ? -.25f : .5f) : 0.f));
         }
         check(owner.audio->demand.load() && !owner.audio->send.size());
-        if (eqpst) {
+        if (paired) {
             // Offline mode can begin before the first admission. Even a
             // pending insert must not turn a dry preview into a wet print.
             data.processMode = kOffline;
@@ -440,12 +444,12 @@ int main(int argc, char** argv) {
             std::fill_n(input[1], quantum, -.25f);
             process();
             check(owner.audio->send.pop(block) && block.index == n);
-            check(data.outputs[0].silenceFlags == (n == latency ? (eqpst ? 0u : 2u) : n == latency + 1 ? 1u : 3u));
+            check(data.outputs[0].silenceFlags == (n == latency ? (paired ? 0u : 2u) : n == latency + 1 ? 1u : 3u));
             for (unsigned i = 0; i < quantum; ++i) {
                 check(block.audio[i] == (n == 1 ? .5f : 0.f));
                 check(block.right[i] == (n == 0 ? -.25f : 0.f));
                 check(input[0][i] == (n == latency ? -.25f * (i + 1) / quantum : 0.f));
-                const float dry = eqpst && n == latency ? -.25f * (1.f - float(i + 1) / quantum) : 0.f;
+                const float dry = paired && n == latency ? -.25f * (1.f - float(i + 1) / quantum) : 0.f;
                 check(input[1][i] == (n == latency + 1 ? .5f : dry));
             }
             std::swap(block.audio, block.right);
@@ -482,7 +486,7 @@ int main(int argc, char** argv) {
     processor->setProcessing(true);
     ParameterChanges bypass;
     int32 index;
-    if (eqpst) {
+    if (paired) {
         // Full Mix stays silent when the processor cannot reach the DSP.
         for (auto mode : {kRealtime, kOffline}) {
             data.processMode = mode;

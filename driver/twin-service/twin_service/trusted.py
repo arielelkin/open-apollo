@@ -10,7 +10,7 @@ import re
 import stat
 import subprocess as sp
 
-from .profile import FIXED, FW, HOLD, INSERT, LOCK, MOD, PINS, ROOT, RULE, need
+from .profile import FIXED, FW, HOLD, INSERT, LOCK, MOD, PAIRED, PINS, ROOT, RULE, need
 
 STAGE_MARKER = ".open-apollo-twin"
 
@@ -158,8 +158,9 @@ def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_
              and info("mkii_live_inputs") == "1" and info("mkii_input_controls") == "1"
              and info("mkii_input_chains") == "1",
              "unsupported live input insert driver")
-    if "eqpst" in paired:
-        need(info("mkii_eqpst") == "1", "eqpst requires a driver with mkii_eqpst=1")
+    for key in PAIRED:
+        if key != "bx20st" and key in paired:
+            need(info("mkii_" + key) == "1", f"{key} requires a driver with mkii_{key}=1")
     if input_classics:
         need(live_inputs and info("mkii_input_classics") == "1",
              "additional physical input titles require mkii_input_classics=1")

@@ -151,6 +151,17 @@ the same desktop streams continued. Transport stayed stopped. The
 test covered routing and release. EQ response on program material,
 automation and stereo export still need hardware verification.
 
+### Stereo compressor
+
+**Open Apollo Teletronix LA-2A Gray Stereo** (`grayst`) uses one DSP
+instance on Virtual 1/2 or 3/4. Peak Reduction, Gain, Comp/Limit and
+Emphasis control both channels together. The original mono Gray retains
+its class ID and controls. The stereo bundle requires the optional
+[four-lane service profile](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session).
+The owner checks both returns for matching latency before activation.
+Software tests cover routing, control messages and delayed bypass.
+Hardware operation and the stereo compression response remain unverified.
+
 ### Printing the mix
 
 For a real-time export wait for **DSP connected** and **Synced**, and

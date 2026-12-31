@@ -66,6 +66,16 @@ class Profile(Offline):
             item, = (m for m in modules if m["id"] == key and m["required"])
             self.assertIn(pin, [v["sha256"] for v in item["known"]])
 
+    def test_paired_classes_match_stereo_processors_and_have_no_input_route(self):
+        specs = json.loads((HERE.parents[1] / "vst3/classics.json").read_bytes())
+        pairs = {key: spec for key, spec in specs.items() if spec.get("channels") == 2}
+        self.assertEqual(profile.PAIRED.keys(), pairs.keys())
+        self.assertEqual(profile.input_profiles(pairs), ())
+        for key, spec in pairs.items():
+            self.assertEqual(profile.PAIRED_CODES[spec["code"]], key)
+            self.assertEqual(profile.PAIRED[key].render_id, spec["id"])
+            self.assertFalse(profile.valid_chain((spec["code"],)))
+
     def test_pci_command_and_binding(self):
         dev = endpoint(self.pci / slot(32))
         (dev / "enable").write_text("0")
