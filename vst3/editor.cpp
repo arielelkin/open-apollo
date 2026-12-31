@@ -240,15 +240,33 @@ static_assert(ratioArea(lastRatio).x + ratioArea(lastRatio).w < width);
 static_assert(ratioHit(49, 239) == 0 && ratioHit(409, 239) == lastRatio / 2 && ratioHit(769, 239) == lastRatio);
 static_assert(ratioHit(ratioArea(1).x - 1, 239) == noEdit && ratioHit(49, 255) == noEdit);
 
+// Fit portrait preamps into the same usable height as a full channel strip.
+// Draw and hit-test the exact same pixel rectangle even at fractional host zoom.
+struct PanelFit {
+    int left, w, h;
+    bool contains(int x, int y) const { return x >= left && x < left + w && y >= 0 && y < h; }
+};
+
+PanelFit fitPanel(int available, int w, int h) {
+    const auto scale = std::min(double(available) / w, (700. * available / width) / h);
+    const int pixels = int(std::lround(w * scale));
+    return {(available - pixels) / 2, pixels, int(std::lround(h * scale))};
+}
+
+constexpr size_t readoutRows = knobCount > 10 ? 2 : 1;
+constexpr int readoutHeight = int(readoutRows) * 52;
+
 void readouts(cairo_t* c, double scale, const PanelValues& values, int active, int height) {
     cairo_save(c);
     cairo_scale(c, scale, scale);
     box(c, 0, 0, width, height, 0x20262b);
     cairo_select_font_face(c, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-    const int y = ratioBank ? 178 : height - 33;
-    constexpr double pitch = (width - 40.) / knobCount;
+    constexpr size_t columns = (knobCount + readoutRows - 1) / readoutRows;
     for (size_t i = 0; i < knobCount; ++i) {
-        const auto x = 20 + (i + .5) * pitch;
+        const auto row = i / columns;
+        const double pitch = (width - 40.) / std::min(columns, knobCount - row * columns);
+        const auto x = 20 + (i % columns + .5) * pitch;
+        const int y = ratioBank ? 178 : height - readoutHeight + int(row) * 52 + 19;
         classicface::caption(c, x, y, classicface::legend(knobs[i].label).c_str(), 12, gray, pitch - 8);
         char percent[16];
         std::snprintf(percent, sizeof(percent), "%.1f%%", knobPercent(i, values[i]));
@@ -277,9 +295,7 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
     uint32_t panelWidth = 0, panelHeight = 0;
     std::vector<uint32_t> pixels;
 
-    int panelPixels() const {
-        return int(std::lround(rect.getWidth() * double(panelHeight) / panelWidth));
-    }
+    PanelFit panelFit() const { return fitPanel(rect.getWidth(), panelWidth, panelHeight); }
 
 #elif !defined(OA_CLASSIC)
     void* face = nullptr;
@@ -338,13 +354,14 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         auto* rgba = reinterpret_cast<uint8_t*>(pixels.data());
         const auto capacity = pixels.size() * sizeof(uint32_t);
 #ifdef OA_CLASSIC_PANEL
-        const int w = panelWidth * 2, h = panelHeight * 2, targetHeight = panelPixels();
+        const int w = panelWidth * 2, h = panelHeight * 2;
+        const auto fit = panelFit();
         if (!oa_classic_render_values(face.get(), rgba, capacity, knobs.data(), knobs.size(), active))
             return false;
         if constexpr (!stripPanel)
             readouts(c, scale(), knobs, active, faceHeight);
 #else
-        const int w = rect.getWidth(), h = facePixels(), targetHeight = h;
+        const int w = rect.getWidth(), h = facePixels();
         if (!oa_legacy_render_sized(face, rgba, capacity, w, h, knobs.data(), Signal(v).meter(v[reduction]), active))
             return false;
 #endif
@@ -354,7 +371,10 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
             pixels[i] = (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | p[2];
         }
         auto* image = cairo_image_surface_create_for_data(rgba, CAIRO_FORMAT_RGB24, w, h, w * 4);
-        cairo_scale(c, double(rect.getWidth()) / w, double(targetHeight) / h);
+#ifdef OA_CLASSIC_PANEL
+        cairo_translate(c, fit.left, 0);
+        cairo_scale(c, double(fit.w) / w, double(fit.h) / h);
+#endif
         cairo_set_source_surface(c, image, 0, 0);
         cairo_paint(c);
         cairo_surface_destroy(image);
@@ -460,10 +480,13 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
                         return knobId(4);
                     }
                 }
-                if (yPixel >= panelPixels())
+                const auto fit = panelFit();
+                if (!fit.contains(xPixel, yPixel))
                     return noEdit;
-                const auto index = oa_classic_hit(face.get(), float(xPixel) * panelWidth / rect.getWidth(),
-                    float(yPixel) * panelHeight / panelPixels(), panelValues(v).data(), &step);
+                const auto values = panelValues(v);
+                const auto index = oa_classic_hit_values(face.get(),
+                    float(xPixel - fit.left) * panelWidth / fit.w, float(yPixel) * panelHeight / fit.h,
+                    values.data(), values.size(), &step);
                 if (index < 0 || size_t(index) >= knobCount)
                     return noEdit;
                 if (step < 0 && maxima[index] == 1)
@@ -630,7 +653,7 @@ public:
             if constexpr (stripPanel)
                 faceHeight = int(panelHeight);
             else
-                faceHeight = std::max(footerY, int(std::lround(width * double(panelHeight) / panelWidth)) + 52);
+                faceHeight = std::max(footerY, fitPanel(width, panelWidth, panelHeight).h + readoutHeight);
             pixels.resize(panelWidth * panelHeight * 4);
         }
 #endif

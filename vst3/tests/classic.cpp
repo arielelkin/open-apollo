@@ -167,9 +167,15 @@ int main(int argc, char** argv) {
         const bool pro = key == "pultecpro" || key == "pultecprost";
         const bool pedal = key == "raw" || key == "rawst";
         const bool rack = key == "ampeg" || key == "ampegst";
+        const bool preamp = key == "ua610b" || key == "ua610bst";
+        const bool filter = key == "moog" || key == "moogst" || key == "moogse" || key == "moogsest";
+        const bool bass = key == "subsynth" || key == "subsynthst";
+        const bool delayMod = key == "cs1" || key == "cs1st";
         check(height == 346 || (legacy && height == 545 + 66) || (neve && height == 700 + 66)
               || (pro && height == 392 + 52 + 66) || (pedal && height == 694 + 52 + 66)
-              || (rack && height == 400 + 52 + 66));
+              || (rack && height == 400 + 52 + 66) || (preamp && height == 700 + 52 + 66)
+              || (filter && height == 308 + 104 + 66) || (bass && height == 663 + 104 + 66)
+              || (delayMod && height == 246 + 52 + 66));
         FUnknownPtr<IPlugViewContentScaleSupport> scale(view);
         check(scale && scale->setContentScaleFactor(1.25f) == kResultTrue);
         check(view->getSize(&size) == kResultOk && size.getWidth() == 1025 &&

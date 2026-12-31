@@ -30,9 +30,10 @@ void oa_classic_destroy(void* panel);
 // Render normalized catalog controls at 2x into width * height * 16 packed RGBA8 bytes.
 int oa_classic_render_values(void* panel, uint8_t* rgba, size_t capacity,
                              const float* values, size_t count, int active);
-// Hit coordinates are logical points. Supply at least five values, padding short
-// banks with zeros. Choice follows oa_legacy_hit.
-int oa_classic_hit(void* panel, float x, float y, const float* values, float* choice);
+// Use the same value bank as render_values. Coordinates are logical points.
+// Choice follows oa_legacy_hit.
+int oa_classic_hit_values(void* panel, float x, float y, const float* values,
+                          size_t count, float* choice);
 
 #ifdef __cplusplus
 }

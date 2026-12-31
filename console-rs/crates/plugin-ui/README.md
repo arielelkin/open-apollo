@@ -53,10 +53,11 @@ without the optional animation strips.
 
 The [shared catalog renderer](src/catalog_panel.rs) supplies artwork
 for the supported Teletronix and 1176 variants, Pultec EQP-1A Legacy,
-Pultec-Pro Legacy, Maag EQ4, Helios Type 69 Legacy, Raw and Ampeg SVTVR
-Classic. Mono and stereo VST3 editors share these faces. A provisioned
+Pultec-Pro Legacy, Maag EQ4, Helios Type 69 Legacy, Raw, Ampeg SVTVR
+Classic, Moog Multimode Filter and SE, UA 610-B, bx_subsynth and the CS-1
+Delay Modulator. Mono and stereo VST3 editors share these faces. A provisioned
 physical input insert uses the same face when the editor has the matching
-bank. Ampeg is a DAW-only title on the Twin. Console keeps named controls
+bank. Ampeg and CS-1 are DAW-only titles on the Twin. Console keeps named controls
 available beneath the artwork. The built-in VST3 view keeps the complete
 parameter pages.
 
@@ -64,6 +65,12 @@ Raw's pedal switch and power button operate the same effect control.
 The Ampeg face shows the open rack and lets you select Input Type by
 clicking the corresponding jack. Amp Bypass controls the amp. Use the
 VST3 footer's **Bypass** for an aligned dry comparison.
+
+In bx_subsynth the three Solo buttons select a single band. Click the
+selected band again to clear Solo. The 610-B panel controls the plug-in
+only. The CS-1 view shows the Delay Modulator section and dims the
+unavailable controls. An imported face says nothing about authorization,
+available DSP space or verification on a particular Apollo.
 
 Keep all rendering, resource loading and meter polling off the audio thread. To import the
 artwork from your own installation and check these panels without opening a window, run
@@ -75,16 +82,21 @@ cargo test -p legacy-panel-ffi installed_neve -- --ignored
 cargo test -p uaconsole --bin uaconsole installed_extended_neve -- --ignored
 ```
 
-For the EQ, pedal and amp faces, import the relevant specs and run the
-installed-artwork tests from `console-rs`.
+To exercise the catalog panels, add the following specs to the import.
+Run the corresponding installed-artwork tests from `console-rs`. Tests that
+use local artwork require the matching specs and sprites.
 
 ```sh
 oa-assets plugins --from "$UA_ROOT" --verify \
   --spec pultec_eqp_1a_legacy --spec pultec_pro_legacy \
-  --spec maag_eq4 --spec helios_type_69_legacy --spec raw --spec ampeg_svtvr_classic
-cargo test -p plugin-ui catalog_panel::tests::installed_ -- --ignored
+  --spec maag_eq4 --spec helios_type_69_legacy --spec raw --spec ampeg_svtvr_classic \
+  --spec moog_multimode_filter --spec moog_multimode_filter_se --spec ua_610_b \
+  --spec bx_subsynth --spec cs_1
+cargo test -p plugin-ui --lib catalog_panel::tests::installed_ -- --ignored --skip optical --skip fet
 cargo test -p legacy-panel-ffi installed_equalizer -- --ignored
 cargo test -p legacy-panel-ffi installed_pedal_and_amp -- --ignored
+cargo test -p legacy-panel-ffi installed_solo -- --ignored
+cargo test -p uaconsole --bin uaconsole installed_filter_and_bass -- --ignored
 ```
 
 | module | what |

@@ -1,4 +1,4 @@
-//! Optional shared faces for compressors, EQs, amps and pedals. The host
+//! Optional owner-imported faces for the shared plug-in catalog. The host
 //! keeps its own controls and parameter handling even when artwork is present.
 use crate::artwork::{assets, blit};
 use crate::params::clamp01;
@@ -28,6 +28,12 @@ const PRO: &str = "UAD Pultec-Pro Legacy";
 const MAAG: &str = "UAD Maag EQ4";
 const HELIOS: &str = "UAD Helios Type 69 Legacy";
 
+const UA610B: &str = "UAD UA 610-B";
+const SUBSYNTH: &str = "UAD bx_subsynth";
+const MOOG: &str = "UAD Moog Multimode Filter";
+const MOOG_SE: &str = "UAD Moog Multimode Filter SE";
+const CS1: &str = "UAD CS-1";
+const CS1_STRIP: Rect = Rect::new(0., -320., 540., 668.);
 const RAW: &str = "UAD Raw";
 const AMPEG: &str = "UAD Ampeg SVTVR Classic";
 
@@ -44,7 +50,7 @@ struct HostBank {
 fn host_bank(effect: &str) -> Option<&'static HostBank> {
     static BANKS: LazyLock<Vec<HostBank>> = LazyLock::new(|| {
         let catalog: serde_json::Value = serde_json::from_str(include_str!("../../../../vst3/classics.json")).unwrap();
-        ["eqp", "pultecpro", "maag", "helios", "raw", "ampeg"]
+        ["eqp", "pultecpro", "maag", "helios", "raw", "ampeg", "ua610b", "subsynth", "moog", "moogse", "cs1"]
             .into_iter()
             .map(|key| serde_json::from_value(catalog[key].clone()).unwrap())
             .collect()
@@ -54,6 +60,11 @@ fn host_bank(effect: &str) -> Option<&'static HostBank> {
 
 fn title(key: &str) -> Option<&'static str> {
     match key {
+        "ua610b" | "ua610bst" => Some(UA610B),
+        "subsynth" | "subsynthst" => Some(SUBSYNTH),
+        "moog" | "moogst" => Some(MOOG),
+        "moogse" | "moogsest" => Some(MOOG_SE),
+        "cs1" | "cs1st" => Some(CS1),
         "raw" | "rawst" => Some(RAW),
         "ampeg" | "ampegst" => Some(AMPEG),
         "eqp" | "eqpst" => Some(EQP),
@@ -75,6 +86,10 @@ fn title(key: &str) -> Option<&'static str> {
 
 fn bounds(effect: &str) -> Rect {
     match effect {
+        UA610B => Rect::new(0., 0., 284., 700.),
+        SUBSYNTH => Rect::new(0., 0., 595., 481.),
+        MOOG | MOOG_SE => Rect::new(0., 0., 720., 270.),
+        CS1 => Rect::new(0., 0., 540., 162.),
         RAW => Rect::new(0., 0., 520., 440.),
         AMPEG => Rect::new(0., 0., 940., 458.),
         EQP => Rect::new(0., 0., 950., 264.),
@@ -91,6 +106,79 @@ struct Control {
     rect: Rect,
     ordinal: u16,
     kind: ElementKind,
+}
+
+// These panels store their backing plate as an image. Strip the optional
+// toolbar, keeping all control coordinates relative to the plate.
+fn backing_plate(spec: &mut PluginSpec, effect: &str) -> Option<()> {
+    let (id, top) = if effect == UA610B { ("background-image", 0.) } else { ("chrome-panel", 24.) };
+    let bg = spec.elements.iter().find(|e| e.id == id)?;
+    let size = bounds(effect);
+    if spec.background.is_some()
+        || spec.size.h != size.h + top
+        || bg.kind != Image
+        || bg.rect() != Rect::new(0., top, size.w, size.h)
+    {
+        return None;
+    }
+    spec.background = bg.sprite.clone();
+    spec.size.h -= top;
+    spec.elements.retain(|e| e.y >= top && e.id != id);
+    for e in &mut spec.elements {
+        e.y -= top;
+    }
+    Some(())
+}
+
+// The trim screw sits in the top-left 15 points of its transparent strip.
+fn trim_screw(r: Rect) -> Rect {
+    Rect::new(r.x - 2.5, r.y - 2.5, 20., 20.)
+}
+
+// A single four-state selector drives all three solo buttons. Both the
+// artwork and the click tables must agree on which band each button selects.
+const SOLO: [Rect; 3] =
+    [Rect::new(258., 364., 23., 26.), Rect::new(370., 364., 23., 26.), Rect::new(313., 254., 23., 26.)];
+
+fn solo_bank(spec: &PluginSpec) -> Option<Control> {
+    let mut switches = spec.elements.iter().filter(|e| e.kind == Switch && e.param == Some(15));
+    let steps = [0., 0.333333, 0.666667, 1.];
+    for (i, rect) in SOLO.iter().enumerate() {
+        let e = switches.next()?;
+        let src = e.frame_source.as_ref()?;
+        let frames = src.table.as_ref()?;
+        let action = e.action.as_ref()?;
+        let targets = action.table.as_ref()?;
+        if e.rect() != *rect
+            || e.sprite.as_deref() != Some("bx_subsynth__BUTTONSOLO_C0")
+            || e.frame_count() != 2
+            || e.reverse == Some(true)
+            || src.kind != FrameSourceKind::Table
+            || src.params.as_deref() != Some(&[15])
+            || action.kind != ActionKind::Table
+            || action.param != Some(15)
+            || action.keys.is_some()
+            || frames.len() != 4
+            || targets.len() != 4
+        {
+            return None;
+        }
+        for (j, &step) in steps.iter().enumerate() {
+            let on = i + 1 == j;
+            if frames[j].key != [step]
+                || frames[j].frame != Some(i32::from(on))
+                || targets[j].current != Some(step)
+                || targets[j].value != if on { 0. } else { steps[i + 1] }
+            {
+                return None;
+            }
+        }
+    }
+    switches.next().is_none().then_some(Control {
+        rect: Rect::new(258., 254., 135., 136.),
+        ordinal: 15,
+        kind: Filmstrip,
+    })
 }
 
 // Only the amp and the open rack are used. The optional toolbar, bank,
@@ -144,9 +232,53 @@ fn amp_controls(spec: &mut PluginSpec) -> Option<()> {
     open_rack(spec)
 }
 
+// The imported strip already depicts the inactive knobs and switches.
+// Clip the backing to Delay Modulator and animate only the four host dials.
+fn delay_module(spec: &mut PluginSpec) -> Option<()> {
+    let bank = host_bank(CS1)?;
+    if (spec.size.w, spec.size.h) != (CS1_STRIP.w, CS1_STRIP.h) || bank.ordinals != [37, 41, 32, 33] {
+        return None;
+    }
+    spec.size.h = bounds(CS1).h;
+    spec.elements.retain(|e| e.param.is_some_and(|p| bank.ordinals.contains(&p)));
+    for e in &mut spec.elements {
+        let (sprite, rect) = match e.param? {
+            37 => ("cs_1_1202_1", Rect::new(169., 416., 54., 54.)),
+            41 => ("cs_1_1203", Rect::new(425., 395., 77., 65.)),
+            32 => ("cs_1_1210_2", Rect::new(230., 344., 40., 33.)),
+            33 => ("cs_1_1210_2", Rect::new(286., 344., 40., 33.)),
+            _ => return None,
+        };
+        if e.rect() != rect
+            || e.sprite.as_deref() != Some(sprite)
+            || e.frame_count() != 49
+            || e.reverse == Some(true)
+            || e.frame_source.is_some()
+        {
+            return None;
+        }
+        e.y += CS1_STRIP.y;
+    }
+    Some(())
+}
+
+fn delay_dial(control: &Control) -> (f32, f32, f32) {
+    let (x, y) = control.rect.center();
+    match control.ordinal {
+        37 => (x, y, 20.),
+        41 => (x, y, 29.),
+        _ => (x, y + 2., 15.),
+    }
+}
+
 fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Control>> {
     let bounds = bounds(effect);
     let background = match effect {
+        UA610B => "UA_610-B_PANEL",
+        SUBSYNTH => "bx_subsynth__BACKGROUND",
+        MOOG => "moog_multimode_filter_6000",
+        MOOG_SE => "moog_multimode_filter_se_6001",
+        CS1 => "I_cs_1_bg",
         RAW => "raw_7858",
         AMPEG => "ampeg_svtvr_classic__BACKGROUNDCLASSIC",
         EQP => "pultec_eqp_1a_legacy_1400",
@@ -184,6 +316,9 @@ fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Control>> {
                     || actual.iter().zip(steps).any(|(a, b)| {
                         if matches!(effect, EQP | PRO) {
                             a.replace(" CPS", " Hz").replace(" KCS", " kHz") != *b
+                        } else if matches!(effect, MOOG | MOOG_SE) && ordinal == 12 {
+                            // Imported LFO waveform labels include display padding.
+                            a.trim() != b
                         } else {
                             a != b
                         }
@@ -193,6 +328,7 @@ fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Control>> {
                 }
             }
             let kind = match (effect, ordinal) {
+                (SUBSYNTH, 15) => Filmstrip,
                 (AMPEG, 4) => Menu,
                 (AMPEG, 5) => Zone,
                 _ if steps.len() == 2 => Switch,
@@ -228,6 +364,13 @@ fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Control>> {
         if spec.parameter(k)?.name != name {
             return None;
         }
+        if effect == SUBSYNTH && k == 15 {
+            if bank?.maxima.get(i) != Some(&3) {
+                return None;
+            }
+            controls.push(solo_bank(spec)?);
+            continue;
+        }
         if effect == AMPEG && k == 5 {
             let r = input_jack(spec, 0.)?;
             input_jack(spec, 1.)?;
@@ -242,6 +385,33 @@ fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Control>> {
         });
         let e = matches.next()?;
         let r = e.rect();
+        if effect == SUBSYNTH
+            && matches!(k, 9 | 11 | 13)
+            && (e.sprite.as_deref() != Some("bx_subsynth__KNOBTRIM")
+                || (r.w, r.h) != (72.5, 62.5)
+                || e.frame_count() != 21)
+        {
+            return None;
+        }
+        if matches!(effect, UA610B | SUBSYNTH)
+            && (e.frame_source.is_some()
+                || e.reverse == Some(true)
+                || e.action.is_some()
+                || e.visibility.is_some()
+                || e.opacity.unwrap_or(1.) != 1.)
+        {
+            return None;
+        }
+        if matches!(effect, MOOG | MOOG_SE)
+            && (e.reverse == Some(true)
+                || e.frame_source.is_some()
+                || e.visibility.is_some()
+                || e.visible_when.is_some()
+                || e.opacity.unwrap_or(1.) != 1.
+                || (kind == Knob && !matches!(k, 7 | 12) && e.frame_count() != 61))
+        {
+            return None;
+        }
         if matches.next().is_some()
             || !bounds.contains(r.x, r.y)
             || r.max_x() > bounds.w
@@ -339,6 +509,10 @@ impl CatalogPanel {
         let mut spec = lib.spec_for_effect(effect)?;
         if effect == AMPEG {
             amp_controls(Arc::make_mut(&mut spec))?;
+        } else if matches!(effect, UA610B | SUBSYNTH) {
+            backing_plate(Arc::make_mut(&mut spec), effect)?;
+        } else if effect == CS1 {
+            delay_module(Arc::make_mut(&mut spec))?;
         }
         let controls = bindings(&spec, effect)?;
         let bounds = bounds(effect);
@@ -346,6 +520,11 @@ impl CatalogPanel {
         if effect == AMPEG {
             for value in [0., 1.] {
                 buttons.push((input_jack(&spec, value)?, 3, Some(value as f32)));
+            }
+        } else if effect == SUBSYNTH {
+            let solo = controls.iter().position(|c| c.ordinal == 15)?;
+            for (i, rect) in SOLO.into_iter().enumerate() {
+                buttons.push((rect, solo, Some((i + 1) as f32 / 3.)));
             }
         } else if effect == RAW {
             let pedal = spec.elements.iter().find(|e| e.id == "image-1-internal6")?;
@@ -381,22 +560,24 @@ impl CatalogPanel {
                 return None;
             }
         }
-        // The complete amp manifest also requires unrelated toolbar artwork.
+        // The full manifest also requires unrelated toolbar artwork.
         // Check the retained sprites against the manifest separately.
-        let available = if effect == AMPEG { lib.availability_of("", &spec) } else { lib.availability(&spec) };
+        let available =
+            if matches!(effect, AMPEG | SUBSYNTH) { lib.availability_of("", &spec) } else { lib.availability(&spec) };
         if !available.is_ready() {
             return None;
         }
         let assets = assets(lib);
         let image = |name: &str| assets.images.get(&lib.sprite_key(name)?);
         let bg = image(spec.background.as_ref()?)?;
-        if (bg.width, bg.height) != ((2. * bounds.w) as u32, (2. * bounds.h) as u32) {
+        let backing = if effect == CS1 { CS1_STRIP } else { bounds };
+        if (bg.width, bg.height) != ((2. * backing.w) as u32, (2. * backing.h) as u32) {
             return None;
         }
-        let mut base = Pixmap::new(bg.width, bg.height)?;
+        let mut base = Pixmap::new((2. * bounds.w) as u32, (2. * bounds.h) as u32)?;
         base.fill(Color::from_rgba8(25, 32, 38, 255));
         let scale = Transform::from_scale(2., 2.);
-        blit(&mut base, &bg, bounds, None, scale);
+        blit(&mut base, &bg, backing, None, scale);
 
         // Omit the needle without a meter feed. Leave unbound controls
         // and lamp housings dimmed at their spec defaults on the backing plate.
@@ -404,6 +585,7 @@ impl CatalogPanel {
         face.background = None;
         face.elements.retain(|e| {
             (effect == AMPEG && matches!(e.kind, Image | Filmstrip | Button | Menu))
+                || (effect == UA610B && e.id == "pad-switch-off")
                 || (effect == RAW && e.kind == Button)
                 || matches!(e.kind, Knob | Switch | Zone | Shape)
                 || matches!(
@@ -432,7 +614,13 @@ impl CatalogPanel {
         let panel = PluginPanel::new(spec, lib, "optical");
         let mut ui = Ui::new(&assets);
         let defaults = MockParams::from_spec(&panel.spec);
-        if matches!(effect, AMPEG | RAW) && panel.spec.elements.iter().any(|e| panel.opacity(e, &defaults) != 1.) {
+        if effect == SUBSYNTH
+            && panel.spec.elements.iter().any(|e| e.param == Some(15) && panel.opacity(e, &defaults) != 1.)
+        {
+            return None;
+        }
+        if matches!(effect, AMPEG | RAW | CS1) && panel.spec.elements.iter().any(|e| panel.opacity(e, &defaults) != 1.)
+        {
             return None;
         }
         panel.build(&mut ui, bounds, &defaults);
@@ -440,14 +628,19 @@ impl CatalogPanel {
             if let Draw::Image { key, dst, frame, .. } = cmd
                 && !key.starts_with("runtime:")
                 && !controls.iter().any(|c| c.rect == dst)
+                && !(effect == SUBSYNTH && SOLO.contains(&dst))
                 && !(effect == AMPEG && panel.spec.elements.iter().any(|e| e.kind == Filmstrip && e.rect() == dst))
             {
                 blit(&mut base, assets.images.get(&key)?.as_ref(), dst, frame, scale);
             }
         }
-        let mut shade = Paint::default();
-        shade.set_color_rgba8(7, 14, 20, 76);
-        base.fill_rect(tiny_skia::Rect::from_xywh(0., 0., bounds.w, bounds.h)?, &shade, scale, None);
+        // CS-1 sprites include an opaque rectangular patch of the plate.
+        // Shade that face after compositing to avoid seams around the dials.
+        if effect != CS1 {
+            let mut shade = Paint::default();
+            shade.set_color_rgba8(7, 14, 20, 76);
+            base.fill_rect(tiny_skia::Rect::from_xywh(0., 0., bounds.w, bounds.h)?, &shade, scale, None);
+        }
         Some(Self { panel, assets, controls, base, buttons, bounds })
     }
 
@@ -461,20 +654,39 @@ impl CatalogPanel {
         self.controls.len()
     }
 
-    fn regions(&self) -> impl Iterator<Item = (Rect, usize, Option<f32>)> + '_ {
+    fn regions<'a>(&'a self, values: &'a [f32]) -> impl Iterator<Item = (Rect, usize, Option<f32>)> + 'a {
         self.controls
             .iter()
             .enumerate()
             .filter(|(_, c)| c.kind != Filmstrip && !(c.kind == Zone && self.panel.spec.effect_name == AMPEG))
-            .map(|(i, c)| (c.rect, i, None))
-            .chain(self.buttons.iter().copied())
+            .map(|(i, c)| {
+                // The trim and band sprites include overlapping transparent
+                // margins. Leave the neighboring solo buttons unobstructed.
+                let r = match (self.panel.spec.effect_name.as_str(), c.ordinal) {
+                    (SUBSYNTH, 9 | 11 | 13) => trim_screw(c.rect),
+                    (SUBSYNTH, 10 | 12 | 14) => c.rect.inset(12., 12., 12., 18.),
+                    _ => c.rect,
+                };
+                (r, i, None)
+            })
+            .chain(self.buttons.iter().copied().filter_map(move |(r, i, step)| {
+                if self.panel.spec.effect_name != SUBSYNTH {
+                    return Some((r, i, step));
+                }
+                // Omit solo hits from the legacy API without a current bank.
+                let current = values.get(i).filter(|v| v.is_finite())?;
+                let band = step?;
+                let active = crate::params::step_index((*current).into(), 4);
+                let target = if active == (band * 3.).round() as usize { 0. } else { band };
+                Some((r, i, Some(target)))
+            }))
     }
 
     /// Returns host index and either a normalized step or -1 for host handling.
     /// Only Comp/Limit receives its current state here. Hosts toggle other switches
     /// using the current value at the returned index.
     pub fn hit(&self, x: f32, y: f32, limit: bool) -> Option<(i32, f32)> {
-        let (_, i, step) = self.regions().find(|(r, _, _)| r.contains(x, y))?;
+        let (_, i, step) = self.regions(&[]).find(|(r, _, _)| r.contains(x, y))?;
         let value = if self.controls[i].kind == Switch
             && matches!(self.panel.spec.effect_name.as_str(), LA2A | GRAY | SILVER)
         {
@@ -483,6 +695,18 @@ impl CatalogPanel {
             step.unwrap_or(-1.)
         };
         Some((i as i32, value))
+    }
+
+    /// Resolve a click against the same normalized host bank used for rendering.
+    pub fn hit_values(&self, x: f32, y: f32, values: &[f32]) -> Option<(i32, f32)> {
+        if values.len() != self.control_count() {
+            return None;
+        }
+        if self.panel.spec.effect_name != SUBSYNTH {
+            return self.hit(x, y, values.get(2).is_some_and(|v| *v >= 0.5));
+        }
+        let (_, i, step) = self.regions(values).find(|(r, _, _)| r.contains(x, y))?;
+        Some((i as i32, step.unwrap_or(-1.)))
     }
 
     pub fn render(&self, values: &[f32], active: i32) -> ImageData {
@@ -500,6 +724,7 @@ impl CatalogPanel {
             // The Gray/Silver screw consists of runtime shapes inside a drag zone.
             let (x, y) = dst.center();
             if (self.controls.iter().any(|c| c.rect == dst || (c.kind == Zone && c.rect.contains(x, y)))
+                || (self.panel.spec.effect_name == SUBSYNTH && SOLO.contains(&dst))
                 || (amp && self.panel.spec.elements.iter().any(|e| e.kind == Filmstrip && e.rect() == dst)))
                 && let Some(img) = self.assets.images.get(&key)
             {
@@ -521,6 +746,19 @@ impl CatalogPanel {
                 resvg::render(&tree, scale, &mut out.as_mut());
             }
         }
+        if self.panel.spec.effect_name == CS1 {
+            let mut shade = Paint::default();
+            shade.set_color_rgba8(7, 14, 20, 102);
+            let mut plate = PathBuilder::new();
+            plate.push_rect(tiny_skia::Rect::from_xywh(0., 0., self.bounds.w, self.bounds.h).unwrap());
+            for control in &self.controls {
+                let (x, y, radius) = delay_dial(control);
+                plate.push_circle(x, y, radius);
+            }
+            if let Some(path) = plate.finish() {
+                out.fill_path(&path, &shade, tiny_skia::FillRule::EvenOdd, scale, None);
+            }
+        }
         for (i, control) in self.controls.iter().enumerate() {
             let r = control.rect;
             let (x, y) = r.center();
@@ -528,20 +766,35 @@ impl CatalogPanel {
             paint.set_color(if active == i as i32 { Color::WHITE } else { Color::from_rgba8(255, 202, 120, 255) });
             // The sprite bounds include shadows and sometimes the printed
             // scale. Keep focus outlines inside the surrounding labels.
-            let path = if amp && control.kind == Zone {
+            let path = if self.panel.spec.effect_name == SUBSYNTH && control.kind == Filmstrip {
+                continue;
+            } else if self.panel.spec.effect_name == SUBSYNTH && matches!(control.ordinal, 9 | 11 | 13) {
+                let (x, y) = trim_screw(r).center();
+                PathBuilder::from_circle(x, y, 9.)
+            } else if amp && control.kind == Zone {
                 continue;
             } else if amp && control.ordinal == 0 {
                 tiny_skia::Rect::from_xywh(r.x + 7., r.y + 11., r.w - 14., r.h - 14.).map(PathBuilder::from_rect)
             } else if amp && matches!(control.ordinal, 2 | 3) {
                 PathBuilder::from_circle(x - 1., y + 2., 21.)
+            } else if self.panel.spec.effect_name == CS1 {
+                let (x, y, radius) = delay_dial(control);
+                PathBuilder::from_circle(x, y, radius)
             } else if self.panel.spec.effect_name == RAW && control.kind == Knob {
                 if i == 3 { PathBuilder::from_circle(x, y, 20.) } else { PathBuilder::from_circle(x - 3., y - 8., 31.) }
             } else if control.kind == Menu {
                 tiny_skia::Rect::from_xywh(r.x - 3., r.y - 2., r.w + 6., r.h + 4.).map(PathBuilder::from_rect)
             } else if control.kind == Switch
-                && matches!(self.panel.spec.effect_name.as_str(), MAAG | HELIOS | AMPEG | RAW)
+                && matches!(
+                    self.panel.spec.effect_name.as_str(),
+                    MAAG | HELIOS | AMPEG | RAW | UA610B | SUBSYNTH | MOOG | MOOG_SE
+                )
             {
-                let b = r.inset(3., 3., 3., 3.);
+                let b = match self.panel.spec.effect_name.as_str() {
+                    UA610B => r.inset(4., 18., 4., 18.),
+                    SUBSYNTH => r,
+                    _ => r.inset(3., 3., 3., 3.),
+                };
                 tiny_skia::Rect::from_xywh(b.x, b.y, b.w, b.h).map(PathBuilder::from_rect)
             } else if control.kind == Filmstrip {
                 let b = r.inset(9., 9., 9., 9.);
@@ -561,10 +814,16 @@ impl CatalogPanel {
             }
         }
         for &(r, i, _) in &self.buttons {
-            if amp || self.panel.spec.effect_name == RAW {
+            if amp || matches!(self.panel.spec.effect_name.as_str(), RAW | SUBSYNTH) {
                 let mut paint = Paint::default();
                 paint.set_color(if active == i as i32 { Color::WHITE } else { Color::from_rgba8(255, 202, 120, 255) });
-                let (x, y, radius) = if amp { (r.x + 22., r.y + 12., 13.) } else { (r.x + 29., r.y + 30., 26.) };
+                let (x, y, radius) = if amp {
+                    (r.x + 22., r.y + 12., 13.)
+                } else if self.panel.spec.effect_name == SUBSYNTH {
+                    (r.x + 11.5, r.y + 13., 10.)
+                } else {
+                    (r.x + 29., r.y + 30., 26.)
+                };
                 if let Some(path) = PathBuilder::from_circle(x, y, radius) {
                     out.stroke_path(&path, &paint, &Stroke { width: 2., ..Default::default() }, scale, None);
                 }
@@ -596,7 +855,7 @@ impl CatalogPanel {
         {
             ui.image(&key, face, None, None, 1.);
         }
-        self.regions()
+        self.regions(values)
             .map(|(r, i, step)| {
                 let step = if self.controls[i].kind == Switch && step.is_none() {
                     Some(u8::from(!values.get(i).is_some_and(|v| *v >= 0.5)) as f32)
@@ -649,10 +908,52 @@ mod tests {
     #[ignore = "requires local EQ specs and generated artwork"]
     fn installed_equalizers_bind_only_host_controls_at_both_scales() {
         let lib = PluginSpecLibrary::locate().unwrap();
-        let cache = assets(&lib);
-        for key in ["eqp", "eqpst", "maag", "maagst", "helios", "heliosst", "pultecpro", "pultecprost"] {
-            let panel = CatalogPanel::load(&lib, key).expect(key);
+        assert_bank_panels(&lib, &["eqp", "eqpst", "maag", "maagst", "helios", "heliosst", "pultecpro", "pultecprost"]);
+    }
+
+    #[test]
+    fn moog_keys_and_host_order() {
+        for (mono, stereo, name) in [("moog", "moogst", MOOG), ("moogse", "moogsest", MOOG_SE)] {
+            assert_eq!(title(mono), Some(name));
+            assert_eq!(title(stereo), Some(name));
+            assert_eq!(title(name), None);
+            let ordinals = [3, 4, 5, 7, 0, 15, 17, 1, 2, 8, 9, 10, 13, 6, 12, 20];
+            let count = if name == MOOG { 16 } else { 15 };
+            assert_eq!(host_bank(name).unwrap().ordinals, &ordinals[..count]);
+        }
+        assert_eq!(title("moogstst"), None);
+    }
+
+    #[test]
+    #[ignore = "requires local Moog specs and generated artwork"]
+    fn installed_moog_panels_bind_only_host_controls_at_both_scales() {
+        let lib = PluginSpecLibrary::locate().unwrap();
+        assert_bank_panels(&lib, &["moog", "moogst", "moogse", "moogsest"]);
+        for effect in [MOOG, MOOG_SE] {
+            let mut original = lib.spec_for_effect(effect).unwrap();
+            let spec = Arc::make_mut(&mut original);
+            let cutoff = spec.elements.iter().position(|e| e.param == Some(3)).unwrap();
+            spec.elements[cutoff].reverse = Some(true);
+            assert!(bindings(spec, effect).is_none());
+            spec.elements[cutoff].reverse = None;
+            let wave = spec.parameters.iter_mut().find(|p| p.index == 12).unwrap();
+            wave.steps.as_mut().unwrap().swap(2, 3);
+            assert!(bindings(spec, effect).is_none());
+        }
+    }
+
+    fn assert_bank_panels(lib: &PluginSpecLibrary, keys: &[&str]) {
+        let cache = assets(lib);
+        for &key in keys {
+            let panel = CatalogPanel::load(lib, key).expect(key);
             let bank = host_bank(title(key).unwrap()).unwrap();
+            assert_eq!(panel.controls.iter().map(|c| c.ordinal).collect::<Vec<_>>(), bank.ordinals);
+            if matches!(bank.title.as_str(), MOOG | MOOG_SE) {
+                assert!(panel.panel.spec.elements.iter().all(|e| matches!(e.kind, Knob | Switch | Zone)));
+                for x in [301., 340., 379., 418.] {
+                    assert_eq!(panel.hit(x, 192., false), None);
+                }
+            }
             let (w, h) = panel.size();
             let area = Rect::new(31., 13., w as f32 / 2., h as f32 / 2.);
             let mut ui = Ui::new(&cache);
@@ -708,6 +1009,139 @@ mod tests {
             frames.insert(hash.finish());
         }
         assert_eq!(frames.len(), last + 1, "{key} {}", bank.labels[i]);
+    }
+
+    #[test]
+    fn preamp_and_subsynth_require_exact_keys_and_host_order() {
+        for (key, name) in [("ua610b", UA610B), ("subsynth", SUBSYNTH)] {
+            assert_eq!(title(key), Some(name));
+            assert_eq!(title(&format!("{key}st")), Some(name));
+            assert_eq!(title(name), None);
+            assert_eq!(title(&format!("{key}mono")), None);
+        }
+        assert_eq!(host_bank(UA610B).unwrap().ordinals, [2, 5, 7, 3, 9]);
+        assert_eq!(
+            host_bank(SUBSYNTH).unwrap().ordinals,
+            [5, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
+        );
+    }
+
+    fn check_imported_face(key: &str, inactive: &[(f32, f32)]) {
+        let lib = PluginSpecLibrary::locate().unwrap();
+        let cache = assets(&lib);
+        let name = title(key).unwrap();
+        let bank = host_bank(name).unwrap();
+        let n = bank.labels.len();
+        let panel = CatalogPanel::load(&lib, key).expect(key);
+        assert_eq!(panel.control_count(), n);
+        assert_eq!(CatalogPanel::load(&lib, &format!("{key}st")).unwrap().size(), panel.size());
+        let (w, h) = panel.size();
+        let area = Rect::new(13., 31., w as f32 / 2., h as f32 / 2.);
+        let mut ui = Ui::new(&cache);
+        for mode in 0..4 {
+            let values = vec![mode as f32 / 3.; n];
+            let hits = panel.build_with_steps(&mut ui, area, &values, -1);
+            assert!(ui.hits.is_empty());
+            assert_eq!(hits.len(), n + if name == SUBSYNTH { 2 } else { 0 });
+            for (r, i, step) in hits {
+                let (x, y) = r.center();
+                let (x, y) = ((x - area.x) * 2., (y - area.y) * 2.);
+                let expected = if name == SUBSYNTH && bank.ordinals[i] == 15 {
+                    assert_eq!(panel.hit(x, y, false), None);
+                    let band = SOLO.iter().position(|b| b.contains(x, y)).unwrap() + 1;
+                    Some(if band == mode { 0. } else { band as f32 / 3. })
+                } else {
+                    (bank.maxima[i] == 1).then_some(if mode < 2 { 1. } else { 0. })
+                };
+                assert_eq!(step, expected);
+                let native = if bank.maxima[i] == 1 { -1. } else { expected.unwrap_or(-1.) };
+                assert_eq!(panel.hit_values(x, y, &values), Some((i as i32, native)));
+                assert_eq!(panel.hit_values(x, y, &[]), None);
+            }
+            for &(x, y) in inactive {
+                assert_eq!(panel.hit_values(x, y, &values), None);
+            }
+        }
+        if name == SUBSYNTH {
+            for (i, x, y) in [(2, 212.5, 377.5), (4, 325.5, 376.5), (6, 268.5, 265.5)] {
+                assert_eq!(panel.hit(x, y, false), Some((i, -1.)));
+            }
+        }
+        for (i, c) in panel.controls.iter().enumerate() {
+            assert_eq!(c.ordinal, bank.ordinals[i]);
+            assert_frames(&panel, key, i);
+        }
+        let mut spec = (*lib.spec_for_effect(name).unwrap()).clone();
+        backing_plate(&mut spec, name).unwrap();
+        if name == SUBSYNTH {
+            let switch = spec.elements.iter_mut().find(|e| e.id == "solomode-switch").unwrap();
+            switch.action.as_mut().unwrap().table.as_mut().unwrap()[0].value = 1.;
+        } else {
+            spec.parameters.iter_mut().find(|p| p.name == "Polarity").unwrap().steps.as_mut().unwrap().reverse();
+        }
+        assert!(bindings(&spec, name).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires local UA 610-B spec and generated artwork"]
+    fn installed_ua610b_exposes_only_verified_controls() {
+        check_imported_face("ua610b", &[(107., 173.), (177., 173.), (105., 337.), (142., 337.), (142., 466.)]);
+    }
+
+    #[test]
+    #[ignore = "requires local bx_subsynth spec and generated artwork"]
+    fn installed_subsynth_resolves_solo_and_trims() {
+        check_imported_face(
+            "subsynth",
+            &[
+                (84., 71.),
+                (47., 152.),
+                (123., 152.),
+                (47., 364.),
+                (123., 364.),
+                (241., 397.),
+                (354., 397.),
+                (298., 287.),
+            ],
+        );
+    }
+
+    #[test]
+    fn cs1_requires_exact_keys_and_delay_bank() {
+        assert_eq!(title("cs1"), Some(CS1));
+        assert_eq!(title("cs1st"), Some(CS1));
+        assert_eq!(title(CS1), None);
+        assert_eq!(title("cs1stst"), None);
+        assert_eq!(host_bank(CS1).unwrap().ordinals, [37, 41, 32, 33]);
+    }
+
+    #[test]
+    #[ignore = "requires local CS-1 spec and generated artwork"]
+    fn installed_cs1_exposes_only_delay_bank() {
+        let lib = PluginSpecLibrary::locate().unwrap();
+        let cache = assets(&lib);
+        for key in ["cs1", "cs1st"] {
+            let panel = CatalogPanel::load(&lib, key).expect(key);
+            assert_eq!(panel.size(), (540, 162));
+            assert_eq!(panel.control_count(), 4);
+            let area = Rect::new(12., 13., 270., 81.);
+            let mut ui = Ui::new(&cache);
+            let hits = panel.build_with_steps(&mut ui, area, &[0.5; 4], -1);
+            assert!(ui.hits.is_empty());
+            assert_eq!(hits.len(), 4);
+            for (i, (x, y)) in [(196., 123.), (463.5, 107.5), (250., 40.5), (306., 40.5)].into_iter().enumerate() {
+                assert_eq!(panel.hit(x, y, false), Some((i as i32, -1.)));
+                assert_eq!(hits[i].0.center(), (area.x + x / 2., area.y + y / 2.));
+                assert_eq!((hits[i].1, hits[i].2), (i, None));
+                assert_frames(&panel, key, i);
+            }
+            for e in &lib.spec_for_effect(CS1).unwrap().elements {
+                if !e.param.is_some_and(|p| [37, 41, 32, 33].contains(&p)) {
+                    let (x, y) = e.rect().center();
+                    assert_eq!(panel.hit(x, y - 320., false), None, "{}", e.id);
+                }
+            }
+        }
     }
 
     #[test]

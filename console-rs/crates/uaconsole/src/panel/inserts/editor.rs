@@ -453,6 +453,54 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires locally imported filter, preamp and bass artwork"]
+    fn installed_filter_and_bass_clicks_respect_the_selected_slot() {
+        let assets = assets();
+        for mut fx in [bank::<16>("moog"), bank::<15>("moogse"), bank::<5>("ua610b"), bank::<16>("subsynth")] {
+            let effect = fx.effect;
+            let mut editor = Editor::new(1, fx);
+            assert!(editor.artwork.is_some(), "{effect:?}");
+            for area in [AREA, Rect::new(42., 15., 480., 340.)] {
+                let mut ui = Ui::new(&assets);
+                editor.draw(&mut ui, area, fx);
+                let hits = &ui.hits[2..ui.hits.len() - 1];
+                let (regions, cells) = hits.split_at(hits.len() - effect.count());
+                assert!(!regions.is_empty(), "{effect:?}");
+                let mut seen = vec![false; cells.len()];
+                for hit in regions {
+                    assert_eq!(hit.id.strip, editor.target);
+                    let (x, y) = hit.rect.center();
+                    let index = match hit.id.control {
+                        Control::PluginStep(i, value) => {
+                            let click = Interaction::default().pointer_down(&ui.hits, x, y, false);
+                            assert_eq!(editor.edit(&click[0]), Some((i as usize, u32::from(value))));
+                            i as usize
+                        }
+                        Control::PluginParam(i) => {
+                            assert_eq!(hit.id, cells[i as usize].id);
+                            i as usize
+                        }
+                        _ => panic!("unexpected filter hit"),
+                    };
+                    assert!(area.contains(x, y));
+                    seen[index] = true;
+                }
+                assert!(seen.iter().all(|visible| *visible), "{effect:?}");
+                if effect == InputEffect::Catalog("subsynth") {
+                    let solo = regions.iter().find(|h| h.id.control == Control::PluginStep(8, 2)).unwrap();
+                    let (x, y) = solo.rect.center();
+                    fx.positions[8] = 2;
+                    let mut updated = Ui::new(&assets);
+                    editor.draw(&mut updated, area, fx);
+                    let click = Interaction::default().pointer_down(&updated.hits, x, y, false);
+                    assert_eq!(editor.edit(&click[0]), Some((8, 0)));
+                    fx.positions[8] = 0;
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires locally imported EQ artwork"]
     fn installed_eq_controls_follow_the_selected_slot() {
         for (fx, size) in [

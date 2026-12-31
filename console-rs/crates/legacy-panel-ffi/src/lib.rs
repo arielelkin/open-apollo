@@ -1,7 +1,7 @@
 //! Single-threaded host adapter. See legacy.h for the buffer sizes and ownership contract.
+use plugin_ui::catalog_panel::CatalogPanel;
 use plugin_ui::legacy::{LegacyPanel, SIZE};
 use plugin_ui::neve::NevePanel;
-use plugin_ui::catalog_panel::CatalogPanel;
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -88,6 +88,13 @@ pub enum ClassicPanel {
 }
 
 impl ClassicPanel {
+    fn control_count(&self) -> usize {
+        match self {
+            Self::Neve(_) => 5,
+            Self::Catalog(face) => face.control_count(),
+        }
+    }
+
     fn size(&self) -> (u32, u32) {
         match self {
             Self::Neve(panel) => panel.size(),
@@ -139,10 +146,7 @@ pub unsafe extern "C" fn oa_classic_render_values(
     active: i32,
 ) -> i32 {
     let Some(panel) = (unsafe { panel.as_ref() }) else { return 0 };
-    let needed = match panel {
-        ClassicPanel::Neve(_) => 5,
-        ClassicPanel::Catalog(face) => face.control_count(),
-    };
+    let needed = panel.control_count();
     if values.is_null() || count < needed {
         return 0;
     }
@@ -167,22 +171,26 @@ pub unsafe extern "C" fn oa_classic_render_values(
 }
 
 /// # Safety
-/// Use a live handle, five input floats and a separate writable output float.
+/// Supply a live handle, count input floats and a separate writable output float.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn oa_classic_hit(
+pub unsafe extern "C" fn oa_classic_hit_values(
     panel: *const ClassicPanel,
     x: f32,
     y: f32,
-    values: *const [f32; 5],
+    values: *const f32,
+    count: usize,
     choice: *mut f32,
 ) -> i32 {
-    let (Some(panel), Some(values), Some(choice)) = (unsafe { (panel.as_ref(), values.as_ref(), choice.as_mut()) })
-    else {
+    let (Some(panel), Some(choice)) = (unsafe { (panel.as_ref(), choice.as_mut()) }) else { return -1 };
+    *choice = -1.;
+    let needed = panel.control_count();
+    if values.is_null() || count < needed {
         return -1;
-    };
+    }
+    let values = unsafe { std::slice::from_raw_parts(values, needed) };
     let hit = match panel {
         ClassicPanel::Neve(face) => face.hit(x, y, values[4] >= 0.5),
-        ClassicPanel::Catalog(face) => face.hit(x, y, values[2] >= 0.5),
+        ClassicPanel::Catalog(face) => face.hit_values(x, y, values),
     };
     let (index, step) = hit.unwrap_or((-1, -1.));
     *choice = step;
@@ -193,6 +201,10 @@ pub unsafe extern "C" fn oa_classic_hit(
 mod tests {
     use super::*;
     use plugin_ui::legacy::{DEFAULTS, SIZE};
+
+    unsafe fn hit_classic(panel: *const ClassicPanel, x: f32, y: f32, values: &[f32], step: &mut f32) -> i32 {
+        unsafe { oa_classic_hit_values(panel, x, y, values.as_ptr(), values.len(), step) }
+    }
 
     unsafe fn draw_classic(panel: *const ClassicPanel, pixels: &mut [u8], values: &[f32], active: i32) -> i32 {
         unsafe {
@@ -219,14 +231,14 @@ mod tests {
                 assert_eq!(draw_classic(panel, &mut pixels[..short], &values, -1), 0);
                 assert_eq!(draw_classic(panel, &mut pixels, &values, -1), 1);
                 assert!(pixels.chunks_exact(4).all(|p| p[3] == 255));
-                assert_eq!(oa_classic_hit(panel, 254., 490., &values, &mut step), 0);
+                assert_eq!(hit_classic(panel, 254., 490., &values, &mut step), 0);
                 assert_eq!(step, -1.);
-                assert_eq!(oa_classic_hit(panel, 227., eq_y, &values, &mut step), 4);
+                assert_eq!(hit_classic(panel, 227., eq_y, &values, &mut step), 4);
                 assert_eq!(step, 1.);
                 values[4] = 1.;
-                assert_eq!(oa_classic_hit(panel, 227., eq_y, &values, &mut step), 4);
+                assert_eq!(hit_classic(panel, 227., eq_y, &values, &mut step), 4);
                 assert_eq!(step, 0.);
-                assert_eq!(oa_classic_hit(panel, 40., 100., &values, &mut step), -1);
+                assert_eq!(hit_classic(panel, 40., 100., &values, &mut step), -1);
                 oa_classic_destroy(panel);
             }
         }
@@ -251,7 +263,7 @@ mod tests {
                     let mut step = 0.;
                     assert_eq!(draw_classic(panel, &mut pixels, &values[..count - 1], -1), 0);
                     assert_eq!(draw_classic(panel, &mut pixels, &values[..count], -1), 1);
-                    assert_eq!(oa_classic_hit(panel, x, y, values.first_chunk().unwrap(), &mut step), count as i32 - 1);
+                    assert_eq!(hit_classic(panel, x, y, &values[..count], &mut step), count as i32 - 1);
                     assert_eq!(step, -1.);
                     values[count - 1] = 1.;
                     let before = pixels.clone();
@@ -259,6 +271,29 @@ mod tests {
                     assert!(pixels != before, "{key:?}");
                     oa_classic_destroy(panel);
                 }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires imported bx_subsynth artwork"]
+    fn installed_solo_hits_use_the_current_band_beyond_the_first_five_values() {
+        for key in [c"subsynth", c"subsynthst"] {
+            let (mut width, mut height, mut step) = (0, 0, -1.);
+            unsafe {
+                let panel = oa_classic_create(key.as_ptr(), &mut width, &mut height);
+                assert!(!panel.is_null());
+                assert_eq!((width, height), (595, 481));
+                for (i, (x, y)) in [(269.5, 377.), (381.5, 377.), (324.5, 267.)].into_iter().enumerate() {
+                    let mut values = [0.; 16];
+                    assert_eq!(hit_classic(panel, x, y, &values[..5], &mut step), -1);
+                    assert_eq!(hit_classic(panel, x, y, &values, &mut step), 8);
+                    assert_eq!(step, (i + 1) as f32 / 3.);
+                    values[8] = step;
+                    assert_eq!(hit_classic(panel, x, y, &values, &mut step), 8);
+                    assert_eq!(step, 0.);
+                }
+                oa_classic_destroy(panel);
             }
         }
     }
@@ -280,7 +315,9 @@ mod tests {
                 assert_eq!(draw_classic(panel, &mut pixels, &values[..count], -1), 1);
                 for &(x, y, expected, target) in hits {
                     let mut step = 0.;
-                    assert_eq!(oa_classic_hit(panel, x, y, values.first_chunk().unwrap(), &mut step), expected);
+                    assert_eq!(hit_classic(panel, x, y, &values[..count - 1], &mut step), -1);
+                    assert_eq!(step, -1.);
+                    assert_eq!(hit_classic(panel, x, y, &values[..count], &mut step), expected);
                     assert_eq!(step, target);
                 }
                 oa_classic_destroy(panel);
@@ -318,7 +355,7 @@ mod tests {
                 let la2 = key == c"la2" || key == c"la2st";
                 let y = if la2 { 178. } else { 154. };
                 for (x, y, i) in [(678., y, 0), (272., y, 1)] {
-                    assert_eq!(oa_classic_hit(panel, x, y, &values, &mut step), i);
+                    assert_eq!(hit_classic(panel, x, y, &values, &mut step), i);
                     assert_eq!(step, -1.);
                 }
                 let emphasis = if key == c"la2a" || key == c"la2ast" {
@@ -328,19 +365,19 @@ mod tests {
                 } else {
                     3
                 };
-                assert_eq!(oa_classic_hit(panel, 148., 178., &values, &mut step), emphasis);
+                assert_eq!(hit_classic(panel, 148., 178., &values, &mut step), emphasis);
                 assert_eq!(step, -1.);
                 if la2 {
-                    assert_eq!(oa_classic_hit(panel, 98., 178., &values, &mut step), -1);
+                    assert_eq!(hit_classic(panel, 98., 178., &values, &mut step), -1);
                 } else {
                     for mode in [0., 1.] {
                         values[2] = mode;
-                        assert_eq!(oa_classic_hit(panel, 98., 178., &values, &mut step), 2);
+                        assert_eq!(hit_classic(panel, 98., 178., &values, &mut step), 2);
                         assert_eq!(step, 1. - mode);
                     }
                 }
                 for (x, y) in [(475., 110.), (475., 197.), (800., 175.), (800., 80.)] {
-                    assert_eq!(oa_classic_hit(panel, x, y, &values, &mut step), -1);
+                    assert_eq!(hit_classic(panel, x, y, &values, &mut step), -1);
                 }
                 oa_classic_destroy(panel);
             }
@@ -362,15 +399,15 @@ mod tests {
                 assert_eq!(draw_classic(panel, &mut pixels, &values, 4), 1);
                 let mut step = 0.;
                 for (i, (x, y)) in [(136., 87.), (323., 87.), (475., 49.), (475., 125.)].into_iter().enumerate() {
-                    assert_eq!(oa_classic_hit(panel, x, y, &values, &mut step), i as i32);
+                    assert_eq!(hit_classic(panel, x, y, &values, &mut step), i as i32);
                     assert_eq!(step, -1.);
                 }
                 for (i, y) in [129., 100., 71., 40.].into_iter().enumerate() {
-                    assert_eq!(oa_classic_hit(panel, 597., y, &values, &mut step), 4);
+                    assert_eq!(hit_classic(panel, 597., y, &values, &mut step), 4);
                     assert_eq!(step, if legacy { i as f32 / 4. } else { (i + 1) as f32 / 10. });
                 }
                 for (x, y) in [(231., 49.), (231., 125.), (834., 40.)] {
-                    assert_eq!(oa_classic_hit(panel, x, y, &values, &mut step), -1);
+                    assert_eq!(hit_classic(panel, x, y, &values, &mut step), -1);
                 }
                 oa_classic_destroy(panel);
             }
