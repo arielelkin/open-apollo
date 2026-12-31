@@ -364,7 +364,7 @@ case "$key" in
   1176se|reva|ae|reve) compiler=compile_fet ;;
   bx20) compiler=compile_bx20 ;;
   eqp) compiler=compile_eqp ;;
-  maag|helios|pultecpro|ua610b|ampeg) compiler=compile_grid ;;
+  maag|helios|pultecpro|ua610b|ampeg|inflator|envolution) compiler=compile_grid ;;
   neve88|neve88legacy) compiler=compile_neve ;;
 esac
 python3 -B "mixer-engine/tools/$compiler.py" "${inputs[@]}" --plan "$WORK/$key"
@@ -677,6 +677,42 @@ The optional test uses all three outputs for a larger sparse memory
 replay. Neither check measures audio, hardware capacity or timing.
 Confirm channel separation, linked gain reduction and return delay
 on the device before relying on these profiles.
+
+### Rehearsing a paired Oxford processor offline
+
+Use the stereo runtime bundle from the [mapping step](#building-additional-mono-profiles-offline)
+for each selected title. The stereo compiler reads the native 48 kHz map
+directly. It requires the same DLL, SDK, DSP store and strip modules as
+the mono compiler. Each output directory must be new.
+
+| Title | Key | Class | Board ID | Effect latency | Recording delay | Edits per pair |
+| --- | --- | --- | --- | --- | --- | --- |
+| Oxford Inflator | `inflatorst` | 50 | 2121 | 0 samples | 200 samples | 1,114 |
+| Oxford Envolution | `envolutionst` | 51 | 2204 | 22 samples | 178 samples | 1,159 |
+
+```bash
+(
+  set -e
+  umask 077
+  for key in inflator envolution; do
+    python3 -B mixer-engine/tools/build_grid_stereo.py --key "${key}st" \
+      --bundle "$WORK/maps-$key/oxford-$key-stereo-runtime-bundle.json" \
+      --sdk "$WIN/Windows/System32/UAD2SDK.dll" --dsp "$WORK/firmware/dsp" \
+      --module-store "$WORK/plugins" --out "$WORK/${key}st"
+  done
+  cd mixer-engine
+  OA_TEST_INFLATORST="$WORK/inflatorst" OA_TEST_ENVOLUTIONST="$WORK/envolutionst" \
+    python3 -B -m pytest -q tests/test_grid_stereo.py
+)
+```
+
+The compiler checks all seven Inflator controls and 19 Envolution controls,
+including both tilt and slope combinations. It compares every ordered
+write and readback on Virtual 1/2 and 3/4. The `12` and `34` directories
+contain separate startup and control digests for a single stereo effect.
+Keep both plans private. Each CREATE requires a fresh board grant.
+These tests use sparse memory. Audio separation, linked processing,
+available DSP capacity and measured delay still require device tests.
 
 ### Stereo Teletronix optical compressors
 

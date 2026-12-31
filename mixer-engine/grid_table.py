@@ -5,7 +5,12 @@ import math
 import struct
 from typing import NamedTuple
 
-from classic_table import Edit, _encode, _observe, _startup_hash
+from classic_table import Edit, _encode, _observe, _startup_hash, stereo_pair
+
+
+# The stereo Oxford setters share the mono geometry. Keep their routes,
+# starts and banks separate, even when the coefficient cells are identical.
+STEREO = {"inflatorst": "inflator", "envolutionst": "envolution"}
 
 
 class Group(NamedTuple):
@@ -377,11 +382,15 @@ class _Table(Grid):
 
 
 def load_table(raw_bytes, expected_sha256, *, key, startup):
-    layout = LAYOUTS.get(key)
+    layout = LAYOUTS.get(STEREO.get(key, key))
     if (layout is None or type(raw_bytes) is not bytes or hashlib.sha256(raw_bytes).hexdigest() != expected_sha256
             or not startup or startup[0][0] != "create" or startup[0][1]["render_id"] != layout.render_id
-            or startup[0][1].get("input_pair") != [24, 32] or not raw_bytes.startswith(header(key, startup))):
+            or not raw_bytes.startswith(header(key, startup))):
         raise ValueError("unexpected grid or startup")
+    if key in STEREO:
+        stereo_pair(startup, layout.render_id)
+    elif startup[0][1].get("input_pair") != [24, 32]:
+        raise ValueError("unexpected mono grid route")
     try:
         return _Table(layout, startup, raw_bytes[_HEADER.size:])
     except (KeyError, struct.error) as error:

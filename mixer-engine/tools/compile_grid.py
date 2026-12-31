@@ -36,6 +36,10 @@ def capture(key, spec, groups, path, module_store, dsp, startup):
     provider = v.check_inputs(path, entry, module_store, dsp)
     state, driver, tx, confirm = v.offline_session(provider, spec["id"], v.Rehearsal)
 
+    yield from capture_session(key, spec, groups, startup, provider, state, driver, tx, confirm)
+
+
+def capture_session(key, spec, groups, startup, provider, state, driver, tx, confirm, *, hidden=None):
     def positions():
         return [round(state.get_value(f"{provider.slot}/parameters/{i}/NormalizedValue") * top)
                 for i, top in enumerate(provider.maxima)]
@@ -45,6 +49,10 @@ def capture(key, spec, groups, path, module_store, dsp, startup):
     if (v.encoded(driver.calls) != startup or [initial[j] for j in ids] != spec["defaults"]
             or [provider.maxima[j] for j in ids] != spec["maxima"]):
         raise ValueError("unexpected startup or class positions")
+    if hidden is not None:
+        omitted = {i: (top, initial[i]) for i, top in enumerate(provider.maxima) if i not in ids}
+        if omitted != hidden:
+            raise ValueError("unexpected hidden grid controls")
     for index, value in sweep(spec, groups):
         ordinal = ids[index]
         if before[ordinal] == value:
@@ -58,13 +66,15 @@ def capture(key, spec, groups, path, module_store, dsp, startup):
         before = after
     if initial != before:
         raise ValueError("incomplete factory restore")
-    confirm(tx.unload(v.VIRTUAL_SLOT))
+    confirm(tx.unload(provider.slot))
+    if driver.instance is not None:
+        raise ValueError("offline release failed")
 
 
 def compile_records(key, spec, startup, records):
     import grid_table as table
 
-    layout = table.LAYOUTS[key]
+    layout = table.LAYOUTS[table.STEREO.get(key, key)]
     axes = tuple(zip(spec["maxima"], spec["strides"], spec["defaults"], strict=True))
     grid = table.Grid(layout, axes)
     banks = {g: [None] * grid.size(g) for g in layout.groups}

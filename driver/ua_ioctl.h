@@ -1208,7 +1208,10 @@ struct ua_plugin_private {
  * mkii_1176sest=1, mkii_revast=1 and mkii_aest=1 add separate 1176SE,
  * Rev A and AE stereo recipes with the same width checks. SE starts
  * at 14 and advances by 0/3/6 for timing/gain/ratio. Rev A and AE
- * start at 12 and advance by six for timing, three otherwise. */
+ * start at 12 and advance by six for timing, three otherwise.
+ * mkii_inflatorst=1 and mkii_envolutionst=1 add the stereo Oxford
+ * recipes. Both use the same width checks and republish the full
+ * control bank per edit, starting at 2 and advancing by three. */
 #define UA_PLUGIN_CREATE_F_STAGE	(1u << 2)
 /* START/STAGE chain: Mic carrier followed by one to four licensed effects. */
 #define UA_PLUGIN_CREATE_F_CHAIN	(1u << 3)

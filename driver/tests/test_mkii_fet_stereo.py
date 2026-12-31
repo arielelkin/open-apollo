@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Two aligned Virtual pairs with synthetic 1176 and 88RS Legacy resources and fake ring traffic."""
+"""Two aligned Virtual pairs with synthetic dynamics and EQ resources and fake ring traffic."""
+import hashlib
 import re
 
 import csrc
@@ -8,14 +9,14 @@ import test_mkii_bx20_stereo as stereo
 import test_mkii_live_insert as live
 
 
-def fet_source(monkeypatch):
+def paired_source(monkeypatch):
     driver = stereo.stereo_source(monkeypatch)
     body = khost.body
     profiles = body("ua_mkii_classic.h")
     rows = [[1, 10, 0xffffffff, 0], [1, 30, 6, 0],
             *[[3, 2048, 0x01000000 + k, 2] for k in (14, 15, 6, 7)],
-            [1, 220, 8, 0], *[[1, 8, 0x06000000 + k, 0] for k in range(7, 10)]]
-    code = driver + stereo.PAIR_IO + 'static struct ua_plugin_private fet_rows[] = {' + ','.join(
+            [1, 220, 8, 0], *[[1, 51, 0x06000000 + k, 0] for k in range(7, 10)]]
+    code = driver + stereo.PAIR_IO + 'static struct ua_plugin_private test_rows[] = {' + ','.join(
         '{' + ','.join(map(str, r)) + '}' for r in rows) + '};\n'
     ln_rows = rows[:6] + [
         [1, 66, 8, 0], [2, 4, 0x06000014, 2], [1, 4, 0x06000015, 2],
@@ -24,18 +25,22 @@ def fet_source(monkeypatch):
         '{' + ','.join(map(str, r)) + '}' for r in ln_rows) + '};\n'
     # Give the two 2120 test recipes distinct bodies under the same board ID.
     pins = {}
-    for index, rid in enumerate((2070, 2120, 2120, 2054, 2080)):
+    for index, (rid, delay) in enumerate(((2070, 200), (2120, 145), (2120, 145), (2121, 200), (2204, 178),
+                                          (2054, 200), (2080, 200))):
         cmd = [0x14000a, 0, 0xa4, 0x40000000, 2, 2, 0x22, 2, 0x83e, rid,
                0x140007, 0x01000000, 0xc, 0x40000000, 2, 2, 256,
-               0x140004, 0x01000010, 0, 145 if rid == 2120 else 200,
+               0x140004, 0x01000010, 0, delay,
                0x140007, 0x06000001, 2, 2, 2, 4, index]
         pins.setdefault(str(rid), []).append(live.classic.recipe_pin(dict(
             render_id=rid, scratch=[512, 288, 0], private_rows=ln_rows if rid == 2054 else rows, commands=cmd,
             resources=[live.module(64, 0xf00001, 0x02000000, 3), live.module(60, 0xf00002, 1, 2)])))
-        code += live.strips.c_words(f"fet{index}", cmd).replace("const ", "")
-    profiles, n = re.subn(r'(\.id = (2070|2120|2054|2080), .*\.stereo = true,\s*\.pin = ")[0-9a-f]{64}',
+        code += live.strips.c_words(f"recipe{index}", cmd).replace("const ", "")
+    profiles, n = re.subn(r'(\.id = (2070|2120|2121|2204|2054|2080), .*\.stereo = true,\s*\.pin = ")[0-9a-f]{64}',
                           lambda match: match[1] + pins[match[2]].pop(0), profiles)
-    assert n == 5
+    assert n == 7
+    # Compare Envolution's locked envelope words to synthetic zeros.
+    profiles = profiles.replace("c78d4628e9bc854028dd60de0a59dc119594d029d025bec58883c79aef36e8ce",
+                                hashlib.sha256(bytes(8 * 4)).hexdigest())
     monkeypatch.setattr(khost, "body", lambda src: profiles if src == "ua_mkii_classic.h" else body(src))
 
     # Check that the actual table encoder's ordered frame fits the kernel
@@ -54,24 +59,49 @@ def fet_source(monkeypatch):
         for row, offset, count in _MODERN_FRAME:
             words.extend(_encode(row, offset, [fixed.get(offset + j, 0) for j in range(count)]))
     assert len(words) == 500
-    return code + live.strips.c_words("timing", words).replace("const ", "")
+    code += live.strips.c_words("timing", words).replace("const ", "")
+    from grid_table import LAYOUTS
+    for key, ones, size in (("inflator", (10, 11), 40), ("envolution", (8, 9), 140)):
+        words = []
+        for row, offset, count in LAYOUTS[key].groups[0].writes:
+            data = [2] if not count else [0x3f800000 if offset + i in ones else 0 for i in range(count)]
+            words.extend(_encode(row, offset, data))
+        assert len(words) == size
+        code += live.strips.c_words(key, words).replace("const ", "")
+    return code
 
 
-def test_paired_fet(monkeypatch):
-    for key in ("1176sest", "revast", "aest", "lnst", "neve88legst"):
+def test_paired_inserts(monkeypatch):
+    for key in ("1176sest", "revast", "aest", "inflatorst", "envolutionst", "lnst", "neve88legst"):
         assert f'MODULE_INFO(mkii_{key}, "1");' in csrc.source("ua_core.c")
-    live.swap.run(fet_source(monkeypatch) + r'''
-static u32 *recipes[]={fet0,fet1,fet2,fet3,fet4};
-static struct ua_plugin_instance request(unsigned title, unsigned first)
+    live.swap.run(paired_source(monkeypatch) + r'''
+#define W(w,v) 0x140004, 0x06000000|(w), 0, v
+static u32 gain[]={W(54,1),W(55,1),W(52,3),W(12,14),W(13,1),W(14,1),W(15,0),W(17,14)};
+static u32 eq[]={W(14,130),0x14000b,0x0600002b,0,0,0,0,0,0,0,0,0,
+                 0x14000b,0x06000033,0,0,0,0,0,0,0,0,0,W(75,130)};
+struct test_recipe {
+    u32 *cmd, *edit;
+    unsigned words, code, initial, next, fixed;
+};
+static const struct test_recipe recipes[]={
+    {recipe0, gain, ARRAY_SIZE(gain), 46, 14, 17, 11},
+    {recipe1, timing, ARRAY_SIZE(timing), 47, 12, 18, 115},
+    {recipe2, timing, ARRAY_SIZE(timing), 48, 12, 18, 115},
+    {recipe3, inflator, ARRAY_SIZE(inflator), 50, 2, 5, 35},
+    {recipe4, envolution, ARRAY_SIZE(envolution), 51, 2, 5, 71},
+    {recipe5, ln_frame, ARRAY_SIZE(ln_frame), 49, 17, 20, 161},
+    {recipe6, eq, ARRAY_SIZE(eq), 52, 130, 133, 7},
+};
+static struct ua_plugin_instance request(const struct test_recipe *profile, unsigned first)
 {
-    uintptr_t p=(uintptr_t)recipes[title];
-    struct ua_plugin_instance q=lane_stage(first,recipes[title][9]);
+    uintptr_t p=(uintptr_t)profile->cmd;
+    struct ua_plugin_instance q=lane_stage(first,profile->cmd[9]);
     q.reserved[0]=((25+first)<<16)|(24+first);
-    q.reserved[1]=ARRAY_SIZE(fet0);
+    q.reserved[1]=ARRAY_SIZE(recipe0);
     q.reserved[2]=(u32)p;
     q.reserved[3]=(u64)p>>32;
-    q.n_private=q.render_id==2054 ? ARRAY_SIZE(ln_rows) : ARRAY_SIZE(fet_rows);
-    q.privates=(uintptr_t)(q.render_id==2054 ? ln_rows : fet_rows);
+    q.n_private=q.render_id==2054 ? ARRAY_SIZE(ln_rows) : ARRAY_SIZE(test_rows);
+    q.privates=(uintptr_t)(q.render_id==2054 ? ln_rows : test_rows);
     return q;
 }
 static void ln_observations(struct ua_plugin_instance *q,u32 seq)
@@ -84,7 +114,7 @@ static void ln_observations(struct ua_plugin_instance *q,u32 seq)
     }
     assert(read_bx(q,6,45,reply,1)==-EPERM && read_bx(q,6,29,reply,16)==-EPERM);
 }
-static void run(unsigned title)
+static void run(const struct test_recipe *profile)
 {
     const bool desktop=true;
     char pins[321];
@@ -103,40 +133,37 @@ static void run(unsigned title)
     ax_control=UA_AX_CTRL_START;
     dev.audio.running_subs=3;
     dev.mixer_rb_data[2]=12 | (18 << 8);
-    const struct { unsigned code, initial, final, fixed, read_word; } cases[]={
-        {46,14,17,11,17}, {47,12,18,115,133}, {48,12,18,115,133}, {49,17,20,161,0}, {52,130,133,7,14},
-    };
-    q=request(title,1);
-    assert(!ua_mkii_classic_lookup(cases[title].code,q.render_id) && SEND(q)==-EPERM);
-    q=request(title,0);
+    q=request(profile,1);
+    assert(!ua_mkii_classic_lookup(profile->code,q.render_id) && SEND(q)==-EPERM);
+    q=request(profile,0);
     q.reserved[0]=0x00200018;
     assert(SEND(q)==-EPERM);
-    q=request(title,0);
-    recipes[title][27]^=8;
+    q=request(profile,0);
+    profile->cmd[27]^=8;
     assert(SEND(q)==-EPERM);
-    recipes[title][27]^=8;
+    profile->cmd[27]^=8;
     assert(!host.board_queries && !host.n_instances);
     for (unsigned i=0;i<2;i++) {
-        q=request(title,2*i);
+        q=request(profile,2*i);
         bq_table[q.render_id-0x800]=1;
         assert(SEND(q)==-EACCES && !q.handle && host.n_instances==i);
         bq_table[q.render_id-0x800]=0x81000000;
-        q=request(title,2*i);
+        q=request(profile,2*i);
         assert(!SEND(q) && host.board_queries==2*(i+1) && host.n_instances==i+1);
         struct ua_plugin_inst *in=owned(&file_a,&q);
         assert(in && in->mkii_profile->stereo && ua_mkii_units(in)==2);
-        bool ln=q.render_id==2054;
-        assert(in->mkii_sequence==cases[title].initial);
+        assert(in->mkii_sequence==profile->initial);
         /* Check the delay independently of the complete CREATE pin. */
         u32 taps[2];
-        assert(ua_mkii_insert_recipe(in->rows,in->n_priv,recipes[title],q.reserved[1],
+        assert(ua_mkii_insert_recipe(in->rows,in->n_priv,profile->cmd,q.reserved[1],
                                      &host,in->mkii_profile,taps));
-        recipes[title][20]--;
-        assert(!ua_mkii_insert_recipe(in->rows,in->n_priv,recipes[title],q.reserved[1],
+        profile->cmd[20]--;
+        assert(!ua_mkii_insert_recipe(in->rows,in->n_priv,profile->cmd,q.reserved[1],
                                       &host,in->mkii_profile,taps));
-        recipes[title][20]++;
+        profile->cmd[20]++;
         const u32 width[]={2,2};
         assert(!read_bx(&q,0,1,width,2) && !read_bx(&q,1,1,width,2) && !read_bx(&q,6,1,width,2));
+        bool ln=q.render_id==2054;
         if (ln) {
             const u32 reply[16]={};
             assert(!read_bx(&q,6,29,reply,16) && !read_bx(&q,6,45,reply,11));
@@ -144,23 +171,21 @@ static void run(unsigned title)
         }
         struct ua_plugin_instance start=checked_start(&q);
         assert(!SEND(start) && caps()==(i ? 12 : 15) && in->mkii_taps==127);
-#define W(w,v) 0x140004, 0x06000000|(w), 0, v
-        u32 gain[]={W(54,1),W(55,1),W(52,3),W(12,14),W(13,1),W(14,1),W(15,0),W(17,14)};
-        u32 eq[]={W(14,130),0x14000b,0x0600002b,0,0,0,0,0,0,0,0,0,
-                 0x14000b,0x06000033,0,0,0,0,0,0,0,0,0,W(75,130)};
-        u32 *edits[]={gain,timing,timing,ln_frame,eq};
-        unsigned lengths[]={ARRAY_SIZE(gain),ARRAY_SIZE(timing),ARRAY_SIZE(timing),ARRAY_SIZE(ln_frame),ARRAY_SIZE(eq)};
-        u32 *data=edits[title];
-        unsigned n=lengths[title];
+        u32 *data=profile->edit;
+        unsigned n=profile->words;
         if (ln) ln_frame[161]=ln_frame[177]=17;
         assert(edit_bx(&q,data,n)==-EPERM);
         assert(!read_bx(&q,0,1,width,2) && edit_bx(&q,data,n)==-EPERM);
         assert(!read_bx(&q,6,1,width,2));
+        if (data==inflator)
+            assert(edit_bx(&q,envolution,ARRAY_SIZE(envolution))==-EPERM);
+        if (data==envolution)
+            assert(edit_bx(&q,inflator,ARRAY_SIZE(inflator))==-EPERM);
         assert(edit_bx(&q,data,n-4)==-EPERM);
         data[n-1]++;
         assert(edit_bx(&q,data,n)==-EPERM);
         data[n-1]--;
-        unsigned fixed=cases[title].fixed;
+        unsigned fixed=profile->fixed;
         data[fixed]^=1;
         assert(edit_bx(&q,data,n)==-EPERM);
         data[fixed]^=1;
@@ -179,10 +204,19 @@ static void run(unsigned title)
             assert(!edit_bx(&q,data,n) && in->mkii_sequence==23);
             ln_observations(&q,20);
         } else {
-            assert(!edit_bx(&q,data,n) && in->mkii_sequence==cases[title].final);
-            assert(!read_bx(&q,6,cases[title].read_word,width,1));
+            assert(!edit_bx(&q,data,n) && in->mkii_sequence==profile->next);
         }
-        assert(edit_bx(&q,data,n)==-EPERM && read_bx(&q,6,1,width,1)==-EPERM);
+        assert(edit_bx(&q,data,n)==-EPERM);
+        assert(read_bx(&q,6,1,width,1)==-EPERM);
+        if (data==eq) {
+            assert(!read_bx(&q,6,14,width,1));
+        } else if (data==gain || data==timing) {
+            assert(!read_bx(&q,6,data==timing ? 133 : 17,width,1));
+        } else if (!ln) {
+            const u32 zeros[16]={};
+            unsigned len=data==inflator ? 10 : 16;
+            assert(!read_bx(&q,7,7,zeros,len) && read_bx(&q,7,7,zeros,len-1)==-EPERM);
+        }
         lanes[i]=q;
         struct ua_plugin_instance conflict=lane_stage(2*i+1,2075);
         assert(SEND(conflict)==-EBUSY && host.board_queries==2*(i+1));
@@ -211,7 +245,7 @@ static void run(unsigned title)
 int main(void)
 {
     for (unsigned i=0;i<ARRAY_SIZE(recipes);i++)
-        run(i);
+        run(&recipes[i]);
     return 0;
 }
 ''')
