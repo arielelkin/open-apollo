@@ -176,7 +176,9 @@ async def desktop(record, *, interrupted=False):
             "await text Connected · Read only", "text INPUT", "text MONITOR", "text Input monitoring",
             *(["text HI-Z", "text LINE", "notext MIC"] if record else ["text MIC LINE"]),
             "notext Beta", "hits desktop- 0", "hits panel- 0", "echo observing",
-            "await text No Apollo connected", "notext Twin", "notext MUTE", "echo unplugged",
+            "await text Couldn’t verify input monitoring", "echo monitor-uncertain",
+            "await text No Apollo connected", "notext Twin", "notext MUTE",
+            "notext verify input monitoring", "notext Lower MON", "echo unplugged",
             "await text Starting audio…", "echo starting",
             "await text System input unassigned", "text OS input Not selected OS output Apollo", "notext Sound Settings", "echo selecting",
             "await text System output above 100%", "echo above",
@@ -212,7 +214,10 @@ async def desktop(record, *, interrupted=False):
                 "await text Insert state unknown", "notext FOUR-BAND EQ", "echo editor-lost",
                 "await text Neve 88RS", "click @54,400", "await text Bypassed",
                 "fill @190,369 54,65,77", "click @90,400", "text Bypassed · Record dry",
-                "hits physical-insert/ 2", "key escape", "click @185,400",
+                # The bypassed editor exposes only its body, dismissal and Options.
+                # No parameter gesture can leak through the disabled face.
+                "hits physical-insert/ 3", 'hits physical-insert/1176/0/7:Desktop("options") 1',
+                "hits physical-insert/1176/0/7:Plugin 0", "key escape", "click @185,400",
                 "text Bypassed · Recording dry", "key text 88 legacy", "key enter",
                 "await text Neve 88RS Legacy", "text Bypassed", "click @54,400",
                 "await fill @190,369 194,45,62", "click @208,400", "await text Add plug-in",
@@ -293,7 +298,9 @@ async def desktop(record, *, interrupted=False):
                     await send("absent", "legacy1176", legacy1176=True)
             await send("observer")
             await expect("observing")
-            await send("absent")
+            await send("hold", detail="direct")
+            await expect("monitor-uncertain")
+            await send("absent", detail="direct")
             await expect("unplugged")
             await send("starting")
             await expect("starting")

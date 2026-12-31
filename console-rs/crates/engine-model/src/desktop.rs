@@ -403,7 +403,9 @@ impl Desktop {
     }
 
     pub fn direct_warning(&self) -> bool {
-        matches!(self.phase(), "hold" | "error" | "absent" | "lost") && self.detail() == Some("direct")
+        // A detached device can carry the last session's diagnostic in status.
+        // Show it only while a live path may still need attention.
+        matches!(self.phase(), "hold" | "error" | "lost") && self.detail() == Some("direct")
     }
 
     pub fn id(&self) -> String {
@@ -1087,14 +1089,14 @@ mod tests {
     }
 
     #[test]
-    fn direct_warning_only_survives_an_unconfirmed_shutdown() {
+    fn direct_warning_clears_on_absence_even_with_the_previous_diagnostic() {
         let (tx, rx) = mpsc::channel();
         let mut desktop = Desktop {
             rx, status: Value::Null, close_pending: Cell::new(false), session: 0, menu_generation: 0, awaiting_start: false,
         };
         for (phase, detail, expected) in [
             ("hold", "direct", true), ("error", "direct", true), ("error", "busy", false),
-            ("absent", "direct", true),
+            ("absent", "direct", false),
             ("ready", "direct", false), ("closed", "direct", false),
         ] {
             tx.send(json!({"phase":phase, "detail":detail})).unwrap();
@@ -1208,7 +1210,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_monitor_uncertainty_survives_attached_owner_eof() {
+    fn owner_eof_keeps_monitor_uncertainty_only_if_the_device_was_present() {
         for phase in ["hold", "error", "absent"] {
             let (tx, rx) = mpsc::channel();
             let mut desktop = Desktop {
@@ -1217,7 +1219,7 @@ mod tests {
             tx.send(json!({"phase":phase, "attached":true, "detail":"direct"})).unwrap();
             drop(tx);
             assert!(desktop.poll());
-            assert!(desktop.direct_warning());
+            assert_eq!(desktop.direct_warning(), phase != "absent");
             assert_eq!(desktop.phase(), "lost");
             assert_eq!(desktop.control_session(), None);
         }

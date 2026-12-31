@@ -58,7 +58,6 @@ pub fn status(s: &Desktop, live: bool) -> &'static str {
 
 pub fn preference(ui: &mut Ui, s: &Desktop, width: f32, center: f32) {
     if s.phase() != "absent" { return; }
-    let center = if s.direct_warning() { center + 40.0 } else { center };
     if let Some(title) = s.daw_title() {
         let x = width * 0.5;
         let y = center + 78.0;
