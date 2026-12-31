@@ -82,7 +82,7 @@ pub(super) fn strip(
     artwork: Option<&plugin_ui::neve::NeveStripPanel>,
 ) {
     ui.fill(face, BASE);
-    let scale = face.w / STRIP_SIZE.0 as f32;
+    let scale = face.h / STRIP_SIZE.1 as f32;
     let catalog = fx.effect.catalog();
     let control = |i: usize| {
         let max = fx.effect.maximum(i);
@@ -98,7 +98,7 @@ pub(super) fn strip(
 
     let mut left = face.x;
     if let Some(panel) = artwork {
-        let art = Rect { w: 277. * scale, ..face };
+        let art = Rect { w: (277. * scale).min(face.w * 0.3), ..face };
         let values = positions
             .iter()
             .enumerate()
@@ -114,11 +114,14 @@ pub(super) fn strip(
     }
 
     let col = (face.max_x() - left) / 3.;
+    let padding = scale.min(col / 200.);
+    let font = (20. * scale).min(13.);
+    let readout = (font * 4.5).min(col * 0.35);
     for (column, (title, indices)) in GROUPS.iter().enumerate() {
-        let x = left + col * column as f32 + 5. * scale;
-        let w = col - 10. * scale;
+        let x = left + col * column as f32 + 5. * padding;
+        let w = col - 10. * padding;
         let row = |j| Rect::new(x, face.y + (4. + 26. * j as f32) * scale, w, 24. * scale);
-        label(ui, row(0).inset(7., 0., 0., 0.), title, 12. * scale, GREEN, Align::Left);
+        fit_label(ui, row(0).inset(7. * padding, 0., 0., 0.), title, font.min(12.), GREEN, Align::Left);
         for (j, &i) in indices.iter().enumerate() {
             let Some(&v) = positions.get(i) else { continue };
             let cell = row(j + 1);
@@ -133,7 +136,7 @@ pub(super) fn strip(
                 TEXT
             };
             ui.fill(cell, if highlight { LINE } else { CARD });
-            label(ui, cell.inset(7. * scale, 0., 68. * scale, 0.), name, 13. * scale, TEXT, Align::Left);
+            fit_label(ui, cell.inset(7. * padding, 0., readout, 0.), name, font, TEXT, Align::Left);
             let text = if switch {
                 catalog["steps"][i][v as usize].as_str().unwrap().to_string()
             } else {
@@ -142,7 +145,7 @@ pub(super) fn strip(
                 ui.fill(track, if active == Some(i) { AMBER } else { GREEN.with_alpha(0.65) });
                 format!("{:.1}%", value * 100.)
             };
-            label(ui, cell.inset(0., 0., 7. * scale, 0.), &text, 13. * scale, color, Align::Right);
+            fit_label(ui, cell.inset(w - readout, 0., 7. * padding, 0.), &text, font, color, Align::Right);
             let (id, kind) = control(i);
             ui.hit(cell, id, kind);
         }
@@ -151,7 +154,7 @@ pub(super) fn strip(
                 .iter()
                 .enumerate()
             {
-                label(ui, row(12 + j), hint, 13. * scale, DIM, Align::Center);
+                fit_label(ui, row(12 + j), hint, font, DIM, Align::Center);
             }
         }
     }

@@ -259,8 +259,14 @@ impl Editor {
         let (width, height) = if generic { catalog::size(positions.len(), area) }
             else if extended { neve::STRIP_SIZE }
             else { self.neve.as_ref().map_or(SIZE, |panel| panel.size()) };
-        let scale = ((area.w - 24.) / width as f32).min((area.h - 84.) / height as f32).clamp(0., 1.);
-        let (w, h) = (width as f32 * scale, height as f32 * scale);
+        // The channel strip has text rows which can use the full height of
+        // a narrow window. Its optional artwork handles its own aspect ratio.
+        let (w, h) = if extended {
+            ((area.w - 24.).clamp(0., width as f32), (area.h - 84.).clamp(0., height as f32))
+        } else {
+            let scale = ((area.w - 24.) / width as f32).min((area.h - 84.) / height as f32).clamp(0., 1.);
+            (width as f32 * scale, height as f32 * scale)
+        };
         let (cx, cy) = area.center();
         let face = Rect::new(cx - w / 2., cy - h / 2., w, h);
         let body = face.inset(-1., -34., -1., -30.);
@@ -275,6 +281,11 @@ impl Editor {
             Some(pos) => format!("Input {}  ·  Slot {}", self.input + 1, pos + 1),
             None => format!("Input {}", self.input + 1),
         };
+        let stacked = extended && header.w < 420.;
+        let header = if stacked {
+            fit_label(ui, Rect { h: 17., ..header }, fx.effect.title(), 13., TEXT, Align::Left);
+            header.inset(0., 17., 0., 0.)
+        } else { header };
         let narrow = header.w < 325.;
         let offset = if narrow { header.w * 0.47 } else if fx.slot.is_some() { 142. } else { 74. };
         fit_label(ui, Rect { w: offset, ..header }, &input, 15., TEXT, Align::Left);
@@ -284,7 +295,7 @@ impl Editor {
             else if fx.mode == "REC" { ("UAD REC · Print FX", RED) }
             else { ("UAD MON · Record dry", GREEN) };
         fit_label(ui, header.inset(offset, 0., 0., 0.), mode, 13., tint, Align::Left);
-        if extended {
+        if extended && !stacked {
             fit_label(ui, header.inset(offset + 160., 0., 0., 0.), fx.effect.title(), 16., TEXT, Align::Right);
         }
         let needle = self.needle(fx, Instant::now());
@@ -404,7 +415,7 @@ mod tests {
             let mut editor = Editor::new(1, fx);
             assert!(editor.legacy.is_none() && editor.neve.is_none() && editor.strip.is_none());
             assert!(!editor.can_meter);
-            for area in [AREA, Rect::new(42., 15., 480., 340.)] {
+            for (area, min_height) in [(AREA, 16.), (Rect::new(42., 15., 480., 340.), 16.), (Rect::new(75., 58., 308., 245.), 10.)] {
                 let mut ui = Ui::new(&assets);
                 editor.draw(&mut ui, area, fx);
                 let labels = super::super::tests::labels(&ui);
@@ -416,7 +427,7 @@ mod tests {
                     let r = hit.rect;
                     assert!(r.x >= area.x && r.max_x() <= area.max_x());
                     assert!(r.y >= area.y && r.max_y() <= area.max_y());
-                    assert!(r.h > 16. && r.w > 64.);
+                    assert!(r.h > min_height && r.w > 64.);
                     assert!(labels.contains(&effect.catalog()["labels"][i].as_str().unwrap()));
                     if let Some(step) = effect.catalog()["steps"][i][v as usize].as_str() {
                         assert!(labels.contains(&step));
@@ -539,6 +550,17 @@ mod tests {
                     assert_eq!(reset.iter().filter_map(|a| editor.edit(a)).collect::<Vec<_>>(), [(i, v)]);
                     editor.positions[i] = v;
                 }
+            }
+            let mut small = Ui::new(&assets);
+            editor.draw(&mut small, Rect::new(75., 58., 308., 245.), fx);
+            let labels = super::super::tests::labels(&small);
+            assert!(labels.contains(&effect.title()) && labels.contains(&"UAD REC · Print FX"));
+            assert_eq!(small.hits.len(), fx.positions.len() + 3);
+            for hit in &small.hits[2..small.hits.len() - 1] {
+                assert!(hit.rect.h >= 9.);
+                let (x, y) = hit.rect.center();
+                let click = Interaction::default().pointer_down(&small.hits, x, y, false);
+                assert_eq!(click[0].id(), &hit.id);
             }
             let mut locked = Ui::new(&assets);
             editor.draw(&mut locked, AREA, InputEditor { bypassed: true, ..fx });

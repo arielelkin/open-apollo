@@ -13,7 +13,7 @@ pub(super) fn size(count: usize, area: Rect) -> (u32, u32) {
 }
 
 fn columns(count: usize, width: f32) -> usize {
-    let max = (width / 146.).floor().max(1.) as usize;
+    let max = (width / 138.).floor().max(1.) as usize;
     let rows = count.div_ceil(max);
     count.div_ceil(rows)
 }
@@ -27,17 +27,19 @@ pub(super) fn draw(
     active: Option<usize>,
 ) {
     ui.fill(face, BASE);
-    let heading = Rect { h: 40., ..face }.inset(12., 0., 12., 0.);
+    let heading_height = if face.h < 210. { 24. } else { 40. };
+    let heading = Rect { h: heading_height, ..face }.inset(12., 0., 12., 0.);
     fit_label(ui, heading, fx.effect.title(), 18., TEXT, Align::Left);
-    let grid = face.inset(6., 40., 6., 6.);
+    let grid = face.inset(6., heading_height, 6., 6.);
     let cols = columns(positions.len(), face.w);
     let rows = positions.len().div_ceil(cols);
     let w = grid.w / cols as f32;
     let h = grid.h / rows as f32;
+    let gap = if h < 20. { 0.5 } else { 2. };
     let spec = fx.effect.catalog();
     for (i, &v) in positions.iter().enumerate() {
         let cell = Rect::new(grid.x + (i % cols) as f32 * w, grid.y + (i / cols) as f32 * h, w, h)
-            .inset(3., 2., 3., 2.);
+            .inset(3., gap, 3., gap);
         let maximum = fx.effect.maximum(i);
         let value = v as f64 / maximum as f64;
         let toggle = maximum == 1;
@@ -71,7 +73,7 @@ pub(super) fn draw(
             ui.fill(track, BASE);
             ui.fill(track.inset(if v == 1 { 21. } else { 3. }, 3., if v == 1 { 3. } else { 21. }, 3.), accent);
         } else {
-            ui.fill(Rect::new(cell.x, cell.max_y() - 2., cell.w * value as f32, 2.), accent);
+            ui.fill(Rect::new(cell.x, cell.max_y() - gap, cell.w * value as f32, gap), accent);
         }
         let (control, kind) = if toggle {
             (Control::PluginStep(i as u16, 1 - v as u16), HitKind::Tap)
