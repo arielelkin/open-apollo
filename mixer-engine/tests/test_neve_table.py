@@ -11,7 +11,7 @@ import pytest
 
 import neve_table as table
 from legacy_1176 import VirtualControls
-from tools.compile_neve import ORDINALS, _visible, sweep, verify_records
+from tools.compile_neve import ORDINALS, _visible, samples, sweep, verify_records
 
 
 def synthetic(key):
@@ -54,6 +54,35 @@ def transactions(t):
         calls.extend(["read", *x] for x in edit.after if x[:2] not in ((22, 0), (26, 0)))
         t.commit(edit, edit.after)
         yield i, edit.values, calls
+
+
+@pytest.mark.parametrize("key", table._IDS)
+def test_direct_setters_cover_every_bank_cell_and_restore_preset(key):
+    ids = ORDINALS[key]
+    preset = table.defaults(key)
+    positions = dict(zip(ids, preset))
+    events = []
+
+    def setter(ordinal, value):
+        assert positions[ordinal] != value
+        positions[ordinal] = value
+        events.append((ordinal, value))
+        return value, None
+
+    cap = SimpleNamespace(events=events, set_control=setter,
+                          read_values=lambda: [positions.get(i) for i in range(max(ids) + 1)])
+    grid = tuple(table.grid(key))
+    seen = {axes: set() for axes, _ in table._layout(key)}
+    for index, values, batch in samples(key, SimpleNamespace(cap=cap)):
+        assert batch == [(ids[index], values[index])]
+        assert values[index] in grid[index]
+        # The compiler fills a cell only when one of its axes changes.
+        for axes, cells in seen.items():
+            if index in axes:
+                cells.add(tuple(values[i] for i in axes))
+    assert tuple(positions[i] for i in ids) == preset
+    for axes, cells in seen.items():
+        assert len(cells) == table.prod(len(grid[i]) for i in axes)
 
 
 @pytest.mark.parametrize("key", table._IDS)
@@ -194,7 +223,10 @@ def test_private_replay(key):
     import desktop_classics
 
     folder = Path(root) / key
-    startup = desktop_classics.startup(key, (folder / "startup.json").read_bytes())
+    data = (folder / "startup.json").read_bytes()
+    for name, digest in desktop_classics.files(key, data).items():
+        assert hashlib.sha256((folder / name).read_bytes()).hexdigest() == digest
+    startup = desktop_classics.startup(key, data)
     raw = (folder / "controls.bin").read_bytes()
     t = desktop_classics.load_table(key, startup, raw)
     if key == "neve88":

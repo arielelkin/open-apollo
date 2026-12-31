@@ -425,9 +425,14 @@ to build the matching desktop worker and DAW module.
 The 88RS Legacy (`neve88legacy`, 2080) and 88RS (`neve88`, 2190) are
 separately licensed mono effects. Each uses the four-lane live host.
 The [mono build](#building-additional-mono-profiles-offline) above is
-sufficient for a DAW insert. Both editions expose the four EQ gains
-and EQ In/Out. The factory band frequencies are 147 Hz, 691 Hz,
-2.90 kHz and 6.98 kHz. EQ loads **Out**.
+sufficient for a DAW insert. Run it separately with `key=neve88legacy`
+(38 controls) and `key=neve88` (39 controls). Rebuild `controls.bin`
+for each extended profile in a fresh directory, even if you already
+have the matching startup from a five-control build. The compiler
+sweeps interacting controls together and checks the resulting bank
+against full mapper transactions. Both editions include the gate,
+compressor, filters, routing and four-band EQ. The factory band
+frequencies are 147 Hz, 691 Hz, 2.90 kHz and 6.98 kHz. EQ loads **Out**.
 
 For [Console input inserts](../driver/twin-service/README.md#console-input-inserts),
 use the same private `INPUTS` directory that contains the 1176LN Legacy
@@ -451,15 +456,34 @@ existing command limit. The effect's 55 samples and the remaining 145
 samples of record delay add up to the strip's 200 samples in REC.
 The owner also checks the EQ switch directly after a change.
 
-For independent offline verification, use a private directory with
-`profiles/$key` for the mono builds, `inputs/$key-$mode` for the input
-builds and a sibling `captures` directory. Pass
-`--sdk "$WIN/Windows/System32/UAD2SDK.dll" --capture "$captures/$key-$mode.jsonl"`
-to the input builder for both modes and both editions, with `captures`
-set to that directory. Set `OA_TEST_NEVE` to the absolute `profiles`
-path and run `python3 -m pytest mixer-engine/tests/test_neve_table.py`.
-It checks the private control examples and both physical address
-layouts against the mapper. The check does not access the device.
+For independent offline verification, choose the following layout **before**
+building either edition. Create the private directories once.
+
+```bash
+mkdir -p "$WORK/profiles" "$WORK/inputs" "$WORK/captures"
+```
+
+Use `"$WORK/profiles/$key"` for the Virtual builder's `--out` and the
+control compiler's `--plan`. Inside the same subshell, replace the
+input loop above with this one. The `inputs` array includes the SDK.
+Each capture requires a new file.
+
+```bash
+for mode in rec mon; do
+  python3 -B mixer-engine/tools/build_input_1176.py "${inputs[@]}" \
+    --virtual "$WORK/profiles/$key" --mode "$mode" \
+    --out "$WORK/inputs/$key-$mode" --capture "$WORK/captures/$key-$mode.jsonl"
+done
+```
+
+After building both editions, check the pinned startup, bank and effect
+module hashes and replay the Virtual examples and all four input captures.
+
+```bash
+OA_TEST_NEVE="$WORK/profiles" python3 -m pytest mixer-engine/tests/test_neve_table.py
+```
+
+The check does not access the device.
 
 ### Rehearsing a paired BX 20 offline
 
