@@ -167,7 +167,7 @@ impl Editor {
                 plugin_ui::neve::NeveStripPanel::locate(fx.effect == InputEffect::Neve88Legacy)
             } else { None },
             artwork: match fx.effect {
-                InputEffect::Catalog(key) => OpticalPanel::locate(key),
+                InputEffect::Catalog(key) => OpticalPanel::locate(key).filter(|panel| panel.control_count() == fx.positions.len()),
                 _ => None,
             },
             target,
@@ -270,21 +270,19 @@ impl Editor {
         let needle = self.needle(fx, Instant::now());
         let extended = fx.effect.is_neve() && positions.len() > 5;
         let generic = matches!(fx.effect, InputEffect::Catalog(_));
-        // Preserve the text controls when a very short window cannot fit
-        // both rows and a usable face.
-        let artwork = self.artwork.as_ref().filter(|_| area.h >= 84. + catalog::READOUT + 64.);
-        let (width, height) = if let Some(panel) = artwork { panel.size() }
-            else if generic { catalog::size(positions.len(), area) }
+        let artwork = self.artwork.as_ref().and_then(|panel| catalog::artwork_size(panel, fx, area).map(|size| (panel, size)));
+        let (width, height) = if generic { catalog::size(positions.len(), area) }
             else if extended { neve::STRIP_SIZE }
             else { self.neve.as_ref().map_or(SIZE, |panel| panel.size()) };
         // The channel strip has text rows which can use the full height of
         // a narrow window. Its optional artwork handles its own aspect ratio.
-        let (w, h) = if extended {
+        let (w, h) = if let Some((_, size)) = artwork {
+            size
+        } else if extended {
             ((area.w - 24.).clamp(0., width as f32), (area.h - 84.).clamp(0., height as f32))
         } else {
-            let extra = if artwork.is_some() { catalog::READOUT } else { 0. };
-            let scale = ((area.w - 24.) / width as f32).min((area.h - 84. - extra) / height as f32).clamp(0., 1.);
-            (width as f32 * scale, height as f32 * scale + extra)
+            let scale = ((area.w - 24.) / width as f32).min((area.h - 84.) / height as f32).clamp(0., 1.);
+            (width as f32 * scale, height as f32 * scale)
         };
         let (cx, cy) = area.center();
         let face = Rect::new(cx - w / 2., cy - h / 2., w, h);
@@ -301,7 +299,7 @@ impl Editor {
             None => format!("Input {}", self.input + 1),
         };
         let title = extended || artwork.is_some();
-        let stacked = title && header.w < 420.;
+        let stacked = title && header.w < if artwork.is_some() { 520. } else { 420. };
         let header = if stacked {
             fit_label(ui, Rect { h: 17., ..header }, fx.effect.title(), 13., TEXT, Align::Left);
             header.inset(0., 17., 0., 0.)
@@ -325,7 +323,7 @@ impl Editor {
             }
             panel.build_with_needle(ui, face, params, true, needle);
         } else if generic {
-            catalog::draw(ui, face, &self.target, fx, positions, self.drag.map(|(i, _)| i), artwork);
+            catalog::draw(ui, face, &self.target, fx, positions, self.drag.map(|(i, _)| i), artwork.map(|(panel, _)| panel));
         } else if extended {
             neve::strip(ui, face, &self.target, fx, positions, self.drag.map(|(i, _)| i), self.strip.as_ref());
         } else {
@@ -431,7 +429,7 @@ mod tests {
             bank::<4>("silverst"), bank::<3>("la2"), bank::<3>("la2st"),
             bank::<3>("la2a"), bank::<3>("la2ast"),
         ] {
-            check_installed_controls(fx);
+            check_installed_controls(fx, None);
         }
     }
 
@@ -442,28 +440,59 @@ mod tests {
             bank::<5>("reva"), bank::<5>("revast"), bank::<5>("ae"), bank::<5>("aest"),
             bank::<5>("1176se"), bank::<5>("1176sest"),
         ] {
-            check_installed_controls(fx);
+            check_installed_controls(fx, None);
         }
     }
 
-    fn check_installed_controls(mut fx: InputEditor) {
+    #[test]
+    #[ignore = "requires locally imported EQ artwork"]
+    fn installed_eq_controls_follow_the_selected_slot() {
+        for (fx, size) in [
+            (bank::<3>("eqp"), (950, 264)),
+            (bank::<7>("pultecpro"), (950, 454)),
+            (bank::<8>("maag"), (545, 136)),
+            (bank::<6>("helios"), (545, 110)),
+        ] {
+            check_installed_controls(fx, Some(size));
+        }
+    }
+
+    fn check_installed_controls(mut fx: InputEditor, size: Option<(u32, u32)>) {
         let assets = assets();
         let effect = fx.effect;
         let mut editor = Editor::new(1, fx);
-        assert!(editor.artwork.is_some(), "{effect:?}");
+        let panel = editor.artwork.as_ref().unwrap_or_else(|| panic!("missing artwork for {effect:?}"));
+        if let Some(size) = size {
+            assert_eq!(panel.size(), size);
+        }
         assert!(!editor.can_meter);
         let InputEffect::Catalog(key) = effect else { unreachable!() };
         assert_eq!(&*editor.target, format!("physical-insert/{key}/1/17"));
-        for area in [AREA, Rect::new(75., 58., 308., 245.)] {
+        for area in [AREA, Rect::new(42., 15., 480., 340.), Rect::new(75., 58., 308., 245.)] {
             let mut ui = Ui::new(&assets);
             editor.draw(&mut ui, area, fx);
             let labels = super::super::tests::labels(&ui);
             assert!(labels.contains(&effect.title()) && labels.contains(&"Input 2  ·  Slot 2"));
             let hits = &ui.hits[2..ui.hits.len() - 1];
             let (regions, cells) = hits.split_at(hits.len() - effect.count());
+            let art = ui.list.items.iter().find_map(|draw| match draw {
+                Draw::Image { dst, .. } => Some(*dst),
+                _ => None,
+            }).expect("artwork image");
+            if let Some((w, h)) = size {
+                assert!((art.w / art.h - w as f32 / h as f32).abs() < 0.001);
+            }
+            assert!(art.y >= area.y && art.max_y() <= cells[0].rect.y);
+            assert!(art.x >= area.x && art.max_x() <= area.max_x());
             let mut keyboard = Keyboard::default();
             for (i, cell) in cells.iter().enumerate() {
-                assert!(labels.contains(&effect.catalog()["labels"][i].as_str().unwrap()));
+                let name = effect.catalog()["labels"][i].as_str().unwrap();
+                assert!(ui.list.items.iter().any(|draw| matches!(draw,
+                    Draw::Text { text, style, rect, .. } if text == name && (size.is_none() || style.size >= 10.) && {
+                        let (x, y) = rect.center();
+                        cell.rect.contains(x, y)
+                    }
+                )), "{name} in {area:?}");
                 assert!(cell.rect.h >= 40.);
                 keyboard.key(&ui.hits, NamedKey::Tab, false);
                 let up = fx.positions[i] < effect.maximum(i);
@@ -493,29 +522,54 @@ mod tests {
             } else {
                 assert_eq!(regions.len(), effect.count());
             }
-            for hit in regions {
+            for (index, hit) in regions.iter().enumerate() {
                 assert_eq!(hit.id.strip, editor.target);
                 let (x, y) = hit.rect.center();
                 assert!(area.contains(x, y));
                 match hit.id.control {
                     Control::PluginStep(k, step) => {
+                        if size.is_some() {
+                            assert_eq!(k as usize, index);
+                            assert_eq!(effect.maximum(index), 1);
+                            assert_eq!(step, 1 - fx.positions[index] as u16);
+                        }
                         let click = Interaction::default().pointer_down(&ui.hits, x, y, false);
                         let change = (k as usize, u32::from(step));
                         assert_eq!(editor.edit(&click[0]), (fx.positions[change.0] != change.1).then_some(change));
+                        if size.is_some() {
+                            let mut confirmed = fx;
+                            confirmed.positions[index] = change.1;
+                            let mut updated = Ui::new(&assets);
+                            editor.draw(&mut updated, area, confirmed);
+                            let click = Interaction::default().pointer_down(&updated.hits, x, y, false);
+                            assert_eq!(editor.edit(&click[0]), Some((index, fx.positions[index])));
+                            editor.draw(&mut Ui::new(&assets), area, fx);
+                        }
                     }
                     Control::PluginParam(k) => {
                         let i = k as usize;
+                        if size.is_some() { assert_eq!(i, index); }
+                        assert!(effect.maximum(i) > 1);
                         assert_eq!(hit.id, cells[i].id);
-                        let delta = if fx.positions[i] < effect.maximum(i) { 1. } else { -1. };
+                        let stride = effect.stride(i);
+                        let cell = (fx.positions[i] + stride / 2) / stride;
+                        let up = cell < effect.maximum(i) / stride;
+                        let delta = if up { 1. } else { -1. };
                         let wheel = crate::input::wheel_actions(&ui.hits, x, y, delta, true, false).unwrap();
                         let edits = wheel.iter().filter_map(|a| editor.edit(a)).collect::<Vec<_>>();
                         assert_eq!(edits.len(), 1);
                         assert_eq!(edits[0].0, i);
+                        if size.is_some() {
+                            assert_eq!(edits[0].1, stride * if up { cell + 1 } else { cell - 1 });
+                        }
                     }
                     _ => panic!("unexpected artwork control"),
                 }
             }
         }
+        let mut short = Ui::new(&assets);
+        editor.draw(&mut short, Rect::new(42., 15., 480., 172.), fx);
+        assert_eq!(short.hits.len(), effect.count() + 3);
         fx.bypassed = true;
         let mut ui = Ui::new(&assets);
         editor.draw(&mut ui, AREA, fx);
@@ -592,6 +646,7 @@ mod tests {
         for pointer in [false, true] {
             let mut fx = InputEditor { effect, positions, ..FX };
             let mut editor = Editor::new(0, fx);
+            editor.artwork = None;
             let mut ui = Ui::new(&assets);
             editor.draw(&mut ui, AREA, fx);
             let mut keyboard = Keyboard::default();

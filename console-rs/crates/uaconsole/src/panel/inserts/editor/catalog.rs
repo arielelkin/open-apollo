@@ -5,20 +5,39 @@ use super::*;
 pub(super) fn size(count: usize, area: Rect) -> (u32, u32) {
     let width = (area.w - 24.).clamp(1., 924.);
     let height = (area.h - 84.).clamp(1., 520.);
-    let columns = columns(count, width);
+    let columns = columns(count, width, 138.);
     let rows = count.div_ceil(columns);
     let width = width.min((columns as f32 * 178.).max(530.));
     let height = height.min(52. + rows as f32 * 168.);
     (width as u32, height as u32)
 }
 
-fn columns(count: usize, width: f32) -> usize {
-    let max = (width / 138.).floor().max(1.) as usize;
+fn columns(count: usize, width: f32, cell_width: f32) -> usize {
+    let max = (width / cell_width).floor().max(1.) as usize;
     let rows = count.div_ceil(max);
     count.div_ceil(rows)
 }
 
-pub(super) const READOUT: f32 = 64.;
+fn all_button_width(fx: InputEditor, width: f32) -> f32 {
+    if matches!(fx.effect, InputEffect::Catalog("1176se" | "1176sest")) { (width / 6.).min(72.) } else { 0. }
+}
+
+fn readout(fx: InputEditor, width: f32) -> (usize, f32) {
+    let width = width - 6.;
+    let count = fx.positions.len();
+    let cols = columns(count, width - all_button_width(fx, width), 64.);
+    let height = (44. * count.div_ceil(cols) as f32).max(64.);
+    (cols, height)
+}
+
+pub(super) fn artwork_size(panel: &OpticalPanel, fx: InputEditor, area: Rect) -> Option<(f32, f32)> {
+    let (native_w, native_h) = panel.size();
+    let w = (area.w - 24.).clamp(0., native_w as f32);
+    let (_, readout) = readout(fx, w);
+    // Keep the labels full width when the window height limits the artwork.
+    let h = (native_h as f32 * w / native_w as f32).min(area.h - 84. - readout);
+    (h >= 48.).then_some((w, h + readout))
+}
 
 pub(super) fn draw(
     ui: &mut Ui,
@@ -44,7 +63,8 @@ pub(super) fn draw(
         (ControlId { strip: target.clone(), control }, kind)
     };
     let (grid, cols) = if let Some(panel) = artwork {
-        let art = face.inset(0., 0., 0., READOUT);
+        let (cols, readout) = readout(fx, face.w);
+        let art = face.inset(0., 0., 0., readout);
         let values = positions.iter().enumerate()
             .map(|(i, &v)| v as f32 / fx.effect.maximum(i) as f32)
             .collect::<Vec<_>>();
@@ -58,9 +78,9 @@ pub(super) fn draw(
         // Keep all confirmed choices available, including combinations
         // without a dedicated button on the face.
         let mut row = face.inset(3., art.h, 3., 0.);
-        if matches!(fx.effect, InputEffect::Catalog("1176se" | "1176sest")) {
+        let width = all_button_width(fx, row.w);
+        if width > 0. {
             // The four printed ratio buttons have no separate ALL position.
-            let width = (row.w / 6.).min(72.);
             let all = row.inset(row.w - width + 3., 2., 3., 2.);
             ui.fill(all, if positions[4] == 4 { AMBER } else { LINE });
             fit_label(ui, all, "ALL", 14., if positions[4] == 4 { BASE } else { TEXT }, Align::Center);
@@ -68,12 +88,12 @@ pub(super) fn draw(
             ui.hit(all, id, kind);
             row.w -= width;
         }
-        (row, positions.len())
+        (row, cols)
     } else {
         let heading_height = if face.h < 210. { 24. } else { 40. };
         let heading = Rect { h: heading_height, ..face }.inset(12., 0., 12., 0.);
         fit_label(ui, heading, fx.effect.title(), 18., TEXT, Align::Left);
-        (face.inset(6., heading_height, 6., 6.), columns(positions.len(), face.w))
+        (face.inset(6., heading_height, 6., 6.), columns(positions.len(), face.w, 138.))
     };
     let rows = positions.len().div_ceil(cols);
     let w = grid.w / cols as f32;
@@ -90,8 +110,9 @@ pub(super) fn draw(
         ui.fill(cell, if toggle && v != 0 { LINE } else { CARD });
         let name = spec["labels"][i].as_str().unwrap();
         let text = spec["steps"][i][v as usize].as_str().map_or_else(|| format!("{:.1}%", value * 100.), str::to_owned);
-        let compact = cell.h < 55.;
-        let inner = cell.inset(7., 0., 7., 0.);
+        let compact = artwork.is_none() && cell.h < 55.;
+        let padding = if artwork.is_some() { 4. } else { 7. };
+        let inner = cell.inset(padding, 0., padding, 0.);
         let (caption, readout, align) = if compact {
             let split = inner.w * 0.63;
             (Rect { w: split, ..inner }, inner.inset(split, 0., 0., 0.), Align::Left)
@@ -111,7 +132,7 @@ pub(super) fn draw(
             }) {
                 ui.image(&key, cell.centered(size, size), None, None, 1.);
             }
-        } else if toggle && !compact {
+        } else if toggle && cell.h >= 55. {
             let track = cell.centered(40., 16.);
             ui.fill(track, BASE);
             ui.fill(track.inset(if v == 1 { 21. } else { 3. }, 3., if v == 1 { 3. } else { 21. }, 3.), accent);
