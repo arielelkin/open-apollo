@@ -15,7 +15,7 @@ ENGINE = HERE.parents[1] / "mixer-engine"
 sys.path.insert(0, str(HERE))
 
 from twin_service.profile import (
-    FW, HOLD, INPUT_FX, MOD, MODULE, NEVE88, PAIRED, PINS, PROTOCOL, ROOT, RULE, SOCKET,
+    FW, HOLD, INPUT_FX, MOD, MODULE, NEVE88, PAIRED, PHYSICAL_CLASSICS, PINS, PROTOCOL, ROOT, RULE, SOCKET,
     input_profiles, need,
 )
 from twin_service.trusted import (
@@ -31,7 +31,8 @@ CODE = ("__init__.py", "profile.py", "validation.py", "trusted.py", "worker.py")
 SYSTEMCTL = "/usr/bin/systemctl"
 AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays", "desktop-1176", "desktop-live",
                   "desktop-live-2", "desktop-live-4", "desktop-live-direct", "desktop-live-inputs",
-                  "desktop-live-controls", "desktop-live-chains", "desktop-live-neve")
+                  "desktop-live-controls", "desktop-live-chains", "desktop-live-neve",
+                  *("desktop-input-" + key for key in sorted(PHYSICAL_CLASSICS)))
 HOST = ("desktop_1176.py", "hardware.py", "model_features.py", "plugin_driver.py",
         "plugin_license.py", "legacy_1176.py", "legacy_1176_table.py", "vst3_1176.py")
 CHAIN_HOST = ("desktop_chain.py", "native_carrier.py")
@@ -149,7 +150,13 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
         for name in CHAIN_HOST:
             files[ROOT / name] = (read_file(HERE.parents[1] / "mixer-engine" / name), 0o644)
         need(not live_inputs.is_symlink(), "invalid input directory")
-        for key in input_profiles({"1176", *(p.name for p in classics)}):
+        # A DAW bundle alone doesn't grant a physical input route. Stage
+        # only explicitly supplied pairs, including both MON and REC.
+        virtual = {p.name for p in classics}
+        physical = {k for k in PHYSICAL_CLASSICS
+                    if any(os.path.lexists(live_inputs / f"{k}-{mode}") for mode in ("mon", "rec"))}
+        need(physical <= virtual, "physical input profiles require matching --classic bundles")
+        for key in input_profiles({"1176", *(NEVE88 & virtual), *physical}):
             folder = live_inputs / key.removeprefix("1176-")
             need(not folder.is_symlink() and folder.is_dir(), f"missing input profile {key}")
             assets = input_assets(key, folder)
@@ -216,6 +223,8 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
         files[UNIT / name] = (unit_bytes(name, uid, legacy1176 is not None), 0o644)
     if live_inputs is not None:
         # Publish discovery only after the worker, driver and all bundles.
+        for key in sorted(physical):
+            files[ROOT / ("desktop-input-" + key)] = (pin, 0o600)
         if any(folder.name in NEVE88 for folder in classics):
             files[ROOT / "desktop-live-neve"] = (pin, 0o600)
         files[ROOT / "desktop-live-chains"] = (pin, 0o600)
@@ -272,7 +281,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
             directories.append(ROOT / "legacy1176")
         if live_inputs is not None:
             directories.extend(ROOT / ("classic-" + key)
-                               for key in input_profiles({"1176", *(p.name for p in classics)}))
+                               for key in INPUT_FX if ROOT / ("classic-" + key) / "startup.json" in files)
         directories.extend(ROOT / ("classic-" + folder.name) for folder in classics)
         paired = {key for key in PAIRED if ROOT / ("desktop-" + key) in files}
         for key in sorted(paired):
@@ -297,6 +306,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
                              live_lanes=live_lanes, live_direct=live_direct,
                              paired=paired, live_inputs=live_inputs is not None,
                              grid=ROOT / "grid_table.py" in files,
+                             input_classics=any(ROOT / ("desktop-input-" + k) in files for k in PHYSICAL_CLASSICS),
                              neve88={key for key in NEVE88 if ROOT / ("desktop-" + key) in files})
             if stage is None:
                 trusted(dest)
@@ -360,10 +370,14 @@ def installed_files(uid):
         need("desktop-live-controls" in expected[ROOT], "unexpected chains without controls")
     if "desktop-live-controls" in expected[ROOT]:
         need("desktop-live-inputs" in expected[ROOT], "unexpected files without live inputs")
+    physical = {k for k in PHYSICAL_CLASSICS if "desktop-input-" + k in expected[ROOT]}
+    if physical:
+        need("desktop-live-chains" in expected[ROOT] and
+             all((ROOT / ("classic-" + k)).is_dir() for k in physical), "missing physical title installation")
     if "desktop-live-inputs" in expected[ROOT]:
         need({"desktop-live-4", "desktop-live-direct", "preamp-relays"} <= expected[ROOT],
              "missing live input installation")
-        titles = {"1176", *(key for key in NEVE88 if (ROOT / ("desktop-" + key)).is_file())}
+        titles = {"1176", *physical, *(key for key in NEVE88 if (ROOT / ("desktop-" + key)).is_file())}
         for key in input_profiles(titles):
             folder = ROOT / ("classic-" + key)
             trusted(folder, directory=True)

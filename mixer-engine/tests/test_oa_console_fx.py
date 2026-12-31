@@ -35,7 +35,7 @@ class TestFx(unittest.TestCase):
         self.directory.mkdir(mode=0o700)
         self.path = self.directory / oa_fx.NAME
         stack.enter_context(patch.dict(os.environ, XDG_CONFIG_HOME=str(self.runtime / "config")))
-        stack.enter_context(patch.object(twin.InputFx, "installed", side_effect=lambda name: name != "live-neve"))
+        stack.enter_context(patch.object(twin.InputFx, "installed", side_effect=lambda name: name != "live-neve" and not name.startswith("input-")))
         stack.enter_context(patch.object(twin, "input_profile", return_value=True))
         owner, self.peer = [stack.enter_context(s) for s in socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)]
         self.peer.setblocking(False)
@@ -733,6 +733,72 @@ class TestFx(unittest.TestCase):
         for knob, target in [(0, 17408), (1, 16384)]:
             self.fx.request(f"input-control 0 1 set {knob} {target}")
             self.confirm(6, 14 << 20 | knob << 16 | target)
+
+    def test_restore_cuts_levels_and_switches_eq_out_before_applying_boosts(self):
+        catalog = twin.classic_catalog()
+        specs = {k: twin.oa_strip.controls(k, catalog, True) for k in ("maag", "helios")}
+        chain = []
+        target = []
+        for key, edits in (("maag", {"sub": 20, "eq": 0}), ("helios", {"shelf": 10, "level": 0})):
+            values = list(specs[key].defaults)
+            chain.append(twin.oa_strip.Insert(key + "-rec", False, {"positions": values.copy()}))
+            for name, value in edits.items():
+                values[specs[key].names.index(name)] = value
+            target.append(twin.oa_strip.Setting(key + "-rec", tuple(values)))
+        restore = twin.Rebind(1, 0, tuple(target), "restore")
+        order = []
+        while edit := restore.next_setting(chain, specs):
+            slot, knob, value = edit
+            chain[slot].editor["positions"][knob] = value
+            order.append(specs[target[slot].title].names[knob])
+        self.assertEqual(order, ["level", "eq", "sub", "shelf"])
+
+    def test_non_binary_grid_uses_catalog_range_in_cli_and_stored_state(self):
+        spec = twin.oa_strip.controls("subsynth", twin.classic_catalog(), False)
+        self.assertEqual(spec.parameters()["blend"]["max"], 10000)
+        self.assertTrue(spec.valid(0, 10000))
+        self.assertFalse(spec.valid(0, 10100))
+
+    def test_optional_profiles_offer_both_modes_and_address_every_control(self):
+        titles = twin.profile.PHYSICAL_CLASSICS
+        self.assertTrue(titles.isdisjoint(self.fx.specs))
+        for title in sorted(titles):
+            with self.subTest(title=title), patch.object(twin.InputFx, "installed", return_value=True) as installed:
+                owner, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                with owner, peer:
+                    fx = twin.InputFx(owner)
+                    fx.blocked = [None, None]
+                    endpoint = oa_fx.Endpoint(None, fx)
+                    offered = oa_fx.capabilities(fx)[title]
+                    self.assertEqual(set(offered["modes"]), {"mon", "rec"})
+                    spec = fx.specs[title]
+                    self.assertEqual(list(offered["parameters"]), list(spec.names))
+                    fx.request(f"input-fx 0 {title}-mon")
+                    op, seq, packed = fx.packet.unpack(peer.recv(16, socket.MSG_DONTWAIT))
+                    code = fx.codes[title + "-mon"]
+                    self.assertEqual((op, packed), (4, code))
+                    peer.send(fx.packet.pack(0x80000004, seq, 0))
+                    fx.poll()
+                    fx.advance()
+                    # One projected edit per knob. The kernel suite separately
+                    # checks the complete contents of the private setter banks.
+                    editor = endpoint.snapshot(True)["inputs"][0]["editor"]
+                    gen = editor["generation"]
+                    for i, key in enumerate(spec.names):
+                        self.assertTrue(spec.valid(i, spec.defaults[i]))
+                        val = 0 if spec.valid(i, 0) and spec.defaults[i] else spec.steps[i]
+                        self.assertTrue(spec.valid(i, val))
+                        fx.request(f"input-control 0 {gen} set {i} {val}")
+                        op, seq, packed = fx.packet.unpack(peer.recv(16, socket.MSG_DONTWAIT))
+                        self.assertEqual((op, twin.profile.unpack_control(packed)), (6, (0, code, 0, i, val)))
+                        peer.send(fx.packet.pack(0x80000006, seq, fx.confirmed + val))
+                        fx.poll()
+                        self.assertEqual(endpoint.snapshot(True)["inputs"][0]["editor"]["positions"][key], val)
+                    installed.side_effect = lambda name: name != "input-" + title
+                    self.assertFalse(fx.granted([fx.chains[0][0].setting()]))
+                    fx.request(f"input-control 0 {gen} set 0 {spec.defaults[0]}")
+                    with self.assertRaises(BlockingIOError):
+                        peer.recv(16, socket.MSG_DONTWAIT)
 
     def test_full_neve_banks_and_extended_position_receipts(self):
         with patch.object(twin.InputFx, "installed", return_value=True):

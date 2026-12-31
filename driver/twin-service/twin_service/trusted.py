@@ -115,7 +115,7 @@ def check_tools():
 
 def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_preamp_relays=False,
                  insert=False, classics=False, live_inserts=False, live_lanes=1, live_direct=False,
-                 paired=(), live_inputs=False, neve88=(), grid=False):
+                 paired=(), live_inputs=False, neve88=(), grid=False, input_classics=False):
     """Return dependencies and preamp settings, using None for unsupported options."""
     def info(field):
         return run("/usr/sbin/modinfo", "-F", field, path).strip()
@@ -160,6 +160,9 @@ def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_
              "unsupported live input insert driver")
     if "eqpst" in paired:
         need(info("mkii_eqpst") == "1", "eqpst requires a driver with mkii_eqpst=1")
+    if input_classics:
+        need(live_inputs and info("mkii_input_classics") == "1",
+             "additional physical input titles require mkii_input_classics=1")
     if grid:
         need(live_lanes == 4 and info("mkii_grid") == "1",
              "parameter grids require a four-lane driver with mkii_grid=1")

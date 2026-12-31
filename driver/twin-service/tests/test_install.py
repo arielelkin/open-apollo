@@ -281,7 +281,7 @@ class Install(Offline):
         with self.assertRaisesRegex(RuntimeError, "wrong 1176-mon"):
             install.payload(21, self.firmware, **opts)
 
-    def neve_input_bundles(self):
+    def neve_input_bundles(self, *, gray=False):
         engine = self.live_input_host()
         (engine / "neve_table.py").touch()
         with patch.object(sys, "path", [str(HERE.parents[1] / "mixer-engine"), *sys.path]):
@@ -292,6 +292,9 @@ class Install(Offline):
         titles = {"neve88legacy": (15, 2080), "neve88": (16, 2190)}
         physical_codes = {"neve88legacy-rec": 17, "neve88legacy-mon": 18,
                           "neve88-rec": 19, "neve88-mon": 20}
+        if gray:
+            titles["gray"] = (2, 2130)
+            physical_codes.update({"gray-rec": 65, "gray-mon": 66})
         self.assertEqual({key: profile.INPUT_FX[key] for key in physical_codes}, physical_codes)
         # Both 1176 modes share the same three effect modules.
         fet_modules = ("fet", "meter", "bypass")
@@ -330,6 +333,43 @@ class Install(Offline):
                     live_lanes=4, live_direct=True, live_inputs=inputs,
                     classics=[self.base / key for key in titles])
         return opts, desktop_1176, physical_codes
+
+    def test_optional_physical_title_needs_both_starts_virtual_bundle_and_driver(self):
+        opts, _, _ = self.neve_input_bundles(gray=True)
+        without_gray = [d for d in opts["classics"] if d.name != "gray"]
+        with self.assertRaisesRegex(RuntimeError, "matching --classic"):
+            install.payload(21, self.firmware, **dict(opts, classics=without_gray))
+        self.info["mkii_input_classics"] = ""
+        with self.assertRaisesRegex(RuntimeError, "mkii_input_classics"):
+            install.write_tree(21, self.firmware, **opts)
+        self.info["mkii_input_classics"] = "1"
+        installed = install.write_tree(21, self.firmware, **opts)
+        self.assertEqual(installed.keys(), install.installed_files(21).keys())
+        device = self.live_input_device()
+        self.assertTrue(device.live_title("gray-rec"))
+        self.assertTrue(device.live_title("gray-mon"))
+        marker = self.root / "desktop-input-gray"
+        pin = marker.read_bytes()
+        marker.rename(self.base / "marker")
+        self.assertTrue(device.live_title("gray"))
+        self.assertFalse(device.live_title("gray-rec"))
+        with self.assertRaisesRegex(RuntimeError, "unexpected files"):
+            install.installed_files(21)
+        (self.base / "marker").rename(marker)
+        self.assertEqual(marker.read_bytes(), pin)
+        install.discard(installed)
+
+        # A legacy --live-inputs directory alongside a DAW-only Gray
+        # bundle remains valid, a half-present pair does not.
+        for mode in ("rec", "mon"):
+            if mode == "mon":
+                with self.assertRaisesRegex(RuntimeError, "missing input profile gray-rec"):
+                    install.payload(21, self.firmware, **opts)
+            (opts["live_inputs"] / ("gray-" + mode)).rename(self.base / mode)
+        self.info["mkii_input_classics"] = ""
+        installed = install.write_tree(21, self.firmware, **opts)
+        self.assertNotIn(marker, installed)
+        self.assertEqual(installed.keys(), install.installed_files(21).keys())
 
     def test_neve_installer_rejects_mismatched_requirements_and_pins(self):
         opts, desktop, physical_codes = self.neve_input_bundles()

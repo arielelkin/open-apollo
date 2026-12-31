@@ -140,22 +140,26 @@ class Rebind:
                     return
             self.interrupted = True
 
-    def next_setting(self, chain):
+    def next_setting(self, chain, specs):
+        # Apply attenuation across the entire chain before adding drive.
+        # Restore section settings while disabled, and lift outputs last.
+        def priority(title, name, current, value):
+            if name in ("output", "level", "volume") or (
+                    name == "gain" and title in ("la2a", "gray", "silver", "la2")):
+                return 0 if value < current else 4
+            if name in ("eq", "in", "gate", "comp", "hp", "lp", "power"):
+                return 3 if value else 1
+            return 3 if name == "input" else 2
+
+        pending = []
         for slot, (item, target) in enumerate(zip(chain, self.target, strict=True)):
             if target.bypassed or not target.positions:
                 continue
-            # Lower Output before increasing Input, raise it only at the end.
-            # Leave each 88RS section disabled until its settings are restored.
-            now = item.editor["positions"]
-            if target.title == "1176":
-                order = (1, 2, 3, 4, 0) if target.positions[1] < now[1] else (2, 3, 4, 0, 1)
-            else:
-                enables = (4, 5, 12, 20, 22)
-                order = sorted(range(len(now)), key=lambda k: k in enables)
-            for k in order:
-                if target.positions[k] != now[k]:
-                    return slot, k, target.positions[k]
-        return None
+            names = specs[target.title].names
+            for k, (now, value) in enumerate(zip(item.editor["positions"], target.positions, strict=True)):
+                if value != now:
+                    pending.append((priority(target.title, names[k], now, value), slot, k, value))
+        return min(pending)[1:] if pending else None
 
 
 class InputFx:
@@ -188,11 +192,17 @@ class InputFx:
         self.placement = [None, None]
         self.editable = self.installed("live-controls")
         installed = {"1176", *(key for key in profile.NEVE88 if self.editable and self.installed(key))}
+        self.limit = 4 if self.editable and self.installed("live-chains") else 1
+        catalog = classic_catalog()
+        self.names = dict(self.names)
+        if self.limit > 1:
+            for title in profile.PHYSICAL_CLASSICS:
+                if title in catalog and "ids" in catalog[title] and self.title_enabled(title):
+                    installed.add(title)
+                    self.names[title] = catalog[title]["title"].removeprefix("UAD ")
         self.keys = profile.input_profiles(installed)
         self.choices = [dict(id=key, name=f"{self.names[title]} · {mode.upper()}")
                         for key in self.keys for title, mode in [key.split("-")]]
-        self.limit = 4 if self.editable and self.installed("live-chains") else 1
-        catalog = classic_catalog()
         extended = self.installed("live-neve")
         self.specs = {k: oa_strip.controls(k, catalog, extended) for k in installed}
         self.saved = [oa_strip.read(i, self.specs, self.limit) if self.editable else () for i in range(2)]
@@ -407,7 +417,7 @@ class InputFx:
         elif change.step == "place":
             self.topology(4, index, live)
         else:
-            setting = change.next_setting(self.chains[index])
+            setting = change.next_setting(self.chains[index], self.specs)
             if setting is None:
                 self.finish()
                 return
@@ -418,10 +428,14 @@ class InputFx:
             else:
                 self.parameter(index, slot, knob, value)
 
+    def title_enabled(self, title):
+        return (self.installed(title) and
+                (title not in profile.PHYSICAL_CLASSICS or self.installed("input-" + title)))
+
     def granted(self, live):
         return ((len(live) <= 1 or self.installed("live-chains"))
                 and (not self.editable or self.installed("live-controls"))
-                and all(self.installed(s.title) for s in live))
+                and all(self.title_enabled(s.title) for s in live))
 
     def slot(self, index, online):
         """The top level keeps the original first-insert projection for clients."""
@@ -644,7 +658,7 @@ class InputFx:
             if self.pending or not key.startswith("1176-") or now < item.shared_until:
                 return
             item.next_meter = now + .2
-        if not (self.installed("live-controls") and self.installed(key.split("-")[0])):
+        if not (self.installed("live-controls") and self.title_enabled(key.split("-")[0])):
             item.expires = 0.
             if not meter:
                 item.issue = (float("inf"), "Controls unavailable")

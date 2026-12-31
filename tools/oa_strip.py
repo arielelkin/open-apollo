@@ -14,6 +14,10 @@ class Controls:
     defaults: tuple
     steps: tuple
     labels: tuple
+    maxima: tuple = ()
+
+    def maximum(self, knob):
+        return self.maxima[knob] if self.maxima else 32768
 
     def valid(self, knob, value):
         if type(value) is not int or not 0 <= knob < len(self.names):
@@ -24,7 +28,7 @@ class Controls:
             return True
         step = self.steps[knob]
         factory_cell = (self.defaults[knob] + step // 2) // step
-        return 0 <= value <= 32768 and value % step == 0 and value // step != factory_cell
+        return 0 <= value <= self.maximum(knob) and value % step == 0 and value // step != factory_cell
 
     def parameters(self):
         params = {}
@@ -32,7 +36,7 @@ class Controls:
             if self.labels[i]:
                 params[name] = dict(unit="index", labels=list(self.labels[i]))
             else:
-                params[name] = dict(unit="position", min=0, max=32768, step=self.steps[i])
+                params[name] = dict(unit="position", min=0, max=self.maximum(i), step=self.steps[i])
                 step = self.steps[i]
                 if self.defaults[i] % step:
                     cell = (self.defaults[i] + step // 2) // step * step
@@ -51,9 +55,10 @@ def controls(title, catalog, extended):
     if title == "1176":
         return COMPRESSOR
     spec = catalog.get(title)
-    if not extended or not spec or "ids" not in spec:
+    if title in ("neve88", "neve88legacy") and (not extended or not spec or "ids" not in spec):
         return EQ
-    return Controls(tuple(spec["ids"]), tuple(spec["defaults"]), tuple(spec["strides"]), tuple(spec["steps"]))
+    return Controls(tuple(spec["ids"]), tuple(spec["defaults"]), tuple(spec["strides"]),
+                    tuple(spec["steps"]), tuple(spec["maxima"]))
 
 
 @dataclass(frozen=True)
