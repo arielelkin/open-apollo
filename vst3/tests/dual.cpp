@@ -29,6 +29,9 @@ struct Track {
         : spec(title(code)), plugin(spec), lane(lane), sequence(seq), code(code), knob(knob) {
         check(endpoint.connect(spec));
         plugin.setKnob(0, knob);
+        if (spec.stereoInsert() && spec.wireCount() > 5)
+            for (unsigned i = 1; i < spec.wireCount(); ++i)
+                plugin.setKnob(i, spec.preset[i]);
     }
     Message message(unsigned op) const { return {op, sequence, lane << 16 | code}; }
     float source(unsigned t) const {
@@ -114,14 +117,21 @@ struct Track {
         }
         if (code >= 46 && code <= 49 && ticket[3] == 8192)
             check(ticket[4] == 16384 && ticket[5] == 8192 && ticket[6] == 8192 && ticket[7] == 3);
-        if (spec.stereoInsert() && spec.wireCount() > 5 && ticket[3] == 4096) {
-            for (unsigned i = 1; i < spec.wireCount(); ++i)
-                check(ticket[3 + i] == (spec.preset[i] ? 0u : spec.limits[i]));
+        if (spec.stereoInsert() && spec.wireCount() > 5) {
+            for (unsigned i = 0; i < spec.wireCount(); ++i) {
+                check(ticket[3 + i] <= spec.limits[i]);
+                check(ticket[3 + i] == spec.quantize(i, ticket[3 + i]));
+                if (i)
+                    check(ticket[3 + i] == (ticket[3] == spec.limits[0] ? alternate(i) : spec.preset[i]));
+            }
         }
         previous = ticket[3];
         uint32_t ack[]{ticket[0], ticket[1], ticket[2], 1, sequence * 100};
         check(send(edits, ack, sizeof(ack), MSG_NOSIGNAL) == sizeof(ack));
         ++replies;
+    }
+    unsigned alternate(unsigned i) const {
+        return spec.preset[i] * 2 >= spec.limits[i] ? 0 : spec.limits[i];
     }
     void verified() {
         check(began && plugin.state() == live && replies > 1 && previous == knob);
@@ -166,6 +176,10 @@ int main(int argc, char** argv) {
             busTitle = &spec;
     const bool paired = busTitle || mode == "input";
     const unsigned pairCode = busTitle ? busTitle->code : 12;
+    // Use real host cells. Helios and Maag begin with selectors and
+    // Pultec-Pro only accepts the coarser gain grid.
+    const bool widePair = busTitle && busTitle->wireCount() > 5;
+    const unsigned firstCell = widePair ? busTitle->steps[0] : 1024;
     const auto pairKeys = std::string("1176,gray,") + (busTitle ? busTitle->key : "eqpst");
     const bool stereo = paired || dryHold || mode == "tail" || mode == "stereo";
     check(argc == 1 || (argc == 2 && (stereo || mode == "four" || inputs)));
@@ -739,7 +753,7 @@ int main(int argc, char** argv) {
             // retire the pair before ACTIVATE. Neither affects the monos.
             lag[3] = lag[2] + (seq == 3);
             silentLane = seq == 4 ? 3 : 4;
-            Track rejected(2, seq, paired ? pairCode : 11, paired ? 1024 : 1);
+            Track rejected(2, seq, paired ? pairCode : 11, paired ? firstCell : 1);
             tracks[2] = &rejected;
             command(rejected.message(1));
             rejected.edits = reply(service[1], rejected.message(1));
@@ -754,14 +768,14 @@ int main(int argc, char** argv) {
         }
         silentLane = 4;
         if (paired) {
-            Track master(2, 5, pairCode, 1024);
+            Track master(2, 5, pairCode, firstCell);
             tracks[2] = &master;
             command(master.message(1));
             activate(master);
             // A 4096 FET input maps to the exact factory value on two
             // Collection variants. Send a distinct representable edit.
             const bool fet = pairCode >= 46 && pairCode <= 49;
-            master.plugin.setKnob(0, master.knob = fet ? 8192 : 4096);
+            master.plugin.setKnob(0, master.knob = widePair ? master.spec.limits[0] : fet ? 8192 : 4096);
             if (fet) {
                 master.plugin.setKnob(1, 16384);
                 master.plugin.setKnob(2, 8192);
@@ -769,7 +783,7 @@ int main(int argc, char** argv) {
                 master.plugin.setKnob(4, 3);
             } else if (master.spec.wireCount() > 5) {
                 for (unsigned i = 1; i < master.spec.wireCount(); ++i)
-                    master.plugin.setKnob(i, master.spec.preset[i] ? 0 : master.spec.limits[i]);
+                    master.plugin.setKnob(i, master.alternate(i));
             } else if (pairCode != 12) {
                 master.plugin.setKnob(1, 8192);
                 master.plugin.setKnob(2, pairCode == 44 ? 16384 : 1);
