@@ -700,8 +700,6 @@ def insert_options():
     keys = ("1176", *(key for key in classic_keys() if key not in four or lanes == 4))
     if (ENGINE / "vst3_1176.py").is_file():
         for key in keys:
-            if (live and key == "reve") or (lanes > 1 and key == "bx20"):
-                continue
             if not (profile.ROOT / ("desktop-" + key)).is_file():
                 continue
             helper = insert_bridge("live") if live else (
@@ -719,7 +717,7 @@ def insert_options():
             selected = "off" if raw.strip() == b"off" else "live"
         else:
             selected = "1176" if raw == b"on\n" else next(
-                (key for key in keys[1:] if raw == (key + "\n").encode()), "off")
+                (key for key in classic_catalog() if key not in four and raw == (key + "\n").encode()), "off")
     if live:
         if "1176" not in options:
             return ("off" if selected == "off" else "live"), ["off"]

@@ -412,10 +412,11 @@ hardware validation.
 
 #### Stereo effects
 
-For the **paired AKG BX 20** hardware validation profile, build the
-[private stereo data](../../mixer-engine/NATIVE-HOSTING.md#rehearsing-a-paired-bx-20-offline)
-and add `--live-inserts --live-lanes 4 --classic bx20st="$WORK/bx20st"` to
-the installation options. Every four-lane installation requires both
+The Console installer and desktop owner exclude both AKG BX 20 classes
+and 1176LN Rev E, even if a service marker remains from an earlier test.
+The [private stereo data](../../mixer-engine/NATIVE-HOSTING.md#rehearsing-a-paired-bx-20-offline)
+and explicit paired service profile remain available for diagnosis.
+Every four-lane installation requires both
 `mkii_live_four=1` and `mkii_bx20st=1` for allocation rollback, even
 when only mono effects are installed. The service checks both markers before loading
 the module, checks the selected pair's data and requires a fresh board

@@ -359,9 +359,10 @@ for key in BX20 BX20ST EQPST REVE; do
     mv "$built/Contents/x86_64-linux/"{OpenApollo1176,"OpenApollo$key"}.so
 done
 # Stray live markers do not enable paired inserts or live direct monitoring in a fixed install.
-touch "$bx_stereo_marker" "$eqp_stereo_marker" "$four_marker" "$direct_marker"
-for key in bx20st eqpst; do cp "$helper" "${helper%/*}/oa-$key-desktop"; done
+touch "$bx_marker" "$rev_marker" "$bx_stereo_marker" "$eqp_stereo_marker" "$four_marker" "$direct_marker"
+for key in bx20 reve bx20st eqpst; do cp "$helper" "${helper%/*}/oa-$key-desktop"; done
 run --prefix "$prefix" "${legacy[@]}"
+[[ ! -e "$bx_bundle" && ! -e "$rev_bundle" && ! -e "$audio/mixer-engine/audio/oa-bx20-desktop" ]]
 [[ ! -e "$bx_stereo_bundle" && ! -e "$audio/mixer-engine/audio/oa-bx20st-desktop" ]]
 [[ ! -e "$eqp_stereo_bundle" && ! -e "$audio/mixer-engine/audio/oa-eqpst-desktop" ]]
 grep -Fq 'for direct input monitoring or to recover ordinary audio after a failed start.' log
@@ -374,11 +375,14 @@ grep -q 'oa-live-desktop' error
 cp "$helper" "${helper%/*}/oa-live-desktop"
 rm "${helper%/*}/oa-gray-desktop"
 live=(--desktop-audio --legacy1176 "${helper%/*}/oa-live-desktop")
-touch "$bx_marker" "$rev_marker"
+# A previous managed installation can still have produced these bundles.
+cp -a -- "$bx_source" "$bx_bundle"
+cp -a -- "$bx_stereo_source" "$bx_stereo_bundle"
+touch "$bx_bundle/Contents/.installed-by-uaconsole" "$bx_stereo_bundle/Contents/.installed-by-uaconsole"
 run --prefix "$prefix" "${live[@]}"
 grep -Fq 'One mono insert can use the Twin at a time.' log
 [[ -x "$live_worker" && ! -e "$companion" && ! -e "$extra_helper" ]]
-[[ -d "$bx_bundle" && ! -e "$bx_stereo_bundle" && ! -e "$rev_bundle" ]]
+[[ ! -e "$bx_bundle" && ! -e "$bx_stereo_bundle" && ! -e "$rev_bundle" ]]
 [[ ! -e "$eqp_stereo_bundle" ]]
 env -i HOME="$tmp/home" PATH="$tmp/bin" python3 -BEs - "$audio" "$prefix" <<'CHECK'
 from pathlib import Path
@@ -386,12 +390,12 @@ import sys
 sys.path.insert(0, sys.argv[1] + "/tools")
 import oa_console_twin as twin
 twin.profile.ROOT = Path(sys.argv[2]) / "usr/lib/open-apollo/twin-service"
-assert twin.insert_options() == ("live", ["off", "1176", "gray", "bx20", "live"])
+assert twin.insert_options() == ("live", ["off", "1176", "gray", "live"])
 twin.save_insert("off")
 assert twin.insert_options()[0] == "off"
 CHECK
 
-# Two lanes keep the already provisioned mono titles and retire BX 20.
+# Two lanes keep the eligible mono titles.
 touch "$dual_marker"
 run --prefix "$prefix" "${live[@]}"
 grep -Fq 'Choose up to two simultaneous mono inserts in your DAW.' log
@@ -430,8 +434,7 @@ printf 'off\n' > "$tmp/home/.config/open-apollo/desktop-1176"
 if grep -Fq 'switch DAW plug-ins off' log; then exit 1; fi
 rm "${direct_marker%/*}/desktop-live-inputs"
 if grep -Fq 'for direct input monitoring or to recover ordinary audio after a failed start.' log; then exit 1; fi
-diff -qr --exclude=.installed-by-uaconsole -- "$bx_stereo_source" "$bx_stereo_bundle"
-[[ -f "$bx_stereo_bundle/Contents/.installed-by-uaconsole" && ! -e "$audio/mixer-engine/audio/oa-bx20st-desktop" ]]
+[[ ! -e "$bx_stereo_bundle" && ! -e "$audio/mixer-engine/audio/oa-bx20st-desktop" ]]
 [[ ! -e "$eqp_stereo_bundle" ]]
 touch "$eqp_stereo_marker"
 run --prefix "$prefix" "${live[@]}"
@@ -443,11 +446,11 @@ import sys
 sys.path.insert(0, sys.argv[1] + "/tools")
 import oa_console_twin as twin
 twin.profile.ROOT = Path(sys.argv[2]) / "usr/lib/open-apollo/twin-service"
-assert twin.insert_options() == ("off", ["off", "1176", "gray", "bx20st", "eqpst", "live"])
+assert twin.insert_options() == ("off", ["off", "1176", "gray", "eqpst", "live"])
 CHECK
 rm "$four_marker" "$direct_marker"
 run --prefix "$prefix" "${live[@]}"
-diff -qr --exclude=.installed-by-uaconsole -- "$bx_source" "$bx_bundle"
+[[ ! -e "$bx_bundle" ]]
 [[ ! -e "$bx_stereo_bundle" && ! -e "$eqp_stereo_bundle" && ! -e "$rev_bundle" ]]
 rm "$ln_marker" "$live_marker" "$bx_marker" "$rev_marker"
 touch "$dual_marker"

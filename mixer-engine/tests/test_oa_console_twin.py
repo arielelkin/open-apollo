@@ -523,15 +523,21 @@ elapsed_hrtimer_play {self.generation}
     def test_stereo_inserts_are_hidden_without_four_lane_live_profile(self):
         self.provision_classic()
         (twin.profile.ROOT / "desktop-live-4").touch()
-        for key in ("bx20st", "eqpst", "bx20"):
+        for key in ("bx20st", "eqpst", "bx20", "reve"):
             (twin.profile.ROOT / f"desktop-{key}").touch()
-            panel_audio.insert_bridge(key).touch(mode=0o700)
+            (self.root / f"oa-{key}-desktop").touch(mode=0o700)
         with patch.object(twin, "installed_bundle", return_value=True):
-            self.assertEqual(twin.insert_options(), ("1176", ["off", "1176", "gray", "bx20"]))
+            self.assertEqual(twin.insert_options(), ("1176", ["off", "1176", "gray"]))
+            for key in ("bx20", "reve"):
+                twin.save_insert(key)
+                self.assertEqual(twin.insert_options(), (key, ["off", "1176", "gray"]))
+                self.assertFalse(twin.daw_preference("list")["available"])
+                with self.assertRaisesRegex(ValueError, "unavailable"):
+                    twin.daw_preference(key)
             (twin.profile.ROOT / "desktop-live-4").unlink()
             (twin.profile.ROOT / "desktop-live").touch()
             panel_audio.insert_bridge("live").touch(mode=0o700)
-            self.assertEqual(twin.insert_options(), ("live", ["off", "1176", "gray", "bx20", "live"]))
+            self.assertEqual(twin.insert_options(), ("live", ["off", "1176", "gray", "live"]))
 
     def test_live_mode_uses_saved_diagnostic_preference_without_window_actions(self):
         self.provision_live()
@@ -644,29 +650,30 @@ elapsed_hrtimer_play {self.generation}
             self.assertEqual(self.commands[0], "prepare")
             self.assertEqual(audio.daw_status, dict(daw="gray", active=False, unavailable=True))
 
-    def test_four_session_keeps_all_titles_on_one_desktop(self):
+    def test_four_session_ignores_quarantined_titles_and_keeps_stereo_eq(self):
         self.provision_live()
         (twin.profile.ROOT / "desktop-live-4").touch()
+        (twin.profile.ROOT / "desktop-reve").touch()
         (twin.profile.ROOT / "desktop-bx20").touch()
         (twin.profile.ROOT / "desktop-bx20st").touch()
         (twin.profile.ROOT / "desktop-eqpst").touch()
         with patch.object(twin, "installed_bundle", return_value=True), self.session() as audio:
             env = twin.sp.Popen.call_args.kwargs["env"]
             self.assertEqual(env["OA_LIVE_LANES"], "4")
-            self.assertEqual(env["OA_LIVE_KEYS"], "1176,gray,bx20st,eqpst")
+            self.assertEqual(env["OA_LIVE_KEYS"], "1176,gray,eqpst")
             self.assertEqual(twin.validation.desktop_layout.call_args.kwargs, dict(insert=True, lanes=4))
-            self.assertFalse((self.root / "bx20.active").exists())
-            stereo = [self.root / f"{key}.active" for key in ("bx20st", "eqpst")]
-            for locator in stereo:
-                self.assertEqual(locator.read_text(), f"{os.geteuid()} {audio.insert}\n")
-            keys = ("1176,1176,gray", "1176,gray,bx20st", "bx20st,eqpst", "eqpst", None)
+            for key in ("bx20", "bx20st", "reve"):
+                self.assertFalse((self.root / f"{key}.active").exists())
+            locator = self.root / "eqpst.active"
+            self.assertEqual(locator.read_text(), f"{os.geteuid()} {audio.insert}\n")
+            keys = ("1176,1176,gray", "1176,gray,eqpst", "eqpst,eqpst", "eqpst", None)
             with patch.object(audio, "request", side_effect=keys):
                 for title in keys:
                     self.advance(3.1)
                     audio.check()
                     self.assertEqual(audio.daw_status,
                                      dict(daw=title or "live", active=True, unavailable=False, daw_dynamic=True))
-        self.assertFalse(any(locator.exists() for locator in stereo))
+        self.assertFalse(locator.exists())
 
     def test_dual_session_follows_both_instances_without_republishing(self):
         self.provision_live()
@@ -1125,7 +1132,7 @@ elapsed_hrtimer_play {self.generation}
                 self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), b"")
 
     def test_one_live_worker_gets_only_the_matched_titles_and_lifecycle_fd(self):
-        names = "1176,gray,bx20"
+        names = "1176,gray,eqpst"
         name = "insert-" + "7" * 24
         owner, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         env = dict(OA_INSERT_KEY="live", OA_INSERT_CONTROL=str(peer.fileno()),

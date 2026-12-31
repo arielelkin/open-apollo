@@ -39,8 +39,7 @@ the first confirmed preset arrives.
 With the optional `--live-lanes 2` service profile, use Virtual 1 and 2
 on separate mono tracks, including two copies of the same title.
 Each instance has independent controls and delay measurement. Replacing
-one leaves the other loaded. Mono BX 20 requires the single-lane profile
-and Rev E remains offline only. A DSP fault or an isolation failure
+one leaves the other loaded. A DSP fault or an isolation failure
 disables both lanes. The service can keep ordinary stereo audio running
 when the placement and hardware state are still known.
 
@@ -78,9 +77,10 @@ verified simultaneous effect audio.
 not verify [stereo START](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session).
 The command queue advanced through all nine entries. The resulting
 routes and audio state are unknown. With the spring alone, the first
-running read after START timed out. Leave this profile out of an
-everyday installation. Both the workflow below and direct
-monitoring alongside four Virtual channels have software coverage only.
+running read after START timed out. The Console installer and desktop
+worker exclude mono and stereo BX 20 and 1176LN Rev E, even with old
+service markers. A saved fixed preference for an excluded title stays
+unavailable. The following spring workflow is for offline rehearsal only.
 
 The [paired service profile](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session)
 adds a distinct stereo BX 20 VST3 with one set of parameters. Use the

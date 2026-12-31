@@ -37,8 +37,19 @@ def test_insert_connection_rejects_title_on_wrong_live_lanes(monkeypatch, lanes,
         audio.insert_connection(7, lease)
 
 
-@pytest.mark.parametrize("title", ["bx20st", "eqpst"])
-def test_insert_connection_rejects_static_stereo_insert(monkeypatch, title):
+@pytest.mark.parametrize("title", ["bx20", "bx20st", "reve"])
+@pytest.mark.parametrize("lanes", ["1", "2", "4"])
+def test_insert_connection_rejects_offline_titles_before_taking_socket(monkeypatch, title, lanes):
+    monkeypatch.delenv("OA_1176_CONTROL", raising=False)
+    monkeypatch.setenv("OA_INSERT_KEY", "live")
+    monkeypatch.setenv("OA_LIVE_KEYS", f"1176,{title}")
+    monkeypatch.setenv("OA_LIVE_LANES", lanes)
+    with ExitStack() as lease, pytest.raises(ValueError, match="invalid live DAW"):
+        audio.insert_connection(7, lease)
+
+
+@pytest.mark.parametrize("title", ["bx20", "bx20st", "reve", "eqpst"])
+def test_insert_connection_rejects_unavailable_static_insert(monkeypatch, title):
     monkeypatch.delenv("OA_1176_CONTROL", raising=False)
     monkeypatch.setenv("OA_INSERT_KEY", title)
     with ExitStack() as lease, pytest.raises(ValueError, match="unknown DAW insert"):
@@ -49,7 +60,7 @@ def test_insert_connection_accepts_four_lane_stereo_inserts(monkeypatch):
     name = "insert-" + "7" * 24
     monkeypatch.delenv("OA_1176_CONTROL", raising=False)
     monkeypatch.setenv("OA_INSERT_KEY", "live")
-    monkeypatch.setenv("OA_LIVE_KEYS", "1176,bx20st,eqpst")
+    monkeypatch.setenv("OA_LIVE_KEYS", "1176,gray,eqpst")
     monkeypatch.setenv("OA_LIVE_LANES", "4")
     monkeypatch.setenv("OPEN_APOLLO_LIVE_SESSION", name)
     monkeypatch.setattr(audio.struct, "unpack", Mock(return_value=(123, 0, 0)))

@@ -34,8 +34,13 @@ def classic_catalog():
     return {key: title for key, title in catalog.items() if re.fullmatch("[a-z0-9]{1,12}", key)}
 
 
+# Keep the offline classes for rehearsal and recognizing saved preferences.
+# Never offer them to the desktop worker, including after a package rollback.
+OFFLINE_INSERTS = frozenset(("reve", "bx20", "bx20st"))
+
+
 def classic_keys():
-    return tuple(classic_catalog())
+    return tuple(key for key in classic_catalog() if key not in OFFLINE_INSERTS)
 
 
 def four_lane_keys():

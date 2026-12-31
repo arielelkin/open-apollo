@@ -120,9 +120,12 @@ declare -A VST3_FOUR_LANES=()
 VST3_INSTALL=()
 LIVE_HELPER=
 if [[ -n "$LEGACY1176" && "$UNINSTALL" == 0 ]]; then
-    keys="$(python3 -I -c 'import json,sys
-for key, title in json.load(open(sys.argv[1])).items():
-    print(key, int(title.get("channels") == 2 or title.get("live_only", False)))' "$REPO/vst3/classics.json")"
+    keys="$(python3 -IB -c 'import json,sys
+sys.path.insert(0, sys.argv[1])
+from panel_audio import OFFLINE_INSERTS
+for key, title in json.load(open(sys.argv[2])).items():
+    if key not in OFFLINE_INSERTS:
+        print(key, int(title.get("channels") == 2 or title.get("live_only", False)))' "$REPO/mixer-engine" "$REPO/vst3/classics.json")"
     while IFS=' ' read -r key four; do
         [[ "$key" =~ ^[a-z0-9]{1,12}$ ]] || exit 1
         VST3_KEYS+=("$key")
@@ -623,13 +626,6 @@ install_files() {
         for key in "${VST3_KEYS[@]}"; do
             if [[ -n "${VST3_FOUR_LANES[$key]:-}" && ( -z "$LIVE_HELPER" || ! -f "$SERVICE_ROOT/desktop-live-4" || -f "$SERVICE_ROOT/desktop-live-2" ) ]]; then
                 continue  # These inserts need the four-lane live worker.
-            fi
-            if [[ "$key" == bx20 && -n "$LIVE_HELPER" && ( -f "$SERVICE_ROOT/desktop-live-2" || -f "$SERVICE_ROOT/desktop-live-4" ) ]]; then
-                info "Skipping the mono BX 20. This build uses multiple live lanes."
-                continue
-            fi
-            if [[ "$key" == reve && -n "$LIVE_HELPER" ]]; then
-                continue  # Rev E is available for offline rehearsal only.
             fi
             vst3_paths "$key"
             if [[ "$key" != 1176 ]]; then
