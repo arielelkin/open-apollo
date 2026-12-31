@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Two aligned Virtual pairs with synthetic 1176 resources and fake ring traffic."""
+"""Two aligned Virtual pairs with synthetic 1176 and 88RS Legacy resources and fake ring traffic."""
 import re
 
 import csrc
@@ -24,7 +24,7 @@ def fet_source(monkeypatch):
         '{' + ','.join(map(str, r)) + '}' for r in ln_rows) + '};\n'
     # Give the two 2120 test recipes distinct bodies under the same board ID.
     pins = {}
-    for index, rid in enumerate((2070, 2120, 2120, 2054)):
+    for index, rid in enumerate((2070, 2120, 2120, 2054, 2080)):
         cmd = [0x14000a, 0, 0xa4, 0x40000000, 2, 2, 0x22, 2, 0x83e, rid,
                0x140007, 0x01000000, 0xc, 0x40000000, 2, 2, 256,
                0x140004, 0x01000010, 0, 145 if rid == 2120 else 200,
@@ -33,9 +33,9 @@ def fet_source(monkeypatch):
             render_id=rid, scratch=[512, 288, 0], private_rows=ln_rows if rid == 2054 else rows, commands=cmd,
             resources=[live.module(64, 0xf00001, 0x02000000, 3), live.module(60, 0xf00002, 1, 2)])))
         code += live.strips.c_words(f"fet{index}", cmd).replace("const ", "")
-    profiles, n = re.subn(r'(\.id = (2070|2120|2054), .*\.stereo = true,\s*\.pin = ")[0-9a-f]{64}',
+    profiles, n = re.subn(r'(\.id = (2070|2120|2054|2080), .*\.stereo = true,\s*\.pin = ")[0-9a-f]{64}',
                           lambda match: match[1] + pins[match[2]].pop(0), profiles)
-    assert n == 4
+    assert n == 5
     monkeypatch.setattr(khost, "body", lambda src: profiles if src == "ua_mkii_classic.h" else body(src))
 
     # Check that the actual table encoder's ordered frame fits the kernel
@@ -58,10 +58,10 @@ def fet_source(monkeypatch):
 
 
 def test_paired_fet(monkeypatch):
-    for key in ("1176sest", "revast", "aest", "lnst"):
+    for key in ("1176sest", "revast", "aest", "lnst", "neve88legst"):
         assert f'MODULE_INFO(mkii_{key}, "1");' in csrc.source("ua_core.c")
     live.swap.run(fet_source(monkeypatch) + r'''
-static u32 *recipes[]={fet0,fet1,fet2,fet3};
+static u32 *recipes[]={fet0,fet1,fet2,fet3,fet4};
 static struct ua_plugin_instance request(unsigned title, unsigned first)
 {
     uintptr_t p=(uintptr_t)recipes[title];
@@ -103,8 +103,11 @@ static void run(unsigned title)
     ax_control=UA_AX_CTRL_START;
     dev.audio.running_subs=3;
     dev.mixer_rb_data[2]=12 | (18 << 8);
+    const struct { unsigned code, initial, final, fixed, read_word; } cases[]={
+        {46,14,17,11,17}, {47,12,18,115,133}, {48,12,18,115,133}, {49,17,20,161,0}, {52,130,133,7,14},
+    };
     q=request(title,1);
-    assert(!ua_mkii_classic_lookup(46+title,q.render_id) && SEND(q)==-EPERM);
+    assert(!ua_mkii_classic_lookup(cases[title].code,q.render_id) && SEND(q)==-EPERM);
     q=request(title,0);
     q.reserved[0]=0x00200018;
     assert(SEND(q)==-EPERM);
@@ -123,7 +126,7 @@ static void run(unsigned title)
         struct ua_plugin_inst *in=owned(&file_a,&q);
         assert(in && in->mkii_profile->stereo && ua_mkii_units(in)==2);
         bool ln=q.render_id==2054;
-        assert(in->mkii_sequence==(ln ? 17 : title ? 12 : 14));
+        assert(in->mkii_sequence==cases[title].initial);
         /* Check the delay independently of the complete CREATE pin. */
         u32 taps[2];
         assert(ua_mkii_insert_recipe(in->rows,in->n_priv,recipes[title],q.reserved[1],
@@ -143,8 +146,12 @@ static void run(unsigned title)
         assert(!SEND(start) && caps()==(i ? 12 : 15) && in->mkii_taps==127);
 #define W(w,v) 0x140004, 0x06000000|(w), 0, v
         u32 gain[]={W(54,1),W(55,1),W(52,3),W(12,14),W(13,1),W(14,1),W(15,0),W(17,14)};
-        u32 *data=ln ? ln_frame : title ? timing : gain;
-        unsigned n=ln ? ARRAY_SIZE(ln_frame) : title ? ARRAY_SIZE(timing) : ARRAY_SIZE(gain);
+        u32 eq[]={W(14,130),0x14000b,0x0600002b,0,0,0,0,0,0,0,0,0,
+                 0x14000b,0x06000033,0,0,0,0,0,0,0,0,0,W(75,130)};
+        u32 *edits[]={gain,timing,timing,ln_frame,eq};
+        unsigned lengths[]={ARRAY_SIZE(gain),ARRAY_SIZE(timing),ARRAY_SIZE(timing),ARRAY_SIZE(ln_frame),ARRAY_SIZE(eq)};
+        u32 *data=edits[title];
+        unsigned n=lengths[title];
         if (ln) ln_frame[161]=ln_frame[177]=17;
         assert(edit_bx(&q,data,n)==-EPERM);
         assert(!read_bx(&q,0,1,width,2) && edit_bx(&q,data,n)==-EPERM);
@@ -153,7 +160,7 @@ static void run(unsigned title)
         data[n-1]++;
         assert(edit_bx(&q,data,n)==-EPERM);
         data[n-1]--;
-        unsigned fixed=ln ? 161 : title ? 115 : 11;
+        unsigned fixed=cases[title].fixed;
         data[fixed]^=1;
         assert(edit_bx(&q,data,n)==-EPERM);
         data[fixed]^=1;
@@ -172,8 +179,8 @@ static void run(unsigned title)
             assert(!edit_bx(&q,data,n) && in->mkii_sequence==23);
             ln_observations(&q,20);
         } else {
-            assert(!edit_bx(&q,data,n) && in->mkii_sequence==(title ? 18 : 17));
-            assert(!read_bx(&q,6,title ? 133 : 17,width,1));
+            assert(!edit_bx(&q,data,n) && in->mkii_sequence==cases[title].final);
+            assert(!read_bx(&q,6,cases[title].read_word,width,1));
         }
         assert(edit_bx(&q,data,n)==-EPERM && read_bx(&q,6,1,width,1)==-EPERM);
         lanes[i]=q;

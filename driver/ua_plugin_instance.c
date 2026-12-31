@@ -86,7 +86,7 @@ struct ua_plugin_inst {
 static bool ua_mkii_stereo_family(u32 id)
 {
 	return id == 2181 || id == 2067 || id == 2130 ||
-	       id == 2075 || id == 2070 || id == 2120 || id == 2054;
+	       id == 2075 || id == 2070 || id == 2120 || id == 2054 || id == 2080;
 }
 
 static bool ua_mkii_stereo_synch(const struct ua_plugin_host *h, u32 synch)
@@ -862,7 +862,7 @@ static bool ua_mkii_insert_recipe(const struct ua_memspec_row *rows, unsigned in
 			/* The LA-2A Collection consumes 56 recording delay samples. */
 			if (fields[1][16] != 144)
 				return false;
-		} else if (id == 2075 || id == 2070 || id == 2054) {
+		} else if (id == 2075 || id == 2070 || id == 2054 || id == 2080) {
 			if (fields[1][16] != 200)
 				return false;
 		} else if (id == 2120) {
