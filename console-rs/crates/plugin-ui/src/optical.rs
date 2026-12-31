@@ -13,7 +13,8 @@ use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 const OPTICAL: Rect = Rect::new(0., 0., 950., 263.);
 const FET: Rect = Rect::new(0., 0., 950., 175.);
-const FET_SE: Rect = Rect::new(0., 0., 950., 172.);
+const FET_LEGACY: Rect = Rect::new(0., 0., 950., 172.);
+const LN: &str = "UAD UA 1176LN Legacy";
 const SE: &str = "UAD UA 1176SE Legacy";
 const LA2A: &str = "UAD Teletronix LA-2A Legacy";
 const REVA: &str = "UAD UA 1176 Rev A";
@@ -25,6 +26,8 @@ const LA2: &str = "UAD Teletronix LA-2";
 fn title(key: &str) -> Option<&'static str> {
     match key {
         LA2A | "la2a" | "la2ast" => Some(LA2A),
+        // The mono Legacy instance uses its own metered renderer.
+        LN | "lnst" => Some(LN),
         SE | "1176se" | "1176sest" => Some(SE),
         REVA | "reva" | "revast" => Some(REVA),
         AE | "ae" | "aest" => Some(AE),
@@ -37,7 +40,7 @@ fn title(key: &str) -> Option<&'static str> {
 
 fn bounds(effect: &str) -> Rect {
     match effect {
-        SE => FET_SE,
+        SE | LN => FET_LEGACY,
         REVA | AE => FET,
         _ => OPTICAL,
     }
@@ -47,6 +50,7 @@ fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Rect>> {
     let bounds = bounds(effect);
     let background = match effect {
         LA2A => "teletronix_la_2a_legacy_1100",
+        LN => "I_ua_1176ln_legacy_bg",
         SE => "I_ua_1176se_legacy_bg",
         REVA => "UA_1176RevA_panel",
         AE => "UA_1176AE_panel",
@@ -63,7 +67,7 @@ fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Rect>> {
         return None;
     }
     let mut expected = vec![("Peak Reduct", Knob), ("Gain", Knob)];
-    if matches!(effect, REVA | AE | SE) {
+    if matches!(effect, REVA | AE | SE | LN) {
         expected = vec![("Input", Knob), ("Output", Knob), ("Attack", Knob), ("Release", Knob)];
     } else if effect == LA2 {
         expected.push(("Emphasis", Knob));
@@ -106,13 +110,13 @@ fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Rect>> {
         }
         controls.push(r);
     }
-    if matches!(effect, REVA | AE | SE) {
+    if matches!(effect, REVA | AE | SE | LN) {
         let ratio = spec.parameter(4)?;
         let steps = ratio.steps.as_ref()?;
         if ratio.name != "Ratio" {
             return None;
         }
-        let film_id = if effect == SE {
+        let film_id = if matches!(effect, SE | LN) {
             if steps != &["4:1", "8:1", "12:1", "20:1", "ALL"] {
                 return None;
             }
@@ -176,8 +180,8 @@ impl OpticalPanel {
         let controls = bindings(&spec, effect)?;
         let bounds = bounds(effect);
         let mut ratio_buttons = Vec::new();
-        if matches!(effect, REVA | AE | SE) {
-            let singles = if effect == SE { [0., 0.25, 0.5, 0.75] } else { [0.1, 0.2, 0.3, 0.4] };
+        if matches!(effect, REVA | AE | SE | LN) {
+            let singles = if matches!(effect, SE | LN) { [0., 0.25, 0.5, 0.75] } else { [0.1, 0.2, 0.3, 0.4] };
             for e in spec.elements.iter().filter(|e| e.kind == Zone && e.param == Some(4)) {
                 let action = e.action.as_ref()?;
                 let value = action.value? as f32;
@@ -325,7 +329,7 @@ impl OpticalPanel {
 
     /// Return only the approved host regions, leaving raw panel hits private.
     /// Four single-ratio buttons are defined by the FET specs. Hosts must
-    /// retain a full selector (including ALL on the SE) alongside this face.
+    /// retain a full selector (including ALL on the Legacy models) alongside this face.
     pub fn build_with_steps(
         &self,
         ui: &mut Ui,
@@ -372,7 +376,9 @@ mod tests {
             assert_eq!(title(stereo), Some(name));
             assert_eq!(title(name), Some(name));
         }
-        for key in ["la2ast-other", "1176s", "grayst-other", ""] {
+        assert_eq!(title("lnst"), Some(LN));
+        assert_eq!(title(LN), Some(LN));
+        for key in ["1176", "la2ast-other", "1176s", "grayst-other", ""] {
             assert_eq!(title(key), None);
         }
         let mut spec = json!({"schema":2,"effectName":LA2,"namePattern":"LA-2","background":"UA_LA-2_panel",
@@ -434,11 +440,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires local Rev A, AE and SE specs and generated artwork"]
+    #[ignore = "requires local Rev A, AE and Legacy specs and generated artwork"]
     fn installed_fet_faces_preserve_all_ratio_frames() {
         let lib = PluginSpecLibrary::locate().unwrap();
         let cache = assets(&lib);
-        for name in ["reva", "ae", "1176se"] {
+        for name in ["reva", "ae", "1176se", "lnst"] {
             let panel = OpticalPanel::load(&lib, name).expect(name);
             let mut ui = Ui::new(&cache);
             let regions = panel.build_with_steps(&mut ui, panel.bounds, &[0.; 5], -1);
@@ -449,13 +455,13 @@ mod tests {
                 assert_eq!(panel.hit(x, y, false), Some((i as i32, step.unwrap_or(-1.))));
                 assert_eq!(step.is_some(), i == 4);
             }
-            let se = name == "1176se";
-            assert_eq!(panel.hit(597., 40., false), Some((4, if se { 0.75 } else { 0.4 })));
-            assert_eq!(panel.hit(597., 129., false), Some((4, if se { 0. } else { 0.1 })));
+            let legacy = matches!(name, "1176se" | "lnst");
+            assert_eq!(panel.hit(597., 40., false), Some((4, if legacy { 0.75 } else { 0.4 })));
+            assert_eq!(panel.hit(597., 129., false), Some((4, if legacy { 0. } else { 0.1 })));
             assert_eq!(panel.hit(833., 40., false), None);
             assert_eq!(panel.hit(231., 49., false), None);
             let mut frames = std::collections::HashSet::new();
-            let last = if se { 4 } else { 10 };
+            let last = if legacy { 4 } else { 10 };
             for step in 0..=last {
                 let image = panel.render(&[0., 0., 0., 0., step as f32 / last as f32], -1);
                 let mut hash = DefaultHasher::new();

@@ -272,15 +272,15 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires imported 1176 Rev A, AE and SE artwork"]
+    #[ignore = "requires imported 1176 Rev A, AE and Legacy artwork"]
     fn installed_fet_host_round_trip() {
-        for key in [c"reva", c"revast", c"ae", c"aest", c"1176se", c"1176sest"] {
+        for key in [c"reva", c"revast", c"ae", c"aest", c"1176se", c"1176sest", c"lnst"] {
             let (mut width, mut height) = (0, 0);
             unsafe {
                 let panel = oa_classic_create(key.as_ptr(), &mut width, &mut height);
                 assert!(!panel.is_null(), "{key:?}");
-                let se = key == c"1176se" || key == c"1176sest";
-                assert_eq!((width, height), (950, if se { 172 } else { 175 }));
+                let legacy = key == c"1176se" || key == c"1176sest" || key == c"lnst";
+                assert_eq!((width, height), (950, if legacy { 172 } else { 175 }));
                 let mut pixels = vec![0; (width * height * 16) as usize];
                 let values = [0.5; 5];
                 assert_eq!(oa_classic_render(panel, pixels.as_mut_ptr(), pixels.len(), &values, 4), 1);
@@ -291,7 +291,7 @@ mod tests {
                 }
                 for (i, y) in [129., 100., 71., 40.].into_iter().enumerate() {
                     assert_eq!(oa_classic_hit(panel, 597., y, &values, &mut step), 4);
-                    assert_eq!(step, if se { i as f32 / 4. } else { (i + 1) as f32 / 10. });
+                    assert_eq!(step, if legacy { i as f32 / 4. } else { (i + 1) as f32 / 10. });
                 }
                 for (x, y) in [(231., 49.), (231., 125.), (834., 40.)] {
                     assert_eq!(oa_classic_hit(panel, x, y, &values, &mut step), -1);
