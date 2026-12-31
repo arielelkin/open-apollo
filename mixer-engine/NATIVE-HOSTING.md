@@ -615,29 +615,44 @@ replay. Neither check measures audio, hardware capacity or timing.
 Confirm channel separation, linked gain reduction and return delay
 on the device before relying on these profiles.
 
-### Rehearsing a paired Teletronix LA-2A Gray offline
+### Stereo Teletronix optical compressors
 
-Use the stereo bundle from the Gray mapping above. The mono and stereo
-descriptors both report 2×2 DSP I/O. The compiler also checks the host's
-stereo request, configured input width, 56 samples of effect latency and
-2,172 load units at 48 kHz. Each plan uses one Gray instance and one
-control bank on Virtual 1/2 or 3/4. The optional four-lane DAW profile
-requires a fresh board grant for ID 2130 on every CREATE.
+Use the stereo bundle from each title's mapping. The initial descriptors
+alone cannot distinguish mono and stereo. The compiler checks the host
+request, both tap widths, recording delay, load and effect-specific bank.
+Each plan uses one instance on Virtual 1/2 or 3/4. The four-lane DAW
+profile checks the board grant again at CREATE.
+
+| Key | Bundle stem after `teletronix-` | Board ID | Delay in samples | Load | Edits per pair |
+|---|---|---|---|---|---|
+| `grayst` | `la-2a-gray` | 2130 | 56 | 2,172 | 1,867 |
+| `silverst` | `la-2a-silver` | 2130 | 56 | 2,172 | 1,867 |
+| `la2st` | `la-2` | 2130 | 56 | 2,172 | 1,901 |
+| `la2ast` | `la-2a-legacy` | 2075 | 0 | 323 | 1,854 |
 
 ```bash
 (
   set -e
   umask 077
-  python3 -B mixer-engine/tools/build_gray_stereo.py --key grayst \
-    --bundle "$WORK/maps-gray/teletronix-la-2a-gray-stereo-runtime-bundle.json" \
-    --sdk "$WIN/Windows/System32/UAD2SDK.dll" --dsp "$WORK/firmware/dsp" \
-    --module-store "$WORK/plugins" --out "$WORK/grayst"
+  for key in gray silver la2 la2a; do
+    case "$key" in
+      gray|silver) stem="la-2a-$key" ;;
+      la2) stem=la-2 ;;
+      la2a) stem=la-2a-legacy ;;
+    esac
+    python3 -B mixer-engine/tools/build_gray_stereo.py --key "${key}st" \
+      --bundle "$WORK/maps-$key/teletronix-$stem-stereo-runtime-bundle.json" \
+      --sdk "$WIN/Windows/System32/UAD2SDK.dll" --dsp "$WORK/firmware/dsp" \
+      --module-store "$WORK/plugins" --out "$WORK/${key}st"
+  done
   cd mixer-engine
-  OA_TEST_GRAYST="$WORK/grayst" python3 -B -m pytest -q tests/test_gray_stereo.py
+  OA_TEST_GRAYST="$WORK/grayst" OA_TEST_SILVERST="$WORK/silverst" \
+    OA_TEST_LA2ST="$WORK/la2st" OA_TEST_LA2AST="$WORK/la2ast" \
+    python3 -B -m pytest -q tests/test_gray_stereo.py
 )
 ```
 
-The compiler independently captures 1,867 edits per pair and requires
+The compiler independently captures each pair's edits and requires
 identical writes and observations. Each bank is bound to the exact
 startup and input pair. Keep both directories private. The offline checks
 cover the stereo request, routing and controls. Hardware qualification
