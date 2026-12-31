@@ -153,6 +153,9 @@ class Device:
                                                  classics=bool(insert and self.insert.code),
                                                  live_inserts=live_inserts, live_direct=live_direct,
                                                  live_inputs=live_inputs,
+                                                 input_classics=live_inputs and any(
+                                                     (ROOT / ("desktop-input-" + k)).is_file()
+                                                     for k in PHYSICAL_CLASSICS),
                                                  live_lanes=self.insert.lanes if live_inserts else 1,
                                                  grid=live_inserts and (ROOT / "grid_table.py").is_file(),
                                                  neve88=live_inserts and (ROOT / "neve_table.py").is_file(),

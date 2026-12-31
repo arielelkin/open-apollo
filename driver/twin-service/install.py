@@ -461,7 +461,7 @@ def main():
                         help="allow physical input monitoring during live inserts")
     parser.add_argument("--live-inputs", type=Path, metavar="DIR",
                         help="load DIR/rec and DIR/mon for 1176LN and DIR/KEY-rec and DIR/KEY-mon "
-                             "for each selected Neve 88RS edition")
+                             "for each selected Neve 88RS edition and any additional input title")
     parser.add_argument("--live-lanes", type=int, choices=(1, 2, 4),
                         help="reserve this many Virtual channels with --live-inserts (default one)")
     parser.add_argument("--classic", dest="classics", type=classic_path, action="append", default=[],

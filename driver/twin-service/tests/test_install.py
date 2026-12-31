@@ -348,6 +348,9 @@ class Install(Offline):
         device = self.live_input_device()
         self.assertTrue(device.live_title("gray-rec"))
         self.assertTrue(device.live_title("gray-mon"))
+        with patch.dict(self.info, mkii_input_classics=""):
+            with self.assertRaisesRegex(RuntimeError, "mkii_input_classics"):
+                device.verify_files()
         marker = self.root / "desktop-input-gray"
         pin = marker.read_bytes()
         marker.rename(self.base / "marker")
