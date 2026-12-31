@@ -60,6 +60,12 @@ jobs:
               # gen-status-graph --check reads devices/ and docs/status/
               - 'devices/**'
               - 'docs/status/**'
+              # Recheck editor and VST3 coverage against the public QA record.
+              - 'docs/plugin-qa/**'
+              - 'vst3/**'
+              - 'console-rs/crates/plugin-ui/**'
+              - 'console-rs/crates/legacy-panel-ffi/**'
+              - 'console-rs/crates/uaconsole/src/panel/inserts/**'
             console_rs:
               - *workflow
               - 'console-rs/**'
@@ -167,6 +173,7 @@ jobs:
           python tools/gen-status-graph.py --check
           python tools/test-gen-status-graph.py
           python tools/test-plugin-qualify.py
+          cmake -P vst3/tests/catalog.cmake
       - name: Tool unit tests
         run: |
           python tools/test-apollo-wavcheck.py

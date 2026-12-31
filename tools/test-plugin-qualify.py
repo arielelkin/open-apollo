@@ -209,7 +209,41 @@ class GenericCapture:
     assert b"No bundle for one or more requested plug-ins" in missing.stderr
 
 
+def check_catalog_coverage():
+    """Catch missing inventory rows, renamed classes and stale control counts.
+
+    This checks the inventory only. A matching row says nothing about audio.
+    """
+    root = Path(__file__).resolve().parents[1]
+    qa = root / "docs" / "plugin-qa"
+    classes = json.loads((root / "vst3" / "classics.json").read_text())
+    # The original mono plug-in predates classics.json.
+    expected = {"1176": ("UA 1176LN Legacy", 1, 5)}
+    for key, spec in classes.items():
+        assert key not in expected
+        expected[key] = (q.short(spec["title"]), spec.get("channels", 1), len(spec["ids"]))
+
+    actual = {}
+    for line in (qa / "coverage.md").read_text().splitlines():
+        if not line.startswith("| ") or line.startswith(("| Title |", "|---")):
+            continue
+        title, mono, stereo, count, cases, observations = (c.strip() for c in line.strip("|").split("|"))
+        manual = qa / cases.partition("](")[2].removesuffix(")")
+        assert manual.is_file() and "uaudio.com/" in manual.read_text(), (title, cases)
+        assert observations, f"Record hardware evidence or say what is unverified for {title}"
+        for channels, cell in enumerate((mono, stereo), 1):
+            if cell == "—":
+                continue
+            key = cell.strip("`")
+            assert key not in actual, f"Duplicate QA entry for {key}"
+            actual[key] = (title, channels, int(count))
+    assert expected == actual, (
+        "Update docs/plugin-qa/coverage.md and the relevant manual cases",
+        expected.items() ^ actual.items())
+
+
 def main():
+    check_catalog_coverage()
     # panel: hidden parameter and unbound element
     assert q.panel_check(SPEC, 3) == ("pass", "3/3")
     assert q.panel_check(dict(SPEC, elements=[{"param": 0}, {"param": 1}]), 3)[0] == "fail"

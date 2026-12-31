@@ -537,12 +537,14 @@ def plugins_md(library_items, checks):
         "`tools/plugin-qualify.py` writes. Do not edit by hand: run the checks "
         "and commit the JSON (docs/plugin-mapping.md, Report it).",
         "",
-        "A plug-in **works** only when every check below passed (or does not "
-        "apply) for every layout that was tried. Nothing here is claimed by "
-        "hand: each mark is a measured result with its date, Apollo, UAD "
-        "version and who ran it in the JSON file.",
+        "These results cover the recorded builds and layouts only. See the "
+        "[manual-based acceptance criteria](../plugin-qa/README.md) and "
+        "[known deviations](../plugin-qa/coverage.md) before making any "
+        "claim about behavior on a specific device. A pipeline pass alone "
+        "does not establish parity.",
         "",
-        "**%d of %d plug-ins work**; %d have not been checked yet%s." % (
+        "**%d of %d plug-ins pass all applicable pipeline checks** on the "
+        "layouts tried. %d have not been checked yet%s." % (
             working, total, untested,
             ", %d more are not authorized on the test Apollo" % hidden
             if hidden else ""),

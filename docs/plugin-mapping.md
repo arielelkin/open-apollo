@@ -1,5 +1,9 @@
 # Helping with DSP plug-in mapping and loading
 
+Apply the [manual-based plug-in QA requirements](plugin-qa/README.md) to each change.
+The measurements on this page are individual checks. Reference comparisons, bypass,
+automation and session recall are also required before a parity claim.
+
 open-apollo can run UAD plug-ins on the Apollo's DSP from Linux (experimental, off by default;
 [install guide](install.md#running-plug-ins-on-the-apollo-experimental)). It ships no plug-in
 data: every machine builds its own control maps from its own UAD install. A plug-in is offered in

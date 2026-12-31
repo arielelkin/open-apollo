@@ -141,6 +141,12 @@ for the `full-ci` label on your PR.
 
 ### Before You Open a PR
 
+- **Plug-in changes require a fresh [plug-in QA pass](docs/plugin-qa/README.md)** on the
+  revision under review, including shared UI, mapper, automation, routing and DSP changes.
+  Report the affected titles, manual references, regression results and deviations.
+  Separate software evidence from measurements on each device. An open physical check
+  precludes claiming that behavior on hardware.
+
 - **Run the checks for what you touched.** They are the same ones CI runs:
 
   | You changed | Run |
@@ -149,6 +155,7 @@ for the `full-ci` label on your PR.
   | `driver/` | `make -C driver KDIR=/lib/modules/$(uname -r)/build`, `python3 -m pytest driver/tests -q` |
   | `devices/` | the driver tests, then `python3 tools/gen-driver-models.py --check`, `python3 tools/check-models.py`, `python3 tools/gen-status-graph.py` (commit what it redraws) |
   | `mixer-engine/`, `tools/` | `ruff check --select E9,F63,F7,F82 mixer-engine tools`, `python3 -m pytest mixer-engine/tests -q`, `python3 -m pytest mixer-engine/test_console_*.py -q` |
+  | Plug-in code or definitions | [QA cases and reproducible commands](docs/plugin-qa/README.md#running-the-checks), including `python3 tools/test-plugin-qualify.py` |
   | `console-rs/` | `cargo build --workspace --all-targets --locked`, `cargo test --workspace --locked`, `cargo fmt --check -p oa-assets` |
   | `scripts/`, `configs/`, `tests/` | `shellcheck --severity=error` on the scripts you changed, and the `tests/test-*.sh` that covers them |
   | `docs/status/` inputs | `python3 tools/gen-status-graph.py`, then commit the regenerated files |
