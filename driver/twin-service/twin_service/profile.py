@@ -29,6 +29,7 @@ class PairedProfile(NamedTuple):
     render_id: int
     adapter: str
     modules: int
+    table: str | None = None
 
 
 # Paired inserts are live-only and never enter the fixed mono catalog.
@@ -42,6 +43,10 @@ PAIRED = MappingProxyType({
     "1176sest": PairedProfile(46, 2070, "fet_stereo.py", 7),
     "revast": PairedProfile(47, 2120, "fet_stereo.py", 11),
     "aest": PairedProfile(48, 2120, "fet_stereo.py", 11),
+    "lnst": PairedProfile(49, 2054, "ln_stereo.py", 3),
+    "inflatorst": PairedProfile(50, 2121, "grid_stereo.py", 1, "grid_table.py"),
+    "envolutionst": PairedProfile(51, 2204, "grid_stereo.py", 1, "grid_table.py"),
+    "neve88legst": PairedProfile(52, 2080, "neve_stereo.py", 8, "neve_table.py"),
 })
 PAIRED_CODES = MappingProxyType({profile.code: key for key, profile in PAIRED.items()})
 

@@ -106,7 +106,7 @@ pub unsafe extern "C" fn oa_classic_create(key: *const c_char, width: *mut u32, 
     catch_unwind(|| {
         let key = unsafe { CStr::from_ptr(key) }.to_str().ok()?;
         let panel = match key {
-            "neve88" | "neve88legacy" => ClassicPanel::Neve(NevePanel::locate(key == "neve88legacy")?),
+            "neve88" | "neve88legacy" | "neve88legst" => ClassicPanel::Neve(NevePanel::locate(key != "neve88")?),
             _ => ClassicPanel::Compressor(OpticalPanel::locate(key)?),
         };
         unsafe { (*width, *height) = panel.size() };

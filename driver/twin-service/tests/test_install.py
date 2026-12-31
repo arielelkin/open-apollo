@@ -512,10 +512,22 @@ class Install(Offline):
     def test_collection_fet_pair_uses_pinned_stereo_bank(self):
         self.check_stereo_install("revast", "fet_stereo.py")
 
+    def test_ln_stereo_uses_its_factory_bank(self):
+        self.check_stereo_install("lnst", "ln_stereo.py")
+
+    def test_stereo_dynamics_use_the_paired_grid_adapter(self):
+        self.check_stereo_install("inflatorst", "grid_stereo.py")
+
+    def test_paired_neve_uses_its_own_adapter(self):
+        self.check_stereo_install("neve88legst", "neve_stereo.py")
+
     def check_stereo_install(self, key, adapter):
         modules = profile.PAIRED[key].modules
         engine = self.base / "mixer-engine"
         engine.mkdir()
+        if table := profile.PAIRED[key].table:
+            (engine / table).touch()
+            self.info.update(mkii_grid="1", mkii_neve88="3")
         for file in (*install.HOST, *install.CLASSIC_HOST, adapter):
             (engine / file).touch()
         legacy = self.base / "ln"
@@ -557,6 +569,8 @@ class Install(Offline):
         installed = install.write_tree(21, self.firmware, live_lanes=4, **opts)
         self.assertEqual(installed.keys(), install.installed_files(21).keys())
         self.assertIn(self.root / adapter, installed)
+        if table:
+            self.assertIn(self.root / table, installed)
         self.assertEqual((self.root / ("desktop-" + key)).read_bytes(), sha256(self.module.read_bytes()).hexdigest().encode())
         for leaf in ("12", "34"):
             data = self.root / ("classic-" + key) / leaf / "startup.json"

@@ -132,6 +132,19 @@
     "labels": ["LF Boost", "Low Freq", "HF Boost"],
     "steps": [[], ["20 Hz", "30 Hz", "60 Hz", "100 Hz"], []]
   },
+  "neve88legst": {
+    "title": "UAD Neve 88RS Legacy",
+    "id": 2080,
+    "code": 52,
+    "channels": 2,
+    "ids": ["lf", "lmf", "hmf", "hf", "eq", "gate", "gate-hyst", "gate-thr", "gate-40", "gate-range", "gate-fast", "gate-rel", "comp", "comp-gain", "comp-hard", "comp-thr", "comp-20", "comp-ratio", "comp-fast", "comp-rel", "hp", "hp-freq", "lp", "lp-freq", "sc-eq", "pre-dyn", "phase", "output", "lf-freq", "lf-shelf", "lf-hi-q", "lmf-freq", "lmf-q", "hmf-freq", "hmf-q", "hf-freq", "hf-shelf", "hf-hi-q"],
+    "ordinals": [16, 20, 23, 26, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 30, 31, 32, 33, 34, 35, 36, 37, 17, 18, 19, 21, 22, 24, 25, 27, 28, 29],
+    "maxima": [32768, 32768, 32768, 32768, 1, 1, 32768, 32768, 1, 32768, 1, 32768, 1, 32768, 1, 32768, 1, 32768, 1, 32768, 1, 32768, 1, 32768, 1, 1, 1, 32768, 32768, 1, 1, 32768, 32768, 32768, 32768, 32768, 1, 1],
+    "defaults": [16384, 16384, 16384, 16384, 0, 0, 2816, 32768, 0, 32768, 0, 0, 0, 0, 0, 264, 0, 16194, 0, 15043, 0, 0, 0, 0, 0, 0, 0, 16384, 16384, 0, 0, 16384, 16384, 16384, 16384, 16384, 0, 0],
+    "labels": ["LF Gain", "LMF Gain", "HMF Gain", "HF Gain", "EQ", "Gate", "Gate Hysteresis", "Gate Threshold", "Gate -40 dB", "Gate Range", "Gate Fast", "Gate Release", "Compressor", "Comp Gain", "Comp Hard", "Comp Threshold", "Comp -20 dB", "Comp Ratio", "Comp Fast", "Comp Release", "HP Filter", "HP Freq", "LP Filter", "LP Freq", "EQ Sidechain", "EQ Pre-Dyn", "Phase", "Output", "LF Freq", "LF Shelf", "LF High Q", "LMF Freq", "LMF Q", "HMF Freq", "HMF Q", "HF Freq", "HF Shelf", "HF High Q"],
+    "steps": [[], [], [], [], ["Out", "In"], ["Off", "On"], [], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], [], ["Off", "On"], ["Off", "On"], ["Normal", "Inverted"], [], [], ["Off", "On"], ["Off", "On"], [], [], [], [], [], ["Off", "On"], ["Off", "On"]],
+    "strides": [256, 256, 256, 256, 1, 1, 512, 512, 1, 512, 1, 512, 1, 1024, 1, 512, 1, 512, 1, 512, 1, 512, 1, 512, 1, 1, 1, 1024, 4096, 1, 1, 4096, 8192, 4096, 8192, 4096, 1, 1]
+  },
   "neve88legacy": {
     "live_only": true,
     "title": "UAD Neve 88RS Legacy",
@@ -222,6 +235,19 @@
     "defaults": [11468, 13107, 0],
     "labels": ["Peak Reduction", "Gain", "Comp/Limit"],
     "steps": [[], [], ["Comp", "Limit"]]
+  },
+  "lnst": {
+    "ids": ["input", "output", "attack", "release", "ratio"],
+    "strides": [64, 64, 64, 64, 1],
+    "title": "UAD UA 1176LN Legacy",
+    "id": 2054,
+    "code": 49,
+    "channels": 2,
+    "ordinals": [0, 1, 2, 3, 4],
+    "maxima": [32768, 32768, 32768, 32768, 4],
+    "defaults": [16384, 20480, 16384, 21823, 0],
+    "labels": ["Input", "Output", "Attack", "Release", "Ratio"],
+    "steps": [[], [], [], [], ["4:1", "8:1", "12:1", "20:1", "ALL"]]
   },
   "1176sest": {
     "ids": ["input", "output", "attack", "release", "ratio"],
@@ -348,6 +374,20 @@
     ],
     "ids": ["gain", "low", "high", "polarity", "output"]
   },
+  "inflatorst": {
+    "title": "UAD Oxford Inflator",
+    "id": 2121,
+    "code": 50,
+    "channels": 2,
+    "category": "Dynamics",
+    "ordinals": [0, 1, 2, 3, 4, 5, 6],
+    "maxima": [32768, 32768, 32768, 32768, 1, 1, 1],
+    "defaults": [10923, 0, 16384, 32768, 1, 0, 1],
+    "strides": [128, 128, 128, 128, 1, 1, 1],
+    "labels": ["Input Gain", "Effect", "Curve", "Output Gain", "In", "Band Split", "Clip 0dB"],
+    "steps": [[], [], [], [], ["OUT", "IN"], ["Off", "On"], ["Off", "On"]],
+    "ids": ["input", "effect", "curve", "output", "in", "split", "clip"]
+  },
   "inflator": {
     "title": "UAD Oxford Inflator",
     "id": 2121,
@@ -361,6 +401,20 @@
     "labels": ["Input Gain", "Effect", "Curve", "Output Gain", "In", "Band Split", "Clip 0dB"],
     "steps": [[], [], [], [], ["OUT", "IN"], ["Off", "On"], ["Off", "On"]],
     "ids": ["input", "effect", "curve", "output", "in", "split", "clip"]
+  },
+  "envolutionst": {
+    "title": "UAD Oxford Envolution",
+    "id": 2204,
+    "code": 51,
+    "channels": 2,
+    "category": "Dynamics",
+    "ordinals": [0, 1, 2, 3, 4, 7, 8, 12, 13, 14, 15, 16, 19, 20, 24, 25, 26, 27, 28],
+    "maxima": [32768, 32768, 32768, 32768, 32768, 1, 32768, 1, 32768, 32768, 32768, 32768, 1, 32768, 1, 1, 32768, 32768, 32768],
+    "defaults": [16384, 0, 0, 16219, 22838, 0, 16384, 0, 16384, 6289, 0, 9599, 0, 16384, 0, 0, 21845, 0, 32768],
+    "strides": [512, 512, 512, 512, 512, 1, 512, 1, 512, 512, 512, 512, 1, 512, 1, 1, 512, 512, 512],
+    "labels": ["Trn Level", "Trn Attack", "Trn Hold", "Trn Release", "Trn Sensitivity", "Trn Tilt Slope", "Trn Tilt", "Trn Bypass", "Sus Level", "Sus Attack", "Sus Hold", "Sus Release", "Sus Tilt Slope", "Sus Tilt", "Sus Bypass", "Diff Listen", "Output Gain", "Warmth", "Wet/Dry Mix"],
+    "steps": [[], [], [], [], [], ["6 dB/oct", "12 dB/oct"], [], ["IN", "Bypassed"], [], [], [], [], ["6 dB/oct", "12 dB/oct"], [], ["IN", "Bypassed"], ["HearNorm", "HearDiff"], [], [], []],
+    "ids": ["transient", "trattack", "trhold", "trrelease", "sensitivity", "trslope", "trtilt", "trbypass", "sustain", "suattack", "suhold", "surelease", "suslope", "sutilt", "subypass", "diff", "output", "warmth", "blend"]
   },
   "envolution": {
     "title": "UAD Oxford Envolution",

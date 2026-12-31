@@ -122,6 +122,10 @@ PAIRED_MODULES = {
     "bx20st": "bx20_stereo", "eqpst": "eqp_stereo",
     **dict.fromkeys(("grayst", "silverst", "la2st", "la2ast"), "gray_stereo"),
     **dict.fromkeys(("1176sest", "revast", "aest"), "fet_stereo"),
+    "lnst": "ln_stereo",
+    "inflatorst": "grid_stereo",
+    "envolutionst": "grid_stereo",
+    "neve88legst": "neve_stereo",
 }
 
 

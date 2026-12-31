@@ -88,13 +88,17 @@ def classic_path(value):
     return Path(value)
 
 
-def grid_titles():
+def control_table(key):
+    if key in PAIRED:
+        return PAIRED[key].table
+    if key in NEVE88:
+        return "neve_table.py"
     # Keep one list of recipes in the host. A basic installation does
     # not need the additional plug-in runtime.
     sys.path.insert(0, str(ENGINE))
     try:
         from desktop_classics import GRID
-        return GRID
+        return "grid_table.py" if key in GRID else None
     finally:
         sys.path.pop(0)
 
@@ -175,13 +179,11 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
             need(key not in INPUT_FX and not key.startswith("classic-")
                  and ROOT / ("desktop-" + key) not in files,
                  "use one directory named for each class")
-            grid = key in grid_titles()
-            if grid:
-                files[ROOT / "grid_table.py"] = (read_file(HERE.parents[1] / "mixer-engine" / "grid_table.py"), 0o644)
-            if key in NEVE88 or key in PAIRED or grid:
+            table = control_table(key)
+            if key in PAIRED or table:
                 need(live_inserts and live_lanes == 4, f"{key} requires --live-inserts --live-lanes 4")
-            if key in NEVE88:
-                files[ROOT / "neve_table.py"] = (read_file(HERE.parents[1] / "mixer-engine" / "neve_table.py"), 0o644)
+            if table:
+                files[ROOT / table] = (read_file(HERE.parents[1] / "mixer-engine" / table), 0o644)
             if key in PAIRED:
                 need(not folder.is_symlink() and {p.name for p in folder.iterdir()} == {"12", "34"}
                      and all(not p.is_symlink() and p.is_dir() for p in folder.iterdir()),
@@ -308,7 +310,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
                              grid=ROOT / "grid_table.py" in files,
                              ampeg=ROOT / "desktop-ampeg" in files,
                              input_classics=any(ROOT / ("desktop-input-" + k) in files for k in PHYSICAL_CLASSICS),
-                             neve88={key for key in NEVE88 if ROOT / ("desktop-" + key) in files})
+                             neve88=ROOT / "neve_table.py" in files)
             if stage is None:
                 trusted(dest)
     except BaseException:
@@ -395,13 +397,11 @@ def installed_files(uid):
             if key in INPUT_FX:
                 continue
             expected[ROOT].update(CLASSIC_HOST, (folder.name, "desktop-" + key))
-            grid = key in grid_titles()
-            if key in NEVE88 or key in PAIRED or grid:
+            table = control_table(key)
+            if key in PAIRED or table:
                 need("desktop-live-4" in expected[ROOT], f"missing {key} four-lane installation")
-            if grid:
-                expected[ROOT].add("grid_table.py")
-            if key in NEVE88:
-                expected[ROOT].add("neve_table.py")
+            if table:
+                expected[ROOT].add(table)
             if key in PAIRED:
                 expected[ROOT].add(PAIRED[key].adapter)
                 expected[folder] = {"12", "34"}

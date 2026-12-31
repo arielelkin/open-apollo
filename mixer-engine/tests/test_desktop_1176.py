@@ -143,7 +143,10 @@ def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False, pair=None):
                 rig.ops = 268
             return result
         rig.driver.service.side_effect = staged_service
-    # A legacy-only license must not satisfy another family.
+    # A mono Legacy grant must not satisfy another title. For the paired
+    # Legacy itself, start with that same board entitlement absent.
+    if profile.render_id == 2054:
+        rig.words[profile.render_id - d.plugin_license.BOARD_BASE] = 0
     assert not d.Host(42, bundle, **options).start()
     rig.driver.create.assert_not_called()
     rig.words[profile.render_id - d.plugin_license.BOARD_BASE] = 0x81000000
@@ -155,7 +158,9 @@ def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False, pair=None):
     assert host.uploads == len(bundle.modules)
     if pair is not None:
         modules, rows, scratch = host.pool_request(bundle.modules)
-        assert len(modules) == {"eqpst": 7, "la2ast": 3, "1176sest": 7, "revast": 11, "aest": 11}.get(key, 10)
+        counts = {"eqpst": 7, "la2ast": 3, "1176sest": 7, "revast": 11, "aest": 11,
+                  "lnst": 3, "inflatorst": 1, "envolutionst": 1, "neve88legst": 8}
+        assert len(modules) == counts.get(key, 10)
         assert len(rows) == host.fills and len(scratch) == 3
         assert rig.driver.create.call_args.kwargs["input_pair"] == [24 + 2 * pair, 25 + 2 * pair]
     rig.ops = live_ops if streaming else 8

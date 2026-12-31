@@ -81,12 +81,12 @@ int main(int argc, char** argv) {
     const VST3::UID effect(0x7DF193AA, 0xD8694D4B, 0x80DFBC46, 0x27175500 | classCode);
     const VST3::UID controllerClass(0xAB3D4CAE, 0x6E834738, 0xB71C04A0, 0xB0F42200 | classCode);
     constexpr bool eqpst = std::string_view(OA_KEY) == "eqpst";
-    constexpr bool compressor = classCode >= 42 && classCode <= 48;
-    constexpr bool paired = eqpst || compressor;
+    constexpr bool dynamics = classCode >= 42 && classCode <= 51;
+    constexpr bool paired = eqpst || dynamics || classCode == 52;
     constexpr bool stereo = paired || std::string_view(OA_KEY) == "bx20st";
     static_assert(compiledTitle.stereoInsert() == paired);
     static_assert(compiledTitle.stereo == stereo);
-    constexpr bool legacy = std::string_view(OA_KEY) == "neve88legacy";
+    constexpr bool legacy = std::string_view(OA_KEY) == "neve88legacy" || classCode == 52;
     constexpr bool neve = std::string_view(OA_KEY) == "neve88";
     {
         const auto info = factory.classInfos();
@@ -104,7 +104,8 @@ int main(int argc, char** argv) {
             check(initialPositions == Positions{5000, 9500, 0, 0, 0, 1, 5000, 5000, 5000, 0});
         }
         if (stereo || std::string_view(OA_KEY) == "eqp" || legacy || neve) {
-            check(found->name() == (legacy ? "Open Apollo Neve 88RS Legacy" :
+            check(found->name() == (classCode == 52 ? "Open Apollo Neve 88RS Legacy Stereo" :
+                                    legacy ? "Open Apollo Neve 88RS Legacy" :
                                     neve ? "Open Apollo Neve 88RS" :
                                     classCode == 42 ? "Open Apollo Teletronix LA-2A Gray Stereo" :
                                     classCode == 43 ? "Open Apollo Teletronix LA-2A Silver Stereo" :
@@ -113,10 +114,13 @@ int main(int argc, char** argv) {
                                     classCode == 46 ? "Open Apollo 1176SE Legacy Stereo" :
                                     classCode == 47 ? "Open Apollo 1176 Rev A Stereo" :
                                     classCode == 48 ? "Open Apollo 1176AE Stereo" :
+                                    classCode == 49 ? "Open Apollo 1176LN Legacy Stereo" :
+                                    classCode == 50 ? "Open Apollo Oxford Inflator Stereo" :
+                                    classCode == 51 ? "Open Apollo Oxford Envolution Stereo" :
                                     eqpst ? "Open Apollo Pultec EQP-1A Legacy Stereo" :
                                     stereo ? "Open Apollo AKG BX 20 Stereo" : "Open Apollo Pultec EQP-1A Legacy"));
-            check(found->subCategoriesString() == (compressor ? "Fx|Dynamics|Stereo" :
-                                                    eqpst ? "Fx|EQ|Stereo" : stereo ? "Fx|Reverb|Stereo" : "Fx|EQ|Mono"));
+            check(found->subCategoriesString() == (dynamics ? "Fx|Dynamics|Stereo" :
+                                                    paired ? "Fx|EQ|Stereo" : stereo ? "Fx|Reverb|Stereo" : "Fx|EQ|Mono"));
         }
     }
     auto component = factory.createInstance<IComponent>(effect);

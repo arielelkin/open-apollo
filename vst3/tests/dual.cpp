@@ -97,11 +97,12 @@ struct Track {
     void controls() {
         if (edits < 0 || paused)
             return;
-        uint32_t req[9]{};
+        uint32_t req[4 + Positions{}.size()]{};
         auto n = recv(edits, req, sizeof(req), MSG_DONTWAIT | MSG_TRUNC);
         if (n < 0 && errno == EAGAIN)
             return;
-        check(n == (code ? 36 : 32) && (!code || req[0] == code));
+        const auto words = 3 + bool(code) + spec.wireCount();
+        check(n == ssize_t(words * sizeof(uint32_t)) && (!code || req[0] == code));
         auto* ticket = req + bool(code);
         check(ticket[0] == sequence && ticket[1] == run && ticket[2]);
         check(ticket[3] == knob || (previous && ticket[3] == previous));
@@ -111,8 +112,12 @@ struct Track {
             check(ticket[4] == 8192 && ticket[5] == (code == 44 ? 16384u : 1u));
             check(ticket[6] == (code <= 43 ? 16384u : 0u) && !ticket[7]);
         }
-        if (code >= 46 && code <= 48 && ticket[3] == 8192)
+        if (code >= 46 && code <= 49 && ticket[3] == 8192)
             check(ticket[4] == 16384 && ticket[5] == 8192 && ticket[6] == 8192 && ticket[7] == 3);
+        if (spec.stereoInsert() && spec.wireCount() > 5 && ticket[3] == 4096) {
+            for (unsigned i = 1; i < spec.wireCount(); ++i)
+                check(ticket[3 + i] == (spec.preset[i] ? 0u : spec.limits[i]));
+        }
         previous = ticket[3];
         uint32_t ack[]{ticket[0], ticket[1], ticket[2], 1, sequence * 100};
         check(send(edits, ack, sizeof(ack), MSG_NOSIGNAL) == sizeof(ack));
@@ -755,13 +760,16 @@ int main(int argc, char** argv) {
             activate(master);
             // A 4096 FET input maps to the exact factory value on two
             // Collection variants. Send a distinct representable edit.
-            const bool fet = pairCode >= 46 && pairCode <= 48;
+            const bool fet = pairCode >= 46 && pairCode <= 49;
             master.plugin.setKnob(0, master.knob = fet ? 8192 : 4096);
             if (fet) {
                 master.plugin.setKnob(1, 16384);
                 master.plugin.setKnob(2, 8192);
                 master.plugin.setKnob(3, 8192);
                 master.plugin.setKnob(4, 3);
+            } else if (master.spec.wireCount() > 5) {
+                for (unsigned i = 1; i < master.spec.wireCount(); ++i)
+                    master.plugin.setKnob(i, master.spec.preset[i] ? 0 : master.spec.limits[i]);
             } else if (pairCode != 12) {
                 master.plugin.setKnob(1, 8192);
                 master.plugin.setKnob(2, pairCode == 44 ? 16384 : 1);
