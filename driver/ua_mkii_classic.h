@@ -44,14 +44,120 @@ static bool ua_classic_recipe(const struct ua_mkii_classic *p,
 	return p->id == req->render_id && !strcmp(hex, p->pin);
 }
 
-/* Each pin covers the complete ordered CREATE, including module order,
- * shared Mic strip, delay, every link and initial tap. Reproduce from
- * checked single-title inputs with desktop_chain.compose and recipe_pin
- * in tests/test_mkii_classic.py. No caller-supplied row offsets. */
+/* Each pair pins the entire single-title Mic CREATE in REC and MON order.
+ * Serial CREATEs must decompose into these exact same singletons. */
+static const struct ua_mkii_classic ua_mkii_inputs[] = {
+	{ .id = 2054, .input = true, .record = true,
+	  .pin = "e2cd0c51ece8644cb1db6c22d8c72cb1d19539bff6ed74cf16fbbae0bdf06b56", .first_sequence = 17 },
+	{ .id = 2054, .input = true,
+	  .pin = "670c28d0f4525a679a6bf14e51f7d91ed0e41b1c2d7246e41bfccbd3d50bf990", .first_sequence = 17 },
+	{ .id = 2080, .first_sequence = 130, .input = true, .record = true,
+	  .pin = "15b3f68f04c6b35fc3f412bff0f4ad9724b26d6a710e04369262baf594ddd1bf" },
+	{ .id = 2080, .first_sequence = 130, .input = true,
+	  .pin = "a7b253c891f01e10a809eebbb0ca68ac11e918d4c14b06b26bde179492c7b986" },
+	{ .id = 2190, .first_sequence = 64, .input = true, .record = true,
+	  .pin = "7a10adc1206c467094cb592d3c89514ac168a1d18e8c085c27f7706bedd772c5" },
+	{ .id = 2190, .first_sequence = 64, .input = true,
+	  .pin = "713c84da7eded3156a87b19254189d214df1f72fe38cdcf011e58127b4223eb0" },
+	{ .id = 2130, .first_sequence = 1, .input = true, .record = true,
+	  .pin = "03f0ffa1f3028c778314a7da5b25131b3afe89d9d0284cccd6a8227a0c986626", .peak_tag = 0x5f3d6db0 },
+	{ .id = 2130, .first_sequence = 1, .input = true,
+	  .pin = "085386b88cf5a80e1bf5768323051dc855973fb9575a296e7c5b28f59c506e9b", .peak_tag = 0x5f3d6db0 },
+	{ .id = 2153, .first_sequence = 1, .input = true, .record = true,
+	  .pin = "224209fd15c1993d3252539c00f9aacf2a7ba9909571c731719a523113391a9f" },
+	{ .id = 2153, .first_sequence = 1, .input = true,
+	  .pin = "5f87f264d844ff092ddc7cd2f02d9a5fabc84b2f6d6188380040f232fc20394e" },
+	{ .id = 2067, .first_sequence = 14, .input = true, .record = true,
+	  .pin = "960195102f47800c6b6d5425576263279606647946076f83a253c924f78925d3" },
+	{ .id = 2067, .first_sequence = 14, .input = true,
+	  .pin = "a86e39e8454c48e07c94cf2ee6aea24141a9ba4647eb10308f43ac06dcc7ab10" },
+	{ .id = 2130, .first_sequence = 1, .input = true, .record = true,
+	  .pin = "ad15623ffe1efaef96892ce3f6360d37020f8fe419537f7c171406d5171363db", .peak_tag = 0x5f935550 },
+	{ .id = 2130, .first_sequence = 1, .input = true,
+	  .pin = "129829016828bd507956b5d9d45b2d6b4c196b9be31a0032d0ee4d86b19ad307", .peak_tag = 0x5f935550 },
+	{ .id = 2130, .first_sequence = 1, .input = true, .record = true,
+	  .pin = "86f52cb7f088e5f46bd51c8ede7fedd7ebe4aef538db7a103597f1a00938faf9", .peak_tag = 0x63a46f37, .la2 = true },
+	{ .id = 2130, .first_sequence = 1, .input = true,
+	  .pin = "09059a380d21f63088c11ce244757f2392c2bcf3ba627d0fbcad1c30f159b97f", .peak_tag = 0x63a46f37, .la2 = true },
+	{ .id = 2075, .first_sequence = 8, .input = true, .record = true,
+	  .pin = "046fe0fabec90f1a131f469ed60af24f7aa0c52a4aaf9f4fb2133eb3ff443816" },
+	{ .id = 2075, .first_sequence = 8, .input = true,
+	  .pin = "f7e0dfd9eb8ce5372d4658f588aa20f1e8ad0ea64398d533fa94e06ae68b962c" },
+	{ .id = 2070, .first_sequence = 14, .input = true, .record = true,
+	  .pin = "baaed40c73494ec8192de7112788d74df5dd789342ead4b5db2823ea123ba8c1" },
+	{ .id = 2070, .first_sequence = 14, .input = true,
+	  .pin = "a5233dc741ae04e3390fbd23236f5c82d6e59b2357284d4ca6ff40b80002eb96" },
+	{ .id = 2120, .first_sequence = 12, .input = true, .record = true,
+	  .pin = "8f2320b3a170bb63762f4af77734a0cc98bbb6f76225713f84cdb97cef94687f" },
+	{ .id = 2120, .first_sequence = 12, .input = true,
+	  .pin = "3fc27feaa5b8fdea6b0350cb7bf84ac1f50ab22723545d83642212965424ccc6" },
+	{ .id = 2120, .first_sequence = 12, .input = true, .record = true,
+	  .pin = "af09e6398c4d2bda3f684568d17a1881346d85b0e7850bf5f77eff89a9fe5786" },
+	{ .id = 2120, .first_sequence = 12, .input = true,
+	  .pin = "e2842a0d2717e981e2c9a3a1c1021fb1ddceb7232e36699d54ea308c81d2a652" },
+	{ .id = 2077, .first_sequence = 24, .input = true, .record = true,
+	  .pin = "8a1ffe1cc77de65d08383663a728f63b6e0b308fa2a1e3c7cc76f3c62aa668f4" },
+	{ .id = 2077, .first_sequence = 24, .input = true,
+	  .pin = "b9e0313b75acba735c13543fc1f39d47af750c36af49203f794a3f08ab16e64d" },
+	{ .id = 2076, .first_sequence = 42, .input = true, .record = true,
+	  .pin = "1415c203820c3a5e26b2ff1d6672d4661170b38e33b3f9ec4ad2e29409e0b8a8" },
+	{ .id = 2076, .first_sequence = 42, .input = true,
+	  .pin = "968192b29171861c821f3b0a65f6cdde5123c34634c369dafa56905caa896965" },
+	{ .id = 2122, .first_sequence = 68, .input = true, .record = true,
+	  .pin = "fffc75bafaeaa4f77463e0ec549425fc3acd6dcf0bf43df008b014b1466bd0e9" },
+	{ .id = 2122, .first_sequence = 68, .input = true,
+	  .pin = "f42d197e0d2d7b4faf7bd34d8a9b917dfc225d14bdb9c516b2c79093d1ded24c" },
+};
+
+/* Counts and module identities from the same checked transcripts. A label
+ * represents a distinct module hash in first-use order across this table.
+ * It selects a position in the deduplicated chain, never a module by itself.
+ * The reconstructed recipe pin always checks all 32 bytes of every hash. */
+struct ua_mkii_member {
+	u16 words, scratch1, scratch2;
+	u8 rows, latency, labels[14];
+};
+
+static const struct ua_mkii_member ua_mkii_members[] = {
+	{ 217, 448, 192, 6, 0, { 1, 2, 3 } }, /* 1176 */
+	{ 253, 528, 384, 3, 0, { 4, 5, 6, 7, 2, 8, 9, 10 } }, /* neve88legacy */
+	{ 639, 2048, 512, 28, 55, { 11, 6, 12, 13, 14, 2, 15, 5, 16, 7, 8, 17, 18, 19 } }, /* neve88 */
+	{ 448, 1130, 192, 8, 56, { 20, 6, 12, 13, 14, 2, 21, 22, 19, 23 } }, /* gray */
+	{ 523, 448, 192, 10, 0, { 24 } }, /* maag */
+	{ 114, 1096, 192, 9, 31, { 25, 26, 27, 12, 28, 2, 14 } }, /* eqp */
+	{ 448, 1130, 192, 8, 56, { 20, 6, 12, 13, 14, 2, 21, 22, 19, 29 } }, /* silver */
+	{ 448, 1130, 192, 8, 56, { 20, 6, 12, 13, 14, 2, 21, 22, 19, 30 } }, /* la2 */
+	{ 258, 448, 192, 5, 0, { 31, 32, 2 } }, /* la2a */
+	{ 114, 448, 192, 4, 0, { 33, 34, 35, 8, 36, 2, 37 } }, /* 1176se */
+	{ 448, 960, 192, 8, 55, { 38, 12, 13, 6, 5, 2, 34, 14, 19, 39, 40 } }, /* reva */
+	{ 448, 960, 192, 8, 55, { 38, 12, 13, 6, 5, 2, 34, 14, 19, 39, 41 } }, /* ae */
+	{ 136, 1096, 192, 9, 31, { 42, 43, 27, 12, 28, 2, 14 } }, /* helios */
+	{ 168, 1096, 192, 9, 31, { 44, 45, 27, 12, 28, 2, 14 } }, /* pultecpro */
+	{ 546, 448, 320, 16, 55, { 46, 6, 12, 13, 2, 21, 15, 16, 47, 19 } }, /* ua610b */
+};
+
+static const struct ua_mkii_member *ua_mkii_member(u32 id)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ua_mkii_members); i++)
+		if (ua_mkii_inputs[2 * i].id == id)
+			return &ua_mkii_members[i];
+	return NULL;
+}
+
 struct ua_mkii_chain {
 	unsigned int count;
 	struct ua_mkii_classic effect[4];
 	u32 sequence[4];
+};
+
+/* Disposable, kernel-only workspace. Never modify the submitted recipe. */
+#define UA_MIC_MODULES 5
+struct ua_mkii_single {
+	struct ua_memspec_row rows[38];
+	u32 cmd[83 + 639];
+	u8 sha[UA_MIC_MODULES + 14][32];
 };
 
 static bool ua_mkii_input_chain(struct ua_mkii_chain *chain,
@@ -59,119 +165,129 @@ static bool ua_mkii_input_chain(struct ua_mkii_chain *chain,
 				const struct ua_memspec_row *rows, const u32 *cmd,
 				const u32 *ids, unsigned int count)
 {
-	static const struct {
-		u32 ids[4];
-		const char *rec, *mon;
-	} pins[] = {
-		{ { 2054, 2054 },
-		  "759f655c66b73045b3aefac26ecdd8d9a1ae886dda5ee6e0d12b05eb69f50f65",
-		  "5444f90b2d7b274f1be52725f9353ccb79443a482eab93697769371744ce428b" },
-		{ { 2054, 2080 },
-		  "3dcf859c83bd52705415860e91b4a87b097e67a297290def814d3366c61de28d",
-		  "7d365a779fb35c68537816585f0769091871b20def665d8d6de5aef7aab5649b" },
-		{ { 2054, 2190 },
-		  "b440bd8cee7d1f4844520c2a451ac55814df6d53e17d488c2dc42b783aa10284",
-		  "8e1ca497cfc4c53335e719d479e5f6cd56a78be8a52ea8dce2e0e8ad22a9eac0" },
-		{ { 2080, 2054 },
-		  "99a4b1b9e7e329628637fd13e93fde9288f92b1e246652ccfe733112666bd5fc",
-		  "d523a8ce3fe8e3e90a7b1b3f738b22f097a415a236a5e7f8d74752e278f0f9f6" },
-		{ { 2080, 2080 },
-		  "2594d4b344930ac834fea664b1570bcd155d50e27870dc0efb414c1f73ef3013",
-		  "2fe87caf1397958dc9d17951d0f26d6bc3450a16e249647079bee4251963672f" },
-		{ { 2080, 2190 },
-		  "9766d09444efd3c32d02a6cbb5ab6517c3bcdda349b9057d0f3268d776ad4fa8",
-		  "0df2c69d765b41b8b06cb79463b05cf459a0d7efb3f82bcb94020d2c1c3708e0" },
-		{ { 2190, 2054 },
-		  "3a7d97a6c9b7eb42dee0d4e1f0e8c86eac858f995877c82aef8b1e92657868ee",
-		  "3a388fc361a3cfb7dd7ab3c1f9d2e96c8ef5f0b32f30c629ce45b99cfce96aaa" },
-		{ { 2190, 2080 },
-		  "d2ae103410fb8d6c5d51547c041ab687917ee4fbce3ded8cf58e6511f9e3c1ce",
-		  "31a552d4b30e4615014df1fc803ad4028b24ecafe8a20560d14286e7d8ee0df4" },
-		{ { 2054, 2054, 2054 },
-		  "a436923bfce8f9e0a4bbc83f5fe17445c135e36ea032e8cfc5000f41d87f4392",
-		  "4ce0abd6428f53daca4df77204ab4c3b9a7f6224eea6a78e2286f368b05e081d" },
-		{ { 2054, 2054, 2080 },
-		  "3ffb1bcaedd9c106bd3269faec9fb782df54b578d005dbbd4a750d867d68dedd",
-		  "6799ff939aa7d804cedc0673a609e1937737eb7bb0ac5eb3011447de25ccf635" },
-		{ { 2054, 2080, 2054 },
-		  "4de324328d98f164f6f6f77227cadf56f71d0175f64645abe4259b24280a150b",
-		  "fb8150bf59f5b7bdbde2bc054197f1c3cd49532c518b27671cc534923e66dae3" },
-		{ { 2054, 2080, 2080 },
-		  "17ed3ad7381278e050c7770486df6f925e52c66164217e9b985913c4a3630618",
-		  "61abae2c7cb66b1d0ddba23a41cc42425bd960b4eb6d145390f6cf09254acc9a" },
-		{ { 2080, 2054, 2054 },
-		  "c05c2d2f8bb700d895a3d37a3331bd1cb7ffc60ab382782989d26818e6c8033b",
-		  "4933ea7f6714133f2d91072ea07e53d4e0ba6875ebfcee4f6b4d3f0cde7165f2" },
-		{ { 2080, 2054, 2080 },
-		  "78f0a204b72c60a4a41f979d265ea85a55fe448f245a07352ab4cf378654a44c",
-		  "aca743bf788fdd51a3b80ffd1d94f8e2c7e1faeca7fb9c17a8fafc76d42ba02d" },
-		{ { 2080, 2080, 2054 },
-		  "1b8539392aa1777997f3013f15189f0aac6cb5e29fe5b113cf53fda0561ea0f0",
-		  "d6c7a605236ad469be6d6aa3e514572f3a1ae0f23d0d669d40f6f4749bb29e95" },
-		{ { 2080, 2080, 2080 },
-		  "4dd97f983e8ccc64a345b9dbcfb943ae19b151b0d31b7eab346036380988e2e5",
-		  "4e49fcd6697be2286ae731811d3f24503a8d27424cafe88a5bdf628c106da098" },
-		{ { 2054, 2054, 2054, 2054 },
-		  "3cbb59b313681d0ac0dddf38c718f61bbaaf5b7757ad8cf9546af82f226a99e1",
-		  "50ab52c89c2582a80557bbf89f937dc0e0f84d67a721bb77cd9f13c80ccbca9a" },
-		{ { 2054, 2054, 2054, 2080 },
-		  "3ae12066bbed60970fd6007967fa4e8d178ab721f1dbde6d561d5c81aa0795ff",
-		  "c2ea2a24e795091f1c3ec26e808bcef4622f3c704fed7db4c2410ac9481418c3" },
-		{ { 2054, 2054, 2080, 2054 },
-		  "ad61c2576981cfa3554817c3e83a65f8bad265001faead572b0d84b0b25c4efc",
-		  "ed3a5cf7476977fd1d164b6ae2a0377a8dcb775f4a8e34f476a05b59c3407b36" },
-		{ { 2054, 2080, 2054, 2054 },
-		  "71cc114bfcc603b363a742df2d91d68a189d6b28b1576689fdd0650fe2231634",
-		  "948d190eb417eb77a6bdc2f4e57b0557384cdb6b332b3804f7cd3270ab7a1c77" },
-		{ { 2080, 2054, 2054, 2054 },
-		  "6a0ca41fad224c3e6dd214dc1559221f4d99d174736935ecac89681336d28336",
-		  "7707bd53f6e004e90000a10e33d93d728f06be9e7e78ef6d4e20e9531b1f6b21" },
-	};
-	unsigned int i, base = 10;
-	struct ua_mkii_classic *p = chain->effect;
+	static const u32 masks[] = { 0, 0xa4, 0x2a4, 0xaa4, 0x2aa4 };
+	struct ua_mkii_single *one;
+	struct ua_plugin_instance single = {};
+	unsigned int i, j, k, base = 10, extra = count - 1, modules = UA_MIC_MODULES;
+	unsigned int words = req->reserved[1], start, scratch1 = 0, scratch2 = 0;
+	u8 index[UA_PLUGIN_RES_MAX] = {};
+	int delay = 200;
+	u32 initial_delay = 0;
+	bool original = true, modern = false;
+	bool record, ok = false;
 
-	if (count < 2 || count > ARRAY_SIZE(chain->effect))
+	if (count < 2 || count > ARRAY_SIZE(chain->effect) || req->n_private < base ||
+	    req->n_resources < modules || words < 83 + extra ||
+	    rows[0].dwords != 10 + 2 * extra || cmd[0] != 0x14000a + extra ||
+	    cmd[2] != masks[count] || cmd[7] != count + 1 ||
+	    memcmp(cmd + 9, ids, count * sizeof(*ids)))
 		return false;
+	record = cmd[words - 1] == 4;
+	start = record ? 79 : 83;
+	one = kzalloc(sizeof(*one), GFP_KERNEL);
+	if (!one)
+		return false;
+	memcpy(one->sha, sha, modules * sizeof(*sha));
+	memcpy(one->rows, rows, base * sizeof(*rows));
+	one->rows[0].dwords = 10;
+	memcpy(one->cmd, cmd, 9 * sizeof(*cmd));
+	one->cmd[0] = 0x14000a;
+	one->cmd[2] = masks[1];
+	one->cmd[7] = 2;
+	memcpy(one->cmd + 10, cmd + 10 + extra, (start - 10) * sizeof(*cmd));
 	for (i = 0; i < count; i++) {
-		if (base >= req->n_private || rows[base].link != 8 + 2 * i)
-			return false;
-		p[i].id = ids[i];
-		p[i].input = true;
-		p[i].base = base;
-		switch (ids[i]) {
-		case 2054:
-			base += 6;
-			chain->sequence[i] = 17;
-			break;
-		case 2080:
-			base += 3;
-			chain->sequence[i] = 130;
-			break;
-		case 2190:
-			base += 28;
-			chain->sequence[i] = 64;
-			break;
-		default:
-			return false;
+		const struct ua_mkii_member *m = ua_mkii_member(ids[i]);
+		const struct ua_mkii_classic *p;
+		u32 shift = (base - 10) << 24;
+		unsigned int n;
+
+		if (!m || 10u + m->rows > ARRAY_SIZE(one->rows) ||
+		    83u + m->words > ARRAY_SIZE(one->cmd) ||
+		    base + m->rows > req->n_private || rows[base].link != 8 + 2 * i ||
+		    start + extra + m->words > words)
+			goto out;
+		if (!i)
+			initial_delay = 200 - m->latency;
+		original &= ids[i] == 2054 || ids[i] == 2080 || ids[i] == 2190;
+		modern |= ids[i] == 2190;
+		delay -= record ? m->latency : 0;
+		scratch1 = max(scratch1, (unsigned int)m->scratch1);
+		scratch2 = max(scratch2, (unsigned int)m->scratch2);
+		memcpy(one->rows + 10, rows + base, m->rows * sizeof(*rows));
+		one->rows[10].link = 8;
+		for (j = 11; j < 10u + m->rows; j++)
+			one->rows[j].link -= shift;
+		single.render_id = one->cmd[9] = ids[i];
+		single.n_private = 10 + m->rows;
+		single.reserved[1] = (record ? 79 : 83) + m->words;
+		single.reserved[4] = m->scratch1 | ((u32)m->scratch2 << 16);
+		/* The only delay fields changed by serial composition are
+		 * the final Mic delay override and final active geometry. */
+		one->cmd[70] = 200 - m->latency;
+		one->cmd[78] = 200 - (record ? m->latency : 0);
+		n = single.reserved[1];
+		memcpy(one->cmd + n - m->words, cmd + start + extra, m->words * sizeof(*cmd));
+		for (j = n - m->words; j < n; ) {
+			unsigned int len = one->cmd[j] & 0xffff;
+
+			if (len < 4 || len > n - j)
+				goto out;
+			one->cmd[j + 1] -= shift;
+			j += len;
 		}
+		if (one->cmd[n - 1] != (record && i == count - 1 ? 4 : 0))
+			goto out;
+		one->cmd[n - 1] = record ? 4 : 0;
+		/* Variants with the same board ID have identical geometry.
+		 * Select the implementation only by its full recipe digest. */
+		for (k = 0; k < ARRAY_SIZE(ua_mkii_members); k++) {
+			unsigned int used = modules;
+			u8 candidate[UA_PLUGIN_RES_MAX];
+
+			p = &ua_mkii_inputs[2 * k + !record];
+			if (p->id != ids[i])
+				continue;
+			memcpy(candidate, index, sizeof(candidate));
+			m = &ua_mkii_members[k];
+			for (j = 0; j < ARRAY_SIZE(m->labels) && m->labels[j]; j++) {
+				u8 *at = &candidate[m->labels[j]];
+
+				if (!*at)
+					*at = used++;
+				if (*at >= req->n_resources)
+					break;
+				memcpy(one->sha[UA_MIC_MODULES + j], sha[*at], sizeof(*sha));
+			}
+			single.n_resources = UA_MIC_MODULES + j;
+			if (used <= req->n_resources &&
+			    ua_classic_recipe(p, &single, one->sha, one->rows, one->cmd)) {
+				modules = used;
+				memcpy(index, candidate, sizeof(index));
+				break;
+			}
+		}
+		if (k == ARRAY_SIZE(ua_mkii_members))
+			goto out;
+		chain->effect[i] = *p;
+		chain->effect[i].base = base;
+		chain->sequence[i] = p->first_sequence;
+		base += m->rows;
+		start += m->words;
 	}
-	if (base != req->n_private || rows[1].link != 6)
-		return false;
+	/* Older 88RS chains always take the 2190 initializer. */
+	if (original && modern)
+		initial_delay = 145;
+	if (base != req->n_private || modules != req->n_resources || start + extra != words ||
+	    req->reserved[4] != (scratch1 | (scratch2 << 16)) || req->reserved[5] ||
+	    delay < 0 || cmd[70 + extra] != initial_delay || cmd[78 + extra] != (u32)delay)
+		goto out;
 	chain->count = count;
-	for (i = 0; i < ARRAY_SIZE(pins); i++) {
-		if ((count < 4 && pins[i].ids[count]) ||
-		    memcmp(ids, pins[i].ids, count * sizeof(*ids)))
-			continue;
-		p->record = true;
-		p->pin = pins[i].rec;
-		if (ua_classic_recipe(p, req, sha, rows, cmd))
-			return true;
-		p->record = false;
-		p->pin = pins[i].mon;
-		return ua_classic_recipe(p, req, sha, rows, cmd);
-	}
-	return false;
+	ok = true;
+out:
+	kfree(one);
+	return ok;
 }
+#undef UA_MIC_MODULES
 
 /* A live CREATE carries no class selector. Different products sharing a
  * board ID must still match one complete, pinned implementation. */
@@ -181,14 +297,6 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 {
 	static const struct ua_mkii_classic ln = {
 		.id = 2054, .pin = "1ddd004850257c1eb4cd10f3b6fbebf14071e462a5016dcc4f5cb7f0f97ad7f5"
-	};
-	/* Same authorized effect, distinct Mic carrier and recording tap.
-	 * The immutable recipe binds the choice. Never use a global REC bit. */
-	static const struct ua_mkii_classic inputs[] = {
-		{ .id = 2054, .input = true, .record = true,
-		  .pin = "e2cd0c51ece8644cb1db6c22d8c72cb1d19539bff6ed74cf16fbbae0bdf06b56", .first_sequence = 17 },
-		{ .id = 2054, .input = true,
-		  .pin = "670c28d0f4525a679a6bf14e51f7d91ed0e41b1c2d7246e41bfccbd3d50bf990", .first_sequence = 17 },
 	};
 	/* Classes 11 and 12 are live only. Both aligned pairs share the
 	 * same recipe per effect. Check SYNCH separately. */
@@ -232,31 +340,23 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 		  .pin = "c9f52549c0459221ac04c5b65db8f4053cfab209c83192dbeb9d45ae056ca603" },
 		{ .id = 2190, .first_sequence = 64,
 		  .pin = "edd147e08a1cf0c44f93ee78fefb0c57ec0fd645b3e11baaabe3fcf39c3fa0f8" },
-		{ .id = 2080, .first_sequence = 130, .input = true, .record = true,
-		  .pin = "15b3f68f04c6b35fc3f412bff0f4ad9724b26d6a710e04369262baf594ddd1bf" },
-		{ .id = 2080, .first_sequence = 130, .input = true,
-		  .pin = "a7b253c891f01e10a809eebbb0ca68ac11e918d4c14b06b26bde179492c7b986" },
-		{ .id = 2190, .first_sequence = 64, .input = true, .record = true,
-		  .pin = "7a10adc1206c467094cb592d3c89514ac168a1d18e8c085c27f7706bedd772c5" },
-		{ .id = 2190, .first_sequence = 64, .input = true,
-		  .pin = "713c84da7eded3156a87b19254189d214df1f72fe38cdcf011e58127b4223eb0" },
 	};
 	const struct ua_mkii_classic *p;
 	unsigned int i;
 
+	if (four_lane && (req->reserved[0] & 0xffff) < 2) {
+		for (i = 0; i < ARRAY_SIZE(ua_mkii_inputs); i++)
+			if (req->render_id == ua_mkii_inputs[i].id &&
+			    ua_classic_recipe(&ua_mkii_inputs[i], req, sha, rows, cmd))
+				return &ua_mkii_inputs[i];
+		return NULL;
+	}
 	for (i = 0; four_lane && i < ARRAY_SIZE(mono); i++)
-		if (req->render_id == mono[i].id && mono[i].input == ((req->reserved[0] & 0xffff) < 2) &&
-		    ua_classic_recipe(&mono[i], req, sha, rows, cmd))
+		if (req->render_id == mono[i].id && ua_classic_recipe(&mono[i], req, sha, rows, cmd))
 			return &mono[i];
 	for (i = 0; i < ARRAY_SIZE(paired); i++)
 		if (req->render_id == paired[i].id && ua_classic_recipe(&paired[i], req, sha, rows, cmd))
 			return &paired[i];
-	if (req->render_id == ln.id && (req->reserved[0] & 0xffff) < 2) {
-		for (i = 0; i < ARRAY_SIZE(inputs); i++)
-			if (ua_classic_recipe(&inputs[i], req, sha, rows, cmd))
-				return &inputs[i];
-		return NULL;
-	}
 	if (req->render_id == ln.id)
 		return ua_classic_recipe(&ln, req, sha, rows, cmd) ? &ln : NULL;
 	for (i = 1; i <= 10; i++) {

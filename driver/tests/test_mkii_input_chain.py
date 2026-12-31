@@ -20,20 +20,38 @@ def test_input_chain(monkeypatch):
             [1, 185, 12, 0], [2, 32, 0x1300006f, 0], [2, 32, 0x13000070, 0]]
     source += ('static struct ua_plugin_private chain_rows[] = {' +
                ','.join('{' + ','.join(map(str, r)) + '}' for r in rows) + '};\n')
-    pins = []
+    # Synthetic singletons use the same Mic envelope, two synthetic strip
+    # modules and a short effect initializer. The actual chain verifier
+    # must recover these pins without trusting the submitted row offsets.
+    profiles = profiles.replace("#define UA_MIC_MODULES 5", "#define UA_MIC_MODULES 2")
+    for title, size in (("1176", 6), ("neve88legacy", 3)):
+        profiles, n = re.subn(r"\{ [^\n]+ \}, /\* " + title + r" \*/",
+                              "{ 6, 512, 288, " + str(size) + ", 0, { 0 } },", profiles)
+        assert n == 1
     for mode, record in (("rec", True), ("mon", False)):
-        words = [0x14000c, 0, 0xaa4, 0x40000000, 1, 1, 0x22, 4, 0x846, 2080, 2054, 2080,
-                 0x140008, 0x01000000, 4, 0x40000000, 1, 1, 0 if record else 4, 256,
-                 0x140004, 0x01000010, 0, 200]
+        strip = [0x140008, 0x01000000, 4, 0x40000000, 1, 1, 0, 256,
+                 *([0x140007, 0x01000022, 0, 0, 0, 0, 0] * 7),
+                 0x140004, 0x01000010, 0, 200,
+                 0x140008, 0x01000001, 16310, 1, 1, 256, 0, 200]
+        if not record:
+            strip.extend([0x140004, 0x01000004, 0, 4])
+        words = [0x14000c, 0, 0xaa4, 0x40000000, 1, 1, 0x22, 4, 0x846, 2080, 2054, 2080, *strip]
         for base in (10, 13, 19):
             words.extend([0x140006, (base << 24) | 1, 2, 1, 1, 4 if record and base == 19 else 0])
-        pins.append(live.classic.recipe_pin(dict(
-            render_id=2080, scratch=[512, 288, 0], private_rows=rows, commands=words,
-            resources=[live.module(64, 0xf00001, 0x02000000, 3), live.module(60, 0xf00002, 1, 2)])))
+        for rid, base, size in ((2080, 10, 3), (2054, 13, 6)):
+            private = [[1, 10, 0xffffffff, 0], *rows[1:10]]
+            for j, (pool, count, link, flags) in enumerate(rows[base:base+size]):
+                private.append([pool, count, 8 if not j else link - ((base - 10) << 24), flags])
+            cmd = [0x14000a, 0, 0xa4, 0x40000000, 1, 1, 0x22, 2, 0x846, rid,
+                   *strip, 0x140006, 0x0a000001, 2, 1, 1, 4 if record else 0]
+            pin = live.classic.recipe_pin(dict(
+                render_id=rid, scratch=[512, 288, 0], private_rows=private, commands=cmd,
+                resources=[live.module(64, 0xf00001, 0x02000000, 3), live.module(60, 0xf00002, 1, 2)]))
+            tag = r' \.record = true,' if record else ''
+            profiles, n = re.subn(rf'(\.id = {rid}, [^\n]*?\.input = true,' + tag
+                                  + r'\s*\.pin = ")[0-9a-f]{64}', rf'\g<1>{pin}', profiles)
+            assert n == 1
         source += live.strips.c_words("chain_" + mode, words).replace("const ", "")
-    profiles, n = re.subn(r'(\{ 2080, 2054, 2080 \},\s*)"[0-9a-f]{64}",\s*"[0-9a-f]{64}"',
-                          rf'\g<1>"{pins[0]}", "{pins[1]}"', profiles)
-    assert n == 1
     monkeypatch.setattr(khost, "body", lambda src: profiles if src == "ua_mkii_classic.h" else body(src))
     source += live.strips.c_words("pair_words", neve.legacy_pair(43, 130)).replace("const ", "")
     live.swap.run(source + r'''
@@ -83,15 +101,21 @@ static void run(bool record)
     uintptr_t ptr=(uintptr_t)words;
     q=lane_stage(0,2080);
     q.reserved[0]=0x00200000|ch;
-    q.reserved[1]=ARRAY_SIZE(chain_rec);
+    q.reserved[1]=record?ARRAY_SIZE(chain_rec):ARRAY_SIZE(chain_mon);
     q.reserved[2]=(u32)ptr;
     q.reserved[3]=(u64)ptr>>32;
     q.n_private=ARRAY_SIZE(chain_rows);
     q.privates=(uintptr_t)chain_rows;
     struct ua_plugin_instance fresh=q;
-    words[29]^=4;
+    unsigned changed[]={72,80,q.reserved[1]-13,q.reserved[1]-7,q.reserved[1]-1};
+    for (unsigned i=0;i<ARRAY_SIZE(changed);i++) {
+        words[changed[i]]^=4;
+        assert(SEND(q)==-EPERM && !host.board_queries);
+        words[changed[i]]^=4;
+    }
+    q.reserved[4]++;
     assert(SEND(q)==-EPERM && !host.board_queries);
-    words[29]^=4;
+    q.reserved[4]--;
     struct ua_plugin_instance denied=q;
     assert(SEND(denied)==-EACCES && !host.n_instances);
     bq_table[2054-0x800]=0x81000000;
@@ -139,6 +163,7 @@ static void run(bool record)
         record=!record;
         u32 old=q.handle;
         q=fresh;
+        q.reserved[1]=record?ARRAY_SIZE(chain_rec):ARRAY_SIZE(chain_mon);
         ptr=(uintptr_t)(record?chain_rec:chain_mon);
         q.reserved[2]=(u32)ptr;
         q.reserved[3]=(u64)ptr>>32;
@@ -162,8 +187,35 @@ static void run(bool record)
     stop_strips();
     finish();
 }
+static void shifted_edits(void)
+{
+    struct ua_mkii_classic p={.id=2153, .input=true};
+    u32 delta = 0;
+    u32 air[]={0x140008, 0x11000019, 0, 0, 0, 0, 0, 0, 0x140004, 0x11000023, 0, 0x3f800000};
+    assert(ua_classic_read(&p,17,25,13,true,true));
+    assert(!ua_classic_read(&p,13,25,13,true,true));
+    assert(ua_mkii_live_write(&p,air,12,true,1,&delta) && !delta);
+    assert(air[1]==0x11000019 && air[9]==0x11000023);
+    air[9]-=4u<<24;
+    assert(!ua_mkii_live_write(&p,air,12,true,1,&delta));
+    assert(air[1]==0x11000019 && air[9]==0x0d000023);
+    p.id=2067;
+    p.base=16;
+    u32 eq[28]={0x140004, 0x17000007, 0, 14, 0x140014, 0x17000008,
+                [24]=0x140004, 0x17000020, 0, 14};
+    assert(ua_mkii_live_write(&p,eq,28,true,14,&delta) && delta==3);
+    assert(!ua_mkii_live_write(&p,eq,28,true,17,&delta));
+    assert(eq[1]==0x17000007 && eq[5]==0x17000008 && eq[25]==0x17000020);
+    p.id=2130;
+    u32 mode[]={0x140004,0x13000007,0,1,0x140005,0x1300001d,0,0x3f800000,0,
+                0x140004,0x13000028,0,1};
+    assert(ua_mkii_live_write(&p,mode,13,true,1,&delta) && delta==3);
+    p.la2=true;
+    assert(!ua_mkii_live_write(&p,mode,13,true,1,&delta));
+}
 int main(void)
 {
+    shifted_edits();
     run(false);
     run(true);
     return 0;

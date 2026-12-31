@@ -788,17 +788,18 @@ static bool ua_mkii_insert_recipe(const struct ua_memspec_row *rows, unsigned in
 {
 	u32 fields[3][20] = {};
 	u32 id = profile ? profile->id : h->mkii_insert_id;
-	bool pultec = h->mkii_virtual && id == 2067;
+	bool pultec = h->mkii_virtual && id == 2067 && !(profile && profile->input);
 	u32 width = profile && profile->stereo ? 2 : 1;
 	u32 power[4] = {}, eq[26] = {};
 	bool input = profile && profile->input;
+	const struct ua_mkii_member *member = input ? ua_mkii_member(id) : NULL;
 	bool record = input ? profile->record : h->mkii_record;
 	unsigned int effect = input ? 10 : ua_mkii_effect_row(h);
 	unsigned int i, len;
 
 	if (nr <= effect || rows[1].link != 6 || rows[effect].link != 8 ||
 	    (input && (!h->mkii_live_inputs || width != 1 ||
-		       nr != (id == 2054 ? 16 : id == 2080 ? 13 : id == 2190 ? 38 : 0))) ||
+		       !member || nr != 10u + member->rows)) ||
 	    (!input && h->mkii_virtual && !ua_mkii_virtual_rows(rows, nr)) ||
 	    (pultec && !ua_mkii_pultec_rows(rows, nr, width == 2)))
 		return false;
@@ -859,8 +860,8 @@ static bool ua_mkii_insert_recipe(const struct ua_memspec_row *rows, unsigned in
 		return false;
 	taps[0] = fields[1][4];
 	taps[1] = fields[2][4];
-	/* The newer 88RS contributes 55 samples on its printed path. */
-	if (input && (fields[1][16] != (id == 2190 && record ? 145 : 200) ||
+	/* Only the printed path consumes the recording delay budget. */
+	if (input && (fields[1][16] != 200u - (record ? member->latency : 0) ||
 		      taps[1] != (record ? 4 : 0)))
 		return false;
 	return taps[0] == (record ? 0 : 4) && taps[1] != 0xffcccccc &&
@@ -1811,11 +1812,32 @@ static bool ua_mkii_pair_observe(struct ua_plugin_inst *in, u32 row, u32 word,
 	return true;
 }
 
+/* The four-lane classics use the exact Virtual validators, including
+ * address-sensitive payload pins. Only adjust the address words of the
+ * checked, kernel-private copy and restore them before publication. */
+static bool ua_mkii_live_write(const struct ua_mkii_classic *p, u32 *cmd,
+			       unsigned int nw, bool live, u32 next, u32 *advance)
+{
+	unsigned int i;
+	u32 delta;
+	bool ok;
+
+	if (!p->input || p->id == 2080 || p->id == 2190)
+		return ua_classic_write(p, cmd, nw, live, next, advance);
+	delta = ((p->base ? (u32)p->base : 10u) - 6) << 24;
+	for (i = 0; i < nw; i += cmd[i] & 0xffff)
+		cmd[i + 1] -= delta;
+	ok = ua_classic_write(p, cmd, nw, live, next, advance);
+	for (i = 0; i < nw; i += cmd[i] & 0xffff)
+		cmd[i + 1] += delta;
+	return ok;
+}
+
 /* A chain SERVICE belongs to exactly one effect. The pinned row ranges
  * select its validator and sequence. No batch may cross an effect boundary.
  * Only dedicated observations can confirm route IDs and record taps. */
 static bool ua_mkii_chain_service(struct ua_plugin_inst *in, unsigned int row,
-				  u32 word, unsigned int nr, const u32 *cmd, unsigned int nw,
+				  u32 word, unsigned int nr, u32 *cmd, unsigned int nw,
 				  u32 **sequence, u32 *advance, u32 *bit, u32 *expected)
 {
 	struct ua_mkii_chain *chain = &in->mkii_chain;
@@ -1869,7 +1891,7 @@ static bool ua_mkii_chain_service(struct ua_plugin_inst *in, unsigned int row,
 			return false;
 	*sequence = &chain->sequence[i];
 	if (p->id != 2054)
-		return ua_classic_write(p, cmd, nw, true, **sequence, advance);
+		return ua_mkii_live_write(p, cmd, nw, true, **sequence, advance);
 	*advance = 3;
 	return ua_mkii_1176_write(cmd, nw, p->base) &&
 	       cmd[161] == **sequence && cmd[177] == **sequence;
@@ -1878,7 +1900,7 @@ static bool ua_mkii_chain_service(struct ua_plugin_inst *in, unsigned int row,
 /* SERVICE uses the CREATE layout, never caller-supplied DSP addresses. */
 static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 				      const struct ua_plugin_instance *req,
-				      const u32 *cmd, u32 *values)
+				      u32 *cmd, u32 *values)
 {
 	struct ua_plugin_host *h = ua->host;
 	struct ua_plugin_inst *in;
@@ -1930,7 +1952,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	classic = h->mkii_live_insert ? in->mkii_profile : h->mkii_classic;
 	if (in->mkii_source)
 		effect = 10;
-	pultec = h->mkii_virtual && (classic ? classic->id : h->mkii_insert_id) == 2067;
+	pultec = !in->mkii_source && h->mkii_virtual && (classic ? classic->id : h->mkii_insert_id) == 2067;
 	/* All live desktop recipes use the same staged readback protocol.
 	 * START does not authorize edits to the carrier or directory. The LN
 	 * has its own live coefficient and meter validator below. */
@@ -1996,7 +2018,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			if (!in->started || (stereo && !ua_mkii_pair_ready(in)) ||
 			    !ua_mkii_effect_write(cmd, nw, effect) ||
 			    (pultec && !classic && !ua_mkii_pultec_write(cmd, nw, in->mkii_sequence)) ||
-			    (!sequence && classic && !ua_classic_write(classic, cmd, nw, live && !initial_mix,
+			    (!sequence && classic && !ua_mkii_live_write(classic, cmd, nw, live && !initial_mix,
 							   raw_output ? in->mkii_raw_output : in->mkii_sequence,
 							   &advance)) ||
 			    (!sequence && live && !classic && !pultec &&
@@ -2632,7 +2654,7 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 			    req.flags != (UA_PLUGIN_CREATE_F_STAGE | UA_PLUGIN_CREATE_F_CHAIN) ||
 			    (ua->host->mkii_virtual ?
 			     (!ua_mkii_virtual_synch(ua->host, req.reserved[0]) &&
-			      !((req.render_id == 2054 || req.render_id == 2080 || req.render_id == 2190) &&
+			      !(ua_mkii_member(req.render_id) &&
 				ua_mkii_input_synch(ua->host, req.reserved[0])) &&
 			      !((req.render_id == 2181 || req.render_id == 2067) &&
 				ua_mkii_stereo_synch(ua->host, req.reserved[0]))) :
