@@ -192,6 +192,47 @@ class PhysicalInserts(LiveOwner):
         self.exchange(5, 3, code=REC)
         self.exchange(3, 1, code=0)
 
+    def test_memory_preflight_preserves_current_chain_and_ignores_only_its_cost(self):
+        from twin_service.profile import pack_input
+
+        self.lease.input_chains = self.lease.input_controls = True
+        self.exchange(1, 1, code=0)
+        self.exchange(2, 1, code=0)
+        self.exchange(4, 2, code=MON)
+        daw, active = self.hosts
+        # A proposed chain can replace a full bank even when old+new do
+        # not fit together. An unrelated DAW insert must still count.
+        slot = self.lease.inputs[0]
+        slot.pool_request = ({}, [(2, 5000, 0, 0)], [0, 0, 0])
+        self.lease.slots[0].pool_request = ({}, [(2, 2000, 0, 0)], [0, 0, 0])
+        current = self.lease.counts()
+        events = self.lease.events.copy()
+        self.owner.live_title = Mock(side_effect=AssertionError("device access during check"))
+        self.owner.title_authorized = Mock(return_value=True)
+        value = pack_input(0, (MON, MON, MON))
+        self.exchange(8, 1, code=value, status=1)  # old generation
+        self.exchange(8, 2, code=SECOND | MON, status=1)  # wrong strip
+        self.assertEqual(len(self.hosts), 2)
+        self.profiles["1176-mon"].request = ({}, [(2, 3000, 0, 0)], [0, 0, 0])
+        self.exchange(8, 2, code=value)
+        self.profiles["1176-mon"].request = ({}, [(2, 7000, 0, 0)], [0, 0, 0])
+        self.exchange(8, 2, code=value, status=3)
+        self.assertIs(slot.host, active)
+        self.assertEqual(self.lease.sequence, 2)
+        self.assertEqual(self.lease.counts(), current)
+        self.assertEqual(self.lease.events, events)
+        self.assertEqual(self.stage.call_count, 2)
+        self.assertEqual(len(self.hosts), 4)
+        for probe in self.hosts[2:]:
+            probe.invalidate.assert_called_once_with()
+            probe.authorize.assert_not_called()
+            probe.start.assert_not_called()
+        for host in (daw, active):
+            host.invalidate.assert_not_called()
+            host.destroy.assert_not_called()
+        self.exchange(5, 2, code=MON)
+        self.exchange(3, 1, code=0)
+
     def test_three_effect_chain_uses_one_handle_and_tracks_repeated_positions(self):
         from twin_service.profile import pack_input, pack_control
 

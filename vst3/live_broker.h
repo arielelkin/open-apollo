@@ -297,6 +297,8 @@ class LiveBroker {
             return valid && (reply.value == 1 || (reply.value >= confirmed &&
                              reply.value <= confirmed + maximum)) ? int(reply.value) : 2;
         }
+        if (!slot && op == inputCheck && valid && reply.value == 3)
+            return 3;
         if (!slot)
             return valid && reply.value <= 1 ? int(reply.value) : 2;
         if (valid && op == activate && slot->phase.load() == LiveSlot::held)
@@ -399,8 +401,13 @@ class LiveBroker {
         auto& strip = inputs[index];
         // Preflight may credit this input's previous generation only.
         // Recheck the live budget on LOAD after any intervening DAW work.
-        if (command.op == inputCheck)
-            return usedCapacity() - strip.count + count > lanes ? 3 : 0;
+        if (command.op == inputCheck) {
+            if (usedCapacity() - strip.count + count > lanes)
+                return 3;
+            // Only the service can inspect the pinned modules. Ask before
+            // releasing a working strip, using its confirmed generation.
+            return strip.generation ? transact({inputCheck, strip.generation, command.value}) : 0;
+        }
         const bool adding = command.op == inputLoad;
         if (adding ? strip.generation != 0 : strip.codes != codes)
             return 1;

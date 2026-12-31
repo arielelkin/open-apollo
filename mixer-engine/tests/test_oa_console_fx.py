@@ -220,9 +220,9 @@ class TestFx(unittest.TestCase):
         cleared = run("clear", "2", "1176-rec", result="updated")["inputs"][1]
         self.assertEqual((cleared["active"], cleared["mode"], cleared["bypassed"]), (None, "mon", False))
         run("mode", "2", "empty", "rec", result="updated")
-        self.assertEqual(self.calls[-5:], [(5, 12, 1 << 16 | 20), (4, 13, 1 << 16 | 14),
-                                           (5, 14, 1 << 16 | 14), (4, 15, 1 << 16 | 13),
-                                           (5, 16, 1 << 16 | 13)])
+        self.assertEqual(self.calls[-6:], [(8, 12, 1 << 16 | 14), (5, 13, 1 << 16 | 20),
+                                           (4, 14, 1 << 16 | 14), (5, 15, 1 << 16 | 14),
+                                           (4, 16, 1 << 16 | 13), (5, 17, 1 << 16 | 13)])
 
         run("clear", "1", "1176-mon")
         run("load", "1", "1176-mon")
@@ -893,7 +893,11 @@ class TestFx(unittest.TestCase):
         self.confirm(8, twin.profile.pack_input(0, (20, 14)), 3)
         declined = json.loads(writer.recv(8192))
         self.assertEqual(declined["result"], "declined")
-        self.assertEqual(declined["inputs"][0]["reason"], "DSP slots full")
+        self.assertEqual(declined["inputs"][0]["reason"], "Insufficient DSP capacity")
+        self.fx.declined[0] = (0, None)
+        single = self.request("replace 1.1 neve88-mon 1176-mon")
+        self.confirm(8, 14, 3)
+        self.assertEqual(json.loads(single.recv(8192))["result"], "declined")
         self.fx.declined[0] = (0, None)
         invalid = self.request("load 1.2 neve88-mon")
         self.assertEqual(json.loads(invalid.recv(8192))["result"], "declined")
@@ -1081,6 +1085,7 @@ class TestFx(unittest.TestCase):
     def test_release_refusal_leaves_live_instance_and_stops(self):
         self.compressor()
         writer = self.request("replace 1 1176-mon neve88-mon")
+        self.confirm(8, 20)
         self.confirm(5, 14, 1)
         reply = json.loads(writer.recv(8192))
         self.assertEqual(reply["result"], "declined")
@@ -1094,6 +1099,7 @@ class TestFx(unittest.TestCase):
     def test_failed_placement_retains_bypassed_settings_without_meter(self):
         self.compressor()
         writer = self.request("replace 1 1176-mon neve88-mon")
+        self.confirm(8, 20)
         self.confirm(5, 14)
         self.confirm(4, 20, 3)
         reply = json.loads(writer.recv(8192))
@@ -1154,6 +1160,8 @@ class TestFx(unittest.TestCase):
                                              ("mode 1 neve88-mon rec", 5, 20, 19)):
             with self.subTest(action=action):
                 writer = self.request(action)
+                if action.startswith("replace"):
+                    self.confirm(8, following)
                 self.confirm(op, value, advance=False)
                 self.panel("controls attempted 1 published 0 verified 0 busy 1 invalid 0", generation=20)
                 self.panel(generation=21)
@@ -1248,8 +1256,9 @@ class TestFx(unittest.TestCase):
     def test_lost_release_receipt_stops_replacement(self):
         self.compressor()
         writer = self.request("replace 1 1176-mon neve88-mon")
-        self.assertEqual(self.fx.packet.unpack(self.peer.recv(16)), (5, 4, 14))
-        self.peer.send(self.fx.packet.pack(0x80000005, 3, 0))
+        self.confirm(8, 20)
+        self.assertEqual(self.fx.packet.unpack(self.peer.recv(16)), (5, 5, 14))
+        self.peer.send(self.fx.packet.pack(0x80000005, 4, 0))
         self.panel()
         self.endpoint.poll(True)
         reply = json.loads(writer.recv(8192))

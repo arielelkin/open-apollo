@@ -269,7 +269,7 @@ class InputFx:
             if op == 6:
                 self.chains[index][slot].issue = (time.monotonic() + 2, "Change declined")
             else:
-                message = "DSP slots full" if result == 3 else "Change declined"
+                message = "Insufficient DSP capacity" if result == 3 else "Change declined"
                 self.declined[index] = (time.monotonic() + 2, message)
             return
         if op == 8:
@@ -603,8 +603,10 @@ class InputFx:
         if after and (before or self.editable) and not self.granted(after):
             return
         # One DSP handle owns the entire ordered signal path. Ask the broker
-        # before tearing down a working multi-effect strip.
-        check = before and after and max(len(before), len(after)) > 1
+        # before replacing the strip. A single new title can also exceed
+        # memory together with peer tracks. Older services lack this check.
+        check = (before and after and self.limit > 1 and
+                 (max(len(before), len(after)) > 1 or before[0].title != after[0].title))
         op = 8 if check else (5 if before else 4)
         self.rebind = Rebind(self.sequence + 1, index, target, "check" if check else ("release" if before else "place"))
         if not before:

@@ -101,6 +101,8 @@ Slot numbers start at 1 in signal order. Omitting `--slot` selects the first eff
 
 `save 1` replaces that input's personal snapshot. Nothing is reactivated on startup. `recall 1` loads it in MON even if it was saved in REC. Use `recall 1 --print` to allow a saved REC chain to print again. `restore 1` finishes the remaining parameter changes of an interrupted recall or edit, using the confirmed state. Check any partial result before recording.
 
+A capacity refusal before replacement leaves the current effects active. If the DSP allocation changes during replacement, you can get a partial result with the previous settings bypassed. Check the returned state before recording.
+
 These are desktop settings. DAW insert order, bypass and parameters are stored by the DAW in its own project.
 
 ## Following both inputs

@@ -529,7 +529,9 @@ int main(int argc, char** argv) {
         input(4, 0x80000000u | 19u | 19u << 7, 0, 1); // too large for CREATE
         input(4, rec, 2, 1);
         input(4, chain, 3, 0);
-        input(8, chain, 0, 0);
+        input(8, grayLnEqp, 3, 3);  // service pool check preserves the live strip
+        input(8, rec, 3, 1);         // profile unavailable
+        input(8, chain, 3, 0);
         input(8, mon2, 0, 3);
         input(4, mon2, 0, 3);
         input(6, 1u << 27 | 17u << 20 | 1u << 29 | 1024, 3, 0x10000400);

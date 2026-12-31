@@ -379,8 +379,12 @@ A stereo DAW insert needs an aligned pair of free lanes. Bypassed
 Console effects use no DSP capacity. A chain must also fit a single
 1,016-word startup, the record tap delay and available DSP memory.
 For example, four 1176LN Legacy inserts fit the startup limit. Two
-modern 88RS inserts on one strip exceed it. Check the actual receipt
-after changing a chain. A preflight does not reserve capacity.
+modern 88RS inserts on one strip exceed it. Before replacing a working
+strip, the broker and service check the proposed chain against the other
+tracks. The service uses the same pinned recipes as LOAD. This check
+reserves no capacity. Another track may acquire resources before LOAD,
+so check the actual receipt after changing a chain. Update the service
+and the desktop helper together.
 
 Each chain uses one driver handle. The service checks every title's
 authorization and confirms the recording taps and directory IDs before

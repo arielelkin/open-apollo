@@ -281,7 +281,7 @@ class InsertLease:
 HOLD_TAIL = frozenset((11, 28, 37))
 FRAME = struct.Struct("=III")
 LOAD, ACTIVATE, RELEASE = 1, 2, 3
-INPUT_LOAD, INPUT_RELEASE, INPUT_SET, INPUT_METER = 4, 5, 6, 7
+INPUT_LOAD, INPUT_RELEASE, INPUT_SET, INPUT_METER, INPUT_CHECK = 4, 5, 6, 7, 8
 CONFIRMED = 0x10000000
 REPLY = 0x80000000
 
@@ -482,13 +482,13 @@ class LiveInsertLease(InsertLease):
         slot.peak_edit_ms = ()
         slot.source = None
 
-    def fits(self, slot, code, additional=()):
+    def fits(self, slot, code, additional=(), *, replacing=False):
         # Each paired effect takes one handle on two aligned strips. Its second
         # channel never gets a separate sequence, control port or receipt.
         if code in PAIRED_CODES and (self.lanes != 4 or slot.index not in (0, 2)):
             return False
         units = 2 if code in PAIRED_CODES else 1 + len(additional)
-        if slot.host is not None or self.peer_occupancy(slot)[1] + units > self.lanes:
+        if (slot.host is not None and not replacing) or self.peer_occupancy(slot)[1] + units > self.lanes:
             return False
         active = self.peers(slot)
         if not slot.physical:
@@ -509,7 +509,7 @@ class LiveInsertLease(InsertLease):
         fet = 2120 in ids or any(c in (6, 7) for c in codes)
         return codes.count(11) == 1 and not (optical and fet)
 
-    def load(self, slot, code, additional=()):
+    def prepare_load(self, slot, code, additional, permitted):
         from desktop_1176 import Host
         from desktop_classics import PROFILES
 
@@ -518,9 +518,9 @@ class LiveInsertLease(InsertLease):
         need(code in keys, "unsupported live insert class")
         key = keys[code]
         titles = (key, *(keys[c] for c in additional))
-        if (self.lanes > 1 and key == "bx20") or not all(self.device.live_title(k) for k in dict.fromkeys(titles)):
+        if (self.lanes > 1 and key == "bx20") or not all(permitted(k) for k in dict.fromkeys(titles)):
             print(f"{slot.label} seq={slot.sequence} key={key} unavailable", file=sys.stderr)
-            return False
+            return None
         # Only local bundle parsing is recoverable here. Device identity,
         # capabilities and board I/O stay outside the refusal handler.
         try:
@@ -545,8 +545,34 @@ class LiveInsertLease(InsertLease):
         except (OSError, ValueError, RuntimeError, KeyError) as error:
             print(f"{slot.label} seq={slot.sequence} key={key} bundle rejected: {error}",
                   file=sys.stderr)
+            return None
+        return host, request, modules, titles
+
+    def memory_fits(self, slot, request):
+        return self.lanes != 4 or pools_fit([request, *(s.pool_request for s in self.peers(slot))])
+
+    def check_replacement(self, slot, seq, codes):
+        # The old strip stays bound. Parse the proposed resources locally,
+        # without touching the board, consuming a generation or reserving RAM.
+        if (not self.input_chains or not self.input_controls or self.lanes != 4
+                or slot.host is None or not slot.host.bound or seq != slot.sequence
+                or not self.fits(slot, codes[0], codes[1:], replacing=True)
+                or any(s.pending() for s in self.peers(slot))):
+            return 1
+        proposal = self.prepare_load(slot, codes[0], codes[1:], self.device.title_authorized)
+        if proposal is None:
+            return 1
+        host, request, _, _ = proposal
+        host.invalidate()
+        return 0 if self.memory_fits(slot, request) else 3
+
+    def load(self, slot, code, additional=()):
+        proposal = self.prepare_load(slot, code, additional, self.device.live_title)
+        if proposal is None:
             return False
-        if self.lanes == 4 and not pools_fit([request, *(s.pool_request for s in self.peers(slot))]):
+        host, request, modules, titles = proposal
+        key = titles[0]
+        if not self.memory_fits(slot, request):
             host.invalidate()
             print(f"{slot.label} seq={slot.sequence} key={key} exceeds DSP memory", file=sys.stderr)
             return False
@@ -726,12 +752,15 @@ class LiveInsertLease(InsertLease):
                 result = self.input_control(op, seq, code)
                 self.reply(op, seq, result)
                 return
-            if op in (INPUT_LOAD, INPUT_RELEASE):
+            if op in (INPUT_LOAD, INPUT_RELEASE, INPUT_CHECK):
                 try:
                     index, codes = unpack_input(code)
                 except ValueError as error:
                     raise RuntimeError("unsupported physical placement") from error
                 slot = self.inputs[index]
+                if op == INPUT_CHECK:
+                    self.reply(op, seq, self.check_replacement(slot, seq, codes))
+                    return
                 ok = self.transition(slot, op, seq, codes[0], codes[1:])
             else:
                 index, code = divmod(code, 1 << 16)

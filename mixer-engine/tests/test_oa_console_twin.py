@@ -862,7 +862,7 @@ elapsed_hrtimer_play {self.generation}
             self.assertEqual(peer.recv(16, socket.MSG_DONTWAIT), struct.pack("=III", 4, 1, 13))
             peer.send(struct.pack("=III", 0x80000004, 1, 3))
             fx.poll()
-            self.assertEqual(fx.slot(0, True)["reason"], "DSP slots full")
+            self.assertEqual(fx.slot(0, True)["reason"], "Insufficient DSP capacity")
             self.assertIsNone(fx.slot(0, True)["active"])
             self.assertIsNone(fx.slot(1, True)["reason"])
             self.assertGreaterEqual(fx.peer.fileno(), 0)
