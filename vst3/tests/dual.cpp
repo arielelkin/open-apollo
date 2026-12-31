@@ -516,7 +516,12 @@ int main(int argc, char** argv) {
         input(8, 0x80000000u | 66u | (68u << 7), 0, 1); // Gray and Maag exceed CREATE
         input(8, 0x80000000u | 66u | (69u << 7), 0, 1); // different tap modes
         input(8, 0x80000000u | 88u | (70u << 7), 0, 0);
-        input(8, 89u, 0, 1);
+        for (unsigned code = 89; code <= 102; ++code)
+            input(8, code, 0, 0);
+        input(8, 103u, 0, 1);
+        input(8, 0x80000000u | 95u | (89u << 7), 0, 1); // bx_subsynth fits only by itself
+        input(8, 0x80000000u | 101u | (101u << 7) | (101u << 14) | (93u << 21), 0, 1); // 209 samples
+        input(8, 0x80000000u | 102u | (102u << 7) | (102u << 14) | (94u << 21), 0, 3); // MON fits, lane busy
         input(8, chain, 0, 0);
         input(8, chain | rec << 21, 0, 3);
         input(4, chain | 0x20000000u, 0, 1);

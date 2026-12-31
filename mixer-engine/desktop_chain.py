@@ -105,13 +105,12 @@ def compose(calls, *, record):
         raise ValueError("invalid physical chain")
     recipes = [steps[0][1] for steps in calls]
     ids = [r["render_id"] for r in recipes]
-    if any(ident not in desktop_classics.INPUT_LATENCY for ident in ids):
-        raise ValueError("unsupported physical title")
+    latency = sum(desktop_classics.input_latency(r) for r in recipes)
     # Preserve the original 88RS chains byte for byte. Otherwise use the
     # first provider's own Mic initializer as native_chain_composer does.
     source = ids.index(2190) if 2190 in ids and set(ids) <= {2054, 2080, 2190} else 0
     carrier = recipes[source]
-    delay = 200 - (sum(desktop_classics.INPUT_LATENCY[i] for i in ids) if record else 0)
+    delay = 200 - (latency if record else 0)
     if delay < 0:
         raise ValueError("physical chain exceeds record delay")
     length = 1 + len(ids)

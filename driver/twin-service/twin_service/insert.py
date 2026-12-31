@@ -61,7 +61,9 @@ def clear_resources():
             if (ROOT / "desktop-live-chains").is_file():
                 from itertools import combinations
                 for group in (g for n in range(2, 5) for g in combinations(physical, n)):
-                    if not valid_chain(tuple(INPUT_FX[key + "-rec"] for key in group)):
+                    # MON uses four more words. Only REC consumes recording delay.
+                    if not any(valid_chain(tuple(INPUT_FX[key + mode] for key in group))
+                               for mode in ("-rec", "-mon")):
                         continue
                     union = {pin for key in group for pin in physical[key]}
                     if names == {pin + ".bill" for pin in union}:

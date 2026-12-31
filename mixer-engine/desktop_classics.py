@@ -152,7 +152,19 @@ def write_count(commands):
 INPUT_LATENCY = {
     2054: 0, 2080: 0, 2190: 55, 2130: 56, 2153: 0, 2067: 31,
     2075: 0, 2070: 0, 2120: 55, 2077: 31, 2076: 31, 2122: 55,
+    2121: 0, 2204: 22, 2169: 44, 2226: 0, 2222: 55,
 }
+
+
+def input_latency(recipe):
+    """Moog SE and Moog share 2091 but their pinned singletons differ in size."""
+    ident = recipe["render_id"]
+    try:
+        if ident == 2091:
+            return {17: 0, 21: 55}[len(recipe["private_rows"])]
+        return INPUT_LATENCY[ident]
+    except KeyError:
+        raise ValueError("unsupported physical title") from None
 
 
 def _effect_blocks(words, base):
@@ -189,7 +201,8 @@ def check_input(key, startup, physical):
         raise ValueError("input initializer differs")
     tap = moved[-1][-1]
     split = physical.index(["start"])
-    delay = 200 - (INPUT_LATENCY[recipe["render_id"]] if tap else 0)
+    latency = input_latency(recipe)
+    delay = 200 - (latency if tap else 0)
     if ["read", 1, 16, [delay]] not in physical[1:split]:
         raise ValueError("unexpected input delay")
     for segment in (physical[1:split], physical[split+1:]):

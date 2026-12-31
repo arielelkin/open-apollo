@@ -57,13 +57,24 @@ INPUT_FX = MappingProxyType({
     "helios-rec": 83, "helios-mon": 84,
     "pultecpro-rec": 85, "pultecpro-mon": 86,
     "ua610b-rec": 87, "ua610b-mon": 88,
+    "inflator-rec": 89, "inflator-mon": 90,
+    "envolution-rec": 91, "envolution-mon": 92,
+    "raw-rec": 93, "raw-mon": 94,
+    "subsynth-rec": 95, "subsynth-mon": 96,
+    "moogxl-rec": 97, "moogxl-mon": 98,
+    "moogse-rec": 99, "moogse-mon": 100,
+    "moog-rec": 101, "moog-mon": 102,
 })
 INPUT_FX_CODES = MappingProxyType({code: key for key, code in INPUT_FX.items()})
 PHYSICAL_CLASSICS = frozenset(key.split("-")[0] for key, code in INPUT_FX.items() if code >= 65)
-_INPUT_WORDS = {
-    "1176": 217, "neve88legacy": 253, "neve88": 639,
-    "gray": 448, "maag": 523, "eqp": 114, "silver": 448, "la2": 448, "la2a": 258,
-    "1176se": 114, "reva": 448, "ae": 448, "helios": 136, "pultecpro": 168, "ua610b": 546,
+# Effect words in CREATE and samples of printed latency.
+_INPUT_LIMITS = {
+    "1176": (217, 0), "neve88legacy": (253, 0), "neve88": (639, 55),
+    "gray": (448, 56), "maag": (523, 0), "eqp": (114, 31), "silver": (448, 56),
+    "la2": (448, 56), "la2a": (258, 0), "1176se": (114, 0), "reva": (448, 55),
+    "ae": (448, 55), "helios": (136, 31), "pultecpro": (168, 31), "ua610b": (546, 55),
+    "inflator": (104, 0), "envolution": (158, 22), "raw": (194, 44), "subsynth": (887, 0),
+    "moogxl": (483, 55), "moogse": (164, 0), "moog": (236, 55),
 }
 
 
@@ -78,8 +89,14 @@ def valid_chain(codes):
         return False
     # One Mic initializer (79 words for REC, 83 for MON), an extra
     # directory ID per additional title and the intact effect blocks.
-    words = (79 if keys[0][1] == "rec" else 83) + len(keys) - 1
-    return words + sum(_INPUT_WORDS[key] for key, _ in keys) <= 1016
+    record = keys[0][1] == "rec"
+    words = (79 if record else 83) + len(keys) - 1
+    latency = 0
+    for key, _ in keys:
+        size, delay = _INPUT_LIMITS[key]
+        words += size
+        latency += delay
+    return words <= 1016 and (not record or latency <= 200)
 
 
 def pack_input(index, codes):

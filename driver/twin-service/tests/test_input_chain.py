@@ -25,16 +25,23 @@ class Packets(unittest.TestCase):
                     unpack_input(bad)
 
     def test_physical_classic_packets(self):
-        for rec in range(65, 89, 2):
+        for rec in range(65, 103, 2):
             for mode in (0, 1):
                 codes = (rec + mode, 69 + mode)
+                if rec == 95:
+                    self.assertFalse(valid_chain(codes))
+                    self.assertTrue(valid_chain(codes[:1]))
+                    continue
                 self.assertEqual(unpack_input(pack_input(1, codes)), (1, codes))
                 self.assertFalse(valid_chain((codes[0], codes[1] ^ 1)))
         self.assertTrue(valid_chain((65, 13, 69)))
         self.assertTrue(valid_chain((70, 78, 84, 86)))
         self.assertFalse(valid_chain((65, 67)))
         self.assertFalse(valid_chain((68, 66)))
-        self.assertFalse(valid_chain((89,)))
+        self.assertFalse(valid_chain((103,)))
+        self.assertFalse(valid_chain((101, 101, 101, 93)))  # 209 samples
+        self.assertTrue(valid_chain((102, 102, 102, 94)))  # same chain, dry capture
+        self.assertTrue(valid_chain((101, 101, 99, 93)))  # SE has no printed delay
 
     def test_all_positions_and_large_knobs(self):
         self.assertEqual(pack_control(1, 13, 0, 3, 2048), 13 << 20 | 1 << 19 | 3 << 16 | 2048)
@@ -48,7 +55,7 @@ class Packets(unittest.TestCase):
 
         source = Path(__file__).resolve().parents[3]
         specs = json.loads((source / "vst3/classics.json").read_bytes())
-        self.assertEqual(len(profile.PHYSICAL_CLASSICS), 12)
+        self.assertEqual(len(profile.PHYSICAL_CLASSICS), 19)
         for key in profile.PHYSICAL_CLASSICS:
             spec = specs[key]
             cost = validation.INPUT_COST[key]

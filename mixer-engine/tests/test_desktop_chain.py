@@ -213,6 +213,16 @@ def test_summed_print_delay_and_final_tap(record):
     assert all(memory[r, w] == value for r, w, value in route)
 
 
+def test_moog_latency_requires_the_exact_singleton_row_count():
+    def latency(rows):
+        return desktop_classics.input_latency({"render_id": 2091, "private_rows": [None] * rows})
+
+    assert latency(17) == 0
+    assert latency(21) == 55
+    with pytest.raises(ValueError, match="unsupported physical title"):
+        latency(18)
+
+
 @pytest.mark.parametrize("key", [key for key, code in d.INPUT_CODES.items() if code >= 65])
 def test_local_physical_classic(rig, monkeypatch, key):
     """OA_TEST_INPUT_CLASSICS holds physical startups and banks/<title>."""
@@ -223,13 +233,17 @@ def test_local_physical_classic(rig, monkeypatch, key):
     monkeypatch.syspath_prepend(str(driver / "twin-service"))
     monkeypatch.syspath_prepend(str(driver / "tests"))
     from test_mkii_classic import recipe_pin
-    from twin_service import validation
+    from twin_service import profile, validation
 
     base, mode = key.split("-")
     cost = validation.INPUT_COST[base]
     bundle = d.load_bundle(Path(root) / key, key=key)
     bank = d.load_bundle(Path(root) / "banks" / base, key=base)
-    assert recipe_pin(json.loads(bundle.startup)[0][1]) in (driver / "ua_mkii_classic.h").read_text()
+    recipe = json.loads(bundle.startup)[0][1]
+    assert recipe_pin(recipe) in (driver / "ua_mkii_classic.h").read_text()
+    assert profile.INPUT_FX[key] == d.INPUT_CODES[key]
+    assert profile._INPUT_LIMITS[base] == (len(recipe["commands"]) - (83 if mode == "mon" else 79),
+                                           desktop_classics.input_latency(recipe))
     host, memory = editable_lease(rig, bundle, bank, int(mode == "mon"))
     assert host.start()
     assert (host.render_id, host.uploads, host.fills, host.tx, host.writes) == (
@@ -255,6 +269,8 @@ def test_local_physical_classic(rig, monkeypatch, key):
 
 @pytest.mark.parametrize("names", [
     ("gray", "1176", "eqp"), ("maag", "1176se", "helios"), ("ae", "la2"),
+    ("moog", "moogse", "raw", "raw"), ("moogse", "moog", "moogxl"),
+    ("inflator", "envolution", "raw", "eqp"), ("raw", "raw", "raw", "raw"),
     ("eqp", "ua610b", "pultecpro"), ("silver", "gray"), ("la2a", "1176se", "eqp", "helios")])
 @pytest.mark.parametrize("mode", ["rec", "mon"])
 def test_local_mixed_chain_accounting(rig, monkeypatch, names, mode):
@@ -279,6 +295,10 @@ def test_local_mixed_chain_accounting(rig, monkeypatch, names, mode):
     for ident in host.render_ids:
         rig.words[ident - d.plugin_license.BOARD_BASE] = 0x81000000
     assert host.start()
+    if "moog" in names:
+        delay = 200 - (sum({"moog": 55, "moogse": 0, "moogxl": 55, "raw": 44}[n] for n in names)
+                       if mode == "rec" else 0)
+        assert memory.memory[1, 16] == delay
     edits = []
     for index, name in enumerate(names):
         for knob, top in enumerate(validation.INPUT_MAXIMA[name]):

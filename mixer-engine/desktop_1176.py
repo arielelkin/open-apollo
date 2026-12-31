@@ -38,7 +38,14 @@ INPUT_CODES = {"1176-rec": 13, "1176-mon": 14, "neve88legacy-rec": 17,
                "ae-rec": 81, "ae-mon": 82,
                "helios-rec": 83, "helios-mon": 84,
                "pultecpro-rec": 85, "pultecpro-mon": 86,
-               "ua610b-rec": 87, "ua610b-mon": 88}
+               "ua610b-rec": 87, "ua610b-mon": 88,
+               "inflator-rec": 89, "inflator-mon": 90,
+               "envolution-rec": 91, "envolution-mon": 92,
+               "raw-rec": 93, "raw-mon": 94,
+               "subsynth-rec": 95, "subsynth-mon": 96,
+               "moogxl-rec": 97, "moogxl-mon": 98,
+               "moogse-rec": 99, "moogse-mon": 100,
+               "moog-rec": 101, "moog-mon": 102}
 INPUT_STARTUPS = {
     "gray-rec": "7d3e376fb6571025b8677f8a3bf7a1b76f6e5dc00eb63e78ae9c07f7f67628c1",
     "gray-mon": "8676886eae3cc4a2a080f5aa7d9ac163d843ef296ba1689e69e2c7c7e7978d21",
@@ -70,6 +77,20 @@ INPUT_STARTUPS = {
     "neve88-mon": "71f019bd513d66fd62b2681df1b23c037f1cf22e36352ca3558db3907ba2ace6",
     "1176-rec": "58bf1794d9a64bc7e6536c1184008f40fde0fd6427b8a2a63093444b913fcefd",
     "1176-mon": "e26d1483036d9e7c48aacf01717284b3d54686bd952c3f9e02f50de065d7afc5",
+    "inflator-rec": "f7f5cca1aea3574480422cf4b357d74b9a2bb03acf8fbae8bf1b96a21c0b23c2",
+    "inflator-mon": "73181973cdc830fd4096f3c8bc6385c9756c19889168bfed14f6e30397795274",
+    "envolution-rec": "44c67630baa6586d7ca4f68f4c5ce6bc8dd3131570924c49c0cb5717ae1d82e4",
+    "envolution-mon": "28bb94b1d0fe2f19bccfeaf3d8d186a5e87cf589d2d4caf5bf988e877cfda327",
+    "raw-rec": "68ff4cc8c9869211f99f7637e3cfd2b2df0884c87f906fa479005fbe94a2b381",
+    "raw-mon": "30f584c864948b845b0675b9f69d679fa7203815d4ad6be291b22e2c47036749",
+    "subsynth-rec": "37963c6fdeb3d62f040941082f56a02ceb11f2caa77a89ae1860f93f2376ca5d",
+    "subsynth-mon": "d314135ddca2e37bf1b1089dab6e1a1434f806802b111ca41ca848d871a9cf3e",
+    "moogxl-rec": "db176c14494028daf5bfd5a85cb93b565a4eefa46a444519d585d5c4fd92f74d",
+    "moogxl-mon": "71a01f6eaccd7f14b1aee19d5625c0d1bedfe90f53cc115bca9fe3e6811f3339",
+    "moogse-rec": "86ffb324a59c7a6ec6c727d218ecbe508ad12ef529738177973cb94139e7ae52",
+    "moogse-mon": "833c23f1685a7494d7df11c149db1733177446cf1f828b8a049a7e8d4ffc3ea5",
+    "moog-rec": "08176502d75487e1a989b7776973d0492d2329310a99564f24cc330371f802a6",
+    "moog-mon": "5ed5b527e8cc57de995ed98087dbaeca5b66839b92dc90fa1d25bec5de7b9c46",
 }
 SPEC = "PluginSpec_ua_1176ln_legacy.json"
 FILES = {

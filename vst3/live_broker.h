@@ -369,22 +369,32 @@ class LiveBroker {
         if (!codes || (chain ? ((command.value & 0x60000000u) || codes < 128)
                              : (command.value & ~0x1007fu) != 0))
             return 1;
-        unsigned count = 0, words = (codes & 1) ? 79 : 83;
+        const bool record = codes & 1;
+        unsigned count = 0, words = record ? 79 : 83, latency = 0;
         for (auto rest = codes; rest; rest >>= 7) {
             unsigned code = rest & 127;
-            // REC/MON pairs 65..88 follow the physical service catalog.
-            constexpr unsigned classicWords[] = {448, 523, 114, 448, 448, 258, 114, 448, 448, 136, 168, 546};
+            // REC/MON pairs 65..102 follow the physical service catalog.
+            struct Cost { unsigned words, latency; };
+            constexpr Cost classics[] = {
+                {448, 56}, {523, 0}, {114, 31}, {448, 56}, {448, 56}, {258, 0}, {114, 0},
+                {448, 55}, {448, 55}, {136, 31}, {168, 31}, {546, 55}, {104, 0}, {158, 22},
+                {194, 44}, {887, 0}, {483, 55}, {164, 0}, {236, 55},
+            };
             if ((code ^ codes) & 1)
                 return 1;
-            if (code >= 65 && code < 65 + 2 * std::size(classicWords))
-                words += classicWords[(code - 65) / 2];
-            else if (code == 13 || code == 14 || (code >= 17 && code <= 20))
+            if (code >= 65 && code < 65 + 2 * std::size(classics)) {
+                const auto cost = classics[(code - 65) / 2];
+                words += cost.words;
+                latency += cost.latency;
+            } else if (code == 13 || code == 14 || (code >= 17 && code <= 20)) {
                 words += code <= 14 ? 217 : code <= 18 ? 253 : 639;
-            else
+                latency += code >= 19 ? 55 : 0;
+            } else {
                 return 1;
+            }
             ++count;
         }
-        if (words + count - 1 > 1016)
+        if (words + count - 1 > 1016 || (record && latency > 200))
             return 1;
         auto& strip = inputs[index];
         // Preflight may credit this input's previous generation only.
