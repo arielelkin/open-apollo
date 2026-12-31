@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Cold mono profiles for the Twin desktop owner.
+"""Cold mono and paired profiles for the Twin desktop owner.
 
 The board answers for a family. Pin the exact startup transcript and
 control bank separately for each member. Only data generated from an
@@ -16,6 +16,38 @@ class Profile(NamedTuple):
     render_id: int
     startup: str
     controls: str
+
+
+class Paired(NamedTuple):
+    KEY: str
+    PROFILES: tuple[Profile, Profile]
+    PAIRS = ((24, 25), (26, 27))
+
+    @property
+    def CODE(self):
+        return self.PROFILES[0].code
+
+    def _profile(self, pair):
+        if type(pair) is not int or pair not in (0, 1):
+            raise ValueError("expected Virtual pair 0 or 1")
+        return self.PROFILES[pair]
+
+    def startup(self, pair, data):
+        from classic_table import stereo_pair
+
+        profile = self._profile(pair)
+        if hashlib.sha256(data).hexdigest() != profile.startup:
+            raise ValueError(f"{self.KEY} stereo startup digest mismatch")
+        calls = json.loads(data)
+        if stereo_pair(calls, profile.render_id) != self.PAIRS[pair]:
+            raise ValueError(f"{self.KEY} stereo route differs")
+        return calls
+
+    def files(self, pair, data):
+        recipe = self.startup(pair, data)[0][1]
+        profile = self.PROFILES[pair]
+        return {"startup.json": profile.startup, "controls.bin": profile.controls,
+                **{sha + ".bill": sha for sha in recipe["resources"][5:]}}
 
 
 # UAD 12.0.0.602, 48 kHz, Virtual 1. Provision individually for hardware

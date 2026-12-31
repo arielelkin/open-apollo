@@ -248,13 +248,13 @@ def compile_data(key, path, module_store, dsp):
     return files
 
 
-def arguments(description, keys, destination):
+def arguments(description, keys, destination, *, extra_paths=()):
     if not os.getuid() or os.getuid() != os.geteuid():
         raise PermissionError("compile as the desktop user")
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--key", required=True, choices=keys)
-    for name in ("bundle", "module-store", "sdk", "dsp", destination):
+    for name in ("bundle", "module-store", "sdk", "dsp", destination, *extra_paths):
         parser.add_argument("--" + name, type=Path, required=True)
     args = parser.parse_args()
     if destination == "out" and args.out.exists():

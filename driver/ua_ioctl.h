@@ -1204,7 +1204,11 @@ struct ua_plugin_private {
  * (value 1) admit stereo LA-2A Gray, Silver, LA-2 and LA-2A Legacy
  * respectively under the same width checks. Each pinned optical recipe
  * advances by three per confirmed edit, starting at 8 for Legacy and 1
- * for the Collection. LA-2 has no Comp/Limit control. */
+ * for the Collection. LA-2 has no Comp/Limit control.
+ * mkii_1176sest=1, mkii_revast=1 and mkii_aest=1 add separate 1176SE,
+ * Rev A and AE stereo recipes with the same width checks. SE starts
+ * at 14 and advances by 0/3/6 for timing/gain/ratio. Rev A and AE
+ * start at 12 and advance by six for timing, three otherwise. */
 #define UA_PLUGIN_CREATE_F_STAGE	(1u << 2)
 /* START/STAGE chain: Mic carrier followed by one to four licensed effects. */
 #define UA_PLUGIN_CREATE_F_CHAIN	(1u << 3)

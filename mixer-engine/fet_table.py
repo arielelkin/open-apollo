@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Digest-bound FET coefficients for a single verified Virtual 1 lease.
+"""Digest-bound FET coefficients for a verified mono or paired Virtual lease.
 
 Each setter snaps to a captured grid point, keeping the exact factory value
 in its nearest cell. The owner checks edit.before and submits edit.words as
@@ -8,10 +8,11 @@ one ordered batch, then commits only the observed edit.after spans.
 import hashlib
 import struct
 
-from classic_table import _encode, _observe, _startup_hash
+from classic_table import _encode, _observe, _startup_hash, stereo_pair
 from legacy_1176_table import Edit
 
 
+STEREO = {"1176sest": "1176se", "revast": "reva", "aest": "ae"}
 _MAGIC = b"OAFETV01"
 _HEADER = struct.Struct("<8s8s32s5I")
 _STEPS = {"1176se": (64, 64, 64, 64, 1),
@@ -180,7 +181,8 @@ class _Table:
 
 
 def load_table(raw_bytes, expected_sha256, *, key, startup):
-    layout = _layout(key)
+    variant = STEREO.get(key, key)
+    layout = _layout(variant)
     size = _HEADER.size + 4 * sum(n * width for n, width in layout)
     if (type(raw_bytes) is not bytes or len(raw_bytes) != size
             or hashlib.sha256(raw_bytes).hexdigest() != expected_sha256):
@@ -197,4 +199,6 @@ def load_table(raw_bytes, expected_sha256, *, key, startup):
             raise ValueError("nonfinite FET data")
         banks.append(bank)
         pos = end
-    return _Table(key, startup, tuple(initial), banks)
+    if key in STEREO:
+        stereo_pair(startup, 2070 if variant == "1176se" else 2120)
+    return _Table(variant, startup, tuple(initial), banks)

@@ -82,6 +82,13 @@ struct ua_plugin_inst {
 	struct ua_memspec_row *rows;	/* immutable bounds and link ownership */
 };
 
+/* SYNCH eligibility only. Admission still needs the exact stereo recipe. */
+static bool ua_mkii_stereo_family(u32 id)
+{
+	return id == 2181 || id == 2067 || id == 2130 ||
+	       id == 2075 || id == 2070 || id == 2120;
+}
+
 static bool ua_mkii_stereo_synch(const struct ua_plugin_host *h, u32 synch)
 {
 	return h->mkii_live_insert && h->mkii_virtual == 4 &&
@@ -855,8 +862,12 @@ static bool ua_mkii_insert_recipe(const struct ua_memspec_row *rows, unsigned in
 			/* The LA-2A Collection consumes 56 recording delay samples. */
 			if (fields[1][16] != 144)
 				return false;
-		} else if (id == 2075) {
+		} else if (id == 2075 || id == 2070) {
 			if (fields[1][16] != 200)
+				return false;
+		} else if (id == 2120) {
+			/* Rev A and AE consume 55 samples. */
+			if (fields[1][16] != 145)
 				return false;
 		} else if (id != 2181 || fields[1][16] != 26) {
 			return false;
@@ -1771,7 +1782,7 @@ static bool ua_mkii_pair_ready(const struct ua_plugin_inst *in)
 	if (in->mkii_widths != 3)
 		return false;
 	if (in->render_id != 2181)
-		return in->render_id == 2067 || in->render_id == 2130 || in->render_id == 2075;
+		return ua_mkii_stereo_family(in->render_id);
 	if (in->mkii_sequence == 23)
 		return true;
 	if (in->mkii_sequence == 26)
@@ -2684,8 +2695,7 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 			     (!ua_mkii_virtual_synch(ua->host, req.reserved[0]) &&
 			      !(ua_mkii_member(req.render_id, 0) &&
 				ua_mkii_input_synch(ua->host, req.reserved[0])) &&
-			      !((req.render_id == 2181 || req.render_id == 2067 ||
-				 req.render_id == 2130 || req.render_id == 2075) &&
+			      !(ua_mkii_stereo_family(req.render_id) &&
 				ua_mkii_stereo_synch(ua->host, req.reserved[0]))) :
 			     req.reserved[0] != (UA_INST_SPAN_NONE << 16)))
 				return -EPERM;

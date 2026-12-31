@@ -543,6 +543,54 @@ HF Boost combinations against each plan. These checks cover staging and
 parameter mapping. Stereo separation, audible response and the DSP load
 still need measurement on a Twin.
 
+### Rehearsing a paired 1176 offline
+
+Run the mono compiler above for each title you want to test, including
+the `compile_fet` step. Keep that title's stereo runtime bundle from
+the same mapping run. The paired compiler verifies the mono bank and
+reuses its coefficient data. It builds each 48 kHz startup directly
+from the stereo mapper and binds the bank to that title and pair.
+
+| Title | Key | Class | Board ID | Effect latency | Recording delay |
+| --- | --- | --- | --- | --- | --- |
+| 1176SE Legacy | `1176sest` | 46 | 2070 | 0 samples | 200 samples |
+| 1176 Rev A | `revast` | 47 | 2120 | 55 samples | 145 samples |
+| 1176AE | `aest` | 48 | 2120 | 55 samples | 145 samples |
+
+```bash
+(
+  set -e
+  umask 077
+  for key in 1176se reva ae; do
+    case "$key" in
+      1176se) title=ua-1176se-legacy ;;
+      reva) title=ua-1176-rev-a ;;
+      ae) title=ua-1176ae ;;
+    esac
+    python3 -B mixer-engine/tools/build_fet_stereo.py --key "${key}st" \
+      --mono "$WORK/$key" --bundle "$WORK/maps-$key/$title-stereo-runtime-bundle.json" \
+      --sdk "$WIN/Windows/System32/UAD2SDK.dll" --dsp "$WORK/firmware/dsp" \
+      --module-store "$WORK/plugins" --out "$WORK/${key}st"
+  done
+  cd mixer-engine
+  OA_TEST_FETST="$WORK" python3 -B -m pytest -q tests/test_fet_stereo.py
+)
+```
+
+Each `12` or `34` directory describes one stereo instance on one aligned
+Virtual pair. Keep these files private. Each CREATE requires a fresh
+board grant. Rev A and AE have separate startup and control digests
+despite sharing ID 2120. Both retain the factory Release position of
+21,822 in the grid cell nearest 24,576.
+
+The compiler compares 20 mapper edits per pair for SE and 27 for each
+Collection title, covering all five controls and every ratio. It checks
+the ordered writes and the observations before and after each edit.
+The optional test uses all three outputs for a larger sparse memory
+replay. Neither check measures audio, hardware capacity or timing.
+Confirm channel separation, linked gain reduction and return delay
+on the device before relying on these profiles.
+
 ### Rehearsing a paired Teletronix LA-2A Gray offline
 
 Use the stereo bundle from the Gray mapping above. The mono and stereo
