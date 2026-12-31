@@ -1,14 +1,14 @@
-//! Optional shared face for optical and FET compressors. The host
+//! Optional shared face for optical and FET compressors and selected EQs. The host
 //! keeps its own controls and parameter handling even when artwork is present.
 use crate::artwork::{assets, blit};
 use crate::params::clamp01;
 use crate::spec::ElementKind::{Filmstrip, Knob, Shape, Switch, Zone};
-use crate::spec::{ActionKind, FrameSourceKind};
+use crate::spec::{ActionKind, ElementKind, FrameSourceKind};
 use crate::{MockParams, ParamSource, PluginPanel, PluginSpec, PluginSpecLibrary};
 use houston::{ImageData, Rect};
 use rack::{Assets, Draw, Ui};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 const OPTICAL: Rect = Rect::new(0., 0., 950., 263.);
@@ -23,8 +23,38 @@ const GRAY: &str = "UAD Teletronix LA-2A Gray";
 const SILVER: &str = "UAD Teletronix LA-2A Silver";
 const LA2: &str = "UAD Teletronix LA-2";
 
+const EQP: &str = "UAD Pultec EQP-1A Legacy";
+const PRO: &str = "UAD Pultec-Pro Legacy";
+const MAAG: &str = "UAD Maag EQ4";
+const HELIOS: &str = "UAD Helios Type 69 Legacy";
+
+#[derive(serde::Deserialize)]
+struct Equalizer {
+    title: String,
+    labels: Vec<String>,
+    ordinals: Vec<u16>,
+    steps: Vec<Vec<String>>,
+    maxima: Vec<u32>,
+}
+
+// Both channel layouts expose the same bank in host order.
+fn equalizer(effect: &str) -> Option<&'static Equalizer> {
+    static BANKS: LazyLock<Vec<Equalizer>> = LazyLock::new(|| {
+        let catalog: serde_json::Value = serde_json::from_str(include_str!("../../../../vst3/classics.json")).unwrap();
+        ["eqp", "pultecpro", "maag", "helios"]
+            .into_iter()
+            .map(|key| serde_json::from_value(catalog[key].clone()).unwrap())
+            .collect()
+    });
+    BANKS.iter().find(|eq| eq.title == effect)
+}
+
 fn title(key: &str) -> Option<&'static str> {
     match key {
+        "eqp" | "eqpst" => Some(EQP),
+        "pultecpro" | "pultecprost" => Some(PRO),
+        "maag" | "maagst" => Some(MAAG),
+        "helios" | "heliosst" => Some(HELIOS),
         LA2A | "la2a" | "la2ast" => Some(LA2A),
         // The mono Legacy instance uses its own metered renderer.
         LN | "lnst" => Some(LN),
@@ -40,15 +70,29 @@ fn title(key: &str) -> Option<&'static str> {
 
 fn bounds(effect: &str) -> Rect {
     match effect {
+        EQP => Rect::new(0., 0., 950., 264.),
+        PRO => Rect::new(0., 0., 950., 454.),
+        MAAG => Rect::new(0., 0., 545., 136.),
+        HELIOS => Rect::new(0., 0., 545., 110.),
         SE | LN => FET_LEGACY,
         REVA | AE => FET,
         _ => OPTICAL,
     }
 }
 
-fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Rect>> {
+struct Control {
+    rect: Rect,
+    ordinal: u16,
+    kind: ElementKind,
+}
+
+fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Control>> {
     let bounds = bounds(effect);
     let background = match effect {
+        EQP => "pultec_eqp_1a_legacy_1400",
+        PRO => "pultec_pro_legacy_2000",
+        MAAG => "maag_eq4__BACKGROUND",
+        HELIOS => "helios_type_69_legacy_5100",
         LA2A => "teletronix_la_2a_legacy_1100",
         LN => "I_ua_1176ln_legacy_bg",
         SE => "I_ua_1176se_legacy_bg",
@@ -66,8 +110,31 @@ fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Rect>> {
     {
         return None;
     }
+    let eq = equalizer(effect);
     let mut expected = vec![("Peak Reduct", Knob), ("Gain", Knob)];
-    if matches!(effect, REVA | AE | SE | LN) {
+    if let Some(eq) = eq {
+        expected.clear();
+        for (i, label) in eq.labels.iter().enumerate() {
+            let steps = eq.steps.get(i)?;
+            let ordinal = *eq.ordinals.get(i)?;
+            let actual = spec.step_labels(ordinal).unwrap_or_default();
+            // The six Maag gain selectors encode their detents in the sprite alone.
+            if !(effect == MAAG && (1..=6).contains(&ordinal) && actual.is_empty()) {
+                if actual.len() != steps.len()
+                    || actual.iter().zip(steps).any(|(a, b)| {
+                        if matches!(effect, EQP | PRO) {
+                            a.replace(" CPS", " Hz").replace(" KCS", " kHz") != *b
+                        } else {
+                            a != b
+                        }
+                    })
+                {
+                    return None;
+                }
+            }
+            expected.push((label.as_str(), if steps.len() == 2 { Switch } else { Knob }));
+        }
+    } else if matches!(effect, REVA | AE | SE | LN) {
         expected = vec![("Input", Knob), ("Output", Knob), ("Attack", Knob), ("Release", Knob)];
     } else if effect == LA2 {
         expected.push(("Emphasis", Knob));
@@ -85,7 +152,7 @@ fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Rect>> {
     }
     let mut controls = Vec::new();
     for (i, (name, kind)) in expected.into_iter().enumerate() {
-        let k = i as u16;
+        let k = eq.map_or(i as u16, |eq| eq.ordinals[i]);
         if spec.parameter(k)?.name != name {
             return None;
         }
@@ -108,7 +175,13 @@ fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Rect>> {
         {
             return None;
         }
-        controls.push(r);
+        if let Some(eq) = eq
+            && !eq.steps[i].is_empty()
+            && (e.frame_count() as usize != eq.steps[i].len() || *eq.maxima.get(i)? != e.frame_count() - 1)
+        {
+            return None;
+        }
+        controls.push(Control { rect: r, ordinal: k, kind });
     }
     if matches!(effect, REVA | AE | SE | LN) {
         let ratio = spec.parameter(4)?;
@@ -154,7 +227,7 @@ fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Rect>> {
         {
             return None;
         }
-        controls.push(film.rect());
+        controls.push(Control { rect: film.rect(), ordinal: 4, kind: Filmstrip });
     }
     Some(controls)
 }
@@ -162,7 +235,7 @@ fn bindings(spec: &PluginSpec, effect: &str) -> Option<Vec<Rect>> {
 pub struct OpticalPanel {
     panel: PluginPanel,
     assets: Assets,
-    controls: Vec<Rect>,
+    controls: Vec<Control>,
     base: Pixmap,
     ratio_buttons: Vec<(Rect, f32)>,
     bounds: Rect,
@@ -170,7 +243,6 @@ pub struct OpticalPanel {
 
 impl OpticalPanel {
     pub fn locate(effect: &str) -> Option<Self> {
-        let effect = title(effect)?;
         Self::load(&PluginSpecLibrary::locate()?, effect)
     }
 
@@ -188,7 +260,7 @@ impl OpticalPanel {
                 let (x, y) = e.rect().center();
                 if action.kind != ActionKind::Set
                     || action.param != Some(4)
-                    || !controls[4].contains(x, y)
+                    || !controls[4].rect.contains(x, y)
                     || !singles.contains(&value)
                     || ratio_buttons.iter().any(|&(_, v)| v == value)
                 {
@@ -206,7 +278,7 @@ impl OpticalPanel {
         let assets = assets(lib);
         let image = |name: &str| assets.images.get(&lib.sprite_key(name)?);
         let bg = image(spec.background.as_ref()?)?;
-        if (bg.width, bg.height) != (1900, (2. * bounds.h) as u32) {
+        if (bg.width, bg.height) != ((2. * bounds.w) as u32, (2. * bounds.h) as u32) {
             return None;
         }
         let mut base = Pixmap::new(bg.width, bg.height)?;
@@ -249,7 +321,7 @@ impl OpticalPanel {
         for cmd in ui.list.items {
             if let Draw::Image { key, dst, frame, .. } = cmd
                 && !key.starts_with("runtime:")
-                && !controls.contains(&dst)
+                && !controls.iter().any(|c| c.rect == dst)
             {
                 blit(&mut base, assets.images.get(&key)?.as_ref(), dst, frame, scale);
             }
@@ -265,28 +337,40 @@ impl OpticalPanel {
         (self.bounds.w as u32, self.bounds.h as u32)
     }
 
-    fn regions(&self, limit: bool) -> impl Iterator<Item = (Rect, usize, Option<f32>)> + '_ {
+    /// Number of normalized values in the host bank, including one value for a ratio bank.
+    pub fn control_count(&self) -> usize {
+        self.controls.len()
+    }
+
+    fn regions(&self) -> impl Iterator<Item = (Rect, usize, Option<f32>)> + '_ {
         self.controls
             .iter()
-            .take(4)
             .enumerate()
-            .map(move |(i, &r)| {
-                let toggle = i == 2 && matches!(self.panel.spec.effect_name.as_str(), LA2A | GRAY | SILVER);
-                (r, i, toggle.then_some(u8::from(!limit) as f32))
-            })
+            .filter(|(_, c)| c.kind != Filmstrip)
+            .map(|(i, c)| (c.rect, i, None))
             .chain(self.ratio_buttons.iter().map(|&(r, v)| (r, 4, Some(v))))
     }
 
-    /// Returns host index and either -1 for drag or the requested normalized step.
+    /// Returns host index and either a normalized step or -1 for host handling.
+    /// Only Comp/Limit receives its current state here. Hosts toggle EQ switches
+    /// using the current value at the returned index.
     pub fn hit(&self, x: f32, y: f32, limit: bool) -> Option<(i32, f32)> {
-        self.regions(limit).find(|(r, _, _)| r.contains(x, y)).map(|(_, i, v)| (i as i32, v.unwrap_or(-1.)))
+        let (_, i, step) = self.regions().find(|(r, _, _)| r.contains(x, y))?;
+        let value = if self.controls[i].kind == Switch
+            && matches!(self.panel.spec.effect_name.as_str(), LA2A | GRAY | SILVER)
+        {
+            u8::from(!limit) as f32
+        } else {
+            step.unwrap_or(-1.)
+        };
+        Some((i as i32, value))
     }
 
     pub fn render(&self, values: &[f32], active: i32) -> ImageData {
         let mut out = self.base.clone();
         let mut params = MockParams::from_spec(&self.panel.spec);
-        for (i, &v) in values.iter().take(self.controls.len()).enumerate() {
-            params.set(i as u16, clamp01(v.into()));
+        for (control, &v) in self.controls.iter().zip(values) {
+            params.set(control.ordinal, clamp01(v.into()));
         }
         let mut ui = Ui::new(&self.assets);
         self.panel.build(&mut ui, self.bounds, &params);
@@ -295,23 +379,27 @@ impl OpticalPanel {
             let Draw::Image { key, dst, frame, .. } = cmd else { continue };
             // The Gray/Silver screw consists of runtime shapes inside a drag zone.
             let (x, y) = dst.center();
-            if self.controls.iter().any(|r| r.contains(x, y))
+            if self.controls.iter().any(|c| c.rect == dst || (c.kind == Zone && c.rect.contains(x, y)))
                 && let Some(img) = self.assets.images.get(&key)
             {
                 blit(&mut out, &img, dst, frame, scale);
             }
         }
-        for (i, r) in self.controls.iter().enumerate() {
+        for (i, control) in self.controls.iter().enumerate() {
+            let r = control.rect;
             let (x, y) = r.center();
             let mut paint = Paint::default();
             paint.set_color(if active == i as i32 { Color::WHITE } else { Color::from_rgba8(255, 202, 120, 255) });
             // The sprite bounds include shadows and sometimes the printed
             // scale. Keep focus outlines inside the surrounding labels.
-            let path = if i == 4 {
+            let path = if control.kind == Switch && matches!(self.panel.spec.effect_name.as_str(), MAAG | HELIOS) {
+                let b = r.inset(3., 3., 3., 3.);
+                tiny_skia::Rect::from_xywh(b.x, b.y, b.w, b.h).map(PathBuilder::from_rect)
+            } else if control.kind == Filmstrip {
                 let b = r.inset(9., 9., 9., 9.);
                 tiny_skia::Rect::from_xywh(b.x, b.y, b.w, b.h).map(PathBuilder::from_rect)
             } else {
-                let radius = if self.bounds != OPTICAL && i < 2 {
+                let radius = if !self.ratio_buttons.is_empty() && i < 2 {
                     0.44
                 } else if r.w < 40. {
                     0.46
@@ -350,8 +438,15 @@ impl OpticalPanel {
         {
             ui.image(&key, face, None, None, 1.);
         }
-        self.regions(values.get(2).is_some_and(|v| *v >= 0.5))
-            .map(|(r, i, step)| (Rect::new(face.x + r.x * s, face.y + r.y * s, r.w * s, r.h * s), i, step))
+        self.regions()
+            .map(|(r, i, step)| {
+                let step = if self.controls[i].kind == Switch {
+                    Some(u8::from(!values.get(i).is_some_and(|v| *v >= 0.5)) as f32)
+                } else {
+                    step
+                };
+                (Rect::new(face.x + r.x * s, face.y + r.y * s, r.w * s, r.h * s), i, step)
+            })
             .collect()
     }
 }
@@ -360,6 +455,95 @@ impl OpticalPanel {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn equalizers_require_exact_keys_and_matching_selector_order() {
+        for (mono, stereo, name) in [
+            ("eqp", "eqpst", EQP),
+            ("maag", "maagst", MAAG),
+            ("helios", "heliosst", HELIOS),
+            ("pultecpro", "pultecprost", PRO),
+        ] {
+            assert_eq!(title(mono), Some(name));
+            assert_eq!(title(stereo), Some(name));
+            assert_eq!(title(name), None);
+            assert_eq!(title(&format!("{stereo}st")), None);
+            assert!(equalizer(name).is_some());
+        }
+        let mut spec = json!({"schema":2, "effectName":EQP, "namePattern":"EQP", "background":"pultec_eqp_1a_legacy_1400",
+            "size":{"w":950,"h":264}, "parameters":[], "elements":[]});
+        for (i, name) in [(0, "LF Boost"), (2, "Low Freq"), (4, "HF Boost")] {
+            spec["parameters"].as_array_mut().unwrap().push(json!({"index":i,"name":name}));
+            spec["elements"].as_array_mut().unwrap().push(json!({"id":name,"param":i,"kind":"knob",
+                "x":i*30,"y":1,"w":20,"h":20,"sprite":"dial","frames":4}));
+        }
+        spec["parameters"][1]["steps"] = json!(["20 CPS", "30 CPS", "60 CPS", "100 CPS"]);
+        let mut spec = PluginSpec::from_json(&spec.to_string()).unwrap();
+        assert_eq!(bindings(&spec, EQP).unwrap().iter().map(|c| c.ordinal).collect::<Vec<_>>(), [0, 2, 4]);
+        spec.parameters[1].steps.as_mut().unwrap().swap(0, 1);
+        assert!(bindings(&spec, EQP).is_none());
+        spec.parameters[1].steps.as_mut().unwrap().swap(0, 1);
+        spec.parameters[2].name = "HF Atten".into();
+        assert!(bindings(&spec, EQP).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires local EQ specs and generated artwork"]
+    fn installed_equalizers_bind_only_host_controls_at_both_scales() {
+        let lib = PluginSpecLibrary::locate().unwrap();
+        let cache = assets(&lib);
+        for key in ["eqp", "eqpst", "maag", "maagst", "helios", "heliosst", "pultecpro", "pultecprost"] {
+            let panel = OpticalPanel::load(&lib, key).expect(key);
+            let eq = equalizer(title(key).unwrap()).unwrap();
+            let (w, h) = panel.size();
+            let area = Rect::new(31., 13., w as f32 / 2., h as f32 / 2.);
+            let mut ui = Ui::new(&cache);
+            let n = eq.labels.len();
+            assert_eq!(panel.control_count(), n);
+            let regions = panel.build_with_steps(&mut ui, area, &vec![0.; n], -1);
+            let high = panel.build_with_steps(&mut ui, area, &vec![1.; n], -1);
+            assert!(ui.hits.is_empty());
+            assert_eq!(regions.len(), n);
+            for (r, i, step) in regions {
+                let (x, y) = r.center();
+                for limit in [false, true] {
+                    assert_eq!(
+                        panel.hit((x - area.x) * 2., (y - area.y) * 2., limit),
+                        Some((i as i32, -1.)),
+                        "{key} {i}"
+                    );
+                }
+                let binary = eq.maxima[i] == 1;
+                assert_eq!(step, binary.then_some(1.));
+                assert_eq!(high[i].2, binary.then_some(0.));
+                if key.ends_with("st") {
+                    continue;
+                }
+                let mut frames = std::collections::HashSet::new();
+                let last = eq.steps[i].len().max(2) - 1;
+                for step in 0..=last {
+                    let mut values = vec![0.; n];
+                    values[i] = step as f32 / last as f32;
+                    let image = panel.render(&values, -1);
+                    assert_eq!((image.width, image.height), (w * 2, h * 2));
+                    let mut hash = DefaultHasher::new();
+                    let rect = panel.controls[i].rect;
+                    for row in (rect.y * 2.) as usize..(rect.max_y() * 2.) as usize {
+                        let p = (row * image.width as usize + (2. * rect.x) as usize) * 4;
+                        image.rgba[p..p + (8. * rect.w) as usize].hash(&mut hash);
+                    }
+                    frames.insert(hash.finish());
+                }
+                assert_eq!(frames.len(), last + 1, "{key} {}", eq.labels[i]);
+            }
+            for e in &panel.panel.spec.elements {
+                if e.param.is_some_and(|k| !eq.ordinals.contains(&k)) {
+                    let (x, y) = e.rect().center();
+                    assert_eq!(panel.hit(x, y, false), None, "{key} {}", e.id);
+                }
+            }
+        }
+    }
 
     #[test]
     fn exact_title_and_host_order_are_required() {
@@ -423,7 +607,7 @@ mod tests {
                 let mut values = [0.; 4];
                 values[i] = 1.;
                 let changed = panel.render(&values, -1);
-                let r = panel.controls[i];
+                let r = panel.controls[i].rect;
                 assert!(
                     ((2. * r.y) as usize..(2. * r.max_y()) as usize).any(|row| {
                         let p = (row * 1900 + (2. * r.x) as usize) * 4;
