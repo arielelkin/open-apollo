@@ -9,7 +9,7 @@
 #ifdef OA_CLASSIC
 #include "classic_face.h"
 #endif
-#if !defined(OA_CLASSIC) || defined(OA_NEVE)
+#if !defined(OA_CLASSIC) || defined(OA_CLASSIC_PANEL)
 #include "legacy.h"
 #endif
 #include <cstdio>
@@ -46,10 +46,10 @@ struct Button {
 constexpr Button pageArea{608, 90, 287, 310}, dspArea{608, 90, 316, 339};
 static_assert(firstFader + 2 * faderSpacing + faderWidth + 4 < dspArea.x &&
               dspArea.x + dspArea.w < 706 && pageArea.bottom < dspArea.top);
-constexpr int footerHit(int px, int py) {
+constexpr int footerHit(int px, int py, bool hasPanel = false) {
     if (dspArea.contains(px, py))
         return dspButton;
-    if ((!classCode || knobCount > 5) && pageArea.contains(px, py))
+    if ((!classCode || knobCount > 5 || hasPanel) && pageArea.contains(px, py))
         return artworkButton;
     if (py < 292 || py > 333)
         return noEdit;
@@ -64,6 +64,7 @@ constexpr int footerHit(int px, int py) {
     }
     return noEdit;
 }
+static_assert(footerHit(653, 300, true) == artworkButton);
 static_assert(footerHit(653, 327) == dspButton && footerHit(653, 313) == noEdit);
 static_assert(footerHit(653, 300) == ((!classCode || knobCount > 5) ? artworkButton : noEdit));
 static_assert(footerHit(598, 321) == mix && footerHit(753, 321) == bypass &&
@@ -213,6 +214,47 @@ void footer(cairo_t* c, const Values& v, const Signal& signal, int current, bool
     button(c, {706, 94}, signal.bypassed ? "BYPASSED" : "BYPASS", signal.bypassed);
 }
 
+#ifdef OA_CLASSIC_PANEL
+// Rev A and AE have only four physical buttons for eleven host ratios.
+constexpr int lastRatio = 10;
+constexpr bool ratioBank = knobCount == 5 && maxima[4] == lastRatio;
+constexpr Button ratioArea(int i) {
+    return {15 + 72 * i, 69, 222, 255};
+}
+constexpr int ratioHit(int px, int py) {
+    for (int i = 0; i <= lastRatio; ++i)
+        if (ratioArea(i).contains(px, py))
+            return i;
+    return noEdit;
+}
+static_assert(ratioArea(lastRatio).x + ratioArea(lastRatio).w < width);
+static_assert(ratioHit(49, 239) == 0 && ratioHit(409, 239) == 5 && ratioHit(769, 239) == lastRatio);
+static_assert(ratioHit(84, 239) == noEdit && ratioHit(49, 255) == noEdit);
+
+void readouts(cairo_t* c, double scale, const std::array<float, 5>& values, int active) {
+    cairo_save(c);
+    cairo_scale(c, scale, scale);
+    box(c, 0, 0, width, footerY, 0x20262b);
+    cairo_select_font_face(c, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    constexpr int y = ratioBank ? 178 : 247;
+    for (size_t i = 0; i < classicface::columns; ++i) {
+        const auto x = classicface::center(i);
+        classicface::caption(c, x, y, classicface::legend(knobs[i].label).c_str(), 12, gray);
+        char percent[16];
+        std::snprintf(percent, sizeof(percent), "%.1f%%", knobPercent(i, values[i]));
+        const int index = int(std::lround(values[i] * maxima[i]));
+        const auto value = knobs[i].steps[0] ? classicface::legend(knobs[i].steps[index]) : std::string(percent);
+        classicface::caption(c, x, y + 20, value.c_str(), 15, int(i) == active ? amber : label);
+    }
+    if constexpr (ratioBank) {
+        const int current = int(std::lround(values[4] * maxima[4]));
+        for (int i = 0; i <= lastRatio; ++i)
+            button(c, ratioArea(i), classicface::legend(knobs[4].steps[i]).c_str(), i == current);
+    }
+    cairo_restore(c);
+}
+#endif
+
 class View final : public EditorView, public IPlugViewContentScaleSupport, public Linux::ITimerHandler {
     FUnknownPtr<Linux::IRunLoop> loop;
     xcb_connection_t* x = nullptr;
@@ -220,9 +262,15 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
     cairo_surface_t* surface = nullptr;
     int faceHeight = footerY;
     int height() const { return faceHeight + footerHeight; }
-#ifdef OA_NEVE
-    std::unique_ptr<void, decltype(&oa_neve_destroy)> face{nullptr, oa_neve_destroy};
+#ifdef OA_CLASSIC_PANEL
+    std::unique_ptr<void, decltype(&oa_classic_destroy)> face{nullptr, oa_classic_destroy};
+    uint32_t panelWidth = 0, panelHeight = 0;
     std::vector<uint32_t> pixels;
+
+    int panelPixels() const {
+        return int(std::lround(rect.getWidth() * double(panelHeight) / panelWidth));
+    }
+
 #elif !defined(OA_CLASSIC)
     void* face = nullptr;
     std::vector<uint32_t> pixels = std::vector<uint32_t>(width * faceHeight);
@@ -267,19 +315,26 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         return v;
     }
 
-#if !defined(OA_CLASSIC) || defined(OA_NEVE)
+#if !defined(OA_CLASSIC) || defined(OA_CLASSIC_PANEL)
+    static std::array<float, 5> panelValues(const Values& v) {
+        std::array<float, 5> values{};
+        for (size_t i = 0; i < std::min(values.size(), size_t(knobCount)); ++i)
+            values[i] = float(normalized(knobId(i), v[knobId(i)]));
+        return values;
+    }
+
     bool drawPanel(cairo_t* c, const Values& v, int active) {
-        std::array<float, 5> knobs{};
-        for (unsigned i = 0; i < knobs.size(); ++i)
-            knobs[i] = float(normalized(drive + i, v[drive + i]));
+        const auto knobs = panelValues(v);
         auto* rgba = reinterpret_cast<uint8_t*>(pixels.data());
         const auto capacity = pixels.size() * sizeof(uint32_t);
-#ifdef OA_NEVE
-        const int w = width * 2, h = faceHeight * 2;
-        if (!oa_neve_render(face.get(), rgba, capacity, knobs.data(), active))
+#ifdef OA_CLASSIC_PANEL
+        const int w = panelWidth * 2, h = panelHeight * 2, targetHeight = panelPixels();
+        if (!oa_classic_render(face.get(), rgba, capacity, knobs.data(), active))
             return false;
+        if constexpr (classicface::pages == 1)
+            readouts(c, scale(), knobs, active);
 #else
-        const int w = rect.getWidth(), h = facePixels();
+        const int w = rect.getWidth(), h = facePixels(), targetHeight = h;
         if (!oa_legacy_render_sized(face, rgba, capacity, w, h, knobs.data(), Signal(v).meter(v[reduction]), active))
             return false;
 #endif
@@ -289,7 +344,7 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
             pixels[i] = (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | p[2];
         }
         auto* image = cairo_image_surface_create_for_data(rgba, CAIRO_FORMAT_RGB24, w, h, w * 4);
-        cairo_scale(c, double(rect.getWidth()) / w, double(facePixels()) / h);
+        cairo_scale(c, double(rect.getWidth()) / w, double(targetHeight) / h);
         cairo_set_source_surface(c, image, 0, 0);
         cairo_paint(c);
         cairo_surface_destroy(image);
@@ -299,9 +354,12 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
 
     bool drawFace(cairo_t* c, const Values& v, int active) {
 #ifdef OA_CLASSIC
-#ifdef OA_NEVE
-        if (face && !page)
-            return drawPanel(c, v, active);
+#ifdef OA_CLASSIC_PANEL
+        if (art && !page) {
+            if (drawPanel(c, v, active))
+                return true;
+            art = false;
+        }
 #endif
         cairo_scale(c, scale(), scale());
         box(c, 0, 0, width, faceHeight, 0x20262b);
@@ -334,6 +392,10 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         cairo_translate(c, 0, -footerY);
         footer(c, v, signal, changing, art, missing, scale(), suspended, sendFailed);
 #ifdef OA_CLASSIC
+#ifdef OA_CLASSIC_PANEL
+        if (face && classicface::pages == 1)
+            button(c, pageArea, "UA PANEL", art);
+#endif
         if constexpr (classicface::pages > 1) {
             char name[24];
             std::snprintf(name, sizeof(name), "%u / %u  ›", unsigned(page + 1), unsigned(classicface::pages));
@@ -378,10 +440,22 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         const int px = int(xPixel / scale());
         if (yPixel < facePixels()) {
             const int py = yPixel * faceHeight / facePixels();
-#ifdef OA_NEVE
+#ifdef OA_CLASSIC_PANEL
             const auto v = readValues();
-            auto index = face && !page ? oa_neve_hit(face.get(), px, py, v[drive + 4] >= .5, &step)
-                              : classicface::hit(px, py - (faceHeight - footerY) / 2, knobValues(v).data(), step, page);
+            if (art && !page) {
+                if constexpr (ratioBank) {
+                    if (const int i = ratioHit(px, py); i != noEdit) {
+                        step = float(i) / lastRatio;
+                        return knobId(4);
+                    }
+                }
+                if (yPixel >= panelPixels())
+                    return noEdit;
+                const auto index = oa_classic_hit(face.get(), float(xPixel) * panelWidth / rect.getWidth(),
+                    float(yPixel) * panelHeight / panelPixels(), panelValues(v).data(), &step);
+                return index < 0 || size_t(index) >= knobCount ? noEdit : int(knobId(index));
+            }
+            auto index = classicface::hit(px, py - (faceHeight - footerY) / 2, knobValues(v).data(), step, page);
 #elif defined(OA_CLASSIC)
             auto index = classicface::hit(px, py, knobValues(readValues()).data(), step, page);
 #else
@@ -390,7 +464,11 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
             return index < 0 ? noEdit : int(knobId(index));
         }
         const int py = footerY + int((yPixel - facePixels()) / footerScale());
+#ifdef OA_CLASSIC_PANEL
+        return footerHit(px, py, bool(face));
+#else
         return footerHit(px, py);
+#endif
     }
 
     void press(const xcb_button_press_event_t& e) {
@@ -415,8 +493,11 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         }
 #ifdef OA_CLASSIC
         if (id == artworkButton) {
-            const auto count = classicface::pages;
-            page = (page + (e.state & XCB_MOD_MASK_SHIFT ? count - 1 : 1)) % count;
+            constexpr auto count = classicface::pages;
+            if constexpr (count == 1)
+                art = !art;
+            else
+                page = (page + (e.state & XCB_MOD_MASK_SHIFT ? count - 1 : 1)) % count;
             dirty = true;
             return;
         }
@@ -517,15 +598,15 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
 
 public:
     explicit View(EditController* c) : EditorView(c) {
-#ifdef OA_NEVE
+#ifdef OA_CLASSIC_PANEL
         // Hosts query getSize before attachment. Keep this layout until the
         // view dies, including any detach/reattach cycle on the same view.
-        static_assert(knobCount >= 5);
-        uint32_t logicalHeight = 0;
-        face.reset(oa_neve_create(std::string_view(OA_KEY) == "neve88legacy", &logicalHeight));
+        face.reset(oa_classic_create(OA_KEY, &panelWidth, &panelHeight));
         if (face) {
-            faceHeight = int(logicalHeight);
-            pixels.resize(width * faceHeight * 4);
+            art = true;
+            if constexpr (classicface::pages > 1)
+                faceHeight = int(panelHeight);
+            pixels.resize(panelWidth * panelHeight * 4);
         }
 #endif
         rect = ViewRect(0, 0, width, height());

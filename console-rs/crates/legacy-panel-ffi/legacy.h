@@ -23,14 +23,15 @@ int oa_legacy_render_sized(void* panel, uint8_t* rgba, size_t capacity, uint32_t
 // Returns the parameter index or -1. Writes -1 for drag, normalized step for tap.
 int oa_legacy_hit(void* panel, int x, int y, float* choice);
 
-// 88RS uses its original panel when available. Null selects the caller's
-// fallback. On success, width is 820 points and height is returned here.
-void* oa_neve_create(int legacy, uint32_t* height);
-void oa_neve_destroy(void* panel);
-// Render at 2x into 820 * height * 16 bytes of packed RGBA8. Pass normalized
-// LF, LMF, HMF, HF gains and EQ In. Coordinates for hit testing are logical.
-int oa_neve_render(void* panel, uint8_t* rgba, size_t capacity, const float* values, int active);
-int oa_neve_hit(void* panel, int x, int y, int eq_in, float* choice);
+// Optional locally installed classic artwork. Null selects the built-in face.
+// key is the NUL-terminated catalog key. Width and height are logical points.
+void* oa_classic_create(const char* key, uint32_t* width, uint32_t* height);
+void oa_classic_destroy(void* panel);
+// Render at 2x into width * height * 16 bytes of packed RGBA8. Both calls
+// take five normalized controls in catalog order, zero-padded if shorter.
+// Hit coordinates are logical points. Choice follows oa_legacy_hit.
+int oa_classic_render(void* panel, uint8_t* rgba, size_t capacity, const float* values, int active);
+int oa_classic_hit(void* panel, float x, float y, const float* values, float* choice);
 
 #ifdef __cplusplus
 }
