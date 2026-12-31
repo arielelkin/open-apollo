@@ -81,8 +81,8 @@ int main(int argc, char** argv) {
     const VST3::UID effect(0x7DF193AA, 0xD8694D4B, 0x80DFBC46, 0x27175500 | classCode);
     const VST3::UID controllerClass(0xAB3D4CAE, 0x6E834738, 0xB71C04A0, 0xB0F42200 | classCode);
     constexpr bool eqpst = std::string_view(OA_KEY) == "eqpst";
-    constexpr bool optical = classCode >= 42 && classCode <= 45;
-    constexpr bool paired = eqpst || optical;
+    constexpr bool compressor = classCode >= 42 && classCode <= 48;
+    constexpr bool paired = eqpst || compressor;
     constexpr bool stereo = paired || std::string_view(OA_KEY) == "bx20st";
     static_assert(compiledTitle.stereoInsert() == paired);
     static_assert(compiledTitle.stereo == stereo);
@@ -110,9 +110,12 @@ int main(int argc, char** argv) {
                                     classCode == 43 ? "Open Apollo Teletronix LA-2A Silver Stereo" :
                                     classCode == 44 ? "Open Apollo Teletronix LA-2 Stereo" :
                                     classCode == 45 ? "Open Apollo Teletronix LA-2A Legacy Stereo" :
+                                    classCode == 46 ? "Open Apollo 1176SE Legacy Stereo" :
+                                    classCode == 47 ? "Open Apollo 1176 Rev A Stereo" :
+                                    classCode == 48 ? "Open Apollo 1176AE Stereo" :
                                     eqpst ? "Open Apollo Pultec EQP-1A Legacy Stereo" :
                                     stereo ? "Open Apollo AKG BX 20 Stereo" : "Open Apollo Pultec EQP-1A Legacy"));
-            check(found->subCategoriesString() == (optical ? "Fx|Dynamics|Stereo" :
+            check(found->subCategoriesString() == (compressor ? "Fx|Dynamics|Stereo" :
                                                     eqpst ? "Fx|EQ|Stereo" : stereo ? "Fx|Reverb|Stereo" : "Fx|EQ|Mono"));
         }
     }

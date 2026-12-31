@@ -156,8 +156,12 @@ automation and stereo export still need hardware verification.
 Look for **Stereo** after the Teletronix LA-2A Gray, Silver, Legacy or
 LA-2 name. Each uses one DSP instance on Virtual 1/2 or 3/4. Peak Reduction
 and Gain act on both channels. The LA-2A variants also expose Comp/Limit.
-Gray, Silver and LA-2 have Emphasis. Earlier mono projects keep their
-own class IDs. Stereo requires the optional
+Gray, Silver and LA-2 have Emphasis.
+
+The **1176SE Legacy Stereo**, **1176 Rev A Stereo** and **1176AE Stereo**
+inserts use a single instance per pair. Input, Output, Attack, Release
+and Ratio follow the corresponding mono edition's automation grid.
+Earlier mono projects keep their own class IDs. Stereo requires the optional
 [four-lane service profile](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session).
 The owner checks both returns for matching latency before activation.
 Software tests cover routing, control messages and delayed bypass.

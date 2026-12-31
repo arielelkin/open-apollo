@@ -509,6 +509,9 @@ class Install(Offline):
     def test_legacy_optical_pair_uses_its_own_smaller_module_set(self):
         self.check_stereo_install("la2ast", "gray_stereo.py")
 
+    def test_collection_fet_pair_uses_pinned_stereo_bank(self):
+        self.check_stereo_install("revast", "fet_stereo.py")
+
     def check_stereo_install(self, key, adapter):
         modules = profile.PAIRED[key].modules
         engine = self.base / "mixer-engine"

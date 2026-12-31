@@ -155,7 +155,7 @@ def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False, pair=None):
     assert host.uploads == len(bundle.modules)
     if pair is not None:
         modules, rows, scratch = host.pool_request(bundle.modules)
-        assert len(modules) == {"eqpst": 7, "la2ast": 3}.get(key, 10)
+        assert len(modules) == {"eqpst": 7, "la2ast": 3, "1176sest": 7, "revast": 11, "aest": 11}.get(key, 10)
         assert len(rows) == host.fills and len(scratch) == 3
         assert rig.driver.create.call_args.kwargs["input_pair"] == [24 + 2 * pair, 25 + 2 * pair]
     rig.ops = live_ops if streaming else 8
@@ -263,7 +263,7 @@ def test_four_lane_lease(key, rig, monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("lane, capacity", [(0, 1), (0, 2), (1, 4), (3, 4)])
-@pytest.mark.parametrize("key", ("eqpst", "grayst", "silverst", "la2st", "la2ast"))
+@pytest.mark.parametrize("key", sorted(d.PAIRED_MODULES.keys() - {"bx20st"}))
 def test_pair_requires_aligned_four_lane_owner(rig, lane, capacity, key):
     bundle = d.Bundle(b"", b"", b"", {}, key)
     with pytest.raises(ValueError, match="aligned four-lane"):
@@ -272,7 +272,7 @@ def test_pair_requires_aligned_four_lane_owner(rig, lane, capacity, key):
     rig.driver.create.assert_not_called()
 
 
-@pytest.mark.parametrize("key", ("eqpst", "grayst", "silverst", "la2st", "la2ast"))
+@pytest.mark.parametrize("key", sorted(d.PAIRED_MODULES.keys() - {"bx20st"}))
 @pytest.mark.parametrize("pair", (0, 1))
 def test_pair_lease(key, pair, rig, monkeypatch):
     variable = "OA_TEST_" + key.upper()

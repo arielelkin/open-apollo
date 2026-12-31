@@ -505,7 +505,16 @@ control digests. Both pairs must use identical module files within a title.
 | LA-2 | `la2st` | 44 | 2130 | 10 |
 | LA-2A Legacy | `la2ast` | 45 | 2075 | 3 |
 
-Each class authorizes only its installed stereo profile. Mono and Console
+The optional **1176 stereo** profiles use the same paired layout.
+
+| Edition | Key | Class | Render ID | Extra modules |
+|---|---|---:|---:|---:|
+| 1176SE Legacy | `1176sest` | 46 | 2070 | 7 |
+| 1176 Rev A | `revast` | 47 | 2120 | 11 |
+| 1176AE | `aest` | 48 | 2120 | 11 |
+
+All seven use title-specific startup and control banks for both pairs.
+Each class selects only its installed stereo profile. Mono and Console
 input processing have separate profiles. Stereo testing so far is offline.
 
 One class 11 instance occupies Virtual 1/2 or 3/4. Use lane index 0 or 2

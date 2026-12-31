@@ -223,6 +223,45 @@
     "labels": ["Peak Reduction", "Gain", "Comp/Limit"],
     "steps": [[], [], ["Comp", "Limit"]]
   },
+  "1176sest": {
+    "ids": ["input", "output", "attack", "release", "ratio"],
+    "strides": [64, 64, 64, 64, 1],
+    "title": "UAD UA 1176SE Legacy",
+    "id": 2070,
+    "code": 46,
+    "channels": 2,
+    "ordinals": [0, 1, 2, 3, 4],
+    "maxima": [32768, 32768, 32768, 32768, 4],
+    "defaults": [16384, 20480, 16384, 21823, 0],
+    "labels": ["Input", "Output", "Attack", "Release", "Ratio"],
+    "steps": [[], [], [], [], ["4:1", "8:1", "12:1", "20:1", "ALL"]]
+  },
+  "revast": {
+    "ids": ["input", "output", "attack", "release", "ratio"],
+    "strides": [1024, 1024, 8192, 8192, 1],
+    "title": "UAD UA 1176 Rev A",
+    "id": 2120,
+    "code": 47,
+    "channels": 2,
+    "ordinals": [0, 1, 2, 3, 4],
+    "maxima": [32768, 32768, 32768, 32768, 10],
+    "defaults": [4424, 22667, 16384, 21822, 1],
+    "labels": ["Input", "Output", "Attack", "Release", "Ratio"],
+    "steps": [[], [], [], [], ["None", "4:1", "8:1", "12:1", "20:1", "4:1+8:1", "8:1+12:1", "12:1+20:1", "4:1+12:1", "8:1+20:1", "4:1+20:1"]]
+  },
+  "aest": {
+    "ids": ["input", "output", "attack", "release", "ratio"],
+    "strides": [1024, 1024, 8192, 8192, 1],
+    "title": "UAD UA 1176AE",
+    "id": 2120,
+    "code": 48,
+    "channels": 2,
+    "ordinals": [0, 1, 2, 3, 4],
+    "maxima": [32768, 32768, 32768, 32768, 10],
+    "defaults": [3769, 26527, 16384, 21822, 1],
+    "labels": ["Input", "Output", "Attack", "Release", "Ratio"],
+    "steps": [[], [], [], [], ["None", "2:1", "4:1", "8:1", "20:1", "2:1+4:1", "4:1+8:1", "8:1+20:1", "2:1+8:1", "4:1+20:1", "2:1+20:1"]]
+  },
   "maag": {
     "title": "UAD Maag EQ4",
     "id": 2153,

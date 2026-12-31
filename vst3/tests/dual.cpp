@@ -111,6 +111,8 @@ struct Track {
             check(ticket[4] == 8192 && ticket[5] == (code == 44 ? 16384u : 1u));
             check(ticket[6] == (code <= 43 ? 16384u : 0u) && !ticket[7]);
         }
+        if (code >= 46 && code <= 48 && ticket[3] == 8192)
+            check(ticket[4] == 16384 && ticket[5] == 8192 && ticket[6] == 8192 && ticket[7] == 3);
         previous = ticket[3];
         uint32_t ack[]{ticket[0], ticket[1], ticket[2], 1, sequence * 100};
         check(send(edits, ack, sizeof(ack), MSG_NOSIGNAL) == sizeof(ack));
@@ -751,8 +753,16 @@ int main(int argc, char** argv) {
             tracks[2] = &master;
             command(master.message(1));
             activate(master);
-            master.plugin.setKnob(0, master.knob = 4096);
-            if (pairCode != 12) {
+            // A 4096 FET input maps to the exact factory value on two
+            // Collection variants. Send a distinct representable edit.
+            const bool fet = pairCode >= 46 && pairCode <= 48;
+            master.plugin.setKnob(0, master.knob = fet ? 8192 : 4096);
+            if (fet) {
+                master.plugin.setKnob(1, 16384);
+                master.plugin.setKnob(2, 8192);
+                master.plugin.setKnob(3, 8192);
+                master.plugin.setKnob(4, 3);
+            } else if (pairCode != 12) {
                 master.plugin.setKnob(1, 8192);
                 master.plugin.setKnob(2, pairCode == 44 ? 16384 : 1);
                 if (master.spec.limits[3])

@@ -121,12 +121,13 @@ class Bundle:
 PAIRED_MODULES = {
     "bx20st": "bx20_stereo", "eqpst": "eqp_stereo",
     **dict.fromkeys(("grayst", "silverst", "la2st", "la2ast"), "gray_stereo"),
+    **dict.fromkeys(("1176sest", "revast", "aest"), "fet_stereo"),
 }
 
 
 def paired_profile(key):
     module = import_module(PAIRED_MODULES[key])
-    return module.for_key(key) if PAIRED_MODULES[key] == "gray_stereo" else module
+    return module if key in ("bx20st", "eqpst") else module.for_key(key)
 
 
 def input_files(key, data):
