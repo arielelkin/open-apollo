@@ -59,14 +59,35 @@ pub enum InputEffect {
     Legacy1176,
     Neve88Legacy,
     Neve88,
+    Catalog(&'static str),
 }
 
 impl InputEffect {
+    /// Resolve against the embedded catalog only. The owner still has to
+    /// offer this exact route and confirm its bank before it can be edited.
+    pub fn lookup(key: &str) -> Option<Self> {
+        Some(match key {
+            "1176" => Self::Legacy1176,
+            "neve88legacy" => Self::Neve88Legacy,
+            "neve88" => Self::Neve88,
+            _ => {
+                let (name, entry) = CLASSICS.as_object()?.get_key_value(key)?;
+                if !(1..=64).contains(&entry["ids"].as_array()?.len()) { return None; }
+                Self::Catalog(name)
+            }
+        })
+    }
+
+    pub fn is_neve(self) -> bool {
+        matches!(self, Self::Neve88Legacy | Self::Neve88)
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Self::Legacy1176 => "1176LN Legacy",
             Self::Neve88Legacy => "Neve 88RS Legacy",
             Self::Neve88 => "Neve 88RS",
+            Self::Catalog(_) => self.catalog()["title"].as_str().unwrap(),
         }
     }
 
@@ -75,6 +96,7 @@ impl InputEffect {
             Self::Legacy1176 => &Value::Null,
             Self::Neve88Legacy => &CLASSICS["neve88legacy"],
             Self::Neve88 => &CLASSICS["neve88"],
+            Self::Catalog(key) => &CLASSICS[key],
         }
     }
 
@@ -115,13 +137,13 @@ impl InputEffect {
 /// A bounded snapshot. Never expose the unreported tail to an older owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputPositions {
-    values: [u32; 39],
+    values: [u32; 64],
     len: usize,
 }
 
 impl InputPositions {
     pub const fn new<const N: usize>(values: [u32; N]) -> Self {
-        let mut positions = Self { values: [0; 39], len: N };
+        let mut positions = Self { values: [0; 64], len: N };
         positions.values.split_at_mut(N).0.copy_from_slice(&values);
         positions
     }
@@ -155,17 +177,12 @@ impl<'a> InputEditor<'a> {
     fn parse(editor: &'a Value, key: &str, mode: &'a str) -> Option<Self> {
         let (name, suffix) = key.rsplit_once('-')?;
         if !matches!((suffix, mode), ("rec","REC") | ("mon","MON")) { return None; }
-        let effect = match name {
-            "1176" => InputEffect::Legacy1176,
-            "neve88legacy" => InputEffect::Neve88Legacy,
-            "neve88" => InputEffect::Neve88,
-            _ => return None,
-        };
+        let effect = InputEffect::lookup(name)?;
         let number = |v: &Value| u32::try_from(v.as_u64()?).ok();
         let generation = number(&editor["generation"])?;
         let values = editor["positions"].as_array()?;
-        if generation == 0 || (values.len() != 5 && values.len() != effect.count()) { return None; }
-        let mut positions = InputPositions { values: [0; 39], len: values.len() };
+        if generation == 0 || (values.len() != effect.count() && !(effect.is_neve() && values.len() == 5)) { return None; }
+        let mut positions = InputPositions { values: [0; 64], len: values.len() };
         if positions.len > positions.values.len() { return None; }
         for (k, pos) in positions.iter_mut().enumerate() {
             *pos = number(&values[k])?;
@@ -490,7 +507,7 @@ impl Desktop {
         if !self.has_input_fx() { return None; }
         let slot = self.status.get("input_fx")?.get(index)?;
         let offered = slot.get("choices")?.as_array()?;
-        if offered.len() > 8 { return None; }
+        if offered.len() > 128 { return None; }
         let mut choices = Vec::with_capacity(offered.len());
         for choice in offered {
             let id = choice["id"].as_str()?;
@@ -697,6 +714,49 @@ fn same_input_menu(a: &Value, b: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn catalog_banks_require_exact_route_and_all_confirmed_cells() {
+        let mut choices = Vec::new();
+        for (key, entry) in CLASSICS.as_object().unwrap() {
+            let effect = InputEffect::lookup(key).unwrap();
+            let editor = json!({"generation":9,"positions":entry["defaults"],"pending":false,"reason":null});
+            for route in ["mon", "rec"] {
+                let id = format!("{key}-{route}");
+                let mode = if route == "mon" { "MON" } else { "REC" };
+                choices.push(json!({"id":id,"name":format!("{} · {mode}", effect.title())}));
+                let fx = InputEditor::parse(&editor, &id, mode).unwrap();
+                assert!(!fx.can_meter());
+                assert_eq!(effect, fx.effect);
+                assert_eq!(fx.positions.len(), effect.count());
+                for (i, &v) in fx.positions.iter().enumerate() {
+                    let max = effect.maximum(i);
+                    let stride = effect.stride(i);
+                    assert_eq!(max % stride, 0);
+                    assert!(max / stride <= u16::MAX as u32);
+                    let steps = entry["steps"][i].as_array().unwrap();
+                    assert!(steps.is_empty() || steps.len() == max as usize + 1);
+                    assert_eq!(v, effect.default_position(i));
+                    let target = effect.quantize(i, if v > max / 2 { 0. } else { 1. });
+                    assert!(fx.command(1, Some((i, target))).is_some());
+                    assert!(fx.command(1, Some((i, max + 1))).is_none());
+                }
+                let mut malformed = editor.clone();
+                malformed["positions"][0] = json!(effect.maximum(0) + 1);
+                assert!(InputEditor::parse(&malformed, &id, mode).is_none());
+                if !effect.is_neve() && effect.count() != 5 {
+                    malformed["positions"] = json!(vec![0; 5]);
+                    assert!(InputEditor::parse(&malformed, &id, mode).is_none());
+                }
+            }
+        }
+        let status = json!({"phase":"ready","input_fx":[{
+            "active":null,"mode":"mon","bypassed":false,"choices":choices,"reason":null
+        }]});
+        let d = Desktop { rx: mpsc::channel().1, status, close_pending: Cell::new(false),
+            session:1, menu_generation:0, awaiting_start:false };
+        assert_eq!(d.input_fx(0).unwrap().titles().count(), choices.len() / 2);
+    }
 
     #[test]
     fn extended_banks_accept_only_complete_confirmed_catalog_cells() {

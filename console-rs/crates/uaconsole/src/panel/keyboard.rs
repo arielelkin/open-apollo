@@ -93,9 +93,13 @@ impl Keyboard {
         true
     }
 
-    fn menu_index(&self, rows: &[Hit]) -> Option<usize> {
+    fn menu_index(&self, hits: &[Hit]) -> Option<usize> {
+        let rows = rows(hits);
         match self.menu_focus.as_ref()? {
-            MenuFocus::Search => rows.iter().position(|hit| !inserts::explicit_choice(hit)),
+            MenuFocus::Search => {
+                if &*hits.get(1)?.id.strip == inserts::MULTIPLE_RESULTS { return None; }
+                rows.iter().position(|hit| !inserts::explicit_choice(hit))
+            }
             MenuFocus::Hover(index, control) | MenuFocus::Navigation(index, control) => {
                 // Available actions can change without closing the menu.
                 rows.get(*index).filter(|hit| hit.id.control == *control).map(|_| *index)
@@ -170,7 +174,7 @@ impl Keyboard {
         if !hits.first().is_some_and(inserts::dismiss) { return false; }
         let rows = rows(hits);
         let next = rows.iter().position(|h| h.rect.contains(x, y));
-        if self.menu_index(rows) == next { return false; }
+        if self.menu_index(hits) == next { return false; }
         self.menu_focus = next.map(|i| MenuFocus::Hover(i, rows[i].id.control.clone()));
         true
     }
@@ -226,7 +230,7 @@ impl Keyboard {
             return None;
         }
         let rows = rows(hits);
-        let Some(hit) = self.menu_index(rows).map(|i| &rows[i]) else { return Some(vec![]) };
+        let Some(hit) = self.menu_index(hits).map(|i| &rows[i]) else { return Some(vec![]) };
         // Leave discrete buttons to key(), where auto-repeat is suppressed.
         if !matches!(hit.kind, HitKind::Knob { .. }) { return wheel.editing_insert().then(Vec::new); }
         wheel.editor_arrow(hit, key, shift, press)
@@ -244,13 +248,13 @@ impl Keyboard {
                 return actions;
             }
             if editor && matches!(key, ArrowDown | ArrowLeft | ArrowUp | ArrowRight) {
-                let Some(hit) = self.menu_index(rows).map(|i| &rows[i]) else { return vec![] };
+                let Some(hit) = self.menu_index(hits).map(|i| &rows[i]) else { return vec![] };
                 return inserts::editor::step_button(hit, matches!(key, ArrowUp | ArrowRight));
             }
             if matches!(key, Enter | Space) {
-                let hit = self.menu_index(rows).map_or(dismiss, |i| &rows[i]);
-                if inserts::explicit_choice(hit)
-                    && !matches!(self.menu_focus, Some(MenuFocus::Navigation(..))) {
+                let hit = self.menu_index(hits).map_or(dismiss, |i| &rows[i]);
+                if (!editor && matches!(self.menu_focus, Some(MenuFocus::Hover(..))))
+                    || (inserts::explicit_choice(hit) && !matches!(self.menu_focus, Some(MenuFocus::Navigation(..)))) {
                     return vec![];
                 }
                 if !editor || inserts::dismiss(hit) { self.menu_focus = None; }
@@ -261,7 +265,7 @@ impl Keyboard {
                 let n = rows.len();
                 let reverse = key == ArrowUp || (key == Tab && shift);
                 let advance = |i| if reverse { (i + n - 1) % n } else { (i + 1) % n };
-                let mut next = advance(self.menu_index(rows).unwrap_or(if reverse { 0 } else { n - 1 }));
+                let mut next = advance(self.menu_index(hits).unwrap_or(if reverse { 0 } else { n - 1 }));
                 // Full strips have both artwork and larger named controls.
                 // Tab through each parameter once, in the named controls' order.
                 if editor {
@@ -305,7 +309,7 @@ impl Keyboard {
     pub fn draw(&self, hits: &[Hit], list: &mut DrawList) {
         if hits.first().is_some_and(inserts::dismiss) {
             let rows = rows(hits);
-            if let Some(hit) = self.menu_index(rows).map(|i| &rows[i]) {
+            if let Some(hit) = self.menu_index(hits).map(|i| &rows[i]) {
                 let rect = hit.rect;
                 list.push(Draw::Fill { rect, color: houston::Rgba { a: 0.14, ..super::GREEN } });
                 list.push(Draw::Fill { rect: Rect { w: 2.0, ..rect }, color: super::GREEN });
