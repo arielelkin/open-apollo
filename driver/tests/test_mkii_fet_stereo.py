@@ -64,17 +64,24 @@ def paired_source(monkeypatch):
     assert len(words) == 500
     code += live.strips.c_words("timing", words).replace("const ", "")
     from grid_table import layout_for
-    for key, group, ones, size in (("inflator", 0, (10, 11), 40), ("envolution", 0, (8, 9), 140),
-                                   ("maag", 5, (35,), 12), ("helios", 0, (), 50),
-                                   ("pultecpro", 0, (29,), 31), ("pultecprost", 0, (), 28)):
+
+    def grid_frame(key, group, ones, size, *, advance=0, name=None):
         words = []
         layout = layout_for(key)
         for row, offset, count in layout.groups[group].writes:
-            data = ([layout.first - count] if count <= 0 else
+            data = ([layout.first + advance - count] if count <= 0 else
                     [0x3f800000 if offset + i in ones else 0 for i in range(count)])
             words.extend(_encode(row, offset, data))
         assert len(words) == size
-        code += live.strips.c_words(key, words).replace("const ", "")
+        return live.strips.c_words(name or key, words).replace("const ", "")
+
+    code += grid_frame("inflator", 0, (10, 11), 40)
+    code += grid_frame("envolution", 0, (8, 9), 140)
+    code += grid_frame("maag", 5, (35,), 12)
+    code += grid_frame("helios", 0, (), 50)
+    code += grid_frame("pultecpro", 0, (29,), 31)
+    code += grid_frame("pultecprost", 0, (), 28)
+    code += grid_frame("pultecprost", 1, (), 31, advance=3, name="stereo_meq")
     return code
 
 
@@ -247,6 +254,14 @@ static void run(const struct test_recipe *profile)
             const u32 zeros[16]={};
             unsigned len=data==pultecprost ? 5 : 8, other=data==pultecprost ? 8 : 5;
             assert(!read_bx(&q,13,23,zeros,len) && read_bx(&q,13,23,zeros,other)==-EPERM);
+            if (data==pultecprost) {
+                assert(!read_bx(&q,13,31,zeros,16) && !read_bx(&q,13,47,zeros,1));
+                assert(read_bx(&q,13,28,zeros,16)==-EPERM);
+                /* The MEQ still uses 31 words, with the sequence advanced by EQP. */
+                assert(stereo_meq[3]==45 && stereo_meq[30]==45);
+                assert(!edit_bx(&q,stereo_meq,ARRAY_SIZE(stereo_meq)) && in->mkii_sequence==48);
+                assert(edit_bx(&q,stereo_meq,ARRAY_SIZE(stereo_meq))==-EPERM);
+            }
         } else if (!ln) {
             const u32 zeros[16]={};
             unsigned len=data==inflator ? 10 : 16;
