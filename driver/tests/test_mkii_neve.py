@@ -102,7 +102,7 @@ def test_neve(monkeypatch):
             *[[3, 2048, 0x01000000 + k, 2] for k in (14, 15, 6, 7)], [1, 185, 8, 0],
             *[[2, 325 if i == 21 else 32, 0x06000000 + i + 100, 0] for i in range(7, 23)]]
     physical_calls = ''
-    for rid, nfixed in ((2080, 2), (2190, 7)):
+    for rid in (2080, 2190):
         cmd = [0x14000a, 0, 0xa4, 0x40000000, 1, 1, 0x22, 2, 0x83e, rid,
                0x140007, 0x01000000, 0xc, 0x40000000, 1, 1, 256,
                0x140006, 0x06000001, 2, 1, 1, 4]
@@ -138,11 +138,12 @@ def test_neve(monkeypatch):
             driver += live.strips.c_words(name, stage).replace('const ', '')
             physical_calls += (f'mic({rid}, {record}, {name}, ARRAY_SIZE({name}), '
                                f'mic_{rid}, ARRAY_SIZE(mic_{rid}));\n')
-        fixed = [0] * nfixed
-        digest = hashlib.sha256(struct.pack(f'<{nfixed}I', *fixed)).hexdigest()
-        suffix = ':' if rid == 2080 else ';'
-        profiles, n = re.subn(rf'"[0-9a-f]{{64}}" ?{suffix}', f'"{digest}"{suffix}', profiles)
-        assert n == 1
+    # Other effects have conditional pins too. Replace only the Neve pair.
+    legacy_pin = hashlib.sha256(bytes(2 * 4)).hexdigest()
+    modern_pin = hashlib.sha256(bytes(7 * 4)).hexdigest()
+    profiles, n = re.subn(r'(const char \*pin = legacy \?\s*)"[0-9a-f]{64}"\s*:\s*"[0-9a-f]{64}";',
+                          rf'\1"{legacy_pin}" : "{modern_pin}";', profiles)
+    assert n == 1
     monkeypatch.setattr(khost, 'body', lambda src: profiles if src == 'ua_mkii_classic.h' else body(src))
     driver += 'static struct ua_plugin_private fx_rows[] = {' + ','.join(
         '{' + ','.join(map(str, r)) + '}' for r in rows) + '};\n'
