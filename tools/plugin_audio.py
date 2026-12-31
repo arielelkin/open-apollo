@@ -74,12 +74,16 @@ def _weights(hz):
     return tuple(map(math.sin, radians)), tuple(map(math.cos, radians))
 
 
-class RecallMismatch(RuntimeError):
-    """Both response checks passed but the sample-null criterion did not."""
+class MeasurementFailure(RuntimeError):
+    """Keep completed channel measurements when the combined verdict fails."""
 
     def __init__(self, message, measured):
         super().__init__(message)
         self.measured = measured
+
+
+class RecallMismatch(MeasurementFailure):
+    """Both response checks passed but the sample-null criterion did not."""
 
 
 class SignalFault(RuntimeError):
@@ -166,6 +170,12 @@ def _null(reference, samples, factor=1.):
                max(map(abs, samples[len(reference):]), default=0.))
 
 
+def compare_prints(left, right, frames):
+    """Compare every shared frame and report each post-duration peak separately."""
+    overlap = max(abs(x - y) for x, y in zip(left, right))
+    return overlap, max(map(abs, left[frames:]), default=0.), max(map(abs, right[frames:]), default=0.)
+
+
 def validate_print(key, name, take, channels):
     """Check capture integrity on every lane before grading an effect response."""
     case = CASES[key]
@@ -238,25 +248,35 @@ def analyze(key, source, initial, edited, bypass, *, recall=None, software_only=
             result["simulator_max_error"] = errors
         else:
             test = _tail if case.kind in ("delay", "reverb") else _tones
-            result["response"] = test(key, side, dry, initial[side], edited[side], channels)
+            result["response"] = test(key, side, dry, initial[side], edited[side], channels, "edited")
             if recall is not None:
-                result["recall_response"] = test(key, side, dry, initial[side], recall[side], channels)
-                error = _null(edited[side][:case.frames], recall[side])
-                result["recall_max_error"] = error
+                result["recall_response"] = test(key, side, dry, initial[side], recall[side], channels, "recall")
+                # Require silence on both extensions even if the same tail repeats.
+                overlap, end_b, end_r = compare_prints(edited[side], recall[side], case.frames)
+                result.update(recall_overlap_max_error=overlap, edited_padding_peak=end_b,
+                              recall_padding_peak=end_r, recall_max_error=max(overlap, end_b, end_r))
         results.append(result)
-    if not software_only and channels == 2 and case.kind in ("reverb", "delay"):
-        left, right = edited
-        correlation = sum(x*y for x, y in zip(left, right)) / (len(left) * _rms(left) * _rms(right))
-        need(abs(correlation) < .9999, f"{key} collapsed wet outputs")
     measured = dict(key=key, layout=key if channels == 1 else case.stereo, rate=RATE,
                     software_only=software_only, frames=case.frames, channels=results,
                     evidence="simulated_transport" if software_only else "audio_screen",
                     control=case.control, initial=case.initial, edited=case.edited, kind=case.kind,
                     setup=case.setup, recall_checked=recall is not None)
+    if not software_only and channels == 2 and case.kind in ("reverb", "delay"):
+        measured["wet_correlation"] = {}
+        for name in ("edited", "recall"):
+            if name not in takes:
+                continue
+            left, right = takes[name]
+            correlation = sum(x*y for x, y in zip(left, right)) / (len(left) * _rms(left) * _rms(right))
+            measured["wet_correlation"][name] = correlation
+        for name, correlation in measured["wet_correlation"].items():
+            if not abs(correlation) < .9999:
+                raise MeasurementFailure(f"{key} collapsed wet outputs on {name}", measured)
     if not software_only and recall is not None:
         errors = [row["recall_max_error"] for row in results]
         if max(errors) >= 1e-5:
-            raise RecallMismatch(f"{key} recall diverged {errors}. Compare matched histories", measured)
+            raise RecallMismatch(f"{key} recall diverged or padding exceeded limit {errors}. "
+                                 "Check both padding peaks and compare matched histories", measured)
     return measured
 
 
@@ -286,9 +306,9 @@ def _window(signal, start_ms):
     return signal[start:start + 2 * WINDOW]
 
 
-def _tone_print(key, side, samples, channels):
+def _tone_print(key, side, samples, channels, name):
     """Measure without normalizing gain or searching for a better alignment."""
-    label = f"{key} {'LR'[side]}"
+    label = f"{key} {name} {'LR'[side]}"
     kind = CASES[key].kind
     frequencies = _frequencies(key, side)
     solo = _window(samples, _SOLOS[side] + 100)
@@ -299,12 +319,17 @@ def _tone_print(key, side, samples, channels):
     onset = next((i for i in range(search, start + WINDOW) if abs(samples[i]) > level * .1), None)
     limit = 2 * _MS if kind in ("treble_cut", "bass_cut", "subharmonic") else 8
     need(onset is not None and abs(onset - start) <= limit, f"{label} wet onset {onset}")
-    need(_peak(samples[:450 * _MS]) < 1e-5 and _peak(samples[2800 * _MS:]) < 1e-4,
-         f"{label} stray return")
+    end = CASES[key].frames
+    early, late = _peak(samples[:450 * _MS]), _peak(samples[2800 * _MS:end])
+    extension = max(map(abs, samples[end:]), default=0.)
+    need(early < 1e-5 and max(late, extension) < 1e-4,
+         f"{label} stray return (leading peak {early:.5g}, late peak {late:.5g}, extension peak {extension:.5g})")
     # Apply the same quiet limit between bursts. Allow the filter to settle
     # first, and inspect the last 5 ms before each subsequent burst.
-    gap_peak = max(_peak(samples[t * _MS - SHORT:t * _MS]) for t in (900, *_LEVELS))
-    need(gap_peak < 1e-4, f"{label} stray return between bursts")
+    gap_peak, edge, offset = max((abs(samples[t * _MS - i]), t, i)
+                                 for t in (900, *_LEVELS) for i in range(1, SHORT + 1))
+    need(gap_peak < 1e-4, f"{label} stray return between bursts "
+                         f"(peak {gap_peak:.5g}, frame -{offset} relative to {edge} ms)")
     result = dict(onset_offset_frames=onset - start, gap_peak=gap_peak)
     if channels == 2:
         other = _window(samples, _SOLOS[1 - side] + 100)
@@ -348,14 +373,15 @@ def _tone_print(key, side, samples, channels):
     return result
 
 
-def _tones(key, side, dry, initial, edited, channels):
+def _tones(key, side, dry, initial, edited, channels, name):
     kind = CASES[key].kind
-    a, b = (_tone_print(key, side, samples, channels) for samples in (initial, edited))
+    a = _tone_print(key, side, initial, channels, "initial")
+    b = _tone_print(key, side, edited, channels, name)
     changes = [[y - x for x, y in zip(left, right)]
                for left, right in zip(a["levels_dbfs"], b["levels_dbfs"])]
     result = dict(frequencies_hz=_frequencies(key, side), initial=a, edited=b, change_db=changes)
     quiet, loud = (row[0] for row in changes)
-    label = f"{key} {'LR'[side]}"
+    label = f"{key} {name} {'LR'[side]}"
 
     if key == "eqp":
         insertion = [level - _db(abs(dry[t * _MS]) / 2)
@@ -401,9 +427,9 @@ def _tones(key, side, dry, initial, edited, channels):
     return result
 
 
-def _tail(key, side, dry, initial, edited, channels):
+def _tail(key, side, dry, initial, edited, channels, name):
     """Check dry DSP Mix first. Preserve native delay on the compensated timeline."""
-    label = f"{key} {'LR'[side]}"
+    label = f"{key} {name} {'LR'[side]}"
     solo, both = (_HITS[i] * _MS for i in (side, 2))
     factor = initial[solo] / dry[solo]
     hits = []

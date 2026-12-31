@@ -152,13 +152,67 @@ class NegativeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Output step"):
             qa.analyze(key, dry, a, (scaled(a[0], .5),), dry)
 
+    def test_recall_accepts_unequal_silent_padding(self):
+        key = "1176"
+        dry, a, b = prints(key)
+        edited = (b[0] + array("f", [0.] * 2),)
+        recall = (b[0] + array("f", [0.] * 5),)
+        result = qa.analyze(key, dry, a, edited, dry, recall=recall)
+        row = result["channels"][0]
+        for field in ("recall_max_error", "recall_overlap_max_error",
+                      "edited_padding_peak", "recall_padding_peak"):
+            with self.subTest(field=field):
+                self.assertEqual(row[field], 0.)
+
+    def test_recall_rejects_nonsilent_padding_or_divergent_overlap(self):
+        key = "1176"
+        dry, a, b = prints(key)
+        for name, edited_padding, recall_padding, overlap, strict in (
+            ("edited only", [2e-5], [], 0., 2e-5),
+            ("recall only", [], [2e-5], 0., 2e-5),
+            ("identical", [2e-5], [2e-5], 0., 2e-5),
+            ("opposite", [6e-6], [-6e-6], 1.2e-5, 1.2e-5),
+        ):
+            with self.subTest(padding=name):
+                edited = (b[0] + array("f", edited_padding),)
+                recall = (b[0] + array("f", recall_padding),)
+                with self.assertRaisesRegex(qa.RecallMismatch, "recall diverged") as caught:
+                    qa.analyze(key, dry, a, edited, dry, recall=recall)
+                row = caught.exception.measured["channels"][0]
+                self.assertAlmostEqual(row["recall_max_error"], strict, places=11)
+                self.assertAlmostEqual(row["recall_overlap_max_error"], overlap, places=11)
+                self.assertAlmostEqual(row["edited_padding_peak"],
+                                       max(map(abs, edited_padding), default=0.), places=11)
+                self.assertAlmostEqual(row["recall_padding_peak"],
+                                       max(map(abs, recall_padding), default=0.), places=11)
+
+    def test_recall_rejects_collapsed_stereo_reverb(self):
+        dry, a, b = prints("realverb", 2)
+        mono = array("f", (x+y for x, y in zip(*b)))
+        recall = (mono, scaled(mono, .5))
+        with self.assertRaisesRegex(qa.MeasurementFailure, "collapsed wet outputs on recall") as caught:
+            qa.analyze("realverb", dry, a, b, dry, recall=recall)
+        self.assertNotIsInstance(caught.exception, qa.RecallMismatch)
+        measured = caught.exception.measured
+        self.assertAlmostEqual(measured["wet_correlation"]["recall"], 1.)
+        self.assertLess(abs(measured["wet_correlation"]["edited"]), .9999)
+        self.assertGreater(measured["channels"][0]["recall_overlap_max_error"], 1e-5)
+        json.dumps(measured, allow_nan=False)
+
     def test_corrupt_audio(self):
         dry, a, b = prints("la2")
         for ms in (900, 1400, 2100):
             dirty = a[0][:]
             dirty[ms * 48 - 1] = .125
-            with self.assertRaisesRegex(RuntimeError, "between bursts"):
+            with self.assertRaisesRegex(RuntimeError, rf"between bursts .*0\.125, frame -1 relative to {ms} ms"):
                 qa.analyze("la2", dry, (dirty,), b, dry)
+        dirty = a[0][:]
+        dirty[2800 * 48] = -.125
+        with self.assertRaisesRegex(RuntimeError, r"initial L stray return .*late peak 0\.125"):
+            qa.analyze("la2", dry, (dirty,), b, dry)
+        extension = a[0] + array("f", [.125])
+        with self.assertRaisesRegex(RuntimeError, r"recall L stray return .*late peak 0, extension peak 0\.125"):
+            qa.analyze("la2", dry, a, b, dry, recall=(extension,))
         for value in (float("nan"), float("inf"), -.9999, 0.):
             with self.subTest(value=value), self.assertRaises(qa.SignalFault):
                 broken = b[0][:]
@@ -235,12 +289,15 @@ class NegativeTests(unittest.TestCase):
             qa.analyze("realverb", dry, a, b, dry)
         dry, a, b = prints("realverb")
         b[0][-1] = .01
-        with self.assertRaisesRegex(RuntimeError, "unfinished tail"):
+        with self.assertRaisesRegex(RuntimeError, "edited L unfinished tail"):
             qa.analyze("realverb", dry, a, b, dry)
         dry, a, b = prints("realverb", 2)
         mono = array("f", (x+y for x, y in zip(*b)))
-        with self.assertRaisesRegex(RuntimeError, "collapsed wet"):
-            qa.analyze("realverb", dry, a, (mono, scaled(mono, .5)), dry)
+        with self.assertRaisesRegex(qa.MeasurementFailure, "collapsed wet outputs on edited") as caught:
+            qa.analyze("realverb", dry, a, (mono, scaled(mono, .5)), dry, recall=b)
+        correlations = caught.exception.measured["wet_correlation"]
+        self.assertAlmostEqual(correlations["edited"], 1.)
+        self.assertLess(abs(correlations["recall"]), .9999)
 
 
 if __name__ == "__main__":
