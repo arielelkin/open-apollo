@@ -97,8 +97,11 @@ pub(super) fn strip(
     };
 
     let mut left = face.x;
-    if let Some(panel) = artwork {
-        let art = Rect { w: (277. * scale).min(face.w * 0.3), ..face };
+    // Reserve room for the three named columns before sizing the artwork.
+    let text_width = 82. * GROUPS.len() as f32;
+    let art_width = (277. * scale).min(face.w * 0.3).min(face.w - text_width);
+    if let Some(panel) = artwork.filter(|_| art_width > 0.) {
+        let art = Rect { w: art_width, ..face };
         let values = positions
             .iter()
             .enumerate()

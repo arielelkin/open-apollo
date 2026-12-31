@@ -572,42 +572,104 @@ mod tests {
     #[test]
     #[ignore = "requires both locally imported Neve editions"]
     fn installed_extended_neve_maps_only_the_catalog_and_tracks_visible_controls() {
+        let frames = |ui: &Ui| ui.list.items.iter().filter_map(|d| {
+            if let Draw::Image { frame: Some(f), .. } = d { Some(f.index) } else { None }
+        }).collect::<Vec<_>>();
         let assets = assets();
         for effect in [InputEffect::Neve88Legacy, InputEffect::Neve88] {
             let fx = extended(effect);
             let mut editor = Editor::new(0, fx);
             assert!(editor.strip.is_some());
-            let mut ui = Ui::new(&assets);
-            editor.draw(&mut ui, AREA, fx);
-            let mut private = vec![false; effect.count()];
-            for hit in &ui.hits[2..ui.hits.len() - 1] {
-                assert_eq!(hit.id.strip, editor.target);
-                let k = match hit.id.control {
-                    Control::PluginParam(k) | Control::PluginStep(k, _) => k as usize,
-                    _ => panic!("unexpected vendor action"),
-                };
-                if hit.rect.center().0 < 290. {
-                    private[k] = true;
+            for (area, min_text_size, min_row_height) in [
+                (AREA, 11., 23.),
+                (Rect::new(75., 58., 308., 245.), 6., 9.),
+            ] {
+                let mut changed = fx;
+                changed.positions[12] = 1;
+                changed.positions[15] = 32768;
+                changed.positions[26] = 1;
+                let mut frame_sets = Vec::new();
+                for state in [fx, changed] {
+                    let mut ui = Ui::new(&assets);
+                    editor.draw(&mut ui, area, state);
+                    let text = |name| ui.list.items.iter().find_map(|draw| match draw {
+                        Draw::Text { text, rect, style, .. } if text == name => Some((*rect, style.size)),
+                        _ => None,
+                    }).unwrap_or_else(|| panic!("{effect:?} {area:?}: missing {name}"));
+                    for title in [effect.title(), "Input 1  ·  Slot 3", "UAD REC · Print FX"] {
+                        assert!(text(title).1 >= min_text_size, "{effect:?} {area:?}: {title}");
+                    }
+                    let columns = ["DYNAMICS", "EQUALIZER", "FILTERS & ROUTING"].map(|title| {
+                        let (rect, size) = text(title);
+                        assert!(size >= min_text_size, "{effect:?} {area:?}: {title} ({size})");
+                        rect.x
+                    });
+                    assert!(columns.windows(2).all(|pair| pair[0] < pair[1]));
+                    let hits = &ui.hits[2..ui.hits.len() - 1];
+                    let art_count = hits.len() - effect.count();
+                    let mut mapped = vec![false; effect.count()];
+                    let mut rows = vec![false; effect.count()];
+                    for (i, hit) in hits.iter().enumerate() {
+                        assert_eq!(hit.id.strip, editor.target);
+                        let k = match hit.id.control {
+                            Control::PluginParam(k) | Control::PluginStep(k, _) => k as usize,
+                            _ => panic!("unexpected vendor action"),
+                        };
+                        assert!(k < effect.count(), "{effect:?}: unknown control {k}");
+                        let value = state.positions[k];
+                        let max = effect.maximum(k);
+                        if let Control::PluginStep(_, next) = hit.id.control {
+                            assert_eq!(u32::from(next), 1 - value);
+                        } else {
+                            assert!(matches!(hit.kind, HitKind::Knob { value: v, .. } if v == f64::from(value) / f64::from(max)));
+                        }
+                        if i < art_count {
+                            assert!(hit.rect.max_x() <= columns[0]);
+                            mapped[k] = true;
+                        } else {
+                            assert!(!rows[k], "{effect:?}: duplicate named row {k}");
+                            rows[k] = true;
+                            let name = effect.catalog()["labels"][k].as_str().unwrap();
+                            let (caption, size) = text(name);
+                            assert!(size >= min_text_size, "{effect:?} {area:?}: {name} ({size})");
+                            assert!(hit.rect.h >= min_row_height);
+                            assert!(hit.rect.contains(caption.x, caption.y));
+                            let expected = if max == 1 {
+                                effect.catalog()["steps"][k][value as usize].as_str().unwrap().to_string()
+                            } else {
+                                format!("{:.1}%", value as f32 / max as f32 * 100.)
+                            };
+                            assert!(ui.list.items.iter().any(|draw| matches!(draw,
+                                Draw::Text { text, rect, style, align: Align::Right }
+                                    if *text == expected && rect.x + 0.01 >= caption.max_x()
+                                    && hit.rect.contains(rect.x, rect.y) && style.size >= min_text_size
+                            )), "{effect:?} {area:?}: {name} needs a readable {expected} readout");
+                            let (x, y) = hit.rect.center();
+                            let click = Interaction::default().pointer_down(&ui.hits, x, y, false);
+                            assert_eq!(click[0].id(), &hit.id);
+                            if max == 1 {
+                                assert_eq!(editor.edit(&click[0]), Some((k, 1 - value)));
+                            }
+                        }
+                    }
+                    let missing: Vec<_> = (0..effect.count()).filter(|&k| !mapped[k] || !rows[k]).collect();
+                    assert!(missing.is_empty(), "{effect:?} {area:?}: {missing:?}");
+                    let mut keyboard = Keyboard::default();
+                    for _ in 0..=effect.count() {
+                        keyboard.key(&ui.hits, NamedKey::Tab, false);
+                    }
+                    assert_eq!(keyboard.key(&ui.hits, NamedKey::Enter, false),
+                               [Action::Tap(ui.hits.last().unwrap().id.clone())]);
+                    frame_sets.push(frames(&ui));
                 }
+                assert_ne!(frame_sets[0], frame_sets[1]);
+                let mut bypassed = Ui::new(&assets);
+                editor.draw(&mut bypassed, area, InputEditor { bypassed: true, ..changed });
+                let labels = super::super::tests::labels(&bypassed);
+                assert!(labels.contains(&"Bypassed · Strip in REC"));
+                assert!(!labels.contains(&"UAD REC · Print FX"));
+                assert_eq!(bypassed.hits.len(), 3);
             }
-            let missing: Vec<_> = (0..effect.count()).filter(|&k| !private[k]).collect();
-            assert!(missing.is_empty(), "{effect:?}: {missing:?}");
-            let mut keyboard = Keyboard::default();
-            for _ in 0..=effect.count() {
-                keyboard.key(&ui.hits, NamedKey::Tab, false);
-            }
-            assert_eq!(keyboard.key(&ui.hits, NamedKey::Enter, false),
-                       [Action::Tap(ui.hits.last().unwrap().id.clone())]);
-            let old = ui.list.items;
-            let mut changed = fx;
-            changed.positions[12] = 1;
-            changed.positions[15] = 32768;
-            let mut updated = Ui::new(&assets);
-            editor.draw(&mut updated, AREA, changed);
-            let frames = |items: &[Draw]| items.iter().filter_map(|d| {
-                if let Draw::Image { frame: Some(f), .. } = d { Some(f.index) } else { None }
-            }).collect::<Vec<_>>();
-            assert_ne!(frames(&old), frames(&updated.list.items));
         }
     }
 
