@@ -792,7 +792,7 @@ static bool ua_mkii_insert_recipe(const struct ua_memspec_row *rows, unsigned in
 	u32 width = profile && profile->stereo ? 2 : 1;
 	u32 power[4] = {}, eq[26] = {};
 	bool input = profile && profile->input;
-	const struct ua_mkii_member *member = input ? ua_mkii_member(id) : NULL;
+	const struct ua_mkii_member *member = input && nr > 10 ? ua_mkii_member(id, nr - 10) : NULL;
 	bool record = input ? profile->record : h->mkii_record;
 	unsigned int effect = input ? 10 : ua_mkii_effect_row(h);
 	unsigned int i, len;
@@ -1889,7 +1889,7 @@ static bool ua_mkii_chain_service(struct ua_plugin_inst *in, unsigned int row,
 	for (pos = 0; pos < nw; pos += cmd[pos] & 0xffff)
 		if (cmd[pos + 1] < ((u32)p->base << 24) + 5 || cmd[pos + 1] >> 24 >= end)
 			return false;
-	*sequence = &chain->sequence[i];
+	*sequence = p->id == 2169 && nw == 24 ? &chain->raw_output[i] : &chain->sequence[i];
 	if (p->id != 2054)
 		return ua_mkii_live_write(p, cmd, nw, true, **sequence, advance);
 	*advance = 3;
@@ -2654,7 +2654,7 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 			    req.flags != (UA_PLUGIN_CREATE_F_STAGE | UA_PLUGIN_CREATE_F_CHAIN) ||
 			    (ua->host->mkii_virtual ?
 			     (!ua_mkii_virtual_synch(ua->host, req.reserved[0]) &&
-			      !(ua_mkii_member(req.render_id) &&
+			      !(ua_mkii_member(req.render_id, 0) &&
 				ua_mkii_input_synch(ua->host, req.reserved[0])) &&
 			      !((req.render_id == 2181 || req.render_id == 2067) &&
 				ua_mkii_stereo_synch(ua->host, req.reserved[0]))) :

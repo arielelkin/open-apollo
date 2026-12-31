@@ -107,6 +107,34 @@ static const struct ua_mkii_classic ua_mkii_inputs[] = {
 	  .pin = "fffc75bafaeaa4f77463e0ec549425fc3acd6dcf0bf43df008b014b1466bd0e9" },
 	{ .id = 2122, .first_sequence = 68, .input = true,
 	  .pin = "f42d197e0d2d7b4faf7bd34d8a9b917dfc225d14bdb9c516b2c79093d1ded24c" },
+	{ .id = 2121, .first_sequence = 2, .input = true, .record = true,
+	  .pin = "2924cb0392df03686fa07da05d36843d24fb421137569e440bf5d53d8c952075" },
+	{ .id = 2121, .first_sequence = 2, .input = true,
+	  .pin = "5c9bd5b41615c624f20afd7eb74890002f5c2dc745320983f1cd53f53a5b50cb" },
+	{ .id = 2204, .first_sequence = 2, .input = true, .record = true,
+	  .pin = "8e482dc812db72ffb0e41c63811acd8696229609390c0737d70cda2cb490bb9c" },
+	{ .id = 2204, .first_sequence = 2, .input = true,
+	  .pin = "c9379affb72a9fd0e1709e20e9e4562d7064edad2d1741191c79b94c342c1b75" },
+	{ .id = 2169, .first_sequence = 6, .input = true, .record = true,
+	  .pin = "f075ce72a9f671a2951c798663c115246e05f7ea5998792a05715ffbaf8d9320" },
+	{ .id = 2169, .first_sequence = 6, .input = true,
+	  .pin = "eeae046f2e5c0e993387503c3711ff3220477ac7ffacf679f50ef0f5f950826f" },
+	{ .id = 2226, .first_sequence = 1, .input = true, .record = true,
+	  .pin = "cbb662551fbc62e8762e34888f322c0c5b182d6e1a92f154370a13a2f2550722" },
+	{ .id = 2226, .first_sequence = 1, .input = true,
+	  .pin = "fec4d97cf14937ccbac8a86ad690db64cef9646317b50c3f5dedc8d0273c7a1c" },
+	{ .id = 2222, .first_sequence = 1, .input = true, .record = true,
+	  .pin = "32cbad7916e8737c09b5bb33a2d9cc6e093f4197c1321cae48bc2736653ccdb8" },
+	{ .id = 2222, .first_sequence = 1, .input = true,
+	  .pin = "fbe38804daf5eb018774f9ba9401e5ed79b53cc01b52a854fd016a393deeabaa" },
+	{ .id = 2091, .first_sequence = 21, .input = true, .record = true,
+	  .pin = "b375e2507d25a381fcba616b6a7a5c7090472480125519d3d1023528755b816c", .moog_se = true },
+	{ .id = 2091, .first_sequence = 21, .input = true,
+	  .pin = "cc748827cea35e6a889a911e03ce1fb16e17fae070534913d2fffcbeca749b06", .moog_se = true },
+	{ .id = 2091, .first_sequence = 21, .input = true, .record = true,
+	  .pin = "e5d694966f55b869bd36c6149731d3cf8ad289c36009facd2aaaf1c7a8c4df8d" },
+	{ .id = 2091, .first_sequence = 21, .input = true,
+	  .pin = "c8c306c9d0a602e872174a6f5bc1b8bd40d18ae2214e90316a8aa1a84a4f7196" },
 };
 
 /* Counts and module identities from the same checked transcripts. A label
@@ -134,14 +162,21 @@ static const struct ua_mkii_member ua_mkii_members[] = {
 	{ 136, 1096, 192, 9, 31, { 42, 43, 27, 12, 28, 2, 14 } }, /* helios */
 	{ 168, 1096, 192, 9, 31, { 44, 45, 27, 12, 28, 2, 14 } }, /* pultecpro */
 	{ 546, 448, 320, 16, 55, { 46, 6, 12, 13, 2, 21, 15, 16, 47, 19 } }, /* ua610b */
+	{ 104, 448, 192, 4, 0, { 48 } }, /* inflator */
+	{ 158, 448, 192, 4, 22, { 49 } }, /* envolution */
+	{ 194, 1024, 256, 14, 44, { 50, 51 } }, /* raw */
+	{ 887, 1276, 192, 10, 0, { 52 } }, /* subsynth */
+	{ 483, 1792, 1024, 10, 55, { 53, 54, 55, 56, 12, 13, 2, 57, 19, 21 } }, /* moogxl */
+	{ 164, 640, 336, 7, 0, { 58, 59, 56, 16, 57, 2, 60 } }, /* moogse */
+	{ 236, 2176, 336, 11, 55, { 58, 61, 56, 16, 57, 2, 55, 12, 13, 60, 19 } }, /* moog */
 };
 
-static const struct ua_mkii_member *ua_mkii_member(u32 id)
+static const struct ua_mkii_member *ua_mkii_member(u32 id, unsigned int rows)
 {
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(ua_mkii_members); i++)
-		if (ua_mkii_inputs[2 * i].id == id)
+		if (ua_mkii_inputs[2 * i].id == id && (!rows || ua_mkii_members[i].rows == rows))
 			return &ua_mkii_members[i];
 	return NULL;
 }
@@ -149,14 +184,16 @@ static const struct ua_mkii_member *ua_mkii_member(u32 id)
 struct ua_mkii_chain {
 	unsigned int count;
 	struct ua_mkii_classic effect[4];
-	u32 sequence[4];
+	u32 sequence[4], raw_output[4];
 };
 
 /* Disposable, kernel-only workspace. Never modify the submitted recipe. */
 #define UA_MIC_MODULES 5
 struct ua_mkii_single {
 	struct ua_memspec_row rows[38];
-	u32 cmd[83 + 639];
+	u32 cmd[UA_PLUGIN_CMD_WORDS_MAX];
+	/* Module labels span the catalog, independently of the per-CREATE cap. */
+	u8 index[256], candidate[256];
 	u8 sha[UA_MIC_MODULES + 14][32];
 };
 
@@ -170,7 +207,6 @@ static bool ua_mkii_input_chain(struct ua_mkii_chain *chain,
 	struct ua_plugin_instance single = {};
 	unsigned int i, j, k, base = 10, extra = count - 1, modules = UA_MIC_MODULES;
 	unsigned int words = req->reserved[1], start, scratch1 = 0, scratch2 = 0;
-	u8 index[UA_PLUGIN_RES_MAX] = {};
 	int delay = 200;
 	u32 initial_delay = 0;
 	bool original = true, modern = false;
@@ -196,11 +232,17 @@ static bool ua_mkii_input_chain(struct ua_mkii_chain *chain,
 	one->cmd[7] = 2;
 	memcpy(one->cmd + 10, cmd + 10 + extra, (start - 10) * sizeof(*cmd));
 	for (i = 0; i < count; i++) {
-		const struct ua_mkii_member *m = ua_mkii_member(ids[i]);
+		const struct ua_mkii_member *m;
 		const struct ua_mkii_classic *p;
 		u32 shift = (base - 10) << 24;
-		unsigned int n;
+		unsigned int n, end = base + 1;
 
+		/* Moog and Moog SE share 2091 but have different row counts,
+		 * initializer lengths and delays. The next directory link delimits
+		 * this effect. Still require the exact reconstructed recipe below. */
+		while (end < req->n_private && rows[end].link != 10 + 2 * i)
+			end++;
+		m = ua_mkii_member(ids[i], end - base);
 		if (!m || 10u + m->rows > ARRAY_SIZE(one->rows) ||
 		    83u + m->words > ARRAY_SIZE(one->cmd) ||
 		    base + m->rows > req->n_private || rows[base].link != 8 + 2 * i ||
@@ -238,19 +280,17 @@ static bool ua_mkii_input_chain(struct ua_mkii_chain *chain,
 		if (one->cmd[n - 1] != (record && i == count - 1 ? 4 : 0))
 			goto out;
 		one->cmd[n - 1] = record ? 4 : 0;
-		/* Variants with the same board ID have identical geometry.
-		 * Select the implementation only by its full recipe digest. */
+		/* Only the full digest selects a variant of the same geometry. */
 		for (k = 0; k < ARRAY_SIZE(ua_mkii_members); k++) {
 			unsigned int used = modules;
-			u8 candidate[UA_PLUGIN_RES_MAX];
 
 			p = &ua_mkii_inputs[2 * k + !record];
-			if (p->id != ids[i])
+			if (p->id != ids[i] || ua_mkii_members[k].rows != m->rows)
 				continue;
-			memcpy(candidate, index, sizeof(candidate));
+			memcpy(one->candidate, one->index, sizeof(one->candidate));
 			m = &ua_mkii_members[k];
 			for (j = 0; j < ARRAY_SIZE(m->labels) && m->labels[j]; j++) {
-				u8 *at = &candidate[m->labels[j]];
+				u8 *at = &one->candidate[m->labels[j]];
 
 				if (!*at)
 					*at = used++;
@@ -262,7 +302,7 @@ static bool ua_mkii_input_chain(struct ua_mkii_chain *chain,
 			if (used <= req->n_resources &&
 			    ua_classic_recipe(p, &single, one->sha, one->rows, one->cmd)) {
 				modules = used;
-				memcpy(index, candidate, sizeof(index));
+				memcpy(one->index, one->candidate, sizeof(one->index));
 				break;
 			}
 		}
@@ -271,6 +311,8 @@ static bool ua_mkii_input_chain(struct ua_mkii_chain *chain,
 		chain->effect[i] = *p;
 		chain->effect[i].base = base;
 		chain->sequence[i] = p->first_sequence;
+		if (p->id == 2169)
+			chain->raw_output[i] = 14;
 		base += m->rows;
 		start += m->words;
 	}

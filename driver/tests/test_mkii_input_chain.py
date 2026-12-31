@@ -213,9 +213,42 @@ static void shifted_edits(void)
     p.la2=true;
     assert(!ua_mkii_live_write(&p,mode,13,true,1,&delta));
 }
+static void same_family_and_repeated_raw(void)
+{
+    assert(ua_mkii_member(2091,7)->latency==0 && ua_mkii_member(2091,11)->latency==55);
+    assert(!ua_mkii_member(2091,8));
+    struct ua_mkii_classic moog={.id=2091, .input=true, .base=17};
+    u32 delta=0, resonance[]={0x140004,0x1100002c,0,0x3f800000};
+    assert(ua_mkii_live_write(&moog,resonance,4,true,21,&delta) && !delta);
+    moog.moog_se=true;
+    assert(!ua_mkii_live_write(&moog,resonance,4,true,21,&delta));
+
+    struct ua_plugin_inst in={.started=true,.n_priv=38};
+    struct ua_mkii_chain *ch=&in.mkii_chain;
+    in.mkii_profile=ch->effect;
+    ch->count=2;
+    for (unsigned i=0;i<2;i++) {
+        ch->effect[i]=(struct ua_mkii_classic){.id=2169, .input=true, .base=10+14*i};
+        ch->sequence[i]=6;
+        ch->raw_output[i]=14;
+    }
+    u32 *seq, bit=0, expected=0;
+    u32 gain[]={0x140004,0x20000007,0,14, 0x140004,0x20000008,0,0, 0x140004,0x2000000a,0,14,
+                0x140004,0x23000007,0,15, 0x140004,0x23000008,0,0, 0x140004,0x2300000a,0,15};
+    assert(ua_mkii_chain_service(&in,0,0,0,gain,24,&seq,&delta,&bit,&expected));
+    assert(seq==&ch->raw_output[1] && delta==9);
+    *seq+=delta;
+    assert(!ua_mkii_chain_service(&in,0,0,0,gain,24,&seq,&delta,&bit,&expected));
+    assert(ch->raw_output[0]==14 && ch->sequence[1]==6);
+    for (unsigned pos=1;pos<24;pos+=4)
+        gain[pos]-=14u<<24;
+    assert(ua_mkii_chain_service(&in,0,0,0,gain,24,&seq,&delta,&bit,&expected));
+    assert(seq==&ch->raw_output[0]);
+}
 int main(void)
 {
     shifted_edits();
+    same_family_and_repeated_raw();
     run(false);
     run(true);
     return 0;
