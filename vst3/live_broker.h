@@ -349,7 +349,7 @@ class LiveBroker {
             const auto value = command.value & 0xffff;
             const bool ln = code == 13 || code == 14;
             if (position >= strip.count || strip.code(position) != code ||
-                (ln && knob > 4) || value > (knob == 4 ? (ln ? 4u : 1u) : 32768u) ||
+                (ln && knob > 4) || value > (knob == 4 && code <= 20 ? (ln ? 4u : 1u) : 32768u) ||
                 (command.op == inputMeter && (!ln || knob || value)))
                 return 1;
             return transact({command.op, strip.generation, command.value});
@@ -363,9 +363,16 @@ class LiveBroker {
         unsigned count = 0, words = (codes & 1) ? 79 : 83;
         for (auto rest = codes; rest; rest >>= 7) {
             unsigned code = rest & 127;
-            if (((code ^ codes) & 1) || (code != 13 && code != 14 && (code < 17 || code > 20)))
+            // REC/MON pairs 65..88 follow the physical service catalog.
+            constexpr unsigned classicWords[] = {448, 523, 114, 448, 448, 258, 114, 448, 448, 136, 168, 546};
+            if ((code ^ codes) & 1)
                 return 1;
-            words += code <= 14 ? 217 : code <= 18 ? 253 : 639;
+            if (code >= 65 && code < 65 + 2 * std::size(classicWords))
+                words += classicWords[(code - 65) / 2];
+            else if (code == 13 || code == 14 || (code >= 17 && code <= 20))
+                words += code <= 14 ? 217 : code <= 18 ? 253 : 639;
+            else
+                return 1;
             ++count;
         }
         if (words + count - 1 > 1016)

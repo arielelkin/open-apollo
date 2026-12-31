@@ -434,6 +434,12 @@ int main(int argc, char** argv) {
         input(4, 12, 0, 1);
         input(4, 2u << 16 | rec, 0, 1);
         constexpr unsigned chain = 0x80000000u | rec | (17u << 7) | (rec << 14);
+        constexpr unsigned grayLnEqp = 0x80000000u | 65u | (rec << 7) | (69u << 14);
+        input(8, grayLnEqp, 0, 0);
+        input(8, 0x80000000u | 66u | (68u << 7), 0, 1); // Gray and Maag exceed CREATE
+        input(8, 0x80000000u | 66u | (69u << 7), 0, 1); // different tap modes
+        input(8, 0x80000000u | 88u | (70u << 7), 0, 0);
+        input(8, 89u, 0, 1);
         input(8, chain, 0, 0);
         input(8, chain | rec << 21, 0, 3);
         input(4, chain | 0x20000000u, 0, 1);

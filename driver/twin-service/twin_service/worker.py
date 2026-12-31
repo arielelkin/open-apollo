@@ -14,7 +14,7 @@ import time
 
 from . import validation
 from .profile import (
-    BDF, DRIVER, FW, GREETING, HOLD, INPUT_FX, MOD, MODULE, NEVE88, PAIRED, PINS, RATE, ROOT, RULE,
+    BDF, DRIVER, FW, GREETING, HOLD, INPUT_FX, MOD, MODULE, NEVE88, PAIRED, PHYSICAL_CLASSICS, PINS, RATE, ROOT, RULE,
     absent, arrival, check_endpoint, discover, isolation_rules, need, parameters,
 )
 from .trusted import (
@@ -389,6 +389,10 @@ class Device:
                     or not authorized(ROOT / "desktop-live-inputs", "live inputs", self.relay_module_digest)):
                 return False
             key = key.split("-")[0]
+            if key in PHYSICAL_CLASSICS and not (
+                    self.insert.input_chains and self.insert.input_controls and
+                    authorized(ROOT / ("desktop-input-" + key), "physical insert", self.relay_module_digest)):
+                return False
             if self.insert.input_controls:
                 if not authorized(ROOT / "desktop-live-controls", "input controls", self.relay_module_digest):
                     return False

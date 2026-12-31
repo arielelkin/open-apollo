@@ -3,7 +3,7 @@
 
 import socket
 from types import SimpleNamespace
-from unittest.mock import call
+from unittest.mock import Mock, call, patch
 
 from test_worker import LiveOwner
 from twin_fakes import dsp_snapshot
@@ -36,6 +36,43 @@ class PhysicalInserts(LiveOwner):
         self.profiles["eqpst"] = SimpleNamespace(key="eqpst", code=12, render_id=2067, allowed=True,
                                                 modules={"eq": None})
         self.lease.load_bundle.side_effect = lambda key, **kwargs: self.profiles[key]
+
+    def test_physical_classic_needs_explicit_grant_and_matching_virtual_bank(self):
+        from twin_service import worker
+
+        self.owner.active_seat = Mock()
+        self.owner.relay_module_digest = "module"
+        self.owner.params["mkii_live_direct"] = "Y"
+        self.lease.input_chains = self.lease.input_controls = True
+
+        def permitted(key):
+            return worker.Device.title_authorized(self.owner, key)
+
+        grants = {"desktop-live-inputs", "desktop-live-controls", "desktop-live-chains", "desktop-gray"}
+        with patch.object(worker, "authorized", side_effect=lambda path, *_: path.name in grants) as auth:
+            self.assertTrue(permitted("gray"))
+            self.assertFalse(permitted("gray-rec"))
+            grants.add("desktop-input-gray")
+            self.assertTrue(permitted("gray-mon"))
+            self.assertIn(call(worker.ROOT / "desktop-input-gray", "physical insert", "module"),
+                          auth.call_args_list)
+            for name in sorted(grants):
+                grants.remove(name)
+                self.assertFalse(permitted("gray-mon"))
+                grants.add(name)
+
+    def test_serial_optical_and_fet_preflight_with_paired_spring(self):
+        slot = self.lease.inputs[0]
+        self.lease.slots[0].host = SimpleNamespace(code=11)
+        self.assertTrue(self.lease.fits(slot, 65, (69,)))
+        self.assertFalse(self.lease.fits(slot, 65, (79,)))
+        self.assertFalse(self.lease.fits(slot, 81, (71,)))
+        self.lease.slots[0].host = None
+        slot.host = SimpleNamespace(code=73)
+        slot.additional = (79,)
+        self.assertFalse(self.lease.fits(self.lease.slots[0], 11))
+        slot.host = None
+        slot.additional = ()
 
     def test_virtual_and_analog_share_uploads_but_keep_their_own_routes(self):
         self.exchange(4, 1, code=REC)

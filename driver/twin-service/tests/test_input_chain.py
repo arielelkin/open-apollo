@@ -11,7 +11,7 @@ class Packets(unittest.TestCase):
         for index in (0, 1):
             self.assertEqual(pack_input(index, [14]), index << 16 | 14)
             for n in range(1, 5):
-                for codes in product(INPUT_FX_CODES, repeat=n):
+                for codes in product((13, 14, 17, 18, 19, 20), repeat=n):
                     mixed = len({c % 2 for c in codes}) > 1
                     modern = sum(c in (19, 20) for c in codes)
                     legacy = sum(c in (17, 18) for c in codes)
@@ -24,7 +24,36 @@ class Packets(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     unpack_input(bad)
 
+    def test_physical_classic_packets(self):
+        for rec in range(65, 89, 2):
+            for mode in (0, 1):
+                codes = (rec + mode, 69 + mode)
+                self.assertEqual(unpack_input(pack_input(1, codes)), (1, codes))
+                self.assertFalse(valid_chain((codes[0], codes[1] ^ 1)))
+        self.assertTrue(valid_chain((65, 13, 69)))
+        self.assertTrue(valid_chain((70, 78, 84, 86)))
+        self.assertFalse(valid_chain((65, 67)))
+        self.assertFalse(valid_chain((68, 66)))
+        self.assertFalse(valid_chain((89,)))
+
     def test_all_positions_and_large_knobs(self):
         self.assertEqual(pack_control(1, 13, 0, 3, 2048), 13 << 20 | 1 << 19 | 3 << 16 | 2048)
         for args in product((0, 1), INPUT_FX_CODES, range(4), range(64), (0, 32768)):
             self.assertEqual(unpack_control(pack_control(*args)), args)
+
+    def test_classic_control_order_and_costs_match_catalog(self):
+        import json
+        from pathlib import Path
+        from twin_service import profile, validation
+
+        source = Path(__file__).resolve().parents[3]
+        specs = json.loads((source / "vst3/classics.json").read_bytes())
+        self.assertEqual(len(profile.PHYSICAL_CLASSICS), 12)
+        for key in profile.PHYSICAL_CLASSICS:
+            spec = specs[key]
+            cost = validation.INPUT_COST[key]
+            self.assertEqual(cost.startup.render_id, spec["id"])
+            self.assertEqual(len(cost.edits), len(spec["ordinals"]))
+            self.assertEqual(validation.INPUT_MAXIMA[key], tuple(spec["maxima"]))
+            self.assertEqual(len(set(validation._INPUT_MODULES[key])), cost.startup.modules)
+            self.assertEqual(profile.input_profiles({key}), (key + "-rec", key + "-mon"))

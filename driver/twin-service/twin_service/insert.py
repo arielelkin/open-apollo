@@ -12,7 +12,8 @@ import sys
 import time
 
 from . import validation
-from .profile import FW, INPUT_FX_CODES, MOD, PAIRED, PAIRED_CODES, ROOT, need, unpack_control, unpack_input
+from .profile import (FW, INPUT_FX, INPUT_FX_CODES, MOD, PAIRED, PAIRED_CODES, PHYSICAL_CLASSICS,
+                      ROOT, need, unpack_control, unpack_input, valid_chain)
 from .trusted import STAGE_MARKER, check_conflicts, clear_bills, trusted
 
 
@@ -30,7 +31,7 @@ def clear_resources():
         for path in (root, leaf.parent, leaf):
             trusted(path, directory=True)
         names = {path.name for path in leaf.iterdir()}
-        physical = [frozenset(MODULES)]
+        physical = {"1176": frozenset(MODULES)}
         for key in (*PROFILES, *PAIRED):
             if not (ROOT / ("desktop-" + key)).is_file():
                 continue
@@ -48,19 +49,23 @@ def clear_resources():
                 assets = files(key, start.read_bytes())
             known = {name: pin for name, pin in assets.items()
                      if name.endswith(".bill")}
-            if key + "-mon" in INPUT_FX_CODES.values():
-                physical.append(frozenset(known.values()))
+            if (key + "-mon" in INPUT_FX and
+                    (key not in PHYSICAL_CLASSICS or (ROOT / ("desktop-input-" + key)).is_file())):
+                physical[key] = frozenset(known.values())
             if names == known.keys():
                 pins = {pin: pin for pin in known.values()}
                 break
         else:
-            # At most two distinct physical title families fit the pinned
-            # startup buffer. Recover only complete unions of installed banks.
+            # Recover only exact unions of installed physical banks that fit
+            # a single CREATE. Repeated titles add no further modules.
             if (ROOT / "desktop-live-chains").is_file():
                 from itertools import combinations
-                for a, b in combinations(physical, 2):
-                    if names == {pin + ".bill" for pin in a | b}:
-                        pins = {pin: pin for pin in a | b}
+                for group in (g for n in range(2, 5) for g in combinations(physical, n)):
+                    if not valid_chain(tuple(INPUT_FX[key + "-rec"] for key in group)):
+                        continue
+                    union = {pin for key in group for pin in physical[key]}
+                    if names == {pin + ".bill" for pin in union}:
+                        pins = {pin: pin for pin in union}
                         break
     clear_bills(root, ("plugins", "modules"), pins)
 
@@ -471,11 +476,13 @@ class LiveInsertLease(InsertLease):
         # Exact exclusions for this pinned four-strip catalog. Two springs
         # need 8200 words in pool 2 (8188 usable). Spring + optical + FET
         # needs 16392 words in pool 0 (16382 usable), in any load order.
-        codes = [code, *(s.host.code for s in active)]
+        codes = [code, *additional, *(c for s in active for c in (s.host.code, *s.additional))]
         if 11 not in codes:
             return True
-        optical = any(c in (2, 3, 4) for c in codes)
-        fet = any(c in (6, 7) for c in codes)
+        ids = {validation.INPUT_COST[INPUT_FX_CODES[c].split("-")[0]].startup.render_id
+               for c in codes if c in INPUT_FX_CODES}
+        optical = 2130 in ids or any(c in (2, 3, 4) for c in codes)
+        fet = 2120 in ids or any(c in (6, 7) for c in codes)
         return codes.count(11) == 1 and not (optical and fet)
 
     def load(self, slot, code, additional=()):
@@ -630,10 +637,11 @@ class LiveInsertLease(InsertLease):
         else:
             # Reject an out-of-range knob on this member even when the
             # combined strip contains many more controls.
-            if knob >= len(validation.INPUT_COST[INPUT_FX_CODES[code].split("-")[0]].edits):
+            name = INPUT_FX_CODES[code].split("-")[0]
+            if knob >= len(validation.INPUT_COST[name].edits):
                 return 1
-            if ln:
-                limit = 4 if knob == 4 else 32768
+            if name in validation.INPUT_MAXIMA:
+                limit = validation.INPUT_MAXIMA[name][knob]
             else:
                 limit = 1 if knob in (4, 5, 8, 10, 12, 14, 16, 18, 20, 22, 24, 25, 26, 29, 30, 36, 37) else 32768
             if raw > limit:

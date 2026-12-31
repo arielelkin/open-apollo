@@ -45,8 +45,26 @@ INPUT_FX = MappingProxyType({
     "1176-rec": 13, "1176-mon": 14,
     "neve88legacy-rec": 17, "neve88legacy-mon": 18,
     "neve88-rec": 19, "neve88-mon": 20,
+    "gray-rec": 65, "gray-mon": 66,
+    "maag-rec": 67, "maag-mon": 68,
+    "eqp-rec": 69, "eqp-mon": 70,
+    "silver-rec": 71, "silver-mon": 72,
+    "la2-rec": 73, "la2-mon": 74,
+    "la2a-rec": 75, "la2a-mon": 76,
+    "1176se-rec": 77, "1176se-mon": 78,
+    "reva-rec": 79, "reva-mon": 80,
+    "ae-rec": 81, "ae-mon": 82,
+    "helios-rec": 83, "helios-mon": 84,
+    "pultecpro-rec": 85, "pultecpro-mon": 86,
+    "ua610b-rec": 87, "ua610b-mon": 88,
 })
 INPUT_FX_CODES = MappingProxyType({code: key for key, code in INPUT_FX.items()})
+PHYSICAL_CLASSICS = frozenset(key.split("-")[0] for key, code in INPUT_FX.items() if code >= 65)
+_INPUT_WORDS = {
+    "1176": 217, "neve88legacy": 253, "neve88": 639,
+    "gray": 448, "maag": 523, "eqp": 114, "silver": 448, "la2": 448, "la2a": 258,
+    "1176se": 114, "reva": 448, "ae": 448, "helios": 136, "pultecpro": 168, "ua610b": 546,
+}
 
 
 # Physical and DAW operations have separate namespaces. The original
@@ -60,9 +78,8 @@ def valid_chain(codes):
         return False
     # One Mic initializer (79 words for REC, 83 for MON), an extra
     # directory ID per additional title and the intact effect blocks.
-    sizes = {"1176": 217, "neve88legacy": 253, "neve88": 639}
     words = (79 if keys[0][1] == "rec" else 83) + len(keys) - 1
-    return words + sum(sizes[key] for key, _ in keys) <= 1016
+    return words + sum(_INPUT_WORDS[key] for key, _ in keys) <= 1016
 
 
 def pack_input(index, codes):

@@ -47,7 +47,60 @@ class PhysicalProfile(NamedTuple):
     edits: tuple  # (transactions, WRITE blocks) per logical knob
 
 
+# One label per distinct additional module in the pinned Mic recipes.
+# Repetitions and cross-family sharing both contribute a single upload.
+_INPUT_MODULES = {
+    "1176": (1, 2, 3),
+    "neve88legacy": (4, 5, 6, 7, 2, 8, 9, 10),
+    "neve88": (11, 6, 12, 13, 14, 2, 15, 5, 16, 7, 8, 17, 18, 19),
+    "gray": (20, 6, 12, 13, 14, 2, 21, 22, 19, 23),
+    "maag": (24,),
+    "eqp": (25, 26, 27, 12, 28, 2, 14),
+    "silver": (20, 6, 12, 13, 14, 2, 21, 22, 19, 29),
+    "la2": (20, 6, 12, 13, 14, 2, 21, 22, 19, 30),
+    "la2a": (31, 32, 2),
+    "1176se": (33, 34, 35, 8, 36, 2, 37),
+    "reva": (38, 12, 13, 6, 5, 2, 34, 14, 19, 39, 40),
+    "ae": (38, 12, 13, 6, 5, 2, 34, 14, 19, 39, 41),
+    "helios": (42, 43, 27, 12, 28, 2, 14),
+    "pultecpro": (44, 45, 27, 12, 28, 2, 14),
+    "ua610b": (46, 6, 12, 13, 2, 21, 15, 16, 47, 19),
+}
+
+
+INPUT_MAXIMA = {
+    "1176": (32768, 32768, 32768, 32768, 4),
+    "gray": (32768, 32768, 1, 32768),
+    "maag": (20, 20, 20, 20, 20, 20, 5, 1),
+    "eqp": (32768, 3, 32768),
+    "silver": (32768, 32768, 1, 32768),
+    "la2": (32768, 32768, 32768),
+    "la2a": (32768, 32768, 1),
+    "1176se": (32768, 32768, 32768, 32768, 4),
+    "reva": (32768, 32768, 32768, 32768, 10),
+    "ae": (32768, 32768, 32768, 32768, 10),
+    "helios": (7, 32768, 1, 10, 1, 32768),
+    "pultecpro": (32768, 3, 32768, 6, 10, 32768, 32768),
+    "ua610b": (4, 10, 10, 1, 32768),
+}
+
+
 INPUT_COST = {
+    "gray": PhysicalProfile(Charge(2130, 10, 18, 64, 32), 51, 5, ((15, 7), (13, 3), (13, 3), (12, 3))),
+    "maag": PhysicalProfile(Charge(2153, 1, 20, 45, 36), 36, 1,
+                            (*((7, 1),) * 5, (8, 2), (8, 2), (7, 1))),
+    "eqp": PhysicalProfile(Charge(2067, 7, 19, 41, 14), 29, 4, ((12, 3),) * 3),
+    "la2": PhysicalProfile(Charge(2130, 10, 18, 64, 32), 51, 5, ((15, 7), (13, 3), (12, 3))),
+    "la2a": PhysicalProfile(Charge(2075, 3, 15, 42, 18), 32, 2, ((8, 6),) * 3),
+    "1176se": PhysicalProfile(Charge(2070, 7, 14, 44, 12), 30, 6,
+                              ((15, 8), (15, 8), (12, 1), (12, 1), (17, 22))),
+    "reva": PhysicalProfile(Charge(2120, 11, 18, 71, 31), 50, 13,
+                            ((31, 50), (31, 50), (31, 100), (31, 100), (31, 50))),
+    "helios": PhysicalProfile(Charge(2077, 7, 19, 41, 16), 29, 4, ((13, 7),) * 6),
+    "pultecpro": PhysicalProfile(Charge(2076, 7, 19, 42, 16), 29, 5,
+                                 (*((14, 3),) * 4, *((13, 3),) * 3)),
+    "ua610b": PhysicalProfile(Charge(2122, 10, 26, 109, 30), 69, 32,
+                              ((62, 37), (46, 24), (46, 24), (39, 5), (39, 5))),
     "1176": PhysicalProfile(Charge(2054, 3, 16, 52, 18), 31, 13, ((31, 32),) * 5),
     # Per-index pre-checks, one submission, post-checks and four tap checks.
     # Preserve the same logical order as the independently pinned class and bank.
@@ -63,6 +116,8 @@ INPUT_COST = {
         *((36, 3),) * 4, (37, 7), (37, 7), (35, 3), (35, 3),
         *((54, 16),) * 3, *((38, 3),) * 4, *((53, 16),) * 3, (35, 3))),
 }
+INPUT_COST["silver"] = INPUT_COST["gray"]
+INPUT_COST["ae"] = INPUT_COST["reva"]
 
 
 class Insert(NamedTuple):
@@ -191,12 +246,7 @@ class Insert(NamedTuple):
         need(valid_chain(codes) and len(self.other_refusals) == len(self.additional), "invalid chain receipt")
         names = [INPUT_FX_CODES[c].split("-")[0] for c in codes]
         profiles = [INPUT_COST[name] for name in names]
-        # Distinct effects share one module with the LN or five between
-        # 88RS versions. Repeated titles share their entire module set.
-        distinct = set(names)
-        modules = sum(INPUT_COST[name].startup.modules for name in distinct)
-        if len(distinct) == 2:
-            modules -= 1 if "1176" in distinct else 5
+        modules = len({label for name in names for label in _INPUT_MODULES[name]})
         # One carrier (10 rows, 7 writes plus MON), one CREATE and
         # one teardown. Omit repeated head/strip reads (8 pre, 4 post).
         extra = len(self.additional)
