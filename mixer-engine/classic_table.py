@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Digest-bound Teletronix coefficients for one verified Virtual 1 lease.
+"""Digest-bound Teletronix coefficients for a verified mono or paired Virtual lease.
 
 Private tables contain data words only. The command shapes and observation
 windows are fixed here. A fresh table starts at the exact cold preset. The
@@ -30,11 +30,31 @@ _EMPHASIS = (((33, 7),), ((7, 1), (33, 8)))
 _LEGACY = (tuple((i, 1) for i in range(15, 19)), ((14, 6),))
 
 
+def stereo_pair(calls, render_id):
+    """Confirm a single wet stereo effect before START and on the live pair."""
+    action, recipe = calls[0]
+    pair = tuple(recipe["input_pair"])
+    if (action != "create" or recipe["render_id"] != render_id or recipe["dsp"] != 1
+            or recipe["stage"] is not True or recipe["chain"] is not True
+            or pair not in ((24, 25), (26, 27))
+            or [call[0] for call in calls if call[0] != "read"] != ["create", "start"]):
+        raise ValueError("unexpected stereo route")
+    split = calls.index(["start"])
+    for segment in (calls[1:split], calls[split+1:]):
+        if any(["read", r, w, values] not in segment for r, w, values in (
+                (0, 1, [2, 2]), (6, 1, [2, 2]), (1, 4, [0]), (6, 4, [4]),
+                (0, 7, [2110]), (0, 9, [render_id]))):
+            raise ValueError("unconfirmed stereo route")
+    if ["read", 1, 1, [2, 2]] not in calls[1:split]:
+        raise ValueError("unconfirmed stereo strip")
+    return pair
+
+
 def _layout(key):
     """Bank lengths and widths for the exact mapper data in controls.bin."""
     if key == "la2a":
         return ((2 * 513, 2), (513, 1))  # Peak × mode, independent Gain
-    if key not in _MAXIMA:
+    if key not in _MAXIMA and key != "grayst":
         raise ValueError("unsupported Teletronix class")
     return ((513, 20), (513, 1), (513, 7)) + (() if key == "la2" else ((2, 2),))
 
@@ -58,6 +78,9 @@ class _Table:
         self._legacy = key == "la2a"
         if startup[0][0] != "create" or startup[0][1]["render_id"] != (2075 if self._legacy else 2130):
             raise ValueError("unexpected startup family")
+        if key == "grayst":
+            stereo_pair(startup, 2130)
+            key = "gray"
         self._maxima = _MAXIMA[key]
         self._initial = self.values = initial
         if self.quantize(initial) != initial:

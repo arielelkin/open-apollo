@@ -40,7 +40,9 @@ def sweep(key, spec):
             yield i, top if (n ^ (n >> 1)) & (1 << i) else 0
 
 
-def capture(key, spec, state, driver, tx, confirm):
+def capture(key, spec, state, driver, tx, confirm, *, slot=v.VIRTUAL_SLOT, hidden=()):
+    maxima = spec["maxima"] + [top for top, _ in hidden]
+    unchanged = [value for _, value in hidden]
     values = spec["defaults"].copy()
     for i, raw in sweep(key, spec):
         default = spec["defaults"][i]
@@ -50,10 +52,10 @@ def capture(key, spec, state, driver, tx, confirm):
             continue
         values[i] = raw
         driver.calls.clear()
-        confirm(tx.control(v.VIRTUAL_SLOT, f"parameters/{i}/NormalizedValue", raw / spec["maxima"][i]))
-        actual = [round(state.get_value(f"{v.VIRTUAL_SLOT}/parameters/{j}/NormalizedValue") * top)
-                  for j, top in enumerate(spec["maxima"])]
-        if actual != values:
+        confirm(tx.control(slot, f"parameters/{i}/NormalizedValue", raw / spec["maxima"][i]))
+        actual = [round(state.get_value(f"{slot}/parameters/{j}/NormalizedValue") * top)
+                  for j, top in enumerate(maxima)]
+        if actual != values + unchanged:
             raise ValueError(f"{key} mapped positions differ at {i}={raw}")
         yield i, tuple(values) + (0,) * (5-len(values)), driver.calls.copy()
 

@@ -542,3 +542,32 @@ transactions across pairs, and replays all 4,356 LF Boost, Low Freq and
 HF Boost combinations against each plan. These checks cover staging and
 parameter mapping. Stereo separation, audible response and the DSP load
 still need measurement on a Twin.
+
+### Rehearsing a paired Teletronix LA-2A Gray offline
+
+Use the stereo bundle from the Gray mapping above. The mono and stereo
+descriptors both report 2×2 DSP I/O. The compiler also checks the host's
+stereo request, configured input width, 56 samples of effect latency and
+2,172 load units at 48 kHz. Each plan uses one Gray instance and one
+control bank on Virtual 1/2 or 3/4. The optional four-lane DAW profile
+requires a fresh board grant for ID 2130 on every CREATE.
+
+```bash
+(
+  set -e
+  umask 077
+  python3 -B mixer-engine/tools/build_gray_stereo.py --key grayst \
+    --bundle "$WORK/maps-gray/teletronix-la-2a-gray-stereo-runtime-bundle.json" \
+    --sdk "$WIN/Windows/System32/UAD2SDK.dll" --dsp "$WORK/firmware/dsp" \
+    --module-store "$WORK/plugins" --out "$WORK/grayst"
+  cd mixer-engine
+  OA_TEST_GRAYST="$WORK/grayst" python3 -B -m pytest -q tests/test_gray_stereo.py
+)
+```
+
+The compiler independently captures 1,867 edits per pair and requires
+identical writes and observations. Each bank is bound to the exact
+startup and input pair. Keep both directories private. The offline checks
+cover the stereo request, routing and controls. Hardware qualification
+still needs separate left and right probes, a one-sided transient to
+check linked gain reduction, measured transport delay and DSP load.

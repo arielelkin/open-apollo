@@ -7,7 +7,7 @@ Never splice individual responses or interpolate between captured cells.
 import hashlib
 import struct
 
-from classic_table import Edit, _encode, _observe, _startup_hash
+from classic_table import Edit, _encode, _observe, _startup_hash, stereo_pair as _stereo_pair
 
 
 _MAGIC = b"OAEQPV01"
@@ -80,22 +80,7 @@ class _Table:
 
 
 def stereo_pair(calls):
-    action, recipe = calls[0]
-    pair = tuple(recipe["input_pair"])
-    if (action != "create" or recipe["render_id"] != 2067 or recipe["dsp"] != 1
-            or recipe["stage"] is not True or recipe["chain"] is not True
-            or pair not in ((24, 25), (26, 27))
-            or [call[0] for call in calls if call[0] != "read"] != ["create", "start"]):
-        raise ValueError("unexpected EQP stereo route")
-    split = calls.index(["start"])
-    for segment in (calls[1:split], calls[split+1:]):
-        if any(["read", r, w, values] not in segment for r, w, values in (
-                (0, 1, [2, 2]), (6, 1, [2, 2]), (1, 4, [0]), (6, 4, [4]),
-                (0, 7, [2110]), (0, 9, [2067]))):
-            raise ValueError("unconfirmed EQP stereo route")
-    if ["read", 1, 1, [2, 2]] not in calls[1:split]:
-        raise ValueError("unconfirmed EQP stereo strip")
-    return pair
+    return _stereo_pair(calls, 2067)
 
 
 def load_table(raw_bytes, expected_sha256, *, key, startup):

@@ -138,6 +138,7 @@ MODULE_INFO(mkii_live_lanes, "2");
 MODULE_INFO(mkii_live_four, "1");
 MODULE_INFO(mkii_bx20st, "1");
 MODULE_INFO(mkii_eqpst, "1");
+MODULE_INFO(mkii_grayst, "1");
 /* Revision 2 pins the powered 2190 mix and starts EQ edits at 64. */
 MODULE_INFO(mkii_neve88, "3");
 MODULE_INFO(mkii_grid, "1");

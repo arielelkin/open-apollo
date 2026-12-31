@@ -340,13 +340,16 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 	static const struct ua_mkii_classic ln = {
 		.id = 2054, .pin = "1ddd004850257c1eb4cd10f3b6fbebf14071e462a5016dcc4f5cb7f0f97ad7f5"
 	};
-	/* Classes 11 and 12 are live only. Both aligned pairs share the
+	/* Paired titles are live only. Both aligned pairs share the
 	 * same recipe per effect. Check SYNCH separately. */
 	static const struct ua_mkii_classic paired[] = {
 		{ .id = 2181, .first_sequence = 23, .stereo = true,
 		  .pin = "38bf012ad638dd4eebe9e7926ef607ccbccde08dfb68523d765011a9efea48e6" },
 		{ .id = 2067, .first_sequence = 14, .stereo = true,
 		  .pin = "c2f73802ab8bdc08aa7eace748122002f6fd344fcb1c600797a7503ccf84c620" },
+		{ .id = 2130, .first_sequence = 1, .stereo = true,
+		  .pin = "600a3f9d64abd5c439edf204b844bf1561a2049265dca8398a8ef72705d04c61",
+		  .peak_tag = 0x5f3d6db0 }, /* LA-2A Gray */
 	};
 	/* Four-lane mono. Pin Virtual and ordinary Mic-strip taps separately.
 	 * On 2190 the offline Power On setter consumes sequence 63. EQ
