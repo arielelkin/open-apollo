@@ -17,6 +17,9 @@ pub const PIXELS_PER_LINE: f64 = 24.0;
 /// the movement waiting for dispatch, rather than the whole gesture.
 const OUTPUT_TICKS_PER_LINE: f64 = 4.0;
 const MAX_WHEEL_LINES: f64 = 3.0;
+// Spread three lines across a slow (~350 ms) panel dispatch. This is
+// an input rate limit only. No timer can advance a stopped wheel.
+const WHEEL_WINDOW: Duration = Duration::from_millis(350);
 
 /// Second press within [`DOUBLE_CLICK`] at (nearly) the same spot.
 #[derive(Default)]
@@ -54,7 +57,48 @@ struct Turn {
     steps: u16,
     position: f64,
     residual: f64,
+    pace: WheelPace,
     end: Instant,
+}
+
+#[derive(Default)]
+struct WheelPace {
+    direction: f64,
+    startup_lines: f64,
+    available: f64,
+}
+
+impl WheelPace {
+    fn limit(
+        &mut self, elapsed: Duration, direction: f64, rate: f64, ticks_per_line: f64, distance: f64, residual: f64,
+    ) -> f64 {
+        if self.direction != direction || elapsed >= Duration::from_millis(100) {
+            *self = Self { direction, ..Self::default() };
+        }
+        // Let two clicks through immediately. Count emitted ticks in
+        // wheel lines so splitting a click into pixels costs the same.
+        // A single large packet still consumes only one of the clicks.
+        // Shift reduces the ticks per click, not the available dispatch
+        // capacity. A slow fine scroll can fit every notch in that budget.
+        if self.startup_lines > 0.0 {
+            self.available += rate * MAX_WHEEL_LINES * elapsed.div_duration_f64(WHEEL_WINDOW);
+        }
+        let requested = distance.trunc().abs();
+        if self.startup_lines < 2.0 {
+            self.startup_lines += (requested / ticks_per_line).min(1.0);
+            self.available = self.available.min(1.0);
+            return distance;
+        }
+        // Save at most one tick of elapsed time, never rejected motion.
+        // Otherwise a full pending target can release a multi-tick jump.
+        let allowed = (self.available + 1e-12).floor().min(rate);
+        self.available = (self.available - requested.min(allowed)).clamp(0.0, 1.0);
+        // If a pixel packet would complete a tick too early, discard that
+        // packet without losing the fraction accumulated before it.
+        if requested <= allowed { distance }
+        else if allowed == 0.0 { residual }
+        else { direction * allowed }
+    }
 }
 
 impl Wheel {
@@ -109,13 +153,17 @@ impl Wheel {
     /// The front-panel encoders accept plain wheel. Preserve the mixer's
     /// existing Alt gesture for faders and other controls over scroll areas.
     pub fn scroll(&mut self, hits: &[Hit], pos: (f32, f32), lines: f64, fine: bool, alt: bool) -> Option<Vec<Action>> {
+        self.scroll_at(Instant::now(), hits, pos, lines, fine, alt)
+    }
+
+    fn scroll_at(&mut self, now: Instant, hits: &[Hit], pos: (f32, f32), lines: f64, fine: bool, alt: bool) -> Option<Vec<Action>> {
         if !lines.is_finite() || lines == 0.0 { return None; }
         let hit = hits.iter().rev().find(|h| h.rect.contains(pos.0, pos.1));
         // Preserve the original knob hit for double-click and drag. For a
         // wheel burst use the same fractional accumulator as panel encoders.
         let encoder = hit.and_then(editor::encoder);
         let hit = encoder.as_ref().or(hit);
-        let end = Instant::now() + Duration::from_millis(120);
+        let end = now + Duration::from_millis(120);
         if self.editing_insert() && self.turn.as_ref().is_some_and(|t| !hit.is_some_and(|h| h.id == t.id)) {
             return Some(vec![]);
         }
@@ -143,11 +191,12 @@ impl Wheel {
                     self.turn = Some(Turn {
                         arrow: None,
                         id: id.clone(), rect: hit.rect, position: *value,
-                        steps: *steps, residual: 0.0, end,
+                        steps: *steps, residual: 0.0, pace: WheelPace::default(), end,
                     });
                     actions.push(Action::GestureBegin(id.clone()));
                 }
                 let turn = self.turn.as_mut().unwrap();
+                let elapsed = end.saturating_duration_since(turn.end);
                 turn.end = end;
                 // The mixer interprets this entire gesture on its initial
                 // scale, even if a readback retires a step at the low end.
@@ -164,7 +213,8 @@ impl Wheel {
                 // On short banks a single step can already mean 5 dB or
                 // a new frequency. Never skip settings on one packet.
                 let cap = if insert && rate == 1.0 { 1.0 } else { MAX_WHEEL_LINES };
-                let ticks = lines.clamp(-cap, cap) * if fine { 1.0 } else { rate };
+                let ticks_per_line = if fine { 1.0 } else { rate };
+                let ticks = lines.clamp(-cap, cap) * ticks_per_line;
                 if turn.residual * ticks < 0.0 { turn.residual = 0.0; }
                 // Six one-pixel events make one output tick, subject to roundoff.
                 let sum = turn.residual + ticks;
@@ -177,10 +227,11 @@ impl Wheel {
                     // Keep the original LINE scale after it retires tick zero.
                     let sent = low + (value * f64::from(*steps)).round();
                     let limit = MAX_WHEEL_LINES * rate;
-                    sum.clamp(
+                    let distance = sum.clamp(
                         ((sent - limit).max(low) - current).min(0.0),
                         ((sent + limit).min(scale) - current).max(0.0),
-                    )
+                    );
+                    turn.pace.limit(elapsed, ticks.signum(), rate, ticks_per_line, distance, turn.residual)
                 };
                 turn.residual = distance.fract();
                 if distance.abs() >= 1.0 {
@@ -453,6 +504,146 @@ mod tests {
     }
 
     #[test]
+    fn sustained_shift_scroll_keeps_each_tick_within_the_output_budget() {
+        for name in ["level", "hp"] {
+            let id = ControlId { strip: format!("panel-first-{name}").into(), control: Control::MonitorLevel };
+            let hits = [Hit {
+                rect: Rect::new(0., 0., 10., 10.), id: id.clone(),
+                kind: HitKind::Encoder { value: 0.5, steps: 192, span: 300. },
+            }];
+            for sign in [-1., 1.] {
+                let mut wheel = Wheel::default();
+                let start = Instant::now();
+                for n in 0..12 {
+                    let now = start + Duration::from_millis(n * 50);
+                    let actions = wheel.scroll_at(now, &hits, (5., 5.), sign, true, false).unwrap();
+                    let Some(Action::Set(owner, v)) = actions.last() else { panic!("{name} lost tick {n}") };
+                    assert_eq!(owner, &id);
+                    assert_eq!((v * 192.).round(), 96. + (n + 1) as f64 * sign);
+                }
+                // With no further dispatch the next tick must still be held.
+                let now = start + Duration::from_millis(600);
+                assert!(wheel.scroll_at(now, &hits, (5., 5.), sign, true, false).unwrap().is_empty());
+                assert_eq!(wheel.finish(), Some(Action::GestureEnd(id.clone())));
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_output_clicks_match_whole_lines_before_pacing() {
+        for name in ["level", "hp"] {
+            let id = ControlId { strip: format!("panel-first-{name}").into(), control: Control::MonitorLevel };
+            let hits = [Hit {
+                rect: Rect::new(0., 0., 10., 10.), id: id.clone(),
+                kind: HitKind::Encoder { value: 0.5, steps: 192, span: 300. },
+            }];
+            for (packets, interval) in [(4, 8), (24, 2)] {
+                for (fine, ticks) in [(false, 4), (true, 1)] {
+                    for sign in [-1.0, 1.0] {
+                        let start = Instant::now();
+                        let mut wheel = Wheel::default();
+                        let mut current = 96.0;
+                        for packet in 1..=2 * packets {
+                            let now = start + Duration::from_millis(packet * interval);
+                            let lines = sign / packets as f64;
+                            let actions = wheel.scroll_at(now, &hits, (5., 5.), lines, fine, false).unwrap();
+                            if let Some(Action::Set(owner, v)) = actions.last() {
+                                assert_eq!(owner, &id);
+                                current = (v * 192.).round();
+                            }
+                            let expected = 96.0 + sign * (packet * ticks / packets) as f64;
+                            assert_eq!(current, expected, "{name} fine={fine} packet={packet}/{packets}");
+                        }
+                        assert_eq!(wheel.finish(), Some(Action::GestureEnd(id.clone())));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sustained_panel_wheel_spreads_steps_across_slow_dispatches() {
+        for (control, steps, rate) in [
+            (Control::Preamp("preamp_gain".into()), 55, 1),
+            (Control::MonitorLevel, 192, 4),
+        ] {
+            let id = ControlId { strip: "panel-first-gain1".into(), control };
+            for (period, lines, ack) in [
+                (25, 1.0, 280), (25, 1.0, 350), (25, -0.5, 350), (25, 0.25, 350), (50, -1.0, 350),
+            ] {
+                let mut wheel = Wheel::default();
+                let start = Instant::now();
+                let mut current = f64::from(steps / 2);
+                let mut sent = current;
+                let mut dispatch = None;
+                let mut moves = Vec::new();
+                for packet in 0..=1750 / period {
+                    let ms = packet * period;
+                    if let Some(due) = dispatch && ms >= due {
+                        sent = current;
+                        dispatch = Some(due + ack);
+                    }
+                    let hit = Hit {
+                        rect: Rect::new(0., 0., 10., 10.), id: id.clone(),
+                        kind: HitKind::Encoder { value: sent / f64::from(steps), steps, span: 300. },
+                    };
+                    let now = start + Duration::from_millis(ms);
+                    let actions = wheel.scroll_at(now, &[hit], (5., 5.), lines, false, false).unwrap();
+                    if let Some(Action::Set(owner, v)) = actions.last() {
+                        assert_eq!(owner, &id);
+                        let next = (v * f64::from(steps)).round();
+                        assert!((next - current) * lines > 0.0);
+                        assert!((next - sent).abs() <= 3.0 * f64::from(rate));
+                        if rate == 4 && period == 25 && lines == 1.0 && moves.len() >= 2 {
+                            assert_eq!(next - current, 1.0, "jump at {ms} ms");
+                        }
+                        current = next;
+                        if dispatch.is_none() {
+                            sent = current;
+                            dispatch = Some(ms + ack);
+                        }
+                        moves.push(ms);
+                    }
+                }
+                assert!(moves.len() >= 14, "{moves:?}");
+                let max_gap = if period == 25 { 125 } else { 150 };
+                assert!(moves.windows(2).all(|pair| pair[1] - pair[0] <= max_gap), "{moves:?}");
+                if rate == 1 && period == 50 {
+                    assert_eq!(&moves[..6], &[0, 50, 150, 250, 350, 500]);
+                }
+                assert_eq!(wheel.finish_if_due(wheel.deadline().unwrap()), Some(Action::GestureEnd(id.clone())));
+                assert!(!wheel.active());
+            }
+        }
+    }
+
+    #[test]
+    fn paced_wheel_reverses_immediately_and_respects_slow_clicks() {
+        let id = ControlId { strip: "panel-first-gain1".into(), control: Control::Preamp("preamp_gain".into()) };
+        let hits = [Hit {
+            rect: Rect::new(0., 0., 10., 10.), id: id.clone(),
+            kind: HitKind::Encoder { value: 20. / 55., steps: 55, span: 300. },
+        }];
+        let mut wheel = Wheel::default();
+        let start = Instant::now();
+        let mut scroll = |ms, lines| {
+            let now = start + Duration::from_millis(ms);
+            let actions = wheel.scroll_at(now, &hits, (5., 5.), lines, false, false).unwrap();
+            match actions.last() {
+                Some(Action::Set(_, v)) => Some((v * 55.).round() as i32),
+                _ => None,
+            }
+        };
+        assert_eq!(scroll(0, 1.), Some(21));
+        assert_eq!(scroll(25, 1.), Some(22));
+        assert_eq!(scroll(50, 1.), None);
+        assert_eq!(scroll(75, -1.), Some(21));
+        assert_eq!(scroll(175, -1.), Some(20));
+        assert_eq!(scroll(275, -1.), Some(19));
+        assert_eq!(scroll(375, -1.), Some(18));
+    }
+
+    #[test]
     fn continuous_wheel_follows_dispatch_without_banking_motion_while_busy() {
         for (name, control, steps, initial, rate) in [
             ("level", Control::MonitorLevel, 192, 96, 4),
@@ -462,12 +653,16 @@ mod tests {
             let id = ControlId { strip: format!("panel-first-{name}").into(), control };
             for sign in [1, -1] {
                 let mut wheel = Wheel::default();
+                let mut now = Instant::now();
                 let mut scroll = |sent: i32, lines: f64| {
                     let hit = Hit {
                         rect: Rect::new(0.0, 0.0, 10.0, 10.0), id: id.clone(),
                         kind: HitKind::Encoder { value: f64::from(sent) / f64::from(steps), steps, span: 300.0 },
                     };
-                    let actions = wheel.scroll(&[hit], (5.0, 5.0), f64::from(sign) * lines, false, false).unwrap();
+                    // Start each pair at a slow click interval within the
+                    // gesture. Pile up the busy packets at touchpad speed.
+                    now += Duration::from_millis(if lines == 2.0 { 119 } else { 5 });
+                    let actions = wheel.scroll_at(now, &[hit], (5.0, 5.0), f64::from(sign) * lines, false, false).unwrap();
                     match actions.as_slice() {
                         [] | [Action::GestureBegin(_)] => None,
                         [Action::Set(_, v)] | [Action::GestureBegin(_), Action::Set(_, v)] =>
