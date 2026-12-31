@@ -141,7 +141,8 @@ int main(int argc, char** argv) {
     const std::string_view mode = argc == 2 ? argv[1] : "";
     const bool dryHold = mode == "dry-tail" || mode == "cancel-tail";
     const bool queuedInput = mode == "input-queue" || mode == "input-stop";
-    const bool inputs = mode == "input" || mode == "input-fault" || queuedInput;
+    const bool monoTail = mode == "mono-tail";
+    const bool inputs = monoTail || mode == "input" || mode == "input-fault" || queuedInput;
     const bool eqpst = mode == "eqpst" || mode == "input";
     const bool stereo = eqpst || dryHold || mode == "tail" || mode == "stereo";
     check(argc == 1 || (argc == 2 && (stereo || mode == "four" || inputs)));
@@ -228,7 +229,7 @@ int main(int argc, char** argv) {
     };
     auto start = [&](LiveSession& session, char expected) {
         period = pilots = 0;
-        check(session.start(name.c_str(), eqpst ? "1176,gray,eqpst" : stereo ? "1176,gray,bx20st" : "1176,gray"));
+        check(session.start(name.c_str(), monoTail ? "1176,cs1,realverb,gray" : eqpst ? "1176,gray,eqpst" : stereo ? "1176,gray,bx20st" : "1176,gray"));
         char result = 0;
         while (recv(ready[1], &result, 1, MSG_DONTWAIT) < 0) {
             check(errno == EAGAIN && period < 1500);
@@ -291,13 +292,13 @@ int main(int argc, char** argv) {
     };
     auto activate = [&](Track& t) {
         t.edits = reply(service[1], t.message(1));
-        t.paused = t.code == 11;
+        t.paused = title(t.code).hasTail();
         command(t.message(2));
         if (t.paused) {
             // After switching the DSP back to wet a reflection on only
             // the right must restart the common half-second quiet window.
             check(send(t.edits, "W", 1, MSG_NOSIGNAL) == 1);
-            echoLane = t.lane + 1;
+            echoLane = t.lane + title(t.code).stereo;
             reflection = period + 74;
             char ack = 0;
             while (recv(t.edits, &ack, 1, MSG_DONTWAIT | MSG_TRUNC) < 0) {
@@ -317,12 +318,12 @@ int main(int argc, char** argv) {
     };
     auto release = [&](Track& t) {
         t.disconnect();
-        if (t.code == 11) {
-            echoLane = t.lane + 1;
+        if (title(t.code).hasTail()) {
+            echoLane = t.lane + title(t.code).stereo;
             reflection = period + 64;
         }
         command(t.message(3));
-        if (t.code == 11)
+        if (title(t.code).hasTail())
             check(period > reflection + rate / (2 * quantum));
         tracks[t.lane] = nullptr;
         close(t.edits);
@@ -412,6 +413,82 @@ int main(int argc, char** argv) {
         return 0;
     }
     activate(left);
+    if (monoTail) {
+        Track delay(1, 2, 28, 8192);
+        tracks[1] = &delay;
+        command(delay.message(1));
+        activate(delay);
+        release(delay);
+        Track reverb(1, 3, 37, 8192);
+        tracks[1] = &reverb;
+        command(reverb.message(1));
+        activate(reverb);
+        reverb.disconnect();
+        tracks[1] = nullptr;
+        echoLane = 1;
+        stuckRight = true;
+        run(150);
+        // One playing original and one draining reverb leave two free
+        // units. Console must get its answer while the reverb is ringing.
+        const auto start = period;
+        Message request{8, 1, (1u << 31) | (14 << 14) | (14 << 7) | 14};
+        check(send(console[1], &request, sizeof(request), MSG_NOSIGNAL) == sizeof(request));
+        command({0x80000008u, 1, 3}, console[1]);
+        // A fitting physical request must reach the serialized service too.
+        for (auto op : {4u, 5u}) {
+            request = {op, op - 2, 14};
+            check(send(console[1], &request, sizeof(request), MSG_NOSIGNAL) == sizeof(request));
+            command({op, 4, 14});
+            reply(service[1], {op, 4, 14});
+            command({op | 0x80000000u, op - 2, 0}, console[1]);
+        }
+        check(period < start + 500);
+        left.verified();
+
+        // Replacing a mono on a busy pair must preserve the other pair
+        // for a stereo bus rather than stranding two separate free lanes.
+        Track next(1, 5, 2, 2048);
+        tracks[1] = &next;
+        run(50);
+        check(next.plugin.state() == busyDSP);
+        stuckRight = false;
+        command(reverb.message(3));
+        check(period > start + rate / (2 * quantum));
+        reply(service[1], reverb.message(3));
+        command(next.message(1));
+        activate(next);
+        left.verified();
+        release(next);
+
+        // A canceled LOAD hasn't reached ACTIVATE yet. The same drain
+        // fence protects its owner, while unrelated traffic can proceed.
+        Track canceled(1, 6, 28, 8192);
+        tracks[1] = &canceled;
+        command(canceled.message(1));
+        canceled.edits = reply(service[1], canceled.message(1));
+        canceled.paused = true;
+        run(10);
+        canceled.disconnect();
+        tracks[1] = nullptr;
+        stuckRight = true;
+        run(120);
+        request = {4, 4, 14};
+        check(send(console[1], &request, sizeof(request), MSG_NOSIGNAL) == sizeof(request));
+        command({4, 7, 14});
+        reply(service[1], {4, 7, 14});
+        command({0x80000004u, 4, 0}, console[1]);
+        stuckRight = false;
+        command(canceled.message(3));
+        reply(service[1], canceled.message(3));
+        request = {5, 5, 14};
+        check(send(console[1], &request, sizeof(request), MSG_NOSIGNAL) == sizeof(request));
+        command({5, 7, 14});
+        reply(service[1], {5, 7, 14});
+        command({0x80000005u, 5, 0}, console[1]);
+        left.verified();
+        release(left);
+        return 0;
+    }
     if (inputs) {
         unsigned ticket = 0;
         auto input = [&](unsigned op, unsigned value, unsigned generation, unsigned result) {

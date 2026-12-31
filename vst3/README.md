@@ -71,6 +71,29 @@ and reuse of a middle slot. On the Twin all four paths calibrated,
 and 1176LN Legacy and Gray started. Only the two-lane session has
 verified simultaneous effect audio.
 
+### More than one effect on a track
+
+Use the DAW's processor box to add, move, remove or bypass each effect.
+Each mono VST3 uses its own Virtual lane. The DAW saves their order,
+automation and per-instance settings. Use a mono track for two mono
+inserts in sequence. A stereo host may ask for two mono instances per
+insert. Check the instance count before allocating the remaining lanes.
+
+Two instances of the actual 1176LN Legacy VST3 passed a software test
+with separate simulated returns. Swapping the order changed the result,
+all four bypass combinations worked and recalled edits remained
+independent. Each reported 12,288 frames of latency. At 48 kHz their
+combined delay is 512 ms. Leave DAW delay compensation on for playback
+and use direct monitoring for tracking. The serial case still needs a
+Twin and DAW check.
+
+CS-1 and RealVerb-Pro require a quiet return before lane reuse. Removing
+an insert disconnects its audible return immediately. The service keeps
+that lane charged until the tail settles, while other strips can still
+be edited. A mono replacement can wait to reuse the same pair and
+preserve an empty stereo pair. If the return never settles, the lane
+stays out of use for the session.
+
 ### Stereo spring return
 
 **Hardware validation blocked.** The first Twin MkII DUO trial could

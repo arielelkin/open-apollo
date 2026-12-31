@@ -129,9 +129,18 @@ class LiveBroker {
         if (usedCapacity() + (title.stereo ? 2 : 1) > lanes)
             return lanes;
         unsigned empty = lanes;
+        bool closingMate = false;
         for (unsigned i = 0; i < lanes; ++i) {
-            if (owners[i])
+            if (owners[i]) {
+                // A mono replacement can reuse this pair as soon as its
+                // tail is quiet. Do not split the last free stereo pair.
+                if (!title.stereo && lanes == 4 && owners[i ^ 1] &&
+                    slots[i ^ 1].phase.load() == LiveSlot::play) {
+                    const auto phase = slots[i].phase.load();
+                    closingMate |= phase == LiveSlot::drain || phase == LiveSlot::drained;
+                }
                 continue;
+            }
             if (title.stereo) {
                 if (!(i & 1) && i + 1 < lanes && !owners[i + 1])
                     return i;
@@ -142,7 +151,7 @@ class LiveBroker {
                 empty = i;
             }
         }
-        return empty;
+        return closingMate ? lanes : empty;
     }
 
     // Check lifetime even while the owner is authorizing an effect. A
@@ -501,7 +510,9 @@ class LiveBroker {
             if (phase == LiveSlot::failed)
                 return false;
         } while (!slot.phase.compare_exchange_weak(phase, LiveSlot::drain));
-        return retire(lane);
+        // The PCM side signals drained or held. Keep this owner charged
+        // while run() serves unrelated requests, as on a normal close.
+        return true;
     }
 
     // Sample the DAW's own missed-return counter while this lease is
@@ -514,12 +525,6 @@ class LiveBroker {
 
     bool retire(unsigned lane) {
         auto& slot = slots[lane];
-        while (slot.phase.load() != LiveSlot::drained) {
-            if (slot.phase.load() == LiveSlot::held)
-                return hold(lane);
-            if (!wait())
-                return false;
-        }
         if (transact(slot, release))
             return false;
         ::close(slot.edits);
@@ -571,11 +576,15 @@ class LiveBroker {
         while (wait(&candidate)) {
             for (unsigned i = 0; i < lanes; ++i) {
                 auto phase = slots[i].phase.load();
-                if (phase == LiveSlot::drain || phase == LiveSlot::drained ||
-                    (phase == LiveSlot::held && slots[i].edits >= 0)) {
+                // A return can ring for seconds. Do not block unrelated
+                // Console commands or leases while it settles. Only the PCM
+                // thread may declare the slot quiet enough to release.
+                if (phase == LiveSlot::drained) {
                     if (!retire(i))
                         return;
                     candidate = nullptr; // poll again after servicing the RPC
+                } else if (phase == LiveSlot::held && slots[i].edits >= 0 && !hold(i)) {
+                    return;
                 }
             }
             if (console.revents) {
