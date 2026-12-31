@@ -8,6 +8,10 @@
 #define UA_BX20_MATRIX 23u
 #endif
 
+#ifdef UA_PRECISION_DIAGNOSTIC
+#include "ua_mkii_precision.h"
+#endif
+
 const struct ua_mkii_classic *ua_mkii_classic_lookup(u32 code, u32 id)
 {
 	static const struct ua_mkii_classic profiles[] = {
@@ -141,6 +145,24 @@ static const struct ua_mkii_classic ua_mkii_inputs[] = {
 	  .pin = "e5d694966f55b869bd36c6149731d3cf8ad289c36009facd2aaaf1c7a8c4df8d" },
 	{ .id = 2091, .first_sequence = 21, .input = true,
 	  .pin = "c8c306c9d0a602e872174a6f5bc1b8bd40d18ae2214e90316a8aa1a84a4f7196" },
+#ifdef UA_PRECISION_DIAGNOSTIC
+	{ .id = 2062, .first_sequence = 102, .input = true, .record = true,
+	  .pin = "7aa20f709c96f326ac2f4997b057c6acb9ffaa696fa826aab0990cefbb7f69c9" },
+	{ .id = 2062, .first_sequence = 102, .input = true,
+	  .pin = "dac98357f57e2d56db6f35a4e525cbee2f03709b0e30a6d81030057cc35a0c7f" },
+	{ .id = 2063, .first_sequence = 32, .input = true, .record = true,
+	  .pin = "8ba07eba93a0de065a75ef9ba3bd8cc0d829281cb062e32bb230c44b3cf17477" },
+	{ .id = 2063, .first_sequence = 32, .input = true,
+	  .pin = "2e68bbe458ce11ec184b724bd9eb960e80f757c8490e628dbeffd7c178acdc6a" },
+	{ .id = 2063, .first_sequence = 26, .input = true, .record = true,
+	  .pin = "f36faa8cacdc091a73edfb2934a128a154a90faad00ffefe657290d076e55556" },
+	{ .id = 2063, .first_sequence = 26, .input = true,
+	  .pin = "de630d9d017e9bf8714f4416b3042caaad43b7fe364d7afb39da74b393788350" },
+	{ .id = 2061, .first_sequence = 20, .input = true, .record = true,
+	  .pin = "9ef3b8978fc88ab5f1b1a1cda2f3e8f2875f46932bbae09c9d2d6648f28cc257" },
+	{ .id = 2061, .first_sequence = 20, .input = true,
+	  .pin = "2e007cc60d1bcb2c08d31a6815b40cbd1ac88cb8326835dc8072b63a1788155d" },
+#endif
 };
 
 /* Counts and module identities from the same checked transcripts. A label
@@ -175,6 +197,12 @@ static const struct ua_mkii_member ua_mkii_members[] = {
 	{ 483, 1792, 1024, 10, 55, { 53, 54, 55, 56, 12, 13, 2, 57, 19, 21 } }, /* moogxl */
 	{ 164, 640, 336, 7, 0, { 58, 59, 56, 16, 57, 2, 60 } }, /* moogse */
 	{ 236, 2176, 336, 11, 55, { 58, 61, 56, 16, 57, 2, 55, 12, 13, 60, 19 } }, /* moog */
+#ifdef UA_PRECISION_DIAGNOSTIC
+	{ 189, 1608, 448, 1, 0, { 57, 63, 36, 35, 2, 8, 34, 64, 65, 6 } }, /* Channel Strip */
+	{ 111, 1736, 576, 3, 0, { 57, 66, 67, 68, 6, 2, 69 } }, /* Delay Mod */
+	{ 111, 1736, 576, 3, 0, { 57, 66, 67, 68, 6, 2, 69 } }, /* Delay Mod L */
+	{ 422, 448, 320, 24, 0, { 57, 70, 71, 72, 16, 69, 67 } }, /* Reflection Engine */
+#endif
 };
 
 static const struct ua_mkii_member *ua_mkii_member(u32 id, unsigned int rows)
@@ -224,6 +252,13 @@ static bool ua_mkii_input_chain(struct ua_mkii_chain *chain,
 	    cmd[2] != masks[count] || cmd[7] != count + 1 ||
 	    memcmp(cmd + 9, ids, count * sizeof(*ids)))
 		return false;
+#ifdef UA_PRECISION_DIAGNOSTIC
+	/* Collection diagnostics are singletons. Never derive permission
+	 * for a multi-title chain from a collection authorization. */
+	for (i = 0; i < count; i++)
+		if (ua_precision_id(ids[i]))
+			return false;
+#endif
 	record = cmd[words - 1] == 4;
 	start = record ? 79 : 83;
 	one = kzalloc(sizeof(*one), GFP_KERNEL);
@@ -339,6 +374,36 @@ out:
 
 /* A live CREATE carries no class selector. Different products sharing a
  * board ID must still match one complete, pinned implementation. */
+#ifdef UA_REVE_DIAGNOSTIC
+/* One mono Virtual 1 load. Never available through fixed mkii_classic=8.
+ * Board authorization covers all three UA 1176 collection members. */
+static const struct ua_mkii_classic ua_reve = {
+	.id = 2120, .first_sequence = 12,
+	.pin = "aa52c0b5777c7275c22ec068569910443abf00cb4d098aee8cde41684be6edb1",
+};
+#ifdef UA_REVE_INPUT_DIAGNOSTIC
+/* Same eight rows and latency as Rev A, but two more initializer words.
+ * These singleton pins deliberately stay outside the chain decoder. */
+static const struct ua_mkii_classic ua_reve_rec = {
+	.id = 2120, .first_sequence = 12, .input = true, .record = true,
+	.pin = "7fd5217c429b57555e481b1d759a63888a7252271a802cddef626d7efa2097e1",
+};
+static const struct ua_mkii_classic ua_reve_mon = {
+	.id = 2120, .first_sequence = 12, .input = true,
+	.pin = "0253b18cd7fa4f6aef3e27f6000686d96efc5b0aed75b7e36149c320801ca0d7",
+};
+#endif
+
+static bool ua_is_reve(const struct ua_mkii_classic *p)
+{
+#ifdef UA_REVE_INPUT_DIAGNOSTIC
+	if (p == &ua_reve_rec || p == &ua_reve_mon)
+		return true;
+#endif
+	return p == &ua_reve;
+}
+#endif
+
 static const struct ua_mkii_classic *ua_mkii_live_recipe(
 	const struct ua_plugin_instance *req, const u8 (*sha)[32],
 	const struct ua_memspec_row *rows, const u32 *cmd, bool four_lane)
@@ -349,6 +414,16 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 	/* Paired titles are live only. Both aligned pairs share the
 	 * same recipe per effect. Check SYNCH separately. */
 	static const struct ua_mkii_classic paired[] = {
+#ifdef UA_PRECISION_DIAGNOSTIC
+		{ .id = 2062, .first_sequence = 102, .stereo = true,
+		  .pin = "142f98747a45987f57258879d4f45a0b39f1405791fa867a101fc4bd06777d0a" },
+		{ .id = 2063, .first_sequence = 32, .stereo = true,
+		  .pin = "8b018f5d26ab13633f09e6cc69abd02d8734f02042e433da72e8d20e5ab4fa0e" },
+		{ .id = 2063, .first_sequence = 26, .stereo = true,
+		  .pin = "d91fc09148ff5667891c6c68f7335add3dc1d6424272b777ef0af097f919fc38" },
+		{ .id = 2061, .first_sequence = 20, .stereo = true,
+		  .pin = "94054d7e5d8289263b730a612469dc81c4c444a793e97865ab2b7b62a7110e38" },
+#endif
 		{ .id = 2248, .first_sequence = 1, .stereo = true,
 		  .pin = "43924f243c609eac3060a3ede2c22ec6ba29c821ef43dc830a127656876a15ee" },
 		{ .id = 2181, .first_sequence = UA_BX20_MATRIX, .stereo = true,
@@ -411,6 +486,16 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 	 * On 2190 the offline Power On setter consumes sequence 63. EQ
 	 * Enable must republish that same wet mix in ua_neve_preset(). */
 	static const struct ua_mkii_classic mono[] = {
+#ifdef UA_PRECISION_DIAGNOSTIC
+		{ .id = 2062, .first_sequence = 102,
+		  .pin = "6dc7362796fa3ec32335b3b66a92ba2aed729e1b8f084724d08888ea4295c12a" },
+		{ .id = 2063, .first_sequence = 32,
+		  .pin = "aaf3e92e14ff84723782aa08cfe71473d8c764628455492b32c58fe879d37e34" },
+		{ .id = 2063, .first_sequence = 26,
+		  .pin = "c04792bf3cf1db7419369fa9409b151706f827ffacd827ba63c54263113ec878" },
+		{ .id = 2061, .first_sequence = 20,
+		  .pin = "aa308450a158740cf1a6b05cf333c595fa430c5147b8dd78ef9dae3410e5e6f9" },
+#endif
 		{ .id = 2248, .first_sequence = 1,
 		  .pin = "4a44e30234648a0151984a2ca98a1ecc0f6c3730769a1ebf6bca6a2edd0f4986" },
 		{ .id = 2121, .first_sequence = 2,
@@ -448,12 +533,25 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 	unsigned int i;
 
 	if (four_lane && (req->reserved[0] & 0xffff) < 2) {
+#if defined(UA_REVE_DIAGNOSTIC) && defined(UA_REVE_INPUT_DIAGNOSTIC)
+		if (req->render_id == ua_reve.id && (req->reserved[0] & ~1u) == 0x00200000) {
+			if (ua_classic_recipe(&ua_reve_rec, req, sha, rows, cmd))
+				return &ua_reve_rec;
+			if (ua_classic_recipe(&ua_reve_mon, req, sha, rows, cmd))
+				return &ua_reve_mon;
+		}
+#endif
 		for (i = 0; i < ARRAY_SIZE(ua_mkii_inputs); i++)
 			if (req->render_id == ua_mkii_inputs[i].id &&
 			    ua_classic_recipe(&ua_mkii_inputs[i], req, sha, rows, cmd))
 				return &ua_mkii_inputs[i];
 		return NULL;
 	}
+#ifdef UA_REVE_DIAGNOSTIC
+	if (four_lane && req->render_id == ua_reve.id && req->reserved[0] == 0x00200018 &&
+	    ua_classic_recipe(&ua_reve, req, sha, rows, cmd))
+		return &ua_reve;
+#endif
 	for (i = 0; four_lane && i < ARRAY_SIZE(mono); i++)
 		if (req->render_id == mono[i].id && ua_classic_recipe(&mono[i], req, sha, rows, cmd))
 			return &mono[i];
@@ -694,8 +792,18 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		return true;
 	if (!live && ua_mkii_route_read(row, word, count))
 		return true;
+#ifdef UA_REVE_DIAGNOSTIC
+	/* Rev A and AE keep their original seven-word read. No short
+	 * read can satisfy the Rev E startup or control observation. */
+	if (ua_is_reve(p) && row == 6 && word == 153)
+		return count == 9 && (!started || live);
+#endif
 	if (!started) {
 		ALLOW(input);
+#ifdef UA_PRECISION_DIAGNOSTIC
+		if (ua_precision_id(p->id))
+			return ua_precision_read(p->id, row, word, count, false);
+#endif
 		if ((p->id == 2130 || p->id == 2120) && row >= 10 && row <= 13)
 			return (word == 3 && count == 3) || (word == 7 && count == 1);
 		switch (p->id) {
@@ -805,6 +913,10 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 	}
 	if (!live && p->id != 2181)
 		return false;
+#ifdef UA_PRECISION_DIAGNOSTIC
+	if (ua_precision_id(p->id))
+		return ua_precision_read(p->id, row, word, count, true);
+#endif
 	switch (p->id) {
 	case 2248:
 		return (row == 10 && count == 16 && word >= 21 && word <= 197 && (word - 21) % 16 == 0) ||
@@ -1878,6 +1990,10 @@ static bool ua_classic_write(const struct ua_mkii_classic *p, const u32 *cmd,
 	if (nw < 4 || !next || next >= 0x7f800000 || (!live && p->id != 2181))
 		return false;
 	*advance = 3;
+#ifdef UA_PRECISION_DIAGNOSTIC
+	if (ua_precision_id(p->id))
+		return ua_precision_write(p, cmd, nw, next);
+#endif
 	switch (p->id) {
 	case 2248:
 		*advance = 0;

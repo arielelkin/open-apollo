@@ -4,7 +4,7 @@ These are open acceptance cases for the Apollo DSP editions. [Host parameter def
 
 ## AKG BX 20
 
-**Held on the Twin.** No working wet return has been established. After two failures, a [stopped stereo trial](../../driver/twin-service/README.md#bx-20-diagnosis) confirmed cold startup, dry calibration and release on a Twin MkII DUO. Its muted returns do not establish reverb, editing, wet isolation, bypass or decay. Keep both layouts out of ordinary sessions. The source definitions cover Low Cut, Bass, Treble, Predelay and Decay 1. Input mode, Tank, Direct, native Dry/Wet, Wet Solo, Link, Decay 2, channel volumes and pans, power and the update lamp remain outside this bank. The host blend cannot prove that the return contains only wet signal.
+**Held on the Twin.** A [stopped stereo trial](../../driver/twin-service/README.md#bx-20-diagnosis) confirmed cold startup, dry calibration and release. A separate Ardour 9.8 run measured reverb and a predelay change. Both wet outputs carried the same samples. Verify channel separation with opposite pans before qualification. The source definitions cover Low Cut, Bass, Treble, Predelay and Decay 1. Input mode, Tank, Direct, native Dry/Wet, Wet Solo, Link, Decay 2, channel volumes and pans, power and the update lamp remain outside this bank. The host blend cannot prove that the return contains only wet signal.
 
 Use the [UA BX 20 manual](https://help.uaudio.com/hc/en-us/articles/28320595155988-AKG-BX20-Spring-Reverb-Manual), especially *Load Time*, *Automation Limitations*, *Latency*, *Dry/Wet* and *Decay*.
 
@@ -29,8 +29,29 @@ Compare the exact edition in the [Moog collection manual](https://help.uaudio.co
 
 ## Precision Mix Rack
 
-These four editions have no Twin DAW or physical input class. Mapping alone has not established a repeatable DSP update on every tested parameter. Preserve independent startup and reset checks for each edition.
+UA lists [four separate DSP plug-ins](https://help.uaudio.com/hc/en-us/articles/209060646-Precision-Mix-Rack-Collection-Explained). Use the exact title, version and layout as a reference. Their eight VST3 classes are held out of ordinary installation. The [coverage table](coverage.md) distinguishes offline checks and isolated Twin measurements. Require matching authorized profiles, repeatable on-device edits and resets, validated audio and clean release before installation. Earlier mapping did not establish reliable changes for every parameter. Treat each omitted control as unavailable. The built-in panels expose only the listed banks. There is no imported Precision face, native power switch, UA toolbar, legacy preset migration, meter feed or UA label shortcut here.
 
-- [Precision Channel Strip](https://help.uaudio.com/hc/en-us/articles/33536331318804-Precision-Channel-Strip-Manual) needs EQ sweeps (20 Hz to 20 kHz and ±18 dB), dynamics, section order, peak hold, gain reduction and I/O meter switching.
-- [Precision Delay Mod and L](https://help.uaudio.com/hc/en-us/articles/33536359160212-Precision-Delay-Modulation-Manual) need separate linked and unlinked times, feedback stability, mode and sync transitions. Check the 0.14 ms minimum and mode-specific maxima, including 1 s versus 3 s in Dual Delay. Preserve distinct defaults on recall.
-- [Precision Reflection Engine](https://help.uaudio.com/hc/en-us/articles/33537160710548-Precision-Reflection-Engine-Manual) needs a stereo reset check, 0–300 ms free predelay, synced predelay, size (1–99 m), mix and output (−25 to +15 dB). Compare the reflection pattern on each side before and after recall.
+### Precision Channel Strip
+
+Compare the [UA manual](https://help.uaudio.com/hc/en-us/articles/33536331318804-Precision-Channel-Strip-Manual) sections *Gain*, *Attack*, *Release*, *Dynamics Level* and *Output*.
+
+- Page one offers five band gains, page two Attack, Release and Dynamics Level. For each of the 33 positions compare the readback and the actual response. Sweep each band alone and then overlapping, checking ±18 dB and the zero detent. Use input steps at 48 kHz to compare attack (0.05–100 ms), release (25–2500 ms) and dynamics output (−25 to +15 dB). Verify compression is actually engaged before timing it.
+- Missing controls include individual band enables, Q (0.03–32), filters and frequency (20 Hz–20 kHz), EQ level, both section enables, threshold, ratio, Auto Gain and Dynamics Pre EQ. When mapped, check gain availability in cut modes, compare both routing orders, and measure makeup independently. Check the three-second peak holds on GR and L/R, meter source switching, overload and clearing against the reference.
+
+### Precision Delay Mod and Delay Mod L
+
+Use [UA's Delay Modulation manual](https://help.uaudio.com/hc/en-us/articles/33536359160212-Precision-Delay-Modulation-Manual), especially *Delay A, B*, *High Pass*, *Low Pass*, *Mix* and *Wet Solo*. Run the complete case twice. Check that the normal and long editions reject one another's states even though both use render ID 2063.
+
+- DSP Mix and Level have five positions each. Hi Pass and Lo Pass have 17 each. Use impulses of both polarities and a swept sine. The wet signal alone should follow the high-pass and low-pass filters (12 and 6 dB/octave respectively, 20 Hz–22 kHz), including their off endpoints. Compare the output range of −25 to +15 dB. Check the dry component separately at matching gain.
+- Time, mute, link, mode, recirculation, modulation rate/depth, waveform, phase and sync are unavailable. Check A/B independently, then linked, feedback polarity and stability, the 0.14 ms minimum and each mode's maximum. Compare the 1 s and 3 s limits for Dual, Crossover and Ping Pong. Both editions should stop at 125 ms in Chorus and 45 ms in Flanger. Check a change to a shorter mode, then back, for loss of the old delay. Exercise the six LFO choices and 0–30 Hz free rate before switching to tempo sync.
+
+### Precision Reflection Engine
+
+Use [UA's manual](https://help.uaudio.com/hc/en-us/articles/33537160710548-Precision-Reflection-Engine-Manual), especially *Predelay/Size Interaction*, *Recirculation*, *Low Pass* and *Mix*. DSP Mix and Level have five positions each, Recirc and Lo Pass have 17 each. Compare the logarithmic Mix response, −25 to +15 dB level, both signs of feedback and 6 dB/octave damping with isolated impulses. Compare individual reflection times, polarity, spectral decay and reset on each side.
+
+Shape, Size, Predelay and Sync are unavailable. When implemented check all 19 shapes, predelay of 0–300 ms, size of 1–99 m and tempo changes. Maximize size and predelay in both orders. The shared delay budget can reduce the earlier setting.
+
+### Common time-effect cases
+
+- Keep host Mix at 100% while sweeping DSP Mix. Verify dry center and both wet polarities by subtraction against the reference. The displayed percentages are normalized knob positions. In Reflection Engine the final cell recalls 30310/32768, so full clockwise travel cannot select the physical endpoint. Wet Solo, stereo A/B pan, Pan Link and mono A/B gains are unavailable. Verify that Solo overrides Mix and mono has no link once implemented.
+- Send left-only, right-only and dual impulses. At 48 kHz align by the declared transport delay, then measure onset, crosstalk and decay over repeated runs. Require an exact routing match. Set audio tolerances from matched reference repeatability before evaluating the candidate. Keep a second track running through bypass, release and replacement. Check quiet detection on both channels and listen for leakage into the next instance. An infinite host tail declaration gives no measured decay length.

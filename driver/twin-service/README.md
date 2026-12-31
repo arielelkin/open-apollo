@@ -260,9 +260,11 @@ Recovery can identify a complete staged set of modules. If an interruption
 left only a subset, preserve it for inspection and follow the interrupted
 session guidance. Never force release of a live instance.
 
-The desktop installer and worker hold AKG BX 20 and 1176LN Rev E for
-offline rehearsal. See [Stereo effects](#stereo-effects) for the paired
-BX 20 diagnosis.
+The Console installer and desktop catalog hold both AKG BX 20 layouts,
+1176LN Rev E and all Precision Mix Rack layouts out of ordinary user
+staging, even when service markers are present. See the [isolated
+diagnostic profiles](#isolated-diagnostic-profiles) and the [paired BX 20
+diagnosis](#bx-20-diagnosis).
 
 ### Change the DAW insert during one desktop session
 
@@ -340,8 +342,8 @@ quarantines both DSPs for this profile until a cold start. Follow the
 #### Console input inserts
 
 The optional Twin MkII DUO profile supports up to four serial **Audio FX**
-on each unlinked MIC or LINE input. The catalog defines 44 physical input
-profiles for 22 mono titles, one REC and one MON profile per title. Both
+on each unlinked MIC or LINE input. The ordinary catalog defines 44
+physical input profiles for 22 mono titles, one REC and one MON per title. Both
 inputs start empty in **MON**, with input monitoring off. Stop recording before changing an insert. Turn off
 **Input monitoring** for the strip, click the empty slot and type to filter
 the list. Pick a title to load it. The [CLI](../../docs/console-fx.md)
@@ -460,10 +462,39 @@ capture exceeded the dry reference stability limit at 100 Hz
 indicative. The tests do not establish dynamics curves, every control,
 the corresponding DAW layouts or reliable operation at maximum capacity.
 
+#### Isolated diagnostic profiles
+
+The service can admit a privately staged, pinned Rev E or Precision Mix
+Rack profile on the four-lane live transport. Each must run as the sole
+insert, including across DAW and physical inputs. Rev E has a mono DAW
+profile on Virtual 1 and separate mono REC and MON profiles on either
+physical input. The service requires `mkii_reve=1` and additionally
+`mkii_input_reve=1` for the physical profiles.
+
+Precision Channel Strip, Delay Mod, Delay Mod L and Reflection Engine
+each have mono Virtual 1, stereo Virtual 1/2 and mono physical REC and
+MON diagnostic profiles. The service installer uses `--precision` to
+bind the opt-in to a driver with `mkii_precision=1` and grid support.
+Admission also requires the matching profile marker. Physical use needs
+its own marker and the matching mono bank. The service and driver query the
+board independently for a current Precision Mix Rack grant (2064)
+after checking the selected profile. The DSP directory and placement
+receipt keep the selected effect's render ID. Delay Mod and Delay Mod L
+share a render ID and require distinct pinned startups and banks.
+
+Admission checks the pinned startup and readbacks. Parameter changes
+require a matching readback before the service confirms them. A physical
+edit also rechecks the recording and monitoring routes. The Precision
+DAW delay and reflection returns require a quiet return at activation
+and before lane reuse. A return that stays active holds its lane or pair
+until stopped retirement. Software tests check denial, edit and release
+paths. Twin wet response and control behavior remain unverified for
+both diagnostics. See the [offline plan checks](../../mixer-engine/NATIVE-HOSTING.md#precision-mix-rack-diagnostic-plans).
+
 #### Stereo effects
 
-The [DAW catalog](../../vst3/README.md#stereo-daw-inserts) has 25 eligible
-mono layouts and 25 eligible stereo layouts. For each stereo title, generate
+The [ordinary DAW catalog](../../vst3/README.md#stereo-daw-inserts) has 25
+eligible mono layouts and 25 eligible stereo layouts. For each stereo title, generate
 the [private paired profile](../../mixer-engine/NATIVE-HOSTING.md#building-stereo-daw-profiles-offline).
 Build the matching VST3 and shared live helper. Add
 `--live-inserts --live-lanes 4 --classic eqpst="$WORK/eqpst"` to the service
@@ -491,8 +522,8 @@ profiles have software coverage.
 
 ##### BX 20 diagnosis
 
-The Console installer and desktop owner exclude both AKG BX 20 classes
-and 1176LN Rev E, even if a service marker remains from an earlier test.
+The Console installer and desktop catalog exclude both AKG BX 20 classes,
+even if a service marker remains from an earlier test.
 The [paired BX 20 data](../../mixer-engine/NATIVE-HOSTING.md#rehearsing-a-paired-bx-20-offline)
 remain available for offline diagnosis.
 
@@ -518,9 +549,12 @@ quiet return, retired the instance and returned all four memory pools
 to their previous usage. DSP 1
 completed 1,263 transactions before strip teardown, with 6,256 writes,
 7 module releases and no timeouts. Neither audio stream stopped during
-the test. This establishes startup and release only. Keep both BX 20
-layouts out of everyday installations until wet processing, parameter
-changes, bypass, tail handling and recall have been verified.
+the test. This establishes startup and release only.
+
+A second session measured a [spring response, bypass and predelay change](../../docs/plugin-qa/coverage.md#isolated-daw-results-31-december-2026).
+The active channels were identical at the centered pan settings. Keep
+both BX 20 layouts out of everyday installations until separation, tail
+handling and recall have been verified.
 
 The diagnostic requires an explicit `UA_BX20_DIAGNOSTIC` module build
 with an ordered private digest table generated by

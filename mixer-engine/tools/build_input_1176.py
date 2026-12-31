@@ -118,8 +118,9 @@ def verify_classic(table, records):
 
 
 def compile_mono(key, path, module_store, dsp, mode, virtual, *, capture_path=None):
+    from functools import partial
     import desktop_classics
-    from tools import build_virtual as v
+    from tools import build_precision, build_virtual as v
 
     def mapper(bundle, digest, entry, modules, index):
         data = _checked_bundle(bundle, digest, entry, "mono", 1)
@@ -130,7 +131,14 @@ def compile_mono(key, path, module_store, dsp, mode, virtual, *, capture_path=No
     calls = desktop_classics.startup(key, (virtual / "startup.json").read_bytes())
     bank = (virtual / "controls.bin").read_bytes()
     spec = json.loads((v.ROOT / "vst3/classics.json").read_bytes())[key]
-    entry = v.checked_entry(json.loads((module_store / "manifest.json").read_bytes()), key, spec)
+    manifest = json.loads((module_store / "manifest.json").read_bytes())
+    capture_mapper = {}
+    if key in build_precision.TITLES:
+        entry = build_precision.checked_entry(manifest, key, spec)
+        mapper = partial(build_precision.mapped, key=key, startup_only=True)
+        capture_mapper = {"mapper": partial(build_precision.mapped, key=key)}
+    else:
+        entry = v.checked_entry(manifest, key, spec)
 
     class InputRehearsal(v.Rehearsal):
         console_effects = (spec["id"],)
@@ -173,7 +181,7 @@ def compile_mono(key, path, module_store, dsp, mode, virtual, *, capture_path=No
         with tempfile.TemporaryDirectory() as work:
             copied = Path(work) / path.name
             copied.write_bytes(path.read_bytes())
-            provider = v.check_inputs(copied, entry, module_store, dsp, index=index)
+            provider = v.check_inputs(copied, entry, module_store, dsp, index=index, **capture_mapper)
             state, driver, tx, confirm = offline_session(provider, spec["id"], InputRehearsal,
                                                         console_input=index, record=mode == "rec")
             physical = json.loads(v.encoded(driver.calls))

@@ -110,6 +110,11 @@ static int ua_mkii_stereo_delay(u32 id)
 	case 2204: /* Envolution */
 		return 178;
 	case 2054: /* 1176LN Legacy */
+#ifdef UA_PRECISION_DIAGNOSTIC
+	case 2061: /* Precision Reflection Engine */
+	case 2062: /* Precision Channel Strip */
+	case 2063: /* Precision Delay Mod and Delay Mod L */
+#endif
 	case 2064: /* CS-1 */
 	case 2066: /* RealVerb-Pro */
 	case 2070: /* 1176SE Legacy */
@@ -1322,6 +1327,10 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 	unsigned int i, n, dsp = 0;
 	u32 initial_tx = 0;
 	bool four = h->mkii_live_insert && h->mkii_virtual == 4;
+	const u32 *board_ids = ids;
+#ifdef UA_PRECISION_DIAGNOSTIC
+	static const u32 mix_rack = 2064;
+#endif
 	bool quota = false;
 	u64 epoch;
 	int ret, retired;
@@ -1329,6 +1338,19 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 	if (mutex_lock_killable(&h->mutex))
 		return -EINTR;
 
+#ifdef UA_PRECISION_DIAGNOSTIC
+	/* UA registers the four Precision Mix Rack effects under one board
+	 * title (2064). Only the exact pinned singleton may query it. Keep
+	 * the DSP directory, loaded instance and placement IDs unchanged. */
+	if (profile && ua_precision_id(profile->id)) {
+		if (!four || nids != 1 || ids[0] != profile->id || !ua_precision_manifest() ||
+		    (!profile->input && req->reserved[0] != (profile->stereo ? 0x00190018 : 0x00200018))) {
+			mutex_unlock(&h->mutex);
+			return -EPERM;
+		}
+		board_ids = &mix_rack;
+	}
+#endif
 	/* All lanes belong to the same file. Refuse an occupied
 	 * input or a second pending stage before issuing a board query.
 	 * host->mutex serializes this reservation through placement. */
@@ -1338,6 +1360,14 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 
 		mutex_lock(&ua->lock);
 		ret = ua_mkii_insert_available(h) ? 0 : -EBUSY;
+#ifdef UA_REVE_DIAGNOSTIC
+		if (ua_is_reve(profile) && h->n_instances)
+			ret = -EBUSY;
+#endif
+#ifdef UA_PRECISION_DIAGNOSTIC
+		if (profile && ua_precision_id(profile->id) && h->n_instances)
+			ret = -EBUSY;
+#endif
 #ifdef UA_BX20_DIAGNOSTIC
 		/* Keep the diagnostic on an isolated Virtual 1/2 pair. */
 		if (profile && profile->id == 2181 &&
@@ -1352,6 +1382,14 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 		list_for_each_entry(other, &h->instances, node) {
 			if (other->owner != uf || ua_inst_inputs_overlap(other->synch, req->reserved[0]))
 				ret = -EBUSY;
+#ifdef UA_REVE_DIAGNOSTIC
+			if (ua_is_reve(other->mkii_profile))
+				ret = -EBUSY;
+#endif
+#ifdef UA_PRECISION_DIAGNOSTIC
+			if (ua_precision_id(other->render_id))
+				ret = -EBUSY;
+#endif
 #ifdef UA_BX20_DIAGNOSTIC
 			if (other->render_id == 2181)
 				ret = -EBUSY;
@@ -1371,8 +1409,8 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 
 	/* 1. The device's answer, fresh: nothing else unless it admits */
 	if (nids)
-		ret = ua_plugin_admit_chain(ua, ids, nids, &req->license_state, &req->license_word,
-					    &epoch);
+		ret = ua_plugin_admit_chain(ua, board_ids, nids, &req->license_state,
+					    &req->license_word, &epoch);
 	else
 		ret = ua_plugin_admit(ua, req->render_id, &req->license_state, &req->license_word,
 				      &epoch);

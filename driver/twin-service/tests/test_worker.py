@@ -262,6 +262,8 @@ class Session(Offline):
             "mkii_live_four": "1", "mkii_live_direct": "1",
             **getattr(self, "pair_markers", {}),
             "mkii_grid": "1", "mkii_ampeg": getattr(self, "ampeg_marker", ""),
+            "mkii_reve": getattr(self, "reve_marker", ""),
+            "mkii_precision": getattr(self, "precision_marker", ""),
             "mkii_bx20st": getattr(self, "stereo_marker", ""),
         }[field]
 
@@ -418,6 +420,51 @@ class Session(Offline):
         marker.chmod(0o600)
         self.ampeg_marker = ""
         with self.assertRaisesRegex(RuntimeError, "mkii_ampeg=1"):
+            self.device.request("load")
+        self.assertFalse(worker.MOD.exists())
+
+    def test_precision_markers_are_pinned_to_the_running_diagnostic(self):
+        self.module_params.update(profile.INSERT, ("mkii_classic", "mkii_live_insert", "mkii_live_lanes"))
+        self.relay_profile = self.stereo_marker = self.precision_marker = "1"
+
+        def add(name):
+            marker = worker.ROOT / name
+            marker.write_text(worker.digest(worker.MODULE))
+            marker.chmod(0o600)
+            return marker
+
+        for name in ("desktop-1176", "preamp-relays", "desktop-live", "desktop-live-4", "desktop-pdelay"):
+            add(name)
+        (worker.ROOT / "grid_table.py").touch()
+        gate = add("desktop-precision")
+        self.device.request("prepare-live")
+        self.assertTrue(self.device.title_authorized("pdelay"))
+        add("desktop-pdelayl")
+        self.assertFalse(self.device.title_authorized("pdelayl"))
+        self.assertFalse(self.device.title_authorized("pdelay-rec"))
+        gate.unlink()
+        self.assertFalse(self.device.title_authorized("pdelay"))
+        add("desktop-precision")
+        self.precision_marker = ""
+        with self.assertRaisesRegex(RuntimeError, "mkii_precision=1"):
+            self.device.request("load")
+        self.assertFalse(worker.MOD.exists())
+
+    def test_reve_requires_capability_at_load_and_current_pin_before_query(self):
+        self.module_params.update(profile.INSERT, ("mkii_classic", "mkii_live_insert", "mkii_live_lanes"))
+        self.relay_profile = self.stereo_marker = self.reve_marker = "1"
+        for name in ("desktop-1176", "preamp-relays", "desktop-live", "desktop-live-4", "desktop-reve"):
+            marker = worker.ROOT / name
+            marker.write_text(worker.digest(worker.MODULE))
+            marker.chmod(0o600)
+        self.device.request("prepare-live")
+        self.assertTrue(self.device.title_authorized("reve"))
+        marker.unlink()
+        self.assertFalse(self.device.title_authorized("reve"))
+        marker.write_text(worker.digest(worker.MODULE))
+        marker.chmod(0o600)
+        self.reve_marker = ""
+        with self.assertRaisesRegex(RuntimeError, "mkii_reve=1"):
             self.device.request("load")
         self.assertFalse(worker.MOD.exists())
 
@@ -1166,6 +1213,9 @@ class LiveOwner(Offline):
                           uploads=10, fills=14, tx=59, writes=28)
             result.pool_request.return_value = getattr(bundle, "request", ({}, [], [0, 0, 0]))
             result.physical = bundle.key in profile.INPUT_FX
+            if bundle.key in profile.PRECISION:
+                result.render_ids = (result.render_id,)
+                result.board_ids = (2064,)
             result.input_bank = input_bank
             result.additional = additional
             if result.physical:
@@ -1556,6 +1606,19 @@ class LiveInserts(LiveOwner):
         self.lease.packet()
         self.assertEqual(port.recv(2), b"W")
         return port
+
+    def test_delay_l_allows_longer_pilot_tail_only_until_quiet(self):
+        self.paired()
+        for seq, key, deadline in ((1, "pdelayst", 15), (2, "pdelaylst", 19)):
+            with patch.object(insert.time, "monotonic", return_value=101):
+                port = self.start_pair(0, seq, key)
+                self.assertEqual(self.lease.wet_deadline, 101 + deadline)
+                port.send(b"Q")
+                self.lease.wet_reply([self.lease.slots[0].control])
+                self.assertIsNone(self.lease.wet_slot)
+                self.assertEqual(self.peer.recv(13), insert.FRAME.pack(insert.ACTIVATE | insert.REPLY, seq, 0))
+            self.exchange(insert.RELEASE, seq, code=profile.PAIRED[key].code)
+        self.assertIn("retired on DSP input 24", self.lease.counts().marker())
 
     def test_mono_tails_require_quiet_or_stopped_cleanup(self):
         self.multi(4)
@@ -2106,3 +2169,51 @@ class LiveInserts(LiveOwner):
         self.assertTrue(self.lease.inactive())
         self.assertFalse(self.lease.failed)
         self.assertTrue(self.lease.slots[0].host.bound)
+
+
+def test_reve_diagnostic_isolation():
+    for lanes in (1, 2, 4):
+        lease = insert.LiveInsertLease(lanes)
+        for slot in lease.owners:
+            assert lease.fits(slot, 8) == (lanes == 4 and slot is lease.slots[0])
+            for code in (103, 104):
+                assert lease.fits(slot, code) == (lanes == 4 and slot.physical)
+                assert not lease.fits(slot, code, (code - 24,))
+                assert not lease.fits(slot, code - 24, (code,))
+        for code in (103, 104):
+            lease.inputs[0].host = Mock(code=code)
+            assert not lease.fits(lease.inputs[1], 13)
+            assert not lease.fits(lease.slots[0], 6)
+            lease.inputs[0].host = None
+            lease.slots[0].host = Mock(code=6)
+            assert not lease.fits(lease.inputs[0], code)
+            lease.slots[0].host = None
+        if lanes == 4:
+            lease.slots[1].host = Mock(code=6)
+            assert not lease.fits(lease.slots[0], 8)
+            lease.slots[1].host = None
+            lease.slots[0].host = Mock(code=8)
+            assert not lease.fits(lease.slots[2], 6)
+            assert not lease.fits(lease.inputs[0], 13)
+
+
+def test_precision_diagnostic_isolation():
+    assert profile.PRECISION_DAW == frozenset(range(129, 137))
+    assert profile.PRECISION_INPUT == frozenset(range(105, 113))
+    assert insert.HOLD_TAIL & profile.PRECISION_DAW == {130, 131, 132, 134, 135, 136}
+    for lanes in (1, 2, 4):
+        lease = insert.LiveInsertLease(lanes)
+        for slot in lease.owners:
+            for code in profile.PRECISION_DAW:
+                assert lease.fits(slot, code) == (lanes == 4 and slot is lease.slots[0])
+            for code in profile.PRECISION_INPUT:
+                assert lease.fits(slot, code) == (lanes == 4 and slot.physical)
+                assert not lease.fits(slot, code, (13,))
+        if lanes == 4:
+            lease.slots[1].host = Mock(code=6)
+            assert not lease.fits(lease.slots[0], 129)
+            assert not lease.fits(lease.inputs[0], 105)
+            lease.slots[1].host = None
+            lease.inputs[0].host = Mock(code=111)
+            assert not lease.fits(lease.slots[0], 0)
+            assert not lease.fits(lease.inputs[1], 13)

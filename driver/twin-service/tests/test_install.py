@@ -210,6 +210,24 @@ class Install(Offline):
         self.assertNotIn("ampeg", profile.PHYSICAL_CLASSICS)
         self.assertNotIn(self.root / "desktop-input-ampeg", installed)
         install.discard(installed)
+        rev = self.base / "reve"
+        rev.mkdir()
+        (rev / "processor.bill").write_bytes(b"reve")
+        staged = dict(opts, classics=[rev], live_inserts=True)
+        with self.assertRaisesRegex(RuntimeError, "reve requires"):
+            install.payload(21, self.firmware, live_lanes=2, **staged)
+        self.info["mkii_reve"] = ""
+        with self.assertRaisesRegex(RuntimeError, "mkii_reve=1"):
+            install.write_tree(21, self.firmware, live_lanes=4, **staged)
+        self.assertFalse(self.root.exists())
+        self.info["mkii_reve"] = "1"
+        installed = install.write_tree(21, self.firmware, live_lanes=4, **staged)
+        self.assertEqual(installed.keys(), install.installed_files(21).keys())
+        self.assertEqual((self.root / "desktop-reve").read_bytes(),
+                         (self.root / "ua_apollo.ko.sha256").read_bytes())
+        self.assertIn("reve", profile.PHYSICAL_CLASSICS)
+        self.assertNotIn(self.root / "desktop-input-reve", installed)
+        install.discard(installed)
         created = install.write_tree(21, self.firmware, **opts)
         self.assertNotIn(self.root / "grid_table.py", created)
         self.assertFalse((self.root / "desktop-live").exists())
@@ -238,6 +256,36 @@ class Install(Offline):
             self.info["parm"] += f"\n{name}:option"
         self.simulated_host()
         return engine
+
+    def test_precision_requires_explicit_diagnostic_and_matched_module(self):
+        engine = self.live_input_host()
+        (engine / "grid_table.py").touch()
+        self.info.update(mkii_grid="1", mkii_precision="")
+        folder = self.base / "pdelay"
+        folder.mkdir()
+        (folder / "processor.bill").write_bytes(b"synthetic")
+        self.use(patch.object(install, "classic_assets", return_value={"processor.bill": sha256(b"synthetic").hexdigest()}))
+        options = dict(allow_preamp_relays=True, legacy1176=engine, live_inserts=True,
+                       live_lanes=4, classics=[folder])
+        with self.assertRaisesRegex(RuntimeError, "--precision"):
+            install.payload(21, self.firmware, **options)
+        options["precision"] = True
+        with self.assertRaisesRegex(RuntimeError, "matching --classic"):
+            install.payload(21, self.firmware, **dict(options, classics=[]))
+        with self.assertRaisesRegex(RuntimeError, "live-lanes 4"):
+            install.payload(21, self.firmware, **dict(options, live_lanes=2))
+        with self.assertRaisesRegex(RuntimeError, "mkii_precision=1"):
+            install.write_tree(21, self.firmware, **options)
+        self.assertFalse(self.root.exists())
+        self.info["mkii_precision"] = "1"
+        installed = install.write_tree(21, self.firmware, **options)
+        self.assertEqual(installed.keys(), install.installed_files(21).keys())
+        self.assertEqual((self.root / "desktop-precision").read_bytes(),
+                         (self.root / "ua_apollo.ko.sha256").read_bytes())
+        self.assertIn(self.root / "desktop-pdelay", installed)
+        self.assertNotIn(self.root / "desktop-input-pdelay", installed)
+        self.assertNotIn(self.root / "desktop-pdelayl", installed)
+        install.discard(installed)
 
     def live_input_device(self):
         self.use(patch.multiple(worker, ROOT=self.root, MODULE=install.MODULE, trusted=Mock()))
@@ -301,7 +349,7 @@ class Install(Offline):
         with self.assertRaisesRegex(RuntimeError, "wrong 1176-mon"):
             install.payload(21, self.firmware, **opts)
 
-    def neve_input_bundles(self, *, gray=False):
+    def neve_input_bundles(self, *, gray=False, reve=False):
         engine = self.live_input_host()
         (engine / "neve_table.py").touch()
         with patch.object(sys, "path", [str(HERE.parents[1] / "mixer-engine"), *sys.path]):
@@ -312,6 +360,9 @@ class Install(Offline):
         titles = {"neve88legacy": (15, 2080), "neve88": (16, 2190)}
         physical_codes = {"neve88legacy-rec": 17, "neve88legacy-mon": 18,
                           "neve88-rec": 19, "neve88-mon": 20}
+        if reve:
+            titles["reve"] = (8, 2120)
+            physical_codes.update({"reve-rec": 103, "reve-mon": 104})
         if gray:
             titles["gray"] = (2, 2130)
             physical_codes.update({"gray-rec": 65, "gray-mon": 66})
@@ -393,6 +444,31 @@ class Install(Offline):
         installed = install.write_tree(21, self.firmware, **opts)
         self.assertNotIn(marker, installed)
         self.assertEqual(installed.keys(), install.installed_files(21).keys())
+
+    def test_physical_reve_requires_separate_capability_and_current_grant(self):
+        opts, _, _ = self.neve_input_bundles(reve=True)
+        self.info.update(mkii_reve="1", mkii_input_classics="1", mkii_input_reve="")
+        with self.assertRaisesRegex(RuntimeError, "mkii_input_reve=1"):
+            install.write_tree(21, self.firmware, **opts)
+        self.assertFalse(self.root.exists())
+        self.info["mkii_input_reve"] = "1"
+        installed = install.write_tree(21, self.firmware, **opts)
+        self.assertEqual(installed.keys(), install.installed_files(21).keys())
+        device = self.live_input_device()
+        with patch.dict(self.info, mkii_input_reve=""):
+            with self.assertRaisesRegex(RuntimeError, "mkii_input_reve=1"):
+                device.verify_files()
+        for key in ("reve-rec", "reve-mon"):
+            self.assertTrue(device.live_title(key))
+            with patch.object(device.insert, "input_reve", False):
+                self.assertFalse(device.live_title(key))
+            for name in ("desktop-reve", "desktop-input-reve"):
+                marker = self.root / name
+                marker.rename(self.base / "marker")
+                self.assertFalse(device.live_title(key))
+                self.assertEqual(device.live_title("reve"), name == "desktop-input-reve")
+                (self.base / "marker").rename(marker)
+        install.discard(installed)
 
     def test_neve_installer_rejects_mismatched_requirements_and_pins(self):
         opts, desktop, physical_codes = self.neve_input_bundles()

@@ -145,11 +145,13 @@ def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False, pair=None):
         rig.driver.service.side_effect = staged_service
     # A mono Legacy grant must not satisfy another title. For the paired
     # Legacy itself, start with that same board entitlement absent.
-    if profile.render_id == 2054:
-        rig.words[profile.render_id - d.plugin_license.BOARD_BASE] = 0
+    if profile.board_id != profile.render_id:
+        # A Precision directory bit alone is not the Mix Rack license.
+        rig.words[profile.render_id - d.plugin_license.BOARD_BASE] = 0x81000000
+    rig.words[profile.board_id - d.plugin_license.BOARD_BASE] = 0
     assert not d.Host(42, bundle, **options).start()
     rig.driver.create.assert_not_called()
-    rig.words[profile.render_id - d.plugin_license.BOARD_BASE] = 0x81000000
+    rig.words[profile.board_id - d.plugin_license.BOARD_BASE] = 0x81000000
     host = d.Host(42, bundle, **options)
     assert host.start()
     if key == "ampeg" and len(host._calls[0][1]["commands"]) == 994:
@@ -166,7 +168,7 @@ def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False, pair=None):
                   "realverbst": 10, "cs1st": 15,
                   "rawst": 2, "subsynthst": 1, "ua610bst": 10,
                   "moogst": 11, "moogsest": 7, "moogxlst": 10,
-                  "ampegst": 1}
+                  "ampegst": 1, "pchannelst": 10, "pdelayst": 7, "pdelaylst": 7, "preflectst": 7}
         assert len(modules) == counts.get(key, 10)
         assert len(rows) == host.fills and len(scratch) == 3
         assert rig.driver.create.call_args.kwargs["input_pair"] == [24 + 2 * pair, 25 + 2 * pair]
@@ -179,7 +181,7 @@ def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False, pair=None):
         # Drive the entire new grid from a single automation request, including
         # controls on later editor pages. One setter is confirmed per turn.
         indices = (0,)
-        if key in profiles.GRID or pair is not None:
+        if key in profiles.GRID or pair is not None or key == "reve":
             indices = range(len(spec["ordinals"]))
         elif key in profiles.NEVE88:
             indices = (0, 4)
@@ -264,6 +266,8 @@ def test_requires_live_four_lane_owner(key, rig):
 @pytest.mark.parametrize("key", sorted(profiles.LIVE_ONLY))
 def test_four_lane_lease(key, rig, monkeypatch, tmp_path):
     variable = "OA_TEST_GRID" if key in profiles.GRID else "OA_TEST_NEVE"
+    if key == "reve":
+        variable = "OA_TEST_REVE"
     if variable not in os.environ:
         pytest.skip(f"optional local {variable} profiles")
     folder = Path(os.environ[variable]) / key
@@ -299,7 +303,7 @@ def test_pair_lease(key, pair, rig, monkeypatch):
 
 def test_admitted_family_codes_match_the_published_processor():
     specs = json.loads((Path(__file__).parents[2] / "vst3/classics.json").read_bytes())
-    assert "reve" not in profiles.PROFILES  # Strict offline readback only.
+    assert "reve" in profiles.LIVE_ONLY
     for name, profile in profiles.PROFILES.items():
         assert (profile.code, profile.render_id) == (specs[name]["code"], specs[name]["id"])
 
@@ -753,3 +757,36 @@ def test_ampeg_incomplete_stage_never_starts(rig, monkeypatch, fail):
     with pytest.raises(RuntimeError):
         host.start()
     rig.driver.start.assert_not_called()
+
+
+@pytest.mark.parametrize("bad,delta,short", [(7, 0, False), (8, 1, False), (7, 1, True)])
+def test_reve_repeated_read_never_accepts_motion_or_truncation(rig, bad, delta, short):
+    host = rig.host
+    host.key = "reve"
+    expected = tuple(range(9))
+    host._calls = [["create", host._calls[0][1]], ["read", 6, 153, list(expected)], ["start"]]
+    host._table.observations = ((6, 153, expected),)
+    wrong = tuple(v ^ (i == bad) for i, v in enumerate(expected))
+    rig.driver.service.side_effect = [expected, expected[:-1] if short else wrong,
+                                      expected if delta else wrong]
+    match = "short Rev E readback" if short else "after START differs at"
+    with pytest.raises(RuntimeError, match=match) as result:
+        host.start()
+    if not short:
+        assert str(result.value).endswith(f"[{153+bad}], changed between reads at {[153+bad] if delta else []}")
+    assert rig.driver.service.call_count == (2 if short else 3)
+    with pytest.raises(RuntimeError):
+        host.live(object())
+    assert not host.bound
+
+
+def test_reve_transport_failure_stops_before_second_read(rig):
+    host = rig.host
+    host.key = "reve"
+    expected = tuple(range(9))
+    host._calls = [["create", host._calls[0][1]], ["read", 6, 153, list(expected)], ["start"]]
+    host._table.observations = ((6, 153, expected),)
+    rig.driver.service.side_effect = [expected, TimeoutError()]
+    with pytest.raises(TimeoutError):
+        host.start()
+    assert rig.driver.service.call_count == 2 and not host.bound

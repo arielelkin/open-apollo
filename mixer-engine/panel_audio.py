@@ -38,7 +38,10 @@ def classic_catalog():
 
 # Keep the offline classes for rehearsal and recognizing saved preferences.
 # Never offer them to the desktop worker, including after a package rollback.
-OFFLINE_INSERTS = frozenset(("reve", "bx20", "bx20st"))
+OFFLINE_INSERTS = frozenset((
+    "reve", "bx20", "bx20st", "pchannel", "pdelay", "pdelayl", "preflect",
+    "pchannelst", "pdelayst", "pdelaylst", "preflectst",
+))
 
 
 def classic_keys():

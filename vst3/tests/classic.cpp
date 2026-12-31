@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits.h>
 #include <poll.h>
 #include <string>
@@ -37,6 +38,57 @@ static void check(bool ok, int line = __builtin_LINE()) {
 }
 
 #ifdef OA_EDITOR
+static void checkPrecisionFace() {
+    namespace face = oa::classicface;
+    constexpr bool strip = classCode == 129 || classCode == 133;
+    constexpr bool room = classCode == 132 || classCode == 136;
+    check(face::pages == (strip ? 2 : 1));
+    check(std::string_view(face::bankName(0)) == (strip ? "EQ   1 / 2" : room ? "REVERB" : "DELAY"));
+    if (strip)
+        check(std::string_view(face::bankName(1)) == "DYNAMICS   2 / 2");
+    for (size_t page = 0; page < face::pages; ++page) {
+        double values[knobCount]{};
+        for (size_t i = 0; i < knobCount; ++i)
+            values[i] = double(initialPositions[i]) / maxima[i];
+        // Unpopulated columns on the dynamics page have no hit target.
+        float step;
+        check(face::hit(800, 10, values, step, page) == -1);
+        if (page)
+            check(face::hit(int(face::center(3)), face::axis, values, step, page) == -1);
+        for (double scale : {.5, 1., 1.5}) {
+            auto surface = [=] { return cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
+                                             int(820 * scale), int(280 * scale)); };
+            auto* partial = surface();
+            auto* full = surface();
+            const auto i = page * face::columns;
+            auto draw = [&](cairo_surface_t* target, bool clipped) {
+                auto* c = cairo_create(target);
+                cairo_scale(c, scale, scale);
+                if (clipped) {
+                    cairo_rectangle(c, 20, 56, std::ceil(face::pitch * scale) / scale, 212);
+                    cairo_clip(c);
+                }
+                face::draw(c, values, -1, page);
+                check(cairo_status(c) == CAIRO_STATUS_SUCCESS);
+                cairo_destroy(c);
+                cairo_surface_flush(target);
+            };
+            values[i] = double(initialPositions[i]) / maxima[i];
+            draw(partial, false);
+            const auto bytes = cairo_image_surface_get_stride(full) * cairo_image_surface_get_height(full);
+            const auto* a = cairo_image_surface_get_data(partial);
+            const auto* b = cairo_image_surface_get_data(full);
+            values[i] = 0.;
+            draw(full, false);
+            check(std::memcmp(a, b, bytes) != 0);
+            draw(partial, true);
+            check(std::memcmp(a, b, bytes) == 0);
+            cairo_surface_destroy(partial);
+            cairo_surface_destroy(full);
+        }
+    }
+}
+
 static void checkFace() {
     namespace face = oa::classicface;
     double values[knobCount]{};
@@ -84,8 +136,10 @@ int main(int argc, char** argv) {
     const auto& factory = module->getFactory();
     const VST3::UID effect(0x7DF193AA, 0xD8694D4B, 0x80DFBC46, 0x27175500 | classCode);
     const VST3::UID controllerClass(0xAB3D4CAE, 0x6E834738, 0xB71C04A0, 0xB0F42200 | classCode);
-    constexpr bool paired = classCode == 12 || (classCode >= 42 && classCode <= 64) || classCode == 128;
+    constexpr bool paired = classCode == 12 || (classCode >= 42 && classCode <= 64) ||
+                            classCode == 128 || (classCode >= 133 && classCode <= 136);
     constexpr std::string_view key{OA_KEY};
+    constexpr bool precision = classCode >= 129 && classCode <= 136;
     constexpr bool stereo = paired || key == "bx20st";
     static_assert(compiledTitle.stereoInsert() == paired);
     static_assert(compiledTitle.stereo == stereo);
@@ -105,6 +159,22 @@ int main(int argc, char** argv) {
             check(std::u16string_view(knobs[knobCount - 1].label) == u"Amp Bypass");
             check(strides == Positions{500, 500, 1, 1, 1, 1, 500, 1000, 1000, 1});
             check(initialPositions == Positions{5000, 9500, 0, 0, 0, 1, 5000, 5000, 5000, 0});
+        }
+        if (precision) {
+            if (key == "pchannel" || key == "pchannelst") {
+                check(knobCount == 8 && compiledTitle.wireCount() == 8);
+                check(strides == Positions{1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024});
+                check(initialPositions == Positions{16384, 16384, 16384, 16384, 16384, 16384, 0, 16384});
+            } else {
+                check(knobCount == 4 && compiledTitle.wireCount() == 5);
+                check(strides == Positions{8192, 8192, 2048, 2048});
+                const bool room = key == "preflect" || key == "preflectst";
+                const bool longer = key == "pdelayl" || key == "pdelaylst";
+                check(initialPositions == Positions{room ? 30310u : longer ? 26461u : 22713u,
+                                                    16384, room ? 17858u : 6704u, 26465});
+                check(quantize(0, 32768) == (room ? 30310u : 32768u));
+                check(std::u16string_view(knobs[0].label) == u"DSP Mix (5 positions)");
+            }
         }
         // Independently pin the browser name and category, including all
         // paired processors. Session identity uses the numeric class code.
@@ -143,10 +213,18 @@ int main(int argc, char** argv) {
             {63, "Moog Multimode Filter SE", "Filter"},
             {64, "Moog Multimode Filter XL", "Filter"},
             {128, "Ampeg SVTVR Classic", "Distortion"},
+            {129, "Precision Channel Strip", "EQ"},
+            {130, "Precision Delay Mod", "Delay"},
+            {131, "Precision Delay Mod L", "Delay"},
+            {132, "Precision Reflection Engine", "Reverb"},
+            {133, "Precision Channel Strip", "EQ"},
+            {134, "Precision Delay Mod", "Delay"},
+            {135, "Precision Delay Mod L", "Delay"},
+            {136, "Precision Reflection Engine", "Reverb"},
         };
         auto listing = std::find_if(std::begin(expected), std::end(expected),
                                     [](const Listing& item) { return item.code == classCode; });
-        if (stereo || std::string_view(OA_KEY) == "eqp" || legacy || neve) {
+        if (stereo || precision || std::string_view(OA_KEY) == "eqp" || legacy || neve) {
             check(listing != std::end(expected));
             check(found->name() == std::string("Open Apollo ") + listing->name + (stereo ? " Stereo" : ""));
             check(found->subCategoriesString() == std::string("Fx|") + listing->category +
@@ -163,6 +241,8 @@ int main(int argc, char** argv) {
 #ifdef OA_EDITOR
     {
         checkFace();
+        if (precision)
+            checkPrecisionFace();
         auto view = owned(controller->createView(ViewType::kEditor));
         check(view && view->isPlatformTypeSupported(kPlatformTypeX11EmbedWindowID) == kResultTrue);
         ViewRect size;
@@ -282,7 +362,9 @@ int main(int argc, char** argv) {
     FUnknownPtr<IAudioProcessor> processor(component);
     check(processor && processor->getLatencySamples() == delay);
     constexpr bool tail = reverb || key == "cs1" || key == "cs1st" ||
-                          key == "realverb" || key == "realverbst";
+                          key == "realverb" || key == "realverbst" ||
+                          key == "pdelay" || key == "pdelayst" || key == "pdelayl" ||
+                          key == "pdelaylst" || key == "preflect" || key == "preflectst";
     check(processor->getTailSamples() == (tail ? kInfiniteTail : delay));
     SpeakerArrangement layout = stereo ? SpeakerArr::kStereo : SpeakerArr::kMono;
     SpeakerArrangement wrongLayout = stereo ? SpeakerArr::kMono : SpeakerArr::kStereo;

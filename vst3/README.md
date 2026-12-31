@@ -104,14 +104,14 @@ reserved until stopped retirement.
 
 ### Stereo spring return
 
-**Hardware startup passed once in isolation.** The [third Twin MkII DUO
-trial](../driver/twin-service/README.md#bx-20-diagnosis) confirmed a
-stopped stereo load, equal dry pilot delay on both channels and clean
-release after restoring cold tank initialization. Wet audio remains
-unverified. The ordinary Console installer and desktop worker still
-exclude both BX 20 layouts and 1176LN Rev E. A fixed preference for an
-excluded title stays unavailable. The spring workflow below is for
-offline rehearsal only.
+**Stereo separation is still open.** The [Twin MkII DUO trial](../driver/twin-service/README.md#bx-20-diagnosis)
+confirmed a stopped stereo load, equal dry pilot delay on both channels
+and clean release after restoring cold tank initialization. A separate
+Ardour 9.8 run produced a spring tail and a 50 ms predelay shift, but the
+wet outputs were identical at the captured pan settings. The ordinary
+installer holds both BX 20 layouts, 1176LN Rev E and the Precision family.
+A fixed preference for an excluded title stays unavailable. Use the
+spring workflow below only for offline rehearsal.
 
 The [paired service profile](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session)
 adds a distinct stereo BX 20 VST3 with one set of parameters. Use the
@@ -152,8 +152,7 @@ other active inserts. The owner calibrates both returns and checks that
 their delays match before activation. Stop transport and wait for
 **DSP connected** and **Synced** before playback or printing.
 
-The current catalog has 25 eligible titles with both mono and stereo DAW
-layouts. Use the stereo key to [generate its private profile](../mixer-engine/NATIVE-HOSTING.md#building-stereo-daw-profiles-offline).
+The table lists the eligible paired mono and stereo DAW layouts. Use the stereo key to [generate its private profile](../mixer-engine/NATIVE-HOSTING.md#building-stereo-daw-profiles-offline).
 Each width has its own VST3 class ID. The mono projects keep their
 existing IDs and automation mappings.
 
@@ -674,8 +673,8 @@ EQ and routing. The built-in pages provide the same controls.
 The live Twin desktop has run 1176LN Legacy and LA-2A Gray on hardware.
 The mono Pultec EQP-1A Legacy Virtual 1 path has passed offline tests.
 Its wet return and EQ response still need hardware verification. Rev E
-and both BX 20 classes are available for offline rehearsal only. The
-Console installer and desktop worker exclude these classes.
+failed its post-start check on the Twin. See the [coverage table](../docs/plugin-qa/coverage.md)
+for current holds and measured subsets.
 
 | Class key | Effect | Hardware controls and positions |
 |---|---|---|
@@ -700,6 +699,27 @@ connection. The [live profile](#change-effects-with-the-daw-open) allocates
 mono instances on demand within its configured lane and DSP limits. Each VST3 looks for its own
 `$XDG_RUNTIME_DIR/open-apollo/<key>.active` when activated. Titles with
 a shared board licence still require their own matching owner and profile.
+
+### Precision Mix Rack diagnostic classes
+
+These four DSP editions have separate browser entries for mono and stereo.
+**Keep all eight bundles out of ordinary sessions** while testing the new
+profiles. The separate diagnostic profile admits one effect at a time. See [manual checks and known gaps](../docs/plugin-qa/time-and-filters.md#precision-mix-rack).
+
+| Effect | Mono | Stereo | Built-in control bank |
+|---|---|---|---|
+| Precision Channel Strip | `pchannel` | `pchannelst` | Five EQ gains, Attack, Release, Dyn Lvl at 33 positions each |
+| Precision Delay Mod | `pdelay` | `pdelayst` | DSP Mix and Level at 5 positions, Hi Pass and Lo Pass at 17 |
+| Precision Delay Mod L | `pdelayl` | `pdelaylst` | Same bank as Delay Mod, separate factory Mix and state |
+| Precision Reflection Engine | `preflect` | `preflectst` | DSP Mix and Level at 5 positions, Recirc and Lo Pass at 17 |
+
+On the strip, open **Options** and click the page number to move between
+EQ and dynamics. The percentages show normalized control positions.
+**DSP Mix** edits the effect. **Wet Mix** blends the complete return with
+the aligned source. The return can already include dry audio. In Reflection
+Engine the top Mix position recalls the factory value (30310/32768).
+The three time effects report an open tail and require quiet returns for
+reuse. Their useful decay times remain unmeasured.
 
 ### Build and stage the desktop packages
 
@@ -803,7 +823,8 @@ If the return fails to settle within ten seconds of measured audio, the
 insert stays unavailable for that connection and stereo desktop audio
 can continue. Keep the DAW stopped until the insert is ready.
 
-Hardware wet mix, audio response and spring decay remain unverified.
+The first measured spring response used centered returns. Separation,
+wet isolation, the full decay range and recall still need validation.
 The host sees 12,288 frames of transport latency at 48 kHz and an
 infinite tail. Predelay and the spring response add wet timing beyond
 transport compensation. Allow the return to decay before closing the

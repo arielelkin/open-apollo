@@ -38,7 +38,13 @@ class Packets(unittest.TestCase):
         self.assertTrue(valid_chain((70, 78, 84, 86)))
         self.assertFalse(valid_chain((65, 67)))
         self.assertFalse(valid_chain((68, 66)))
-        self.assertFalse(valid_chain((103,)))
+        self.assertFalse(valid_chain((113,)))
+        for code in range(103, 113):
+            for index in (0, 1):
+                self.assertEqual(unpack_input(pack_input(index, (code,))), (index, (code,)))
+            self.assertFalse(valid_chain((code, code)))
+            self.assertFalse(valid_chain((code, code - 24)))
+            self.assertFalse(valid_chain((code - 24, code)))
         self.assertFalse(valid_chain((101, 101, 101, 93)))  # 209 samples
         self.assertTrue(valid_chain((102, 102, 102, 94)))  # same chain, dry capture
         self.assertTrue(valid_chain((101, 101, 99, 93)))  # SE has no printed delay
@@ -55,7 +61,7 @@ class Packets(unittest.TestCase):
 
         source = Path(__file__).resolve().parents[3]
         specs = json.loads((source / "vst3/classics.json").read_bytes())
-        self.assertEqual(len(profile.PHYSICAL_CLASSICS), 19)
+        self.assertEqual(len(profile.PHYSICAL_CLASSICS), 24)
         for key in profile.PHYSICAL_CLASSICS:
             spec = specs[key]
             cost = validation.INPUT_COST[key]

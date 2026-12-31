@@ -845,6 +845,7 @@ mod tests {
             bank::<3>("eqp"), bank::<3>("la2"), bank::<3>("la2st"),
             bank::<4>("gray"), bank::<4>("grayst"), bank::<4>("silver"), bank::<4>("silverst"),
             bank::<5>("1176se"), bank::<5>("reva"), bank::<5>("revast"), bank::<5>("ae"), bank::<5>("aest"),
+            bank::<5>("reve"), bank::<8>("pchannel"), bank::<4>("pdelay"), bank::<4>("pdelayl"), bank::<4>("preflect"),
             bank::<5>("raw"), bank::<6>("helios"), bank::<7>("pultecpro"), bank::<8>("maag"),
             bank::<16>("subsynth"), bank::<22>("moogxl"),
         ] {

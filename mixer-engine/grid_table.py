@@ -237,7 +237,39 @@ _PULTEC_STEREO = Layout(2076, 42, ((10, 7, 4), *_runs(13, 7, 28), *_runs(13, 31,
                         (_pultec((0, 1, 2, 3), 31, 17), _pultec((4, 5, 6), 8)))
 
 
+# Precision Mix Rack has separate directory and board IDs. Keep this
+# compiler path out of build_virtual's one-ID rehearsal inventory.
+def _precision(indices, end, *spans):
+    return Group(indices, spans, ((6, 12, 0), *spans, (6, end, 0)))
+
+
+_PRECISION_DELAY = Layout(2063, 32, (*_runs(6, 12, 42), (6, 44, 6)), (
+    _precision((0, 1), 41, (6, 27, 4), *_scalars(6, 31, 32)),
+    _precision((2,), 41, (6, 33, 8)), _precision((3,), 41, (6, 13, 6))))
+
+PRECISION = {
+    "pchannel": Layout(2062, 102, ((6, 12, 12), *_runs(6, 75, 116), (6, 341, 1)), (
+        *(_precision((i,), 115, (6, 75+8*i, 8)) for i in range(4)),
+        _precision((4,), 115, (6, 107, 8), *_scalars(6, 13, 14)),
+        _precision((5,), 115, (6, 17, 1)), _precision((6,), 115, (6, 18, 1)),
+        _precision((7,), 115, *_scalars(6, 21, 341, 15, 16)))),
+    "pdelay": _PRECISION_DELAY,
+    # The long-delay title has its own preset and setter sequence.
+    "pdelayl": _PRECISION_DELAY._replace(first=26),
+    "preflect": Layout(2061, 20, (
+        *_runs(6, 12, 32),
+        *((r, o, n) for r in (14, 15, 18, 21) for o, n in ((3, 3), (7, 16), (23, 9)))), (
+        _precision((0, 1), 31, (6, 23, 4), *_scalars(6, 29, 30)),
+        _precision((2,), 31, *_scalars(6, 27, 28)),
+        _precision((3,), 31, (6, 13, 10)))),
+}
+PRECISION_STEREO = {key + "st": key for key in PRECISION}
+
+
 def layout_for(key):
+    precision = PRECISION_STEREO.get(key, key)
+    if precision in PRECISION:
+        return PRECISION[precision]
     if key == "pultecprost":
         return _PULTEC_STEREO
     if key in ("moogst", "moogsest"):
@@ -251,6 +283,13 @@ def layout_for(key):
 # rounds certain defaults to its 32768-unit grid. Only allow the observed
 # LE32 cold cell concatenated with the exact returned cell, per group.
 _RESTORES = {
+    # Channel Strip starts each flat band as identity. The native gain
+    # setter restores zero dB using its filter state after the first edit.
+    (2062, (0,)): "5db3719c732f7b5169227f8fc7503ac1bcd15cbc6e11a2d4d9f51b5e6fc96da0",
+    (2062, (1,)): "c65463ac8e68871121b041321cf8cede867485cf432b72685a0ca39db904ec53",
+    (2062, (2,)): "b64d37842f46e89cfe3fe2f6729d81a752b785ec055a3822c378cdd29f227318",
+    (2062, (3,)): "4db85197f217626b14fc58489df3fc9b0db4c691a7d2473052179ce38e338c3b",
+    (2062, (4,)): "18353f27082737d0f8346c2c3021a4ad3cd943b164386e109c27fe0db1df4886",
     (2204, (3,)): "c05c38f956f0014258396663625cb6d8056452340a544a25260623b9c78378e9",
     (2204, (4,)): "b053a19d9cef0258db2d4094900146fc9539c62f466429a2ab35c53426aa50c2",
     (2204, (9,)): "4e42402aad6404115e35e4b13bbdd474c30a5fa93d7ad5202cbe4c5e9934e486",
@@ -408,7 +447,7 @@ def load_table(raw_bytes, expected_sha256, *, key, startup):
             or not startup or startup[0][0] != "create" or startup[0][1]["render_id"] != layout.render_id
             or not raw_bytes.startswith(header(key, startup))):
         raise ValueError("unexpected grid or startup")
-    if key in STEREO:
+    if key in STEREO or key in PRECISION_STEREO:
         stereo_pair(startup, layout.render_id)
     elif startup[0][1].get("input_pair") != [24, 32]:
         raise ValueError("unexpected mono grid route")

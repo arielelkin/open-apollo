@@ -13,7 +13,7 @@ import time
 
 from . import validation
 from .profile import (FW, INPUT_FX, INPUT_FX_CODES, MOD, PAIRED, PAIRED_CODES, PHYSICAL_CLASSICS,
-                      ROOT, need, unpack_control, unpack_input, valid_chain)
+                      PRECISION, PRECISION_DAW, PRECISION_INPUT, ROOT, need, unpack_control, unpack_input, valid_chain)
 from .trusted import STAGE_MARKER, check_conflicts, clear_bills, trusted
 
 
@@ -278,7 +278,7 @@ class InsertLease:
 
 # Stereo BX 20, CS-1 and RealVerb-Pro may keep a decaying lane
 # reserved until stopped cleanup. Only BX 20 needs calibration edits.
-HOLD_TAIL = frozenset((11, 28, 37, PAIRED["realverbst"].code, PAIRED["cs1st"].code))
+HOLD_TAIL = frozenset((11, 28, 37, 130, 131, 132, 134, 135, 136, PAIRED["realverbst"].code, PAIRED["cs1st"].code))
 FRAME = struct.Struct("=III")
 LOAD, ACTIVATE, RELEASE = 1, 2, 3
 INPUT_LOAD, INPUT_RELEASE, INPUT_SET, INPUT_METER, INPUT_CHECK = 4, 5, 6, 7, 8
@@ -371,6 +371,9 @@ class LiveInsertLease(InsertLease):
         self.wet_deadline = self.wet_slot = None
         self.paired = frozenset()
         self.ampeg = False
+        self.reve = False
+        self.input_reve = False
+        self.precision = frozenset()
         self.input_controls = False
         self.input_chains = False
 
@@ -502,6 +505,16 @@ class LiveInsertLease(InsertLease):
         # need 8200 words in pool 2 (8188 usable). Spring + optical + FET
         # needs 16392 words in pool 0 (16382 usable), in any load order.
         codes = [code, *additional, *(c for s in active for c in (s.host.code, *s.additional))]
+        if any(c in PRECISION_DAW or c in PRECISION_INPUT for c in codes):
+            if len(codes) != 1 or self.lanes != 4:
+                return False
+            if slot.physical:
+                return code in PRECISION_INPUT and slot.index in (0, 1)
+            return code in PRECISION_DAW and slot.index == 0
+        if 103 in codes or 104 in codes:
+            return len(codes) == 1 and self.lanes == 4 and slot.physical and slot.index in (0, 1)
+        if 8 in codes:
+            return codes == [8] and self.lanes == 4 and slot.index == 0 and not slot.physical
         if 11 not in codes:
             return True
         ids = {validation.INPUT_COST[INPUT_FX_CODES[c].split("-")[0]].startup.render_id
@@ -543,6 +556,11 @@ class LiveInsertLease(InsertLease):
                  and (not slot.physical or (host.physical is True and
                       host.render_id == validation.INPUT_COST[key.split("-")[0]].startup.render_id)),
                  "unexpected profile identity")
+            title = key.split("-")[0]
+            if title in PRECISION:
+                expected_code, descriptor = PRECISION[title]
+                need((slot.physical or code == expected_code) and host.render_ids == (descriptor,)
+                     and host.board_ids == (2064,), "unexpected Precision title or registry")
             request = host.pool_request(modules) if self.lanes == 4 else None
         except (OSError, ValueError, RuntimeError, KeyError) as error:
             print(f"{slot.label} seq={slot.sequence} key={key} bundle rejected: {error}",
@@ -778,10 +796,11 @@ class LiveInsertLease(InsertLease):
             self.wet_slot = slot
             try:
                 if slot.control.send(b"W", socket.MSG_DONTWAIT) == 1:
-                    # Processing deadline. The 10 s audio limit can be
-                    # followed by two peer tickets (0.85 s each plus one
-                    # final 1 s ioctl each) before the next select.
-                    self.wet_deadline = time.monotonic() + (15 if code in HOLD_TAIL else 11)
+                    # Include the PCM settle bound (14 s for Delay Mod L,
+                    # 10 s for other held titles) and up to two peer tickets
+                    # before the next select. A ticket can end in a 1 s ioctl.
+                    seconds = 19 if code in (131, 135) else 15 if code in HOLD_TAIL else 11
+                    self.wet_deadline = time.monotonic() + seconds
                     return
             except OSError:
                 pass

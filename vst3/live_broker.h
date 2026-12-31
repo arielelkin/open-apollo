@@ -410,13 +410,16 @@ class LiveBroker {
         unsigned count = 0, words = record ? 79 : 83, latency = 0;
         for (auto rest = codes; rest; rest >>= 7) {
             unsigned code = rest & 127;
-            // REC/MON pairs 65..102 follow the physical service catalog.
+            // REC/MON pairs 65..112 follow the physical service catalog.
             struct Cost { unsigned words, latency; };
             constexpr Cost classics[] = {
                 {448, 56}, {523, 0}, {114, 31}, {448, 56}, {448, 56}, {258, 0}, {114, 0},
                 {448, 55}, {448, 55}, {136, 31}, {168, 31}, {546, 55}, {104, 0}, {158, 22},
-                {194, 44}, {887, 0}, {483, 55}, {164, 0}, {236, 55},
+                {194, 44}, {887, 0}, {483, 55}, {164, 0}, {236, 55}, {450, 55},
+                {189, 0}, {111, 0}, {111, 0}, {422, 0},
             };
+            if (chain && code >= 103)
+                return 1;
             if ((code ^ codes) & 1)
                 return 1;
             if (code >= 65 && code < 65 + 2 * std::size(classics)) {
@@ -715,6 +718,7 @@ public:
                 if (key == spec.key)
                     chosen = &spec;
             if (!chosen || (chosen->stereo ? lanes != 4 : lanes > 1 && chosen->spring) ||
+                ((chosen->code == 8 || (chosen->code >= 129 && chosen->code <= 136)) && lanes != 4) ||
                 used == std::size(listeners))
                 return false;
             auto& entry = listeners[used++];

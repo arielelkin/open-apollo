@@ -10,7 +10,7 @@ import re
 import stat
 import subprocess as sp
 
-from .profile import FIXED, FW, HOLD, INSERT, LOCK, MOD, PAIRED, PINS, ROOT, RULE, need
+from .profile import FIXED, FW, HOLD, INSERT, LOCK, MOD, PAIRED, PINS, PRECISION, ROOT, RULE, need
 
 STAGE_MARKER = ".open-apollo-twin"
 
@@ -115,7 +115,8 @@ def check_tools():
 
 def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_preamp_relays=False,
                  insert=False, classics=False, live_inserts=False, live_lanes=1, live_direct=False,
-                 paired=(), live_inputs=False, neve88=(), grid=False, input_classics=False, ampeg=False):
+                 paired=(), live_inputs=False, neve88=(), grid=False, input_classics=False, ampeg=False, reve=False,
+                 input_reve=False, precision=False):
     """Return dependencies and preamp settings, using None for unsupported options."""
     def info(field):
         return run("/usr/sbin/modinfo", "-F", field, path).strip()
@@ -153,6 +154,17 @@ def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_
     if live_lanes == 4 or paired:
         need(live_lanes == 4 and info("mkii_bx20st") == "1",
              "four-lane inserts require a driver with mkii_bx20st=1")
+    if any(key in PRECISION for key in paired):
+        need(precision, "missing Precision diagnostic authorization")
+    if precision:
+        need(live_inserts and live_lanes == 4 and grid and info("mkii_precision") == "1",
+             "Precision requires four live lanes, grids and mkii_precision=1")
+    if input_reve:
+        need(live_inputs and input_classics and reve and info("mkii_input_reve") == "1",
+             "Rev E physical inputs require mkii_input_reve=1")
+    if reve:
+        need(live_lanes == 4 and info("mkii_reve") == "1",
+             "Rev E requires four live lanes and mkii_reve=1")
     if "bx20st" in paired:
         need(info("mkii_bx20_cold") == "1", "BX 20 requires the cold tank driver")
     if live_inputs:
@@ -161,7 +173,7 @@ def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_
              and info("mkii_input_chains") == "1",
              "unsupported live input insert driver")
     for key in PAIRED:
-        if key != "bx20st" and key in paired:
+        if key != "bx20st" and key not in PRECISION and key in paired:
             need(info("mkii_" + key) == "1", f"{key} requires a driver with mkii_{key}=1")
     if input_classics:
         need(live_inputs and info("mkii_input_classics") == "1",

@@ -39,7 +39,10 @@ def test_insert_connection_rejects_title_on_wrong_live_lanes(monkeypatch, lanes,
         audio.insert_connection(7, lease)
 
 
-@pytest.mark.parametrize("title", ["bx20", "bx20st", "reve"])
+@pytest.mark.parametrize("title", [
+    "bx20", "bx20st", "reve", "pchannel", "pdelay", "pdelayl", "preflect",
+    "pchannelst", "pdelayst", "pdelaylst", "preflectst",
+])
 @pytest.mark.parametrize("lanes", ["1", "2", "4"])
 def test_insert_connection_rejects_offline_titles_before_taking_socket(monkeypatch, title, lanes):
     monkeypatch.delenv("OA_1176_CONTROL", raising=False)

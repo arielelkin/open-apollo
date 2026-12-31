@@ -5,7 +5,7 @@ import re
 import struct
 from typing import NamedTuple
 
-from .profile import INPUT_FX, INPUT_FX_CODES, PAIRED, PINS, RATE, need, valid_chain
+from .profile import INPUT_FX, INPUT_FX_CODES, PAIRED, PINS, PRECISION, RATE, need, valid_chain
 
 GEOM = (
     "registers: size 00004000 0000a9b9 00001fff 00ff51b0 "
@@ -50,6 +50,10 @@ class PhysicalProfile(NamedTuple):
 # One label per distinct additional module in the pinned Mic recipes.
 # Repetitions and cross-family sharing both contribute a single upload.
 _INPUT_MODULES = {
+    "pchannel": (57, 63, 36, 35, 2, 8, 34, 64, 65, 6),
+    "pdelay": (57, 66, 67, 68, 6, 2, 69),
+    "pdelayl": (57, 66, 67, 68, 6, 2, 69),
+    "preflect": (57, 70, 71, 72, 16, 69, 67),
     "1176": (1, 2, 3),
     "neve88legacy": (4, 5, 6, 7, 2, 8, 9, 10),
     "neve88": (11, 6, 12, 13, 14, 2, 15, 5, 16, 7, 8, 17, 18, 19),
@@ -62,6 +66,7 @@ _INPUT_MODULES = {
     "1176se": (33, 34, 35, 8, 36, 2, 37),
     "reva": (38, 12, 13, 6, 5, 2, 34, 14, 19, 39, 40),
     "ae": (38, 12, 13, 6, 5, 2, 34, 14, 19, 39, 41),
+    "reve": (38, 12, 13, 6, 5, 2, 34, 14, 19, 39, 62),
     "helios": (42, 43, 27, 12, 28, 2, 14),
     "pultecpro": (44, 45, 27, 12, 28, 2, 14),
     "ua610b": (46, 6, 12, 13, 2, 21, 15, 16, 47, 19),
@@ -76,6 +81,7 @@ _INPUT_MODULES = {
 
 
 INPUT_MAXIMA = {
+    "pchannel": (32768,) * 8, "pdelay": (32768,) * 4, "pdelayl": (32768,) * 4, "preflect": (32768,) * 4,
     "1176": (32768, 32768, 32768, 32768, 4),
     "gray": (32768, 32768, 1, 32768),
     "maag": (20, 20, 20, 20, 20, 20, 5, 1),
@@ -86,6 +92,7 @@ INPUT_MAXIMA = {
     "1176se": (32768, 32768, 32768, 32768, 4),
     "reva": (32768, 32768, 32768, 32768, 10),
     "ae": (32768, 32768, 32768, 32768, 10),
+    "reve": (32768, 32768, 32768, 32768, 10),
     "helios": (7, 32768, 1, 10, 1, 32768),
     "pultecpro": (32768, 3, 32768, 6, 10, 32768, 32768),
     "ua610b": (4, 10, 10, 1, 32768),
@@ -102,6 +109,10 @@ INPUT_MAXIMA = {
 
 
 INPUT_COST = {
+    "pchannel": PhysicalProfile(Charge(2062, 10, 11, 49, 18), 36, 5,
+                                (*((13, 3),) * 4, (12, 5), (13, 3), (13, 3), (15, 6))),
+    "pdelay": PhysicalProfile(Charge(2063, 7, 13, 38, 12), 27, 3, ((11, 5), (11, 5), (10, 3), (10, 3))),
+    "preflect": PhysicalProfile(Charge(2061, 7, 34, 64, 23), 42, 14, ((22, 5), (22, 5), (22, 4), (21, 3))),
     "gray": PhysicalProfile(Charge(2130, 10, 18, 64, 32), 51, 5, ((15, 7), (13, 3), (13, 3), (12, 3))),
     "maag": PhysicalProfile(Charge(2153, 1, 20, 45, 36), 36, 1,
                             (*((7, 1),) * 5, (8, 2), (8, 2), (7, 1))),
@@ -146,8 +157,15 @@ INPUT_COST = {
         *((36, 3),) * 4, (37, 7), (37, 7), (35, 3), (35, 3),
         *((54, 16),) * 3, *((38, 3),) * 4, *((53, 16),) * 3, (35, 3))),
 }
+INPUT_COST["pdelayl"] = INPUT_COST["pdelay"]
 INPUT_COST["silver"] = INPUT_COST["gray"]
 INPUT_COST["ae"] = INPUT_COST["reva"]
+INPUT_COST["reve"] = INPUT_COST["reva"]
+
+
+# The diagnostic classes require an empty host and use their exact DSP
+# identity in the placement receipt, even for a collection license.
+_ISOLATED = {"reve": 2120, **{key: render for key, (_, render) in PRECISION.items()}}
 
 
 class Insert(NamedTuple):
@@ -232,6 +250,13 @@ class Insert(NamedTuple):
                 item.check_input(self.lanes)
             rails = (dsp_input, dsp_input + 1) if paired else (dsp_input,)
             if placed:
+                title = item.key.split("-")[0]
+                if title in _ISOLATED:
+                    need(self.lanes == 4 and not active and not item.additional and
+                         (item.key in INPUT_FX or lane == 0) and item.usage().render_id == _ISOLATED[title],
+                         "invalid isolated insert placement")
+                need(not any(items[s].key.split("-")[0] in _ISOLATED for s in active.values()),
+                     "unexpected peer for isolated insert")
                 need(seq > last_load and handle and handle not in seen and lane in range(self.lanes)
                      and not active.keys() & set(rails), "duplicate lane placement")
                 used = len(active) + sum(len(items[s].additional) for s in set(active.values()))

@@ -47,10 +47,15 @@ struct Title {
         return n;
     }
 
-    // CS-1 and RealVerb-Pro retain their factory mix during the probe.
-    // They need a quiet return without BX 20's dry/wet control edits.
+    // Precision Delay Mod, Delay Mod L and Reflection Engine share the
+    // quiet-return path with CS-1 and RealVerb-Pro. Only BX 20 can use
+    // the spring-specific probe edits and mono-to-stereo routing.
+    constexpr bool precisionTimeEffect() const {
+        return (code >= 130 && code <= 132) || (code >= 134 && code <= 136);
+    }
+    constexpr bool precisionLongDelay() const { return code == 131 || code == 135; }
     constexpr bool hasTail() const {
-        return spring || code == 28 || code == 37 || code == 57 || code == 58;
+        return spring || code == 28 || code == 37 || code == 57 || code == 58 || precisionTimeEffect();
     }
     constexpr bool holdTail() const { return hasTail() && (stereo || !spring); }
 

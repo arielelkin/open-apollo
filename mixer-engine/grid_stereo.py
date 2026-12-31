@@ -14,6 +14,38 @@ def for_key(key):
 
 
 _PINS = {
+    "pchannelst": (
+        Profile(133, 2062,
+                "63147baec60d54ad3b513b71b2c639723c2e2a6c6a3251fcb68368d56f700ba8",
+                "293871628f52a0f572eeebf359de9f67f07db9bd2c8dfe72e2d4f54088bd2e45"),
+        Profile(133, 2062,
+                "da33117f347b7906c7de8f62f84529e803bdc06576f5e90bf836610e47cab3b3",
+                "306c0d1b799cf106775382e0832a819ffffc85f4d79e4e5f6371615d5d4052b1"),
+    ),
+    "pdelaylst": (
+        Profile(135, 2063,
+                "4f70103b25b2f6e8da4f7ebecdc0597e04072eab87b0eeca763bfa429e4e447a",
+                "df718b59ec9fc10a4b6712c68aa29492a6b9e986e0affd9005292b218102fe64"),
+        Profile(135, 2063,
+                "765a514b41879e5898c0f670e8bb0c9cb0217ddcd4fdf8e7a59b3ac385fa4728",
+                "ef10b209c37ee59b21e961f87c0fdf6de3d2ec70697f0d1bc764f2bd49df8dca"),
+    ),
+    "pdelayst": (
+        Profile(134, 2063,
+                "b72c2949b085b6c257387ec85e371cf10539d005b268e6427712f514b1bcdfe8",
+                "710c12c70d489dfc1492ad1c40ba8fe0cc264d51f25535be3f95e4c3460a6cf8"),
+        Profile(134, 2063,
+                "f3128a27e1bed287eb853cab1689f0b470bf7cec85daf7721b512d17f91d2d77",
+                "f00403f51d8e7377f881e7e1b0f26fb2081e49c5adc67c4a6f92885fbe9f8d38"),
+    ),
+    "preflectst": (
+        Profile(136, 2061,
+                "9127cfb8c41d6f0f352e07d6958fe1c926131616954c054b99076bf9953a4832",
+                "4f00fbd799b1562207cb5ad800c0def6afda4e2f6fbc2c2a57c5aee446caa36d"),
+        Profile(136, 2061,
+                "07cfc8a08bd627500b306940e2d662886f01b5f9b8fd48d16cd5741941e41a8e",
+                "189099b10ee7f2b98bdd9f72fe16690e11398c002079a2a08c3662ff4ec25f3f"),
+    ),
     "ampegst": (
         Profile(128, 2248,
                 "f31fe8e497b0794d99225ae3b125f08dc446ab53abe2a39fcd61569ac161ba86",

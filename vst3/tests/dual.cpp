@@ -128,13 +128,19 @@ struct Track {
                 check(ticket[3 + i] <= spec.limits[i]);
                 check(ticket[3 + i] == spec.quantize(i, ticket[3 + i]));
                 if (i)
-                    check(ticket[3 + i] == (ticket[3] == spec.limits[0] ? alternate(i) : spec.preset[i]));
+                    check(ticket[3 + i] == (ticket[3] == editCell() ? alternate(i) : spec.preset[i]));
             }
         }
         previous = ticket[3];
         uint32_t ack[]{ticket[0], ticket[1], ticket[2], 1, sequence * 100};
         check(send(edits, ack, sizeof(ack), MSG_NOSIGNAL) == sizeof(ack));
         ++replies;
+    }
+    unsigned editCell() const {
+        // Reflection Engine puts the factory Mix in the top cell.
+        // Exercise a different position, distinct from the initial step.
+        const auto top = spec.quantize(0, spec.limits[0]);
+        return top == spec.preset[0] ? spec.quantize(0, 0) : top;
     }
     unsigned alternate(unsigned i) const {
         return spec.preset[i] * 2 >= spec.limits[i] ? 0 : spec.limits[i];
@@ -333,22 +339,35 @@ int main(int argc, char** argv) {
             step(session);
         }
     };
+    auto tail = [&](Track& t, unsigned offset) {
+        echoLane = t.lane + t.spec.stereo;
+        if (t.code == 135) {
+            // Seven right-only echoes at 1.5 s plus block rounding.
+            // The final quiet interval passes the 12 s decay mark.
+            constexpr auto interval = (3 * rate / 2 + quantum - 1) / quantum + 1;
+            for (unsigned i = 0; i < 7; ++i) {
+                reflection = period + interval - 1;
+                run(interval);
+            }
+            return interval;
+        }
+        reflection = period + offset;
+        return rate / (2 * quantum);
+    };
     auto activate = [&](Track& t) {
         t.edits = reply(service[1], t.message(1));
         t.paused = title(t.code).hasTail();
         command(t.message(2));
         if (t.paused) {
-            // After switching the DSP back to wet a reflection on only
-            // the right must restart the common half-second quiet window.
+            // A reflection on only the right must restart the common window.
             check(send(t.edits, "W", 1, MSG_NOSIGNAL) == 1);
-            echoLane = t.lane + title(t.code).stereo;
-            reflection = period + 74;
+            const auto window = tail(t, 74);
             char ack = 0;
             while (recv(t.edits, &ack, 1, MSG_DONTWAIT | MSG_TRUNC) < 0) {
                 check(errno == EAGAIN && period < reflection + 1000);
                 step(session);
             }
-            check(ack == 'Q' && period > reflection + rate / (2 * quantum));
+            check(ack == 'Q' && period > reflection + window);
             t.paused = false;
         }
         reply(service[1], t.message(2));
@@ -364,13 +383,10 @@ int main(int argc, char** argv) {
             t.park();
         else
             t.disconnect();
-        if (title(t.code).hasTail()) {
-            echoLane = t.lane + title(t.code).stereo;
-            reflection = period + 64;
-        }
+        const auto window = t.spec.hasTail() ? tail(t, 64) : 0u;
         command(t.message(3));
-        if (title(t.code).hasTail())
-            check(period > reflection + rate / (2 * quantum));
+        if (window)
+            check(period > reflection + window);
         tracks[t.lane] = nullptr;
         close(t.edits);
         t.edits = -1;
@@ -573,7 +589,12 @@ int main(int argc, char** argv) {
         input(8, 0x80000000u | 88u | (70u << 7), 0, 0);
         for (unsigned code = 89; code <= 102; ++code)
             input(8, code, 0, 0);
-        input(8, 103u, 0, 1);
+        for (unsigned code = 103; code <= 112; ++code) {
+            input(8, code, 0, 0);
+            input(8, 0x80000000u | code | ((code & 1 ? 13u : 14u) << 7), 0, 1);
+            input(8, 0x80000000u | (code << 7) | (code & 1 ? 13u : 14u), 0, 1);
+        }
+        input(8, 113u, 0, 1);
         input(8, 0x80000000u | 95u | (89u << 7), 0, 1); // bx_subsynth fits only by itself
         input(8, 0x80000000u | 101u | (101u << 7) | (101u << 14) | (93u << 21), 0, 1); // 209 samples
         input(8, 0x80000000u | 102u | (102u << 7) | (102u << 14) | (94u << 21), 0, 3); // MON fits, lane busy
@@ -779,7 +800,10 @@ int main(int argc, char** argv) {
             // A 4096 FET input maps to the exact factory value on two
             // Collection variants. Send a distinct representable edit.
             const bool fet = pairCode >= 46 && pairCode <= 49;
-            master.plugin.setKnob(0, master.knob = grid ? master.spec.limits[0] : fet ? 8192 : 4096);
+            master.knob = grid ? master.editCell() : fet ? 8192 : 4096;
+            if (grid)
+                check(master.knob != firstCell && master.knob != master.spec.preset[0]);
+            master.plugin.setKnob(0, master.knob);
             if (fet) {
                 master.plugin.setKnob(1, 16384);
                 master.plugin.setKnob(2, 8192);

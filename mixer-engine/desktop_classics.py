@@ -17,6 +17,16 @@ class Profile(NamedTuple):
     startup: str
     controls: str
 
+    @property
+    def board_id(self):
+        # Only the pinned class and descriptor pairs compiled against the
+        # Mix Rack registry use its board key. Never rewrite a directory ID.
+        if (self.code, self.render_id) in (
+                (129, 2062), (130, 2063), (131, 2063), (132, 2061),
+                (133, 2062), (134, 2063), (135, 2063), (136, 2061)):
+            return 2064
+        return self.render_id
+
 
 class Paired(NamedTuple):
     KEY: str
@@ -53,6 +63,18 @@ class Paired(NamedTuple):
 # UAD 12.0.0.602, 48 kHz, Virtual 1. Provision individually for hardware
 # validation. Inclusion here alone neither installs nor activates an effect.
 PROFILES = {
+    "pchannel": Profile(129, 2062,
+                "e4e4a22eb4205537ccd93f4cff02e13baf344451774aeff4e1e49e4c9e13f510",
+                "05fd2f25eb6cc808835674959fb35032c1ae282ab0a4d4f747e7f7bba8049d04"),
+    "pdelayl": Profile(131, 2063,
+                "c504d6dae095eff18735c96c50160041a13f11de1fe0dbb87344eebcccd0f98a",
+                "1f59b59920a881a4d80089ce2673cbddd10eef841bdc56d91ad59ac8a63eade3"),
+    "pdelay": Profile(130, 2063,
+                "9e1d0f1edcf407c0618838f5b4b6d1b03faa9e1a163c0fa93022127be98bfd89",
+                "b268e2f0b20276a09dab1a1380884edf0da51dfc677ba940a870d8f01aff9384"),
+    "preflect": Profile(132, 2061,
+                "77b2ca1e79dd2400a99ff83082240e2b39cc31ce15f598ee59e2cfeae5d00b90",
+                "6ac2c648e0e7b64d058971d1ae5adf1ffd94cda43afd684b212e95f73218513b"),
     "la2a": Profile(1, 2075,
                     "ee53261b459a33af4843603ef62fad969ab0dac5f1589dd27f41e39d36c05100",
                     "07cf7345de4e86ab855939cd6838c2965176923fbbd7846194695d29ef5a7841"),
@@ -74,6 +96,9 @@ PROFILES = {
     "ae": Profile(7, 2120,
                   "6a1d8102bcc9307d427d1cc847614b8a368806e47f41a10379fc7f14566cf57e",
                   "239ef147086dceeaa354601a2517b1e33a7583a13fe11fbb7b81590a588b8ada"),
+    "reve": Profile(8, 2120,
+                    "f13e4c5ed1364e6db5e2e3bef461a2c1088b9fd47490027c03c8d45bd3627a1a",
+                    "449ca808d62dbbf9c4f55f5524af3e752417f1cd22e22658f3e21d4da6ec1ffe"),
     "bx20": Profile(9, 2181,
                     "6e919854414c5322f4e8a1323ff259c095900ba53fd938814a18edb235b28ee5",
                     "a997fa2b87d92ace560959f6ce34241e73f109e35c7768fc1f5cf78028642e2a"),
@@ -133,9 +158,10 @@ PROFILES = {
 # Live-only recipes for the four-lane transport. Never accept these as a
 # fixed cold-session insert on older installations.
 NEVE88 = frozenset(("neve88legacy", "neve88"))
-GRID = frozenset(("maag", "helios", "pultecpro", "ua610b", "inflator", "envolution", "raw", "subsynth",
+GRID = frozenset(("pchannel", "pdelay", "pdelayl", "preflect",
+                  "maag", "helios", "pultecpro", "ua610b", "inflator", "envolution", "raw", "subsynth",
                   "moog", "moogse", "moogxl", "cs1", "realverb", "ampeg"))
-LIVE_ONLY = NEVE88 | GRID
+LIVE_ONLY = NEVE88 | GRID | {"reve"}
 
 
 # The full transcript pin also covers all observations, modules and scratch.
@@ -179,7 +205,7 @@ def startup(key, data):
         raise ValueError(f"{key} startup digest mismatch")
     calls = json.loads(data)
     if calls[0][1]["render_id"] != profile.render_id:
-        raise ValueError("wrong board family")
+        raise ValueError("wrong runtime descriptor")
     if key == "ampeg":
         check_ampeg_startup(calls, stereo=False)
     return calls
@@ -201,7 +227,7 @@ def load_table(key, calls, bank):
         from grid_table import load_table
     elif key in NEVE88:
         from neve_table import load_table
-    elif key in ("1176se", "reva", "ae"):
+    elif key in ("1176se", "reva", "ae", "reve"):
         from fet_table import load_table
     else:
         from classic_table import load_table
@@ -223,6 +249,7 @@ def write_count(commands):
 # Confirmed by the physical MON and REC startup transcripts. In REC the
 # printed path consumes this many samples of the 200-sample carrier delay.
 INPUT_LATENCY = {
+    2061: 0, 2062: 0, 2063: 0,
     2054: 0, 2080: 0, 2190: 55, 2130: 56, 2153: 0, 2067: 31,
     2075: 0, 2070: 0, 2120: 55, 2077: 31, 2076: 31, 2122: 55,
     2121: 0, 2204: 22, 2169: 44, 2226: 0, 2222: 55,

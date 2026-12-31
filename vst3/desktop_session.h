@@ -29,11 +29,11 @@ protected:
     uint64_t completed = 0;
     explicit DesktopBridge(int readyFd) : ready(readyFd) {}
 
-    // At 48 kHz, require two complete 250 ms predelay spans below
-    // -120 dBFS peak on the *digital* Virtual 1 lane. A late reflection
-    // restarts the window. Never declare a tail over merely by age.
+    // Default to two 250 ms predelay spans below -120 dBFS peak on
+    // the digital return. A late reflection restarts the window.
+    // Never declare a tail over merely by age.
     struct WetReturn {
-        static constexpr unsigned window = rate / 2, limit = 10 * rate;
+        unsigned window = rate / 2, limit = 10 * rate;
         static constexpr float threshold = 8.f / 8388608.f;
         unsigned lag = 0, skip = 0, quiet = 0, waiting = 0;
         uint64_t source = 0;
@@ -148,7 +148,7 @@ class DesktopSession : private DesktopBridge {
             wet.waiting = 0;
             return false;
         }
-        if (wet.waiting >= WetReturn::limit) {
+        if (wet.waiting >= wet.limit) {
             std::fprintf(stderr, OA_KEY " last wet peak above limit=%.9g quiet=%u frames\n",
                          wet.lastPeak, wet.quiet);
             disable("wet return did not settle");

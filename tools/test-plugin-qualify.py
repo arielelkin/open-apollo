@@ -228,8 +228,13 @@ def check_catalog_coverage():
         if not line.startswith("| ") or line.startswith(("| Title |", "|---")):
             continue
         title, mono, stereo, count, cases, observations = (c.strip() for c in line.strip("|").split("|"))
-        manual = qa / cases.partition("](")[2].removesuffix(")")
+        sheet, _, section = cases.partition("](")[2].removesuffix(")").partition("#")
+        manual = qa / sheet
         assert manual.is_file() and "uaudio.com/" in manual.read_text(), (title, cases)
+        if section:
+            anchors = {line.lstrip("# ").lower().replace(" ", "-")
+                       for line in manual.read_text().splitlines() if line.startswith("#")}
+            assert section in anchors, (title, cases)
         assert observations, f"Record hardware evidence or say what is unverified for {title}"
         for channels, cell in enumerate((mono, stereo), 1):
             if cell == "—":

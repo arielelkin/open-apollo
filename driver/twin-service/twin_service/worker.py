@@ -14,7 +14,7 @@ import time
 
 from . import validation
 from .profile import (
-    BDF, DRIVER, FW, GREETING, HOLD, INPUT_FX, MOD, MODULE, NEVE88, PAIRED, PHYSICAL_CLASSICS, PINS, RATE, ROOT, RULE,
+    BDF, DRIVER, FW, GREETING, HOLD, INPUT_FX, MOD, MODULE, NEVE88, PAIRED, PHYSICAL_CLASSICS, PINS, PRECISION, RATE, ROOT, RULE,
     absent, arrival, check_endpoint, discover, isolation_rules, need, parameters,
 )
 from .trusted import (
@@ -147,6 +147,19 @@ class Device:
         if insert:
             need(authorized(ROOT / ("desktop-" + self.insert.key), "desktop insert", module_digest),
                  "desktop insert not installed")
+        input_reve = live_inputs and authorized(ROOT / "desktop-input-reve", "Rev E input", module_digest)
+        reve = live_inserts and authorized(ROOT / "desktop-reve", "Rev E diagnostic", module_digest)
+        precision = live_inserts and authorized(ROOT / "desktop-precision", "Precision diagnostic", module_digest)
+        if live_inserts:
+            # Snapshot precisely the approved class and physical markers.
+            # Adding a marker later cannot expand this running session.
+            self.insert.precision = frozenset(
+                key for key in (*PRECISION, *("input-" + k for k in PRECISION if not k.endswith("st")))
+                if (not key.startswith("input-") or live_inputs)
+                and authorized(ROOT / ("desktop-" + key), key, module_digest))
+            need(bool(self.insert.precision) == precision, "incomplete Precision diagnostic authorization")
+            need(all(k[6:] in self.insert.precision for k in self.insert.precision if k.startswith("input-")),
+                 "missing matching Precision mono bank")
         ampeg = live_inserts and authorized(ROOT / "desktop-ampeg", "Ampeg insert", module_digest)
         dependencies, gain, edits = check_module(MODULE, allow_mic_gain=allow_gain,
                                                  allow_preamp_edits=allow_edits,
@@ -158,7 +171,8 @@ class Device:
                                                      (ROOT / ("desktop-input-" + k)).is_file()
                                                      for k in PHYSICAL_CLASSICS),
                                                  live_lanes=self.insert.lanes if live_inserts else 1,
-                                                 ampeg=ampeg,
+                                                 ampeg=ampeg, reve=reve, input_reve=input_reve,
+                                                 precision=precision,
                                                  grid=live_inserts and (ROOT / "grid_table.py").is_file(),
                                                  neve88=live_inserts and (ROOT / "neve_table.py").is_file(),
                                                  paired=self.insert.paired if live_inserts else ())
@@ -166,6 +180,8 @@ class Device:
                             preamp_relays=allow_relays, insert=insert)
         if live_inserts:
             self.insert.ampeg = ampeg
+            self.insert.reve = reve
+            self.insert.input_reve = input_reve
             params = dict(params, mkii_live_insert="Y", mkii_classic=0,
                           input_strips_virtual=(1 << self.insert.lanes) - 1)
             if self.insert.lanes == 4:
@@ -395,6 +411,10 @@ class Device:
                     or not authorized(ROOT / "desktop-live-inputs", "live inputs", self.relay_module_digest)):
                 return False
             key = key.split("-")[0]
+            if key in PRECISION and "input-" + key not in self.insert.precision:
+                return False
+            if key == "reve" and not self.insert.input_reve:
+                return False
             if key in PHYSICAL_CLASSICS and not (
                     self.insert.input_chains and self.insert.input_controls and
                     authorized(ROOT / ("desktop-input-" + key), "physical insert", self.relay_module_digest)):
@@ -408,6 +428,12 @@ class Device:
             elif key != "1176":
                 return False
         # A newly added marker cannot enable staging on a running driver.
+        if key in PRECISION and (
+                self.insert.lanes != 4 or key not in self.insert.precision
+                or not authorized(ROOT / "desktop-precision", "Precision diagnostic", self.relay_module_digest)):
+            return False
+        if key == "reve" and not self.insert.reve:
+            return False
         if key == "ampeg" and not self.insert.ampeg:
             return False
         if key in PAIRED and key not in self.insert.paired:
@@ -661,6 +687,8 @@ class Device:
             key = op.removeprefix("prepare-")
             need(key not in PAIRED, "stereo insert requires live inserts")
             need(key not in NEVE88, "88RS requires live inserts")
+            need(key not in PRECISION, "Precision requires live inserts")
+            need(key != "reve", "Rev E requires live inserts")
             need(authorized(ROOT / ("desktop-" + key), "desktop insert"), "insert not installed")
             from .insert import InsertLease, LiveInsertLease
             if key == "live":

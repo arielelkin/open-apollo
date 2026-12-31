@@ -32,6 +32,14 @@ class PairedProfile(NamedTuple):
     table: str | None = None
 
 
+# Only these pinned classes use the Precision Mix Rack registry family.
+# The separate numbers below identify the class and the DSP directory.
+PRECISION = MappingProxyType({
+    "pchannel": (129, 2062), "pdelay": (130, 2063), "pdelayl": (131, 2063), "preflect": (132, 2061),
+    "pchannelst": (133, 2062), "pdelayst": (134, 2063), "pdelaylst": (135, 2063), "preflectst": (136, 2061),
+})
+
+
 # Paired inserts are live-only and never enter the fixed mono catalog.
 PAIRED = MappingProxyType({
     "bx20st": PairedProfile(11, 2181, "bx20_stereo.py", 7),
@@ -59,6 +67,8 @@ PAIRED = MappingProxyType({
     "moogst": PairedProfile(62, 2091, "grid_stereo.py", 11, "grid_table.py"),
     "moogsest": PairedProfile(63, 2091, "grid_stereo.py", 7, "grid_table.py"),
     "moogxlst": PairedProfile(64, 2222, "grid_stereo.py", 10, "grid_table.py"),
+    **{key: PairedProfile(code, rid, "grid_stereo.py", 10 if rid == 2062 else 7, "grid_table.py")
+       for key, (code, rid) in PRECISION.items() if key.endswith("st")},
     "ampegst": PairedProfile(128, 2248, "grid_stereo.py", 1, "grid_table.py"),
 })
 PAIRED_CODES = MappingProxyType({profile.code: key for key, profile in PAIRED.items()})
@@ -92,8 +102,15 @@ INPUT_FX = MappingProxyType({
     "moogxl-rec": 97, "moogxl-mon": 98,
     "moogse-rec": 99, "moogse-mon": 100,
     "moog-rec": 101, "moog-mon": 102,
+    "reve-rec": 103, "reve-mon": 104,
+    "pchannel-rec": 105, "pchannel-mon": 106,
+    "pdelay-rec": 107, "pdelay-mon": 108,
+    "pdelayl-rec": 109, "pdelayl-mon": 110,
+    "preflect-rec": 111, "preflect-mon": 112,
 })
 INPUT_FX_CODES = MappingProxyType({code: key for key, code in INPUT_FX.items()})
+PRECISION_INPUT = frozenset(code for key, code in INPUT_FX.items() if key.split("-")[0] in PRECISION)
+PRECISION_DAW = frozenset(code for code, _ in PRECISION.values())
 PHYSICAL_CLASSICS = frozenset(key.split("-")[0] for key, code in INPUT_FX.items() if code >= 65)
 # Effect words in CREATE and samples of printed latency.
 _INPUT_LIMITS = {
@@ -103,6 +120,8 @@ _INPUT_LIMITS = {
     "ae": (448, 55), "helios": (136, 31), "pultecpro": (168, 31), "ua610b": (546, 55),
     "inflator": (104, 0), "envolution": (158, 22), "raw": (194, 44), "subsynth": (887, 0),
     "moogxl": (483, 55), "moogse": (164, 0), "moog": (236, 55),
+    "reve": (450, 55),
+    "pchannel": (189, 0), "pdelay": (111, 0), "pdelayl": (111, 0), "preflect": (422, 0),
 }
 
 
@@ -113,6 +132,8 @@ def valid_chain(codes):
     if not 1 <= len(codes) <= 4 or any(type(c) is not int or c not in INPUT_FX_CODES for c in codes):
         return False
     keys = [INPUT_FX_CODES[c].split("-") for c in codes]
+    if len(keys) > 1 and any(key == "reve" or key in PRECISION for key, _ in keys):
+        return False
     if len({mode for _, mode in keys}) != 1:
         return False
     # One Mic initializer (79 words for REC, 83 for MON), an extra

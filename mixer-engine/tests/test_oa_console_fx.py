@@ -777,6 +777,45 @@ class TestFx(unittest.TestCase):
         self.assertTrue(spec.valid(0, 10000))
         self.assertFalse(spec.valid(0, 10100))
 
+    @patch.object(twin.InputFx, "installed", return_value=True)
+    def test_diagnostic_release_and_exclusive_routes(self, installed):
+        codes = {"reve": 103, "pchannel": 105, "pdelay": 107, "pdelayl": 109, "preflect": 111}
+        self.assertTrue(codes.keys().isdisjoint(oa_fx.capabilities(twin.InputFx(self.fx.peer))))
+        with patch.object(twin, "classic_keys", return_value=tuple(codes)):
+            installed.side_effect = lambda marker: marker != "precision"
+            self.assertEqual(codes.keys() & oa_fx.capabilities(twin.InputFx(self.fx.peer)).keys(), {"reve"})
+            installed.side_effect = None
+            for title, code in codes.items():
+                with self.subTest(title=title):
+                    fx = twin.InputFx(self.fx.peer)
+                    fx.blocked = [None, None]
+                    endpoint = oa_fx.Endpoint(None, fx)
+                    self.assertEqual(fx.codes[title + "-mon"], code + 1)
+
+                    def dispatch(command):
+                        state = endpoint.snapshot(True)
+                        endpoint.offer = state["revision"]
+                        return endpoint.dispatch(f"{endpoint.offer} {command}", state, expired=False)
+
+                    key = title + "-rec"
+                    self.assertIsNone(dispatch(f"load 2 {key}"))
+                    self.assertEqual(self.peer.recv(16), fx.packet.pack(4, 1, 65536 + code))
+                    self.peer.send(fx.packet.pack(0x80000004, 1, 0))
+                    fx.poll()
+                    fx.advance()
+                    name = fx.specs[title].names[0]
+                    self.assertEqual(dispatch(f"set 2 {title}-mon {name} 0"), "declined")
+                    self.assertIsNone(dispatch(f"set 2 {key} {name} 0"))
+                    op, seq, packed = fx.packet.unpack(self.peer.recv(16))
+                    self.assertEqual((op, twin.profile.unpack_control(packed)), (6, (1, code, 0, 0, 0)))
+                    self.peer.send(fx.packet.pack(0x80000006, seq, fx.confirmed))
+                    fx.poll()
+                    self.assertEqual(dispatch("load 1 1176-mon"), "declined")
+                    self.assertEqual(dispatch("insert 2.2 1176-rec"), "declined")
+                    with self.assertRaises(BlockingIOError):
+                        self.peer.recv(16)
+
+    @patch.object(twin, "classic_keys", new=twin.classic_catalog)
     def test_optional_profiles_offer_both_modes_and_address_every_control(self):
         titles = twin.profile.PHYSICAL_CLASSICS
         self.assertTrue(titles.isdisjoint(self.fx.specs))

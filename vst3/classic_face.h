@@ -19,7 +19,16 @@ constexpr int axis = 164, halfWidth = 64;
 constexpr double pi = 3.141592653589793;
 constexpr unsigned paper = 0xf1efe7, steel = 0xb5bfc4, ink = 0x101518;
 constexpr bool equalizer = std::string_view(effectCategory).find("Fx|EQ|") == 0;
-constexpr unsigned accent = reverb ? 0x89dfca : equalizer ? 0x90ccff : 0xffc46e;
+constexpr bool precisionStrip = classCode == 129 || classCode == 133;
+constexpr bool room = std::string_view(effectCategory).find("Fx|Reverb|") == 0;
+constexpr bool echo = std::string_view(effectCategory).find("Fx|Delay|") == 0;
+constexpr unsigned accent = room ? 0x89dfca : equalizer ? 0x90ccff : echo ? 0xffa388 : 0xffc46e;
+
+constexpr const char* bankName(size_t page) {
+    if (precisionStrip)
+        return page == 0 ? "EQ   1 / 2" : "DYNAMICS   2 / 2";
+    return room ? "REVERB" : echo ? "DELAY" : equalizer ? "EQ" : "DYNAMICS";
+}
 
 // The generated catalogue uses ASCII legends in VST's UTF-16 strings.
 inline std::string legend(std::u16string_view label) {
@@ -221,10 +230,13 @@ inline void draw(cairo_t* c, const double* values, int active, size_t page = 0) 
     cairo_move_to(c, 64, 36);
     cairo_show_text(c, std::string_view(OA_NAME).substr(sizeof("Open Apollo ") - 1).data());
     caption(c, 734, 24, "OPEN APOLLO", 15, accent);
-    caption(c, 734, 41, compiledTitle.stereo ?
-            (reverb ? "REVERB  ·  STEREO" : equalizer ? "EQ  ·  STEREO" : "DYNAMICS  ·  STEREO") :
-            reverb ? "REVERB  ·  MONO" : equalizer ? "EQ  ·  MONO" : "DYNAMICS  ·  MONO",
-            11, steel);
+    const auto bank = std::string(bankName(page)) + (compiledTitle.stereo ? "  ·  STEREO" : "  ·  MONO");
+    caption(c, 734, 41, bank.c_str(), 11, steel, 162);
+    if constexpr (precisionStrip || compiledTitle.precisionTimeEffect()) {
+        caption(c, 410, 271, precisionStrip ? "NORMALIZED POSITIONS    ·    OPTIONS TO CHANGE PAGE"
+                                            : "NORMALIZED POSITIONS",
+                10, steel, 480);
+    }
     for (size_t i = page * columns; i < std::min(knobCount, (page + 1) * columns); ++i) {
         // The editor invalidates one column at a time during a drag.
         if (right <= center(i) - pitch / 2 || left >= center(i) + pitch / 2 ||

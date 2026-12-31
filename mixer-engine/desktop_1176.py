@@ -35,6 +35,7 @@ INPUT_CODES = {"1176-rec": 13, "1176-mon": 14, "neve88legacy-rec": 17,
                "la2-rec": 73, "la2-mon": 74,
                "la2a-rec": 75, "la2a-mon": 76,
                "1176se-rec": 77, "1176se-mon": 78,
+               "reve-rec": 103, "reve-mon": 104,
                "reva-rec": 79, "reva-mon": 80,
                "ae-rec": 81, "ae-mon": 82,
                "helios-rec": 83, "helios-mon": 84,
@@ -46,8 +47,20 @@ INPUT_CODES = {"1176-rec": 13, "1176-mon": 14, "neve88legacy-rec": 17,
                "subsynth-rec": 95, "subsynth-mon": 96,
                "moogxl-rec": 97, "moogxl-mon": 98,
                "moogse-rec": 99, "moogse-mon": 100,
-               "moog-rec": 101, "moog-mon": 102}
+               "moog-rec": 101, "moog-mon": 102,
+               "pchannel-rec": 105, "pchannel-mon": 106,
+               "pdelay-rec": 107, "pdelay-mon": 108,
+               "pdelayl-rec": 109, "pdelayl-mon": 110,
+               "preflect-rec": 111, "preflect-mon": 112}
 INPUT_STARTUPS = {
+    "pchannel-rec": "2ceb036cd0cbd578faf58167f117c6ae428771892ca06036cf275c9c7cc281e0",
+    "pchannel-mon": "99897d97727e96d675293f043ea86a94ac80f7a4e8d2370749bd840c4606ad9e",
+    "pdelay-rec": "d868a0d7f9db41ec2af733929ca6e4b0884ec1bf2f26307bf19ac88ad0ce680f",
+    "pdelay-mon": "8c70824ea505779639b4349247cd814a33fa73bec1b47036f27d16231eb4a143",
+    "pdelayl-rec": "23c675eed8fa56768341ca048b3b65e40717ad36cab8a284cb284dfc2587aefc",
+    "pdelayl-mon": "295b090b4bdaf103512517e361b80a36140e08b5277265e9e6043b80c1c63dd3",
+    "preflect-rec": "fcf40fa60a5bf14c34547cd0c86d7b2355b8fde489f1fc963772737215d1f39d",
+    "preflect-mon": "0cb9c2be86bb2683fd0b3d2d3f57208895ebac7f812a677aecec96fa40d8e138",
     "gray-rec": "7d3e376fb6571025b8677f8a3bf7a1b76f6e5dc00eb63e78ae9c07f7f67628c1",
     "gray-mon": "8676886eae3cc4a2a080f5aa7d9ac163d843ef296ba1689e69e2c7c7e7978d21",
     "maag-rec": "e811ef0a49117f79d1e4ecb2ae4f398af2b3af1b1990868e41f075ec2aa203ab",
@@ -62,6 +75,8 @@ INPUT_STARTUPS = {
     "la2a-mon": "5e84e48f4a71988104bb6976e9f42e7a605fdf64dd4092f5cd77d68f1c6a5c02",
     "1176se-rec": "0075e5e49782a65198698689075b8f168dba0af0260f202530911658138a155b",
     "1176se-mon": "cdc617c0aaa8ac8891709644e969f52b51c8a41ad56e4bc2e07117fae218795b",
+    "reve-rec": "92442ade4357403f77a7ca54ca87e8bc465ddd27822dcd1d9f56361e96e09a2f",
+    "reve-mon": "553c973cb75351c70bac50b2a826a4f9c713653f0e963ed9c352f2f6d45479a9",
     "reva-rec": "3b8ce8ee40c42473c6a62fefc2d4f0ab67a26acf36db84e78bf299a85f51925b",
     "reva-mon": "4c533ebbba106a04a018e851ad9492d949d98e9c48ee57b37b60e7bf8b4518fe",
     "ae-rec": "6df054977fe8380f2465452b7e13573f57d870db20ff6a419db5969bbfaac9d3",
@@ -119,6 +134,7 @@ class Bundle:
 
 # Import only the paired adapters explicitly installed with the service.
 PAIRED_MODULES = {
+    **dict.fromkeys(("pchannelst", "pdelayst", "pdelaylst", "preflectst"), "grid_stereo"),
     "bx20st": "bx20_stereo", "eqpst": "eqp_stereo",
     **dict.fromkeys(("grayst", "silverst", "la2st", "la2ast"), "gray_stereo"),
     **dict.fromkeys(("1176sest", "revast", "aest"), "fet_stereo"),
@@ -234,7 +250,7 @@ class Host:
         if self._editable and not self.physical:
             raise ValueError("input bank requires a physical insert")
         self.label = f"{'Input' if self.physical else 'Virtual'} {lane + 1}"
-        self.code, self.render_id = 0, 2054
+        self.code, self.render_id, self.board_id = 0, 2054, 2054
         if self.key == "1176":
             self._calls = json.loads(checked("startup.json", bundle.startup))
             self._spec = json.loads(checked(SPEC, bundle.spec))
@@ -259,11 +275,14 @@ class Host:
                 else:
                     if self.key in desktop_classics.LIVE_ONLY and (capacity != 4 or streaming is not True):
                         raise ValueError("this insert requires live four-lane transport")
+                    if self.key == "reve" and lane:
+                        raise ValueError("Rev E diagnostic requires Virtual 1")
                     catalog, index = desktop_classics, self.key
                 profile = catalog.PROFILES[index]
                 self._calls = catalog.startup(index, bundle.startup)
                 self._table = catalog.load_table(index, self._calls, bundle.table)
                 self.code, self.render_id = profile.code, profile.render_id
+                self.board_id = profile.board_id
         if peers is not None:
             recipe = self._calls[0][1]
             route = [24 + lane, 25 + lane] if self.paired else [0 if self.physical else 24, 32]
@@ -272,6 +291,7 @@ class Host:
                     or len(recipe["resources"]) != len(bundle.modules) + 5):
                 raise ValueError("unexpected multi-lane recipe")
         self.render_ids = (self.render_id,)
+        self.board_ids = (self.board_id,)
         self._banks = ()
         if additional:
             from desktop_chain import compose
@@ -286,6 +306,7 @@ class Host:
             self._banks = tuple((pos, m._table, getattr(m, "_spec", None))
                                 for m, pos in zip(members, placement))
             self.render_ids = tuple(m.render_id for m in members)
+            self.board_ids = tuple(m.board_id for m in members)
         if self.code:
             recipe = self._calls[0][1]
             self.uploads = len(recipe["resources"]) - 5
@@ -315,6 +336,7 @@ class Host:
 
             profile = desktop_classics.PROFILES[base]
             self.render_id = profile.render_id
+            self.board_id = profile.board_id
             source = desktop_classics.startup(base, bank.startup)
             if base in desktop_classics.NEVE88:
                 from neve_table import load_input_table
@@ -395,7 +417,7 @@ class Host:
         if epoch != 2 or len(words) != plugin_license.BOARD_WORDS:
             raise RuntimeError("unexpected board response")
         self.queries = 1
-        allowed = all(plugin_license.decide(words, rid)[0] == plugin_license.AUTHORIZED for rid in self.render_ids)
+        allowed = all(plugin_license.decide(words, rid)[0] == plugin_license.AUTHORIZED for rid in self.board_ids)
         self._phase = "authorized" if allowed else "unavailable"
         return allowed
 
@@ -532,6 +554,13 @@ class Host:
             self.bound = True
             self._phase = "bound"
             return True
+        if self.key == "reve":
+            if not started:
+                raise RuntimeError("Rev E missing START")
+            # The pinned inactive plan verified all nine words. Take two
+            # independent readings before publishing the running lease.
+            # No retry on service errors and no waiver for moving cells.
+            self._verify_reve(instance)
         if self.code:
             self._controls = VirtualControls(self.service_instance, instance, self._table)
             if self.key in ("bx20", "bx20st"):
@@ -545,6 +574,25 @@ class Host:
         self._occupancy(True)
         self._phase = "started"
         return True
+
+    def _verify_reve(self, instance):
+        expected, = (w for r, o, w in self._table.observations if (r, o) == (6, 153))
+        expected = tuple(expected)
+        if len(expected) != 9:
+            raise RuntimeError("Rev E requires the full nine-word readback")
+        reads = []
+        for _ in range(2):
+            self._occupancy(True)
+            words = self.service_instance(instance, read=(6, 153, 9))
+            if type(words) is not tuple or len(words) != 9:
+                raise RuntimeError("short Rev E readback")
+            reads.append(words)
+        if reads != [expected, expected]:
+            first, second = reads
+            changed = [153 + i for i in range(9) if first[i] != expected[i] or second[i] != expected[i]]
+            moving = [153 + i for i in range(9) if first[i] != second[i]]
+            raise RuntimeError(f"Rev E handle {instance.handle} row 6 after START differs at {changed}, "
+                               f"changed between reads at {moving}")
 
     def input_set(self, ordinal, value, *, effect=0):
         """One UI slot and raw host position. Never retry an uncertain input edit."""

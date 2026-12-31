@@ -432,8 +432,10 @@ class InputFx:
                 self.parameter(index, slot, knob, value)
 
     def title_enabled(self, title):
-        return (self.installed(title) and
-                (title not in profile.PHYSICAL_CLASSICS or self.installed("input-" + title)))
+        return (self.installed(title)
+                and (title not in profile.PRECISION or self.installed("precision"))
+                and (title not in profile.PHYSICAL_CLASSICS or
+                     (title in classic_keys() and self.installed("input-" + title))))
 
     def granted(self, live):
         return ((len(live) <= 1 or self.installed("live-chains"))
@@ -593,7 +595,13 @@ class InputFx:
                 after = ()
         if target and self.last_generation > 0xffffffff - len(target):
             return
-        if after and not profile.valid_chain(tuple(self.codes[s.key] for s in after)):
+        # Reject incompatible physical placements before releasing a strip.
+        # The broker separately checks all owners, including DAW peers.
+        exclusive = {"reve", *profile.PRECISION}
+        peer = self.live(self.settings(1 - index))
+        if ((len(target) > 1 and any(s.title in exclusive for s in target))
+                or (after and peer and any(s.title in exclusive for s in (*after, *peer)))
+                or (after and not profile.valid_chain(tuple(self.codes[s.key] for s in after)))):
             self.declined[index] = (time.monotonic() + 2, "Effects do not fit")
             return
         if self.pending:
@@ -724,6 +732,8 @@ def insert_options():
     keys = ("1176", *(key for key in classic_keys() if key not in four or lanes == 4))
     if (ENGINE / "vst3_1176.py").is_file():
         for key in keys:
+            if key in profile.PRECISION and not (profile.ROOT / "desktop-precision").is_file():
+                continue
             if not (profile.ROOT / ("desktop-" + key)).is_file():
                 continue
             helper = insert_bridge("live") if live else (

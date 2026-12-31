@@ -9,6 +9,10 @@ namespace oa {
 // Reuse the desktop bridge, the calibrated Route and the existing
 // preset/meter protocol. The broker owns all connection setup and teardown.
 class LiveSession : private DesktopBridge {
+    // Delay Mod L exposes Mix, Level and filters. Its two taps stay at
+    // 1.0 and 1.5 s, including during calibration. Require a complete
+    // processing block beyond the nominal gap before reusing a lane.
+    static constexpr unsigned longTap = 3 * rate / 2 + quantum;
     const unsigned lanes;
     // Probe capture storage belongs to the session, allocated before
     // opening either PCM. Each callback uses only its lane's route state.
@@ -91,11 +95,11 @@ class LiveSession : private DesktopBridge {
         }
         if (phase == LiveSlot::play) {
             if (begin) {
-                // Include the full 250 ms quiet margin before interpreting
-                // digital silence as a stopped host. Never advance an echo
-                // to compensate for a missing host callback.
+                // Never advance an echo to compensate for a missing host
+                // callback in the silent gap before the next tap.
+                const unsigned margin = slot.title->precisionLongDelay() ? longTap : rate / 4;
                 route.emplace(slot.lag, pair || !slot.title->spring,
-                              slot.title->hasTail() ? rate / 4 : 0u);
+                              slot.title->hasTail() ? margin : 0u);
                 control = ControlPort(slot.edits, *slot.title);
                 slot.client->controls.enabled.store(1);
                 auto loading = Admission::loading;
@@ -130,13 +134,24 @@ class LiveSession : private DesktopBridge {
         // outstanding ticket. A late reply never crosses into a new lease.
         if (begin) {
             wet = {};
+            if (slot.title->precisionLongDelay()) {
+                wet.window = longTap;
+                // 12 s per 60 dB. Budget the pilot (-72 dBFS) or a +15 dB
+                // Level drain down to -120 dBFS, including the first tap,
+                // final quiet window and measured transport lag.
+                wet.limit = (phase == LiveSlot::drain ? 32u : 14u) * rate;
+            }
             wet.lag = phase == LiveSlot::drain ? Calibration::maxLag : slot.lag;
             wet.reset();
         }
-        if (phase == LiveSlot::drain && control.outstanding() &&
-            !control.tick(nullptr, 0, 0, {}, broker.peerBusy(lane))) {
-            fail();
-            return;
+        if (phase == LiveSlot::drain && control.outstanding()) {
+            if (!control.tick(nullptr, 0, 0, {}, broker.peerBusy(lane))) {
+                fail();
+                return;
+            }
+            // A final Mix or Level edit can uncover a previously silent echo.
+            if (slot.title->precisionTimeEffect())
+                wet.reset();
         }
         if (!control.outstanding() || !broker.peerBusy(lane))
             wet.waiting += quantum;
@@ -146,7 +161,7 @@ class LiveSession : private DesktopBridge {
             control = ControlPort();
             previous = LiveSlot::idle;
             slot.complete(phase, phase == LiveSlot::quiet ? LiveSlot::settled : LiveSlot::drained);
-        } else if (wet.waiting >= WetReturn::limit) {
+        } else if (wet.waiting >= wet.limit) {
             // A non-decaying return alone doesn't implicate peer commands.
             // Stop producing audio. Keep the DSP and its
             // strips leased until stopped cleanup rather than reusing it.

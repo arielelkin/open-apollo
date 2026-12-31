@@ -516,9 +516,19 @@ elapsed_hrtimer_play {self.generation}
 
     def test_live_mode_ignores_offline_only_marker(self):
         self.provision_live()
-        (twin.profile.ROOT / "desktop-reve").touch()
+        keys = {"reve", *twin.profile.PRECISION}
+        for key in keys:
+            (twin.profile.ROOT / ("desktop-" + key)).touch()
         with patch.object(twin, "installed_bundle", return_value=True):
             self.assertEqual(twin.insert_options(), ("live", ["off", "1176", "gray", "live"]))
+            (twin.profile.ROOT / "desktop-live-4").touch()
+            precision = twin.profile.ROOT / "desktop-precision"
+            precision.touch()
+            self.assertTrue(keys.isdisjoint(twin.insert_options()[1]))
+            with patch.object(twin, "classic_keys", return_value=(*panel_audio.classic_keys(), *keys)):
+                self.assertTrue(keys.issubset(twin.insert_options()[1]))
+                precision.unlink()
+                self.assertEqual(keys.intersection(twin.insert_options()[1]), {"reve"})
 
     def test_ampeg_requires_live_four_lanes_and_installed_bundle(self):
         self.provision_live()
@@ -543,8 +553,10 @@ elapsed_hrtimer_play {self.generation}
             self.assertEqual(twin.insert_options(), ("1176", ["off", "1176", "gray"]))
             for key in ("bx20", "reve"):
                 twin.save_insert(key)
-                self.assertEqual(twin.insert_options(), (key, ["off", "1176", "gray"]))
-                self.assertFalse(twin.daw_preference("list")["available"])
+                # A live-only title cannot select a fixed mono helper.
+                selected = "off" if key == "reve" else key
+                self.assertEqual(twin.insert_options(), (selected, ["off", "1176", "gray"]))
+                self.assertEqual(twin.daw_preference("list")["available"], selected == "off")
                 with self.assertRaisesRegex(ValueError, "unavailable"):
                     twin.daw_preference(key)
             (twin.profile.ROOT / "desktop-live-4").unlink()

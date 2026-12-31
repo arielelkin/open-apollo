@@ -216,7 +216,7 @@ def editable_lease(rig, bundle, bank, lane=1, additional=()):
     rig.driver.destroy.side_effect = destroy
     host = d.Host(42, bundle, streaming=True, capacity=4, lane=lane, peers=lambda: (0, 0), input_bank=bank,
                   additional=additional)
-    rig.words[host.render_id - d.plugin_license.BOARD_BASE] = 0x81000000
+    rig.words[host.board_id - d.plugin_license.BOARD_BASE] = 0x81000000
     return host, memory
 
 

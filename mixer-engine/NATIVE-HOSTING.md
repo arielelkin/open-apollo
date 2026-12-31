@@ -383,9 +383,13 @@ outside the checkout. The installer checks the pinned startup, control
 table and selected effect modules for the exact class. The service and
 driver check board authorization at cold start.
 
-Rev E (`reve`) builds for offline rehearsal only. Its control compiler
-requires the full nine-word readback. A previous x4 load failed
-readback. The outcome on the Twin is unknown.
+Rev E (`reve`) stays out of ordinary user staging. The isolated Twin
+diagnostic uses a pinned Virtual 1 startup and separate physical REC
+and MON startups. The mono DAW plan checks the full nine-word readback
+before START and requires two independent matches after START. The physical
+plans verify their own factory observations and route, using the
+matching mono control bank at relocated addresses. A previous x4
+load failed readback. Twin audio and control behavior remain unverified.
 
 For Ampeg SVTVR Classic, use `key=ampeg` and the mono Virtual profile
 (code 38, board ID 2248). This is an opt-in four-lane DAW profile for
@@ -422,6 +426,30 @@ memory transcript. They provide no measurement of audio on the device.
 
 Follow the [additional VST3 staging instructions](../vst3/README.md#additional-mono-inserts)
 to build the matching desktop worker and DAW module.
+
+### Precision Mix Rack diagnostic plans
+
+`mixer-engine/tools/build_precision.py` checks the exact licensed title
+and layout when compiling a private Virtual profile. Precision Channel
+Strip (`pchannel`), Delay Mod (`pdelay`), Delay Mod L (`pdelayl`) and
+Reflection Engine (`preflect`) have distinct banks. Each stereo build
+compiles both pairs and checks that their control responses agree. The
+service diagnostic admits only Virtual 1/2 for stereo and Virtual 1 for
+mono. The physical builder, `mixer-engine/tools/build_input_1176.py`,
+uses the corresponding mono bank with separate REC and MON startup
+plans and checks the relocated observations. Delay Mod and Delay Mod L
+share a DSP render ID and use different initial states and setter
+sequences.
+
+The host and driver validate a fresh board grant for the collection
+(2064) while preserving the individual effect's DSP directory ID.
+The driver checks the exact ordered setter and its sequence. The host
+confirms readback before publishing the new parameter state and checks
+occupancy after release. Software replay exercises edits, factory
+restoration and resource cleanup. It leaves Twin wet audio, control
+response, timing and tail behavior unverified. The [manual checks and
+known control gaps](../docs/plugin-qa/time-and-filters.md#precision-mix-rack)
+describe the exposed parameter subset.
 
 ### Neve 88RS on a Twin input
 
@@ -490,9 +518,9 @@ The check does not access the device.
 
 ## Building stereo DAW profiles offline
 
-The Twin MkII DUO desktop catalog has 25 eligible layouts at each DAW
-width. The 44 Console input profiles are separate mono REC and MON
-recipes. For the DAW, generate a title's 2-in/2-out runtime bundle from
+The ordinary Twin MkII DUO desktop catalog has 25 eligible layouts at
+each DAW width. Its 44 Console input profiles are separate mono REC and
+MON recipes. For the DAW, generate a title's 2-in/2-out runtime bundle from
 your licensed installation at 48 kHz. Keep the matching mono profile
 where the builder uses its verified bank. Each stereo output contains two
 private directories, `12` and `34`, for Virtual 1/2 and Virtual 3/4.
@@ -502,8 +530,10 @@ grant before loading one instance across its two channels.
 
 Use the builder for the title group below. [Stage the matching VST3,
 live helper and service](../driver/twin-service/README.md#stereo-effects)
-together. The service's ordinary catalog excludes Rev E and both
-BX 20 layouts. Keep those builds for offline rehearsal.
+together. Ordinary user staging excludes Rev E, both BX 20 layouts
+and all Precision Mix Rack layouts. The [isolated service
+diagnostics](../driver/twin-service/README.md#isolated-diagnostic-profiles)
+have separate eligibility checks.
 
 ### Rehearsing a paired Neve 88RS offline
 

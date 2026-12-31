@@ -15,7 +15,7 @@ ENGINE = HERE.parents[1] / "mixer-engine"
 sys.path.insert(0, str(HERE))
 
 from twin_service.profile import (
-    FW, HOLD, INPUT_FX, MOD, MODULE, NEVE88, PAIRED, PHYSICAL_CLASSICS, PINS, PROTOCOL, ROOT, RULE, SOCKET,
+    FW, HOLD, INPUT_FX, MOD, MODULE, NEVE88, PAIRED, PHYSICAL_CLASSICS, PINS, PRECISION, PROTOCOL, ROOT, RULE, SOCKET,
     input_profiles, need,
 )
 from twin_service.trusted import (
@@ -31,7 +31,7 @@ CODE = ("__init__.py", "profile.py", "validation.py", "trusted.py", "worker.py")
 SYSTEMCTL = "/usr/bin/systemctl"
 AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays", "desktop-1176", "desktop-live",
                   "desktop-live-2", "desktop-live-4", "desktop-live-direct", "desktop-live-inputs",
-                  "desktop-live-controls", "desktop-live-chains", "desktop-live-neve",
+                  "desktop-live-controls", "desktop-live-chains", "desktop-live-neve", "desktop-precision",
                   *("desktop-input-" + key for key in sorted(PHYSICAL_CLASSICS)))
 HOST = ("desktop_1176.py", "hardware.py", "model_features.py", "plugin_driver.py",
         "plugin_license.py", "legacy_1176.py", "legacy_1176_table.py", "vst3_1176.py")
@@ -120,8 +120,12 @@ def classic_assets(folder, *, pair=None):
 
 def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
             allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None, classics=(),
-            live_inserts=False, live_lanes=1, live_direct=False, live_inputs=None):
+            live_inserts=False, live_lanes=1, live_direct=False, live_inputs=None, precision=False):
     """Only these files can be installed. The admin trusts the checkout and its build."""
+    selected = any(folder.name in PRECISION for folder in classics)
+    need(selected is precision, "Precision profiles require --precision and a matching --classic")
+    if precision:
+        need(live_inserts and live_lanes == 4, "Precision requires --live-inserts --live-lanes 4")
     module = read_file(HERE.parent / MODULE.name)
     pin = hashlib.sha256(module).hexdigest().encode()
     files = {
@@ -180,7 +184,7 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
                  and ROOT / ("desktop-" + key) not in files,
                  "use one directory named for each class")
             table = control_table(key)
-            if key in PAIRED or table:
+            if key in PAIRED or table or key == "reve":
                 need(live_inserts and live_lanes == 4, f"{key} requires --live-inserts --live-lanes 4")
             if table:
                 files[ROOT / table] = (read_file(HERE.parents[1] / "mixer-engine" / table), 0o644)
@@ -232,6 +236,8 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
         files[ROOT / "desktop-live-chains"] = (pin, 0o600)
         files[ROOT / "desktop-live-controls"] = (pin, 0o600)
         files[ROOT / "desktop-live-inputs"] = (pin, 0o600)
+    if precision:
+        files[ROOT / "desktop-precision"] = (pin, 0o600)
     return files
 
 
@@ -253,13 +259,13 @@ def discard(created):
 
 def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_gain=False,
                allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None, classics=(),
-               live_inserts=False, live_lanes=1, live_direct=False, live_inputs=None):
+               live_inserts=False, live_lanes=1, live_direct=False, live_inputs=None, precision=False):
     """Build the same tree for offline staging and installation. Never overwrite."""
     files = payload(uid, firmware, allow_idle_clock=allow_idle_clock,
                     allow_mic_gain=allow_mic_gain, allow_preamp_edits=allow_preamp_edits,
                     allow_preamp_relays=allow_preamp_relays, legacy1176=legacy1176,
                     classics=classics, live_inserts=live_inserts, live_lanes=live_lanes,
-                    live_direct=live_direct, live_inputs=live_inputs)
+                    live_direct=live_direct, live_inputs=live_inputs, precision=precision)
 
     def at(path):
         return path if stage is None else stage / path.relative_to("/")
@@ -309,6 +315,9 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
                              paired=paired, live_inputs=live_inputs is not None,
                              grid=ROOT / "grid_table.py" in files,
                              ampeg=ROOT / "desktop-ampeg" in files,
+                             reve=ROOT / "desktop-reve" in files,
+                             input_reve=ROOT / "desktop-input-reve" in files,
+                             precision=ROOT / "desktop-precision" in files,
                              input_classics=any(ROOT / ("desktop-input-" + k) in files for k in PHYSICAL_CLASSICS),
                              neve88=ROOT / "neve_table.py" in files)
             if stage is None:
@@ -321,7 +330,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
 
 def install(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
             allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None, classics=(),
-            live_inserts=False, live_lanes=1, live_direct=False, live_inputs=None):
+            live_inserts=False, live_lanes=1, live_direct=False, live_inputs=None, precision=False):
     check_tools()
     check_conflicts()
     trusted(FW.parent.resolve(strict=True), directory=True)
@@ -336,7 +345,7 @@ def install(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
                          allow_mic_gain=allow_mic_gain, allow_preamp_edits=allow_preamp_edits,
                          allow_preamp_relays=allow_preamp_relays, legacy1176=legacy1176,
                          classics=classics, live_inserts=live_inserts, live_lanes=live_lanes,
-                         live_direct=live_direct, live_inputs=live_inputs)
+                         live_direct=live_direct, live_inputs=live_inputs, precision=precision)
     try:
         run(SYSTEMCTL, "daemon-reload")
     except BaseException:
@@ -398,7 +407,7 @@ def installed_files(uid):
                 continue
             expected[ROOT].update(CLASSIC_HOST, (folder.name, "desktop-" + key))
             table = control_table(key)
-            if key in PAIRED or table:
+            if key in PAIRED or table or key == "reve":
                 need("desktop-live-4" in expected[ROOT], f"missing {key} four-lane installation")
             if table:
                 expected[ROOT].add(table)
@@ -410,6 +419,8 @@ def installed_files(uid):
                     expected[folder / leaf] = set(classic_assets(folder, pair=pair))
             else:
                 expected[folder] = set(classic_assets(folder))
+    need(("desktop-precision" in expected[ROOT]) == any("desktop-" + k in expected[ROOT] for k in PRECISION),
+         "incomplete Precision diagnostic installation")
     if "desktop-live-neve" in expected[ROOT]:
         need("desktop-live-controls" in expected[ROOT] and
              any("desktop-" + k in expected[ROOT] for k in NEVE88), "unexpected Neve controls")
@@ -465,6 +476,8 @@ def main():
                              "for each selected Neve 88RS edition and any additional input title")
     parser.add_argument("--live-lanes", type=int, choices=(1, 2, 4),
                         help="reserve this many Virtual channels with --live-inserts (default one)")
+    parser.add_argument("--precision", action="store_true",
+                        help="include explicitly selected isolated Precision diagnostic profiles")
     parser.add_argument("--classic", dest="classics", type=classic_path, action="append", default=[],
                         help="stage one additional insert for hardware validation (repeatable)")
     parser.add_argument("--allow-idle-clock", action="store_true",
@@ -484,7 +497,7 @@ def main():
     options = dict(allow_idle_clock=args.allow_idle_clock, allow_mic_gain=args.allow_mic_gain,
                    allow_preamp_edits=args.allow_preamp_edits, allow_preamp_relays=args.allow_preamp_relays,
                    legacy1176=args.legacy1176, classics=args.classics, live_inserts=args.live_inserts,
-                   live_direct=args.live_direct, live_inputs=args.live_inputs)
+                   live_direct=args.live_direct, live_inputs=args.live_inputs, precision=args.precision)
     if args.remove and (any(options.values()) or args.live_lanes is not None):
         parser.error("authorization flags are installation options")
     if args.remove == bool(args.firmware_dir):
