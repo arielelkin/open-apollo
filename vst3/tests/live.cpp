@@ -144,6 +144,30 @@ int main() {
         Message msg{};
         check(recv(service[1], &msg, sizeof(msg), MSG_DONTWAIT) < 0 && errno == EAGAIN);
     };
+    auto idle = [&] {
+        const auto start = period;
+        until([&] { return period >= start + 120; });
+        noCommand();
+    };
+    auto park = [](Connection& peer, Insert& insert) {
+        check(peer.audio->lifetime.load() == Lifetime::attached);
+        insert.stop();
+        peer.audio->demand.store(0);
+        peer.audio->lifetime.store(Lifetime::releaseRequested);
+    };
+    auto released = [&](Connection& peer, Admission expected = Admission::waiting) {
+        auto& ch = *peer.audio;
+        until([&] { return ch.lifetime.load() == Lifetime::released; });
+        check(ch.admission.load() == expected && !ch.demand.load() && !ch.run.load());
+        check(!ch.send.size() && !ch.reply.size() && !ch.failed.load() && !ch.missedRevision.load());
+        check(!ch.controls.enabled.load() && !ch.controls.confirmed.load() &&
+              !ch.controls.missedRun.load() && ch.controls.needle.load() == noNeedle);
+    };
+    auto resume = [](Connection& peer, Insert& insert) {
+        check(peer.audio->lifetime.load() == Lifetime::released);
+        peer.audio->lifetime.store(Lifetime::attached);
+        insert.follow(*peer.audio, true);
+    };
     Connection first, next, abandoned;
     check(first.connect());
     for (int i = 0; i < 10; ++i) {
@@ -153,7 +177,14 @@ int main() {
     }
     noCommand(); // Activation alone (e.g. a scanner) is not a request.
     Insert processor;
-    processor.follow(*first.audio, true);
+    park(first, processor);
+    released(first);
+    noCommand();
+    // Demand alone cannot reattach a released peer.
+    first.audio->demand.store(1);
+    idle();
+    first.audio->demand.store(0);
+    resume(first, processor);
     command({1, 1, 0});
     // Outlast the complete ring and PDC, with no pending program on V1.
     for (unsigned f = 0; f < (Queue::capacity + 4) * quantum; ++f) {
@@ -179,13 +210,15 @@ int main() {
     until([&] { return next.audio->admission.load() == Admission::busy; });
     queued.follow(*next.audio, false);
     check(queued.state() == busyDSP);
-    abandoned.close();
+    park(abandoned, canceled);
+    released(abandoned); // Removing a queued request consumes no generation.
     noCommand();
-    auto play = [&](Connection& peer, Insert& plugin, unsigned seq, unsigned code, float x, float old) {
+    auto play = [&](Connection& peer, Insert& plugin, unsigned seq, unsigned code, float x, float old,
+                    bool firstWet = true) {
         plugin.follow(*peer.audio, false);
         for (unsigned f = 0; f < 2 * delay; f += quantum) {
             for (unsigned i = 0; i < quantum; ++i) {
-                const float ramp = f == delay ? float(i + 1) / quantum : 1.f;
+                const float ramp = firstWet && f == delay ? float(i + 1) / quantum : 1.f;
                 check(plugin.sample(x, {}) == (f < delay ? old : x - ramp * x / 2));
             }
             step(session);
@@ -220,7 +253,7 @@ int main() {
     reply(service[1], {2, 2, 2});
     until([&] { return next.audio->admission.load() == Admission::ready; });
     play(next, queued, 2, 2, -.125f, 0.f);
-    // A project closes with a control ticket in flight. Do not send
+    // Park with a control ticket in flight. Do not send
     // RELEASE, even after the audio drain, until that reply arrives.
     queued.follow(*next.audio, true);
     for (unsigned i = 0; i < quantum; ++i)
@@ -229,8 +262,10 @@ int main() {
     uint32_t req[9]{};
     check(recv(edits, req, sizeof(req), MSG_DONTWAIT) == sizeof(req));
     check(req[0] == 2 && req[1] == 2 && req[2] == 2);
-    queued.stop();
-    next.close();
+    for (unsigned i = 0; i < quantum; ++i)
+        queued.sample(.5f, {});
+    check(next.audio->send.size());
+    park(next, queued);
     for (unsigned i = 0; i < 50; ++i) {
         step(session);
         check(silent());
@@ -240,7 +275,9 @@ int main() {
     uint32_t late[]{req[1], req[2], req[3], 1, 0};
     check(send(edits, late, sizeof(late), 0) == sizeof(late));
     command({3, 2, 2});
+    check(next.audio->lifetime.load() == Lifetime::releaseRequested);
     reply(service[1], {3, 2, 2});
+    released(next);
     close(edits);
 
     // Cancel while LOAD is pending. Never send ACTIVATE or a probe.
@@ -259,6 +296,11 @@ int main() {
     command({1, 4, 0});
     reply(service[1], {1, 4, 0}, 1);
     until([&] { return first.audio->admission.load() == Admission::denied; });
+    park(first, processor);
+    released(first, Admission::denied);
+    resume(first, processor);
+    check(processor.state() == deniedDSP);
+    idle();
     first.close();
     check(first.connect());
     processor.follow(*first.audio, true);
@@ -268,27 +310,60 @@ int main() {
     command({3, 5, 0});
     reply(service[1], {3, 5, 0});
     until([&] { return first.audio->admission.load() == Admission::fault; });
+    park(first, processor);
+    released(first, Admission::fault);
+    resume(first, processor);
+    check(processor.state() == faultDSP);
+    idle();
     close(edits);
     first.close();
     muted = false;
 
+    // Keep the same mapping across cancellation during LOAD, ACTIVATE
+    // and finally a fresh run. Each accepted LOAD gets exactly one RELEASE.
+    for (unsigned seq : {6u, 7u, 8u}) {
+        resume(next, queued);
+        command({1, seq, 2});
+        if (seq == 6)
+            park(next, queued);
+        edits = reply(service[1], {1, seq, 2});
+        if (seq != 6) {
+            command({2, seq, 2});
+            if (seq == 7)
+                park(next, queued);
+            reply(service[1], {2, seq, 2});
+        }
+        if (seq == 8) {
+            until([&] { return next.audio->admission.load() == Admission::ready; });
+            check(!next.audio->controls.confirmed.load());
+            play(next, queued, seq, 2, -.25f, 0.f, false);
+            park(next, queued);
+        }
+        command({3, seq, 2});
+        check(next.audio->lifetime.load() == Lifetime::releaseRequested);
+        reply(service[1], {3, seq, 2});
+        released(next);
+        close(edits);
+    }
+
     check(first.connect(title(9)));
     processor.follow(*first.audio, true);
-    command({1, 6, 9});
-    edits = reply(service[1], {1, 6, 9});
-    command({2, 6, 9});
+    command({1, 9, 9});
+    edits = reply(service[1], {1, 9, 9});
+    command({2, 9, 9});
     check(send(edits, "W", 1, 0) == 1);
     auto start = period;
     char byte;
     until([&] { return recv(edits, &byte, 1, MSG_DONTWAIT) == 1; });
     check(byte == 'Q' && (period - start) * quantum >= lag + rate / 2);
-    reply(service[1], {2, 6, 9});
+    reply(service[1], {2, 9, 9});
     until([&] { return first.audio->admission.load() == Admission::ready; });
-    close(service[1]); // Supervisor quiesce permanently isolates the slot.
+    park(first, processor);
+    command({3, 9, 9});
+    close(service[1]); // A lost RELEASE reply cannot return queue ownership.
     close(edits);
     until([&] { return first.audio->admission.load() == Admission::fault; });
-    processor.follow(*first.audio, false);
-    check(processor.state() == faultDSP);
+    check(first.audio->lifetime.load() == Lifetime::releaseRequested);
     for (unsigned i = 0; i < 50; ++i) {
         step(session);
         check(silent());

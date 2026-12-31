@@ -82,7 +82,38 @@ class LiveBroker {
         Connection link;
         const Title* title = nullptr;
         uint64_t order = 0;
-        bool attempted = false;
+        // A refusal or failed calibration stays latched for this connection.
+        // Never infer permission to retry from the client's writable mapping.
+        Admission nextAdmission = Admission::waiting;
+
+        bool leaving() const {
+            return link.audio->lifetime.load() != Lifetime::attached || link.gone();
+        }
+
+        // Only for nonowners. Both endpoints have stopped using these
+        // queues, including the PCM drain and its final outstanding edit.
+        void acknowledge() {
+            auto& channel = *link.audio;
+            if (channel.demand.load() || channel.run.load()) {
+                nextAdmission = Admission::fault;
+                channel.admission.store(Admission::fault);
+                return;
+            }
+            order = 0;
+            channel.send.read.store(channel.send.written.load());
+            channel.reply.read.store(channel.reply.written.load());
+            channel.failed.store(0);
+            channel.pluginFailures.store(0);
+            channel.missedRevision.store(0);
+            channel.controls.enabled.store(0);
+            channel.controls.confirmed.store(0);
+            channel.controls.needle.store(noNeedle);
+            channel.controls.missedRun.store(0);
+            if (nextAdmission == Admission::waiting)
+                channel.online.store(Channel::connected);
+            channel.admission.store(nextAdmission);
+            channel.lifetime.store(Lifetime::released);
+        }
     } peers[16];
     uint64_t next = 0;
     std::array<Peer*, OA_MAX_VIRTUAL_LANES> owners{};
@@ -166,7 +197,11 @@ class LiveBroker {
                 continue;
             }
             auto& channel = *peer.link.audio;
-            if (peer.attempted || !channel.demand.load())
+            const auto lifetime = channel.lifetime.load();
+            if (lifetime == Lifetime::releaseRequested)
+                peer.acknowledge();
+            if (lifetime != Lifetime::attached || peer.nextAdmission != Admission::waiting ||
+                channel.demand.load() != 1)
                 continue;
             if (!peer.order)
                 peer.order = ++next;
@@ -199,7 +234,7 @@ class LiveBroker {
         // A disappearing survivor stops feeding the DSP immediately,
         // even while its peer is waiting on a serialized LOAD.
         for (unsigned i = 0; i < lanes; ++i) {
-            if (owners[i] && slots[i].phase.load() == LiveSlot::play && owners[i]->link.gone()) {
+            if (owners[i] && slots[i].phase.load() == LiveSlot::play && owners[i]->leaving()) {
                 slots[i].client->online.store(0);
                 slots[i].complete(LiveSlot::play, LiveSlot::drain);
             }
@@ -238,7 +273,7 @@ class LiveBroker {
                 if (peer.link.offer(listener.fd, listener.title)) {
                     peer.title = listener.title;
                     peer.order = 0;
-                    peer.attempted = false;
+                    peer.nextAdmission = Admission::waiting;
                 }
                 break;
             }
@@ -479,11 +514,9 @@ class LiveBroker {
 
     bool lease(unsigned lane, Peer& active) {
         auto& slot = slots[lane];
-        auto disconnected = [&] { return active.link.gone(); };
-        if (disconnected())
-            return true;
-        active.attempted = true;
         auto& channel = *active.link.audio;
+        if (active.leaving() || channel.demand.load() != 1)
+            return true;
         channel.admission.store(Admission::loading);
         slot.client = &channel;
         slot.title = active.title;
@@ -494,26 +527,35 @@ class LiveBroker {
         int result = transact(slot, load);
         if (result == 1) {
             owners[lane] = nullptr;
+            active.nextAdmission = Admission::denied;
             channel.admission.store(Admission::denied);
             return true;
         }
         if (result)
             return false;
         slot.lag = 0;
-        if (!disconnected()) {
+        if (!active.leaving()) {
             slot.phase.store(LiveSlot::probe);
-            while (slot.phase.load() == LiveSlot::probe && !disconnected())
+            while (slot.phase.load() == LiveSlot::probe && !active.leaving())
                 if (!wait())
                     return false;
-            if (slot.phase.load() == LiveSlot::captured && !isolated(slot))
-                return false;
-            if (slot.phase.load() == LiveSlot::captured && !disconnected() && measure(slot) && !disconnected()) {
+            bool calibrated = false;
+            if (slot.phase.load() == LiveSlot::captured) {
+                if (!isolated(slot))
+                    return false;
+                if (!active.leaving()) {
+                    calibrated = measure(slot);
+                    if (!calibrated)
+                        active.nextAdmission = Admission::fault;
+                }
+            }
+            if (calibrated && !active.leaving()) {
                 slot.phase.store(LiveSlot::measured);
                 if (transact(slot, activate))
                     return false;
                 if (slot.phase.load() == LiveSlot::held)
                     return hold(lane);
-                if (!disconnected()) {
+                if (!active.leaving()) {
                     slot.phase.store(LiveSlot::play);
                     return true;
                 }
@@ -548,10 +590,16 @@ class LiveBroker {
         slot.edits = -1;
         report(lane);
         slot.phase.store(LiveSlot::idle);
-        // The only surviving client on this path had an unmeasurable
-        // return. Keep it dry without treating that as a license denial.
-        slot.client->admission.store(Admission::fault);
+        // A parked peer keeps its mapping. Hand it back only after the
+        // checked RELEASE has freed the lane and its last edit socket.
+        auto& peer = *owners[lane];
         owners[lane] = nullptr;
+        if (slot.client->lifetime.load() == Lifetime::releaseRequested) {
+            peer.acknowledge();
+        } else {
+            peer.nextAdmission = Admission::fault;
+            slot.client->admission.store(Admission::fault);
+        }
         return true;
     }
 

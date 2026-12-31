@@ -67,7 +67,7 @@ struct Track {
         }
     }
     void process() {
-        if (!endpoint.audio)
+        if (!endpoint.audio || endpoint.audio->lifetime.load() != Lifetime::attached)
             return;
         auto& channel = *endpoint.audio;
         plugin.follow(channel, !blocks);
@@ -136,6 +136,11 @@ struct Track {
     void disconnect() {
         plugin.stop();
         endpoint.close();
+    }
+    void park() {
+        plugin.stop();
+        endpoint.audio->demand.store(0);
+        endpoint.audio->lifetime.store(Lifetime::releaseRequested);
     }
     ~Track() { if (edits >= 0) close(edits); }
 };
@@ -323,8 +328,11 @@ int main(int argc, char** argv) {
         run(100);
         t.verified();
     };
-    auto release = [&](Track& t) {
-        t.disconnect();
+    auto release = [&](Track& t, bool park = false) {
+        if (park)
+            t.park();
+        else
+            t.disconnect();
         if (title(t.code).hasTail()) {
             echoLane = t.lane + title(t.code).stereo;
             reflection = period + 64;
@@ -335,7 +343,16 @@ int main(int argc, char** argv) {
         tracks[t.lane] = nullptr;
         close(t.edits);
         t.edits = -1;
+        if (park)
+            check(t.endpoint.audio->lifetime.load() == Lifetime::releaseRequested);
         reply(service[1], t.message(3));
+        if (park) {
+            for (unsigned n = 0; t.endpoint.audio->lifetime.load() != Lifetime::released; ++n) {
+                check(n < 1000);
+                step(session);
+            }
+            check(t.endpoint.audio->admission.load() == Admission::waiting);
+        }
     };
 
     // Race each DAW callback against the PCM period, bounding the
@@ -664,12 +681,14 @@ int main(int argc, char** argv) {
             command(bus.message(1));
             activate(bus);
             echoLane = 3;
-            bus.disconnect();
+            bus.park();
             tracks[2] = nullptr;
             stuckRight = true;
             run(2100);
             char ack;
             check(recv(bus.edits, &ack, 1, MSG_DONTWAIT) == 0);
+            check(bus.endpoint.audio->lifetime.load() == Lifetime::releaseRequested);
+            check(bus.endpoint.audio->admission.load() == Admission::fault);
             stuckRight = false;
             left.verified();
             right.verified();
@@ -768,7 +787,7 @@ int main(int argc, char** argv) {
             bus.process();
         run(110);
         check(bus.receivedTail == 1);
-        release(bus);
+        release(bus, true);
         left.verified();
         right.verified();
         release(left);

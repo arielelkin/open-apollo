@@ -200,8 +200,10 @@ bool Connection::offer(int listener, const Title* dynamic) {
         if (auto* ptr = map(fd)) {
             audio = new (ptr) Channel{};
             uint32_t stamp = dynamic ? liveStamp(*dynamic) : protocol;
-            if (dynamic)
+            if (dynamic) {
                 audio->admission.store(Admission::waiting);
+                audio->lifetime.store(Lifetime::attached);
+            }
             if (!transfer(socket, fd, true, stamp))
                 close();
         }

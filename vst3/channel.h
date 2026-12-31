@@ -57,6 +57,11 @@ static_assert(std::atomic<uint32_t>::is_always_lock_free);
 // demand. The worker publishes admission after the physical route is ready.
 enum class Admission : uint32_t { fixed, waiting, busy, loading, ready, denied, fault };
 static_assert(std::atomic<Admission>::is_always_lock_free);
+// Zero in fixed mappings and the padding of older workers. A processor stops its
+// run and clears demand before handing the queues to the broker. It may
+// reattach only after the broker has returned them in the released state.
+enum class Lifetime : uint32_t { fixed, attached, releaseRequested, released };
+static_assert(std::atomic<Lifetime>::is_always_lock_free);
 struct Channel {
     // Each processing restart begins a new run. Hosts can keep processing
     // when transport stops. Neither side rewinds the other side's queue.
@@ -71,10 +76,12 @@ struct Channel {
     std::atomic<Admission> admission{Admission::fixed};
     std::atomic<uint32_t> demand{0};
     std::atomic<uint32_t> missedRevision{0};
+    std::atomic<Lifetime> lifetime{Lifetime::fixed};
     Queue send;
     Queue reply;
 };
 static_assert(offsetof(Channel, send) == 64);
+static_assert(sizeof(Channel) == 64 + 2 * sizeof(Queue));
 
 // The socket stays open as a lifetime notification. All fd work happens
 // outside the DAW's process() and setProcessing() callbacks.
