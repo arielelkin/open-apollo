@@ -521,7 +521,13 @@ impl Driver {
                     "ready" => panel.panel_controls_ready(),
                     "pending" => panel.panel_change_pending(),
                     "idle" => !panel.panel_change_pending(),
-                    _ => return Err("expected controls ready, idle or pending".into()),
+                    "fx-pending" => {
+                        let input = arg(1)?.parse().map_err(|_| "expected input index")?;
+                        let generation = arg(2)?.parse().map_err(|_| "expected editor generation")?;
+                        panel.desktop().and_then(|d| d.input_fx(input))
+                            .and_then(|s| s.editor_for(generation)).is_some_and(|e| e.pending)
+                    }
+                    _ => return Err("expected controls ready, idle, pending or fx-pending".into()),
                 };
                 if !ok {
                     return Err(format!("expected {}, got {:?}", args[0], panel.panel_monitor_status()));

@@ -860,7 +860,12 @@ impl App {
         }) {
             return;
         }
-        if lines.1 != 0.0 && !self.interaction.is_dragging() {
+        // Trackpads interleave horizontal-only packets with vertical
+        // motion. A pan here would cancel the active knob gesture.
+        if self.interaction.is_dragging() || (lines.1 == 0.0 && self.encoder_wheel.active()) {
+            return;
+        }
+        if lines.1 != 0.0 {
             if self.panel_keyboard.holding() { self.cancel_panel_drag(); }
             let menu_open = self.mixer.input_menu.is_some();
             if self.dirty {

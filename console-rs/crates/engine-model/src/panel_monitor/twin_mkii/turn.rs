@@ -78,13 +78,15 @@ impl Turn {
 }
 
 impl EngineMixer {
-    /// Scale of the current hit. Retire the extra LINE step on dispatch,
-    /// even if the device hasn't returned the new value yet.
+    /// During a turn, bound further wheel motion relative to the last
+    /// dispatch. Readback can still be one operation behind on reversal,
+    /// and the unsent goal must never advance the limit.
     pub fn panel_encoder(&self, kind: PanelControl, db: f64) -> (f64, u16) {
-        if db == 0.0 && self.turn_for(kind).is_some_and(|t| !t.released && t.gain_engaged()) {
-            return kind.encoder(ua_engine::tapers::preamp::MIN_DB);
-        }
-        kind.encoder(db)
+        let Some(turn) = self.turn_for(kind).filter(|t| !t.released) else { return kind.encoder(db) };
+        kind.encoder(match kind {
+            PanelControl::Gain(_) => f64::from(turn.sent),
+            _ => ua_engine::tapers::monitor::db_from_hw(turn.sent),
+        })
     }
 
     pub(super) fn turn_for(&self, kind: PanelControl) -> Option<&Turn> {
@@ -120,6 +122,28 @@ impl EngineMixer {
         }
         send
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn wheel_limit_follows_dispatch_even_with_old_readback_and_a_reversed_goal() {
+    let mut mixer = EngineMixer::new(ua_engine::Store::new());
+    mixer.panel_only = true;
+    let mut mixer = mixer.with_monitor_socket(Some("/unused".into()));
+    let kind = PanelControl::Level;
+    let text = "0123456789abcdef0123456789abcdef desktop3 level";
+    let grant = super::capability(text, kind, true).unwrap();
+    let id = kind.id(&grant, "monitor", 96);
+    let control = RuntimeControl { grant, current: 96, id: id.clone(), attenuate_only: false };
+    let mut turn = Turn::new(kind, control, "monitor");
+    turn.sent = 108;
+    mixer.monitor_client.as_mut().unwrap().turn = Some(turn);
+    for goal in [120.0, 96.0] {
+        assert!(mixer.update_turn(&Action::Set(id.clone(), goal / 192.0)));
+        assert_eq!(mixer.panel_encoder(kind, -48.0), (108.0 / 192.0, 192));
+    }
+    assert!(mixer.update_turn(&Action::GestureEnd(id)));
+    assert_eq!(mixer.panel_encoder(kind, -48.0), (0.5, 192));
 }
 
 #[test]

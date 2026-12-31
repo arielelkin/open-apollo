@@ -80,8 +80,11 @@ The [local session](../mixer-engine/PANEL-MONITOR.md#local-panel-controls)
 supplies the available actions.
 Drag a knob up or down, holding **Shift** for smaller steps, or scroll
 over a knob. Each wheel notch changes MON or headphone level by 2 dB
-or 0.5 dB with **Shift**. One continuous scroll can change either output
-by up to 6 dB. Input gain changes by 1 dB per notch.
+or 0.5 dB with **Shift**. Input gain changes by 1 dB per notch.
+Keep scrolling to continue the adjustment as the Twin responds. Console
+limits each event and the movement waiting to be sent to three ordinary
+notches (6 dB for outputs, three steps for inputs). Excess movement is
+discarded. Reversing direction clears any leftover fraction of a step.
 If a Twin MkII reads 0 dB on LINE, the first
 upward step reaches 10 dB, its lowest writable gain. Scrolling down
 from zero leaves the gain alone.

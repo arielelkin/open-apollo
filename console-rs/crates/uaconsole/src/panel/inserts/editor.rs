@@ -11,6 +11,13 @@ use plugin_ui::{ParamSnapshot, ParamSource};
 use rack::{Action, Draw};
 use std::time::{Duration, Instant};
 
+const HEADER: f32 = 34.;
+
+// Keep the editor centred with a twelve-pixel margin and a one-pixel frame.
+fn face_height(area: Rect) -> f32 {
+    (area.h - 24. - HEADER - 1.).max(0.)
+}
+
 #[derive(Default)]
 pub struct Overlay {
     pub pages: Pages,
@@ -310,7 +317,7 @@ impl Editor {
             if art_only {
                 let (w, h) = panel.size();
                 let width = (area.w - 24.).clamp(0., w as f32);
-                let height = (area.h - 84.).clamp(0., h as f32 * width / w as f32);
+                let height = face_height(area).min(h as f32 * width / w as f32);
                 Some((panel, (width, height)))
             } else {
                 catalog::artwork_size(panel, fx, area).map(|size| (panel, size))
@@ -329,21 +336,21 @@ impl Editor {
         let (w, h) = if let Some((_, size)) = artwork {
             size
         } else if extended {
-            ((area.w - 24.).clamp(0., width as f32), (area.h - 84.).clamp(0., height as f32))
+            ((area.w - 24.).clamp(0., width as f32), face_height(area).min(height as f32))
         } else {
-            let scale = ((area.w - 24.) / width as f32).min((area.h - 84.) / height as f32).clamp(0., 1.);
+            let scale = ((area.w - 24.) / width as f32).min(face_height(area) / height as f32).clamp(0., 1.);
             (width as f32 * scale, height as f32 * scale)
         };
         let (cx, cy) = area.center();
-        let face = Rect::new(cx - w / 2., cy - h / 2., w, h);
-        let body = face.inset(-1., -34., -1., -30.);
+        let face = Rect::new(cx - w / 2., cy + (HEADER - 1. - h) / 2., w, h);
+        let body = face.inset(-1., -HEADER, -1., -1.);
         ui.hits.clear();
         ui.fill(area, crate::overlay::DIM);
         ui.hit(area, action(&self.target, "input-dismiss"), HitKind::Tap);
         ui.fill(body, LINE);
         ui.fill(body.inset(1., 1., 1., 1.), CARD);
         ui.hit(body, action(&self.target, "input-body"), HitKind::Tap);
-        let header = Rect::new(face.x + 12., body.y, w - if options { 140. } else { 55. }, 34.);
+        let header = Rect::new(face.x + 12., body.y, w - if options { 140. } else { 55. }, HEADER);
         let input = match fx.slot {
             Some(pos) => format!("Input {}  ·  Slot {}", self.input + 1, pos + 1),
             None => format!("Input {}", self.input + 1),
@@ -393,25 +400,12 @@ impl Editor {
         let close = Rect::new(face.max_x() - 33., body.y + 3., 29., 27.);
         label(ui, close, "×", 21., TEXT, Align::Center);
 
-        let hint = if switching {
-            "Waiting for confirmation…"
-        } else if fx.bypassed {
-            if self.options.power.is_some() { "Bypassed · Enable in Options or on the input strip" }
-            else { "Bypassed · Resume on the input strip to edit" }
-        } else if self.submitted.map_or(fx.pending, |(_, _, start)| start.elapsed() >= Duration::from_millis(250)) {
-            "Waiting for confirmation…"
-        } else {
-            fx.reason
-                .unwrap_or("Drag or scroll    ·    Tab and arrows    ·    Shift for fine control    ·    Esc to close")
-        };
-        fit_label(
-            ui,
-            Rect::new(face.x + 10., face.max_y(), w - 20., 29.),
-            hint,
-            12.,
-            if fx.reason.is_some() || fx.bypassed { AMBER } else { DIM },
-            Align::Center,
-        );
+        if !fx.bypassed && !switching && let Some(reason) = fx.reason {
+            let width = (reason.chars().count() as f32 * 8. + 28.).min(w);
+            let banner = Rect::new(cx - width * 0.5, face.center().1 - 14., width, 28.);
+            ui.fill(banner, BASE);
+            fit_label(ui, banner.inset(6., 0., 6., 0.), reason, 13., AMBER, Align::Center);
+        }
         if options { self.draw_options(ui, close, face, fx); }
         ui.hit(close, action(&self.target, "input-dismiss"), HitKind::Tap);
     }
@@ -565,6 +559,32 @@ mod tests {
     }
 
     #[test]
+    fn pending_parameter_keeps_the_same_layout_and_no_shortcut_bar() {
+        let assets = assets();
+        for fx in [
+            FX,
+            InputEditor { effect: InputEffect::Neve88, ..FX },
+            extended(InputEffect::Neve88Legacy),
+        ] {
+            let mut editor = Editor::new(0, fx);
+            editor.options.custom = true;
+            let mut idle = Ui::new(&assets);
+            editor.draw_state(&mut idle, AREA, fx, false);
+            let mut waiting = Ui::new(&assets);
+            editor.draw_state(&mut waiting, AREA, InputEditor { pending: true, ..fx }, false);
+            assert!(!editor.enabled);
+            assert_eq!(idle.list.items, waiting.list.items);
+            let body = idle.hit_rect(&action(&editor.target, "input-body")).unwrap();
+            assert!((body.center().1 - AREA.center().1).abs() < 0.1);
+            let labels = super::super::tests::labels(&idle);
+            assert!(labels.iter().all(|l| !l.contains("Drag or scroll") && !l.contains("Tab and arrows")));
+            let mut refused = Ui::new(&assets);
+            editor.draw(&mut refused, AREA, InputEditor { reason: Some("Change declined"), ..fx });
+            assert!(super::super::tests::labels(&refused).contains(&"Change declined"));
+        }
+    }
+
+    #[test]
     fn pending_power_never_promises_a_dry_or_processed_recording() {
         let assets = assets();
         for bypassed in [false, true] {
@@ -574,7 +594,7 @@ mod tests {
             editor.draw_state(&mut ui, AREA, fx, true);
             let labels = super::super::tests::labels(&ui);
             assert!(labels.contains(&"Changing insert…"));
-            assert!(labels.contains(&"Waiting for confirmation…"));
+            assert!(!labels.contains(&"Waiting for confirmation…"));
             assert!(!labels.iter().any(|label| label.contains("Record dry") || label.contains("Print FX")));
         }
     }
@@ -829,9 +849,25 @@ mod tests {
                 }
             }
         }
-        let mut short = Ui::new(&assets);
-        editor.draw(&mut short, Rect::new(42., 15., 480., 172.), fx);
-        assert_eq!(short.hits.len(), effect.count() + 4);
+        // One 64px readout and the minimum 48px artwork now fit at
+        // 171px. Taller readouts still need the compact fallback.
+        for height in [170., 172.] {
+            let area = Rect::new(42., 15., 480., height);
+            let mut short = Ui::new(&assets);
+            editor.draw(&mut short, area, fx);
+            let art = short.list.items.iter().find_map(|draw| match draw {
+                Draw::Image { dst, .. } => Some(*dst),
+                _ => None,
+            });
+            if key == "eqp" { assert_eq!(art.is_some(), height == 172.); }
+            if let Some(art) = art {
+                assert_eq!(height, 172.);
+                assert!(short.hits.len() > effect.count() + 4);
+                assert!(art.y >= area.y && art.max_y() <= area.max_y());
+            } else {
+                assert_eq!(short.hits.len(), effect.count() + 4);
+            }
+        }
         fx.bypassed = true;
         let mut ui = Ui::new(&assets);
         editor.draw(&mut ui, AREA, fx);
@@ -1283,6 +1319,7 @@ mod tests {
             bypassed: false,
             mode: Some("mon"),
             placement_reason: None,
+            adjusting: false,
             reason: None,
             state: InputFxState::Idle,
             unknown: false,
@@ -1428,6 +1465,23 @@ mod tests {
         let fresh = arrow(&keyboard, &ui.hits, &mut wheel, up, false);
         assert!(matches!(fresh.as_slice(), [Action::GestureBegin(_), Action::Set(_, _)]));
         assert_eq!(wheel.release_arrow(up), Some(Action::GestureEnd(ui.hits[3].id.clone())));
+    }
+
+    #[test]
+    fn large_wheel_packets_cannot_max_out_an_effect_and_reversal_is_immediate() {
+        let assets = assets();
+        let mut editor = Editor::new(0, FX);
+        let mut ui = Ui::new(&assets);
+        editor.draw(&mut ui, AREA, FX);
+        let pos = ui.hits[2].rect.center();
+        let mut wheel = crate::input::Wheel::default();
+        for lines in [f64::MAX, 1., 0.0625, -1.] {
+            for a in wheel.scroll(&ui.hits, pos, lines, false, false).unwrap() {
+                assert!(editor.edit(&a).is_none());
+            }
+        }
+        // Three net notches at eight steps per notch, 64 units per step.
+        assert_eq!(editor.edit(&wheel.finish().unwrap()), Some((0, 16384 + 3 * 8 * 64)));
     }
 
     #[test]

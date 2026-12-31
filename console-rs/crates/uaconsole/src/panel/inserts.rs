@@ -92,7 +92,7 @@ pub(super) fn slot(ui: &mut Ui, r: Rect, revision: &str, anchor: &str, input: us
         let face = r.inset(24., 0., 47., 0.);
         let replace = Rect { x: arrow.x - 23., w: 23., ..r };
         let bypass = if fx.bypassed { "resume" } else { "bypass" };
-        power_icon(ui, power, if fx.allows(bypass) { tint } else { LINE });
+        power_icon(ui, power, if fx.available(bypass) { tint } else { LINE });
         button(ui, power, bypass);
         label(ui, face, name, 12.5, tint, Align::Left);
         if let Some(edit) = fx.editor {
@@ -103,7 +103,7 @@ pub(super) fn slot(ui: &mut Ui, r: Rect, revision: &str, anchor: &str, input: us
         label(ui, replace, "▾", 16., TEXT, Align::Center);
         ui.hit(replace, pick, HitKind::Tap);
         ui.fill(Rect { w: 1., ..arrow.inset(0., 5., 0., 5.) }, LINE);
-        label(ui, arrow, "×", 17., if fx.allows("off") { TEXT } else { LINE }, Align::Center);
+        label(ui, arrow, "×", 17., if fx.available("off") { TEXT } else { LINE }, Align::Center);
         button(ui, arrow, "off");
     } else {
         label(ui, r.inset(8., 0., 26., 0.), "+  Add plug-in", 13., if fx.reason.is_some() { DIM } else { TEXT }, Align::Left);
@@ -145,7 +145,7 @@ fn chain(ui: &mut Ui, r: Rect, revision: &str, anchor: &str, input: usize, fx: &
         let Some(slot) = slots.get(pos) else {
             ui.fill(row, BASE);
             let caption = fx.reason.or(fx.placement_reason).unwrap_or("+  Add plug-in");
-            let enabled = fx.titles().any(|(key, _)| fx.allows(&format!("{pos} {key}")));
+            let enabled = fx.titles().any(|(key, _)| fx.available(&format!("{pos} {key}")));
             label(ui, row.inset(8., 0., 4., 0.), caption, 13., if enabled { TEXT } else { DIM }, Align::Left);
             if enabled {
                 ui.hit(row, pick, HitKind::Tap);
@@ -158,7 +158,7 @@ fn chain(ui: &mut Ui, r: Rect, revision: &str, anchor: &str, input: usize, fx: &
         let power = Rect { w: 25., ..row };
         let op = if slot.bypassed { "resume" } else { "bypass" };
         let key = format!("{pos} {op}");
-        power_icon(ui, power, if fx.allows(&key) { tint } else { LINE });
+        power_icon(ui, power, if fx.available(&key) { tint } else { LINE });
         if fx.allows(&key) {
             ui.hit(power, action(revision, &format!("input-fx {input} {key}")), HitKind::Tap);
         }
@@ -189,7 +189,7 @@ fn mode_buttons(ui: &mut Ui, top: Rect, revision: &str, input: usize, fx: &Input
     for (i, (name, value, key)) in [("MON", "mon", "mode-mon"), ("REC", "rec", "mode-rec")].into_iter().enumerate() {
         let cell = Rect { x: top.max_x() - 104. + i as f32 * 53., w: 51., ..top };
         let (fill, color) = if mode != value {
-            (BASE, if fx.allows(key) { DIM } else { LINE })
+            (BASE, if fx.available(key) { DIM } else { LINE })
         } else if value == "mon" {
             (GREEN, BASE)
         } else if live {
@@ -277,9 +277,8 @@ fn search(ui: &mut Ui, search: Rect, query: &str) {
 
 fn menu(ui: &mut Ui, rect: Rect, area: Rect, revision: &str, input: usize, fx: &InputFx, kind: Picker, query: &str, page: usize) {
     let draw = |ui: &mut Ui, row: Rect, key: &str, text: &str, tint| {
-        let enabled = fx.allows(key);
-        fit_label(ui, row.inset(7., 0., 7., 0.), text, 14., if enabled { tint } else { DIM }, Align::Left);
-        if enabled {
+        fit_label(ui, row.inset(7., 0., 7., 0.), text, 14., if fx.available(key) { tint } else { DIM }, Align::Left);
+        if fx.allows(key) {
             ui.hit(row, action(revision, &format!("input-fx {input} {key}")), HitKind::Tap);
         }
     };
@@ -342,7 +341,7 @@ fn menu(ui: &mut Ui, rect: Rect, area: Rect, revision: &str, input: usize, fx: &
         if i % 2 == 1 { ui.fill(r, BASE.with_alpha(0.35)); }
         let Some((pos, _)) = chain else {
             let selected = !fx.unknown && fx.state != InputFxState::Pending && fx.active == Some(key);
-            let tint = if selected { GREEN } else if fx.allows(key) { TEXT } else { DIM };
+            let tint = if selected { GREEN } else if fx.available(key) { TEXT } else { DIM };
             if selected { label(ui, Rect { w: 26., ..r }, "✓", 14., GREEN, Align::Center); }
             fit_label(ui, r.inset(27., 0., 8., 0.), title, 14., tint, Align::Left);
             if fx.allows(key) {
@@ -439,7 +438,7 @@ mod tests {
             ],
             slots: None, saved: None, incomplete: false,
             editor: None, active: None, mode: Some("mon"), bypassed: false,
-            reason: None, placement_reason: None, unknown: false, state: InputFxState::Idle,
+            reason: None, adjusting: false, placement_reason: None, unknown: false, state: InputFxState::Idle,
         }
     }
 
@@ -783,6 +782,39 @@ mod tests {
         let fx = InputFx { mode: Some("rec"), ..insert() };
         slot(&mut next, SLOT, "desktop-13", "input-menu-5", 0, &fx);
         assert!(keyboard.key(&next.hits, NamedKey::Enter, false).is_empty());
+    }
+
+    #[test]
+    fn knob_writes_keep_both_fx_strips_identical_without_authorising_another_edit() {
+        let assets = assets();
+        for chain in [false, true] {
+            for active in [Some("1176-mon"), None] {
+                let mut fx = InputFx { active, ..insert() };
+                if chain {
+                    fx.slots = Some(active.into_iter().map(|active| {
+                        engine_model::InputSlot { active, bypassed: false, editor: None }
+                    }).collect());
+                }
+                let paint = |fx: &InputFx| {
+                    let mut ui = Ui::new(&assets);
+                    slot(&mut ui, SLOT, REV, ANCHOR, 0, fx);
+                    let pick = if chain { Picker::Slot(0) } else { Picker::Single };
+                    menu(&mut ui, SLOT, AREA, REV, 0, fx, pick, "", 0);
+                    let commands = ui.hits.iter().filter(|h| matches!(
+                        &h.id.control, Control::Desktop(c) if c.starts_with("input-fx ")
+                    )).count();
+                    (ui.list.items, commands)
+                };
+                let (idle, commands) = paint(&fx);
+                assert!(commands > 0);
+                fx.adjusting = true;
+                let (pending, commands) = paint(&fx);
+                assert_eq!(commands, 0);
+                assert_eq!(idle, pending);
+                fx.adjusting = false;
+                assert_eq!(idle, paint(&fx).0);
+            }
+        }
     }
 
     #[test]

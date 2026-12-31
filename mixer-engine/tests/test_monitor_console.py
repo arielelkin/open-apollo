@@ -205,12 +205,14 @@ async def desktop(record, *, interrupted=False):
                 "await text Neve 88RS", "click @90,400",
                 "text Input 1 UAD REC · Print FX", "hits panel- 0",
                 "click physical-insert/1176/0/7:PluginStep(4,1)",
-                "await text Waiting for confirmation…", "echo rec-edit-pending",
+                "await controls fx-pending 0 7", "text UAD REC · Print FX", "notext Waiting for confirmation",
+                "notext Drag or scroll", "notext Adjusting effect", "echo rec-edit-pending",
                 "await text Change declined", "notext Removal declined", "echo rec-edit-refused",
                 "key escape", "click @300,400",
                 "text Input 2 UAD MON · Record dry", "text FOUR-BAND EQ", "hits panel- 0",
                 "click physical-insert/eq/1/9:PluginStep(4,1)",
-                "await text Waiting for confirmation…", "echo mon-edit-pending",
+                "await controls fx-pending 1 9", "text UAD MON · Record dry", "notext Waiting for confirmation",
+                "notext Tab and arrows", "notext Adjusting effect", "echo mon-edit-pending",
                 "await text Insert state unknown", "notext FOUR-BAND EQ", "echo editor-lost",
                 "await text Neve 88RS", "click @54,400", "await text Bypassed",
                 "fill @190,369 54,65,77", "click @90,400", "text Bypassed · Record dry",
@@ -345,14 +347,14 @@ async def desktop(record, *, interrupted=False):
                 rec = dict(wet, choices=choices, editor=rec_editor)
                 mon = dict(empty, choices=choices, active="neve88-mon", editor=mon_editor)
                 await send("ready", "input-control 0 7 set 4 1", input_fx=[rec, mon])
-                rec_pending = dict(rec, reason="Adjusting effect…", editor=dict(rec_editor, pending=True))
+                rec_pending = dict(rec, reason="Adjusting effect…", adjusting=True, editor=dict(rec_editor, pending=True))
                 await send("ready", input_fx=[rec_pending, mon])
                 await expect("rec-edit-pending")
                 rec_refused = dict(rec, editor=dict(rec_editor, reason="Change declined"))
                 await send("ready", input_fx=[rec_refused, mon])
                 await expect("rec-edit-refused")
                 await expect(f"desktop-{revision} input-control 1 9 set 4 1")
-                mon_pending = dict(mon, reason="Adjusting effect…", editor=dict(mon_editor, pending=True))
+                mon_pending = dict(mon, reason="Adjusting effect…", adjusting=True, editor=dict(mon_editor, pending=True))
                 await send("ready", input_fx=[rec, mon_pending])
                 await expect("mon-edit-pending")
                 await send("ready", input_fx=[rec, dict(mon, unknown=True)])

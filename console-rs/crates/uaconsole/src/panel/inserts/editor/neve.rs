@@ -57,7 +57,7 @@ pub(super) fn draw(
             name,
             Some(positions[4] == step as u32),
             if step == 1 { GREEN } else { DIM },
-            Button { id: Some(id), available: fx.enabled() },
+            Button { id: Some(id), available: !fx.bypassed && fx.reason.is_none() },
         );
     }
 }

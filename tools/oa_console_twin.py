@@ -103,6 +103,17 @@ def input_profile():
     return True
 
 
+def panel_write_in_progress(text):
+    """Distinguish a normal single write from missing or inconsistent counters."""
+    rows = [s for s in text.splitlines() if s.startswith("controls ")]
+    match = len(rows) == 1 and re.fullmatch(
+        r"controls attempted (\d{1,10}) published (\d{1,10}) verified (\d{1,10}) busy 1 invalid 0", rows[0])
+    if not match:
+        return None
+    attempted, published, verified = map(int, match.groups())
+    return attempted if attempted == verified + 1 and published in (verified, attempted) else None
+
+
 @dataclass
 class Rebind:
     """One user action may require release, placement and confirmed restores."""
@@ -127,17 +138,11 @@ class Rebind:
                 self.idle_generation = generation
             elif generation > self.idle_generation:
                 self.busy_deadline = self.idle_generation = None
+        elif panel_write_in_progress(busy_text):
+            self.idle_generation = None
+            # Match the panel transaction deadline. Never extend it.
+            self.busy_deadline = self.busy_deadline or now + 3
         else:
-            rows = [s for s in busy_text.splitlines() if s.startswith("controls ")]
-            match = len(rows) == 1 and re.fullmatch(
-                r"controls attempted (\d{1,10}) published (\d{1,10}) verified (\d{1,10}) busy 1 invalid 0", rows[0])
-            if match:
-                attempted, published, verified = map(int, match.groups())
-                if attempted == verified + 1 and published in (verified, attempted):
-                    self.idle_generation = None
-                    # Match the panel transaction deadline. Never extend it.
-                    self.busy_deadline = self.busy_deadline or now + 3
-                    return
             self.interrupted = True
 
     def next_setting(self, chain, specs):
@@ -213,6 +218,7 @@ class InputFx:
         self.loaded_source = [None, None]
         self.queued = None
         self.blocked = ["Waiting for panel"] * 2
+        self.panel_write = None
         self.declined = [(0, None)] * 2
 
     def poll(self):
@@ -363,6 +369,13 @@ class InputFx:
             busy = "Panel busy"
         else:
             busy = None
+        attempt = busy and panel_write_in_progress(text)
+        if attempt is None:
+            self.panel_write = None
+        elif not self.panel_write or self.panel_write[0] != attempt:
+            # Show the existing busy caption after the owner's transaction
+            # deadline. Neither the deadline nor this hint authorizes a write.
+            self.panel_write = (attempt, time.monotonic() + 3)
         for index in range(2):
             self.source[index] = panel[f"preamp_{index}_micline"]
             blocked = "Direct changing" if route not in ROUTES else None
@@ -370,13 +383,13 @@ class InputFx:
                 blocked = "Turn input monitoring off first"
             # A changed source must not trap a live or retained slot. Apply
             # the full placement checks separately before each reload.
-            self.blocked[index] = busy or blocked
+            self.blocked[index] = blocked or busy
             if not blocked:
                 if panel["preamp_0_link"] or panel["preamp_1_link"]:
                     blocked = "Unlink inputs first"
                 elif index == 0 and panel["preamp_0_hiz"]:
                     blocked = "Hi-Z active"
-            self.placement[index] = busy or blocked
+            self.placement[index] = blocked or busy
             if not self.chains[index]:
                 self.blocked[index] = self.placement[index]
             change = self.rebind
@@ -447,6 +460,7 @@ class InputFx:
         chain = self.chains[index]
         unknown = False
         state = None
+        adjusting = False
         # A click accepted behind a passive meter read is already pending.
         change = self.queued[0] if self.queued else self.pending
         if self.rebind:
@@ -461,10 +475,13 @@ class InputFx:
         elif time.monotonic() < self.declined[index][0]:
             reason = self.declined[index][1]
             state = "declined"
-        elif change and change[0] == 6:
+        elif change and change[0] == 6 and not self.blocked[index]:
             reason = "Adjusting effect…"
+            adjusting = True
         else:
             reason = self.blocked[index]
+            adjusting = (self.panel_write is not None and reason == "Panel busy"
+                         and time.monotonic() < self.panel_write[1])
         strip = dict(active=None, mode=self.mode[index], bypassed=False, choices=self.choices, reason=reason)
         if unknown:
             strip["unknown"] = True
@@ -473,7 +490,11 @@ class InputFx:
         placement = self.placement[index]
         if chain and self.loaded_source[index] != self.source[index]:
             placement = "Input source changed"
-        if chain and placement and not reason:
+        # Keep the busy reason for permission checks. A parameter transaction
+        # does not change the confirmed chain or either strip's appearance.
+        if adjusting:
+            strip["adjusting"] = True
+        if chain and placement and (not reason or (adjusting and placement != "Panel busy")):
             strip["placement_reason"] = placement
         slots = []
         for pos, item in enumerate(chain):

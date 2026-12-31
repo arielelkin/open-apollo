@@ -177,6 +177,7 @@ mod tests {
             state: InputFxState::Pending,
             reason: None,
             placement_reason: None,
+            adjusting: false,
             saved: None,
             incomplete: false,
             unknown: false,

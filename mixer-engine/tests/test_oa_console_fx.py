@@ -282,13 +282,14 @@ class TestFx(unittest.TestCase):
         script = self.runtime / "fx.drive"
         lines = ["await text CLI session"] if headless else []
         lines += [
-            "await text Neve 88RS Legacy", "click @90,400", "text Input 1 UAD MON · Record dry",
-            "text 0%", "click physical-insert/eq/0/1:PluginStep(4,1)",
+            # Open the occupied first row of the chain, above the Add plug-in row.
+            "await text Neve 88RS Legacy", "click @90,355", "text Input 1", "text Slot 1 UAD MON · Record dry",
+            "text 0%", "click physical-insert/eq-legacy/0/1:PluginStep(4,1)",
             "await text +12.5%",
         ]
         if headless:
             lines += [
-                'click physical-insert/eq/0/1:Desktop("input-dismiss")',
+                'click physical-insert/eq-legacy/0/1:Desktop("input-dismiss")',
                 "await controls ready", "click @700,321", "controls pending",
                 "close", "controls idle", "monitor false false -INF",
             ]
@@ -714,6 +715,38 @@ class TestFx(unittest.TestCase):
         values = dict(direct_monitor="off", preamp_0_micline="line", preamp_1_micline="line",
                       preamp_0_link=False, preamp_1_link=False, preamp_0_hiz=False)
         self.fx.update({**values, **changes}, controls, generation=generation)
+
+    def test_only_healthy_knob_transactions_preserve_slot_appearance(self):
+        for published in (0, 1):
+            self.panel(f"controls attempted 1 published {published} verified 0 busy 1 invalid 0")
+            for index in (0, 1):
+                slot = self.fx.slot(index, True)
+                self.assertTrue(slot["adjusting"])
+                self.assertEqual(slot["reason"], "Panel busy")
+                self.assertNotIn("adjusting", self.fx.slot(index, False))
+            self.fx.request("input-fx 0 0 1176-mon")
+            self.assertEqual(self.fx.sequence, 0)
+        with patch.object(twin.time, "monotonic", return_value=self.fx.panel_write[1]):
+            self.panel("controls attempted 1 published 1 verified 0 busy 1 invalid 0")
+            self.assertNotIn("adjusting", self.fx.slot(0, True))
+            self.assertEqual(self.fx.slot(0, True)["reason"], "Panel busy")
+        for text in ("", "controls attempted 1 published 1 verified 0 busy 1 invalid 1",
+                     "controls attempted 2 published 1 verified 0 busy 1 invalid 0"):
+            self.panel(text)
+            self.assertNotIn("adjusting", self.fx.slot(0, True))
+        self.panel()
+        self.fx.pending = (6, 0, 0, 0, 64)
+        for index in (0, 1):
+            slot = self.fx.slot(index, True)
+            self.assertTrue(slot["adjusting"])
+            self.assertEqual(slot["reason"], "Adjusting effect…")
+        self.panel(preamp_0_hiz=True)
+        self.assertNotIn("adjusting", self.fx.slot(0, True))
+        self.assertEqual(self.fx.slot(0, True)["reason"], "Hi-Z active")
+        self.fx.pending = None
+        self.panel()
+        self.assertIsNone(self.fx.slot(0, True)["reason"])
+        self.assertNotIn("adjusting", self.fx.slot(0, True))
 
     def confirm(self, op, value, result=None, *, advance=True):
         actual, seq, encoded = self.fx.packet.unpack(self.peer.recv(16))

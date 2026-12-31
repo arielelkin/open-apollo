@@ -43,6 +43,9 @@ pub struct InputFx<'a> {
     pub bypassed: bool,
     pub choices: Vec<(&'a str, &'a str)>,
     pub reason: Option<&'a str>,
+    /// The owner is serializing a knob change. Keep the confirmed layout
+    /// and appearance, but do not grant any additional writes.
+    pub adjusting: bool,
     /// Blocks placement or restoration without trapping an existing insert.
     pub placement_reason: Option<&'a str>,
     pub state: InputFxState,
@@ -238,6 +241,11 @@ impl<'a> InputFx<'a> {
     }
 
     pub fn allows(&self, key: &str) -> bool {
+        !self.adjusting && self.available(key)
+    }
+
+    /// The capability used for painting. Use allows() for every action.
+    pub fn available(&self, key: &str) -> bool {
         if self.unknown || self.state != InputFxState::Idle || self.reason.is_some() {
             return false;
         }
@@ -554,7 +562,11 @@ impl Desktop {
                 _ => return None,
             },
         };
+        let adjusting = slot["adjusting"] == true && state == InputFxState::Idle && !unknown;
         let reason = match &slot["reason"] {
+            _ if adjusting && self.recording() => Some("Recording in progress"),
+            _ if adjusting && choices.is_empty() => Some("No plug-ins available"),
+            _ if adjusting => None,
             _ if unknown => Some("Insert state unknown"),
             Value::Null if state == InputFxState::Pending => Some("Changing insert…"),
             Value::Null if state == InputFxState::Declined => Some("Change declined"),
@@ -572,8 +584,11 @@ impl Desktop {
             let (_, name) = choices.iter().find(|&&(id, _)| id == key)?;
             let (_, mode) = name.rsplit_once(" · ")?;
             let editor = InputEditor::parse(&value["editor"], key, mode)?;
-            let reason = editor.reason.or(placement_reason).or(if editor.pending { None } else { reason });
-            Some(InputEditor { bypassed, reason, ..editor })
+            // The busy caption is shared by both strips. Never hide a
+            // separate editor error or a change to the input's source.
+            let issue = editor.reason.filter(|s| !adjusting || Some(*s) != slot["reason"].as_str());
+            let reason = issue.or(placement_reason).or(if editor.pending { None } else { reason });
+            Some(InputEditor { bypassed, reason, pending: editor.pending || adjusting, ..editor })
         };
         let editor = active.and_then(|key| parse(slot, key, bypassed));
         let slots = match (slot.get("limit"), slot.get("slots")) {
@@ -610,7 +625,7 @@ impl Desktop {
             Some(v) => v.as_bool()?,
             None => false,
         };
-        Some(InputFx { active, mode, bypassed, choices, reason, placement_reason, unknown, state, editor,
+        Some(InputFx { active, mode, bypassed, choices, reason, adjusting, placement_reason, unknown, state, editor,
                        slots, saved, incomplete })
     }
 
@@ -893,6 +908,26 @@ mod tests {
         assert_eq!(fx.command(1, Some((0,16448))).unwrap(), "input-control 1 12 set 0 16448");
         for invalid in [(0,16384),(0,16447),(1,32769),(3,21824),(4,5),(5,0)] {
             assert!(fx.command(1, Some(invalid)).is_none());
+        }
+        for text in ["Adjusting effect…", "Panel busy"] {
+            let mut in_flight = status.clone();
+            let strip = &mut in_flight["input_fx"][1];
+            strip["adjusting"] = json!(true);
+            strip["reason"] = json!(text);
+            strip["editor"]["reason"] = json!(text);
+            tx.send(in_flight.clone()).unwrap();
+            d.poll();
+            let f = d.input_fx(1).unwrap();
+            assert!(f.available("off") && !f.allows("off"));
+            let edit = f.editor.unwrap();
+            assert_eq!(edit.reason, None);
+            assert!(edit.pending && !edit.enabled());
+            assert!(edit.command(1, Some((4,4))).is_none());
+            assert_eq!(d.input_menu_id(), anchor);
+            in_flight["input_fx"][1]["editor"]["reason"] = json!("Change declined");
+            tx.send(in_flight).unwrap();
+            d.poll();
+            assert_eq!(d.input_fx(1).unwrap().editor.unwrap().reason, Some("Change declined"));
         }
         let reason = json!("Turn input monitoring off first");
         status["input_fx"][1]["reason"] = reason.clone();

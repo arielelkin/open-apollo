@@ -13,9 +13,10 @@ pub const WHEEL_STEP: f64 = 0.01;
 pub const WHEEL_STEP_FINE: f64 = 0.001;
 /// Touchpad pixels per wheel line.
 pub const PIXELS_PER_LINE: f64 = 24.0;
-/// MON and HP use half-dB ticks. Limit a whole scroll burst to 6 dB.
+/// MON and HP use half-dB ticks. Bound both a single wheel packet and
+/// the movement waiting for dispatch, rather than the whole gesture.
 const OUTPUT_TICKS_PER_LINE: f64 = 4.0;
-const OUTPUT_BURST_TICKS: f64 = 12.0;
+const MAX_WHEEL_LINES: f64 = 3.0;
 
 /// Second press within [`DOUBLE_CLICK`] at (nearly) the same spot.
 #[derive(Default)]
@@ -50,7 +51,6 @@ struct Turn {
     arrow: Option<(NamedKey, PhysicalKey)>,
     id: ControlId,
     rect: houston::Rect,
-    origin: f64,
     steps: u16,
     position: f64,
     residual: f64,
@@ -142,7 +142,7 @@ impl Wheel {
                 if self.turn.as_ref().is_none_or(|t| t.id != *id) {
                     self.turn = Some(Turn {
                         arrow: None,
-                        id: id.clone(), rect: hit.rect, origin: *value, position: *value,
+                        id: id.clone(), rect: hit.rect, position: *value,
                         steps: *steps, residual: 0.0, end,
                     });
                     actions.push(Action::GestureBegin(id.clone()));
@@ -152,22 +152,35 @@ impl Wheel {
                 // The mixer interprets this entire gesture on its initial
                 // scale, even if a readback retires a step at the low end.
                 let scale = f64::from(turn.steps);
-                let distance = if id.control == rack::Control::MonitorLevel {
-                    // Accumulate trackpad motion in ticks, including across Shift
-                    // changes. Discard excess at either stop so reversal is immediate.
-                    let ticks = lines * if fine { 1.0 } else { OUTPUT_TICKS_PER_LINE };
-                    let start = (turn.origin * scale).round();
-                    let current = (turn.position * scale).round();
-                    (turn.residual + ticks).clamp(
-                        (start - OUTPUT_BURST_TICKS).max(0.0) - current,
-                        (start + OUTPUT_BURST_TICKS).min(scale) - current,
-                    )
+                let low = f64::from(turn.steps.saturating_sub(*steps));
+                turn.position = turn.position.max(low / scale);
+                let current = (turn.position * scale).round();
+                // Do not bank oversize wheel packets or opposing fractions.
+                // Apply the same rule to the hardware and plug-in editors.
+                let insert = editor::belongs(id);
+                let rate = if insert { (scale / 64.).max(1.) }
+                    else if id.control == rack::Control::MonitorLevel { OUTPUT_TICKS_PER_LINE }
+                    else { 1.0 };
+                // On short banks a single step can already mean 5 dB or
+                // a new frequency. Never skip settings on one packet.
+                let cap = if insert && rate == 1.0 { 1.0 } else { MAX_WHEEL_LINES };
+                let ticks = lines.clamp(-cap, cap) * if fine { 1.0 } else { rate };
+                if turn.residual * ticks < 0.0 { turn.residual = 0.0; }
+                // Six one-pixel events make one output tick, subject to roundoff.
+                let sum = turn.residual + ticks;
+                let sum = if (sum - sum.round()).abs() < 1e-12 { sum.round() } else { sum };
+                let distance = if insert {
+                    // Input effects commit once at the end of the gesture.
+                    sum.clamp(low - current, scale - current)
                 } else {
-                    let low = f64::from(turn.steps.saturating_sub(*steps));
-                    turn.position = turn.position.max(low / scale);
-                    let current = (turn.position * scale).round();
-                    let ticks = if editor::belongs(id) && !fine { lines * (scale / 64.).max(1.) } else { lines };
-                    (turn.residual + ticks).clamp(low - current, scale - current)
+                    // Only follow the last dispatch, never an unsent preview.
+                    // Keep the original LINE scale after it retires tick zero.
+                    let sent = low + (value * f64::from(*steps)).round();
+                    let limit = MAX_WHEEL_LINES * rate;
+                    sum.clamp(
+                        ((sent - limit).max(low) - current).min(0.0),
+                        ((sent + limit).min(scale) - current).max(0.0),
+                    )
                 };
                 turn.residual = distance.fract();
                 if distance.abs() >= 1.0 {
@@ -368,14 +381,32 @@ mod tests {
         // reading, even after it has confirmed the first writable gain.
         assert_eq!(scroll(0.0, 1.0), Some(1));
         assert_eq!(scroll(10.0, -0.75), None);
-        assert_eq!(scroll(10.0, 28.0), Some(29));
-        assert_eq!(scroll(38.0, -50.0), Some(1));
+        assert_eq!(scroll(10.0, 28.0), Some(4));
+        assert_eq!(scroll(13.0, 3.0), Some(7));
+        assert_eq!(scroll(13.0, -50.0), Some(4));
+        assert_eq!(scroll(13.0, -3.0), Some(1));
         assert_eq!(scroll(10.0, -1.0), None);
         assert_eq!(scroll(10.0, 1.0), Some(2));
         // A reversal on an old hit may locally reach tick zero. The
         // mixer's new floor must apply before the next upward notch.
         assert_eq!(scroll(0.0, -2.0), Some(0));
         assert_eq!(scroll(10.0, 1.0), Some(2));
+    }
+
+    #[test]
+    fn short_plugin_wheels_advance_one_setting_per_packet_and_keep_scrolling() {
+        let id = ControlId { strip: "physical-insert/eqp/0".into(), control: Control::PluginParam(1) };
+        let hits = [Hit {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0), id: id.clone(),
+            kind: HitKind::Encoder { value: 0.0, steps: 3, span: 300.0 },
+        }];
+        let mut wheel = Wheel::default();
+        for (lines, step) in [(25.0, 1), (3.0, 2), (f64::MAX, 3), (-50.0, 2)] {
+            let actions = wheel.scroll(&hits, (5., 5.), lines, false, false).unwrap();
+            let Some(Action::Set(knob, value)) = actions.last() else { panic!("{actions:?}") };
+            assert_eq!(knob, &id);
+            assert!((value * 3.0 - f64::from(step)).abs() < 1e-12);
+        }
     }
 
     #[test]
@@ -396,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn output_scroll_limits_the_entire_burst_and_reverses_at_either_stop() {
+    fn output_scroll_limits_each_event_and_the_unsent_target_and_reverses_at_either_stop() {
         let id = ControlId { strip: "panel-test-level".into(), control: Control::MonitorLevel };
         for start in [1.0_f64, 96.0, 190.0] {
             let hits = [Hit {
@@ -408,15 +439,62 @@ mod tests {
             let high = (start + 12.0).min(192.0);
             let low = (start - 12.0).max(0.0);
             assert_eq!(scroll(0.125, false), [Action::GestureBegin(id.clone())]);
+            let reversed = (high - 1.0 - 12.0).max(low);
             for (lines, fine, expected) in [(0.5, true, start + 1.0), (100.0, false, high),
-                                            (-1.0, true, high - 1.0), (-100.0, false, low),
-                                            (1.0, false, low + 4.0)] {
+                                            (-1.0, true, high - 1.0), (-100.0, false, reversed),
+                                            (1.0, false, reversed + 4.0)] {
                 let actions = scroll(lines, fine);
                 let [Action::Set(_, value)] = actions.as_slice() else { panic!("{actions:?}") };
                 assert!((value * 192.0 - expected).abs() < 1e-9);
                 if expected == high { assert!(scroll(20.0, false).is_empty()); }
             }
             assert_eq!(wheel.finish(), Some(Action::GestureEnd(id.clone())));
+        }
+    }
+
+    #[test]
+    fn continuous_wheel_follows_dispatch_without_banking_motion_while_busy() {
+        for (name, control, steps, initial, rate) in [
+            ("level", Control::MonitorLevel, 192, 96, 4),
+            ("hp", Control::MonitorLevel, 192, 96, 4),
+            ("gain1", Control::Preamp("preamp_gain".into()), 55, 24, 1),
+        ] {
+            let id = ControlId { strip: format!("panel-first-{name}").into(), control };
+            for sign in [1, -1] {
+                let mut wheel = Wheel::default();
+                let mut scroll = |sent: i32, lines: f64| {
+                    let hit = Hit {
+                        rect: Rect::new(0.0, 0.0, 10.0, 10.0), id: id.clone(),
+                        kind: HitKind::Encoder { value: f64::from(sent) / f64::from(steps), steps, span: 300.0 },
+                    };
+                    let actions = wheel.scroll(&[hit], (5.0, 5.0), f64::from(sign) * lines, false, false).unwrap();
+                    match actions.as_slice() {
+                        [] | [Action::GestureBegin(_)] => None,
+                        [Action::Set(_, v)] | [Action::GestureBegin(_), Action::Set(_, v)] =>
+                            Some((v * f64::from(steps)).round() as i32),
+                        _ => panic!("{actions:?}"),
+                    }
+                };
+                let mut sent = initial;
+                for _ in 0..3 {
+                    // Two notches together, then an oversized packet. Only
+                    // one more notch fits while this operation is pending.
+                    assert_eq!(scroll(sent, 2.0), Some(sent + sign * rate * 2));
+                    let next = sent + sign * rate * 3;
+                    assert_eq!(scroll(sent, f64::MAX), Some(next));
+                    for _ in 0..30 { assert_eq!(scroll(sent, 1.125), None); }
+                    sent = next;
+                }
+                // After a dispatch only new movement counts. The first
+                // opposite tick cancels an unfinished forward fraction.
+                let pixels = 24 / rate;
+                for _ in 1..pixels { assert_eq!(scroll(sent, 1.0 / PIXELS_PER_LINE), None); }
+                assert_eq!(scroll(sent, 1.0 / PIXELS_PER_LINE), Some(sent + sign));
+                assert_eq!(scroll(sent, 1.0 / PIXELS_PER_LINE), None);
+                assert_eq!(scroll(sent, -1.0 / f64::from(rate)), Some(sent));
+                assert_eq!(wheel.finish_if_due(wheel.deadline().unwrap()), Some(Action::GestureEnd(id.clone())));
+                assert!(!wheel.active());
+            }
         }
     }
 

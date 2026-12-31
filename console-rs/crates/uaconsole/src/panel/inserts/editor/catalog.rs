@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) fn size(count: usize, area: Rect) -> (u32, u32) {
     let width = (area.w - 24.).clamp(1., 924.);
-    let height = (area.h - 84.).clamp(1., 520.);
+    let height = face_height(area).clamp(1., 520.);
     let columns = columns(count, width, 138.);
     let rows = count.div_ceil(columns);
     let width = width.min((columns as f32 * 178.).max(530.));
@@ -35,7 +35,7 @@ pub(super) fn artwork_size(panel: &CatalogPanel, fx: InputEditor, area: Rect) ->
     let w = (area.w - 24.).clamp(0., native_w as f32);
     let (_, readout) = readout(fx, w);
     // Keep the labels full width when the window height limits the artwork.
-    let h = (native_h as f32 * w / native_w as f32).min(area.h - 84. - readout);
+    let h = (native_h as f32 * w / native_w as f32).min(face_height(area) - readout);
     (h >= 48.).then_some((w, h + readout))
 }
 
