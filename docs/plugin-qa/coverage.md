@@ -33,7 +33,7 @@
 | Ampeg SVTVR Classic | `ampeg` | `ampegst` | 10 | [Amps](amps.md) | DAW only. Return unverified |
 | Raw | `raw` | `rawst` | 5 | [Amps](amps.md) | Return unverified |
 | bx_subsynth | `subsynth` | `subsynthst` | 16 | [Amps](amps.md) | Return unverified |
-| AKG BX 20 | `bx20` | `bx20st` | 5 | [Reverb](time-and-filters.md) | Held. Stereo initialization failed. No verified wet audio or tail. |
+| AKG BX 20 | `bx20` | `bx20st` | 5 | [Reverb](time-and-filters.md) | Held. Stereo startup, dry calibration and release passed in isolation. No verified wet audio or tail. |
 | Moog Multimode Filter | `moog` | `moogst` | 16 | [Filters](time-and-filters.md) | Return unverified |
 | Moog Multimode Filter SE | `moogse` | `moogsest` | 15 | [Filters](time-and-filters.md) | Return unverified |
 | Moog Multimode Filter XL | `moogxl` | `moogxlst` | 22 | [Filters](time-and-filters.md) | Preset verification failed in a multi-insert session just after XL-family START. The original error did not identify the failing instance. Return unverified. |

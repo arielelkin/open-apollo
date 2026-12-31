@@ -4,7 +4,7 @@ These are open acceptance cases for the Apollo DSP editions. [Host parameter def
 
 ## AKG BX 20
 
-**Held on the Twin.** No working wet return has been established. The [stereo trial](../../vst3/README.md#stereo-spring-return) failed to confirm routing after START. A solo trial timed out on the first running read. Keep both layouts out of ordinary sessions. The source definitions cover Low Cut, Bass, Treble, Predelay and Decay 1. Input mode, Tank, Direct, native Dry/Wet, Wet Solo, Link, Decay 2, channel volumes and pans, power and the update lamp remain outside this bank. The host blend cannot prove that the return contains only wet signal.
+**Held on the Twin.** No working wet return has been established. After two failures, a [stopped stereo trial](../../driver/twin-service/README.md#bx-20-diagnosis) confirmed cold startup, dry calibration and release on a Twin MkII DUO. Its muted returns do not establish reverb, editing, wet isolation, bypass or decay. Keep both layouts out of ordinary sessions. The source definitions cover Low Cut, Bass, Treble, Predelay and Decay 1. Input mode, Tank, Direct, native Dry/Wet, Wet Solo, Link, Decay 2, channel volumes and pans, power and the update lamp remain outside this bank. The host blend cannot prove that the return contains only wet signal.
 
 Use the [UA BX 20 manual](https://help.uaudio.com/hc/en-us/articles/28320595155988-AKG-BX20-Spring-Reverb-Manual), especially *Load Time*, *Automation Limitations*, *Latency*, *Dry/Wet* and *Decay*.
 

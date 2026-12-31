@@ -14,6 +14,9 @@ _MAGIC = b"OABX20V1"
 _STEREO_MAGIC = b"OABX20S1"
 _HEADER = struct.Struct("<8s32s")
 _LAYOUT = ((4, 4), (2, 1), (33, 1), (33, 1), (33 * 33, 17), (513, 2), (513, 2))
+SENTINELS = (94, 317026, 632929)
+_STAGE_PAGES = 1145
+_SELECTOR = 37
 _INITIAL = (0, 16384, 16384, 0, 16384)
 # Re-read the same ranges as the mapped controller. Low Cut and Predelay
 # have their own immediate confirmations. The sequence at row 33 offset 1
@@ -39,7 +42,7 @@ class _Table:
             raise ValueError("wrong BX 20 startup family")
         self._banks = banks
         self.values = _INITIAL
-        self._sequence = 26 if stereo else 23
+        self._sequence = _SELECTOR + 3 if stereo else 23
         self._phase = 0
         self._retired = False
         self._pending = None
@@ -127,6 +130,54 @@ class _Table:
             self._sequence += 3
 
 
+def _cold_checks(pages):
+    """Derive the small read set from ordered writes. The digest covers all words."""
+    markers = []
+    memory = {}
+    uploads = {24: [], 25: [], 29: []}
+    for action, page in pages:
+        if action != "write" or not 0 < len(page) <= 1016:
+            raise ValueError("unexpected BX 20 page")
+        pos = 0
+        while pos < len(page):
+            length = page[pos] & 0xffff
+            if (page[pos] >> 16 != 0x14 or length not in (4, 20, 515)
+                    or pos + length > len(page) or page[pos + 2]):
+                raise ValueError("invalid BX 20 write")
+            row, offset = divmod(page[pos + 1], 1 << 24)
+            if (row, offset) < (6, 5) or row > 33:
+                raise ValueError("BX 20 write targets a route")
+            if length == 515:
+                if (row != 33 or not markers or markers[-1][0] != 1
+                        or markers[-1][1] not in uploads):
+                    raise ValueError("invalid BX 20 tank upload")
+                uploads[markers[-1][1]].append(offset)
+                if offset in SENTINELS:
+                    memory[33, offset] = page[pos + 3]
+            else:
+                for i, value in enumerate(page[pos + 3:pos + length], offset):
+                    if row == 33 and i in (1, 633954):
+                        markers.append((i, value))
+                    if row in (6, 33):
+                        memory[row, i] = value
+            pos += length
+    expected = [(i, n) for n in range(22, _SELECTOR) for i in (1, 633954)
+                if (i, n) != (633954, 24)]
+    # The first 88 slots have one upload. The remaining 528 each receive
+    # two different uploads, in the same address order under 25 and 29.
+    slots = [94 + 1029 * n for n in range(616)]
+    if (markers != expected or uploads[24] != slots[:88]
+            or uploads[25] != uploads[29] or sorted(uploads[25]) != slots[88:]
+            or any(memory.get((33, i), 0) in (0, 0xffcccccc) for i in SENTINELS)):
+        raise ValueError("incomplete BX 20 cold startup")
+    try:
+        controls = [["read", r, o, list(values)] for r, o, values in _observe(memory, _SPANS)]
+    except KeyError as error:
+        raise ValueError("missing BX 20 control word") from error
+    sentinels = [["read", 33, i, [memory[33, i]]] for i in SENTINELS]
+    return controls, sentinels
+
+
 def stereo_pair(startup):
     """Require the mapped Stereo setter and its full post-START confirmation."""
     action, recipe = startup[0]
@@ -135,14 +186,25 @@ def stereo_pair(startup):
             or recipe["stage"] is not True or recipe["chain"] is not True
             or pair not in ((24, 25), (26, 27))):
         raise ValueError("unexpected BX 20 stereo route")
-    marker = 23
+    split = 1 + _STAGE_PAGES
+    controls, sentinels = _cold_checks(startup[1:split])
+    head = [["read", 0, 0, [0x40000000, 2, 2]], ["read", 0, 4, [0x22, 2]]]
+    strip = [["read", 1, 1, [2, 2]], ["read", 1, 5, [2048]],
+             ["read", 1, 8, [0]], ["read", 1, 16, [26]]]
+    taps = [["read", 0, 1, [2, 2]], ["read", 6, 1, [2, 2]], ["read", 6, 4, [4]],
+            ["read", 0, 9, [2181]], ["read", 1, 4, [0]]]
+    carrier = ["read", 0, 7, [2110]]
+    staged = [*head, *strip, *controls, *taps, *sentinels, carrier]
+    running = [*head, *taps, carrier, *controls]
+    if startup[split:-4] != [*staged, ["start"], *running]:
+        raise ValueError("unconfirmed BX 20 cold startup or routing")
+    marker = _SELECTOR
     identity = [0x3f800000, 0, 0, 0x3f800000]
     values = [marker, marker, *identity, marker, marker]
     offsets = (1, 9, 10, 11, 12, 13, 26, 633954)
     edit = [w for offset, value in zip(offsets, values) for w in _encode(33, offset, (value,))]
-    if ([call[0] for call in startup if call[0] != "read"] != ["create", "start", "write"]
-            or startup[-4:] != [["write", edit], ["read", 33, 9, [marker, *identity]],
-                                ["read", 33, 26, [marker]], ["read", 33, 633954, [marker]]]):
+    if startup[-4:] != [["write", edit], ["read", 33, 9, [marker, *identity]],
+                        ["read", 33, 26, [marker]], ["read", 33, 633954, [marker]]]:
         raise ValueError("unconfirmed BX 20 stereo input")
     return pair
 

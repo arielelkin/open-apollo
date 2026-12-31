@@ -137,6 +137,9 @@ MODULE_INFO(mkii_live_insert, "1");
 MODULE_INFO(mkii_live_lanes, "2");
 MODULE_INFO(mkii_live_four, "1");
 MODULE_INFO(mkii_bx20st, "1");
+#ifdef UA_BX20_DIAGNOSTIC
+MODULE_INFO(mkii_bx20_cold, "1");
+#endif
 MODULE_INFO(mkii_eqpst, "1");
 MODULE_INFO(mkii_grayst, "1");
 MODULE_INFO(mkii_silverst, "1");

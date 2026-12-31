@@ -589,6 +589,13 @@ the second pair's mapper, then checks every edit against both startups.
 Class 11 (`bx20st`) and mono class 9 (`bx20`) require different data.
 Both require a fresh board grant for render ID 2181 on each CREATE.
 
+Rebuild the map from the installed DLL if it predates the cold capture.
+The stereo profile stages 1,145 ordered write pages and 22 reads before
+START. Preserve all 1,144 full tank blocks, including overlapping stores.
+A final memory image cannot reconstruct their order. The three sampled
+tank words do not verify every cell. Keep the runtime and generated
+page digests private.
+
 This rehearsal uses sparse memory. It cannot establish real return
 routing, DSP capacity or acoustic behavior. Before audio admission,
 isolate both channels and confirm Wet Solo off and Dry/Wet zero.

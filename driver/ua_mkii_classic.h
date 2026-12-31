@@ -2,6 +2,12 @@
 /* Included by ua_plugin_instance.c. Developer validation only, native
  * 48 kHz inserts. Virtual class codes are in vst3/classics.json.
  * A family authorization never selects a particular implementation. */
+#ifdef UA_BX20_DIAGNOSTIC
+#include "ua_mkii_bx20.h"
+#else
+#define UA_BX20_MATRIX 23u
+#endif
+
 const struct ua_mkii_classic *ua_mkii_classic_lookup(u32 code, u32 id)
 {
 	static const struct ua_mkii_classic profiles[] = {
@@ -345,7 +351,7 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 	static const struct ua_mkii_classic paired[] = {
 		{ .id = 2248, .first_sequence = 1, .stereo = true,
 		  .pin = "43924f243c609eac3060a3ede2c22ec6ba29c821ef43dc830a127656876a15ee" },
-		{ .id = 2181, .first_sequence = 23, .stereo = true,
+		{ .id = 2181, .first_sequence = UA_BX20_MATRIX, .stereo = true,
 		  .pin = "38bf012ad638dd4eebe9e7926ef607ccbccde08dfb68523d765011a9efea48e6" },
 		{ .id = 2067, .first_sequence = 14, .stereo = true,
 		  .pin = "c2f73802ab8bdc08aa7eace748122002f6fd344fcb1c600797a7503ccf84c620" },
@@ -1043,11 +1049,13 @@ static bool ua_classic_spring(const u32 *cmd, unsigned int nw, bool live, u32 ne
 
 	/* Stereo starts with a single identity-matrix setter. The same
 	 * four dry/wet transitions then run one sequence step later. */
-	if (stereo && next == 23)
+	if (stereo && next == UA_BX20_MATRIX)
 		return live && BATCH(matrix, ONE) && cmd[11] == ONE && !cmd[15] &&
 		       !cmd[19] && cmd[23] == ONE;
-	if (next < (stereo ? 38 : 35)) {
-		u32 phase = next - (stereo ? 3 : 0);
+	if (stereo && next < UA_BX20_MATRIX + 3)
+		return false;
+	if (next < (stereo ? UA_BX20_MATRIX + 15 : 35)) {
+		u32 phase = stereo ? next - (UA_BX20_MATRIX + 3) + 23 : next;
 		u32 dry = phase == 26 ? ONE : phase == 32 ? 0 : 0x3f6c0535;
 		u32 wet = phase == 26 ? 0 : phase == 32 ? ONE : 0x3ec64bf8;
 

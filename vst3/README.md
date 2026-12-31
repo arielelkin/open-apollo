@@ -104,14 +104,14 @@ reserved until stopped retirement.
 
 ### Stereo spring return
 
-**Hardware validation blocked.** The first Twin MkII DUO trial could
-not verify [stereo START](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session).
-The command queue advanced through all nine entries. The resulting
-routes and audio state are unknown. With the spring alone, the first
-running read after START timed out. The Console installer and desktop
-worker exclude mono and stereo BX 20 and 1176LN Rev E, even with old
-service markers. A saved fixed preference for an excluded title stays
-unavailable. The following spring workflow is for offline rehearsal only.
+**Hardware startup passed once in isolation.** The [third Twin MkII DUO
+trial](../driver/twin-service/README.md#bx-20-diagnosis) confirmed a
+stopped stereo load, equal dry pilot delay on both channels and clean
+release after restoring cold tank initialization. Wet audio remains
+unverified. The ordinary Console installer and desktop worker still
+exclude both BX 20 layouts and 1176LN Rev E. A fixed preference for an
+excluded title stays unavailable. The spring workflow below is for
+offline rehearsal only.
 
 The [paired service profile](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session)
 adds a distinct stereo BX 20 VST3 with one set of parameters. Use the

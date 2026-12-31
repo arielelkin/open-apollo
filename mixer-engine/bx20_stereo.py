@@ -15,11 +15,11 @@ CODE = 11
 PAIRS = ((24, 25), (26, 27))
 PROFILES = (
     Profile(CODE, 2181,
-            "e83e2aaf3b14cd6adc4dc4d4774ad700710803aa00a74aae9baad5a2a43b18e7",
-            "8f52e719bdfe03142c9dd0998f4bf57c8357fd6fb2a6895c522eee9e012c9b4d"),
+            "572d096be1e42004e14ae9bb92fbc69359fd9331089c858bfee034352d8672b9",
+            "5372d4f100c8cecd1b819110c48fdab334d362df6e5d50856d94eb3d36ff5422"),
     Profile(CODE, 2181,
-            "1c1d60511b509acd15910e39a8619f0106f0a9dbe949d65ddb32338e8c18f88e",
-            "587bd435ea908dae458d61bc9d7143dfb68211b46a93e2f17d3bc1cef1f2d2e2"),
+            "b5565eba3f7066224ee5f88d7ca3ab7f12e5656566611a8e69bae0122f369685",
+            "38f6fb460c092cda1fbc7f4c26c4df098473b946dc3d5728f33f7e9b8e7b487a"),
 )
 
 

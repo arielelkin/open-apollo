@@ -561,7 +561,12 @@ class Install(Offline):
         with self.assertRaisesRegex(RuntimeError, "four-lane inserts require"):
             install.write_tree(21, self.firmware, live_lanes=4, **opts)
         self.info["mkii_bx20st"] = "1"
-        if key != "bx20st":
+        if key == "bx20st":
+            self.info["mkii_bx20_cold"] = ""
+            with self.assertRaisesRegex(RuntimeError, "cold tank driver"):
+                install.write_tree(21, self.firmware, live_lanes=4, **opts)
+            self.info["mkii_bx20_cold"] = "1"
+        else:
             self.info["mkii_" + key] = ""
             with self.assertRaisesRegex(RuntimeError, f"mkii_{key}=1"):
                 install.write_tree(21, self.firmware, live_lanes=4, **opts)

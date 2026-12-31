@@ -381,6 +381,46 @@ def test_live_preset_mismatch_names_pair_and_first_offset_without_values(rig, mo
     rig.port.service.assert_not_called()
 
 
+def test_large_startup_is_scoped_to_the_pinned_stereo_spring(tmp_path):
+    path = tmp_path / "startup.json"
+    with path.open("wb") as fd:
+        fd.truncate(6_518_081)
+    for key in ("1176", "ampegst"):
+        with pytest.raises(ValueError, match="regular insert file"):
+            d.load_bundle(tmp_path, key=key)
+    # Large enough to enter the BX validator, but not a trusted transcript.
+    with pytest.raises(ValueError, match="BX 20 stereo startup digest mismatch"):
+        d.load_bundle(tmp_path, key="bx20st", pair=0)
+    with path.open("ab") as fd:
+        fd.write(b"0")
+    with pytest.raises(ValueError, match="regular insert file"):
+        d.load_bundle(tmp_path, key="bx20st", pair=0)
+
+
+def test_lost_cold_page_stops_without_start_or_retry(rig, monkeypatch):
+    profile = Mock(PROFILES=d.paired_profile("bx20st").PROFILES)
+    recipe = dict(resources=["00"*32]*5, input_pair=[24, 25], commands=[], private_rows=[])
+    profile.startup.return_value = [["create", recipe], ["write", [1]], ["write", [2]], ["start"]]
+    monkeypatch.setattr(d, "paired_profile", lambda key: profile)
+    host = d.Host(42, d.Bundle(b"", b"", b"", {}, "bx20st"), streaming=True,
+                  capacity=4, lane=0, peers=lambda: (0, 0))
+    rig.words[host.render_id - d.plugin_license.BOARD_BASE] = 0x81000000
+
+    def create(**kwargs):
+        rig.instances, rig.ops = 1, 12
+        return NativeInstance(7, 1, 2)
+
+    rig.driver.create.side_effect = create
+    rig.driver.service.side_effect = TimeoutError("staged page")
+    with pytest.raises(TimeoutError, match="staged page"):
+        host.start()
+    with pytest.raises(RuntimeError):
+        host.start()
+    rig.driver.service.assert_called_once()
+    rig.driver.start.assert_not_called()
+    assert not host.inserts and not host.bound
+
+
 def test_refuse_changed_data(rig, tmp_path):
     (tmp_path / "legacy1176.bin").write_bytes(b"X")
     with pytest.raises(ValueError):

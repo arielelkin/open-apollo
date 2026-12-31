@@ -153,6 +153,8 @@ def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_
     if live_lanes == 4 or paired:
         need(live_lanes == 4 and info("mkii_bx20st") == "1",
              "four-lane inserts require a driver with mkii_bx20st=1")
+    if "bx20st" in paired:
+        need(info("mkii_bx20_cold") == "1", "BX 20 requires the cold tank driver")
     if live_inputs:
         need(live_direct and live_lanes == 4 and "mkii_live_inputs" in names
              and info("mkii_live_inputs") == "1" and info("mkii_input_controls") == "1"

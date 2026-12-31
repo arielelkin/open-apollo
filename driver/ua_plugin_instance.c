@@ -70,6 +70,9 @@ struct ua_plugin_inst {
 	u8 mkii_source; /* 1 MIC, 2 LINE, otherwise a non-input instance */
 	u8 mkii_widths; /* post-START directory and effect widths */
 	u8 mkii_ampeg_pages; /* acknowledged pre-START SERVICE pages on this handle */
+#ifdef UA_BX20_DIAGNOSTIC
+	u16 mkii_bx_step; /* completed staged writes and verified reads, owned by this handle */
+#endif
 	u8 mkii_bx_ack; /* BX 20 matrix and per-mix confirmations */
 	u32 mkii_tap_words[2]; /* immutable full words from the staged command list */
 	u32 scratch_base[UA_POOLS];	/* baseline shared by this DSP's claims */
@@ -144,6 +147,11 @@ static unsigned int ua_mkii_route_mask(const struct ua_plugin_inst *in)
 
 static bool ua_mkii_route_confirmed(const struct ua_plugin_inst *in)
 {
+#ifdef UA_BX20_DIAGNOSTIC
+	if (in->render_id == 2181 && in->mkii_profile && in->mkii_profile->stereo &&
+	    in->mkii_bx_step != ARRAY_SIZE(ua_bx20_pins))
+		return false;
+#endif
 	return in->mkii_taps == ua_mkii_route_mask(in) &&
 	       (in->render_id != 2248 || in->mkii_ampeg_pages == UA_AMPEG_PAGES);
 }
@@ -1330,6 +1338,12 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 
 		mutex_lock(&ua->lock);
 		ret = ua_mkii_insert_available(h) ? 0 : -EBUSY;
+#ifdef UA_BX20_DIAGNOSTIC
+		/* Keep the diagnostic on an isolated Virtual 1/2 pair. */
+		if (profile && profile->id == 2181 &&
+		    (h->n_instances || req->reserved[0] != 0x00190018))
+			ret = -EBUSY;
+#endif
 		/* EADDRINUSE is the explicit pre-query input conflict receipt.
 		 * No board command, upload, or route change took place. */
 		if (!ret && profile && profile->input &&
@@ -1338,6 +1352,10 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 		list_for_each_entry(other, &h->instances, node) {
 			if (other->owner != uf || ua_inst_inputs_overlap(other->synch, req->reserved[0]))
 				ret = -EBUSY;
+#ifdef UA_BX20_DIAGNOSTIC
+			if (other->render_id == 2181)
+				ret = -EBUSY;
+#endif
 			units += ua_mkii_units(other);
 		}
 		if (!ret && units > h->mkii_virtual)
@@ -1838,11 +1856,11 @@ static bool ua_mkii_pair_ready(const struct ua_plugin_inst *in)
 		return false;
 	if (in->render_id != 2181)
 		return ua_mkii_stereo_delay(in->render_id) >= 0;
-	if (in->mkii_sequence == 23)
+	if (in->mkii_sequence == UA_BX20_MATRIX)
 		return true;
-	if (in->mkii_sequence == 26)
+	if (in->mkii_sequence == UA_BX20_MATRIX + 3)
 		return in->mkii_bx_ack == 7; /* matrix plus both trailing markers */
-	return in->mkii_sequence > 38 || in->mkii_bx_ack == 15;
+	return in->mkii_sequence > UA_BX20_MATRIX + 15 || in->mkii_bx_ack == 15;
 }
 
 static bool ua_mkii_pair_observe(struct ua_plugin_inst *in, u32 row, u32 word,
@@ -1861,24 +1879,26 @@ static bool ua_mkii_pair_observe(struct ua_plugin_inst *in, u32 row, u32 word,
 	}
 	if (!row && !word && nr == 3)
 		return values[0] == 0x40000000 && values[1] == 2 && values[2] == 2;
-	if (in->render_id != 2181 || !in->started || row != 33 || seq < 23 || seq > 35)
+	if (in->render_id != 2181 || !in->started || row != 33 ||
+	    seq < UA_BX20_MATRIX || seq > UA_BX20_MATRIX + 12)
 		return true;
 	if (nr == 1 && (word == 26 || word == 633954)) {
 		if (*values != seq)
 			return false;
 		in->mkii_bx_ack |= word == 26 ? 2 : 4;
-	} else if (seq == 23 && word == 9 && nr == 5) {
+	} else if (seq == UA_BX20_MATRIX && word == 9 && nr == 5) {
 		if (values[0] != seq || values[1] != 0x3f800000 || values[2] ||
 		    values[3] || values[4] != 0x3f800000)
 			return false;
 		in->mkii_bx_ack |= 1;
-	} else if (seq > 23 && word == 9 && nr == 1) {
+	} else if (seq > UA_BX20_MATRIX && word == 9 && nr == 1) {
 		if (*values != seq)
 			return false;
 		in->mkii_bx_ack |= 1;
-	} else if (seq > 23 && word == 18 && nr == 4) {
-		u32 dry = seq == 29 ? 0x3f800000 : seq == 35 ? 0 : 0x3f6c0535;
-		u32 wet = seq == 29 ? 0 : seq == 35 ? 0x3f800000 : 0x3ec64bf8;
+	} else if (seq > UA_BX20_MATRIX && word == 18 && nr == 4) {
+		u32 phase = seq - UA_BX20_MATRIX;
+		u32 dry = phase == 6 ? 0x3f800000 : phase == 12 ? 0 : 0x3f6c0535;
+		u32 wet = phase == 6 ? 0 : phase == 12 ? 0x3f800000 : 0x3ec64bf8;
 
 		if (values[0] != dry || values[1] != wet || values[2] != dry || values[3] != wet)
 			return false;
@@ -1989,6 +2009,9 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 	const struct ua_mkii_classic *classic;
 	u32 advance = 0, bit = 0, expected = 0, *sequence = NULL;
 	bool raw_output = false, initializing = false;
+#ifdef UA_BX20_DIAGNOSTIC
+	u16 *bx_step = NULL;
+#endif
 	bool resync = false, live, pultec, running;
 	u32 stops = 0, clock_changes = 0;
 	unsigned int dsp = 0;
@@ -2037,8 +2060,22 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		ret = -EPERM;
 		goto unlock;
 	}
-	/* A single pinned Virtual CREATE needs two additional pages.
-	 * Reads cannot confirm the handle until both have completed. */
+#ifdef UA_BX20_DIAGNOSTIC
+	/* No early read, combined request, or repeat after the final check. */
+	if (h->mkii_live_insert && in->render_id == 2181 && !in->started) {
+		bx_step = &in->mkii_bx_step;
+		initializing = *bx_step < UA_BX20_PAGES;
+		if (!classic->stereo || classic->input || h->mkii_virtual != 4 ||
+		    in->synch != 0x00190018 || h->n_instances != 1 || in->mkii_chain.count ||
+		    in->mkii_tap_words[0] || in->mkii_tap_words[1] != 4 ||
+		    (initializing ? (!nw || nr || in->mkii_taps) :
+				    (nw || !ua_bx20_stage_read(*bx_step, row, word, nr)))) {
+			ret = -EPERM;
+			goto unlock;
+		}
+	} else
+#endif
+	/* Both Ampeg pages must complete before the first read. */
 	if (h->mkii_live_insert && in->render_id == 2248 && !in->started &&
 	    in->mkii_ampeg_pages < UA_AMPEG_PAGES) {
 		if (!nw || nr || h->mkii_virtual != 4 || classic->input ||
@@ -2093,7 +2130,15 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		if (ret < 0)
 			goto unlock;
 		if (initializing) {
-			if (!ua_ampeg_initialize(in->mkii_ampeg_pages, cmd, nw, classic->stereo)) {
+			bool valid;
+
+#ifdef UA_BX20_DIAGNOSTIC
+			if (bx_step)
+				valid = ua_bx20_initialize(*bx_step, cmd, nw);
+			else
+#endif
+				valid = ua_ampeg_initialize(in->mkii_ampeg_pages, cmd, nw, classic->stereo);
+			if (!valid) {
 				ret = -EPERM;
 				goto unlock;
 			}
@@ -2104,7 +2149,8 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			 * through setup. The driver cannot verify PCM silence. */
 			bool stereo = classic && classic->stereo;
 			bool initial_mix = h->mkii_live_insert && in->render_id == 2181 &&
-					   (stereo ? (in->mkii_sequence == 26 || in->mkii_sequence == 29) :
+					   (stereo ? (in->mkii_sequence == UA_BX20_MATRIX + 3 ||
+						      in->mkii_sequence == UA_BX20_MATRIX + 6) :
 						     in->mkii_sequence < 29);
 
 			/* Raw's 24-word dual gain edit has a separate sequence.
@@ -2217,9 +2263,10 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 		}
 	}
 	if (!ret && initializing) {
-		in->mkii_ampeg_pages++;
+		if (in->render_id == 2248)
+			in->mkii_ampeg_pages++;
 	} else if (!ret && (classic || pultec || in->mkii_source) && nw) {
-		if (classic && classic->stereo && classic->id == 2181 && in->mkii_sequence < 38)
+		if (classic && classic->stereo && classic->id == 2181 && in->mkii_sequence < UA_BX20_MATRIX + 15)
 			in->mkii_bx_ack = 0;
 		if (sequence)
 			*sequence += advance;
@@ -2289,6 +2336,19 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			}
 		}
 	}
+#ifdef UA_BX20_DIAGNOSTIC
+	/* Commit only after retirement, the live generation checks and all
+	 * existing reply checks. One receipt belongs to exactly one handle. */
+	if (!ret && bx_step) {
+		if (nr && !ua_bx20_matches(*bx_step, values, nr))
+			ret = -EPROTO;
+		else
+			(*bx_step)++;
+	}
+	if (ret && bx_step && nw && x->state >= UA_XACT_PUBLISHED)
+		dev_warn(&ua->pdev->dev, "plug-in host: BX 20 staged page %u unconfirmed, err=%d\n",
+			 *bx_step, ret);
+#endif
 	if (ret && x->mkii_service_read)
 		ua_mkii_report_activation(ua, in, x, ret, running, row, word, nr);
 	/* A pre-publication STOP leaves both rings untouched. */
@@ -2914,6 +2974,10 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 			if (profile && !ua_classic_recipe(profile, &req, sha, rows, cmd))
 				goto out;
 		}
+#ifdef UA_BX20_DIAGNOSTIC
+		if (req.render_id == 2181 && (!profile || !profile->stereo || !ua_bx20_manifest()))
+			goto out;
+#endif
 		if (!chain.count && !ua_mkii_insert_recipe(rows, req.n_private, cmd, nw, ua->host, profile, taps))
 			goto out;
 	}

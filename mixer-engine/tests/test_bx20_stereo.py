@@ -19,13 +19,39 @@ from tools.build_1176 import Transcript
 
 def sample(pair):
     recipe = dict(render_id=2181, input_pair=list(pair), chain=True, stage=True, dsp=1)
-    calls = [["create", recipe], ["start"]]
-    calls.extend(["read", r, o, [0] * n] for r, o, n in table._SPANS)
+    page = []
+    controls = []
+    for row, offset, count in table._SPANS:
+        values = [0] * count
+        if offset == 633954:
+            values = [36]
+        else:
+            for i, value in enumerate(values, offset):
+                page.extend(table._encode(row, i, (value,)))
+        controls.append(["read", row, offset, values])
+    calls = [["create", recipe], ["write", page]]
+    for n in range(22, 37):
+        calls[-1][1].extend(table._encode(33, 1, (n,)))
+        if n in (24, 25, 29):
+            for slot in (range(88) if n == 24 else range(88, 616)):
+                payload = (n + slot,) * 512
+                calls.append(["write", list(table._encode(33, 94 + 1029 * slot, payload))])
+        if n != 24:
+            calls[-1][1].extend(table._encode(33, 633954, (n,)))
+    head = [["read", 0, 0, [0x40000000, 2, 2]], ["read", 0, 4, [34, 2]]]
+    strip = [["read", 1, 1, [2, 2]], ["read", 1, 5, [2048]],
+             ["read", 1, 8, [0]], ["read", 1, 16, [26]]]
+    taps = [["read", 0, 1, [2, 2]], ["read", 6, 1, [2, 2]], ["read", 6, 4, [4]],
+            ["read", 0, 9, [2181]], ["read", 1, 4, [0]]]
+    carrier = ["read", 0, 7, [2110]]
+    sentinels = [["read", 33, i, [v]] for i, v in zip((94, 317026, 632929), (24, 337, 644))]
+    calls.extend([*head, *strip, *controls, *taps, *sentinels, carrier, ["start"],
+                  *head, *taps, carrier, *controls])
     one = 0x3f800000
-    matrix = [(1, 23), (9, 23), (10, one), (11, 0), (12, 0), (13, one), (26, 23), (633954, 23)]
+    matrix = [(1, 37), (9, 37), (10, one), (11, 0), (12, 0), (13, one), (26, 37), (633954, 37)]
     words = [w for offset, value in matrix for w in (0x00140004, 0x21000000 | offset, 0, value)]
-    calls.extend([["write", words], ["read", 33, 9, [23, one, 0, 0, one]],
-                  ["read", 33, 26, [23]], ["read", 33, 633954, [23]]])
+    calls.extend([["write", words], ["read", 33, 9, [37, one, 0, 0, one]],
+                  ["read", 33, 26, [37]], ["read", 33, 633954, [37]]])
     raw = table._HEADER.pack(table._STEREO_MAGIC, table._startup_hash(calls))
     raw += bytes(4 * sum(n * width for n, width in table._LAYOUT))
     return calls, raw
@@ -40,7 +66,7 @@ def test_stereo_requires_complete_matrix_before_dry(pair):
     with pytest.raises(ValueError):
         table.load_table(raw, sha, key="bx20", startup=calls)
     for index in (-4, -3, -2, -1):
-        changed = copy.deepcopy(calls)
+        changed = calls[:-4] + copy.deepcopy(calls[-4:])
         changed[index][-1][-1] ^= 1
         with pytest.raises(ValueError, match="stereo input"):
             table.stereo_pair(changed)
@@ -50,8 +76,70 @@ def test_stereo_requires_complete_matrix_before_dry(pair):
         for edit in t.calibration(wet=wet):
             seq.append(edit.words[3])
             t.commit(edit, edit.after)
-    assert seq == [26, 29, 32, 35]
-    assert t.plan((0, 0, 16384, 0, 16384)).words[-1] == 38
+    assert seq == [40, 43, 46, 49]
+    assert t.plan((0, 0, 16384, 0, 16384)).words[-1] == 52
+
+
+def test_only_ordered_cold_uploads_and_exact_checks():
+    calls, _ = sample(stereo.PAIRS[0])
+    start = calls.index(["start"])
+    assert start == 1168
+    for i, replacement in (
+        (1, ["write", [*calls[1][1], *table._encode(33, 633954, (24,))]]),
+        (2, ["write", [*calls[2][1], *calls[2][1]]]),
+        (2, ["write", list(table._encode(6, 4, (4,)))]),
+        (2, ["write", list(table._encode(33, 94, (0,)))]),
+        (2, ["start"]),
+        (start - 3, ["read", 33, 317026, [333]]),  # stale value from the first upload
+        (start - 1, ["read", 0, 7, [0]]),
+        (start + 1, ["read", 0, 0, [0x40000000, 1, 1]]),
+        (start + 15, ["read", 33, 633954, [22]]),
+    ):
+        with pytest.raises(ValueError):
+            table.stereo_pair([*calls[:i], replacement, *calls[i + 1:]])
+
+
+def test_paging_preserves_overlapping_payloads_and_single_marker():
+    first = (27 << 24) + 1
+    last = (27 << 24) + 633954
+    events = [["write", 87, [0]], ["write", first - 1, [22]], ["write", first, [22]],
+              ["write", last, [22]], ["begin", first, last, 23], ["end", last, 23],
+              ["write", first, [24]], ["write", first + 93, [0] * 512],
+              ["begin", first, last, 25], ["write", first + 93, [1] * 512],
+              ["end", last, 25]]
+    for i in (2, 3):
+        with pytest.raises(ValueError, match="marker 22"):
+            build._pages(events[:i] + events[i + 1:])
+    pages = build._pages(events)
+    assert pages == (
+        (*table._encode(6, 87, (0,)), *table._encode(33, 0, (22,)),
+         *table._encode(33, 1, (22,)), *table._encode(33, 633954, (22,)),
+         *table._encode(33, 1, (23,)), *table._encode(33, 633954, (23,)),
+         *table._encode(33, 1, (24,)), *table._encode(33, 94, (0,) * 512),
+         *table._encode(33, 1, (25,))),
+        (*table._encode(33, 94, (1,) * 512), *table._encode(33, 633954, (25,))),
+    )
+
+
+def test_only_inactive_writable_effect_memory_can_stage():
+    rows = [(1, 64, 0xffffffff, 0)] * 34
+    rows[7] = (1, 64, (6 << 24) + 8, 2)
+    driver = Transcript()
+    instance = driver.create(commands=[], private_rows=rows, resources=[], stage=True,
+                             render_id=2181, input_pair=stereo.PAIRS[0], chain=True)
+    for row, offset in ((6, 4), (6, 8), (6, 64), (7, 0), (34, 0)):
+        with pytest.raises(ValueError):
+            build.stage(driver, instance, table._encode(row, offset, (9,)))
+    assert not driver.memory
+    page = table._encode(6, 5, (9,))
+    build.stage(driver, instance, page)
+    assert driver.memory == {(6, 5): 9}
+    driver.service(instance, read=(6, 5, 1))
+    with pytest.raises(ValueError):
+        build.stage(driver, instance, page)
+    driver.start(instance)
+    with pytest.raises(ValueError):
+        build.stage(driver, instance, page)
 
 
 @pytest.mark.parametrize("pair", [(24, 32), (25, 26), (25, 24), (24, 24), (24, 27)])
@@ -85,10 +173,10 @@ def test_pinned_startup_and_bank_integrity(monkeypatch):
     assert stereo.startup(0, data) == calls
     stereo.load_table(0, calls, raw)
     # The route and matrix are untouched. Only the digest can detect this.
-    calls[2][3][0] ^= 1
+    calls[2][1][5] ^= 1
     with pytest.raises(ValueError, match="startup digest mismatch"):
         stereo.startup(0, json.dumps(calls).encode())
-    calls[2][3][0] ^= 1
+    calls[2][1][5] ^= 1
     with pytest.raises(ValueError, match="unexpected BX 20 table"):
         stereo.load_table(0, calls, raw[:-1] + bytes([raw[-1] ^ 1]))
 
@@ -136,6 +224,10 @@ def test_private_rehearsal(pair):
 
     recipe = calls[0][1]
     assert kernel_pin(recipe) == "38bf012ad638dd4eebe9e7926ef607ccbccde08dfb68523d765011a9efea48e6"
+    staged = calls[1:calls.index(["start"])]
+    pins = [hashlib.sha256(struct.pack(f"<{len(c[-1])}I", *c[-1])).digest() for c in staged]
+    assert hashlib.sha256(b"".join(pins)).hexdigest() == (
+        "3e133d36270fb7bf750a3e91bf1905520a4dd6b68358a19b332eb6306c71ae01")
     assert write_count(recipe["commands"]) == 17
     assert len(recipe["private_rows"]) == 76 and len(recipe["resources"]) == 12
     driver = Transcript()
@@ -152,8 +244,11 @@ def test_private_rehearsal(pair):
             check([args])
         else:
             assert action == "write"
-            driver.service(instance, writes=args[0])
-    assert len(driver.calls) == 40
+            if driver.live:
+                driver.service(instance, writes=args[0])
+            else:
+                build.stage(driver, instance, args[0])
+    assert len(driver.calls) == 1188
     controls = VirtualControls(driver.service, instance, t)
     one = 0x3f800000
     controls.calibration(wet=False, deadline=None)
@@ -161,9 +256,9 @@ def test_private_rehearsal(pair):
     controls.verify()
     controls.calibration(wet=True, deadline=None)
     # CREATE and START are the only non-SERVICE events in the transcript.
-    assert len(driver.calls) - 2 == 93
+    assert len(driver.calls) - 2 == 1241
     writes = sum(write_count(call[1]) for call in driver.calls if call[0] == "write")
-    assert write_count(recipe["commands"]) + writes == 57
+    assert write_count(recipe["commands"]) + writes == 6244
     for row in (0, 1, 6):
         check([(row, 1, (2, 2))])
     check([(1, 4, (0, 2048)), (1, 8, (0,)), (1, 16, (26,)), (6, 4, (4,))])
@@ -225,7 +320,10 @@ def test_paired_host_live_authorization_and_accounting(pair, monos, monkeypatch)
     grants[2181 - d.plugin_license.BOARD_BASE] = 0x81000000
 
     def service(instance, **kwargs):
-        if not memory.live:
+        if not memory.live and "writes" in kwargs:
+            build.stage(memory, instance, kwargs["writes"])
+            return ()
+        if not memory.live and kwargs["read"] == (0, 7, 1):
             caps[1] = 268
         return memory.service(instance, **kwargs)
 
@@ -241,7 +339,7 @@ def test_paired_host_live_authorization_and_accounting(pair, monos, monkeypatch)
     with owner, client:
         host.live(owner)
         assert tuple(memory.memory[33, i] for i in range(18, 22)) == (0, 0x3f800000) * 2
-        assert (host.uploads, host.fills, host.tx, host.writes) == (7, 76, 104, 57)
+        assert (host.uploads, host.fills, host.tx, host.writes) == (7, 76, 1252, 6244)
         client.send(struct.pack("=9I", 11, 1, 1, 2, 1, 16384, 16384, 0, 16384))
         assert host.service() == ((1, 1, 2), 0, True, None)
         assert struct.unpack("=5I", client.recv(21))[:4] == (1, 1, 2, 1)

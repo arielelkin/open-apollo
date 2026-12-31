@@ -160,22 +160,25 @@ def input_files(key, data):
 def load_bundle(directory, *, key="1176", pair=None):
     """Read the fixed files from the service's already trusted directory."""
     directory = Path(directory)
-    if key in PAIRED_MODULES:
-        pins = paired_profile(key).files(pair, _regular(directory / "startup.json"))
-    elif pair is not None:
+    if pair is not None and key not in PAIRED_MODULES:
         raise ValueError("unexpected mono pair")
+    # Only the BX 20 stereo transcript contains the full cold tank transfer.
+    # Retain this buffer so the catalog check and the bundle use the same bytes.
+    startup = _regular(directory / "startup.json", limit=6_518_081 if key == "bx20st" else 2_000_000)
+    if key in PAIRED_MODULES:
+        pins = paired_profile(key).files(pair, startup)
     elif key in INPUT_CODES:
-        pins = input_files(key, _regular(directory / "startup.json"))
+        pins = input_files(key, startup)
     elif key == "1176":
         pins = FILES
     else:
         import desktop_classics
-        pins = desktop_classics.files(key, _regular(directory / "startup.json"))
+        pins = desktop_classics.files(key, startup)
     if {p.name for p in directory.iterdir()} != set(pins):
         raise ValueError("unexpected insert data directory")
     data = {}
     for name, pin in pins.items():
-        data[name] = _regular(directory / name)
+        data[name] = startup if name == "startup.json" else _regular(directory / name)
         if hashlib.sha256(data[name]).hexdigest() != pin:
             raise ValueError(f"unsupported insert data: {name}")
     if key in INPUT_CODES:
@@ -188,8 +191,8 @@ def load_bundle(directory, *, key="1176", pair=None):
                   {digest: data[digest + ".bill"] for digest in MODULES})
 
 
-def _regular(path):
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > 2_000_000:
+def _regular(path, *, limit=2_000_000):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
         raise ValueError("expected a regular insert file")
     return path.read_bytes()
 
@@ -494,10 +497,10 @@ class Host:
                 started = True
             elif action == "write":
                 if not started:
-                    if self.key not in ("ampeg", "ampegst"):
+                    if self.key not in ("ampeg", "ampegst", "bx20st"):
                         raise RuntimeError("unexpected staged write")
-                    # The staged amp occupies its lane or pair. START requires
-                    # both pages and confirmation of the selected route.
+                    # The module accepts only the pinned pages in order.
+                    # No START until the staged readbacks confirm the route.
                     self._occupancy(True, staged=12)
                 else:
                     self._occupancy(True)

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Build a private, offline BX 20 stereo Virtual 1/2 and 3/4 rehearsal."""
-from functools import partial
+from dataclasses import replace
 from itertools import islice
 import json
 from pathlib import Path
@@ -8,18 +8,132 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bx20_stereo as stereo
+import bx20_table as table
+from native_chain_composer import _shadow
+from native_profiled_carrier_provider import Replay, StereoProfiledCarrierProvider
 from tools import build_virtual as v
 from tools import compile_bx20 as bx
 from tools import build_stereo as paired
 
 PAIRS = paired.PAIRS
-mapped = partial(paired.mapped, latency=974, load=3621)
+
+
+class _ColdProvider(StereoProfiledCarrierProvider):
+    """Compose the pre-callback recipe, then control the post-callback image."""
+
+    def _startup_shadow(self):
+        return self.data["cold_controls"]
+
+    def _capture(self, values=None):
+        cap = super()._capture(values)
+        if cap.startup_events != self.data["cold_events"]:
+            raise ValueError("BX 20 startup changed during control capture")
+        return cap
+
+
+def mapped(path, digest, entry, modules, index):
+    # First validate the entire descriptor, pointer exclusions and final shadow
+    # against the original chronological replay, before separating CREATE.
+    full = paired.mapped(path, digest, entry, modules, index, latency=974, load=3621)
+    events = full.data["startup"]["events"]
+    words = full.recipe.words
+    if full.profile.get("bx20_startup") is not True:
+        raise ValueError("expected cold BX 20 callback")
+    import bx20_startup
+    bx20_startup.verify(events, words)
+    prefix = Replay()
+    prefix.apply(events[:168])
+    if len(prefix.words) != 47 or set(prefix.words) != full._control_refs():
+        raise ValueError("unexpected BX 20 control destinations")
+    # Keep the new tank out of both the composer's accepted-state restore
+    # and the per-edit control snapshots. Never compact the callback itself.
+    data = dict(full.data, startup=dict(events=events[:168], shadow=prefix.words),
+                cold_events=events, cold_controls={ref: words[ref] for ref in prefix.words},
+                cold_words=words)
+    return _ColdProvider(path, index, data=data, module_store=modules)
+
+
+def _blocks(events):
+    for event in events:
+        kind, ref, *args = event
+        if kind == "timing":
+            timing = Replay()
+            timing.apply([event])
+            for address, value in sorted(timing.words.items()):
+                yield address, (value,)
+        elif kind == "write":
+            yield ref, args[0]
+        elif kind in ("begin", "end"):
+            yield ref, (args[-1],)
+        else:
+            raise ValueError("unknown BX 20 startup event")
+
+
+def _pages(events):
+    from bx20_startup import FIRST, LAST
+
+    # The callback explicitly repeats both pre-existing 22s before Begin 23.
+    # Require the actual stores here, independently of the final memory image.
+    if events[2:5] != [["write", FIRST, [22]], ["write", LAST, [22]],
+                       ["begin", FIRST, LAST, 23]]:
+        raise ValueError("missing BX 20 marker 22 stores")
+    # Greedy packing preserves whole forced arrays, repeated addresses and
+    # every marker store, including the lone write of 24 without a closing 24.
+    blocks = (table._encode(6 + (ref >> 24), ref & 0xffffff, values)
+              for ref, values in _blocks(events))
+    return v.carrier.chunks(blocks)
+
+
+def stage(driver, instance, page):
+    """Apply one inactive page to disposable memory only."""
+    if (type(driver) is not v.Transcript or instance is not driver.instance
+            or instance is None or not driver.valid or driver.live or driver.remaining
+            or not 0 < len(page) <= v.carrier.MAX_COMMAND_WORDS):
+        raise ValueError("unexpected offline BX 20 stage")
+    recipe = driver.calls[0][1]
+    if (recipe["render_id"] != 2181 or recipe.get("stage") is not True
+            or recipe.get("chain") is not True or tuple(recipe["input_pair"]) not in stereo.PAIRS
+            or driver.calls[-1][0] not in ("create", "write")):
+        raise ValueError("unexpected offline BX 20 recipe or phase")
+    rows = recipe["private_rows"]
+    v.carrier.check(rows, page)
+    for block in v.carrier.blocks(page):
+        row = block[1] >> 24
+        if block[2] or block[1] < (6 << 24) + 5 or row > 33 or rows[row][3] & 2:
+            raise ValueError("masked or immutable BX 20 destination")
+    driver.memory.update(_shadow(page))
+    driver.calls.append(["write", page])
 
 
 class Rehearsal(paired.Rehearsal):
     effect_id = 2181
     latency = 974
     setting = "Long"
+
+    def _compose(self, sources, channels, compensation=None, record_pre=None):
+        chain, args, order = super()._compose(sources, channels, compensation, record_pre)
+        source, = sources.values()
+        words = source.data["cold_words"]
+        observations = []
+        for row, offset, expected in chain.observations:
+            if row == 0 and offset == 7:
+                observations.extend((33, i, (words[(27 << 24) + i],)) for i in table.SENTINELS)
+            if row >= 6 and (row, offset) not in ((6, 1), (6, 4)):
+                ref = ((row - 6) << 24) + offset
+                expected = tuple(words[ref + i] for i in range(len(expected)))
+            observations.append((row, offset, expected))
+        return replace(chain, observations=tuple(observations)), args, order
+
+    def _candidate(self, native, composed, sources, *args):
+        source, = sources.values()
+        data = source.data
+        for page in _pages(data["cold_events"][168:]):
+            stage(self.driver, native, page)
+        memory = self.driver.memory
+        if any(memory[6 + (ref >> 24), ref & 0xffffff] != word
+               for ref, word in data["cold_words"].items()):
+            raise ValueError("staged BX 20 image differs from mapper")
+        return super()._candidate(native, composed, sources, *args)
 
 
 def learn(path, store, dsp, pair):

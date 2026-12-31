@@ -360,8 +360,13 @@ class Session(Offline):
             marker.write_text(worker.digest(worker.MODULE))
             marker.chmod(0o600)
         self.stereo_marker = "1"
+        self.pair_markers = {"mkii_bx20_cold": ""}
         with self.assertRaisesRegex(RuntimeError, "requires live inserts"):
             self.device.request("prepare-bx20st")
+        with self.assertRaisesRegex(RuntimeError, "cold tank driver"):
+            self.device.request("prepare-live")
+        self.assertFalse(worker.MOD.exists())
+        self.pair_markers["mkii_bx20_cold"] = "1"
         self.device.request("prepare-live")
         self.assertEqual(self.device.insert.paired, {"bx20st"})
         self.stereo_marker = ""
