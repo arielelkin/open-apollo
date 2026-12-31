@@ -208,6 +208,7 @@ class InputFx:
         extended = self.installed("live-neve")
         self.specs = {k: oa_strip.controls(k, catalog, extended) for k in installed}
         self.saved = [oa_strip.read(i, self.specs, self.limit) if self.editable else () for i in range(2)]
+        self.saved_generation = [0, 0]
         self.source = [None, None]
         self.loaded_source = [None, None]
         self.queued = None
@@ -495,6 +496,7 @@ class InputFx:
             strip["incomplete"] = True
         if self.saved[index]:
             strip["saved"] = self.saved[index][0].key.split("-")[1]
+            strip["saved_generation"] = self.saved_generation[index]
         return strip
 
     def request(self, action):
@@ -525,7 +527,11 @@ class InputFx:
             except OSError:
                 self.declined[index] = (time.monotonic() + 2, "Could not save effects")
                 return "declined"
-            self.saved[index] = original
+            # Replacing a preset in the same mode changes the target of an
+            # outstanding recall even when the displayed live strip is identical.
+            if self.saved[index] != original:
+                self.saved[index] = original
+                self.saved_generation[index] += 1
             return "updated"
         if command == "restore":
             return self.restore(index, strip)

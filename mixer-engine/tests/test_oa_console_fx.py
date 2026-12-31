@@ -951,6 +951,42 @@ class TestFx(unittest.TestCase):
         path.write_text("not a preset")
         self.assertFalse(twin.oa_strip.read(0, self.fx.specs, 4))
 
+    def test_replacing_saved_chain_in_same_mode_invalidates_cli_and_window_recall(self):
+        self.panel()
+        compressor = twin.oa_strip.Setting("1176-rec", self.fx.specs["1176"].defaults)
+        bypassed = twin.oa_strip.Setting("1176-rec", (8192, 20480, 16384, 21823, 0), True)
+        eq = twin.oa_strip.Setting("neve88legacy-rec", self.fx.specs["neve88legacy"].defaults)
+        last = twin.oa_strip.Setting("1176-rec", (16384, 16384, 16384, 21823, 0))
+        saved = (compressor, bypassed, eq, last)
+        twin.oa_strip.save(0, saved, self.fx.specs)
+        self.fx.saved[0] = twin.oa_strip.read(0, self.fx.specs, self.fx.limit)
+        self.fx.request("input-fx 0 recall-rec")
+        self.confirm(4, twin.profile.pack_input(0, (13, 17, 13)))
+        self.confirm(6, twin.profile.pack_control(0, 13, 2, 1, 16384))
+        self.assertEqual(self.fx.settings(0), saved)
+        # Moving the bypassed insert leaves the three live instances alone.
+        self.assertEqual(self.fx.request("input-fx 0 1 move-3"), "updated")
+        window = console.Window(Mock())
+        window.show("ready", input_fx=[self.fx.slot(0, True)])
+        click = f"desktop-{window.revision} input-fx 0 recall".encode()
+        client = self.connect()
+        revision = json.loads(client.recv(oa_fx.MAX_STATUS))["revision"]
+        self.assertEqual(self.fx.request("input-fx 0 save"), "updated")
+        self.assertEqual(twin.oa_strip.read(0, self.fx.specs, 4), (compressor, eq, last, bypassed))
+        window.show("ready", input_fx=[self.fx.slot(0, True)])
+        self.assertIsNone(window.parse(click))
+        client.send(f"{revision} recall 1 strip".encode())
+        self.endpoint.poll(True)
+        reply = json.loads(client.recv(oa_fx.MAX_STATUS))
+        self.assertEqual(reply["result"], "stale")
+        self.assertEqual(reply["inputs"][0]["saved"], "rec")
+        # Saving identical contents leaves the pending recall target intact.
+        same = json.loads(self.request("save 1 strip").recv(oa_fx.MAX_STATUS))
+        self.assertEqual(same["result"], "updated")
+        self.assertEqual(same["revision"], reply["revision"])
+        with self.assertRaises(BlockingIOError):
+            self.peer.recv(16)
+
     def test_releasing_a_stale_chain_retains_other_slots_dry(self):
         for changed in (dict(preamp_0_micline="mic"), dict(preamp_0_link=True), dict(preamp_0_hiz=True)):
             for pos in (0, 1):

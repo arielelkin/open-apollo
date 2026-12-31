@@ -705,7 +705,7 @@ fn same_input_menu(a: &Value, b: &Value) -> bool {
             _ => false,
         };
         old.is_object() == new.is_object() && same_slot(old, new) && same_chain &&
-            ["choices", "mode", "state", "unknown", "saved", "limit", "incomplete"].iter()
+            ["choices", "mode", "state", "unknown", "saved", "saved_generation", "limit", "incomplete"].iter()
                 .all(|&key| old.get(key) == new.get(key))
     })
 }
@@ -802,7 +802,7 @@ mod tests {
             "active":"1176-mon","editor":first["editor"],"mode":"mon","bypassed":true,
             "choices":[{"id":"1176-mon","name":"1176 · MON"},{"id":"1176-rec","name":"1176 · REC"},
                        {"id":"neve88-mon","name":"88RS · MON"}],
-            "slots":[first,make(8,false)],"limit":4,"saved":"mon"
+            "slots":[first,make(8,false)],"limit":4,"saved":"mon","saved_generation":0
         }]}), close_pending: Cell::new(false), session:1, menu_generation:0, awaiting_start:false };
         let fx = d.input_fx(0).unwrap();
         assert!(!fx.editor_for(7).unwrap().enabled());
@@ -821,6 +821,9 @@ mod tests {
         let slot = &mut d.status["input_fx"][0];
         slot["slots"][1]["editor"]["positions"][0] = json!(64);
         assert!(same_input_menu(&baseline["input_fx"], &d.status["input_fx"]));
+        d.status["input_fx"][0]["saved_generation"] = json!(1);
+        assert!(!same_input_menu(&baseline["input_fx"], &d.status["input_fx"]));
+        d.status = baseline.clone();
         d.status["input_fx"][0]["slots"][1]["editor"]["generation"] = json!(9);
         assert!(!same_input_menu(&baseline["input_fx"], &d.status["input_fx"]));
         assert!(d.input_fx(0).unwrap().editor_for(8).is_none());
