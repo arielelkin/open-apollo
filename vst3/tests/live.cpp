@@ -39,14 +39,14 @@ int main() {
     int32_t output[quantum * OUTPUTS], dry[quantum * 2];
     unsigned period = 0, lag = 3827;
     int32_t cable[Calibration::maxLag]{};
-    bool muted = false;
+    int polarity = 1;
     unsigned leakBus = 0;
     auto step = [&](LiveSession& session) {
         for (unsigned i = 0; i < quantum; ++i) {
             unsigned frame = period * quantum + i;
             capture[i * INPUTS] = frame;
             capture[i * INPUTS + 1] = -int(frame);
-            capture[i * INPUTS + 4] = muted ? 0 : cable[frame % lag];
+            capture[i * INPUTS + 4] = polarity * cable[frame % lag];
             if (leakBus)
                 capture[i * INPUTS + leakBus] = -capture[i * INPUTS + 4];
         }
@@ -312,7 +312,7 @@ int main() {
     reply(service[1], {3, 3, 0});
     close(edits);
 
-    // A refused title and a missed probe each affect only that request.
+    // A refused title affects only that request.
     check(first.connect());
     processor.follow(*first.audio, true);
     command({1, 4, 0});
@@ -324,38 +324,42 @@ int main() {
     check(processor.state() == deniedDSP);
     idle();
     first.close();
-    check(first.connect());
-    processor.follow(*first.audio, true);
-    command({1, 5, 0});
-    muted = true;
-    edits = reply(service[1], {1, 5, 0});
-    command({3, 5, 0});
-    reply(service[1], {3, 5, 0});
-    until([&] { return first.audio->admission.load() == Admission::fault; });
-    park(first, processor);
-    released(first, Admission::fault);
-    resume(first, processor);
-    check(processor.state() == faultDSP);
-    idle();
-    close(edits);
-    first.close();
-    muted = false;
+    // A silent probe followed by a reversed one must retire each
+    // request without ACTIVATE, leaving the next valid insert usable.
+    for (unsigned seq : {5u, 6u}) {
+        check(first.connect());
+        processor.follow(*first.audio, true);
+        command({1, seq, 0});
+        polarity = seq == 5 ? 0 : -1;
+        edits = reply(service[1], {1, seq, 0});
+        command({3, seq, 0});
+        reply(service[1], {3, seq, 0});
+        until([&] { return first.audio->admission.load() == Admission::fault; });
+        park(first, processor);
+        released(first, Admission::fault);
+        resume(first, processor);
+        check(processor.state() == faultDSP);
+        idle();
+        close(edits);
+        first.close();
+    }
+    polarity = 1;
 
     // Keep the same mapping across cancellation during LOAD, ACTIVATE
     // and finally a fresh run. Each accepted LOAD gets exactly one RELEASE.
-    for (unsigned seq : {6u, 7u, 8u}) {
+    for (unsigned seq : {7u, 8u, 9u}) {
         resume(next, queued);
         command({1, seq, 2});
-        if (seq == 6)
+        if (seq == 7)
             park(next, queued);
         edits = reply(service[1], {1, seq, 2});
-        if (seq != 6) {
+        if (seq != 7) {
             command({2, seq, 2});
-            if (seq == 7)
+            if (seq == 8)
                 park(next, queued);
             reply(service[1], {2, seq, 2});
         }
-        if (seq == 8) {
+        if (seq == 9) {
             until([&] { return next.audio->admission.load() == Admission::ready; });
             check(!next.audio->controls.confirmed.load());
             play(next, queued, seq, 2, -.25f, 0.f, false);
@@ -370,18 +374,18 @@ int main() {
 
     check(first.connect(title(9)));
     processor.follow(*first.audio, true);
-    command({1, 9, 9});
-    edits = reply(service[1], {1, 9, 9});
-    command({2, 9, 9});
+    command({1, 10, 9});
+    edits = reply(service[1], {1, 10, 9});
+    command({2, 10, 9});
     check(send(edits, "W", 1, 0) == 1);
     auto start = period;
     char byte;
     until([&] { return recv(edits, &byte, 1, MSG_DONTWAIT) == 1; });
     check(byte == 'Q' && (period - start) * quantum >= lag + rate / 2);
-    reply(service[1], {2, 9, 9});
+    reply(service[1], {2, 10, 9});
     until([&] { return first.audio->admission.load() == Admission::ready; });
     park(first, processor);
-    command({3, 9, 9});
+    command({3, 10, 9});
     close(service[1]); // A lost RELEASE reply cannot return queue ownership.
     close(edits);
     until([&] { return first.audio->admission.load() == Admission::fault; });

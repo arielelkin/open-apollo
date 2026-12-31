@@ -35,30 +35,38 @@ struct Calibration {
         return 0;
     }
 
+    struct Reading {
+        unsigned lag;
+        double projection, correlation;
+    };
+
     // The latency reference must retain its polarity. On other buses
     // either polarity would indicate an unwanted copy of the marker.
-    unsigned match(unsigned start, const float* trace = nullptr) const {
+    unsigned match(unsigned start, const float* trace = nullptr, Reading* reading = nullptr) const {
         const auto* samples = trace ? trace : captured.data();
         unsigned best = 0;
-        double peak = 0, power = 0;
+        double peak = 0, signedPeak = 0, power = 0;
         for (unsigned lag = minLag; lag <= maxLag; ++lag) {
             double dot = 0;
             const auto* signal = samples + start + lag;
             for (unsigned j = 0; j < marker.size(); ++j)
                 dot += marker[j] * signal[j];
-            if (trace)
-                dot = std::abs(dot);
-            else if (start == second)
+            if (start == second)
                 dot = -dot;
-            if (dot > peak) {
+            const double score = trace ? std::abs(dot) : dot;
+            if (score > peak) {
                 best = lag;
-                peak = dot;
+                peak = score;
+                signedPeak = dot;
             }
         }
         for (unsigned j = 0; j < marker.size(); ++j) {
             double sample = samples[start + best + j];
             power += sample * sample;
         }
+        if (reading)
+            *reading = {best, signedPeak / marker.size(),
+                        power > 0 ? signedPeak / std::sqrt(marker.size() * power) : 0};
         // Reject silence and unrelated peaks. A nonlinear return need
         // not match the probe's level.
         return peak > marker.size() * 1e-5 &&
@@ -67,6 +75,21 @@ struct Calibration {
     unsigned measure() const {
         auto a = match(first);
         return a && a == match(second) ? a : 0;
+    }
+
+    // Inspect either polarity after refusal so a reversed return shows
+    // its actual delay and a negative correlation, not a sidelobe.
+    Reading readout(unsigned start) const {
+        Reading result;
+        match(start, captured.data(), &result);
+        return result;
+    }
+
+    float capturePeak() const {
+        float peak = 0;
+        for (auto sample : captured)
+            peak = std::max(peak, std::abs(sample));
+        return peak;
     }
 };
 

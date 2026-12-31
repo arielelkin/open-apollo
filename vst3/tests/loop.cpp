@@ -995,13 +995,24 @@ int main(int argc, char** argv) {
             for (unsigned i = lag; i < cal.frames; ++i)
                 cal.captured[i] = gain * floating(cal.stimulus(i - lag));
             check(cal.measure() == lag);
+            const auto peak = cal.readout(cal.second);
+            check(peak.lag == lag && peak.projection == gain * floating(cal.amplitude) && peak.correlation == 1);
             cal.captured.fill(0.f);
             for (unsigned i = lag; i < cal.frames; ++i)
                 cal.captured[i] = floating(cal.stimulus(i - lag - (i >= cal.second + lag)));
             check(!cal.measure());
+            if (lag < cal.maxLag)
+                check(cal.readout(cal.first).lag == lag && cal.readout(cal.second).lag == lag + 1);
         }
-        // Strict pilot detection rejects inversion and a split peak.
         Calibration cal;
+        const auto silent = cal.readout(cal.first);
+        check(!silent.lag && !silent.projection && !silent.correlation && !cal.capturePeak());
+        for (unsigned i = fixtureLag; i < cal.frames; ++i)
+            cal.captured[i] = floating(cal.stimulus(i - fixtureLag)) / 2048;
+        check(!cal.measure());
+        const auto weak = cal.readout(cal.first);
+        check(weak.lag == fixtureLag && weak.projection == floating(cal.amplitude) / 2048 && weak.correlation == 1);
+        // Strict pilot detection rejects inversion and a split peak.
         for (float weight : {-1.f, .5f}) {
             for (unsigned i = fixtureLag; i < cal.frames; ++i) {
                 unsigned t = i - fixtureLag;
@@ -1010,13 +1021,28 @@ int main(int argc, char** argv) {
                     cal.captured[i] += weight * floating(cal.stimulus(t - 1));
             }
             check(!cal.measure());
+            for (auto start : {cal.first, cal.second}) {
+                const auto peak = cal.readout(start);
+                if (weight < 0)
+                    check(peak.lag == fixtureLag && peak.projection == -floating(cal.amplitude) && peak.correlation == -1);
+                else
+                    check(peak.projection > 1e-5 && peak.correlation > 0 && peak.correlation < .8);
+            }
         }
         static_assert(Calibration::maxLag == 6144);
-        for (auto lag : {Calibration::minLag - 1, Calibration::maxLag + 1, 8192u}) {
+        for (auto lag : {Calibration::minLag - 1, Calibration::maxLag + 1, 8192u, 10000u}) {
             Calibration cal;
             for (unsigned i = lag; i < cal.frames; ++i)
                 cal.captured[i] = gain * floating(cal.stimulus(i - lag));
             check(!cal.measure());
+            if (lag == 8192)
+                check(!cal.readout(cal.first).lag && !cal.readout(cal.second).lag && cal.capturePeak() > 0);
+            if (lag == 10000) {
+                // The first marker is late enough to look like an inverted second marker.
+                const auto late = cal.readout(cal.second);
+                check(!cal.readout(cal.first).lag && late.lag == lag - (cal.second - cal.first));
+                check(late.correlation == -1);
+            }
         }
         check(fixed(1) == 2147483392 && fixed(-1) == INT32_MIN);
         uint64_t clipped = 0;
