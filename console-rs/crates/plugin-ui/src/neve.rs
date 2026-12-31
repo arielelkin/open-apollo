@@ -195,9 +195,11 @@ impl NevePanel {
 
     fn regions(&self, enabled: bool) -> impl Iterator<Item = (Rect, u16, Option<u16>)> + '_ {
         self.bindings[..4].iter().enumerate().map(|(i, b)| (b.rect, i as u16, None)).chain([
+            // As on the full strip, list the artwork hit first. Keyboard
+            // navigation prefers the last (named) hit for each action.
+            (self.bindings[4].rect, 4, Some(u16::from(!enabled))),
             (OUT, 4, Some(0)),
             (IN, 4, Some(1)),
-            (self.bindings[4].rect, 4, Some(u16::from(!enabled))),
         ])
     }
 

@@ -937,6 +937,13 @@ mod tests {
         };
         assert!(arrow(true).is_empty());
         assert_eq!(editor.edit(&arrow(false)[0]), Some((4, 1)));
+        // A change to the artwork toggle's next action must not move,
+        // duplicate or skip the named OUT and IN keyboard targets.
+        keyboard.key(&confirmed.hits, NamedKey::Tab, false);
+        let on = keyboard.key(&confirmed.hits, NamedKey::Enter, false);
+        assert_eq!(editor.edit(&on[0]), Some((4, 1)));
+        keyboard.key(&confirmed.hits, NamedKey::Tab, true);
+        assert_eq!(keyboard.key(&confirmed.hits, NamedKey::Enter, false), out);
         assert!(view.input_menu.is_some());
     }
 
