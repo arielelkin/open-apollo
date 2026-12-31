@@ -655,7 +655,8 @@ int main(int argc, char** argv) {
         for (unsigned code = 89; code <= 102; ++code)
             input(8, code, 0, 0);
         for (unsigned code = 103; code <= 112; ++code) {
-            input(8, code, 0, 0);
+            input(8, code, 0, 3); // V1 is playing
+            input(4, code, 0, 3);
             input(8, 0x80000000u | code | ((code & 1 ? 13u : 14u) << 7), 0, 1);
             input(8, 0x80000000u | (code << 7) | (code & 1 ? 13u : 14u), 0, 1);
         }
@@ -715,25 +716,50 @@ int main(int argc, char** argv) {
         input(6, 20u << 20 | 24576, 8, ack | 24576);
         input(5, 20, 8, 0);
 
+        release(bus);
+        release(left);
+        input(4, mon2, 9, 0);
+        input(8, 103, 0, 3); // Only this strip can be credited on replacement.
+        input(4, 103, 0, 3);
+        input(8, 1u << 16 | 103, 9, 0);
+        input(5, mon2, 9, 0);
+        input(8, 103, 0, 0);
+        input(4, 103, 10, 0);
+        input(8, chain, 10, 0); // Credit all four units of the diagnostic.
+        input(8, mon2, 0, 3);
+        input(4, mon2, 0, 3);
+        input(6, 1u << 27, 0, 1); // No second control position.
+        Track next(0, 11, 0, 1024);
+        tracks[0] = &next;
+        run(100);
+        check(next.plugin.state() == busyDSP);
+        input(5, 103, 10, 0);
+        command(next.message(1));
+        activate(next);
+        Track pair(2, 12, 12, 1024);
+        tracks[2] = &pair;
+        command(pair.message(1));
+        activate(pair);
+
         // Lose Console during a successful LOAD. No implicit RELEASE
         // and no new DAW admission until the stereo pair retires.
         Message request{4, ++ticket, rec};
         check(send(console[1], &request, sizeof(request), MSG_NOSIGNAL) == sizeof(request));
-        command({4, 9, rec});
+        command({4, 13, rec});
         close(console[1]);
-        reply(service[1], {4, 9, rec});
-        Track queued(1, 10, 2, 1024);
+        reply(service[1], {4, 13, rec});
+        Track queued(1, 14, 2, 1024);
         tracks[1] = &queued;
         run(100);
         check(queued.plugin.state() == busyDSP);
-        bus.verified();
-        left.verified();
-        release(bus);
+        pair.verified();
+        next.verified();
+        release(pair);
         command(queued.message(1));
         activate(queued);
-        left.verified();
+        next.verified();
         release(queued);
-        release(left);
+        release(next);
         run(50);
         check(recv(service[1], &request, sizeof(request), MSG_DONTWAIT) < 0 && errno == EAGAIN);
         return 0;

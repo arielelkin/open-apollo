@@ -147,13 +147,19 @@ class LiveBroker {
         return title.stereo ? 2 : 1;
     }
 
+    unsigned capacity(const Input& strip) const {
+        // Diagnostic Rev E, Channel and Precision inserts (103..112)
+        // are single effects but require the entire session.
+        return strip.codes >= 103 && strip.codes <= 112 ? lanes : strip.count;
+    }
+
     unsigned usedCapacity() const {
         unsigned count = 0;
         for (auto* peer : owners)
             if (peer)
                 count += capacity(*peer->title);
         for (auto& strip : inputs)
-            count += strip.count;
+            count += capacity(strip);
         return count;
     }
 
@@ -451,10 +457,11 @@ class LiveBroker {
         if (words + count - 1 > 1016 || (record && latency > 200))
             return 1;
         auto& strip = inputs[index];
+        Input requested{codes, 0, count};
         // Preflight may credit this input's previous generation only.
         // Recheck the live budget on LOAD after any intervening DAW work.
         if (command.op == inputCheck) {
-            if (usedCapacity() - strip.count + count > lanes)
+            if (usedCapacity() - capacity(strip) + capacity(requested) > lanes)
                 return 3;
             // Only the service can inspect the pinned modules. Ask before
             // releasing a working strip, using its confirmed generation.
@@ -463,16 +470,16 @@ class LiveBroker {
         const bool adding = command.op == inputLoad;
         if (adding ? strip.generation != 0 : strip.codes != codes)
             return 1;
-        if (adding && usedCapacity() + count > lanes)
+        if (adding && usedCapacity() + capacity(requested) > lanes)
             return 3;
         // A service refusal still consumes a LOAD generation. RELEASE
         // always addresses the confirmed generation, even on a retry.
         if (adding && ++sequence == 0)
             return 2;
-        auto generation = adding ? sequence : strip.generation;
-        int result = transact({command.op, generation, command.value});
+        requested.generation = adding ? sequence : strip.generation;
+        int result = transact({command.op, requested.generation, command.value});
         if (!result)
-            strip = adding ? Input{codes, generation, count} : Input{};
+            strip = adding ? requested : Input{};
         return result;
     }
 
