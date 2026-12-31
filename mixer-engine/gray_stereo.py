@@ -1,42 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Private pair-specific profiles for a single stereo Teletronix optical at 48 kHz."""
-import hashlib
-import json
-from typing import NamedTuple
-
 import classic_table
-from desktop_classics import Profile
+from desktop_classics import Paired, Profile
 
 
-class Optical(NamedTuple):
-    KEY: str
-    PROFILES: tuple[Profile, Profile]
-    PAIRS = ((24, 25), (26, 27))
-
-    @property
-    def CODE(self):
-        return self.PROFILES[0].code
-
-    def _profile(self, pair):
-        if type(pair) is not int or pair not in (0, 1):
-            raise ValueError("expected Virtual pair 0 or 1")
-        return self.PROFILES[pair]
-
-    def startup(self, pair, data):
-        profile = self._profile(pair)
-        if hashlib.sha256(data).hexdigest() != profile.startup:
-            raise ValueError(f"{self.KEY} stereo startup digest mismatch")
-        calls = json.loads(data)
-        if classic_table.stereo_pair(calls, profile.render_id) != self.PAIRS[pair]:
-            raise ValueError(f"{self.KEY} stereo route differs")
-        return calls
-
-    def files(self, pair, data):
-        recipe = self.startup(pair, data)[0][1]
-        profile = self.PROFILES[pair]
-        return {"startup.json": profile.startup, "controls.bin": profile.controls,
-                **{sha + ".bill": sha for sha in recipe["resources"][5:]}}
-
+class Optical(Paired):
     def load_table(self, pair, calls, bank):
         return classic_table.load_table(bank, self._profile(pair).controls, key=self.KEY, startup=calls)
 
