@@ -82,7 +82,7 @@ int main(int argc, char** argv) {
     const VST3::UID controllerClass(0xAB3D4CAE, 0x6E834738, 0xB71C04A0, 0xB0F42200 | classCode);
     constexpr bool eqpst = std::string_view(OA_KEY) == "eqpst";
     constexpr bool dynamics = classCode >= 42 && classCode <= 51;
-    constexpr bool paired = eqpst || dynamics || (classCode >= 52 && classCode <= 54);
+    constexpr bool paired = eqpst || (classCode >= 42 && classCode <= 56);
     constexpr bool stereo = paired || std::string_view(OA_KEY) == "bx20st";
     static_assert(compiledTitle.stereoInsert() == paired);
     static_assert(compiledTitle.stereo == stereo);
@@ -107,6 +107,8 @@ int main(int argc, char** argv) {
             check(found->name() == (classCode == 52 ? "Open Apollo Neve 88RS Legacy Stereo" :
                                     classCode == 53 ? "Open Apollo Neve 88RS Stereo" :
                                     classCode == 54 ? "Open Apollo Maag EQ4 Stereo" :
+                                    classCode == 55 ? "Open Apollo Pultec-Pro Legacy Stereo" :
+                                    classCode == 56 ? "Open Apollo Helios Type 69 Legacy Stereo" :
                                     legacy ? "Open Apollo Neve 88RS Legacy" :
                                     neve ? "Open Apollo Neve 88RS" :
                                     classCode == 42 ? "Open Apollo Teletronix LA-2A Gray Stereo" :

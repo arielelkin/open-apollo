@@ -70,6 +70,10 @@ check_title(neve88st 53 37 34 31 27 26 9 10 11 12 13 14 15 16 17 18 19 20 21 22 
 check_pair(neve88 2190)
 check_title(maagst 54 1 2 3 4 5 6 7 0)
 check_pair(maag 2153)
+check_title(pultecprost 55 0 2 4 5 12 13 15)
+check_pair(pultecpro 2076)
+check_title(heliosst 56 2 3 4 5 7 8)
+check_pair(helios 2077)
 
 function(check_eqp field expected)
     string(JSON current GET "${catalog}" eqp ${field})

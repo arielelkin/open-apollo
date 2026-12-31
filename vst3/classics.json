@@ -338,6 +338,20 @@
     ],
     "ids": ["sub", "low", "lowmid", "mid", "high", "airgain", "airband", "eq"]
   },
+  "heliosst": {
+    "title": "UAD Helios Type 69 Legacy",
+    "id": 2077,
+    "code": 56,
+    "channels": 2,
+    "category": "EQ",
+    "ordinals": [2, 3, 4, 5, 7, 8],
+    "maxima": [7, 32768, 1, 10, 1, 32768],
+    "defaults": [4, 0, 1, 2, 0, 21846],
+    "strides": [1, 4096, 1, 1, 1, 1024],
+    "labels": ["Mid Freq", "Mid Gain", "Mid Type", "Hi Shelf Gain", "Phase", "Level"],
+    "steps": [[".7 kHz", "1 kHz", "1.4 kHz", "2 kHz", "2.8 kHz", "3.5 kHz", "4.5 kHz", "6 kHz"], [], ["Trough", "Peak"], ["-6 dB", "-3 dB", "0 dB", "2 dB", "4 dB", "6 dB", "8 dB", "10 dB", "12 dB", "14 dB", "16 dB"], ["Normal", "Inverted"], []],
+    "ids": ["midfreq", "midgain", "midtype", "shelf", "phase", "level"]
+  },
   "helios": {
     "title": "UAD Helios Type 69 Legacy",
     "id": 2077,
@@ -358,6 +372,20 @@
       []
     ],
     "ids": ["midfreq", "midgain", "midtype", "shelf", "phase", "level"]
+  },
+  "pultecprost": {
+    "title": "UAD Pultec-Pro Legacy",
+    "id": 2076,
+    "code": 55,
+    "channels": 2,
+    "category": "EQ",
+    "ordinals": [0, 2, 4, 5, 12, 13, 15],
+    "maxima": [32768, 3, 32768, 6, 10, 32768, 32768],
+    "defaults": [0, 1, 0, 3, 0, 0, 0],
+    "strides": [4096, 1, 4096, 1, 1, 4096, 4096],
+    "labels": ["LF Boost", "Low Freq", "HF Boost", "High Freq", "Mid Freq", "Mid Dip", "HM Peak"],
+    "steps": [[], ["20 Hz", "30 Hz", "60 Hz", "100 Hz"], [], ["3 kHz", "4 kHz", "5 kHz", "8 kHz", "10 kHz", "12 kHz", "16 kHz"], ["200 Hz", "300 Hz", "500 Hz", "700 Hz", "1 kHz", "1.5 kHz", "2 kHz", "3 kHz", "4 kHz", "5 kHz", "7 kHz"], [], []],
+    "ids": ["lfboost", "lowfreq", "hfboost", "highfreq", "midfreq", "middip", "hmpeak"]
   },
   "pultecpro": {
     "title": "UAD Pultec-Pro Legacy",

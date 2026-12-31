@@ -160,7 +160,7 @@ def _named_lease(rig, monkeypatch, key, bundle, *, streaming=False, pair=None):
         modules, rows, scratch = host.pool_request(bundle.modules)
         counts = {"eqpst": 7, "la2ast": 3, "1176sest": 7, "revast": 11, "aest": 11,
                   "lnst": 3, "inflatorst": 1, "envolutionst": 1, "neve88legst": 8,
-                  "neve88st": 14, "maagst": 1}
+                  "neve88st": 14, "maagst": 1, "pultecprost": 7, "heliosst": 7}
         assert len(modules) == counts.get(key, 10)
         assert len(rows) == host.fills and len(scratch) == 3
         assert rig.driver.create.call_args.kwargs["input_pair"] == [24 + 2 * pair, 25 + 2 * pair]

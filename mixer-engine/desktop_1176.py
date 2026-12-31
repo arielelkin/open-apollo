@@ -128,6 +128,8 @@ PAIRED_MODULES = {
     "neve88legst": "neve_stereo",
     "neve88st": "neve_stereo",
     "maagst": "grid_stereo",
+    "pultecprost": "grid_stereo",
+    "heliosst": "grid_stereo",
 }
 
 
