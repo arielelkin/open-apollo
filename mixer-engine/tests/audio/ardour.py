@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Opt-in real Ardour 8 record, save, reopen and replay on clocked test PCMs."""
+"""Opt-in real Ardour 9.8 record, save, reopen and replay on clocked test PCMs."""
 from array import array
 import argparse
 import asyncio
@@ -140,7 +140,7 @@ async def exercise(root, jack, prefix=None, session=None, desktop=None):
         # fresh defaults on the desktop and the fixed-rate private profile.
         profile = root / "config"
         env["XDG_CONFIG_HOME"] = str(profile)
-        settings = profile / "ardour8"
+        settings = profile / "ardour9"
         settings.mkdir(parents=True)
         if prefix and not session:
             shutil.copyfile(ENGINE / "ardour/fixed-rate.xml", settings / "config")
@@ -157,14 +157,14 @@ async def exercise(root, jack, prefix=None, session=None, desktop=None):
             if action == "software":
                 # A profile with software monitoring must get Disk instead
                 # of a live mic path. Only create and check this session.
-                other = root / "software" / "ardour8"
+                other = root / "software" / "ardour9"
                 other.mkdir(parents=True)
                 (other / "config").write_text(
                     '<Ardour><Config><Option name="monitoring-model" '
                     'value="SoftwareMonitoring"/></Config></Ardour>')
                 app_env = dict(env, XDG_CONFIG_HOME=str(other.parent))
             cmd = [*launcher, "stdbuf", "-oL",
-                   os.environ.get("ARDOUR_LUA", "ardour8-lua"), "-X", HERE / "ardour.lua",
+                   os.environ.get("ARDOUR_LUA", "ardour9-lua"), "-X", HERE / "ardour.lua",
                    root, action, ENGINE / "ardour/open_apollo_stereo.lua", "physical" if physical else "virtual"]
             app = await asyncio.create_subprocess_exec(*cmd, env=app_env, cwd=root,
                                                        stdin=sp.DEVNULL, stdout=sp.PIPE)

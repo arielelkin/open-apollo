@@ -310,11 +310,13 @@ Placement depends on aligned free lanes, available DSP memory and board
 authorization. Software tests cover allocation, reuse and simulated
 audio. A Twin trial also verified one stereo Pultec alongside a mono
 1176LN Legacy with transport stopped. The two-lane session has measured
-simultaneous mono effect audio during playback.
+simultaneous mono effect audio during playback. On the four-lane
+profile, Ardour recorded [two serial mono inserts and a stereo
+bus](../../vst3/README.md#more-than-one-effect-on-a-track) in separate passes.
 
-**Direct monitoring during live inserts** is disabled by
-default and has only been tested offline. Add `--live-direct` alongside
-`--live-inserts` for attended testing with a matching driver and Console.
+**Direct monitoring during live inserts** is disabled by default.
+Add `--live-direct` alongside `--live-inserts` to offer it with a
+matching driver and Console.
 The installer pins `desktop-live-direct` to the module digest. The worker
 sets `mkii_live_direct=Y` only for a live session. Fixed inserts retain
 their existing restrictions.
@@ -400,8 +402,7 @@ and the desktop helper together.
 
 Each chain uses one driver handle. The service checks every title's
 authorization and confirms the recording taps and directory IDs before
-and after starting the chain, then again after each edit. Multi-effect
-chains have been tested offline. Hardware validation is still pending.
+and after starting the chain, then again after each edit.
 
 To prepare private startup data, run `mixer-engine/tools/build_input_1176.py`
 twice as the desktop user with `--bundle` pointing to the mono mapper JSON,
@@ -431,15 +432,33 @@ match the approved start and parameter bank. Omitting both input
 directories keeps the title DAW-only. Presence of an authorization
 alone does not qualify a title on either path.
 
-On a Twin MkII DUO at 48 kHz we measured 1176LN Legacy and 88RS Legacy
-on LINE 1. In MON the recorder captured dry audio while an external
-recorder measured the processed monitor signal. In REC the input recording
-included the effect. Removal restored the dry path. An older 88RS (2190) startup accepted edits with no
-measurable change. The corrected profile subsequently printed the EQ
-on the selected LINE channel and bypass restored dry audio. These
-measurements cover single inserts. The extended control banks,
-additional input titles, serial chains and simultaneous input and
-DAW processing still need hardware validation.
+**Input measurements on one Twin MkII DUO at 48 kHz**
+
+- With two 1176LN Legacy inserts on LINE 1, an external recorder measured
+  about 8.8 dB of attenuation at MON while the input recording stayed dry.
+  Bypassing each insert separately left the other cut measurable. The CLI
+  moved the second slot first, selected REC and printed a similar cut
+  on LINE 1. After clearing and recalling the saved REC chain the strip
+  returned in MON, with the wet monitor signal and dry recording restored.
+  The two gain cuts alone cannot distinguish signal order.
+- Both Neve 88RS editions changed the recorded EQ and high-pass response.
+  A previous 88RS (2190) startup accepted edits without changing audio.
+  The corrected profile printed EQ and bypass restored dry audio.
+  With 88RS Legacy in MON, the external recording captured the EQ while
+  the two input recordings matched within 0.01 dB at both test frequencies.
+  A stereo 1176LN Legacy was processing a separate Ardour bus at the same
+  time. This used three effect units.
+- Short REC comparisons also measured changes with 1176SE Legacy,
+  1176 Rev A, 1176AE, LA-2A Gray, Silver, LA-2, LA-2A Legacy, Maag EQ4,
+  Helios Type 69 Legacy, Pultec-Pro Legacy and UA 610-B. Each cleared
+  back to dry. Pultec-Pro used a combined frequency and dip edit.
+  The separate EQP-1A Legacy wet response remains unverified.
+
+These comparisons used 100 Hz and 1.5 kHz tones. One 88RS high-pass
+capture exceeded the dry reference stability limit at 100 Hz
+(0.634 dB spread against 0.6 dB). Its roughly 20 dB differential cut is
+indicative. The tests do not establish dynamics curves, every control,
+the corresponding DAW layouts or reliable operation at maximum capacity.
 
 #### Stereo effects
 
@@ -466,7 +485,9 @@ and before lane reuse, on both channels for a stereo instance. If a tail
 fails to settle, the affected pair stays reserved until stopped retirement.
 The [stereo EQP-1A Legacy trial](../../vst3/README.md#stereo-daw-inserts)
 verified routing, calibration and release on a Twin with transport stopped.
-Other eligible stereo profiles have software coverage.
+The [stereo 1176LN Legacy](../../vst3/README.md#stereo-daw-inserts)
+also processed an Ardour bus during playback. The other eligible stereo
+profiles have software coverage.
 
 ##### BX 20 diagnosis
 

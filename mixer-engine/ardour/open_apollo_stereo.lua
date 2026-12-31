@@ -19,7 +19,7 @@ function factory () return function ()
         return found[name .. "FL"] and found[name .. "FR"]
     end
 
-    if engine:current_backend_name() ~= "JACK" or Session:sample_rate() ~= 48000
+    if engine:current_backend_name() ~= "JACK/Pipewire" or Session:sample_rate() ~= 48000
         or Session:nominal_sample_rate() ~= 48000
         or not available(source, ARDOUR.PortFlags.IsOutput)
         or not available(sink, ARDOUR.PortFlags.IsInput) then
@@ -30,11 +30,11 @@ function factory () return function ()
         and master:input():n_ports():n_audio() == 2 and master:output():n_ports():n_audio() == 2,
         "Expected an empty session with a stereo master")
 
-    local track = Session:new_audio_track (2, 2, nil, 1, "LINE 1-2",
-        ARDOUR.PresentationInfo.max_order, ARDOUR.TrackMode.Normal, false):front()
+    local track = Session:new_audio_track (2, 2, ARDOUR.RouteGroup(), 1, "LINE 1-2",
+        ARDOUR.PresentationInfo.max_order, ARDOUR.TrackMode.Normal, false, false):front()
     -- With external monitoring, Auto silences the track during capture
     -- and replays the take from disk. Forcing Disk during capture can
-    -- expose part of the new take during Ardour 8's transport stop fade.
+    -- expose part of the new take during the transport stop fade.
     -- Keep software input monitoring off in other profiles too.
     local monitor = track:monitoring_control()
     local choice = ARDOUR.MonitorChoice.MonitorDisk

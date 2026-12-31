@@ -2,11 +2,14 @@
 -- Run the same setup hook as Ardour's New Session dialog, then check
 -- that the saved routing also works in a different Ardour process.
 local dir, action, template = arg[1], arg[2], arg[3]
-assert (AudioEngine:set_backend("JACK", "Ardour", ""))
+assert (AudioEngine:set_backend("JACK/Pipewire", "Ardour", ""))
 local software = action == "software"
 if action == "record" or software then
     local name = software and "Other" or "Twin"
     assert (create_session(dir .. "/" .. name, name, 48000))
+    -- Keep the fixture on the float WAVE format checked by mono_data.
+    Session:cfg():set_native_file_header_format(ARDOUR.HeaderFormat.WAVE)
+    Session:cfg():set_native_file_data_format(ARDOUR.SampleFormat.Float)
     if arg[4] == "physical" then
         -- Reproduce Ardour's initial Master route to another audio device.
         local outputs = Session:master_out():output()

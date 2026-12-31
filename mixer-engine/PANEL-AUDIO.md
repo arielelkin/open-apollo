@@ -347,13 +347,12 @@ python3 mixer-engine/tests/audio/ardour.py "$PREFIX/lib" --pipewire-prefix "$PRE
 For an attended H5 check with a prepared card, use
 `--stereo-session N --stereo-pipewire-prefix "$PREFIX"` on the daemon.
 It checks asynchronous endpoints before opening either PCM. Use the
-normal Firefox command. For Ardour 8 (tested with 8.4), use a separate
-fixed-rate profile.
-With the default vari-speed resampler and an asynchronous JACK connection
-from track to master we measured 12 unwanted frames before playback.
-Turning off the I/O resampler keeps the master bus and removes those
-frames. This profile does not support vari-speed. Keep both engine and
-session at 48 kHz.
+normal Firefox command. For Ardour 9.8, use a separate fixed-rate
+profile. It disables the I/O resampler and vari-speed. An earlier
+measurement on Ardour 8.4 found 12 unwanted frames before playback
+with the resampler enabled on an asynchronous JACK connection from
+track to master. The fixed-rate profile removed those frames while
+keeping the master bus. Keep both engine and session at 48 kHz.
 
 Set up the profile once with Ardour closed. Run from the repository root.
 Use a new directory so that your normal preferences stay unchanged.
@@ -361,10 +360,10 @@ Use a new directory so that your normal preferences stay unchanged.
 ```sh
 profile="${XDG_CONFIG_HOME:-$HOME/.config}/open-apollo"
 mkdir -p "$profile" &&
-  mkdir "$profile/ardour8" &&
-  mkdir "$profile/ardour8/scripts" &&
-  cp mixer-engine/ardour/fixed-rate.xml "$profile/ardour8/config" &&
-  cp mixer-engine/ardour/open_apollo_stereo.lua "$profile/ardour8/scripts/"
+  mkdir "$profile/ardour9" &&
+  mkdir "$profile/ardour9/scripts" &&
+  cp mixer-engine/ardour/fixed-rate.xml "$profile/ardour9/config" &&
+  cp mixer-engine/ardour/open_apollo_stereo.lua "$profile/ardour9/scripts/"
 ```
 
 For each launch, use the same profile and JACK library. Omit `pw-jack`.
@@ -516,6 +515,35 @@ gate and independent analog verification.
 
 ### Ardour
 
+The desktop and private stereo graph publish
+[JACK pretty names](https://jackaudio.org/api/group__Metadata.html)
+when PipeWire provides a writable default metadata store and
+`pw-metadata`. Existing names take priority. Saved connections stay
+the same, including when a preamp switches to MIC.
+
+| Display name | JACK connection saved by Ardour |
+| --- | --- |
+| Apollo Input 1 | `Apollo Twin MkII LINE 1/2:capture_FL` |
+| Apollo Input 2 | `Apollo Twin MkII LINE 1/2:capture_FR` |
+| Apollo MON L | `Apollo Twin MkII MON L/R:playback_FL` |
+| Apollo MON R | `Apollo Twin MkII MON L/R:playback_FR` |
+
+Some clients display only the connection name. Ardour 9.8's
+[short selectors](https://github.com/Ardour/ardour/blob/9.8/gtk2_ardour/io_button.cc#L276-L421)
+can show just the JACK client name for a virtual device. For individual
+channel labels, create mono user bundles in the session's Bundle Manager.
+Use the display names above. Each Apollo capture port belongs in an
+**output** bundle because it sends audio to a track. Each MON port
+belongs in an **input** bundle because it receives playback. Add stereo
+bundles for paired connections as needed. Bundles preserve existing
+patches. The stereo Lua template does not create them.
+
+Selecting the Twin in the OS sets the desktop defaults. A blank
+[Ardour 9.8 session](https://github.com/Ardour/ardour/blob/9.8/libs/ardour/session.cc#L1105-L1143)
+can auto-connect to the first physical JACK ports, often the internal
+sound card. The Apollo bridge exposes virtual ports. Check the actual
+ports in the routing grid, including the Monitor section if enabled.
+
 The optional **Open Apollo stereo** template creates one unarmed stereo
 track in a new 48 kHz Ardour session. It connects LINE 1/2 to the track,
 the track to the stereo master, and the master to MON L/R.
@@ -560,26 +588,28 @@ listening to the take.
 
 Ardour routes the metronome and audition preview separately from Master.
 Before using either, check its destination in Ardour's routing grid.
-On reopen Ardour 8 can reconnect the metronome to a built-in output
-even when Master still feeds only MON L/R.
+Ardour 9.8 stores the [click connections](https://github.com/Ardour/ardour/blob/9.8/libs/ardour/session.cc#L1037-L1065)
+in the user profile. With no saved connection available it tries the
+first two physical outputs. Keep the Twin connected when opening the
+session.
 
 With the desktop devices selected and PipeWire providing the system JACK
 library, use the normal Ardour icon. Close Ardour first and install
-`mixer-engine/ardour/open_apollo_stereo.lua` in the normal Ardour 8
-scripts directory (`~/.config/ardour8/scripts` by default). Choose **New
-Session → Open Apollo stereo** and **JACK** at 48 kHz. For fixed-rate
+`mixer-engine/ardour/open_apollo_stereo.lua` in the normal Ardour 9
+scripts directory (`~/.config/ardour9/scripts` by default). Choose **New
+Session → Open Apollo stereo** and **JACK/Pipewire** at 48 kHz. For fixed-rate
 work use **I/O Resampler (vari-speed) quality → Off** in Preferences.
 Check the LINE 1-2 strip and master destinations before arming.
 The desktop bridge converts between clocks. Use the private graph
 for sample-exact checks.
 
 For the private runtime use the profile and launch command above and
-skip to **New Session**. For the system runtime, with Ardour 8 closed,
+skip to **New Session**. For the system runtime, with Ardour 9 closed,
 copy the template into its scripts directory.
 Use the versioned directory for your installation.
 
 ```sh
-scripts="${XDG_CONFIG_HOME:-$HOME/.config}/ardour8/scripts"
+scripts="${XDG_CONFIG_HOME:-$HOME/.config}/ardour9/scripts"
 mkdir -p "$scripts"
 cp -i mixer-engine/ardour/open_apollo_stereo.lua "$scripts/"
 ```
@@ -606,8 +636,8 @@ Verify both MON outputs on the recorder.
 
 To exercise the template without hardware, use the directory containing
 PipeWire's `libjack.so.0` as `JACK_DIR`. The test uses `readelf` from
-binutils to check the library's dependencies. It needs Ardour 8 with
-its Lua command-line host (`ardour8-lua` or set `ARDOUR_LUA`). It records
+binutils to check the library's dependencies. It needs Ardour 9.8 with
+its Lua command-line host (`ardour9-lua` or set `ARDOUR_LUA`). It records
 a known stereo signal on simulated PCMs, reopens the project in another
 process and matches the saved audio and the ten-channel playback stream.
 The `--pipewire-prefix` variant also starts a simulated physical JACK

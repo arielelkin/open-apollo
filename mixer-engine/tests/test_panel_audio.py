@@ -18,6 +18,7 @@ import pytest
 
 from conftest import ENGINE_DIR
 import panel_audio as audio
+import pipewire_dump
 from panel_fixture import CLI, Panel
 import panel_readback
 import ua_mixer_daemon as daemon
@@ -72,6 +73,61 @@ def test_insert_connection_accepts_four_lane_stereo_inserts(monkeypatch):
         monkeypatch.setattr(audio.socket, "socket", inherit)
         assert audio.insert_connection(7, lease) == (7, peer, name, "live")
         inherit.assert_called_once_with(fileno=peer.fileno())
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_jack_pretty_names_are_scoped_to_the_stereo_ports(monkeypatch, private):
+    metadata = []
+    graph = [{"type": ":Metadata", "props": {"metadata.name": "default"}, "metadata": metadata}]
+
+    def add(kind, key, props):
+        graph.append({"type": ":" + kind, "id": key, "info": {"props": props}})
+        return props
+
+    client = add("Client", 1, {"pipewire.sec.pid": 88})
+    source = add("Node", 2, {"node.name": "line", "object.serial": 30, "client.id": 1})
+    add("Node", 3, {"node.name": "mon", "object.serial": 31, "client.id": 1})
+    for node, prefix, direction in ((2, "capture", "out"), (3, "playback", "in"), (3, "monitor", "out")):
+        for channel in ("FL", "FR"):
+            add("Port", len(graph), {"node.id": node, "port.name": f"{prefix}_{channel}",
+                                     "audio.channel": channel, "port.direction": direction})
+
+    env = {"PIPEWIRE_RUNTIME_DIR": "/isolated"}
+    writes = []
+
+    def run(argv, **kwargs):
+        assert kwargs["env"] == env and 0 < kwargs["timeout"] <= .2
+        if argv == ("pw-dump",):
+            return json.dumps(graph)
+        writes.append(argv)
+
+    tool = Mock(side_effect=run)
+    monkeypatch.setattr(pipewire_dump.subprocess, "check_output", tool)
+    names = {"source": "line", "sink": "mon"}
+    owner = ({"bridge_pid": 88} if private else
+             {"published": {"source": (7, "30", None), "sink": (8, "31", None)}})
+    pipewire_dump.label_stereo_ports(env, names, **owner)
+    key = "http://jackaudio.org/metadata/pretty-name"
+    assert writes == [("pw-metadata", "-n", "default", str(i), key, name, "text/plain")
+                      for i, name in enumerate(("Apollo Input 1", "Apollo Input 2",
+                                                "Apollo MON L", "Apollo MON R"), 4)]
+    metadata.extend({"subject": int(argv[3]), "key": key, "value": argv[5]} for argv in writes)
+    writes.clear()
+    pipewire_dump.label_stereo_ports(env, names, **owner)
+    assert not writes  # Reopening an existing adapter leaves the metadata alone.
+    metadata[2]["value"] = "User name"
+    pipewire_dump.label_stereo_ports(env, names, **owner)
+    assert not writes
+    metadata[:] = [metadata[2]]
+    source["object.serial"] = 99
+    client["pipewire.sec.pid"] = 99
+    graph[7]["info"]["props"]["audio.channel"] = "FL"
+    pipewire_dump.label_stereo_ports(env, names, **owner)
+    assert not writes
+    for failure in (FileNotFoundError(), subprocess.TimeoutExpired("pw-dump", .2)):
+        tool.side_effect = failure
+        pipewire_dump.label_stereo_ports(env, names, **owner)
+    assert not writes
 
 
 def test_desktop_jack_labels_match_ardour(tmp_path, monkeypatch):
@@ -1223,6 +1279,8 @@ def test_private_pipewire_refuses_incomplete_or_ambiguous_install(tmp_path):
 
 @pytest.mark.parametrize("libdir", [None, "lib", "lib64", "lib/test-linux-gnu"])
 def test_private_graph_scope(tmp_path, monkeypatch, libdir):
+    labels = Mock()
+    monkeypatch.setattr(audio, "label_stereo_ports", labels)
     policy = tmp_path / "policy.conf"
     policy.touch()
     monkeypatch.setattr(audio, "policy_dir", lambda path: tmp_path)
@@ -1259,6 +1317,8 @@ def test_private_graph_scope(tmp_path, monkeypatch, libdir):
     ])
     try:
         asyncio.run(session.connect(0, 1))
+        labels.assert_called_once_with(session.env, {"source": "oa_line", "sink": "oa_monitor"},
+                                       bridge_pid=session.launch.return_value.pid)
         assert session.command.await_count == (3 if prefix else 2)
         assert session.launch.call_args.kwargs["env"] is env
         session.start_pcm("test", 0, 1)

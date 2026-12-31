@@ -150,7 +150,7 @@ The following values are integer control positions. For `set`, the slot must exp
 | 88RS and 88RS Legacy | `lf`, `lmf`, `hmf`, `hf` | 0 through 32768 by 256. The center is 16384. |
 | 88RS and 88RS Legacy | `eq` | 0 selects OUT and 1 selects IN. |
 
-For the full set of available parameters, read `fx --json status` and use the exact IDs and positions under `capabilities`. Newer 88RS profiles include the gate, compressor, filters and routing. Earlier profiles expose only the five EQ controls. The additional banks have been tested with recorded setter sequences offline. They still need confirmation on the Twin.
+For the full set of available parameters, read `fx --json status` and use the exact IDs and positions under `capabilities`. Newer 88RS profiles include the gate, compressor, filters and routing. Earlier profiles expose only the five EQ controls. Both editions produced [EQ and high-pass changes on the Twin](../driver/twin-service/README.md#console-input-inserts). The gate, compressor and routing changes have only been checked against recorded setter sequences offline.
 
 Results `status`, `confirmed`, `updated` and `unchanged` exit successfully, as does `closed` for a subscription. `updated` covers a local change such as clearing a bypassed slot. A nonzero exit means stop and inspect the result.
 

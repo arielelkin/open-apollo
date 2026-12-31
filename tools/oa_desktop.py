@@ -18,7 +18,7 @@ from oa_twin_mkii import DESKTOP_ENDPOINTS
 # standalone CLI zipapp carries the same module at its archive root.
 if Path(__file__).is_file():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "mixer-engine"))
-from pipewire_dump import graph_objects
+from pipewire_dump import graph_objects, label_stereo_ports
 
 STREAMS = {"sink": "sink_inputs", "source": "source_outputs"}
 # Compatibility for clients of the original Twin desktop command.
@@ -507,6 +507,7 @@ class Desktop:
                     self.require_links(deadline)
                 else:
                     self.check()
+            label_stereo_ports(self.env, self.names, published=self.published)
             return self
         except BaseException:
             self.close(starting=True)

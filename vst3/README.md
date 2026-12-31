@@ -69,8 +69,9 @@ pair. The PCM tests check the captured channel map and reject writes
 outside the selected outputs. Simulated DAW clients check independent
 automation, delay alignment, a stalled client, a fifth waiting processor
 and reuse of a middle slot. On the Twin all four paths calibrated,
-and 1176LN Legacy and Gray started. Only the two-lane session has
-verified simultaneous effect audio.
+and 1176LN Legacy and Gray started. The four-lane tests below cover
+two serial mono inserts and a stereo bus alongside a monitored input.
+The largest combination measured here used three of the four units.
 
 ### More than one effect on a track
 
@@ -80,13 +81,19 @@ automation and per-instance settings. Use a mono track for two mono
 inserts in sequence. A stereo host may ask for two mono instances per
 insert. Check the instance count before allocating the remaining lanes.
 
-Two instances of the actual 1176LN Legacy VST3 passed a software test
-with separate simulated returns. Swapping the order changed the result,
-all four bypass combinations worked and recalled edits remained
-independent. Each reported 12,288 frames of latency. At 48 kHz their
-combined delay is 512 ms. Leave DAW delay compensation on for playback
-and use direct monitoring for tracking. The serial case still needs a
-Twin and DAW check.
+Leave delay compensation on for playback. Each 1176LN Legacy reports
+12,288 frames at 48 kHz. Two in series report 24,576 frames (512 ms).
+Compensation aligns playback and prints. For live tracking, use the
+Twin's direct send and leave software monitoring off for that input.
+
+Ardour 8.4 ran two mono 1176LN Legacy inserts in series on a Twin MkII
+DUO at 48 kHz with 512-frame blocks. Both bypassed, the real-time track
+print matched the source sample for sample. The first alone reduced
+the test tone by 2.49 dB, the second by 6.24 dB and both by 8.73 dB.
+After saving and reopening, the processed print matched the first
+across all 417,792 samples. These low-level tones checked independent
+Output settings and bypass. A separate software test used different
+simulated returns to check that reversing the order changed the sound.
 
 CS-1 and RealVerb-Pro require a quiet return before reuse. Removing
 an insert disconnects its audible return immediately. The service keeps
@@ -173,8 +180,36 @@ Internal pilots measured 3,827 frames on both EQ channels. Both
 inserts retired and the pools returned to their initial usage while the
 same desktop streams continued. Transport stayed stopped. This trial
 covered routing, calibration and release. EQ response on program
-material, automation and stereo export still need device tests. The
-other eligible stereo profiles have software coverage.
+material, automation and stereo export still need device tests.
+
+**For a parallel effect in Ardour, use internal aux sends.** Route
+the source tracks and the return bus to the same stereo Master.
+Add a post-fader internal send on each source to the return bus.
+To print the effect alone, record the return bus outputs onto a new
+stereo track. Leave the print track's outputs disconnected during the
+pass to avoid doubling the return. Keep automatic delay compensation
+enabled. Keep Master connected to its listening destination even when
+printing silently. Mute the physical monitors for silent work.
+
+In [Ardour 9.8](https://github.com/Ardour/ardour/blob/9.8/libs/ardour/route.cc#L4063-L4109)
+the downstream route matters for latency compensation. In a direct
+track-to-bus print with a disconnected Master, both channels landed
+12,288 samples late, even in bypass. Connecting Master to a destination
+removed the entire offset. The internal sends above also aligned with
+Master disconnected. Leave the plug-in delay unchanged. Manually
+subtracting it would shift a correctly compensated recording.
+
+With internal sends, the stereo 1176LN Legacy on a Twin MkII DUO
+changed the two test tones by −2.49 dB each. Both bypassed and
+processed onsets aligned with their sources on both channels. The
+same timing held while a physical Neve 88RS Legacy input was monitored
+in MON. These were real-time bus recordings in Ardour 8.4 at 48 kHz.
+A separate test used Ardour 9.8, the stereo VST3 and simulated DSP
+returns with distinct left and right gains. Bypass, processed playback,
+reopening and a ten-second real-time Master export all aligned to the
+source on both channels. The reloaded bus print matched the original
+exactly. A full stereo export on the Twin and audio through other
+stereo effects still need hardware checks.
 
 ### Printing the mix
 
@@ -210,9 +245,10 @@ taking or returning DSP capacity. Project snapshots remember the release
 choice. Hosts that omit the stream type also recall that choice when
 loading presets.
 
-This workflow needs the matching live broker and native editor. It has
-been exercised with software endpoints. Host recall, physical release
-and reloading during a real mixing session still need a Twin check.
+This workflow needs the matching live broker and native editor.
+**Release DSP** and **Resume DSP** have software coverage. The hardware
+recall test above reopened active inserts. Saving a released insert and
+resuming it after reopening still needs a Twin check.
 Use inserts matching the track width. Some hosts replicate a mono
 plug-in on stereo tracks and show only one instance's editor.
 
@@ -745,9 +781,11 @@ parameter IDs and five-control presets remain readable. Expanding a preset
 applies factory values for the additional controls.
 
 Offline sweeps compare the emitted words, marker order, readbacks and
-position vectors to the native mono setters. The additional controls
-still need hardware validation, including the gate's expander latch and
-wet/dry comparisons on each route.
+position vectors to the native mono setters. Both [physical input
+profiles](../driver/twin-service/README.md#console-input-inserts) produced
+measurable EQ and high-pass changes. DAW audio, the gate's expander
+latch and the other dynamics and routing controls still need hardware
+validation.
 
 ### BX 20 startup and tails
 

@@ -18,6 +18,8 @@ import subprocess
 import tempfile
 import time
 
+from pipewire_dump import label_stereo_ports
+
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 BRIDGE = Path(__file__).resolve().parent / "audio" / "oa-pw-duplex"
 INSERT_BRIDGE = BRIDGE.with_name("oa-1176-desktop")
@@ -577,6 +579,8 @@ class Supervisor:
                 "unexpected stereo graph")
         if self.graph_env is not self.env:
             require_async_endpoints(await self.command("pw-dump"))
+        await asyncio.to_thread(label_stereo_ports, self.env, {"source": "oa_line", "sink": "oa_monitor"},
+                                bridge_pid=bridge.pid)
 
     async def require_isolation(self, card):
         # Use the normal supervised command loop. udevadm may take longer
