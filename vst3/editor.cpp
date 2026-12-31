@@ -215,11 +215,13 @@ void footer(cairo_t* c, const Values& v, const Signal& signal, int current, bool
 }
 
 #ifdef OA_CLASSIC_PANEL
-// Rev A and AE have only four physical buttons for eleven host ratios.
-constexpr int lastRatio = 10;
+// Four physical buttons omit ALL on the SE and combined ratios on Rev A and AE.
+constexpr bool seRatios = knobCount == 5 && maxima[4] == 4;
+constexpr int lastRatio = seRatios ? 4 : 10;
 constexpr bool ratioBank = knobCount == 5 && maxima[4] == lastRatio;
 constexpr Button ratioArea(int i) {
-    return {15 + 72 * i, 69, 222, 255};
+    constexpr int stride = seRatios ? 158 : 72;
+    return {15 + stride * i, stride - 3, 222, 255};
 }
 constexpr int ratioHit(int px, int py) {
     for (int i = 0; i <= lastRatio; ++i)
@@ -228,8 +230,8 @@ constexpr int ratioHit(int px, int py) {
     return noEdit;
 }
 static_assert(ratioArea(lastRatio).x + ratioArea(lastRatio).w < width);
-static_assert(ratioHit(49, 239) == 0 && ratioHit(409, 239) == 5 && ratioHit(769, 239) == lastRatio);
-static_assert(ratioHit(84, 239) == noEdit && ratioHit(49, 255) == noEdit);
+static_assert(ratioHit(49, 239) == 0 && ratioHit(409, 239) == lastRatio / 2 && ratioHit(769, 239) == lastRatio);
+static_assert(ratioHit(ratioArea(1).x - 1, 239) == noEdit && ratioHit(49, 255) == noEdit);
 
 void readouts(cairo_t* c, double scale, const std::array<float, 5>& values, int active) {
     cairo_save(c);

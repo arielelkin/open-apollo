@@ -57,7 +57,18 @@ pub(super) fn draw(
         }
         // Keep all confirmed choices available, including combinations
         // without a dedicated button on the face.
-        (face.inset(3., art.h, 3., 0.), positions.len())
+        let mut row = face.inset(3., art.h, 3., 0.);
+        if matches!(fx.effect, InputEffect::Catalog("1176se" | "1176sest")) {
+            // The four printed ratio buttons have no separate ALL position.
+            let width = (row.w / 6.).min(72.);
+            let all = row.inset(row.w - width + 3., 2., 3., 2.);
+            ui.fill(all, if positions[4] == 4 { AMBER } else { LINE });
+            fit_label(ui, all, "ALL", 14., if positions[4] == 4 { BASE } else { TEXT }, Align::Center);
+            let (id, kind) = control(4, Some(1.));
+            ui.hit(all, id, kind);
+            row.w -= width;
+        }
+        (row, positions.len())
     } else {
         let heading_height = if face.h < 210. { 24. } else { 40. };
         let heading = Rect { h: heading_height, ..face }.inset(12., 0., 12., 0.);

@@ -217,7 +217,7 @@ mod tests {
     fn unavailable_classic_uses_builtin_face() {
         let (mut width, mut height) = (0, 0);
         unsafe {
-            let panel = oa_classic_create(c"la2ast".as_ptr(), &mut width, &mut height);
+            let panel = oa_classic_create(c"unknown".as_ptr(), &mut width, &mut height);
             assert!(panel.is_null());
             assert_eq!((width, height), (0, 0));
             oa_classic_destroy(panel);
@@ -227,7 +227,7 @@ mod tests {
     #[test]
     #[ignore = "requires imported optical artwork"]
     fn installed_optical_host_round_trip() {
-        for key in [c"gray", c"grayst", c"silver", c"silverst", c"la2", c"la2st"] {
+        for key in [c"gray", c"grayst", c"silver", c"silverst", c"la2", c"la2st", c"la2a", c"la2ast"] {
             let (mut width, mut height) = (0, 0);
             unsafe {
                 let panel = oa_classic_create(key.as_ptr(), &mut width, &mut height);
@@ -241,10 +241,19 @@ mod tests {
                 let mut step = 0.;
                 let la2 = key == c"la2" || key == c"la2st";
                 let y = if la2 { 178. } else { 154. };
-                for (x, y, i) in [(678., y, 0), (272., y, 1), (148., 178., if la2 { 2 } else { 3 })] {
+                for (x, y, i) in [(678., y, 0), (272., y, 1)] {
                     assert_eq!(oa_classic_hit(panel, x, y, &values, &mut step), i);
                     assert_eq!(step, -1.);
                 }
+                let emphasis = if key == c"la2a" || key == c"la2ast" {
+                    -1
+                } else if la2 {
+                    2
+                } else {
+                    3
+                };
+                assert_eq!(oa_classic_hit(panel, 148., 178., &values, &mut step), emphasis);
+                assert_eq!(step, -1.);
                 if la2 {
                     assert_eq!(oa_classic_hit(panel, 98., 178., &values, &mut step), -1);
                 } else {
@@ -263,14 +272,15 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires imported 1176 Rev A and AE artwork"]
+    #[ignore = "requires imported 1176 Rev A, AE and SE artwork"]
     fn installed_fet_host_round_trip() {
-        for key in [c"reva", c"revast", c"ae", c"aest"] {
+        for key in [c"reva", c"revast", c"ae", c"aest", c"1176se", c"1176sest"] {
             let (mut width, mut height) = (0, 0);
             unsafe {
                 let panel = oa_classic_create(key.as_ptr(), &mut width, &mut height);
                 assert!(!panel.is_null(), "{key:?}");
-                assert_eq!((width, height), (950, 175));
+                let se = key == c"1176se" || key == c"1176sest";
+                assert_eq!((width, height), (950, if se { 172 } else { 175 }));
                 let mut pixels = vec![0; (width * height * 16) as usize];
                 let values = [0.5; 5];
                 assert_eq!(oa_classic_render(panel, pixels.as_mut_ptr(), pixels.len(), &values, 4), 1);
@@ -279,9 +289,9 @@ mod tests {
                     assert_eq!(oa_classic_hit(panel, x, y, &values, &mut step), i as i32);
                     assert_eq!(step, -1.);
                 }
-                for (y, ratio) in [(40., 0.4), (71., 0.3), (100., 0.2), (129., 0.1)] {
+                for (i, y) in [129., 100., 71., 40.].into_iter().enumerate() {
                     assert_eq!(oa_classic_hit(panel, 597., y, &values, &mut step), 4);
-                    assert_eq!(step, ratio);
+                    assert_eq!(step, if se { i as f32 / 4. } else { (i + 1) as f32 / 10. });
                 }
                 for (x, y) in [(231., 49.), (231., 125.), (834., 40.)] {
                     assert_eq!(oa_classic_hit(panel, x, y, &values, &mut step), -1);

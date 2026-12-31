@@ -429,15 +429,19 @@ mod tests {
         for fx in [
             bank::<4>("gray"), bank::<4>("grayst"), bank::<4>("silver"),
             bank::<4>("silverst"), bank::<3>("la2"), bank::<3>("la2st"),
+            bank::<3>("la2a"), bank::<3>("la2ast"),
         ] {
             check_installed_controls(fx);
         }
     }
 
     #[test]
-    #[ignore = "requires locally imported Rev A and AE"]
+    #[ignore = "requires locally imported Rev A, AE and SE"]
     fn installed_fet_controls_follow_the_selected_slot() {
-        for fx in [bank::<5>("reva"), bank::<5>("revast"), bank::<5>("ae"), bank::<5>("aest")] {
+        for fx in [
+            bank::<5>("reva"), bank::<5>("revast"), bank::<5>("ae"), bank::<5>("aest"),
+            bank::<5>("1176se"), bank::<5>("1176sest"),
+        ] {
             check_installed_controls(fx);
         }
     }
@@ -472,14 +476,17 @@ mod tests {
             keyboard.key(&ui.hits, NamedKey::Tab, false);
             assert_eq!(keyboard.key(&ui.hits, NamedKey::Enter, false)[0].id(), &ui.hits.last().unwrap().id);
             if effect.count() == 5 {
-                assert_eq!(regions.len(), 8);
-                for step in 1..=4 {
+                let last = effect.maximum(4);
+                let se = last == 4;
+                assert_eq!(regions.len(), if se { 9 } else { 8 });
+                if se { assert!(labels.contains(&"ALL")); }
+                for step in u16::from(!se)..=4 {
                     assert!(regions.iter().any(|h| h.id.control == Control::PluginStep(4, step)));
                 }
                 let id = &cells[4].id;
-                for step in 0..=10 {
+                for step in 0..=last {
                     editor.edit(&Action::GestureBegin(id.clone()));
-                    editor.edit(&Action::Set(id.clone(), step as f64 / 10.));
+                    editor.edit(&Action::Set(id.clone(), step as f64 / last as f64));
                     let edit = editor.edit(&Action::GestureEnd(id.clone()));
                     assert_eq!(edit, (step != fx.positions[4]).then_some((4, step)));
                 }
