@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Oxford stereo route, grid replay and optional private sparse SERVICE checks."""
+"""Stereo route, grid replay and optional private sparse SERVICE checks."""
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,8 +16,8 @@ from tools import build_grid_stereo as build
 from tools.build_virtual import Transcript, digest, encoded
 
 
-@pytest.mark.parametrize("key,code,size", (("inflatorst", 50, 40), ("envolutionst", 51, 140)))
-def test_native_grid_requires_stereo_route_and_matching_title_and_pair(key, code, size):
+@pytest.mark.parametrize("key,code", (("inflatorst", 50), ("envolutionst", 51), ("maagst", 54)))
+def test_native_grid_requires_stereo_route_and_matching_title_and_pair(key, code):
     variant = grid.STEREO[key]
     spec = CATALOG[variant]
     stereo = grid_stereo.for_key(key)
@@ -42,7 +42,13 @@ def test_native_grid_requires_stereo_route_and_matching_title_and_pair(key, code
             edit = table.plan(tuple(target))
             if edit is None:
                 continue
-            assert len(edit.words) == size and edit.words[3] == edit.words[-1] == 2 + 3 * len(records)
+            if key == "maagst":
+                assert len(edit.words) == (12 if index in (5, 6) else 4)
+                offsets = [25, 35] if index in (5, 6) else [36 if index == 7 else 30 + index]
+                assert [o for _, o, _ in edit.after] == offsets
+            else:
+                assert len(edit.words) == (40 if key == "inflatorst" else 140)
+                assert edit.words[3] == edit.words[-1] == 2 + 3 * len(records)
             ops = [*(["read", *span] for span in edit.before), ["write", list(edit.words)],
                    *(["read", *span] for span in edit.after)]
             records.append((index, edit.values, ops))
@@ -70,12 +76,14 @@ def test_native_grid_requires_stereo_route_and_matching_title_and_pair(key, code
         build.compile_plans(stereo, plans[0], (right, records[:-1], spec))
     for _, edits, _ in plans:
         write, = (op for op in edits[0][2] if op[0] == "write")
-        write[1][-1] += 1
+        write[1][2] = 1
     with pytest.raises(ValueError, match="transaction differs"):
         build.compile_plans(stereo, *plans)
 
 
-@pytest.mark.parametrize("key,session", (("inflator", build.Inflator), ("envolution", build.Envolution)))
+@pytest.mark.parametrize("key,session", (
+    ("inflator", build.Inflator), ("envolution", build.Envolution), ("maag", build.Maag),
+))
 def test_unexposed_controls_must_match_the_factory_preset(key, session):
     spec = CATALOG[key]
     preset = session.hidden.copy()
@@ -94,7 +102,9 @@ def test_unexposed_controls_must_match_the_factory_preset(key, session):
                                         hidden=session.hidden))
 
 
-@pytest.mark.parametrize("key,count,delay", (("inflatorst", 1114, 200), ("envolutionst", 1159, 178)))
+@pytest.mark.parametrize("key,count,delay", (
+    ("inflatorst", 1114, 200), ("envolutionst", 1159, 178), ("maagst", 353, 200),
+))
 @pytest.mark.parametrize("pair", (0, 1))
 def test_private_rehearsal(key, count, delay, pair):
     variable = "OA_TEST_" + key.upper()
@@ -140,7 +150,7 @@ def test_private_rehearsal(key, count, delay, pair):
             assert not driver.calls
     assert len(records) == count and table.values == table.initial
     assert build.grid.compile_records(key, spec, calls, records) == raw
-    driver.memory[7, 7] ^= 1
+    driver.memory[table.observations[0][:2]] ^= 1
     with pytest.raises(RuntimeError, match="prior coefficients"):
         controls.service((0, *table.values[1:]))
     with pytest.raises(RuntimeError, match="retired"):

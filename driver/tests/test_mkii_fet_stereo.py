@@ -13,9 +13,10 @@ def paired_source(monkeypatch):
     driver = stereo.stereo_source(monkeypatch)
     body = khost.body
     profiles = body("ua_mkii_classic.h")
+    # Keep synthetic link words above the editable 1176 control ranges.
     rows = [[1, 10, 0xffffffff, 0], [1, 30, 6, 0],
             *[[3, 2048, 0x01000000 + k, 2] for k in (14, 15, 6, 7)],
-            [1, 220, 8, 0], *[[1, 51, 0x06000000 + k, 0] for k in range(7, 10)]]
+            [1, 220, 8, 0], *[[1, 51, 0x06000000 + k, 0] for k in range(200, 209)]]
     code = driver + stereo.PAIR_IO + 'static struct ua_plugin_private test_rows[] = {' + ','.join(
         '{' + ','.join(map(str, r)) + '}' for r in rows) + '};\n'
     ln_rows = rows[:6] + [
@@ -26,7 +27,7 @@ def paired_source(monkeypatch):
     # Give the two 2120 test recipes distinct bodies under the same board ID.
     pins = {}
     for index, (rid, delay) in enumerate(((2070, 200), (2120, 145), (2120, 145), (2121, 200), (2204, 178),
-                                          (2054, 200), (2080, 200))):
+                                          (2054, 200), (2080, 200), (2153, 200))):
         cmd = [0x14000a, 0, 0xa4, 0x40000000, 2, 2, 0x22, 2, 0x83e, rid,
                0x140007, 0x01000000, 0xc, 0x40000000, 2, 2, 256,
                0x140004, 0x01000010, 0, delay,
@@ -35,9 +36,9 @@ def paired_source(monkeypatch):
             render_id=rid, scratch=[512, 288, 0], private_rows=ln_rows if rid == 2054 else rows, commands=cmd,
             resources=[live.module(64, 0xf00001, 0x02000000, 3), live.module(60, 0xf00002, 1, 2)])))
         code += live.strips.c_words(f"recipe{index}", cmd).replace("const ", "")
-    profiles, n = re.subn(r'(\.id = (2070|2120|2121|2204|2054|2080), .*\.stereo = true,\s*\.pin = ")[0-9a-f]{64}',
+    profiles, n = re.subn(r'(\.id = (2070|2120|2121|2204|2054|2080|2153), .*\.stereo = true,\s*\.pin = ")[0-9a-f]{64}',
                           lambda match: match[1] + pins[match[2]].pop(0), profiles)
-    assert n == 7
+    assert n == 8
     # Compare Envolution's locked envelope words to synthetic zeros.
     profiles = profiles.replace("c78d4628e9bc854028dd60de0a59dc119594d029d025bec58883c79aef36e8ce",
                                 hashlib.sha256(bytes(8 * 4)).hexdigest())
@@ -61,9 +62,10 @@ def paired_source(monkeypatch):
     assert len(words) == 500
     code += live.strips.c_words("timing", words).replace("const ", "")
     from grid_table import LAYOUTS
-    for key, ones, size in (("inflator", (10, 11), 40), ("envolution", (8, 9), 140)):
+    for key, group, ones, size in (("inflator", 0, (10, 11), 40), ("envolution", 0, (8, 9), 140),
+                                   ("maag", 5, (35,), 12)):
         words = []
-        for row, offset, count in LAYOUTS[key].groups[0].writes:
+        for row, offset, count in LAYOUTS[key].groups[group].writes:
             data = [2] if not count else [0x3f800000 if offset + i in ones else 0 for i in range(count)]
             words.extend(_encode(row, offset, data))
         assert len(words) == size
@@ -72,7 +74,7 @@ def paired_source(monkeypatch):
 
 
 def test_paired_inserts(monkeypatch):
-    for key in ("1176sest", "revast", "aest", "inflatorst", "envolutionst", "lnst", "neve88legst"):
+    for key in ("1176sest", "revast", "aest", "inflatorst", "envolutionst", "lnst", "neve88legst", "maagst"):
         assert f'MODULE_INFO(mkii_{key}, "1");' in csrc.source("ua_core.c")
     live.swap.run(paired_source(monkeypatch) + r'''
 #define W(w,v) 0x140004, 0x06000000|(w), 0, v
@@ -91,6 +93,7 @@ static const struct test_recipe recipes[]={
     {recipe4, envolution, ARRAY_SIZE(envolution), 51, 2, 5, 71},
     {recipe5, ln_frame, ARRAY_SIZE(ln_frame), 49, 17, 20, 161},
     {recipe6, eq, ARRAY_SIZE(eq), 52, 130, 133, 7},
+    {recipe7, maag, ARRAY_SIZE(maag), 54, 1, 1, 7},
 };
 static struct ua_plugin_instance request(const struct test_recipe *profile, unsigned first)
 {
@@ -206,12 +209,19 @@ static void run(const struct test_recipe *profile)
         } else {
             assert(!edit_bx(&q,data,n) && in->mkii_sequence==profile->next);
         }
-        assert(edit_bx(&q,data,n)==-EPERM);
+        assert(edit_bx(&q,data,n)==(data==maag ? 0 : -EPERM));
         assert(read_bx(&q,6,1,width,1)==-EPERM);
         if (data==eq) {
             assert(!read_bx(&q,6,14,width,1));
         } else if (data==gain || data==timing) {
             assert(!read_bx(&q,6,data==timing ? 133 : 17,width,1));
+        } else if (data==maag) {
+            const u32 zeros[13]={};
+            assert(!read_bx(&q,13,25,zeros,13) && read_bx(&q,13,25,zeros,12)==-EPERM);
+            u32 scalar[]={0x140004,0x0d00001e,0,ONE};
+            assert(!edit_bx(&q,scalar,4) && in->mkii_sequence==1);
+            scalar[3]=0;
+            assert(edit_bx(&q,scalar,4)==-EPERM);
         } else if (!ln) {
             const u32 zeros[16]={};
             unsigned len=data==inflator ? 10 : 16;

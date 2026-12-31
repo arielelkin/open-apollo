@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Compile and replay both Virtual pairs from one native Oxford stereo map."""
+"""Compile and replay both Virtual pairs from one native stereo grid map."""
 from functools import partial
 import json
 from pathlib import Path
@@ -34,9 +34,17 @@ class Envolution(paired.Rehearsal):
     }
 
 
+class Maag(paired.Rehearsal):
+    effect_id = 2153
+    latency = 0
+    load = 250
+    setting = "Medium"
+    hidden = {8: (10000, 10000)}
+
+
 def learn(stereo, path, store, dsp, pair):
     key = grid_table.STEREO[stereo.KEY]
-    session = {"inflator": Inflator, "envolution": Envolution}[key]
+    session = {"inflator": Inflator, "envolution": Envolution, "maag": Maag}[key]
     spec = json.loads((v.ROOT / "vst3/classics.json").read_bytes())[key]
     entry = v.checked_entry(json.loads((store / "manifest.json").read_bytes()), key, spec)
     mapper = partial(paired.mapped, latency=session.latency, load=session.load)

@@ -678,7 +678,7 @@ replay. Neither check measures audio, hardware capacity or timing.
 Confirm channel separation, linked gain reduction and return delay
 on the device before relying on these profiles.
 
-### Rehearsing a paired Oxford processor offline
+### Rehearsing Oxford processors and Maag EQ4 in stereo offline
 
 Use the stereo runtime bundle from the [mapping step](#building-additional-mono-profiles-offline)
 for each selected title. The stereo compiler reads the native 48 kHz map
@@ -689,27 +689,34 @@ the mono compiler. Each output directory must be new.
 | --- | --- | --- | --- | --- | --- | --- |
 | Oxford Inflator | `inflatorst` | 50 | 2121 | 0 samples | 200 samples | 1,114 |
 | Oxford Envolution | `envolutionst` | 51 | 2204 | 22 samples | 178 samples | 1,159 |
+| Maag EQ4 | `maagst` | 54 | 2153 | 0 samples | 200 samples | 353 |
 
 ```bash
 (
   set -e
   umask 077
-  for key in inflator envolution; do
+  for key in inflator envolution maag; do
+    case "$key" in
+      maag) title=maag-eq4 ;;
+      *) title=oxford-$key ;;
+    esac
     python3 -B mixer-engine/tools/build_grid_stereo.py --key "${key}st" \
-      --bundle "$WORK/maps-$key/oxford-$key-stereo-runtime-bundle.json" \
+      --bundle "$WORK/maps-$key/$title-stereo-runtime-bundle.json" \
       --sdk "$WIN/Windows/System32/UAD2SDK.dll" --dsp "$WORK/firmware/dsp" \
       --module-store "$WORK/plugins" --out "$WORK/${key}st"
   done
   cd mixer-engine
   OA_TEST_INFLATORST="$WORK/inflatorst" OA_TEST_ENVOLUTIONST="$WORK/envolutionst" \
-    python3 -B -m pytest -q tests/test_grid_stereo.py
+    OA_TEST_MAAGST="$WORK/maagst" python3 -B -m pytest -q tests/test_grid_stereo.py
 )
 ```
 
 The compiler checks all seven Inflator controls and 19 Envolution controls,
-including both tilt and slope combinations. It compares every ordered
-write and readback on Virtual 1/2 and 3/4. The `12` and `34` directories
-contain separate startup and control digests for a single stereo effect.
+including each envelope’s paired tilt and slope settings. On Maag EQ4
+it checks eight controls, including all 126 combinations of Air Gain
+and Air Band. The compiler compares every ordered write and readback
+on Virtual 1/2 and 3/4. The startup and control bank in each directory
+(`12` or `34`) are pinned to one title and one pair.
 Keep both plans private. Each CREATE requires a fresh board grant.
 These tests use sparse memory. Audio separation, linked processing,
 available DSP capacity and measured delay still require device tests.

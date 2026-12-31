@@ -8,9 +8,9 @@ from typing import NamedTuple
 from classic_table import Edit, _encode, _observe, _startup_hash, stereo_pair
 
 
-# The stereo Oxford setters share the mono geometry. Keep their routes,
+# These stereo setters share the mono geometry. Keep their routes,
 # starts and banks separate, even when the coefficient cells are identical.
-STEREO = {"inflatorst": "inflator", "envolutionst": "envolution"}
+STEREO = {"inflatorst": "inflator", "envolutionst": "envolution", "maagst": "maag"}
 
 
 class Group(NamedTuple):

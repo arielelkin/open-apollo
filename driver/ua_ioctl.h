@@ -1211,7 +1211,9 @@ struct ua_plugin_private {
  * start at 12 and advance by six for timing, three otherwise.
  * mkii_inflatorst=1 and mkii_envolutionst=1 add the stereo Oxford
  * recipes. Both use the same width checks and republish the full
- * control bank per edit, starting at 2 and advancing by three. */
+ * control bank per edit, starting at 2 and advancing by three.
+ * mkii_maagst=1 adds stereo Maag EQ4 with the same width checks,
+ * unsequenced scalar edits and a combined Air Gain and Band update. */
 #define UA_PLUGIN_CREATE_F_STAGE	(1u << 2)
 /* START/STAGE chain: Mic carrier followed by one to four licensed effects. */
 #define UA_PLUGIN_CREATE_F_CHAIN	(1u << 3)
