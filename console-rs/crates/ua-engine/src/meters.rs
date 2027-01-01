@@ -57,6 +57,8 @@ pub enum MeterProperty {
 /// One meter's atomics.
 #[derive(Debug)]
 pub struct MeterSlot {
+    // Keep availability in the same atomic as the sample so a concurrent
+    // null cannot produce a spurious, available floor reading.
     level: AtomicU32,
     peak: AtomicU32,
     clip: AtomicBool,
@@ -66,7 +68,7 @@ pub struct MeterSlot {
 impl Default for MeterSlot {
     fn default() -> Self {
         MeterSlot {
-            level: AtomicU32::new(MeterReading::FLOOR.to_bits()),
+            level: AtomicU32::new(f32::NAN.to_bits()),
             peak: AtomicU32::new(MeterReading::FLOOR.to_bits()),
             clip: AtomicBool::new(false),
             updates: AtomicU32::new(0),
@@ -75,28 +77,43 @@ impl Default for MeterSlot {
 }
 
 impl MeterSlot {
+    fn level_db(&self) -> Option<f32> {
+        let level = f32::from_bits(self.level.load(Relaxed));
+        level.is_finite().then_some(level)
+    }
+
     pub fn reading(&self) -> MeterReading {
+        self.reading_at(self.level_db().unwrap_or(MeterReading::FLOOR))
+    }
+
+    fn reading_if_available(&self) -> Option<MeterReading> {
+        Some(self.reading_at(self.level_db()?))
+    }
+
+    fn reading_at(&self, level_db: f32) -> MeterReading {
         MeterReading {
-            level_db: f32::from_bits(self.level.load(Relaxed)),
+            level_db,
             peak_db: f32::from_bits(self.peak.load(Relaxed)),
             clip: self.clip.load(Relaxed),
             updates: self.updates.load(Relaxed),
         }
     }
 
-    fn store(&self, r: MeterReading) {
+    fn store_measurement(&self, r: MeterReading) {
         self.level.store(r.level_db.to_bits(), Relaxed);
         self.peak.store(r.peak_db.to_bits(), Relaxed);
         self.clip.store(r.clip, Relaxed);
-        self.updates.store(r.updates, Relaxed);
     }
 
     fn apply(&self, prop: MeterProperty, value: &Value) {
         match prop {
-            MeterProperty::Level => self.level.store(
-                value.as_f32().unwrap_or(MeterReading::FLOOR).to_bits(),
-                Relaxed,
-            ),
+            MeterProperty::Level => {
+                let level = match value {
+                    Value::Number(db) => *db as f32,
+                    _ => f32::NAN,
+                };
+                self.level.store(level.to_bits(), Relaxed);
+            }
             MeterProperty::Peak => self.peak.store(
                 value.as_f32().unwrap_or(MeterReading::FLOOR).to_bits(),
                 Relaxed,
@@ -115,6 +132,11 @@ pub struct MeterHandle(Arc<MeterSlot>);
 impl MeterHandle {
     pub fn reading(&self) -> MeterReading {
         self.0.reading()
+    }
+
+    /// Like [`MeterStore::reading_if_available`], without locking the slot map.
+    pub fn reading_if_available(&self) -> Option<MeterReading> {
+        self.0.reading_if_available()
     }
 }
 
@@ -135,6 +157,8 @@ pub struct MeterStats {
 struct PulseTiming {
     last: Option<Instant>,
     intervals: VecDeque<f64>,
+    panel_tick: Option<i64>,
+    panel_advanced: Option<Instant>,
 }
 
 /// Thread-safe store of meter values (`Send + Sync`).
@@ -233,6 +257,25 @@ impl MeterStore {
                 }
             }
             t.last = Some(now);
+            // The first subscribe response can be cached. Only a strictly
+            // increasing integer after that proves the observer is running.
+            if let Value::Number(n) = value
+                && *n > 0.0
+                && *n < 9.0e15
+                && n.fract() == 0.0
+            {
+                let tick = *n as i64;
+                if let Some(previous) = t.panel_tick.replace(tick) {
+                    if tick > previous {
+                        t.panel_advanced = Some(now);
+                    } else if tick < previous {
+                        t.panel_advanced = None;
+                    }
+                }
+            } else {
+                t.panel_tick = None;
+                t.panel_advanced = None;
+            }
             return true;
         }
         let slot = self.slot(key);
@@ -244,16 +287,42 @@ impl MeterStore {
         true
     }
 
-    /// Seeds meters from a tree (initial values; does not count as pushes).
+    /// Replaces meter measurements from a tree, preserving handles and push statistics.
     pub fn seed(&self, tree: &Tree) {
-        for (path, prop) in tree.properties() {
-            let Some((key, mp)) = Self::meter_key(path) else {
-                continue;
-            };
-            if mp == MeterProperty::Pulse {
-                continue;
-            }
-            if let Some(v) = &prop.value {
+        self.seed_with_pushes(tree, &HashMap::new());
+    }
+
+    /// A disconnected engine cannot vouch for the next connection's heartbeat.
+    pub(crate) fn reset_progress(&self) {
+        let mut t = self.timing.lock().unwrap_or_else(|e| e.into_inner());
+        t.last = None;
+        t.panel_tick = None;
+        t.panel_advanced = None;
+    }
+
+    pub(crate) fn seed_with_pushes(&self, tree: &Tree, pushes: &HashMap<String, Value>) {
+        self.reset_progress();
+        // A new tree can omit whole lanes or individual properties on a reused path.
+        // Keep each slot's update count so the next push doesn't count it as active twice.
+        for slot in self.slots.read().unwrap_or_else(|e| e.into_inner()).values() {
+            slot.store_measurement(MeterReading { level_db: f32::NAN, ..MeterReading::SILENT });
+        }
+        // TreeLoad retained only pushes newer than their tree values. They were already counted.
+        let early = pushes.iter().map(|(path, v)| (path.as_str(), v));
+        let values = tree.properties().filter_map(|(path, p)| Some((path, p.value.as_ref()?)));
+        for (path, v) in values.chain(early) {
+            if let Some((key, mp)) = Self::meter_key(path)
+                && mp != MeterProperty::Pulse
+            {
+                // An observer can report a level while peak and clip are
+                // just device map defaults. Filter each field independently.
+                if let Some((device, _)) = path.strip_prefix("/devices/").and_then(|p| p.split_once('/'))
+                    && let Ok(device) = device.parse::<usize>()
+                    && tree.panel_restricted(device)
+                    && !tree.panel_reports(path)
+                {
+                    continue;
+                }
                 self.slot(key).apply(mp, v);
             }
         }
@@ -268,6 +337,12 @@ impl MeterStore {
             .get(key)
             .map(|s| s.reading())
             .unwrap_or(MeterReading::SILENT)
+    }
+
+    /// A reported floor is genuine silence. A missing or null level is unavailable.
+    /// Check connection and observer heartbeat separately for session freshness.
+    pub fn reading_if_available(&self, key: &str) -> Option<MeterReading> {
+        self.slots.read().unwrap_or_else(|e| e.into_inner()).get(key)?.reading_if_available()
     }
 
     /// Several readings under one lock acquisition (one per frame for a whole strip row).
@@ -286,6 +361,11 @@ impl MeterStore {
     /// A lock-free reader for `key` (the slot is created if the meter has not been seen yet).
     pub fn handle(&self, key: &str) -> MeterHandle {
         MeterHandle(self.slot(key))
+    }
+
+    /// Arrival time of the last advancing observer tick since the tree loaded.
+    pub fn last_panel_progress(&self) -> Option<Instant> {
+        self.timing.lock().unwrap_or_else(|e| e.into_inner()).panel_advanced
     }
 
     /// Latest `/MeterPulse` counter.
@@ -319,7 +399,8 @@ impl MeterStore {
 
     pub fn reset_stats(&self) {
         let mut t = self.timing.lock().unwrap_or_else(|e| e.into_inner());
-        *t = PulseTiming::default();
+        t.last = None;
+        t.intervals.clear();
         self.pushes.store(0, Relaxed);
         self.pulses.store(0, Relaxed);
         self.active.store(0, Relaxed);
@@ -335,16 +416,45 @@ impl MeterStore {
 
     /// Test and simulation hook: sets a reading directly.
     pub fn set(&self, key: &str, reading: MeterReading) {
-        self.slot(key).store(reading);
+        let slot = self.slot(key);
+        slot.store_measurement(reading);
+        slot.updates.store(reading.updates, Relaxed);
         self.generation.fetch_add(1, Relaxed);
     }
 
     /// Forgets every meter (handles keep their last values but stop updating).
     pub fn clear(&self) {
+        self.reset_progress();
         self.slots
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.generation.fetch_add(1, Relaxed);
     }
+}
+
+#[test]
+fn panel_heartbeat_requires_progress_after_tree_replacement() {
+    let store = MeterStore::new();
+    let tick = |n| {
+        store.ingest("/MeterPulse/value", &Value::Number(n));
+        store.last_panel_progress()
+    };
+    assert_eq!(tick(10.0), None);
+    assert_eq!(tick(10.0), None);
+    let progress = tick(11.0);
+    assert!(progress.is_some());
+    store.reset_stats();
+    assert_eq!(store.last_panel_progress(), progress);
+    assert_eq!(tick(11.0), progress);
+    store.seed(&Tree::new());
+    assert_eq!(store.last_panel_progress(), None);
+    assert_eq!(tick(12.0), None);
+    assert!(tick(13.0).is_some());
+    assert_eq!(tick(1.0), None);
+    assert_eq!(tick(1.5), None);
+    assert_eq!(tick(2.0), None);
+    assert!(tick(3.0).is_some());
+    store.ingest("/MeterPulse", &Value::Null);
+    assert_eq!(store.last_panel_progress(), None);
 }

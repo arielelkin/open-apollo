@@ -24,6 +24,59 @@ fn live_store(server: &MockEngine, options: Options) -> Store {
     store
 }
 
+/// A client can subscribe through the connection before Store drains the live tree.
+#[test]
+fn live_tree_keeps_newer_meter_reading() {
+    let key = "/test/meters/0";
+    let level = format!("{key}/MeterLevel");
+    let mut tree = ua_engine::Tree::new();
+    tree.set_value(&level, (-52.0).into());
+    let server = MockEngine::start(tree, MockOptions::default()).unwrap();
+    let mut store = Store::new();
+    store.connect(server.endpoint(), Options::default());
+    let connection = store.connection().unwrap();
+    wait_until("tree queued", T, || connection.status() == ConnectionState::Ready);
+
+    // This meter is outside the automatic subscriptions, so draining cannot trigger a second reply.
+    assert_eq!(store.meter(key).level_db, -52.0);
+    server.push(&level, -12.0);
+    connection.send(ua_engine::Command::Subscribe(format!("{level}/value"))).unwrap();
+    wait_until("meter before drain", T, || store.meter(key).level_db == -12.0);
+    store.drain();
+    assert_eq!(store.status(), &Status::Live);
+    assert_eq!(store.meter(key).level_db, -12.0);
+    assert_eq!(store.value(&level), Some(&Value::Number(-52.0)));
+}
+
+#[test]
+fn disconnect_invalidates_observer_progress_until_another_tick_on_the_new_connection() {
+    let mut tree = ua_engine::Tree::new();
+    tree.set_value("/devices/0/PanelReadOnly", true.into());
+    tree.set_value("/MeterPulse", 10.0.into());
+    let server = MockEngine::start(tree, MockOptions::default()).unwrap();
+    let options = Options { reconnect: false, console_hello: false, ..Options::default() };
+    let mut store = live_store(&server, options.clone());
+    wait_until("cached tick", T, || store.meters().stats().pulses == 1);
+    assert_eq!(store.meters().last_panel_progress(), None);
+    server.push("/MeterPulse", 11.0);
+    wait_until("live tick", T, || store.meters().last_panel_progress().is_some());
+
+    server.drop_clients();
+    drain_until(&mut store, "connection lost", T, |s| matches!(s.status(), Status::Failed(_)));
+    assert_eq!(store.meters().last_panel_progress(), None);
+    assert!(store.subscribed_paths().is_empty());
+
+    store.connect(server.endpoint(), options);
+    drain_until(&mut store, "cached tick after reconnect", T, |s| s.meters().stats().pulses == 3);
+    assert_eq!(store.meters().last_panel_progress(), None);
+    server.push("/MeterPulse", 12.0);
+    wait_until("new live tick", T, || store.meters().last_panel_progress().is_some());
+    store.disconnect();
+    assert_eq!(store.meters().last_panel_progress(), None);
+    assert!(matches!(store.status(), Status::Offline(_)));
+    assert!(server.write_commands().is_empty());
+}
+
 #[test]
 fn store_goes_live_read_only() {
     let server = mock(MockOptions::default());
@@ -234,6 +287,16 @@ fn reconnects_and_reloads() {
     let server = mock(MockOptions::default());
     let mut store = live_store(&server, Options { min_backoff: Duration::from_millis(100), ..Options::default() });
     let tree_rev = store.tree_revision();
+    // Live means the tree is installed. The mock may still be reading
+    // subscription frames when we drop the connection or count them.
+    let multi = || server.received_commands().iter().filter(|c| *c == "subscribe mode=multi").count();
+    wait_until("initial multi subscription", T, || multi() >= 1);
+    assert_eq!(multi(), 1);
+    // Keep an old edit under echo hold through the reconnect. It must
+    // not hide a push belonging to the newly installed tree.
+    let name = "/devices/0/inputs/0/Name";
+    store.set_echo_hold(T * 4);
+    store.commit(name, "Old edit");
     server.drop_clients();
     drain_until(&mut store, "drop noticed", T, |s| *s.status() != Status::Live);
     assert!(
@@ -242,10 +305,24 @@ fn reconnects_and_reloads() {
         store.status()
     );
     drain_until(&mut store, "live again", T, |s| *s.status() == Status::Live);
-    assert_eq!(server.received_commands().iter().filter(|c| *c == "subscribe mode=multi").count(), 2);
+    wait_until("reconnected multi subscription", T, || multi() >= 2);
+    assert_eq!(multi(), 2);
     assert_eq!(store.connection().unwrap().counters().connects, 2);
     assert_eq!(store.tree_revision(), tree_rev + 1);
     assert!(store.subscribed_paths().len() > 3000);
+    let value_path = format!("{name}/value");
+    wait_until("name subscribed on the new connection", T, || {
+        server
+            .received_commands()
+            .iter()
+            .rev()
+            .take_while(|c| *c != "subscribe mode=multi")
+            .any(|c| c.starts_with("subscribe {") && c.contains(&value_path))
+    });
+    server.push(name, "New push");
+    drain_until(&mut store, "new tree accepts pushes immediately", T, |s| {
+        s.value(name).and_then(Value::as_str) == Some("New push")
+    });
 }
 
 #[test]
@@ -484,4 +561,64 @@ fn engine_writes_switch_opens_and_closes_the_connection_gate() {
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(server.set_commands().len(), n);
     assert!(!store.connection().unwrap().allows_writes());
+}
+
+/// A subscription can deliver both before the root reply and while loading stubs.
+/// Keep the latest level and clip, clearing the previous session's peak.
+#[test]
+fn live_tree_keeps_a_meter_push_during_loading() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let key = "/test/meters/0";
+    let clip = format!("{key}/MeterClip/value");
+    let level = format!("{key}/MeterLevel/value");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port());
+    let mut store = Store::new();
+    store.meters().ingest(&format!("{key}/MeterPeakLevel"), &(-3.0).into());
+    let handle = store.meters().handle(key);
+    store.connect(endpoint, Options { send_identity: false, console_hello: false, ..Options::default() });
+    let client = store.connection().unwrap();
+    wait_until("loading", T, || client.status() == ConnectionState::Loading);
+    for path in [&clip, &level] {
+        client.send(ua_engine::Command::Subscribe(path.clone())).unwrap();
+    }
+
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(T)).unwrap();
+    let mut commands = BufReader::new(peer.try_clone().unwrap()).split(0);
+    let get = String::from_utf8(commands.next().unwrap().unwrap()).unwrap();
+    let id = get.split_once("func_id=").unwrap().1.split('&').next().unwrap();
+    for path in [&clip, &level] {
+        assert_eq!(commands.next().unwrap().unwrap(), format!("subscribe {path}").as_bytes());
+    }
+    let first = serde_json::json!({"path": clip, "data": false});
+    let clip_push = serde_json::json!({"path": clip, "data": true});
+    let level_push = serde_json::json!({"path": level, "data": -12.0});
+    write!(peer, "{first}\0{clip_push}\0{level_push}\0").unwrap();
+    wait_until("early meter pushes", T, || {
+        let r = handle.reading();
+        r.clip && r.level_db == -12.0
+    });
+
+    let mut tree = ua_engine::Tree::new();
+    tree.set_value(&level, (-24.0).into());
+    let mut root = tree.node_json("/");
+    root["children"]["other"] = serde_json::json!({});
+    let reply = serde_json::json!({"path": "/", "parameters": {"func_id": id}, "data": root});
+    write!(peer, "{reply}\0").unwrap();
+    let get = String::from_utf8(commands.next().unwrap().unwrap()).unwrap();
+    assert!(get.starts_with("get /other?"));
+    let id = get.split_once("func_id=").unwrap().1.split('&').next().unwrap();
+    let late = serde_json::json!({"path": level, "data": -10.0});
+    let stub = serde_json::json!({"path": "/other", "parameters": {"func_id": id}, "data": {"properties": {}}});
+    write!(peer, "{late}\0{stub}\0").unwrap();
+    drain_until(&mut store, "tree loaded", T, |s| s.status() == &Status::Live);
+    let r = handle.reading();
+    assert_eq!(store.value(&level), Some(&Value::Number(-24.0)));
+    assert!(r.clip, "lost a push while loading: {r:?}");
+    assert_eq!((r.level_db, r.peak_db, r.updates), (-10.0, ua_engine::MeterReading::FLOOR, 5));
+    let stats = store.meters().stats();
+    assert_eq!((stats.pushes, stats.active_meters), (5, 1));
 }

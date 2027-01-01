@@ -26,6 +26,16 @@ impl MeterPaths {
     pub fn new(base: impl Into<String>) -> MeterPaths {
         MeterPaths { base: base.into() }
     }
+
+    /// Physical meter lanes in the observer's display order. A spare
+    /// descriptor slot must not take the place of a reported lane.
+    pub fn reported<'a>(tree: &'a Tree, base: &str) -> impl Iterator<Item = Self> + 'a {
+        let meters = format!("{base}/meters");
+        tree.children(&meters).iter()
+            .map(move |k| Self::new(format!("{meters}/{k}")))
+            .filter(|lane| tree.panel_reports(&lane.level()))
+    }
+
     pub fn level(&self) -> String {
         format!("{}/MeterLevel", self.base)
     }
@@ -589,6 +599,28 @@ impl CueOutput {
     }
 }
 
+/// Physical readback paths on a panel observer. These include meter-only
+/// outputs and exclude dormant controls present only in the device map.
+/// A reported path can be temporarily unavailable in the live tree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReportedOutput {
+    pub base: String,
+    pub name: String,
+    /// Missing on some maps. A present but invalid value is kept as an empty string.
+    pub io_type: Option<String>,
+    pub meters: Vec<MeterPaths>,
+    pub level: Option<String>,
+    pub mute: Option<String>,
+    pub dim: Option<String>,
+    pub mono: Option<String>,
+}
+
+impl ReportedOutput {
+    pub fn has_switches(&self) -> bool {
+        self.mute.is_some() || self.dim.is_some() || self.mono.is_some()
+    }
+}
+
 /// A headphone output (`IOType` `Headphone`). No software level on x4/x8p (hardware knob).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeadphoneOutput {
@@ -693,7 +725,8 @@ pub struct Topology {
     pub device_name: Option<String>,
     pub device_online: bool,
     pub cascade_order: i64,
-    /// Every input strip (pairs folded), visible or not, excluding the talkback mic.
+    /// Every input strip, visible or not, excluding the talkback mic.
+    /// Stereo pairs fold together except for the panel observer's physical preamps.
     pub all_inputs: Vec<InputStrip>,
     /// The input strips Console shows, in order (the visible subset of `all_inputs`).
     pub inputs: Vec<InputStrip>,
@@ -701,6 +734,8 @@ pub struct Topology {
     pub cues: Vec<CueOutput>,
     pub headphones: Vec<HeadphoneOutput>,
     pub monitor: Option<MonitorOutput>,
+    /// Empty for regular engines. Populated during the same output discovery pass.
+    pub reported_outputs: Vec<ReportedOutput>,
     pub talkback: TalkbackPaths,
     pub cue_bus_count: usize,
 }
@@ -728,28 +763,32 @@ impl Topology {
             })
             .unwrap_or(4)
             .max(0) as usize;
+        let panel = tree.is_panel(device);
         let bld = Builder {
             tree,
             cue_bus_count: cue_count,
+            panel,
         };
 
-        // Inputs, folding stereo pairs into the left (even) input.
+        // The panel observer reports each preamp's own link bit, meter and
+        // direct send, even while linked or while the two bits disagree.
+        let fold_pair = |left: usize| {
+            let base = format!("{dev}/inputs/{left}");
+            b(tree, &format!("{base}/Stereo")) == Some(true)
+                && !(panel && tree.has_node(&format!("{base}/preamps/0")))
+        };
         let mut inputs = Vec::new();
         let mut talkback_strip = None;
         let indices = tree.indices(&format!("{dev}/inputs"));
         let has = |n: usize| indices.contains(&n);
         for &n in &indices {
             let base = format!("{dev}/inputs/{n}");
-            let stereo = b(tree, &format!("{base}/Stereo")).unwrap_or(false);
             // The right leg of a pair: its left input is linked, whatever its own `Stereo` says
             // (UA links both; a daemon may push the leader's flag first or alone).
-            if n % 2 == 1
-                && has(n - 1)
-                && b(tree, &format!("{dev}/inputs/{}/Stereo", n - 1)).unwrap_or(false)
-            {
+            if n % 2 == 1 && has(n - 1) && fold_pair(n - 1) {
                 continue;
             }
-            let right = (stereo && n % 2 == 0 && has(n + 1)).then_some(n + 1);
+            let right = (n % 2 == 0 && has(n + 1) && fold_pair(n)).then_some(n + 1);
             let strip = bld.input(device, n, base, right);
             if strip.kind == InputKind::Talkback {
                 talkback_strip = Some(strip);
@@ -780,27 +819,55 @@ impl Topology {
         let mut cues: Vec<CueOutput> = Vec::new();
         let mut hps: Vec<HeadphoneOutput> = Vec::new();
         let mut monitor = None;
-        for n in tree.indices(&format!("{dev}/outputs")) {
-            let base = format!("{dev}/outputs/{n}");
-            let io = s(tree, &format!("{base}/IOType")).unwrap_or_default();
-            let name = s(tree, &format!("{base}/Name")).unwrap_or_else(|| format!("OUT {}", n + 1));
+        let mut reported_outputs = Vec::new();
+        let outputs = format!("{dev}/outputs");
+        for key in tree.children(&outputs) {
+            let Ok(n) = key.parse::<usize>() else { continue };
+            // The observer subscribes to exact property paths. Rebuilding
+            // "08" as "8" could hide a second reported level.
+            let base = if panel { format!("{outputs}/{key}") } else { format!("{outputs}/{n}") };
+            let io_path = format!("{base}/IOType");
+            let io = s(tree, &io_path).unwrap_or_default();
+            let name = s(tree, &format!("{base}/Name"))
+                .filter(|s| !panel || !s.is_empty())
+                .unwrap_or_else(|| format!("OUT {}", n.saturating_add(1)));
             let level_path = format!("{base}/CRMonitorLevelTapered");
             let has_level = tree.has_property(&level_path);
+            let report = panel.then(|| {
+                let field = |key| {
+                    let path = format!("{base}/{key}");
+                    tree.panel_reports(&path).then_some(path)
+                };
+                ReportedOutput {
+                    base: base.clone(),
+                    name: name.clone(),
+                    io_type: tree.has_property(&io_path).then(|| io.clone()),
+                    meters: bld.meters(&base, true),
+                    level: field("CRMonitorLevel"),
+                    mute: field("Mute"),
+                    dim: field("DimOn"),
+                    mono: field("MixToMono"),
+                }
+            });
+            // A panel map may contain unused tapered controls. Identify
+            // MON by the level and mute the observer actually reports.
+            let is_monitor = report.as_ref().map_or(has_level, |r| r.level.is_some() && r.mute.is_some());
+            let meters = || report.as_ref().map_or_else(|| bld.meters(&base, true), |r| r.meters.clone());
             if io == "Headphone" || (io.is_empty() && name.starts_with("HP")) {
                 hps.push(HeadphoneOutput {
                     index: n,
                     number: hps.len() + 1,
                     name,
                     level: has_level.then_some(level_path),
-                    meters: bld.meters(&base, true),
+                    meters: meters(),
                     base,
                 });
-            } else if has_level && monitor.is_none() && io != "Monitor R for Surround" {
+            } else if is_monitor && monitor.is_none() && io != "Monitor R for Surround" {
                 monitor = Some(MonitorOutput {
                     device,
                     index: n,
                     name,
-                    meters: bld.meters(&base, true),
+                    meters: meters(),
                     base,
                 });
             } else if io == "Cue" || (io.is_empty() && name.starts_with("CUE")) {
@@ -811,9 +878,15 @@ impl Topology {
                     number: cues.len() + 1,
                     name,
                     is_active,
-                    meters: bld.meters(&base, true),
+                    meters: meters(),
                     base,
                 });
+            }
+            // A selection flag alone can be an alias, e.g. a cue mirroring HP.
+            if let Some(row) = report
+                && (row.level.is_some() || row.has_switches() || !row.meters.is_empty())
+            {
+                reported_outputs.push(row);
             }
         }
 
@@ -833,6 +906,7 @@ impl Topology {
             cues,
             headphones: hps,
             monitor,
+            reported_outputs,
             talkback: TalkbackPaths {
                 device,
                 strip: talkback_strip,
@@ -874,6 +948,7 @@ impl Topology {
 struct Builder<'a> {
     tree: &'a Tree,
     cue_bus_count: usize,
+    panel: bool,
 }
 
 impl Builder<'_> {
@@ -925,7 +1000,13 @@ impl Builder<'_> {
             is_active: b(tree, &format!("{base}/Active")).unwrap_or(true),
             is_hidden: b(tree, &format!("{base}/ChannelHidden")).unwrap_or(false),
             enabled_by_user: b(tree, &format!("{base}/EnabledByUser")).unwrap_or(true),
-            preamp,
+            preamp: preamp.map(|mut p| {
+                // A template jack sensor may have no physical readback.
+                if self.panel {
+                    p.has_hi_z = tree.panel_reports(&p.hi_z());
+                }
+                p
+            }),
             sends: self.sends(&base),
             inserts: self.inserts(&base),
             meters: self.meters(&base, right.is_some()),
@@ -975,9 +1056,13 @@ impl Builder<'_> {
     }
 
     fn meters(&self, base: &str, stereo: bool) -> Vec<MeterPaths> {
+        let count = if stereo { 2 } else { 1 };
+        if self.panel {
+            return MeterPaths::reported(self.tree, base).take(count).collect();
+        }
         let all = self.tree.children(&format!("{base}/meters"));
         all.iter()
-            .take(if stereo { 2 } else { 1 })
+            .take(count)
             .map(|k| MeterPaths::new(format!("{base}/meters/{k}")))
             .collect()
     }

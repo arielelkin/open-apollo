@@ -643,10 +643,25 @@ fn pending_for_path(pending: &HashMap<u64, Pending>, path: &str) -> Option<u64> 
 /// Tree loading state within a session.
 struct TreeLoad {
     tree: Option<Tree>,
+    /// Latest push per meter property while waiting for the tree and its stubs.
+    meter_pushes: HashMap<String, Value>,
     outstanding: usize,
     rounds: u32,
     /// The root `get` failed: end the session (and reconnect with backoff).
     failed: Option<String>,
+}
+
+impl TreeLoad {
+    fn accept_node(&mut self, node: &str, data: &crate::value::Json) {
+        let tree = self.tree.get_or_insert_with(Tree::new);
+        tree.insert_node(data, node);
+        // This reply supersedes earlier pushes only for the properties it supplied.
+        // A later push from a loaded branch must survive an unrelated stub reply.
+        if !self.meter_pushes.is_empty() {
+            let prefix = path::join(node, "");
+            self.meter_pushes.retain(|p, _| !p.starts_with(&prefix) || tree.value(p).is_none());
+        }
+    }
 }
 
 impl Task {
@@ -676,7 +691,9 @@ impl Task {
                     attempt = 0;
                     self.shared.counters.connects.fetch_add(1, Relaxed);
                     self.shared.generation.fetch_add(1, Relaxed);
-                    match self.session(stream, &mut rx).await {
+                    let end = self.session(stream, &mut rx).await;
+                    self.meters.reset_progress();
+                    match end {
                         End::Closed => break,
                         End::Lost(reason) => reason,
                     }
@@ -795,6 +812,7 @@ impl Task {
             );
             load = Some(TreeLoad {
                 tree: None,
+                meter_pushes: HashMap::new(),
                 outstanding: 1,
                 rounds: 0,
                 failed: None,
@@ -1005,6 +1023,9 @@ impl Task {
                 if m.is_value_push() {
                     let v = m.value().unwrap_or(Value::Null);
                     if self.meters.ingest(&m.path, &v) {
+                        if let Some(l) = load {
+                            l.meter_pushes.insert(path::property_path(&m.path).to_owned(), v);
+                        }
                         continue;
                     }
                     values.push((path::property_path(&m.path).to_owned(), v));
@@ -1054,7 +1075,7 @@ impl Task {
                 let Some(l) = load.as_mut() else { return };
                 l.outstanding = l.outstanding.saturating_sub(1);
                 match (&msg.error, &msg.data) {
-                    (None, Some(data)) => l.tree = Some(Tree::from_node(data)),
+                    (None, Some(data)) => l.accept_node("/", data),
                     (err, _) => {
                         // An engine that cannot serve its tree is not usable yet (still starting?).
                         l.failed = Some(format!("get /: {}", err.as_deref().unwrap_or("no data")));
@@ -1066,10 +1087,10 @@ impl Task {
             PendingKind::Stub(path) => {
                 let Some(l) = load.as_mut() else { return };
                 l.outstanding = l.outstanding.saturating_sub(1);
-                if let (Some(tree), Some(data)) = (l.tree.as_mut(), &msg.data)
+                if let Some(data) = &msg.data
                     && msg.error.is_none()
                 {
-                    tree.insert_node(data, &path);
+                    l.accept_node(&path, data);
                 }
                 self.walk_stubs(pending, load, out);
             }
@@ -1107,8 +1128,10 @@ impl Task {
             }
             return;
         }
-        let tree = load.take().and_then(|l| l.tree).unwrap_or_default();
-        self.meters.seed(&tree);
+        let tree = l.tree.take().unwrap_or_default();
+        // Seed live meters here. By the time Store drains the tree, newer pushes may have arrived.
+        self.meters.seed_with_pushes(&tree, &l.meter_pushes);
+        *load = None;
         let info = SnapshotInfo {
             source: Some(format!("live {}", self.endpoint)),
             captured: Some(crate::iso8601_now()),

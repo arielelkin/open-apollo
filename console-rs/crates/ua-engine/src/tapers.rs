@@ -87,19 +87,34 @@ pub mod monitor {
 
     pub const MIN_DB: f64 = -96.0;
     pub const MAX_DB: f64 = 0.0;
+    pub const MAX_HW: u8 = 192;
+
+    /// Convert a monitor or headphone encoder code (0…192) to dB.
+    pub fn db_from_hw(code: u8) -> f64 {
+        (f64::from(code) - f64::from(MAX_HW)) / 2.0
+    }
+
+    /// Only exact, in-range half-dB readings identify a hardware position.
+    /// Test the fraction before adding the offset to preserve tiny errors near 0 dB.
+    pub fn hw_from_db_exact(db: f64) -> Option<u8> {
+        if !(MIN_DB..=MAX_DB).contains(&db) || (2.0 * db).fract() != 0.0 {
+            return None;
+        }
+        Some((f64::from(MAX_HW) + 2.0 * db) as u8)
+    }
 
     /// Tapered 0…1 → dB (a multiple of 0.5).
     pub fn db_from_tapered(t: f64) -> f64 {
-        (hw_from_tapered(t) as f64 - 192.0) / 2.0
+        db_from_hw(hw_from_tapered(t))
     }
 
     /// dB → tapered 0…1 (the midpoint of the tapered range that yields this dB).
     pub fn tapered_from_db(db: f64) -> f64 {
-        let hw = (192.0 + 2.0 * db).round() as i64;
+        let hw = (f64::from(MAX_HW) + 2.0 * db).round() as i64;
         if hw <= 0 {
             return 0.0;
         }
-        if hw >= 192 {
+        if hw >= i64::from(MAX_HW) {
             return 1.0;
         }
         MONITOR_REV[hw as usize]
@@ -111,14 +126,14 @@ pub mod monitor {
             return 0;
         }
         if t >= 1.0 {
-            return 192;
+            return MAX_HW;
         }
         let pos = t * 360.0;
         let i = (pos as usize).min(359);
         let frac = pos - i as f64;
         let a = MONITOR_FWD[i] as f64;
         let v = a + frac * (MONITOR_FWD[i + 1] as f64 - a);
-        v.round().clamp(0.0, 192.0) as u8
+        v.round().clamp(0.0, f64::from(MAX_HW)) as u8
     }
 
     /// Every hardware code the knob can produce (the captured sweep).
@@ -170,6 +185,11 @@ pub fn format_monitor_db(db: f64) -> String {
         return "-INF".to_owned();
     }
     format!("{:.1} dB", v as f64)
+}
+
+/// The headphone encoder reports its minimum, not a mute state.
+pub fn format_headphone_db(db: f64) -> String {
+    if db <= monitor::MIN_DB { "MIN".into() } else { format_monitor_db(db) }
 }
 
 // The engine's 361-point fader sweep (index i → dB at t = i/360), from open-apollo

@@ -130,11 +130,114 @@ fn meter_store_is_thread_safe() {
 
 #[test]
 fn meters_are_seeded_from_the_tree() {
-    let store = x4_store();
-    // The unit was offline at capture: meters read −77 in the tree.
-    let base = &store.topology().inputs[0].meters[0].base;
-    assert_eq!(store.meters().reading(base).level_db, -77.0);
-    assert_eq!(store.meters().reading(base).updates, 0);
+    let mut store = x4_store();
+    let meter = store.topology().inputs[0].meters[0].clone();
+    assert_eq!(store.meter(&meter.base).level_db, -77.0);
+
+    // Use a level above the default floor so a missing seed would fail the test.
+    let mut snapshot = store.snapshot(false);
+    snapshot.tree.set_value(&meter.level(), Value::Number(-24.0));
+    store.load(snapshot);
+    assert_eq!(store.meter(&meter.base).level_db, -24.0);
+    assert_eq!(store.meter(&meter.base).updates, 0);
+}
+
+#[test]
+fn observer_seeds_only_reported_meter_fields_per_device() {
+    let mut tree = ua_engine::Tree::new();
+    let key = |n| format!("/devices/{n}/inputs/0/meters/0");
+    for n in 0..2 {
+        let base = key(n);
+        let mut level = ua_engine::Property::with_value((-27.0).into());
+        level.extra.insert("panel_readback".into(), true.into());
+        tree.set_property(&format!("{base}/MeterLevel"), level);
+        tree.set_value(&format!("{base}/MeterPeakLevel"), 0.0.into());
+        tree.set_value(&format!("{base}/MeterClip"), true.into());
+    }
+    let meters = MeterStore::new();
+    for (marker, restricted) in [(Value::Bool(true), true), (Value::Null, true), (Value::Bool(false), false)] {
+        tree.set_value("/devices/0/PanelReadOnly", marker);
+        meters.seed(&tree);
+        for n in 0..2 {
+            let r = meters.reading_if_available(&key(n)).unwrap();
+            assert_eq!(r.level_db, -27.0);
+            if n == 0 && restricted {
+                assert_eq!((r.peak_db, r.clip), (MeterReading::FLOOR, false));
+            } else {
+                assert_eq!((r.peak_db, r.clip), (0.0, true));
+            }
+        }
+    }
+    tree.set_value("/devices/0/PanelReadOnly", true.into());
+    tree.set_property(&format!("{}/MeterLevel", key(0)), ua_engine::Property::with_value(0.0.into()));
+    meters.seed(&tree);
+    assert_eq!(meters.reading_if_available(&key(0)), None);
+}
+
+#[test]
+fn null_meter_levels_are_distinct_from_reported_silence() {
+    let key = "/devices/0/inputs/1/meters/0";
+    let level = format!("{key}/MeterLevel/value");
+    let meters = MeterStore::new();
+    let handle = meters.handle(key);
+    assert_eq!(handle.reading_if_available(), None);
+    for db in [Some(-12.0), None, Some(-77.0)] {
+        meters.ingest(&level, &db.map_or(Value::Null, Value::Number));
+        let reading = handle.reading_if_available();
+        assert_eq!(reading, meters.reading_if_available(key));
+        assert_eq!(reading.map(|r| r.level_db), db.map(|d| d as f32));
+        assert_eq!(handle.reading().level_db, db.unwrap_or(-77.0) as f32);
+    }
+    meters.seed(&ua_engine::Tree::new());
+    assert_eq!(handle.reading_if_available(), None);
+}
+
+#[test]
+fn replacing_a_tree_drops_old_peaks_clips_and_missing_lanes() {
+    let left = "/devices/0/inputs/0/meters/0";
+    let right = "/devices/0/inputs/0/meters/1";
+    let mut stereo = ua_engine::Tree::new();
+    stereo.set_value(&format!("{left}/MeterLevel"), (-18.0).into());
+    stereo.set_value(&format!("{left}/MeterPeakLevel"), (-1.0).into());
+    stereo.set_value(&format!("{left}/MeterClip"), true.into());
+    stereo.set_value(&format!("{right}/MeterLevel"), (-8.0).into());
+    let mut store = Store::from_snapshot(Snapshot::new(stereo, Default::default()));
+    let first = store.meters().handle(left);
+    let second = store.meters().handle(right);
+    assert!(first.reading().clip);
+    assert_eq!(second.reading().level_db, -8.0);
+
+    // A replacement may reuse a path but report only level on one lane.
+    let mut mono = ua_engine::Tree::new();
+    mono.set_value(&format!("{left}/MeterLevel"), (-35.0).into());
+    store.load(Snapshot::new(mono, Default::default()));
+    let level_only = MeterReading { level_db: -35.0, ..MeterReading::SILENT };
+    assert_eq!(store.meter(left), level_only);
+    assert_eq!(first.reading(), level_only);
+    assert_eq!(second.reading(), MeterReading::SILENT);
+    store.meters().ingest(&format!("{left}/MeterLevel"), &(-6.0).into());
+    assert_eq!(first.reading().level_db, -6.0);
+}
+
+#[test]
+fn seeding_preserves_push_counts_and_handles_for_absent_meters() {
+    let meters = MeterStore::new();
+    let key = "/devices/0/inputs/0/CustomIntegratedPreampInputMeter";
+    let handle = meters.handle(key);
+    meters.ingest(key, &(-12.0).into());
+    let generation = meters.generation();
+
+    meters.seed(&ua_engine::Tree::new());
+    assert_eq!(meters.generation(), generation + 1);
+    assert_eq!(handle.reading(), MeterReading { updates: 1, ..MeterReading::SILENT });
+    let stats = meters.stats();
+    assert_eq!((stats.pushes, stats.active_meters), (1, 1));
+
+    meters.ingest(key, &(-30.0).into());
+    assert_eq!(handle.reading().level_db, -30.0);
+    assert_eq!(handle.reading().updates, 2);
+    let stats = meters.stats();
+    assert_eq!((stats.pushes, stats.active_meters), (2, 1));
 }
 
 #[test]

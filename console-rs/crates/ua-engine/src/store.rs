@@ -65,7 +65,7 @@ impl Changes<'_> {
 }
 
 /// Properties whose change alters the strip layout.
-const STRUCTURAL: [&str; 12] = [
+const STRUCTURAL: [&str; 13] = [
     "Stereo",
     "Active",
     "IOType",
@@ -77,13 +77,14 @@ const STRUCTURAL: [&str; 12] = [
     "DeviceName",
     "ID",
     "DeviceOnline",
+    "PanelReadOnly",
     "MultiUnitOrder",
 ];
 /// Properties whose change can change other properties' metadata (`48V/enabled`…). A new
-/// `EffectName` means the slot's `parameters` subtree was replaced.
+/// `EffectName` or `EffectInstance` means the slot's `parameters` subtree was replaced.
 /// A change of these re-reads the node's metadata (`48V/enabled` and the like): the Hi-Z jack
 /// too, which takes the preamp out of Mic.
-const METADATA_TRIGGERS: [&str; 4] = ["Stereo", "IOType", "EffectName", "HiZ"];
+const METADATA_TRIGGERS: [&str; 5] = ["Stereo", "IOType", "EffectName", "EffectInstance", "HiZ"];
 /// `<device>/inputs/N/preamps/K` + `HiZ` → `<device>/inputs/N` and its pair partner `inputs/N^1`.
 fn hi_z_inputs(node: &str, name: &str) -> Option<[String; 2]> {
     if name != "HiZ" {
@@ -133,6 +134,8 @@ struct Hold {
     written: Instant,
     /// The engine has echoed `local`.
     echoed: bool,
+    /// A recursive GET disagreed with the edit while its echo was held.
+    reread_on_release: bool,
     /// The newest engine push seen while held that is not the engine's echo of `local`: applied
     /// at release. None once the engine has echoed `local` (everything held before was older
     /// than our write).
@@ -185,6 +188,11 @@ impl Model {
         }
         self.record(pp);
         let (node, name) = path::split(pp);
+        if matches!(name, "EffectName" | "EffectInstance") {
+            // A replacement may reuse every numeric parameter path.
+            let prefix = path::join(node, "parameters/");
+            self.holds.retain(|p, _| !p.starts_with(&prefix));
+        }
         if STRUCTURAL.contains(&name) {
             self.topology_dirty = true;
         }
@@ -217,10 +225,18 @@ impl LocalModel for Model {
     fn apply_local(&mut self, path: &str, value: Value) {
         let pp = path::property_path(path).to_owned();
         self.set_value(&pp, value.clone());
-        let latest = self.holds.remove(&pp).and_then(|h| h.latest);
+        let (latest, reread_on_release) = self.holds.remove(&pp)
+            .map(|h| (h.latest, h.reread_on_release))
+            .unwrap_or_default();
         let now = Instant::now();
-        self.holds
-            .insert(pp, Hold { until: now + self.echo_hold, written: now, echoed: false, latest, local: value });
+        self.holds.insert(pp, Hold {
+            until: now + self.echo_hold,
+            written: now,
+            echoed: false,
+            reread_on_release,
+            latest,
+            local: value,
+        });
     }
 
     fn is_integral(&self, path: &str) -> bool {
@@ -277,7 +293,8 @@ pub struct Store {
     sink: Option<Box<dyn CommandSink + Send>>,
     subscribed: HashSet<String>,
     refresh_due: HashMap<String, Instant>,
-    refresh_inflight: Vec<(String, PendingReply)>,
+    /// Node, model revision at dispatch and pending recursive reply.
+    refresh_inflight: Vec<(String, u64, PendingReply)>,
     /// `get <property>/values` in flight (session lists).
     values_inflight: Vec<(String, PendingReply)>,
     /// `get <property>/value` in flight: re-reads after the engine refused a write, with the
@@ -388,6 +405,8 @@ impl Store {
     }
 
     /// Current value (`/a/Mute` or `/a/Mute/value`).
+    /// Meter values here belong to the tree snapshot. Use
+    /// [`MeterStore::reading_if_available`] for live meter levels.
     pub fn value(&self, path: &str) -> Option<&Value> {
         self.model.tree.value(path)
     }
@@ -521,8 +540,9 @@ impl Store {
     /// metadata refresh). A UI that sleeps between events should wake by then.
     pub fn next_deadline(&self) -> Option<Instant> {
         let holds = self.model.holds.values().map(|h| h.until);
-        let refresh = self.refresh_due.values().copied();
-        let inflight = (!self.refresh_inflight.is_empty()).then(|| Instant::now() + Duration::from_millis(50));
+        let refresh = self.refresh_due.iter().filter(|(node, _)| !self.refresh_busy(node)).map(|(_, t)| *t);
+        let inflight = (!self.refresh_inflight.is_empty() || !self.value_inflight.is_empty())
+            .then(|| Instant::now() + Duration::from_millis(50));
         holds
             .chain(refresh)
             .chain(self.undo_values_due)
@@ -538,6 +558,7 @@ impl Store {
     pub fn load(&mut self, snapshot: Snapshot) {
         self.disconnect();
         let source = snapshot.info.source.clone().unwrap_or_else(|| "snapshot".into());
+        self.meters.seed(&snapshot.tree);
         self.install(snapshot.tree, snapshot.info);
         self.status = Status::Offline(source);
     }
@@ -577,15 +598,34 @@ impl Store {
 
     pub fn disconnect(&mut self) {
         self.handle = None;
-        self.subscribed.clear();
-        self.refresh_due.clear();
-        self.refresh_inflight.clear();
-        self.model.live = false;
+        self.mark_disconnected();
         if self.status == Status::Live
             || matches!(self.status, Status::Connecting(_) | Status::Loading | Status::Reconnecting(_))
         {
             self.status = Status::Offline("disconnected".into());
         }
+    }
+
+    fn mark_disconnected(&mut self) {
+        self.subscribed.clear();
+        self.model.live = false;
+        self.discard_pending_reads();
+    }
+
+    // Neither delayed echoes nor read replies belong to the next tree, even
+    // if the replacement has exactly the same property names.
+    fn discard_pending_reads(&mut self) {
+        self.model.holds.clear();
+        self.model.refresh_wanted.clear();
+        self.model.values_wanted = false;
+        self.model.undo_values_wanted = false;
+        self.model.lists_wanted.clear();
+        self.refresh_due.clear();
+        self.refresh_inflight.clear();
+        self.value_inflight.clear();
+        self.values_inflight.clear();
+        self.undo_values_due = None;
+        self.midi_poll_due = None;
     }
 
     /// Called from the network thread whenever updates are queued (e.g. to wake a winit event
@@ -639,19 +679,17 @@ impl Store {
                 ConnectionState::Loading => self.status = Status::Loading,
                 ConnectionState::Ready => {}
                 ConnectionState::BackingOff { delay, reason, .. } => {
-                    self.subscribed.clear();
-                    self.model.live = false;
+                    self.mark_disconnected();
                     self.status = Status::Reconnecting(format!("{reason} — retry in {:.1} s", delay.as_secs_f64()));
                 }
                 ConnectionState::Failed(r) => {
-                    self.subscribed.clear();
-                    self.model.live = false;
+                    self.mark_disconnected();
                     self.last_error = Some(r.clone());
                     self.status = Status::Failed(r);
                 }
                 ConnectionState::Closed | ConnectionState::Idle => {
-                    self.subscribed.clear();
-                    self.model.live = false;
+                    self.mark_disconnected();
+                    self.status = Status::Offline("disconnected".into());
                 }
             },
             Update::Tree { tree, info } => {
@@ -728,8 +766,10 @@ impl Store {
             return false;
         }
         let Some(handle) = &self.handle else { return false };
-        if !self.value_inflight.iter().any(|(p, _, _)| *p == prop) {
-            let rev = self.path_revision(&prop);
+        let rev = self.path_revision(&prop);
+        // A request sent before the last edit cannot confirm it. Its reply
+        // will be discarded by poll_rereads, so coalesce only this revision.
+        if !self.value_inflight.iter().any(|(p, r, _)| *p == prop && *r == rev) {
             let reply = handle.request(&path::value_path(&prop), false);
             self.value_inflight.push((prop, rev, reply));
         }
@@ -816,18 +856,18 @@ impl Store {
                 h.until = h.written + SLOW_ECHO_CAP;
                 continue;
             }
-            if let Some(Hold { latest: Some(v), .. }) = self.model.holds.remove(&p) {
-                // A push came in while held: show it, then ask the engine what it holds now
-                // (`reread`: a newer write or push still wins), so a slow or missing echo of
-                // our own write cannot leave the control on a stale value.
+            let Some(hold) = self.model.holds.remove(&p) else { continue };
+            if let Some(v) = hold.latest {
+                // Show the last held push while checking for a slow or missing echo.
                 self.model.set_value(&p, v);
-                self.reread(&p);
+            } else if !hold.reread_on_release {
+                continue;
             }
+            self.reread(&p);
         }
     }
 
     fn install(&mut self, tree: Tree, info: SnapshotInfo) {
-        self.meters.seed(&tree);
         let mut info = info;
         if let Some(v) = tree.value("/Version").and_then(Value::as_str) {
             info.engine_version = Some(v.to_owned());
@@ -842,7 +882,7 @@ impl Store {
         m.log.clear();
         m.log_floor = m.revision;
         m.path_revs.clear();
-        m.refresh_wanted.clear();
+        self.discard_pending_reads();
         self.tree_revision += 1;
         self.recompute_topology();
     }
@@ -946,33 +986,34 @@ impl Store {
         true
     }
 
+    // An input GET also replaces its insert slots. Do not let a delayed
+    // parent replace a newer child (or vice versa). Other inputs can run
+    // concurrently, including e.g. inputs/1 and inputs/10.
+    fn refresh_busy(&self, node: &str) -> bool {
+        fn contains(parent: &str, path: &str) -> bool {
+            parent == "/" || path.strip_prefix(parent).is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+        }
+        self.refresh_inflight.iter().any(|(other, _, _)| contains(other, node) || contains(node, other))
+    }
+
     /// Schedules and completes read-only metadata refreshes (`get <node>?recursive=1` after an
     /// `IOType` or `Stereo` change refreshes `48V/enabled` and the like).
     fn poll_refresh(&mut self, now: Instant) {
         for node in self.model.refresh_wanted.drain(..) {
-            if !self.refresh_inflight.iter().any(|(n, _)| *n == node) {
-                self.refresh_due.entry(node).or_insert(now + REFRESH_DELAY);
-            }
+            // Coalesce a change during an earlier GET into one follow-up.
+            self.refresh_due.entry(node).or_insert(now + REFRESH_DELAY);
         }
-        let Some(handle) = &self.handle else {
-            self.refresh_due.clear();
-            return;
-        };
         if self.status != Status::Live {
+            self.refresh_due.clear();
+            self.refresh_inflight.clear();
             return;
-        }
-        let due: Vec<String> = self.refresh_due.iter().filter(|(_, t)| **t <= now).map(|(k, _)| k.clone()).collect();
-        for node in due {
-            self.refresh_due.remove(&node);
-            let reply = handle.request(&node, true);
-            self.refresh_inflight.push((node, reply));
         }
         let mut done = Vec::new();
-        self.refresh_inflight.retain(|(node, reply)| match reply.try_take() {
+        self.refresh_inflight.retain(|(node, sent, reply)| match reply.try_take() {
             None => true,
             Some(Ok(msg)) => {
                 if let Some(data) = msg.data {
-                    done.push((node.clone(), data));
+                    done.push((node.clone(), *sent, data));
                 }
                 false
             }
@@ -981,13 +1022,26 @@ impl Store {
                 false
             }
         });
-        for (node, data) in done {
-            self.apply_subtree(&node, &data);
+        for (node, sent, data) in done {
+            self.apply_subtree(&node, sent, &data);
+        }
+        let Some(handle) = &self.handle else {
+            self.refresh_due.clear();
+            return;
+        };
+        let due: Vec<String> = self.refresh_due.iter().filter(|(_, t)| **t <= now).map(|(k, _)| k.clone()).collect();
+        for node in due {
+            if self.refresh_busy(&node) {
+                continue;
+            }
+            self.refresh_due.remove(&node);
+            let reply = handle.request(&node, true);
+            self.refresh_inflight.push((node, self.model.revision, reply));
         }
     }
 
-    fn apply_subtree(&mut self, node: &str, data: &crate::value::Json) {
-        let prefix = format!("{node}/");
+    fn apply_subtree(&mut self, node: &str, sent: u64, data: &crate::value::Json) {
+        let prefix = path::join(node, "");
         let before: HashMap<String, Property> = self
             .model
             .tree
@@ -995,7 +1049,64 @@ impl Store {
             .filter(|(p, _)| p.starts_with(&prefix))
             .map(|(p, v)| (p.to_owned(), v.clone()))
             .collect();
+        // A Link click after an IOType GET would otherwise be undone by
+        // its old Stereo value. A changed input mode or effect invalidates
+        // the metadata as well as the value, so fetch a coherent subtree.
+        if before.keys().any(|p| {
+            let (parent, name) = path::split(p);
+            self.path_revision(p) > sent
+                && (METADATA_TRIGGERS.contains(&name)
+                    || (name == "Status" && before.contains_key(&path::join(parent, "EffectName"))))
+        }) {
+            self.refresh_due.entry(node.to_owned()).or_insert_with(Instant::now);
+            return;
+        }
         self.model.tree.insert_node(data, node);
+        // A recursive reply can be the first report of a plug-in swap.
+        // Compare identities before restoring any held values.
+        let replaced: HashSet<_> = before
+            .iter()
+            .filter_map(|(p, old)| {
+                let (slot, name) = path::split(p);
+                (matches!(name, "EffectName" | "EffectInstance") && old.value.as_ref() != self.model.tree.value(p))
+                    .then_some(slot)
+            })
+            .collect();
+        // Keep newer pushes and writes, including values pushed for paths
+        // absent from the reply. Still take the refreshed ranges and flags.
+        for (p, prop) in &before {
+            if self.path_revision(p) <= sent && !self.model.holds.contains_key(p) {
+                continue;
+            }
+            if let Some((slot, _)) = p.split_once("/parameters/")
+                && (replaced.contains(slot) || !self.model.tree.has_property(p))
+            {
+                // Discard any queued echo too, or release_holds would
+                // later recreate the deleted control.
+                self.model.holds.remove(p);
+                continue;
+            }
+            if !self.model.tree.has_property(p) {
+                // Hidden gain on an input that is still present.
+                if self.model.tree.node(path::split(p).0).is_some() {
+                    self.model.tree.set_property(p, prop.clone());
+                }
+            } else if let Some(value) = &prop.value {
+                // An edit can be silently ignored or still be in progress. Confirm it
+                // after the hold even if no push ever arrives. For a structural edit
+                // the ranges and flags may also be stale, so re-read the whole node.
+                if let Some(hold) = self.model.holds.get_mut(p)
+                    && self.model.tree.value(p) != Some(value)
+                {
+                    if METADATA_TRIGGERS.contains(&path::split(p).1) {
+                        self.refresh_due.entry(node.to_owned()).or_insert(hold.until);
+                    } else {
+                        hold.reread_on_release = true;
+                    }
+                }
+                self.model.tree.set_value(p, value.clone());
+            }
+        }
         // A slot the daemon reports as still loading (`Status` "Loading" / "Preparing…") keeps the
         // plug-in name this client set: the daemon's name there is the previous state until the
         // load commits.
@@ -1295,6 +1406,9 @@ impl Store {
 }
 
 #[cfg(test)]
+mod refresh_tests;
+
+#[cfg(test)]
 mod error_notice_tests {
     use super::*;
 
@@ -1320,6 +1434,7 @@ mod error_notice_tests {
                 until: Instant::now() + Duration::from_secs(30),
                 written: Instant::now(),
                 echoed: false,
+                reread_on_release: false,
                 latest: Some("Rejected plug-in".into()),
                 local: "Rejected plug-in".into(),
             },

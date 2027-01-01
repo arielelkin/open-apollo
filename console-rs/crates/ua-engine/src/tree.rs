@@ -237,6 +237,27 @@ impl Tree {
             .collect()
     }
 
+    fn panel_marker(&self, device: usize) -> Option<&Property> {
+        self.property(&format!("/devices/{device}/PanelReadOnly"))
+    }
+
+    /// Only an explicit observer marker selects the physical input and output topology.
+    pub fn is_panel(&self, device: usize) -> bool {
+        self.panel_marker(device).is_some_and(|p| matches!(p.value, Some(Value::Bool(true))))
+    }
+
+    /// A malformed marker still requires the caller to lock ordinary writes.
+    /// Keep the observer subscriptions alive so a corrected marker can arrive.
+    pub fn panel_restricted(&self, device: usize) -> bool {
+        self.panel_marker(device).is_some_and(|p| !matches!(p.value, Some(Value::Bool(false))))
+    }
+
+    /// The observer reports this property, even if its current reading is
+    /// temporarily unavailable. Ordinary descriptor values are not telemetry.
+    pub fn panel_reports(&self, path: &str) -> bool {
+        self.property(path).and_then(|p| p.extra.get("panel_readback")).and_then(Json::as_bool) == Some(true)
+    }
+
     pub fn has_property(&self, path: &str) -> bool {
         self.property(path).is_some()
     }

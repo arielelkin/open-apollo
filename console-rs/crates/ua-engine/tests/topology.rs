@@ -341,6 +341,54 @@ fn stereo_link_folds_pairs() {
     assert!(!t.inputs.iter().any(|s| s.index == 1));
 }
 
+#[test]
+fn panel_observer_keeps_both_physical_inputs_when_linked() {
+    let reading = |value| {
+        let mut p = ua_engine::Property::with_value(value);
+        p.extra.insert("panel_readback".into(), true.into());
+        p
+    };
+    let mut tree = ua_engine::Tree::new();
+    for i in 0..2 {
+        let base = format!("/devices/0/inputs/{i}");
+        tree.set_property(&format!("{base}/IOType"), reading(Value::String("Line".into())));
+        tree.set_property(&format!("{base}/SelectedOnFront"), reading(Value::Bool(i == 1)));
+        let direct = if i == 1 { "on" } else { "off" };
+        tree.set_property(&format!("{base}/DirectMonitor"), reading(Value::String(direct.into())));
+        tree.set_property(&format!("{base}/preamps/0/Gain"), reading(Value::Number(39.0 + i as f64)));
+        tree.set_property(&format!("{base}/meters/0/MeterLevel"), reading(Value::Null));
+    }
+    for (left_link, right_link) in [(true, true), (true, false), (false, true)] {
+        tree.set_property("/devices/0/inputs/0/Stereo", reading(Value::Bool(left_link)));
+        tree.set_property("/devices/0/inputs/1/Stereo", reading(Value::Bool(right_link)));
+        tree.set_value("/devices/0/PanelReadOnly", Value::Bool(true));
+        let panel = Topology::from_tree(&tree);
+        let left = panel.input(0).unwrap();
+        let right = panel.input(1).unwrap();
+        assert!(!left.is_stereo() && !right.is_stereo());
+        assert_eq!(tree.value(&format!("{}/SelectedOnFront", right.base)), Some(&Value::Bool(true)));
+        assert_eq!(tree.value(&left.stereo()), Some(&Value::Bool(left_link)));
+        assert_eq!(tree.value(&right.stereo()), Some(&Value::Bool(right_link)));
+        assert_eq!(tree.value(&right.preamp.as_ref().unwrap().gain_db()), Some(&Value::Number(40.0)));
+        assert_eq!(left.meters[0].base, "/devices/0/inputs/0/meters/0");
+        assert_eq!(right.meters[0].base, "/devices/0/inputs/1/meters/0");
+        let plan = SubscriptionPlan::new(&panel, &tree);
+        for field in ["SelectedOnFront", "preamps/0/Gain", "Stereo", "meters/0/MeterLevel", "DirectMonitor"] {
+            let path = format!("/devices/0/inputs/1/{field}/value");
+            assert!(plan.all_paths().any(|p| p == path));
+        }
+
+        tree.set_value("/devices/0/PanelReadOnly", Value::Bool(false));
+        let mixer = Topology::from_tree(&tree);
+        assert_eq!(mixer.input(0).unwrap().right_index, left_link.then_some(1));
+        assert_eq!(mixer.input(1).is_none(), left_link);
+        // A conventional daemon can expose direct sends alongside normal
+        // mixer controls. Even a folded pair subscribes its physical right leg.
+        let plan = SubscriptionPlan::new(&mixer, &tree);
+        assert!(plan.all_paths().any(|p| p == "/devices/0/inputs/1/DirectMonitor/value"));
+    }
+}
+
 /// The leader's `Stereo` alone folds the pair (no one-frame duplicate of the right leg while
 /// the daemon has not pushed its flag yet); the title is the pair's `StereoName/default`.
 #[test]
@@ -461,4 +509,125 @@ fn plugin_parameters() {
         ua_engine::InsertPaths::from_slot("/devices/0/auxs/1/effects/3").index,
         3
     );
+}
+
+#[test]
+fn headphone_numbers_follow_engine_order_in_both_modes() {
+    let mut tree = ua_engine::Tree::new();
+    let hp = serde_json::json!({"properties": {
+        "IOType": {"value": "Headphone"},
+        "CRMonitorLevel": {"value": null, "panel_readback": true}
+    }});
+    let outputs = serde_json::json!({"children": {"10": hp, "2": hp}});
+    tree.insert_node(&outputs, "/devices/0/outputs");
+    for observer in [false, true] {
+        tree.set_value("/devices/0/PanelReadOnly", observer.into());
+        let t = Topology::from_tree(&tree);
+        assert_eq!(
+            t.headphones.iter().map(|h| (h.number, h.index)).collect::<Vec<_>>(),
+            [(1, 2), (2, 10)]
+        );
+        assert_eq!(t.reported_outputs.len(), if observer { 2 } else { 0 });
+    }
+}
+
+#[test]
+fn panel_uses_reported_hi_z_and_monitor_instead_of_template_properties() {
+    use ua_engine::{Property, Tree};
+    let mut tree = Tree::new();
+    let mut reported = Property::with_value(Value::Null);
+    reported.extra.insert("panel_readback".into(), true.into());
+    let hi_z = "/devices/0/inputs/0/preamps/0/HiZ";
+    tree.set_value(hi_z, Value::Null);
+    let mut line = reported.clone();
+    line.value = Some("Line".into());
+    tree.set_property("/devices/0/inputs/0/IOType", line);
+    tree.set_value("/devices/0/outputs/1/CRMonitorLevelTapered", 0.3.into());
+    tree.set_property("/devices/0/outputs/4/CRMonitorLevel", reported.clone());
+    tree.set_property("/devices/0/outputs/4/Mute", reported.clone());
+
+    let has_hi_z = |t: &Topology| t.input(0).unwrap().preamp.as_ref().unwrap().has_hi_z;
+    let mixer = Topology::from_tree(&tree);
+    assert!(has_hi_z(&mixer));
+    assert_eq!(mixer.monitor.unwrap().index, 1);
+
+    tree.set_value("/devices/0/PanelReadOnly", true.into());
+    let panel = Topology::from_tree(&tree);
+    assert!(!has_hi_z(&panel));
+    assert_eq!(panel.input(0).unwrap().io_type.as_deref(), Some("Line"));
+    assert_eq!(panel.monitor.unwrap().index, 4);
+
+    // A reported but temporarily unavailable Hi-Z still affects the source.
+    tree.set_property(hi_z, reported);
+    assert!(has_hi_z(&Topology::from_tree(&tree)));
+}
+
+#[test]
+fn observer_subscriptions_include_other_reported_outputs_without_map_defaults() {
+    use ua_engine::{Tree, Property};
+    let mut tree = Tree::new();
+    tree.set_value("/devices/0/PanelReadOnly", true.into());
+    let mut report = Property::with_value(Value::Null);
+    report.extra.insert("panel_readback".into(), true.into());
+    tree.set_property("/devices/0/inputs/6/meters/0/MeterLevel", report.clone());
+    tree.set_value("/devices/0/outputs/9/IOType", "Headphone".into());
+    let level = "/devices/0/outputs/9/meters/0/MeterLevel";
+    let clip = "/devices/0/outputs/9/meters/0/MeterClip";
+    tree.set_property(level, report.clone());
+    tree.set_property(clip, report);
+    tree.set_value("/devices/0/outputs/9/meters/0/MeterPeakLevel", 0.0.into());
+    let plan = SubscriptionPlan::new(&Topology::from_tree(&tree), &tree);
+    let paths = plan.all_paths().collect::<Vec<_>>();
+    for p in [level, clip, "/devices/0/inputs/6/meters/0/MeterLevel"] {
+        assert!(paths.contains(&format!("{p}/value").as_str()));
+    }
+    assert!(!paths.contains(&"/devices/0/outputs/9/meters/0/MeterPeakLevel/value"));
+}
+
+#[test]
+fn panel_subscriptions_follow_observations_and_local_session_metadata() {
+    use ua_engine::{Property, Tree};
+    let mut tree = Tree::new();
+    tree.set_value("/devices/0/PanelReadOnly", true.into());
+    tree.set_value("/devices/0/DeviceOnline", true.into());
+    tree.set_value("/devices/0/DeviceTypeID", "panel".into());
+    tree.set_value("/MeterPulse", 0.0.into());
+    for (path, key) in [
+        ("/TalkbackOn", "panel_readback"),
+        ("/devices/0/inputs/7/MonitorMute", "panel_session"),
+        ("/devices/0/PanelControls", "panel_control"),
+        ("/devices/1/outputs/0/Mute", "panel_readback"),
+    ] {
+        let mut p = Property::with_value(Value::Null);
+        p.extra.insert(key.into(), true.into());
+        tree.set_property(path, p);
+    }
+    for path in ["/devices/0/inputs/7/Mute", "/devices/0/inputs/7/effects/0/Bypass",
+                 "/plugins/0/Name", "/pluginscenes/0/RecalledSceneIndex", "/outputroutes/0/Name"] {
+        tree.set_value(path, Value::Null);
+    }
+    let plan = SubscriptionPlan::new(&Topology::default(), &tree);
+    assert_eq!(plan.all_paths().collect::<Vec<_>>(), [
+        "/MeterPulse/value", "/TalkbackOn/value", "/devices/0/DeviceOnline/value",
+        "/devices/0/DeviceTypeID/value", "/devices/0/PanelControls/value",
+        "/devices/0/PanelReadOnly/value", "/devices/0/inputs/7/MonitorMute/value",
+    ]);
+
+    for marker in [Value::from(1.0), Value::Null] {
+        tree.set_value("/devices/0/PanelReadOnly", marker);
+        assert!(!tree.is_panel(0));
+        let restricted = SubscriptionPlan::new(&Topology::default(), &tree);
+        assert!(plan.all_paths().eq(restricted.all_paths()));
+    }
+    tree.set_value("/devices/0/PanelReadOnly", true.into());
+
+    // A regular mixer in the same tree keeps its ordinary subscriptions.
+    tree.set_value("/devices/1/inputs/7/IOType", "Line".into());
+    tree.set_value("/devices/1/inputs/7/Mute", Value::Bool(false));
+    let both = SubscriptionPlan::for_devices(&[Topology::new(&tree, 0), Topology::new(&tree, 1)], &tree);
+    for path in ["/MeterPulse/value", "/TalkbackOn/value", "/devices/1/inputs/7/Mute/value",
+                 "/devices/1/outputs/0/Mute/value", "/plugins/0/Name/value"] {
+        assert_eq!(both.all_paths().filter(|p| *p == path).count(), 1, "{path}");
+    }
+    assert!(!both.all_paths().any(|p| p == "/devices/0/inputs/7/Mute/value"));
 }
