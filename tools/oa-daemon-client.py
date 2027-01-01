@@ -4,12 +4,20 @@
     oa-daemon-client.py set PATH VALUE     set a control, print the echo
     oa-daemon-client.py get PATH           print the value at PATH
     oa-daemon-client.py watch [--for SECONDS] PATH...   subscribe, print pushes
+    oa-daemon-client.py panel [--device INDEX] [--meters] [--watch] [--json]
 
 Examples:
     oa-daemon-client.py set /devices/0/inputs/0/FaderLevel/value -6
     oa-daemon-client.py set /devices/0/inputs/1/Solo/value true
     oa-daemon-client.py get /devices/0/inputs/0/Pan/value
     oa-daemon-client.py watch /devices/0/inputs/0/FaderLevel/value
+    oa-daemon-client.py --port 4710 panel --meters --watch
+
+panel reads cached mixer state. Defaults, saved settings and software meters
+(including placeholder levels) cannot confirm hardware state or signal.
+--device selects a tree index within the chosen daemon, independently of
+--port. JSON prints a snapshot followed by changed paths only with --watch.
+A null value means unknown.
 
 The daemon speaks NUL-terminated messages: commands are text
 ("set <path> <value>"), replies and pushes are JSON {"path":..., "data":...}.
@@ -18,17 +26,19 @@ default port is 4711 (the daemon itself defaults to 4710 for /dev/ua_apollo0;
 pass --port 4710 for a stock start).  A second Apollo is 100 higher per index.
 
 VALUE is sent as given: true/false, a number, or a string (quote a string
-that contains spaces).  set asks the daemon for an echo (func_id) so a
-rejected path shows up as an error instead of silence.  Exit status: 0 ok,
+that contains spaces).  get and set require a numeric func_id echo and
+ignore unsolicited pushes. An echo confirms a daemon reply only. Exit status: 0 ok,
 1 the daemon answered with an error or nothing came back, 2 usage/connection.
 """
 
 import argparse
 import json
+import math
 import os
 import socket
 import sys
 import time
+from urllib.parse import parse_qs
 
 NUL = b"\x00"
 DEFAULT_PORT = 4711
@@ -48,15 +58,9 @@ class Conn:
         or `total` seconds have passed since the call (None = no limit)."""
         end = None if total is None else time.monotonic() + total
         while True:
-            if end is not None:
-                left = end - time.monotonic()
-                if left <= 0:
-                    return
-                self.sock.settimeout(left if timeout is None
-                                     else min(timeout, left))
-            else:
-                self.sock.settimeout(timeout)
             while NUL in self.buf:
+                if end is not None and time.monotonic() >= end:
+                    return
                 raw, self.buf = self.buf.split(NUL, 1)
                 if not raw:
                     continue
@@ -65,6 +69,14 @@ class Conn:
                     yield json.loads(text)
                 except ValueError:
                     yield text
+            if end is not None:
+                left = end - time.monotonic()
+                if left <= 0:
+                    return
+                self.sock.settimeout(left if timeout is None
+                                     else min(timeout, left))
+            else:
+                self.sock.settimeout(timeout)
             try:
                 data = self.sock.recv(65536)
             except socket.timeout:
@@ -78,28 +90,47 @@ def show(msg) -> str:
     return msg if isinstance(msg, str) else json.dumps(msg, separators=(",", ":"))
 
 
-def cmd_get(conn: Conn, args) -> int:
-    conn.send(f"get {args.path}")
-    for msg in conn.messages(args.timeout):
-        if isinstance(msg, dict) and msg.get("path") == args.path:
-            if "error" in msg:
-                print(show(msg), file=sys.stderr)
-                return 1
-            print(json.dumps(msg.get("data")))
-            return 0
-    print(f"no reply for {args.path}", file=sys.stderr)
-    return 1
+def request(conn, verb, target, timeout, value=None):
+    """Match one transaction even if initial pushes include the same path."""
+    path, _, query = target.partition("?")
+    params = parse_qs(query, keep_blank_values=True)
+    if "func_id" not in params:
+        target += ("&" if "?" in target else "?") + "func_id=1"
+    expected = int(params.get("func_id", ["1"])[0])
+    suffix = f" {value}" if verb == "set" else ""
+    deadline = time.monotonic() + timeout
+    conn.send(f"{verb} {target}{suffix}")
+    if verb == "set" and path.lower() == "/sleep":
+        path = "/Sleep"
+    elif verb == "get" and path == "ping":
+        path = "/ping"
+    for msg in conn.messages(None, deadline - time.monotonic()):
+        if not isinstance(msg, dict) or msg.get("path") != path:
+            continue
+        params = msg.get("parameters")
+        tag = params.get("func_id") if isinstance(params, dict) else None
+        if type(tag) is int and tag == expected:
+            return msg
+        # The daemon omits parameters on some SET refusals.
+        if tag is None and "error" in msg:
+            return msg
+    detail = " (SET outcome unknown)" if verb == "set" else ""
+    print(f"no tagged reply for {path}{detail}", file=sys.stderr)
+    return None
 
 
-def cmd_set(conn: Conn, args) -> int:
-    conn.send(f"set {args.path}?func_id=1 {args.value}")
-    status = 1
-    for msg in conn.messages(args.timeout):
-        # the daemon also pushes its init values on connect: show only ours
-        if isinstance(msg, dict) and msg.get("path") == args.path:
-            print(show(msg))
-            status = 1 if "error" in msg else 0
-    return status
+def cmd_request(conn: Conn, args) -> int:
+    msg = request(conn, args.verb, args.path, args.timeout, getattr(args, "value", None))
+    if msg is None:
+        return 1
+    failed = "error" in msg or "data" not in msg
+    if args.verb == "set":
+        print(show(msg))
+    elif failed:
+        print(show(msg), file=sys.stderr)
+    else:
+        print(json.dumps(msg["data"]))
+    return int(failed)
 
 
 def cmd_watch(conn: Conn, args) -> int:
@@ -114,13 +145,131 @@ def cmd_watch(conn: Conn, args) -> int:
     return 0
 
 
+INPUT = ("IOType", "Stereo", "SelectedOnFront")
+PREAMP = ("Gain", "48V", "Pad", "LowCut", "Phase", "HiZ")
+OUTPUT = ("CRMonitorLevel", "Mute", "DimOn", "MixToMono", "SelectedOnFront")
+METER = ("MeterLevel", "MeterPeakLevel", "MeterClip", "Clip")
+
+
+def indexed(node, group):
+    for index, child in node.get("children", {}).get(group, {}).get("children", {}).items():
+        if index.isascii() and index.isdecimal():
+            yield index, child
+
+
+def panel_value(value):
+    return None if isinstance(value, float) and not math.isfinite(value) else value
+
+
+def panel_values(tree, base, meters):
+    """Extract only the controls present on this device, including linked partners."""
+    values = {}
+
+    def add(node, prefix, keys):
+        props = node.get("properties", {})
+        for key in keys:
+            if key in props:
+                values[f"{prefix}/{key}/value"] = panel_value(props[key].get("value"))
+
+    for kind in ("inputs", "outputs"):
+        for index, row in indexed(tree, kind):
+            path = f"{base}/{kind}/{index}"
+            if kind == "inputs":
+                preamps = [(i, pre) for i, pre in indexed(row, "preamps")
+                           if "Gain" in pre.get("properties", {})]
+                if not preamps:
+                    continue
+                add(row, path, ("Name",) + INPUT)
+                for i, pre in preamps:
+                    add(pre, f"{path}/preamps/{i}", PREAMP)
+            else:
+                if "CRMonitorLevel" not in row.get("properties", {}):
+                    continue
+                add(row, path, ("Name",) + OUTPUT)
+            if meters:
+                for lane, meter in indexed(row, "meters"):
+                    # Stock maps include unused surround slots. Show only
+                    # the first pair, by index, without assuming live audio.
+                    if lane in ("0", "1"):
+                        add(meter, f"{path}/meters/{lane}", METER)
+    if not values:
+        raise ValueError("no preamps or monitor outputs")
+    add(tree, base, ("DeviceOnline", "Name"))
+    return values
+
+
+def cmd_panel(conn: Conn, args) -> int:
+    keys = ("DeviceOnline", "Name") + INPUT + PREAMP + OUTPUT
+    if args.meters:
+        keys += METER
+    target = "/devices?recursive=1&propfilter=" + ",".join(dict.fromkeys(keys))
+    msg = request(conn, "get", target, args.timeout)
+    if msg is None:
+        return 1
+    if "error" in msg:
+        print(show(msg), file=sys.stderr)
+        return 1
+    try:
+        devices = msg["data"]["children"]
+        index = args.device
+        if index is None:
+            if len(devices) != 1:
+                raise ValueError("expected one device, select a tree index with --device")
+            index = next(iter(devices))
+        if not index.isascii() or not index.isdecimal() or index not in devices:
+            raise ValueError("device index absent from mixer tree")
+        base = f"/devices/{index}"
+        values = panel_values(devices[index], base, args.meters)
+    except (AttributeError, KeyError, TypeError, ValueError) as e:
+        print(f"invalid panel map ({e})", file=sys.stderr)
+        return 1
+
+    def display(event, data):
+        if args.json:
+            print(json.dumps({"device": index, "source": "daemon-cache",
+                              "hardware_observed": None, event: data},
+                             allow_nan=False), flush=True)
+            return
+        if event == "snapshot":
+            print(f"{base}  Cached mixer values (hardware observation unknown)")
+        rows = {}
+        for path, value in data.items():
+            parent, key, _ = path.rsplit("/", 2)
+            shown = "?" if value is None else json.dumps(value, allow_nan=False)
+            rows.setdefault(parent, []).append(f"{key}={shown}")
+        for parent, items in rows.items():
+            print(parent, *items, flush=True)
+
+    display("snapshot", values)
+    if not args.watch:
+        return 0
+    conn.sock.settimeout(args.timeout)
+    for path in values:
+        conn.send(f"subscribe {path}")
+    for msg in conn.messages(None):
+        if not isinstance(msg, dict):
+            continue
+        path = msg.get("path")
+        if not isinstance(path, str) or path not in values:
+            continue
+        if "error" in msg or "data" not in msg:
+            print(show(msg), file=sys.stderr)
+            return 1
+        value = panel_value(msg["data"])
+        if type(value) is not type(values[path]) or value != values[path]:
+            values[path] = value
+            display("changes", {path: value})
+    print("mixer disconnected", file=sys.stderr)
+    return 1
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(
-        description="open-apollo mixer daemon client (set / get / watch)")
+        description="open-apollo mixer daemon client (set / get / watch / panel)")
     p.add_argument("--host", default=os.environ.get("OA_DAEMON_HOST",
                                                     "127.0.0.1"))
-    p.add_argument("--port", type=int, default=int(
-        os.environ.get("OA_DAEMON_PORT", DEFAULT_PORT)))
+    p.add_argument("--port", type=int, default=os.environ.get("OA_DAEMON_PORT", DEFAULT_PORT),
+                   help="daemon port (client default 4711, stock mixer 4710)")
     p.add_argument("--timeout", type=float, default=1.0,
                    help="seconds to wait for a reply (default 1.0)")
     sub = p.add_subparsers(dest="verb", required=True)
@@ -133,17 +282,44 @@ def main(argv=None) -> int:
     w.add_argument("paths", nargs="+")
     w.add_argument("--for", dest="duration", type=float, default=None,
                    metavar="SECONDS", help="stop after this long")
+    panel = sub.add_parser("panel", help="show cached preamp and monitor settings",
+                          description="Cached mixer values. Hardware observation is unknown.")
+    panel.add_argument("--device", help="device index in this daemon's tree")
+    panel.add_argument("--json", action="store_true", help="emit one JSON object per line")
+    panel.add_argument("--meters", action="store_true", help="include cached meter lanes 0 and 1")
+    panel.add_argument("--watch", action="store_true", help="print changes until Ctrl-C")
     args = p.parse_args(argv)
+    if not 1 <= args.port <= 65535:
+        p.error("expected a port from 1 to 65535")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        p.error("--timeout must be positive and finite")
+    if args.verb in ("get", "set"):
+        path, _, query = args.path.partition("?")
+        if not path or (args.verb == "set" and any(c.isspace() for c in args.path)):
+            p.error("expected a control path")
+        tags = parse_qs(query, keep_blank_values=True).get("func_id", ["1"])
+        try:
+            tag, = tags
+            int(tag)
+        except ValueError:
+            p.error("expected one integer func_id")
 
     try:
         conn = Conn(args.host, args.port, args.timeout)
-    except OSError as e:
+    except (OSError, OverflowError) as e:
         print(f"cannot connect to {args.host}:{args.port}: {e}",
               file=sys.stderr)
         return 2
     with conn.sock:
-        return {"set": cmd_set, "get": cmd_get,
-                "watch": cmd_watch}[args.verb](conn, args)
+        try:
+            return {"set": cmd_request, "get": cmd_request,
+                    "watch": cmd_watch, "panel": cmd_panel}[args.verb](conn, args)
+        except (OSError, ValueError) as e:
+            detail = " (SET outcome unknown)" if args.verb == "set" else ""
+            print(f"mixer communication failed ({e}){detail}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            return 0 if args.verb == "panel" and args.watch else 1
 
 
 if __name__ == "__main__":
