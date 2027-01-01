@@ -14,6 +14,8 @@ The criteria below refer to UA's DSP plug-ins. Hardware descriptions explain par
 
 ## Neve 88RS Legacy and 88RS
 
+**Hardware scope.** The [48 kHz input check](../../driver/twin-service/README.md#console-input-inserts) verified one output-meter response on the newer 88RS through the CLI. The Legacy meters, gate, compressor, overload lamp, calibration and visual correspondence in both editors remain open.
+
 Use the [UA collection manual, v20250619](https://help.uaudio.com/hc/en-us/articles/33532446950292-Neve-88RS-Channel-Strip-Collection-Manual), especially Signal Flow, Dynamics, EQ and Global Controls.
 
 **Observed.** Legacy (`neve88legacy`, `neve88legst`) has 38 controls. Modern (`neve88`, `neve88st`) adds Level. The [five-control view](../../console-rs/crates/plugin-ui/src/neve.rs) has four gains and EQ In/Out. Extended banks start with EQ Out and offer 129 gain positions, nine frequencies per band and five Q positions per mid band. Legacy compressor Gain and Output have 33 positions each, modern 65. The physical checks covered EQ and high-pass changes. DAW response and dynamics remain open.

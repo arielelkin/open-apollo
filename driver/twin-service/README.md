@@ -158,8 +158,9 @@ can toggle a stored setting off and on and has no verified Twin equivalent.
 
 Earlier drivers require HP at minimum, an unoccupied input, a LINE peer
 and MON selection unless `relay_focus monitor input1 input2` also permits
-PREAMP. The newer profile has software coverage for raised HP, a MIC peer
-and active FX. See [the readback contract](../TWIN-MKII.md#micline-selection).
+PREAMP. Separate [parked pair checks](../TWIN-MKII.md#micline-selection)
+covered a MIC peer with empty slots and a loaded MON effect with HP
+one step above minimum. Both sends were off.
 
 On one Twin MkII DUO at native 48 kHz, the CLI verified MIC/LINE and
 PAD on both inputs and matched LINE linking with the earlier combined
@@ -437,8 +438,12 @@ row. Legacy reads words 183–184 for compressor and gate. The newer strip
 reads 139–144 for the lamp, stereo compressor and gate, and output. The
 owner applies the local curves and takes the larger calibrated reading
 of each stereo pair. Console and VST3 receive the resulting artwork frame
-indices. The read and display paths have offline coverage. Meter movement
-and detector behavior on a Twin still need verification with a signal.
+indices. On one Twin at 48 kHz, the newer 88RS in MON on LINE 1 reported
+output frames 1 → 4 → 1 through the CLI as a two-tone signal started and
+stopped. At 62 dB LINE gain the recorded components were each near
+−33 dBFS. A separate pass at 37 dB gain, with each component near
+−58 dBFS, returned fresh zeroes throughout. Neither result
+establishes a dB scale, detector behavior or VST3 meter response.
 
 Use Save to retain the order, bypass states and confirmed parameters for
 an input. Recall starts in MON, even for a saved REC strip. Printing that
@@ -492,6 +497,18 @@ alone does not qualify a title on either path.
 
 **Input measurements on one Twin MkII DUO at 48 kHz**
 
+- With input monitoring enabled on LINE 1, the CLI loaded a 1176LN
+  Legacy, changed Output, bypassed and resumed the effect, replaced it
+  with Neve 88RS and cleared the slot. The send returned active after
+  each change. The two dry input channels matched within 0.02 dB at
+  100 Hz and 1.5 kHz in each settled MON take. Each monitor output was
+  compared with its level before the first insert. Both dropped by
+  2.42–2.51 dB with the Output edit, returned within 0.2 dB of the
+  reference on bypass and dropped by 2.29–2.41 dB on resume.
+  The default Neve and empty slot were within 0.31 dB of the reference.
+  A separate REC take printed a 2.49–2.58 dB cut on input 1 relative to
+  input 2. Edits occurred between takes. We did not measure how long
+  the send paused during a rebuild.
 - With two 1176LN Legacy inserts on LINE 1, an external recorder measured
   about 8.8 dB of attenuation at MON while the input recording stayed dry.
   Bypassing each insert separately left the other cut measurable. The CLI
@@ -517,6 +534,14 @@ capture exceeded the dry reference stability limit at 100 Hz
 (0.634 dB spread against 0.6 dB). Its roughly 20 dB differential cut is
 indicative. The tests do not establish dynamics curves, every control,
 the corresponding DAW layouts or reliable operation at maximum capacity.
+
+Separate preamp measurements used a steady 440 Hz microphone signal
+and a matched LINE pair. At 32 dB MIC gain, input 1 PAD reduced the
+recorded tone by 21.0 dB. With PAD off, lowering gain one step reduced
+it by 1.04 dB. On LINE 1 the low cut attenuated 50 Hz by 9.16 dB relative
+to LINE 2 and left 1.5 kHz within 0.02 dB. Polarity reversed both tones
+by approximately 180° relative to LINE 2. Disabling each control restored
+the reference. These measurements cover the tested points only.
 
 #### Isolated diagnostic profiles
 

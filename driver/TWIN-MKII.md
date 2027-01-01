@@ -632,8 +632,6 @@ All eight requests were published and verified. The CLI followed each
 change. The selector and the other input stayed unchanged during each
 edit. Both gains stayed at 22 dB. The driver reported no errors and
 released the device on normal quit. This measured relay readback only.
-Edits to the input selected on the panel and CLI writes with either
-PREAMP selected have software coverage only.
 
 The combined desktop profile now advertises `relay_mode parked_pair`.
 After startup the selected encoder and HP level are independent of
@@ -660,8 +658,23 @@ driver excludes conflicting physical insert edits through the relay
 wait, leaving unrelated Virtual traffic free to run. After readback
 it updates the binding without loading a new processor or changing
 the recording tap. The desktop invalidates old editor gestures. No
-physical panel change can silently rebind an old owner. This combined
-operation and moving HP through a relay change have software tests only.
+physical panel change can silently rebind an old owner.
+
+On one Twin MkII DUO at native 48 kHz, the installed CLI addressed both
+inputs with PREAMP 1 selected. With both inputs on MIC, it switched
+input 1 to LINE, then input 2. At matched LINE gains of 37 dB it linked
+and unlinked the pair with empty slots. In a separate check, it loaded
+one 1176LN Legacy in MON on input 1, set HP one step above minimum
+(−95.5 dB) and kept it there through LINE → MIC, PAD on/off and MIC →
+LINE. Both sends were off. The source binding followed both changes,
+the MON tap and settings remained intact and there was no second DSP
+admission. CLI relay writes with PREAMP 2 selected have software coverage
+only. Audio continuity during relay movement, concurrent HP changes and
+the equivalent REC sequence remain unverified.
+
+The [analog measurements](twin-service/README.md#console-input-inserts)
+cover preamp gain and PAD on MIC 1, low cut and polarity on LINE 1
+and a separate monitored effects sequence.
 
 On one DUO, physical MIC/LINE changes raised bit 12 (input 1) or 13
 (input 2) of readback word 3 two samples before the source changed.
