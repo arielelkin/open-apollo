@@ -102,6 +102,32 @@ static bool ua_mkii_link_editable(struct ua_device *ua)
 	return ua_mkii_link_matched(rb);
 }
 
+/* There is no 48V sensor in this readback. Verify the one stored flag,
+ * including the return to OFF, without requiring that flag to stay zero.
+ * The peer can already be powered. Never select a source on its behalf.
+ * The caller holds ua->lock, including on each serviced observation. */
+static bool ua_mkii_phantom_ready(struct ua_device *ua, unsigned int ch)
+{
+	const u32 *rb = ua->mixer_rb_data;
+	unsigned int i;
+
+	if (ch >= 2 || !ua_mkii_phantom_profile() || ua->mkii_clock != UA_MKII_CLOCK_NEW ||
+	    !ua->host || !ua->host->mkii_live_inputs || !ua_mkii_panel_words_valid(rb) ||
+	    !ua_mkii_parked(rb[2]) || ua_strips_mkii_monitor(ua) ||
+	    UA_RB_HIZ_DETECT(rb[0], 0) || UA_RB_PREAMP_MICLINE(rb[0], ch) ||
+	    UA_RB_ALTMON_SEL(rb[6]) || UA_RB_TALKBACK(rb[6]))
+		return false;
+	for (i = 0; i < 2; i++) {
+		u32 gain = UA_RB_PREAMP_GAIN_DB(rb[3], i);
+
+		if (UA_RB_PREAMP_LINK(rb[0], i) || ua_mkii_input_binding(ua->host, i) ||
+		    gain < UA_PREAMP_GAIN_MIN_DB || gain > UA_PREAMP_GAIN_MAX_DB ||
+		    ua->audio.preamp[i].custom || ua->audio.preamp[i].unison_owned)
+			return false;
+	}
+	return true;
+}
+
 /* Ownership and direct routing can change without advancing the panel
  * generation. Recheck cached state at each wake and serviced sample.
  */
@@ -111,6 +137,8 @@ static bool ua_mkii_input_ready(struct ua_device *ua)
 
 	if (s->edit_input == (BIT(0) | BIT(1)))
 		return ua_mkii_link_editable(ua);
+	if (s->source_busy && s->edit_input)
+		return ua_mkii_phantom_ready(ua, s->edit_input - 1);
 	return (!s->edit_input || ua_mkii_edit_ready(ua, s->edit_input - 1)) &&
 		(!s->source_busy || ua_mkii_panel_eligible(ua, UA_MKII_BENCH_INPUT));
 }
@@ -248,21 +276,21 @@ bool ua_mkii_line_ceilings(struct ua_device *ua, u32 limits[2])
 
 /* On the Twin MkII a physical MIC/LINE or PAD change can raise a bit
  * above the two GainC fields, spanning both the old and new setting.
- * Only the addressed channel's indication qualifies, never a gain,
- * polarity, filter, LINK or output edit.
+ * Apply the same strict single-pulse rule to an explicit 48V change.
+ * A pulse is optional and cannot itself confirm the new flag.
  */
 static u32 ua_mkii_transition_bit(const struct ua_mkii_monitor_state *s)
 {
 	if (s->field_index != 0)
 		return 0;
-	if (s->field_mask == BIT(0) || s->field_mask == BIT(1))
+	if (s->field_mask == BIT(0) || s->field_mask == BIT(1) || s->field_mask == BIT(3))
 		return BIT(12);
-	if (s->field_mask == BIT(6) || s->field_mask == BIT(7))
+	if (s->field_mask == BIT(6) || s->field_mask == BIT(7) || s->field_mask == BIT(9))
 		return BIT(13);
 	return 0;
 }
 
-/* Keep the first rejection of a published desktop MIC/LINE or PAD change.
+/* Keep the first rejection of a published desktop preamp relay change.
  * The waiter may wake after another sample has replaced the evidence.
  * A bad status has no new sample, so it records the last cached page.
  */
@@ -280,6 +308,7 @@ static void ua_mkii_preamp_failed(struct ua_device *ua, const char *reason, int 
 		.generation = ua->mixer_rb_generation, .seq_wr = ua->mixer_seq_wr,
 		.input = ua_mkii_transition_bit(s) == BIT(12) ? 1 : 2,
 		.pad = !!(s->field_mask & (BIT(1) | BIT(7))),
+		.phantom = !!(s->field_mask & (BIT(3) | BIT(9))),
 		.target = !!(s->target_flags & s->field_mask), .moved = s->moved,
 		.xor0 = s->flags ^ rb[0], .xor2 = s->monitor ^ rb[2],
 		.xor3 = s->gain ^ rb[3], .xor6 = s->alt ^ rb[6],

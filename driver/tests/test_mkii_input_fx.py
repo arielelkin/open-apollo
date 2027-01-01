@@ -661,11 +661,13 @@ def test_relay_with_running_input_and_virtual(monkeypatch):
     source += r'''
 #define mkii_source_switch true
 static const bool mkii_desktop_insert=true;
+static const bool mkii_manual_phantom=true;
 #define ua_mkii_hp_observe(u) ((void)0)
 #define ua_mkii_line_observe(u) ((void)0)
 #define msleep(ms) relay_tick(ms)
 static void relay_tick(unsigned ms);
 '''
+    source += csrc.extract(csrc.source('ua_core.c'), 'bool ua_mkii_phantom_profile(')
     source += csrc.between(panel, 'static bool ua_mkii_hp_live(', 'static int ua_mkii_panel_snapshot(')
     source += csrc.extract(panel, 'struct ua_mkii_setting {') + ';\n'
     source += csrc.between(controls, 'enum ua_mkii_control {', 'static int ua_mkii_preamp_field(')
@@ -689,7 +691,7 @@ static int ua_mkii_publish(struct ua_device *u, const struct ua_mkii_setting *ba
 }
 ''' + '\n'.join(csrc.extract(monitor, sig + '(') for sig in (
         'static bool ua_mkii_edit_ready', 'static bool ua_mkii_link_editable',
-        'static bool ua_mkii_input_ready', 'static u32 ua_mkii_transition_bit',
+        'static bool ua_mkii_phantom_ready', 'static bool ua_mkii_input_ready', 'static u32 ua_mkii_transition_bit',
         'void ua_mkii_monitor_readback', 'static int ua_mkii_monitor_change'))
     live.swap.run(source + csrc.extract(controls, 'static int ua_mkii_control_request(') + r'''
 static struct ua_plugin_instance q, v, edit, peer;
@@ -736,9 +738,17 @@ static void run(void)
     v=lane_stage(0,2075);
     assert(!SEND(v));
     confirm(&v);
+    mutex_lock(&dev.lock);
+    assert(ua_mkii_phantom_ready(&dev,0));
+    mutex_unlock(&dev.lock);
     q=physical(ch,!ch);
     assert(!SEND(q) && dev.mkii_monitor.changed==dev.mixer_rb_generation+1);
     check_route(q,ch,!ch);
+    /* A Virtual insert alone may coexist with a parked MIC. The
+     * physical route on either input excludes a 48V change on both. */
+    mutex_lock(&dev.lock);
+    assert(!ua_mkii_phantom_ready(&dev,0) && !ua_mkii_phantom_ready(&dev,1));
+    mutex_unlock(&dev.lock);
     uintptr_t ptr=(uintptr_t)ln_batch;
     edit=(struct ua_plugin_instance){
         .struct_size=sizeof(q), .op=UA_PLUGIN_INST_SERVICE, .handle=q.handle, .epoch=q.epoch,

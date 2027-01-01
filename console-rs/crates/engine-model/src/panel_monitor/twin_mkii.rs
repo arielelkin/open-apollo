@@ -41,6 +41,7 @@ pub(super) fn parse(message: &str, current: (u8, bool)) -> Option<Offer> {
         preview_from: None,
         desktop3: false,
         parked_pad: false,
+        phantom_peer: None,
     })
 }
 
@@ -52,6 +53,7 @@ const KEYS: &[(&str, PanelControl)] = &[
     ("gain1", Gain(0)), ("gain2", Gain(1)),
     ("hpf1", LowCut(0)), ("hpf2", LowCut(1)), ("phase1", Phase(0)), ("phase2", Phase(1)),
     ("micline1", MicLine(0)), ("micline2", MicLine(1)),
+    ("phantom1", Phantom(0)), ("phantom2", Phantom(1)),
     ("micpad1", MicPad(0)), ("micpad2", MicPad(1)), ("link", Link),
 ];
 
@@ -106,6 +108,10 @@ impl Grant<'_> {
     }
 
     fn allows_inputs(&self, inputs: [Input; 2], kind: PanelControl) -> bool {
+        if let Phantom(i) = kind {
+            return self.parked_pair && inputs.iter().all(|p| !p.linked && (10..=65).contains(&p.gain))
+                && inputs.get(i).is_some_and(|p| !p.line);
+        }
         if self.parked_pair && matches!(kind, MicLine(_) | MicPad(_)) {
             if !inputs.iter().all(|i| !i.linked && (10..=47).contains(&i.gain)) { return false; }
             return match kind {
@@ -164,6 +170,7 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
     let mut link = false;
     let mut mic_line = None;
     let mut mic_pad = None;
+    let mut phantom = [false; 2];
     let mut mic_gain = [false; 2];
     let mut line_inputs = false;
     let mut effects = false;
@@ -199,6 +206,8 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
             Gain(_) | LowCut(_) | Phase(_) => line_inputs = true,
             MicLine(i) => mic_line = Some(i),
             MicPad(i) => mic_pad = Some(i),
+            Phantom(i) if parked_pair => phantom[i] = true,
+            Phantom(_) => return None,
             Link => link = true,
         }
         if seen & (1 << i) != 0 { return None; }
@@ -215,11 +224,14 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
         // With shared gain, PAD still identifies the older full MIC group.
         let mut mic_edit = false;
         let mut parked_pad = false;
-        if mic_pad.is_some() || mic_gain.contains(&true) {
+        if mic_pad.is_some() || mic_gain.contains(&true) || phantom.contains(&true) {
             if link { return None; }
             let has = |op| KEYS.iter().enumerate().any(|(n, &(_, k))| k == op && seen & (1 << n) != 0);
             for (i, dedicated) in mic_gain.into_iter().enumerate() {
                 let edits = [Gain(i), LowCut(i), Phase(i)];
+                // Phantom can stand alone, including while ON. A plain gain
+                // would bind the same channel to LINE under this protocol.
+                if phantom[i] && !dedicated && edits.into_iter().any(has) { return None; }
                 if has(MicPad(i)) {
                     if !edits.into_iter().all(has) { return None; }
                     // A physical insert can reserve MIC/LINE alone. Both
@@ -286,11 +298,15 @@ impl Input {
     }
 
     fn read(mixer: &EngineMixer, index: usize, max_gain: u8) -> Option<Self> {
+        Self::read_pair_input(mixer, index, max_gain, false)
+    }
+
+    fn read_pair_input(mixer: &EngineMixer, index: usize, max_gain: u8, allow_powered: bool) -> Option<Self> {
         let strip = mixer.store.topology().all_inputs.iter().find(|s| s.index == index)?;
         let p = strip.preamp.as_ref()?;
         let flag = |path: String| mixer.panel_flag(&path);
         // The Twin has a single front jack, on input 1.
-        if flag(p.phantom())? || (index == 0 && flag(p.hi_z())?) { return None; }
+        if (flag(p.phantom())? && !allow_powered) || (index == 0 && flag(p.hi_z())?) { return None; }
         let line = match mixer.panel_value(&strip.io_type_path())?.as_str()? {
             "Line" => true,
             "Mic" => false,
@@ -312,7 +328,7 @@ fn inputs_allow([a, b]: [Input; 2], kind: PanelControl) -> bool {
     match kind {
         MicLine(i @ 0..=1) => gains && [b, a][i].line,
         MicPad(i @ 0..=1) => gains && ![a, b][i].line && [b, a][i].line,
-        MicLine(_) | MicPad(_) => false,
+        MicLine(_) | MicPad(_) | Phantom(_) => false,
         _ => a.line && b.line,
     }
 }
@@ -330,6 +346,14 @@ fn desktop_link_confirmed(inputs: [Input; 2], target: u8, used: &str, text: &str
         capability(text, Link, true)
     };
     grant.is_some_and(|g| g.policy == Policy::Desktop && g.token != used)
+}
+
+fn phantom_confirmed(offer: &Offer, text: &str, values: [Option<u8>; 2]) -> bool {
+    let Some((kind @ Phantom(i @ 0..=1), target)) = offer.runtime else { return false };
+    let Some(peer) = offer.phantom_peer else { return false };
+    let Some((used, _)) = offer.message.split_once(' ') else { return false };
+    values[i] == Some(target) && values[1 - i] == Some(peer)
+        && capability(text, kind, true).is_some_and(|g| g.token != used)
 }
 
 struct RuntimeControl<'a> {
@@ -356,6 +380,7 @@ impl RuntimeControl<'_> {
             preview_from: kind.knob().then_some(self.current),
             desktop3: self.grant.policy == Policy::Desktop,
             parked_pad: self.grant.parked_pad,
+            phantom_peer: None,
         }
     }
 }
@@ -404,6 +429,7 @@ impl PanelControl {
             Phase(i) => boolean(preamp(i)?.phase()),
             MicLine(i) => Some(u8::from(Input::read(mixer, i, 47)?.line)),
             MicPad(i) => boolean(preamp(i)?.pad()),
+            Phantom(i) => boolean(preamp(i)?.phantom()),
             Link => {
                 let a = Input::read(mixer, 0, 65)?;
                 let b = Input::read(mixer, 1, 65)?;
@@ -425,6 +451,7 @@ impl PanelControl {
             Phase(_) => Control::Preamp("phase".into()),
             MicLine(_) => Control::Preamp("micline".into()),
             MicPad(_) => Control::Preamp("micpad".into()),
+            Phantom(_) => Control::Preamp("phantom".into()),
             Link => Control::Preamp("link".into()),
         };
         // Readbacks and the rotated token can arrive on separate subscriptions.
@@ -541,6 +568,11 @@ impl EngineMixer {
         self.twin_grant(CONTROLS)
     }
 
+    fn tagged_runtime(&self) -> Option<&str> {
+        if self.store.property(CONTROLS)?.extra.get("panel_backend")? != "twin-mkii-v1" { return None; }
+        self.runtime_property()
+    }
+
     fn runtime_control(&self, kind: PanelControl) -> Option<RuntimeControl<'_>> {
         let client = self.monitor_client.as_ref()?;
         if client.failed || client.ended
@@ -566,7 +598,7 @@ impl EngineMixer {
         // Desktop relays on PREAMP require an explicit offer from the owner.
         // Keep the parked MON checks below and MON-only bench controls.
         let bench = grant.policy == Policy::Bench;
-        let relay = matches!(kind, MicLine(_)) || grant.parked_pad;
+        let relay = matches!(kind, MicLine(_) | Phantom(_)) || grant.parked_pad;
         if !valid_focus(focus, grant.policy, relay && !grant.parked_pair) { return None; }
         let current = kind.value(self)?;
         if (grant.policy == Policy::Desktop && !relay) || matches!(kind, InputMonitoring(_) | InputMute(_)) {
@@ -599,7 +631,12 @@ impl EngineMixer {
         {
             return None;
         }
-        let inputs = [Input::read(self, 0, 47)?, Input::read(self, 1, 47)?];
+        // A powered MIC must still accept an explicit OFF. Only a tagged
+        // owner's phantom grant can bypass the usual two-input OFF guard.
+        let phantom = matches!(kind, Phantom(_));
+        if phantom { self.tagged_runtime()?; }
+        let read = |i| Input::read_pair_input(self, i, if phantom { 65 } else { 47 }, phantom);
+        let inputs = [read(0)?, read(1)?];
         if !grant.allows_inputs(inputs, kind) { return None; }
         let (raw, muted) = self.panel_mon()?;
         let parked = raw == 0 && muted;
@@ -619,6 +656,7 @@ impl EngineMixer {
             Gain(_) | LowCut(_) | Phase(_) if !bench => {
                 active == 0 && grant.line_position(inputs, kind, (raw, muted), HP.value(self)?)
             }
+            Phantom(_) => parked && active == 0 && HP.value(self).is_some(),
             Gain(_) if grant.mic_edit => parked && active == 0 && HP.value(self)? == 0,
             MicLine(_) | MicPad(_) | Link => parked && active == 0 && (bench || relay)
                 && (HP.value(self)? == 0 || grant.parked_pair),
@@ -641,6 +679,13 @@ impl EngineMixer {
     /// Explain an absent desktop control from confirmed readings only. Meeting
     /// the visible conditions cannot establish driver support or grant a write.
     pub fn panel_preamp_hint(&self, kind: PanelControl) -> Option<String> {
+        if let Phantom(_) = kind {
+            if self.panel_control(kind).is_some() { return None; }
+            if self.tagged_runtime().is_some_and(|text| text.contains(" desktop3 parked_pair ")) {
+                return Some("48V · Read only in Console now. Use the front panel or check MIC, muted MON at minimum, sends off and empty input FX.".into());
+            }
+            return Some("Stored MIC 48V setting · Read only in Console. Check the front panel. Voltage is not measured.".into());
+        }
         let control = match kind {
             MicLine(0..=1) => "MIC/LINE",
             MicPad(0..=1) => "PAD",
@@ -773,6 +818,10 @@ impl EngineMixer {
 
     pub(super) fn runtime_confirmed(&self, offer: &Offer) -> bool {
         let Some((kind, target)) = offer.runtime else { return true };
+        if matches!(kind, Phantom(_)) {
+            return self.tagged_runtime().is_some_and(|text|
+                phantom_confirmed(offer, text, [Phantom(0).value(self), Phantom(1).value(self)]));
+        }
         if offer.desktop3 && kind == Link {
             let Some((used, _)) = offer.message.split_once(' ') else { return false };
             let Some(text) = self.runtime_property() else { return false };
@@ -843,7 +892,9 @@ impl EngineMixer {
                 if value.abs_diff(current) != 1 || !(10..=ceiling.unwrap_or(47)).contains(&value) { return None; }
             }
         }
-        Some(control.offer(kind, value, self.panel_mon()?))
+        let mut offer = control.offer(kind, value, self.panel_mon()?);
+        if let Phantom(i) = kind { offer.phantom_peer = Some(Phantom(1 - i).value(self)?); }
+        Some(offer)
     }
 }
 
@@ -959,10 +1010,86 @@ mod tests {
     }
 
     #[test]
-    fn phantom_is_never_a_panel_operation() {
-        for key in ["48v1", "48v2", "phantom1", "phantom2"] {
-            let grant = format!("0123456789abcdef0123456789abcdef desktop3 parked_pair level {key}");
-            assert!(capability(&grant, Level, true).is_none());
+    fn phantom_confirmation_requires_fresh_matching_grant_and_unchanged_peer() {
+        let token = "0123456789abcdef0123456789abcdef";
+        for i in [0, 1] {
+            let kind = Phantom(i);
+            let peer = 2 - i;
+            let line = format!("gain{peer} hpf{peer} phase{peer}");
+            let text = format!("{token} desktop3 parked_pair level phantom{} {line}", i + 1);
+            for edit in [Gain(1 - i), LowCut(1 - i), Phase(1 - i)] {
+                assert!(!capability(&text, edit, true).unwrap().mic_edit);
+            }
+            let fresh = text.replace(token, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+            for target in [0, 1] {
+                let grant = capability(&text, kind, true).unwrap();
+                let id = kind.id(&grant, "monitor", 1 - target);
+                let control = RuntimeControl { grant, id, current: 1 - target, attenuate_only: false };
+                let mut offer = control.offer(kind, target, (0, true));
+                offer.phantom_peer = Some(1);
+                let mut values = [Some(1); 2];
+                values[i] = Some(target);
+                assert!(phantom_confirmed(&offer, &fresh, values));
+                assert!(!phantom_confirmed(&offer, &text, values));
+                assert!(!phantom_confirmed(&offer, &fresh.replace(&format!("phantom{}", i + 1), "mute"), values));
+                assert!(!phantom_confirmed(&offer, &fresh.replace("parked_pair ", ""), values));
+                for index in 0..2 {
+                    let mut changed = values;
+                    changed[index] = Some(1 - values[index].unwrap());
+                    assert!(!phantom_confirmed(&offer, &fresh, changed));
+                    changed[index] = None;
+                    assert!(!phantom_confirmed(&offer, &fresh, changed));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phantom_requires_an_explicit_parked_pair_mic_grant() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let base = format!("{token} desktop3 parked_pair");
+        let mic = Input { line: false, linked: false, gain: 65, pad: false, low_cut: false, phase: false };
+        let line = Input { line: true, ..mic };
+        for i in [0, 1] {
+            let n = i + 1;
+            let key = format!("phantom{n}");
+            let kind = Phantom(i);
+            let standalone = format!("{base} {key}");
+            let grant = capability(&standalone, kind, true).unwrap();
+            assert!(grant.allows_inputs([mic, mic], kind));
+            for bad in [line, Input { gain: 0, ..mic }, Input { gain: 66, ..mic }, Input { linked: true, ..mic }] {
+                let mut inputs = [mic, mic];
+                inputs[i] = bad;
+                assert!(!grant.allows_inputs(inputs, kind));
+                inputs.swap(0, 1);
+                assert_eq!(grant.allows_inputs(inputs, kind), bad == line);
+            }
+            for other in [Phantom(1-i), MicLine(i), MicPad(i), Gain(i), LowCut(i), Phase(i)] {
+                assert!(capability(&standalone, other, true).is_none());
+            }
+            let full = format!("{standalone} phantom{} micgain{n} hpf{n} phase{n} micpad{n}", 2-i);
+            assert!(capability(&full, Phantom(1-i), true).is_some());
+            assert!(capability(&full, MicPad(i), true).unwrap().parked_pad);
+            for bad in [format!("{token} level {key}"), format!("{token} desktop3 level {key}"),
+                        format!("{base} level 48v{n}"), format!("{standalone} level {key}"),
+                        format!("{standalone} level gain{n}"), format!("{standalone} level link")] {
+                for desktop in [false, true] {
+                    assert!(capability(&bad, Level, desktop).is_none(), "{bad}");
+                }
+            }
+            for current in [0, 1] {
+                let grant = capability(&standalone, kind, true).unwrap();
+                let id = kind.id(&grant, "headphone", current);
+                assert_eq!(PanelControl::from_id(&id), Some(kind));
+                assert_ne!(id, kind.id(&grant, "headphone", 1-current));
+                let fresh = standalone.replace(token, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+                assert_ne!(id, kind.id(&capability(&fresh, kind, true).unwrap(), "headphone", current));
+                let control = RuntimeControl { grant, id, current, attenuate_only: false };
+                let offer = control.offer(kind, 1-current, (0, true));
+                assert_eq!(offer.message, format!("{token} {key} {}", 1-current));
+                assert!(!offer.physical_control());
+                assert!(offer.preview_from.is_none());
+            }
         }
     }
 

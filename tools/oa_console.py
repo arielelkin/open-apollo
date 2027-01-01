@@ -487,6 +487,9 @@ def connect(window, backend, runtime, options):
                 window.show("absent", detail="direct")
             else:
                 window.show("absent")
+        elif getattr(backend, "phantom_fault", False) is True:
+            # A clean process exit is not a receipt for an in-flight CLI edit.
+            window.show("error", phantom_uncertain=True)
         elif cancelled:
             window.show("detected", detail="power")
         else:
@@ -518,10 +521,12 @@ def watch(window, discover, runtime, options):
             except Exception:
                 traceback.print_exc()
                 phase = "hold" if backend.in_use() else "error"
+                fields = {}
                 if getattr(backend, "monitor_uncertain", False) is True:
-                    window.show(phase, detail="direct")
-                else:
-                    window.show(phase)
+                    fields["detail"] = "direct"
+                if getattr(backend, "phantom_uncertain", False) is True:
+                    fields["phantom_uncertain"] = True
+                window.show(phase, **fields)
             if backend.detached:
                 previous = None
         elif window.last.get("phase") == "observer" and not backend.in_use():

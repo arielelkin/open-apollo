@@ -470,7 +470,7 @@ tests above corroborate mute at two levels and one 6 dB level change.
 The complete level taper remains uncalibrated. An older build reports MON
 unavailable. These values cannot establish speaker level or provide a
 safety interlock. Twin MkII mode skips the general ALSA mixer. Phantom
-is read-only. The [runtime controls](#runtime-controls)
+is read-only in the observer. The [runtime controls](#runtime-controls)
 and [attended sequence](#attended-monitor-check-during-duplex) are separate,
 mutually exclusive options.
 
@@ -530,8 +530,9 @@ levels each accept 0–192 in half-dB steps. Volume, mute, DIM, MONO and
 the two direct sends operate independently, including while MON is muted.
 The panel selector determines which control the physical encoder changes.
 For an unlinked LINE input the software can set gain from 10 to 65 dB,
-low cut and polarity, unless a plug-in owns the preamp. Desktop controls
-leave phantom, talkback, ALT and headphone routing to the hardware.
+low cut and polarity, unless a plug-in owns the preamp. Talkback, ALT
+and headphone routing remain physical controls. [Manual phantom
+power](#manual-mic-phantom-power) requires a separate opt-in.
 
 The optional `mkii_preamp_edits` flag enables MIC gain, low cut and polarity
 without granting PAD or source switching. It also enables LINK (operation 20)
@@ -585,6 +586,32 @@ Raising gain or releasing PAD can increase the level reaching headphones
 even when MON is muted. Isolate the outputs and disable input monitoring
 during validation. An unconfirmed write can block further software
 controls, including mute.
+
+#### Manual MIC phantom power
+
+The default is read-only. The [service opt-in](twin-service/README.md#optional-manual-48v)
+selects `mkii_manual_phantom=Y` only with the native 48 kHz desktop relay
+and live input profiles. Operations 21 and 22 address MIC 1 and 2. They
+use the shared `UA_PREAMP_PARAM_48V` encoder with a single absolute value
+of 0 or 1. Neither the marker nor session startup requests a transition.
+The Twin skips the automatic off/on sequence used on other models.
+
+For either direction, require healthy duplex, muted MON at minimum, both
+direct sends off, empty input chains, valid gains of 10–65 dB and two
+unlinked rear inputs with no Hi-Z, custom or Unison ownership. Clear DIM,
+MONO, ALT and talkback. The addressed input must be MIC. The peer may
+already be powered. Valid HP levels and knob selection are independent.
+While duplex stays healthy, a changed 48V flag alone does not disqualify
+unrelated Virtual processing. The startup check still requires both flags off.
+
+The command reserves the input routes through confirmation. Only the
+addressed bit of status word 0 may change (bit 3 or 9). As with PAD, an
+optional switching indication on that channel must clear before two
+newer samples can confirm the requested state. A published but unconfirmed
+change blocks further commands, **including software OFF**. Do not retry.
+Assume power may be present and check the front panel. This path has
+simulated command, race and readback coverage. Electrical output and relay
+timing require separate hardware evidence.
 
 #### MIC/LINE selection
 

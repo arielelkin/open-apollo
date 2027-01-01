@@ -41,8 +41,9 @@ fn target(id: &ControlId) -> Option<Focus> {
 
 #[derive(Default)]
 pub struct Keyboard {
-    // Persistent focus stores only the control kind.
     focus: Option<Focus>,
+    // A Tab stop on 48V must never follow a change of state or owner.
+    phantom_tab: Option<ControlId>,
     selected_input: Option<usize>,
     // Informational regions stay outside the action and Tab lists.
     pub(super) disabled: Vec<(Rect, Hint)>,
@@ -154,6 +155,9 @@ impl Keyboard {
     /// A menu row is only meaningful while its original menu is visible.
     /// Preserve the underlying strip's Tab stop on dismissal or expiry.
     pub fn sync_menu(&mut self, view: &mut rack::ViewState, hits: &[Hit]) {
+        if self.phantom_tab.as_ref().is_some_and(|id| !hits.iter().any(|h| &h.id == id)) {
+            self.clear();
+        }
         if !hits.first().is_some_and(inserts::dismiss) { view.input_menu = None; }
         if view.input_menu.is_none() { view.input_filter.clear(); }
         // If access returns, don't let a focused dismissal turn the knob
@@ -176,6 +180,7 @@ impl Keyboard {
     }
 
     pub fn clear(&mut self) -> bool {
+        self.phantom_tab = None;
         self.hint = None;
         self.held = None;
         self.tabbed = false;
@@ -349,6 +354,11 @@ impl Keyboard {
             if shift { order.reverse(); }
             self.focus = order.iter().position(|k| Some(*k) == self.focus)
                 .and_then(|i| order.get(i + 1)).or(order.first()).copied();
+            self.phantom_tab = match self.focus {
+                Some(Focus::Control(PanelControl::Phantom(_))) =>
+                    hits.iter().find(|h| target(&h.id) == self.focus).map(|h| h.id.clone()),
+                _ => None,
+            };
             self.tabbed = true;
             return vec![];
         }
@@ -357,7 +367,14 @@ impl Keyboard {
             return vec![];
         };
         match (&hit.kind, key) {
-            (HitKind::Tap, Enter | Space) => vec![Action::Tap(hit.id.clone())],
+            (HitKind::Tap, Enter | Space) => {
+                if matches!(focus, Focus::Control(PanelControl::Phantom(_))) {
+                    let current = self.phantom_tab.as_ref() == Some(&hit.id);
+                    self.clear();
+                    if !current { return vec![]; }
+                }
+                vec![Action::Tap(hit.id.clone())]
+            }
             (HitKind::Encoder { .. }, ArrowUp | ArrowRight | ArrowDown | ArrowLeft) => {
                 let lines = if matches!(key, ArrowUp | ArrowRight) { 1.0 } else { -1.0 };
                 self.tabbed = true;
@@ -421,6 +438,26 @@ mod tests {
         Hit {
             id: ControlId { strip: name.into(), control: Control::MonitorLevel },
             rect: Rect::new(1.0, 1.0, 30.0, 30.0), kind,
+        }
+    }
+
+    #[test]
+    fn phantom_tab_cannot_reactivate_on_repeat_or_follow_a_new_grant() {
+        for key in [Enter, Space] {
+            let hits = [hit("panel-old.monitor.1-phantom1", HitKind::Tap)];
+            let next = [hit("panel-new.monitor.0-phantom1", HitKind::Tap)];
+            let mut kb = Keyboard::default();
+            kb.key(&hits, Tab, false);
+            assert!(kb.press(&next, key, physical(key), false, false, true).is_empty());
+            kb.key(&hits, Tab, false);
+            kb.sync_menu(&mut rack::ViewState::default(), &[]);
+            assert!(kb.key(&hits, key, false).is_empty());
+            kb.key(&hits, Tab, false);
+            assert!(kb.press(&hits, key, physical(key), false, true, true).is_empty());
+            assert_eq!(kb.press(&hits, key, physical(key), false, false, true), vec![Action::Tap(hits[0].id.clone())]);
+            for repeat in [true, false] {
+                assert!(kb.press(&next, key, physical(key), false, repeat, true).is_empty());
+            }
         }
     }
 

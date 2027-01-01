@@ -179,25 +179,30 @@ class Device:
         bx20_mono = insert and self.insert.key == "bx20"
         if live_inserts and self.insert.lanes == 1:
             bx20_mono = authorized(ROOT / "desktop-bx20", "mono BX 20", module_digest)
-        dependencies, gain, edits = check_module(MODULE, allow_mic_gain=allow_gain,
-                                                 allow_preamp_edits=allow_edits,
-                                                 allow_preamp_relays=allow_relays, insert=insert,
-                                                 classics=bool(insert and self.insert.code),
-                                                 live_inserts=live_inserts, live_direct=live_direct,
-                                                 live_inputs=live_inputs,
-                                                 input_classics=live_inputs and any(
-                                                     (ROOT / ("desktop-input-" + k)).is_file()
-                                                     for k in PHYSICAL_CLASSICS),
-                                                 live_lanes=self.insert.lanes if live_inserts else 1,
-                                                 ampeg=ampeg, reve=reve, input_reve=input_reve,
-                                                 bx20_mono=bx20_mono,
-                                                 precision=precision,
-                                                 neve_meters=neve_meters,
-                                                 grid=live_inserts and (ROOT / "grid_table.py").is_file(),
-                                                 neve88=live_inserts and (ROOT / "neve_table.py").is_file(),
-                                                 paired=self.insert.paired if live_inserts else ())
+        allow_phantom = live_inputs and authorized(ROOT / "manual-phantom", "manual phantom", module_digest)
+        dependencies, gain, edits, phantom = check_module(
+            MODULE, allow_mic_gain=allow_gain,
+            allow_manual_phantom=allow_phantom,
+            allow_preamp_edits=allow_edits,
+            allow_preamp_relays=allow_relays, insert=insert,
+            classics=bool(insert and self.insert.code),
+            live_inserts=live_inserts, live_direct=live_direct,
+            live_inputs=live_inputs,
+            input_classics=live_inputs and any(
+                (ROOT / ("desktop-input-" + k)).is_file()
+                for k in PHYSICAL_CLASSICS),
+            live_lanes=self.insert.lanes if live_inserts else 1,
+            ampeg=ampeg, reve=reve, input_reve=input_reve,
+            bx20_mono=bx20_mono,
+            precision=precision,
+            neve_meters=neve_meters,
+            grid=live_inserts and (ROOT / "grid_table.py").is_file(),
+            neve88=live_inserts and (ROOT / "neve_table.py").is_file(),
+            paired=self.insert.paired if live_inserts else ())
         params = parameters(self.dev.name, mic_gain=gain, preamp_edits=edits,
                             preamp_relays=allow_relays, insert=insert)
+        if phantom is not None:
+            params = dict(params, mkii_manual_phantom="Y" if phantom else "N")
         if live_inserts:
             self.insert.ampeg = ampeg
             self.insert.bx20_mono = bx20_mono
@@ -391,6 +396,10 @@ class Device:
     def grant(self):
         self.check(live=True)
         if self.insert:
+            if self.params.get("mkii_manual_phantom") == "Y":
+                for marker in ("preamp-relays", "desktop-live-inputs", "manual-phantom"):
+                    need(authorized(ROOT / marker, marker, self.relay_module_digest),
+                         "manual phantom permission revoked")
             if not self.insert.start(self):
                 # A definite negative license response made no instance.
                 self.gate("stop")

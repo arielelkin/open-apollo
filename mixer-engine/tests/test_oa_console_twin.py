@@ -137,6 +137,19 @@ class TestService(unittest.TestCase):
 
 
 class TestTwin(unittest.TestCase):
+    def test_held_phantom_warning_comes_only_from_cached_driver_failure(self):
+        self.assertFalse(self.backend.phantom_uncertain)
+        self.backend.proc = self.root
+        state = self.root / "mixer_state"
+        self.assertFalse(self.backend.phantom_uncertain)
+        state.write_text("source failure waiter generation 7\n")
+        self.assertFalse(self.backend.phantom_uncertain)
+        state.write_text("controls invalid 1\nphantom failure waiter generation 8\n")
+        self.assertTrue(self.backend.phantom_uncertain)
+        state.unlink()
+        self.backend.last_phantom = True
+        self.assertTrue(self.backend.phantom_uncertain)
+
     def replace(self, module, name, value):
         replacement = patch.object(module, name, value)
         self.addCleanup(replacement.stop)
@@ -1454,6 +1467,7 @@ elapsed_hrtimer_play {self.generation}
         def stalled(*args, **kwargs):
             child = self.spawn(*args, **kwargs)
             (self.folder / "ready").unlink()
+            (self.folder.parent / twin.PHANTOM_FAULT).touch()
             self.launched = self.clock
             return child
 
@@ -1461,6 +1475,7 @@ elapsed_hrtimer_play {self.generation}
         self.child.terminate.side_effect = lambda: self.assertAlmostEqual(self.clock - self.launched, 8, delta=.06)
         with self.assertRaisesRegex(RuntimeError, "stereo startup failed"), self.session():
             self.fail("unexpected launch")
+        self.assertTrue(self.backend.phantom_uncertain)
         self.assertEqual(self.commands[-2:], ["grant", "revoke"])
         self.child.terminate.assert_called_once()
         self.child.wait.assert_called_once()

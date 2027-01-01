@@ -254,6 +254,37 @@ def test_parked_pair_requires_a_single_consistent_driver_marker():
         assert values["relay_invalid"] and not values.get("relay_parked_pair")
 
 
+def test_manual_phantom_needs_explicit_profile_and_matching_raw_gain_codes():
+    pair = "relay_mode parked_pair\n"
+    manual = "phantom_mode manual\n"
+    raw = "panel sample_ns 47000000000 words 0000000a 8001002b 0000079d c0000040\n"
+    valid = TEXT.replace("line 1", "line 0") + pair + raw + manual
+    assert panel.decode(valid)[1]["phantom_manual"] is True
+    for bad in ("", " " + manual, manual * 2, manual.upper(), manual.rstrip() + " extra\n",
+                manual + "phantom_mode disabled\n"):
+        assert not panel.decode(valid.replace(manual, bad))[1].get("phantom_manual")
+    for bad in (valid.replace(pair, ""), valid.replace(raw, ""), valid + raw,
+                valid.replace("79d", "79c"), valid.replace("79d", "7bf").replace("gain 38", "gain 65")):
+        values = panel.decode(bad)[1]
+        assert not values.get("phantom_manual") and values["preamp_0_48v"]
+
+
+def test_unconfirmed_phantom_off_keeps_flag_visible_but_withdraws_idle_binding(source):
+    rows = (TEXT.replace("line 1", "line 0") + "relay_mode parked_pair\nphantom_mode manual\n"
+            "panel sample_ns 47000000000 words 0000000a 8001002b 0000079d c0000040\n"
+            "input_fx 1 none\ninput_fx 2 none\ninput_fx_live_edit 1\n"
+            "input_fx_source 1 none\ninput_fx_source 2 none\n")
+    source.path.write_text(rows + "controls attempted 0 published 0 verified 0 busy 0 invalid 0\n")
+    assert source.poll() is None and source.input_fx_source == ("none", "none")
+    source.path.write_text(rows.replace("generation 41", "generation 42") +
+                           "controls attempted 1 published 1 verified 0 busy 0 invalid 1\n"
+                           "phantom failure waiter generation 42 seq_wr 12 input 1 enabled 0 moved 0 "
+                           "error -110 xor0 00000000 xor2 00000000 xor3 00000000 xor6 00000000\n")
+    values, _ = source.poll()
+    assert values["preamp_0_48v"] and not values["preamp_1_48v"]
+    assert source.input_fx_source == ("unknown", "unknown")
+
+
 def test_ambiguous_optional_route_never_confirms_off():
     extra = "  direct monitor input1\n"
     assert panel.decode(TEXT + extra)[1]["direct_monitor"] == "unknown"

@@ -78,6 +78,12 @@ static void stop_in_service(void)
 def test_live_virtual_lane(monkeypatch):
     swap.run(live_source(monkeypatch) + r'''
 static struct ua_pool_usage held[4];
+static void physical_phantom(void)
+{
+    assert(!timer_locked && !dma_locked && !dev.lock.held);
+    dev.mixer_rb_data[0] ^= BIT(3);
+    on_tick=NULL;
+}
 static bool lose_clock, lose_upload, unplug;
 static void check_pending(void)
 {
@@ -221,6 +227,15 @@ static void run(int fault)
         fail_put_at=~0u;
         assert(!SEND(start) && caps()==12 && host.mkii_started);
         assert(slots[2][c][1]==0x00200018 && slots[2][c+1][2]==in->lease[in->n_res].base);
+        if (fault==NORMAL) {
+            u32 before=dev.mixer_rb_data[0];
+            for (int step=0;step<2;step++) {
+                on_tick=physical_phantom;
+                assert(!SEND(read) && !on_tick && value==4 && caps()==12);
+                assert(dev.mixer_rb_data[0]==(step ? before : (before ^ BIT(3))));
+                assert(!host.mkii_failed && !host.dsp[1].quarantined);
+            }
+        }
         assert(!SEND(read) && value==4);
         assert(!ua_pool_read_usage(host.dsp[1].pools,held));
         c=dev.dsp[1].cmd.write_ptr;
@@ -1076,7 +1091,7 @@ static unsigned fault;
 static const char *reasons[] = {
     "panel_freshness", "panel_clock", "io_layout", "strips", "transport", "stop",
     "streams", "link", "ax_control", "dma_busy", "locked_stop", "period_timer",
-    "panel_volume", "pcm_failed", "ax_fault", "phantom", "channel_map", "host_failed",
+    "panel_volume", "pcm_failed", "ax_fault", "panel", "channel_map", "host_failed",
     "io_geometry", "strips_live", "epoch", "cmd_generation", "epoch"
 };
 static void inject(void)
@@ -1098,7 +1113,7 @@ static void inject(void)
     case 12: dev.mixer_rb_data[2]=193; break;
     case 13: dev.mkii_pcm_failed=true; break;
     case 14: dev.audio.ax_fault_latch=true; break;
-    case 15: dev.mixer_rb_data[0] |= BIT(3); break;
+    case 15: dev.mixer_rb_data[6] |= BIT(28); break; /* ALT */
     case 16: dev.audio.chan_map[0].slot[2]++; break;
     case 17: host.mkii_failed=true; break;
     case 18: dev.audio.io_desc_bad[0]=true; break;

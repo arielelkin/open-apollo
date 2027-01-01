@@ -678,16 +678,22 @@ impl App {
     fn pointer_down(&mut self) {
         if self.panel_keyboard.holding() || self.encoder_wheel.active() { self.cancel_panel_drag(); }
         if self.panel_keyboard.clear() { self.changed(); }
-        let double = self
-            .clicks
-            .press(Instant::now(), self.cursor, 4.0 * self.scale_factor);
+        let now = Instant::now();
+        let rapid = self.clicks.rapid(now);
+        let double = self.clicks.press(now, self.cursor, 4.0 * self.scale_factor);
         let (x, y) = self.cursor_pt();
         if self.route(PointerEvent::Down { x, y, double }) {
             return;
         }
         let menu_open = self.mixer.input_menu.is_some();
+        let phantom = crate::panel::phantom_at(active_hits!(self), x, y).cloned();
         if self.dirty {
             self.rebuild(); // hit values must match what the model holds now
+        }
+        // Never reinterpret a displayed OFF request as ON, including
+        // later presses in a burst after a fast readback.
+        if (rapid && phantom.is_some()) || phantom.as_ref() != crate::panel::phantom_at(active_hits!(self), x, y) {
+            return;
         }
         // Consume a click in the letterbox or on a menu that just expired.
         if menu_open && !self.frame.hits.first().is_some_and(|h| crate::panel::inserts::dismiss(h) && h.rect.contains(x, y)) {

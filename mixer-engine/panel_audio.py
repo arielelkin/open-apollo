@@ -839,7 +839,9 @@ async def _run(observer, card, pipewire_prefix, owner, controls=None, lease=None
         check()
         announced = True
         if controls is not None:
-            from panel_control import LINE_PERMISSION
+            from panel_control import LINE_PERMISSION, PHANTOM_FAULT
+            if desktop is not None:
+                controls.phantom_fault = runtime / PHANTOM_FAULT
             permission = folder / LINE_PERMISSION if owner == "desktop" else None
             controls.activate(dispatch, line_permission=permission)
         if owner == "desktop":

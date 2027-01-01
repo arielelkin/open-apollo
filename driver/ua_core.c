@@ -123,6 +123,13 @@ bool ua_mkii_desktop(void)
 
 MODULE_INFO(mkii_relay_profile, "1");
 
+/* Manual commands only. This never selects the cold-start 48V resync. */
+static bool mkii_manual_phantom;
+module_param(mkii_manual_phantom, bool, 0444);
+MODULE_INFO(mkii_manual_phantom, "1");
+MODULE_PARM_DESC(mkii_manual_phantom,
+		 "Twin MkII DUO: allow explicit single-MIC 48V requests on the live input profile (default off)");
+
 static bool mkii_desktop_insert;
 module_param(mkii_desktop_insert, bool, 0444);
 MODULE_INFO(mkii_desktop_insert, "1");
@@ -207,6 +214,11 @@ bool ua_mkii_relay_profile(void)
 {
 	return ua_mkii_desktop() && mkii_preamp_edits && mkii_source_switch &&
 		mkii_mic_controls && !mkii_mic_gain;
+}
+
+bool ua_mkii_phantom_profile(void)
+{
+	return mkii_manual_phantom && ua_mkii_relay_profile();
 }
 
 static bool ua_mkii_clock_profile(void)
@@ -5580,8 +5592,6 @@ bool ua_mkii_virtual_panel_ready(struct ua_device *ua, struct ua_mkii_check *che
 			return ua_mkii_refuse(check, "panel_freshness");
 		if (!a->clock_lock_valid || !READ_ONCE(a->clock_locked) || a->clock_lock_changes)
 			return ua_mkii_refuse(check, "panel_clock");
-		if (UA_RB_PREAMP_48V(rb[0], 0) || UA_RB_PREAMP_48V(rb[0], 1))
-			return ua_mkii_refuse(check, "phantom");
 		/* Until duplex START the parked panel is sufficient. If the
 		 * running allowance is lost, keep its first failed predicate. */
 		if (!a->transport_running || a->transport_gen != 1)
@@ -5593,6 +5603,11 @@ bool ua_mkii_virtual_panel_ready(struct ua_device *ua, struct ua_mkii_check *che
 		else
 			return UA_RB_MON_VOLUME(rb[2]) <= 192 ||
 			       ua_mkii_refuse(check, "panel_volume");
+		/* Keep the cold-start interlock. Once both streams are running,
+		 * a stored MIC setting (including a front-panel change) says
+		 * nothing about the health of the Virtual transport. */
+		if (UA_RB_PREAMP_48V(rb[0], 0) || UA_RB_PREAMP_48V(rb[0], 1))
+			return ua_mkii_refuse(check, a->transport_gen ? why : "phantom");
 	}
 	return ua_mkii_line_parked(rb[2]) || ua_mkii_refuse(check, why);
 }
@@ -5701,6 +5716,8 @@ static int ua_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if ((mkii_live_direct || mkii_live_lanes) && !mkii_live_insert)
 		return -EINVAL;
 	if (mkii_live_inputs && (!mkii_live_direct || mkii_live_lanes != 4))
+		return -EINVAL;
+	if (mkii_manual_phantom && (!mkii_live_inputs || !ua_mkii_phantom_profile()))
 		return -EINVAL;
 	if (mkii_live_insert && (!mkii_desktop_insert || mkii_classic || mkii_insert_render_id != 2054))
 		return -EINVAL;

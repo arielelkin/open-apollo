@@ -151,10 +151,8 @@ ALT and talkback. Both gains must be 10–47 dB. Let the change settle
 before the next edit. LINK still requires matching LINE strips without FX.
 
 The 48V indicator reports the stored MIC setting, including when LINE
-is selected. It cannot confirm voltage at the jack. Software 48V control
-is unavailable on this profile. The [cold-start phantom resync](../ua_strips.c)
-excludes the Twin MkII. The [sequence used on other models](../ua_core.c)
-can toggle a stored setting off and on and has no verified Twin equivalent.
+is selected. The relay permission alone keeps it read-only. The
+[cold-start phantom resync](../ua_strips.c) still excludes the Twin MkII.
 
 Earlier drivers require HP at minimum, an unoccupied input, a LINE peer
 and MON selection unless `relay_focus monitor input1 input2` also permits
@@ -167,6 +165,29 @@ PAD on both inputs and matched LINE linking with the earlier combined
 permissions. After upgrading the service, the installed Console exercised
 the [guarded profile](../TWIN-MKII.md#micline-selection) on the same unit.
 The CLI showed both source and PAD changes and four link and unlink cycles.
+
+### Optional manual 48V
+
+**Software checks only.** Leave this off for ordinary installations pending
+physical validation. For an attended check, add `--allow-manual-phantom`
+to a matching `--allow-preamp-relays` installation with live input inserts
+(`--live-inputs`). The installer requires the module's `mkii_manual_phantom=1`
+capability and pins its digest in `manual-phantom`. The worker checks the pin
+before load and grant. Change permissions between sessions. Removing the
+marker does not revoke a running session.
+
+The worker never turns 48V on or off. Only an explicit, addressed
+[Console or CLI edit](../../mixer-engine/PANEL-MONITOR.md#manual-48v)
+can request a change. The [driver](../TWIN-MKII.md#manual-mic-phantom-power)
+checks each request. Clear the input inserts and direct sends before
+switching 48V. After confirmation you can use inserts and monitoring with
+a powered microphone. The stored flag cannot prove voltage at the XLR.
+Turn phantom off before connecting or disconnecting XLR as described in the
+[Twin MkII manual, page 23](https://media.uaudio.com/support/manuals/hardware/Apollo%20Twin%20MkII%20Hardware%20Manual.pdf#page=23).
+Check both flags are off before quitting. A powered flag can persist across
+shutdown and block the next live session. Use the physical panel if needed.
+Warnings about an unconfirmed change belong to the running session.
+If the owner exits, check the physical switches before changing XLR cables.
 
 ### Optional cold clock change
 

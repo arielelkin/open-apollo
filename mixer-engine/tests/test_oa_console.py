@@ -284,6 +284,19 @@ class TestOwner(unittest.TestCase):
         window.show("absent")
         self.assertNotIn("detail", window.last)
 
+    def test_driver_hold_reports_uncertain_cli_phantom_even_with_direct_warning(self):
+        self.backend.monitor_uncertain = self.backend.phantom_uncertain = True
+        self.backend.in_use.side_effect = [False, True]
+        self.backend.open.side_effect = RuntimeError("unconfirmed CLI 48V")
+        with patch.object(console.traceback, "print_exc"):
+            self.watch(1)
+        self.window.show.assert_called_with("hold", detail="direct", phantom_uncertain=True)
+
+    def test_clean_exit_does_not_confirm_a_pending_power_change(self):
+        self.backend.phantom_fault = True
+        self.watch(1)
+        self.window.show.assert_called_with("error", phantom_uncertain=True)
+
     def test_busy_before_publication_closes_in_order_and_never_reloads(self):
         manager = MagicMock()
         manager.__enter__.return_value = self.backend

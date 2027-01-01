@@ -357,7 +357,7 @@ class Install(Offline):
         device.phase = "revoke"
         return device
 
-    def test_live_input_package_and_current_grants(self):
+    def live_input_options(self):
         engine = self.live_input_host()
         inputs = self.base / "inputs"
         for leaf in ("rec", "mon"):
@@ -366,8 +366,71 @@ class Install(Offline):
             (folder / "startup.json").write_bytes(leaf.encode())
         self.use(patch.object(install, "input_assets", side_effect=lambda key, folder: {
             "startup.json": sha256(key.removeprefix("1176-").encode()).hexdigest()}))
-        opts = dict(allow_preamp_relays=True, legacy1176=engine, live_inserts=True,
+        return dict(allow_preamp_relays=True, legacy1176=engine, live_inserts=True,
                     live_lanes=4, live_direct=True, live_inputs=inputs)
+
+    def test_manual_phantom_cli_requires_live_inputs(self):
+        argv = ["install.py", "--uid", "42", "--allow-manual-phantom", "--allow-preamp-relays",
+                "--firmware-dir", str(self.firmware), "--stage", str(self.stage)]
+        with patch.object(install.sys, "argv", argv), patch.object(install.os, "umask"), \
+                patch.object(install.os, "geteuid", return_value=42):
+            with self.assertRaisesRegex(RuntimeError, "manual phantom requires"):
+                install.main()
+        self.assertFalse(self.stage.exists())
+
+    def test_manual_phantom_is_pinned_and_only_enabled_for_live_inputs(self):
+        opts = self.live_input_options()
+        self.info["parm"] += "\nmkii_live_inputs:enabled"
+        self.info.update(mkii_live_inputs="1", mkii_input_controls="1", mkii_input_chains="1",
+                         mkii_manual_phantom="1")
+        for override in (dict(allow_preamp_relays=False), dict(live_inputs=None)):
+            with self.assertRaisesRegex(RuntimeError, "manual phantom requires"):
+                install.payload(21, self.firmware, allow_manual_phantom=True, **dict(opts, **override))
+        with self.assertRaisesRegex(RuntimeError, "unsupported manual phantom"):
+            install.write_tree(21, self.firmware, allow_manual_phantom=True, **opts)
+        self.info["parm"] += "\nmkii_manual_phantom:enabled"
+        with patch.dict(self.info, mkii_manual_phantom="0"):
+            with self.assertRaisesRegex(RuntimeError, "unsupported manual phantom"):
+                install.write_tree(21, self.firmware, allow_manual_phantom=True, **opts)
+        marker = self.root / "manual-phantom"
+        install.install(21, self.firmware, **opts)
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.live_input_device().params["mkii_manual_phantom"], "N")
+        install.remove(21)
+
+        install.install(21, self.firmware, allow_manual_phantom=True, **opts)
+        self.assertIn(marker, install.installed_files(21))
+        self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
+        self.assertEqual(marker.read_text(), trusted.digest(self.module))
+        device = self.live_input_device()
+        self.assertEqual(device.params["mkii_manual_phantom"], "Y")
+        self.assertEqual(device.params["input_strips_phantom"], "N")
+        with patch.object(device, "insert", None):
+            params = device.verify_files()[1]
+            self.assertEqual(params["mkii_manual_phantom"], "N")
+            self.assertEqual(params["input_strips_phantom"], "N")
+        with patch.dict(self.info, mkii_manual_phantom=""):
+            with self.assertRaisesRegex(RuntimeError, "unsupported manual phantom"):
+                device.verify_files()
+        marker.write_text("changed")
+        with self.assertRaisesRegex(RuntimeError, "invalid manual phantom authorization"):
+            device.verify_files()
+        with self.assertRaisesRegex(RuntimeError, "changed manual-phantom authorization"):
+            install.installed_files(21)
+        marker.unlink()
+        with self.assertRaisesRegex(RuntimeError, "driver profile changed"):
+            device.load()
+        with patch.object(device, "check"), self.assertRaisesRegex(RuntimeError, "permission revoked"):
+            device.grant()
+        device.insert.start.assert_not_called()
+        marker.write_text(trusted.digest(self.module))
+        marker.chmod(0o600)
+        install.remove(21)
+        self.assertFalse(marker.exists())
+
+    def test_live_input_package_and_current_grants(self):
+        opts = self.live_input_options()
+        inputs = opts["live_inputs"]
         for override in (dict(live_direct=False), dict(live_lanes=2), dict(legacy1176=None),
                          dict(allow_preamp_relays=False)):
             with self.assertRaises(RuntimeError):
@@ -388,6 +451,7 @@ class Install(Offline):
         self.assertEqual(created.keys(), install.installed_files(21).keys())
         device = self.live_input_device()
         self.assertEqual(device.params["mkii_live_inputs"], "Y")
+        self.assertNotIn("mkii_manual_phantom", device.params)
         for key in profile.input_profiles({"1176"}):
             self.assertTrue(device.live_title(key))
             self.assertIn(self.root / ("classic-" + key) / "startup.json", created)
@@ -1031,7 +1095,7 @@ class Install(Offline):
 
     def test_dependencies_are_module_names_only(self):
         module = self.root / profile.MODULE.name
-        self.assertEqual(trusted.check_module(module), (["snd-pcm", "snd"], None, None))
+        self.assertEqual(trusted.check_module(module), (["snd-pcm", "snd"], None, None, None))
         for unsafe in ("--option", "dir/module", "ua-apollo", "snd,"):
             self.info["depends"] = unsafe
             with self.assertRaisesRegex(RuntimeError, "dependency"):

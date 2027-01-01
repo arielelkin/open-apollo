@@ -9192,8 +9192,9 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 		if (f->reason)
 			snd_iprintf(buf, "%s failure %s generation %llu seq_wr %u input %u %s %u "
 				    "moved %u error %d xor0 %08x xor2 %08x xor3 %08x xor6 %08x\n",
-				    f->pad ? "pad" : "source", f->reason, f->generation, f->seq_wr,
-				    f->input, f->pad ? "enabled" : "line", f->target,
+				    f->phantom ? "phantom" : f->pad ? "pad" : "source",
+				    f->reason, f->generation, f->seq_wr,
+				    f->input, f->pad || f->phantom ? "enabled" : "line", f->target,
 				    f->moved, f->error, f->xor0, f->xor2, f->xor3, f->xor6);
 		if (rb[38] == U32_MAX || rb[39] == U32_MAX ||
 		    rb[0] == U32_MAX || rb[2] == U32_MAX ||
@@ -9236,6 +9237,8 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 			}
 		}
 		if (fx[0]) {
+			if (ua_mkii_phantom_profile())
+				snd_iprintf(buf, "phantom_mode manual\n");
 			snd_iprintf(buf, "input_fx 1 %s\ninput_fx 2 %s\ninput_fx_live_edit 1\n",
 				    fx[0], fx[1]);
 			if (ua_mkii_relay_profile())

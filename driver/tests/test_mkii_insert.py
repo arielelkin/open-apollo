@@ -484,8 +484,14 @@ static void live_controls(struct ua_plugin_instance *q, struct snd_pcm_substream
         REFUSE(dev.mixer_rb_data[2],193 << 8);
         REFUSE(dev.mixer_rb_data[6],BIT(28)); /* ALT */
         REFUSE(dev.mixer_rb_data[6],BIT(8));  /* talkback */
-        REFUSE(dev.mixer_rb_data[0],64 | BIT(3));
-        REFUSE(dev.mixer_rb_data[0],64 | BIT(9));
+        /* A front-panel 48V change neither edits nor invalidates an
+         * independent Virtual return on a healthy duplex transport. */
+        for (u32 bits=0; bits<4; bits++) {
+            dev.mixer_rb_data[0]=64 | ((bits & 1)<<3) | ((bits & 2)<<8);
+            assert(caps()==UA_PLUGIN_OP_SERVICE);
+            REFUSE(dev.audio.clock_lock_changes,1);
+        }
+        dev.mixer_rb_data[0]=64;
         REFUSE(dev.audio.clock_lock_changes,2);
         REFUSE(fresh,false);
         REFUSE(dev.audio.mkii_stops,1);

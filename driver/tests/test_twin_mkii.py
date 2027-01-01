@@ -112,7 +112,8 @@ def test_mkii_probe_modes_before_pci():
     assert 'module_param(mkii_live_inputs, bool, 0444);' in core
     assert 'module_param(mkii_live_lanes, uint, 0444);' in core
     desktop = ''.join(csrc.extract(core, name) for name in (
-        'bool ua_mkii_desktop(', 'bool ua_mkii_relay_profile(', 'static unsigned int ua_mkii_desktop_lanes('))
+        'bool ua_mkii_desktop(', 'bool ua_mkii_relay_profile(', 'bool ua_mkii_phantom_profile(',
+        'static unsigned int ua_mkii_desktop_lanes('))
     probe = csrc.extract(core, 'static int ua_probe(')
     state = csrc.between(core, 'enum ua_mkii_probe_state {', 'bool ua_mkii_panel_test;')
     # Replace the first allocation and everything beyond it with a sentinel.
@@ -133,7 +134,7 @@ static unsigned int mkii_controls;
 static bool mkii_monitor_test, mixer_mailbox, mkii_inventory;
 static bool mkii_source_switch, mkii_mic_controls, mkii_mic_gain, mkii_insert_record;
 static bool mkii_insert_virtual, mkii_preamp_edits, mkii_desktop_insert, mkii_live_insert, config;
-static bool mkii_live_direct, mkii_live_inputs;
+static bool mkii_live_direct, mkii_live_inputs, mkii_manual_phantom;
 static u32 mkii_insert_render_id, mkii_classic, mkii_live_lanes;
 #define UA_BOARD_QUERY_BASE 0x800
 #define UA_BOARD_QUERY_WORDS 768
@@ -252,6 +253,13 @@ int main(void)
 		assert(probe("twin") == -EINVAL && !touched);
 		mkii_live_direct = true;
 		assert(probe("twin") == (live ? 2 : -EINVAL) && touched == live);
+		mkii_manual_phantom = true;
+		touched = 0;
+		assert(probe("twin") == (live ? 2 : -EINVAL) && touched == live);
+		mkii_live_inputs = false;
+		touched = 0;
+		assert(probe("twin") == -EINVAL && !touched);
+		mkii_manual_phantom = false;
 		mkii_live_inputs = mkii_live_direct = false;
 		touched = 0;
 		mkii_live_insert = false;
@@ -515,6 +523,7 @@ static bool mkii_capture_once, ua_mkii_duplex, ua_mkii_panel_test;
 static bool desktop;
 static bool ua_mkii_desktop(void) { return desktop; }
 static bool ua_mkii_relay_profile(void) { return desktop; }
+static bool ua_mkii_phantom_profile(void) { return false; }
 '''
     main = r'''
 int main(void)

@@ -249,6 +249,8 @@ static void reset(void)
 
 static void insert_ready_test(void)
 {
+	struct ua_mkii_check check = {};
+
 	reset();
 	owned[0] = owned[1] = pools_idle = layout = true;
 	host.mkii_insert_id = 2067;
@@ -272,6 +274,12 @@ static void insert_ready_test(void)
 	unit.mixer_rb_data[6] = BIT(28);
 	assert(!ua_mkii_virtual_panel_ready(&unit, NULL));
 	unit.mixer_rb_data[6] = 0;
+	host.mkii_desktop_insert = true;
+	unit.mixer_rb_data[0] |= BIT(3);
+	assert(!ua_mkii_virtual_panel_ready(&unit, &check));
+	assert(!strcmp(check.reason, "phantom"));
+	unit.mixer_rb_data[0] &= ~BIT(3);
+	host.mkii_desktop_insert = false;
 #define DENY(field, value) do { \
 	typeof(field) saved = field; field = value; \
 	assert(!ua_mkii_insert_ready(&unit, false, true)); field = saved; \
@@ -304,6 +312,22 @@ static void insert_ready_test(void)
 	host.payload_until = jiffies + 1;
 	assert(ua_mkii_insert_ready(&unit, true, true));
 	host.mkii_desktop_insert = true;
+	/* A physical 48V change leaves both running streams valid. It
+	 * cannot weaken the check at startup, even with parked outputs. */
+	unit.mixer_rb_data[0] |= BIT(3) | BIT(9);
+	assert(ua_mkii_line_parked(unit.mixer_rb_data[2]));
+	assert(ua_mkii_virtual_panel_ready(&unit, NULL));
+	assert(ua_mkii_insert_ready(&unit, true, true));
+	unit.audio.mkii_stops = 1;
+	check = (struct ua_mkii_check){};
+	assert(!ua_mkii_virtual_panel_ready(&unit, &check) && !strcmp(check.reason, "stop"));
+	unit.audio.mkii_stops = 0;
+	unit.audio.running_subs = BIT(UA_DIR_PLAY);
+	check = (struct ua_mkii_check){};
+	assert(!ua_mkii_virtual_panel_ready(&unit, &check) && !strcmp(check.reason, "streams"));
+	unit.mixer_rb_data[0] &= ~(BIT(3) | BIT(9));
+	assert(ua_mkii_virtual_panel_ready(&unit, NULL));
+	unit.audio.running_subs = BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC);
 	unit.mixer_rb_data[2] = 192;
 	assert(ua_mkii_virtual_panel_ready(&unit, NULL));
 	assert(ua_mkii_insert_ready(&unit, true, true));

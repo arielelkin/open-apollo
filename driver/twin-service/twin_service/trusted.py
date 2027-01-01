@@ -114,9 +114,9 @@ def check_tools():
 
 
 def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_preamp_relays=False,
-                 insert=False, classics=False, live_inserts=False, live_lanes=1, live_direct=False,
-                 paired=(), live_inputs=False, neve88=(), grid=False, input_classics=False, ampeg=False, reve=False,
-                 input_reve=False, precision=False, bx20_mono=False, neve_meters=False):
+                 allow_manual_phantom=False, insert=False, classics=False, live_inserts=False, live_lanes=1,
+                 live_direct=False, paired=(), live_inputs=False, neve88=(), grid=False, input_classics=False,
+                 ampeg=False, reve=False, input_reve=False, precision=False, bx20_mono=False, neve_meters=False):
     """Return dependencies and preamp settings, using None for unsupported options."""
     def info(field):
         return run("/usr/sbin/modinfo", "-F", field, path).strip()
@@ -175,6 +175,9 @@ def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_
              and info("mkii_live_inputs") == "1" and info("mkii_input_controls") == "1"
              and info("mkii_input_chains") == "1",
              "unsupported live input insert driver")
+    if allow_manual_phantom:
+        need(allow_preamp_relays and live_inputs and "mkii_manual_phantom" in names
+             and info("mkii_manual_phantom") == "1", "unsupported manual phantom profile")
     for key in PAIRED:
         if key != "bx20st" and key not in PRECISION and key in paired:
             need(info("mkii_" + key) == "1", f"{key} requires a driver with mkii_{key}=1")
@@ -205,7 +208,8 @@ def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_
              and name.replace("-", "_") != "ua_apollo", "unexpected driver dependency")
     gain = allow_mic_gain if "mkii_mic_gain" in names else None
     edits = allow_preamp_edits if "mkii_preamp_edits" in names else None
-    return modules, gain, edits
+    phantom = allow_manual_phantom if "mkii_manual_phantom" in names else None
+    return modules, gain, edits, phantom
 
 
 def check_conflicts():

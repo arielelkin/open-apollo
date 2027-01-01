@@ -23,6 +23,7 @@ OPERATIONS = {
     "hp": 5, "dim": 6, "mono": 7, "gain1": 8, "gain2": 9,
     "hpf1": 12, "hpf2": 13, "phase1": 14, "phase2": 15,
     "micline1": 16, "micline2": 17, "micpad1": 18, "micpad2": 19, "link": 20,
+    "phantom1": 21, "phantom2": 22,
     # The gain-only MIC grants use the existing gain operations.
     "micgain1": 8, "micgain2": 9,
 }
@@ -35,7 +36,9 @@ MIC_GAIN_KEYS = ("micgain1", "micgain2")
 PAD_KEYS = ("micpad1", "micpad2")
 PREAMP_KEYS = LINE_CONTROLS + PAD_KEYS + MIC_GAIN_KEYS
 SOURCE_KEYS = ("micline1", "micline2")
+PHANTOM_KEYS = ("phantom1", "phantom2")
 LINE_PERMISSION = "line-controls"
+PHANTOM_FAULT = "unconfirmed-48v"
 MIX_FLAGS = {"monitor": "InputMonitoring", "imute": "MonitorMute"}
 
 
@@ -115,10 +118,18 @@ def valid_focus(values):
         focus == "unset" and type(selected) is int and selected in (0, 1))
 
 
-def _desktop_sources(values):
+def _desktop_panel_valid(values):
+    return (valid_focus(values) and values["direct_monitor"] in ROUTES
+            and all(type(level) is int and 0 <= level <= 192
+                    for level in (values["monitor_level_raw"], values["hp1_level_raw"])))
+
+
+def _desktop_relays(values, *, phantom=False):
     """Park MON. Older profiles also require HP at minimum and a LINE peer."""
     focus = values["front_panel_focus"]
     pair = values.get("relay_parked_pair") is True
+    if phantom and (not pair or values.get("relay_invalid") or values.get("phantom_manual") is not True):
+        return ()
     if not pair and focus != "monitor" and not (focus == "unset" and values.get("relay_preamp_focus") is True):
         return ()
     if (values["monitor_mute"] is not True
@@ -131,10 +142,17 @@ def _desktop_sources(values):
     for i in range(2):
         p = f"preamp_{i}_"
         gain = values[p + "gain"]
-        if (values[p + "link"] is not False or values[p + "48v"] is not False
+        if (values[p + "link"] is not False or type(values[p + "48v"]) is not bool
                 or type(values[p + "micline"]) is not bool
-                or type(gain) is not int or not 10 <= gain <= 47):
+                or type(gain) is not int or not 10 <= gain <= 65):
             return ()
+        if phantom:
+            if values.get(p + "invalid_mic_gain"):
+                return ()
+        elif values[p + "48v"] or gain > 47:
+            return ()
+    if phantom:
+        return tuple(key for i, key in enumerate(PHANTOM_KEYS) if not values[f"preamp_{i}_micline"])
     return tuple(key for i, key in enumerate(SOURCE_KEYS) if pair or values[f"preamp_{1-i}_micline"])
 
 
@@ -167,11 +185,9 @@ def _desktop_link(values, *, unlinking=False):
 def desktop_options(values, *, source_switch=False, mic_controls=False, mic_gain=False,
                     preamp_edits=False, input_fx=None, input_fx_source=None):
     """Mode 3 permits independent preamp edits and separately guarded relays."""
-    if not valid_focus(values) or values["direct_monitor"] not in ROUTES:
+    if not _desktop_panel_valid(values):
         return ()
-    for level in (values["monitor_level_raw"], values["hp1_level_raw"]):
-        if type(level) is not int or not 0 <= level <= 192:
-            return ()
+    idle_inputs = input_fx == input_fx_source == ("none", "none")
     if input_fx is None:  # Older drivers have no physical insert ownership.
         input_fx = ("none", "none")
     if input_fx_source is not None:
@@ -192,8 +208,12 @@ def desktop_options(values, *, source_switch=False, mic_controls=False, mic_gain
     if values.get("relay_invalid") or (values.get("relay_parked_pair") and
             not (source_switch is True and preamp_edits is True and mic_controls is True and mic_gain is False)):
         source_switch = mic_controls = False
-    sources = _desktop_sources(values) if source_switch is True else ()
+    sources = _desktop_relays(values) if source_switch is True else ()
     guarded = preamp_edits is True and source_switch is True
+    # Powered MICs lose their ordinary preamp grants. Keep OFF available
+    # independently, only with explicit idle ownership on both strips.
+    if guarded and idle_inputs:
+        options.extend(_desktop_relays(values, phantom=True))
     for i in range(2):
         mic = values[f"preamp_{i}_micline"] is False
         if not _desktop_preamp(values, i, mic):
@@ -319,6 +339,12 @@ class Change:
         key, value = self.operation, self.target
         if key not in OPERATIONS or type(value) is not int:
             return None
+        if key in PHANTOM_KEYS:
+            if (not self.desktop3 or self.source_switch is not True or value not in (0, 1)
+                    or not _desktop_panel_valid(values) or key not in _desktop_relays(values, phantom=True)):
+                return None
+            field = f"preamp_{int(key[-1])-1}_48v"
+            return dict(values, **{field: bool(value)}) if values[field] != value else None
         gain_only = key in MIC_GAIN_KEYS
         if gain_only and (not self.desktop3 or self.mic is not True):
             return None
@@ -393,6 +419,7 @@ class PanelControls(LocalMonitor):
         self.bench = bench
         self.bench_inputs = bench_inputs
         self.line_permission = None
+        self.phantom_fault = None
         self.write = None
         self.stamp = self.count = 0
         self.options = ()
@@ -439,7 +466,7 @@ class PanelControls(LocalMonitor):
                                input_fx_source=getattr(self.observer.source, "input_fx_source", None))
 
     def _relay(self, key):
-        return self.desktop3 and (key in SOURCE_KEYS or
+        return self.desktop3 and (key in SOURCE_KEYS or key in PHANTOM_KEYS or
                                   (key in PAD_KEYS and self.source_switch and self.preamp_edits))
 
     def _options(self, values):
@@ -477,7 +504,7 @@ class PanelControls(LocalMonitor):
                 # transition during DESTROY/LOAD can strand the first
                 # strip dry. Leave the peer signal and master controls live.
                 n = str(self.fx_hold + 1)
-                keys = [k for k in keys if k != "link" and not k.endswith(n)
+                keys = [k for k in keys if k != "link" and k not in PHANTOM_KEYS and not k.endswith(n)
                         and k[:-1] not in (*MIX_FLAGS, "direct")]
             return tuple(keys)
         return options
@@ -518,7 +545,7 @@ class PanelControls(LocalMonitor):
             return False
         if change.desktop3 != self.desktop3 or change.generation < self._generation_floor:
             return False
-        if not self.desktop3 and (change.mic or change.operation in MIC_GAIN_KEYS):
+        if not self.desktop3 and (change.mic or change.operation in MIC_GAIN_KEYS + PHANTOM_KEYS):
             return False
         if self.desktop and (self.closing or not self.line_permission.is_file()):
             return (self.closing and change.operation in ("direct1", "direct2") and change.target == 0
@@ -531,7 +558,7 @@ class PanelControls(LocalMonitor):
             if (change.operation.startswith("direct") and change.target and
                     change.operation not in self._desktop_options(self.observer.last_panel)):
                 return False
-            if change.operation in SOURCE_KEYS or change.operation in PREAMP_KEYS or change.operation == "link":
+            if change.operation in SOURCE_KEYS + PHANTOM_KEYS + PREAMP_KEYS or change.operation == "link":
                 # Reuse the published policy. A panel move can withdraw a
                 # relay and leave MIC gain, low cut and polarity available.
                 relay = self._relay(change.operation)
@@ -739,6 +766,8 @@ class PanelControls(LocalMonitor):
             if self._relay(key) and self.previous.get("relay_parked_pair"):
                 guard = reserve_source(self.line_permission)
                 if guard is None:
+                    if key in PHANTOM_KEYS:
+                        self._advertise(self._options(self.previous))
                     await self._decline(writer, line, "input effects changing", change)
                     return
                 with guard:
@@ -895,3 +924,10 @@ class PanelControls(LocalMonitor):
             self.source_change = self.preamp_change = None
             self.busy = False
             self.idle.set()
+            # A CLI request can fail owner confirmation even after a clean
+            # driver receipt. Tell the desktop before this process exits.
+            if not confirmed and change.operation in PHANTOM_KEYS and self.phantom_fault is not None:
+                try:
+                    self.phantom_fault.touch(mode=0o600, exist_ok=False)
+                except OSError:
+                    logging.getLogger(__name__).exception("Could not report unconfirmed 48V")

@@ -32,7 +32,7 @@ from twin_service.profile import absent, arrival, need
 from twin_service.trusted import trusted
 from panel_audio import (BRIDGE, INSERT_BRIDGE, SYSTEM_PATH, Transport, classic_catalog, classic_keys, graph_environment,
                          insert_bridge, four_lane_keys, precision_daw_enabled, require_desktop_runtime, require_runtime)
-from panel_control import LINE_PERMISSION, ROUTES, reserve_source
+from panel_control import LINE_PERMISSION, PHANTOM_FAULT, ROUTES, reserve_source
 from panel_readback import ASOUND, SOUND, decode
 
 DAEMON = ENGINE / "ua_mixer_daemon.py"
@@ -1210,6 +1210,8 @@ class Twin:
         self.publication = None
         self.monitor_uncertain = False
         self.last_send = False
+        self.last_phantom = False
+        self.phantom_fault = False
 
     @property
     def legacy1176_active(self):
@@ -1247,6 +1249,26 @@ class Twin:
 
     def in_use(self):
         return any(os.path.lexists(p) for p in (profile.MOD, profile.HOLD, self.dev / "driver"))
+
+    @property
+    def phantom_uncertain(self):
+        """A failed 48V confirmation can originate in another owner client."""
+        if self.last_phantom or self.phantom_fault:
+            return True
+        proc = getattr(self, "proc", None)
+        if proc is None:
+            return False
+        try:
+            text = (proc / "mixer_state").read_text()
+        except (OSError, UnicodeError):
+            return False
+        if any(line.startswith("phantom failure ") for line in text.splitlines()):
+            return True
+        try:
+            _, panel, _ = decode(text)
+        except ValueError:
+            return False
+        return bool(panel["preamp_0_48v"] or panel["preamp_1_48v"])
 
     def available(self):
         try:
@@ -1482,6 +1504,9 @@ class Twin:
                         code = self.daemon.wait(timeout=7)
                     finally:
                         self.daemon.stdin.close()
+                        # The child has a private temporary runtime. Read its
+                        # failure marker before the directory is removed.
+                        self.phantom_fault = (Path(home) / PHANTOM_FAULT).is_file()
             need(code == 0 and not self.folder.exists(), "unclean stereo shutdown")
 
     def pcm_owners(self):
@@ -1569,6 +1594,7 @@ class Twin:
         text = (self.proc / "mixer_state").read_text()
         generation, panel, _ = decode(text)
         route = panel["direct_monitor"]
+        self.last_phantom = bool(panel["preamp_0_48v"] or panel["preamp_1_48v"])
         # The driver reports DSP send state independently of the cached
         # mixer generation. A stale sample can raise a warning, never clear it.
         if route != "off":

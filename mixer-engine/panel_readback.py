@@ -81,6 +81,12 @@ def decode(text):
         for key, value in (("micline", line), ("48v", phantom), ("pad", pad),
                            ("lowcut", lowcut), ("phase", phase), ("link", link)):
             result[prefix + key] = bool(value)
+    # Manual power needs its own driver opt-in and unambiguous raw gains.
+    # Missing or malformed evidence leaves ordinary panel readback intact.
+    rows = re.findall(r"^[ \t]*phantom_.*$", text, re.M | re.I)
+    if (rows == ["phantom_mode manual"] and result.get("relay_parked_pair") and sample
+            and all(((gain_word >> (6 * i)) & 0x3f) + 9 == result[f"preamp_{i}_gain"] for i in range(2))):
+        result["phantom_manual"] = True
     lanes = fields("meter", r"words ([0-9a-f]{8}) ([0-9a-f]{8})", lambda word: int(word, 16))
     return generation, result, lanes
 

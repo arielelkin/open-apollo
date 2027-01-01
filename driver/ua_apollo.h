@@ -1538,7 +1538,7 @@ struct ua_mkii_monitor_state {
 	u32 transport, flags, gain, alt, monitor, seq;
 	u32 target_flags, target_gain, target_monitor;
 	u32 field_index, field_mask; /* exact command field on the readback page */
-	unsigned int edit_input; /* bit per addressed strip, both for LINE pair link */
+	unsigned int edit_input; /* bit per strip, both for LINK, one with source_busy for 48V */
 	u32 resume_level;
 	u32 hp_last, hp_ceiling;
 	u32 line_ceiling[2]; /* dB, both zero until an eligible LINE observation */
@@ -1554,7 +1554,7 @@ struct ua_mkii_monitor_state {
 		u32 seq_wr, input;
 		u32 xor0, xor2, xor3, xor6;
 		int error;
-		bool pad, target, moved;
+		bool pad, phantom, target, moved;
 	} preamp_failure;
 };
 
@@ -1957,6 +1957,7 @@ extern bool ua_mkii_panel_test;
 extern bool ua_mkii_duplex;
 bool ua_mkii_desktop(void);
 bool ua_mkii_relay_profile(void);
+bool ua_mkii_phantom_profile(void);
 int ua_audio_mkii_clock_48k(struct ua_device *ua, const char **phase);
 bool ua_mkii_clock_idle(struct ua_device *ua);
 const char *ua_mkii_link_failure(struct ua_device *ua, struct ua_mkii_check *check);

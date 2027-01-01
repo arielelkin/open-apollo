@@ -29,11 +29,13 @@ pub enum PanelControl {
     Phase(usize),
     MicLine(usize),
     MicPad(usize),
+    Phantom(usize),
     Link,
 }
 
 const OFFER: &str = "/devices/0/PanelMonitorOffer";
 const LIMIT: Duration = Duration::from_secs(13);
+const PHANTOM_OFF_DECLINED: &str = "48V off declined. Check the Apollo front panel.";
 const PREVIEW_WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(Debug)]
@@ -49,6 +51,7 @@ struct Offer {
     desktop3: bool,
     // The guarded PAD, like MIC/LINE, requires an exact target readback.
     parked_pad: bool,
+    phantom_peer: Option<u8>,
 }
 
 impl Offer {
@@ -149,6 +152,7 @@ pub(crate) struct Client {
     pending: Option<Pending>,
     verified: Option<Offer>,
     failed: bool,
+    failed_phantom: bool,
     ended: bool,
     drag: Option<(ControlId, u8)>,
     turn: Option<twin_mkii::Turn>,
@@ -165,7 +169,7 @@ impl EngineMixer {
         if cfg!(target_os = "linux") && self.panel_only {
             self.monitor_client = socket.filter(|p| p.is_absolute()).map(|socket| Client {
                 socket, generation: None, desktop_session: None, pending: None, verified: None,
-                failed: false, ended: false, drag: None, turn: None, consumed: None, notice: None, recent: None,
+                failed: false, failed_phantom: false, ended: false, drag: None, turn: None, consumed: None, notice: None, recent: None,
             });
         }
         self
@@ -242,6 +246,11 @@ impl EngineMixer {
     pub fn panel_was_enabled(&self, kind: PanelControl) -> bool {
         self.monitor_client.as_ref().and_then(|c| c.recent.as_ref())
             .is_some_and(|(start, controls)| start.elapsed() < PREVIEW_WINDOW && controls.contains(&kind))
+    }
+
+    pub fn panel_phantom_warning(&self) -> bool {
+        self.monitor_client.as_ref().is_some_and(|c| c.failed_phantom
+            || matches!(c.notice, Some((_, PHANTOM_OFF_DECLINED))))
     }
 
     pub fn panel_monitor_status(&self) -> Option<&'static str> {
@@ -391,13 +400,18 @@ impl Client {
         changed || expired.is_some()
     }
 
+    fn fail_pending(&mut self) {
+        self.failed_phantom = self.pending.take().is_some_and(|p|
+            matches!(p.offer.runtime, Some((PanelControl::Phantom(_), _))));
+        self.failed = true;
+    }
+
     fn poll_receipt(&mut self, live: Option<(u8, bool)>, generation: Option<u64>, confirmed: bool) -> bool {
         if self.failed || self.ended {
             return false;
         }
         if self.generation.is_some() && (live.is_none() || generation != self.generation) {
-            self.failed = self.pending.take().is_some();
-            self.ended = !self.failed;
+            if self.pending.is_some() { self.fail_pending(); } else { self.ended = true; }
             self.verified = None;
             return true;
         }
@@ -421,6 +435,8 @@ impl Client {
                         .map(|(token, _)| (token.to_owned(), receipt));
                     self.notice = Some((Instant::now(), if receipt == Receipt::Changed {
                         "Setting changed again"
+                    } else if matches!(p.offer.runtime, Some((PanelControl::Phantom(_), 0))) {
+                        PHANTOM_OFF_DECLINED
                     } else {
                         "Change declined"
                     }));
@@ -432,8 +448,7 @@ impl Client {
             }
         }
         if self.failed || p.start.elapsed() > LIMIT {
-            self.failed = true;
-            self.pending = None;
+            self.fail_pending();
             return true;
         }
         // The observer does not attach a nonce to samples. An earlier
@@ -486,8 +501,34 @@ mod tests {
         let offer = parse("0123456789abcdef0123456789abcdef 148 0 136 0", (148, false)).unwrap();
         let request = Pending { offer, start: Instant::now(), result, received: false, preview_grant: None };
         (Client { socket: PathBuf::new(), generation: Some(5), desktop_session: None, pending: Some(request),
-                  verified: None, failed: false, ended: false, drag: None, turn: None, consumed: None,
+                  verified: None, failed: false, failed_phantom: false, ended: false, drag: None, turn: None, consumed: None,
                   notice: None, recent: None }, sender)
+    }
+
+    #[test]
+    fn phantom_waits_for_receipt_and_readback_and_flags_ambiguous_failures() {
+        let live = Some((0, true));
+        for receipt in [Receipt::Confirmed, Receipt::Declined, Receipt::Unknown, Receipt::Changed] {
+            let (mut client, sender) = pending();
+            client.pending.as_mut().unwrap().offer.runtime = Some((PanelControl::Phantom(0), 1));
+            assert!(!client.poll(live, Some(5), true));
+            sender.send(receipt).unwrap();
+            if receipt == Receipt::Confirmed {
+                assert!(!client.poll(live, Some(5), false));
+            }
+            assert!(client.poll(live, Some(5), true));
+            assert_eq!(client.failed_phantom, matches!(receipt, Receipt::Unknown | Receipt::Changed));
+        }
+        let (mut client, sender) = pending();
+        client.pending.as_mut().unwrap().offer.runtime = Some((PanelControl::Phantom(1), 0));
+        sender.send(Receipt::Declined).unwrap();
+        assert!(client.poll(live, Some(5), true));
+        assert!(matches!(client.notice, Some((_, PHANTOM_OFF_DECLINED))));
+        assert!(!client.failed_phantom && !client.failed);
+        let (mut client, _sender) = pending();
+        client.pending.as_mut().unwrap().offer.runtime = Some((PanelControl::Phantom(1), 0));
+        assert!(client.poll(None, None, false));
+        assert!(client.failed_phantom);
     }
 
     #[test]

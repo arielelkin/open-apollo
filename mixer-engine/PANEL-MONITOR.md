@@ -89,7 +89,8 @@ Each eligible LINE input accepts gain from 10 to 65 dB, low cut and
 polarity, independent of the other input or the physical knob selection.
 The optional [preamp edits](../driver/twin-service/README.md#optional-preamp-edits)
 also allow MIC gain, low cut, polarity and matched LINE link and unlink.
-Phantom, ALT and talkback remain hardware operations.
+ALT and talkback remain hardware operations. Software 48V requires
+[separate permission](#manual-48v).
 
 With [guarded preamp relays](../driver/twin-service/README.md#optional-guarded-preamp-relays),
 Console and the CLI share `input 1 source mic`, `input 1 pad on`,
@@ -151,6 +152,29 @@ python3 tools/oa-daemon-client.py input 1 direct on
 python3 tools/oa-daemon-client.py direct --input 1 status
 python3 tools/oa-daemon-client.py input 1 direct off
 ```
+
+### Manual 48V
+
+The [optional service permission](../driver/twin-service/README.md#optional-manual-48v)
+is disabled by default and has software coverage only. On a matching
+Twin, the owner's `desktop3 parked_pair` grant can include `phantom1`
+or `phantom2` for an eligible MIC. Console shows the stored flag on
+each strip. Click **48V** once on the intended MIC or request an explicit
+state with `oa-daemon-client input 1 48v off` or
+`oa-daemon-client input 1 48v on`. Substitute `2` for the other MIC.
+The owner requires a fresh grant and checks the peer's setting too.
+Neither restoring a project nor starting Console switches phantom power.
+
+For either direction, mute MON at minimum, turn off both input sends and
+clear both input chains. See [all driver conditions](../driver/TWIN-MKII.md#manual-mic-phantom-power).
+The powered preamp loses software gain, filter, polarity and PAD edits.
+MIC/LINE and LINK require both stored flags off. Use the physical panel
+if software OFF is unavailable. Check 48V is off before changing any XLR
+connection or closing the session. A confirmed flag cannot measure voltage.
+
+If a change is unconfirmed, assume 48V may be on. Check the physical
+panel and do not retry. The driver's `phantom failure` row records the
+first failed transition. Closing the app does not switch power off.
 
 ### Input monitoring and mute
 

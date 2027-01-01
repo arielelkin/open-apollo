@@ -687,6 +687,10 @@ def first_input_and_monitor_fields(tree):
     "desktop3 micgain1 hpf1 phase1 micpad1 micline2", "desktop3 micgain1 micpad1 micline1",
     "desktop3 micgain1 hpf1 phase1 micpad1 micgain2", "desktop3 micgain1 hpf1 phase1 micpad1 micline1 link",
     "desktop3 micgain1 hpf1 phase1 micpad1 gain2 hpf2 phase2 micpad2",
+    "phantom1", "hp phantom2", "desktop3 phantom1", "desktop3 parked_pair phantom3",
+    "desktop3 parked_pair phantom1 phantom1", "desktop3 parked_pair phantom2 link",
+    "desktop3 parked_pair phantom1 gain1", "desktop3 parked_pair phantom2 hpf2 phase2",
+    "desktop3 parked_pair phantom1 micpad1", "desktop3 parked_pair 48v1",
     "desktop3 parked_pair", "desktop3 parked_pair parked_pair level", "parked_pair level",
     "desktop3 parked_pair gain1 hpf1 phase1 micpad1", "desktop3 parked_pair micgain1 phase1 micpad1",
     "hp hp", "hp link link", "hp micpad1 micpad1", "hp pad1", "hp micline3", "hp unknown",
@@ -866,6 +870,136 @@ def test_desktop3_source_refuses_active_panel_fields(client, monkeypatch, field)
     for cmd in ("input 1 source mic", "input 2 source mic"):
         status, writes, reads = control_command(client, monkeypatch, tree, cmd)
         assert (status, writes, len(reads)) == (1, [], 1)
+
+
+@pytest.mark.parametrize("channel,value", [(1, "on"), (2, "off")])
+@pytest.mark.parametrize("case,result", [
+    ("valid", "confirmed"), ("line_peer", "confirmed"),
+    ("no_grant", "declined"), ("same", "declined"), ("talk", "declined"),
+    ("stale", "declined"), ("numeric", "declined"), ("line", "declined"),
+    ("linked", "declined"), ("send", "declined"), ("gain", "declined"),
+    ("missing_backend", "declined"), ("missing_backend_before", "declined"),
+    ("wrong_backend", "unavailable"), ("declined_receipt", "declined"),
+    ("lost", "unknown"), ("wrong_receipt", "unknown"), ("changed", "unknown"),
+    ("peer_changed", "unknown"), ("wrong_after", "unknown"), ("numeric_after", "unknown"),
+    ("stale_after", "unknown"), ("talk_after", "unknown"), ("no_grant_after", "unknown"),
+    ("missing_backend_after", "unknown"), ("wrong_backend_after", "unknown"),
+    ("lost_send", "unknown"), ("interrupted_recv", "unknown"),
+    ("observer_error_after", "unknown"), ("interrupted_after", "unknown"),
+])
+def test_phantom_requires_one_grant_receipt_and_readback(client, monkeypatch, capsys, channel, value, case, result):
+    target = value == "on"
+    key = f"phantom{channel}"
+    profile = "desktop3 parked_pair "
+    other = f"phantom{3-channel}" if case != "line_peer" else "level"
+    powered = profile + other + " " + key
+    unpowered = powered + f" micgain{channel} hpf{channel} phase{channel}"
+    tree = control_map(unpowered if target else powered, focus="headphone", hp=0,
+                       sources=("Mic", "Mic"), gains=(10, 65))
+    prop = tree["properties"]["PanelControls"]
+    prop["panel_backend"] = "twin-mkii-v1"
+    assert f"input {channel} 48v" in client.twin.local_controls(prop["value"])
+
+    def strip(device, n):
+        row = device["children"]["inputs"]["children"][str(n - 1)]
+        return {**row["properties"], **row["children"]["preamps"]["children"]["0"]["properties"]}
+
+    current = strip(tree, channel)
+    peer = strip(tree, 3-channel)
+    current["48V"]["value"] = not target
+    peer["48V"]["value"] = case != "line_peer"
+    if case == "line_peer":
+        peer["IOType"]["value"] = "Line"
+    if case == "no_grant":
+        prop["value"] = f"{TOKEN} {profile}{other}"
+    elif case == "missing_backend":
+        del prop["panel_backend"]
+    elif case == "wrong_backend":
+        prop["panel_backend"] = "twin-mkii-v2"
+    elif case == "same":
+        current["48V"]["value"] = target
+    elif case == "numeric":
+        current["48V"]["value"] = int(not target)
+    elif case == "line":
+        current["IOType"]["value"] = "Line"
+    elif case == "linked":
+        current["Stereo"]["value"] = peer["Stereo"]["value"] = True
+    elif case == "send":
+        peer["DirectMonitor"]["value"] = "on"
+    elif case == "gain":
+        peer["Gain"]["value"] = 66
+
+    before, after = deepcopy(tree), deepcopy(tree)
+    if case == "stale":
+        before["properties"]["PanelControls"]["value"] = "c" * 32 + " " + powered
+    elif case == "missing_backend_before":
+        del before["properties"]["PanelControls"]["panel_backend"]
+    new_keys = powered if target else unpowered
+    if case == "no_grant_after":
+        new_keys = profile + other
+    token = TOKEN if case == "stale_after" else "b" * 32
+    updated = after["properties"]["PanelControls"]
+    updated["value"] = f"{token} {new_keys}"
+    if case == "missing_backend_after":
+        del updated["panel_backend"]
+    elif case == "wrong_backend_after":
+        updated["panel_backend"] = "twin-mkii-v2"
+    strip(after, channel)["48V"]["value"] = {"wrong_after": not target, "numeric_after": int(target)}.get(case, target)
+    if case == "peer_changed":
+        strip(after, 3-channel)["48V"]["value"] = False
+    requests = []
+
+    def replies(*_):
+        tag = len(requests)
+        if tag == 1:
+            yield dict(path="/devices/0", parameters=dict(func_id=tag), data=tree)
+        else:
+            assert tag in (2, 3) and "TalkbackOn" in requests[-1] and "48V" in requests[-1]
+            if tag == 3 and case == "observer_error_after":
+                raise OSError("readback connection lost")
+            if tag == 3 and case == "interrupted_after":
+                raise KeyboardInterrupt
+            talk = case == ("talk" if tag == 2 else "talk_after")
+            data = {"properties": {"TalkbackOn": {"panel_readback": True, "value": talk}},
+                    "children": {"devices": {"children": {"0": before if tag == 2 else after}}}}
+            yield dict(path="/", parameters=dict(func_id=tag), data=data)
+
+    conn = SimpleNamespace(sock=nullcontext(), send=requests.append, messages=replies)
+    monkeypatch.setattr(client, "Conn", lambda *_: conn)
+    monkeypatch.setattr(client.os, "getuid", lambda: 1000)
+    sock = MagicMock()
+    owner = sock.return_value.__enter__.return_value
+    owner.getsockopt.return_value = client.struct.pack("3i", 1, 1000, 1000)
+    command = f"{TOKEN} {key} {int(target)}\n"
+    receipt = {"changed": "changed", "declined_receipt": "declined"}.get(case, "applied")
+    reply = command.replace(key, f"phantom{3-channel}") if case == "wrong_receipt" else command
+    owner.recv.side_effect = [b""] if case == "lost" else [f"{receipt} {reply}".encode(), b""]
+    if case == "lost_send":
+        owner.sendall.side_effect = OSError("command connection lost")
+    if case == "interrupted_recv":
+        owner.recv.side_effect = KeyboardInterrupt()
+    monkeypatch.setattr(client.socket, "socket", sock)
+    assert client.main(f"input --json --socket /unused {channel} 48v {value}".split()) == (result != "confirmed")
+    out, err = capsys.readouterr()
+    assert json.loads(out) == dict(result=result, control="input", input=channel, operation="48v", requested=value)
+    if result in ("declined", "unavailable") and value == "off":
+        assert "48V may still be on. Check the physical Apollo front panel." in err
+    if result in ("unavailable", "declined") and case != "declined_receipt":
+        sock.assert_not_called()
+    else:
+        owner.sendall.assert_called_once_with(command.encode())
+    if result == "unknown":
+        assert f"Input {channel} 48V may be on" in err
+        assert "Check the physical Apollo front panel" in err
+        assert "Do not retry" in err
+    elif case == "declined_receipt":
+        assert len(requests) == 2
+        assert "48V change declined before dispatch" in err
+        assert "may be on" not in err
+    elif case == "stale":
+        assert "No change sent (panel or relay grant changed)" in err
+    elif result == "confirmed":
+        assert not err
 
 
 @pytest.mark.parametrize("case", [
@@ -1078,16 +1212,15 @@ def test_panel_displays_cli_controls_and_physical_link(client):
 
 
 @pytest.mark.parametrize("op,value", [
-    ("source", "on"), ("source", "hiz"), ("pad", "mic"), ("link", "both"), ("48v", "on"),
+    ("source", "on"), ("source", "hiz"), ("pad", "mic"), ("link", "both"), ("48v", "toggle"),
+    ("48v", "1"), ("48v", "true"), ("48V", "on"), ("phantom", "on"),
     ("gain", "9"), ("gain", "66"), ("gain", "38.5"), ("phase", "1"), ("hpf", "true"),
 ])
-def test_invalid_input_rejected_before_connection(client, monkeypatch, capsys, op, value):
+def test_invalid_input_rejected_before_connection(client, monkeypatch, op, value):
     monkeypatch.setattr(client, "Conn", lambda *_: pytest.fail("unexpected connection"))
     with pytest.raises(SystemExit) as exc:
         client.main(["--host", "127.0.0.1", "input", "--socket", "/unused", "1", op, value])
     assert exc.value.code == 2
-    if op == "48v":
-        assert "48V is read only" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("channel,op,value,old,target,reply,key,field", [

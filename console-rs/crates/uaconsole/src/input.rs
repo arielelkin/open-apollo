@@ -25,17 +25,23 @@ const WHEEL_WINDOW: Duration = Duration::from_millis(350);
 #[derive(Default)]
 pub struct ClickTracker {
     last: Option<(Instant, (f64, f64))>,
+    paired: bool,
 }
 
 impl ClickTracker {
+    /// Guard relay buttons across the entire burst, even if the pointer moves.
+    pub fn rapid(&self, now: Instant) -> bool {
+        self.last.is_some_and(|(t, _)| now.duration_since(t) < DOUBLE_CLICK)
+    }
+
     /// Records a press at `pos` (pixels); returns whether it completes a double click.
     /// `slop` is the allowed movement in pixels.
     pub fn press(&mut self, now: Instant, pos: (f64, f64), slop: f64) -> bool {
-        let double = self.last.is_some_and(|(t, p)| {
-            now.duration_since(t) < DOUBLE_CLICK && (p.0 - pos.0).hypot(p.1 - pos.1) <= slop
-        });
+        let double = !self.paired && self.rapid(now) && self.last.is_some_and(|(_, p)|
+            (p.0 - pos.0).hypot(p.1 - pos.1) <= slop);
         // A double click consumes both presses: a third press starts over.
-        self.last = if double { None } else { Some((now, pos)) };
+        self.paired = double;
+        self.last = Some((now, pos));
         double
     }
 }
@@ -361,6 +367,18 @@ mod tests {
     use super::*;
     use houston::Rect;
     use rack::Control;
+
+    #[test]
+    fn rapid_presses_include_the_third_click_and_pointer_drift() {
+        let mut c = ClickTracker::default();
+        let start = Instant::now();
+        for n in 0..5 {
+            let time = start + Duration::from_millis(n * 300);
+            assert_eq!(c.rapid(time), n > 0);
+            c.press(time, (if n < 2 { 10.0 } else { 22.0 }, 10.0), 4.0);
+        }
+        assert!(!c.rapid(start + Duration::from_millis(1600)));
+    }
 
     #[test]
     fn double_click() {

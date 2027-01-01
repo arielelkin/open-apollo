@@ -233,6 +233,7 @@ impl Driver {
         if self.route(PointerEvent::Down { x, y, double }) {
             return;
         }
+        if double && crate::panel::phantom_at(&self.frame.hits, x, y).is_some() { return; }
         let selected = self.mixer.input_menu.is_none()
             && crate::panel::input_at(&*self.model, x, y).is_some_and(|index| self.panel_keyboard.click_input(index, x, y));
         let armed = self.mixer.drag_press(&self.frame.hits, x, y, &*self.model);

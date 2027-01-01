@@ -20,6 +20,7 @@ def test_monitor_sequence():
     functions = [
         csrc.extract(core, 'bool ua_mkii_desktop('),
         csrc.extract(core, 'bool ua_mkii_relay_profile('),
+        csrc.extract(core, 'bool ua_mkii_phantom_profile('),
         csrc.extract(strips, 'static bool ua_mkii_strip_count('),
         csrc.extract(strips, 'int ua_strips_mkii_monitor(').replace(
             'ua_strips_mkii_monitor(', 'insert_monitor('),
@@ -53,7 +54,12 @@ def test_monitor_sequence():
     output = csrc.build_and_run(body.replace('/* definitions */', '\n'.join(pieces))
                                 .replace('/* implementation */', '\n'.join(functions)))
     assert [s for s in output.splitlines() if s.startswith('relay_')] == [
-        'relay_mode parked_pair']
+        'relay_mode parked_pair', 'relay_mode parked_pair', 'relay_mode parked_pair']
+    assert [s for s in output.splitlines() if s.startswith('phantom_mode')] == [
+        'phantom_mode manual', 'phantom_mode manual']
+    failed, = [line for line in output.splitlines() if line.startswith('phantom failure')]
+    assert failed.startswith('phantom failure waiter generation ')
+    assert 'seq_wr 12 input 2 enabled 0 moved 0 error ' in failed
     row = ('source failure fields generation 8 seq_wr 12 input 2 line 1 moved 1 error 0 '
            'xor0 00100040 xor2 00200000 xor3 00400000 xor6 00800000')
     assert [line for line in output.splitlines() if line.startswith('source failure')] == [row, row]
@@ -70,6 +76,8 @@ def test_duplex_monitor_gate_lifetime():
     assert 'module_param(mkii_controls, uint, 0444)' in core
     assert 'static bool mkii_source_switch;' in core
     assert 'module_param(mkii_source_switch, bool, 0444)' in core
+    assert 'static bool mkii_manual_phantom;' in core
+    assert 'module_param(mkii_manual_phantom, bool, 0444)' in core
     assert 'static bool mkii_mic_controls;' in core
     assert 'module_param(mkii_mic_controls, bool, 0444)' in core
     assert 'static bool mkii_mic_gain;' in core

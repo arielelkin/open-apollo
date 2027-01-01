@@ -12,6 +12,7 @@
     oa-daemon-client.py input 1 hpf on             low cut
     oa-daemon-client.py input 2 phase on           invert polarity
     oa-daemon-client.py input 1 source mic         MIC/LINE switch when granted
+    oa-daemon-client.py input 1 48v off            MIC phantom power when explicitly granted
     oa-daemon-client.py input 1 pad on             MIC pad when granted
     oa-daemon-client.py input 1 link on            attended bench physical input pair
     oa-daemon-client.py monitor --socket PATH level DB   accept a supervised MON level
@@ -550,7 +551,10 @@ def accept_offer(args, offer, confirmation):
                 data = channel.recv(len(declined) + 1 - len(reply))
                 if not data:
                     if runtime and reply == declined:
-                        return twin.control_result(args, "declined", "Panel change declined before dispatch")
+                        message = "Panel change declined before dispatch"
+                        if args.verb == "input" and args.operation == "48v":
+                            message = "48V change declined before dispatch."
+                        return twin.control_result(args, "declined", message)
                     if runtime and getattr(args, "allow_changed", False) and reply == changed:
                         return twin.control_result(
                             args, "changed", "Panel changed again after the write. Check the current setting. Do not retry.")

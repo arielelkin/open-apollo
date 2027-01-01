@@ -377,9 +377,13 @@ impl Desktop {
                     // A final hold and EOF can arrive together. Revoke
                     // controls without losing uncertainty about a live send.
                     let direct = self.direct_warning();
+                    let phantom = self.phantom_warning();
                     self.status = serde_json::json!({"phase": "lost", "attached": self.attached()});
                     if direct {
                         self.status["detail"] = Value::String("direct".into());
+                    }
+                    if phantom {
+                        self.status["phantom_uncertain"] = Value::Bool(true);
                     }
                     changed = true;
                     break;
@@ -420,6 +424,10 @@ impl Desktop {
         // A detached device can carry the last session's diagnostic in status.
         // Show it only while a live path may still need attention.
         matches!(self.phase(), "hold" | "error" | "lost") && self.detail() == Some("direct")
+    }
+
+    pub fn phantom_warning(&self) -> bool {
+        matches!(self.phase(), "hold" | "error" | "lost") && self.status["phantom_uncertain"] == true
     }
 
     pub fn id(&self) -> String {
@@ -1272,10 +1280,11 @@ mod tests {
             let mut desktop = Desktop {
                 rx, status: Value::Null, close_pending: Cell::new(false), session: 0, menu_generation: 0, awaiting_start: false,
             };
-            tx.send(json!({"phase":phase, "attached":true, "detail":"direct"})).unwrap();
+            tx.send(json!({"phase":phase, "attached":true, "detail":"direct", "phantom_uncertain":true})).unwrap();
             drop(tx);
             assert!(desktop.poll());
             assert_eq!(desktop.direct_warning(), phase != "absent");
+            assert_eq!(desktop.phantom_warning(), phase != "absent");
             assert_eq!(desktop.phase(), "lost");
             assert_eq!(desktop.control_session(), None);
         }

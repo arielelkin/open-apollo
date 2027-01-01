@@ -127,6 +127,7 @@ static bool mkii_source_switch;
 static bool mkii_mic_controls;
 static bool mkii_mic_gain;
 static bool mkii_preamp_edits;
+static bool mkii_manual_phantom;
 static bool mkii_monitor_test, ua_mkii_panel_test, mkii_capture_once, ua_mkii_duplex;
 static bool mixer_mailbox, ready, collision, blocked, cancelled;
 static u64 now;
@@ -578,8 +579,12 @@ static void msleep(int ms)
 		}
 		if (i == 2 && (mask & (BIT(31) | BIT(17))))
 			assert(mask == BIT(31) || mask == BIT(17));
-		if (!i)
-			assert(!(mask & (BIT(3) | BIT(9))));
+		if (!i && (mask & (BIT(3) | BIT(9)))) {
+			/* No other operation or profile may touch a power bit. */
+			assert(mkii_manual_phantom && s->source_busy);
+			assert((s->edit_input == 1 && mask == BIT(3)) ||
+			       (s->edit_input == 2 && mask == BIT(9)));
+		}
 		last_mask = masks[i] = mask;
 		if (fault != DROP_WRITE) {
 			u32 *p = i == 16 || i == 17 ? &accepted[i] : &u->mixer_rb_data[i];
@@ -645,6 +650,7 @@ static void init(void)
 	mkii_mic_controls = false;
 	mkii_mic_gain = false;
 	mkii_preamp_edits = false;
+	mkii_manual_phantom = false;
 	flags_blip = 0;
 	memset(masks, 0, sizeof(masks));
 	deny_index = -1;
@@ -1450,6 +1456,113 @@ static void desktop_insert_controls(void)
 	readback();
 	assert(change(UA_MKII_LEVEL, 13) < 0 && writes == before && s->published == 5);
 	host.strips = NULL;
+}
+
+static void phantom_runtime(void)
+{
+	relay_runtime();
+	mkii_manual_phantom = true;
+	host.mkii_live_inputs = host.mkii_live_direct = host.mkii_live_insert = true;
+	binding[0] = binding[1] = 0;
+	input_slots = 0;
+	/* Both MIC, different gains including 65 dB, HP focus at nonzero level. */
+	unit.mixer_rb_data[0] = BIT(27) | BIT(26) | BIT(1);
+	unit.mixer_rb_data[3] = 56 | (29 << 6);
+	bench_hp(140);
+	readback();
+}
+
+static void desktop_phantom(void)
+{
+	struct ua_mkii_monitor_state *s = &unit.mkii_monitor;
+	u32 *rb = unit.mixer_rb_data;
+
+	assert(UA_MKII_PHANTOM1 == 21 && UA_MKII_PHANTOM2 == 22);
+	phantom_runtime();
+	ua_mixer_state_proc_read(&(struct snd_info_entry){ &unit }, NULL);
+	assert(!writes);
+	for (int step = 0; step < 4; step++) {
+		int ch = step % 2, id = UA_MKII_PHANTOM1 + ch;
+		u32 before = rb[0], mask = ch ? BIT(9) : BIT(3);
+
+		assert(!change(id, step < 2));
+		assert(last_mask == mask && rb[0] == (before ^ mask));
+		assert(s->verified == (unsigned int)step + 1 && !s->invalid);
+		assert(change(id, step < 2) && writes == 6 * (step + 1));
+		assert(!sends && !host.mutex && !s->edit_input && !s->source_busy);
+	}
+	/* Either input can be de-energized even if it was set physically.
+	 * No other operation acquires permission to change these bits. */
+	for (int ch = 0; ch < 2; ch++) {
+		phantom_runtime();
+		rb[0] |= BIT(ch * 6 + 3);
+		rb[0] &= ~BIT(27);
+		rb[3] |= (1 - ch) << 28;
+		readback();
+		assert(change(UA_MKII_MICLINE1 + ch, 1) && !writes);
+		transition = BIT(12 + ch);
+		transition_start = 3;
+		flags_at = 5;
+		transition_end = 10;
+		assert(!change(UA_MKII_PHANTOM1 + ch, 0) && ticks == 11);
+		assert(!UA_RB_PREAMP_48V(rb[0], ch) && writes == 6 && s->verified == 1);
+	}
+
+#define REFUSE_PHANTOM(expr, expected) do { phantom_runtime(); expr; readback(); \
+	assert(change(UA_MKII_PHANTOM1, 1) == (expected) && !writes && !sends && !s->published); } while (0)
+	REFUSE_PHANTOM(mkii_manual_phantom = false, -EPERM);
+	REFUSE_PHANTOM(mkii_controls = 2, -EPERM);
+	REFUSE_PHANTOM(mkii_mic_controls = false, -EPERM);
+	REFUSE_PHANTOM(host.mkii_live_inputs = false, -EPERM);
+	REFUSE_PHANTOM(unit.audio.running_subs = BIT(UA_DIR_PLAY), -ESTALE);
+	REFUSE_PHANTOM(unit.audio.mkii_stops++, -EIO);
+	REFUSE_PHANTOM(fault = XRUN, -EIO);
+	REFUSE_PHANTOM(unit.mkii_clock = UA_MKII_CLOCK_VERIFIED, -ESTALE);
+	REFUSE_PHANTOM(rb[0] |= BIT(0), -ESTALE);
+	REFUSE_PHANTOM(rb[0] |= BIT(2), -ESTALE);
+	REFUSE_PHANTOM(rb[0] |= BIT(8), -ESTALE);
+	REFUSE_PHANTOM(rb[0] |= BIT(24), -ESTALE);
+	REFUSE_PHANTOM(rb[2] &= ~BIT(16), -ESTALE);
+	REFUSE_PHANTOM(rb[2] |= 1, -ESTALE);
+	REFUSE_PHANTOM(rb[2] |= BIT(17), -ESTALE);
+	REFUSE_PHANTOM(rb[2] |= BIT(31), -ESTALE);
+	REFUSE_PHANTOM(rb[3] |= BIT(13), -ESTALE);
+	REFUSE_PHANTOM(rb[3] = 0, -ESTALE);
+	REFUSE_PHANTOM(rb[6] |= BIT(8), -ESTALE);
+	REFUSE_PHANTOM(rb[6] |= BIT(28), -ESTALE);
+	REFUSE_PHANTOM(routed = s->direct_mask = 1, -ESTALE);
+	REFUSE_PHANTOM(routed = s->direct_mask = 2, -ESTALE);
+	REFUSE_PHANTOM(unit.audio.preamp[0].custom = true, -EBUSY);
+	REFUSE_PHANTOM(unit.audio.preamp[1].unison_owned = true, -ESTALE);
+	REFUSE_PHANTOM(binding[0] = -EAGAIN, -ESTALE);
+	REFUSE_PHANTOM(binding[1] = 1, -ESTALE);
+	REFUSE_PHANTOM(fault = SOURCE_BEFORE, -ESTALE);
+	REFUSE_PHANTOM(fault = CLAIM_WAIT, -ESTALE);
+#undef REFUSE_PHANTOM
+	phantom_runtime();
+	assert(change(23, 1) == -EINVAL && change(UA_MKII_PHANTOM1, 2) == -EINVAL && !writes);
+	const enum fault bad[] = { DROP_WRITE, NO_ZERO, SOURCE_AFTER, DIRECT_ACK_WAIT,
+				   STOP_AT_FINAL_READ };
+	for (unsigned int i = 0; i < ARRAY_SIZE(bad); i++) {
+		phantom_runtime();
+		fault = bad[i];
+		assert(change(UA_MKII_PHANTOM1, 1) == -EIO && s->invalid);
+		assert(s->preamp_failure.phantom && s->preamp_failure.input == 1);
+		assert(s->published == 1 && !s->verified);
+		int count = writes;
+		assert(change(UA_MKII_PHANTOM1, 1) == -EIO && writes == count);
+		assert(change(UA_MKII_PHANTOM1, 0) == -EIO && writes == count);
+	}
+	/* An ambiguous OFF is never reported as a successful shutdown. */
+	phantom_runtime();
+	rb[0] |= BIT(9);
+	readback();
+	fault = DROP_WRITE;
+	assert(change(UA_MKII_PHANTOM2, 0) == -EIO && s->invalid);
+	assert(s->preamp_failure.phantom && s->preamp_failure.input == 2);
+	assert(!s->preamp_failure.target && UA_RB_PREAMP_48V(rb[0], 1));
+	assert(s->published == 1 && !s->verified);
+	ua_mixer_state_proc_read(&(struct snd_info_entry){ &unit }, NULL);
 }
 
 static void desktop_relays(void)
@@ -3192,6 +3305,7 @@ int main(void)
 	preamp_ack(3);
 	desktop_source();
 	desktop_relays();
+	desktop_phantom();
 	receipt_samples();
 	source_readiness();
 	preamp_failure();

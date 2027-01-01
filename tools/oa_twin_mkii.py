@@ -64,7 +64,8 @@ def control_layout(tree):
 OUTPUTS = {"level": "CRMonitorLevel", "hp": "CRMonitorLevel", "mute": "Mute",
            "dim": "DimOn", "mono": "MixToMono"}
 INPUTS = {"direct": "DirectMonitor", "gain": "preamps/0/Gain", "hpf": "preamps/0/LowCut",
-          "phase": "preamps/0/Phase", "source": "IOType", "pad": "preamps/0/Pad", "link": "Stereo"}
+          "phase": "preamps/0/Phase", "48v": "preamps/0/48V",
+          "source": "IOType", "pad": "preamps/0/Pad", "link": "Stereo"}
 MIX = {"monitor": "InputMonitoring", "mute": "MonitorMute"}
 PAIR = ("/devices/0/inputs/0", "/devices/0/inputs/1")
 
@@ -72,15 +73,16 @@ PAIR = ("/devices/0/inputs/0", "/devices/0/inputs/1")
 def input_key(op, channel):
     if op == "link":
         return "link"
-    return {"source": "micline", "pad": "micpad", "mute": "imute"}.get(op, op) + str(channel)
+    return {"source": "micline", "pad": "micpad", "48v": "phantom", "mute": "imute"}.get(op, op) + str(channel)
 
 
 MIX_KEYS = {input_key(op, n) for op in MIX for n in (1, 2)}
-KEYS = set(OUTPUTS) | MIX_KEYS | {input_key(op, n) for op in INPUTS for n in (1, 2)}
+PHANTOM_KEYS = {input_key("48v", n) for n in (1, 2)}
+KEYS = set(OUTPUTS) | MIX_KEYS | {input_key(op, n) for op in INPUTS if op != "48v" for n in (1, 2)}
 LINE_KEYS = {input_key(op, n) for op in ("gain", "hpf", "phase") for n in (1, 2)}
 PREAMP_KEYS = LINE_KEYS | {"micpad1", "micpad2", "micgain1", "micgain2"}
 SOURCE_KEYS = {input_key("source", n) for n in (1, 2)}
-DESKTOP_KEYS = set(OUTPUTS) | MIX_KEYS | PREAMP_KEYS | SOURCE_KEYS | {"direct1", "direct2", "link"}
+DESKTOP_KEYS = set(OUTPUTS) | MIX_KEYS | PREAMP_KEYS | SOURCE_KEYS | PHANTOM_KEYS | {"direct1", "direct2", "link"}
 
 
 def grants(value):
@@ -103,6 +105,11 @@ def _parse_grant(value):
         # still needs the dedicated MIC edits, even with a MIC peer.
         for n in (1, 2):
             dedicated = f"micgain{n}" in keys
+            if f"phantom{n}" in keys:
+                if not pair or "link" in keys:
+                    return invalid
+                if not dedicated and keys.intersection({f"gain{n}", f"hpf{n}", f"phase{n}"}):
+                    return invalid
             if dedicated:
                 if f"gain{n}" in keys or (f"hpf{n}" in keys) != (f"phase{n}" in keys):
                     return invalid
@@ -154,6 +161,7 @@ def local_controls(value):
         labels[f"monitor{n}"] = f"input {n} monitor"
         labels[f"imute{n}"] = f"input {n} mute"
         labels[f"micline{n}"] = f"input {n} source"
+        labels[f"phantom{n}"] = f"input {n} 48v"
         labels[f"micpad{n}"] = f"input {n} pad"
         labels[f"micgain{n}"] = f"input {n} gain"
         labels[f"gain{n}"] = f"input {n} gain" + (f" (up to {line_max[n]} dB)" if line_max else "")
@@ -202,30 +210,37 @@ def check_panel_route(tree, layout, op, channel, line_max, focus, names, *, pair
             or readback(tree, PAIR[0] + "/preamps/0/HiZ") is not False):
         raise ValueError("check MON effects, direct monitoring and Hi-Z")
 
+    phantom = op == "48v"
+    gain_limit = 65 if phantom else 47
     links, settings = [], []
     for n, base in enumerate(PAIR, 1):
         pre = base + "/preamps/0/"
-        if readback(tree, base + "/DirectMonitor") != "off" or readback(tree, pre + "48V") is not False:
-            raise ValueError("direct monitoring and 48V must be off on both inputs")
+        if readback(tree, base + "/DirectMonitor") != "off":
+            raise ValueError("direct monitoring must be off on both inputs")
+        stored = readback(tree, pre + "48V")
+        if type(stored) is not bool or (stored and not phantom):
+            raise ValueError("check stored MIC 48V on both inputs")
         source = readback(tree, base + "/IOType")
-        if pair and op == "source":
-            if source not in ("Mic", "Line"):
-                raise ValueError(f"input {n} must be rear MIC or LINE")
-        elif n == channel and (op == "pad" or mic_gain):
+        if n == channel and (op == "pad" or mic_gain or phantom):
             if source != "Mic":
                 raise ValueError("expected a MIC input")
+        elif pair and (op == "source" or phantom):
+            if source not in ("Mic", "Line"):
+                raise ValueError(f"input {n} must be rear MIC or LINE")
         elif not (n == channel and op == "source") and source != "Line":
             raise ValueError(f"input {n} must be LINE")
         links.append(readback(tree, base + "/Stereo"))
         gain = readback(tree, pre + "Gain")
         switches = {k: readback(tree, pre + k) for k in ("Pad", "LowCut", "Phase")}
         allow_zero = (op == "hp" and not line_max) or (bench_line and (op != "gain" or n != channel))
-        if (type(gain) not in (int, float) or not (10 <= gain <= 47 or (allow_zero and gain == 0))
+        if (type(gain) not in (int, float) or not (10 <= gain <= gain_limit or (allow_zero and gain == 0))
                 or int(gain) != gain or any(type(v) is not bool for v in switches.values())):
             raise ValueError("check gain and input switch readings")
         if line_max and gain > line_max[n]:
             raise ValueError(f"input {n} exceeds its LINE gain limit")
         settings.append(dict(switches, Gain=gain))
+        if phantom:
+            settings[-1]["48V"] = stored
         if pair and n != channel:
             settings[-1]["Source"] = source
     if any(type(link) is not bool for link in links) or links[0] != links[1]:
@@ -243,7 +258,7 @@ def parked_pair(tree):
     return bool(_parse_grant(value)[0] and value.split(" ")[1:3] == ["desktop3", "parked_pair"])
 
 
-def desktop_source_state(tree, layout, channel):
+def desktop_source_state(tree, layout, channel, *, phantom=False):
     """Validate the relay conditions and retain the selector and input settings."""
     focus = readback(tree, "/devices/0/FrontPanelFocus")
     alt = readback(tree, "/devices/0/AltMonSelection")
@@ -253,7 +268,9 @@ def desktop_source_state(tree, layout, channel):
             raise ValueError("check the front panel selection and turn off ALT")
     elif focus not in ("monitor", "input1", "input2") or type(alt) is not int or alt != 0:
         raise ValueError("select MON or either preamp with ALT off for a relay change")
-    settings = check_panel_route(tree, layout, "source", channel, {}, focus, (), pair=pair)
+    if phantom and not pair:
+        raise ValueError("48V requires a parked_pair grant")
+    settings = check_panel_route(tree, layout, "48v" if phantom else "source", channel, {}, focus, (), pair=pair)
     hp = readback(tree, layout.headphones + "/CRMonitorLevel")
     if type(hp) not in (int, float) or not -96 <= hp <= 0 or hp * 2 != int(hp * 2):
         raise ValueError("invalid HP level readback")
@@ -276,7 +293,7 @@ def desktop_snapshot(conn, args, tag, *, layout, source):
         tree = msg["data"]
         if source:
             if readback(tree, "TalkbackOn") is not False:
-                raise ValueError("source change requires talkback off")
+                raise ValueError("relay change requires talkback off")
             tree = tree["children"]["devices"]["children"]["0"]
         props = tree["properties"]
         if control_layout(tree) == layout and props["DeviceOnline"]["value"] is True:
@@ -505,6 +522,12 @@ def control_result(args, result, message, *, status=1):
         if args.verb == "input":
             response["input"] = args.input
         print(json.dumps(response, separators=(",", ":"), allow_nan=False), flush=True)
+    if args.verb == "input" and args.operation == "48v":
+        if result == "unknown":
+            message = (f"Input {args.input} 48V may be on. Check the physical Apollo front panel. "
+                       "Do not retry.")
+        elif result in ("declined", "unavailable") and args.value == "off":
+            message += " 48V may still be on. Check the physical Apollo front panel."
     if not confirmed:
         control_diagnostic(message)
     elif not as_json:
@@ -530,14 +553,19 @@ def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
         link = desktop3 and key == "link"
         source = desktop3 and key in SOURCE_KEYS
         guarded_pad = (preamp and args.operation == "pad" and f"micgain{args.input}" in names)
-        relay = source or guarded_pad
+        phantom = key in PHANTOM_KEYS
+        if phantom and prop.get("panel_backend") != BACKEND:
+            raise ValueError(f"48V requires an explicit {BACKEND} panel backend")
+        relay = source or guarded_pad or phantom
         args.allow_changed = (preamp and not relay) or (desktop3 and key in OUTPUTS)
         if relay:
             before = desktop_snapshot(conn, args, 2, layout=layout, source=True)
             if before != tree:
-                raise ValueError("panel or source grant changed")
-            focus, original, settings, hp = desktop_source_state(before, layout, args.input)
-            if guarded_pad:
+                raise ValueError("panel or relay grant changed")
+            focus, original, settings, hp = desktop_source_state(before, layout, args.input, phantom=phantom)
+            if phantom:
+                settings[args.input - 1]["48V"] = expected
+            elif guarded_pad:
                 if original != "Mic":
                     raise ValueError("expected a MIC input")
                 settings[args.input - 1]["Pad"] = expected
@@ -548,7 +576,7 @@ def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
     args.panel_dispatched = True
     # The receipt is bound to the exact local operation. Also require a
     # tagged native readback from the same observer connection.
-    if source or preamp or link:
+    if relay or preamp or link:
         try:
             after = desktop_snapshot(conn, args, 3 if relay else 2, layout=layout, source=relay)
             updated = after["properties"]["PanelControls"]
@@ -558,9 +586,12 @@ def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
             if (not mode3 or fresh == nonce or (key not in keys and not unlinking)
                     or updated.get("panel_socket") != prop.get("panel_socket")):
                 raise ValueError("missing fresh grant")
+            if phantom and updated.get("panel_backend") != BACKEND:
+                raise ValueError("missing explicit Twin 48V backend")
             if relay:
-                expected_source = "Mic" if guarded_pad else expected
-                now_focus, now_source, now_settings, now_hp = desktop_source_state(after, layout, args.input)
+                expected_source = expected if source else "Mic"
+                now_focus, now_source, now_settings, now_hp = desktop_source_state(
+                    after, layout, args.input, phantom=phantom)
                 pair = parked_pair(before)
                 confirmed = (parked_pair(after) == pair and now_source == expected_source
                              and now_settings == settings and (pair or (now_focus, now_hp) == (focus, hp))
@@ -577,6 +608,9 @@ def runtime_request(conn, tree, layout, args, accept_offer, direct_label):
                 return control_result(args, "confirmed", f"Panel confirmed {key} {args.value}")
         except (KeyError, ValueError, TypeError, AttributeError):
             pass
+        except KeyboardInterrupt:
+            if not phantom:
+                raise
         return control_result(args, "unknown", "Panel readback changed or missing. Check the hardware. Do not retry.")
     if key in MIX_KEYS:
         conn.send(f"get {path}?recursive=1&func_id=2&propfilter=InputMonitoring,MonitorMute,DirectMonitor")
@@ -642,7 +676,11 @@ def add_controls(sub):
                          description="Desktop MON and HP each accept −96 to 0 dB in half dB increments. "
                                      "Legacy and bench sessions have additional limits. "
                                      "MON mute does not silence HP.")
-    phantom_help = "48V is read only. It shows the stored MIC setting. Voltage is not measured."
+    phantom_help = ("Use input N 48v on or off only with a dedicated parked_pair grant on rear MIC. "
+                    "Check microphone compatibility first. Park MON muted at minimum, turn off both sends, "
+                    "DIM, MONO, ALT, talkback, link and Hi-Z, and remove physical input inserts. "
+                    "Both gains must be 10 to 65 dB. The peer may keep 48V on. "
+                    "Readback shows the stored MIC setting. Voltage is not measured.")
     inp = sub.add_parser("input", help="local input monitoring, source and preamp controls",
                          description="Monitor sends this input to the monitor mix. MON mute leaves HP live. "
                                      "Mute silences the input send "
@@ -662,18 +700,13 @@ def add_controls(sub):
                                      "at 10 to 65 dB with 48V and Hi-Z off. Bench link requires MON selected. "
                                      f"Either input number controls the same link. {phantom_help}")
 
-    def operation(name):
-        if name.lower() in ("48v", "phantom"):
-            inp.error(phantom_help)
-        return name
-
     inp.add_argument("input", type=int, choices=(1, 2))
     for control, options, value_help in (
             (mon, OUTPUTS, "absolute dB for level or hp, otherwise on or off"),
             (inp, INPUTS | MIX, "mic or line for source, whole dB for gain, otherwise on or off")):
         control.add_argument("--socket", help="private session socket (default current desktop session or monitor.sock)")
         control.add_argument("--json", action="store_true", help="print one JSON control result")
-        control.add_argument("operation", choices=tuple(options), type=operation if control is inp else str)
+        control.add_argument("operation", choices=tuple(options))
         control.add_argument("value", help=value_help)
 
 

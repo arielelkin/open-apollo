@@ -99,6 +99,91 @@ def test_parked_pair_keeps_mon_and_send_limits_and_input_ownership_at_any_hp_lev
             assert stale.expected(panel) is None
 
 
+def test_manual_phantom_requires_the_parked_live_profile_and_a_mic():
+    panel = dict(Panel().poll()[0], monitor_level_raw=0, monitor_mute=True, hp1_level_raw=192,
+                 front_panel_focus="headphone", preamp_0_micline=False, preamp_1_micline=False,
+                 relay_parked_pair=True, phantom_manual=True, preamp_0_gain=10, preamp_1_gain=65)
+    profile = dict(source_switch=True, mic_controls=True, preamp_edits=True,
+                   input_fx=("none", "none"), input_fx_source=("none", "none"))
+
+    def grants(state, **overrides):
+        return set(control.PHANTOM_KEYS).intersection(control.desktop_options(state, **(profile | overrides)))
+
+    assert grants(panel) == set(control.PHANTOM_KEYS)
+    assert grants(dict(panel, preamp_0_micline=True)) == {"phantom2"}
+    assert grants(dict(panel, preamp_1_micline=True)) == {"phantom1"}
+    for flag in ("source_switch", "mic_controls", "preamp_edits"):
+        assert not grants(panel, **{flag: False})
+    assert not grants(panel, mic_gain=True)
+    for field in ("input_fx", "input_fx_source"):
+        for fx in (None, ("unknown", "none"), ("none", "pending"), ("rec", "none"), ("none", "mon")):
+            assert not grants(panel, **{field: fx})
+    for bad in (dict(phantom_manual=False), dict(phantom_manual=1), dict(relay_parked_pair=False),
+                dict(relay_invalid=True), dict(monitor_mute=False), dict(monitor_level_raw=1),
+                dict(monitor_dim=True), dict(monitor_mono=True), dict(talkback_active=True),
+                dict(altmon_selection=1), dict(preamp_0_hiz=True), dict(preamp_0_link=True),
+                dict(preamp_1_link=True), dict(preamp_0_gain=9), dict(preamp_1_gain=66),
+                dict(preamp_0_invalid_mic_gain=True), dict(preamp_1_48v=1), dict(preamp_0_micline=0),
+                dict(direct_monitor="input1"), dict(direct_monitor="input2"), dict(direct_monitor="on")):
+        assert not grants(panel | bad)
+    for key in control.PHANTOM_KEYS:
+        assert control.Change(key, 1, 1, 1).expected(panel) is None
+        assert control.Change(key, 1, 1, 1, desktop3=True).expected(panel) is None
+        for bad in (0, 2, -1, True, 1.0):
+            assert control.Change(key, bad, 1, 1, desktop3=True, source_switch=True).expected(panel) is None
+
+
+@unprivileged
+def test_manual_phantom_one_channel_one_nonce_with_existing_power_and_fx_guard():
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=True, source_switch=True,
+                           preamp_edits=True, mic_controls=True) as (session, source, _):
+            observer = session.observer
+            observer.audio_guard = lambda state: panel_audio.validate_panel(state, desktop=True, controls=session)
+            session.write = Mock(wraps=source.write)
+            source.input_fx = source.input_fx_source = ("none", "none")
+            source.applied = dict(source.current, relay_parked_pair=True, phantom_manual=True,
+                                  preamp_0_micline=False, preamp_1_micline=False, preamp_1_48v=True,
+                                  front_panel_focus="unset", front_panel_input=1)
+            observer.refresh_panel()
+            panel_audio.validate_panel(source.current, initial=True, desktop=True, controls=session)
+            assert set(control.PHANTOM_KEYS) <= set(session.options)
+            assert "micgain2" not in session.options
+
+            def line(key, target):
+                return f"{session.nonce} {key} {target}\n".encode()
+
+            for key, target in (("phantom", 1), ("phantomboth", 1), ("phantom1", 0), ("phantom2", 1)):
+                msg = line(key, target)
+                assert await request(session.path, msg) == b"declined " + msg
+            with control.reserve_source(session.line_permission):
+                msg = line("phantom1", 1)
+                assert await request(session.path, msg) == b"declined " + msg
+            assert await request(session.path, msg) == b"declined " + msg
+            msg = line("phantom1", 1)
+            for powered in (True, False):
+                source.applied["preamp_0_48v"] = powered
+                observer.refresh_panel()
+            assert await request(session.path, msg) == b"declined " + msg
+            queued = control.Change("phantom1", 1, session.generation, 1, desktop3=True, source_switch=True)
+            assert session.permitted(queued)
+            source.input_fx = ("none", "pending")
+            assert not session.permitted(queued)
+            source.input_fx = ("none", "none")
+            session.write.assert_not_called()
+            for count, (n, target) in enumerate(((1, 1), (2, 0), (1, 0), (2, 1)), 1):
+                before = source.current.copy()
+                msg = line(f"phantom{n}", target)
+                assert await request(session.path, msg) == b"applied " + msg
+                assert source.current == before | {f"preamp_{n-1}_48v": bool(target)}
+                assert set(control.PHANTOM_KEYS) <= set(session.options)
+                assert {"direct1", "direct2"} <= set(session.options)
+                assert (f"micgain{n}" in session.options) != bool(target)
+                assert await request(session.path, msg) == b"declined " + msg
+                assert session.write.call_count == count and not session.invalid
+    asyncio.run(run())
+
+
 @unprivileged
 def test_parked_pair_cli_round_trip_both_mics_with_hp_focus():
     async def run():
@@ -210,14 +295,20 @@ def test_desktop3_independent_source_roundtrip():
 
 
 @unprivileged
-@pytest.mark.parametrize("case", ["queued", "before", "after", "reverted", "focus", "focus_queued"])
-def test_desktop3_source_requires_exact_panel_through_confirmation(case):
+@pytest.mark.parametrize("case", ["queued", "before", "after", "reverted", "focus", "focus_queued",
+                                  "phantom_peer", "phantom_reverted"])
+def test_desktop3_source_requires_exact_panel_through_confirmation(case, tmp_path):
     async def run():
         focus = case in ("focus", "focus_queued")
+        phantom = case.startswith("phantom")
         queued = case in ("queued", "focus_queued")
         async with running(runtime=True, managed=True, desktop3=True, source_switch=True,
-                           preamp_edits=focus, mic_controls=focus) as (session, source, port):
+                           preamp_edits=focus or phantom, mic_controls=focus or phantom) as (session, source, port):
+            session.phantom_fault = tmp_path / control.PHANTOM_FAULT
             source.applied = dict(source.current, hp1_level_raw=0, hp1_level_tapered=0.)
+            if phantom:
+                source.input_fx = source.input_fx_source = ("none", "none")
+                source.applied.update(relay_parked_pair=True, phantom_manual=True, preamp_0_micline=False)
             if focus:
                 source.applied.update(relay_preamp_focus=True, front_panel_focus="unset", front_panel_input=1)
             session.observer.refresh_panel()
@@ -241,6 +332,7 @@ def test_desktop3_source_requires_exact_panel_through_confirmation(case):
                     source.write(change)
                     session.observer.refresh_panel()
                     moves = {"after": dict(preamp_1_pad=True), "reverted": dict(preamp_0_micline=True),
+                             "phantom_peer": dict(preamp_1_48v=True), "phantom_reverted": dict(preamp_0_48v=False),
                              "focus": dict(front_panel_input=0)}
                     if case in moves:
                         source.applied.update(moves[case])
@@ -253,8 +345,10 @@ def test_desktop3_source_requires_exact_panel_through_confirmation(case):
                     raise OSError(errno.ESTALE, "panel moved")
 
             session.write = write
-            line = f"{session.nonce} micline1 0\n".encode()
+            operation = "phantom1 1" if phantom else "micline1 0"
+            line = f"{session.nonce} {operation}\n".encode()
             response = await request(session.path, line)
+            assert session.phantom_fault.exists() == (phantom and not queued)
             if queued:
                 assert response == b"declined " + line and not session.invalid and not writes
                 await wait(lambda: session.nonce)
@@ -1274,7 +1368,7 @@ def test_parked_bench_controls():
     async def run():
         async with running(runtime=True, bench=True) as (session, source, port):
             assert session.options == tuple(k for k in control.OPERATIONS
-                                            if not k.startswith(("mic", "link")))
+                                            if not k.startswith(("mic", "link", "phantom")))
             for ch in ("1", "2"):
                 assert "pad" + ch not in session.options
                 assert control.Change("pad" + ch, 1, 0, 0).expected(source.current) is None
@@ -1843,7 +1937,7 @@ def test_alsa_lease(monkeypatch):
     lib.snd_ctl_elem_value_get_integer64.restype = c.c_longlong
     lib.snd_ctl_elem_value_get_name.restype = c.c_char_p
     with panel_alsa.control(3, source) as write:
-        codes = [*range(1, 10), *range(12, 21), 8, 9]
+        codes = [*range(1, 10), *range(12, 23), 8, 9]
         for code, key in zip(codes, control.OPERATIONS, strict=True):
             change = control.Change(key, 1, 2**45, 2**60)
             write(change)

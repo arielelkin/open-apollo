@@ -105,6 +105,12 @@ pub fn input_at(model: &dyn MixerModel, x: f32, y: f32) -> Option<usize> {
     card_at(mixer.panel_surface(), x, y)
 }
 
+/// Bind 48V to the hit that was visible before a pending frame rebuild.
+pub fn phantom_at(hits: &[rack::Hit], x: f32, y: f32) -> Option<&rack::ControlId> {
+    let hit = hits.iter().rev().find(|h| h.rect.contains(x, y))?;
+    matches!(PanelControl::from_id(&hit.id), Some(PanelControl::Phantom(_))).then_some(&hit.id)
+}
+
 fn card_at(panel: &PanelSurface, x: f32, y: f32) -> Option<usize> {
     input_cards(panel, true).find_map(|(strip, rect)| rect.contains(x, y).then_some(strip.index))
 }
@@ -185,7 +191,7 @@ fn switch(ui: &mut Ui, r: Rect, name: &str, state: Option<bool>, on: Rgba, Butto
 
 #[derive(Clone, Copy)]
 enum Hint {
-    Phantom,
+    Phantom(usize),
     Blocked(PanelControl),
 }
 
@@ -256,8 +262,9 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     let phase = if compact { Rect { x: x + 130., w: 48., ..row(1) } } else { Rect { x: x + 98., w: 80., ..row(2) } };
     // Stored phantom state remains visible when the source is LINE or HI-Z.
     if let Some(p) = strip.preamp.as_ref().filter(|p| mixer.panel_reports(&p.phantom())) {
-        disabled.push((phantom, Hint::Phantom));
-        switch(ui, phantom, "48V", flag(&p.phantom()), AMBER, Button::default());
+        let button = Button::new(mixer, PanelControl::Phantom(index));
+        if button.id.is_none() { disabled.push((phantom, Hint::Phantom(index))); }
+        switch(ui, phantom, "48V", flag(&p.phantom()), AMBER, button);
     }
     let cell = |i| Rect { x: x + 98.0 * i as f32, w: if i == 0 { 92.0 } else { 80.0 }, ..row(if compact { 2 } else { 3 }) };
     if mixer.panel_reports(&strip.stereo()) {
@@ -338,11 +345,16 @@ pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     let width = window.width;
     ui.fill(Rect::new(0.0, 0.0, width, window.height), BASE);
     let control = mixer.panel_monitor_status();
+    let warning = (mixer.panel_phantom_warning() || session.is_some_and(|s| s.phantom_warning()))
+        .then_some("48V may be on. Check the Apollo front panel before changing XLR cables.");
     if !live(mixer) {
         meters.reset();
         let center = window.height * 0.5;
         let state = session.map(|s| desktop::status(s, false))
             .or(control).unwrap_or("No Apollo connected");
+        if let Some(message) = warning {
+            label(ui, Rect::new(28., center - 116., width - 56., 24.), message, 16., AMBER, Align::Center);
+        }
         mark(ui, width * 0.5 - 27.0, center - 44.0, 2.0, GREEN);
         label(ui, Rect::new(28.0, center + 14.0, width - 56.0, 45.0), state, 23.0, TEXT, Align::Center);
         if let Some(s) = session {
@@ -381,11 +393,13 @@ pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     }
     strips(ui, bars, mixer, panel, meters, keyboard);
     if let Some(s) = session {
-        if let Some((when, hint)) = keyboard.hint
+        if let Some(message) = warning {
+            label(ui, Rect::new(28., 484., width - 56., 24.), message, 14., AMBER, Align::Left);
+        } else if let Some((when, hint)) = keyboard.hint
             && when.elapsed().as_secs() < 6 && s.phase() == "ready"
         {
             let (message, color) = match hint {
-                Hint::Phantom => (Some("Stored MIC 48V setting · Read only in Console. Voltage is not measured.".into()), TEXT),
+                Hint::Phantom(index) => (mixer.panel_preamp_hint(PanelControl::Phantom(index)), TEXT),
                 Hint::Blocked(kind) => (mixer.panel_preamp_hint(kind), AMBER),
             };
             if let Some(message) = message {
@@ -393,7 +407,7 @@ pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
             }
         }
         desktop::confirmation(ui, s, width);
-    } else if let Some(status) = control {
+    } else if let Some(status) = warning.or(control) {
         label(ui, Rect::new(28.0, 508.0, 548.0, 32.0), status, 15.0, TEXT, Align::Left);
         if let Some((id, action)) = mixer.panel_monitor_action() {
             let r = Rect::new(604.0, 501.0, 328.0, 46.0);
@@ -446,7 +460,7 @@ mod tests {
         let phantom = caption("48V  —");
         let (x, y) = phantom.center();
         assert!(keyboard.click_input(strip.index, x, y));
-        assert!(matches!(keyboard.hint, Some((_, Hint::Phantom))));
+        assert!(matches!(keyboard.hint, Some((_, Hint::Phantom(0)))));
         let (link, phase) = (caption("Stereo link"), caption("Ø Inv"));
         let (cut, pad) = (caption("Low cut"), caption("Mic pad"));
         assert!(source.max_y() < phantom.y && phantom.max_y() < link.y);

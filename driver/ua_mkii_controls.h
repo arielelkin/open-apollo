@@ -13,10 +13,19 @@ enum ua_mkii_control {
 	UA_MKII_PHASE1, UA_MKII_PHASE2,
 	UA_MKII_MICLINE1 = 16, UA_MKII_MICLINE2,
 	UA_MKII_MICPAD1, UA_MKII_MICPAD2, UA_MKII_LINK,
+	UA_MKII_PHANTOM1 = 21, UA_MKII_PHANTOM2,
 };
+
+static bool ua_mkii_phantom_command(unsigned int id)
+{
+	return id == UA_MKII_PHANTOM1 || id == UA_MKII_PHANTOM2;
+}
 
 static unsigned int ua_mkii_input_channel(unsigned int id)
 {
+	/* LINK occupies a single ID, reversing the earlier pair parity. */
+	if (ua_mkii_phantom_command(id))
+		return id - UA_MKII_PHANTOM1;
 	return (id - UA_MKII_GAIN1) % 2;
 }
 
@@ -58,7 +67,10 @@ static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value
 	 */
 	if (rb[3] & (BIT(12) | BIT(13)))
 		return -ESTALE;
-	if (ua_mkii_desktop() && id == UA_MKII_LINK) {
+	if (ua_mkii_phantom_command(id)) {
+		if (!ua_mkii_phantom_ready(ua, ch))
+			return -ESTALE;
+	} else if (ua_mkii_desktop() && id == UA_MKII_LINK) {
 		if (!mkii_preamp_edits || !ua_mkii_link_editable(ua))
 			return -EPERM;
 	} else if (ua_mkii_desktop() && !ua_mkii_desktop_relay(id)) {
@@ -122,6 +134,10 @@ static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value
 		break;
 	case UA_MKII_LINK:
 		param = UA_PREAMP_PARAM_LINK;
+		break;
+	case UA_MKII_PHANTOM1:
+	case UA_MKII_PHANTOM2:
+		param = UA_PREAMP_PARAM_48V;
 		break;
 	default:
 		return -EINVAL;
@@ -255,13 +271,13 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 	enum ua_mkii_panel_scope scope = UA_MKII_MONITOR;
 	unsigned int id, value;
 	u64 generation, expires;
-	bool source, locked;
+	bool source, phantom, locked;
 	int ret, binding = 0;
 
 	if (!mkii_controls || mkii_controls > 3 || mkii_monitor_test || ua_mkii_panel_test ||
 	    !ua->mkii_test || !ua_mkii_duplex || mkii_capture_once || atomic_read(&ua->shutdown))
 		return -EPERM;
-	if (request[0] < UA_MKII_LEVEL || request[0] > UA_MKII_LINK ||
+	if (request[0] < UA_MKII_LEVEL || request[0] > UA_MKII_PHANTOM2 ||
 	    (request[0] > UA_MKII_GAIN2 && request[0] < UA_MKII_HPF1) ||
 	    request[1] < 0 || request[1] > (ua_mkii_desktop() ? 192 : 148) ||
 	    request[2] <= 0 || request[3] <= 0)
@@ -278,7 +294,10 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 		return ua_mkii_direct_change(ua, id - UA_MKII_DIRECT1, value, expires, generation);
 	}
 	source = id == UA_MKII_MICLINE1 || id == UA_MKII_MICLINE2;
-	locked = ua_mkii_relay_profile() && ua_mkii_desktop_relay(id) &&
+	phantom = ua_mkii_phantom_command(id);
+	if (phantom && (!ua_mkii_phantom_profile() || !ua->host || !ua->host->mkii_live_inputs))
+		return -EPERM;
+	locked = ua_mkii_relay_profile() && (ua_mkii_desktop_relay(id) || phantom) &&
 		 ua->host && ua->host->mkii_live_inputs;
 	if (locked && !ua_mkii_lock_before_write(ua, expires, true))
 		return -ESTALE;
@@ -315,6 +334,8 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 		scope = UA_MKII_BENCH_INPUT;
 	if (scope == UA_MKII_LINE ? !ua_mkii_line_ready(ua) : !ua_mkii_panel_allowed(ua, scope))
 		goto out;
+	if (phantom && !ua_mkii_insert_ready(ua, true, true))
+		goto out;
 	if (source && ua_mkii_input_busy(ua->host, ua_mkii_input_channel(id), false)) {
 		unsigned int ch = ua_mkii_input_channel(id);
 
@@ -336,7 +357,11 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 	}
 	s->busy = true;
 	s->hp_busy = scope == UA_MKII_HEADPHONES;
-	s->source_busy = ua_mkii_desktop() && scope == UA_MKII_BENCH_INPUT;
+	s->source_busy = phantom || (ua_mkii_desktop() && scope == UA_MKII_BENCH_INPUT);
+	/* Hold both routes against structural edits, but only the addressed
+	 * MIC can change state. OFF must also verify from an ON baseline. */
+	if (phantom)
+		s->edit_input = BIT(ua_mkii_input_channel(id));
 	if (locked) {
 		/* No input command was in flight at admission. source_busy
 		 * now keeps the physical route stable under ua->lock. Leave

@@ -31,7 +31,8 @@ CODE = ("__init__.py", "profile.py", "validation.py", "trusted.py", "worker.py")
 SYSTEMCTL = "/usr/bin/systemctl"
 PRECISION_DAW_MARKER = "desktop-precision-daw-v2"
 LOAD_STATUS_MARKER = "desktop-load-status-v2"
-AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays", "desktop-1176", "desktop-live",
+AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays", "manual-phantom",
+                  "desktop-1176", "desktop-live",
                   "desktop-live-2", "desktop-live-4", "desktop-live-direct", "desktop-live-inputs",
                   "desktop-live-controls", "desktop-live-chains", "desktop-live-neve", "desktop-precision",
                   "desktop-neve-meters", PRECISION_DAW_MARKER, LOAD_STATUS_MARKER,
@@ -129,8 +130,9 @@ def precision_daw_eligible(markers):
 
 
 def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
-            allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None, classics=(),
-            live_inserts=False, live_lanes=1, live_direct=False, live_inputs=None, precision=False, neve_meter_specs=None):
+            allow_preamp_edits=False, allow_preamp_relays=False, allow_manual_phantom=False,
+            legacy1176=None, classics=(), live_inserts=False, live_lanes=1, live_direct=False,
+            live_inputs=None, precision=False, neve_meter_specs=None):
     """Only these files can be installed. The admin trusts the checkout and its build."""
     selected = any(folder.name in PRECISION for folder in classics)
     need(selected is precision, "Precision profiles require --precision and a matching --classic")
@@ -153,6 +155,10 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
         files[ROOT / "preamp-edits"] = (pin, 0o600)
     if allow_preamp_relays:
         files[ROOT / "preamp-relays"] = (pin, 0o600)
+    if allow_manual_phantom:
+        need(allow_preamp_relays and live_inputs is not None,
+             "manual phantom requires --allow-preamp-relays and --live-inputs")
+        files[ROOT / "manual-phantom"] = (pin, 0o600)
     need(live_lanes in (1, 2, 4) and (live_lanes == 1 or live_inserts),
          "multiple lanes require --live-inserts")
     if live_lanes > 1:
@@ -283,13 +289,14 @@ def discard(created):
 
 
 def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_gain=False,
-               allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None, classics=(),
-               live_inserts=False, live_lanes=1, live_direct=False, live_inputs=None, precision=False, neve_meter_specs=None):
+               allow_preamp_edits=False, allow_preamp_relays=False, allow_manual_phantom=False,
+               legacy1176=None, classics=(), live_inserts=False, live_lanes=1, live_direct=False,
+               live_inputs=None, precision=False, neve_meter_specs=None):
     """Build the same tree for offline staging and installation. Never overwrite."""
     files = payload(uid, firmware, allow_idle_clock=allow_idle_clock,
                     allow_mic_gain=allow_mic_gain, allow_preamp_edits=allow_preamp_edits,
-                    allow_preamp_relays=allow_preamp_relays, legacy1176=legacy1176,
-                    classics=classics, live_inserts=live_inserts, live_lanes=live_lanes,
+                    allow_preamp_relays=allow_preamp_relays, allow_manual_phantom=allow_manual_phantom,
+                    legacy1176=legacy1176, classics=classics, live_inserts=live_inserts, live_lanes=live_lanes,
                     live_direct=live_direct, live_inputs=live_inputs, precision=precision, neve_meter_specs=neve_meter_specs)
 
     def at(path):
@@ -335,6 +342,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
                 check_module(dest, allow_mic_gain=allow_mic_gain,
                              allow_preamp_edits=allow_preamp_edits,
                              allow_preamp_relays=allow_preamp_relays, insert=legacy1176 is not None,
+                             allow_manual_phantom=allow_manual_phantom,
                              classics=bool(classics), live_inserts=live_inserts,
                              live_lanes=live_lanes, live_direct=live_direct,
                              paired=paired, live_inputs=live_inputs is not None,
@@ -356,8 +364,9 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
 
 
 def install(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
-            allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None, classics=(),
-            live_inserts=False, live_lanes=1, live_direct=False, live_inputs=None, precision=False, neve_meter_specs=None):
+            allow_preamp_edits=False, allow_preamp_relays=False, allow_manual_phantom=False,
+            legacy1176=None, classics=(), live_inserts=False, live_lanes=1, live_direct=False,
+            live_inputs=None, precision=False, neve_meter_specs=None):
     check_tools()
     check_conflicts()
     trusted(FW.parent.resolve(strict=True), directory=True)
@@ -370,8 +379,8 @@ def install(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
     pwd.getpwuid(uid)
     created = write_tree(uid, firmware, allow_idle_clock=allow_idle_clock,
                          allow_mic_gain=allow_mic_gain, allow_preamp_edits=allow_preamp_edits,
-                         allow_preamp_relays=allow_preamp_relays, legacy1176=legacy1176,
-                         classics=classics, live_inserts=live_inserts, live_lanes=live_lanes,
+                         allow_preamp_relays=allow_preamp_relays, allow_manual_phantom=allow_manual_phantom,
+                         legacy1176=legacy1176, classics=classics, live_inserts=live_inserts, live_lanes=live_lanes,
                          live_direct=live_direct, live_inputs=live_inputs, precision=precision, neve_meter_specs=neve_meter_specs)
     try:
         run(SYSTEMCTL, "daemon-reload")
@@ -415,6 +424,8 @@ def installed_files(uid):
     if physical:
         need("desktop-live-chains" in expected[ROOT] and
              all((ROOT / ("classic-" + k)).is_dir() for k in physical), "missing physical title installation")
+    if "manual-phantom" in expected[ROOT]:
+        need("desktop-live-inputs" in expected[ROOT], "manual phantom without live inputs")
     if "desktop-live-inputs" in expected[ROOT]:
         need({"desktop-live-4", "desktop-live-direct", "preamp-relays"} <= expected[ROOT],
              "missing live input installation")
@@ -528,6 +539,8 @@ def main():
                         help="allow MIC gain, low cut and polarity edits and matched rear LINE linking")
     preamp.add_argument("--allow-preamp-relays", action="store_true",
                         help="allow preamp edits and guarded MIC/LINE source and MIC PAD switches")
+    parser.add_argument("--allow-manual-phantom", action="store_true",
+                        help="allow manual 48 V changes with --allow-preamp-relays and --live-inputs")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--stage", type=Path, help="build a private tree in a new directory without root")
     action.add_argument("--remove", action="store_true", help="remove this installation while idle")
@@ -535,6 +548,7 @@ def main():
     need(0 < args.uid < 2**32 - 1, "expected a non-root desktop UID")
     options = dict(allow_idle_clock=args.allow_idle_clock, allow_mic_gain=args.allow_mic_gain,
                    allow_preamp_edits=args.allow_preamp_edits, allow_preamp_relays=args.allow_preamp_relays,
+                   allow_manual_phantom=args.allow_manual_phantom,
                    legacy1176=args.legacy1176, classics=args.classics, live_inserts=args.live_inserts,
                    live_direct=args.live_direct, live_inputs=args.live_inputs, precision=args.precision,
                    neve_meter_specs=args.neve_meter_specs)

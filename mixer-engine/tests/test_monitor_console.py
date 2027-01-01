@@ -436,7 +436,7 @@ async def desktop(record, *, interrupted=False):
 
 async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                           source_switch=False, mic_controls=False, mic_gain=False, preamp_edits=False,
-                          preamp_focus=None, input_fx=False):
+                          preamp_focus=None, input_fx=False, manual_phantom=False):
     """Use the same panel and local socket as a session owner, without hardware."""
     async with running(runtime=True, bench=bench, bench_inputs=bench, managed=managed,
                        desktop3=desktop3, source_switch=source_switch,
@@ -444,14 +444,42 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                        preamp_edits=preamp_edits) as (session, source, port):
         folder = session.path.parent
         script = folder / "controls.drive"
-        lines = ["await text Input monitoring", "notext Hardware knob", "notext OFF", "notext MON >", "text MON UNMUTE",
+        lines = ["await text Monitor MUTE" if manual_phantom else "await text Input monitoring",
+                 "notext Hardware knob", "notext OFF", "notext MON >", "text MON UNMUTE",
                  "text Stereo link", "text 48V", "notext Mic 48", "notext Lower only",
                  "text Speakers / ALT Main"]
         if desktop:
-            lines += ["notext Mixer ready", "notext Disconnect",
-                      "hits desktop- 4" if input_fx else "hits desktop- 0"]
+            lines += ["notext Mixer ready", "notext Disconnect"]
+            if manual_phantom:
+                # Empty chains have a mode switch plus two menu targets per strip.
+                lines += ["hits desktop- 2", "hits input-menu- 4"]
+            else:
+                lines += ["hits desktop- 4" if input_fx else "hits desktop- 0"]
         relays = source_switch and mic_controls and preamp_edits
-        if relays:
+        if manual_phantom:
+            # Use the compact chain layout and the actual local owner. The
+            # panel is synthetic, no audio device or power supply is opened.
+            source.input_fx = source.input_fx_source = ("none", "none")
+            source.applied = dict(source.current, relay_parked_pair=True, phantom_manual=True,
+                                  preamp_0_micline=False, preamp_1_micline=False,
+                                  front_panel_focus="unset", front_panel_input=1)
+            session.observer.refresh_panel()
+            write, writes = session.write, []
+
+            def record(change):
+                writes.append((change.operation, change.target))
+                write(change)
+
+            session.write = record
+            lines += [
+                "await controls ready", "await fill @63,276 54,65,77",
+                "click @63,276 double", "await controls ready", "await fill @63,276 255,202,109",
+                "fill @283,276 54,65,77", "echo powered", "await fill @63,276 54,65,77",
+                "click @283,276", "await controls ready", "await fill @283,276 255,202,109",
+                "click @283,276", "await controls ready", "await fill @283,276 54,65,77",
+                "notext 48V may be on",
+            ]
+        elif relays:
             line = dict(source.current, hp1_level_raw=0, hp1_level_tapered=0.,
                         preamp_0_gain=47, preamp_1_gain=47,
                         preamp_1_lowcut=False, preamp_1_phase=False)
@@ -892,8 +920,16 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                                  input_fx=[dict(active=mode, mode="rec" if mode else "mon",
                                                 bypassed=False, choices=INPUT_CHOICES, reason=None)
                                            for mode in ("1176-rec", None)])
+                    if manual_phantom:
+                        for item in ready["input_fx"]:
+                            item.update(active=None, mode="mon", limit=4, slots=[])
                 gui.stdin.write((json.dumps(ready) + "\n").encode())
                 await gui.stdin.drain()
+                if manual_phantom:
+                    await asyncio.wait_for(gui.stdout.readuntil(b"powered\n"), 10)
+                    assert writes == [("phantom1", 1)]
+                    result = await cli(session, port, "--socket", session.path, "1", "48v", "off", verb="input")
+                    assert result[0] == 0, result
                 if mic_gain:
                     await asyncio.wait_for(gui.stdout.readuntil(b"moved\n"), 10)
                     moved.set()
@@ -903,7 +939,7 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                     assert source.current["hp1_level_raw"] == 92
                     source.applied = dict(source.current, hp1_level_raw=68, hp1_level_tapered=monitor_hw_to_tapered(68))
                     session.observer.refresh_panel()
-                if relays and preamp_focus is None:
+                if relays and not manual_phantom and preamp_focus is None:
                     await asyncio.wait_for(gui.stdout.readuntil(b"parked\n"), 10)
                     assert not writes
                     source.applied = line.copy()
@@ -967,7 +1003,10 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                     source.line_ceiling = (38, 10)
                     source.applied = dict(source.current, preamp_1_gain=10)
             assert await asyncio.wait_for(gui.wait(), 30) == 0
-            if relays:
+            if manual_phantom:
+                assert writes == [("phantom1", 1), ("phantom1", 0), ("phantom2", 1), ("phantom2", 0)]
+                assert not session.invalid and not any(source.current[f"preamp_{i}_48v"] for i in range(2))
+            elif relays:
                 assert source.current == line and not session.invalid
                 assert writes == [(op + n, value) for n in ("1", "2") for op, value in (
                     ("micline", 0), ("micgain", 48), ("micgain", 47),
@@ -1035,6 +1074,11 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
 @unittest.skipUnless(sys.platform.startswith("linux") and CONSOLE and os.getuid() != 0,
                      "set OA_TEST_UACONSOLE to the built Linux Console as a desktop user")
 class MonitorConsole(unittest.TestCase):
+    def test_desktop_manual_phantom_with_cli_and_empty_chains(self):
+        asyncio.run(runtime_console(desktop=True, bench=False, managed=True, desktop3=True,
+                                    source_switch=True, mic_controls=True, preamp_edits=True,
+                                    manual_phantom=True, input_fx=True))
+
     def test_desktop_guarded_relays_follow_live_mic_gain(self):
         for selected in (None, 0, 1, "headphone"):
             with self.subTest(preamp_focus=selected):
