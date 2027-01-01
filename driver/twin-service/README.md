@@ -132,9 +132,14 @@ The single private `preamp-relays` file pins the module digest. The worker
 verifies it before loading with `mkii_controls=3`, `mkii_preamp_edits=Y`,
 `mkii_source_switch=Y`, `mkii_mic_controls=Y` and `mkii_mic_gain=N`.
 
-The four MIC/LINE and PAD writes require a native 48 kHz start. After an idle
-clock conversion they remain unavailable for that session. Gain, low cut,
-polarity and LINK remain available under the preamp edit conditions above.
+The four MIC/LINE and PAD writes require a native 48 kHz start. The
+[live plug-in owner](twin_service/worker.py) requires this even with
+empty insert slots. Only a session without an insert owner can use the
+optional idle clock conversion. After conversion the stream runs at 48 kHz
+but the [driver](../ua_mkii_controls.h) withholds MIC/LINE and PAD for
+the entire session. Changing HP level or selecting PREAMP cannot enable
+them. Gain, low cut, polarity and LINK remain available under the
+preamp edit conditions above.
 
 At startup the live insert profile still requires both outputs at minimum
 and MON muted. During use the `relay_mode parked_pair` profile accepts
@@ -144,6 +149,12 @@ input chain can stay in place. Mute MON at minimum, switch off both direct
 sends and stored 48 V supplies, unplug Hi-Z and clear LINK, DIM, MONO,
 ALT and talkback. Both gains must be 10–47 dB. Let the change settle
 before the next edit. LINK still requires matching LINE strips without FX.
+
+The 48V indicator reports the stored MIC setting, including when LINE
+is selected. It cannot confirm voltage at the jack. Software 48V control
+is unavailable on this profile. The [cold-start phantom resync](../ua_strips.c)
+excludes the Twin MkII. The [sequence used on other models](../ua_core.c)
+can toggle a stored setting off and on and has no verified Twin equivalent.
 
 Earlier drivers require HP at minimum, an unoccupied input, a LINE peer
 and MON selection unless `relay_focus monitor input1 input2` also permits
