@@ -135,7 +135,7 @@ def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_
     if allow_preamp_relays:
         need(info("mkii_relay_profile") == "1", "unsupported mkii_relay_profile")
     if insert:
-        need(allow_preamp_relays and INSERT.keys() <= names and info("mkii_desktop_insert") == "1",
+        need(allow_preamp_relays and INSERT.keys() <= names and info("mkii_desktop_insert") == "2",
              "unsupported desktop insert driver")
     if live_inserts:
         need(insert and "mkii_live_insert" in names and info("mkii_live_insert") == "1",

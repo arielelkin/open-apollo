@@ -258,7 +258,7 @@ class Session(Offline):
             "parm": "\n".join(sorted(self.module_params)),
             "depends": ",".join(self.dependencies),
             "mkii_relay_profile": self.relay_profile,
-            "mkii_desktop_insert": "1", "mkii_live_insert": "1", "mkii_live_lanes": "2",
+            "mkii_desktop_insert": "2", "mkii_live_insert": "1", "mkii_live_lanes": "2",
             "mkii_live_four": "1", "mkii_live_direct": "1",
             **getattr(self, "pair_markers", {}),
             "mkii_grid": "1", "mkii_ampeg": getattr(self, "ampeg_marker", ""),
@@ -940,13 +940,13 @@ class Session(Offline):
                 with self.assertRaisesRegex(RuntimeError, "no receipt"):
                     device.request("remove")
             device.check.assert_called_once_with(stopped=True, shutdown=True)
-            device.journal.assert_called_once_with(True, True)
+            device.journal.assert_called_once_with(True, True, retiring=False)
             self.assertEqual(worker.RULE.exists(), not clean)
             self.assertEqual(worker.HOLD.exists(), not clean)
 
     def test_gate_payloads_and_no_stop_after_failure(self):
         self.device.dev = self.dev
-        self.device.check = Mock(return_value=validation.NATIVE)
+        self.device.check = Mock(return_value=(validation.NATIVE, None))
         self.device.phase = "load"
         self.device.request("start")
         payload = (self.dev / "mkii_strips_start").read_bytes()
@@ -1161,7 +1161,7 @@ class Removal(Offline):
                 d.journal(stopped, finished)
             sleep.assert_called_once()
             check.assert_called_once_with(log, d.dev.name, stopped, finished, upstream=d.upstream,
-                                          preflight=False, primed=False, insert=None)
+                                          preflight=False, primed=False, insert=None, retiring=False)
 
     def test_detach_on_replug_never_touches_registers_or_gates(self):
         dev = endpoint(self.device.dev)

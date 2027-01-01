@@ -125,7 +125,8 @@ MODULE_INFO(mkii_relay_profile, "1");
 
 static bool mkii_desktop_insert;
 module_param(mkii_desktop_insert, bool, 0444);
-MODULE_INFO(mkii_desktop_insert, "1");
+/* v2 logs the end of normal removal, after the DSP rings are drained. */
+MODULE_INFO(mkii_desktop_insert, "2");
 MODULE_PARM_DESC(mkii_desktop_insert,
 		 "Twin MkII DUO: authorized Virtual inserts alongside two dry inputs and desktop MON/HP at native 48 kHz, direct sends separately gated (default off)");
 
@@ -6216,6 +6217,9 @@ static void ua_remove(struct pci_dev *pdev)
 	 */
 	cdev_device_del(&ua->cdev, &ua->chardev);
 	ida_free(&ua_ida, ua->dev_id);
+	/* Order the Twin service's journal read after any DSP drain warnings. */
+	if (ua->mkii_test && !dead)
+		dev_info(&pdev->dev, "Twin MkII removal complete\n");
 	put_device(&ua->chardev);
 }
 

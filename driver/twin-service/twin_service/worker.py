@@ -483,9 +483,11 @@ class Device:
                 return log
             time.sleep(0.05)
 
-    def journal(self, stopped=False, finished=False, *, preflight=False, priming=False):
+    def journal(self, stopped=False, finished=False, *, preflight=False, priming=False, retiring=False):
         counts = self.insert.counts() if self.insert else None
         marker = "ua_remove:" if finished else validation.receipt(counts) if stopped else "registered as "
+        if finished and retiring:
+            marker = validation.REMOVED
         if counts and not (stopped or finished):
             marker = counts.marker()
         if priming:
@@ -493,23 +495,38 @@ class Device:
         log = self.messages(marker, time.monotonic() + 2)
         clock = validation.log_check(
             log, self.dev.name, stopped, finished, upstream=self.upstream,
-            preflight=preflight or (finished and self.clock == validation.COLD),
-            primed=priming or bool(self.clock.status), insert=counts,
+            preflight=preflight or retiring or (finished and self.clock == validation.COLD),
+            primed=priming or bool(self.clock.status), insert=counts, retiring=retiring,
         )
         if not (preflight or priming):
             need(clock == self.clock, "clock history changed")
         return clock
 
-    def check(self, live=False, stopped=False, *, shutdown=False, preflight=False, priming=False):
+    def check(self, live=False, stopped=False, *, shutdown=False, preflight=False, priming=False,
+              retiring_after=None):
+        """Return the clock and the panel generation that refused a native insert start, if any."""
+        retiring = retiring_after is not None
         if preflight or priming:
             need(not (live or stopped or shutdown), "invalid clock phase")
         self.bound()
         self.idle()
-        clock = self.journal(stopped, preflight=preflight, priming=priming)
+        clock = self.journal(stopped, preflight=preflight, priming=priming, retiring=retiring)
         parked = (clock != validation.NATIVE and not (live or stopped)
                   or self.insert is not None and not shutdown)
         self.private()
         mixer = (self.proc / "mixer_state").read_text()
+        if retiring:
+            # Allow one driver freshness interval for a newer cached page.
+            # Reading the same page twice cannot authorize an unload.
+            deadline = time.monotonic() + 0.2
+            while True:
+                current = validation.panel_generation(mixer)
+                need(current >= retiring_after and not self.terminating and time.monotonic() < deadline,
+                     "stale panel during idle retirement")
+                if current > retiring_after:
+                    break
+                time.sleep(0.01)
+                mixer = (self.proc / "mixer_state").read_text()
         started = validation.idle_periods((self.proc / "period_irq").read_text(), pristine=parked)
         need(shutdown or not started, "unexpected earlier transport")
         validation.control_count(mixer, started=started)
@@ -519,18 +536,29 @@ class Device:
             need(live != stopped, "invalid shutdown phase")
         else:
             self.active_seat()
-        validation.idle_panel(mixer, live, parked=parked)
+        # A valid panel may disallow a native insert start. Finish every
+        # health check before distinguishing that from a broken readback.
+        native_insert = preflight and clock == validation.NATIVE and self.insert is not None
+        ready, generation = validation.idle_panel(mixer, live, parked=parked and not native_insert,
+                                                  insert=native_insert)
+        refused = native_insert and not ready
+        if refused or retiring:
+            need(self.insert.fd is None and not self.granted and not self.insert.failed
+                 and not self.insert.listening, "insert already in use")
+            effects = [line for line in mixer.splitlines() if line.startswith("input_fx")]
+            need(effects == (["input_fx 1 none", "input_fx 2 none"]
+                             if self.params.get("mkii_live_inputs") == "Y" else []),
+                 "unexpected input effects")
         validation.state(
             *((self.proc / name).read_text() for name in ("clock", "dsp_state", "plugin_host")),
-            live,
-            stopped,
+            live, stopped, pristine=refused or retiring,
             expected=clock, insert=self.insert.counts() if self.insert else None,
         )
         self.lease()
         self.endpoint()
         self.profile()
         self.idle()
-        return clock
+        return clock, generation if refused else None
 
     def profile(self):
         need(identity(MOD) == self.module_id, "driver replaced")
@@ -538,22 +566,29 @@ class Device:
             need((MOD / "parameters" / key).read_text().strip() == str(value), "driver profile")
 
     def prepare_clock(self):
-        self.clock = self.check(preflight=True)
+        self.clock, refused_at = self.check(preflight=True)
+        if refused_at is not None:
+            # There has been no gate write. Never retry a start, even if
+            # the user parks the panel during the second observation.
+            self.check(preflight=True, retiring_after=refused_at)
+            need(self.phase == "starting" and not self.terminating, "insert start interrupted")
+            self.unload(stopped=False, retiring=True)
+            raise RuntimeError(f"insert start refused, idle driver removed. {validation.PARK_PANEL}. "
+                               "Turn off ALT. Power-cycle the Twin before reconnecting.")
         if self.clock == validation.NATIVE:
             return
         need(self.clock == validation.COLD and self.params["mkii_controls"] == 3,
              "unsupported cold clock")
         allow_clock = self.insert is None and authorized(ROOT / "idle-clock", "clock")
-        need(self.check(preflight=True) == self.clock, "unstable cold clock")
+        need(self.check(preflight=True) == (self.clock, None), "unstable cold clock")
         if not allow_clock:
-            # Only this exact never-started case can retire without a stop receipt.
             self.unload(stopped=False)
             raise RuntimeError("cold 44100 Hz clock, change disabled, idle driver removed")
         fd = os.open(self.dev / "mkii_clock_48k", os.O_WRONLY | os.O_NOFOLLOW)
         with os.fdopen(fd, "wb", buffering=0) as out:
             need(not self.terminating, "worker terminating")
             need(out.write(b"48000") == 5, "short clock write")
-        self.clock = self.check(priming=True)
+        self.clock, _ = self.check(priming=True)
         need(self.clock.rate == RATE and self.clock.status, "unverified clock change")
 
     def retire_insert(self):
@@ -590,11 +625,11 @@ class Device:
         self.check(stopped=True, shutdown=True)
         self.unload(stopped=True)
 
-    def unload(self, *, stopped):
+    def unload(self, *, stopped, retiring=False):
         run("/usr/sbin/rmmod", "ua_apollo")
         self.endpoint()
         unbound(self.dev)
-        self.journal(stopped, True)
+        self.journal(stopped, True, retiring=retiring)
         self.lease()
         self.release_rule()
         need(identity(HOLD) == self.hold_id, "lease changed")

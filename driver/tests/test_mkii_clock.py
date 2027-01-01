@@ -36,10 +36,12 @@ def test_clock_lifetime():
     assert 'static DEVICE_ATTR_WO(mkii_clock_48k);' in core
     probe = csrc.extract(core, 'static int ua_probe(')
     assert 'MODULE_INFO(mkii_relay_profile, "1");' in core
-    assert 'MODULE_INFO(mkii_desktop_insert, "1");' in core
+    assert 'MODULE_INFO(mkii_desktop_insert, "2");' in core
     assert 'module_param(mkii_desktop_insert, bool, 0444);' in core
     assert 'ua_mkii_clock_profile()' in probe.split('dev_attr_mkii_clock_48k')[0]
     remove = csrc.extract(core, 'static void ua_remove(')
     assert 'ua_mkii_clock_profile()' in remove.split('dev_attr_mkii_clock_48k')[0]
     assert remove.index('dev_attr_mkii_clock_48k') < remove.index('dev_attr_mkii_strips_start')
+    receipt = remove.index('Twin MkII removal complete')
+    assert remove.index('ua_dsp_rings_fini(') < receipt < remove.index('put_device(&ua->chardev)')
     assert core.count('ua_audio_mkii_clock_48k(') == 1

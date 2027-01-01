@@ -14,6 +14,10 @@ GEOM = (
 BOOT = "Twin MkII boot words before ring setup: 0x00001c03 0x00000003"
 RECEIPT = "DSP 1 teardown consumed: 2 stops, 5 releases since probe"
 VERIFIED = "MkII idle clock verified at 48000 Hz"
+QUIESCING = "quiescing device (full_shutdown=0)"
+REMOVED = "Twin MkII removal complete"
+PARK_PANEL = ("Mute the monitor at zero, set headphones to zero and turn off DIM, MONO, "
+              "talkback and both phantom supplies")
 
 
 class Clock(NamedTuple):
@@ -508,7 +512,7 @@ def desktop_layout(text, *, insert=False, lanes=1):
     require("^playback: 10 ALSA channels, DMA frame 46 slots, S/PDIF mode$", text)
 
 
-def healthy_transport(clock, dsp, *, expected=NATIVE):
+def healthy_transport(clock, dsp, *, expected=NATIVE, pristine=False):
     def field(name, pattern, skip=()):
         rows = [s for s in clock.splitlines() if s.startswith(name) and not s.startswith(skip)]
         need(len(rows) == 1 and re.fullmatch(pattern, rows[0][len(name):]),
@@ -522,7 +526,7 @@ def healthy_transport(clock, dsp, *, expected=NATIVE):
     field("clock locked", rf"\s+yes \({expected.changes} changes\)")
     field("rate acks", rf" to the DSPs \(rate_ack_real=1\): {1 + bool(expected.status)}, "
           rf"last {expected.rate} Hz")
-    if expected != NATIVE:
+    if expected != NATIVE or pristine:
         field("rate mask", r" 0xC08C\[7:0\]\s+0x7e")
         field("source mask", r" 0xC08C\s+0x1421")
         field("adopt_fw_rate", "=0")
@@ -604,15 +608,22 @@ def clock_history(lines, preflight, primed):
 
 
 def log_check(log, bdf, stopped=False, finished=False, *, upstream=(), preflight=False, primed=False,
-              insert=None):
+              insert=None, retiring=False):
     verify_log(log, bdf, upstream)
     prefix = f"ua_apollo {bdf}: "
     lines = [line[len(prefix):].lstrip() for line in log.splitlines() if line.startswith(prefix)]
     log = "\n".join(lines)
     clock = clock_history(lines, preflight, primed)
-    if clock == COLD:
+    if retiring:
+        need(preflight and clock == NATIVE and insert is not None, "unstable insert preflight")
+        need(insert == Insert(lanes=insert.lanes), "earlier insert activity")
+        if finished:
+            need(lines[-4:] == ["ua_remove: surprise=0", "left unit group 0 (was master)",
+                                QUIESCING, REMOVED],
+                 "incomplete idle insert removal")
+    if clock == COLD or retiring:
         need(not stopped and not re.search(r"MkII PCM|input strips: (?!enabled for )", log),
-             "unexpected activity before clock setup")
+             "unexpected activity before startup")
     for word in (
         BOOT,
         "2 DSP(s) polled, 0 not ready",
@@ -669,7 +680,7 @@ def log_check(log, bdf, stopped=False, finished=False, *, upstream=(), preflight
         need(sum(text in line for line in lines) == int(stopped), "teardown evidence " + text)
     if finished:
         need(
-            (stopped or clock == COLD)
+            (stopped or clock == COLD or retiring)
             and "ua_remove: surprise=0" in lines
             and log.index(consumed if stopped else "registered as ") < log.index("ua_remove:"),
             "unclean remove",
@@ -679,12 +690,12 @@ def log_check(log, bdf, stopped=False, finished=False, *, upstream=(), preflight
     return clock
 
 
-def state(clock, dsp, host, live, stopped=False, *, expected=NATIVE, insert=None):
+def state(clock, dsp, host, live, stopped=False, *, expected=NATIVE, insert=None, pristine=False):
     need(not (live and stopped), "invalid state")
     need(expected != COLD or not (live or stopped), "strips require 48000 Hz")
-    positions = healthy_transport(clock, dsp, expected=expected)
-    if expected != NATIVE and not (live or stopped):
-        need(positions == ([3, 0, 2, 0] if expected == COLD else [4, 0, 3, 0]),
+    positions = healthy_transport(clock, dsp, expected=expected, pristine=pristine)
+    if (expected != NATIVE or pristine) and not (live or stopped):
+        need(positions == ([4, 0, 3, 0] if expected.status else [3, 0, 2, 0]),
              "unexpected idle ring positions")
         require(r"^bus_enable\s+mask 0x7f enabled, known 0x00$", dsp)
         require(r"^bus_coef_cache\s+0 of 448 cells, 0 replay\(s\)$", dsp)
@@ -867,21 +878,27 @@ def input_ready(text, index, *, loading):
     return all(s[2] == "0" for s in switches) and (index == 1 or inputs[0][3] == "0")
 
 
-def idle_panel(text, live, *, parked=False):
-    """Validate cached panel readings and idle sends, preserving physical settings."""
+def panel_generation(text):
+    (readback,) = panel_fields(text, "readback", r"generation ([1-9][0-9]*)")
+    return int(readback[1])
+
+
+def idle_panel(text, live, *, parked=False, insert=False):
+    """Validate cached readings and return the parking state and readback generation."""
 
     need("invalid mixer readback" not in text and "no mixer readback" not in text, "bad readback")
-    panel_fields(text, "readback", r"generation [1-9][0-9]*")
+    generation = panel_generation(text)
     panel_fields(text, "headphone_focus", "(?:monitor|headphone|unset)")
     panel_fields(text, "selected_input", "[01]")
-    panel_fields(text, "altmon_select", "[0-3]")
+    (alt,) = panel_fields(text, "altmon_select", "([0-3])")
     panel_fields(text, "direct", "monitor off" if live else "monitor unknown")
     (mon,) = panel_fields(text, r"monitor[ \t]+raw", r"([0-9]{1,3}) mute [01] dim [01] mono [01]")
     (hp,) = panel_fields(text, "headphone", r"raw ([0-9]{1,3}) talk [01]")
     need(max(int(mon[1]), int(hp[1])) <= 192, "invalid output level")
     panel_fields(text, "meter words", r"[0-9a-f]{8} [0-9a-f]{8}")
     _, inputs = preamp_fields(text)
-    if parked:
-        need("raw 0 mute 1 dim 0 mono 0" in mon[0] and "raw 0 talk 0" in hp[0]
-             and all("phantom 0" in source[0] for source in inputs),
-             "clock setup requires muted monitor at zero, headphones at zero and phantom off")
+    ready = ((not insert or alt[1] == "0")
+             and "raw 0 mute 1 dim 0 mono 0" in mon[0] and "raw 0 talk 0" in hp[0]
+             and all("phantom 0" in source[0] for source in inputs))
+    need(not parked or ready, PARK_PANEL)
+    return ready, generation

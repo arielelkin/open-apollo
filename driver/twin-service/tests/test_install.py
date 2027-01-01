@@ -100,7 +100,7 @@ class Install(Offline):
 
         self.use(patch.object(install, "insert_assets", return_value=assets(folders[0])))
         self.use(patch.object(install, "classic_assets", side_effect=assets))
-        self.info.update(mkii_relay_profile="1", mkii_desktop_insert="1")
+        self.info.update(mkii_relay_profile="1", mkii_desktop_insert="2")
         for name in (*profile.INSERT, "mkii_mic_gain", "mkii_preamp_edits"):
             self.info["parm"] += f"\n{name}:option"
         self.simulated_host()
@@ -249,7 +249,7 @@ class Install(Offline):
         for name in (*install.HOST, *install.CLASSIC_HOST, *install.CHAIN_HOST):
             (engine / name).touch()
         self.use(patch.object(install, "insert_assets", return_value={}))
-        self.info.update(mkii_relay_profile="1", mkii_desktop_insert="1", mkii_live_insert="1",
+        self.info.update(mkii_relay_profile="1", mkii_desktop_insert="2", mkii_live_insert="1",
                          mkii_live_four="1", mkii_bx20st="1", mkii_live_direct="1")
         for name in (*profile.INSERT, "mkii_mic_gain", "mkii_preamp_edits", "mkii_live_insert",
                      "mkii_classic", "mkii_live_lanes", "mkii_live_direct"):
@@ -677,7 +677,7 @@ class Install(Offline):
                     **{f"{i}.bill": sha256(bytes([i])).hexdigest() for i in range(modules)}}
 
         self.use(patch.object(install, "classic_assets", side_effect=assets))
-        self.info.update(mkii_relay_profile="1", mkii_desktop_insert="1", mkii_live_insert="1",
+        self.info.update(mkii_relay_profile="1", mkii_desktop_insert="2", mkii_live_insert="1",
                          mkii_live_four="1", mkii_bx20st="")
         for name in (*profile.INSERT, "mkii_mic_gain", "mkii_preamp_edits", "mkii_live_insert",
                      "mkii_classic", "mkii_live_lanes"):
@@ -746,6 +746,9 @@ class Install(Offline):
         with self.assertRaisesRegex(RuntimeError, "desktop insert driver"):
             install.write_tree(21, self.firmware, allow_preamp_relays=True, legacy1176=folder)
         self.info["mkii_desktop_insert"] = "1"
+        with self.assertRaisesRegex(RuntimeError, "desktop insert driver"):
+            install.write_tree(21, self.firmware, allow_preamp_relays=True, legacy1176=folder)
+        self.info["mkii_desktop_insert"] = "2"
         created = install.write_tree(21, self.firmware, allow_preamp_relays=True, legacy1176=folder)
         self.assertEqual(created.keys(), install.installed_files(21).keys())
         self.assertEqual({p.name for p in (self.root / "legacy1176").iterdir()}, set(assets))

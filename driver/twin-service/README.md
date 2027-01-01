@@ -217,8 +217,26 @@ using the insert. With both packages provisioned in the fixed-title configuratio
 An explicit **1176 for DAWs** choice persists across launches. Turn it
 off while disconnected for ordinary tracking with direct input monitoring.
 Even with `--allow-idle-clock` installed, the insert requires
-native 48 kHz. A failed clock, licensing or placement check cannot fall
+native 48 kHz. Before starting fixed or live inserts, mute MON at zero,
+turn headphones to zero and turn off ALT, DIM, MONO, talkback and both
+phantom supplies. A failed clock, licensing or placement check cannot fall
 back to an unprocessed signal. See the [Ardour workflow](../../vst3/README.md#record-compress-and-export-in-ardour).
+
+If the initial levels or switches block a native 48 kHz insert start,
+the worker requires two distinct panel samples and checks twice for any
+strip, insert, control or transport activity. Only a pristine device can
+take this path. The worker unloads the idle driver once, without starting
+strips, setting the clock or retrying. It checks the unbound PCI device
+and the removal log before releasing isolation and the lease. A stale
+reading, an unexpected operation or a missing receipt keeps the lease held.
+
+Use the matching module and service together. Insert profile version 2
+adds a log entry after ring teardown. The Twin has no driver-controlled
+output mute during removal. Keep speakers off during startup and removal.
+After a refused start and clean removal, power-cycle the Twin before
+reconnecting. A warm probe is still unsupported. The refusal path and
+its final log entry have software coverage only. Physical removal with
+unmuted outputs has yet to be verified on this module.
 
 On shutdown the owner withdraws discovery and quiesces parameter and
 meter work, then drains the duplex process before releasing the DSP

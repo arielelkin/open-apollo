@@ -2,9 +2,10 @@
 """Cold clock gate using synthetic proc files, journal messages and sysfs writes."""
 
 import re
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from twin_fakes import Offline, dsp_snapshot, endpoint, profile, slot, validation, worker
+from twin_service.insert import InsertLease, LiveInsertLease
 
 
 PANEL = """readback generation 12
@@ -54,11 +55,14 @@ CHANGE = [
 NO_UNLOCK = [CHANGE[0], CHANGE[3], CHANGE[4].replace("2 changes", "0 changes")]
 
 
-def snapshot(phase="idle", changes=None):
-    clock, dsp, host = dsp_snapshot(phase)
+def snapshot(phase="idle", changes=None, *, lanes=0):
+    clock, dsp, host = dsp_snapshot(phase, mixed_sent=(0,) * 7 if lanes else None)
     if changes is None:
-        clock = clock.replace("201 (rate index 2)", "101 (rate index 1)").replace(
-            "last 48000", "last 44100")
+        if lanes:
+            dsp = dsp.replace("virtual 0x1", f"virtual {(1 << lanes) - 1:#x}")
+        else:
+            clock = clock.replace("201 (rate index 2)", "101 (rate index 1)").replace(
+                "last 48000", "last 44100")
         acks = "bit5 0  bit22 0  bit4 0  last status 0x00000000"
         positions = [3, 0, 2, 0]
     else:
@@ -73,7 +77,9 @@ adopt_fw_rate=0
 AX_CONTROL fault flags: bit 7 seen 0 times, bit 8 seen 0 times (latched now: 0x0)
 """
     dsp = re.sub(r"ring: .*", lambda m: m[0].replace("1", str(positions.pop(0))), dsp)
-    dsp += "\nbus_enable mask 0x7f enabled, known 0x00\nbus_coef_cache 0 of 448 cells, 0 replay(s)"
+    dsp += "\nbus_enable mask 0x7f enabled, known 0x00"
+    if not lanes:
+        dsp += "\nbus_coef_cache 0 of 448 cells, 0 replay(s)"
     return clock, dsp, host
 
 
@@ -122,7 +128,238 @@ class ClockStart(Offline):
             self.events.extend(CHANGE)
         if marker == "ua_remove:":
             self.events.append("ua_remove: surprise=0")
+        if marker == validation.REMOVED:
+            self.events.extend(["ua_remove: surprise=0", "left unit group 0 (was master)",
+                                "quiescing device (full_shutdown=0)", "Twin MkII removal complete"])
         return "\n".join(f"ua_apollo {self.device.dev.name}: {item}" for item in self.events)
+
+    def native_insert(self, lanes=4, panel=PANEL.replace("raw 0 mute 1", "raw 94 mute 0")):
+        d = self.device
+        d.phase = "isolate"
+        d.params = dict(profile.parameters(d.dev.name, preamp_relays=True, insert=True))
+        if lanes is None:
+            with patch.object(InsertLease, "load_bundle"):
+                d.insert = InsertLease("1176")
+        else:
+            d.insert = LiveInsertLease(lanes=lanes)
+            d.params.update(input_strips_virtual=(1 << lanes) - 1, mkii_live_insert="Y", mkii_classic=0)
+            if lanes == 4:
+                d.params.update(mkii_live_lanes=4, mkii_live_direct="Y", mkii_live_inputs="Y")
+                panel += "input_fx 1 none\ninput_fx 2 none\n"
+        self.events = CONNECT.copy()
+        self.events[-2] = self.events[-2].replace("44100", "48000")
+        self.install_snapshot(snapshot(lanes=d.insert.lanes))
+        self.panel = d.proc / "mixer_state"
+        self.panel.write_text(panel)
+        d.profile.side_effect = lambda: self.panel.write_text(panel.replace("generation 12", "generation 13"))
+        worker.HOLD.touch()
+        d.hold_id = worker.identity(worker.HOLD)
+        worker.RULE.parent.mkdir(exist_ok=True)
+        d.rules = profile.isolation_rules(d.dev.name)
+        worker.RULE.write_bytes(d.rules)
+        d.rule_id = worker.identity(worker.RULE)
+        d.lease = worker.Device.lease.__get__(d)
+        d.messages.reset_mock()
+        self.run.reset_mock()
+
+    def test_native_unparked_insert_retires_before_any_gate(self):
+        self.native_insert()
+        with self.assertRaisesRegex(RuntimeError, "insert start refused, idle driver removed"):
+            self.device.request("start")
+        self.assertEqual(self.device.messages.call_count, 3)
+        self.assertEqual(self.run.call_args_list, [call("/usr/sbin/rmmod", "ua_apollo"),
+                                                  call("/usr/bin/udevadm", "control", "--reload")])
+        self.assertFalse(worker.RULE.exists())
+        self.assertFalse(worker.HOLD.exists())
+        self.assertFalse(self.strips.exists())
+        self.assertFalse((self.device.dev / "mkii_strips_stop").exists())
+        self.assertEqual(self.prime.read_bytes(), b"")
+        with self.assertRaisesRegex(RuntimeError, "out-of-order"):
+            self.device.request("start")
+
+    def test_native_fixed_and_live_starts_and_refusals(self):
+        for lanes in (None, 1, 2, 4):
+            with self.subTest(lanes=lanes):
+                self.native_insert(lanes, PANEL)
+                self.device.request("start")
+                self.assertEqual(self.strips.read_bytes(), "".join(profile.PINS.values()).encode())
+                self.assertEqual(self.device.messages.call_count, 1)
+                self.run.assert_not_called()
+                self.strips.unlink()
+                self.native_insert(lanes)
+                with self.assertRaisesRegex(RuntimeError, "idle driver removed"):
+                    self.device.request("start")
+                self.assertFalse(worker.RULE.exists())
+                self.assertFalse(worker.HOLD.exists())
+                self.assertFalse(self.strips.exists())
+                self.assertEqual(self.prime.read_bytes(), b"")
+
+    def test_other_valid_unparked_settings_also_retire(self):
+        for old, new in (("mute 1", "mute 0"), ("raw 0 talk", "raw 1 talk"),
+                         ("altmon_select 0", "altmon_select 1"), ("altmon_select 0", "altmon_select 3"),
+                         ("dim 0", "dim 1"), ("mono 0", "mono 1"), ("talk 0", "talk 1"),
+                         ("1 line 1 phantom 0", "1 line 1 phantom 1"),
+                         ("2 line 1 phantom 0", "2 line 1 phantom 1")):
+            with self.subTest(field=old):
+                self.native_insert(panel=PANEL.replace(old, new))
+                with self.assertRaisesRegex(RuntimeError, "idle driver removed"):
+                    self.device.request("start")
+                self.assertFalse(worker.HOLD.exists())
+                self.assertFalse(worker.RULE.exists())
+                self.assertFalse(self.strips.exists())
+                self.assertEqual(self.prime.read_bytes(), b"")
+
+    def test_transport_during_panel_wait_blocks_unload(self):
+        self.native_insert()
+        d = self.device
+        advance, d.profile.side_effect = d.profile.side_effect, None
+
+        def start_transport(_):
+            advance()
+            (d.proc / "period_irq").write_text(PERIODS.replace("transport_gen 0", "transport_gen 1"))
+
+        with patch.object(worker.time, "sleep", start_transport), self.assertRaisesRegex(
+                RuntimeError, "earlier transport"):
+            d.request("start")
+        self.assertEqual(d.messages.call_count, 2)
+        self.assertTrue(worker.RULE.exists())
+        self.assertTrue(worker.HOLD.exists())
+        self.run.assert_not_called()
+
+    def test_late_generation_after_delayed_wakeup_stays_isolated(self):
+        self.native_insert()
+        d = self.device
+        advance, d.profile.side_effect = d.profile.side_effect, None
+        with patch.object(worker, "time") as clock:
+            clock.monotonic.return_value = 0
+
+            def late(_):
+                advance()
+                clock.monotonic.return_value = 0.201
+
+            clock.sleep.side_effect = late
+            with self.assertRaisesRegex(RuntimeError, "stale panel"):
+                d.request("start")
+        self.run.assert_not_called()
+        self.assertTrue(worker.HOLD.exists())
+
+    def test_refusal_needs_a_new_panel_sample(self):
+        for generation in (11, 12):
+            with self.subTest(generation=generation):
+                self.native_insert()
+                d = self.device
+                d.profile.side_effect = lambda: self.panel.write_text(
+                    self.panel.read_text().replace("generation 12", f"generation {generation}"))
+                with self.assertRaisesRegex(RuntimeError, "stale panel"):
+                    d.request("start")
+                self.run.assert_not_called()
+                self.assertTrue(worker.HOLD.exists())
+                self.assertTrue(worker.RULE.exists())
+
+    def test_termination_during_refusal_keeps_driver_isolated(self):
+        self.native_insert()
+        d = self.device
+
+        def terminate():
+            self.panel.write_text(self.panel.read_text().replace("generation 12", "generation 13"))
+            if d.profile.call_count == 2:
+                d.terminate(Mock())
+
+        d.profile.side_effect = terminate
+        with self.assertRaisesRegex(RuntimeError, "insert start interrupted"):
+            d.request("start")
+        self.assertTrue(worker.RULE.exists())
+        self.assertTrue(worker.HOLD.exists())
+        self.run.assert_not_called()
+
+    def test_native_insert_still_requires_verified_removal(self):
+        self.native_insert()
+        def partial(marker, deadline):
+            log = self.journal(marker, deadline)
+            return log.rsplit("\n", 1)[0] if marker == validation.REMOVED else log
+
+        self.device.messages.side_effect = partial
+        with self.assertRaisesRegex(RuntimeError, "incomplete idle insert removal"):
+            self.device.request("start")
+        self.run.assert_called_once_with("/usr/sbin/rmmod", "ua_apollo")
+        self.assertTrue(worker.RULE.exists())
+        self.assertTrue(worker.HOLD.exists())
+
+    def test_only_retirement_requires_default_insert_counts(self):
+        self.native_insert()
+        d = self.device
+        log = self.journal("", None)
+        tagged = d.insert.counts()._replace(key="live")
+        self.assertEqual(validation.log_check(log, d.dev.name, preflight=True, insert=tagged),
+                         validation.NATIVE)
+        with self.assertRaisesRegex(RuntimeError, "earlier insert activity"):
+            validation.log_check(log, d.dev.name, preflight=True, insert=tagged, retiring=True)
+
+    def test_native_idle_removal_needs_retirement_and_no_late_activity(self):
+        self.native_insert()
+        d = self.device
+        log = self.journal(validation.REMOVED, None)
+        with self.assertRaisesRegex(RuntimeError, "unclean remove"):
+            validation.log_check(log, d.dev.name, finished=True, preflight=True, insert=d.insert.counts())
+        self.events.insert(-4, "MkII PCM prepared")
+        with self.assertRaisesRegex(RuntimeError, "unexpected activity"):
+            validation.log_check(self.journal("", None), d.dev.name, finished=True, preflight=True,
+                                 insert=d.insert.counts(), retiring=True)
+
+    def test_late_dsp_warning_prevents_clean_receipt(self):
+        self.native_insert()
+        d = self.device
+        self.journal(validation.REMOVED, None)
+        self.events.insert(-1, "test disconnect failed")
+        with self.assertRaises(RuntimeError):
+            validation.log_check(self.journal("", None), d.dev.name, finished=True, preflight=True,
+                                 insert=d.insert.counts(), retiring=True)
+
+    def test_native_unparked_insert_never_retires_uncertain_state(self):
+        self.native_insert()
+        d = self.device
+        for name, old, new in (
+            ("mixer_state", "raw 94", "raw 193"), ("mixer_state", "mute 0", "mute 2"),
+            ("mixer_state", "input_fx 1 none", "input_fx 1 mon"),
+            ("mixer_state", "direct monitor unknown", "direct monitor off"),
+            ("mixer_state", "generation 12", "generation 12\ncontrols attempted 1"),
+            ("period_irq", "gen 0", "gen 1"), ("period_irq", "settles 0", "settles 1"),
+            ("clock", "bit22 0", "bit22 1"), ("clock", "bit 7 seen 0", "bit 7 seen 1"),
+            ("dsp_state", "passes 0", "passes 1"), ("dsp_state", "known 0x00", "known 0x01"),
+            ("dsp_state", "bus_coef_cache 0", "bus_coef_cache 1"),
+            ("dsp_state", "write 3, last pos 3; hw WRITE_PTR 3 DOORBELL 3 POSITION 3",
+             "write 4, last pos 4; hw WRITE_PTR 4 DOORBELL 4 POSITION 4"),
+            ("plugin_host", "uploads 0", "uploads 1"), ("plugin_host", "0 board", "1 board"),
+        ):
+            path = d.proc / name
+            original = path.read_text()
+            self.assertIn(old, original)
+            path.write_text(original.replace(old, new, 1))
+            d.phase = "isolate"
+            with self.subTest(field=old), self.assertRaises(RuntimeError):
+                d.request("start")
+            path.write_text(original)
+        for event in ("input strips: started", "MkII PCM prepared", CHANGE[0], "PCIe error detected"):
+            self.events.append(event)
+            d.phase = "isolate"
+            with self.subTest(event=event), self.assertRaises(RuntimeError):
+                d.request("start")
+            self.events.pop()
+        self.run.assert_not_called()
+        self.assertTrue(worker.HOLD.exists())
+        self.assertTrue(worker.RULE.exists())
+        self.assertFalse(self.strips.exists())
+        self.assertEqual(self.prime.read_bytes(), b"")
+
+    def test_parking_during_second_check_retires_without_retry(self):
+        self.native_insert()
+        d = self.device
+        d.profile.side_effect = lambda: self.panel.write_text(
+            PANEL.replace("generation 12", "generation 13") + "input_fx 1 none\ninput_fx 2 none\n")
+        with self.assertRaisesRegex(RuntimeError, "idle driver removed"):
+            d.request("start")
+        self.assertFalse(worker.HOLD.exists())
+        self.assertFalse(self.strips.exists())
 
     def test_native_clock_never_writes_or_requires_parked(self):
         self.events[-2] = self.events[-2].replace("44100", "48000")

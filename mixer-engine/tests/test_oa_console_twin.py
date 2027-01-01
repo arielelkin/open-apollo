@@ -1253,6 +1253,27 @@ elapsed_hrtimer_play {self.generation}
         self.assertEqual(self.commands, ["prepare-1176", "load", "isolate", "start"])
         self.assertFalse((self.root / "1176.active").exists())
 
+    def test_idle_insert_retirement_consumes_the_attachment(self):
+        self.enable_insert()
+
+        def refuse(name):
+            if name == "start":
+                self.commands.append(name)
+                (self.dev / "driver").unlink()
+                raise RuntimeError("Twin service failed at start")
+            return self.command(name)
+
+        with patch.object(twin, "connection", lambda cancelled: nullcontext(refuse)):
+            with self.assertRaisesRegex(RuntimeError, "failed at start"), self.session():
+                self.fail("unexpected launch")
+        self.assertFalse(self.backend.in_use())
+        self.assertTrue(self.backend.used(self.root))
+        window = Mock()
+        with patch.object(self.backend, "available", return_value=True):
+            console.connect(window, self.backend, self.root, SimpleNamespace())
+        window.show.assert_called_once_with("detected", detail="power")
+        self.assertEqual(self.commands, ["prepare-1176", "load", "isolate", "start"])
+
     def test_inactive_at_activation_never_advertises_the_insert(self):
         self.enable_insert()
 
