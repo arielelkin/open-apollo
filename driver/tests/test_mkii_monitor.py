@@ -52,8 +52,8 @@ def test_monitor_sequence():
     ]
     output = csrc.build_and_run(body.replace('/* definitions */', '\n'.join(pieces))
                                 .replace('/* implementation */', '\n'.join(functions)))
-    assert [s for s in output.splitlines() if s.startswith('relay_focus')] == [
-        'relay_focus monitor input1 input2']
+    assert [s for s in output.splitlines() if s.startswith('relay_')] == [
+        'relay_mode parked_pair']
     row = ('source failure fields generation 8 seq_wr 12 input 2 line 1 moved 1 error 0 '
            'xor0 00100040 xor2 00200000 xor3 00400000 xor6 00800000')
     assert [line for line in output.splitlines() if line.startswith('source failure')] == [row, row]

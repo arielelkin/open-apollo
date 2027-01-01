@@ -53,9 +53,6 @@ static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value
 	if (id == UA_MKII_LINK && (ua_mkii_input_busy(ua->host, 0, false) ||
 				   ua_mkii_input_busy(ua->host, 1, false)))
 		return -ESTALE;
-	if ((id == UA_MKII_MICLINE1 || id == UA_MKII_MICLINE2) &&
-	    ua_mkii_input_busy(ua->host, ch, false))
-		return -ESTALE;
 	/* A physical source or PAD operation can start before its switch
 	 * changes. Do not stage an edit against the outgoing source.
 	 */
@@ -76,13 +73,14 @@ static int ua_mkii_preamp_batch(struct ua_device *ua, unsigned int id, u32 value
 		    !(mkii_mic_gain && (id == UA_MKII_GAIN1 || id == UA_MKII_GAIN2)))
 			return -EPERM;
 	} else if (id >= UA_MKII_MICLINE1) {
-		/* From linked LINE only unlink. From MIC only its own PAD
-		 * or its return to LINE. Never switch the other input.
+		/* Older profiles require a LINE peer. The combined profile
+		 * checks both unlinked preamps through acknowledgement.
 		 */
 		if (id == UA_MKII_LINK) {
 			if (!ua_mkii_link_matched(rb))
 				return -EPERM;
-		} else if (UA_RB_PREAMP_LINK(rb[0], 0) || !UA_RB_PREAMP_MICLINE(rb[0], ch ^ 1)) {
+		} else if (UA_RB_PREAMP_LINK(rb[0], 0) ||
+			   (!ua_mkii_relay_profile() && !UA_RB_PREAMP_MICLINE(rb[0], ch ^ 1))) {
 			return -EPERM;
 		}
 	}
@@ -257,7 +255,8 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 	enum ua_mkii_panel_scope scope = UA_MKII_MONITOR;
 	unsigned int id, value;
 	u64 generation, expires;
-	int ret;
+	bool source, locked;
+	int ret, binding = 0;
 
 	if (!mkii_controls || mkii_controls > 3 || mkii_monitor_test || ua_mkii_panel_test ||
 	    !ua->mkii_test || !ua_mkii_duplex || mkii_capture_once || atomic_read(&ua->shutdown))
@@ -278,6 +277,11 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 			return -EINVAL;
 		return ua_mkii_direct_change(ua, id - UA_MKII_DIRECT1, value, expires, generation);
 	}
+	source = id == UA_MKII_MICLINE1 || id == UA_MKII_MICLINE2;
+	locked = ua_mkii_relay_profile() && ua_mkii_desktop_relay(id) &&
+		 ua->host && ua->host->mkii_live_inputs;
+	if (locked && !ua_mkii_lock_before_write(ua, expires, true))
+		return -ESTALE;
 	mutex_lock(&ua->lock);
 	ret = -ESTALE;
 	if (s->busy || s->invalid || s->attempted != s->verified || s->attempted == U32_MAX) {
@@ -311,6 +315,18 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 		scope = UA_MKII_BENCH_INPUT;
 	if (scope == UA_MKII_LINE ? !ua_mkii_line_ready(ua) : !ua_mkii_panel_allowed(ua, scope))
 		goto out;
+	if (source && ua_mkii_input_busy(ua->host, ua_mkii_input_channel(id), false)) {
+		unsigned int ch = ua_mkii_input_channel(id);
+
+		/* Preserve only a confirmed route on this exact preamp. No
+		 * START, edit or replacement can run through the relay wait. */
+		if (!locked)
+			goto out;
+		binding = ua_mkii_input_binding(ua->host, ch);
+		if (binding <= 0 || binding != ua_mkii_input_source(ua, ch, false) ||
+		    !ua_mkii_insert_ready(ua, true, true))
+			goto out;
+	}
 	ret = ua_mkii_control_batch(ua, id, value, batch);
 	if (ret < 0)
 		goto out;
@@ -321,11 +337,25 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 	s->busy = true;
 	s->hp_busy = scope == UA_MKII_HEADPHONES;
 	s->source_busy = ua_mkii_desktop() && scope == UA_MKII_BENCH_INPUT;
+	if (locked) {
+		/* No input command was in flight at admission. source_busy
+		 * now keeps the physical route stable under ua->lock. Leave
+		 * unrelated Virtual SERVICE calls free to meet their deadlines
+		 * while waiting for the preamp to settle. */
+		mutex_unlock(&ua->host->mutex);
+		locked = false;
+	}
 	if (ua_mkii_desktop() && !s->source_busy && id >= UA_MKII_GAIN1)
 		s->edit_input = id == UA_MKII_LINK ? (BIT(0) | BIT(1)) :
 				BIT(ua_mkii_input_channel(id));
 	s->attempted++;
 	ret = ua_mkii_monitor_change(ua, batch, ret, expires, scope);
+	if (!ret && binding) {
+		unsigned int ch = ua_mkii_input_channel(id);
+		int after = UA_RB_PREAMP_MICLINE(ua->mixer_rb_data[0], ch) ? 2 : 1;
+
+		ret = ua_mkii_rebind_input(ua->host, ch, binding, after);
+	}
 	if (ret)
 		ua_mkii_preamp_failed(ua, "waiter", ret);
 	s->edit_input = 0;
@@ -358,5 +388,7 @@ static int ua_mkii_control_request(struct ua_device *ua, const s64 *request)
 	}
 out:
 	mutex_unlock(&ua->lock);
+	if (locked)
+		mutex_unlock(&ua->host->mutex);
 	return ret;
 }

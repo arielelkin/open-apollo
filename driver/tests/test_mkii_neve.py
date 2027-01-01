@@ -189,6 +189,20 @@ static void begin(unsigned id)
     confirm(&fx);
     const struct ua_mkii_classic *p=owned(&file_a,&fx)->mkii_profile;
     assert(!p->stereo && !p->input && !ua_mkii_classic_lookup(id==2080 ? 15 : 16,id));
+    const unsigned meter=id==2080 ? 183 : 139, count=id==2080 ? 2 : 6;
+    for (unsigned variant=0;variant<3;variant++) {
+        struct ua_mkii_classic profile=*p;
+        profile.input=variant==1;
+        profile.stereo=variant==2;
+        const unsigned row=profile.input ? 10 : 6;
+        assert(ua_classic_read(&profile,row,meter,count,true,true));
+        assert(!ua_classic_read(&profile,row,meter,count,true,false));
+        assert(!ua_classic_read(&profile,row,meter,count,false,true));
+        assert(!ua_classic_read(&profile,row,meter,count+1,true,true));
+        assert(!ua_classic_read(&profile,row,meter,count-1,true,true));
+        assert(!ua_classic_read(&profile,row,meter-1,count,true,true));
+        assert(!ua_classic_read(&profile,row+1,meter,count,true,true));
+    }
     if (id==2080) {
         assert(ua_classic_read(p,6,175,8,false,false) && !ua_classic_read(p,6,175,8,true,true));
         assert(ua_classic_read(p,6,43,16,true,true) && ua_classic_read(p,6,80,8,true,true));
@@ -245,8 +259,9 @@ static void edit(u32 *data, unsigned n, unsigned delta)
     if (p->input) {
         direct(ch,true);
         unsigned sent=nbells;
-        assert(SEND(req)==-EADDRINUSE && nbells==sent && in->mkii_sequence==next);
-        direct(ch,false);
+        /* A monitored input accepts coefficients but cannot be torn down.
+         * A stale source is still refused before any write. */
+        assert(destroy(&file_a,fx.handle)==-EADDRINUSE && nbells==sent && in->mkii_sequence==next);
         dev.mixer_rb_data[0]^=BIT(6*ch);
         sent=nbells;
         assert(SEND(req)==-EADDRINUSE && nbells==sent && in->mkii_sequence==next);
@@ -267,6 +282,7 @@ static void edit(u32 *data, unsigned n, unsigned delta)
         observed=p->id==2080 ? next+(delta==18 ? 5 : 0) : delta==6 ? 33 : next;
         assert(!SEND(read) && value==observed);
         route_reads(fx,ch,p->record,true);
+        direct(ch,false);
         assert(in->mkii_post_taps==15 && !input_busy(ch,true));
         check_mode(ch,p->record ? "rec" : "mon");
     }

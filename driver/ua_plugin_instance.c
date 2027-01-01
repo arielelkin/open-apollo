@@ -164,10 +164,10 @@ static bool ua_mkii_route_confirmed(const struct ua_plugin_inst *in)
 }
 
 /* One authoritative owner per physical strip, under ua->lock. */
-static const struct ua_plugin_inst *ua_mkii_input_owner(const struct ua_plugin_host *h,
-							unsigned int ch)
+static struct ua_plugin_inst *ua_mkii_input_owner(const struct ua_plugin_host *h,
+						  unsigned int ch)
 {
-	const struct ua_plugin_inst *in;
+	struct ua_plugin_inst *in;
 
 	if (!h || !h->mkii_live_inputs)
 		return NULL;
@@ -177,19 +177,47 @@ static const struct ua_plugin_inst *ua_mkii_input_owner(const struct ua_plugin_h
 	return NULL;
 }
 
-const char *ua_mkii_input_mode(const struct ua_plugin_host *h, unsigned int ch)
+/* A confirmed route is attached to the physical strip, not to the
+ * preamp's MIC/LINE relay. Keep its admitted source separate from
+ * the current panel bits. A manual relay change is not a new grant. */
+int ua_mkii_input_binding(const struct ua_plugin_host *h, unsigned int ch)
 {
 	const struct ua_plugin_inst *in = ua_mkii_input_owner(h, ch);
 
-	if (h->mkii_failed || h->dsp[1].quarantined)
-		return "unknown";
+	if (h->mkii_failed || h->dsp[1].quarantined || h->xact_leaked)
+		return -EIO;
 	if (!in)
-		return "none";
-	if (in->lost || !in->owner)
-		return "unknown";
-	if (!in->started || in->mkii_post_taps != ua_mkii_route_mask(in))
-		return "pending";
+		return 0;
+	if (in->lost || !in->owner || in->epoch != h->epoch)
+		return -EIO;
+	if (!in->placed || !in->loaded || !in->started || !ua_mkii_route_confirmed(in) ||
+	    in->mkii_post_taps != ua_mkii_route_mask(in))
+		return -EAGAIN;
+	return in->mkii_source;
+}
+
+const char *ua_mkii_input_mode(const struct ua_plugin_host *h, unsigned int ch)
+{
+	const struct ua_plugin_inst *in;
+	int binding = ua_mkii_input_binding(h, ch);
+
+	if (binding <= 0)
+		return binding == 0 ? "none" : binding == -EAGAIN ? "pending" : "unknown";
+	in = ua_mkii_input_owner(h, ch);
 	return in->mkii_profile->record ? "rec" : "mon";
+}
+
+/* Called only after the mailbox transaction verified both preamps twice.
+ * source_busy excludes physical CREATE, START, SET and retirement through
+ * the wait. Recheck health in case the client or hardware was lost. */
+int ua_mkii_rebind_input(struct ua_plugin_host *h, unsigned int ch, int before, int after)
+{
+	lockdep_assert_held(&h->ua->lock);
+	if (!h->ua->mkii_monitor.source_busy || before < 1 || before > 2 ||
+	    after != 3 - before || ua_mkii_input_binding(h, ch) != before)
+		return -EIO;
+	ua_mkii_input_owner(h, ch)->mkii_source = after;
+	return 0;
 }
 
 bool ua_mkii_input_busy(const struct ua_plugin_host *h, unsigned int ch, bool direct)
@@ -198,7 +226,7 @@ bool ua_mkii_input_busy(const struct ua_plugin_host *h, unsigned int ch, bool di
 
 	/* A physical source change never blocks Direct-off or removal. */
 	return in && (!direct || !in->started || in->mkii_post_taps != ua_mkii_route_mask(in) ||
-		      ua_mkii_input_source(h->ua, ch) != in->mkii_source);
+		      ua_mkii_input_source(h->ua, ch, false) != in->mkii_source);
 }
 
 /* Only one staged instance may exist, even with multiple lanes free.
@@ -1379,7 +1407,7 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 		/* EADDRINUSE is the explicit pre-query input conflict receipt.
 		 * No board command, upload, or route change took place. */
 		if (!ret && profile && profile->input &&
-		    !ua_mkii_input_source(ua, req->reserved[0] & 0xffff))
+		    !ua_mkii_input_source(ua, req->reserved[0] & 0xffff, false))
 			ret = -EADDRINUSE;
 		list_for_each_entry(other, &h->instances, node) {
 			if (other->owner != uf || ua_inst_inputs_overlap(other->synch, req->reserved[0]))
@@ -1488,7 +1516,7 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 			}
 			in->mkii_profile = profile;
 			if (profile && profile->input) {
-				in->mkii_source = ua_mkii_input_source(ua, req->reserved[0] & 0xffff);
+				in->mkii_source = ua_mkii_input_source(ua, req->reserved[0] & 0xffff, false);
 				if (!in->mkii_source) {
 					/* The board grant counted. No placement or upload. */
 					quota = true;
@@ -1558,6 +1586,10 @@ static int ua_plugin_create(struct ua_device *ua, struct ua_file *uf,
 				h->next_handle = 1;
 			list_add_tail(&in->node, &h->instances);
 			h->n_instances++;
+			/* Invalidate offers for the previous chain even when
+			 * both its source and recording tap were identical. */
+			if (in->mkii_source)
+				ua->mkii_monitor.changed = ua->mixer_rb_generation + 1;
 		}
 	}
 	mutex_unlock(&ua->lock);
@@ -1689,7 +1721,8 @@ static int ua_mkii_retire_live(struct ua_device *ua, struct ua_plugin_inst *in)
 		return -EBUSY;
 	/* As at CREATE, this is strictly before any publication. Preserve
 	 * the existing lease and the user's send. Never repurpose EBUSY. */
-	if (in->mkii_source && in->started && (ua->mkii_monitor.direct_mask & BIT(in->synch & 1)))
+	if (in->mkii_source && (ua->mkii_monitor.source_busy ||
+	    (in->started && (ua->mkii_monitor.direct_mask & BIT(in->synch & 1)))))
 		return -EADDRINUSE;
 	x = ua_xact_alloc(1, 0);
 	if (!x)
@@ -1829,6 +1862,8 @@ static int ua_inst_retire(struct ua_device *ua, struct ua_plugin_inst *in, bool 
 		}
 	}
 free_instance:
+	if (in->mkii_source)
+		ua->mkii_monitor.changed = ua->mixer_rb_generation + 1;
 	if (!ret && h->mkii_virtual > 1)
 		dev_info(&ua->pdev->dev, "plug-in host: instance %u retired on DSP input %u\n",
 			 in->handle, in->synch & 0xffff);
@@ -2256,7 +2291,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			/* EADDRINUSE tells the owner this edit never reached the
 			 * ring. Missing acknowledgements are never a clean refusal. */
 			if (in->mkii_source &&
-			    ua_mkii_input_source(ua, in->synch & 1) != in->mkii_source) {
+			    ua_mkii_input_source(ua, in->synch & 1, true) != in->mkii_source) {
 				ret = -EADDRINUSE;
 				goto unlock;
 			}
@@ -2291,6 +2326,7 @@ static int ua_plugin_instance_service(struct ua_device *ua, struct ua_file *uf,
 			if (nw && in->mkii_source) {
 				x->mkii_source = in->mkii_source;
 				x->mkii_input = in->synch & 1;
+				x->mkii_coefficient_edit = true;
 				in->mkii_post_taps = 0;
 			}
 		} else {
@@ -2643,7 +2679,8 @@ static int ua_plugin_start_staged(struct ua_device *ua, struct ua_file *uf,
 	if (!ret && (in->lost || !in->placed || in->epoch != req->epoch ||
 		     h->epoch != req->epoch || !ua_plugin_dsp_admitted(ua, in->dsp)))
 		ret = -ESTALE;
-	if (!ret && in->mkii_source && ua_mkii_input_source(ua, in->synch & 1) != in->mkii_source)
+	if (!ret && in->mkii_source &&
+	    ua_mkii_input_source(ua, in->synch & 1, false) != in->mkii_source)
 		ret = -EBUSY;
 	if (!ret) {
 		list_for_each_entry (other, &h->instances, node)

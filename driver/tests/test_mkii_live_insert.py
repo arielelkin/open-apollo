@@ -356,8 +356,7 @@ def direct_source(monkeypatch):
     state = csrc.extract(csrc.source('ua_apollo.h'), 'struct ua_mkii_monitor_state {')
     fake = strips.HOST_FAKE
     fake = fake.replace(csrc.extract(fake, 'struct ua_mkii_monitor_state {'), state)
-    monkeypatch.setattr(strips, 'HOST_FAKE', fake.replace(
-        'u32 mixer_rb_data[40]', 'u64 mixer_rb_generation; u32 mixer_rb_data[40]'))
+    monkeypatch.setattr(strips, 'HOST_FAKE', fake)
     # Observe the command that actually reached each simulated DSP.
     # This state is independent of the driver's requested-gain cache.
     fpga = swap.license.fake.FPGA
@@ -371,9 +370,13 @@ def direct_source(monkeypatch):
             delivered[d][e[1]][e[2] >> 24] = e[3];
         }"""))
     monitor = csrc.source('ua_mkii_monitor.h')
-    return (csrc.extract(csrc.source('ua_mkii_panel.h'), 'struct ua_mkii_observation {') + ';\n' +
+    panel = csrc.source('ua_mkii_panel.h')
+    return (csrc.extract(panel, 'struct ua_mkii_observation {') + ';\n' +
+            csrc.extract(panel, 'enum ua_mkii_panel_scope {') + ';\n' +
             csrc.extract(csrc.source('ua_core.c'), 'static bool ua_mkii_hold_running(') + r'''
 #define mkii_controls 3
+#define GENMASK(h, l) ((U32_MAX >> (31 - (h))) & (U32_MAX << (l)))
+#define ua_mkii_relay_profile() ua_mkii_desktop()
 #define mkii_monitor_test false
 #define ua_mkii_panel_test false
 #define signal_pending(t) false
@@ -381,12 +384,18 @@ def direct_source(monkeypatch):
 #define UA_MKII_MON_FIELDS (BIT(16) | 0xffU)
 #define ua_mkii_line_ready(u) false
 #define ua_mkii_preamp_failed(...) ((void)0)
-enum ua_mkii_panel_scope { UA_MKII_MONITOR, UA_MKII_BENCH_INPUT, UA_MKII_LINE };
+static u32 panel_seq;
 static int ua_mkii_panel_snapshot(struct ua_device *u, struct ua_mkii_observation *o,
                                   enum ua_mkii_panel_scope scope)
 {
-    assert(scope == UA_MKII_MONITOR && u->lock.held && u->host->mutex.held);
-    *o=(struct ua_mkii_observation){.monitor=u->mixer_rb_data[2]};
+    const u32 *rb=u->mixer_rb_data;
+    assert(u->lock.held);
+    if (scope==UA_MKII_BENCH_INPUT)
+        assert(u->mkii_monitor.source_busy && !u->host->mutex.held);
+    else
+        assert(scope==UA_MKII_MONITOR && u->host->mutex.held);
+    *o=(struct ua_mkii_observation){.flags=rb[0],.monitor=rb[2],.gain=rb[3],.alt=rb[6],
+                                   .seq=panel_seq,.generation=u->mixer_rb_generation};
     return 0;
 }
 ''' + '\n'.join(csrc.extract(monitor, sig + '(') for sig in (
@@ -394,7 +403,7 @@ static int ua_mkii_panel_snapshot(struct ua_device *u, struct ua_mkii_observatio
         'static bool ua_mkii_current_panel', 'static void ua_mkii_hp_reset',
         'static void ua_mkii_line_reset', 'static int ua_mkii_monitor_sample',
         'static void ua_mkii_monitor_begin', 'static void ua_mkii_monitor_baseline',
-        'static int ua_mkii_direct_change')))
+        'static bool ua_mkii_lock_before_write', 'static int ua_mkii_direct_change')))
 
 
 MULTI_HELPERS = r'''

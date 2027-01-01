@@ -140,6 +140,8 @@ static void run(bool record)
     for (unsigned i=0;i<ARRAY_SIZE(pair_words);i+=pair_words[i]&0xffff)
         pair_words[i+1]+=13u<<24;
     pair_words[5]-=9u<<24;
+    direct(ch,true);
+    unsigned calls=direct_calls;
     assert(SEND(edit)==-EPERM);
     pair_words[5]+=9u<<24;
     assert(!SEND(edit));
@@ -152,7 +154,7 @@ static void run(bool record)
     route(record,true);
     for (unsigned i=0;i<ARRAY_SIZE(pair_words);i+=pair_words[i]&0xffff)
         pair_words[i+1]-=4u<<24;
-    direct(ch,true);
+    assert(direct_calls==calls && dev.mkii_monitor.direct_mask==BIT(ch));
     assert(SEND(edit)==-EPERM && destroy(&file_a,q.handle)==-EADDRINUSE);
     direct(ch,false);
     assert(!destroy(&file_a,q.handle) && caps()==15);

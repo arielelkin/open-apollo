@@ -913,6 +913,11 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 	}
 	if (!live && p->id != 2181)
 		return false;
+	/* One contiguous VendorSpecific meter snapshot on the running
+	 * effect's first private row. Mic and chain rows are rebased above.
+	 * Never include these in startup or coefficient verification. */
+	if ((p->id == 2080 && AT(6,183,2)) || (p->id == 2190 && AT(6,139,6)))
+		return true;
 #ifdef UA_PRECISION_DIAGNOSTIC
 	if (ua_precision_id(p->id))
 		return ua_precision_read(p->id, row, word, count, true);

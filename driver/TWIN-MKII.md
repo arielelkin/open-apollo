@@ -615,14 +615,14 @@ both sends were off and both output levels stayed at minimum. This checks
 control state. Rejection of unsafe states and the converted-session
 exclusion have software coverage only.
 
-The hardware checks above used MON selection. In the combined desktop
+The hardware checks above used MON selection. In the earlier combined desktop
 profile, a single `relay_focus monitor input1 input2` row in `mixer_state`
 indicates support for either PREAMP selection. The row describes the
 profile. The clock and panel checks still determine availability.
 The operation addresses the input named by the client. Leave the knob
 and buttons untouched until confirmation.
 Older drivers and the source-only and bench profiles require MON selection.
-HP selection is excluded.
+The `relay_focus` profile excludes HP selection.
 
 On the same DUO at native 48 kHz, with all audio jacks empty and both
 gains at 22 dB, the operator selected PREAMP 2 and used Console to
@@ -635,16 +635,33 @@ released the device on normal quit. This measured relay readback only.
 Edits to the input selected on the panel and CLI writes with either
 PREAMP selected have software coverage only.
 
-Mute MON at minimum and set HP to minimum. Both sends,
+The combined desktop profile now advertises `relay_mode parked_pair`.
+After startup the selected encoder and HP level are independent of
+MIC/LINE and MIC PAD. A MIC peer may stay on MIC. Select the input
+strip directly in Console. The hardware selector follows the device
+and has no verified software write. Only the earlier profiles require
+HP at minimum and the other input on LINE for relay edits.
+
+Mute MON at minimum. Both sends,
 DIM, MONO, ALT, talkback, Hi-Z, link and both stored 48V flags must be
-off. Both preamps must be unowned, with gains from 10 to 47 dB and the
-other input on LINE. In mode 3 the driver rechecks these conditions on
+off. Both preamps must be free of custom or Unison ownership, with
+gains from 10 to 47 dB. In mode 3 the driver rechecks these conditions on
 every serviced sample and each time the request wakes, even if the
 panel generation is unchanged. Ownership and direct routing are checked
 from cached state. An unchanged original sample may lag DSP consumption. Two
 newer samples must show the requested source or PAD with all other panel fields
-unchanged. A missing confirmation after publication blocks further writes,
+unchanged except for valid HP level and encoder selection changes under
+`parked_pair`. A missing confirmation after publication blocks further writes,
 including an attempted return to the original source.
+
+An active MON or REC chain stays loaded on a source edit when the
+physical strip, tap receipts, epoch and old source binding agree. The
+driver excludes conflicting physical insert edits through the relay
+wait, leaving unrelated Virtual traffic free to run. After readback
+it updates the binding without loading a new processor or changing
+the recording tap. The desktop invalidates old editor gestures. No
+physical panel change can silently rebind an old owner. This combined
+operation and moving HP through a relay change have software tests only.
 
 On one DUO, physical MIC/LINE changes raised bit 12 (input 1) or 13
 (input 2) of readback word 3 two samples before the source changed.

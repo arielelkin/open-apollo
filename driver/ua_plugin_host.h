@@ -233,7 +233,8 @@ struct ua_xact {
 	bool waiting;			/* counted in host->xact_waiting */
 	bool detached;			/* ua_xact_fini() took it off the list */
 	bool mkii_service_read;		/* pure SERVICE observation, no writes */
-	u8 mkii_input, mkii_source;	/* nonzero source binds physical START to MIC/LINE */
+	u8 mkii_input, mkii_source;	/* nonzero source binds physical operations to MIC/LINE */
+	bool mkii_coefficient_edit;	/* confirmed input route, no carrier or tap changes */
 	struct ua_mkii_check check;	/* first failed poll or live receipt check */
 	u32 mkii_transport, mkii_stops;	/* nonzero transport fences live publication */
 	u32 mkii_clock_changes;		/* lock transitions at admission */
@@ -549,8 +550,10 @@ int ua_plugin_fence_wait(struct ua_device *ua, unsigned int dsp); /* host->mutex
 void ua_plugin_host_free(struct ua_device *ua);		/* chardev release */
 bool ua_mkii_insert_available(const struct ua_plugin_host *h); /* ua->lock */
 u64 ua_mkii_multi_ops(const struct ua_plugin_host *h);	/* ua->lock */
-int ua_mkii_input_source(struct ua_device *ua, unsigned int ch); /* ua->lock */
+int ua_mkii_input_source(struct ua_device *ua, unsigned int ch, bool editing); /* ua->lock */
 bool ua_mkii_input_busy(const struct ua_plugin_host *h, unsigned int ch, bool direct);
+int ua_mkii_input_binding(const struct ua_plugin_host *h, unsigned int ch); /* ua->lock */
+int ua_mkii_rebind_input(struct ua_plugin_host *h, unsigned int ch, int before, int after);
 const char *ua_mkii_input_mode(const struct ua_plugin_host *h, unsigned int ch); /* ua->lock */
 u64 ua_plugin_host_ops(struct ua_device *ua);		/* ua->lock */
 void ua_plugin_host_caps(struct ua_device *ua, u32 *state, u32 *owned,

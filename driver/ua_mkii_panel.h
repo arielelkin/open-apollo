@@ -112,6 +112,7 @@ static bool ua_mkii_panel_eligible(struct ua_device *ua, enum ua_mkii_panel_scop
 {
 	const u32 *rb = ua->mixer_rb_data;
 	bool bench = scope == UA_MKII_BENCH_INPUT;
+	bool independent = bench && ua_mkii_relay_profile();
 	bool input = bench || scope == UA_MKII_LINE;
 	bool hp = scope == UA_MKII_HEADPHONES;
 	unsigned int i;
@@ -123,18 +124,13 @@ static bool ua_mkii_panel_eligible(struct ua_device *ua, enum ua_mkii_panel_scop
 	if (UA_RB_HIZ_DETECT(rb[0], 0) ||
 	    UA_RB_ALTMON_SEL(rb[6]) || UA_RB_TALKBACK(rb[6]))
 		return false;
-	/* The combined desktop profile addresses a relay by operation ID.
-	 * Either valid PREAMP selection can stay in place. The complete
-	 * selector still participates in generation and acknowledgement.
+	/* Only the combined desktop profile addresses a relay independently
+	 * of the encoder and HP level. Require parked MON and no sends.
+	 * HP and selector moves expire old clicks before publication.
 	 */
-	if (mkii_controls != 1) {
-		if (UA_RB_HP_FOCUS_VALID(rb[0])) {
-			if (UA_RB_HP_FOCUS_HP(rb[0]))
-				return false;
-		} else if (!ua_mkii_relay_profile()) {
-			return false;
-		}
-	}
+	if (mkii_controls != 1 && !independent &&
+	    (!UA_RB_HP_FOCUS_VALID(rb[0]) || UA_RB_HP_FOCUS_HP(rb[0])))
+		return false;
 	if (!mkii_controls && (UA_RB_MON_DIM(rb[2]) || UA_RB_MON_MONO(rb[2])))
 		return false;
 	if (input || hp) {
@@ -142,7 +138,7 @@ static bool ua_mkii_panel_eligible(struct ua_device *ua, enum ua_mkii_panel_scop
 			return false;
 		if (bench && mkii_controls != 2 && !(ua_mkii_desktop() && mkii_source_switch))
 			return false;
-		if (bench && !ua_mkii_line_parked(rb[2]))
+		if (bench && !(independent ? ua_mkii_parked(rb[2]) : ua_mkii_line_parked(rb[2])))
 			return false;
 		if (hp && (UA_RB_MON_VOLUME(rb[2]) > 136 ||
 			   UA_RB_MON_DIM(rb[2]) || UA_RB_MON_MONO(rb[2])))
@@ -165,8 +161,8 @@ static bool ua_mkii_panel_eligible(struct ua_device *ua, enum ua_mkii_panel_scop
 		if (!bench && (!UA_RB_PREAMP_MICLINE(rb[0], i) || UA_RB_PREAMP_LINK(rb[0], i)))
 			return false;
 	}
-	/* The only bench states are unlinked with at most one MIC,
-	 * or a matched LINE pair with both link bits set.
+	/* The combined profile can keep a MIC peer throughout a relay
+	 * change. The bench still requires at least one LINE input.
 	 */
 	if (!bench)
 		return true;
@@ -174,7 +170,7 @@ static bool ua_mkii_panel_eligible(struct ua_device *ua, enum ua_mkii_panel_scop
 		return false;
 	if (UA_RB_PREAMP_LINK(rb[0], 0))
 		return mkii_controls == 2 && ua_mkii_link_matched(rb);
-	return UA_RB_PREAMP_MICLINE(rb[0], 0) || UA_RB_PREAMP_MICLINE(rb[0], 1);
+	return independent || UA_RB_PREAMP_MICLINE(rb[0], 0) || UA_RB_PREAMP_MICLINE(rb[0], 1);
 }
 
 static bool ua_mkii_panel_allowed(struct ua_device *ua, enum ua_mkii_panel_scope scope)

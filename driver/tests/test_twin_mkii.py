@@ -493,6 +493,11 @@ struct snd_info_buffer { int unused; };
 
 #include <errno.h>
 static int mask;
+static int ua_mkii_input_binding(struct ua_plugin_host *h, unsigned int ch)
+{
+    assert(h->mkii_live_inputs && ch < 2);
+    return ch ? 1 : 2;
+}
 static const char *ua_mkii_input_mode(struct ua_plugin_host *h, unsigned int ch)
 {
     assert(h->mkii_live_inputs && ch < 2);
@@ -548,10 +553,12 @@ int main(void)
     assert 'panel changed generation 35\nmonitor unmuted_at_zero 1\n' in changes[0]
     assert 'panel changed generation 35\nmonitor unmuted_at_zero 0\n' in changes[1]
     assert 'panel sample_ns' not in other + twin + changes[0]
-    assert 'relay_focus' not in other + twin + changes[0]
+    assert 'relay_' not in other + twin + changes[0]
     assert 'input_fx' not in other + twin + changes[0]
     assert 'input_fx 1 rec\ninput_fx 2 mon\n' in changes[1]
-    assert panel.decode(changes[1])[1]['relay_preamp_focus'] is True
+    assert 'input_fx_source 1 line\ninput_fx_source 2 mic\n' in changes[1]
+    assert 'input_fx_live_edit 1\n' in changes[1] and 'input_fx_live_edit' not in other
+    assert panel.decode(changes[1])[1]['relay_parked_pair'] is True
     assert 'panel sample_ns 47000000000 words 00000201 8001002b 000007de c0000040\n' in changes[1]
     assert 'synch_in 2' not in other + twin + changes[0]
     assert 'synch_in 2 meter 0345\n' in changes[1]

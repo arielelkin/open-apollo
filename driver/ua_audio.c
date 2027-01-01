@@ -9149,7 +9149,9 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 	u64 generation;
 	bool seen, used, published, line;
 	static const char * const direct_names[] = { "off", "input1", "input2", "on" };
+	static const char * const sources[] = { "none", "mic", "line" };
 	const char *fx[2] = {};
+	int binding[2] = {};
 	int direct;
 
 	mutex_lock(&ua->lock);
@@ -9157,6 +9159,8 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 	if (ua->mkii_test && ua->host && ua->host->mkii_live_inputs) {
 		fx[0] = ua_mkii_input_mode(ua->host, 0);
 		fx[1] = ua_mkii_input_mode(ua->host, 1);
+		binding[0] = ua_mkii_input_binding(ua->host, 0);
+		binding[1] = ua_mkii_input_binding(ua->host, 1);
 	}
 	controls = ua->mkii_monitor;
 	if (controls.hp_ceiling)
@@ -9224,15 +9228,22 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 			 */
 			if (ua_mkii_desktop()) {
 				if (ua_mkii_relay_profile())
-					snd_iprintf(buf, "relay_focus monitor input1 input2\n");
+					snd_iprintf(buf, "relay_mode parked_pair\n");
 				snd_iprintf(buf, "panel sample_ns %llu words %08x %08x %08x %08x\n",
 					    controls.sample_ns, rb[0], rb[2], rb[3], rb[6]);
 				/* Synch-in 2 is the candidate talkback meter. */
 				snd_iprintf(buf, "synch_in 2 meter %04x\n", rb[9] >> 16);
 			}
 		}
-		if (fx[0])
-			snd_iprintf(buf, "input_fx 1 %s\ninput_fx 2 %s\n", fx[0], fx[1]);
+		if (fx[0]) {
+			snd_iprintf(buf, "input_fx 1 %s\ninput_fx 2 %s\ninput_fx_live_edit 1\n",
+				    fx[0], fx[1]);
+			if (ua_mkii_relay_profile())
+				for (i = 0; i < 2; i++)
+					snd_iprintf(buf, "input_fx_source %d %s\n", i + 1,
+						    (unsigned int)binding[i] < ARRAY_SIZE(sources) ?
+						    sources[binding[i]] : "unknown");
+		}
 		snd_iprintf(buf, "direct monitor %s\n",
 			    (unsigned int)direct < ARRAY_SIZE(direct_names) ? direct_names[direct] :
 			    direct == -EINPROGRESS ? "changing" : "unknown");

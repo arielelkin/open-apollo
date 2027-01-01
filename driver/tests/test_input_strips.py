@@ -597,7 +597,7 @@ struct ua_audio {
 	u32 io_map_rate, buf_frame_size, rec_channels, play_channels;
 	struct { bool valid; u32 count; } io_desc[2];
 };
-struct ua_mkii_monitor_state { u32 direct_mask, clock_changes, edit_input; bool direct_busy, direct_failed, source_busy; };
+struct ua_mkii_monitor_state { u64 changed; u32 direct_mask, clock_changes, edit_input; bool direct_busy, direct_failed, source_busy; };
 #define UA_BUS_COEF_BUSES 32
 struct ua_device {
 	struct ua_mkii_monitor_state mkii_monitor;
@@ -611,6 +611,7 @@ struct ua_device {
 	bool dsps_connected, mkii_test;
 	unsigned int mkii_pcm_open;
 	bool mkii_capture_used, mkii_pcm_failed, mkii_prepared, mixer_rb_seen, aceface_done;
+	u64 mixer_rb_generation;
 	u32 mixer_rb_data[40], mkii_clock;
 	struct ua_audio audio;
 	u32 device_type;

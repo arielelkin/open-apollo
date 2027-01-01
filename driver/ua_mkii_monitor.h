@@ -25,7 +25,7 @@ static bool ua_mkii_fields_match(const struct ua_mkii_monitor_state *s,
 {
 	/* A desktop send is verified by both DSP rings and the route mask.
 	 * For a mailbox command, compare the complete panel until publication.
-	 * Guarded relays keep the full comparison through acknowledgement.
+	 * Relay confirmation always includes both preamps and parked MON.
 	 * Other desktop edits then require the entire addressed field.
 	 */
 	if (ua_mkii_desktop() && s->direct_busy)
@@ -33,6 +33,14 @@ static bool ua_mkii_fields_match(const struct ua_mkii_monitor_state *s,
 	flags ^= target ? s->target_flags : s->flags;
 	monitor ^= target ? s->target_monitor : s->monitor;
 	gain ^= target ? s->target_gain : s->gain;
+	if (s->source_busy && s->published > s->verified && ua_mkii_relay_profile()) {
+		/* The addressed relay never writes HP or selects the encoder.
+		 * Their valid physical changes can neither confirm nor reverse
+		 * this command. panel_eligible still checks each sample. */
+		flags &= ~GENMASK(27, 26);
+		monitor &= ~GENMASK(15, 8);
+		gain &= ~GENMASK(30, 28);
+	}
 	if (ua_mkii_desktop() && s->busy && !s->source_busy && s->published > s->verified) {
 		switch (s->field_index) {
 		case 0: return !(flags & s->field_mask);
@@ -499,6 +507,22 @@ static int ua_mkii_direct_parse(const char *buf, size_t count,
 	return ua_mkii_parse_deadline(buf + 11, 16, expires);
 }
 
+/* Share the send-off admission window with preamp relays. A meter read
+ * or Virtual SERVICE can hold the host briefly. Never wait with ua->lock
+ * held. Callers still check the original deadline and panel generation
+ * under ua->lock before publishing anything. */
+static bool ua_mkii_lock_before_write(struct ua_device *ua, u64 expires, bool wait)
+{
+	unsigned int i;
+
+	for (i = 0; !mutex_trylock(&ua->host->mutex); i++) {
+		if (!wait || i == 20 || signal_pending(current) || !ua_mkii_monitor_current(expires))
+			return false;
+		msleep(1);
+	}
+	return true;
+}
+
 /* One analog fader at a time. Never re-open PCM, change the record
  * route or write a preamp/monitor register. The desktop can adjust
  * sends during playback. Its input signal is independent of host volume.
@@ -520,15 +544,8 @@ static int ua_mkii_direct_change(struct ua_device *ua, unsigned int input,
 	if ((!mkii_monitor_test && !mkii_controls) || !ua->mkii_test || !ua_mkii_duplex ||
 	    !ua->host || ua_mkii_panel_test || mkii_capture_once)
 		return -EPERM;
-	/* Give an off request a bounded chance to outlast a plug-in
-	 * transaction. No send has been submitted. Revalidate below. */
-	for (i = 0; !mutex_trylock(&ua->host->mutex); i++) {
-		if (!ua->host->mkii_live_direct)
-			return -EBUSY;
-		if (on || i == 20 || signal_pending(current) || !ua_mkii_monitor_current(expires))
-			return -ESTALE;
-		msleep(1);
-	}
+	if (!ua_mkii_lock_before_write(ua, expires, !on && ua->host->mkii_live_direct))
+		return ua->host->mkii_live_direct ? -ESTALE : -EBUSY;
 	mutex_lock(&ua->lock);
 	before = ua_strips_mkii_monitor(ua);
 	/* Silencing a confirmed physical send needs no plug-in allocation

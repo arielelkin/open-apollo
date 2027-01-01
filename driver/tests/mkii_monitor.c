@@ -167,6 +167,24 @@ static bool insert_layout(struct ua_device *, bool, struct ua_mkii_check *);
 bool ua_mkii_virtual_panel_ready(struct ua_device *, struct ua_mkii_check *);
 static u32 routed;
 static u32 input_slots, input_pending;
+static int binding[2];
+static int ua_mkii_input_binding(const struct ua_plugin_host *h, unsigned int ch)
+{
+	assert(h->mkii_live_inputs && ch < 2);
+	return binding[ch];
+}
+static int ua_mkii_input_source(struct ua_device *u, unsigned int ch, bool editing)
+{
+	assert(u->lock && u->host->mutex && !editing && !u->mkii_monitor.source_busy);
+	return UA_RB_PREAMP_MICLINE(u->mixer_rb_data[0], ch) ? 2 : 1;
+}
+static int ua_mkii_rebind_input(struct ua_plugin_host *h, unsigned int ch, int before, int after)
+{
+	assert(!h->mutex && before == binding[ch] && (input_slots & BIT(ch)));
+	assert(after == 3 - before);
+	binding[ch] = after;
+	return 0;
+}
 static const char *ua_mkii_input_mode(const struct ua_plugin_host *h, unsigned int ch)
 {
 	assert(h->mkii_live_inputs);
@@ -1471,8 +1489,12 @@ static void desktop_relays(void)
 			u32 bit = BIT(ch * 6);
 
 			assert(!change(source, 0) && last_mask == bit && rb[0] == (0x41 ^ bit));
+			/* No trusted binding is available in this older profile. */
+			input_slots = BIT(ch);
+			assert(change(source, 1) == -ESTALE);
 			assert(!change(pad, 1) && last_mask == 2 * bit);
 			assert(!change(pad, 0) && last_mask == 2 * bit);
+			input_slots = 0;
 			assert(!change(source, 1) && rb[0] == 0x41);
 			assert(rb[2] == 0x10000 && UA_RB_SEL_INPUT(rb[3]) == (u32)selected);
 		}
@@ -1481,9 +1503,64 @@ static void desktop_relays(void)
 
 	ua_mixer_state_proc_read(&(struct snd_info_entry){ &unit }, NULL);
 
-	/* Both starting positions are valid. A change between them still
-	 * expires the gesture, or invalidates a write already published.
+	/* A confirmed insert stays with its strip across both relay
+	 * directions. A stale/pending owner cannot authorize the click. */
+	for (int ch = 0; ch < 2; ch++) {
+		int source = UA_MKII_MICLINE1 + ch;
+
+		relay_runtime();
+		host.mkii_live_inputs = host.mkii_live_direct = host.mkii_live_insert = true;
+		input_slots = 3;
+		binding[ch ^ 1] = 2;
+		binding[ch] = -EAGAIN;
+		assert(change(source, 0) == -ESTALE && !writes);
+		binding[ch] = 1;
+		assert(change(source, 0) == -ESTALE && !writes);
+		binding[ch] = 2;
+		host.mutex = 1;
+		send_waits = 2;
+		assert(change(source, 0) == -ESTALE && !writes && host.mutex);
+		assert(send_waits == 22);
+		host.mutex = 0;
+		assert(change(UA_MKII_LINK, 1) == -ESTALE && !writes);
+		/* Brief meter contention clears before a single publication. */
+		host.mutex = 1;
+		send_waits = 0;
+		assert(!change(source, 0) && binding[ch] == 1 && binding[ch ^ 1] == 2);
+		assert(send_waits == 2 && !host.mutex && s->published == 1 && writes == 6);
+		assert(!change(source, 1) && binding[ch] == 2 && binding[ch ^ 1] == 2);
+		assert(s->verified == 2 && !host.mutex && !s->invalid);
+		fault = NO_ACK;
+		assert(change(source, 0) < 0 && binding[ch] == 2 && !host.mutex && s->invalid);
+		input_slots = 0;
+	}
+
+	/* Preserve the entire HP range, selector and peer MIC and PAD.
+	 * Only the requested relay bit may reach the mailbox.
 	 */
+	for (int ch = 0; ch < 2; ch++) {
+		u32 bit = BIT(6 * ch);
+		int source = UA_MKII_MICLINE1 + ch, pad = UA_MKII_MICPAD1 + ch;
+
+		for (u32 hp = 0; hp <= 192; hp++) {
+			relay_runtime();
+			rb[0] = BIT(27) | BIT(26) | bit | BIT(6 * (1 - ch) + 1);
+			bench_hp(hp);
+			u32 before = rb[0];
+			assert(!change(source, 0) && last_mask == bit && rb[0] == (before ^ bit));
+			input_slots = BIT(ch);
+			assert(change(source, 1) == -ESTALE);
+			assert(!change(pad, 1) && last_mask == 2 * bit && rb[0] == (before ^ (3 * bit)));
+			assert(!change(pad, 0) && last_mask == 2 * bit && rb[0] == (before ^ bit));
+			input_slots = 0;
+			assert(!change(source, 1) && last_mask == bit && rb[0] == before);
+			assert(s->verified == 4 && writes == 24 && !s->invalid && !sends);
+			assert(rb[2] == (BIT(16) | (hp << 8)) && rb[3] == 0x1000434d && rb[6] == 0xc0000021);
+		}
+	}
+
+	/* A selector change expires a stale click. After publication it
+	 * cannot retarget the command or confirm the relay on its own. */
 	relay_runtime();
 	rb[0] &= ~BIT(27);
 	readback();
@@ -1492,7 +1569,8 @@ static void desktop_relays(void)
 	readback();
 	assert(ua_mkii_control_request(&unit, stale) == -ESTALE && !writes && !s->attempted);
 	fault = SELECT_AFTER;
-	assert(change(UA_MKII_MICLINE2, 0) == -EIO && s->invalid && !s->verified);
+	assert(!change(UA_MKII_MICLINE2, 0) && !s->invalid && s->verified == 1);
+	assert(rb[0] == 1 && UA_RB_SEL_INPUT(rb[3]) == 1);
 
 	relay_runtime();
 	rb[0] &= ~BIT(27);
@@ -1528,11 +1606,17 @@ static void desktop_relays(void)
 		assert(change(pad, 1) == -ESTALE && !s->attempted && !writes && !s->invalid);
 
 		relay_runtime();
+		bench_hp(140);
+		fault = HP_AFTER;
+		assert(!change(source, 0) && !s->invalid && s->verified == 1 && writes == 6);
+		assert(UA_RB_HP1_VOLUME(rb[2]) == 141 && !UA_RB_PREAMP_MICLINE(rb[0], ch));
+
+		relay_runtime();
 		rb[0] ^= BIT(ch * 6);
 		readback();
 		fault = SELECT_AFTER;
-		assert(change(pad, 1) == -EIO && s->invalid && !s->verified);
-		assert(s->preamp_failure.pad && s->preamp_failure.xor3 == BIT(28));
+		assert(!change(pad, 1) && !s->invalid && s->verified == 1);
+		assert(!UA_RB_SEL_INPUT(rb[3]) && rb[0] & BIT(ch * 6 + 1));
 	}
 	relay_runtime();
 	unit.mkii_clock = UA_MKII_CLOCK_VERIFIED;
@@ -1541,18 +1625,17 @@ static void desktop_relays(void)
 	for (int ch = 0; ch < 2; ch++) {
 #define REJECT_PAD(expr) do { relay_runtime(); rb[0] &= ~BIT(ch * 6); expr; readback(); \
 	assert(change(UA_MKII_MICPAD1 + ch, 1) == -ESTALE && !writes && !s->attempted && !sends); } while (0)
-		REJECT_PAD(rb[0] &= ~BIT((1 - ch) * 6));
+		REJECT_PAD(rb[0] &= ~BIT((1 - ch) * 6); rb[2] |= 1);
 		REJECT_PAD(rb[0] |= BIT(2) | BIT(8));
 		REJECT_PAD(rb[0] |= BIT(3));
 		REJECT_PAD(rb[0] |= BIT(9));
 		REJECT_PAD(rb[0] |= BIT(24));
-		REJECT_PAD(rb[0] |= BIT(26));
+		REJECT_PAD(rb[0] |= BIT(26); rb[2] |= 1);
 		REJECT_PAD(rb[0] &= ~BIT(27); rb[3] |= BIT(29));
 		REJECT_PAD(rb[0] &= ~BIT(27); rb[2] |= 1);
-		REJECT_PAD(rb[0] &= ~BIT(27); rb[2] |= BIT(8));
 		REJECT_PAD(rb[2] = 0);
 		REJECT_PAD(rb[2] |= 1);
-		REJECT_PAD(rb[2] |= BIT(8));
+		REJECT_PAD(rb[2] |= 193 << 8);
 		REJECT_PAD(rb[2] |= BIT(17));
 		REJECT_PAD(rb[2] |= BIT(31));
 		REJECT_PAD(rb[3] = 39 | (30 << 6)); /* 48 dB */

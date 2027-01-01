@@ -3,6 +3,7 @@
 
 import re
 
+import csrc
 import khost
 import test_mkii_live_insert as live
 
@@ -103,6 +104,30 @@ static void check_route(struct ua_plugin_instance q, unsigned ch, bool rec)
     route_reads(q,ch,rec,true);
     check_mode(ch,rec ? "rec" : "mon");
     assert(!input_busy(ch,true) && input_busy(ch,false));
+    /* A confirmed relay changes only this strip's source. No additional
+     * DSP command, handle, sequence or recording tap is needed. */
+    sent=nbells;
+    mutex_lock(&dev.lock);
+    struct ua_plugin_inst *owner=ua_mkii_input_owner(&host,ch);
+    int from=ua_mkii_input_source(&dev,ch,false), to=3-from;
+    u32 sequence=owner->mkii_sequence;
+    assert(from && ua_mkii_input_binding(&host,ch)==from);
+    assert(ua_mkii_rebind_input(&host,ch,from,to)==-EIO);
+    dev.mkii_monitor.source_busy=true;
+    assert(ua_mkii_rebind_input(&host,ch,to,from)==-EIO);
+    assert(ua_mkii_rebind_input(&host,ch,from,from)==-EIO);
+    dev.mixer_rb_data[0]^=BIT(6*ch);
+    assert(ua_mkii_input_binding(&host,ch)==from && ua_mkii_input_busy(&host,ch,true));
+    assert(!ua_mkii_rebind_input(&host,ch,from,to));
+    dev.mkii_monitor.source_busy=false;
+    assert(!ua_mkii_input_busy(&host,ch,true) && ua_mkii_input_binding(&host,ch)==to);
+    assert(!strcmp(ua_mkii_input_mode(&host,ch),rec ? "rec" : "mon"));
+    dev.mixer_rb_data[0]^=BIT(6*ch);
+    dev.mkii_monitor.source_busy=true;
+    assert(!ua_mkii_rebind_input(&host,ch,to,from));
+    dev.mkii_monitor.source_busy=false;
+    assert(nbells==sent && owner==ua_mkii_input_owner(&host,ch) && owner->mkii_sequence==sequence);
+    mutex_unlock(&dev.lock);
     /* Direct-on remains bound to the admitted source after all route reads.
      * A source change must never prevent clearing an already enabled send. */
     sent=nbells;
@@ -453,7 +478,7 @@ int main(void)
 ''')
 
 
-def test_physical_ln_controls(monkeypatch):
+def ln_commands():
     # Synthetic 178-word edit. Use all 32 blocks, including the three
     # coefficient arrays and the two sequence markers, on the Mic strip.
     scalar = (24, *range(29, 42), *range(46, 51), 53, 54, 55, 58, 59)
@@ -463,8 +488,11 @@ def test_physical_ln_controls(monkeypatch):
     for row, word, count in blocks:
         data.extend([0x140003 + count, (row << 24) | word, 0, *([0] * count)])
     assert len(data) == 178
-    live.swap.run(input_source(monkeypatch) + INPUT_HELPERS +
-                  live.strips.c_words('ln_batch', data).replace('const ', '') + r'''
+    return live.strips.c_words('ln_batch', data).replace('const ', '')
+
+
+def test_physical_ln_controls(monkeypatch):
+    live.swap.run(input_source(monkeypatch) + INPUT_HELPERS + ln_commands() + r'''
 static int read_ln(struct ua_plugin_instance q, unsigned row, unsigned word, unsigned n)
 {
     u32 out[16]={};
@@ -552,10 +580,10 @@ static void controls(unsigned ch, bool record, void (*lost_receipt)(void))
         ln_batch[3]=0x7f800000;
         assert(SEND(write)==-EPERM && in->mkii_sequence==seq && nbells==sent);
         ln_batch[3]=0;
-        direct(ch,true);
-        sent=nbells;
-        assert(SEND(write)==-EADDRINUSE && nbells==sent && in->mkii_sequence==seq);
-        direct(ch,false);
+        bool monitored=seq==17;
+        if (monitored)
+            direct(ch,true);
+        unsigned calls=direct_calls;
         if (seq==17) {
             unsigned cursor=dev.dsp[1].cmd.write_ptr;
             sent=nbells;
@@ -568,7 +596,7 @@ static void controls(unsigned ch, bool record, void (*lost_receipt)(void))
             assert(dev.dsp[1].cmd.write_ptr==cursor && input_busy(ch,true));
             dev.mixer_rb_data[0]^=during_source_change;
             dev.mixer_rb_generation++;
-            assert(!input_busy(ch,true));
+            assert(input_busy(ch,true)==monitored);
         }
         if (lost_receipt) {
             /* A source change after publication is as ambiguous as a
@@ -590,11 +618,16 @@ static void controls(unsigned ch, bool record, void (*lost_receipt)(void))
             return;
         }
         assert(!SEND(write) && in->mkii_sequence==seq+3 && !in->mkii_post_taps);
+        assert(direct_calls==calls && dev.mkii_monitor.direct_mask==(monitored?BIT(ch):0));
         observe_ln(q);
         ln_batch[161]=ln_batch[177]=seq+3;
         sent=nbells;
         assert(SEND(write)==-EBUSY && nbells==sent);
         route_reads(q,ch,record,true);
+        if (monitored) {
+            assert(direct_calls==calls && destroy(&file_a,q.handle)==-EADDRINUSE);
+            direct(ch,false);
+        }
         assert(in->mkii_post_taps==15 && !input_busy(ch,true));
         check_mode(ch,record ? "rec" : "mon");
         ln_batch[161]=ln_batch[177]=seq;
@@ -611,6 +644,148 @@ int main(void)
     controls(1,true,NULL);
     controls(1,true,relock_after_publish);
     controls(0,false,source_after_publish);
+    return 0;
+}
+''')
+
+
+def test_relay_with_running_input_and_virtual(monkeypatch):
+    # Join the actual control waiter and readback observer to the live host.
+    # The monitor tests cover the register encoder and hardware mailbox.
+    panel = csrc.source('ua_mkii_panel.h')
+    monitor = csrc.source('ua_mkii_monitor.h')
+    controls = csrc.source('ua_mkii_controls.h')
+    source = input_source(monkeypatch) + INPUT_HELPERS + ln_commands()
+    source += csrc.between(csrc.source('ua_apollo.h'), '#define UA_PREAMP_GAIN_MIN_DB',
+                           '#define UA_PREAMP_PARAM_LINK')
+    source += r'''
+#define mkii_source_switch true
+static const bool mkii_desktop_insert=true;
+#define ua_mkii_hp_observe(u) ((void)0)
+#define ua_mkii_line_observe(u) ((void)0)
+#define msleep(ms) relay_tick(ms)
+static void relay_tick(unsigned ms);
+'''
+    source += csrc.between(panel, 'static bool ua_mkii_hp_live(', 'static int ua_mkii_panel_snapshot(')
+    source += csrc.extract(panel, 'struct ua_mkii_setting {') + ';\n'
+    source += csrc.between(controls, 'enum ua_mkii_control {', 'static int ua_mkii_preamp_field(')
+    source += r'''
+static struct ua_mkii_setting relay;
+static int ua_mkii_control_batch(struct ua_device *u, unsigned id, u32 value,
+                                 struct ua_mkii_setting *batch)
+{
+    assert(u->lock.held && host.mutex.held && (id==UA_MKII_MICLINE1 || id==UA_MKII_MICLINE2));
+    u32 mask=BIT(6*(id-UA_MKII_MICLINE1));
+    *batch=(struct ua_mkii_setting){0,mask,value ? mask : 0};
+    return 1;
+}
+static int ua_mkii_publish(struct ua_device *u, const struct ua_mkii_setting *batch,
+                           unsigned count, u64 expires, bool *published)
+{
+    assert(u->lock.held && !host.mutex.held && count==1 && expires==1);
+    relay=*batch;
+    *published=true;
+    return 0;
+}
+''' + '\n'.join(csrc.extract(monitor, sig + '(') for sig in (
+        'static bool ua_mkii_edit_ready', 'static bool ua_mkii_link_editable',
+        'static bool ua_mkii_input_ready', 'static u32 ua_mkii_transition_bit',
+        'void ua_mkii_monitor_readback', 'static int ua_mkii_monitor_change'))
+    live.swap.run(source + csrc.extract(controls, 'static int ua_mkii_control_request(') + r'''
+static struct ua_plugin_instance q, v, edit, peer;
+static unsigned ch, ticks;
+static void sample_panel(void)
+{
+    mutex_lock(&dev.lock);
+    dev.mixer_rb_generation++;
+    ua_mkii_monitor_readback(&dev,dev.mixer_rb_generation);
+    mutex_unlock(&dev.lock);
+}
+static void relay_tick(unsigned ms)
+{
+    const struct ua_mkii_monitor_state *s=&dev.mkii_monitor;
+    assert(ms==20 && !dev.lock.held && !host.mutex.held && !dma_locked && !timer_locked);
+    assert(s->source_busy && s->busy && !s->verified && ticks<4);
+    assert(owned(&file_a,&q)->mkii_source==ch+1);
+    if (++ticks==2) {
+        assert(s->published==1 && relay.mask==BIT(6*ch));
+        /* Before the new source is visible, the old binding still matches.
+         * Only source_busy prevents a live edit, replacement or retirement. */
+        assert(SEND(edit)==-EADDRINUSE && destroy(&file_a,q.handle)==-EADDRINUSE);
+        assert(SEND(peer)==(ch ? -EBUSY : -EADDRINUSE));
+        check_tap(&v);
+        panel_seq+=2;
+        dev.mixer_rb_data[0]=(dev.mixer_rb_data[0]&~relay.mask)|relay.value;
+        dev.mixer_rb_data[3]|=BIT(12+ch);
+    } else if (ticks==3) {
+        assert(s->preamp_transition && s->moved);
+        dev.mixer_rb_data[3]&=~BIT(12+ch);
+    }
+    sample_panel();
+}
+static void run(void)
+{
+    struct snd_pcm_runtime runtime[2]={};
+    struct snd_pcm_substream play={&dev,0,runtime}, rec={&dev,1,runtime+1};
+    direct_session(4,&rec,&play);
+    host.mkii_live_inputs=true;
+    bq_table[2054-0x800]=bq_table[2075-0x800]=0x81000000;
+    dev.mixer_rb_data[2]=BIT(16);
+    dev.mixer_rb_data[3]=26 | (26<<6);
+    sample_panel();
+    v=lane_stage(0,2075);
+    assert(!SEND(v));
+    confirm(&v);
+    q=physical(ch,!ch);
+    assert(!SEND(q) && dev.mkii_monitor.changed==dev.mixer_rb_generation+1);
+    check_route(q,ch,!ch);
+    uintptr_t ptr=(uintptr_t)ln_batch;
+    edit=(struct ua_plugin_instance){
+        .struct_size=sizeof(q), .op=UA_PLUGIN_INST_SERVICE, .handle=q.handle, .epoch=q.epoch,
+        .reserved={0,ARRAY_SIZE(ln_batch),(u32)ptr,(u64)ptr>>32}
+    };
+    ln_batch[161]=ln_batch[177]=17;
+    assert(!SEND(edit));
+    route_reads(q,ch,!ch,true);
+    ln_batch[161]=ln_batch[177]=20;
+    /* Race a peer CREATE on MIC -> LINE and a fully staged peer START
+     * on LINE -> MIC. Both must fail before touching a DSP ring. */
+    peer=physical(ch^1,true);
+    if (ch) {
+        assert(!SEND(peer));
+        peer=route_reads(peer,ch^1,true,false);
+    }
+    sample_panel();
+    struct ua_plugin_inst *owner=owned(&file_a,&q);
+    u32 head=owner->lease[owner->n_res].base;
+    unsigned sent=nbells, puts=nputs, instances=host.n_instances;
+    s64 request[]={UA_MKII_MICLINE1+ch,!ch,dev.mixer_rb_generation,1};
+    ticks=panel_seq=0;
+    assert(!ua_mkii_control_request(&dev,request));
+    assert(ticks==4 && dev.mkii_monitor.verified==1 && !dev.mkii_monitor.source_busy);
+    /* Only the Virtual SERVICE descriptor and read reached the rings. */
+    assert(nbells==sent+2 && nputs==puts+2 && host.n_instances==instances);
+    assert(owned(&file_a,&q)==owner && owner->started && owner->lease[owner->n_res].base==head);
+    assert(owner->mkii_source==2-ch && owner->mkii_sequence==20 && owner->mkii_post_taps==15);
+    assert(owner->mkii_tap_words[0]==(ch ? 4 : 0) && owner->mkii_tap_words[1]==(ch ? 0 : 4));
+    check_mode(ch,ch ? "mon" : "rec");
+    check_gains(0);
+    assert(!input_busy(ch,true));
+    if (ch)
+        assert(!destroy(&file_a,peer.handle));
+    sample_panel();
+    request[1]=ch;
+    request[2]=dev.mixer_rb_generation;
+    assert(!destroy(&file_a,q.handle) && dev.mkii_monitor.changed==dev.mixer_rb_generation+1);
+    assert(ua_mkii_control_request(&dev,request)==-ESTALE && ticks==4);
+    assert(!destroy(&file_a,v.handle) && !host.mkii_failed);
+    stop_pcm(&rec,&play);
+    stop_strips();
+    finish();
+}
+int main(void)
+{
+    for (ch=0;ch<2;ch++) run();
     return 0;
 }
 ''')
