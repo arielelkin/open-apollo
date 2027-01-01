@@ -2719,6 +2719,9 @@ class HardwareRouter:
         # (CMxMixer::AllocateDirectOutputSignal)
         self._direct_out_signals: dict[int, int] = {}
         self.on_monitor_link = None
+        # The bus layout belongs to the router. A pause or missing readback
+        # can revoke the switches, but must never reopen their input sends.
+        self._direct_monitor_buses = ()
         self.reset_direct_monitor()
         self._sync_driver_state()
 
@@ -2736,14 +2739,18 @@ class HardwareRouter:
 
     def reset_direct_monitor(self):
         """Forget the device session without writing to a lost or paused unit."""
-        self._direct_monitor_buses = ()
-        self._direct_monitor_admitted = False
+        self._direct_monitor_identified = False
+        self._direct_silence_pending = False
         self.direct_monitor_supported = False
         self._monitored_buses = set()
 
     @property
     def direct_monitor_enabled(self) -> bool:
         return bool(self._monitored_buses)
+
+    @property
+    def direct_monitor_needs_mute(self) -> bool:
+        return self.direct_monitor_enabled or self._direct_silence_pending
 
     @property
     def direct_monitor_inputs(self) -> tuple[bool, ...]:
@@ -2753,51 +2760,62 @@ class HardwareRouter:
             return ()
         return tuple(bus in self._monitored_buses for bus in profile[3])
 
-    def configure_direct_monitor(self) -> bool:
-        """Start a new session with the direct mix off, regardless of saved state."""
-        self.reset_direct_monitor()
-        return self.refresh_direct_monitor()
-
-    def _direct_monitor_ready(self) -> bool:
+    def direct_monitor_layout(self) -> tuple[int, ...]:
+        """Resolve the fixed analog layout independently of live strip availability."""
         profile = _DIRECT_MONITOR_MODELS.get(self.model.slug)
-        if (not profile or not self.model_data or self.paused or
-                not self.backend.connected or self.gate_unknown_kind() or
-                not self._has_feature(UA_FEAT_BUS_PARAM_SIDE) or
-                not self._has_feature(UA_FEAT_SYSTEM_INFO) or
-                not self._has_feature(UA_FEAT_PLUGIN_CAPS)):
-            return False
-        device, public, dsps, buses = profile
-        info = self.backend.get_system_info()
-        if isinstance(info, dict) and (info.get("device_type") != device or
-                info.get("public_type") != public or info.get("num_dsps") != dsps):
-            return False
+        if not profile:
+            return ()
+        buses = profile[3]
         # Compare the descriptor with the loaded map's metadata. A saved
         # or live DeviceName edit must never change monitoring eligibility.
         if (not self.model_data.get("model") or
                 getattr(self.state_tree, "device_name", None) != self.model_data["model"]):
-            return False
+            return ()
         table = self._input_buses()
         for ch, bus in enumerate(buses):
             name = f"ANALOG {ch + 1}"
             if (self._tree_value(f"{IN_BASE}/{ch}/Name/value") != name or
                     self._input_bus_overrides.get(name) != bus or
                     self._input_bus(ch) != bus or table.count(bus) != 1):
-                return False
-        # Gate saved faders even if the first system-info read is too
-        # early. Never enable the mix until the device and strips agree.
-        self._direct_monitor_buses = buses
+                return ()
+        return buses
+
+    def configure_direct_monitor(self) -> bool:
+        """Start a new session with the direct mix off, regardless of saved state."""
+        self.reset_direct_monitor()
+        if not self._direct_monitor_buses:
+            self._direct_monitor_buses = self.direct_monitor_layout()
+        return self.refresh_direct_monitor()
+
+    def _direct_monitor_ready(self) -> bool:
+        profile = _DIRECT_MONITOR_MODELS.get(self.model.slug)
+        if (not self._direct_monitor_buses or self.paused or
+                not self.backend.connected or self.gate_unknown_kind() or
+                not self._has_feature(UA_FEAT_SYSTEM_INFO)):
+            return False
+        device, public, dsps, _ = profile
+        info = self.backend.get_system_info()
+        if (not isinstance(info, dict) or not info.get("connected") or
+                info.get("device_type") != device or
+                info.get("public_type") != public or info.get("num_dsps") != dsps):
+            return False
+        # A previous session may have left these sends open. Once the device
+        # is identified, mute must work even before the strips become live.
+        self._direct_monitor_identified = True
         live = getattr(self.backend, "input_strips_live", None)
-        return (isinstance(info, dict) and bool(info.get("connected")) and
+        return (self.direct_monitor_layout() == self._direct_monitor_buses and
+                self._has_feature(UA_FEAT_BUS_PARAM_SIDE) and
+                self._has_feature(UA_FEAT_PLUGIN_CAPS) and
                 info.get("sample_rate") == 48000 and callable(live) and live(dsps) is True)
 
     def refresh_direct_monitor(self) -> bool:
         """Pick up strips that came online after attach or a rate change."""
+        identified = self._direct_monitor_identified
         if not self._direct_monitor_ready():
-            if self.direct_monitor_enabled:
+            if self.direct_monitor_needs_mute or (self._direct_monitor_identified and not identified):
                 self._silence_direct_monitor()
             self.direct_monitor_supported = False
         elif not self.direct_monitor_supported:
-            self._direct_monitor_admitted = True
             self.direct_monitor_supported = self._silence_direct_monitor()
         return self.direct_monitor_supported
 
@@ -2805,13 +2823,18 @@ class HardwareRouter:
         if buses is None:
             buses = self._direct_monitor_buses
         self._monitored_buses.difference_update(buses)
-        if not self._direct_monitor_admitted or self.paused or not self.backend.connected:
+        if not self._direct_monitor_identified or self.paused or not self.backend.connected:
             return False
         ok = True
         for bus in buses:
             # Even after a failure, try every remaining input and side.
             ok = self.backend.set_bus_fader(bus, 0.0, 0.0, 0.0) and ok
-        return ok
+        # A partial silence is still unconfirmed. Reconcile only zeroes on
+        # the ordinary refresh until a complete baseline succeeds.
+        if not ok or buses == self._direct_monitor_buses:
+            self._direct_silence_pending = not ok
+        # Old drivers discard the right weight even when the call succeeds.
+        return ok and self._has_feature(UA_FEAT_BUS_PARAM_SIDE)
 
     def set_direct_monitor(self, enabled: bool, channel: int | None = None) -> bool:
         """Change only the analog control-room sends for this device session."""
@@ -2854,7 +2877,7 @@ class HardwareRouter:
         """Gate sub 0 only, including pan, linked partners and solo replays."""
         if bus in self._direct_monitor_buses:
             if bus not in self._monitored_buses or not self.direct_monitor_supported:
-                if not self._direct_monitor_admitted or self.paused or not self.backend.connected:
+                if not self._direct_monitor_identified or self.paused or not self.backend.connected:
                     return False
                 return self.backend.set_bus_fader(bus, 0.0, 0.0, 0.0)
             if not (math.isfinite(left) and math.isfinite(right)):

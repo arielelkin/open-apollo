@@ -468,11 +468,21 @@ def test_direct_monitor_requires_positive_capability(tree):
     be.input_strips_live = lambda count: False
     assert not r.configure_direct_monitor()
     be.input_strips_live = lambda count: True
+    for writes in (be.bus_params, be.bus_params_r):
+        assert writes and all(sub == 0 and value == 0 for b, sub, value in writes)
+    be.clear()
     tree.set(f"{IN}/1/Name/value", "VIRTUAL 1")
     assert not r.configure_direct_monitor()
-    assert not be.bus_params and not be.bus_params_r
+    assert be.bus_params == be.bus_params_r == [(i, 0, 0.0) for i in range(4)]
+    be.clear()
     r.on_set(f"{IN}/0/FaderLevel/value", 0.0)
-    assert be.bus_params[0][2] > 0  # legacy mixer behavior
+    # This router already reserved the analog layout. Loss of eligibility
+    # must not silently open the mix while the user is waiting for strips.
+    for writes in (be.bus_params, be.bus_params_r):
+        assert [v for b, s, v in writes if b == s == 0] == [0.0]
+    ordinary, be = monitor_router(tree)
+    ordinary.on_set(f"{IN}/0/FaderLevel/value", 0.0)
+    assert be.bus_params[0][2] > 0
 
 
 def test_direct_monitor_only_gates_analog_cr(tree):
@@ -572,7 +582,13 @@ def test_direct_monitor_late_strips_and_rate_change(tree, early):
     assert not r.configure_direct_monitor()
     r._handle_solo_recalc()
     assert not r.set_direct_monitor(True) and not r.set_direct_monitor(False)
-    assert not any(b < 4 and s == 0 for b, s, v in be.bus_params)
+    for writes in (be.bus_params, be.bus_params_r):
+        guarded = [(b, v) for b, s, v in writes if b < 4 and s == 0]
+        if early == "strips":
+            # First identification, mix replay and explicit OFF.
+            assert guarded == [(i, 0.0) for i in range(4)] * 3
+        else:
+            assert not guarded
     be.input_strips_live = lambda count: True
     be.system_info = info
     assert r.refresh_direct_monitor() and r.set_direct_monitor(True)
@@ -588,6 +604,23 @@ def test_direct_monitor_late_strips_and_rate_change(tree, early):
     be.connected = False
     be.clear()
     assert not r.set_direct_monitor(False) and not be.bus_params
+
+
+def test_direct_monitor_failed_silence_on_strip_loss(tree):
+    r, be = monitor_router(tree)
+    assert r.configure_direct_monitor() and r.set_direct_monitor(True)
+    write = be.set_mixer_bus_param
+    be.set_mixer_bus_param = lambda *a, **k: False
+    be.system_info["sample_rate"] = 96000
+    assert not r.refresh_direct_monitor()
+    assert not r.direct_monitor_enabled and r.direct_monitor_needs_mute
+    be.set_mixer_bus_param = write
+    be.clear()
+    assert not r.refresh_direct_monitor()
+    assert be.bus_params == be.bus_params_r == [(i, 0, 0.0) for i in range(4)]
+    be.clear()
+    assert not r.refresh_direct_monitor()
+    assert not be.bus_params and not be.bus_params_r
 
 
 def test_direct_monitor_partial_write_refused(tree):

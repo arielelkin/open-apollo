@@ -568,8 +568,20 @@ fn writes_switch_opens_the_engine_connection() {
 }
 
 #[test]
+fn live_strips_alone_keep_ordinary_mixer() {
+    let Some(r) = Rig::start(&["--live-strips"]) else { return };
+    assert_eq!(r.m.direct_monitor(IN0), None);
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tools/oa-daemon-client.py");
+    let output = std::process::Command::new(std::env::var("OA_TEST_PYTHON").unwrap_or_else(|_| "python3".into()))
+        .arg("-B").arg(&script)
+        .args(["--host", "127.0.0.1", "--port", &r.d.port.to_string(), "direct", "--input", "1", "status"])
+        .output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+}
+
+#[test]
 fn direct_monitor_shared_by_console_and_cli() {
-    let Some(mut r) = Rig::start(&["--live-strips"]) else { return };
+    let Some(mut r) = Rig::start(&["--live-strips", "--independent-monitoring"]) else { return };
     assert_eq!(r.m.direct_monitor(IN0), Some((false, true)));
     let action = Action::Tap(id(IN0, Control::DirectMonitor(true)));
     r.m.apply(&action);

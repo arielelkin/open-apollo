@@ -11,11 +11,15 @@ works without that installation.
 
 ## Direct monitoring
 
-The shared mixer starts each supported device session with direct monitoring
-off. **MON** on an analog input strip controls just that input's send
-to MON L/R. Turning it off leaves recording, DAW playback and the channel mix
-intact. It stays off on a new connection, including `--preserve-hardware`.
-DAW software monitoring is separate.
+The ordinary mixer uses the existing channel faders, pan, mute and solo
+for the control-room mix, including with live DSP strips or hosting enabled.
+The Twin MkII desktop starts its separate input sends off as before.
+
+On the x4 and Twin X Gen 2 DUO, start the PCIe mixer with
+`--independent-monitoring` to opt into a separate **MON** switch for each
+analog input. Each starts off on every connection and resume, including
+with `--preserve-hardware`. Switching it off leaves recording, DAW
+playback and the stored mix intact. DAW software monitoring is separate.
 
 ```sh
 python3 tools/oa-daemon-client.py direct
@@ -24,15 +28,12 @@ python3 tools/oa-daemon-client.py direct --input 1 on
 python3 tools/oa-daemon-client.py direct --input 1 off
 ```
 
-The x4 and Twin X Gen 2 Duo use the existing strip faders at 48 kHz when
-the device map and driver report compatible live strips. The switch
-requires Console writes enabled. The mixer reports its configuration.
-These paths have software coverage and await physical verification.
-Other models retain their existing routing when capability is unknown.
-Renaming a device does not change its monitoring support. A custom device
-map needs a top-level `device_name` matching the model descriptor. With a
-missing or mismatched name, existing fader routing applies and saved
-faders can send audio to the monitors.
+Opt-in needs an identified device and a matching analog map at startup.
+The switch requires Console writes enabled, 48 kHz and compatible live
+strips. If these hardware conditions are lost, the mixer reports the
+switch unavailable and does not restore the send automatically. An unknown
+state cannot confirm silence. These two models have software coverage
+only for the new switches.
 
 ## Front panel
 

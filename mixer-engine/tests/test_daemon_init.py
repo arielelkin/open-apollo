@@ -44,7 +44,7 @@ def test_direct_monitor_runtime(tree, preserve):
     from ua_mixer_daemon import DIRECT_AVAILABLE, DIRECT_MONITOR, Command
 
     router, backend = monitor_router(tree)
-    d = MixerDaemon(tree, router, preserve_hardware=preserve)
+    d = MixerDaemon(tree, router, preserve_hardware=preserve, independent_monitoring=True)
     c = FakeClient()
     path = DIRECT_MONITOR + "/value"
 
@@ -86,6 +86,87 @@ def test_direct_monitor_runtime(tree, preserve):
     assert tree.get_value(path) == "off"
     d._device_lost(1.0)
     assert tree.get_value(path) == "unknown" and "error" in request("on")
+
+
+def test_ordinary_session_rejects_direct_edits(tree):
+    from test_router_models import monitor_router
+    from ua_mixer_daemon import DIRECT_AVAILABLE, DIRECT_MONITOR, Command
+
+    router, backend = monitor_router(tree)
+    d = MixerDaemon(tree, router, preserve_hardware=True)
+    c = FakeClient()
+    backend.clear()
+    assert tree.get_prop_dict(DIRECT_AVAILABLE) is None
+    for path in (DIRECT_MONITOR, "/devices/0/inputs/0/DirectMonitor"):
+        assert tree.get_prop_dict(path) is None
+        d._dispatch_cmd(c, Command("set", path + "/value", "on", raw_params={"func_id": "1"}))
+        assert "error" in c.messages()[-1]
+    assert not backend.bus_params and not backend.bus_params_r
+
+
+def test_opted_in_resume_requires_fresh_capabilities(tree):
+    from test_router_models import monitor_router
+    from ua_mixer_daemon import DIRECT_MONITOR
+    from hardware import UA_FEAT_BUS_PARAM_SIDE
+
+    router, backend = monitor_router(tree)
+    d = MixerDaemon(tree, router, independent_monitoring=True)
+    assert router.set_direct_monitor(True)
+    backend.clear()
+    d._on_device_paused()
+    assert backend.bus_params == backend.bus_params_r == [(i, 0, 0.0) for i in range(4)]
+    backend.features &= ~UA_FEAT_BUS_PARAM_SIDE
+    backend.clear()
+    d._on_device_resumed()
+    tree.set("/devices/0/inputs/0/Mute/value", False)
+    tree.set("/devices/0/inputs/0/FaderLevel/value", -3.0)
+    assert tree.get_value(DIRECT_MONITOR + "/value") == "unknown"
+    for writes in (backend.bus_params, backend.bus_params_r):
+        guarded = [(b, value) for b, sub, value in writes if b < 4 and sub == 0]
+        assert guarded and not any(value for _, value in guarded)
+    backend.features |= UA_FEAT_BUS_PARAM_SIDE
+    backend.clear()
+    d._poll_driver_rate(force=True)
+    assert tree.get_value(DIRECT_MONITOR + "/value") == "off"
+    assert backend.bus_params == backend.bus_params_r == [(i, 0, 0.0) for i in range(4)]
+
+
+@pytest.mark.parametrize("reason", ["rate", "strips", "plugin-caps", "delayed"])
+def test_unavailable_switches_allow_silence_only(tree, reason):
+    from hardware import UA_FEAT_PLUGIN_CAPS
+    from test_router_models import monitor_router
+    from ua_mixer_daemon import DIRECT_MONITOR
+
+    router, backend = monitor_router(tree)
+    if reason == "rate":
+        backend.system_info["sample_rate"] = 96000
+    elif reason == "strips":
+        backend.input_strips_live = lambda count: False
+    elif reason == "plugin-caps":
+        backend.features &= ~UA_FEAT_PLUGIN_CAPS
+    else:
+        backend.connected = False
+    d = MixerDaemon(tree, router, independent_monitoring=True, preserve_hardware=True)
+    if reason == "delayed":
+        backend.connected = True
+        router.on_set("/devices/0/inputs/0/FaderLevel/value", 0.0)
+        assert not any(b == 0 and sub == 0 for b, sub, gain in backend.bus_params)
+        backend.input_strips_live = lambda count: False
+        backend.get_device_info = lambda: dict(device_type=0x1F, serial=0xABCD)
+        assert d._device_ready()
+    assert tree.get_value(DIRECT_MONITOR + "/value") == "unknown"
+    assert not router.set_direct_monitor(True)
+    for writes in (backend.bus_params, backend.bus_params_r):
+        guarded = [(b, v) for b, s, v in writes if b < 4 and s == 0]
+        assert set(guarded) == {(i, 0.0) for i in range(4)}
+    for mute in (False, True):
+        backend.clear()
+        router.on_set("/devices/0/inputs/0/Mute/value", mute)
+        for writes in (backend.bus_params, backend.bus_params_r):
+            assert [v for b, s, v in writes if b == s == 0] == [0.0]
+    backend.clear()
+    assert not router.set_direct_monitor(False)
+    assert backend.bus_params == backend.bus_params_r == [(i, 0, 0.0) for i in range(4)]
 
 
 def mon_level_calls(backend):

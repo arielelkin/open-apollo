@@ -28,6 +28,7 @@ class TwinMkII:
                 state.add_runtime_property(path, dict(type=kind, value=None, readonly=True, **metadata))
 
         add("/devices/0/FrontPanelFocus", "string")
+        add("/devices/0/DirectMonitor", "string")
         for base in self.inputs:
             add(base + "/DirectMonitor", "string")
         # A physical HP encoder with no software knob in the device map.

@@ -297,6 +297,7 @@ def main():
     parser.add_argument("--stereo-sends", action="store_true")
     parser.add_argument("--live-strips", action="store_true",
                         help="report a 48 kHz x4 with live input strips")
+    parser.add_argument("--independent-monitoring", action="store_true")
     parser.add_argument("--catalogue", type=Path,
                         help="overlay this ua-catalogue folder (a synthetic "
                              "one for browser tests; see ua_catalogue.py)")
@@ -381,6 +382,7 @@ def main():
         "fake-hw-log", lambda path, value: log({"tree": path, "value": value}))
 
     daemon = MixerDaemon(state, router, "127.0.0.1", args.port, helper_port=0,
+                         independent_monitoring=args.independent_monitoring,
                          sessions_dir=Path(scratch.name) / "sessions",
                          presets_dir=Path(scratch.name) / "presets",
                          catalogue=catalogue)

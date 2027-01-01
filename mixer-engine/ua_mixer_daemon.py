@@ -61,6 +61,7 @@ from hardware import (CLOCK_CONTROL_PATHS, CUE_34_OFF_RATE, effective_cue_count,
                       DRIVER_PARAM_CLOCK_SOURCE,
                       DRIVER_PARAM_SAMPLE_RATE, DRIVER_PARAM_TRANSPORT_RUNNING,
                       MONITOR_READBACK_FLAGS, PREAMP_READBACK_FLAGS,
+                      UA_FEAT_BUS_PARAM_SIDE, UA_FEAT_SYSTEM_INFO,
                       HardwareBackend, HardwareRouter, clock_source_names, encode_monitor_level,
                       device_clock_menu, isolated_panel_probe,
                       fader_db_to_tapered, monitor_hw_to_db, normalize_global,
@@ -689,7 +690,7 @@ class MixerDaemon:
                  plugin_remote_backend=None, plugin_hosting: bool = False,
                  sessions_dir=None, software_only: bool = False,
                  presets_dir=None, factory_presets=None,
-                 catalogue=None):
+                 catalogue=None, independent_monitoring: bool = False):
         self.state = state
         self._direct_inputs = {}
         # Plugin hosting is inert unless a backend is injected: without one,
@@ -881,17 +882,20 @@ class MixerDaemon:
         # saved mix is what the Console shows, so it is pushed as usual (a
         # reboot or power cycle while the daemon was down left the DSP
         # running something else).
-        # Direct monitoring, like the rest of the input mix, is applied
-        # even on a preserved attach. It never follows saved mixes or undo.
-        state.add_runtime_property(DIRECT_MONITOR,
-                                   {"type": "string", "value": "unknown", "readonly": True})
-        state.add_runtime_property(DIRECT_AVAILABLE,
-                                   {"type": "bool", "value": False, "readonly": True})
-        self._direct_router = hw_router if isinstance(hw_router, HardwareRouter) and not software_only else None
-        if self._direct_router is not None:
-            self._add_direct_inputs(len(self._direct_router.direct_monitor_inputs))
-            self._direct_router.on_monitor_link = self._publish_direct_monitor
-        if self._hw_online:
+        # Live strips and plug-in hosting don't opt the user into a second
+        # monitor switch. Ordinary sessions always use the channel mix.
+        self._direct_router = None
+        if independent_monitoring:
+            if (software_only or not isinstance(hw_router, HardwareRouter)
+                    or not hw_router.direct_monitor_layout()):
+                raise ValueError("Independent monitoring requires a supported input layout")
+            self._direct_router = hw_router
+            state.add_runtime_property(DIRECT_MONITOR,
+                                       {"type": "string", "value": "unknown", "readonly": True})
+            state.add_runtime_property(DIRECT_AVAILABLE,
+                                       {"type": "bool", "value": False, "readonly": True})
+            self._add_direct_inputs(len(hw_router.direct_monitor_inputs))
+            hw_router.on_monitor_link = self._publish_direct_monitor
             self._sync_direct_monitor(attach=True)
         self._preserve_session = False
         if preserve_hardware and self._hw_online and not getattr(state, "restored", 0):
@@ -2778,6 +2782,8 @@ class MixerDaemon:
         log.info("Device paused for system suspend: hardware writes stopped")
         self._cancel_settle()
         self.commands.on_pause()
+        if self._direct_router and self._direct_router.direct_monitor_needs_mute:
+            self._direct_router.set_direct_monitor(False)
         self._set_hw_paused(True)
         self._sync_direct_monitor(reset=True)
 
@@ -5087,8 +5093,10 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
                              "only the plug-ins on device_maps/native_known_good.json")
     parser.add_argument("--preserve-hardware", action="store_true",
                         help="On initial attach without saved state skip the "
-                             "init sequence. The input mix is still applied, "
-                             "with direct monitoring off on supported models.")
+                             "init sequence. The input mix is still applied.")
+    parser.add_argument("--independent-monitoring", action="store_true",
+                        help="Use separate analog input monitor switches on supported "
+                             "devices. Each starts off, including on preserved attach.")
     parser.add_argument("--no-metering", action="store_true",
                         help="Do not open a meter source (PipeWire/ALSA "
                              "capture or readback); meters read silence")
@@ -5147,6 +5155,9 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
                         help="Read-only factory .fxp/.uadchannel directory")
     args = parser.parse_args()
     stereo = args.stereo_session is not None
+    if args.independent_monitoring and (stereo or args.observe_panel is not None
+                                        or args.no_hardware or args.usb):
+        parser.error("--independent-monitoring needs the PCIe mixer")
     if args.monitor_socket and (not stereo or not args.monitor_socket.is_absolute()):
         parser.error("--monitor-socket requires --stereo-session and an absolute socket path")
     if args.bench_inputs and (args.stereo_owner != "h5" or not args.monitor_socket):
@@ -5325,6 +5336,12 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     elif args.no_hardware:
         log.info("Software-only mode (--no-hardware)")
 
+    if args.independent_monitoring and (
+            not info or not hw_router.direct_monitor_layout() or
+            not backend.has_feature(UA_FEAT_SYSTEM_INFO) or not backend.has_feature(UA_FEAT_BUS_PARAM_SIDE)):
+        parser.error("--independent-monitoring requires an identified device "
+                     "and a supported stereo bus layout")
+
     native_backend = native_transactions = native_attach = plugin_maps = None
     native_preparing = {}
     native_reason = ""
@@ -5378,6 +5395,7 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
                          network_id=network_id,
                          loaded_map=None if args.device_map else device_map,
                          preserve_hardware=args.preserve_hardware,
+                         independent_monitoring=args.independent_monitoring,
                          sessions_dir=args.sessions_dir,
                          software_only=args.no_hardware,
                          presets_dir=args.presets_dir,
