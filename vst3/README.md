@@ -568,6 +568,21 @@ dry mix and bypass keep their original delay. The worker can hold an
 established digital silence during a graph change. Missing program audio
 still interrupts the insert. Each release reports DAW-side failures.
 
+On the desktop broker, `lag=0` means the return failed calibration.
+A mismatched stereo pair also prevents activation. For each rejected
+lane the broker logs the full capture peak and the strongest candidate
+for each marker, including inverted candidates. The lag is in frames.
+The projection is the signed mean sample level along the marker, and
+the correlation is normalized for level. Both account for the second
+marker's reversed polarity. Strong negative correlations at the same
+nonzero lag on both markers suggest inversion. A negative second marker
+alone may be a late first marker landing in the second search window.
+Noise alone can produce a nonzero candidate lag. Compare the lags and
+correlations of both markers. A capture peak by itself cannot distinguish
+an out-of-window return from unrelated audio. Each marker
+must still meet the original positive polarity, level, correlation and
+timing requirements. No waveform is logged.
+
 If a DAW callback gap exhausts an established mono insert's send queue,
 the plug-in counts the interruption and tries one fresh run on its next
 callback. This requires the same live lease and excludes reverb. The

@@ -495,13 +495,29 @@ class LiveBroker {
         slot.lag = slot.calibration.measure();
         std::fprintf(stderr, "live seq=%u class=%u lag=%u frames lane=%u\n", slot.sequence,
                      slot.title ? slot.title->code : 0, slot.lag, slot.calibration.lane + 1);
-        if (slot.title && slot.title->stereo) {
-            const auto other = slots[slot.calibration.lane + 1].calibration.measure();
+        const bool stereo = slot.title && slot.title->stereo;
+        auto other = slot.lag;
+        if (stereo) {
+            other = slots[slot.calibration.lane + 1].calibration.measure();
             std::fprintf(stderr, "live seq=%u stereo right lag=%u frames\n", slot.sequence, other);
-            if (slot.lag != other)
-                return false;
         }
-        return slot.lag != 0;
+        if (slot.lag && slot.lag == other)
+            return true;
+
+        // Only the broker inspects a rejected pilot. Include both bursts
+        // even when measure() short-circuited on the first one.
+        for (unsigned side = 0; side < (stereo ? 2u : 1u); ++side) {
+            const auto& probe = slots[slot.calibration.lane + side].calibration;
+            const auto first = probe.readout(probe.first);
+            const auto second = probe.readout(probe.second);
+            std::fprintf(stderr, "live seq=%u lane=%u rejected pilot capture_peak=%.8g "
+                         "first_lag=%u first_projection=%.8g first_corr=%.8g "
+                         "second_lag=%u second_projection=%.8g second_corr=%.8g\n",
+                         slot.sequence, probe.lane + 1, probe.capturePeak(),
+                         first.lag, first.projection, first.correlation,
+                         second.lag, second.projection, second.correlation);
+        }
+        return false;
     }
 
     bool isolated(const LiveSlot& slot) const {
