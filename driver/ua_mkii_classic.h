@@ -464,7 +464,7 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 		{ .id = 2066, .first_sequence = 397, .stereo = true,
 		  .pin = "06da0805789e263a83d3edfa6904627fdb56157e37560d0d29a7840a14c8c07e" },
 		{ .id = 2064, .first_sequence = 28, .stereo = true,
-		  .pin = "37d9ca62e73dd8b648a969b80d09e2ea0bc313d80c88b69c1086cfdf1776b9f9" },
+		  .pin = "59ab753347f8178c5cf5f83ae60d9a59e4e41b58d6876e9d5ccf56e2772067d1" },
 		{ .id = 2169, .first_sequence = 6, .stereo = true,
 		  .pin = "85306b28ee3f8d89eaa81e852bfd247a18de7cf36780d468256c386d520adfa7" },
 		{ .id = 2122, .first_sequence = 68, .stereo = true,
@@ -515,7 +515,7 @@ static const struct ua_mkii_classic *ua_mkii_live_recipe(
 		{ .id = 2066, .first_sequence = 397,
 		  .pin = "63eb2552ae8bdeeec51a186653a721408a64f5a4cf1e0fe016effff630074c73" },
 		{ .id = 2064, .first_sequence = 28,
-		  .pin = "53d919d0014bb00f7872b1b5811f0fde01790450ac1e1c57235ba27505f83ea4" },
+		  .pin = "4156266710bf7ab850a1a5379d3f5f8a649632511779247ee8cd0b5e1f095401" },
 		{ .id = 2153, .first_sequence = 1,
 		  .pin = "a67723b90f093c6d7bb793004f45391caf437c7551c0aac74a4cf8e61c0846ab" },
 		{ .id = 2077, .first_sequence = 24,
@@ -700,9 +700,13 @@ static bool ua_classic_read(const struct ua_mkii_classic *p, u32 row, u32 word, 
 		{6,343,2}, {6,346,1}, {6,349,1}, {6,349,7}, {6,350,1}, {6,351,4}, {6,355,1},
 		{6,371,4}, {6,529,2}, {7,7,2}, {7,10,1}, {14,10,2}, {15,10,2},
 	};
+	/* The complete CS-1 callback also initializes the EQ, dynamics
+	 * and reflection blocks. Verify them only on the staged instance. */
 	static const struct ua_classic_span cs1_init[] = {
-		{6,12,10}, {6,23,16}, {6,39,16}, {6,55,16}, {6,71,3}, {6,98,4}, {6,105,16},
-		{6,121,3}, {6,125,6}, {6,136,1}, {6,139,2}, {6,158,16}, {6,174,4}, {22,3,3},
+		{6,5,4}, {6,12,10}, {6,23,16}, {6,39,16}, {6,55,16}, {6,71,3}, {6,77,1}, {6,80,8},
+		{6,98,4}, {6,105,16}, {6,121,3}, {6,125,6}, {6,136,1}, {6,139,2}, {6,151,4},
+		{6,158,16}, {6,174,4}, {6,181,4}, {6,201,2}, {6,208,2},
+		{21,3,3}, {21,7,16}, {21,23,9}, {22,3,3},
 		{22,7,16}, {22,23,9}, {23,3,3}, {23,7,16}, {23,23,9}, {26,3,3}, {26,7,16},
 		{26,23,9}, {29,3,3}, {29,7,16}, {29,23,9},
 	};

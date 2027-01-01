@@ -867,14 +867,21 @@ startup words in both layouts. Resuming delay again also advances the
 two delay sequence markers past 27, invalidating the first Mix edit.
 
 The mapper invalidates cached CS-1 profiles. Regenerate both widths
-from the matching installation. The replacement profiles passed offline
-composition and control replay only. They require a matching set of
-startup, control-bank and driver pins and ten additional staged read
-spans. The current kernel and desktop reject these new profiles.
-The previously pinned startup was incomplete and timed out on the
-first read after stereo START. Keep CS-1 off hardware until the matched candidate has
-been reviewed for a stopped, isolated load. Do not mix the generations
-or relax readback checks.
+from the matching installation. This candidate replaces the desktop
+and driver pins together and permits ten additional read spans before
+START only. It rejects the earlier incomplete plan, which timed out on
+the first read after stereo START. Post-START readbacks, live edits,
+licensing and release requirements are unchanged.
+
+The host verifies 35 CS-1 spans before START, plus the shared route,
+strip and width checks. The provider omits sentinel and header positions
+from readback. Offline command replay covers all 306 mapped words. It
+does not establish the running DSP state.
+
+Keep CS-1 out of ordinary sessions pending a reviewed, isolated load
+with DAW playback stopped. The driver requires running, silent, 48 kHz
+four-lane duplex audio during this check. Do not mix the generations or
+relax readback checks.
 
 ### Stereo Teletronix optical compressors
 

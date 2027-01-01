@@ -104,11 +104,11 @@ _PINS = {
     ),
     "cs1st": (
         Profile(58, 2064,
-                "094f301804fda2b8a6322b5d60fa629bccf3eb9f0b99f1ebf08f1ba35b281ab3",
-                "841cfad0cfef29b719e67604953dbdd9f95a0a75398f740fce4a5268aca3ca07"),
+                "1c9c1a6f876cbba5e1aed19171f1c63039ec47942ab12bfe8f72326e23a76ded",
+                "683068d4522287c7bf31e36656531ad409e7b505cb4b5507009de13bcc52831e"),
         Profile(58, 2064,
-                "714a11d85b6b1c8ead51f04146dd0cf65b2d244e2cb063aff39f3ec6ff2e9192",
-                "9ebe333803092673ddbfca7ccea12985ae42471f1847f3014e23f479baf36798"),
+                "ae888f498a2698f8d1d43c9c0c5e9e43829f141ab805b6db138e95d16e04587a",
+                "8fc967febd416fa152f3a5dbf85e3b98198a450f08970d39ef8a8275b90f3ddf"),
     ),
     "rawst": (
         Profile(59, 2169,

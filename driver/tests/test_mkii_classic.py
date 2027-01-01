@@ -352,6 +352,21 @@ static void grid_checks(void)
     assert(!GRID(mode,1));
     assert(ua_classic_read(&p,6,341,4,true,true) && !ua_classic_read(&p,6,341,3,true,true));
     p.id = 2064;
+    const struct ua_classic_span cs1_cold[] = {
+        {6,5,4}, {6,77,1}, {6,80,8}, {6,151,4}, {6,181,4}, {6,201,2}, {6,208,2},
+        {21,3,3}, {21,7,16}, {21,23,9},
+    };
+    for (unsigned i=0; i<ARRAY_SIZE(cs1_cold); i++) {
+        struct ua_classic_span s = cs1_cold[i];
+        assert(ua_classic_read(&p,s.row,s.word,s.count,false,false));
+        assert(!ua_classic_read(&p,s.row,s.word-1,s.count,false,false));
+        assert(!ua_classic_read(&p,s.row,s.word+1,s.count,false,false));
+        if (s.count > 1)
+            assert(!ua_classic_read(&p,s.row,s.word,s.count-1,false,false));
+        assert(!ua_classic_read(&p,s.row,s.word,s.count+1,false,false));
+        assert(!ua_classic_read(&p,s.row,s.word,s.count,false,true));
+        assert(!ua_classic_read(&p,s.row,s.word,s.count,true,true));
+    }
     u32 mix[] = {W(6,105,28), 0x140007, 0x06000074, 0, 0, 0, 0, 0,
                  W(6,120,0x3f800000), W(6,121,0), W(6,122,28)};
     assert(GRID(mix,28) && delta == 3 && !GRID(mix,29));
