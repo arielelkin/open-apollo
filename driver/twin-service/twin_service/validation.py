@@ -5,7 +5,7 @@ import re
 import struct
 from typing import NamedTuple
 
-from .profile import INPUT_FX, INPUT_FX_CODES, PAIRED, PINS, PRECISION, RATE, need, valid_chain
+from .profile import INPUT_FX, INPUT_FX_CODES, NEVE88, PAIRED, PINS, PRECISION, RATE, need, valid_chain
 
 GEOM = (
     "registers: size 00004000 0000a9b9 00001fff 00ff51b0 "
@@ -310,7 +310,7 @@ class Insert(NamedTuple):
         writes = sum(p.startup.writes for p in profiles) - 7 * extra + self.key.endswith("-mon")
         tx = modules - (11 if self.canceled else 16) * extra
         need(sum(self.input_edits) == self.edits and min(self.input_edits, default=-1) >= 0
-             and ("1176" in names or not self.polls), "invalid chain controls")
+             and ("1176" in names or NEVE88.intersection(names) or not self.polls), "invalid chain controls")
         offset = 0
         for p, refused in zip(profiles, (self.input_refusals, *self.other_refusals)):
             need(refused >= 0, "invalid chain refusal")
@@ -334,7 +334,7 @@ class Insert(NamedTuple):
             writes = start.writes + (mode == "mon")
             if self.input_edits:
                 need(len(self.input_edits) == len(profile.edits) and min(self.input_edits) >= 0
-                     and sum(self.input_edits) == self.edits and (key == "1176" or not self.polls),
+                     and sum(self.input_edits) == self.edits and (key == "1176" or key in NEVE88 or not self.polls),
                      "invalid input controls")
                 tx += self.input_refusals * profile.before_write
                 for count, (reads, blocks) in zip(self.input_edits, profile.edits):
@@ -853,12 +853,35 @@ def input_source(text, index):
     return match[0] if len(match) == 1 else None
 
 
-def input_ready(text, index, *, loading):
+def input_edit_source(text, index, mode, previous):
+    """Only a confirmed driver binding can move a live strip to a new source."""
+    if previous not in ("0", "1") or not input_ready(text, index, loading=True, editing=True):
+        return None
+    source = input_source(text, index)
+    if source == previous and "input_fx_source" not in text:
+        return source  # Older drivers pin the source at LOAD.
+    try:
+        panel_fields(text, "relay_mode", "parked_pair")
+        panel_fields(text, "input_fx_live_edit", "1")
+        panel_fields(text, rf"input_fx[ \t]+{index + 1}", mode)
+        panel_fields(text, rf"input_fx_source[ \t]+{index + 1}", "line" if source == "1" else "mic")
+        if source != previous and not control_count(text):
+            return None
+    except RuntimeError:
+        return None
+    return source
+
+
+def input_ready(text, index, *, loading, editing=False):
     """Cached preflight only. The driver must repeat the checks under lock."""
     need(index in (0, 1), "unsupported input")
     try:
         panel_fields(text, "readback", r"generation [1-9][0-9]*")
-        panel_fields(text, "direct", rf"monitor (?:off|input{2 - index})")
+        route, = panel_fields(text, "direct", r"monitor (off|input1|input2|on)")
+        if route[1] not in ("off", f"input{2 - index}"):
+            if not (editing and loading):
+                return False
+            panel_fields(text, "input_fx_live_edit", "1")
         if not loading:
             return True
         switches, inputs = preamp_fields(text)

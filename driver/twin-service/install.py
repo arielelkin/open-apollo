@@ -16,7 +16,7 @@ sys.path.insert(0, str(HERE))
 
 from twin_service.profile import (
     FW, HOLD, INPUT_FX, MOD, MODULE, NEVE88, PAIRED, PHYSICAL_CLASSICS, PINS, PRECISION, PROTOCOL, ROOT, RULE, SOCKET,
-    input_profiles, need,
+    NEVE_METER_SPECS, input_profiles, need,
 )
 from twin_service.trusted import (
     check_conflicts, check_module, check_tools, clear_staging, locked, run, trusted,
@@ -30,10 +30,12 @@ UNITS = (NAME, "open-apollo-twin@.service")
 CODE = ("__init__.py", "profile.py", "validation.py", "trusted.py", "worker.py")
 SYSTEMCTL = "/usr/bin/systemctl"
 PRECISION_DAW_MARKER = "desktop-precision-daw-v2"
+LOAD_STATUS_MARKER = "desktop-load-status-v2"
 AUTHORIZATIONS = ("idle-clock", "mic-gain", "preamp-edits", "preamp-relays", "desktop-1176", "desktop-live",
                   "desktop-live-2", "desktop-live-4", "desktop-live-direct", "desktop-live-inputs",
                   "desktop-live-controls", "desktop-live-chains", "desktop-live-neve", "desktop-precision",
-                  PRECISION_DAW_MARKER, *("desktop-input-" + key for key in sorted(PHYSICAL_CLASSICS)))
+                  "desktop-neve-meters", PRECISION_DAW_MARKER, LOAD_STATUS_MARKER,
+                  *("desktop-input-" + key for key in sorted(PHYSICAL_CLASSICS)))
 HOST = ("desktop_1176.py", "hardware.py", "model_features.py", "plugin_driver.py",
         "plugin_license.py", "legacy_1176.py", "legacy_1176_table.py", "vst3_1176.py")
 CHAIN_HOST = ("desktop_chain.py", "native_carrier.py")
@@ -128,7 +130,7 @@ def precision_daw_eligible(markers):
 
 def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
             allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None, classics=(),
-            live_inserts=False, live_lanes=1, live_direct=False, live_inputs=None, precision=False):
+            live_inserts=False, live_lanes=1, live_direct=False, live_inputs=None, precision=False, neve_meter_specs=None):
     """Only these files can be installed. The admin trusts the checkout and its build."""
     selected = any(folder.name in PRECISION for folder in classics)
     need(selected is precision, "Precision profiles require --precision and a matching --classic")
@@ -155,6 +157,8 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
          "multiple lanes require --live-inserts")
     if live_lanes > 1:
         files[ROOT / f"desktop-live-{live_lanes}"] = (pin, 0o600)
+        if live_lanes == 4:
+            files[ROOT / LOAD_STATUS_MARKER] = (pin, 0o600)
     if live_direct:
         need(live_inserts, "direct sends with inserts require --live-inserts")
         files[ROOT / "desktop-live-direct"] = (pin, 0o600)
@@ -250,6 +254,15 @@ def payload(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
         # and four-lane grid support before writing this final marker.
         if precision_daw_eligible({path.name for path in files if path.parent == ROOT}):
             files[ROOT / PRECISION_DAW_MARKER] = (pin, 0o600)
+    if neve_meter_specs is not None:
+        need(ROOT / "neve_table.py" in files and not neve_meter_specs.is_symlink(),
+             "meter diagnostics require Neve profiles and a local specs directory")
+        for keys, name, expected in NEVE_METER_SPECS.values():
+            if any(ROOT / ("desktop-" + k) in files for k in keys):
+                data = read_file(neve_meter_specs / name)
+                need(hashlib.sha256(data).hexdigest() == expected, f"wrong 88RS meter digest for {name}")
+                files[ROOT / name] = (data, 0o600)
+        files[ROOT / "desktop-neve-meters"] = (pin, 0o600)
     return files
 
 
@@ -271,13 +284,13 @@ def discard(created):
 
 def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_gain=False,
                allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None, classics=(),
-               live_inserts=False, live_lanes=1, live_direct=False, live_inputs=None, precision=False):
+               live_inserts=False, live_lanes=1, live_direct=False, live_inputs=None, precision=False, neve_meter_specs=None):
     """Build the same tree for offline staging and installation. Never overwrite."""
     files = payload(uid, firmware, allow_idle_clock=allow_idle_clock,
                     allow_mic_gain=allow_mic_gain, allow_preamp_edits=allow_preamp_edits,
                     allow_preamp_relays=allow_preamp_relays, legacy1176=legacy1176,
                     classics=classics, live_inserts=live_inserts, live_lanes=live_lanes,
-                    live_direct=live_direct, live_inputs=live_inputs, precision=precision)
+                    live_direct=live_direct, live_inputs=live_inputs, precision=precision, neve_meter_specs=neve_meter_specs)
 
     def at(path):
         return path if stage is None else stage / path.relative_to("/")
@@ -331,6 +344,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
                              reve=ROOT / "desktop-reve" in files,
                              input_reve=ROOT / "desktop-input-reve" in files,
                              precision=ROOT / "desktop-precision" in files,
+                             neve_meters=ROOT / "desktop-neve-meters" in files,
                              input_classics=any(ROOT / ("desktop-input-" + k) in files for k in PHYSICAL_CLASSICS),
                              neve88=ROOT / "neve_table.py" in files)
             if stage is None:
@@ -343,7 +357,7 @@ def write_tree(uid, firmware, stage=None, *, allow_idle_clock=False, allow_mic_g
 
 def install(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
             allow_preamp_edits=False, allow_preamp_relays=False, legacy1176=None, classics=(),
-            live_inserts=False, live_lanes=1, live_direct=False, live_inputs=None, precision=False):
+            live_inserts=False, live_lanes=1, live_direct=False, live_inputs=None, precision=False, neve_meter_specs=None):
     check_tools()
     check_conflicts()
     trusted(FW.parent.resolve(strict=True), directory=True)
@@ -358,7 +372,7 @@ def install(uid, firmware, *, allow_idle_clock=False, allow_mic_gain=False,
                          allow_mic_gain=allow_mic_gain, allow_preamp_edits=allow_preamp_edits,
                          allow_preamp_relays=allow_preamp_relays, legacy1176=legacy1176,
                          classics=classics, live_inserts=live_inserts, live_lanes=live_lanes,
-                         live_direct=live_direct, live_inputs=live_inputs, precision=precision)
+                         live_direct=live_direct, live_inputs=live_inputs, precision=precision, neve_meter_specs=neve_meter_specs)
     try:
         run(SYSTEMCTL, "daemon-reload")
     except BaseException:
@@ -390,6 +404,8 @@ def installed_files(uid):
     if "desktop-live" in expected[ROOT]:
         need(insert, "missing base insert installation")
         expected[ROOT].update(CLASSIC_HOST)
+    if LOAD_STATUS_MARKER in expected[ROOT]:
+        need("desktop-live-4" in expected[ROOT], "unexpected LOAD status marker")
     if "desktop-live-chains" in expected[ROOT]:
         expected[ROOT].update(CHAIN_HOST)
         need("desktop-live-controls" in expected[ROOT], "unexpected chains without controls")
@@ -437,6 +453,11 @@ def installed_files(uid):
     # Older diagnostic installs lack the discovery marker and remain removable.
     if PRECISION_DAW_MARKER in expected[ROOT]:
         need(precision_daw_eligible(expected[ROOT]), "unexpected Precision DAW discovery marker")
+    if "desktop-neve-meters" in expected[ROOT]:
+        need("neve_table.py" in expected[ROOT], "missing 88RS meter profiles")
+        for keys, name, _ in NEVE_METER_SPECS.values():
+            if any("desktop-" + k in expected[ROOT] for k in keys):
+                expected[ROOT].add(name)
     if "desktop-live-neve" in expected[ROOT]:
         need("desktop-live-controls" in expected[ROOT] and
              any("desktop-" + k in expected[ROOT] for k in NEVE88), "unexpected Neve controls")
@@ -494,6 +515,8 @@ def main():
                         help="reserve this many Virtual channels with --live-inserts (default one)")
     parser.add_argument("--precision", action="store_true",
                         help="include explicitly selected isolated Precision diagnostic profiles")
+    parser.add_argument("--neve-meter-specs", type=Path, metavar="DIR",
+                        help="enable diagnostic 88RS DSP meter reads using pinned local panel specs")
     parser.add_argument("--classic", dest="classics", type=classic_path, action="append", default=[],
                         help="stage one additional insert for hardware validation (repeatable)")
     parser.add_argument("--allow-idle-clock", action="store_true",
@@ -513,7 +536,8 @@ def main():
     options = dict(allow_idle_clock=args.allow_idle_clock, allow_mic_gain=args.allow_mic_gain,
                    allow_preamp_edits=args.allow_preamp_edits, allow_preamp_relays=args.allow_preamp_relays,
                    legacy1176=args.legacy1176, classics=args.classics, live_inserts=args.live_inserts,
-                   live_direct=args.live_direct, live_inputs=args.live_inputs, precision=args.precision)
+                   live_direct=args.live_direct, live_inputs=args.live_inputs, precision=args.precision,
+                   neve_meter_specs=args.neve_meter_specs)
     if args.remove and (any(options.values()) or args.live_lanes is not None):
         parser.error("authorization flags are installation options")
     if args.remove == bool(args.firmware_dir):

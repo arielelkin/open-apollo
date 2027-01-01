@@ -281,6 +281,8 @@ class InsertLease:
 HOLD_TAIL = frozenset((11, 28, 37, 130, 131, 132, 134, 135, 136, PAIRED["realverbst"].code, PAIRED["cs1st"].code))
 FRAME = struct.Struct("=III")
 LOAD, ACTIVATE, RELEASE = 1, 2, 3
+LOAD_STATUS = 1 << 30  # Unused by both the lane ID and packed physical chain.
+_NO_CAPACITY = object()
 BX20ST_LOAD = (6 << 8) | 11  # Six positions including Linked Pan. Other operations keep class 11.
 INPUT_LOAD, INPUT_RELEASE, INPUT_SET, INPUT_METER, INPUT_CHECK = 4, 5, 6, 7, 8
 CONFIRMED = 0x10000000
@@ -376,6 +378,7 @@ class LiveInsertLease(InsertLease):
         self.reve = False
         self.input_reve = False
         self.precision = frozenset()
+        self.neve_meters = {}
         self.input_controls = False
         self.input_chains = False
 
@@ -539,6 +542,8 @@ class LiveInsertLease(InsertLease):
             bundle = self.load_bundle(key, pair=slot.index // 2) if code in PAIRED_CODES else self.load_bundle(key)
             peers = (lambda: self.peer_occupancy(slot)) if self.lanes > 1 else None
             opts = {}
+            if self.neve_meters:
+                opts["neve_meters"] = self.neve_meters
             if slot.physical and self.input_controls:
                 opts["input_bank"] = self.load_bundle(key.split("-")[0])
             modules = dict(bundle.modules)
@@ -592,7 +597,7 @@ class LiveInsertLease(InsertLease):
         if not self.memory_fits(slot, request):
             host.invalidate()
             print(f"{slot.label} seq={slot.sequence} key={key} exceeds DSP memory", file=sys.stderr)
-            return False
+            return _NO_CAPACITY
         slot.pool_request = request
         slot.host = host
         slot.additional = additional
@@ -617,9 +622,12 @@ class LiveInsertLease(InsertLease):
                   and host.handle is None and not (host.quota or host.canceled or host.inserts or host.bound))
                  or (host.canceled is True and host.quota is False)
                  or (self.lanes == 4 and host.quota is True and host.queries == 2 and host.handle is None
-                     and not host.inserts and not host.bound), "unconfirmed placement failure")
+                     and not (host.canceled or host.inserts or host.bound)), "unconfirmed placement failure")
+            # Physical EDQUOT also covers a source conflict after admission.
+            # Archive both queries, but only diagnose memory on Virtual lanes.
+            capacity = host.quota is True and not slot.physical
             self.archive(slot)
-            return False
+            return _NO_CAPACITY if capacity else False
         if slot.physical:
             need(host.bound and not host.inserts, "unconfirmed input activation")
             self.snapshot(slot).check_input(self.lanes)
@@ -707,9 +715,10 @@ class LiveInsertLease(InsertLease):
                 or not self.device.title_authorized(INPUT_FX_CODES[code])):
             return 1
         target = {"effect": effect} if slot.additional else {}
-        ln = INPUT_FX_CODES[code].startswith("1176-")
         if op == INPUT_METER:
-            if not ln or knob or raw:
+            name = INPUT_FX_CODES[code].split("-")[0]
+            render_id = validation.INPUT_COST[name].startup.render_id
+            if knob or raw or (name != "1176" and render_id not in self.neve_meters):
                 return 1
             value = host.input_meter(**target)
             need(value is None or (type(value) is int and 0 <= value <= 65536), "invalid meter receipt")
@@ -726,9 +735,11 @@ class LiveInsertLease(InsertLease):
             if raw > limit:
                 return 1
             panel = (self.device.proc / "mixer_state").read_text()
-            if (not validation.input_ready(panel, index, loading=True) or not slot.source
-                    or slot.source != validation.input_source(panel, index)):
+            mode = INPUT_FX_CODES[code].rsplit("-", 1)[1]
+            source = validation.input_edit_source(panel, index, mode, slot.source)
+            if source is None:
                 return 1
+            slot.source = source
             before = host.edits
             begin = time.monotonic()
             try:
@@ -770,6 +781,9 @@ class LiveInsertLease(InsertLease):
         need(not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) and len(data) == FRAME.size,
              "malformed lifecycle request")
         op, seq, code = FRAME.unpack(data)
+        load_status = op in (LOAD, INPUT_LOAD) and self.lanes == 4 and bool(code & LOAD_STATUS)
+        if load_status:
+            code &= ~LOAD_STATUS
         try:
             if op in (INPUT_SET, INPUT_METER):
                 result = self.input_control(op, seq, code)
@@ -795,6 +809,9 @@ class LiveInsertLease(InsertLease):
             raise
         # All DSP work is confirmed. Losing the broker now disables the
         # lane and retains any healthy effect for stopped retirement.
+        if ok is _NO_CAPACITY:
+            self.reply(op, seq, 3 if load_status else 1)
+            return
         if op == ACTIVATE and (code in HOLD_TAIL or slot.host.key == "bx20"):
             self.wet_slot = slot
             try:

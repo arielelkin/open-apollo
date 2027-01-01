@@ -3,10 +3,13 @@
 import asyncio
 from dataclasses import dataclass
 import errno
+import fcntl
 import logging
 import os
 import re
 import secrets
+import socket
+import struct
 import time
 
 from hardware import monitor_hw_to_tapered
@@ -34,6 +37,24 @@ PREAMP_KEYS = LINE_CONTROLS + PAD_KEYS + MIC_GAIN_KEYS
 SOURCE_KEYS = ("micline1", "micline2")
 LINE_PERMISSION = "line-controls"
 MIX_FLAGS = {"monitor": "InputMonitoring", "imute": "MonitorMute"}
+
+
+def reserve_source(permission):
+    """Serialize a relay with a whole FX edit, including queued broker work.
+
+    The private session file already spans both processes. The kernel
+    checks each dispatch independently. Never block the audio observer.
+    """
+    try:
+        handle = permission.open("rb")
+    except OSError:
+        return None
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
 
 
 def effects(values):
@@ -95,12 +116,13 @@ def valid_focus(values):
 
 
 def _desktop_sources(values):
-    """A relay can only move with both outputs parked and the other input on LINE."""
+    """Park MON. Older profiles also require HP at minimum and a LINE peer."""
     focus = values["front_panel_focus"]
-    if focus != "monitor" and not (focus == "unset" and values.get("relay_preamp_focus") is True):
+    pair = values.get("relay_parked_pair") is True
+    if not pair and focus != "monitor" and not (focus == "unset" and values.get("relay_preamp_focus") is True):
         return ()
     if (values["monitor_mute"] is not True
-            or values["monitor_level_raw"] != 0 or values["hp1_level_raw"] != 0
+            or values["monitor_level_raw"] != 0 or (not pair and values["hp1_level_raw"] != 0)
             or values["monitor_dim"] is not False or values["monitor_mono"] is not False
             or type(values["altmon_selection"]) is not int or values["altmon_selection"] != 0
             or values["talkback_active"] is not False
@@ -113,7 +135,7 @@ def _desktop_sources(values):
                 or type(values[p + "micline"]) is not bool
                 or type(gain) is not int or not 10 <= gain <= 47):
             return ()
-    return tuple(key for i, key in enumerate(SOURCE_KEYS) if values[f"preamp_{1-i}_micline"])
+    return tuple(key for i, key in enumerate(SOURCE_KEYS) if pair or values[f"preamp_{1-i}_micline"])
 
 
 def _desktop_preamp(values, i, mic):
@@ -143,7 +165,7 @@ def _desktop_link(values, *, unlinking=False):
 
 
 def desktop_options(values, *, source_switch=False, mic_controls=False, mic_gain=False,
-                    preamp_edits=False, input_fx=None):
+                    preamp_edits=False, input_fx=None, input_fx_source=None):
     """Mode 3 permits independent preamp edits and separately guarded relays."""
     if not valid_focus(values) or values["direct_monitor"] not in ROUTES:
         return ()
@@ -152,10 +174,24 @@ def desktop_options(values, *, source_switch=False, mic_controls=False, mic_gain
             return ()
     if input_fx is None:  # Older drivers have no physical insert ownership.
         input_fx = ("none", "none")
+    if input_fx_source is not None:
+        # A manual switch leaves a stale chain removable and Direct-off
+        # available. Only a matching binding allows Direct-on or a relay.
+        def confirmed(i, state):
+            source = "line" if values[f"preamp_{i}_micline"] else "mic"
+            expected = "none" if state == "none" else source
+            return state if input_fx_source[i] == expected else "unknown"
+
+        input_fx = tuple(confirmed(i, state) for i, state in enumerate(input_fx))
     options = ["level", "mute", "hp", "dim", "mono"]
     for n, state in enumerate(input_fx, 1):
         if state in ("none", "rec", "mon") or values["direct_monitor"] in ("on", f"input{n}"):
             options.append(f"direct{n}")
+    # A marker can appear after startup. Do not downgrade a guarded
+    # PAD to an independent PAD if the owner lacks the combined profile.
+    if values.get("relay_invalid") or (values.get("relay_parked_pair") and
+            not (source_switch is True and preamp_edits is True and mic_controls is True and mic_gain is False)):
+        source_switch = mic_controls = False
     sources = _desktop_sources(values) if source_switch is True else ()
     guarded = preamp_edits is True and source_switch is True
     for i in range(2):
@@ -178,7 +214,9 @@ def desktop_options(values, *, source_switch=False, mic_controls=False, mic_gain
     if preamp_edits is True and input_fx == ("none", "none") and _desktop_link(values):
         options.append("link")
     # Keep parked PAD eligibility independent of source ownership.
-    options.extend(key for key, state in zip(SOURCE_KEYS, input_fx) if key in sources and state == "none")
+    bound = input_fx_source is not None and values.get("relay_parked_pair") is True
+    options.extend(key for key, state in zip(SOURCE_KEYS, input_fx)
+                   if key in sources and (state == "none" or (bound and state in ("rec", "mon"))))
     return tuple(options)
 
 
@@ -286,9 +324,16 @@ class Change:
             return None
         if self.desktop3:
             full_mic = self.mic and not gain_only
-            options = desktop_options(values, source_switch=self.source_switch, preamp_edits=key == "link",
-                                      mic_controls=full_mic, mic_gain=gain_only)
-            if key not in options or (full_mic and f"micpad{key[-1]}" not in options):
+            relay = key in SOURCE_KEYS or (full_mic and key in PAD_KEYS)
+            pair = relay and self.source_switch and values.get("relay_parked_pair") is True
+            # Low cut and polarity keep their original MIC binding, even
+            # when the parked relay grant disappears during playback.
+            mic_filter = full_mic and key.startswith(("phase", "hpf"))
+            options = desktop_options(values, source_switch=self.source_switch,
+                                      preamp_edits=pair or mic_filter or key == "link",
+                                      mic_controls=pair or full_mic, mic_gain=gain_only)
+            if key not in options or (full_mic and not (
+                    f"micpad{key[-1]}" in options or f"micgain{key[-1]}" in options)):
                 return None
         result = values.copy()
         if key in ("level", "hp"):
@@ -341,6 +386,7 @@ class PanelControls(LocalMonitor):
         self.desktop3 = desktop and desktop3
         self.insert_key = None
         self.live_direct = False
+        self.fx_hold = None
         self.source_switch = self.mic_controls = self.mic_gain = self.preamp_edits = False
         self.source_change = self.preamp_change = None
         self.closing = False
@@ -389,7 +435,8 @@ class PanelControls(LocalMonitor):
     def _desktop_options(self, values):
         return desktop_options(values, source_switch=self.source_switch, preamp_edits=self.preamp_edits,
                                mic_controls=self.mic_controls, mic_gain=self.mic_gain,
-                               input_fx=getattr(self.observer.source, "input_fx", None))
+                               input_fx=getattr(self.observer.source, "input_fx", None),
+                               input_fx_source=getattr(self.observer.source, "input_fx_source", None))
 
     def _relay(self, key):
         return self.desktop3 and (key in SOURCE_KEYS or
@@ -425,6 +472,13 @@ class PanelControls(LocalMonitor):
                     keys.append(f"imute{n}")
                 if muted and direct in options:
                     keys.remove(direct)
+            if self.fx_hold is not None:
+                # The two sends share one physical mask. A second route
+                # transition during DESTROY/LOAD can strand the first
+                # strip dry. Leave the peer signal and master controls live.
+                n = str(self.fx_hold + 1)
+                keys = [k for k in keys if k != "link" and not k.endswith(n)
+                        and k[:-1] not in (*MIX_FLAGS, "direct")]
             return tuple(keys)
         return options
 
@@ -470,6 +524,10 @@ class PanelControls(LocalMonitor):
             return (self.closing and change.operation in ("direct1", "direct2") and change.target == 0
                     and self.route in ("on", "input" + change.operation[-1]))
         if self.desktop3:
+            if self.fx_hold is not None and change.operation == f"direct{self.fx_hold+1}" and change.target:
+                modes = getattr(self.observer.source, "input_fx", None)
+                if self.fx_interrupted or not modes or modes[self.fx_hold] != self.fx_mode:
+                    return False
             if (change.operation.startswith("direct") and change.target and
                     change.operation not in self._desktop_options(self.observer.last_panel)):
                 return False
@@ -527,11 +585,24 @@ class PanelControls(LocalMonitor):
         self.nonce = secrets.token_hex(16) if options else ""
         # The policy tag belongs to the offer, never the command vocabulary.
         tag = ("desktop3",) if self.desktop3 and options else ()
+        if (tag and self.source_switch and self.preamp_edits and self.mic_controls and not self.mic_gain
+                and self.previous.get("relay_parked_pair") is True):
+            tag += ("parked_pair",)
         self.observer._push_to_clients(self.property_path, " ".join((self.nonce, *tag, *options)))
+
+    def _relay_matches(self, values, sample):
+        if not sample.get("relay_parked_pair"):
+            return values == sample
+        # Encoder selection and HP have no part in this relay command.
+        # The driver still checks their bounds on every raw observation.
+        ignored = ("hp1_level_raw", "hp1_level_tapered", "front_panel_focus", "front_panel_input")
+        return (values.keys() == sample.keys() and valid_focus(values)
+                and type(values["hp1_level_raw"]) is int and 0 <= values["hp1_level_raw"] <= 192
+                and all(v == sample[k] for k, v in values.items() if k not in ignored))
 
     def _matches_target(self, values):
         if self.source_change is not None:
-            return values == self.target
+            return self._relay_matches(values, self.target)
         # A desktop send changes only the route. The driver reports the
         # target mask only after both DSPs consume it and the panel fence
         # succeeds. A later knob turn is independent of that receipt.
@@ -548,7 +619,7 @@ class PanelControls(LocalMonitor):
 
     def _before_target(self, values):
         if self.source_change is not None:
-            return values == self.previous
+            return self._relay_matches(values, self.previous)
         if (self.target["direct_monitor"] != self.previous["direct_monitor"]
                 and values["direct_monitor"] == "changing"):
             return self.desktop or values == dict(self.previous, direct_monitor="changing")
@@ -557,6 +628,9 @@ class PanelControls(LocalMonitor):
     def sample(self, values):
         now = _now()
         self.count += 1
+        if self.fx_hold is not None and (now - self.stamp >= .5 or
+                any(values.get(k) != v for k, v in self.fx_reference.items())):
+            self.fx_interrupted = True
         if self.write and not self.desktop3:
             # A physical unmute at zero can fall between observer polls.
             # The driver records it for this transport. Only a sampled
@@ -615,6 +689,9 @@ class PanelControls(LocalMonitor):
                 return
             nonce, offered = self.nonce, self.generation
             line = await asyncio.wait_for(reader.readuntil(b"\n"), .5)
+            if line.startswith(b"hold "):
+                await self._hold_send(reader, writer, line)
+                return
             if await asyncio.wait_for(reader.read(1), .5):
                 return
             match = re.fullmatch(rb"([0-9a-f]{32}) ([a-z0-9]+) (0|[1-9][0-9]{0,2})\n", line)
@@ -659,12 +736,82 @@ class PanelControls(LocalMonitor):
                 self._advertise(self._options(self.previous))
                 await self._decline(writer, line, "target or permission", change)
                 return
-            await self._apply(change, target, writer, line, mix)
+            if self._relay(key) and self.previous.get("relay_parked_pair"):
+                guard = reserve_source(self.line_permission)
+                if guard is None:
+                    await self._decline(writer, line, "input effects changing", change)
+                    return
+                with guard:
+                    await self._apply(change, target, writer, line, mix)
+            else:
+                await self._apply(change, target, writer, line, mix)
         except (OSError, EOFError, asyncio.LimitOverrunError, asyncio.TimeoutError):
             pass
         finally:
             self.peers.discard(writer)
             writer.close()
+
+    async def _hold_send(self, reader, writer, line):
+        """One desktop owner connection spans one confirmed strip edit.
+
+        A disconnect, timeout or changed source leaves the strip muted. A
+        normal panel client cannot initiate a hold or replay its release.
+        """
+        match = re.fullmatch(rb"hold ([01]) ([01]) (mon|rec|none) ([0-9a-f]{32})\n", line)
+        peer = writer.get_extra_info("socket")
+        pid, _, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if (not match or pid != os.getppid() or not self.desktop3 or not self.live_direct
+                or self.insert_key != "live" or self.fx_hold is not None or not self._live()
+                or self.busy or not self.write or self.closing):
+            return
+        index = int(match[1])
+        base = self.observer.profile.inputs[index]
+        key = f"direct{index+1}"
+        values = self.observer.last_panel
+        if (key not in self.options or key not in self._options(values)
+                or values[f"preamp_{index}_micline"] != bool(int(match[2]))
+                or self._mix_state(base) != (True, False)):
+            return
+
+        async def route(enabled, mode, request):
+            states = getattr(self.observer.source, "input_fx", None)
+            if (not self._live() or self.busy or self.closing or self.fx_interrupted
+                    or not states or states[index] != mode or self._mix_state(base) != (True, enabled)):
+                return False
+            self.fx_mode = mode
+            deadline = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 3_000_000_000
+            change = Change(key, int(enabled), self.observer.source.generation, deadline, desktop3=True)
+            target = change.expected(self.observer.last_panel)
+            if target is None or not self.permitted(change):
+                return False
+            self.previous = self.observer.last_panel.copy()
+            await self._apply(change, target, writer, request, (base + "/MonitorMute", not enabled))
+            return self.route == target["direct_monitor"] and not self.invalid
+
+        self.fx_hold = index
+        self.fx_reference = {k: v for k, v in values.items() if k.startswith(f"preamp_{index}_")}
+        self.fx_interrupted = False
+        try:
+            if not await route(False, match[3].decode(), line):
+                return
+            # Only the verified desktop parent can hold this connection.
+            # Each hardware request has its own deadline. A full chain can
+            # need many confirmed writes, so end the hold on receipt or EOF.
+            release = await reader.readuntil(b"\n")
+            resume = re.fullmatch(rb"resume (mon|rec|none) ([0-9a-f]{32})\n", release)
+            if not resume or resume[2] != match[4] or await asyncio.wait_for(reader.read(1), .5):
+                return
+            # The panel and the FX broker have independent polling cycles.
+            # Check ownership again on a sample newer than the final receipt.
+            count, deadline = self.count, _now() + .6
+            while (self.count == count or self.busy) and self._live() and _now() < deadline:
+                await asyncio.sleep(.01)
+            if self.count > count and _now() < deadline:
+                await route(True, resume[1].decode(), release)
+        finally:
+            self.fx_hold = None
+            if self._live() and not self.busy and self.previous == self.observer.last_panel:
+                self._advertise(self._options(self.previous))
 
     async def _decline(self, writer, line, reason, change=None):
         # Never log the wire request or untrusted operation names.
@@ -739,7 +886,8 @@ class PanelControls(LocalMonitor):
             # receives EOF. Publish the confirmed state before closing.
             latest = self.observer.last_panel
             if (self._live() and not self.mismatch and
-                    (latest == target or (self.preamp_change and self._matches_target(latest)))):
+                    (latest == target or ((self.preamp_change or self.source_change)
+                                         and self._matches_target(latest)))):
                 self.previous = latest.copy()
                 self._advertise(self._options(latest))
         finally:

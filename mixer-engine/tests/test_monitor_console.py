@@ -439,12 +439,31 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
             line = dict(source.current, hp1_level_raw=0, hp1_level_tapered=0.,
                         preamp_0_gain=47, preamp_1_gain=47,
                         preamp_1_lowcut=False, preamp_1_phase=False)
-            if preamp_focus is not None:
+            if preamp_focus == "headphone":
+                line.update(front_panel_focus="headphone", hp1_level_raw=163,
+                            hp1_level_tapered=monitor_hw_to_tapered(163), relay_parked_pair=True)
+                lines += ["await controls ready", "text -14.5 dB", "notext Lower HP"]
+            elif preamp_focus is not None:
                 # The same gestures must reach each strip without taking
                 # over the physical knob on either preamp.
                 line.update(front_panel_focus="unset", front_panel_input=preamp_focus,
                             relay_preamp_focus=True)
             source.applied = line.copy()
+            if preamp_focus is None:
+                # Playback on HP with one dynamic mic. The dimmed switches
+                # explain their own prerequisites without changing the mix.
+                source.applied.update(front_panel_focus="headphone", hp1_level_raw=163,
+                                      hp1_level_tapered=monitor_hw_to_tapered(163),
+                                      preamp_0_micline=False, preamp_0_gain=33, preamp_1_gain=44)
+                lines += [
+                    "await controls ready", "notext Lower HP", "click @176,290", "controls idle",
+                    "text Lower HP from -14.5 dB to minimum", "text Then select MON on the Apollo",
+                    "click @180,386", "controls idle", "text PAD · Lower HP from -14.5 dB",
+                    "click @306,290", "controls idle", "text Input 1 is on MIC. Select LINE there first",
+                    "click @88,354", "controls idle", "text Stereo link · Input 1 is on MIC",
+                    "key escape", "notext Select LINE there first", "echo parked",
+                    "await fill @86,290 54,65,77",
+                ]
             session.observer.refresh_panel()
             write, writes = session.write, []
 
@@ -453,15 +472,23 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 write(change)
 
             session.write = record
-            lines += ["await controls ready"]
+            lines += [
+                "await controls ready", "notext Read only in Console", "click @130,322",
+                "controls idle", "text Read only in Console", "click @180,386", "controls idle",
+                "text Select MIC on input 1 first", "notext Read only in Console",
+            ]
             for x in (0, 220):
                 # The MIC gain must survive losing both relay grants and
                 # recover them on the way back, without changing source.
                 lines += [
                     f"click @{86+x},290", "await controls ready", f"fill @{86+x},290 97,227,181",
+                    "notext Select MIC on input 1 first",
+                    f"click @{88+x},354", "controls idle", "text is on MIC. Select LINE there first",
                     f"wheel @{130+x},170 1", "await controls ready", "text 48 dB",
                     f"click @{180+x},386", "controls idle", f"fill @{180+x},386 17,22,28",
+                    "text gain is 48 dB. Set it to 10–47 dB",
                     f"click @{176+x},290", "controls idle", f"fill @{176+x},290 17,22,28",
+                    "text gain is 48 dB. Set it to 10–47 dB",
                     f"wheel @{130+x},170 -1", "await controls ready",
                     f"click @{180+x},386", "await controls ready", f"fill @{180+x},386 97,227,181",
                     f"click @{180+x},386", "await controls ready", f"fill @{180+x},386 54,65,77",
@@ -542,6 +569,7 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                 # A nonzero HP level withdraws only the two source grants.
                 "wheel @846,423 1 shift", "await hits panel- 15", "text -95.5 dB",
                 "click @86,290", "controls idle", "fill @86,290 17,22,28",
+                "text Lower HP from -95.5 dB to minimum",
             ]
         elif preamp_edits:
             line = dict(source.current, preamp_1_lowcut=False, preamp_1_phase=False,
@@ -859,6 +887,11 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                     assert source.current["hp1_level_raw"] == 92
                     source.applied = dict(source.current, hp1_level_raw=68, hp1_level_tapered=monitor_hw_to_tapered(68))
                     session.observer.refresh_panel()
+                if relays and preamp_focus is None:
+                    await asyncio.wait_for(gui.stdout.readuntil(b"parked\n"), 10)
+                    assert not writes
+                    source.applied = line.copy()
+                    session.observer.refresh_panel()
                 if preamp_edits and not relays:
                     await asyncio.wait_for(gui.stdout.readuntil(b"unlinked\n"), 10)
                     assert source.current == line
@@ -987,7 +1020,7 @@ async def runtime_console(*, desktop, bench, managed=False, desktop3=False,
                      "set OA_TEST_UACONSOLE to the built Linux Console as a desktop user")
 class MonitorConsole(unittest.TestCase):
     def test_desktop_guarded_relays_follow_live_mic_gain(self):
-        for selected in (None, 0, 1):
+        for selected in (None, 0, 1, "headphone"):
             with self.subTest(preamp_focus=selected):
                 asyncio.run(runtime_console(desktop=True, bench=False, managed=True, desktop3=True,
                                             source_switch=True, mic_controls=True, preamp_edits=True,

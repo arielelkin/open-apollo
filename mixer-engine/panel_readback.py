@@ -47,8 +47,12 @@ def decode(text):
     result["front_panel_input"] = selected
     result["front_panel_focus"] = focus
     # Older builds only accept parked relay edits with MON selected.
-    rows = re.findall(r"^[ \t]*relay_focus\b.*$", text, re.M)
+    rows = re.findall(r"^[ \t]*relay_.*$", text, re.M | re.I)
     result["relay_preamp_focus"] = rows == ["relay_focus monitor input1 input2"]
+    if rows == ["relay_mode parked_pair"]:
+        result["relay_parked_pair"] = True
+    elif rows and not result["relay_preamp_focus"]:
+        result["relay_invalid"] = True
     for name, value in (("monitor", mon), ("hp1", hp)):
         if value > 192:
             raise ValueError("unverified output level")
@@ -97,6 +101,7 @@ class Panel:
         self.hp_ceiling = 0
         self.line_ceiling = None
         self.input_fx = None
+        self.input_fx_source = None
         self.last = time.monotonic()
 
     def binding(self):
@@ -128,13 +133,23 @@ class Panel:
         # of physical relay receipts and never refresh the heartbeat here.
         rows = [s for s in lines if s.lstrip().startswith("input_fx")]
         if rows or self.input_fx is not None:
-            def ownership(n):
-                matches = [row for row in rows if re.match(rf"^[ \t]*input_fx[ \t]+{n}\b", row)]
-                match = len(matches) == 1 and re.fullmatch(
-                    rf"input_fx {n} (none|pending|rec|mon|unknown)", matches[0])
+            def ownership(n, field, choices):
+                matches = [row for row in rows if re.match(rf"^[ \t]*{field}[ \t]+{n}\b", row)]
+                match = len(matches) == 1 and re.fullmatch(rf"{field} {n} ({choices})", matches[0])
                 return match[1] if match else "unknown"
 
-            self.input_fx = (ownership(1), ownership(2))
+            self.input_fx = tuple(ownership(n, "input_fx", "none|pending|rec|mon|unknown") for n in (1, 2))
+            if self.input_fx_source is not None or any(s.lstrip().startswith("input_fx_source") for s in rows):
+                # The driver reports the owner's binding, separately from
+                # the physical input. Never infer a new binding from a knob.
+                live = [s for s in rows if s.lstrip().startswith("input_fx_live_edit")]
+                controls = [s for s in lines if s.lstrip().startswith("controls ")]
+                idle = len(controls) == 1 and re.fullmatch(
+                    r"controls attempted ([0-9]{1,10}) published \1 verified \1 busy 0 invalid 0", controls[0])
+                self.input_fx_source = ("unknown", "unknown")
+                if idle and values.get("relay_parked_pair") and live == ["input_fx_live_edit 1"]:
+                    self.input_fx_source = tuple(ownership(n, "input_fx_source", "none|mic|line|unknown")
+                                                 for n in (1, 2))
         now = time.monotonic()
         if generation == self.generation:
             if now - self.last > 1:

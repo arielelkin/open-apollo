@@ -13,7 +13,7 @@ import threading
 import time
 
 import hardware
-from legacy_1176 import InputWriteDeclined, Virtual1176, VirtualControls
+from legacy_1176 import InputWriteDeclined, NeveControls, Virtual1176, VirtualControls
 from legacy_1176_table import load_table
 from plugin_driver import PluginDriver
 import plugin_license
@@ -239,7 +239,7 @@ class Host:
     """
 
     def __init__(self, fd, bundle, *, streaming=False, lane=0, peers=None, capacity=1, input_bank=None,
-                 additional=()):
+                 additional=(), neve_meters=None):
         if (capacity not in (1, 2, 4) or lane not in range(capacity)
                 or (capacity > 1) != (peers is not None) or (peers is not None and not streaming)):
             raise ValueError("invalid desktop lane")
@@ -252,6 +252,7 @@ class Host:
         self.conflict = False
         self.canceled = False
         self._thread = threading.current_thread()
+        self._neve_meters = neve_meters or {}
         self.fd = fd
         self._driver = PluginDriver(fd)
         self.queries = self.inserts = self.edits = self.polls = 0
@@ -575,7 +576,7 @@ class Host:
                         service = service_at(service, *placement)
                         label = f"{self.label} effect {i + 1} render {self.render_ids[i]}"
                     control = (Input1176(service, instance, table, spec) if spec is not None
-                               else VirtualControls(service, instance, table))
+                               else self._classic_controls(service, instance, table, self.render_ids[i]))
                     control.verify(deadline=time.monotonic() + 1, label=label)
                     self._input_controls.append(control)
                 self._controls = self._input_controls[0]
@@ -586,7 +587,7 @@ class Host:
             self._phase = "bound"
             return True
         if self.code:
-            self._controls = VirtualControls(self.service_instance, instance, self._table)
+            self._controls = self._classic_controls(self.service_instance, instance, self._table, self.render_id)
             if self.key in ("bx20", "bx20st"):
                 self._controls.calibration(wet=False, deadline=time.monotonic() + 1)
         else:
@@ -657,16 +658,23 @@ class Host:
         self._phase = "bound"
         return control.values[ordinal]
 
+    def _classic_controls(self, service, instance, table, render_id):
+        if render_id in self._neve_meters:
+            return NeveControls(service, instance, table, render_id, self._neve_meters[render_id],
+                                physical=self.physical)
+        return VirtualControls(service, instance, table)
+
     def input_meter(self, *, effect=0):
-        """Read the calibrated Legacy GR needle as integer travel 0..65536."""
+        """Read a calibrated Legacy needle or a title-specific panel packet."""
         if (not self._editable or not self.bound or type(effect) is not int
-                or not 0 <= effect < len(self.render_ids) or self.render_ids[effect] != 2054):
-            raise RuntimeError("no bound physical 1176 meter")
+                or not 0 <= effect < len(self.render_ids)
+                or self.render_ids[effect] not in (2054, *self._neve_meters)):
+            raise RuntimeError("no bound physical insert meter")
         self._begin("bound")
         self.bound = False
         _, travel = self._input_controls[effect].meter(deadline=time.monotonic() + 0.85)
         if travel is not None and not 0 <= travel <= 1:
-            raise RuntimeError("invalid physical 1176 meter")
+            raise RuntimeError("invalid physical insert meter")
         self.polls += 1
         self.bound = True
         self._phase = "bound"

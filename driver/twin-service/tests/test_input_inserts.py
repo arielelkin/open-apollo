@@ -277,6 +277,38 @@ class PhysicalInserts(LiveOwner):
         self.assertEqual(self.lease.counts().releases(), 3)
         track.close()
 
+    def test_input_set_follows_only_a_verified_relay_on_the_existing_chain(self):
+        from twin_service.profile import pack_input, pack_control
+
+        self.lease.input_chains = self.lease.input_controls = True
+        value = pack_input(1, (MON, MON, MON))
+        self.exchange(4, 1, code=value)
+        slot = self.lease.inputs[1]
+        host = slot.host
+        updated = PANEL.replace("2 line 0", "2 line 1") + (
+            "controls attempted 1 published 1 verified 1 busy 0 invalid 0\n"
+            "relay_mode parked_pair\ninput_fx_live_edit 1\n"
+            "input_fx 1 none\ninput_fx 2 mon\ninput_fx_source 1 none\ninput_fx_source 2 line\n")
+        command = pack_control(1, MON, 1, 1, 512)
+        for bad in (updated.replace("2 line\n", "2 mic\n"), updated.replace("2 line\n", "2 unknown\n"),
+                    updated + "input_fx_source 2 line\n", updated.replace("2 mon", "2 rec"),
+                    updated.replace("busy 0", "busy 1"), updated.replace("invalid 0", "invalid 1"),
+                    updated.replace("verified 1", "verified 0"), updated.replace("link 0", "link 1"),
+                    updated.replace("relay_mode parked_pair\n", ""), updated.replace("input_fx_live_edit 1\n", "")):
+            self.panel.write_text(bad)
+            self.exchange(6, 1, code=command, status=1)
+            self.assertEqual(slot.source, "0")
+        host.input_set.assert_not_called()
+        # The next explicit edit may arrive after the send is enabled.
+        self.panel.write_text(updated.replace("monitor off", "monitor input2"))
+        host.input_set.return_value = 512
+        self.exchange(6, 1, code=command, status=insert.CONFIRMED | 512)
+        self.assertEqual(slot.source, "1")
+        self.assertIs(slot.host, host)
+        host.input_set.assert_called_once_with(1, 512, effect=1)
+        self.panel.write_text(updated)
+        self.exchange(5, 1, code=value)
+
     def test_input_adjustments_share_the_owner_with_a_running_track(self):
         self.lease.input_controls = True
         port = self.exchange(1, 1, code=0)
@@ -290,7 +322,11 @@ class PhysicalInserts(LiveOwner):
             self.exchange(6, seq, code=bad, status=1)
         self.exchange(7, 2, code=target | 1, status=1)
         mic.input_meter.assert_not_called()
-        for changed in (PANEL.replace("monitor off", "monitor input2"), PANEL.replace("2 line 0", "2 line 1")):
+        live = PANEL.replace("monitor off", "monitor on") + "input_fx_live_edit 1\n"
+        for changed in (PANEL.replace("monitor off", "monitor input2"), PANEL.replace("2 line 0", "2 line 1"),
+                        live + "input_fx_live_edit 1\n", live.replace("2 line 0", "2 line 1"),
+                        live.replace("link 0", "link 1"), live.replace("phantom 0", "phantom 2"),
+                        live.replace("monitor on", "monitor changing")):
             self.panel.write_text(changed)
             self.exchange(6, 2, code=target | 512, status=1)
         mic.input_set.assert_not_called()
@@ -315,9 +351,13 @@ class PhysicalInserts(LiveOwner):
 
         mic.input_set.side_effect = edit
         mic.input_meter.side_effect = sample
+        self.panel.write_text(live)
         self.exchange(6, 2, code=target | 512, status=insert.CONFIRMED | 512)
         self.exchange(7, 2, code=target, status=insert.CONFIRMED | 65536)
         self.assertEqual(self.lease.sequence, 2)
+        self.exchange(5, 2, code=SECOND | MON, status=1)
+        self.assertFalse(validation.input_ready(live, 1, loading=True))
+        self.panel.write_text(PANEL)
         self.exchange(5, 2, code=SECOND | MON)
         item = self.lease.history[-1]
         self.assertEqual(item.usage(), validation.Charge(2054, 3, 16, 84, 51))
@@ -349,6 +389,17 @@ class PhysicalInserts(LiveOwner):
             self.exchange(6, seq, code=code << 20 | 4 << 16 | 2, status=1)
             host.input_meter.assert_not_called()
             host.input_set.assert_not_called()
+
+            def sample():
+                host.tx += 1
+                host.polls += 1
+                return 28
+
+            host.input_meter.side_effect = sample
+            with patch.dict(self.lease.neve_meters, {family: {}}):
+                self.exchange(7, seq, code=code << 20 | 1, status=1)
+                self.exchange(7, seq, code=code << 20, status=insert.CONFIRMED | 28)
+                host.input_meter.assert_called_once_with()
 
             def decline(knob, value):
                 host.tx += 10 if family == 2080 else 29
@@ -416,6 +467,26 @@ class PhysicalInserts(LiveOwner):
         self.assertIs(self.lease.inputs[0].host, host)
         host.input_set.assert_called_once_with(0, 64)
         host.destroy.assert_not_called()
+
+    def test_physical_load_reports_capacity_only_for_proven_memory_refusal(self):
+        rec = self.profiles["1176-rec"]
+        rec.request = ({}, [(0, 16382, 0, 0)], [0, 0, 0])
+        self.exchange(4, 1, code=REC, status=1)
+        self.exchange(4, 2, code=REC | insert.LOAD_STATUS, status=3)
+        for host in self.hosts:
+            host.authorize.assert_not_called()
+        self.assertFalse(self.lease.history)
+
+        # EDQUOT can also mean the input source changed after admission.
+        rec.request = ({}, [], [0, 0, 0])
+        rec.quota = True
+        self.exchange(4, 3, code=REC | insert.LOAD_STATUS, status=1)
+        denial, = self.lease.history
+        self.assertEqual((denial.queries, denial.handle, denial.quota), (2, None, True))
+        self.assertIsNone(self.lease.inputs[0].host)
+        rec.quota = False
+        self.exchange(4, 4, code=REC | insert.LOAD_STATUS)
+        self.exchange(5, 4, code=REC)
 
     def test_exact_key_license_quota_and_staged_cancellation(self):
         self.owner.live_title.return_value = False

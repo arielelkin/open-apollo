@@ -34,7 +34,20 @@ def capabilities(fx):
         info["parameters"] = fx.specs[title].parameters()
         if title == "1176":
             info["meters"].append("gain_reduction")
+        elif title in fx.neve_meters:
+            info["meters"].append("neve_frames")
     return titles
+
+
+def neve_displays(packet, legacy):
+    """Unpack the same one-based frame word used by the panel renderer."""
+    bits = packet - 1
+    frames = {"compressor": bits & 31, "gate": (bits >> 5) & 31}
+    if not legacy:
+        frames.update(output=(bits >> 10) & 31, lamp=bits >> 15)
+    if bits < 0 or bits >= (1024 if legacy else 65536) or max(frames.values()) > 27:
+        return None
+    return frames
 
 
 def same_user(peer):
@@ -199,8 +212,15 @@ class Endpoint:
                     needle = editor.pop("needle")
                     sample = editor.pop("sample")
                     if needle is not None:
-                        meter = dict(gain_reduction=needle / 65536, unit="needle_travel",
-                                     sample=sample, expires_monotonic=fx.chains[index][pos].expires)
+                        meter = dict(sample=sample, expires_monotonic=fx.chains[index][pos].expires)
+                        if editor.get("neve_meter"):
+                            frames = neve_displays(needle, slot["active"].startswith("neve88legacy-"))
+                            if frames is None:
+                                meter = None
+                            else:
+                                meter.update(neve_frames=needle, unit="packed_frames", frames=frames)
+                        else:
+                            meter.update(gain_reduction=needle / 65536, unit="needle_travel")
                     names = fx.specs[slot["active"].split("-")[0]].names
                     editor["positions"] = dict(zip(names, editor["positions"], strict=True))
                 meters[index].append(meter)
@@ -238,7 +258,7 @@ class Endpoint:
     def commands(self, online):
         fx = self.fx
         state = self.snapshot(online)
-        if self.writer and (not online or fx.receipt[0] == self.ticket):
+        if self.writer and (not online or (fx.receipt is not self.previous_receipt and fx.receipt[0] == self.ticket)):
             peer, self.writer = self.writer, None
             with peer, suppress(OSError):
                 send(peer, state, fx.receipt[1] if online else "unknown")
@@ -284,7 +304,10 @@ class Endpoint:
                 result = self.dispatch(packet.decode("ascii"), state, expired=expired) if online else "unknown"
             if result is None:
                 self.writer, self.reader = self.reader, None
-                self.ticket = fx.sequence
+                # The owner may be waiting for a confirmed monitor hold
+                # before its first broker command consumes a sequence.
+                self.previous_receipt = fx.receipt
+                self.ticket = fx.rebind.ticket if fx.rebind else fx.sequence
                 return
             send(self.reader, self.snapshot(online and fx.peer.fileno() >= 0), result)
         except (OSError, UnicodeError):
@@ -342,7 +365,7 @@ class Endpoint:
         local = fx.request(action)
         if local:
             return local
-        if not fx.pending:
+        if not fx.pending and not fx.rebind:
             return "declined" if fx.peer.fileno() >= 0 else "unknown"
 
 
@@ -355,7 +378,7 @@ def arguments(sub):
     verbs = fx.add_subparsers(dest="operation", required=True)
     verbs.add_parser("status", aliases=["list"], help="list installed effects and confirmed controls")
     watch = verbs.add_parser("watch", help="stream initial state and changes (JSON Lines with --json)")
-    watch.add_argument("--meters", action="store_true", help="include live 1176 gain reduction")
+    watch.add_argument("--meters", action="store_true", help="include live 1176 gain reduction and enabled Neve meters")
     watch.add_argument("--for", dest="duration", type=float, metavar="SECONDS", help="stop after this long")
     for op, description in (("save", "save this input's confirmed chain"),
                             ("restore", "finish restoring settings after an interrupted edit"),
@@ -439,6 +462,8 @@ def display(args, state):
     else:
         print("FX", result, state.get("revision", ""))
         for channel, strip in enumerate(state.get("inputs", []), 1):
+            if strip.get("alert"):
+                print(f"Input {channel}  {strip['alert']} · {strip['signal']}")
             if strip.get("incomplete"):
                 print(f"Input {channel} settings incomplete. Use fx restore {channel} to finish.")
             for pos, slot in enumerate(strip.get("slots") or [strip], 1):
@@ -459,7 +484,12 @@ def display(args, state):
                 if "meters" in state and slot["active"]:
                     meter = (state["slot_meters"][channel - 1][pos - 1] if "slot_meters" in state
                              else state["meters"][channel - 1])
-                    print("  GR needle", f"{meter['gain_reduction']:.1%}" if meter else "unavailable")
+                    if slot["active"].startswith("1176-"):
+                        print("  GR needle", f"{meter['gain_reduction']:.1%}" if meter else "unavailable")
+                    elif slot.get("editor", {}).get("neve_meter"):
+                        frames = meter.get("frames") if meter else None
+                        print("  Neve frames", " ".join(f"{k}={v}" for k, v in frames.items())
+                              if frames else "unavailable")
         if result == "status" and args.operation != "watch":
             for title, info in state["capabilities"].items():
                 ids = "  ".join(f"{title}-{mode}" for mode in sorted(info["modes"]))

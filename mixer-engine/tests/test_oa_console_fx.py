@@ -15,6 +15,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+from hardware import monitor_hw_to_tapered
 from panel_fixture import running, wait
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -568,6 +569,41 @@ class TestFx(unittest.TestCase):
             self.endpoint.poll(True)
             self.assertIsNone(self.fx.pending)
 
+    def test_neve_frame_packets_are_distinct_from_1176_and_do_not_change_revision(self):
+        for title in sorted(twin.profile.NEVE88):
+            with self.subTest(title=title), patch.object(twin.InputFx, "installed", return_value=True):
+                owner, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                with owner, peer:
+                    fx = twin.InputFx(owner)
+                    fx.blocked[0] = None
+                    endpoint = oa_fx.Endpoint(None, fx)
+                    self.assertEqual(endpoint.capabilities[title]["meters"], ["neve_frames"])
+                    fx.request(f"input-fx 0 {title}-mon")
+                    code = fx.codes[title + "-mon"]
+                    self.assertEqual(peer.recv(16), fx.packet.pack(4, 1, code))
+                    peer.send(fx.packet.pack(0x80000004, 1, 0))
+                    fx.poll()
+                    fx.advance()
+                    rev = endpoint.snapshot(True)["revision"]
+                    legacy = title == "neve88legacy"
+                    levels = 721 if legacy else 721 + (14 << 10) + (1 << 15)
+                    for seq, packet in enumerate((levels, 0, 29, 1, 1025 if legacy else 65536), 2):
+                        fx.request("input-control 0 1 meter")
+                        self.assertEqual(peer.recv(16), fx.packet.pack(7, seq, code << 20))
+                        peer.send(fx.packet.pack(0x80000007, seq, fx.confirmed + packet))
+                        fx.poll()
+                        self.assertEqual(endpoint.snapshot(True)["revision"], rev)
+                        meter = endpoint.meters["meters"][0]
+                        if packet in (levels, 1):
+                            self.assertEqual(meter["neve_frames"], packet)
+                            expected = {"compressor": 16, "gate": 22}
+                            if not legacy:
+                                expected.update(output=14, lamp=1)
+                            self.assertEqual(meter["frames"], expected if packet == levels else dict.fromkeys(expected, 0))
+                            self.assertNotIn("gain_reduction", meter)
+                        else:
+                            self.assertIsNone(meter)
+
     def test_meter_skips_bypassed_and_eq_slots(self):
         self.compressor()
         self.fx.request("input-fx 0 bypass")
@@ -603,6 +639,8 @@ class TestFx(unittest.TestCase):
         state = json.loads(writer.recv(8192))
         self.assertEqual(state["result"], "unknown")
         self.assertTrue(state["inputs"][0]["unknown"])
+        self.assertEqual(state["inputs"][0]["alert"], "DSP disconnected")
+        self.assertEqual(state["inputs"][0]["signal"], "Signal unknown")
         self.assertEqual(self.peer.recv(16), b"")
 
     def test_unavailable_listener_and_malformed_or_abandoned_requests(self):
@@ -786,6 +824,162 @@ class TestFx(unittest.TestCase):
             order.append(specs[target[slot].title].names[knob])
         self.assertEqual(order, ["level", "eq", "sub", "shelf"])
 
+    def test_monitored_chain_waits_for_both_panel_receipts(self):
+        from panel_fixture import cli
+
+        async def run():
+            async with running(runtime=True, managed=True, desktop3=True) as (session, source, port):
+                source.input_fx = ("none", "none")
+                session.insert_key, session.live_direct = "live", True
+                self.fx.monitor = (session.path, os.getpid())
+                for channel in (1, 2):
+                    await wait(lambda: f"monitor{channel}" in session.options)
+                    result = await cli(session, port, "--socket", session.path, str(channel),
+                                       "monitor", "on", verb="input")
+                    self.assertEqual(result[0], 0, result)
+
+                def poll():
+                    self.fx.update(source.current, "controls attempted 0 published 0 verified 0 busy 0 invalid 0",
+                                   generation=source.generation)
+                    self.endpoint.poll(True)
+                    return self.fx.pending or self.fx.rebind is None
+
+                poll()
+                self.assertEqual(source.direct, "on")
+                load = self.request("load 1 1176-mon")
+                self.assertEqual(self.fx.sequence, 0)
+                self.assertEqual(self.fx.slot(0, True)["state"], "pending")
+                with self.assertRaises(BlockingIOError):
+                    self.peer.recv(16)
+                await wait(poll)
+                self.assertEqual(source.direct, "input2")
+                self.assertNotIn("imute1", session.options)
+                self.assertFalse({"monitor2", "imute2", "direct2"}.intersection(session.options))
+                self.assertTrue({"hp", "level", "mute", "gain2"} <= set(session.options))
+                # A physical HP turn doesn't invalidate the owner's
+                # reservation or alter either send.
+                source.applied["hp1_level_raw"] = 147
+                source.applied["hp1_level_tapered"] = monitor_hw_to_tapered(147)
+                session.observer.refresh_panel()
+                self.assertFalse(session.fx_interrupted)
+                self.assertEqual(session._mix_state(session.observer.profile.inputs[0]), (True, True))
+                source.input_fx = ("mon", "none")
+                self.confirm(4, 14)
+                self.assertFalse(select.select([load], [], [], 0)[0])
+                await wait(poll)
+                self.assertEqual(json.loads(load.recv(8192))["result"], "confirmed")
+                self.assertEqual(source.direct, "on")
+                self.assertEqual(source.current["hp1_level_raw"], 147)
+                self.assertIn("monitor2", session.options)
+                self.assertEqual(session._mix_state(session.observer.profile.inputs[0]), (True, False))
+                await wait(lambda: "monitor1" in session.options)
+                # A pre-publication refusal may restore the unchanged send.
+                bypass = self.request("bypass 1 1176-mon")
+                await wait(poll)
+                self.confirm(5, 14, 1)
+                await wait(poll)
+                self.assertEqual(json.loads(bypass.recv(8192))["result"], "declined")
+                self.assertEqual(source.direct, "on")
+                self.fx.declined[0] = (0, None)
+                await wait(lambda: "monitor1" in session.options)
+                mode = self.request("mode 1 1176-mon rec")
+                await wait(poll)
+                self.confirm(5, 14)
+                source.input_fx = ("rec", "none")
+                self.confirm(4, 13)
+                await wait(poll)
+                switched = json.loads(mode.recv(8192))
+                self.assertEqual(switched["result"], "confirmed")
+                self.assertEqual(switched["inputs"][0]["active"], "1176-rec")
+                self.assertEqual(source.direct, "on")
+                await wait(lambda: "monitor1" in session.options)
+                # Check the DSP budget before interrupting the existing send.
+                rebind = self.request("replace 1 1176-rec neve88-rec")
+                self.confirm(8, 19)
+                self.assertEqual(source.direct, "on")
+                await wait(poll)
+                self.assertEqual(source.direct, "input2")
+                self.confirm(5, 13)
+                source.input_fx = ("none", "none")
+                self.confirm(4, 19, 1)
+                result = json.loads(rebind.recv(8192))
+                self.assertEqual(result["result"], "partial")
+                self.assertTrue(result["inputs"][0]["bypassed"])
+                self.assertIn("Recording dry", result["inputs"][0]["reason"])
+                await wait(lambda: session.fx_hold is None)
+                self.assertEqual(source.direct, "input2")
+                self.assertEqual(session._mix_state(session.observer.profile.inputs[0]), (True, True))
+        with patch.object(os, "getppid", return_value=os.getpid()):
+            asyncio.run(run())
+
+    def test_disconnect_releases_monitor_hold_and_source_reservation(self):
+        guard = self.runtime / "line-controls"
+        guard.touch()
+        self.fx.relay_guard = twin.reserve_source(guard)
+        hold = Mock()
+        self.fx.rebind = twin.Rebind(1, 0, (), "release", hold=hold, monitored=True)
+        self.fx.disconnect()
+        hold.peer.close.assert_called_once()
+        hold.resume.assert_not_called()
+        self.assertLess(self.fx.peer.fileno(), 0)
+        self.assertIsNone(self.fx.relay_guard)
+        with twin.reserve_source(guard):
+            self.assertEqual(self.fx.slot(0, False)["alert"], "DSP disconnected")
+
+    def test_monitored_last_removal_waits_for_unrelated_knob_before_release_and_resume(self):
+        self.fx.monitor = (self.directory / "unused", os.getpid())
+        self.compressor()
+        self.panel(direct_monitor="input1")
+        hold = Mock(expected=b"", resuming=False)
+        hold.confirmed.return_value = True
+        with patch.object(twin, "MonitorHold", return_value=hold):
+            self.fx.request("input-fx 0 off")
+
+        def knob(generation):
+            self.panel("controls attempted 1 published 1 verified 0 busy 1 invalid 0", generation=generation)
+            self.panel(generation=generation + 1)
+            hold.resume.assert_not_called()
+            self.assertIsNone(self.fx.pending)
+            self.panel(generation=generation + 2)
+
+        knob(12)
+        self.confirm(5, 14, advance=False)
+        knob(15)
+        hold.resume.assert_called_once_with("none")
+        hold.resuming = True
+        self.panel(direct_monitor="input1")
+        self.assertEqual(self.fx.receipt[1], "confirmed")
+        self.assertIsNone(self.fx.rebind)
+        self.assertFalse(self.fx.settings(0))
+
+    def test_only_explicit_live_edit_capability_permits_monitored_parameter_writes(self):
+        self.fx.monitor = (self.directory / "unused", os.getpid())
+        self.compressor()
+        line = "controls attempted 0 published 0 verified 0 busy 0 invalid 0"
+        marker = "\ninput_fx_live_edit 1"
+        for extra in ("", marker * 2, "\ninput_fx_live_edit 0"):
+            self.panel(line + extra, direct_monitor="input1")
+            self.fx.request("input-control 0 1 set 1 16448")
+            self.assertIsNone(self.fx.pending)
+        self.panel(line + marker, direct_monitor="input1")
+        self.fx.request("input-control 0 1 set 1 16448")
+        self.confirm(6, 14 << 20 | 1 << 16 | 16448)
+        self.assertIsNone(self.fx.rebind)
+
+    def test_queued_change_cannot_hold_a_newly_enabled_send(self):
+        self.fx.monitor = (self.directory / "unused", os.getpid())
+        self.compressor()
+        self.fx.request("input-control 0 1 meter")
+        self.fx.request("input-fx 0 off")
+        self.assertIsNotNone(self.fx.queued)
+        with patch.object(twin, "MonitorHold") as hold:
+            self.panel(direct_monitor="input1")
+            self.confirm(7, 14 << 20, self.fx.confirmed)
+            hold.assert_not_called()
+        self.assertIsNone(self.fx.queued)
+        self.assertIsNone(self.fx.pending)
+        self.assertEqual(self.fx.slot(0, True)["active"], "1176-mon")
+
     def test_restore_cuts_input_drive_before_other_strips_gain_or_enables(self):
         for neve in ("neve88", "neve88legacy"):
             specs = {k: twin.oa_strip.controls(k, twin.classic_catalog(), True)
@@ -961,6 +1155,30 @@ class TestFx(unittest.TestCase):
         self.assertIsNone(slots[0]["editor"]["needle"])
         self.assertEqual(slots[1]["editor"]["needle"], 448)
 
+    def test_capacity_notice_tracks_direct_and_record_routes_until_confirmed_change(self):
+        self.panel()
+        self.fx.request("input-fx 0 1176-rec")
+        self.confirm(4, 13)
+        self.fx.request("input-fx 0 0 neve88-rec")
+        self.confirm(8, 19, 3)
+        self.fx.declined[0] = (0, None)
+        self.panel(direct_monitor="input1")
+        current = self.fx.slot(0, True)
+        self.assertEqual(current["active"], "1176-rec")
+        self.assertEqual(current["signal"], "Prior FX · Direct FX · REC prints FX")
+        self.panel()
+        self.fx.request("input-fx 0 0 bypass")
+        self.confirm(5, 13)
+        self.panel(direct_monitor="input1")
+        dry = self.fx.slot(0, True)
+        self.assertEqual(dry["alert"], "Plug-in deactivated")
+        self.assertEqual(dry["signal"], "Direct dry · Record dry")
+        self.panel()
+        self.fx.request("input-fx 0 0 resume")
+        self.confirm(4, 13)
+        self.assertNotIn("alert", self.fx.slot(0, True))
+        self.assertIsNone(self.fx.pending)
+
     def test_chain_budget_and_preflight_refusal_preserve_working_effect(self):
         self.panel()
         self.fx.request("input-fx 0 neve88-mon")
@@ -971,6 +1189,10 @@ class TestFx(unittest.TestCase):
         self.assertEqual(declined["result"], "declined")
         self.assertEqual(declined["inputs"][0]["reason"], "Insufficient DSP capacity")
         self.fx.declined[0] = (0, None)
+        strip = self.fx.slot(0, True)
+        self.assertEqual(strip["alert"], "DSP capacity exceeded")
+        self.assertEqual(strip["signal"], "Prior FX · Direct silent · Record dry")
+        self.assertIsNone(strip["editor"]["reason"])
         single = self.request("replace 1.1 neve88-mon 1176-mon")
         self.confirm(8, 14, 3)
         self.assertEqual(json.loads(single.recv(8192))["result"], "declined")
@@ -1076,6 +1298,17 @@ class TestFx(unittest.TestCase):
                         self.confirm(8, packed)
                         self.confirm(5, 13)
                         self.confirm(4, packed)
+                        # The fallback below is never appropriate for a
+                        # monitored input. A partial removal would resume
+                        # the changed source with every effect bypassed.
+                        self.fx.monitor = (self.directory / "unused", os.getpid())
+                        self.panel(direct_monitor="input1", **changed)
+                        self.assertIn("Input changed", self.fx.slot(0, True)["reason"])
+                        with patch.object(twin, "MonitorHold") as hold:
+                            self.fx.request(f"input-fx 0 {pos} {command}")
+                            hold.assert_not_called()
+                        self.assertIsNone(self.fx.pending)
+                        self.assertEqual(len(self.fx.live(self.fx.settings(0))), 2)
                         self.panel(**changed)
                         self.fx.request(f"input-fx 0 {pos} {command}")
                         self.confirm(5, packed)
@@ -1218,6 +1451,8 @@ class TestFx(unittest.TestCase):
         self.assertEqual(reply["result"], "partial")
         slot = reply["inputs"][0]
         self.assertEqual((slot["bypassed"], slot["active"]), (True, "1176-mon"))
+        self.assertEqual(slot["alert"], "DSP capacity exceeded")
+        self.assertEqual(slot["signal"], "Direct silent · Record dry")
         self.assertEqual(slot["editor"]["positions"]["input"], 17408)
         self.fx.declined[0] = (0, None)
         self.fx.request("input-control 0 1 meter")
@@ -1461,6 +1696,61 @@ class TestFx(unittest.TestCase):
             console.interact(window, Mock(), audio)
         self.assertEqual(json.loads(writer.recv(8192))["result"], "confirmed")
         audio.input_action.assert_not_called()
+
+    def test_relay_reservation_survives_queue_and_expires_the_old_offer(self):
+        guard = self.runtime / "line-controls"
+        state = self.runtime / "mixer_state"
+        guard.touch()
+        state.write_text("controls attempted 0 published 0 verified 0 busy 0 invalid 0")
+        self.fx.relay_paths = guard, state
+        self.panel()
+        command = "input-fx 0 1176-mon"
+        with twin.reserve_source(guard):
+            self.assertEqual(self.fx.request(command), "busy")
+            state.write_text("controls attempted 1 published 1 verified 1 busy 0 invalid 0")
+        self.assertEqual(self.fx.request(command), "declined")
+        self.assertEqual(self.fx.sequence, 0)
+        self.panel(state.read_text())
+        self.fx.request(command)
+        self.assertIsNone(twin.reserve_source(guard))
+        self.confirm(4, 14)
+        self.panel(state.read_text())
+        with twin.reserve_source(guard):
+            self.assertEqual(self.fx.request("input-control 0 1 set 1 17408"), "busy")
+        self.fx.request("input-control 0 1 set 1 17408")
+        self.assertIsNone(twin.reserve_source(guard))
+        self.confirm(6, 14 << 20 | 1 << 16 | 17408)
+        self.panel(state.read_text())
+        self.assertIsNone(self.fx.relay_guard)
+
+    def test_verified_input_relay_keeps_fx_parameters_and_expires_old_gestures(self):
+        self.panel(preamp_0_micline=True)
+        self.fx.request("input-fx 0 1176-rec")
+        self.confirm(4, 13)
+        self.fx.request("input-control 0 1 set 1 17408")
+        self.confirm(6, 13 << 20 | 1 << 16 | 17408)
+        old = self.fx.settings(0)
+        text = ("readback generation 40\ndirect monitor off\n"
+                "controls attempted 1 published 1 verified 1 busy 0 invalid 0\n"
+                "relay_mode parked_pair\ninput_fx_live_edit 1\n"
+                "switches 1 pad 0 lowcut 0 phase 0 link 0\ninput 1 line 0 phantom 0 gain 22 hiz1 0\n"
+                "switches 2 pad 0 lowcut 0 phase 0 link 0\ninput 2 line 1 phantom 0 gain 22 hiz1 0\n"
+                "input_fx 1 rec\ninput_fx 2 none\ninput_fx_source 1 mic\ninput_fx_source 2 none\n")
+        for rejected in (text.replace("1 mic", "1 line"), text.replace("1 mic", "1 unknown"),
+                         text.replace("1 rec", "1 mon"), text.replace("busy 0", "busy 1"),
+                         text.replace("invalid 0", "invalid 1"), text.replace("1 mic", "1 none")):
+            self.panel(rejected, preamp_0_micline=False)
+            self.assertIs(self.fx.loaded_source[0], True)
+        self.panel(text, preamp_0_micline=False)
+        self.assertIs(self.fx.loaded_source[0], False)
+        self.assertEqual(self.fx.settings(0), old)
+        self.assertEqual(self.fx.sequence, 2)
+        self.assertIsNone(self.fx.slot(0, True)["editor"]["reason"])
+        self.fx.request("input-control 0 1 set 1 16384")
+        self.assertIsNone(self.fx.pending)
+        generation = self.fx.slot(0, True)["editor"]["generation"]
+        self.fx.request(f"input-control 0 {generation} set 1 16384")
+        self.confirm(6, 13 << 20 | 1 << 16 | 16384)
 
     def test_bypassed_mode_follows_console_after_physical_source_change(self):
         self.panel()

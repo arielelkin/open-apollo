@@ -76,6 +76,13 @@ PAIRED_CODES = MappingProxyType({profile.code: key for key, profile in PAIRED.it
 # These are standard mono Virtual inserts, available only with the
 # four-lane driver. Neither title programs the hardware preamp.
 NEVE88 = frozenset(("neve88legacy", "neve88"))
+# Local calibration only. Both layouts of each title share the same face.
+NEVE_METER_SPECS = {
+    2080: (("neve88legacy", "neve88legst"), "PluginSpec_neve_88rs_legacy.json",
+           "1deb32e820327263d698f3df45a82ff9543557b43791db95afcbc174d3e993c7"),
+    2190: (("neve88", "neve88st"), "PluginSpec_neve_88rs.json",
+           "11f01d0452f13023524a380392d7d003f939ed1d5cc2b4548abaebd83578ee5d"),
+}
 
 
 # Physical strip profiles are available only in the live Console session.

@@ -136,15 +136,19 @@ The four MIC/LINE and PAD writes require a native 48 kHz start. After an idle
 clock conversion they remain unavailable for that session. Gain, low cut,
 polarity and LINK remain available under the preamp edit conditions above.
 
-To switch source or PAD, mute MON at minimum, turn HP down to
-minimum and switch off both direct monitor sends and both 48 V supplies.
-Keep both inputs unlinked and free of plug-in ownership, leave Hi-Z empty
-and switch off DIM, MONO, ALT and talkback. Set both gains between 10 and
-47 dB and leave the other input on rear LINE. Select MON or, with a
-driver advertising `relay_focus monitor input1 input2`, either PREAMP.
-Leave the knob and buttons untouched until confirmation.
-With PREAMP selected, the hardware check covered Console edits to the
-opposite input.
+At startup the live insert profile still requires both outputs at minimum
+and MON muted. During use the `relay_mode parked_pair` profile accepts
+MIC/LINE and MIC PAD on either strip at any valid HP level and with any
+physical selector position. Either peer can remain on MIC. A confirmed
+input chain can stay in place. Mute MON at minimum, switch off both direct
+sends and stored 48 V supplies, unplug Hi-Z and clear LINK, DIM, MONO,
+ALT and talkback. Both gains must be 10–47 dB. Let the change settle
+before the next edit. LINK still requires matching LINE strips without FX.
+
+Earlier drivers require HP at minimum, an unoccupied input, a LINE peer
+and MON selection unless `relay_focus monitor input1 input2` also permits
+PREAMP. The newer profile has software coverage for raised HP, a MIC peer
+and active FX. See [the readback contract](../TWIN-MKII.md#micline-selection).
 
 On one Twin MkII DUO at native 48 kHz, the CLI verified MIC/LINE and
 PAD on both inputs and matched LINE linking with the earlier combined
@@ -317,6 +321,26 @@ simultaneous mono effect audio during playback. On the four-lane
 profile, Ardour recorded [two serial mono inserts and a stereo
 bus](../../vst3/README.md#more-than-one-effect-on-a-track) in separate passes.
 
+#### Why this profile places inserts on DSP 1
+
+The Twin uses DSP 0 for board authorization and mixer commands. The
+live profile checks for empty plug-in pools there. Analog and Virtual
+strips, their insert carriers and the return taps are on DSP 1. A recorded
+DUO session showed 1.20% utilization on DSP 0 and 14.59% on DSP 1, with
+all 14 loaded modules on DSP 1. These are one session's readings.
+They do not measure how many more instances would run.
+
+A second placement target needs a confirmed audio route to and from
+DSP 0, compatible addressing, resource accounting and teardown that
+protects the mixer. No such route has been verified on this Twin.
+Changing only the destination DSP or removing the pool check cannot
+supply it. The four Virtual lanes are a separate constraint of the
+current duplex map. A mono DAW effect needs one lane and a stereo
+effect needs an aligned pair. Physical effects share DSP resources
+but use the input strip's taps.
+
+#### Direct monitoring
+
 **Direct monitoring during live inserts** is disabled by default.
 Add `--live-direct` alongside `--live-inserts` to offer it with a
 matching driver and Console.
@@ -345,8 +369,7 @@ quarantines both DSPs for this profile until a cold start. Follow the
 The optional Twin MkII DUO profile supports up to four serial **Audio FX**
 on each unlinked MIC or LINE input. The ordinary catalog defines 44
 physical input profiles for 22 mono titles, one REC and one MON per title. Both
-inputs start empty in **MON**, with input monitoring off. Stop recording before changing an insert. Turn off
-**Input monitoring** for the strip, click the empty slot and type to filter
+inputs start empty in **MON**, with input monitoring off. Click the empty slot and type to filter
 the list. Pick a title to load it. The [CLI](../../docs/console-fx.md)
 can operate the same slots without opening a window.
 
@@ -368,9 +391,17 @@ Changing the order, adding, removing, bypassing, resuming or changing
 the recording mode rebuilds the active chain on that strip. This can
 briefly expose the dry input and restarts the processors. Check the
 reported active effects and restored settings after a refusal.
-Wait for confirmation before enabling **Input
-monitoring** or starting a take. Changing MIC/LINE requires removing and
-reinserting the effect on the new source. The editor uses locally imported
+With `input_fx_live_edit 1`, leave **Input monitoring** enabled.
+Parameter edits apply live. A chain rebuild briefly silences the affected
+send and restores it only after confirming the chain and the input.
+If the source changed or the operation stopped partway through, check
+the send, mode and effect settings before continuing. Make structural
+changes between takes, especially when printing REC. Older combinations
+require turning the send off first. A physical MIC/LINE change can leave
+a stale source binding. Restore the original selection or silence the
+send and remove the old chain before reloading.
+
+The editor uses locally imported
 artwork when available. It previews gestures until the DSP confirms or
 declines the change. A missing meter sample blanks the needle.
 
@@ -384,6 +415,19 @@ Both Neves load with EQ **Out**. Select **In** to hear the bands.
 The extended bank has 38 parameters on Legacy and 39 on the newer
 edition. An older installation can still expose just the five EQ
 controls. An insert leaves the physical preamp and Unison alone.
+
+**88RS meter diagnostics are off by default.** For an attended check,
+`--neve-meter-specs DIR` selects the local panel specifications for the
+installed Neve profiles. It requires a driver with `mkii_neve_meters=1`.
+The installer checks each spec digest and binds the `desktop-neve-meters`
+permission to the module. The worker verifies both before enabling reads.
+Each poll reads one contiguous block on the running effect's first private
+row. Legacy reads words 183–184 for compressor and gate. The newer strip
+reads 139–144 for the lamp, stereo compressor and gate, and output. The
+owner applies the local curves and takes the larger calibrated reading
+of each stereo pair. Console and VST3 receive the resulting artwork frame
+indices. The read and display paths have offline coverage. Meter movement
+and detector behavior on a Twin still need verification with a signal.
 
 Use Save to retain the order, bypass states and confirmed parameters for
 an input. Recall starts in MON, even for a saved REC strip. Printing that

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """One systemd connection for the installed desktop driver. No user paths or commands."""
 
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -15,7 +17,7 @@ import time
 from . import validation
 from .profile import (
     BDF, DRIVER, FW, GREETING, HOLD, INPUT_FX, MOD, MODULE, NEVE88, PAIRED, PHYSICAL_CLASSICS, PINS, PRECISION, RATE, ROOT, RULE,
-    absent, arrival, check_endpoint, discover, isolation_rules, need, parameters,
+    NEVE_METER_SPECS, absent, arrival, check_endpoint, discover, isolation_rules, need, parameters,
 )
 from .trusted import (
     STAGE_MARKER, check_conflicts, check_module, check_tools, clear_staging, digest,
@@ -150,6 +152,19 @@ class Device:
         input_reve = live_inputs and authorized(ROOT / "desktop-input-reve", "Rev E input", module_digest)
         reve = live_inserts and authorized(ROOT / "desktop-reve", "Rev E diagnostic", module_digest)
         precision = live_inserts and authorized(ROOT / "desktop-precision", "Precision diagnostic", module_digest)
+        neve_meters = live_inserts and authorized(ROOT / "desktop-neve-meters", "88RS meters", module_digest)
+        if live_inserts:
+            self.insert.neve_meters = {}
+        if neve_meters:
+            specs = {}
+            for render_id, (keys, name, pin) in NEVE_METER_SPECS.items():
+                if any(authorized(ROOT / ("desktop-" + k), k, module_digest) for k in keys):
+                    trusted(ROOT / name)
+                    data = (ROOT / name).read_bytes()
+                    need(hashlib.sha256(data).hexdigest() == pin, "changed 88RS meter calibration")
+                    specs[render_id] = json.loads(data)
+            need(specs, "no authorized 88RS meter profile")
+            self.insert.neve_meters = specs
         if live_inserts:
             # Snapshot precisely the approved class and physical markers.
             # Adding a marker later cannot expand this running session.
@@ -177,6 +192,7 @@ class Device:
                                                  ampeg=ampeg, reve=reve, input_reve=input_reve,
                                                  bx20_mono=bx20_mono,
                                                  precision=precision,
+                                                 neve_meters=neve_meters,
                                                  grid=live_inserts and (ROOT / "grid_table.py").is_file(),
                                                  neve88=live_inserts and (ROOT / "neve_table.py").is_file(),
                                                  paired=self.insert.paired if live_inserts else ())

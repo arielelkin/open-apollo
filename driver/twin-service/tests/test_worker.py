@@ -1328,6 +1328,34 @@ class LiveOwner(Offline):
 
 
 class LiveInserts(LiveOwner):
+    def test_capacity_reply_requires_tag_and_confirmed_memory_or_quota_refusal(self):
+        self.multi(4)
+        tag = insert.LOAD_STATUS
+        self.exchange(insert.LOAD, 1, code=tag)
+        self.exchange(insert.ACTIVATE, 1, code=0)
+        gray = (1 << 16) | 2
+        self.bundle.request = ({}, [(0, 16382, 0, 0)], [0, 0, 0])
+        self.exchange(insert.LOAD, 2, code=gray | tag, status=3)
+        self.hosts[-1].authorize.assert_not_called()
+        self.bundle.request = ({}, [], [0, 0, 0])
+        self.bundle.allowed = False
+        self.exchange(insert.LOAD, 3, code=gray | tag, status=1)
+        self.hosts[-1].start.assert_not_called()
+        self.bundle.allowed = self.bundle.quota = True
+        self.exchange(insert.LOAD, 4, code=gray | tag, status=3)
+        self.assertTrue(self.lease.history[-1].quota)
+        self.assertEqual(self.lease.active_key(), "1176")
+        self.exchange(insert.RELEASE, 1, code=0)
+        self.bundle.quota = False
+        self.exchange(insert.LOAD, 5, code=2 | tag)
+        self.exchange(insert.ACTIVATE, 5, code=2 | tag, status=2)
+        self.hosts[-1].live.assert_not_called()
+        self.exchange(insert.ACTIVATE, 5, code=2)
+        self.exchange(insert.RELEASE, 5, code=2 | tag, status=2)
+        self.hosts[-1].destroy.assert_not_called()
+        self.exchange(insert.RELEASE, 5, code=2)
+        self.assertEqual(self.lease.events, [(1, True), (1, False), (5, True), (5, False)])
+
     def test_four_units_can_overflow_code_before_authorization(self):
         self.multi(4)
         # Exact pool-0 totals. Aggregate the three common modules shared

@@ -1094,6 +1094,14 @@ def test_device_checks(tmp_path, monkeypatch):
         option.rmdir()
         option.write_bytes(original)
     del observer.last_panel["relay_preamp_focus"]
+    observer.last_panel["relay_parked_pair"] = True
+    assert audio.device_config(observer, 5, controls=normal) == config
+    assert normal.source_switch and normal.mic_controls
+    options["source_switch"].write_bytes(b"N")
+    assert audio.device_config(observer, 5, controls=normal) == config
+    assert not normal.source_switch and not normal.mic_controls
+    options["source_switch"].write_bytes(b"Y")
+    del observer.last_panel["relay_parked_pair"]
     options["mic_gain"].write_bytes(b"Y")
     assert audio.device_config(observer, 5, controls=normal) == config
     assert normal.preamp_edits and not normal.source_switch and not normal.mic_controls

@@ -237,7 +237,9 @@ def device_config(observer, card, h5=False, controls=None):
         # A driver advertising PREAMP relay selection is never a legacy
         # standalone PAD owner, even if a parameter is missing.
         if (None in flags.values() or (controls.preamp_edits and len(flags) != 4)
-                or (observer.last_panel.get("relay_preamp_focus") and not combined)):
+                or observer.last_panel.get("relay_invalid")
+                or ((observer.last_panel.get("relay_preamp_focus")
+                     or observer.last_panel.get("relay_parked_pair")) and not combined)):
             controls.source_switch = controls.mic_controls = False
         elif combined:
             # A converted session has two rate acknowledgments even when

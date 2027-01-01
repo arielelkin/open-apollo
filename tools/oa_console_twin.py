@@ -32,7 +32,7 @@ from twin_service.profile import absent, arrival, need
 from twin_service.trusted import trusted
 from panel_audio import (BRIDGE, INSERT_BRIDGE, SYSTEM_PATH, Transport, classic_catalog, classic_keys, graph_environment,
                          insert_bridge, four_lane_keys, precision_daw_enabled, require_desktop_runtime, require_runtime)
-from panel_control import LINE_PERMISSION, ROUTES
+from panel_control import LINE_PERMISSION, ROUTES, reserve_source
 from panel_readback import ASOUND, SOUND, decode
 
 DAEMON = ENGINE / "ua_mixer_daemon.py"
@@ -114,6 +114,51 @@ def panel_write_in_progress(text):
     return attempted if attempted == verified + 1 and published in (verified, attempted) else None
 
 
+class MonitorHold:
+    """Nonblocking, one-use conversation with this owner's panel daemon."""
+
+    def __init__(self, monitor, index, line, mode):
+        path, pid = monitor
+        self.peer = socket.socket(socket.AF_UNIX)
+        self.token = secrets.token_hex(16)
+        self.resuming = False
+        try:
+            self.peer.setblocking(False)
+            self.peer.connect(str(path))
+            credentials = self.peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            if struct.unpack("3i", credentials)[:2] != (pid, os.geteuid()):
+                raise OSError("panel owner changed")
+            self.send(f"hold {index} {int(line)} {mode}")
+        except OSError:
+            self.peer.close()
+            raise
+
+    def send(self, action):
+        line = f"{action} {self.token}\n".encode()
+        self.peer.sendall(line)
+        self.expected = b"applied " + line
+        self.deadline = time.clock_gettime(time.CLOCK_BOOTTIME) + 4
+
+    def resume(self, mode):
+        self.resuming = True
+        self.send(f"resume {mode}")
+        self.peer.shutdown(socket.SHUT_WR)
+
+    def confirmed(self):
+        if self.resuming and not self.expected:
+            return True
+        if self.expected and time.clock_gettime(time.CLOCK_BOOTTIME) >= self.deadline:
+            raise OSError("unconfirmed monitor change")
+        try:
+            data = self.peer.recv(96)
+        except BlockingIOError:
+            return not self.expected
+        if not data or not self.expected.startswith(data):
+            raise OSError("lost monitor hold")
+        self.expected = self.expected[len(data):]
+        return not self.expected
+
+
 @dataclass
 class Rebind:
     """One user action may require release, placement and confirmed restores."""
@@ -125,6 +170,9 @@ class Rebind:
     interrupted: bool = False
     idle_generation: int | None = None
     busy_deadline: float | None = None
+    hold: MonitorHold | None = None
+    monitored: bool = False
+    refusal: str | None = None
 
     def observe_panel(self, busy_text, generation):
         """Only defer the next step for a healthy in-flight panel write."""
@@ -212,6 +260,10 @@ class InputFx:
                         for key in self.keys for title, mode in [key.split("-")]]
         extended = self.installed("live-neve")
         self.specs = {k: oa_strip.controls(k, catalog, extended) for k in installed}
+        self.neve_meters = {key for key in installed & profile.NEVE88
+                            if len(self.specs[key].names) > 5 and self.installed("neve-meters")}
+        # Alerts survive the brief refusal lockout. They never authorize or retry a load.
+        self.alert = [None, None]
         self.saved = [oa_strip.read(i, self.specs, self.limit) if self.editable else () for i in range(2)]
         self.saved_generation = [0, 0]
         self.source = [None, None]
@@ -219,6 +271,10 @@ class InputFx:
         self.queued = None
         self.blocked = ["Waiting for panel"] * 2
         self.panel_write = None
+        self.monitor = None
+        self.monitored = [False, False]
+        self.live_edit = False
+        self.relay_guard = self.relay_paths = self.panel_count = None
         self.declined = [(0, None)] * 2
 
     def poll(self):
@@ -250,7 +306,7 @@ class InputFx:
                     self.accept_edit(index, slot, knob, value)
                     self.receipt = (seq, "confirmed")
             elif op == 7 and 0 <= value <= 65536:
-                editor.update(needle=value, sample=seq)
+                editor.update(needle=None if editor.get("neve_meter") and not value else value, sample=seq)
                 self.chains[index][slot].expires = time.monotonic() + .75
             else:
                 self.peer.close()
@@ -268,7 +324,18 @@ class InputFx:
             return
         if result:
             self.queued = None
-            if change and change.changed:
+            message = "Insufficient DSP capacity" if result == 3 else "Change declined"
+            if result == 3:
+                self.alert[index] = "DSP capacity exceeded"
+            elif op in (4, 5, 8):
+                self.alert[index] = "Change declined"
+            if change and change.hold and not change.changed and op in (4, 5):
+                # The broker positively refused this first operation before
+                # publication. Only the original route can be resumed.
+                change.refusal = message
+                change.step = "resume"
+                return
+            if change and (change.changed or change.hold):
                 self.partial()
                 return
             self.rebind = None
@@ -276,7 +343,6 @@ class InputFx:
             if op == 6:
                 self.chains[index][slot].issue = (time.monotonic() + 2, "Change declined")
             else:
-                message = "Insufficient DSP capacity" if result == 3 else "Change declined"
                 self.declined[index] = (time.monotonic() + 2, message)
             return
         if op == 8:
@@ -297,15 +363,38 @@ class InputFx:
                 self.local(index, change.target)
                 self.finish()
         elif op == 4:
+            # From here a failed restore is about the new chain, never
+            # a previous capacity refusal.
+            self.alert[index] = None
             change.changed = True
             self.chains[index] = [self.new_insert(s, factory=not s.bypassed) for s in change.target]
             self.mode[index] = change.target[0].key.split("-")[1]
             change.step = "restore"
 
     def finish(self):
-        self.incomplete[self.rebind.index] = None
-        self.receipt = (self.rebind.ticket, "confirmed")
+        if not self.rebind.refusal:
+            self.incomplete[self.rebind.index] = None
+            self.alert[self.rebind.index] = None
+        if self.rebind.hold and not self.rebind.hold.resuming:
+            self.rebind.step = "resume"
+            return
+        self.close_hold()
+        if self.rebind.refusal:
+            self.declined[self.rebind.index] = (time.monotonic() + 2, self.rebind.refusal)
+        self.receipt = (self.rebind.ticket, "declined" if self.rebind.refusal else "confirmed")
         self.rebind = None
+
+    def close_hold(self):
+        if self.rebind and self.rebind.hold:
+            self.rebind.hold.peer.close()
+
+    def disconnect(self):
+        """Stop all pending work on loss of the owner, never restore its send."""
+        self.close_hold()
+        self.peer.close()
+        if self.relay_guard:
+            self.relay_guard.close()
+            self.relay_guard = None
 
     @staticmethod
     def live(settings):
@@ -321,6 +410,8 @@ class InputFx:
             self.last_generation = max(self.sequence, self.last_generation + 1)
             positions = self.specs[setting.title].defaults if factory else setting.positions
             editor = dict(generation=self.last_generation, positions=list(positions), needle=None, sample=0)
+            if setting.title in self.neve_meters:
+                editor["neve_meter"] = True
         return oa_strip.Insert(setting.key, setting.bypassed, editor)
 
     def local(self, index, target):
@@ -354,18 +445,53 @@ class InputFx:
         message = "Input changed" if change.interrupted else "Settings incomplete"
         if self.chains[index] and not self.live(self.chains[index]):
             message = "Still bypassed"
-        self.declined[index] = (time.monotonic() + 2, message)
         if change.step == "restore":
             self.remember_missing(index, change.target)
+        if change.monitored:
+            self.close_hold()
+            message = "Check input monitoring"
+            if self.mode[index] == "rec" and not self.live(self.chains[index]):
+                message = "Recording dry · check input mute"
+        self.declined[index] = (time.monotonic() + (5 if change.monitored else 2), message)
         self.receipt = (change.ticket, "partial" if change.changed else "declined")
         self.rebind = None
 
+    def follow_source(self, index, text):
+        """Retain the live chain after the driver's verified MIC/LINE change."""
+        previous, current = self.loaded_source[index], self.source[index]
+        chain = self.chains[index]
+        if (previous == current or type(previous) is not bool or type(current) is not bool
+                or not self.live(chain) or self.peer.fileno() < 0
+                or self.pending and self.pending[1] == index
+                or self.rebind and self.rebind.index == index
+                or self.last_generation > 0xffffffff - len(chain)):
+            return
+        if validation.input_edit_source(text, index, self.mode[index], str(int(previous))) != str(int(current)):
+            return
+        # A drag started on the old source must not reach the new input.
+        # Nothing about this change requires a new DSP handle or LOAD.
+        self.loaded_source[index] = current
+        for item in chain:
+            if item.editor:
+                self.last_generation += 1
+                item.editor["generation"] = self.last_generation
+                item.clear_meter()
+        if self.queued and self.queued[0][1] == index:
+            self.queued = None
+
     def update(self, panel, text, *, generation=None, drive=True):
         self.poll()
+        if self.peer.fileno() < 0:
+            self.disconnect()
+            return
+        self.release_if_idle()
         route = panel["direct_monitor"]
+        rows = [s for s in text.splitlines() if s.lstrip().startswith("input_fx_live_edit")]
+        self.live_edit = rows == ["input_fx_live_edit 1"]
         try:
-            validation.control_count(text)
+            self.panel_count = validation.control_count(text)
         except RuntimeError:
+            self.panel_count = None
             busy = "Panel busy"
         else:
             busy = None
@@ -379,8 +505,12 @@ class InputFx:
         for index in range(2):
             self.source[index] = panel[f"preamp_{index}_micline"]
             blocked = "Direct changing" if route not in ROUTES else None
+            self.monitored[index] = False
             if not blocked and ROUTES.index(route) & (1 << index):
-                blocked = "Turn input monitoring off first"
+                if self.monitor and self.editable:
+                    self.monitored[index] = True
+                else:
+                    blocked = "Turn input monitoring off first"
             # A changed source must not trap a live or retained slot. Apply
             # the full placement checks separately before each reload.
             self.blocked[index] = blocked or busy
@@ -392,18 +522,31 @@ class InputFx:
             self.placement[index] = blocked or busy
             if not self.chains[index]:
                 self.blocked[index] = self.placement[index]
+            elif not self.placement[index]:
+                self.follow_source(index, text)
             change = self.rebind
-            if change and change.index == index and self.live(change.target):
+            if change and change.index == index and change.hold and (change.hold.expected or change.hold.resuming):
+                # The direct mask and busy flag can change during our own
+                # panel command. No DSP work proceeds without its receipt.
+                if self.source[index] != self.hold_source:
+                    change.interrupted = True
+                continue
+            if change and change.index == index and (change.monitored or self.live(change.target)):
                 # The mailbox can be busy while the input itself changes.
                 # Latch that even if the DSP receipt hasn't arrived yet.
-                if blocked or self.loaded_source[index] != self.source[index]:
+                active = change.monitored and not change.hold
+                # Removing the last slot clears loaded_source. A monitored
+                # removal still binds to the original hold through resume.
+                origin = self.hold_source if change.hold else self.loaded_source[index]
+                if blocked or self.monitored[index] != active or origin != self.source[index]:
                     change.interrupted = True
                 elif busy or change.busy_deadline is not None:
                     change.observe_panel(text if busy else None, generation)
         if self.queued:
-            (_, index, *_), action, source = self.queued
+            (_, index, *_), action, source, monitored = self.queued
             release = action.endswith((" off", " bypass"))
-            if self.blocked[index] or (not release and (source != self.source[index] or self.placement[index])):
+            if (self.blocked[index] or self.monitored[index] != monitored
+                    or ((monitored or not release) and (source != self.source[index] or self.placement[index]))):
                 self.queued = None
                 self.declined[index] = (time.monotonic() + 2, busy or "Input changed")
         if drive:
@@ -412,9 +555,10 @@ class InputFx:
     def advance(self):
         """Continue one confirmed step at a time after a fresh panel sample."""
         if self.peer.fileno() < 0:
+            self.close_hold()
             return
         if self.queued and not self.pending:
-            (_, action, _), self.queued = self.queued, None
+            (_, action, *_), self.queued = self.queued, None
             self.request(action)
             return
         change = self.rebind
@@ -424,10 +568,37 @@ class InputFx:
             return
         index = change.index
         live = self.live(change.target)
+        if change.hold:
+            try:
+                awaiting = bool(change.hold.expected)
+                # The last panel sample may precede the socket receipt.
+                # Wait for the next owner readback before acting on it.
+                if not change.hold.confirmed() or awaiting:
+                    return
+                if change.hold.resuming:
+                    if self.monitored[index] and not change.interrupted:
+                        self.finish()
+                    else:
+                        self.partial()
+                    return
+                if self.monitored[index] or self.blocked[index] or self.source[index] != self.hold_source:
+                    self.partial()
+                    return
+                if change.step == "resume":
+                    if change.interrupted:
+                        self.partial()
+                    else:
+                        change.hold.resume(self.mode[index] if self.live(self.chains[index]) else "none")
+                    return
+            except OSError:
+                self.partial()
+                return
         if live and (self.placement[index] or self.loaded_source[index] != self.source[index]):
             change.interrupted = True
         if change.interrupted or (change.step != "restore" and not self.granted(live)):
             self.partial()
+        elif change.monitored and not change.hold:
+            self.hold_monitor(index)
         elif change.step == "release":
             self.topology(5, index, self.live(self.settings(index)))
         elif change.step == "place":
@@ -483,6 +654,25 @@ class InputFx:
             adjusting = (self.panel_write is not None and reason == "Panel busy"
                          and time.monotonic() < self.panel_write[1])
         strip = dict(active=None, mode=self.mode[index], bypassed=False, choices=self.choices, reason=reason)
+        if self.monitored[index]:
+            strip["monitored"] = True
+        if self.peer.fileno() < 0:
+            strip.update(alert="DSP disconnected", signal="Signal unknown")
+        elif online and state != "pending":
+            alert = self.alert[index]
+            live = self.live(chain)
+            if not alert and chain and not live:
+                alert = "Plug-in deactivated"
+            if alert:
+                if self.blocked[index] == "Direct changing":
+                    direct = "Direct changing"
+                elif self.monitored[index] or self.blocked[index] == "Turn input monitoring off first":
+                    direct = "Direct FX" if live else "Direct dry"
+                else:
+                    direct = "Direct silent"
+                record = "REC prints FX" if live and self.mode[index] == "rec" else "Record dry"
+                prior = "Prior FX · " if live else ""
+                strip.update(alert=alert, signal=f"{prior}{direct} · {record}")
         if unknown:
             strip["unknown"] = True
         elif state is not None:
@@ -490,6 +680,10 @@ class InputFx:
         placement = self.placement[index]
         if chain and self.loaded_source[index] != self.source[index]:
             placement = "Input source changed"
+        # A stale handle can only be released as a whole. Never let a
+        # one-slot edit re-open a different source or a dry fallback.
+        if self.monitored[index] and placement and not reason:
+            reason = strip["reason"] = "Input changed · turn monitoring off"
         # Keep the busy reason for permission checks. A parameter transaction
         # does not change the confirmed chain or either strip's appearance.
         if adjusting:
@@ -503,6 +697,8 @@ class InputFx:
             if editor and not unknown and online and state != "pending":
                 editing = change is not None and change[:3] == (6, index, pos)
                 why = placement or (None if editing else reason)
+                if self.monitored[index] and not self.live_edit and not why:
+                    why = "Turn input monitoring off to edit"
                 if time.monotonic() < item.issue[0]:
                     why = item.issue[1]
                 if item.bypassed:
@@ -522,7 +718,34 @@ class InputFx:
             strip["saved_generation"] = self.saved_generation[index]
         return strip
 
+    def release_if_idle(self):
+        if self.relay_guard and not (self.pending or self.queued or self.rebind):
+            self.relay_guard.close()
+            self.relay_guard = None
+
     def request(self, action):
+        # A topology change can span several broker calls. Serialize it
+        # with MIC/LINE until the last receipt, even when waiting behind
+        # a meter. Passive meter reads don't reserve the source.
+        if self.relay_paths and not self.relay_guard and not action.endswith(" meter"):
+            permission, panel = self.relay_paths
+            self.relay_guard = reserve_source(permission)
+            if not self.relay_guard:
+                return "busy"
+            try:
+                # Close the gap between the last UI sample and this lock.
+                if validation.control_count(panel.read_text()) != self.panel_count:
+                    self.release_if_idle()
+                    return "declined"
+            except (OSError, RuntimeError):
+                self.release_if_idle()
+                return "declined"
+        try:
+            return self._request(action)
+        finally:
+            self.release_if_idle()
+
+    def _request(self, action):
         if self.rebind:
             return
         control = re.fullmatch(r"input-control ([01]) ([1-9][0-9]{0,9}) (?:meter|set ([0-9]{1,2}) ([0-9]{1,5}))", action)
@@ -623,13 +846,15 @@ class InputFx:
         if ((len(target) > 1 and any(s.title in exclusive for s in target))
                 or (after and peer and any(s.title in exclusive for s in (*after, *peer)))
                 or (after and not profile.valid_chain(tuple(self.codes[s.key] for s in after)))):
+            self.alert[index] = "Effects do not fit"
             self.declined[index] = (time.monotonic() + 2, "Effects do not fit")
             return
         if self.pending:
             if self.pending[0] == 7 and not self.queued:
-                self.queued = ((5 if before else 4, index), action, self.source[index])
+                self.queued = ((5 if before else 4, index), action, self.source[index], self.monitored[index])
             return
         if before == after:
+            self.alert[index] = None
             self.local(index, target)
             self.remember_missing(index, target)
             if not original and target:
@@ -643,10 +868,22 @@ class InputFx:
         check = (before and after and self.limit > 1 and
                  (max(len(before), len(after)) > 1 or before[0].title != after[0].title))
         op = 8 if check else (5 if before else 4)
-        self.rebind = Rebind(self.sequence + 1, index, target, "check" if check else ("release" if before else "place"))
+        self.rebind = Rebind(self.sequence + 1, index, target, "check" if check else ("release" if before else "place"),
+                             monitored=self.monitored[index])
         if not before:
             self.loaded_source[index] = self.source[index]
-        self.topology(op, index, before if op == 5 else after)
+        if self.monitored[index] and not check:
+            self.hold_monitor(index)
+        else:
+            self.topology(op, index, before if op == 5 else after)
+
+    def hold_monitor(self, index):
+        self.hold_source = self.source[index]
+        mode = self.mode[index] if self.live(self.chains[index]) else "none"
+        try:
+            self.rebind.hold = MonitorHold(self.monitor, index, self.hold_source, mode)
+        except OSError:
+            self.partial()
 
     def topology(self, op, index, live):
         value = profile.pack_input(index, tuple(self.codes[s.key] for s in live))
@@ -659,7 +896,7 @@ class InputFx:
         now = time.monotonic()
         ready = [(s.next_meter, i, p, s) for i, chain in enumerate(self.chains)
                  for p, s in enumerate(chain) if s.editor and not s.bypassed
-                 and s.key.startswith("1176-") and now >= s.next_meter]
+                 and (s.key.startswith("1176-") or s.editor.get("neve_meter")) and now >= s.next_meter]
         if ready:
             _, index, _, effect = min(ready)
             self.request(f"input-control {index} {effect.editor['generation']} meter")
@@ -671,12 +908,16 @@ class InputFx:
             return
         if self.pending:
             if self.pending[0] == 7 and not self.queued:
-                self.queued = ((5, index), f"input-fx {index} restore", self.source[index])
+                self.queued = ((5, index), f"input-fx {index} restore", self.source[index], self.monitored[index])
             return
         # Explicitly finish only the edits still missing from a confirmed
         # placement. Never issue another load or automatically retry.
-        self.rebind = Rebind(self.sequence + 1, index, desired, "restore", changed=True)
-        self.advance()
+        self.rebind = Rebind(self.sequence + 1, index, desired, "restore", changed=True,
+                             monitored=self.monitored[index])
+        if self.monitored[index]:
+            self.hold_monitor(index)
+        else:
+            self.advance()
 
     def control(self, action, match):
         index = int(match[1])
@@ -694,9 +935,12 @@ class InputFx:
         meter = match[3] is None
         if meter:
             now = time.monotonic()
-            if self.pending or not key.startswith("1176-") or now < item.shared_until:
+            if self.pending or now < item.shared_until:
                 return
             item.next_meter = now + .2
+            if not key.startswith("1176-") and not (editor.get("neve_meter") and self.installed("neve-meters")):
+                item.expires = 0.
+                return
         if not (self.installed("live-controls") and self.title_enabled(key.split("-")[0])):
             item.expires = 0.
             if not meter:
@@ -710,7 +954,7 @@ class InputFx:
             return
         if self.pending:
             if self.pending[0] == 7 or self.pending[:4] == (6, index, pos, knob):
-                self.queued = ((6, index, pos), action, self.source[index])
+                self.queued = ((6, index, pos), action, self.source[index], self.monitored[index])
             return
         if editor["positions"][knob] == target:
             return self.accept_edit(index, pos, knob, target)
@@ -1177,6 +1421,8 @@ class Twin:
                             "--desktop-unity", "--port", str(port), "--monitor-socket", self.monitor,
                             "--stereo-pipewire-prefix", prefix,
                         ], cwd=home, env=env, stdin=sp.PIPE, start_new_session=True, pass_fds=inherited)
+                    if self.input_fx is not None:
+                        self.input_fx.monitor = (self.monitor, self.daemon.pid)
                     end = time.monotonic() + 8
                     while True:
                         need(self.daemon.poll() is None and time.monotonic() < end, "stereo startup failed")
@@ -1206,7 +1452,7 @@ class Twin:
                     finally:
                         self.publication = None
                         if self.input_fx is not None:
-                            self.input_fx.peer.close()
+                            self.input_fx.disconnect()
                         if not self.quiescing:
                             self.request("quiesce")
                 else:
@@ -1302,6 +1548,8 @@ class Twin:
                 # The PCM owner dropped the insert, but stereo can continue.
                 self.publication.close()
                 self.publication = None
+                if self.input_fx is not None:
+                    self.input_fx.disconnect()
             self.checked = time.monotonic()
         text = (self.proc / "mixer_state").read_text()
         generation, panel, _ = decode(text)
@@ -1343,6 +1591,8 @@ class Twin:
         need(absent(closing, idle), "control session already closed")
         permission.touch(mode=0o600, exist_ok=False)
         try:
+            if self.input_fx is not None:
+                self.input_fx.relay_paths = (permission, self.proc / "mixer_state")
             with oa_fx.serve(self.monitor.parent, self.input_fx) as endpoint:
                 yield endpoint
         except BaseException:
@@ -1352,7 +1602,7 @@ class Twin:
             if self.input_fx is not None:
                 # Close before draining panel edits so an insert still
                 # queued behind a DAW client can be abandoned on quit.
-                self.input_fx.peer.close()
+                self.input_fx.disconnect()
             # A send could have been enabled between the last poll and
             # an exception in the window or desktop audio policy. The
             # idle readback below resolves this on ordinary shutdown.

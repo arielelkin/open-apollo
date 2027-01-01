@@ -95,17 +95,20 @@ With [guarded preamp relays](../driver/twin-service/README.md#optional-guarded-p
 Console and the CLI share `input 1 source mic`, `input 1 pad on`,
 `input 1 pad off` and `input 1 source line`. Substitute `2` for input 2.
 Install matching versions of both clients, the owner and the driver.
-Both outputs must be at minimum with MON muted. The owner offers relay
-edits with either PREAMP selected only when the driver advertises this
-capability. Otherwise select MON. Leave the panel untouched until
-confirmation. See the
+The `desktop3 parked_pair` offer allows either input regardless of
+selection or HP volume. MON must be muted at minimum, both direct
+sends off and phantom off on both inputs. Earlier owners required both
+outputs at minimum and MON or a supported PREAMP selection. See the
 [complete conditions](../driver/TWIN-MKII.md#micline-selection).
 The owner requires exact confirmation, including the other input.
 Never repeat an unconfirmed change. The driver's `mixer_state` can retain
 the first rejection in a `source failure` or `pad failure` row until removal.
 
-On MIC the combined profile advertises `micgainN hpfN phaseN`. It adds
-`micpadN` only alongside a valid `miclineN` grant for the same input.
+On MIC the combined profile advertises `micgainN hpfN phaseN`. A physical
+insert with a confirmed `input_fx_source` matching the rear source can
+keep `miclineN` alongside `micpadN` under `parked_pair`. A pending
+or stale binding suppresses the source change. LINK requires empty
+strips and a matched LINE pair. PAD applies only to MIC.
 Gain and filter edits remain available when either output is raised.
 The standalone `mkii_mic_controls` profile retains the original
 `gainN hpfN phaseN micpadN` set. A source change expires the previous offer.

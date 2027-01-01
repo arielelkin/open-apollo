@@ -81,6 +81,21 @@ def test_input_fx_is_independent_of_physical_readback(source):
         assert source.input_fx == expected
 
 
+def test_input_fx_binding_is_separate_from_source_and_expires_on_ambiguous_feedback(source):
+    base = TEXT + ("relay_mode parked_pair\ninput_fx 1 rec\ninput_fx 2 mon\ninput_fx_live_edit 1\n"
+                   "controls attempted 0 published 0 verified 0 busy 0 invalid 0\n")
+    source.path.write_text(base)
+    assert source.poll() is None and source.input_fx_source is None
+    valid = base + "input_fx_source 1 line\ninput_fx_source 2 mic\n"
+    source.path.write_text(valid)
+    assert source.poll() is None and source.input_fx_source == ("line", "mic")
+    for bad in (valid + "input_fx_source 1 line\n", valid.replace("1 line\n", "1 other\n"),
+                valid.replace("input_fx_live_edit 1", "input_fx_live_edit 0"), valid.replace("busy 0", "busy 1"),
+                valid.replace("invalid 0", "invalid 1"), base):
+        source.path.write_text(bad)
+        assert source.poll() is None and source.input_fx_source[0] == "unknown"
+
+
 def test_panel_generation_floor_is_separate_from_fresh_readback(source):
     assert source.poll() is None and source.generation_floor == 0  # Older driver.
     row = TEXT.replace("41", "42") + "panel changed generation 39\n"
@@ -228,6 +243,15 @@ def test_relay_preamp_focus_requires_one_exact_row():
     for extra in ("", " " + marker, marker * 2, marker.rstrip() + " extra\n",
                   marker + "  relay_focus ?\n"):
         assert panel.decode(TEXT + extra)[1]["relay_preamp_focus"] is False
+
+
+def test_parked_pair_requires_a_single_consistent_driver_marker():
+    marker = "relay_mode parked_pair\n"
+    assert panel.decode(TEXT + marker)[1]["relay_parked_pair"] is True
+    for extra in (" " + marker, marker * 2, marker.upper(), marker.rstrip() + " extra\n",
+                  marker + "relay_focus monitor input1 input2\n"):
+        values = panel.decode(TEXT + extra)[1]
+        assert values["relay_invalid"] and not values.get("relay_parked_pair")
 
 
 def test_ambiguous_optional_route_never_confirms_off():

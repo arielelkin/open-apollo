@@ -685,7 +685,10 @@ def first_input_and_monitor_fields(tree):
     "desktop3 micgain1 gain1", "desktop3 hpf2 micgain2", "desktop3 micgain1 phase1",
     "desktop3 micgain2 micpad2", "desktop3 micgain1 gain1 hpf1 phase1 micpad1",
     "desktop3 micgain1 hpf1 phase1 micpad1 micline2", "desktop3 micgain1 micpad1 micline1",
-    "desktop3 micgain1 hpf1 phase1 micpad1", "desktop3 micgain1 hpf1 phase1 micpad1 micline1 link",
+    "desktop3 micgain1 hpf1 phase1 micpad1 micgain2", "desktop3 micgain1 hpf1 phase1 micpad1 micline1 link",
+    "desktop3 micgain1 hpf1 phase1 micpad1 gain2 hpf2 phase2 micpad2",
+    "desktop3 parked_pair", "desktop3 parked_pair parked_pair level", "parked_pair level",
+    "desktop3 parked_pair gain1 hpf1 phase1 micpad1", "desktop3 parked_pair micgain1 phase1 micpad1",
     "hp hp", "hp link link", "hp micpad1 micpad1", "hp pad1", "hp micline3", "hp unknown",
     "hpmax1", "mute hpmax1", "hp hpmax", "hp hpmax0", "hp hpmax01", "hp hpmax149", "hp hpmax1.0",
     "hp hpmax-1", "hp hpmax+1", "hp hpmax１", "hp hpmax1 hpmax2", "hp hpmax1 hpmax1", "hp  hpmax1",
@@ -869,14 +872,21 @@ def test_desktop3_source_refuses_active_panel_fields(client, monkeypatch, field)
     "valid", "stale", "talk", "alt", "phantom", "missing", "collateral",
     "stale_after", "talk_after", "wrong_after", "wrong_tag", "missing_after", "wrong_socket", "wrong_key",
     "stale_focus", "changed_focus", "unread_focus", "headphone_focus", "invalid_focus", "missing_grant",
+    "valid_hp", "changed_hp", "invalid_hp", "invalid_hp_after", "changed_pair_focus",
 ])
-@pytest.mark.parametrize("op", ["source", "pad"])
+@pytest.mark.parametrize("op", ["source", "pad", "pad_with_insert"])
 @pytest.mark.parametrize("focus", ["monitor", "input1", "input2"])
 def test_desktop3_cli_relay_checks_both_snapshots(client, monkeypatch, case, op, focus):
-    pad = op == "pad"
-    keys = "micline1 micgain1 hpf1 phase1 micpad1" if pad else "micline1"
-    tree = control_map("desktop3 " + keys, focus=focus, pad=True, gains=(10, 47),
-                       sources=("Mic" if pad else "Line", "Line"))
+    pad = op != "source"
+    keys = "micline1"
+    if pad:
+        keys = ("micline1 " if op == "pad" else "") + "micgain1 hpf1 phase1 micpad1"
+        op = "pad"
+    pair = case in ("valid_hp", "changed_hp", "invalid_hp", "invalid_hp_after", "changed_pair_focus")
+    profile = "desktop3 parked_pair " if pair else "desktop3 "
+    hp = {"valid_hp": 0, "changed_hp": -14.5, "invalid_hp": -14.25}.get(case, -96)
+    tree = control_map(profile + keys, focus=focus, pad=True, gains=(10, 47),
+                       hp=hp, sources=("Mic" if pad else "Line", "Line"))
     grant = tree["properties"]["PanelControls"]["value"]
     assert client.twin.grants(grant) == (TOKEN, keys.split(), 0, {})
     assert f"input 1 {op}" in client.twin.local_controls(grant)
@@ -887,7 +897,7 @@ def test_desktop3_cli_relay_checks_both_snapshots(client, monkeypatch, case, op,
 
     before = deepcopy(tree)
     after = deepcopy(tree)
-    after["properties"]["PanelControls"]["value"] = "b" * 32 + " desktop3 " + keys
+    after["properties"]["PanelControls"]["value"] = "b" * 32 + " " + profile + keys
     fields = first_input_and_monitor_fields(after)
     fields["IOType"]["value"] = "Mic"
     if pad:
@@ -915,11 +925,15 @@ def test_desktop3_cli_relay_checks_both_snapshots(client, monkeypatch, case, op,
         after["properties"]["PanelControls"]["panel_socket"] = "m-123456789abc.sock"
     elif case == "wrong_key":
         after["properties"]["PanelControls"]["value"] = "b" * 32 + " desktop3 micline2"
-    elif case in ("stale_focus", "changed_focus"):
+    elif case in ("stale_focus", "changed_focus", "changed_pair_focus"):
         snapshot = before if case == "stale_focus" else after
         snapshot["properties"]["FrontPanelFocus"]["value"] = "input2" if focus != "input2" else "input1"
     elif case == "unread_focus":
         del after["properties"]["FrontPanelFocus"]["panel_readback"]
+    elif case == "changed_hp":
+        after["children"]["outputs"]["children"]["8"]["properties"]["CRMonitorLevel"]["value"] = -14
+    elif case == "invalid_hp_after":
+        after["children"]["outputs"]["children"]["8"]["properties"]["CRMonitorLevel"]["value"] = 1
     elif case in ("headphone_focus", "invalid_focus"):
         new_focus = "headphone" if case == "headphone_focus" else "input3"
         for snapshot in (tree, before):
@@ -947,9 +961,9 @@ def test_desktop3_cli_relay_checks_both_snapshots(client, monkeypatch, case, op,
     monkeypatch.setattr(client, "accept_offer", accept)
     monkeypatch.setenv("XDG_RUNTIME_DIR", "/unused")
     status = client.main(["--host", "127.0.0.1", "input", "1", op, "off" if pad else "mic"])
-    assert status == (0 if case == "valid" else 1)
+    assert status == (0 if case in ("valid", "valid_hp", "changed_hp", "changed_pair_focus") else 1)
     if case in ("stale", "talk", "alt", "phantom", "missing", "stale_focus",
-                "headphone_focus", "invalid_focus", "missing_grant"):
+                "headphone_focus", "invalid_focus", "missing_grant", "invalid_hp"):
         assert not writes
     else:
         wire = "micpad1" if pad else "micline1"
@@ -1067,11 +1081,13 @@ def test_panel_displays_cli_controls_and_physical_link(client):
     ("source", "on"), ("source", "hiz"), ("pad", "mic"), ("link", "both"), ("48v", "on"),
     ("gain", "9"), ("gain", "66"), ("gain", "38.5"), ("phase", "1"), ("hpf", "true"),
 ])
-def test_invalid_input_rejected_before_connection(client, monkeypatch, op, value):
+def test_invalid_input_rejected_before_connection(client, monkeypatch, capsys, op, value):
     monkeypatch.setattr(client, "Conn", lambda *_: pytest.fail("unexpected connection"))
     with pytest.raises(SystemExit) as exc:
         client.main(["--host", "127.0.0.1", "input", "--socket", "/unused", "1", op, value])
     assert exc.value.code == 2
+    if op == "48v":
+        assert "48V is read only" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("channel,op,value,old,target,reply,key,field", [
@@ -1210,6 +1226,36 @@ def test_independent_hp_command(client, monkeypatch, focus, mon, mute, hp, grant
     status, writes, requests = control_command(client, monkeypatch, tree, f"monitor hp {db}", db)
     assert status == 0 and writes == [f"{TOKEN} hp {int(192 + 2 * db)}"]
     assert requests[1] == "get /devices/0/outputs/8/CRMonitorLevel/value?func_id=2"
+
+
+def test_parked_pair_reports_active_send_instead_of_asking_to_lower_hp(client, monkeypatch, capsys):
+    tree = control_map("desktop3 parked_pair level hp micgain1 hpf1 phase1 gain2 hpf2 phase2",
+                       sources=("Mic", "Line"), hp=-14.5, focus="headphone")
+    tree["children"]["inputs"]["children"]["1"]["properties"]["DirectMonitor"]["value"] = "on"
+    status, writes, reads = control_command(client, monkeypatch, tree, "input 1 pad on")
+    assert status == 1 and not writes and len(reads) == 1
+    error = capsys.readouterr().err
+    assert "turn off monitoring on input 2" in error and "HP" not in error
+
+
+@pytest.mark.parametrize("command,settings,detail", [
+    ("input 1 source line", dict(hp=-14.5, focus="headphone"), "from -14.5 dB to -96 dB. Then select MON"),
+    ("input 1 pad on", dict(hp=-14.5, focus="input2"), "from -14.5 dB to -96 dB"),
+    ("input 1 pad on", dict(gains=(48, 44)), "input 1 gain must be 10 to 47 dB"),
+    ("input 2 source mic", {}, "input 1 is on MIC. Select LINE there first"),
+    ("input 1 link on", dict(hp=-14.5), "input 1 is on MIC. Select LINE there first"),
+    ("input 2 link on", dict(sources=("Line", "Line")), "matching gain"),
+])
+def test_unoffered_desktop_control_explains_live_prerequisite_without_sending(
+        client, monkeypatch, capsys, command, settings, detail):
+    pair = dict(sources=("Mic", "Line"), gains=(33, 44))
+    grant = "desktop3 mute hp micgain1 hpf1 phase1 gain2 hpf2 phase2"
+    if "sources" in settings:
+        grant = grant.replace("micgain1", "gain1")
+    tree = control_map(grant, **(pair | settings))
+    status, writes, reads = control_command(client, monkeypatch, tree, command)
+    assert status == 1 and not writes and len(reads) == 1
+    assert detail in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("command,grant,settings,detail", [

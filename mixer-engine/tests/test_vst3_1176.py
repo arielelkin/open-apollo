@@ -54,6 +54,54 @@ def test_title_stamp_precedes_all_device_work(width):
         assert app.recv(32) == struct.pack('=5I', *ticket, 1, NO_NEEDLE)
 
 
+@pytest.mark.parametrize("code", (15, 16, 52, 53))
+def test_neve_one_meter_snapshot_per_poll_and_no_stale_packet(code):
+    from desktop_chain import service_at
+    from legacy_1176 import NeveControls
+
+    legacy = code in (15, 52)
+    render, first, width = (2080, 183, 38) if legacy else (2190, 139, 39)
+    names = ("meter0", "meter1") if legacy else ("meter0", "lc_l", "lc_r", "gate_l", "gate_r", "meter3")
+    spec = dict(effectName="UAD Neve 88RS" + (" Legacy" if legacy else ""), meterSources={
+        name: dict(vendorSpecificFloat=first + i, calibration=[[0, 0], [1, 1]]) for i, name in enumerate(names)})
+    values = (0,) * width
+    table = Mock(values=values, observations=((6, 14, (0,)),))
+    table.quantize.side_effect = lambda v: v
+    instance = Mock(dsp=1)
+    raw = (.5, .25) if legacy else (1., 0., .5, .25, 0., 1.)
+    expected = 1 + 14 + (7 << 5) + (0 if legacy else (27 << 10) + (1 << 15))
+    n = len(raw)
+    words = struct.unpack(f"<{n}I", struct.pack(f"<{n}f", *raw))
+    service = Mock(return_value=words)
+    controls = NeveControls(service, instance, table, render, spec, physical=False)
+    app, owner = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with app, owner:
+        port = ControlPort(owner, controls, code=code)
+        for run, packet in [(1, expected), (2, NO_NEEDLE)]:
+            ticket = (2, run, 1)
+            app.send(struct.pack(f"={4 + width}I", code, *ticket, *values))
+            receipt = port.service()
+            assert receipt[:3] == (ticket, None, True)
+            assert receipt[3] == ((raw, expected / 65536) if run == 1 else (None, None))
+            assert app.recv(32) == struct.pack("=5I", *ticket, 1, packet)
+            service.assert_called_once_with(instance, read=(6, first, n))
+            service.reset_mock()
+            service.return_value = (0x7fc00000, *words[1:])
+    service.return_value = words
+    control = NeveControls(service_at(service, 16, 3), instance, table, render, spec, physical=True)
+    assert control.meter() == (raw, expected / 65536)
+    service.assert_called_once_with(instance, read=(16, first, n))
+    service.side_effect = OSError("read failed")
+    with pytest.raises(OSError):
+        control.meter()
+    with pytest.raises(RuntimeError, match="retired"):
+        control.meter()
+    assert service.call_count == 2
+    spec["meterSources"]["meter0"]["vendorSpecificFloat"] += 1
+    with pytest.raises(ValueError, match="span"):
+        NeveControls(service, instance, table, render, spec, physical=False)
+
+
 @pytest.mark.parametrize('session, peer_uid', [(SESSION, PEER_UID), (TEST_SESSION, 0xfffffffe)])
 def test_published_only_within_context(runtime, session, peer_uid):
     marker = runtime / 'open-apollo' / '1176.active'

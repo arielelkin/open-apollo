@@ -66,6 +66,93 @@ def test_desktop3_parked_relays_with_preamp_selected(selected):
         assert not relays(**bad)
 
 
+def test_parked_pair_keeps_mon_and_send_limits_and_input_ownership_at_any_hp_level():
+    panel = dict(Panel().poll()[0], monitor_level_raw=0, monitor_mute=True, hp1_level_raw=0,
+                 front_panel_focus="headphone", preamp_0_micline=False, preamp_1_micline=False,
+                 relay_parked_pair=True)
+    profile = dict(source_switch=True, mic_controls=True, preamp_edits=True)
+    keys = set(control.SOURCE_KEYS + control.PAD_KEYS)
+    expected = control.desktop_options(panel, **profile)
+    assert set(expected) & keys == keys
+    for hp in range(193):
+        assert control.desktop_options(dict(panel, hp1_level_raw=hp), **profile) == expected
+    for bad in (dict(monitor_mute=False), dict(monitor_level_raw=1), dict(hp1_level_raw=193),
+                dict(hp1_level_raw=-1), dict(hp1_level_raw=True), dict(hp1_level_raw=1.5),
+                dict(direct_monitor="input1"), dict(direct_monitor="input2"), dict(direct_monitor="on"),
+                dict(preamp_0_gain=9), dict(preamp_1_gain=48), dict(preamp_1_link=True),
+                dict(preamp_0_48v=True), dict(preamp_1_48v=True), dict(preamp_0_hiz=True),
+                dict(relay_invalid=True), dict(relay_parked_pair=False), dict(relay_parked_pair=1)):
+        assert not keys.intersection(control.desktop_options(dict(panel, **bad), **profile))
+    for flag in profile:
+        assert not keys.intersection(control.desktop_options(panel, **dict(profile, **{flag: False})))
+    for n in (1, 2):
+        fx = ("mon", "none") if n == 1 else ("none", "rec")
+        options = control.desktop_options(panel, input_fx=fx, **profile)
+        assert keys.intersection(options) == keys - {f"micline{n}"}
+        assert "link" not in options
+        live = dict(panel, monitor_mute=False, hp1_level_raw=100)
+        for key in ("phase", "hpf", "micgain", "micpad"):
+            target = 32 if key == "micgain" else int(n == 1)
+            change = control.Change(f"{key}{n}", target, 1, 1, desktop3=True, source_switch=True, mic=True)
+            assert (change.expected(live) is None) == (key == "micpad")
+            stale = control.Change(f"{key}{n}", target, 1, 1, desktop3=True, source_switch=True)
+            assert stale.expected(panel) is None
+
+
+@unprivileged
+def test_parked_pair_cli_round_trip_both_mics_with_hp_focus():
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=True, source_switch=True,
+                           preamp_edits=True, mic_controls=True) as (session, source, port):
+            source.applied = dict(source.current, hp1_level_raw=163,
+                                  hp1_level_tapered=control.monitor_hw_to_tapered(163),
+                                  front_panel_focus="headphone", relay_parked_pair=True)
+            session.observer.refresh_panel()
+            parked = source.current.copy()
+            with control.reserve_source(session.line_permission):
+                result = await cli(session, port, "--socket", session.path, "1",
+                                   "source", "mic", verb="input")
+                assert result[0] == 1 and source.current == parked and not session.invalid
+            for n, op, value in ((1, "source", "mic"), (2, "source", "mic"),
+                                 (1, "pad", "on"), (2, "pad", "on"),
+                                 (2, "pad", "off"), (1, "pad", "off"),
+                                 (1, "source", "line"), (2, "source", "line")):
+                result = await cli(session, port, "--socket", session.path, str(n), op, value, verb="input")
+                assert result[0] == 0, result
+            assert source.current == parked and not session.invalid
+    asyncio.run(run())
+
+
+@unprivileged
+def test_parked_relay_ignores_only_independent_hp_and_encoder_changes():
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=True, source_switch=True,
+                           preamp_edits=True, mic_controls=True) as (session, source, port):
+            source.applied = dict(source.current, relay_parked_pair=True, hp1_level_raw=140,
+                                  hp1_level_tapered=control.monitor_hw_to_tapered(140))
+            session.observer.refresh_panel()
+            write = source.write
+
+            def physical_turn(change):
+                write(change)
+                source.applied.update(hp1_level_raw=141, hp1_level_tapered=control.monitor_hw_to_tapered(141),
+                                      front_panel_focus="headphone", front_panel_input=1)
+
+            session.write = physical_turn
+            result = await cli(session, port, "--socket", session.path, "1",
+                               "source", "mic", verb="input")
+            assert result[0] == 0 and not session.invalid, result
+            current = source.current
+            assert current["hp1_level_raw"] == 141 and not current["preamp_0_micline"]
+            for other in ({"hp1_level_raw": 193}, {"preamp_1_gain": 48}, {"preamp_1_48v": True},
+                          {"monitor_mute": False}, {"direct_monitor": "input2"}):
+                assert not session._relay_matches(dict(current, **other), current)
+            with control.reserve_source(session.line_permission):
+                result = await cli(session, port, "--socket", session.path, "1", "pad", "on", verb="input")
+                assert result[0] == 1 and not session.invalid and not source.current["preamp_0_pad"]
+    asyncio.run(run())
+
+
 @unprivileged
 @pytest.mark.parametrize("key", ("1176", "live", ""))
 def test_virtual_insert_keeps_dry_inputs_without_monitor_offers(key):
@@ -317,6 +404,22 @@ def test_desktop3_non_relay_mic_edits_and_matched_line_link():
     asyncio.run(run())
 
 
+def test_active_fx_source_requires_confirmed_binding_but_link_requires_empty_inputs():
+    panel = dict(Panel().poll()[0], monitor_level_raw=0, monitor_mute=True,
+                 hp1_level_raw=0, preamp_1_lowcut=False, preamp_1_phase=False, relay_parked_pair=True)
+    profile = dict(source_switch=True, mic_controls=True, preamp_edits=True, input_fx=("mon", "rec"))
+    for state in (("line", "line"), ("mic", "line"), ("unknown", "none")):
+        options = control.desktop_options(panel, input_fx_source=state, **profile)
+        assert "link" not in options
+        for n, source in enumerate(state, 1):
+            assert (f"micline{n}" in options) == (source == "line")
+            assert (f"direct{n}" in options) == (source == "line")
+        live = dict(panel, direct_monitor="on")
+        options = control.desktop_options(live, input_fx_source=state, **profile)
+        assert {"direct1", "direct2"} <= set(options)
+        assert not set(control.SOURCE_KEYS).intersection(options)
+
+
 @pytest.mark.parametrize("state", ["rec", "mon", "pending", "unknown"])
 @pytest.mark.parametrize("n", [1, 2])
 def test_input_fx_restricts_only_owned_source_and_unsettled_send(state, n):
@@ -334,6 +437,39 @@ def test_input_fx_restricts_only_owned_source_and_unsettled_send(state, n):
     options = control.desktop_options(panel, input_fx=fx, **guarded)
     assert f"micline{n}" not in options
     assert {f"micpad{n}", f"micgain{n}", f"hpf{n}", f"phase{n}"} <= set(options)
+
+
+@unprivileged
+@pytest.mark.parametrize("n", [1, 2])
+def test_insert_keeps_guarded_pad_and_other_cli_controls_without_source(n):
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=True, source_switch=True,
+                           mic_controls=True, preamp_edits=True) as (session, source, port):
+            source.input_fx = ("rec", "none") if n == 1 else ("none", "mon")
+            source.applied = dict(source.current, hp1_level_raw=0, hp1_level_tapered=0.,
+                                  front_panel_focus="unset", front_panel_input=2-n,
+                                  relay_preamp_focus=True, **{f"preamp_{n-1}_micline": False})
+            session.observer.refresh_panel()
+            session.write = Mock(wraps=source.write)
+
+            async def edit(op, value, *, ok=True):
+                result = await cli(session, port, "--socket", session.path, str(n), op, value, verb="input")
+                assert result[0] == (0 if ok else 1), result
+                assert not session.invalid
+
+            assert f"micpad{n}" in session.options and f"micline{n}" not in session.options
+            await edit("source", "line", ok=False)
+            session.write.assert_not_called()
+            await edit("pad", "on")
+            assert session._relay(session.write.call_args.args[0].operation)
+            await edit("gain", "48")
+            await edit("pad", "off", ok=False)
+            assert session.write.call_count == 2
+            await edit("gain", "47")
+            await edit("pad", "off")
+            assert source.current[f"preamp_{n-1}_pad"] is False
+            assert source.current[f"preamp_{n-1}_micline"] is False
+    asyncio.run(run())
 
 
 @unprivileged
@@ -684,6 +820,49 @@ def test_desktop_controls_and_readback():
             assert (await cli(session, port, control.PanelControls.property_path + "/value",
                               "true", verb="set"))[0] == 1
             assert source.state == (7, False) and source.direct == "off"
+    asyncio.run(run())
+
+
+@unprivileged
+@pytest.mark.parametrize("event", ["disconnect", "wrong-token", "wrong-mode", "panel-change", "withdrawn"])
+def test_fx_hold_never_reopens_a_send_without_its_owner_and_confirmation(monkeypatch, event):
+    async def run():
+        async with running(runtime=True, managed=True, desktop3=True) as (session, source, _):
+            source.input_fx = ("none", "none")
+            session.insert_key, session.live_direct = "live", True
+            await wait(lambda: "monitor1" in session.options)
+            send = f"{session.nonce} monitor1 1\n".encode()
+            assert await request(session.path, send) == b"applied " + send
+            token = b"a"*32
+            line = b"hold 0 1 none " + token + b"\n"
+            assert not await request(session.path, line)  # Only the parent can hold.
+            assert source.direct == "input1"
+            monkeypatch.setattr(control.os, "getppid", control.os.getpid)
+            reader, writer = await asyncio.open_unix_connection(session.path)
+            try:
+                writer.write(line)
+                assert await asyncio.wait_for(reader.readline(), 3) == b"applied " + line
+                assert source.direct == "off"
+                assert "monitor1" not in session.options
+                assert "direct1" not in session.options
+                if event == "panel-change":
+                    source.applied["preamp_0_gain"] += 1
+                    await wait(lambda: session.fx_interrupted)
+                    source.applied["preamp_0_gain"] -= 1
+                if event == "withdrawn":
+                    session.line_permission.unlink()
+                if event != "disconnect":
+                    mode = b"rec" if event == "wrong-mode" else b"none"
+                    writer.write(b"resume " + mode + b" " + (b"b"*32 if event == "wrong-token" else token) + b"\n")
+                writer.write_eof()
+                assert not await asyncio.wait_for(reader.read(128), 3)
+                assert source.direct == "off"
+                assert session._mix_state(session.observer.profile.inputs[0]) == (True, True)
+                assert session.fx_hold is None and not session.invalid
+                if event != "withdrawn":
+                    await wait(lambda: "imute1" in session.options)
+            finally:
+                writer.close()
     asyncio.run(run())
 
 

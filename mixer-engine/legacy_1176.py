@@ -236,6 +236,49 @@ class VirtualControls:
     meter = None
 
 
+class NeveControls(VirtualControls):
+    """One read per poll. The lease owner supplies a digest-checked local panel spec."""
+
+    def __init__(self, service, instance, table, render_id, spec, *, physical):
+        super().__init__(service, instance, table)
+        if render_id == 2080 and spec["effectName"] == "UAD Neve 88RS Legacy":
+            first, names = 183, ("meter0", "meter1")
+        elif render_id == 2190 and spec["effectName"] == "UAD Neve 88RS":
+            first, names = 139, ("meter0", "lc_l", "lc_r", "gate_l", "gate_r", "meter3")
+        else:
+            raise ValueError("wrong 88RS meter profile")
+        sources = spec["meterSources"]
+        if any(sources[name]["vendorSpecificFloat"] != first + i for i, name in enumerate(names)):
+            raise ValueError("wrong 88RS meter span")
+        self._span = (10 if physical else 6, first, len(names))
+        self._curves = tuple(sources[name]["calibration"] for name in names)
+
+    def meter(self, *, deadline=None):
+        """Return the raw floats and a normalized frame packet for the existing control wire."""
+        if self._retired:
+            raise RuntimeError("retired 88RS controls")
+        self._retired = True
+        words = self._io(deadline, read=self._span)
+        n = len(self._curves)
+        raw = struct.unpack(f"<{n}f", struct.pack(f"<{n}I", *words))
+        self._retired = False
+        if not all(map(math.isfinite, raw)):
+            return None, None
+        levels = [_needle(curve, value) for curve, value in zip(self._curves, raw)]
+        if n == 2:
+            comp, gate = levels
+            lamp = output = 0
+        else:
+            # MeterFeed combines calibrated channels, before frame rounding.
+            lamp, cl, cr, gl, gr, output = levels
+            comp, gate = max(cl, cr), max(gl, gr)
+        # Match PluginPanel::frame's positive midpoint rounding. One-based
+        # frames leave zero for a missing reading on the host side.
+        frames = [int(level * 27 + .5) for level in (comp, gate, output)]
+        packet = 1 + frames[0] + (frames[1] << 5) + (frames[2] << 10) + (int(lamp + .5) << 15)
+        return raw, packet / 65536
+
+
 class _LegacyControls(VirtualControls):
     """The Legacy panel uses output-first edits and a separate GR read."""
 

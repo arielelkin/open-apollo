@@ -114,8 +114,9 @@ class ControlPort:
     def service(self):
         """Return (ticket, edited ordinal, reached target, new meter sample).
 
-        A sample is (vendor float, calibrated travel), or None between
-        polls. Never hold a second request or schedule work after teardown.
+        A sample holds raw vendor data and normalized travel (or an 88RS
+        frame packet divided by 65536), or None between polls. Never hold
+        a second request or schedule work after teardown.
         """
         data = self.sock.recv(self._request.size + 1, socket.MSG_DONTWAIT)
         if len(data) != self._request.size:

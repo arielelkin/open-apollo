@@ -152,6 +152,7 @@ class Install(Offline):
             install.write_tree(21, self.firmware, live_inserts=True, live_lanes=2, **opts)
         self.info["mkii_live_lanes"] = "2"
         dual = install.write_tree(21, self.firmware, live_inserts=True, live_lanes=2, **opts)
+        self.assertNotIn(self.root / install.LOAD_STATUS_MARKER, dual)
         self.assertFalse((self.root / "desktop-live-direct").exists())
         self.assertEqual(dual.keys(), install.installed_files(21).keys())
         self.assertEqual((self.root / "desktop-live-2").read_bytes(),
@@ -172,6 +173,11 @@ class Install(Offline):
         self.assertEqual((self.root / "desktop-live-4").read_bytes(),
                          (self.root / "ua_apollo.ko.sha256").read_bytes())
         self.assertNotIn(self.root / "desktop-live-inputs", four)
+        marker = self.root / install.LOAD_STATUS_MARKER
+        self.assertEqual(marker.read_bytes(), (self.root / "ua_apollo.ko.sha256").read_bytes())
+        marker.unlink()
+        del four[marker]
+        self.assertEqual(four.keys(), install.installed_files(21).keys())  # Earlier service.
         install.discard(four)
         # Additional replay grids belong only to a matching live owner.
         (engine / "grid_table.py").touch()
@@ -562,6 +568,32 @@ class Install(Offline):
         (self.base / "neve88" / "controls.bin").write_bytes(b"neve88legacy")
         with self.assertRaisesRegex(RuntimeError, "wrong neve88 digest for controls.bin"):
             install.payload(21, self.firmware, **dict(opts, live_inputs=None))
+
+    def test_neve_meter_spec_and_driver_are_independently_pinned(self):
+        opts, _, _ = self.neve_input_bundles()
+        marker = self.root / "desktop-neve-meters"
+        self.assertNotIn(marker, install.payload(21, self.firmware, **opts))
+        opts["neve_meter_specs"] = self.base
+        specs = {}
+        for rid, (keys, name, _) in profile.NEVE_METER_SPECS.items():
+            contents = json.dumps({"render": rid}).encode()
+            (self.base / name).write_bytes(contents)
+            specs[rid] = (keys, name, sha256(contents).hexdigest())
+        with self.assertRaisesRegex(RuntimeError, "wrong 88RS meter digest"):
+            install.payload(21, self.firmware, **opts)
+        with patch.dict(profile.NEVE_METER_SPECS, specs):
+            self.info["mkii_neve_meters"] = ""
+            with self.assertRaisesRegex(RuntimeError, "mkii_neve_meters=1"):
+                install.write_tree(21, self.firmware, **opts)
+            self.info["mkii_neve_meters"] = "1"
+            files = install.write_tree(21, self.firmware, **opts)
+            self.assertIn(marker, files)
+            self.assertEqual(files.keys(), install.installed_files(21).keys())
+            device = self.live_input_device()
+            self.assertEqual(device.insert.neve_meters, {k: {"render": k} for k in specs})
+            (self.root / specs[2080][1]).write_bytes(b"{}")
+            with self.assertRaisesRegex(RuntimeError, "changed 88RS meter"):
+                device.verify_files()
 
     def test_neve_runtime_rechecks_control_and_title_grants(self):
         opts, _, physical_codes = self.neve_input_bundles()
