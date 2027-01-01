@@ -30,11 +30,13 @@ mod settings;
 mod sessions;
 mod menus;
 mod presets;
+mod preamps;
 mod slots;
 mod surfaces;
 mod midi;
 mod correction;
 
+pub use preamps::PhysicalPreamp;
 pub use slots::{SlotInfo, SlotSource};
 
 use std::cell::{Cell, RefCell};

@@ -288,6 +288,28 @@ pub struct PreampPaths {
 }
 
 impl PreampPaths {
+    /// Discover a physical input's preamp, including a linked right input
+    /// that has no separate mixer strip. `base` is `/devices/D/inputs/N`.
+    pub fn for_input(tree: &Tree, base: &str) -> Option<Self> {
+        let preamp_base = format!("{base}/preamps/0");
+        tree.has_node(&preamp_base).then(|| PreampPaths {
+            has_hi_z: tree.has_property(&format!("{preamp_base}/HiZ")),
+            phantom_enabled: tree
+                .meta(&format!("{preamp_base}/48V"))
+                .and_then(|m| m.enabled)
+                .unwrap_or(true),
+            pad_enabled: tree
+                .meta(&format!("{preamp_base}/Pad"))
+                .and_then(|m| m.enabled)
+                .unwrap_or(true),
+            unison: InsertPaths {
+                index: 0,
+                base: format!("{preamp_base}/effects/0"),
+            },
+            base: preamp_base,
+        })
+    }
+
     /// Preamp gain, tapered 0…1 ([`tapers::preamp`](crate::tapers::preamp)). Write this.
     pub fn gain(&self) -> String {
         format!("{}/GainTapered", self.base)
@@ -861,23 +883,7 @@ impl Builder<'_> {
         let name = s(tree, &format!("{base}/Name")).unwrap_or_else(|| format!("IN {}", index + 1));
         let stereo_name = s(tree, &format!("{base}/StereoName"));
         let io_meta = tree.meta(&format!("{base}/IOType"));
-        let preamp_base = format!("{base}/preamps/0");
-        let preamp = tree.has_node(&preamp_base).then(|| PreampPaths {
-            has_hi_z: tree.has_property(&format!("{preamp_base}/HiZ")),
-            phantom_enabled: tree
-                .meta(&format!("{preamp_base}/48V"))
-                .and_then(|m| m.enabled)
-                .unwrap_or(true),
-            pad_enabled: tree
-                .meta(&format!("{preamp_base}/Pad"))
-                .and_then(|m| m.enabled)
-                .unwrap_or(true),
-            unison: InsertPaths {
-                index: 0,
-                base: format!("{preamp_base}/effects/0"),
-            },
-            base: preamp_base,
-        });
+        let preamp = PreampPaths::for_input(tree, &base);
         let choices: Vec<String> = io_meta
             .map(|m| {
                 m.choices()
