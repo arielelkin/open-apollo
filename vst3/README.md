@@ -8,6 +8,10 @@ The [isolated owner](#supervised-hardware-protocol) is for development.
 Without an owner a fully wet instance is silent. **Bypass** still returns
 the latency-compensated source.
 
+For other interfaces, see the [x4 compatibility assessment](X4.md).
+The [client-only build](#client-only-build) works without the Twin
+desktop programs. It still needs a compatible host for DSP audio.
+
 ### Change effects with the DAW open
 
 The [live desktop option](../driver/twin-service/README.md#change-the-daw-insert-during-one-desktop-session)
@@ -597,10 +601,36 @@ inherited test supervisor socket it also applies a linear fader on
 confirmed Output changes. Neither case demonstrates compression or
 hardware timing.
 
+### Client-only build
+
+Use the same pinned SDK checkout as above. To build the mono 1176LN
+and selected extra classes without ALSA development files, the PCM
+helpers or the Twin service, run these commands from the source root.
+
+```sh
+cmake -S vst3 -B build-clients -DCMAKE_BUILD_TYPE=Release \
+  -DVST3_SDK_ROOT="$PWD/../vst3sdk" \
+  -DOPEN_APOLLO_BUILD_OWNERS=OFF -DOPEN_APOLLO_EDITOR=OFF \
+  '-DOPEN_APOLLO_CLASSICS=lnst;ampeg;ampegst'
+cmake --build build-clients
+ctest --test-dir build-clients --output-on-failure
+```
+
+With the editor off, only the `vst3` source directory and the SDK
+checkout are needed. Leave `OPEN_APOLLO_EDITOR` on for the shared
+graphical editors and build with the full source tree and editor
+dependencies. Keep these test bundles out of scanned directories
+because they share IDs with the installed plug-ins. The owner option
+defaults to on. It changes build targets only. Bundle IDs, saved sessions
+and the local audio protocol stay the same. A successful scan does not
+establish a hardware connection.
+
 ## Host limits
 
-Use one 48 kHz mono instance, 32-bit float, real-time playback and a
-small host block (e.g. 512 frames). The plug-in reports 12,288 frames
+The isolated 1176 worker handles one mono instance. For concurrent and
+[stereo inserts](#stereo-daw-inserts) use the live desktop worker.
+Use 48 kHz, 32-bit float, real-time playback and a small host block
+(e.g. 512 frames). The plug-in reports 12,288 frames
 (256 ms) of latency including buffering. Bypass and dry mix follow the
 same delay. Bypass still sends audio during real-time operation. The
 processor tells the host it cannot prefetch. Prefetch and offline render
@@ -790,7 +820,8 @@ includes Amp Bypass. Amp Bypass controls the amp separately from the
 DAW's aligned Bypass. Build `OpenApolloAMPEG` or `OpenApolloAMPEGST`
 with `oa-live-desktop`. Discovery requires the
 [matching four-lane service profile](../driver/twin-service/README.md#additional-daw-inserts).
-Only offline tests have run for this title.
+In a [digital Twin test](../docs/plugin-qa/coverage.md), mono Ampeg
+failed return calibration before activation. Stereo remains on hold.
 
 For both Neves use `-DOPEN_APOLLO_CLASSICS='neve88legacy;neve88'` and
 build the 1176 pair plus `OpenApolloNEVE88LEGACY`, `oa-neve88legacy-desktop`,
