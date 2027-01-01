@@ -8,10 +8,15 @@ Plays OUT_DIR/played.wav (clicks, then a 1 kHz tone at -20 dBFS, the same on L a
 played) and "Apollo Virtual In 1+2" (the VIRTUAL 1/2 record channels), so the four channels share
 one graph clock. Put the insert on Virtual 1 and leave Virtual 2 plain: Virtual 2 is the reference.
 Prints, per Virtual input, the click offset (samples from played to recorded: the round trip a
-PipeWire client sees, without its own quantum) and the tone's level change (dB), and the insert's
+PipeWire client sees, without its own quantum) and broadband RMS change during the tone (dB), and the insert's
 extra latency (Virtual 1 - Virtual 2); OUT_DIR/results.json keeps them. stdlib only. Needs the
-Virtual nodes (configs/pipewire/setup-apollo-io.sh) and a running PipeWire; keep OUT_DIR outside
-the repository.
+Virtual nodes (configs/pipewire/setup-apollo-io.sh) and a running PipeWire. Use an unused pair
+with physical monitoring down. Both lanes get -6 dBFS clicks. Keep OUT_DIR outside the repository.
+
+This short-path diagnostic looks for a peak within 100 ms of each played click, above
+-60 dBFS and more than twice the peak in the preceding 100 ms. A filter can move the peak
+and the graph can include delay compensation. The measured difference includes both.
+Check all eight replies per side before interpreting a stable offset.
 """
 import argparse, array, json, math, signal, statistics, subprocess, sys, time, wave
 from pathlib import Path
@@ -49,6 +54,14 @@ def wait_ports(direction, node, count, timeout=5.0):
     sys.exit(f'{node}: no ports ({direction}); is PipeWire running with the Virtual nodes?')
 
 
+def channel_order(found, positions=('FL', 'FR')):
+    """Keep the reference on the plain lane even if pw-link lists it first."""
+    by_position = {port.rsplit('_', 1)[-1]: port for port in found}
+    if len(found) != len(positions) or set(by_position) != set(positions):
+        sys.exit(f'expected unique ports for {positions}, got {found}')
+    return [by_position[pos] for pos in positions]
+
+
 def channels(path):
     with wave.open(str(path), 'rb') as w:
         if w.getsampwidth() != 4 or w.getnchannels() != 4:
@@ -57,29 +70,55 @@ def channels(path):
     return [data[c::4] for c in range(4)]
 
 
-def rms_db(x, start, end):
-    window = x[start:end]
+def tone_db(x, start):
+    """RMS over the middle 1.5 s. A transient alone cannot establish tone gain."""
+    window = x[start + RATE // 4:start + RATE * 7 // 4]
+    if len(window) != 3 * RATE // 2:
+        return None
+    for i in range(0, len(window), RATE // 2):
+        part = window[i:i + RATE // 2]
+        if min(part) == max(part):
+            return None
     return 10 * math.log10(max(sum(v * v for v in window) / len(window), 1) / FULL ** 2)
 
 
 def analyse(played, back):
-    """Offsets of each click (played -> back, samples) and the tone level change (dB)."""
+    """Offsets of each click (played -> back, samples) and broadband RMS change (dB)."""
+    search = RATE // 10
+    # pw-record starts before pw-play. Anchor on the recorded reference, never on
+    # the return being measured. The clicks are five times the tone's peak.
+    anchor = max(FULL // 8, max(map(abs, played), default=0) // 2)
+    last_click = next((n for n in range(len(played) - 1, -1, -1) if abs(played[n]) >= anchor), None)
+    if last_click is None:
+        return None
+    # The monitor tone follows all clicks and identifies the playback position even when
+    # a leading click is missing. Skip the last click's transient before finding the tone.
+    start = next((n for n in range(last_click + search, len(played)) if abs(played[n]) > FULL // 100), None)
+    if start is None:
+        return None
+    lead = start - TONE[0]
     offsets = []
-    for at in CLICKS:
-        window = range(max(at - RATE // 10, 0), at + RATE // 10)
-        p = max(window, key=lambda n: abs(played[n]))
-        if abs(played[p]) < FULL // 8:
-            continue                                        # the click was not played (yet)
-        reply = range(p, min(p + RATE // 10, len(back)))
-        q = max(reply, key=lambda n: abs(back[n]))
-        if abs(back[q]) > FULL // 1000:                     # above -60 dBFS: it came back
-            offsets.append(q - p)
-    if not offsets:
+    for click in CLICKS:
+        at = click + lead
+        window = range(max(at - search, 0), min(at + search, len(played)))
+        p = max(window, key=lambda n: abs(played[n]), default=None)
+        if p is None or abs(played[p]) < FULL // 8:
+            continue
+        reply = range(p, min(p + search, len(back)))
+        q = max(reply, key=lambda n: abs(back[n]), default=None)
+        # Skipping an unanswered click can alias a late return to the next click.
+        # Mains hum peaks also repeat at the click interval. Require a clear onset.
+        background = max(map(abs, back[max(p - search, 0):p]), default=0)
+        if q is None or abs(back[q]) <= max(FULL // 1000, 2 * background):
+            return None
+        offsets.append(q - p)
+    if len(offsets) < 2:
         return None
     lag = round(statistics.median(offsets))
-    start = next((n for n in range(TONE[0] - RATE, len(played)) if abs(played[n]) > FULL // 100), TONE[0])
-    middle = (start + RATE // 4, start + RATE * 7 // 4)
-    gain = rms_db(back, middle[0] + lag, middle[1] + lag) - rms_db(played, *middle)
+    reference, returned = tone_db(played, start), tone_db(back, start + lag)
+    if reference is None or returned is None:
+        return None
+    gain = returned - reference
     return dict(offset_samples=lag, offsets=offsets, spread=max(offsets) - min(offsets),
                 tone_change_db=round(gain, 2), back_peak_dbfs=round(20 * math.log10(max(max(map(abs, back)), 1) / FULL), 1))
 
@@ -97,11 +136,9 @@ def main():
                             '--rate', str(RATE), '--channels', '4', '--channel-map', 'FL,FR,RL,RR',
                             '--format', 's32', str(args.out / 'recorded.wav')])
     try:
-        inputs = wait_ports('-i', REC, 4)[:4]
-        monitor = [p for p in wait_ports('-o', sink, 2) if 'monitor' in p][:2]
-        capture = [p for p in wait_ports('-o', source, 2) if 'monitor' not in p][:2]
-        if len(monitor) != 2 or len(capture) != 2:
-            sys.exit(f'ports not found: monitor {monitor}, capture {capture}')
+        inputs = channel_order(wait_ports('-i', REC, 4), ('FL', 'FR', 'RL', 'RR'))
+        monitor = channel_order([p for p in wait_ports('-o', sink, 2) if ':monitor_' in p])
+        capture = channel_order([p for p in wait_ports('-o', source, 2) if ':monitor_' not in p])
         for out, inp in zip(monitor + capture, inputs):
             subprocess.run(['pw-link', out, inp], check=True)
         time.sleep(0.5)
@@ -119,9 +156,10 @@ def main():
     for name, r in results.items():
         if isinstance(r, dict):
             print(f"{name}: round trip {r['offset_samples']} samples ({r['offset_samples'] / RATE * 1000:.2f} ms, "
-                  f"spread {r['spread']}), tone {r['tone_change_db']:+.2f} dB, peak {r['back_peak_dbfs']} dBFS")
+                  f"{len(r['offsets'])}/{len(CLICKS)} clicks, spread {r['spread']}), "
+                  f"tone {r['tone_change_db']:+.2f} dB, peak {r['back_peak_dbfs']} dBFS")
         elif r is None:
-            print(f'{name}: no click came back (is the strip unmuted on the record path? are the nodes linked?)')
+            print(f'{name}: could not measure clicks and tone (check the record path and node links)')
     if 'insert_extra_samples' in results:
         print(f"insert on Virtual {first}: {results['insert_extra_samples']:+d} samples against plain Virtual {first + 1}")
 
