@@ -8,6 +8,24 @@
 - **Hardware** refers here to a Twin MkII DUO at 48 kHz. The input observations were made on earlier builds, before the current editor changes. For the 31 December 2026 LINE measurements the same pair of low-level tones fed both inputs. Input 1 used REC, Input 2 was the dry peer. The numbers are changes in their relative levels at **100 Hz / 1.5 kHz**, in dB. Blank coverage is explicit below. Other model results in the upstream pipeline remain separate.
 - **Outstanding across the table** are matched UA reference measurements, full parameter and interaction sweeps, every meter's calibration and timing, automation timing, power and bypass equivalence, all preset and session transitions and all channel layouts. No stereo result can be inferred from a mono result. A host-rendered switch proves neither native DSP power semantics nor resource release.
 
+## Digital acceptance on one Twin MkII DUO, 1 January 2027
+
+**10 of 50 installed layouts passed the selected digital checks.** Ardour 9.8 ran one insert at a time at 48 kHz with 512-frame blocks. The [digital procedure](digital.md) used compensated internal track recordings, a saved project and a fresh instance on reopen. Each title below covers mono and stereo unless specified. The counts exclude the 11 additional classes outside this installation.
+
+These application and digital results apply to the installed `fe8898a` editor release with the `5076a61` service and PCM helper. The simulations used the same installed Console and VST3 binaries. Later source changes and the separate diagnostic helper have no hardware credit from this run.
+
+- **10 passed.** 1176LN Legacy, 1176SE Legacy, LA-2A Legacy, Neve 88RS Legacy and Mäag EQ4 passed the selected control, return, timing, bypass, recall and release checks.
+- **19 failed after playback.** Rev A, 1176AE, LA-2, LA-2A Gray and Silver, Neve 88RS, Pultec EQP-1A Legacy, Pultec-Pro Legacy and Helios Type 69 Legacy exceeded the quiet-window limit before a tone edge. Gray and Silver also exceeded the late limit. The mono bx_subsynth edited and recalled prints clipped.
+- **5 failed before playback.** CS-1 stereo timed out on a DSP read after START and required power-off recovery. UA 610-B, Ampeg, Raw and Moog Multimode Filter failed mono return calibration and released without activating.
+- **12 held without an attempt.** The opposite widths of those five startup failures and stereo bx_subsynth await diagnosis. RealVerb-Pro shares modules with CS-1. Moog SE shares the Moog render ID and initial filter setting. The two XL layouts remain on hold after an earlier preset mismatch. None of these holds establishes failure on the untested layout.
+- **4 unrun.** Oxford Envolution and Inflator in both widths.
+
+Host bypass reproduced the source exactly on all 29 layouts with completed prints. The reported 12,288 frames describe insert compensation. They do not measure analog round-trip latency. The four Legacy 1176 layouts had zero measured recall error when B was the first play on both loads. Earlier warm versus cold comparisons differed by up to 0.00084 full scale. Repeating B on the same mono 1176LN Legacy changed the waveform by up to 0.00099. Only that layout had a separate audible Output automation check.
+
+On the 18 layouts with early signal, the largest local jump fell on the intended sample at all 243 [tone starts and all 243 stops](digital.md#diagnosing-a-failed-return) in the wet channels. The preceding oscillation reversed at the end of each burst. This suggests pre-ringing and argues against a constant timing offset. The quiet-window failures stand. A matched reference from UA's own host would help establish whether that response is expected.
+
+**Software evidence.** The installed VST3s passed all 50 layout checks in Ardour against deterministic simulated returns. The installed Console passed representative edits and owner resets on 22 input editors using a simulated device. A visual sweep checked 1176LN needle movement, stale sample expiry and recovery. Hardware meter calibration, full manual behavior, simultaneous loads and real-time file export remain outside these results.
+
 ## Current classes
 
 | Title | Mono | Stereo | Controls | Cases and known gaps | Twin hardware observations |
@@ -29,17 +47,17 @@
 | Pultec-Pro Legacy | `pultecpro` | `pultecprost` | 7 | [Strips](strips.md) | Combined mid-frequency and dip edit −0.01 / −0.65 |
 | Maag EQ4 | `maag` | `maagst` | 8 | [Strips](strips.md) | Low Mid −3.47 / −0.69 on completed take. Earlier take interrupted. |
 | Helios Type 69 Legacy | `helios` | `heliosst` | 6 | [Strips](strips.md) | Level −2.19 / −2.19 |
-| UA 610-B | `ua610b` | `ua610bst` | 5 | [Strips](strips.md) | Low EQ −2.97 / −0.95 |
-| Ampeg SVTVR Classic | `ampeg` | `ampegst` | 10 | [Amps](amps.md) | DAW only. Return unverified |
-| Raw | `raw` | `rawst` | 5 | [Amps](amps.md) | Return unverified |
-| bx_subsynth | `subsynth` | `subsynthst` | 16 | [Amps](amps.md) | Return unverified |
+| UA 610-B | `ua610b` | `ua610bst` | 5 | [Strips](strips.md) | Input Low EQ −2.97 / −0.95. Mono DAW calibration failed. Stereo held. |
+| Ampeg SVTVR Classic | `ampeg` | `ampegst` | 10 | [Amps](amps.md) | DAW only. Mono calibration failed. Stereo held. |
+| Raw | `raw` | `rawst` | 5 | [Amps](amps.md) | Mono calibration failed. Stereo held. |
+| bx_subsynth | `subsynth` | `subsynthst` | 16 | [Amps](amps.md) | Mono octave response measured in the quiet passage. Louder edited and recalled returns clipped. Stereo held. |
 | AKG BX 20 | `bx20` | — | 5 | [Reverb](time-and-filters.md) | Held. No validated mono response. |
 | AKG BX 20 | — | `bx20st` | 6 | [Reverb](time-and-filters.md) | Held. Spring response, predelay, aligned bypass and release measured at center. Identical wet outputs. Wide and stereo recall unverified. |
-| Moog Multimode Filter | `moog` | `moogst` | 16 | [Filters](time-and-filters.md) | Return unverified |
-| Moog Multimode Filter SE | `moogse` | `moogsest` | 15 | [Filters](time-and-filters.md) | Return unverified |
+| Moog Multimode Filter | `moog` | `moogst` | 16 | [Filters](time-and-filters.md) | Mono calibration failed. Stereo held. |
+| Moog Multimode Filter SE | `moogse` | `moogsest` | 15 | [Filters](time-and-filters.md) | Both widths held. No failure established on SE. |
 | Moog Multimode Filter XL | `moogxl` | `moogxlst` | 22 | [Filters](time-and-filters.md) | Preset verification failed in a multi-insert session just after XL-family START. The original error did not identify the failing instance. Return unverified. |
 | RealVerb-Pro | `realverb` | `realverbst` | 5 | [Reverb](time-and-filters.md) | DAW only. Return and tail unverified |
-| CS-1 | `cs1` | `cs1st` | 4 | [Delay](time-and-filters.md) | DAW only. Return and tail unverified |
+| CS-1 | `cs1` | `cs1st` | 4 | [Delay](time-and-filters.md) | DAW only. Stereo DSP read timed out after START. Mono held. Return and tail unverified. |
 | Precision Channel Strip | `pchannel` | `pchannelst` | 8 | [Strip](time-and-filters.md#precision-channel-strip) | Held. LF1 Gain read back but the two mono audio prints matched. Timing unverified. |
 | Precision Delay Mod | `pdelay` | `pdelayst` | 4 | [Delay](time-and-filters.md#precision-delay-mod-and-delay-mod-l) | Mono Mix, delayed response, aligned bypass and release measured. Stereo and full tail open. |
 | Precision Delay Mod L | `pdelayl` | `pdelaylst` | 4 | [Long delay](time-and-filters.md#precision-delay-mod-and-delay-mod-l) | Mono Mix, long delays, aligned bypass and release measured. Stereo and full tail open. |
