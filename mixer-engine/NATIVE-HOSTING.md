@@ -858,6 +858,24 @@ tail handling for RealVerb-Pro and CS-1. Audio separation, linked
 processing, actual device delay and DSP capacity still need hardware
 verification.
 
+#### CS-1 cold initialization
+
+The pinned CS-1 mapper runs the original parent callback once after
+loading the program. It resumes the five EQ bands, dynamics, delay and
+reflections. Resuming just the selected delay block omits 63 distinct
+startup words in both layouts. Resuming delay again also advances the
+two delay sequence markers past 27, invalidating the first Mix edit.
+
+The mapper invalidates cached CS-1 profiles. Regenerate both widths
+from the matching installation. The replacement profiles passed offline
+composition and control replay only. They require a matching set of
+startup, control-bank and driver pins and ten additional staged read
+spans. The current kernel and desktop reject these new profiles.
+The previously pinned startup was incomplete and timed out on the
+first read after stereo START. Keep CS-1 off hardware until the matched candidate has
+been reviewed for a stopped, isolated load. Do not mix the generations
+or relax readback checks.
+
 ### Stereo Teletronix optical compressors
 
 Use the stereo bundle from each title's mapping. The initial descriptors

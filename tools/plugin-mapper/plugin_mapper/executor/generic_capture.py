@@ -15,6 +15,7 @@ from mono_power import settle as settle_88rs_power
 import pefile
 import pe_cache
 import bx20_startup
+import cs1_startup
 from unicorn import UcError,UC_HOOK_BLOCK,UC_HOOK_CODE,UC_HOOK_MEM_READ
 from unicorn.x86_const import *
 
@@ -1103,9 +1104,14 @@ class GenericCapture(OriginalSdkConstructor,CapturePultec):
         self.phase='original_resume'
         # The host resumes every parameter block. A two-PB parent built its parent-bound PB first; its own
         # Resume can set up DSP state the profile PB never writes (DimensionD: ramps, coefficients, delay lines).
-        if self.parent_bound is not None:self.call(self.rq(self.rq(self.parent_bound)+0x38),self.parent_bound)
-        self.vcall(0x38)
-        if getattr(self,'vfs',None) is not None:self.handler_startup()
+        if cs1_startup.use_handler(self.profile):
+            first = len(self.events)
+            self.handler_startup()  # includes the profile PB's Resume
+            cs1_startup.check_blocks(self.events[first:])
+        else:
+            if self.parent_bound is not None:self.call(self.rq(self.rq(self.parent_bound)+0x38),self.parent_bound)
+            self.vcall(0x38)
+            if getattr(self,'vfs',None) is not None:self.handler_startup()
         if self.profile.get('bx20_startup'):
             bx20_startup.start(self)
         from base_init import settle_commit_state
@@ -1217,7 +1223,9 @@ class GenericCapture(OriginalSdkConstructor,CapturePultec):
         other families call). Hitsville Reverb Chambers selects its impulse response there: its constructor
         leaves the load pending until that startup runs."""
         d=self.profile.get('descriptor',{})
-        if d.get('status')!='original_secondary_virtual_dispatch_discovered':return
+        if self.profile.get('cs1_startup'):
+            cs1_startup.prepare(self)
+        elif d.get('status')!='original_secondary_virtual_dispatch_discovered':return
         handler=self.parent+integer(d['secondary_object_offset'])
         va=self.rq(integer(d['secondary_vtable'])+0x88)
         if not BASE<=va<BASE+0x4000000 or self.rq(handler)!=integer(d['secondary_vtable']):

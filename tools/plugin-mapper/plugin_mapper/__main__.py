@@ -29,7 +29,7 @@ from pathlib import Path
 PKG = Path(__file__).resolve().parent
 sys.path[:0] = [str(PKG), str(PKG / 'carrier')]
 from build_bundle import build, choose_latency  # noqa: E402
-from executor import bx20_startup, mono_power  # noqa: E402
+from executor import bx20_startup, cs1_startup, mono_power  # noqa: E402
 
 REPO = PKG.parents[2]
 # Bumped whenever a change here, in discovery, execution or the carrier changes what a map holds.
@@ -181,6 +181,8 @@ def cache_key(dll_sha256, sdk_sha256, known_entry, *, render_id=None):
         # A changed DLL or manifest must never reuse a Resume-only map.
         facts['bx20_startup'] = 1
         facts['render_id_manifest'] = render_id
+    if dll_sha256 == cs1_startup.DLL or render_id == cs1_startup.RENDER_ID:
+        facts.update(cs1_startup=1, render_id_manifest=render_id)
     if dll_sha256 == mono_power.DLL:
         facts['mono_power'] = 1
         facts['stereo_power'] = 1
@@ -339,6 +341,10 @@ class Mapper:
                                                     plugins=[i['record'] for i in members]))
         result = dict(name=name, key=key, built=[], failures={}, mono_only=False)
         render_id = item['record']['render_id_manifest']
+        cs1 = key['dll_sha256'] == cs1_startup.DLL
+        if cs1 != (render_id == cs1_startup.RENDER_ID):
+            result['failures']['mapper'] = 'unsupported CS-1 DLL or manifest'
+            return result
         bx20 = bx20_startup.applies(key['dll_sha256'], render_id)
         if bx20 and (render_id != 2181 or key['dll_sha256'] != bx20_startup.DLL):
             result['failures']['mapper'] = 'unsupported BX 20 DLL or manifest'
@@ -376,6 +382,9 @@ class Mapper:
         # host for its channel count (parent 0x518/0x520) and builds a different state for a stereo
         # insert, so mono and stereo are separate maps.
         profiles = [dict(p, stereo_channel_request=stereo) for p in profiles for stereo in (False, True)]
+        if cs1:
+            for profile in profiles:
+                profile.update(cs1_startup=True, carrier_channels=1 + profile['stereo_channel_request'])
         if bx20:
             for profile in profiles:
                 bx20_startup.configure(profile, render_id)
