@@ -77,6 +77,7 @@ pub(super) fn strip(
     face: Rect,
     target: &Arc<str>,
     fx: InputEditor,
+    packet: u32,
     positions: InputPositions,
     active: Option<usize>,
     artwork: Option<&plugin_ui::neve::NeveStripPanel>,
@@ -109,7 +110,7 @@ pub(super) fn strip(
             .enumerate()
             .map(|(i, &v)| (catalog["ordinals"][i].as_u64().unwrap() as u16, v as f64 / fx.effect.maximum(i) as f64))
             .collect::<Vec<_>>();
-        if let Some(regions) = panel.build_power(ui, art, &values, !fx.bypassed) {
+        if let Some(regions) = panel.build_meter(ui, art, &values, !fx.bypassed, packet) {
             power = panel.power_rect(art);
             for (rect, i) in regions {
                 let (id, kind) = control(i);
@@ -156,7 +157,24 @@ pub(super) fn strip(
             let (id, kind) = control(i);
             ui.hit(cell, id, kind);
         }
-        if column == 2 {
+        if column == 2 && fx.neve_meter {
+            if packet == 0 {
+                fit_label(ui, row(12), "Meters unavailable", font, DIM, Align::Center);
+                continue;
+            }
+            let legacy = fx.effect == InputEffect::Neve88Legacy;
+            let [comp, gate, output, lamp] = plugin_ui::neve::meter_frames(packet, legacy);
+            for (j, (name, value)) in [("Comp", comp), ("Gate", gate), ("Output", output)].into_iter().enumerate() {
+                if legacy && j == 2 { break; }
+                let rect = row(11 + j);
+                let label = Rect { w: rect.w.min(172.) * 0.4, ..rect };
+                fit_label(ui, label, name, font, TEXT, Align::Left);
+                let rail = rect.inset(label.w, rect.h * 0.3, 0., rect.h * 0.3);
+                ui.fill(rail, LINE);
+                ui.fill(Rect { w: rail.w * value as f32 / 27., ..rail }, if j == 2 { GREEN } else { AMBER });
+            }
+            if lamp == 1 { ui.fill(row(10).inset(0., 8. * scale, 0., 8. * scale), RED); }
+        } else if column == 2 {
             for (j, hint) in ["Values show knob positions.", "Drag up or down to adjust.", "Double-click to reset."]
                 .iter()
                 .enumerate()

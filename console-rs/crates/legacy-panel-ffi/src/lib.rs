@@ -147,6 +147,22 @@ pub unsafe extern "C" fn oa_classic_render_values(
     active: i32,
     bypassed: i32,
 ) -> i32 {
+    unsafe { oa_classic_render_meter(panel, rgba, capacity, values, count, active, bypassed, 0) }
+}
+
+/// # Safety
+/// Same exclusive view handle and disjoint buffers as oa_classic_render_values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oa_classic_render_meter(
+    panel: *const ClassicPanel,
+    rgba: *mut u8,
+    capacity: usize,
+    values: *const f32,
+    count: usize,
+    active: i32,
+    bypassed: i32,
+    meter: u32,
+) -> i32 {
     let Some(panel) = (unsafe { panel.as_ref() }) else { return 0 };
     let needed = panel.control_count();
     if values.is_null() || count < needed {
@@ -160,7 +176,7 @@ pub unsafe extern "C" fn oa_classic_render_values(
     }
     catch_unwind(AssertUnwindSafe(|| {
         let image = match panel {
-            ClassicPanel::Neve(face) => face.render_power(values, active, bypassed == 0),
+            ClassicPanel::Neve(face) => face.render_meter(values, active, bypassed == 0, meter),
             ClassicPanel::Catalog(face) => face.render_power(values, active, bypassed == 0),
         };
         if image.rgba.len() != bytes {
@@ -252,6 +268,23 @@ mod tests {
                 assert_eq!(draw_classic(panel, &mut pixels[..short], &values, -1), 0);
                 assert_eq!(draw_classic(panel, &mut pixels, &values, -1), 1);
                 assert!(pixels.chunks_exact(4).all(|p| p[3] == 255));
+                let idle = pixels.clone();
+                for packet in [28, 0, 32, u32::MAX] {
+                    assert_eq!(
+                        oa_classic_render_meter(
+                            panel,
+                            pixels.as_mut_ptr(),
+                            pixels.len(),
+                            values.as_ptr(),
+                            values.len(),
+                            -1,
+                            0,
+                            packet
+                        ),
+                        1
+                    );
+                    assert_eq!(pixels != idle, packet == 28);
+                }
                 assert_eq!(hit_classic(panel, 254., 490., &values, &mut step), 0);
                 assert_eq!(step, -1.);
                 assert_eq!(hit_classic(panel, 227., eq_y, &values, &mut step), 4);

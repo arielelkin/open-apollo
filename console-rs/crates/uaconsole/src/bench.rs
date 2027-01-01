@@ -89,7 +89,8 @@ pub fn render_png(
     }
     let (w, h) = layout_for(model, &view).size();
     if let Some(spec) = menu {
-        let first = build_frame(assets, model, &view, &mut overlays, Rect::new(0.0, 0.0, w, h), None, &mut Default::default());
+        let first = build_frame(assets, model, &view, &mut overlays, Rect::new(0.0, 0.0, w, h), None,
+                                &mut Default::default(), &mut Default::default());
         view.open_menu_spec(&first.hits, spec, model)?;
     }
     let t = Instant::now();
@@ -100,6 +101,7 @@ pub fn render_png(
         &mut overlays,
         Rect::new(0.0, 0.0, w, h),
         None,
+        &mut Default::default(),
         &mut Default::default(),
     );
     let build_ms = ms(t.elapsed());
@@ -224,7 +226,8 @@ pub fn bench(
             model.apply(&Action::Set(id.clone(), (i % 97) as f64 / 96.0));
         }
         let t = Instant::now();
-        let frame = build_frame(assets, model, &mixer_view, &mut overlays, area, None, &mut Default::default());
+        let frame = build_frame(assets, model, &mixer_view, &mut overlays, area, None,
+                                &mut Default::default(), &mut Default::default());
         let b = ms(t.elapsed());
         let t = Instant::now();
         renderer.render(

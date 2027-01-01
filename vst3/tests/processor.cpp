@@ -30,6 +30,22 @@ static void check(bool ok, int line = __builtin_LINE()) {
     }
 }
 
+constexpr ParamID outputPath = 0x1000, dspLimit = 0x1001;
+
+static void expectReport(ParameterChanges& reports, ParamID id, double expected, int line = __builtin_LINE()) {
+    for (int32 i = 0; i < reports.getParameterCount(); ++i) {
+        auto* queue = reports.getParameterData(i);
+        if (queue->getParameterId() != id)
+            continue;
+        int32 offset;
+        double value;
+        check(queue->getPointCount() == 1 && queue->getPoint(0, offset, value) == kResultOk &&
+              offset == 0 && value == expected, line);
+        return;
+    }
+    check(false, line);
+}
+
 struct TaggedState final : MemoryStream, IStreamAttributes {
     IPtr<IAttributeList> attributes = HostAttributeList::make();
     explicit TaggedState(const TChar* type) {
@@ -137,7 +153,18 @@ static void serial(const VST3::Hosting::PluginFactory& factory, const VST3::UID&
                     set(0, offset, (bypassMask >> n) & 1);
                 }
                 data.inputParameterChanges = &edits;
+                ParameterChanges reports;
+                data.outputParameterChanges = &reports;
                 check(processors[n]->process(data) == kResultOk);
+                data.outputParameterChanges = nullptr;
+                // The path follows delayed bypass points, even while the
+                // live connection and control settings stay unchanged.
+                if (t == int(oa::delay))
+                    expectReport(reports, outputPath, 4. / 5.); // processed
+                if (source == int(oa::delay) + (n ? 3 : 2) * frames)
+                    expectReport(reports, outputPath, 1. / 5.); // dry
+                if (source == int(oa::delay) + (n ? 5 : 3) * frames)
+                    expectReport(reports, outputPath, 4. / 5.);
                 if (!first && !t)
                     check(components[n]->getState(&saved[n]) == kResultOk);
                 auto& channel = *owners[n].audio;
@@ -232,6 +259,13 @@ int main(int argc, char** argv) {
     for (unsigned i = 0; i < initial.size(); ++i)
         check(controller->getParamNormalized(ids[i]) == initial[i]);
     verify(*component, *controller, initial);
+    for (int32 i : {12, 13}) {
+        ParameterInfo info{};
+        check(controller->getParameterInfo(i, info) == kResultOk);
+        check(info.id == (i == 12 ? outputPath : dspLimit));
+        check((info.flags & ParameterInfo::kIsReadOnly) && !(info.flags & ParameterInfo::kCanAutomate));
+        check(info.stepCount == (i == 12 ? 5 : 3) && info.defaultNormalizedValue == 0.);
+    }
 
     // Offline guarantees no owner connection. Only the delayed dry path contributes.
     constexpr int frames = 256;
@@ -301,6 +335,7 @@ int main(int argc, char** argv) {
     check(component->setActive(true) == kResultOk);
     processor->setProcessing(true);
     ParameterChanges reports;
+    auto expectStatus = [&](int expected) { expectReport(reports, 4, double(expected) / 15.); };
     data.outputParameterChanges = &reports;
     unsigned played = 0;
     for (auto mode : {kPrefetch, kRealtime, kPrefetch}) {
@@ -360,22 +395,32 @@ int main(int argc, char** argv) {
     }
     for (unsigned i = 0; i <= latency / frames; ++i) {
         reports.clearQueue();
-        if (i == 1)
+        if (i == 1) {
+            owner.audio->limitation.store(oa::Limit::channels);
             owner.audio->admission.store(oa::Admission::busy);
-        process(&wet);
-        if (i <= 1) {
-            double status;
-            int32 offset;
-            auto* queue = reports.getParameterData(0);
-            check(queue && queue->getParameterId() == 4 && queue->getPoint(0, offset, status) == kResultOk);
-            check(status == (i ? 10. : 9.) / 15.);
         }
+        if (i == 2)
+            owner.audio->limitation.store(oa::Limit::capacity);
+        process(&wet);
+        if (i <= 1)
+            expectStatus(i ? 10 : 9);
+        if (i <= 2)
+            expectReport(reports, dspLimit, double(i) / 3.);
+        if (i == 0)
+            expectReport(reports, outputPath, 3. / 5.); // silent
+        // The oversized silent callback also advanced the delay line.
+        // The path changes once its first (zero) dry sample emerges.
+        // The first nonzero audio is still checked below at full latency.
+        if (i == (latency - (oa::maxHostFrames + 1)) / frames)
+            expectReport(reports, outputPath, 1. / 5.);
         check(owner.audio->demand.load() && !owner.audio->run.load() && !owner.audio->send.size());
         for (int j = 0; j < frames; ++j)
             check(data.outputs[0].channelBuffers32[0][j] == (i < latency / frames ? 0.f : .25f));
     }
     data.processMode = kOffline;
+    reports.clearQueue();
     process(&wet);
+    expectReport(reports, dspLimit, 0.);
     for (int j = 0; j < frames; ++j)
         check(data.outputs[0].channelBuffers32[0][j] == 0.f);
     data.processMode = kRealtime;
@@ -389,13 +434,6 @@ int main(int argc, char** argv) {
         HostMessage message;
         message.setMessageID(command);
         check(peer && peer->notify(&message) == kResultOk);
-    };
-    auto expectStatus = [&](int expected) {
-        int32 offset;
-        double status;
-        auto* queue = reports.getParameterData(0);
-        check(queue && queue->getParameterId() == 4 && queue->getPoint(0, offset, status) == kResultOk);
-        check(status == double(expected) / 15.);
     };
     auto getVersion = [&] {
         MemoryStream project;
@@ -495,11 +533,13 @@ int main(int argc, char** argv) {
             check(data.outputs[0].channelBuffers32[0][j] == (n == latency / frames ? .25f : 0.f));
     }
     // A fault stays latched even if the user requests DSP again.
+    owner.audio->limitation.store(oa::Limit::calibration);
     owner.audio->admission.store(oa::Admission::fault);
     request("oa.resume");
     reports.clearQueue();
     process();
     expectStatus(12);
+    expectReport(reports, dspLimit, 1.);
     check(!owner.audio->run.load() && !owner.audio->demand.load());
     processor->setProcessing(false);
     check(!owner.audio->run.load() && !owner.gone());

@@ -226,7 +226,8 @@ impl App {
             mixer.open_named(name);
         }
         let mut panel_meters = Default::default();
-        let frame = build_frame(&assets, &*model, &mixer, &mut overlays, area, None, &mut panel_meters);
+        let mut panel_keyboard = Default::default();
+        let frame = build_frame(&assets, &*model, &mixer, &mut overlays, area, None, &mut panel_meters, &mut panel_keyboard);
         Self {
             assets,
             source: opts.source,
@@ -245,7 +246,7 @@ impl App {
             hidden_floating: None,
             cursor: (0.0, 0.0),
             panel_cursor: CursorIcon::Default,
-            panel_keyboard: Default::default(),
+            panel_keyboard,
             encoder_wheel: Default::default(),
             panel_meters,
             panning: false,
@@ -416,6 +417,7 @@ impl App {
             area,
             hud,
             &mut self.panel_meters,
+            &mut self.panel_keyboard,
         );
         if matches!(self.source, ModelSource::Panel(..)) {
             let was_open = self.mixer.input_menu.is_some();
@@ -693,6 +695,12 @@ impl App {
             self.changed();
             return;
         }
+        if !menu_open && self.active.is_none()
+            && let Some(index) = crate::panel::input_at(&*self.model, x, y)
+            && self.panel_keyboard.click_input(index, x, y)
+        {
+            self.changed();
+        }
         // A loaded insert or a browser row: the tap waits for the release (it may be a drag);
         // a double-click still activates the row now (as the FFI host does).
         let armed = self.mixer.drag_press(active_hits!(self), x, y, &*self.model);
@@ -745,7 +753,9 @@ impl App {
         } else if self.interaction.is_dragging() || hit.is_some_and(|h| matches!(h.kind,
             rack::HitKind::Knob { .. } | rack::HitKind::Encoder { .. })) {
             CursorIcon::NsResize
-        } else if hit.is_some_and(|h| !crate::panel::inserts::dismiss(h)) {
+        } else if hit.is_some_and(|h| !crate::panel::inserts::dismiss(h))
+            || (self.mixer.input_menu.is_none() && crate::panel::input_at(&*self.model, x, y).is_some())
+        {
             CursorIcon::Pointer
         } else {
             CursorIcon::Default

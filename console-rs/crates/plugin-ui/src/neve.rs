@@ -3,10 +3,11 @@
 use crate::artwork::{Sprite, SpriteCache, assets, blit, fonts};
 use crate::native_switch::NativeSwitch;
 use crate::params::clamp01;
-use crate::spec::ElementKind;
+use crate::spec::{ElementKind, FrameSourceKind};
 use crate::{MockParams, ParamSource, PluginPanel, PluginSpecLibrary};
 use houston::{ImageData, Rect};
 use rack::{Control, ControlId, Draw, Frame, HitKind, Ui};
+use std::cell::{RefCell, RefMut};
 use std::fmt::Write;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -159,7 +160,8 @@ fn strip_controls(panel: &PluginPanel, legacy: bool) -> Option<Vec<StripControl>
 }
 
 pub struct NeveStripPanel {
-    panel: PluginPanel,
+    panel: RefCell<PluginPanel>,
+    legacy: bool,
     library: PluginSpecLibrary,
     controls: Vec<StripControl>,
     power: Option<NativeSwitch>,
@@ -172,16 +174,16 @@ impl NeveStripPanel {
         let panel = PluginPanel::new(spec, &library, "88rs");
         let controls = strip_controls(&panel, legacy)?;
         let power = NativeSwitch::load(&panel, &library, &assets(&library));
-        Some(Self { panel, library, controls, power })
+        Some(Self { panel: RefCell::new(panel), legacy, library, controls, power })
     }
 
     pub fn size(&self) -> (u32, u32) {
-        let (w, h) = self.panel.size();
+        let (w, h) = self.panel.borrow().size();
         (w as u32, h as u32)
     }
 
     fn face(&self, area: Rect) -> Rect {
-        let (w, h) = self.panel.size();
+        let (w, h) = self.panel.borrow().size();
         let scale = (area.w / w).min(area.h / h);
         area.centered(w * scale, h * scale)
     }
@@ -202,7 +204,36 @@ impl NeveStripPanel {
         values: &[(u16, f64)],
         powered: bool,
     ) -> Option<Vec<(Rect, usize)>> {
-        let mut params = MockParams::from_spec(&self.panel.spec);
+        self.build_meter(ui, area, values, powered, 0)
+    }
+
+    // Both renderers use the same calibrated frames from the lease owner.
+    // Always replace every needle, including on loss of sync or bypass.
+    fn metered(&self, powered: bool, packet: u32) -> RefMut<'_, PluginPanel> {
+        let mut panel = self.panel.borrow_mut();
+        let [comp, gate, output, lamp] = if powered { meter_frames(packet, self.legacy) } else { [0; 4] };
+        let frames: &[(&str, u32, u32)] = if self.legacy {
+            &[("meter0", comp, 27), ("meter1", gate, 27)]
+        } else {
+            &[("meter0", lamp, 1), ("meter1", comp, 27), ("meter2", gate, 27), ("meter3", output, 27)]
+        };
+        for &(name, index, last) in frames {
+            panel.meters.set_needle(name, f64::from(index) / f64::from(last));
+        }
+        panel
+    }
+
+    pub fn build_meter(
+        &self,
+        ui: &mut Ui,
+        area: Rect,
+        values: &[(u16, f64)],
+        powered: bool,
+        packet: u32,
+    ) -> Option<Vec<(Rect, usize)>> {
+        let face = self.face(area);
+        let panel = self.metered(powered, packet);
+        let mut params = MockParams::from_spec(&panel.spec);
         for &(ordinal, value) in values {
             if !self.controls.iter().any(|c| c.ordinal == ordinal) {
                 return None;
@@ -214,13 +245,13 @@ impl NeveStripPanel {
         }
         self.library.attach(&ui.assets.images);
         let start = ui.hits.len();
-        self.panel.build(ui, self.face(area), &params);
+        panel.build(ui, face, &params);
         let mut regions = Vec::new();
         for hit in ui.hits.split_off(start) {
             let ordinal = match hit.id.control {
                 Control::PluginParam(k) => Some(k),
                 Control::PluginElement(i) => {
-                    let Some(e) = self.panel.spec.elements.get(i as usize) else { continue };
+                    let Some(e) = panel.spec.elements.get(i as usize) else { continue };
                     if self.power.as_ref().is_some_and(|power| power.owns(e.rect())) {
                         continue;
                     }
@@ -236,6 +267,20 @@ impl NeveStripPanel {
         }
         Some(regions)
     }
+}
+
+// A one-based frame packet fits the original 0..65536 control reply.
+// Each 28-frame strip has five bits. Only the modern face has an output
+// strip and a two-frame lamp. Zero and noNeedle both clear the display.
+/// Calibrated compressor, gate, output (0–27) and lamp (0–1) frames.
+/// Unavailable or malformed packets reset all four indicators.
+pub fn meter_frames(packet: u32, legacy: bool) -> [u32; 4] {
+    let bits = packet.wrapping_sub(1);
+    let frames = [bits & 31, (bits >> 5) & 31, (bits >> 10) & 31, bits >> 15];
+    if frames[3] > 1 || frames[..3].iter().any(|&v| v > 27) || (legacy && bits >= 1024) {
+        return [0; 4];
+    }
+    frames
 }
 
 pub struct NevePanel {
@@ -489,7 +534,7 @@ pub struct NeveHostPanel {
 impl NeveStripPanel {
     pub fn locate_host(legacy: bool) -> Option<NeveHostPanel> {
         let strip = Self::locate(legacy)?;
-        let panel = &strip.panel;
+        let panel = strip.panel.borrow();
         let spec = &panel.spec;
         let assets = assets(&strip.library);
         let image = |name: &str| assets.images.get(&strip.library.sprite_key(name)?);
@@ -520,13 +565,15 @@ impl NeveStripPanel {
             let host = strip.controls.iter().any(|c| {
                 el.param == Some(c.ordinal) || el.visibility.as_ref().is_some_and(|v| v.params.contains(&c.ordinal))
             });
-            if host || strip.power.as_ref().is_some_and(|p| p.owns(r)) {
+            let meter = el.frame_source.as_ref().is_some_and(|s| s.kind == FrameSourceKind::Meter);
+            if host || meter || strip.power.as_ref().is_some_and(|p| p.owns(r)) {
                 layers.push((i, sprite));
             } else if panel.opacity(el, &defaults) > 0. {
                 let (index, _) = panel.display_frame(i, &defaults);
                 blit(&mut base, &sprite, r, Some(Frame { index, height }), scale);
             }
         }
+        drop(panel);
         Some(NeveHostPanel { strip, base, layers, cache: SpriteCache::default() })
     }
 }
@@ -564,8 +611,12 @@ impl NeveHostPanel {
         Some((i as i32, step))
     }
 
-    pub fn render_power(&self, values: &[f32], _active: i32, powered: bool) -> ImageData {
-        let panel = &self.strip.panel;
+    pub fn render_power(&self, values: &[f32], active: i32, powered: bool) -> ImageData {
+        self.render_meter(values, active, powered, 0)
+    }
+
+    pub fn render_meter(&self, values: &[f32], _active: i32, powered: bool, packet: u32) -> ImageData {
+        let panel = self.strip.metered(powered, packet);
         let mut params = MockParams::from_spec(&panel.spec);
         for (control, &v) in self.strip.controls.iter().zip(values) {
             params.set(control.ordinal, clamp01(v.into()));

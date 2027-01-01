@@ -82,8 +82,9 @@ class LiveBroker {
         Connection link;
         const Title* title = nullptr;
         uint64_t order = 0;
-        // A refusal or failed calibration stays latched for this connection.
-        // Never infer permission to retry from the client's writable mapping.
+        // Only a confirmed capacity refusal can wait for a RELEASE. Never
+        // infer permission to retry from the client's writable mapping.
+        bool awaitingRelease = false;
         Admission nextAdmission = Admission::waiting;
 
         bool leaving() const {
@@ -109,8 +110,10 @@ class LiveBroker {
             channel.controls.confirmed.store(0);
             channel.controls.needle.store(noNeedle);
             channel.controls.missedRun.store(0);
-            if (nextAdmission == Admission::waiting)
+            if (nextAdmission == Admission::waiting) {
+                channel.limitation.store(Limit::none);
                 channel.online.store(Channel::connected);
+            }
             channel.admission.store(nextAdmission);
             channel.lifetime.store(Lifetime::released);
         }
@@ -123,6 +126,8 @@ class LiveBroker {
     std::atomic<unsigned> servicing{0};
     std::atomic<char> startup{0};
     const int service;
+    const bool loadStatus;
+    static constexpr uint32_t reportCapacity = 1u << 30;
     std::atomic<bool> stopping{false};
     std::thread thread;
     enum Op : uint32_t { load = 1, activate = 2, release = 3, inputLoad = 4, inputRelease = 5,
@@ -170,9 +175,16 @@ class LiveBroker {
     // Only the first channel owns the connection, tickets and lifetime.
     // Keep an aligned pair together and pack mono work into half-used pairs
     // first. Never move a processor that's already playing.
-    unsigned placement(const Title& title) const {
-        if (usedCapacity() + capacity(title) > lanes)
-            return lanes;
+    struct Placement { unsigned lane; Limit reason; };
+    Placement placement(const Peer& peer) const {
+        const auto& title = *peer.title;
+        // A physical strip can exhaust DSP capacity even when an aligned
+        // Virtual pair is available. Check the channel layout separately.
+        auto available = [&](unsigned lane) -> Placement {
+            if (peer.awaitingRelease || usedCapacity() + capacity(title) > lanes)
+                return {lanes, Limit::capacity};
+            return {lane, Limit::none};
+        };
         unsigned empty = lanes;
         bool closingMate = false;
         for (unsigned i = 0; i < lanes; ++i) {
@@ -188,15 +200,22 @@ class LiveBroker {
             }
             if (title.stereo) {
                 if (!(i & 1) && i + 1 < lanes && !owners[i + 1])
-                    return i;
+                    return available(i);
             } else if (lanes > 1 && owners[i ^ 1]) {
                 if (!owners[i ^ 1]->title->stereo)
-                    return i;
+                    return available(i);
             } else if (empty == lanes) {
                 empty = i;
             }
         }
-        return closingMate ? lanes : empty;
+        if (empty == lanes)
+            return {lanes, Limit::channels};
+        return available(closingMate ? lanes : empty);
+    }
+
+    void resourcesReturned() {
+        for (auto& peer : peers)
+            peer.awaitingRelease = false;
     }
 
     // Check lifetime even while the owner is authorizing an effect. A
@@ -219,11 +238,13 @@ class LiveBroker {
                 continue;
             if (!peer.order)
                 peer.order = ++next;
-            const bool fits = placement(*peer.title) < lanes;
-            if (!fits || occupied() || servicing.load() || first)
+            const auto [lane, reason] = placement(peer);
+            if (lane == lanes || occupied() || servicing.load() || first) {
+                channel.limitation.store(reason);
                 channel.admission.store(Admission::busy);
+            }
             // A waiting stereo bus cannot block a mono track that fits.
-            if (fits && (!first || peer.order < first->order))
+            if (lane < lanes && (!first || peer.order < first->order))
                 first = &peer;
         }
         return first;
@@ -288,6 +309,7 @@ class LiveBroker {
                 if (peer.link.offer(listener.fd, listener.title)) {
                     peer.title = listener.title;
                     peer.order = 0;
+                    peer.awaitingRelease = false;
                     peer.nextAdmission = Admission::waiting;
                 }
                 break;
@@ -347,7 +369,8 @@ class LiveBroker {
             return valid && (reply.value == 1 || (reply.value >= confirmed &&
                              reply.value <= confirmed + maximum)) ? int(reply.value) : 2;
         }
-        if (!slot && op == inputCheck && valid && reply.value == 3)
+        if (valid && reply.value == 3 && (op == inputCheck ||
+            ((op == inputLoad || op == load) && (request.value & reportCapacity))))
             return 3;
         if (!slot)
             return valid && reply.value <= 1 ? int(reply.value) : 2;
@@ -401,6 +424,8 @@ class LiveBroker {
         // Only LOAD carries the control count in the high byte of class 11.
         if (op == load && code == 11 && slot.title->stereo)
             code |= static_cast<uint32_t>(slot.title->wireCount()) << 8;
+        if (op == load && loadStatus)
+            code |= reportCapacity;
         return transact({op, slot.sequence, (slot.calibration.lane << 16) | code}, &slot);
     }
 
@@ -414,9 +439,10 @@ class LiveBroker {
             const auto knob = ((command.value >> 29) << 3) | ((command.value >> 16) & 7);
             const auto value = command.value & 0xffff;
             const bool ln = code == 13 || code == 14;
+            const bool neve = code >= 17 && code <= 20;
             if (position >= strip.count || strip.code(position) != code ||
                 (ln && knob > 4) || value > (knob == 4 && code <= 20 ? (ln ? 4u : 1u) : 32768u) ||
-                (command.op == inputMeter && (!ln || knob || value)))
+                (command.op == inputMeter && ((!ln && !neve) || knob || value)))
                 return 1;
             return transact({command.op, strip.generation, command.value});
         }
@@ -477,9 +503,13 @@ class LiveBroker {
         if (adding && ++sequence == 0)
             return 2;
         requested.generation = adding ? sequence : strip.generation;
-        int result = transact({command.op, requested.generation, command.value});
-        if (!result)
+        const auto status = adding && loadStatus ? reportCapacity : 0u;
+        int result = transact({command.op, requested.generation, command.value | status});
+        if (!result) {
             strip = adding ? requested : Input{};
+            if (!adding)
+                resourcesReturned();
+        }
         return result;
     }
 
@@ -541,6 +571,7 @@ class LiveBroker {
         auto& channel = *active.link.audio;
         if (active.leaving() || channel.demand.load() != 1)
             return true;
+        channel.limitation.store(Limit::none);
         channel.admission.store(Admission::loading);
         slot.client = &channel;
         slot.title = active.title;
@@ -549,6 +580,15 @@ class LiveBroker {
         slot.sequence = sequence;
         owners[lane] = &active;
         int result = transact(slot, load);
+        if (result == 3) {
+            // No handle was allocated. Keep the queue position and wait
+            // for a confirmed physical or Virtual RELEASE, never a timer.
+            owners[lane] = nullptr;
+            active.awaitingRelease = true;
+            channel.limitation.store(Limit::capacity);
+            channel.admission.store(Admission::busy);
+            return true;
+        }
         if (result == 1) {
             owners[lane] = nullptr;
             active.nextAdmission = Admission::denied;
@@ -569,8 +609,13 @@ class LiveBroker {
                     return false;
                 if (!active.leaving()) {
                     calibrated = measure(slot);
-                    if (!calibrated)
+                    if (!calibrated) {
+                        // Publish the diagnosis now. The lane stays charged
+                        // to this peer until drain and checked RELEASE.
                         active.nextAdmission = Admission::fault;
+                        channel.limitation.store(Limit::calibration);
+                        channel.admission.store(Admission::fault);
+                    }
                 }
             }
             if (calibrated && !active.leaving()) {
@@ -618,6 +663,7 @@ class LiveBroker {
         // checked RELEASE has freed the lane and its last edit socket.
         auto& peer = *owners[lane];
         owners[lane] = nullptr;
+        resourcesReturned();
         if (slot.client->lifetime.load() == Lifetime::releaseRequested) {
             peer.acknowledge();
         } else {
@@ -683,7 +729,7 @@ class LiveBroker {
             }
             if (!candidate)
                 continue;
-            const auto lane = placement(*candidate->title);
+            const auto lane = placement(*candidate).lane;
             if (lane < lanes && !lease(lane, *candidate))
                 return;
         }
@@ -702,6 +748,8 @@ class LiveBroker {
         }
         for (auto& p : peers) {
             if (p.link.audio) {
+                if (p.nextAdmission != Admission::fault)
+                    p.link.audio->limitation.store(Limit::none);
                 p.link.audio->admission.store(Admission::fault);
                 p.link.audio->online.store(0);
             }
@@ -718,8 +766,9 @@ class LiveBroker {
     }
 
 public:
-    LiveBroker(int service, LiveSlot* slots, unsigned lanes, int input = -1)
-        : slots(slots), lanes(lanes), service(service), console{input, POLLIN, 0} {}
+    LiveBroker(int service, LiveSlot* slots, unsigned lanes, int input = -1, bool loadStatus = false)
+        : slots(slots), lanes(lanes), service(service), loadStatus(loadStatus && lanes == 4),
+          console{input, POLLIN, 0} {}
     char readiness() const { return startup.load(); }
     bool peerBusy(unsigned lane) const {
         const auto command = servicing.load();

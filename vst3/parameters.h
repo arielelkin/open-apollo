@@ -3,6 +3,7 @@
 #include "control.h"
 #include <algorithm>
 #include <cmath>
+#include <string_view>
 
 namespace oa {
 
@@ -13,6 +14,10 @@ enum ParameterId : uint32_t {
     drive, outputLevel, attack, releaseTime, ratio, reduction, synchronization
 };
 enum ControlState { unavailable, fixedPreset, pending, applied, controlStateCount };
+// Appended controller outputs. Never serialized in a preset or added to
+// writable. Existing host parameter IDs and indices must remain stable.
+constexpr uint32_t pathId = 0x1000, limitId = 0x1001;
+constexpr bool stripMeter = std::string_view(OA_KEY).find("neve88") == 0;
 // IDs 10 and 11 are reserved for the meter and synchronization in old sessions.
 constexpr uint32_t knobId(size_t index) { return drive + index + (index >= 5 ? 2 : 0); }
 constexpr uint32_t knobIndex(uint32_t id) { return id - drive - (id > synchronization ? 2 : 0); }

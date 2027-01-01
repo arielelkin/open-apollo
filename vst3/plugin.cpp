@@ -142,12 +142,27 @@ public:
                            STR16("Synced")})
             sync->appendString(name);
         parameters.addParameter(sync);
+        auto* path = new StringListParameter(STR16("Output path"), pathId, nullptr,
+                                ParameterInfo::kIsReadOnly | ParameterInfo::kIsList);
+        for (auto* name : {STR16("Unknown"), STR16("Dry"), STR16("Dry component only"),
+                           STR16("Silent"), STR16("Processed"), STR16("Blend")})
+            path->appendString(name);
+        parameters.addParameter(path);
+        auto* limit = new StringListParameter(STR16("DSP limit"), limitId, nullptr,
+                                ParameterInfo::kIsReadOnly | ParameterInfo::kIsList);
+        for (auto* name : {STR16("None"), STR16("No available processing channels"),
+                           STR16("DSP capacity exceeded"), STR16("Calibration failed")})
+            limit->appendString(name);
+        parameters.addParameter(limit);
+        if constexpr (stripMeter)
+            parameters.addParameter(STR16("Channel meters"), nullptr, 0, 0.,
+                                    ParameterInfo::kIsReadOnly, reduction);
         return kResultOk;
     }
     tresult PLUGIN_API notify(IMessage* message) override {
         if (message && message->getMessageID() && !std::strcmp(message->getMessageID(), "inactive")) {
-            for (auto id : {status, reduction, synchronization})
-                if (!classCode || id != reduction)
+            for (ParamID id : std::array<ParamID, 5>{status, reduction, synchronization, pathId, limitId})
+                if (!classCode || stripMeter || id != reduction)
                     setParamNormalized(id, 0.);
             return kResultOk;
         }
@@ -245,7 +260,7 @@ class Processor final : public AudioEffect, public IPrefetchableSupport {
     static_assert(std::atomic<double>::is_always_lock_free);
     bool started = false;
     bool offline = false, rendering = false;
-    std::array<double, 3> announced{{-1., -1., -1.}};
+    std::array<double, 5> announced{{-1., -1., -1., -1., -1.}};
 
     void change(ParamID id, double value) {
         double x = normalized(id, value);
@@ -333,9 +348,17 @@ class Processor final : public AudioEffect, public IPrefetchableSupport {
         }
         notify(0, status, double(shown) / (count - 1));
         // The panel calibration reserves zero for a missing reading.
-        if (!classCode)
+        if (!classCode || stripMeter)
             notify(1, reduction, needle <= needleScale ? double(needle) / needleScale : 0.);
         notify(2, synchronization, double(controls) / (controlStateCount - 1));
+        notify(3, pathId, double(insert.path()) / double(Path::blend));
+        auto limit = Limit::none;
+        if (endpoint.audio && (shown == busyDSP || shown == deniedDSP || shown == faultDSP)) {
+            const auto code = endpoint.audio->limitation.load(std::memory_order_acquire);
+            if (code <= Limit::calibration)
+                limit = code;
+        }
+        notify(4, limitId, double(limit) / double(Limit::calibration));
     }
 
 public:

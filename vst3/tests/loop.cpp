@@ -345,6 +345,7 @@ static void dynamicInterruption(bool wet, bool bypass) {
         const float y = plugin.sample(source(f), levels);
         if (f >= missing) {
             check(y == (wet && !bypass ? 0.f : source(f - delay)));
+            check(plugin.path() == (wet && !bypass ? Path::silent : Path::dry));
             check(plugin.state() == interrupted);
         } else if (f < delay)
             check(y == 0.f);
@@ -544,6 +545,7 @@ static void dynamicBudget() {
     check(plugin.state() == busyDSP);
     for (unsigned f = 0; f < delay + quantum; ++f)
         check(plugin.sample(loud, levels) == 0.f);
+    check(plugin.path() == Path::silent);
     queued.admission.store(Admission::ready);
     plugin.follow(queued, false);
     for (unsigned f = 0; f < delay; ++f)
@@ -552,6 +554,7 @@ static void dynamicBudget() {
     first.audio.fill(loud);
     check(queued.reply.push(first));
     check(plugin.sample(loud, levels) == loud * levels.receive);
+    check(plugin.path() == Path::processed);
 }
 
 // In the JACK replay Ardour advanced twelve fewer blocks in one interval,
@@ -945,6 +948,27 @@ static void roundtrip(unsigned lag) {
     check(plugin.state() == disconnected);
 }
 
+static void delayedPath() {
+    Channel waiting{};
+    waiting.admission.store(Admission::busy);
+    Insert plugin;
+    plugin.follow(waiting, true);
+    check(plugin.path() == Path::unknown);
+    for (unsigned i = 0; i < delay; ++i)
+        check(plugin.sample(.5f, {}) == 0.f && plugin.path() == Path::silent);
+    check(plugin.sample(.5f, {}) == .5f && plugin.path() == Path::dry);
+    plugin.suspend(parkedDSP);
+    // The host can move Mix or Bypass with the processor out of DSP.
+    // The indication must follow the actual delayed route at each edge.
+    for (unsigned i = 0; i < delay; ++i)
+        check(plugin.sample(.5f, {1, 1, .5f}) == 0.f && plugin.path() == Path::silent);
+    for (unsigned i = 0; i < delay; ++i)
+        check(plugin.sample(.5f, {1, 1, 1, true}) == .25f && plugin.path() == Path::dryPart);
+    check(plugin.sample(.5f, {}) == .5f && plugin.path() == Path::dry);
+    plugin.stop();
+    check(plugin.path() == Path::unknown);
+}
+
 int main(int argc, char** argv) {
     if (argc == 1) {
         discovery();
@@ -974,6 +998,7 @@ int main(int argc, char** argv) {
             dynamicStall(mode);
         dynamicRearm();
         dynamicBudget();
+        delayedPath();
         for (unsigned lag : {fixtureLag, Calibration::maxLag}) {
             idleClock(lag, false);
             idleClock(lag, true);

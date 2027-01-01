@@ -9,6 +9,7 @@ struct Track {
     const Title& spec;
     Insert plugin;
     unsigned lane, sequence, code, knob, previous = 0, blocks = 0, began = 0, replies = 0;
+    uint32_t needle = sequence * 100;
     unsigned run = 1;
     int edits = -1;
     bool paused = false;
@@ -135,7 +136,7 @@ struct Track {
             }
         }
         previous = ticket[3];
-        uint32_t ack[]{ticket[0], ticket[1], ticket[2], 1, sequence * 100};
+        uint32_t ack[]{ticket[0], ticket[1], ticket[2], 1, needle};
         check(send(edits, ack, sizeof(ack), MSG_NOSIGNAL) == sizeof(ack));
         ++replies;
     }
@@ -150,7 +151,8 @@ struct Track {
     }
     void verified() {
         check(began && plugin.state() == live && replies > 1 && previous == knob);
-        check(endpoint.audio->controls.needle.load() == sequence * 100);
+        check(endpoint.audio->limitation.load() == Limit::none);
+        check(endpoint.audio->controls.needle.load() == needle);
         check(endpoint.audio->controls.confirmed.load() == plugin.revision());
     }
     void restartAfterGap() {
@@ -347,7 +349,8 @@ int main(int argc, char** argv) {
         LiveSession unsupported(service[0], ready[0], 2, console[0]);
         check(!unsupported.start(name.c_str(), "1176"));
     }
-    LiveSession session(service[0], ready[0], lanes, console[0]);
+    const bool loadStatus = mode == "input";
+    LiveSession session(service[0], ready[0], lanes, console[0], loadStatus);
     start(session, 'R');
     probing = false;
     packet[0] = INT32_MAX;
@@ -358,6 +361,8 @@ int main(int argc, char** argv) {
             step(session);
     };
     auto command = [&](Message expected, int fd = -1) {
+        if (loadStatus && (expected[0] == 1 || expected[0] == 4))
+            expected[2] |= 1u << 30;
         Message got{};
         for (unsigned n = 0;; ++n) {
             auto bytes = recv(fd < 0 ? service[1] : fd, &got, sizeof(got), MSG_DONTWAIT | MSG_TRUNC);
@@ -467,6 +472,7 @@ int main(int argc, char** argv) {
         tracks[0] = &first;
         run(100);
         check(first.plugin.state() == busyDSP);
+        check(first.endpoint.audio->limitation.load() == Limit::none);
         first.disconnect();
         tracks[0] = nullptr;
         reply(service[1], request, 2);
@@ -614,6 +620,7 @@ int main(int argc, char** argv) {
             tracks[1] = &effect; // Process the waiting client while V1 is occupied.
             run(100);
             check(effect.plugin.state() == busyDSP);
+            check(effect.endpoint.audio->limitation.load() == Limit::capacity);
             left.verified();
 
             // The waiting client owns no capacity. A physical chain can
@@ -678,6 +685,7 @@ int main(int argc, char** argv) {
         input(4, mon2, 0, 3);
         input(6, 1u << 27 | 17u << 20 | 1u << 29 | 1024, 3, 0x10000400);
         input(7, 2u << 27 | rec << 20, 3, 0x10008000);
+        input(7, 1u << 27 | 17u << 20, 3, 0x10000045);
         input(7, 1u << 27 | rec << 20, 0, 1);
         input(7, 3u << 27 | rec << 20, 0, 1);
         input(5, rec, 0, 1);
@@ -698,6 +706,7 @@ int main(int argc, char** argv) {
         tracks[2] = &bus;
         run(100);
         check(bus.plugin.state() == busyDSP);
+        check(bus.endpoint.audio->limitation.load() == Limit::capacity);
         input(5, rec, 4, 1);
         input(5, 14, 0, 1);
         input(4, rec, 0, 1);
@@ -709,11 +718,16 @@ int main(int argc, char** argv) {
         input(5, mon2, 5, 0);
         input(4, 17, 7, 0);
         input(6, 17u << 20 | 4u << 16 | 1, 7, ack | 1);
-        input(7, 17u << 20, 0, 1);
+        input(7, 17u << 20, 7, 1); // No optional meter grant.
+        input(7, 17u << 20, 7, ack); // No reading.
+        input(7, 17u << 20 | 1, 0, 1);
+        input(7, 17u << 20 | 1u << 16, 0, 1);
         input(5, 17, 7, 0);
         input(4, 20, 8, 0);
         input(6, 17u << 20 | 16384, 0, 1); // stale edition after replacement
         input(6, 20u << 20 | 24576, 8, ack | 24576);
+        input(7, 17u << 20, 0, 1);
+        input(7, 20u << 20, 8, ack | 0x9425);
         input(5, 20, 8, 0);
 
         release(bus);
@@ -741,15 +755,35 @@ int main(int argc, char** argv) {
         command(pair.message(1));
         activate(pair);
 
+        // V2 is free but this title does not fit the remaining memory.
+        // Neither the client's writable diagnosis nor a refused RELEASE
+        // can authorize another LOAD. A confirmed release permits one try.
+        Track queued(1, 17, 2, 1024);
+        tracks[1] = &queued;
+        auto refuse = [&](unsigned seq) {
+            Message load{1, seq, 1u << 16 | 2};
+            command(load);
+            reply(service[1], load, 3);
+            run(100);
+            check(queued.plugin.state() == busyDSP && !queued.began);
+            check(queued.plugin.path() == Path::dry);
+            check(queued.endpoint.audio->limitation.load() == Limit::capacity);
+        };
+        refuse(13);
+        queued.endpoint.audio->limitation.store(Limit::none);
+        input(4, rec, 14, 0);
+        input(5, rec, 14, 1);
+        run(100);
+        input(5, rec, 14, 0);
+        refuse(15);
+
         // Lose Console during a successful LOAD. No implicit RELEASE
         // and no new DAW admission until the stereo pair retires.
         Message request{4, ++ticket, rec};
         check(send(console[1], &request, sizeof(request), MSG_NOSIGNAL) == sizeof(request));
-        command({4, 13, rec});
+        command({4, 16, rec});
         close(console[1]);
-        reply(service[1], {4, 13, rec});
-        Track queued(1, 14, 2, 1024);
-        tracks[1] = &queued;
+        reply(service[1], {4, 16, rec});
         run(100);
         check(queued.plugin.state() == busyDSP);
         pair.verified();
@@ -878,6 +912,7 @@ int main(int argc, char** argv) {
             tracks[2] = nullptr;
             run(40);
             check(rejected.endpoint.audio->admission.load() == Admission::fault);
+            check(rejected.endpoint.audio->limitation.load() == Limit::calibration);
             check(!rejected.began && !rejected.replies);
             left.verified();
             right.verified();
@@ -888,6 +923,14 @@ int main(int argc, char** argv) {
             tracks[2] = &master;
             command(master.message(1));
             activate(master);
+            if (pairCode == 52 || pairCode == 53) {
+                master.needle = 0;
+                run(20);
+                check(master.endpoint.audio->controls.needle.load() == noNeedle);
+                master.needle = 1 + 7 + (9 << 5) + (pairCode == 53 ? (16 << 10) + (1 << 15) : 0);
+                run(20);
+                master.verified();
+            }
             // A 4096 FET input maps to the exact factory value on two
             // Collection variants. Send a distinct representable edit.
             const bool fet = pairCode >= 46 && pairCode <= 49;
@@ -1008,6 +1051,7 @@ int main(int argc, char** argv) {
             step(session);
         }
         check(queued.plugin.state() == busyDSP);
+        check(queued.endpoint.audio->limitation.load() == Limit::channels);
         release(right);
         tracks[1] = &queued;
         command(queued.message(1));
@@ -1073,6 +1117,7 @@ int main(int argc, char** argv) {
     reply(service[1], denied.message(1), 1);
     run(100);
     check(denied.plugin.state() == deniedDSP);
+    check(denied.endpoint.audio->limitation.load() == Limit::none);
     denied.disconnect();
     right.verified();
     Track gray(0, 4, 2, 8192);

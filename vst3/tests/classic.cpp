@@ -92,6 +92,43 @@ static void checkPrecisionFace() {
 static void checkFace() {
     namespace face = oa::classicface;
     double values[knobCount]{};
+    if constexpr (stripMeter) {
+        using Frames = std::array<uint32_t, 4>;
+        constexpr uint32_t dynamics = 27 + (9 << 5);
+        constexpr uint32_t outputAndLamp = (18 << 10) + (1 << 15);
+        constexpr uint32_t packet = 1 + dynamics + (face::legacyStrip ? 0 : outputAndLamp);
+        check(face::meterFrames(packet) == Frames{27, 9, face::legacyStrip ? 0u : 18u, !face::legacyStrip});
+        check(face::meterFrames(1 + dynamics + outputAndLamp) ==
+              (face::legacyStrip ? Frames{} : Frames{27, 9, 18, 1}));
+        for (auto invalid : {0u, noNeedle, 1u + 28, 1u + (28 << 5), 1u + (28 << 10), needleScale + 1})
+            check(face::meterFrames(invalid) == Frames{});
+
+        // A meter-only repaint must clear precisely the lit parts of the header.
+        auto* full = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 820, 280);
+        auto* partial = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 820, 280);
+        auto draw = [&](cairo_surface_t* target, uint32_t reading, bool clipped) {
+            auto* c = cairo_create(target);
+            if (clipped) {
+                cairo_rectangle(c, face::meterLeft, face::meterTop,
+                                face::meterRight - face::meterLeft, face::meterBottom - face::meterTop);
+                cairo_clip(c);
+            }
+            face::draw(c, values, -1, 0, reading);
+            check(cairo_status(c) == CAIRO_STATUS_SUCCESS);
+            cairo_destroy(c);
+            cairo_surface_flush(target);
+        };
+        draw(full, 0, false);
+        draw(partial, packet, false);
+        const auto bytes = cairo_image_surface_get_stride(full) * cairo_image_surface_get_height(full);
+        const auto* a = cairo_image_surface_get_data(full);
+        const auto* b = cairo_image_surface_get_data(partial);
+        check(std::memcmp(a, b, bytes) != 0);
+        draw(partial, 0, true);
+        check(std::memcmp(a, b, bytes) == 0);
+        cairo_surface_destroy(partial);
+        cairo_surface_destroy(full);
+    }
     for (size_t i = 0; i < knobCount; ++i) {
         auto click = [&](int y) {
             float step = -1;
@@ -297,11 +334,18 @@ int main(int argc, char** argv) {
 #else
     check(!controller->createView(ViewType::kEditor));
 #endif
-    check(controller->getParameterCount() == int32(knobCount + 6));
+    constexpr int32 originalCount = knobCount + 6;
+    check(controller->getParameterCount() == originalCount + 2 + stripMeter);
     for (int32 i = 0; i < controller->getParameterCount(); ++i) {
         ParameterInfo info{};
         check(controller->getParameterInfo(i, info) == kResultOk);
-        check(info.id == (i == controller->getParameterCount() - 1 ? 11u : uint32(i < 10 ? i : i + 2)));
+        if (i >= originalCount) {
+            const ParamID reports[] = {pathId, limitId, reduction};
+            check(info.id == reports[i - originalCount]);
+            check((info.flags & ParameterInfo::kIsReadOnly) && !(info.flags & ParameterInfo::kCanAutomate));
+            continue;
+        }
+        check(info.id == (i == originalCount - 1 ? 11u : uint32(i < 10 ? i : i + 2)));
         if (info.id < 5 || info.id == 11)
             continue;
         const auto k = knobIndex(info.id);
@@ -410,7 +454,7 @@ int main(int argc, char** argv) {
         data.inputParameterChanges = edits;
         check(processor->process(data) == kResultOk);
         for (int i = 0; i < reports.getParameterCount(); ++i)
-            check(reports.getParameterData(i)->getParameterId() != 10); // No GR.
+            check(stripMeter || reports.getParameterData(i)->getParameterId() != reduction);
     };
 
     // Isolate both ends, including from the real desktop locator and the LN.
@@ -629,11 +673,33 @@ int main(int argc, char** argv) {
         auto** input = data.inputs[0].channelBuffers32;
         data.outputs[0].channelBuffers32 = input;
         const unsigned latency = delay / quantum;
+        // A retained strip packet must clear during fill and on loss,
+        // and be reported as a normalized VST3 value while live.
+        constexpr uint32_t packet = 1 + 4 + (12 << 5) + (legacy ? 0 : (21 << 10));
+        if (stripMeter) {
+            owner.audio->controls.enabled.store(1);
+            owner.audio->controls.needle.store(packet);
+        }
+        auto expectMeter = [&](uint32_t expected) {
+            for (int32 i = 0; i < reports.getParameterCount(); ++i) {
+                auto* queue = reports.getParameterData(i);
+                if (queue->getParameterId() != reduction)
+                    continue;
+                int32 offset;
+                double value;
+                check(queue->getPoint(0, offset, value) == kResultOk && offset == 0);
+                check(value == double(expected) / needleScale);
+                return;
+            }
+            check(false);
+        };
         for (unsigned n = 0; n < latency + 3; ++n) {
             data.inputs[0].silenceFlags = n == 0 ? 1 : n == 1 ? 2 : 3;
             std::fill_n(input[0], quantum, .5f);
             std::fill_n(input[1], quantum, -.25f);
             process();
+            if (stripMeter && (n == 0 || n == latency))
+                expectMeter(n ? packet : 0);
             check(owner.audio->send.pop(block) && block.index == n);
             check(data.outputs[0].silenceFlags == (n == latency ? (paired ? 0u : 2u) : n == latency + 1 ? 1u : 3u));
             for (unsigned i = 0; i < quantum; ++i) {
@@ -655,6 +721,8 @@ int main(int argc, char** argv) {
         owner.audio->admission.store(Admission::fault);
         for (unsigned n = 0; n <= latency; ++n) {
             process();
+            if (stripMeter && n == 0)
+                expectMeter(0);
             check(data.outputs[0].silenceFlags == 3u);
             for (unsigned i = 0; i < quantum; ++i) {
                 check(output[0][i] == 0.f);

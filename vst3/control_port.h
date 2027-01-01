@@ -2,6 +2,7 @@
 #pragma once
 #include "channel.h"
 #include <cerrno>
+#include <string_view>
 #include <sys/socket.h>
 
 namespace oa {
@@ -12,6 +13,7 @@ namespace oa {
 class ControlPort {
     int fd;
     const Title* title;
+    bool neve;
     struct Ticket {
         uint32_t connection, run, revision;
         bool operator==(const Ticket& other) const {
@@ -36,7 +38,7 @@ class ControlPort {
 
 public:
     explicit ControlPort(int socket = -1, const Title& spec = compiledTitle)
-        : fd(socket), title(&spec) {}
+        : fd(socket), title(&spec), neve(spec.key && std::string_view(spec.key).find("neve88") == 0) {}
     bool outstanding() const { return waiting; }
     bool enabled() const { return fd >= 0; }
     void disconnect() {
@@ -67,7 +69,9 @@ public:
                 return false;
             waiting = false;
             if (run && run == sent.run && connection == sent.connection) {
-                client->controls.needle.store(reply.needle);
+                // 88RS uses the existing meter word for a packed frame.
+                // Zero means unavailable there, but is a real 1176 value.
+                client->controls.needle.store(neve && !reply.needle ? noNeedle : reply.needle);
                 client->controls.confirmed.store(reply.synced ? sent.revision : 0);
             }
         }

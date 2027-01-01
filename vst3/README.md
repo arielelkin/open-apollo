@@ -73,6 +73,31 @@ and 1176LN Legacy and Gray started. The four-lane tests below cover
 two serial mono inserts and a stereo bus alongside a monitored input.
 The largest combination measured here used three of the four units.
 
+### Reading the editor
+
+The initial size follows the host scale and is capped against the
+available screen area when attached. Use **Options** for a different
+zoom. Escape ends an active gesture or closes Options when the host
+forwards the key. Ardour 9.8 on Linux handles Escape itself. Use Ctrl+W
+to close its floating editor.
+
+The label beside Options stays visible when the insert is inactive.
+An amber **No available processing channels** means a mono lane or
+an aligned stereo pair is unavailable. **DSP capacity exceeded** means
+the owner reported a resource limit. A calibration failure and a
+disconnected DSP have separate fault messages. **Plug-in deactivated**
+indicates that the instance has released its DSP. Waiting preserves
+settings. Watch the route alongside the message. **Dry** means delayed
+input, **Dry component only** means only the dry share of the mix is
+present, and **Silent** means there is no contribution. A signal in
+transition can be unknown. Wait for live processing before exporting.
+
+Both Neve 88RS versions use the same meter frames as Console when the
+service has the matching [local specifications](../driver/twin-service/README.md#console-input-inserts).
+An unavailable or inactive meter returns to rest. The frame mappings
+and simulated reads have been tested. The Twin's meter response has
+not yet been verified.
+
 ### More than one effect on a track
 
 Use the DAW's processor box to add, move, remove or bypass each effect.
@@ -470,8 +495,12 @@ faces, the panel's Power or Bypass switch operates the same aligned VST3 Bypass
 as **Options**. On supported 1176 panels, **OFF** engages Bypass and **GR**
 re-enables processing.
 
-The host can supply the initial VST3 scale. In **Options**, click the percentage
-to zoom in or Shift-click to zoom out. Both presentations use the same scale.
+The host can supply the initial VST3 scale. The editor uses each panel's
+dimensions and the display work area. If the space below the editor is too
+short or the host declines to expand, the panel and drawer fit together
+inside the current viewport. Controls, pointer input and repaints share
+the same transform. In **Options**, click the percentage to zoom in or
+Shift-click to zoom out. Both presentations use the same scale.
 Hosts without X11 embedding and a VST3 Linux run loop can use their generic editor.
 To import the 1176LN Legacy artwork, use the matching
 `PluginSpec_ua_1176ln_legacy.json` and recipes from the open-apollo panel
@@ -704,8 +733,8 @@ for current holds and measured subsets.
 | `ampeg` | Ampeg SVTVR Classic | Input, Power Soak and Volume at 21 positions each, Treble and Bass at 11 each, Recording Chain, Input Type, Ultra High, Ultra Low and Amp Bypass |
 | `neve88legacy`, `neve88` | Neve 88RS Legacy, Neve 88RS | 38 Legacy or 39 modern controls, including gate, compressor, filters and four-band EQ |
 
-These classes share Send, Return, Mix and aligned Bypass. They have no
-gain-reduction meter. The fixed profile selects one title per cold
+These classes share Send, Return, Mix and aligned Bypass. The two 88RS
+editions support optional meter frames on the live profile. The fixed profile selects one title per cold
 connection. The [live profile](#change-effects-with-the-daw-open) allocates
 mono instances on demand within its configured lane and DSP limits. Each VST3 looks for its own
 `$XDG_RUNTIME_DIR/open-apollo/<key>.active` when activated. Titles with
@@ -810,8 +839,9 @@ independent switches. EQ Sidechain and EQ Pre-Dyn select the native
 dynamics routing. Both editions have Phase and Output. The newer class
 also exposes Level. These mono presets keep native Power on. Use VST3
 Bypass for a dry comparison. Input Select, Line Gain, Mic Gain, Pad and
-SC-Link are unavailable in the newer class. No Unison relay control,
-stereo linking or dynamics meter is implied.
+SC-Link are unavailable in the newer class. Neither edition controls
+Unison relays or links independent mono instances. For the limits of
+the optional dynamics indicators, see [Reading the editor](#reading-the-editor).
 
 Regenerate both private banks using `mixer-engine/tools/compile_neve.py`
 after `build_virtual.py`. Use a matching owner, service and driver with

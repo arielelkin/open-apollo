@@ -102,7 +102,7 @@ the imported face can also bypass or enable the slot when the owner allows it.
 The editor header shows the strip's recording mode. Wait for any pending
 confirmation before making another edit.
 
-The following example assumes an empty first strip with the 1176 and Neve profiles available. Keep input monitoring off while rearranging the strip. Run each command separately and check its result.
+The following example assumes an empty first strip with the 1176 and Neve profiles available. The current live edit profile allows monitoring to stay on. Run each command separately and check its result.
 
 ```sh
 oa-daemon-client fx load 1 1176-mon
@@ -136,13 +136,15 @@ The `slots` list within each input follows signal order. Use the effect ID and s
 
 With `--meters`, the matching `meters` array reports the 1176 gain-reduction needle. A reading includes `sample`, the broker sequence, and `gain_reduction` in normalized `needle_travel` units from 0 to 1. This is the calibrated display position. There is no dB conversion. A missing, bypassed, unsupported or expired reading is `null`. Readings expire after 750 ms at `expires_monotonic` in local monotonic seconds. Meter-only updates preserve the edit revision.
 
-Subscribers share the Console editor’s reads. With the editor closed, the session requests a reading up to five times per second per live 1176 while a meter subscriber is listening. Edits take priority. Plain `watch` and `status` do not request meters. For panel levels use `oa-daemon-client panel --json --meters --watch`.
+When the matching Neve profiles and meter specifications are installed, `neve_frames` carries a packed display word. Use `frames.compressor` and `frames.gate` on both 88RS versions. The newer strip also reports `frames.output` and `frames.lamp`. The first three are artwork frame indices from 0 to 27. The lamp is 0 or 1. These values have no dB conversion. Missing samples are `null`. The digital read and display protocol has software coverage. Hardware response still needs a signal check.
+
+Subscribers share the Console editor’s reads. With the editor closed, the session requests a reading up to five times per second per supported live effect while a meter subscriber is listening. Edits take priority. Plain `watch` and `status` do not request meters. For panel levels use `oa-daemon-client panel --json --meters --watch`.
 
 On an orderly stop, `fx --json watch` ends with `{"result":"closed"}`. This means the owner withdrew the FX controls. Follow `session --watch` for the end of audio. If the owner disappears or a change is unresolved, an FX subscriber reports `unknown` and fails. No subscription event substitutes for the editing client's own receipt.
 
 ## Changing a loaded effect
 
-**Make changes between takes with input monitoring off.** Bypass releases the live effect. Resume, replacement and live MON/REC changes involve a fresh load. Audio may briefly pass dry or at factory settings before the saved settings return.
+**Rearrange effects between takes.** The current profile accepts parameter edits while monitoring. Bypass releases the live effect. Resume, replacement and MON/REC changes involve a fresh load. The owner temporarily silences the affected send, checks the new route and restores the send on success. A partial failure can leave monitoring silent. Check `reason`, `signal` and the input monitoring controls before continuing. A recorder in REC can briefly receive dry audio or factory settings during a rebuild. MON keeps the recording dry. Older owners can require turning the send off first.
 
 | Command after `oa-daemon-client fx` | Action |
 | --- | --- |

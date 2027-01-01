@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
-#include "control.h"
+#include "parameters.h"
 #include <algorithm>
 #include <cairo.h>
 #include <cmath>
@@ -23,6 +23,18 @@ constexpr bool precisionStrip = classCode == 129 || classCode == 133;
 constexpr bool room = std::string_view(effectCategory).find("Fx|Reverb|") == 0;
 constexpr bool echo = std::string_view(effectCategory).find("Fx|Delay|") == 0;
 constexpr unsigned accent = room ? 0x89dfca : equalizer ? 0x90ccff : echo ? 0xffa388 : 0xffc46e;
+constexpr bool legacyStrip = classCode == 15 || classCode == 52;
+constexpr int meterLeft = legacyStrip ? 439 : 409, meterRight = legacyStrip ? 589 : 638;
+constexpr int meterTop = 28, meterBottom = 39;
+
+// Match the original 88RS plate's meter_frames decoder.
+constexpr std::array<uint32_t, 4> meterFrames(uint32_t packet) {
+    const uint32_t bits = packet - 1;
+    const std::array<uint32_t, 4> frames{bits & 31, (bits >> 5) & 31, (bits >> 10) & 31, bits >> 15};
+    if (frames[0] > 27 || frames[1] > 27 || frames[2] > 27 || frames[3] > 1 || (legacyStrip && bits >= 1024))
+        return {};
+    return frames;
+}
 
 constexpr const char* bankName(size_t page) {
     if (precisionStrip)
@@ -206,7 +218,7 @@ inline int hit(int x, int y, const double* values, float& step, size_t page = 0)
     return -1;
 }
 
-inline void draw(cairo_t* c, const double* values, int active, size_t page = 0) {
+inline void draw(cairo_t* c, const double* values, int active, size_t page = 0, uint32_t packet = 0) {
     double left, top, right, bottom;
     cairo_clip_extents(c, &left, &top, &right, &bottom);
     if (bottom <= 0 || top >= 280 || right <= 0 || left >= 820)
@@ -232,6 +244,28 @@ inline void draw(cairo_t* c, const double* values, int active, size_t page = 0) 
     caption(c, 734, 24, "OPEN APOLLO", 15, accent);
     const auto bank = std::string(bankName(page)) + (compiledTitle.stereo ? "  ·  STEREO" : "  ·  MONO");
     caption(c, 734, 41, bank.c_str(), 11, steel, 162);
+    if constexpr (stripMeter) {
+        if (top < 43 && bottom > 12 && right > meterLeft && left < meterRight) {
+            const auto frames = meterFrames(packet);
+            constexpr const char* labels[] = {"COMP", "GATE", "OUTPUT"};
+            constexpr unsigned colors[] = {0xffc46e, accent, 0x89dfca};
+            for (size_t i = 0; i < (legacyStrip ? 2 : 3); ++i) {
+                const int x = meterLeft + 1 + i * (legacyStrip ? 94 : 76);
+                caption(c, x + 27, 24, labels[i], 11, steel, 54);
+                paint(c, 0x334047);
+                cairo_rectangle(c, x, 30, 54, 7);
+                cairo_fill(c);
+                paint(c, colors[i]);
+                cairo_rectangle(c, x, 30, 2 * frames[i], 7);
+                cairo_fill(c);
+            }
+            if constexpr (!legacyStrip) {
+                paint(c, frames[3] ? 0xffc46e : 0x334047);
+                cairo_arc(c, 632, 33.5, 3.5, 0, 2 * pi);
+                cairo_fill(c);
+            }
+        }
+    }
     if constexpr (precisionStrip || compiledTitle.precisionTimeEffect()) {
         caption(c, 410, 271, precisionStrip ? "NORMALIZED POSITIONS    ·    OPTIONS TO CHANGE PAGE"
                                             : "NORMALIZED POSITIONS",

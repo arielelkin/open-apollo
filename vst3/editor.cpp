@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // The DAW owns the UI thread, undo, automation and presets. Its controller
 // is the only link between this X11 child and the processor.
+#include "pluginterfaces/base/keycodes.h"
 #include "pluginterfaces/gui/iplugviewcontentscalesupport.h"
 #include "public.sdk/source/vst/vsteditcontroller.h"
 #include "parameters.h"
@@ -90,6 +91,149 @@ static_assert(Layout{}.menuHit(718, 37, true) == mix && Layout{}.menuHit(753, 47
 static_assert(Layout{450}.menuHit(130, 47, true) == dspButton && Layout{451}.menuHit(380, 106, true) == mix);
 static_assert(Layout{450}.menuHit(380, 129, true) == bypass && Layout{451}.menuHit(280, 47, true) == openApolloButton);
 
+// X11 dimensions are already in the coordinate system of the embedded
+// window. DPI is a preferred zoom, never another multiplier on host scale.
+struct WorkArea {
+    int w, h;
+    int top = 0, remaining = INT32_MAX;
+    // At most one pixel per independently rounded face/footer and drawer.
+    static constexpr int rounding = 2;
+    constexpr double limit(Layout layout, int face) const {
+        const double room = std::min(.8 * h, double(remaining) - rounding);
+        return std::clamp(std::min(.95 * w / layout.w,
+                                   room / (face + footerHeight + layout.height())), .5, 3.);
+    }
+    constexpr bool canExpand(int currentWidth, int expandedHeight, double widthLimit) const {
+        return currentWidth <= int(widthLimit + .5) && expandedHeight <= remaining - rounding;
+    }
+};
+
+// Check short, tall and narrow panels, including a host that moved to
+// a smaller display between initial placement and opening the drawer.
+static_assert(WorkArea{1280, 720}.limit({}, 679) < .75);
+static_assert([] {
+    constexpr Layout layout{};
+    for (int face : {compactHeight, 420, 679, 700}) {
+        const int expanded = face + footerHeight + layout.height();
+        const WorkArea roomy{2880, 1750, 0, 1500}, small{720, 900, 0, 800};
+        if (!roomy.canExpand(layout.w, expanded, layout.w * roomy.limit(layout, face)) ||
+            small.canExpand(layout.w, expanded, layout.w * small.limit(layout, face)))
+            return false;
+    }
+    constexpr WorkArea placed{1280, 720, 0, 525};
+    return !placed.canExpand(605, 576, 605.) && placed.canExpand(549, 523, 548.6);
+}());
+static_assert(WorkArea{1440, 900}.limit({}, 679) < 1.);
+static_assert(WorkArea{2880, 1750}.limit({451}, 700) * 880 <= 1400.);
+static_assert(WorkArea{2880, 1750}.limit({}, compactHeight) >= 2.);
+
+xcb_atom_t atom(xcb_connection_t* x, const char* name) {
+    auto* reply = xcb_intern_atom_reply(x, xcb_intern_atom(x, true, std::strlen(name), name), nullptr);
+    const auto id = reply ? reply->atom : xcb_atom_t(XCB_ATOM_NONE);
+    std::free(reply);
+    return id;
+}
+
+std::vector<uint32_t> cardinals(xcb_connection_t* x, xcb_window_t root, const char* name) {
+    std::vector<uint32_t> result;
+    if (const auto id = atom(x, name)) {
+        const auto request = xcb_get_property(x, false, root, id, XCB_ATOM_CARDINAL, 0, 1024);
+        auto* reply = xcb_get_property_reply(x, request, nullptr);
+        if (reply && reply->type == XCB_ATOM_CARDINAL && reply->format == 32) {
+            const auto* data = static_cast<const uint32_t*>(xcb_get_property_value(reply));
+            result.assign(data, data + reply->value_len);
+        }
+        std::free(reply);
+    }
+    return result;
+}
+
+constexpr WorkArea nearestMonitor(WorkArea screen, WorkArea area, const uint32_t* monitors,
+                                  size_t count, int px, int py) {
+    int64_t closest = INT64_MAX;
+    for (size_t i = 0; i + 3 < count; i += 4) {
+        const int64_t left = int32_t(monitors[i]), top = int32_t(monitors[i + 1]);
+        const auto w = monitors[i + 2], h = monitors[i + 3];
+        if (!w || !h || w > unsigned(screen.w) || h > unsigned(screen.h))
+            continue;
+        const auto distance = std::max<int64_t>({0, left - px, px - (left + w - 1)}) +
+                              std::max<int64_t>({0, top - py, py - (top + h - 1)});
+        if (distance < closest) {
+            area = {int(w), int(h), int(top)};
+            closest = distance;
+        }
+    }
+    return area;
+}
+
+static_assert([] {
+    constexpr uint32_t monitors[] = {0, 48, 2880, 1752, 2880, 0, 1280, 720};
+    constexpr WorkArea screen{4160, 1800};
+    // An origin on the top bar still belongs to the primary display.
+    return nearestMonitor(screen, screen, monitors, 8, 200, 0).h == 1752 &&
+           nearestMonitor(screen, screen, monitors, 8, 3000, 50).h == 720 &&
+           nearestMonitor(screen, screen, monitors, 7, 3000, 50).h == 1752;
+}());
+
+WorkArea workArea(xcb_connection_t* x, const xcb_screen_t& screen, xcb_window_t parent, bool placed = false) {
+    const auto root = screen.root;
+    const auto current = cardinals(x, root, "_NET_CURRENT_DESKTOP");
+    const unsigned desktop = current.empty() ? 0 : current.front();
+    WorkArea area{screen.width_in_pixels, screen.height_in_pixels};
+    const auto work = cardinals(x, root, "_NET_WORKAREA");
+    if (desktop < work.size() / 4 && work[4 * desktop + 2] && work[4 * desktop + 3]) {
+        area.w = std::min<unsigned>(area.w, work[4 * desktop + 2]);
+        area.h = std::min<unsigned>(area.h, work[4 * desktop + 3]);
+        area.top = int32_t(work[4 * desktop + 1]);
+    }
+
+    // Mutter exposes a work area per monitor. The root alone can span
+    // displays with very different resolutions and scaling.
+    const auto name = "_GTK_WORKAREAS_D" + std::to_string(desktop);
+    const auto monitors = cardinals(x, root, name.c_str());
+    if (monitors.empty() && !placed)
+        return area;
+    int px = 0, py = 0;
+    auto* pos = xcb_translate_coordinates_reply(x, xcb_translate_coordinates(x, parent, root, 0, 0), nullptr);
+    const bool located = pos && pos->same_screen;
+    if (located) {
+        px = pos->dst_x;
+        py = pos->dst_y;
+    }
+    std::free(pos);
+    // An unrealized host often starts at (0,0) before placement.
+    if (!placed && !px && !py) {
+        auto* pointer = xcb_query_pointer_reply(x, xcb_query_pointer(x, root), nullptr);
+        if (pointer && pointer->same_screen) {
+            px = pointer->root_x;
+            py = pointer->root_y;
+        }
+        std::free(pointer);
+    }
+    area = nearestMonitor({screen.width_in_pixels, screen.height_in_pixels}, area,
+                          monitors.data(), monitors.size(), px, py);
+    if (placed && located)
+        area.remaining = int(std::clamp<int64_t>(int64_t(area.top) + area.h - py, 0, area.h));
+    return area;
+}
+
+double desktopScale(xcb_connection_t* x, xcb_window_t root) {
+    if (const auto* setting = std::getenv("GDK_SCALE")) {
+        const double factor = std::strtod(setting, nullptr);
+        if (std::isfinite(factor) && factor > 0)
+            return factor;
+    }
+    const auto request = xcb_get_property(x, false, root, XCB_ATOM_RESOURCE_MANAGER, XCB_ATOM_STRING, 0, 16384);
+    auto* reply = xcb_get_property_reply(x, request, nullptr);
+    std::string resources;
+    if (reply && reply->format == 8)
+        resources.assign(static_cast<const char*>(xcb_get_property_value(reply)), reply->value_len);
+    std::free(reply);
+    const auto pos = resources.find("Xft.dpi:");
+    const double dpi = pos == std::string::npos ? 0. : std::strtod(resources.c_str() + pos + 8, nullptr);
+    return std::isfinite(dpi) && dpi > 0. ? dpi / 96. : 1.;
+}
+
 constexpr unsigned amber = 0xffc46e, label = 0xe9e9e3, gray = 0xa9b3b8;
 
 // A trackpad can still send scroll events after the pointer has moved.
@@ -142,23 +286,73 @@ void button(cairo_t* c, Button area, const char* s, bool on, Edge edge = Edge::B
     text(c, x + (w - ext.x_advance) * .5, (top + bottom) / 2 + 4, s, on ? 0x111518 : enabled ? label : 0x8c979d, 11);
 }
 
-using Values = Settings;
+constexpr auto pathIndex = defaults.size(), limitIndex = pathIndex + 1;
+using Values = std::array<double, limitIndex + 1>;
 
 // Host notifications for status, meter and sync can arrive separately.
 // A retained reading is meaningful only while the return is in the mix.
 struct Signal {
     Status state;
     ControlState control;
+    Path path;
+    Limit limit;
     bool bypassed, dry;
 
     explicit Signal(const Values& v)
         : state(Status(std::lround(v[status] * (count - 1)))),
           control(ControlState(std::lround(v[synchronization] * (controlStateCount - 1)))),
+          path(Path(std::lround(v[pathIndex] * double(Path::blend)))),
+          limit(Limit(std::lround(v[limitIndex] * double(Limit::calibration)))),
           bypassed(v[bypass] >= .5), dry(bypassed || v[mix] == 0.) {}
 
     bool receiving() const { return state == live || state == simulation; }
+    bool audibleReturn() const {
+        return receiving() && !dry && (path == Path::processed || path == Path::blend);
+    }
+    const char* route() const {
+        switch (path) {
+            case Path::dry: return "Dry";
+            case Path::dryPart: return "Dry component only";
+            case Path::silent: return "Silent";
+            case Path::processed: return receiving() ? "Wet" : "Signal pending";
+            case Path::blend: return receiving() ? "Blend" : "Signal pending";
+            default: return "Signal unknown";
+        }
+    }
+    const char* notice() const {
+        switch (state) {
+            case disconnected: return "DSP disconnected";
+            case filling: return "Buffering";
+            case live: return nullptr;
+            case simulation: return "Simulation";
+            case interrupted: return "DSP interrupted";
+            case realtimeOnly: return "Real-time playback required";
+            case need48k: return "48 kHz required";
+            case oversized: return "Block too large";
+            case presetMiss: return "Preset too late";
+            case loadingDSP: return "Loading DSP";
+            case busyDSP:
+                if (limit == Limit::channels) return "No available processing channels";
+                if (limit == Limit::capacity) return "DSP capacity exceeded";
+                return "Waiting for DSP";
+            case deniedDSP: return "DSP request declined";
+            case faultDSP: return limit == Limit::calibration ? "DSP calibration failed" : "DSP fault";
+            case settlingDSP: return "Applying preset";
+            case releasingDSP: return "Deactivating";
+            case parkedDSP: return "Plug-in deactivated";
+            default: return "DSP unavailable";
+        }
+    }
+    bool fault() const {
+        return state == disconnected || state == interrupted || state == presetMiss ||
+               state == oversized || state == deniedDSP || state == faultDSP ||
+               state == need48k || state == realtimeOnly;
+    }
+    uint32_t strip(double value) const {
+        return audibleReturn() && control == applied ? uint32_t(std::lround(value * needleScale)) : 0;
+    }
     float meter(double value) const {
-        return receiving() && !dry && (control == pending || control == applied) && value > 0.
+        return audibleReturn() && (control == pending || control == applied) && value > 0.
             ? float(value) : NAN;
     }
 };
@@ -175,9 +369,9 @@ void menu(cairo_t* c, Layout layout, const Values& v, int current, bool art, boo
     const auto state = signal.state;
     box(c, 0, 0, layout.w, layout.height(), 0x11161a);
     cairo_select_font_face(c, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-    const bool fault = state == interrupted || state == presetMiss || state == oversized ||
-                       state == deniedDSP || state == faultDSP;
-    color(c, fault ? 0xff8278 : signal.dry || state == disconnected ? gray : state == live ? 0x83dbc0 : amber);
+    const bool fault = signal.fault();
+    const bool dim = signal.dry || (signal.receiving() && !signal.audibleReturn());
+    color(c, fault ? 0xff8278 : dim ? gray : state == live ? 0x83dbc0 : amber);
     cairo_arc(c, 20, 15, 4., 0, 6.29);
     cairo_fill(c);
     text(c, 31, 19, states[state], label, 12);
@@ -192,20 +386,12 @@ void menu(cairo_t* c, Layout layout, const Values& v, int current, bool art, boo
     else if (!suspended && (state == releasingDSP || state == parkedDSP))
         detail = "Activation requested";
     else if (signal.receiving()) {
-        const char* route = signal.bypassed ? "Bypass" : signal.dry ? "Dry" : v[mix] == 1. ? "Wet" : "Blend";
+        const char* route = signal.bypassed && signal.path == Path::dry ? "Bypass" : signal.route();
         const char* controls = sync[signal.control];
         std::snprintf(path, sizeof(path), "%s%s%s", route, *controls ? " · " : "", controls);
         detail = path;
-    } else if (signal.dry)
-        detail = signal.bypassed ? "Bypass · Dry" : "Dry only";
-    else if (state == busyDSP)
-        detail = "Waiting for a slot";
-    else if (state == loadingDSP || state == settlingDSP)
-        detail = "Wet signal pending";
-    else if (state == filling)
-        detail = "Buffering";
-    else
-        detail = v[mix] == 1. ? "Bypass for dry audio" : "Wet unavailable";
+    } else
+        detail = signal.route();
     text(c, 16, 36, detail, gray, 11);
     button(c, layout.dsp(), suspended ? "Activate" : "Deactivate", suspended && state == parkedDSP);
     text(c, layout.original().x, 22, "Appearance", label);
@@ -255,7 +441,7 @@ using PanelValues = std::array<float, std::max<size_t>(5, knobCount)>;
 
 #ifdef OA_CLASSIC_PANEL
 // The full-height 88RS artwork already includes the complete control bank.
-constexpr bool nativeStrip = std::string_view(OA_KEY).find("neve88") == 0;
+constexpr bool nativeStrip = stripMeter;
 // Four physical buttons omit ALL on the SE and combined ratios on Rev A and AE.
 constexpr bool seRatios = knobCount == 5 && maxima[4] == 4;
 constexpr int lastRatio = seRatios ? 4 : 10;
@@ -333,6 +519,7 @@ public:
 class View final : public EditorView, public IPlugViewContentScaleSupport, public Linux::ITimerHandler {
     FUnknownPtr<Linux::IRunLoop> loop;
     xcb_connection_t* x = nullptr;
+    const xcb_screen_t* screen = nullptr;
     xcb_window_t window = 0;
     xcb_pixmap_t pixmap = 0;
     xcb_gcontext_t gc = 0;
@@ -367,6 +554,7 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
     double dragValue = 0., maxZoom = 3., horizontalSpan = 0.;
     bool rebuild = true, art = false, missing = false, ticking = false;
     bool options = false;
+    double preferredZoom = 0.;
     bool previousSuspended = false, sendFailed = false, previousFailure = false;
     int previousEdit = noEdit;
     int hover = noEdit, previousReadout = noEdit;
@@ -406,34 +594,68 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
 #endif
     }
 
+    tresult requestZoom(double factor) {
+        factor = std::clamp(factor, .5, maxZoom);
+        ViewRect wanted(0, 0, int(std::lround(layout.w * factor)), int(std::lround(height() * factor)));
+        if (wanted.getWidth() == rect.getWidth() && wanted.getHeight() == rect.getHeight())
+            return kResultTrue;
+        // Only a host confirmation can change an embedded viewport.
+        return plugFrame ? plugFrame->resizeView(this, &wanted) : onSize(&wanted);
+    }
+
+    void toggleOptions() {
+        hover = noEdit;
+        options = !options;
+        rebuild = true;
+        if (options && screen) {
+            // The host chooses the final position after attached(). Account
+            // for its toolbar and the current monitor without moving its window.
+            const auto area = workArea(x, *screen, window, true);
+            maxZoom = area.limit(layout, faceHeight);
+            // Some hosts keep the outer frame as wide as their toolbar.
+            // Avoid leaving a strip of the old face behind when growing
+            // down would force a narrower child. fit() scales the complete
+            // face and drawer into the current viewport, including hits.
+            if (!area.canExpand(rect.getWidth(), menuTop() + menuPixels(), layout.w * maxZoom))
+                return;
+        } else if (!options && std::abs(rect.getHeight() - menuTop()) <= 1)
+            return;
+        requestZoom(scale());
+    }
+
     void zoom(bool backwards) {
-        // Keep the size button accessible even on smaller displays.
-        constexpr double levels[] = {.75, 1., 1.25, 1.5, 1.75, 2., 2.5, 3.};
-        const auto first = std::begin(levels), last = std::end(levels);
-        // The odd-width 88RS rounds at fractional scales. Compare pixels so
-        // repeated zoom clicks never get stuck on the same rounded size.
-        const auto current = std::find_if(first, last, [&](double level) {
-            return std::lround(level * layout.w) >= rect.getWidth();
-        });
-        const auto next = std::find_if(current, last, [&](double level) {
-            return std::lround(level * layout.w) > rect.getWidth();
-        });
-        const auto target = backwards ? (current == first ? first : current - 1)
-                                      : (next == last || *next > maxZoom ? first : next);
-        setContentScaleFactor(float(std::min(*target, maxZoom)));
+        // Include the exact fit as a step even when it falls below 75%.
+        // Compare rounded pixels so odd-width faces never get stuck.
+        constexpr double levels[] = {.5, .75, 1., 1.25, 1.5, 1.75, 2., 2.5, 3.};
+        double target = .5;
+        for (double level : levels) {
+            const double candidate = std::min(level, maxZoom);
+            const int pixels = int(std::lround(candidate * layout.w));
+            if (backwards && pixels < rect.getWidth())
+                target = candidate;
+            if (!backwards && pixels > rect.getWidth()) {
+                target = candidate;
+                break;
+            }
+        }
+        if (requestZoom(target) == kResultTrue)
+            preferredZoom = target;
     }
 
     Values readValues() const {
         Values v{};
         auto read = [&](ParamID id) {
             double value = controller->getParamNormalized(id);
-            v[id] = std::isfinite(value) ? std::clamp(value, 0., 1.) : 0.;
+            const auto index = id == pathId ? pathIndex : id == limitId ? limitIndex : id;
+            v[index] = std::isfinite(value) ? std::clamp(value, 0., 1.) : 0.;
         };
         for (auto id : writable)
             read(id);
         read(status);
         read(synchronization);
-        if constexpr (!classCode)
+        read(pathId);
+        read(limitId);
+        if constexpr (!classCode || stripMeter)
             read(reduction);
         return v;
     }
@@ -467,7 +689,8 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         const auto capacity = pixels.size() * sizeof(uint32_t);
         const Signal signal(v);
 #ifdef OA_CLASSIC_PANEL
-        if (!oa_classic_render_values(face.get(), rgba, capacity, values.data(), values.size(), active, signal.bypassed))
+        if (!oa_classic_render_meter(face.get(), rgba, capacity, values.data(), values.size(), active, signal.bypassed,
+                                     signal.strip(v[reduction])))
             return false;
 #else
         if (!oa_legacy_render_sized(face.get(), rgba, capacity, w, h, values.data(), signal.meter(v[reduction]),
@@ -545,6 +768,8 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
 #if !defined(OA_CLASSIC) || defined(OA_CLASSIC_PANEL)
         if (!classCode || art) {
             bool redraw = rebuild || Signal(v).bypassed != Signal(previous).bypassed;
+            if constexpr (stripMeter)
+                redraw |= Signal(v).strip(v[reduction]) != Signal(previous).strip(previous[reduction]);
 #ifndef OA_CLASSIC
             const float now = Signal(v).meter(v[reduction]), before = Signal(previous).meter(previous[reduction]);
             redraw |= now != before && (std::isfinite(now) || std::isfinite(before));
@@ -589,6 +814,17 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
 #ifdef OA_CLASSIC
         if (rebuild)
             return true;
+        if constexpr (stripMeter) {
+            if (classicface::meterFrames(Signal(v).strip(v[reduction])) !=
+                classicface::meterFrames(Signal(previous).strip(previous[reduction]))) {
+                const double s = compactScale();
+                const int x = int(std::floor(compactLeft() + classicface::meterLeft * s));
+                const int y = int(std::floor(compactTop() + classicface::meterTop * s));
+                const int right = int(std::ceil(compactLeft() + classicface::meterRight * s));
+                const int bottom = int(std::ceil(compactTop() + classicface::meterBottom * s));
+                dirty(x, y, right - x, bottom - y);
+            }
+        }
         for (size_t i = page * classicface::columns; i < std::min(knobCount, (page + 1) * classicface::columns); ++i) {
             if (!changed(i, v))
                 continue;
@@ -612,34 +848,61 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         box(c, 0, 0, rect.getWidth(), facePixels(), 0x20262b);
         cairo_translate(c, compactLeft(), compactTop());
         cairo_scale(c, compactScale(), compactScale());
-        classicface::draw(c, knobValues(v).data(), active, page);
+        const auto packet = stripMeter ? Signal(v).strip(v[reduction]) : 0;
+        classicface::draw(c, knobValues(v).data(), active, page, packet);
 #endif
     }
 
     void readout(cairo_t* c, int id, const Values& v) const {
-        if (!isKnob(id))
+        const Signal signal(v);
+        std::string title, reading;
+        if (isKnob(id)) {
+            auto* parameter = controller->getParameterObject(id);
+            String128 value{};
+            if (parameter && controller->getParamStringByValue(id, v[id], value) == kResultOk) {
+                // The catalogue's ASCII labels, choices and units match the host.
+                const auto& info = parameter->getInfo();
+                std::u16string name(info.title), number(value);
+                name = name.substr(0, name.find(u" (")) + u"   ";
+                number += info.units;
+                title.assign(name.begin(), name.end());
+                reading.assign(number.begin(), number.end());
+            }
+        }
+        const auto* warning = signal.notice();
+        if (!warning) {
+            text(c, 118, 16, (title + reading).c_str(), label);
             return;
-        auto* parameter = controller->getParameterObject(id);
-        String128 value{};
-        if (!parameter || controller->getParamStringByValue(id, v[id], value) != kResultOk)
-            return;
-        // The catalogue's ASCII labels, choices and units match the host.
-        const auto& info = parameter->getInfo();
-        std::u16string title(info.title);
-        title = title.substr(0, title.find(u" (")) + u"   " + value + info.units;
-        text(c, 118, 16, std::string(title.begin(), title.end()).c_str(), label);
+        }
+        // Keep the audio path visible even while editing a waiting plug-in.
+        // Narrow faces can omit the knob name, never the value or the path.
+        const std::string message = std::string(warning) + "  ·  " + signal.route();
+        cairo_set_font_size(c, 12.);
+        auto measure = [c](const std::string& s) {
+            cairo_text_extents_t ext;
+            cairo_text_extents(c, s.c_str(), &ext);
+            return ext.x_advance;
+        };
+        const double available = layout.w - 124;
+        const double offset = measure(message) + (reading.empty() ? 0. : 14.);
+        if (offset + measure(title + reading) <= available)
+            reading = title + reading;
+        const auto size = std::min(12., available * 12. / (offset + measure(reading)));
+        text(c, 114, 16, message.c_str(), signal.fault() ? 0xff8278 : amber, size);
+        if (!reading.empty())
+            text(c, 114 + offset * size / 12., 16, reading.c_str(), label, size);
     }
 
     void invalidateMenu(const Values& v, bool suspended) {
         const int top = menuTop();
         if (previousSuspended != suspended || previousFailure != sendFailed ||
             v[bypass] != previous[bypass] || v[status] != previous[status] ||
-            v[synchronization] != previous[synchronization]) {
+            v[synchronization] != previous[synchronization] || v[pathIndex] != previous[pathIndex]) {
             dirty(0, top, rect.getWidth(), menuPixels());
             return;
         }
-        // Only the route label changes when crossing either mix endpoint.
-        if ((v[mix] == 0.) != (previous[mix] == 0.) || (v[mix] == 1.) != (previous[mix] == 1.))
+        // Mix can dim the LED before the delayed path report changes.
+        if ((v[mix] == 0.) != (previous[mix] == 0.))
             dirty(0, top, int(172 * scale()), menuHeight * menuPixels() / layout.height());
         for (int i = 0; i < 3; ++i) {
             const int id = int(sendTrim) + i;
@@ -670,7 +933,9 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         else if (options)
             invalidateMenu(v, suspended);
 
-        if (shown != previousReadout || (isKnob(shown) && previous[shown] != v[shown]))
+        if (shown != previousReadout || (isKnob(shown) && previous[shown] != v[shown]) ||
+            v[status] != previous[status] || v[pathIndex] != previous[pathIndex] ||
+            v[limitIndex] != previous[limitIndex])
             dirty(0, footer, rect.getWidth(), menuY - footer);
         if (!damage.empty()) {
             auto* c = cairo_create(surface);
@@ -701,7 +966,7 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
             if (options && bottom > menuY) {
                 cairo_translate(c, 0, menuY);
                 cairo_scale(c, scale(), double(menuPixels()) / layout.height());
-                menu(c, layout, v, changing, art, hasPanel(), page, scale(), suspended, sendFailed);
+                menu(c, layout, v, changing, art, hasPanel(), page, scale() * fit(), suspended, sendFailed);
             }
             cairo_destroy(c);
             cairo_surface_flush(surface);
@@ -807,14 +1072,7 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
         if (id == noEdit || (wheel && !wheelTarget(id, step)))
             return;
         if (id == optionsButton) {
-            hover = noEdit;
-            options = !options;
-            rebuild = true;
-            // If a taller window would push the drawer below the display,
-            // keep the current host rectangle. fit() scales the entire editor
-            // and its hit regions together, just as on a refused resize.
-            if (!options || rect.getWidth() <= std::lround(maxZoom * layout.w))
-                setContentScaleFactor(float(scale()));
+            toggleOptions();
             return;
         }
         if (id == dspButton) {
@@ -948,6 +1206,7 @@ class View final : public EditorView, public IPlugViewContentScaleSupport, publi
             }
         }
         surface = nullptr;
+        screen = nullptr;
         if (x)
             xcb_disconnect(x);
         x = nullptr;
@@ -982,13 +1241,22 @@ public:
     tresult PLUGIN_API setContentScaleFactor(ScaleFactor factor) override {
         if (!std::isfinite(factor) || factor <= 0.f)
             return kInvalidArgument;
-        factor = std::clamp(factor, .5f, 3.f);
-        ViewRect wanted(0, 0, int(std::lround(layout.w * factor)), int(std::lround(height() * factor)));
-        if (wanted.getWidth() == rect.getWidth() && wanted.getHeight() == rect.getHeight())
-            return kResultTrue;
-        // Hosts can set the initial scale even before setFrame. Once there is a
-        // frame, only commit the new dimensions in the host's onSize callback.
-        return plugFrame ? plugFrame->resizeView(this, &wanted) : onSize(&wanted);
+        preferredZoom = factor;
+        return requestZoom(factor);
+    }
+
+    tresult PLUGIN_API onKeyDown(char16 key, int16 code, int16 modifiers) override {
+        // VST3 has no close-window request. Leave an unhandled Escape to
+        // the DAW, which owns both the parent and its keyboard shortcuts.
+        if (modifiers || (code != KEY_ESCAPE && key != 27))
+            return kResultFalse;
+        if (changing != noEdit)
+            end();
+        else if (options)
+            toggleOptions();
+        else
+            return kResultFalse;
+        return kResultTrue;
     }
 
     tresult PLUGIN_API onSize(ViewRect* size) override {
@@ -1047,8 +1315,10 @@ public:
                     if (v.data->visual_id == attrs->visual) {
                         visual = v.data;
                         depth = d.data->depth;
-                        maxZoom = std::min(.95 * s.data->width_in_pixels / layout.w,
-                                           .8 * s.data->height_in_pixels / (faceHeight + footerHeight + layout.height()));
+                        screen = s.data;
+                        maxZoom = workArea(x, *screen, parentId).limit(layout, faceHeight);
+                        if (!preferredZoom)
+                            preferredZoom = desktopScale(x, s.data->root);
                     }
         std::free(attrs);
         if (!visual)
@@ -1064,6 +1334,10 @@ public:
             missing = !art;
         }
 #endif
+        // The parent monitor is known only at attachment. Keep the existing
+        // rectangle if the host denies or defers the initial resize.
+        if (plugFrame)
+            requestZoom(preferredZoom);
         window = xcb_generate_id(x);
         const uint32_t mask = XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_BUTTON_PRESS |
                               XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_LEAVE_WINDOW |

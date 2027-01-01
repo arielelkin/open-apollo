@@ -19,12 +19,18 @@ enum Status { disconnected, filling, live, interrupted, realtimeOnly, need48k, s
               oversized, presetMiss, loadingDSP, busyDSP, deniedDSP, faultDSP, settlingDSP,
               releasingDSP, parkedDSP, count };
 
+// Neither the current knobs nor the signal amplitude tell us whether
+// a waiting or interrupted insert is passing audio after its dry delay.
+enum class Path { unknown, dry, dryPart, silent, processed, blend };
+
 class Insert {
     struct Frame {
         float raw, dry;
         float wet;
     };
     std::array<std::array<Frame, 2>, delay> history{};
+    std::array<bool, delay> blended{};
+    Path output = Path::unknown;
     Block sending{}, returned{};
     ControlPoint current{1, {}};
     // The host can suspend the DSP clock mid-stream. Keep the dry
@@ -93,6 +99,7 @@ public:
             link->run.store(0, std::memory_order_release);
         link = nullptr;
         status = disconnected;
+        output = Path::unknown;
         frame = 0;
     }
     void stop() {
@@ -170,6 +177,7 @@ public:
                  admission == Admission::loading || admission == Admission::waiting ? loadingDSP : faultDSP;
     }
     Status state() const { return dynamic && status == presetMiss ? settlingDSP : status; }
+    Path path() const { return output; }
     float sample(float x, const Levels& levels) {
         return process<1>({x}, levels)[0];
     }
@@ -209,6 +217,16 @@ private:
             (status == loadingDSP || status == busyDSP || status == deniedDSP ||
              status == filling || status == presetMiss || status == faultDSP ||
              status == interrupted || status == oversized);
+        auto& mixed = blended[dryFrame % delay];
+        if (dryFrame < delay)
+            output = Path::silent;
+        else if (passRaw || pending[0].wet == 0.f)
+            output = Path::dry;
+        else if (active && frame >= delay)
+            output = mixed ? Path::blend : Path::processed;
+        else
+            output = mixed ? Path::dryPart : Path::silent;
+        mixed = mix > 0.f && mix < 1.f;
         for (size_t side = 0; side < N; ++side) {
             auto& past = pending[side];
             const float x = std::isfinite(samples[side]) ? samples[side] : 0.f;

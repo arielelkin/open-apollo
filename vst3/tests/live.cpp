@@ -232,6 +232,7 @@ int main() {
     until([&] { return next.audio->admission.load() == Admission::busy; });
     queued.follow(*next.audio, false);
     check(queued.state() == busyDSP);
+    check(next.audio->limitation.load() == Limit::channels);
     park(abandoned, canceled);
     released(abandoned); // Removing a queued request consumes no generation.
     noCommand();
@@ -322,6 +323,9 @@ int main() {
     released(first, Admission::denied);
     resume(first, processor);
     check(processor.state() == deniedDSP);
+    // Forging owner outputs cannot make a generic denial retryable.
+    first.audio->limitation.store(Limit::capacity);
+    first.audio->admission.store(Admission::waiting);
     idle();
     first.close();
     check(first.connect());
@@ -330,12 +334,17 @@ int main() {
     muted = true;
     edits = reply(service[1], {1, 5, 0});
     command({3, 5, 0});
-    reply(service[1], {3, 5, 0});
-    until([&] { return first.audio->admission.load() == Admission::fault; });
+    check(first.audio->admission.load() == Admission::fault);
+    check(first.audio->limitation.load() == Limit::calibration);
+    processor.follow(*first.audio, false);
+    check(processor.state() == faultDSP && !first.audio->run.load());
     park(first, processor);
+    check(first.audio->lifetime.load() == Lifetime::releaseRequested);
+    reply(service[1], {3, 5, 0});
     released(first, Admission::fault);
     resume(first, processor);
     check(processor.state() == faultDSP);
+    check(first.audio->limitation.load() == Limit::calibration);
     idle();
     close(edits);
     first.close();

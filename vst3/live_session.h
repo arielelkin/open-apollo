@@ -173,9 +173,9 @@ class LiveSession : private DesktopBridge {
     }
 
 public:
-    LiveSession(int controlFd, int readyFd, unsigned count = 1, int inputFd = -1)
+    LiveSession(int controlFd, int readyFd, unsigned count = 1, int inputFd = -1, bool loadStatus = false)
         : DesktopBridge(readyFd), lanes(oa_valid_virtual_lanes(count) ? count : 0),
-          slots(std::make_unique<LiveSlot[]>(lanes)), broker(controlFd, slots.get(), lanes, inputFd),
+          slots(std::make_unique<LiveSlot[]>(lanes)), broker(controlFd, slots.get(), lanes, inputFd, loadStatus),
           service(controlFd) {}
     bool start(const char* session, const char* keys) {
         // Force construction of the shared filter bank before opening PCM.

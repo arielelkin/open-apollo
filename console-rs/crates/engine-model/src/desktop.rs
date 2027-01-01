@@ -36,6 +36,8 @@ pub struct InputSlot<'a> {
 /// One physical input's confirmed insert and the choices offered by its owner.
 #[derive(Debug, PartialEq)]
 pub struct InputFx<'a> {
+    /// Owner's persistent notice and observed signal path, separate from edit permission.
+    pub alert: Option<(&'a str, &'a str)>,
     pub editor: Option<InputEditor<'a>>,
     pub active: Option<&'a str>,
     /// Only owners with a separate monitor/print selector publish this.
@@ -164,6 +166,8 @@ impl std::ops::DerefMut for InputPositions {
 /// Confirmed positions on the physical insert, in wire order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputEditor<'a> {
+    pub alert: Option<(&'a str, &'a str)>,
+    pub neve_meter: bool,
     pub effect: InputEffect,
     pub bypassed: bool,
     pub generation: u32,
@@ -198,7 +202,9 @@ impl<'a> InputEditor<'a> {
         };
         let needle = number(&editor["needle"]).filter(|n| *n <= 65536);
         let sample = number(&editor["sample"]);
-        Some(Self { effect, generation, slot: None, positions, needle, sample, pending, reason, mode, bypassed: false })
+        let neve_meter = effect.is_neve() && positions.len() > 5 && editor["neve_meter"] == true;
+        Some(Self { effect, generation, slot: None, positions, needle, sample, pending, reason, mode, bypassed: false,
+                    alert: None, neve_meter })
     }
 
     pub fn enabled(&self) -> bool {
@@ -208,7 +214,7 @@ impl<'a> InputEditor<'a> {
     /// Read-only monitoring still has live gain reduction. A pending
     /// control transaction takes priority over meter reads.
     pub fn can_meter(&self) -> bool {
-        self.effect == InputEffect::Legacy1176 && !self.pending && !self.bypassed
+        (self.effect == InputEffect::Legacy1176 || self.neve_meter) && !self.pending && !self.bypassed
     }
 
     fn command(&self, index: usize, edit: Option<(usize, u32)>) -> Option<String> {
@@ -579,6 +585,7 @@ impl Desktop {
             Value::Null => None,
             value => Some(caption(value)?),
         };
+        let alert = caption(&slot["alert"]).zip(caption(&slot["signal"]));
         let parse = |value: &'a Value, key: &str, bypassed| {
             if unknown || state == InputFxState::Pending { return None; }
             let (_, name) = choices.iter().find(|&&(id, _)| id == key)?;
@@ -588,7 +595,7 @@ impl Desktop {
             // separate editor error or a change to the input's source.
             let issue = editor.reason.filter(|s| !adjusting || Some(*s) != slot["reason"].as_str());
             let reason = issue.or(placement_reason).or(if editor.pending { None } else { reason });
-            Some(InputEditor { bypassed, reason, pending: editor.pending || adjusting, ..editor })
+            Some(InputEditor { alert, bypassed, reason, pending: editor.pending || adjusting, ..editor })
         };
         let editor = active.and_then(|key| parse(slot, key, bypassed));
         let slots = match (slot.get("limit"), slot.get("slots")) {
@@ -625,7 +632,7 @@ impl Desktop {
             Some(v) => v.as_bool()?,
             None => false,
         };
-        Some(InputFx { active, mode, bypassed, choices, reason, adjusting, placement_reason, unknown, state, editor,
+        Some(InputFx { alert, active, mode, bypassed, choices, reason, adjusting, placement_reason, unknown, state, editor,
                        slots, saved, incomplete })
     }
 
@@ -779,10 +786,15 @@ mod tests {
     fn extended_banks_accept_only_complete_confirmed_catalog_cells() {
         for (key, count) in [("neve88", 39), ("neve88legacy", 38)] {
             let route = format!("{key}-mon");
-            let mut editor = json!({"generation":9,"positions":CLASSICS[key]["defaults"],"pending":false,"reason":null});
+            let editor = json!({"generation":9,"positions":CLASSICS[key]["defaults"],"pending":false,"reason":null});
             let fx = InputEditor::parse(&editor, &route, "MON").unwrap();
             assert_eq!(fx.positions.len(), count);
             assert!(fx.command(0, None).is_none());
+            let mut editor = editor.clone();
+            editor["neve_meter"] = json!(true);
+            let metered = InputEditor::parse(&editor, &route, "MON").unwrap();
+            assert_eq!(metered.command(0, None).unwrap(), "input-control 0 9 meter");
+            assert!(!InputEditor { bypassed: true, ..metered }.can_meter());
             for k in 0..count {
                 let max = fx.effect.maximum(k);
                 let stride = fx.effect.stride(k);
@@ -805,6 +817,7 @@ mod tests {
             assert!(InputEditor::parse(&editor, &route, "MON").is_none());
             editor["positions"].as_array_mut().unwrap().truncate(5);
             let short = InputEditor::parse(&editor, &route, "MON").unwrap();
+            assert!(!short.can_meter());
             assert!(short.command(0, Some((5, 1))).is_none());
         }
     }

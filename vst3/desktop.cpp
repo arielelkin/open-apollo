@@ -96,7 +96,10 @@ int main(int argc, char** argv) {
         if (input < 3 || input == control || input == ready || !packet(input))
             return 2;
     }
-    oa::LiveSession session(control, ready, lanes, input);
+    // Older services reject an extended LOAD before reading the class.
+    const bool loadStatus = lanes == 4 &&
+        access("/usr/lib/open-apollo/twin-service/desktop-load-status-v2", F_OK) == 0;
+    oa::LiveSession session(control, ready, lanes, input, loadStatus);
     if (!session.start(std::getenv(OA_SESSION), std::getenv("OA_LIVE_KEYS")))
         return 2;
 #else

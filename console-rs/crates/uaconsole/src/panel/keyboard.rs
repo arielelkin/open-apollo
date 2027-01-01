@@ -1,9 +1,9 @@
 //! Keyboard navigation uses the same live hit regions as the pointer.
-use engine_model::PanelControl;
+use engine_model::{PanelControl, PanelSurface};
 use houston::Rect;
 use rack::{Action, Control, ControlId, Draw, DrawList, Hit, HitKind};
 use winit::keyboard::{NamedKey, PhysicalKey};
-use super::inserts;
+use super::{Hint, inserts};
 
 fn rows(hits: &[Hit]) -> &[Hit] {
     // Both overlays start with a backdrop and an inert body. Neither is
@@ -43,6 +43,11 @@ fn target(id: &ControlId) -> Option<Focus> {
 pub struct Keyboard {
     // Persistent focus stores only the control kind.
     focus: Option<Focus>,
+    selected_input: Option<usize>,
+    // Informational regions stay outside the action and Tab lists.
+    pub(super) disabled: Vec<(Rect, Hint)>,
+    pub(super) hint: Option<(std::time::Instant, Hint)>,
+    hardware_focus: Option<String>,
     menu_focus: Option<MenuFocus>,
     modal: Option<ControlId>,
     editor_rows: usize,
@@ -77,6 +82,41 @@ pub(super) fn outline(rect: Rect) -> [Rect; 4] {
 }
 
 impl Keyboard {
+    pub fn click_input(&mut self, index: usize, x: f32, y: f32) -> bool {
+        self.hint = self.disabled.iter().find(|(rect, _)| rect.contains(x, y))
+            .map(|&(_, hint)| (std::time::Instant::now(), hint));
+        self.select_input(index) || self.hint.is_some()
+    }
+
+    pub fn select_input(&mut self, index: usize) -> bool {
+        self.focus = Some(Focus::Control(PanelControl::Gain(index)));
+        self.selected_input.replace(index) != Some(index)
+    }
+
+    pub(super) fn sync_input(&mut self, panel: &PanelSurface, hardware: Option<&str>) -> Option<usize> {
+        self.selected_input = self.selected_input.filter(|&index| panel.inputs.iter().any(|strip| strip.index == index));
+        let Some(hardware) = hardware else { return self.selected_input };
+        // A missing sample or first readback must not take over a clicked input.
+        let previous = self.hardware_focus.as_deref();
+        let changed = previous.is_some_and(|path| path != hardware);
+        if previous != Some(hardware) {
+            self.hardware_focus = Some(hardware.into());
+        }
+        if (changed || self.selected_input.is_none())
+            && let Some(strip) = panel.inputs.iter().find(|strip| strip.base == hardware)
+        {
+            // A hardware change can move the selection while a keyboard target is active.
+            if !self.tabbed && self.held.is_none()
+                && self.selected_input.is_some_and(|index| self.focus == Some(Focus::Control(PanelControl::Gain(index))))
+            {
+                self.select_input(strip.index);
+            } else {
+                self.selected_input = Some(strip.index);
+            }
+        }
+        self.selected_input
+    }
+
     /// The picker takes text immediately, without a second click. None
     /// is Backspace. Never carry a highlighted row across a changed query.
     pub fn filter(&mut self, view: &mut rack::ViewState, text: Option<&str>) -> bool {
@@ -136,6 +176,7 @@ impl Keyboard {
     }
 
     pub fn clear(&mut self) -> bool {
+        self.hint = None;
         self.held = None;
         self.tabbed = false;
         self.menu_focus = None;
@@ -444,6 +485,46 @@ mod tests {
         kb.clear();
         kb.key(hits, Tab, false);
         assert!(kb.press(hits, ArrowUp, physical(ArrowUp), false, true, true).is_empty());
+    }
+
+    #[test]
+    fn clicked_input_survives_polling_and_arrows_use_its_live_gain() {
+        use ua_engine::{Property, Snapshot, Store, Tree, Value};
+        let mut tree = Tree::new();
+        tree.set_value("/devices/0/PanelReadOnly", true.into());
+        let mut report = Property::with_value(Value::Null);
+        report.extra.insert("panel_readback".into(), true.into());
+        for index in 0..2 {
+            tree.set_property(&format!("/devices/0/inputs/{index}/preamps/0/Gain"), report.clone());
+        }
+        let mixer = engine_model::EngineMixer::new(Store::from_snapshot(Snapshot::new(tree, Default::default())));
+        let panel = mixer.panel_surface();
+        let first = Some(panel.inputs[0].base.as_str());
+        let second = Some(panel.inputs[1].base.as_str());
+        let monitor = Some("/devices/0/outputs/21");
+        let mut kb = Keyboard::default();
+        assert_eq!(kb.sync_input(panel, first), Some(0));
+        assert!(kb.select_input(1));
+        for hardware in [first, None, first, monitor] {
+            assert_eq!(kb.sync_input(panel, hardware), Some(1));
+        }
+        let gain = HitKind::Encoder { value: 0.5, steps: 56, span: 300.0 };
+        let hits = [hit("panel-new-gain1", gain.clone()), hit("panel-new-gain2", gain)];
+        assert!(kb.press(&hits[..1], ArrowUp, physical(ArrowUp), false, false, true).is_empty());
+        assert_eq!(kb.sync_input(panel, first), Some(0));
+        let actions = kb.press(&hits, ArrowUp, physical(ArrowUp), false, false, true);
+        assert_eq!(actions.first(), Some(&Action::GestureBegin(hits[0].id.clone())));
+        assert_eq!(kb.sync_input(panel, second), Some(1));
+        assert_eq!(kb.release(physical(ArrowUp)), Some(Action::GestureEnd(hits[0].id.clone())));
+        assert_eq!(kb.key(&hits, ArrowRight, false).first(), Some(&Action::GestureBegin(hits[0].id.clone())));
+
+        let mut kb = Keyboard::default();
+        assert!(kb.select_input(1));
+        assert_eq!(kb.sync_input(panel, first), Some(1));
+        let actions = kb.press(&hits, ArrowDown, physical(ArrowDown), false, false, true);
+        assert_eq!(actions.first(), Some(&Action::GestureBegin(hits[1].id.clone())));
+        assert_eq!(kb.sync_input(&PanelSurface::default(), None), None);
+        assert_eq!(kb.sync_input(panel, first), Some(0));
     }
 
     #[test]

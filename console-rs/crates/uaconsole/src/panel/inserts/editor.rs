@@ -26,6 +26,7 @@ fn face_height(area: Rect) -> f32 {
 pub struct Overlay {
     pub pages: Pages,
     editor: Option<Editor>,
+    session: Option<u64>,
     power: Option<power::Change>,
     last_poll: Option<Instant>,
     pub revision: u64,
@@ -72,7 +73,19 @@ impl Overlay {
         let slot = anchor.and_then(|anchor| {
             if let Some(preview) = self.preview(anchor) { return Some(preview); }
             let (i, g) = identity(anchor)?;
-            if *anchor.strip != mixer.desktop()?.input_menu_id() {
+            let desktop = mixer.desktop()?;
+            // A lost broker invalidates every hit. Keep only the face already
+            // open in this session, using its last confirmed positions.
+            if let Some(session) = self.session
+                && desktop.control_session() == Some(session)
+                && let Some(e) = self.editor.as_ref()
+                && (e.input, e.generation) == (i, g)
+                && let Some(bank) = desktop.input_fx(i)
+                && bank.unknown && matches!(bank.alert, Some(("DSP disconnected", _)))
+            {
+                return Some((i, e.disconnected()));
+            }
+            if *anchor.strip != desktop.input_menu_id() {
                 return None;
             }
             // The strip must still be physically present, even if a stale
@@ -88,6 +101,7 @@ impl Overlay {
         if self.editor.as_ref().is_none_or(|e| (e.input, e.generation, e.effect) != (input, fx.generation, fx.effect)) {
             self.editor = Some(Editor::new(input, fx));
         }
+        self.session = mixer.desktop().and_then(|d| d.control_session());
         let editor = self.editor.as_mut().unwrap();
         editor.options.bind_power(&ui.hits, input, fx);
         let start = ui.list.len();
@@ -219,6 +233,15 @@ impl Editor {
         }
     }
 
+    fn disconnected(&self) -> InputEditor<'static> {
+        InputEditor {
+            effect: self.effect, generation: self.generation, positions: self.positions,
+            mode: "", slot: None, pending: true, reason: Some("DSP disconnected"),
+            alert: Some(("DSP disconnected", "Signal unknown")), bypassed: true,
+            neve_meter: false, needle: None, sample: None,
+        }
+    }
+
     fn button(&self, k: usize) -> bool {
         self.effect.maximum(k) == 1 || (self.effect == InputEffect::Legacy1176 && k == 4)
     }
@@ -273,15 +296,15 @@ impl Editor {
         None
     }
 
-    fn needle(&mut self, fx: InputEditor, now: Instant) -> f32 {
+    fn meter(&mut self, fx: InputEditor, now: Instant) -> Option<u32> {
         let Some(n) = fx.needle else {
             self.sample = None;
-            return f32::NAN;
+            return None;
         };
         if self.sample.is_none_or(|(s, v, _)| (s, v) != (fx.sample, n)) {
             self.sample = Some((fx.sample, n, now));
         }
-        if now.duration_since(self.sample.unwrap().2) < Duration::from_secs(1) { n as f32 / 65536. } else { f32::NAN }
+        (!fx.bypassed && now.duration_since(self.sample.unwrap().2) < Duration::from_secs(1)).then_some(n)
     }
 
     fn display_positions(&mut self, fx: InputEditor, now: Instant) -> InputPositions {
@@ -311,7 +334,7 @@ impl Editor {
 
     fn draw_state(&mut self, ui: &mut Ui, area: Rect, fx: InputEditor, switching: bool) {
         let positions = self.display_positions(fx, Instant::now());
-        let needle = self.needle(fx, Instant::now());
+        let meter = self.meter(fx, Instant::now());
         let extended = fx.effect.is_neve() && positions.len() > 5;
         let generic = matches!(fx.effect, InputEffect::Catalog(_));
         let native = self.original();
@@ -385,7 +408,8 @@ impl Editor {
         let offset = if narrow { header.w * 0.47 } else if fx.slot.is_some() { 142. } else { 74. };
         fit_label(ui, Rect { w: offset, ..header }, &input, 15., TEXT, Align::Left);
         let (mode, tint) =
-            if switching { ("Changing insert…", AMBER) }
+            if fx.reason == Some("DSP disconnected") { ("Last confirmed settings", RED) }
+            else if switching { ("Changing insert…", AMBER) }
             else if fx.bypassed && fx.mode == "REC" && fx.slot.is_some() { ("Bypassed · Strip in REC", AMBER) }
             else if fx.bypassed { ("Bypassed · Record dry", AMBER) }
             else if fx.mode == "REC" { ("UAD REC · Print FX", RED) }
@@ -400,12 +424,14 @@ impl Editor {
             for (i, pos) in positions.iter().copied().enumerate() {
                 params.set(i as u16, pos as f64 / if i == 4 { 4. } else { 32768. });
             }
+            let needle = meter.map_or(f32::NAN, |n| n as f32 / 65536.);
             panel.build_with_needle(ui, face, params, !fx.bypassed, needle);
             power = panel.power_rect(face, !fx.bypassed);
         } else if generic {
             power = catalog::draw(ui, face, &self.target, fx, positions, self.drag.map(|(i, _)| i), artwork.map(|(panel, _)| panel), art_only);
         } else if extended {
-            power = neve::strip(ui, face, &self.target, fx, positions, self.drag.map(|(i, _)| i), strip, art_only);
+            let packet = if fx.neve_meter { meter.unwrap_or(0) } else { 0 };
+            power = neve::strip(ui, face, &self.target, fx, packet, positions, self.drag.map(|(i, _)| i), strip, art_only);
         } else {
             neve::draw(ui, face, &self.target, fx, positions[..].try_into().unwrap(), self.drag.map(|(i, _)| i), neve);
             power = neve.and_then(|p| p.power_rect(face));
@@ -472,6 +498,8 @@ mod tests {
         slot: None,
         positions: InputPositions::new([16384, 20480, 16384, 21823, 0]),
         sample: Some(31),
+        alert: None,
+        neve_meter: false,
         needle: Some(49152),
         pending: false,
         reason: None,
@@ -1208,6 +1236,24 @@ mod tests {
     }
 
     #[test]
+    fn neve_fallback_uses_only_available_detector_frames() {
+        let assets = assets();
+        for effect in [InputEffect::Neve88Legacy, InputEffect::Neve88] {
+            let fx = InputEditor { neve_meter: true, needle: Some(721), ..extended(effect) };
+            let mut editor = Editor::new(0, fx);
+            editor.strip = None;
+            let mut ui = Ui::new(&assets);
+            editor.draw(&mut ui, AREA, fx);
+            let labels = super::super::tests::labels(&ui);
+            assert!(labels.contains(&"Comp") && labels.contains(&"Gate"));
+            let mut stale = Ui::new(&assets);
+            editor.draw(&mut stale, AREA, InputEditor { needle: None, ..fx });
+            assert!(super::super::tests::labels(&stale).contains(&"Meters unavailable"));
+            assert_eq!(ui.hits.len(), stale.hits.len());
+        }
+    }
+
+    #[test]
     fn both_extended_strips_offer_every_confirmed_control_and_reset_to_exact_defaults() {
         let assets = assets();
         for effect in [InputEffect::Neve88Legacy, InputEffect::Neve88] {
@@ -1532,6 +1578,7 @@ mod tests {
         let mut view = ViewState::default();
         let model = rack::PreviewMixer::default();
         let fx = InputFx {
+            alert: None,
             choices: vec![("1176-mon", "1176LN Legacy · MON")],
             active: Some("1176-mon"),
             bypassed: false,
@@ -1838,13 +1885,33 @@ mod tests {
     }
 
     #[test]
-    fn meter_uses_calibrated_travel_and_expires_without_a_fresh_sample() {
+    fn status_preserves_controls_on_capacity_and_disconnects_read_only() {
+        let assets = assets();
+        let mut editor = Editor::new(1, FX);
+        let mut ui = Ui::new(&assets);
+        let refused = InputEditor { alert: Some(("DSP capacity exceeded", "Prior FX · Direct FX · Record dry")), ..FX };
+        editor.draw(&mut ui, AREA, refused);
+        let labels = super::super::tests::labels(&ui);
+        assert!(labels.contains(&"DSP capacity exceeded") && labels.contains(&"Options ▾"));
+        assert!(editor.enabled);
+        let mut lost = Ui::new(&assets);
+        let stale = editor.disconnected();
+        editor.draw(&mut lost, AREA, stale);
+        let labels = super::super::tests::labels(&lost);
+        assert!(labels.contains(&"DSP disconnected") && labels.contains(&"Signal unknown"));
+        assert!(!labels.contains(&"UAD MON · Record dry"));
+        assert!(!editor.enabled && !editor.can_meter && editor.positions == FX.positions);
+        assert!(lost.hits.iter().all(|h| matches!(h.id.control, Control::Desktop(_))));
+    }
+
+    #[test]
+    fn meter_preserves_packed_frames_and_expires_without_a_fresh_sample() {
         let now = Instant::now();
         let mut editor = Editor::new(1, FX);
-        assert_eq!(editor.needle(FX, now), 0.75);
+        assert_eq!(editor.meter(FX, now), Some(49152));
         let later = now + Duration::from_secs(1);
-        assert!(editor.needle(FX, later).is_nan());
-        assert_eq!(editor.needle(InputEditor { sample: Some(32), ..FX }, later), 0.75);
-        assert!(editor.needle(InputEditor { needle: None, ..FX }, later).is_nan());
+        assert!(editor.meter(FX, later).is_none());
+        assert_eq!(editor.meter(InputEditor { sample: Some(32), ..FX }, later), Some(49152));
+        assert!(editor.meter(InputEditor { needle: None, ..FX }, later).is_none());
     }
 }

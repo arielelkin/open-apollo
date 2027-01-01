@@ -63,6 +63,8 @@ impl Change {
                 slot: fx.slot,
                 needle: fx.needle,
                 sample: fx.sample,
+                alert: None,
+                neve_meter: fx.neve_meter,
             },
         })
     }
@@ -169,6 +171,7 @@ mod tests {
         let fresh = InputEditor { generation: 18, pending: false, bypassed: true, ..preview };
         let slot = InputSlot { active: "1176-mon", bypassed: true, editor: Some(fresh) };
         let mut bank = InputFx {
+            alert: None,
             slots: Some(vec![slot, slot]),
             active: Some("1176-mon"),
             mode: Some("mon"),

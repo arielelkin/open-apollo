@@ -107,15 +107,16 @@ impl Driver {
         let mut overlays = crate::panel::overlays(&assets, &*model);
         let mixer = ViewState { window: Some((1920.0, 1050.0)), menu_bar: true, ..ViewState::default() };
         let mut panel_meters = Default::default();
+        let mut panel_keyboard = Default::default();
         let frame = build_frame(&assets, &*model, &mixer, &mut overlays,
-                                Rect::new(0.0, 0.0, 1.0, 1.0), None, &mut panel_meters);
+                                Rect::new(0.0, 0.0, 1.0, 1.0), None, &mut panel_meters, &mut panel_keyboard);
         let mut d = Self {
             assets,
             model,
             mixer,
             overlays,
             interaction: Interaction::default(),
-            panel_keyboard: Default::default(),
+            panel_keyboard,
             panel_meters,
             frame,
             cursor: (0.0, 0.0),
@@ -135,7 +136,8 @@ impl Driver {
         self.overlays.sync(&mut *self.model);
         self.overlays.input_editor.sync_power(&*self.model, &mut self.mixer.input_menu);
         self.frame = build_frame(&self.assets, &*self.model, &self.mixer, &mut self.overlays,
-                                 Rect::new(0.0, 0.0, w, h), None, &mut self.panel_meters);
+                                 Rect::new(0.0, 0.0, w, h), None,
+                                 &mut self.panel_meters, &mut self.panel_keyboard);
         if let Some(panel) = crate::panel::observer(&*self.model) {
             self.panel_keyboard.sync_menu(&mut self.mixer, &self.frame.hits);
             if !panel.panel_live() { self.panel_keyboard.clear(); }
@@ -231,6 +233,8 @@ impl Driver {
         if self.route(PointerEvent::Down { x, y, double }) {
             return;
         }
+        let selected = self.mixer.input_menu.is_none()
+            && crate::panel::input_at(&*self.model, x, y).is_some_and(|index| self.panel_keyboard.click_input(index, x, y));
         let armed = self.mixer.drag_press(&self.frame.hits, x, y, &*self.model);
         self.interaction.controls_mode = rack::ControlsMode::of(&*self.model);
         self.interaction.set_default = self.mixer.modifier == Some(rack::surfaces::Modifier::SetDefault);
@@ -239,6 +243,7 @@ impl Driver {
         if armed {
             if let [Action::Tap(_)] = actions.as_slice() {
                 self.deferred_tap = self.frame.hits.iter().rev().find(|h| h.rect.contains(x, y)).cloned();
+                if selected { self.rebuild(); }
                 return;
             }
         }

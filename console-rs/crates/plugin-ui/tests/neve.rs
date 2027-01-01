@@ -148,6 +148,42 @@ fn installed_neve_full_strip_console_and_host_agree_on_every_control() {
         };
         let bypassed = host.render_power(&values, -1, false);
         assert!(changed(power, &bypassed));
+        let meters = if legacy {
+            vec![(106., 444., 27), (40., 444., 27 << 5)]
+        } else {
+            vec![(318., 26., 27), (348., 26., 27 << 5), (408., 26., 27 << 10), (76., 43., 1 << 15)]
+        };
+        for &(x, y, bits) in &meters {
+            let image = host.render_meter(&values, -1, true, bits + 1);
+            let mut view = Ui::new(&assets);
+            assert_eq!(console.build_meter(&mut view, face, &ordinals, true, bits + 1).unwrap(), hits);
+            for &(mx, my, other) in &meters {
+                let (w, h) = if my == 43. {
+                    (46., 21.)
+                } else if legacy {
+                    (25., 70.)
+                } else {
+                    (17., 57.)
+                };
+                let rect = Rect::new(mx, my, w, h);
+                assert_eq!(changed(rect, &image), bits == other, "{key} meter at {x},{y}");
+                let index = view.list.items.iter().find_map(|d| match d {
+                    rack::Draw::Image { dst, frame: Some(f), .. } if dst.x == mx && dst.y == my => Some(f.index),
+                    _ => None,
+                });
+                assert_eq!(
+                    index,
+                    Some(if bits != other {
+                        0
+                    } else if my == 43. {
+                        1
+                    } else {
+                        27
+                    })
+                );
+            }
+            assert!(bypassed.rgba == host.render_meter(&values, -1, false, bits + 1).rgba);
+        }
         for i in 0..count {
             let rect = hits.iter().find(|(_, k)| *k == i).unwrap().0;
             let (x, y) = rect.center();

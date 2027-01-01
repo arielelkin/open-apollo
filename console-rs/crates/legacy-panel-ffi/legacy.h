@@ -32,6 +32,9 @@ void oa_classic_destroy(void* panel);
 // Render normalized catalog controls at 2x into width * height * 16 packed RGBA8 bytes.
 int oa_classic_render_values(void* panel, uint8_t* rgba, size_t capacity,
                              const float* values, size_t count, int active, int bypassed);
+// Same buffers. Pass the current title's confirmed meter packet, or zero to clear.
+int oa_classic_render_meter(void* panel, uint8_t* rgba, size_t capacity,
+                            const float* values, size_t count, int active, int bypassed, uint32_t meter);
 // Slider travel in logical points, or zero for an ordinary dial.
 float oa_classic_horizontal_span(void* panel, float x, float y);
 // Use the same value bank as render_values. Coordinates are logical points.

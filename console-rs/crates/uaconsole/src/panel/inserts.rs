@@ -59,6 +59,25 @@ pub(super) fn explicit_choice(hit: &Hit) -> bool {
     matches!(command, "off" | "recall-rec") || command.starts_with("insert-") || command.starts_with("move-")
 }
 
+// A refusal describes this input, never a new active slot. Keep it
+// visible on the add row (or the occupied face when there is no space).
+fn notice(ui: &mut Ui, rect: Rect, fx: &InputFx) -> bool {
+    let Some((message, signal)) = fx.alert else { return false };
+    let tint = if message == "DSP disconnected" { RED } else { AMBER };
+    // A capacity notice can outlive a failed monitored replacement. During
+    // the refusal show what to check, keeping the actual route on line two.
+    let title = match message {
+        "DSP disconnected" => message,
+        _ if fx.state == InputFxState::Declined => fx.reason.unwrap_or(message),
+        "Plug-in deactivated" => fx.reason.or(fx.placement_reason).unwrap_or(message),
+        _ => message,
+    };
+    let half = Rect { h: rect.h / 2., ..rect };
+    fit_label(ui, half, title, 12., tint, Align::Center);
+    fit_label(ui, Rect { y: half.max_y(), ..half }, signal, 11., TEXT, Align::Center);
+    true
+}
+
 // Presses carry the current desktop ID. Only the picker and editor use
 // a stable anchor so unrelated meter updates don't close an open panel.
 pub(super) fn slot(ui: &mut Ui, r: Rect, revision: &str, anchor: &str, input: usize, fx: &InputFx) {
@@ -77,8 +96,10 @@ pub(super) fn slot(ui: &mut Ui, r: Rect, revision: &str, anchor: &str, input: us
     let live = confirmed && active.is_some() && !fx.bypassed;
     let tint = if live { GREEN } else { DIM };
     let top = Rect { y: r.y - 29., h: 23., ..r };
-    let caption = if fx.bypassed && confirmed { "Bypassed" } else { "Audio FX" };
-    label(ui, Rect { w: 70., ..top }, caption, 12., if fx.bypassed { AMBER } else { DIM }, Align::Left);
+    let caption = if fx.alert.is_some() && confirmed {
+        active.map_or("Audio FX", |(_, title)| title)
+    } else if fx.bypassed && confirmed { "Bypassed" } else { "Audio FX" };
+    fit_label(ui, Rect { w: 70., ..top }, caption, 12., if fx.bypassed { AMBER } else { DIM }, Align::Left);
     ui.fill(r, if live { GREEN } else { LINE });
     ui.fill(r.inset(1., 1., 1., 1.), BASE);
     let arrow = r.inset(r.w - 24., 0., 0., 0.);
@@ -86,7 +107,9 @@ pub(super) fn slot(ui: &mut Ui, r: Rect, revision: &str, anchor: &str, input: us
         let title = if fx.unknown { "Insert state unknown" }
             else if fx.state == InputFxState::Pending { "Changing insert…" }
             else { fx.reason.unwrap_or("Change declined") };
-        label(ui, r.inset(6., 0., 6., 0.), title, 13., AMBER, Align::Center);
+        if !notice(ui, r, fx) {
+            label(ui, r.inset(6., 0., 6., 0.), title, 13., AMBER, Align::Center);
+        }
     } else if let Some((_, name)) = active {
         let power = Rect { w: 24., ..r };
         let face = r.inset(24., 0., 47., 0.);
@@ -94,7 +117,9 @@ pub(super) fn slot(ui: &mut Ui, r: Rect, revision: &str, anchor: &str, input: us
         let bypass = if fx.bypassed { "resume" } else { "bypass" };
         power_icon(ui, power, if fx.available(bypass) { tint } else { LINE });
         button(ui, power, bypass);
-        label(ui, face, name, 12.5, tint, Align::Left);
+        if !notice(ui, face, fx) {
+            label(ui, face, name, 12.5, tint, Align::Left);
+        }
         if let Some(edit) = fx.editor {
             ui.hit(face, action(anchor, &format!("input-edit {input} {}", edit.generation)), HitKind::Tap);
         } else {
@@ -106,7 +131,10 @@ pub(super) fn slot(ui: &mut Ui, r: Rect, revision: &str, anchor: &str, input: us
         label(ui, arrow, "×", 17., if fx.available("off") { TEXT } else { LINE }, Align::Center);
         button(ui, arrow, "off");
     } else {
-        label(ui, r.inset(8., 0., 26., 0.), "+  Add plug-in", 13., if fx.reason.is_some() { DIM } else { TEXT }, Align::Left);
+        let face = r.inset(4., 0., 24., 0.);
+        if !notice(ui, face, fx) {
+            label(ui, face, "+  Add plug-in", 13., if fx.reason.is_some() { DIM } else { TEXT }, Align::Left);
+        }
         label(ui, arrow, "▾", 16., DIM, Align::Center);
         ui.hit(r, pick, HitKind::Tap);
     }
@@ -136,9 +164,16 @@ fn chain(ui: &mut Ui, r: Rect, revision: &str, anchor: &str, input: usize, fx: &
         mode_buttons(ui, top, revision, input, fx, live);
     }
     if !confirmed || fx.state == InputFxState::Declined {
-        label(ui, r, fx.reason.unwrap_or("Change declined"), 13., AMBER, Align::Center);
+        if !notice(ui, r, fx) {
+            label(ui, r, fx.reason.unwrap_or("Change declined"), 13., AMBER, Align::Center);
+        }
         return;
     }
+    // A full chain has no add row for the message. Keep all four titles.
+    let r = if slots.len() == 4 && fx.alert.is_some() {
+        notice(ui, Rect { y: r.y + 3. * (r.h + 3.), ..r }, fx);
+        Rect { h: (3. * r.h - 3.) / 4., ..r }
+    } else { r };
     for pos in 0..(slots.len() + 1).min(4) {
         let row = Rect { y: r.y + pos as f32 * (r.h + 3.), ..r };
         let pick = action(anchor, &format!("input-menu {input} {pos}"));
@@ -146,7 +181,11 @@ fn chain(ui: &mut Ui, r: Rect, revision: &str, anchor: &str, input: usize, fx: &
             ui.fill(row, BASE);
             let caption = fx.reason.or(fx.placement_reason).unwrap_or("+  Add plug-in");
             let enabled = fx.titles().any(|(key, _)| fx.available(&format!("{pos} {key}")));
-            label(ui, row.inset(8., 0., 4., 0.), caption, 13., if enabled { TEXT } else { DIM }, Align::Left);
+            if notice(ui, row.inset(2., 0., 18., 0.), fx) {
+                if enabled { label(ui, row.inset(row.w - 18., 0., 0., 0.), "+", 15., TEXT, Align::Center); }
+            } else {
+                label(ui, row.inset(8., 0., 4., 0.), caption, 13., if enabled { TEXT } else { DIM }, Align::Left);
+            }
             if enabled {
                 ui.hit(row, pick, HitKind::Tap);
             }
@@ -431,6 +470,7 @@ mod tests {
 
     fn insert() -> InputFx<'static> {
         InputFx {
+            alert: None,
             choices: vec![
                 ("1176-rec", "1176LN Legacy · REC"), ("1176-mon", "1176LN Legacy · MON"),
                 ("neve88-rec", "Neve 88RS · REC"), ("neve88-mon", "Neve 88RS · MON"),
@@ -814,6 +854,32 @@ mod tests {
                 fx.adjusting = false;
                 assert_eq!(idle, paint(&fx).0);
             }
+        }
+    }
+
+    #[test]
+    fn interrupted_monitored_replacement_keeps_the_warning_and_actual_route() {
+        let assets = assets();
+        for slots in [None, Some(vec![])] {
+            let mut fx = InputFx {
+                slots, mode: Some("rec"), state: InputFxState::Declined,
+                reason: Some("Recording dry · check input mute"),
+                alert: Some(("DSP capacity exceeded", "Direct silent · Record dry")), ..insert()
+            };
+            let mut ui = Ui::new(&assets);
+            slot(&mut ui, SLOT, REV, ANCHOR, 1, &fx);
+            assert!(labels(&ui).contains(&"Recording dry · check input mute"));
+            assert!(labels(&ui).contains(&"Direct silent · Record dry"));
+            fx.state = InputFxState::Idle;
+            fx.reason = None;
+            let mut ui = Ui::new(&assets);
+            slot(&mut ui, SLOT, REV, ANCHOR, 1, &fx);
+            assert!(labels(&ui).contains(&"DSP capacity exceeded"));
+            fx.alert = Some(("Plug-in deactivated", "Direct silent · Record dry"));
+            fx.placement_reason = Some("Unlink inputs first");
+            let mut ui = Ui::new(&assets);
+            slot(&mut ui, SLOT, REV, ANCHOR, 1, &fx);
+            assert!(labels(&ui).contains(&"Unlink inputs first"));
         }
     }
 

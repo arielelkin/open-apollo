@@ -98,6 +98,19 @@ impl Editor {
         ui.fill(button, if open { LINE } else { BASE });
         fit_label(ui, button, if open { "Options ▴" } else { "Options ▾" }, 13., TEXT, Align::Center);
         ui.hit(button, action(&self.target, "options"), HitKind::Tap);
+        let notice = fx.alert.or_else(|| fx.bypassed.then_some(("Plug-in deactivated", "")));
+        if let Some((message, signal)) = notice {
+            let rect = footer.inset(97., 0., 5., footer.h - FOOTER);
+            let tint = if message == "DSP disconnected" { RED } else { AMBER };
+            if signal.is_empty() || rect.w < 355. {
+                let half = Rect { h: FOOTER / 2., ..rect };
+                fit_label(ui, if signal.is_empty() { rect } else { half }, message, 13., tint, Align::Left);
+                fit_label(ui, Rect { y: half.max_y(), ..half }, signal, 11., TEXT, Align::Left);
+            } else {
+                fit_label(ui, Rect { w: 168., ..rect }, message, 13., tint, Align::Left);
+                fit_label(ui, rect.inset(174., 0., 0., 0.), signal, 12., TEXT, Align::Left);
+            }
+        }
         if !open {
             return;
         }

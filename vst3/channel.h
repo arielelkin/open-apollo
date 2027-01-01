@@ -62,6 +62,9 @@ static_assert(std::atomic<Admission>::is_always_lock_free);
 // reattach only after the broker has returned them in the released state.
 enum class Lifetime : uint32_t { fixed, attached, releaseRequested, released };
 static_assert(std::atomic<Lifetime>::is_always_lock_free);
+// Optional owner diagnosis in the zero padding of earlier mappings.
+enum class Limit : uint32_t { none, channels, capacity, calibration };
+static_assert(std::atomic<Limit>::is_always_lock_free);
 struct Channel {
     // Each processing restart begins a new run. Hosts can keep processing
     // when transport stops. Neither side rewinds the other side's queue.
@@ -77,6 +80,7 @@ struct Channel {
     std::atomic<uint32_t> demand{0};
     std::atomic<uint32_t> missedRevision{0};
     std::atomic<Lifetime> lifetime{Lifetime::fixed};
+    std::atomic<Limit> limitation{Limit::none};
     Queue send;
     Queue reply;
 };

@@ -47,6 +47,7 @@ pub fn build_frame(
     area: Rect,
     hud: Option<Hud>,
     panel_meters: &mut crate::panel::Meters,
+    panel_keyboard: &mut crate::panel::Keyboard,
 ) -> Frame {
     let mut ui = Ui::new(assets);
     let mut panel_base = crate::panel::PanelBase::default();
@@ -55,7 +56,7 @@ pub fn build_frame(
         // read the text in order, one channel including its meter at a time.
         let mut meters = panel_meters.separate_layer.then(|| Ui::new(assets));
         let panel = observer.panel_surface();
-        crate::panel::draw(&mut ui, meters.as_mut(), observer, panel, panel_meters);
+        crate::panel::draw(&mut ui, meters.as_mut(), observer, panel, panel_meters, panel_keyboard);
         panel_base = crate::panel::PanelBase::finish(&mut ui, meters);
         // Paint above the live meters without invalidating the cached controls.
         overlays.input_editor.build(&mut ui, observer, view.input_menu.as_ref(), area);
