@@ -157,6 +157,10 @@ On an orderly stop, `fx --json watch` ends with `{"result":"closed"}`. This mean
 
 The JSON field `active` identifies the retained title and mode even when `bypassed` is true. While the slot state is `pending`, wait for the final result. Edits are unavailable on a bypassed effect.
 
+Read `signal` as the route for the **whole input**. For example, bypassing one of two inserts can still leave the second processing the monitored and recorded signal in REC. In that case the bypassed editor shows “Plug-in deactivated” and the strip has no `alert`. “Direct silent” applies only to the direct monitor send.
+
+If activating an insert fails for lack of DSP capacity, Console keeps the unchanged bypassed editor open with its settings and the refusal. Free resources and activate it again when ready. The owner never retries a refused edit automatically. If a previous restore also left `incomplete` set, check the confirmed values before recording, even when the more recent refusal takes priority in `alert`.
+
 ## Confirmed positions
 
 The following values are integer control positions. For `set`, the slot must expose an `editor` with no blocking reason.

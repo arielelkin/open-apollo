@@ -7,6 +7,8 @@ pub(super) struct Change {
     session: u64,
     chain: Vec<(String, bool)>,
     incomplete: bool,
+    // Keep a refused toggle read-only until the owner reopens the strip.
+    declined: bool,
     started: Instant,
     preview: InputEditor<'static>,
 }
@@ -50,6 +52,7 @@ impl Change {
         Some(Self {
             session: desktop.control_session()?,
             incomplete: bank.incomplete,
+            declined: false,
             chain: bank.slots.iter().flatten().map(|s| (s.active.to_owned(), s.bypassed)).collect(),
             started: Instant::now(),
             preview: InputEditor {
@@ -71,7 +74,7 @@ impl Change {
 
     fn resolve<'a>(&self, bank: &InputFx<'a>, session: u64) -> Option<Receipt<'a>> {
         let old = self.preview;
-        if session != self.session || bank.unknown || self.started.elapsed() > Duration::from_secs(5) {
+        if session != self.session || bank.unknown || (!self.declined && self.started.elapsed() > Duration::from_secs(5)) {
             return None;
         }
         let (key, editor) = match (old.slot, &bank.slots) {
@@ -84,7 +87,7 @@ impl Change {
             return None;
         }
         if bank.state == InputFxState::Pending {
-            return Some(Receipt::Pending);
+            return (!self.declined).then_some(Receipt::Pending);
         }
         // Releasing DSP can temporarily bypass the entire chain. Once
         // settled, only the targeted slot may change. In particular a move
@@ -102,9 +105,15 @@ impl Change {
         }
         let confirmed = editor?;
         if confirmed.bypassed == old.bypassed {
-            return (confirmed.generation == old.generation && bank.state == InputFxState::Idle)
-                .then_some(Receipt::Pending);
+            if confirmed.generation != old.generation || confirmed.positions != old.positions {
+                return None;
+            }
+            if self.declined || bank.state == InputFxState::Declined {
+                return Some(Receipt::Confirmed(confirmed));
+            }
+            return Some(Receipt::Pending);
         }
+        if self.declined { return None; }
         // After a partial restore the owner rebuilds from the intended
         // settings, which may differ from the last live knob positions.
         let restored = self.incomplete
@@ -120,7 +129,7 @@ impl Overlay {
     // Update the anchor before building the frame, so the normal presence
     // and authority checks still run against the newly published strip.
     pub fn sync_power(&mut self, model: &dyn MixerModel, anchor: &mut Option<ControlId>) {
-        let Some(change) = self.power.take() else { return };
+        let Some(mut change) = self.power.take() else { return };
         let Some(e) = self.editor.as_ref() else { return };
         if anchor.as_ref().and_then(identity) != Some((e.input, e.generation)) {
             return;
@@ -134,6 +143,14 @@ impl Overlay {
             Some(Receipt::Confirmed(next)) => {
                 *anchor =
                     Some(action(&desktop.input_menu_id(), &format!("input-edit {} {}", e.input, next.generation)));
+                if bank.state == InputFxState::Declined {
+                    // A refusal removes the strip's hit targets while the
+                    // confirmed instance and positions remain unchanged.
+                    change.declined = true;
+                    self.power = Some(change);
+                    return;
+                }
+                if change.declined { return; }
                 let mut fresh = Editor::new(e.input, next);
                 fresh.options.supplemental = e.options.supplemental;
                 if e.options.custom {
@@ -147,9 +164,16 @@ impl Overlay {
         }
     }
 
-    pub(super) fn preview(&self, anchor: &ControlId) -> Option<(usize, InputEditor<'static>)> {
+    pub(super) fn preview<'a>(&self, anchor: &ControlId, mixer: &'a EngineMixer) -> Option<(usize, InputEditor<'a>)> {
         let e = self.editor.as_ref()?;
-        (identity(anchor)? == (e.input, e.generation)).then_some((e.input, self.power.as_ref()?.preview))
+        let change = self.power.as_ref()?;
+        if identity(anchor)? != (e.input, e.generation) { return None; }
+        let fx = if change.declined { current(mixer, e.input, e.generation)? } else { change.preview };
+        Some((e.input, fx))
+    }
+
+    pub(super) fn switching(&self) -> bool {
+        self.power.as_ref().is_some_and(|change| !change.declined)
     }
 }
 
@@ -159,11 +183,51 @@ mod tests {
     use engine_model::InputSlot;
 
     #[test]
+    fn refused_enable_preserves_only_the_same_confirmed_bypassed_editor() {
+        let alert = Some(("DSP capacity exceeded", "Direct dry · Record dry"));
+        for pos in [None, Some(0)] {
+            let before = InputEditor { slot: pos, bypassed: true, reason: Some("Bypassed"),
+                needle: None, ..super::super::tests::FX };
+            let mut change = Change {
+                session: 8,
+                incomplete: false,
+                declined: false,
+                started: Instant::now(),
+                preview: InputEditor { pending: true, ..before },
+                chain: pos.map(|_| vec![("1176-mon".into(), true)]).unwrap_or_default(),
+            };
+            let report = InputEditor { alert, ..before };
+            let mut bank = InputFx {
+                alert,
+                slots: pos.map(|_| vec![InputSlot { active: "1176-mon", bypassed: true, editor: Some(report) }]),
+                active: Some("1176-mon"), mode: Some("mon"), bypassed: true,
+                editor: Some(report), state: InputFxState::Declined, reason: Some("Insufficient DSP capacity"),
+                placement_reason: None, adjusting: false, saved: None, incomplete: false, unknown: false, choices: vec![],
+            };
+            assert!(matches!(change.resolve(&bank, 8), Some(Receipt::Confirmed(x)) if x == report));
+            assert!(!bank.allows(&key(report)));
+            change.declined = true;
+            bank.state = InputFxState::Idle;
+            bank.reason = None;
+            assert!(matches!(change.resolve(&bank, 8), Some(Receipt::Confirmed(x)) if x == report));
+            assert!(bank.allows(&key(report)));
+            assert!(change.resolve(&bank, 9).is_none());
+            let stale = match bank.slots.as_mut() {
+                Some(slots) => slots[0].editor.as_mut().unwrap(),
+                None => bank.editor.as_mut().unwrap(),
+            };
+            stale.generation += 1;
+            assert!(change.resolve(&bank, 8).is_none());
+        }
+    }
+
+    #[test]
     fn only_a_matching_power_receipt_can_reopen_a_rebuilt_slot() {
         let preview = InputEditor { slot: Some(1), pending: true, ..super::super::tests::FX };
         let mut change = Change {
             session: 8,
             incomplete: false,
+            declined: false,
             started: Instant::now(),
             preview,
             chain: vec![("1176-mon".into(), true), ("1176-mon".into(), false)],

@@ -1155,6 +1155,54 @@ class TestFx(unittest.TestCase):
         self.assertIsNone(slots[0]["editor"]["needle"])
         self.assertEqual(slots[1]["editor"]["needle"], 448)
 
+    def test_bypassed_slot_shares_live_rec_route_without_a_strip_alert(self):
+        self.panel()
+        self.fx.request("input-fx 0 1176-rec")
+        self.confirm(4, 13)
+        packed = twin.profile.pack_input(0, [13, 13])
+        self.fx.request("input-fx 0 1 1176-rec")
+        self.confirm(8, packed)
+        self.confirm(5, 13)
+        self.confirm(4, packed)
+        self.fx.request("input-fx 0 0 bypass")
+        self.confirm(8, 13)
+        self.confirm(5, packed)
+        self.confirm(4, 13)
+        for route, direct in (("off", "silent"), ("input1", "FX"), ("changing", "changing")):
+            self.panel(direct_monitor=route)
+            state = self.endpoint.snapshot(True)
+            strip = state["inputs"][0]
+            self.assertEqual([s["bypassed"] for s in strip["slots"]], [True, False])
+            self.assertNotIn("alert", strip)
+            self.assertEqual(strip["signal"], f"Direct {direct} · REC prints FX")
+            with patch("builtins.print") as out:
+                oa_fx.display(Mock(json=False, operation="status"), dict(result="status", **state))
+            out.assert_any_call(f"Input 1  Direct {direct} · REC prints FX")
+
+    def test_refused_resume_keeps_settings_and_capacity_across_local_mode_change(self):
+        self.compressor()
+        self.fx.request("input-fx 0 bypass")
+        self.confirm(5, 14)
+        self.fx.request("input-fx 0 resume")
+        self.confirm(4, 14, 3)
+        self.fx.declined[0] = (0, None)
+        self.assertEqual(self.fx.request("input-fx 0 mode-rec"), "updated")
+        strip = self.fx.slot(0, True)
+        self.assertTrue(strip["bypassed"])
+        self.assertEqual(strip["alert"], "DSP capacity exceeded")
+        self.assertEqual(strip["signal"], "Direct silent · Record dry")
+        self.assertEqual(strip["editor"]["positions"][:2], [17408, 16384])
+        with self.assertRaises(BlockingIOError):
+            self.peer.recv(16)
+        self.fx.request("input-fx 0 resume")
+        self.confirm(4, 13)
+        self.confirm(6, 13 << 20 | 1 << 16 | 16384)
+        self.confirm(6, 13 << 20 | 17408)
+        strip = self.fx.slot(0, True)
+        self.assertNotIn("alert", strip)
+        self.assertFalse(strip["bypassed"])
+        self.assertEqual(strip["editor"]["positions"][:2], [17408, 16384])
+
     def test_capacity_notice_tracks_direct_and_record_routes_until_confirmed_change(self):
         self.panel()
         self.fx.request("input-fx 0 1176-rec")
@@ -1339,12 +1387,19 @@ class TestFx(unittest.TestCase):
         self.confirm(6, 14 << 20 | 2 << 16 | 1024)
         after = json.loads(unrelated.recv(8192))
         self.assertTrue(after["inputs"][0]["incomplete"])
+        self.assertEqual(after["inputs"][0]["alert"], "Settings incomplete")
+        self.assertEqual(after["inputs"][0]["signal"], "Direct silent · Record dry")
+        with patch("builtins.print") as out:
+            oa_fx.display(Mock(json=False, operation="status"), after)
+        out.assert_any_call("Input 1  Settings incomplete · Direct silent · Record dry")
+        out.assert_any_call("Use fx restore 1 to finish.")
         self.assertEqual(json.loads(self.request("save 1 strip").recv(8192))["result"], "declined")
         resume = self.request("restore 1 strip")
         self.confirm(6, 14 << 20 | 17408)
         reply = json.loads(resume.recv(8192))
         self.assertEqual(reply["result"], "confirmed")
         self.assertNotIn("incomplete", reply["inputs"][0])
+        self.assertNotIn("alert", reply["inputs"][0])
         self.assertEqual(reply["inputs"][0]["editor"]["positions"]["input"], 17408)
         self.assertEqual(reply["inputs"][0]["editor"]["positions"]["attack"], 1024)
         self.assertIsNone(self.fx.pending)
@@ -1376,6 +1431,7 @@ class TestFx(unittest.TestCase):
             reply = json.loads(self.request(f"set 1 1176-mon input {level}").recv(8192))
             self.assertEqual(reply["result"], expected)
             self.assertNotIn("incomplete", reply["inputs"][0])
+            self.assertNotIn("alert", reply["inputs"][0])
             self.assertIsNone(self.fx.pending)
 
     def test_restore_survives_meter_read(self):
@@ -1474,6 +1530,33 @@ class TestFx(unittest.TestCase):
         self.assertFalse(slot["bypassed"])
         self.assertEqual(slot["editor"]["positions"]["input"], 16384)
         self.assertEqual(slot["editor"]["positions"]["output"], 20480)
+        self.fx.declined[0] = (0, None)
+        self.panel(direct_monitor="input1")
+        strip = self.fx.slot(0, True)
+        self.assertEqual(strip["alert"], "Settings incomplete")
+        self.assertEqual(strip["signal"], "Direct FX · REC prints FX")
+        # A later capacity check must report its refusal without losing
+        # the unfinished first restore or changing the live chain.
+        self.panel(direct_monitor="off")
+        writer = self.request("load 1.2 1176-rec")
+        self.confirm(8, twin.profile.pack_input(0, [13, 13]), 3)
+        self.assertEqual(json.loads(writer.recv(8192))["result"], "declined")
+        self.fx.declined[0] = (0, None)
+        strip = self.fx.slot(0, True)
+        self.assertTrue(strip["incomplete"])
+        self.assertEqual(strip["alert"], "DSP capacity exceeded")
+        self.assertEqual(strip["signal"], "Prior FX · Direct silent · REC prints FX")
+        self.assertEqual(len(strip["slots"]), 1)
+        # A restore edits the already-live settings. A refused parameter
+        # here is not a second capacity failure.
+        writer = self.request("restore 1 strip")
+        self.confirm(6, 13 << 20 | 1 << 16 | 16384, 1)
+        reply = json.loads(writer.recv(8192))
+        self.assertEqual(reply["result"], "partial")
+        strip = reply["inputs"][0]
+        self.assertTrue(strip["incomplete"])
+        self.assertEqual(strip["alert"], "Settings incomplete")
+        self.assertEqual(strip["signal"], "Direct silent · REC prints FX")
         with self.assertRaises(BlockingIOError):
             self.peer.recv(16)
 

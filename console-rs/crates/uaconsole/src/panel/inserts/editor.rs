@@ -71,7 +71,7 @@ fn current(mixer: &EngineMixer, input: usize, generation: u32) -> Option<InputEd
 impl Overlay {
     pub fn build(&mut self, ui: &mut Ui, mixer: &EngineMixer, anchor: Option<&ControlId>, area: Rect) {
         let slot = anchor.and_then(|anchor| {
-            if let Some(preview) = self.preview(anchor) { return Some(preview); }
+            if let Some(preview) = self.preview(anchor, mixer) { return Some(preview); }
             let (i, g) = identity(anchor)?;
             let desktop = mixer.desktop()?;
             // A lost broker invalidates every hit. Keep only the face already
@@ -102,10 +102,11 @@ impl Overlay {
             self.editor = Some(Editor::new(input, fx));
         }
         self.session = mixer.desktop().and_then(|d| d.control_session());
+        let switching = self.switching();
         let editor = self.editor.as_mut().unwrap();
         editor.options.bind_power(&ui.hits, input, fx);
         let start = ui.list.len();
-        editor.draw_state(ui, area, fx, self.power.is_some());
+        editor.draw_state(ui, area, fx, switching);
         if self.power.is_some() {
             ui.hits.retain(|hit| matches!(hit.id.control, Control::Desktop(_)));
         }

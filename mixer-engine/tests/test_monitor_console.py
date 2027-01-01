@@ -219,7 +219,15 @@ async def desktop(record, *, interrupted=False):
                 # The bypassed editor exposes only its body, dismissal and Options.
                 # No parameter gesture can leak through the disabled face.
                 "hits physical-insert/ 3", 'hits physical-insert/1176/0/7:Desktop("options") 1',
-                "hits physical-insert/1176/0/7:Plugin 0", "key escape", "click @185,400",
+                "hits physical-insert/1176/0/7:Plugin 0",
+                'click physical-insert/1176/0/7:Desktop("options")', "text Enable", "click @125,471",
+                "await text Changing insert…", "echo enabling",
+                "await text DSP capacity exceeded", "text Bypassed · Record dry",
+                "text Direct dry · Record dry", "hits physical-insert/1176/0/7:Plugin 0", "echo no-space",
+                "await text Direct silent · Record dry", "text DSP capacity exceeded",
+                'click physical-insert/1176/0/7:Desktop("options")', "text Enable",
+                'hits physical-insert/1176/0/7:Desktop("power 1',
+                "key escape", "key escape", "click @185,400",
                 "text Bypassed · Recording dry", "key text 88 legacy", "key enter",
                 "await text Neve 88RS Legacy", "text Bypassed", "click @54,400",
                 "await fill @190,369 194,45,62", "click @208,400", "await text Add plug-in",
@@ -361,7 +369,15 @@ async def desktop(record, *, interrupted=False):
                 await expect("editor-lost")
                 await send("ready", "input-fx 0 bypass", input_fx=[rec, mon])
                 bypassed = dict(rec, bypassed=True, editor=dict(rec_editor, reason="Bypassed"))
-                await send("ready", "input-fx 0 neve88legacy-rec", input_fx=[bypassed, mon])
+                await send("ready", "input-fx 0 resume", input_fx=[bypassed, mon])
+                await send("ready", input_fx=[dict(wet, state="pending", reason="Changing insert…"), mon])
+                await expect("enabling")
+                refused = dict(bypassed, alert="DSP capacity exceeded")
+                await send("ready", input_fx=[dict(refused, signal="Direct dry · Record dry",
+                                                   state="declined", reason="Insufficient DSP capacity"), mon])
+                await expect("no-space")
+                await send("ready", "input-fx 0 neve88legacy-rec",
+                           input_fx=[dict(refused, signal="Direct silent · Record dry"), mon])
                 replacement = dict(rec, active="neve88legacy-rec",
                                    editor=dict(mon_editor, generation=10))
                 await send("ready", "input-fx 0 resume", input_fx=[dict(replacement, bypassed=True), mon])

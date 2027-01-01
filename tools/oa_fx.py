@@ -464,8 +464,11 @@ def display(args, state):
         for channel, strip in enumerate(state.get("inputs", []), 1):
             if strip.get("alert"):
                 print(f"Input {channel}  {strip['alert']} · {strip['signal']}")
+            elif strip.get("signal"):
+                print(f"Input {channel}  {strip['signal']}")
             if strip.get("incomplete"):
-                print(f"Input {channel} settings incomplete. Use fx restore {channel} to finish.")
+                prefix = "" if strip.get("alert") == "Settings incomplete" else f"Input {channel} settings incomplete. "
+                print(f"{prefix}Use fx restore {channel} to finish.")
             for pos, slot in enumerate(strip.get("slots") or [strip], 1):
                 name = slot["active"] or "empty"
                 if strip.get("unknown") or result == "unknown":

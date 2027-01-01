@@ -329,6 +329,10 @@ class InputFx:
                 self.alert[index] = "DSP capacity exceeded"
             elif op in (4, 5, 8):
                 self.alert[index] = "Change declined"
+            elif op == 6 and change:
+                # This restore failed on a parameter of the live chain.
+                # Report its missing settings over an older load refusal.
+                self.alert[index] = None
             if change and change.hold and not change.changed and op in (4, 5):
                 # The broker positively refused this first operation before
                 # publication. Only the original route can be resumed.
@@ -659,11 +663,21 @@ class InputFx:
         if self.peer.fileno() < 0:
             strip.update(alert="DSP disconnected", signal="Signal unknown")
         elif online and state != "pending":
-            alert = self.alert[index]
             live = self.live(chain)
-            if not alert and chain and not live:
-                alert = "Plug-in deactivated"
-            if alert:
+            prior = ""
+            if self.alert[index]:
+                # A refused change can follow a partial restore. Report
+                # the newer refusal and retain the incomplete flag below.
+                strip["alert"] = self.alert[index]
+                if live:
+                    prior = "Prior FX · "
+            elif self.incomplete[index]:
+                strip["alert"] = "Settings incomplete"
+            elif chain and not live:
+                strip["alert"] = "Plug-in deactivated"
+            # A bypassed slot needs the route of its live neighbours
+            # without marking the entire strip as deactivated.
+            if "alert" in strip or len(live) < len(chain):
                 if self.blocked[index] == "Direct changing":
                     direct = "Direct changing"
                 elif self.monitored[index] or self.blocked[index] == "Turn input monitoring off first":
@@ -671,8 +685,7 @@ class InputFx:
                 else:
                     direct = "Direct silent"
                 record = "REC prints FX" if live and self.mode[index] == "rec" else "Record dry"
-                prior = "Prior FX · " if live else ""
-                strip.update(alert=alert, signal=f"{prior}{direct} · {record}")
+                strip["signal"] = f"{prior}{direct} · {record}"
         if unknown:
             strip["unknown"] = True
         elif state is not None:
@@ -854,7 +867,9 @@ class InputFx:
                 self.queued = ((5 if before else 4, index), action, self.source[index], self.monitored[index])
             return
         if before == after:
-            self.alert[index] = None
+            # Switching MON/REC on a bypassed strip tests no DSP capacity.
+            if command not in ("mode-mon", "mode-rec") or self.alert[index] != "DSP capacity exceeded":
+                self.alert[index] = None
             self.local(index, target)
             self.remember_missing(index, target)
             if not original and target:

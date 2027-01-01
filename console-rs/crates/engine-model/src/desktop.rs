@@ -585,7 +585,8 @@ impl Desktop {
             Value::Null => None,
             value => Some(caption(value)?),
         };
-        let alert = caption(&slot["alert"]).zip(caption(&slot["signal"]));
+        let signal = caption(&slot["signal"]);
+        let alert = caption(&slot["alert"]).zip(signal);
         let parse = |value: &'a Value, key: &str, bypassed| {
             if unknown || state == InputFxState::Pending { return None; }
             let (_, name) = choices.iter().find(|&&(id, _)| id == key)?;
@@ -595,6 +596,9 @@ impl Desktop {
             // separate editor error or a change to the input's source.
             let issue = editor.reason.filter(|s| !adjusting || Some(*s) != slot["reason"].as_str());
             let reason = issue.or(placement_reason).or(if editor.pending { None } else { reason });
+            // A bypassed slot can share a strip with other live processors.
+            // Report the strip's actual route only on that inactive face.
+            let alert = alert.or_else(|| signal.filter(|_| bypassed).map(|path| ("Plug-in deactivated", path)));
             Some(InputEditor { alert, bypassed, reason, pending: editor.pending || adjusting, ..editor })
         };
         let editor = active.and_then(|key| parse(slot, key, bypassed));
@@ -833,9 +837,13 @@ mod tests {
             "active":"1176-mon","editor":first["editor"],"mode":"mon","bypassed":true,
             "choices":[{"id":"1176-mon","name":"1176 · MON"},{"id":"1176-rec","name":"1176 · REC"},
                        {"id":"neve88-mon","name":"88RS · MON"}],
-            "slots":[first,make(8,false)],"limit":4,"saved":"mon","saved_generation":0
+            "slots":[first,make(8,false)],"limit":4,"saved":"mon","saved_generation":0,
+            "signal":"Direct FX · Record dry"
         }]}), close_pending: Cell::new(false), session:1, menu_generation:0, awaiting_start:false };
         let fx = d.input_fx(0).unwrap();
+        assert_eq!(fx.alert, None);
+        assert_eq!(fx.editor_for(7).unwrap().alert, Some(("Plug-in deactivated", "Direct FX · Record dry")));
+        assert_eq!(fx.editor_for(8).unwrap().alert, None);
         assert_eq!(fx.editor_for(7).unwrap().reason, Some("Bypassed"));
         assert!(!fx.editor_for(7).unwrap().enabled());
         assert!(fx.editor_for(6).is_none());

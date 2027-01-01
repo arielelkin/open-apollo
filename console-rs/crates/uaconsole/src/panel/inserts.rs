@@ -59,11 +59,18 @@ pub(super) fn explicit_choice(hit: &Hit) -> bool {
     matches!(command, "off" | "recall-rec") || command.starts_with("insert-") || command.starts_with("move-")
 }
 
+fn alert_tint(message: &str) -> Rgba {
+    match message {
+        "DSP disconnected" | "Settings incomplete" | "Change declined" => RED,
+        _ => AMBER,
+    }
+}
+
 // A refusal describes this input, never a new active slot. Keep it
 // visible on the add row (or the occupied face when there is no space).
 fn notice(ui: &mut Ui, rect: Rect, fx: &InputFx) -> bool {
     let Some((message, signal)) = fx.alert else { return false };
-    let tint = if message == "DSP disconnected" { RED } else { AMBER };
+    let tint = alert_tint(message);
     // A capacity notice can outlive a failed monitored replacement. During
     // the refusal show what to check, keeping the actual route on line two.
     let title = match message {

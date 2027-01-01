@@ -101,7 +101,7 @@ impl Editor {
         let notice = fx.alert.or_else(|| fx.bypassed.then_some(("Plug-in deactivated", "")));
         if let Some((message, signal)) = notice {
             let rect = footer.inset(97., 0., 5., footer.h - FOOTER);
-            let tint = if message == "DSP disconnected" { RED } else { AMBER };
+            let tint = alert_tint(message);
             if signal.is_empty() || rect.w < 355. {
                 let half = Rect { h: FOOTER / 2., ..rect };
                 fit_label(ui, if signal.is_empty() { rect } else { half }, message, 13., tint, Align::Left);
