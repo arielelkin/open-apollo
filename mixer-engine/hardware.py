@@ -2690,6 +2690,10 @@ class HardwareRouter:
             return None
         return self.state_tree.get_value(path)
 
+    def _bus_for_name(self, name):
+        return self._input_bus_overrides.get(
+            str(name).strip().upper(), bus_id_for_input_name(name))
+
     def _input_buses(self) -> tuple:
         """State tree input index -> bus ID, derived from the input names.
 
@@ -2705,10 +2709,7 @@ class HardwareRouter:
                 if name is None:
                     break
                 names.append(name)
-            table = tuple(
-                self._input_bus_overrides.get(
-                    str(n).strip().upper(), bus_id_for_input_name(n))
-                for n in names) if names else _INPUT_IDX_TO_BUS
+            table = tuple(map(self._bus_for_name, names)) if names else _INPUT_IDX_TO_BUS
             if names:
                 self._input_bus_table = table
         return table
@@ -2717,6 +2718,19 @@ class HardwareRouter:
         """Bus ID of tree input `ch`, None when it has no bus."""
         table = self._input_buses()
         return table[ch] if 0 <= ch < len(table) else None
+
+    def mapped_virtual_buses(self) -> dict[int, int]:
+        """Virtual inputs matching the device map, router and current tree."""
+        inputs = self.state_tree.map_inputs
+        mapped = [self._bus_for_name(name) for name, _ in inputs]
+        live = [self._bus_for_name(self._tree_value(f"/devices/0/inputs/{i}/Name/value"))
+                for i in range(len(inputs))]
+        routes = self._input_buses()
+        return {i: bus for i, bus in enumerate(mapped)
+                if inputs[i][1] == "Virtual" and bus is not None
+                and self._tree_value(f"/devices/0/inputs/{i}/IOType/value") == "Virtual"
+                and bus == live[i] == self._input_bus(i)
+                and mapped.count(bus) == live.count(bus) == routes.count(bus) == 1}
 
     # Output roles by IOType, then by name, then by who carries the monitor
     # level.  n counts outputs of a kind in map order: x4 outputs 14-17 are

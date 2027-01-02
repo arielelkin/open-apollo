@@ -79,10 +79,12 @@ class NativePluginBackend:
     native_single_insert = True
 
     def __init__(self, publisher, driver, provider, *, session_valid=lambda: True,
-                 max_instances=1, stereo=False, replacement=False, unison=False, virtual_inputs=False):
+                 max_instances=1, stereo=False, replacement=False, unison=False, virtual_inputs=False,
+                 mapped_virtual_buses=None):
         self.publisher, self.driver = publisher, driver
         # The driver can replace a Virtual input's Input Strip (UA_FEAT2_PLUGIN_VIRTUAL_INPUTS).
         self.virtual_inputs = bool(virtual_inputs)
+        self._mapped_virtual_buses = mapped_virtual_buses
         self.session_valid = session_valid
         if type(max_instances) is not int or not 1 <= max_instances <= 4:
             raise ValueError("native instance limit must be 1..4")
@@ -103,9 +105,22 @@ class NativePluginBackend:
         self._dynamic = {}   # native handle -> {(row, word)} the running plug-in owns
         self.add_providers(providers)
 
+    def _virtual_routes(self):
+        # A driver's Virtual capability says nothing about the order of the
+        # selected mixer's strips. Match each recipe leg to its actual bus.
+        if self.virtual_inputs and self._mapped_virtual_buses is not None:
+            return self._mapped_virtual_buses()
+        return {}
+
+    @staticmethod
+    def _mapped_layout(channels, routes):
+        return channels[0] not in VIRTUAL_INPUTS or all(
+            routes.get(ch) == DSP_INPUTS[ch] for ch in channels)
+
     def add_providers(self, providers):
         """Offer more recipes (a plug-in whose maps just landed). All are checked before any is
         added; existing recipes and live leases are untouched. Call between transactions."""
+        routes = self._virtual_routes()
         added = {}
         for item in providers:
             match = re.fullmatch(r'/devices/0/inputs/(\d+)/(preamps/0/)?effects/0', item.slot)
@@ -121,6 +136,8 @@ class NativePluginBackend:
                     or channels not in ((first,), (first, first + 1))
                     or (len(channels) == 2 and first not in STEREO_FIRST)):
                 raise ValueError('explicit mono input or adjacent stereo pair required')
+            if not self._mapped_layout(channels, routes):
+                continue
             key = (item.slot, item.name, channels)
             if key in self.providers or key in added:
                 raise ValueError('duplicate native provider for slot and effect')
@@ -157,10 +174,12 @@ class NativePluginBackend:
 
     def capabilities(self):
         """Configured recipes only; licensing remains the device admission gate."""
+        routes = self._virtual_routes()
         return [dict(name=p.name, slots=[p.slot], sample_rate=p.sample_rate,
                      channels=list(self._provider_channels(p)))
                 for p in self.providers.values()
-                if self.stereo or len(self._provider_channels(p)) == 1]
+                if (self.stereo or len(self._provider_channels(p)) == 1)
+                and self._mapped_layout(self._provider_channels(p), routes)]
 
     def invalidate(self):
         self.driver.invalidate()
@@ -540,7 +559,7 @@ def load_provider(path):
     return factory() if factory is not None else module.create_provider()
 
 
-def register_native(state, helper, hardware, provider):
+def register_native(state, helper, hardware, provider, *, mapped_virtual_buses=None):
     """Borrow the existing hardware fd; never reconnect or restore saved leases."""
     from hardware import (DRIVER_PARAM_SAMPLE_RATE, UA_FEAT2_PLUGIN_MULTI_INPUT,
                           UA_FEAT2_PLUGIN_STEREO, UA_FEAT2_PLUGIN_SWAP,
@@ -570,6 +589,7 @@ def register_native(state, helper, hardware, provider):
         options['compensation_supported'] = bool(features & UA_FEAT2_PLUGIN_DELAY_COMP)
         options['start_staged'] = bool(features & UA_FEAT2_PLUGIN_START_STAGED)
         options['virtual_inputs'] = bool(features & UA_FEAT2_PLUGIN_VIRTUAL_INPUTS)
+        options['mapped_virtual_buses'] = mapped_virtual_buses
         options['unison'] = bool(features & UA_FEAT2_PLUGIN_UNISON
                                  and features & UA_FEAT2_PLUGIN_ANALOG_LEASE
                                  and getattr(provider, 'unison_supported', False))

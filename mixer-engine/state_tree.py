@@ -58,6 +58,7 @@ class StateTree:
         self.root: dict = {"properties": {}, "children": {}}
         # Flat index: path → property dict (for fast lookup)
         self._props: dict[str, dict] = {}
+        self.map_inputs: tuple[tuple[str | None, str | None], ...] = ()
         # Subscriptions: path → set of callback IDs
         self._subs: dict[str, set[str]] = defaultdict(set)
         # Callback registry: client_id → callback function
@@ -107,6 +108,14 @@ class StateTree:
         for ctrl in controls:
             ctrl_path = ctrl["path"]
             self._insert_control(ctrl_path, ctrl)
+        # Capture topology before loading any saved labels or live values.
+        node, _ = self._resolve_path("/devices/0/inputs")
+        inputs = (node or {}).get("children", {})
+        self.map_inputs = tuple(
+            (self.get_value(f"/devices/0/inputs/{i}/Name"),
+             self.get_value(f"/devices/0/inputs/{i}/IOType"))
+            for i in range(len(inputs))
+        ) if all(str(i) in inputs for i in range(len(inputs))) else ()
         self._publish_defaults()
 
         log.info("Loaded %d controls for %s", self.control_count, self.device_name)

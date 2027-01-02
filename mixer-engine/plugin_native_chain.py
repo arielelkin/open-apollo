@@ -627,6 +627,8 @@ class NativeChainBackend(NativePluginBackend):
         provider = self.providers.get((slot.rsplit('/', 1)[0] + '/0', name, channels))
         if provider is None or provider.sample_rate != get('/SampleRate'):
             return False
+        if not self._mapped_layout(channels, self._virtual_routes()):
+            return False
         plugins, _ = state._resolve_path('/plugins')
         matches = [f'/plugins/{i}' for i in (plugins or {}).get('children', {})
                    if i.isdecimal() and get(f'/plugins/{i}/Name') == name]
@@ -796,6 +798,8 @@ class NativeChainBackend(NativePluginBackend):
         channels = self._channels(slot)
         if not channels or (len(channels) == 2 and not self.stereo):
             return PrepareOutcome(Outcome.FAILED, detail='Native input layout is unsupported')
+        if not self._mapped_layout(channels, self._virtual_routes()):
+            return PrepareOutcome(Outcome.FAILED, detail='Virtual route does not match the device map')
         template_slot = slot.rsplit('/', 1)[0] + '/0'
         template = self.providers.get((template_slot, name, channels))
         if template is None:

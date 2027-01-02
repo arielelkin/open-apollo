@@ -5742,7 +5742,8 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
                             if providers is not None and args.native_plugin_bundles else {})
         if providers is not None:
             def native_attach():
-                return register_native(state, helper_tree, backend, providers)
+                return register_native(state, helper_tree, backend, providers,
+                                       mapped_virtual_buses=hw_router.mapped_virtual_buses if hw_router else None)
             try:
                 native_backend, native_transactions = native_attach()
             except Exception as error:
