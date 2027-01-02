@@ -3,7 +3,7 @@
 import ctypes
 import errno
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 
@@ -251,7 +251,7 @@ def test_engine_leases_only_explicit_profile(synthetic_alsa, monkeypatch, output
     monkeypatch.setattr(daemon, "PanelObserver", Mock(return_value=observer))
 
     async def run(monitor):
-        assert monitor.engine and monitor.path == endpoint
+        assert monitor.path == endpoint
         assert type(monitor) is (PanelOutputs if outputs else PanelMute)
         lib.snd_ctl_elem_lock.assert_called_once()
         lib.snd_ctl_close.assert_not_called()
@@ -263,3 +263,17 @@ def test_engine_leases_only_explicit_profile(synthetic_alsa, monkeypatch, output
     lib.snd_ctl_elem_id_set_name.assert_called_once_with(ident, name)
     lib.snd_ctl_elem_write.assert_not_called()
     lib.snd_ctl_close.assert_called_once_with(handle)
+
+
+def test_passive_observer_skips_control_lease(monkeypatch):
+    import panel_readback
+    import ua_mixer_daemon as daemon
+
+    control = Mock()
+    monkeypatch.setattr(panel_alsa, "control", control)
+    monkeypatch.setattr(panel_readback, "Panel", Mock())
+    start = AsyncMock()
+    monkeypatch.setattr(daemon, "PanelObserver", Mock(return_value=SimpleNamespace(start=start)))
+    daemon.observe_panel(SYNTHETIC_CARD, 4710)
+    start.assert_awaited_once()
+    control.assert_not_called()

@@ -7,7 +7,6 @@ from metering import readback_meter_table
 
 class TwinMkII:
     model = "apollo-twin-mkii"
-    control_backend = "twin-mkii-v1"
 
     @classmethod
     def can_mute(cls, state):

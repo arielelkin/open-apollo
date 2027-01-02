@@ -681,3 +681,38 @@ fn refresh_of_a_different_device_cannot_install_a_new_panel_grant() {
     store.drain();
     assert_eq!(store.value(CONTROLS), Some(&Value::String(format!("{NONCE} {PROFILE}"))));
 }
+
+#[test]
+fn queued_success_does_not_authorize_an_expired_drag_after_resume() {
+    if !same_user() {
+        return;
+    }
+    let (mut store, mut peer) = full(outputs());
+    let offer = store.panel_offer(PanelRole::Hp).unwrap();
+    let first = PanelGesture::begin();
+    let until = first.until_ns();
+    let pending = store.request_panel(&offer, PanelValue::Db(-24.0), first).unwrap();
+    assert!(command(&mut peer).ends_with("&func_id=2 -24.0"));
+    let last = PanelGesture::begin();
+    let ack = json!({"path":format!("{HP}/value"),"parameters":{
+        "if_panel":NONCE,"expected":"-20.5","until_ns":until.to_string(),"func_id":2,"next_panel":NEXT},
+        "data":-24.0});
+    let updates = json!({"path":"multi","data":[
+        {"path":format!("{HP}/value"),"data":-24.0},
+        {"path":format!("{CONTROLS}/value"),"data":format!("{NEXT} {PROFILE}")},
+        {"path":"/MeterPulse/value","data":4}
+    ]});
+    write!(peer.get_mut(), "{ack}\0{updates}\0").unwrap();
+    wait_until("reply queued", WAIT, || store.meters().pulse() == 4);
+    // Keep both the reply and fresh grant queued until after the gesture
+    // expires. A newer pulse must not give the released drag a new deadline.
+    wait_until("gesture deadline", WAIT, || last.expired());
+    tick(&mut peer, 5);
+    drain_until(&mut store, "new pulse", WAIT, |s| s.panel_pulse() == Some(6));
+    let after = store.panel_offer(PanelRole::Hp).unwrap();
+    assert!(after.continues(&offer, PanelValue::Db(-24.0), NEXT));
+    receipt(pending, PanelReceipt::Unknown);
+    assert!(store.request_panel(&after, PanelValue::Db(-17.0), last).is_err());
+    let _fresh = store.request_panel(&after, PanelValue::Db(-28.0), PanelGesture::begin()).unwrap();
+    assert!(command(&mut peer).ends_with("&func_id=3 -28.0"));
+}

@@ -2,13 +2,12 @@
 """Opt-in local MON mute. Only the private mixer connection can issue a guarded SET."""
 import asyncio
 import logging
-import re
 import secrets
 import time
 
-from panel_alsa import OUTPUT_TIMEOUT_NS, fresh_dispatch
+from panel_alsa import fresh_dispatch
 from panel_readback import PANEL_TIMEOUT_NS
-from panel_socket import LocalMonitor, run_with_monitor
+from panel_socket import LocalMonitor
 from panel_twin_mkii import TwinMkII
 
 
@@ -18,14 +17,12 @@ def _now():
 
 class PanelMute(LocalMonitor):
     profile_type = TwinMkII
-    metadata = dict(panel_backend=TwinMkII.control_backend, panel_mute_only=True)
-    pattern = re.compile(rb"[0-9a-f]{32} mute 1\n")
+    metadata = dict(panel_backend="engine-v1", panel_mute_only=True)
 
-    def __init__(self, observer, path, write, *, engine=False):
-        super().__init__(observer, path, write, engine=engine)
-        if engine:
-            self.property = observer.profile.mon + "/Mute"
-            observer.state.get_prop_dict(self.property)["panel_action"] = "mute-on"
+    def __init__(self, observer, path, write):
+        super().__init__(observer, path, write)
+        self.property = observer.profile.mon + "/Mute"
+        observer.state.get_prop_dict(self.property)["panel_action"] = "mute-on"
         self.pending = None
         self.dispatched = None
 
@@ -106,15 +103,6 @@ class PanelMute(LocalMonitor):
             self.busy = False
             self.idle.set()
 
-    async def _request(self, writer, match, accepted):
-        # Compatibility with the original single-command client.
-        line = match[0]
-        deadline = _now() + OUTPUT_TIMEOUT_NS
-        outcome = self._reserve(line[:-3].decode("ascii"), deadline) or await self._apply(deadline)
-        if outcome != "unknown":
-            writer.write(outcome.encode("ascii") + b" " + line)
-            await writer.drain()
-
     def _reserve_engine(self, cmd, deadline):
         if (cmd.path != self.property + "/value" or cmd.value is not True
                 or cmd.raw_params["expected"] != "false"):
@@ -123,7 +111,3 @@ class PanelMute(LocalMonitor):
 
     async def _finish(self, deadline, receipt, drain):
         receipt(await self._apply(deadline))
-
-
-async def run_with_mute(observer, path, write):
-    await run_with_monitor(PanelMute(observer, path, write))

@@ -27,7 +27,6 @@ struct Offer {
     // Stop painting the preview if the hardware moves to a third value.
     preview_from: Option<u8>,
     desktop3: bool,
-    outputs: Option<twin_mkii::OutputRequest>,
     // The guarded PAD, like MIC/LINE, requires an exact target readback.
     parked_pad: bool,
     phantom_peer: Option<u8>,
@@ -46,10 +45,6 @@ impl Offer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Receipt {
     Confirmed,
-    // The output owner names the only grant that can continue this gesture.
-    Applied([u8; 32]),
-    // The local worker stopped before sending any bytes. The grant is unused.
-    NotSent,
     // The owner explicitly reports no dispatch for the submitted line.
     Declined,
     // The target was observed, then the panel moved again.
@@ -61,19 +56,17 @@ enum Receipt {
 enum Protocol {
     Supervised,
     Runtime,
-    Outputs(i64),
 }
 
 #[cfg(all(feature = "panel-compat", target_os = "linux"))]
-fn connect_local(path: &Path, protocol: Protocol) -> std::io::Result<std::os::unix::net::UnixStream> {
+fn connect_local(path: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
     use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 
     let fd = net::socket_with(AddressFamily::UNIX, SocketType::STREAM,
                               SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, None)?;
     net::connect(&fd, &SocketAddrUnix::new(path)?)?;
     let uid = rustix::process::getuid();
-    if uid.is_root() || net::sockopt::socket_peercred(&fd)?.uid != uid
-        || (matches!(protocol, Protocol::Outputs(_)) && uid != rustix::process::geteuid()) {
+    if uid.is_root() || net::sockopt::socket_peercred(&fd)?.uid != uid {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
     Ok(fd.into())
@@ -81,36 +74,18 @@ fn connect_local(path: &Path, protocol: Protocol) -> std::io::Result<std::os::un
 
 #[cfg(all(feature = "panel-compat", target_os = "linux"))]
 fn request(path: &Path, message: &str, protocol: Protocol, start: Instant) -> std::io::Result<Receipt> {
-    let stream = match connect_local(path, protocol) {
-        Err(_) if matches!(protocol, Protocol::Outputs(_)) => return Ok(Receipt::NotSent),
-        result => result?,
-    };
-    send_request(stream, message, protocol, start)
-}
-
-#[cfg(all(feature = "panel-compat", target_os = "linux"))]
-fn send_request(mut stream: std::os::unix::net::UnixStream, message: &str, protocol: Protocol,
-                start: Instant) -> std::io::Result<Receipt> {
     use std::io::Write;
     use std::net::Shutdown;
-    let setup = stream.set_nonblocking(false).and_then(|_| stream.set_write_timeout(Some(PREVIEW_WINDOW)));
-    if let Protocol::Outputs(deadline) = protocol {
-        if setup.is_err() || start.elapsed() >= PREVIEW_WINDOW || !twin_mkii::fresh_dispatch(deadline) {
-            return Ok(Receipt::NotSent);
-        }
-    } else if start.elapsed() >= PREVIEW_WINDOW {
+    let mut stream = connect_local(path)?;
+    stream.set_nonblocking(false)?;
+    stream.set_write_timeout(Some(PREVIEW_WINDOW))?;
+    if start.elapsed() >= PREVIEW_WINDOW {
         return Ok(Receipt::Unknown);
     }
-    setup?;
     // From write_all onward any error may mean partial delivery.
     stream.write_all(format!("{message}\n").as_bytes())?;
     stream.shutdown(Shutdown::Write)?;
-    let limit = match protocol {
-        Protocol::Outputs(deadline) => Duration::from_nanos(deadline.saturating_sub(twin_mkii::boot_ns()).max(0) as u64)
-            + start.elapsed(),
-        _ => LIMIT,
-    };
-    read_receipt(stream, message, protocol, start, limit)
+    read_receipt(stream, message, protocol, start, LIMIT)
 }
 
 #[cfg(all(feature = "panel-compat", target_os = "linux"))]
@@ -118,7 +93,7 @@ fn read_receipt(mut stream: std::os::unix::net::UnixStream, message: &str, proto
                 start: Instant, limit: Duration) -> std::io::Result<Receipt> {
     use std::io::{Error, ErrorKind, Read};
     let mut reply = [0; 128];
-    let runtime = protocol != Protocol::Supervised;
+    let runtime = protocol == Protocol::Runtime;
     let verb = if runtime { "applied" } else { "verified" };
     let expected = format!("{verb} {message}\n");
     let declined = format!("declined {message}\n");
@@ -132,13 +107,7 @@ fn read_receipt(mut stream: std::os::unix::net::UnixStream, message: &str, proto
             other => other?,
         };
         if n == 0 {
-            return Ok(if let Protocol::Outputs(deadline) = protocol {
-                if twin_mkii::boot_ns() >= deadline {
-                    Receipt::Unknown
-                } else {
-                    twin_mkii::output_receipt(&reply[..used], message)
-                }
-            } else if &reply[..used] == expected.as_bytes() {
+            return Ok(if &reply[..used] == expected.as_bytes() {
                 Receipt::Confirmed
             } else if runtime && &reply[..used] == declined.as_bytes() {
                 Receipt::Declined
@@ -342,8 +311,7 @@ impl EngineMixer {
     }
 
     fn dispatch_monitor(&mut self, offer: Offer) {
-        let painted = (offer.outputs.is_some() || (offer.desktop3 && self.desktop.is_some()))
-            .then(|| self.available_controls());
+        let painted = (offer.desktop3 && self.desktop.is_some()).then(|| self.available_controls());
         let preview_grant = self.runtime_property().filter(|_| offer.physical_control()).map(str::to_owned);
         let client = self.monitor_client.as_mut().unwrap();
         if client.pending.is_some() { return; }
@@ -352,13 +320,7 @@ impl EngineMixer {
         let socket = client.socket.clone();
         let request = client.request;
         let message = offer.message.clone();
-        let protocol = if let Some(output) = &offer.outputs {
-            Protocol::Outputs(output.deadline)
-        } else if offer.runtime.is_some() {
-            Protocol::Runtime
-        } else {
-            Protocol::Supervised
-        };
+        let protocol = if offer.runtime.is_some() { Protocol::Runtime } else { Protocol::Supervised };
         let worker = std::thread::Builder::new().name("panel-monitor".into()).spawn(move || {
             let _ = sender.send(request(&socket, &message, protocol, start).unwrap_or(Receipt::Unknown));
         });
@@ -374,9 +336,8 @@ impl EngineMixer {
     }
 
     pub(crate) fn poll_monitor(&mut self) -> bool {
-        if self.monitor_client.is_none() {
-            return false;
-        }
+        let Some(client) = &self.monitor_client else { return false };
+        let confirmed = client.pending.as_ref().is_none_or(|p| self.runtime_confirmed(&p.offer));
         let expired = self.monitor_client.as_mut().and_then(|c| c.pending.as_mut()).is_some_and(|p| {
             p.start.elapsed() >= PREVIEW_WINDOW && p.preview_grant.take().is_some()
         });
@@ -384,7 +345,6 @@ impl EngineMixer {
             .is_some_and(|(id, _)| !self.current_drag(id));
         if stale_drag { self.cancel_panel_preview(); }
         let live = self.panel_mon().filter(|_| self.monitor_capable());
-        let confirmed = self.poll_readback();
         let generation = self.store.connection().map(|c| c.generation());
         let session = self.desktop.as_ref().and_then(|d| d.control_session())
             .filter(|_| self.runtime_property().is_some() && live.is_some());
@@ -394,7 +354,7 @@ impl EngineMixer {
         // old colours on a fresh grant, a real problem, or loss of the owner.
         let refreshed = client.recent.as_ref().is_some_and(|(start, _)| {
             start.elapsed() >= PREVIEW_WINDOW || client.failed || client.ended
-                || (session.is_none() && !client.pending.as_ref().is_some_and(|p| p.offer.outputs.is_some()))
+                || session.is_none()
                 || session != client.desktop_session
                 || (client.pending.is_none() && !matches!(client.consumed, Some((_, Receipt::Confirmed))))
         });
@@ -467,8 +427,6 @@ impl Client {
             }
         }
         let Some(p) = &mut self.pending else { return false };
-        // Drain first. The worker checked the deadline at EOF, but the UI
-        // can wake later. An expired or superseded success ends this turn.
         let result = match p.received {
             Some(receipt) => Some(receipt),
             None => match p.result.try_recv() {
@@ -477,22 +435,11 @@ impl Client {
                 Err(TryRecvError::Empty) => None,
             }
         };
-        let output = p.offer.outputs.as_ref();
-        let expired = output.map_or_else(|| p.start.elapsed() > LIMIT, |o| twin_mkii::boot_ns() >= o.deadline);
-        let result = match result {
-            Some(Receipt::Applied(_)) if output.is_some_and(|o| o.conflict || expired) => Some(Receipt::Changed),
-            other => other,
-        };
+        let expired = p.start.elapsed() > LIMIT;
         match result {
-            Some(Receipt::NotSent) if output.is_some() => {
-                self.notice = Some((Instant::now(), "Change not sent"));
-                self.turn = None;
-                self.pending = None;
-                return true;
-            }
             Some(receipt @ (Receipt::Declined | Receipt::Changed))
-                if p.offer.runtime.is_some() && (output.is_some() || !expired)
-                    && (receipt == Receipt::Declined || p.offer.physical_control() || output.is_some()) => {
+                if p.offer.runtime.is_some() && !expired
+                    && (receipt == Receipt::Declined || p.offer.physical_control()) => {
                 // A fresh user gesture with a new token is required. Never retry.
                 self.consumed = p.offer.message.split_once(' ')
                     .map(|(token, _)| (token.to_owned(), receipt));
@@ -503,12 +450,10 @@ impl Client {
                 } else {
                     "Change declined"
                 }));
-                if output.is_some() { self.turn = None; }
                 self.pending = None;
                 return true;
             }
-            Some(Receipt::Confirmed) if output.is_none() && !expired => p.received = result,
-            Some(Receipt::Applied(_)) if output.is_some() && !expired => p.received = result,
+            Some(Receipt::Confirmed) if !expired => p.received = result,
             None if !expired => return false,
             _ => {
                 self.fail_pending();

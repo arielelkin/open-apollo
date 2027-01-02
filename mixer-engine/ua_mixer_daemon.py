@@ -5097,7 +5097,7 @@ class PanelObserver(MixerDaemon):
     def _dispatch_cmd(self, client, cmd):
         if cmd.verb == "set" and any(k.startswith("if_") for k in cmd.raw_params):
             if (client.panel_since is not None and self.monitor is not None
-                    and self.monitor.engine and client.writer in self.monitor.peers):
+                    and client.writer in self.monitor.peers):
                 self.monitor.submit(client, cmd)
             else:
                 self._send_engine_error(client, cmd.path, "Panel is read-only", cmd.raw_params)
@@ -5162,7 +5162,7 @@ class PanelObserver(MixerDaemon):
 
     async def _listen_engine(self):
         await super()._listen_engine()
-        if self.monitor is not None and self.monitor.engine:
+        if self.monitor is not None:
             await self.monitor.server.start_serving()
 
     async def _handle_text_client(self, reader, writer, *, local=False):
@@ -5205,19 +5205,15 @@ class PanelObserver(MixerDaemon):
                     writer.transport.abort()
 
 
-def observe_panel(card, port, trace=False, *, mute_socket=None, output_socket=None,
-                  engine_socket=None, panel_outputs=False):
+def observe_panel(card, port, trace=False, *, engine_socket=None, panel_outputs=False):
     import tempfile
     from panel_readback import Panel
 
-    sockets = [v for v in (mute_socket, output_socket, engine_socket) if v is not None]
     if panel_outputs and engine_socket is None:
         raise ValueError("--panel-outputs requires --engine-socket")
-    if len(sockets) > 1:
-        raise ValueError("choose a single local control profile")
     with tempfile.TemporaryDirectory(prefix="oa-observer-") as tmp:
         observer = PanelObserver(Panel(card), port, Path(tmp), trace=trace)
-    if not sockets:
+    if engine_socket is None:
         asyncio.run(observer.start())
         return
     # Keep the lease until asyncio.run has joined any outstanding ioctl.
@@ -5226,15 +5222,14 @@ def observe_panel(card, port, trace=False, *, mute_socket=None, output_socket=No
     from panel_mute import PanelMute
     from panel_outputs import PanelOutputs
     from panel_socket import run_with_monitor
-    outputs = output_socket is not None or panel_outputs
 
     def output_ready():
         monitor = observer.monitor
         return isinstance(monitor, (PanelOutputs, PanelMute)) and monitor.output_ready()
 
-    with control(card, observer.source, outputs=outputs, output_ready=output_ready) as write:
-        controller = PanelOutputs if outputs else PanelMute
-        monitor = controller(observer, sockets[0], write, engine=engine_socket is not None)
+    with control(card, observer.source, outputs=panel_outputs, output_ready=output_ready) as write:
+        controller = PanelOutputs if panel_outputs else PanelMute
+        monitor = controller(observer, engine_socket, write)
         asyncio.run(run_with_monitor(monitor))
 
 
@@ -5282,19 +5277,12 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     hardware_mode.add_argument("--observe-panel", type=int, metavar="CARD",
                                help="Read the cached Twin MkII DUO panel on ALSA card CARD "
                                     "and serve read-only Console clients on loopback")
-    panel_controls = parser.add_mutually_exclusive_group()
-    panel_controls.add_argument("--engine-socket", type=Path, action="append", metavar="PATH",
-                                help="With --observe-panel, serve the same mixer over a private "
-                                     "socket and permit verified MON mute-on (requires mkii_mute_on=1)")
+    parser.add_argument("--engine-socket", type=Path, action="append", metavar="PATH",
+                        help="With --observe-panel, serve the same mixer over a private "
+                             "socket and permit verified MON mute-on (requires mkii_mute_on=1)")
     parser.add_argument("--panel-outputs", action="count", default=0,
                         help="With --engine-socket, enable full-range MON and HP levels, "
                              "mute, DIM and MONO (requires mkii_outputs=1)")
-    panel_controls.add_argument("--panel-mute-socket", type=Path, metavar="PATH",
-                                help="With --observe-panel, explicitly allow local MON mute-on "
-                                     "requests over a same-user socket (requires mkii_mute_on=1)")
-    panel_controls.add_argument("--panel-output-socket", type=Path, metavar="PATH",
-                                help="With --observe-panel, allow local full-range MON and HP "
-                                     "levels, mute, DIM and MONO (requires mkii_outputs=1)")
     hardware_mode.add_argument("--no-hardware", action="store_true",
                                help="Software-only mode (no hardware writes)")
     hardware_mode.add_argument("--require-hardware", action="store_true",
@@ -5391,16 +5379,12 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
         if len(args.engine_socket) != 1 or not args.engine_socket[0].is_absolute():
             parser.error("--engine-socket requires a single absolute path")
         args.engine_socket = args.engine_socket[0]
-    for option in ("panel_mute_socket", "panel_output_socket", "engine_socket"):
-        if getattr(args, option) is None:
-            continue
-        flag = "--" + option.replace("_", "-")
         if args.observe_panel is None:
-            parser.error(f"{flag} requires --observe-panel")
-        if sum(arg.partition("=")[0] == flag for arg in sys.argv[1:]) != 1:
-            parser.error(f"spell out {flag} to enable local panel controls")
+            parser.error("--engine-socket requires --observe-panel")
+        if not any(arg.partition("=")[0] == "--engine-socket" for arg in sys.argv[1:]):
+            parser.error("spell out --engine-socket to enable local panel controls")
     if args.observe_panel is not None:
-        allowed = {"observe_panel", "panel_mute_socket", "panel_output_socket", "engine_socket", "port", "host",
+        allowed = {"observe_panel", "engine_socket", "port", "host",
                    "panel_outputs", "verbose", "trace", "no_helper", "no_ws", "no_bonjour", "no_ua_catalogue"}
         for key, value in vars(args).items():
             if key not in allowed and value != parser.get_default(key):
@@ -5411,7 +5395,6 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
         logging.basicConfig(level=logging.DEBUG if args.verbose or args.trace else logging.INFO)
         try:
             observe_panel(args.observe_panel, port, args.trace,
-                          mute_socket=args.panel_mute_socket, output_socket=args.panel_output_socket,
                           engine_socket=args.engine_socket, panel_outputs=bool(args.panel_outputs))
         except KeyboardInterrupt:
             pass

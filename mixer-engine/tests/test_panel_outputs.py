@@ -53,9 +53,9 @@ def session(observer, monkeypatch):
     monkeypatch.setattr(panel_mute, "_now", lambda: panel_readback.time.now)
 
     @asynccontextmanager
-    async def open_session(controller=PanelOutputs, initial=BASE, *, engine=False):
+    async def open_session(controller=PanelOutputs, initial=BASE):
         path.unlink.reset_mock()
-        async with controller(observer, path, Mock(return_value=True), engine=engine) as ctl:
+        async with controller(observer, path, Mock(return_value=True)) as ctl:
             observer.server = Mock(is_serving=lambda: True)
             advance(ctl, initial)
             yield ctl
@@ -66,89 +66,95 @@ def session(observer, monkeypatch):
     return open_session
 
 
-def request(ctl, action="hp 44 192", *, age=0):
+def peer(ctl, *, local=True):
+    writer = MemoryWriter()
+    writer.drain = AsyncMock()
+    writer.transport = Mock()
+    client = MixerClient(None, writer)
+    if local:
+        ctl.peers.add(writer)
+        client.panel_since = panel_readback.time.now
+    return client
+
+
+def send(ctl, client, request):
+    ctl.observer._feed_client_data(client, (request + "\0").encode())
+
+
+def reply(client):
+    return decode(client.writer.frames[-1:], False)[0]
+
+
+def edit(ctl, path=None, before="-74.0", target="0.0", *, age=0):
+    if path is None:
+        path = ctl.observer.profile.hp + "/CRMonitorLevel/value"
+    nonce = ctl.offer[:32]
     deadline = panel_readback.time.now + 2_000_000_000 - age
-    return f"{ctl.offer[:32]} {action} {deadline}\n".encode()
+    return (f"set {path}?if_panel={nonce}&expected={before}&until_ns={deadline}"
+            f"&func_id=7 {target}")
 
 
-async def exchange(ctl, line, *, uid=101, eof=True, drain=None):
-    reader = asyncio.StreamReader(limit=96)
-    reader.feed_data(line)
-    if eof:
-        reader.feed_eof()
-    writer = Mock(uid=uid, drain=AsyncMock(side_effect=drain))
-    await ctl._accept(reader, writer)
-    writer.close.assert_called_once()
-    return writer.write.call_args.args[0] if writer.write.called else b""
-
-
-async def wait_pending(ctl, task):
+async def wait_pending(ctl):
     async def wait():
         while ctl.pending is None:
-            assert not task.done()
+            assert not ctl.task.done()
             await asyncio.sleep(.001)
     await asyncio.wait_for(wait(), 2)
 
 
-@pytest.mark.parametrize("action,operation,old,new", [
-    ("level 0 192", 1, "raw 0", "raw 192"), ("level 192 0", 1, "raw 192", "raw 0"),
-    ("hp 44 192", 5, "raw 44", "raw 192"), ("hp 192 0", 5, "raw 192", "raw 0"),
-    ("mute 0 1", 2, "mute 0", "mute 1"), ("mute 1 0", 2, "mute 1", "mute 0"),
-    ("dim 0 1", 6, "dim 0", "dim 1"), ("dim 1 0", 6, "dim 1", "dim 0"),
-    ("mono 0 1", 7, "mono 0", "mono 1"), ("mono 1 0", 7, "mono 1", "mono 0"),
+@pytest.mark.parametrize("action,operation,field,before,target", [
+    ("level", 1, "monitor raw", 0, 192), ("level", 1, "monitor raw", 192, 0),
+    ("hp", 5, "headphone raw", 44, 192), ("hp", 5, "headphone raw", 192, 0),
+    ("mute", 2, "mute", 0, 1), ("mute", 2, "mute", 1, 0),
+    ("dim", 6, "dim", 0, 1), ("dim", 6, "dim", 1, 0),
+    ("mono", 7, "mono", 0, 1), ("mono", 7, "mono", 1, 0),
 ])
-def test_two_fresh_observations_and_bound_successor(session, action, operation, old, new):
-    key, _, target = action.split()
-    field = {"hp": "headphone raw 44", "level": "monitor raw 0", "mute": "mute 0",
-             "dim": "dim 0", "mono": "mono 1"}[key]
-    initial = BASE.replace(field, field.rsplit(" ", 1)[0] + " " + old.split()[-1])
-    final = initial.replace(old, new)
+def test_two_fresh_observations_and_bound_successor(session, action, operation, field, before, target):
+    initial = re.sub(rf"{field} [0-9]+", f"{field} {before}", BASE)
+    final = initial.replace(f"{field} {before}", f"{field} {target}")
+
+    def value(raw):
+        return json.dumps((raw - 192) / 2 if action in ("level", "hp") else bool(raw))
 
     async def run():
         async with session(initial=initial) as ctl:
-            prop = ctl.observer.state.get_prop_dict(ctl.property_path)
-            assert prop["panel_control"] and prop["readonly"] and "panel_mute_only" not in prop
-            assert prop["panel_backend"] == "twin-mkii-outputs-v1"
-            assert re.fullmatch(r"[a-f0-9]{32} outputs level mute hp dim mono", ctl.offer)
+            client, other = peer(ctl), peer(ctl)
             original = ctl.offer
             advance(ctl, initial)
             assert original == ctl.offer
-            line = request(ctl, action, age=10)
-            task = asyncio.create_task(exchange(ctl, line))
-            await wait_pending(ctl, task)
-            ctl.write.assert_called_once_with(operation, int(target), 43, 6_399_999_990)
-            assert not ctl.offer and not await exchange(ctl, line)
+            path, = [path for path, key in ctl.actions.items() if key == action]
+            line = edit(ctl, path, value(before), value(target), age=10)
+            send(ctl, client, line)
+            await wait_pending(ctl)
+            ctl.write.assert_called_once_with(operation, target, 43, 6_399_999_990)
+            send(ctl, other, line)
+            assert not ctl.offer and reply(other)["error"] == "openapollo.panel_unknown"
             advance(ctl, final, since=45)
             assert not ctl.pending.done() and not ctl.offer
             advance(ctl, final, since=45)
-            receipt = await task
+            await ctl.task
             assert ctl.offer and ctl.offer != original
-            assert receipt == b"applied " + ctl.offer[:32].encode() + b" " + line
-            assert not await exchange(ctl, line)
+            assert reply(client)["parameters"]["next_panel"] == ctl.offer[:32]
+            send(ctl, client, line)
+            assert reply(client)["error"] == "openapollo.panel_unknown"
             ctl.write.assert_called_once()
     asyncio.run(run())
 
 
-def test_authentication_canonical_request_eof_and_stale_targets(session):
+def test_output_peer_and_deadline_guards(session):
     async def run():
         async with session() as ctl:
-            line = request(ctl)
-            assert not await exchange(ctl, line, uid=102)
-            for bad in (line + line, line + b" ", line.upper(), line.replace(b" 44", b" 044"),
-                        line.replace(b" hp", b"  hp"), request(ctl, "direct 0 1"), b"x" * 100):
-                assert not await exchange(ctl, bad)
-            assert not await exchange(ctl, line, eof=False)
-            for action, age in (("hp 44 44", 0), ("hp 45 192", 0), ("dim 0 2", 0),
-                                ("level 0 193", 0), ("hp 44 192", 500_000_000), ("hp 44 192", -1)):
-                stale = request(ctl, action, age=age)
-                assert await exchange(ctl, stale) == b"declined " + stale
+            writer = Mock(uid=102)
+            await ctl._accept(asyncio.StreamReader(), writer)
+            writer.close.assert_called_once()
+            assert not ctl.peers
+            client = peer(ctl)
+            for age in (-1, 500_000_000):
+                advance(ctl, steps=5)
+                send(ctl, client, edit(ctl, age=age))
+                assert reply(client)["error"] == "openapollo.panel_declined"
                 assert not ctl.offer
-                advance(ctl)
             ctl.write.assert_not_called()
-            ctl.write.return_value = False
-            line = request(ctl)
-            assert await exchange(ctl, line) == b"declined " + line
-            assert not ctl.invalid and not ctl.offer
     asyncio.run(run())
 
 
@@ -156,11 +162,13 @@ def test_expired_gesture_does_not_strand_clients_on_a_consumed_offer(session):
     async def run():
         async with session() as ctl:
             token = ctl.offer
-            line = request(ctl)
+            client = peer(ctl)
+            line = edit(ctl)
             for _ in range(5):
                 advance(ctl)
             assert ctl.offer == token
-            assert await exchange(ctl, line) == b"declined " + line
+            send(ctl, client, line)
+            assert reply(client)["error"] == "openapollo.panel_declined"
             assert not ctl.offer and not ctl.invalid
             advance(ctl)
             assert ctl.offer and ctl.offer != token
@@ -172,7 +180,12 @@ def test_lost_client_after_definitive_refusal_does_not_disable_controls(session)
     async def run():
         async with session() as ctl:
             ctl.write.return_value = False
-            await exchange(ctl, request(ctl), drain=OSError("client gone"))
+            client = peer(ctl)
+            client.writer.drain.side_effect = OSError("client gone")
+            send(ctl, client, edit(ctl))
+            await ctl.task
+            client.writer.drain.assert_awaited_once()
+            assert reply(client)["error"] == "openapollo.panel_declined"
             assert not ctl.invalid
             advance(ctl)
             assert ctl.offer
@@ -182,10 +195,11 @@ def test_lost_client_after_definitive_refusal_does_not_disable_controls(session)
 def test_gap_hidden_motion_focus_and_same_generation_stop(session):
     async def run():
         async with session() as ctl:
-            stale = request(ctl)
+            client, stale, token = peer(ctl), edit(ctl), ctl.offer
             advance(ctl, steps=5)
-            assert ctl.offer and not ctl.offer.startswith(stale[:32].decode())
-            assert await exchange(ctl, stale) == b"declined " + stale
+            assert ctl.offer and ctl.offer != token
+            send(ctl, client, stale)
+            assert reply(client)["error"] == "openapollo.panel_declined"
             old = ctl.offer
             advance(ctl, since=49, manual=49)
             assert ctl.offer and ctl.offer != old
@@ -205,15 +219,17 @@ def test_gap_hidden_motion_focus_and_same_generation_stop(session):
 def test_manual_move_after_driver_receipt_before_first_sample_cancels_the_turn(session, latest):
     async def run():
         async with session() as ctl:
-            line = request(ctl)
-            task = asyncio.create_task(exchange(ctl, line))
-            await wait_pending(ctl, task)
+            client = peer(ctl)
+            original = ctl.offer
+            send(ctl, client, edit(ctl))
+            await wait_pending(ctl)
             advance(ctl, latest, since=44, manual=44)
             advance(ctl, latest, since=44, manual=44)
-            assert await task == b"changed " + line
+            await ctl.task
+            assert reply(client)["error"] == "openapollo.panel_changed"
             assert not ctl.invalid and not ctl.offer
             advance(ctl, latest, since=44, manual=44)
-            assert ctl.offer and not ctl.offer.startswith(line[:32].decode())
+            assert ctl.offer and ctl.offer != original
             assert ctl.write.call_count == 1
     asyncio.run(run())
 
@@ -222,14 +238,16 @@ def test_manual_move_after_driver_receipt_before_first_sample_cancels_the_turn(s
 def test_verified_result_superseded_before_reply(session, problem):
     async def run():
         async with session() as ctl:
-            line = request(ctl)
-            task = asyncio.create_task(exchange(ctl, line))
-            await wait_pending(ctl, task)
+            client = peer(ctl)
+            line = edit(ctl)
+            send(ctl, client, line)
+            await wait_pending(ctl)
             advance(ctl, HP, since=44)
             latest = {"hidden": HP, "reversal": BASE, "focus": HP.replace("unset", "monitor"),
                       "independent": HP.replace("dim 0", "dim 1")}[problem]
             advance(ctl, latest, since=45, manual=45)
-            assert await task == b"changed " + line
+            await ctl.task
+            assert reply(client)["error"] == "openapollo.panel_changed"
             assert not ctl.invalid and not ctl.offer
             advance(ctl, latest, since=45, manual=45)
             assert ctl.offer
@@ -246,13 +264,20 @@ def test_unknown_disables_edits_only(session, problem, monkeypatch):
             if problem == "io":
                 ctl.write.side_effect = OSError("ambiguous")
             failure = OSError("client lost") if problem == "lost-reply" else None
-            task = asyncio.create_task(exchange(ctl, request(ctl), drain=failure))
+            client = peer(ctl)
+            client.writer.drain.side_effect = failure
+            send(ctl, client, edit(ctl))
             if problem not in ("io", "timeout"):
-                await wait_pending(ctl, task)
+                await wait_pending(ctl)
                 advance(ctl, BASE if problem == "no-target" else HP,
                         since=44, steps=5 if problem == "gap" else 1)
                 advance(ctl, HP, since=0 if problem == "stop" else 44)
-            assert not await task or problem == "lost-reply"
+            await ctl.task
+            assert len(client.writer.frames) == 1
+            if problem == "lost-reply":
+                assert "next_panel" in reply(client)["parameters"]
+            else:
+                assert reply(client)["error"] == "openapollo.panel_unknown"
             advance(ctl, HP, since=44)
             assert ctl.invalid and not ctl.offer
             assert ctl.observer.state.get_value("/devices/0/DeviceOnline")
@@ -263,11 +288,14 @@ def test_unknown_disables_edits_only(session, problem, monkeypatch):
 def test_queued_worker_rechecks_before_driver(session, monkeypatch, reason):
     async def run():
         async with session() as ctl:
-            line = request(ctl)
+            client = peer(ctl)
+            line = edit(ctl)
 
             async def delay(fn, *args):
                 assert not ctl.offer and not ctl.idle.is_set()
-                assert not await exchange(ctl, line)
+                other = peer(ctl)
+                send(ctl, other, line)
+                assert reply(other)["error"] == "openapollo.panel_unknown"
                 if reason == "close":
                     ctl.close()
                 elif reason == "delay":
@@ -277,46 +305,30 @@ def test_queued_worker_rechecks_before_driver(session, monkeypatch, reason):
                 return fn(*args)
 
             monkeypatch.setattr(asyncio, "to_thread", delay)
-            assert await exchange(ctl, line) == b"declined " + line
+            send(ctl, client, line)
+            await ctl.task
+            assert reply(client)["error"] == "openapollo.panel_declined"
             assert ctl.idle.is_set()
             ctl.write.assert_not_called()
     asyncio.run(run())
 
 
-def test_existing_mute_observer_stays_one_way(session):
-    async def run():
-        async with session(PanelMute) as ctl:
-            prop = ctl.observer.state.get_prop_dict(ctl.property_path)
-            assert prop["panel_mute_only"] is True and prop["panel_backend"] == "twin-mkii-v1"
-            assert not await exchange(ctl, request(ctl))
-            assert not await exchange(ctl, (ctl.offer + " 0\n").encode())
-            ctl.write.assert_not_called()
-            line = (ctl.offer + " 1\n").encode()
-            task = asyncio.create_task(exchange(ctl, line))
-            await wait_pending(ctl, task)
-            advance(ctl, BASE.replace("mute 0", "mute 1"), since=0)
-            assert await task == b"applied " + line
-            ctl.write.assert_called_once_with(43, 6_300_000_000)
-            assert not ctl.offer
-    asyncio.run(run())
-
-
-def test_connection_cannot_switch_grants_while_reading(session):
+def test_same_peer_must_use_fresh_grant_after_rotation(session):
     async def run():
         async with session() as ctl:
-            # Even a complete request for the *new* grant cannot use an old connection.
-            sent = []
-
-            def receive(separator):
-                advance(ctl, since=44, manual=44)
-                sent.append(request(ctl))
-                return sent[0]
-
-            reader = Mock(readuntil=AsyncMock(side_effect=receive), read=AsyncMock(return_value=b""))
-            writer = Mock(uid=101, drain=AsyncMock())
-            await ctl._accept(reader, writer)
-            writer.write.assert_called_once_with(b"declined " + sent[0])
+            client, stale = peer(ctl), edit(ctl)
+            advance(ctl, since=44, manual=44)
+            fresh = edit(ctl)
+            send(ctl, client, stale)
+            assert reply(client)["error"] == "openapollo.panel_declined"
             ctl.write.assert_not_called()
+            send(ctl, client, fresh)
+            await wait_pending(ctl)
+            advance(ctl, HP, since=45, manual=44)
+            advance(ctl, HP, since=45, manual=44)
+            await ctl.task
+            assert reply(client)["parameters"]["next_panel"] == ctl.offer[:32]
+            ctl.write.assert_called_once_with(5, 192, 44, 6_400_000_000)
     asyncio.run(run())
 
 
@@ -335,8 +347,9 @@ def test_observation_and_exit_during_ioctl(session, shutdown):
 
         async with session() as ctl:
             ctl.write.side_effect = ioctl
-            line = request(ctl)
-            task = asyncio.create_task(exchange(ctl, line))
+            client = peer(ctl)
+            line = edit(ctl)
+            send(ctl, client, line)
             try:
                 await asyncio.wait_for(started.wait(), 1)
                 advance(ctl, HP, since=0)
@@ -352,58 +365,21 @@ def test_observation_and_exit_during_ioctl(session, shutdown):
             finally:
                 release.set()
             if shutdown:
-                assert not await task
+                await ctl.task
+                assert ctl.invalid and reply(client)["error"] == "openapollo.panel_unknown"
             else:
-                await wait_pending(ctl, task)
+                await wait_pending(ctl)
                 advance(ctl, HP, since=46, manual=46)
                 advance(ctl, HP, since=46, manual=46)
-                assert await task == b"changed " + line
+                await ctl.task
+                assert reply(client)["error"] == "openapollo.panel_changed"
             assert ctl.idle.is_set() and not ctl.offer
     asyncio.run(run())
 
 
-def test_unexpired_replay_after_owner_restart_is_unknown(session):
-    async def run():
-        async with session() as first:
-            line = request(first)
-            task = asyncio.create_task(exchange(first, line))
-            await wait_pending(first, task)
-            advance(first, HP, since=44)
-            advance(first, HP, since=44)
-            assert (await task).startswith(b"applied ")
-        async with session(initial=HP) as second:
-            assert panel_readback.time.now < int(line.split()[-1])
-            assert not await exchange(second, line)
-            second.write.assert_not_called()
-            assert second.offer and not second.invalid
-    asyncio.run(run())
-
-
-def peer(ctl, *, local=True):
-    writer = MemoryWriter()
-    writer.drain = AsyncMock()
-    writer.transport = Mock()
-    client = MixerClient(None, writer)
-    if local:
-        ctl.peers.add(writer)
-        client.panel_since = panel_readback.time.now
-    return client
-
-
-def send(ctl, client, request):
-    ctl.observer._feed_client_data(client, (request + "\0").encode())
-
-
-def edit(ctl, path, before="-74.0", target="0.0"):
-    nonce = ctl.offer[:32]
-    deadline = panel_readback.time.now + 2_000_000_000
-    return (f"set {path}?if_panel={nonce}&expected={before}&until_ns={deadline}"
-            f"&func_id=7 {target}")
-
-
 def test_engine_output_actions_and_confirmed_receipts(session):
     async def run():
-        async with session(engine=True) as ctl:
+        async with session() as ctl:
             state, profile = ctl.observer.state, ctl.observer.profile
             mon, hp = profile.mon, profile.hp
             controls = state.get_prop_dict(ctl.property_path)
@@ -436,7 +412,7 @@ def test_engine_output_actions_and_confirmed_receipts(session):
                 send(ctl, client, line)
                 assert not ctl.offer and not ctl.idle.is_set()
                 assert json.dumps(state.get_value(prop)) == before
-                await wait_pending(ctl, ctl.task)
+                await wait_pending(ctl)
                 ctl.write.assert_called_once_with(op, raw, generation, deadline)
                 sample = sample.replace(old, new)
                 advance(ctl, sample, since=generation + 1)
@@ -453,17 +429,19 @@ def test_engine_output_actions_and_confirmed_receipts(session):
                 ctl.write.reset_mock()
                 client.writer.frames.clear()
 
-        async with session(initial=sample, engine=True) as restarted:
+        async with session(initial=sample) as restarted:
+            assert panel_readback.time.now < deadline
             client = peer(restarted)
             send(restarted, client, line)
             assert decode(client.writer.frames, False)[0]["error"] == "openapollo.panel_unknown"
             restarted.write.assert_not_called()
+            assert restarted.offer and not restarted.invalid
     asyncio.run(run())
 
 
 def test_engine_only_canonical_requests_reach_reservation(session):
     async def run():
-        async with session(engine=True) as ctl:
+        async with session() as ctl:
             path = ctl.observer.profile.hp + "/CRMonitorLevel/value"
             line = edit(ctl, path)
             public, client = peer(ctl, local=False), peer(ctl)
@@ -471,7 +449,7 @@ def test_engine_only_canonical_requests_reach_reservation(session):
             assert "read-only" in decode(public.writer.frames, False)[0]["error"]
             for old, bad in [
                 (" 0.0", " 0"), (" 0.0", " -0.0"), (" 0.0", " -0.25"), (" 0.0", " 0.00"),
-                (" 0.0", " -96.5"), (" 0.0", " -1e0"), (" 0.0", ' "0.0"'), (" 0.0", " false"),
+                (" 0.0", " -96.5"), (" 0.0", " 0.5"), (" 0.0", " -1e0"), (" 0.0", ' "0.0"'), (" 0.0", " false"),
                 ("-74.0", "-074.0"), ("-74.0", "-74"), ("-74.0", "-74%2E0"),
                 ("&expected", "&expected=-74.0&expected"), ("&func_id", "&extra=1&func_id"),
                 ("CRMonitorLevel", "CRMonitorLevelTapered"), ("/value?", "?"), ("set ", "set  "),
@@ -479,6 +457,9 @@ def test_engine_only_canonical_requests_reach_reservation(session):
             ]:
                 send(ctl, client, line.replace(old, bad))
                 assert decode(client.writer.frames[-1:], False)[0]["error"] == "openapollo.panel_declined"
+            dim = ctl.observer.profile.mon + "/DimOn/value"
+            send(ctl, client, edit(ctl, dim, "false", "2"))
+            assert reply(client)["error"] == "openapollo.panel_declined"
             assert ctl.offer
             for before, target in [("-73.5", "0.0"), ("-74.0", "-74.0")]:
                 send(ctl, client, edit(ctl, path, before, target))
@@ -492,7 +473,7 @@ def test_engine_only_canonical_requests_reach_reservation(session):
 @pytest.mark.parametrize("case", ["changed", "draining", "disconnect", "ambiguous", "declined"])
 def test_engine_competing_requests_and_interrupted_continuation(session, case):
     async def run():
-        async with session(engine=True) as ctl:
+        async with session() as ctl:
             path = ctl.observer.profile.hp + "/CRMonitorLevel/value"
             nonce, line = ctl.offer[:32], edit(ctl, path)
             client, other = peer(ctl), peer(ctl)
@@ -513,7 +494,7 @@ def test_engine_competing_requests_and_interrupted_continuation(session, case):
             send(ctl, other, line.replace("func_id=7", "func_id=8"))
             assert decode(other.writer.frames, False)[0]["error"] == "openapollo.panel_unknown"
             if case not in ("ambiguous", "declined"):
-                await wait_pending(ctl, ctl.task)
+                await wait_pending(ctl)
                 advance(ctl, HP, since=44)
                 advance(ctl, HP, since=45, manual=45 if case == "changed" else 41)
             await ctl.task
@@ -540,18 +521,22 @@ def test_engine_competing_requests_and_interrupted_continuation(session, case):
 
 def test_engine_without_output_opt_in_stays_mute_only(session):
     async def run():
-        async with session(PanelMute, engine=True) as ctl:
+        async with session(PanelMute) as ctl:
             client = peer(ctl)
             state = ctl.observer.state
             assert state.get_prop_dict(ctl.property_path)["panel_mute_only"]
+            assert state.get_prop_dict(ctl.property_path)["panel_backend"] == "engine-v1"
             assert state.get_prop_dict(ctl.property)["panel_action"] == "mute-on"
             send(ctl, client, edit(ctl, ctl.observer.profile.hp + "/CRMonitorLevel/value"))
             assert decode(client.writer.frames, False)[0]["error"] == "openapollo.panel_declined"
             assert ctl.offer
             path = ctl.property + "/value"
+            send(ctl, client, edit(ctl, path, "true", "false"))
+            assert reply(client)["error"] == "openapollo.panel_declined"
+            ctl.write.assert_not_called()
             nonce = ctl.offer[:32]
             send(ctl, client, edit(ctl, path, "false", "true"))
-            await wait_pending(ctl, ctl.task)
+            await wait_pending(ctl)
             advance(ctl, BASE.replace("mute 0", "mute 1"), since=0)
             await ctl.task
             ctl.write.assert_called_once_with(43, 6_300_000_000)

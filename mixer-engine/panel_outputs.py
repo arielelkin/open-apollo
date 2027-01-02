@@ -39,23 +39,20 @@ def _raw_value(key, text):
 
 class PanelOutputs(LocalMonitor):
     profile_type = TwinMkII
-    metadata = dict(panel_backend="twin-mkii-outputs-v1")
-    pattern = re.compile(rb"([0-9a-f]{32}) (level|mute|hp|dim|mono) "
-                         rb"(0|[1-9][0-9]{0,2}) (0|[1-9][0-9]{0,2}) ([1-9][0-9]{0,18})\n")
+    metadata = dict(panel_backend="engine-v1")
 
-    def __init__(self, observer, path, write, *, engine=False):
-        super().__init__(observer, path, write, engine=engine)
-        if engine:
-            mon = observer.profile.mon
-            self.actions = {
-                mon + "/CRMonitorLevel/value": "level",
-                mon + "/Mute/value": "mute",
-                observer.profile.hp + "/CRMonitorLevel/value": "hp",
-                mon + "/DimOn/value": "dim",
-                mon + "/MixToMono/value": "mono",
-            }
-            for path, action in self.actions.items():
-                observer.state.get_prop_dict(path)["panel_action"] = action
+    def __init__(self, observer, path, write):
+        super().__init__(observer, path, write)
+        mon = observer.profile.mon
+        self.actions = {
+            mon + "/CRMonitorLevel/value": "level",
+            mon + "/Mute/value": "mute",
+            observer.profile.hp + "/CRMonitorLevel/value": "hp",
+            mon + "/DimOn/value": "dim",
+            mon + "/MixToMono/value": "mono",
+        }
+        for path, action in self.actions.items():
+            observer.state.get_prop_dict(path)["panel_action"] = action
         self.sample_ns = 0
         self.first_grant_ns = None
         self.pending = None
@@ -140,21 +137,6 @@ class PanelOutputs(LocalMonitor):
         self.started = True
         return self.write(operation, target, self.generation, deadline)
 
-    async def _request(self, writer, match, accepted):
-        line, nonce, key = match[0], match[1].decode(), match[2].decode()
-        before, target, deadline = map(int, match.groups()[2:])
-
-        def receipt(outcome, successor=None):
-            prefix = outcome + " " + (successor + " " if successor else "")
-            writer.write(prefix.encode() + line)
-
-        refused = self._reserve(nonce, key, before, target, deadline, accepted)
-        if not refused:
-            await self._finish(deadline, receipt, writer.drain)
-        elif refused != "unknown":
-            receipt(refused)
-            await writer.drain()
-
     def _reserve_engine(self, cmd, deadline):
         key = self.actions.get(cmd.path)
         if not key:
@@ -163,9 +145,9 @@ class PanelOutputs(LocalMonitor):
         target = _raw_value(key, json.dumps(cmd.value))
         if before is None or target is None:
             return "declined"
-        return self._reserve(cmd.raw_params["if_panel"], key, before, target, deadline, self.offer)
+        return self._reserve(cmd.raw_params["if_panel"], key, before, target, deadline)
 
-    def _reserve(self, nonce, key, before, target, deadline, accepted):
+    def _reserve(self, nonce, key, before, target, deadline):
         _, field, maximum = OUTPUTS[key]
         attempt = nonce, key, before, target, deadline
         now = _now()
@@ -175,7 +157,7 @@ class PanelOutputs(LocalMonitor):
         early = self.first_grant_ns is None or deadline - OUTPUT_TIMEOUT_NS < self.first_grant_ns
         if attempt in self.dispatched or (not current and (early or deadline <= now)):
             return "unknown"
-        if (self.busy or early or accepted != self.offer or not current
+        if (self.busy or early or not current
                 or before != self.baseline[field] or target > maximum or target == before
                 or not self.output_ready() or not fresh_dispatch(now, deadline)):
             # A client treats even a declined gesture as consumed. A new

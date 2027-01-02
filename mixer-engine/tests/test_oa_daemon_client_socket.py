@@ -122,6 +122,11 @@ def test_engine_receipt(session, capsys, reply, result):
 
 @pytest.mark.parametrize("prop, update", [
     ("PanelControls", {"panel_backend": "twin-mkii-v1"}),
+    ("PanelControls", {"type": "bool"}), ("PanelControls", {"readonly": 1}),
+    ("PanelControls", {"panel_mute_only": 1}),
+    ("PanelControls", {"value": NONCE.upper() + " mute"}),
+    ("PanelControls", {"value": NONCE + " mute\n"}),
+    ("PanelControls", {"value": NONCE + " mute level"}),
     ("PanelControls", {"panel_control": 1}), ("PanelControls", {"value": ""}),
     ("PanelReadOnly", {"value": False}), ("DeviceOnline", {"value": False}),
     ("outputs/4/DimOn", {"panel_action": "dim"}),
@@ -181,11 +186,23 @@ def test_engine_wire_time_follows_pulse_and_receipt_counts_setup(client, session
     assert json.loads(capsys.readouterr().out)["result"] == ("unknown" if late else "confirmed")
 
 
-@pytest.mark.parametrize("bad", ["peer", "parent", "mode", "missing"])
+@pytest.mark.parametrize("bad", ["peer", "root", "parent", "mode", "missing", "replaced"])
 def test_engine_checks_socket_before_sending(client, local, monkeypatch, bad):
     path = local.getsockname()
-    if bad == "peer":
-        monkeypatch.setattr(client.struct, "unpack", lambda *_: (1, 0, 0))
+    if bad in ("root", "peer"):
+        uid = 0 if bad == "root" else os.getuid() + 1
+        monkeypatch.setattr(client.struct, "unpack", lambda *_: (1, uid, 0))
+    elif bad == "replaced":
+        connect = socket.socket.connect
+
+        def replace_endpoint(channel, address):
+            connect(channel, address)
+            os.unlink(address)
+            with socket.socket(socket.AF_UNIX) as replacement:
+                replacement.bind(address)
+                os.chmod(address, 0o600)
+
+        monkeypatch.setattr(socket.socket, "connect", replace_endpoint)
     elif bad == "parent":
         os.chmod(os.path.dirname(path), 0o755)
     elif bad == "mode":
@@ -193,12 +210,14 @@ def test_engine_checks_socket_before_sending(client, local, monkeypatch, bad):
     else:
         os.unlink(path)
     assert client.main(["--engine-socket", path, "panel", "--mute"]) == 2
-    if bad == "peer":
+    if bad in ("peer", "root", "replaced"):
         with local.accept()[0] as peer:
             assert peer.recv(1) == b""
 
 
 @pytest.mark.parametrize("args", [
+    ["panel", "--mute-on", "/x"], ["panel", "--output", "/x", "mute", "on"],
+    ["panel", "--mute-o", "/x"], ["panel", "--out", "/x", "mute", "on"],
     ["panel", "--set-output", "level", "-1"],
     ["panel", "--mute"], ["--engine", "/x", "panel"], ["--engine-socket", "relative", "panel"],
     *[["--engine-socket", "/x", *tail] for tail in [
@@ -208,7 +227,14 @@ def test_engine_checks_socket_before_sending(client, local, monkeypatch, bad):
         ["panel", "--set-output", "mute", "on", "--watch"],
         ["panel", "--set-output", "mute", "on", "--set-output", "mute", "off"],
         ["panel", "--set-output", "dim", "on", "--mute"],
-        ["panel", "--set-output", "mono", "true"],
+        ["panel", "--set-output", "mute", "on", "--meters"],
+        ["panel", "--set-output", "mute", "on", "--device", "0"],
+        ["panel", "--set-output", "mono", "1"],
+        ["panel", "--set-output", "mute", "true"],
+        ["panel", "--set-output", "dim", "OFF"],
+        ["panel", "--set-output", "hp", "0.5"],
+        ["panel", "--set-output", "hp", "nan"],
+        ["panel", "--set-output", "level", "-96.5"],
         ["panel", "--set-output", "hp", "-96.5"],
         ["panel", "--set-output", "level", "-1.25"],
         ["panel", "--set-output", "gain", "on"],
@@ -251,7 +277,12 @@ def test_engine_set_output_requires_full_offer(session, capsys):
 
 
 @pytest.mark.parametrize("prop, update", [
+    ("PanelControls", {"panel_backend": "twin-mkii-outputs-v1"}),
     ("PanelControls", {"panel_mute_only": False}),
+    ("PanelControls", {"value": NONCE + OUTPUTS + " gain"}),
+    ("outputs/4/Mute", {"type": "int"}),
+    ("outputs/5/CRMonitorLevel", {"value": 0.5}),
+    ("outputs/4/CRMonitorLevel", {"value": -96.5}),
     ("PanelControls", {"value": NONCE + " outputs level mute hp dim"}),
     ("PanelControls", {"value": ""}),
     ("outputs/4/Mute", {"value": True}),
@@ -279,6 +310,9 @@ def test_engine_requires_all_five_actions(session, outputs, observer, capsys, pr
     ("hp", "-83.5", -74.0, -83.5),
     ("mute", "off", True, False),
     ("mute", None, False, True),
+    ("mute", "on", False, True),
+    ("dim", "off", True, False),
+    ("mono", "on", False, True),
     ("dim", "on", False, True),
     ("mono", "off", True, False),
 ])
@@ -309,7 +343,7 @@ def test_engine_measured_output(session, outputs, observer, capsys, key, setting
 
 
 @pytest.mark.parametrize("scenario", [
-    "declined", "changed", "unknown", "bad type", "missing successor", "replay", "wrong grant",
+    "declined", "changed", "unknown", "lost", "withdrawn", "bad type", "missing successor", "replay", "wrong grant",
     "wrong value", "no progress", "offline", "superseded", "other movement", "late",
 ])
 def test_engine_output_never_assumes_success(client, session, outputs, observer, monkeypatch, capsys, scenario):
@@ -323,6 +357,8 @@ def test_engine_output_never_assumes_success(client, session, outputs, observer,
         return dict(path="/MeterPulse/value", data=tick["value"])
 
     def applied():
+        if scenario == "lost":
+            return [None]
         if scenario in ("declined", "changed", "unknown"):
             return [dict(path=PATH, parameters=PARAMS, error="openapollo.panel_" + scenario)]
         params = dict(PARAMS, next_panel=NEXT)
@@ -334,6 +370,8 @@ def test_engine_output_never_assumes_success(client, session, outputs, observer,
         if scenario in ("bad type", "missing successor", "replay"):
             return [receipt, None]
         outputs["value"] = ("c" * 32 if scenario == "wrong grant" else NEXT) + OUTPUTS
+        if scenario == "withdrawn":
+            outputs["value"] = ""
         state.get_prop_dict(PATH)["value"] = scenario != "wrong value"
         return [receipt, pulse()]
 
@@ -341,7 +379,7 @@ def test_engine_output_never_assumes_success(client, session, outputs, observer,
         nonlocal now
         if tag == 4 and scenario == "late":
             now += 2_000_000_000
-        if tag != 3 or scenario in ("wrong grant", "wrong value"):
+        if tag != 3 or scenario in ("wrong grant", "wrong value", "withdrawn"):
             return []
         if scenario == "no progress":
             return [dict(path="/MeterPulse/value", data=tick["value"]), None]

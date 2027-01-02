@@ -49,7 +49,8 @@ is off by default. It requires a matching opt-in driver and an already
 running cold duplex session. It has only been exercised in software.
 Keep ordinary observation passive. Do not start a second owner.
 
-For the shared mixer connection, use one observer with
+Run the observer as an ordinary non-root user with access to the card's
+ALSA control node. For the shared mixer connection use
 `--observe-panel CARD --engine-socket PATH`. Give the socket an absolute
 path in a private directory owned by the account running the observer
 (mode 0700). The same account can use any combination of these clients.
@@ -71,21 +72,6 @@ change. A receipt and a fresh observation are distinct. If a command is
 unconfirmed, check the panel before further action. The service keeps
 readback available after disabling writes. A local connection failure
 doesn't switch clients to another device or TCP.
-
-### Earlier single-command interface
-
-For a separately authorized check, the ordinary user who has access to
-that card's ALSA control node starts the observer with both
-`--observe-panel CARD` and `--panel-mute-socket PATH`. Use a new absolute
-socket path inside an owned, private directory of mode 0700. The owner
-locks the one volatile ALSA element. Engine and helper writes stay closed.
-
-The same user can explicitly request mute with
-`python3 tools/oa-daemon-client.py --port 4710 panel --mute-on PATH --json`.
-The Linux Console built with `panel-compat` accepts
-`--panel --engine 127.0.0.1:4710 --monitor-socket PATH` for the same action.
-Neither `--writes` nor connecting to TCP grants access. The two ordinary
-layouts continue to show observed state without this socket.
 
 A successful result means MON mute was read back. Headphones are unaffected.
 A physical unmute can lead to another offer. No client should replay a
