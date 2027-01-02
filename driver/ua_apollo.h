@@ -1559,7 +1559,8 @@ struct ua_mkii_output {
 	struct ua_mkii_setting batch[3]; /* observable field first */
 	u64 pending;    /* exact settings expected on the zero pass */
 	unsigned int count, channel;
-	bool line;      /* addressed source at admission for gain */
+	bool preamp;    /* bind this edit to a physical input */
+	bool line;      /* source of that input at admission */
 	bool busy, published, failed;
 };
 

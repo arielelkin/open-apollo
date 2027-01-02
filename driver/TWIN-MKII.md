@@ -125,36 +125,47 @@ of either stream retires writes even if it restarts. Closing the owner
 does not restore levels. The streaming check below leaves all write
 options disabled.
 
-## Optional MIC and LINE gain
+## Optional MIC and LINE gain, low cut and polarity
 
-`mkii_gains=1` extends `mkii_outputs=1` on the same cold DUO profile.
+`mkii_preamps=1` extends `mkii_outputs=1` on the same cold DUO profile.
 It defaults off and module initialization rejects it without the output
-profile. The owner must lock the single CARD element `Twin MkII Panel`.
+profile. The owner must lock the single CARD element `Twin MkII Preamps`.
 It retains the five output operations, four INTEGER64 fields, original
-deadline and first uninterrupted duplex requirement. Operation 8 addresses
-physical input 1 and operation 9 addresses input 2. Both accept an absolute
-integer gain of 10–65 dB on the current MIC or LINE source. Encoder focus,
-MON mute and HP level do not select or limit a runtime gain edit. All cold
-provisioning checks still apply.
+deadline and first uninterrupted duplex requirement. Each operation sets
+an absolute value on the current MIC or LINE source of one physical input.
+Encoder focus, MON mute and HP level do not select or limit that edit.
+All cold provisioning checks still apply.
+
+| Operation | Input 1 ID | Input 2 ID | Target |
+| --- | --- | --- | --- |
+| Gain | 8 | 9 | Integer 10–65 dB |
+| LowCut | 12 | 13 | 0 off, 1 on |
+| Phase | 14 | 15 | 0 normal polarity, 1 inverted |
 
 Only this profile adds a row after `outputs since N manual M` in
 `mixer_state`. For example, `gains mask 3 raw 28 29` reports both inputs
 eligible with GainC codes for 37 and 38 dB from the same locked page.
-Bit 0 covers input 1 and bit 1 covers input 2. N equal to zero always
-withdraws both bits. Codes 1–56 map to 10–65 dB. Code 0 reads as zero
-and is an eligible starting point only on LINE. Codes 57–63 display as
-65 dB and never qualify. Always use the mask and raw evidence together.
+Bit 0 covers input 1 and bit 1 covers input 2 for all three operations.
+N equal to zero always withdraws both bits. Codes 1–56 map to 10–65 dB.
+Code 0 reads as zero and is an eligible starting point only on LINE.
+Codes 57–63 display as 65 dB and never qualify. Always use the mask and
+raw evidence together.
 
 Link, phantom power or a front Hi-Z connection still excludes the session
-from edits. Either relay transition withholds both gains. Custom or Unison
+from edits. Either relay transition withholds both preamps. Custom or Unison
 ownership withholds the affected input. Source or eligibility changes
 invalidate the previous generation even if the state changes back.
-The driver never switches sources or restores gains.
+The driver never switches sources or restores preamp settings.
 
-The waiter stages C, A and B together in settings 3, 17 and 16. At 65 dB
-the codes are 56, 55 and 55. It requires consumption of the complete batch
-and its zero pass, then two advancing observations of the exact GainC
-code. Only GainC has physical readback. Independent panel movement retires
+For gain the waiter stages C, A and B together in settings 3, 17 and 16.
+At 65 dB the codes are 56, 55 and 55. Only GainC has physical readback.
+Each switch uses one bit in setting 0. LowCut uses bits 4 and 10 and
+Phase uses bits 5 and 11 for inputs 1 and 2 respectively. The corresponding
+word 0 bits appear in the `switches` rows of `mixer_state`.
+
+The waiter requires consumption of the complete batch and its zero pass,
+then two advancing samples armed after both acknowledgements showing the
+exact GainC code or switch bit. Independent panel movement retires
 continuation. A different addressed source, lost eligibility, a third code
 or a reversal after publication retires all writes for this probe. Keep
 outputs isolated and follow the same abort procedure for any uncertainty.

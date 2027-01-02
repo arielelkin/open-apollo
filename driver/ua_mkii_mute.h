@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Included by ua_core.c. One write-only control, lease and transaction
- * for one-way mute, full-range outputs or outputs plus ordinary gains.
+ * for one-way mute, full-range outputs or outputs plus ordinary preamps.
  * The ordinary ALSA mixer and raw device stay closed on all profiles.
  */
 enum ua_mkii_operation {
@@ -11,13 +11,18 @@ enum ua_mkii_operation {
 	UA_MKII_MONO = 7,
 	UA_MKII_GAIN1 = 8,
 	UA_MKII_GAIN2 = 9,
+	/* 10 and 11 are retired. */
+	UA_MKII_LOWCUT1 = 12,
+	UA_MKII_LOWCUT2 = 13,
+	UA_MKII_PHASE1 = 14,
+	UA_MKII_PHASE2 = 15,
 };
 
 static enum ua_mkii_offer ua_mkii_profile(struct ua_device *ua)
 {
-	if (!ua->mkii_duplex || mkii_mute_on == mkii_outputs || (mkii_gains && !mkii_outputs))
+	if (!ua->mkii_duplex || mkii_mute_on == mkii_outputs || (mkii_preamps && !mkii_outputs))
 		return UA_MKII_NO_CONTROL;
-	if (mkii_gains)
+	if (mkii_preamps)
 		return UA_MKII_PANEL;
 	return mkii_outputs ? UA_MKII_OUTPUTS : UA_MKII_MUTE_ONLY;
 }
@@ -82,7 +87,7 @@ static bool ua_mkii_output_ready(struct ua_device *ua)
 }
 
 /* Global duplex admission excludes phantom, link and the front jack.
- * Either relay transition withholds both gains. Check raw GainC before
+ * Either relay transition withholds both preamps. Check raw GainC before
  * the display decoder clamps reserved codes to 65 dB.
  */
 static u32 ua_mkii_gain_mask(const struct ua_device *ua)
@@ -91,7 +96,7 @@ static u32 ua_mkii_gain_mask(const struct ua_device *ua)
 	unsigned int ch;
 	u32 mask = 0;
 
-	if (!mkii_gains || (rb[3] & (BIT(12) | BIT(13))))
+	if (!mkii_preamps || (rb[3] & (BIT(12) | BIT(13))))
 		return 0;
 	for (ch = 0; ch < 2; ch++) {
 		const struct ua_preamp_state *p = &ua->audio.preamp[ch];
@@ -108,7 +113,7 @@ static bool ua_mkii_source_ready(const struct ua_device *ua, u32 gain_mask)
 {
 	const struct ua_mkii_output *s = &ua->mkii_output;
 
-	return s->count == 1 || ((gain_mask & BIT(s->channel)) &&
+	return !s->preamp || ((gain_mask & BIT(s->channel)) &&
 		UA_RB_PREAMP_MICLINE(ua->mixer_rb_data[0], s->channel) == s->line);
 }
 
@@ -123,7 +128,7 @@ void ua_mkii_mute_observe(struct ua_device *ua)
 	const u32 *old = ua->audio.rb_synced, *rb = ua->mixer_rb_data;
 	u64 gen = ua->mixer_rb_generation;
 	bool continuous, other;
-	u32 gain_mask, delta, word, peer;
+	u32 gain_mask, delta, word;
 
 	if (!ua_mkii_profile(ua))
 		return;
@@ -132,9 +137,10 @@ void ua_mkii_mute_observe(struct ua_device *ua)
 	s->generation = gen;
 	gain_mask = ua_mkii_gain_mask(ua);
 	word = s->published ? field->index : 2;
-	peer = word == 2 ? 3 : 2;
-	other = old[0] != rb[0] || old[peer] != rb[peer] || old[6] != rb[6] ||
-		gain_mask != s->gain_mask;
+	other = (word != 0 && old[0] != rb[0]) ||
+		(word != 2 && old[2] != rb[2]) ||
+		(word != 3 && old[3] != rb[3]) ||
+		old[6] != rb[6] || gain_mask != s->gain_mask;
 	s->gain_mask = gain_mask;
 	delta = old[word] ^ rb[word];
 	if (mkii_outputs) {
@@ -418,11 +424,14 @@ static int ua_mkii_batch_encode(struct ua_device *ua, s64 op, s64 target)
 	struct ua_mkii_output *s = &ua->mkii_output;
 	unsigned int i;
 
-	if (op == UA_MKII_GAIN1 || op == UA_MKII_GAIN2) {
-		if (!mkii_gains || target < UA_PREAMP_GAIN_MIN_DB || target > UA_PREAMP_GAIN_MAX_DB)
+	s->preamp = true;
+	switch (op) {
+	case UA_MKII_GAIN1:
+	case UA_MKII_GAIN2:
+		if (!mkii_preamps || target < UA_PREAMP_GAIN_MIN_DB ||
+		    target > UA_PREAMP_GAIN_MAX_DB)
 			return -EINVAL;
 		s->channel = op - UA_MKII_GAIN1;
-		s->line = UA_RB_PREAMP_MICLINE(ua->mixer_rb_data[0], s->channel);
 		s->count = ARRAY_SIZE(params);
 		for (i = 0; i < s->count; i++) {
 			struct ua_mkii_setting *f = &s->batch[i];
@@ -432,11 +441,31 @@ static int ua_mkii_batch_encode(struct ua_device *ua, s64 op, s64 target)
 					      &f->index, &f->mask, &f->value))
 				return -EINVAL;
 		}
-	} else {
+		break;
+	case UA_MKII_LOWCUT1:
+	case UA_MKII_LOWCUT2:
+	case UA_MKII_PHASE1:
+	case UA_MKII_PHASE2: {
+		struct ua_mkii_setting *f = &s->batch[0];
+		u32 param = op <= UA_MKII_LOWCUT2 ? UA_PREAMP_PARAM_LOWCUT : UA_PREAMP_PARAM_PHASE;
+
+		if (!mkii_preamps || target < 0 || target > 1)
+			return -EINVAL;
+		s->channel = op == UA_MKII_LOWCUT2 || op == UA_MKII_PHASE2;
+		s->count = 1;
+		if (ua_preamp_setting(ua, s->channel, param, target,
+				      &f->index, &f->mask, &f->value) || f->index != 0)
+			return -EINVAL;
+		break;
+	}
+	default:
+		s->preamp = false;
 		s->count = 1;
 		if (ua_mkii_output_encode(ua, op, target, s->batch))
 			return -EINVAL;
 	}
+	if (s->preamp)
+		s->line = UA_RB_PREAMP_MICLINE(ua->mixer_rb_data[0], s->channel);
 	s->pending = 0;
 	for (i = 0; i < s->count; i++) {
 		const struct ua_mkii_setting *f = &s->batch[i];
@@ -490,7 +519,7 @@ int ua_mkii_mute_init(struct ua_device *ua)
 {
 	const struct snd_kcontrol_new control = {
 		.iface = SNDRV_CTL_ELEM_IFACE_CARD,
-		.name = mkii_gains ? "Twin MkII Panel" :
+		.name = mkii_preamps ? "Twin MkII Preamps" :
 			mkii_outputs ? "Twin MkII Outputs" : "Twin MkII MON Mute ON",
 		.access = SNDRV_CTL_ELEM_ACCESS_WRITE | SNDRV_CTL_ELEM_ACCESS_VOLATILE,
 		.info = ua_mkii_mute_info,

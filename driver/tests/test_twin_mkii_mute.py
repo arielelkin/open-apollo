@@ -9,8 +9,8 @@ def test_mkii_mute_on():
     audio = csrc.source('ua_audio.c')
     assert 'static bool mkii_outputs;' in core
     assert 'module_param(mkii_outputs, bool, 0444);' in core
-    assert 'static bool mkii_gains;' in core
-    assert 'module_param(mkii_gains, bool, 0444);' in core
+    assert 'static bool mkii_preamps;' in core
+    assert 'module_param(mkii_preamps, bool, 0444);' in core
     assert 'static bool mkii_mute_on;' in core
     assert 'module_param(mkii_mute_on, bool, 0444);' in core
     assert 'ua->mkii_duplex ? ua_mkii_mute_init(ua) : ua_mixer_init(ua)' in audio

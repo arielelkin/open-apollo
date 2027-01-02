@@ -96,7 +96,7 @@ static int atomic_cmpxchg(atomic_t *p, int old, int next)
 	return old;
 }
 static const char *mkii_duplex_bdf = "0000:01:00.0";
-static bool mkii_outputs, mkii_mute_on, mkii_gains;
+static bool mkii_outputs, mkii_mute_on, mkii_preamps;
 #define PCI_DEVICE_ID_UA_APOLLO 2
 #define PCI_VENDOR_ID_UA 0x1a00
 #define pci_name(p) ((p)->name)
@@ -207,7 +207,7 @@ int main(void)
 	check(3, UINT32_MAX, UINT32_MAX, 0, 1, 0);
 	mkii_outputs = true;
 	check(1, 0x1c03, 3, 0, 2, 1);
-	mkii_gains = true;
+	mkii_preamps = true;
 	check(1, 0x1c03, 3, 0, 2, 1);
 	check(1, 0x81c0b, 0x8000b, -ENODEV, 2, 0);
 	mkii_mute_on = true;
@@ -216,7 +216,7 @@ int main(void)
 	assert(ua_init() == -EINVAL);
 	mkii_mute_on = false;
 	assert(ua_init() == -EINVAL);
-	mkii_gains = false;
+	mkii_preamps = false;
 	mkii_outputs = true;
 	mkii_mute_on = true;
 	assert(ua_init() == -EINVAL);

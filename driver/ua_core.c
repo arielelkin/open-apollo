@@ -92,10 +92,10 @@ module_param(mkii_outputs, bool, 0444);
 MODULE_PARM_DESC(mkii_outputs,
 		 "Allow full-range MON and HP1 edits during the first Twin MkII DUO duplex run");
 
-static bool mkii_gains;
-module_param(mkii_gains, bool, 0444);
-MODULE_PARM_DESC(mkii_gains,
-		 "Extend mkii_outputs to ordinary MIC or LINE gain on the Twin MkII DUO");
+static bool mkii_preamps;
+module_param(mkii_preamps, bool, 0444);
+MODULE_PARM_DESC(mkii_preamps,
+		 "Extend mkii_outputs to Twin MkII DUO MIC or LINE gain, low cut and polarity");
 
 static bool full_shutdown;
 module_param(full_shutdown, bool, 0444);
@@ -5820,8 +5820,8 @@ static int __init ua_init(void)
 {
 	int ret;
 
-	if (mkii_gains && !mkii_outputs) {
-		pr_err(DRIVER_NAME ": mkii_gains requires mkii_outputs\n");
+	if (mkii_preamps && !mkii_outputs) {
+		pr_err(DRIVER_NAME ": mkii_preamps requires mkii_outputs\n");
 		return -EINVAL;
 	}
 	if (mkii_outputs && (mkii_mute_on || !mkii_duplex_bdf)) {
