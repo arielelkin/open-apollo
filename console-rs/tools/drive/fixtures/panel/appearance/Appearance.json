@@ -4,6 +4,8 @@
   },
   "views": {
     "Input-Line-Big": {},
+    "Input-HPF": {},
+    "Input-Phase": {},
     "Switch-Red-Tight-Kerning": {},
     "Switch-Tight-Kerning": {}
   }

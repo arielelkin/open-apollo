@@ -1277,11 +1277,14 @@ pub fn preamp_menu(model: &dyn MixerModel, strip: &Arc<str>) -> PopupMenu {
             }
         }
         m.header("Settings");
-        let t = |name: &str| sid(strip, Control::Preamp(name.into()));
-        m.push(PopupItem::new("Low Cut", t("low_cut")).ticked(p.low_cut).toggle());
-        m.push(PopupItem::new("Phase", t("phase")).ticked(p.phase).toggle());
-        m.push(PopupItem::new("+48V", t("48v")).ticked(p.phantom).enabled(p.phantom_enabled).toggle());
-        m.push(PopupItem::new("Pad", t("pad")).ticked(p.pad).enabled(p.pad_enabled).toggle());
+        for (label, name, on, enabled) in [
+            ("Low Cut", "low_cut", p.low_cut, true), ("Phase", "phase", p.phase, true),
+            ("+48V", "48v", p.phantom, p.phantom_enabled), ("Pad", "pad", p.pad, p.pad_enabled),
+        ] {
+            let id = model.switch_binding(sid(strip, Control::Preamp(name.into()))).id;
+            m.push(PopupItem { label: label.into(), enabled: enabled && id.is_some(), id,
+                               ticked: on, toggle: true, shortcut: None, command: None });
+        }
         m.header("Unison");
         match model.unison(&s) {
             InsertState::Empty => {

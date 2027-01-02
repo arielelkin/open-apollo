@@ -64,7 +64,7 @@ fn connect(mut store: Store, tree: Json, enabled: bool, outputs: bool, gains: bo
             local_socket: Some(path.clone()),
             allow_panel_mute: enabled,
             allow_panel_outputs: outputs,
-            allow_panel_gains: gains,
+            allow_panel_preamps: gains,
             allow_writes: true,
             send_identity: false,
             reconnect: false,
@@ -840,6 +840,103 @@ fn peer_gain_requires_stable_eligibility_and_no_intervening_focus_change() {
         store.apply([(GAIN1.into(), 10.0.into()), (CONTROLS.into(), format!("{NEXT} {MIXER}{new}").into())]);
         let after = store.panel_offer(role).unwrap();
         assert!(!after.continues(&before, PanelValue::Db(10.0), NEXT), "{old} -> {new} {focus}");
+    }
+}
+
+#[test]
+fn mixer_switches_resolve_only_offered_physical_paths() {
+    if !same_user() {
+        return;
+    }
+    let switches = |keys| {
+        let mut tree = mixer(keys);
+        let rows = &mut tree["children"]["devices"]["children"]["0"]["children"]["inputs"]["children"];
+        for (index, field, tag) in [("0", "Phase", "phase1"), ("3", "LowCut", "lowcut4"), ("3", "Phase", "phase4")] {
+            rows[index]["children"]["preamps"]["children"]["0"]["properties"][field] =
+                json!({"type":"bool","readonly":true,"panel_readback":true,"panel_action":tag,"value":false});
+        }
+        tree
+    };
+    let keys = " phase1 gain4 lowcut4";
+    let (mut store, _peer) = gains(switches(keys), false);
+    let role = PanelRole::LowCut(3);
+    let before = store.panel_offer(role).unwrap();
+    assert_eq!(before.property(), "/devices/0/inputs/3/preamps/0/LowCut");
+    assert_eq!(before.current(), PanelValue::Bool(false));
+    for action in [PanelRole::Phase(0), PanelRole::Gain(3), role] {
+        assert!(before.included(action));
+        assert!(store.panel_offer(action).is_some());
+    }
+    for withheld in [PanelRole::Gain(0), PanelRole::LowCut(0), PanelRole::Phase(3)] {
+        assert!(!before.included(withheld));
+        assert!(store.panel_offer(withheld).is_none());
+    }
+    assert!(store.request_panel(&before, PanelValue::Db(25.0), PanelGesture::begin()).is_err());
+    store.apply([(before.property().into(), true.into()), (CONTROLS.into(), format!("{NEXT} {MIXER}{keys}").into())]);
+    assert!(store.panel_offer(role).unwrap().continues(&before, PanelValue::Bool(true), NEXT));
+    for bad in [" lowcut1", " phase4 lowcut4", " phase4 phase4", " lowcut04", " phase2", " phase1 gain1"] {
+        assert!(gains(switches(bad), true).0.panel_offer(PanelRole::Mute).is_none(), "{bad}");
+    }
+    for (field, invalid) in [
+        ("type", json!("float")),
+        ("readonly", json!(false)),
+        ("value", json!(1)),
+        ("panel_readback", json!(false)),
+        ("panel_action", json!("lowcut1")),
+    ] {
+        let mut tree = switches(keys);
+        let input = &mut tree["children"]["devices"]["children"]["0"]["children"]["inputs"]["children"]["3"];
+        input["children"]["preamps"]["children"]["0"]["properties"]["LowCut"][field] = invalid;
+        assert!(gains(tree, true).0.panel_offer(role).is_none(), "{field}");
+    }
+}
+
+#[test]
+fn mixer_checks_withheld_readbacks_independently_of_the_switch_offer() {
+    if !same_user() {
+        return;
+    }
+    for (field, value, ok) in [
+        ("value", Json::Null, true),
+        ("value", json!(false), true),
+        ("value", json!(true), true),
+        ("value", json!(0), false),
+        ("readonly", json!(false), false),
+        ("type", json!("int"), false),
+    ] {
+        let mut tree = mixer(" gain1");
+        let other = &mut tree["children"]["devices"]["children"]["0"]["children"]["inputs"]["children"]["3"];
+        let sense = &mut other["children"]["preamps"]["children"]["0"]["properties"]["HiZ"];
+        *sense = json!({"value":false,"type":"bool","readonly":true,"panel_readback":true});
+        sense[field] = value;
+        assert_eq!(gains(tree, true).0.panel_offer(PanelRole::Gain(0)).is_some(), ok, "{field}");
+    }
+    for index in ["0", "1", "00"] {
+        let mut tree = mixer(" gain1");
+        let row = &mut tree["children"]["devices"]["children"]["0"]["children"]["inputs"]["children"]["6"];
+        row["children"]["preamps"]["children"][index]["properties"]["LowCut"] =
+            json!({"value":false,"type":"bool","readonly":true,"panel_readback":true});
+        assert!(gains(tree, true).0.panel_offer(PanelRole::Gain(0)).is_none(), "{index}");
+    }
+}
+
+#[test]
+fn malformed_sensor_or_flattened_alias_keeps_the_panel_passive() {
+    if !same_user() {
+        return;
+    }
+    for alias in [false, true] {
+        let mut tree = mixer(" gain1");
+        let input = &mut tree["children"]["devices"]["children"]["0"]["children"]["inputs"]["children"]["0"];
+        let props = &mut input["children"]["preamps"]["children"]["0"]["properties"];
+        if alias {
+            let gain = props["Gain"].clone();
+            input["properties"]["preamps/0/Gain"] = gain;
+        } else {
+            props["HiZ"] = json!({"value":true,"type":"bool","readonly":true,"panel_readback":1});
+        }
+        let (store, _peer) = gains(tree, true);
+        assert!(store.panel_offer(PanelRole::Gain(0)).is_none());
     }
 }
 

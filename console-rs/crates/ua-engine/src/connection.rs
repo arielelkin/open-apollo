@@ -107,9 +107,9 @@ pub struct Options {
     /// Opt in separately to a complete five-action output profile on that transport.
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
     pub allow_panel_outputs: bool,
-    /// Opt in to absolute gain on individually offered physical inputs.
+    /// Opt in to explicitly offered physical preamp changes.
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
-    pub allow_panel_gains: bool,
+    pub allow_panel_preamps: bool,
     /// Sent as `{"path":"client_id","data":…}` (Console sends `console`).
     pub client_id: String,
     /// 32 hex digits identifying this client machine, sent as `{"path":"networkID",…}`.
@@ -149,7 +149,7 @@ impl Default for Options {
             #[cfg(all(feature = "local-socket", target_os = "linux"))]
             allow_panel_outputs: false,
             #[cfg(all(feature = "local-socket", target_os = "linux"))]
-            allow_panel_gains: false,
+            allow_panel_preamps: false,
             client_id: "uaconsole".into(),
             network_id: random_network_id(),
             network_id_key: "networkID".into(),
@@ -181,7 +181,7 @@ impl Options {
         self.local_transport() && match permission {
             panel::Permission::MuteOn => self.allow_panel_mute,
             panel::Permission::Output => self.allow_panel_outputs,
-            panel::Permission::Preamp => self.allow_panel_gains,
+            panel::Permission::Preamp => self.allow_panel_preamps,
         }
     }
 

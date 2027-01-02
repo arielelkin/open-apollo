@@ -294,10 +294,10 @@ fn monitor_controller(ui: &mut Ui, model: &dyn MixerModel, view: &ViewState, bou
     super::monitor::monitor_knob(ui, model, "Monitor-Green", m.level, Rect::new(knob.x + 93.0, knob.y + 6.0, 77.0, 87.0));
     let lvl = mode.iter().find(|f| f.label == "LEVEL").map(|f| f.value_text()).unwrap_or_else(|| m.readout.clone());
     ui.text(&lvl, Ui::plain_style("Helvetica", 10.0, true, Rgba::WHITE.with_alpha(0.75)), Rect::new(knob.x + 99.0, knob.y + 76.0, 65.0, 12.0), Align::Center);
-    let mono = model.output_control(ControlId { strip: "monitor".into(), control: Control::MonitorMono });
-    ui.toggle("Switch", Some("MONO"), m.mono, mono.is_some(), Rect::new(knob.x + 186.0, knob.y + 32.0, 36.0, 36.0), mono, None);
-    let mute = model.output_control(ControlId { strip: "monitor".into(), control: Control::MonitorMute });
-    ui.toggle("Switch-Red", Some("MUTE"), m.mute, mute.is_some(), Rect::new(knob.x + 223.0, knob.y + 32.0, 36.0, 36.0), mute, None);
+    let mono = model.switch_binding(ControlId { strip: "monitor".into(), control: Control::MonitorMono });
+    ui.toggle("Switch", Some("MONO"), m.mono, mono.available, Rect::new(knob.x + 186.0, knob.y + 32.0, 36.0, 36.0), mono.id, None);
+    let mute = model.switch_binding(ControlId { strip: "monitor".into(), control: Control::MonitorMute });
+    ui.toggle("Switch-Red", Some("MUTE"), m.mute, mute.available, Rect::new(knob.x + 223.0, knob.y + 32.0, 36.0, 36.0), mute.id, None);
     // BASS MANAGEMENT / SPEAKER UTILITIES (`Tab-Section-Left` / `-Right`).
     let tab = view.settings.panel_tab.min(1);
     for (k, label) in ["BASS MANAGEMENT", "SPEAKER UTILITIES"].into_iter().enumerate() {

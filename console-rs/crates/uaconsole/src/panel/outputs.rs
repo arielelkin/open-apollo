@@ -86,7 +86,7 @@ pub(super) fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &E
     for (i, group) in groups.map(Some).chain(std::iter::once(None)).take(count).enumerate() {
         let left = x + i as f32 * width + 14.0;
         let mon = group.is_some_and(|out| out.knob == Some(PanelControl::Level));
-        let action = |kind| if mon { Button::new(mixer, kind) } else { Button::default() };
+        let action = |kind| if mon { mixer.surface_switch(kind) } else { Button::default() };
         let report = group.map(|out| &out.report);
         if let Some(out) = report && let Some(mute) = out.mute.as_deref() {
             let name = if mon { "MON" } else { &out.name };
@@ -94,7 +94,7 @@ pub(super) fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &E
             let row = Rect::new(left, 306.0, width - 28.0, 30.0);
             label(ui, Rect::new(left, row.y, caption, row.h), name, 12.0, TEXT, Align::Left);
             let button = action(PanelControl::Mute);
-            let muted_label = button.muted_label(mixer, mon && mixer.panel_mute_status_only(button.available));
+            let muted_label = muted_label(&button, mixer, mon && mixer.panel_mute_status_only(button.available));
             mute_button(ui, row, caption, state(mute), button, muted_label);
         }
 

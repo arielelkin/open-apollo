@@ -114,10 +114,10 @@ uses the same two views. A local connection is necessary only for its
 explicitly enabled physical controls. Existing network engines keep
 their existing transports and permissions. A window on either layout
 can follow changes made in the other one, the CLI or on the device.
-With the optional gain profile both views use the same measured dB steps
-for MIC and LINE. On that connection, the physical focus highlight can
+With the optional preamp profile both views use the same gain steps
+for MIC and LINE and can adjust low cut and polarity. Physical focus can
 move independently of the preamp you selected with the mouse or keyboard.
-The [gain workflow](../docs/twin-panel-observer.md#optional-mic-and-line-gain)
+The [preamp workflow](../docs/twin-panel-observer.md#optional-physical-preamp-controls)
 also describes current testing limits.
 
 Open **Audio FX** to inspect a strip. On a native mixer, click a slot

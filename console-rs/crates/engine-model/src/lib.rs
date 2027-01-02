@@ -931,17 +931,25 @@ impl MixerModel for EngineMixer {
         (!self.panel_locked()).then_some(rack::model::KnobBinding::Continuous(id))
     }
 
-    fn output_control(&self, id: ControlId) -> Option<ControlId> {
+    fn switch_binding(&self, id: ControlId) -> rack::model::SwitchBinding {
         if self.local_panel.is_some() {
             let kind = match id.control {
                 Control::MonitorMute => PanelControl::Mute,
                 Control::MonitorDim => PanelControl::Dim,
                 Control::MonitorMono => PanelControl::Mono,
-                _ => return None,
+                Control::Preamp(name) => {
+                    let Some(input) = self.input(&id.strip) else { return Default::default() };
+                    match &*name {
+                        "low_cut" => PanelControl::LowCut(input.index),
+                        "phase" => PanelControl::Phase(input.index),
+                        _ => return Default::default(),
+                    }
+                }
+                _ => return Default::default(),
             };
-            return self.local_control(kind);
+            return self.surface_switch(kind);
         }
-        (!self.panel_locked()).then_some(id)
+        if self.panel_locked() { Default::default() } else { id.into() }
     }
 
     fn cue_outputs(&self) -> Vec<CueOutput> {

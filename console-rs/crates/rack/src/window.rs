@@ -821,7 +821,8 @@ fn input_cell(ui: &mut Ui, model: &dyn MixerModel, s: &StripInfo, size: InsertSi
             ui.background("Secondary-Channel-Inserts-Background", Rect::new(4.0, 101.0 - dy, STRIP_W - 8.0, 131.0));
             ui.hit(Rect::new(0.0, 101.0 - dy, STRIP_W, 129.0), ControlId { strip: s.id.clone(), control: Control::PreampPlate }, HitKind::Tap);
             let gain = model.knob_binding(ControlId { strip: s.id.clone(), control: Control::Preamp("preamp_gain".into()) });
-            draw_preamp_bound(ui, layout, &state, &s.id, Rect::new(0.0, 101.0 - dy, STRIP_W, 129.0), gain);
+            draw_preamp_bound(ui, layout, &state, &s.id, Rect::new(0.0, 101.0 - dy, STRIP_W, 129.0),
+                              gain, |id| model.switch_binding(id));
         }
     } else if s.shows_sr_convert {
         let on = model.strip_menu_state(s).sr_convert.unwrap_or(false);

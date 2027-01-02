@@ -22,16 +22,17 @@ fn source_color(s: &str) -> Rgba {
 
 pub fn draw_preamp(ui: &mut Ui, layout_name: &str, state: &PreampState, strip: &Arc<str>, origin: Rect) {
     let id = ControlId { strip: strip.clone(), control: Control::Preamp("preamp_gain".into()) };
-    draw_preamp_bound(ui, layout_name, state, strip, origin, Some(crate::model::KnobBinding::Continuous(id)));
+    draw_preamp_bound(ui, layout_name, state, strip, origin, Some(crate::model::KnobBinding::Continuous(id)), Into::into);
 }
 
 pub(crate) fn draw_preamp_bound(
     ui: &mut Ui, layout_name: &str, state: &PreampState, strip: &Arc<str>, origin: Rect,
     gain: Option<crate::model::KnobBinding>,
+    bind: impl Fn(ControlId) -> crate::model::SwitchBinding,
 ) {
     let Some(layout) = ui.assets.layout(layout_name) else { return };
     let frames = layout.frames("default", origin.w, origin.h);
-    let id = |c: &str| Some(ControlId { strip: strip.clone(), control: Control::Preamp(c.into()) });
+    let id = |c: &str| bind(ControlId { strip: strip.clone(), control: Control::Preamp(c.into()) });
     ui.at(origin.x, origin.y, |ui| {
         for child in &layout.children {
             let Some(&r) = frames.get(&child.id) else { continue };
@@ -49,27 +50,34 @@ pub(crate) fn draw_preamp_bound(
                     };
                     ui.toggle(key, Some(&state.source), false, true, r, None, Some(source_color(&state.source)));
                     // Tap opens the MIC / LINE / HI-Z picker (`ViewState`, Popover::InputSource).
-                    if let Some(id) = id("input_source") {
+                    if let Some(id) = id("input_source").id {
                         ui.hit(r, id, crate::input::HitKind::Tap);
                     }
                 }
                 "input_source_button" => {
                     ui.toggle("Switch-Small", Some("IN"), false, true, r, None, None);
-                    if let Some(id) = id("input_source") {
+                    if let Some(id) = id("input_source").id {
                         ui.hit(r, id, crate::input::HitKind::Tap);
                     }
                 }
                 "preamp_db_gain" => ui.font_text("Small-Label-Font", &state.gain_text, r, Align::Center),
                 "48v" => {
                     let label = state.phantom_enabled.then_some("48V");
-                    ui.toggle("Input-48v", label, state.phantom, state.phantom_enabled, r, id("48v"), None)
+                    ui.toggle("Input-48v", label, state.phantom, state.phantom_enabled, r, id("48v").id, None)
                 }
                 "pad" => {
                     let label = state.pad_enabled.then_some("PAD");
-                    ui.toggle("Input-Pad", label, state.pad, state.pad_enabled, r, id("pad"), None)
+                    ui.toggle("Input-Pad", label, state.pad, state.pad_enabled, r, id("pad").id, None)
                 }
-                "low_cut" => ui.toggle("Input-HPF", None, state.low_cut, true, r, id("low_cut"), None),
-                "phase" => ui.toggle("Input-Phase", None, state.phase, true, r, id("phase"), None),
+                "low_cut" | "phase" => {
+                    let (key, active) = if child.id == "phase" {
+                        ("Input-Phase", state.phase)
+                    } else {
+                        ("Input-HPF", state.low_cut)
+                    };
+                    let target = id(&child.id);
+                    ui.toggle(key, None, active, target.available, r, target.id, None);
+                }
                 "auto_gain" => ui.toggle("Toggle-Yellow-Button", Some("AUTO-GAIN"), false, true, r, None, None),
                 // knob_focus, preamp_gain_background/bypass, secondary/tertiary plates, disabler:
                 // not drawn in the default state.

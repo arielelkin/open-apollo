@@ -49,6 +49,8 @@ pub enum PanelRole {
     Mono,
     /// Physical input index, including the hidden side of a linked strip.
     Gain(usize),
+    LowCut(usize),
+    Phase(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +69,8 @@ impl PanelRole {
             Self::Dim => "dim",
             Self::Mono => "mono",
             Self::Gain(index) => return format!("gain{}", index + 1),
+            Self::LowCut(index) => return format!("lowcut{}", index + 1),
+            Self::Phase(index) => return format!("phase{}", index + 1),
         }
         .to_owned()
     }
@@ -75,10 +79,14 @@ impl PanelRole {
         matches!(self, Self::Level | Self::Hp | Self::Gain(_))
     }
 
+    pub fn is_preamp(self) -> bool {
+        matches!(self, Self::Gain(_) | Self::LowCut(_) | Self::Phase(_))
+    }
+
     fn permission(self, mute_only: bool) -> Permission {
         if mute_only {
             Permission::MuteOn
-        } else if matches!(self, Self::Gain(_)) {
+        } else if self.is_preamp() {
             Permission::Preamp
         } else {
             Permission::Output
@@ -179,6 +187,7 @@ pub(super) struct Session {
     serial: u64,
     pub(super) updates: u64,
     actions: usize,
+    measured_inputs: Option<Vec<usize>>,
     movement: u64,
     grants: u64,
     // Keep retired tokens across reconnects. Eviction would make an old
@@ -199,11 +208,50 @@ impl Session {
     // Metadata only changes on a tree install or subtree refresh. Count
     // action tags here instead of walking the entire tree for every widget.
     pub(super) fn index_actions(&mut self, tree: &crate::Tree) {
-        self.actions = if tree.is_panel(0) {
-            tree.properties().filter(|(_, p)| p.extra.contains_key("panel_action")).count()
-        } else {
-            0
-        };
+        // The ordinary tree flattens names into paths. A raw "a/b" child
+        // can shadow a nested field, so it cannot identify a panel action.
+        // Likewise, a malformed sensor marker is not an absent sensor.
+        if !tree.is_panel(0)
+            || tree
+                .nodes()
+                .any(|(_, n)| n.children.iter().chain(&n.properties).any(|s| s.is_empty() || s.contains('/')))
+            || tree.properties().any(|(_, p)| p.extra.get("panel_readback").is_some_and(|v| !v.is_boolean()))
+        {
+            self.actions = 0;
+            self.measured_inputs = None;
+            return;
+        }
+        self.actions = tree.properties().filter(|(_, p)| p.extra.contains_key("panel_action")).count();
+        self.measured_inputs = Self::physical_inputs(tree);
+    }
+
+    fn physical_inputs(tree: &crate::Tree) -> Option<Vec<usize>> {
+        let mut inputs = Vec::new();
+        // Check the raw names before looking up parsed indices. A second
+        // entry named "00" would otherwise revalidate input "0".
+        for name in tree.children(INPUTS) {
+            let index = name.parse::<usize>().ok()?;
+            if index == usize::MAX || index.to_string() != *name {
+                return None;
+            }
+            let base = format!("{INPUTS}/{name}");
+            let mut observed = tree.panel_reports(&format!("{base}/IOType"));
+            for preamp in tree.children(&format!("{base}/preamps")) {
+                if ["Gain", "GainTapered", "Phase", "LowCut", "48V", "Pad", "HiZ"]
+                    .iter()
+                    .any(|field| tree.panel_reports(&format!("{base}/preamps/{preamp}/{field}")))
+                {
+                    if preamp != "0" {
+                        return None;
+                    }
+                    observed = true;
+                }
+            }
+            if observed {
+                inputs.push(index);
+            }
+        }
+        Some(inputs)
     }
 
     pub(super) fn retire(&mut self, value: Option<&Value>) {
@@ -245,7 +293,7 @@ pub struct PanelOffer {
     role: PanelRole,
     current: PanelValue,
     mute_only: bool,
-    gains: Option<Vec<usize>>,
+    preamps: Option<Vec<PanelRole>>,
 }
 
 // The private constructor only accepts finite, validated levels.
@@ -290,13 +338,13 @@ impl PanelOffer {
     /// Previous appearance only. A new request always needs its own live offer.
     pub fn included(&self, role: PanelRole) -> bool {
         match role {
-            PanelRole::Gain(n) => self.gains.as_ref().is_some_and(|inputs| inputs.contains(&n)),
+            _ if role.is_preamp() => self.preamps.as_ref().is_some_and(|actions| actions.contains(&role)),
             _ => !self.mute_only || role == PanelRole::Mute,
         }
     }
 
     pub fn has_preamps(&self) -> bool {
-        self.gains.is_some()
+        self.preamps.is_some()
     }
 
     pub fn same_session(&self, before: &Self) -> bool {
@@ -306,7 +354,7 @@ impl PanelOffer {
             && self.topology_revision == before.topology_revision
             && self.node_revision == before.node_revision
             && self.mute_only == before.mute_only
-            && self.gains == before.gains
+            && self.preamps == before.preamps
     }
 
     /// Check the observed successor against an applied receipt. The caller
@@ -503,54 +551,57 @@ impl Store {
             }
             revision = revision.max(self.path_revision(&path));
         }
-        // Metadata identifies every physical gain. The current offer grants
+        // Metadata identifies physical preamp actions. The current offer grants
         // only a subset, in physical input order. Source changes invalidate
         // a turn even when both preamps report the same gain.
-        let mut gains = None;
+        let mut preamps = None;
         if let Profile::Mixer(mut remaining) = profile {
             let count = fields.len();
             let mut eligible = Vec::new();
-            // Check the raw names before looking up parsed indices. A second
-            // entry named "00" would otherwise revalidate input "0".
-            for name in tree.children(INPUTS) {
-                let index = name.parse::<usize>().ok()?;
-                if index == usize::MAX || index.to_string() != *name {
-                    return None;
-                }
-                let base = format!("{INPUTS}/{name}");
-                let source = format!("{base}/IOType");
-                if !tree.panel_reports(&source)
-                    && !tree.panel_reports(&format!("{base}/preamps/0/Gain"))
-                    && !tree.panel_reports(&format!("{base}/preamps/0/GainTapered"))
-                {
-                    continue;
-                }
-                let preamp = topology.input(index)?.preamp.as_ref()?;
+            for &index in self.panel_session.measured_inputs.as_ref()? {
+                let input = topology.input(index)?;
+                let source = input.io_type_path();
+                let preamp = input.preamp.as_ref()?;
                 let io = typed(&source, "string")?.value.as_ref()?.as_str()?;
                 if !tree.panel_reports(&source) || !matches!(io, "Line" | "Mic") {
                     return None;
                 }
                 revision = revision.max(self.path_revision(&source));
-                let gain = Gain(index);
-                fields.push((gain, preamp.gain_db()));
-                let key = format!(" {}", gain.key());
-                if let Some(tail) = remaining.strip_prefix(&key)
-                    && (tail.is_empty() || tail.starts_with(' '))
+                let start = eligible.len();
+                // Gain identifies the physical lane. Other switches are
+                // optional per lane, independent of input numbering.
+                for (action, path) in
+                    [(Gain(index), preamp.gain_db()), (LowCut(index), preamp.low_cut()), (Phase(index), preamp.phase())]
                 {
-                    if (io == "Mic" && self.value(&preamp.gain_db()) == Some(&Value::Number(0.0)))
-                        || (tree.panel_reports(&preamp.hi_z())
-                            && typed(&preamp.hi_z(), "bool")?.value != Some(Value::Bool(false)))
+                    if action != Gain(index)
+                        && !self.property(&path).is_some_and(|p| p.extra.contains_key("panel_action"))
                     {
-                        return None;
+                        continue;
                     }
-                    remaining = tail;
-                    eligible.push(index);
+                    fields.push((action, path));
+                    if let Some(tail) = remaining.strip_prefix(&format!(" {}", action.key()))
+                        && (tail.is_empty() || tail.starts_with(' '))
+                    {
+                        remaining = tail;
+                        eligible.push(action);
+                    }
+                }
+                let active = eligible.len() != start;
+                if active && io == "Mic" && self.value(&preamp.gain_db()) == Some(&Value::Number(0.0)) {
+                    return None;
+                }
+                if tree.panel_reports(&preamp.hi_z()) {
+                    match typed(&preamp.hi_z(), "bool")?.value.as_ref()? {
+                        Value::Bool(false) => (),
+                        Value::Null | Value::Bool(true) if !active => (),
+                        _ => return None,
+                    }
                 }
             }
-            if fields.len() == count || !remaining.is_empty() || matches!(role, Gain(i) if !eligible.contains(&i)) {
+            if fields.len() == count || !remaining.is_empty() || (role.is_preamp() && !eligible.contains(&role)) {
                 return None;
             }
-            gains = Some(eligible);
+            preamps = Some(eligible);
         }
         // Every allowed action must appear exactly once, at its own role.
         if self.panel_session.actions != fields.len() {
@@ -587,7 +638,7 @@ impl Store {
             role,
             current,
             mute_only,
-            gains,
+            preamps,
         })
     }
 

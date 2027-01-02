@@ -551,6 +551,20 @@ pub struct HeadphoneOutput {
     pub options: Vec<String>,
 }
 
+/// A temporarily withdrawn switch may retain its appearance through a
+/// hardware edit. Only the current id is actionable.
+#[derive(Clone, Debug, Default)]
+pub struct SwitchBinding {
+    pub id: Option<ControlId>,
+    pub available: bool,
+}
+
+impl From<ControlId> for SwitchBinding {
+    fn from(id: ControlId) -> Self {
+        Self { id: Some(id), available: true }
+    }
+}
+
 /// Ordinary engine knobs use the displayed taper for interaction. For a
 /// physical encoder the origin can differ from its visual position.
 #[derive(Clone, Debug)]
@@ -622,9 +636,9 @@ pub trait MixerModel {
     fn records_pre_effects(&self, s: &StripInfo) -> bool;
     fn meters(&self, s: &StripInfo) -> MeterFrame;
     fn monitor(&self) -> MonitorState;
-    /// Bind an output action to the observed device, or leave it display-only.
+    /// Bind a switch to the observed device, or leave it display-only.
     /// Ordinary engine and preview controls keep their existing IDs.
-    fn output_control(&self, id: ControlId) -> Option<ControlId> { Some(id) }
+    fn switch_binding(&self, id: ControlId) -> SwitchBinding { id.into() }
     fn knob_binding(&self, id: ControlId) -> Option<KnobBinding> { Some(KnobBinding::Continuous(id)) }
     fn monitor_meters(&self) -> MeterFrame;
     /// Meter of the send at property node `node` (`…/sends/N`, as the Sends window addresses it).

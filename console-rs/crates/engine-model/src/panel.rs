@@ -186,20 +186,23 @@ impl EngineMixer {
         (!io.is_empty()).then(|| source_label(io))
     }
 
-    // The rack needs a complete PreampState. In the front-panel view each
-    // switch can be drawn independently as unavailable.
+    // A missing switch has no binding and stays dim on the rack. Never
+    // infer a false value for an advertised but unreadable hardware switch.
     pub(super) fn panel_preamp(&self, strip: &InputStrip) -> Option<PreampState> {
         let p = strip.preamp.as_ref()?;
+        let switch = |path: &str| {
+            if self.store.tree().panel_reports(path) { self.panel_flag(path) } else { Some(false) }
+        };
         let gain = self.panel_number(&p.gain())?;
         if !(0.0..=1.0).contains(&gain) { return None; }
         Some(PreampState {
             gain,
             gain_text: format!("{:.0} dB", self.panel_number(&p.gain_db())?),
             source: self.panel_source(strip)?,
-            phantom: self.panel_flag(&p.phantom())?,
-            pad: self.panel_flag(&p.pad())?,
-            low_cut: self.panel_flag(&p.low_cut())?,
-            phase: self.panel_flag(&p.phase())?,
+            phantom: switch(&p.phantom())?,
+            pad: switch(&p.pad())?,
+            low_cut: switch(&p.low_cut())?,
+            phase: switch(&p.phase())?,
             input_led: strip.meters.first().map_or(0.0, |lane| preamp_led(self.panel_meter(lane).level_db)),
             ..PreampState::default()
         })

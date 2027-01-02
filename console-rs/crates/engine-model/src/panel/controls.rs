@@ -187,6 +187,11 @@ impl EngineMixer {
         kind.ring_position(db)
     }
 
+    pub fn surface_switch(&self, kind: PanelControl) -> rack::model::SwitchBinding {
+        let id = self.surface_control(kind);
+        rack::model::SwitchBinding { available: id.is_some() || self.panel_was_enabled(kind), id }
+    }
+
     pub fn surface_control(&self, kind: PanelControl) -> Option<ControlId> {
         if self.local_panel.is_some() { return self.local_control(kind); }
         if self.panel_surface.source == Source::Observer { return self.panel_control(kind); }

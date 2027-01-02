@@ -183,23 +183,10 @@ fn meter(ui: &mut Ui, area: Rect, sample: Option<MeterReading>) {
           if r.clip { RED } else { TEXT }, Align::Right);
 }
 
-// A brief withdrawal during another control's readback changes only
-// hit testing. It must not repaint the whole mixer as unsupported.
-#[derive(Clone, Default)]
-struct Button {
-    id: Option<rack::ControlId>,
-    available: bool,
-}
+use rack::model::SwitchBinding as Button;
 
-impl Button {
-    fn new(mixer: &EngineMixer, kind: PanelControl) -> Self {
-        let id = mixer.surface_control(kind);
-        Self { available: id.is_some() || mixer.panel_was_enabled(kind), id }
-    }
-
-    fn muted_label(&self, mixer: &EngineMixer, mute_only: bool) -> &'static str {
-        if mute_only || (self.id.is_none() && stock_device(mixer).is_some()) { "MUTED" } else { "UNMUTE" }
-    }
+fn muted_label(button: &Button, mixer: &EngineMixer, mute_only: bool) -> &'static str {
+    if mute_only || (button.id.is_none() && stock_device(mixer).is_some()) { "MUTED" } else { "UNMUTE" }
 }
 
 // Keep the full row as the pointer and keyboard target, including any
@@ -273,7 +260,7 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         if mic_line && matches!(source.as_str(), "MIC" | "LINE") {
             // A MicLine grant changes the current source. Only its opposite
             // segment may consume it, including via keyboard navigation.
-            let target = Button::new(mixer, PanelControl::MicLine(index));
+            let target = mixer.surface_switch(PanelControl::MicLine(index));
             let half = (selector.w - 4.0) * 0.5;
             for (dx, name) in [(0.0, "MIC"), (half + 4.0, "LINE")] {
                 let r = Rect::new(selector.x + dx, selector.y, half, selector.h);
@@ -310,7 +297,7 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     let phase = if compact { Rect { x: x + 130., w: 48., ..row(1) } } else { Rect { x: x + 98., w: 80., ..row(2) } };
     // Stored phantom state remains visible when the source is LINE or HI-Z.
     if let Some(p) = strip.preamp.as_ref().filter(|p| mixer.surface_has(&p.phantom())) {
-        let button = Button::new(mixer, PanelControl::Phantom(index));
+        let button = mixer.surface_switch(PanelControl::Phantom(index));
         if button.id.is_none() { disabled.push((phantom, Hint::Phantom(index))); }
         let title = if !mixer.panel_only() && matches!(source.as_str(), "LINE" | "HI-Z") { "Mic 48V" } else { "48V" };
         switch(ui, phantom, title, flag(&p.phantom()), AMBER, button);
@@ -325,20 +312,20 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         // The conventional mixer folds a pair using the leader. The observer
         // instead reports and draws each physical link bit independently.
         let state = if linked { Some(true) } else { flag(&stereo).map(|value| stock.is_none() && value) };
-        let button = strip.preamp.as_ref().map(|_| Button::new(mixer, PanelControl::Link)).unwrap_or_default();
+        let button = strip.preamp.as_ref().map(|_| mixer.surface_switch(PanelControl::Link)).unwrap_or_default();
         if button.id.is_none() { disabled.push((link, Hint::Blocked(PanelControl::Link))); }
         switch(ui, link, "Stereo link", state, GREEN, button);
     }
     if let Some(p) = &strip.preamp {
         if mixer.surface_has(&p.phase()) {
-            switch(ui, phase, "Ø Inv", flag(&p.phase()), GREEN, Button::new(mixer, PanelControl::Phase(index)));
+            switch(ui, phase, "Ø Inv", flag(&p.phase()), GREEN, mixer.surface_switch(PanelControl::Phase(index)));
         }
         if mixer.surface_has(&p.low_cut()) {
-            switch(ui, cell(0), "Low cut", flag(&p.low_cut()), GREEN, Button::new(mixer, PanelControl::LowCut(index)));
+            switch(ui, cell(0), "Low cut", flag(&p.low_cut()), GREEN, mixer.surface_switch(PanelControl::LowCut(index)));
         }
         if mixer.surface_has(&p.pad()) {
             let mic = source == "MIC";
-            let pad = mic.then(|| Button::new(mixer, PanelControl::MicPad(index))).unwrap_or_default();
+            let pad = mic.then(|| mixer.surface_switch(PanelControl::MicPad(index))).unwrap_or_default();
             if pad.id.is_none() { disabled.push((cell(1), Hint::Blocked(PanelControl::MicPad(index)))); }
             switch(ui, cell(1), if mic { "Pad" } else { "Mic pad" }, flag(&p.pad()), GREEN, pad);
         }
@@ -363,8 +350,8 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         inserts::engine_chain(ui, monitor_row, mixer, strip);
         // A stock strip mute is not an independent hardware monitor send.
         if let Some(muted) = mixer.surface_input_mute(index) {
-            let button = Button::new(mixer, PanelControl::InputMute(index));
-            let muted_label = button.muted_label(mixer, false);
+            let button = mixer.surface_switch(PanelControl::InputMute(index));
+            let muted_label = muted_label(&button, mixer, false);
             mute_button(ui, mute_row, 0.0, Some(muted), button, muted_label);
         }
         return;
@@ -372,9 +359,9 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     if !direct { return; }
     if let Some((monitor, muted)) = mixer.panel_input_mix(index) {
         switch(ui, monitor_row, if chain { "Monitor" } else { "Input monitoring" }, Some(monitor), GREEN,
-               Button::new(mixer, PanelControl::InputMonitoring(index)));
+               mixer.surface_switch(PanelControl::InputMonitoring(index)));
         mute_button(ui, mute_row, 0.0, Some(muted),
-                    Button::new(mixer, PanelControl::InputMute(index)), "UNMUTE");
+                    mixer.surface_switch(PanelControl::InputMute(index)), "UNMUTE");
         return;
     }
     let active = mixer.panel_input_monitor(index);
@@ -881,7 +868,7 @@ mod tests {
                 for (muted, title) in [(None, "—"), (Some(false), "MUTE"), (Some(true), muted_title)] {
                     let mut ui = Ui::new(&assets);
                     let button = Button { id: has_action.then(|| id.clone()), available };
-                    let muted_label = button.muted_label(&mixer, mute_only);
+                    let muted_label = muted_label(&button, &mixer, mute_only);
                     mute_button(&mut ui, row, 78.0, muted, button, muted_label);
                     assert_eq!(ui.list.text_in(row).as_deref(), Some(title));
                     assert_eq!(ui.hit_rect(&id), (has_action && muted.is_some()).then_some(row));

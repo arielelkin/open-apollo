@@ -225,10 +225,10 @@ pub fn draw_monitor_column(ui: &mut Ui, model: &dyn MixerModel, view: &ViewState
                 button(ui, "Switch-Large", "ALT 1", opts.alt_selection == 1, Rect::new(8.0, y, 80.0, 40.0), Control::MonitorAlt(1), HitKind::Tap);
             }
         }
-        let mono = model.output_control(mid(Control::MonitorMono));
-        ui.toggle("Switch-Tight-Kerning", Some("MONO"), m.mono, mono.is_some(), Rect::new(8.0, st.mono_mute, 40.0, 40.0), mono, None);
-        let mute = model.output_control(mid(Control::MonitorMute));
-        ui.toggle("Switch-Red-Tight-Kerning", Some("MUTE"), m.mute, mute.is_some(), Rect::new(48.0, st.mono_mute, 40.0, 40.0), mute, None);
+        let mono = model.switch_binding(mid(Control::MonitorMono));
+        ui.toggle("Switch-Tight-Kerning", Some("MONO"), m.mono, mono.available, Rect::new(8.0, st.mono_mute, 40.0, 40.0), mono.id, None);
+        let mute = model.switch_binding(mid(Control::MonitorMute));
+        ui.toggle("Switch-Red-Tight-Kerning", Some("MUTE"), m.mute, mute.available, Rect::new(48.0, st.mono_mute, 40.0, 40.0), mute.id, None);
 
         gain_and_session(ui, model, &m, &opts, st.gain);
     });

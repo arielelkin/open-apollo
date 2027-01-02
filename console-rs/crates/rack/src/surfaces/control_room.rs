@@ -75,8 +75,8 @@ pub fn draw_control_room(ui: &mut Ui, model: &dyn MixerModel, r: Rect) {
         readout.color = Rgba::WHITE.with_alpha(0.75);
         ui.text(&opts.dim_readout, readout, ro, Align::Center);
         let dim = opts.dim.unwrap_or(false);
-        let dim_hit = model.output_control(mid(Control::MonitorDim));
-        ui.toggle("Switch-Large", Some("DIM"), dim, opts.dim.is_some() && dim_hit.is_some(), Rect::new(10.0, top + 88.0, 80.0, 40.0), dim_hit, None);
+        let dim_hit = model.switch_binding(mid(Control::MonitorDim));
+        ui.toggle("Switch-Large", Some("DIM"), dim, opts.dim.is_some() && dim_hit.available, Rect::new(10.0, top + 88.0, 80.0, 40.0), dim_hit.id, None);
         ui.fill(Rect::new(panel.x, top + 130.0, panel.w, 1.0), RULE);
         ui.font_text("CR-Label", "SOURCE", Rect::new(panel.x, top + 137.0, panel.w, 14.0), Align::Center);
         ui.toggle("Switch-Large", Some("MONITOR"), opts.cr_source == 0, true, Rect::new(10.0, top + 152.0, 80.0, 40.0), Some(mid(Control::CrSource(0))), None);

@@ -56,7 +56,7 @@ impl Controls {
         if let Some(p) = &mut self.pending {
             let interrupted = p.request.interrupted(store) && self.turn.take().is_some();
             let Some(result) = p.poll(store) else { return interrupted };
-            let gain = matches!(p.request.offer().role(), PanelRole::Gain(_));
+            let preamp = p.request.offer().role().is_preamp();
             self.pending = None;
             self.notice = match result {
                 Outcome::Continue(next) => {
@@ -67,7 +67,7 @@ impl Controls {
                     self.advance(store);
                     return true;
                 }
-                Outcome::Changed => Some(if gain { "Gain changed again" } else { "Output changed again" }),
+                Outcome::Changed => Some(if preamp { "Input changed again" } else { "Output changed again" }),
                 Outcome::Declined => Some("Edit declined"),
                 Outcome::Unknown => Some("Edit unconfirmed"),
                 Outcome::Done => None,
@@ -121,7 +121,7 @@ impl EngineMixer {
             local_socket: Some(path),
             allow_panel_mute: writes,
             allow_panel_outputs: writes,
-            allow_panel_gains: writes,
+            allow_panel_preamps: writes,
             send_identity: false,
             ..Default::default()
         };
@@ -288,6 +288,8 @@ mod live {
             PanelControl::Dim => PanelRole::Dim,
             PanelControl::Mono => PanelRole::Mono,
             PanelControl::Gain(index) => PanelRole::Gain(index),
+            PanelControl::LowCut(index) => PanelRole::LowCut(index),
+            PanelControl::Phase(index) => PanelRole::Phase(index),
             _ => return None,
         })
     }
@@ -301,6 +303,8 @@ mod live {
             PanelRole::Dim => (0, Control::MonitorDim),
             PanelRole::Mono => (0, Control::MonitorMono),
             PanelRole::Gain(index) => (index, Control::Preamp("preamp_gain".into())),
+            PanelRole::LowCut(index) => (index, Control::Preamp("low_cut".into())),
+            PanelRole::Phase(index) => (index, Control::Preamp("phase".into())),
         };
         let strip = format!(
             "surface/{index}/peer/{}/{}/{}/{}/{}/{}/{}",
@@ -373,11 +377,7 @@ mod live {
             match store.request_panel(&before, target, gesture) {
                 Ok(request) => {
                     self.pending = Some(Pending { request, next: None, sample: None });
-                    self.notice = Some(if matches!(before.role(), PanelRole::Gain(_)) {
-                        "Checking gain"
-                    } else {
-                        "Checking output"
-                    });
+                    self.notice = Some(if before.role().is_preamp() { "Checking input" } else { "Checking output" });
                 }
                 Err(_) => {
                     self.turn = None;
