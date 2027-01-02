@@ -876,3 +876,228 @@ def test_a_virtual_chain_carries_its_own_delays_and_leaves_the_analog_strips():
     assert backend.set_compensation('Short').status is Outcome.CONFIRMED
     assert driver.memory[backend._leases[slot(0, 14)].native.handle][1, 16] == 100
     assert driver.strips.record == (100,)*4
+
+
+def profiled_virtual_model(tmp_path, monkeypatch, compensation, *, staged=False):
+    """Run the real routing recipe on a synthetic bundle and in-memory DSP."""
+    import native_chain_composer as composer
+    import native_profiled_carrier_provider as profiled
+    from test_plugin_tables import Synthetic, synthetic_bundle
+
+    state, driver, backend, tx = virtual_model(compensation=compensation)
+    monkeypatch.setattr(profiled, '_emulator', lambda: Synthetic)
+    monkeypatch.setattr(profiled.ProfiledCarrierProvider, 'warm', lambda self: None)
+    bundle = synthetic_bundle(tmp_path, monkeypatch)
+    source = profiled.ProfiledCarrierProvider(bundle, 14, module_store=tmp_path)
+    backend.add_providers([source])
+    backend.composer = composer.compose
+    if staged:
+        # Exercise START even with this tiny test recipe.
+        monkeypatch.setattr(composer.ComposedChain, 'needs_staging', property(lambda self: True))
+        backend.start_staged = True
+    service = driver.service
+
+    def masked_writes(native, *, writes=(), read=None):
+        if writes:
+            driver.memory[native.handle].update(composer._shadow(writes))
+            return ()
+        return service(native, read=read)
+
+    driver.service = masked_writes
+    return state, driver, backend, tx, source.name
+
+
+def corrupt_route(driver, fault, *, active=True):
+    """Corrupt just the next chain, leaving the old allocation untouched."""
+    service = driver.service
+    target = driver.sequence + 1
+
+    def read_route(native, *, writes=(), read=None):
+        values = service(native, writes=writes, read=read)
+        if read and native.handle == target and (target in driver.active) == active:
+            memory = driver.memory[target]
+            row, word, _ = read
+            if fault == 'moving' and row == word == 0:
+                # The generic parameter verifier would learn this on its second read.
+                memory[0, 0] += 1
+                return (memory[0, 0], *values[1:])
+            if fault == 'last':
+                # The synthetic descriptor has a single private row per effect.
+                address = max(r for r, _ in memory), 4
+            else:
+                address = fault
+            if (row, word) == address:
+                return (values[0] ^ 4, *values[1:])
+        return values
+
+    driver.service = read_route
+
+
+@pytest.mark.parametrize('fault', [(0, 7), 'moving', (1, 4), 'last'])
+def test_virtual_route_mismatch_in_staging_prevents_start(tmp_path, monkeypatch, fault):
+    _, driver, backend, tx, name = profiled_virtual_model(tmp_path, monkeypatch, False, staged=True)
+    corrupt_route(driver, fault, active=False)
+    result = tx.load(slot(0, 14), name)
+    assert not result.committed and not result.quarantined
+    assert not any(c[0] == 'start' for c in driver.calls)
+    assert not driver.active and not driver.memory and not backend._leases
+
+
+def test_live_readback_excludes_running_effect_data(tmp_path, monkeypatch):
+    _, driver, backend, tx, name = profiled_virtual_model(tmp_path, monkeypatch, False, staged=True)
+    start = driver.start
+
+    def move_private_word(native):
+        start(native)
+        memory = driver.memory[native.handle]
+        memory[max(row for row, _ in memory), 0x10] += 1
+
+    driver.start = move_private_word
+    path = slot(0, 14)
+    assert tx.load(path, name).committed
+    row = backend._leases[path].provider.base_row
+    calls = driver.calls[driver.calls.index(('start', driver.sequence)) + 1:]
+    assert ('read', driver.sequence, (row, 4, 1)) in calls
+    assert not any(c[0] == 'read' and c[2][:2] == (row, 0x10) for c in calls)
+
+
+@pytest.mark.parametrize('compensation', [False, True])
+@pytest.mark.parametrize('pre', [False, True])
+@pytest.mark.parametrize('fault', [(0, 7), 'moving', (1, 4), 'last'])
+def test_virtual_route_mismatch_at_start_never_publishes(tmp_path, monkeypatch, compensation, pre, fault):
+    state, driver, backend, tx, name = profiled_virtual_model(tmp_path, monkeypatch, compensation, staged=True)
+    publish_record_pre(state, 14, pre)
+    corrupt_route(driver, fault)
+    result = tx.load(slot(0, 14), name)
+    assert not result.committed and not result.quarantined
+    assert state.get_value(slot(0, 14) + '/EffectName') == ''
+    assert ('start', driver.sequence) in driver.calls
+    assert driver.calls[-1] == ('destroy', driver.sequence)
+    assert not driver.active and not driver.memory and not backend._leases and not backend._pending
+
+
+@pytest.mark.parametrize('compensation', [False, True])
+@pytest.mark.parametrize('operation', ['add', 'remove'])
+@pytest.mark.parametrize('fault', [(0, 7), 'moving', (1, 4), 'last'])
+def test_virtual_route_mismatch_after_swap_restores_previous_chain(
+        tmp_path, monkeypatch, compensation, operation, fault):
+    state, driver, backend, tx, name = profiled_virtual_model(tmp_path, monkeypatch, compensation)
+    neighbor, path = slot(0, 14), slot(3, 14)
+    assert tx.load(path, name).committed
+    if operation == 'remove':
+        assert tx.load(neighbor, name).committed
+        # A reversal must verify the live MON setting, even though the old recipe was REC.
+        assert backend.set_record_tap(14, True).status is Outcome.CONFIRMED
+        publish_record_pre(state, 14, True)
+    previous = backend._chains[(14,)]
+    old = previous.native.handle
+    before = copy.deepcopy(state.root), copy.deepcopy(backend.publisher.helper.root)
+    driver.calls.clear()
+    corrupt_route(driver, fault)
+    result = tx.unload(neighbor) if operation == 'remove' else tx.load(neighbor, name)
+    assert not result.committed and not result.quarantined
+    assert (state.root, backend.publisher.helper.root) == before
+    assert backend._chains[(14,)] is previous and backend._leases == previous.leases
+    assert set(driver.memory) == driver.active == {old}
+    new = driver.sequence
+    assert [c for c in driver.calls if c[0] == 'swap'] == [('swap', old, new), ('swap', new, old)]
+    assert ('read', old, (0, 7, 1)) in driver.calls
+    assert driver.calls[-1] == ('destroy', new)
+    assert not backend._pending
+
+
+@pytest.mark.parametrize('compensation', [False, True])
+@pytest.mark.parametrize('fault', ['refused', 'io', 'session'])
+def test_virtual_exception_after_start_retires_or_quarantines(tmp_path, monkeypatch, compensation, fault):
+    state, driver, backend, tx, name = profiled_virtual_model(tmp_path, monkeypatch, compensation, staged=True)
+    service = driver.service
+
+    def fail_live_read(native, *, writes=(), read=None):
+        if read and native.handle in driver.active and fault != 'session':
+            raise OSError(errno.EBUSY if fault == 'refused' else errno.EIO, 'read failed')
+        return service(native, writes=writes, read=read)
+
+    driver.service = fail_live_read
+    backend.session_valid = lambda: fault != 'session' or not driver.active
+    path = slot(0, 14)
+    result = tx.load(path, name)
+    assert not result.committed and not backend._leases and state.get_value(path + '/EffectName') == ''
+    assert ('start', driver.sequence) in driver.calls
+    if fault == 'refused':
+        assert not result.quarantined and not driver.memory and not driver.active and driver.valid
+    else:
+        assert result.quarantined and tx.unresolved and not driver.valid
+        assert set(driver.memory) == driver.active == {driver.sequence}
+        calls = list(driver.calls)
+        assert tx.load(path, name).quarantined and driver.calls == calls
+
+
+@pytest.mark.parametrize('compensation', [False, True])
+@pytest.mark.parametrize('fault', ['refused', 'wrong_route'])
+def test_unconfirmed_reverse_swap_quarantines(tmp_path, monkeypatch, compensation, fault):
+    _, driver, backend, tx, name = profiled_virtual_model(tmp_path, monkeypatch, compensation)
+    path = slot(0, 14)
+    assert tx.load(path, name).committed
+    old = backend._leases[path]
+    corrupt_route(driver, (0, 7))
+    swap = driver.swap
+
+    def bad_reverse(current, candidate):
+        if candidate == old.native and fault == 'refused':
+            raise OSError(errno.EINVAL, 'reverse swap refused')
+        swap(current, candidate)
+        if candidate == old.native:
+            driver.memory[candidate.handle][0, 7] = 0
+
+    driver.swap = bad_reverse
+    result = tx.load(slot(2, 14), name)
+    assert not result.committed and result.quarantined and not driver.valid
+    assert len(driver.memory) == 2 and backend._leases == {path: old}
+    calls = list(driver.calls)
+    assert tx.unload(path).quarantined and driver.calls == calls
+
+
+def test_moving_route_during_compensation_change_restores_previous_graph(tmp_path, monkeypatch):
+    _, driver, backend, tx, name = profiled_virtual_model(tmp_path, monkeypatch, True)
+    path = slot(0, 14)
+    assert tx.load(path, name).committed
+    previous, strips = backend._leases[path], driver.strips
+    corrupt_route(driver, 'moving')
+    assert backend.set_compensation('Long').status is Outcome.FAILED
+    assert backend.compensation_setting == 'Medium' and driver.strips == strips
+    assert backend._leases[path] is previous
+    assert set(driver.memory) == driver.active == {previous.native.handle}
+
+
+def test_live_tap_readback_cannot_learn_a_transient_mismatch():
+    _, _, driver, backend, tx = model()
+    assert tx.load(slot(0), 'first').committed
+    service = driver.service
+    failed = []
+
+    def change_first_tap(native, *, writes=(), read=None):
+        values = service(native, writes=writes, read=read)
+        if read == (1, 4, 1) and not failed:
+            failed.append(read)
+            return (0,)
+        return values
+
+    driver.service = change_first_tap
+    assert backend.set_record_tap(2, True).status is Outcome.FAILED
+    memory = driver.memory[backend._leases[slot(0)].native.handle]
+    assert (memory[1, 4], memory[10, 4]) == (0, 4) and driver.valid
+
+
+@pytest.mark.parametrize('compensation', [False, True])
+def test_board_refusal_cannot_become_a_lease(tmp_path, monkeypatch, compensation):
+    state, driver, backend, tx, name = profiled_virtual_model(tmp_path, monkeypatch, compensation)
+
+    def deny(**kwargs):
+        raise PermissionError(errno.EACCES, 'board denied CREATE')
+
+    driver.create = deny
+    path = slot(0, 14)
+    result = tx.load(path, name)
+    assert not result.committed and result.quarantined and not backend.publisher.connected
+    assert state.get_value(path + '/EffectName') == ''
+    assert not driver.memory and not driver.active and not backend._leases

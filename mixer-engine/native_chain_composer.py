@@ -21,6 +21,14 @@ def _tap(flags, last, record_pre_effects):
     return flags | RECORD_TAP if last and not record_pre_effects else flags & ~RECORD_TAP
 
 
+def _tap_words(taps, record_pre_effects):
+    # In REC the strip tap comes from zero-filled storage. Verify it too.
+    words = {MON_TAP: RECORD_TAP if record_pre_effects else 0}
+    for index, (row, flags) in enumerate(taps):
+        words[row, 4] = _tap(flags, index == len(taps)-1, record_pre_effects)
+    return words
+
+
 def _blocks(commands):
     i = 0
     while i < len(commands):
@@ -184,9 +192,7 @@ class ComposedChain:
     def record_tap_plan(self, record_pre_effects):
         """The live UAD REC (False) / MON (True) flip: word 4 of m0 and of each effect, all
         outside the chain directory, so one SERVICE writes it on the running chain."""
-        words = {MON_TAP: RECORD_TAP if record_pre_effects else 0}
-        for index, (row, flags) in enumerate(self.taps):
-            words[row, 4] = _tap(flags, index == len(self.taps)-1, record_pre_effects)
+        words = _tap_words(self.taps, record_pre_effects)
         return ControlPlan(_writes(words), tuple((row, word, (value,)) for (row, word), value in sorted(words.items())),
                            {'RecordPreEffects': record_pre_effects}, None)
 
@@ -288,15 +294,15 @@ def compose(providers, *, channels, record_delay_samples=200,
                 resources.append(resource)
     commands = list(_write(0, head)) + commands
     check(rows, commands)
+    tap_words = _tap_words(taps, record_pre_effects)
     observations = [(0, 0, (0x40000000, count, count)), (0, 4, (0x22, 1+len(providers))),
-                    (1, 1, (count, count)), (1, 5, (active_capacity,)),
+                    (0, 7, (head[7],)), (1, 1, (count, count)), (*MON_TAP, (tap_words[MON_TAP],)),
+                    (1, 5, (active_capacity,)),
                     (1, 8, (monitor_delay_samples,)), (1, 16, (record_delay_samples,))]
-    if record_pre_effects:
-        observations.append((*MON_TAP, (RECORD_TAP,)))
     for index, effect in enumerate(effects):
         observations.extend(effect.observations())
         observations.extend(((effect.base_row, 1, (count, count)),
-                             (effect.base_row, 4, (_shadow(commands)[effect.base_row, 4],)),
+                             (effect.base_row, 4, (tap_words[effect.base_row, 4],)),
                              (0, 9+2*index, (render_ids[index],))))
     arguments = dict(render_id=render_ids[0], resources=tuple(resources), private_rows=tuple(rows),
                      dsp=1, input_pair=input_pair(channels),

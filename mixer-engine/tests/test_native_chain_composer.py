@@ -52,7 +52,12 @@ CASES = [(1, (0,), None), (2, (0,), None), (3, (0,), None), (4, (0,), None),
 
 
 def digest(chain):
-    return hashlib.sha256(repr((sorted(chain.arguments.items()), chain.observations)).encode()).hexdigest()[:16]
+    # Keep the original command and observation digests. Only these two new
+    # reads were absent from the recorded REC recipe.
+    added = ((0, 7, (native_carrier.MIC_CARRIER,)), (*ncc.MON_TAP, (0,)))
+    assert all(chain.observations.count(o) == 1 for o in added)
+    original = tuple(o for o in chain.observations if o not in added)
+    return hashlib.sha256(repr((sorted(chain.arguments.items()), original)).encode()).hexdigest()[:16]
 
 
 # Today's recipe (UAD REC), recorded before the record tap became a parameter.
@@ -153,6 +158,11 @@ def test_a_virtual_input_chain_carries_the_input_strip(providers, count, channel
     assert rows[6][2] == native_carrier.L(0, 8)                     # first effect root -> head[8]
     w, a = words(chain), words(analog)
     assert w[0, 7] == native_carrier.INPUT_CARRIER and a[0, 7] == native_carrier.MIC_CARRIER
+    for composed, image in ((chain, w), (analog, a)):
+        assert (0, 7, (image[0, 7],)) in composed.observations
+        taps = composed.record_tap_plan(pre).observations
+        assert len(taps) == count + 1 and all(o in composed.observations for o in taps)
+        assert all(image.get((row, word), 0) == value for row, word, (value,) in taps)
     assert {(r, k): v for (r, k), v in w.items() if r == 1} == {
         (1, 0): 0x40000000, (1, 1): len(channels), (1, 2): len(channels), (1, 5): 256,
         (1, 8): 0, (1, 16): 200, (1, 22): 0x3a888889, (1, 25): 0x3b83126f,

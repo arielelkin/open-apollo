@@ -41,6 +41,7 @@ class _Chain:
     leases: dict
     sources: dict
     composed: object = None
+    route: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,8 @@ class _Change:
     previous: _Chain | None
     candidate: _Chain
     activated: bool = False
+    swapped: bool = False
+    start_staged: bool = False
 
 
 @dataclass
@@ -112,17 +115,47 @@ class NativeChainBackend(NativePluginBackend):
 
     @staticmethod
     def _live_observations(composed):
-        """What to read back once a chain runs. Its whole startup was verified while it was
-        inactive (just created or staged); once the DSP runs it, plug-ins own some of those words
-        (delay pointers, LFO phases), so only the chain's own header words are checked: row 0 and
-        each effect's count and tap words, and the Mic strip's tap word (UAD MON)."""
-        effects = getattr(composed, 'effects', None)
-        if not effects:
-            return composed.observations
-        heads = {getattr(effect, 'base_row', None) for effect in effects}
-        live = tuple(o for o in composed.observations if o[0] == 0 or o[:2] == (1, 4)
+        """Only the chain directory and the strip and effect widths and taps stay fixed.
+        Other startup words can become delay pointers, LFO phases or other DSP state."""
+        heads = {getattr(effect, 'base_row', None) for effect in composed.effects} | {1}
+        return tuple(o for o in composed.observations if o[0] == 0
                      or (o[0] in heads and o[1] in (1, 4)))
-        return live or composed.observations
+
+    def _verify_route(self, native, observations):
+        # A moving routing word is a mismatch even if the handle was previously
+        # used by an effect that owned a dynamic word at the same address.
+        self._validate_observations(observations)
+        self._session()
+        for row, offset, expected in observations:
+            # A stereo provider can repeat a width already in the directory.
+            # Compare each span before a later read can overwrite its result.
+            words = self._read_spans(native, ((row, offset, expected),))
+            for i, value in enumerate(expected):
+                if words[row, offset + i] != value:
+                    raise ValueError(f'native route differs at row {row} word {offset + i}')
+        self._session()
+
+    def _verify_startup(self, chain):
+        observations = chain.composed.observations
+        if chain.route:
+            self._verify_route(chain.native, chain.route)
+            route = {(row, offset) for row, offset, _ in chain.route}
+            observations = tuple(o for o in observations if (o[0], o[1]) not in route)
+        if observations:
+            self._observe(chain.native, observations)
+
+    def _verify_live(self, chain):
+        if chain.route:
+            self._verify_route(chain.native, chain.route)
+        else:
+            # Preserve the readback contract for composers without header observations.
+            self._observe(chain.native, chain.composed.observations)
+
+    def _restore_swap(self, previous, candidate):
+        self._session()
+        self._swap(candidate.native, previous.native)
+        if previous.route:
+            self._verify_route(previous.native, previous.route)
 
     def _start(self, candidate):
         try:
@@ -231,7 +264,7 @@ class NativeChainBackend(NativePluginBackend):
                 candidate = self._compensation_io(self._create_candidate, startup, composed, sources,
                                                   ordered, previous, None, 0, retained)
                 candidates.append((previous, candidate))
-                self._observe(candidate.native, composed.observations)
+                self._verify_startup(candidate)
             record, monitor, capacity = [0]*4, [0]*4, [0]*4
             for item in inputs:
                 for channel in item.channels:
@@ -248,15 +281,16 @@ class NativeChainBackend(NativePluginBackend):
                 self._swap(previous.native, candidate.native)
                 swapped.append((previous, candidate))
             # Observe after activation as well, before replacing any row adapters.
-            for (_, _, composed, _, _, _), (_, candidate) in zip(prepared, candidates):
-                self._observe(candidate.native, self._live_observations(composed))
+            for _, candidate in candidates:
+                self._verify_live(candidate)
         except ValueError as error:
             # A confirmed readback/validation failure is reversible. Driver I/O
             # exceptions are handled separately because their effect is unknown.
             log.warning('native chain: compensation %r refused: %s', setting, error)
             try:
+                self._session()
                 for previous, candidate in reversed(swapped):
-                    self._compensation_io(self.driver.swap, candidate.native, previous.native)
+                    self._restore_swap(previous, candidate)
                 if strips_after is not None:
                     restored = self._compensation_io(self.driver.strip_delays, strips_after, record=strips_before.record,
                         monitor=strips_before.monitor, capacity=strips_before.capacity)
@@ -331,7 +365,7 @@ class NativeChainBackend(NativePluginBackend):
                 candidate = self._compensation_io(self._create_candidate, startup, composed, sources, ordered,
                     change.previous[key], change.slot if key == change.channels else None, serial, retained)
                 change.candidates[key] = candidate
-                self._observe(candidate.native, composed.observations)
+                self._verify_startup(candidate)
         except ValueError as error:
             log.warning('native chain: allocation refused on %s: %s', change.slot, error)
             return Outcome.FAILED
@@ -366,8 +400,8 @@ class NativeChainBackend(NativePluginBackend):
                 elif change.recipes[key][1].needs_staging:
                     # Nothing to swap from: route the staged chain itself.
                     self._start(candidate.native)
-            for key, candidate in change.candidates.items():
-                self._observe(candidate.native, self._live_observations(change.recipes[key][1]))
+            for candidate in change.candidates.values():
+                self._verify_live(candidate)
             change.activated = True
         except ValueError as error:
             log.warning('native chain: activation on %s refused: %s', change.slot, error)
@@ -380,8 +414,9 @@ class NativeChainBackend(NativePluginBackend):
 
     def _rollback_batch(self, change):
         try:
+            self._session()
             for key in reversed(change.swapped):
-                self._swap(change.candidates[key].native, change.previous[key].native)
+                self._restore_swap(change.previous[key], change.candidates[key])
             if change.strips_after is not None:
                 before = change.strips_before
                 restored = self._compensation_io(self.driver.strip_delays, change.strips_after,
@@ -493,11 +528,17 @@ class NativeChainBackend(NativePluginBackend):
             log.exception('native chain: record tap on input %d raised', channel)
             self.invalidate()
             return outcome(Outcome.INDETERMINATE, 'Record tap device operation unconfirmed')
+        # A later reversal must check the last confirmed live tap, which may
+        # have changed since this chain was composed.
+        updates = {(row, offset): values for row, offset, values in tap.observations}
+        chain.route = tuple((row, offset, updates.get((row, offset), values))
+                            for row, offset, values in chain.route)
         return outcome(Outcome.CONFIRMED)
 
     def _apply_tap(self, native, plan):
+        self._session()
         self._compensation_io(self.driver.service, native, writes=plan.writes)
-        self._observe(native, plan.observations)
+        self._verify_route(native, plan.observations)
 
     def _rebuild_record_tap(self, chain, pre):
         """The record delay moves with the tap: a new chain through the topology batch."""
@@ -777,7 +818,8 @@ class NativeChainBackend(NativePluginBackend):
             loaded = retained[slot] if slot in retained else view.initial(handle)
             self.publisher.validate(loaded)
             leases[slot] = _Lease(native, loaded, view)
-        return _Chain(tuple(composed.effects[0].channels), native, leases, sources, composed)
+        return _Chain(tuple(composed.effects[0].channels), native, leases, sources, composed,
+                      self._live_observations(composed))
 
     def _install(self, previous, candidate):
         if previous:
@@ -843,13 +885,12 @@ class NativeChainBackend(NativePluginBackend):
         except Exception:
             self.invalidate()
             return PrepareOutcome(Outcome.INDETERMINATE, detail='Native chain CREATE unconfirmed')
-        change = _Change(slot, previous, candidate)
-        change.start_staged = composed.needs_staging and not previous
+        change = _Change(slot, previous, candidate, start_staged=composed.needs_staging and not previous)
         self._pending[channels] = change
         prepared = PreparedPlugin(change, candidate.leases[slot].loaded,
                                   old.loaded.handle if old else None)
         try:
-            self._observe(candidate.native, composed.observations)
+            self._verify_startup(candidate)
         except Exception:
             return PrepareOutcome(Outcome.FAILED, prepared, 'Native chain initial readback unconfirmed')
         return PrepareOutcome(Outcome.CONFIRMED, prepared)
@@ -862,13 +903,18 @@ class NativeChainBackend(NativePluginBackend):
             return self._activate_batch(change)
         if self._pending.get(change.candidate.channels) is not change:
             return ActivateOutcome(Outcome.FAILED)
+        return self._activate_change(change)
+
+    def _activate_change(self, change):
         try:
             self._session()
             if change.previous:
                 self._current(change.previous)
                 self._swap(change.previous.native, change.candidate.native)
-            elif getattr(change, 'start_staged', False):
+                change.swapped = True  # a failed readback still needs a reverse swap
+            elif change.start_staged:
                 self._start(change.candidate.native)
+            self._verify_live(change.candidate)
             change.activated = True
         except ValueError as error:
             log.warning('native chain: activation on %s refused: %s', change.slot, error)
@@ -889,9 +935,13 @@ class NativeChainBackend(NativePluginBackend):
             return self._rollback_batch(change)
         if self._pending.get(change.candidate.channels) is not change:
             return RollbackOutcome(Outcome.INDETERMINATE)
+        return self._rollback_change(change)
+
+    def _rollback_change(self, change):
         try:
-            if change.previous and change.activated:
-                self.driver.swap(change.candidate.native, change.previous.native)
+            self._session()
+            if change.swapped:
+                self._restore_swap(change.previous, change.candidate)
             self.driver.destroy(change.candidate.native)
         except Exception:
             self.invalidate()
@@ -951,24 +1001,28 @@ class NativeChainBackend(NativePluginBackend):
         except Exception:
             self.invalidate()
             return RetireOutcome(Outcome.INDETERMINATE, handle)
-        native = candidate.native
+        change = _Change(slot, previous, candidate)
+        self._pending[previous.channels] = change
         try:
-            self._observe(native, composed.observations)
+            self._verify_startup(candidate)
         except Exception:
-            try:
-                self.driver.destroy(native)
-            except Exception:
-                self.invalidate()
-                return RetireOutcome(Outcome.INDETERMINATE, handle)
-            return RetireOutcome(Outcome.FAILED, handle, previous_retained=True,
-                                 detail='Surviving chain readback failed')
+            status = Outcome.FAILED
+        else:
+            status = self._activate_change(change).status
+        if status is Outcome.FAILED:
+            if self._rollback_change(change).status is Outcome.CONFIRMED:
+                return RetireOutcome(Outcome.FAILED, handle, previous_retained=True,
+                                     detail='Surviving chain activation or readback failed')
+            status = Outcome.INDETERMINATE
+        if status is not Outcome.CONFIRMED:
+            return RetireOutcome(Outcome.INDETERMINATE, handle)
         try:
-            self.driver.swap(previous.native, native)
             self._install(previous, candidate)
             self.driver.destroy(previous.native)
         except Exception:
             self.invalidate()
             return RetireOutcome(Outcome.INDETERMINATE, handle)
+        del self._pending[previous.channels]
         # Existing coordinator contract: terminal physical retirement precedes
         # empty publication. A later publication failure must quarantine, never
         # falsely claim rollback to this now destroyed allocation.
