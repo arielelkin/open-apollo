@@ -784,6 +784,7 @@ class MixerDaemon:
         self._native_busy = False
         self._native_waiting: list = []
         self._native_chain_ids = {}
+        self._published_native_inputs = None
         self._defer_chain_refresh = False
         self._chain_refresh_pending = False
         # Hosting asked for but not available yet (no cold start since the driver loaded, a rate
@@ -972,9 +973,15 @@ class MixerDaemon:
         self._publish_native_capabilities()
 
     def _chain_changed(self, path, value):
-        key = path.removesuffix('/value')
+        key = _native_property(path)
         if key in ('/NativePluginHosting', '/SampleRate', '/devices/0/DeviceOnline'):
             self._refresh_chain_ids()
+        elif (self._native_plugin_backend is not None and self.state.map_inputs
+              and re_mod.fullmatch(r'/devices/0/inputs/\d+/(Name|IOType)', key)):
+            # A duplicate label anywhere can affect both legs of a recipe.
+            inputs = self._native_plugin_backend.mapped_inputs()
+            if inputs != self._published_native_inputs:
+                self._publish_native_capabilities(inputs=inputs)
         elif key.endswith(('/Active', '/Stereo', '/RecordPreEffects', '/EffectName')):
             match = re_mod.fullmatch(r'/devices/0/inputs/([0-9]{1,2})/.+', key)
             if match and int(match[1]) in DSP_INPUTS:
@@ -1031,7 +1038,7 @@ class MixerDaemon:
                     and native.accepts_record_tap(first, value))
         return native.accepts_chain_edit(plugin_slot_from_path(path), value, status, if_plugin=if_plugin)
 
-    def _publish_native_capabilities(self):
+    def _publish_native_capabilities(self, *, inputs=None):
         """Advertise executable providers separately from catalogue and licence status.
 
         This is an optional Open Apollo extension. A missing extension keeps legacy
@@ -1059,15 +1066,30 @@ class MixerDaemon:
                     log.exception('Could not publish quarantine status for %s', path)
             return
         self._publish_license('/NativePluginHostingReason', '', 'string')
-        capabilities = native.capabilities()
+        if self.state.map_inputs:
+            if inputs is None:
+                inputs = native.mapped_inputs()
+            capabilities = native.capabilities(inputs=inputs)
+            # Generated maps can have matching physical inputs but no inserts.
+            # Many titles share each slot. Resolve its properties just once.
+            slots = {slot for cap in capabilities for slot in cap['slots']}
+            available = {slot for slot in slots
+                         if self.state.get_prop_dict(slot + '/EffectName') is not None
+                         and self.state.get_prop_dict(slot + '/EffectInstance') is not None}
+        else:
+            capabilities = native.capabilities()
+            available = None
+        self._published_native_inputs = inputs
         by_name = {}
         for cap in capabilities:
+            slots = [slot for slot in cap['slots'] if available is None or slot in available]
+            if not slots:
+                continue
             entry = by_name.setdefault(cap['name'], dict(
                 slots=[], mono=[], stereo=[], sample_rate=cap['sample_rate']))
-            entry['slots'].extend(slot for slot in cap['slots']
-                                  if slot not in entry['slots'])
+            entry['slots'].extend(slot for slot in slots if slot not in entry['slots'])
             layout = 'stereo' if len(cap.get('channels', [0])) == 2 else 'mono'
-            entry[layout].extend(slot for slot in cap['slots'] if slot not in entry[layout])
+            entry[layout].extend(slot for slot in slots if slot not in entry[layout])
         self._publish_license('/NativePluginHosting', True, 'bool')
         self._publish_license('/NativeMaxInstances', native.max_instances, 'int')
         self._publish_license('/NativeMaxInserts', getattr(native, 'max_inserts', 1), 'int')
@@ -5701,11 +5723,12 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
 
     # Wire up the hardware router (backend was opened above for device detection)
     hw_router = None
+    detected_model = descriptor_model(slug)
     if backend is not None:
         hw_router = HardwareRouter(
             backend, state, stereo_sends=args.stereo_sends,
             input_buses=descriptor_input_buses(slug),
-            model=descriptor_model(slug))
+            model=detected_model)
         # Per-model facts (monitor taper, engine feature flags)
         hw_router.set_model_data(load_descriptor(slug))
         # The settle mute uses OutputsAttenuate, which only some mixer
@@ -5723,7 +5746,10 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     native_backend = native_transactions = native_attach = plugin_maps = None
     native_preparing = {}
     native_reason = ""
-    if native_enabled:
+    if native_enabled and detected_model is None and not args.device_map:
+        native_reason = "Native hosting needs an identified device or an explicit --device-map"
+        log.warning("Native plug-in hosting off: %s", native_reason)
+    elif native_enabled:
         from plugin_native import load_provider, register_native
         try:
             if args.native_plugin_bundles:
@@ -5741,9 +5767,12 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
         native_preparing = (learn_native_defaults(providers)
                             if providers is not None and args.native_plugin_bundles else {})
         if providers is not None:
+            # Registration can be retried after the mixer starts using the router.
+            hw_router.bind_native_inputs()
+
             def native_attach():
                 return register_native(state, helper_tree, backend, providers,
-                                       mapped_virtual_buses=hw_router.mapped_virtual_buses if hw_router else None)
+                                       mapped_native_buses=hw_router.mapped_native_buses)
             try:
                 native_backend, native_transactions = native_attach()
             except Exception as error:

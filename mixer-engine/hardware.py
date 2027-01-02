@@ -419,7 +419,10 @@ def bus_id_for_input_name(name) -> int | None:
     m = _INPUT_NAME_RE.match(n)
     if not m:
         return None
-    kind, num = m.group(1), int(m.group(2))
+    try:
+        kind, num = m.group(1), int(m.group(2))
+    except ValueError:  # an invalid label can exceed Python's integer digit limit
+        return None
     if kind in ("ANALOG", "DANTE", "MADI"):
         if 1 <= num <= _ANALOG_BUS_COUNT:
             return num - 1
@@ -2616,6 +2619,8 @@ class HardwareRouter:
         # the Apollo x4 when nothing says otherwise
         from model_info import ModelInfo
         self.model = model or ModelInfo.x4()
+        # The default x4 init sequence is not evidence of an attached x4.
+        self._descriptor_inputs = model.inputs if model is not None else None
         if input_buses is None and model is not None:
             input_buses = dict(model.inputs)
         self._input_bus_overrides = {
@@ -2719,18 +2724,57 @@ class HardwareRouter:
         table = self._input_buses()
         return table[ch] if 0 <= ch < len(table) else None
 
-    def mapped_virtual_buses(self) -> dict[int, int]:
-        """Virtual inputs matching the device map, router and current tree."""
+    def bind_native_inputs(self) -> tuple:
+        """Bind physical routes before a saved mixer label can affect routing.
+        Never replace a table already in use, even if it conflicts with this map.
+        """
+        inputs = self.state_tree.map_inputs if self.state_tree else ()
+        mapped = tuple(self._bus_for_name(name) for name, _ in inputs)
+        if mapped and self._input_bus_table is None:
+            self._input_bus_table = mapped
+        return mapped
+
+    def mapped_native_buses(self) -> dict[int, int]:
+        """Unambiguous analog and Virtual routes shared by the map, model and live mixer."""
+        mapped = self.bind_native_inputs()
+        if not mapped:
+            return {}
         inputs = self.state_tree.map_inputs
-        mapped = [self._bus_for_name(name) for name, _ in inputs]
-        live = [self._bus_for_name(self._tree_value(f"/devices/0/inputs/{i}/Name/value"))
-                for i in range(len(inputs))]
+        names = [self._tree_value(f"/devices/0/inputs/{i}/Name/value") for i in range(len(inputs))]
+        live = [self._bus_for_name(name) for name in names]
+        # Console stores mono display labels in Name. Only an opaque label
+        # can inherit an analog route. A different bus name, even a malformed
+        # channel number, must not establish or disguise a conflicting route.
+        for i, name in enumerate(names):
+            if (live[i] is None and inputs[i][1] in ("Mic", "Line")
+                    and isinstance(name, str) and name.strip()
+                    and not _INPUT_NAME_RE.fullmatch(name.strip().upper())):
+                names[i] = inputs[i][0]
+                live[i] = mapped[i]
         routes = self._input_buses()
-        return {i: bus for i, bus in enumerate(mapped)
-                if inputs[i][1] == "Virtual" and bus is not None
-                and self._tree_value(f"/devices/0/inputs/{i}/IOType/value") == "Virtual"
-                and bus == live[i] == self._input_bus(i)
-                and mapped.count(bus) == live.count(bus) == routes.count(bus) == 1}
+        descriptor = self._descriptor_inputs
+        model_buses = [bus for _, bus in descriptor or ()]
+        result = {}
+        for i, (name, io_type) in enumerate(inputs):
+            bus = mapped[i]
+            if (type(bus) is not int or bus != live[i] or bus != self._input_bus(i)
+                    or mapped.count(bus) != 1 or live.count(bus) != 1 or routes.count(bus) != 1):
+                continue
+            # Dante and MADI share bus numbers with analog. Mic/Line selection
+            # and Hi-Z jack detection leave the physical analog route intact.
+            if 0 <= bus < _ANALOG_BUS_COUNT:
+                expected, roles = f"ANALOG {bus + 1}", ("Mic", "Line")
+            elif _VIRTUAL_BUS_BASE <= bus < _VIRTUAL_BUS_BASE + _VIRTUAL_BUS_COUNT:
+                expected, roles = f"VIRTUAL {bus - _VIRTUAL_BUS_BASE + 1}", ("Virtual",)
+            else:
+                continue
+            if descriptor is not None and (i >= len(descriptor) or descriptor[i] != (expected, bus)
+                                           or model_buses.count(bus) != 1):
+                continue
+            if (io_type in roles and self._tree_value(f"/devices/0/inputs/{i}/IOType/value") in roles
+                    and str(name).strip().upper() == str(names[i]).strip().upper() == expected):
+                result[i] = bus
+        return result
 
     # Output roles by IOType, then by name, then by who carries the monitor
     # level.  n counts outputs of a kind in map order: x4 outputs 14-17 are

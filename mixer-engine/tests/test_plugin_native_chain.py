@@ -833,7 +833,7 @@ def virtual_model(virtual_inputs=True, compensation=False):
                                  composer=delay_compose if compensation else compose,
                                  compensation_supported=compensation,
                                  stereo=True, replacement=True, virtual_inputs=virtual_inputs,
-                                 mapped_virtual_buses=lambda: {14: 0x18, 15: 0x19, 16: 0x1a, 17: 0x1b})
+                                 mapped_native_buses=lambda: {0: 0, 14: 0x18, 15: 0x19, 16: 0x1a, 17: 0x1b})
     return state, driver, backend, PluginTransactions(backend.publisher, backend)
 
 

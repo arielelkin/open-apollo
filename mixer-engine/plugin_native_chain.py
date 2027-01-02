@@ -559,11 +559,11 @@ class NativeChainBackend(NativePluginBackend):
             status = self._commit_batch(change)
         return status, '' if status is Outcome.CONFIRMED else 'Record tap rebuild unconfirmed'
 
-    def capabilities(self):
+    def capabilities(self, *, inputs=None):
         return [entry | {'slots': (entry['slots'] if '/preamps/' in entry['slots'][0]
                                   else [entry['slots'][0].rsplit('/', 1)[0] + '/' + str(i)
                                         for i in range(self.max_inserts)])}
-                for entry in super().capabilities()]
+                for entry in super().capabilities(inputs=inputs)]
 
     def chain_snapshot(self, first, leases):
         """Stable logical identities only. Recomposition keeps surviving loads."""
@@ -584,6 +584,9 @@ class NativeChainBackend(NativePluginBackend):
                    for (slot, _, layout), provider in self.providers.items()):
             return None
         chain = self._chains.get(channels)
+        # An owned chain must remain addressable for exact unload.
+        if not chain and not self.mapped_inputs().issuperset(channels):
+            return None
         if any(set(channels).intersection(other) for other in self._chains if other != channels):
             return None
         current = chain.leases if chain else {}
@@ -668,7 +671,7 @@ class NativeChainBackend(NativePluginBackend):
         provider = self.providers.get((slot.rsplit('/', 1)[0] + '/0', name, channels))
         if provider is None or provider.sample_rate != get('/SampleRate'):
             return False
-        if not self._mapped_layout(channels, self._virtual_routes()):
+        if not self.mapped_inputs().issuperset(channels):
             return False
         plugins, _ = state._resolve_path('/plugins')
         matches = [f'/plugins/{i}' for i in (plugins or {}).get('children', {})
@@ -840,8 +843,8 @@ class NativeChainBackend(NativePluginBackend):
         channels = self._channels(slot)
         if not channels or (len(channels) == 2 and not self.stereo):
             return PrepareOutcome(Outcome.FAILED, detail='Native input layout is unsupported')
-        if not self._mapped_layout(channels, self._virtual_routes()):
-            return PrepareOutcome(Outcome.FAILED, detail='Virtual route does not match the device map')
+        if not self.mapped_inputs().issuperset(channels):
+            return PrepareOutcome(Outcome.FAILED, detail='Input route does not match the device map')
         template_slot = slot.rsplit('/', 1)[0] + '/0'
         template = self.providers.get((template_slot, name, channels))
         if template is None:
