@@ -559,6 +559,26 @@ pub struct SwitchBinding {
     pub available: bool,
 }
 
+/// Session choices for the direct monitor path. Neither changes the recording.
+pub struct InputMonitorMix {
+    /// Physical send readback, independent of the two session flags.
+    pub effective: Option<bool>,
+    pub monitoring: bool,
+    pub muted: bool,
+    pub monitor: SwitchBinding,
+    pub mute: SwitchBinding,
+}
+
+impl InputMonitorMix {
+    pub fn send_label(&self) -> &'static str {
+        match self.effective {
+            Some(true) => "Send on",
+            Some(false) => "Send off",
+            None => "Send unknown",
+        }
+    }
+}
+
 impl From<ControlId> for SwitchBinding {
     fn from(id: ControlId) -> Self {
         Self { id: Some(id), available: true }
@@ -636,6 +656,7 @@ pub trait MixerModel {
     fn records_pre_effects(&self, s: &StripInfo) -> bool;
     fn meters(&self, s: &StripInfo) -> MeterFrame;
     fn monitor(&self) -> MonitorState;
+    fn input_monitor_mix(&self, _s: &StripInfo) -> Option<InputMonitorMix> { None }
     /// Bind a switch to the observed device, or leave it display-only.
     /// Ordinary engine and preview controls keep their existing IDs.
     fn switch_binding(&self, id: ControlId) -> SwitchBinding { id.into() }

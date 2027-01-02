@@ -206,3 +206,39 @@ Confirm unlink before stopping either stream. If streaming stops while
 linked, unlink on the Twin itself before reopening PCM. Neither closing
 Console nor stopping the daemon changes the hardware link. This opt-in
 path still needs hardware validation.
+
+### Input monitoring and mute
+
+The optional [direct send profile](../driver/TWIN-MKII.md#native-input-monitoring-under-development)
+requires the matching `mkii_direct=1` driver and the additional
+`--panel-direct` flag alongside `--panel-outputs --panel-preamps`. It
+locks the `Twin MkII Mixer` element for the observer's lifetime. Keep
+the default profile for everyday use until this path has been validated
+on hardware.
+
+Use the input strip's monitoring and mute buttons in the self-contained
+panel. The artwork layout offers monitoring in the strip name menu and
+mute on M. The CLI uses the same absolute settings.
+
+```sh
+python3 tools/oa-daemon-client.py --engine-socket "$path" panel --set-preamp 1 monitoring on --json
+python3 tools/oa-daemon-client.py --engine-socket "$path" panel --set-preamp 1 mute on --json
+python3 tools/oa-daemon-client.py --engine-socket "$path" panel --set-preamp 1 monitoring off --json
+python3 tools/oa-daemon-client.py --engine-socket "$path" panel --set-preamp 1 mute off --json
+python3 tools/oa-daemon-client.py --engine-socket "$path" panel --watch --json
+```
+
+Both settings start false on each input and belong to this session.
+Monitoring sends audio to the control room only when that input is
+unmuted. Muting does not change the recorded stream. The observer never
+replays these settings from disk. JSON watch events separate the
+`InputMonitoring` and `MonitorMute` choices under `session` from the
+driver's measured `DirectMonitor`. Check the measured value for each
+input. An unknown value gives no assurance of silence.
+
+Only the process which enabled a send can maintain its short lease.
+Closing a graphical client leaves the observer running. Disable sends
+before stopping the streams. An orderly observer exit attempts to clear
+only the routes it has confirmed. Unexpected exit relies on the driver's
+bounded withdrawal and can require a fresh connection. This profile
+does not enable independent headphone cue mixes or DSP inserts.

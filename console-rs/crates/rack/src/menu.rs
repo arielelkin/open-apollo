@@ -1048,6 +1048,17 @@ pub fn label_menu(model: &dyn MixerModel, strip: &Arc<str>) -> PopupMenu {
         m.push(PopupItem { label: "Link".into(), enabled: id.is_some(), id,
                            ticked: linked, toggle: false, shortcut: None, command: None });
     }
+    if let Some(mix) = model.input_monitor_mix(&s) {
+        m.header(mix.send_label());
+        for (label, ticked, id) in [
+            ("Input monitoring", mix.monitoring, mix.monitor.id),
+            ("Mute monitoring", mix.muted, mix.mute.id),
+        ] {
+            m.push(PopupItem { label: label.into(), enabled: id.is_some(), id,
+                               ticked, toggle: true, shortcut: None, command: None });
+        }
+        m.separator();
+    }
     m.push(PopupItem::new("Hide", mid(strip, MenuCmd::Hide)).ticked(st.hidden));
     m.push(PopupItem::new("Isolate", sid(strip, Control::Isolate)).ticked(model.isolated(&s)).toggle());
     m.push(PopupItem::new("Channel Presets...", mid(strip, MenuCmd::Presets(crate::presets::PresetScope::Channel))));

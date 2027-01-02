@@ -919,6 +919,15 @@ impl MixerModel for EngineMixer {
         self.surface_monitor_options()
     }
 
+    fn input_monitor_mix(&self, strip: &StripInfo) -> Option<rack::model::InputMonitorMix> {
+        self.local_panel.as_ref()?;
+        let input = self.input(&strip.id)?;
+        if input.device != 0 || !self.panel_reports(&format!("{}/DirectMonitor", input.base)) {
+            return None;
+        }
+        self.surface_input_mix(input.index)
+    }
+
     fn knob_binding(&self, id: ControlId) -> Option<rack::model::KnobBinding> {
         if self.local_panel.is_some() {
             let kind = match &id.control {

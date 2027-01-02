@@ -181,6 +181,8 @@ fn separate_preamp_rows_keep_the_actual_mixer_pair_and_meter_lanes() {
     assert_eq!(b.meters.as_slice(), &strip.meters[1..]);
     assert_eq!(m.surface_meter(&a.meters[0]), ua_engine::MeterReading::SILENT);
     assert!(!m.surface_has("/devices/7/inputs/4/DirectMonitor"));
+    assert!(m.surface_input_mix(4).is_none());
+    assert!(m.surface_control(PanelControl::InputMonitoring(4)).is_none());
     assert!(!m.surface_has("/devices/2/inputs/4/IOType"));
 
     m.store_mut().apply([

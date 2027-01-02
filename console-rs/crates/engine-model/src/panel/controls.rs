@@ -56,6 +56,7 @@ impl PanelControl {
             Control::MonitorMute => Mute,
             Control::MonitorDim => Dim,
             Control::MonitorMono => Mono,
+            Control::DirectMonitor(_) if Self::is_peer_hit(id) => InputMonitoring(index),
             Control::Mute => InputMute(index),
             Control::Menu(MenuCmd::Link) => Link(index),
             Control::InputSource(_) => MicLine(index),
@@ -137,6 +138,17 @@ impl Encoder {
 }
 
 impl EngineMixer {
+    pub fn surface_input_mix(&self, index: usize) -> Option<rack::model::InputMonitorMix> {
+        let (monitoring, muted) = self.panel_input_mix(index)?;
+        Some(rack::model::InputMonitorMix {
+            effective: self.panel_input_monitor(index),
+            monitoring,
+            muted,
+            monitor: self.surface_switch(InputMonitoring(index)),
+            mute: self.surface_switch(InputMute(index)),
+        })
+    }
+
     /// For an ordinary mixer this is the strip mute, including the linked
     /// leader's mute on the right card. It says nothing about a direct send.
     pub fn surface_input_mute(&self, index: usize) -> Option<bool> {

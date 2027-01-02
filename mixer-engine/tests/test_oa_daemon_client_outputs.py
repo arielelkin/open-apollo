@@ -13,6 +13,12 @@ from test_oa_daemon_client import TOOL, observer
 
 MON = "/devices/0/outputs/4"
 HP = "/devices/0/outputs/5"
+ROUTES = ("off", "input1", "input2", "both")
+
+
+@pytest.mark.parametrize("console", [None, "direct"], ids=["cli", "both-layouts"])
+def test_direct_monitoring_with_live_fake_observer(observer, tmp_path, console):
+    round_trip(observer, tmp_path, console, direct=True)
 
 
 @pytest.mark.parametrize("console", [
@@ -25,6 +31,10 @@ HP = "/devices/0/outputs/5"
     pytest.param("link", id="link-both-layouts"),
 ])
 def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
+    round_trip(observer, tmp_path, console)
+
+
+def round_trip(observer, tmp_path, console, *, direct=False):
     from panel_outputs import PanelOutputs
     from hardware import monitor_hw_to_tapered
 
@@ -43,16 +53,28 @@ def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
         values.update(front_panel_focus="monitor",
                       preamp_0_micline=False, preamp_0_gain=38, preamp_0_gain_raw=29,
                       preamp_1_micline=True, preamp_1_gain=0, preamp_1_gain_raw=0)
-    if console in ("relays", "link"):
+    if direct or console in ("relays", "link"):
         source.gain_mask = source.relay_mask = 3
         values.update(front_panel_focus="unset", front_panel_input=1,
                       monitor_mute=True, monitor_mono=False, monitor_dim=False,
                       preamp_0_micline=True, preamp_0_pad=False, preamp_0_gain=47, preamp_0_gain_raw=38,
                       preamp_1_micline=True, preamp_1_pad=False, preamp_1_gain=37, preamp_1_gain_raw=28)
-    if console == "link":
+    if direct or console == "link":
         values.update(preamp_0_gain=37, preamp_0_gain_raw=28, preamp_0_lowcut=False, preamp_1_lowcut=False,
                       preamp_0_phase=False, preamp_1_phase=False)
         source.link_eligible = True
+    if direct:
+        source.send_revision = 1
+        source.send_eligible = True
+        requests = []
+        dispatch = observer._dispatch_cmd
+
+        def record(client, cmd):
+            if cmd.verb in ("set", "post") and cmd.path != "/Sleep":
+                requests.append((cmd.verb, cmd.path, cmd.value))
+            return dispatch(client, cmd)
+
+        observer._dispatch_cmd = record
     if console == "artwork":
         values.update(monitor_level_raw=32, monitor_level_tapered=monitor_hw_to_tapered(32))
     if console == "override":
@@ -99,6 +121,16 @@ def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
             # ALSA return already implies the device has seen the target.
             sampled.clear()
             await sampled.wait()
+            if operation in (3, 4):
+                mask = ROUTES.index(values["direct_monitor"])
+                bit = 1 << (operation - 3)
+                assert bool(mask & bit) != bool(target)
+                values["direct_monitor"] = ROUTES[mask ^ bit]
+                source.send_revision += 2
+                source.relay_mask = observer.profile.possible_relays(values)
+                source.link_eligible = observer.profile.possible_link(values)
+                source.outputs_since = source.generation + 1
+                return
             field = {1: "monitor_level_raw", 2: "monitor_mute", 5: "hp1_level_raw",
                      6: "monitor_dim", 7: "monitor_mono",
                      8: "preamp_0_gain", 9: "preamp_1_gain",
@@ -133,15 +165,24 @@ def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
             source.outputs_since = source.generation + 1
 
         def write(operation, target, generation, deadline):
+            if operation == 23 and direct:
+                return target != 0 and target == ROUTES.index(values["direct_monitor"])
             writes.append((operation, target, generation, deadline))
             asyncio.run_coroutine_threadsafe(finish_write(operation, target), loop).result(timeout=2)
             return True
 
-        async with PanelOutputs(observer, path, write, preamps=console in ("gains", "relays", "link")) as owner:
+        preamps = direct or console in ("gains", "relays", "link")
+        async with PanelOutputs(observer, path, write, preamps=preamps, direct=direct) as owner:
             service = asyncio.create_task(observer.start())
             try:
                 while observer.server is None or not owner.server.is_serving():
                     await asyncio.sleep(.01)
+                env = dict(os.environ, XDG_CONFIG_HOME=str(tmp_path / "config"),
+                           CONSOLE_RESOURCES=str(TOOL.parent.parent /
+                                                 "console-rs/tools/drive/fixtures/panel"))
+                if direct:
+                    await exercise_direct(run_client, binary if console else None, path, env)
+                    return
                 cli = ["--engine-socket", path, "panel", "--set-output"]
                 for key, setting, prop, value, _ in actions:
                     out = await run_client(sys.executable, "-B", TOOL, *cli, key, setting, "--json")
@@ -150,9 +191,6 @@ def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
                     }
                 if not console:
                     return
-                env = dict(os.environ, XDG_CONFIG_HOME=str(tmp_path / "config"),
-                           CONSOLE_RESOURCES=str(TOOL.parent.parent /
-                                                 "console-rs/tools/drive/fixtures/panel"))
                 layout = "console" if console == "artwork" else "panel"
                 if console == "link":
                     out = await run_client(sys.executable, "-B", TOOL, "--engine-socket", path,
@@ -361,7 +399,20 @@ await text MON MUTE
 
     asyncio.run(asyncio.wait_for(check(), 20 if console else 5))
     changes = [(op, target) for op, target, _, _ in writes]
-    if console == "artwork":
+    if direct:
+        lane = 0 if console else 1
+        cycles = 2 if console else 1
+        base = f"/devices/0/inputs/{lane}"
+        assert requests == [
+            ("set", base + "/InputMonitoring/value", True),
+            ("set", base + "/MonitorMute/value", True),
+            ("set", base + "/InputMonitoring/value", False),
+            ("set", base + "/MonitorMute/value", False),
+        ] * cycles
+        assert changes == [(3 + lane, 1), (3 + lane, 0)] * cycles
+        assert source.send_revision == 1 + 4 * cycles
+        assert values["direct_monitor"] == "off"
+    elif console == "artwork":
         assert changes == [(5, 47), (1, 30), (7, 0), (2, 1)]
     elif console == "gains":
         assert changes == [(5, 47), (8, 37), (13, 0), (14, 1),
@@ -393,3 +444,41 @@ await text MON MUTE
         assert changes == [change for _, _, _, _, change in actions]
     assert all(generation > 0 and deadline > 0 for _, _, generation, deadline in writes)
     assert not path.exists()
+
+
+async def exercise_direct(run_client, binary, path, env):
+    channel = 1 if binary else 2
+    base = f"/devices/0/inputs/{channel - 1}"
+
+    async def edit(key, prop, enabled, effective):
+        out = await run_client(sys.executable, "-B", TOOL, "--engine-socket", path, "panel",
+                               "--set-preamp", str(channel), key, "on" if enabled else "off", "--json")
+        assert json.loads(out) == {
+            "device": "0", "result": "confirmed",
+            "snapshot": {f"{base}/{prop}/value": enabled, base + "/DirectMonitor/value": effective},
+        }
+
+    for layout in (("panel", "console") if binary else (None,)):
+        if layout:
+            script = path.with_name(f"direct-{layout}.drive")
+            if layout == "panel":
+                enable = """await hits panel:InputMonitoring(0) 1
+click panel:InputMonitoring(0)"""
+            else:
+                enable = """await hits panel:InputMute(0) 1
+rclick /devices/0/inputs/0:Name
+menu Input monitoring"""
+            script.write_text(f"""{enable}
+await controls ready
+click panel:InputMute(0)
+await controls ready
+""")
+            await run_client(binary, "--engine-socket", path, "--writes",
+                             "--layout", layout, "--drive", script, env=env)
+        else:
+            await edit("monitoring", "InputMonitoring", True, "on")
+            await edit("mute", "MonitorMute", True, "off")
+        # A fresh client clears monitoring while muted, then unmutes.
+        # Neither intent change should touch the already silent send.
+        await edit("monitoring", "InputMonitoring", False, "off")
+        await edit("mute", "MonitorMute", False, "off")

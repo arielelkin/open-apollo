@@ -911,7 +911,13 @@ fn main_strip(ui: &mut Ui, model: &dyn MixerModel, s: &StripInfo, pos: GroupPos)
         let y = r.y + ((r.h - bh) / 2.0).floor();
         let mid = (r.w / 2.0).floor();
         ui.toggle("Switch-Small", Some("S"), st.solo, true, Rect::new(mid - bw - 3.0, y, bw, bh), cid(s, Control::Solo), None);
-        ui.toggle("Switch-Small-Red", Some("M"), st.mute, true, Rect::new(mid + 3.0, y, bw, bh), cid(s, Control::Mute), None);
+        let mute = Rect::new(mid + 3.0, y, bw, bh);
+        if let Some(mix) = model.input_monitor_mix(s) {
+            let skin = if ui.skin("views", "Switch-Small-Red").is_some() { "Switch-Small-Red" } else { "Switch-Small" };
+            ui.toggle(skin, Some("M"), mix.muted, mix.mute.available, mute, mix.mute.id, None);
+        } else {
+            ui.toggle("Switch-Small-Red", Some("M"), st.mute, true, mute, cid(s, Control::Mute), None);
+        }
     }
     if let Some(r) = g.pre_post {
         ui.toggle("Switch", Some("PRE"), st.pre, true, Rect::new(8.0, r.y, 40.0, r.h), cid(s, Control::PrePost), None);

@@ -22,9 +22,10 @@ enum Focus {
 }
 
 impl Focus {
-    fn pins_relay(self) -> bool {
-        use PanelControl::{Link, MicLine, MicPad, Phantom};
+    fn pins_grant(self, id: &ControlId) -> bool {
+        use PanelControl::{InputMonitoring, InputMute, Link, MicLine, MicPad, Phantom};
         matches!(self, Self::Control(Link(_) | MicLine(_) | MicPad(_) | Phantom(_)))
+            || (PanelControl::is_peer_hit(id) && matches!(self, Self::Control(InputMonitoring(_) | InputMute(_))))
     }
 }
 
@@ -49,7 +50,7 @@ fn target(id: &ControlId) -> Option<Focus> {
 #[derive(Default)]
 pub struct Keyboard {
     focus: Option<Focus>,
-    // Only the exact grant captured by Tab can authorize a relay action.
+    // Pin relay and peer input mix actions to the exact grant captured by Tab.
     relay_tab: Option<ControlId>,
     selected_input: Option<usize>,
     // Informational regions stay outside the action and Tab lists.
@@ -378,11 +379,10 @@ impl Keyboard {
             if shift { order.reverse(); }
             self.focus = order.iter().position(|k| Some(*k) == self.focus)
                 .and_then(|i| order.get(i + 1)).or(order.first()).copied();
-            self.relay_tab = match self.focus {
-                Some(focus) if focus.pins_relay() =>
-                    hits.iter().find(|h| target(&h.id) == self.focus).map(|h| h.id.clone()),
-                _ => None,
-            };
+            self.relay_tab = self.focus.and_then(|focus| {
+                hits.iter().find(|h| target(&h.id) == Some(focus))
+                    .filter(|h| focus.pins_grant(&h.id)).map(|h| h.id.clone())
+            });
             self.tabbed = true;
             return vec![];
         }
@@ -393,7 +393,7 @@ impl Keyboard {
         };
         match (&hit.kind, key) {
             (HitKind::Tap, Enter | Space) => {
-                if focus.pins_relay() {
+                if focus.pins_grant(&hit.id) {
                     // Consume this exact grant once. Keep the visual Tab
                     // position so the next Tab moves to the next control.
                     if self.relay_tab.take().as_ref() != Some(&hit.id) {
@@ -554,9 +554,34 @@ mod tests {
     }
 
     #[test]
-    fn tabbed_relay_cannot_follow_a_source_or_owner_change() {
+    fn peer_monitor_and_mute_follow_distinct_tab_stops_on_the_same_input() {
+        let frame = |grant: &str, on: bool| {
+            let mut monitor = hit(&format!("surface/4/peer/{grant}/InputMonitoring"), HitKind::Tap);
+            monitor.id.control = Control::DirectMonitor(!on);
+            let mut mute = hit(&format!("surface/4/peer/{grant}/MonitorMute"), HitKind::Tap);
+            mute.id.control = Control::Mute;
+            [monitor, mute]
+        };
+        let first = frame("first", false);
+        let next = frame("next", true);
+        let mut kb = Keyboard::default();
+        kb.key(&first, Tab, false);
+        assert_eq!(kb.focus, Some(Focus::Control(PanelControl::InputMonitoring(4))));
+        assert_eq!(kb.key(&first, Space, false), [Action::Tap(first[0].id.clone())]);
+        assert!(kb.key(&[], Space, false).is_empty());
+        kb.key(&next, Tab, false);
+        assert_eq!(kb.focus, Some(Focus::Control(PanelControl::InputMute(4))));
+        assert_eq!(kb.key(&next, Enter, false), [Action::Tap(next[1].id.clone())]);
+        kb.key(&next, Tab, true);
+        assert_eq!(kb.key(&next, Enter, false), [Action::Tap(next[0].id.clone())]);
+    }
+
+    #[test]
+    fn tabbed_relay_or_peer_mix_cannot_follow_a_source_or_owner_change() {
         for key in [Enter, Space] {
             for (control, new_control) in [
+                (Control::DirectMonitor(false), Control::DirectMonitor(true)),
+                (Control::Mute, Control::Mute),
                 (Control::InputSource(1), Control::InputSource(0)),
                 (Control::Preamp("pad".into()), Control::Preamp("pad".into())),
                 (Control::Preamp("link".into()), Control::Preamp("link".into())),

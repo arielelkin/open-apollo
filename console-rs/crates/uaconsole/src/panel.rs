@@ -230,6 +230,26 @@ fn switch(ui: &mut Ui, r: Rect, name: &str, state: Option<bool>, on: Rgba, Butto
     if let (Some(id), Some(_)) = (id, state) { ui.hit(r, id, HitKind::Tap); }
 }
 
+fn input_mix(ui: &mut Ui, monitor_row: Rect, mute_row: Rect, mix: rack::model::InputMonitorMix,
+             peer: bool, chain: bool) {
+    // Keep the measured send outside both switch targets. A withdrawn
+    // grant can leave the user's choices intact while the route is unknown.
+    let mute_row = if peer {
+        let color = match mix.effective {
+            Some(on) if on == (mix.monitoring && !mix.muted) => if on { GREEN } else { TEXT },
+            _ => AMBER,
+        };
+        label(ui, Rect { w: 100., ..mute_row }, mix.send_label(), 12., color, Align::Left);
+        mute_row.inset(104., 0., 0., 0.)
+    } else {
+        mute_row
+    };
+    switch(ui, monitor_row, if chain { "Monitor" } else { "Input monitoring" },
+           Some(mix.monitoring), GREEN, mix.monitor);
+    let muted = if peer && !mix.mute.available { "MUTED" } else { "UNMUTE" };
+    mute_button(ui, mute_row, 0.0, Some(mix.muted), mix.mute, muted);
+}
+
 #[derive(Clone, Copy)]
 enum Hint {
     Phantom(usize),
@@ -366,11 +386,8 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         return;
     }
     if !direct { return; }
-    if let Some((monitor, muted)) = mixer.panel_input_mix(index) {
-        switch(ui, monitor_row, if chain { "Monitor" } else { "Input monitoring" }, Some(monitor), GREEN,
-               mixer.surface_switch(PanelControl::InputMonitoring(index)));
-        mute_button(ui, mute_row, 0.0, Some(muted),
-                    mixer.surface_switch(PanelControl::InputMute(index)), "UNMUTE");
+    if let Some(mix) = mixer.surface_input_mix(index) {
+        input_mix(ui, monitor_row, mute_row, mix, mixer.uses_local_controls(), chain);
         return;
     }
     let active = mixer.panel_input_monitor(index);
@@ -868,6 +885,29 @@ mod tests {
             assert!(ui.hits.is_empty());
             assert!(keyboard.key(&ui.hits, NamedKey::Tab, false).is_empty());
             assert!(keyboard.key(&ui.hits, NamedKey::Enter, false).is_empty());
+        }
+    }
+
+    #[test]
+    fn peer_send_is_measured_separately_and_never_toggles_mute() {
+        let assets = assets();
+        let monitor = Rect::new(0., 0., 178., 32.);
+        let mute = Rect::new(0., 38., 178., 32.);
+        for (effective, send) in [(None, "Send unknown"), (Some(true), "Send on"), (Some(false), "Send off")] {
+            for (bound, available, caption) in [(true, true, "UNMUTE"), (false, true, "UNMUTE"), (false, false, "MUTED")] {
+                let mut ui = Ui::new(&assets);
+                let id = ControlId { strip: "surface/0/peer/test".into(), control: Control::Mute };
+                let mix = rack::model::InputMonitorMix {
+                    monitoring: true, muted: true, effective, monitor: Button::default(),
+                    mute: Button { id: bound.then(|| id.clone()), available },
+                };
+                input_mix(&mut ui, monitor, mute, mix, true, false);
+                let button = mute.inset(104., 0., 0., 0.);
+                assert_eq!(ui.list.text_in(Rect { w: 100., ..mute }).as_deref(), Some(send));
+                assert_eq!(ui.list.text_in(button).as_deref(), Some(caption));
+                assert_eq!(ui.hit_rect(&id), bound.then_some(button));
+                assert_eq!(ui.hits.len(), usize::from(bound));
+            }
         }
     }
 

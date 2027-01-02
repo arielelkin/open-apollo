@@ -291,6 +291,8 @@ mod live {
             PanelControl::Mute => PanelRole::Mute,
             PanelControl::Dim => PanelRole::Dim,
             PanelControl::Mono => PanelRole::Mono,
+            PanelControl::InputMonitoring(index) => PanelRole::InputMonitoring(index),
+            PanelControl::InputMute(index) => PanelRole::InputMute(index),
             PanelControl::Gain(index) => PanelRole::Gain(index),
             PanelControl::LowCut(index) => PanelRole::LowCut(index),
             PanelControl::Phase(index) => PanelRole::Phase(index),
@@ -309,6 +311,11 @@ mod live {
             PanelRole::Mute => (0, Control::MonitorMute),
             PanelRole::Dim => (0, Control::MonitorDim),
             PanelRole::Mono => (0, Control::MonitorMono),
+            PanelRole::InputMonitoring(index) => {
+                let PanelValue::Bool(on) = offer.current() else { return None };
+                (index, Control::DirectMonitor(!on))
+            }
+            PanelRole::InputMute(index) => (index, Control::Mute),
             PanelRole::Gain(index) => (index, Control::Preamp("preamp_gain".into())),
             PanelRole::LowCut(index) => (index, Control::Preamp("low_cut".into())),
             PanelRole::Phase(index) => (index, Control::Preamp("phase".into())),
