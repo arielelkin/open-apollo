@@ -7,7 +7,7 @@ static bool ua_mkii_send_panel(struct ua_device *ua)
 	struct ua_mkii_output *s = &ua->mkii_output;
 	const u32 *old = ua->audio.rb_synced, *rb = ua->mixer_rb_data;
 
-	return s->since && !s->failed && !s->busy && s->generation == ua->mixer_rb_generation &&
+	return s->since && !s->failed && s->generation == ua->mixer_rb_generation &&
 		ua->audio.rb_synced_valid && old[0] == rb[0] && old[2] == rb[2] &&
 		old[3] == rb[3] && old[6] == rb[6] && ua->host && !ua->host->n_instances &&
 		ua_mkii_native_clock(&ua->audio) && s->gain_mask == 3 &&
@@ -16,7 +16,7 @@ static bool ua_mkii_send_panel(struct ua_device *ua)
 
 static bool ua_mkii_send_clean(struct ua_device *ua)
 {
-	return ua->mixer_ready && ua->mixer_seq_wr != U32_MAX &&
+	return !ua->mkii_output.mailbox_lost && ua->mixer_ready && ua->mixer_seq_wr != U32_MAX &&
 		!ua->mixer_dirty && !ua->mixer_zero_pending && ua_mkii_masks_clear(ua);
 }
 
@@ -25,14 +25,31 @@ static bool ua_mkii_send_idle(struct ua_device *ua, u32 wr, u32 rd)
 	return wr == ua->mixer_seq_wr && wr == rd && ua_mkii_send_clean(ua);
 }
 
+/* The reserved route must stay confirmed through an ordinary edit.
+ * Proc validates the cached acknowledgement, service supplies live reads.
+ * Neither may skip panel checks or turn a busy edit into a new offer.
+ */
+static bool ua_mkii_send_evidence(struct ua_device *ua, int mask, u32 wr, u32 rd)
+{
+	struct ua_mkii_output *s = &ua->mkii_output;
+
+	if (s->edit_mask) {
+		if (!ua_mkii_mute_sequence(ua, wr, rd) || !s->busy || s->relay ||
+		    s->scope == UA_MKII_PAIR_EDIT || mask != s->edit_mask)
+			return false;
+	} else if (s->busy || !ua_mkii_send_idle(ua, wr, rd) || (!s->direct_busy && mask < 0)) {
+		return false;
+	}
+	return ua_mkii_send_panel(ua);
+}
+
 /* Also run on service ticks with no new page. One disqualifying sample
  * ends an active lease, even if the caller never saw that sample.
  */
 void ua_mkii_send_service(struct ua_device *ua, u32 wr, u32 rd)
 {
 	lockdep_assert_held(&ua->lock);
-	if (!ua_mkii_send_idle(ua, wr, rd) || !ua_mkii_send_panel(ua) ||
-	    (!ua->mkii_output.direct_busy && ua_mkii_direct_mask(ua) < 0))
+	if (!ua_mkii_send_evidence(ua, ua_mkii_direct_mask(ua), wr, rd))
 		ua_mkii_send_lost(ua);
 }
 
@@ -43,11 +60,11 @@ void ua_mkii_send_status(struct ua_device *ua, int *mask, u64 *revision, bool *o
 
 	lockdep_assert_held(&ua->lock);
 	*mask = ua_mkii_direct_mask(ua);
-	*offer = ua_mkii_send_clean(ua) && ua_mkii_send_panel(ua);
-	/* Busy explains an unavailable mask, never an invalid panel. */
-	if (!*offer || (!s->direct_busy && *mask < 0))
+	*offer = ua_mkii_send_evidence(ua, *mask, ua->mixer_seq_wr,
+				       s->edit_mask ? s->rd : ua->mixer_seq_wr);
+	if (!*offer)
 		ua_mkii_send_lost(ua);
-	*offer = *offer && !s->direct_busy && *mask >= 0;
+	*offer = *offer && !s->busy && !s->direct_busy && *mask >= 0;
 	spin_lock_irqsave(&ua->audio.timer_lock, flags);
 	*offer = *offer && s->generation > s->direct_floor && ua_mkii_lease_available_locked(ua) &&
 		ua_mkii_lease_enabled_locked(ua) == !!*mask;

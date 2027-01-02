@@ -133,7 +133,7 @@ static struct snd_ctl_elem_value val;
 static u64 now;
 static u32 wr, rd, registers[14], values[14];
 static int writes, ticks, interrupt_tick;
-static enum { CLOCK_LOSS, EXPIRE, SHUTDOWN, SIGNAL, PROOF_EXPIRED } interrupt_kind;
+static enum { CLOCK_LOSS, EXPIRE, SHUTDOWN, SIGNAL, PROOF_EXPIRED, LEASE_EXPIRED } interrupt_kind;
 static u32 initial_rb[4], ax_ctrl, transient_ctrl;
 static unsigned int deny_index;
 static u64 corrupt_pending;
@@ -153,7 +153,7 @@ static enum {
 	THIRD, INDEPENDENT, OTHER_RETURN, MUTE_RETURN, BAD_ROUTE, BAD_FOCUS, BAD_ADMISSION,
 	DELAYED_RELAY, PULSE_RELAY, STUCK_RELAY,
 	TURN_AT_UNLINK, TURN_AFTER_UNLINK, TURN_LINKED, SELECT_AFTER, ONE_PROOF, GAP,
-	STALE_SEND_PAGE, ABSENT_AFTER_POST
+	STALE_SEND_PAGE, ABSENT_AFTER_POST, RETIRE_SLOW, DIRTY_RETURN, STALE_EDIT_PAGE
 } fault;
 
 static u32 ua_read(struct ua_device *dev, u32 reg)
@@ -168,6 +168,10 @@ static u32 ua_read(struct ua_device *dev, u32 reg)
 			switch (interrupt_kind) {
 			case CLOCK_LOSS: dev->mkii_pcm_failed = true; break;
 			case EXPIRE: now = request[3]; break;
+			case LEASE_EXPIRED:
+				assert(now < dev->lease.expires && dev->lease.expires < (u64)request[3]);
+				now = dev->lease.expires;
+				break;
 			case SHUTDOWN: dev->shutdown = true; break;
 			case SIGNAL: cancelled = true; break;
 			case PROOF_EXPIRED: now = dev->lease.expires + 2 * NSEC_PER_SEC; break;
@@ -189,7 +193,12 @@ static u32 ua_read(struct ua_device *dev, u32 reg)
 static void ua_write(struct ua_device *dev, u32 reg, u32 value)
 {
 	assert(dev->lock && writes < 14 && !dev->shutdown);
-	if (dev->mkii_duplex && (mkii_mute_on || mkii_outputs))
+	if (mkii_direct && dev->lease.queued) {
+		assert(dev->host->mutex && dev->audio.timer_lock && dev->mkii_output.published);
+		assert(dev->mixer_zero_pending == dev->mkii_output.pending && rd == wr);
+		assert(now < dev->lease.expires + 2 * NSEC_PER_SEC);
+		assert(reg == UA_REG_MIXER_SEQ_WR ? value == wr + 1 : !value);
+	} else if (dev->mkii_duplex && (mkii_mute_on || mkii_outputs))
 		assert(dev->audio.lock && dev->audio.timer_lock && dev->audio.dma_sem &&
 		       !dev->audio.mkii_mute_stopped);
 	registers[writes] = reg;
@@ -262,6 +271,7 @@ static int ua_mkii_direct_publish(struct ua_device *dev, bool allowed)
 	if (!allowed)
 		return -ESTALE;
 	assert(dev->lease.owner && !pending && !dev->mkii_output.busy);
+	assert(!dev->mixer_dirty && !dev->mixer_zero_pending && wr == rd);
 	if (!dev->lease.queued)
 		assert(dev->audio.dma_sem && dev->audio.lock && !dev->audio.mkii_mute_stopped);
 	pending = ++posts;
@@ -374,9 +384,21 @@ static void check_row(const char *row)
 	assert(!!strstr(buf.text, "link eligible ") == !!(row && mkii_preamps));
 }
 
+/* Deliver each transient through the production service entry for an
+ * active mailbox edit, even if a clean sample follows before wakeup.
+ */
+static void service_sequence(u32 sampled_wr, u32 sampled_rd)
+{
+	if (u.mkii_output.edit_mask)
+		ua_mkii_send_service(&u, sampled_wr, sampled_rd);
+	else
+		ua_mkii_mute_sequence(&u, sampled_wr, sampled_rd);
+}
+
 static void msleep(int ms)
 {
-	assert(!u.lock && !u.audio.timer_lock && u.ioctl_sem && ++ticks < 110);
+	assert(!u.lock && !u.audio.timer_lock && u.ioctl_sem);
+	assert(++ticks < (mkii_direct && u.lease.queued ? 600 : 110));
 	if (mkii_direct)
 		assert(host.mutex);
 	now += ms * NSEC_PER_MSEC;
@@ -402,6 +424,20 @@ static void msleep(int ms)
 			sample();
 		mutex_unlock(&u.lock);
 		return;
+	}
+	if (mkii_direct && mock_direct && u.mkii_output.busy && !u.lease.queued) {
+		assert(send() == -EBUSY);
+		if (fault == STALE_EDIT_PAGE && ticks == 2)
+			now = u.mkii_panel_sample_ns + 201 * NSEC_PER_MSEC;
+		if (fault == NORMAL && now < u.lease.expires) {
+			check_row(mock_direct == 3 ? "sends revision 5 eligible 0" : "sends revision 3 eligible 0");
+			check_row("outputs since 0 manual ");
+			assert(!u.lease.queued);
+		}
+		if (fault == STALE_EDIT_PAGE && ticks == 2) {
+			check_row("sends revision 4 eligible 0");
+			assert(u.lease.queued);
+		}
 	}
 	if (fault == COMPETING && ticks == 1) {
 		s64 op = request[0];
@@ -457,6 +493,18 @@ static void msleep(int ms)
 	    (ticks == 3 && fault == CANCEL_AFTER_ZERO))
 		cancelled = true;
 	if (ticks == 2) {
+		if (fault == RETIRE_SLOW) {
+			ua_mkii_mute_retire(&u);
+			spin_lock(&u.audio.timer_lock);
+			ua_mkii_lease_retire_locked(&u);
+			spin_unlock(&u.audio.timer_lock);
+			u.audio.running_subs = 0;
+		}
+		if (fault == DIRTY_RETURN) {
+			u.mixer_mask[10] = 1;
+			ua_mkii_send_service(&u, wr, rd);
+			u.mixer_mask[10] = 0;
+		}
 		if (fault == STOP_AFTER || fault == REMOVE)
 			ua_mkii_mute_retire(&u);
 		if (fault == DEVICE_LOST) {
@@ -514,6 +562,13 @@ static void msleep(int ms)
 		sample();
 		u.mixer_rb_data[0] ^= BIT(27);
 	}
+	if (fault == RETIRE_SLOW && ticks > 1) {
+		/* No more panels. Delay each ACK independently across retirement. */
+		if (ticks == 4 || ticks == 7)
+			rd = wr;
+		ua_mkii_send_service(&u, wr, rd);
+		goto out;
+	}
 	sample();
 	if (fault != NO_ACK && !(fault == NO_ZERO_ACK && ticks >= 3) &&
 	    !(fault == LATE_ACK && (ticks == 2 || ticks == 4)))
@@ -529,14 +584,14 @@ static void msleep(int ms)
 	ua_mixer_flush_settings(&u);
 	/* Catch a fault that recovers before the waiter reads either register. */
 	if (fault == TRANSIENT_WR && ticks == 2)
-		ua_mkii_mute_sequence(&u, U32_MAX, rd);
+		service_sequence(U32_MAX, rd);
 	if (fault == RETREAT && ticks == 2) {
-		ua_mkii_mute_sequence(&u, wr, rd);
-		ua_mkii_mute_sequence(&u, wr, rd - 1);
+		service_sequence(wr, rd);
+		service_sequence(wr, rd - 1);
 	}
 	if (fault == TRANSIENT_ZERO && ticks == 3)
-		ua_mkii_mute_sequence(&u, wr, U32_MAX);
-	ua_mkii_mute_sequence(&u, wr, rd);
+		service_sequence(wr, U32_MAX);
+	service_sequence(wr, rd);
 out:
 	mutex_unlock(&u.lock);
 }
@@ -1544,13 +1599,141 @@ static int withdraw(void)
 	mutex_lock(&u.lock);
 	ret = ua_mkii_send_withdraw(&u, u.lease.expires + 2 * NSEC_PER_SEC);
 	spin_lock(&u.audio.timer_lock);
+	u.lease.failed = !!ret;
 	u.lease.queued = false;
 	ua_mkii_lease_empty_locked(&u);
+	ua_mkii_lease_changed_locked(&u);
 	spin_unlock(&u.audio.timer_lock);
 	mutex_unlock(&u.lock);
 	mutex_unlock(&host.mutex);
 	up_read(&u.ioctl_sem);
 	return ret;
+}
+
+static void active_edit(int scenario)
+{
+	setup_send(NORMAL);
+	assert(command(3, 1) == 1);
+	next_page();
+	fault = scenario;
+}
+
+static void test_active_edits(void)
+{
+	const int allowed[][2] = {
+		{1, 21}, {2, 1}, {5, 65}, {6, 0}, {7, 0},
+		{8, 24}, {9, 25}, {12, 1}, {13, 1}, {14, 1}, {15, 1}
+	};
+	const int forbidden[] = {10, 11, 16, 17, 18, 19, 20, 21, 22};
+	const int retired[] = {STOP_AFTER, STOP_ZERO, STOP_FINAL, RETIRE_SLOW, BAD_PAGE,
+			       STALE_EDIT_PAGE, REVERSE};
+	const int lost[] = {TRANSIENT_WR, RETREAT, TRANSIENT_ZERO, DIRTY_RETURN, DEVICE_LOST,
+			    NO_ACK, NO_ZERO_ACK};
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(allowed); i++) {
+		active_edit(NORMAL);
+		u64 expires = u.lease.expires;
+		check_row("outputs since 14 manual 10\ngains mask 3 raw 28 29\n");
+		assert(command(allowed[i][0], allowed[i][1]) == 1);
+		assert(!u.lease.queued && u.lease.expires == expires && posts == 1);
+		assert(wr == 10 && rd == wr && writes == (i == 5 || i == 6 ? 14 : 6));
+		check_row("sends revision 3 eligible 1\ndirect monitor input1\n");
+		assert(command(23, 1) == 1 && command(3, 0) == 1);
+	}
+
+	setup_send(NORMAL);
+	assert(command(4, 1) == 1 && mock_direct == 2);
+	next_page();
+	assert(command(5, 65) == 1 && writes == 6 && wr == rd && posts == 1);
+	check_row("sends revision 3 eligible 1\ndirect monitor input2\n");
+	check_row("headphone raw 65 talk 0\n");
+	assert(command(4, 0) == 1 && !mock_direct);
+
+	active_edit(NORMAL);
+	assert(command(4, 1) == 1 && mock_direct == 3);
+	assert(command(2, 1) == -ESTALE && !writes);
+	next_page();
+	assert(command(2, 1) == 1 && posts == 2);
+	check_row("sends revision 5 eligible 1\ndirect monitor both\n");
+	assert(command(4, 0) == 1);
+	next_page();
+	assert(command(3, 0) == 1);
+
+	active_edit(NORMAL);
+	u.mixer_rb_data[2] = PARKED;
+	u.mixer_rb_data[0] = LINE_PAIR;
+	u.mixer_rb_data[3] = MATCHED;
+	next_page();
+	check_row("gains mask 3 raw 28 28\nrelays mask 0\nlink eligible 0\n");
+	for (unsigned int i = 0; i < ARRAY_SIZE(forbidden); i++)
+		assert(command(forbidden[i], 1) < 0 && !writes && !u.lease.queued);
+	assert(command(3, 0) == 1);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(retired); i++) {
+		active_edit(retired[i]);
+		assert(command(8, 24) == -EIO && u.mkii_output.failed && u.lease.queued);
+		assert(writes == 14 && rd == 10 && wr == rd && !u.mixer_dirty);
+		for (int k = 0; k < 6; k++)
+			assert(registers[k] == registers[k + 7] && !values[k + 7]);
+		assert(command(23, 1) < 0 && !withdraw() && posts == 2 && !mock_direct);
+	}
+
+	active_edit(NORMAL);
+	u.lease.expires = now + 30 * NSEC_PER_MSEC;
+	u64 deadline = u.lease.expires + 2 * NSEC_PER_SEC;
+	assert(command(2, 1) == -EIO && writes == 6 && rd == wr && u.lease.queued);
+	assert(!withdraw() && posts == 2 && first_deadline == deadline);
+
+	/* The lease alone expires on the last SEQ_RD before publication.
+	 * The panel is fresh and the edit deadline has time remaining.
+	 */
+	active_edit(NORMAL);
+	u.lease.expires = now + 30 * NSEC_PER_MSEC;
+	interrupt_tick = 1;
+	interrupt_kind = LEASE_EXPIRED;
+	assert(command(2, 1) == -ESTALE && now == u.lease.expires && now < (u64)request[3]);
+	interrupt_tick = 0;
+	assert(!writes && !u.mixer_dirty && u.lease.queued && u.lease.revision == 4);
+	assert(!withdraw() && posts == 2 && !mock_direct && !u.lease.owner && !u.lease.failed);
+
+	active_edit(STOP_BEFORE);
+	assert(command(2, 1) == -ESTALE && !writes && u.lease.queued);
+	assert(!withdraw() && posts == 2);
+
+	active_edit(CANCEL_STAGE);
+	assert(command(2, 1) == -ESTALE && !writes && !u.lease.queued);
+	cancelled = false;
+	assert(command(3, 0) == 1);
+
+	active_edit(NORMAL);
+	ring_error = -EBUSY;
+	assert(command(2, 1) == -ESTALE && !writes && u.lease.queued);
+	ring_error = 0;
+	assert(!withdraw() && posts == 2);
+
+	active_edit(NORMAL);
+	corrupt_pending = BIT_ULL(3);
+	assert(command(8, 24) == -EIO && writes == 7 && u.lease.queued);
+	assert(withdraw() && posts == 1);
+
+	active_edit(RETIRE_SLOW);
+	interrupt_tick = 4;
+	interrupt_kind = PROOF_EXPIRED;
+	assert(command(2, 1) == -EIO && writes == 3 && u.lease.queued);
+	assert(withdraw() && posts == 1);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(lost); i++) {
+		active_edit(lost[i]);
+		assert(command(2, 1) == -EIO && u.mkii_output.failed && u.lease.queued);
+		assert(writes == (fault == NO_ZERO_ACK || fault == TRANSIENT_ZERO ? 6 : 3));
+		assert(now <= u.lease.expires + 2 * NSEC_PER_SEC);
+		rd = wr; /* even a later ACK cannot rescue lost proof */
+		assert(withdraw() && posts == 1 && u.lease.failed && !u.lease.owner);
+		check_row("outputs since 0 manual ");
+		check_row("gains mask 0 raw 28 29\n");
+		check_row(fault == DEVICE_LOST ? "sends revision 5 eligible 0\ndirect monitor unknown\n" :
+						 "sends revision 5 eligible 0\ndirect monitor input1\n");
+	}
 }
 
 static void test_send(void)
@@ -1580,8 +1763,8 @@ static void test_send(void)
 	assert(!u.lease.queued);
 	next_page();
 	check_row("sends revision 3 eligible 1\ndirect monitor input1\n");
-	assert(command(2, 1) == -ESTALE && command(8, 24) == -ESTALE);
 	mock_actor = &actors[1];
+	assert(command(2, 1) == -ESTALE && command(8, 24) == -ESTALE);
 	assert(command(23, 1) == -ESTALE && command(4, 1) == -ESTALE);
 	assert(!u.lease.queued && u.lease.expires == first && posts == 1);
 	mock_actor = &actors[0];
@@ -1820,6 +2003,7 @@ int main(void)
 
 	test_outputs();
 	test_send();
+	test_active_edits();
 	test_preamp_profile();
 	test_gain_steps();
 	test_preamp_switches();

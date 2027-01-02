@@ -1557,6 +1557,8 @@ struct ua_mkii_output {
 	u64 manual;     /* last panel change other than the requested field */
 	u64 direct_floor; /* require a newer page after a direct transition */
 	u64 renewed;    /* latest serviced generation consumed by renewal */
+	u32 seq;        /* mailbox sequence before the first post */
+	int edit_mask;  /* confirmed sends reserved by this mailbox writer */
 	u32 rd;         /* highest mailbox acknowledgement during a request */
 	u32 gain_mask;  /* ordinary lanes eligible on the latest page */
 	u32 relay;      /* requested source/PAD grant bit, otherwise zero */
@@ -1566,6 +1568,7 @@ struct ua_mkii_output {
 	enum { UA_MKII_OUTPUT_EDIT, UA_MKII_INPUT_EDIT, UA_MKII_PAIR_EDIT } scope;
 	bool line;      /* source of that input at admission */
 	bool busy, published, failed;
+	bool mailbox_lost; /* proof of a posted edit was lost during monitoring */
 	bool direct_busy; /* a send in flight, independent of the mailbox */
 };
 

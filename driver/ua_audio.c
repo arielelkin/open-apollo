@@ -2542,7 +2542,8 @@ static void ua_dsp_service_handler(struct work_struct *work)
 
 	seq_wr = ua_read(ua, UA_REG_MIXER_SEQ_WR);
 	seq_rd = ua_read(ua, UA_REG_MIXER_SEQ_RD);
-	if (ua->mkii_duplex && ua->mkii_output.busy)
+	/* The active edit checks the same sequence in send_service. */
+	if (ua->mkii_duplex && ua->mkii_output.busy && !ua->mkii_output.edit_mask)
 		ua_mkii_mute_sequence(ua, seq_wr, seq_rd);
 	if (mkii_direct)
 		ua_mkii_send_service(ua, seq_wr, seq_rd);

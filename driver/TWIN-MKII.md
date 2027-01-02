@@ -261,9 +261,21 @@ The cleanup budget includes queued time. It gives no real-time guarantee
 of silence. Uncertain delivery blocks further publication. Do not retry
 or assume silence on an unknown route.
 
-This checkpoint has host tests and a module build only. The profile keeps
-mailbox edits unavailable while sends are occupied. Do not use it as
-the daily driver. Keep the existing profiles for the procedure below.
+With either or both sends active, the same issuing process can adjust
+MON level, mute, HP, DIM, MONO, gain, low cut and phase. Require a fresh
+offer after a route change. While idle, `outputs since` can be positive
+alongside `gains mask 3` and `sends revision N eligible 1`. Source, PAD
+and LINK require confirmed zero sends. IDs 10 and 11 stay retired.
+An edit temporarily withholds both offers and never renews the lease.
+
+If retirement interrupts a posted edit, the writer can finish only its
+exact zero pass. Both mailbox acknowledgements must be proven before
+the DSP sends can be withdrawn. This uses the same two-second cleanup
+budget, including time queued. Loss of mailbox proof blocks withdrawal.
+Treat the route as unresolved and physically disconnect.
+
+This checkpoint has no hardware validation. Do not use it as the daily
+driver. Keep the existing profiles for the procedure below.
 
 ## Build and test
 

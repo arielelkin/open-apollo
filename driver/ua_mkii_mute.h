@@ -70,11 +70,22 @@ static bool ua_mkii_duplex_locked(struct ua_device *ua, u64 expires)
 		ktime_get_boottime_ns() < expires;
 }
 
+/* Only these posts may advance the batch. Consume the pending mask
+ * on the zero pass so a later software or hardware retreat cannot repeat it.
+ */
+static void ua_mkii_mute_post(struct ua_device *ua)
+{
+	ua_mixer_post_settings(ua, true);
+	if (ua->mkii_output.published)
+		ua->mkii_output.pending = 0;
+}
+
 /* The last PCI read can stall. Recheck time, STOP and teardown after it,
  * with the same locks held through publication or the final receipt.
  * No PCI reads or sleeping under timer_lock. Signals may cancel the
  * initial write. After publication finish the zero pass and verification
  * within the original deadline, even if the caller receives a signal.
+ * Only retirement of a live send may require a separate drain below.
  */
 static bool ua_mkii_mute_fence(struct ua_device *ua, u64 expires, bool publish)
 {
@@ -90,10 +101,11 @@ static bool ua_mkii_mute_fence(struct ua_device *ua, u64 expires, bool publish)
 	spin_lock_irqsave(&a->lock, flags);
 	spin_lock(&a->timer_lock);
 	ok = ua_mkii_duplex_locked(ua, expires) &&
-		(!publish || !mkii_direct || !ua_mkii_lease_enabled_locked(ua)) &&
+		(!publish || !mkii_direct || (ua->mkii_output.edit_mask ?
+			ua->lease.owner == task_tgid(current) : !ua_mkii_lease_enabled_locked(ua))) &&
 		(!publish || ua->mixer_zero_pending || !signal_pending(current));
 	if (ok && publish)
-		ua_mixer_post_settings(ua, true);
+		ua_mkii_mute_post(ua);
 	spin_unlock(&a->timer_lock);
 	spin_unlock_irqrestore(&a->lock, flags);
 	up_read(&a->dma_sem);
@@ -152,6 +164,8 @@ static bool ua_mkii_running_panel(struct ua_device *ua)
 
 static bool ua_mkii_mute_pcm_ready(struct ua_device *ua)
 {
+	if (ua->mkii_output.edit_mask)
+		return ua_mkii_running_transport(ua) && !ua_mkii_direct_idle(ua);
 	return ua_mkii_running_panel(ua) && ua_mkii_transport_ready(ua);
 }
 
@@ -354,23 +368,7 @@ void ua_mkii_mute_observe(struct ua_device *ua)
 		s->since = gen;
 }
 
-/* Keep the physical baseline while sends are occupied. Until the mailbox
- * can be drained after STOP, expose its edits only at confirmed zero.
- */
-static bool ua_mkii_mailbox_allowed(struct ua_device *ua)
-{
-	unsigned long flags;
-	bool ok;
-
-	if (!mkii_direct)
-		return true;
-	if (ua_mkii_direct_mask(ua))
-		return false;
-	spin_lock_irqsave(&ua->audio.timer_lock, flags);
-	ok = ua_mkii_lease_available_locked(ua) && !ua_mkii_lease_enabled_locked(ua);
-	spin_unlock_irqrestore(&ua->audio.timer_lock, flags);
-	return ok;
-}
+static int ua_mkii_mailbox_mask(struct ua_device *ua, bool writing);
 
 /* Ownership can change without another page. Retire that baseline until
  * the service observes a fresh page. Only put validates link and mailbox.
@@ -379,6 +377,7 @@ enum ua_mkii_offer ua_mkii_mute_offer(struct ua_device *ua, u64 *since, u32 *rel
 {
 	enum ua_mkii_offer profile = ua_mkii_profile(ua);
 	struct ua_mkii_output *s = &ua->mkii_output;
+	int mask;
 
 	lockdep_assert_held(&ua->lock);
 	*relays = 0;
@@ -387,9 +386,11 @@ enum ua_mkii_offer ua_mkii_mute_offer(struct ua_device *ua, u64 *since, u32 *rel
 		return UA_MKII_NO_CONTROL;
 	*since = 0;
 	if (!s->since || s->since > s->generation || s->generation != ua->mixer_rb_generation ||
-	    s->busy || s->failed || !ua_mkii_mailbox_allowed(ua) ||
-	    !ua->mixer_ready || !ua->mixer_rb_seen || !ua->host ||
+	    s->busy || s->failed || !ua->mixer_ready || !ua->mixer_rb_seen || !ua->host ||
 	    READ_ONCE(ua->audio.dsp_service_count) < 5)
+		return profile;
+	mask = ua_mkii_mailbox_mask(ua, false);
+	if (mask < 0)
 		return profile;
 	if (s->gain_mask != ua_mkii_gain_mask(ua)) {
 		s->since = 0;
@@ -398,7 +399,7 @@ enum ua_mkii_offer ua_mkii_mute_offer(struct ua_device *ua, u64 *since, u32 *rel
 	if (mkii_outputs ? ua_mkii_output_ready(ua) :
 	    !UA_RB_MON_MUTE(ua->mixer_rb_data[2]) && ua_mkii_mute_fence(ua, S64_MAX, false))
 		*since = s->since;
-	if (*since && profile == UA_MKII_PANEL) {
+	if (*since && profile == UA_MKII_PANEL && !mask) {
 		*relays = ua_mkii_relay_mask(ua, 0);
 		*link = ua_mkii_pair_ready(ua, false);
 	} else if (profile == UA_MKII_PANEL && (ua->mixer_rb_data[0] & UA_MKII_LINK_BITS)) {
@@ -406,26 +407,6 @@ enum ua_mkii_offer ua_mkii_mute_offer(struct ua_device *ua, u64 *since, u32 *rel
 		s->since = 0;
 	}
 	return profile;
-}
-
-/* Consume even the service loop's intermediate observations. A bad
- * pair, including a retreat after acknowledgement, expires the baseline
- * permanently for this request. The waiter latches EIO if it published.
- * Sequence wrap is excluded at admission.
- */
-bool ua_mkii_mute_sequence(struct ua_device *ua, u32 wr, u32 rd)
-{
-	struct ua_mkii_output *s = &ua->mkii_output;
-
-	lockdep_assert_held(&ua->lock);
-	if (wr != ua->mixer_seq_wr || rd < s->rd || rd > wr) {
-		s->since = 0;
-		if (s->published)
-			ua_mkii_mute_fail(ua);
-		return false;
-	}
-	s->rd = rd;
-	return true;
 }
 
 static bool ua_mkii_masks_clear(struct ua_device *ua)
@@ -438,21 +419,52 @@ static bool ua_mkii_masks_clear(struct ua_device *ua)
 	return true;
 }
 
-/* The whole mailbox must be private to this operation, including the
- * zero pass. Stale masks may survive mixer_mailbox=0.
+/* Match one exact batch before publication, between posts and after
+ * the zero pass. No other dirty word can ride along with the zeroes.
  */
-static int ua_mkii_mute_mailbox(struct ua_device *ua, u32 seq, bool published)
+static bool ua_mkii_mailbox_private(struct ua_device *ua)
+{
+	struct ua_mkii_output *s = &ua->mkii_output;
+	u32 wr = ua->mixer_seq_wr;
+
+	if (s->mailbox_lost || !ua->mixer_ready || !ua_mkii_masks_clear(ua))
+		return false;
+	if (s->published && s->pending)
+		return wr == s->seq + 1 && ua->mixer_dirty && ua->mixer_zero_pending == s->pending;
+	return !ua->mixer_dirty && !ua->mixer_zero_pending && wr == s->seq + (s->published ? 2 : 0);
+}
+
+/* Consume even the service loop's intermediate observations. A bad
+ * pair, including a retreat after acknowledgement, expires the baseline
+ * permanently for this request. The waiter latches EIO if it published.
+ * Sequence wrap is excluded at admission.
+ */
+bool ua_mkii_mute_sequence(struct ua_device *ua, u32 wr, u32 rd)
+{
+	struct ua_mkii_output *s = &ua->mkii_output;
+
+	lockdep_assert_held(&ua->lock);
+	if (wr != ua->mixer_seq_wr || rd < s->rd || rd > wr ||
+	    (s->edit_mask && !ua_mkii_mailbox_private(ua))) {
+		if (s->edit_mask) {
+			s->mailbox_lost = s->published;
+			ua_mkii_send_lost(ua);
+		}
+		s->since = 0;
+		if (s->published)
+			ua_mkii_mute_fail(ua);
+		return false;
+	}
+	s->rd = rd;
+	return true;
+}
+
+static int ua_mkii_mute_mailbox(struct ua_device *ua)
 {
 	u32 wr = ua->mixer_seq_wr, hw_wr, rd;
 
-	if (!ua_mkii_masks_clear(ua))
+	if (!ua_mkii_mailbox_private(ua))
 		return -EIO;
-	if (published && wr == seq + 1) {
-		if (!ua->mixer_dirty || ua->mixer_zero_pending != ua->mkii_output.pending)
-			return -EIO;
-	} else if (ua->mixer_dirty || ua->mixer_zero_pending || wr != seq + (published ? 2 : 0)) {
-		return -EIO;
-	}
 	hw_wr = ua_read(ua, UA_REG_MIXER_SEQ_WR);
 	rd = ua_read(ua, UA_REG_MIXER_SEQ_RD);
 	if (!ua_mkii_mute_sequence(ua, hw_wr, rd))
@@ -461,6 +473,73 @@ static int ua_mkii_mute_mailbox(struct ua_device *ua, u32 seq, bool published)
 }
 
 #include "ua_mkii_send.h"
+
+/* Only the issuing process can reserve an active route for a settings
+ * edit. The service and proc readers may inspect it from any process.
+ */
+static int ua_mkii_mailbox_mask(struct ua_device *ua, bool writing)
+{
+	unsigned long flags;
+	int mask;
+	bool ok;
+
+	if (!mkii_direct)
+		return 0;
+	mask = ua_mkii_direct_mask(ua);
+	if (mask < 0) {
+		if (!ua->mkii_output.direct_busy)
+			ua_mkii_send_lost(ua);
+		return -ESTALE;
+	}
+	if (mask && (!ua_mkii_send_clean(ua) || !ua_mkii_send_panel(ua))) {
+		ua_mkii_send_lost(ua);
+		return -ESTALE;
+	}
+	spin_lock_irqsave(&ua->audio.timer_lock, flags);
+	ok = ua_mkii_lease_available_locked(ua) && ua_mkii_lease_enabled_locked(ua) == !!mask &&
+		(!mask || !writing || ua->lease.owner == task_tgid(current));
+	spin_unlock_irqrestore(&ua->audio.timer_lock, flags);
+	return ok ? mask : -ESTALE;
+}
+
+/* The publisher still owns both writer locks. After retirement, resolve
+ * only the two acknowledgements and the exact outstanding zero pass.
+ * The worker needs the rest of the same absolute budget for the rings.
+ */
+static bool ua_mkii_mute_drain(struct ua_device *ua)
+{
+	struct ua_mkii_output *s = &ua->mkii_output;
+	unsigned long flags;
+	u64 until, checked;
+	bool live;
+	int ret;
+
+	for (;;) {
+		spin_lock_irqsave(&ua->audio.timer_lock, flags);
+		until = ua_mkii_send_until_locked(ua);
+		spin_unlock_irqrestore(&ua->audio.timer_lock, flags);
+		if (ktime_get_boottime_ns() >= until || !ua_mkii_mailbox_private(ua) ||
+		    ua_mkii_direct_mask(ua) != s->edit_mask || !ua_mkii_mute_pcm_ready(ua))
+			return false;
+		ret = ua_mkii_mute_mailbox(ua);
+		if (ret && ret != -EAGAIN)
+			return false;
+
+		spin_lock_irqsave(&ua->audio.timer_lock, flags);
+		checked = ktime_get_boottime_ns();
+		live = ua_mkii_lease_live_locked(ua) && checked < until;
+		if (live && !ret && ua->mixer_dirty)
+			ua_mkii_mute_post(ua);
+		spin_unlock_irqrestore(&ua->audio.timer_lock, flags);
+		if (!live || s->rd == s->seq + 2)
+			return live;
+		if (until - checked <= 5 * NSEC_PER_MSEC)
+			return false;
+		mutex_unlock(&ua->lock);
+		msleep(5);
+		mutex_lock(&ua->lock);
+	}
+}
 
 static bool ua_mkii_mute_publish(struct ua_device *ua, u64 expires)
 {
@@ -508,10 +587,15 @@ static int ua_mkii_mute_request(struct ua_device *ua, u64 generation, u64 expire
 	    generation > initial || seq >= U32_MAX - 2)
 		return -ESTALE;
 
-	s->rd = seq;
+	s->seq = s->rd = seq;
 	for (;;) {
 		u32 gain_mask = ua_mkii_gain_mask(ua);
 
+		if (s->edit_mask && !ua_mkii_send_evidence(ua, ua_mkii_direct_mask(ua),
+							   ua->mixer_seq_wr, s->rd)) {
+			ua_mkii_send_lost(ua);
+			break;
+		}
 		/* Recheck paired inputs, routing and transport even on a
 		 * wake without a page. Only the observer can accept a change.
 		 */
@@ -544,9 +628,12 @@ static int ua_mkii_mute_request(struct ua_device *ua, u64 generation, u64 expire
 		if (last == ua->mixer_rb_generation)
 			goto wait;
 		last = ua->mixer_rb_generation;
-		if (!ua_mkii_mute_fence(ua, expires, false) || !ua_mkii_mute_pcm_ready(ua))
+		if (!ua_mkii_mute_fence(ua, expires, false) || !ua_mkii_mute_pcm_ready(ua)) {
+			if (s->edit_mask)
+				ua_mkii_send_lost(ua);
 			break;
-		status = ua_mkii_mute_mailbox(ua, seq, s->published);
+		}
+		status = ua_mkii_mute_mailbox(ua);
 		if (status == -EAGAIN && !idle)
 			goto wait;
 		/* Both the first write and its zero pass are synchronous with
@@ -584,9 +671,19 @@ wait:
 		msleep(20);
 		mutex_lock(&ua->lock);
 	}
-	if (!s->published)
+	if (!s->published) {
+		/* Even a refused first post may have seen expiry or STOP on
+		 * its final PCI read. A cancelled gesture alone is harmless.
+		 */
+		if (s->edit_mask && !ua_mkii_send_panel(ua))
+			ua_mkii_send_lost(ua);
 		return -ESTALE;
+	}
 	ua_mkii_mute_fail(ua);
+	if (s->edit_mask) {
+		ua_mkii_send_lost(ua);
+		s->mailbox_lost = !ua_mkii_mute_drain(ua);
+	}
 	return -EIO;
 }
 
@@ -736,7 +833,7 @@ static int ua_mkii_mute_put(struct snd_kcontrol *control, struct snd_ctl_elem_va
 	struct ua_mkii_output *s = &ua->mkii_output;
 	const s64 *req = value->value.integer64.value;
 	struct ua_plugin_host *host = NULL;
-	int ret = -ENODEV;
+	int mask, ret = -ENODEV;
 
 	/* ALSA checks the file against the owner under controls_rwsem.
 	 * Require an explicit lease even if nobody else holds the element.
@@ -767,15 +864,19 @@ static int ua_mkii_mute_put(struct snd_kcontrol *control, struct snd_ctl_elem_va
 	else if (mkii_direct && (req[0] == UA_MKII_SEND1 || req[0] == UA_MKII_SEND2 ||
 				 req[0] == UA_MKII_RENEW))
 		ret = ua_mkii_send_request(ua, req);
-	else if (!ua_mkii_mailbox_allowed(ua))
+	else if ((mask = ua_mkii_mailbox_mask(ua, true)) < 0)
 		ret = -ESTALE;
 	else if (ua_mkii_batch_encode(ua, req[0], req[1]))
 		ret = -EINVAL;
+	else if (mask && (s->relay || s->scope == UA_MKII_PAIR_EDIT))
+		ret = -ESTALE;
 	else {
+		s->edit_mask = mask;
 		s->busy = true;
 		ret = ua_mkii_mute_request(ua, req[2], req[3]);
 		s->published = false;
 		s->busy = false;
+		s->edit_mask = 0;
 	}
 	mutex_unlock(&ua->lock);
 	if (host)
