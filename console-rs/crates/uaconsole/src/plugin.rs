@@ -1030,9 +1030,12 @@ mod tests {
         let mut stack = crate::panel::overlays(&assets, &m);
         let mut view = rack::ViewState::default();
         let area = Rect::new(0., 0., 960., 508.);
-        assert!(stack.route_panel(&mut m, &mut view, &direct));
+        let mut keys = crate::panel::Keyboard::default();
+        keys.select_input(0);
+        assert!(stack.route_panel(&mut m, &mut view, &mut keys, &direct));
         assert!(stack.dismiss_top(&mut m));
-        assert!(stack.route_panel(&mut m, &mut view, &direct));
+        assert!(!keys.clear(), "an editor must not leave the gain focused");
+        assert!(stack.route_panel(&mut m, &mut view, &mut keys, &direct));
         let rev = m.store().node_revision();
         stack.sync(&mut m);
         while m.store().node_revision() == rev {

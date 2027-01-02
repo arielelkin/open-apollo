@@ -438,6 +438,7 @@ impl App {
         }
         self.overlays.sync(&mut *self.model);
         self.overlays.input_editor.sync_power(&*self.model, &mut self.mixer.input_menu);
+        let held = self.panel_keyboard.holding();
         let next = build_frame(
             &self.assets,
             &*self.model,
@@ -454,7 +455,6 @@ impl App {
         self.frame = next;
         if self.source.uses_panel() {
             let was_open = self.mixer.input_menu.is_some();
-            let held = self.panel_keyboard.holding();
             self.panel_keyboard.sync_menu(&mut self.mixer, &self.frame.hits);
             if self.encoder_wheel.editing_insert() && !self.overlays.input_editor.turning() {
                 self.encoder_wheel.finish();
@@ -624,7 +624,7 @@ impl App {
         }
         for a in actions {
             if self.pending_targets.blocks_action(&a) { continue; }
-            if self.overlays.route_panel(&mut *self.model, &mut self.mixer, &a) { continue; }
+            if self.overlays.route_panel(&mut *self.model, &mut self.mixer, &mut self.panel_keyboard, &a) { continue; }
             for effect in self.mixer.route(a, &*self.model) {
                 match effect {
                     Effect::Model(Action::Tap(ControlId {

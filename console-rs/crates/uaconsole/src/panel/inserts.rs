@@ -1111,7 +1111,7 @@ mod tests {
             };
             page(&mut stack.input_editor.pages, &m, &view);
             m.store_mut().apply([(format!("{strip}/RecordPreEffects"), true.into())]);
-            assert!(stack.route_panel(&mut m, &mut view, &press[0]));
+            assert!(stack.route_panel(&mut m, &mut view, &mut Keyboard::default(), &press[0]));
             let mon = page(&mut stack.input_editor.pages, &m, &view);
             assert!(labels(&mon).iter().any(|s| s.contains("State changed, try again")));
             if loaded { assert!(labels(&mon).contains(&"Replace  ·  MON only"), "{:?}", labels(&mon)); }
@@ -1142,7 +1142,7 @@ mod tests {
             if !loaded { server.refuse(&format!("{slot}/EffectName"), replacement); }
             let fresh = render(&m, query);
             let command = Action::Tap(guarded_at(&fresh.hits, x, y).unwrap().clone());
-            assert!(stack.route_panel(&mut m, &mut view, &command));
+            assert!(stack.route_panel(&mut m, &mut view, &mut Keyboard::default(), &command));
             let busy = render(&m, "");
             assert!(labels(&busy).iter().any(|s| s.contains("Changing insert")));
             assert!(busy.hits.iter().all(|h| change_key(&h.id).is_none()));
@@ -1359,10 +1359,10 @@ mod tests {
         assert!(focus.items.is_empty());
         assert!(kb.key(&row.hits, NamedKey::Enter, false).is_empty());
         assert_eq!(Interaction::default().pointer_down(&row.hits, ex, ey, false), [direct.clone()]);
-        assert!(stack.route_panel(&mut m, &mut view, &open));
+        assert!(stack.route_panel(&mut m, &mut view, &mut kb, &open));
         assert!(!stack.modal(), "Parameters still requires the chain picker");
         view.input_menu = Some(menu.clone());
-        assert!(stack.route_panel(&mut m, &mut view, &direct));
+        assert!(stack.route_panel(&mut m, &mut view, &mut kb, &direct));
         assert!(!stack.modal() && view.input_menu.is_some());
         view.input_menu = None;
 
@@ -1387,7 +1387,7 @@ mod tests {
         assert!(pending.blocks_action(&Action::Tap(chain.id.clone())));
         pending.presented();
         assert!(!pending.blocks_action(&Action::Tap(chain.id.clone())));
-        assert!(stack.route_panel(&mut m, &mut view, &direct));
+        assert!(stack.route_panel(&mut m, &mut view, &mut kb, &direct));
         assert!(!stack.modal());
         publish(&mut m, other, "".into());
 
@@ -1399,11 +1399,11 @@ mod tests {
         assert!(labels(&off).contains(&"Power off"));
         assert!(off.hits.iter().all(|h| inspect_hit(&h.id).is_none()));
         assert_eq!(card(&m).hit_rect(&chain.id), Some(SLOT));
-        assert!(stack.route_panel(&mut m, &mut view, &direct));
+        assert!(stack.route_panel(&mut m, &mut view, &mut kb, &direct));
         assert!(!stack.modal());
         publish(&mut m, &format!("{base}/Power"), true.into());
         view.input_menu = Some(menu.clone());
-        assert!(stack.route_panel(&mut m, &mut view, &open));
+        assert!(stack.route_panel(&mut m, &mut view, &mut kb, &open));
         assert!(view.input_menu.is_none() && stack.modal());
         assert_eq!(stack.pointer(PointerEvent::Down { x: 1., y: 1., double: true }, &mut m), Routed::Consumed);
         assert!(stack.modal(), "the second press before the first frame closed the editor");
@@ -1456,11 +1456,11 @@ mod tests {
         pending.presented();
         assert!(!pending.blocks_action(&Action::Tap(current.clone())));
         assert!(kb.key(&changed.hits, NamedKey::Enter, false).is_empty());
-        assert!(stack.route_panel(&mut m, &mut view, &direct));
+        assert!(stack.route_panel(&mut m, &mut view, &mut kb, &direct));
         assert!(!stack.modal());
         let direct = Action::Tap(current.clone());
         let open = Action::Tap(action(base, inspect_hit(current).unwrap().0));
-        assert!(stack.route_panel(&mut m, &mut view, &direct));
+        assert!(stack.route_panel(&mut m, &mut view, &mut kb, &direct));
         assert!(stack.modal() && server.raw_write_commands().is_empty());
         stack.sync(&mut m);
         stack.build(&mut Ui::new(&assets), AREA);
@@ -1476,10 +1476,10 @@ mod tests {
         assert_eq!(stack.pointer(PointerEvent::Move { x, y: y - 25., fine: false }, &mut m), Routed::Changed);
         assert!(!stack.modal());
         assert_eq!(m.store().retained_subscriptions().count(), 0);
-        assert!(stack.route_panel(&mut m, &mut view, &direct));
+        assert!(stack.route_panel(&mut m, &mut view, &mut kb, &direct));
         assert!(!stack.modal());
         view.input_menu = Some(menu);
-        assert!(stack.route_panel(&mut m, &mut view, &open));
+        assert!(stack.route_panel(&mut m, &mut view, &mut kb, &open));
         assert!(!stack.modal());
         assert!(server.write_commands().is_empty());
     }

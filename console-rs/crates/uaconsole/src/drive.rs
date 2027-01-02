@@ -221,7 +221,7 @@ impl Driver {
             self.panel_keyboard.follow_gesture(&actions);
         }
         for a in actions {
-            if self.overlays.route_panel(&mut *self.model, &mut self.mixer, &a) { continue; }
+            if self.overlays.route_panel(&mut *self.model, &mut self.mixer, &mut self.panel_keyboard, &a) { continue; }
             for effect in self.mixer.route(a, &*self.model) {
                 match effect {
                     Effect::Model(Action::Tap(ControlId { strip, control: Control::Insert(slot) })) => {

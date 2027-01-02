@@ -467,7 +467,9 @@ pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     let control = mixer.panel_monitor_status();
     let warning = (mixer.panel_phantom_warning() || session.is_some_and(|s| s.phantom_warning()))
         .then_some("48V may be on. Check the Apollo front panel before changing XLR cables.");
-    if !live(mixer) {
+    let ready = live(mixer);
+    keyboard.sync_stock(mixer, ready);
+    if !ready {
         if session.is_none() { keyboard.hint = None; }
         meters.reset();
         let center = window.height * 0.5;

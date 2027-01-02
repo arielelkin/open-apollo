@@ -49,12 +49,22 @@ fn target(id: &ControlId) -> Option<Focus> {
     }
 }
 
+// A replacement can publish the same device paths and input indices.
+#[derive(PartialEq)]
+struct StockIdentity {
+    device: usize,
+    generation: Option<u64>,
+    tree: u64,
+    unit_revision: u64,
+}
+
 #[derive(Default)]
 pub struct Keyboard {
     focus: Option<Focus>,
     // Pin relay, peer input mix and insert editor actions to the exact grant captured by Tab.
     relay_tab: Option<ControlId>,
     selected_input: Option<usize>,
+    stock: Option<StockIdentity>,
     // Informational regions stay outside the action and Tab lists.
     pub(super) disabled: Vec<(Rect, Hint)>,
     pub(super) hint: Option<(std::time::Instant, Hint)>,
@@ -112,14 +122,43 @@ impl Keyboard {
     }
 
     pub fn select_input(&mut self, index: usize) -> bool {
-        self.focus = Some(Focus::Control(PanelControl::Gain(index)));
-        self.selected_input.replace(index) != Some(index)
+        let gain = Focus::Control(PanelControl::Gain(index));
+        let changed = self.focus.replace(gain) != Some(gain);
+        self.selected_input.replace(index) != Some(index) || changed
+    }
+
+    pub(super) fn sync_stock(&mut self, mixer: &engine_model::EngineMixer, ready: bool) {
+        let next = super::stock_device(mixer).filter(|_| ready).map(|device| StockIdentity {
+            device,
+            generation: mixer.store().connection().map(|c| c.generation()),
+            tree: mixer.store().tree_revision(),
+            // The same tree may deliver an offline/online pair between frames.
+            // Track the unit properties also watched by stock_binding.
+            unit_revision: ["DeviceOnline", "DeviceTypeID", "DeviceHwID"].into_iter()
+                .map(|field| mixer.store().path_revision(&format!("/devices/{device}/{field}")))
+                .max().unwrap_or_default(),
+        });
+        if self.stock != next {
+            self.clear();
+            self.selected_input = None;
+            self.hardware_focus = None;
+            self.disabled.clear();
+            self.stock = next;
+        }
     }
 
     pub(super) fn sync_input(&mut self, panel: &PanelSurface, hardware: Option<&str>, local: bool) -> Option<usize> {
         self.selected_input = self.selected_input.filter(|&index| panel.inputs.iter().any(|strip| strip.index == index));
-        // The local observer marks the physical focus separately. A remote
-        // change must not redirect keyboard edits to a different preamp.
+        // Stock and local panels already mark physical focus in green.
+        // Keep the user's card selection independent of the front selector.
+        if self.stock.is_some() {
+            if let Some(Focus::Control(PanelControl::Gain(index))) = self.focus
+                && !panel.inputs.iter().any(|strip| strip.index == index)
+            {
+                self.clear();
+            }
+            return self.selected_input;
+        }
         if local { return self.selected_input; }
         let Some(hardware) = hardware else { return self.selected_input };
         // A missing sample or first readback must not take over a clicked input.
@@ -441,15 +480,19 @@ impl Keyboard {
             }
             return;
         }
-        if !self.tabbed { return; }
         let Some(focus) = self.focus else { return };
+        // Pointer input on a stock encoder also chooses the next arrow
+        // target. Mark that target without leaving a control outline.
+        if !self.tabbed && self.stock.is_none() { return; }
         for hit in hits.iter().filter(|h| target(&h.id) == Some(focus)) {
             if matches!(hit.kind, HitKind::Encoder { .. }) {
                 let r = hit.rect;
                 let rect = Rect::new(r.x + r.w * 0.35, r.y + r.h - 3.0, r.w * 0.3, 2.0);
-                list.push(Draw::Fill { rect, color: super::AMBER });
+                let color = if self.tabbed { super::AMBER } else { super::DIM };
+                list.push(Draw::Fill { rect, color });
                 continue;
             }
+            if !self.tabbed { continue; }
             for rect in outline(hit.rect) {
                 list.push(Draw::Fill { rect, color: super::AMBER });
             }
@@ -694,6 +737,143 @@ mod tests {
         kb.clear();
         kb.key(hits, Tab, false);
         assert!(kb.press(hits, ArrowUp, physical(ArrowUp), false, true, true).is_empty());
+    }
+
+    fn stock_mixer() -> engine_model::EngineMixer {
+        use ua_engine::{Snapshot, Store, Tree};
+        let mut tree = Tree::new();
+        tree.set_value("/devices/7/DeviceTypeID", "Apollo x4".into());
+        tree.set_value("/devices/7/DeviceOnline", true.into());
+        tree.set_value("/devices/7/DeviceHwID", "original".into());
+        tree.set_value("/devices/7/inputs/0/SelectedOnFront", false.into());
+        for index in 0..2 {
+            let base = format!("/devices/7/inputs/{index}");
+            tree.set_value(&format!("{base}/IOType"), "Mic".into());
+            tree.set_value(&format!("{base}/Stereo"), false.into());
+            tree.set_value(&format!("{base}/preamps/0/Gain"), 24.0.into());
+        }
+        let mut mixer = engine_model::EngineMixer::new(Store::from_snapshot(Snapshot::new(tree, Default::default())));
+        mixer.select_panel_device(7);
+        mixer
+    }
+
+    fn stock_gain(index: usize) -> Hit {
+        let mut gain = hit(&format!("surface/{index}/live"), HitKind::Encoder { value: 0.5, steps: 56, span: 300.0 });
+        gain.id.control = Control::Preamp("preamp_gain".into());
+        gain.rect.x += 50.0 * index as f32;
+        gain
+    }
+
+    #[test]
+    fn stock_card_and_arrow_target_stay_visible_across_front_selection() {
+        let mixer = stock_mixer();
+        let panel = mixer.panel_surface();
+        let first = Some(panel.inputs[0].base.as_str());
+        let second = Some(panel.inputs[1].base.as_str());
+        let mut mon = hit("surface/0/live", HitKind::Encoder { value: 0.5, steps: 192, span: 300.0 });
+        mon.rect.x = 101.0;
+        let hits = [stock_gain(0), stock_gain(1), mon];
+        let marked = |kb: &Keyboard, i: usize| {
+            let mut list = DrawList::default();
+            kb.draw(&hits, &mut list);
+            assert!(matches!(list.items.as_slice(), [Draw::Fill { rect, color }]
+                if *color == super::super::DIM && rect.h == 2.0 && hits[i].rect.contains(rect.x, rect.y)));
+        };
+        let mut kb = Keyboard::default();
+        kb.sync_stock(&mixer, true);
+        assert_eq!(kb.sync_input(panel, second, false), None);
+        assert!(kb.click_input(0, 0.0, 0.0));
+        marked(&kb, 0);
+        let mut wheel = crate::input::Wheel::default();
+        let actions = wheel.scroll(&hits, hits[1].rect.center(), 0.125, false, false).unwrap();
+        assert_eq!(actions, [Action::GestureBegin(hits[1].id.clone())]);
+        kb.follow_gesture(&actions);
+        kb.follow_gesture(wheel.finish().as_slice());
+        assert_eq!(kb.sync_input(panel, first, false), Some(0));
+        marked(&kb, 1);
+        kb.follow_gesture(&[Action::GestureBegin(hits[2].id.clone())]);
+        marked(&kb, 2);
+        kb.clear();
+        assert!(kb.click_input(0, 0.0, 0.0));
+        marked(&kb, 0);
+        let start = kb.press(&hits, ArrowUp, physical(ArrowUp), false, false, true);
+        assert_eq!(start.first(), Some(&Action::GestureBegin(hits[0].id.clone())));
+        for hardware in [second, None, Some("/devices/7/outputs/21"), first, second] {
+            kb.sync_stock(&mixer, true);
+            assert_eq!(kb.sync_input(panel, hardware, false), Some(0));
+            let repeat = kb.press(&hits, ArrowUp, physical(ArrowUp), false, true, true);
+            assert!(matches!(repeat.as_slice(), [Action::Set(id, _)] if id == &hits[0].id));
+        }
+        assert_eq!(kb.release(physical(ArrowUp)), Some(Action::GestureEnd(hits[0].id.clone())));
+    }
+
+    #[test]
+    fn stock_disconnect_or_replacement_retires_selection_and_held_arrow() {
+        let mut mixer = stock_mixer();
+        let hits = [stock_gain(1)];
+        let mut kb = Keyboard::default();
+        kb.sync_stock(&mixer, true);
+        for disconnect in [true, false] {
+            kb.select_input(1);
+            assert_eq!(kb.press(&hits, ArrowUp, physical(ArrowUp), false, false, true).len(), 2);
+            if disconnect {
+                kb.sync_stock(&mixer, false);
+            } else {
+                let snapshot = mixer.store().snapshot(false);
+                mixer.store_mut().load(snapshot);
+                mixer.pump();
+            }
+            kb.sync_stock(&mixer, true);
+            assert_eq!(kb.sync_input(mixer.panel_surface(), None, false), None);
+            assert!(!kb.holding());
+            for repeat in [true, false] {
+                assert!(kb.press(&hits, ArrowUp, physical(ArrowUp), false, repeat, true).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn stock_unit_changes_between_ready_frames_require_explicit_refocus() {
+        let mut mixer = stock_mixer();
+        let hits = [stock_gain(1)];
+        let mut kb = Keyboard::default();
+        kb.sync_stock(&mixer, true);
+        kb.select_input(1);
+        mixer.store_mut().apply([("/devices/7/inputs/0/SelectedOnFront".into(), true.into())]);
+        mixer.pump();
+        kb.sync_stock(&mixer, true);
+        for changes in [
+            vec![("/devices/7/DeviceHwID".into(), "replacement".into())],
+            vec![("/devices/7/DeviceTypeID".into(), "Apollo x8".into())],
+            vec![("/devices/7/DeviceOnline".into(), false.into()), ("/devices/7/DeviceOnline".into(), true.into())],
+        ] {
+            assert_eq!(kb.press(&hits, ArrowUp, physical(ArrowUp), false, false, true).len(), 2);
+            mixer.store_mut().apply(changes);
+            mixer.pump();
+            assert!(mixer.surface_ready());
+            kb.sync_stock(&mixer, true);
+            assert_eq!(kb.sync_input(mixer.panel_surface(), mixer.surface_selection(), false), None);
+            assert!(kb.press(&hits, ArrowUp, physical(ArrowUp), false, true, true).is_empty());
+            assert!(kb.release(physical(ArrowUp)).is_none());
+            assert!(kb.press(&hits, ArrowUp, physical(ArrowUp), false, false, true).is_empty());
+            assert!(kb.select_input(1));
+        }
+    }
+
+    #[test]
+    fn clearing_stock_focus_for_an_editor_preserves_only_the_card() {
+        let mixer = stock_mixer();
+        let hits = [stock_gain(1)];
+        let mut kb = Keyboard::default();
+        kb.sync_stock(&mixer, true);
+        assert!(kb.click_input(1, 0.0, 0.0));
+        assert!(kb.clear());
+        kb.sync_stock(&mixer, true);
+        assert_eq!(kb.sync_input(mixer.panel_surface(), None, false), Some(1));
+        assert!(kb.press(&hits, ArrowDown, physical(ArrowDown), false, false, true).is_empty());
+        assert!(kb.key(&hits, ArrowDown, false).is_empty());
+        assert!(kb.click_input(1, 0.0, 0.0));
+        assert_eq!(kb.key(&hits, ArrowDown, false).first(), Some(&Action::GestureBegin(hits[0].id.clone())));
     }
 
     #[test]

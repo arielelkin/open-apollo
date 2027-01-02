@@ -343,7 +343,8 @@ impl OverlayStack {
 
     /// Local panel operations are resolved before the mixer's modifier,
     /// assignment and desktop command paths.
-    pub fn route_panel(&mut self, model: &mut dyn MixerModel, view: &mut rack::ViewState, a: &rack::Action) -> bool {
+    pub fn route_panel(&mut self, model: &mut dyn MixerModel, view: &mut rack::ViewState,
+                       keyboard: &mut crate::panel::Keyboard, a: &rack::Action) -> bool {
         use crate::panel::inserts;
         if let rack::Action::Tap(id) = a {
             if self.input_editor.pages.route_change(model, view, id) { return true; }
@@ -356,6 +357,10 @@ impl OverlayStack {
                 return true;
             }
             view.input_menu = None;
+            // Clicking Edit can select this strip. Keep the card selected,
+            // but never send a subsequent editor arrow to its gain, even if
+            // another client removes the insert before the next frame.
+            keyboard.clear();
             model.pump();
             if direct && crate::panel::observer(model).and_then(|m| {
                 inserts::direct_edit(m, input, &m.surface_inserts(input))
