@@ -85,6 +85,13 @@ fn connect(mut store: Store, tree: Json, enabled: bool, outputs: bool, gains: bo
     assert_eq!(command(&mut peer), "subscribe mode=multi");
     let batch = command(&mut peer);
     assert!(batch.starts_with("subscribe ") && batch.contains(CONTROLS) && batch.contains(MUTE));
+    for (path, property) in store.tree().properties() {
+        if property.extra.get("panel_session").and_then(Json::as_bool) == Some(true)
+            || (path.ends_with("/DirectMonitor") && store.tree().panel_reports(path))
+        {
+            assert!(batch.contains(&format!("{path}/value")), "missing subscription to {path}");
+        }
+    }
     (store, peer)
 }
 
@@ -1239,5 +1246,238 @@ fn pair_eligibility_can_change_during_a_gain_turn_only_on_its_own_pair() {
         ]);
         let next = store.panel_offer(Gain(lane)).unwrap();
         assert_eq!(next.continues(&before, PanelValue::Db(39.0), NEXT), lane == 0);
+    }
+}
+
+const SENDS: &str = " gain1 lowcut1 phase1 link1 monitor1 imute1 gain2 gain4 source4";
+const ACTIVE_SENDS: &str = " gain1 lowcut1 phase1 monitor1 imute1 gain2 gain4";
+const DIRECT: &str = "/devices/0/inputs/0/DirectMonitor";
+const OTHER_DIRECT: &str = "/devices/0/inputs/1/DirectMonitor";
+
+fn sends(keys: &str, monitoring: bool, muted: bool) -> Json {
+    let mut tree = paired(keys, false);
+    let inputs = tree.pointer_mut("/children/devices/children/0/children/inputs/children").unwrap();
+    inputs["3"]["properties"]["IOType"]["panel_action"] = json!("source4");
+    inputs["1"]["properties"]["DirectMonitor"] =
+        json!({"type":"string","readonly":true,"panel_readback":true,"value":"off"});
+    add_send(&mut inputs["0"], 1, monitoring, muted);
+    tree
+}
+
+fn add_send(input: &mut Json, n: usize, monitoring: bool, muted: bool) {
+    for (field, action) in [("LowCut", "lowcut"), ("Phase", "phase")] {
+        input["children"]["preamps"]["children"]["0"]["properties"][field] =
+            json!({"type":"bool","readonly":true,"panel_readback":true,"panel_action":format!("{action}{n}"),"value":false});
+    }
+    for (field, action, value) in [("InputMonitoring", "monitor", monitoring), ("MonitorMute", "imute", muted)] {
+        input["properties"][field] =
+            json!({"type":"bool","readonly":true,"panel_session":true,"panel_action":format!("{action}{n}"),"value":value});
+    }
+    let effective = if monitoring && !muted { "on" } else { "off" };
+    input["properties"]["DirectMonitor"] =
+        json!({"type":"string","readonly":true,"panel_readback":true,"value":effective});
+}
+
+#[test]
+fn send_edits_write_one_intent_and_require_confirmed_effective_readback() {
+    if !same_user() {
+        return;
+    }
+    use PanelRole::{InputMonitoring, InputMute};
+    for (role, field, monitoring, muted, effective) in [
+        (InputMonitoring(0), "InputMonitoring", false, false, "on"),
+        (InputMonitoring(0), "InputMonitoring", false, true, "off"),
+        (InputMute(0), "MonitorMute", true, false, "off"),
+        (InputMute(0), "MonitorMute", false, false, "off"),
+    ] {
+        let keys = if monitoring && !muted { ACTIVE_SENDS } else { SENDS };
+        let (mut store, mut peer) = gains(sends(keys, monitoring, muted), false);
+        let before = store.panel_offer(role).unwrap();
+        let target = PanelValue::Bool(true);
+        let gesture = PanelGesture::begin();
+        let until = gesture.until_ns();
+        let request = store.request_panel(&before, target, gesture).unwrap();
+        let path = format!("/devices/0/inputs/0/{field}/value");
+        assert_eq!(command(&mut peer), format!(
+            "set {path}?if_panel={NONCE}&expected=false&until_ns={until}&func_id=2 true"));
+        let next = if effective == "on" { ACTIVE_SENDS } else { SENDS };
+        store.apply([
+            (CONTROLS.into(), "".into()),
+            (DIRECT.into(), "unknown".into()),
+            (before.property().into(), true.into()),
+            (CONTROLS.into(), format!("{NEXT} {MIXER}{next}").into()),
+        ]);
+        assert!(!request.interrupted(&store));
+        assert!(store.panel_offer(role).is_none());
+        store.apply([(DIRECT.into(), effective.into())]);
+        assert!(store.panel_offer(role).unwrap().continues(&before, target, NEXT));
+        let ack = json!({"path":path,"parameters":{
+            "if_panel":NONCE,"expected":"false","until_ns":until.to_string(),
+            "func_id":2,"next_panel":NEXT},"data":true});
+        write!(peer.get_mut(), "{ack}\0").unwrap();
+        receipt(request, PanelReceipt::Applied(NEXT.into()));
+    }
+}
+
+#[test]
+fn invalid_send_pairs_lock_the_whole_profile() {
+    if !same_user() {
+        return;
+    }
+    for omit in [" monitor1", " imute1", " lowcut1", " phase1", " gain1"] {
+        let tree = sends(&SENDS.replace(omit, ""), false, false);
+        assert!(gains(tree, true).0.panel_offer(PanelRole::Mute).is_none(), "{omit}");
+    }
+    for forbidden in [" link1", " source4"] {
+        let tree = sends(&SENDS.replace(forbidden, ""), true, false);
+        assert!(gains(tree, true).0.panel_offer(PanelRole::Mute).is_none());
+    }
+    for (field, attr, value) in [
+        ("InputMonitoring", "panel_readback", json!(true)),
+        ("MonitorMute", "panel_session", json!(1)),
+        ("MonitorMute", "value", json!(0)),
+        ("MonitorMute", "panel_action", json!("imute2")),
+        ("DirectMonitor", "value", json!("on")),
+        ("DirectMonitor", "panel_readback", json!(false)),
+        ("DirectMonitor", "readonly", json!(false)),
+        ("Stereo", "panel_readback", json!(false)),
+    ] {
+        let mut tree = sends(ACTIVE_SENDS, false, false);
+        tree.pointer_mut("/children/devices/children/0/children/inputs/children/0/properties")
+            .unwrap()[field][attr] = value;
+        assert!(gains(tree, true).0.panel_offer(PanelRole::Mute).is_none(), "{field} {attr}");
+    }
+}
+
+#[test]
+fn send_pushes_fence_stale_offers_and_distinguish_intent_from_effective_changes() {
+    if !same_user() {
+        return;
+    }
+    let (mut store, mut peer) = gains(sends(SENDS, false, false), true);
+    let role = PanelRole::InputMonitoring(0);
+    let stale = store.panel_offer(role).unwrap();
+    let changes = json!({"path":"multi","data":[
+        {"path":format!("{OTHER_DIRECT}/value"),"data":"unknown"},
+        {"path":format!("{OTHER_DIRECT}/value"),"data":"off"},
+        {"path":format!("{OTHER_DIRECT}/value"),"data":"off"},
+        {"path":format!("{}/value", stale.property()),"data":false},
+        {"path":"/devices/0/inputs/0/MonitorMute/value","data":false}
+    ]});
+    write!(peer.get_mut(), "{changes}\0").unwrap();
+    tick(&mut peer, 4);
+    drain_until(&mut store, "send observations", WAIT, |s| s.panel_pulse() == Some(5));
+    let before = store.panel_offer(role).unwrap();
+    assert_eq!(before.movement(), stale.movement());
+    let target = PanelValue::Bool(true);
+    assert!(store.request_panel(&stale, target, PanelGesture::begin()).is_err());
+    store.apply([
+        (before.property().into(), true.into()),
+        ("/devices/0/inputs/0/MonitorMute".into(), true.into()),
+        (CONTROLS.into(), format!("{NEXT} {MIXER}{SENDS}").into()),
+    ]);
+    assert!(!store.panel_offer(role).unwrap().continues(&before, target, NEXT));
+}
+
+fn assert_route_guards_session(tree: Json, route: &str) {
+    let role = PanelRole::InputMonitoring(0);
+    let (mut store, _peer) = gains(tree, true);
+    let before = store.panel_offer(role).unwrap();
+    for state in ["unknown", "on"] {
+        store.apply([(route.into(), state.into())]);
+        assert!(store.panel_offer(role).is_none());
+    }
+    store.apply([
+        (before.property().into(), true.into()),
+        (DIRECT.into(), "on".into()),
+        (CONTROLS.into(), format!("{NEXT} {MIXER}{ACTIVE_SENDS}").into()),
+    ]);
+    let after = store.panel_offer(role).unwrap();
+    assert!(!after.continues(&before, PanelValue::Bool(true), NEXT));
+}
+
+#[test]
+fn direct_routes_without_a_preamp_still_guard_session_edits() {
+    if !same_user() {
+        return;
+    }
+    let mut tree = sends(SENDS, false, false);
+    let inputs = tree.pointer_mut("/children/devices/children/0/children/inputs/children").unwrap();
+    inputs["7"] = json!({"properties":{"DirectMonitor":{
+        "type":"string","readonly":true,"panel_readback":true,"value":"off"
+    }}});
+    assert_route_guards_session(tree, "/devices/0/inputs/7/DirectMonitor");
+}
+
+#[test]
+fn mixed_profiles_require_stable_measured_routes_even_without_session_actions() {
+    if !same_user() {
+        return;
+    }
+    assert_route_guards_session(sends(SENDS, false, false), OTHER_DIRECT);
+
+    let mut legacy = paired(" gain1 link1 gain2 gain4", false);
+    legacy.pointer_mut("/children/devices/children/0/children/inputs/children/1/properties").unwrap()["DirectMonitor"] =
+        json!({"type":"string","readonly":true,"panel_readback":true,"value":"unknown"});
+    let (legacy, _peer) = gains(legacy, true);
+    assert!(legacy.panel_offer(PanelRole::Link(0)).is_some());
+    assert!(legacy.panel_offer(PanelRole::InputMonitoring(0)).is_none());
+    assert!(legacy.panel_offer(PanelRole::InputMute(0)).is_none());
+}
+
+#[test]
+fn silent_send_edits_do_not_authorize_relay_changes() {
+    if !same_user() {
+        return;
+    }
+    for (role, muted, removed) in [
+        (PanelRole::InputMute(0), false, " link1"),
+        (PanelRole::InputMonitoring(0), true, " source4"),
+    ] {
+        let (mut store, _peer) = gains(sends(SENDS, false, muted), true);
+        let before = store.panel_offer(role).unwrap();
+        let keys = SENDS.replace(removed, "");
+        store.apply([
+            (before.property().into(), true.into()),
+            (CONTROLS.into(), format!("{NEXT} {MIXER}{keys}").into()),
+        ]);
+        assert!(!store.panel_offer(role).unwrap().continues(&before, PanelValue::Bool(true), NEXT));
+    }
+}
+
+#[test]
+fn link_withdraws_and_restores_both_send_pairs_without_resetting_intent() {
+    if !same_user() {
+        return;
+    }
+    let separate = SENDS.replace("gain2", "gain2 lowcut2 phase2 monitor2 imute2");
+    let mut tree = sends(&separate, false, false);
+    let right = tree.pointer_mut("/children/devices/children/0/children/inputs/children/1").unwrap();
+    add_send(right, 2, true, true);
+    let (mut store, _peer) = gains(tree, true);
+    let role = PanelRole::Link(0);
+    let before = store.panel_offer(role).unwrap();
+    store.apply([
+        (STEREO1.into(), true.into()),
+        (STEREO2.into(), true.into()),
+        (CONTROLS.into(), format!("{NEXT} {MIXER} link1 gain4 source4").into()),
+    ]);
+    let linked = store.panel_offer(role).unwrap();
+    assert!(linked.continues(&before, PanelValue::Bool(true), NEXT));
+    for i in [0, 1] {
+        assert!(store.panel_offer(PanelRole::InputMonitoring(i)).is_none());
+        assert!(store.panel_offer(PanelRole::InputMute(i)).is_none());
+    }
+    let last = "66666666666666666666666666666666";
+    store.apply([
+        (STEREO1.into(), false.into()),
+        (STEREO2.into(), false.into()),
+        (CONTROLS.into(), format!("{last} {MIXER}{separate}").into()),
+    ]);
+    assert!(store.panel_offer(role).unwrap().continues(&linked, PanelValue::Bool(false), last));
+    for i in [0, 1] {
+        for action in [PanelRole::InputMonitoring(i), PanelRole::InputMute(i)] {
+            assert_eq!(store.panel_offer(action).unwrap().current(), PanelValue::Bool(i == 1));
+        }
     }
 }

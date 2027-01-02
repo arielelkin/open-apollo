@@ -6,6 +6,7 @@ use std::collections::HashSet;
 
 const MARKER: &str = "/devices/0/PanelReadOnly";
 const ONLINE: &str = "/devices/0/DeviceOnline";
+const DIRECT: &str = "/devices/0/DirectMonitor";
 const CONTROLS: &str = "/devices/0/PanelControls";
 const OUTPUTS: &str = "/devices/0/outputs";
 const INPUTS: &str = "/devices/0/inputs";
@@ -55,6 +56,9 @@ pub enum PanelRole {
     Pad(usize),
     /// One edit on the even physical leader, confirmed on both inputs.
     Link(usize),
+    InputMonitoring(usize),
+    /// Mutes only the direct monitor path, leaving recording untouched.
+    InputMute(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -78,8 +82,20 @@ impl PanelRole {
             Self::Source(index) => return format!("source{}", index + 1),
             Self::Pad(index) => return format!("pad{}", index + 1),
             Self::Link(index) => return format!("link{}", index + 1),
+            Self::InputMonitoring(index) => return format!("monitor{}", index + 1),
+            Self::InputMute(index) => return format!("imute{}", index + 1),
         }
         .to_owned()
+    }
+
+    fn take(self, remaining: &mut &str) -> bool {
+        if let Some(tail) = remaining.strip_prefix(&format!(" {}", self.key()))
+            && (tail.is_empty() || tail.starts_with(' '))
+        {
+            *remaining = tail;
+            return true;
+        }
+        false
     }
 
     fn level(self) -> bool {
@@ -89,7 +105,7 @@ impl PanelRole {
     fn individual(self) -> Option<usize> {
         use PanelRole::*;
         match self {
-            Gain(i) | LowCut(i) | Phase(i) | Source(i) | Pad(i) => Some(i),
+            Gain(i) | LowCut(i) | Phase(i) | Source(i) | Pad(i) | InputMonitoring(i) | InputMute(i) => Some(i),
             _ => None,
         }
     }
@@ -176,13 +192,14 @@ impl PanelValue {
 // Count these on both sides of the network -> Store queue. A withdrawal
 // already read by the connection must fence a click even before the next drain.
 pub(crate) fn binding_path(path: &str) -> bool {
-    matches!(path, MARKER | ONLINE | CONTROLS | "/devices/0/FrontPanelFocus")
+    matches!(path, MARKER | ONLINE | CONTROLS | DIRECT | "/devices/0/FrontPanelFocus")
         || (path.starts_with("/devices/0/") && path.ends_with("/SelectedOnFront"))
         || (path.starts_with(INPUTS)
             && (path.ends_with("/preamps/0/Gain")
                 || matches!(
                     crate::path::split(path).1,
                     "IOType" | "Stereo" | "48V" | "Pad" | "Phase" | "LowCut" | "HiZ"
+                        | "InputMonitoring" | "MonitorMute" | "DirectMonitor"
                 )))
         || (path.starts_with(OUTPUTS)
             && matches!(crate::path::split(path).1, "IOType" | "Mute" | "CRMonitorLevel" | "DimOn" | "MixToMono"))
@@ -212,11 +229,18 @@ fn grant(value: &Value) -> Option<(&str, u128, Profile<'_>)> {
 }
 
 #[derive(Default)]
+struct PhysicalInputs {
+    preamps: Vec<usize>,
+    // Some inputs report a direct route without exposing a physical preamp.
+    routes: Vec<(usize, String)>,
+}
+
+#[derive(Default)]
 pub(super) struct Session {
     serial: u64,
     pub(super) updates: u64,
     actions: usize,
-    measured_inputs: Option<Vec<usize>>,
+    measured_inputs: Option<PhysicalInputs>,
     movement: u64,
     grants: u64,
     // Keep retired tokens across reconnects. Eviction would make an old
@@ -244,7 +268,14 @@ impl Session {
             || tree
                 .nodes()
                 .any(|(_, n)| n.children.iter().chain(&n.properties).any(|s| s.is_empty() || s.contains('/')))
-            || tree.properties().any(|(_, p)| p.extra.get("panel_readback").is_some_and(|v| !v.is_boolean()))
+            || tree.properties().any(|(_, p)| {
+                p.extra.get("panel_readback").is_some_and(|v| !v.is_boolean())
+                    || p.extra.get("panel_session").is_some_and(|v| {
+                        v.as_bool() != Some(true)
+                            || p.extra.contains_key("panel_readback")
+                            || !p.extra.contains_key("panel_action")
+                    })
+            })
         {
             self.actions = 0;
             self.measured_inputs = None;
@@ -254,8 +285,9 @@ impl Session {
         self.measured_inputs = Self::physical_inputs(tree);
     }
 
-    fn physical_inputs(tree: &crate::Tree) -> Option<Vec<usize>> {
-        let mut inputs = Vec::new();
+    fn physical_inputs(tree: &crate::Tree) -> Option<PhysicalInputs> {
+        let mut inputs = PhysicalInputs::default();
+        let has_sessions = tree.properties().any(|(_, p)| p.extra.contains_key("panel_session"));
         // Check the raw names before looking up parsed indices. A second
         // entry named "00" would otherwise revalidate input "0".
         for name in tree.children(INPUTS) {
@@ -264,6 +296,12 @@ impl Session {
                 return None;
             }
             let base = format!("{INPUTS}/{name}");
+            if has_sessions {
+                let direct = format!("{base}/DirectMonitor");
+                if tree.panel_reports(&direct) {
+                    inputs.routes.push((index, direct));
+                }
+            }
             let mut observed = tree.panel_reports(&format!("{base}/IOType"));
             for preamp in tree.children(&format!("{base}/preamps")) {
                 if ["Gain", "GainTapered", "Phase", "LowCut", "48V", "Pad", "HiZ"]
@@ -277,10 +315,10 @@ impl Session {
                 }
             }
             if observed {
-                inputs.push(index);
+                inputs.preamps.push(index);
             }
         }
-        inputs.sort_unstable();
+        inputs.preamps.sort_unstable();
         Some(inputs)
     }
 
@@ -301,7 +339,9 @@ impl Session {
             if value.as_str() != Some("") {
                 self.grants += 1;
             }
-        } else if binding_path(path) {
+        } else if binding_path(path) && !path.ends_with("/DirectMonitor") {
+            // Effective routing can pass through unknown on several inputs.
+            // Count only the intent edit as movement.
             self.movement += 1;
         }
     }
@@ -324,6 +364,7 @@ pub struct PanelOffer {
     current: PanelValue,
     mute_only: bool,
     preamps: Option<Vec<PanelRole>>,
+    active_routes: Vec<usize>,
 }
 
 // The private constructor only accepts finite, validated levels.
@@ -397,6 +438,12 @@ impl PanelOffer {
     // for a pair grant, leaving unrelated physical pairs untouched.
     fn expected_successor(&self, before: &Self) -> bool {
         use PanelRole::*;
+        // Effective readbacks can pass through unknown without moving a
+        // control. Only the addressed send can end in a different state.
+        let unrelated = |&&index: &&usize| !matches!(before.role, InputMonitoring(i) | InputMute(i) if i == index);
+        if !self.active_routes.iter().filter(unrelated).eq(before.active_routes.iter().filter(unrelated)) {
+            return false;
+        }
         if self.same_session(before) {
             return true;
         }
@@ -408,6 +455,10 @@ impl PanelOffer {
             return false;
         }
         let unchanged = |&&action: &&PanelRole| {
+            if matches!(before.role, InputMonitoring(_) | InputMute(_)) {
+                return self.active_routes.is_empty() == before.active_routes.is_empty()
+                    || !matches!(action, Source(_) | Pad(_) | Link(_));
+            }
             if let Link(leader) = action {
                 return !before.role.individual().is_some_and(|i| i & !1 == leader);
             }
@@ -615,7 +666,7 @@ impl Store {
                 (Mono, mon.mono()),
             ]);
         }
-        let mut revision = [CONTROLS, MARKER, ONLINE].map(|p| self.path_revision(p)).into_iter().max()?;
+        let mut revision = [CONTROLS, MARKER, ONLINE, DIRECT].map(|p| self.path_revision(p)).into_iter().max()?;
         for key in tree.children(OUTPUTS) {
             let base = format!("{OUTPUTS}/{key}");
             let path = format!("{base}/IOType");
@@ -634,11 +685,21 @@ impl Store {
         // only a subset, in physical input order. Source changes invalidate
         // a turn even when both preamps report the same gain.
         let mut preamps = None;
+        let mut active_routes = Vec::new();
         if let Profile::Mixer(mut remaining) = profile {
+            let has_action = |path: &str| self.property(path).is_some_and(|p| p.extra.contains_key("panel_action"));
             let count = fields.len();
             let mut eligible = Vec::new();
             let measured = self.panel_session.measured_inputs.as_ref()?;
-            for &index in measured {
+            for (index, direct) in &measured.routes {
+                revision = revision.max(self.path_revision(direct));
+                match typed(direct, "string")?.value.as_ref()?.as_str()? {
+                    "on" => active_routes.push(*index),
+                    "off" => (),
+                    _ => return None,
+                }
+            }
+            for &index in &measured.preamps {
                 let input = topology.input(index)?;
                 let source = input.io_type_path();
                 let preamp = input.preamp.as_ref()?;
@@ -657,19 +718,14 @@ impl Store {
                     (Source(index), source),
                     (Pad(index), preamp.pad()),
                 ] {
-                    if action != Gain(index)
-                        && !self.property(&path).is_some_and(|p| p.extra.contains_key("panel_action"))
-                    {
+                    if action != Gain(index) && !has_action(&path) {
                         continue;
                     }
                     fields.push((action, path));
-                    if let Some(tail) = remaining.strip_prefix(&format!(" {}", action.key()))
-                        && (tail.is_empty() || tail.starts_with(' '))
-                    {
+                    if action.take(&mut remaining) {
                         if action == Pad(index) && io != "Mic" {
                             return None;
                         }
-                        remaining = tail;
                         eligible.push(action);
                     }
                 }
@@ -679,8 +735,8 @@ impl Store {
                 let leader = index & !1;
                 if index == leader {
                     let left = input.stereo();
-                    if self.property(&left).is_some_and(|p| p.extra.contains_key("panel_action")) {
-                        if !measured.contains(&(index + 1)) {
+                    if has_action(&left) {
+                        if !measured.preamps.contains(&(index + 1)) {
                             return None;
                         }
                         let right = topology.input(index + 1)?.stereo();
@@ -694,12 +750,36 @@ impl Store {
                         revision = revision.max(self.path_revision(&right));
                         let action = Link(index);
                         fields.push((action, left));
-                        if let Some(tail) = remaining.strip_prefix(&format!(" {}", action.key()))
-                            && (tail.is_empty() || tail.starts_with(' '))
-                        {
-                            remaining = tail;
+                        if action.take(&mut remaining) {
                             eligible.push(action);
                         }
+                    }
+                }
+                let intent = format!("{}/InputMonitoring", input.base);
+                let mute = format!("{}/MonitorMute", input.base);
+                if has_action(&intent) || has_action(&mute) {
+                    // Withheld actions still need coherent observations. Only
+                    // the physical input reports its effective monitor path.
+                    let (Value::Bool(send), Value::Bool(muted)) = (self.value(&intent)?, self.value(&mute)?) else {
+                        return None;
+                    };
+                    if !measured.routes.iter().any(|(i, _)| *i == index)
+                        || active_routes.contains(&index) != (*send && !*muted)
+                    {
+                        return None;
+                    }
+                    fields.extend([(InputMonitoring(index), intent), (InputMute(index), mute)]);
+                    if InputMonitoring(index).take(&mut remaining) {
+                        let stereo = input.stereo();
+                        if !InputMute(index).take(&mut remaining)
+                            || !eligible[start..].starts_with(&[Gain(index), LowCut(index), Phase(index)])
+                            || !tree.panel_reports(&stereo)
+                            || typed(&stereo, "bool")?.value != Some(Value::Bool(false))
+                        {
+                            return None;
+                        }
+                        revision = revision.max(self.path_revision(&stereo));
+                        eligible.extend([InputMonitoring(index), InputMute(index)]);
                     }
                 }
                 if individual && self.value(&input.stereo()) == Some(&Value::Bool(true)) {
@@ -716,6 +796,9 @@ impl Store {
                         _ => return None,
                     }
                 }
+            }
+            if !active_routes.is_empty() && eligible.iter().any(|role| matches!(role, Source(_) | Pad(_) | Link(_))) {
+                return None;
             }
             if fields.len() == count || !remaining.is_empty() || (role.is_preamp() && !eligible.contains(&role)) {
                 return None;
@@ -735,7 +818,11 @@ impl Store {
             };
             let prop = typed(&path, ty)?;
             let action = if mute_only { "mute-on".to_owned() } else { field.key() };
-            if !tree.panel_reports(&path) || prop.extra.get("panel_action")?.as_str()? != action {
+            let marked = match field {
+                InputMonitoring(_) | InputMute(_) => prop.extra.get("panel_session")?.as_bool()?,
+                _ => tree.panel_reports(&path),
+            };
+            if !marked || prop.extra.get("panel_action")?.as_str()? != action {
                 return None;
             }
             let current = PanelValue::observed(prop.value.as_ref()?, field)?;
@@ -763,6 +850,7 @@ impl Store {
             current,
             mute_only,
             preamps,
+            active_routes,
         })
     }
 
