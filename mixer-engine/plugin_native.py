@@ -190,6 +190,12 @@ class NativePluginBackend:
             self.invalidate()
             raise ValueError('native session ended; restart required')
 
+    def _destroy(self, native):
+        # DESTROY can succeed after device loss without restoring the strip.
+        self._session()
+        self.driver.destroy(native)
+        self._session()
+
     def _owned(self, slot, handle):
         self._session()
         lease = self._leases.get(slot)
@@ -424,8 +430,9 @@ class NativePluginBackend:
             return RollbackOutcome(Outcome.INDETERMINATE)
         try:
             if lease.previous and lease.activated:
+                self._session()
                 self.driver.swap(lease.native, lease.previous.native)
-            self.driver.destroy(lease.native)
+            self._destroy(lease.native)
         except Exception:
             self.invalidate()
             return RollbackOutcome(Outcome.INDETERMINATE)
@@ -444,7 +451,7 @@ class NativePluginBackend:
             if self._pending.get(lease.provider.slot) is not lease or not lease.activated:
                 return FinalizeOutcome(Outcome.INDETERMINATE)
             try:
-                self.driver.destroy(lease.previous.native)
+                self._destroy(lease.previous.native)
             except Exception:
                 self.invalidate()
                 return FinalizeOutcome(Outcome.INDETERMINATE)
@@ -455,7 +462,7 @@ class NativePluginBackend:
     def retire(self, slot, handle):
         lease = self._owned(slot, handle)
         try:
-            self.driver.destroy(lease.native)
+            self._destroy(lease.native)
         except Exception:
             self.invalidate()
             return RetireOutcome(Outcome.INDETERMINATE, handle)

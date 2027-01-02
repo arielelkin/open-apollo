@@ -15,6 +15,88 @@ from ubjson_codec import decode_frame
 
 
 class Retirement(unittest.TestCase):
+    def native_model(self):
+        f, s, h, p, b, c = fixtures.Transactions().model()
+        b.native_single_insert = True
+        self.assertTrue(c.load(f.slot, "fixture").committed)
+        b.calls.clear()
+
+        def retire(slot, lease):
+            b.calls.append("retire")
+            return RetireOutcome(Outcome.CONFIRMED, lease, retired=True)
+
+        b.retire = retire
+        return f, s, h, p, b, c
+
+    def test_native_unload_rejects_recycled_handle_before_retirement(self):
+        for change in ("helper", "both", "lease"):
+            with self.subTest(change=change):
+                f, s, h, p, b, c = self.native_model()
+                if change == "helper":
+                    h._resolve(f.slot)["properties"]["PluginLoadId"]["value"] = "b" * 32
+                elif change == "both":
+                    p.stage(f.slot, f.result(43), load_id="b" * 32).commit()
+                else:
+                    c._current_leases.clear()
+                result = c.unload(f.slot)
+                self.assertEqual(b.calls, [])
+                self.assertFalse(result.committed)
+                self.assertFalse(result.quarantined)
+                self.assertEqual(s.get_value(f.slot + "/EffectInstance"), 43)
+
+    def test_retirement_cannot_clear_a_changed_slot_or_another_session(self):
+        for change in ("helper", "load", "session", "callback"):
+            with self.subTest(change=change):
+                f, s, h, p, b, c = self.native_model()
+                prior = c.current_remote_handle(f.slot)
+                retire = b.retire
+
+                def replace():
+                    p.stage(f.slot, f.result(43), load_id="b" * 32).commit()
+
+                def retire_and_change(slot, lease):
+                    result = retire(slot, lease)
+                    if change == "helper":
+                        h._resolve(slot)["properties"]["PluginLoadId"]["value"] = "b" * 32
+                    elif change == "load":
+                        replace()
+                    elif change == "session":
+                        p.generation += 1
+                    return result
+
+                def on_loop(commit):
+                    if b.calls and change == "callback":
+                        replace()
+                    return commit()
+
+                b.retire = retire_and_change
+                c.publish_on = on_loop
+                result = c.unload(f.slot)
+                self.assertTrue(result.quarantined)
+                self.assertFalse(result.committed)
+                self.assertEqual(result.events, ())
+                self.assertEqual(c.unresolved, [prior])
+                self.assertTrue(c.unload(f.slot).quarantined)
+                self.assertEqual(b.calls, ["retire"])
+                for tree in (s, h):
+                    self.assertEqual(tree.get_value(f.slot + "/EffectInstance"), 43)
+
+    def test_powered_off_native_slot_can_retire_alongside_peer_reads(self):
+        f, s, h, p, b, c = self.native_model()
+        for node in (s._resolve_path(f.slot)[0], h._resolve(f.slot)):
+            node["properties"]["Power"]["value"] = False
+        s.add_runtime_property("/PeerMeter", {"type": "float", "value": 0.0})
+        retire = b.retire
+
+        def move_meter(slot, lease):
+            s.set_value("/PeerMeter", 0.75)
+            return retire(slot, lease)
+
+        b.retire = move_meter
+        self.assertTrue(c.unload(f.slot).committed)
+        self.assertEqual(s.get_value("/PeerMeter"), 0.75)
+        self.assertEqual(b.calls, ["retire"])
+
     def test_disconnect_during_empty_publication_suppresses_stale_events(self):
         f, s, h, p, b, c = self.model()
         c.publication_fault = lambda phase: (
@@ -63,6 +145,21 @@ class Retirement(unittest.TestCase):
         self.assertFalse(r.committed)
         self.assertFalse(r.quarantined)
         self.assertEqual((s.root, h.root), before)
+
+    def test_disconnect_overrides_a_retained_reply(self):
+        f, s, h, p, b, c = self.native_model()
+        prior = c.current_remote_handle(f.slot)
+
+        def disconnected(slot, lease):
+            p.disconnect()
+            return RetireOutcome(Outcome.FAILED, lease, previous_retained=True)
+
+        b.retire = disconnected
+        result = c.unload(f.slot)
+        self.assertTrue(result.quarantined)
+        self.assertFalse(result.committed)
+        self.assertEqual(result.events, ())
+        self.assertEqual(c.unresolved, [prior])
 
     def test_unknown_blocks_followups(self):
         for mode in (

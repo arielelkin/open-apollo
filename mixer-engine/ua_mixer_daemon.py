@@ -1211,9 +1211,10 @@ class MixerDaemon:
         return not (_native_read_only(target) or _native_needs_owner(target))
 
     def _native_idle(self) -> bool:
-        """Nothing loaded or loading: hosting can pause without losing a plug-in."""
+        """Only a clean idle host can reattach. A lost retirement needs a restart."""
         native = self._native_plugin_backend
         return (native is not None and not self._native_busy and not self._native_waiting
+                and not self.plugin_lifecycle.transactions.quarantined
                 and not getattr(native, '_leases', None) and not getattr(native, '_pending', None))
 
     def _native_pause(self, why: str, reason: str = "Plug-ins come back once the sample rate settles"):

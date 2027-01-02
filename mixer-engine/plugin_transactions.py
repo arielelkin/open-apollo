@@ -524,19 +524,23 @@ class PluginTransactions:
                 )
             self._busy = True
             try:
-                if chain_guard is not None and not self.publish_on(chain_guard):
-                    return TransactionResult("openapollo.stale_chain")
-                return self._unload(slot)
+                target = self.publish_on(lambda: self._retirement_target(slot, chain_guard))
+                if isinstance(target, TransactionResult):
+                    return target
+                return self._retire(*target)
             finally:
                 self._busy = False
 
-    def _unload(self, slot):
+    def _retirement_target(self, slot, chain_guard):
+        """Check the request and capture both views together on their owner thread."""
         if self.quarantined:
             return TransactionResult(
                 "openapollo.plugin_transaction_indeterminate",
                 self.quarantine_reason,
                 quarantined=True,
             )
+        if chain_guard is not None and not chain_guard():
+            return TransactionResult("openapollo.stale_chain")
         p = self.publisher
         if not p.connected:
             return TransactionResult("openapollo.plugin_backend_unavailable")
@@ -575,13 +579,30 @@ class PluginTransactions:
                 "Current owned identity must agree in both views",
             )
         lease = OwnedHandle(value, p.owner, p.generation)
+        if getattr(self.backend, "native_single_insert", False) is True:
+            current, load_id = self._current_leases.get(slot, (None, None))
+            if (
+                lease != current
+                or not load_id
+                or any(view.get_value(slot + "/PluginLoadId") != load_id
+                       for view in (p.state, p.helper))
+            ):
+                return TransactionResult("openapollo.stale_plugin")
         try:
-            transaction = p.stage(slot, None)
+            p.stage(slot, None)
+            return slot, retire, lease, slot_views(p, slot)
         except Exception as exc:
             return TransactionResult(
                 "openapollo.plugin_publication_unavailable",
                 f"Empty publication staging failed: {type(exc).__name__}",
             )
+
+    def _retire(self, slot, retire, lease, before):
+        p = self.publisher
+
+        def session_current():
+            return p.connected and (p.owner, p.generation) == (lease.owner, lease.generation)
+
         try:
             outcome = retire(slot, lease)
         except Exception as exc:
@@ -598,6 +619,8 @@ class PluginTransactions:
             return self._quarantine(
                 "Exact retirement ownership unconfirmed", lease
             )
+        if not session_current():
+            return self._quarantine("Backend session invalidated during retirement", lease)
         if (
             outcome.status is Outcome.FAILED
             and outcome.previous_retained is True
@@ -612,12 +635,16 @@ class PluginTransactions:
             or outcome.previous_retained is not False
         ):
             return self._quarantine("Terminal retirement unconfirmed", lease)
-        self._current_leases.pop(slot, None)
+
+        def publish_empty():
+            # A handle can be recycled. Only clear the exact load we retired.
+            # Stage afresh to keep unrelated changes made during the DSP wait.
+            if not session_current() or before != slot_views(p, slot):
+                raise PublicationError("slot changed during retirement")
+            return p.stage(slot, None).commit(fault=self.publication_fault)
+
         try:
-            # Stage again: retirement can run beside the daemon's event loop.
-            events = self.publish_on(
-                lambda: p.stage(slot, None).commit(fault=self.publication_fault)
-            )
+            events = self.publish_on(publish_empty)
         except Exception as exc:
             # Hardware is already retired. Never claim rollback to the old
             # allocation just because its stale tree could not be cleared.
@@ -625,10 +652,8 @@ class PluginTransactions:
                 f"Retired; empty publication failed: {type(exc).__name__}",
                 lease,
             )
-        if not p.connected or (p.owner, p.generation) != (
-            lease.owner,
-            lease.generation,
-        ):
+        self._current_leases.pop(slot, None)
+        if not session_current():
             return self._quarantine(
                 "Retired; backend session invalidated during publication",
                 lease,

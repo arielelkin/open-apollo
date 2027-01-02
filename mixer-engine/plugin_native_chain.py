@@ -323,7 +323,7 @@ class NativeChainBackend(NativePluginBackend):
                             strips_before.record, strips_before.monitor, strips_before.capacity):
                         raise ValueError('retained strip restoration differs')
                 for _, candidate in reversed(candidates):
-                    self._compensation_io(self.driver.destroy, candidate.native)
+                    self._compensation_io(self._destroy, candidate.native)
             except Exception:
                 self.invalidate()
                 return CompensationOutcome(Outcome.INDETERMINATE, setting, inputs,
@@ -343,7 +343,7 @@ class NativeChainBackend(NativePluginBackend):
         self.compensation_inputs = inputs
         try:
             for previous, _ in candidates:
-                self._compensation_io(self.driver.destroy, previous.native)
+                self._compensation_io(self._destroy, previous.native)
         except Exception:
             self.invalidate()
             return CompensationOutcome(Outcome.INDETERMINATE, setting, inputs,
@@ -440,7 +440,7 @@ class NativeChainBackend(NativePluginBackend):
                         before.record, before.monitor, before.capacity):
                     raise ValueError('topology strip restoration differs')
             for candidate in reversed(tuple(change.candidates.values())):
-                self._compensation_io(self.driver.destroy, candidate.native)
+                self._compensation_io(self._destroy, candidate.native)
         except Exception:
             log.exception('native chain: rollback on %s failed', change.slot)
             self.invalidate()
@@ -455,7 +455,7 @@ class NativeChainBackend(NativePluginBackend):
             self.compensation_inputs = change.inputs
             for previous in change.previous.values():
                 if previous:
-                    self._compensation_io(self.driver.destroy, previous.native)
+                    self._compensation_io(self._destroy, previous.native)
         except Exception:
             log.exception('native chain: commit on %s failed', change.slot)
             self.invalidate()
@@ -964,7 +964,7 @@ class NativeChainBackend(NativePluginBackend):
             self._session()
             if change.swapped:
                 self._restore_swap(change.previous, change.candidate)
-            self.driver.destroy(change.candidate.native)
+            self._destroy(change.candidate.native)
         except Exception:
             self.invalidate()
             return RollbackOutcome(Outcome.INDETERMINATE)
@@ -990,7 +990,7 @@ class NativeChainBackend(NativePluginBackend):
             self.publisher.snapshot_control(change.slot, prepared.loaded.handle, 'Power')
             self._install(change.previous, change.candidate)
             if change.previous:
-                self.driver.destroy(change.previous.native)
+                self._destroy(change.previous.native)
         except Exception:
             self.invalidate()
             return FinalizeOutcome(Outcome.INDETERMINATE)
@@ -1005,7 +1005,7 @@ class NativeChainBackend(NativePluginBackend):
             return self._retire_compensated(slot, handle, previous)
         if len(previous.leases) == 1:
             try:
-                self.driver.destroy(previous.native)
+                self._destroy(previous.native)
             except Exception:
                 self.invalidate()
                 return RetireOutcome(Outcome.INDETERMINATE, handle)
@@ -1040,7 +1040,7 @@ class NativeChainBackend(NativePluginBackend):
             return RetireOutcome(Outcome.INDETERMINATE, handle)
         try:
             self._install(previous, candidate)
-            self.driver.destroy(previous.native)
+            self._destroy(previous.native)
         except Exception:
             self.invalidate()
             return RetireOutcome(Outcome.INDETERMINATE, handle)

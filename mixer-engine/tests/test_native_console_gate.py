@@ -168,17 +168,20 @@ def test_rate_and_clock_are_refused_with_plugins_loaded(lab, path, value):
     assert lab.daemon._native_plugin_backend is native
 
 
-@pytest.mark.parametrize('loaded', [False, True])
-def test_a_rate_event_pauses_hosting_only_when_idle(lab, loaded):
+@pytest.mark.parametrize('state', ['idle', 'loaded', 'quarantined'])
+def test_a_rate_event_pauses_hosting_only_when_idle(lab, state):
     """The driver drops loaded plug-ins on a rate change: a new session could not remove them."""
     import ua_mixer_daemon
     native = lab.daemon._native_plugin_backend
-    if loaded:
+    if state == 'loaded':
         native._leases['/devices/0/inputs/0/effects/0'] = object()
+    if state == 'quarantined':
+        # A failed publication after the last DESTROY leaves no native handles.
+        lab.daemon.plugin_lifecycle.transactions.quarantined = True
     lab.daemon._native_attach_fn = Mock()
     lab.daemon._publish_license = Mock()
     for name in ('_poll_driver_rate', '_mute_until_settle', '_license_epoch_changed'):
         setattr(lab.daemon, name, Mock())
     lab.daemon._on_driver_event(ua_mixer_daemon.UA_EVT_RATE_CHANGED, 4)
     assert not native.publisher.connected
-    assert (lab.daemon._native_plugin_backend is native) == loaded
+    assert (lab.daemon._native_plugin_backend is native) == (state != 'idle')

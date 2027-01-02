@@ -515,3 +515,40 @@ def test_duo_bad_route_retires_without_publication(tmp_path, monkeypatch, active
     assert tx.current_remote_handle(target) is None
     assert not backend._pending and not backend._chains
     assert (state.root, helper.root) == before
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_duo_session_loss_during_destroy_quarantines(tmp_path, monkeypatch, rollback):
+    from test_plugin_native_chain import corrupt_route
+
+    backend, tx, name = duo_insert(tmp_path, monkeypatch)
+    driver, target = backend.driver, slot(0, 0)
+    if rollback:
+        injected = corrupt_route(driver, (0, 4))
+    else:
+        assert tx.load(target, name).committed
+    state, helper = backend.publisher.state, backend.publisher.helper
+    before = deepcopy((state.root, helper.root))
+    tx.publish_on = Mock(wraps=tx.publish_on)
+    destroy = driver.destroy
+    before_destroy = []
+
+    def lose_session(native):
+        before_destroy.append(tx.publish_on.call_count)
+        destroy(native)
+        backend.session_valid = lambda: False
+
+    driver.destroy = lose_session
+    result = tx.load(target, name) if rollback else tx.unload(target)
+    if rollback:
+        assert injected == [(0, 4)]
+    assert result.quarantined and not result.committed and not result.events
+    # Unload preflights on the owner. Neither path publishes after DESTROY.
+    assert before_destroy == [0 if rollback else 1]
+    assert tx.publish_on.call_count == before_destroy[0]
+    assert (state.root, helper.root) == before
+    assert not backend.publisher.connected and not driver.valid
+    assert [c for c in driver.calls if c[0] == "destroy"] == [("destroy", driver.sequence)]
+    calls = list(driver.calls)
+    assert tx.unload(target).quarantined and tx.load(target, name).quarantined
+    assert driver.calls == calls

@@ -76,3 +76,33 @@ def test_swap_ioctl_uses_owned_identities_and_shared_epoch():
     io.fail=OSError(errno.ETIMEDOUT,'unknown hardware result')
     with pytest.raises(OSError):d.swap(b,a)
     with pytest.raises(OSError,match='invalidated'):d.service(a,read=(0,0,1))
+
+
+@pytest.mark.parametrize('operation', ['rollback', 'finalize', 'unload'])
+def test_session_loss_during_destroy_quarantines(operation):
+    a, b, state, driver, backend, tx = fixture()
+    destroy = driver.destroy
+
+    def lose_session(native):
+        destroy(native)
+        backend.session_valid = lambda: False
+
+    driver.destroy = lose_session
+    if operation == 'rollback':
+        tx.publication_fault = Mock(side_effect=RuntimeError('publication fault'))
+    result = tx.unload(a.slot) if operation == 'unload' else tx.load(a.slot, b.name)
+    assert result.quarantined and not result.events and not backend.publisher.connected
+    assert result.committed == (operation == 'finalize')
+    expected = 2 if operation == 'rollback' else 1
+    assert [c for c in driver.calls if c[0] == 'destroy'] == [('destroy', expected)]
+    assert state.get_value(a.slot + '/EffectName') == (b.name if result.committed else a.name)
+
+
+def test_lost_session_before_rollback_skips_swap_and_destroy():
+    a, b, _, driver, backend, tx = fixture()
+    candidate = backend.prepare(a.slot, b.name).prepared
+    backend.activate(candidate)
+    calls = list(driver.calls)
+    backend.session_valid = lambda: False
+    assert not backend.rollback(candidate).candidate_retired
+    assert driver.calls == calls and not backend.publisher.connected

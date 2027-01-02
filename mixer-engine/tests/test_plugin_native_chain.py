@@ -1268,3 +1268,21 @@ def test_board_refusal_cannot_become_a_lease(tmp_path, monkeypatch, compensation
     assert not result.committed and result.quarantined and not backend.publisher.connected
     assert state.get_value(path + '/EffectName') == ''
     assert not driver.memory and not driver.active and not backend._leases
+
+
+@pytest.mark.parametrize('setup', [model, delay_model])
+def test_session_loss_during_destroy_of_previous_chain(setup):
+    _, _, driver, backend, tx = setup()
+    assert tx.load(slot(0), 'first').committed
+    old = backend._leases[slot(0)].native
+    destroy = driver.destroy
+
+    def lose_session(native):
+        destroy(native)
+        backend.session_valid = lambda: False
+
+    driver.destroy = lose_session
+    result = tx.load(slot(1), 'second')
+    assert result.committed and result.quarantined and not result.events
+    assert not driver.valid and not backend.publisher.connected
+    assert [c for c in driver.calls if c[0] == 'destroy'] == [('destroy', old.handle)]
