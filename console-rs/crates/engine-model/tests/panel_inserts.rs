@@ -134,3 +134,108 @@ fn publication_requires_a_current_exact_instance_and_never_writes() {
     assert_eq!(m.surface_inserts(3)[0].instance, Some(44));
     assert!(server.write_commands().is_empty());
 }
+
+#[test]
+fn catalogue_uses_the_physical_leaders_exact_map_and_live_constraints_without_writes() {
+    use rack::MixerModel;
+    let mut tree = fixture();
+    tree.set_value(&format!("{SLOT}/EffectName"), "".into());
+    tree.set_value(&format!("{SLOT}/EffectInstance"), 0.0.into());
+    tree.set_value("/SampleRate", 48000.into());
+    tree.set_value("/NativeMaxInstances", 1.into());
+    tree.set_value("/NativeMaxInserts", 4.into());
+    tree.set_value("/NativeChainSupported", true.into());
+    for (p, name) in [(7, "Stereo"), (13, "Mono"), (19, "Legacy")] {
+        let base = format!("/plugins/{p}");
+        tree.set_value(&format!("{base}/Name"), name.into());
+        tree.set_value(&format!("{base}/NativeSampleRate"), 48000.into());
+        tree.set_value(&format!("{base}/NativeLoadSupported"), true.into());
+        tree.set_value(&format!("{base}/NativeStereoSlots"), if p == 13 { "" } else { SLOT }.into());
+        tree.set_value(&format!("{base}/NativeMonoSlots"), if p == 13 { SLOT } else { "" }.into());
+        if p != 19 { tree.set_value(&format!("{base}/Authorized"), true.into()); }
+    }
+    let server = MockEngine::start(tree, MockOptions::default()).unwrap();
+    let mut m = EngineMixer::connect(server.endpoint(), false);
+    m.select_panel_device(3);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        m.pump();
+        if m.surface_live() && m.store().connection().unwrap().status() == ConnectionState::Ready { break; }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(m.store().subscribed_paths().contains("/plugins/7/NativeStereoSlots/value"));
+    let titles = m.surface_insert_catalog(3, 0);
+    assert_eq!(titles.iter().map(|p| p.index).collect::<Vec<_>>(), [7, 13, 19]);
+    assert!(m.plugin_catalog().iter().all(|e| e.hidden));
+    assert_eq!(titles[0].refusal, None);
+    assert_eq!(titles[1].refusal.as_deref(), Some("No stereo map here"));
+    assert_eq!(titles[2].refusal.as_deref(), Some("Licence unknown"));
+    assert!(m.surface_insert_catalog(3, 1).is_empty());
+    assert!(m.surface_insert_catalog(3, 2).iter().all(|p| p.refusal.is_some()));
+    let mut update = |path: &str, value: Value| {
+        m.store_mut().apply([(path.to_owned(), value)]);
+        m.surface_insert_catalog(3, 0).remove(0).refusal
+    };
+    assert_eq!(update("/plugins/7/NativeSampleRate", 96000.into()).as_deref(), Some("Rate mismatch"));
+    assert_eq!(update("/plugins/7/NativeSampleRate", 48000.into()), None);
+    assert_eq!(update("/plugins/7/Authorized", false.into()).as_deref(), Some("Not authorised"));
+    assert_eq!(update("/plugins/7/Demoing", true.into()), None);
+    assert_eq!(update(&format!("{SLOT}/EffectInstance"), 41.into()).as_deref(), Some("Slot unverified"));
+    assert_eq!(update(&format!("{SLOT}/EffectInstance"), 0.into()), None);
+    assert!(update("/plugins/7/NativeStereoSlots", format!("{SLOT},/devices/0/inputs/2/effects/0").into()).is_some());
+    assert_eq!(update("/NativeMaxInstances", 2.into()), None);
+    assert_eq!(update("/plugins/7/NativeLoadSlots", "".into()).as_deref(), Some("No loader map here"));
+    assert_eq!(update("/plugins/7/NativeLoadSlots", SLOT.into()), None);
+    assert_eq!(update("/plugins/7/NativeStereoSlots", format!("{SLOT}0").into()).as_deref(), Some("No stereo map here"));
+    assert!(server.write_commands().is_empty());
+}
+
+#[test]
+fn late_host_refreshes_the_catalogue_without_expanding_device_reads() {
+    let mut tree = fixture();
+    tree.set_value("/NativePluginHosting", false.into());
+    tree.set_value("/SampleRate", 48000.into());
+    tree.set_value(&format!("{SLOT}/EffectName"), "".into());
+    tree.set_value(&format!("{SLOT}/EffectInstance"), 0.0.into());
+    tree.set_value("/plugins/7/Name", "Late effect".into());
+    tree.set_value("/plugins/7/Authorized", true.into());
+    let server = MockEngine::start(tree, MockOptions::default()).unwrap();
+    let mut m = EngineMixer::connect(server.endpoint(), false);
+    m.select_panel_device(3);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        m.pump();
+        if m.surface_live() && m.store().connection().unwrap().status() == ConnectionState::Ready { break; }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let field = "/plugins/7/NativeLoadSupported";
+    assert_eq!(m.surface_insert_catalog(3, 0)[0].refusal.as_deref(), Some("Loader unknown"));
+    let mut attached = server.current_tree();
+    attached.set_value("/NativeMaxInstances", 2.into());
+    attached.set_value("/NativeMaxInserts", 4.into());
+    attached.set_value("/NativeChainSupported", true.into());
+    attached.set_value("/NativeReplacementSupported", true.into());
+    attached.set_value("/plugins/7/NativeStereoSlots", SLOT.into());
+    attached.set_value("/plugins/7/NativeLoadSlots", SLOT.into());
+    attached.set_value("/plugins/7/NativeSampleRate", 48000.into());
+    attached.set_value(field, true.into());
+    server.set_node("/", &attached.node_json("/"));
+    // Neither the host limits nor the new title fields had subscriptions.
+    server.push("/NativePluginHosting", true);
+    while m.store().value(field).is_none() || m.store().value("/NativeMaxInstances").is_none() {
+        m.pump();
+        assert!(Instant::now() < deadline, "catalogue or host limits missing");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(m.surface_insert_catalog(3, 0)[0].refusal, None);
+    assert!(m.store().subscribed_paths().contains("/NativeMaxInstances/value"));
+    assert!(m.store().subscribed_paths().contains(&format!("{field}/value")));
+    assert_eq!(m.surface_flag(field), None);
+    m.store_mut().apply([(field.into(), false.into())]);
+    assert_eq!(m.surface_insert_catalog(3, 0)[0].refusal.as_deref(), Some("No native loader"));
+    m.store_mut().apply([(field.into(), 1.into())]);
+    assert_eq!(m.surface_insert_catalog(3, 0)[0].refusal.as_deref(), Some("Loader unknown"));
+    assert!(server.write_commands().is_empty());
+}

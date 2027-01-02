@@ -26,19 +26,38 @@ fn action(revision: &str, name: &str) -> ControlId {
 // not evidence for a running processor or a particular recording tap.
 pub(super) fn engine_chain(ui: &mut Ui, row: Rect, mixer: &EngineMixer, strip: &InputStrip) {
     let slots = mixer.surface_inserts(strip.index);
+    let Some(first) = slots.first() else { return };
     let caption = if slots.iter().any(|s| s.loading) {
         "Loading FX…".into()
     } else {
         let mut names = slots.iter().filter_map(|s| s.name.filter(|n| !n.is_empty()));
-        let Some(first) = names.next() else { return };
-        match names.count() {
-            0 => format!("FX  ·  {first}"),
-            n => format!("FX  ·  {first}  +{n}"),
+        match (names.next(), names.count()) {
+            (None, _) if slots.iter().all(|s| s.name == Some("")) => "FX  ·  Empty  ▾".into(),
+            (None, _) => "FX  ·  Settings  ▾".into(),
+            (Some(first), 0) => format!("FX  ·  {first}"),
+            (Some(first), n) => format!("FX  ·  {first}  +{n}"),
         }
     };
     ui.fill(row, BASE);
     fit_label(ui, row.inset(6., 0., 6., 0.), &caption, 13., TEXT, Align::Center);
-    ui.hit(row, action(&strip.base, &format!("input-menu {} chain", strip.index)), HitKind::Tap);
+    ui.hit(row, chain_anchor(mixer, strip.index, first), HitKind::Tap);
+}
+
+// A subtree catalogue refresh leaves the physical anchor intact. A new
+// connection, tree, unit or linked leader invalidates both menu levels.
+fn chain_anchor(mixer: &EngineMixer, input: usize, first: &SurfaceInsert) -> ControlId {
+    let store = mixer.store();
+    let key = format!("engine-fx {} {:?} {}", first.slot.base,
+        store.connection().map(|c| c.generation()), store.tree_revision());
+    action(&key, &format!("input-menu {input} chain"))
+}
+
+fn policy(fx: &SurfaceInsert) -> &'static str {
+    match fx.record_pre_effects {
+        Some(true) => "MON selected",
+        Some(false) => "REC selected",
+        None => "Policy unknown",
+    }
 }
 
 // Keep the physical card as well as the resolved slot. A right-leg click
@@ -75,33 +94,107 @@ pub fn inspected<'a>(mixer: &'a EngineMixer, key: &str, slot: u8) -> Option<Surf
 fn inspect_engine_chain(ui: &mut Ui, rect: Rect, area: Rect, mixer: &EngineMixer, input: usize) {
     let slots = mixer.surface_inserts(input);
     let Some(first) = slots.first() else { return };
-    let row = menu_rows(ui, rect, area, &first.slot.base, slots.len() + 1, 352., false);
-    let policy = match first.record_pre_effects {
-        Some(true) => "  ·  MON selected",
-        Some(false) => "  ·  REC selected",
-        None => "",
-    };
-    let heading = format!("Input {}  ·  FX settings{policy}", first.leader.saturating_add(1));
-    label(ui, row(0), &heading, 13., DIM, Align::Center);
+    let anchor = chain_anchor(mixer, input, first);
+    let browse = first.hosting.is_some();
+    let row = menu_rows(ui, rect, area, &anchor.strip, slots.len() + 1, if browse { 446. } else { 352. }, false);
+    let heading = format!("Input {}  ·  FX settings  ·  {}", first.leader.saturating_add(1), policy(first));
+    fit_label(ui, row(0), &heading, 13., DIM, Align::Center);
     for (pos, slot) in slots.iter().enumerate() {
         let name = match slot.name { Some("") => "Empty", None => "Unknown", Some(n) => n };
         let state = if slot.loading { "Loading…" }
-            else if slot.name == Some("") { "" }
             else if let Some(reason) = slot.status.filter(|s| !s.is_empty()) { reason }
+            else if slot.name == Some("") { "" }
             else if slot.instance.is_none() { "Unverified" }
             else if slot.power == Some(false) { "Power off" }
             else { "Loaded" };
         let r = row(pos + 1).inset(5., 0., 5., 0.);
         let title = format!("{}   {name}", slot.slot.index.saturating_add(1));
-        fit_label(ui, Rect { w: r.w - 105., ..r }, &title, 14., TEXT, Align::Left);
-        let hint = Rect { x: r.max_x() - 96., w: 96., ..r };
+        let hint_w = (r.w * 0.32).min(96.);
+        let face = Rect { w: r.w - hint_w, ..r };
+        let hint = Rect { x: face.max_x(), w: hint_w, ..r };
+        let name = if browse {
+            let arrow = (face.w * 0.33).min(72.);
+            fit_label(ui, face.inset(face.w - arrow, 0., 2., 0.), "Browse  ›", 12., GREEN, Align::Right);
+            ui.hit(face, action(&anchor.strip, &format!("input-menu {input} {}", slot.slot.index)), HitKind::Tap);
+            face.inset(0., 0., arrow + 4., 0.)
+        } else { face };
+        fit_label(ui, name, &title, 14., TEXT, Align::Left);
         if let Some(key) = inspect_key(mixer, input, *slot) {
             fit_label(ui, hint, "Parameters  ›", 12., GREEN, Align::Right);
-            ui.hit(r, action(&slot.slot.base, &key), HitKind::Tap);
+            ui.hit(if browse { hint } else { r }, action(&slot.slot.base, &key), HitKind::Tap);
         } else {
             fit_label(ui, hint, state, 12., DIM, Align::Right);
         }
     }
+}
+
+// Opening a browser is a read. Let ViewState handle the local menu
+// transition as usual, including clearing a previous search.
+pub fn refresh_catalog(model: &mut dyn MixerModel, anchor: Option<&ControlId>, id: &ControlId) {
+    let Some((input, Picker::Slot(k))) = picker(id) else { return };
+    let Some(parent) = anchor.filter(|a| picker(a) == Some((input, Picker::Chain)) && a.strip == id.strip)
+        else { return };
+    let Some(mixer) = model.as_any_mut().and_then(|m| m.downcast_mut::<EngineMixer>()) else { return };
+    if mixer.panel_only() { return; }
+    mixer.pump();
+    let slots = mixer.surface_inserts(input);
+    if slots.first().is_some_and(|s| s.hosting.is_some() && chain_anchor(mixer, input, s) == *parent)
+        && slots.iter().any(|s| s.slot.index == k)
+        && mixer.surface_live()
+    {
+        mixer.store_mut().refresh("/plugins");
+    }
+}
+
+fn catalog_menu(ui: &mut Ui, rect: Rect, area: Rect, mixer: &EngineMixer, input: usize, k: usize,
+                parent: ControlId, query: &str, page: usize) {
+    let Some(fx) = mixer.surface_inserts(input).into_iter().find(|f| f.slot.index == k && f.hosting.is_some())
+        else { return };
+    let mut titles = mixer.surface_insert_catalog(input, k);
+    let per_page = page_size(area, 4, titles.len());
+    let empty = titles.is_empty();
+    let filter = query.trim().to_lowercase();
+    titles.retain(|p| matches_filter(&p.entry.name, &filter));
+    let pages = titles.len().div_ceil(per_page).max(1);
+    let page = page.min(pages - 1);
+    let row = menu_rows(ui, rect, area, &parent.strip, per_page + 4, 480., titles.len() > 1);
+    let back = Rect { w: row(0).w.min(62.), ..row(0) };
+    fit_label(ui, back, "‹  Slots", 13., GREEN, Align::Center);
+    ui.hit(back, parent.clone(), HitKind::Tap);
+    let title = format!("Input {}  ·  Slot {}  ·  {}", fx.leader.saturating_add(1), k.saturating_add(1), policy(&fx));
+    fit_label(ui, row(0).inset(back.w, 0., 4., 0.), &title, 13., TEXT, Align::Center);
+    let state = match fx.name {
+        _ if fx.loading => "Loading…",
+        Some("") => "Empty",
+        Some(name) => name,
+        None => "Unknown slot",
+    };
+    let banner = mixer.plugin_hosting_banner();
+    let status = if !mixer.surface_live() { "Offline settings" }
+        else if fx.hosting != Some(true) { banner.first().map_or("Hosting off", String::as_str) }
+        else { mixer.plugin_notice().or_else(|| banner.first().map(String::as_str)).unwrap_or("Host decides on load") };
+    fit_label(ui, row(1), &format!("{state}  ·  {status}"), 12., DIM, Align::Center);
+    search(ui, row(2), query);
+    if titles.is_empty() {
+        let message = if empty { "No catalogue published" } else { "No matching plug-ins" };
+        fit_label(ui, row(3), message, 13., DIM, Align::Center);
+    }
+    for (i, title) in titles.iter().skip(page * per_page).take(per_page).enumerate() {
+        let r = row(i + 3);
+        if i % 2 == 1 { ui.fill(r, BASE.with_alpha(0.35)); }
+        let width = r.w * 0.41;
+        let here = fx.name == Some(title.entry.name.as_str()) && !title.entry.name.is_empty();
+        let name = if title.entry.name.trim().is_empty() { "Unnamed plug-in" } else { &title.entry.name };
+        fit_label(ui, r.inset(6., 0., width + 4., 0.), name, 14., if here { GREEN } else { TEXT }, Align::Left);
+        let reason = title.refusal.as_deref().unwrap_or("Matches host map");
+        fit_label(ui, r.inset(r.w - width, 0., 6., 0.), reason, 12.,
+                  if title.refusal.is_some() { DIM } else { GREEN }, Align::Right);
+    }
+    let footer = row(per_page + 3);
+    ui.fill(Rect { h: 1., ..footer }, LINE);
+    let nav = if pages > 1 { footer.w.min(300.) * 0.41 } else { 0. };
+    fit_label(ui, footer.inset(6., 0., nav, 0.), "Browse only", 12., DIM, Align::Left);
+    pagination(ui, footer, &parent.strip, page, pages, nav);
 }
 
 pub const PARAM_HEADER: f32 = 36.;
@@ -162,7 +255,7 @@ pub fn dismiss(hit: &Hit) -> bool {
 
 pub(super) fn explicit_choice(hit: &Hit) -> bool {
     let Control::Desktop(name) = &hit.id.control else { return false };
-    if name.starts_with("input-page ") { return true; }
+    if name.starts_with("input-page ") || name.starts_with("input-menu ") { return true; }
     let Some((_, command)) = name.strip_prefix("input-fx ").and_then(|action| action.split_once(' '))
         else { return false };
     let command = command.split_once(' ').map_or(command, |(_, command)| command);
@@ -390,10 +483,16 @@ impl Pages {
         }
         let Some(anchor) = &self.anchor else { return };
         let Some((input, kind)) = picker(anchor) else { return };
-        let Some(slot) = ui.hit_rect(anchor) else { return };
         if !mixer.panel_only() {
-            return inspect_engine_chain(ui, slot, area, mixer, input);
+            let parent = action(&anchor.strip, &format!("input-menu {input} chain"));
+            let Some(rect) = ui.hit_rect(&parent) else { return };
+            return match kind {
+                Picker::Chain => inspect_engine_chain(ui, rect, area, mixer, input),
+                Picker::Slot(k) => catalog_menu(ui, rect, area, mixer, input, k, parent, &self.query, self.page),
+                Picker::Single => (),
+            };
         }
+        let Some(slot) = ui.hit_rect(anchor) else { return };
         let Some(session) = mixer.desktop() else { return };
         let Some(fx) = session.input_fx(input) else { return };
         menu(ui, slot, area, &session.id(), input, &fx, kind, &self.query, self.page);
@@ -473,15 +572,11 @@ fn menu(ui: &mut Ui, rect: Rect, area: Rect, revision: &str, input: usize, fx: &
     // the search field stationary even as the last page becomes shorter.
     let top = 1 + usize::from(chain.is_some());
     let reserved = top + 1 + usize::from(current.is_some());
-    let capacity = ((area.h - 20.) / 26.).floor() as usize;
-    let per_page = capacity.saturating_sub(reserved).max(1).min(fx.titles().count().max(1));
+    let per_page = page_size(area, reserved, fx.titles().count());
     let count = reserved + per_page;
     let width = if chain.is_some() { 454. } else { 340. };
     let filter = query.trim().to_lowercase();
-    let matches: Vec<_> = fx.titles().filter(|(_, title)| {
-        let title = title.to_lowercase();
-        filter.split_whitespace().all(|term| title.contains(term))
-    }).collect();
+    let matches: Vec<_> = fx.titles().filter(|(_, title)| matches_filter(title, &filter)).collect();
     let row = menu_rows(ui, rect, area, revision, count, width, matches.len() > 1);
     if let Some((pos, _)) = chain {
         let title = if let Some(slot) = current {
@@ -560,6 +655,20 @@ fn menu(ui: &mut Ui, rect: Rect, area: Rect, revision: &str, input: usize, fx: &
     let printing = fx.mode == Some("rec") && (chain.is_some() || !fx.bypassed);
     fit_label(ui, footer.inset(6., 0., 6. + nav, 0.), reason.unwrap_or(info), 12.,
               if reason.is_some() { AMBER } else if printing { RED } else { DIM }, Align::Left);
+    pagination(ui, footer, revision, page, pages, nav);
+}
+
+fn page_size(area: Rect, reserved: usize, total: usize) -> usize {
+    let capacity = ((area.h - 20.) / 26.).floor() as usize;
+    capacity.saturating_sub(reserved).max(1).min(total.max(1))
+}
+
+fn matches_filter(title: &str, filter: &str) -> bool {
+    let title = title.to_lowercase();
+    filter.split_whitespace().all(|term| title.contains(term))
+}
+
+fn pagination(ui: &mut Ui, footer: Rect, revision: &str, page: usize, pages: usize, nav: f32) {
     if pages > 1 {
         let bar = footer.inset(footer.w - nav, 0., 0., 0.);
         let width = bar.w * 0.3;
@@ -625,7 +734,7 @@ mod tests {
         let assets = assets();
         let mut ui = Ui::new(&assets);
         engine_chain(&mut ui, SLOT, &m, &m.panel_surface().inputs[0]);
-        let id = action(strip, "input-menu 2 chain");
+        let id = chain_anchor(&m, 2, &m.surface_inserts(2)[0]);
         assert_eq!(ui.hit_rect(&id), Some(SLOT));
         let mut view = ViewState::default();
         assert!(view.route(Action::Tap(id), &m).is_empty());
@@ -636,6 +745,71 @@ mod tests {
         assert_eq!(words.iter().filter(|s| **s == "Unverified").count(), 2);
         assert!(ui.hits.iter().all(|h| dismiss(h) ||
             matches!(&h.id.control, Control::Desktop(c) if &**c == "input-search")));
+    }
+
+    #[test]
+    fn empty_strip_browses_locally_and_loses_the_subpage_on_tree_replacement() {
+        use ua_engine::{Snapshot, Store, Tree};
+        let mut tree = Tree::new();
+        tree.set_value("/NativePluginHosting", true.into());
+        tree.set_value("/devices/3/DeviceTypeID", "Apollo x4".into());
+        let strip = "/devices/3/inputs/2";
+        tree.set_value(&format!("{strip}/IOType"), "Mic".into());
+        tree.set_value(&format!("{strip}/preamps/0/Gain"), 12.0.into());
+        tree.set_value(&format!("{strip}/RecordPreEffects"), true.into());
+        tree.set_value(&format!("{strip}/effects/0/EffectName"), "".into());
+        for i in 0..22 {
+            tree.set_value(&format!("/plugins/{i}/Name"), format!("Studio EQ {i}").into());
+            tree.set_value(&format!("/plugins/{i}/NativeLoadSupported"), false.into());
+        }
+        let mut m = EngineMixer::new(Store::from_snapshot(Snapshot::new(tree.clone(), Default::default())));
+        m.select_panel_device(3);
+        let assets = assets();
+        let mut view = ViewState::default();
+        let mut keyboard = Keyboard::default();
+        let mut pages = Pages::default();
+        let area = Rect::new(150., 82., 308., 245.);
+        let render = |pages: &mut Pages, m: &EngineMixer, view: &ViewState| {
+            let mut ui = Ui::new(&assets);
+            engine_chain(&mut ui, SLOT, m, &m.panel_surface().inputs[0]);
+            pages.build(&mut ui, m, view, area);
+            ui
+        };
+        let row = render(&mut pages, &m, &view);
+        assert!(labels(&row).contains(&"FX  ·  Empty  ▾"));
+        let chain = row.hits[0].id.clone();
+        assert!(view.route(Action::Tap(chain.clone()), &m).is_empty());
+        let slots = render(&mut pages, &m, &view);
+        assert!(labels(&slots).contains(&"1   Empty"));
+        keyboard.sync_menu(&mut view, &slots.hits);
+        keyboard.key(&slots.hits, NamedKey::Tab, false);
+        let (x, y) = slots.hits[2].rect.center();
+        let browse = keyboard.key(&slots.hits, NamedKey::Enter, false);
+        assert_eq!(browse, Interaction::default().pointer_down(&slots.hits, x, y, false));
+        assert!(view.route(browse[0].clone(), &m).is_empty());
+        let first = render(&mut pages, &m, &view);
+        keyboard.sync_menu(&mut view, &first.hits);
+        assert!(labels(&first).contains(&"Input 3  ·  Slot 1  ·  MON selected"));
+        assert!(labels(&first).contains(&"No native loader"));
+        assert!(labels(&first).contains(&"Browse only"));
+        assert!(first.hits.iter().all(|h| area.contains(h.rect.center().0, h.rect.center().1)));
+        assert_eq!(first.hits.len(), 4); // backdrop, body, Back, Next
+        keyboard.key(&first.hits, NamedKey::Tab, true);
+        let next = keyboard.key(&first.hits, NamedKey::Enter, false);
+        assert!(pages.route(view.input_menu.as_ref(), &next[0]));
+        let second = render(&mut pages, &m, &view);
+        assert!(!labels(&second).contains(&"Studio EQ 0"));
+        assert!(keyboard.filter(&mut view, Some("21 studio")));
+        let only = render(&mut pages, &m, &view);
+        assert!(labels(&only).contains(&"Studio EQ 21"));
+        assert!(keyboard.key(&only.hits, NamedKey::Enter, false).is_empty());
+        keyboard.key(&only.hits, NamedKey::ArrowDown, false);
+        assert_eq!(keyboard.key(&only.hits, NamedKey::Enter, false), [Action::Tap(chain)]);
+        m.store_mut().load(Snapshot::new(tree, Default::default()));
+        m.pump();
+        let stale = render(&mut pages, &m, &view);
+        keyboard.sync_menu(&mut view, &stale.hits);
+        assert!(view.input_menu.is_none() && view.input_filter.is_empty());
     }
 
     #[test]
@@ -679,7 +853,11 @@ mod tests {
             m.pump();
             let mut ui = Ui::new(&assets);
             inspect_engine_chain(&mut ui, SLOT, AREA, &m, 3);
-            if let Some(h) = ui.hits.iter().find(|h| inspect_hit(&h.id).is_some()) { break h.id.clone(); }
+            if let Some(h) = ui.hits.iter().find(|h| inspect_hit(&h.id).is_some()) {
+                let browse = ui.hits.iter().find(|h| picker(&h.id) == Some((3, Picker::Slot(0)))).unwrap();
+                assert!(browse.rect.max_x() <= h.rect.x);
+                break h.id.clone();
+            }
             assert!(Instant::now() < deadline, "no live slot");
             std::thread::sleep(Duration::from_millis(5));
         };

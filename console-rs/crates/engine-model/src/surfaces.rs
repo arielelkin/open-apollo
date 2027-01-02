@@ -100,6 +100,11 @@ impl EngineMixer {
     /// trimmed snapshots). Licensed or demoing plug-ins are active; the rest are listed as
     /// "Universal Audio (Inactive)" with a badge (`Rack_PluginsBrowserManager::_GetRowData`).
     pub(crate) fn surface_catalog(&self) -> Vec<PluginEntry> {
+        self.indexed_catalog().map(|(_, entry)| entry).collect()
+    }
+
+    /// Keep the engine index alongside the entry for per-title capabilities.
+    pub(crate) fn indexed_catalog(&self) -> impl Iterator<Item = (usize, PluginEntry)> + '_ {
         let mut order = self.store.tree().indices("/plugins");
         order.sort_unstable();
         // Native hosts require both layouts unless the backend explicitly declares
@@ -108,7 +113,7 @@ impl EngineMixer {
         let mono_only = matches!(self.store.value("/NativeMonoOnly"), Some(Value::Bool(true)));
         order
             .into_iter()
-            .filter_map(|p| {
+            .filter_map(move |p| {
                 let base = format!("/plugins/{p}");
                 let flag = |k: &str| self.bool_at(&format!("{base}/{k}"));
                 let name = self.str_at(&format!("{base}/Name"))?.to_owned();
@@ -139,15 +144,14 @@ impl EngineMixer {
                     !has_slots("NativeMonoSlots") || !has_slots("NativeStereoSlots")
                 };
                 let category = categories.first().cloned().unwrap_or_default();
-                Some(PluginEntry {
+                Some((p, PluginEntry {
                     name, category, categories, enabled, favorite: false, badge,
                     native_supported,
                     native_hint: self.str_at(&format!("{base}/NativeLoadHint")).map(str::to_owned),
                     hidden,
                     unison: flag("Unison"),
-                })
+                }))
             })
-            .collect()
     }
 
     pub(crate) fn surface_scenes(&self) -> Vec<String> {

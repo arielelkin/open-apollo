@@ -109,7 +109,13 @@ artwork layout. Availability depends on the active device and its reported
 state. A headphone cue selection and a headphone volume are different
 settings. The panel only shows a level when the device reports one.
 
-Open **Audio FX** to inspect a strip. **Parameters** opens the built-in
+Open **Audio FX** to inspect a strip. On a native mixer, click a slot
+to browse its catalogue and type part of a name to filter it. Eligibility
+describes adding an effect to an empty slot. An occupied slot stays in
+use, even when the owner supports replacement. A matching host map
+alone cannot guarantee DSP capacity or sound. Browsing sends no writes.
+
+**Parameters** opens the built-in
 editor for a powered native insert when the mixer identifies its current
 load. With writes enabled, drag a writable parameter up or down. Both
 layouts display values returned by the same mixer, including its rounding.

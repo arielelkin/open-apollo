@@ -36,7 +36,7 @@ mod surfaces;
 mod midi;
 mod correction;
 mod panel;
-pub use panel::{PanelControl, PanelOutput, PanelSurface, SurfaceInsert};
+pub use panel::{PanelControl, PanelOutput, PanelSurface, SurfaceInsert, SurfacePlugin};
 mod input_fx;
 pub use input_fx::{InputEditor, InputEffect, InputFx, InputFxState, InputPositions, InputSlot};
 mod panel_monitor;

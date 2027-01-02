@@ -100,6 +100,13 @@ impl EngineMixer {
                 self.str_at(&format!("{base}/NativeLoadHint")).unwrap_or("This slot is not supported by the native loader.").into()
             });
         }
+        self.native_capacity_refusal(slot, self.store.value(&format!("{base}/NativeSampleRate")))
+    }
+
+    // Capacity depends on the chain, not the title. The panel checks each
+    // advertised rate separately and scans the occupied paths once per menu.
+    pub(crate) fn native_capacity_refusal(&self, slot: &InsertPaths, required: Option<&ua_engine::Value>) -> Option<String> {
+        let input = native_input_root(&slot.base);
         let chain_limit = self.store.value("/NativeMaxInserts").and_then(|v| v.as_i64())
             .filter(|n| (1..=4).contains(n));
         let chain_flag = self.bool_at("/NativeChainSupported");
@@ -110,7 +117,6 @@ impl EngineMixer {
                 return Some(format!("The native loader supports {limit} {} per input chain.", if limit == 1 { "insert" } else { "inserts" }));
             }
         }
-        let required = self.store.value(&format!("{base}/NativeSampleRate"));
         if required.is_some() && required != self.store.value("/SampleRate") {
             return Some("Sample rate differs from the native loader; restart with the supported rate.".into());
         }

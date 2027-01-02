@@ -150,6 +150,9 @@ struct Hold {
     local: Value,
 }
 
+// The optional native host may attach after the subscription plan was built.
+const HOST_LIMITS: [&str; 3] = ["/NativeMaxInstances", "/NativeMaxInserts", "/NativeChainSupported"];
+
 /// Tree plus change tracking and echo holds (what the writer writes into).
 struct Model {
     tree: Tree,
@@ -215,6 +218,11 @@ impl Model {
                 Some(inputs) => self.refresh_wanted.extend(inputs),
                 None => self.refresh_wanted.push(node.to_owned()),
             }
+        }
+        // Late native attachment adds capabilities to existing titles.
+        // They weren't in the initial tree, so no subscription could fire.
+        if self.live && pp == "/NativePluginHosting" && self.tree.value(pp) == Some(&Value::Bool(true)) {
+            self.refresh_wanted.push("/plugins".into());
         }
         if self.live && session::IDENTITY_PATHS.contains(&pp) {
             self.values_wanted = true;
@@ -309,6 +317,7 @@ pub struct Store {
     refresh_due: HashMap<String, Instant>,
     /// Node, model revision at dispatch and pending recursive reply.
     refresh_inflight: Vec<(String, u64, PendingReply)>,
+    host_limits: Option<(u64, PendingReply)>,
     /// `get <property>/values` in flight (session lists).
     values_inflight: Vec<(String, PendingReply)>,
     /// `get <property>/value` in flight: re-reads after the engine refused a write, with the
@@ -394,6 +403,7 @@ impl Store {
             subscribed: HashSet::new(),
             refresh_due: HashMap::new(),
             refresh_inflight: Vec::new(),
+            host_limits: None,
             values_inflight: Vec::new(),
             value_inflight: Vec::new(),
             refusals: VecDeque::new(),
@@ -565,7 +575,7 @@ impl Store {
     pub fn next_deadline(&self) -> Option<Instant> {
         let holds = self.model.holds.values().map(|h| h.until);
         let refresh = self.refresh_due.iter().filter(|(node, _)| !self.refresh_busy(node)).map(|(_, t)| *t);
-        let inflight = (!self.refresh_inflight.is_empty() || !self.value_inflight.is_empty())
+        let inflight = (self.host_limits.is_some() || !self.refresh_inflight.is_empty() || !self.value_inflight.is_empty())
             .then(|| Instant::now() + Duration::from_millis(50));
         holds
             .chain(refresh)
@@ -656,6 +666,7 @@ impl Store {
         self.model.lists_wanted.clear();
         self.refresh_due.clear();
         self.refresh_inflight.clear();
+        self.host_limits = None;
         self.value_inflight.clear();
         self.values_inflight.clear();
         self.undo_values_due = None;
@@ -1035,6 +1046,31 @@ impl Store {
         self.refresh_inflight.iter().any(|(other, _, _)| contains(other, node) || contains(node, other))
     }
 
+    // A nonrecursive GET of the root brings in late properties. Merge only
+    // missing host metadata. Replacing the root would erase all device nodes.
+    fn poll_host_limits(&mut self) {
+        let Some((revision, reply)) = self.host_limits.as_mut() else { return };
+        let Some(result) = reply.try_take() else { return };
+        let revision = *revision;
+        self.host_limits = None;
+        let Ok(msg) = result else { return };
+        if msg.path != "/" || self.path_revision("/NativePluginHosting") != revision
+            || self.value("/NativePluginHosting") != Some(&Value::Bool(true)) {
+            return;
+        }
+        let Some(root) = msg.data else { return };
+        let tree = Tree::from_node(&root);
+        let optional = ["/NativeReplacementSupported", "/NativeUnisonSupported",
+                        "/NativeDelayCompSupported", "/NativeMonoOnly"];
+        for path in HOST_LIMITS.into_iter().chain(optional) {
+            if !self.model.tree.has_property(path) && let Some(prop) = tree.property(path) {
+                self.model.tree.set_property(path, prop.clone());
+                self.model.record(path);
+            }
+        }
+        self.sync_subscriptions();
+    }
+
     /// Schedules and completes read-only metadata refreshes (`get <node>?recursive=1` after an
     /// `IOType` or `Stereo` change refreshes `48V/enabled` and the like).
     fn poll_refresh(&mut self, now: Instant) {
@@ -1045,8 +1081,10 @@ impl Store {
         if self.status != Status::Live {
             self.refresh_due.clear();
             self.refresh_inflight.clear();
+            self.host_limits = None;
             return;
         }
+        self.poll_host_limits();
         let mut done = Vec::new();
         self.refresh_inflight.retain(|(node, sent, reply)| match reply.try_take() {
             None => true,
@@ -1074,6 +1112,10 @@ impl Store {
                 continue;
             }
             self.refresh_due.remove(&node);
+            if node == "/plugins" && self.value("/NativePluginHosting") == Some(&Value::Bool(true))
+                && HOST_LIMITS.iter().any(|p| !self.model.tree.has_property(p)) {
+                self.host_limits = Some((self.path_revision("/NativePluginHosting"), handle.request("/", false)));
+            }
             let reply = handle.request(&node, true);
             self.refresh_inflight.push((node, self.model.revision, reply));
         }

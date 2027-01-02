@@ -3,6 +3,8 @@
 //! Engine metadata is never evidence of a reported hardware value.
 
 mod surface;
+mod catalog;
+pub use catalog::SurfacePlugin;
 mod controls;
 pub(crate) use controls::SurfaceEdits;
 pub use surface::SurfaceInsert;

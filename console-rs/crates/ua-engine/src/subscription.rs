@@ -99,7 +99,7 @@ const AUX_PROPS: [&str; 17] = [
 ];
 /// The plug-in catalogue properties Console subscribes for every `/plugins/N` (1.2.x traces:
 /// 1,540 subscriptions on an x4), so licence, demo and status changes reach the browser.
-const PLUGIN_PROPS: [&str; 13] = [
+const PLUGIN_PROPS: [&str; 19] = [
     "Name",
     "Status",
     "RemoteGUI",
@@ -113,6 +113,13 @@ const PLUGIN_PROPS: [&str; 13] = [
     "Demoing",
     "Unison",
     "VstID",
+    // Optional native maps may change without replacing the mixer tree.
+    "NativeLoadSupported",
+    "NativeLoadSlots",
+    "NativeMonoSlots",
+    "NativeStereoSlots",
+    "NativeSampleRate",
+    "NativeLoadHint",
 ];
 const TALKBACK_ROOT: [&str; 3] = ["/TalkbackOn", "/TalkbackInPhysicalCR", "/TalkbackMaster"];
 
