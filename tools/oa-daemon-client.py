@@ -7,6 +7,7 @@
     oa-daemon-client.py set --if-plugin ID PATH VALUE  edit that load and print readback
     oa-daemon-client.py get --chain SLOT_PATH  inspect a live native input insert
     oa-daemon-client.py set --if-chain ID --replace-load LOAD SLOT_PATH NAME
+    oa-daemon-client.py set --if-chain ID /devices/0/inputs/F/RecordPreEffects/value true|false
     oa-daemon-client.py set --if-chain ID SLOT_PATH NAME  add to an empty slot or remove with ''
     oa-daemon-client.py watch [--for SECONDS] PATH...   subscribe, print pushes
     oa-daemon-client.py --engine-socket /absolute/engine.sock panel [--mute | --set-output FIELD VALUE | --set-gain CHANNEL DB | --set-preamp CHANNEL FIELD VALUE | --watch] [--json]
@@ -56,6 +57,9 @@ such as /devices/0/inputs/2/effects/0. Pass the exact plug-in title to add
 to a vacant slot, or pass an empty argument ('') to remove an existing
 load. To replace a loaded plug-in, also pass --replace-load with the
 PluginLoadId from the same snapshot and supply a different exact title.
+On a supported input with hosted inserts, set RecordPreEffects on that
+same chain leader to true (MON, record before ordinary inserts) or false
+(REC, print those inserts). Neither choice bypasses Unison processing.
 The client prints fresh chain readback after a confirmed edit. Use
 --timeout to allow extra time for the owner to prepare a plug-in.
 
@@ -201,32 +205,31 @@ def cmd_request(conn: Conn, args) -> int:
 PLUGIN_FILTER = ("NativePluginHosting,DeviceOnline,Power,PluginLoadId,EffectName,"
                  "Name,NormalizedValue,StringValue,StepValue")
 CHAIN_FILTER = ("NativePluginHosting,NativeChainSupported,NativeReplacementSupported,"
-                "NativeMaxInserts,DeviceOnline,"
+                "NativeMaxInserts,DeviceOnline,NativeRecordTapSupported,Active,Stereo,SampleRate,"
                 "NativeChainId,RecordPreEffects,EffectName,EffectInstance,PluginLoadId,Status")
 NATIVE_ID = re.compile(r"[0-9a-f]{32}")
 
 
-def input_slot_snapshot(conn, timeout, tag, propfilter, indices, operation):
+def input_snapshot(conn, timeout, tag, propfilter, device, channel, operation):
     target = f"/?recursive=1&propfilter={propfilter}&func_id={tag}"
     reply = request(conn, "get", target, timeout)
     if not reply or "error" in reply:
         raise ValueError(f"{operation} snapshot unavailable ({show(reply)})")
     root = reply["data"]
-    device, channel, insert = indices
     tree = root["children"]["devices"]["children"][device]
     if root["properties"]["NativePluginHosting"]["value"] is not True:
         raise ValueError("native plug-in hosting disabled")
     if tree["properties"]["DeviceOnline"]["value"] is not True:
         raise ValueError("device offline")
     row = tree["children"]["inputs"]["children"][channel]
-    slot = row["children"]["effects"]["children"][insert]
-    return root, row, slot
+    return root, row
 
 
 def plugin_snapshot(conn, args, tag):
     """Check hosting, load and parameter together, including after a tagged SET."""
-    *indices, index = args.plugin_indices
-    _, _, slot = input_slot_snapshot(conn, args.timeout, tag, PLUGIN_FILTER, indices, "plug-in")
+    device, channel, insert, index = args.plugin_indices
+    _, row = input_snapshot(conn, args.timeout, tag, PLUGIN_FILTER, device, channel, "plug-in")
+    slot = row["children"]["effects"]["children"][insert]
     props = slot["properties"]
     lease = props["PluginLoadId"]
     load_id = lease["value"]
@@ -278,29 +281,12 @@ def cmd_plugin(conn, args):
     return 0
 
 
-def chain_snapshot(conn, args, tag):
-    """Check the owner's chain grant and the selected slot in one tree read."""
-    conn.sock.settimeout(args.timeout)
-    root, row, slot = input_slot_snapshot(conn, args.timeout, tag, CHAIN_FILTER,
-                                          args.chain_indices, "chain")
-    maximum = root["properties"]["NativeMaxInserts"]["value"]
-    if (root["properties"]["NativeChainSupported"]["value"] is not True
-            or type(maximum) is not int or int(args.chain_indices[2]) >= maximum):
-        raise ValueError("native chain editing unavailable for this insert")
-    if (args.replace_load is not None
-            and root["properties"].get("NativeReplacementSupported", {}).get("value") is not True):
-        raise ValueError("native replacement unavailable")
-    chain = row["properties"]["NativeChainId"]
-    token = chain["value"]
-    if (chain.get("type") != "string" or chain.get("readonly") is not True
-            or not isinstance(token, str) or not NATIVE_ID.fullmatch(token)):
-        raise ValueError("native chain grant unavailable on this input")
-    policy = row["properties"]["RecordPreEffects"]["value"]
+def chain_slot(slot):
     props = slot["properties"]
     name = props["EffectName"]
     effect, instance = name["value"], props["EffectInstance"]["value"]
     status = props["Status"]["value"]
-    if (type(policy) is not bool or not isinstance(status, str) or not isinstance(effect, str)
+    if (not isinstance(status, str) or not isinstance(effect, str)
             or type(instance) is not int or instance < 0
             or name.get("readonly") or name.get("read_only")):
         raise ValueError("invalid native chain slot")
@@ -312,8 +298,59 @@ def chain_snapshot(conn, args, tag):
             raise ValueError("native chain slot has no confirmed plug-in load")
     elif instance != 0 or load_id != "":
         raise ValueError("native chain slot is not a confirmed vacancy")
-    return dict(path=args.path, NativeChainId=token, EffectName=effect, PluginLoadId=load_id,
-                RecordPreEffects=policy, Status=status)
+    return dict(EffectName=effect, EffectInstance=instance, PluginLoadId=load_id, Status=status)
+
+
+def chain_snapshot(conn, args, tag):
+    """Check the owner's chain grant and the selected slot in one tree read."""
+    conn.sock.settimeout(args.timeout)
+    device, channel, insert = args.chain_indices
+    root, row = input_snapshot(conn, args.timeout, tag, CHAIN_FILTER, device, channel, "chain")
+    maximum = root["properties"]["NativeMaxInserts"]["value"]
+    if (root["properties"]["NativeChainSupported"]["value"] is not True
+            or type(maximum) is not int or not 1 <= maximum <= 4
+            or insert is not None and int(insert) >= maximum):
+        raise ValueError("native chain editing unavailable for this insert")
+    if (args.replace_load is not None
+            and root["properties"].get("NativeReplacementSupported", {}).get("value") is not True):
+        raise ValueError("native replacement unavailable")
+    chain = row["properties"]["NativeChainId"]
+    token = chain["value"]
+    if (chain.get("type") != "string" or chain.get("readonly") is not True
+            or not isinstance(token, str) or not NATIVE_ID.fullmatch(token)):
+        raise ValueError("native chain grant unavailable on this input")
+    prop = row["properties"]["RecordPreEffects"]
+    policy = prop["value"]
+    if type(policy) is not bool:
+        raise ValueError("invalid recording mode")
+    tap = root["properties"].get("NativeRecordTapSupported", {})
+    supported = tap.get("type") == "bool" and tap.get("value") is True
+    result = dict(path=args.path, NativeChainId=token, RecordPreEffects=policy)
+    if tap:
+        result["NativeRecordTapSupported"] = supported
+    effects = row["children"]["effects"]["children"]
+    if insert is not None:
+        slot = chain_slot(effects[insert])
+        del slot["EffectInstance"]
+        return result | slot
+
+    stereo = row["properties"]["Stereo"]["value"]
+    rate = root["properties"]["SampleRate"]["value"]
+    if (not supported or prop.get("type") != "bool" or prop.get("readonly") or prop.get("read_only")
+            or prop.get("enabled", True) is not True or row["properties"]["Active"]["value"] is not True
+            or type(stereo) is not bool or (stereo and int(channel) % 2) or type(rate) is not int):
+        raise ValueError("record tap unavailable on this input")
+    slots = {str(i): chain_slot(effects[str(i)]) for i in range(maximum)}
+    if not any(slot["PluginLoadId"] for slot in slots.values()):
+        raise ValueError("record tap requires a hosted input insert")
+    # A Unison load also belongs to this chain, but cannot arm a tap by itself.
+    preamp = row["children"].get("preamps", {}).get("children", {}).get("0", {})
+    unison = preamp.get("children", {}).get("effects", {}).get("children", {}).get("0")
+    if unison and unison["properties"].get("EffectName", {}).get("value"):
+        slots["preamps/0/effects/0"] = chain_slot(unison)
+    if any(slot["Status"] for slot in slots.values()):
+        raise ValueError("native chain slot is busy")
+    return result | dict(Stereo=stereo, SampleRate=rate, slots=slots)
 
 
 def cmd_chain(conn, args):
@@ -323,10 +360,13 @@ def cmd_chain(conn, args):
         if args.verb == "set":
             if snapshot["NativeChainId"] != args.if_chain:
                 raise ValueError("stale NativeChainId")
-            if snapshot["Status"]:
+            if snapshot.get("Status"):
                 raise ValueError("native chain slot is busy")
             guards = f"if_chain={args.if_chain}"
-            if args.replace_load is not None:
+            if args.record_tap:
+                if snapshot["RecordPreEffects"] is args.value:
+                    raise ValueError("record tap is already in the requested mode")
+            elif args.replace_load is not None:
                 if snapshot["PluginLoadId"] != args.replace_load:
                     raise ValueError("replacement requires the current PluginLoadId")
                 if snapshot["EffectName"] == args.value:
@@ -334,9 +374,10 @@ def cmd_chain(conn, args):
                 guards += f"&if_plugin={args.replace_load}"
             elif args.value and snapshot["EffectName"]:
                 raise ValueError("adding requires a vacant insert")
-            if not args.value and not snapshot["PluginLoadId"]:
+            elif not args.value and not snapshot["PluginLoadId"]:
                 raise ValueError("removal requires a known plug-in load")
-            target = f"{args.path}/EffectName/value?{guards}&func_id={args.tag}"
+            path = args.path if args.record_tap else args.path + "/EffectName/value"
+            target = f"{path}?{guards}&func_id={args.tag}"
             conn.sock.settimeout(args.timeout)
             stage = "confirmation after SET (outcome unknown)"
             reply = request(conn, "set", target, args.timeout, json.dumps(args.value),
@@ -357,10 +398,15 @@ def cmd_chain(conn, args):
                     raise ValueError(show(reply))
                 print(show(reply), file=sys.stderr)
                 return 1
-            if reply["data"] != args.value:
+            if type(reply["data"]) is not type(args.value) or reply["data"] != args.value:
                 raise ValueError("invalid chain SET echo")
             after = chain_snapshot(conn, args, args.tag + 2)
-            if (after["NativeChainId"] == args.if_chain or after["EffectName"] != args.value
+            if after["NativeChainId"] == args.if_chain:
+                raise ValueError("unchanged NativeChainId")
+            if args.record_tap:
+                if after != dict(snapshot, NativeChainId=after["NativeChainId"], RecordPreEffects=args.value):
+                    raise ValueError("record tap or chain identities changed unexpectedly")
+            elif (after["EffectName"] != args.value
                     or after["PluginLoadId"] == args.replace_load
                     or after["RecordPreEffects"] != snapshot["RecordPreEffects"] or after["Status"]):
                 raise ValueError("chain readback did not confirm the requested edit")
@@ -1172,7 +1218,7 @@ def main(argv=None) -> int:
     set_guard.add_argument("--if-plugin", action="append", metavar="ID",
                            help="require this PluginLoadId for an input NormalizedValue and print readback")
     set_guard.add_argument("--if-chain", action="append", metavar="ID",
-                           help="use this NativeChainId to add an exact title or remove with an empty value")
+                           help="guard an insert edit or RecordPreEffects (true for MON before inserts, false for REC with inserts)")
     s.add_argument("--replace-load", action="append", metavar="ID",
                    help="with --if-chain, replace this PluginLoadId with a different title")
     s.add_argument("path")
@@ -1304,7 +1350,8 @@ def main(argv=None) -> int:
 
         if any(key.lower().replace("-", "_") == "replace_load" for key in params):
             p.error("replacement requires --if-chain and --replace-load")
-        if any(key.lower().startswith("if_chain") and key != "if_chain" for key in params):
+        if any(key.lower().replace("-", "").replace("_", "").startswith("ifchain")
+               and key != "if_chain" for key in params):
             p.error("expected if_chain for a native chain SET")
         if args.verb == "set":
             if args.replace_load is not None:
@@ -1325,11 +1372,20 @@ def main(argv=None) -> int:
             p.error("if_plugin and if_chain apply to SET only")
         if args.chain or args.if_chain is not None:
             handler = cmd_chain
+            tap = re.fullmatch(r"/devices/(0)/inputs/(0|[1-9][0-9]?)/RecordPreEffects/value", path)
+            args.record_tap = tap is not None
             match = re.fullmatch(r"(/devices/(0)/inputs/(0|[1-9][0-9]?)/effects/([0-3]))"
                                  r"(?:/EffectName(?:/value)?)?", path)
-            if not match or params.keys() - {"func_id", "if_chain"}:
-                p.error("expected a device 0 input insert slot path")
-            args.path, *args.chain_indices = match.groups()
+            if tap:
+                if (args.verb != "set" or args.replace_load or params.keys() - {"func_id"}
+                        or args.value not in ("true", "false")):
+                    p.error("use set --if-chain ID /devices/0/inputs/F/RecordPreEffects/value true|false")
+                args.path, args.chain_indices = path, (*tap.groups(), None)
+                args.value = args.value == "true"
+            elif match and not params.keys() - {"func_id", "if_chain"}:
+                args.path, *args.chain_indices = match.groups()
+            else:
+                p.error("expected a device 0 input insert slot or RecordPreEffects/value path")
             if args.verb == "set" and not NATIVE_ID.fullmatch(args.if_chain):
                 p.error("expected a NativeChainId of 32 lowercase hex digits")
         if args.plugin or args.if_plugin is not None:

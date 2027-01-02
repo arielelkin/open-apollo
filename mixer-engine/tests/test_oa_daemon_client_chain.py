@@ -10,6 +10,7 @@ from test_oa_daemon_client import Server, client, dispatch, run
 
 SLOT = "/devices/0/inputs/2/effects/0"
 PATH = SLOT + "/EffectName/value"
+TAP = "/devices/0/inputs/2/RecordPreEffects/value"
 BEFORE = "a" * 32
 AFTER = "b" * 32
 LOAD = "c" * 32
@@ -210,6 +211,15 @@ def test_replace_rejects_bad_echo_or_readback(client, capsys, fault):
 
 
 @pytest.mark.parametrize("argv", [
+    ("set", "--if-chain", BEFORE, TAP, "True"),
+    ("set", "--if-chain", BEFORE, TAP, "0"),
+    ("set", "--if-chain", BEFORE, TAP, '"false"'),
+    ("set", "--if-chain", BEFORE, TAP.removesuffix("/value"), "true"),
+    ("set", "--if-chain", BEFORE, TAP.replace("/2/", "/02/"), "false"),
+    ("set", "--if-chain", BEFORE, TAP.replace("devices/0", "devices/1"), "false"),
+    ("set", f"{TAP}?if_chain={BEFORE}", "true"),
+    ("set", f"{TAP}?if-chain={BEFORE}", "true"),
+    (*REPLACE, TAP, "false"),
     ("set", "--replace-load", LOAD, SLOT, TITLE),
     ("set", f"{PATH}?replace_load={LOAD}", TITLE),
     ("set", f"{PATH}?replace-load={LOAD}", TITLE),
@@ -238,3 +248,83 @@ def test_invalid_chain_command_fails_before_connecting(client, monkeypatch, argv
     with pytest.raises(SystemExit) as exc:
         client.main(argv)
     assert exc.value.code == 2
+
+
+def test_record_tap_synthetic_sparse_chain(client, monkeypatch, capsys):
+    from test_plugin_chain_guard import ID, edit, fixture, slot
+
+    state, _, _, _, _, daemon, peer = fixture()
+    for i in (1, 3):
+        assert edit(daemon, peer, state.get_value(ID), path=slot(i) + "/EffectName/value") is None
+    assert dispatch(client, monkeypatch, daemon, "get", "--chain", SLOT) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["NativeRecordTapSupported"] is True
+    assert result["RecordPreEffects"] is True
+    loads = {str(i): state.get_value(slot(i) + "/PluginLoadId") for i in (1, 3)}
+    for pre in (False, True):
+        chain = result["NativeChainId"]
+        sent = []
+        assert dispatch(client, monkeypatch, daemon, "set", "--if-chain", chain, TAP,
+                        json.dumps(pre), after_send=sent.append) == 0
+        assert len(sent) == 3 and "NativeRecordTapSupported" in sent[0]
+        assert sent[1] == f"set {TAP}?if_chain={chain}&func_id=1 {json.dumps(pre)}"
+        result = json.loads(capsys.readouterr().out)
+        assert result["NativeChainId"] == state.get_value(ID) != chain
+        assert result["RecordPreEffects"] is state.get_value(TAP) is pre
+        assert {k: result["slots"][k]["PluginLoadId"] for k in loads} == loads
+
+
+def test_raw_tap_set_reports_daemon_refusal(client, monkeypatch, capsys):
+    from test_plugin_chain_guard import fixture
+
+    state, _, _, _, _, daemon, _ = fixture()
+    assert dispatch(client, monkeypatch, daemon, "set", TAP, "0") == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "openapollo.invalid_plugin_value"
+    assert state.get_value(TAP) is True
+
+
+def tap_reply(command, *, capability=True, active=True, **view):
+    response = tree_reply(command, maximum=1, **(dict(name=TITLE, load=LOAD) | view))
+    root = response["data"]
+    if capability is not None:
+        root["properties"]["NativeRecordTapSupported"] = dict(type="bool", value=capability)
+    root["properties"]["SampleRate"] = dict(value=48000)
+    device = root["children"]["devices"]["children"]["0"]
+    props = device["children"]["inputs"]["children"]["2"]["properties"]
+    props.update(Active=dict(value=active), Stereo=dict(value=False))
+    props["RecordPreEffects"]["type"] = "bool"
+    return response
+
+
+@pytest.mark.parametrize("view", [
+    dict(capability=None), dict(capability=1), dict(capability=False), dict(active=False),
+    dict(token=AFTER), dict(record_pre=False), dict(record_pre=1), dict(status="Loading"),
+    dict(name="", load=""), dict(load=""),
+])
+def test_record_tap_preflight(client, capsys, view):
+    srv = Server(lambda text: [tap_reply(parse_command(text), **view)])
+    assert run(client, srv, "set", "--if-chain", BEFORE, TAP, "false") == 1
+    assert len(srv.commands) == 1 and srv.commands[0].startswith("get /?")
+    assert "inspection failed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("echo,after", [
+    (0, {}), ("false", {}), (True, {}), (False, dict(token=BEFORE)),
+    (False, dict(record_pre=True)), (False, dict(record_pre=0)), (False, dict(name="different")),
+    (False, dict(instance=2)), (False, dict(load=NEW_LOAD)), (False, dict(capability=False)),
+])
+def test_record_tap_rejects_bad_confirmation(client, capsys, echo, after):
+    def reply(text):
+        command = parse_command(text)
+        if command.verb == "set":
+            return [dict(path=TAP, parameters=dict(func_id=1, if_chain=BEFORE), data=echo)]
+        if command.raw_params["func_id"] == "2":
+            return [tap_reply(command)]
+        return [tap_reply(command, **(dict(token=AFTER, record_pre=False) | after))]
+
+    srv = Server(reply)
+    assert run(client, srv, "set", "--if-chain", BEFORE, TAP, "false") == 1
+    assert len(srv.commands) == (3 if echo is False else 2)
+    assert sum(cmd.startswith("set ") for cmd in srv.commands) == 1
+    output = capsys.readouterr()
+    assert not output.out and "outcome unknown" in output.err
