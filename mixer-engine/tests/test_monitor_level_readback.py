@@ -38,6 +38,48 @@ def test_half_db_step_updates_both_without_writes(daemon, backend, router):
     assert daemon.writes == [] and backend.mixer_params == []
 
 
+@pytest.mark.parametrize("returned", [False, True])
+def test_last_physical_move_survives_set_suppression(
+        daemon, backend, router, monkeypatch, returned):
+    """The poller keeps advancing last_rb, even while delivery is paused."""
+    clock = 100.0
+    monkeypatch.setattr("ua_mixer_daemon.time.monotonic", lambda: clock)
+    pre = "/devices/0/inputs/0/preamps/0"
+    hp = "/devices/0/outputs/19"
+    alt = "/devices/0/AltMonSelection"
+    for prop in ("CRMonitorLevel", "CRMonitorLevelTapered"):
+        daemon.state.add_runtime_property(f"{hp}/{prop}", {"type": "float", "value": 0.0})
+    values = (f"{MON}/CRMonitorLevel", f"{hp}/CRMonitorLevel", f"{pre}/Gain", alt)
+    initial = dict(mon_raw=70, hp1_raw=60, gains_c=(11, 12, 13, 14), altmon=0)
+    changed = dict(mon_raw=72, hp1_raw=61, gains_c=(12, 12, 13, 14), altmon=2)
+    prev = sync(daemon, backend, router, **initial)
+    # A client SET has already changed the UI. Mix base and /value aliases.
+    requested = (-40.0, -30.0, 27.0, 1)
+    for path, target in zip(values, requested):
+        daemon._push_to_clients(path, target)
+    pending = (values[0] + "Tapered/value", values[1], values[2] + "Tapered", alt + "/value")
+    daemon._readback_suppress.update(dict.fromkeys(pending, clock))
+    clock += 0.1
+    prev = sync(daemon, backend, router, last=prev, **changed)
+    final = initial if returned else changed
+    clock += 1.8
+    prev = sync(daemon, backend, router, last=prev, **final)
+    get = lambda: tuple(daemon.state.get_value(p + "/value") for p in values)
+    assert get() == requested
+    clock += 0.2
+    last = sync(daemon, backend, router, last=prev, **final)
+    expected = (-61, -66, 20, 0) if returned else (-60, -65.5, 21, 2)
+    assert get() == expected
+    assert daemon.state.get_value(values[0] + "Tapered") == monitor_hw_to_tapered(final["mon_raw"])
+    assert router._gain_last[0][0] == expected[2]
+    assert all(p not in daemon._readback_suppress for p in pending)
+    # One reconciliation only. Neither repeat nor write through the DSP.
+    pushes = []
+    monkeypatch.setattr(daemon, "_push_to_clients", lambda p, v: pushes.append((p, v)))
+    sync(daemon, backend, router, last=last, **final)
+    assert not pushes and not daemon.writes and not backend.mixer_params
+
+
 def test_slow_turn_below_minus_55_db_is_published(daemon, backend, router):
     first = sync(daemon, backend, router, mon_raw=50)
     seen = []

@@ -2124,6 +2124,19 @@ class MixerDaemon:
             del self._readback_suppress[path]
         return False
 
+    def _knob_changed(self, changed: bool, *paths: str) -> bool:
+        """Reconcile the first fresh sample after a SET, even if it held still.
+
+        The poller advances last_rb during suppression. A final physical move
+        inside the window (even back to the original position) might otherwise
+        leave every viewer showing the requested value indefinitely.
+        """
+        keys = [key for path in paths for key in (path, path + "/value")
+                if key in self._readback_suppress]
+        if not keys:
+            return changed
+        return not any(self._readback_suppressed(key) for key in keys)
+
     def _on_meter_holds(self, path: str, value):
         """/PeakHold, /ClipHold (NONE, 1/3/5/10 SEC, INFINITE) -> the host
         meters' hold times, live."""
@@ -2269,9 +2282,7 @@ class MixerDaemon:
         # SetAltMonSelectionFromHardware: ignored right after a client SET
         alt = rb.get("altmon_selection")
         alt_path = "/devices/0/AltMonSelection"
-        if alt is not None and alt != last_rb.get("altmon_selection") and \
-                not self._readback_suppressed(alt_path) and \
-                not self._readback_suppressed(alt_path + "/value"):
+        if alt is not None and self._knob_changed(alt != last_rb.get("altmon_selection"), alt_path):
             self._push_if_present(alt_path, alt, force=True)
 
         # Device-level state with no x4 map control: pushed only on a model
@@ -2293,22 +2304,16 @@ class MixerDaemon:
 
             # Preamp gain
             gain_dB = rb[f"{prefix}_gain"]
-            if gain_dB != last_rb.get(f"{prefix}_gain"):
+            gain_path = f"{path_base}/Gain"
+            tapered_path = f"{path_base}/GainTapered"
+            if self._knob_changed(gain_dB != last_rb.get(f"{prefix}_gain"), gain_path, tapered_path):
                 gain_raw = rb.get(f"{prefix}_gain_raw", 0)
                 log.info("GAIN ch%d: raw=0x%02x dB=%d", inp, gain_raw, gain_dB)
-                gain_path = f"{path_base}/Gain"
-                tapered_path = f"{path_base}/GainTapered"
-                dragging = (self._readback_suppressed(gain_path) or
-                            self._readback_suppressed(tapered_path) or
-                            self._readback_suppressed(gain_path + "/value") or
-                            self._readback_suppressed(tapered_path + "/value"))
-                if not dragging:
-                    self._push_to_clients(gain_path, float(gain_dB))
-                    self._push_to_clients(tapered_path, preamp_db_to_tapered(gain_dB))
-                    # The gain moved outside the daemon (front-panel knob):
-                    # update the router's duplicate filter, or a client
-                    # SET back to its previous value would be dropped.
-                    router._gain_last[inp] = (gain_dB, time.monotonic())
+                self._push_to_clients(gain_path, float(gain_dB))
+                self._push_to_clients(tapered_path, preamp_db_to_tapered(gain_dB))
+                # Update the router's duplicate filter, or a client SET
+                # back to its previous value would be dropped.
+                router._gain_last[inp] = (gain_dB, time.monotonic())
 
             # Flags
             for ctrl, key in [("48V", "48v"), ("Pad", "pad"),
@@ -2359,11 +2364,8 @@ class MixerDaemon:
         0.002) missed a slow knob turn there entirely.  Skipped for 2 s
         after a client SET of either one."""
         raw = rb.get(f"{key}_level_raw")
-        if raw is None or raw == last_rb.get(f"{key}_level_raw"):
-            return
         level, tapered = f"{base}/CRMonitorLevel", f"{base}/CRMonitorLevelTapered"
-        if any(self._readback_suppressed(p) for p in
-               (level, tapered, level + "/value", tapered + "/value")):
+        if raw is None or not self._knob_changed(raw != last_rb.get(f"{key}_level_raw"), level, tapered):
             return
         self._push_to_clients(level, (raw - 192) / 2.0)
         self._push_to_clients(tapered, rb[f"{key}_level_tapered"])
