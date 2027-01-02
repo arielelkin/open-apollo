@@ -26,6 +26,14 @@ impl Store {
     /// Read-only clients can inspect it too. Empty or malformed identities never
     /// grant access to the compatibility path for older engines.
     pub fn native_plugin_load(&self, slot: &InsertPaths) -> Option<&str> {
+        self.live_native_input(slot)?;
+        if self.value(&slot.power()) != Some(&Value::Bool(true)) {
+            return None;
+        }
+        self.owned_plugin_load(slot)
+    }
+
+    pub(super) fn live_native_input<'a>(&self, slot: &'a InsertPaths) -> Option<&'a str> {
         let handle = self.connection()?;
         if self.status != Status::Live
             || handle.status() != ConnectionState::Ready
@@ -41,8 +49,14 @@ impl Store {
             || self.value(&format!("/devices/{device}/DeviceOnline")) != Some(&Value::Bool(true))
             || self.value(&format!("/devices/{device}/inputs/{channel}/Active")) != Some(&Value::Bool(true))
             || self.value(&format!("/devices/{device}/inputs/{channel}/IOType"))?.as_str()?.is_empty()
-            || self.value(&slot.power()) != Some(&Value::Bool(true))
-            || self.value(&slot.effect_name())?.as_str()?.is_empty()
+        {
+            return None;
+        }
+        Some(slot.base.rsplit_once("/effects/")?.0)
+    }
+
+    pub(super) fn owned_plugin_load(&self, slot: &InsertPaths) -> Option<&str> {
+        if self.value(&slot.effect_name())?.as_str()?.is_empty()
             || !self.value(&slot.status())?.as_str()?.is_empty()
             || !matches!(self.value(&slot.effect_instance()), Some(Value::Number(id))
                         if id.fract() == 0. && (1.0..9_007_199_254_740_992.).contains(id))

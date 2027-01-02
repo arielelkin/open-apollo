@@ -27,6 +27,7 @@ use crate::tree::{Meta, Property, Snapshot, SnapshotInfo, Tree};
 use crate::value::{Json, Value};
 use crate::writer::{LocalModel, Writer};
 
+mod insert_changes;
 mod plugin_edits;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -86,7 +87,7 @@ const STRUCTURAL: [&str; 13] = [
 /// `EffectName` or `EffectInstance` means the slot's `parameters` subtree was replaced.
 /// A change of these re-reads the node's metadata (`48V/enabled` and the like): the Hi-Z jack
 /// too, which takes the preamp out of Mic.
-const METADATA_TRIGGERS: [&str; 6] = ["Stereo", "IOType", "EffectName", "EffectInstance", "PluginLoadId", "HiZ"];
+const METADATA_TRIGGERS: [&str; 7] = ["Stereo", "IOType", "EffectName", "EffectInstance", "PluginLoadId", "NativeChainId", "HiZ"];
 
 fn plugin_identity(name: &str) -> bool {
     matches!(name, "EffectName" | "EffectInstance" | "PluginLoadId")
@@ -164,7 +165,7 @@ struct Model {
     echo_hold: Duration,
     topology_dirty: bool,
     refresh_wanted: Vec<String>,
-    /// A slot identity push invalidates its old parameters until a coherent GET.
+    /// Identity pushes invalidate the old slot or chain until a coherent GET.
     changing_plugins: HashSet<String>,
     /// A session identity property changed: re-read the session lists.
     values_wanted: bool,
@@ -203,9 +204,9 @@ impl Model {
             // A replacement may reuse every numeric parameter path.
             let prefix = path::join(node, "parameters/");
             self.holds.retain(|p, _| !p.starts_with(&prefix));
-            if self.live {
-                self.changing_plugins.insert(node.to_owned());
-            }
+        }
+        if self.live && (plugin_identity(name) || name == "NativeChainId") {
+            self.changing_plugins.insert(node.to_owned());
         }
         if STRUCTURAL.contains(&name) {
             self.topology_dirty = true;
@@ -312,6 +313,8 @@ pub struct Store {
     handle: Option<EngineHandle>,
     generation: u64,
     plugin_edits: HashMap<String, plugin_edits::Edit>,
+    insert_changes: HashMap<String, insert_changes::Change>,
+    insert_errors: HashMap<String, String>,
     sink: Option<Box<dyn CommandSink + Send>>,
     subscribed: HashSet<String>,
     refresh_due: HashMap<String, Instant>,
@@ -399,6 +402,8 @@ impl Store {
             handle: None,
             generation: 0,
             plugin_edits: HashMap::new(),
+            insert_changes: HashMap::new(),
+            insert_errors: HashMap::new(),
             sink: None,
             subscribed: HashSet::new(),
             refresh_due: HashMap::new(),
@@ -489,7 +494,12 @@ impl Store {
         let powered = self.value(&slot.power()).and_then(Value::as_bool) != Some(false);
         named
             && (self.value(&slot.status()).and_then(Value::as_str).is_some_and(|s| s == "Loading" || s.starts_with("Preparing"))
-                || (!powered && self.path_revision(&slot.effect_name()) > self.path_revision(&slot.power())))
+                || (!powered && self.path_revision(&slot.effect_name()) > self.path_revision(&slot.power())
+                    // Power can remain false through an entire native load.
+                    // A confirmed, owned slot is then bypassed, not loading.
+                    && (self.path_revision(&slot.effect_name()) > self.path_revision(&slot.effect_instance())
+                        || self.model.changing_plugins.contains(&slot.base)
+                        || self.owned_plugin_load(slot).is_none())))
     }
 
     /// The revision at which `path` last changed (0 if it has not changed since the tree was
@@ -575,7 +585,7 @@ impl Store {
     pub fn next_deadline(&self) -> Option<Instant> {
         let holds = self.model.holds.values().map(|h| h.until);
         let refresh = self.refresh_due.iter().filter(|(node, _)| !self.refresh_busy(node)).map(|(_, t)| *t);
-        let inflight = (self.host_limits.is_some() || !self.refresh_inflight.is_empty() || !self.value_inflight.is_empty())
+        let inflight = (!self.insert_changes.is_empty() || self.host_limits.is_some() || !self.refresh_inflight.is_empty() || !self.value_inflight.is_empty())
             .then(|| Instant::now() + Duration::from_millis(50));
         holds
             .chain(refresh)
@@ -658,6 +668,8 @@ impl Store {
     // if the replacement has exactly the same property names.
     fn discard_pending_reads(&mut self) {
         self.plugin_edits.clear();
+        self.insert_changes.clear();
+        self.insert_errors.clear();
         self.model.changing_plugins.clear();
         self.model.holds.clear();
         self.model.refresh_wanted.clear();
@@ -696,6 +708,7 @@ impl Store {
         let topo = self.topology_revision;
         let status = self.status.clone();
         let edits = self.completed_plugin_edits();
+        self.poll_insert_changes();
         let updates: Vec<Update> = match &self.handle {
             Some(h) => h.updates().try_iter().collect(),
             None => Vec::new(),
@@ -1086,21 +1099,33 @@ impl Store {
         }
         self.poll_host_limits();
         let mut done = Vec::new();
-        self.refresh_inflight.retain(|(node, sent, reply)| match reply.try_take() {
-            None => true,
-            Some(Ok(msg)) => {
-                if let Some(data) = msg.data {
-                    done.push((node.clone(), *sent, data));
-                }
-                false
-            }
-            Some(Err(e)) => {
-                log::debug!("metadata refresh of {node} failed: {e}");
-                false
-            }
+        self.refresh_inflight.retain(|(node, sent, reply)| {
+            let Some(result) = reply.try_take() else { return true };
+            done.push((node.clone(), *sent, result));
+            false
         });
-        for (node, sent, data) in done {
-            self.apply_subtree(&node, sent, &data);
+        for (node, sent, result) in done {
+            let checking = self.checking_insert(&node, sent);
+            let applied = match result {
+                Ok(msg) if !checking || msg.path == node => {
+                    if let Some(data) = msg.data && (!checking || data.is_object()) {
+                        if !self.apply_subtree(&node, sent, &data) {
+                            // A newer push already scheduled a fresh GET.
+                            // Keep the command pending through that read.
+                            continue;
+                        }
+                        true
+                    } else { false }
+                }
+                Ok(_) => false,
+                Err(e) => {
+                    log::debug!("metadata refresh of {node} failed: {e}");
+                    false
+                }
+            };
+            if checking {
+                self.finish_insert_change(&node, applied);
+            }
         }
         let Some(handle) = &self.handle else {
             self.refresh_due.clear();
@@ -1121,7 +1146,8 @@ impl Store {
         }
     }
 
-    fn apply_subtree(&mut self, node: &str, sent: u64, data: &crate::value::Json) {
+    /// False when a newer push made this reply stale and we queued a fresh GET.
+    fn apply_subtree(&mut self, node: &str, sent: u64, data: &crate::value::Json) -> bool {
         let prefix = path::join(node, "");
         let before: HashMap<String, Property> = self
             .model
@@ -1133,14 +1159,22 @@ impl Store {
         // A Link click after an IOType GET would otherwise be undone by
         // its old Stereo value. A changed input mode or effect invalidates
         // the metadata as well as the value, so fetch a coherent subtree.
-        if before.keys().any(|p| {
+        // A tree from before a device rebound cannot certify current loads,
+        // even when it contains the same numeric handles.
+        let binding_changed = node.split_once("/inputs/").is_some_and(|(device, rest)| {
+            let input = rest.split('/').next().unwrap();
+            ["/NativePluginHosting", &format!("{device}/DeviceOnline"),
+             &format!("{device}/inputs/{input}/Active"), &format!("{device}/inputs/{input}/Stereo")]
+                .iter().any(|p| self.path_revision(p) > sent)
+        });
+        if binding_changed || before.keys().any(|p| {
             let (parent, name) = path::split(p);
             self.path_revision(p) > sent
                 && (METADATA_TRIGGERS.contains(&name)
                     || (name == "Status" && before.contains_key(&path::join(parent, "EffectName"))))
         }) {
             self.refresh_due.entry(node.to_owned()).or_insert_with(Instant::now);
-            return;
+            return false;
         }
         self.model.tree.insert_node(data, node);
         // A recursive reply can be the first report of a plug-in swap.
@@ -1206,19 +1240,35 @@ impl Store {
                 self.model.tree.set_property(p, prop.clone());
             }
         }
-        let mut changed: Vec<String> = self
-            .model
-            .tree
-            .properties()
-            .filter(|(p, v)| p.starts_with(&prefix) && before.get(*p) != Some(*v))
-            .map(|(p, _)| p.to_owned())
-            .collect();
+        let mut changed = Vec::new();
+        let mut instances = Vec::new();
+        for (p, value) in self.model.tree.properties().filter(|(p, _)| p.starts_with(&prefix)) {
+            if let Some(slot) = p.strip_suffix("/EffectInstance") {
+                instances.push((slot.to_owned(), before.get(p) != Some(value)));
+            } else if before.get(p) != Some(value) {
+                changed.push(p.to_owned());
+            }
+        }
         changed.extend(before.keys().filter(|p| !self.model.tree.has_property(p)).cloned());
         for p in changed {
             self.model.record(&p);
         }
+        // A GET is coherent. Publish handles last, just like live pushes.
+        // A changed identity may reuse a handle without changing its value.
+        for (slot, changed) in instances {
+            let p = path::join(&slot, "EffectInstance");
+            let revision = self.path_revision(&p);
+            let held = ["EffectInstance", "EffectName", "Status", "PluginLoadId"].iter()
+                .any(|name| self.model.holds.contains_key(&path::join(&slot, name)));
+            if changed || (!held
+                && ["EffectName", "Status"].iter().any(|name| self.path_revision(&path::join(&slot, name)) > revision))
+            {
+                self.model.record(&p);
+            }
+        }
         self.node_revision += 1;
         self.recompute_topology();
+        true
     }
 
     // MARK: Writing

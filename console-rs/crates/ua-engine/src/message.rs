@@ -105,13 +105,17 @@ impl Message {
         self.data.as_ref().map(Value::from_json)
     }
 
+    pub(crate) fn is_guarded_reply(&self) -> bool {
+        self.parameters.as_ref().is_some_and(|p| p.contains_key("if_plugin") || p.contains_key("if_chain"))
+    }
+
     /// Guarded plug-in SET replies echo the request, which can differ from a
     /// push. An ordinary engine's value echo retains its legacy semantics.
     pub fn is_value_push(&self) -> bool {
         self.error.is_none()
             && self.data.is_some()
             && self.path.ends_with("/value")
-            && !self.parameters.as_ref().is_some_and(|p| p.contains_key("if_plugin"))
+            && !self.is_guarded_reply()
     }
 }
 

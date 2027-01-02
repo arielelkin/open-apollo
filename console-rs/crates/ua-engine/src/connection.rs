@@ -307,16 +307,20 @@ impl Shared {
     }
 }
 
+enum PluginSet {
+    Parameter { load_id: String, value: f64 },
+    Insert { chain: String, title: String },
+}
+
 enum Request {
     Send {
         command: Command,
         generation: u64,
     },
-    PluginParameter {
+    PluginSet {
         generation: u64,
         property: String,
-        load_id: String,
-        value: f64,
+        edit: PluginSet,
         deadline: Instant,
         reply: mpsc::Sender<Result<Message>>,
     },
@@ -545,6 +549,23 @@ impl EngineHandle {
         load_id: &str,
         value: f64,
     ) -> Result<PendingReply> {
+        if !valid_plugin_load_id(load_id) || !input_parameter(property) || !(0.0..=1.0).contains(&value) {
+            return Err(Error::Other("invalid plug-in parameter edit".into()));
+        }
+        self.request_plugin_set(generation, property, PluginSet::Parameter { load_id: load_id.into(), value })
+    }
+
+    pub(crate) fn request_insert_change(
+        &self, generation: u64, property: &str, chain: &str, title: &str,
+    ) -> Result<PendingReply> {
+        let target = property.strip_suffix("/EffectName").and_then(crate::topology::InsertPaths::input_slot);
+        if !matches!(target, Some((0, _, _))) || !valid_plugin_load_id(chain) || title.contains(char::is_control) {
+            return Err(Error::Other("invalid plug-in assignment".into()));
+        }
+        self.request_plugin_set(generation, property, PluginSet::Insert { chain: chain.into(), title: title.into() })
+    }
+
+    fn request_plugin_set(&self, generation: u64, property: &str, edit: PluginSet) -> Result<PendingReply> {
         self.shared.require_writes()?;
         if self.shared.closed.load(Relaxed) {
             return Err(Error::Closed);
@@ -552,16 +573,12 @@ impl EngineHandle {
         if self.status() != ConnectionState::Ready || generation != self.generation() {
             return Err(Error::NotConnected);
         }
-        if !valid_plugin_load_id(load_id) || !input_parameter(property) || !(0.0..=1.0).contains(&value) {
-            return Err(Error::Other("invalid plug-in parameter edit".into()));
-        }
         let (reply, rx) = mpsc::channel();
         self.tx
-            .send(Request::PluginParameter {
+            .send(Request::PluginSet {
                 generation,
                 property: property.to_owned(),
-                load_id: load_id.to_owned(),
-                value,
+                edit,
                 deadline: Instant::now() + self.options.request_timeout,
                 reply,
             })
@@ -808,7 +825,7 @@ impl Task {
             Request::Close => false,
             Request::Get { reply, .. }
             | Request::ReadPost { reply, .. }
-            | Request::PluginParameter { reply, .. } => {
+            | Request::PluginSet { reply, .. } => {
                 let _ = reply.send(Err(Error::NotConnected));
                 true
             }
@@ -1004,11 +1021,10 @@ impl Task {
                     self.shared.counters.commands_out.fetch_add(1, Relaxed);
                 }
             }
-            Request::PluginParameter {
+            Request::PluginSet {
                 generation: requested_generation,
                 property,
-                load_id,
-                value,
+                edit,
                 deadline,
                 reply,
             } => {
@@ -1020,8 +1036,12 @@ impl Task {
                     let _ = reply.send(Err(Error::Timeout));
                 } else {
                     let id = self.next_func_id();
-                    let path = format!("{property}/value?if_plugin={load_id}&func_id={id}");
-                    let cmd = Command::set_raw(path, Value::Number(value).wire_text(false));
+                    let (guard, value) = match edit {
+                        PluginSet::Parameter { load_id, value } => (format!("if_plugin={load_id}"), Value::Number(value)),
+                        PluginSet::Insert { chain, title } => (format!("if_chain={chain}"), Value::String(title)),
+                    };
+                    let path = format!("{property}/value?{guard}&func_id={id}");
+                    let cmd = Command::set_raw(path, value.wire_text(false));
                     out.extend(NulFramer::encode(&cmd.text()));
                     self.shared.counters.commands_out.fetch_add(1, Relaxed);
                     pending.insert(id, Pending {
@@ -1107,7 +1127,7 @@ impl Task {
                 c.multi_items.fetch_add(inner.len() as u64, Relaxed);
             }
             for m in inner {
-                let guarded = m.parameters.as_ref().is_some_and(|p| p.contains_key("if_plugin"));
+                let guarded = m.is_guarded_reply();
                 let id = match m.func_id() {
                     Some(id) => Some(id),
                     None if !guarded && m.error.is_some() => pending_for_path(pending, &m.path),
@@ -1320,11 +1340,10 @@ mod tests {
         // Simulate requests admitted before the transport or gate changed.
         let queued = |generation, deadline| {
             let (reply, rx) = mpsc::channel();
-            handle.tx.send(Request::PluginParameter {
+            handle.tx.send(Request::PluginSet {
                 generation,
                 property: PARAM.into(),
-                load_id: LOAD.into(),
-                value: 0.5,
+                edit: PluginSet::Parameter { load_id: LOAD.into(), value: 0.5 },
                 deadline,
                 reply,
             }).unwrap();

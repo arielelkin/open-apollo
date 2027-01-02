@@ -182,6 +182,51 @@ fn a_replacement_slot_does_not_inherit_the_previous_parameter_drag() {
 }
 
 #[test]
+fn coherent_slot_readback_confirms_a_reused_numeric_instance() {
+    let slot = format!("{INPUT}/effects/0");
+    let (id, name, status) = (format!("{slot}/EffectInstance"), format!("{slot}/EffectName"), format!("{slot}/Status"));
+    let mut store = Store::new();
+    store.apply([(name.clone(), "A".into()), (status.clone(), "".into()), (id.clone(), 42.0.into())]);
+    store.apply([(status.clone(), "Loading".into())]);
+    let mut reply = store.tree().node_json(&slot);
+    reply["properties"]["EffectName"]["value"] = "B".into();
+    reply["properties"]["Status"]["value"] = "".into();
+    assert!(store.apply_subtree(&slot, store.revision(), &reply));
+    assert!(store.path_revision(&id) >= store.path_revision(&name));
+    assert!(store.path_revision(&id) >= store.path_revision(&status));
+    let revision = store.revision();
+    assert!(store.apply_subtree(&slot, revision, &reply));
+    assert_eq!(store.revision(), revision);
+}
+
+#[test]
+fn readback_cannot_pair_an_optimistic_title_with_the_previous_handle() {
+    let slot = format!("{INPUT}/effects/0");
+    let (id, name) = (format!("{slot}/EffectInstance"), format!("{slot}/EffectName"));
+    let mut store = Store::new();
+    store.apply([(name.clone(), "A".into()), (format!("{slot}/Status"), "".into()), (id.clone(), 42.0.into())]);
+    let reply = store.tree().node_json(&slot);
+    store.commit(&name, "B");
+    assert!(store.apply_subtree(&slot, store.revision(), &reply));
+    assert_eq!(store.value(&name).and_then(Value::as_str), Some("B"));
+    assert!(store.path_revision(&id) < store.path_revision(&name));
+    assert!(store.refresh_due.contains_key(&slot));
+}
+
+#[test]
+fn a_reconnected_device_needs_its_own_slot_readback() {
+    let mut store = Store::new();
+    let slot = format!("{INPUT}/effects/0");
+    let online = "/devices/0/DeviceOnline".to_string();
+    store.apply([(online.clone(), true.into()), (format!("{slot}/EffectInstance"), 42.0.into())]);
+    let reply = store.tree().node_json(&slot);
+    let sent = store.revision();
+    store.apply([(online.clone(), false.into()), (online, true.into())]);
+    assert!(!store.apply_subtree(&slot, sent, &reply));
+    assert!(store.refresh_due.contains_key(&slot));
+}
+
+#[test]
 fn completing_a_slot_load_invalidates_the_loading_reply() {
     let mut store = Store::new();
     let slot = format!("{INPUT}/effects/0");
