@@ -39,7 +39,7 @@ use rack::{Action, Align, Control, ControlId, Frame, HitKind, TextStyle, Ui};
 use crate::graph::{Axes, Lookup, Scene, SceneInput};
 use crate::library::{PluginSpecLibrary, TextValue};
 use crate::meters::MeterFeed;
-use crate::params::{ParamSource, clamp01, step_index, step_value};
+use crate::params::{ParamSource, RackGestures, clamp01, step_index, step_value};
 use crate::raster::{self, Region};
 use crate::readout;
 use crate::spec::{
@@ -250,6 +250,7 @@ pub struct PluginPanel {
     last_tick: Option<f64>,
     rng: u64,
     gesture: Option<Gesture>,
+    rack_gestures: RackGestures,
     /// Settings › CONTROLS MODE for knob drags (the host sets it from [`rack::ControlsMode::of`]),
     /// as rack's [`rack::Interaction::controls_mode`].
     pub controls_mode: rack::ControlsMode,
@@ -356,6 +357,7 @@ impl PluginPanel {
             last_tick: None,
             rng: 0x9E37_79B9_7F4A_7C15 ^ n,
             gesture: None,
+            rack_gestures: RackGestures::default(),
             controls_mode: rack::ControlsMode::Linear,
             popup: None,
             placement: Mutex::new(None),
@@ -438,6 +440,11 @@ impl PluginPanel {
             .or_else(|| self.local.get(&k).copied())
             .or_else(|| self.spec.parameter(k).and_then(|p| p.default_value))
             .unwrap_or(0.0)
+    }
+
+    // A drag may return to the readback before an earlier write finishes.
+    fn edit_value(&self, k: u16, params: &dyn ParamSource) -> f64 {
+        params.pending(k).unwrap_or_else(|| self.value(k, params))
     }
 
     /// Step labels (empty when continuous), in order: the spec's; the imported `stepsRef` list
@@ -814,7 +821,7 @@ impl PluginPanel {
                 if let (Some(key), Some(k)) = (sprite, el.param) {
                     let (f, n) = self.display_frame(i, params);
                     self.draw_sprite(ui, i, key, n, f, r, o, rotation, s);
-                    if interactive {
+                    if interactive && editable(params, k) {
                         let horizontal = el.drag.as_deref() == Some("horizontal");
                         self.rack_drag(ui, r, k, horizontal, s, params);
                         hits.push(PanelHit {
@@ -829,7 +836,7 @@ impl PluginPanel {
                 if let (Some(key), Some(k)) = (sprite, el.param) {
                     let (f, n) = self.display_frame(i, params);
                     self.draw_sprite(ui, i, key, n, f, r, o, rotation, s);
-                    if interactive {
+                    if interactive && editable(params, k) {
                         self.rack_switch(ui, el, ei, k, r, params);
                         hits.push(PanelHit { rect: r, circle: None, target: Target::Switch { el: i, param: k } });
                     }
@@ -859,10 +866,10 @@ impl PluginPanel {
                 }
             }
             ElementKind::Button => {
-                if let (Some(key), Some(_)) = (sprite, el.action.as_ref()) {
+                if let (Some(key), Some(action)) = (sprite, el.action.as_ref()) {
                     let (f, n) = self.display_frame(i, params);
                     self.draw_sprite(ui, i, key, n, f, r, o, rotation, s);
-                    if interactive {
+                    if interactive && action_enabled(&self.spec, action, params) {
                         ui.hit(r, self.id(Control::PluginElement(ei)), HitKind::Tap);
                         hits.push(PanelHit { rect: r, circle: None, target: Target::Button { el: i } });
                     }
@@ -871,6 +878,7 @@ impl PluginPanel {
             ElementKind::Zone => {
                 if interactive {
                     match (el.gesture.as_deref(), el.param) {
+                        (Some("drag" | "swipe"), Some(k)) if !editable(params, k) => {}
                         (Some("drag"), Some(k)) => {
                             self.rack_drag(ui, r, k, false, s, params);
                             hits.push(PanelHit { rect: r, circle: None, target: Target::DragZone { el: i, param: k } });
@@ -879,7 +887,7 @@ impl PluginPanel {
                             hits.push(PanelHit { rect: r, circle: None, target: Target::Swipe { el: i, param: k } })
                         }
                         _ => {
-                            if el.action.is_some() {
+                            if el.action.as_ref().is_some_and(|a| action_enabled(&self.spec, a, params)) {
                                 ui.hit(r, self.id(Control::PluginElement(ei)), HitKind::Tap);
                                 hits.push(PanelHit { rect: r, circle: None, target: Target::Zone { el: i } });
                             }
@@ -904,7 +912,7 @@ impl PluginPanel {
                     if el.text.is_some() {
                         draw_text(ui, &self.display(k, params), el.text.as_ref(), r, o, s);
                     }
-                    if interactive {
+                    if interactive && editable(params, k) {
                         ui.hit(r, self.id(Control::PluginElement(ei)), HitKind::Tap);
                         hits.push(PanelHit { rect: r, circle: None, target: Target::Menu { el: i } });
                     }
@@ -1136,7 +1144,8 @@ impl PluginPanel {
                     let style = TextStyle { family: "Helvetica".into(), size, bold: true, italic: false, color };
                     ui.text(label, style, Rect::new(cx - 30.0 * s, cy - size, 60.0 * s, size * 2.0), Align::Center);
                 }
-                if hs.draggable {
+                let mut axes = hs.x_value.iter().chain(&hs.y_value).filter_map(|v| v.param);
+                if hs.draggable && axes.any(|k| editable(params, k)) {
                     let rad = hs.hit_diameter() as f32 / 2.0 * s;
                     hits.push(PanelHit {
                         rect: Rect::new(cx - rad, cy - rad, 2.0 * rad, 2.0 * rad),
@@ -1214,6 +1223,7 @@ impl PluginPanel {
             let ir = Rect::new(r.x + item.x * s, r.y + item.y * s, item.w * s, item.h * s);
             let sprite = self.sprite_key(item.sprite.as_ref()).cloned();
             let frames = item.frames.unwrap_or(2).max(1);
+            let interactive = interactive && item.param.is_none_or(|k| editable(params, k));
             match item.kind {
                 ToolbarItemKind::Rect => {
                     if let Some(mut c) = parse_hex(item.color.as_deref()) {
@@ -1251,7 +1261,7 @@ impl PluginPanel {
                     let ink = if frame > 0 { accent } else { look.ink };
                     self.toolbar_art(ui, i, n, item, sprite.as_ref(), frames, frame, ir, ink, o, s);
                     if interactive {
-                        let next = (step + 1) % n_steps;
+                        let next = (step_index(self.edit_value(k, params), n_steps) + 1) % n_steps;
                         ui.hit(ir, self.id(Control::PluginStep(k, next as u16)), HitKind::Tap);
                         hits.push(PanelHit {
                             rect: ir,
@@ -1563,6 +1573,9 @@ impl PluginPanel {
                 Rect::new(rr.x + 20.0 * s, rr.y, rr.w - 24.0 * s, rr.h),
                 Align::Left,
             );
+            if !editable(params, k) {
+                continue;
+            }
             ui.hit(rr, self.id(Control::PluginStep(k, n as u16)), HitKind::Tap);
             hits.push(PanelHit { rect: rr, circle: None, target: Target::MenuRow { el: i, param: k, step: n } });
         }
@@ -1623,6 +1636,10 @@ impl PluginPanel {
                 Align::Right,
             );
             let control = Rect::new(row.x, row.y + 18.0 * s, row.w, 20.0 * s);
+            if !editable(params, k) {
+                ui.text("Read only", text(11.0, false, Rgba::WHITE.with_alpha(0.6)), control, Align::Center);
+                continue;
+            }
             let labels = self.step_labels(k, params);
             if labels.len() > 1 {
                 let current = step_index(self.value(k, params), labels.len());
@@ -1653,7 +1670,7 @@ impl PluginPanel {
                 ui.hit(
                     control,
                     self.id(Control::PluginParam(k)),
-                    HitKind::Drag { value: v as f64, span: track.w.max(1.0), reset },
+                    HitKind::Drag { value: self.edit_value(k, params), span: track.w.max(1.0), reset },
                 );
                 hits.push(PanelHit { rect: control, circle: None, target: Target::MoreSlider { param: k, track } });
             }
@@ -1667,7 +1684,7 @@ impl PluginPanel {
     fn rack_drag(&self, ui: &mut Ui, r: Rect, k: u16, horizontal: bool, scale: f32, params: &dyn ParamSource) {
         let span = DRAG_SPAN * scale * if horizontal { 0.25 } else { 1.0 };
         let reset = self.spec.parameter(k).and_then(|p| p.default_value);
-        ui.hit(r, self.id(Control::PluginParam(k)), HitKind::Drag { value: self.value(k, params), span, reset });
+        ui.hit(r, self.id(Control::PluginParam(k)), HitKind::Drag { value: self.edit_value(k, params), span, reset });
     }
 
     /// `rack` hits for a switch: one per segment when taps select segments, else the element.
@@ -1768,7 +1785,7 @@ impl PluginPanel {
             ActionKind::Resend => {
                 // Send the current values even though they did not change (the plug-in re-reads).
                 for &p in action.params.iter().flatten() {
-                    let v = self.value(p, params);
+                    let v = self.edit_value(p, params);
                     self.write(p, v, true, params, tx);
                 }
                 return;
@@ -1790,7 +1807,7 @@ impl PluginPanel {
             return;
         }
         let Some(param) = action.param else { return };
-        let current = self.value(param, params);
+        let current = self.edit_value(param, params);
         match action.kind {
             ActionKind::Set => {
                 if let Some(v) = action.value {
@@ -1840,7 +1857,7 @@ impl PluginPanel {
                 let rows = action.table.as_deref().unwrap_or(&[]);
                 let picked = match &action.keys {
                     Some(keys) => {
-                        let key: Vec<f64> = keys.iter().map(|&k| self.value(k, params)).collect();
+                        let key: Vec<f64> = keys.iter().map(|&k| self.edit_value(k, params)).collect();
                         nearest_by(rows.iter().filter(|r| r.key.is_some()), |r| {
                             spec::key_distance(r.key.as_deref().unwrap_or(&[]), &key)
                         })
@@ -1860,10 +1877,13 @@ impl PluginPanel {
     /// `snapshot`: `store` current → slot, `recall` slot → params, `switch` (store under
     /// slots[state], recall slots[value], set the state; an empty slot keeps the current values).
     fn snapshot(&mut self, action: &spec::Action, params: &mut dyn ParamSource, tx: &mut Tx) {
+        // A/B is both a save and a recall. If the editor has just lost
+        // write access, preserve the displayed bank and both snapshots.
+        if !action_enabled(&self.spec, action, params) { return; }
         let list: Vec<u16> =
             action.params.clone().unwrap_or_else(|| self.spec.parameters.iter().map(|p| p.index).collect());
         let store = |panel: &mut Self, slot: &str, params: &dyn ParamSource| {
-            let set = list.iter().map(|&p| (p, panel.value(p, params))).collect();
+            let set = list.iter().map(|&p| (p, panel.edit_value(p, params))).collect();
             panel.snapshots.insert(slot.to_string(), set);
         };
         let recall = |panel: &mut Self, slot: &str, params: &mut dyn ParamSource, tx: &mut Tx| {
@@ -1921,7 +1941,7 @@ impl PluginPanel {
     /// publishes the parameter (inside the open undo step), else local.
     fn write(&mut self, k: u16, v: f64, force: bool, params: &mut dyn ParamSource, tx: &mut Tx) {
         let v = clamp01(v);
-        if !force && self.value(k, params) == v {
+        if !editable(params, k) || (!force && self.edit_value(k, params) == v) {
             return;
         }
         if self.is_bound(k, params) {
@@ -1946,22 +1966,15 @@ impl PluginPanel {
     pub fn step(&mut self, k: u16, delta: i32, params: &mut dyn ParamSource) {
         let n = self.steps(k, params);
         let unit = if n > 1 { 1.0 / (n - 1) as f64 } else { 0.01 };
-        let v = self.value(k, params) + delta as f64 * unit;
+        let v = self.edit_value(k, params) + delta as f64 * unit;
         self.commit(k, v, params);
     }
 
     /// A value inside an open gesture (drags): quantised for stepped parameters.
     fn drag_write(&mut self, k: u16, v: f64, params: &mut dyn ParamSource) {
         let n = self.steps(k, params);
-        let v = if n > 1 { step_value(step_index(v, n), n) } else { clamp01(v) };
-        if v == self.value(k, params) {
-            return;
-        }
-        if self.is_bound(k, params) {
-            params.set(k, v);
-        } else {
-            self.local.insert(k, v);
-        }
+        let v = if n > 1 { step_value(step_index(v, n), n) } else { v };
+        self.drag_write_raw(k, v, params);
     }
 
     /// Sets every local (unbound) value, e.g. the all-zero state LUNA references show.
@@ -2044,7 +2057,7 @@ impl PluginPanel {
             return false;
         }
         match (action, &id.control) {
-            (Action::GestureBegin(_), Control::PluginParam(k)) => {
+            (Action::GestureBegin(_), Control::PluginParam(k)) if editable(params, *k) => {
                 let touch = self
                     .spec
                     .elements
@@ -2052,9 +2065,13 @@ impl PluginPanel {
                     .find(|e| e.param == Some(*k) && e.touch_state.is_some())
                     .and_then(|e| e.touch_state.clone());
                 self.touch(touch.as_ref());
-                params.begin_gesture();
+                if self.is_bound(*k, params) {
+                    self.rack_gestures.begin(*k, params);
+                } else {
+                    self.rack_gestures.begin_local(*k);
+                }
             }
-            (Action::GestureEnd(_), Control::PluginParam(_)) => params.end_gesture(),
+            (Action::GestureEnd(_), Control::PluginParam(k)) => return self.rack_gestures.end(*k, params),
             (Action::Set(_, v) | Action::Reset(_, v), Control::PluginParam(k)) => self.drag_write(*k, *v, params),
             (Action::Tap(_) | Action::Toggle(_), Control::PluginElement(i)) => self.tap(*i as usize, params),
             (Action::Tap(_) | Action::Toggle(_), Control::PluginStep(k, step)) => {
@@ -2131,16 +2148,20 @@ impl PluginPanel {
             turn: None,
         };
         match &hit.target {
+            Target::Knob { param, .. } | Target::DragZone { param, .. } | Target::MoreSlider { param, .. }
+                if !editable(params, *param) => return true,
             Target::Knob { el, param, .. } | Target::DragZone { el, param } => {
                 let el = self.spec.elements[*el].clone();
                 self.touch(el.touch_state.as_ref());
-                params.begin_gesture();
-                g.began = true;
+                if self.is_bound(*param, params) {
+                    params.begin_gesture();
+                    g.began = true;
+                }
                 if double && el.kind == ElementKind::Knob {
                     let d = self.spec.parameter(*param).and_then(|p| p.default_value).unwrap_or(0.0);
                     self.drag_write(*param, d, params);
                 }
-                g.start_value = self.value(*param, params);
+                g.start_value = self.edit_value(*param, params);
                 // A rotary knob follows CONTROLS MODE; Circular jumps to the pointer on the press.
                 if matches!(hit.target, Target::Knob { horizontal: false, .. }) && !double {
                     g.turn = rack::KnobTurn::begin(self.controls_mode, hit.rect.center(), x, y, g.start_value);
@@ -2160,13 +2181,18 @@ impl PluginPanel {
             }
             Target::Handle(h) => {
                 self.touch(h.touch.as_ref());
-                params.begin_gesture();
-                g.began = true;
+                let mut axes = h.x_value.iter().chain(&h.y_value).filter_map(|v| v.param);
+                if axes.any(|k| params.writable(k) && self.is_bound(k, params)) {
+                    params.begin_gesture();
+                    g.began = true;
+                }
                 self.drag_handle(h, x, y, params);
             }
             Target::MoreSlider { param, track } => {
-                params.begin_gesture();
-                g.began = true;
+                if self.is_bound(*param, params) {
+                    params.begin_gesture();
+                    g.began = true;
+                }
                 let v = if track.w > 0.0 { ((x - track.x) / track.w) as f64 } else { 0.0 };
                 self.drag_write(*param, v, params);
             }
@@ -2380,7 +2406,7 @@ impl PluginPanel {
     /// A gesture write without quantisation (handles write through their laws).
     fn drag_write_raw(&mut self, k: u16, v: f64, params: &mut dyn ParamSource) {
         let v = clamp01(v);
-        if v == self.value(k, params) {
+        if !editable(params, k) || v == self.edit_value(k, params) {
             return;
         }
         if self.is_bound(k, params) {
@@ -2552,6 +2578,26 @@ impl Tx {
         if self.began {
             params.end_gesture();
         }
+    }
+}
+
+/// Only missing ordinals may use the local fallback. Published read-only controls stay inert
+/// even when their value is temporarily unavailable.
+fn editable(params: &dyn ParamSource, k: u16) -> bool {
+    params.writable(k) || (params.local_unbound() && params.name(k).is_none() && params.normalized(k).is_none())
+}
+
+/// UI-only actions remain available. A compound action may still have writable targets.
+fn action_enabled(spec: &PluginSpec, action: &spec::Action, params: &dyn ParamSource) -> bool {
+    match action.kind {
+        ActionKind::Multi => action.actions.iter().flatten().any(|a| action_enabled(spec, a, params)),
+        ActionKind::Copy => action.to.iter().flatten().any(|&k| editable(params, k)),
+        ActionKind::Resend => action.params.iter().flatten().any(|&k| editable(params, k)),
+        ActionKind::Snapshot if action.op.as_deref() == Some("switch") => match &action.params {
+            Some(keys) => keys.iter().any(|&k| editable(params, k)),
+            None => spec.parameters.iter().any(|p| editable(params, p.index)),
+        },
+        _ => action.param.is_none_or(|k| editable(params, k)),
     }
 }
 

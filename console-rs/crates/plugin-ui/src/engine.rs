@@ -4,6 +4,7 @@
 //! window is open); writes go through the store's writer, so they obey its write gate (read-only
 //! by default: values move locally and nothing is sent). See the README for the path mapping.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,34 @@ pub struct EngineSlot {
     reread: (Instant, u32),
     /// A plug-in load into the slot is in flight ([`Store::insert_loading`]).
     loading: bool,
+    /// Once bound, a slot cannot silently become an unguarded editor for its
+    /// replacement, even when the new title and its numeric handle are equal.
+    binding: Binding,
+    /// Only the standard engine uses global undo brackets.
+    gestures: Cell<u32>,
+}
+
+#[derive(Debug)]
+enum Binding {
+    Standard,
+    Waiting { tree: u64 },
+    Native { tree: u64, load: String },
+}
+
+impl Binding {
+    fn observed(store: &Store, slot: &InsertPaths) -> Self {
+        let path = slot.load_id();
+        if store.property(&path).is_none() {
+            return Self::Standard;
+        }
+        // Even a bypassed plug-in has an identity. Edit permission is
+        // checked separately against the powered, coherent live slot.
+        let tree = store.tree_revision();
+        match store.value(&path).and_then(|v| v.as_str()).filter(|id| !id.is_empty()) {
+            Some(id) => Self::Native { tree, load: id.to_owned() },
+            None => Self::Waiting { tree },
+        }
+    }
 }
 
 /// An empty slot is re-read this often (`get <slot>?recursive=1`) and at most [`REREADS`] times:
@@ -38,7 +67,7 @@ impl EngineSlot {
     /// parameters. Balance with [`close`](Self::close).
     pub fn open(store: &mut Store, slot: InsertPaths) -> Self {
         store.refresh(&slot.base);
-        let mut s = Self::new(slot, Vec::new());
+        let mut s = Self::new(store, slot, Vec::new());
         s.sync(store);
         s
     }
@@ -47,11 +76,25 @@ impl EngineSlot {
     /// headless render). Nothing to close.
     pub fn peek(store: &Store, slot: InsertPaths) -> Self {
         let params = PluginParameter::list(store.tree(), &slot);
-        Self::new(slot, params)
+        Self::new(store, slot, params)
     }
 
-    fn new(slot: InsertPaths, params: Vec<PluginParameter>) -> Self {
-        Self { slot, params, retained: Vec::new(), seen: None, reread: (Instant::now(), 0), loading: false }
+    fn new(store: &Store, slot: InsertPaths, params: Vec<PluginParameter>) -> Self {
+        let binding = Binding::observed(store, &slot);
+        Self { slot, params, binding, gestures: Cell::new(0), retained: Vec::new(), seen: None,
+               reread: (Instant::now(), 0), loading: false }
+    }
+
+    /// A top-level window may follow a replacement, but must retire this
+    /// parameter adapter and its gesture before binding to the new load.
+    pub fn matches_load(&self, store: &Store) -> bool {
+        let path = self.slot.load_id();
+        match &self.binding {
+            Binding::Standard => store.property(&path).is_none(),
+            Binding::Waiting { tree } => *tree == store.tree_revision() && store.property(&path).is_some(),
+            Binding::Native { tree, load } => *tree == store.tree_revision()
+                && store.value(&path).and_then(|v| v.as_str()) == Some(load.as_str()),
+        }
     }
 
     /// Re-lists the parameters when the tree changed (refresh landed, plug-in swapped) and keeps
@@ -61,6 +104,10 @@ impl EngineSlot {
         // A load that commits publishes its parameters in the daemon's tree, and its name push
         // repeats the console's own optimistic one: re-read the slot once it is live.
         let loading = store.insert_loading(&self.slot);
+        // A window can open while its first load is still being prepared.
+        if matches!(self.binding, Binding::Waiting { .. }) && self.matches_load(store) {
+            self.binding = Binding::observed(store, &self.slot);
+        }
         if self.loading && !loading {
             store.refresh(&self.slot.base);
             self.reread = (Instant::now(), 0);
@@ -110,6 +157,9 @@ impl EngineSlot {
 
     /// Releases the subscriptions taken by [`open`](Self::open)/[`sync`](Self::sync).
     pub fn close(&mut self, store: &mut Store) {
+        for _ in 0..self.gestures.replace(0) {
+            store.end_gesture();
+        }
         store.release_subscriptions(&self.retained);
         self.retained.clear();
     }
@@ -132,7 +182,9 @@ impl EngineSlot {
 
     /// Slot bypass: `<slot>/Power` (one undo step, gated like every write).
     pub fn set_power(&self, store: &mut Store, on: bool) {
-        store.commit(&self.slot.power(), on);
+        if !matches!(self.binding, Binding::Waiting { .. }) && self.matches_load(store) {
+            store.commit(&self.slot.power(), on);
+        }
     }
 
     /// Read-only view (drawing).
@@ -147,6 +199,25 @@ impl EngineSlot {
 
     fn param(&self, k: u16) -> Option<&PluginParameter> {
         self.params.iter().find(|p| p.index() == k as usize)
+    }
+
+    /// Is this the same loaded input insert, with a writable control?
+    pub fn can_edit(&self, store: &Store) -> bool {
+        let Binding::Native { tree, load } = &self.binding else { return false };
+        *tree == store.tree_revision() && store.can_edit_plugin(&self.slot, load)
+            && self.params.iter().any(|p| u16::try_from(p.index()).is_ok_and(|k| store.plugin_parameter_writable(&self.slot, k)))
+    }
+
+    fn writable(&self, store: &Store, k: u16) -> bool {
+        let Some(p) = self.param(k) else { return false };
+        match &self.binding {
+            Binding::Standard => store.property(&self.slot.load_id()).is_none()
+                && store.meta(&p.paths.normalized()).is_some_and(|meta| !meta.readonly && meta.enabled != Some(false)),
+            Binding::Waiting { .. } => false,
+            Binding::Native { tree, load } => *tree == store.tree_revision()
+                && store.can_edit_plugin(&self.slot, load)
+                && store.plugin_parameter_writable(&self.slot, k),
+        }
     }
 
     fn read_value(&self, store: &Store, k: u16) -> Option<f64> {
@@ -170,7 +241,17 @@ macro_rules! read_impl {
             self.slot.params.len()
         }
         fn indices(&self) -> Vec<u16> {
-            self.slot.params.iter().map(|p| p.index() as u16).collect()
+            self.slot.params.iter().filter_map(|p| u16::try_from(p.index()).ok()).collect()
+        }
+        fn writable(&self, k: u16) -> bool {
+            self.slot.writable(self.store, k)
+        }
+        fn pending(&self, k: u16) -> Option<f64> {
+            let Binding::Native { load, .. } = &self.slot.binding else { return None };
+            self.store.pending_plugin_value(&self.slot.slot, load, k)
+        }
+        fn local_unbound(&self) -> bool {
+            matches!(self.slot.binding, Binding::Standard) && self.slot.matches_load(self.store)
         }
         fn name(&self, k: u16) -> Option<String> {
             self.slot.param(k).map(|p| p.name.clone())
@@ -209,17 +290,27 @@ pub struct StoreParamsMut<'a> {
 impl ParamSource for StoreParamsMut<'_> {
     read_impl!();
     fn begin_gesture(&mut self) {
-        self.store.begin_gesture();
+        // Native host transactions do not participate in UA's global undo bracket.
+        if self.local_unbound() {
+            self.slot.gestures.set(self.slot.gestures.get() + 1);
+            self.store.begin_gesture();
+        }
     }
     fn set(&mut self, k: u16, v: f64) {
-        let Some(param) = self.slot.param(k) else { return };
-        let path = param.paths.normalized();
-        if self.store.meta(&path).is_some_and(|meta| !meta.readonly && meta.enabled != Some(false)) {
-            self.store.set(&path, clamp01(v));
+        if !v.is_finite() || !self.writable(k) { return; }
+        match &self.slot.binding {
+            Binding::Native { load, .. } => {
+                self.store.edit_plugin(&self.slot.slot, load, k, clamp01(v));
+            }
+            Binding::Standard => self.store.set(&self.slot.slot.parameter(k as usize).normalized(), clamp01(v)),
+            Binding::Waiting { .. } => {}
         }
     }
     fn end_gesture(&mut self) {
-        self.store.end_gesture();
+        if let Some(depth) = self.slot.gestures.get().checked_sub(1) {
+            self.slot.gestures.set(depth);
+            self.store.end_gesture();
+        }
     }
 }
 

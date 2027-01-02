@@ -7,7 +7,7 @@ use houston::{Appearance, ImageCache, Rect, Resources};
 use plugin_ui::meters::MeterFeed;
 use plugin_ui::spec::{ElementKind, MeterSource, Row};
 use plugin_ui::{
-    GenericPanel, MockEvent, MockParams, ParamSource, PluginPanel, PluginSpec, PluginSpecLibrary, SlotPath,
+    GenericPanel, MockEvent, MockParams, ParamSnapshot, ParamSource, PluginPanel, PluginSpec, PluginSpecLibrary, SlotPath,
 };
 use rack::{Action, Assets, Control, ControlId, HitKind, Interaction, Ui};
 
@@ -181,6 +181,77 @@ fn actions_round_trip_through_mock() {
 }
 
 #[test]
+fn returning_to_readback_supersedes_an_unconfirmed_drag() {
+    // No requests drain during this gesture. The engine keeps publishing 0.5.
+    struct Queued(Vec<f64>);
+    impl ParamSource for Queued {
+        fn count(&self) -> usize { 1 }
+        fn name(&self, k: u16) -> Option<String> { (k == 0).then(|| "Input".into()) }
+        fn normalized(&self, k: u16) -> Option<f64> { (k == 0).then_some(0.5) }
+        fn pending(&self, k: u16) -> Option<f64> { self.0.last().copied().filter(|_| k == 0) }
+        fn display(&self, _: u16) -> Option<String> { None }
+        fn steps(&self, _: u16) -> Vec<String> { vec![] }
+        fn begin_gesture(&mut self) {}
+        fn set(&mut self, k: u16, v: f64) {
+            assert_eq!(k, 0);
+            self.0.push(v);
+        }
+        fn end_gesture(&mut self) {}
+    }
+
+    let mut panel = panel();
+    let mut params = Queued(vec![]);
+    let knob = id(Control::PluginParam(0));
+    assert!(panel.apply(&Action::GestureBegin(knob.clone()), &mut params));
+    assert!(panel.apply(&Action::Set(knob.clone(), 0.8), &mut params));
+    let snapshot = ParamSnapshot::capture(&params);
+    assert_eq!(panel.value(0, &snapshot), 0.5);
+    let assets = assets();
+    let mut ui = Ui::new(&assets);
+    panel.build(&mut ui, Rect::new(0.0, 0.0, 400.0, 200.0), &snapshot);
+    let hit = ui.hits.iter().find(|h| h.id == knob).unwrap();
+    assert!(matches!(hit.kind, HitKind::Drag { value: 0.8, .. }));
+    let save = serde_json::from_str(r#"{"type":"snapshot","op":"store","slot":"A","params":[0]}"#).unwrap();
+    panel.perform(&save, &mut params);
+    assert_eq!(panel.snapshot_slot("A").and_then(|set| set.get(&0)), Some(&0.8));
+    assert!(panel.apply(&Action::Set(knob.clone(), 0.5), &mut params));
+    assert!(panel.apply(&Action::GestureEnd(knob), &mut params));
+    assert_eq!(params.0, [0.8, 0.5]);
+
+    panel.step(0, 1, &mut params);
+    panel.step(0, 1, &mut params);
+    panel.commit(0, 0.5, &mut params);
+    panel.commit(0, 0.5, &mut params);
+    assert_eq!(params.0, [0.8, 0.5, 0.51, 0.52, 0.5]);
+}
+
+#[test]
+fn local_fallback_distinguishes_absent_and_monitored_controls() {
+    let mut panel = panel();
+    let mut source = MockParams::from_spec(&panel.spec);
+    source.params.truncate(4);
+    let mut params = ParamSnapshot::capture(&source);
+    let monitored = params.params.get_mut(&0).unwrap();
+    monitored.read_only = true;
+    monitored.value = None;
+    let assets = assets();
+    let mut ui = Ui::new(&assets);
+    panel.build(&mut ui, Rect::new(0.0, 0.0, 400.0, 200.0), &params);
+    assert!(ui.hits.iter().any(|h| h.id == id(Control::PluginParam(4))));
+    assert!(!ui.hits.iter().any(|h| h.id == id(Control::PluginParam(0))));
+    panel.commit(4, 0.3, &mut params);
+    panel.commit(0, 0.3, &mut params);
+    assert_eq!(params.normalized(4), None);
+    assert_eq!(panel.value(4, &params), 0.3);
+    assert_eq!(panel.value(0, &params), 0.5);
+
+    params.local_unbound = false;
+    let mut ui = Ui::new(&assets);
+    panel.build(&mut ui, Rect::new(0.0, 0.0, 400.0, 200.0), &params);
+    assert!(!ui.hits.iter().any(|h| h.id == id(Control::PluginParam(4))));
+}
+
+#[test]
 fn stepped_knob_quantizes_and_unbound_params_stay_local() {
     let mut panel = panel();
     // A source publishing only parameters 0…2: 3 and 4 live in the panel.
@@ -188,9 +259,13 @@ fn stepped_knob_quantizes_and_unbound_params_stay_local() {
     params.params.truncate(3);
     assert!(panel.apply(&Action::Set(id(Control::PluginParam(1)), 0.4), &mut params));
     assert!((params.value(1).unwrap() - 1.0 / 3.0).abs() < 1e-9, "4 steps: 0.4 → step 1");
-    assert!(panel.apply(&Action::Set(id(Control::PluginParam(4)), 0.3), &mut params));
+    params.events.clear();
+    let mix = id(Control::PluginParam(4));
+    assert!(panel.apply(&Action::GestureBegin(mix.clone()), &mut params));
+    assert!(panel.apply(&Action::Set(mix.clone(), 0.3), &mut params));
+    assert!(panel.apply(&Action::GestureEnd(mix), &mut params));
     assert_eq!(panel.value(4, &params), 0.3);
-    assert!(params.events.iter().all(|e| !matches!(e, MockEvent::Set(4, _))));
+    assert!(params.events.is_empty(), "local changes should not open an engine undo step");
 }
 
 #[test]
@@ -234,6 +309,44 @@ fn generic_panel_rows_and_steps() {
     // Restricting rows.
     generic.only = Some([0u16, 4].into_iter().collect());
     assert_eq!(generic.rows(&params), vec![0, 4]);
+}
+
+#[test]
+fn monitored_parameters_keep_readouts_without_edit_targets() {
+    let assets = assets();
+    let mut panel = panel();
+    let mut source = ParamSnapshot::capture(&MockParams::from_spec(&panel.spec));
+    for k in [0, 1, 3] {
+        source.params.get_mut(&k).unwrap().read_only = true;
+    }
+    let mut params = ParamSnapshot::capture(&source);
+    let mut generic = GenericPanel::new(SLOT);
+    let mut ui = Ui::new(&assets);
+    generic.build(&mut ui, Rect::new(0.0, 0.0, 600.0, 200.0), &params);
+    assert_eq!(generic.rows(&params), vec![0, 1, 2, 3, 4]);
+    assert!(ui.hits.iter().all(|h| matches!(h.id.control, Control::PluginStep(2, _) | Control::PluginParam(4))));
+    assert_eq!(ui.hits.len(), 3);
+    for expected in ["Input", "50%", "Ratio", "4", "Read only"] {
+        assert!(ui.list.items.iter().any(|d| matches!(d, rack::Draw::Text { text, .. } if text == expected)));
+    }
+    assert!(!generic.apply(&Action::Reset(id(Control::PluginParam(0)), 1.0), &mut params));
+    assert!(!generic.apply(&Action::Tap(id(Control::PluginStep(1, 3))), &mut params));
+    let drag = id(Control::PluginParam(4));
+    assert!(generic.apply(&Action::GestureBegin(drag.clone()), &mut params));
+    params.params.get_mut(&4).unwrap().read_only = true;
+    assert!(!generic.apply(&Action::Set(drag.clone(), 0.0), &mut params));
+    assert!(generic.apply(&Action::GestureEnd(drag), &mut params));
+    params.params.get_mut(&4).unwrap().read_only = false;
+    assert_eq!(params, source);
+
+    let mut ui = Ui::new(&assets);
+    panel.build(&mut ui, Rect::new(0.0, 0.0, 400.0, 200.0), &params);
+    assert_eq!(ui.hits.len(), 3); // power, mix, and the compound reset that can still set mix
+    assert!(ui.hits.iter().all(|h| matches!(h.id.control, Control::PluginElement(2 | 8) | Control::PluginParam(4))));
+    panel.pointer_down(40.0, 40.0, false, &mut params);
+    assert!(!panel.is_tracking());
+    panel.tap(8, &mut params);
+    assert_eq!(params.normalized(4), Some(0.25));
 }
 
 #[test]

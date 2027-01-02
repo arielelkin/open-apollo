@@ -519,6 +519,42 @@ fn actions_follow_swift_perform() {
 }
 
 #[test]
+fn disabled_ab_switch_preserves_both_banks_and_the_displayed_state() {
+    let mut p = panel();
+    let mut params = plugin_ui::ParamSnapshot::capture(&MockParams::from_spec(&p.spec));
+    params.local_unbound = false;
+    let b = action(r#"{"type":"snapshot","op":"switch","state":"snap","value":1,"slots":["A","B"]}"#);
+    let a = action(r#"{"type":"snapshot","op":"switch","state":"snap","value":0,"slots":["A","B"],"params":[0]}"#);
+    p.perform(&b, &mut params);
+    params.set(0, 0.8);
+    p.perform(&a, &mut params);
+    assert_eq!(params.normalized(0), Some(0.5));
+    for row in params.params.values_mut() { row.read_only = true; }
+    // A writable parameter outside the spec cannot unlock a bank. Nor
+    // should local fallback override explicit read-only metadata.
+    let mut extra = params.params[&0].clone();
+    extra.read_only = false;
+    params.params.insert(7, extra);
+    for local in [true, false] {
+        params.local_unbound = local;
+        p.perform(&b, &mut params);
+        assert_eq!(p.ui_state["snap"], 0.0);
+    }
+    params.params.remove(&7);
+    p.perform(&b, &mut params);
+    assert_eq!(p.ui_state["snap"], 0.0);
+    p.perform(&a, &mut params);
+    assert_eq!(p.snapshot_slot("B").unwrap()[&0], 0.8);
+    params.params.get_mut(&0).unwrap().read_only = false;
+    p.perform(&b, &mut params);
+    assert_eq!(params.normalized(0), Some(0.8));
+    params.params.get_mut(&0).unwrap().read_only = true;
+    p.perform(&a, &mut params);
+    assert_eq!(p.ui_state["snap"], 1.0);
+    assert_eq!(p.snapshot_slot("A").unwrap()[&0], 0.5);
+}
+
+#[test]
 fn snapshots_switch_store_and_recall() {
     let mut p = panel();
     let mut params = MockParams::from_spec(&p.spec);

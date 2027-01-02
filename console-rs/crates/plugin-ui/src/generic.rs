@@ -9,7 +9,7 @@ use houston::{Rect, Rgba};
 use rack::{Action, Align, Control, ControlId, HitKind, Ui};
 
 use crate::panel::{DRAG_SPAN, action_id};
-use crate::params::{ParamSource, clamp01, step_index, step_value};
+use crate::params::{ParamSource, RackGestures, clamp01, step_index, step_value};
 
 pub const ROW_H: f32 = 28.0;
 pub const WIDTH: f32 = 600.0;
@@ -24,6 +24,7 @@ const ACCENT: Rgba = Rgba::rgb8(255, 197, 74);
 
 pub struct GenericPanel {
     target: Arc<str>,
+    rack_gestures: RackGestures,
     /// Restrict to these ordinals (e.g. the parameters a spec panel cannot reach).
     pub only: Option<BTreeSet<u16>>,
     /// Scroll offset in points (rows above it are not built).
@@ -42,7 +43,7 @@ pub struct RowLayout {
 
 impl GenericPanel {
     pub fn new(target: impl Into<Arc<str>>) -> Self {
-        Self { target: target.into(), only: None, scroll: 0.0 }
+        Self { target: target.into(), rack_gestures: RackGestures::default(), only: None, scroll: 0.0 }
     }
 
     pub fn target(&self) -> &Arc<str> {
@@ -86,27 +87,37 @@ impl GenericPanel {
                 continue;
             }
             let at = |r: Rect| r.offset(origin.x, dy);
-            let v = params.normalized(k).unwrap_or(0.0);
+            let value = params.normalized(k);
+            let v = value.unwrap_or(0.0);
             ui.text(&k.to_string(), small.clone(), at(l.index), Align::Right);
             ui.text(&params.name(k).unwrap_or_else(|| format!("Parameter {k}")), label.clone(), at(l.name), Align::Left);
             let steps = params.steps(k);
             let c = at(l.control);
-            if steps.len() > 1 {
-                self.step_selector(ui, k, &steps, step_index(v, steps.len()), c);
+            let writable = params.writable(k);
+            if !writable {
+                ui.text("Read only", small.clone(), c, Align::Center);
+            } else if steps.len() > 1 {
+                let target = step_index(params.pending(k).unwrap_or(v), steps.len());
+                self.step_selector(ui, k, &steps, step_index(v, steps.len()), target, c);
             } else {
                 let track = Rect::new(c.x, c.y + (c.h - 6.0) / 2.0, c.w, 6.0);
                 ui.fill(track, Rgba::WHITE.with_alpha(0.12));
                 ui.fill(Rect::new(track.x, track.y, (c.w * clamp01(v) as f32).max(6.0), 6.0), ACCENT.with_alpha(0.85));
-                ui.hit(c, self.id(Control::PluginParam(k)), HitKind::Drag { value: v, span: DRAG_SPAN, reset: None });
+                let target = params.pending(k).unwrap_or(v);
+                ui.hit(c, self.id(Control::PluginParam(k)), HitKind::Drag { value: target, span: DRAG_SPAN, reset: None });
             }
-            let text = params.display(k).unwrap_or_else(|| format!("{v:.3}"));
+            let text = params.display(k).unwrap_or_else(|| match value {
+                None if !writable => "—".into(),
+                Some(v) if !writable && steps.len() > 1 => steps[step_index(v, steps.len())].clone(),
+                _ => format!("{v:.3}"),
+            });
             ui.text(&text, value_style.clone(), at(l.value), Align::Right);
             ui.fill(Rect::new(origin.x + PAD, at(l.row).max_y() - 0.5, origin.w - 2.0 * PAD, 0.5), Rgba::WHITE.with_alpha(0.08));
         }
         ui.clip(None);
     }
 
-    fn step_selector(&self, ui: &mut Ui, k: u16, labels: &[String], selected: usize, c: Rect) {
+    fn step_selector(&self, ui: &mut Ui, k: u16, labels: &[String], selected: usize, target: usize, c: Rect) {
         let n = labels.len();
         if n <= MAX_SEGMENTS {
             let w = (c.w - 2.0 * (n - 1) as f32) / n as f32;
@@ -127,13 +138,13 @@ impl GenericPanel {
             ui.text("‹", arrow.clone(), left, Align::Center);
             ui.text("›", arrow, right, Align::Center);
             ui.text(&labels[selected.min(n - 1)], Ui::plain_style("Helvetica", 11.0, false, TEXT), mid, Align::Center);
-            if selected > 0 {
-                ui.hit(left, self.id(Control::PluginStep(k, (selected - 1) as u16)), HitKind::Tap);
+            if target > 0 {
+                ui.hit(left, self.id(Control::PluginStep(k, (target - 1) as u16)), HitKind::Tap);
             }
-            if selected + 1 < n {
-                ui.hit(right, self.id(Control::PluginStep(k, (selected + 1) as u16)), HitKind::Tap);
+            if target + 1 < n {
+                ui.hit(right, self.id(Control::PluginStep(k, (target + 1) as u16)), HitKind::Tap);
             }
-            ui.hit(mid, self.id(Control::PluginStep(k, ((selected + 1) % n) as u16)), HitKind::Tap);
+            ui.hit(mid, self.id(Control::PluginStep(k, ((target + 1) % n) as u16)), HitKind::Tap);
         }
     }
 
@@ -148,10 +159,14 @@ impl GenericPanel {
             return false;
         }
         match (action, &id.control) {
-            (Action::GestureBegin(_), Control::PluginParam(_)) => params.begin_gesture(),
-            (Action::GestureEnd(_), Control::PluginParam(_)) => params.end_gesture(),
-            (Action::Set(_, v) | Action::Reset(_, v), Control::PluginParam(k)) => params.set(*k, clamp01(*v)),
-            (Action::Tap(_) | Action::Toggle(_), Control::PluginStep(k, s)) => {
+            (Action::GestureBegin(_), Control::PluginParam(k)) if params.writable(*k) => {
+                self.rack_gestures.begin(*k, params);
+            }
+            (Action::GestureEnd(_), Control::PluginParam(k)) => return self.rack_gestures.end(*k, params),
+            (Action::Set(_, v) | Action::Reset(_, v), Control::PluginParam(k)) if params.writable(*k) => {
+                params.set(*k, clamp01(*v));
+            }
+            (Action::Tap(_) | Action::Toggle(_), Control::PluginStep(k, s)) if params.writable(*k) => {
                 let n = params.steps(*k).len();
                 params.commit(*k, step_value(*s as usize, n));
             }

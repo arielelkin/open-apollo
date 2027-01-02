@@ -30,11 +30,27 @@ pub trait ParamSource {
     /// falls back to its own local value and the spec's default).
     fn normalized(&self, k: u16) -> Option<f64>;
 
+    /// Most recent normalized target still awaiting confirmation. Use for relative edits
+    /// and duplicate suppression only. Drawing and readouts use `normalized`.
+    fn pending(&self, _k: u16) -> Option<f64> {
+        None
+    }
+
+    /// May the spec panel keep local controls for ordinals absent from this source?
+    fn local_unbound(&self) -> bool {
+        false
+    }
+
     /// The plug-in's display text for the current value (`StringValue`: "2.80", "Off").
     fn display(&self, k: u16) -> Option<String>;
 
     /// `StepValue` labels in order; empty for continuous parameters.
     fn steps(&self, k: u16) -> Vec<String>;
+
+    /// Whether the panel can edit this parameter. Monitored values remain readable.
+    fn writable(&self, _k: u16) -> bool {
+        true
+    }
 
     fn begin_gesture(&mut self);
 
@@ -45,9 +61,36 @@ pub trait ParamSource {
 
     /// A discrete edit: its own undo step.
     fn commit(&mut self, k: u16, v: f64) {
+        if !self.writable(k) {
+            return;
+        }
         self.begin_gesture();
         self.set(k, v);
         self.end_gesture();
+    }
+}
+
+/// Pair accepted rack gestures even when a parameter becomes read-only during a drag.
+#[derive(Default)]
+pub(crate) struct RackGestures(Vec<(u16, bool)>);
+
+impl RackGestures {
+    pub fn begin(&mut self, k: u16, params: &mut dyn ParamSource) {
+        self.0.push((k, true));
+        params.begin_gesture();
+    }
+
+    pub fn begin_local(&mut self, k: u16) {
+        self.0.push((k, false));
+    }
+
+    pub fn end(&mut self, k: u16, params: &mut dyn ParamSource) -> bool {
+        let Some(i) = self.0.iter().rposition(|&(p, _)| p == k) else { return false };
+        let (_, began) = self.0.remove(i);
+        if began {
+            params.end_gesture();
+        }
+        true
     }
 }
 
@@ -120,6 +163,9 @@ impl MockParams {
 }
 
 impl ParamSource for MockParams {
+    fn local_unbound(&self) -> bool {
+        true
+    }
     fn count(&self) -> usize {
         self.params.len()
     }
@@ -159,6 +205,8 @@ impl ParamSource for MockParams {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SnapParam {
+    pub read_only: bool,
+    pub pending: Option<f64>,
     pub name: String,
     pub value: Option<f64>,
     pub display: Option<String>,
@@ -170,6 +218,7 @@ pub struct SnapParam {
 /// no-ops. Refresh it with [`capture`](Self::capture) each frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParamSnapshot {
+    pub local_unbound: bool,
     pub params: std::collections::BTreeMap<u16, SnapParam>,
 }
 
@@ -178,13 +227,28 @@ impl ParamSnapshot {
         let params = src
             .indices()
             .into_iter()
-            .map(|k| (k, SnapParam { name: src.name(k).unwrap_or_default(), value: src.normalized(k), display: src.display(k), steps: src.steps(k) }))
+            .map(|k| {
+                (k, SnapParam {
+                    read_only: !src.writable(k),
+                    pending: src.pending(k),
+                    name: src.name(k).unwrap_or_default(),
+                    value: src.normalized(k),
+                    display: src.display(k),
+                    steps: src.steps(k),
+                })
+            })
             .collect();
-        Self { params }
+        Self { params, local_unbound: src.local_unbound() }
     }
 }
 
 impl ParamSource for ParamSnapshot {
+    fn local_unbound(&self) -> bool {
+        self.local_unbound
+    }
+    fn pending(&self, k: u16) -> Option<f64> {
+        self.params.get(&k).and_then(|p| p.pending)
+    }
     fn count(&self) -> usize {
         self.params.len()
     }
@@ -203,9 +267,13 @@ impl ParamSource for ParamSnapshot {
     fn steps(&self, k: u16) -> Vec<String> {
         self.params.get(&k).map(|p| p.steps.clone()).unwrap_or_default()
     }
+    fn writable(&self, k: u16) -> bool {
+        self.params.get(&k).is_some_and(|p| !p.read_only)
+    }
     fn begin_gesture(&mut self) {}
     fn set(&mut self, k: u16, v: f64) {
-        if let Some(p) = self.params.get_mut(&k) {
+        if let Some(p) = self.params.get_mut(&k).filter(|p| !p.read_only) {
+            p.pending = None;
             p.value = Some(clamp01(v));
         }
     }

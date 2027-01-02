@@ -317,7 +317,7 @@ impl UaNetBridge {
                 self.local.insert(id.to_string(), Local { value: normalized });
                 vec![Self::reply(req, json!(x))]
             }
-            Some(_) if !self.writes_enabled => {
+            Some(k) if !self.writes_enabled || !params.writable(k) => {
                 let mut out = vec![Self::error(req, "writes disabled")];
                 out.extend(self.push_control(id, params, true));
                 out
@@ -354,7 +354,7 @@ impl UaNetBridge {
                 vec![Self::reply(req, json!({}))]
             }
             ["controls", id, "set_control_default_value"] => match self.map.ordinal(id).and_then(|k| self.defaults.get(&k).map(|d| (k, *d))) {
-                Some((k, d)) if self.writes_enabled => {
+                Some((k, d)) if self.writes_enabled && params.writable(k) => {
                     params.commit(k, d);
                     vec![Self::reply(req, json!({}))]
                 }
@@ -504,6 +504,27 @@ mod tests {
         let sub = b.handle(&format!("get {}?flatvalue=1&commands=1&cmd_id=get_base_path_subtree&recursive=1&message_id=U%3A1", q.path), &mut p);
         let sub: Json = serde_json::from_str(&sub[0]).unwrap();
         assert_eq!((sub["path"].as_str(), sub["data"]["properties"]["type"].as_str()), (Some(P), Some("effect")));
+    }
+
+    #[test]
+    fn monitored_control_rejects_set_and_default_even_with_writes_enabled() {
+        let p = params();
+        let mut b = bridge(&p);
+        b.writes_enabled = true;
+        b.defaults.insert(0, 0.1);
+        let mut p = crate::ParamSnapshot::capture(&p);
+        p.params.get_mut(&0).unwrap().read_only = true;
+        for request in [
+            format!("set {P}/controls/input/normalized_value/value?cmd_id=set 0.9"),
+            format!("post {P}/controls/input/set_control_default_value?cmd_id=post"),
+        ] {
+            let out = b.handle(&request, &mut p);
+            let err: Json = serde_json::from_str(&out[0]).unwrap();
+            assert_eq!(err["error"], json!("writes disabled"));
+            assert_eq!(out.len(), 4);
+            let push: Json = serde_json::from_str(&out[1]).unwrap();
+            assert_eq!(push["data"], json!(0.5));
+        }
     }
 
     #[test]

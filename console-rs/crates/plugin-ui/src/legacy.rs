@@ -395,7 +395,8 @@ impl LegacyEditor {
         let native = self.panel.art.is_none();
         let imported = self.panel.art.iter().flat_map(|art| art.regions());
         for (r, k, step) in regions().filter(|_| native).chain(imported) {
-            let Some(value) = params.normalized(k) else { continue };
+            if !params.writable(k) { continue; }
+            let Some(value) = params.pending(k).or_else(|| params.normalized(k)) else { continue };
             let (control, kind) = match step {
                 Some(s) if params.steps(k).len() == RATIOS.len() => (Control::PluginStep(k, s), HitKind::Tap),
                 Some(_) => continue,
@@ -419,7 +420,9 @@ impl LegacyEditor {
                 Control::PluginWindow(rack::PluginWindowButton::Power)
             };
             let on = slot_power && matches!(switch, Control::PluginWindow(_));
-            if let Some(hit) = self.power_rect(rect, on) {
+            if !matches!(switch, Control::PluginStep(k, _) if !params.writable(k))
+                && let Some(hit) = self.power_rect(rect, on)
+            {
                 ui.hit(hit, ControlId { strip: self.rows.target().clone(), control: switch }, HitKind::Tap);
             }
         }
