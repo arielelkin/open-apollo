@@ -1396,6 +1396,25 @@ impl Store {
         }
     }
 
+    /// Re-read already subscribed lanes on wake. A changed-only stream may
+    /// have reached a new constant level while this socket was asleep.
+    pub fn refresh_device_meters(&self, device: usize) {
+        let Some(h) = &self.handle else { return };
+        if self.local_transport() || self.model.tree.panel_restricted(device) { return; }
+        let prefix = format!("/devices/{device}/");
+        let mut paths: Vec<_> = self.subscribed.iter()
+            .filter(|p| p.starts_with(&prefix) && MeterStore::is_meter_path(p))
+            .cloned().collect();
+        if paths.is_empty() { return; }
+        self.meters.invalidate_fields(&paths);
+        if self.subscribed.contains("/MeterPulse/value") {
+            // The current counter is a baseline, never proof the stream is moving.
+            self.meters.reset_progress();
+            paths.push("/MeterPulse/value".into());
+        }
+        let _ = h.send(Command::SubscribeBatch(paths));
+    }
+
     /// A `set` sent at once with no undo bracket: for properties that are not edits themselves
     /// (`/UndoRedo`, which an open `/UndoRecording` group would record).
     pub fn set_now(&mut self, path: &str, value: impl Into<Value>) {

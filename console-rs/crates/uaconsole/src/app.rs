@@ -374,6 +374,14 @@ impl App {
     // covers knob motion between steps or beyond the allowed target.
     fn refresh_panel(&mut self) {
         self.model.pump();
+        // Both stock (30.71 ms) and observer (50 ms) can use --engine.
+        // Check the connected tree, including after a peer replacement.
+        if matches!(self.source, ModelSource::Engine { .. }) {
+            let stock = crate::panel::observer(&*self.model).is_some_and(|m|
+                !m.store().tree().panel_restricted(0)
+                    && m.store().subscribed_paths().contains("/MeterPulse/value"));
+            self.meter_period = Duration::from_millis(if stock { 30 } else { 50 });
+        }
         let dirty = self.dirty;
         let previous = std::mem::take(&mut self.frame.list.items);
         let base = std::mem::take(&mut self.frame.panel_base);
@@ -1284,8 +1292,7 @@ impl App {
             surface.format(),
             self.assets.images.clone(),
         );
-        // The panel reads the device every 50 ms. Drawing duplicate samples
-        // at the display refresh rate needlessly loads software renderers.
+        // Start at observer cadence until refresh_panel identifies a stock stream.
         self.meter_period = if self.source.uses_panel() {
             Duration::from_millis(50)
         } else {

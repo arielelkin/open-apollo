@@ -317,6 +317,20 @@ impl MeterStore {
         self.seed_with_pushes(tree, &HashMap::new());
     }
 
+    /// A subscribe reply can omit null fields. Clear only the requested
+    /// measurements without counting local invalidation as received pushes.
+    pub(crate) fn invalidate_fields(&self, paths: &[String]) {
+        let slots = self.slots.read().unwrap_or_else(|e| e.into_inner());
+        for path in paths {
+            if let Some((key, prop)) = Self::meter_key(path)
+                && let Some(slot) = slots.get(key)
+            {
+                slot.apply(prop, &Value::Null);
+            }
+        }
+        self.generation.fetch_add(1, Relaxed);
+    }
+
     /// A disconnected engine cannot vouch for the next connection's heartbeat.
     pub(crate) fn reset_progress(&self) {
         let mut t = self.timing.lock().unwrap_or_else(|e| e.into_inner());

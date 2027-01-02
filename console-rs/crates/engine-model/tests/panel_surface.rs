@@ -297,9 +297,19 @@ fn ordinary_mixers_cannot_attach_the_transport() {
     assert!(m.panel_monitor_status().is_none());
 }
 
+fn wait(m: &mut EngineMixer, ready: &dyn Fn(&EngineMixer) -> bool) {
+    use std::time::{Duration, Instant};
+
+    let end = Instant::now() + Duration::from_secs(10);
+    while !ready(m) {
+        assert!(Instant::now() < end, "meter timeout: {:?}", m.store().status());
+        m.pump();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn headphone_meter_pushes_track_availability_without_changing_monitor() {
-    use std::time::{Duration, Instant};
     use ua_engine::{MeterPaths, MeterReading, MockEngine, MockOptions, Property};
 
     let mut tree = fixture();
@@ -320,14 +330,6 @@ fn headphone_meter_pushes_track_availability_without_changing_monitor() {
     let server = MockEngine::start(tree, MockOptions::default()).unwrap();
     let mut m = EngineMixer::connect(server.endpoint(), false);
     m.select_panel_device(7);
-    let wait = |m: &mut EngineMixer, ready: &dyn Fn(&EngineMixer) -> bool| {
-        let end = Instant::now() + Duration::from_secs(10);
-        while !ready(m) {
-            assert!(Instant::now() < end, "meter timeout: {:?}", m.store().status());
-            m.pump();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    };
     wait(&mut m, &|m| m.surface_live() && m.surface_meter(&hp).updates >= 2);
     let monitor = m.surface_meter_sample(&mon).unwrap();
     assert_eq!(monitor.level_db, -24.0);
@@ -346,5 +348,76 @@ fn headphone_meter_pushes_track_availability_without_changing_monitor() {
     server.push(&hp.level(), -18.0);
     wait(&mut m, &|m| m.surface_meter(&hp).level_db == -18.0);
     assert_eq!(m.surface_meter_sample(&mon), Some(monitor));
+
+    // No pulse advertised. Wake still re-reads steady levels missed in sleep.
+    m.set_background(true);
+    m.store().meters().ingest(&hp.level(), &(-55.0).into());
+    m.set_background(false);
+    wait(&mut m, &|m| m.surface_meter(&hp).level_db == -18.0);
+    assert!(!server.received_commands().iter().any(|c| c.contains("/MeterPulse")));
     assert!(server.write_commands().is_empty());
+}
+
+#[test]
+fn stock_pulse_gates_only_the_display_and_refreshes_deltas_after_sleep() {
+    use ua_engine::{MeterPaths, MockEngine, MockOptions};
+
+    let mut tree = fixture();
+    let lane = MeterPaths::new("/devices/7/outputs/9/meters/0");
+    tree.set_value("/devices/7/DeviceOnline", true.into());
+    tree.set_value("/MeterPulse", 10.0.into());
+    tree.set_value(&lane.level(), (-24.0).into());
+    tree.set_value(&lane.peak(), (-24.0).into());
+    tree.set_value(&lane.clip(), true.into());
+    let server = MockEngine::start(tree, MockOptions::default()).unwrap();
+    let mut m = EngineMixer::connect(server.endpoint(), true);
+    m.select_panel_device(7);
+    wait(&mut m, &|m| m.surface_live() && m.store().meters().pulse() == 10);
+    assert_eq!(m.surface_meter_sample(&lane), None); // cached subscribe reply
+    server.push("/MeterPulse", 11.0);
+    wait(&mut m, &|m| m.surface_meter(&lane).level_db == -24.0);
+
+    // Duplicates do not keep a stalled socket fresh. The mixer stays writable.
+    server.push("/MeterPulse", 11.0);
+    wait(&mut m, &|m| m.surface_meter_sample(&lane).is_none());
+    assert!(m.surface_live() && m.store().writer().writes_enabled);
+    server.push("/MeterPulse", 12.0);
+    wait(&mut m, &|m| m.surface_meter(&lane).level_db == -24.0);
+
+    // A one-tick transient between frames is still in the engine's peak hold.
+    server.push(&lane.level(), -3.0);
+    server.push(&lane.peak(), -3.0);
+    server.push("/MeterPulse", 13.0);
+    server.push(&lane.level(), -24.0);
+    server.push("/MeterPulse", 14.0);
+    wait(&mut m, &|m| m.store().meters().pulse() == 14);
+    let sample = m.surface_meter_sample(&lane).unwrap();
+    assert_eq!((sample.level_db, sample.peak_db), (-24.0, -3.0));
+
+    m.set_background(true);
+    assert_eq!(m.surface_meter_sample(&lane), None);
+    // Emulate a stale client cache. The peer now has a different steady level.
+    m.store().meters().ingest(&lane.level(), &(-55.0).into());
+    m.set_background(false);
+    assert_eq!(m.surface_meter_sample(&lane), None);
+    wait(&mut m, &|m| m.store().meter(&lane.base).level_db == -24.0);
+    server.push("/MeterPulse", 15.0);
+    wait(&mut m, &|m| m.surface_meter(&lane).level_db == -24.0);
+    assert!(m.surface_meter(&lane).clip);
+
+    // Some peers omit null fields entirely on subscribe. Advancing the
+    // counter must not revive pre-sleep level, peak or clip readings.
+    m.set_background(true);
+    server.set_node(&lane.base, &serde_json::json!({}));
+    let pulses = m.store().meters().stats().pulses;
+    m.set_background(false);
+    wait(&mut m, &|m| m.store().meters().stats().pulses > pulses);
+    server.push("/MeterPulse", 16.0);
+    wait(&mut m, &|m| m.store().meters().last_panel_progress().is_some());
+    assert_eq!(m.surface_meter_sample(&lane), None);
+    server.push(&lane.level(), -20.0);
+    wait(&mut m, &|m| m.surface_meter(&lane).level_db == -20.0);
+    let sample = m.surface_meter_sample(&lane).unwrap();
+    assert_eq!(sample.peak_db, ua_engine::MeterReading::FLOOR);
+    assert!(!sample.clip);
 }

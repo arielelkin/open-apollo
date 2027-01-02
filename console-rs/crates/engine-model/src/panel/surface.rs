@@ -213,6 +213,14 @@ impl EngineMixer {
         if !self.live_meters || !self.surface_live() || !self.surface_path(&path.base) {
             return Some(MeterReading::SILENT);
         }
+        // Stock streams send deltas, so even silence can be current indefinitely.
+        // Only a subscribed pulse can establish (or withdraw) freshness.
+        if self.store.subscribed_paths().contains("/MeterPulse/value")
+            && (self.meters_asleep || !self.store.meters().last_panel_progress()
+                .is_some_and(|t| t.elapsed() < crate::PANEL_TIMEOUT))
+        {
+            return None;
+        }
         if !path.level_advertised(self.store.tree()) { return None; }
         self.store.meters().reading_if_available(&path.base)
     }

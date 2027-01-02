@@ -88,6 +88,7 @@ const PANEL_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct EngineMixer {
     store: Store,
     live_meters: bool,
+    meters_asleep: bool,
     panel: PanelMode,
     panel_surface: PanelSurface,
     panel_device: Option<usize>,
@@ -139,6 +140,7 @@ impl EngineMixer {
             panel_surface: PanelSurface::default(),
             store,
             live_meters: true,
+            meters_asleep: false,
             panel,
             panel_only: false,
             local_panel,
@@ -1133,6 +1135,12 @@ impl MixerModel for EngineMixer {
     fn set_background(&mut self, background: bool) {
         if !self.panel_only {
             self.store.set_sleep(background);
+            if self.meters_asleep && !background && !self.panel_locked()
+                && let Some(device) = self.panel_device
+            {
+                self.store.refresh_device_meters(device);
+            }
+            self.meters_asleep = background;
         }
     }
 
