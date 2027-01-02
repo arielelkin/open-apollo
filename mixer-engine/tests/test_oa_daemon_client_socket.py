@@ -53,7 +53,7 @@ def session(client, observer, local, monkeypatch):
                 return [dict(path=path, data=True)]
             if verb == "get":
                 params = dict(parse_qsl(query))
-                data = state.get(path, True, params["propfilter"].split(","))
+                data = state.get(path, True, params["propfilter"].split(",") if "propfilter" in params else None)
                 tag = int(params["func_id"])
                 messages = [dict(path=path, parameters=dict(func_id=tag), data=deepcopy(data))]
                 if "--watch" in options and path == "/":
@@ -220,6 +220,7 @@ def test_engine_checks_socket_before_sending(client, local, monkeypatch, bad):
     ["panel", "--mute-o", "/x"], ["panel", "--out", "/x", "mute", "on"],
     ["panel", "--set-output", "level", "-1"],
     ["panel", "--set-gain", "1", "37"],
+    ["panel", "--set-preamp", "1", "lowcut", "on"],
     ["panel", "--mute"], ["--engine", "/x", "panel"], ["--engine-socket", "relative", "panel"],
     *[["--engine-socket", "/x", *tail] for tail in [
         ["--engine-socket", "/x", "panel"], ["--host", "localhost", "panel"],
@@ -246,6 +247,16 @@ def test_engine_checks_socket_before_sending(client, local, monkeypatch, bad):
         ["panel", "--set-gain", "01", "37"], ["panel", "--set-gain", "0", "37"],
         ["panel", "--set-gain", "1", "0.0"], ["panel", "--set-gain", "1", "66"],
         ["panel", "--set-gain", "1", "37.5"], ["panel", "--set-gain", "1", "3.7e1"],
+        ["panel", "--set-preamp", "1", "lowcut", "on", "--set-preamp", "2", "phase", "off"],
+        ["panel", "--set-preamp", "1", "lowcut", "on", "--set-gain", "1", "37"],
+        ["panel", "--set-preamp", "1", "lowcut", "on", "--set-output", "mute", "on"],
+        ["panel", "--set-preamp", "1", "lowcut", "on", "--mute"],
+        ["panel", "--set-preamp", "1", "lowcut", "on", "--watch"],
+        ["panel", "--set-preamp", "1", "lowcut", "on", "--meters"],
+        ["panel", "--set-preamp", "01", "lowcut", "on"], ["panel", "--set-preamp", "0", "phase", "on"],
+        ["panel", "--set-preamp", "1", "LowCut", "on"], ["panel", "--set-preamp", "1", "pad", "on"],
+        ["panel", "--set-preamp", "1", "phase", "1"], ["panel", "--set-preamp", "1", "phase", "OFF"],
+        ["panel", "--set-preamp", "1", "phase"], ["panel", "--set-pre", "1", "phase", "on"],
         ["set", PATH + "?if_panel=" + NONCE, "true"], ["get", PATH], ["watch", PATH],
     ]],
 ])
@@ -278,7 +289,9 @@ def outputs(session, observer):
     return grant
 
 
-@pytest.mark.parametrize("options", [("--set-output", "mute", "on"), ("--set-gain", "1", "37")])
+@pytest.mark.parametrize("options", [
+    ("--set-output", "mute", "on"), ("--set-gain", "1", "37"), ("--set-preamp", "1", "lowcut", "on"),
+])
 def test_engine_edit_requires_full_offer(session, capsys, options):
     code, commands = session(*options)
     assert code == 1 and not any(c.startswith("set ") for c in commands)
@@ -620,6 +633,10 @@ def test_engine_needs_current_gain_after_set(session, gains, observer, capsys, f
     def after_get(tag):
         if tag != 3:
             return []
+        if failure == "lost eligibility":
+            # The first reread is already a different grant. The client
+            # must stop there, before the next heartbeat or another GET.
+            return []
         if failure == "no newer pulse":
             return [dict(path="/MeterPulse/value", data=2), None]
         if failure == "changed source":
@@ -631,4 +648,137 @@ def test_engine_needs_current_gain_after_set(session, gains, observer, capsys, f
 
     code, commands = session("--set-gain", "1", "37", receipt=applied, after_get=after_get)
     assert code == 1 and sum(c.startswith("set ") for c in commands) == 1
+    if failure in ("lost eligibility", "ineligible movement"):
+        expected = ["1", "3"] if failure == "lost eligibility" else ["1", "3", "4"]
+        assert [c.split("func_id=")[-1] for c in commands if c.startswith("get ")] == expected
     assert json.loads(capsys.readouterr().out) == dict(device="0", result=result, snapshot={})
+
+
+PREAMP_1 = "/devices/0/inputs/0/preamps/0"
+PREAMP_2 = "/devices/0/inputs/1/preamps/0"
+LOWCUT = PREAMP_1 + "/LowCut/value"
+PHASE = PREAMP_2 + "/Phase/value"
+PREAMP_OFFER = MIXER + " gain1 lowcut1 phase1 gain2 lowcut2 phase2"
+
+
+@pytest.fixture
+def preamps(gains, observer):
+    gains["value"] = NONCE + PREAMP_OFFER
+    for channel, preamp in enumerate((PREAMP_1, PREAMP_2), 1):
+        for prop, action in (("LowCut", "lowcut"), ("Phase", "phase")):
+            observer.state.get_prop_dict(f"{preamp}/{prop}").update(
+                panel_action=f"{action}{channel}", panel_readback=True, readonly=True, value=False)
+    return gains
+
+
+@pytest.mark.parametrize("channel,field,value,path,suffix", [
+    ("1", "lowcut", "on", LOWCUT, " gain1 lowcut1 phase1 gain2 lowcut2 phase2"),
+    ("2", "phase", "off", PHASE, " gain1 lowcut1 phase1 phase2"),
+    ("2", "phase", "on", PHASE, " phase2"),
+])
+def test_engine_preamp_switch_uses_guarded_bool_set(session, preamps, observer, capsys,
+                                                   channel, field, value, path, suffix):
+    state = observer.state
+    target = value == "on"
+    prop = state.get_prop_dict(path)
+    prop["value"] = not target
+    preamps["value"] = NONCE + MIXER + suffix
+    if suffix == " phase2":
+        state.get_prop_dict(PREAMP_2 + "/LowCut").pop("panel_action")
+        state.get_prop_dict(PREAMP_1 + "/HiZ").update(panel_readback=True, value=None)
+    params = dict(PARAMS, expected=json.dumps(not target), next_panel=NEXT)
+
+    def pulse(tick):
+        state.get_prop_dict("/MeterPulse")["value"] = tick
+        return [dict(path="/MeterPulse/value", data=tick)]
+
+    def applied():
+        prop["value"] = target
+        preamps["value"] = NEXT + MIXER + suffix
+        return [dict(path=path, data=target, parameters=params), *pulse(2)]
+
+    code, commands = session("--set-preamp", channel, field, value, receipt=applied,
+                             after_get=lambda tag: pulse(3) if tag == 3 else [])
+    assert code == 0
+    assert commands[3] == (f"set {path}?if_panel={NONCE}&expected={params['expected']}"
+                           f"&until_ns=125000000000&func_id=2 {json.dumps(target)}")
+    assert [c.split("&func_id=")[-1] for c in commands[4:]] == ["3", "4"]
+    assert json.loads(capsys.readouterr().out) == dict(device="0", result="confirmed", snapshot={path: target})
+
+
+@pytest.mark.parametrize("path,update", [
+    ("/devices/0/PanelControls", {"value": NONCE + MIXER + " gain1 phase1 lowcut1"}),
+    ("/devices/0/PanelControls", {"value": NONCE + MIXER + " phase2 lowcut1"}),
+    ("/devices/0/PanelControls", {"value": NONCE + MIXER + " gain1 lowcut01"}),
+    ("/devices/0/PanelControls", {"value": NONCE + MIXER + " lowcut1 lowcut1"}),
+    ("/devices/0/PanelControls", {"value": NONCE + MIXER + " lowcut1 phase3"}),
+    ("/devices/0/PanelControls", {"value": NONCE + MIXER + " gain1 phase1"}),
+    ("/devices/0/PanelControls", {"value": NONCE + OUTPUTS + " lowcut1"}),
+    (LOWCUT, {"panel_action": "lowcut2"}),
+    (LOWCUT, {"panel_action": None}),
+    (LOWCUT, {"type": "float"}),
+    (LOWCUT, {"value": 0}),
+    (LOWCUT, {"value": True}),
+    (LOWCUT, {"readonly": False}),
+    (LOWCUT, {"panel_readback": False}),
+    (PREAMP_1 + "/Pad", {"panel_action": "lowcut1"}),
+    ("/devices/0/inputs/0/Stereo", {"panel_action": "lowcut1"}),
+    ("/devices/0/inputs/0/Solo", {"panel_action": "lowcut1"}),
+    ("/MeterPulse", {"panel_action": "lowcut1"}),
+    (PREAMP_1 + "/HiZ", {"panel_readback": True, "value": True}),
+    (PREAMP_1 + "/HiZ", {"panel_readback": True, "value": None}),
+    (PREAMP_1 + "/HiZ", {"panel_readback": True, "value": 0}),
+])
+def test_engine_preamp_switch_rejects_bad_metadata_or_consent(session, preamps, observer, capsys, path, update):
+    observer.state.get_prop_dict(path).update(update)
+    code, commands = session("--set-preamp", "1", "lowcut", "on")
+    assert code == 1 and not any(command.startswith("set ") for command in commands)
+    assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
+
+
+def test_switch_alone_cannot_offer_a_zero_mic_reading(session, preamps, observer, capsys):
+    preamps["value"] = NONCE + MIXER + " lowcut1"
+    observer.state.get_prop_dict("/devices/0/inputs/0/IOType")["value"] = "Mic"
+    observer.state.get_prop_dict(PREAMP_1 + "/Gain")["value"] = 0
+    code, commands = session("--set-preamp", "1", "lowcut", "on")
+    assert code == 1 and not any(command.startswith("set ") for command in commands)
+    assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
+
+
+@pytest.mark.parametrize("path,update", [
+    ("/devices/0/PanelControls", {"value": NEXT + MIXER + " lowcut1"}),
+    ("/devices/0/inputs/0/IOType", {"value": "Line"}),
+    (PREAMP_1 + "/HiZ", {"panel_readback": True, "value": True}),
+    (PREAMP_1 + "/HiZ", {"panel_readback": True, "value": None}),
+    (PREAMP_1 + "/HiZ", {"panel_readback": False}),
+    (PREAMP_2 + "/HiZ", {"panel_readback": True, "value": True}),
+    (PHASE, {"value": True}),
+    (PHASE, {"panel_action": None}),
+    (PHASE, {"value": None}),
+    (PHASE, {"panel_readback": False}),
+])
+def test_engine_preamp_switch_requires_stable_confirmation(session, preamps, observer, capsys, path, update):
+    state = observer.state
+    state.get_prop_dict(PREAMP_1 + "/HiZ").update(panel_readback=True, value=False)
+    state.add_runtime_property(PREAMP_2 + "/HiZ", dict(type="bool", readonly=True, panel_readback=True, value=False))
+    # Withhold the second lane but keep validating its static switch metadata and readings.
+    offer = MIXER + " gain1 lowcut1 phase1"
+    preamps["value"] = NONCE + offer
+
+    def applied():
+        state.get_prop_dict(LOWCUT)["value"] = True
+        preamps["value"] = NEXT + offer
+        state.get_prop_dict("/MeterPulse")["value"] = 2
+        return [dict(path=LOWCUT, data=True, parameters=dict(PARAMS, next_panel=NEXT)),
+                dict(path="/MeterPulse/value", data=2)]
+
+    def after_get(tag):
+        if tag != 3:
+            return []
+        state.get_prop_dict(path).update(update)
+        state.get_prop_dict("/MeterPulse")["value"] = 3
+        return [dict(path="/MeterPulse/value", data=3)]
+
+    code, commands = session("--set-preamp", "1", "lowcut", "on", receipt=applied, after_get=after_get)
+    assert code == 1 and sum(command.startswith("set ") for command in commands) == 1
+    assert json.loads(capsys.readouterr().out) == dict(device="0", result="unknown", snapshot={})
