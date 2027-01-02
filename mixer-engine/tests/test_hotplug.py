@@ -1,8 +1,12 @@
 """Device hot-plug, network id persistence, helper identity, Bonjour."""
 
+import asyncio
 import errno
+import json
 import os
+import struct
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -31,6 +35,28 @@ def node(tmp_path):
 
 
 class TestBackendProbe:
+    def test_paused_backend_can_read_identity_but_cannot_write(self, node, monkeypatch):
+        be = HardwareBackend(str(node))
+        assert be.open()
+        be.paused = True
+        be._features = hardware.UA_FEAT_SYSTEM_INFO
+
+        def ioctl(fd, request, buf, *args):
+            assert fd == be.fd
+            if request == hardware.UA_IOCTL_GET_DEVICE_INFO:
+                return struct.pack("<8I", 1, 0x1F, 0, 4, 1, 1, 0, 0) + bytes(32)
+            assert request == hardware.UA_IOCTL_GET_SYSTEM_INFO
+            return bytes(48) + b"UNIT_A" + bytes(len(buf) - 54)
+
+        monkeypatch.setattr(hardware.fcntl, "ioctl", ioctl)
+        try:
+            assert be.probe()
+            info = umd.read_device_info(be)
+            assert info["device_type"] == 0x1F and info["serial_str"] == "UNIT_A"
+            assert not be.reg_write(0, 0)
+        finally:
+            be.close()
+
     def test_alive_on_old_driver(self, node):
         be = HardwareBackend(str(node))
         assert be.open()
@@ -74,6 +100,20 @@ class TestBackendProbe:
 
 
 class TestBackendReopen:
+    def test_autodiscovery_keeps_the_first_node_after_loss(
+            self, node, tmp_path, monkeypatch):
+        be = HardwareBackend()
+        second = tmp_path / "ua_apollo1"
+        second.touch()
+        find = Mock(side_effect=[str(node), str(second)])
+        monkeypatch.setattr(be, "_find_device", find)
+        assert be.open()
+        be.mark_lost()
+        node.unlink()
+        assert not be.reopen()
+        assert be.device_path == str(node)
+        find.assert_called_once_with()
+
     def test_mark_lost_then_reopen(self, node):
         be = HardwareBackend(str(node))
         be.open()
@@ -282,6 +322,318 @@ class TestWatchdog:
         hp_backend.present = True
         d._device_watchdog_step(5.0)
         assert d._device_watchdog_step(5.0 + DEVICE_SETTLE + 0.1) is True
+
+
+@pytest.fixture
+def startup(monkeypatch, hp_backend, tmp_path):
+    """Run main's real model, state and meter selection without starting services."""
+    hp_backend.device_path = str(tmp_path / "ua_apollo1")
+    hp_backend.info.update(subsystem_id=0, num_dsps=2, serial=0)
+    hp_backend.system_info = {"serial": "UNIT_A", "public_type": 0x1A}
+    hp_backend.open = lambda: hp_backend.connected
+    monkeypatch.setattr(umd, "make_backend", lambda args: hp_backend)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    state_file_for = umd.state_file_for
+    monkeypatch.setattr(umd, "state_file_for", lambda *args:
+                        tmp_path / "state" / state_file_for(*args).name)
+    monkeypatch.setattr(umd, "make_meter", lambda *args, **kw: umd.NullMeter())
+    monkeypatch.setattr(umd.DriverEvents, "open", lambda *args: False)
+    instances = []
+
+    def make_daemon(*args, **kw):
+        daemon = MixerDaemon(*args, **kw)
+        daemon.init_calls = 0
+
+        def init():
+            daemon.init_calls += 1
+        daemon._push_defaults_to_hardware = init
+        instances.append(daemon)
+        return daemon
+
+    monkeypatch.setattr(umd, "MixerDaemon", make_daemon)
+
+    def launch(*args):
+        monkeypatch.setattr("sys.argv", ["daemon", "--no-bonjour",
+                                         "--no-ua-catalogue", *args])
+        with monkeypatch.context() as m:
+            m.setattr(umd.asyncio, "run", lambda coro: coro.close())
+            umd.main()
+        return instances[-1]
+    yield launch
+    for daemon in instances:
+        daemon.state.save_now()
+
+
+def reopen(daemon, backend):
+    backend.present = False
+    assert daemon._device_watchdog_step(0.0)
+    backend.present = True
+    assert daemon._device_watchdog_step(1.0)
+
+
+def replug(daemon, backend):
+    reopen(daemon, backend)
+    return daemon._device_watchdog_step(1.0 + DEVICE_SETTLE)
+
+
+class TestStartupIdentity:
+    @pytest.mark.parametrize("public_type,slug", [
+        (0x1A, "apollo-x4"), (0x16, "apollo-x8p"),
+        (0x25, "apollo-twin-x-gen-2"), (0x12, "apollo-twin-mkii")])
+    def test_public_type_selects_one_model(self, startup, hp_backend,
+                                           monkeypatch, public_type, slug):
+        hp_backend.info["device_type"] = 0
+        hp_backend.system_info["public_type"] = public_type
+        meters = []
+
+        def meter(alsa, kind, path, model_desc):
+            meters.append((path, model_desc))
+            return umd.NullMeter()
+        monkeypatch.setattr(umd, "make_meter", meter)
+        d = startup()
+        desc = umd.descriptor_json(slug)
+        assert d.hw_router.model.slug == slug
+        assert d.hw_router.model_data == d.model_data == desc
+        assert meters == [(hp_backend.device_path, desc)]
+        buses = d.hw_router._input_buses()
+        names = [d.state.get_value(f"/devices/0/inputs/{i}/Name/value")
+                 for i in range(len(buses))]
+        assert buses[names.index("TALKBACK")] == desc["talkback_synch_in"]
+
+    def test_first_device_matches_fallback_map(self, startup, hp_backend, monkeypatch,
+                                               caplog):
+        hp_backend.connected = False
+        hp_backend.device_path = None
+        with monkeypatch.context() as m:
+            m.setattr(umd, "make_meter", lambda *a, **k: pytest.fail("unbound meter"))
+            d = startup()
+        assert d.loaded_map == umd.DEFAULT_DEVICE_MAP
+        hp_backend.device_path = "/fake/ua_apollo1"
+        assert d._device_watchdog_step(0.0)
+        assert d._device_watchdog_step(DEVICE_SETTLE) is False
+        assert "exit 75" in caplog.text and "manually" in caplog.text
+        assert not d._hw_online and not d.init_calls
+        fresh = startup()
+        assert fresh.loaded_map == d.loaded_map
+        assert fresh.port == umd.DEFAULT_PORT + umd.PORT_STRIDE
+        assert fresh.state._save_path.name.endswith(".dev1-UNIT_A.state.json")
+        assert fresh.hw_router.model_data["model"] == "Apollo x4"
+        assert replug(fresh, hp_backend) is True
+        assert fresh._hw_online and fresh.init_calls == 1
+
+    def test_reopened_device_is_read_only_until_identified(self, startup, hp_backend):
+        d = startup()
+        hp_backend.system_info["serial"] = "UNIT_B"
+        reopen(d, hp_backend)
+        hp_backend.clear()
+        mute = "/devices/0/inputs/0/Mute/value"
+        d.state.set_value(mute, not d.state.get_value(mute))
+        d.state.save_now()
+        assert not hp_backend.bus_params
+        d._native_attach = lambda: pytest.fail("native attach before identity")
+        assert not d._native_hosting_try()
+        rate = d.state.get_value("/SampleRate/value")
+        hp_backend.driver_values[hardware.DRIVER_PARAM_SAMPLE_RATE] = 96000
+        d._poll_dsp_load = d._poll_buffer_size = d._poll_pipewire = lambda: None
+        d._poll_device_status()
+        assert d.state.get_value("/SampleRate/value") == rate
+
+    @pytest.mark.parametrize("phase", ["reopen", "pause", "startup"])
+    def test_early_readback_does_not_change_saved_preamp_or_monitor(
+            self, startup, hp_backend, monkeypatch, phase):
+        gain = "/devices/0/inputs/0/preamps/0/Gain/value"
+        path = umd.state_file_for(umd.DEFAULT_DEVICE_MAP, 1, "UNIT_A")
+        path.parent.mkdir()
+        path.write_text(json.dumps({gain: 25.0}))
+        d = startup("--preserve-hardware")
+        if phase == "reopen":
+            hp_backend.system_info["serial"] = "UNIT_B"
+            reopen(d, hp_backend)
+        elif phase == "pause":
+            d._hw_init_done = True
+            d._on_device_paused()
+        else:
+            assert not d._hw_init_done and not d._preserve_session
+            d._poll_device_status = lambda: None
+        hp_backend.readback = (1, make_readback(mon_raw=150, gains_c=[40, 0, 0, 0]))
+        d.state.save_now()
+        saved = d.state._save_path.read_bytes()
+        d._readback_start_time = 0
+        d.state.register_callback("observer", lambda *args: None)
+        ticks = 0
+
+        async def tick(_):
+            nonlocal ticks
+            ticks += 1
+            if ticks > 50:
+                raise asyncio.CancelledError
+
+        with monkeypatch.context() as m:
+            m.setattr(asyncio, "sleep", tick)
+            with pytest.raises(asyncio.CancelledError):
+                asyncio.run(d._meter_pump())
+        assert d.state.get_value(gain) == 25.0
+        reader = AsyncMock()
+        reader.read.return_value = b""
+        writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+        writer.get_extra_info.return_value = ("localhost", 4710)
+        writer.is_closing.return_value = False
+        asyncio.run(d._handle_text_client(reader, writer))
+        d.state.save_now()
+        assert d.state._save_path.read_bytes() == saved
+        if phase == "startup":
+            d._fire_init_complete()
+            assert d.init_calls == 1
+
+    def test_late_events_cannot_unpause_or_change_rate(self, startup, hp_backend):
+        d = startup()
+        reopen(d, hp_backend)
+        hp_backend.driver_values[hardware.DRIVER_PARAM_SAMPLE_RATE] = 96000
+        d._on_driver_event(umd.UA_EVT_RESUMED, umd.UA_PAUSE_DEVICE)
+        d._on_driver_event(umd.UA_EVT_RATE_CHANGED, 4)
+        assert d.hw_paused and d.hw_router.paused and hp_backend.paused
+        assert d.state.get_value("/SampleRate/value") == 48000
+        assert not d.init_calls
+
+    def test_no_clock_or_pipewire_writes_while_settling(
+            self, startup, hp_backend, monkeypatch):
+        from ws_protocol import parse_ws_command
+        from ws_server import WsServer
+
+        ws = Mock()
+        monkeypatch.setattr(umd, "WsServer", ws)
+        monkeypatch.setattr(umd, "HAS_WEBSOCKETS", True)
+        d = startup("--ws")
+        reopen(d, hp_backend)
+        force_rate = Mock(return_value=True)
+        monkeypatch.setattr(hardware, "pipewire_force_rate", force_rate)
+        d.pipewire.force = Mock(return_value={})
+        client = Mock(id="client", helper=False, ubjson=False)
+        d._handle_clock_set(client, "/SampleRate", 96000, {})
+        d._handle_pipewire_set(client, "/openapollo/pipewire/ForceRate", 96000, {})
+        server = WsServer(*ws.call_args.args, **ws.call_args.kwargs)
+        reply = server._dispatch(client, parse_ws_command("set /SampleRate/value 96000"))
+        force_rate.assert_not_called()
+        d.pipewire.force.assert_not_called()
+        assert json.loads(reply[0])["error"] == "Unable to set value."
+        assert d.state.get_value("/SampleRate/value") == 48000
+
+    @pytest.mark.parametrize("manual", [False, True])
+    def test_replacement_does_not_inherit_the_first_serials_mix(
+            self, startup, hp_backend, manual):
+        args = ("--device-map", str(umd.DEFAULT_DEVICE_MAP)) if manual else ()
+        legacy = umd.state_file_for(umd.DEFAULT_DEVICE_MAP, 1)
+        legacy.parent.mkdir()
+        fader = "/devices/0/inputs/0/FaderLevel/value"
+        legacy.write_text(json.dumps({fader: -19.0}))
+        first = startup(*args)
+        assert first.state.get_value(fader) == -19.0
+        hp_backend.system_info["serial"] = "UNIT_B"
+        assert replug(first, hp_backend) is False
+        assert not first._hw_online and not first.init_calls
+        assert TestHelperIdentity().values(first.helper_tree)["serial_number"] == "UNIT_A"
+        second = startup(*args)
+        assert second.state._save_path.name.endswith(".dev1-UNIT_B.state.json")
+        assert second.state.get_value(fader) != -19.0
+        assert TestHelperIdentity().values(second.helper_tree)["serial_number"] == "UNIT_B"
+        assert first.network_id != second.network_id
+        assert json.loads(legacy.read_text())[fader] == -19.0
+        assert replug(second, hp_backend) is True
+
+    def test_pinned_map_still_checks_the_model(self, startup, hp_backend):
+        hp_backend.info["device_type"] = 0
+        args = ("--device-map", str(umd.DEFAULT_DEVICE_MAP))
+        d = startup(*args)
+        hp_backend.system_info["public_type"] = 0x12
+        assert replug(d, hp_backend) is False
+        assert not d.init_calls
+        fresh = startup(*args)
+        assert fresh.state._save_path == d.state._save_path
+        assert fresh.hw_router.model.slug == "apollo-twin-mkii"
+        assert replug(fresh, hp_backend) is True
+
+    def test_primary_keeps_legacy_filename_but_rechecks_real_serial(
+            self, startup, hp_backend, caplog):
+        hp_backend.device_path = "/fake/ua_apollo0"
+        hp_backend.info["serial"] = 0xAB
+        d = startup()
+        assert d.state._save_path == umd.state_file_for(umd.DEFAULT_DEVICE_MAP, 0)
+        fader = "/devices/0/inputs/0/FaderLevel/value"
+        d.state.set(fader, -19.0, hardware=False)
+        d.state.save_now()
+        hp_backend.system_info["serial"] = "UNIT_B"
+        assert replug(d, hp_backend) is False
+        assert not d.init_calls
+        assert "shared state file" in caplog.text
+        fresh = startup()
+        assert fresh.state._save_path == d.state._save_path
+        assert fresh.state.get_value(fader) == -19.0
+
+    def test_unavailable_serial_waits_for_identification(self, startup, hp_backend,
+                                                         caplog):
+        d = startup()
+        hp_backend.system_info = None
+        assert replug(d, hp_backend) is True
+        for now in (10.0, 15.0):
+            assert d._device_watchdog_step(now) is True
+        assert caplog.text.count("identity incomplete") == 1
+        assert "serial" in caplog.text and "restart" in caplog.text
+        assert not hp_backend.bus_params and not hp_backend.mixer_params
+        assert not d._hw_online and not d.init_calls
+        hp_backend.system_info = {"serial": "UNIT_A", "public_type": 0x1A}
+        assert d._device_watchdog_step(20.0) is True
+        assert d._hw_online and d.init_calls == 1
+        assert not d.hw_router.paused
+
+    @pytest.mark.parametrize("index,legacy", [(0, 0), (1, 0xAB)])
+    def test_newly_readable_serial_retains_the_same_state_key(
+            self, startup, hp_backend, index, legacy):
+        hp_backend.device_path = f"/fake/ua_apollo{index}"
+        hp_backend.system_info = None
+        hp_backend.info["serial"] = legacy
+        d = startup()
+        saved = d.state._save_path
+        hp_backend.system_info = {"serial": "UNIT_A", "public_type": 0x1A}
+        assert replug(d, hp_backend) is True
+        assert d.init_calls == 1 and d.state._save_path == saved
+        assert d._startup_binding.serial_str == "UNIT_A"
+        hp_backend.system_info["serial"] = "UNIT_B"
+        assert replug(d, hp_backend) is False
+        assert d.init_calls == 1
+
+    def test_legacy_serial_and_no_system_info(self, startup, hp_backend):
+        hp_backend.system_info = None
+        hp_backend.info["serial"] = 0xAB
+        d = startup()
+        assert d.state._save_path.name.endswith(".dev1-000000ab.state.json")
+        assert replug(d, hp_backend) is True
+        hp_backend.info["serial"] = 0xCD
+        assert replug(d, hp_backend) is False
+        assert d.init_calls == 1
+
+    def test_old_driver_without_identity_keeps_running(self, startup, hp_backend):
+        hp_backend.info = None
+        d = startup()
+        assert replug(d, hp_backend) is True
+        assert d._hw_online and d.init_calls == 1
+
+    def test_usb_init_grace_keeps_pinned_map(self, startup, tmp_path, monkeypatch):
+        from usb_fake import FakeApollo
+
+        dev = FakeApollo()
+        now = [0.0]
+        be = umd.hardware_usb.HardwareUSB(
+            opener=lambda pids: dev, init_stamp=str(tmp_path / "missing"),
+            clock=lambda: now[0], auto_flush=False)
+        monkeypatch.setattr(umd, "make_backend", lambda args: be)
+        monkeypatch.delenv("UA_USB_QUIET_PROBE", raising=False)
+        d = startup("--usb", "--device-map", str(umd.DEFAULT_DEVICE_MAP))
+        assert not be.connected
+        now[0] = 61.0
+        assert d._device_watchdog_step(now[0])
+        assert d._device_watchdog_step(now[0] + DEVICE_SETTLE)
+        assert d._hw_online and d.init_calls == 1
+        be.close()
 
 
 # ── Network id ──────────────────────────────────────────────────────

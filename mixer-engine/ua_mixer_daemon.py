@@ -38,6 +38,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 from protocol import (Command, parse_command, encode_response_bytes,
                       encode_error_bytes, encode_multi_bytes,
@@ -59,7 +60,8 @@ from model_info import ModelInfo, monitor_param_allowed
 from hardware import (CLOCK_CONTROL_PATHS, CUE_34_OFF_RATE, effective_cue_count, CLOCK_SOURCE_MAP,
                       DRIVER_PARAM_CLOCK_SOURCE,
                       DRIVER_PARAM_SAMPLE_RATE, DRIVER_PARAM_TRANSPORT_RUNNING,
-                      HardwareBackend, HardwareRouter, clock_source_names, encode_monitor_level,
+                      GlobalWriteResult, HardwareBackend, HardwareRouter,
+                      clock_source_names, encode_monitor_level,
                       device_clock_menu,
                       fader_db_to_tapered, normalize_global,
                       pcie_link_below_minimum,
@@ -667,6 +669,32 @@ class MixerClient:
         return f"<MixerClient {self.id} :{self.server_port} {proto} {self.peer}>"
 
 
+class DeviceBinding(NamedTuple):
+    """Startup choices that cannot be changed by re-running mixer init."""
+    index: int | None        # None while waiting for the first device
+    device_type: int | None  # also selects the meter implementation
+    slug: str | None
+    serial: int | str | None  # state file key
+    serial_str: str | None    # the real serial even with a legacy state key
+
+    @classmethod
+    def from_info(cls, index, info):
+        if not info:
+            return cls(index, None, None, None, None)
+        kind = info["device_type"]
+        slug, _ = find_descriptor(kind, info.get("public_type"))
+        return cls(index, kind, slug, state_serial(info), info.get("serial_str"))
+
+    def missing_since(self, previous):
+        """A missing field on the same type can mean a failed ioctl."""
+        if self.device_type != previous.device_type:
+            return ["device type"] if self.device_type is None else []
+        names = ("device index", "device type", "model descriptor",
+                 "state serial", "hardware serial")
+        return [name for name, old, new in zip(names, previous, self)
+                if old is not None and new is None]
+
+
 class MixerDaemon:
     """TCP server for UA Mixer Engine (:4710) and UA Mixer Helper (:4720)."""
 
@@ -683,7 +711,7 @@ class MixerDaemon:
                  plugin_remote_backend=None, plugin_hosting: bool = False,
                  sessions_dir=None, software_only: bool = False,
                  presets_dir=None, factory_presets=None,
-                 catalogue=None):
+                 catalogue=None, startup_binding: DeviceBinding | None = None):
         self.state = state
         # Plugin hosting is inert unless a backend is injected: without one,
         # effect-slot SETs and GETs go through the tree exactly as before
@@ -805,6 +833,8 @@ class MixerDaemon:
         # without the device, the watchdog owns the init push, so the
         # late-init paths (timer, meter pump) must leave it alone.
         self.loaded_map = loaded_map
+        self._startup_binding = startup_binding
+        self._identity_warned = False
         self._hw_online = bool(hw_router and hw_router.backend.connected)
         self._reopen_delay = DEVICE_REOPEN_MIN
         self._next_reopen = 0.0
@@ -1053,7 +1083,8 @@ class MixerDaemon:
             return True
         self._native_retries += 1
         router = self.hw_router
-        if router is None or not getattr(router.backend, 'connected', False):
+        if (self.hw_paused or router is None
+                or not getattr(router.backend, 'connected', False)):
             return False
         # The first failure was logged in full at start; a retry that fails the same way is quiet
         # (the chain logs every unconfirmed device operation with its traceback).
@@ -1366,6 +1397,16 @@ class MixerDaemon:
 
     # ── Device hot-plug ──────────────────────────────────────────────
 
+    @property
+    def _identity_pending(self):
+        """PCI device absent or reopened without a confirmed identity."""
+        return self._startup_binding is not None and not self._hw_online
+
+    @property
+    def _readback_ready(self):
+        """Only import live settings after initialization of this session."""
+        return self._hw_online and self._hw_init_done and not self.hw_paused
+
     def _set_device_online(self, online: bool):
         """Report /devices/0/DeviceOnline to clients (not persisted: it
         describes the hardware right now, not a setting)."""
@@ -1399,8 +1440,41 @@ class MixerDaemon:
         """The device is back and settled: run the init path again."""
         be = self.hw_router.backend
         info = read_device_info(be)
+        startup = self._startup_binding
+        if startup is not None:
+            current = DeviceBinding.from_info(device_index(be.device_path), info)
+            # A transient failed ioctl must not downgrade a known unit to
+            # the fallback map or the unsuffixed state file.
+            missing = current.missing_since(startup)
+            if missing:
+                if not self._identity_warned:
+                    log.warning("Apollo identity incomplete (missing %s). "
+                                "Staying offline and retrying. If the driver "
+                                "changed, check the device and restart the daemon.",
+                                ", ".join(missing))
+                    self._identity_warned = True
+                return True
+            # A once-missing serial can become available on the same
+            # model. Learn it if the saved mix still has the same key.
+            # A different known serial always denotes a new binding.
+            if (startup.serial_str is None and current.serial_str is not None
+                    and startup.index == current.index
+                    and startup.device_type == current.device_type
+                    and startup.slug == current.slug
+                    and (startup.serial == current.serial
+                         or (current.index == 0 and startup.serial is None))):
+                self._startup_binding = startup = current
+            if startup != current:
+                if (startup.index == current.index
+                        and (current.index == 0 or current.serial == startup.serial)
+                        and (self.loaded_map is None or startup.slug == current.slug)):
+                    log.warning("The replacement will load the shared state file %s",
+                                self.state._save_path)
+                log.warning("New Apollo detected (exit %d). "
+                            "The supplied systemd service restarts automatically. "
+                            "If started manually, run the daemon again.", EXIT_RESTART)
+                return False
         if info:
-            fill_helper_identity(self.helper_tree, info)
             if self.loaded_map is not None:
                 new_map = find_device_map(info["device_type"],
                                           info.get("public_type"))
@@ -1410,7 +1484,11 @@ class MixerDaemon:
                                 info["device_type"], self.loaded_map.name,
                                 new_map.name)
                     return False
+            fill_helper_identity(self.helper_tree, info)
         log.info("Device ready: re-running the init sequence")
+        self._ready_at = None
+        if startup is not None:
+            self._set_hw_paused(False)
         self._preserve_session = False
         self._push_defaults_to_hardware()
         self._hw_init_done = True
@@ -1428,8 +1506,7 @@ class MixerDaemon:
 
     def _device_watchdog_step(self, now: float) -> bool:
         """One tick of the hot-plug state machine.  Returns False when the
-        daemon should exit for a restart (a different Apollo model came
-        back, which needs another device map)."""
+        daemon should exit to reload device-specific configuration."""
         be = self.hw_router.backend
         if self._hw_online:
             if be.connected and be.probe():
@@ -1443,6 +1520,11 @@ class MixerDaemon:
             if now < self._next_reopen:
                 return True
             if be.reopen():
+                self._identity_warned = False
+                # The fd is already writable during the settle interval.
+                # Hold client SETs and native retries until identity matches.
+                if self._startup_binding is not None:
+                    self._set_hw_paused(True)
                 log.info("Device node is back, waiting %.0fs for the DSP "
                          "to settle", DEVICE_SETTLE)
                 self._ready_at = now + DEVICE_SETTLE
@@ -1461,7 +1543,8 @@ class MixerDaemon:
             self._reopen_delay = DEVICE_REOPEN_MIN
             return True
         if now >= self._ready_at:
-            self._ready_at = None
+            # Keep the fd open and paused if identity needs another read.
+            self._ready_at = now + DEVICE_REOPEN_MAX
             return self._device_ready()
         return True
 
@@ -1540,7 +1623,7 @@ class MixerDaemon:
             # Skip until the init push has run for this connection (and 2 s
             # after it): a power-on readback taken before it would overwrite
             # the saved preamp and monitor settings the push restores.
-            if self.hw_router and self._hw_init_done and self._hw_online and \
+            if self._readback_ready and \
                     time.monotonic() - self._readback_start_time > 2.0:
                 self.hw_router.flush_pending_gains()
                 rb = self.hw_router.poll_hw_readback()
@@ -2434,6 +2517,8 @@ class MixerDaemon:
 
     def _poll_device_status(self):
         """The 1 Hz read-only polls of the meter pump."""
+        if self.hw_paused or self._identity_pending:
+            return  # do not import a replacement's rate into the old state
         self._poll_dsp_load()
         self._poll_driver_rate()
         self._poll_transport()
@@ -2503,6 +2588,8 @@ class MixerDaemon:
 
     def _on_driver_event(self, code: int, arg: int, time_ns: int = 0):
         """One struct ua_event from the driver (see events.py)."""
+        if self._identity_pending:
+            return  # a late rate or resume event belongs to the old session
         if self._native_plugin_backend and (
                 code in (UA_EVT_RATE_CHANGED, UA_EVT_CONNECTED, UA_EVT_EVENTS_LOST)
                 or (code == UA_EVT_PAUSED and arg & UA_PAUSE_DEVICE)):
@@ -2855,7 +2942,7 @@ class MixerDaemon:
                     client.send(encode_response_bytes(init_path, val))
 
             # Push current HW readback state (preamp flags, monitor, gain)
-            if self.hw_router:
+            if self._readback_ready:
                 rb = self.hw_router.poll_hw_readback()
                 if rb:
                     self._sync_hw_readback(rb, {})  # empty last_rb → push all
@@ -4021,6 +4108,16 @@ class MixerDaemon:
             if self.helper_tree:
                 self.helper_tree._notify(path, value)
 
+    def set_global(self, path, value, current):
+        """TCP and WS clock writes can force PipeWire even with a paused fd."""
+        if self.hw_paused or self._identity_pending:
+            return GlobalWriteResult(False, reason="device offline or paused")
+        if self.hw_router:
+            return self.hw_router.set_global(path, value, current=current)
+        names = set(CLOCK_SOURCE_MAP) | set(
+            (self.state.get_prop_dict("/ClockSource") or {}).get("values") or [])
+        return normalize_global(path, value, names)
+
     def _handle_clock_set(self, client: MixerClient, path: str, value,
                           params: dict) -> bool:
         """/SampleRate and /ClockSource: written to the driver first and
@@ -4047,14 +4144,8 @@ class MixerDaemon:
                                     "Unable to resolve path for set.", params)
             return True
 
-        if self.hw_router:
-            result = self.hw_router.set_global(
-                canonical, value, current=self.commands.value_of(canonical))
-        else:
-            names = set(CLOCK_SOURCE_MAP) | set(
-                (self.state.get_prop_dict("/ClockSource") or {}).get("values")
-                or [])
-            result = normalize_global(canonical, value, names)
+        result = self.set_global(canonical, value,
+                                 current=self.commands.value_of(canonical))
         if result is None or not result.accepted:
             log.info("%s: SET %s = %r refused (%s)", client.id, path, value,
                      result.reason if result else "no route")
@@ -4099,7 +4190,8 @@ class MixerDaemon:
             name = "ForceQuantum"
         if name not in pipewire_state.WRITABLE:
             return False
-        done = self.pipewire.force(name, value)
+        done = (None if self.hw_paused or self._identity_pending
+                else self.pipewire.force(name, value))
         if done is None:
             log.info("%s: SET %s = %r refused (PipeWire)", client.id, path,
                      value)
@@ -4683,6 +4775,11 @@ def seed_state_file(path: Path, legacy: Path) -> bool:
     a rename, because it may belong to another unit that used this index."""
     if path == legacy or path.exists() or not legacy.exists():
         return False
+    # Migrate the first unit only. A replacement at this index must not
+    # inherit the old unit's mix just because the legacy copy still exists.
+    prefix = legacy.name.removesuffix(".state.json")
+    if any(legacy.parent.glob(glob.escape(prefix) + "-*.state.json")):
+        return False
     try:
         path.parent.mkdir(exist_ok=True)
         shutil.copyfile(legacy, path)
@@ -4865,11 +4962,15 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     # Open hardware early (unless --no-hardware) so we can identify the attached
     # Apollo model and load the device map that matches it.
     backend = None
+    usb = False
     device_type = None
     public_type = None
     info = None
     if not args.no_hardware:
         backend = make_backend(args)
+        # USB has its own init-stamp grace period. Restarting on late USB
+        # discovery would reset that timer on each launch.
+        usb = hardware_usb is not None and isinstance(backend, hardware_usb.HardwareUSB)
         if backend.open():
             info = read_device_info(backend)
             if info:
@@ -4889,14 +4990,20 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
                       "opened (%s): check that the driver is loaded and the "
                       "node's permissions", args.device or "/dev/ua_apollo*")
             sys.exit(1)
+        elif usb:
+            log.warning("Waiting for the USB Apollo to finish initialization")
         else:
             # Keep the backend: the daemon follows the device and picks it
             # up when it appears (udev starts us on add; replug/reload)
-            log.warning("No hardware device found yet — waiting for "
-                        "/dev/ua_apollo* (DeviceOnline=false until it appears)")
+            log.warning("No hardware device found yet — waiting for %s. "
+                        "On first attachment the daemon exits for a restart "
+                        "(automatic under the supplied systemd service).",
+                        args.device or "/dev/ua_apollo*")
 
     index = device_index(backend.device_path if backend else args.device)
-    serial = state_serial(info)
+    binding = DeviceBinding.from_info(
+        index if backend and backend.connected else None, info)
+    slug, serial = binding.slug, binding.serial
     if args.port is None:
         args.port = DEFAULT_PORT + PORT_STRIDE * index
     if args.helper_port is None:
@@ -4962,21 +5069,13 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     if backend is not None:
         hw_router = HardwareRouter(
             backend, state, stereo_sends=args.stereo_sends,
-            input_buses=descriptor_input_buses(
-                find_descriptor(device_type, public_type)[0]
-                if device_type is not None else None),
-            model=descriptor_model(
-                find_descriptor(device_type, public_type)[0]
-                if device_type is not None else None))
+            input_buses=descriptor_input_buses(slug),
+            model=descriptor_model(slug))
         # Per-model facts (monitor taper, engine feature flags)
-        hw_router.set_model_data(load_descriptor(
-            find_descriptor(device_type)[0]
-            if device_type is not None else None))
+        hw_router.set_model_data(load_descriptor(slug))
         # The settle mute uses OutputsAttenuate, which only some mixer
         # types support (OUTPUTS_ATTENUATE_CLASSES)
-        hw_router.supports_outputs_attenuate = descriptor_mixer_class(
-            find_descriptor(device_type, public_type)[0]
-            if device_type is not None else None) \
+        hw_router.supports_outputs_attenuate = descriptor_mixer_class(slug) \
             in OUTPUTS_ATTENUATE_CLASSES
         log.info("Hardware backend: %s", backend.device_path)
         log.info("Safe mode: %s (monitor+preamp+analog bus enabled, "
@@ -5020,13 +5119,11 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
 
     # Initialize software metering (through PipeWire when it holds the
     # Apollo, else ALSA capture)
-    if not args.no_hardware and not args.no_metering:
+    if backend and (backend.connected or usb) and not args.no_metering:
         metering = make_meter(args.alsa_device, device_type,
                               backend.device_path
-                              if backend and backend.connected else None,
-                              model_desc=descriptor_json(
-                                  find_descriptor(device_type)[0]
-                                  if device_type is not None else None))
+                              if backend.connected else None,
+                              model_desc=descriptor_json(slug))
         metering.start()
     else:
         metering = NullMeter()
@@ -5038,6 +5135,7 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
                          helper_tree=helper_tree, metering=metering,
                          network_id=network_id,
                          loaded_map=None if args.device_map else device_map,
+                         startup_binding=binding if backend and not usb else None,
                          preserve_hardware=args.preserve_hardware,
                          sessions_dir=args.sessions_dir,
                          software_only=args.no_hardware,
@@ -5065,8 +5163,9 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     # Create WebSocket server (shares state tree + hw router)
     ws_server = None
     if ws_enabled and WsServer and HAS_WEBSOCKETS:
+        # WS clock changes use the same device identity check as TCP.
         ws_server = WsServer(
-            state, hw_router,
+            state, daemon if hw_router else None,
             host=args.host, port=args.ws_port,
             trace=args.trace,
             network_id=daemon.network_id,

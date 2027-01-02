@@ -108,6 +108,20 @@ default answer and skips the power-cycle pause and the test tone. `--skip-init` 
 hardware initialization and `--no-dkms` skips the DKMS setup. Each script leaves a log of
 its run and says where at the end (see below).
 
+### When a Thunderbolt Apollo is powered on or replaced
+
+The mixer waits for the device to finish initialization before sending saved
+settings. If the same unit returns, the mixer can reconnect in place. If the
+driver cannot report a previously known identity, the mixer stays offline and
+checks again.
+
+On the first attachment after an empty start or a change of device, the daemon
+exits with status 75 so that the device map, state file and meter reader load
+together. The supplied systemd units restart automatically. If you started
+`ua_mixer_daemon.py` by hand, run the same command again. The first device
+still uses the existing default state file. Switching units at that index can
+therefore recall a saved mix for the previous unit.
+
 ## USB Apollos
 
 The wizard installs the Thunderbolt driver. For an Apollo Solo USB, extract UA's files and run
