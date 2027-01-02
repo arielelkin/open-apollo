@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+cmake_minimum_required(VERSION 3.19)
+project(open_apollo_insert LANGUAGES NONE)
+
+option(BUILD_TESTING "Build the offline insert tests" OFF)
+if(BUILD_TESTING)
+    enable_language(CXX)
+    enable_testing()
+    add_executable(oa-insert-test tests/loop.cpp)
+    target_compile_features(oa-insert-test PRIVATE cxx_std_17)
+    target_include_directories(oa-insert-test PRIVATE .)
+    target_compile_options(oa-insert-test PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME sample-positions COMMAND oa-insert-test)
+    add_test(NAME classic-identities COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/catalog.cmake")
+endif()
