@@ -467,14 +467,13 @@ impl Driver {
             "key" => {
                 if crate::panel::observer(&*self.model).is_some() {
                     use winit::keyboard::NamedKey;
-                    if self.overlays.modal() {
-                        if arg(0)? == "escape" {
-                            self.overlays.dismiss_top(&mut *self.model);
-                            self.rebuild();
-                        }
+                    let modal = self.overlays.modal();
+                    if modal && arg(0)? == "escape" {
+                        self.overlays.dismiss_top(&mut *self.model);
+                        self.rebuild();
                         return Ok(());
                     }
-                    let filter = match arg(0)? {
+                    let filter = !modal && match arg(0)? {
                         "text" => self.panel_keyboard.filter(&mut self.mixer, Some(&args[1..].join(" "))),
                         "space" => self.panel_keyboard.filter(&mut self.mixer, Some(" ")),
                         "backspace" => self.panel_keyboard.filter(&mut self.mixer, None),
@@ -502,9 +501,15 @@ impl Driver {
                             self.rebuild();
                             return Ok(());
                         }
+                        _ if modal => return Ok(()),
                         _ => return Err(format!("unknown panel key {args:?}")),
                     };
                     if !self.interaction.is_dragging() && !keys.alt && !keys.cmd {
+                        if modal {
+                            self.overlays.modal_key(key, shift, false, &mut *self.model);
+                            self.rebuild();
+                            return Ok(());
+                        }
                         let actions = self.panel_keyboard.key(&self.frame.hits, key, shift);
                         self.apply(actions);
                     }

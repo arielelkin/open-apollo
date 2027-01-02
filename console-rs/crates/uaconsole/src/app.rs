@@ -1707,6 +1707,12 @@ impl App {
                         if self.overlays.dismiss_top(&mut *self.model) || self.overlays.input_editor.close_options()
                             || self.panel_keyboard.escape(&mut self.mixer) { self.changed(); }
                     } else if self.overlays.modal() {
+                        if (self.mods.is_empty() || self.mods == ModifiersState::SHIFT)
+                            && let Some(key) = crate::input::panel_key(&event.logical_key, &self.encoder_wheel)
+                            && self.overlays.modal_key(key, self.mods.shift_key(), event.repeat, &mut *self.model)
+                        {
+                            self.changed();
+                        }
                         return;
                     } else if !self.interaction.is_dragging()
                         && (self.mods.is_empty() || self.mods == ModifiersState::SHIFT)

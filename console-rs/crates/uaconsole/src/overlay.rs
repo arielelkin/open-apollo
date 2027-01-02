@@ -7,6 +7,7 @@
 use houston::{Rect, Rgba};
 use rack::model::InsertState;
 use rack::{Align, MixerModel, Ui};
+use winit::keyboard::NamedKey;
 
 /// Insert slot number used for the UNISON slot (`Control::Insert(255)`).
 pub const UNISON_SLOT: u8 = 255;
@@ -95,6 +96,9 @@ pub trait Panel {
     /// are dropped: panels hit-test their own [`PointerEvent`]s.
     fn build(&mut self, ui: &mut Ui, rect: Rect);
     fn pointer(&mut self, _ev: PointerEvent, _model: &mut dyn MixerModel) -> PanelResponse {
+        PanelResponse::Ignored
+    }
+    fn key_press(&mut self, _key: NamedKey, _shift: bool, _model: &mut dyn MixerModel) -> PanelResponse {
         PanelResponse::Ignored
     }
     /// Modal panels dim and block the mixer, and close on Escape or a click outside.
@@ -485,6 +489,16 @@ impl OverlayStack {
 
     pub fn modal(&self) -> bool {
         self.panels.last().is_some_and(|p| p.modal())
+    }
+
+    /// Modal edits are one step per press, independent of engine echo timing.
+    pub fn modal_key(&mut self, key: NamedKey, shift: bool, repeat: bool, model: &mut dyn MixerModel) -> bool {
+        if repeat || self.captured || !self.modal() { return false; }
+        match self.panels.last_mut().unwrap().key_press(key, shift, model) {
+            PanelResponse::Close => self.dismiss_top(model),
+            PanelResponse::Handled => true,
+            PanelResponse::Ignored => false,
+        }
     }
 
     /// Focus or scale changed while a modal editor held a gesture.

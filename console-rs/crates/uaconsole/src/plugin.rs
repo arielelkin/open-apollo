@@ -27,6 +27,7 @@ use rack::model::{InsertState, StripInfo};
 use rack::presets::{PresetCmd, PresetScope};
 use rack::{Action, Control, ControlId, Hit, Interaction, MixerModel, PluginWindowButton as B, Ui};
 use ua_engine::InsertPaths;
+use winit::keyboard::NamedKey;
 
 use crate::overlay::{Panel, PanelResponse, PluginHook, PointerEvent, UNISON_SLOT};
 use crate::panel::inserts;
@@ -192,6 +193,7 @@ impl PluginUiHook {
             snapshot,
             hits: Vec::new(),
             interaction: Interaction::default(),
+            row_focus: None,
             panel_gesture: false,
             meter_poll: MeterPoller::new(),
             origin: (0.0, 0.0),
@@ -227,6 +229,8 @@ pub struct WindowPanel {
     snapshot: ParamSnapshot,
     hits: Vec<Hit>,
     interaction: Interaction,
+    /// Parameter ordinal, independent of scrolling and the number of segments in a row.
+    row_focus: Option<u16>,
     /// A press went to the spec panel's own gestures (its moves and release follow it).
     panel_gesture: bool,
     /// The spec panel's meters (read-only VendorSpecific gets while the window is open).
@@ -270,11 +274,17 @@ impl WindowPanel {
                 let changed = slot.sync(store);
                 if let Some(editable) = &mut self.surface_editable {
                     *editable = slot.can_edit(store);
-                    if changed || !*editable { self.interaction.pointer_up(); }
+                    if changed || !*editable || slot.loading() {
+                        self.interaction.pointer_up();
+                        self.row_focus = None;
+                    }
                 }
                 self.window.loading = slot.loading();
                 self.window.loading_text = slot.loading_text(store).unwrap_or_default();
                 self.snapshot = ParamSnapshot::capture(&slot.view(store));
+                if self.row_focus.is_some_and(|k| !self.snapshot.writable(k)) {
+                    self.row_focus = None;
+                }
                 if let Some(p) = slot.power(store) {
                     self.window.chrome.power = p;
                 }
@@ -456,6 +466,15 @@ impl Panel for WindowPanel {
         let first = ui.hits.len();
         if let Some(editable) = self.surface_editable {
             inserts::parameters(ui, rect, &self.window, &self.snapshot, editable);
+            if let Some(k) = self.row_focus
+                && let Some(hit) = ui.hits[first..].iter().find(|h| matches!(h.id.control,
+                    Control::PluginParam(i) | Control::PluginStep(i, _) if i == k))
+            {
+                let row = Rect::new(rect.x, hit.rect.y - ui.abs(Rect::default()).y, rect.w - 6., hit.rect.h);
+                let amber = houston::Rgba::rgb8(255, 202, 109);
+                ui.fill(row, amber.with_alpha(0.14));
+                ui.fill(Rect { w: 3., ..row }, amber);
+            }
         } else {
             self.title_bar = self.window.build(ui, self.origin, &self.snapshot).title_bar;
         }
@@ -495,6 +514,61 @@ impl Panel for WindowPanel {
         &self.hits
     }
 
+    fn key_press(&mut self, key: NamedKey, shift: bool, model: &mut dyn MixerModel) -> PanelResponse {
+        use NamedKey::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Tab};
+        if !self.modal() || !matches!(key, Tab | ArrowUp | ArrowDown | ArrowLeft | ArrowRight) {
+            return PanelResponse::Ignored;
+        }
+        model.pump();
+        if !self.matches_plugin(&self.strip, self.slot, model) { return PanelResponse::Close; }
+        let previous = std::mem::take(&mut self.snapshot);
+        self.refresh(model);
+        if self.surface_editable != Some(true) || self.window.loading { return PanelResponse::Handled; }
+
+        if key == Tab {
+            let height = self.size().1 - inserts::PARAM_HEADER;
+            let Content::Generic(panel) = &mut self.window.content else { return PanelResponse::Ignored };
+            // Traverse the whole list, including rows outside the current viewport.
+            let rows = panel.rows(&self.snapshot);
+            let mut order: Vec<_> = rows.into_iter().enumerate().filter(|(_, k)| self.snapshot.writable(*k)).collect();
+            if shift { order.reverse(); }
+            let next = order.iter().position(|&(_, k)| Some(k) == self.row_focus)
+                .and_then(|i| order.get(i + 1)).or(order.first());
+            self.row_focus = next.map(|&(_, k)| k);
+            if let Some(&(i, _)) = next {
+                let row = plugin_ui::GenericPanel::row_layout(plugin_ui::generic::WIDTH, i).row;
+                panel.scroll_by(panel.scroll.clamp(row.max_y() - height, row.y) - panel.scroll, height, &self.snapshot);
+            }
+            return PanelResponse::Handled;
+        }
+
+        let Some(k) = self.row_focus else { return PanelResponse::Handled };
+        let p = &self.snapshot.params[&k];
+        let Some(value) = p.pending.or(p.value) else { return PanelResponse::Handled };
+        // A pending target may have become the readback since the last frame.
+        if previous.params.get(&k).and_then(|old| old.pending.or(old.value)) != Some(value) {
+            return PanelResponse::Handled;
+        }
+        let up = matches!(key, ArrowUp | ArrowRight);
+        let n = p.steps.len();
+        let id = |control| ControlId { strip: self.window.slot.clone(), control };
+        if n > 1 {
+            let at = plugin_ui::params::step_index(value, n);
+            let next = if up { (at + 1).min(n - 1) } else { at.saturating_sub(1) };
+            if next != at && let Ok(step) = u16::try_from(next) {
+                self.apply(&Action::Tap(id(Control::PluginStep(k, step))), model);
+            }
+        } else {
+            let delta = if shift { 0.001 } else { 0.01 };
+            let next = (value + if up { delta } else { -delta }).clamp(0., 1.);
+            if next != value {
+                self.apply(&Action::Set(id(Control::PluginParam(k)), next), model);
+            }
+        }
+        self.refresh(model);
+        PanelResponse::Handled
+    }
+
     fn pointer(&mut self, ev: PointerEvent, model: &mut dyn MixerModel) -> PanelResponse {
         let (dx, dy) = self.origin;
         if self.surface_editable.is_some() {
@@ -502,6 +576,9 @@ impl Panel for WindowPanel {
             if !self.matches_plugin(&self.strip, self.slot, model) {
                 self.close(model);
                 return PanelResponse::Close;
+            }
+            if matches!(ev, PointerEvent::Down { .. } | PointerEvent::Wheel { .. }) {
+                self.row_focus = None;
             }
             let (x, y) = ev.pos();
             if !x.is_finite() || !y.is_finite() {
@@ -895,14 +972,8 @@ mod tests {
         assert_eq!(panel.pointer(PointerEvent::Down { x, y, double: false }, &mut model), PanelResponse::Handled);
     }
 
-    #[test]
-    fn stock_window_reopens_same_named_load_without_carrying_over_a_drag() {
-        use crate::overlay::{OverlayStack, Routed};
-        use std::time::{Duration, Instant};
-        use ua_engine::{MockEngine, MockOptions, Property, Tree};
-
-        const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        const NEXT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    fn stock_slot() -> (InsertPaths, ua_engine::Tree) {
+        use ua_engine::{Property, Tree};
         let slot = InsertPaths::from_slot("/devices/0/inputs/0/effects/0");
         let mut tree = Tree::new();
         for path in ["/NativePluginHosting", "/devices/0/DeviceOnline", "/devices/0/inputs/0/Active"] {
@@ -919,6 +990,124 @@ mod tests {
         tree.set_value(&slot.parameter(0).name(), "Drive".into());
         tree.set_property(&slot.parameter(0).normalized(), Property::from_json(
             &r#"{"type":"float","value":0.4}"#.parse().unwrap()));
+        (slot, tree)
+    }
+
+    #[test]
+    fn stock_modal_keys_scroll_skip_disabled_rows_and_stop_at_replacement() {
+        use std::time::{Duration, Instant};
+        use ua_engine::{MockEngine, MockOptions, Property};
+        use winit::keyboard::NamedKey::{ArrowRight, ArrowUp, Tab};
+
+        let (slot, mut tree) = stock_slot();
+        let load = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        tree.set_value(&slot.load_id(), load.into());
+        tree.set_value(&slot.latency(), 24.0.into());
+        tree.set_value("/devices/0/inputs/0/preamps/0/Gain", 12.0.into());
+        for i in 1..19 {
+            tree.set_value(&slot.parameter(i).name(), "Meter".into());
+            tree.set_property(&slot.parameter(i).normalized(), Property::from_json(
+                &r#"{"type":"float","enabled":false,"value":0.1}"#.parse().unwrap()));
+        }
+        let mode = slot.parameter(19);
+        tree.set_value(&mode.name(), "Mode".into());
+        tree.set_property(&mode.normalized(), Property::from_json(
+            &r#"{"type":"float","value":0.0}"#.parse().unwrap()));
+        tree.set_property(&mode.step(), Property::from_json(
+            &r#"{"type":"string","value":"A","values":["A","B","C"]}"#.parse().unwrap()));
+
+        let server = MockEngine::start(tree, MockOptions::default()).unwrap();
+        let mut m = EngineMixer::connect(server.endpoint(), true);
+        m.select_panel_device(0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let direct = loop {
+            m.pump();
+            if let Some(id) = inserts::direct_edit(&m, 0, &m.surface_inserts(0)) { break Action::Tap(id); }
+            assert!(Instant::now() < deadline, "no published insert");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let assets = assets();
+        let mut stack = crate::panel::overlays(&assets, &m);
+        let mut view = rack::ViewState::default();
+        let area = Rect::new(0., 0., 960., 508.);
+        assert!(stack.route_panel(&mut m, &mut view, &direct));
+        assert!(stack.dismiss_top(&mut m));
+        assert!(stack.route_panel(&mut m, &mut view, &direct));
+        let rev = m.store().node_revision();
+        stack.sync(&mut m);
+        while m.store().node_revision() == rev {
+            m.pump();
+            assert!(Instant::now() < deadline, "slot refresh");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stack.build(&mut Ui::new(&assets), area);
+        assert!(!stack.top_hits().iter().any(|h| matches!(h.id.control, Control::PluginStep(..))));
+        stack.modal_key(Tab, true, false, &mut m);
+        let mut ui = Ui::new(&assets);
+        stack.build(&mut ui, area);
+        let step = stack.top_hits().iter().find(|h| h.id.control == Control::PluginStep(19, 1)).unwrap();
+        assert!(ui.list.items.iter().any(|item| matches!(item,
+            rack::Draw::Fill { rect, .. } if rect.w == 3. && rect.y == step.rect.y)));
+        stack.modal_key(ArrowRight, false, false, &mut m);
+        assert_eq!(m.store().pending_plugin_value(&slot, load, 19), Some(0.5));
+        stack.modal_key(Tab, false, false, &mut m);
+        stack.build(&mut Ui::new(&assets), area);
+        assert!(stack.top_hits().iter().any(|h| h.id.control == Control::PluginParam(0)));
+        stack.modal_key(ArrowUp, true, true, &mut m);
+        assert_eq!(m.store().pending_plugin_value(&slot, load, 0), None);
+        stack.modal_key(Tab, false, false, &mut m); // Skip all the disabled meters.
+        stack.build(&mut Ui::new(&assets), area);
+        assert!(stack.top_hits().iter().any(|h| h.id.control == Control::PluginStep(19, 1)));
+        stack.modal_key(Tab, true, false, &mut m);
+        stack.modal_key(ArrowUp, true, false, &mut m);
+        assert_eq!(m.store().pending_plugin_value(&slot, load, 0), Some(0.401));
+        stack.cancel_modal_drag(&mut m);
+        assert!(!stack.modal_key(ArrowUp, true, true, &mut m));
+        assert_eq!(m.store().pending_plugin_value(&slot, load, 0), Some(0.401));
+
+        // Neither a rounded echo nor a competing turn starts another edit.
+        let path = slot.parameter(0).normalized();
+        while m.store().pending_plugin_value(&slot, load, 0).is_some() {
+            m.pump();
+            assert!(Instant::now() < deadline, "parameter readback");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for value in [(0.401_f64 * 32768.).round() / 32768., 0.75] {
+            server.push(&path, value);
+            while m.store().value(&path).and_then(|v| v.as_f64()) != Some(value) {
+                m.pump();
+                assert!(Instant::now() < deadline, "parameter update");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            stack.sync(&mut m);
+            assert!(!stack.modal_key(ArrowUp, true, true, &mut m));
+            assert_eq!(m.store().pending_plugin_value(&slot, load, 0), None);
+        }
+        stack.modal_key(ArrowUp, false, false, &mut m);
+        assert_eq!(m.store().pending_plugin_value(&slot, load, 0), Some(0.76));
+        let replacement = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        server.push(&slot.load_id(), replacement);
+        while m.store().native_plugin_load(&slot) != Some(replacement) {
+            m.pump();
+            assert!(Instant::now() < deadline, "replacement load");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!stack.modal_key(ArrowUp, true, true, &mut m));
+        stack.modal_key(ArrowUp, true, false, &mut m);
+        assert!(!stack.modal());
+        assert_eq!(m.store().pending_plugin_value(&slot, replacement, 0), None);
+        assert_eq!(m.store().retained_subscriptions().count(), 0);
+    }
+
+    #[test]
+    fn stock_window_reopens_same_named_load_without_carrying_over_a_drag() {
+        use crate::overlay::{OverlayStack, Routed};
+        use std::time::{Duration, Instant};
+        use ua_engine::{MockEngine, MockOptions};
+
+        const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const NEXT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let (slot, tree) = stock_slot();
         let server = MockEngine::start(tree, MockOptions::default()).unwrap();
         let mut model = EngineMixer::connect(server.endpoint(), true);
         let deadline = Instant::now() + Duration::from_secs(10);

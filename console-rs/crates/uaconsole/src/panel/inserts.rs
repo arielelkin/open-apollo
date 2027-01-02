@@ -354,7 +354,7 @@ pub fn parameters(ui: &mut Ui, rect: Rect, window: &plugin_ui::PluginWindow,
     let close = header.inset(header.w - 60., 4., 4., 4.);
     ui.fill(header, CARD);
     fit_label(ui, header.inset(12., 0., 223., 0.), &window.chrome.title, 15., TEXT, Align::Left);
-    let note = if editable { "Drag up/down to adjust" } else { "Read only" };
+    let note = if editable { "Drag or Tab + arrows" } else { "Read only" };
     label(ui, header.inset(header.w - 220., 0., 72., 0.), note, 12., DIM, Align::Right);
     ui.fill(close, LINE);
     label(ui, close, "Close", 12., TEXT, Align::Center);
