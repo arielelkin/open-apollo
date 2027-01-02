@@ -24,6 +24,9 @@ folder (console-rs/tools/drive/fixtures/catalogue is a synthetic one), so
 the plug-in browser has rows.  --native-slots also publishes native hosting's
 capability properties for that catalogue (NATIVE-HOSTING.md): "UAD Test Comp"
 loads stereo only and "UAD Test EQ" mono only, on inputs 1-4; the rest none.
+--loaded-native starts with a synthetic insert on input 1. Gain (parameter 0)
+rounds to hundredths and moves Echo (parameter 1). The log includes completed
+native SET transactions, their if_plugin guard and published readback.
 --pipewire-fixture FILE serves that pw-dump JSON as the PipeWire the daemon
 polls (Settings › PIPEWIRE; tests/fixtures/pipewire_dump.json is a synthetic
 one); its pw-metadata writes are logged as {"hw": "pw-metadata", ...} and
@@ -58,6 +61,7 @@ from ua_mixer_daemon import (MixerDaemon, apply_runtime_properties,  # noqa: E40
 
 DEVICE_MAP = ENGINE_DIR / "device_maps" / "device_map_apollo_x4.json"
 MODEL = "apollo-x4"
+NATIVE_SLOT = "/devices/0/inputs/0/effects/0"
 RATE_INDEX = {44100: 1, 48000: 2, 88200: 3, 96000: 4, 176400: 5, 192000: 6}
 
 # Never a real daemon's port: 4710/4720/4721 plus 100 per device index
@@ -241,6 +245,53 @@ def plugin_loads(daemon, delay, refused, loading="Loading"):
     daemon._handle_set = set_
 
 
+def native_fixture(state):
+    """Use the native coordinator and publication path with in-memory I/O."""
+    from helper_tree import HelperTree
+    from plugin_native import NativePluginBackend
+    from plugin_publication import Publisher
+    from plugin_transactions import PluginTransactions
+    from synthetic_native import Coupled, Driver
+
+    class Insert(Coupled):
+        slot = NATIVE_SLOT
+
+        def create_arguments(self):
+            return dict(super().create_arguments(), input_pair=(0, 32))
+
+        def initial(self, lease):
+            loaded = super().initial(lease)
+            for parameter, name in zip(loaded.parameters, ("Gain", "Echo")):
+                props = parameter["properties"]
+                props["Name"]["value"] = name
+                props["NormalizedValue"]["read_only"] = name == "Echo"
+            return loaded
+
+    helper = HelperTree()
+    publisher = Publisher(state, helper, owner="synthetic")
+    backend = NativePluginBackend(publisher, Driver(), Insert())
+    return helper, PluginTransactions(publisher, backend)
+
+
+def load_native(daemon, log):
+    slot = NATIVE_SLOT
+    daemon._publish_native_capabilities()
+    result = daemon.plugin_lifecycle.transactions.load(slot, "synthetic")
+    if not result.committed:
+        raise RuntimeError(f"Synthetic insert load failed: {result}")
+    daemon._publish_plugin_commit(result.events)
+    finish = daemon._finish_plugin_set
+
+    def record(client, path, cmd, params, result):
+        finish(client, path, cmd, params, result)
+        log({"native": "set", "path": path, "if_plugin": params.get("if_plugin"),
+             "value": cmd.value, "actual": daemon.state.get_value(path),
+             "echo": daemon.state.get_value(slot + "/parameters/1/NormalizedValue"),
+             "committed": result.committed})
+
+    daemon._finish_plugin_set = record
+
+
 def panel_fixture(scratch, port, log):
     """Run the real observer against a repeating synthetic mixer_state sample."""
     import panel_readback
@@ -292,6 +343,8 @@ def main():
     parser.add_argument("--catalogue", type=Path,
                         help="overlay this ua-catalogue folder (a synthetic "
                              "one for browser tests; see ua_catalogue.py)")
+    parser.add_argument("--loaded-native", action="store_true",
+                        help="host a synthetic coupled insert on input 1")
     parser.add_argument("--native-slots", action="store_true",
                         help="publish native slot lists for the synthetic "
                              "catalogue (stereo-only and mono-only bundles)")
@@ -356,9 +409,11 @@ def main():
         "fake-hw-log", lambda path, value: log({"tree": path, "value": value}))
 
     scratch = tempfile.TemporaryDirectory(prefix="fake-hw-daemon-")
+    helper, transactions = native_fixture(state) if args.loaded_native else (None, None)
     daemon = MixerDaemon(state, router, "127.0.0.1", args.port, helper_port=0,
                          sessions_dir=Path(scratch.name) / "sessions",
                          presets_dir=Path(scratch.name) / "presets",
+                         helper_tree=helper, plugin_transactions=transactions,
                          catalogue=catalogue)
     daemon.model_data = router.model_data
     # snapshots and the daemon's own presets live in the scratch dir too
@@ -371,7 +426,10 @@ def main():
         run=pw.run if pw else lambda cmd, env: None,
         locate=lambda card: ({}, "pipewire (4242)" if pw else ""))
     daemon._publish_pipewire(daemon.pipewire.poll())
-    plugin_loads(daemon, args.load_delay, args.refuse_load, args.loading_status)
+    if args.loaded_native:
+        load_native(daemon, log)
+    else:
+        plugin_loads(daemon, args.load_delay, args.refuse_load, args.loading_status)
     for item in args.root_prop:
         name, _, raw = item.partition("=")
         value = {"true": True, "false": False}.get(raw, int(raw) if raw.isdigit() else raw)

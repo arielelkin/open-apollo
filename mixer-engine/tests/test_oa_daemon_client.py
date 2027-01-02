@@ -604,3 +604,114 @@ def test_mute_on_rejects_bad_offer(client, monkeypatch, capsys, observer, mute_o
     else:
         with pytest.raises(BlockingIOError):
             listener.accept()
+
+
+@pytest.fixture
+def native_plugin():
+    from test_plugin_native import model, SLOT, FIELD, Coupled
+    from ua_mixer_daemon import MixerDaemon
+
+    state, helper, _, provider, _, tx = model(provider_class=Coupled)
+    daemon = MixerDaemon(state, None, helper_tree=helper, plugin_transactions=tx)
+    daemon._publish_license("/devices/0/DeviceOnline", True, "bool")
+    assert tx.load(SLOT, provider.name).committed
+    return daemon, SLOT + "/" + FIELD, state.get_value(SLOT + "/PluginLoadId")
+
+
+def test_guarded_plugin_readback(client, native_plugin, monkeypatch, capsys):
+    daemon, path, load = native_plugin
+    assert dispatch(client, monkeypatch, daemon, "get", "--plugin", path) == 0
+    before = json.loads(capsys.readouterr().out)
+    assert before["PluginLoadId"] == load
+    assert before["NormalizedValue"] == .5
+    assert before["Name"] == "Synthetic" and before["EffectName"] == "synthetic"
+    sent = []
+    assert dispatch(client, monkeypatch, daemon, "set", "--if-plugin", load, path,
+                    "0.701", after_send=sent.append) == 0
+    assert len(sent) == 3 and sent[0] != sent[2]
+    assert sent[1] == f"set {path}?if_plugin={load}&func_id=1 0.701"
+    assert json.loads(capsys.readouterr().out) == dict(before, NormalizedValue=.7, StringValue="70")
+
+
+@pytest.mark.parametrize("reason", ["offline", "disabled", "empty", "older", "mismatch", "missing"])
+def test_manual_guard_requires_live_snapshot(client, native_plugin, capsys, reason):
+    daemon, path, load = native_plugin
+    slot = path.split("/parameters")[0]
+    state = daemon.state
+    if reason == "offline":
+        daemon._publish_license("/devices/0/DeviceOnline", False, "bool")
+    elif reason == "disabled":
+        daemon._publish_license("/NativePluginHosting", False, "bool")
+    elif reason == "empty":
+        state.get_prop_dict(slot + "/Power")["value"] = False
+    elif reason == "older":
+        state.get_prop_dict(slot + "/PluginLoadId").clear()
+    elif reason == "mismatch":
+        load = "0" * 32
+    else:
+        path = path.replace("/parameters/0", "/parameters/100")
+    srv = Server(lambda cmd: [{"path": "/", "parameters": {"func_id": 8},
+                               "data": state.get("/", recursive=True)}])
+    assert run(client, srv, "set", f"{path}/value?if_plugin={load}&func_id=7", "0.4") == 1
+    assert len(srv.commands) == 1 and srv.commands[0].startswith("get /?")
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("reason", ["openapollo.stale_plugin", "openapollo.superseded",
+                                     "reloaded", "untagged"])
+def test_failed_guard_never_retries_or_prints_echo(client, native_plugin, capsys, reason):
+    daemon, path, load = native_plugin
+    path += "/value"
+    target = f"{path}?if_plugin={load}&func_id=7"
+
+    def reply(cmd):
+        if cmd.startswith("set "):
+            params = {"func_id": 7, "if_plugin": load}
+            if reason.startswith("openapollo."):
+                return [{"path": path, "parameters": params, "error": reason}]
+            if reason == "untagged":
+                return [{"path": path, "data": .4}, None]
+            daemon.state.get_prop_dict(path.split("/parameters")[0] + "/PluginLoadId")["value"] = "0" * 32
+            return [{"path": path, "parameters": params, "data": .4}]
+        tag = int(cmd.split("func_id=")[1])
+        return [{"path": "/", "parameters": {"func_id": tag}, "data": daemon.state.get("/", recursive=True)}]
+
+    srv = Server(reply)
+    assert run(client, srv, "set", target, "0.4") == 1
+    result = capsys.readouterr()
+    assert not result.out and result.err
+    if reason.startswith("openapollo."):
+        assert reason in result.err
+    assert [cmd for cmd in srv.commands if cmd.startswith("set ")] == [f"set {target} 0.4"]
+    assert len(srv.commands) == (3 if reason == "reloaded" else 2)
+
+
+@pytest.mark.parametrize("suffix,value", [
+    ("?if_plugin=", "0"), ("?if_plugin=wrong", "0"),
+    ("?if_plugin={id}&if_plugin={id}", "0"), ("?if_plugin={id}", "nan"),
+    ("?if_plugin={id}", "1.1"), ("/Power?if_plugin={id}", "0"),
+])
+def test_bad_guard_rejected_before_connection(client, monkeypatch, suffix, value):
+    monkeypatch.setattr(client, "Conn", lambda *_: pytest.fail("unexpected connection"))
+    path = "/devices/0/inputs/2/effects/0/parameters/0/NormalizedValue"
+    with pytest.raises(SystemExit) as exc:
+        client.main(["set", path + suffix.format(id="a" * 32), value])
+    assert exc.value.code == 2
+
+
+def test_guard_option_and_query_cannot_be_combined(client, monkeypatch):
+    monkeypatch.setattr(client, "Conn", lambda *_: pytest.fail("unexpected connection"))
+    path = "/devices/0/inputs/2/effects/0/parameters/0/NormalizedValue"
+    load = "a" * 32
+    with pytest.raises(SystemExit) as exc:
+        client.main(["set", "--if-plugin", load, f"{path}?if_plugin={load}", "0.5"])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("options", [[], ["--plugin"]])
+def test_plugin_get_never_silently_ignores_a_guard(client, monkeypatch, options):
+    monkeypatch.setattr(client, "Conn", lambda *_: pytest.fail("unexpected connection"))
+    path = "/devices/0/inputs/2/effects/0/parameters/0/NormalizedValue"
+    with pytest.raises(SystemExit) as exc:
+        client.main(["get", *options, f"{path}?if_plugin={'a' * 32}"])
+    assert exc.value.code == 2

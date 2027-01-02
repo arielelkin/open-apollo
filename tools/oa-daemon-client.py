@@ -3,6 +3,8 @@
 
     oa-daemon-client.py set PATH VALUE     set a control, print the echo
     oa-daemon-client.py get PATH           print the value at PATH
+    oa-daemon-client.py get --plugin PATH  inspect a live input NormalizedValue
+    oa-daemon-client.py set --if-plugin ID PATH VALUE  edit that load and print readback
     oa-daemon-client.py watch [--for SECONDS] PATH...   subscribe, print pushes
     oa-daemon-client.py panel --mute-on /absolute/owner.sock [--json]
     oa-daemon-client.py panel [--device INDEX] [--meters] [--watch] [--json]
@@ -29,7 +31,11 @@ Host and port: --host/--port, or OA_DAEMON_HOST / OA_DAEMON_PORT; the
 default port is 4711 (the daemon itself defaults to 4710 for /dev/ua_apollo0;
 pass --port 4710 for a stock start).  A second Apollo is 100 higher per index.
 
-VALUE is sent as given: true/false, a number, or a string (quote a string
+Guarded SET accepts a normalized number from 0 to 1 and the PluginLoadId
+from get --plugin. It checks the load again before writing and prints a
+fresh parameter snapshot after the echo. A failed readback cannot undo a SET.
+
+For ordinary SET, VALUE is sent as given: true/false, a number, or a string (quote a string
 that contains spaces).  get and set require a numeric func_id echo and
 ignore unsolicited pushes. An echo confirms a daemon reply only. Exit status: 0 ok,
 1 the daemon answered with an error or nothing came back, 2 usage/connection.
@@ -138,6 +144,76 @@ def cmd_request(conn: Conn, args) -> int:
     else:
         print(json.dumps(msg["data"]))
     return int(failed)
+
+
+PLUGIN_FILTER = ("NativePluginHosting,DeviceOnline,Power,PluginLoadId,EffectName,"
+                 "Name,NormalizedValue,StringValue,StepValue")
+
+
+def plugin_snapshot(conn, args, tag):
+    """Check hosting, load and parameter together, including after a tagged SET."""
+    target = f"/?recursive=1&propfilter={PLUGIN_FILTER}&func_id={tag}"
+    reply = request(conn, "get", target, args.timeout)
+    if not reply or "error" in reply:
+        raise ValueError(f"plug-in snapshot unavailable ({show(reply)})")
+    root = reply["data"]
+    device, channel, insert, index = args.plugin_indices
+    tree = root["children"]["devices"]["children"][device]
+    if root["properties"]["NativePluginHosting"]["value"] is not True:
+        raise ValueError("native plug-in hosting disabled")
+    if tree["properties"]["DeviceOnline"]["value"] is not True:
+        raise ValueError("device offline")
+    row = tree["children"]["inputs"]["children"][channel]
+    slot = row["children"]["effects"]["children"][insert]
+    props = slot["properties"]
+    lease = props["PluginLoadId"]
+    load_id = lease["value"]
+    if (props["Power"]["value"] is not True or lease.get("readonly") is not True
+            or lease.get("type") != "string" or not re.fullmatch("[0-9a-f]{32}", load_id)
+            or (args.if_plugin is not None and load_id != args.if_plugin)):
+        raise ValueError("inactive or stale plug-in load")
+    param = slot["children"]["parameters"]["children"][index]["properties"]
+    norm = param["NormalizedValue"]
+    if norm.get("type") != "float" or norm.get("readonly") or norm.get("read_only"):
+        raise ValueError("expected a writable normalized parameter")
+    value = norm["value"]
+    effect = props["EffectName"]["value"]
+    name, text = param["Name"]["value"], param["StringValue"]["value"]
+    if (not effect or not all(isinstance(s, str) for s in (effect, name, text))
+            or type(value) not in (int, float) or not 0 <= value <= 1):
+        raise ValueError("invalid plug-in parameter")
+    result = dict(path=args.path, PluginLoadId=load_id, EffectName=effect,
+                  Name=name, NormalizedValue=value, StringValue=text)
+    if "StepValue" in param:
+        step = param["StepValue"]["value"]
+        if type(step) not in (int, str):
+            raise ValueError("invalid StepValue")
+        result["StepValue"] = step
+    return result
+
+
+def cmd_plugin(conn, args):
+    stage = "inspection"
+    try:
+        snapshot = plugin_snapshot(conn, args, args.tag + 1)
+        if args.verb == "set":
+            target = f"{args.path}?if_plugin={args.if_plugin}&func_id={args.tag}"
+            reply = request(conn, "set", target, args.timeout, args.value)
+            if reply is None:
+                return 1
+            if "error" in reply:
+                print(show(reply), file=sys.stderr)
+                return 1
+            stage = "confirmation after SET (outcome unknown)"
+            if (reply["parameters"].get("if_plugin") != args.if_plugin
+                    or type(reply["data"]) not in (int, float) or reply["data"] != args.value):
+                raise ValueError("invalid guarded SET reply")
+            snapshot = plugin_snapshot(conn, args, args.tag + 2)
+    except (AttributeError, KeyError, TypeError, ValueError) as e:
+        print(f"plug-in {stage} failed ({e})", file=sys.stderr)
+        return 1
+    print(show(snapshot))
+    return 0
 
 
 def cmd_watch(conn: Conn, args) -> int:
@@ -476,11 +552,16 @@ def main(argv=None) -> int:
                    help="daemon port (client default 4711, stock mixer 4710)")
     p.add_argument("--timeout", type=float,
                    help="reply timeout in seconds (default 1, or 4 for --mute-on)")
+    p.set_defaults(plugin=False, if_plugin=None)
     sub = p.add_subparsers(dest="verb", required=True)
-    s = sub.add_parser("set", help="set PATH VALUE")
+    s = sub.add_parser("set", allow_abbrev=False, help="set PATH VALUE")
+    s.add_argument("--if-plugin", action="append", metavar="ID",
+                   help="require this PluginLoadId for an input NormalizedValue and print readback")
     s.add_argument("path")
     s.add_argument("value")
-    g = sub.add_parser("get", help="get PATH")
+    g = sub.add_parser("get", allow_abbrev=False, help="get PATH")
+    g.add_argument("--plugin", action="store_true",
+                   help="inspect a live input NormalizedValue and its PluginLoadId")
     g.add_argument("path")
     w = sub.add_parser("watch", help="watch PATH... (Ctrl-C to stop)")
     w.add_argument("paths", nargs="+")
@@ -506,16 +587,43 @@ def main(argv=None) -> int:
         p.error("expected a port from 1 to 65535")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         p.error("--timeout must be positive and finite")
+    handler = {"set": cmd_request, "get": cmd_request,
+               "watch": cmd_watch, "panel": cmd_panel}[args.verb]
     if args.verb in ("get", "set"):
         path, _, query = args.path.partition("?")
         if not path or (args.verb == "set" and any(c.isspace() for c in args.path)):
             p.error("expected a control path")
-        tags = parse_qs(query, keep_blank_values=True).get("func_id", ["1"])
+        params = parse_qs(query, keep_blank_values=True)
+        tags = params.get("func_id", ["1"])
         try:
             tag, = tags
-            int(tag)
+            args.tag = int(tag)
         except ValueError:
             p.error("expected one integer func_id")
+
+        if args.verb == "set":
+            guards = (args.if_plugin or []) + params.get("if_plugin", [])
+            if len(guards) > 1:
+                p.error("expected a single if_plugin")
+            args.if_plugin = guards[0] if guards else None
+        elif "if_plugin" in params:
+            p.error("if_plugin applies to SET only")
+        if args.plugin or args.if_plugin is not None:
+            handler = cmd_plugin
+            match = re.fullmatch(r"/devices/([0-9]+)/inputs/([0-9]+)/effects/([0-9]+)/"
+                                 r"parameters/([0-9]+)/NormalizedValue(?:/value)?", path)
+            if not match or params.keys() - {"func_id", "if_plugin"}:
+                p.error("expected an input insert NormalizedValue path")
+            args.path, args.plugin_indices = path, match.groups()
+            if args.verb == "set":
+                if not re.fullmatch("[0-9a-f]{32}", args.if_plugin):
+                    p.error("expected a PluginLoadId of 32 lowercase hex digits")
+                try:
+                    args.value = float(args.value)
+                    if not 0 <= args.value <= 1:
+                        raise ValueError
+                except ValueError:
+                    p.error("expected a normalized number from 0 to 1")
 
     try:
         conn = Conn(args.host, args.port, args.timeout)
@@ -525,8 +633,7 @@ def main(argv=None) -> int:
         return 2
     with conn.sock:
         try:
-            return {"set": cmd_request, "get": cmd_request,
-                    "watch": cmd_watch, "panel": cmd_panel}[args.verb](conn, args)
+            return handler(conn, args)
         except (OSError, ValueError) as e:
             detail = " (SET outcome unknown)" if args.verb == "set" else ""
             print(f"mixer communication failed ({e}){detail}", file=sys.stderr)

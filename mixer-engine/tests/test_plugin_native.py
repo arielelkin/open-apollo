@@ -1,102 +1,20 @@
 """Native adapter and real daemon dispatch over synthetic, socket-free I/O."""
 import asyncio
 import copy
-import errno
 import json
 from unittest.mock import Mock
 
 import pytest
 
-from plugin_driver import NativeInstance
-from plugin_native import ControlPlan, NativePluginBackend, register_native
+from plugin_native import NativePluginBackend, register_native
 from plugin_publication import LoadedPlugin, Publisher
 from plugin_transactions import PluginTransactions
 from protocol import Command
 from state_tree import StateTree
 from helper_tree import HelperTree
 from plugin_test_support import MemoryWriter
+from synthetic_native import Coupled, Driver, FIELD, Provider, SLOT
 from ua_mixer_daemon import MixerClient, MixerDaemon
-
-SLOT = '/devices/0/inputs/2/effects/0'
-FIELD = 'parameters/0/NormalizedValue'
-
-
-class Driver:
-    def __init__(self):
-        self.calls = []
-        self.word = 50
-        self.valid = True
-        self.fail = None
-        self.mismatch = False
-
-    def invalidate(self):
-        self.valid = False
-
-    def create(self, **arguments):
-        self.calls.append('create')
-        if self.fail == 'create':
-            self.invalidate()
-            raise OSError(errno.EFAULT, 'synthetic copy failure')
-        return NativeInstance(7, 1, 23)
-
-    def service(self, native, *, writes=(), read=None):
-        if not self.valid:
-            raise OSError(errno.ESTALE, 'invalidated')
-        self.calls.append('write' if writes else 'read')
-        if self.fail == 'service':
-            self.invalidate()
-            raise OSError(errno.ETIMEDOUT, 'synthetic timeout')
-        if writes:
-            self.word = writes[-1]
-            return ()
-        return (self.word + int(self.mismatch),)
-
-    def destroy(self, native):
-        self.calls.append('destroy')
-        if not self.valid or self.fail == 'destroy':
-            self.invalidate()
-            raise OSError(errno.ETIMEDOUT, 'synthetic retirement failure')
-
-
-class Provider:
-    slot, name, sample_rate = SLOT, 'synthetic', 48000
-
-    def reset(self):
-        self.word = 50
-
-    def observations(self):
-        return ((0, 0, (self.word,)),)
-
-    def create_arguments(self):
-        return dict(render_id=0x806, resources=(bytes(32),),
-                    private_rows=((1, 8, 0xFFFFFFFF, 0),), dsp=1,
-                    input_pair=(2, 32), commands=(0x00140004, 0, 0, 50))
-
-    def initial(self, lease):
-        return LoadedPlugin(self.name, lease, True, 0, ({'id': 0, 'properties': {
-            'type': {'type': 'string', 'value': 'parameter'},
-            'Name': {'type': 'string', 'value': 'Synthetic'},
-            'NormalizedValue': {'type': 'float', 'value': 0.5},
-            'StringValue': {'type': 'string', 'value': '50'},
-        }},))
-
-    def plan(self, field, word):
-        if field != FIELD:
-            raise ValueError('unsupported synthetic control')
-        return ControlPlan((0x00140004, 0, 0, word), ((0, 0, (word,)),),
-                           {'NormalizedValue': word / 100, 'StringValue': str(word)}, word)
-
-    def snapshot(self, field):
-        return self.plan(field, self.word)
-
-    def plan_control(self, field, value):
-        return self.plan(field, round(value * 100))
-
-    def plan_restore(self, prior, proposal):
-        return copy.deepcopy(prior)
-
-    def accept(self, plan):
-        self.word = plan.state
 
 
 def model(fault=None, provider_class=Provider):
@@ -346,44 +264,25 @@ def test_meter_reads_answer_ids_inside_the_effect_rows_only():
     assert driver.calls == []
 
 
-class Coupled(Provider):
-    """Two parameters; writing parameter 0 also moves parameter 1 (a Sync-style switch)."""
-
-    def __init__(self):
-        self.words = [50, 10]
-
-    def initial(self, lease):
-        loaded = super().initial(lease)
-        second = copy.deepcopy(loaded.parameters[0])
-        second['id'] = 1
-        second['properties']['NormalizedValue']['value'] = 0.1
-        second['properties']['StringValue']['value'] = '10'
-        return LoadedPlugin(loaded.name, lease, True, 0, loaded.parameters + (second,))
-
-    def _values(self, word):
-        return {'NormalizedValue': word / 100, 'StringValue': str(word)}
-
-    def plan(self, field, word, seen=None):
-        # the fake driver has one shared word; `seen` is what it reads back for this plan
-        return ControlPlan((0x00140004, 0, 0, word), ((0, 0, (word if seen is None else seen,)),),
-                           self._values(word), (int(field.split('/')[1]), word))
-
-    def snapshot(self, field):
-        index = int(field.split('/')[1])
-        return self.plan(field, self.words[index], self.words[0])
-
-    def accept(self, plan):
-        index, word = plan.state
-        self.words[index] = word
-        if index == 0:
-            self.words[1] = word // 5
-
-    def current_values(self, field):
-        return self._values(self.words[int(field.split('/')[1])])
-
-
 class Uncoupled(Coupled):
     current_values = None  # provider without the optional hook
+
+
+def test_read_only_peer_refusal_leaves_primary_control_editable():
+    class Observed(Coupled):
+        def initial(self, lease):
+            plugin = super().initial(lease)
+            plugin.parameters[1]['properties']['NormalizedValue']['read_only'] = True
+            return plugin
+
+    state, _, driver, provider, _, tx = model(provider_class=Observed)
+    assert tx.load(SLOT, provider.name).committed
+    before = list(driver.calls)
+    second = 'parameters/1/NormalizedValue'
+    assert tx.control(SLOT, second, 0.3).error == 'openapollo.plugin_read_only'
+    assert driver.calls == before
+    assert tx.control(SLOT, FIELD, 0.4).committed
+    assert state.get_value(SLOT + '/' + second) == 0.08
 
 
 def test_coupled_parameter_is_published_and_next_control_succeeds():
@@ -396,6 +295,14 @@ def test_coupled_parameter_is_published_and_next_control_succeeds():
     result = tx.control(SLOT, 'parameters/1/NormalizedValue', 0.3)
     assert result.committed and not result.error
     assert state.get_value(second) == 0.3
+    assert tx.control(SLOT, FIELD, 0.4).committed
+    assert state.get_value(second) == 0.08
+    assert tx.unload(SLOT).committed
+    assert tx.load(SLOT, provider.name).committed
+    assert provider.words == [50, 10] and driver.word == 50
+    assert state.get_value(second) == 0.1
+    assert tx.control(SLOT, FIELD, 0.4).committed
+    assert state.get_value(second) == 0.08
 
 
 def test_provider_without_current_values_publishes_no_coupled_change():
