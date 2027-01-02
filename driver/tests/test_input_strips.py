@@ -1644,6 +1644,7 @@ int main(void)
 
 
 MKII_HOST = r'''
+#define ua_mkii_lease_blocked(u) false
 static int panel_lost_after = -1;
 static bool lose_link;
 static bool ua_mkii_admission_ready(struct ua_device *ua, bool parked)
@@ -1797,6 +1798,11 @@ int main(void)
 	for (unsigned i = 0; i < 2; i++) {
 		struct ua_dsp_ring *r = &dev.dsp[i].cmd;
 
+		pos[2*i] = ~0u;
+		assert(ua_mkii_direct_stage(&dev, 1, true) == -ENODEV);
+		assert(atomic_read(&dev.shutdown));
+		atomic_set(&dev.shutdown, 0);
+		pos[2*i] = 1023;
 		r->gen++;
 		assert(ua_mkii_direct_stage(&dev, 1, true) == -ENODATA);
 		r->gen--;
@@ -1825,7 +1831,7 @@ int main(void)
 	mutex_unlock(&dev.lock);
 	mutex_unlock(&host.mutex);
 
-	for (unsigned fault = 0; fault <= 11; fault++) {
+	for (unsigned fault = 0; fault <= 12; fault++) {
 		live();
 		assert(!ua_mkii_direct_stage(&dev, 1, true));
 		assert(!ua_mkii_direct_publish(&dev, true));
@@ -1834,6 +1840,12 @@ int main(void)
 		u64 expires = 100;
 		switch (fault) {
 		case 0: expires = 0; break; /* forced withdrawal */
+		case 12:
+			pos[2] = ~0u;
+			assert(ua_mkii_direct_poll(&dev, expires) == -EIO);
+			assert(atomic_read(&dev.shutdown));
+			pos[2] = target[2];
+			break;
 		case 1: host.epoch++; break;
 		case 2: host.strips->gen++; break;
 		case 3: dev.dsp[1].cmd.gen++; break;

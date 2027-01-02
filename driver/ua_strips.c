@@ -1820,6 +1820,38 @@ static void ua_mkii_direct_undo(struct ua_device *ua, struct ua_mkii_direct *d)
 	d->state = UA_DIRECT_IDLE;
 }
 
+static int ua_mkii_direct_position(struct ua_device *ua, struct ua_dsp_ring *ring)
+{
+	int ret = ua_dsp_ring_update_pos(ua, ring);
+
+	/* All ones cannot be a consumer index. No more BAR access, even
+	 * if a later service tick would happen to see a normal value.
+	 */
+	if (ret == -ENODEV)
+		atomic_set(&ua->shutdown, 1);
+	return ret;
+}
+
+int ua_mkii_direct_idle(struct ua_device *ua)
+{
+	unsigned int i;
+	int ret = ua_mkii_direct_mask(ua);
+
+	if (ret < 0)
+		return ret;
+	lockdep_assert_held(&ua->host->mutex);
+	for (i = 0; i < 2; i++) {
+		struct ua_dsp_ring *r = &ua->dsp[i].cmd;
+
+		ret = ua_mkii_direct_position(ua, r);
+		if (ret)
+			return ret;
+		if (ua_dsp_ring_pending(r) || ua_dsp_ring_free_slots(r) < 4)
+			return -EBUSY;
+	}
+	return 0;
+}
+
 int ua_mkii_direct_stage(struct ua_device *ua, unsigned int input, bool on)
 {
 	struct ua_mkii_direct *d;
@@ -1834,17 +1866,13 @@ int ua_mkii_direct_stage(struct ua_device *ua, unsigned int input, bool on)
 	lockdep_assert_held(&ua->host->mutex);
 	if (!!(mask & BIT(input)) == on)
 		return -EALREADY;
-	if (atomic_read(&ua->shutdown))
-		return -ENODEV;
+	ret = ua_mkii_direct_idle(ua);
+	if (ret)
+		return ret;
 	d = &ua->host->strips->direct;
 	for (i = 0; i < 2; i++) {
 		struct ua_dsp_ring *r = &ua->dsp[i].cmd;
 
-		ret = ua_dsp_ring_update_pos(ua, r);
-		if (ret)
-			return ret;
-		if (ua_dsp_ring_pending(r) || ua_dsp_ring_free_slots(r) < 4)
-			return -EBUSY;
 		d->start[i] = r->write_ptr;
 		d->end[i] = (r->write_ptr + 2) & (r->capacity - 1);
 		d->pending[i] = 2;
@@ -1917,7 +1945,7 @@ int ua_mkii_direct_poll(struct ua_device *ua, u64 expires_ns)
 
 		if (ktime_get_boottime_ns() >= expires_ns)
 			goto timeout;
-		if (r->write_ptr != d->end[i] || ua_dsp_ring_update_pos(ua, r))
+		if (r->write_ptr != d->end[i] || ua_mkii_direct_position(ua, r))
 			goto unknown;
 		pending = ua_dsp_ring_pending(r);
 		if (pending > d->pending[i])

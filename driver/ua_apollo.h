@@ -1555,6 +1555,8 @@ struct ua_mkii_output {
 	u64 generation; /* latest serviced page */
 	u64 since;      /* first unchanged duplex observation, zero if invalid */
 	u64 manual;     /* last panel change other than the requested field */
+	u64 direct_floor; /* require a newer page after a direct transition */
+	u64 renewed;    /* latest serviced generation consumed by renewal */
 	u32 rd;         /* highest mailbox acknowledgement during a request */
 	u32 gain_mask;  /* ordinary lanes eligible on the latest page */
 	u32 relay;      /* requested source/PAD grant bit, otherwise zero */
@@ -1564,6 +1566,17 @@ struct ua_mkii_output {
 	enum { UA_MKII_OUTPUT_EDIT, UA_MKII_INPUT_EDIT, UA_MKII_PAIR_EDIT } scope;
 	bool line;      /* source of that input at admission */
 	bool busy, published, failed;
+	bool direct_busy; /* a send in flight, independent of the mailbox */
+};
+
+/* audio.timer_lock protects lease state through the last publication. */
+struct ua_mkii_lease {
+	struct hrtimer timer;
+	struct work_struct work;
+	struct pid *owner;
+	u64 expires, revision;
+	unsigned int detaching; /* hw_free and close can overlap on the two streams */
+	bool queued, failed, sealed;
 };
 
 struct ua_device {
@@ -1573,6 +1586,7 @@ struct ua_device {
 	u64 mkii_panel_arm_ns;    /* previous readback request under ua->lock */
 	u64 mkii_panel_sample_ns; /* earliest possible time of cached snapshot */
 	struct ua_mkii_output mkii_output;
+	struct ua_mkii_lease lease;
 	unsigned int mkii_pcm_open; /* bit per ALSA stream, protected by ua->lock */
 	struct pci_dev *pdev;
 	void __iomem *regs;         /* BAR0 MMIO base */
@@ -1751,12 +1765,63 @@ ssize_t ua_event_read(struct file *filp, char __user *buf, size_t len,
 __poll_t ua_event_poll(struct file *filp, struct poll_table_struct *wait);
 int ua_event_fasync(int fd, struct file *filp, int on);
 
+extern bool mkii_direct;
+
+/* Process context only. A successful sample cannot rule out a later unplug. */
+static inline bool ua_mkii_present(struct ua_device *ua)
+{
+	if (!mkii_direct)
+		return true;
+	if (atomic_read(&ua->shutdown))
+		return false;
+	if (!pci_device_is_present(ua->pdev)) {
+		atomic_set(&ua->shutdown, 1);
+		return false;
+	}
+	return true;
+}
+
+/* Includes diagnostic reads of both running command and response rings.
+ * The DUO has two low-bank DSPs. A page address or counter, in contrast,
+ * can legitimately contain all ones.
+ */
+static inline bool ua_mkii_loss_register(struct ua_device *ua, u32 offset)
+{
+	switch (offset) {
+	case UA_REG_AX_SAMPLE_POS:
+	case UA_REG_IRQ_STATUS:
+	case UA_REG_EXT_IRQ_STATUS:
+	case UA_REG_FPGA_REV:
+		return true;
+	case UA_REG_NOTIF_STATUS:
+	case UA_REG_NOTIF_RATE_INFO:
+	case UA_REG_AX_CONTROL:
+	case UA_REG_DMA_CTRL:
+	case UA_DSP_BANK_LOW + UA_RING_POSITION:
+	case UA_DSP_BANK_LOW + UA_RING_RESP_OFFSET + UA_RING_POSITION:
+	case UA_DSP_BANK_LOW + UA_DSP_BANK_STRIDE + UA_RING_POSITION:
+	case UA_DSP_BANK_LOW + UA_DSP_BANK_STRIDE + UA_RING_RESP_OFFSET + UA_RING_POSITION:
+		return READ_ONCE(ua->audio.dsp_service_running);
+	default:
+		return false;
+	}
+}
+
 /* Register access helpers — guarded against surprise removal */
 static inline u32 ua_read(struct ua_device *ua, u32 offset)
 {
+	u32 value;
+
 	if (unlikely(atomic_read(&ua->shutdown)))
 		return 0xFFFFFFFF;
-	return ioread32(ua->regs + offset);
+	value = ioread32(ua->regs + offset);
+	/* Latch a single dead sample before XRUN can queue withdrawal. IRQ
+	 * may precede audio lock setup. Never infer loss from payloads or
+	 * counters, or from the firmware registers during cold bring-up.
+	 */
+	if (unlikely(value == U32_MAX) && mkii_direct && ua_mkii_loss_register(ua, offset))
+		atomic_set(&ua->shutdown, 1);
+	return value;
 }
 
 static inline void ua_write(struct ua_device *ua, u32 offset, u32 value)
@@ -1936,6 +2001,15 @@ int ua_audio_reprogram_dma(struct ua_device *ua);
 int ua_audio_init(struct ua_device *ua);
 bool ua_mkii_cached_ready(struct ua_device *ua);
 bool ua_mkii_transport_ready(struct ua_device *ua);
+bool ua_mkii_running_transport(struct ua_device *ua);
+void ua_mkii_lease_init(struct ua_device *ua);
+void ua_mkii_lease_retire_locked(struct ua_device *ua);
+bool ua_mkii_lease_blocked_locked(struct ua_device *ua);
+bool ua_mkii_lease_blocked(struct ua_device *ua);
+void ua_mkii_lease_join(struct ua_device *ua, bool final);
+void ua_mkii_lease_detached(struct ua_device *ua);
+void ua_mkii_send_service(struct ua_device *ua, u32 wr, u32 rd);
+void ua_mkii_send_status(struct ua_device *ua, int *mask, u64 *revision, bool *offer);
 void ua_mkii_mute_observe(struct ua_device *ua);
 enum ua_mkii_offer ua_mkii_mute_offer(struct ua_device *ua, u64 *since, u32 *relays, bool *link);
 bool ua_mkii_mute_sequence(struct ua_device *ua, u32 wr, u32 rd);

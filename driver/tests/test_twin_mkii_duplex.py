@@ -96,7 +96,7 @@ static int atomic_cmpxchg(atomic_t *p, int old, int next)
 	return old;
 }
 static const char *mkii_duplex_bdf = "0000:01:00.0";
-static bool mkii_outputs, mkii_mute_on, mkii_preamps;
+static bool mkii_outputs, mkii_mute_on, mkii_preamps, mkii_direct;
 #define PCI_DEVICE_ID_UA_APOLLO 2
 #define PCI_VENDOR_ID_UA 0x1a00
 #define pci_name(p) ((p)->name)
@@ -207,7 +207,11 @@ int main(void)
 	check(3, UINT32_MAX, UINT32_MAX, 0, 1, 0);
 	mkii_outputs = true;
 	check(1, 0x1c03, 3, 0, 2, 1);
+	mkii_direct = true;
+	assert(ua_init() == -EINVAL);
 	mkii_preamps = true;
+	check(1, 0x1c03, 3, 0, 2, 1);
+	mkii_direct = false;
 	check(1, 0x1c03, 3, 0, 2, 1);
 	check(1, 0x81c0b, 0x8000b, -ENODEV, 2, 0);
 	mkii_mute_on = true;
@@ -310,6 +314,7 @@ def test_mkii_manual_strip_lifecycle():
 #define ua_audio_plugin_rate_ready(u) ((u)->ready)
 #define WRITE_ONCE(v,x) ((v) = (x))
 static int blocked;
+#define ua_mkii_lease_blocked(u) false
 #define ua_mkii_admission_ready(u, parked) (assert((u)->lock && (parked)), !blocked)
 #define atomic_read(p) (*(p))
 #define time_before(a,b) ((long)((a)-(b)) < 0)
@@ -511,6 +516,7 @@ static int monitoring;
 #define dev_dbg(...) ((void)0)
 static u32 regs[] = {15, 7};
 #define ua_read(u, reg) regs[reg]
+#define ua_mkii_present(x) true
 #define ua_strips_live(x) live
 #define ua_mkii_link_failure(x) (link ? NULL : "link")
 struct ua_chan_map { unsigned int channels; u8 slot[16]; u16 ch_id[16]; };
@@ -530,7 +536,8 @@ struct ua_device { struct ua_audio audio; u32 mixer_rb_data[40];
         'bool ua_mkii_clock_sample(', 'static void ua_clock_lock_update(',
         'static bool ua_mkii_ax_matches(', 'static bool ua_mkii_map_matches(',
         'bool ua_mkii_cached_ready(', 'bool ua_mkii_admission_ready(',
-        'bool ua_mkii_transport_ready(', 'static bool ua_mkii_pcm_ready(')) + r"""
+        'static bool ua_mkii_check_transport(', 'bool ua_mkii_transport_ready(',
+        'bool ua_mkii_running_transport(', 'static bool ua_mkii_pcm_ready(')) + r"""
 int main(void)
 {
     struct ua_device u = {
@@ -647,6 +654,10 @@ int main(void)
     monitoring = 0;
     for (int running = 0; running <= 1; running++) {
         u.audio.transport_running = running;
+        monitoring = 3;
+        assert(ua_mkii_running_transport(&u) == !!running);
+        assert(!ua_mkii_pcm_ready(&u));
+        monitoring = 0;
         /* Both physically selected input types work without writing a relay. */
         for (int modes = 0; modes < 4; modes++) {
             u.mixer_rb_data[0] = (modes & 1) | ((modes >> 1) << 6);
@@ -663,10 +674,13 @@ int main(void)
             regs[0] = bad_ctrl[i];
         else
             regs[1] = bad_dma[i - ARRAY_SIZE(bad_ctrl)];
+        assert(!ua_mkii_running_transport(&peer) && peer.mkii_pcm_failed);
+        peer.mkii_pcm_failed = false;
         assert(!ua_mkii_pcm_ready(&peer) && peer.mkii_pcm_failed);
         regs[0] = 15;
         regs[1] = 7;
         assert(!ua_mkii_pcm_ready(&peer));
+        assert(!ua_mkii_running_transport(&peer));
     }
     assert(ua_mkii_pcm_ready(&u));
     live = false;
@@ -860,6 +874,7 @@ def test_mkii_clock_loss_blocks_prepared_start_after_recovery():
         'bool ua_mkii_clock_sample(', 'bool ua_audio_plugin_rate_ready(',
         'static void ua_mkii_stop_playback(', 'static int ua_pcm_trigger(')]
     funcs.append(csrc.extract(csrc.source('ua_core.c'), 'const char *ua_mkii_link_failure('))
+    funcs.append(csrc.extract(audio, 'static bool ua_mkii_check_transport('))
     funcs.append(csrc.extract(audio, 'bool ua_mkii_transport_ready('))
     funcs.append(csrc.extract(audio, 'static bool ua_mkii_pcm_ready('))
     csrc.build_and_run(r'''
@@ -871,8 +886,11 @@ typedef unsigned int u32;
 #define mutex_unlock(p) assert(--*(p) == 0)
 #define dev_warn(...) ((void)0)
 static bool dsp_fault;
+#define mkii_direct false
+#define atomic_set(p,v) atomic_store(p,v)
 #define ua_mkii_dsp_failure(u) (dsp_fault ? "dsp_fault" : NULL)
 #define ua_mkii_admission_ready(u, parked) (!(u)->mkii_pcm_failed)
+#define ua_mkii_present(u) true
 #define ua_strips_live(u) true
 #define ua_strips_mkii_monitor(u) 0
 #define dev_dbg(...) ((void)0)

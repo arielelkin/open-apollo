@@ -45,12 +45,17 @@ def test_mkii_mute_on():
         csrc.extract(header, 'enum ua_mkii_offer {') + ';',
         csrc.extract(header, 'struct ua_mkii_setting {') + ';',
         csrc.extract(header, 'struct ua_mkii_output {') + ';',
+        csrc.extract(header, 'struct ua_mkii_lease {') + ';',
     ))
     monitor = '\n'.join((
         csrc.between(core, '#define UA_MIXER_KIND_NONE', '#define UA_PHANTOM_RESYNC_MS'),
         csrc.extract(core, 'static bool ua_preamp_phase_inverted('),
         csrc.extract(core, 'static int ua_preamp_setting('),
     ))
+    lease = csrc.between(csrc.source('ua_mkii_lease.h'), 'static void ua_mkii_lease_changed_locked(',
+                         'static enum hrtimer_restart ua_mkii_lease_expire(')
+    commands = csrc.source('ua_mkii_mute.h').replace('#include "ua_mkii_send.h"',
+                                                     csrc.source('ua_mkii_send.h'))
     admission = csrc.extract(audio, 'bool ua_mkii_cached_ready(')
     inputs = csrc.between(admission, 'if (rb[0] == U32_MAX', 'return true;')
     csrc.build_and_run(defines + '\n' + csrc.source('tests/twin_mkii_mute.c').replace(
@@ -59,6 +64,6 @@ def test_mkii_mute_on():
             csrc.extract(audio, 'static bool ua_mkii_ax_matches('),
             csrc.extract(audio, 'static void ua_audio_check_ax_faults('),
             csrc.extract(audio, 'static void ua_audio_poll_transport('),
-            actual, monitor, csrc.source('ua_mkii_mute.h'),
+            actual, monitor, lease, commands,
             csrc.extract(audio, 'static void ua_mixer_state_proc_read('),
         ))), extra=('-Wno-unused-parameter',))

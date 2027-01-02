@@ -17,6 +17,7 @@ PREFIX = r'''
 #include <stdbool.h>
 #include <string.h>
 typedef unsigned int u32;
+#define ua_mkii_lease_shutdown(u) assert(!(u)->locked && !(u)->audio_stopped)
 #define UA_REG_TRANSPORT 0x2220
 struct pci_dev { bool master, present; };
 struct ua_device { struct pci_dev *pdev; atomic_int shutdown; bool locked;

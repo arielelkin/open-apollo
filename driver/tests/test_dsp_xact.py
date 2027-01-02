@@ -116,6 +116,8 @@ static unsigned int pos[8];
 int ua_dsp_ring_update_pos(struct ua_device *ua, struct ua_dsp_ring *r)
 {
 	assert(ua->lock.held);
+	if (pos[ringi(r)] == ~0u)
+		return -ENODEV;
 	r->hw_pos = pos[ringi(r)];
 	return 0;
 }

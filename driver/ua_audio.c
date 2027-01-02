@@ -2459,6 +2459,14 @@ static void ua_dsp_service_handler(struct work_struct *work)
 
 	/* Device removed (Thunderbolt hot-unplug) — stop servicing */
 	if (notif == 0xFFFFFFFF) {
+		if (mkii_direct) {
+			unsigned long flags;
+
+			atomic_set(&ua->shutdown, 1);
+			spin_lock_irqsave(&audio->timer_lock, flags);
+			ua_mkii_lease_retire_locked(ua);
+			spin_unlock_irqrestore(&audio->timer_lock, flags);
+		}
 		if (ua->mkii_duplex)
 			WRITE_ONCE(ua->mkii_pcm_failed, true);
 		mutex_unlock(&ua->lock);
@@ -2536,6 +2544,8 @@ static void ua_dsp_service_handler(struct work_struct *work)
 	seq_rd = ua_read(ua, UA_REG_MIXER_SEQ_RD);
 	if (ua->mkii_duplex && ua->mkii_output.busy)
 		ua_mkii_mute_sequence(ua, seq_wr, seq_rd);
+	if (mkii_direct)
+		ua_mkii_send_service(ua, seq_wr, seq_rd);
 
 	mutex_unlock(&ua->lock);
 
@@ -4904,14 +4914,20 @@ bool ua_mkii_admission_ready(struct ua_device *ua, bool parked)
 		!UA_RB_ALTMON_SEL(rb[6]);
 }
 
-bool ua_mkii_transport_ready(struct ua_device *ua)
+static bool ua_mkii_check_transport(struct ua_device *ua, bool running)
 {
 	struct ua_audio *a = &ua->audio;
 	const char *reason;
 	u32 ctrl;
 
-	if (!ua_strips_live(ua) || ua_strips_mkii_monitor(ua) != 0)
+	if (!ua_mkii_present(ua) || !ua_strips_live(ua))
 		return false;
+	if (running) {
+		if (!a->transport_running || READ_ONCE(ua->mkii_pcm_failed))
+			return false;
+	} else if (ua_strips_mkii_monitor(ua)) {
+		return false;
+	}
 	reason = ua_mkii_link_failure(ua);
 	if (reason) {
 		/* A peer open can discover a DSP fault after the first prepare. */
@@ -4921,7 +4937,7 @@ bool ua_mkii_transport_ready(struct ua_device *ua)
 		return false;
 	}
 	if (!a->transport_running)
-		return true;
+		return !running;
 
 	/* The second direction must join the running transport in place.
 	 * Require the four local-clock enables, no peer clock or AX faults
@@ -4935,6 +4951,17 @@ bool ua_mkii_transport_ready(struct ua_device *ua)
 		return false;
 	}
 	return true;
+}
+
+bool ua_mkii_transport_ready(struct ua_device *ua)
+{
+	return ua_mkii_check_transport(ua, false);
+}
+
+/* The direct path verifies the binding and active mask separately. */
+bool ua_mkii_running_transport(struct ua_device *ua)
+{
+	return ua_mkii_check_transport(ua, true);
 }
 
 static bool ua_mkii_pcm_ready(struct ua_device *ua)
@@ -5012,7 +5039,7 @@ static int ua_pcm_open(struct snd_pcm_substream *sub)
 			    ua_pcm_rate_rule, sub, SNDRV_PCM_HW_PARAM_RATE, -1);
 	if (ua->mkii_duplex) {
 		mutex_lock(&ua->lock);
-		if ((ua->mkii_pcm_open & BIT(sub->stream)) ||
+		if (ua_mkii_lease_blocked(ua) || (ua->mkii_pcm_open & BIT(sub->stream)) ||
 		    ch != (sub->stream == SNDRV_PCM_STREAM_PLAYBACK ? 10 : 16) ||
 		    frames != 8192 ||
 		    !ua_mkii_pcm_ready(ua)) {
@@ -5050,6 +5077,8 @@ static int ua_pcm_close(struct snd_pcm_substream *sub)
 		sub->stream == SNDRV_PCM_STREAM_PLAYBACK ? "play" : "rec",
 		audio->play_sub, audio->rec_sub, audio->transport_running);
 
+	ua_mkii_lease_join(ua, false);
+
 	/*
 	 * Clear substream pointer under lock — the hrtimer and audio
 	 * IRQ handler snapshot these under the same lock before use.
@@ -5083,6 +5112,7 @@ static int ua_pcm_close(struct snd_pcm_substream *sub)
 	if (ua->mkii_duplex) {
 		mutex_lock(&ua->lock);
 		ua->mkii_pcm_open &= ~BIT(sub->stream);
+		ua_mkii_lease_detached(ua);
 		mutex_unlock(&ua->lock);
 	}
 	return 0;
@@ -5403,11 +5433,13 @@ static int ua_pcm_hw_free(struct snd_pcm_substream *sub)
 	struct ua_audio *audio = &ua->audio;
 	bool playback = sub->stream == SNDRV_PCM_STREAM_PLAYBACK;
 
+	ua_mkii_lease_join(ua, false);
 	mutex_lock(&ua->lock);
 	audio->stream_rate[playback ? UA_DIR_PLAY : UA_DIR_REC] = 0;
 
 	if (playback && ua->mkii_duplex)
 		ua_mkii_reset_playback(ua);
+	ua_mkii_lease_detached(ua);
 	mutex_unlock(&ua->lock);
 	return 0;
 }
@@ -6552,7 +6584,7 @@ static int ua_pcm_prepare(struct snd_pcm_substream *sub)
 	}
 
 	mutex_lock(&ua->lock);
-	if (ua->resume_pending) {
+	if (ua->resume_pending || ua_mkii_lease_blocked(ua)) {
 		ret = -EBUSY;
 		goto unlock;
 	}
@@ -6828,8 +6860,10 @@ static enum hrtimer_restart ua_period_timer_callback(struct hrtimer *timer)
 		 * before XRUN can re-enter trigger(STOP) on either stream.
 		 */
 		spin_lock_irqsave(&audio->timer_lock, flags);
-		if (ua->mkii_duplex)
+		if (ua->mkii_duplex) {
 			audio->mkii_mute_stopped = true;
+			ua_mkii_lease_retire_locked(ua);
+		}
 		audio->period_timer_running = false;
 		spin_unlock_irqrestore(&audio->timer_lock, flags);
 		if (!atomic_read(&ua->shutdown) && audio->transport_running)
@@ -7401,7 +7435,8 @@ static int ua_pcm_trigger(struct snd_pcm_substream *sub, int cmd)
 			spin_unlock_irqrestore(&audio->timer_lock, flags);
 			return -ENODEV;
 		}
-		if (ua->mkii_duplex && (READ_ONCE(ua->mkii_pcm_failed) ||
+		if (ua->mkii_duplex && (ua_mkii_lease_blocked_locked(ua) ||
+		    READ_ONCE(ua->mkii_pcm_failed) ||
 		    (dir == UA_DIR_PLAY && READ_ONCE(audio->mkii_play_stopped)))) {
 			spin_unlock_irqrestore(&audio->timer_lock, flags);
 			return -EPIPE;
@@ -7470,6 +7505,7 @@ static int ua_pcm_trigger(struct snd_pcm_substream *sub, int cmd)
 		spin_lock_irqsave(&audio->timer_lock, flags);
 		if (ua->mkii_duplex) {
 			audio->mkii_mute_stopped = true;
+			ua_mkii_lease_retire_locked(ua);
 			if (dir == UA_DIR_PLAY)
 				ua_mkii_stop_playback(ua);
 		}
@@ -9287,11 +9323,15 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 	u64 generation, sample_ns, since, manual;
 	enum ua_mkii_offer offer;
 	u32 gain_mask, relays;
-	bool seen, link;
+	bool seen, link, send_offer = false;
+	u64 revision = 0;
 	int direct;
 
 	mutex_lock(&ua->lock);
-	direct = ua->mkii_duplex ? ua_strips_mkii_monitor(ua) : -ENODATA;
+	if (mkii_direct)
+		ua_mkii_send_status(ua, &direct, &revision, &send_offer);
+	else
+		direct = ua->mkii_duplex ? ua_strips_mkii_monitor(ua) : -ENODATA;
 	generation = ua->mixer_rb_generation;
 	sample_ns = ua->mkii_panel_sample_ns;
 	offer = ua_mkii_mute_offer(ua, &since, &relays, &link);
@@ -9337,7 +9377,11 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 			snd_iprintf(buf, "relays mask %u\n", relays);
 			snd_iprintf(buf, "link eligible %u\n", link);
 		}
-		snd_iprintf(buf, "direct monitor %s\n", direct == 0 ? "off" : "unknown");
+		if (mkii_direct)
+			snd_iprintf(buf, "sends revision %llu eligible %u\n", revision, send_offer);
+		snd_iprintf(buf, "direct monitor %s\n", direct == 0 ? "off" :
+			    direct == 1 ? "input1" : direct == 2 ? "input2" :
+			    direct == 3 ? "both" : "unknown");
 		snd_iprintf(buf, "monitor raw %u mute %u dim %u mono %u\n",
 			    UA_RB_MON_VOLUME(rb[2]), UA_RB_MON_MUTE(rb[2]),
 			    UA_RB_MON_DIM(rb[2]), UA_RB_MON_MONO(rb[2]));
@@ -10360,6 +10404,7 @@ int ua_audio_init(struct ua_device *ua)
 
 	spin_lock_init(&audio->lock);
 	spin_lock_init(&audio->timer_lock);
+	ua_mkii_lease_init(ua);
 	spin_lock_init(&audio->pirq_trace_lock);
 	audio->running_subs = 0;
 	init_rwsem(&audio->dma_sem);

@@ -20,6 +20,9 @@ PREFIX = r'''
 #define SNDRV_PCM_STREAM_CAPTURE 1
 #define BIT(s) (1u << (s))
 #define dev_dbg(...) ((void)0)
+#define ua_mkii_lease_blocked(u) false
+#define ua_mkii_lease_join(u, final) assert(!ua_locked && !audio_locked && !(final))
+#define ua_mkii_lease_detached(u) assert(ua_locked)
 #define dev_info_ratelimited(...) ((void)0)
 static int audio_locked, ua_locked, stops, stop_under_lock;
 #define spin_lock_irqsave(l, f) do { (f) = 0; assert(!audio_locked); audio_locked = 1; } while (0)

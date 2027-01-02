@@ -450,6 +450,7 @@ void ua_strips_proc(struct ua_device *ua, struct snd_info_buffer *buf);
  * on both command endpoints, even if the caller now owes a zero send.
  */
 int ua_mkii_direct_mask(struct ua_device *ua);
+int ua_mkii_direct_idle(struct ua_device *ua);
 int ua_mkii_direct_stage(struct ua_device *ua, unsigned int input, bool on);
 int ua_mkii_direct_publish(struct ua_device *ua, bool allowed);
 int ua_mkii_direct_poll(struct ua_device *ua, u64 expires_ns);

@@ -239,6 +239,32 @@ transition bits clear. The original deadline still applies. An uncertain
 write may have physically taken effect. Never retry. This path has only
 host simulation coverage on this build.
 
+## Native input monitoring under development
+
+The additional `mkii_direct` profile is disabled by default. It requires
+the cold DUO, output and preamp profiles and replaces their CARD element
+with `Twin MkII Mixer`. The ALSA owner must hold the element lock. IDs
+3 and 4 address the direct send on the corresponding analog input. Both
+start off. The routing change updates both control room sides on both
+DSPs and leaves the capture path unchanged. The driver reports a
+confirmed route only after both rings consume the expected entries.
+This proves neither signal at the outputs nor silence after withdrawal.
+
+The issuing process owns a bounded lease. ID 23 renews the exact nonzero
+mask with a new measured generation and an absolute boot-clock deadline
+up to two seconds away. It cannot start a send. IDs 21 and 22 remain
+unavailable. The kernel cannot identify the exact instant the process
+closes a CARD descriptor. An orderly owner must clear its sends before
+closing. Expiry, invalid panel evidence or the first PCM STOP retire
+authorization and queue a single withdrawal while transport is valid.
+The cleanup budget includes queued time. It gives no real-time guarantee
+of silence. Uncertain delivery blocks further publication. Do not retry
+or assume silence on an unknown route.
+
+This checkpoint has host tests and a module build only. The profile keeps
+mailbox edits unavailable while sends are occupied. Do not use it as
+the daily driver. Keep the existing profiles for the procedure below.
+
 ## Build and test
 
 From the repository root with kernel headers installed, run as an ordinary user.

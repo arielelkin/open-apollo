@@ -239,7 +239,8 @@ def test_mkii_mapped_pcm_transport():
         'static unsigned int ua_rate_idx_band(', 'static u32 ua_frame_cfg_for_rate(',
         'static bool ua_mkii_ax_matches(', 'static int ua_mkii_abort_arm(',
         'static bool ua_mkii_map_matches(', 'bool ua_mkii_cached_ready(', 'bool ua_mkii_admission_ready(',
-        'bool ua_mkii_transport_ready(', 'static bool ua_mkii_pcm_ready(',
+        'static bool ua_mkii_check_transport(', 'bool ua_mkii_transport_ready(',
+        'bool ua_mkii_running_transport(', 'static bool ua_mkii_pcm_ready(',
         'static void ua_audio_check_ax_faults(', 'static void ua_audio_poll_transport(',
         'static int ua_audio_prepare_transport(', 'static int ua_audio_start_transport(',
         'static void ua_mkii_stop_playback(', 'static int ua_pcm_trigger(')]
@@ -304,6 +305,7 @@ typedef uint64_t u64;
 #define dev_info(...) ((void)0)
 #define NSEC_PER_MSEC 1000000ULL
 #define ktime_get_boottime_ns() 0
+#define ua_mkii_present(u) true
 #define ua_strips_live(u) true
 #define ua_strips_mkii_monitor(u) 0
 #define ua_mkii_link_failure(u) NULL

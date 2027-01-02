@@ -31,6 +31,7 @@
 #include <linux/slab.h>
 #include <linux/version.h>
 #include <linux/delay.h>
+#include <linux/sched/signal.h>
 
 #include <sound/control.h>
 
@@ -96,6 +97,11 @@ static bool mkii_preamps;
 module_param(mkii_preamps, bool, 0444);
 MODULE_PARM_DESC(mkii_preamps,
 		 "Extend mkii_outputs to Twin MkII DUO gain, low cut, polarity, MIC/LINE, MIC PAD and stereo LINK");
+
+bool mkii_direct;
+module_param(mkii_direct, bool, 0444);
+MODULE_PARM_DESC(mkii_direct,
+		 "Allow leased Twin MkII DUO direct monitor sends with mkii_preamps");
 
 static bool full_shutdown;
 module_param(full_shutdown, bool, 0444);
@@ -223,7 +229,7 @@ static irqreturn_t ua_irq_handler(int irq, void *data)
 		status_hi = ua_read(ua, UA_REG_EXT_IRQ_STATUS) &
 			    ua->irq_mask_hi;
 
-	if (!status_lo && !status_hi) {
+	if ((!status_lo && !status_hi) || (mkii_direct && atomic_read(&ua->shutdown))) {
 		spin_unlock_irqrestore(&ua->irq_lock, flags);
 		return IRQ_NONE;
 	}
@@ -2749,6 +2755,7 @@ static int ua_preamp_setting(struct ua_device *ua, unsigned int ch, u32 param_id
 	return 0;
 }
 
+#include "ua_mkii_lease.h"
 #include "ua_mkii_mute.h"
 
 int ua_preamp_write_locked(struct ua_device *ua, unsigned int ch, u32 param_id, u32 value)
@@ -4734,6 +4741,7 @@ static void ua_probe_unwind_dsp(struct ua_device *ua, bool audio)
 	if (mkii_lost)
 		atomic_set(&ua->shutdown, 1);
 	if (audio) {
+		ua_mkii_lease_shutdown(ua);
 		ua_dsp_service_stop(ua);
 		ua_audio_period_wd_cancel(ua);
 		ua_audio_stop_period_timer(ua);
@@ -4871,7 +4879,8 @@ static bool ua_mkii_link_ready(struct ua_device *ua)
 
 static bool ua_mkii_payload_ready(struct ua_device *ua, bool publish)
 {
-	return time_before(jiffies, ua->host->payload_until) && !ua->mkii_pcm_failed &&
+	return !ua_mkii_lease_blocked(ua) && time_before(jiffies, ua->host->payload_until) &&
+		!ua->mkii_pcm_failed &&
 		(!publish || ua_mkii_admission_ready(ua, true)) && ua_mkii_link_ready(ua);
 }
 
@@ -4884,7 +4893,8 @@ static ssize_t mkii_strips_start_store(struct device *dev,
 	int ret;
 
 	mutex_lock(&ua->lock);
-	if (!ua_mkii_admission_ready(ua, true) || !ua_mkii_link_ready(ua) ||
+	if (ua_mkii_lease_blocked(ua) || !ua_mkii_admission_ready(ua, true) ||
+	    !ua_mkii_link_ready(ua) ||
 	    ua_read(ua, UA_REG_AX_CONTROL) || ua_read(ua, UA_REG_DMA_CTRL) != 7)
 		ret = -EIO;
 	else
@@ -4911,7 +4921,7 @@ static ssize_t mkii_strips_stop_store(struct device *dev,
 		return -EINVAL;
 	mutex_lock(&ua->host->mutex);
 	mutex_lock(&ua->lock);
-	if (ua->mkii_pcm_open || ua->audio.transport_running ||
+	if (ua_mkii_lease_blocked(ua) || ua->mkii_pcm_open || ua->audio.transport_running ||
 	    !ua_mkii_link_ready(ua) ||
 	    (ua->mkii_pcm_used && (ua->audio.ax_fault_latch ||
 				   ua_read(ua, UA_REG_AX_CONTROL))))
@@ -5297,6 +5307,7 @@ static void ua_remove(struct pci_dev *pdev)
 		atomic_set(&ua->shutdown, 1);
 	if (ua->mkii_duplex) {
 		ua_mkii_mute_retire(ua);
+		ua_mkii_lease_join(ua, true);
 		device_remove_group(&pdev->dev, &mkii_strips_group);
 	}
 
@@ -5440,6 +5451,7 @@ static pci_ers_result_t ua_error_detected(struct pci_dev *pdev,
 
 	/* Block all new BAR0 access */
 	atomic_set(&ua->shutdown, 1);
+	ua_mkii_lease_shutdown(ua);
 
 	/*
 	 * Stop the software that touches BAR0: a resume re-init, the DSP
@@ -5576,6 +5588,8 @@ static void ua_quiesce_device(struct ua_device *ua, const char *why,
 	struct pci_dev *pdev = ua->pdev;
 	bool present = pci_device_is_present(pdev);
 
+	if (mkii_direct && !present)
+		atomic_set(&ua->shutdown, 1);
 	dev_info(&pdev->dev, "%s: quiescing (present=%d)\n", why, present);
 
 	/*
@@ -5627,8 +5641,11 @@ static void ua_shutdown(struct pci_dev *pdev)
 	if (!ua)
 		return;
 
+	if (mkii_direct && !pci_device_is_present(pdev))
+		atomic_set(&ua->shutdown, 1);
 	if (ua->mkii_duplex)
 		ua_mkii_mute_retire(ua);
+	ua_mkii_lease_shutdown(ua);
 	ua_quiesce_device(ua, "shutdown", false);
 
 	/* Nothing may touch the device any more (late ioctl, PCM op) */
@@ -5641,8 +5658,16 @@ static int __maybe_unused ua_suspend(struct device *dev)
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct ua_device *ua = pci_get_drvdata(pdev);
 
-	if (ua->mkii_duplex)
+	if (ua->mkii_duplex) {
+		/* Veto suspend and retire even a put still waiting for its page. */
+		if (mkii_direct) {
+			ua_mkii_present(ua);
+			ua_mkii_mute_retire(ua);
+		}
+		ua_mkii_lease_join(ua, false);
+		ua_mkii_lease_detached(ua);
 		return -EBUSY;
+	}
 	ua_pause_set(ua, UA_PAUSE_DEVICE);
 	ua_quiesce_device(ua, "suspend", true);
 
@@ -5820,6 +5845,10 @@ static int __init ua_init(void)
 {
 	int ret;
 
+	if (mkii_direct && !mkii_preamps) {
+		pr_err(DRIVER_NAME ": mkii_direct requires mkii_preamps\n");
+		return -EINVAL;
+	}
 	if (mkii_preamps && !mkii_outputs) {
 		pr_err(DRIVER_NAME ": mkii_preamps requires mkii_outputs\n");
 		return -EINVAL;

@@ -32,6 +32,11 @@ typedef unsigned long snd_pcm_uframes_t;
 #define ms_to_ktime(x) (x)
 #define msecs_to_jiffies(x) (x)
 #define READ_ONCE(x) (x)
+#define ua_mkii_lease_blocked_locked(u) false
+#define ua_mkii_lease_retire_locked(u) ((void)0)
+#define ua_mkii_lease_blocked(u) false
+#define ua_mkii_lease_join(u, final) ((void)0)
+#define ua_mkii_lease_detached(u) ((void)0)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define __set_bit(n, p) (*(p) |= 1UL << (n))
 #define __clear_bit(n, p) (*(p) &= ~(1UL << (n)))
