@@ -8,7 +8,7 @@
     oa-daemon-client.py get --chain SLOT_PATH  inspect a live native input insert
     oa-daemon-client.py set --if-chain ID SLOT_PATH NAME  add to an empty slot or remove with ''
     oa-daemon-client.py watch [--for SECONDS] PATH...   subscribe, print pushes
-    oa-daemon-client.py --engine-socket /absolute/engine.sock panel [--mute | --watch] [--json]
+    oa-daemon-client.py --engine-socket /absolute/engine.sock panel [--mute | --set-output FIELD VALUE | --watch] [--json]
     oa-daemon-client.py panel --mute-on /absolute/owner.sock [--json]
     oa-daemon-client.py panel --output /absolute/owner.sock FIELD VALUE [--json]
     oa-daemon-client.py panel [--device INDEX] [--meters] [--watch] [--json]
@@ -28,7 +28,8 @@ placeholder levels) cannot confirm hardware state or signal.
 A null value means unavailable. The Twin MkII observer reports the stored
 MIC/LINE choice and MIC flags separately from its Hi-Z jack sensor.
 --mute-on requests a local Twin MkII MON mute. HP remains live.
---output requires a Twin MkII output owner. Use level (MON) or hp (HP1)
+--output requires a Twin MkII output owner. For --output and the private
+engine's --set-output, use level (MON) or hp (headphone)
 with an absolute dB value from -96 to 0 in half-dB steps, or use mute,
 dim or mono with on or off.
 
@@ -79,6 +80,7 @@ def unique_fields(pairs):
 
 class Conn:
     engine = False
+    panel_tick = None
 
     def __init__(self, host: str, port: int, timeout: float, *, engine_socket=None):
         self.engine = engine_socket is not None
@@ -102,7 +104,14 @@ class Conn:
                 if not raw:
                     continue
                 if self.engine:
-                    yield json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+                    msg = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+                    # Only level receipts require a canonical decimal spelling.
+                    # Ordinary tree readbacks are JSON numbers.
+                    if (isinstance(msg, dict) and type(msg.get("data")) is float
+                            and isinstance(msg.get("parameters"), dict) and "if_panel" in msg["parameters"]
+                            and json.loads(raw, parse_float=str)["data"] != show(msg["data"])):
+                        raise ValueError("noncanonical engine level receipt")
+                    yield msg
                     continue
                 text = raw.decode("utf-8", errors="replace")
                 try:
@@ -145,7 +154,13 @@ def request(conn, verb, target, timeout, value=None, *, tagged_errors_only=False
     elif verb == "get" and path == "ping":
         path = "/ping"
     for msg in conn.messages(None, deadline - time.monotonic()):
-        if not isinstance(msg, dict) or msg.get("path") != path:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("path") != path:
+            # Offline and heartbeat resets also invalidate a pending edit
+            # when they arrive between its request and tagged response.
+            if conn.engine and conn.panel_tick is not None:
+                panel_push(conn, msg, "/devices/0/DeviceOnline/value")
             continue
         params = msg.get("parameters")
         tag = params.get("func_id") if isinstance(params, dict) else None
@@ -445,46 +460,57 @@ def panel_values(tree, base, meters, *, root=None):
     return values
 
 
+def panel_push(conn, msg, online):
+    path = msg.get("path")
+    if path == online and ("error" in msg or msg.get("data") is not True):
+        raise ValueError("panel device offline")
+    if path != PANEL_PULSE:
+        return None
+    tick = msg.get("data")
+    if "error" in msg or type(tick) is not int or tick < 0:
+        raise ValueError("invalid panel heartbeat")
+    if conn.panel_tick is not None and tick < conn.panel_tick:
+        raise ValueError("panel heartbeat restarted")
+    conn.panel_tick = tick
+    return tick
+
+
 def panel_snapshots(conn, args, index, keys, *, single_device=False):
     """Prove pulse progress, then re-read values and their current metadata together."""
     base = f"/devices/{index}"
     online = f"{base}/DeviceOnline/value"
     timeout = min(args.timeout, PANEL_TIMEOUT)
-    if args.mute:
-        timeout = mute_dispatch_remaining(args, output_now_ns())
-    conn.sock.settimeout(timeout if args.mute else args.timeout)
+    if args.engine_edit:
+        timeout = engine_remaining(args, dispatch=True)
+    conn.sock.settimeout(timeout if args.engine_edit else args.timeout)
     conn.send(f"subscribe {online}")
     conn.send(f"subscribe {PANEL_PULSE}")
     target = "/?recursive=1&propfilter=" + ",".join((*keys, "MeterPulse", "TalkbackOn"))
-    pulse = None
+    conn.panel_tick = None
+    pulse = started = None
     tag = 1
     while True:
+        if args.engine_edit and tag != 1:
+            timeout = engine_remaining(args)
         for msg in conn.messages(None, timeout):
             if not isinstance(msg, dict):
                 continue
-            path = msg.get("path")
-            if path == online and ("error" in msg or msg.get("data") is not True):
-                raise ValueError("panel device offline")
-            if path != PANEL_PULSE:
+            tick = panel_push(conn, msg, online)
+            if tick is None:
                 continue
-            tick = msg.get("data")
-            if "error" in msg or type(tick) is not int or tick < 0:
-                raise ValueError("invalid panel heartbeat")
             if pulse is None:
                 pulse = tick
-            elif tick < pulse:
-                raise ValueError("panel heartbeat restarted")
             elif tick > pulse:
                 break
         else:
             raise ValueError("panel heartbeat stopped or daemon disconnected")
 
-        started = None
-        if args.mute:
+        if args.engine_edit and tag == 1:
             # The wire timestamp must follow acceptance. Keep the CLI's
             # original dispatch deadline when taking that timestamp.
             started = output_now_ns()
-            timeout = mute_dispatch_remaining(args, started)
+        if args.engine_edit:
+            timeout = engine_remaining(args, dispatch=tag == 1)
             conn.sock.settimeout(timeout)
         msg = request(conn, "get", f"{target}&func_id={tag}", timeout)
         if msg is None or "error" in msg:
@@ -494,13 +520,14 @@ def panel_snapshots(conn, args, index, keys, *, single_device=False):
         if single_device:
             if set(devices) != {"0"}:
                 raise ValueError("expected only device 0")
-            tag += 1
+            tag += 2 if args.engine_edit and tag == 1 else 1  # SET uses tag 2
         tree = devices[index]
         if not panel_read_only(tree):
             raise ValueError("read-only panel marker disappeared")
         pulse = root["properties"]["MeterPulse"]["value"]
-        if type(pulse) is not int or pulse < tick:
+        if type(pulse) is not int or pulse < conn.panel_tick:
             raise ValueError("invalid panel snapshot heartbeat")
+        conn.panel_tick = pulse
         values = panel_values(tree, base, args.meters, root=root)
         yield tree, values, started
 
@@ -521,6 +548,18 @@ def watch_panel_readback(conn, args, index, keys, display):
         before = values
 
 
+def engine_actions(tree):
+    # Check every row before indexed() can skip an alias of a guarded role.
+    actions = {}
+    for index, row in tree["children"]["outputs"]["children"].items():
+        if not re.fullmatch(r"0|[1-9][0-9]*", index):
+            raise ValueError("invalid output index")
+        for name, prop in row.get("properties", {}).items():
+            if "panel_action" in prop:
+                actions[f"/devices/0/outputs/{index}/{name}/value"] = prop["panel_action"]
+    return actions
+
+
 def mute_snapshot(tree, values, *, engine=False):
     props = tree["properties"]
     grant = props["PanelControls"]
@@ -531,55 +570,88 @@ def mute_snapshot(tree, values, *, engine=False):
             or any(grant.get(k) is not True for k in ("panel_control", "panel_mute_only", "readonly"))
             or not re.fullmatch(r"(?:[0-9a-f]{32} mute)?", grant["value"])):
         raise ValueError("invalid MON mute offer")
+    actions = engine_actions(tree) if engine else None
     # Bind the marked Mute to the unique physical MON, never HP or a cached value.
     monitor, = (i for i, row in indexed(tree, "outputs")
                 if row["properties"]["IOType"]["value"] == "Monitor")
     path = f"/devices/0/outputs/{monitor}/Mute/value"
     output = tree["children"]["outputs"]["children"][monitor]["properties"]
     mute = output["Mute"]
-    if engine and (not re.fullmatch(r"0|[1-9][0-9]*", monitor)
+    if engine and (actions != {path: "mute-on"}
                    or output["IOType"].get("type") != "string"
                    or output["IOType"].get("readonly") is not True
-                   or mute.get("readonly") is not True or mute.get("panel_action") != "mute-on"):
+                   or mute.get("readonly") is not True):
         raise ValueError("missing guarded MON mute action")
     if mute.get("type") != "bool" or type(values.get(path)) is not bool:
         raise ValueError("missing MON mute readback")
     return grant["value"], path, values[path]
 
 
-def mute_dispatch_remaining(args, now):
-    elapsed = now - args.mute_started_ns
-    budget = min(OUTPUT_QUEUE_NS, int(min(args.timeout, OUTPUT_WINDOW_NS / 1e9) * 1e9))
-    if not 0 <= elapsed < budget:
-        raise ValueError("MON mute expired before dispatch")
-    return (budget - elapsed) / 1e9
-
-
-def engine_mute(conn, args, nonce, path, started):
-    params = dict(if_panel=nonce, expected="false",
-                  until_ns=str(started + OUTPUT_WINDOW_NS), func_id=2)
-    target = path + "?" + "&".join(f"{k}={v}" for k, v in params.items())
-    limit = args.mute_started_ns + int(min(args.timeout, OUTPUT_WINDOW_NS / 1e9) * 1e9)
+def engine_remaining(args, *, dispatch=False, since=None):
+    limit = args.engine_limit_ns
+    if dispatch:
+        limit = min(limit, args.engine_started_ns + OUTPUT_QUEUE_NS)
     now = output_now_ns()
-    mute_dispatch_remaining(args, now)
-    if now < started:
-        raise ValueError("MON mute expired before dispatch")
-    remaining = (limit - now) / 1e9
-    conn.sock.settimeout(remaining)
-    result = "unknown"
+    if not args.engine_started_ns <= now < limit or (since is not None and now < since):
+        raise ValueError("engine output request expired")
+    return (limit - now) / 1e9
+
+
+def cmd_engine_output(conn, args):
+    keys = ("DeviceOnline", "PanelReadOnly", "PanelControls", "IOType") + OUTPUT + PANEL_OUTPUT
+    snapshots = panel_snapshots(conn, args, "0", keys, single_device=True)
+    key = "mute" if args.mute else args.set_output[0]
+    label = "Headphone level" if key == "hp" else OUTPUT_FIELDS[key][0]
+    result = "unavailable"
+    observed = {}
     try:
-        reply = request(conn, "set", target, remaining, "true", tagged_errors_only=True)
-        # request checked the path and numeric tag. Require the exact typed
-        # echo as well. A receipt is not a new panel observation.
-        if now <= output_now_ns() < limit and reply and reply["parameters"] == params:
-            if set(reply) == {"path", "parameters", "data"} and reply["data"] is True:
-                result = "confirmed"
-            elif (set(reply) == {"path", "parameters", "error"}
-                  and reply["error"] == "openapollo.panel_declined"):
+        snapshot = next(snapshots)
+        tree, values, started = snapshot
+        target = True if args.mute else args.output_target
+        mute_only = "panel_mute_only" in tree["properties"]["PanelControls"]
+        if mute_only:
+            if not args.mute:
+                raise ValueError("output controls unavailable")
+            offer, path, before = mute_snapshot(tree, values, engine=True)
+            nonce = offer.partition(" ")[0]
+        else:
+            nonce, readings, _ = output_snapshot(snapshot, engine=True)
+            path, _, before = readings[key]
+        if not nonce or before == target:
+            raise ValueError("no current offer or already at the requested setting")
+
+        params = dict(if_panel=nonce, expected=show(before),
+                      until_ns=str(started + OUTPUT_WINDOW_NS), func_id=2)
+        query = "&".join(f"{k}={v}" for k, v in params.items())
+        remaining = engine_remaining(args)
+        conn.sock.settimeout(engine_remaining(args, dispatch=True, since=started))
+        result = "unknown"
+        reply = request(conn, "set", path + "?" + query, remaining, show(target), tagged_errors_only=True)
+        engine_remaining(args)
+        if not reply:
+            raise ValueError("missing receipt")
+        if set(reply) == {"path", "parameters", "error"} and reply["parameters"] == params:
+            if reply["error"] == "openapollo.panel_declined":
                 result = "declined"
-    except (OSError, ValueError, KeyboardInterrupt) as e:
-        print(f"MON mute request failed ({e})", file=sys.stderr)
-    return report_mute(args, result, {})
+            elif not mute_only and reply["error"] == "openapollo.panel_changed":
+                result = "changed"
+        else:
+            if not mute_only:
+                successor = reply["parameters"].get("next_panel")
+                if not re.fullmatch("[0-9a-f]{32}", successor) or successor == nonce:
+                    raise ValueError("invalid successor")
+                params["next_panel"] = successor
+            if (set(reply) != {"path", "parameters", "data"} or reply["parameters"] != params
+                    or type(reply["data"]) is not type(target) or show(reply["data"]) != show(target)):
+                raise ValueError("mismatched receipt")
+            if not mute_only:
+                current = confirm_output(snapshots, readings, key, target, successor, engine=True)
+                engine_remaining(args)
+                observed[path] = current
+            result = "confirmed"
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, StopIteration, KeyboardInterrupt) as e:
+        print(f"{label} request failed ({e})", file=sys.stderr)
+    return report_output(args, label, result, observed)
 
 
 def cmd_mute_on(conn, args):
@@ -588,12 +660,10 @@ def cmd_mute_on(conn, args):
     result = "unavailable"
     observed = {}
     try:
-        tree, values, started = next(snapshots)
-        offer, path, before = mute_snapshot(tree, values, engine=conn.engine)
+        tree, values, _ = next(snapshots)
+        offer, path, before = mute_snapshot(tree, values)
         if not offer or before:
             raise ValueError("MON mute-on unavailable")
-        if conn.engine:
-            return engine_mute(conn, args, offer.split()[0], path, started)
         line = (offer + " 1\n").encode()
         uid = os.getuid()
         folder = os.lstat(os.path.dirname(args.mute_on))
@@ -629,19 +699,7 @@ def cmd_mute_on(conn, args):
                     result = "confirmed"
     except (AttributeError, KeyError, TypeError, ValueError, OSError, KeyboardInterrupt) as e:
         print(f"MON mute request failed ({e})", file=sys.stderr)
-    return report_mute(args, result, observed)
-
-
-def report_mute(args, result, observed):
-    if args.json:
-        print(json.dumps(dict(device="0", result=result, snapshot=observed)))
-    if result == "unknown":
-        print("MON mute outcome unknown. Check the hardware. Do not retry.", file=sys.stderr)
-    elif result == "declined":
-        print("MON mute declined", file=sys.stderr)
-    elif result == "confirmed" and not args.json:
-        print("MON mute confirmed on. HP remains live.")
-    return int(result != "confirmed")
+    return report_output(args, "MON mute", result, observed)
 
 
 def output_level_raw(db):
@@ -650,23 +708,26 @@ def output_level_raw(db):
     return int(db * 2) + 192
 
 
-def output_snapshot(snapshots):
-    tree, values, _ = next(snapshots)
+def output_snapshot(snapshot, *, engine=False):
+    tree, values, _ = snapshot
     props = tree["properties"]
     grant = props["PanelControls"]
-    if (props["DeviceTypeID"]["value"] != "Apollo Twin MkII"
-            or "PanelMonitorOffer" in props or "panel_mute_only" in grant
+    backend = "engine-v1" if engine else "twin-mkii-outputs-v1"
+    if ("panel_mute_only" in grant
             or grant.get("type") != "string"
-            or grant.get("panel_backend") != "twin-mkii-outputs-v1"
+            or grant.get("panel_backend") != backend
             or grant.get("panel_control") is not True or grant.get("readonly") is not True
             or not re.fullmatch(r"(?:[0-9a-f]{32}" + OUTPUT_GRANT + r")?", grant["value"])):
-        raise ValueError("invalid Twin MkII output offer")
-    preamps = {(i, p) for i, row in indexed(tree, "inputs") for p, _ in indexed(row, "preamps")}
-    if preamps != {("0", "0"), ("1", "0")}:
-        raise ValueError("expected two Twin MkII preamps")
+        raise ValueError("invalid output offer")
+    if not engine:
+        preamps = {(i, p) for i, row in indexed(tree, "inputs") for p, _ in indexed(row, "preamps")}
+        if (props["DeviceTypeID"]["value"] != "Apollo Twin MkII" or "PanelMonitorOffer" in props
+                or preamps != {("0", "0"), ("1", "0")}):
+            raise ValueError("expected Twin MkII outputs")
 
     outputs = {}
     marked_levels = set()
+    actions = engine_actions(tree) if engine else None
     for index, row in indexed(tree, "outputs"):
         row_props = row.get("properties", {})
         io = row_props.get("IOType", {})
@@ -675,7 +736,7 @@ def output_snapshot(snapshots):
             marked_levels.add(index)
         if role in ("Monitor", "Headphone"):
             if role in outputs or io.get("type") != "string" or io.get("readonly") is not True:
-                raise ValueError("invalid Twin MkII output role")
+                raise ValueError("invalid output role")
             outputs[role] = (index, row_props)
     if set(outputs) != {"Monitor", "Headphone"} or marked_levels != {i for i, _ in outputs.values()}:
         raise ValueError("expected one observed MON and one observed HP output")
@@ -694,12 +755,32 @@ def output_snapshot(snapshots):
         if kind == "bool" and type(value) is not bool:
             raise ValueError(f"invalid {role} {name} readback")
         raw = output_level_raw(value) if kind == "float" else int(value)
+        if engine and kind == "float":
+            value = float(value) or 0.0
         readings[key] = (path, raw, value)
+    nonce = grant["value"].partition(" ")[0]
+    if engine:
+        if actions != {reading[0]: key for key, reading in readings.items()}:
+            raise ValueError("invalid engine output actions")
+        return nonce, readings, None
     _, taper = marked("Monitor", "CRMonitorLevelTapered", "float")
     if type(taper) not in (int, float) or not 0 <= taper <= 1:
         raise ValueError("invalid MON taper readback")
-    nonce, _, _ = grant["value"].partition(" ")
     return nonce, readings, taper
+
+
+def confirm_output(snapshots, before, key, target, successor, *, engine=False):
+    # The receipt is not a measurement. Re-read all five paths, then
+    # require the same grant and readings across a later pulse.
+    confirmation = output_snapshot(next(snapshots), engine=engine)
+    fresh, readings, _ = confirmation
+    _, raw, value = readings[key]
+    if (fresh != successor or (value if engine else raw) != target
+            or any(readings[k][0] != before[k][0] for k in readings)
+            or (engine and any(readings[k] != before[k] for k in readings if k != key))
+            or output_snapshot(next(snapshots), engine=engine) != confirmation):
+        raise ValueError("output readback changed or did not match the receipt")
+    return value
 
 
 def output_socket_path(path):
@@ -738,11 +819,11 @@ def cmd_output(conn, args):
             "PanelMonitorOffer", "IOType") + OUTPUT + PANEL_OUTPUT
     snapshots = panel_snapshots(conn, args, "0", keys, single_device=True)
     sockpath, key, _ = args.output
-    label, _, _, kind = OUTPUT_FIELDS[key]
+    label = OUTPUT_FIELDS[key][0]
     result = "unavailable"
     observed = {}
     try:
-        nonce, before, _ = output_snapshot(snapshots)
+        nonce, before, _ = output_snapshot(next(snapshots))
         # Pin the dispatch window to the selected offer, including socket
         # setup. A slow connect must not make an old turn look brand new.
         started = output_now_ns()
@@ -783,35 +864,35 @@ def cmd_output(conn, args):
             if not applied or applied[1] == nonce.encode("ascii"):
                 raise ValueError("missing or mismatched output receipt")
             updated = applied[1].decode("ascii")
-            # The first GET is issued after the receipt. The next one must see
-            # a pulse ahead of that snapshot and the same grant and readings.
-            confirmation = output_snapshot(snapshots)
-            fresh, readings, _ = confirmation
-            current, after, value = readings[key]
-            if (updated != fresh or after != args.output_target
-                    or any(readings[k][0] != before[k][0] for k in readings)
-                    or output_snapshot(snapshots) != confirmation):
-                raise ValueError("output readback changed or did not match the receipt")
-            observed[current] = value
+            observed[before[key][0]] = confirm_output(snapshots, before, key, args.output_target, updated)
             result = "confirmed"
     except (AttributeError, KeyError, TypeError, ValueError, OSError, StopIteration, KeyboardInterrupt) as e:
         print(f"Twin MkII {label} request failed ({e})", file=sys.stderr)
+    return report_output(args, f"Twin MkII {label}", result, observed)
+
+
+def report_output(args, label, result, observed):
     if args.json:
         print(json.dumps(dict(device="0", result=result, snapshot=observed)))
     if result == "unknown":
-        print(f"Twin MkII {label} outcome unknown. Check the hardware. Do not retry.", file=sys.stderr)
+        print(f"{label} outcome unknown. Check the hardware. Do not retry.", file=sys.stderr)
     elif result == "declined":
-        print(f"Twin MkII {label} declined", file=sys.stderr)
+        print(f"{label} declined", file=sys.stderr)
     elif result == "changed":
-        print(f"Twin MkII {label} was confirmed and then superseded by a panel change", file=sys.stderr)
+        print(f"{label} was confirmed and then superseded by a panel change", file=sys.stderr)
+    elif result == "confirmed" and not args.json and (args.mute or args.mute_on):
+        print("MON mute confirmed on. HP remains live.")
     elif result == "confirmed" and not args.json:
-        setting = f"{value:g} dB" if kind == "float" else ("on" if value else "off")
-        print(f"Twin MkII {label} confirmed {setting}.")
+        value, = observed.values()
+        setting = f"{value:g} dB" if type(value) is not bool else ("on" if value else "off")
+        print(f"{label} confirmed {setting}.")
     return int(result != "confirmed")
 
 
 def cmd_panel(conn: Conn, args) -> int:
-    if args.mute or args.mute_on is not None:
+    if args.engine_edit:
+        return cmd_engine_output(conn, args)
+    if args.mute_on is not None:
         return cmd_mute_on(conn, args)
     if args.output is not None:
         return cmd_output(conn, args)
@@ -901,8 +982,8 @@ def cmd_panel(conn: Conn, args) -> int:
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
     # Capture the gesture before parsing or waiting for the engine connection.
-    mute_started_ns = (output_now_ns() if "--mute" in argv and hasattr(time, "CLOCK_BOOTTIME")
-                       else None)
+    started_ns = (output_now_ns() if hasattr(time, "CLOCK_BOOTTIME")
+                  and ("--mute" in argv or "--set-output" in argv) else None)
     p = argparse.ArgumentParser(
         allow_abbrev=False, description="open-apollo mixer daemon client (set / get / watch / panel)")
     p.add_argument("--engine-socket", action="append", metavar="PATH",
@@ -911,7 +992,7 @@ def main(argv=None) -> int:
     p.add_argument("--port", type=int,
                    help="daemon port (client default 4711, stock mixer 4710)")
     p.add_argument("--timeout", type=float,
-                   help="reply timeout in seconds (default 1, 2 for --mute, 4 for --mute-on/--output)")
+                   help="reply timeout in seconds (default 1, 2 for engine edits, 4 for --mute-on/--output)")
     p.set_defaults(plugin=False, if_plugin=None, chain=False, if_chain=None)
     sub = p.add_subparsers(dest="verb", required=True)
     s = sub.add_parser("set", allow_abbrev=False, help="set PATH VALUE")
@@ -946,21 +1027,24 @@ def main(argv=None) -> int:
                         help="request Twin MkII MON mute via an absolute local socket path (HP stays live)")
     action.add_argument("--output", action="append", nargs=3, metavar=("SOCKET", "FIELD", "VALUE"),
                         help="set level or hp in half-dB steps, or mute, dim or mono on/off")
+    action.add_argument("--set-output", action="append", nargs=2, metavar=("FIELD", "VALUE"),
+                        help="use engine socket to set level or hp in half-dB steps, or mute, dim or mono on/off")
     args = p.parse_args(argv)
+    args.engine_edit = args.verb == "panel" and bool(args.mute or args.set_output)
     if args.engine_socket is not None:
         if (len(args.engine_socket) != 1 or not os.path.isabs(args.engine_socket[0])
                 or args.host is not None or args.port is not None or args.verb != "panel"
                 or args.mute_on is not None or args.output or args.device is not None
-                or args.meters or args.mute > 1 or (args.mute and args.watch)):
-            p.error("expected --engine-socket PATH panel [--mute | --watch] [--json] with one absolute path")
+                or args.meters or args.mute > 1 or (args.engine_edit and args.watch)):
+            p.error("expected --engine-socket PATH panel [--mute | --set-output FIELD VALUE | --watch] "
+                    "[--json] with one absolute path")
         if (not sys.platform.startswith("linux") or not hasattr(time, "CLOCK_BOOTTIME")
                 or not hasattr(socket, "SO_PEERCRED")):
             p.error("--engine-socket requires Linux with CLOCK_BOOTTIME and SO_PEERCRED")
         args.engine_socket = args.engine_socket[0]
-        args.mute_started_ns = mute_started_ns
     else:
-        if args.verb == "panel" and args.mute:
-            p.error("--mute requires --engine-socket")
+        if args.engine_edit:
+            p.error("--mute and --set-output require --engine-socket")
         if args.host is None:
             args.host = os.environ.get("OA_DAEMON_HOST", "127.0.0.1")
         if args.port is None:
@@ -972,7 +1056,7 @@ def main(argv=None) -> int:
         # Two seconds for the native control, then a fresh observer read.
         local_action = args.verb == "panel" and (args.mute_on is not None or args.output is not None)
         args.timeout = 4.0 if local_action else 1.0
-        if args.verb == "panel" and args.mute:
+        if args.engine_edit:
             args.timeout = OUTPUT_WINDOW_NS / 1e9
     if args.verb == "panel" and args.mute_on is not None:
         if (args.host != "127.0.0.1" or args.device not in (None, "0") or args.watch
@@ -988,19 +1072,27 @@ def main(argv=None) -> int:
         if (args.host != "127.0.0.1" or args.device not in (None, "0") or args.watch
                 or args.meters or not os.path.isabs(sockpath)):
             p.error("--output requires an absolute socket path, 127.0.0.1, device 0 and no --watch or --meters")
+    if args.verb == "panel" and args.set_output:
+        if len(args.set_output) != 1:
+            p.error("expected a single --set-output action")
+        args.set_output = args.set_output[0]
+        key, value = args.set_output
+    if args.verb == "panel" and (args.output or args.set_output):
         if key not in OUTPUT_FIELDS:
             p.error("expected one of level, hp, mute, dim or mono")
         if OUTPUT_FIELDS[key][3] == "float":
             try:
                 if not re.fullmatch(r"-?[0-9]{1,2}(?:\.[05]0*)?", value):
                     raise ValueError("expected a level from -96 to 0 dB in half-dB steps")
-                args.output_target = output_level_raw(float(value))
+                level = float(value) or 0.0  # Canonicalize signed zero.
+                raw = output_level_raw(level)
+                args.output_target = level if args.set_output else raw
             except ValueError as e:
                 p.error(str(e))
         else:
             if value not in ("on", "off"):
                 p.error("expected on or off")
-            args.output_target = int(value == "on")
+            args.output_target = value == "on" if args.set_output else int(value == "on")
     if args.port is not None and not 1 <= args.port <= 65535:
         p.error("expected a port from 1 to 65535")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -1060,7 +1152,11 @@ def main(argv=None) -> int:
 
     try:
         if args.engine_socket:
-            timeout = min(args.timeout, OUTPUT_QUEUE_NS / 1e9) if args.mute else args.timeout
+            timeout = args.timeout
+            if args.engine_edit:
+                args.engine_started_ns = started_ns
+                args.engine_limit_ns = started_ns + int(min(args.timeout, OUTPUT_WINDOW_NS / 1e9) * 1e9)
+                timeout = min(timeout, OUTPUT_QUEUE_NS / 1e9)
             conn = Conn(None, None, timeout, engine_socket=args.engine_socket)
         else:
             conn = Conn(args.host, args.port, args.timeout)

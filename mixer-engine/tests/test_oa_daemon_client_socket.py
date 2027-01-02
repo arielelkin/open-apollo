@@ -41,7 +41,7 @@ def session(client, observer, local, monkeypatch):
     state.get_prop_dict(PATH).update(panel_action="mute-on", value=False)
     monkeypatch.setattr(client, "output_now_ns", lambda: START)
 
-    def run(*options, receipt=None, on_command=None):
+    def run(*options, receipt=None, on_command=None, after_get=None):
         def reply(command):
             verb, target, *_ = command.split()
             path, _, query = target.partition("?")
@@ -63,7 +63,11 @@ def session(client, observer, local, monkeypatch):
                         messages.append(dict(path="/MeterPulse/value", data=2))
                     else:
                         messages.append(None)  # EOF after the second snapshot
+                if after_get:
+                    messages.extend(after_get(tag))
                 return messages
+            if callable(receipt):
+                return receipt()
             return [dict(path=PATH, data=True), receipt]
 
         server = Server.__new__(Server)
@@ -120,6 +124,7 @@ def test_engine_receipt(session, capsys, reply, result):
     ("PanelControls", {"panel_backend": "twin-mkii-v1"}),
     ("PanelControls", {"panel_control": 1}), ("PanelControls", {"value": ""}),
     ("PanelReadOnly", {"value": False}), ("DeviceOnline", {"value": False}),
+    ("outputs/4/DimOn", {"panel_action": "dim"}),
     ("outputs/4/Mute", {"value": 0}), ("outputs/4/Mute", {"value": True}),
     ("outputs/4/Mute", {"panel_action": None}), ("outputs/4/Mute", {"readonly": 1}),
     ("outputs/4/Mute", {"panel_readback": False}), ("outputs/5/IOType", {"value": "Monitor"}),
@@ -194,11 +199,19 @@ def test_engine_checks_socket_before_sending(client, local, monkeypatch, bad):
 
 
 @pytest.mark.parametrize("args", [
+    ["panel", "--set-output", "level", "-1"],
     ["panel", "--mute"], ["--engine", "/x", "panel"], ["--engine-socket", "relative", "panel"],
     *[["--engine-socket", "/x", *tail] for tail in [
         ["--engine-socket", "/x", "panel"], ["--host", "localhost", "panel"],
         ["--port", "4711", "panel"], ["panel", "--mute-on", "/x"], ["panel", "--mute", "--mute"],
         ["panel", "--output", "/x", "mute", "on"], ["panel", "--watch", "--mute"],
+        ["panel", "--set-output", "mute", "on", "--watch"],
+        ["panel", "--set-output", "mute", "on", "--set-output", "mute", "off"],
+        ["panel", "--set-output", "dim", "on", "--mute"],
+        ["panel", "--set-output", "mono", "true"],
+        ["panel", "--set-output", "hp", "-96.5"],
+        ["panel", "--set-output", "level", "-1.25"],
+        ["panel", "--set-output", "gain", "on"],
         ["set", PATH + "?if_panel=" + NONCE, "true"], ["get", PATH], ["watch", PATH],
     ]],
 ])
@@ -207,3 +220,179 @@ def test_engine_explicit_only(client, args, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         client.main(args)
     assert exc.value.code == 2
+
+
+OUTPUTS = " outputs level mute hp dim mono"
+NEXT = "b" * 32
+ACTIONS = {
+    "level": "/devices/0/outputs/4/CRMonitorLevel/value",
+    "mute": PATH,
+    "hp": "/devices/0/outputs/5/CRMonitorLevel/value",
+    "dim": "/devices/0/outputs/4/DimOn/value",
+    "mono": "/devices/0/outputs/4/MixToMono/value",
+}
+
+
+@pytest.fixture
+def outputs(session, observer):
+    state = observer.state
+    grant = state.get_prop_dict("/devices/0/PanelControls")
+    del grant["panel_mute_only"]
+    grant["value"] = NONCE + OUTPUTS
+    for key, path in ACTIONS.items():
+        state.get_prop_dict(path)["panel_action"] = key
+    return grant
+
+
+def test_engine_set_output_requires_full_offer(session, capsys):
+    code, commands = session("--set-output", "mute", "on")
+    assert code == 1 and not any(c.startswith("set ") for c in commands)
+    assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
+
+
+@pytest.mark.parametrize("prop, update", [
+    ("PanelControls", {"panel_mute_only": False}),
+    ("PanelControls", {"value": NONCE + " outputs level mute hp dim"}),
+    ("PanelControls", {"value": ""}),
+    ("outputs/4/Mute", {"value": True}),
+    ("outputs/4/Mute", {"panel_action": "mute-on"}),
+    ("outputs/5/CRMonitorLevel", {"panel_action": "level"}),
+    ("outputs/4/CRMonitorLevelTapered", {"panel_action": "level"}),
+    ("outputs/4/CRMonitorLevel", {"value": False}),
+    ("outputs/4/CRMonitorLevel", {"type": "int"}),
+    ("outputs/4/CRMonitorLevel", {"value": -3.25}),
+    ("outputs/5/IOType", {"value": "Monitor"}),
+    ("outputs/4/DimOn", {"panel_readback": False}),
+    ("outputs/4/MixToMono", {"readonly": False}),
+])
+def test_engine_requires_all_five_actions(session, outputs, observer, capsys, prop, update):
+    observer.state.get_prop_dict("/devices/0/" + prop).update(update)
+    code, commands = session("--mute")
+    assert code == 1 and not any(c.startswith("set ") for c in commands)
+    assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
+
+
+@pytest.mark.parametrize("key,setting,before,target", [
+    ("level", "-6.00", -96, -6.0),
+    ("level", "-96", -0.0, -96.0),
+    ("level", "-0", -96.0, 0.0),
+    ("hp", "-83.5", -74.0, -83.5),
+    ("mute", "off", True, False),
+    ("mute", None, False, True),
+    ("dim", "on", False, True),
+    ("mono", "off", True, False),
+])
+def test_engine_measured_output(session, outputs, observer, capsys, key, setting, before, target):
+    path = ACTIONS[key]
+    args = ("--mute",) if setting is None else ("--set-output", key, setting)
+    prop = observer.state.get_prop_dict(path)
+    prop["value"] = before
+    expected = json.dumps(before if type(before) is bool else (float(before) or 0.0))
+    params = dict(PARAMS, expected=expected, next_panel=NEXT)
+
+    def advance():
+        tick = observer.state.get_prop_dict("/MeterPulse")
+        tick["value"] += 1
+        return [dict(path="/MeterPulse/value", data=tick["value"])]
+
+    def applied():
+        outputs["value"] = NEXT + OUTPUTS
+        prop["value"] = int(target) if type(target) is float and target.is_integer() else target
+        return [dict(path=path, parameters=params, data=target), *advance()]
+
+    code, commands = session(*args, receipt=applied, after_get=lambda tag: advance() if tag == 3 else [])
+    assert code == 0
+    assert commands[3] == (f"set {path}?if_panel={NONCE}&expected={expected}"
+                           f"&until_ns=125000000000&func_id=2 {json.dumps(target)}")
+    assert [c.split("&func_id=")[-1] for c in commands[4:]] == ["3", "4"]
+    assert json.loads(capsys.readouterr().out) == dict(device="0", result="confirmed", snapshot={path: target})
+
+
+@pytest.mark.parametrize("scenario", [
+    "declined", "changed", "unknown", "bad type", "missing successor", "replay", "wrong grant",
+    "wrong value", "no progress", "offline", "superseded", "other movement", "late",
+])
+def test_engine_output_never_assumes_success(client, session, outputs, observer, monkeypatch, capsys, scenario):
+    now = START
+    monkeypatch.setattr(client, "output_now_ns", lambda: now)
+    state = observer.state
+    tick = state.get_prop_dict("/MeterPulse")
+
+    def pulse():
+        tick["value"] += 1
+        return dict(path="/MeterPulse/value", data=tick["value"])
+
+    def applied():
+        if scenario in ("declined", "changed", "unknown"):
+            return [dict(path=PATH, parameters=PARAMS, error="openapollo.panel_" + scenario)]
+        params = dict(PARAMS, next_panel=NEXT)
+        if scenario == "missing successor":
+            del params["next_panel"]
+        if scenario == "replay":
+            params["next_panel"] = NONCE
+        receipt = dict(path=PATH, parameters=params, data=1 if scenario == "bad type" else True)
+        if scenario in ("bad type", "missing successor", "replay"):
+            return [receipt, None]
+        outputs["value"] = ("c" * 32 if scenario == "wrong grant" else NEXT) + OUTPUTS
+        state.get_prop_dict(PATH)["value"] = scenario != "wrong value"
+        return [receipt, pulse()]
+
+    def progress(tag):
+        nonlocal now
+        if tag == 4 and scenario == "late":
+            now += 2_000_000_000
+        if tag != 3 or scenario in ("wrong grant", "wrong value"):
+            return []
+        if scenario == "no progress":
+            return [dict(path="/MeterPulse/value", data=tick["value"]), None]
+        if scenario == "offline":
+            return [dict(path="/devices/0/DeviceOnline/value", data=False)]
+        if scenario == "superseded":
+            outputs["value"] = "c" * 32 + OUTPUTS
+        if scenario == "other movement":
+            state.get_prop_dict(ACTIONS["hp"])["value"] = -30.0
+        return [pulse()]
+
+    code, commands = session("--set-output", "mute", "on", receipt=applied, after_get=progress)
+    assert code == 1 and sum(c.startswith("set ") for c in commands) == 1
+    result = scenario if scenario in ("declined", "changed") else "unknown"
+    assert json.loads(capsys.readouterr().out) == dict(device="0", result=result, snapshot={})
+
+
+@pytest.mark.parametrize("event", [
+    {"path": "/devices/0/DeviceOnline/value", "data": False},
+    {"path": "/MeterPulse/value", "data": 0},
+])
+def test_engine_disconnect_or_restart_during_request(client, event):
+    class Interleaved:
+        engine = True
+        panel_tick = 1
+
+        def send(self, command):
+            pass
+
+        def messages(self, timeout, total):
+            yield event
+            yield dict(path=PATH, data=True, parameters=PARAMS)
+
+    with pytest.raises(ValueError, match="offline|restarted"):
+        client.request(Interleaved(), "set", PATH + "?func_id=2", 1, "true", tagged_errors_only=True)
+
+
+def test_engine_output_rejects_alias(session, outputs, observer, capsys):
+    rows = observer.state.root["children"]["devices"]["children"]["0"]["children"]["outputs"]["children"]
+    rows["alias"] = deepcopy(rows["4"])
+    code, commands = session("--set-output", "level", "-3")
+    assert code == 1 and not any(c.startswith("set ") for c in commands)
+    assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
+
+
+@pytest.mark.parametrize("number", ["-6.00", "-6e0", "-6.00000000000000001"])
+def test_engine_level_receipt_requires_canonical_decimal(client, number):
+    conn = client.Conn.__new__(client.Conn)
+    conn.engine = True
+    params = dict(PARAMS, expected="-96.0", next_panel=NEXT)
+    receipt = dict(path=ACTIONS["level"], parameters=params, data=-6.0)
+    conn.buf = json.dumps(receipt).replace("-6.0", number).encode() + client.NUL
+    with pytest.raises(ValueError, match="noncanonical"):
+        next(conn.messages(None))
