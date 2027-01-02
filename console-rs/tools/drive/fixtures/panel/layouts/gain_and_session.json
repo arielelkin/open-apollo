@@ -1,0 +1,12 @@
+{
+  "children": [{"id":"gain"}, {"id":"gain_value"}],
+  "layouts": {
+    "default": {
+      "class": "box_model",
+      "children": [
+        {"id":"gain", "position":"fixed", "left":0, "top":0, "width":96, "height":96},
+        {"id":"gain_value", "position":"fixed", "left":8, "top":76, "width":80, "height":16}
+      ]
+    }
+  }
+}

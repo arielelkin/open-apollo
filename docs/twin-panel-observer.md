@@ -65,7 +65,7 @@ python3 tools/oa-daemon-client.py --engine-socket "$path" panel --mute --json
 Omit `--writes` for a passive GUI or `--mute` for a CLI snapshot. Each
 client observes the same mixer and binds commands to its own connection.
 Only a current offer can mute MON. Nothing on this profile can unmute it.
-A request never moves a control locally. The owner checks the card and
+A request never updates the measurement. The owner checks the card and
 freshness, then waits for hardware readback before acknowledging the
 change. A receipt and a fresh observation are distinct. If a command is
 unconfirmed, check the panel before further action. The service keeps
@@ -102,21 +102,24 @@ checks only. Both levels can reach 0 dB. Unmute and DIM removal can raise
 the signal immediately. Keep speakers and headphones disconnected until
 the physical outputs have been checked.
 
-With the staged duplex session running, the owner needs `mkii_outputs=1`
-and `--observe-panel CARD --panel-output-socket PATH`. Use the same private
-directory permissions as for mute. The module options and socket options
-for one-way mute and full control are mutually exclusive. The owner locks
-the ALSA output control. This lock does not reserve the PCM streams.
+Before starting the staged duplex session, load the module with
+`mkii_outputs=1` instead of `mkii_mute_on=1`. The two options are mutually
+exclusive. Start the observer with
+`--observe-panel CARD --engine-socket PATH --panel-outputs` in the same private
+directory described above. The owner locks the ALSA output control. This
+lock does not reserve the PCM streams.
 
-The Linux Console with `panel-compat` uses the same explicit
-`--panel --engine 127.0.0.1:4710 --monitor-socket PATH` arguments.
-The owner's advertised capabilities determine which actions are available.
-The two TCP layouts remain read-only for this observer. The CLI can make
-one absolute change using the private socket. For example, to set HP1
-to −72.5 dB, use
+Use either Console command from the mute section. Both bind physical
+MON, mute, DIM and MONO to measurements from the same owner. The built-in
+panel also has an independent HP1 knob. Artwork positions are for display.
+Both views adjust MON from the exact measured encoder position. A drag
+can preview a target while confirmation is pending. Actual device state
+comes from the readback. The observer remains read-only over TCP.
+
+To request one absolute change to HP1, use
 
 ```sh
-python3 tools/oa-daemon-client.py --port 4710 panel --output PATH hp -72.5 --json
+python3 tools/oa-daemon-client.py --engine-socket "$path" panel --set-output hp -72.5 --json
 ```
 
 `level` and `hp` take half-dB steps from −96 through 0. `mute`, `dim` and

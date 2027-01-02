@@ -4,13 +4,14 @@ import asyncio
 import json
 import os
 import socket
+import sys
 import threading
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from test_oa_daemon_client import client, dispatch, observer
+from test_oa_daemon_client import TOOL, client, dispatch, observer
 
 
 BEFORE = "a" * 32
@@ -271,23 +272,43 @@ def test_output_invalid_actions_rejected_before_connection(client, monkeypatch, 
     assert exc.value.code == 2
 
 
-@pytest.mark.parametrize("console", [False, True])
-def test_output_round_trip_with_live_fake_observer(client, capsys, observer, tmp_path, console):
+@pytest.mark.parametrize("engine,console", [
+    pytest.param(False, False, id="cli-compat"),
+    pytest.param(True, False, id="cli-engine"),
+    pytest.param(False, True, id="console-compat"),
+    pytest.param(True, True, id="console-engine"),
+    pytest.param(True, "artwork", id="artwork-engine"),
+    pytest.param(True, "override", id="manual-engine"),
+])
+def test_output_round_trip_with_live_fake_observer(observer, tmp_path, engine, console):
     from panel_outputs import PanelOutputs
     from hardware import monitor_hw_to_tapered
 
     if os.getuid() == 0:
         pytest.skip("local outputs require an unprivileged user")
-    if console and not os.getenv("OA_TEST_PANEL_COMPAT"):
-        pytest.skip("set OA_TEST_PANEL_COMPAT to a Console built with panel-compat")
+    console_var = "OA_TEST_PANEL_LOCAL" if engine else "OA_TEST_PANEL_COMPAT"
+    if console and not os.getenv(console_var):
+        pytest.skip(f"set {console_var} to the matching Console binary")
     source = observer.source
     values, meters = source.sample
     values.update(preamp_0_48v=False, preamp_1_48v=False, preamp_0_link=False, preamp_1_link=False)
+    if console == "artwork":
+        values.update(monitor_level_raw=32, monitor_level_tapered=monitor_hw_to_tapered(32))
+    if console == "override":
+        values.update(monitor_level_raw=4, monitor_level_tapered=monitor_hw_to_tapered(4))
     source.generation = 0
     source.outputs_since = source.manual_generation = 1
     writes = []
     path = tmp_path / "out.sock"
     sampled = asyncio.Event()
+    actions = [("hp", "-72.5", HP + "/CRMonitorLevel", -72.5, (5, 47))]
+    if engine and not console:
+        actions += [
+            ("level", "-94", MON + "/CRMonitorLevel", -94.0, (1, 4)),
+            ("mute", "on", MON + "/Mute", True, (2, 1)),
+            ("dim", "on", MON + "/DimOn", True, (6, 1)),
+            ("mono", "off", MON + "/MixToMono", False, (7, 0)),
+        ]
 
     def poll():
         source.generation += 1
@@ -296,6 +317,18 @@ def test_output_round_trip_with_live_fake_observer(client, capsys, observer, tmp
         return values, meters
 
     source.poll = poll
+
+    async def run_client(*cmd, env=None):
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env)
+        try:
+            out, err = await proc.communicate()
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        assert proc.returncode == 0, (out.decode(), err.decode())
+        return out
 
     async def check():
         loop = asyncio.get_running_loop()
@@ -309,6 +342,11 @@ def test_output_round_trip_with_live_fake_observer(client, capsys, observer, tmp
                      6: "monitor_dim", 7: "monitor_mono"}[operation]
             values[field] = bool(target) if operation in (2, 6, 7) else target
             if operation == 1:
+                if console == "override":
+                    # The physical knob moves after the driver's confirmation
+                    # but before the daemon's next read. It must win.
+                    source.manual_generation = source.generation + 1
+                    target = values["monitor_level_raw"] = 2
                 values["monitor_level_tapered"] = monitor_hw_to_tapered(target)
             source.outputs_since = source.generation + 1
 
@@ -317,20 +355,59 @@ def test_output_round_trip_with_live_fake_observer(client, capsys, observer, tmp
             asyncio.run_coroutine_threadsafe(finish_write(operation, target), loop).result(timeout=2)
             return True
 
-        async with PanelOutputs(observer, path, write):
+        async with PanelOutputs(observer, path, write, engine=engine) as owner:
             service = asyncio.create_task(observer.start())
             try:
-                while observer.server is None:
+                while observer.server is None or not owner.server.is_serving():
                     await asyncio.sleep(.01)
                 port = str(observer.server.sockets[0].getsockname()[1])
-                assert await asyncio.to_thread(
-                    client.main, ["--host", "127.0.0.1", "--port", port, "panel",
-                                  "--output", str(path), "hp", "-72.5", "--json"]) == 0
-                if console:
+                cli = (["--engine-socket", path, "panel", "--set-output"] if engine else
+                       ["--host", "127.0.0.1", "--port", port, "panel", "--output", path])
+                for key, setting, prop, value, _ in actions:
+                    out = await run_client(sys.executable, "-B", TOOL, *cli, key, setting, "--json")
+                    assert json.loads(out) == {
+                        "device": "0", "result": "confirmed", "snapshot": {prop + "/value": value},
+                    }
+                if console == "artwork":
+                    script = tmp_path / "artwork.drive"
+                    # Check the artwork readout and the measured output while
+                    # stationary, then move down by two half-dB steps.
+                    script.write_text("""await text -80.0 dB
+await hits panel:Level 1
+monitor false true -80.0 dB
+drag panel:Level 0 0 1
+await hits panel:Level 1
+monitor false true -80.0 dB
+drag panel:Level 0 3 1
+await monitor false true -81.0 dB
+await hits panel:Mono 1
+click panel:Mono
+await monitor false false -81.0 dB
+await hits panel:Mute 1
+click panel:Mute
+await monitor true false -81.0 dB
+""")
+                    env = dict(os.environ, XDG_CONFIG_HOME=str(tmp_path / "config"),
+                               CONSOLE_RESOURCES=str(TOOL.parent.parent /
+                                                     "console-rs/tools/drive/fixtures/panel"))
+                    await run_client(os.environ[console_var], "--engine-socket", path, "--writes",
+                                     "--layout", "console", "--drive", script, env=env)
+                elif console:
                     script = tmp_path / "outputs.drive"
+                    if engine:
+                        hits = "\n".join(f"await hits panel:{name} 1" for name in
+                                         ("Level", "Headphones(1)", "Dim", "Mute", "Mono"))
+                        args = ["--engine-socket", path, "--writes", "--layout", "panel"]
+                        env = dict(os.environ, XDG_CONFIG_HOME=str(tmp_path / "config"),
+                                   CONSOLE_RESOURCES=str(TOOL.parent.parent /
+                                                         "console-rs/tools/drive/fixtures/panel"))
+                    else:
+                        hits = "await hits panel- 5"
+                        args = ["--panel", "--engine", f"127.0.0.1:{port}", "--monitor-socket", path]
+                        env = None
                     # The output profile only grants MON, HP, MUTE, DIM
                     # and MONO. A fresh grant must follow every gesture.
-                    script.write_text("""await hits panel- 5
+                    script.write_text(f"""{hits}
 text -72.5 dB
 click @750,321
 await controls ready
@@ -353,22 +430,23 @@ click @530,446
 await controls ready
 click @720,446
 await controls ready
-await hits panel- 5
+{hits}
 click @750,321
 await controls ready
 await text MON MUTE
 """)
-                    proc = await asyncio.create_subprocess_exec(
-                        os.environ["OA_TEST_PANEL_COMPAT"], "--panel", "--engine",
-                        f"127.0.0.1:{port}", "--monitor-socket", path, "--drive", script,
-                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-                    try:
-                        out, _ = await proc.communicate()
-                    finally:
-                        if proc.returncode is None:
-                            proc.kill()
-                            await proc.wait()
-                    assert proc.returncode == 0, out.decode()
+                    if console == "override":
+                        script.write_text(f"""{hits}
+press @700,183
+move @700,154
+await text -95.0 dB
+await controls ready
+move @700,147
+release
+await controls ready
+await text -95.0 dB
+""")
+                    await run_client(os.environ[console_var], *args, "--drive", script, env=env)
             finally:
                 service.cancel()
                 with pytest.raises(asyncio.CancelledError):
@@ -376,7 +454,12 @@ await text MON MUTE
 
     asyncio.run(asyncio.wait_for(check(), 20 if console else 5))
     changes = [(op, target) for op, target, _, _ in writes]
-    if console:
+    if console == "artwork":
+        assert changes == [(5, 47), (1, 30), (7, 0), (2, 1)]
+    elif console == "override":
+        assert changes[0] == (5, 47)
+        assert len(changes) == 2 and changes[1][0] == 1 and changes[1][1] > 4
+    elif console:
         assert changes[:3] == [(5, 47), (2, 1), (1, 4)]
         assert changes[-4:] == [(5, 43), (6, 1), (7, 0), (2, 0)]
         # A drag can coalesce intermediate positions but must continue on
@@ -389,7 +472,6 @@ await text MON MUTE
         assert levels[:peak + 1] == sorted(set(levels[:peak + 1]))
         assert levels[peak:] == sorted(set(levels[peak:]), reverse=True)
     else:
-        assert changes == [(5, 47)]
+        assert changes == [change for _, _, _, _, change in actions]
     assert all(generation > 0 and deadline > 0 for _, _, generation, deadline in writes)
     assert not path.exists()
-    assert json.loads(capsys.readouterr().out)["snapshot"] == {HP + "/CRMonitorLevel/value": -72.5}

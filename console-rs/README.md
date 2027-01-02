@@ -109,6 +109,12 @@ artwork layout. Availability depends on the active device and its reported
 state. A headphone cue selection and a headphone volume are different
 settings. The panel only shows a level when the device reports one.
 
+The optional Linux [Twin MkII panel observer](../docs/twin-panel-observer.md)
+uses the same two views. A local connection is necessary only for its
+explicitly enabled physical controls. Existing network engines keep
+their existing transports and permissions. A window on either layout
+can follow changes made in the other one, the CLI or on the device.
+
 Open **Audio FX** to inspect a strip. On a native mixer, click a slot
 to browse its catalogue and type part of a name to filter it. Eligibility
 describes adding an effect to an empty slot. Browsing sends no writes.
