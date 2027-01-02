@@ -82,6 +82,11 @@ module_param(mkii_duplex_bdf, charp, 0444);
 MODULE_PARM_DESC(mkii_duplex_bdf,
 		 "Cold Twin MkII DUO PCI address (domain:bus:slot.func) for exclusive 48 kHz duplex");
 
+static bool mkii_mute_on;
+module_param(mkii_mute_on, bool, 0444);
+MODULE_PARM_DESC(mkii_mute_on,
+		 "Allow the exclusive ALSA MON mute-on request during the first Twin MkII DUO duplex run");
+
 static bool full_shutdown;
 module_param(full_shutdown, bool, 0444);
 MODULE_PARM_DESC(full_shutdown,
@@ -1480,31 +1485,14 @@ int ua_mixer_write_setting_locked(struct ua_device *ua,
 	return 0;
 }
 
-/**
- * ua_mixer_flush_settings - Write all 38 settings + single SEQ bump
- * @ua: device (caller must hold ua->lock)
- *
- * Called from the DSP service loop at 10 Hz.  Matches the kext's
- * _flushCachedSettings which is called from GetReadback at ~33Hz.
- *
- * With mixer_mailbox (the default) each changed setting is written
- * once and then cleared to zeros on the next flush, as the kext's
- * _writeSetting does; mixer_mailbox=0 keeps the old persistent val/mask
- * behaviour, which left the PAD/48V/Mic-Line relays dead.
+/* Caller holds ua->lock and checked SEQ_RD. Only posted writes here,
+ * so the isolated control can exclude STOP after its last PCI read.
  */
-void ua_mixer_flush_settings(struct ua_device *ua)
+static void ua_mixer_post_settings(struct ua_device *ua, bool mailbox)
 {
-	u32 seq_rd, word_a, word_b, reg;
+	u32 word_a, word_b, reg;
 	u64 zero_next = 0;
 	int i;
-
-	if (!ua->mixer_ready || !ua->mixer_dirty)
-		return;
-
-	/* Check DSP idle: SEQ_RD must match our cached SEQ_WR */
-	seq_rd = ua_read(ua, UA_REG_MIXER_SEQ_RD);
-	if (seq_rd != ua->mixer_seq_wr)
-		return;  /* DSP still processing previous batch */
 
 	/*
 	 * Write the changed settings to SRAM, then one SEQ_WR bump.
@@ -1530,7 +1518,7 @@ void ua_mixer_flush_settings(struct ua_device *ua)
 		 * clear those defaults, breaking DSP module configuration
 		 * (e.g., monitor processing depends on preset defaults).
 		 */
-		if (mixer_mailbox && !ua->mixer_mask[i] &&
+		if (mailbox && !ua->mixer_mask[i] &&
 		    (ua->mixer_zero_pending & BIT_ULL(i))) {
 			/* mixer_mailbox: the one zero pass after a write */
 			reg = ua_mixer_setting_reg(i);
@@ -1547,7 +1535,7 @@ void ua_mixer_flush_settings(struct ua_device *ua)
 			 ((ua->mixer_val[i] >> 16) & 0xFFFF);
 		ua_write(ua, reg, word_a);
 		ua_write(ua, reg + 4, word_b);
-		if (mixer_mailbox) {
+		if (mailbox) {
 			ua->mixer_mask[i] = 0;
 			zero_next |= BIT_ULL(i);
 		}
@@ -1558,11 +1546,47 @@ void ua_mixer_flush_settings(struct ua_device *ua)
 	ua_write(ua, UA_REG_MIXER_SEQ_WR, ua->mixer_seq_wr);
 	ua->mixer_zero_pending = zero_next;
 	ua->mixer_dirty = zero_next != 0;
+}
+
+/**
+ * ua_mixer_flush_settings - Write all 38 settings + single SEQ bump
+ * @ua: device (caller must hold ua->lock)
+ *
+ * Called from the DSP service loop at 10 Hz.  Matches the kext's
+ * _flushCachedSettings which is called from GetReadback at ~33Hz.
+ *
+ * With mixer_mailbox (the default) each changed setting is written
+ * once and then cleared to zeros on the next flush, as the kext's
+ * _writeSetting does; mixer_mailbox=0 keeps the old persistent val/mask
+ * behaviour, which left the PAD/48V/Mic-Line relays dead.
+ */
+void ua_mixer_flush_settings(struct ua_device *ua)
+{
+	u32 seq_rd;
+
+	if (!ua->mixer_ready || !ua->mixer_dirty)
+		return;
+
+	/* Only the fenced waiter may post its zero pass. Even a late DSP
+	 * acknowledgement after a timeout must not trigger another write.
+	 */
+	if (ua->mkii_duplex && (ua->mkii_mute_busy || ua->mkii_mute_failed) &&
+	    (ua->mixer_zero_pending & BIT_ULL(2)))
+		return;
+
+	/* Check DSP idle: SEQ_RD must match our cached SEQ_WR */
+	seq_rd = ua_read(ua, UA_REG_MIXER_SEQ_RD);
+	if (seq_rd != ua->mixer_seq_wr)
+		return;  /* DSP still processing previous batch */
+
+	ua_mixer_post_settings(ua, READ_ONCE(mixer_mailbox));
 
 	dev_dbg(&ua->pdev->dev,
 		"mixer_flush: SEQ_WR=%u (SEQ_RD was %u)\n",
 		ua->mixer_seq_wr, seq_rd);
 }
+
+#include "ua_mkii_mute.h"
 
 static int ua_mixer_read_setting_locked(struct ua_device *ua,
 					unsigned int index,
@@ -5242,8 +5266,10 @@ static void ua_remove(struct pci_dev *pdev)
 	/* Block BAR access before waiting for an in-flight sysfs write. */
 	if (mkii_lost)
 		atomic_set(&ua->shutdown, 1);
-	if (ua->mkii_duplex)
+	if (ua->mkii_duplex) {
+		ua_mkii_mute_retire(ua);
 		device_remove_group(&pdev->dev, &mkii_strips_group);
+	}
 
 	dev_info(&pdev->dev, "ua_remove: surprise=%d\n", dead);
 
@@ -5572,6 +5598,8 @@ static void ua_shutdown(struct pci_dev *pdev)
 	if (!ua)
 		return;
 
+	if (ua->mkii_duplex)
+		ua_mkii_mute_retire(ua);
 	ua_quiesce_device(ua, "shutdown", false);
 
 	/* Nothing may touch the device any more (late ioctl, PCM op) */

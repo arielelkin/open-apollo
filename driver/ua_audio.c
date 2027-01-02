@@ -2523,6 +2523,8 @@ static void ua_dsp_service_handler(struct work_struct *work)
 
 	seq_wr = ua_read(ua, UA_REG_MIXER_SEQ_WR);
 	seq_rd = ua_read(ua, UA_REG_MIXER_SEQ_RD);
+	if (ua->mkii_duplex && ua->mkii_mute_busy)
+		ua_mkii_mute_sequence(ua, seq_wr, seq_rd);
 
 	mutex_unlock(&ua->lock);
 
@@ -4911,6 +4913,13 @@ static bool ua_mkii_pcm_ready(struct ua_device *ua)
 		return false;
 	}
 	return true;
+}
+
+bool ua_mkii_mute_pcm_ready(struct ua_device *ua)
+{
+	return ua->mkii_prepared && ua->audio.transport_running &&
+		ua->mkii_pcm_open == (BIT(SNDRV_PCM_STREAM_CAPTURE) | BIT(SNDRV_PCM_STREAM_PLAYBACK)) &&
+		ua_mkii_pcm_ready(ua);
 }
 
 static int ua_pcm_open(struct snd_pcm_substream *sub)
@@ -7432,8 +7441,11 @@ static int ua_pcm_trigger(struct snd_pcm_substream *sub, int cmd)
 		 * the bits, or they outlive the stream.
 		 */
 		spin_lock_irqsave(&audio->timer_lock, flags);
-		if (dir == UA_DIR_PLAY && ua->mkii_duplex)
-			ua_mkii_stop_playback(ua);
+		if (ua->mkii_duplex) {
+			audio->mkii_mute_stopped = true;
+			if (dir == UA_DIR_PLAY)
+				ua_mkii_stop_playback(ua);
+		}
 		__clear_bit(dir, &audio->running_subs);
 		__clear_bit(dir, &audio->irq_subs);
 		if (!(audio->running_subs & ~audio->irq_subs)) {
@@ -9124,6 +9136,9 @@ void ua_mixer_sync_readback(struct ua_device *ua)
 	unsigned int ch, n, i;
 	char name[44];
 
+	if (ua->mkii_duplex)
+		ua_mkii_mute_observe(ua);
+
 	/*
 	 * Words 38/39 guard the snapshot: the Mixer Engine (CMxMixer::
 	 * TimerCallback) skips one where either reads 0xFFFFFFFF, so the
@@ -9242,14 +9257,15 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 {
 	struct ua_device *ua = entry->private_data;
 	u32 rb[UA_MIXER_RB_WORDS];
-	u64 generation, sample_ns;
-	bool seen;
+	u64 generation, sample_ns, mute_since;
+	bool seen, report_mute;
 	int direct;
 
 	mutex_lock(&ua->lock);
 	direct = ua->mkii_duplex ? ua_strips_mkii_monitor(ua) : -ENODATA;
 	generation = ua->mixer_rb_generation;
 	sample_ns = ua->mkii_panel_sample_ns;
+	report_mute = ua->mkii_duplex && ua_mkii_mute_offer(ua, &mute_since);
 	memcpy(rb, ua->mixer_rb_data, sizeof(rb));
 	seen = ua->mixer_rb_seen;
 	mutex_unlock(&ua->lock);
@@ -9280,6 +9296,8 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 		 * can be old, and zero means the first sample has no age bound.
 		 */
 		snd_iprintf(buf, "panel sample_ns %llu\n", sample_ns);
+		if (report_mute)
+			snd_iprintf(buf, "mute since %llu\n", mute_since);
 		snd_iprintf(buf, "direct monitor %s\n", direct == 0 ? "off" : "unknown");
 		snd_iprintf(buf, "monitor raw %u mute %u dim %u mono %u\n",
 			    UA_RB_MON_VOLUME(rb[2]), UA_RB_MON_MUTE(rb[2]),
@@ -10481,7 +10499,7 @@ int ua_audio_init(struct ua_device *ua)
 	}
 
 	/* Register ALSA mixer controls */
-	ret = ua->mkii_duplex ? 0 : ua_mixer_init(ua);
+	ret = ua->mkii_duplex ? ua_mkii_mute_init(ua) : ua_mixer_init(ua);
 	if (ret) {
 		dev_err(&ua->pdev->dev, "mixer init failed: %d\n", ret);
 		goto err_card;

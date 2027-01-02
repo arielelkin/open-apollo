@@ -185,6 +185,7 @@ static int groups, lost, quiet, writes, allocated;
 #define pci_device_is_present(p) ((p)->present)
 #define atomic_set(p,v) (*(p) = (v))
 #define atomic_read(p) (*(p))
+#define ua_mkii_mute_retire(u) assert((u)->mkii_duplex && !groups)
 #define device_remove_group(...) do { assert(ua->shutdown == dead); groups++; } while (0)
 #define dev_info(...) ((void)0)
 #define ua_pause_set(...) ((void)0)

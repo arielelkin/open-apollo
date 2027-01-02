@@ -45,6 +45,37 @@ Capture ran while playback was prepared, cancelled, started and stopped. LINE 1 
 
 The H5 had different input trims and captured short decays after DROP. The recordings showed the expected marker order and continuity in this run. The test used a single buffer configuration and opened capture first. Playback-first operation on this build, absolute latency, analog gain matching, the 48-frame copy and eight-frame fetch margins and missed-window handling remain unverified on hardware.
 
+## Optional one-way MON mute
+
+`mkii_mute_on=1` is a separate, unverified opt-in for this cold duplex
+profile. The module must already be using the specific `mkii_duplex_bdf`
+and the normal mailbox setting. Other models and the default profile
+expose no new control. The hardware check below leaves the option out.
+
+With the option enabled, a process holding an ALSA element lock can set
+the volatile, write-only CARD element `Twin MkII MON Mute ON`. Its four
+INTEGER64 fields are setting 2, mute value 1, the offered panel generation
+and an absolute CLOCK_BOOTTIME deadline in nanoseconds within two seconds.
+It cannot unmute MON or control headphones. The driver accepts the first
+uninterrupted duplex transport only. STOP, suspend or device removal retires
+this path. No setting is saved or replayed by ALSA.
+
+The optional `mute since` row in `mixer_state` reports the generation
+where the current unchanged duplex panel state began. It can predate
+worker readiness. Zero withdraws the offer. Use the current sampled
+generation for a new action.
+This hint requires no extra device read. Each request still checks the
+live PCM, clock, mailbox and panel before publishing only the mute mask.
+Success requires consumption of the masked command and its clearing pass,
+then two advancing mute observations. A refusal before publication has
+no effect. An ambiguous post-publication result blocks further writes.
+Check the physical panel and end the session without retrying.
+
+Offline tests exercise the real put and service code against a simulated
+device. Physical validation still needs an isolated, attended cold start
+with speakers and headphones disconnected. Verify physical mute and a
+quiet monitor output separately. Keep the module opt-in until then.
+
 ## Build and test
 
 From the repository root with kernel headers installed, run as an ordinary user.
