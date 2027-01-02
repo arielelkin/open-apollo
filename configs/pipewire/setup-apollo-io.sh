@@ -14,6 +14,15 @@
 # named hardware node returns. Select another output if needed.
 #
 # Options:
+#   --render-from FILE
+#                    render only the config to stdout from a saved pw-dump
+#                    with --io-map FILE and --card N (optional --dsp-state FILE).
+#                    Use files from the same capture. Only the dump establishes
+#                    card identity. The map needs sequential channel indices
+#                    starting at zero and nonzero IDs in both directions.
+#                    Requires an active pro-audio profile and unique PCM pair.
+#                    Offline only. Recheck names and links on the live graph.
+#                    Cannot combine with --dry-run or --verbose.
 #   --dry-run        print the loopbacks that would be created and exit
 #                    (no PipeWire needed, nothing is written or restarted)
 #   --io-map FILE    read the channel map from FILE instead of /proc
@@ -54,6 +63,8 @@ CONF_FILE="$CONF_DIR/apollo-io-map.conf"
 MAX_WAIT=10  # seconds to wait for PipeWire
 
 DRY_RUN=0
+RENDER=0
+GRAPH_FILE=""
 VERBOSE=0
 WITH_VIRTUAL=auto
 WITH_EXTRA=0
@@ -110,8 +121,27 @@ wait_for_pipewire() {
     done
 }
 
+# Check before parsing because --output-delay-file reads its argument immediately.
+for arg in "$@"; do
+    if [ "$arg" = --render-from ]; then RENDER=1; fi
+done
+
+require_saved_files() {
+    python3 -IB -c '
+import os, sys
+for name in sys.argv[1:]:
+    path = os.path.realpath(name)
+    if ("\n" in name or "\r" in name or path.startswith(("/proc/", "/sys/", "/dev/"))
+            or not os.path.isfile(path) or not os.access(path, os.R_OK)):
+        sys.exit(1)
+' "$@" || die "--render-from requires readable saved files"
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
+        --render-from)
+            [ -z "$GRAPH_FILE" ] && [ -n "${2:-}" ] || die "--render-from needs one saved pw-dump"
+            GRAPH_FILE="$2"; shift ;;
         --dry-run) DRY_RUN=1 ;;
         --io-map)  [ $# -ge 2 ] || die "--io-map needs a file"; IO_MAP_FILE="$2"; shift ;;
         --card)    [ $# -ge 2 ] || die "--card needs a number"; CARD="$2"; shift ;;
@@ -120,7 +150,10 @@ while [ $# -gt 0 ]; do
         --dsp-state) [ $# -ge 2 ] || die "--dsp-state needs a file"; DSP_STATE_FILE="$2"; shift ;;
         --extra)   WITH_EXTRA=1 ;;
         --output-delay) [ $# -ge 2 ] || die "--output-delay needs NAME=FRAMES"; add_delay "$2"; shift ;;
-        --output-delay-file) [ $# -ge 2 ] || die "--output-delay-file needs a file"; load_delay_file "$2"; shift ;;
+        --output-delay-file)
+            [ $# -ge 2 ] || die "--output-delay-file needs a file"
+            if [ "$RENDER" = 1 ]; then require_saved_files "$2"; fi
+            load_delay_file "$2"; shift ;;
         --rate)    [ $# -ge 2 ] || die "--rate needs a number"; RATE="$2"; shift ;;
         -v|--verbose) VERBOSE=1 ;;
         -h|--help) usage; exit 0 ;;
@@ -128,6 +161,13 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+
+if [ "$RENDER" = 1 ]; then
+    [[ "$CARD" =~ ^(0|[1-9][0-9]*)$ && -n "$IO_MAP_FILE" ]] ||
+        die "--render-from requires --card N and --io-map FILE"
+    [ "$DRY_RUN$VERBOSE" = 00 ] || die "--render-from conflicts with --dry-run and --verbose"
+    require_saved_files "$GRAPH_FILE" "$IO_MAP_FILE" ${DSP_STATE_FILE:+"$DSP_STATE_FILE"}
+fi
 
 # ── Step 1: Read the channel map from the driver ──
 #
@@ -242,6 +282,11 @@ parse_io_map() {   # stdin: io_map text
         fi
         case "$ch" in ''|*[!0-9]*) continue ;; esac
         case "$slot" in ''|*[!0-9]*) continue ;; esac
+        if [ "$RENDER" = 1 ]; then
+            [[ ("$dir" = rec && "$ch" = "$REC_N") || ("$dir" = play && "$ch" = "$PLAY_N") ]] ||
+                die "expected sequential channels in saved map"
+            [[ "$hex" =~ ^0x[0-9a-fA-F]{1,4}$ ]] || die "invalid saved channel ID"
+        fi
         case "$hex" in 0x[0-9a-fA-F]*) ;; *) continue ;; esac
         if [ "$dir" = rec ]; then
             REC_ID[ch]=$((16#${hex#0x})); REC_SLOT[ch]=$slot; REC_NAME[ch]=$name
@@ -305,6 +350,13 @@ load_io_map() {
 
     if [ -n "$file" ] && [ -r "$file" ]; then
         parse_io_map < "$file"
+        if [ "$RENDER" = 1 ]; then
+            [[ "$REC_N" -gt 0 && "$PLAY_N" -gt 0 &&
+               "$(count_ids rec)" = "$REC_N" && "$(count_ids play)" = "$PLAY_N" ]] ||
+                die "incomplete saved channel map"
+            MAP_SOURCE="$file"
+            return
+        fi
         if [ "$(count_ids rec)" -gt 0 ] && [ "$(count_ids play)" -gt 0 ]; then
             MAP_SOURCE="$file"
             return
@@ -437,7 +489,7 @@ load_virtual_strips() {
     fi
     while read -r n; do
         VIRTUAL_LIVE[n]=1
-    done < <(awk '$1 == "strip" && $3 == "Virtual" && / live( |$)/ { print $4 + 0 }' "$file")
+    done < <(awk '$1 == "strip" && $3 == "Virtual" && / live( |$)/ { print $4 + 0 }' < "$file")
     VIRTUAL_WHY="Input Strips live on Virtual ${!VIRTUAL_LIVE[*]}"
     [ ${#VIRTUAL_LIVE[@]} -gt 0 ] || VIRTUAL_WHY="no Input Strip live on a Virtual input ($file)"
 }
@@ -679,36 +731,13 @@ summary_line() {   # kind
     echo "$out"
 }
 
-load_io_map
-load_virtual_strips
-build_items
-check_delays
-[ "$WITH_VIRTUAL" = auto ] && log "Virtual loopbacks: $VIRTUAL_WHY"
-
-if [ "$DRY_RUN" -eq 1 ]; then
-    print_items
-    if [ "$VERBOSE" -eq 1 ]; then
-        echo
-        emit_config "<alsa_input.pci-ADDR.pro-input-0>" \
-                    "<alsa_output.pci-ADDR.pro-output-0>"
-    fi
-    exit 0
-fi
-
-# ── Step 4: Wait for PipeWire ──
-
-log "Waiting for PipeWire..."
-wait_for_pipewire
-log "PipeWire is up"
-
-# ── Step 5: Find Apollo ALSA device and set pro-audio profile ──
-
 # ACP may report api.alsa.card on the device and api.alsa.pcm.card on
 # its nodes. Apply the io_map only to that card. For example, MkII Virtual
 # 1+2 positions on an x4 would send audio to LINE 3+4.
 PW_QUERY_PY='
 import json, re, sys
 want, mode, rec, play, selected, model = sys.argv[1:]
+render = mode == "render"
 try:
     objs = json.load(sys.stdin)
 except Exception:
@@ -745,6 +774,8 @@ for obj in objs:
         continue
     if obj.get("type") == "PipeWire:Interface:Device":
         dev = str(obj["id"])
+        if render and (dev in devices or not re.fullmatch("[0-9]+", dev)):
+            sys.exit(0)
         devices[dev] = cards(props)
         device_info[dev] = info
     elif obj.get("type") == "PipeWire:Interface:Node":
@@ -765,9 +796,11 @@ for ids in devices.values():
     seen_cards.update(ids)
 single = len(seen_devices) <= 1 and len(seen_cards) <= 1
 
+if render and any(want in ids and ids != {want} for ids in devices.values()):
+    sys.exit(0)
 if devices:
     matches = [dev for dev, ids in devices.items()
-               if single or (want and ids == {want})]
+               if (single and not render) or (want and ids == {want})]
     if len(matches) != 1 or (selected and selected != matches[0]):
         sys.exit(0)
     selected = matches[0]
@@ -784,7 +817,18 @@ if mode == "profile":
 # profile. Only compare numeric indices against an actual enumeration.
 info = device_info.get(selected, {})
 params = info.get("params") or {}
-for active in params.get("Profile") or []:
+active_profiles = params.get("Profile") or []
+if render:
+    # A saved graph cannot rely on the live setup profile switch or its
+    # historical index fallback. Require a name or an enumerated index.
+    if not isinstance(active_profiles, list) or len(active_profiles) != 1:
+        sys.exit(0)
+    active = active_profiles[0]
+    if params.get("EnumProfile") and pro_audio_index(info) == "unresolved":
+        sys.exit(0)
+    if "name" not in active and not ("index" in active and params.get("EnumProfile")):
+        sys.exit(0)
+for active in active_profiles:
     if active.get("name", "pro-audio") != "pro-audio":
         sys.exit(0)
     if "index" in active and (type(active["index"]) is not int or active["index"] < 0
@@ -798,11 +842,11 @@ def matches_pcm(p, direction, width):
     # ua_audio.c registers a single duplex PCM at device 0.
     if str(p.get("api.alsa.pcm.device", 0)) != "0":
         return False
-    if str(p.get("audio.channels", width)) != width:
+    if str(p.get("audio.channels", None if render else width)) != width:
         return False
     # The MkII map targets AUXn by ALSA index. Width alone cannot
     # identify it (the Twin X also has a 16/10 layout).
-    if model == "Apollo Twin MkII" and "audio.position" in p:
+    if (render or model == "Apollo Twin MkII") and "audio.position" in p:
         positions = p["audio.position"]
         if isinstance(positions, str):
             positions = positions.strip()
@@ -829,7 +873,7 @@ def node(direction, width):
             continue
         parent = str(p.get("device.id", ""))
         ids = cards(p)
-        if parent and parent != selected:
+        if (parent or render) and parent != selected:
             continue
         if len(ids) > 1 or (ids and want and ids != {want}):
             continue
@@ -841,6 +885,8 @@ def node(direction, width):
     if len(candidates) == 1 and matches_pcm(candidates[0], direction, width):
         # WirePlumber resolves names across the graph, independently of card ID.
         name = candidates[0]["node.name"]
+        if render and not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.:-]*", name):
+            return None
         if all_names.count(name) == 1:
             return name
 
@@ -848,6 +894,39 @@ inp, out = node("input", rec), node("output", play)
 if inp and out and inp != out:
     print(inp, out, sep="\t")
 '
+
+load_io_map
+load_virtual_strips
+build_items
+check_delays
+if [ "$RENDER" = 1 ]; then
+    NODES=$(python3 -IB -c "$PW_QUERY_PY" "$APOLLO_CARD" render "$REC_N" "$PLAY_N" "" "$MAP_MODEL" \
+        < "$GRAPH_FILE" 2>/dev/null) || die "invalid saved pw-dump"
+    [ -n "$NODES" ] || die "cannot identify one active Apollo pro-audio pair for card $CARD and this map"
+    IFS=$'\t' read -r INPUT_NODE OUTPUT_NODE <<< "$NODES"
+    emit_config "$INPUT_NODE" "$OUTPUT_NODE"
+    exit 0
+fi
+[ "$WITH_VIRTUAL" = auto ] && log "Virtual loopbacks: $VIRTUAL_WHY"
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    print_items
+    if [ "$VERBOSE" -eq 1 ]; then
+        echo
+        emit_config "<alsa_input.pci-ADDR.pro-input-0>" \
+                    "<alsa_output.pci-ADDR.pro-output-0>"
+    fi
+    exit 0
+fi
+
+# ── Step 4: Wait for PipeWire ──
+
+log "Waiting for PipeWire..."
+wait_for_pipewire
+log "PipeWire is up"
+
+# ── Step 5: Find Apollo ALSA device and set pro-audio profile ──
+
 pw_query() {
     pw-dump 2>/dev/null | python3 -c "$PW_QUERY_PY" "$APOLLO_CARD" "$1" \
         "$REC_N" "$PLAY_N" "${2:-}" "$MAP_MODEL" 2>/dev/null || true

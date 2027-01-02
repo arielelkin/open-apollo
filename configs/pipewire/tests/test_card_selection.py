@@ -144,11 +144,143 @@ source "$@"
             self.assertEqual(len(rows(captured, direction)), width)
             self.assertEqual(rows(generated, direction), rows(captured, direction))
 
+    def render(self, objects, *options, success=False, card="2", use_map=True, files=None):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            for name in ("awk", "python3", "tr"):
+                (home / name).symlink_to(shutil.which(name))
+            for name, content in (files or {}).items():
+                (home / name).write_text(content)
+            graph = home / "graph=saved"
+            graph.write_text(json.dumps(objects) if not isinstance(objects, str) else objects)
+            stubs = """
+unexpected() { echo "$@" >> "$HOME/calls"; exit 99; }
+pw-cli() { unexpected pw-cli; }
+pw-dump() { unexpected pw-dump; }
+wpctl() { unexpected wpctl; }
+systemctl() { unexpected systemctl; }
+sleep() { unexpected sleep; }
+mkdir() { unexpected mkdir; }
+awk() {
+    case "$*" in */proc/*) unexpected awk "$@" ;; esac
+    command awk "$@"
+}
+source "$@"
+"""
+            args = ["bash", "-c", stubs, "mock", str(HERE.parent / "setup-apollo-io.sh"),
+                    "--render-from", graph.name]
+            if card:
+                args += ["--card", card]
+            if use_map:
+                args += ["--io-map", str(HERE / "twin-mkii-io_map-48k.txt")]
+            before = set(home.iterdir())
+            result = subprocess.run([*args, *options], env={"HOME": folder, "PATH": folder},
+                                    executable=shutil.which("bash"), text=True,
+                                    capture_output=True, timeout=5, cwd=home, input="")
+            self.assertEqual(set(home.iterdir()), before, result.stderr)
+            if success:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+                return result.stdout
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("[apollo-io] ERROR:", result.stderr)
+
+    @staticmethod
+    def saved_duo():
+        graph = apollo("duo", 12, 2, profiles=[(1, "off"), (4, "pro-audio")])
+        graph[0]["info"]["params"]["Profile"] = [{"index": 4}]
+        return graph
+
+    def test_render_requires_offline_inputs(self):
+        graph = self.saved_duo()
+        self.render(graph, card="")
+        self.render(graph, card="-2")
+        self.render(graph, use_map=False)
+        self.render(graph, "--dry-run")
+        self.render(graph, "--render-from", "missing")
+        self.render(graph, "-v")
+        self.render(graph, "--dsp-state", "missing")
+        self.render(graph, "--io-map", str(HERE / "twin-mkii-dsp_state-analog.txt"))
+        self.render("bad JSON")
+
+    def test_render_reads_saved_operands_literally(self):
+        for state in ("state=duo", "-"):
+            with self.subTest(state=state):
+                files = {"map=duo": (HERE / "twin-mkii-io_map-48k.txt").read_text(),
+                         state: "strip 2: Virtual 1 live\nstrip 3: Virtual 2 live\n",
+                         "delay=duo": "apollo_monitor=12\n"}
+                result = self.render(self.saved_duo(), "--io-map", "map=duo", "--dsp-state",
+                                     state, "--output-delay-file", "delay=duo", files=files,
+                                     success=True, use_map=False)
+                self.assertIn('"apollo_virtual_in_12"', result)
+                self.assertIn('"apollo_virtual_out_12"', result)
+                self.assertIn("libpipewire-module-filter-chain", result)
+
+    def test_render_selected_x4_at_192k(self):
+        x4 = apollo("x4", 11, 1, (22, 24))
+        x4[0]["info"]["params"] = {"Profile": [{"name": "pro-audio"}]}
+        graph = self.saved_duo() + x4
+        fixture = HERE / "x4-io_map-192k.txt"
+        rendered = self.render(graph, "--io-map", str(fixture), "--virtual",
+                               success=True, card="1", use_map=False)
+        self.assertEqual(rendered, self.setup_map(graph, expected=(11, "x4"),
+                                                  card="1", model="x4", rate="192k"))
+        self.assertIn("2 channel(s) have no DMA slot at the current rate (silent)", rendered)
+        legacy = re.sub(r"0x[0-9a-fA-F]{4}", "0x0000", fixture.read_text())
+        self.render(graph, "--io-map", "legacy", files={"legacy": legacy}, card="1", use_map=False)
+
+    def test_render_requires_active_profile(self):
+        graph = self.saved_duo()
+        params = graph[0]["info"]["params"]
+        for profiles in ([], [{}], [{"index": 1}], [{"name": "off"}],
+                         [{"index": 4}, {"index": 4}]):
+            params["Profile"] = profiles
+            self.render(graph)
+        del params["EnumProfile"]
+        params["Profile"] = [{"index": 1}]
+        self.render(graph)
+        params["Profile"] = [{"name": "pro-audio"}]
+        rendered = self.render(graph, "--output-delay", "apollo_monitor=12", success=True)
+        self.assertIn("libpipewire-module-filter-chain", rendered)
+        self.assertIn('node.target         = "alsa_output.duo.pro-output-0"', rendered)
+
+    def test_render_requires_identifiable_pair(self):
+        graph = self.saved_duo()
+        self.render(graph, card="1")
+        self.render(graph[1:])
+        self.render(graph[:-1])
+        self.render(graph + apollo("other", 13, 2))
+        self.render(graph + apollo("duo", 13, 1))
+        self.render(graph + apollo("extra", 12, 2)[1:2])
+        for index, key, value in ((1, "audio.channels", None), (2, "audio.channels", 24),
+                                  (1, "device.id", None), (2, "device.id", 13),
+                                  (2, "api.alsa.pcm.card", "1"),
+                                  (1, "audio.position", ["AUX1", "AUX0"]),
+                                  (2, "node.name", 'bad".pro-output-0'),
+                                  (1, "node.name", "bad\n.pro-input-0")):
+            with self.subTest(key=key, value=value):
+                pair = self.saved_duo()
+                props = pair[index]["info"]["props"]
+                if value is None:
+                    del props[key]
+                else:
+                    props[key] = value
+                self.render(pair)
+        for obj in graph:
+            props = obj["info"]["props"]
+            props.pop("api.alsa.card", None)
+            props.pop("api.alsa.pcm.card", None)
+        self.render(graph)
+
     def test_duo_analog_only_loopbacks(self):
         other = apollo("x4", 11, 1, (22, 24))
         config = self.setup_map(other + apollo("duo", 12, 2), expected=(12, "duo"),
                                 restart=apollo("duo", 52, 2) + other,
                                 dsp_state=HERE / "twin-mkii-dsp_state-analog.txt")
+        rendered = self.render(other + self.saved_duo(), "--dsp-state",
+                               str(HERE / "twin-mkii-dsp_state-analog.txt"), success=True)
+        self.assertEqual(rendered, config)
         # Default setup must not publish the four unprovisioned Virtual
         # channels, even though they are present in both PCM directions.
         paths = []
