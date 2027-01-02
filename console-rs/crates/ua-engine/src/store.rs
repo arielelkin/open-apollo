@@ -213,7 +213,13 @@ impl Model {
         if STRUCTURAL.contains(&name) {
             self.topology_dirty = true;
         }
-        if self.live && METADATA_TRIGGERS.contains(&name) {
+        // The panel observer publishes static input descriptors. Availability
+        // arrives in PanelControls. A recursive metadata GET for a physical
+        // push can otherwise invalidate the very command being confirmed.
+        if self.live && METADATA_TRIGGERS.contains(&name)
+            && !(matches!(name, "Stereo" | "IOType" | "HiZ") && pp.starts_with("/devices/0/inputs/")
+                && self.tree.is_panel(0) && self.tree.panel_reports(pp))
+        {
             match hi_z_inputs(node, name) {
                 // `IOType/enabled` and `Stereo/enabled` live on the input, and a Hi-Z jack also
                 // stops the pair partner from starting a link (the input's re-read covers the

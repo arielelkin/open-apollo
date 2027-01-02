@@ -937,6 +937,10 @@ impl MixerModel for EngineMixer {
                 Control::MonitorMute => PanelControl::Mute,
                 Control::MonitorDim => PanelControl::Dim,
                 Control::MonitorMono => PanelControl::Mono,
+                Control::Menu(rack::menu::MenuCmd::Link) => {
+                    let Some(input) = self.input(&id.strip) else { return Default::default() };
+                    PanelControl::Link(input.index & !1)
+                }
                 Control::InputSource(_) => {
                     let Some(input) = self.input(&id.strip) else { return Default::default() };
                     let binding = self.surface_switch(PanelControl::MicLine(input.index));

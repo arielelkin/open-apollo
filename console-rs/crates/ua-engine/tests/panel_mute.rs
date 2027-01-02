@@ -1111,3 +1111,133 @@ fn newly_ineligible_relays_do_not_interrupt_a_gain_gesture() {
         assert_eq!(after.continues(&before, PanelValue::Db(48.0), NEXT), valid, "{after_keys}");
     }
 }
+
+const STEREO1: &str = "/devices/0/inputs/0/Stereo";
+const STEREO2: &str = "/devices/0/inputs/1/Stereo";
+
+fn paired(keys: &str, linked: bool) -> Json {
+    let mut tree = mixer(keys);
+    let inputs = &mut tree["children"]["devices"]["children"]["0"]["children"]["inputs"]["children"];
+    inputs["1"] = inputs["0"].clone();
+    for index in 0..2 {
+        let row = &mut inputs[&index.to_string()];
+        row["properties"]["Stereo"] = json!({
+            "type":"bool", "readonly":true, "panel_readback":true, "value":linked
+        });
+        let gain = &mut row["children"]["preamps"]["children"]["0"]["properties"]["Gain"];
+        gain["value"] = json!(38);
+        gain["panel_action"] = json!(format!("gain{}", index + 1));
+    }
+    inputs["0"]["properties"]["Stereo"]["panel_action"] = json!("link1");
+    tree
+}
+
+#[test]
+fn link_addresses_only_the_physical_leader_and_requires_two_matching_reports() {
+    if !same_user() {
+        return;
+    }
+    use PanelRole::{Gain, Link};
+    for linked in [false, true] {
+        let keys = |state| if state { " link1 gain4" } else { " gain1 link1 gain2 gain4" };
+        let (mut store, mut peer) = gains(paired(keys(linked), linked), true);
+        let before = store.panel_offer(Link(0)).unwrap();
+        assert_eq!(before.property(), STEREO1);
+        assert!(store.panel_offer(Link(1)).is_none());
+        for i in [0, 1] {
+            assert_eq!(store.panel_offer(Gain(i)).is_some(), !linked);
+        }
+        let target = PanelValue::Bool(!linked);
+        let gesture = PanelGesture::begin();
+        let until = gesture.until_ns();
+        let request = store.request_panel(&before, target, gesture).unwrap();
+        assert_eq!(command(&mut peer), format!(
+            "set {STEREO1}/value?if_panel={NONCE}&expected={linked}&until_ns={until}&func_id=2 {}", !linked));
+        let ack = json!({"path":format!("{STEREO1}/value"),"parameters":{
+            "if_panel":NONCE,"expected":linked.to_string(),"until_ns":until.to_string(),
+            "func_id":2,"next_panel":NEXT},"data":!linked});
+        let [first, second] = if linked { [STEREO1, STEREO2] } else { [STEREO2, STEREO1] };
+        store.apply([(first.into(), (!linked).into())]);
+        assert!(!request.interrupted(&store));
+        assert!(store.panel_offer(Link(0)).is_none());
+        assert!(store.panel_offer(Gain(1)).is_none());
+        store.apply([
+            (second.into(), (!linked).into()),
+            (CONTROLS.into(), format!("{NEXT} {MIXER}{}", keys(!linked)).into()),
+        ]);
+        assert!(!request.interrupted(&store));
+        write!(peer.get_mut(), "{ack}\0").unwrap();
+        receipt(request, PanelReceipt::Applied(NEXT.into()));
+        let after = store.panel_offer(Link(0)).unwrap();
+        assert!(after.continues(&before, target, NEXT));
+        assert!(store.panel_offer(Gain(3)).is_some());
+        assert!(store.request_panel(&before, target, PanelGesture::begin()).is_err());
+    }
+}
+
+#[test]
+fn unexpected_motion_during_link_wins_even_when_both_members_later_reach_the_target() {
+    if !same_user() {
+        return;
+    }
+    let (mut store, mut peer) = gains(paired(" gain1 link1 gain2 gain4", false), true);
+    let role = PanelRole::Link(0);
+    let before = store.panel_offer(role).unwrap();
+    let target = PanelValue::Bool(true);
+    let request = store.request_panel(&before, target, PanelGesture::begin()).unwrap();
+    assert!(command(&mut peer).starts_with(&format!("set {STEREO1}/")));
+    store.apply([(STEREO2.into(), true.into()), (STEREO2.into(), false.into())]);
+    assert!(request.interrupted(&store));
+    store.apply([
+        (STEREO1.into(), true.into()), (STEREO2.into(), true.into()),
+        (CONTROLS.into(), format!("{NEXT} {MIXER} link1 gain4").into()),
+    ]);
+    assert!(request.interrupted(&store));
+    assert!(!store.panel_offer(role).unwrap().continues(&before, target, NEXT));
+}
+
+#[test]
+fn pair_offers_refuse_sparse_unmeasured_or_malformed_peers_and_individual_grants_while_linked() {
+    if !same_user() {
+        return;
+    }
+    use PanelRole::{Gain, Link, Level};
+    let mut cases = vec![paired(" gain1 link1", true), paired(" link1 gain2", true), paired(" link2", false)];
+    for (field, bad) in [
+        ("type", json!("string")), ("value", json!(true)), ("readonly", json!(false)),
+        ("panel_readback", json!(false)), ("panel_action", json!("link2")),
+    ] {
+        let mut tree = paired(" link1", false);
+        tree.pointer_mut("/children/devices/children/0/children/inputs/children/1/properties/Stereo")
+            .unwrap()[field] = bad;
+        cases.push(tree);
+    }
+    let mut sparse = paired(" link1", false);
+    sparse.pointer_mut("/children/devices/children/0/children/inputs/children")
+        .unwrap().as_object_mut().unwrap().remove("1");
+    cases.push(sparse);
+    for tree in cases {
+        let (store, _peer) = gains(tree, true);
+        for role in [Link(0), Link(1), Gain(1), Level] {
+            assert!(store.panel_offer(role).is_none(), "{role:?}");
+        }
+    }
+}
+
+#[test]
+fn pair_eligibility_can_change_during_a_gain_turn_only_on_its_own_pair() {
+    if !same_user() {
+        return;
+    }
+    use PanelRole::Gain;
+    for (lane, turn) in [(0, GAIN1), (3, GAIN4)] {
+        let (mut store, _peer) = gains(paired(" gain1 link1 gain2 gain4", false), true);
+        let before = store.panel_offer(Gain(lane)).unwrap();
+        store.apply([
+            (turn.into(), 39.0.into()),
+            (CONTROLS.into(), format!("{NEXT} {MIXER} gain1 gain2 gain4").into()),
+        ]);
+        let next = store.panel_offer(Gain(lane)).unwrap();
+        assert_eq!(next.continues(&before, PanelValue::Db(39.0), NEXT), lane == 0);
+    }
+}

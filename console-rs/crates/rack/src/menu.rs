@@ -1044,7 +1044,9 @@ pub fn label_menu(model: &dyn MixerModel, strip: &Arc<str>) -> PopupMenu {
     m.header(model.main(&s).name);
     m.push(PopupItem::new("Rename...", mid(strip, MenuCmd::Rename)));
     if let Some(linked) = st.linked {
-        m.push(PopupItem::new("Link", mid(strip, MenuCmd::Link)).ticked(linked));
+        let id = model.switch_binding(mid(strip, MenuCmd::Link)).id;
+        m.push(PopupItem { label: "Link".into(), enabled: id.is_some(), id,
+                           ticked: linked, toggle: false, shortcut: None, command: None });
     }
     m.push(PopupItem::new("Hide", mid(strip, MenuCmd::Hide)).ticked(st.hidden));
     m.push(PopupItem::new("Isolate", sid(strip, Control::Isolate)).ticked(model.isolated(&s)).toggle());

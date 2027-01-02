@@ -23,8 +23,8 @@ enum Focus {
 
 impl Focus {
     fn pins_relay(self) -> bool {
-        use PanelControl::{MicLine, MicPad, Phantom};
-        matches!(self, Self::Control(MicLine(_) | MicPad(_) | Phantom(_)))
+        use PanelControl::{Link, MicLine, MicPad, Phantom};
+        matches!(self, Self::Control(Link(_) | MicLine(_) | MicPad(_) | Phantom(_)))
     }
 }
 
@@ -382,9 +382,12 @@ impl Keyboard {
         match (&hit.kind, key) {
             (HitKind::Tap, Enter | Space) => {
                 if focus.pins_relay() {
-                    let current = self.relay_tab.as_ref() == Some(&hit.id);
-                    self.clear();
-                    if !current { return vec![]; }
+                    // Consume this exact grant once. Keep the visual Tab
+                    // position so the next Tab moves to the next control.
+                    if self.relay_tab.take().as_ref() != Some(&hit.id) {
+                        self.clear();
+                        return vec![];
+                    }
                 }
                 vec![Action::Tap(hit.id.clone())]
             }
@@ -480,6 +483,7 @@ mod tests {
             for (control, new_control) in [
                 (Control::InputSource(1), Control::InputSource(0)),
                 (Control::Preamp("pad".into()), Control::Preamp("pad".into())),
+                (Control::Preamp("link".into()), Control::Preamp("link".into())),
             ] {
                 let mut hits = [hit("surface/0/peer/old", HitKind::Tap)];
                 hits[0].id.control = control;
@@ -674,7 +678,7 @@ mod tests {
                  Action::GestureEnd(id)]);
         }
         keyboard.key(&hits, Tab, true);
-        assert_eq!(keyboard.focus, Some(Focus::Control(PanelControl::Link)));
+        assert_eq!(keyboard.focus, Some(Focus::Control(PanelControl::Link(0))));
         keyboard.key(&hits, Tab, true);
         assert_eq!(keyboard.focus, Some(Focus::Control(PanelControl::Headphones(1))));
         assert!(keyboard.clear());

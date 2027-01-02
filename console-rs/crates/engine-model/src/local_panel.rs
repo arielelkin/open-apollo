@@ -296,6 +296,7 @@ mod live {
             PanelControl::Phase(index) => PanelRole::Phase(index),
             PanelControl::MicLine(index) => PanelRole::Source(index),
             PanelControl::MicPad(index) => PanelRole::Pad(index),
+            PanelControl::Link(index) => PanelRole::Link(index),
             _ => return None,
         })
     }
@@ -312,6 +313,7 @@ mod live {
             PanelRole::LowCut(index) => (index, Control::Preamp("low_cut".into())),
             PanelRole::Phase(index) => (index, Control::Preamp("phase".into())),
             PanelRole::Pad(index) => (index, Control::Preamp("pad".into())),
+            PanelRole::Link(index) => (index, Control::Preamp("link".into())),
             PanelRole::Source(index) => {
                 let strip = store.topology_for_device(0)?.input(index)?;
                 let target = match offer.current() {

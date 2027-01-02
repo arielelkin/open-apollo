@@ -61,6 +61,7 @@ impl PanelControl {
             Control::Preamp(name) => match &**name {
                 "preamp_gain" => Gain(index),
                 "pad" => MicPad(index),
+                "link" => Link(index),
                 "low_cut" => LowCut(index),
                 "phase" => Phase(index),
                 _ => return None,

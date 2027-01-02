@@ -53,6 +53,8 @@ pub enum PanelRole {
     Phase(usize),
     Source(usize),
     Pad(usize),
+    /// One edit on the even physical leader, confirmed on both inputs.
+    Link(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,6 +77,7 @@ impl PanelRole {
             Self::Phase(index) => return format!("phase{}", index + 1),
             Self::Source(index) => return format!("source{}", index + 1),
             Self::Pad(index) => return format!("pad{}", index + 1),
+            Self::Link(index) => return format!("link{}", index + 1),
         }
         .to_owned()
     }
@@ -83,8 +86,16 @@ impl PanelRole {
         matches!(self, Self::Level | Self::Hp | Self::Gain(_))
     }
 
+    fn individual(self) -> Option<usize> {
+        use PanelRole::*;
+        match self {
+            Gain(i) | LowCut(i) | Phase(i) | Source(i) | Pad(i) => Some(i),
+            _ => None,
+        }
+    }
+
     pub fn is_preamp(self) -> bool {
-        matches!(self, Self::Gain(_) | Self::LowCut(_) | Self::Phase(_) | Self::Source(_) | Self::Pad(_))
+        self.individual().is_some() || matches!(self, Self::Link(_))
     }
 
     fn permission(self, mute_only: bool) -> Permission {
@@ -269,6 +280,7 @@ impl Session {
                 inputs.push(index);
             }
         }
+        inputs.sort_unstable();
         Some(inputs)
     }
 
@@ -381,7 +393,8 @@ impl PanelOffer {
 
     // The owner can change a relay's availability as a consequence of the
     // confirmed edit. A gain turn must continue across that boundary. Only
-    // a source change rebuilds topology, and then only its own PAD can change.
+    // a source change rebuilds topology. LINK exchanges individual grants
+    // for a pair grant, leaving unrelated physical pairs untouched.
     fn expected_successor(&self, before: &Self) -> bool {
         use PanelRole::*;
         if self.same_session(before) {
@@ -394,10 +407,16 @@ impl PanelOffer {
         {
             return false;
         }
-        let unchanged = |&&action: &&PanelRole| match before.role {
-            Source(i) => action != Pad(i),
-            Level | Mute | Dim | Mono | Gain(_) => !matches!(action, Source(_) | Pad(_)),
-            _ => true,
+        let unchanged = |&&action: &&PanelRole| {
+            if let Link(leader) = action {
+                return !before.role.individual().is_some_and(|i| i & !1 == leader);
+            }
+            match before.role {
+                Link(leader) => !action.individual().is_some_and(|i| i & !1 == leader),
+                Source(i) => action != Pad(i),
+                Level | Mute | Dim | Mono | Gain(_) => !matches!(action, Source(_) | Pad(_)),
+                _ => true,
+            }
         };
         old.iter().filter(unchanged).eq(new.iter().filter(unchanged))
     }
@@ -413,7 +432,7 @@ impl PanelOffer {
             && self.current != before.current
             && self.nonce == successor
             && self.nonce != before.nonce
-            && self.movement == before.movement + 1
+            && self.movement == before.movement + if matches!(self.role, PanelRole::Link(_)) { 2 } else { 1 }
             && self.grants == before.grants + 1
     }
 }
@@ -468,6 +487,21 @@ impl PendingPanel {
             return true;
         }
         let measured = store.value(&before.property).and_then(|v| PanelValue::observed(v, before.role));
+        if let PanelRole::Link(leader) = before.role {
+            // Either member can be pushed first. Every counted movement
+            // must be accounted for by a different member at its target.
+            let peer = store.value(&format!("{INPUTS}/{}/Stereo", leader + 1))
+                .and_then(|v| PanelValue::observed(v, before.role));
+            let mut arrived = 0;
+            for reading in [measured, peer] {
+                if reading == Some(self.target) {
+                    arrived += 1;
+                } else if reading != Some(before.current) {
+                    return true;
+                }
+            }
+            return session.movement.checked_sub(before.movement) != Some(arrived);
+        }
         match session.movement.checked_sub(before.movement) {
             Some(0) => measured != Some(before.current),
             Some(1) => measured != Some(self.target),
@@ -603,7 +637,8 @@ impl Store {
         if let Profile::Mixer(mut remaining) = profile {
             let count = fields.len();
             let mut eligible = Vec::new();
-            for &index in self.panel_session.measured_inputs.as_ref()? {
+            let measured = self.panel_session.measured_inputs.as_ref()?;
+            for &index in measured {
                 let input = topology.input(index)?;
                 let source = input.io_type_path();
                 let preamp = input.preamp.as_ref()?;
@@ -638,7 +673,39 @@ impl Store {
                         eligible.push(action);
                     }
                 }
-                let active = eligible.len() != start;
+                let individual = eligible.len() != start;
+                // A single owner action addresses both physical preamps. A
+                // partial push never authorizes a link or an individual edit.
+                let leader = index & !1;
+                if index == leader {
+                    let left = input.stereo();
+                    if self.property(&left).is_some_and(|p| p.extra.contains_key("panel_action")) {
+                        if !measured.contains(&(index + 1)) {
+                            return None;
+                        }
+                        let right = topology.input(index + 1)?.stereo();
+                        let state = |path: &str| match typed(path, "bool")?.value.as_ref()? {
+                            Value::Bool(v) if tree.panel_reports(path) => Some(*v),
+                            _ => None,
+                        };
+                        if state(&left)? != state(&right)? {
+                            return None;
+                        }
+                        revision = revision.max(self.path_revision(&right));
+                        let action = Link(index);
+                        fields.push((action, left));
+                        if let Some(tail) = remaining.strip_prefix(&format!(" {}", action.key()))
+                            && (tail.is_empty() || tail.starts_with(' '))
+                        {
+                            remaining = tail;
+                            eligible.push(action);
+                        }
+                    }
+                }
+                if individual && self.value(&input.stereo()) == Some(&Value::Bool(true)) {
+                    return None;
+                }
+                let active = individual || eligible.contains(&Link(leader));
                 if active && io == "Mic" && self.value(&preamp.gain_db()) == Some(&Value::Number(0.0)) {
                     return None;
                 }

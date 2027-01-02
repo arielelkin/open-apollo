@@ -53,7 +53,7 @@ const KEYS: &[(&str, PanelControl)] = &[
     ("hpf1", LowCut(0)), ("hpf2", LowCut(1)), ("phase1", Phase(0)), ("phase2", Phase(1)),
     ("micline1", MicLine(0)), ("micline2", MicLine(1)),
     ("phantom1", Phantom(0)), ("phantom2", Phantom(1)),
-    ("micpad1", MicPad(0)), ("micpad2", MicPad(1)), ("link", Link),
+    ("micpad1", MicPad(0)), ("micpad2", MicPad(1)), ("link", Link(0)),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,7 +192,7 @@ fn capability(text: &str, wanted: PanelControl, desktop: bool) -> Option<Grant<'
             MicPad(i) => mic_pad = Some(i),
             Phantom(i) if parked_pair => phantom[i] = true,
             Phantom(_) => return None,
-            Link => link = true,
+            Link(_) => link = true,
         }
         if seen & (1 << i) != 0 { return None; }
         seen |= 1 << i;
@@ -305,7 +305,7 @@ impl Input {
 fn inputs_allow([a, b]: [Input; 2], kind: PanelControl) -> bool {
     if a.linked != b.linked { return false; }
     let gains = a.gain >= 10 && b.gain >= 10;
-    if kind == Link {
+    if kind == Link(0) {
         return gains && a.gain <= 65 && a.line && a == b;
     }
     if a.linked { return false; }
@@ -326,8 +326,8 @@ fn desktop_link_confirmed(inputs: [Input; 2], target: u8, used: &str, text: &str
     let grant = if target == 0 {
         KEYS.iter().find_map(|&(_, kind)| capability(text, kind, true))
     } else {
-        if !inputs_allow(inputs, Link) { return false; }
-        capability(text, Link, true)
+        if !inputs_allow(inputs, Link(0)) { return false; }
+        capability(text, Link(0), true)
     };
     grant.is_some_and(|g| g.policy == Policy::Desktop && g.token != used)
 }
@@ -416,10 +416,10 @@ impl PanelControl {
             MicLine(i) => Some(u8::from(Input::read(mixer, i, 47)?.line)),
             MicPad(i) => boolean(preamp(i)?.pad()),
             Phantom(i) => boolean(preamp(i)?.phantom()),
-            Link => {
+            Link(_) => {
                 let a = Input::read(mixer, 0, 65)?;
                 let b = Input::read(mixer, 1, 65)?;
-                inputs_allow([a, b], Link).then_some(u8::from(a.linked))
+                inputs_allow([a, b], Link(0)).then_some(u8::from(a.linked))
             }
         }
     }
@@ -438,7 +438,7 @@ impl PanelControl {
             MicLine(_) => Control::Preamp("micline".into()),
             MicPad(_) => Control::Preamp("micpad".into()),
             Phantom(_) => Control::Preamp("phantom".into()),
-            Link => Control::Preamp("link".into()),
+            Link(_) => Control::Preamp("link".into()),
         };
         // Readbacks and the rotated token can arrive on separate subscriptions.
         // A new physical selection or reading cancels even an in-flight drag
@@ -634,7 +634,7 @@ impl EngineMixer {
             }
             Phantom(_) => parked && active == 0 && HP.value(self).is_some(),
             Gain(_) if grant.mic_edit => parked && active == 0 && HP.value(self)? == 0,
-            MicLine(_) | MicPad(_) | Link => parked && active == 0 && (bench || relay)
+            MicLine(_) | MicPad(_) | Link(_) => parked && active == 0 && (bench || relay)
                 && (HP.value(self)? == 0 || grant.parked_pair),
             _ => parked,
         };
@@ -665,7 +665,7 @@ impl EngineMixer {
         let control = match kind {
             MicLine(0..=1) => "MIC/LINE",
             MicPad(0..=1) => "PAD",
-            Link => "Stereo link",
+            Link(_) => "Stereo link",
             _ => return None,
         };
         if self.panel_control(kind).is_some() { return None; }
@@ -689,12 +689,12 @@ impl EngineMixer {
             if self.panel_flag(&s.preamp.as_ref()?.phantom())? {
                 return Some(format!("Input {} has MIC 48V stored as ON. Check the Apollo front panel.", i + 1));
             }
-            if kind != Link && self.panel_flag(&s.stereo())? {
+            if kind != Link(0) && self.panel_flag(&s.stereo())? {
                 return Some("Unlink the stereo pair first.".into());
             }
             // The owner can rebind a confirmed chain during MIC/LINE.
             // Only LINK unconditionally requires both inputs to be empty.
-            if kind == Link && self.desktop()?.input_fx(i).is_some_and(|fx| fx.active.is_some()) {
+            if kind == Link(0) && self.desktop()?.input_fx(i).is_some_and(|fx| fx.active.is_some()) {
                 return Some(format!("Remove the insert chain on input {} first.", i + 1));
             }
         }
@@ -704,15 +704,15 @@ impl EngineMixer {
         }
         for (i, input) in [a, b].into_iter().enumerate() {
             let target = kind == MicLine(i) || kind == MicPad(i);
-            if !target && !input.line && (!pair || kind == Link) {
+            if !target && !input.line && (!pair || kind == Link(0)) {
                 return Some(format!("Input {} is on MIC. Select LINE there first.", i + 1));
             }
-            let max = if kind == Link { 65 } else { 47 };
+            let max = if kind == Link(0) { 65 } else { 47 };
             if !(10..=max).contains(&input.gain) {
                 return Some(format!("Input {} gain is {} dB. Set it to 10–{max} dB.", i + 1, input.gain));
             }
         }
-        if kind == Link {
+        if kind == Link(0) {
             let field = if a.gain != b.gain { "gain" } else if a.pad != b.pad { "PAD" }
                 else if a.low_cut != b.low_cut { "Low cut" } else if a.phase != b.phase { "polarity" }
                 else { return None };
@@ -798,7 +798,7 @@ impl EngineMixer {
             return self.tagged_runtime().is_some_and(|text|
                 phantom_confirmed(offer, text, [Phantom(0).value(self), Phantom(1).value(self)]));
         }
-        if offer.desktop3 && kind == Link {
+        if offer.desktop3 && kind == Link(0) {
             let Some((used, _)) = offer.message.split_once(' ') else { return false };
             let Some(text) = self.runtime_property() else { return false };
             let Some(a) = Input::read(self, 0, 65) else { return false };
@@ -929,7 +929,7 @@ mod tests {
             for kind in [LowCut(1 - i), Phase(1 - i)] {
                 assert!(!capability(&text, kind, true).unwrap().mic_edit);
             }
-            for kind in [MicPad(i), MicLine(i), Link] {
+            for kind in [MicPad(i), MicLine(i), Link(0)] {
                 assert!(capability(&text, kind, true).is_none());
             }
             for bad in [format!("micpad{other}"), format!("gain{n}"), "link".into()] {
@@ -1339,7 +1339,7 @@ mod tests {
                              ("hpf1", LowCut(0)), ("hpf2", LowCut(1)),
                              ("phase1", Phase(0)), ("phase2", Phase(1)),
                              ("micline1", MicLine(0)), ("micline2", MicLine(1)),
-                             ("micpad1", MicPad(0)), ("micpad2", MicPad(1)), ("link", Link)] {
+                             ("micpad1", MicPad(0)), ("micpad2", MicPad(1)), ("link", Link(0))] {
             let grants = format!("{token} level {name}");
             assert_eq!(capability(&grants, kind, false),
                 Some(Grant { token, key: name, policy: Policy::Bench, mic_edit: false, parked_pad: false, parked_pair: false, hp_max: None, line_max: None }));
@@ -1363,7 +1363,7 @@ mod tests {
                 for other in [Level, Mute, Direct(0), Direct(1)] {
                     assert!(capability(&text, other, desktop).unwrap().policy == Policy::Legacy);
                 }
-                for other in [Gain(0), Gain(1), LowCut(0), LowCut(1), Phase(0), Phase(1), MicLine(0), Link] {
+                for other in [Gain(0), Gain(1), LowCut(0), LowCut(1), Phase(0), Phase(1), MicLine(0), Link(0)] {
                     if other != kind { assert!(capability(&text, other, desktop).is_none()); }
                 }
             }
@@ -1483,7 +1483,7 @@ mod tests {
     #[test]
     fn desktop_link_checks_both_bits_and_the_full_line_gain_range() {
         let text = "0123456789abcdef0123456789abcdef desktop3 link";
-        assert_eq!(capability(text, Link, true).unwrap().policy, Policy::Desktop);
+        assert_eq!(capability(text, Link(0), true).unwrap().policy, Policy::Desktop);
         for db in [9.0_f64, 10.0, 47.0, 48.0, 64.5, 65.0, 66.0] {
             let valid = db.fract() == 0.0 && (10.0..=65.0).contains(&db);
             assert_eq!(Input::gain(db, 65).is_some(), valid);
@@ -1492,8 +1492,8 @@ mod tests {
         for gain in [0, 9, 10, 47, 48, 65, 66] {
             for linked in [false, true] {
                 let a = Input { line: true, linked, gain, pad: true, low_cut: true, phase: true };
-                assert_eq!(inputs_allow([a, a], Link), (10..=65).contains(&gain));
-                assert!(!inputs_allow([a, Input { linked: !linked, ..a }], Link));
+                assert_eq!(inputs_allow([a, a], Link(0)), (10..=65).contains(&gain));
+                assert!(!inputs_allow([a, Input { linked: !linked, ..a }], Link(0)));
             }
         }
     }
@@ -1508,7 +1508,7 @@ mod tests {
         let b = Input { gain: 38, ..a };
         let moved = Input { linked: true, ..b };
         assert!(desktop_link_confirmed([a, b], 0, used, &unlinked));
-        assert!(!inputs_allow([a, b], Link));
+        assert!(!inputs_allow([a, b], Link(0)));
         assert!(desktop_link_confirmed([moved, moved], 1, used, &linked));
         assert!(!desktop_link_confirmed([moved, moved], 1, used, &unlinked));
         assert!(!desktop_link_confirmed([Input { linked: true, ..a }, moved], 1, used, &linked));
@@ -1542,10 +1542,10 @@ mod tests {
         for i in 0..2 {
             assert!(capability(&both, MicLine(i), true).unwrap().allows_inputs([mic, mic], MicLine(i)));
         }
-        assert!(capability(&both, Link, true).is_none());
+        assert!(capability(&both, Link(0), true).is_none());
         assert!(capability(&grant.replace("micgain1", "gain1"), MicPad(0), true).is_none());
         assert!(capability(&grant.replace("phase1 ", ""), MicPad(0), true).is_none());
-        assert!(capability(&format!("{grant} link"), Link, true).is_none());
+        assert!(capability(&format!("{grant} link"), Link(0), true).is_none());
     }
 
     #[test]
@@ -1557,7 +1557,7 @@ mod tests {
         for &(_, kind) in KEYS {
             assert_eq!(inputs_allow([mic, line], kind), matches!(kind, MicLine(0) | MicPad(0)));
             assert_eq!(inputs_allow([line, mic], kind), matches!(kind, MicLine(1) | MicPad(1)));
-            assert_eq!(inputs_allow([linked, linked], kind), kind == Link);
+            assert_eq!(inputs_allow([linked, linked], kind), kind == Link(0));
             assert!(!inputs_allow([linked, line], kind));
             assert!(!inputs_allow([mic, mic], kind));
         }
@@ -1566,12 +1566,12 @@ mod tests {
             assert!(!inputs_allow([line, line], MicPad(i)));
             assert!(!inputs_allow([line, zero], MicLine(i)));
         }
-        assert!(inputs_allow([line, line], Link));
-        assert!(!inputs_allow([zero, zero], Link));
+        assert!(inputs_allow([line, line], Link(0)));
+        assert!(!inputs_allow([zero, zero], Link(0)));
         for other in [Input { gain: 40, ..line }, Input { pad: true, ..line },
                       Input { low_cut: true, ..line }, Input { phase: true, ..line }] {
-            assert!(!inputs_allow([line, other], Link));
-            assert!(!inputs_allow([linked, Input { linked: true, ..other }], Link));
+            assert!(!inputs_allow([line, other], Link(0)));
+            assert!(!inputs_allow([linked, Input { linked: true, ..other }], Link(0)));
         }
     }
 

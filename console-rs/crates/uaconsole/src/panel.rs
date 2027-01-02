@@ -312,8 +312,9 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         // The conventional mixer folds a pair using the leader. The observer
         // instead reports and draws each physical link bit independently.
         let state = if linked { Some(true) } else { flag(&stereo).map(|value| stock.is_none() && value) };
-        let button = strip.preamp.as_ref().map(|_| mixer.surface_switch(PanelControl::Link)).unwrap_or_default();
-        if button.id.is_none() { disabled.push((link, Hint::Blocked(PanelControl::Link))); }
+        let pair = PanelControl::Link(index & !1);
+        let button = strip.preamp.as_ref().map(|_| mixer.surface_switch(pair)).unwrap_or_default();
+        if button.id.is_none() { disabled.push((link, Hint::Blocked(pair))); }
         switch(ui, link, "Stereo link", state, GREEN, button);
     }
     if let Some(p) = &strip.preamp {

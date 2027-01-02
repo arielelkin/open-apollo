@@ -34,7 +34,8 @@ pub enum PanelControl {
     MicLine(usize),
     MicPad(usize),
     Phantom(usize),
-    Link,
+    /// Physical index of the pair leader.
+    Link(usize),
 }
 
 pub(crate) const GAIN_STEPS: u16 = (tapers::preamp::MAX_DB - tapers::preamp::MIN_DB) as u16;
