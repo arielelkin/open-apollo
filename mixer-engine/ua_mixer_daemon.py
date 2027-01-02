@@ -583,41 +583,45 @@ def learn_native_defaults(providers):
     return {p: names[p] for p in missing}
 
 
-def driver_strips_disabled(dsp_state=None) -> str:
-    """Why the driver disabled the input strips ('' when it did not), from
-    /proc/asound/cardN/dsp_state ("  disabled: <why>" under "input strips")."""
+def _input_strip_status(device, dsp_state):
+    """Read only the selected Apollo. A neighboring card can have a different strip map."""
     if dsp_state is None:
-        dsp_state = ""
-        for path in sorted(glob.glob("/proc/asound/card*/dsp_state")):
-            try:
-                text = Path(path).read_text()
-            except OSError:
-                continue
-            if "input strips" in text:
-                dsp_state = text
-                break
-    section = dsp_state.split("input strips", 1)
-    if len(section) < 2:
-        return ""
-    for line in section[1].splitlines()[1:]:
-        if not line.startswith(" "):
-            break
-        if line.strip().startswith("disabled:"):
-            return line.split("disabled:", 1)[1].strip()
-    return ""
+        if not device:
+            return ""
+        try:
+            card = find_apollo_card(device)
+            if card is None:
+                return ""
+            dsp_state = Path(f"/proc/asound/card{card}/dsp_state").read_text()
+        except (OSError, UnicodeError):
+            return ""
+    section = re_mod.search(r"^input strips\b.*(?:\n .*)*", dsp_state, re_mod.M)
+    return section.group(0) if section else ""
 
 
-def native_unavailable_reason(error, dsp_state=None) -> str:
+def native_unavailable_reason(error, dsp_state=None, *, device=None) -> str:
     """What the user can do about native hosting being unavailable, from the error."""
     text = str(error)
     cause = error
     while cause is not None and not isinstance(cause, OSError):
         cause = cause.__cause__ or cause.__context__
-    if (isinstance(cause, OSError) and cause.errno == errno.ESTALE) or 'compensation could not be confirmed' in text:
-        disabled = driver_strips_disabled(dsp_state)
+    compensation = 'compensation could not be confirmed' in text
+    if (isinstance(cause, OSError) and cause.errno == errno.ESTALE) or compensation:
+        status = _input_strip_status(device, dsp_state)
+        disabled = re_mod.search(r"^ +disabled: *(.+)$", status, re_mod.M)
         if disabled:
-            # A power cycle cannot help: the driver builds no input strips here
-            return f"Plug-ins are not available on this Apollo yet: the driver's input strips are off ({disabled})"
+            return f"Plug-ins unavailable. The driver disabled input strips ({disabled[1].strip()})."
+        if compensation and "state live" in status:
+            # UA_IOCTL_PLUGIN_DELAY addresses Mic 1 through 4. Virtual strips
+            # have their own delay lines and do not contribute to this set.
+            strips = re_mod.findall(r"^ +strip [0-9]+: (input|Virtual) ([0-9]+) ", status, re_mod.M)
+            inputs = [n for kind, n in strips if kind == "input"]
+            if strips and set(inputs) != {"1", "2", "3", "4"}:
+                present = ", ".join(inputs) if inputs else "no analog strips"
+                return ("Plug-in delay compensation needs four analog strips, inputs 1–4. "
+                        f"This card reports {present}.")
+            if strips:
+                return "The driver could not confirm plug-in delay compensation for analog inputs 1–4."
         return ("Power-cycle the Apollo to enable plug-ins: its DSPs have not cold-started "
                 "since the driver loaded")
     if 'sample rate' in text:
@@ -1256,7 +1260,7 @@ class MixerDaemon:
         try:
             backend, transactions = attach()
         except Exception as error:
-            reason = native_unavailable_reason(error)
+            reason = native_unavailable_reason(error, device=getattr(router.backend, "device_path", None))
             if reason != self._native_unavailable_reason:
                 log.info("Native plug-in hosting still unavailable (%s: %s)", type(error).__name__, error)
                 self._native_unavailable_reason = reason
@@ -5778,7 +5782,7 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
             except Exception as error:
                 # Never exit for this: the driver may not have cold-started the DSPs yet, or the
                 # rate is not 48 kHz. The daemon retries and turns hosting on when it can.
-                native_reason = native_unavailable_reason(error)
+                native_reason = native_unavailable_reason(error, device=getattr(backend, "device_path", None))
                 log.warning("Native plug-in hosting not available yet (%s: %s): %s",
                             type(error).__name__, error, native_reason)
 

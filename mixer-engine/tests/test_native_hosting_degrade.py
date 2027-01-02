@@ -2,6 +2,7 @@
 2026-10-19: a fresh install's driver had not cold-started the DSPs, strip_delays answered ESTALE
 and the daemon exited). It runs without plug-ins, says why, and turns them on later."""
 import errno
+from pathlib import Path
 
 from state_tree import StateTree
 from ua_mixer_daemon import MixerDaemon, native_unavailable_reason
@@ -36,6 +37,49 @@ def test_strips_off_names_the_driver_reason_not_a_power_cycle():
     assert 'no verified analog input map for this model' in reason
     live = "\ninput strips\ton (input_strips=1, mask 0xf, form recipe), state live\n  pools: ok\n"
     assert native_unavailable_reason(stale, dsp_state=live).startswith('Power-cycle the Apollo')
+
+
+def test_delay_refusal_reports_this_cards_analog_strips(monkeypatch):
+    maps = Path(__file__).resolve().parents[2] / "configs/pipewire/tests"
+    duo = (maps / "twin-mkii-dsp_state-analog.txt").read_text()
+    x4 = (maps / "x4-dsp_state-virtual.txt").read_text()
+    # A two-preamp card with four Virtual inputs still has only two Mic strips.
+    duo += "".join(line for line in x4.splitlines(True) if ": Virtual " in line)
+    paths = []
+
+    def read(path):
+        paths.append(str(path))
+        if str(path) == "/proc/asound/card6/dsp_state":
+            return duo
+        if str(path) == "/proc/asound/card5/dsp_state":
+            return x4
+        raise FileNotFoundError
+
+    monkeypatch.setattr("ua_mixer_daemon.find_apollo_card", {
+        "/dev/ua_apollo0": 5, "/dev/ua_apollo1": 6, "/dev/ua_apollo3": 9,
+    }.get)
+    monkeypatch.setattr(Path, "read_text", read)
+    failed = ValueError("initial native compensation could not be confirmed")
+    reason = native_unavailable_reason(failed, dsp_state=duo)
+    assert "four" in reason and "2" in reason and "Power-cycle" not in reason
+    assert native_unavailable_reason(failed, device="/dev/ua_apollo1") == reason
+    for other in (0, 2, 3):
+        assert native_unavailable_reason(failed, device=f"/dev/ua_apollo{other}") != reason
+    assert paths == [f"/proc/asound/card{i}/dsp_state" for i in (6, 5, 9)]
+
+
+def test_virtual_and_sparse_layouts_cannot_supply_the_four_delay_strips():
+    failed = ValueError("initial native compensation could not be confirmed")
+    status = ("input strips\ton (input_strips=1), state live\n"
+              "  strip 0: Virtual 1 (DSP input 24), instance 0x9d060, live\n")
+    assert "no analog" in native_unavailable_reason(failed, dsp_state=status)
+    status += "".join(f"  strip {i}: input {n} (DSP input {n-1}), instance 0x9d060, live\n"
+                      for i, n in enumerate((1, 2, 3, 5), 1))
+    assert "1, 2, 3, 5" in native_unavailable_reason(failed, dsp_state=status)
+    partial = status.replace("input 5 (DSP input 4)", "input 4 (DSP input 3)")
+    partial = partial.rsplit(", live", 1)[0] + ", queued\n"
+    reason = native_unavailable_reason(failed, dsp_state=partial)
+    assert "could not confirm" in reason and "live" not in reason
 
 
 def test_stale_strips_then_cold_start_turns_hosting_on():
